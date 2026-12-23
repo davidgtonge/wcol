@@ -36,13 +36,11 @@
     "@duckdb/node-api": "^1.5.3-r.3",
     "@types/node": "^25.1.0",
     "esbuild": "^0.25.1",
+    "marked": "^18.4.4",
     "miniflare": "^4.20260730.0",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3",
     "wasm-bindgen-lite": "*",
     "wrangler": "^4.166.0"
-  },
-  "dependencies": {
-    "p-map": "^7.1.1"
   }
 }

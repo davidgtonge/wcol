@@ -19,6 +19,7 @@ export type Root = { prefix: string; dir: string };
 
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
   ".wasm": "application/wasm",
   ".parquet": "application/vnd.apache.parquet",

@@ -13,10 +13,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jobs::{hits_subset_path, BATCH_ROWS};
-use serde_json::{Map, Value};
-use wcol::native_job::{footer, json_body, plan, run_job};
+use serde_json::Value;
+use wcol::native_job::{footer, json_job, plan, run_job, NativeTable};
 use wcol::run_native::{check_budget, Executor, Order, Source, Threads};
 use wcol_parquet::Plan;
+use wcol_plan::plan::job::PlannerHints;
 use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
 use wcol_plan::plan::TableFile;
 
@@ -29,11 +30,17 @@ const GROUPS: &str = "SELECT UserID, COUNT(*), SUM(ResolutionWidth) FROM hits GR
 
 const NODES: u32 = 4;
 
-fn request<'a>(body: &'a str, footer: &Arc<Plan>) -> PlanRequest<'a> {
+/// The request for `sql`'s rows over the sample.
+fn request(sql: &str, footer: &Arc<Plan>) -> PlanRequest {
     PlanRequest {
         max_nodes: NODES,
         batch_rows: BATCH_ROWS,
-        body,
+        job: json_job(
+            &[NativeTable::one("hits")],
+            sql,
+            ROW_CAP,
+            PlannerHints::native(None),
+        ),
         files: vec![TableFile::Parquet(footer.clone())],
         min_bytes_per_node: None,
         hash_reducers: None,
@@ -56,8 +63,7 @@ fn rows(json: &str) -> Vec<String> {
 fn a_limit_without_order_ends_its_producers_cleanly() {
     let file = File::open(hits_subset_path()).expect("hits sample");
     let footer = footer(&file).unwrap();
-    let body = json_body("hits", GROUPS, ROW_CAP, None, &Map::new());
-    let every_request = request(&body, &footer);
+    let every_request = request(GROUPS, &footer);
     let every_job = plan(&every_request).unwrap();
     let every = run_job(
         &[Source::File(&file)],
@@ -71,8 +77,7 @@ fn a_limit_without_order_ends_its_producers_cleanly() {
     assert!(every.len() > 1000, "{} groups", every.len());
     for (limit, want) in [(" LIMIT 5", 5), (" LIMIT 7 OFFSET 3", 7)] {
         let sql = format!("{GROUPS}{limit}");
-        let body = json_body("hits", &sql, ROW_CAP, None, &Map::new());
-        let request = request(&body, &footer);
+        let request = request(&sql, &footer);
         let job = plan(&request).unwrap();
         let JobPlan::Json { exec, .. } = &job else {
             panic!("{sql}: expected a JSON job");
@@ -104,8 +109,7 @@ fn a_limit_without_order_ends_its_producers_cleanly() {
 
 /// The rows of `sql`'s answer over the sample, and the rows its scans decoded into batches.
 fn answer(sql: &str, footer: &Arc<Plan>, file: &File, executor: Executor) -> (Vec<String>, u64) {
-    let body = json_body("hits", sql, ROW_CAP, None, &Map::new());
-    let request = request(&body, footer);
+    let request = request(sql, footer);
     let job = plan(&request).unwrap();
     let ran = run_job(&[Source::File(file)], &request, &job, executor, None).unwrap();
     let scanned = |run: &wcol::native_job::GraphRun| run.run.pipeline.scanner.batch_rows;

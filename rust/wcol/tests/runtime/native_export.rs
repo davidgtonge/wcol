@@ -14,14 +14,14 @@ use duckdb::duckdb_answers;
 use jobs::{
     fixture_path, json_rows, same_answer, staged_answer, table_answer, thread_counts, FileRun,
 };
-use serde_json::Map;
-use wcol::export::{parquet_body, run_export, Exported, Options, Target, Unfinished, Written};
-use wcol::native_job::{footer, plan, table_file};
+use wcol::export::{parquet_job, run_export, Exported, Options, Target, Unfinished, Written};
+use wcol::native_job::{footer, plan, table_file, NativeTable};
 use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::WcolResult;
 use wcol_parquet::footer_plan::Chunk;
 use wcol_parquet::Plan;
+use wcol_plan::plan::job::PlannerHints;
 use wcol_plan::plan::job_plan::PlanRequest;
 use wcol_plan::plan::TableFile;
 
@@ -85,11 +85,12 @@ fn export(
     budget: u64,
 ) -> WcolResult<Exported> {
     let file = File::open(source).unwrap();
-    let body = parquet_body("t", sql, &target, options, Some(budget), &Map::new());
+    let hints = PlannerHints::native(Some(budget));
+    let job = parquet_job(&[NativeTable::one("t")], sql, &target, options, hints);
     let request = PlanRequest {
         max_nodes: 3,
         batch_rows: 1024,
-        body: &body,
+        job,
         files: vec![table_file(source.to_str().unwrap(), &file)?],
         min_bytes_per_node: None,
         hash_reducers: None,
@@ -467,11 +468,13 @@ fn a_name_taken_meanwhile_is_kept() {
     let source = File::open(fixture_path(RANGES)).unwrap();
     let target = Target::File(path.clone());
     let sql = "SELECT * FROM t";
-    let body = parquet_body("t", sql, &target, &Options::default(), None, &Map::new());
+    let hints = PlannerHints::native(None);
+    let options = Options::default();
+    let job = parquet_job(&[NativeTable::one("t")], sql, &target, &options, hints);
     let request = PlanRequest {
         max_nodes: 3,
         batch_rows: 1024,
-        body: &body,
+        job,
         files: vec![TableFile::Parquet(footer(&source).unwrap())],
         min_bytes_per_node: None,
         hash_reducers: None,
@@ -603,6 +606,40 @@ fn a_stopped_command_leaves_nothing() {
             assert_eq!(folder.names(), ["source.parquet"], "{options:?}");
         }
     }
+}
+
+/// Under `nohup`, a closed terminal ends neither the command nor what it writes. Only Linux keeps
+/// an ignored signal that is blocked, so only there could the command have taken it.
+#[cfg(unix)]
+#[test]
+fn an_ignored_signal_stops_nothing() {
+    use std::process::Stdio;
+    let folder = Folder::new("ignored");
+    let source = folder.join("source.parquet");
+    fs::write(&source, many_rows()).unwrap();
+    let mut child = Command::new("nohup")
+        .arg(env!("CARGO_BIN_EXE_wcol"))
+        .args([source.to_str().unwrap(), "SELECT a FROM t", "--table", "t"])
+        .args(["--output", "out.parquet"])
+        .current_dir(&folder.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    while folder.names().len() == 1 {
+        assert!(child.try_wait().unwrap().is_none(), "it ended too soon");
+    }
+    // SAFETY: the child is not waited for yet, so its id is its own.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGHUP) };
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", said(&output).1);
+    assert_eq!(folder.names(), ["out.parquet", "source.parquet"]);
+    let sums = "SELECT COUNT(*) AS c, SUM(a) AS s FROM t";
+    assert_eq!(
+        read_back(&folder.join("out.parquet"), sums),
+        read_back(&source, sums)
+    );
 }
 
 /// A Parquet file of four million rows, which take a while to export.

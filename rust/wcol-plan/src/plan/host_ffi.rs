@@ -8,12 +8,12 @@
 
 // The shared contract above covers each `unsafe extern "C"` export.
 #![allow(clippy::missing_safety_doc)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 use std::cell::RefCell;
-use std::slice;
 
 use wcol_data::error::{ErrorClass, WcolError};
-use wcol_exec::ffi::memory::{clear_last_error, set_last_error};
+use wcol_exec::ffi::memory::{bytes_at, clear_last_error, set_last_error, FfiSymbol};
 
 thread_local! {
     static PLAN_OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -23,18 +23,19 @@ thread_local! {
 /// [`wcol_plan_job`] needs, in order. Output at [`wcol_plan_output_ptr`].
 #[no_mangle]
 pub unsafe extern "C" fn wcol_job_sources(ptr: *const u8, len: u32) -> u32 {
-    if ptr.is_null() || len == 0 {
+    // SAFETY: the host's request, lent for the call.
+    let Some(request @ [_, ..]) = (unsafe { bytes_at(ptr, len) }) else {
         return fail(WcolError::new(ErrorClass::BadInput, "empty job body"));
-    }
-    let Ok(body) = std::str::from_utf8(slice::from_raw_parts(ptr, len as usize)) else {
+    };
+    let Ok(body) = std::str::from_utf8(request) else {
         return fail(WcolError::new(
             ErrorClass::BadInput,
             "job body is not UTF-8",
         ));
     };
     match crate::plan::job_plan::job_sources(body) {
-        Ok((request, sources)) => set_plan_output(
-            crate::plan::job_plan::job_sources_json(&request, &sources).into_bytes(),
+        Ok((job, sources)) => set_plan_output(
+            crate::plan::job_plan::job_sources_json(&job.request, &sources).into_bytes(),
         ),
         Err(err) => fail(err.context("job")),
     }
@@ -43,10 +44,11 @@ pub unsafe extern "C" fn wcol_job_sources(ptr: *const u8, len: u32) -> u32 {
 /// Build a page-compact concat program from shard footers (preserve row groups).
 #[no_mangle]
 pub unsafe extern "C" fn wcol_concat_program(ptr: *const u8, len: u32) -> u32 {
-    if ptr.is_null() || len == 0 {
+    // SAFETY: the host's request, lent for the call.
+    let Some(request @ [_, ..]) = (unsafe { bytes_at(ptr, len) }) else {
         return fail("empty concat program request");
-    }
-    match crate::plan::job_plan::concat_program_wire(slice::from_raw_parts(ptr, len as usize)) {
+    };
+    match crate::plan::job_plan::concat_program_wire(request) {
         Ok(out) => set_plan_output(out),
         Err(err) => fail(err.context("concat program")),
     }
@@ -56,10 +58,11 @@ pub unsafe extern "C" fn wcol_concat_program(ptr: *const u8, len: u32) -> u32 {
 /// [`plan_job_wire`](crate::plan::job_plan::plan_job_wire)). Output at [`wcol_plan_output_ptr`].
 #[no_mangle]
 pub unsafe extern "C" fn wcol_plan_job(ptr: *const u8, len: u32) -> u32 {
-    if ptr.is_null() || len == 0 {
+    // SAFETY: the host's request, lent for the call.
+    let Some(request @ [_, ..]) = (unsafe { bytes_at(ptr, len) }) else {
         return fail("empty job plan request");
-    }
-    match crate::plan::job_plan::plan_job_wire(slice::from_raw_parts(ptr, len as usize)) {
+    };
+    match crate::plan::job_plan::plan_job_wire(request) {
         Ok(out) => set_plan_output(out),
         Err(err) => fail(err.context("plan job")),
     }
@@ -82,23 +85,15 @@ pub extern "C" fn wcol_plan_output_ptr() -> *const u8 {
     PLAN_OUTPUT.with(|cell| cell.borrow().as_ptr())
 }
 
-/// Function address kept alive by the cdylib. `*const ()` is not `Sync`.
-/// The pointer is intentionally unread; the relocation is the point.
-#[allow(dead_code)]
-#[derive(Clone, Copy)]
-pub struct FfiSymbol(*const ());
-unsafe impl Sync for FfiSymbol {}
-unsafe impl Send for FfiSymbol {}
-
 /// C ABI exports. The `wcol` cdylib copies this into a `#[used]` static so the linker
 /// keeps the symbols when this crate is only an rlib dependency.
 pub const EXPORTED_FFI_LEN: usize = 4;
 
 pub static EXPORTED_FFI: [FfiSymbol; EXPORTED_FFI_LEN] = [
-    FfiSymbol(wcol_plan_output_ptr as *const ()),
-    FfiSymbol(wcol_job_sources as *const ()),
-    FfiSymbol(wcol_plan_job as *const ()),
-    FfiSymbol(wcol_concat_program as *const ()),
+    FfiSymbol::of(wcol_plan_output_ptr as *const ()),
+    FfiSymbol::of(wcol_job_sources as *const ()),
+    FfiSymbol::of(wcol_plan_job as *const ()),
+    FfiSymbol::of(wcol_concat_program as *const ()),
 ];
 
 /// Record `error`, a bare message a bug, and answer the failure.

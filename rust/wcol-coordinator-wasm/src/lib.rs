@@ -35,5 +35,5 @@ static KEEP_KMEANS_FFI: (
 static KEEP_JSON_FFI: [wcol_exec::ffi::memory::FfiSymbol; 2] = wcol_exec::ffi::json::JSON_FFI;
 #[allow(dead_code)]
 #[used]
-static KEEP_PLAN_FFI: [wcol_plan::plan::host_ffi::FfiSymbol;
+static KEEP_PLAN_FFI: [wcol_exec::ffi::memory::FfiSymbol;
     wcol_plan::plan::host_ffi::EXPORTED_FFI_LEN] = wcol_plan::plan::host_ffi::EXPORTED_FFI;

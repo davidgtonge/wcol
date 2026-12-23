@@ -16,14 +16,14 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use serde_json::{json, Map, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_plan::plan::job::{Job, JobRequest, PlannerHints};
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::output_plan::OutputLayout;
 use wcol_plan::plan::ExecutionPlan;
 
 use crate::file_at::storage_failed;
-use crate::native_job::{footer, job_body, run_graph, run_steps, sinks};
+use crate::native_job::{footer, run_graph, run_steps, sinks, NativeTable};
 use crate::run_native::{run_native, Executor, Source};
 use split::SplitFiles;
 
@@ -44,7 +44,7 @@ pub enum Target {
 /// file a row group to a thread.
 const ROW_GROUP_ROWS: u32 = 122_880;
 
-/// The options of a job's `parquet` output, by its names for them.
+/// The options of a job's `parquet` output, by its names for them. No size is 0.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
     pub partition_by: Vec<String>,
@@ -53,31 +53,34 @@ pub struct Options {
     pub target_row_group_rows: Option<u32>,
 }
 
-/// The body of a job that exports `sql` over one `table` to `target`, planned as
-/// [`json_body`](crate::native_job::json_body) plans one that answers in JSON.
-pub fn parquet_body(
-    table: &str,
+/// The job that exports `sql` over `tables` to `target`: as [`json_job`](crate::native_job::json_job)
+/// asks for one that answers in JSON.
+pub fn parquet_job(
+    tables: &[NativeTable<'_>],
     sql: &str,
     target: &Target,
     options: &Options,
-    memory: Option<u64>,
-    hints: &Map<String, Value>,
-) -> String {
+    hints: PlannerHints,
+) -> Job {
     let layout = match target {
-        Target::File(_) => "single-file",
-        Target::Folder(_) => "partitioned",
+        Target::File(_) => OutputLayout::SingleFile,
+        Target::Folder(_) => OutputLayout::Partitioned,
     };
-    // The planner takes as many scans as files of the target size need. One byte needs them all.
-    let output = json!({
-        "format": "parquet",
-        "bucket": "disk",
-        "prefix": "export",
-        "layout": layout,
-        "partitionBy": options.partition_by,
-        "targetFileBytes": options.target_file_bytes.unwrap_or(1),
-        "targetRowGroupRows": options.target_row_group_rows.unwrap_or(ROW_GROUP_ROWS),
-    });
-    job_body(table, sql, output, memory, hints)
+    Job {
+        request: JobRequest::Parquet {
+            idempotency_key: None,
+            sources: tables.iter().map(NativeTable::source).collect(),
+            sql: Some(sql.into()),
+            bucket: "disk".into(),
+            prefix: "export".into(),
+            partition_by: options.partition_by.clone(),
+            layout: Some(layout),
+            // The planner takes as many scans as files of this size need. One byte needs them all.
+            target_file_bytes: options.target_file_bytes.unwrap_or(1),
+            target_row_group_rows: options.target_row_group_rows.unwrap_or(ROW_GROUP_ROWS),
+        },
+        hints,
+    }
 }
 
 /// An export that is not whole yet: its files, in a hidden folder beside its target. Dropped, the
@@ -232,12 +235,12 @@ pub struct Exported {
     pub tasks: usize,
 }
 
-/// Run `job`, which `request` planned of a [`parquet_body`], over `sources` on `executor`, each
+/// Run `job`, which `request` planned of a [`parquet_job`], over `sources` on `executor`, each
 /// graph within `budget` (none: no limit), and write its rows to `to`, which then has its
 /// target's name. If it fails, nothing is left of it.
 pub fn run_export(
     sources: &[Source],
-    request: &PlanRequest<'_>,
+    request: &PlanRequest,
     job: &JobPlan,
     executor: Executor,
     budget: Option<u64>,

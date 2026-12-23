@@ -4,6 +4,7 @@ import { loadPrepared } from "../cloudflare/src/coordinator/plan.ts";
 import { publishModel, publishParquet, publishedPointerMatches } from "../cloudflare/src/coordinator/publish.ts";
 import { graphObjectKey, type GraphJobRecord, type JobDescriptor } from "../cloudflare/src/coordinator/record.ts";
 import { abortHashAttemptOnNode, acceptScanEdgeOnNode, refuseScanEdge } from "../cloudflare/src/node/reducer.ts";
+import { WcolReducer } from "../cloudflare/src/node/reducer-container.ts";
 import { destinationForPort } from "../cloudflare/src/node/scan.ts";
 import { createReducerIngressSession } from "../src/runtime/host/scan-edge-session.ts";
 import {
@@ -108,6 +109,19 @@ describe("refused scan edges", () => {
     refuseScanEdge(second.stream);
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(second.seen.pulled, 2);
+  });
+
+  it("are read to their end by a container reducer aborted before its container is up", async () => {
+    const storage = { setAlarm: async () => undefined, deleteAlarm: async () => undefined };
+    const state = { container: { running: false }, storage, waitUntil: () => undefined };
+    const reducer = new WcolReducer(state as unknown as DurableObjectState, {} as never);
+    const attempt = { jobId: "job", executionAttempt: 1 };
+    const { stream, seen } = edgeStream(3);
+    const accepted = reducer.acceptScanEdge({ ...attempt, scanTaskId: 0, scanIndex: 0, partition: 0, stream });
+    await reducer.abortHashAttempt({ ...attempt, error: "another scan failed" });
+    await assert.rejects(accepted, /attempt aborted: another scan failed/);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(seen, { pulled: 3, cancelled: false });
   });
 });
 

@@ -387,7 +387,7 @@ impl StreamPoolSession {
                     program.input_ports()
                 )));
             }
-            let task = JoinTask::open(&program, output_bytes as usize)?;
+            let task = JoinTask::open(&program, output_bytes as usize, parts)?;
             if task.ports() > output_ports {
                 return Err(WcolError::from(format!(
                     "the join writes {} ports but the pool has {output_ports} output ports",
@@ -784,7 +784,7 @@ impl StreamPoolSession {
                     max_work,
                     &mut touched,
                 ),
-                join.task.growth().is_some(),
+                join.task.growth().is_some() || join.task.spilling().is_some(),
             ),
         };
         // A finished scan's resident k-means runs the command its host queued, then parks.
@@ -1269,8 +1269,9 @@ impl StreamPoolSession {
 
     #[cfg(feature = "native")]
     /// Step the join task until it waits on the host: for input none of the ports it reads
-    /// has, room in a port's slot, or a growth. It reads only its build ports until they have
-    /// all ended: its probe ports' slots stay full, which holds the probe producers back.
+    /// has, room in a port's slot, a growth, or its spill's operation. It reads only its build
+    /// ports until they have all ended: its probe ports' slots stay full, which holds the probe
+    /// producers back.
     fn step_join_ports(
         inputs: &mut [InPort],
         outputs: &mut [OutPort],
@@ -1289,7 +1290,7 @@ impl StreamPoolSession {
                 }
                 Ok(JoinAction::Input) => Self::feed_join(inputs, &mut join.task),
                 Ok(JoinAction::Progress) => Ok(true),
-                Ok(JoinAction::Grow) => Ok(false),
+                Ok(JoinAction::Host) => Ok(false),
                 Ok(JoinAction::Finished) => {
                     join.finished = true;
                     Ok(true)
@@ -1461,30 +1462,36 @@ impl StreamPoolSession {
         }
     }
 
-    /// The run operations the host serves: a reducer's, or a row finaliser's.
+    /// The run operations the host serves: a reducer's, a row finaliser's or a join's.
     fn runs(&self) -> Option<&Spill> {
-        match self.row_task() {
-            Some(rows) => rows.spilling().map(RowSpill::host),
+        match self.row_spill() {
+            Some(rows) => Some(rows.host()),
             None => self.reduce_task().map(|task| &task.spill),
         }
     }
 
-    fn row_task(&self) -> Option<&Rows> {
+    /// The spill of a task that keeps rows, once it waits on a run operation.
+    fn row_spill(&self) -> Option<&RowSpill> {
         match &self.driver {
             Driver::Finalise(f) => match &f.input {
-                Input::Rows(rows) => Some(rows),
+                Input::Rows(rows) => rows.spilling(),
                 Input::Merge(_) | Input::Stream(_) => None,
             },
+            #[cfg(feature = "native")]
+            Driver::Join(join) => join.task.spilling(),
             _ => None,
         }
     }
 
-    fn row_task_mut(&mut self) -> Option<&mut Rows> {
+    /// Where the run read that spill waits on goes, if it waits on one.
+    fn row_read(&mut self) -> Option<&mut [u8]> {
         match &mut self.driver {
             Driver::Finalise(f) => match &mut f.input {
-                Input::Rows(rows) => Some(rows),
+                Input::Rows(rows) => rows.read_into(),
                 Input::Merge(_) | Input::Stream(_) => None,
             },
+            #[cfg(feature = "native")]
+            Driver::Join(join) => join.task.read_into(),
             _ => None,
         }
     }
@@ -1522,8 +1529,8 @@ impl StreamPoolSession {
     /// The part the pending run put uploads: the task's part buffer, or, when the host takes parts
     /// of any size, the pending write where it lies in the reducer's or the rows' own block.
     pub fn spill_run_upload_body(&self) -> &[u8] {
-        match self.row_task() {
-            Some(rows) => rows.spilling().map_or(&[], RowSpill::upload),
+        match self.row_spill() {
+            Some(rows) => rows.upload(),
             None => self
                 .reduce_task()
                 .map_or(&[], |task| task.spill.part(task.reducer.pending_write())),
@@ -1533,8 +1540,8 @@ impl StreamPoolSession {
     /// Where the host writes the pending run read. That is the rows' own block, or the reducer's
     /// merge block, which its pending read action names again when polled.
     pub fn spill_run_read_slot(&mut self, len: usize) -> WcolResult<*mut u8> {
-        if let Some(rows) = self.row_task_mut() {
-            let into = rows.read_into().filter(|into| into.len() == len);
+        if self.row_spill().is_some() {
+            let into = self.row_read().filter(|into| into.len() == len);
             let none = "run read slot does not match a pending read";
             return Ok(into.ok_or_else(|| WcolError::from(none))?.as_mut_ptr());
         }
@@ -1566,7 +1573,7 @@ impl StreamPoolSession {
                 Input::Stream(_) => Err(no_spill()),
             },
             #[cfg(feature = "native")]
-            Driver::Join(join) => join.task.grown(ok),
+            Driver::Join(join) => join.task.complete(ok),
             Driver::PageCopy(_) => Err(no_spill()),
         }
     }

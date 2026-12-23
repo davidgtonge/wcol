@@ -7,7 +7,9 @@
 //! and is refused where that cannot name its columns.
 
 use super::super::{AggFn, Expr, FrameBound, Window, WindowFrame};
-use super::{column_literal, expr_to_literal, output_name, ColumnLiteral, Columns, PlanError};
+use super::{
+    column_id, column_literal, expr_to_literal, output_name, ColumnLiteral, Columns, PlanError,
+};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{CastTo, ColumnExpr, Type};
 use wcol_exec::program::types::{self, AggKind, Frame, Pick, SortKey, SortTarget, WindowFunction};
@@ -23,6 +25,18 @@ pub(super) fn plan_window(
     window: &Window<'_>,
     cols: &mut Columns<'_, '_>,
 ) -> Result<types::Window, PlanError> {
+    if let Some(alias) = &window.alias {
+        // DuckDB's QUALIFY reads the column.
+        let absent = matches!(
+            column_id(alias, cols.table),
+            Err(PlanError::UnknownColumn | PlanError::UnknownTable)
+        );
+        if !absent || !matches!(alias, Expr::Ident(_) | Expr::Qualified { .. }) {
+            return Err(PlanError::Unsupported(
+                "a QUALIFY by a window's alias that is a column's name too",
+            ));
+        }
+    }
     let function = match &window.function {
         // A rank, a LAG or a LEAD takes no frame, as SQL ignores one.
         Expr::Call { name, args } => match (name.0.to_ascii_lowercase().as_str(), &args[..]) {
@@ -84,7 +98,7 @@ pub(super) fn plan_window(
         Ok(SortKey {
             target: SortTarget::Column(cols.resolve(&item.expr)?),
             descending: item.desc,
-            nulls_first: false,
+            nulls_first: item.nulls_first,
         })
     });
     Ok(types::Window {
@@ -247,9 +261,10 @@ pub(super) fn window_name(window: &Window<'_>) -> String {
         clauses.push(format!("PARTITION BY {}", keys.join(", ")));
     }
     if !window.order.is_empty() {
-        let keys = window.order.iter().map(|item| match item.desc {
-            true => format!("{} DESC", output_name(&item.expr)),
-            false => output_name(&item.expr),
+        let keys = window.order.iter().map(|item| {
+            let desc = if item.desc { " DESC" } else { "" };
+            let nulls = if item.nulls_first { " NULLS FIRST" } else { "" };
+            format!("{}{desc}{nulls}", output_name(&item.expr))
         });
         clauses.push(format!("ORDER BY {}", keys.collect::<Vec<_>>().join(", ")));
     }

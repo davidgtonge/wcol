@@ -15,6 +15,7 @@ import { coloOnce } from "../colo.ts";
 import { raceTimeout } from "../timeout.ts";
 import { createNodeWasm } from "../wasm.ts";
 import { coordinatorHeartbeat } from "./heartbeat.ts";
+import { refuseScanEdge } from "./reducer.ts";
 import { exportReducerOutput } from "./reducer-export.ts";
 import type { PreparedOutput, ReducerPlacementFacts } from "./types.ts";
 import type { AcceptScanEdgeParams, GraphTaskEnv, HashAttemptParams, PrepareReducerHandle, PrepareReducerParams } from "./types.ts";
@@ -121,9 +122,14 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
   }
 
   async acceptScanEdge(params: AcceptScanEdgeParams): Promise<{ accepted: true }> {
-    await this.started.promise;
-    this.opened.add(params.scanIndex);
-    await this.reducerCall(`/input/${params.scanIndex}`, { method: "PUT", body: params.stream });
+    try {
+      await this.started.promise;
+      this.opened.add(params.scanIndex);
+      await this.reducerCall(`/input/${params.scanIndex}`, { method: "PUT", body: params.stream });
+    } catch (error) {
+      refuseScanEdge(params.stream);
+      throw error;
+    }
     return { accepted: true };
   }
 

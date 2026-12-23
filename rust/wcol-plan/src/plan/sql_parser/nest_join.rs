@@ -1,11 +1,11 @@
 //! A JOIN of a JOIN as a JOIN of a query: the JOIN that is a side of another becomes a query
 //! nested there, and so on inward, so a JOIN joins two tables or queries, and a job runs an inner
-//! one as a step before.
+//! one as a step before; and a JOIN whose rows a subquery reads, as a query nested there.
 
 use super::fuse::{conjunction, conjuncts};
 use super::lower::same_name;
 use super::unnest::{derived, keep_names, source_name};
-use super::walk::{children, visit_mut};
+use super::walk::{children, exprs, exprs_mut, visit_mut};
 use super::{Expr, Ident, Join, Joined, Names, PlanError, Query, SelectItem, Source, Written};
 
 /// `query`'s FROM, where it is a JOIN of a JOIN, with that side a nested query `#j`, its columns
@@ -13,8 +13,9 @@ use super::{Expr, Ident, Join, Joined, Names, PlanError, Query, SelectItem, Sour
 /// WHERE that reads those tables alone goes into it, unless the outer JOIN keeps rows with that
 /// side's columns NULL.
 ///
-/// Which table has a column named without one is not known here, so such a name is refused, but
-/// for an ORDER BY key that is an alias, which it names first.
+/// [`super::qualify`] has named each column of a JOIN as written with its table. A name still
+/// without one may be a column's or an alias's, so it is refused, but for an ORDER BY key that is
+/// an alias, which it names first.
 pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result<(), PlanError> {
     let Query {
         select,
@@ -55,40 +56,13 @@ pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result
     let aliases: Vec<_> = select.iter().filter_map(|item| item.alias).collect();
     let aliased = |expr: &Expr<'a>| matches!(expr, Expr::Ident(name) if named(*name, &aliases));
     keep_names(select, names);
-    let mut columns: Vec<(Expr<'a>, Ident<'a>)> = Vec::new();
-    let mut unnamed = false;
     let exprs = (select.iter_mut().map(|item| &mut item.expr))
         .chain(on)
         .chain(where_)
         .chain(group_by)
         .chain(having)
         .chain((order_by.iter_mut().map(|item| &mut item.expr)).filter(|expr| !aliased(expr)));
-    for expr in exprs {
-        visit_mut(expr, &mut |expr| {
-            match *expr {
-                Expr::Ident(_) => unnamed = true,
-                Expr::Qualified { table, .. } if named(table, &inner) => {
-                    let read = columns.iter().find(|(own, _)| own == expr);
-                    let column = read.map(|(_, name)| *name).unwrap_or_else(|| {
-                        let name = names.add(format!("#j{}", columns.len()));
-                        columns.push((expr.clone(), name));
-                        name
-                    });
-                    *expr = Expr::Qualified {
-                        table: nested,
-                        column,
-                    };
-                }
-                _ => return true,
-            }
-            false
-        });
-    }
-    if unnamed {
-        return Err(PlanError::Unsupported(
-            "a column named without its table in a JOIN of a JOIN",
-        ));
-    }
+    let columns = read_of(exprs, &inner, nested, names)?;
     if columns.is_empty() {
         return Err(PlanError::Unsupported("a JOIN on no column of a JOIN"));
     }
@@ -96,21 +70,169 @@ pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result
     let side = if at == 0 { left } else { right };
     let source = std::mem::replace(&mut side.source, Source::OneRow);
     let mut apart = Written::plain(Vec::new(), source);
-    let selected = columns.into_iter().map(|(expr, name)| SelectItem {
-        expr,
-        alias: Some(name),
-    });
-    (apart.select, apart.where_) = (selected.collect(), conjunction(own));
+    (apart.select, apart.where_) = (columns, conjunction(own));
     nest_join(&mut apart, names)?;
     (side.source, side.alias) = (derived(apart), Some(nested));
     Ok(())
 }
 
+/// `query`, where it reads a JOIN and a subquery in it reads the JOIN's tables, or is an EXISTS,
+/// reading one nested query instead, of the JOIN's rows its plain conjuncts keep: what rewrites a
+/// subquery then has one source to join it to. A `*` names no columns to nest, so it stays.
+pub(super) fn rows_apart<'a>(query: &mut Written<'a>, names: &'a Names) -> Result<(), PlanError> {
+    let star = query.select.iter().any(|item| item.expr == Expr::Star);
+    if star || !matches!(query.from.source, Source::Join(_)) {
+        return Ok(());
+    }
+    let inner = tables_of(&query.from.source, query.alias);
+    let clauses = (query.select.iter().map(|item| &item.expr))
+        .chain(&query.where_)
+        .chain(&query.having)
+        .chain(query.order_by.iter().map(|item| &item.expr));
+    if !clauses.into_iter().any(|expr| nests_reader(expr, &inner)) {
+        return Ok(());
+    }
+    let (own, rest): (Vec<_>, Vec<_>) = (query.where_.take().map_or_else(Vec::new, conjuncts))
+        .into_iter()
+        .partition(|conjunct| reads_only(conjunct, &inner));
+    query.where_ = conjunction(rest);
+    let source = std::mem::replace(&mut query.from.source, Source::OneRow);
+
+    // A query in this one may nest its own rows so, and read these.
+    let nested = names.add(format!("#a{}", names.len()));
+    let aliases: Vec<_> = query.select.iter().filter_map(|item| item.alias).collect();
+    let aliased = |expr: &Expr<'a>| matches!(expr, Expr::Ident(name) if named(*name, &aliases));
+    keep_names(&mut query.select, names);
+    let exprs = exprs_mut(query).into_iter().filter(|expr| !aliased(expr));
+    let columns = read_of(exprs, &inner, nested, names)?;
+    if columns.is_empty() {
+        return Err(PlanError::Unsupported(
+            "an EXISTS that reads no column of the query around it, in one that joins",
+        ));
+    }
+    let mut apart = Written::plain(Vec::new(), source);
+    (apart.select, apart.where_) = (columns, conjunction(own));
+    (query.from.source, query.alias) = (derived(apart), Some(nested));
+    Ok(())
+}
+
+/// Whether `expr` holds an EXISTS, or a subquery that reads a column of `tables`, its reader's.
+pub(super) fn nests_reader(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
+    let reads = match expr {
+        Expr::Exists { .. } => true,
+        Expr::Subquery(query) | Expr::InQuery { query, .. } => {
+            let own = tables_of(&query.query.from.source, query.query.alias);
+            let outer: Vec<_> = (tables.iter().copied())
+                .filter(|table| !named(*table, &own))
+                .collect();
+            exprs(&query.query)
+                .into_iter()
+                .any(|expr| names_one(expr, &outer))
+        }
+        _ => false,
+    };
+    reads || (children(expr).into_iter()).any(|child| nests_reader(child, tables))
+}
+
+/// Whether `expr`, a subquery's in it aside, names a column of one of `tables`.
+fn names_one(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
+    matches!(expr, Expr::Qualified { table, .. } if named(*table, tables))
+        || (children(expr).into_iter()).any(|child| names_one(child, tables))
+}
+
+/// The columns of `tables` that `exprs` read, and the subqueries in them, each read as a column
+/// `#j0`, `#j1`... in `names` of a query `nested` instead: the items it selects.
+fn read_of<'e, 'a: 'e>(
+    exprs: impl Iterator<Item = &'e mut Expr<'a>>,
+    tables: &[Ident<'a>],
+    nested: Ident<'a>,
+    names: &'a Names,
+) -> Result<Vec<SelectItem<'a>>, PlanError> {
+    let mut read = Read {
+        nested,
+        names,
+        columns: Vec::new(),
+    };
+    for expr in exprs {
+        if !read.expr(expr, tables) {
+            return Err(PlanError::Unsupported(
+                "a column named without its table in a JOIN of a JOIN",
+            ));
+        }
+    }
+    Ok(read.columns)
+}
+
+/// [`read_of`] as it goes.
+struct Read<'a> {
+    nested: Ident<'a>,
+    names: &'a Names,
+    columns: Vec<SelectItem<'a>>,
+}
+
+impl<'a> Read<'a> {
+    /// Whether each column `expr` names, a subquery's aside, is named with its table.
+    fn expr(&mut self, expr: &mut Expr<'a>, tables: &[Ident<'a>]) -> bool {
+        let mut qualified = true;
+        visit_mut(expr, &mut |expr| {
+            match expr {
+                Expr::Ident(_) => qualified = false,
+                Expr::Qualified { table, .. } if named(*table, tables) => {
+                    let column = self.column(expr);
+                    *expr = Expr::Qualified {
+                        table: self.nested,
+                        column,
+                    };
+                }
+                Expr::Subquery(query)
+                | Expr::InQuery { query, .. }
+                | Expr::Exists { query, .. } => {
+                    self.query(&mut query.query, tables);
+                    return true;
+                }
+                _ => return true,
+            }
+            false
+        });
+        qualified
+    }
+
+    /// The columns of `tables` that `query`, nested in their reader, reads: those of a table it
+    /// reads itself are its own, as is a column it names without a table.
+    fn query(&mut self, query: &mut Written<'a>, tables: &[Ident<'a>]) {
+        let own = tables_of(&query.from.source, query.alias);
+        let outer: Vec<_> = (tables.iter().copied())
+            .filter(|table| !named(*table, &own))
+            .collect();
+        for expr in exprs_mut(query) {
+            self.expr(expr, &outer);
+        }
+    }
+
+    /// The name of the item that is column `expr`.
+    fn column(&mut self, expr: &Expr<'a>) -> Ident<'a> {
+        let read = self.columns.iter().find(|item| item.expr == *expr);
+        read.and_then(|item| item.alias).unwrap_or_else(|| {
+            let name = self.names.add(format!("#j{}", self.columns.len()));
+            self.columns.push(SelectItem {
+                expr: expr.clone(),
+                alias: Some(name),
+            });
+            name
+        })
+    }
+}
+
 /// The names of the tables and queries `side` joins, or its own.
 pub(super) fn tables<'a>(side: &Joined<'a>) -> Vec<Ident<'a>> {
-    match &side.source {
+    tables_of(&side.source, side.alias)
+}
+
+/// The names of the tables and queries `source` joins, or its own, `alias` if it has one.
+pub(super) fn tables_of<'a>(source: &Source<'a>, alias: Option<Ident<'a>>) -> Vec<Ident<'a>> {
+    match source {
         Source::Join(join) => [tables(&join.left), tables(&join.right)].concat(),
-        source => side.alias.or(source_name(source)).into_iter().collect(),
+        source => alias.or(source_name(source)).into_iter().collect(),
     }
 }
 
@@ -119,7 +241,7 @@ pub(super) fn named(name: Ident<'_>, names: &[Ident<'_>]) -> bool {
 }
 
 /// Whether each name in `expr` is of a column of `tables`, and it reads no subquery.
-fn reads_only(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
+pub(super) fn reads_only(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
     match expr {
         Expr::Qualified { table, .. } => named(*table, tables),
         Expr::Ident(_) | Expr::Subquery(_) | Expr::Exists { .. } | Expr::InQuery { .. } => false,

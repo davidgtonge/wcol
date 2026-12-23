@@ -1,0 +1,27 @@
+/* Every colour of the playground and the site's pages, light and then dark. The system's setting picks one, or the site's toggle (site/theme.js). */
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f7f5f0, #191816);
+  --surface: light-dark(#fdfcf9, #24221f);
+  --ink: light-dark(#1a1a1a, #ece8e0);
+  --muted: light-dark(#5a564e, #aaa499);
+  --line: light-dark(#d8d2c8, #3b3833);
+  --accent: light-dark(#3d5a80, #8fb4e3);
+  --call: light-dark(#7a4e8f, #c9a3dc);
+  --warn: light-dark(#8c5a3c, #dba27c);
+  --ok: light-dark(#4a6b3a, #9dc48a);
+  --bad: light-dark(#b03a2e, #f0887c);
+  --wcol: light-dark(#2f66a8, #5a8fe6);
+  --duckdb: light-dark(#c8691c, #d9772e);
+  --clickhouse: light-dark(#1f8f7a, #22a586);
+  --heat: light-dark(#5a2a6b, #dcb6ec);
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+/* Highlighted code (highlight.ts). */
+.hl-command, .hl-keyword { color: var(--accent); }
+.hl-variable, .hl-call { color: var(--call); }
+.hl-option, .hl-number { color: var(--warn); }
+.hl-string { color: var(--ok); }
+.hl-comment { color: var(--muted); }

@@ -3,7 +3,7 @@
 //! a comparison of two holds.
 
 use super::plan::{casts_to_text, exact_number, expr_to_literal, timestamp, Exact};
-use super::{BinOp, Expr, Ident, PlanError};
+use super::{Expr, Ident, PlanError};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use wcol_data::catalog::TimeUnit;
@@ -138,15 +138,11 @@ fn numbers(left: &Expr<'_>, right: &Expr<'_>) -> Option<Ordering> {
     exact_number(left)?.order(exact_number(right)?)
 }
 
-fn is_double(expr: &Expr<'_>) -> bool {
+/// Whether a number `expr` writes with an exponent makes it a DOUBLE.
+pub(super) fn is_double(expr: &Expr<'_>) -> bool {
     match expr {
         Expr::Number(text) => text.contains(['e', 'E']),
-        // A literal negated.
-        Expr::Binary {
-            op: BinOp::Sub,
-            right,
-            ..
-        } => is_double(right),
+        Expr::Binary { left, right, .. } => is_double(left) || is_double(right),
         _ => false,
     }
 }

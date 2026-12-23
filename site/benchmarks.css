@@ -1,41 +1,25 @@
-/* The Scaling page's charts, and its dark theme: the rest of the site is light only. */
-:root {
-  --heat: #5a2a6b;
-}
+/* The Benchmarks page. */
+h3 { margin: 2rem 0 0.6rem; font-size: 1.08rem; line-height: 1.3; }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --bg: #191816;
-    --surface: #24221f;
-    --ink: #ece8e0;
-    --muted: #aaa499;
-    --line: #3b3833;
-    --accent: #8fb4e3;
-    --wcol: #5a8fe6;
-    --duckdb: #d9772e;
-    --clickhouse: #22a586;
-    --heat: #dcb6ec;
-  }
-  .site-nav { background: var(--bg); border-color: var(--line); }
-  .site-nav a { color: var(--muted); }
-  .site-nav a[aria-current="page"] { color: var(--ink); }
-}
+/* So that the last heading, too, can reach the top, where the contents mark it. */
+@media (min-width: 77rem) { main section:last-of-type { min-height: 85vh; } }
 
+.chart { display: block; width: 100%; max-width: 30rem; margin: 0 auto; }
 .legend { display: flex; flex-wrap: wrap; gap: 0.25rem 1.25rem; font: 0.9rem/1.4 var(--sans); }
 .legend span { display: inline-flex; align-items: center; gap: 0.4rem; }
 .legend svg { width: 1.6rem; }
 
 /* Two panels a row where they fit, one on a phone. */
 .panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); gap: 1.75rem 1.5rem; }
+@media (min-width: 77rem) { .panels { margin-right: -14rem; } } /* wider than the text */
 .panels p { margin: 0; align-self: center; }
 .panels svg { display: block; width: 100%; overflow: visible; }
-.panels text { font: 11px var(--sans); fill: var(--muted); font-variant-numeric: tabular-nums; }
+.chart text, .panels text { font: 11px var(--sans); fill: var(--muted); font-variant-numeric: tabular-nums; }
 .panels .title { font-size: 13px; font-weight: 600; fill: var(--ink); }
 .panels .limit, .panels .value, .panels .end { fill: var(--ink); }
 .panels .value, .panels .end tspan { font-weight: 600; }
-.panels .grid { stroke: var(--line); }
-.panels .turn { stroke: var(--muted); stroke-width: 1.5; }
+.grid { stroke: var(--line); }
+.turn { stroke: var(--muted); stroke-width: 1.5; }
 
 .wcol { --engine: var(--wcol); }
 .duckdb { --engine: var(--duckdb); }

@@ -1000,8 +1000,9 @@ exchanges as for any column. Scan wire version 3.
   columns are computed, and checked, on the rows the first filter keeps, before it drops
   some: like a `CASE` value, an overflow there can fail where DuckDB's would not.
 - Arithmetic (`+`, `-`, `*`, `/`, `%`), `CAST` (or `::`) to INTEGER, BIGINT or DOUBLE,
-  `FLOOR`, `ROUND(x, places)` of a float (half away from zero, as DuckDB's; of an integer it
-  is the integer) and a comparison of two numbers as a value (1 or 0) are number columns
+  `FLOOR`, `ROUND(x, places)` of a float (half away from zero of the value it holds, as
+  DuckDB's: 42.525, held as a little less, gives 42.52; of an integer it is the integer) and a
+  comparison of two numbers as a value (1 or 0) are number columns
   (`kernels/compute/number.rs`): each operand is a column, a table's floats too, a literal
   a constant one, read as a slice of `i64` or `f64` (borrowed, or widened into a buffer the
   column opens with) and computed in one loop chosen outside it. `/` gives a float, as
@@ -1029,6 +1030,12 @@ exchanges as for any column. Scan wire version 3.
 - A rows output (no top-k) keeps its dictionaries past their row group: a derived
   dictionary is shared, as the scanner's are, so its rows keep it too. A row query's
   computed columns are named in its Parquet output by their result names.
+- DuckDB computes a DECIMAL, which a number written with a point is, by its digits, and the
+  scan in a double. `ROUND`, `FLOOR`, `%` and a cast to an integer jump at a boundary, so of a
+  DECIMAL no double holds, such as `x * 0.35`, they are refused, and the refusal says to write
+  `CAST(x AS DOUBLE) * 0.35`, a DOUBLE in both (`sql_parser/plan/decimal.rs`). A comparison
+  is not: `x * 0.35 = 1.05` is false here where `x` is 3. Nor is a jump of such a DECIMAL read
+  from a step's table, which holds a float.
 - `NULLIF(a, b)` and `COALESCE(a, b, ...)` are `CASE`s (`CASE WHEN a <> b THEN a END`,
   `CASE WHEN a IS NOT NULL THEN a ... ELSE z END`); over aggregates they are values the
   finaliser computes, as is `ROUND`.
@@ -1042,7 +1049,7 @@ exchanges as for any column. Scan wire version 3.
   in seconds too, and `extract(minute FROM ...)` the minute of the hour, 0 to 59. The oracle
   reads them in DuckDB as `make_timestamp(seconds * 1e6)`.
 - `EXTRACT(field FROM x)` and `DATE_TRUNC('field', x)` of a DATE or TIMESTAMP
-  (`ColumnExpr::DatePart` and `DateTrunc`, year to second) are number columns too, each a
+  (`ColumnExpr::DatePart` and `DateTrunc`, year to second and the ISO week) are number columns too, each a
   loop over the stored integers knowing how many make a day (`Ticks`): a time field by
   division, a date field by the civil calendar (`wcol_data::date`), before 1970 as after. A
   start is a TIMESTAMP of its input's unit, of a DATE in seconds, which the planner prints as

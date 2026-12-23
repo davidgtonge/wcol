@@ -94,7 +94,7 @@ fn streams(rows: &Side, ports: usize, key: u32) -> Vec<Vec<u8>> {
 }
 
 /// A joined row's columns, in order, `None` NULL: probe key and payload, then for INNER and
-/// LEFT the build key and payload.
+/// LEFT the build key and payload, and for FULL, which has NULLs on either side.
 type Joined = Vec<Option<i64>>;
 
 /// The nested-loop INNER join of `build` and `probe` on `=`: a NULL key matches nothing.
@@ -119,12 +119,21 @@ fn oracle_of(
         let unmatched = pairs.is_empty();
         match kind {
             JoinKind::Inner => rows.extend(pairs),
-            JoinKind::Left if unmatched => rows.push(vec![pk, Some(pv), None, None]),
-            JoinKind::Left => rows.extend(pairs),
+            JoinKind::Left | JoinKind::Full if unmatched => {
+                rows.push(vec![pk, Some(pv), None, None])
+            }
+            JoinKind::Left | JoinKind::Full => rows.extend(pairs),
             JoinKind::Semi if !unmatched => rows.push(vec![pk, Some(pv)]),
             JoinKind::Anti if unmatched => rows.push(vec![pk, Some(pv)]),
             JoinKind::Semi | JoinKind::Anti => {}
         }
+    }
+    if kind == JoinKind::Full {
+        let matches = |bk: Option<i64>, bv| {
+            (probe.iter()).any(|&(pk, pv)| pk.is_some() && pk == bk && residual(pv, bv))
+        };
+        let unmatched = build.iter().filter(|&&(bk, bv)| !matches(bk, bv));
+        rows.extend(unmatched.map(|&(bk, bv)| vec![None, None, bk, Some(bv)]));
     }
     rows.sort_unstable();
     rows
@@ -271,7 +280,7 @@ fn of_kind(mut program: JoinProgram, kind: JoinKind, residual: bool) -> JoinProg
     program
 }
 
-/// LEFT, SEMI and ANTI joins, with and without a residual that rejects some pairs, match a
+/// LEFT, FULL, SEMI and ANTI joins, with and without a residual that rejects some pairs, match a
 /// nested loop: keys absent on either side, NULL keys on both, a build key of many rows, empty
 /// sides, and no key matched at all. INNER with the residual too.
 #[test]
@@ -305,6 +314,7 @@ fn each_kind_of_join_matches_a_nested_loop() {
     let kinds = [
         JoinKind::Inner,
         JoinKind::Left,
+        JoinKind::Full,
         JoinKind::Semi,
         JoinKind::Anti,
     ];
@@ -551,28 +561,37 @@ fn composite_text_and_null_safe_keys_match_a_nested_loop() {
         for kind in [
             JoinKind::Inner,
             JoinKind::Left,
+            JoinKind::Full,
             JoinKind::Semi,
             JoinKind::Anti,
         ] {
+            let pair = |&(pi, ps, pt, _): &Row3, &(bi, bs, bt, _): &Row3| {
+                let int = |v: Option<i64>| v.map(|v| v.to_string());
+                equal(int(pi).as_deref(), int(bi).as_deref(), null_safe[0])
+                    && equal(ps, bs, null_safe[1])
+                    && equal(pt, bt, null_safe[2])
+            };
             let mut want = Vec::new();
-            for &(pi, ps, pt, pv) in &probe {
+            for row in &probe {
+                let (pi, .., pv) = *row;
                 let pairs: Vec<Joined> = (build.iter())
-                    .filter(|&&(bi, bs, bt, _)| {
-                        let int = |v: Option<i64>| v.map(|v| v.to_string());
-                        equal(int(pi).as_deref(), int(bi).as_deref(), null_safe[0])
-                            && equal(ps, bs, null_safe[1])
-                            && equal(pt, bt, null_safe[2])
-                    })
+                    .filter(|build| pair(row, build))
                     .map(|&(bi, _, _, bv)| vec![pi, Some(pv), bi, Some(bv)])
                     .collect();
                 match kind {
                     JoinKind::Inner => want.extend(pairs),
-                    JoinKind::Left if pairs.is_empty() => want.push(vec![pi, Some(pv), None, None]),
-                    JoinKind::Left => want.extend(pairs),
+                    JoinKind::Left | JoinKind::Full if pairs.is_empty() => {
+                        want.push(vec![pi, Some(pv), None, None])
+                    }
+                    JoinKind::Left | JoinKind::Full => want.extend(pairs),
                     JoinKind::Semi if !pairs.is_empty() => want.push(vec![pi, Some(pv)]),
                     JoinKind::Anti if pairs.is_empty() => want.push(vec![pi, Some(pv)]),
                     JoinKind::Semi | JoinKind::Anti => {}
                 }
+            }
+            if kind == JoinKind::Full {
+                let unmatched = (build.iter()).filter(|row| !probe.iter().any(|p| pair(p, row)));
+                want.extend(unmatched.map(|&(bi, .., bv)| vec![None, None, bi, Some(bv)]));
             }
             want.sort_unstable();
             for (build_ports, probe_ports, batch_rows) in [(1, 1, 1024), (2, 3, 4)] {

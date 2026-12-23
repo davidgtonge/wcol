@@ -14,12 +14,21 @@ pub enum TextPred {
     Ne(Arc<[u8]>),
     /// `true`: length 0; `false`: length > 0.
     Empty(bool),
-    InSmall(Vec<Arc<[u8]>>),
-    InSet(FxHashSet<Arc<[u8]>>),
+    In {
+        list: TextList,
+        negated: bool,
+    },
     Like {
         matcher: LikeMatcher,
         negated: bool,
     },
+}
+
+/// An `IN`'s texts, each once: few enough to compare with each in turn, or hashed.
+#[derive(Clone, Debug)]
+pub enum TextList {
+    Small(Vec<Arc<[u8]>>),
+    Set(FxHashSet<Arc<[u8]>>),
 }
 
 #[derive(Clone, Debug)]
@@ -73,15 +82,16 @@ pub fn compile_text_compare(op: CmpOp, text: &str) -> Option<TextPred> {
     })
 }
 
-pub fn compile_text_in(values: &[&str]) -> TextPred {
+pub fn compile_text_in(values: &[&str], negated: bool) -> TextPred {
     let mut list: Vec<Arc<[u8]>> = values.iter().map(|s| Arc::from(s.as_bytes())).collect();
     list.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
     list.dedup_by(|a, b| a == b);
-    match list.len() {
-        0 => TextPred::Never,
-        1..=8 => TextPred::InSmall(list),
-        _ => TextPred::InSet(list.into_iter().collect()),
-    }
+    let list = match list.len() {
+        0 if !negated => return TextPred::Never,
+        0..=8 => TextList::Small(list),
+        _ => TextList::Set(list.into_iter().collect()),
+    };
+    TextPred::In { list, negated }
 }
 
 /// Compile a `LIKE` pattern. As in DuckDB: case-sensitive, no escape character, `%` is any
@@ -162,8 +172,13 @@ pub fn test_bytes(pred: &TextPred, slice: &[u8]) -> bool {
         TextPred::Eq(want) => slice == want.as_ref(),
         TextPred::Ne(want) => slice != want.as_ref(),
         TextPred::Empty(is_empty) => slice.is_empty() == *is_empty,
-        TextPred::InSmall(values) => values.iter().any(|v| v.as_ref() == slice),
-        TextPred::InSet(values) => values.contains(slice),
+        TextPred::In { list, negated } => {
+            let listed = match list {
+                TextList::Small(values) => values.iter().any(|v| v.as_ref() == slice),
+                TextList::Set(values) => values.contains(slice),
+            };
+            listed != *negated
+        }
         TextPred::Like { matcher, negated } => {
             let hit = like_match(matcher, slice);
             if *negated {
@@ -201,14 +216,20 @@ pub fn retain_slices<'a>(
                 slice_of(row).is_some_and(|s| s.is_empty() == is_empty)
             });
         }
-        TextPred::InSmall(values) => {
+        TextPred::In {
+            list: TextList::Small(values),
+            negated,
+        } => {
             crate::mask::retain(mask, |row| {
-                slice_of(row).is_some_and(|s| values.iter().any(|v| v.as_ref() == s))
+                slice_of(row).is_some_and(|s| values.iter().any(|v| v.as_ref() == s) != *negated)
             });
         }
-        TextPred::InSet(values) => {
+        TextPred::In {
+            list: TextList::Set(values),
+            negated,
+        } => {
             crate::mask::retain(mask, |row| {
-                slice_of(row).is_some_and(|s| values.contains(s))
+                slice_of(row).is_some_and(|s| values.contains(s) != *negated)
             });
         }
         TextPred::Like { matcher, negated } => {

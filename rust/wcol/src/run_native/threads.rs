@@ -38,6 +38,8 @@ use std::time::{Duration, Instant};
 
 use wcol_exec::transport::spill::GrowPlan;
 
+use crate::alloc_track;
+
 use super::claims::Claims;
 use super::memory::{Memory, Pool};
 use super::run::{finish, park, start, wake, BadTransition, Enqueue};
@@ -233,18 +235,30 @@ fn start_threads<'scope, W: Write + Send>(
     events: Option<Receiver<Message>>,
 ) -> io::Result<()> {
     if let Some(events) = events {
-        Builder::new().spawn_scoped(scope, move || from_outside(shared, events))?;
+        start_thread(scope, move || from_outside(shared, events))?;
     }
     for thread in 0..threads.io.max(1) {
         let jitter = threads
             .io_jitter
             .map(|(seed, most)| (SplitMix(seed.wrapping_add(thread as u64)), most));
-        Builder::new().spawn_scoped(scope, move || io(shared, jitter))?;
+        start_thread(scope, move || io(shared, jitter))?;
     }
     for _ in 0..threads.workers.max(1) {
-        Builder::new().spawn_scoped(scope, move || work(shared))?;
+        start_thread(scope, move || work(shared))?;
     }
     Ok(())
+}
+
+/// Start a thread of `scope` that runs `run`, once the allocator is ready for it.
+fn start_thread<'scope>(
+    scope: &'scope Scope<'scope, '_>,
+    run: impl FnOnce() + Send + 'scope,
+) -> io::Result<()> {
+    let run = move || {
+        alloc_track::init_thread();
+        run();
+    };
+    Builder::new().spawn_scoped(scope, run).map(drop)
 }
 
 struct Shared<'a, W> {
@@ -629,5 +643,35 @@ impl<W> Host for Worker<'_, '_, W> {
 
     fn cancelled(&self) -> bool {
         self.shared.cancelled.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use std::alloc::{GlobalAlloc, Layout};
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    use mimalloc::MiMalloc;
+
+    use super::start_thread;
+
+    /// Without [`crate::alloc_track::init_thread`] this crashes on macOS and Windows, each time.
+    #[test]
+    fn a_threads_first_allocator_call_may_be_a_realloc_that_fits() {
+        let [layout, fitted] =
+            [4096, 4000].map(|size| Layout::from_size_align(size, 1).expect("a small layout"));
+        // SAFETY: the layout is not empty.
+        let block = AtomicPtr::new(unsafe { MiMalloc.alloc(layout) });
+        std::thread::scope(|scope| {
+            let refit = || {
+                let old = block.load(Ordering::Relaxed);
+                // SAFETY: `old` is `layout`'s, and no other thread uses it until this one ends.
+                let new = unsafe { MiMalloc.realloc(old, layout, fitted.size()) };
+                block.store(new, Ordering::Relaxed);
+            };
+            start_thread(scope, refit).expect("a thread");
+        });
+        // SAFETY: the block is `fitted`'s since the thread ended.
+        unsafe { MiMalloc.dealloc(block.into_inner(), fitted) };
     }
 }

@@ -13,23 +13,26 @@ use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, MAX_GROUP_KEYS};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_predicate::Predicate;
 
-const JOIN_WIRE_VERSION: u8 = 3;
+const JOIN_WIRE_VERSION: u8 = 4;
 
 /// Which rows a join keeps, of the pairs of a build row and a probe row whose keys are equal
 /// and that its residual keeps: those pairs (`Inner`); those, and each probe row of none with
-/// its build columns NULL (`Left`); each probe row of at least one, once (`Semi`); each probe
-/// row of none (`Anti`).
+/// its build columns NULL (`Left`); those of `Left`, and each build row of none with its probe
+/// columns NULL (`Full`); each probe row of at least one, once (`Semi`); each probe row of none
+/// (`Anti`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoinKind {
     Inner,
     Left,
+    Full,
     Semi,
     Anti,
 }
 
-const KINDS: [JoinKind; 4] = [
+const KINDS: [JoinKind; 5] = [
     JoinKind::Inner,
     JoinKind::Left,
+    JoinKind::Full,
     JoinKind::Semi,
     JoinKind::Anti,
 ];

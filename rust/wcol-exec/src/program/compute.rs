@@ -29,7 +29,8 @@ pub enum ArithOp {
     Rem,
 }
 
-/// A field of a date or time, as DuckDB's `EXTRACT` and `DATE_TRUNC` name it.
+/// A field of a date or time, as DuckDB's `EXTRACT` and `DATE_TRUNC` name it. A week is ISO
+/// 8601's: it starts on a Monday, and is its year's first if that year has its Thursday.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DateField {
     Year,
@@ -38,6 +39,7 @@ pub enum DateField {
     Hour,
     Minute,
     Second,
+    Week,
 }
 
 /// What a date or time column counts since 1970-01-01: a DATE's days, or a TIMESTAMP's unit.
@@ -143,7 +145,7 @@ pub enum ColumnExpr {
     Floor { column: u32 },
     /// A float rounded to `places` decimal places, as DuckDB's `round`
     /// ([`crate::program::types::round`]).
-    Round { column: u32, places: u32 },
+    Round { column: u32, places: i32 },
     /// Two numbers' or two texts' comparison as a value: 1 where it holds, 0 where not, NULL
     /// where either is.
     Compare { op: CmpOp, left: u32, right: u32 },
@@ -355,13 +357,14 @@ const CASTS: [CastTo; 7] = [
     CastTo::Date(TimeUnit::Micros),
     CastTo::Date(TimeUnit::Nanos),
 ];
-const FIELDS: [DateField; 6] = [
+const FIELDS: [DateField; 7] = [
     DateField::Year,
     DateField::Month,
     DateField::Day,
     DateField::Hour,
     DateField::Minute,
     DateField::Second,
+    DateField::Week,
 ];
 /// A [`Ticks`] by its place: days, then each [`TimeUnit`].
 const TICKS: [Ticks; 5] = [
@@ -469,7 +472,7 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
         &ColumnExpr::Round { column, places } => {
             out.push(ROUND);
             push_var(out, u64::from(column));
-            push_var(out, u64::from(places));
+            push_var(out, u64::from(places as u32));
         }
         &ColumnExpr::Compare { op, left, right } => {
             out.push(COMPARE);
@@ -592,7 +595,7 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
         },
         ROUND => ColumnExpr::Round {
             column: read_var_u32(cur)?,
-            places: read_var_u32(cur)?,
+            places: read_var_u32(cur)? as i32,
         },
         COMPARE => ColumnExpr::Compare {
             op: decode_cmp(cur)?,
@@ -703,7 +706,7 @@ mod tests {
             },
             ColumnExpr::Round {
                 column: 3,
-                places: 2,
+                places: -2,
             },
             ColumnExpr::MapText {
                 text: 3,

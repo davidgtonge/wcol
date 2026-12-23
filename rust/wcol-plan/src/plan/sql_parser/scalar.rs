@@ -1,17 +1,19 @@
 //! Correlated scalar subqueries, `(SELECT AVG(r.x) FROM r WHERE r.k = o.k AND p)` in a query
 //! that reads `o`, each made a column of what that query reads, by a rule each: a grouped
 //! query's are nested apart from its groups ([`groups_apart`]), an EXISTS on an inequality
-//! compares the greatest or least of its rows ([`extremes`]), and a subquery of the table whose
-//! groups `o` holds is fused with them ([`fused`]). A pure rewrite of the syntax tree, which
-//! [`super::unnest`] applies.
+//! compares the greatest or least of its rows ([`extremes`]), a subquery of the table whose
+//! groups `o` holds is fused with them ([`fused`]), and any other is joined to `o`
+//! ([`super::beside`]). A pure rewrite of the syntax tree, which [`super::unnest`] applies.
 
+use super::beside::beside;
 use super::fuse::{conjunction, conjuncts, fuse, unalias, Branch, Keep, Nulls};
 use super::inline::{grouped, has_window};
-use super::plan::output_name;
+use super::lower::qualified;
+use super::plan::{has_aggregate, output_name};
 use super::split::{column, is_alias, nest};
 use super::unnest::{
     column_of, correlate, covers, derived, hidden, nests, outer_column, output_expr, reads,
-    resolve, source_name, Correlated, Ctes, NOT_EQUAL,
+    resolve, sided, source_name, Correlated, Ctes,
 };
 use super::walk::{children, children_mut, visit_all, visit_mut};
 use super::{
@@ -21,15 +23,15 @@ use wcol_predicate::CmpOp;
 
 /// The most groups a subquery is told to read alone ([`first_groups`]): each scan of it holds
 /// their keys as a list, which texts must fit in too.
-const FIRST_GROUPS: u64 = 4096;
+pub(super) const FIRST_GROUPS: u64 = 4096;
 
 /// A correlated subquery of aggregates, which is one row for each of its reader's.
-struct Lookup<'a> {
-    /// Its reader's columns.
-    columns: Vec<Ident<'a>>,
+pub(super) struct Lookup<'a> {
+    /// The expressions of its reader's columns it equates with some of its own rows'.
+    pub outer: Vec<Expr<'a>>,
     /// Its rows grouped by what those equal, selecting its aggregates, each under a name of its
     /// own.
-    groups: Written<'a>,
+    pub groups: Written<'a>,
     /// Its value for a group, reading those names.
     value: Expr<'a>,
 }
@@ -56,27 +58,81 @@ pub(super) fn scalars<'a>(
     if found.is_empty() {
         return Ok(());
     }
+    let of_groups = (query.select.iter().map(|item| &item.expr))
+        .chain(&query.having)
+        .chain(query.order_by.iter().map(|item| &item.expr))
+        .any(|expr| of_group(expr, outer));
+    if grouped(query) && of_groups {
+        return Err(PlanError::Unsupported(
+            "a grouped query's correlated subquery but on its keys, each under its own name",
+        ));
+    }
     let lookups = (found.iter().enumerate())
-        .map(|(at, subquery)| lookup(subquery, outer, at, names))
+        .map(|(at, subquery)| lookup(subquery, outer, at, ctes, names))
         .collect::<Result<Vec<_>, _>>()?;
-    let read = fused(query, &lookups, ctes).ok_or(PlanError::Unsupported(
-        "a correlated subquery but of the table whose groups its reader reads, on their keys",
-    ))?;
     let own = resolve(&query.from.source, ctes).map_or(&[][..], |own| &own.select);
     query.select = named(&query.select, own, outer, names)?;
+    let (mut grouped, mut apart): (Vec<_>, Vec<_>) =
+        (lookups.iter()).partition(|lookup| fused(query, &[lookup], ctes).is_some());
+    let read = fused(query, &grouped, ctes);
+    if read.is_none() {
+        apart.append(&mut grouped);
+    }
     visit_all(query, &mut |expr| {
         let at = correlated(expr, outer).and_then(|own| found.iter().position(|q| q == own));
         if let Some(at) = at {
-            *expr = lookups[at].value.clone();
+            let joined = apart
+                .iter()
+                .any(|lookup| std::ptr::eq(*lookup, &lookups[at]));
+            *expr = match joined {
+                true => or_zero(&lookups[at]),
+                false => lookups[at].value.clone(),
+            };
         }
         at.is_none()
     });
-    (query.from.source, query.alias) = (derived(read), Some(outer));
-    Ok(())
+    if let Some(read) = read {
+        (query.from.source, query.alias) = (derived(read), Some(outer));
+    }
+    if apart.is_empty() {
+        return Ok(());
+    }
+    beside(query, outer, &apart, ctes, names).ok_or(PlanError::Unsupported(
+        "correlated subqueries of several sources or on several keys in one query",
+    ))
+}
+
+/// `lookup`'s value where its reader may have no row of its groups: a COUNT is then 0.
+fn or_zero<'a>(lookup: &Lookup<'a>) -> Expr<'a> {
+    let count = |name: Ident<'a>| {
+        let named = |item: &&SelectItem<'a>| item.alias == Some(name);
+        let item = lookup.groups.select.iter().find(named);
+        item.is_some_and(|item| {
+            matches!(
+                item.expr,
+                Expr::Agg {
+                    func: AggFn::Count,
+                    ..
+                }
+            )
+        })
+    };
+    let mut value = lookup.value.clone();
+    visit_mut(&mut value, &mut |expr| {
+        if matches!(*expr, Expr::Ident(name) if count(name)) {
+            *expr = Expr::Call {
+                name: Ident("coalesce"),
+                args: vec![expr.clone(), Expr::Int(0)],
+            };
+            return false;
+        }
+        true
+    });
+    value
 }
 
 /// The scalar subquery `expr` is, where it reads the query named `outer`.
-fn correlated<'e, 'a>(expr: &'e Expr<'a>, outer: Ident<'a>) -> Option<&'e Written<'a>> {
+pub(super) fn correlated<'e, 'a>(expr: &'e Expr<'a>, outer: Ident<'a>) -> Option<&'e Written<'a>> {
     match expr {
         Expr::Subquery(Subquery { query, .. }) if !outer_columns(query, outer).is_empty() => {
             Some(query)
@@ -103,7 +159,7 @@ fn outer_columns<'a>(inner: &Written<'a>, outer: Ident<'a>) -> Vec<Ident<'a>> {
 
 /// `select`, its `*` as the columns `own` names, and each item that holds a subquery correlated
 /// with the query named `outer` under the name it has as written.
-fn named<'a>(
+pub(super) fn named<'a>(
     select: &[SelectItem<'a>],
     own: &[SelectItem<'a>],
     outer: Ident<'a>,
@@ -133,21 +189,25 @@ fn named<'a>(
 
 /// `subquery`, the statement's correlated one numbered `at` in its reader named `outer`: a query
 /// of aggregates over the rows that equal the reader's columns, `COUNT`'s 0 and any other NULL
-/// where there are none. One that may give a row more, or fewer, than that is refused.
+/// where there are none; or a query of the one row it may find ([`at_most_one`]), as the MAX of
+/// it. Any other, which may give a row more, is refused.
 fn lookup<'a>(
     subquery: &Written<'a>,
     outer: Ident<'a>,
     at: usize,
+    ctes: &Ctes<'a>,
     names: &'a Names,
 ) -> Result<Lookup<'a>, PlanError> {
     let Correlated {
-        columns,
+        outer: of_outer,
         keys,
         residual,
         query: mut groups,
     } = correlate(subquery, outer);
-    if !residual.is_empty() {
-        return Err(NOT_EQUAL);
+    if !residual.is_empty() || keys.is_empty() {
+        return Err(PlanError::Unsupported(
+            "a correlated subquery but on equalities with the outer query's columns",
+        ));
     }
     let cut = groups.offset.is_some_and(|rows| rows > 0) || groups.limit == Some(0);
     let grouped = !groups.group_by.is_empty() || groups.having.is_some() || groups.distinct;
@@ -159,7 +219,15 @@ fn lookup<'a>(
     let [item] = groups.select.as_slice() else {
         return Err(PlanError::Invalid("a subquery of other than one column"));
     };
-    let (value, aggregates) = over_aggregates(item.expr.clone(), at, names);
+    let value = match has_aggregate(&item.expr) || !at_most_one(&groups, &keys, ctes) {
+        true => item.expr.clone(),
+        false => Expr::Agg {
+            func: AggFn::Max,
+            distinct: false,
+            arg: Box::new(item.expr.clone()),
+        },
+    };
+    let (value, aggregates) = over_aggregates(value, at, names);
     // Besides its aggregates the value reads its reader's columns alone.
     let own = |expr: &Expr<'a>| match expr {
         Expr::Ident(name) => !aggregates.iter().any(|item| item.alias == Some(*name)),
@@ -168,7 +236,7 @@ fn lookup<'a>(
     };
     if aggregates.is_empty() || reads(&value, &own) {
         return Err(PlanError::Unsupported(
-            "a correlated subquery but of aggregates, which alone give one row",
+            "a correlated subquery that may give more than one row",
         ));
     }
     (groups.select, groups.group_by) = (aggregates, keys);
@@ -179,10 +247,44 @@ fn lookup<'a>(
         ));
     }
     Ok(Lookup {
-        columns,
+        outer: of_outer,
         groups,
         value,
     })
+}
+
+/// Whether `rows`, a subquery's, are at most one for each value of `keys`: those of a grouped
+/// query, or a DISTINCT one, each of whose keys `keys` holds or `rows` equates with a constant.
+fn at_most_one<'a>(rows: &Written<'a>, keys: &[Expr<'a>], ctes: &Ctes<'a>) -> bool {
+    let name = rows.alias.or(source_name(&rows.from.source));
+    let Some((read, name)) = resolve(&rows.from.source, ctes).zip(name) else {
+        return false;
+    };
+    let mut uncut = read.clone();
+    (uncut.offset, uncut.limit, uncut.from.with) = (None, None, Vec::new());
+    let Some(groups) = Branch::of(uncut) else {
+        return false;
+    };
+    let constant = |expr: &Expr<'a>| matches!(expr, Expr::Int(_) | Expr::Number(_) | Expr::Str(_));
+    let fixed = |conjunct| match conjunct {
+        Expr::Compare {
+            op: CmpOp::Eq,
+            left,
+            right,
+        } if constant(&right) => Some(*left),
+        Expr::Compare {
+            op: CmpOp::Eq,
+            left,
+            right,
+        } if constant(&left) => Some(*right),
+        _ => None,
+    };
+    let filter = rows.where_.clone().map_or_else(Vec::new, conjuncts);
+    let found: Vec<Expr<'a>> = (filter.into_iter().filter_map(fixed))
+        .chain(keys.iter().cloned())
+        .filter_map(|key| output_expr(&groups, column_of(&key, name)?))
+        .collect();
+    groups.keys.iter().all(|key| found.contains(key))
 }
 
 /// `value` over its aggregates, each read by a name in `names` for the statement's correlated
@@ -216,7 +318,9 @@ fn over_aggregates<'a>(
 /// table on the groups' keys: both one grouped query. A NULL key has none of a subquery's rows.
 /// Where only the first groups in some order are read, those cut before `query` reads them or by
 /// `query`, the grouped query reads their rows alone ([`first_groups`]).
-fn fused<'a>(query: &Written<'a>, lookups: &[Lookup<'a>], ctes: &Ctes<'a>) -> Option<Written<'a>> {
+fn fused<'a>(query: &Written<'a>, lookups: &[&Lookup<'a>], ctes: &Ctes<'a>) -> Option<Written<'a>> {
+    lookups.first()?;
+    let name = query.alias.or(source_name(&query.from.source))?;
     let mut groups = resolve(&query.from.source, ctes)?.clone();
     let (offset, limit) = (groups.offset.take(), groups.limit.take());
     let groups = Branch::of(groups).filter(|_| !hidden(&query.from.source, ctes))?;
@@ -227,10 +331,10 @@ fn fused<'a>(query: &Written<'a>, lookups: &[Lookup<'a>], ctes: &Ctes<'a>) -> Op
             .map(|order| (order, limit.saturating_add(offset.unwrap_or(0)))),
     };
     let first = first.and_then(|(order, rows)| first_groups(&groups, order, rows));
-    let on_groups = |lookup: &Lookup<'a>| {
+    let on_groups = |lookup: &&Lookup<'a>| {
         let branch = Branch::of(lookup.groups.clone())?;
-        let columns = lookup.columns.iter();
-        let columns: Option<Vec<_>> = columns.map(|own| output_expr(&groups, *own)).collect();
+        let column = |own| output_expr(&groups, column_of(own, name)?);
+        let columns: Option<Vec<_>> = lookup.outer.iter().map(column).collect();
         (columns? == branch.keys && covers(&branch.keys, &groups)).then_some((branch, Keep::Either))
     };
     let own = lookups.iter().map(on_groups).collect::<Option<Vec<_>>>()?;
@@ -311,6 +415,64 @@ fn in_full<'a>(order: &[OrderItem<'a>], select: &[SelectItem<'a>]) -> Option<Vec
     order.iter().map(key).collect()
 }
 
+/// `query`'s WHERE, each `x [NOT] IN (SELECT r.y FROM r WHERE p)` of it whose `p` reads `query`'s
+/// rows as the `[NOT] EXISTS` it is: IN where such a row's `y` equals `x`, and NOT IN where none's
+/// does, nor may, `x` or `y` being NULL.
+pub(super) fn sets_as_exists(query: &mut Written<'_>) {
+    let Some(outer) = query.alias.or(source_name(&query.from.source)) else {
+        return;
+    };
+    let all = query.where_.take().map_or_else(Vec::new, conjuncts);
+    let rewritten = all.into_iter().map(|conjunct| match &conjunct {
+        Expr::InQuery {
+            left,
+            query: Subquery { query: set, .. },
+            negated,
+        } if !outer_columns(set, outer).is_empty() => {
+            set_as_exists(left, set, outer, *negated).unwrap_or(conjunct)
+        }
+        _ => conjunct,
+    });
+    query.where_ = conjunction(rewritten.collect());
+}
+
+/// [`sets_as_exists`] of `left` and one `set`; `None` where the set is not of its WHERE's rows.
+fn set_as_exists<'a>(
+    left: &Expr<'a>,
+    set: &Written<'a>,
+    outer: Ident<'a>,
+    negated: bool,
+) -> Option<Expr<'a>> {
+    let [item] = set.select.as_slice() else {
+        return None;
+    };
+    if grouped(set) || set.limit.is_some() || set.offset.is_some() {
+        return None;
+    }
+    let (left, value) = (qualified(left.clone(), outer), item.expr.clone());
+    let equal = Expr::Compare {
+        op: CmpOp::Eq,
+        left: Box::new(value.clone()),
+        right: Box::new(left.clone()),
+    };
+    let unknown = [is_null(value), is_null(left)];
+    let either = |left, right| Expr::Or(Box::new(left), Box::new(right));
+    let found = match negated {
+        false => equal,
+        true => unknown.into_iter().fold(equal, either),
+    };
+    let mut rows = set.clone();
+    (rows.distinct, rows.order_by) = (false, Vec::new());
+    rows.where_ = conjunction(rows.where_.into_iter().chain([found]).collect());
+    Some(Expr::Exists {
+        query: Subquery {
+            id: 0,
+            query: Box::new(rows),
+        },
+        negated,
+    })
+}
+
 /// `query`'s WHERE, each `EXISTS (SELECT ... FROM r WHERE r.k = o.k AND p AND r.x > o.y)` of it,
 /// correlated on one inequality besides equalities, as `(SELECT MAX(r.x) ...) > o.y`, or MIN for
 /// `<`: it holds of some such row where it holds of the greatest, and is NULL, as good as false,
@@ -333,27 +495,15 @@ pub(super) fn extremes(query: &mut Written<'_>) {
 /// [`extremes`] of one EXISTS of `inner`, or NOT EXISTS.
 fn extreme<'a>(inner: &Written<'a>, outer: Ident<'a>, negated: bool) -> Option<Expr<'a>> {
     let Correlated {
-        residual,
+        outer: of_outer,
         keys,
-        columns,
+        residual,
         query: mut rows,
     } = correlate(inner, outer);
-    let [Expr::Compare { op, left, right }] = residual.as_slice() else {
+    let [compared] = residual.as_slice() else {
         return None;
     };
-    let of_outer = |expr: &Expr<'a>| outer_column(inner, outer, expr).is_some();
-    let of_inner = |expr: &Expr<'a>| {
-        matches!(expr, Expr::Ident(_) | Expr::Qualified { .. }) && !of_outer(expr) || nests(expr)
-    };
-    let sided =
-        |own: &Expr<'a>, other: &Expr<'a>| !reads(own, &of_outer) && !reads(other, &of_inner);
-    let (own, op, other) = if sided(left, right) {
-        (left, *op, right)
-    } else if sided(right, left) {
-        (right, op.mirror(), left)
-    } else {
-        return None;
-    };
+    let (op, own, other) = sided(inner, outer, compared)?;
     let func = match op {
         CmpOp::Gt | CmpOp::GtEq => AggFn::Max,
         CmpOp::Lt | CmpOp::LtEq => AggFn::Min,
@@ -361,27 +511,21 @@ fn extreme<'a>(inner: &Written<'a>, outer: Ident<'a>, negated: bool) -> Option<E
     };
     let cut = rows.offset.is_some_and(|rows| rows > 0) || rows.limit == Some(0);
     // A value of the whole table that may be NULL is a literal, which no scan tests.
-    let untested = negated && columns.is_empty();
+    let untested = negated && keys.is_empty();
     if cut || untested || rows.distinct || grouped(&rows) {
         return None;
     }
-    let equalities = columns
-        .into_iter()
-        .zip(keys)
-        .map(|(column, key)| Expr::Compare {
-            op: CmpOp::Eq,
-            left: Box::new(key),
-            right: Box::new(Expr::Qualified {
-                table: outer,
-                column,
-            }),
-        });
+    let equalities = (of_outer.into_iter().zip(keys)).map(|(own, key)| Expr::Compare {
+        op: CmpOp::Eq,
+        left: Box::new(key),
+        right: Box::new(own),
+    });
     rows.where_ = conjunction(equalities.chain(rows.where_.take()).collect());
     rows.select = vec![SelectItem {
         expr: Expr::Agg {
             func,
             distinct: false,
-            arg: own.clone(),
+            arg: Box::new(own.clone()),
         },
         alias: None,
     }];
@@ -393,13 +537,13 @@ fn extreme<'a>(inner: &Written<'a>, outer: Ident<'a>, negated: bool) -> Option<E
     let compare = |op| Expr::Compare {
         op,
         left: Box::new(most.clone()),
-        right: other.clone(),
+        right: Box::new(other.clone()),
     };
     Some(match negated {
         false => compare(op),
         true => {
             let either = |left, right| Expr::Or(Box::new(left), Box::new(right));
-            let none = either(is_null(most.clone()), is_null((**other).clone()));
+            let none = either(is_null(most.clone()), is_null(other.clone()));
             either(none, compare(op.negated()))
         }
     })
@@ -456,13 +600,27 @@ pub(super) fn groups_apart<'a>(query: &Written<'a>, names: &'a Names) -> Option<
     Some(apart)
 }
 
+/// The columns of a query named `outer` that `expr`, a value, IN or EXISTS subquery in it, reads.
+fn group_columns<'a>(expr: &Expr<'a>, outer: Ident<'a>) -> Vec<Ident<'a>> {
+    match expr {
+        Expr::Subquery(subquery)
+        | Expr::InQuery {
+            query: subquery, ..
+        }
+        | Expr::Exists {
+            query: subquery, ..
+        } => outer_columns(&subquery.query, outer),
+        _ => Vec::new(),
+    }
+}
+
 /// Whether `expr`, of a grouped query named `outer`, holds a subquery correlated with its groups,
 /// not with the rows an aggregate reads.
 fn of_group<'a>(expr: &Expr<'a>, outer: Ident<'a>) -> bool {
     match expr {
         Expr::Agg { .. } => false,
         _ => {
-            correlated(expr, outer).is_some()
+            !group_columns(expr, outer).is_empty()
                 || children(expr)
                     .into_iter()
                     .any(|child| of_group(child, outer))
@@ -479,8 +637,9 @@ fn lift_groups<'a>(
     inner: &mut Vec<SelectItem<'a>>,
     names: &'a Names,
 ) -> Option<()> {
-    if let Some(subquery) = correlated(expr, outer) {
-        for name in outer_columns(subquery, outer) {
+    let read = group_columns(expr, outer);
+    if !read.is_empty() {
+        for name in read {
             let key = (query.group_by.iter()).find(|key| column_of(key, outer) == Some(name))?;
             match inner.iter().find(|item| item.alias == Some(name)) {
                 Some(item) => {
@@ -492,12 +651,17 @@ fn lift_groups<'a>(
                 }),
             }
         }
-        return Some(());
+        return (children_mut(expr).into_iter())
+            .try_for_each(|part| lift_groups(part, query, outer, inner, names));
     }
-    if matches!(
-        expr,
-        Expr::Int(_) | Expr::Number(_) | Expr::Str(_) | Expr::Null
-    ) {
+    let of_rows = |expr: &Expr<'a>| {
+        nests(expr)
+            || matches!(
+                expr,
+                Expr::Ident(_) | Expr::Qualified { .. } | Expr::Agg { .. }
+            )
+    };
+    if !reads(expr, &of_rows) {
         return Some(());
     }
     if of_group(expr, outer) {
@@ -510,7 +674,7 @@ fn lift_groups<'a>(
 }
 
 /// `expr IS NULL`.
-fn is_null(expr: Expr<'_>) -> Expr<'_> {
+pub(super) fn is_null(expr: Expr<'_>) -> Expr<'_> {
     Expr::IsNull {
         left: Box::new(expr),
         negated: false,

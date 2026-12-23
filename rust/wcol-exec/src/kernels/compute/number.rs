@@ -355,39 +355,38 @@ fn date_part(
     let (unit, of) = match field {
         DateField::Hour => (3600, 24),
         DateField::Minute => (60, 60),
-        _ => (1, 60),
-    };
-    match field {
-        DateField::Year | DateField::Month | DateField::Day => {
-            let at = field as usize;
-            checked(one, out, nulls, kept, |x, _| {
-                let (year, month, day) = civil_from_days(x.div_euclid(per_day));
-                Some([year, month, day][at])
+        DateField::Second => (1, 60),
+        // One loop for the fields of a day: which of them it is costs a row little.
+        _ => {
+            return checked(one, out, nulls, kept, |x, _| {
+                Some(day_part(field, x.div_euclid(per_day)))
             })
         }
-        DateField::Week => checked(one, out, nulls, kept, |x, _| {
-            let thursday = monday(x.div_euclid(per_day)) + 3;
-            Some((day_of_year(thursday) - 1) / 7 + 1)
-        }),
-        DateField::Quarter => checked(one, out, nulls, kept, |x, _| {
-            let (_, month, _) = civil_from_days(x.div_euclid(per_day));
-            Some((month - 1) / 3 + 1)
-        }),
-        DateField::DayOfWeek => checked(one, out, nulls, kept, |x, _| {
-            Some(days_since_monday(x.div_euclid(per_day) + 1))
-        }),
-        DateField::IsoDayOfWeek => checked(one, out, nulls, kept, |x, _| {
-            Some(days_since_monday(x.div_euclid(per_day)) + 1)
-        }),
-        DateField::DayOfYear => checked(one, out, nulls, kept, |x, _| {
-            Some(day_of_year(x.div_euclid(per_day)))
-        }),
-        _ if per_second == 0 => checked(one, out, nulls, kept, |_, _| Some(0)),
+    };
+    if per_second == 0 {
+        return checked(one, out, nulls, kept, |_, _| Some(0));
+    }
+    let unit = unit * per_second;
+    checked(one, out, nulls, kept, |x, _| {
+        Some(x.rem_euclid(per_day) / unit % of)
+    })
+}
+
+/// The `field` of `day`, counted from 1970-01-01, that its time does not change.
+fn day_part(field: DateField, day: i64) -> i64 {
+    match field {
+        DateField::Week => (day_of_year(monday(day) + 3) - 1) / 7 + 1,
+        DateField::DayOfWeek => days_since_monday(day + 1),
+        DateField::IsoDayOfWeek => days_since_monday(day) + 1,
+        DateField::DayOfYear => day_of_year(day),
         _ => {
-            let unit = unit * per_second;
-            checked(one, out, nulls, kept, |x, _| {
-                Some(x.rem_euclid(per_day) / unit % of)
-            })
+            let (year, month, day) = civil_from_days(day);
+            match field {
+                DateField::Year => year,
+                DateField::Quarter => (month - 1) / 3 + 1,
+                DateField::Month => month,
+                _ => day,
+            }
         }
     }
 }
@@ -403,45 +402,41 @@ fn date_trunc(
     per_day: i64,
 ) -> Option<usize> {
     let per_second = per_day / 86_400;
-    let step = per_second
-        * match field {
-            DateField::Hour => 3600,
-            DateField::Minute => 60,
-            _ => 1,
-        };
     let scale = if per_day == 1 { 86_400 } else { 1 };
-    match field {
-        DateField::Year | DateField::Quarter | DateField::Month => {
-            let months = match field {
-                DateField::Year => 12,
-                DateField::Quarter => 3,
-                _ => 1,
-            };
-            checked(one, out, nulls, kept, |x, _| {
-                let (year, month, _) = civil_from_days(x.div_euclid(per_day));
-                let day = days_from_civil(year, month - (month - 1) % months, 1);
-                day.checked_mul(per_day)?.checked_mul(scale)
-            })
-        }
-        // A day's number in its week or year starts with the day.
-        DateField::Day | DateField::DayOfWeek | DateField::IsoDayOfWeek | DateField::DayOfYear => {
-            checked(one, out, nulls, kept, |x, _| {
-                x.div_euclid(per_day)
+    let step = match field {
+        DateField::Hour => 3600,
+        DateField::Minute => 60,
+        DateField::Second => 1,
+        _ => {
+            return checked(one, out, nulls, kept, |x, _| {
+                first_day(field, x.div_euclid(per_day))
                     .checked_mul(per_day)?
                     .checked_mul(scale)
             })
         }
-        DateField::Week => checked(one, out, nulls, kept, |x, _| {
-            monday(x.div_euclid(per_day))
-                .checked_mul(per_day)?
-                .checked_mul(scale)
-        }),
-        // A date's time fields leave the date as it is.
-        _ if per_second == 0 => checked(one, out, nulls, kept, |x, _| x.checked_mul(scale)),
-        _ => checked(one, out, nulls, kept, |x, _| {
-            x.div_euclid(step).checked_mul(step)
-        }),
+    };
+    // A date's time fields leave the date as it is.
+    if per_second == 0 {
+        return checked(one, out, nulls, kept, |x, _| x.checked_mul(scale));
     }
+    let step = step * per_second;
+    checked(one, out, nulls, kept, |x, _| {
+        x.div_euclid(step).checked_mul(step)
+    })
+}
+
+/// The day, counted from 1970-01-01, on which the `field` that `day` is in starts. A day's number
+/// in its week or year starts with the day.
+fn first_day(field: DateField, day: i64) -> i64 {
+    let months = match field {
+        DateField::Year => 12,
+        DateField::Quarter => 3,
+        DateField::Month => 1,
+        DateField::Week => return monday(day),
+        _ => return day,
+    };
+    let (year, month, _) = civil_from_days(day);
+    days_from_civil(year, month - (month - 1) % months, 1)
 }
 
 /// The Monday of the week that `day`, counted from Thursday 1970-01-01, is in.

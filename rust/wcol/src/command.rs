@@ -1,4 +1,5 @@
-//! Run one SQL query over a Parquet file on the native host (`docs/native-host.md` stage 3).
+//! The `wcol` command: run one SQL query over a Parquet file on the native host
+//! (`docs/native-host.md` stage 3). The binary and the npm package's `wcol` both call [`run`].
 //!
 //! ```text
 //! cargo run --release -p wcol -- \
@@ -27,17 +28,12 @@ use std::io::Write;
 use std::time::Instant;
 
 use serde_json::{Map, Value};
-use wcol::alloc_track;
-use wcol::native_job::default_scans;
-use wcol::query::{Limits, Query, Table};
-use wcol::run_native::{Executor, Order, Threads};
-use wcol::usable_memory::{budget_of, usable_memory};
 
-/// mimalloc, which `native_bench` measures; built with `alloc-track-native`, the counting
-/// allocator that wraps it (`wcol::alloc_track`) is the global one instead.
-#[cfg(not(feature = "alloc-track-native"))]
-#[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+use crate::alloc_track;
+use crate::native_job::default_scans;
+use crate::query::{Limits, Query, Table};
+use crate::run_native::{Executor, Order, Threads};
+use crate::usable_memory::{budget_of, usable_memory};
 
 /// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.
 const ROW_CAP: u32 = 100_000;
@@ -56,8 +52,7 @@ struct Args {
     types: Map<String, Value>,
 }
 
-fn parse_args() -> Result<Args, String> {
-    let mut args = std::env::args().skip(1);
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut positional = Vec::new();
     let mut table = "hits".to_string();
     let mut threads = None;
@@ -127,7 +122,7 @@ fn default_budget(share: u64) -> Result<u64, String> {
 }
 
 /// Run the query and write its answer to `out`, then its time to stderr.
-fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
+fn answer(args: &Args, out: &mut impl Write) -> Result<(), String> {
     let started = Instant::now();
     let table = Table {
         name: args.table.clone(),
@@ -158,14 +153,19 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
     Ok(())
 }
 
-fn main() {
-    let ran = parse_args().and_then(|args| {
+/// Run the command with `args`, what follows its name: the process's exit code. It has the
+/// process to itself, whose standard output and error it writes to.
+pub fn run(args: impl Iterator<Item = String>) -> u8 {
+    let ran = parse_args(args).and_then(|args| {
         alloc_track::fit_pages_to_budget(Some(args.budget));
-        run(&args, &mut std::io::stdout().lock())
+        answer(&args, &mut std::io::stdout().lock())
     });
-    if let Err(why) = ran {
-        eprintln!("{why}");
-        std::process::exit(1);
+    match ran {
+        Ok(()) => 0,
+        Err(why) => {
+            eprintln!("{why}");
+            1
+        }
     }
 }
 

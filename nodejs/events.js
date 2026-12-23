@@ -75,7 +75,6 @@ export async function* events(request, signal) {
           yield event;
           break;
         case 'columns':
-        case 'json':
           yield event;
           break;
         default:

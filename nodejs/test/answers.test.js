@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
-import { events } from '../events.js';
 import { query } from '../index.js';
+import { wcol } from './command.js';
 import { FEATURES, HITS } from './files.js';
 
 const ROOT = join(import.meta.dirname, '../..');
@@ -31,10 +31,14 @@ const clickbench = readFileSync(join(ROOT, 'clickbench/wcol/queries.sql'), 'utf8
   .split('\n')
   .map((sql, n) => ({ id: `Q${n}`, file: HITS, sql, types: CLICKBENCH }));
 
-/** The JSON's parsed answer, all of its rows. */
+/** The JSON's parsed answer, all of its rows, or an error that says what the command said. */
 async function json({ file, sql, types }) {
-  const request = { table: 'hits', files: [file], types, sql, threads, memory, rowCap: 0 };
-  for await (const [, text] of events(request, undefined)) return JSON.parse(text);
+  const limits = ['--row-cap', '0', '--threads', `${threads}`, '--memory', `${memory}`];
+  const typed = Object.entries(types).map(([column, type]) => `${column}=${type}`);
+  if (typed.length > 0) limits.push('--types', typed.join());
+  const { status, stdout, stderr } = await wcol(file, sql, ...limits);
+  if (status !== 0) throw new Error(stderr.trimEnd());
+  return JSON.parse(stdout);
 }
 
 /** A number that a double may not hold is text in the JSON. */
@@ -153,8 +157,8 @@ for (const [name, queries] of Object.entries(lists)) {
       test(`${asked.id}`, async () => {
         const [theirs, ours] = await Promise.allSettled([json(asked), both(asked)]);
         if (theirs.status === 'rejected') {
-          assert.equal(ours.reason?.code, theirs.reason.code, asked.sql);
-          assert.notEqual(theirs.reason.code, 'WCOL_BUG', theirs.reason.message);
+          assert.equal(ours.reason?.message, theirs.reason.message, asked.sql);
+          assert.notEqual(ours.reason.code, 'WCOL_BUG', ours.reason.message);
           ended.refused++;
           return;
         }

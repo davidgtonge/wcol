@@ -26,8 +26,11 @@ The first argument names the table. It can be one file or a list of files with t
 Or from the shell, where the answer prints as JSON:
 
 ```sh
-npx wcol hits.parquet 'SELECT COUNT(*) FROM hits'
+npx wcol visits.parquet 'SELECT COUNT(*) FROM visits' --table visits
 ```
+
+This is the `wcol` command that WCOL's releases have, with the same options. Without `--table`, the
+table is called `hits`.
 
 ## Reading an answer
 

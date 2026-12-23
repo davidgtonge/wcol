@@ -239,7 +239,7 @@ function request(tables, sql, { threads, memory }) {
       throw new TypeError(`${name} must be a whole number above 0.`);
     }
   }
-  return { table, files: [files].flat(), types, sql, threads, memory, rowCap: 0 };
+  return { table, files: [files].flat(), types, sql, threads, memory };
 }
 
 /**

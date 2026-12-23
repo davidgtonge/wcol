@@ -3,8 +3,8 @@
 //! Node.js calls what is here on one JavaScript thread for each environment, the process's main
 //! thread or a worker's, and an environment's values stay on its thread. Only a [`Callback`]
 //! leaves it. Two things keep that sound that no type says:
-//! - `nodejs/index.js` is the only code that loads the add-on, and gives [`Call::gate`] nothing
-//!   but what `start` returned;
+//! - `nodejs/` is the only code that loads the add-on, and gives [`Call::gate`] nothing but what
+//!   `start` returned;
 //! - a query's thread has ended before its environment has ([`leave`]).
 
 use std::cell::Cell;
@@ -20,13 +20,15 @@ use wcol::alloc_track;
 
 use crate::gate::Gate;
 
-/// An argument of a [`Callback`]'s call.
+/// A value for JavaScript.
 pub enum Js {
     Undefined,
     Number(f64),
     Text(String),
     /// An `ArrayBuffer` over these numbers where they are.
     Numbers(Box<dyn Numbers>),
+    /// A query, whose opaque value stops it once it is garbage.
+    Query(Arc<Gate>),
 }
 
 impl From<&str> for Js {
@@ -57,8 +59,8 @@ macro_rules! numbers {
 }
 numbers!(u8, i32, u32, i64, f64);
 
-/// An exported function: what it returns goes to JavaScript as an opaque value.
-pub type Function = fn(&Call) -> Result<Option<Arc<Gate>>, String>;
+/// An exported function.
+pub type Function = fn(&Call) -> Result<Js, String>;
 
 /// One call of an exported function.
 pub struct Call {
@@ -85,7 +87,7 @@ impl Call {
 
     /// Argument `at`, what `start` returned.
     pub fn gate(&self, at: usize) -> Result<&Gate, String> {
-        // SAFETY: `index.js` passes what `external` made, which lives while JavaScript holds it,
+        // SAFETY: `events.js` passes what `external` made, which lives while JavaScript holds it,
         // as this call's arguments do.
         unsafe {
             let gate = given("a query", |to| {
@@ -131,7 +133,7 @@ impl Call {
                 )
             })
             .inspect_err(|_| drop(Box::from_raw(running)))?;
-            // `index.js` keeps the process up while it waits for an event, and only then.
+            // `events.js` keeps the process up while it waits for an event, and only then.
             sys::napi_unref_threadsafe_function(env, function);
             sys::napi_add_env_cleanup_hook(env, Some(leave), running.cast());
             let callback = Callback(function);
@@ -229,7 +231,7 @@ unsafe extern "C" fn deliver(
     unsafe {
         let made: Result<Vec<napi_value>, String> =
             args.into_iter().map(|value| js(env, value)).collect();
-        // An event of no known name is an error (`index.js`): why this one could not be made.
+        // An event of no known name is an error (`events.js`): why this one could not be made.
         let args = made.or_else(|why| Ok::<_, String>(vec![text(env, why)?]));
         let this = given("undefined", |to| sys::napi_get_undefined(env, to));
         if let (Ok(args), Ok(this)) = (args, this) {
@@ -258,6 +260,7 @@ unsafe fn js(env: napi_env, value: Js) -> Result<napi_value, String> {
             Js::Number(value) => given("a number", |to| sys::napi_create_double(env, value, to)),
             Js::Text(value) => text(env, value),
             Js::Numbers(values) => numbers(env, values),
+            Js::Query(gate) => external(env, gate),
         }
     }
 }
@@ -293,8 +296,6 @@ unsafe fn numbers(env: napi_env, mut values: Box<dyn Numbers>) -> Result<napi_va
     }
 }
 
-/// `gate` as an opaque value that stops its query once it is garbage.
-///
 /// # Safety
 /// As [`js`].
 unsafe fn external(env: napi_env, gate: Arc<Gate>) -> Result<napi_value, String> {
@@ -322,7 +323,7 @@ unsafe extern "C" fn enter(env: napi_env, info: napi_callback_info) -> napi_valu
         };
         let ran = catch_unwind(AssertUnwindSafe(|| function(&Call { env, args })));
         let ran = ran.unwrap_or_else(|_| Err("a panic, whose message is on stderr".into()));
-        let made = ran.and_then(|gate| gate.map_or(Ok(null_mut()), |gate| external(env, gate)));
+        let made = ran.and_then(|value| js(env, value));
         made.unwrap_or_else(|why| {
             let why = why.replace('\0', "") + "\0";
             sys::napi_throw_error(env, null(), why.as_ptr().cast());
@@ -333,7 +334,7 @@ unsafe extern "C" fn enter(env: napi_env, info: napi_callback_info) -> napi_valu
 
 /// Node.js's way in, once for each environment that loads the add-on. The add-on is built for
 /// CPUs with AVX2 (`.cargo/config.toml`), and one without ends the process at the first such
-/// instruction. So this looks first, and exports nothing there, which `index.js` tells.
+/// instruction. So this looks first, and exports nothing there, which `native.js` tells.
 #[no_mangle]
 unsafe extern "C" fn napi_register_module_v1(env: napi_env, exports: napi_value) -> napi_value {
     if cpu_runs_this() {

@@ -3,7 +3,6 @@
 //!
 //! - `"columns"`, their names and types as JSON ([`values::describe`]): once, before any batch;
 //! - `"batch"`, its count of rows, then three arguments a column ([`values::column`]);
-//! - `"json"`, the whole answer, in place of the two above, if that is the form asked for;
 //! - `"failed"`, a code and a message, or `"ended"`: last.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -14,8 +13,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use wcol::native_job::default_scans;
 use wcol::query::{Answer, Limits, Query, Table};
-use wcol::run_native::{Executor, Threads};
-use wcol::usable_memory::{budget_of, usable_memory};
+use wcol::run_native::Threads;
+use wcol::usable_memory::usable_memory;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::gate::Gate;
@@ -34,10 +33,8 @@ pub struct Request {
     threads: Option<usize>,
     /// Bytes it runs within ([`default_memory`], if not said).
     memory: Option<u64>,
-    /// The most rows of the JSON form: 0 for all.
-    row_cap: u32,
-    /// How its answer goes to JavaScript: none for the JSON the `wcol` command prints.
-    form: Option<Form>,
+    /// How its answer goes to JavaScript.
+    form: Form,
 }
 
 /// Run `request`'s query, telling `to` its events, as far as `gate` lets it.
@@ -75,15 +72,10 @@ fn answer(request: &Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
         scans: default_scans(threads.workers),
         memory: match request.memory {
             Some(bytes) => bytes,
-            None => default_memory(request.form)?,
+            None => default_memory()?,
         },
     };
-    let query = Query::open(&table, &request.sql, request.row_cap, limits)?;
-    let Some(form) = request.form else {
-        let ran = query.json(Executor::Threads(threads))?;
-        to.call(vec!["json".into(), Js::Text(ran.json)]);
-        return Ok(());
-    };
+    let query = Query::open(&table, &request.sql, 0, limits)?;
     let mut columns = Vec::new();
     query.rows(threads, gate.stopped(), |answer| {
         match answer {
@@ -97,7 +89,7 @@ fn answer(request: &Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
                 }
                 let mut event = vec!["batch".into(), Js::Number(batch.rows as f64)];
                 for (values, named) in batch.columns.into_iter().zip(&columns) {
-                    let values = column(values, named.ty, form);
+                    let values = column(values, named.ty, request.form);
                     event.extend(
                         values.map_err(|why| why.context(format!("column {}", named.name)))?,
                     );
@@ -109,17 +101,12 @@ fn answer(request: &Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
     })
 }
 
-/// The memory of a query that is not told. The JSON is for the package's command, a process of
-/// its own as the native one is, and takes what that takes. Any other shares its process with a
-/// program, and with other queries: a quarter of what the process may use.
-fn default_memory(form: Option<Form>) -> WcolResult<u64> {
+/// The memory of a query that is not told: a quarter of what the process may use, which the query
+/// shares with a program and with other queries.
+fn default_memory() -> WcolResult<u64> {
     let unknown = || {
         let why = "cannot read the machine's memory: give `memory`";
         WcolError::new(ErrorClass::BadInput, why)
     };
-    let usable = usable_memory().ok_or_else(unknown)?;
-    Ok(match form {
-        None => budget_of(usable, 1),
-        Some(_) => usable / 4,
-    })
+    Ok(usable_memory().ok_or_else(unknown)? / 4)
 }

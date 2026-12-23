@@ -3,12 +3,13 @@ import { WcolError } from './error.js';
 import { PLATFORMS, packageOf } from './platforms.js';
 
 /**
- * The add-on (`rust/wcol-nodejs`), whose events `events.js` reads.
+ * The add-on (`rust/wcol-nodejs`): its queries are for `events.js`, its command for `cli.js`.
  * @typedef {object} Addon
  * @property {(request: string, on: (...event: any[]) => void) => object} start
  * @property {(query: object) => void} grant
  * @property {(query: object) => void} stop
  * @property {(on: () => void) => void} giveBack
+ * @property {(args: string) => number} command
  */
 
 const unsupported = (/** @type {string} */ why, /** @type {unknown} */ cause) =>

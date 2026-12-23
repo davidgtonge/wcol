@@ -41,7 +41,7 @@ production lines, counted correctly.
 | `wcol` | as now, plus `run_native` and `alloc_track` | Native entry point: bench and sizing binaries, the native single-thread host, integration tests |
 | `wcol-node-wasm`, `wcol-coordinator-wasm` | as now | Wasm entry points: which exports each build keeps |
 | `wcol-reducer-server` | `wcol-reducer` | The container reducer: an HTTP server over `wcol`'s native host, which runs the reducer alone (`run_native::alone`) with its spill on local disk; the routes are its edges' transport. No reduction, scheduling or spill logic of its own |
-| `wcol-nodejs` | none | The Node.js add-on of the `wcol` npm package (`nodejs/`): `wcol::query`'s typed rows as JavaScript values. All of its `unsafe` is in `napi.rs` |
+| `wcol-nodejs` | none | The Node.js add-on of the `wcol` npm package (`nodejs/`): `wcol::query`'s typed rows as JavaScript values, and the `wcol` command. All of its `unsafe` is in `napi.rs` |
 
 Dependencies, all one way:
 

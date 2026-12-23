@@ -181,10 +181,11 @@ impl PhysicalPlannerConfig {
     }
 
     /// Size the plan to write its share of one table's files, `plans` writing it in turn: a graph
-    /// that reads the table takes a scan for each file, and no more than a host has input streams.
+    /// that reads the table takes a scan for each file, and a JOIN may read it
+    /// ([`MAX_SIDE_SCANS`]).
     pub fn share_files(&mut self, plans: usize) {
-        let files = wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS / plans.max(1);
-        let files = u32::try_from(files).map_or(u32::MAX, |files| files.max(1));
+        let plans = u32::try_from(plans).unwrap_or(u32::MAX);
+        let files = (MAX_SIDE_SCANS / plans.max(1)).max(1);
         self.max_nodes = self.max_nodes.min(files);
         let hash = &mut self.hash_aggregate;
         hash.max_shards = hash.max_shards.min(largest_reducer_count(files));
@@ -299,6 +300,11 @@ pub fn hash_reducer_count(
     }
     Ok(reducers)
 }
+
+/// The most scans of either table of a JOIN: a join task takes an input stream from each scan of
+/// both.
+pub const MAX_SIDE_SCANS: u32 =
+    wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS as u32 / 2;
 
 /// Who sizes a reducer's table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -87,9 +87,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
-        "joins, set operations, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated \
-         subqueries",
-        &["S07", "S10", "S14", "S23", "S35", "S314", "S318"],
+        "joins, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
+        &["S07", "S14", "S23", "S35", "S314", "S318"],
     ),
     ("QUALIFY", &["S13"]),
     (
@@ -112,18 +111,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["Rb033"],
     ),
     (
-        "randomized ClickBench queries with UNION, INTERSECT or EXCEPT, besides the above",
-        &["Ra010", "Ra066", "Ra088", "Rb056"],
-    ),
-    (
-        "randomized ClickBench queries, Rc001 on, with a FULL or CROSS JOIN, a JOIN of a \
-         JOIN, or a JOIN beside another gap",
-        &["Rc007", "Rd048", "Re002"],
-    ),
-    (
-        "randomized ClickBench queries, Rc001 on, with a UNION, or an INTERSECT or EXCEPT \
-         but of grouped queries of one source",
-        &["Rd017", "Re035"],
+        "randomized ClickBench queries, Rc001 on, with a CROSS JOIN, or a JOIN beside another \
+         gap",
+        &["Rd048"],
     ),
     (
         "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \
@@ -132,8 +122,8 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("a float cast to text", &["E428"]),
     (
-        "a UNION of two types in one column, or of a table's * without ALL",
-        &["S232", "S245", "S263"],
+        "a set operation of two types in one column, or of a table's * but by UNION ALL",
+        &["S232", "S245", "S263", "S291", "S292"],
     ),
 ];
 
@@ -149,13 +139,13 @@ const REFUSED: &[(&str, &[&str])] = &[
         &["F13", "F90", "F91", "F92"],
     ),
     (
-        "an IN subquery's values take at most 4 MiB as the IN list each scan holds",
-        &["S59"],
+        "a NOT IN of a set past the 4 MiB of an IN list, which has a NULL",
+        &["S348"],
     ),
     (
         "DuckDB rounds a DECIMAL by its digits; WCOL computes one in a double, which may lie on \
-         the other side of a tie",
-        &["E463", "E464"],
+         the other side of a tie or a whole number",
+        &["E463", "E464", "E467", "E468", "E469"],
     ),
 ];
 

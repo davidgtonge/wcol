@@ -898,7 +898,7 @@ impl OwnedWcolBatch {
                         ..
                     },
                 ) => {
-                    values.gather(from, rows)?;
+                    values.gather(from, rows);
                     gather(nulls, present, rows);
                 }
                 (
@@ -909,7 +909,7 @@ impl OwnedWcolBatch {
                         ..
                     },
                 ) => {
-                    values.gather(from, rows)?;
+                    values.gather(from, rows);
                     gather(nulls, present, rows);
                 }
                 (
@@ -1115,7 +1115,7 @@ fn expand_ids<const N: usize, T: Default>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DictEntries, Entry};
+    use crate::{DictEntries, Entry, FloatValues, IntValues};
     use std::sync::Arc;
 
     /// A view that holds one column twice, as `SELECT a AS x, a AS y` does, gives both.
@@ -1145,7 +1145,8 @@ mod tests {
     }
 
     /// Rows copied from a view, all of them or the selected ones, keep their width, and a
-    /// numeric dictionary expands at its entries' width: an owned batch never widens.
+    /// numeric dictionary expands at its entries' width: an owned batch widens a column only to
+    /// hold rows of two widths.
     #[test]
     fn copies_and_expansions_keep_the_physical_width() {
         use crate::{DictEntries, FloatValues, IntValues};
@@ -1385,6 +1386,66 @@ mod tests {
             panic!("{:?}", view.columns[0]);
         };
         assert_eq!((values, nulls), (crate::IntValues::I64(&[20]), &[0][..]));
+    }
+
+    /// An INT32 column's rows are held at 32 bits where a page had a dictionary and at 64 where
+    /// it had none, and a FLOAT's likewise: together they are at 64, whichever comes first.
+    #[test]
+    fn rows_with_a_dictionary_and_without_concatenate_at_64_bits() {
+        let resolved = |entries: DictEntries| {
+            let dict = DictionaryValues {
+                scope: 1,
+                column: 0,
+                entries,
+            };
+            let mut ids = OwnedWcolBatch::empty();
+            ids.push_dict_id_column(0, vec![1, 9, 0], vec![1, 0, 1], dict);
+            ids.set_row_count(3).unwrap();
+            let mut rows = OwnedWcolBatch::empty();
+            rows.refill_resolved(&ids.view_with(&mut Vec::new()), &[0, 1, 2])
+                .unwrap();
+            rows
+        };
+        let plain = |push: &dyn Fn(&mut OwnedWcolBatch)| {
+            let mut rows = OwnedWcolBatch::empty();
+            push(&mut rows);
+            rows.set_row_count(2).unwrap();
+            rows
+        };
+        let both = |a: &OwnedWcolBatch, b: &OwnedWcolBatch| {
+            [[a, b], [b, a]].map(|rows| OwnedWcolBatch::concat(&rows).unwrap())
+        };
+        let nulls: [&[u8]; 2] = [&[1, 0, 1, 1, 0], &[1, 0, 1, 0, 1]];
+
+        let int32 = [7i32, -5].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let ints = both(
+            &resolved(DictEntries::Int32(Arc::new(int32))),
+            &plain(&|rows| rows.push_i64_column(0, vec![1 << 40, 0], vec![1, 0])),
+        );
+        let want = [[-5, 0, 7, 1 << 40, 0], [1 << 40, 0, -5, 0, 7]];
+        for ((rows, want), nulls) in ints.iter().zip(&want).zip(nulls) {
+            let want = WcolColumn::I64 {
+                column: 0,
+                values: IntValues::I64(want),
+                nulls,
+            };
+            assert_eq!(rows.view_with(&mut Vec::new()).columns, [want]);
+        }
+
+        let float = [2f32, 0.5].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let floats = both(
+            &resolved(DictEntries::Float(Arc::new(float))),
+            &plain(&|rows| rows.push_f64_column(0, vec![0.1, 0.0], vec![1, 0])),
+        );
+        let want = [[0.5, 0.0, 2.0, 0.1, 0.0], [0.1, 0.0, 0.5, 0.0, 2.0]];
+        for ((rows, want), nulls) in floats.iter().zip(&want).zip(nulls) {
+            let want = WcolColumn::F64 {
+                column: 0,
+                values: FloatValues::F64(want),
+                nulls,
+            };
+            assert_eq!(rows.view_with(&mut Vec::new()).columns, [want]);
+        }
     }
 
     /// A resolved refill copies its row out of the row's dictionary, keeping none alive, and

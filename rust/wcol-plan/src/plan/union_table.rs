@@ -23,7 +23,7 @@ pub(crate) fn union_columns(
         if table.len() != operand.len() {
             return Err(WcolError::new(
                 ErrorClass::BadInput,
-                "the queries of a UNION have different numbers of columns",
+                "the queries of a set operation have different numbers of columns",
             ));
         }
         table.iter().zip(operand).map(union_column).collect()
@@ -47,7 +47,7 @@ fn union_column(
         _ => {
             return Err(WcolError::new(
                 ErrorClass::Refused,
-                format!("a UNION of two types in column {}", table.name),
+                format!("a set operation of two types in column {}", table.name),
             ))
         }
     };
@@ -78,7 +78,7 @@ pub(crate) fn cast_floats(
     if query.select.iter().any(|item| item.expr == Expr::Star) {
         return Err(WcolError::new(
             ErrorClass::Refused,
-            "a UNION of a * whose integers are floats in another of its queries",
+            "a set operation of a * whose integers are floats in another of its queries",
         ));
     }
     for (item, _) in (query.select.iter_mut().zip(casts)).filter(|(_, cast)| *cast) {

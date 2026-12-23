@@ -82,6 +82,71 @@ fn fuses_intersect_and_except_matching_null_keys() {
     }
 }
 
+/// Rows count once each, so a query of them is as good as their groups.
+#[test]
+fn fuses_a_set_operation_of_rows_of_one_table() {
+    rewrites(
+        "SELECT k, v + 1 FROM t WHERE a = 1 EXCEPT (SELECT DISTINCT k, v + 1 FROM t WHERE b = 1 \
+         ORDER BY k)",
+        "SELECT k, v + 1 FROM t WHERE a = 1 OR b = 1 GROUP BY k, v + 1 HAVING COUNT(CASE WHEN a = 1 \
+         THEN 1 END) > 0 AND NOT (COUNT(CASE WHEN b = 1 THEN 1 END) > 0)",
+    );
+}
+
+/// Queries that do not fuse are read as one table, each row beside its side: of two columns; one
+/// cut; one grouped by position; one kept where absent whose HAVING may be NULL, which NOT would
+/// not keep.
+#[test]
+fn groups_the_rows_of_an_intersect_or_except_by_their_sides() {
+    let both = "MIN(\"#side\") = 0 AND MAX(\"#side\") = 1";
+    let left_alone = "MAX(\"#side\") = 0";
+    for (left, op, right, having, sides) in [
+        (
+            "SELECT a AS k FROM t",
+            "INTERSECT",
+            "SELECT b FROM t",
+            both,
+            [
+                "SELECT DISTINCT a AS k, 0 AS \"#side\" FROM t",
+                "SELECT DISTINCT b, 1 AS \"#side\" FROM t",
+            ],
+        ),
+        (
+            "(SELECT k FROM t ORDER BY a LIMIT 5)",
+            "INTERSECT",
+            "SELECT k FROM t GROUP BY 1",
+            both,
+            [
+                "SELECT k, 0 AS \"#side\" FROM t ORDER BY a LIMIT 5",
+                "SELECT k, 1 AS \"#side\" FROM t GROUP BY 1, 2",
+            ],
+        ),
+        (
+            "SELECT k FROM t GROUP BY k",
+            "EXCEPT",
+            "SELECT k FROM t WHERE a = 2 GROUP BY k HAVING SUM(v) > 1",
+            left_alone,
+            [
+                "SELECT k, 0 AS \"#side\" FROM t GROUP BY k, 2",
+                "SELECT k, 1 AS \"#side\" FROM t WHERE a = 2 GROUP BY k, 2 HAVING SUM(v) > 1",
+            ],
+        ),
+    ] {
+        let sql = format!("{left} {op} {right} ORDER BY k LIMIT 3");
+        let mut found = unnested(&sql).expect("rewrites");
+        let read = Source::Named(Ident("sides"));
+        let Source::SetOp(set_op) = std::mem::replace(&mut found.from.source, read) else {
+            panic!("{sql} reads no set operation");
+        };
+        assert_eq!(set_op.op, SetOpKind::UnionAll, "{sql}");
+        let reader = format!("SELECT k FROM sides GROUP BY k HAVING {having} ORDER BY k LIMIT 3");
+        assert_eq!(found, parse_query(&reader).expect("parses"), "{sql}");
+        let operands = set_op.operands.into_iter().map(|operand| *operand.query);
+        let sides = sides.map(|side| parse_query(side).expect("parses"));
+        assert_eq!(operands.collect::<Vec<_>>(), sides, "{sql}");
+    }
+}
+
 #[test]
 fn fuses_a_set_operation_of_with_queries_and_their_having() {
     rewrites(
@@ -311,23 +376,12 @@ fn refuses_what_it_does_not_rewrite_by_name() {
             }
         }
     }
-    // A part grouped by position, which fusion does not read.
-    refuses(
-        "SELECT k FROM t GROUP BY 1 INTERSECT SELECT k FROM t GROUP BY k",
-        "INTERSECT or EXCEPT",
-    );
-    refuses(
-        "SELECT k FROM t INTERSECT SELECT k FROM t",
-        "INTERSECT or EXCEPT",
-    );
     refuses(
         "SELECT k FROM t h WHERE EXISTS (SELECT 1 FROM t e WHERE e.k <> h.k) GROUP BY k",
         "but on an equality",
     );
-    // A part kept where absent whose HAVING may be NULL, which NOT would not keep.
     refuses(
-        "SELECT k FROM t WHERE a = 1 GROUP BY k EXCEPT SELECT k FROM t WHERE a = 2 GROUP BY k \
-         HAVING SUM(v) > 0",
+        "SELECT * FROM t EXCEPT SELECT * FROM t",
         "INTERSECT or EXCEPT",
     );
 }
@@ -498,4 +552,49 @@ fn a_constant_beside_aggregates_alone_is_selected_from_their_group() {
     );
     let plain = "SELECT COUNT(*), MAX(a) AS top FROM t ORDER BY 1";
     rewrites(plain, plain);
+}
+
+/// A JOIN that is a side of another is nested as that side, selecting each column the rest reads
+/// of its tables once, the SELECT list keeping its names; so inward, for three; and the WHERE's
+/// conjuncts of its tables alone go with it, but where the outer JOIN pads them.
+#[test]
+fn nests_a_join_of_a_join() {
+    rewrites(
+        "SELECT a.x, b.y AS z, COUNT(*) FROM t a JOIN u b ON a.k = b.k LEFT JOIN v c ON c.x = \
+         a.x AND b.k > 1 WHERE a.w = 1 AND b.w IN (1, 2) AND c.w = a.w AND a.w < 5 GROUP BY a.x, \
+         b.y ORDER BY z, a.x",
+        "SELECT \"#j\".\"#j0\" AS x, \"#j\".\"#j1\" AS z, COUNT(*) FROM (SELECT a.x AS \"#j0\", \
+         b.y AS \"#j1\", b.k AS \"#j2\", a.w AS \"#j3\" FROM t a JOIN u b ON a.k = b.k WHERE \
+         a.w = 1 AND b.w IN (1, 2) AND a.w < 5) \"#j\" LEFT JOIN v c ON c.x = \"#j\".\"#j0\" AND \
+         \"#j\".\"#j2\" > 1 WHERE c.w = \"#j\".\"#j3\" GROUP BY \"#j\".\"#j0\", \"#j\".\"#j1\" \
+         ORDER BY z, \"#j\".\"#j0\"",
+    );
+    rewrites(
+        "SELECT d.x FROM t a JOIN u b ON a.k = b.k JOIN v c ON c.k = b.j JOIN w d ON d.k = a.i",
+        "SELECT d.x AS x FROM (SELECT \"#j\".\"#j0\" AS \"#j0\" FROM (SELECT a.i AS \"#j0\", b.j \
+         AS \"#j1\" FROM t a JOIN u b ON a.k = b.k) \"#j\" JOIN v c ON c.k = \"#j\".\"#j1\") \
+         \"#j\" JOIN w d ON d.k = \"#j\".\"#j0\"",
+    );
+    rewrites(
+        "SELECT a.x FROM t a JOIN u b ON a.k = b.k RIGHT JOIN v c ON c.x = a.x WHERE a.w = 1",
+        "SELECT \"#j\".\"#j0\" AS x FROM (SELECT a.x AS \"#j0\", a.w AS \"#j1\" FROM t a JOIN u b \
+         ON a.k = b.k) \"#j\" RIGHT JOIN v c ON c.x = \"#j\".\"#j0\" WHERE \"#j\".\"#j1\" = 1",
+    );
+}
+
+#[test]
+fn refuses_a_join_of_a_join_it_cannot_name_the_columns_of() {
+    let joins = "FROM t a JOIN u b ON a.k = b.k JOIN v c ON c.k = a.k";
+    for rest in [
+        "x {joins}",
+        "a.x {joins} WHERE x = 1",
+        // An alias, or a column of any of them, which GROUP BY names first.
+        "a.x AS y, COUNT(*) {joins} GROUP BY y",
+        "a.x AS y {joins} ORDER BY x",
+    ] {
+        let sql = format!("SELECT {}", rest.replace("{joins}", joins));
+        refuses(&sql, "named without its table");
+    }
+    let twice = "SELECT a.x FROM t a JOIN u b ON a.k = b.k JOIN v a ON a.k = b.k";
+    assert!(matches!(unnested(twice), Err(PlanError::Invalid(_))));
 }

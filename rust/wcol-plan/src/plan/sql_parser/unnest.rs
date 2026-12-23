@@ -2,10 +2,10 @@
 //! Windows over groups or inside expressions are nested apart ([`super::split`], [`super::lift`]).
 //! Joins, INTERSECT, EXCEPT, EXISTS, IN and correlated subqueries ([`super::scalar`]) become
 //! fusion ([`super::fuse`]) where the queries they combine group one source by the keys they are
-//! combined on. Otherwise a join stays, for a hash join to run, a correlated subquery becomes one
-//! ([`super::beside`]) or a rank ([`super::ranks`]), and an INTERSECT or EXCEPT is refused by
-//! name. A UNION's operands write one table ([`super::union`]), and a constant beside keys is one
-//! more ([`super::constants`]). A pure rewrite of the syntax tree, before [`super::inline`]. A
+//! combined on. Otherwise a join stays, for a hash join to run, and a correlated subquery becomes
+//! one ([`super::beside`]) or a rank ([`super::ranks`]). The operands of a UNION, and of an
+//! INTERSECT or EXCEPT not fused, write one table ([`super::union`]), and a constant beside keys is
+//! one more ([`super::constants`]). A pure rewrite of the syntax tree, before [`super::inline`]. A
 //! WITH query no longer read is dropped, so that no step runs it, and the nested queries are
 //! numbered again, as the parser numbers them, which is the order their steps run in. A rank whose
 //! reader keeps only the first rows is then told so ([`super::cut`]).
@@ -19,11 +19,12 @@ use super::fuse::{
 use super::inline::grouped;
 use super::lift::lift;
 use super::lower::same_name;
+use super::nest_join::nest_join;
 use super::over_groups::expressions_apart;
 use super::ranks::ranks;
 use super::scalar::{extremes, groups_apart, scalars, sets_as_exists};
 use super::split::split;
-use super::union::union;
+use super::union::{each_once, sides, union, unwrap};
 use super::walk::{children, nested_mut, visit_all, visit_mut};
 use super::{
     Expr, Ident, Join, JoinKind, Joined, Names, OrderItem, PlanError, Query, SelectItem, SetOpKind,
@@ -68,6 +69,7 @@ fn rewrite<'a>(
             *query = apart;
         }
     }
+    nest_join(query, names)?;
     // A WITH query sees those before it, and the rest of `query` sees them all.
     let with = query.from.with.iter();
     let declared: Vec<_> = with.map(|cte| (cte.name, cte.columns.is_empty())).collect();
@@ -78,8 +80,8 @@ fn rewrite<'a>(
             ctes.push((name, plain.then(|| nested.clone())));
         }
     }
-    set_operation(query, &ctes)?;
     union(query, &ctes, names)?;
+    set_operation(query, &ctes, names)?;
     join(query, &ctes, names);
     sets_as_exists(query);
     extremes(query);
@@ -90,16 +92,27 @@ fn rewrite<'a>(
     exists_join(query, names)
 }
 
-/// `SELECT * FROM (left op right)` of an INTERSECT or EXCEPT fused, its operands grouped queries of
-/// one source that select their keys alike.
-fn set_operation<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), PlanError> {
-    let Source::SetOp(set_op) = &query.from.source else {
+/// `SELECT * FROM (left op right)` of an INTERSECT or EXCEPT, fused where its operands are grouped
+/// queries of one source that select their keys alike, else the groups of a UNION ALL ([`sides`]).
+fn set_operation<'a>(
+    query: &mut Written<'a>,
+    ctes: &Ctes<'a>,
+    names: &'a Names,
+) -> Result<(), PlanError> {
+    let Source::SetOp(set_op) = &mut query.from.source else {
         return Ok(());
     };
     let keep = match set_op.op {
         SetOpKind::Intersect => Keep::Present,
         SetOpKind::Except => Keep::Absent,
         SetOpKind::Union | SetOpKind::UnionAll => return Ok(()),
+    };
+    for operand in &mut set_op.operands {
+        unwrap(&mut operand.query);
+    }
+    let branch = |operand: &Subquery<'a>| {
+        let rows = || Branch::of(each_once(&operand.query)?);
+        branch_through(&operand.query, ctes).or_else(rows)
     };
     // Both select their keys, alike.
     let alike = |(left, right): &(Branch<'a>, Branch<'a>)| {
@@ -110,14 +123,14 @@ fn set_operation<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), Pla
         keys == other && covers(&keys, left) && covers(&other, right)
     };
     let branches = match set_op.operands.as_slice() {
-        [left, right] => branch_through(&left.query, ctes).zip(branch_through(&right.query, ctes)),
+        [left, right] => branch(left).zip(branch(right)),
         _ => None,
     };
-    let (fused, _) = (branches.filter(alike))
-        .and_then(|(left, right)| fuse(vec![(left, Keep::Present), (right, keep)], Nulls::Equal))
-        .ok_or(PlanError::Unsupported(
-            "an INTERSECT or EXCEPT but of grouped queries of one source that select their keys",
-        ))?;
+    let fused = (branches.filter(alike))
+        .and_then(|(left, right)| fuse(vec![(left, Keep::Present), (right, keep)], Nulls::Equal));
+    let Some((fused, _)) = fused else {
+        return sides(query, ctes, names);
+    };
     // The set operation's own clauses, its WITH, ORDER BY and LIMIT, stay.
     (query.select, query.from.source) = (fused.select, fused.from.source);
     (query.where_, query.group_by, query.having) = (fused.where_, fused.group_by, fused.having);

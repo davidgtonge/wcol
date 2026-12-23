@@ -1,4 +1,5 @@
-use crate::plan::sql_parser::unnest::tests::{refuses, rewrites};
+use super::{excluded, set_joined};
+use crate::plan::sql_parser::unnest::tests::{refuses, rewrites, unnested};
 
 /// Rows have a value each, of the groups they find: a COUNT of 0 where they find none. Two
 /// subqueries on one key are columns of one grouping.
@@ -77,4 +78,45 @@ fn an_exists_on_several_columns_is_a_semi_join_of_their_distinct_values() {
         &format!("SELECT id FROM t o WHERE EXISTS ({on}) AND NOT EXISTS ({on} AND i.a = 1)"),
         "several EXISTS",
     );
+}
+
+/// NOT IN of a set too large to list holds of no NULL; as NOT EXISTS is written, it does.
+#[test]
+fn a_set_too_large_to_list_is_joined() {
+    let set = "SELECT u FROM t WHERE b = 1";
+    let table = format!("({set}) AS \"#s\" (\"#v\") ON");
+    for (listed, expected) in [
+        (
+            format!("SELECT k FROM t WHERE a = 1 AND u IN ({set})"),
+            format!("SELECT k FROM t t SEMI JOIN {table} u = \"#s\".\"#v\" WHERE a = 1"),
+        ),
+        (
+            format!("SELECT k FROM t o WHERE u NOT IN ({set}) AND a = 1"),
+            format!(
+                "SELECT k FROM t o ANTI JOIN {table} u = \"#s\".\"#v\" WHERE a = 1 AND u IS NOT NULL"
+            ),
+        ),
+        (
+            format!("SELECT k FROM t o WHERE u IS NULL OR u NOT IN ({set})"),
+            format!("SELECT k FROM t o ANTI JOIN {table} u = \"#s\".\"#v\""),
+        ),
+    ] {
+        let mut expected = unnested(&expected).expect("parses");
+        let super::Source::Join(join) = &mut expected.from.source else {
+            panic!("{expected:?}");
+        };
+        let super::Source::Nested { query, .. } = &mut join.right.source else {
+            panic!("{join:?}");
+        };
+        query.distinct = true;
+        let read = unnested(&listed).expect("parses");
+        assert_eq!(set_joined(&read, 0), Some(expected.clone()), "{listed}");
+        assert_eq!(excluded(&expected, 0), listed.contains("NOT IN"));
+    }
+    for elsewhere in [
+        format!("SELECT k FROM t WHERE a = 1 OR u IN ({set})"),
+        format!("SELECT CASE WHEN u IN ({set}) THEN 1 END FROM t"),
+    ] {
+        assert_eq!(set_joined(&unnested(&elsewhere).expect("parses"), 0), None);
+    }
 }

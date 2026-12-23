@@ -1,13 +1,15 @@
-//! A UNION as planning runs it: a UNION ALL, whose reader takes each row once if the duplicates
-//! go. Each operand is a step of the job that writes its rows to the one table all of them write
-//! ([`super::Nesting::Operand`]), in no order, which the UNION's reader reads as it reads any
-//! table. A pure rewrite of the syntax tree, which [`super::unnest`] applies.
+//! A set operation as planning runs it: a UNION ALL, whose reader takes each row once if the
+//! duplicates go, or the groups that are on the sides an INTERSECT or EXCEPT asks for. Each
+//! operand is a step of the job that writes its rows to the one table all of them write
+//! ([`super::Nesting::Operand`]), in no order, which the reader reads as it reads any table. A pure
+//! rewrite of the syntax tree, which [`super::unnest`] applies.
 
 use super::inline::{grouped, has_window};
 use super::lower::same_name;
 use super::plan::output_name;
 use super::unnest::Ctes;
-use super::{Expr, Ident, Names, PlanError, SelectItem, SetOp, SetOpKind, Source, Written};
+use super::{AggFn, Expr, Ident, Names, PlanError, SelectItem, SetOp, SetOpKind, Source, Written};
+use wcol_predicate::CmpOp;
 
 /// `SELECT * FROM (operand UNION operand ...)` reading its columns by name, which an ORDER BY's
 /// ordinals and a DISTINCT need, where the first operand's are known without its table. Those of
@@ -36,18 +38,81 @@ pub(super) fn union<'a>(
     }
     for operand in operands {
         let operand = &mut *operand.query;
-        while let Some(read) = only_read(operand) {
-            *operand = read;
-        }
-        if operand.limit.is_none() && operand.offset.is_none() {
-            operand.order_by.clear();
-        }
+        unwrap(operand);
         // Fewer rows to write, and the reader drops the rest of the duplicates.
         operand.distinct |= distinct && only_filters(operand);
     }
     *op = SetOpKind::UnionAll;
     query.distinct = distinct;
     Ok(())
+}
+
+/// `SELECT * FROM (left op right)` of an INTERSECT or EXCEPT as the groups of both queries' rows,
+/// each row beside the side it is of, 0 or 1: those of rows of both, or of the left alone. GROUP
+/// BY takes a NULL as equal to another, as a set operation does.
+pub(super) fn sides<'a>(
+    query: &mut Written<'a>,
+    ctes: &Ctes<'a>,
+    names: &'a Names,
+) -> Result<(), PlanError> {
+    let Source::SetOp(SetOp { op, operands }) = &mut query.from.source else {
+        return Ok(());
+    };
+    let columns = column_names(&operands[0].query, ctes, names).ok_or(PlanError::Unsupported(
+        "an INTERSECT or EXCEPT whose columns only its table names, or two of one name",
+    ))?;
+    let side = names.add("#side".to_string());
+    for (at, operand) in (0i64..).zip(operands) {
+        let operand = &mut *operand.query;
+        // Fewer rows to write, each of which counts once.
+        operand.distinct |= only_filters(operand);
+        operand.select.push(SelectItem {
+            expr: Expr::Int(at),
+            alias: Some(side),
+        });
+    }
+    let is = |func, at| Expr::Compare {
+        op: CmpOp::Eq,
+        left: Box::new(Expr::Agg {
+            func,
+            distinct: false,
+            arg: Box::new(Expr::Ident(side)),
+        }),
+        right: Box::new(Expr::Int(at)),
+    };
+    query.having = Some(match op {
+        SetOpKind::Intersect => Expr::And(Box::new(is(AggFn::Min, 0)), Box::new(is(AggFn::Max, 1))),
+        _ => is(AggFn::Max, 0),
+    });
+    *op = SetOpKind::UnionAll;
+    query.group_by = columns.iter().copied().map(Expr::Ident).collect();
+    query.select = columns.into_iter().map(named).collect();
+    Ok(())
+}
+
+/// `query`, which only filters its rows, as the groups of the columns it selects: what a set
+/// operation takes of it.
+pub(super) fn each_once<'a>(query: &Written<'a>) -> Option<Written<'a>> {
+    let rows = Written {
+        distinct: false,
+        order_by: Vec::new(),
+        ..query.clone()
+    };
+    only_filters(&rows).then(|| Written {
+        group_by: rows.select.iter().map(|item| item.expr.clone()).collect(),
+        ..rows
+    })
+}
+
+/// Reads through each `SELECT * FROM (query)` that `operand` is, and drops an ORDER BY that keeps
+/// no rows.
+pub(super) fn unwrap(operand: &mut Written<'_>) {
+    while let Some(read) = only_read(operand) {
+        *operand = read;
+    }
+    if operand.limit.is_none() && operand.offset.is_none() {
+        operand.order_by.clear();
+    }
 }
 
 fn named(name: Ident<'_>) -> SelectItem<'_> {

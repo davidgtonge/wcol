@@ -15,12 +15,13 @@ use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::float_key::float_text_literal;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
+use decimal::Kind;
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 
 mod case;
 mod compare;
 mod day;
-mod round;
+mod decimal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {
@@ -626,6 +627,9 @@ impl<'q, 'a> Columns<'q, 'a> {
                     BinOp::Rem => ArithOp::Rem,
                     BinOp::Concat => return self.concat(expr),
                 };
+                if op == ArithOp::Rem {
+                    self.jumping([&**left, &**right])?;
+                }
                 let (left, right) = (self.number(left)?, self.number(right)?);
                 // DuckDB's `/` gives a float, of integers too.
                 let of = match (op, self.ty(left), self.ty(right)) {
@@ -655,12 +659,17 @@ impl<'q, 'a> Columns<'q, 'a> {
                 return self.concat(expr);
             }
             Expr::Cast { expr, to } if to.0.eq_ignore_ascii_case("date") => return self.day(expr),
-            Expr::Cast { expr, to } => ColumnExpr::Cast {
-                column: self.number(expr)?,
-                to: cast_to(*to).ok_or(PlanError::Unsupported(
+            Expr::Cast { expr, to } => {
+                let to = cast_to(*to).ok_or(PlanError::Unsupported(
                     "a cast but of a number to INTEGER, BIGINT or DOUBLE",
-                ))?,
-            },
+                ))?;
+                let mut column = self.number(expr)?;
+                // DuckDB rounds a DECIMAL's tie away from zero, a DOUBLE's to even, as a cast does.
+                if to != CastTo::Float && self.jumping([&**expr])? == Kind::Decimal {
+                    column = self.add(ColumnExpr::Round { column, places: 0 })?;
+                }
+                ColumnExpr::Cast { column, to }
+            }
             Expr::Call { name, args } => match (name.0.to_ascii_lowercase().as_str(), &args[..]) {
                 // Integer seconds since the epoch, UTC, as the table stores them.
                 ("todatetime", [seconds]) => return self.resolve_kind(seconds, ColumnKind::Number),
@@ -673,9 +682,12 @@ impl<'q, 'a> Columns<'q, 'a> {
                 ("strlen", [text]) => ColumnExpr::ByteLength {
                     text: self.resolve_kind(text, ColumnKind::Text)?,
                 },
-                ("floor", [value]) => ColumnExpr::Floor {
-                    column: self.number(value)?,
-                },
+                ("floor", [value]) => {
+                    self.jumping([value])?;
+                    ColumnExpr::Floor {
+                        column: self.number(value)?,
+                    }
+                }
                 // DuckDB's ROUND of an integer is the integer.
                 ("round", args) => {
                     let (value, places) = self.rounded(args)?;

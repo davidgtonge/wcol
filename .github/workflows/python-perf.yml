@@ -23,29 +23,18 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
-      - name: Build before and after
+      - name: Build main
         run: |
-          for build in base:60a74d8b5e51925b32149c6c31aa3dd757f585dc scans:c78c4e25b4de3d4f4c8dcc8a085bd3a18728c21b larger:cb949e51f7f0d0c5c32c02f0f895080aa8653780; do
-            which=${build%%:*}
-            git rm -rq --cached rust; rm -rf rust/*/src; git checkout -q ${build#*:} -- rust
-            python -m venv "$RUNNER_TEMP/$which"
-            . "$RUNNER_TEMP/$which/bin/activate"
-            pip install --quiet maturin==1.17.0 -r python/tests/requirements.txt
-            export RUSTUP_TOOLCHAIN=$(cd rust && rustup show active-toolchain | cut -d' ' -f1)
-            (cd python && maturin build --release --locked --out "$RUNNER_TEMP/wheels-$which")
-            pip install --quiet --no-deps "$RUNNER_TEMP"/wheels-$which/*.whl
-            deactivate
-          done
+          git rm -rq --cached rust; rm -rf rust/*/src; git checkout -q 3797a9d8 -- rust
+          (cd rust && cargo build --release --locked -p wcol --bin wcol)
+          pip install --quiet duckdb==2.0.1 polars==2.2.0 pyarrow==27.0.0 numpy
       - name: Data
         run: |
-          "$RUNNER_TEMP/larger/bin/python" python/bench/compare.py data 10 "$RUNNER_TEMP/data"
+          python python/bench/compare.py data 10 "$RUNNER_TEMP/data"
           cat "$RUNNER_TEMP"/data/*.parquet > /dev/null
-      - name: Python tests
+      - name: Parquet to Parquet
         run: |
-          . "$RUNNER_TEMP/larger/bin/activate"
-          python -m pytest -q python/tests || echo "::error::python tests failed"
-      - name: Compare
-        run: |
-          set -o pipefail; lscpu | grep 'Model name'; T="$RUNNER_TEMP"; W="$PWD"; cd "$T"
-          "$T/scans/bin/python" "$W/python/bench/ab.py" "$T/data/hits.parquet" 5 "$T/base/bin/python" "$T/scans/bin/python" "$T/larger/bin/python"
-          "$T/scans/bin/python" "$W/python/bench/wait.py" "$T/data/hits.parquet" "$T/base/bin/python" "$T/scans/bin/python" "$T/larger/bin/python"
+          set -o pipefail; lscpu | grep 'Model name'; free -g | head -2; mkdir /dev/shm/out
+          for threads in 4 1; do
+            python python/bench/to_parquet.py "$RUNNER_TEMP/data/hits.parquet" "$PWD/rust/target/release/wcol" /dev/shm/out $((threads == 4 ? 5 : 3)) $threads
+          done

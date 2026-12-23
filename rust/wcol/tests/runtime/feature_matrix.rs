@@ -103,7 +103,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("LZ4 and Brotli pages", &["P05", "P06", "P07b"]),
     ("BYTE_STREAM_SPLIT floats", &["P10", "P10b"]),
-    ("a text range", &["F12", "F12b"]),
     (
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
          besides the above",

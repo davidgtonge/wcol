@@ -2989,6 +2989,34 @@ mod tests {
         }
     }
 
+    /// A text is ordered with a literal as with another column, and the filters find one equal to
+    /// a literal.
+    #[test]
+    fn a_text_is_ordered_with_a_literal_as_a_column() {
+        let planned = |predicate: &str| {
+            plan(&format!("SELECT COUNT(*) FROM hits WHERE {predicate}")).unwrap()
+        };
+        for (predicate, op) in [
+            ("URL > 'a'", CmpOp::Gt),
+            ("'a' > URL", CmpOp::Lt),
+            ("URL >= 'a'", CmpOp::GtEq),
+            ("URL <= 'a'", CmpOp::LtEq),
+        ] {
+            let plan = planned(predicate);
+            let truth = plan.computed.iter().find_map(|column| match column.expr {
+                ColumnExpr::Compare { op, .. } => Some((column.id, op)),
+                _ => None,
+            });
+            let (column, found) = truth.unwrap();
+            assert_eq!(found, op, "{predicate}");
+            let (op, value) = (CmpOp::Eq, Literal::Int(1));
+            assert_eq!(plan.filter, [Predicate::Compare { column, op, value }]);
+        }
+        for predicate in ["URL = 'a'", "URL <> 'a'"] {
+            assert!(planned(predicate).computed.is_empty(), "{predicate}");
+        }
+    }
+
     /// Text functions the scan does not compute are refused as planned, wherever a query names
     /// one.
     #[test]

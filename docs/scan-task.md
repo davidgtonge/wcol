@@ -1012,8 +1012,10 @@ exchanges as for any column. Scan wire version 3.
   rows and two operands' widened.
 - Two texts compare byte by byte, as DuckDB's VARCHARs do, on the rows the filter keeps
   (`kernels/compute/compare.rs`), so `OriginalURL <> URL` and `TRIM(x) <> x` are columns of
-  1 and 0 too. Two DATEs, TIMESTAMPs or DECIMALs of one type compare as the integers they are
-  stored as, and a DATE beside a local TIMESTAMP as its midnight.
+  1 and 0 too. A text ordered with a literal, `x > 'a'`, is one as well, the literal a constant
+  column, and skips no row group by its statistics. Two DATEs, TIMESTAMPs or DECIMALs of one
+  type compare as the integers they are stored as, and a DATE beside a local TIMESTAMP as its
+  midnight.
 - Integer arithmetic, casts and a minute's start are checked on the rows the filter keeps,
   so an overflow DuckDB reports fails the scan, and rows the filter drops cannot fail it.
   It is computed at the wider operand's width, a literal's the narrowest that holds it, as

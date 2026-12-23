@@ -581,6 +581,17 @@
 {"id":"F429","ordered":true,"rows":[[1]]}
 {"id":"F430","ordered":true,"rows":[[2]]}
 {"id":"F431","ordered":true,"rows":[[1],[2]]}
+{"id":"F432","ordered":true,"rows":[[4,"cherry pie"],[7,"Äpfel"],[8,"naïve café"]]}
+{"id":"F433","ordered":true,"rows":[[1],[4],[6]]}
+{"id":"F434","ordered":true,"rows":[[1,"a"],[2,"b"],[5,"b"],[6,"c"]]}
+{"id":"F435","ordered":true,"rows":[[1],[4],[5],[6],[7],[8]]}
+{"id":"F436","rows":[[7,1,0,6]]}
+{"id":"F437","ordered":true,"rows":[[1,"before"],[2,"before"],[4,"before"],[5,"before"],[6,"before"],[7,"at"],[8,"before"]]}
+{"id":"F438","ordered":true,"rows":[[5],[6]]}
+{"id":"F439","rows":[[1,"Äpfel"]]}
+{"id":"F440","ordered":true,"rows":[["abby hotel",4],["amersantasy planet.ru/catellite 2 сериал",4],["anged by j,kfcnbybwe drive and silvanian sunto ships",4],["aurorab mattel hd vdl 1200х80х6000 на за",4],["advento take thout of",2]]}
+{"id":"F441","ordered":true,"rows":[[1,8],[2,null],[5,null],[6,null]]}
+{"id":"F442","ordered":true,"rows":[["b",2],["c",1]]}
 {"id":"F93","error":"Binder Error: Cannot compare values of type VARCHAR and type INTEGER_LITERAL - an explicit cast is required"}
 {"id":"P07b","rows":[[99.525,"def"]]}
 {"id":"P10b","rows":[[100,-99.45230102539062,98.98346963218356,90]]}

@@ -26,17 +26,17 @@ impl Columns<'_, '_> {
             // `literal op operand` is the comparison mirrored.
             (false, true) => (left, right, op),
             (true, false) => (right, left, op.mirror()),
-            // Of two expressions, the column of its truth, which holds where it is 1.
-            (false, false) => {
-                let (left, right) = self.comparands(left, right)?;
-                let column = self.add(ColumnExpr::Compare { op, left, right })?;
-                let (op, value) = (CmpOp::Eq, Literal::Int(1));
-                return Ok(vec![Predicate::Compare { column, op, value }]);
-            }
+            (false, false) => return self.truth(op, left, right),
             (true, true) if fold::holds(op, left, right)? => return Ok(Vec::new()),
             (true, true) => return Ok(no_row(self.resolve(left)?).into()),
         };
         let column = self.resolve(operand)?;
+        // The filters find a text equal to a literal; texts are ordered as two columns are.
+        let text = matches!(expr_to_literal(value), Some(Literal::Text(_)));
+        let ordered = !matches!(op, CmpOp::Eq | CmpOp::NotEq);
+        if text && ordered && self.ty(column) == Some(Type::Text) {
+            return self.truth(op, operand, value);
+        }
         let (op, value) = match column_literal(value, column, self)? {
             ColumnLiteral::Plain(value) => (op, value),
             ColumnLiteral::Scaled(value) => {
@@ -44,6 +44,20 @@ impl Columns<'_, '_> {
                 (op, Literal::Int(value))
             }
         };
+        Ok(vec![Predicate::Compare { column, op, value }])
+    }
+
+    /// The rows for which `left op right` holds of two expressions: those where the column of its
+    /// truth is 1.
+    fn truth(
+        &mut self,
+        op: CmpOp,
+        left: &Expr<'_>,
+        right: &Expr<'_>,
+    ) -> Result<Vec<Predicate>, PlanError> {
+        let (left, right) = self.comparands(left, right)?;
+        let column = self.add(ColumnExpr::Compare { op, left, right })?;
+        let (op, value) = (CmpOp::Eq, Literal::Int(1));
         Ok(vec![Predicate::Compare { column, op, value }])
     }
 

@@ -484,6 +484,7 @@ fn many_tiny_files_are_read_in_little_memory() {
             job: json_job(&[table], sql, ROW_CAP, PlannerHints::native(Some(BUDGET))),
             files: vec![TableFile::Parquet(footer.clone()); files],
             iceberg: Vec::new(),
+            append: None,
             min_bytes_per_node: None,
             hash_reducers: None,
         };

@@ -15,7 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { inProcessCluster, installWorkerWasm, jobBucket, parquetOf } from "./helpers/in-process-cluster.ts";
+import { inProcessCluster, installWorkerWasm, jobBucket, nativeContainers, parquetOf, reducerBin } from "./helpers/in-process-cluster.ts";
 
 installWorkerWasm();
 
@@ -187,11 +187,11 @@ before(async () => {
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
 /** A job's cluster, its table bucket `lake`, over the catalog at `uri`. */
-function cluster(lake: ReturnType<typeof jobBucket>, uri: string) {
+function cluster(lake: ReturnType<typeof jobBucket>, uri: string, containers?: ReturnType<typeof nativeContainers>) {
   const output = jobBucket(source);
   const catalogs = JSON.stringify({ main: { uri, warehouse: "w", buckets: { warehouse: "lake" } } });
   const env = { WCOL_ICEBERG_CATALOGS: catalogs, WCOL_ICEBERG_TOKEN_MAIN: TOKEN, R2_LAKE: lake };
-  return { output, jobs: inProcessCluster(output, { env: env as unknown as Record<string, string> }) };
+  return { output, jobs: inProcessCluster(output, { containers, env: env as unknown as Record<string, string> }) };
 }
 
 const target = (table: string) => ({ catalog: "main", namespace: "db", table });
@@ -307,6 +307,18 @@ describe("a job that appends to an Iceberg table", { skip: notBuilt }, () => {
     }
     const [[count, total, names, scores]] = (await select(jobs, "read-joined", "SELECT COUNT(*), SUM(id), COUNT(name), SUM(score) FROM t", "joined")) as [number[]];
     assert.deepEqual([count, total, names, scores], [ROWS, sum(ids), ids.slice(0, 1000).filter((i) => i % 11).length, sum(ids.slice(1000)) / 4]);
+  });
+
+  it("appends groups that container reducers write", { timeout: 60_000, skip: !fs.existsSync(reducerBin) && "build wcol-reducer-server first" }, async (t) => {
+    catalog.create("contained");
+    const containers = nativeContainers(dir);
+    t.after(() => containers.stop());
+    const { jobs } = cluster(lake, uri, containers);
+    const sql = "SELECT id, AVG(score) AS score FROM t GROUP BY id";
+    const answer = await run(jobs, append("contained", sql, "contained", { maxNodes: 3, hashReducers: 2, reducers: "container" }));
+    assert.equal(answer.state, "completed", JSON.stringify(answer));
+    assert.deepEqual([answer.outputRows, answer.outputObjects], [ROWS, 2]);
+    assert.deepEqual(await select(jobs, "read-contained", "SELECT COUNT(*), SUM(id), SUM(score) FROM t", "contained"), [[ROWS, sum(ids), sum(ids) / 4]]);
   });
 
   it("refuses a table whose metadata is past what the coordinator reads", { timeout: 60_000 }, async () => {

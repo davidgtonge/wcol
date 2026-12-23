@@ -398,6 +398,7 @@ impl Table {
             physical,
             type_length: 0,
             logical: wcol_data::catalog::Logical::None,
+            field_id: None,
         };
         let schema = vec![
             column("id", 2),

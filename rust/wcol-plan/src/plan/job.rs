@@ -365,28 +365,15 @@ fn parse_parquet(
         Some(_) => return Err("output.layout must be single-file or partitioned".into()),
     };
     let to = ExportTo::Prefix { bucket, prefix };
-    let export = export_request(idempotency_key, sql, sources, output, to)?;
-    Ok(match export {
-        JobRequest::Parquet {
-            idempotency_key,
-            sources,
-            sql,
-            to,
-            target_file_bytes,
-            target_row_group_rows,
-            ..
-        } => JobRequest::Parquet {
-            idempotency_key,
-            sources,
-            sql,
-            to,
-            partition_by,
-            layout,
-            target_file_bytes,
-            target_row_group_rows,
-        },
-        other => other,
-    })
+    export_request(
+        idempotency_key,
+        sql,
+        sources,
+        output,
+        to,
+        partition_by,
+        layout,
+    )
 }
 
 /// `{"format": "iceberg", "iceberg": {"catalog", "namespace", "table"}, "mode": "append"}`: the
@@ -420,16 +407,18 @@ fn parse_append(
     }
     let name = parse_iceberg_name(&output["iceberg"], "output")?;
     let to = ExportTo::Append(name);
-    export_request(idempotency_key, sql, sources, output, to)
+    export_request(idempotency_key, sql, sources, output, to, Vec::new(), None)
 }
 
-/// An export to `to`, of files sized as `output` asks, laid out as the planner chooses.
+/// An export to `to`, of files sized as `output` asks.
 fn export_request(
     idempotency_key: Option<String>,
     sql: Option<String>,
     sources: Vec<NamedObject>,
     output: &Value,
     to: ExportTo,
+    partition_by: Vec<String>,
+    layout: Option<OutputLayout>,
 ) -> Result<JobRequest, String> {
     if sql.is_none() && sources.len() > 1 {
         return Err("an export of several tables needs sql".into());
@@ -450,8 +439,8 @@ fn export_request(
         sources,
         sql,
         to,
-        partition_by: Vec::new(),
-        layout: None,
+        partition_by,
+        layout,
         target_file_bytes,
         target_row_group_rows,
     })

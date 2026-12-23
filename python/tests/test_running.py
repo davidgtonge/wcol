@@ -198,29 +198,24 @@ def test_queries_of_many_threads_run_at_once():
         assert list(pool.map(count, range(200))) == [8 - n % 8 for n in range(200)]
 
 
-def _count_in_child(queue):
-    queue.put(list(ask(COUNT, TINY)))
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="only Linux forks by custom")
-def test_a_forked_process_runs_queries_too():
-    assert list(ask(COUNT, TINY)) == [{"n": 8}]
-    fork = multiprocessing.get_context("fork")
-    queue = fork.Queue()
-    child = fork.Process(target=_count_in_child, args=(queue,))
-    child.start()
-    assert queue.get(timeout=20) == [{"n": 8}]
-    child.join(20)
-    assert child.exitcode == 0
-
-
 def test_a_process_at_rest_gives_back_what_queries_freed():
     sql = "SELECT URL, WatchID, COUNT(*) AS n FROM t GROUP BY URL, WatchID ORDER BY n DESC, WatchID LIMIT 3"
-    list(ask(COUNT, TINY))
+    assert list(ask(COUNT, TINY)) == [{"n": 8}]
     before = held()
     for _ in range(3):
         assert len(list(ask(sql, memory=2**30))) == 3
     assert within(10, lambda: held() - before < 100), f"{held()} MiB, {before} before"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux forks by custom")
+def test_a_forked_process_runs_queries_and_gives_back_what_they_freed():
+    # So that the fork comes while a thread, which the child does not have, waits for the rest.
+    assert list(ask(COUNT, TINY)) == [{"n": 8}]
+    fork = multiprocessing.get_context("fork")
+    child = fork.Process(target=test_a_process_at_rest_gives_back_what_queries_freed)
+    child.start()
+    child.join(60)
+    assert child.exitcode == 0
 
 
 def test_a_signal_handler_that_raises_ends_the_query_with_what_it_raised():

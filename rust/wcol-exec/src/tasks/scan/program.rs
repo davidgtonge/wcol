@@ -28,7 +28,7 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_predicate::{Literal, Predicate};
 
-const SCAN_WIRE_VERSION: u8 = 5;
+const SCAN_WIRE_VERSION: u8 = 6;
 
 /// What one scan reads: its object, its row groups' chunks, the settings it was
 /// sized with, and the units of work it may claim.

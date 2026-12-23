@@ -3,26 +3,29 @@
 //! [`ParquetEncode`] holds each column's rows ([`Held`]) until its row group is full, then has
 //! [`FileOut`] encode them.
 
+mod footer;
+
 use compact_parquet_thrift::encode::{
-    scratch_len, write_footer, write_magic, write_row_group, ChunkPlace, Column, ColumnValues,
-    EncodeError, RowGroupFooter, UNCOMPRESSED,
+    scratch_len, write_magic, write_row_group, ChunkPlace, Column, ColumnValues, EncodeError,
+    UNCOMPRESSED,
 };
 
+use wcol_data::catalog::Logical;
 use wcol_data::{DictEntries, Entry, OwnedWcolBatch, WcolColumn};
 
-/// The room a file's footer is first given.
-const FOOTER_ROOM: usize = 64 * 1024;
+pub use footer::FileFooter;
 
 /// One output column of a typed Parquet sink. `physical` is the Parquet physical type
-/// (0 BOOLEAN, 1 INT32, 2 INT64, 4 FLOAT, 5 DOUBLE, 6 BYTE_ARRAY, 7 FIXED_LEN_BYTE_ARRAY).
-/// `date` writes converted type DATE on an INT32 column.
+/// (0 BOOLEAN, 1 INT32, 2 INT64, 4 FLOAT, 5 DOUBLE, 6 BYTE_ARRAY, 7 FIXED_LEN_BYTE_ARRAY). The
+/// file annotates a DATE of INT32 and a TIMESTAMP of INT64 (of seconds, which Parquet has no
+/// unit for, as a plain integer), and calls byte arrays UTF-8.
 #[derive(Clone, Debug)]
 pub struct ParquetSinkColumn {
     pub name: String,
     pub optional: bool,
     pub physical: i32,
     pub type_length: i32,
-    pub date: bool,
+    pub logical: Logical,
 }
 
 /// Value bytes a typed row group may hold before it is written, whatever its row count.
@@ -95,8 +98,14 @@ impl ParquetEncode {
             if column.physical == 7 && column.type_length <= 0 {
                 return Err("FIXED_LEN_BYTE_ARRAY needs a positive type_length".to_string());
             }
-            if column.date && column.physical != 1 {
-                return Err("DATE columns are INT32".to_string());
+            let stored = match column.logical {
+                Logical::Date => 1,
+                Logical::Timestamp { .. } => 2,
+                _ => column.physical,
+            };
+            if column.physical != stored {
+                let (name, logical) = (&column.name, column.logical);
+                return Err(format!("column {name} is stored as no {logical} is"));
             }
         }
         Ok(Self {
@@ -198,7 +207,7 @@ impl ParquetEncode {
         if self.rows == 0 {
             return Ok(());
         }
-        if self.out.groups.len() >= self.config.max_row_groups {
+        if self.out.footer.row_groups() >= self.config.max_row_groups {
             return Err("max_row_groups exceeded".to_string());
         }
         let empty = self.schema.iter().map(Held::new).collect();
@@ -451,7 +460,6 @@ impl Values {
     ) -> ColumnValues<'a> {
         match self {
             Self::Bool(values) => ColumnValues::Bool(values),
-            Self::I32(values) if schema.date => ColumnValues::Date(values),
             Self::I32(values) => ColumnValues::I32(values),
             Self::I64(values) => ColumnValues::I64(values),
             Self::F32(values) => ColumnValues::F32(values),
@@ -484,12 +492,10 @@ fn mismatch(schema: &ParquetSinkColumn) -> String {
     )
 }
 
-/// `values` as the dictionary `ids` index. The footer takes a DATE's type from its schema.
+/// `values` as the dictionary `ids` index.
 fn with_ids<'a>(values: ColumnValues<'a>, ids: &'a [u32]) -> Result<ColumnValues<'a>, String> {
     Ok(match values {
-        ColumnValues::I32(dictionary) | ColumnValues::Date(dictionary) => {
-            ColumnValues::DictI32 { dictionary, ids }
-        }
+        ColumnValues::I32(dictionary) => ColumnValues::DictI32 { dictionary, ids },
         ColumnValues::I64(dictionary) => ColumnValues::DictI64 { dictionary, ids },
         ColumnValues::F32(dictionary) => ColumnValues::DictF32 { dictionary, ids },
         ColumnValues::F64(dictionary) => ColumnValues::DictF64 { dictionary, ids },
@@ -503,40 +509,18 @@ fn with_ids<'a>(values: ColumnValues<'a>, ids: &'a [u32]) -> Result<ColumnValues
     })
 }
 
-/// A file's column `schema` as the encoder takes it, or as its footer describes it, which
-/// needs neither presence nor values.
-fn column<'a>(
-    schema: &'a ParquetSinkColumn,
-    rows: usize,
-    present: &'a [u8],
-    values: ColumnValues<'a>,
-) -> Column<'a> {
-    Column {
-        name: &schema.name,
-        rows,
-        codec: UNCOMPRESSED,
-        present: schema.optional.then_some(present),
-        values,
-    }
-}
-
 /// A file's bytes: those encoded and not yet taken, and what its footer needs of the rest.
 #[derive(Default)]
 struct FileOut {
     pending: Vec<u8>,
     /// Bytes encoded so far: 0 until the magic is.
     len: u64,
-    groups: Vec<WrittenGroup>,
+    footer: FileFooter,
     finished: bool,
     /// Sized by the first row group that needs it: a typed sink of short rows never needs the
     /// full-group worst case, and a shard export opens before its first row.
     page_scratch: Vec<u8>,
     snappy_table: Vec<u32>,
-}
-
-struct WrittenGroup {
-    rows: i64,
-    places: Vec<ChunkPlace>,
 }
 
 impl FileOut {
@@ -570,7 +554,13 @@ impl FileOut {
                     Some(ids) => with_ids(values, ids)?,
                     None => values,
                 };
-                Ok(column(schema, rows, &chunk.present, values))
+                Ok(Column {
+                    name: &schema.name,
+                    rows,
+                    codec: UNCOMPRESSED,
+                    present: schema.optional.then_some(&chunk.present[..]),
+                    values,
+                })
             })
             .collect::<Result<Vec<_>, String>>()?;
         let mut places = vec![ChunkPlace::default(); columns.len()];
@@ -599,9 +589,7 @@ impl FileOut {
                 place.data_page_offset += start;
                 place.dictionary_page_offset = place.dictionary_page_offset.map(|at| at + start);
             }
-            let rows = num_rows;
-            self.groups.push(WrittenGroup { rows, places });
-            return Ok(());
+            return self.footer.push(schema, UNCOMPRESSED, num_rows, &places);
         }
         Err("parquet row group did not fit the encode buffer".to_string())
     }
@@ -611,46 +599,10 @@ impl FileOut {
         if self.finished {
             return Ok(());
         }
-        let empty: Vec<_> = schema.iter().map(|c| Values::new(c.physical)).collect();
-        let types: Vec<Column<'_>> = (schema.iter().zip(&empty))
-            .map(|(schema, empty)| column(schema, 0, &[], empty.encoded(schema, &[])))
-            .collect();
-        let columns = (self.groups.iter())
-            .map(|group| {
-                let chunks = types.iter().zip(&group.places);
-                chunks
-                    .map(|(plain, place)| {
-                        let values = match place.dictionary_page_offset {
-                            Some(_) => with_ids(plain.values, &[])?,
-                            None => plain.values,
-                        };
-                        Ok(Column {
-                            rows: group.rows as usize,
-                            values,
-                            ..*plain
-                        })
-                    })
-                    .collect()
-            })
-            .collect::<Result<Vec<Vec<Column<'_>>>, String>>()?;
-        let groups: Vec<_> = (self.groups.iter().zip(&columns))
-            .map(|(group, columns)| RowGroupFooter {
-                num_rows: group.rows,
-                columns,
-                places: &group.places,
-            })
-            .collect();
-        // In room doubled until it fits. No other limit: the footer comes last, so one would
-        // fail a file already written.
-        let mut room = FOOTER_ROOM;
-        let len = loop {
-            let write = |out: &mut [u8]| write_footer(out, &types, &groups);
-            match queue(&mut self.pending, room, write)? {
-                Some(len) => break len,
-                None => room = room.saturating_mul(2),
-            }
-        };
-        self.advance(len)?;
+        for piece in std::mem::take(&mut self.footer).finish(schema)? {
+            self.advance(piece.len())?;
+            self.pending.extend_from_slice(&piece);
+        }
         self.finished = true;
         Ok(())
     }
@@ -675,7 +627,7 @@ fn queue(
     }
 }
 
-/// The sink columns for catalog columns `ids`, in order, a DATE annotated as one.
+/// The sink columns for catalog columns `ids`, in order.
 pub fn sink_columns(
     catalog: &[wcol_data::catalog::CatalogColumn],
     ids: &[u32],
@@ -693,7 +645,7 @@ pub fn sink_columns(
                 optional: column.max_def > 0,
                 physical: column.physical,
                 type_length: column.type_length,
-                date: column.logical == wcol_data::catalog::Logical::Date,
+                logical: column.logical,
             })
         })
         .collect()
@@ -702,6 +654,7 @@ pub fn sink_columns(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_data::catalog::TimeUnit;
 
     fn column(name: &str, optional: bool, physical: i32) -> ParquetSinkColumn {
         ParquetSinkColumn {
@@ -709,7 +662,7 @@ mod tests {
             optional,
             physical,
             type_length: 0,
-            date: false,
+            logical: Logical::None,
         }
     }
 
@@ -747,6 +700,39 @@ mod tests {
         held.extend(&schema, &batch, &[5, 1, 6, 0, 4], 5).unwrap();
         assert_eq!(held.present, [0b1010_1101, 0b01]);
         assert!(matches!(held.values, Values::I64(values) if values == [0, 2, 3, 5, 6, 0]));
+    }
+
+    /// The footer says what a DATE and a TIMESTAMP of each of Parquet's units mean, and the
+    /// writer takes neither of values stored as another type.
+    #[test]
+    fn dates_and_timestamps_are_annotated() {
+        let timestamp = |unit, utc| Logical::Timestamp { unit, utc };
+        let logicals = [
+            Logical::None,
+            Logical::Date,
+            timestamp(TimeUnit::Millis, true),
+            timestamp(TimeUnit::Micros, false),
+            timestamp(TimeUnit::Nanos, true),
+        ];
+        let schema = |physical: [i32; 5]| -> Vec<_> {
+            (logicals.iter().zip(physical))
+                .map(|(&logical, physical)| ParquetSinkColumn {
+                    logical,
+                    ..column("c", true, physical)
+                })
+                .collect()
+        };
+        let open =
+            |physical| ParquetEncode::open_typed(schema(physical), ParquetEncodeConfig::FULL_FILE);
+        let mut file = open([1, 1, 2, 2, 2]).unwrap();
+        file.finish_file().unwrap();
+        let mut bytes = Vec::new();
+        file.take_output(&mut bytes);
+        let footer = crate::plan_footer(&bytes[4..bytes.len() - 8], bytes.len() as u64).unwrap();
+        let read: Vec<_> = footer.leaves.iter().map(|leaf| leaf.logical).collect();
+        assert_eq!(read, logicals);
+        assert!(open([1, 2, 2, 2, 2]).is_err());
+        assert!(open([1, 1, 2, 1, 2]).is_err());
     }
 
     /// A shard export opens its sink when the reducer starts, long before its first row:

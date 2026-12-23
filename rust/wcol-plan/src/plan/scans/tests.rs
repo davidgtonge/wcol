@@ -400,7 +400,7 @@ fn rows_go_where_the_plan_sends_them() {
                 optional: false,
                 physical: INT64,
                 type_length: 0,
-                date: false,
+                logical: Logical::None,
             }],
             partition_columns: vec![1],
         }

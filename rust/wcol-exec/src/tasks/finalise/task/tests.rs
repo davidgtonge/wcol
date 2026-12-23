@@ -21,6 +21,7 @@ use crate::testutil::{
 use crate::transport::port_budget::Slots;
 use crate::transport::stream_pool::StreamPoolSession;
 use wcol_aggregate::stream::{FrameKind, HEADER_BYTES};
+use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::kernels::sort::SORT_ROW_BYTES;
@@ -250,7 +251,7 @@ fn a_streamed_export_keeps_the_schema_types_of_columns_of_nulls() {
         optional: true,
         physical,
         type_length: 0,
-        date: false,
+        logical: Logical::None,
     };
     let parquet = CoordinatorStep::Parquet {
         target_row_group_rows: 64,
@@ -719,7 +720,7 @@ fn parquet_query() -> (Query, CoordinatorStep) {
         optional: true,
         physical,
         type_length: 0,
-        date: false,
+        logical: Logical::None,
     };
     let parquet = CoordinatorStep::Parquet {
         target_row_group_rows: 2,
@@ -761,7 +762,7 @@ fn a_streamed_shard_export_equals_its_golden() {
         optional: true,
         physical: 2,
         type_length: 0,
-        date: false,
+        logical: Logical::None,
     };
     let parquet = CoordinatorStep::Parquet {
         target_row_group_rows: 64,
@@ -1157,7 +1158,7 @@ fn row_parquet_bytes_equal_their_golden() {
         optional: true,
         physical: 2,
         type_length: 0,
-        date: false,
+        logical: Logical::None,
     };
     let parquet = CoordinatorStep::Parquet {
         target_row_group_rows: 128,
@@ -1601,7 +1602,7 @@ fn a_row_finaliser_of_no_producers_writes_its_empty_answer() {
             optional: true,
             physical: 2,
             type_length: 0,
-            date: false,
+            logical: Logical::None,
         }],
     };
     let steps = vec![join(), CoordinatorStep::Project(vec![USER]), parquet];

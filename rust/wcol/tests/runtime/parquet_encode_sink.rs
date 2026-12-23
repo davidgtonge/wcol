@@ -6,6 +6,7 @@ use compact_parquet_thrift::pages::{
 };
 use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 use compact_parquet_thrift::values::DeltaByteParts;
+use wcol_data::catalog::Logical;
 use wcol_data::OwnedWcolBatch;
 use wcol_data::SelectionMask;
 use wcol_parquet::{plan_footer, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
@@ -108,7 +109,7 @@ fn int64(name: &str, optional: bool) -> Vec<ParquetSinkColumn> {
         optional,
         physical: 2,
         type_length: 0,
-        date: false,
+        logical: Logical::None,
     }]
 }
 

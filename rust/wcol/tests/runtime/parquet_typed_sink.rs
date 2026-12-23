@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::Command;
 
 use temp::TempPath;
+use wcol_data::catalog::Logical;
 use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
@@ -27,14 +28,14 @@ fn col(
     optional: bool,
     physical: i32,
     type_length: i32,
-    date: bool,
+    logical: Logical,
 ) -> ParquetSinkColumn {
     ParquetSinkColumn {
         name: name.to_string(),
         optional,
         physical,
         type_length,
-        date,
+        logical,
     }
 }
 
@@ -107,17 +108,17 @@ fn sample_batch() -> OwnedWcolBatch {
 
 fn schema() -> Vec<ParquetSinkColumn> {
     vec![
-        col("flag", true, 0, 0, false),
-        col("i32", false, 1, 0, false),
-        col("i64", false, 2, 0, false),
-        col("day", false, 1, 0, true),
-        col("f32", false, 4, 0, false),
-        col("f64", true, 5, 0, false),
-        col("text", true, 6, 0, false),
-        col("fixed", false, 7, 2, false),
-        col("dbytes", false, 6, 0, false),
-        col("di64", false, 2, 0, false),
-        col("df64", false, 5, 0, false),
+        col("flag", true, 0, 0, Logical::None),
+        col("i32", false, 1, 0, Logical::None),
+        col("i64", false, 2, 0, Logical::None),
+        col("day", false, 1, 0, Logical::Date),
+        col("f32", false, 4, 0, Logical::None),
+        col("f64", true, 5, 0, Logical::None),
+        col("text", true, 6, 0, Logical::None),
+        col("fixed", false, 7, 2, Logical::None),
+        col("dbytes", false, 6, 0, Logical::None),
+        col("di64", false, 2, 0, Logical::None),
+        col("df64", false, 5, 0, Logical::None),
     ]
 }
 
@@ -431,7 +432,7 @@ fn typed_sink_round_trips_every_physical_type() {
 #[test]
 fn required_null_is_rejected() {
     let mut enc = ParquetEncode::open_typed(
-        vec![col("n", false, 2, 0, false)],
+        vec![col("n", false, 2, 0, Logical::None)],
         ParquetEncodeConfig {
             max_row_group_rows: 8,
             max_row_groups: 2,
@@ -451,7 +452,8 @@ fn a_changed_dictionary_starts_a_new_row_group() {
         max_row_group_rows: 100,
         max_row_groups: 4,
     };
-    let mut enc = ParquetEncode::open_typed(vec![col("s", false, 6, 0, false)], config).unwrap();
+    let mut enc =
+        ParquetEncode::open_typed(vec![col("s", false, 6, 0, Logical::None)], config).unwrap();
     let mut first = OwnedWcolBatch::empty();
     first.push_dict_id_column(0, vec![0], vec![1], dict_bytes(0, &[b"one"]));
     first.set_row_count(1).unwrap();
@@ -488,7 +490,8 @@ fn long_strings_cut_row_groups_by_bytes() {
         max_row_group_rows: 65_536,
         max_row_groups: 64,
     };
-    let mut enc = ParquetEncode::open_typed(vec![col("s", false, 6, 0, false)], config).unwrap();
+    let mut enc =
+        ParquetEncode::open_typed(vec![col("s", false, 6, 0, Logical::None)], config).unwrap();
     let mut offsets = vec![0u32];
     let mut bytes = Vec::new();
     for row in 0..ROWS {

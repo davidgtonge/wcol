@@ -13,13 +13,13 @@ import { shouldArmAlarm, sinkTaskIds, sinksToReplay, type GraphPlan } from "../.
 import type { ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
 import { classOf, WcolError } from "../../../src/runtime/error-class.ts";
 import { sha256Hex } from "../digest.ts";
-import { r2Bucket } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import { jobLimits, refuseUrlSources, withContainerReducers, type JobRequest } from "./job-request.ts";
 import {
   allowUnpinned,
   loadDescriptor,
   loadPrepared,
+  outputBucket,
   pinSources,
   pinsMatch,
   planPinned,
@@ -29,6 +29,7 @@ import {
   writeImmutable,
 } from "./plan.ts";
 import { withIcebergFiles } from "./iceberg.ts";
+import { planAppend, sinkTarget } from "./iceberg-append.ts";
 import { finishPublication, publicationOf } from "./publish.ts";
 import { type Committed, finishPrepared, readResult, SUPERSEDED } from "./finish.ts";
 import { recordFailure, updateAttempt } from "./ledger.ts";
@@ -181,8 +182,8 @@ async function survivingRun(ctx: GraphJobContext, jobId: string, prepared: Prepa
   // `graph` is a job of steps' first, and its outputs are its last graph's, numbered as that
   // one's tasks: the first's sinks among them do not say that every file is there.
   if (plan.step) return undefined;
-  const bucket = r2Bucket(ctx.env, plan.bucket);
-  const survivors = await verifiedOutputs(bucket, await durableOutputs(ctx, jobId, graph, bucket));
+  const { store } = sinkTarget(ctx.env, prepared.descriptor, jobId, 0, undefined);
+  const survivors = await verifiedOutputs(store, await durableOutputs(ctx, jobId, graph, outputBucket(ctx.env)));
   if (sinksToReplay(graph, new Set(survivors.keys())).length > 0) return undefined;
   return { outputs: sinkTaskIds(graph).flatMap((taskId) => (survivors.get(taskId) ?? []).map((object) => ({ ...object, parts: 1 }))) };
 }
@@ -335,7 +336,8 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
   const planStartMs = Date.now();
   try {
     const found = await withIcebergFiles(ctx.env, await ctx.wasm.load(), request.body, sources.sources);
-    const pinned = { objects: await pinSources(ctx.env, found.sources), icebergTables: found.tables };
+    const append = sources.appendTo ? await planAppend(ctx.env, await ctx.wasm.load(), sources.appendTo) : undefined;
+    const pinned = { objects: await pinSources(ctx.env, found.sources), icebergTables: found.tables, append };
     ({ prepared, reducers } = await planReducers(ctx, request, pinned, fingerprint));
   } catch (error) {
     ctx.wasm.reset();

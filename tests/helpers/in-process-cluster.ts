@@ -187,7 +187,7 @@ function taskState(name: string, waitUntil: WaitUntil, container?: unknown): Dur
   } as unknown as DurableObjectState;
 }
 
-type CoordinatorClass = new (state: DurableObjectState, env: never) => { fetch(request: Request): Promise<Response> };
+type CoordinatorClass = new (state: DurableObjectState, env: never) => { fetch(request: Request): Promise<Response>; alarm?(): Promise<void> };
 
 /** One coordinator per job id, wired to nodes and reducers by their bindings. */
 export function inProcessCluster(
@@ -227,6 +227,10 @@ export function inProcessCluster(
       const request = new Request("http://coordinator/jobs", { method: "POST", body: JSON.stringify(body) });
       const response = await coordinators.get(body.jobId).fetch(request);
       return { status: response.status, body: JSON.parse(await response.text()) as Record<string, unknown> };
+    },
+    /** The job's recovery alarm, as it fires. */
+    async alarm(jobId: string) {
+      await coordinators.get(jobId).alarm?.();
     },
     /** `GET /jobs` on the job's coordinator: its record. */
     async status(jobId: string) {

@@ -324,7 +324,8 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
 }
 
 export function outputBucketFor(env: GraphTaskEnv, bindingName: string): R2OutputBucket {
-  if (bindingName) return r2Bucket(env, bindingName);
+  // The coordinator names it (`sinkTarget`): `output`, or the bucket of a table appended to.
+  if (bindingName) return sourceBucket(env, bindingName);
   if (!env.OUTPUT) throw new Error("R2 output binding is missing");
   return env.OUTPUT;
 }

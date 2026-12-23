@@ -15,11 +15,11 @@ import { createStageTimeline, type StageSpan } from "../../../src/runtime/coordi
 import { r2Bucket } from "../node/node.ts";
 import { attemptKey, forgetWork, nextUnit, registerWork } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { coloOnce } from "../colo.ts";
-import { FOOTER_READS, outputBucket, planNext, type Prepared, readSources, writtenFooter } from "./plan.ts";
+import { FOOTER_READS, planNext, type Prepared, readSources, writtenFooter } from "./plan.ts";
 import { exportSink } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { createInProcessRemote, type TaskSink } from "../../../src/runtime/host/in-process.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
-import { attemptObjectKeyJobs } from "../../../src/runtime/host/parquet-attempt-key.ts";
+import { sinkTarget } from "./iceberg-append.ts";
 import { r2BindingSession } from "../r2.ts";
 import { type GraphJobContext, type GraphJobRecord, type LiveAttempt, toTaskSource } from "./record.ts";
 import { liveGraph } from "./live.ts";
@@ -120,13 +120,12 @@ function coordinatorRemote(
   step: number | undefined,
   wasm: WcolStreamWasm,
 ): GraphRemote {
-  const bucketName = prepared.descriptor.bucket;
-  const bucket = bucketName ? r2Bucket(ctx.env, bucketName) : outputBucket(ctx.env);
+  const target = sinkTarget(ctx.env, prepared.descriptor, job.jobId, attempt, step);
   const layout = graph.output?.layout ?? "single_file";
   const work = attemptKey(job.jobId, attempt);
   const spillBucket = ctx.env.OUTPUT;
   const parquetSink = (task: RunnableTask): TaskSink => {
-    const sink = exportSink(layout, (key) => r2BindingSession(bucket, key), attemptObjectKeyJobs(job.jobId, task.taskId, attempt, step));
+    const sink = exportSink(layout, (key) => r2BindingSession(target.store, key), target.key(task.taskId));
     return {
       writePort: sink.writePort,
       finish: async () => ({ kind: "objects", objects: await sink.finish() }),

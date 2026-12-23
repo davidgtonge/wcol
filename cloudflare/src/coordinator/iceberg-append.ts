@@ -1,0 +1,213 @@
+/**
+ * Appending a job's Parquet files to an Iceberg table. What the files, the manifests and the
+ * commit hold is the planner's (`icebergAppendStep`, `iceberg_append.rs`); this does the I/O.
+ *
+ * The commit is a publication (`publish.ts`). An attempt writes the manifest of its files,
+ * stages what it added, and marks the job `publishing`; from then the job only ever commits
+ * that, under the snapshot id its descriptor recorded before anything was written. Each try
+ * loads the table first: if it has the snapshot, the commit was made, whatever became of its
+ * answer; if not, the try builds on the head it just loaded and asserts it, so of two requests
+ * of the same head at most one applies, and one of an older head no longer can.
+ */
+import { createLimiter } from "../../../src/runtime/concurrency.ts";
+import { type IcebergName, icebergAppendStep } from "../../../src/runtime/coordinator/plan-dispatch.ts";
+import type { ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
+import { classOf, WcolError } from "../../../src/runtime/error-class.ts";
+import { attemptObjectKeyJobs, taskIdHex } from "../../../src/runtime/host/parquet-attempt-key.ts";
+import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
+import { r2Bucket, sourceBucket } from "../node/node.ts";
+import type { R2OutputBucket } from "../r2.ts";
+import { type CatalogTable, catalogError, catalogTable, fileLocation, icebergCatalog, metadataReader } from "./iceberg.ts";
+import { FOOTER_READS, outputBucket, writtenFooter } from "./plan.ts";
+import type { GraphJobContext, GraphJobEnv, JobDescriptor } from "./record.ts";
+
+/** The append a job makes, fixed when it is submitted: in its descriptor. */
+export type IcebergAppend = {
+  readonly name: IcebergName;
+  /** The table as it was planned for, as the planner's own text. */
+  readonly target: string;
+  /** The id of the snapshot the job adds, a decimal string: more than a JSON number holds. */
+  readonly snapshotId: string;
+};
+
+type Target = { "data-path": string; "metadata-path": string };
+
+/** What an attempt staged for its commit. */
+type Staged = {
+  /** The manifest and what it adds; null when the result has no rows, which commits nothing. */
+  added: { path: string; length: number; files: number; records: number; bytes: number } | null;
+};
+
+/** What a finished append added. */
+export type Appended = { snapshotId?: string; files: number; rows: number; bytes: number };
+
+/** Commits one publication tries: each after the one before lost to another writer, or went unanswered. */
+const COMMIT_TRIES = 4;
+
+const stagedKey = (jobId: string, attempt: number) => `_jobs/${jobId}/a${attempt}/append.json`;
+
+/** A positive 63-bit number, as snapshot ids are. */
+function newSnapshotId(): string {
+  const [random] = crypto.getRandomValues(new BigUint64Array(1));
+  return String((random! >> 1n) || 1n);
+}
+
+/** The append to `name`, refused if the table cannot take one. Reads the catalog, writes nothing. */
+export async function planAppend(env: GraphJobEnv, wasm: WcolStreamWasm, name: IcebergName): Promise<IcebergAppend> {
+  const table = await catalogTable(env, name);
+  const { answer } = icebergAppendStep<{ target: Target }>(wasm, { op: "target" }, [await table.load()]);
+  // Before the job runs: its files must be in buckets this deployment has.
+  for (const path of [answer.target["data-path"], answer.target["metadata-path"]]) {
+    sourceBucket(env, fileLocation(table.catalog, `${path}/x`).bucket);
+  }
+  return { name, target: JSON.stringify(answer.target), snapshotId: newSnapshotId() };
+}
+
+/** Where the sinks of a graph of `prepared`'s job write, each to its own key. */
+export type SinkTarget = { readonly bucket: string; readonly store: R2OutputBucket; readonly key: (taskId: number) => string };
+
+/**
+ * An append's files go in the table's data folder, named for the job, its snapshot, the
+ * attempt and the task, so that no two writers share one. Everything else a job writes, its
+ * steps' tables included, goes in its own bucket under `_jobs/`.
+ */
+export function sinkTarget(env: GraphJobEnv, descriptor: JobDescriptor, jobId: string, attempt: number, step: number | undefined): SinkTarget {
+  const { append, bucket } = descriptor;
+  if (!append || step !== undefined) {
+    return {
+      bucket: bucket ?? "",
+      store: bucket ? r2Bucket(env, bucket) : outputBucket(env),
+      key: (taskId) => attemptObjectKeyJobs(jobId, taskId, attempt, step),
+    };
+  }
+  const data = dataLocation(env, append);
+  return {
+    bucket: data.bucket,
+    store: data.store,
+    key: (taskId) => `${data.key}/wcol-${jobId}-${append.snapshotId}-a${attempt}-t${taskIdHex(taskId)}.parquet`,
+  };
+}
+
+/** The table's data folder: its path, and where that is. */
+function dataLocation(env: GraphJobEnv, append: IcebergAppend) {
+  const path = (JSON.parse(append.target) as Target)["data-path"];
+  const { bucket, key } = fileLocation(icebergCatalog(env, append.name.catalog), `${path}/x`);
+  return { path, bucket, key: key.slice(0, -"/x".length), store: sourceBucket(env, bucket) };
+}
+
+/** Put `bytes` at `path`, a file of a table of `append`'s catalog that nothing holds yet. */
+async function putNew(env: GraphJobEnv, append: IcebergAppend, path: string, bytes: Uint8Array): Promise<void> {
+  const { bucket, key } = fileLocation(icebergCatalog(env, append.name.catalog), path);
+  if ((await sourceBucket(env, bucket).put(key, bytes, { onlyIf: { etagDoesNotMatch: "*" } })) == null) {
+    throw new WcolError("bug", `${path} is already there`);
+  }
+}
+
+/**
+ * Write the manifest of `outputs`, `attempt`'s data files, and stage what it adds. Nothing of
+ * the table changes. The staged body.
+ */
+export async function stageAppend(ctx: GraphJobContext, jobId: string, append: IcebergAppend, outputs: ObjectPart[], attempt: number): Promise<string> {
+  const data = dataLocation(ctx.env, append);
+  const limit = createLimiter(FOOTER_READS);
+  const written = await Promise.all(
+    outputs.map(({ objectKey }) =>
+      limit(async () => {
+        const { size, footer } = await writtenFooter(data.store, objectKey);
+        return { objectKey, path: `${data.path}/${objectKey.slice(data.key.length + 1)}`, length: size, footer };
+      }),
+    ),
+  );
+  const wasm = await ctx.wasm.load();
+  const target = JSON.parse(append.target) as Target;
+  const { answer, file } = icebergAppendStep<{ added: Omit<NonNullable<Staged["added"]>, "path"> | null; empty: number[] }>(
+    wasm,
+    { op: "manifest", target, snapshotId: append.snapshotId, files: written.map(({ path, length }) => ({ path, length })) },
+    written.map((item) => item.footer),
+  );
+  let staged: Staged = { added: null };
+  if (answer.added) {
+    const path = `${target["metadata-path"]}/wcol-${jobId}-${append.snapshotId}-a${attempt}-m0.avro`;
+    await putNew(ctx.env, append, path, file);
+    staged = { added: { ...answer.added, path } };
+  }
+  // A scan that kept no row wrote a file the table is not given.
+  if (answer.empty.length > 0) await data.store.delete?.(answer.empty.map((at) => written[at]!.objectKey));
+  const body = JSON.stringify(staged);
+  await outputBucket(ctx.env).put(stagedKey(jobId, attempt), body);
+  return body;
+}
+
+/** What `attempt` staged. */
+async function readStaged(ctx: GraphJobContext, jobId: string, attempt: number): Promise<string> {
+  const found = await outputBucket(ctx.env).get(stagedKey(jobId, attempt));
+  if (!found || found.body == null) throw new WcolError("bug", `staged ${stagedKey(jobId, attempt)} is missing`);
+  return found.text();
+}
+
+/** What came of a commit sent: `conflict` did not apply; `unanswered` may have. */
+type Sent = "committed" | "conflict" | "unanswered";
+
+/** Post `body`. Rejects a request the catalog refused, which left the table as it was. */
+async function postCommit(table: CatalogTable, body: string): Promise<Sent> {
+  let response: Response;
+  try {
+    response = await table.update(body);
+  } catch {
+    return "unanswered";
+  }
+  await response.body?.cancel().catch(() => undefined);
+  if (response.ok) return "committed";
+  if (response.status === 409) return "conflict";
+  if (response.status >= 500 || response.status === 429) return "unanswered";
+  throw catalogError(response.status, `a commit to ${table.what}`);
+}
+
+/**
+ * Commit what `attempt` staged, unless the table already has the job's snapshot. Idempotent.
+ * A retryable failure may leave the snapshot in the table: trying again finds it there.
+ */
+export async function commitAppend(
+  ctx: GraphJobContext,
+  jobId: string,
+  attempt: number,
+  append: IcebergAppend,
+  staged = undefined as string | undefined,
+): Promise<Appended> {
+  const { added } = JSON.parse(staged ?? (await readStaged(ctx, jobId, attempt))) as Staged;
+  if (!added) return { files: 0, rows: 0, bytes: 0 };
+  const appended = { snapshotId: append.snapshotId, files: added.files, rows: added.records, bytes: added.bytes };
+  const target = JSON.parse(append.target) as Target;
+  const step = { target, snapshotId: append.snapshotId };
+  try {
+    const table = await catalogTable(ctx.env, append.name);
+    const wasm = await ctx.wasm.load();
+    let last: Sent | undefined;
+    for (let sent = 0; ; sent++) {
+      const loaded = await table.load();
+      const { answer: head } = icebergAppendStep<{ committed: boolean; manifestList?: string | null }>(wasm, { op: "head", ...step }, [loaded]);
+      if (head.committed) return appended;
+      if (sent === COMMIT_TRIES) break;
+      if (sent > 0) await new Promise((resolve) => setTimeout(resolve, 100 * 2 ** sent * Math.random()));
+      const read = metadataReader(ctx.env, table.catalog);
+      const base = head.manifestList ? await read({ path: head.manifestList }) : new Uint8Array();
+      // Named for this try alone: it holds only on the head it was made for.
+      const manifestList = `${target["metadata-path"]}/snap-${append.snapshotId}-${attempt}-${crypto.randomUUID()}.avro`;
+      const { answer, file } = icebergAppendStep<{ request: string }>(
+        wasm,
+        { op: "commit", ...step, added, manifestList, nowMs: Date.now(), jobId },
+        [loaded, base],
+      );
+      await putNew(ctx.env, append, manifestList, file);
+      last = await postCommit(table, answer.request);
+      if (last === "committed") return appended;
+    }
+    throw new WcolError(
+      "retryable",
+      last === "conflict" ? `other writers committed first ${COMMIT_TRIES} times` : `the catalog did not answer ${COMMIT_TRIES} commits`,
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new WcolError(classOf(error), `appending snapshot ${append.snapshotId}: ${message}`);
+  }
+}

@@ -7,8 +7,6 @@
 //! (`wcol-aggregate/docs/task-memory.md`), and its pool opens with them on Workers, in
 //! `wcs_sp_open_graph`. Natively an edge's slots are [`EDGE_BYTES`].
 
-use wcol_data::wcs_frame::WCS_MAX_FRAME;
-
 const KIB: usize = 1024;
 
 /// A kind of port buffer: its total across a task's ports, and each port's floor and ceiling.
@@ -59,10 +57,10 @@ impl Slots {
 }
 
 /// The size of both buffers of a native edge (`docs/native-host.md` §4). They move between
-/// the producer's output port and the consumer's input port, so they are one size. It is the
-/// longest frame's, whatever the task's ports: an edge under a frame could not carry it, and
-/// one scan may feed reducers of 64 inputs and of 65.
-pub const EDGE_BYTES: usize = WCS_MAX_FRAME;
+/// the producer's output port and the consumer's input port, so they are one size, whatever the
+/// tasks' ports: one scan may feed reducers of 64 inputs and of 65. Frames are cut to it, so it
+/// holds a group with a long key beside its widest states, which half of it does not.
+pub const EDGE_BYTES: usize = 64 * KIB;
 
 #[cfg(test)]
 mod tests {

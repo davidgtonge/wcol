@@ -45,7 +45,7 @@ unchanged.
 | 1. One process, threads as CPUs | Implemented: every task of the plan opens in one process, on the thread that first runs it (`Unopened::open`) |
 | 2. Run until blocked | Implemented, tested; each task's time in the ready queue is not measured yet |
 | 3. Run states | Implemented, tested exhaustively (`run.rs`, `run/tests.rs`); no `Failed` state: a failure ends the run |
-| 4. Edges | Implemented, tested, each buffer the longest frame's size (`EDGE_BYTES`) |
+| 4. Edges | Implemented, tested, each buffer 64 KiB (`EDGE_BYTES`) |
 | 5. I/O ownership | Implemented, tested: reads `pread` the file, spill goes to temporary files, sinks write to the caller's writer |
 | 6. Memory | Implemented, tested: floors reserved at open, growths granted or spilled for (`run_native_grows_reducers_from_the_pool_and_spills_where_refused`), every aggregate finishing within its floor (`clickbench_aggregates_finish_within_their_floors`) |
 | 7. Moving a session between threads | Implemented: cut-over removed the blocker |
@@ -350,8 +350,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   gzipped) after B's serialization work.
 - **One buffer size for every edge.** Workers sizes a scan's output slots and a reducer's input
   slots separately, because it streams bytes between them. Moved buffers must be the same size,
-  so every native edge's are the longest frame's: `port_budget::EDGE_BYTES`, `MAX_FRAME`.
-  Whatever a producer writes then fits, and all of a task's edges agree
+  so every native edge's are 64 KiB (`port_budget::EDGE_BYTES`). Frames are cut to it, so
+  whatever a producer writes fits, and all of a task's edges agree
   (`each_edges_two_ends_are_one_size`, `many_reducers_carry_their_widest_group`,
   `many_scans_carry_their_widest_group`).
 
@@ -382,8 +382,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
 - **Decided (2026-12-10), restating the rules above as the contract every host keeps:**
   - **Each edge has exactly two buffers.** The edge's queues and the two tasks' ports hold
     ownership of them, never copies.
-  - **Capacity is the longest frame's** (changed 2026-12-23; before, the smaller of the two
-    ends' budget shares).
+  - **Capacity is 64 KiB** (changed 2026-12-23; before, the smaller of the two ends' budget
+    shares, or the producer's widest indivisible frame if that was more).
   - **Four settings stay separate:** frame size (serialization granularity), buffer size
     (communication capacity), batch size (locality and SIMD) and read size (storage
     throughput). A buffer may hold several frames, but each whole frame fits in one buffer, so
@@ -960,8 +960,8 @@ memory, counted in its floor, not a copy.
   into its own frame buffer, and the reducer reassembled frames split across slots in its
   stream buffer. Cutting each frame to its edge's buffer removed both. The cap went into the
   combiner as a frame cap taken at open, chosen by the user on 2026-12-06 over shrinking
-  `MAX_PAYLOAD`. B cut every frame kind on 2026-12-10. A reducer's group cannot be cut, so an
-  edge holds the longest frame (section 4).
+  `MAX_PAYLOAD`. B cut every frame kind on 2026-12-10. A reducer's group cannot be cut, so
+  a task whose widest group is past its edge's frame is refused as it opens (section 4).
 - **Natively these copies were a larger share of the time than on Workers, where RPC
   dominates.** So they came out (stage 5) before any scheduler work.
 

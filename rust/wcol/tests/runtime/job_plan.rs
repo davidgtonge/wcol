@@ -2460,8 +2460,8 @@ fn group_long_key(
 }
 
 /// A group key's size is not known when its tasks open: a string value can be any length. A
-/// frame is never split across buffers, and an edge holds the longest, so a key that just fits
-/// a frame arrives whole, however many reducers its scan feeds and they feed the root. One a
+/// frame is never split across buffers, and every edge is one size, so a key that just fits its
+/// frame arrives whole, however many reducers its scan feeds and they feed the root. One a
 /// byte longer fails the run with a typed error naming it (`CombineError::KeyTooLong`), rather
 /// than being cut or carried in pieces.
 #[test]

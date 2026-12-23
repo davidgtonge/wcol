@@ -2,7 +2,7 @@
 //
 //   node nodejs/pack.js addon <dir> [platform]   the add-on's package, from `cargo build --release
 //                                                -p wcol-nodejs`, as a folder in <dir>
-//   node nodejs/pack.js wcol <dir>               the `wcol` package, as a folder in <dir>
+//   node nodejs/pack.js wcol <dir>               the `@wcol/node` package, as a folder in <dir>
 //
 // `npm run build:nodejs` builds the add-on into nodejs/node_modules, where the tests find it.
 

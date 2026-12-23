@@ -1,5 +1,5 @@
 {
-  "name": "wcol",
+  "name": "@wcol/node",
   "version": "0.0.0",
   "description": "SQL over Parquet and CSV files on disk, run inside Node.js by WCOL's native engine",
   "keywords": ["sql", "parquet", "csv", "olap", "analytics", "query"],

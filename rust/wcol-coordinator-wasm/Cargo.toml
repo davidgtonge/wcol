@@ -21,3 +21,6 @@ dlmalloc = { version = "0.2", features = ["global"] }
 # `CREATE MODEL`: its planning, the resident k-means and the coordinator's k-means exports.
 # `scripts/build-split-wasm.mjs` always turns it on.
 kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]
+# ZSTD pages, for a job of one scan, which runs here: libzstd's C, so a build needs a clang for
+# wasm32. The build script always turns it on.
+zstd = ["wcol-exec/zstd"]

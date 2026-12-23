@@ -20,8 +20,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - name: Binaryen (wasm-opt)
-        run: sudo apt-get update && sudo apt-get install -y binaryen
+      # clang and llvm-ar compile libzstd's C, for ZSTD pages, to Wasm.
+      - name: Binaryen (wasm-opt), clang and LLVM
+        run: sudo apt-get update && sudo apt-get install -y binaryen clang llvm
       - uses: actions/setup-node@v4
         with:
           node-version: 22

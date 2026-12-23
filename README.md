@@ -60,8 +60,8 @@ quarters of the memory, or all but 1 GiB on a machine with more than 4 GiB. `--t
 ## What it runs
 
 `GROUP BY`, `HAVING`, `ORDER BY`, `DISTINCT`, `WITH`, subqueries, set operations, window functions,
-and joins of a file with itself. Files are Parquet, uncompressed or with Snappy, and on your machine
-with ZSTD too. Joins of several files, CSV and Iceberg are on the [roadmap](ROADMAP.md).
+and joins of a file with itself. Files are Parquet, uncompressed or with Snappy or
+ZSTD. Joins of several files, CSV and Iceberg are on the [roadmap](ROADMAP.md).
 
 [What is supported](https://wcol.dev/docs/#features) lists this for each place WCOL runs, and
 [SQL in full](docs/sql.md) has the detail. WCOL is young, and refuses what it cannot run
@@ -110,7 +110,9 @@ SQL → Planner → Parallel scans → Hash-partitioned streams → Reducers →
 
 ## Build and test
 
-For the browser or Cloudflare builds, install Node 22.12 or newer and `wasm-opt` from Binaryen.
+For the browser or Cloudflare builds, install Node 22.12 or newer, `wasm-opt` from Binaryen,
+and a clang that compiles to Wasm: `apt-get install binaryen clang llvm` on Ubuntu, or
+`brew install binaryen llvm` on a Mac.
 
 ```bash
 (cd rust && rustup target add wasm32-unknown-unknown && cargo fetch)

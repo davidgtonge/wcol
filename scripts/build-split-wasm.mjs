@@ -4,12 +4,10 @@
  *
  *   node scripts/build-split-wasm.mjs node
  *   node scripts/build-split-wasm.mjs node gzip
- *   node scripts/build-split-wasm.mjs node zstd
- *   node scripts/build-split-wasm.mjs node gzip,zstd
  *   node scripts/build-split-wasm.mjs coordinator
  *
- * `gzip` and `zstd` enable the scanner's gzip and ZSTD page decoders. They apply to the node
- * Wasm only: the coordinator does not scan pages. The default node build leaves them off.
+ * Both builds read ZSTD pages: a job of one scan runs it on the coordinator. `gzip` adds the
+ * scanner's gzip page decoder to the node build alone, which such a job does not use.
  *
  * Both builds always turn on `kmeans` (`CREATE MODEL`), which native builds leave out: the
  * hosts drive the resident k-means through exports only it links.
@@ -30,32 +28,14 @@ import { NODE_ENTRY_EXPORT, PLANNER_EXPORTS, wasmExportNames } from "./node-wasm
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const rustDir = path.join(root, "rust");
 const which = process.argv[2];
-const NODE_CODECS = ["gzip", "zstd"];
 
-function nodeFeatures(arg) {
-  if (arg === undefined) return [];
-  const names = arg
-    .split(",")
-    .map((name) => name.trim())
-    .filter(Boolean);
-  const unique = new Set(names);
-  if (
-    names.length === 0 ||
-    unique.size !== names.length ||
-    names.some((name) => !NODE_CODECS.includes(name))
-  ) {
-    return null;
-  }
-  return names;
-}
-
-const features = nodeFeatures(process.argv[3]);
-if ((which !== "node" && which !== "coordinator") || features === null) {
-  console.error("usage: build-split-wasm.mjs node|coordinator [gzip|zstd|gzip,zstd]");
+const codec = process.argv[3];
+if ((which !== "node" && which !== "coordinator") || (codec !== undefined && codec !== "gzip")) {
+  console.error("usage: build-split-wasm.mjs node|coordinator [gzip]");
   process.exit(2);
 }
-if (features.length && which !== "node") {
-  console.error("page codecs are a node wasm feature: the coordinator does not scan parquet");
+if (codec && which !== "node") {
+  console.error("gzip pages are a node wasm feature");
   process.exit(2);
 }
 
@@ -71,10 +51,10 @@ const cargo = [
   "--release",
   "--offline",
 ];
-cargo.push("--features", ["kmeans", ...features].join(","));
+cargo.push("--features", ["kmeans", "zstd", ...(codec ? [codec] : [])].join(","));
 /** The C toolchain for libzstd: the environment's, or on macOS Homebrew's LLVM. */
 function wasmC() {
-  if (!features.includes("zstd") || process.env.CC_wasm32_unknown_unknown) return {};
+  if (process.env.CC_wasm32_unknown_unknown) return {};
   if (process.platform !== "darwin") return {};
   const llvm = "/opt/homebrew/opt/llvm/bin";
   if (!fs.existsSync(path.join(llvm, "clang"))) {
@@ -165,7 +145,6 @@ if (which === "node") {
   // Unicode's simple case folding, 48,044 / 22,625 of it): measured 1,428,181 / 547,344, gzip
   // 1,465,178 / 572,600. Each keeps the margin the ceilings before it had over main's build
   // then (1,104,769 / 424,273, gzip 1,141,705 / 450,067): 24.9% / 18.1%, gzip 24.8% / 18.0%.
-  const codecKey = [...features].sort().join(",");
   //
   // ZSTD pages (libzstd's decoder, C compiled for wasm32) were added on 2026-12-19 with ceilings
   // of their own: the default's and gzip's, plus ZSTD's measured cost with a fifth more room.
@@ -174,13 +153,10 @@ if (which === "node") {
   //
   // The default's gzip ceiling was raised to 655,000 with the user's approval on 2026-12-23, for
   // scans that stop at a LIMIT and grow their page room: main measured 646,400 on CI before.
-  const ceilings = {
-    "": [1_784_000, 655_000],
-    gzip: [1_829_000, 676_000],
-    zstd: [1_912_000, 690_000],
-    "gzip,zstd": [1_958_000, 719_000],
-  };
-  const [budget, gzipBudget] = ceilings[codecKey];
+  //
+  // Every node build has ZSTD since 2026-12-23, so the default and gzip builds took the ceilings
+  // that ZSTD's builds had: 1,912,000 / 690,000 and 1,958,000 / 719,000.
+  const [budget, gzipBudget] = codec === "gzip" ? [1_958_000, 719_000] : [1_912_000, 690_000];
   const banned = exports.filter((name) => PLANNER_EXPORTS.includes(name));
   if (banned.length) {
     console.error(`node wasm exports planner symbols: ${banned.join(", ")}`);

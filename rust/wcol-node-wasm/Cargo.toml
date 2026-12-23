@@ -17,9 +17,9 @@ wcol-exec = { path = "../wcol-exec" }
 dlmalloc = { version = "0.2", features = ["global"] }
 
 [features]
-# `node scripts/build-split-wasm.mjs node gzip`, `node zstd` or `node gzip,zstd`. The
-# coordinator Wasm does not scan.
+# `node scripts/build-split-wasm.mjs node gzip`. The coordinator Wasm has no such feature.
 gzip = ["wcol-exec/gzip"]
+# libzstd's C, so a build needs a clang for wasm32: the build script always turns it on.
 zstd = ["wcol-exec/zstd"]
 # The resident k-means sink and its stream-pool exports, for `CREATE MODEL`.
 # `scripts/build-split-wasm.mjs` always turns it on.

@@ -41,7 +41,7 @@ function buildAnalyzeWasm() {
       "--offline",
       // As `build-split-wasm.mjs` ships it.
       "--features",
-      "kmeans",
+      "kmeans,zstd",
       "--config",
       'profile.release.strip="none"',
     ],

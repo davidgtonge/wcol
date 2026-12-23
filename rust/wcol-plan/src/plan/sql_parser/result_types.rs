@@ -1,0 +1,417 @@
+//! What each column of an answer holds, for a host that hands typed rows on. It is read off the
+//! query as written and its table's columns, before anything runs or is rewritten: so neither a
+//! value, such as a subquery's NULL, nor the plan chosen for the query changes a column's type.
+//! It takes a query the planner has already accepted, and refuses nothing the planner does not.
+
+use std::borrow::Cow;
+
+use super::lower::same_name;
+use super::plan::{cast_to, casts_to_text, expr_to_literal, expression, output_name};
+use super::{AggFn, BinOp, Expr, Ident, JoinKind, PlanError, Source, Written};
+use wcol_data::catalog::TimeUnit;
+use wcol_exec::program::compute::CastTo;
+use wcol_predicate::Literal;
+
+/// A result column's type. Any column may hold NULL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResultType {
+    Boolean,
+    Int32,
+    /// An integer that may pass 32 bits but not 2^53, so that a double holds it: a count, a
+    /// rank, a length, a part of a date, or such numbers and 32-bit ones added.
+    Int53,
+    Int64,
+    /// A SUM of integers. One past 64 bits comes as its exact digits, in a column of text.
+    IntegerSum,
+    Float32,
+    Float64,
+    /// A double that counts units of 10^-scale until it is divided: the average of a DECIMAL.
+    ScaledFloat {
+        scale: u8,
+    },
+    /// An integer that counts units of 10^-scale; a SUM of them as [`Self::IntegerSum`] says,
+    /// its precision 38.
+    Decimal {
+        precision: u8,
+        scale: u8,
+    },
+    Text,
+    /// Its 16 bytes.
+    Uuid,
+    /// Days since 1970-01-01.
+    Date,
+    /// Time since midnight.
+    Time {
+        unit: TimeUnit,
+        utc: bool,
+    },
+    /// Time since 1970-01-01 00:00: an instant if `utc`.
+    Timestamp {
+        unit: TimeUnit,
+        utc: bool,
+    },
+}
+use ResultType::{Boolean, Decimal, Float32, Float64, Int32, Int53, Int64, IntegerSum, Text};
+
+/// The digits DuckDB gives a SUM of DECIMALs.
+const SUM_DIGITS: u8 = 38;
+
+/// The type of an expression: `None` of a NULL, which is of any.
+type Typed = Option<ResultType>;
+
+/// The types of the result columns of `query` over the job's `table`, which has `columns`.
+pub fn result_types(
+    query: &Written<'_>,
+    table: &str,
+    columns: Vec<(&str, ResultType)>,
+) -> Result<Vec<ResultType>, PlanError> {
+    let column = |(name, ty)| (Cow::Borrowed(name), Some(ty));
+    let table = Named {
+        name: Ident(table),
+        columns: columns.into_iter().map(column).collect(),
+    };
+    let columns = query_columns(query, &[table], &[])?;
+    // DuckDB types a column that is only ever NULL as an INTEGER.
+    Ok((columns.into_iter())
+        .map(|(_, ty)| ty.unwrap_or(Int32))
+        .collect())
+}
+
+type Columns<'a> = Vec<(Cow<'a, str>, Typed)>;
+
+/// A table, a query a WITH names, or what a FROM names.
+#[derive(Clone)]
+struct Named<'a> {
+    name: Ident<'a>,
+    columns: Columns<'a>,
+}
+
+/// The columns of `query`, whose FROM may name `tables`, the last of a name first, and whose
+/// expressions may name the columns `outer` reads around it.
+fn query_columns<'a>(
+    query: &Written<'a>,
+    tables: &[Named<'a>],
+    outer: &[Named<'a>],
+) -> Result<Columns<'a>, PlanError> {
+    let mut tables = tables.to_vec();
+    for cte in &query.from.with {
+        let columns = query_columns(&cte.query, &tables, outer)?;
+        tables.push(Named {
+            name: cte.name,
+            columns: renamed(columns, &cte.columns),
+        });
+    }
+    let mut reads = source_reads(&query.from.source, query.alias, &tables, outer)?;
+    let own = reads.len();
+    reads.extend_from_slice(outer);
+    let scope = Scope {
+        tables: &tables,
+        reads: &reads,
+    };
+    let mut columns = Vec::with_capacity(query.select.len());
+    for item in &query.select {
+        if item.expr == Expr::Star {
+            columns.extend(reads[..own].iter().flat_map(|read| read.columns.clone()));
+            continue;
+        }
+        let name = match item.name() {
+            Some(name) => Cow::Borrowed(name.0),
+            None => Cow::Owned(output_name(&item.expr)),
+        };
+        columns.push((name, scope.of(&item.expr)?));
+    }
+    Ok(columns)
+}
+
+/// What a FROM of `source`, named `alias`, reads: a JOIN each of its sides.
+fn source_reads<'a>(
+    source: &Source<'a>,
+    alias: Option<Ident<'a>>,
+    tables: &[Named<'a>],
+    outer: &[Named<'a>],
+) -> Result<Vec<Named<'a>>, PlanError> {
+    let columns = match source {
+        Source::Named(name) => {
+            let table = tables.iter().rfind(|table| same_name(table.name, *name));
+            let table = table.ok_or(PlanError::UnknownTable)?;
+            let name = alias.unwrap_or(*name);
+            let columns = table.columns.clone();
+            return Ok(vec![Named { name, columns }]);
+        }
+        Source::Join(join) => {
+            let [left, right] = [&join.left, &join.right];
+            let mut reads = source_reads(&left.source, left.alias, tables, outer)?;
+            if !matches!(join.kind, JoinKind::Semi | JoinKind::Anti) {
+                reads.extend(source_reads(&right.source, right.alias, tables, outer)?);
+            }
+            return Ok(reads);
+        }
+        Source::Nested { query, columns, .. } => {
+            renamed(query_columns(query, tables, outer)?, columns)
+        }
+        Source::SetOp(set_op) => (set_op.operands.iter())
+            .map(|operand| query_columns(&operand.query, tables, outer))
+            .reduce(|first, other| {
+                let both = first?.into_iter().zip(other?);
+                Ok(both
+                    .map(|((name, ty), (_, other))| (name, common(ty, other)))
+                    .collect())
+            })
+            .unwrap_or_else(|| Ok(Vec::new()))?,
+        Source::OneRow => Vec::new(),
+    };
+    let name = alias.unwrap_or(Ident(""));
+    Ok(vec![Named { name, columns }])
+}
+
+/// `columns` under `names`, as many as there are.
+fn renamed<'a>(mut columns: Columns<'a>, names: &[Ident<'a>]) -> Columns<'a> {
+    for ((name, _), given) in columns.iter_mut().zip(names) {
+        *name = Cow::Borrowed(given.0);
+    }
+    columns
+}
+
+/// What an expression's names may name.
+struct Scope<'s, 'a> {
+    /// Tables, for a subquery's FROM.
+    tables: &'s [Named<'a>],
+    /// What its query reads, then what the queries around that one read.
+    reads: &'s [Named<'a>],
+}
+
+impl<'a> Scope<'_, 'a> {
+    fn of(&self, expr: &Expr<'a>) -> Result<Typed, PlanError> {
+        Ok(Some(match expr {
+            Expr::Null => return Ok(None),
+            Expr::Ident(name) => return self.column(None, *name),
+            Expr::Qualified { table, column } => return self.column(Some(*table), *column),
+            Expr::Int(value) => literal(*value),
+            Expr::Number(_) => Float64,
+            Expr::Str(_) => Text,
+            Expr::Binary { .. } => return self.arithmetic(expr),
+            Expr::Compare { .. }
+            | Expr::Like { .. }
+            | Expr::And(..)
+            | Expr::Or(..)
+            | Expr::Not(_)
+            | Expr::IsNull { .. }
+            | Expr::NotDistinct { .. }
+            | Expr::Between { .. }
+            | Expr::In { .. }
+            | Expr::InQuery { .. }
+            | Expr::Exists { .. } => Boolean,
+            Expr::Agg { func, arg, .. } => match func {
+                AggFn::Count | AggFn::ApproxDistinct => Int53,
+                AggFn::Sum => return Ok(self.of(arg)?.map(sum)),
+                AggFn::Avg => return Ok(self.of(arg)?.map(average)),
+                AggFn::Min | AggFn::Max => return self.of(arg),
+            },
+            Expr::Window(window) => return self.of(&window.function),
+            Expr::Case {
+                branches,
+                otherwise,
+            } => {
+                let values = branches.iter().map(|(_, value)| value);
+                return self.common(values.chain(otherwise.as_deref()));
+            }
+            Expr::Cast { to, .. } => cast(*to)?,
+            Expr::Subquery(subquery) => {
+                let columns = query_columns(&subquery.query, self.tables, self.reads)?;
+                let first = columns.into_iter().next();
+                return Ok(first.and_then(|(_, ty)| ty));
+            }
+            Expr::Call { name, args } => return self.call(&name.0.to_ascii_lowercase(), args),
+            Expr::Star | Expr::ColumnOr { .. } => {
+                return Err(PlanError::Unsupported(
+                    "the type of a * or an unsettled name",
+                ))
+            }
+        }))
+    }
+
+    /// The type of column `name`, of `table` where that is said.
+    fn column(&self, table: Option<Ident<'a>>, name: Ident<'a>) -> Result<Typed, PlanError> {
+        (self.reads.iter())
+            .filter(|read| table.is_none_or(|table| same_name(read.name, table)))
+            .flat_map(|read| &read.columns)
+            .find(|(own, _)| same_name(Ident(own), name))
+            .map(|(_, ty)| *ty)
+            .ok_or(PlanError::UnknownColumn)
+    }
+
+    /// The type that holds every one of `values`.
+    fn common<'e>(&self, values: impl IntoIterator<Item = &'e Expr<'a>>) -> Result<Typed, PlanError>
+    where
+        'a: 'e,
+    {
+        let types = values.into_iter().map(|value| self.of(value));
+        types
+            .reduce(|ty, other| Ok(common(ty?, other?)))
+            .unwrap_or(Ok(None))
+    }
+
+    /// The type of a chain of arithmetic, which the parser builds left-deep: walked in a loop,
+    /// so that a long one takes no more stack than its deepest term.
+    fn arithmetic(&self, expr: &Expr<'a>) -> Result<Typed, PlanError> {
+        let (mut links, mut first, mut negated) = (Vec::new(), expr, None);
+        while let Expr::Binary { op, left, right } = first {
+            if let Some(Literal::Int(value)) = expr_to_literal(first) {
+                negated = Some(literal(value));
+                break;
+            }
+            links.push((*op, right));
+            first = left;
+        }
+        let first = match negated {
+            Some(_) => negated,
+            None => self.of(first)?,
+        };
+        (links.into_iter().rev()).try_fold(first, |left, (op, right)| {
+            Ok(computed(op, left, self.of(right)?))
+        })
+    }
+
+    /// The type of DuckDB's function `name`, in lower case, of `args`.
+    fn call(&self, name: &str, args: &[Expr<'a>]) -> Result<Typed, PlanError> {
+        if let Some(expr) = expression(name, args) {
+            return self.of(&expr);
+        }
+        let first = || args.first().map_or(Ok(None), |value| self.of(value));
+        Ok(Some(match name {
+            "lower" | "lcase" | "upper" | "ucase" | "trim" | "ltrim" | "rtrim" | "replace"
+            | "regexp_replace" | "substring" | "substr" | "right" => Text,
+            "length" | "char_length" | "character_length" | "strlen" | "date_diff" | "datediff"
+            | "row_number" | "rank" | "dense_rank" => Int53,
+            "extract" => match args {
+                [Expr::Str(field), _] if field.eq_ignore_ascii_case("epoch") => Float64,
+                _ => Int53,
+            },
+            // DuckDB gives the start of a DATE's month as a TIMESTAMP. A plain integer counts
+            // seconds, and its minute's start may lie below 32 bits.
+            "date_trunc" => match args.get(1).map_or(Ok(None), |time| self.of(time))? {
+                Some(ResultType::Date) => ResultType::Timestamp {
+                    unit: TimeUnit::Seconds,
+                    utc: false,
+                },
+                Some(Int32) => Int53,
+                time => return Ok(time),
+            },
+            "floor" => Float64,
+            "ceil" | "ceiling" | "round" => match first()? {
+                Some(Float32) => Float64,
+                other => return Ok(other),
+            },
+            // The least 32-bit integer's opposite is past them.
+            "abs" => match first()? {
+                Some(Int32) => Int53,
+                Some(Float32) => Float64,
+                other => return Ok(other),
+            },
+            "sign" => Int32,
+            "mod" => match args {
+                [left, right] => return Ok(computed(BinOp::Rem, self.of(left)?, self.of(right)?)),
+                _ => return Err(PlanError::Invalid("MOD of other than two numbers")),
+            },
+            "coalesce" | "greatest" | "least" => return self.common(args),
+            "todatetime" | "nullif" | "lag" | "lead" | "first_value" | "last_value" => {
+                return first()
+            }
+            _ => {
+                return Err(PlanError::Unsupported(
+                    "the type of a function WCOL does not compute",
+                ))
+            }
+        }))
+    }
+}
+
+/// The type of an integer as written: whether it fits 32 bits, as DuckDB types it.
+fn literal(value: i64) -> ResultType {
+    match i32::try_from(value) {
+        Ok(_) => Int32,
+        Err(_) => Int64,
+    }
+}
+
+fn sum(of: ResultType) -> ResultType {
+    match of {
+        Float32 | Float64 => Float64,
+        Decimal { scale, .. } => Decimal {
+            precision: SUM_DIGITS,
+            scale,
+        },
+        scaled @ ResultType::ScaledFloat { .. } => scaled,
+        _ => IntegerSum,
+    }
+}
+
+fn average(of: ResultType) -> ResultType {
+    match of {
+        Decimal { scale, .. } | ResultType::ScaledFloat { scale } => {
+            ResultType::ScaledFloat { scale }
+        }
+        _ => Float64,
+    }
+}
+
+fn cast(to: Ident<'_>) -> Result<ResultType, PlanError> {
+    let named = |name: &str| to.0.eq_ignore_ascii_case(name);
+    Ok(match cast_to(to) {
+        Some(CastTo::Int32) => Int32,
+        Some(CastTo::Int64) => Int64,
+        Some(CastTo::Float) => Float64,
+        _ if casts_to_text(to) => Text,
+        _ if named("date") => ResultType::Date,
+        _ if named("boolean") => Boolean,
+        _ => {
+            return Err(PlanError::Unsupported(
+                "the type of a cast WCOL does not make",
+            ))
+        }
+    })
+}
+
+/// The type of `left op right`. Of integers, a sum or difference stays within 2^53 where both
+/// are far within it, and a product may not.
+fn computed(op: BinOp, left: Typed, right: Typed) -> Typed {
+    let both = common(left, right);
+    match (op, both) {
+        (BinOp::Concat, _) => Some(Text),
+        (_, None) => None,
+        (BinOp::Div, _) | (_, Some(Float32 | Float64)) => Some(Float64),
+        (BinOp::Add | BinOp::Sub, Some(Boolean | Int32)) => Some(Int53),
+        (BinOp::Mul, Some(Boolean | Int32 | Int53)) => Some(Int64),
+        (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Rem, both) => both,
+    }
+}
+
+/// The type that holds values of both: of two numbers the wider, where an integer beside a FLOAT
+/// is computed in a DOUBLE; else, as the planner takes no others together, `ty`.
+fn common(ty: Typed, other: Typed) -> Typed {
+    let width = |ty| match ty {
+        Boolean => Some(0),
+        Int32 => Some(1),
+        Int53 => Some(2),
+        Int64 => Some(3),
+        IntegerSum => Some(4),
+        Float32 | Float64 => Some(5),
+        _ => None,
+    };
+    let (Some(own), Some(others)) = (ty, other) else {
+        return ty.or(other);
+    };
+    if let (Decimal { precision, scale }, Decimal { precision: p, .. }) = (own, others) {
+        let precision = precision.max(p);
+        return Some(Decimal { precision, scale });
+    }
+    match (width(own), width(others)) {
+        _ if own == others => ty,
+        (Some(5), Some(_)) | (Some(_), Some(5)) => Some(Float64),
+        (Some(own), Some(others)) if others > own => other,
+        _ => ty,
+    }
+}
+
+#[cfg(test)]
+mod tests;

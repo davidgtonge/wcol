@@ -8,7 +8,10 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 
 /// DuckDB's function `name`, in lower case, of `args` as the expression it is, where it is one
 /// whatever its arguments' types.
-pub(super) fn expression<'a>(name: &str, args: &[Expr<'a>]) -> Option<Expr<'a>> {
+pub(in crate::plan::sql_parser) fn expression<'a>(
+    name: &str,
+    args: &[Expr<'a>],
+) -> Option<Expr<'a>> {
     Some(match (name, args) {
         ("date_part" | "datepart", [field, value]) => {
             call("extract", [field.clone(), value.clone()])

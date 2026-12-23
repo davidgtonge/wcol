@@ -1,0 +1,192 @@
+use super::ResultType::*;
+use super::*;
+use crate::plan::sql_parser::parse_sql_v0;
+
+const PRICE: ResultType = Decimal {
+    precision: 9,
+    scale: 2,
+};
+const AT: ResultType = Timestamp {
+    unit: TimeUnit::Micros,
+    utc: true,
+};
+
+/// The types of the result columns of `sql` over `t`, a column of each type a file may hold.
+fn types(sql: &str) -> Vec<ResultType> {
+    let table = vec![
+        ("flag", Boolean),
+        ("small", Int32),
+        ("unsigned", Int53),
+        ("big", Int64),
+        ("half", Float32),
+        ("x", Float64),
+        ("price", PRICE),
+        ("name", Text),
+        ("id", Uuid),
+        ("day", Date),
+        ("at", AT),
+    ];
+    let query = parse_sql_v0(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    result_types(&query, "t", table).unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+}
+
+/// The type of `value` selected from `t`.
+fn of(value: &str) -> ResultType {
+    types(&format!("SELECT {value} FROM t"))[0]
+}
+
+#[test]
+fn a_column_keeps_its_type_and_a_star_gives_them_all() {
+    let all = types("SELECT * FROM t");
+    assert_eq!(all.len(), 11);
+    assert_eq!(types("SELECT T.FLAG, t.at FROM t"), [all[0], all[10]]);
+    assert_eq!(types("SELECT a.price FROM t AS a"), [PRICE]);
+}
+
+/// A count is told apart from a column of 64-bit integers, and a sum from both.
+#[test]
+fn an_aggregate_is_typed_by_what_it_reads() {
+    for (value, ty) in [
+        ("COUNT(*)", Int53),
+        ("COUNT(big)", Int53),
+        ("COUNT(DISTINCT big)", Int53),
+        ("SUM(small)", IntegerSum),
+        ("SUM(big + 1)", IntegerSum),
+        ("SUM(flag)", IntegerSum),
+        ("SUM(half)", Float64),
+        (
+            "SUM(price)",
+            Decimal {
+                precision: 38,
+                scale: 2,
+            },
+        ),
+        ("AVG(small)", Float64),
+        ("AVG(price)", ScaledFloat { scale: 2 }),
+        ("MIN(big)", Int64),
+        ("MAX(half)", Float32),
+        ("MIN(name)", Text),
+        ("MAX(day)", Date),
+        ("SUM(small) / COUNT(*)", Float64),
+        ("SUM(small) - COUNT(*)", IntegerSum),
+        ("COUNT(*) + COUNT(big)", Int53),
+        ("COUNT(*) * 2", Int64),
+        ("COUNT(*) * 1.5", Float64),
+    ] {
+        assert_eq!(of(value), ty, "{value}");
+    }
+}
+
+#[test]
+fn a_window_is_typed_as_its_function() {
+    for (value, ty) in [
+        ("ROW_NUMBER() OVER (ORDER BY big)", Int53),
+        ("COUNT(*) OVER (PARTITION BY small)", Int53),
+        ("SUM(flag) OVER ()", IntegerSum),
+        ("LAG(flag) OVER (ORDER BY big)", Boolean),
+        ("LEAD(at, 2) OVER (ORDER BY big)", AT),
+        ("FIRST_VALUE(price) OVER (ORDER BY big)", PRICE),
+        ("AVG(small) OVER ()", Float64),
+    ] {
+        assert_eq!(of(value), ty, "{value}");
+    }
+}
+
+#[test]
+fn an_expression_is_typed_by_its_parts() {
+    let day = Timestamp {
+        unit: TimeUnit::Seconds,
+        utc: false,
+    };
+    for (value, ty) in [
+        ("1", Int32),
+        ("-1", Int32),
+        ("3000000000", Int64),
+        ("0.5", Float64),
+        ("'a'", Text),
+        ("small + 1", Int53),
+        ("small - 1 - 2", Int53),
+        ("small * 2", Int64),
+        ("small * 2 + 1", Int64),
+        ("big - small", Int64),
+        ("small / 2", Float64),
+        ("small % 7", Int32),
+        ("MOD(big, 7)", Int64),
+        ("half * 2", Float64),
+        ("name || small", Text),
+        ("CAST(big AS INTEGER)", Int32),
+        ("small::DOUBLE", Float64),
+        ("CAST(small AS VARCHAR)", Text),
+        ("CAST(at AS DATE)", Date),
+        ("LENGTH(name)", Int53),
+        ("STRPOS(name, 'a')", Int53),
+        ("POSITION('a' IN name)", Int53),
+        ("UPPER(name)", Text),
+        ("CONCAT(name, small)", Text),
+        ("EXTRACT(YEAR FROM day)", Int53),
+        ("YEAR(day)", Int53),
+        ("DATE_PART('month', at)", Int53),
+        ("EXTRACT(EPOCH FROM at)", Float64),
+        ("DATE_TRUNC('month', day)", day),
+        ("DATE_TRUNC('hour', at)", AT),
+        ("DATE_TRUNC('minute', toDateTime(big))", Int64),
+        ("DATE_DIFF('day', day, day)", Int53),
+        ("ABS(small)", Int53),
+        ("ABS(big)", Int64),
+        ("SIGN(x)", Int32),
+        ("FLOOR(x)", Float64),
+        ("CEIL(small)", Int32),
+        ("ROUND(half, 1)", Float64),
+        ("NULLIF(small, 0)", Int32),
+        ("COALESCE(small, big)", Int64),
+        ("COALESCE(NULL, day)", Date),
+        ("COALESCE(half, 0)", Float64),
+        ("GREATEST(small, 1, 2)", Int32),
+        ("CASE WHEN small > 1 THEN small ELSE 0.5 END", Float64),
+        ("CASE WHEN flag THEN name END", Text),
+        ("IF(small > 1, big, NULL)", Int64),
+        ("NULL", Int32),
+    ] {
+        assert_eq!(of(value), ty, "{value}");
+    }
+}
+
+/// A subquery's value, which may be NULL, is typed by its own column, whatever its rows give.
+#[test]
+fn a_nested_query_gives_its_columns_types() {
+    for (sql, expected) in [
+        ("SELECT (SELECT MAX(day) FROM t) AS d, (SELECT COUNT(*) FROM t) AS n", vec![Date, Int53]),
+        ("SELECT (SELECT MAX(o.small) FROM t AS o WHERE o.big = t.big) FROM t", vec![Int32]),
+        ("SELECT small - (SELECT COUNT(*) FROM t) FROM t", vec![Int53]),
+        ("WITH c (n, d) AS (SELECT COUNT(*), day FROM t GROUP BY day) SELECT * FROM c", vec![Int53, Date]),
+        ("WITH c AS (SELECT COUNT(*) AS n FROM t), t AS (SELECT n AS m FROM c) SELECT m, m * 2 FROM t", vec![Int53, Int64]),
+        ("SELECT \"count_star()\" FROM (SELECT COUNT(*) FROM t)", vec![Int53]),
+        ("SELECT SUM(n) FROM (SELECT COUNT(*) AS n FROM t GROUP BY day) AS c", vec![IntegerSum]),
+    ] {
+        assert_eq!(types(sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_join_reads_both_sides_and_a_semi_join_its_left() {
+    let join = |kind: &str, select: &str| {
+        types(&format!("SELECT {select} FROM (SELECT big, day FROM t) a {kind} JOIN (SELECT big, name FROM t) b ON a.big = b.big"))
+    };
+    assert_eq!(join("", "a.day, b.name, name"), [Date, Text, Text]);
+    assert_eq!(join("LEFT", "*"), [Int64, Date, Int64, Text]);
+    assert_eq!(join("SEMI", "*"), [Int64, Date]);
+}
+
+/// A set operation's column holds the values of all its queries, a NULL one of any type.
+#[test]
+fn a_set_operation_holds_every_operands_values() {
+    let union = |select: &str| {
+        types(&format!(
+            "SELECT small, NULL, day FROM t UNION ALL {select}"
+        ))
+    };
+    assert_eq!(union("SELECT big, name, day FROM t"), [Int64, Text, Date]);
+    assert_eq!(union("SELECT x, 1, NULL FROM t"), [Float64, Int32, Date]);
+    let nested = "SELECT n FROM (SELECT small AS n FROM t INTERSECT SELECT COUNT(*) FROM t) AS u";
+    assert_eq!(types(nested), [Int53]);
+}

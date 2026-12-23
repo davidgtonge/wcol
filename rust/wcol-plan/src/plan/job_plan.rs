@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+#[cfg(feature = "native")]
+use crate::plan::column_types::stored_type;
 use crate::plan::distributed::{estimate_output_bytes, workers_for_target_file};
 use crate::plan::execution_graph::{
     attach_output_plan, encode_execution_plan_wire, write_json_at_root, ExecutionPlan,
@@ -31,6 +33,8 @@ use crate::plan::query_dispatch::{
 };
 use crate::plan::result::check_exported;
 use crate::plan::sql_parser::{inline, KMeansOptions, Names, Query, Reads};
+#[cfg(feature = "native")]
+use crate::plan::sql_parser::{parse_query, result_types, ResultType};
 use crate::plan::subquery::{answer_subqueries, one_row, shift_sources, Answered, Sources};
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -117,7 +121,7 @@ pub fn plan_job(
         min_bytes_per_node,
         hash_reducers,
     };
-    plan_steps(request, &host, &[])
+    json_at_root(plan_steps(request, &host, &[])?)
 }
 
 /// The graph of the job `host` asks for that runs after `steps`, what its step graphs
@@ -125,8 +129,44 @@ pub fn plan_job(
 /// a table's footers. Planned again from the job alone, as each was: a new attempt runs every
 /// step again.
 pub fn plan_next(host: &PlanRequest<'_>, steps: &[&[u8]]) -> WcolResult<JobPlan> {
+    json_at_root(plan_rows(host, steps)?)
+}
+
+/// [`plan_next`] for a host that hands a JSON job's rows on, typed ([`answer_types`]): the root
+/// of its last graph sends them as row frames.
+pub fn plan_rows(host: &PlanRequest<'_>, steps: &[&[u8]]) -> WcolResult<JobPlan> {
     let (job, _) = job_sources(host.body)?;
     plan_steps(&job, host, steps)
+}
+
+/// `plan`, a JSON job's last graph made to write the client JSON where its root can.
+fn json_at_root(mut plan: JobPlan) -> WcolResult<JobPlan> {
+    if let JobPlan::Json {
+        exec,
+        columns,
+        row_cap,
+        ..
+    } = &mut plan
+    {
+        write_json_at_root(exec, columns, *row_cap)?;
+    }
+    Ok(plan)
+}
+
+/// The type of each column of the answer to the JSON job `host` asks for: by its query and its
+/// files' schema, so the same whatever they hold.
+#[cfg(feature = "native")]
+pub fn answer_types(host: &PlanRequest<'_>) -> WcolResult<Vec<ResultType>> {
+    let (JobRequest::Json { source, sql, .. }, _) = job_sources(host.body)? else {
+        return Err("only a JSON job's answer has typed columns".into());
+    };
+    let sources = job_tables(&source, &host.footers)?;
+    let objects = sources.objects(sources.read(&source.table)?);
+    let columns = (same_schema(&objects)?.leaves.iter())
+        .map(|leaf| (leaf.name.as_str(), stored_type(leaf)))
+        .collect();
+    let written = parse_query(&sql).map_err(|err| WcolError::from(err.msg))?;
+    result_types(&written, &source.table, columns).map_err(sql_error)
 }
 
 fn plan_steps(
@@ -266,8 +306,7 @@ fn plan_steps(
                     tighten_root_row_cap(&mut exec, *row_cap)?;
                     return Ok(step(exec, columns, group_bytes));
                 }
-                Next::ReadBack(mut exec, columns) | Next::OneRow(mut exec, columns) => {
-                    write_json_at_root(&mut exec, &columns, *row_cap)?;
+                Next::ReadBack(exec, columns) | Next::OneRow(exec, columns) => {
                     return Ok(JobPlan::Json {
                         exec,
                         columns,
@@ -277,7 +316,6 @@ fn plan_steps(
                 }
                 Next::Joined(mut exec, columns, group_bytes) => {
                     tighten_root_row_cap(&mut exec, *row_cap)?;
-                    write_json_at_root(&mut exec, &columns, *row_cap)?;
                     return Ok(JobPlan::Json {
                         exec,
                         columns,
@@ -298,7 +336,6 @@ fn plan_steps(
             // One extra row lets the JSON formatter see that the cap hid more rows.
             // A smaller SQL limit stays in place: the root fetch is min(limit, rowCap + 1).
             tighten_root_row_cap(&mut exec, *row_cap)?;
-            write_json_at_root(&mut exec, &columns, *row_cap)?;
             Ok(JobPlan::Json {
                 exec,
                 columns,

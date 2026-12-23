@@ -24,6 +24,8 @@ mod one_row;
 mod over_groups;
 mod parser;
 mod ranks;
+#[cfg(feature = "native")]
+mod result_types;
 mod scalar;
 mod split;
 #[cfg(test)]
@@ -38,6 +40,8 @@ pub use inline::{inline, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
 pub use lower::one_value;
 use parser::*;
+#[cfg(feature = "native")]
+pub use result_types::{result_types, ResultType};
 pub use unnest::unnest;
 
 pub fn parse_query(input: &str) -> PResult<Written<'_>> {

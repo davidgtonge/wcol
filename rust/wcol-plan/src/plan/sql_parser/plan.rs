@@ -24,6 +24,8 @@ mod compare;
 mod day;
 mod decimal;
 mod function;
+#[cfg(feature = "native")]
+pub(super) use function::expression;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {

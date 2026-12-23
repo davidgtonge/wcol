@@ -131,7 +131,7 @@ pub(crate) fn plan_join(
     let mut side_scans = [Vec::new(), Vec::new()];
     for at in [build, probe] {
         let config = PhysicalPlannerConfig {
-            max_nodes: sources.nodes(&places[at], config.max_nodes.min(MAX_SIDE_SCANS)),
+            max_nodes: config.max_nodes.min(MAX_SIDE_SCANS),
             scans_memory: config.scans_memory.map(|memory| memory / 2),
             parquet_row_group_rows: None,
             partition_columns: Vec::new(),
@@ -586,7 +586,6 @@ fn producer(
     output: ScanOutput,
 ) -> NodeProgram {
     let source = ScanSource {
-        source: 0,
         groups: Vec::new(),
         scan: ScannerSettings {
             page_bytes: 0,
@@ -637,11 +636,9 @@ fn sent_by_key(
             partitions: tasks,
         },
     };
-    let start = u16::try_from(start).map_err(|_| "more than 65536 source objects")?;
-    let source = scan.program.source.source.checked_add(start);
-    scan.program.source.source = source.ok_or("more than 65536 source objects")?;
+    scan.program.source.shift(start)?;
     if let Some(work) = &mut scan.work {
-        work.group = ((side as u32) << 16) | (work.group + u32::from(start));
+        work.group = ((side as u32) << 16) | (work.group + start as u32);
     }
     Ok(())
 }

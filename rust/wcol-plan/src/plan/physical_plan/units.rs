@@ -1,12 +1,16 @@
 //! Row-group units: pruning, request costs and placement on nodes.
 
 use super::*;
+use std::collections::BTreeSet;
+
+use wcol_exec::program::types::CLAIM_SOURCE;
 use wcol_exec::tasks::scan::program::Keep;
 
 /// A row group the plan reads, and the node it is placed on.
 pub(super) struct Unit {
     pub(super) node: NodeId,
-    pub(super) object_id: String,
+    /// Its object's place among the table's.
+    pub(super) source: u16,
     pub(super) row_group: u32,
     pub(super) rows: u64,
     /// A read of each column chunk it decodes, as its scan reads them.
@@ -20,19 +24,20 @@ pub(super) fn resolve(
     metadata: &ParquetMetadataCatalog,
 ) -> Result<Vec<Unit>, PlanError> {
     let table = find_table(metadata, &plan.table)?;
-    let mut objects = table.objects.clone();
-    objects.sort_by(|left, right| left.object_id.cmp(&right.object_id));
-    if let Some(pair) = objects
-        .windows(2)
-        .find(|pair| pair[0].object_id == pair[1].object_id)
-    {
-        return Err(PlanError::DuplicateObject(pair[0].object_id.clone()));
+    let objects = &table.objects;
+    let mut ids = BTreeSet::new();
+    if let Some(twice) = objects.iter().find(|object| !ids.insert(&object.object_id)) {
+        return Err(PlanError::DuplicateObject(twice.object_id.clone()));
     }
-    let groups: Vec<(&ParquetObject, u32, Vec<&ChunkMeta>)> = objects
-        .iter()
+    // The last source is the claims' own.
+    if objects.len() > usize::from(CLAIM_SOURCE) {
+        return Err(PlanError::Unsupported("more than 65535 source objects"));
+    }
+    let groups: Vec<(Object<'_>, u32, Vec<&ChunkMeta>)> = (0u16..)
+        .zip(objects)
         .flat_map(|object| {
             let mut groups: BTreeMap<u32, Vec<&ChunkMeta>> = BTreeMap::new();
-            for chunk in &object.chunks {
+            for chunk in &object.1.chunks {
                 groups.entry(chunk.row_group).or_default().push(chunk);
             }
             groups
@@ -50,26 +55,19 @@ pub(super) fn resolve(
         kept.extend(groups.first());
     }
     if kept.is_empty() {
-        let object = objects.first().filter(|_| !plan.columns.is_empty());
-        return Ok(object
-            .map(|object| no_rows(plan, metadata, object))
-            .into_iter()
-            .collect());
+        let read = !objects.is_empty() && !plan.columns.is_empty();
+        return Ok(read.then(|| no_rows(plan, metadata)).into_iter().collect());
     }
     kept.into_iter()
         .map(|(object, row_group, chunks)| {
-            row_group_unit(plan, metadata, object, *row_group, chunks)
+            row_group_unit(plan, metadata, *object, *row_group, chunks)
         })
         .collect()
 }
 
-/// `object`, of a table without a row group, read as one of no rows: its scan reads none of the
-/// file's bytes, and answers as one that keeps no row.
-fn no_rows(
-    plan: &WcolLogicalPlan,
-    metadata: &ParquetMetadataCatalog,
-    object: &ParquetObject,
-) -> Unit {
+/// The first object of a table without a row group, read as one of no rows: its scan reads
+/// none of the file's bytes, and answers as one that keeps no row.
+fn no_rows(plan: &WcolLogicalPlan, metadata: &ParquetMetadataCatalog) -> Unit {
     let read = (plan.columns.iter()).filter(|&&column| Some(column) != metadata.row_id_column());
     let chunks = read.map(|&column| IngestGroupChunk {
         column,
@@ -85,7 +83,7 @@ fn no_rows(
     });
     Unit {
         node: NodeId(0),
-        object_id: object.object_id.clone(),
+        source: 0,
         row_group: 0,
         rows: 0,
         chunks: chunks.collect(),
@@ -133,10 +131,13 @@ pub(super) fn no_row_can_pass(predicates: &[Predicate], chunks: &[&ChunkMeta]) -
     })
 }
 
+/// An object of a table, and its place among the table's.
+type Object<'a> = (u16, &'a ParquetObject);
+
 pub(super) fn row_group_unit(
     plan: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
-    object: &ParquetObject,
+    (source, object): Object<'_>,
     row_group: u32,
     chunks: &[&ChunkMeta],
 ) -> Result<Unit, PlanError> {
@@ -204,7 +205,7 @@ pub(super) fn row_group_unit(
     }
     Ok(Unit {
         node: NodeId(0),
-        object_id: object.object_id.clone(),
+        source,
         row_group,
         rows,
         chunks: reads,
@@ -286,27 +287,29 @@ pub(super) fn unit_cost(chunks: &[IngestGroupChunk], config: &PhysicalPlannerCon
 }
 
 pub(super) fn object_count(units: &[Unit]) -> usize {
-    let mut objects: Vec<&str> = units.iter().map(|unit| unit.object_id.as_str()).collect();
-    objects.sort_unstable();
-    objects.dedup();
+    let objects: BTreeSet<u16> = units.iter().map(|unit| unit.source).collect();
     objects.len()
 }
 
 /// Each object gets its own nodes (at least one; the rest in proportion to its weight),
-/// and its units are split across those nodes as one object's would be.
+/// and its units are split across those nodes as one object's would be. A table of more objects
+/// than nodes is split as if it were one object: a node's units may then be of several.
 pub(super) fn place(units: &mut [Unit], nodes: &[NodeId]) {
     units.sort_by(|left, right| {
-        left.object_id
-            .cmp(&right.object_id)
+        left.source
+            .cmp(&right.source)
             .then(left.origin.cmp(&right.origin))
             .then(left.row_group.cmp(&right.row_group))
     });
     let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
     for (index, unit) in units.iter().enumerate() {
         match runs.last_mut() {
-            Some(run) if units[run.start].object_id == unit.object_id => run.end = index + 1,
+            Some(run) if units[run.start].source == unit.source => run.end = index + 1,
             _ => runs.push(index..index + 1),
         }
+    }
+    if runs.len() > nodes.len() {
+        runs = std::iter::once(0..units.len()).collect();
     }
     let weight = |run: &std::ops::Range<usize>| {
         units[run.clone()]

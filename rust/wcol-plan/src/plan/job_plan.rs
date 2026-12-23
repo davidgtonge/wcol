@@ -288,10 +288,6 @@ fn plan_steps(
                 Next::Query(planned, places) => (planned, places),
             };
             let objects = sources.objects(places.clone());
-            let config = PhysicalPlannerConfig {
-                max_nodes: sources.nodes(&places, config.max_nodes),
-                ..config
-            };
             let (mut exec, plan, columns) =
                 plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
             shift_sources(&mut exec, places.start)?;
@@ -377,7 +373,7 @@ fn plan_steps(
             let workers =
                 workers_for_target_file(estimated, *target_file_bytes, max_nodes as usize) as u32;
             let mut config = PhysicalPlannerConfig {
-                max_nodes: sources.nodes(&places, workers.max(1)),
+                max_nodes: workers.max(1),
                 parquet_row_group_rows: Some(*target_row_group_rows),
                 ..config
             };

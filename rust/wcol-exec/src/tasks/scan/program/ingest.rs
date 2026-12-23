@@ -25,6 +25,8 @@ pub struct IngestGroupChunk {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IngestGroup {
+    /// The job source (object) it is in.
+    pub source: u16,
     pub row_group: u32,
     pub rows: u64,
     pub chunks: Vec<IngestGroupChunk>,

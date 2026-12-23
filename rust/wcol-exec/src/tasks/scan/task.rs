@@ -17,6 +17,7 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use super::combine::{self, ROW_HASH_BYTES};
 use super::program::ingest::{IngestGroup, IngestGroupChunk};
+use super::program::scanner::RowGroupAt;
 use super::program::{predicates_bytes, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
 use super::source::{skipping_bytes, Next, ParquetScan};
 use super::timings::{since, tick, Timings};
@@ -677,8 +678,8 @@ fn source_bytes(source: &ScanSource, footer: &ScanFooter) -> usize {
         + chunks * size_of::<IngestGroupChunk>()
         + source.claim_units.len() * size_of::<ClaimUnit>()
         + unit_groups * size_of::<u32>();
-    // A footer row group's rows and its row group in the file, and its chunks.
-    let read = groups * (size_of::<u64>() + size_of::<u32>())
+    // A footer row group's rows and where it is, and its chunks.
+    let read = groups * (size_of::<u64>() + size_of::<RowGroupAt>())
         + groups * footer.columns.len() * size_of::<Chunk>();
     program + read + skipping_bytes(&source.groups, footer.columns.len())
 }

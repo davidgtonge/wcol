@@ -10,6 +10,7 @@ mod duckdb;
 mod jobs;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use duckdb::duckdb_answers;
 use jobs::{
@@ -17,6 +18,7 @@ use jobs::{
     hits_subset_path, job, json_body, json_job, json_rows, native, native_answer, query,
     same_answer, table_answer, thread_counts, FileRun,
 };
+use wcol::native_job::run_job;
 use wcol::run_native::{check_budget, run_native, Executor, NativeError, Order, Source, Threads};
 use wcol_data::error::ErrorClass;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
@@ -27,7 +29,7 @@ use wcol_exec::transport::spill::RunParts;
 use wcol_exec::transport::stream_pool::{
     StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
 };
-use wcol_parquet::plan_footer;
+use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
 use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::{
@@ -3265,7 +3267,7 @@ fn a_grouping_cte_is_a_step_whose_table_the_query_reads() {
     };
     let sources: Vec<u16> = scan_tasks(&exec)
         .iter()
-        .map(|(_, scan)| scan.source.source)
+        .flat_map(|(_, scan)| scan.source.groups.iter().map(|group| group.source))
         .collect();
     assert!(
         !sources.is_empty() && sources.iter().all(|&source| source >= 1),
@@ -3288,8 +3290,11 @@ fn a_grouping_cte_is_a_step_whose_table_the_query_reads() {
     let scans = scan_tasks(&exec);
     assert!(!scans.is_empty());
     assert!(scans.iter().all(|(_, scan)| {
-        let rows: u64 = scan.source.groups.iter().map(|group| group.rows).sum();
-        scan.source.source >= 1 && rows == 0
+        let groups = &scan.source.groups;
+        !groups.is_empty()
+            && groups
+                .iter()
+                .all(|group| group.source >= 1 && group.rows == 0)
     }));
 }
 
@@ -3413,6 +3418,92 @@ fn a_dictionary_past_its_likely_room_grows_by_a_grant() {
                 ),
                 other => panic!("{sql} {executor:?}: {:?}", other.map(|run| run.memory)),
             }
+        }
+    }
+}
+
+/// The answer to `sql` over the table `files` hold, each its bytes and footer, on at most `nodes`
+/// scans, which two executors agree on.
+fn files_answer(files: &[(&[u8], Arc<Plan>)], sql: &str, nodes: u32) -> String {
+    let keys: Vec<String> = (0..files.len())
+        .map(|file| format!("http://x/{file}.parquet"))
+        .collect();
+    let sources: Vec<Source<'_>> = files.iter().map(|file| Source::Memory(file.0)).collect();
+    let body = serde_json::json!({
+        "host": "native", "sources": {"t": {"keys": keys}}, "sql": sql,
+        "output": {"format": "json"},
+    });
+    let body = body.to_string();
+    let request = PlanRequest {
+        footers: files.iter().map(|file| Arc::clone(&file.1)).collect(),
+        ..late_request(files[0].0, &body, nodes)
+    };
+    let job = plan_next(&request, &[]).unwrap();
+    let [tiers, threads] = [Order::Tiers.into(), Threads::new(3).into()]
+        .map(|on| run_job(&sources, &request, &job, on, None).unwrap().json);
+    assert!(same_answer(&tiers, &threads, true), "{sql}");
+    tiers
+}
+
+/// Grouped by text and by number, filtered, a top-k by bounds, and wide rows read late by their
+/// row ids.
+const FILES_QUERIES: [&str; 6] = [
+    "SELECT COUNT(*), SUM(UserID % 1000), COUNT(DISTINCT SearchPhrase) FROM t",
+    "SELECT SearchPhrase, COUNT(*) AS c, MIN(URL) FROM t WHERE SearchPhrase <> '' \
+     GROUP BY SearchPhrase ORDER BY c DESC, SearchPhrase LIMIT 20",
+    "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM t GROUP BY RegionID \
+     ORDER BY u DESC, RegionID LIMIT 20",
+    "SELECT WatchID, Title, URL FROM t WHERE URL LIKE '%google%' ORDER BY WatchID LIMIT 10",
+    "SELECT WatchID, EventTime FROM t ORDER BY EventTime DESC, WatchID LIMIT 10",
+    "SELECT * FROM t WHERE Title <> '' ORDER BY EventTime, WatchID LIMIT 5",
+];
+
+/// A table split into files answers as the whole file does, whether each file gets a scan or a
+/// scan reads several.
+#[test]
+fn a_table_of_more_files_than_scans_answers_as_one_file() {
+    let whole = hits_subset();
+    let (_, parts) = export_sized(&whole, None, 8, 1 << 20);
+    assert!(parts.len() > 3, "{} files", parts.len());
+    let files: Vec<_> = (parts.iter())
+        .map(|part| (part.as_slice(), footer(part)))
+        .collect();
+    for sql in FILES_QUERIES {
+        let expected = files_answer(&[(&whole, footer(&whole))], sql, 1);
+        for nodes in [1, 3, 8] {
+            let answer = files_answer(&files, sql, nodes);
+            assert!(same_answer(&answer, &expected, true), "{sql} on {nodes}");
+        }
+    }
+}
+
+/// Files of one row group each: a scan of several reads row group 0 after row group 0, whose
+/// dictionaries differ. Each file is a row group of the sample, by a footer that names it alone.
+#[test]
+fn files_of_one_row_group_keep_their_own_dictionaries() {
+    let bytes = hits_subset();
+    let whole = footer(&bytes);
+    let files: Vec<_> = (0..)
+        .zip(&whole.row_groups)
+        .map(|(row_group, &rows)| {
+            let mut alone = Plan::clone(&whole);
+            alone.rows = rows;
+            alone.row_groups = vec![rows];
+            alone.chunks.retain(|chunk| chunk.row_group == row_group);
+            for chunk in &mut alone.chunks {
+                chunk.row_group = 0;
+            }
+            (bytes.as_slice(), Arc::new(alone))
+        })
+        .collect();
+    assert_eq!(files.len(), 5);
+    let texts = "SELECT WatchID, SearchPhrase FROM t WHERE SearchPhrase <> '' \
+                 ORDER BY WatchID LIMIT 1000";
+    for sql in FILES_QUERIES.into_iter().chain([texts]) {
+        let expected = files_answer(&[(&bytes, Arc::clone(&whole))], sql, 1);
+        for nodes in [1, 3, 5] {
+            let answer = files_answer(&files, sql, nodes);
+            assert!(same_answer(&answer, &expected, true), "{sql} on {nodes}");
         }
     }
 }

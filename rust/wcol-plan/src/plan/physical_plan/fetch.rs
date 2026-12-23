@@ -20,33 +20,31 @@ pub(super) fn scans_by_node(
         .collect()
 }
 
-/// The scan of `units`, all placed on one node and so all of one object: [`place`] gives every
-/// object nodes of its own.
+/// The scan of `units`, all placed on one node.
 fn scan_of(units: Vec<Unit>, config: &PhysicalPlannerConfig) -> Result<Scan, PlanError> {
     let fetches = coalesce(&units, config)?;
-    let object_id = units[0].object_id.clone();
     let groups = units
         .into_iter()
         .map(|unit| IngestGroup {
+            source: unit.source,
             row_group: unit.row_group,
             rows: unit.rows,
             chunks: unit.chunks,
         })
         .collect();
-    Ok(Scan {
-        object_id,
-        groups,
-        fetches,
-    })
+    Ok(Scan { groups, fetches })
 }
 
-/// `units`' reads cut into pieces of at most `max_request_bytes`, merged in offset order while
-/// the gap to the next is at most `max_gap_bytes` and the fetch stays within
+/// Bytes `start..end` of an object, and the row groups they serve.
+type Span = (u64, u64, BTreeSet<u32>);
+
+/// `units`' reads cut into pieces of at most `max_request_bytes`, each object's merged in offset
+/// order while the gap to the next is at most `max_gap_bytes` and the fetch stays within
 /// `max_request_bytes`, or the next overlaps it.
 fn coalesce(units: &[Unit], config: &PhysicalPlannerConfig) -> Result<Vec<Fetch>, PlanError> {
     let cap = config.max_request_bytes.max(1);
-    // (offset, (row group, read, offset in read), length): pieces at one offset go in the
-    // order of their row group's reads.
+    // ((source, offset), (row group, read, offset in read), length): pieces at one offset go in
+    // the order of their row group's reads.
     let mut pieces = Vec::new();
     for unit in units {
         for (read, chunk) in unit.chunks.iter().enumerate() {
@@ -54,20 +52,22 @@ fn coalesce(units: &[Unit], config: &PhysicalPlannerConfig) -> Result<Vec<Fetch>
             let mut at = 0;
             while at < length {
                 let piece = (length - at).min(cap);
-                pieces.push((chunk.offset + at, (unit.row_group, read, at), piece));
+                let place = (unit.source, chunk.offset + at);
+                pieces.push((place, (unit.row_group, read, at), piece));
                 at += piece;
             }
         }
     }
     pieces.sort_unstable();
     let mut fetches = Vec::new();
-    let mut open: Option<(u64, u64, BTreeSet<u32>)> = None;
-    for (offset, (row_group, _, _), length) in pieces {
+    let mut open: Option<(u16, Span)> = None;
+    for ((source, offset), (row_group, _, _), length) in pieces {
         // Within its chunk, whose end `row_group_unit` checked.
         let end = offset + length;
         match &mut open {
-            Some((start, open_end, row_groups))
-                if offset.saturating_sub(*open_end) <= config.max_gap_bytes
+            Some((of, (start, open_end, row_groups)))
+                if *of == source
+                    && offset.saturating_sub(*open_end) <= config.max_gap_bytes
                     && (end.max(*open_end) - *start <= config.max_request_bytes
                         || offset < *open_end) =>
             {
@@ -75,19 +75,23 @@ fn coalesce(units: &[Unit], config: &PhysicalPlannerConfig) -> Result<Vec<Fetch>
                 row_groups.insert(row_group);
             }
             _ => {
-                fetches.extend(open.take().map(|open| fetch(open, config)).transpose()?);
-                open = Some((offset, end, BTreeSet::from([row_group])));
+                fetches.extend(
+                    open.take()
+                        .map(|(_, open)| fetch(open, config))
+                        .transpose()?,
+                );
+                open = Some((source, (offset, end, BTreeSet::from([row_group]))));
             }
         }
     }
-    fetches.extend(open.map(|open| fetch(open, config)).transpose()?);
+    fetches.extend(open.map(|(_, open)| fetch(open, config)).transpose()?);
     Ok(fetches)
 }
 
 /// The fetch of bytes `start..end`, which serves `row_groups`. Overlapping chunks can stretch
 /// one past `max_request_bytes`, which no host fetch may.
 fn fetch(
-    (start, end, row_groups): (u64, u64, BTreeSet<u32>),
+    (start, end, row_groups): Span,
     config: &PhysicalPlannerConfig,
 ) -> Result<Fetch, PlanError> {
     let length = end - start;

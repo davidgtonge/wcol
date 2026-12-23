@@ -20,7 +20,7 @@ use crate::kernels::compute;
 use crate::program::row_id::{row_position, RowPosition};
 use crate::program::types::ClaimUnit;
 use crate::program::types::{CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
-use crate::tasks::scan::program::scanner::{scan_config, Dictionaries};
+use crate::tasks::scan::program::scanner::{scan_config, source_offset, Dictionaries, RowGroupAt};
 use crate::transport::spill::Room;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{DictRef, DictionaryValues, IntValues, WcolBatch, WcolColumn};
@@ -245,11 +245,9 @@ fn bounded(groups: &[IngestGroup]) -> bool {
 
 /// What a lent batch is built from besides the scanner's.
 struct Lending {
-    /// Each footer column's catalog id, and each footer row group's row group in the file.
+    /// Each footer column's catalog id, and where each footer row group is.
     columns: Vec<u32>,
-    row_groups: Vec<u32>,
-    /// The job source the scan reads, for row ids.
-    source: u16,
+    row_groups: Vec<RowGroupAt>,
     /// The copies of `row_group`'s dictionaries, by footer column, when the scan copies them
     /// ([`Dictionaries::Copied`]).
     copies: Option<Vec<Option<DictionaryValues>>>,
@@ -401,7 +399,6 @@ impl ParquetScan {
                 dict_held_peak: 0,
                 columns: footer.columns,
                 row_groups: footer.row_groups,
-                source: source.source,
                 row_group: None,
                 rows_lent: 0,
                 row_ids,
@@ -468,7 +465,7 @@ impl ParquetScan {
 
     /// The rows of each of the scan's row groups that `ids` names ([`rows_named`]).
     pub fn rows_named(&self, ids: Vec<i64>) -> Vec<Vec<u64>> {
-        rows_named(ids, self.lending.source, &self.lending.row_groups)
+        rows_named(ids, &self.lending.row_groups)
     }
 
     /// Make at most one scanner step: tell it a finished read or the answer to its ask, and
@@ -501,9 +498,10 @@ impl ParquetScan {
                 self.reads.push((op, 0));
                 let length =
                     u32::try_from(len).map_err(|_| format!("a {len}-byte read does not fit"))?;
+                let (source, offset) = source_offset(offset);
                 Ok(Next::Read {
                     ticket: read_ticket(op),
-                    source: self.lending.source,
+                    source,
                     offset,
                     length,
                 })
@@ -743,12 +741,16 @@ fn more(claims: Option<&Claims>) -> More {
 }
 
 impl Claims {
-    /// `units` by footer index: each names row groups of the file, `row_groups` by footer index.
-    fn new(units: &[ClaimUnit], row_groups: &[u32]) -> Result<Self, String> {
+    /// `units` by footer index: each names row groups of the one file `row_groups`, by footer
+    /// index, are in.
+    fn new(units: &[ClaimUnit], row_groups: &[RowGroupAt]) -> Result<Self, String> {
+        if row_groups.windows(2).any(|w| w[0].source != w[1].source) {
+            return Err("a scan of several objects claims units".into());
+        }
         let index: BTreeMap<u32, usize> = row_groups
             .iter()
             .enumerate()
-            .map(|(at, &group)| (group, at))
+            .map(|(at, group)| (group.row_group, at))
             .collect();
         let units = units
             .iter()
@@ -783,7 +785,6 @@ fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
     let Lending {
         columns,
         row_groups,
-        source,
         copies,
         dict_copied,
         dict_held,
@@ -800,12 +801,12 @@ fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
         *rows_lent = 0;
         *dict_held = 0;
     }
-    let file_row_group = row_groups[batch.row_group];
+    let scope = batch.row_group as u32;
     for (k, copy) in copies.iter_mut().flatten().enumerate() {
         if copy.is_some() || !lent_slot(roles, k) {
             continue;
         }
-        if let WcolColumn::DictId { dictionary, .. } = batch.column(k, columns[k], file_row_group) {
+        if let WcolColumn::DictId { dictionary, .. } = batch.column(k, columns[k], scope) {
             // The scanner clears its row-group arena between steps; kept rows outlive them.
             let kept = dictionary.keep();
             let copied = kept.entries.byte_len() as u64;
@@ -823,9 +824,10 @@ fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
                 batch.rows
             )
         })?;
+        let at = row_groups[batch.row_group];
         let first = RowPosition {
-            source: *source,
-            row_group: file_row_group,
+            source: at.source,
+            row_group: at.row_group,
             row: *rows_lent,
         };
         compute::row_ids(out, first)?;
@@ -843,19 +845,20 @@ fn lend<'s, 'v>(
 ) -> Result<WcolBatch<'v>, String> {
     let Lending {
         columns,
-        row_groups,
         copies,
         row_ids,
         roles,
         ..
     } = lending;
-    let file_row_group = row_groups[batch.row_group];
+    // Its place in the scan's footer: files number their row groups alike, and a scope names one
+    // row group's dictionaries.
+    let scope = batch.row_group as u32;
     views.reserve_exact(columns.len() + usize::from(row_ids.is_some()));
     for (k, &id) in columns.iter().enumerate() {
         if !lent_slot(roles, k) {
             continue;
         }
-        let view = batch.column(k, id, file_row_group);
+        let view = batch.column(k, id, scope);
         let copy = copies.as_ref().and_then(|copies| copies[k].as_ref());
         views.push(match (view, copy) {
             (
@@ -882,16 +885,15 @@ fn lend<'s, 'v>(
     let views: &'v [WcolColumn<'s>] = views;
     Ok(WcolBatch {
         row_count: batch.rows,
-        dict_scope: file_row_group,
+        dict_scope: scope,
         columns: views,
     })
 }
 
-/// The rows `ids` names in each of the scan's row groups, ascending, `row_groups` being the
-/// file row group of each in object `source`: what a filter on the row-id column keeps, for
-/// the scanner to keep ([`wcol_parquet::Fusion::rows`]). Ids of other objects and row groups
-/// name none of them.
-fn rows_named(mut ids: Vec<i64>, source: u16, row_groups: &[u32]) -> Vec<Vec<u64>> {
+/// The rows `ids` names in each of the scan's `row_groups`, ascending: what a filter on the row-id
+/// column keeps, for the scanner to keep ([`wcol_parquet::Fusion::rows`]). Ids of other objects and
+/// row groups name none of them.
+fn rows_named(mut ids: Vec<i64>, row_groups: &[RowGroupAt]) -> Vec<Vec<u64>> {
     // An id packs a row under its row group: in id order, each group's rows come ascending.
     // Sorting the ids is the integer sort a filter's `IN` list already has, where sorting
     // each group's rows would be one more in the Wasm.
@@ -899,8 +901,11 @@ fn rows_named(mut ids: Vec<i64>, source: u16, row_groups: &[u32]) -> Vec<Vec<u64
     ids.dedup();
     let mut rows = vec![Vec::new(); row_groups.len()];
     for position in ids.into_iter().filter_map(row_position) {
-        let at = row_groups.iter().position(|&g| g == position.row_group);
-        if let (true, Some(at)) = (position.source == source, at) {
+        let named = RowGroupAt {
+            source: position.source,
+            row_group: position.row_group,
+        };
+        if let Some(at) = row_groups.iter().position(|&at| at == named) {
             rows[at].push(position.row);
         }
     }
@@ -933,7 +938,7 @@ fn problem_class(problem: Problem) -> ErrorClass {
 
 /// A scan error naming the column, by its catalog name, and the row group in the file; classed
 /// at the crate boundary.
-fn describe(error: Error, names: &[String], row_groups: &[u32]) -> WcolError {
+fn describe(error: Error, names: &[String], row_groups: &[RowGroupAt]) -> WcolError {
     let class = match error {
         Error::OutOfMemory | Error::Read(_) => ErrorClass::Retryable,
         Error::Column(ColumnError { problem, .. }) => problem_class(problem),
@@ -941,7 +946,7 @@ fn describe(error: Error, names: &[String], row_groups: &[u32]) -> WcolError {
         Error::Config(_) | Error::RowGroups => ErrorClass::Bug,
     };
     let column = |k: usize| names.get(k).map_or("?", String::as_str);
-    let row_group = |g: usize| row_groups.get(g).map_or(-1, |&group| i64::from(group));
+    let row_group = |g: usize| row_groups.get(g).map_or(-1, |at| i64::from(at.row_group));
     let message = match error {
         Error::Column(ColumnError {
             column: k,

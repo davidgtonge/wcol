@@ -16,7 +16,7 @@ use crate::program::compute::{
     decode_computed, encode_computed, Branch, ColumnExpr, Computed, TextMap, Value,
 };
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_SCAN};
-use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey};
+use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey, CLAIM_SOURCE};
 use crate::tasks::finalise::coordinator::{push_export_columns, read_export_columns, ExportColumn};
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::tasks::scan::program::scanner::{
@@ -28,18 +28,32 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_predicate::{Literal, Predicate};
 
-const SCAN_WIRE_VERSION: u8 = 5;
+const SCAN_WIRE_VERSION: u8 = 6;
 
-/// What one scan reads: its object, its row groups' chunks, the settings it was
+/// What one scan reads: its row groups' chunks, of one object or several, the settings it was
 /// sized with, and the units of work it may claim.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScanSource {
-    /// ReadAt source (index into the job's sources) of the object it reads.
-    pub source: u16,
     pub groups: Vec<IngestGroup>,
     pub scan: ScannerSettings,
-    /// Empty: scan every group. Otherwise the units it may claim, which hold its groups.
+    /// Empty: scan every group. Otherwise the units it may claim, which hold its groups, all of
+    /// one object.
     pub claim_units: Vec<ClaimUnit>,
+}
+
+impl ScanSource {
+    /// Read the objects of its table where they stand among a job's, the first at `start`.
+    pub fn shift(&mut self, start: usize) -> Result<(), &'static str> {
+        const TOO_MANY: &str = "more than 65535 source objects";
+        for group in &mut self.groups {
+            let source = usize::from(group.source).saturating_add(start);
+            group.source = u16::try_from(source)
+                .ok()
+                .filter(|&source| source != CLAIM_SOURCE)
+                .ok_or(TOO_MANY)?;
+        }
+        Ok(())
+    }
 }
 
 /// The columns a scan of `groups` that computes `computed` lends: its chunks' columns,
@@ -434,7 +448,6 @@ pub fn decode_scan_program(cur: &mut PlanCursor<'_>) -> WcolResult<ScanProgram> 
 }
 
 fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
-    push_var(out, u64::from(source.source));
     encode_scanner_settings(&source.scan, out);
     push_var(out, source.claim_units.len() as u64);
     for unit in &source.claim_units {
@@ -443,6 +456,7 @@ fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
     }
     push_var(out, source.groups.len() as u64);
     for group in &source.groups {
+        push_var(out, u64::from(group.source));
         push_var(out, u64::from(group.row_group));
         push_var(out, group.rows);
         push_var(out, group.chunks.len() as u64);
@@ -468,7 +482,6 @@ fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
 }
 
 fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
-    let source = u16::try_from(read_var(cur)?).map_err(|_| LogicalWireError::UnknownTag)?;
     let scan = decode_scanner_settings(cur)?;
     let claim_units = read_var_list(cur, |cur| {
         Ok(ClaimUnit {
@@ -478,6 +491,7 @@ fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
     })?;
     let groups = read_var_list(cur, |cur| {
         Ok(IngestGroup {
+            source: u16::try_from(read_var(cur)?).map_err(|_| LogicalWireError::UnknownTag)?,
             row_group: read_var_u32(cur)?,
             rows: read_var(cur)?,
             chunks: read_var_list(cur, |cur| {
@@ -501,7 +515,6 @@ fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
         })
     })?;
     Ok(ScanSource {
-        source,
         groups,
         scan,
         claim_units,

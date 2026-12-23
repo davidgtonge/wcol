@@ -84,14 +84,39 @@ pub struct Reads {
     pub buffers: u32,
 }
 
+/// Where a row group is: its job source (object), and its number in that file. Two files of a
+/// table number theirs alike, so neither part names one alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RowGroupAt {
+    pub source: u16,
+    pub row_group: u32,
+}
+
+/// The scanner reads one file, so a scan of several gives it their bytes as one address space:
+/// each source's from `source << OFFSET_BITS`. No read joins two sources, as a file and the gap
+/// a read bridges are far shorter than a source's share ([`address`] checks the file).
+const OFFSET_BITS: u32 = 48;
+
+/// The scanner's address of `len` bytes at `offset` of `source`; `None` past a source's share.
+fn address(source: u16, offset: u64, len: u64) -> Option<u64> {
+    let end = offset.checked_add(len)?;
+    (end < 1 << (OFFSET_BITS - 1)).then_some(u64::from(source) << OFFSET_BITS | offset)
+}
+
+/// The source and offset of a scanner's address.
+pub fn source_offset(address: u64) -> (u16, u64) {
+    let offset = address & ((1 << OFFSET_BITS) - 1);
+    ((address >> OFFSET_BITS) as u16, offset)
+}
+
 /// The footer of the chunks a scan reads: its columns, ascending, by its row groups, in its
 /// decode order.
 pub struct ScanFooter {
     pub footer: Footer,
     /// Each footer column's catalog id.
     pub columns: Vec<u32>,
-    /// Each footer row group's row group in the file.
-    pub row_groups: Vec<u32>,
+    /// Where each footer row group is.
+    pub row_groups: Vec<RowGroupAt>,
     /// The column the scan fills with each row's id, if it has one.
     pub row_id: Option<u32>,
 }
@@ -106,6 +131,11 @@ pub enum Unscannable {
     },
     /// A read of a column the catalog does not have.
     UnknownColumn(u32),
+    /// A chunk that ends at 128 TiB or more of its file.
+    TooFar {
+        row_group: u32,
+        column: u32,
+    },
     Footer(FooterError),
     /// A column or chunk the scanner cannot scan, such as an LZ4 chunk, or a gzip or ZSTD chunk in
     /// a build without its decoder; or settings it refuses.
@@ -126,6 +156,10 @@ impl fmt::Display for Unscannable {
                 "scanner: row group {row_group} does not read column {column}, which others do"
             ),
             Self::UnknownColumn(column) => write!(f, "scanner: no catalog column {column}"),
+            Self::TooFar { row_group, column } => write!(
+                f,
+                "scanner: column {column} of row group {row_group} ends past 128 TiB of its file"
+            ),
             Self::Footer(err) => write!(f, "scanner: the scan's footer: {err:?}"),
             Self::Scanner(err) => write!(f, "the scanner cannot scan its row groups: {err:?}"),
             Self::TooLarge { bytes, limit } => write!(
@@ -184,9 +218,14 @@ pub fn groups_footer(
                     row_group: group.row_group,
                     column,
                 })?;
+            let len = u64::from(chunk.length);
+            let start = address(group.source, chunk.offset, len).ok_or(Unscannable::TooFar {
+                row_group: group.row_group,
+                column,
+            })?;
             chunks.push(Chunk {
-                start: chunk.offset,
-                len: u64::from(chunk.length),
+                start,
+                len,
                 uncompressed: chunk.uncompressed,
                 dictionary: chunk.dictionary_bytes,
                 codec: chunk.codec,
@@ -199,7 +238,13 @@ pub fn groups_footer(
     Ok(ScanFooter {
         footer,
         columns,
-        row_groups: groups.iter().map(|group| group.row_group).collect(),
+        row_groups: groups
+            .iter()
+            .map(|group| RowGroupAt {
+                source: group.source,
+                row_group: group.row_group,
+            })
+            .collect(),
         row_id,
     })
 }

@@ -109,16 +109,6 @@ impl Sources {
             .collect()
     }
 
-    /// The scan nodes a plan over the objects at `places` takes at most, of the job's
-    /// `max_nodes`. A scan reads one object, and a table step's are as many as the tasks that
-    /// wrote them, which may be more: its reducers, say.
-    pub fn nodes(&self, places: &Range<usize>, max_nodes: u32) -> u32 {
-        match places.start {
-            0 => max_nodes,
-            _ => max_nodes.max(places.len() as u32),
-        }
-    }
-
     /// The table nested query `id` wrote of its `columns`, from `step`, the footers its
     /// host read of the objects it kept: its name. Its next objects, where the step before this
     /// one wrote it too.
@@ -153,14 +143,12 @@ pub(crate) fn shift_sources(exec: &mut ExecutionPlan, start: usize) -> WcolResul
     let ExecutionPlan::Graph { tasks, .. } = exec else {
         return Ok(());
     };
-    let start = u16::try_from(start).map_err(|_| "more than 65536 source objects")?;
     for task in tasks {
         if let TaskProgram::Scan(scan) = &mut task.program {
-            let source = scan.source.source.checked_add(start);
-            scan.source.source = source.ok_or("more than 65536 source objects")?;
+            scan.source.shift(start)?;
         }
         if let Some(work) = &mut task.work {
-            work.group += u32::from(start);
+            work.group += start as u32;
         }
     }
     Ok(())
@@ -329,7 +317,6 @@ fn plan_nested(
         Reads::Table(table) => {
             let places = sources.read(table.0)?;
             let objects = sources.objects(places.clone());
-            config.max_nodes = sources.nodes(&places, config.max_nodes);
             let numbers = sources.numbers(table.0);
             let planned = plan_inlined(query, &written, same_schema(&objects)?, numbers)?;
             let output = planned.1.clone();

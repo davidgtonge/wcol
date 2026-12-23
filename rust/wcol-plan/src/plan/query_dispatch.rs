@@ -10,7 +10,7 @@ use crate::plan::execution_graph::{
 };
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
-    lower_to_physical, row_id_column, rows_kept, ChunkMeta, Merge, ParquetMetadataCatalog,
+    lower_to_physical, row_id_column, rows_kept, Merge, ParquetMetadataCatalog,
     PhysicalPlannerConfig, ScanPlan, Shape, Sink, WcolPhysicalPlan, WINDOW_BUFFERS,
 };
 use crate::plan::refusal::Refusal;
@@ -384,9 +384,9 @@ fn size_groups(
 }
 
 /// Whether the scanner scans `logical`, a row query, in one pass with room for each page and
-/// dictionary bound: whether one node scanning every row group it reads gets the footer's
-/// bounds within the limit. A plan over more nodes needs no more on any node, and the node
-/// holding the row group that needs the most needs as much. `false` too when the scanner cannot scan it, which
+/// dictionary bound: whether one node scanning every row group it reads gets the footer's bounds
+/// within the limit. A plan over more nodes needs no more on any node, and the node holding the row
+/// group that needs the most needs as much. `false` too when the scanner cannot scan it, which
 /// planning the scan reports.
 pub(crate) fn scans_whole(
     logical: &WcolLogicalPlan,
@@ -490,7 +490,9 @@ fn scan_program(
         // The planner sized the scan from footers it checked: what is left is what the scanner
         // cannot scan.
         let class = match err {
-            Unscannable::Scanner(_) | Unscannable::TooLarge { .. } => ErrorClass::Refused,
+            Unscannable::Scanner(_) | Unscannable::TooLarge { .. } | Unscannable::TooFar { .. } => {
+                ErrorClass::Refused
+            }
             Unscannable::MissingChunk { .. }
             | Unscannable::UnknownColumn(_)
             | Unscannable::Footer(_) => ErrorClass::Bug,
@@ -732,12 +734,11 @@ pub(crate) fn node_programs(
         .into_iter()
         .chain(plan.computed.iter().cloned())
         .collect();
-    let object_ids: Vec<&str> = objects.iter().map(|(id, _)| *id).collect();
     // Uncompressed bytes are the decode work; compressed sizes hide dense string columns. Found
     // by search, as a footer's chunks are in row group and leaf order: only the scanned chunks
     // are looked up, where a map of every chunk took most of a small query's plan.
-    let scans = node_scans(&plan.scans, &object_ids, &|object, row_group, leaf| {
-        let Some((_, footer)) = objects.iter().find(|(id, _)| *id == object) else {
+    let scans = node_scans(&plan.scans, &|source, row_group, leaf| {
+        let Some((_, footer)) = objects.get(usize::from(source)) else {
             return 0;
         };
         footer
@@ -755,7 +756,6 @@ pub(crate) fn node_programs(
             let mut own_units = scan.own_units;
             let reads = scan_reads(config, &scan.groups);
             let source = ScanSource {
-                source: scan.source,
                 groups: scan.groups,
                 // Unsized until `scan_program` decides the scan's output.
                 scan: ScannerSettings {
@@ -769,16 +769,23 @@ pub(crate) fn node_programs(
                 },
                 claim_units: scan.claim_units,
             };
-            let object = usize::from(scan.source);
             let mut program = scan_program(
                 plan, node, source, &computed, &catalog, batch_rows, reads, memory,
             )?;
-            top_k_ranges(&mut program, object_chunks(&table.metadata, object));
+            let table_objects = table.metadata.tables.first();
+            top_k_ranges(
+                &mut program,
+                table_objects.map_or(&[], |table| &table.objects),
+            );
             best_units_first(&mut own_units, &program);
-            let work = (!own_units.is_empty()).then(|| TaskWork {
-                group: u32::from(scan.source),
-                own_units,
-            });
+            // Units are of one object, whose scans share them.
+            let source = program.source.groups.first().map(|group| group.source);
+            let work = source
+                .filter(|_| !own_units.is_empty())
+                .map(|source| TaskWork {
+                    group: u32::from(source),
+                    own_units,
+                });
             Ok(NodeProgram {
                 node,
                 program,
@@ -788,14 +795,6 @@ pub(crate) fn node_programs(
             })
         })
         .collect()
-}
-
-/// The chunks of the `object`th of a table's objects, in job-source order.
-fn object_chunks(metadata: &ParquetMetadataCatalog, object: usize) -> &[ChunkMeta] {
-    let table = metadata.tables.first();
-    table
-        .and_then(|table| table.objects.get(object))
-        .map_or(&[], |object| &object.chunks)
 }
 
 /// The footer's answer as `rows` rows, its one or none: aggregate `i`'s value is column `i`, then
@@ -877,6 +876,7 @@ mod tests {
         };
         let window = |columns: u32, fetch_depth, reads_ahead| {
             let groups = [IngestGroup {
+                source: 0,
                 row_group: 0,
                 rows: 1,
                 chunks: (0..columns).map(chunk).collect(),

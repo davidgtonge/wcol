@@ -612,7 +612,6 @@ fn a_scan_task_is_encoded_as_its_program() {
         batch_rows: 512,
         catalog: catalog.clone(),
         source: ScanSource {
-            source: 0,
             groups: Vec::new(),
             scan: ScannerSettings {
                 page_bytes: 1 << 20,

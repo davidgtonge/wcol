@@ -2,14 +2,14 @@
 //! their work, and what every scan makes of the rows it keeps. The planner builds the scan
 //! programs from them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use wcol_exec::tasks::scan::program::{
     scan_computations, Combine, Keep, RowSend, Rows, ScanOutput, ScanProgram,
 };
 
 use crate::plan::physical_plan::{
-    rows_kept, smallest_groups, ChunkMeta, HashKeys, Merge, Scan, Shape,
+    rows_kept, smallest_groups, HashKeys, Merge, ParquetObject, Scan, Shape,
 };
 use crate::plan::result::export_columns_of;
 use wcol_aggregate::combine::Route;
@@ -24,10 +24,8 @@ use wcol_parquet::physical_type::{INT32, INT64};
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeScan {
     pub node: NodeId,
-    /// The index of the one object it reads in the job's objects: its ReadAt source.
-    pub source: u16,
     /// Its row groups' chunks in decode order: its own, then those of the other scans of its
-    /// object, which it may claim.
+    /// one object, which it may claim.
     pub groups: Vec<IngestGroup>,
     /// Empty: it scans every group. Otherwise every unit of its object it may claim.
     pub claim_units: Vec<ClaimUnit>,
@@ -38,17 +36,18 @@ pub struct NodeScan {
     pub fetched_bytes: u64,
 }
 
-/// What decoding one column chunk costs, for ordering scan work: `(object, row group, leaf)`.
-pub type ChunkCost<'a> = dyn Fn(&str, u32, u32) -> u64 + 'a;
+/// What decoding one column chunk costs, for ordering scan work: `(source, row group, leaf)`.
+pub type ChunkCost<'a> = dyn Fn(u16, u32, u32) -> u64 + 'a;
 
-/// Each node's scan, as `planned`, which reads `objects`, in node order. A table of no row
+/// Each node's scan, as `planned`, in node order. A table of no row
 /// groups has no planned scan: one scan on the first slot, 0, reads nothing, and the query
 /// answers from no rows.
 ///
-/// The scans of one object balance at run time, whatever they feed (hash or range reducers,
-/// the coordinator, Parquet output). Each can run any unit of that object (its groups hold them
-/// all) and names the units planned for it; the coordinator queues those per scan and hands
-/// each claim the front of the fullest queue. A unit is the row groups one scan's fetches join.
+/// The scans that read one object alone, the same one, balance at run time, whatever they feed
+/// (hash or range reducers, the coordinator, Parquet output). Each can run any unit of that object
+/// (its groups hold them all) and names the units planned for it; the coordinator queues those per
+/// scan and hands each claim the front of the fullest queue. A unit is the row groups one scan's
+/// fetches join.
 ///
 /// Queues are dealt by cost (`chunk_cost`), most expensive first and snaking across the scans,
 /// so queue fronts are the heaviest work left: heavy units start early on whichever scan asks,
@@ -56,13 +55,11 @@ pub type ChunkCost<'a> = dyn Fn(&str, u32, u32) -> u64 + 'a;
 /// are idle, and a slow scan does not keep the heavy units its plan held.
 pub fn node_scans(
     planned: &BTreeMap<NodeId, Scan>,
-    objects: &[&str],
     chunk_cost: &ChunkCost,
 ) -> Result<Vec<NodeScan>, String> {
     if planned.is_empty() {
         return Ok(vec![NodeScan {
             node: NodeId(0),
-            source: 0,
             groups: Vec::new(),
             claim_units: Vec::new(),
             own_units: Vec::new(),
@@ -71,14 +68,9 @@ pub fn node_scans(
         }]);
     }
     let planned: Vec<(NodeId, &Scan)> = planned.iter().map(|(&node, scan)| (node, scan)).collect();
-    let sources = planned
-        .iter()
-        .map(|(node, scan)| source_of(*node, scan, objects))
-        .collect::<Result<Vec<_>, _>>()?;
     let mut scans = planned
         .iter()
-        .zip(&sources)
-        .map(|((node, scan), &source)| {
+        .map(|(node, scan)| {
             let fetched_bytes = scan
                 .fetches
                 .iter()
@@ -86,7 +78,6 @@ pub fn node_scans(
                 .ok_or_else(|| format!("node {}: fetched bytes overflow", node.0))?;
             Ok(NodeScan {
                 node: *node,
-                source,
                 groups: scan.groups.clone(),
                 claim_units: Vec::new(),
                 own_units: Vec::new(),
@@ -96,8 +87,10 @@ pub fn node_scans(
         })
         .collect::<Result<Vec<_>, String>>()?;
     let mut by_object: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
-    for (index, &source) in sources.iter().enumerate() {
-        by_object.entry(source).or_default().push(index);
+    for (index, (_, scan)) in planned.iter().enumerate() {
+        if let Some(source) = only_source(scan) {
+            by_object.entry(source).or_default().push(index);
+        }
     }
     for (source, members) in by_object
         .into_iter()
@@ -107,8 +100,7 @@ pub fn node_scans(
             .iter()
             .map(|&index| claim_units_of(planned[index].1))
             .collect();
-        let object = objects[usize::from(source)];
-        let queues = deal_by_cost(object, &members, &planned, &units, chunk_cost);
+        let queues = deal_by_cost(source, &members, &planned, &units, chunk_cost);
         let catalog = units.concat();
         for (&index, queue) in members.iter().zip(queues) {
             let scan = &mut scans[index];
@@ -122,20 +114,16 @@ pub fn node_scans(
     Ok(scans)
 }
 
-/// The index in `objects` of the object `node`'s `scan` reads.
-fn source_of(node: NodeId, scan: &Scan, objects: &[&str]) -> Result<u16, String> {
-    let id = &scan.object_id;
-    let index = objects
-        .iter()
-        .position(|object| object == id)
-        .ok_or_else(|| format!("node {} reads unknown object {id}", node.0))?;
-    u16::try_from(index).map_err(|_| "more than 65536 source objects".to_string())
+/// The object every row group of `scan` is in, if one.
+fn only_source(scan: &Scan) -> Option<u16> {
+    let source = scan.groups.first()?.source;
+    (scan.groups.iter().all(|group| group.source == source)).then_some(source)
 }
 
-/// Every unit of `members`, the scans of `object`, by descending decode cost of its reads (ties
-/// by id), dealt to one queue per scan in snake order: 0, 1, .., n-1, n-1, .., 0, 0, 1, ..
+/// Every unit of `members`, the scans of object `source`, by descending decode cost of its reads
+/// (ties by id), dealt to one queue per scan in snake order: 0, 1, .., n-1, n-1, .., 0, 0, 1, ..
 fn deal_by_cost(
-    object: &str,
+    source: u16,
     members: &[usize],
     planned: &[(NodeId, &Scan)],
     units: &[Vec<ClaimUnit>],
@@ -147,7 +135,7 @@ fn deal_by_cost(
         for group in &planned[index].1.groups {
             for chunk in &group.chunks {
                 *group_cost.entry(group.row_group).or_default() +=
-                    chunk_cost(object, group.row_group, chunk.column);
+                    chunk_cost(source, group.row_group, chunk.column);
             }
         }
         costed.extend(units.iter().map(|unit| {
@@ -169,7 +157,7 @@ fn deal_by_cost(
     queues
 }
 
-/// A scan's row groups, joined where a fetch serves several, in row-group order.
+/// The row groups of a scan of one object, joined where a fetch serves several, in row-group order.
 fn claim_units_of(scan: &Scan) -> Vec<ClaimUnit> {
     let mut units: Vec<Vec<u32>> = scan
         .groups
@@ -206,19 +194,22 @@ fn claim_units_of(scan: &Scan) -> Vec<ClaimUnit> {
 }
 
 /// The footer bounds of a top-k scan's first key, on each of its chunks of that column, by
-/// which its bound passes over row groups unread (`ParquetScan::bound`): `chunks` are those of
-/// the object it reads. Other scans carry none.
-pub fn top_k_ranges(program: &mut ScanProgram, chunks: &[ChunkMeta]) {
+/// which its bound passes over row groups unread (`ParquetScan::bound`): `objects` are its
+/// table's, by source. Other scans carry none.
+pub fn top_k_ranges(program: &mut ScanProgram, objects: &[ParquetObject]) {
     let Some((column, _)) = first_key(program) else {
         return;
     };
-    let ranges: BTreeMap<u32, (i64, i64)> = chunks
-        .iter()
-        .filter(|chunk| chunk.column == column)
-        .filter_map(|chunk| Some((chunk.row_group, chunk.int_range?)))
+    let sources: BTreeSet<u16> = program.source.groups.iter().map(|g| g.source).collect();
+    let ranges: BTreeMap<(u16, u32), (i64, i64)> = sources
+        .into_iter()
+        .filter_map(|source| Some((source, objects.get(usize::from(source))?)))
+        .flat_map(|(source, object)| object.chunks.iter().map(move |chunk| (source, chunk)))
+        .filter(|(_, chunk)| chunk.column == column)
+        .filter_map(|(source, chunk)| Some(((source, chunk.row_group), chunk.int_range?)))
         .collect();
     for group in &mut program.source.groups {
-        let range = ranges.get(&group.row_group).copied();
+        let range = ranges.get(&(group.source, group.row_group)).copied();
         for chunk in group
             .chunks
             .iter_mut()

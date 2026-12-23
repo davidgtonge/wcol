@@ -46,7 +46,7 @@ npx wrangler r2 object get my-bucket/exports/totals/_manifest.json --pipe --remo
   "parts": [
     {
       "objectKey": "_jobs/totals/1200000000000000/1/part.parquet",
-      "bytes": 9313
+      "bytes": 9323
     }
   ]
 }
@@ -116,8 +116,8 @@ do sleep 1; done
 ```
 
 ```json
-{"objectKey":"_jobs/sorted/0200000000000000/1/part.parquet","bytes":25519761}
-{"objectKey":"_jobs/sorted/0300000000000000/1/part.parquet","bytes":22719215}
+{"objectKey":"_jobs/sorted/0200000000000000/1/part.parquet","bytes":25519829}
+{"objectKey":"_jobs/sorted/0300000000000000/1/part.parquet","bytes":22719273}
 ```
 
 ## Join small files
@@ -146,7 +146,7 @@ do sleep 1; done
 ```
 
 ```json
-{"objectKey":"_jobs/joined/finalizer/1/result.parquet","bytes":48237744}
+{"objectKey":"_jobs/joined/finalizer/1/result.parquet","bytes":48237862}
 ```
 
 `"targetFileBytes": 1` is there because each source file needs a scan of its own, and WCOL starts fewer scans when it expects little output. Without it, small files can be refused with `the table has more objects than scan nodes`. Any Parquet job that reads several small files needs it, with `sql` or without.

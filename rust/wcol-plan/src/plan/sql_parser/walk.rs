@@ -1,7 +1,7 @@
 //! The syntax tree's parts: the expressions an expression holds, and, to change in place, the
 //! queries a query nests, in the order the parser numbers them.
 
-use super::{Expr, Query, Source, Subquery, Written};
+use super::{Expr, Join, Query, Source, Subquery, Written};
 
 /// Calls `visit` on `expr` and, where it returns true, on each expression in it, its nested
 /// queries aside.
@@ -27,6 +27,33 @@ pub(super) fn visit_all<'a, From>(
     for expr in exprs {
         visit_mut(expr, visit);
     }
+}
+
+/// The expressions of `query`'s own clauses, the ON of each of its JOINs among them, to change in
+/// place.
+pub(super) fn exprs_mut<'q, 'a>(query: &'q mut Written<'a>) -> Vec<&'q mut Expr<'a>> {
+    (ons_mut(&mut query.from.source).into_iter())
+        .chain(query.select.iter_mut().map(|item| &mut item.expr))
+        .chain(&mut query.where_)
+        .chain(&mut query.group_by)
+        .chain(&mut query.having)
+        .chain(&mut query.qualify)
+        .chain(query.order_by.iter_mut().map(|item| &mut item.expr))
+        .collect()
+}
+
+/// The ON of `source`, a JOIN, and of each JOIN that is a side of it.
+pub(super) fn ons_mut<'q, 'a>(source: &'q mut Source<'a>) -> Vec<&'q mut Expr<'a>> {
+    let Source::Join(join) = source else {
+        return Vec::new();
+    };
+    let Join {
+        left, right, on, ..
+    } = &mut **join;
+    (on.iter_mut())
+        .chain(ons_mut(&mut left.source))
+        .chain(ons_mut(&mut right.source))
+        .collect()
 }
 
 /// The expressions of `query`'s own clauses, a JOIN's ON among them.

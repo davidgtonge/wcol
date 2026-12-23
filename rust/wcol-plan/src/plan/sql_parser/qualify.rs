@@ -68,8 +68,8 @@ fn qualify_in<'a: 't, 't>(
         known: &known,
         names,
     };
-    // A name an alias has is the alias's in ORDER BY and HAVING, and in GROUP BY where no table
-    // has it.
+    // A name an alias has is the alias's in ORDER BY and HAVING, and in GROUP BY and QUALIFY where
+    // no table has it.
     let aliases: Vec<_> = query.select.iter().filter_map(|item| item.alias).collect();
     if joined {
         for item in &mut query.select {
@@ -100,6 +100,9 @@ fn qualify_in<'a: 't, 't>(
                 *expr = item.expr.clone();
             }
         }
+    }
+    if let Some(expr) = &mut query.qualify {
+        naming.name(expr, &aliases, false)?;
     }
     let ordered = query.order_by.iter_mut().map(|item| &mut item.expr);
     for expr in query.having.iter_mut().chain(ordered) {

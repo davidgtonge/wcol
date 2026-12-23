@@ -249,6 +249,12 @@ impl Names {
         }
         Ident(self.name.get_or_init(|| name.into()))
     }
+
+    /// How many there are.
+    pub(super) fn len(&self) -> usize {
+        let rest = self.rest.get().map_or(0, |rest| rest.len());
+        usize::from(self.name.get().is_some()) + rest
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

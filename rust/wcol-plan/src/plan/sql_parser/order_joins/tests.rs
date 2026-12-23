@@ -119,3 +119,23 @@ fn a_table_joined_by_nothing_comes_last() {
     assert_eq!(order.last().map(String::as_str), Some("region"));
     assert!(!on);
 }
+
+/// What each branch of an OR has is taken out of it, however its branches order it: a branch of
+/// that alone leaves nothing else, and an OR whose branches share nothing stays.
+#[test]
+fn what_each_branch_of_an_or_has_is_taken_out() {
+    for (predicate, expected) in [
+        (
+            "(k = j AND a = 1) OR (b = 2 AND k = j)",
+            "k = j AND (a = 1 OR b = 2)",
+        ),
+        ("(k = j AND a = 1) OR k = j", "k = j"),
+        ("(k = j AND a = 1) OR k = i", "(k = j AND a = 1) OR k = i"),
+    ] {
+        let [sql, expected] =
+            [predicate, expected].map(|predicate| format!("SELECT x FROM t WHERE {predicate}"));
+        let mut query = parse_query(&sql).unwrap();
+        query.where_.iter_mut().for_each(factor);
+        assert_eq!(query, parse_query(&expected).unwrap(), "{sql}");
+    }
+}

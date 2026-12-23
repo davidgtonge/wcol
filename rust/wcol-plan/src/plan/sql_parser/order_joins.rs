@@ -1,14 +1,15 @@
 //! The order a query's INNER JOINs run in, where it joins three or more tables: each join is a
 //! step that writes its rows for the next, so the smallest go first. Rows are estimated from the
-//! tables' footers alone. A pure rewrite of the syntax tree, after [`super::qualify`] has named
+//! tables' footers alone. What every branch of an OR has is first taken out of it, for the equality
+//! of two tables there to join them. A pure rewrite of the syntax tree, after [`super::qualify`] has named
 //! each column's table and before [`super::nest_join`] makes each inner join a step.
 
 use super::fuse::{conjunction, conjuncts};
 use super::inline::grouped;
 use super::lower::same_name;
 use super::nest_join::{reads_only, tables};
-use super::walk::visit_mut;
-use super::{Expr, Ident, Join, JoinKind, Joined, Query, SetOpKind, Source, TableShape, Written};
+use super::walk::{exprs_mut, ons_mut, visit_mut};
+use super::{Expr, Ident, Join, JoinKind, Joined, SetOpKind, Source, TableShape, Written};
 use wcol_predicate::CmpOp;
 
 /// The part of a table's rows an equality with a constant is taken to keep, and any other
@@ -51,6 +52,10 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> f64 {
         });
     }
     order_nested(query, &known);
+    if matches!(query.from.source, Source::Join(_)) {
+        let ons = ons_mut(&mut query.from.source);
+        ons.into_iter().chain(&mut query.where_).for_each(factor);
+    }
     let star = query.select.iter().any(|item| item.expr == Expr::Star);
     let rows = match leaves(&query.from.source) {
         3.. if !star => reorder(query, &known),
@@ -72,31 +77,7 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> f64 {
 
 /// Orders the joins of the queries in `query`'s expressions, an ON's among them.
 fn order_nested<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) {
-    fn ons<'q, 'a>(source: &'q mut Source<'a>, found: &mut Vec<&'q mut Expr<'a>>) {
-        if let Source::Join(join) = source {
-            let Join {
-                left, right, on, ..
-            } = &mut **join;
-            found.extend(on);
-            ons(&mut left.source, found);
-            ons(&mut right.source, found);
-        }
-    }
-    let Query {
-        select,
-        from,
-        where_,
-        group_by,
-        having,
-        order_by,
-        ..
-    } = query;
-    let mut exprs = Vec::new();
-    ons(&mut from.source, &mut exprs);
-    exprs.extend(select.iter_mut().map(|item| &mut item.expr));
-    exprs.extend(where_.iter_mut().chain(group_by).chain(having));
-    exprs.extend(order_by.iter_mut().map(|item| &mut item.expr));
-    for expr in exprs {
+    for expr in exprs_mut(query) {
         visit_mut(expr, &mut |expr| {
             if let Expr::Subquery(query)
             | Expr::InQuery { query, .. }
@@ -106,6 +87,38 @@ fn order_nested<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) {
             }
             true
         });
+    }
+}
+
+/// `predicate`, where it is an OR, with the conjuncts each of its branches has taken out of it,
+/// `(k AND a) OR (k AND b)` as `k AND (a OR b)`: an equality of two tables among them joins them,
+/// and a test of one table is that table's.
+fn factor(predicate: &mut Expr<'_>) {
+    fn branches<'a>(expr: &Expr<'a>) -> Vec<Vec<Expr<'a>>> {
+        match expr {
+            Expr::Or(left, right) => [branches(left), branches(right)].concat(),
+            expr => vec![conjuncts(expr.clone())],
+        }
+    }
+    let mut branches = branches(predicate);
+    let ([first, others @ ..], true) = (&branches[..], matches!(predicate, Expr::Or(..))) else {
+        return;
+    };
+    let shared = |one: &&Expr<'_>| others.iter().all(|branch| branch.contains(one));
+    let shared: Vec<_> = first.iter().filter(shared).cloned().collect();
+    if shared.is_empty() {
+        return;
+    }
+    for branch in &mut branches {
+        branch.retain(|one| !shared.contains(one));
+    }
+    // A branch of those alone holds wherever they do.
+    let rest: Option<Vec<_>> = branches.into_iter().map(conjunction).collect();
+    let either = rest.and_then(|rest| {
+        (rest.into_iter()).reduce(|left, right| Expr::Or(Box::new(left), Box::new(right)))
+    });
+    if let Some(factored) = conjunction(shared.into_iter().chain(either).collect()) {
+        *predicate = factored;
     }
 }
 

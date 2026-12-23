@@ -407,11 +407,11 @@ fn cell(array: &dyn Array, row: usize) -> Value {
         DataType::Float64 => float(at::<Float64Type>(array, row)),
         DataType::Utf8 => json!(array.as_string::<i32>().value(row)),
         DataType::Date32 => {
-            let date = array
-                .as_primitive::<Date32Type>()
-                .value_as_date(row)
-                .unwrap();
-            json!(date.format("%Y-%m-%d").to_string())
+            let days = array.as_primitive::<Date32Type>();
+            match days.value_as_date(row) {
+                Some(date) => json!(date.format("%Y-%m-%d").to_string()),
+                None => json!(format!("day {}, past chrono's calendar", days.value(row))),
+            }
         }
         DataType::Time32(_) => time(
             array
@@ -443,7 +443,10 @@ fn cell(array: &dyn Array, row: usize) -> Value {
                     .as_primitive::<TimestampNanosecondType>()
                     .value_as_datetime(row),
             };
-            let mut text = trimmed(at.unwrap().format("%Y-%m-%d %H:%M:%S%.9f").to_string());
+            let Some(at) = at else {
+                return json!("an instant past chrono's calendar");
+            };
+            let mut text = trimmed(at.format("%Y-%m-%d %H:%M:%S%.9f").to_string());
             if zone.is_some() {
                 text.push_str("+00");
             }

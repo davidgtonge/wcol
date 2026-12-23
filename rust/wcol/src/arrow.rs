@@ -231,11 +231,11 @@ fn text(
             }
             // The same bits: every offset is at most the text's length, below 2^31.
             let offsets = ScalarBuffer::<i32>::new(Buffer::from_vec(offsets), 0, rows + 1);
-            let text =
-                StringArray::try_new(OffsetBuffer::new(offsets), Buffer::from_vec(bytes), nulls);
-            Ok(Arc::new(
-                text.map_err(|_| bad("holds text that is not UTF-8"))?,
-            ))
+            Ok(Arc::new(string_array(
+                OffsetBuffer::new(offsets),
+                bytes,
+                nulls,
+            )?))
         }
         ResultType::Uuid => {
             let mut values = Vec::with_capacity((offsets.len() - 1) * 16);
@@ -266,6 +266,28 @@ fn text(
         ResultType::Int64 => Err(bad("a sum is past 64 bits: CAST its column to DOUBLE")),
         ty => Err(format!("text where the plan has {ty:?}").into()),
     }
+}
+
+/// What `StringArray::try_new` checks and makes, at a tenth of its instructions: nearly all of
+/// an answer's conversion is this check, and the standard library's is slow outside ASCII.
+fn string_array(
+    offsets: OffsetBuffer<i32>,
+    bytes: Vec<u8>,
+    nulls: Option<NullBuffer>,
+) -> WcolResult<StringArray> {
+    let text = simdutf8::basic::from_utf8(&bytes).ok();
+    // Past its end is no boundary either.
+    let whole = |text: &str| {
+        let mut offsets = offsets.iter();
+        offsets.all(|offset| text.is_char_boundary(*offset as usize))
+    };
+    let rows = offsets.len() - 1;
+    if !text.is_some_and(whole) || nulls.as_ref().is_some_and(|nulls| nulls.len() != rows) {
+        return Err(bad("holds text that is not UTF-8"));
+    }
+    // SAFETY: the bytes are UTF-8, the offsets rise (`OffsetBuffer`) within them from character
+    // to character, and there is a NULL bit a row.
+    Ok(unsafe { StringArray::new_unchecked(offsets, Buffer::from_vec(bytes), nulls) })
 }
 
 fn primitive<T: ArrowPrimitiveType>(

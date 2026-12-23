@@ -22,6 +22,7 @@ libmimalloc-sys = { version = "0.1.49", features = ["extended"], optional = true
 arrow-array = { version = "60.2", optional = true, default-features = false, features = ["ffi"] }
 arrow-buffer = { version = "60.2", optional = true }
 arrow-schema = { version = "60.2", optional = true, default-features = false }
+simdutf8 = { version = "0.1.5", optional = true }
 
 [dev-dependencies]
 # The scan-split example reads its combiner stats.
@@ -40,7 +41,7 @@ gzip = ["wcol-exec/gzip"]
 # reducer server, built for musl from no features, leaves it off, as it does mimalloc.
 zstd = ["wcol-exec/zstd"]
 # The library's sessions and their Arrow batches. Native only: no Wasm crate depends on `wcol`.
-arrow = ["native", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema"]
+arrow = ["native", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-schema", "dep:simdutf8"]
 native = ["zstd", "dep:mimalloc", "dep:libmimalloc-sys"]
 # Portable SIMD in scanner v2. Requires nightly-2026-05-01.
 simd = ["wcol-exec/simd"]

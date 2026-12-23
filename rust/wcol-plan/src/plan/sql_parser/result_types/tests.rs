@@ -25,6 +25,7 @@ fn types(sql: &str) -> Vec<ResultType> {
         ("id", Uuid),
         ("day", Date),
         ("at", AT),
+        ("raw", Bytes),
     ];
     let query = parse_sql_v0(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
     result_types(&query, "t", table).unwrap_or_else(|err| panic!("{sql}: {err:?}"))
@@ -38,7 +39,7 @@ fn of(value: &str) -> ResultType {
 #[test]
 fn a_column_keeps_its_type_and_a_star_gives_them_all() {
     let all = types("SELECT * FROM t");
-    assert_eq!(all.len(), 11);
+    assert_eq!(all.len(), 12);
     assert_eq!(types("SELECT T.FLAG, t.at FROM t"), [all[0], all[10]]);
     assert_eq!(types("SELECT a.price FROM t AS a"), [PRICE]);
 }
@@ -66,6 +67,7 @@ fn an_aggregate_is_typed_by_what_it_reads() {
         ("MIN(big)", Int64),
         ("MAX(half)", Float32),
         ("MIN(name)", Text),
+        ("MAX(raw)", Bytes),
         ("MAX(day)", Date),
         ("SUM(small) / COUNT(*)", Float64),
         ("SUM(small) - COUNT(*)", IntegerSum),
@@ -122,6 +124,7 @@ fn an_expression_is_typed_by_its_parts() {
         ("STRPOS(name, 'a')", Int53),
         ("POSITION('a' IN name)", Int53),
         ("UPPER(name)", Text),
+        ("UPPER(raw)", Text),
         ("CONCAT(name, small)", Text),
         ("EXTRACT(YEAR FROM day)", Int53),
         ("YEAR(day)", Int53),
@@ -141,6 +144,8 @@ fn an_expression_is_typed_by_its_parts() {
         ("COALESCE(small, big)", Int64),
         ("COALESCE(NULL, day)", Date),
         ("COALESCE(half, 0)", Float64),
+        ("COALESCE(raw, 'a')", Bytes),
+        ("COALESCE(name, raw)", Bytes),
         ("GREATEST(small, 1, 2)", Int32),
         ("CASE WHEN small > 1 THEN small ELSE 0.5 END", Float64),
         ("CASE WHEN flag THEN name END", Text),

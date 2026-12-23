@@ -41,7 +41,7 @@ pub fn describe(columns: &[Column]) -> String {
                 json!({"type": "double"})
             }
             ResultType::Decimal { scale, .. } => json!({"type": "decimal", "scale": scale}),
-            ResultType::Text => json!({"type": "text"}),
+            ResultType::Text | ResultType::Bytes => json!({"type": "text"}),
             ResultType::Uuid => json!({"type": "uuid"}),
             ResultType::Date => json!({"type": "date"}),
             ResultType::Time { unit: of, utc } => {
@@ -80,7 +80,7 @@ pub fn column(column: OwnedColumn, ty: ResultType, form: Form) -> WcolResult<[Js
             nulls,
             ..
         } => match (ty, form) {
-            (ResultType::Text, _) | (ResultType::IntegerSum, Form::Rows) => {
+            (ResultType::Text | ResultType::Bytes, _) | (ResultType::IntegerSum, Form::Rows) => {
                 Ok(text(offsets, bytes, nulls))
             }
             (ResultType::IntegerSum | ResultType::Decimal { .. }, _) => Err(WcolError::new(
@@ -144,7 +144,7 @@ fn integers(values: IntVec, nulls: Vec<u8>, ty: ResultType) -> WcolResult<[Js; 3
             fits(1, 0)?;
             Js::from(vec![0f64; nulls.len()])
         }
-        ResultType::Text | ResultType::Uuid => {
+        ResultType::Text | ResultType::Bytes | ResultType::Uuid => {
             fits(1, 0)?;
             return Ok(text(vec![0; nulls.len() + 1], Vec::new(), nulls));
         }

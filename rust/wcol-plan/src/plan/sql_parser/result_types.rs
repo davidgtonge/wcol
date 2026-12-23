@@ -36,6 +36,8 @@ pub enum ResultType {
         scale: u8,
     },
     Text,
+    /// A column its file does not call text, which may hold any bytes.
+    Bytes,
     /// Its 16 bytes.
     Uuid,
     /// Days since 1970-01-01.
@@ -51,7 +53,9 @@ pub enum ResultType {
         utc: bool,
     },
 }
-use ResultType::{Boolean, Decimal, Float32, Float64, Int32, Int53, Int64, IntegerSum, Text};
+use ResultType::{
+    Boolean, Bytes, Decimal, Float32, Float64, Int32, Int53, Int64, IntegerSum, Text,
+};
 
 /// The digits DuckDB gives a SUM of DECIMALs.
 const SUM_DIGITS: u8 = 38;
@@ -387,7 +391,8 @@ fn computed(op: BinOp, left: Typed, right: Typed) -> Typed {
 }
 
 /// The type that holds values of both: of two numbers the wider, where an integer beside a FLOAT
-/// is computed in a DOUBLE; else, as the planner takes no others together, `ty`.
+/// is computed in a DOUBLE; bytes, of them and text; else, as the planner takes no others
+/// together, `ty`.
 fn common(ty: Typed, other: Typed) -> Typed {
     let width = |ty| match ty {
         Boolean => Some(0),
@@ -407,6 +412,7 @@ fn common(ty: Typed, other: Typed) -> Typed {
     }
     match (width(own), width(others)) {
         _ if own == others => ty,
+        _ if own == Text && others == Bytes => other,
         (Some(5), Some(_)) | (Some(_), Some(5)) => Some(Float64),
         (Some(own), Some(others)) if others > own => other,
         _ => ty,

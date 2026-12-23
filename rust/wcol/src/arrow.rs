@@ -22,12 +22,8 @@ use wcol_data::{holds_null, FloatVec, IntVec, OwnedColumn};
 use wcol_plan::plan::ResultType;
 
 use crate::alloc_track;
-use crate::query::{Answer, Batch, Column, Query};
+use crate::query::{Batch, Column, Query};
 use crate::run_native::Threads;
-
-/// Record batches that wait for their reader. With one more in the query's hands, two are made
-/// ahead of it.
-const WAITING: usize = 1;
 
 impl Query {
     /// Run it on `threads` as its answer is read, and one more that hands the batches over. The
@@ -39,23 +35,21 @@ impl Query {
         threads: Threads,
         stop: Arc<AtomicBool>,
     ) -> WcolResult<RecordBatches> {
-        let (to, batches) = sync_channel(WAITING);
+        // Each worker may have one batch wait for the reader, and another in its hands.
+        let (to, batches) = sync_channel(threads.workers.max(1));
         let stopped = Arc::clone(&stop);
         let run = move || {
             alloc_track::init_thread();
-            let mut schema = Arc::new(Schema::empty());
-            self.rows(threads, &stopped, |answer| {
-                let batch = match answer {
-                    // The first batch has no rows, and tells the schema.
-                    Answer::Columns(columns) => {
-                        let fields: Vec<Field> = columns.iter().map(field).collect();
-                        schema = Arc::new(Schema::new(fields));
-                        RecordBatch::new_empty(Arc::clone(&schema))
-                    }
-                    Answer::Rows(batch) => record_batch(&schema, batch)?,
+            self.rows(threads, &stopped, |columns| {
+                let fields: Vec<Field> = columns.iter().map(field).collect();
+                let schema = Arc::new(Schema::new(fields));
+                let send = move |batch| {
+                    let gone = |_| WcolError::from("an answer's reader is gone");
+                    to.send(batch).map_err(gone)
                 };
-                let gone = |_| WcolError::from("an answer's reader is gone");
-                to.send(batch).map_err(gone)
+                // The first batch has no rows, and tells the schema.
+                send(RecordBatch::new_empty(Arc::clone(&schema)))?;
+                Ok(move |batch| send(record_batch(&schema, batch)?))
             })
         };
         let thread = Builder::new().name("wcol query".into()).spawn(run);
@@ -74,7 +68,7 @@ impl Query {
     }
 }
 
-/// A query's answer, in order, each batch made at most two ahead of its reader. Its schema is
+/// A query's answer, at most two batches a worker made ahead of its reader. Its schema is
 /// known before its first batch. An error is its last item, and has the [`WcolError`] as its
 /// source. Dropped early, it stops the query, and waits until its threads and files are gone.
 pub struct RecordBatches {

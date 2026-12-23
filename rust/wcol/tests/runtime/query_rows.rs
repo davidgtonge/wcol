@@ -5,11 +5,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Deserialize;
 use serde_json::Value;
-use wcol::query::{Answer, Batch, Column, Limits, Query, Table, Tables};
+use wcol::query::{Batch, Column, Limits, Query, Table, Tables};
 use wcol::run_native::{Executor, Threads};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{holds_null, Entry, FloatVec, OwnedColumn};
@@ -96,19 +96,24 @@ fn queries() -> Vec<Asked> {
 /// The answer to `query`: its columns, its rows as the JSON has them, and a batch column that is
 /// not of its type, if any.
 fn rows(query: &Query) -> WcolResult<(Vec<Column>, Vec<Value>, Option<String>)> {
-    let (mut columns, mut rows, mut odd) = (Vec::new(), Vec::new(), None);
-    query.rows(Threads::new(THREADS), &AtomicBool::new(false), |answer| {
-        match answer {
-            Answer::Columns(named) => columns = named,
-            Answer::Rows(batch) => {
-                rows.extend((0..batch.rows).map(|row| printed(&columns, &batch, row)));
-                let found = misfit(&columns, &batch);
-                odd = odd.take().or(found);
-            }
-        }
-        Ok(())
+    rows_on(THREADS, query)
+}
+
+/// [`rows`], on `threads`.
+fn rows_on(threads: usize, query: &Query) -> WcolResult<(Vec<Column>, Vec<Value>, Option<String>)> {
+    let (columns, taken) = (OnceLock::new(), Mutex::new((Vec::new(), None)));
+    query.rows(Threads::new(threads), &AtomicBool::new(false), |named| {
+        let columns = columns.get_or_init(|| named);
+        Ok(|batch: Batch| {
+            let (rows, odd) = &mut *taken.lock().unwrap();
+            rows.extend((0..batch.rows).map(|row| printed(columns, &batch, row)));
+            let found = misfit(columns, &batch);
+            *odd = odd.take().or(found);
+            Ok(())
+        })
     })?;
-    Ok((columns, rows, odd))
+    let (rows, odd) = taken.into_inner().unwrap();
+    Ok((columns.into_inner().unwrap(), rows, odd))
 }
 
 /// Row `row` of `batch`, each value printed as its column's type says.
@@ -127,7 +132,7 @@ fn printed(columns: &[Column], batch: &Batch, row: usize) -> Value {
 fn entry(column: &OwnedColumn, row: usize) -> Option<Entry<'_>> {
     let (nulls, entry) = match column {
         OwnedColumn::I64 { values, nulls, .. } => {
-            let value = values.view().iter().nth(row).unwrap();
+            let value = values.view().get(row);
             (nulls, Entry::Int(value))
         }
         OwnedColumn::F64 { values, nulls, .. } => {
@@ -309,13 +314,16 @@ const EVERY_ROW: &str = "SELECT WatchID, URL FROM hits";
 #[test]
 fn a_stopped_query_ends_with_an_error() {
     let query = open(HITS, EVERY_ROW).unwrap();
-    let (stop, mut taken) = (AtomicBool::new(false), 0);
-    let ran = query.rows(Threads::new(THREADS), &stop, |answer| {
-        taken += usize::from(matches!(answer, Answer::Rows(_)));
-        stop.fetch_or(taken == 2, Ordering::Relaxed);
-        Ok(())
+    let (stop, taken) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let ran = query.rows(Threads::new(THREADS), &stop, |_| {
+        Ok(|_| {
+            let second = taken.fetch_add(1, Ordering::Relaxed) == 1;
+            stop.fetch_or(second, Ordering::Relaxed);
+            Ok(())
+        })
     });
     assert_eq!(ran.unwrap_err().class(), ErrorClass::Retryable);
+    let taken = taken.into_inner();
     assert!(taken < 10, "{taken} batches after the stop");
 }
 
@@ -324,15 +332,66 @@ fn a_stopped_query_ends_with_an_error() {
 fn a_reader_that_fails_ends_the_query_with_its_own_error() {
     let query = open(HITS, EVERY_ROW).unwrap();
     let why = WcolError::new(ErrorClass::Refused, "no more of these");
-    let ran = query.rows(
-        Threads::new(THREADS),
-        &AtomicBool::new(false),
-        |answer| match answer {
-            Answer::Columns(_) => Ok(()),
-            Answer::Rows(_) => Err(why.clone()),
-        },
-    );
+    let ran = query.rows(Threads::new(THREADS), &AtomicBool::new(false), |_| {
+        Ok(|_| Err(why.clone()))
+    });
     assert_eq!(ran.unwrap_err(), why);
+}
+
+/// Scans that hand their rows over side by side give each of them once, whatever the threads.
+#[test]
+fn an_answers_rows_do_not_depend_on_its_threads() {
+    let hits = || table("hits", &[HITS, HITS]);
+    let cases = [
+        (
+            vec![hits()],
+            "SELECT WatchID, URL FROM hits WHERE RegionID = 229",
+        ),
+        (vec![table("t", &[DECIMALS; 5])], "SELECT * FROM t"),
+        (
+            vec![hits(), table("one", &[HITS])],
+            "SELECT hits.WatchID, one.URL FROM hits JOIN one ON hits.WatchID = one.WatchID \
+             WHERE hits.RegionID = 39",
+        ),
+    ];
+    for (tables, sql) in cases {
+        let answer = |threads: usize| {
+            let mut query = query(tables.clone(), sql).unwrap();
+            query.limits.scans = threads as u32;
+            let (_, rows, odd) = rows_on(threads, &query).unwrap();
+            assert_eq!(odd, None, "{sql}");
+            sorted(rows)
+        };
+        let one = answer(1);
+        assert!(one.len() > 1, "{sql}");
+        for threads in [2, 8] {
+            assert!(answer(threads) == one, "{sql} on {threads} threads");
+        }
+    }
+}
+
+/// One scan's file is damaged: the query ends with that error, though the other scans wait for
+/// a reader that takes its time.
+#[test]
+fn a_scan_that_fails_ends_the_ones_that_wait() {
+    let mut bytes = std::fs::read(root().join(HITS)).unwrap();
+    let end = bytes.len() - (1 << 20);
+    bytes[1 << 20..end].fill(0xff);
+    let name = format!("wcol-damaged-{}.parquet", std::process::id());
+    let damaged = std::env::temp_dir().join(name);
+    std::fs::write(&damaged, bytes).unwrap();
+    let mut hits = table("hits", &[HITS; 3]);
+    hits.files.push(damaged.clone());
+    let mut query = query(vec![hits], EVERY_ROW).unwrap();
+    query.limits.scans = 4;
+    let ran = query.rows(Threads::new(4), &AtomicBool::new(false), |_| {
+        Ok(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(())
+        })
+    });
+    std::fs::remove_file(damaged).unwrap();
+    assert_eq!(ran.unwrap_err().class(), ErrorClass::BadInput);
 }
 
 /// A TIME outside the day ends the query as it ends the JSON, whoever reads the rows.

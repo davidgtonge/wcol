@@ -144,7 +144,7 @@ pub fn plan_job(
 /// a table's footers. Planned again from the job alone, as each was: a new attempt runs every
 /// step again.
 pub fn plan_next(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
-    json_at_root(plan_rows(host, steps)?)
+    json_at_root(plan_graph(host, steps)?)
 }
 
 /// `plan`, a JSON job's last graph made to write the client JSON where its root can.
@@ -188,9 +188,19 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
         .collect())
 }
 
-/// [`plan_next`] for a host that hands a JSON job's rows on, typed ([`answer_types`]): the root
-/// of its last graph sends them as row frames.
+/// [`plan_next`] for a host that hands a JSON job's rows on, typed ([`answer_types`]): every sink
+/// of its last graph sends some of them as row frames, one if they are in order.
+#[cfg(feature = "native")]
 pub fn plan_rows(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
+    let mut plan = plan_graph(host, steps)?;
+    if let JobPlan::Json { exec, .. } = &mut plan {
+        crate::plan::execution_graph::write_rows_at_producers(exec);
+    }
+    Ok(plan)
+}
+
+/// The next graph of [`plan_next`], a JSON job's last with a root that sends row frames.
+fn plan_graph(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
     let &PlanRequest {
         max_nodes,
         ref job,

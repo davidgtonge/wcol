@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -71,12 +71,6 @@ pub struct Query {
     pub tables: Arc<Tables>,
     pub sql: String,
     pub limits: Limits,
-}
-
-/// What [`Query::rows`] gives: the columns, once and first, then the rows in order.
-pub enum Answer {
-    Columns(Vec<Column>),
-    Rows(Batch),
 }
 
 /// A column of an answer. Its type never depends on the rows ([`ResultType`]).
@@ -200,15 +194,17 @@ impl Query {
         run_export(&sources, &request, &job, executor, memory, to)
     }
 
-    /// Run it on `threads`, giving `to` the answer as it is made, from one thread at a time. The
-    /// run waits while `to` does, holding no more than its memory, and ends early, with an
-    /// error, once `stop` is set or `to` fails. As it may last, it ends with an error too if one
-    /// of its files was written to since it was opened.
-    pub fn rows(
+    /// Run it on `threads`. `begin` is given the answer's columns, once they are known, and what
+    /// it returns each batch of its rows as it is made: in order, from one thread at a time, if
+    /// the query orders them, else from several at once. A thread waits while its call does, the
+    /// run holding no more than its memory, and it ends early, with an error, once `stop` is set
+    /// or a call fails. As it may last, it ends with an error too if one of its files was written
+    /// to since it was opened.
+    pub fn rows<To: Fn(Batch) -> WcolResult<()> + Sync>(
         &self,
         threads: Threads,
         stop: &AtomicBool,
-        mut to: impl FnMut(Answer) -> WcolResult<()> + Send,
+        begin: impl FnOnce(Vec<Column>) -> WcolResult<To>,
     ) -> WcolResult<()> {
         let request = self.request(self.rows_job(0), BATCH_ROWS);
         let memory = self.limits.memory;
@@ -222,28 +218,28 @@ impl Query {
         })?;
         let last = last_graph(steps.last.as_ref().unwrap_or(&job))?;
         let types = answer_types(&request, last.columns)?;
-        to(Answer::Columns(named(last.columns, &types)))?;
-        let mut failed = None;
-        let mut rows = Some(Rows {
-            frames: RowBatchWcsIngress::new(),
+        let answer = Reader {
+            to: begin(named(last.columns, &types))?,
             ids: last.columns.iter().map(|column| column.column).collect(),
             types: (types.into_iter().zip(last.columns))
                 .map(|(ty, column)| (ty, column.print))
                 .collect(),
-            to,
-            failed: &mut failed,
-        });
-        let mut root = || rows.take().expect("a graph has one root");
+            failed: OnceLock::new(),
+        };
+        let rows = || Rows {
+            frames: RowBatchWcsIngress::new(),
+            answer: &answer,
+        };
         let ran = match last.exec {
-            ExecutionPlan::Footer(frames) => root().take(frames),
+            ExecutionPlan::Footer(frames) => rows().take(frames),
             graph => {
                 let sources: Vec<Source> = self.sources().chain(steps.tables.sources()).collect();
-                run_until_stopped(graph, &sources, threads, memory, stop, |_| root())
+                run_until_stopped(graph, &sources, threads, memory, stop, |_| rows())
                     .map(drop)
                     .map_err(WcolError::from)
             }
         };
-        match failed {
+        match answer.failed.into_inner() {
             Some(why) => Err(why),
             // First, as it is why what was read of such a file made no sense.
             None => self.tables.check_unwritten().and(ran),
@@ -279,36 +275,43 @@ fn named(columns: &[ResultColumn], types: &[ResultType]) -> Vec<Column> {
     columns.iter().zip(types).map(named).collect()
 }
 
-/// Where the root writes its row frames: each batch goes on as soon as its last byte is here.
-struct Rows<'a, To> {
-    frames: RowBatchWcsIngress,
+/// Where a graph's sinks' rows go.
+struct Reader<To> {
+    to: To,
     /// The answer's columns, by the ids their rows carry. One may be there twice.
     ids: Vec<u32>,
     /// The type of each, and how its plan prints it.
     types: Vec<(ResultType, Print)>,
-    to: To,
-    /// Why it took no more, which the run's own error says only in words.
-    failed: &'a mut Option<WcolError>,
+    /// Why it first took no more, which the run's own error says only in words.
+    failed: OnceLock<WcolError>,
 }
 
-impl<To: FnMut(Answer) -> WcolResult<()>> Rows<'_, To> {
+/// Where a sink writes its row frames: each batch goes on as soon as its last byte is here.
+struct Rows<'a, To> {
+    frames: RowBatchWcsIngress,
+    answer: &'a Reader<To>,
+}
+
+impl<To: Fn(Batch) -> WcolResult<()>> Rows<'_, To> {
     fn take(&mut self, frames: &[u8]) -> WcolResult<()> {
+        let Reader { to, ids, types, .. } = self.answer;
         self.frames.feed(frames)?;
         for batch in self.frames.take_batches() {
-            let Batch { rows, columns } = in_order(batch, &self.ids)?;
-            let columns = (columns.into_iter().zip(&self.types))
+            let Batch { rows, columns } = in_order(batch, ids)?;
+            let columns = (columns.into_iter().zip(types))
                 .map(|(column, (ty, print))| typed(column, *ty, *print))
                 .collect::<WcolResult<_>>()?;
-            (self.to)(Answer::Rows(Batch { rows, columns }))?;
+            to(Batch { rows, columns })?;
         }
         Ok(())
     }
 }
 
-impl<To: FnMut(Answer) -> WcolResult<()>> io::Write for Rows<'_, To> {
+impl<To: Fn(Batch) -> WcolResult<()>> io::Write for Rows<'_, To> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.take(bytes).map_err(|why| {
-            *self.failed = Some(why.clone());
+            // Only the first is kept.
+            let _ = self.answer.failed.set(why.clone());
             io::Error::other(why)
         })?;
         Ok(bytes.len())

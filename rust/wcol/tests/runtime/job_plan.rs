@@ -87,8 +87,8 @@ fn scan_sends(exec: &ExecutionPlan) -> Vec<wcol_exec::tasks::scan::program::RowS
         .collect()
 }
 
-/// The steps of the root of `sql` over the hits sample, as rows.
-fn rows_root_steps(sql: &str) -> Vec<CoordinatorStep> {
+/// The graph whose sinks give the rows of `sql` over the hits sample.
+fn rows_graph(sql: &str) -> ExecutionPlan {
     use wcol::native_job::{json_job as native_job, NativeTable};
     use wcol_plan::plan::job::PlannerHints;
 
@@ -104,22 +104,31 @@ fn rows_root_steps(sql: &str) -> Vec<CoordinatorStep> {
     let JobPlan::Json { exec, .. } = plan_rows(&request, &[]).unwrap() else {
         panic!("one graph gives the rows");
     };
-    root_steps(&exec)
+    exec
 }
 
-/// Rows whose scans send just the columns asked for need no step at the root, whatever their
-/// order, so their frames pass on whole. A column only a sort reads leaves there.
+/// Rows whose scans send just the columns asked for, whatever their order, need no root: each
+/// scan is a sink, for its host to read beside the others. What takes every scan's rows
+/// together has a root.
 #[test]
-fn a_root_projects_only_columns_its_scans_send_besides_the_answers() {
+fn rows_in_no_order_have_no_root() {
     for sql in [
         "SELECT UserID, EventTime, RegionID FROM t",
         "SELECT UserID, UserID AS u, EventTime FROM t WHERE RegionID = 229",
     ] {
-        assert_eq!(rows_root_steps(sql), [], "{sql}");
+        let ExecutionPlan::Graph { tasks, edges, .. } = rows_graph(sql) else {
+            panic!("{sql}: a metadata answer");
+        };
+        assert_eq!((tasks.len(), edges.len()), (2, 0), "{sql}");
+        let scan = |task: &ExecutionTask| matches!(task.program, TaskProgram::Scan(_));
+        assert!(tasks.iter().all(scan), "{sql}");
     }
-    let sorted = rows_root_steps("SELECT UserID FROM t ORDER BY EventTime");
+    let sorted = root_steps(&rows_graph("SELECT UserID FROM t ORDER BY EventTime"));
     let projects = |step: &CoordinatorStep| matches!(step, CoordinatorStep::Project(_));
     assert!(sorted.iter().any(projects), "{sorted:?}");
+    let limited = root_steps(&rows_graph("SELECT UserID FROM t LIMIT 5"));
+    let limits = |step: &CoordinatorStep| matches!(step, CoordinatorStep::Limit { .. });
+    assert!(limited.iter().any(limits), "{limited:?}");
 }
 
 /// How many of `exec`'s tasks run a scan program.

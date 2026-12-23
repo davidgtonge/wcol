@@ -1,4 +1,5 @@
-//! Where a DECIMAL's result jumps at a boundary: ROUND, FLOOR, `%` and a cast to an integer.
+//! Where a DECIMAL's result jumps at a boundary: ROUND, FLOOR, CEIL, SIGN, `%` and a cast to an
+//! integer.
 //! DuckDB computes a DECIMAL by its digits, WCOL in a double: the same value where its literals
 //! are exact there, such as `x * 0.5`, but `3 * 0.35` lies just short of 1.05, a tie. A jump of
 //! such a one is refused, never answered wrong. `CAST(x AS DOUBLE) * 0.35` is a DOUBLE in both.
@@ -9,8 +10,8 @@ use wcol_exec::program::compute::CastTo;
 use wcol_predicate::Literal;
 
 /// Why a jump of a DECIMAL is refused, and what to write instead.
-const NOT_HELD: &str = "ROUND, FLOOR, % or a cast to an integer of a DECIMAL that no double \
-    holds, such as x * 0.35: write CAST(x AS DOUBLE) * 0.35";
+const NOT_HELD: &str = "ROUND, FLOOR, CEIL, SIGN, % or a cast to an integer of a DECIMAL that no \
+    double holds, such as x * 0.35: write CAST(x AS DOUBLE) * 0.35";
 
 /// What DuckDB computes a number as, and how the double or integer WCOL holds stands to it. Of
 /// two operands, the greater is their result's.
@@ -133,9 +134,11 @@ impl Columns<'_, '_> {
                 self.greatest_kind(values.chain(otherwise.as_deref()))
             }
             Expr::Call { name, args } => match (&*name.0.to_ascii_lowercase(), &args[..]) {
-                ("coalesce", args) => self.greatest_kind(args),
+                ("coalesce" | "greatest" | "least", args) => self.greatest_kind(args),
                 ("mod", args) => self.greatest_kind(args).computed(),
-                ("floor" | "nullif", [value, ..]) => self.number_kind(value),
+                ("abs" | "floor" | "ceil" | "ceiling" | "nullif", [value, ..]) => {
+                    self.number_kind(value)
+                }
                 // Of 0.125, the double nearest 0.13.
                 ("round", [value, ..]) => match self.number_kind(value) {
                     Decimal => Nearest,
@@ -268,6 +271,10 @@ mod tests {
             "FLOOR(near / 7)",
             "FLOOR(half * 0.35)",
             "near % 1",
+            "CEIL(near)",
+            "SIGN(near - 1)",
+            "ROUND(ABS(near), 1)",
+            "CAST(GREATEST(near, 1) AS INTEGER)",
         ] {
             let refused = Some(PlanError::Unsupported(NOT_HELD));
             assert_eq!(refusal(value), refused, "{value}");
@@ -290,6 +297,10 @@ mod tests {
             "n % 0.5",
             "x % 0.35",
             "FLOOR(IFNULL(x, 0.35) * 0.35)",
+            "CEIL(n * 0.25)",
+            "CEIL(ABS(x) * 0.35)",
+            "SIGN(n * 0.5 - 1)",
+            "ABS(n * 0.35)",
         ] {
             assert_eq!(refusal(value), None, "{value}");
         }
@@ -300,6 +311,9 @@ mod tests {
             "CAST(0.35 AS BIGINT)",
             "n % 0.3",
             "MOD(n * 0.1, 2)",
+            "CEIL(n * 0.35 * 100)",
+            "SIGN(n * 0.35 - 1.05)",
+            "ROUND(ABS(n * 0.35), 1)",
             "FLOOR(IFNULL(n * 0.35, 0) * 100)",
         ] {
             let refused = Some(PlanError::Unsupported(NOT_HELD));

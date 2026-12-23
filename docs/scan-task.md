@@ -1030,17 +1030,19 @@ exchanges as for any column. Scan wire version 3.
   dictionary is shared, as the scanner's are, so its rows keep it too. A row query's
   computed columns are named in its Parquet output by their result names.
 - DuckDB computes a DECIMAL, which a number written with a point is, by its digits, and the
-  scan in a double. `ROUND`, `FLOOR`, `%` and a cast to an integer jump at a boundary, so of a
-  DECIMAL no double holds, such as `x * 0.35`, they are refused, and the refusal says to write
-  `CAST(x AS DOUBLE) * 0.35`, a DOUBLE in both (`sql_parser/plan/decimal.rs`). A comparison
-  is not: `x * 0.35 = 1.05` is false here where `x` is 3. A step's table holds a float, so its
-  reader is told what DuckDB computes each column as (`NumberKind`), and a subquery's value is a
-  literal of its kind.
+  scan in a double. `ROUND`, `FLOOR`, `CEIL`, `SIGN`, `%` and a cast to an integer jump at a
+  boundary, so of a DECIMAL no double holds, such as `x * 0.35`, they are refused, and the
+  refusal says to write `CAST(x AS DOUBLE) * 0.35`, a DOUBLE in both
+  (`sql_parser/plan/decimal.rs`). A comparison is not: `x * 0.35 = 1.05` is false here where `x`
+  is 3. A step's table holds a float, so its reader is told what DuckDB computes each column as
+  (`NumberKind`), and a subquery's value is a literal of its kind.
 - `NULLIF(a, b)` and `COALESCE(a, b, ...)` are `CASE`s (`CASE WHEN a <> b THEN a END`,
   `CASE WHEN a IS NOT NULL THEN a ... ELSE z END`); over aggregates they are values the
   finaliser computes, as is `ROUND`.
 - Functions that are other expressions are planned as them (`sql_parser/plan/function.rs`, one
-  table by name), so they need no kernel: `IFNULL` is a `COALESCE` and `IF` a `CASE`;
+  table by name), so they need no kernel: `ABS`, `SIGN`, `GREATEST` and `LEAST` are `CASE`s, in
+  which the last two leave NULLs out; `CEIL` is `-FLOOR(-x)`; `IFNULL` is a `COALESCE` and `IF` a
+  `CASE`;
   `CONCAT` and `CONCAT_WS` are `||` with a NULL as no text; `LEFT` is a `SUBSTRING`; `RIGHT` and a
   `SUBSTRING` from before the end, `REGEXP_REPLACE`s, up to about 30 characters; `STRPOS`,
   `INSTR` and `POSITION` of a text the query writes, the length before it; `YEAR(x)` and the like

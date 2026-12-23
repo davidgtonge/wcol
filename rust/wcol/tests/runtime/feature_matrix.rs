@@ -55,7 +55,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "date and time functions and literals",
         &["E29", "E30", "E31", "E32", "F59", "F60", "F61", "F62"],
     ),
-    ("hash and abs", &["E34", "E42"]),
+    ("hash", &["E34"]),
     ("CASE in its simple form", &["E24"]),
     (
         "aggregates WCOL lacks, FILTER, and SUM or AVG of DISTINCT",
@@ -141,7 +141,7 @@ const REFUSED: &[(&str, &[&str])] = &[
          the other side of a tie or a whole number",
         &[
             "E463", "E464", "E467", "E468", "E469", "E473", "E474", "E475", "E476", "E477", "E478",
-            "E479",
+            "E479", "E490", "E491", "E492", "E493", "E494", "E495",
         ],
     ),
 ];

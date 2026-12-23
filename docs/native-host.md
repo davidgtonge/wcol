@@ -586,6 +586,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   every one plans within it (`full_hits_plans_within_256_mib`), Q28's floors at 196 MiB where
   they were 753. A page or a dictionary its scanner's room does not hold asks the host for the
   rest as a grant, up to the footer's bound, and the scan goes on from that page (`ScannerRoom`).
+  The pages' room at least doubles, so a scan of many large pages moves them few times.
   DuckDB writes a chunk's texts in pages of up to 100 MiB, past any scan's floor. Refused, the
   scan fails, and says how much it lacked (`PageTooLarge`, `DictionaryTooLarge`). The footer bounds a page
   by its whole chunk and a dictionary by what its page could decompress to, five to a hundred

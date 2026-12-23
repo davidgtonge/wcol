@@ -122,38 +122,45 @@ impl ScannerRoom {
             .saturating_add(room.dictionary_bytes.saturating_mul(self.copy))
     }
 
-    /// Whether a scan that failed with `error` asks its host for more room: for a page or a
-    /// dictionary past the scanner's free room, room for it beside the others held, if the
-    /// footer's bounds hold them. Any other failure fails the scan.
+    /// Whether a scan that failed with `error` asks its host for more room ([`room_for`]). If not,
+    /// the scan fails.
     fn ask(&mut self, error: Error) -> bool {
         let Error::Column(ColumnError { problem, .. }) = error else {
             return false;
         };
-        let now = self.now;
-        let (wanted, moved) = match problem {
-            Problem::PageTooLarge(TooLarge { page, held, .. }) => {
-                let page_bytes = held.saturating_add(page);
-                (Budgets { page_bytes, ..now }, now.page_bytes)
-            }
-            Problem::DictionaryTooLarge { needs, free } => {
-                let dictionary_bytes = (now.dictionary_bytes - free).saturating_add(needs);
-                (
-                    Budgets {
-                        dictionary_bytes,
-                        ..now
-                    },
-                    0,
-                )
-            }
-            _ => return false,
+        let Some(wanted) = room_for(problem, self.now, self.bound) else {
+            return false;
         };
-        let within = wanted.page_bytes <= self.bound.page_bytes.max(now.page_bytes)
-            && wanted.dictionary_bytes <= self.bound.dictionary_bytes.max(now.dictionary_bytes);
-        if within {
-            self.held.ask_to_move(self.charge(wanted), moved);
-            self.asked = Some((wanted, error));
+        // The pages move to a new buffer.
+        let moved = match wanted.page_bytes > self.now.page_bytes {
+            true => self.now.page_bytes,
+            false => 0,
+        };
+        self.held.ask_to_move(self.charge(wanted), moved);
+        self.asked = Some((wanted, error));
+        true
+    }
+}
+
+/// The room a scanner with room `now` needs to go on from `problem`: for a page or a dictionary
+/// past what is free of it, room for it beside the others held. `None` past `bound`, the footer's,
+/// and for any other failure. The pages' room at least doubles, up to `bound`: a scan of a hundred
+/// columns, each a page too many, would else move all its pages a hundred times.
+fn room_for(problem: Problem, now: Budgets, bound: Budgets) -> Option<Budgets> {
+    match problem {
+        Problem::PageTooLarge(TooLarge { page, held, .. }) => {
+            let needs = held.saturating_add(page);
+            let page_bytes = needs.max(now.page_bytes.saturating_mul(2).min(bound.page_bytes));
+            (needs <= bound.page_bytes).then_some(Budgets { page_bytes, ..now })
         }
-        within
+        Problem::DictionaryTooLarge { needs, free } => {
+            let dictionary_bytes = (now.dictionary_bytes - free).saturating_add(needs);
+            (dictionary_bytes <= bound.dictionary_bytes).then_some(Budgets {
+                dictionary_bytes,
+                ..now
+            })
+        }
+        _ => None,
     }
 }
 

@@ -4,7 +4,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { benchmarks } from "../site/benchmarks.ts";
 import { home } from "../site/home.ts";
-import { docs, page, playground } from "../site/pages.ts";
+import { page, playground } from "../site/pages.ts";
 import { latestRun, readGrid } from "../site/results.ts";
 import { ROOT } from "../scripts/harness.ts";
 
@@ -23,18 +23,11 @@ test("every page has the toggle, the script before its body, and the footer", ()
 
 test("theme.css alone names colours, each for light and for dark", () => {
   assert.doesNotMatch(read(THEME).replace(/light-dark\(#\w+, #\w+\)/g, ""), COLOUR);
-  const site = fs.readdirSync(path.join(ROOT, "site")).filter((name) => /\.(css|js|svg|ts)$/.test(name)).map((name) => `site/${name}`);
+  const site = ["site", "site/walkthroughs"].flatMap((folder) => fs.readdirSync(path.join(ROOT, folder)).filter((name) => /\.(css|js|svg|ts)$/.test(name)).map((name) => `${folder}/${name}`));
   for (const file of [...site, "src/browser/index.html", "src/browser/page.ts"]) {
     assert.doesNotMatch(read(file), COLOUR, file);
     if (file !== "site/theme.js") assert.doesNotMatch(read(file), /prefers-color-scheme/, file);
   }
-});
-
-test("the home page's links to the Docs page lead to its headings", () => {
-  const results = path.join(ROOT, "docs/results");
-  const links = [...home(latestRun(results), readGrid(path.join(results, "scaling-grid.csv"))).matchAll(/"\/docs\/#([^"]+)"/g)].map((match) => match[1]!);
-  assert.ok(links.includes("features"));
-  for (const id of links) assert.match(docs(), new RegExp(`<h2 id="${id}"`));
 });
 
 test("the contents and the links from elsewhere lead to headings of the Benchmarks page", () => {
@@ -45,7 +38,7 @@ test("the contents and the links from elsewhere lead to headings of the Benchmar
   const contents = html.slice(html.indexOf('<nav id="contents"'), html.indexOf("</nav>"));
   assert.deepEqual([...contents.matchAll(/href="#([^"]+)"/g)].map((match) => match[1]), ids);
   assert.equal(new Set(ids).size, ids.length);
-  const links = [...`${home(run, grid)}${read("site/build.ts")}`.matchAll(/"\/benchmarks\/#([^"]+)"/g)].map((match) => match[1]!);
+  const links = [...`${home(run, grid, 0)}${read("site/build.ts")}`.matchAll(/"\/benchmarks\/#([^"]+)"/g)].map((match) => match[1]!);
   // The Scaling page, now part of this one, had the first two.
   for (const id of ["cores", "startup", ...links]) assert.ok(ids.includes(id), id);
 });

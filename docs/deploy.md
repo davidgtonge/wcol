@@ -1,25 +1,144 @@
 # Deploy to Cloudflare
 
-`npm run deploy` (`scripts/deploy-worker.ts`) deploys both Workers from this checkout: the node Worker (`cloudflare/wrangler.node.toml`: scan and reducer Durable Objects, and the reducer container app), then the coordinator Worker (`cloudflare/wrangler.toml`), which binds the node Worker's classes. It then waits until the coordinator's `GET /version` reports the new deploy.
+WCOL can run on your own Cloudflare account. A query then spreads over many small servers that Cloudflare starts on demand, and reads Parquet files from R2, Cloudflare's file storage. Nothing runs between queries.
 
-## You need
+This is the newest part of WCOL, and still experimental. There is no hosted service to sign up for.
 
-- A Cloudflare account with Workers Paid (Durable Objects with SQLite storage, and Containers), and an R2 bucket.
-- Docker, running, with the buildx plugin: `docker buildx version` must work. Docker cross-compiles the native reducer, and wrangler builds the container image with BuildKit (`docker build --load`), which the legacy builder refuses. Docker Desktop includes buildx. With Homebrew's `docker` CLI (under colima, say), `brew install docker-buildx` and add the `cliPluginsExtraDirs` entry its caveat prints to `~/.docker/config.json`.
-- Node and Rust as in [Build and test](../README.md#build-and-test), and `npx wrangler login` (or `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`).
+## What you need
 
-## Steps
+- A Cloudflare account on the [Workers Paid plan](https://developers.cloudflare.com/workers/platform/pricing/), with R2 switched on. The free plan has no containers.
+- [Node](https://nodejs.org) 22.12 or newer and [Rust](https://rustup.rs).
+- `wasm-opt`, from the package `binaryen`.
+- [Docker](https://docs.docker.com/get-started/get-docker/), running. `docker buildx version` has to print a version. Docker Desktop has this. With Homebrew's `docker`, run `brew install docker-buildx` and follow what it prints.
 
-1. Set `bucket_name` under `[[r2_buckets]]` in both wrangler files, and upload your Parquet file to that bucket.
-2. `npm run build:wasm`, after every Rust change the Workers run. Deploy bundles the Workers itself but takes the Wasm as built: it does not rebuild it.
-3. `npm run deploy`. Before it uploads anything it checks for buildx and runs `npm run build:reducer` (`cloudflare/reducer/build.sh`), which cross-compiles `rust/wcol-reducer-server` for linux/amd64 in Docker into `cloudflare/reducer/bin/wcol-reducer-server`: about 90 s the first time, 15 s after. Like every native x86-64 Linux build it targets x86-64-v3 (AVX2; `rust/.cargo/config.toml`), though Cloudflare's docs promise only `linux/amd64`, not the CPU's features. Wrangler then builds the image from `cloudflare/reducer/Dockerfile`, pushes it, and the node Worker's reducer containers run it. If either step fails, deploy stops there, says why, and has deployed nothing.
-4. `npx wrangler secret put WCOL_API_TOKEN --config cloudflare/wrangler.toml`, once. `/jobs` requires `Authorization: Bearer <token>` and refuses every job until the secret is set: one request can start hundreds of Durable Objects and containers on your account. Deploy warns while it is unset.
+## 1. Get the code
 
-### Iceberg catalogs
+```sh
+git clone https://github.com/davidgtonge/wcol.git
+cd wcol
+npm ci
+(cd rust && rustup target add wasm32-unknown-unknown && cargo fetch)
+npx wrangler login
+```
 
-To let jobs read [Iceberg tables](job-api.md#iceberg-tables) from R2 Data Catalog, or another REST catalog whose tables are in R2:
+`wrangler` is Cloudflare's own command, and `npm ci` installs it here. The last line opens your browser, to sign in.
 
-1. Bind each bucket the tables lie in, in **both** wrangler files, under a name that starts with `R2_`:
+## 2. Make a bucket and put a file in it
+
+Pick a name and [a region](https://developers.cloudflare.com/r2/reference/data-location/) near you: `weur` and `eeur` are Western and Eastern Europe, `wnam` and `enam` Western and Eastern North America, `apac` is Asia and the Pacific, and `oc` is Oceania.
+
+```sh
+npx wrangler r2 bucket create my-bucket --location weur
+npx wrangler r2 object put my-bucket/hits.parquet --file data/hits_subset_500k.parquet --remote
+```
+
+Do not leave out `--remote`. Without it, `wrangler` writes to a folder on your own machine. It uploads files of up to 300 MiB. For larger ones, use [another way to upload](https://developers.cloudflare.com/r2/objects/upload-objects/).
+
+Then open `cloudflare/wrangler.toml` and `cloudflare/wrangler.node.toml`, and change these two lines in both:
+
+```toml
+bucket_name = "my-bucket"
+WCOL_DO_LOCATION_HINT = "weur"
+```
+
+The second one starts the servers in the region of the bucket. Far from it, every read is slower.
+
+## 3. Deploy
+
+WCOL is two Workers, and each one refers to the other. On an account that has neither, Cloudflare may refuse the first because the second is not there yet. So for the first deploy only, put a `#` before these four lines of `cloudflare/wrangler.node.toml`:
+
+```toml
+[[durable_objects.bindings]]
+name = "WCOL_COORDINATOR"
+class_name = "WcolCoordinator"
+script_name = "wcol-coordinator"
+```
+
+Build and deploy:
+
+```sh
+npm run build:wasm
+npm run deploy
+```
+
+This builds a container image too, so the first time takes a few minutes. Then remove the four `#`, and run `npm run deploy` once more.
+
+At the end it prints the address of your WCOL, such as `https://wcol-coordinator.YOUR-SUBDOMAIN.workers.dev`. If there is no address, your account has no [workers.dev subdomain](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/) yet. Set one in Cloudflare's dashboard and deploy again.
+
+## 4. Set a token
+
+Until you set a token, WCOL refuses every query. One query can start hundreds of servers on your account, so nobody else should be able to send one. Make up a long token, and paste it when `wrangler` asks:
+
+```sh
+openssl rand -hex 32
+npx wrangler secret put WCOL_API_TOKEN --config cloudflare/wrangler.toml
+```
+
+## 5. Send a query
+
+```sh
+export WCOL_URL=https://wcol-coordinator.YOUR-SUBDOMAIN.workers.dev
+export WCOL_API_TOKEN=YOUR-TOKEN
+curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
+  "sources": { "hits": { "bucket": "output", "key": "hits.parquet" } },
+  "sql": "SELECT COUNT(*) AS views, COUNT(DISTINCT UserID) AS users FROM hits",
+  "output": { "format": "json" }
+}'
+```
+
+The answer has `"columns":["views","users"],"rows":[[500000,34565]]`. In the request, `"bucket": "output"` always stands for the bucket you set in step 2, whatever its name.
+
+You can also open the address in a browser. That is the console: enter the token, send a query, and watch its tasks run.
+
+Next: [the Cloudflare API](job-api.md), and [writing Parquet](transform.md).
+
+## What it creates
+
+| On your account | What it does |
+|---|---|
+| The Worker `wcol-coordinator` | Answers requests, plans each query and puts its answer together. It has one Durable Object for each job |
+| The Worker `wcol-node` | Reads files and groups rows, in Durable Objects that each job starts |
+| The container app `wcol-reducer`, and its image | Groups rows for queries whose groups do not fit in Durable Objects |
+| `_jobs/` and `_models/` in your bucket | The records and results of jobs, and trained models |
+
+## What it costs
+
+WCOL is free, and Cloudflare bills you for what it uses. These are the kinds of use, with Cloudflare's prices:
+
+- [Workers](https://developers.cloudflare.com/workers/platform/pricing/): the monthly plan, requests and CPU time, and the logs and traces, which are on for every request.
+- [Durable Objects](https://developers.cloudflare.com/durable-objects/platform/pricing/): requests, the time they run, and a little storage for each job.
+- [R2](https://developers.cloudflare.com/r2/pricing/): the files you keep, and each read and write. A query reads a file in many parts, and each part is a read.
+- [Containers](https://developers.cloudflare.com/containers/pricing/): memory, CPU and disk while a large query uses them.
+
+When no query runs, only storage and the plan cost anything. The records in `_jobs/` stay until you delete them. This rule deletes them after 30 days:
+
+```sh
+npx wrangler r2 bucket lifecycle add my-bucket old-jobs _jobs/ --expire-days 30
+```
+
+Parquet files that jobs have written are under `_jobs/` as well, so it deletes those too.
+
+## Settings
+
+These are at the end of `cloudflare/wrangler.toml`. Deploy again after a change.
+
+| Setting | Here | Meaning |
+|---|---|---|
+| `WCOL_DO_LOCATION_HINT` | `eeur` | The region where the servers start. Set it in `wrangler.node.toml` too |
+| `WCOL_URL_SOURCE_HOSTS` | empty | The hosts a query may read files from, with commas between them. While it is empty, queries read only from R2 |
+| `WCOL_MAX_NODES` | `32` | The most scans of one query |
+| `WCOL_MAX_REDUCERS` | `128` | The most reducers of one query, and so the most containers it can start |
+| `WCOL_MAX_CONTAINER_INSTANCE` | `standard-3` | The largest container a query may ask for |
+| `WCOL_JOB_SYNC_MS` | not set: `10000` | How long a request waits for its answer before it returns `202` |
+| `WCOL_JSON_MAX_BYTES` | not set: `1048576` | The largest JSON answer |
+
+A value that WCOL cannot read makes every query fail with a message that names the setting.
+
+## Iceberg catalogs
+
+Jobs can read [Iceberg tables](job-api.md#iceberg-tables) from R2 Data Catalog, or from another REST catalog whose tables are in R2. To set one up:
+
+1. Add the bucket of the tables to both `wrangler` files. Its `binding` starts with `R2_`:
 
    ```toml
    [[r2_buckets]]
@@ -27,28 +146,58 @@ To let jobs read [Iceberg tables](job-api.md#iceberg-tables) from R2 Data Catalo
    bucket_name = "my-lake"
    ```
 
-2. Name the catalog in `cloudflare/wrangler.toml`. `buckets` maps each bucket to its binding, lower case and without the prefix; a table with a file in any other bucket is refused.
+2. Name the catalog at the end of `cloudflare/wrangler.toml`, here `main`. `buckets` lists each bucket with its binding, in lower case and without `R2_`:
 
    ```toml
-   WCOL_ICEBERG_CATALOGS = '{ "main": { "uri": "https://catalog.cloudflarestorage.com/<account>/my-lake", "warehouse": "<account>_my-lake", "buckets": { "my-lake": "lake" } } }'
+   WCOL_ICEBERG_CATALOGS = '{ "main": { "uri": "https://catalog.cloudflarestorage.com/ACCOUNT-ID/my-lake", "warehouse": "ACCOUNT-ID_my-lake", "buckets": { "my-lake": "lake" } } }'
    ```
 
-3. `npx wrangler secret put WCOL_ICEBERG_TOKEN_MAIN --config cloudflare/wrangler.toml`: a token that may read the catalog. Only the coordinator holds it, and files are read through the bindings.
-4. Build with `npm run build:wasm:zstd`: Iceberg writers compress with ZSTD unless told otherwise, and the default build does not read it. It needs a clang with the WebAssembly backend (`scripts/build-split-wasm.mjs`).
+3. Paste a token that may read the catalog. The secret's name ends in the catalog's:
 
-To check the wrangler files without deploying, once `npm run build:workers` has written `cloudflare/dist` and `npm run build:reducer` the reducer binary (the dry run builds the image locally, without pushing it):
+   ```sh
+   npx wrangler secret put WCOL_ICEBERG_TOKEN_MAIN --config cloudflare/wrangler.toml
+   ```
 
-```bash
-cd cloudflare && npx wrangler deploy --dry-run --config wrangler.node.toml && npx wrangler deploy --dry-run --config wrangler.toml
+4. Build with ZSTD, which most Iceberg writers use, and deploy. This build needs `clang` and `llvm`:
+
+   ```sh
+   npm run build:wasm:zstd
+   npm run deploy
+   ```
+
+A job can also read plain files from such a bucket, as `"bucket": "lake"`. WCOL writes only to `output`.
+
+## Get a newer version
+
+```sh
+git pull
+npm ci
+npm run build:wasm
+npm run deploy
 ```
 
-## Limits
+Your changes to the two `wrangler` files stay, unless the new version changes the same lines. Git tells you if so.
 
-The reducer container app uses the `durable_object` scheduling policy: nothing is provisioned until a reducer object starts its container, and the object destroys it once its output is read. Wrangler accepts no `max_instances` or `instance_type` for such an app, so the app has no instance cap of its own. What bounds containers:
+## Remove it
 
-- `WCOL_MAX_REDUCERS` (`wrangler.toml`, 128): no job asks for more reducers, so no job starts more containers.
-- `WCOL_MAX_CONTAINER_INSTANCE` (`standard-3`): the largest instance a job may ask for. As with every limit here, a value WCOL cannot read fails each job with a `500` that names the setting, rather than falling back to the default.
-- The account's Containers limits, for jobs that run at once.
-- `WCOL_API_TOKEN`: without it nobody can start a job.
+Delete the two Workers. This deletes their Durable Objects, and with them the state of every job:
 
-Containers and Durable Objects run only while a job does; nothing is kept warm between jobs.
+```sh
+npx wrangler delete --force --config cloudflare/wrangler.toml
+npx wrangler delete --force --config cloudflare/wrangler.node.toml
+```
+
+`--force` is there because each Worker refers to the other. Then find the container app and its image, and delete both by the names that the lists print:
+
+```sh
+npx wrangler containers list
+npx wrangler containers delete CONTAINER-ID
+npx wrangler containers images list
+npx wrangler containers images delete IMAGE:TAG
+```
+
+Your files are still in the bucket. To delete it, empty it first in Cloudflare's dashboard:
+
+```sh
+npx wrangler r2 bucket delete my-bucket
+```

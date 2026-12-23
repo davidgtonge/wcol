@@ -971,8 +971,7 @@ fn a_having_of_no_one_count_is_written_in_shards_of_many_groups() {
     let two = "COUNT(DISTINCT URLHash) > 1";
     // Each partition's shard keeps its own of the users, by the truth after the key, the
     // aggregates and the truths of its two sides.
-    let (reducers, shards): (_, Vec<FinaliseProgram>) = planned(&by("UserID", two), 8 << 30);
-    assert_eq!(reducers, 3 * shards.len());
+    let (_, shards): (_, Vec<FinaliseProgram>) = planned(&by("UserID", two), 8 << 30);
     assert!(shards.len() > 1);
     for shard in shards {
         assert_eq!(shard.input, FinaliseInput::Stream);

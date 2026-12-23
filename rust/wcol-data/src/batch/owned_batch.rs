@@ -1,6 +1,6 @@
 use super::values::{gather, FloatVec, IntVec};
 use super::wcol_batch::{
-    pack_utf8, utf8_span, DictRef, DictionaryValues, Entries, WcolBatch, WcolColumn,
+    holds_null, pack_utf8, utf8_span, DictRef, DictionaryValues, Entries, WcolBatch, WcolColumn,
 };
 use crate::error::{WcolError, WcolResult};
 use crate::mask::{for_each_set, SelectionMask};
@@ -1106,6 +1106,12 @@ fn expand_ids<const N: usize, T: Default>(
     read: impl Fn([u8; N]) -> T,
 ) -> Result<Vec<T>, String> {
     let entries = entries.as_chunks::<N>().0;
+    // Most batches have no NULL and every id in range, which one look at the whole batch tells:
+    // then no row is checked by itself.
+    let greatest = ids.iter().fold(0, |greatest, &id| id.max(greatest));
+    if (greatest as usize) < entries.len() && nulls.len() == ids.len() && !holds_null(nulls) {
+        return Ok(ids.iter().map(|&id| read(entries[id as usize])).collect());
+    }
     // Not collected through `Result`, whose iterator has no length: the values' room is
     // reserved once.
     let mut values = Vec::with_capacity(ids.len());

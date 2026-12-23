@@ -165,6 +165,7 @@ ORDER BY RegionID, place
 SELECT 'searches' AS kind, COUNT(*) AS views FROM hits WHERE SearchPhrase <> ''
 UNION ALL
 SELECT 'adverts', COUNT(*) FROM hits WHERE AdvEngineID <> 0
+ORDER BY views DESC
 ```
 
 | kind | views |

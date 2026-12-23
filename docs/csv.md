@@ -132,10 +132,9 @@ to run, and the other forms of `--output`.
 
 **Memory does not depend on the file's size, but for the footer.** A scan holds its two buffers,
 and the writer one row group, which gets smaller with the budget. The footer lists each column of
-each row group, and is held until the end. At a limit of 96 MB it was 0.24 MB for ClickBench's 100
-million rows of 4 columns, and 1.9 MB for 8 million rows of 105 columns. By that rate 100 million
-rows of 105 columns would make a footer of about 24 MB, which is an estimate: 8 million is the most
-tried with that many columns.
+each row group, and is held until the end. With few columns it is small: 0.24 MB for ClickBench's
+100 million rows of 4 columns, at a limit of 96 MB. With many columns and rows it counts: 16.7 MB
+for the same rows of 105 columns, which needed [128 MB](#how-little-memory).
 
 ### How little memory
 
@@ -171,9 +170,20 @@ At 40 MB on one thread it stopped after 32 s, with the error that names the budg
 both files made at 96 MB with the CSV: every row was there, with the same types, NULLs and hashes.
 The files made at 64 and 48 MB were not compared.
 
-**One run was killed, and the cause is not known.** The smallest limits above are from an x86-64
-Xeon 6975P-C. In the same lab on an arm64 Neoverse-N2, these conversions were stopped by a signal,
-as when a cgroup goes over its limit. The log has no record from the kernel to confirm that.
+All 105 columns of those rows are 78.49 GB of CSV. On an x86-64 Xeon 6975P-C, one thread converted
+them within 128 MB in 516.5 s, with 76 MiB resident, and DuckDB found every row in the file, with
+the same hashes. **At 96 MB the kernel killed the command**, on one thread and on four, though 96 MB
+is enough for 8 million of these rows. That was at the very end, after more than 8 minutes, and with
+no error that names the budget. So for a very large file with many columns, allow 128 MB or more. On
+four threads no limit is known to be enough: the runs at 128 MB and more ended when the disk was
+full.
+
+A command that is killed cannot clean up. It leaves a hidden folder beside its output,
+`.<name>.wcol-<pid>`, which may be as large as the file. Delete it before you try again.
+
+**One other run was killed, and the cause is not known.** The smallest limits above are from an
+x86-64 Xeon 6975P-C. In the same lab on an arm64 Neoverse-N2, these conversions were stopped by a
+signal, as when a cgroup goes over its limit. The log has no record from the kernel to confirm that.
 
 - 105 columns on four threads at 96 MB: the files of 2 and 8 million rows. One thread worked at 96
   and 80 MB for every size.

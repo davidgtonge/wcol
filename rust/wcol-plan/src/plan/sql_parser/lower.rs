@@ -638,11 +638,11 @@ mod tests {
     }
 
     /// A subquery answered is its literals: IN's its values, a value's its one row, and NULL
-    /// without one; a float's a DOUBLE, which its exponent says. More than one row for a value is
+    /// without one; a float's a DOUBLE, which its exponent says, or a DECIMAL. More than one row for a value is
     /// the request's mistake, as DuckDB has it.
     #[test]
     fn a_subquery_answered_is_its_literals() {
-        use crate::plan::sql_parser::{Answer, Value};
+        use crate::plan::sql_parser::{Answer, NumberKind, Value};
         let answers_of = |values: [Vec<Value>; 2]| values.map(Answer::Values);
         let written = parse_sql_v0(
             "SELECT COUNT(*) FROM hits WHERE x IN (SELECT x FROM hits WHERE y > 0) AND y > \
@@ -652,7 +652,7 @@ mod tests {
         let text = Value::Text("a'b".into());
         let answers = answers_of([
             vec![Value::Int(1), text],
-            Value::float(-2.5).into_iter().collect(),
+            Value::float(-2.5, NumberKind::Double).into_iter().collect(),
         ]);
         let literals = "SELECT COUNT(*) FROM hits WHERE x IN (1, 'a''b') AND y > 0 - 2.5e0";
         let answered = inline(&written, &answers).map(|(query, _)| query);

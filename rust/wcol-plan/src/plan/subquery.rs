@@ -22,8 +22,8 @@ use crate::plan::query_dispatch::{
 };
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
-    excluded, one_value, set_joined, subquery, Answer, Expr, Inlined, Nesting, Reads, Source,
-    Value, Written,
+    excluded, one_value, set_joined, subquery, Answer, Expr, Inlined, Nesting, NumberKind,
+    OutputItem, Reads, Source, Value, Written,
 };
 use crate::plan::union_table::{cast_floats, union_columns, written_columns};
 use wcol_data::catalog::CatalogColumn;
@@ -44,8 +44,29 @@ const MAX_VALUES: u64 = (MAX_SET_BYTES / wcol_predicate::in_value_bytes(None)) a
 /// read, so a host lists the objects it keeps in the same order, after the job's sources.
 pub struct Sources {
     objects: Vec<(String, Arc<Plan>)>,
-    /// Each table's name and its objects' places.
-    tables: Vec<(String, Range<usize>)>,
+    tables: Vec<SourceTable>,
+}
+
+struct SourceTable {
+    name: String,
+    /// Its objects' places.
+    places: Range<usize>,
+    /// A step's: what DuckDB computes the numbers of each of its columns as.
+    numbers: Vec<NumberKind>,
+}
+
+/// The columns a step writes.
+pub(crate) struct StepColumns {
+    pub results: Vec<ResultColumn>,
+    numbers: Vec<NumberKind>,
+}
+
+impl StepColumns {
+    /// `results`, the result columns `output` of a query.
+    pub fn new(results: Vec<ResultColumn>, output: &[OutputItem]) -> Self {
+        let numbers = output.iter().map(|item| item.number).collect();
+        Self { results, numbers }
+    }
 }
 
 impl Sources {
@@ -53,18 +74,32 @@ impl Sources {
     pub fn new(table: &str, ids: Vec<String>, footers: &[Arc<Plan>]) -> Self {
         let objects: Vec<_> = ids.into_iter().zip(footers.iter().cloned()).collect();
         Self {
-            tables: vec![(table.to_string(), 0..objects.len())],
+            tables: vec![SourceTable {
+                name: table.to_string(),
+                places: 0..objects.len(),
+                numbers: Vec::new(),
+            }],
             objects,
         }
     }
 
     /// The places of the objects of table `from`.
     pub fn read(&self, from: &str) -> WcolResult<Range<usize>> {
-        let table = self.tables.iter().find(|(name, _)| name == from);
-        table.map(|(_, places)| places.clone()).ok_or_else(|| {
-            let message = format!("FROM {from} is not a table in sources");
-            WcolError::new(ErrorClass::BadInput, message)
-        })
+        self.table(from)
+            .map(|table| table.places.clone())
+            .ok_or_else(|| {
+                let message = format!("FROM {from} is not a table in sources");
+                WcolError::new(ErrorClass::BadInput, message)
+            })
+    }
+
+    /// What DuckDB computes the numbers of table `from`'s columns as: of a step's table alone.
+    pub fn numbers(&self, from: &str) -> &[NumberKind] {
+        self.table(from).map_or(&[], |table| &table.numbers)
+    }
+
+    fn table(&self, name: &str) -> Option<&SourceTable> {
+        self.tables.iter().find(|table| table.name == name)
     }
 
     pub fn objects(&self, places: Range<usize>) -> Vec<(&str, &Plan)> {
@@ -84,10 +119,10 @@ impl Sources {
         }
     }
 
-    /// The table nested query `id` wrote of its result `columns`, from `step`, the footers its
+    /// The table nested query `id` wrote of its `columns`, from `step`, the footers its
     /// host read of the objects it kept: its name. Its next objects, where the step before this
     /// one wrote it too.
-    fn add(&mut self, id: usize, mut step: &[u8], columns: &[ResultColumn]) -> WcolResult<String> {
+    fn add(&mut self, id: usize, mut step: &[u8], columns: StepColumns) -> WcolResult<String> {
         let name = format!("#{id}");
         let start = self.objects.len();
         let footers = take_footers(&mut step)?;
@@ -97,12 +132,16 @@ impl Sources {
         let ids = (start..).map(|at| format!("{name}#{at}"));
         let typed = footers
             .into_iter()
-            .map(|footer| Arc::new(typed_step(Arc::unwrap_or_clone(footer), columns)));
+            .map(|footer| Arc::new(typed_step(Arc::unwrap_or_clone(footer), &columns.results)));
         self.objects.extend(ids.zip(typed));
         let end = self.objects.len();
         match self.tables.last_mut() {
-            Some((last, places)) if *last == name => places.end = end,
-            _ => self.tables.push((name.clone(), start..end)),
+            Some(last) if last.name == name => last.places.end = end,
+            _ => self.tables.push(SourceTable {
+                name: name.clone(),
+                places: start..end,
+                numbers: columns.numbers,
+            }),
         }
         Ok(name)
     }
@@ -180,7 +219,7 @@ pub fn answer_subqueries<'s, 'a>(
             }
             (ExecutionPlan::Graph { .. }, None) => {
                 let group_bytes = plan.estimated_group_bytes();
-                return Ok(Answered::Next(exec, columns, group_bytes));
+                return Ok(Answered::Next(exec, columns.results, group_bytes));
             }
         };
         let table = match nesting {
@@ -189,7 +228,7 @@ pub fn answer_subqueries<'s, 'a>(
             _ => None,
         };
         if let Some(table) = table {
-            let table = sources.add(table, step, &columns)?;
+            let table = sources.add(table, step, columns)?;
             let objects = sources.objects(sources.read(&table)?);
             let null = |column: &CatalogColumn| column.may_be_null();
             if excluded(&written, id) && catalog_from_footers(&objects).iter().any(null) {
@@ -200,7 +239,7 @@ pub fn answer_subqueries<'s, 'a>(
             answers.push(Answer::Table(table));
             continue;
         }
-        let (values, bytes) = values(step, &columns[0])?;
+        let (values, bytes) = values(step, &columns.results[0], columns.numbers[0])?;
         if bytes > MAX_SET_BYTES {
             written = set_joined(&written, id).ok_or_else(|| {
                 refused(format!(
@@ -222,20 +261,28 @@ fn plan_operand(
     sources: &Sources,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
+) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, StepColumns)> {
     let plan = |operand: &Inlined<'_>| plan_nested(operand.clone(), sources, batch_rows, config);
     let mut files = Vec::with_capacity(operands.len());
+    let mut numbers = Vec::new();
     for operand in &operands {
         let (mut exec, _, columns) = plan(operand)?;
+        numbers.push(columns.numbers);
         let written = written_columns(&mut exec).into_iter().next();
         let written = std::mem::take(written.ok_or("an operand of a UNION writes no file")?);
-        let prints = columns.into_iter().map(|column| column.print);
+        let prints = columns.results.into_iter().map(|column| column.print);
         files.push(written.into_iter().zip(prints).collect::<Vec<_>>());
     }
     let table = union_columns(&files)?;
     let operand = &mut operands[at];
     cast_floats(&mut operand.query, &files[at], &table)?;
-    let (mut exec, physical, columns) = plan(operand)?;
+    let (mut exec, physical, mut columns) = plan(operand)?;
+    for (at, number) in columns.numbers.iter_mut().enumerate() {
+        let of_each = numbers
+            .iter()
+            .filter_map(|numbers| numbers.get(at).copied());
+        *number = of_each.max().unwrap_or(*number);
+    }
     let table: Vec<_> = table.into_iter().map(|(column, _)| column).collect();
     for columns in written_columns(&mut exec) {
         columns.clone_from(&table);
@@ -252,7 +299,7 @@ fn plan_nested(
     sources: &Sources,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
+) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, StepColumns)> {
     let Inlined {
         mut query,
         written,
@@ -282,14 +329,16 @@ fn plan_nested(
             let places = sources.read(table.0)?;
             let objects = sources.objects(places.clone());
             config.max_nodes = sources.nodes(&places, config.max_nodes);
-            let planned = plan_inlined(query, &written, same_schema(&objects)?)?;
-            let (mut exec, plan, columns) =
+            let numbers = sources.numbers(table.0);
+            let planned = plan_inlined(query, &written, same_schema(&objects)?, numbers)?;
+            let output = planned.1.clone();
+            let (mut exec, plan, results) =
                 plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
             shift_sources(&mut exec, places.start)?;
-            (exec, plan, columns)
+            (exec, plan, StepColumns::new(results, &output))
         }
     };
-    let width = columns.len();
+    let width = columns.results.len();
     if matches!(nesting, Nesting::Listed | Nesting::Value) && width != 1 {
         return Err(WcolError::new(
             ErrorClass::BadInput,
@@ -299,9 +348,13 @@ fn plan_nested(
     Ok((exec, plan, columns))
 }
 
-/// The values of `column` in row frames `rows`, as literals, and what they take
-/// compiled.
-fn values(rows: &[u8], column: &ResultColumn) -> WcolResult<(Vec<Value>, usize)> {
+/// The values of `column`, `number`s in DuckDB, in row frames `rows`, as literals, and what they
+/// take compiled.
+fn values(
+    rows: &[u8],
+    column: &ResultColumn,
+    number: NumberKind,
+) -> WcolResult<(Vec<Value>, usize)> {
     let date = match column.print {
         Print::Plain => false,
         Print::Date => true,
@@ -333,9 +386,8 @@ fn values(rows: &[u8], column: &ResultColumn) -> WcolResult<(Vec<Value>, usize)>
                     Value::Date(format!("{year:04}-{month:02}-{day:02}"))
                 }
                 Some(Entry::Int(value)) => Value::Int(value),
-                Some(Entry::Float(value)) => {
-                    Value::float(value).ok_or_else(|| refused("a subquery's NaN or infinity"))?
-                }
+                Some(Entry::Float(value)) => Value::float(value, number)
+                    .ok_or_else(|| refused("a subquery's NaN or infinity"))?,
                 Some(Entry::Bytes(bytes)) => {
                     let text = std::str::from_utf8(bytes)
                         .map_err(|_| refused("a subquery's text that is not UTF-8"))?;

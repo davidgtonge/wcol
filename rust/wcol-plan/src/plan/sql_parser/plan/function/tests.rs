@@ -1,4 +1,4 @@
-use super::super::{plan_query, Column, PlanError};
+use super::super::{plan_query, Column, NumberKind, PlanError};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::sql_parser::parse_sql_v0;
 use wcol_data::catalog::{ColumnKind, TimeUnit};
@@ -10,7 +10,7 @@ fn plan(expr: &str) -> Result<WcolLogicalPlan, PlanError> {
         name,
         kind,
         integer: kind == ColumnKind::Number && !float,
-        float,
+        float: float.then_some(NumberKind::Double),
         print,
         side: None,
     };
@@ -40,6 +40,9 @@ fn a_function_plans_as_the_expression_it_is() {
         ("DATE_PART('dow', d)", "EXTRACT(DAYOFWEEK FROM d)"),
         ("DATETRUNC('quarter', d)", "DATE_TRUNC('quarter', d)"),
         ("IFNULL(n, 0)", "COALESCE(n, 0)"),
+        ("ABS(n)", "CASE WHEN n < 0 THEN 0 - n ELSE n END"),
+        ("CEIL(n)", "n"),
+        ("GREATEST(n, NULL, n)", "GREATEST(n)"),
         ("IF(n > 1, a, b)", "CASE WHEN n > 1 THEN a ELSE b END"),
         ("LEFT(a, 3)", "SUBSTRING(a, 1, 3)"),
         ("SUBSTRING(a FROM 2 FOR 3)", "SUBSTRING(a, 2, 3)"),
@@ -66,6 +69,11 @@ fn a_function_plans_as_the_expression_it_is() {
 #[test]
 fn a_function_of_what_it_does_not_take_is_refused() {
     for expr in [
+        "ABS(a)",
+        "CEIL(d)",
+        "SIGN(ts)",
+        "GREATEST(n, a)",
+        "GREATEST(n, d)",
         "CONCAT(f, 'x')",
         "CONCAT(d, 'x')",
         "CONCAT_WS(a, b)",
@@ -78,9 +86,6 @@ fn a_function_of_what_it_does_not_take_is_refused() {
         "DATE_DIFF('week', d, d)",
         "DATE_DIFF('day', n, d)",
         "SQRT(n)",
-        "ABS(n)",
-        "CEIL(f)",
-        "GREATEST(n, f)",
     ] {
         let refused = plan(expr);
         assert!(

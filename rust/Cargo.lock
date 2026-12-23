@@ -985,6 +985,7 @@ dependencies = [
  "miniz_oxide",
  "wcol-data",
  "wcol-predicate",
+ "xxhash-rust",
  "zstd-safe",
  "zstd-sys",
 ]

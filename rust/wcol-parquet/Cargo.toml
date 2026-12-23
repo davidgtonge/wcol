@@ -32,6 +32,8 @@ zstd-sys = { version = "2.2", default-features = false, features = ["experimenta
 # Page headers and the footer: an allocation-free Thrift Compact reader.
 compact-parquet-thrift = "0.4.2"
 wcol-predicate = { path = "../wcol-predicate" }
+# Hashes the byte arrays of a dictionary the encoder builds.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # The encoder writes batches.
 wcol-data = { path = "../wcol-data" }
 

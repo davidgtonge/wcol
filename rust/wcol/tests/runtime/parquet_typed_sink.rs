@@ -469,6 +469,77 @@ fn a_row_group_gathers_the_pages_of_rows_held_apart() {
     }
 }
 
+/// Plain values that repeat gather as a dictionary, over runs of rows that end anywhere in a byte
+/// of presence bits. Once they stop repeating, the chunk goes on with plain pages.
+#[test]
+fn gathered_values_that_repeat_get_a_dictionary() {
+    const RUNS: usize = 12;
+    const RUN: usize = 5_001;
+    let columns = [
+        ("repeats", true, 2),
+        ("small", true, 1),
+        ("float", false, 5),
+        ("text", true, 6),
+        ("stops", true, 6),
+        ("distinct", false, 2),
+    ];
+    let schema =
+        columns.map(|(name, optional, physical)| col(name, optional, physical, 0, Logical::None));
+    let texts = |values: Vec<String>, present: Vec<u8>, column: u32, batch: &mut OwnedWcolBatch| {
+        let mut ends = vec![0];
+        let mut bytes = Vec::new();
+        for value in values {
+            bytes.extend_from_slice(value.as_bytes());
+            ends.push(bytes.len() as u32);
+        }
+        batch.push_utf8_column(column, ends, bytes, present);
+    };
+    let write = |row_group_bytes: usize| {
+        let config = ParquetEncodeConfig {
+            max_row_group_rows: RUNS * RUN,
+            held_bytes: 1,
+            row_group_bytes,
+            ..ParquetEncodeConfig::default()
+        };
+        let mut enc = ParquetEncode::open_typed(schema.to_vec(), config).unwrap();
+        let batches = (0..RUNS).map(|run| {
+            let rows = run * RUN..(run + 1) * RUN;
+            let ints = |of: fn(usize) -> i64| rows.clone().map(of).collect::<Vec<_>>();
+            let present = |of: fn(usize) -> bool| rows.clone().map(|n| of(n).into()).collect();
+            let mut batch = OwnedWcolBatch::empty();
+            batch.push_i64_column(0, ints(|n| (n % 700) as i64 - 350), present(|n| n % 3 != 0));
+            // The first runs are all NULL.
+            batch.push_i64_column(1, ints(|n| (n % 9) as i64), present(|n| n > 2 * RUN));
+            let floats = rows.clone().map(|n| [0.0, -0.0, f64::NAN, 1.5][n % 4]);
+            batch.push_f64_column(2, floats.collect(), vec![1; RUN]);
+            let text = rows.clone().map(|n| format!("page title {}", n % 300));
+            texts(text.collect(), present(|n| n % 5 != 1), 3, &mut batch);
+            let stops = rows.clone().map(|n| match n < RUNS * RUN / 2 {
+                true => format!("value {}", n % 50),
+                false => format!("another value {n}"),
+            });
+            texts(stops.collect(), vec![1; RUN], 4, &mut batch);
+            batch.push_i64_column(5, ints(|n| n as i64), vec![1; RUN]);
+            batch.set_row_count(RUN).unwrap();
+            batch
+        });
+        let path = TempPath::new("repeats.parquet");
+        fs::write(&path, encode_file(&mut enc, batches.collect()).unwrap()).unwrap();
+        let (_, plan) = open_plan(&path).unwrap();
+        let dictionaries: Vec<_> = (plan.chunks.iter().take(columns.len()))
+            .map(|chunk| chunk.pages.dictionary.is_some())
+            .collect();
+        (plan.row_groups.len(), dictionaries, read_back(&path))
+    };
+    // Rows that do not gather are written as they came.
+    let (groups, dictionaries, plain) = write(0);
+    assert_eq!((groups, dictionaries), (RUNS, vec![false; columns.len()]));
+    let (groups, dictionaries, gathered) = write(64 << 20);
+    assert_eq!(groups, 1);
+    assert_eq!(dictionaries, [true, true, true, true, true, false]);
+    assert!(gathered == plain);
+}
+
 /// A chunk's bounds and count of NULLs are of all its pages, so that a reader skips the row group
 /// only if none of them has what it looks for.
 #[test]

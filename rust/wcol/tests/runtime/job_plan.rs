@@ -2638,7 +2638,7 @@ fn a_larger_budget_refuses_no_export_that_ran() {
             }
         };
         // The least holds a scan but not its text, the next one scan's, and the most all four's.
-        let ran: Vec<bool> = (96..=640).step_by(32).map(runs).collect();
+        let ran: Vec<bool> = (32..=640).step_by(8).map(runs).collect();
         assert_eq!((ran[0], ran[1]), (false, true), "seed {seed}");
         assert!(ran.is_sorted(), "seed {seed}: {ran:?}");
     }

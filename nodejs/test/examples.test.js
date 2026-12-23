@@ -15,18 +15,19 @@ import { apart, noted } from './runs.js';
 
 const example = (name) => join(import.meta.dirname, '../examples', name);
 
-/** A server of `tables`, until the test ends: where it takes queries. */
+/** A server of `tables`, until the test ends, and where it takes queries. */
 async function served(t, tables) {
   const db = connect(tables, LIMITS);
   const server = serve(db).listen(0, '127.0.0.1');
   t.after(() => Promise.all([server.close(), db.close()]));
   await once(server, 'listening');
-  return `http://127.0.0.1:${server.address().port}/query`;
+  return { server, url: `http://127.0.0.1:${server.address().port}/query` };
 }
 
 test('ClickBench, asked all at once, runs one query at a time and gets its answers', async (t) => {
   const runs = noted(t);
-  const answers = await askAll(await served(t, CLICKBENCH[0].tables));
+  const { url } = await served(t, CLICKBENCH[0].tables);
+  const answers = await askAll(url);
   assert.deepEqual(runs.map(({ sql }) => sql).sort(), CLICKBENCH.map(({ sql }) => sql).sort());
   assert.ok(apart(runs));
   // The client's order is the one they ran in.
@@ -44,14 +45,21 @@ test('ClickBench, asked all at once, runs one query at a time and gets its answe
 
 test('a client that goes away takes its query with it', async (t) => {
   const runs = noted(t);
-  const url = await served(t, { hits: Array(4).fill(HITS) });
+  const { server, url } = await served(t, { hits: Array(4).fill(HITS) });
   const post = (body, signal) => fetch(url, { method: 'POST', body, signal });
   const [reading, waiting] = [new AbortController(), new AbortController()];
   const sorted = 'SELECT URL, Title, Referer FROM hits ORDER BY Title DESC, URL';
-  const left = Promise.allSettled([post(sorted, reading.signal), post('SELECT 1', waiting.signal)]);
+  const read = post(sorted, reading.signal);
   while (runs.length === 0) await new Promise(setImmediate);
+  const asked = once(server, 'request');
+  const left = Promise.allSettled([read, post('SELECT 1', waiting.signal)]);
+  const [, waits] = await asked;
   const count = post('SELECT COUNT(*) AS n, SUM(WatchID) AS sum FROM hits');
+  // The server may see clients go in any order, and one that waits would get its turn if the
+  // query before it had stopped by then.
+  const gone = once(waits, 'close');
   waiting.abort();
+  await gone;
   reading.abort();
   await left;
   const [{ n, sum }] = await (await count).json();
@@ -62,7 +70,7 @@ test('a client that goes away takes its query with it', async (t) => {
 });
 
 test('what a query fails with is the reply', async (t) => {
-  const url = await served(t, { hits: HITS });
+  const { url } = await served(t, { hits: HITS });
   const failed = await fetch(url, { method: 'POST', body: 'SELECT nope FROM hits' });
   assert.equal(failed.status, 400);
   assert.deepEqual(await failed.json(), { code: 'WCOL_BAD_INPUT', error: 'unknown column' });

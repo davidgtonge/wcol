@@ -15,6 +15,7 @@ on:
       - rust/Cargo.lock
       - rust/wcol-nodejs/**
       - rust/wcol/src/command.rs
+      - rust/wcol/src/package.rs
       - rust/wcol/src/query.rs
       - scripts/third-party-licences.sh
   workflow_dispatch:

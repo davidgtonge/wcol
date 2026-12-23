@@ -10,7 +10,7 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { HttpRangeSource } from "../src/runtime/host/ports/http-range.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -45,10 +45,10 @@ before(async () => {
     format: "esm",
     platform: "neutral",
   });
-  mf = new Miniflare({
+  mf = new Miniflare(convertV4MiniflareOptions({
     modules: [{ type: "ESModule", path: "worker.js", contents: built.outputFiles[0]!.text }],
     compatibilityDate: "2026-01-01",
-  });
+  }));
 });
 
 after(async () => {

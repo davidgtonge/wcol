@@ -1,19 +1,53 @@
-/* The Docs pages (docs.ts). */
-pre { border-radius: 6px; }
-:not(.snippet) > pre { margin: 0 0 1rem; }
-.snippet + pre { margin-top: -0.6rem; } /* what the commands print, close under them */
-@media (min-width: 52rem) { :not(.snippet) > pre { margin-inline: -2rem; } } /* as wide as they are */
+/* The Docs pages (docs.ts). Text keeps to a width that reads well; samples and tables take all of the column, from the same edge. */
+main { max-width: 50.5rem; }
+main > :is(h1, p, ul:not(.pages), ol), section > :is(h2, h3, p, ul, ol) { max-width: 41rem; }
+@media (min-width: 77rem) { main { margin-left: calc(50% - 17.5rem); } } /* the contents and the text, as one, in the middle */
+
+h1 { font-size: 2.3rem; letter-spacing: -0.01em; }
+.lead { margin-bottom: 1.75rem; line-height: 1.45; }
+h2 { margin: 3.25rem 0 0.75rem; font-size: 1.5rem; }
+h3 { margin: 2rem 0 0.5rem; font-size: 1.15rem; line-height: 1.3; }
+section + section { border-top: 1px solid var(--line); margin-top: 2.75rem; }
+section + section > h2 { margin-top: 1.9rem; }
 ol { margin: 0 0 1rem; padding-left: 1.25rem; }
-li:not(#contents *) { margin-bottom: 0.25rem; }
+:where(main) li:not(:where(#contents *)) { margin-bottom: 0.35rem; }
 p:has(> a:empty) { margin: 0; } /* the address of a heading that has gone */
-[align="right"] { text-align: right; }
+:is(p, li, td) > code { padding: 0.1em 0.3em; border-radius: 4px; background: color-mix(in srgb, var(--ink) 6%, transparent); -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.short { white-space: nowrap; } /* no break after the hyphens of an option */
+[align="right"], .num { text-align: right; }
 :is(td, th) code { overflow-wrap: break-word; } /* a column is as wide as its longest word */
 
-/* A query's answer, under the query. */
-.snippet + .scroll table { width: auto; }
-.snippet + .scroll :is(th, td) { padding-right: 1.5rem; }
+/* A sample: its query, which a reader can change, its answer, and how the last run went. */
+.snippet pre { font-size: 0.8rem; line-height: 1.65; }
+.answer { padding: 0.35rem 1rem; border-top: 1px solid var(--line); background: var(--bg); }
+.answer:empty { display: none; }
+.answer pre { padding: 0.4rem 0; background: none; line-height: 1.5; }
+.answer .scroll { max-height: 24rem; margin: 0; }
+.answer table { width: auto; font-size: 0.85rem; }
+.answer :is(th, td) { max-width: 24rem; padding: 0.35rem 2rem 0.35rem 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.answer th { position: sticky; top: 0; background: var(--bg); }
+.answer :is(th, td):last-child { padding-right: 0; }
+.answer tr:last-child td { border: 0; }
+.note { margin: 0; padding: 0.5rem 1rem; border-top: 1px solid var(--line); color: var(--muted); font: 0.8rem/1.4 var(--sans); }
+.note:empty { padding: 0; border: 0; }
+.note.bad { color: var(--bad); }
+@media (scripting: none) { .note { display: none; } }
+.bar .run { border-color: var(--accent); background: var(--accent); color: var(--surface); font-weight: 600; }
+.bar .run:hover { border-color: var(--ink); color: var(--surface); }
+.bar .run[aria-disabled="true"] { opacity: 0.55; cursor: progress; }
+.sql[contenteditable] { cursor: text; outline: 0; }
+.sql[contenteditable]:hover { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+pre:has(.sql:focus) { box-shadow: inset 0 0 0 2px var(--accent); }
 
-.neighbours { display: flex; flex-wrap: wrap; gap: 0.5rem 2rem; margin-top: 3rem; padding-top: 0.9rem; border-top: 1px solid var(--line); font: 0.95rem/1.4 var(--sans); }
-.neighbours [rel="prev"]::before { content: "← " / ""; }
-.neighbours [rel="next"] { margin-left: auto; }
-.neighbours [rel="next"]::after { content: " →" / ""; }
+.pages { margin: 0 0 1rem; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+.pages li { display: grid; grid-template-columns: minmax(12rem, 1fr) 3fr; gap: 0 1rem; margin: 0; padding: 0.6rem 0; border-bottom: 1px solid var(--line); }
+.pages span { color: var(--muted); }
+@media (max-width: 40rem) { .pages li { grid-template-columns: 1fr; } }
+
+.neighbours { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-top: 4rem; font: 1rem/1.4 var(--sans); }
+.neighbours a { padding: 0.7rem 1rem; border: 1px solid var(--line); border-radius: 8px; text-decoration: none; }
+.neighbours a:hover { border-color: var(--accent); }
+.neighbours a::before { display: block; color: var(--muted); font-size: 0.8rem; }
+.neighbours [rel="prev"]::before { content: "Previous"; }
+.neighbours [rel="next"] { grid-column: 2; text-align: right; }
+.neighbours [rel="next"]::before { content: "Next"; }

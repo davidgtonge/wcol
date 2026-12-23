@@ -65,8 +65,12 @@ export function playground(app: string): string {
     .replace(/<title>.*<\/title>/, "<title>Playground · WCOL</title>");
 }
 
-/** Code with a button to copy it (copy.js). `draw` gives its HTML. */
-export const snippet = (code: string, draw = shellHtml) => `<div class="snippet"><pre><code>${draw(code)}</code></pre></div>`;
+/** Code, as HTML, in a box. A bar over it says what it is or where it runs, and has a button to copy it (copy.js). `under` is what the box holds below. */
+export const codeBox = (label: string, code: string, under = "") =>
+  `<div class="snippet"><div class="bar"><span>${label}</span></div><pre><code>${code}</code></pre>${under}</div>`;
+
+/** Shell commands to copy. */
+export const snippet = (commands: string) => codeBox("Terminal", shellHtml(commands));
 
 /** `diagram` is query.svg, part of the page so that it takes the page's colours. */
 export function howItWorks(diagram: string): string {

@@ -769,15 +769,7 @@ pub(crate) fn node_programs(
                 source: scan.source,
                 groups: scan.groups,
                 // Unsized until `scan_program` decides the scan's output.
-                scan: ScannerSettings {
-                    page_bytes: 0,
-                    dictionary_bytes: 0,
-                    string_bytes: 0,
-                    window: 0,
-                    reads: 0,
-                    read_bytes: 0,
-                    gap_bytes: 0,
-                },
+                scan: ScannerSettings::UNSIZED,
                 claim_units: scan.claim_units,
             };
             let object = usize::from(scan.source);

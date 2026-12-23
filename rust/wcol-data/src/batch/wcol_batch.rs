@@ -435,6 +435,29 @@ impl<'a> WcolColumn<'a> {
         }
     }
 
+    /// Row `row`'s value, a dictionary id's being its entry; `None` when NULL. An error for an
+    /// id past its dictionary's entries. Panics past the last row, as a slice index does.
+    #[inline]
+    pub fn entry(&self, row: usize) -> Result<Option<Entry<'a>>, &'static str> {
+        if self.nulls()[row] == 0 {
+            return Ok(None);
+        }
+        Ok(Some(match *self {
+            Self::I64 { values, .. } => Entry::Int(values.get(row)),
+            Self::F64 { values, .. } => Entry::Float(values.get(row)),
+            Self::DictId {
+                ids, dictionary, ..
+            } => (dictionary.as_entries().get(ids[row] as usize))
+                .ok_or("dictionary id out of range")?,
+            Self::Utf8 {
+                offsets,
+                lengths,
+                bytes,
+                ..
+            } => Entry::Bytes(utf8_span(offsets, lengths, bytes, row)),
+        }))
+    }
+
     /// Row `row`'s text: a string's bytes, or its byte dictionary entry's. Empty for a NULL, a
     /// number, or an id past its dictionary's entries.
     pub fn text(&self, row: usize) -> &'a [u8] {
@@ -474,4 +497,58 @@ pub fn emptied_views<'b>(mut views: Vec<WcolColumn<'_>>) -> Vec<WcolColumn<'b>> 
     // std collects a vector into one of the same layout in place, keeping its allocation
     // (`frames_build_their_column_views_in_one_room` checks it).
     views.into_iter().map(|_| unreachable!()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_entry_is_the_rows_value_whatever_holds_it() {
+        let nulls = &[1, 0][..];
+        let ints = WcolColumn::I64 {
+            column: 0,
+            values: IntValues::I32(&[-7, 9]),
+            nulls,
+        };
+        let floats = WcolColumn::F64 {
+            column: 0,
+            values: FloatValues::F32(&[1.5, 9.0]),
+            nulls,
+        };
+        let text = WcolColumn::Utf8 {
+            column: 0,
+            offsets: &[0, 2, 3],
+            lengths: None,
+            bytes: b"abc",
+            nulls,
+        };
+        for (column, value) in [
+            (ints, Entry::Int(-7)),
+            (floats, Entry::Float(1.5)),
+            (text, Entry::Bytes(b"ab")),
+        ] {
+            assert_eq!(column.entry(0), Ok(Some(value)));
+            assert_eq!(column.entry(1), Ok(None));
+        }
+    }
+
+    #[test]
+    fn a_dictionary_ids_entry_is_checked_unless_its_row_is_null() {
+        let dictionary = DictionaryValues {
+            scope: 0,
+            column: 0,
+            entries: DictEntries::byte_arrays(&["a", "bc"]),
+        };
+        let column = WcolColumn::DictId {
+            column: 0,
+            ids: &[1, 2, 2],
+            nulls: &[1, 1, 0],
+            dictionary: DictRef::Shared(&dictionary),
+        };
+        assert_eq!(column.entry(0), Ok(Some(Entry::Bytes(b"bc"))));
+        assert_eq!(column.entry(1), Err("dictionary id out of range"));
+        // A NULL row's id may be any the scanner left.
+        assert_eq!(column.entry(2), Ok(None));
+    }
 }

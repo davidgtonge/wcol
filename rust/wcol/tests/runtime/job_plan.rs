@@ -691,7 +691,7 @@ fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
     assert_eq!(pool.output_done(0), 1);
     let loaded = pool.resident_response().to_vec();
     let (moments, sample) = wire::decode_kmeans_moments(&loaded, 2).unwrap();
-    let (means, scales) = wire::kmeans_normalization(&moments);
+    let (means, scales) = moments.normalization();
     let kernel = KMeansKernel {
         config: KMeansConfig {
             clusters: 2,

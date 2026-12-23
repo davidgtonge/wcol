@@ -593,15 +593,7 @@ fn producer(
     let source = ScanSource {
         source: 0,
         groups: Vec::new(),
-        scan: ScannerSettings {
-            page_bytes: 0,
-            dictionary_bytes: 0,
-            string_bytes: 0,
-            window: 0,
-            reads: 0,
-            read_bytes: 0,
-            gap_bytes: 0,
-        },
+        scan: ScannerSettings::UNSIZED,
         claim_units: Vec::new(),
     };
     NodeProgram {

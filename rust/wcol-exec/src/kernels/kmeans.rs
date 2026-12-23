@@ -248,41 +248,33 @@ impl FeatureMoments {
         Ok(())
     }
 
+    /// Each column's mean and standard deviation, over its present values. Both are 0 for an
+    /// all-null column, and the deviation is 0 for a constant one.
+    pub fn normalization(&self) -> (Vec<f64>, Vec<f64>) {
+        (self.counts.iter().zip(&self.sums).zip(&self.sum_squares))
+            .map(|((&count, &sum), &sum_squares)| {
+                if count == 0 {
+                    return (0.0, 0.0);
+                }
+                let mean = sum / count as f64;
+                let variance = (sum_squares / count as f64 - mean * mean).max(0.0);
+                let scale = if variance <= f64::EPSILON {
+                    0.0
+                } else {
+                    variance.sqrt()
+                };
+                (mean, scale)
+            })
+            .unzip()
+    }
+
     /// Nulls become zero after centering; constant and all-null columns become zero.
     pub fn standardize(&self, values: &[f64]) -> Result<Vec<f32>, KMeansError> {
         let dimensions = self.counts.len();
         if dimensions == 0 || !values.len().is_multiple_of(dimensions) {
             return Err(KMeansError::InvalidMatrix);
         }
-        let means: Vec<f64> = self
-            .counts
-            .iter()
-            .enumerate()
-            .map(|(column, count)| {
-                if *count == 0 {
-                    0.0
-                } else {
-                    self.sums[column] / *count as f64
-                }
-            })
-            .collect();
-        let scales: Vec<f64> = self
-            .counts
-            .iter()
-            .enumerate()
-            .map(|(column, count)| {
-                if *count == 0 {
-                    return 0.0;
-                }
-                let mean = means[column];
-                let variance = (self.sum_squares[column] / *count as f64 - mean * mean).max(0.0);
-                if variance <= f64::EPSILON {
-                    0.0
-                } else {
-                    variance.sqrt()
-                }
-            })
-            .collect();
+        let (means, scales) = self.normalization();
         let mut output = Vec::with_capacity(values.len());
         for row in values.chunks_exact(dimensions) {
             for (column, value) in row.iter().enumerate() {

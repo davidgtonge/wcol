@@ -30,6 +30,19 @@ pub struct ScannerSettings {
     pub reads: u32,
 }
 
+impl ScannerSettings {
+    /// Of a scan not sized yet, or with no row groups to read.
+    pub const UNSIZED: Self = Self {
+        page_bytes: 0,
+        dictionary_bytes: 0,
+        string_bytes: 0,
+        window: 0,
+        read_bytes: 0,
+        gap_bytes: 0,
+        reads: 0,
+    };
+}
+
 pub fn encode_scanner_settings(settings: &ScannerSettings, out: &mut Vec<u8>) {
     push_var(out, settings.page_bytes);
     push_var(out, settings.dictionary_bytes);

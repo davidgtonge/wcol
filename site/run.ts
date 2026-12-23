@@ -2,7 +2,7 @@
 
 import { bytesText, errorText, msText, tableRows } from "../src/browser/answer.ts";
 import { createWcol, type QueryAnswer, type QueryOptions, type Wcol } from "../src/browser/client.ts";
-import { sqlHtml } from "../src/browser/highlight.ts";
+import { sqlPieces } from "../src/browser/highlight.ts";
 
 const SAMPLE = new URL("playground/data/hits_subset_500k.parquet", import.meta.url).href;
 const ROW_CAP = 200;
@@ -54,6 +54,11 @@ function tableOf(answer: QueryAnswer): HTMLElement {
   return scroll;
 }
 
+/** `sql` in its colours. Built of nodes, so that what a reader types is never read as HTML. */
+function painted(sql: string): (Node | string)[] {
+  return sqlPieces(sql).map(({ text, kind }) => (kind ? Object.assign(document.createElement("span"), { className: `hl-${kind}`, textContent: text }) : text));
+}
+
 function summary({ rows, truncated, stats }: QueryAnswer): string {
   const count = `${truncated ? "The first " : ""}${rows.length} ${rows.length === 1 ? "row" : "rows"}`;
   // The footer is here since the engine loaded.
@@ -67,7 +72,7 @@ function setUp(box: Element): void {
   const answer = part(box, ".answer");
   const note = part(box, ".note");
   const options: QueryOptions = JSON.parse(query.dataset.options ?? "{}");
-  const written = query.innerHTML;
+  const written = query.innerText;
   const printed = [...answer.childNodes];
   /** The query whose large download the reader was told of last. Who presses Run again for it means it. */
   let announced: string | undefined;
@@ -106,7 +111,7 @@ function setUp(box: Element): void {
   }
 
   function reset(): void {
-    query.innerHTML = written;
+    query.replaceChildren(...painted(written));
     answer.replaceChildren(...printed);
     say("");
     resets.hidden = true;
@@ -126,7 +131,7 @@ function setUp(box: Element): void {
   const editable = { contenteditable: "plaintext-only", role: "textbox", "aria-multiline": "true", "aria-label": "Query", spellcheck: "false", autocapitalize: "off" };
   for (const [name, value] of Object.entries(editable)) query.setAttribute(name, value);
   query.addEventListener("input", () => (resets.hidden = runs.ariaDisabled === "true"));
-  query.addEventListener("blur", () => (query.innerHTML = sqlHtml(query.innerText)));
+  query.addEventListener("blur", () => query.replaceChildren(...painted(query.innerText)));
   query.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
     event.preventDefault();

@@ -53,7 +53,7 @@ jobs:
       # concurrent test is skipped too, to keep the run short.
       BENCH_CONCURRENT_DURATION: "0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Machine
         run: |
           mkdir -p out
@@ -83,7 +83,7 @@ jobs:
         run: |
           ln -f "$CB/wcol/hits.parquet" "$CB/clickhouse-parquet/hits.parquet"
           scripts/clickbench-entry/run.sh "$CB" clickhouse-parquet "$MACHINE"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         if: ${{ !cancelled() }}
         with:
           node-version: 22
@@ -121,7 +121,7 @@ jobs:
             done < queries.sql
             echo "$((n - failed)) of $n answered"
             [ "$n" -eq 43 ] && [ "$failed" -eq 0 ]' | tee out/small.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() }}
         with:
           name: clickbench-entry-${{ matrix.arch }}
@@ -145,7 +145,7 @@ jobs:
     env:
       WCOL_VERSION: ${{ inputs.release }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: |
           cp data/hits_subset_500k.parquet clickbench/wcol/hits.parquet
           docker run --rm --memory 2g --memory-swap 2g -e WCOL_VERSION -e HOME=/root \

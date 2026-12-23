@@ -51,7 +51,7 @@ jobs:
       DUCKDB_VERSION: v2.0.1
       HITS_URL: https://datasets.clickhouse.com/hits_compatible/hits.parquet
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # Both runners have one 145 GB disk, 85 GB or more of it free, and no /mnt: room under
       # RUNNER_TEMP for the 15 GB file and both engines' spill.
       - name: Machine
@@ -63,11 +63,11 @@ jobs:
         working-directory: rust
         run: rustup show active-toolchain
       # The answers job in ci.yml builds the same native_bench; native-vs-duckdb.ts builds it.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
           shared-key: native-bench-${{ matrix.arch }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -107,7 +107,7 @@ jobs:
           KILL_GIB: 13
           MIN_FREE_GIB: 5
         run: SPILL_ROOT="$RUNNER_TEMP/spill" npx tsx scripts/native-vs-duckdb.ts "$RUNNER_TEMP/hits.parquet"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() }}
         with:
           name: bench-${{ matrix.arch }}

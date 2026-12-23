@@ -1,17 +1,25 @@
 //! The query finaliser's Parquet concat: one opcode-11 program that copies every shard's
 //! row groups, in shard order, into one file without decoding a page.
 
+use compact_parquet_thrift::encode::{ChunkStats, ValueRange};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::catalog::{ColumnKind, Logical};
 use wcol_exec::tasks::page_copy::program::{
     encode_page_copy, CopiedChunk, CopiedRowGroup, PageCopyProgram,
 };
+use wcol_parquet::codec::Codec;
 use wcol_parquet::footer_plan::{Leaf, Plan};
+use wcol_parquet::physical_type::{INT32, INT64};
+
+/// [`concat_program`], encoded.
+pub fn concat_program_from_footers(footers: &[Plan]) -> Result<Vec<u8>, String> {
+    encode_page_copy(&concat_program(footers)?).map_err(|err| err.to_string())
+}
 
 /// The program for the shards whose footers are `footers`; input `i` of the program is
 /// `footers[i]`, and each source row group becomes one output row group.
-pub fn concat_program_from_footers(footers: &[Plan]) -> Result<Vec<u8>, String> {
-    validate(footers)?;
+pub fn concat_program(footers: &[Plan]) -> Result<PageCopyProgram, String> {
+    let codec = validate(footers)?;
     let mut row_groups = Vec::new();
     for (input, plan) in footers.iter().enumerate() {
         let input = u16::try_from(input).map_err(|_| "too many concat inputs".to_string())?;
@@ -19,17 +27,46 @@ pub fn concat_program_from_footers(footers: &[Plan]) -> Result<Vec<u8>, String> 
             row_groups.push(copy_row_group(plan, input, row_group)?);
         }
     }
-    let program = PageCopyProgram {
+    Ok(PageCopyProgram {
         inputs: footers.len(),
         columns: catalog(&footers[0].leaves),
+        codec,
         row_groups,
-    };
-    encode_page_copy(&program).map_err(|err| err.to_string())
+    })
 }
 
-/// Page copy takes only what the shard writer produces: one schema, uncompressed pages, no page
-/// indexes.
-fn validate(footers: &[Plan]) -> Result<(), String> {
+/// What the footers of the shards of a [`concat_program`] say of each chunk's values, in the
+/// program's order.
+pub fn chunk_stats(footers: &[Plan]) -> impl Iterator<Item = ChunkStats> + '_ {
+    footers.iter().flat_map(|plan| {
+        plan.chunks.iter().map(|chunk| ChunkStats {
+            null_count: chunk.null_count.and_then(|nulls| i64::try_from(nulls).ok()),
+            range: (chunk.min_i64.zip(chunk.max_i64)).and_then(|(min, max)| {
+                value_range(plan.leaves[chunk.leaf as usize].physical, min, max)
+            }),
+        })
+    })
+}
+
+/// The range of a column of integers, or of booleans (0), stored as `physical`.
+fn value_range(physical: i32, min: i64, max: i64) -> Option<ValueRange> {
+    Some(match physical {
+        0 => ValueRange::Bool {
+            min: min != 0,
+            max: max != 0,
+        },
+        INT32 => ValueRange::I32 {
+            min: min.try_into().ok()?,
+            max: max.try_into().ok()?,
+        },
+        INT64 => ValueRange::I64 { min, max },
+        _ => return None,
+    })
+}
+
+/// Page copy takes only what the shard writer produces: one schema, one codec, which it returns,
+/// and no page indexes.
+fn validate(footers: &[Plan]) -> Result<Codec, String> {
     let Some(first) = footers.first() else {
         return Err("concat requires at least one footer".to_string());
     };
@@ -46,6 +83,11 @@ fn validate(footers: &[Plan]) -> Result<(), String> {
             leaf.name, leaf.logical
         ));
     }
+    let codec = footers.iter().flat_map(|plan| &plan.chunks).next();
+    let codec = codec.map_or(Codec::Uncompressed.code(), |chunk| chunk.pages.codec);
+    let written = Codec::from_code(codec)
+        .filter(|codec| matches!(codec, Codec::Uncompressed | Codec::Snappy))
+        .ok_or_else(|| format!("concat of files in codec {codec}"))?;
     for (index, plan) in footers.iter().enumerate() {
         if plan.leaves != first.leaves {
             return Err(format!("input {index} schema differs from input 0"));
@@ -57,15 +99,15 @@ fn validate(footers: &[Plan]) -> Result<(), String> {
                     chunk.row_group
                 ));
             }
-            if chunk.pages.codec != 0 {
+            if chunk.pages.codec != codec {
                 return Err(format!(
-                    "input {index} row group {} uses unsupported codec {}",
+                    "input {index} row group {} is in codec {}, input 0 in {codec}",
                     chunk.row_group, chunk.pages.codec
                 ));
             }
         }
     }
-    Ok(())
+    Ok(written)
 }
 
 fn row_group_count(plan: &Plan) -> u32 {
@@ -138,6 +180,24 @@ mod tests {
             chunk.has_page_index = false;
         }
         plan
+    }
+
+    /// A chunk's footer names one codec for all its pages, so a file joins only files of one, and
+    /// of those the shard writer has.
+    #[test]
+    fn shards_are_all_in_one_codec_the_writer_has() {
+        let in_codec = |codec: Codec| {
+            let mut plan = shard_plan();
+            for chunk in &mut plan.chunks {
+                chunk.pages.codec = codec.code();
+            }
+            plan
+        };
+        let [plain, snappy, gzip] = [Codec::Uncompressed, Codec::Snappy, Codec::Gzip].map(in_codec);
+        assert!(concat_program_from_footers(&[snappy.clone(), snappy.clone()]).is_ok());
+        let mixed = concat_program_from_footers(&[plain, snappy]).unwrap_err();
+        assert_eq!(mixed, "input 1 row group 0 is in codec 1, input 0 in 0");
+        assert!(concat_program_from_footers(&[gzip]).is_err());
     }
 
     #[test]

@@ -3,10 +3,11 @@ name: Pages
 # The project's site (site/) on GitHub Pages, https://wcol.dev/. Published by
 # hand only, from main, so that merging never publishes. A pull request that changes the site
 # builds it the same way and keeps the result as the `github-pages` artifact, to look at first.
+# ci.yml leaves a change to the docs or the site alone to this workflow, which runs their tests.
 on:
   workflow_dispatch:
   pull_request:
-    paths: [site/**, docs/*.md, docs/results/**, src/browser/**, rust/Cargo.lock, .github/workflows/pages.yml]
+    paths: ["*.md", docs/**, site/**, src/browser/**, rust/Cargo.lock, .github/workflows/pages.yml]
 
 permissions:
   contents: read
@@ -16,7 +17,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Rust toolchain
         working-directory: rust
         run: |
@@ -26,19 +27,26 @@ jobs:
       # clang and llvm-ar compile libzstd's C, for ZSTD pages, to Wasm.
       - name: Binaryen (wasm-opt), clang and LLVM
         run: sudo apt-get update && sudo apt-get install -y binaryen clang llvm
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
       - run: npm ci
-      - name: Wasm and the browser app
-        run: npm run build:wasm && npm run build:browser
+      - name: Wasm, the Workers and the browser app
+        run: npm run build && npm run build:browser
       # `base_path` is /wcol, or empty once the site has a domain of its own.
       - id: pages
-        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - name: Site
         run: npm run build:site -- --base=${{ steps.pages.outputs.base_path }}/
-      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+      # The docs' examples run on the command and on both Workers.
+      - name: Command
+        run: cd rust && cargo build -p wcol --bin wcol
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Tests of the docs and the site
+        run: npx tsx --test tests/docs-examples.test.ts tests/highlight.test.ts tests/site*.test.ts
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: site/dist
 
@@ -57,4 +65,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

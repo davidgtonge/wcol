@@ -154,8 +154,8 @@ if (which === "node") {
   // The default's gzip ceiling was raised to 655,000 with the user's approval on 2026-12-23, for
   // scans that stop at a LIMIT and grow their page room: main measured 646,400 on CI before.
   //
-  // Every node build has ZSTD since 2026-12-23, so the default and gzip builds took the ceilings
-  // that ZSTD's builds had: 1,912,000 / 690,000 and 1,958,000 / 719,000.
+  // Every node build has ZSTD since 2026-12-23, so with the user's approval the default and gzip
+  // builds took the ceilings that ZSTD's builds had: 1,912,000 / 690,000 and 1,958,000 / 719,000.
   const [budget, gzipBudget] = codec === "gzip" ? [1_958_000, 719_000] : [1_912_000, 690_000];
   const banned = exports.filter((name) => PLANNER_EXPORTS.includes(name));
   if (banned.length) {

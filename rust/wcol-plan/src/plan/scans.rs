@@ -217,7 +217,12 @@ pub fn top_k_ranges(program: &mut ScanProgram, chunks: &[ChunkMeta]) {
         .filter(|chunk| chunk.column == column)
         .filter_map(|chunk| Some((chunk.row_group, chunk.int_range?)))
         .collect();
-    for group in &mut program.source.groups {
+    let groups = program
+        .source
+        .input
+        .parquet_mut()
+        .map(|parquet| &mut parquet.groups);
+    for group in groups.into_iter().flatten() {
         let range = ranges.get(&group.row_group).copied();
         for chunk in group
             .chunks
@@ -240,7 +245,8 @@ pub fn best_units_first(units: &mut [u32], program: &ScanProgram) {
     };
     let ranges: BTreeMap<u32, Option<(i64, i64)>> = program
         .source
-        .groups
+        .input
+        .row_groups()
         .iter()
         .map(|group| {
             let chunk = group.chunks.iter().find(|chunk| chunk.column == column);
@@ -350,12 +356,12 @@ pub fn scan_output(
     Ok(match shape {
         Shape::Parts {
             project,
-            row_group_rows,
+            format,
             partition_columns,
         } => {
             let ids = project.clone().unwrap_or_else(|| lent.to_vec());
             let send = RowSend::Parquet {
-                row_group_rows: *row_group_rows,
+                format: *format,
                 columns: export_columns_of(&ids, catalog)?,
                 partition_columns: partition_columns.clone(),
             };

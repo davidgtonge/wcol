@@ -1,0 +1,129 @@
+//! The memory this process may use, from which its host sets a query's budget.
+
+use std::path::Path;
+
+/// The machine's physical memory in bytes, or the least its cgroups hold it to where that is
+/// less. `None` where the system does not say.
+pub fn usable_memory() -> Option<u64> {
+    let physical = physical_memory()?;
+    Some(cgroup_limit().map_or(physical, |limit| limit.min(physical)))
+}
+
+/// The budget of each of `share` processes that run at once within `limit`: for one alone,
+/// three quarters of `limit`, or all but 1 GiB of it where that is more (past 4 GiB). The rest is
+/// for what the budget does not count (stacks, the allocator's free pages and huge pages, the
+/// footer), the page cache that holds the file, and the OS: under cgroup limits that came to at
+/// most about 125 MiB up to 4 GiB, and huge pages added 100–200 MiB past it, so a fixed 1 GiB
+/// covers a large machine without leaving a quarter of it idle. Each process past the first adds
+/// what its own budget does not count, 128 MiB.
+pub fn budget_of(limit: u64, share: u64) -> u64 {
+    let limit = limit.saturating_sub((share - 1) * (128 << 20));
+    (limit / 4 * 3).max(limit.saturating_sub(1 << 30)) / share
+}
+
+/// The machine's physical memory in bytes, or `None` where the system does not say.
+#[cfg(unix)]
+fn physical_memory() -> Option<u64> {
+    // SAFETY: `sysconf` only reads the system's configuration.
+    let (pages, page) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
+    let bytes = u64::try_from(pages)
+        .ok()?
+        .checked_mul(u64::try_from(page).ok()?)?;
+    (bytes > 0).then_some(bytes)
+}
+
+#[cfg(windows)]
+fn physical_memory() -> Option<u64> {
+    /// `MEMORYSTATUSEX`: its size, the percentage in use, then seven sizes in bytes, physical
+    /// memory's first.
+    #[repr(C)]
+    struct MemoryStatus {
+        size: u32,
+        load: u32,
+        bytes: [u64; 7],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    }
+    let mut status = MemoryStatus {
+        size: std::mem::size_of::<MemoryStatus>() as u32,
+        load: 0,
+        bytes: [0; 7],
+    };
+    // SAFETY: the call only fills the struct, whose layout and size are what it expects.
+    let filled = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    filled.then_some(status.bytes[0])
+}
+
+/// The least cgroup v2 `memory.max` this process is held to: `None` on cgroup v1, outside Linux,
+/// or where every one it can see is `max`. A container may see no cgroup above its own.
+fn cgroup_limit() -> Option<u64> {
+    let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = cgroups.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    least_limit(Path::new(path), |cgroup| {
+        let max = Path::new("/sys/fs/cgroup").join(cgroup).join("memory.max");
+        std::fs::read_to_string(max).ok()
+    })
+}
+
+/// The least limit of the cgroup at `path` and of those it lies in, which hold it too, as
+/// `max_of` reads each one's `memory.max`. One that reads `max`, or has none, sets no limit.
+fn least_limit(path: &Path, max_of: impl Fn(&Path) -> Option<String>) -> Option<u64> {
+    path.ancestors()
+        .filter_map(|cgroup| max_of(cgroup)?.trim().parse().ok())
+        .min()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{budget_of, least_limit};
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn budget_is_three_quarters_up_to_4_gib_then_all_but_1_gib() {
+        assert_eq!(budget_of(GIB, 1), 3 * GIB / 4);
+        assert_eq!(budget_of(2 * GIB, 1), 3 * GIB / 2);
+        assert_eq!(budget_of(4 * GIB, 1), 3 * GIB);
+        assert_eq!(budget_of(8 * GIB, 1), 7 * GIB);
+        assert_eq!(budget_of(32 * GIB, 1), 31 * GIB);
+        assert_eq!(budget_of(0, 1), 0);
+    }
+
+    #[test]
+    fn processes_that_run_at_once_split_what_128_mib_for_each_past_the_first_leaves() {
+        assert_eq!(budget_of(32 * GIB, 4), (31 * GIB - 3 * GIB / 8) / 4);
+        assert_eq!(budget_of(2 * GIB, 4), (2 * GIB - 3 * GIB / 8) / 4 * 3 / 4);
+        assert_eq!(budget_of(GIB / 4, 4), 0);
+    }
+
+    /// A cgroup without a limit is held to those above it, and one with its own to the least.
+    #[test]
+    fn a_cgroup_is_held_to_every_limit_above_it() {
+        let max_of = |cgroup: &Path| {
+            let max = match cgroup.to_str()? {
+                "job" => "1000\n",
+                "job/wide" => "2000\n",
+                "job/narrow" => "500\n",
+                "job/open" => "max\n",
+                _ => return None,
+            };
+            Some(max.to_string())
+        };
+        let limit = |path| least_limit(Path::new(path), max_of);
+        assert_eq!(limit("job/open"), Some(1000));
+        assert_eq!(limit("job/open/no-controller"), Some(1000));
+        assert_eq!(limit("job/wide"), Some(1000));
+        assert_eq!(limit("job/narrow"), Some(500));
+        assert_eq!(limit("other"), None);
+        assert_eq!(limit(""), None);
+    }
+}

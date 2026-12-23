@@ -5,17 +5,29 @@ on one of them: 4 vCPUs and 16 GB, on x86-64 (`ubuntu-24.04`) or arm64 (`ubuntu-
 
 | Job | Workflow | When | Runners | Fails on |
 | --- | --- | --- | --- | --- |
-| `check` | `ci.yml` | every PR and push to main | x86-64 | lint, a test, a Miniflare answer |
+| `rust` | `ci.yml` | every PR and push to main | x86-64 | lint, a Rust test |
+| `check` | `ci.yml` | every PR and push to main | x86-64 | a type error, a test, a Miniflare answer |
 | `speed-gate` | `ci.yml` | every PR and push to main | x86-64 | a counter or instruction count past its slack |
 | `answers` | `ci.yml` | every PR and push to main | x86-64, arm64 | a wrong answer, a refusal, a crash |
+| `add-on`, `install` | `npm.yml` | PRs that change the npm package, a release's tag | x86-64, arm64, Windows; macOS for a tag | a value unlike the JSON's, a leak, an older CPU or C library |
 | `full hits` | `bench.yml` | push to main, by hand (at any budget), PRs labelled `bench` | x86-64, arm64 | a wrong answer, a refusal, a crash; never speed |
+| `build` | `pages.yml` | PRs that change the docs or the site, by hand | x86-64 | a docs example that prints something else, a broken link, a type error |
+
+A change to `*.md`, `docs/` and `site/` alone starts only the last: nothing in `ci.yml` reads them
+but the tests of the docs and the site, which `pages.yml` runs too. Merged to main,
+it starts neither `ci.yml` nor `bench.yml`.
+
+## `rust`
+
+Lint and the Rust tests, with the optional `kmeans` feature on as the Wasm builds have it, and
+with `arrow` ([arrow.md](arrow.md)) for lint and for the tests of memory and of record batches.
+Then the native default without either (`npm run test:rust:no-kmeans`: clippy over `wcol-exec`,
+`wcol-plan` and `wcol`, and `wcol-plan`'s unit tests, one of which checks `CREATE MODEL` is
+refused).
 
 ## `check`
 
-Lint and the Rust tests, with the optional `kmeans` feature on as the Wasm builds have it,
-then the native default without it (`npm run test:rust:no-kmeans`: clippy over `wcol-exec`,
-`wcol-plan` and `wcol`, and `wcol-plan`'s unit tests, one of which checks `CREATE MODEL` is
-refused). Then the native reducer server, the Wasm and Workers build, the typecheck and
+The native reducer server and command, the Wasm and Workers build, the typecheck and
 `npm test`. Then `npm run clickbench:local`: the real coordinator and node Workers on
 Miniflare, as Wasm, against the committed 500k sample, checked against live DuckDB under
 `scripts/clickbench-oracle.ts`'s rules.
@@ -60,6 +72,27 @@ THREADS=4 NODES=4 BUDGET_MIB=384 HINTS='{"hashReducers":4,"targetGroupBytes":655
 - **What fails.** Any answer that differs, any refusal (every ClickBench query is supported), a
   failed run or a crash. The three configurations run as separate steps, each after the last
   even when it fails, so one run shows all three.
+
+## `add-on` and `install`
+
+The `wcol` npm package (`nodejs/`) and its add-on for each platform. `add-on` builds them, on
+Linux against glibc 2.28, the oldest that Node.js 22 runs on, and keeps them as artifacts. Then
+its tests run (`npm run test:nodejs` on your machine):
+
+- every query of the feature matrix, the randomized ClickBench list and ClickBench, in rows and in
+  typed arrays, each value against the `wcol` command's JSON;
+- what a query holds: its threads, files and memory when it is unread, read slowly, left early,
+  aborted, or forgotten;
+- a connection's queue, and files that change under it. The example server gets ClickBench's 43
+  queries at once, and no two may run at the same time.
+
+On x86-64 Linux the package also runs under an emulated Nehalem, which has no AVX2: any AVX2
+instruction before the add-on has looked at the CPU would end the process, and the test expects the
+message instead. On a PR, `nodejs/test/cost.js` measures what an answer of a million rows costs in
+JavaScript each way, and `nodejs/test/connection-cost.js` what a connection saves a query. `install` runs the packages alone on clean images: Node.js 22, 24 and 26, glibc
+2.28, and Alpine, where it expects the message that WCOL needs glibc.
+
+Publishing to npm is in the workflow and off, until the repository variable `NPM_PUBLISH` is `on`.
 
 ## `full hits`
 

@@ -134,7 +134,12 @@ fn node_scan(scan: &ScanProgram, reads: Reads) -> Result<NodeScan, String> {
         columns: footer.columns.iter().map(name).collect(),
         fixed,
         bounds,
-        sized: scan.source.scan,
+        sized: scan
+            .source
+            .input
+            .parquet()
+            .ok_or("a scan of no Parquet")?
+            .scan,
     })
 }
 

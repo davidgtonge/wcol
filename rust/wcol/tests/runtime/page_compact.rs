@@ -7,7 +7,7 @@ use std::path::Path;
 
 use compact_parquet_thrift::encode::{
     write_footer, write_magic, write_row_group, ChunkPlace, Column, ColumnValues, RowGroupFooter,
-    UNCOMPRESSED,
+    SNAPPY, UNCOMPRESSED,
 };
 use compact_parquet_thrift::parquet::footer_range;
 use temp::TempPath;
@@ -18,20 +18,20 @@ use wcol_exec::transport::stream_pool::{
 use wcol_parquet::open_plan;
 use wcol_plan::plan::concat_program_from_footers;
 
-fn write_three_row_group_fixture(path: &Path) {
+fn write_three_row_group_fixture(path: &Path, codec: i32) {
     write_fixture(
         path,
         &[Column {
             name: "v",
             rows: 4,
-            codec: UNCOMPRESSED,
+            codec,
             present: None,
             values: ColumnValues::I64(&[1, 2, 3, 4]),
         }],
     );
 }
 
-/// Three identical row groups of `columns`, uncompressed and without dictionaries.
+/// Three identical row groups of `columns`, without dictionaries.
 fn write_fixture(path: &Path, columns: &[Column<'_>]) {
     let mut scratch = vec![0u8; 4096];
     let mut snappy = [0u32; 4096];
@@ -118,12 +118,19 @@ fn footer_plan(output: &[u8]) -> wcol_parquet::Plan {
 
 #[test]
 fn page_compact_copies_each_row_group() {
+    for codec in [UNCOMPRESSED, SNAPPY] {
+        copies_each_row_group(codec);
+    }
+}
+
+fn copies_each_row_group(codec: i32) {
     let path = TempPath::new("page-compact-src.parquet");
-    write_three_row_group_fixture(&path);
+    write_three_row_group_fixture(&path, codec);
     let (output, reads) = compact_file(&path);
     let out_plan = footer_plan(&output);
     assert_eq!(out_plan.rows, 12);
     assert_eq!(out_plan.chunks.len(), 3);
+    assert!((out_plan.chunks.iter()).all(|chunk| chunk.pages.codec == codec));
     assert_eq!(reads, 3);
     // The pages are the source's, byte for byte, in row-group order after the magic.
     let source = std::fs::read(&path).unwrap();

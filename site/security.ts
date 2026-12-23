@@ -9,23 +9,27 @@ const RUST = path.join(import.meta.dirname, "../rust");
 
 /** What each crate does here. A crate with no entry stops the build, so none is added unseen. */
 const USES: Readonly<Record<string, string>> = {
-  "cfg-if": "Picks code for each platform, for dlmalloc",
+  "cfg-if": "Picks code for each platform, for dlmalloc and libloading",
   "compact-parquet-thrift": "Reads Parquet's metadata. Written by WCOL's author",
   cty: "C's types, for mimalloc",
   dlmalloc: "Allocates memory in WebAssembly and in the container",
   httparse: "Reads HTTP requests in the container",
   itoa: "Writes integers as text, for serde_json",
   libc: "Asks the system about memory and CPU time",
+  libloading: "Finds Node.js's functions, in the Node.js package",
   "libmimalloc-sys": "mimalloc itself, which is C",
   lz4_flex: "Compresses groups that spill",
   memchr: "Searches text",
   mimalloc: "Allocates memory",
+  "napi-sys": "Calls Node.js, in the Node.js package",
   "regex-automata": "Runs regular expressions",
   "regex-syntax": "Parses regular expressions",
   "rustc-hash": "Hashes the values in a filter's list",
+  serde: "Reads what the Node.js package is asked",
   serde_core: "What serde_json is built on",
   serde_json: "Reads and writes JSON",
   thiserror: "Defines error messages",
+  "windows-link": "Finds Windows' functions, for libloading",
   "xxhash-rust": "Hashes group keys and distinct values",
   zmij: "Writes decimals as text, for serde_json",
   "zstd-sys": "Reads ZSTD pages with Facebook's zstd, which is C",
@@ -48,7 +52,7 @@ function crates(...build: readonly string[]): readonly Crate[] {
 const RELEASED = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"];
 
 function dependencyTable(): string {
-  const machine = crates("--package=wcol", ...RELEASED.map((target) => `--target=${target}`));
+  const machine = crates("--package=wcol", "--package=wcol-nodejs", ...RELEASED.map((target) => `--target=${target}`));
   const browser = crates("--package=wcol-node-wasm", "--package=wcol-coordinator-wasm", "--target=wasm32-unknown-unknown");
   const container = crates("--package=wcol-reducer-server", "--target=x86_64-unknown-linux-musl");
   const hosts = [machine, browser, [...browser, ...container]].map((host) => new Set(host.map(({ name }) => name)));

@@ -1,4 +1,5 @@
 use super::*;
+use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 
 #[test]
 fn aggregate_parquet_sink_follows_final_reduction() {
@@ -14,12 +15,7 @@ fn aggregate_parquet_sink_follows_final_reduction() {
     let (Shape::Gather(merge) | Shape::Hash { merge, .. }) = &plan.shape else {
         panic!("{plan:?}");
     };
-    assert_eq!(
-        merge.sink,
-        Sink::Parquet {
-            row_group_rows: 1024
-        }
-    );
+    assert_eq!(merge.sink, Sink::Parquet(ExportFormat::plain(1024)));
 }
 
 #[test]
@@ -53,7 +49,7 @@ fn partition_by_sinks_on_each_scan_node() {
         plan.shape,
         Shape::Parts {
             project: None,
-            row_group_rows: 1024,
+            format: ExportFormat::plain(1024),
             partition_columns: vec![0],
         }
     );

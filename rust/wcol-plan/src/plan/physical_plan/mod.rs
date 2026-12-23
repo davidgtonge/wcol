@@ -157,13 +157,7 @@ pub fn lower_to_physical(
     nodes: &[NodeId],
     config: &PhysicalPlannerConfig,
 ) -> Result<WcolPhysicalPlan, PlanError> {
-    if nodes.is_empty() {
-        return Err(PlanError::EmptyNodes);
-    }
-    if config.max_request_bytes == 0 {
-        return Err(PlanError::BadConfig);
-    }
-    config.validate()?;
+    check_placed(logical, nodes, config)?;
     // A computed column is sized from its inputs' statistics, as its expression maps them.
     let with_computed;
     let metadata = if logical.computed.is_empty() {
@@ -172,15 +166,8 @@ pub fn lower_to_physical(
         with_computed = metadata.with_computed(&logical.computed);
         &with_computed
     };
-    let mut seen = nodes.to_vec();
-    seen.sort();
-    if seen.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(PlanError::DuplicateNode);
-    }
-
-    check(logical)?;
     // An export writes files, which only tasks do.
-    let answer = match config.parquet_row_group_rows {
+    let answer = match config.parquet {
         None => metadata_answer(logical, metadata)?,
         Some(_) => None,
     };
@@ -198,6 +185,83 @@ pub fn lower_to_physical(
     for unit in units.iter_mut() {
         unit.weight = unit_cost(&unit.chunks, config);
     }
+    let plan = place_units(logical, units, metadata, nodes, config)?;
+    Ok(WcolPhysicalPlan::Scans(plan))
+}
+
+/// `logical` over the CSV file `object_id`, of `splits`, each one's bytes and about its rows: a
+/// split is placed as a row group is, and none is left out, as nothing says what it holds.
+#[cfg(feature = "csv")]
+pub fn lower_splits(
+    logical: &WcolLogicalPlan,
+    object_id: &str,
+    splits: impl Iterator<Item = (u64, u64)>,
+    metadata: &ParquetMetadataCatalog,
+    nodes: &[NodeId],
+    config: &PhysicalPlannerConfig,
+) -> Result<ScanPlan, PlanError> {
+    check_placed(logical, nodes, config)?;
+    let unit = |(split, (bytes, rows))| Unit {
+        node: NodeId(0),
+        object_id: object_id.to_string(),
+        row_group: split,
+        rows,
+        chunks: Vec::new(),
+        origin: u64::from(split),
+        weight: bytes,
+    };
+    let units = (0..).zip(splits).map(unit).collect();
+    let nodes = match ends_early(logical) {
+        true => &nodes[..1],
+        false => nodes,
+    };
+    let metadata = metadata.with_computed(&logical.computed);
+    place_units(logical, units, &metadata, nodes, config)
+}
+
+/// Whether a scan of `logical` ends once it has the rows of a LIMIT, whatever it has not read.
+/// Of a CSV file it must be the only one, which reads the splits in order: a split is only known
+/// to start at a row, and not inside a quoted field, once the one before it has ended at one. A
+/// join reads both its sides to the end, whatever its LIMIT, so their scans need no such rule.
+#[cfg(feature = "csv")]
+fn ends_early(logical: &WcolLogicalPlan) -> bool {
+    let Body::Rows { windows, .. } = &logical.body else {
+        return false;
+    };
+    let kept = rows_kept(windows, &logical.sort, logical.limit);
+    matches!(kept, wcol_exec::tasks::scan::program::Keep::Any(_))
+}
+
+/// Whether `logical` can be placed on `nodes` at all.
+fn check_placed(
+    logical: &WcolLogicalPlan,
+    nodes: &[NodeId],
+    config: &PhysicalPlannerConfig,
+) -> Result<(), PlanError> {
+    if nodes.is_empty() {
+        return Err(PlanError::EmptyNodes);
+    }
+    if config.max_request_bytes == 0 {
+        return Err(PlanError::BadConfig);
+    }
+    config.validate()?;
+    let mut seen = nodes.to_vec();
+    seen.sort();
+    if seen.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(PlanError::DuplicateNode);
+    }
+    check(logical)
+}
+
+/// `units` placed on as many of `nodes` as their weight asks for, and what runs after their
+/// scans.
+fn place_units(
+    logical: &WcolLogicalPlan,
+    mut units: Vec<Unit>,
+    metadata: &ParquetMetadataCatalog,
+    nodes: &[NodeId],
+    config: &PhysicalPlannerConfig,
+) -> Result<ScanPlan, PlanError> {
     let planned_bytes = units
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.weight));
@@ -223,14 +287,14 @@ pub fn lower_to_physical(
         .fold(0u64, |sum, unit| sum.saturating_add(unit.rows));
     let (shape, estimated_group_bytes) =
         shape_after(logical, nodes.len(), source_rows, config, metadata)?;
-    Ok(WcolPhysicalPlan::Scans(ScanPlan {
+    Ok(ScanPlan {
         shape,
         scans: scans_by_node(units, config)?,
         columns: logical.columns.clone(),
         filter: logical.filter.clone(),
         computed: logical.computed.clone(),
         estimated_group_bytes,
-    }))
+    })
 }
 
 /// What runs after a join's `tasks`, which join `source_rows` rows or so into `logical`'s,

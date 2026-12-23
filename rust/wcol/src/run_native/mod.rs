@@ -44,6 +44,7 @@ mod wiring;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crate::alloc_track;
@@ -180,6 +181,8 @@ pub enum NativeError {
         floors: u64,
         budget: u64,
     },
+    /// The caller stopped the run ([`run_until_stopped`]).
+    Cancelled,
     /// An edge from another process closed before it ended, or its connection failed: what that
     /// process's end, whatever ended it, looks like from here.
     Closed(String),
@@ -221,6 +224,7 @@ impl core::fmt::Display for NativeError {
                 f,
                 "task {task}'s heap reached {heap} bytes, past the {held} its floor and grants hold"
             ),
+            Self::Cancelled => f.write_str("cancelled"),
             Self::Closed(why) => f.write_str(why),
         }
     }
@@ -233,7 +237,7 @@ impl NativeError {
             Self::Open { error, .. } | Self::Task { error, .. } => error.class(),
             // The same graph's floors exceed the same budget again.
             Self::OverBudget { .. } => ErrorClass::Refused,
-            Self::Host(_) | Self::Closed(_) => ErrorClass::Retryable,
+            Self::Host(_) | Self::Closed(_) | Self::Cancelled => ErrorClass::Retryable,
             Self::Graph(_) | Self::Stalled { .. } | Self::Scheduler(_) | Self::OverHeld { .. } => {
                 ErrorClass::Bug
             }
@@ -338,6 +342,20 @@ pub fn run_native<W: Write + Send>(
     }
 }
 
+/// [`run_native`] on `threads`, until `stop` is set: the run then fails with
+/// [`NativeError::Cancelled`] as soon as a running task ends its pass.
+pub fn run_until_stopped<W: Write + Send>(
+    exec: &ExecutionPlan,
+    sources: &[Source<'_>],
+    threads: Threads,
+    budget: u64,
+    stop: &AtomicBool,
+    sink: impl FnMut(u32) -> W,
+) -> Result<NativeRun<W>, NativeError> {
+    let prepared = prepare(exec, budget, Executor::Threads(threads), sink)?;
+    run_prepared(prepared, sources, threads, None, stop)
+}
+
 /// Run `prepared` on the threaded executor, its crossing edges' events coming from `outside`:
 /// what it measured, once every task has ended.
 pub fn run_threads<W: Write + Send>(
@@ -346,12 +364,23 @@ pub fn run_threads<W: Write + Send>(
     threads: Threads,
     outside: Option<Outside>,
 ) -> Result<NativeRun<W>, NativeError> {
+    run_prepared(prepared, sources, threads, outside, &AtomicBool::new(false))
+}
+
+fn run_prepared<W: Write + Send>(
+    prepared: Prepared<W>,
+    sources: &[Source<'_>],
+    threads: Threads,
+    outside: Option<Outside>,
+    stop: &AtomicBool,
+) -> Result<NativeRun<W>, NativeError> {
     let Prepared {
         tasks,
         claims,
         pool,
     } = prepared;
-    let (tasks, waited, memory) = threads::run(tasks, claims, pool, sources, threads, outside)?;
+    let (tasks, waited, memory) =
+        threads::run(tasks, claims, pool, sources, threads, outside, stop)?;
     finish_run(tasks, waited, memory)
 }
 
@@ -931,8 +960,8 @@ trait Host {
     /// Task `at`'s spill op needs no I/O: complete it.
     fn spilled(&mut self, at: usize);
     /// Grant task `at` its growth from the pool, or refuse it, and complete the op with the
-    /// answer: whether it was granted.
-    fn grow(&mut self, at: usize, plan: GrowPlan) -> bool;
+    /// answer: now, or once memory comes back.
+    fn grow(&mut self, at: usize, plan: GrowPlan);
     /// Task `at` has grown: its growth's temporary bytes go back to the pool.
     fn grown(&mut self, at: usize);
     /// Another task failed, and the run stops.
@@ -1115,6 +1144,7 @@ impl<W: Write> Task<W> {
                     .heap(|| session.read_give_back(ticket, buf, len)),
                 Completion::Spill { ok, waited } => {
                     self.spill.pending = false;
+                    self.spill.growing &= ok;
                     self.measured.spill_wait += waited;
                     self.measured.heap(|| session.complete_spill(ok))
                 }
@@ -1235,7 +1265,8 @@ impl<W: Write> Task<W> {
             SPILL_OP_GROW => {
                 let plan = decode_grow(session.spill_append_bytes()).map_err(fail)?;
                 spill.pending = true;
-                spill.growing = host.grow(at, plan);
+                spill.growing = true;
+                host.grow(at, plan);
                 return Ok(true);
             }
             // Each part is written once its put completes, and nothing syncs a run that lives

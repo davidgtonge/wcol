@@ -19,20 +19,20 @@ use crate::plan::join_plan::plan_join;
 use crate::plan::physical_plan::{
     CrossSlot, GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan, MAX_SCANS,
 };
-use crate::plan::query_dispatch::{
-    catalog_from_footers, plan_inlined, plan_logical_job, same_schema, sql_error,
-};
+use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error};
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
     excluded, one_value, set_joined, subquery, Answer, Expr, Inlined, Nesting, NumberKind,
     OutputItem, Reads, Source, TableShape, Value, Written,
 };
+use crate::plan::table_files::{TableFile, TableFiles};
 use crate::plan::union_table::{cast_floats, union_columns, written_columns};
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::date::days_from_text;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
+use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::finalise::json::{cell, Print, ResultColumn};
-use wcol_parquet::Plan;
 
 /// The most a subquery's values may take compiled as an IN list ([`wcol_predicate::in_bytes`]),
 /// which every scan that tests them holds, and its floor counts: 65,536 numbers, fewer texts.
@@ -47,16 +47,17 @@ const MAX_VALUES: u64 = (MAX_SET_BYTES / wcol_predicate::in_value_bytes(None)) a
 /// sources.
 #[derive(Default)]
 pub struct Sources {
-    objects: Vec<(String, Arc<Plan>)>,
+    files: Vec<(String, TableFile)>,
     tables: Vec<SourceTable>,
     /// How many of the objects are the job's own, the first.
     own: usize,
 }
 
-/// How many integers there are from the least to the greatest of column `leaf` in `objects`, where
+/// How many integers there are from the least to the greatest of column `leaf` in `files`, where
 /// every row group's statistics have both.
-fn integers_between(objects: &[(String, Arc<Plan>)], leaf: usize) -> Option<u64> {
-    let chunks = objects.iter().flat_map(|(_, footer)| &footer.chunks);
+fn integers_between(files: &[(String, TableFile)], leaf: usize) -> Option<u64> {
+    let files = TableFiles::of(files);
+    let chunks = (files.objects().iter()).flat_map(|(_, footer)| &footer.chunks);
     let (mut least, mut most) = (i64::MAX, i64::MIN);
     for chunk in chunks.filter(|chunk| chunk.leaf as usize == leaf) {
         least = least.min(chunk.min_i64?);
@@ -88,12 +89,11 @@ impl StepColumns {
 }
 
 impl Sources {
-    /// The job's next table, `table`, its objects `ids` with their `footers`: each before any
-    /// step's.
-    pub fn add_own(&mut self, table: &str, ids: Vec<String>, footers: Vec<Arc<Plan>>) {
-        let start = self.objects.len();
-        self.objects.extend(ids.into_iter().zip(footers));
-        self.own = self.objects.len();
+    /// The job's next table, `table`, its files `files` by id: each before any step's.
+    pub fn add_own(&mut self, table: &str, files: Vec<(String, TableFile)>) {
+        let start = self.files.len();
+        self.files.extend(files);
+        self.own = self.files.len();
         self.tables.push(SourceTable {
             name: table.to_string(),
             places: start..self.own,
@@ -108,13 +108,17 @@ impl Sources {
             .iter()
             .filter(|table| self.is_own(&table.places));
         own.filter_map(|table| {
-            let objects = &self.objects[table.places.clone()];
-            let (_, first) = objects.first()?;
+            let files = &self.files[table.places.clone()];
+            let (_, first) = files.first()?;
             Some(TableShape {
                 name: &table.name,
-                columns: first.leaves.iter().map(|leaf| leaf.name.as_str()).collect(),
-                rows: objects.iter().map(|(_, footer)| footer.rows).sum(),
-                values: Box::new(|leaf| integers_between(objects, leaf)),
+                columns: first
+                    .leaves()
+                    .iter()
+                    .map(|leaf| leaf.name.as_str())
+                    .collect(),
+                rows: files.iter().map(|(_, file)| file.rows()).sum(),
+                values: Box::new(|leaf| integers_between(files, leaf)),
             })
         })
         .collect()
@@ -144,11 +148,8 @@ impl Sources {
         self.tables.iter().find(|table| table.name == name)
     }
 
-    pub fn objects(&self, places: Range<usize>) -> Vec<(&str, &Plan)> {
-        let objects = self.objects[places].iter();
-        objects
-            .map(|(id, footer)| (id.as_str(), footer.as_ref()))
-            .collect()
+    pub fn files(&self, places: Range<usize>) -> TableFiles<'_> {
+        TableFiles::of(&self.files[places])
     }
 
     /// The scan nodes a plan over the objects at `places` takes at most, of `max_nodes`. A scan
@@ -174,17 +175,18 @@ impl Sources {
     /// one wrote it too.
     fn add(&mut self, id: usize, mut step: &[u8], columns: StepColumns) -> WcolResult<String> {
         let name = format!("#{id}");
-        let start = self.objects.len();
+        let start = self.files.len();
         let footers = take_footers(&mut step)?;
         if !step.is_empty() {
             return Err("trailing bytes after a table step's footers".into());
         }
         let ids = (start..).map(|at| format!("{name}#{at}"));
-        let typed = footers
-            .into_iter()
-            .map(|footer| Arc::new(typed_step(Arc::unwrap_or_clone(footer), &columns.results)));
-        self.objects.extend(ids.zip(typed));
-        let end = self.objects.len();
+        let typed = footers.into_iter().map(|footer| {
+            let typed = typed_step(Arc::unwrap_or_clone(footer), &columns.results);
+            TableFile::Parquet(Arc::new(typed))
+        });
+        self.files.extend(ids.zip(typed));
+        let end = self.files.len();
         match self.tables.last_mut() {
             Some(last) if last.name == name => last.places.end = end,
             _ => self.tables.push(SourceTable {
@@ -279,9 +281,9 @@ pub fn answer_subqueries<'s, 'a>(
         };
         if let Some(table) = table {
             let table = sources.add(table, step, columns)?;
-            let objects = sources.objects(sources.read(&table)?);
+            let files = sources.files(sources.read(&table)?);
             let null = |column: &CatalogColumn| column.may_be_null();
-            if excluded(&written, id) && catalog_from_footers(&objects).iter().any(null) {
+            if excluded(&written, id) && files.catalog()?.iter().any(null) {
                 return Err(refused(
                     "NOT IN of a set past an IN list's cap that has a NULL, which keeps no row",
                 ));
@@ -367,7 +369,7 @@ fn plan_nested(
         }
         Nesting::Table | Nesting::Merged | Nesting::Operand { .. } => {
             let rows = ParquetOutputPolicy::default().target_row_group_rows;
-            config.parquet_row_group_rows = Some(rows as u32);
+            config.parquet = Some(ExportFormat::plain(rows as u32));
             config.share_files(match nesting {
                 Nesting::Operand { count, .. } => count,
                 _ => 1,
@@ -378,14 +380,14 @@ fn plan_nested(
         Reads::Join(_) => plan_join(query, &written, sources, batch_rows, &config)?,
         Reads::Table(table) => {
             let places = sources.read(table.0)?;
-            let objects = sources.objects(places.clone());
+            let files = sources.files(places.clone());
             config.max_nodes =
                 sources.nodes(&places, config.max_nodes, MAX_SCANS, config.cross_slot);
             let numbers = sources.numbers(table.0);
-            let planned = plan_inlined(query, &written, same_schema(&objects)?, numbers)?;
+            let planned = plan_inlined(query, &written, files.leaves()?, numbers)?;
             let output = planned.1.clone();
             let (mut exec, plan, results) =
-                plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
+                plan_logical_job(planned, files, config.max_nodes, batch_rows, &config)?;
             shift_sources(&mut exec, places.start)?;
             (exec, plan, StepColumns::new(results, &output))
         }
@@ -435,7 +437,10 @@ fn values(
                     Value::Date(format!("{year:04}-{month:02}-{day:02}"))
                 }
                 Some(Entry::Int(value)) => match column.print {
-                    Print::Decimal { scale } => Value::decimal(value.into(), scale),
+                    Print::Decimal { scale } => Value::Decimal {
+                        units: value.into(),
+                        scale,
+                    },
                     _ => Value::Int(value),
                 },
                 Some(Entry::Float(value)) => Value::float(value, number)
@@ -447,7 +452,7 @@ fn values(
                         // A SUM past `i64`, as the finaliser writes it.
                         Print::Decimal { scale } => {
                             let units = text.parse().map_err(|_| "a subquery's DECIMAL")?;
-                            Value::decimal(units, scale)
+                            Value::Decimal { units, scale }
                         }
                         _ => Value::Text(text.to_owned()),
                     }
@@ -491,19 +496,11 @@ pub fn one_row(
         let mut print = Print::Plain;
         match one_value(values).map_err(sql_error)? {
             Some(Value::Int(value)) => batch.push_i64_column(column, vec![*value], vec![1]),
-            Some(Value::Float { text, negative }) => {
-                let value: f64 = text.parse().map_err(|_| "a subquery's float")?;
-                let value = if *negative { -value } else { value };
-                batch.push_f64_column(column, vec![value], vec![1]);
+            Some(Value::Float(value, _)) => {
+                batch.push_f64_column(column, vec![*value], vec![1]);
             }
-            Some(Value::Decimal {
-                text,
-                scale,
-                negative,
-            }) => {
-                print = Print::Decimal { scale: *scale };
-                let digits: i128 = (text.replace('.', "").parse()).map_err(|_| "a DECIMAL")?;
-                let units = if *negative { -digits } else { digits };
+            Some(&Value::Decimal { units, scale }) => {
+                print = Print::Decimal { scale };
                 match i64::try_from(units) {
                     Ok(units) => batch.push_i64_column(column, vec![units], vec![1]),
                     Err(_) => {
@@ -512,7 +509,12 @@ pub fn one_row(
                     }
                 }
             }
-            Some(Value::Text(text) | Value::Date(text)) => {
+            Some(Value::Date(text)) => {
+                print = Print::Date;
+                let days = days_from_text(text.as_bytes()).ok_or("a subquery's DATE")?;
+                batch.push_i64_column(column, vec![days], vec![1]);
+            }
+            Some(Value::Text(text)) => {
                 let offsets = vec![0, text.len() as u32];
                 batch.push_utf8_column(column, offsets, text.clone().into_bytes(), vec![1]);
             }
@@ -536,6 +538,7 @@ fn refused(why: impl Into<String>) -> WcolError {
 mod tests {
     use super::*;
     use crate::plan::sql_parser::parse_sql_v0;
+    use wcol_parquet::Plan;
 
     /// A table of more files than the job's nodes takes a scan a file on the native host, up to
     /// what its reader takes; elsewhere only a table a step wrote does.
@@ -551,8 +554,8 @@ mod tests {
         });
         let mut sources = Sources::default();
         for (table, files) in [("a", 1), ("b", 70)] {
-            let footers = vec![Arc::clone(&empty); files];
-            sources.add_own(table, vec![String::new(); files], footers);
+            let file = (String::new(), TableFile::Parquet(Arc::clone(&empty)));
+            sources.add_own(table, vec![file; files]);
         }
         // A step's objects follow the job's own.
         let (one, many, step) = (0..1, 1..71, 71..111);

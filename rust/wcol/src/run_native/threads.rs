@@ -162,6 +162,7 @@ pub(super) fn run<W: Write + Send>(
     sources: &[Source],
     threads: Threads,
     outside: Option<Outside>,
+    stop: &AtomicBool,
 ) -> Result<(Vec<Ended<W>>, Waited, Memory), NativeError> {
     let count = tasks.len();
     let places = threads.io_places.max(1);
@@ -198,6 +199,7 @@ pub(super) fn run<W: Write + Send>(
         io: Condvar::new(),
         pending: (0..count).map(|_| AtomicBool::new(false)).collect(),
         cancelled: AtomicBool::new(false),
+        stop,
         lock_wait: AtomicU64::new(0),
         passes,
         own,
@@ -290,6 +292,9 @@ struct Shared<'a, W> {
     pending: Vec<AtomicBool>,
     /// The run is over: a running task stops at its next pass.
     cancelled: AtomicBool,
+    /// Its caller wants no answer: the next task to stop fails the run with
+    /// [`NativeError::Cancelled`].
+    stop: &'a AtomicBool,
     /// Nanoseconds threads waited for `state`'s lock, summed: the scheduler's contention.
     lock_wait: AtomicU64,
     /// Passes that made progress, for [`Events::passes`].
@@ -368,6 +373,27 @@ impl<W> Shared<'_, W> {
         }
     }
 
+    /// Complete task `at`'s growth with the pool's answer.
+    fn answer(&self, state: &mut State<W>, at: usize, ok: bool) {
+        let waited = Duration::ZERO;
+        state.completions[at].push_back(Completion::Spill { ok, waited });
+        self.pending[at].store(true, Ordering::Release);
+    }
+
+    /// Answer the growths of `tasks`, which waited.
+    fn answer_waiting(&self, state: &mut State<W>, tasks: Vec<usize>, ok: bool) {
+        for at in tasks {
+            self.answer(state, at, ok);
+            self.wake(state, at);
+        }
+    }
+
+    /// Grant the waiting growths that memory given back has room for.
+    fn grant_waiting(&self, state: &mut State<W>) {
+        let granted = state.pool.granted();
+        self.answer_waiting(state, granted, true);
+    }
+
     /// Fail the run with `error`, unless it failed already, and stop every thread.
     fn fail(&self, state: &mut State<W>, error: NativeError) {
         state.failed.get_or_insert(error);
@@ -395,7 +421,15 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
             return;
         }
         let Some(index) = earliest_tier(&state.ready, &shared.tiers) else {
-            if state.running == 0 && state.free_places == shared.places && state.held == 0 {
+            let idle = state.running == 0 && state.free_places == shared.places;
+            if idle {
+                let refused = state.pool.refuse_waiting();
+                if !refused.is_empty() {
+                    shared.answer_waiting(&mut state, refused, false);
+                    continue;
+                }
+            }
+            if idle && state.held == 0 {
                 // No task runs, none is ready, and no I/O or crossing end is outstanding:
                 // nothing can wake one.
                 let waiting: Vec<(u32, Wait)> = state
@@ -468,6 +502,7 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
                     let woken = state.pool.woken();
                     state.ready.extend(&woken);
                     woken.iter().for_each(|_| shared.workers.notify_one());
+                    shared.grant_waiting(&mut state);
                 }
                 Err(error) => shared.fail(&mut state, error),
             }
@@ -502,6 +537,10 @@ fn run_task<'scope, W: Write + Send>(
         let ran = caught(task.id, || {
             task.run_until_blocked(at, &mut Worker { scope, shared })
         });
+        let ran = match shared.stop.load(Ordering::Relaxed) {
+            true => Err(NativeError::Cancelled),
+            false => ran,
+        };
         let mut state = shared.lock();
         let run = state.run[at];
         let next = ran.and_then(|finished| Ok(if finished { finish(run)? } else { park(run)? }));
@@ -680,21 +719,21 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
         self.shared.pending[at].store(true, Ordering::Release);
     }
 
-    fn grow(&mut self, at: usize, plan: GrowPlan) -> bool {
+    fn grow(&mut self, at: usize, plan: GrowPlan) {
         let mut state = self.shared.lock();
-        let ok = state.pool.grant(at, plan);
-        let waited = Duration::ZERO;
-        state.completions[at].push_back(Completion::Spill { ok, waited });
-        self.shared.pending[at].store(true, Ordering::Release);
-        ok
+        if let Some(ok) = state.pool.grow(at, plan) {
+            self.shared.answer(&mut state, at, ok);
+        }
     }
 
     fn grown(&mut self, at: usize) {
-        self.shared.lock().pool.grown(at);
+        let mut state = self.shared.lock();
+        state.pool.grown(at);
+        self.shared.grant_waiting(&mut state);
     }
 
     fn cancelled(&self) -> bool {
-        self.shared.cancelled.load(Ordering::Relaxed)
+        self.shared.cancelled.load(Ordering::Relaxed) || self.shared.stop.load(Ordering::Relaxed)
     }
 }
 

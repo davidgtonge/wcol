@@ -177,13 +177,9 @@ impl Tail {
                         "only final values keep groups, before any other step",
                     ));
                 }
-                CoordinatorStep::Parquet {
-                    target_row_group_rows,
-                    columns,
-                } => {
+                CoordinatorStep::Parquet { format, columns } => {
                     tail.sink =
-                        RowSink::parquet(export_sink_columns(columns), *target_row_group_rows)
-                            .map_err(failed)?;
+                        RowSink::parquet(export_sink_columns(columns), *format).map_err(failed)?;
                 }
                 #[cfg(feature = "coordinator")]
                 CoordinatorStep::Json { columns, row_cap } => {

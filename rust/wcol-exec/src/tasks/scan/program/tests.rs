@@ -18,8 +18,10 @@ const SIZED: ScannerSettings = ScannerSettings {
 fn source() -> ScanSource {
     ScanSource {
         source: 7,
-        groups: two_row_groups(),
-        scan: SIZED,
+        input: ScanInput::Parquet(RowGroups {
+            groups: two_row_groups(),
+            scan: SIZED,
+        }),
         claim_units: vec![ClaimUnit {
             id: 9,
             row_groups: vec![5, 3],
@@ -111,7 +113,7 @@ fn round_trip(program: &ScanProgram) -> ScanProgram {
 fn a_scan_lends_its_chunks_columns_then_those_it_computes() {
     let program = program(Vec::new(), ScanOutput::Combine(Vec::new()));
     assert_eq!(
-        lent_columns(&program.source.groups, &program.computed),
+        lent_columns(program.source.input.columns(), &program.computed),
         [0, 2, 3, 4]
     );
     let footer = program.footer().unwrap();
@@ -201,7 +203,7 @@ fn every_output_round_trips() {
         splits: vec![vec![Literal::Int(0)], vec![Literal::Int(1)]],
     };
     let parquet = RowSend::Parquet {
-        row_group_rows: 1000,
+        format: ExportFormat::plain(1000),
         columns: [2, 0].map(int64).to_vec(),
         partition_columns: vec![1],
     };

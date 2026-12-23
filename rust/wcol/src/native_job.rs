@@ -3,22 +3,26 @@
 //! step's before the next is planned from its rows or the table it wrote ([`StepTables`]); and
 //! its answer is the JSON a caller gets. The bench and the `wcol` command share it, and a
 //! host that answers many jobs keeps its files' parsed footers in a
-//! [`FooterCache`](crate::footer_cache::FooterCache).
+//! [`FooterCache`](crate::footer_cache::FooterCache). A job whose answer is Parquet files runs
+//! its steps here too, and its last graph in [`export`](crate::export).
 
 use std::fs::File;
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::Arc;
 
 use wcol_data::catalog::Logical;
-use wcol_data::error::WcolResult;
-use wcol_exec::tasks::finalise::json::rows_json;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
 use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
 use wcol_parquet::{plan_footer, Plan};
+#[cfg(feature = "csv")]
+use wcol_plan::plan::csv::CsvFile;
 use wcol_plan::plan::execution_graph::result_json;
-use wcol_plan::plan::execution_graph::RootOutputKind;
+use wcol_plan::plan::execution_graph::{ExecutionEdge, RootOutputKind};
 use wcol_plan::plan::job::{Job, JobRequest, NamedObject, ObjectLocation, PlannerHints};
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
-use wcol_plan::plan::{ExecutionPlan, TaskProgram};
+use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TableFile, TaskProgram};
 
 use crate::file_at::{read_exact_at, storage_failed, temp_file};
 use crate::run_native::{run_native, Executor, NativeRun, SinkOutput, Source};
@@ -76,25 +80,22 @@ pub struct StepTables {
 
 impl StepTables {
     /// The tables' files as sources, after the job's own.
-    fn sources(&self) -> impl Iterator<Item = Source<'_>> {
+    pub(crate) fn sources(&self) -> impl Iterator<Item = Source<'_>> {
         self.files.iter().map(Source::File)
     }
 
     /// Where each sink of `exec` writes, by task id: for a table step a new file each, kept
     /// here, else memory.
-    fn outs(&mut self, exec: &ExecutionPlan) -> WcolResult<impl FnMut(u32) -> Out> {
+    pub(crate) fn outs(&mut self, exec: &ExecutionPlan) -> WcolResult<impl FnMut(u32) -> Out> {
         let mut files = Vec::new();
         if writes_table(exec) {
             let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
                 unreachable!("a table step is a graph");
             };
-            let sinks = tasks
-                .iter()
-                .filter(|task| edges.iter().all(|edge| edge.from != task.id));
-            for task in sinks {
+            for task in sinks(tasks, edges) {
                 let failed = |err| storage_failed("a step's file", err);
                 let file = temp_file().map_err(failed)?;
-                files.push((task.id, file.try_clone().map_err(failed)?));
+                files.push((task, file.try_clone().map_err(failed)?));
                 self.files.push(file);
             }
         }
@@ -121,7 +122,16 @@ impl StepTables {
     }
 }
 
-/// Whether `exec` is a table step's graph: one that writes Parquet in a JSON job.
+/// The tasks with no outgoing edge, in plan order: each writes to the host.
+pub(crate) fn sinks<'a>(
+    tasks: &'a [ExecutionTask],
+    edges: &'a [ExecutionEdge],
+) -> impl Iterator<Item = u32> + 'a {
+    let ids = tasks.iter().map(|task| task.id);
+    ids.filter(|id| edges.iter().all(|edge| edge.from != *id))
+}
+
+/// Whether `exec`, a step's graph, writes a table: one that writes Parquet.
 fn writes_table(exec: &ExecutionPlan) -> bool {
     let parquet = RootOutputKind::Parquet;
     matches!(exec, ExecutionPlan::Graph { root_output, .. } if *root_output == parquet)
@@ -134,8 +144,8 @@ pub struct JobRun {
     pub graphs: Vec<GraphRun>,
 }
 
-/// A table of a native job: its name, how many Parquet files it has, and its integer columns
-/// read as other types. A job's files are listed table by table, in the tables' order.
+/// A table of a native job: its name, how many files it has, and its columns read as other
+/// types. A job's files are listed table by table, in the tables' order.
 pub struct NativeTable<'a> {
     pub name: &'a str,
     pub files: usize,
@@ -154,7 +164,7 @@ impl<'a> NativeTable<'a> {
 
     /// The table as a job names it. Its files' names are for the request alone: the host opens
     /// them itself.
-    fn source(&self) -> NamedObject {
+    pub(crate) fn source(&self) -> NamedObject {
         let file = |at| ObjectLocation::Url(format!("http://x/{}/{at}.parquet", self.name));
         NamedObject {
             table: self.name.into(),
@@ -178,6 +188,38 @@ pub fn json_job(tables: &[NativeTable<'_>], sql: &str, row_cap: u32, hints: Plan
         },
         hints,
     }
+}
+
+/// What planning reads of a table's `file`, at `path`: samples of a CSV file, by its name, or
+/// else a Parquet file's footer.
+pub fn table_file(path: &Path, file: &File) -> WcolResult<TableFile> {
+    #[cfg(feature = "csv")]
+    if is_csv(path) {
+        let about = file.metadata().map_err(|err| storage_failed("CSV", err))?;
+        if !about.is_file() {
+            let why = "CSV: a pipe is not read, only a file";
+            return Err(WcolError::new(ErrorClass::Refused, why));
+        }
+        let csv = CsvFile::open(about.len(), |offset, len| {
+            let mut bytes = vec![0; len];
+            read_exact_at(file, &mut bytes, offset).map_err(|err| storage_failed("CSV", err))?;
+            Ok(bytes)
+        })?;
+        return Ok(TableFile::Csv(Arc::new(csv)));
+    }
+    #[cfg(not(feature = "csv"))]
+    let _ = path;
+    let footer = footer(file).map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
+    Ok(TableFile::Parquet(footer))
+}
+
+/// Whether `path` names a CSV file, or a compressed one, which is then refused as such.
+#[cfg(feature = "csv")]
+fn is_csv(path: &Path) -> bool {
+    let name = path.to_string_lossy().to_ascii_lowercase();
+    let compressed = name.strip_suffix(".gz").or(name.strip_suffix(".zst"));
+    let plain = compressed.unwrap_or(&name);
+    plain.ends_with(".csv") || plain.ends_with(".tsv")
 }
 
 /// A Parquet file's footer, read from its tail and parsed: its length and magic, then the
@@ -238,72 +280,116 @@ pub fn run_job(
 }
 
 /// Run `job`, which `request` planned, each of its graphs through `run_graph`, given the tables
-/// its steps wrote so far: each step, and the graph [`plan_next`] plans from the rows it
-/// printed or the table it wrote, until the job's last.
+/// its steps wrote so far, and print its last one's rows.
 pub fn run_job_on(
     request: &PlanRequest,
     job: &JobPlan,
     mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<GraphRun>,
 ) -> WcolResult<JobRun> {
-    let mut tables = StepTables::default();
-    let mut graphs = Vec::new();
-    let mut steps: Vec<Vec<u8>> = Vec::new();
-    let mut next = None;
-    loop {
-        match next.as_ref().unwrap_or(job) {
-            JobPlan::StepJson { exec, .. } => {
-                let kept = tables.files.len();
-                let graph = run_graph(exec, &mut tables)?;
-                steps.push(if writes_table(exec) {
-                    tables.footers(kept)?
-                } else {
-                    graph.root()?.to_vec()
-                });
-                graphs.push(graph);
-            }
-            JobPlan::Json {
-                exec: ExecutionPlan::Footer(rows),
-                columns,
-                row_cap,
-                ..
-            } => {
-                let json = rows_json(columns, rows, *row_cap)?;
-                return Ok(JobRun { json, graphs });
-            }
-            JobPlan::Json {
-                exec,
-                columns,
-                row_cap,
-                ..
-            } => {
-                let graph = run_graph(exec, &mut tables)?;
-                let json = result_json(exec, columns, graph.root()?, *row_cap)?;
-                graphs.push(graph);
-                return Ok(JobRun { json, graphs });
-            }
-            JobPlan::Parquet { .. } | JobPlan::StepParquet { .. } | JobPlan::CreateModel { .. } => {
-                return Err("not a JSON job".into())
-            }
+    let Steps {
+        mut tables,
+        mut graphs,
+        last,
+    } = run_steps(job, |steps| plan_next(request, steps), &mut run_graph)?;
+    let LastGraph {
+        exec,
+        columns,
+        row_cap,
+    } = last_graph(last.as_ref().unwrap_or(job))?;
+    let json = match exec {
+        ExecutionPlan::Footer(rows) => rows_json(columns, rows, row_cap)?,
+        ExecutionPlan::Graph { .. } => {
+            let graph = run_graph(exec, &mut tables)?;
+            let json = result_json(exec, columns, graph.root()?, row_cap)?;
+            graphs.push(graph);
+            json
         }
-        let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
-        next = Some(plan_next(request, &ran)?);
+    };
+    Ok(JobRun { json, graphs })
+}
+
+/// A JSON job's last graph, whose root gives the answer.
+pub(crate) struct LastGraph<'a> {
+    pub exec: &'a ExecutionPlan,
+    pub columns: &'a [ResultColumn],
+    pub row_cap: u32,
+}
+
+/// `job` as the last graph of a JSON job.
+pub(crate) fn last_graph(job: &JobPlan) -> WcolResult<LastGraph<'_>> {
+    match job {
+        JobPlan::Json {
+            exec,
+            columns,
+            row_cap,
+            ..
+        } => Ok(LastGraph {
+            exec,
+            columns,
+            row_cap: *row_cap,
+        }),
+        _ => Err("not a JSON job".into()),
     }
 }
 
-fn run_graph(
+/// What a job's steps left: the tables they wrote, their graphs, and the graph planned after
+/// them, `None` where the job has no step.
+pub(crate) struct Steps {
+    pub tables: StepTables,
+    pub graphs: Vec<GraphRun>,
+    pub last: Option<JobPlan>,
+}
+
+/// Run `job`'s steps, each through `run_graph`, and `plan` after each the job's next graph from
+/// the rows they printed and the tables they wrote, until the job's last is planned.
+pub(crate) fn run_steps(
+    job: &JobPlan,
+    plan: impl Fn(&[&[u8]]) -> WcolResult<JobPlan>,
+    mut run_graph: impl FnMut(&ExecutionPlan, &mut StepTables) -> WcolResult<GraphRun>,
+) -> WcolResult<Steps> {
+    let mut tables = StepTables::default();
+    let mut graphs = Vec::new();
+    let mut steps: Vec<Vec<u8>> = Vec::new();
+    let mut last = None;
+    while let JobPlan::StepJson { exec, .. } | JobPlan::StepParquet { exec, .. } =
+        last.as_ref().unwrap_or(job)
+    {
+        let kept = tables.files.len();
+        let graph = run_graph(exec, &mut tables)?;
+        steps.push(if writes_table(exec) {
+            tables.footers(kept)?
+        } else {
+            graph.root()?.to_vec()
+        });
+        graphs.push(graph);
+        let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
+        last = Some(plan(&ran)?);
+    }
+    Ok(Steps {
+        tables,
+        graphs,
+        last,
+    })
+}
+
+pub(crate) fn run_graph(
     sources: &[Source],
     exec: &ExecutionPlan,
     executor: Executor,
     budget: Option<u64>,
     tables: &mut StepTables,
 ) -> WcolResult<GraphRun> {
-    let ExecutionPlan::Graph { tasks, .. } = exec else {
-        return Err("a footer answer has no graph".into());
-    };
     let budget = budget.unwrap_or(u64::MAX);
     let outs = tables.outs(exec)?;
     let sources: Vec<Source> = sources.iter().copied().chain(tables.sources()).collect();
-    let run = run_native(exec, &sources, executor, budget, outs)?;
+    graph_run(exec, run_native(exec, &sources, executor, budget, outs)?)
+}
+
+/// `exec`'s `run`, each task beside its kind.
+pub(crate) fn graph_run(exec: &ExecutionPlan, run: NativeRun<Out>) -> WcolResult<GraphRun> {
+    let ExecutionPlan::Graph { tasks, .. } = exec else {
+        return Err("a footer answer has no graph".into());
+    };
     Ok(GraphRun {
         kinds: tasks.iter().map(|task| task_kind(&task.program)).collect(),
         run,

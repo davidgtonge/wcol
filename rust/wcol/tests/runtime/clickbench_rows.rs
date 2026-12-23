@@ -379,6 +379,7 @@ fn sample_two_column_file() -> Vec<u8> {
         ParquetEncodeConfig {
             max_row_group_rows: 2,
             max_row_groups: 8,
+            ..ParquetEncodeConfig::default()
         },
     )
     .unwrap();

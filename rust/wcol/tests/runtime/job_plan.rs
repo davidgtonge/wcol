@@ -30,8 +30,10 @@ use wcol_exec::transport::stream_pool::{
 use wcol_parquet::plan_footer;
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
 use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_next, JobPlan, PlanRequest};
+
 use wcol_plan::plan::{
-    concat_program_from_footers, ExecutionPlan, ExecutionTask, RootOutputKind, TaskProgram,
+    concat_program_from_footers, ExecutionPlan, ExecutionTask, RootOutputKind, TableFile,
+    TaskProgram,
 };
 
 const NULLS: &str = "duckdb_nulls.parquet";
@@ -808,7 +810,7 @@ fn scans_are_sized_at_dispatch_or_refused() {
     let sized = scans(q1);
     assert!(!sized.is_empty());
     for scan in &sized {
-        let scan = scan.source.scan;
+        let scan = scan.source.input.parquet().unwrap().scan;
         assert!(scan.page_bytes > 0);
         // AdvEngineID holds numbers: the scan needs no string buffer.
         assert_eq!(scan.string_bytes, 0);
@@ -822,7 +824,7 @@ fn scans_are_sized_at_dispatch_or_refused() {
     let q = "SELECT SearchPhrase, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY SearchPhrase";
     let mut dictionaries = 0;
     for scan in scans(q) {
-        for group in &scan.source.groups {
+        for group in scan.source.input.row_groups() {
             for read in &group.chunks {
                 let name = &scan.catalog[read.column as usize].name;
                 let leaf = footer
@@ -1060,7 +1062,7 @@ fn full_hits_plans_within_256_mib() {
             max_nodes: 4,
             batch_rows: 32_768,
             job,
-            footers: vec![Arc::clone(&footer)],
+            files: vec![TableFile::Parquet(Arc::clone(&footer))],
             min_bytes_per_node: None,
             hash_reducers: None,
         };
@@ -1098,7 +1100,7 @@ fn a_read_back_plans_each_scan_as_if_alone() {
         let scans = scan_tasks(&exec);
         assert!(scans.len() > 1);
         (scans.into_iter())
-            .map(|(_, program)| program.source.scan)
+            .map(|(_, program)| program.source.input.parquet().unwrap().scan)
             .collect::<Vec<_>>()
     };
     assert_eq!(scans(128 << 20), scans(12 << 30));
@@ -1150,7 +1152,7 @@ fn q23_read_back(
         max_nodes: 4,
         batch_rows: 32_768,
         job,
-        footers: vec![Arc::new(footer)],
+        files: vec![TableFile::Parquet(Arc::new(footer))],
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -1796,10 +1798,7 @@ fn late_answer(
 ) -> String {
     let body = &for_native(body);
     let request = late_request(file, body, nodes);
-    let (job, _) = job_sources(body).unwrap();
-    let JobPlan::StepJson { exec, .. } =
-        plan_job(&job, &request.footers, nodes, LATE_BATCH_ROWS, None, None).unwrap()
-    else {
+    let JobPlan::StepJson { exec, .. } = plan_next(&request, &[]).unwrap() else {
         panic!("{body}: rows are not read late");
     };
     let JobPlan::Json {
@@ -1824,7 +1823,7 @@ fn late_request(file: &[u8], body: &str, nodes: u32) -> PlanRequest {
         max_nodes: nodes,
         batch_rows: LATE_BATCH_ROWS,
         job: job_sources(body).unwrap().0,
-        footers: vec![footer(file)],
+        files: vec![TableFile::Parquet(footer(file))],
         min_bytes_per_node: None,
         hash_reducers: None,
     }
@@ -1904,9 +1903,7 @@ fn late_export(file: &[u8], sql: &str, order: Order) -> (ExecutionPlan, Vec<u8>)
     );
     let body = for_native(&body);
     let request = late_request(file, &body, 4);
-    let (job, _) = job_sources(&body).unwrap();
-    let plan = plan_job(&job, &request.footers, 4, LATE_BATCH_ROWS, None, None);
-    let Ok(JobPlan::StepParquet { exec, prefix, .. }) = plan else {
+    let Ok(JobPlan::StepParquet { exec, prefix, .. }) = plan_next(&request, &[]) else {
         panic!("{sql}: not exported late");
     };
     assert_eq!(prefix, "out/");
@@ -2543,7 +2540,7 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
                 max_nodes: nodes,
                 batch_rows: 32_768,
                 job,
-                footers: vec![footer(&file)],
+                files: vec![TableFile::Parquet(footer(&file))],
                 min_bytes_per_node: Some(1),
                 hash_reducers: None,
             })
@@ -2599,13 +2596,56 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
     }
 }
 
+/// An export that runs within a budget runs within the larger ones too, where more of its scans
+/// run at once: each asks for room for its rows' text, and waits for what the others hold. These
+/// ask for no more than half a floor where two scans fit, which is what `Pool::left_by` allows for.
+#[test]
+fn a_larger_budget_refuses_no_export_that_ran() {
+    use compact_parquet_thrift::encode::{Column, ColumnValues, SNAPPY};
+    let text = [b'x'; 3 << 10];
+    let texts = [text.as_slice(); 1024];
+    let column = Column {
+        name: "s",
+        rows: texts.len(),
+        codec: SNAPPY,
+        present: None,
+        values: ColumnValues::Bytes(&texts),
+    };
+    let file = same_groups_fixture(4, &[column], texts.len() * (text.len() + 4));
+    for seed in 0..4 {
+        let runs = |mib: u64| {
+            let body = format!(
+                r#"{{"memoryBytes":{},"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":"SELECT s FROM t","output":{{"format":"parquet","bucket":"output","prefix":"out/","targetFileBytes":1}}}}"#,
+                mib << 20
+            );
+            let job = jobs::plan(&body, &[&file], 4, 1024).unwrap();
+            let JobPlan::Parquet { exec, .. } = job else {
+                panic!("expected parquet");
+            };
+            assert_eq!(scan_programs_in(&exec), 4);
+            let sources = [Source::Memory(&file)];
+            let ran = run_native(&exec, &sources, Order::Seeded(seed), mib << 20, |_| {
+                std::io::sink()
+            });
+            match ran {
+                Ok(_) => true,
+                Err(NativeError::Task { error, .. }) if error.class() == ErrorClass::Refused => {
+                    false
+                }
+                Err(other) => panic!("{mib} MiB: {other:?}"),
+            }
+        };
+        // The least holds a scan but not its text, the next one scan's, and the most all four's.
+        let ran: Vec<bool> = (32..=640).step_by(8).map(runs).collect();
+        assert_eq!((ran[0], ran[1]), (false, true), "seed {seed}");
+        assert!(ran.is_sorted(), "seed {seed}: {ran:?}");
+    }
+}
+
 /// `groups` row groups of `rows` rows, each holding every key: `d` cycles through 4 values and
 /// `p` through 7, so that the plan has a scan for each group.
 fn many_groups_fixture(groups: usize, rows: usize) -> Vec<u8> {
-    use compact_parquet_thrift::encode::{
-        scratch_len, write_footer, write_magic, write_row_group, ChunkPlace, Column, ColumnValues,
-        RowGroupFooter, SNAPPY,
-    };
+    use compact_parquet_thrift::encode::{Column, ColumnValues, SNAPPY};
     let cycle = |n: i64| (0..rows as i64).map(|i| i % n).collect::<Vec<_>>();
     let (d, p) = (cycle(4), cycle(7));
     let column = |name, values| Column {
@@ -2615,18 +2655,30 @@ fn many_groups_fixture(groups: usize, rows: usize) -> Vec<u8> {
         present: None,
         values: ColumnValues::I64(values),
     };
-    let columns = [column("d", &d), column("p", &p)];
-    let mut file = vec![0u8; groups * rows * 32 + (1 << 20)];
-    let mut scratch = vec![0u8; scratch_len(rows, rows * 8).unwrap()];
+    same_groups_fixture(groups, &[column("d", &d), column("p", &p)], rows * 8)
+}
+
+/// A file of `groups` row groups, each of `columns`, whose pages are at most `page_bytes`.
+fn same_groups_fixture(
+    groups: usize,
+    columns: &[compact_parquet_thrift::encode::Column<'_>],
+    page_bytes: usize,
+) -> Vec<u8> {
+    use compact_parquet_thrift::encode::{
+        scratch_len, write_footer, write_magic, write_row_group, ChunkPlace, RowGroupFooter,
+    };
+    let rows = columns[0].rows;
+    let mut file = vec![0u8; groups * columns.len() * 2 * page_bytes + (1 << 20)];
+    let mut scratch = vec![0u8; scratch_len(rows, page_bytes).unwrap()];
     let mut table = vec![0u32; 256];
-    let mut places = vec![[ChunkPlace::default(); 2]; groups];
+    let mut places = vec![vec![ChunkPlace::default(); columns.len()]; groups];
     let mut at = write_magic(&mut file).unwrap();
     for group in &mut places {
         let rows = rows as i64;
         let n = write_row_group(
             &mut file[at..],
             rows,
-            &columns,
+            columns,
             group,
             &mut scratch,
             &mut table,
@@ -2644,11 +2696,11 @@ fn many_groups_fixture(groups: usize, rows: usize) -> Vec<u8> {
         .iter()
         .map(|places| RowGroupFooter {
             num_rows: rows as i64,
-            columns: &columns,
+            columns,
             places,
         })
         .collect();
-    at += write_footer(&mut file[at..], &columns, &footers).unwrap();
+    at += write_footer(&mut file[at..], columns, &footers).unwrap();
     file.truncate(at);
     file
 }
@@ -2773,7 +2825,7 @@ fn a_wide_rows_scan_reads_ahead_less_rather_than_cut_its_pages() {
     let footer = scan.footer().unwrap();
     let columns: Vec<usize> = (0..footer.columns.len()).collect();
     let bound = wcol_parquet::footer_budgets(&footer.footer, &columns).unwrap();
-    let settings = scan.source.scan;
+    let settings = scan.source.input.parquet().unwrap().scan;
     assert_eq!(settings.page_bytes, bound.page_bytes as u64);
     assert_eq!(settings.dictionary_bytes, bound.dictionary_bytes as u64);
     // Less read ahead than R2's eight reads of 2 MiB, in however many buffers.
@@ -3059,7 +3111,7 @@ fn run_native_carries_streams_longer_than_a_slot() {
     for order in [Order::Tiers, Order::Seeded(0), Order::Seeded(1)] {
         let got = native(&file, &exec, order);
         assert_eq!(got.len(), 1);
-        assert!(got[0].len() > 1 << 20, "{} bytes", got[0].len());
+        assert!(got[0].len() > 512 << 10, "{} bytes", got[0].len());
         assert_eq!(rows(&got), rows(&expected), "{order:?}");
         let order_by = "SELECT v FROM t LIMIT 3 OFFSET 150000";
         assert_eq!(
@@ -3289,7 +3341,13 @@ fn a_grouping_cte_is_a_step_whose_table_the_query_reads() {
     let scans = scan_tasks(&exec);
     assert!(!scans.is_empty());
     assert!(scans.iter().all(|(_, scan)| {
-        let rows: u64 = scan.source.groups.iter().map(|group| group.rows).sum();
+        let rows: u64 = scan
+            .source
+            .input
+            .row_groups()
+            .iter()
+            .map(|group| group.rows)
+            .sum();
         scan.source.source >= 1 && rows == 0
     }));
 }

@@ -24,6 +24,9 @@ pub(crate) fn temp_file() -> io::Result<File> {
     let path = dir.join(format!("wcol-temp-{}-{file}", std::process::id()));
     let mut options = File::options();
     options.read(true).write(true).create_new(true);
+    // Its owner's alone: it holds the query's data, and has a name until the line below.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     #[cfg(windows)]
     {
         const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
@@ -91,6 +94,12 @@ mod tests {
         assert_eq!(
             std::os::unix::fs::MetadataExt::nlink(&file.metadata().unwrap()),
             0
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&file.metadata().unwrap().permissions())
+                & 0o777,
+            0o600
         );
         let other = file.try_clone().unwrap();
         write_all_at(&file, b"spilled", 3).unwrap();

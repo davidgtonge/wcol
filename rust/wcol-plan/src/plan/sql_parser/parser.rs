@@ -1010,7 +1010,7 @@ impl<'a> Parser<'a> {
                     msg: "bad number",
                     at: t.start,
                 })?;
-                Ok(Expr::Number(t.lex))
+                Ok(Expr::Number(Number::Written(t.lex)))
             }
             TokKind::Str => {
                 let t = self.cur;

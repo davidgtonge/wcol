@@ -8,6 +8,6 @@ pub mod join;
 pub(crate) mod output;
 pub mod page_copy;
 pub mod reduce;
-pub(crate) mod row_sink;
+pub mod row_sink;
 pub(crate) mod row_spill;
 pub mod scan;

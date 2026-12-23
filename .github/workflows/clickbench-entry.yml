@@ -12,7 +12,6 @@ on:
       - clickbench/**
       - scripts/clickbench-entry/**
       - scripts/clickbench-oracle.ts
-      - rust/wcol/src/bin/wcol.rs
       - .github/workflows/clickbench-entry.yml
   workflow_dispatch:
     inputs:
@@ -53,7 +52,7 @@ jobs:
       # concurrent test is skipped too, to keep the run short.
       BENCH_CONCURRENT_DURATION: "0"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Machine
         run: |
           mkdir -p out
@@ -83,7 +82,7 @@ jobs:
         run: |
           ln -f "$CB/wcol/hits.parquet" "$CB/clickhouse-parquet/hits.parquet"
           scripts/clickbench-entry/run.sh "$CB" clickhouse-parquet "$MACHINE"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: ${{ !cancelled() }}
         with:
           node-version: 22
@@ -121,7 +120,7 @@ jobs:
             done < queries.sql
             echo "$((n - failed)) of $n answered"
             [ "$n" -eq 43 ] && [ "$failed" -eq 0 ]' | tee out/small.txt
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: clickbench-entry-${{ matrix.arch }}
@@ -145,7 +144,7 @@ jobs:
     env:
       WCOL_VERSION: ${{ inputs.release }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: |
           cp data/hits_subset_500k.parquet clickbench/wcol/hits.parquet
           docker run --rm --memory 2g --memory-swap 2g -e WCOL_VERSION -e HOME=/root \

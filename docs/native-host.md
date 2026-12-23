@@ -36,7 +36,7 @@ unchanged.
 | 5. A transport of its own | Implemented, tested | `EdgeTransport::Thread`, `CrossSlot::Thread` from a job's `"host": "native"` (`wcol-plan/src/plan/job_plan.rs`, `apply_planner_hints`); `wiring::wire` refuses Durable Object transports; `cross_slot_edges_take_the_configs_transport`, `a_native_plan_moves_edges_between_slots_on_threads`, `graphs_the_ports_cannot_carry_are_refused` |
 | 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::reserve`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_threaded_run_fails_with_reads_in_flight` |
 | 7. Floors at open, each byte once | Implemented, tested | `run_native::check_budget`, `NativeError::OverBudget`; `run_native/memory.rs` reserves every floor before any task opens, but for scans of rows that take turns, and grants the rest (`floors_over_the_budget_open_nothing`, `a_growth_is_granted_whole_or_refused`); a reducer's floor is its opening table, its spill block and two merge blocks. Outstanding: process memory is not checked against the budget |
-| 8. Placement | Implemented | `wcol/src/run_native/` behind `wcol`'s `native` feature; the pool calls behind `wcol-exec`'s, so not in the node Wasm; `wcol::native_job` and the `wcol` command (`wcol/src/bin/wcol.rs`) |
+| 8. Placement | Implemented | `wcol/src/run_native/` behind `wcol`'s `native` feature; the pool calls behind `wcol-exec`'s, so not in the node Wasm; `wcol::native_job` and the `wcol` command (`wcol/src/command.rs`) |
 | 9. `Send` without `unsafe` | Implemented, checked at compile time | `assert_send` on `StreamPoolSession`, `ReduceTask`, `ScanTask` and `FinaliseTask` |
 | 10. Copies before scheduler tuning | Implemented | stage 5's copies are out (but Workers' scan reads); no scheduler tuning was made |
 
@@ -448,7 +448,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - A scan's read lands in its own read buffer: the session lends it with the read
     (`StreamPoolSession::read_lend`), the I/O thread fills it, and the completion gives it
     back (`read_give_back`), so the host copies nothing (copy 1). Only a page copy reads into
-    no buffer of its own, and none runs natively: a read with no buffer lent fails the run.
+    no buffer of its own, and none runs as a native task (an export joins its files itself,
+    below): a read with no buffer lent fails the run.
   - The bins open the file and read its footer once, from its tail. Nothing reads the whole
     file. `Source::Memory`, bytes already in memory, is a test fake.
   - An I/O thread that panics fails the run as a failed read: its place comes back and its
@@ -463,6 +464,29 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     its own. The writer moves with its task, is flushed when the task ends, and comes back in
     `SinkOutput { task, out }`.
   - It writes on the worker. `native_job` gives a `Vec`, since a JSON root is decoded whole.
+- **Parquet files** (`wcol::export`, `wcol --output`): the last graph of a job whose output is
+  `parquet`, planned as Workers plan it, each of its sinks writing to a file.
+  - **Whole or not there.** Each task that writes has its own file, in a hidden folder beside
+    the target (`.<name>.wcol-<pid>`, `Unfinished`). Only a whole export gets its target's name:
+    a folder by a rename, a file by a hard link, which fails on a name taken. A failure removes
+    the hidden folder, and so do `--timeout`, Ctrl-C, SIGTERM and SIGHUP in the command, but for one that it
+    was started to ignore, as SIGHUP under `nohup`. SIGKILL and a power cut leave the folder.
+    Nothing is synced, so a power cut soon after may still lose a finished export.
+  - **A folder's files** are `part-00000.parquet` on, in the order of a sorted export's rows, or
+    in a folder for each `partitionBy` value (`export/split.rs`). It has no manifest: once it has
+    its name, every file in it is whole.
+  - **One file from several tasks** (`export/join.rs`): once all have ended, the workers copy the
+    other tasks' pages after those of the first one's file, 1 MiB at a time and none decoded, and
+    one footer places every row group, by the plan of a bucket export's concat
+    (`concat_program`). It keeps each chunk's statistics. Until it ends, the disk holds the
+    other tasks' pages twice.
+  - **Memory:** a scan's sink holds at most a row group's encoded pages, 16 MiB, and a quarter as
+    much of rows and a batch: less within a small budget (`export_format`), and in a partitioned
+    export 16 MiB of rows. So an unordered export needs no more memory for more rows, but for the
+    file's footer, which grows with each row group's columns and is held until the end, uncounted.
+    Its scans take turns where they do not fit together, and wait for room for a large page or
+    long text, which a small budget may still refuse
+    (section 6). A sort holds its rows, as it does for a JSON answer, and spills none.
 - **Spill:** reducer v2's three spill ops (run put, commit, read) go to files. They use the
   same op codes as the R2 pool driver, so v2 sees no difference. A file takes parts of any
   size, so the host opens each session with `RunParts::Any` (`run_native::RUN_PARTS`): each of
@@ -583,7 +607,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   rest as a grant, up to the footer's bound, and the scan goes on from that page (`ScannerRoom`).
   The pages' room at least doubles, so a scan of many large pages moves them few times.
   DuckDB writes a chunk's texts in pages of up to 100 MiB, past any scan's floor. Refused, the
-  scan fails, and says how much it lacked (`PageTooLarge`, `DictionaryTooLarge`). The footer bounds a page
+  scan fails, and says how much it lacked (`PageTooLarge`, `DictionaryTooLarge`); in a graph of
+  rows alone it first waits (below). The footer bounds a page
   by its whole chunk and a dictionary by what its page could decompress to, five to a hundred
   times what ClickBench's file holds, so below the bounds a scan is sized for what its columns
   likely need: a page and a dictionary page each of at most 2 MiB, twice the writers' default
@@ -600,13 +625,33 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   again when a task ends. The rest of the budget holds the rows the root asks for. Such a graph
   is refused only if its largest scan does not fit beside its root and every other scan's
   output slots. A row top-k's read-back is this graph, a scan or more for each of its column
-  groups, so each is planned as if alone in the seven eighths (`read_back_scans`). Sharing them
+  groups, so each is planned as if alone in the seven eighths (`row_scan_memory`), as is a scan that
+  writes its own Parquet file. Sharing them
   out instead gave each scan less than its pages: Q23's nine groups on ten row groups of hits
   had 0.7 MB for WatchID's 1 MiB pages at a 128 MB budget, and it failed when one came
   (`PageTooLarge`). A scan that takes a turn first has mimalloc give back what ended tasks
   freed (`alloc_track::give_back_freed`), which it otherwise keeps for a second: at a 104 MB
   budget and two threads Q23's anonymous memory reached 162 to 183 MB, and 80 to 88 with it.
   A budget that holds every scan at once plans and runs as before.
+- **Such a scan waits for room to grow** (`Pool::grow`). It has nowhere to spill, so a refusal
+  fails the run, though the scans beside it may hold what it lacks only while they move a
+  buffer. Its growth is answered once a task has grown or ended and it fits, and is refused only
+  when no task runs that could give memory back. Where the eighth kept for growths lacks room,
+  it may have what the scans' seven eighths have left (`Pool::lent`), and no other scan opens
+  while it waits. Before, a larger budget could fail where a smaller one ran: 500k rows of
+  ClickBench's hits, 105 columns, to Parquet on four threads ran at 512 MiB, one scan at a time,
+  and failed at 1 GiB, where three scans of 258 MiB shared 128 MiB to grow in and each asked for
+  59 at once (`a_larger_budget_refuses_no_export_that_ran`). And 2M rows with pages of 34 MiB,
+  which DuckDB wrote, failed at 1 GiB with 119 MiB of the scans' room idle.
+- **A scan opens beside another only where one could still grow** (`Pool::left_by`). Scans that
+  all wait for room are all refused, since none can end. So past the first, a scan opens only if
+  what is left holds the most any scan has asked for past its floor, and no less than half a
+  floor, as scans open before any has asked: 2M rows that DuckDB wrote asked for two fifths of
+  one. Before, four scans of long text that each asked for 18 MiB ran at 40 to 112 MiB and from
+  136, and failed at 120 and 128, where two opened with 15 MiB left. This is an estimate, not a
+  promise: where scans ask for more than half a floor, or for more than those before them did,
+  an export may still fail at a budget above one where it ran. Texts of 10 KiB, which ask for 60
+  MiB past floors of 57, ran at 128 to 152 MiB and failed at 160 to 184.
 - **A plan over budget is a typed error.** Nothing falls back, and the host shrinks nothing to
   fit.
 - **Two measurements, reported apart:**
@@ -656,6 +701,15 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   (`purge_delay` 0) saved another 10 to 20 MiB but cost 1.41x over those nine queries, 1.6 to
   1.8x on the short ones, which fault their pages in again every run; CI's bench, with both,
   went from 0.63 to 0.80 of DuckDB's time on arm64.
+- **An export under a budget below 256 MiB gives freed pages back at once** (2026-12-23,
+  `alloc_track::free_at_once`). It frees batches and encoded pages all the time, so mimalloc's
+  second of kept pages holds 50 to 130 MB of them however small the budget. Converting 105
+  columns of CSV on six threads at a 72 MB budget took 145 MB of anonymous memory, and takes 43
+  now; at 192 MB and up the budget covers them. In an arm64 container limited to 96 MiB, with
+  four threads, the kernel stopped the conversion before and not after, but one CI machine
+  [still stopped some](csv.md#how-little-memory). It costs an export 10 to 30% of its time (the
+  same container), so larger budgets keep the pages. A query's tables stay until it ends, and
+  `purge_delay` 0 cost short queries more, as above: they keep them at any budget.
 - **Spill is on disk, not in engine memory.** It is reported as bytes spilled, apart from the
   budget. It goes under `TMPDIR`: where that is a tmpfs, as `/tmp` is on many Linux hosts,
   spill is memory after all, charged to a cgroup as shared memory, so such a host needs

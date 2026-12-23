@@ -21,7 +21,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
       ["Nested columns, wider decimals, intervals and INT96 timestamps", NOWHERE],
       ["A file at a URL", ["no", "yes", "yes"], "Its server must answer range requests."],
       ["Several files read as one table", ["yes", "no", "yes"]],
-      ["CSV", ["soon", "no", "no"]],
+      ["CSV", ["yes", "no", "no"], "A table of CSV has one file."],
       ["Iceberg tables", ["soon", "soon", "soon"]],
     ],
   },
@@ -77,7 +77,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     group: "Output and tools",
     rows: [
       ["Rows as JSON", EVERYWHERE],
-      ["Results as Parquet files", ["soon", "no", "yes"], "On your machine, converting CSV comes first."],
+      ["Results as Parquet files", ["yes", "no", "yes"], "Not of a join yet."],
       ["A dbt adapter", ["soon", "no", "no"]],
     ],
   },

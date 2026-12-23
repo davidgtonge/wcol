@@ -1,8 +1,7 @@
 /** Both Workers, as `build-workers.ts` bundled them, on a local Miniflare. */
 
 import path from "node:path";
-import type { Readable } from "node:stream";
-import { Miniflare } from "miniflare";
+import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { coordinatorOut, distDir, LOCAL_COMPATIBILITY, nodeOut } from "./build-workers.ts";
 
 /** The bucket behind both Workers' `OUTPUT`, by the name the docs give it. */
@@ -22,13 +21,13 @@ const worker = (name: string, script: string, wasm: string) => ({
 /** Of Miniflare's own options, those a caller sets. */
 type Options = {
   readonly inspectorPort?: number;
-  readonly r2Persist?: string;
-  readonly handleRuntimeStdio?: (stdout: Readable, stderr: Readable) => void;
+  readonly resourcePersistencePath?: string;
+  readonly handleStructuredLogs?: () => void;
 };
 
 /** `bindings` are the coordinator's settings. */
 export function localWorkers(bindings: Record<string, string>, options: Options = {}): Miniflare {
-  return new Miniflare({
+  return new Miniflare(convertV4MiniflareOptions({
     ...options,
     workers: [
       {
@@ -48,5 +47,5 @@ export function localWorkers(bindings: Record<string, string>, options: Options 
         },
       },
     ],
-  });
+  }));
 }

@@ -5,6 +5,7 @@ pre { border-radius: 6px; }
 @media (min-width: 52rem) { :not(.snippet) > pre { margin-inline: -2rem; } } /* as wide as they are */
 ol { margin: 0 0 1rem; padding-left: 1.25rem; }
 li:not(#contents *) { margin-bottom: 0.25rem; }
+p:has(> a:empty) { margin: 0; } /* the address of a heading that has gone */
 [align="right"] { text-align: right; }
 td code { overflow-wrap: break-word; } /* a column is as wide as its longest word */
 

@@ -143,7 +143,6 @@ impl Query {
         let memory = self.limits.memory;
         let next = |steps: &[&[u8]]| plan_rows(&request, steps);
         let job = next(&[])?;
-        let types = answer_types(&request)?;
         let steps = run_steps(&job, next, |exec, tables| {
             let outs = tables.outs(exec)?;
             let sources: Vec<Source> = self.sources().chain(tables.sources()).collect();
@@ -151,6 +150,8 @@ impl Query {
             graph_run(exec, run)
         })?;
         let last = last_graph(steps.last.as_ref().unwrap_or(&job))?;
+        // After its plans, so that what those refuse is refused in their words, as in the JSON.
+        let types = answer_types(&request)?;
         to(Answer::Columns(named(last.columns, &types)?))?;
         let mut failed = None;
         let mut rows = Some(Rows {

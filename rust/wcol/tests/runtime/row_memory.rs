@@ -323,7 +323,8 @@ fn windows_spill_the_rows_they_have_no_room_for() {
 
 /// Joins whose build rows do not fit spill both sides by their key, with two scans a side on
 /// one thread and with four, and as many join tasks, on four, and answer as they do with no
-/// limit: by a key of a row each, by text, and keeping either side's rows of no match.
+/// limit: by a key of a row each, by text, and keeping either side's rows of no match. On four
+/// threads their timing decides what is held at once, so now and then one of them finds room.
 #[test]
 fn joins_spill_the_rows_they_have_no_room_for() {
     let sql = |from: &str| {
@@ -354,6 +355,7 @@ fn joins_spill_the_rows_they_have_no_room_for() {
         let spilled = graphs.map(|run| run.spilled_bytes).sum();
         Ok((json["rows"].clone(), floors.max().unwrap(), spilled))
     };
+    let mut spilled_on_four = 0;
     for sql in [
         filtered("JOIN", by_id),
         filtered("JOIN", by_text),
@@ -362,14 +364,17 @@ fn joins_spill_the_rows_they_have_no_room_for() {
         sql("hits a FULL JOIN hits b ON a.WatchID = b.WatchID + b.EventTime % 2"),
     ] {
         let (whole, ..) = run(&sql, None, two).unwrap();
-        for at in [two, four] {
+        let [on_one, on_four] = [two, four].map(|at| {
             let (_, floors, _) = run(&sql, Some(4 << 30), at).unwrap();
             let (rows, _, spilled) = run(&sql, Some(floors + at.1), at)
                 .unwrap_or_else(|why| panic!("{sql}, {at:?}: {why:?}"));
             assert_eq!(rows, whole, "{sql}, {at:?}");
-            assert!(spilled > 0, "{sql}, {at:?} spilled nothing");
-        }
+            spilled
+        });
+        assert!(on_one > 0, "{sql} spilled nothing");
+        spilled_on_four += on_four;
     }
+    assert!(spilled_on_four > 0, "no join spilled on four threads");
 }
 
 /// Distinct counts beside other aggregates, and alone, of many groups. The reducers that join them

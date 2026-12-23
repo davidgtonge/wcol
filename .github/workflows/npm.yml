@@ -1,0 +1,193 @@
+name: npm packages
+
+# The `wcol` package and its add-on for each platform (nodejs/), built, tested and kept as
+# artifacts, for a release's tag:
+#   gh workflow run npm.yml -f tag=v0.1.4
+# A pull request that changes them builds and tests the same, but for macOS, of whose runners
+# GitHub has few. `publish` is off until the repository variable NPM_PUBLISH is `on`.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/npm.yml
+      - nodejs/**
+      - rust/Cargo.lock
+      - rust/wcol-nodejs/**
+      - rust/wcol/src/command.rs
+      - rust/wcol/src/query.rs
+      - scripts/third-party-licences.sh
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the release to build the packages of
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+
+jobs:
+  addon:
+    name: add-on (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-x64", "linux-arm64", "win32-x64"]' || '["linux-x64", "linux-arm64", "win32-x64", "darwin-arm64"]') }}
+    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","win32-x64":"windows-2022","darwin-arm64":"macos-15"}')[matrix.platform] }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.TAG && format('refs/tags/{0}', env.TAG) || '' }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          key: ${{ matrix.platform }}
+      # The tag alone names the version.
+      - name: Version
+        if: env.TAG != ''
+        working-directory: nodejs
+        run: npm version --no-git-tag-version "${TAG#v}"
+      # With the C library of glibc 2.28, the oldest that Node.js 22 runs on.
+      - name: Build
+        working-directory: rust
+        run: |
+          rustup show active-toolchain
+          build=(cargo build --release --locked -p wcol-nodejs)
+          if [ "$RUNNER_OS" = Linux ]; then
+            cargo fetch --locked
+            docker run --rm --user "$(id -u):$(id -g)" -e HOME -v "$HOME:$HOME" -w "$PWD" \
+              "quay.io/pypa/manylinux_2_28_$(uname -m):2026.12.19-1" \
+              bash -c 'PATH="$HOME/.cargo/bin:$PATH" exec "$@"' _ "${build[@]}"
+          else
+            "${build[@]}"
+          fi
+      - name: Package
+        run: |
+          scripts/third-party-licences.sh wcol-nodejs > rust/target/release/THIRD-PARTY-LICENSES
+          mkdir packages
+          addon=$(node nodejs/pack.js addon nodejs/node_modules)
+          npm pack --pack-destination packages "$addon"
+          ls -l packages "$addon"
+          echo "ADDON=$addon" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-${{ matrix.platform }}
+          path: packages
+      # The same for every platform, so packed once: a Windows checkout ends its lines with CRLF,
+      # which no other system takes in a command's first line.
+      - name: Package wcol
+        if: matrix.platform == 'linux-x64'
+        run: npm pack --pack-destination "$RUNNER_TEMP" "$(node nodejs/pack.js wcol "$RUNNER_TEMP/packed")"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.platform == 'linux-x64'
+        with:
+          name: npm-wcol
+          path: ${{ runner.temp }}/wcol-*.tgz
+      - name: Exports one symbol, needs glibc 2.28 or older
+        if: runner.os == 'Linux'
+        run: |
+          [ "$(nm -D --defined-only "$ADDON/wcol.node" | awk '{ print $NF }')" = napi_register_module_v1 ]
+          needs=$(objdump -T "$ADDON/wcol.node" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          echo "$needs"
+          [ "$(printf '%s\nGLIBC_2.28\n' "$needs" | sort -V | tail -1)" = GLIBC_2.28 ]
+      - name: Tests
+        run: node --test --test-reporter=spec nodejs/test/*.test.js
+      # An older CPU, emulated, ends the process at any AVX2 instruction: that nothing runs one
+      # before the add-on has looked at the CPU is that this ends with its message.
+      - name: On a CPU without AVX2
+        if: ${{ !cancelled() && env.ADDON && matrix.platform == 'linux-x64' }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y qemu-user
+          on() { cpu=$1; shift; qemu-x86_64 -cpu "$cpu" "$@"; }
+          echo 'int main(void) { __asm__("vpaddd %ymm0, %ymm0, %ymm0"); }' | gcc -x c - -o "$RUNNER_TEMP/avx2"
+          on Haswell "$RUNNER_TEMP/avx2"
+          if on Nehalem "$RUNNER_TEMP/avx2"; then echo 'the emulator runs AVX2'; exit 1; fi
+          asks=(nodejs/cli.js data/hits_subset_500k.parquet 'SELECT COUNT(*), MAX(URL) FROM hits')
+          node=$(command -v node)
+          on Haswell "$node" "${asks[@]}" | tee "$RUNNER_TEMP/haswell"
+          grep '\[\[500000,' "$RUNNER_TEMP/haswell"
+          on Nehalem "$node" "${asks[@]}" 2>&1 | tee "$RUNNER_TEMP/nehalem" || true
+          grep 'WCOL needs a CPU with AVX2' "$RUNNER_TEMP/nehalem"
+      - name: What an answer costs
+        if: ${{ !cancelled() && env.ADDON && github.event_name == 'pull_request' }}
+        run: node nodejs/test/cost.js
+
+  # The packages alone, in an empty folder, on images with nothing else.
+  install:
+    name: install (${{ matrix.platform }})
+    needs: addon
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux-x64, linux-arm64]
+    runs-on: ${{ matrix.platform == 'linux-x64' && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: npm-{wcol,${{ matrix.platform }}}
+          merge-multiple: true
+          path: packages
+      - name: Install
+        run: |
+          mkdir app && cd app && npm init -y > "$RUNNER_TEMP/init"
+          npm install --no-audit --no-fund ../packages/*.tgz
+          npm ls --all
+      - name: Run
+        run: |
+          ask() { docker run --rm -v "$PWD:/repo:ro" -w /repo "$@" 2>&1; }
+          sql='SELECT COUNT(*) FROM hits'
+          for image in node:22-bookworm-slim node:24-slim node:26-slim; do
+            echo "$image"
+            ask "$image" app/node_modules/.bin/wcol data/hits_subset_500k.parquet "$sql" | grep 500000
+          done
+          echo 'glibc 2.28'
+          ask -v "$(dirname "$(dirname "$(command -v node)")"):/node:ro" almalinux:8 \
+            /node/bin/node app/node_modules/wcol/cli.js data/hits_subset_500k.parquet "$sql" | grep 500000
+          echo 'musl'
+          ask node:24-alpine app/node_modules/.bin/wcol data/hits_subset_500k.parquet "$sql" | grep 'WCOL needs glibc'
+
+  # Off. npm takes it from this workflow with no token once each package is there and names the
+  # workflow as its trusted publisher, so each package's first version goes up by hand.
+  publish:
+    if: vars.NPM_PUBLISH == 'on' && github.event_name != 'pull_request'
+    needs: [addon, install]
+    runs-on: ubuntu-24.04
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: npm-*
+          merge-multiple: true
+          path: packages
+      # The add-ons first: `wcol` names them.
+      - run: |
+          for package in packages/wcol-*-*-[0-9]*.tgz packages/wcol-[0-9]*.tgz; do
+            npm publish --access public "./$package"
+          done

@@ -23,7 +23,13 @@ wcol totals.parquet "SELECT RegionID, users FROM hits ORDER BY users DESC LIMIT 
 - `--output FOLDER/`, with a `/` at the end, writes a folder of files, one for each task that writes. With `ORDER BY`, their names are in the order of the rows: `part-00000.parquet` has the first.
 - `--output FOLDER --partition-by COLUMN` writes [a folder for each value](#a-folder-for-each-value).
 
-Nothing is replaced. If the name exists, the command fails and leaves it alone. The name appears only when every file is complete, so a file that is there is whole. The rows, bytes and files written go to standard error, after the time.
+What to expect:
+
+- The name must be new, and the folder it goes in must be there. Nothing is replaced.
+- The name appears only when every file is complete, so a file that is there is whole. If the query fails, or you stop it, nothing is left.
+- The rows, bytes and files written go to standard error, after the time.
+- One file of several gigabytes takes longer than a folder of the same rows. While it is written, it needs disk space for most of them twice.
+- An `ORDER BY` without a `LIMIT` holds all the rows in memory.
 
 ## On Cloudflare
 
@@ -220,6 +226,6 @@ In names, letters, digits and `- _ .` stay as they are, and other characters are
 - **Row groups.** A row group is a slice of rows that a reader can take on its own. From the command it has up to 122,880 rows, and ends earlier once it holds 16 MiB, or less under a small `--memory`. On Cloudflare it has up to 65,536, and ends earlier if a text column in it reaches 2 MiB. To set the rows yourself, use `--target-row-group-rows`, or `"targetRowGroupRows"` in `output`.
 - **Types.** Whole numbers, floats, booleans, text, dates and timestamps keep their types. Times of day, decimals, UUIDs and timestamps [in whole seconds](command.md#dates-kept-as-numbers) cannot be written yet. Such a query is refused.
 - **Compression.** The command compresses with Snappy. Cloudflare does not compress, so its files are larger than those from other writers.
-- **Statistics.** A row group has the lowest and highest value of each column of whole numbers, booleans, dates or timestamps, so a reader can skip the row groups it does not need.
+- **Statistics.** A row group has the lowest and highest value of each column of whole numbers, booleans, dates or timestamps, so a reader can skip the row groups it does not need. Text and floats have none, and neither has a file that Cloudflare joins from several.
 
 A join cannot be written yet.

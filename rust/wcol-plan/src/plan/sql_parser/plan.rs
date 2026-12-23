@@ -27,6 +27,11 @@ mod day;
 mod decimal;
 mod function;
 mod scaled;
+#[cfg(feature = "native")]
+pub(super) use {
+    function::expression,
+    scaled::{literal as decimal_literal, result_scale},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {
@@ -2178,7 +2183,7 @@ pub(super) fn timestamp(text: &str, utc: bool) -> Option<Exact> {
 }
 
 /// Days since 1970-01-01 for an ISO `YYYY-MM-DD` date.
-pub(super) fn date_days(text: &str) -> Option<i64> {
+pub(in crate::plan) fn date_days(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;

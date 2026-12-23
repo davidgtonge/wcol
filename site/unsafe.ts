@@ -31,7 +31,17 @@ const USES: readonly Use[] = [
   {
     what: "Questions to the operating system",
     why: "How much memory the machine has, and how much WCOL has used",
-    files: ["wcol/src/bin/wcol.rs", "wcol/src/usage.rs"],
+    files: ["wcol/src/usable_memory.rs", "wcol/src/usage.rs"],
+  },
+  {
+    what: "Signals such as Ctrl-C",
+    why: "If you stop the command while it writes a file, it first removes the unfinished part",
+    files: ["wcol/src/command.rs"],
+  },
+  {
+    what: "Calls to and from Node.js",
+    why: "Its interface is C. Only the Node.js package has these",
+    files: ["wcol-nodejs/src/napi.rs"],
   },
   {
     what: "Temporary files",

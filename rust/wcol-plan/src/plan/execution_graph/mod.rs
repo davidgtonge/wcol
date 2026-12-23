@@ -116,6 +116,20 @@ pub struct ExecutionTask {
     pub work: Option<TaskWork>,
 }
 
+impl ExecutionTask {
+    /// A task that reads its input edges alone: no source, and no work to take at run time.
+    fn fed_by_edges(id: u32, slot: SlotId, program: TaskProgram) -> Self {
+        Self {
+            id,
+            slot,
+            program,
+            request_count: 0,
+            fetched_bytes: 0,
+            work: None,
+        }
+    }
+}
+
 /// One scan's run-time work: the units planned for it, and the group (the object's source
 /// index) whose scans may take each other's units.
 #[derive(Clone, Debug, PartialEq, Eq)]

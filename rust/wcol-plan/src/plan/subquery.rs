@@ -375,7 +375,7 @@ fn plan_nested(
         }
     }
     let (exec, plan, columns) = match query.from {
-        Reads::Join(_) => plan_join(query, &written, sources, batch_rows, &config)?,
+        Reads::Join(_) => plan_join(query, &written, sources)?.place(batch_rows, &config)?,
         Reads::Table(table) => {
             let table = sources.table(table.0)?;
             let files = table.files();

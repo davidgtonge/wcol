@@ -1778,9 +1778,8 @@ fn range_scans_send_each_row_to_one_range() {
 }
 
 /// The tasks that write a single-file export's shards are its Parquet sinks: a gather's
-/// root or a range sort's range workers, never a hash reducer, which sends on. A hash
-/// export finds none: the node tags a shard export's parts with its reducer's id, not the
-/// shard export task's (`node/reducer.ts`), so a concat over them would miss the parts.
+/// root, a range sort's range workers or a hash export's shard exports, never a hash reducer,
+/// which sends on.
 #[test]
 fn shard_writers_are_the_parquet_sinks() {
     use wcol_plan::plan::execution_graph::parquet_export_shard_task_ids;
@@ -1789,7 +1788,7 @@ fn shard_writers_are_the_parquet_sinks() {
     let group = "SELECT d, COUNT(*) AS c FROM t GROUP BY d";
     for (sql, hints, nodes, writers) in [
         (group, "", 3, 1),
-        (group, r#","hashReducers":2"#, 3, 0),
+        (group, r#","hashReducers":2"#, 3, 2),
         ("SELECT d, p FROM t ORDER BY p, d", "", 2, 2),
         ("SELECT d, p FROM t ORDER BY p, d", "", 3, 2),
     ] {
@@ -1821,9 +1820,6 @@ fn shard_writers_are_the_parquet_sinks() {
             );
             let task = tasks.iter().find(|task| task.id == *id).unwrap();
             assert!(!is_reducer(task), "{sql}: a reducer writes");
-        }
-        if writers == 0 {
-            continue;
         }
         if writers == 1 {
             assert_eq!(shards, [*root_task_id], "{sql}: the gather's root");

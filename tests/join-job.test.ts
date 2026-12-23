@@ -127,6 +127,63 @@ describe("joins of two tables on the coordinator", () => {
     }
   });
 
+  /** The files a completed export published, in a folder of their own, and what its manifest says of each. */
+  async function exported(jobId: string, sql: string, output: Record<string, unknown>, extra: Record<string, unknown>) {
+    const bucket = bucketOf();
+    const jobs = inProcessCluster(bucket);
+    const prefix = `${jobId}/`;
+    const accepted = await jobs.submit(job(jobId, sql, { ...extra, output: { format: "parquet", bucket: "output", prefix, ...output } }));
+    assert.equal(accepted.status, 202, JSON.stringify(accepted.body).slice(0, 500));
+    for (;;) {
+      const status = await jobs.status(jobId);
+      if (status.state === "completed") break;
+      assert.notEqual(status.state, "failed", JSON.stringify(status).slice(0, 500));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const manifest = JSON.parse(new TextDecoder().decode(bucket.objects.get(`${prefix}_manifest.json`))) as {
+      layout: string;
+      parts: { objectKey: string }[];
+    };
+    const paths = manifest.parts.map(({ objectKey }, at) => {
+      const file = path.join(dir, jobId, String(at), objectKey.replace(/^_jobs\/[^/]+\/[^/]+\/[^/]+\//, ""));
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, bucket.objects.get(objectKey)!);
+      return file;
+    });
+    return { ...manifest, paths };
+  }
+
+  for (const [name, sql] of Object.entries(QUERIES)) {
+    it(`exports ${name} as Parquet of DuckDB's rows, whole, spread and as one file`, { timeout: 60_000 }, async () => {
+      const expected = await duckRows(sql, inputs());
+      const ways = { whole: [{}, { maxNodes: 1 }], spread: [{}, SPREAD], single: [{ layout: "single-file" }, SPREAD] } as const;
+      for (const [way, [output, extra]] of Object.entries(ways)) {
+        const { paths } = await exported(`export-${name}-${way}`, sql, output, extra);
+        if (way === "single") assert.equal(paths.length, 1);
+        assert.deepEqual(await duckRows("SELECT * FROM out", { out: paths }), expected, way);
+      }
+    });
+  }
+
+  it("exports the groups of several reducers as one file, of one table too", { timeout: 60_000 }, async () => {
+    const sql = "SELECT customer, COUNT(*) AS n, MAX(code) AS code FROM orders GROUP BY customer";
+    const one = await exported("export-groups", sql, { layout: "single-file", targetFileBytes: 65_536 }, { ...SPREAD, hashReducers: 4 });
+    assert.deepEqual([one.layout, one.paths.length], ["single_file", 1]);
+    assert.deepEqual(await duckRows("SELECT * FROM out", { out: one.paths }), await duckRows(sql, inputs()));
+  });
+
+  it("exports a file from each join task, and a folder for each value", { timeout: 60_000 }, async () => {
+    const sql = "SELECT o.id, c.name, o.amount % 3 AS third FROM orders o LEFT JOIN customers c ON o.customer = c.id";
+    const parts = await exported("export-parts", sql, {}, SPREAD);
+    assert.equal(parts.layout, "partitioned");
+    assert.ok(parts.paths.length > 1, "one join task wrote it all");
+    assert.deepEqual(await duckRows("SELECT * FROM out", { out: parts.paths }), await duckRows(sql, inputs()));
+    const hive = await exported("export-hive", sql, { partitionBy: ["third"] }, SPREAD);
+    assert.equal(hive.layout, "hive");
+    const read = "SELECT id, name, third::INTEGER FROM read_parquet([" + hive.paths.map((file) => `'${file}'`).join(", ") + "], hive_partitioning = true)";
+    assert.deepEqual(await duckRows(read, {}), await duckRows(sql, inputs()));
+  });
+
   it("fails an attempt whose join fails as it sends to reducers, and answers in the next", { timeout: 60_000 }, async () => {
     const jobs = inProcessCluster(bucketOf());
     // Three scans of each table at most, then the join tasks: `n6` is one, on a node.
@@ -144,30 +201,47 @@ describe("joins of two tables on the coordinator", () => {
     assert.deepEqual(sorted(answer.body.rows as unknown[][]), await duckRows(QUERIES.grouped!, inputs()));
   });
 
-  it("spills a join's build rows past the memory it may hold, and answers the same", { timeout: 60_000 }, async () => {
+  /** `sql` over the orders, planned to `output` for one node. */
+  async function planned(sql: string, output: Record<string, unknown>) {
     const [coordinator, bytes] = [await instantiateCoordinatorWasm(), files.get("orders")!];
     const readAt = async (offset: number, length: number) => bytes.slice(offset, offset + length);
-    const sql = "SELECT a.amount, COUNT(*) AS n, SUM(b.id) AS total FROM orders a JOIN orders b ON a.id = b.customer GROUP BY a.amount";
     const footer = await readParquetFooter(readAt, bytes.byteLength);
-    const planned = planJob(coordinator, {
-      body: JSON.stringify({ sources: { orders: { key: "http://example.invalid/orders.parquet" } }, sql, output: { format: "json" } }),
+    const plan = planJob(coordinator, {
+      body: JSON.stringify({ sources: { orders: { key: "http://example.invalid/orders.parquet" } }, sql, output }),
       footers: [{ fileSize: bytes.byteLength, footer }],
       maxNodes: 1,
       batchRows: 1024,
       minBytesPerNode: 1,
     });
-    if (planned.kind !== "json" || planned.graph.kind !== "graph") throw new Error("the join planned no graph");
-    const { graph, rowCap } = planned;
+    if (plan.kind === "model" || plan.graph.kind !== "graph") throw new Error("the join planned no graph");
+    const { graph } = plan;
+    /** What the graph's root wrote, and how many runs its tasks spilled. */
     const run = async (rowMemoryBytes?: number) => {
       const runs = new Map<number, number>();
       const result = await runLocalGraph(graph, readAt, { rowMemoryBytes, onProgress: ({ taskId, spillRuns }) => runs.set(taskId, spillRuns) });
-      const { rows } = JSON.parse(resultJson(coordinator, graph, result.bytes, rowCap)) as { rows: unknown[][] };
-      return { rows: sorted(rows), spillRuns: [...runs.values()].reduce((sum, count) => sum + count, 0) };
+      return { bytes: result.bytes, spillRuns: [...runs.values()].reduce((sum, count) => sum + count, 0) };
     };
+    return { coordinator, graph, run };
+  }
+
+  it("spills a join's build rows past the memory it may hold, and answers the same", { timeout: 60_000 }, async () => {
+    const sql = "SELECT a.amount, COUNT(*) AS n, SUM(b.id) AS total FROM orders a JOIN orders b ON a.id = b.customer GROUP BY a.amount";
+    const { coordinator, graph, run } = await planned(sql, { format: "json" });
     const [held, spilled] = [await run(), await run(0)];
+    const rows = ({ bytes }: { bytes: Uint8Array }) => sorted((JSON.parse(resultJson(coordinator, graph, bytes, 0)) as { rows: unknown[][] }).rows);
     const expected = await duckRows(sql, inputs());
-    assert.deepEqual([held.rows, held.spillRuns], [expected, 0]);
-    assert.deepEqual(spilled.rows, expected);
+    assert.deepEqual([rows(held), held.spillRuns], [expected, 0]);
+    assert.deepEqual(rows(spilled), expected);
     assert.ok(spilled.spillRuns > 0, "the join wrote no runs");
+  });
+
+  it("exports the same rows when the join spills", { timeout: 60_000 }, async () => {
+    const sql = "SELECT a.id, b.id AS other, b.code FROM orders a LEFT JOIN orders b ON a.id = b.customer";
+    const { run } = await planned(sql, { format: "parquet", bucket: "output", prefix: "out/" });
+    const { bytes, spillRuns } = await run(0);
+    const file = path.join(dir, "spilled.parquet");
+    fs.writeFileSync(file, bytes);
+    assert.ok(spillRuns > 0, "the join wrote no runs");
+    assert.deepEqual(await duckRows("SELECT * FROM out", { out: [file] }), await duckRows(sql, inputs()));
   });
 });

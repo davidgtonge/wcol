@@ -45,7 +45,7 @@ wcol people.parquet "SELECT city, joined FROM hits WHERE name = 'Lin'"
 {"columns":["city","joined"],"rows":[["Taipei","2025-07-19"]]}
 ```
 
-This takes little memory, whatever the size of the file: [how little](csv.md#converting-to-parquet).
+This takes little memory, even for a large file: [how little](csv.md#converting-to-parquet).
 
 ## On Cloudflare
 

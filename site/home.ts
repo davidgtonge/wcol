@@ -1,6 +1,7 @@
 /** The home page: what WCOL is good at, each point with its evidence, and the downloads. */
 
-import { GITHUB, LATEST, MAIN, QUICKSTART } from "./pages.ts";
+import { quickstart } from "./docs.ts";
+import { GITHUB, LATEST, MAIN } from "./pages.ts";
 import { type BenchRun, bestScored, type Cell, cellAt, daysOf, type Engine, ENGINES, type Grid, middleStartup, NAME, totalSeconds } from "./results.ts";
 
 const DOWNLOADS = [
@@ -65,7 +66,7 @@ ${[
   point(
     "Runs on Cloudflare",
     "One query spreads over many Durable Objects and reads Parquet straight from R2. Nothing runs between queries. This is the newest part, and still experimental.",
-    `${MAIN}/docs/deploy.md`,
+    "/docs/deploy/",
     "Deploy it",
   ),
   point(
@@ -74,7 +75,7 @@ ${[
     "/playground/",
     "Playground",
   ),
-  point("A 2 MB download", "One small open source program for Linux, Mac and Windows, about 4 MB unpacked, with no server to run.", "/docs/", "Docs"),
+  point("A 2 MB download", "One small open source program for Linux, Mac and Windows, about 4 MB unpacked, with no server to run.", "/docs/install/", "Install it"),
 ].join("\n")}
 </ul>
 
@@ -88,8 +89,8 @@ ${race("Total time with 32 GiB, on 6 cores", plenty!, longest)}
 
 <h2>Try it</h2>
 <p>On Linux, this fetches WCOL and a 60 MB sample file, and runs a query:</p>
-${QUICKSTART}
-<p class="small">On a Mac, use <code>wcol-macos-aarch64</code> in place of <code>wcol-linux-$(uname -m)</code>. If macOS blocks a copy you downloaded with a browser, run <code>xattr -d com.apple.quarantine wcol</code> in its folder.</p>
+${quickstart()}
+<p class="small">For a Mac or Windows, or to build it yourself, see <a href="/docs/install/">Install</a>.</p>
 
 <h2>When WCOL fits</h2>
 <ul>

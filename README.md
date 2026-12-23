@@ -39,8 +39,8 @@ wcol-linux-$(uname -m)/wcol hits_subset_500k.parquet \
 ```
 
 The answer goes to stdout and the time to stderr. The
-[latest release](https://github.com/davidgtonge/wcol/releases/latest) also has WCOL for Macs with
-Apple silicon and for Windows. On x86-64 it needs a CPU with AVX2 (2013 or later), and on Linux
+[latest release](https://github.com/davidgtonge/wcol/releases/latest) also has WCOL for [Macs with
+Apple silicon](docs/install.md#mac) and for [Windows](docs/install.md#windows). On x86-64 it needs a CPU with AVX2 (2013 or later), and on Linux
 glibc 2.35 (Ubuntu 22.04) or newer.
 
 Or install the `wcol` command from source, with Rust and a C compiler:
@@ -55,7 +55,7 @@ wcol file.parquet 'SELECT COUNT(*) FROM t' --table t
 
 A table is called `hits` unless `--table` names it. WCOL uses every core, and at most three
 quarters of the memory, or all but 1 GiB on a machine with more than 4 GiB. `--threads` and
-`--memory` (in bytes) set both. See the [native host notes](docs/native-host.md).
+`--memory` (in bytes) set both. See [the command](docs/command.md).
 
 ## What it runs
 
@@ -64,7 +64,7 @@ and joins of a file with itself. Files are Parquet, uncompressed or with Snappy,
 with ZSTD too. Joins of several files, CSV and Iceberg are on the [roadmap](ROADMAP.md).
 
 [What is supported](https://wcol.dev/docs/#features) lists this for each place WCOL runs, and
-[SQL and job API](docs/job-api.md) has the detail. WCOL is young, and refuses what it cannot run
+[SQL in full](docs/sql.md) has the detail. WCOL is young, and refuses what it cannot run
 with an error.
 
 ## Benchmarks

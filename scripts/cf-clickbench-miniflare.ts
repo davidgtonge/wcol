@@ -14,11 +14,12 @@
 import { createServer } from "node:http";
 import fs from "node:fs";
 import path from "node:path";
-import { Miniflare } from "miniflare";
-import { buildWorkers, coordinatorOut, distDir, LOCAL_COMPATIBILITY, nodeOut } from "./build-workers.ts";
+import type { Miniflare } from "miniflare";
+import { buildWorkers } from "./build-workers.ts";
 import { tsvQueries, UNSUPPORTED } from "./clickbench-catalog.ts";
 import { expectedSql, oracleFor, rowsMatch } from "./clickbench-oracle.ts";
 import { assert, asText, hashPartitions, type JobRecord, jobRows, localDuckDb, ROOT, timedRecord, waitForJob } from "./harness.ts";
+import { localWorkers } from "./local-workers.ts";
 
 const parquet = process.argv[2] ?? path.join(ROOT, "data/hits_subset_500k.parquet");
 const only = (process.env.CLICKBENCH_ONLY ?? "")
@@ -116,54 +117,21 @@ function serveParquet(file: Buffer): Promise<{ url: string; close: () => Promise
 }
 
 function miniflare(): Miniflare {
-  return new Miniflare({
+  return localWorkers(
+    {
+      WCOL_ALLOW_ANONYMOUS: "1",
+      WCOL_MAX_NODES: MAX_NODES,
+      WCOL_MAX_ACTIVE_SCANS: MAX_ACTIVE_SCANS,
+      WCOL_DISPATCH_CONCURRENCY: process.env.WCOL_DISPATCH_CONCURRENCY ?? "32",
+      WCOL_JOB_SYNC_MS: String(QUERY_TIMEOUT_MS),
+      // Unbounded GROUP BYs on the sample print more than the 1 MiB default allows.
+      WCOL_JSON_MAX_BYTES: String(64 * 1024 * 1024),
+      // The sample is served from this process, as a URL source.
+      WCOL_URL_SOURCE_HOSTS: "127.0.0.1",
+    },
     // Exposes the V8 inspector, one target per worker, for heap profiling a query.
-    ...(process.env.MINIFLARE_INSPECTOR_PORT
-      ? { inspectorPort: Number(process.env.MINIFLARE_INSPECTOR_PORT) }
-      : {}),
-    workers: [
-      {
-        name: "wcol-coordinator",
-        modulesRoot: distDir,
-        modules: [
-          { type: "ESModule", path: coordinatorOut },
-          { type: "CompiledWasm", path: path.join(distDir, "wcol_coordinator.wasm") },
-        ],
-        ...LOCAL_COMPATIBILITY,
-        bindings: {
-          WCOL_ALLOW_ANONYMOUS: "1",
-          WCOL_MAX_NODES: MAX_NODES,
-          WCOL_MAX_ACTIVE_SCANS: MAX_ACTIVE_SCANS,
-          WCOL_DISPATCH_CONCURRENCY: process.env.WCOL_DISPATCH_CONCURRENCY ?? "32",
-          WCOL_JOB_SYNC_MS: String(QUERY_TIMEOUT_MS),
-          // Unbounded GROUP BYs on the sample print more than the 1 MiB default allows.
-          WCOL_JSON_MAX_BYTES: String(64 * 1024 * 1024),
-          // The sample is served from this process, as a URL source.
-          WCOL_URL_SOURCE_HOSTS: "127.0.0.1",
-        },
-        durableObjects: {
-          WCOL_COORDINATOR: { className: "WcolCoordinator", useSQLite: true },
-          WCOL_NODE: { className: "WcolNode", scriptName: "wcol-node", useSQLite: true },
-        },
-        r2Buckets: ["OUTPUT"],
-      },
-      {
-        name: "wcol-node",
-        modulesRoot: distDir,
-        modules: [
-          { type: "ESModule", path: nodeOut },
-          { type: "CompiledWasm", path: path.join(distDir, "wcol_node.wasm") },
-        ],
-        ...LOCAL_COMPATIBILITY,
-        durableObjects: {
-          WCOL_NODE: { className: "WcolNode", useSQLite: true },
-          // Hash scans claim their units on the job's coordinator, as in wrangler.node.toml.
-          WCOL_COORDINATOR: { className: "WcolCoordinator", scriptName: "wcol-coordinator" },
-        },
-        r2Buckets: ["OUTPUT"],
-      },
-    ],
-  });
+    process.env.MINIFLARE_INSPECTOR_PORT ? { inspectorPort: Number(process.env.MINIFLARE_INSPECTOR_PORT) } : {},
+  );
 }
 
 async function postJob(mf: Miniflare, body: unknown): Promise<{ status: number; body: JobRecord }> {

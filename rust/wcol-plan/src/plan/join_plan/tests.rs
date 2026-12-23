@@ -6,6 +6,7 @@ use crate::plan::execution_graph::{ExecutionTask, TaskProgram};
 use crate::plan::physical_plan::{HashAggregateConfig, ROWS_PER_REDUCER};
 use crate::plan::query_dispatch::parse_sql;
 use crate::plan::sql_parser::{inline, Names};
+use crate::plan::subquery::{answer_subqueries, Answered};
 use wcol_parquet::open_plan;
 
 /// The feature matrix's `tiny.parquet`: eight rows, `n` repeated and NULL.
@@ -18,13 +19,22 @@ fn tiny() -> Plan {
 /// The graph of `sql`, a JOIN of table `hits`, `footer`, by a host of 4 nodes whose slots
 /// cross by `cross_slot`.
 fn plan(sql: &str, footer: Plan, cross_slot: CrossSlot) -> WcolResult<ExecutionPlan> {
+    plan_on(4, sql, footer, cross_slot)
+}
+
+fn plan_on(
+    max_nodes: u32,
+    sql: &str,
+    footer: Plan,
+    cross_slot: CrossSlot,
+) -> WcolResult<ExecutionPlan> {
     let names = Names::default();
     let written = parse_sql(sql, &names).unwrap();
     let (query, written) = inline(&written, &[]).unwrap();
     let sources = Sources::new("hits", vec!["hits".into()], &[Arc::new(footer)]);
     let config = PhysicalPlannerConfig {
         cross_slot,
-        max_nodes: 4,
+        max_nodes,
         ..PhysicalPlannerConfig::default()
     };
     let (exec, _, _) = plan_join(query, &written, &sources, 8192, &config)?;
@@ -81,6 +91,54 @@ fn each_side_scan_sends_each_join_task_its_partition() {
     {
         assert!(joins.iter().any(|(join, _)| join.id == edge.to));
     }
+}
+
+/// `tiny` as 256 row groups of a million rows, whose integers may all differ.
+fn large() -> Plan {
+    const ROWS: u64 = 1_000_000;
+    let mut footer = tiny();
+    let chunks = std::mem::take(&mut footer.chunks);
+    footer.row_groups = vec![ROWS; 256];
+    footer.rows = 256 * ROWS;
+    for row_group in 0..256 {
+        footer
+            .chunks
+            .extend(chunks.iter().cloned().map(|mut chunk| {
+                chunk.row_group = row_group;
+                chunk.max_i64 = chunk.min_i64.map(|min| min + footer.rows as i64);
+                (chunk.distinct_count, chunk.pages.dictionary) = (None, None);
+                chunk
+            }));
+    }
+    footer
+}
+
+/// A host of more nodes than a join task has input streams for the scans of both sides.
+#[test]
+fn a_join_task_has_an_input_stream_for_each_scan_of_both_sides() {
+    let exec = plan_on(128, SELF_JOIN, large(), CrossSlot::Thread).unwrap();
+    assert_eq!(joins(&exec)[0].1.input_ports(), 2 * MAX_SIDE_SCANS);
+}
+
+/// A JOIN's side takes a scan for each file of a table a step wrote.
+#[test]
+fn a_step_writes_no_more_files_than_a_side_has_scans() {
+    let names = Names::default();
+    let sql = "SELECT COUNT(*) FROM (SELECT n, COUNT(*) AS c FROM hits GROUP BY n) a \
+               JOIN hits b ON a.c = b.n";
+    let mut sources = Sources::new("hits", vec!["hits".into()], &[Arc::new(large())]);
+    let config = PhysicalPlannerConfig {
+        cross_slot: CrossSlot::Thread,
+        max_nodes: 128,
+        ..PhysicalPlannerConfig::default()
+    };
+    let written = parse_sql(sql, &names).unwrap();
+    let step = answer_subqueries(written, &mut sources, &[], 8192, &config).unwrap();
+    let Answered::Next(ExecutionPlan::Graph { tasks, .. }, ..) = step else {
+        panic!("the derived table is a step");
+    };
+    let writes = |task: &&ExecutionTask| matches!(task.program, TaskProgram::Finaliser(_));
+    assert_eq!(tasks.iter().filter(writes).count() as u32, MAX_SIDE_SCANS);
 }
 
 #[test]

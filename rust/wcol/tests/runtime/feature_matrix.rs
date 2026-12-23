@@ -128,6 +128,11 @@ const REFUSED: &[(&str, &[&str])] = &[
         &["S348"],
     ),
     (
+        "a join on an equality that only some branches of an OR have, which compares every pair of \
+         rows",
+        &["MT56"],
+    ),
+    (
         "a GROUP BY of an alias in a query joined to several correlated subqueries: only the \
          table's columns settle whether it is one of them",
         &["S360"],

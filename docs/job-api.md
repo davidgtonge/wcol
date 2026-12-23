@@ -74,7 +74,7 @@ Inner joins of three or more tables run in the order that is estimated, from the
 
 Refused:
 
-- `ON` with no equality, or with it inside an `OR`: every pair of rows would have to be compared.
+- `ON` with no equality, or with it in only some branches of an `OR`: every pair of rows would have to be compared. One in every branch, `(a.k = b.k AND …) OR (a.k = b.k AND …)`, runs.
 - An equality of floats or of two types between the sides.
 - `USING`, `NATURAL`, `ASOF`, `POSITIONAL` and `LATERAL` joins.
 - `SELECT *` of a join.
@@ -98,7 +98,7 @@ The last two are native only, unless the outer query groups by the columns compa
 Refused:
 
 - `ANY`, `ALL` and `(a, b) IN (SELECT …)`.
-- `EXISTS`, or an `IN` that depends on the outer row, inside an `OR`; `EXISTS` in `SELECT` or in a query that joins.
+- `EXISTS`, or an `IN` that depends on the outer row, inside an `OR`; `EXISTS` in `SELECT`.
 - `EXISTS` of an aggregate, or with `OFFSET` or `LIMIT 0`.
 - A value that depends on the outer row by an inequality, or that may be several rows, such as `… ORDER BY id LIMIT 1`.
 - A subquery of a `TIME`, `TIMESTAMP` or `UUID` column.

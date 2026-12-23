@@ -19,7 +19,7 @@ use super::fuse::{
 use super::inline::grouped;
 use super::lift::lift;
 use super::lower::same_name;
-use super::nest_join::nest_join;
+use super::nest_join::{nest_join, rows_apart};
 use super::one_row::one_row;
 use super::over_groups::expressions_apart;
 use super::plan::output_name;
@@ -66,6 +66,7 @@ fn rewrite<'a>(
     outer: &Ctes<'a>,
     names: &'a Names,
 ) -> Result<(), PlanError> {
+    rows_apart(query, names)?;
     one_row(query, outer, names)?;
     for apart in [split, lift, groups_apart] {
         if let Some(apart) = apart(query, names) {

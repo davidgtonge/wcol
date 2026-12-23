@@ -13,8 +13,9 @@ on one of them: 4 vCPUs and 16 GB, on x86-64 (`ubuntu-24.04`) or arm64 (`ubuntu-
 
 ## `check`
 
-Lint and the Rust tests, with the optional `kmeans` feature on as the Wasm builds have it,
-then the native default without it (`npm run test:rust:no-kmeans`: clippy over `wcol-exec`,
+Lint and the Rust tests, with the optional `kmeans` feature on as the Wasm builds have it, and
+with `arrow` ([arrow.md](arrow.md)) for lint and for the tests of memory and of record batches.
+Then the native default without either (`npm run test:rust:no-kmeans`: clippy over `wcol-exec`,
 `wcol-plan` and `wcol`, and `wcol-plan`'s unit tests, one of which checks `CREATE MODEL` is
 refused). Then the native reducer server, the Wasm and Workers build, the typecheck and
 `npm test`. Then `npm run clickbench:local`: the real coordinator and node Workers on

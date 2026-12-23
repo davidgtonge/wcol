@@ -100,7 +100,8 @@ Run `npm run build:browser && npm run serve:browser` after the build to open the
 demo at [localhost:8790](http://localhost:8790/). Drop in a Parquet file or enter its URL.
 
 WCOL is experimental and supports a subset of SQL. See the [SQL and job API](docs/job-api.md),
-[native host notes](docs/native-host.md), and [contributor guidelines](AGENTS.md).
+[native host notes](docs/native-host.md), [WCOL in a Rust program](docs/arrow.md), and
+[contributor guidelines](AGENTS.md).
 
 ## License
 

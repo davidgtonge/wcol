@@ -296,7 +296,7 @@ fn row_ids_are_positions_in_the_file() {
         id,
         expr: ColumnExpr::RowId,
     });
-    scan.program.source.source = 3;
+    scan.program.source.shift(3).unwrap();
     let ScanOutput::Rows(rows) = &mut scan.program.output else {
         panic!("a scan of rows");
     };

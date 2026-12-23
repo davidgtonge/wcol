@@ -18,12 +18,12 @@
 //! `--types` types. A query reads either. A table of CSV has one file.
 //!
 //! The query is planned for the native host on at most `--nodes` scans (default:
-//! `native_job::default_scans`, one a worker up to the host's 128 input streams; a table of more
-//! files takes one a file) and run on `--threads` workers (default: one a core); `--threads 0`
-//! runs the single-thread executor in tier order. A graph runs within `--memory` bytes (default: three quarters of the
-//! memory it may use, or all but 1 GiB past 4 GiB, `budget_of`): refused before any task opens
-//! if its tasks' floors exceed it, and its reducers grow from the rest or spill. `--share N` says
-//! that N such processes run at once: the default workers and budget are then one's share.
+//! `native_job::default_scans`, one a worker up to the host's 128 input streams) and run on
+//! `--threads` workers (default: one a core); `--threads 0` runs the single-thread executor in
+//! tier order. A graph runs within `--memory` bytes (default: three quarters of the memory it may
+//! use, or all but 1 GiB past 4 GiB, `budget_of`): refused before any task opens if its tasks'
+//! floors exceed it, and its reducers grow from the rest or spill. `--share N` says that N such
+//! processes run at once: the default workers and budget are then one's share.
 //!
 //! `--types` reads integer columns as `DATE` (days) or `TIMESTAMP_S` (seconds), as a job's
 //! source `types` do: a file such as ClickBench's stores them without a logical type. It reads a

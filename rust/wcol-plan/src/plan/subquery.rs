@@ -16,9 +16,7 @@ use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::take_footers;
 use crate::plan::join_plan::plan_join;
-use crate::plan::physical_plan::{
-    CrossSlot, GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan, MAX_SCANS,
-};
+use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan};
 use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error};
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
@@ -33,6 +31,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::finalise::json::{cell, Print, ResultColumn};
+use wcol_parquet::Plan;
 
 /// The most a subquery's values may take compiled as an IN list ([`wcol_predicate::in_bytes`]),
 /// which every scan that tests them holds, and its floor counts: 65,536 numbers, fewer texts.
@@ -51,6 +50,9 @@ pub struct Sources {
     tables: Vec<SourceTable>,
     /// How many of the objects are the job's own, the first.
     own: usize,
+    /// The places of those the host has none for: each, of no rows, stands for a table of the
+    /// job's that has no data files.
+    unhosted: Vec<usize>,
 }
 
 /// How many integers there are from the least to the greatest of column `leaf` in `files`, where
@@ -99,6 +101,19 @@ impl Sources {
             places: start..self.own,
             numbers: Vec::new(),
         });
+    }
+
+    /// The job's next table, `table`, which has no data files, and `columns`' schema: a footer of
+    /// no rows.
+    pub fn add_empty(&mut self, table: &str, columns: Plan) {
+        self.unhosted.push(self.files.len());
+        let file = TableFile::Parquet(Arc::new(columns));
+        self.add_own(table, vec![(table.to_string(), file)]);
+    }
+
+    /// Where the host lists the object at `place`, or the next it lists.
+    fn hosted(&self, place: usize) -> usize {
+        place - self.unhosted.partition_point(|&unhosted| unhosted < place)
     }
 
     /// What a query's rewrites know of the job's own tables.
@@ -152,24 +167,6 @@ impl Sources {
         TableFiles::of(&self.files[places])
     }
 
-    /// The scan nodes a plan over the objects at `places` takes at most, of `max_nodes`. A scan
-    /// reads one object, so a table of more objects takes one each, up to `most`, the input
-    /// streams of the task that reads them all: a step's, which are as many as the tasks that
-    /// wrote them, and on the native host, whose nodes are only tasks, the job's own too.
-    pub fn nodes(
-        &self,
-        places: &Range<usize>,
-        max_nodes: u32,
-        most: u32,
-        cross_slot: CrossSlot,
-    ) -> u32 {
-        if self.is_own(places) && cross_slot != CrossSlot::Thread {
-            return max_nodes.min(most);
-        }
-        let objects = u32::try_from(places.len()).unwrap_or(u32::MAX);
-        max_nodes.max(objects).min(most)
-    }
-
     /// The table nested query `id` wrote of its `columns`, from `step`, the footers its
     /// host read of the objects it kept: its name. Its next objects, where the step before this
     /// one wrote it too.
@@ -199,20 +196,23 @@ impl Sources {
     }
 }
 
-/// `exec`'s scans reading the objects of their table where they stand among a job's, the first
-/// at `start`: planned over that table's alone, they read from 0.
-pub(crate) fn shift_sources(exec: &mut ExecutionPlan, start: usize) -> WcolResult<()> {
+/// `exec`'s scans reading the objects of their table, at `places`, where they stand among a
+/// job's: planned over that table's alone, they read from 0.
+pub(crate) fn shift_sources(
+    exec: &mut ExecutionPlan,
+    sources: &Sources,
+    places: &Range<usize>,
+) -> WcolResult<()> {
+    let start = sources.hosted(places.start);
     let ExecutionPlan::Graph { tasks, .. } = exec else {
         return Ok(());
     };
-    let start = u16::try_from(start).map_err(|_| "more than 65536 source objects")?;
     for task in tasks {
         if let TaskProgram::Scan(scan) = &mut task.program {
-            let source = scan.source.source.checked_add(start);
-            scan.source.source = source.ok_or("more than 65536 source objects")?;
+            scan.source.shift(start)?;
         }
         if let Some(work) = &mut task.work {
-            work.group += u32::from(start);
+            work.group += start as u32;
         }
     }
     Ok(())
@@ -381,14 +381,12 @@ fn plan_nested(
         Reads::Table(table) => {
             let places = sources.read(table.0)?;
             let files = sources.files(places.clone());
-            config.max_nodes =
-                sources.nodes(&places, config.max_nodes, MAX_SCANS, config.cross_slot);
             let numbers = sources.numbers(table.0);
             let planned = plan_inlined(query, &written, files.leaves()?, numbers)?;
             let output = planned.1.clone();
             let (mut exec, plan, results) =
                 plan_logical_job(planned, files, config.max_nodes, batch_rows, &config)?;
-            shift_sources(&mut exec, places.start)?;
+            shift_sources(&mut exec, sources, &places)?;
             (exec, plan, StepColumns::new(results, &output))
         }
     };
@@ -538,35 +536,6 @@ fn refused(why: impl Into<String>) -> WcolError {
 mod tests {
     use super::*;
     use crate::plan::sql_parser::parse_sql_v0;
-    use wcol_parquet::Plan;
-
-    /// A table of more files than the job's nodes takes a scan a file on the native host, up to
-    /// what its reader takes; elsewhere only a table a step wrote does.
-    #[test]
-    fn a_table_of_many_files_takes_a_scan_for_each() {
-        let empty = Arc::new(Plan {
-            rows: 0,
-            leaves: Vec::new(),
-            row_groups: Vec::new(),
-            chunks: Vec::new(),
-            min_bytes: Default::default(),
-            max_bytes: Default::default(),
-        });
-        let mut sources = Sources::default();
-        for (table, files) in [("a", 1), ("b", 70)] {
-            let file = (String::new(), TableFile::Parquet(Arc::clone(&empty)));
-            sources.add_own(table, vec![file; files]);
-        }
-        // A step's objects follow the job's own.
-        let (one, many, step) = (0..1, 1..71, 71..111);
-        assert!(sources.is_own(&many) && !sources.is_own(&step));
-        let nodes = |places, most, cross_slot| sources.nodes(places, 8, most, cross_slot);
-        assert_eq!(nodes(&one, MAX_SCANS, CrossSlot::Thread), 8);
-        assert_eq!(nodes(&many, MAX_SCANS, CrossSlot::Thread), 70);
-        assert_eq!(nodes(&many, 64, CrossSlot::Thread), 64);
-        assert_eq!(nodes(&many, MAX_SCANS, CrossSlot::DoRpcWcs), 8);
-        assert_eq!(nodes(&step, MAX_SCANS, CrossSlot::DoRpcWcs), 40);
-    }
 
     /// More than one row for a value is the request's mistake without FROM, as it is with one.
     #[test]

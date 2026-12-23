@@ -135,6 +135,38 @@ These are at the end of `cloudflare/wrangler.toml`. Deploy again after a change.
 
 A value that WCOL cannot read makes every query fail with a message that names the setting.
 
+## Iceberg catalogs
+
+Jobs can read [Iceberg tables](job-api.md#iceberg-tables) from R2 Data Catalog, or from another REST catalog whose tables are in R2. To set one up:
+
+1. Add the bucket of the tables to both `wrangler` files. Its `binding` starts with `R2_`:
+
+   ```toml
+   [[r2_buckets]]
+   binding = "R2_LAKE"
+   bucket_name = "my-lake"
+   ```
+
+2. Name the catalog at the end of `cloudflare/wrangler.toml`, here `main`. `buckets` lists each bucket with its binding, in lower case and without `R2_`:
+
+   ```toml
+   WCOL_ICEBERG_CATALOGS = '{ "main": { "uri": "https://catalog.cloudflarestorage.com/ACCOUNT-ID/my-lake", "warehouse": "ACCOUNT-ID_my-lake", "buckets": { "my-lake": "lake" } } }'
+   ```
+
+3. Paste a token that may read the catalog. The secret's name ends in the catalog's:
+
+   ```sh
+   npx wrangler secret put WCOL_ICEBERG_TOKEN_MAIN --config cloudflare/wrangler.toml
+   ```
+
+4. Deploy:
+
+   ```sh
+   npm run deploy
+   ```
+
+A job can also read plain files from such a bucket, as `"bucket": "lake"`. WCOL writes only to `output`.
+
 ## Get a newer version
 
 ```sh

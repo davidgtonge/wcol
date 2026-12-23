@@ -27,7 +27,7 @@ The node Wasm has no planner, so it stays small. The coordinator Wasm can scan t
    - **Hash windows.** Scans send each row by a hash of the columns all the query's windows partition by, to one of several window tasks, and one root sorts and limits what they compute. Native only.
    - **Parts.** An unordered Parquet export: each scan writes its own part.
    - **Range sort.** A sorted Parquet export on several nodes: scans split their rows by key range, and each range's worker sorts and writes its slice.
-5. The coordinator runs the graph. Scans claim row groups at run time. The planner deals each scan a queue of units by cost, heaviest first, and every claim hands out the front of the fullest queue in the scan's group (its own on a tie). Heavy units start early on whichever scan has room, and the last units handed out are the lightest, so a slow scan finishes on light work. A row top-k's scan instead queues its units by the best first key their footer statistics allow, best first, and gives its scanner one row group until its first bound: the bound tightens on its first units, and the scan passes over unread every later row group whose statistics leave no row the bound keeps.
+5. The coordinator runs the graph. Scans claim row groups at run time. The planner deals each scan a queue of units by cost, heaviest first, and every claim hands out the front of the fullest queue in the scan's group (its own on a tie). Heavy units start early on whichever scan has room, and the last units handed out are the lightest, so a slow scan finishes on light work. Only scans of one same file share units: a table of more files than scans is split into runs of row groups by cost, and each scan reads its own run, which may span files. A row top-k's scan instead queues its units by the best first key their footer statistics allow, best first, and gives its scanner one row group until its first bound: the bound tightens on its first units, and the scan passes over unread every later row group whose statistics leave no row the bound keeps.
 6. The finalizer sorts, limits and formats. A `json` job answers inline if it finishes within the sync budget, and otherwise stores the result in R2 for `GET /jobs/{id}`. Parquet output is committed by publishing a manifest.
 
 ## Inside a task
@@ -55,6 +55,7 @@ rust/
   wcol-data/       batches, column views, dictionaries, masks, the catalog, the WCS wire
   wcol-predicate/  predicate compile and filter kernels
   wcol-parquet/    the Sans-I/O scanner, the footer plan, the Parquet writer
+  wcol-iceberg/    an Iceberg table's metadata: its columns, data files and deletes
   wcol-aggregate/  the group table, aggregates and sketches, the combiner, partial frames, spill
   wcol-exec/       the stream pool (transport), its tasks (scan, reduce, finalise, row sinks),
                    their programs, the kernels they call, and the Wasm exports (ffi)

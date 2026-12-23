@@ -46,6 +46,7 @@ fn sample_meta() -> ParquetMetadataCatalog {
                     chunk(0, 1, 128),
                     chunk(1, 1, 192),
                 ],
+                deleted: Vec::new(),
             }],
         }],
     }
@@ -116,7 +117,7 @@ fn each_scan_reads_its_own_row_groups_then_those_it_may_claim() {
             assert_eq!(chunk.dict_encoded, chunk.column == 1);
         }
     }
-    let scans = node_scans(&plan.scans, &["other", "hits.parquet"], &|_, _, _| 0).unwrap();
+    let scans = node_scans(&plan.scans, &|_, _, _| 0).unwrap();
     assert_eq!(scans.len(), 2);
     let units = vec![
         ClaimUnit {
@@ -129,7 +130,6 @@ fn each_scan_reads_its_own_row_groups_then_those_it_may_claim() {
         },
     ];
     for (scan, others) in scans.iter().zip(own.iter().rev()) {
-        assert_eq!(scan.source, 1);
         assert_eq!(scan.claim_units, units);
         assert_eq!(scan.groups[1..], others[..]);
     }
@@ -137,11 +137,10 @@ fn each_scan_reads_its_own_row_groups_then_those_it_may_claim() {
         (row_groups(&scans[0].groups), row_groups(&scans[1].groups)),
         (vec![0, 1], vec![1, 0])
     );
-    assert!(node_scans(&plan.scans, &["other"], &|_, _, _| 0).is_err());
 }
 
-/// A scan of `object`'s row groups `groups`, one chunk each, fetched as `fetches` join them.
-fn scan_of(object: &str, groups: std::ops::Range<u32>, fetches: &[&[u32]]) -> Scan {
+/// A scan of object `source`'s row groups `groups`, one chunk each, fetched as `fetches` join them.
+fn scan_of(source: u16, groups: std::ops::Range<u32>, fetches: &[&[u32]]) -> Scan {
     let chunk = IngestGroupChunk {
         column: 0,
         offset: 0,
@@ -154,12 +153,13 @@ fn scan_of(object: &str, groups: std::ops::Range<u32>, fetches: &[&[u32]]) -> Sc
         int_range: None,
     };
     Scan {
-        object_id: object.to_string(),
         groups: groups
             .map(|row_group| IngestGroup {
+                source,
                 row_group,
                 rows: 50,
                 chunks: vec![chunk.clone()],
+                deleted: Default::default(),
             })
             .collect(),
         fetches: fetches
@@ -172,18 +172,29 @@ fn scan_of(object: &str, groups: std::ops::Range<u32>, fetches: &[&[u32]]) -> Sc
     }
 }
 
+/// Only scans of one object alone share its units: one that reads a file's end and the next's
+/// start scans its own row groups.
 #[test]
-fn a_scan_reads_one_object_at_its_index_in_the_jobs_objects() {
-    let objects = ["t#0", "t#1", "t#2"];
-    let source =
-        |object, objects: &[&str]| source_of(NodeId(0), &scan_of(object, 0..1, &[]), objects);
-    assert_eq!(source("t#2", &objects), Ok(2));
-    assert!(source("t#1", &objects[..1]).is_err());
+fn a_scan_of_several_objects_claims_nothing() {
+    let mut across = scan_of(0, 4..5, &[]);
+    across.groups.extend(scan_of(1, 0..2, &[]).groups);
+    let planned = BTreeMap::from([
+        (NodeId(0), scan_of(0, 0..2, &[])),
+        (NodeId(1), scan_of(0, 2..4, &[])),
+        (NodeId(2), across.clone()),
+    ]);
+    let scans = node_scans(&planned, &|_, _, _| 1).unwrap();
+    assert_eq!(scans[2].groups, across.groups);
+    assert!(scans[2].claim_units.is_empty() && scans[2].own_units.is_empty());
+    for scan in &scans[..2] {
+        let ids: Vec<u32> = scan.claim_units.iter().map(|unit| unit.id).collect();
+        assert_eq!((ids, scan.own_units.len()), (vec![0, 1, 2, 3], 2));
+    }
 }
 
 #[test]
 fn a_table_of_no_row_groups_scans_nothing_on_the_first_slot() {
-    let scans = node_scans(&BTreeMap::new(), &["t"], &|_, _, _| 0).unwrap();
+    let scans = node_scans(&BTreeMap::new(), &|_, _, _| 0).unwrap();
     let [scan] = &scans[..] else {
         panic!("{scans:?}");
     };
@@ -197,13 +208,13 @@ fn scans_of_one_object_share_a_unit_catalog_and_are_dealt_their_own_by_cost() {
     // Scan 0 holds row groups 0..4; one fetch serves 1 and 2, so they form one unit.
     // Scan 1 holds 4..6.
     let planned = BTreeMap::from([
-        (NodeId(0), scan_of("t", 0..4, &[&[0], &[1, 2], &[3]])),
-        (NodeId(1), scan_of("t", 4..6, &[&[4], &[5]])),
+        (NodeId(0), scan_of(0, 0..4, &[&[0], &[1, 2], &[3]])),
+        (NodeId(1), scan_of(0, 4..6, &[&[4], &[5]])),
     ]);
     // By cost: 3 (9), 0 (5), {1, 2} (4), 4 (1), 5 (1). Dealt 0, 1, 1, 0, 0: each scan
     // starts on a heavy unit, though scan 0 planned all three.
-    let cost = |_: &str, row_group: u32, _: u32| [5, 2, 2, 9, 1, 1][row_group as usize];
-    let scans = node_scans(&planned, &["t"], &cost).unwrap();
+    let cost = |_: u16, row_group: u32, _: u32| [5, 2, 2, 9, 1, 1][row_group as usize];
+    let scans = node_scans(&planned, &cost).unwrap();
     let units = |scan: &NodeScan| -> Vec<Vec<u32>> {
         scan.claim_units
             .iter()
@@ -236,7 +247,6 @@ const SIZED: ScannerSettings = ScannerSettings {
 fn source() -> ScanSource {
     let plan = grouped_plan(&[NodeId(0)]);
     ScanSource {
-        source: 0,
         input: ScanInput::Parquet(RowGroups {
             groups: plan.scans[&NodeId(0)].groups[..1].to_vec(),
             scan: SIZED,
@@ -469,9 +479,11 @@ fn top_k_scan(keys: Vec<SortKey>) -> ScanProgram {
     };
     let groups = (0..4)
         .map(|row_group| IngestGroup {
+            source: 1,
             row_group,
             rows: 10,
             chunks: vec![chunk(0), chunk(1)],
+            deleted: Default::default(),
         })
         .collect();
     let unit = |id, row_groups: &[u32]| ClaimUnit {
@@ -482,7 +494,6 @@ fn top_k_scan(keys: Vec<SortKey>) -> ScanProgram {
         batch_rows: 1024,
         catalog: Vec::new(),
         source: ScanSource {
-            source: 0,
             input: ScanInput::Parquet(RowGroups {
                 groups,
                 scan: SIZED,
@@ -499,8 +510,9 @@ fn top_k_scan(keys: Vec<SortKey>) -> ScanProgram {
     }
 }
 
-/// Column 1's footer bounds by row group: 50..=59, 10..=19, none, and 30..=39.
-fn bounded_chunks() -> Vec<ChunkMeta> {
+/// Two objects of four row groups. Column 1's footer bounds in the second, which the scan reads:
+/// 50..=59, 10..=19, none, and 30..=39; in the first, all 0..=1.
+fn bounded_objects() -> Vec<ParquetObject> {
     let chunk = |column, row_group, int_range| ChunkMeta {
         column,
         row_group,
@@ -515,8 +527,16 @@ fn bounded_chunks() -> Vec<ChunkMeta> {
         int_range,
     };
     let ranges = [Some((50, 59)), Some((10, 19)), None, Some((30, 39))];
-    (0..4)
-        .flat_map(|g| [chunk(0, g, Some((0, 9))), chunk(1, g, ranges[g as usize])])
+    [[Some((0, 1)); 4], ranges]
+        .into_iter()
+        .enumerate()
+        .map(|(at, ranges)| ParquetObject {
+            object_id: format!("t#{at}"),
+            chunks: (0..4)
+                .flat_map(|g| [chunk(0, g, Some((0, 9))), chunk(1, g, ranges[g as usize])])
+                .collect(),
+            deleted: Vec::new(),
+        })
         .collect()
 }
 
@@ -533,7 +553,7 @@ fn a_top_k_scan_carries_its_first_keys_bounds_and_claims_its_best_units_first() 
             .collect()
     };
     let mut ascending = top_k_scan(vec![key(1), key(0)]);
-    top_k_ranges(&mut ascending, &bounded_chunks());
+    top_k_ranges(&mut ascending, &bounded_objects());
     assert_eq!(
         ranges_of(&ascending, 1),
         [Some((50, 59)), Some((10, 19)), None, Some((30, 39))]
@@ -547,7 +567,7 @@ fn a_top_k_scan_carries_its_first_keys_bounds_and_claims_its_best_units_first() 
         descending: true,
         ..key(1)
     }]);
-    top_k_ranges(&mut descending, &bounded_chunks());
+    top_k_ranges(&mut descending, &bounded_objects());
     let mut units = vec![3, 1, 0];
     best_units_first(&mut units, &descending);
     assert_eq!(units, [0, 3, 1]);
@@ -556,14 +576,14 @@ fn a_top_k_scan_carries_its_first_keys_bounds_and_claims_its_best_units_first() 
         nulls_first: true,
         ..key(1)
     }]);
-    top_k_ranges(&mut nulls_first, &bounded_chunks());
+    top_k_ranges(&mut nulls_first, &bounded_objects());
     assert_eq!(ranges_of(&nulls_first, 1), [None; 4]);
     // A scan with no top-k keeps its units in order, and carries no bounds.
     let mut rows = top_k_scan(vec![key(1)]);
     if let ScanOutput::Rows(rows) = &mut rows.output {
         rows.keep = Keep::All;
     }
-    top_k_ranges(&mut rows, &bounded_chunks());
+    top_k_ranges(&mut rows, &bounded_objects());
     assert_eq!(ranges_of(&rows, 1), [None; 4]);
     let mut units = vec![0, 1, 3];
     best_units_first(&mut units, &rows);

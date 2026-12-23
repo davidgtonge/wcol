@@ -20,7 +20,8 @@ thread_local! {
 }
 
 /// A `POST /jobs` body (UTF-8 JSON) → `{"kind":..,"sources":[..]}`: the objects whose footers
-/// [`wcol_plan_job`] needs, in order. Output at [`wcol_plan_output_ptr`].
+/// [`wcol_plan_job`] needs, in order, and the Iceberg tables whose data files are. Output at
+/// [`wcol_plan_output_ptr`].
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_job_sources(ptr: *const u8, len: u32) -> u32 {
     // SAFETY: the host's request, lent for the call.
@@ -34,10 +35,26 @@ pub unsafe extern "C" fn wcol_job_sources(ptr: *const u8, len: u32) -> u32 {
         ));
     };
     match crate::plan::job_plan::job_sources(body) {
-        Ok((job, sources)) => set_plan_output(
-            crate::plan::job_plan::job_sources_json(&job.request, &sources).into_bytes(),
-        ),
+        Ok((job, _)) => {
+            set_plan_output(crate::plan::job_plan::job_sources_json(&job.request).into_bytes())
+        }
         Err(err) => fail(err.context("job")),
+    }
+}
+
+/// A job's JSON body as bytes, a `u32`, which of its Iceberg tables, then that table's metadata
+/// files read so far, a `u32` count then each one's bytes, → what to read next, or the table
+/// ([`read_table_wire`](crate::plan::iceberg_table::read_table_wire)), as JSON at
+/// [`wcol_plan_output_ptr`].
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub unsafe extern "C" fn wcol_iceberg_table(ptr: *const u8, len: u32) -> u32 {
+    // SAFETY: the host's request, lent for the call.
+    let Some(input @ [_, ..]) = (unsafe { bytes_at(ptr, len) }) else {
+        return fail("empty table metadata request");
+    };
+    match crate::plan::iceberg_table::read_table_wire(input) {
+        Ok(read) => set_plan_output(read.into_bytes()),
+        Err(err) => fail(err.context("iceberg table")),
     }
 }
 
@@ -87,12 +104,13 @@ pub extern "C" fn wcol_plan_output_ptr() -> *const u8 {
 
 /// C ABI exports. The `wcol` cdylib copies this into a `#[used]` static so the linker
 /// keeps the symbols when this crate is only an rlib dependency.
-pub const EXPORTED_FFI_LEN: usize = 4;
+pub const EXPORTED_FFI_LEN: usize = 5;
 
 pub static EXPORTED_FFI: [FfiSymbol; EXPORTED_FFI_LEN] = [
     FfiSymbol::of(wcol_plan_output_ptr as *const ()),
     FfiSymbol::of(wcol_job_sources as *const ()),
     FfiSymbol::of(wcol_plan_job as *const ()),
+    FfiSymbol::of(wcol_iceberg_table as *const ()),
     FfiSymbol::of(wcol_concat_program as *const ()),
 ];
 

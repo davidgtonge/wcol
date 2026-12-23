@@ -44,10 +44,29 @@ A job reads one table or several. `CREATE MODEL`, and a Parquet output without `
 - `{ "bucket": "output", "key": "hits.parquet" }` is one file. `output` is always the bucket's name here: it stands for the R2 bucket that you deployed with.
 - `{ "bucket": "output", "keys": ["a.parquet", "b.parquet"] }` is several files with the same columns, read as one table. List each file. There are no wildcards.
 - `{ "key": "https://…" }` is a file at a URL. This is off until you [allow the host](deploy.md#settings).
+- `{ "iceberg": { "catalog": "main", "namespace": "sales", "table": "orders" } }` is an [Iceberg table](#iceberg-tables).
 
 In a shell, a query with text in single quotes ends the quotes around the request. Put the request in a file then, and send it with `-d @job.json`.
 
 If a file keeps [dates as plain numbers](command.md#dates-kept-as-numbers), say so in its source, with `"types": { "EventDate": "DATE", "EventTime": "TIMESTAMP_S" }`.
+
+## Iceberg tables
+
+First [set up the catalog](deploy.md#iceberg-catalogs). A request then names it, and never holds its address or token. `namespace` is a name, or a list of names if one is inside another, with the outermost first.
+
+A job reads the table as it was when the job was sent:
+
+- Rows that were deleted are left out, whether by deletion vectors or by position-delete files.
+- A column that was renamed has its new name in every file. One that was added later is `NULL` in older files.
+- Data files that the `WHERE` rules out are not read, if it compares whole numbers, dates, times or timestamps. A query with a subquery or a join opens every file first.
+
+WCOL refuses a table that it cannot read in full, and says why:
+
+- It has equality deletes, or more than 4,194,304 deleted rows. Compacting the table removes them.
+- A data file is not Parquet, is encrypted, has no field ids, or is in a bucket that the catalog's settings do not list.
+- A column's type was widened after some files were written, or older files need its default value.
+
+A nested column is refused only if the query reads it.
 
 ## Follow a job
 
@@ -197,7 +216,6 @@ curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
 
 - A JSON answer stops at 1000 rows and says `"truncated": true`. Set `"rowCap"` in `output` for more, or to `0` for all.
 - A JSON answer can be 1 MiB. Ask for [Parquet](transform.md) if yours is larger.
-- A job reads at most 32 files, because each needs a scan of its own.
 - A name of a file in the bucket can have letters, digits and `. _ = % - /`, and no spaces.
 - Finished jobs are not removed. Their records stay until you delete them.
 

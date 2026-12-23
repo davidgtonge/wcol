@@ -249,6 +249,7 @@ fn answer(
         batch_rows,
         job,
         files: vec![TableFile::Parquet(footer.clone())],
+        iceberg: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     };

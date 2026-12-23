@@ -20,7 +20,9 @@ use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::csv::CsvFile;
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::execution_graph::{ExecutionEdge, RootOutputKind};
-use wcol_plan::plan::job::{Job, JobRequest, NamedObject, ObjectLocation, PlannerHints};
+use wcol_plan::plan::job::{
+    Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
+};
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TableFile, TaskProgram};
 
@@ -168,7 +170,7 @@ impl<'a> NativeTable<'a> {
         let file = |at| ObjectLocation::Url(format!("http://x/{}/{at}.parquet", self.name));
         NamedObject {
             table: self.name.into(),
-            locations: (0..self.files).map(file).collect(),
+            location: TableLocation::Objects((0..self.files).map(file).collect()),
             types: self.types.clone(),
         }
     }

@@ -50,12 +50,8 @@ pub enum PlanError {
     InconsistentRows { object: String, row_group: u32 },
     #[error("byte range overflows")]
     Overflow,
-    #[error("column chunk length must be non-zero")]
-    EmptyRange,
     #[error("{0}")]
     Unsupported(&'static str),
-    #[error("a table of {files} files takes a scan for each, and may take {scans} scans here")]
-    TooManyFiles { files: usize, scans: u32 },
     #[error("{0}")]
     Aggregates(String),
     #[error("range sort boundary planning failed: {0}")]
@@ -81,6 +77,7 @@ use fetch::*;
 use shape::*;
 pub(crate) use shape::{rows_kept, smallest_groups};
 pub use shape::{HashKeys, Merge, Shape, Sink};
+pub(crate) use units::no_row_can_pass;
 use units::*;
 use wcol_exec::program::compute::Computed;
 
@@ -129,22 +126,19 @@ pub struct ScanPlan {
     pub estimated_group_bytes: GroupBytes,
 }
 
-/// What one node's scan reads: row groups of one object, and the planner's model of fetching
-/// them.
+/// What one node's scan reads: row groups, of one object or several, and the planner's model of
+/// fetching them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scan {
-    /// The object its row groups are in.
-    pub object_id: String,
     /// Its row groups in placement order, each with a read of every column chunk it decodes.
     pub groups: Vec<IngestGroup>,
-    /// Its reads coalesced into ranged GETs, in offset order, as the scanner coalesces its own
-    /// with the same settings. They join row groups into claim units, and give the node's
-    /// request count and fetched bytes.
+    /// Its reads coalesced into ranged GETs, in object and offset order, as the scanner
+    /// coalesces its own with the same settings. They join row groups into claim units, and give
+    /// the node's request count and fetched bytes.
     pub fetches: Vec<Fetch>,
 }
 
-/// One modelled ranged GET of a scan's object: its bytes, and the row groups whose chunks it
-/// serves.
+/// One modelled ranged GET of an object: its bytes, and the row groups whose chunks it serves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fetch {
     pub length: u64,
@@ -189,12 +183,11 @@ pub fn lower_to_physical(
     Ok(WcolPhysicalPlan::Scans(plan))
 }
 
-/// `logical` over the CSV file `object_id`, of `splits`, each one's bytes and about its rows: a
-/// split is placed as a row group is, and none is left out, as nothing says what it holds.
+/// `logical` over a CSV file of `splits`, each one's bytes and about its rows: a split is placed
+/// as a row group is, and none is left out, as nothing says what it holds.
 #[cfg(feature = "csv")]
 pub fn lower_splits(
     logical: &WcolLogicalPlan,
-    object_id: &str,
     splits: impl Iterator<Item = (u64, u64)>,
     metadata: &ParquetMetadataCatalog,
     nodes: &[NodeId],
@@ -203,9 +196,10 @@ pub fn lower_splits(
     check_placed(logical, nodes, config)?;
     let unit = |(split, (bytes, rows))| Unit {
         node: NodeId(0),
-        object_id: object_id.to_string(),
+        source: 0,
         row_group: split,
         rows,
+        deleted: Default::default(),
         chunks: Vec::new(),
         origin: u64::from(split),
         weight: bytes,
@@ -268,15 +262,9 @@ fn place_units(
     let cap = (nodes.len() as u32).min(config.max_nodes).max(1);
     let mut capped = config.clone();
     capped.max_nodes = cap;
-    // A scan node reads one object (its fetch and decode state is keyed by offset in that
-    // object), so a table of several objects needs at least one node per object.
-    let objects = object_count(&units);
-    if objects > cap as usize {
-        return Err(PlanError::TooManyFiles {
-            files: objects,
-            scans: cap,
-        });
-    }
+    // An object gets a node of its own while there are enough: the scans of one object balance
+    // at run time, which those of several do not.
+    let objects = object_count(&units).min(cap as usize);
     let count = (planned_node_slots(planned_bytes, &capped) as usize).max(objects);
     let placed: Vec<NodeId> = nodes.iter().copied().take(count).collect();
     let nodes = placed.as_slice();

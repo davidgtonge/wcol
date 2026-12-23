@@ -30,8 +30,8 @@ ClickBench has a language model write new queries over its data, so that no engi
 
 ## 5. Read Iceberg tables directly
 
-- **Today:** WCOL reads the Parquet files it is given.
-- **Next:** find a table's files from its Iceberg metadata, for a chosen snapshot, and skip files by partition and column statistics. Then changed schemas and deleted rows. Reading comes first, writing later.
+- **Today:** on Cloudflare, a job can name a table in a REST catalog whose files are in R2. It reads the current snapshot, with renamed and added columns and without deleted rows, and skips files by column statistics.
+- **Next:** the same on your machine and from S3, a chosen snapshot, skipping by partition, equality deletes and widened columns. Reading comes first, writing later.
 - **Done when:** a query can name an Iceberg table in object storage or a REST catalog, and gives the same answer as another engine, deleted rows included.
 
 ## 6. Run dbt models

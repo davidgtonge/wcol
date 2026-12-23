@@ -1,0 +1,57 @@
+{
+ "names": {
+  "s3://warehouse/db/events/metadata/00007-96088d54-9c8d-4dbb-a104-c39006e88e4a.metadata.json": "metadata.json",
+  "s3://warehouse/db/events/metadata/snap-1874013136939914530-0-62422afc-ab28-40b4-9943-422fe0796be9.avro": "manifest-list.avro",
+  "s3://warehouse/db/events/metadata/62422afc-ab28-40b4-9943-422fe0796be9-m1.avro": "manifest-0.avro",
+  "s3://warehouse/db/events/metadata/62422afc-ab28-40b4-9943-422fe0796be9-m0.avro": "manifest-1.avro",
+  "s3://warehouse/db/events/metadata/4e80cc49-66dd-43c6-841d-6f0e491ffd71-m0.avro": "manifest-2.avro",
+  "s3://warehouse/db/events/metadata/417e6996-c9cc-45c4-bbcd-15664e5502ee-m0.avro": "manifest-3.avro",
+  "s3://warehouse/db/events/metadata/5a1c19e8-cc09-4e57-b1b7-e3eaddc2ab1e-m0.avro": "manifest-4.avro",
+  "s3://warehouse/db/events/data/00000-0-417e6996-c9cc-45c4-bbcd-15664e5502ee.parquet": "data-0.parquet",
+  "s3://warehouse/db/events/data/00000-0-5a1c19e8-cc09-4e57-b1b7-e3eaddc2ab1e.parquet": "data-1.parquet",
+  "s3://warehouse/db/events/data/00000-0-62422afc-ab28-40b4-9943-422fe0796be9.parquet": "data-2.parquet",
+  "s3://warehouse/db/events/deletes/manifest-list.avro": "deletes/manifest-list.avro",
+  "s3://warehouse/db/events/deletes/manifest.avro": "deletes/manifest.avro",
+  "s3://warehouse/db/events/deletes/metadata.json": "deletes/metadata.json",
+  "s3://warehouse/db/events/deletes/positions.parquet": "deletes/positions.parquet",
+  "s3://warehouse/db/events/deletes/stale.parquet": "deletes/stale.parquet",
+  "s3://warehouse/db/events/deletes/vectors.puffin": "deletes/vectors.puffin"
+ },
+ "files": [
+  [
+   "s3://warehouse/db/events/data/00000-0-417e6996-c9cc-45c4-bbcd-15664e5502ee.parquet",
+   1772,
+   100
+  ],
+  [
+   "s3://warehouse/db/events/data/00000-0-5a1c19e8-cc09-4e57-b1b7-e3eaddc2ab1e.parquet",
+   1454,
+   100
+  ],
+  [
+   "s3://warehouse/db/events/data/00000-0-62422afc-ab28-40b4-9943-422fe0796be9.parquet",
+   1753,
+   99
+  ]
+ ],
+ "deleted_ids": [
+  100,
+  101,
+  102,
+  201,
+  250,
+  298,
+  300,
+  302,
+  310,
+  311,
+  312,
+  313,
+  314,
+  315,
+  316,
+  317,
+  318,
+  319
+ ]
+}

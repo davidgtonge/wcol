@@ -22,8 +22,6 @@ In a join, a column needs no table's name if only one table has it. If two have 
 
 Inner joins of three or more tables run in the order that should make the fewest rows, however you write them. WCOL estimates it from what the files say about themselves.
 
-On your machine a table may have 128 files, and each side of a join 64.
-
 Refused:
 
 - `ON` with no equality, or with it in only some branches of an `OR`: every pair of rows would have to be compared.

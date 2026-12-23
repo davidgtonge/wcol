@@ -92,6 +92,7 @@ fn export(
         batch_rows: 1024,
         job,
         files: vec![table_file(source, &file)?],
+        iceberg: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -476,6 +477,7 @@ fn a_name_taken_meanwhile_is_kept() {
         batch_rows: 1024,
         job,
         files: vec![TableFile::Parquet(footer(&source).unwrap())],
+        iceberg: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     };

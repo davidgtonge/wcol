@@ -1,6 +1,7 @@
 //! The scan task program (`docs/scan-task.md`): what one scan reads, the rows it
 //! keeps, and where they go. The planner builds one for each scan of its physical plan.
 
+pub(crate) mod absent;
 #[cfg(feature = "csv")]
 pub mod csv;
 pub mod ingest;
@@ -18,7 +19,7 @@ use crate::program::compute::{
     decode_computed, encode_computed, Branch, ColumnExpr, Computed, TextMap, Value,
 };
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_SCAN};
-use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey};
+use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey, CLAIM_SOURCE};
 use crate::tasks::finalise::coordinator::{
     push_export_columns, push_export_format, read_export_columns, read_export_format, ExportColumn,
     ExportFormat,
@@ -35,19 +36,38 @@ use wcol_data::error::{WcolError, WcolResult};
 use wcol_parquet::Budgets;
 use wcol_predicate::{Literal, Predicate};
 
-const SCAN_WIRE_VERSION: u8 = 9;
+const SCAN_WIRE_VERSION: u8 = 10;
 
-/// What one scan reads: its object, what of it, and the units of work it may claim.
+/// What one scan reads, and the units of work it may claim.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScanSource {
-    /// ReadAt source (index into the job's sources) of the object it reads.
-    pub source: u16,
     pub input: ScanInput,
-    /// Empty: scan all of `input`. Otherwise the units it may claim, which hold all of it.
+    /// Empty: scan all of `input`. Otherwise the units it may claim, which hold all of it, and
+    /// all of one object.
     pub claim_units: Vec<ClaimUnit>,
 }
 
-/// What a scan reads of its object, by the object's format.
+impl ScanSource {
+    /// Read the objects of its table where they stand among a job's, the first at `start`.
+    pub fn shift(&mut self, start: usize) -> Result<(), &'static str> {
+        match &mut self.input {
+            ScanInput::Parquet(parquet) => (parquet.groups.iter_mut())
+                .try_for_each(|group| shift_source(&mut group.source, start)),
+            #[cfg(feature = "csv")]
+            ScanInput::Csv(csv) => shift_source(&mut csv.source, start),
+        }
+    }
+}
+
+fn shift_source(source: &mut u16, start: usize) -> Result<(), &'static str> {
+    *source = u16::try_from(usize::from(*source).saturating_add(start))
+        .ok()
+        .filter(|&source| source != CLAIM_SOURCE)
+        .ok_or("more than 65535 source objects")?;
+    Ok(())
+}
+
+/// What a scan reads, by the format of its objects.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScanInput {
     Parquet(RowGroups),
@@ -55,7 +75,7 @@ pub enum ScanInput {
     Csv(csv::CsvInput),
 }
 
-/// Row groups' chunks of a Parquet file, and the settings the scanner was sized with.
+/// Row groups' chunks, of one Parquet file or several, and the settings the scanner was sized with.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RowGroups {
     pub groups: Vec<IngestGroup>,
@@ -63,6 +83,15 @@ pub struct RowGroups {
 }
 
 impl ScanInput {
+    /// The job source (object) of the first of what it reads, if it reads anything.
+    pub fn source(&self) -> Option<u16> {
+        match self {
+            Self::Parquet(parquet) => parquet.groups.first().map(|group| group.source),
+            #[cfg(feature = "csv")]
+            Self::Csv(csv) => Some(csv.source),
+        }
+    }
+
     /// The columns it reads, ascending.
     pub fn columns(&self) -> Vec<u32> {
         match self {
@@ -111,7 +140,8 @@ impl ScanInput {
     fn heap_bytes(&self) -> usize {
         match self {
             Self::Parquet(RowGroups { groups, .. }) => {
-                vec_bytes(groups) + groups.iter().map(|g| vec_bytes(&g.chunks)).sum::<usize>()
+                let group = |g: &IngestGroup| vec_bytes(&g.chunks) + vec_bytes(&g.deleted);
+                vec_bytes(groups) + groups.iter().map(group).sum::<usize>()
             }
             #[cfg(feature = "csv")]
             Self::Csv(csv) => vec_bytes(&csv.columns) + vec_bytes(&csv.splits),
@@ -509,7 +539,6 @@ pub fn decode_scan_program(cur: &mut PlanCursor<'_>) -> WcolResult<ScanProgram> 
 }
 
 fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
-    push_var(out, u64::from(source.source));
     push_var(out, source.claim_units.len() as u64);
     for unit in &source.claim_units {
         push_var(out, u64::from(unit.id));
@@ -529,7 +558,6 @@ fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
 }
 
 fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
-    let source = u16::try_from(read_var(cur)?).map_err(|_| LogicalWireError::UnknownTag)?;
     let claim_units = read_var_list(cur, |cur| {
         Ok(ClaimUnit {
             id: read_var_u32(cur)?,
@@ -542,17 +570,18 @@ fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
         1 => ScanInput::Csv(csv::CsvInput::decode(cur)?),
         _ => return Err(LogicalWireError::UnknownTag),
     };
-    Ok(ScanSource {
-        source,
-        input,
-        claim_units,
-    })
+    Ok(ScanSource { input, claim_units })
+}
+
+fn read_source(cur: &mut &[u8]) -> Result<u16, LogicalWireError> {
+    u16::try_from(read_var(cur)?).map_err(|_| LogicalWireError::UnknownTag)
 }
 
 fn encode_row_groups(RowGroups { groups, scan }: &RowGroups, out: &mut Vec<u8>) {
     encode_scanner_settings(scan, out);
     push_var(out, groups.len() as u64);
     for group in groups {
+        push_var(out, u64::from(group.source));
         push_var(out, u64::from(group.row_group));
         push_var(out, group.rows);
         push_var(out, group.chunks.len() as u64);
@@ -574,6 +603,12 @@ fn encode_row_groups(RowGroups { groups, scan }: &RowGroups, out: &mut Vec<u8>) 
                 }
             }
         }
+        push_var(out, group.deleted.len() as u64);
+        let mut next = 0;
+        for &row in group.deleted.iter() {
+            push_var(out, u64::from(row - next));
+            next = row + 1;
+        }
     }
 }
 
@@ -581,6 +616,7 @@ fn decode_row_groups(cur: &mut &[u8]) -> Result<RowGroups, LogicalWireError> {
     let scan = decode_scanner_settings(cur)?;
     let groups = read_var_list(cur, |cur| {
         Ok(IngestGroup {
+            source: read_source(cur)?,
             row_group: read_var_u32(cur)?,
             rows: read_var(cur)?,
             chunks: read_var_list(cur, |cur| {
@@ -601,6 +637,15 @@ fn decode_row_groups(cur: &mut &[u8]) -> Result<RowGroups, LogicalWireError> {
                     },
                 })
             })?,
+            deleted: {
+                let mut next = Some(0u32);
+                read_var_list(cur, |cur| {
+                    let row = next.and_then(|next| next.checked_add(read_var_u32(cur).ok()?));
+                    next = row.and_then(|row| row.checked_add(1));
+                    row.ok_or(LogicalWireError::UnknownTag)
+                })?
+                .into()
+            },
         })
     })?;
     Ok(RowGroups { groups, scan })

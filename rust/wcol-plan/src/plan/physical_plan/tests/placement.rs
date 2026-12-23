@@ -157,7 +157,7 @@ fn node_shares_give_every_object_a_node_and_the_rest_by_weight() {
 }
 
 #[test]
-fn each_scan_node_reads_one_object_of_a_split_table() {
+fn a_scan_node_reads_one_object_of_a_split_table_while_there_are_enough() {
     let logical = scan(vec![0]);
     let config = PhysicalPlannerConfig {
         min_bytes_per_node: 1,
@@ -166,15 +166,19 @@ fn each_scan_node_reads_one_object_of_a_split_table() {
     // More nodes than objects: objects split across nodes, never shared by one.
     let plan =
         placed(lower_to_physical(&logical, &split_catalog(3, 4), &nodes(6), &config).unwrap());
-    assert_eq!(objects_per_node(&plan).len(), 6);
-    let groups: usize = plan.scans.values().map(|scan| scan.groups.len()).sum();
-    assert_eq!(groups, 12);
+    let by_node = groups_per_node(&plan);
+    assert_eq!(by_node.len(), 6);
+    let one_object = |groups: &Vec<(u16, u32)>| groups.iter().all(|group| group.0 == groups[0].0);
+    assert!(by_node.iter().all(one_object), "{by_node:?}");
+    assert_eq!(by_node.concat().len(), 12);
     // As many nodes as objects: one each.
     let plan =
         placed(lower_to_physical(&logical, &split_catalog(4, 2), &nodes(4), &config).unwrap());
-    let by_node = objects_per_node(&plan);
-    let objects: std::collections::BTreeSet<_> = by_node.values().collect();
-    assert_eq!((by_node.len(), objects.len()), (4, 4), "{by_node:?}");
+    let by_node = groups_per_node(&plan);
+    let each: Vec<_> = (0..4)
+        .map(|object| vec![(object, 0), (object, 1)])
+        .collect();
+    assert_eq!(by_node, each);
     // A tiny table still gets a node per object.
     let plan = placed(
         lower_to_physical(
@@ -185,7 +189,7 @@ fn each_scan_node_reads_one_object_of_a_split_table() {
         )
         .unwrap(),
     );
-    assert_eq!(objects_per_node(&plan).len(), 3);
+    assert_eq!(groups_per_node(&plan).len(), 3);
 }
 
 #[test]
@@ -199,16 +203,34 @@ fn a_chunk_longer_than_a_scan_reads_is_refused() {
     assert_eq!(err, Err(PlanError::Overflow));
 }
 
+/// Row groups of one weight are dealt evenly, in the table's order, whichever file they are in,
+/// and no fetch joins two files.
 #[test]
-fn more_objects_than_scan_nodes_is_refused() {
+fn more_objects_than_scan_nodes_share_nodes() {
     let logical = scan(vec![0]);
-    let err = lower_to_physical(
-        &logical,
-        &split_catalog(5, 1),
-        &nodes(4),
-        &PhysicalPlannerConfig::for_coordinator(16),
+    let config = PhysicalPlannerConfig {
+        min_bytes_per_node: 1,
+        ..PhysicalPlannerConfig::for_coordinator(16)
+    };
+    let plan =
+        placed(lower_to_physical(&logical, &split_catalog(12, 1), &nodes(4), &config).unwrap());
+    let by_node = groups_per_node(&plan);
+    assert_eq!(by_node.iter().map(Vec::len).collect::<Vec<_>>(), [3; 4]);
+    let every: Vec<_> = (0..12).map(|object| (object, 0)).collect();
+    assert_eq!(by_node.concat(), every);
+    assert_eq!(fetches(&plan).len(), 12);
+    let plan = split_catalog(1000, 1);
+    let plan = placed(lower_to_physical(&logical, &plan, &nodes(16), &config).unwrap());
+    let by_node = groups_per_node(&plan);
+    assert_eq!((by_node.len(), by_node.concat().len()), (16, 1000));
+    assert_eq!(by_node.iter().map(Vec::len).max(), Some(63));
+    // One node reads a file and a half.
+    let plan =
+        placed(lower_to_physical(&logical, &split_catalog(3, 2), &nodes(2), &config).unwrap());
+    assert_eq!(
+        groups_per_node(&plan),
+        [[(0, 0), (0, 1), (1, 0)], [(1, 1), (2, 0), (2, 1)]]
     );
-    assert_eq!(err, Err(PlanError::TooManyFiles { files: 5, scans: 4 }));
 }
 
 #[test]

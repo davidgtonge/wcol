@@ -80,6 +80,16 @@ impl Selection {
         clear(&mut self.words, from..self.rows);
     }
 
+    /// Drop the rows `dropped` names, as [`Self::keep_only`] keeps those it does.
+    pub fn drop_all(&mut self, dropped: &[u32], first: u64) {
+        let end = first + self.rows as u64;
+        let from = dropped.partition_point(|&r| u64::from(r) < first);
+        let ours = dropped[from..].iter().map(|&r| u64::from(r));
+        for row in ours.take_while(|&r| r < end) {
+            self.retain((row - first) as usize, false);
+        }
+    }
+
     #[inline]
     pub fn retain(&mut self, row: usize, keep: bool) {
         retain_row(&mut self.words, row, keep);

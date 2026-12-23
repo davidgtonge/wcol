@@ -163,6 +163,17 @@ pub struct Chunk {
 }
 
 impl Chunk {
+    /// The chunk of a column its file lacks, whose every row is NULL. It has no bytes, as no
+    /// chunk of a file does: [`read`] refuses one.
+    pub const ABSENT: Self = Self {
+        start: FIRST_PAGE,
+        len: 0,
+        uncompressed: 0,
+        dictionary: None,
+        codec: 0,
+        encodings: None,
+    };
+
     /// Whether its data pages may use `encoding`: they may when the footer does not say.
     pub fn may_use(&self, encoding: Encoding) -> bool {
         self.encodings.is_none_or(|set| set & encoding.codes() != 0)
@@ -308,6 +319,8 @@ pub fn read_each(
 
 pub(crate) struct ParsedFooter<C> {
     pub leaves: Vec<Leaf>,
+    /// Each leaf's `field_id`, by which a table format names its column.
+    pub field_ids: Vec<Option<i32>>,
     layouts: Vec<Result<Layout, Unsupported>>,
     pub row_groups: Vec<u64>,
     pub rows: u64,
@@ -320,7 +333,7 @@ pub(crate) fn map_chunks<C>(
     data_end: u64,
     mut map: impl FnMut(&ColumnChunkInfo<'_>, Chunk) -> C,
 ) -> Result<ParsedFooter<C>, FooterError> {
-    let leaves: OnceCell<Vec<Leaf>> = OnceCell::new();
+    let schema_leaves: OnceCell<(Vec<Leaf>, Vec<Option<i32>>)> = OnceCell::new();
     let mut chunks = Vec::new();
     let mut row_groups = Vec::new();
     // The first failure stops the walk, with a Thrift error standing in for it.
@@ -332,7 +345,7 @@ pub(crate) fn map_chunks<C>(
     let summary = scan_footer_with(
         metadata,
         |info| {
-            let Some(leaves) = leaves.get() else {
+            let Some((leaves, _)) = schema_leaves.get() else {
                 return stop(FooterError::Schema);
             };
             match add(&info, leaves, data_end, chunks.len(), &mut row_groups) {
@@ -345,7 +358,7 @@ pub(crate) fn map_chunks<C>(
         },
         |field, value| match field.id {
             2 => schema(field, value, path_budget(metadata.len()))
-                .and_then(|schema| leaves.set(schema).map_err(|_| FooterError::Schema))
+                .and_then(|schema| schema_leaves.set(schema).map_err(|_| FooterError::Schema))
                 .or_else(stop),
             _ => Ok(()),
         },
@@ -354,7 +367,7 @@ pub(crate) fn map_chunks<C>(
         return Err(error);
     }
     let summary = summary?;
-    let leaves = leaves.into_inner().ok_or(FooterError::Schema)?;
+    let (leaves, field_ids) = schema_leaves.into_inner().ok_or(FooterError::Schema)?;
     let columns = leaves.len();
     let groups = usize::try_from(summary.row_groups).map_err(|_| FooterError::RowGroup(0))?;
     if groups.checked_mul(columns) != Some(chunks.len()) {
@@ -370,6 +383,7 @@ pub(crate) fn map_chunks<C>(
     let layouts = leaves.iter().map(layout).collect::<Result<Vec<_>, _>>()?;
     Ok(ParsedFooter {
         leaves,
+        field_ids,
         layouts,
         row_groups,
         rows,
@@ -440,9 +454,13 @@ fn chunk(info: &ColumnChunkInfo<'_>, code: i32, data_end: u64) -> Option<Chunk> 
     })
 }
 
-/// The schema's leaves, in order, from `FileMetaData.schema`: its `field` and value's bytes,
+/// The schema's leaves and their field ids, in order, from `FileMetaData.schema`: its `field` and value's bytes,
 /// naming them within `budget` bytes ([`path_budget`]).
-fn schema(field: Field, value: &[u8], budget: usize) -> Result<Vec<Leaf>, FooterError> {
+fn schema(
+    field: Field,
+    value: &[u8],
+    budget: usize,
+) -> Result<(Vec<Leaf>, Vec<Option<i32>>), FooterError> {
     field.expect(WireType::List)?;
     let mut reader = Reader::new(value);
     let list = reader.list_header()?;
@@ -450,7 +468,7 @@ fn schema(field: Field, value: &[u8], budget: usize) -> Result<Vec<Leaf>, Footer
         return Err(FooterError::Schema);
     }
     let leaves = flatten(&mut reader, list.len, budget)?;
-    if leaves.is_empty() {
+    if leaves.0.is_empty() {
         return Err(FooterError::Schema);
     }
     Ok(leaves)
@@ -482,8 +500,8 @@ fn flatten(
     reader: &mut Reader<'_>,
     elements: u32,
     budget: usize,
-) -> Result<Vec<Leaf>, FooterError> {
-    let mut leaves = Vec::new();
+) -> Result<(Vec<Leaf>, Vec<Option<i32>>), FooterError> {
+    let (mut leaves, mut field_ids) = (Vec::new(), Vec::new());
     let mut open: Vec<Group> = Vec::new();
     // The open groups' names below the root, joined by dots.
     let mut path = String::new();
@@ -529,6 +547,7 @@ fn flatten(
                 return Err(FooterError::Schema);
             }
             leaves.push(leaf(&element, path.clone(), def, rep)?);
+            field_ids.push(element.field_id);
             path.truncate(before);
         }
         while let Some(group) = open.pop_if(|group| group.left == 0) {
@@ -538,7 +557,7 @@ fn flatten(
     if !open.is_empty() {
         return Err(FooterError::Schema);
     }
-    Ok(leaves)
+    Ok((leaves, field_ids))
 }
 
 fn leaf(
@@ -574,6 +593,7 @@ struct Element<'a> {
     converted: Option<i32>,
     scale: Option<i32>,
     precision: Option<i32>,
+    field_id: Option<i32>,
     /// Its `LogicalType`, which readers take over the converted type.
     logical: Option<Logical>,
 }
@@ -589,6 +609,7 @@ fn element<'a>(reader: &mut Reader<'a>) -> Result<Element<'a>, FooterError> {
         converted: None,
         scale: None,
         precision: None,
+        field_id: None,
         logical: None,
     };
     while let Some(field) = fields.next_field()? {
@@ -600,6 +621,7 @@ fn element<'a>(reader: &mut Reader<'a>) -> Result<Element<'a>, FooterError> {
             6 => &mut element.converted,
             7 => &mut element.scale,
             8 => &mut element.precision,
+            9 => &mut element.field_id,
             4 => {
                 field.expect(WireType::Binary)?;
                 element.name = fields.binary()?;

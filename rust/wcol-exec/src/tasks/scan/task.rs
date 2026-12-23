@@ -20,6 +20,7 @@ use super::combine::{self, ROW_HASH_BYTES};
 use super::csv::CsvScan;
 use super::input::Input;
 use super::program::ingest::{IngestGroup, IngestGroupChunk};
+use super::program::scanner::RowGroupAt;
 use super::program::{
     predicates_bytes, RowGroups, RowSend, Rows, ScanInput, ScanOutput, ScanProgram,
 };
@@ -32,6 +33,7 @@ use crate::tasks::scan::program::scanner::{scan_bytes, Unscannable};
 use crate::transport::port_budget::{port_bytes, Slots, OUTPUT_SLOTS};
 use wcol_aggregate::combine::Combiner;
 use wcol_parquet::footer::Chunk;
+use wcol_parquet::Listed;
 
 /// What the task needs of its host. The Parquet concat's page copy asks the same of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,17 +191,30 @@ impl ScanTask {
                 Computing::open(&after, catalog, read, limits).map_err(ScanTaskError::open)?;
             Some(Box::new(computing))
         };
-        let filter = if program.filter.is_empty() {
+        let groups = program.source.input.row_groups();
+        let deletes = groups.iter().any(|group| !group.deleted.is_empty());
+        let filter = if program.filter.is_empty() && !deletes {
             Vec::new()
         } else {
             let split =
                 split_fusion(program, planned, program.row_id()).map_err(ScanTaskError::open)?;
             if let Some(scanner) = source.parquet_mut() {
+                let rows = match split.row_ids {
+                    Some(_) if deletes => {
+                        return Err(ScanTaskError::open("a read-back's rows are live ones"));
+                    }
+                    Some(ids) => Listed::Only(scanner.rows_named(ids)),
+                    None if deletes => {
+                        Listed::AllBut(groups.iter().map(|g| g.deleted.clone()).collect())
+                    }
+                    None => Listed::All,
+                };
+                let selects = rows != Listed::All;
                 let fused = wcol_parquet::Fusion {
-                    rows: split.row_ids.map(|ids| scanner.rows_named(ids)),
+                    rows,
                     ..split.fused
                 };
-                if !fused.specs.is_empty() || fused.rows.is_some() {
+                if !fused.specs.is_empty() || selects {
                     scanner.set_fusion(fused).map_err(ScanTaskError::open)?;
                 }
             }
@@ -676,8 +691,8 @@ fn parquet_bytes(program: &ScanProgram, parquet: &RowGroups) -> Result<usize, Sc
     let scanner = scan_bytes(&footer, scan, batch_rows, dictionaries).map_err(unscannable)?;
     let chunks: usize = groups.iter().map(|group| group.chunks.len()).sum();
     let planned = groups.len() * size_of::<IngestGroup>() + chunks * size_of::<IngestGroupChunk>();
-    // A footer row group's rows and its row group in the file, and its chunks.
-    let read = groups.len() * (size_of::<u64>() + size_of::<u32>())
+    // A footer row group's rows and where it is, and its chunks.
+    let read = groups.len() * (size_of::<u64>() + size_of::<RowGroupAt>())
         + groups.len() * footer.columns.len() * size_of::<Chunk>();
     Ok(scanner + planned + read + skipping_bytes(groups, footer.columns.len()))
 }
@@ -867,7 +882,7 @@ fn split_fusion(
         fused: wcol_parquet::Fusion {
             roles,
             specs: plan.accepted,
-            rows: None,
+            rows: Listed::All,
         },
         row_ids,
         remaining,

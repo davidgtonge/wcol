@@ -13,11 +13,6 @@ fn a_row_query_s_subqueries_are_columns_of_one_left_join() {
          \"#s1.1\" FROM t GROUP BY k) \"#s\" ON o.k = \"#s\".\"#k0\" WHERE o.b > \"#s1.0\" - \
          coalesce(\"#s1.1\", 0)",
     );
-    refuses(
-        "SELECT (SELECT COUNT(*) FROM t i WHERE i.k = o.k), (SELECT COUNT(*) FROM t i WHERE i.j \
-         = o.j) FROM t o",
-        "on several keys",
-    );
 }
 
 /// A subquery on some of the groups' keys is joined to them. Where they are few, it groups the
@@ -73,10 +68,31 @@ fn an_exists_on_several_columns_is_a_semi_join_of_their_distinct_values() {
          t i GROUP BY i.k, i.d, i.v) \"#s\" ON o.k = \"#s\".\"#k0\" AND \"#s\".\"#k1\" < o.d AND \
          \"#s\".\"#k2\" >= o.v + \"#s\".\"#k0\"",
     );
-    let on = "SELECT 1 FROM t i WHERE i.k = o.k AND i.j = o.j";
+}
+
+/// Joins past the first read a query of those before, which has what the rest reads of it. An
+/// ORDER BY key that is an alias stays one; in GROUP BY it may be a column, and is refused.
+#[test]
+fn a_query_joined_twice_reads_the_first_join_as_a_query() {
+    let exists = "EXISTS (SELECT 1 FROM t i WHERE i.k = o.k AND i.j = o.j)";
+    let pairs = "(SELECT i.k AS \"#k0\", i.j AS \"#k1\" FROM t i GROUP BY i.k, i.j)";
+    rewrites(
+        &format!(
+            "SELECT id, a + 1 AS b, (SELECT MAX(v) FROM t j WHERE j.k = o.k) AS m FROM t o WHERE c \
+             = 1 AND {exists} ORDER BY b, d"
+        ),
+        &format!(
+            "SELECT \"#j\".\"#j0\" AS id, \"#j\".\"#j1\" + 1 AS b, \"#j\".\"#j2\" AS m FROM (SELECT \
+             o.id AS \"#j0\", o.a AS \"#j1\", \"#s\".\"#s0.0\" AS \"#j2\", o.k AS \"#j3\", o.j AS \
+             \"#j4\", o.d AS \"#j5\" FROM t o LEFT JOIN (SELECT j.k AS \"#k0\", MAX(v) AS \"#s0.0\" \
+             FROM t j GROUP BY j.k) \"#s\" ON o.k = \"#s\".\"#k0\" WHERE o.c = 1) \"#j\" SEMI JOIN \
+             {pairs} \"#s1\" ON \"#j\".\"#j3\" = \"#s1\".\"#k0\" AND \"#j\".\"#j4\" = \
+             \"#s1\".\"#k1\" ORDER BY b, \"#j\".\"#j5\""
+        ),
+    );
     refuses(
-        &format!("SELECT id FROM t o WHERE EXISTS ({on}) AND NOT EXISTS ({on} AND i.a = 1)"),
-        "several EXISTS",
+        &format!("SELECT a + 1 AS b, COUNT(*) FROM t o WHERE {exists} AND NOT {exists} GROUP BY b"),
+        "named without its table",
     );
 }
 

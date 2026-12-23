@@ -136,6 +136,11 @@ const REFUSED: &[(&str, &[&str])] = &[
         &["S348"],
     ),
     (
+        "a GROUP BY of an alias in a query joined to several correlated subqueries: only the \
+         table's columns settle whether it is one of them",
+        &["S360"],
+    ),
+    (
         "DuckDB rounds a DECIMAL by its digits; WCOL computes one in a double, which may lie on \
          the other side of a tie or a whole number",
         &[

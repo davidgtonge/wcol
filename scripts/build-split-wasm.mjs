@@ -163,7 +163,11 @@ if (which === "node") {
   //
   // Every node build has ZSTD since 2026-12-23, so with the user's approval the default and gzip
   // builds took the ceilings that ZSTD's builds had: 1,912,000 / 690,000 and 1,958,000 / 719,000.
-  const [budget, gzipBudget] = codec === "gzip" ? [1_958_000, 719_000] : [1_912_000, 690_000];
+  //
+  // The default's gzip ceiling was raised to 693,000 with the user's approval on 2026-12-23, for
+  // row frames passed on whole and read and written a column at a time: CI measured 690,352 with
+  // them, and main 687,658 before.
+  const [budget, gzipBudget] = codec === "gzip" ? [1_958_000, 719_000] : [1_912_000, 693_000];
   const banned = exports.filter((name) => PLANNER_EXPORTS.includes(name));
   if (banned.length) {
     console.error(`node wasm exports planner symbols: ${banned.join(", ")}`);

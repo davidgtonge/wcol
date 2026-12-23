@@ -481,12 +481,13 @@ fn an_export_of_distinct_counts_writes_each_partitions_groups() {
     }
 }
 
-/// A DATE exports as a DATE, from a scan and from a finalizer, and concatenates; WCOL's
-/// Parquet writer annotates no other logical type, so exporting any other typed column, or
-/// concatenating a file holding one, or splitting files by one, is refused as it is planned.
+/// A DATE exports as a DATE and a TIMESTAMP as one of its unit, from a scan and from a
+/// finalizer, and they concatenate; WCOL's Parquet writer annotates no other logical type, so
+/// exporting any other typed column, or concatenating a file holding one, or splitting files by
+/// one, is refused as it is planned.
 #[test]
-fn a_date_exports_as_a_date_and_other_typed_columns_are_refused() {
-    use wcol_data::catalog::Logical;
+fn dates_and_timestamps_export_as_such_and_other_typed_columns_are_refused() {
+    use wcol_data::catalog::{Logical, TimeUnit};
     let file = std::fs::read(fixture_path("types/duckdb_types.parquet")).unwrap();
     let logicals = |part: &[u8]| -> Vec<Logical> {
         footer(part)
@@ -495,34 +496,43 @@ fn a_date_exports_as_a_date_and_other_typed_columns_are_refused() {
             .map(|leaf| leaf.logical)
             .collect()
     };
-    let (_, parts) = export(&file, Some("SELECT i, d FROM t WHERE i < 12"), 1);
-    assert_eq!(logicals(&parts[0]), [Logical::None, Logical::Date]);
+    let timestamp = |unit, utc| Logical::Timestamp { unit, utc };
+    let typed = "i, d, ts, ts_ms, tz";
+    let sql = format!("SELECT {typed} FROM t WHERE i < 12");
+    let (_, parts) = export(&file, Some(&sql), 1);
     assert_eq!(
-        query(&parts[0], "SELECT i, d FROM t ORDER BY i", 1),
-        query(&file, "SELECT i, d FROM t WHERE i < 12 ORDER BY i", 1)
+        logicals(&parts[0]),
+        [
+            Logical::None,
+            Logical::Date,
+            timestamp(TimeUnit::Micros, false),
+            timestamp(TimeUnit::Millis, false),
+            timestamp(TimeUnit::Micros, true),
+        ]
+    );
+    assert_eq!(
+        query(&parts[0], &format!("SELECT {typed} FROM t ORDER BY i"), 1),
+        query(&file, &format!("{sql} ORDER BY i"), 1)
     );
     assert!(concat_program_from_footers(&[(*footer(&parts[0])).clone()]).is_ok());
     let err = concat_program_from_footers(&[(*footer(&file)).clone()]).unwrap_err();
     assert!(err.contains("which page copy cannot annotate"), "{err}");
-    let sql = "SELECT d, MAX(d) AS hi, COUNT(*) AS n FROM t GROUP BY d ORDER BY d";
+    let sql =
+        "SELECT d, MAX(d) AS hi, MIN(ts_ms) AS lo, COUNT(*) AS n FROM t GROUP BY d ORDER BY d";
     let (_, parts) = export(&file, Some(sql), 2);
-    let date = Logical::Date;
-    assert_eq!(logicals(&parts[0]), [date, date, Logical::None]);
+    let (date, lo) = (Logical::Date, timestamp(TimeUnit::Millis, false));
+    assert_eq!(logicals(&parts[0]), [date, date, lo, Logical::None]);
     assert_eq!(
-        query(&parts[0], "SELECT d, hi, n FROM t", 1),
+        query(&parts[0], "SELECT d, hi, lo, n FROM t", 1),
         query(&file, sql, 1)
     );
     for sql in [
         "SELECT dec4 FROM t",
         "SELECT d, t FROM t WHERE i < 3",
-        "SELECT d, MIN(ts) AS lo FROM t GROUP BY d",
+        "SELECT d, MIN(t) AS lo FROM t GROUP BY d",
         "SELECT SUM(dec18) AS s FROM t",
-        "SELECT MIN(ts) AS lo FROM t WHERE i > 2",
+        "SELECT MIN(t) AS lo FROM t WHERE i > 2",
         "SELECT uuid FROM t ORDER BY i",
-        "SELECT DATE_TRUNC('month', ts) AS m FROM t",
-        "SELECT DATE_TRUNC('month', ts) AS m FROM t ORDER BY m LIMIT 10",
-        "SELECT DATE_TRUNC('month', d) AS m, i FROM t ORDER BY i",
-        "SELECT DATE_TRUNC('month', ts) AS m, COUNT(*) AS n FROM t GROUP BY m",
     ] {
         let body = for_native(&format!(
             r#"{{"sources":{{"t":{{"bucket":"output","key":"t.parquet"}}}},"sql":{sql:?},"output":{{"format":"parquet","bucket":"output","prefix":"out/"}}}}"#

@@ -6,10 +6,11 @@
 //! them under these names ([`wcol_exec::tasks::finalise::json`]). Nothing here orders, windows
 //! or merges anything: a row root's steps name the windows it computes.
 
+use crate::plan::column_types::logical;
 use crate::plan::logical::Limit;
 use crate::plan::physical_plan::{Merge, Shape, Sink, WcolPhysicalPlan};
 use crate::plan::sql_parser::{OutputItem, OutputSource};
-use wcol_data::catalog::{CatalogColumn, Logical};
+use wcol_data::catalog::{CatalogColumn, Logical, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
 use wcol_exec::program::types::{AggKind, Apply, GroupValue, Operand, Window, WindowFunction};
@@ -174,7 +175,7 @@ fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<Expor
     if let Some(column) = window.function.picks() {
         let column = export_column(column, catalog)?;
         let physical = match column.physical {
-            INT32 if !column.date => INT64,
+            INT32 if column.logical != Logical::Date => INT64,
             FLOAT => DOUBLE,
             physical => physical,
         };
@@ -202,7 +203,7 @@ fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<Expor
         optional,
         physical,
         type_length: 0,
-        date: false,
+        logical: Logical::None,
     })
 }
 
@@ -246,8 +247,8 @@ pub fn finalize_steps(merge: &Merge) -> Result<Vec<CoordinatorStep>, String> {
 /// their Parquet type (floats widen to DOUBLE, as the finalizer does); counts, a `SUM` of
 /// integers or booleans, and integer `MIN` / `MAX` are INT64; `AVG` and float aggregates are
 /// DOUBLE; a text's `MIN` or `MAX` is text. A computed value is typed as its base, an expression
-/// as the finaliser types it ([`floats`]). A DATE key, `MIN` or `MAX` is an INT32 annotated DATE;
-/// any other type the writer does not annotate is as it is stored ([`check_exported`]).
+/// as the finaliser types it ([`floats`]). A DATE key, `MIN` or `MAX` is an INT32. Each has the
+/// logical type it prints as.
 pub fn export_steps(
     merge: &Merge,
     columns: &[ResultColumn],
@@ -266,7 +267,6 @@ pub fn export_steps(
     let float = physical_type::is_float;
     let mut export = Vec::with_capacity(columns.len());
     for result in columns {
-        let date = result.print == Print::Date;
         let index = result.column as usize;
         let (physical, type_length, optional) = if index < group_by.len() {
             let source = leaf(group_by[index])?;
@@ -300,7 +300,7 @@ pub fn export_steps(
                         INT64
                     },
                     type_length: 0,
-                    date,
+                    logical: logical(result.print, INT64),
                 });
                 continue;
             };
@@ -323,12 +323,16 @@ pub fn export_steps(
                 }
             }
         };
+        let physical = match result.print == Print::Date {
+            true => INT32,
+            false => physical,
+        };
         export.push(ExportColumn {
             name: result.name.clone(),
             optional,
-            physical: if date { INT32 } else { physical },
+            physical,
             type_length,
-            date,
+            logical: logical(result.print, physical),
         });
     }
     steps.push(CoordinatorStep::Project(
@@ -390,21 +394,26 @@ fn export_column(id: u32, catalog: &[CatalogColumn]) -> WcolResult<ExportColumn>
         optional: column.max_def > 0,
         physical: column.physical,
         type_length: column.type_length,
-        date: column.logical == Logical::Date,
+        logical: column.logical,
     })
 }
 
 /// Refuse a job's own export of `items` unless its files say what each is: the Parquet writer
-/// annotates a DATE and no other logical type. (A step's table needs no annotation: the planner
-/// that typed it reads it back, [`typed_step`](super::column_types::typed_step).)
+/// annotates a DATE and a TIMESTAMP and no other logical type, and Parquet counts no seconds.
+/// (A step's table needs no annotation: the planner that typed it reads it back,
+/// [`typed_step`](super::column_types::typed_step).)
 pub(crate) fn check_exported(items: &[OutputItem]) -> WcolResult<()> {
-    let unsaid = |item: &&OutputItem| !matches!(item.print, Print::Plain | Print::Date);
+    let unsaid = |item: &&OutputItem| match item.print {
+        Print::Plain | Print::Date => false,
+        Print::Timestamp { unit, .. } => unit == TimeUnit::Seconds,
+        Print::Decimal { .. } | Print::Time { .. } | Print::Uuid => true,
+    };
     items.iter().find(unsaid).map_or(Ok(()), |item| {
-        let name = &item.name;
-        Err(WcolError::new(
-            ErrorClass::Refused,
-            format!("cannot export {name}: WCOL writes Parquet's DATE and no other logical type"),
-        ))
+        let message = format!(
+            "cannot export {}: WCOL writes Parquet's DATE and TIMESTAMP and no other logical type",
+            item.name
+        );
+        Err(WcolError::new(ErrorClass::Refused, message))
     })
 }
 

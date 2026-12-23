@@ -11,6 +11,7 @@ mod jobs;
 
 use jobs::footer;
 use wcol::run_native::{check_budget, run_native, Order, Source};
+use wcol_data::catalog::Logical;
 use wcol_data::OwnedWcolBatch;
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan};
@@ -28,7 +29,7 @@ fn wide_file() -> Vec<u8> {
             optional: false,
             physical: 2,
             type_length: 0,
-            date: false,
+            logical: Logical::None,
         })
         .collect();
     let config = ParquetEncodeConfig {

@@ -1,14 +1,18 @@
 //! Reads and writes at an offset of a file that threads share: `pread` and `pwrite` on Unix,
 //! and on Windows calls that carry their offset too, so no thread depends on the file's cursor.
-//! The temporary files a run writes ([`temp_file`]), and the class of a failed operation
-//! ([`storage_failed`]).
+//! The temporary files a run writes ([`temp_file`]), the class of a failed operation
+//! ([`storage_failed`]), and what keeps a run under a memory limit alive as it writes
+//! ([`count_file_pages`]).
 
 use std::fmt::Display;
 use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use wcol_data::error::{ErrorClass, WcolError};
+
+use crate::usable_memory::limiting_cgroup;
 
 /// A new file in the system's temporary directory (`TMPDIR`, made if missing) that goes with its
 /// last handle, however the process ends: on Unix it has no name once it is open, and Windows
@@ -38,6 +42,26 @@ pub(crate) fn temp_file() -> io::Result<File> {
     Ok(file)
 }
 
+/// Have the kernel count now what the cgroup that limits this process holds; nothing without one.
+/// Called after each write to what may be a file.
+///
+/// Linux slows a process that writes faster than the disk by its cgroup's count of pages not yet
+/// written, but each CPU counts its own and the sum may be seconds old. By then the pages can fill
+/// the limit, and the kernel kills the process, however little memory of its own it has (Linux
+/// 6.12). Reading `memory.stat` sums the counts at once.
+pub(crate) fn count_file_pages() {
+    // The cgroup is the process's, so one open file serves every run and thread.
+    static COUNTS: OnceLock<Option<File>> = OnceLock::new();
+    let counts = COUNTS.get_or_init(|| {
+        let (_, cgroup) = limiting_cgroup()?;
+        File::open(cgroup.join("memory.stat")).ok()
+    });
+    if let Some(counts) = counts {
+        // Read for its effect alone: if it fails, the counts are as late as without it.
+        let _ = read_exact_at(counts, &mut [0], 0);
+    }
+}
+
 /// `what` failed with `err`: the system's failure, not the engine's, so another attempt may
 /// succeed.
 pub(crate) fn storage_failed(what: impl Display, err: io::Error) -> WcolError {
@@ -53,7 +77,9 @@ pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Res
 /// Write all of `bytes` to `file` at `offset`.
 #[cfg(unix)]
 pub(crate) fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
-    std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)
+    std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)?;
+    count_file_pages();
+    Ok(())
 }
 
 #[cfg(windows)]

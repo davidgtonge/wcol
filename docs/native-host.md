@@ -506,6 +506,10 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     completion is applied: the session steps no reducer while its spill op is pending
     (`StreamPoolSession::step_reduce`), and the reducer has one pending op at a time. A commit
     needs no I/O, and completes on the worker.
+  - Under a cgroup's memory limit each write, a sink's too, is followed by a read of a byte of
+    that cgroup's `memory.stat`, which makes Linux count at once the pages it has yet to write
+    to disk (`file_at::count_file_pages`). Its own count can be seconds late, and it killed fast
+    spills and exports that it had not slowed.
   - A task's file is created by the first put that reaches an I/O thread, and has no name once
     it is open (`file_at::temp_file`): it goes when the task ends, and when the run fails or its
     process is killed. A task that never spills creates nothing.

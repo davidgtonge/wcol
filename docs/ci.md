@@ -69,6 +69,12 @@ THREADS=4 NODES=4 BUDGET_MIB=384 HINTS='{"hashReducers":4,"targetGroupBytes":655
   query's floors at four scans, and gives the reducers the speed gate's tables of 64 KiB
   (`targetGroupBytes`), with four of them. Then 20 queries spill, from 86 KB (Q10) to 50 MB
   (Q18) each, and every query runs.
+- **Exports under a memory limit.** The command converts 400 MB of CSV to Parquet, twice, in a
+  container limited to 96 MB. Linux kills a process that fills its limit with pages not yet on
+  disk, and slows it in time only if their count is fresh, which WCOL sees to
+  ([native-host.md](native-host.md#5-reads-claims-and-spill-io-ownership)). v0.2.0 was killed in 5
+  of 6 such exports on these runners. Reading the container's counters, as a tool that records its
+  memory does, also makes the count fresh, so nothing here reads them.
 - **What fails.** Any answer that differs, any refusal (every ClickBench query is supported), a
   failed run or a crash. The three configurations run as separate steps, each after the last
   even when it fails, so one run shows all three.

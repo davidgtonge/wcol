@@ -81,7 +81,7 @@ pub(super) fn resolve(
 /// The first object of a table without a row group, read as one of no rows: its scan reads
 /// none of the file's bytes, and answers as one that keeps no row.
 fn no_rows(plan: &WcolLogicalPlan, metadata: &ParquetMetadataCatalog) -> Unit {
-    let read = (plan.columns.iter()).filter(|&&column| Some(column) != metadata.row_id_column());
+    let read = (plan.columns.iter()).filter(|&&column| Some(column) != metadata.row_id);
     let chunks = read.map(|&column| IngestGroupChunk::absent(column));
     Unit {
         node: NodeId(0),
@@ -154,7 +154,7 @@ pub(super) fn row_group_unit(
     let read = plan
         .columns
         .iter()
-        .filter(|&&column| Some(column) != metadata.row_id_column());
+        .filter(|&&column| Some(column) != metadata.row_id);
     for &column in read {
         let mut matches = chunks.iter().filter(|chunk| chunk.column == column);
         let Some(chunk) = matches.next() else {

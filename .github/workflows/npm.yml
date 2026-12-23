@@ -67,12 +67,14 @@ jobs:
       # With the C library of glibc 2.28, the oldest that Node.js 22 runs on.
       - name: Build
         working-directory: rust
+        env:
+          WCOL_VERSION: ${{ env.TAG || 'development build' }}
         run: |
           rustup show active-toolchain
           build=(cargo build --release --locked -p wcol-nodejs)
           if [ "$RUNNER_OS" = Linux ]; then
             cargo fetch --locked
-            docker run --rm --user "$(id -u):$(id -g)" -e HOME -v "$HOME:$HOME" -w "$PWD" \
+            docker run --rm --user "$(id -u):$(id -g)" -e HOME -e WCOL_VERSION -v "$HOME:$HOME" -w "$PWD" \
               "quay.io/pypa/manylinux_2_28_$(uname -m):2026.12.19-1" \
               bash -c 'PATH="$HOME/.cargo/bin:$PATH" exec "$@"' _ "${build[@]}"
           else

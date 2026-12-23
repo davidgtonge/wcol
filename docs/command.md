@@ -52,7 +52,7 @@ WCOL finds the delimiter, the names and the types from samples of the file. If a
 
 ## Options
 
-Options come before or after the file and the query, which are always in that order. Put a space between an option and its value, not `=`.
+Options come before or after the file and the query, which are always in that order. Put a space between an option and its value, not `=`. `wcol --help` lists them, and `wcol --version` names the release.
 
 | Option | Without it | Meaning |
 |---|---|---|

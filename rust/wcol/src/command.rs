@@ -72,7 +72,13 @@ const USAGE: &str = "usage: wcol <file.parquet | file.csv> | --source NAME=FILE,
                      [--threads N] [--nodes N] [--table NAME] [--memory BYTES] [--share N] \
                      [--row-cap N] [--timeout SECONDS] [--types COLUMN=TYPE,...] \
                      [--output FILE | --output FOLDER/ [--partition-by COLUMN,...] \
-                     [--target-file-bytes N]] [--target-row-group-rows N]";
+                     [--target-file-bytes N]] [--target-row-group-rows N]
+       wcol --help | --version";
+/// The release's tag, which its workflow gives the build: no file here holds a version.
+const VERSION: &str = match option_env!("WCOL_VERSION") {
+    Some(tag) => tag,
+    None => "development build",
+};
 
 struct Args {
     /// Each table's files, by its name.
@@ -90,6 +96,15 @@ struct Args {
     types: BTreeMap<String, Logical>,
     /// Where the answer goes as Parquet; none prints it as JSON.
     output: Option<(Target, Options)>,
+}
+
+/// The answer when `args` ask of the command itself.
+fn about(args: &[String]) -> Option<String> {
+    match args {
+        [flag] if flag == "--help" || flag == "-h" => Some(USAGE.into()),
+        [flag] if flag == "--version" => Some(format!("wcol {VERSION}")),
+        _ => None,
+    }
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -414,7 +429,12 @@ fn remove_if_stopped(mut stopped: PipeReader, folder: PathBuf) {
 /// Run the command with `args`, what follows its name: the process's exit code. It has the
 /// process to itself, whose standard output and error it writes to.
 pub fn run(args: impl Iterator<Item = String>) -> u8 {
-    let ran = parse_args(args).and_then(|args| {
+    let args: Vec<_> = args.collect();
+    if let Some(told) = about(&args) {
+        println!("{told}");
+        return 0;
+    }
+    let ran = parse_args(args.into_iter()).and_then(|args| {
         let unfinished = Arc::new(OnceLock::new());
         if let Some(limit) = args.timeout {
             end_after(limit, Arc::clone(&unfinished))?;

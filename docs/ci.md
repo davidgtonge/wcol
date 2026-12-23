@@ -8,6 +8,7 @@ on one of them: 4 vCPUs and 16 GB, on x86-64 (`ubuntu-24.04`) or arm64 (`ubuntu-
 | `check` | `ci.yml` | every PR and push to main | x86-64 | lint, a test, a Miniflare answer |
 | `speed-gate` | `ci.yml` | every PR and push to main | x86-64 | a counter or instruction count past its slack |
 | `answers` | `ci.yml` | every PR and push to main | x86-64, arm64 | a wrong answer, a refusal, a crash |
+| `add-on`, `install` | `npm.yml` | PRs that change the npm package, a release's tag | x86-64, arm64, Windows; macOS for a tag | a value unlike the JSON's, a leak, an older CPU or C library |
 | `full hits` | `bench.yml` | push to main, by hand (at any budget), PRs labelled `bench` | x86-64, arm64 | a wrong answer, a refusal, a crash; never speed |
 
 ## `check`
@@ -60,6 +61,25 @@ THREADS=4 NODES=4 BUDGET_MIB=384 HINTS='{"hashReducers":4,"targetGroupBytes":655
 - **What fails.** Any answer that differs, any refusal (every ClickBench query is supported), a
   failed run or a crash. The three configurations run as separate steps, each after the last
   even when it fails, so one run shows all three.
+
+## `add-on` and `install`
+
+The `wcol` npm package (`nodejs/`) and its add-on for each platform. `add-on` builds them, on
+Linux against glibc 2.28, the oldest that Node.js 22 runs on, and keeps them as artifacts. Then
+its tests run (`npm run test:nodejs` on your machine):
+
+- every query of the feature matrix, the randomized ClickBench list and ClickBench, in rows and in
+  typed arrays, each value against the `wcol` command's JSON;
+- what a query holds: its threads, files and memory when it is unread, read slowly, left early,
+  aborted, or forgotten.
+
+On x86-64 Linux the package also runs under an emulated Nehalem, which has no AVX2: any AVX2
+instruction before the add-on has looked at the CPU would end the process, and the test expects the
+message instead. On a PR, `nodejs/test/cost.js` measures what an answer of a million rows costs in
+JavaScript each way. `install` runs the packages alone on clean images: Node.js 22, 24 and 26, glibc
+2.28, and Alpine, where it expects the message that WCOL needs glibc.
+
+Publishing to npm is in the workflow and off, until the repository variable `NPM_PUBLISH` is `on`.
 
 ## `full hits`
 

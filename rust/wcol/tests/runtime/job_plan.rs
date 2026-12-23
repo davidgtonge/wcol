@@ -2499,6 +2499,103 @@ fn a_group_key_over_a_reducers_edge_fails_and_one_that_fits_arrives_whole() {
     assert_long_keys(reducer_edge, r#","hashReducers":128"#, "KeyTooLong");
 }
 
+/// A page past its scan's room, a data page or a dictionary's, grows the room by a grant, up to
+/// the footer's bound, and the scan answers. Where the budget has no room for it, the run fails
+/// with what it lacked. Eight scans growing at once stay within the budget together.
+#[test]
+fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
+    use wcol::native_job::json_body as native_body;
+    let rows = 1 << 20;
+    let sum = |n: u64| (0..n).sum::<u64>();
+    // The sum of a column of eight row groups that cycles through `n` values.
+    let cycled = |n: u64| 8 * (rows / n * sum(n) + sum(rows % n));
+    let one = "SELECT SUM(v) FROM t";
+    let two = "SELECT SUM(d), SUM(p) FROM t";
+    let cases = [
+        // One page of 8 MiB, and a dictionary of as much.
+        (
+            big_fixture(rows as usize),
+            one,
+            1,
+            format!("[{}]", sum(rows)),
+        ),
+        (
+            dictionary_fixture(rows as usize),
+            one,
+            1,
+            format!("[{}]", 3 * sum(rows)),
+        ),
+        // Two pages of 8 MiB in each of eight scans.
+        (
+            many_groups_fixture(8, rows as usize),
+            two,
+            8,
+            format!("[{},{}]", cycled(4), cycled(7)),
+        ),
+    ];
+    for (file, sql, nodes, row) in cases {
+        let plan_within = |mib: u64| {
+            let body = native_body("t", sql, 100, Some(mib << 20), &serde_json::Map::new());
+            wcol::native_job::plan(&PlanRequest {
+                max_nodes: nodes,
+                batch_rows: 32_768,
+                body: &body,
+                footers: vec![footer(&file)],
+                min_bytes_per_node: Some(1),
+                hash_reducers: None,
+            })
+            .ok()
+        };
+        let run = |planned: &JobPlan, mib: u64| {
+            let JobPlan::Json {
+                exec,
+                columns,
+                row_cap,
+                ..
+            } = planned
+            else {
+                panic!("{sql}: expected json");
+            };
+            assert_eq!(scan_programs_in(exec), nodes as usize);
+            let threads = Threads::new(nodes as usize);
+            let sources = [Source::Memory(&file)];
+            let ran = run_native(exec, &sources, threads, mib << 20, |_| Vec::new())?;
+            let answer = result_json(exec, columns, &ran.sinks[0].out, *row_cap).unwrap();
+            Ok((json_rows(&answer, false), ran.memory))
+        };
+        // The least memory whose plan opens gives its scans less room than their pages need.
+        let (least, planned) = (4..=256)
+            .step_by(4)
+            .filter_map(|mib| Some((mib, plan_within(mib)?)))
+            .find(|(mib, plan)| !matches!(run(plan, *mib), Err(NativeError::OverBudget { .. })))
+            .expect("a plan that opens");
+        let (mut grew, mut refused) = (0, 0);
+        for mib in (least..least + 256).step_by(8) {
+            match run(&planned, mib) {
+                Ok((rows, memory)) => {
+                    assert_eq!(rows, [row.as_str()], "{mib} MiB");
+                    assert!(memory.peak <= mib << 20, "{mib} MiB: {memory:?}");
+                    grew += usize::from(memory.grants > 0);
+                }
+                Err(NativeError::Task { error, .. }) => {
+                    let why = error.as_str();
+                    assert_eq!(error.class(), ErrorClass::Refused, "{mib} MiB: {why}");
+                    assert!(
+                        why.contains("memory budget refused") && why.contains("TooLarge"),
+                        "{mib} MiB: {why}"
+                    );
+                    refused += 1;
+                }
+                Err(other) => panic!("{mib} MiB: {other:?}"),
+            }
+        }
+        assert!(
+            grew > 0 && refused > 0,
+            "{nodes} scans from {least} MiB: {grew} grew, {refused} refused"
+        );
+    }
+}
+
 /// `groups` row groups of `rows` rows, each holding every key: `d` cycles through 4 values and
 /// `p` through 7, so that the plan has a scan for each group.
 fn many_groups_fixture(groups: usize, rows: usize) -> Vec<u8> {

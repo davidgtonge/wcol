@@ -65,22 +65,28 @@ impl Room {
     /// Ask the host for room to keep `needs` bytes, and at least [`ROOM_STEP`] more. Extra:
     /// the task keeps it until it ends.
     pub(crate) fn ask(&mut self, needs: usize) {
-        self.ask_for(needs, false);
+        self.ask_for(needs, 0, false);
+    }
+
+    /// [`Self::ask`], for a buffer of `moved` bytes that is held until its grown one has its
+    /// bytes.
+    pub(crate) fn ask_to_move(&mut self, needs: usize, moved: usize) {
+        self.ask_for(needs, moved, false);
     }
 
     /// [`Self::ask`], for rows the task spills if it is refused.
     pub(crate) fn ask_or_spill(&mut self, needs: usize) {
-        self.ask_for(needs, true);
+        self.ask_for(needs, 0, true);
     }
 
-    fn ask_for(&mut self, needs: usize, or_spill_rows: bool) {
+    fn ask_for(&mut self, needs: usize, moved: usize, or_spill_rows: bool) {
         let extra = (needs as u64)
             .saturating_sub(self.bytes)
             .max(ROOM_STEP)
             .next_multiple_of(ROOM_STEP);
         let plan = GrowPlan {
             extra_bytes: extra,
-            temporary_bytes: 0,
+            temporary_bytes: moved as u64,
             or_spill_rows,
         };
         self.asking = Some((extra, encode_grow(plan)));
@@ -102,7 +108,7 @@ impl Room {
             return Err(WcolError::new(
                 ErrorClass::Refused,
                 format!(
-                    "the host refused {extra} more bytes for the rows the task keeps, past its {}",
+                    "the host's memory budget refused {extra} bytes more, past the {} this task keeps",
                     self.bytes
                 ),
             ));

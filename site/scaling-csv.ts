@@ -1,5 +1,5 @@
 /**
- * Writes docs/results/scaling-grid.csv, which the Scaling page reads, from the records of the
+ * Writes docs/results/scaling-grid.csv, which the Benchmarks page reads, from the records of the
  * resource matrix's runner (one JSON line a query, engine and configuration).
  *
  *   npx tsx site/scaling-csv.ts <records.jsonl>...

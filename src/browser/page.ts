@@ -46,6 +46,7 @@ const ui = {
   plan: element<HTMLElement>("plan"),
   exec: element<HTMLElement>("exec"),
   bytes: element<HTMLElement>("bytes"),
+  share: element<HTMLElement>("share"),
   reads: element<HTMLElement>("reads"),
   peak: element<HTMLElement>("peak"),
 };
@@ -180,6 +181,7 @@ function showAnswer(answer: QueryAnswer, wallMs: number): void {
   ui.plan.textContent = ms(stats.planMs);
   ui.exec.textContent = ms(stats.runMs);
   ui.bytes.textContent = bytesText(stats.bytesRead);
+  ui.share.textContent = `read, ${(stats.bytesRead / stats.fileBytes).toLocaleString(undefined, { style: "percent", maximumSignificantDigits: 2 })} of the file's ${bytesText(stats.fileBytes)}`;
   ui.reads.textContent = String(stats.reads);
   ui.peak.textContent = bytesText(stats.peakMemoryBytes);
   const drawn = answer.rows.slice(0, DRAWN_ROWS);

@@ -967,6 +967,7 @@ fn inputs(exec: &ExecutionPlan) -> Vec<Vec<u32>> {
 
 #[test]
 fn a_native_host_joins_complementary_families_a_partition_at_a_time() {
+    use wcol_exec::program::types::AggKind;
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let footer = open_plan(&path).unwrap().1;
@@ -992,32 +993,53 @@ fn a_native_host_joins_complementary_families_a_partition_at_a_time() {
         min: 3,
         max: u64::MAX,
     });
-    // Each phrase is whole on one partition: once its two families are joined there, HAVING
-    // drops it or it is ranked, and the finaliser reads no more than the ranked groups.
+    // Each phrase is whole on one partition, where the counts' reducer reads the scans and the
+    // distinct count's reducer: HAVING drops the phrase there or it is ranked, and the finaliser
+    // reads no more than the ranked groups.
     let (first, exec) = planned(&by("SearchPhrase"), CrossSlot::Thread);
     let reads = inputs(&exec);
+    let scans: Vec<u32> = (0..first).collect();
     for partition in 0..4 {
-        let family = [first + partition, first + 4 + partition];
-        let joining = first + 8 + partition;
-        assert_eq!(reads[joining as usize], family);
-        for id in family {
-            let reducer = reducer(&exec, id);
-            assert_eq!((reducer.cut, reducer.having), (Cut::None, None));
-        }
+        let (joining, other) = (first + partition, first + 4 + partition);
+        assert_eq!(reads[other as usize], scans);
+        let pairs = reducer(&exec, other);
+        assert_eq!((pairs.cut, pairs.having), (Cut::None, None));
+        assert_eq!(reads[joining as usize], [&scans[..], &[other]].concat());
         let joined = reducer(&exec, joining);
         assert_eq!((joined.cut, joined.having), (Cut::Rank(0), bound));
-        assert_eq!((joined.producer_count, joined.fetch), (2, Some(10)));
-        // Its runs follow those of the families' reducers.
-        assert_eq!(joined.spill.unwrap().1, 8 + partition);
+        assert_eq!((joined.producer_count, joined.fetch), (first + 1, Some(10)));
+        assert_eq!(joined.spill.unwrap().1, partition);
     }
-    let last: Vec<u32> = (first + 8..first + 12).collect();
-    assert_eq!(reads.last(), Some(&last));
+    assert_eq!(
+        reads.last(),
+        Some(&(first..first + 4).collect::<Vec<u32>>())
+    );
     let merged = |exec: &ExecutionPlan| match root_program(exec).input {
         FinaliseInput::Merge {
             partition, having, ..
         } => (partition, having),
         input => panic!("{input:?}"),
     };
+    // Its runs follow the reducers'.
+    assert_eq!(merged(&exec), (8, None));
+    // Its scans' group partials have a COUNT of no rows in the distinct count's place.
+    let ScanOutput::Combine(combines) = &self::scans(&exec)[0].output else {
+        panic!("a scan that does not combine");
+    };
+    let kinds = |at: usize| combines[at].aggregates.iter().map(|agg| agg.kind);
+    assert!(kinds(0).eq([AggKind::CountStar, AggKind::Count]));
+    assert!(kinds(1).eq([AggKind::CountDistinct]));
+    // Two distinct counts: the joining reducers read theirs, and no scan.
+    let (first, exec) = planned(
+        "SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u, COUNT(DISTINCT RegionID) FROM hits \
+         GROUP BY SearchPhrase ORDER BY u DESC LIMIT 10",
+        CrossSlot::Thread,
+    );
+    let reads = inputs(&exec);
+    for joining in first..first + 4 {
+        assert_eq!(reads[joining as usize], [joining + 4, joining + 8]);
+        assert_eq!(reducer(&exec, joining).cut, Cut::Rank(0));
+    }
     assert_eq!(merged(&exec), (12, None));
     // One region's users are spread over the partitions, and between Durable Objects no reducer
     // reads another: the finaliser joins the groups.
@@ -1045,9 +1067,9 @@ fn a_native_export_of_complementary_families_is_a_shard_a_partition() {
     let exports = finalisers(&exec);
     assert_eq!(exports.len(), 2);
     assert!(exports.iter().all(|e| e.input == FinaliseInput::Stream));
-    // One scan, two reducers a family, one a partition that joins them, and its shard.
-    let read: Vec<Vec<u32>> = vec![vec![1, 3], vec![2, 4], vec![5], vec![6]];
-    assert_eq!(inputs(&exec)[5..], read);
+    // One scan, two reducers that join its groups with the distinct count's, and their shards.
+    let read: Vec<Vec<u32>> = vec![vec![0, 3], vec![0, 4], vec![0], vec![0], vec![1], vec![2]];
+    assert_eq!(inputs(&exec)[1..], read);
 }
 
 /// The count a hash graph's reducers rank its groups by, and how they order its ties.

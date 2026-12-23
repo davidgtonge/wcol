@@ -163,6 +163,7 @@ function fakeCatalog(lake: ReturnType<typeof jobBucket>) {
     faults,
     commits,
     create,
+    apply,
     set down(value: boolean) {
       down = value;
     },
@@ -294,6 +295,28 @@ describe("a job that appends to an Iceberg table", { skip: notBuilt }, () => {
     ]);
   });
 
+  it("appends joined rows, and a joined result that is grouped", { timeout: 120_000 }, async () => {
+    catalog.create("joined");
+    const { jobs } = cluster(lake, uri);
+    const rows = "SELECT a.id, b.name FROM t a JOIN t b ON a.id = b.id WHERE b.id < 1000";
+    const groups = "SELECT a.id, AVG(b.score) AS score FROM t a JOIN t b ON a.id = b.id WHERE b.id >= 1000 GROUP BY a.id";
+    for (const [jobId, sql, added] of [["join-rows", rows, 1000], ["join-groups", groups, ROWS - 1000]] as const) {
+      const answer = await run(jobs, append(jobId, sql, "joined", { maxNodes: 3 }));
+      assert.equal(answer.state, "completed", JSON.stringify(answer));
+      assert.equal(answer.outputRows, added);
+    }
+    const [[count, total, names, scores]] = (await select(jobs, "read-joined", "SELECT COUNT(*), SUM(id), COUNT(name), SUM(score) FROM t", "joined")) as [number[]];
+    assert.deepEqual([count, total, names, scores], [ROWS, sum(ids), ids.slice(0, 1000).filter((i) => i % 11).length, sum(ids.slice(1000)) / 4]);
+  });
+
+  it("refuses a table whose metadata is past what the coordinator reads", { timeout: 60_000 }, async () => {
+    catalog.create("huge", (metadata) => (metadata.properties.note = "x".repeat(17 << 20)));
+    const { jobs } = cluster(lake, uri);
+    const answer = await jobs.submit(append("huge", "SELECT id FROM t", "huge"));
+    assert.equal(answer.status, 400, JSON.stringify(answer.body));
+    assert.match(String(answer.body.error), /more than 16 MiB/);
+  });
+
   it("commits nothing for a result of no rows", { timeout: 60_000 }, async () => {
     catalog.create("empty");
     const { jobs } = cluster(lake, uri);
@@ -337,6 +360,18 @@ describe("a job that appends to an Iceberg table", { skip: notBuilt }, () => {
     }
   });
 
+  it("appends once when a commit that went unanswered lands as the next is sent", { timeout: 60_000 }, async () => {
+    catalog.create("late");
+    const { jobs } = cluster(lake, uri);
+    const before = catalog.commits.length;
+    catalog.faults.push("failed-before", async () => void assert.ok(catalog.apply("late", catalog.commits[before]!)));
+    const answer = await run(jobs, append("late", `SELECT ${COLUMNS} FROM t`, "late"));
+    assert.equal(answer.state, "completed", JSON.stringify(answer));
+    assert.equal(catalog.commits.length - before, 2);
+    assert.equal(snapshots("late"), 1);
+    assert.deepEqual(await select(jobs, "read-late", TOTALS, "late"), [totals(ids)]);
+  });
+
   it("leaves a commit it cannot settle to recovery, which appends once", { timeout: 120_000 }, async () => {
     // Applied, then the catalog is gone; and never applied by any of the tries.
     const cases = [
@@ -375,7 +410,7 @@ describe("a job that appends to an Iceberg table", { skip: notBuilt }, () => {
     for (let alarm = 0; alarm < 2; alarm++) await jobs.alarm("exhausted");
     const failed = await jobs.status("exhausted");
     assert.equal(failed.state, "failed", JSON.stringify(failed));
-    assert.match(String(failed.error), /publishing failed 3 times: appending snapshot \d+/);
+    assert.match(String(failed.error), /publishing failed 3 times: appending snapshot \d+: .* if the table has that snapshot, it has the job's rows/);
     assert.equal(snapshots("unreachable"), 0);
     assert.equal(catalog.faults.length, 0);
   });
@@ -453,7 +488,6 @@ describe("a job that appends to an Iceberg table", { skip: notBuilt }, () => {
     await refused(/unused is uuid, which WCOL cannot write/, { sql: "SELECT id, name AS unused FROM t" }, (m) => (m.schemas[0].fields[9].type = "uuid"));
     await refused(/n is long in the table, and the result's is INT32/, {}, (m) => (m.schemas[0].fields[1].type = "long"));
     await refused(/two columns called id/, { sql: "SELECT id, id FROM t" });
-    await refused(/a JOIN's Parquet export/, { sql: "SELECT a.id FROM t a JOIN t b ON a.id = b.id" });
     const output = { format: "iceberg", iceberg: target("refused-0"), mode: "append" };
     await refused(/output\.mode must be "append"/, { output: { ...output, mode: "overwrite" } });
     await refused(/output\.mode must be "append"/, { output: { format: "iceberg", iceberg: target("refused-0") } as never });

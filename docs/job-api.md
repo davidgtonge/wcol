@@ -63,9 +63,11 @@ A job reads the table as it was when the job was sent:
 
 WCOL refuses a table that it cannot read in full, and says why:
 
-- It has equality deletes, or more than 4,194,304 deleted rows. Compacting the table removes them.
+- It has equality deletes. Compacting the table removes them.
+- Its metadata, deletes included, is over 16 MiB, or takes over 40 MiB of memory once read. A table may have about 50,000 data files, 12,000 snapshots or 1.3 million deleted rows. To make its metadata smaller, expire old snapshots, rewrite its manifests and compact its deletes.
 - A data file is not Parquet, is encrypted, has no field ids, or is in a bucket that the catalog's settings do not list.
 - A column's type was widened after some files were written, or older files need its default value.
+- A data file leaves out a column whose value its partition holds, as a table moved from Hive may have.
 
 A nested column is refused only if the query reads it.
 
@@ -104,14 +106,14 @@ WCOL refuses, and leaves the table as it was, when:
 - The result has a column that the table does not, or lacks one that the table requires or gives a write default.
 - A type differs, or is one that WCOL cannot write: decimals, `time`, `uuid`, `binary`, `fixed` and nested types.
 - A required column would get a `NULL`.
-- The query joins tables. A join's result cannot be written as Parquet yet.
-- The table's schema, partitioning, sort order or location changed while the job ran. Send the job again.
+- The table's schema, partitioning, sort order or location changed while the job ran.
+- Its metadata is over the limits that [reading](#iceberg-tables) has. An append reads the metadata of every snapshot, and the list of manifests, but not the manifests.
 
 Most of these are answered before the job runs. A query that runs in several steps is checked at its last one, and a `NULL` in a required column when it is met: then the job fails.
 
 The new files are in the table's data folder, so their bucket and the metadata's must be in the catalog's `buckets`. The snapshot lists the column counts and, but for `float`, `double` and `string`, their least and greatest values.
 
-If another writer commits first, WCOL builds its commit again on theirs, without writing the data again. If the catalog does not answer a commit, WCOL looks in the table for the job's snapshot before it sends another, so the rows are added once. A job that fails for that reason names the snapshot id: **look for it in the table before you send the job again**, as the catalog may still have applied the commit. Another job sent with the same query appends again.
+If another writer commits first, WCOL builds its commit again on theirs, without writing the data again. If the catalog does not answer a commit, WCOL looks in the table for the job's snapshot before it sends another, so the rows are added once. If a job's error names a snapshot id, the job failed while it was committing: **look for that snapshot in the table before you send another job**, as the catalog may still have applied the commit. Another job with the same query appends again, so give the request an [`idempotencyKey`](#send-a-request-again) if you may have to repeat it.
 
 A job that fails, or is run again, can leave files that no snapshot lists, in the table's `data` and `metadata` folders, with names that start with `wcol-` and `snap-`. Readers do not see them. Your catalog's removal of orphan files deletes them.
 

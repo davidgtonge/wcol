@@ -36,7 +36,7 @@ unchanged.
 | 5. A transport of its own | Implemented, tested | `EdgeTransport::Thread`, `CrossSlot::Thread` from a job's `"host": "native"` (`wcol-plan/src/plan/job_plan.rs`, `apply_planner_hints`); `wiring::wire` refuses Durable Object transports; `cross_slot_edges_take_the_configs_transport`, `a_native_plan_moves_edges_between_slots_on_threads`, `graphs_the_ports_cannot_carry_are_refused` |
 | 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::reserve`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_threaded_run_fails_with_reads_in_flight` |
 | 7. Floors at open, each byte once | Implemented, tested | `run_native::check_budget`, `NativeError::OverBudget`; `run_native/memory.rs` reserves every floor before any task opens, but for scans of rows that take turns, and grants the rest (`floors_over_the_budget_open_nothing`, `a_growth_is_granted_whole_or_refused`); a reducer's floor is its opening table, its spill block and two merge blocks. Outstanding: process memory is not checked against the budget |
-| 8. Placement | Implemented | `wcol/src/run_native/` behind `wcol`'s `native` feature; the pool calls behind `wcol-exec`'s, so not in the node Wasm; `wcol::native_job` and the `native_run` command (`wcol/src/bin/native_run.rs`) |
+| 8. Placement | Implemented | `wcol/src/run_native/` behind `wcol`'s `native` feature; the pool calls behind `wcol-exec`'s, so not in the node Wasm; `wcol::native_job` and the `wcol` command (`wcol/src/bin/wcol.rs`) |
 | 9. `Send` without `unsafe` | Implemented, checked at compile time | `assert_send` on `StreamPoolSession`, `ReduceTask`, `ScanTask` and `FinaliseTask` |
 | 10. Copies before scheduler tuning | Implemented | stage 5's copies are out (but Workers' scan reads); no scheduler tuning was made |
 
@@ -493,7 +493,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
 - **Status:** the floor check is built: `run_native::check_budget(exec, executor, budget)` sums every
   task's floor before any task opens, and refuses a graph over the budget with
   `NativeError::OverBudget { floors, budget }` (`a_graph_over_the_budget_is_refused_with_its_floors`;
-  `native_run --memory`). Grants are built, merge fan-in included (stage 6, below). Engine memory is measured as the
+  `wcol --memory`). Grants are built, merge fan-in included (stage 6, below). Engine memory is measured as the
   allocator's peak above the run's start (`alloc_track`, `native_bench`'s `peak_bytes`), and a
   counted run checks every reservation against it (below). Process memory is reported apart
   from it (`native_bench`'s `counted.process`, below). **Open point:** the
@@ -554,7 +554,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   each task's heap and holding (`task_heap_bytes`, `task_held_bytes`). Timed runs count
   nothing.
 - **The planner sizes a graph to the host's budget** when the job carries it (`memoryBytes`,
-  which `native_bench` and `native_run --memory` set; `PhysicalPlannerConfig::within`): no more
+  which `native_bench` and `wcol --memory` set; `PhysicalPlannerConfig::within`): no more
   reducers than the budget holds tables of their 16 MiB target, no more partitions written as
   Parquet shards (a CTE's table, a grouped export) than the three eighths the scans leave hold
   the shards' sinks, about 85 MiB each (`max_shards`), and the scans' floors within five eighths
@@ -614,7 +614,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   touched). Resident pages are reported beside it, with the reclaimable pages at their peak,
   resident less footprint: on macOS resident does not fall when the engine frees, because the
   allocator marks freed pages reclaimable and the OS takes them back only when it needs them.
-- **The allocator is mimalloc.** `native_run` declares it, and the counting
+- **The allocator is mimalloc.** `wcol` declares it, and the counting
   allocator (`alloc-track-native`) wraps it, so `native_bench` times and counts the allocator
   the binaries run. It keeps the pages it frees for its next allocations, where glibc's malloc
   unmaps a large block on free and faults fresh pages in for the next. Engine memory and every
@@ -1188,7 +1188,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
      - a job that fails with reads in flight: `a_threaded_run_fails_with_reads_in_flight`.
 3. **Planning for the native host.** **Built 2026-12-10.** A job body's `"host": "native"` sets
    the planner's `CrossSlot::Thread`; `run_native` refuses an edge planned to cross Durable
-   Objects; `wcol::native_job` and the `native_run` command run a JSON job.
+   Objects; `wcol::native_job` and the `wcol` command run a JSON job.
    `run_native::check_budget` sums each task's floor before any opens: a scan's new
    `scan::task::task_bytes` (scanner, combine tables, slots, a rows output's batch and
    top-k), a reducer's and a finaliser's `task_bytes`. The floors overstated

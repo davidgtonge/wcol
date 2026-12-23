@@ -70,7 +70,7 @@ export const snippet = (commands: string) => `<div class="snippet"><pre><code>${
 export const QUICKSTART = snippet(`curl -L ${LATEST}/wcol-linux-$(uname -m).tar.gz |
   tar xz
 curl -LO ${GITHUB}/raw/main/data/hits_subset_500k.parquet
-wcol-linux-$(uname -m)/native_run hits_subset_500k.parquet \\
+wcol-linux-$(uname -m)/wcol hits_subset_500k.parquet \\
   "SELECT RegionID, COUNT(*) AS n FROM hits GROUP BY RegionID ORDER BY n DESC LIMIT 5"`);
 
 /** `diagram` is query.svg, part of the page so that it takes the page's colours. */
@@ -128,8 +128,8 @@ ${QUICKSTART}
 <p>To build from source instead, with <a href="https://rustup.rs">Rust</a> installed:</p>
 ${snippet(`git clone ${GITHUB}.git
 cd wcol/rust
-cargo build --release --locked -p wcol --features native --bin native_run
-target/release/native_run ../data/hits_subset_500k.parquet "SELECT COUNT(*) FROM hits"`)}
+cargo build --release --locked -p wcol --bin wcol
+target/release/wcol ../data/hits_subset_500k.parquet "SELECT COUNT(*) FROM hits"`)}
 
 <h2 id="features">What is supported</h2>
 <p>This is what ${RELEASE} runs. What it cannot run, it refuses with an error that says why.</p>

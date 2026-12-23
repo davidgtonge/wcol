@@ -739,7 +739,7 @@ fn a_native_host_sizes_its_reducers_and_their_finalisers_tables() {
 #[test]
 fn a_hash_shard_export_is_a_finaliser_of_one_reducer() {
     use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
-    let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
+    let sql = "SELECT a, COUNT(*) FROM flat GROUP BY a";
     let (exec, _) = built(sql, 2, Some(4096));
     assert_eq!(
         opcodes(&exec),
@@ -1104,21 +1104,35 @@ fn a_native_host_joins_complementary_families_a_partition_at_a_time() {
 }
 
 #[test]
-fn a_native_export_of_complementary_families_is_a_shard_a_partition() {
+fn a_native_export_of_complementary_families_is_a_shard_a_partition_of_many_groups() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
+    let footer = open_plan(&path).unwrap().1;
     let mut config = PhysicalPlannerConfig {
         cross_slot: CrossSlot::Thread,
         parquet_row_group_rows: Some(4096),
         ..Default::default()
     };
     config.hash_aggregate.reducers = Some(2);
-    let sql = "SELECT a, COUNT(DISTINCT b), COUNT(*) FROM flat GROUP BY a";
-    let (exec, _) = plan_query_graph(sql, "flat", &flat_footer(), 2, 8, &config).unwrap();
+    let planned = |key: &str| {
+        let sql =
+            format!("SELECT {key}, COUNT(DISTINCT URLHash), COUNT(*) FROM hits GROUP BY {key}");
+        plan_query_graph(&sql, "hits", &footer, 1, 1024, &config)
+            .unwrap()
+            .0
+    };
+    let exec = planned("UserID");
     let exports = finalisers(&exec);
     assert_eq!(exports.len(), 2);
     assert!(exports.iter().all(|e| e.input == FinaliseInput::Stream));
     // One scan, two reducers that join its groups with the distinct count's, and their shards.
     let read: Vec<Vec<u32>> = vec![vec![0, 3], vec![0, 4], vec![0], vec![0], vec![1], vec![2]];
     assert_eq!(inputs(&exec)[1..], read);
+    // A region's values are spread over the partitions, so one finaliser merges the regions.
+    let exec = planned("RegionID");
+    let exports = finalisers(&exec);
+    assert_eq!(exports.len(), 1);
+    assert!(matches!(exports[0].input, FinaliseInput::Merge { .. }));
 }
 
 /// The count a hash graph's reducers rank its groups by, and how they order its ties.

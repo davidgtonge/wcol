@@ -18,7 +18,7 @@ use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit as ArrowUnit};
 use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{holds_null, FloatVec, IntVec, OwnedColumn};
+use wcol_data::{holds_null, FloatVec, IntVec, OwnedColumn, OwnedData};
 use wcol_plan::plan::ResultType;
 
 use crate::alloc_track;
@@ -178,25 +178,21 @@ fn bug(why: ArrowError) -> WcolError {
 }
 
 fn array(column: OwnedColumn, to: &DataType) -> WcolResult<ArrayRef> {
-    let (values, nulls) = match column {
+    let nulls = column.nulls;
+    let values = match column.data {
         // Whatever its type, if no row has a value.
-        OwnedColumn::I64 { nulls, .. } if nulls.iter().all(|valid| *valid == 0) => {
+        OwnedData::I64(_) if nulls.iter().all(|valid| *valid == 0) => {
             return Ok(new_null_array(to, nulls.len()))
         }
-        OwnedColumn::I64 { values, nulls, .. } => (integers(values, &nulls, to)?, nulls),
-        OwnedColumn::F64 { values, nulls, .. } => (floats(values, to)?, nulls),
-        OwnedColumn::Utf8 {
-            offsets,
-            bytes,
-            nulls,
-            ..
-        } => match to {
+        OwnedData::I64(values) => integers(values, &nulls, to)?,
+        OwnedData::F64(values) => floats(values, to)?,
+        OwnedData::Utf8 { offsets, bytes } => match to {
             DataType::Utf8 | DataType::Binary => return strings(offsets, bytes, &nulls, to),
-            DataType::FixedSizeBinary(_) => (uuids(&offsets, &bytes), nulls),
-            DataType::Decimal128(..) => (sums(&offsets, &bytes)?, nulls),
+            DataType::FixedSizeBinary(_) => uuids(&offsets, &bytes),
+            DataType::Decimal128(..) => sums(&offsets, &bytes)?,
             _ => return Err(format!("text in a column of {to}").into()),
         },
-        OwnedColumn::DictId { .. } => return Err("a dictionary's ids".into()),
+        OwnedData::DictId { .. } => return Err("a dictionary's ids".into()),
     };
     let array = ArrayData::builder(to.clone())
         .len(nulls.len())

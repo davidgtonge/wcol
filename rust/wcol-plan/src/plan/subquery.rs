@@ -30,7 +30,7 @@ use wcol_data::date::days_from_text;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
-use wcol_exec::tasks::finalise::json::{cell, Print, ResultColumn};
+use wcol_exec::tasks::finalise::json::{Print, ResultColumn};
 use wcol_parquet::Plan;
 
 /// The most a subquery's values may take compiled as an IN list ([`wcol_predicate::in_bytes`]),
@@ -422,7 +422,7 @@ fn values(
             .ok_or("a subquery's rows lack its column")?;
         let mask = batch.effective_selection_mask();
         for row in (0..view.row_count).filter(|&row| mask.is_selected(row)) {
-            let value = match cell(found, row)? {
+            let value = match found.entry(row)? {
                 None => Value::Null,
                 Some(Entry::Int(days)) if date => {
                     let (year, month, day) = wcol_data::date::civil_from_days(days);

@@ -1,7 +1,7 @@
 //! Resident sink of a planned graph. Typed batches stay in the graph's Wasm instance.
 
 use crate::kernels::kmeans::{
-    wire, FeatureMoments, IterativeKernel, KMeansConfig, KMeansKernel, KMeansResident,
+    standardize, wire, FeatureMoments, KMeansConfig, KMeansKernel, KMeansResident,
 };
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, WcolColumn};
@@ -188,21 +188,9 @@ impl ResidentExec {
                     .ok_or("resident feature size overflow")?;
                 check_memory_limit(peak, self.memory_limit)?;
                 self.normalize_peak = self.normalize_peak.max(peak);
-                let values = raw
-                    .iter()
-                    .enumerate()
-                    .map(|(index, value)| {
-                        let column = index % dims;
-                        if value.is_nan() || scales[column] == 0.0 {
-                            0.0
-                        } else {
-                            ((value - means[column]) / scales[column]) as f32
-                        }
-                    })
-                    .collect();
                 let resident = self
                     .kernel
-                    .load_owned(values, dims)
+                    .load_owned(standardize(raw, &means, &scales), dims)
                     .map_err(|e| format!("resident normalization: {e:?}"))?;
                 self.data = Data::Normalized(resident);
             }
@@ -236,7 +224,7 @@ impl ResidentExec {
                     .map_err(|e| format!("resident state: {e:?}"))?;
                 let partial = self
                     .kernel
-                    .compute(resident, &state, 0)
+                    .compute(resident, &state)
                     .map_err(|e| format!("resident round: {e:?}"))?;
                 self.response = self
                     .kernel

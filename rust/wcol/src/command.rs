@@ -1,5 +1,6 @@
-//! The `wcol` command (`docs/command.md`): run one SQL query over Parquet files on the native
-//! host. The binary and the npm package's `wcol` both call [`run`].
+//! The `wcol` command (`docs/command.md`): run one SQL query over Parquet or CSV files on the
+//! native host. A file whose name ends in `.csv` or `.tsv` is read as CSV (`docs/csv.md`). The
+//! binary and the npm package's `wcol` both call [`run`].
 //!
 //! ```text
 //! cargo run --release -p wcol -- \
@@ -14,7 +15,7 @@
 //! ```
 //! `--source NAME=FILE,...` names a table and its files, of one schema, and may be given for
 //! several tables; `<file.parquet>` is the one file of the table `--table` names, whose columns
-//! `--types` types. A query reads either.
+//! `--types` types. A query reads either. A table of CSV has one file.
 //!
 //! The query is planned for the native host on at most `--nodes` scans (default:
 //! `native_job::default_scans`, one a worker up to the host's 128 input streams; a table of more
@@ -25,8 +26,9 @@
 //! that N such processes run at once: the default workers and budget are then one's share.
 //!
 //! `--types` reads integer columns as `DATE` (days) or `TIMESTAMP_S` (seconds), as a job's
-//! source `types` do: a file such as ClickBench's stores them without a logical type. An answer
-//! of more than `--row-cap` rows (default: 100,000; 0: no cap) is cut there and marked truncated.
+//! source `types` do: a file such as ClickBench's stores them without a logical type. It reads a
+//! column of a CSV file as `VARCHAR`, where the rows sampled make it another type. An answer of
+//! more than `--row-cap` rows (default: 100,000; 0: no cap) is cut there and marked truncated.
 //!
 //! `--timeout` ends the process, with an error, once it has run that many seconds (default: no
 //! limit): a small file can claim billions of rows.
@@ -55,7 +57,7 @@ use std::time::{Duration, Instant};
 
 use wcol_data::catalog::Logical;
 use wcol_data::error::WcolResult;
-use wcol_plan::plan::job::source_type;
+use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
 use crate::alloc_track;
 use crate::export::{Options, Target, Unfinished};
@@ -66,7 +68,7 @@ use crate::usable_memory::{budget_of, usable_memory};
 
 /// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.
 const ROW_CAP: u32 = 100_000;
-const USAGE: &str = "usage: wcol <file.parquet> | --source NAME=FILE,... <sql> \
+const USAGE: &str = "usage: wcol <file.parquet | file.csv> | --source NAME=FILE,... <sql> \
                      [--threads N] [--nodes N] [--table NAME] [--memory BYTES] [--share N] \
                      [--row-cap N] [--timeout SECONDS] [--types COLUMN=TYPE,...] \
                      [--output FILE | --output FOLDER/ [--partition-by COLUMN,...] \
@@ -239,8 +241,8 @@ fn parse_types(list: &str) -> Result<BTreeMap<String, Logical>, String> {
         let (column, ty) = item
             .split_once('=')
             .ok_or_else(|| format!("--types takes COLUMN=TYPE, not {item:?}"))?;
-        let ty = source_type(ty)
-            .ok_or_else(|| format!("--types: {column} must be DATE or TIMESTAMP_S"))?;
+        let ty =
+            source_type(ty).ok_or_else(|| format!("--types: {column} must be {SOURCE_TYPES}"))?;
         Ok((column.to_string(), ty))
     };
     list.split(',').map(typed).collect()
@@ -409,6 +411,9 @@ pub fn run(args: impl Iterator<Item = String>) -> u8 {
             end_after(limit, Arc::clone(&unfinished))?;
         }
         alloc_track::fit_pages_to_budget(Some(args.budget));
+        if args.output.is_some() {
+            alloc_track::free_at_once(args.budget);
+        }
         answer(&args, &mut std::io::stdout().lock(), &unfinished)
     });
     match ran {

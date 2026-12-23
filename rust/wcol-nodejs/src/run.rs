@@ -16,7 +16,7 @@ use wcol::query::{Answer, Limits, Query, Table};
 use wcol::run_native::Threads;
 use wcol::usable_memory::usable_memory;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_plan::plan::job::source_type;
+use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
 use crate::gate::Gate;
 use crate::napi::{Callback, Js};
@@ -37,7 +37,7 @@ pub struct Request {
     form: Form,
 }
 
-/// A table's files, and what their integer columns hold, by name ([`source_type`]).
+/// A table's files, and what their columns hold, by name ([`source_type`]).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Files {
@@ -109,7 +109,7 @@ fn answer(request: &Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
 fn table((name, Files { files, types }): (&String, &Files)) -> WcolResult<Table> {
     let typed = |(column, ty): (&String, &String)| {
         let unknown = || {
-            let why = format!("{name}.types.{column} must be DATE or TIMESTAMP_S");
+            let why = format!("{name}.types.{column} must be {SOURCE_TYPES}");
             WcolError::new(ErrorClass::BadInput, why)
         };
         Ok((column.clone(), source_type(ty).ok_or_else(unknown)?))

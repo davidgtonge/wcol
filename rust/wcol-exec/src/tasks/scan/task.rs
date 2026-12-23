@@ -16,14 +16,19 @@ use wcol_data::{emptied_views, WcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 use super::combine::{self, ROW_HASH_BYTES};
+#[cfg(feature = "csv")]
+use super::csv::CsvScan;
+use super::input::Input;
 use super::program::ingest::{IngestGroup, IngestGroupChunk};
-use super::program::{predicates_bytes, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
-use super::source::{skipping_bytes, Next, ParquetScan};
+use super::program::{
+    predicates_bytes, RowGroups, RowSend, Rows, ScanInput, ScanOutput, ScanProgram,
+};
+use super::source::{skipping_bytes, Next};
 use super::timings::{since, tick, Timings};
 use crate::tasks::output::{top_k_room, with_computed, OpenError, Output};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::{parquet_sink_bytes, SINK_BYTES};
-use crate::tasks::scan::program::scanner::{scan_bytes, scan_config, ScanFooter, Unscannable};
+use crate::tasks::scan::program::scanner::{scan_bytes, Unscannable};
 use crate::transport::port_budget::{port_bytes, Slots, OUTPUT_SLOTS};
 use wcol_aggregate::combine::Combiner;
 use wcol_parquet::footer::Chunk;
@@ -108,7 +113,7 @@ impl fmt::Display for ScanTaskError {
 impl std::error::Error for ScanTaskError {}
 
 pub struct ScanTask {
-    source: ParquetScan,
+    source: Input,
     /// The predicates the scanner does not fuse. Its mask is the lent batch's selection until
     /// the next batch: an output that stopped in the batch goes on in it by that mask, and the
     /// filter does not run again ([`lent_selection`]).
@@ -150,8 +155,8 @@ impl ScanTask {
         let catalog = &program.catalog;
         let batch_rows = program.batch_rows as usize;
         let dictionaries = program.output.dictionaries();
-        let mut source = ParquetScan::open(program, dictionaries).map_err(ScanTaskError::open)?;
-        let planned = source.planned_columns();
+        let mut source = Input::open(program, dictionaries).map_err(ScanTaskError::open)?;
+        let planned = &program.source.input.scanned_columns();
         let bounded = match &program.output {
             ScanOutput::Rows(rows) => bound_column(rows, catalog, planned),
             ScanOutput::Combine(combines) => match combines.as_slice() {
@@ -161,14 +166,12 @@ impl ScanTask {
                 _ => None,
             },
         };
-        let strings = usize::try_from(program.source.scan.string_bytes)
-            .map_err(|_| ScanTaskError::open("the string buffer does not fit"))?;
         let output = Output::open(
             &program.output,
             catalog,
             slot_bytes,
             batch_rows,
-            strings,
+            program.source.input.budgets().string_bytes,
             bounded,
         )
         .map_err(|why| match why {
@@ -179,8 +182,8 @@ impl ScanTask {
         let computing = if after.is_empty() {
             None
         } else {
-            let (planned, row_id) = (source.planned_columns(), program.row_id());
-            let read = |id: u32| planned.contains(&id) || row_id == Some(id);
+            let (columns, row_id) = (program.source.input.columns(), program.row_id());
+            let read = |id: u32| columns.contains(&id) || row_id == Some(id);
             let limits = computed_limits(program);
             let computing =
                 Computing::open(&after, catalog, read, limits).map_err(ScanTaskError::open)?;
@@ -189,15 +192,16 @@ impl ScanTask {
         let filter = if program.filter.is_empty() {
             Vec::new()
         } else {
-            let planned = source.planned_columns();
-            let split = split_fusion(program, planned, source.row_id_column())
-                .map_err(ScanTaskError::open)?;
-            let fused = wcol_parquet::Fusion {
-                rows: split.row_ids.map(|ids| source.rows_named(ids)),
-                ..split.fused
-            };
-            if !fused.specs.is_empty() || fused.rows.is_some() {
-                source.set_fusion(fused).map_err(ScanTaskError::open)?;
+            let split =
+                split_fusion(program, planned, program.row_id()).map_err(ScanTaskError::open)?;
+            if let Some(scanner) = source.parquet_mut() {
+                let fused = wcol_parquet::Fusion {
+                    rows: split.row_ids.map(|ids| scanner.rows_named(ids)),
+                    ..split.fused
+                };
+                if !fused.specs.is_empty() || fused.rows.is_some() {
+                    scanner.set_fusion(fused).map_err(ScanTaskError::open)?;
+                }
             }
             split.remaining
         };
@@ -501,8 +505,7 @@ pub fn check(program: &ScanProgram) -> Result<(), ScanTaskError> {
 
 /// Everything a scan of `program` holds, the floor a host reserves, with its pool's `outputs`
 /// slots: its source ([`source_bytes`]) and its room for a batch's column views
-/// ([`views_bytes`]); the scanner's ([`scan_bytes`]: its reads, pages, dictionaries and
-/// strings, and a rows output's dictionary copy and row ids); its residual filter's
+/// ([`views_bytes`]); its residual filter's
 /// ([`residual_bytes`]); each combine's table ([`Combiner::bytes_for`]), keying
 /// ([`combine::keying_bytes`]) and least first key parts ([`combine::least_bytes`]); or a rows
 /// output's rows ([`row_output_bytes`]); and the decoded program itself, held while the task
@@ -513,35 +516,23 @@ pub fn task_bytes(
     outputs: usize,
 ) -> Result<usize, ScanTaskError> {
     let too_large = || ScanTaskError::open("the scan's floor is larger than memory");
-    let unscannable = |err: Unscannable| ScanTaskError::open(err.to_string());
-    let footer = program.footer().map_err(unscannable)?;
-    let computed = computed_bytes(program, &footer)?;
-    let residual = residual_bytes(program, &footer)?;
-    let scanner = scan_bytes(
-        &footer,
-        &program.source.scan,
-        program.batch_rows as usize,
-        program.output.dictionaries(),
-    )
-    .map_err(unscannable)?
-    .checked_add(source_bytes(&program.source, &footer))
-    .and_then(|bytes| bytes.checked_add(program.heap_bytes()))
+    let batch_rows = program.batch_rows as usize;
     // A batch lends each column the scan reads, and its row ids if it has them; one that
     // computes columns lends it again with them.
-    .and_then(|bytes| {
-        let lent = footer.columns.len() + usize::from(footer.row_id.is_some());
-        bytes.checked_add(views_bytes(lent))
-    })
-    .and_then(|bytes| bytes.checked_add(computed))
-    .and_then(|bytes| bytes.checked_add(residual))
-    .ok_or_else(too_large)?;
-    let batch_rows = program.batch_rows as usize;
-    let strings = scan_config(&program.source.scan, footer.columns.len(), batch_rows).string_bytes;
+    let lent = program.source.input.columns().len() + usize::from(program.row_id().is_some());
+    let computed = computed_bytes(program, lent);
+    let residual = residual_bytes(program)?;
+    let scanner = source_bytes(program)?
+        .checked_add(program.heap_bytes())
+        .and_then(|bytes| bytes.checked_add(views_bytes(lent)))
+        .and_then(|bytes| bytes.checked_add(computed))
+        .and_then(|bytes| bytes.checked_add(residual))
+        .ok_or_else(too_large)?;
     let output = output_bytes(
         &program.output,
         &program.catalog,
         batch_rows,
-        strings,
+        program.source.input.budgets().string_bytes,
         slots,
     )?;
     slots
@@ -599,26 +590,24 @@ pub(crate) fn rows_bytes(batches: usize, rows: usize, columns: usize) -> Option<
 }
 
 /// What a scan's computed columns besides its row ids hold ([`Computing::bytes_for`]), and
-/// its room for a batch's views with them.
-fn computed_bytes(program: &ScanProgram, footer: &ScanFooter) -> Result<usize, ScanTaskError> {
+/// its room for a batch's views with them, besides the `lent` it reads.
+fn computed_bytes(program: &ScanProgram, lent: usize) -> usize {
     let after = computed_after_filter(program);
     if after.is_empty() {
-        return Ok(0);
+        return 0;
     }
-    let lent = footer.columns.len() + usize::from(footer.row_id.is_some()) + after.len();
     let held = Computing::bytes_for(&after, computed_limits(program));
-    Ok(held.saturating_add(views_bytes(lent)))
+    held.saturating_add(views_bytes(lent + after.len()))
 }
 
-/// What a scan's scanner gives its computed columns.
+/// What a scan's source gives its computed columns.
 fn computed_limits(program: &ScanProgram) -> Limits {
-    let batch_rows = program.batch_rows as usize;
-    let config = scan_config(&program.source.scan, 0, batch_rows);
+    let budgets = program.source.input.budgets();
     Limits {
-        batch_rows,
-        dictionary_bytes: config.dictionary_bytes,
+        batch_rows: program.batch_rows as usize,
+        dictionary_bytes: budgets.dictionary_bytes,
         // A batch's values of a text column are lent from one page, or packed in its strings.
-        text_bytes: config.page_bytes.max(config.string_bytes),
+        text_bytes: budgets.page_bytes.max(budgets.string_bytes),
     }
 }
 
@@ -627,15 +616,14 @@ fn computed_limits(program: &ScanProgram) -> Limits {
 /// for each entry of the dictionary each predicate last tested, and each IN's compiled list;
 /// and the predicates themselves, copied from the program, while they compile. The scanner
 /// charges a dictionary of `n` entries at least `4n` bytes of its room.
-fn residual_bytes(program: &ScanProgram, footer: &ScanFooter) -> Result<usize, ScanTaskError> {
-    let split =
-        split_fusion(program, &footer.columns, footer.row_id).map_err(ScanTaskError::open)?;
+fn residual_bytes(program: &ScanProgram) -> Result<usize, ScanTaskError> {
+    let fusible = program.source.input.scanned_columns();
+    let split = split_fusion(program, &fusible, program.row_id()).map_err(ScanTaskError::open)?;
     if split.remaining.is_empty() {
         return Ok(0);
     }
     let batch_rows = program.batch_rows as usize;
-    let config = scan_config(&program.source.scan, footer.columns.len(), batch_rows);
-    let entries = config.dictionary_bytes / 4;
+    let entries = program.source.input.budgets().dictionary_bytes / 4;
     let copied = predicates_bytes(&split.remaining);
     Ok(early_and_late(program, split.remaining)
         .iter()
@@ -660,27 +648,38 @@ fn views_bytes(columns: usize) -> usize {
     columns * size_of::<WcolColumn<'static>>()
 }
 
-/// What a scan holds of its source as it runs, sized from its parts: its row groups' chunks
-/// and its claim units as its program has them, the footer it reads them by
-/// (`groups_footer`), each row group's chunk of each of its columns: 48 KiB for a scan of one
-/// column of full hits' 226 row groups, 76 KiB for two; and their footer bounds, if a bound
-/// may skip row groups by them ([`skipping_bytes`]).
-fn source_bytes(source: &ScanSource, footer: &ScanFooter) -> usize {
-    let groups = source.groups.len();
-    let chunks: usize = source.groups.iter().map(|group| group.chunks.len()).sum();
-    let unit_groups: usize = source
-        .claim_units
-        .iter()
-        .map(|unit| unit.row_groups.len())
-        .sum();
-    let program = groups * size_of::<IngestGroup>()
-        + chunks * size_of::<IngestGroupChunk>()
-        + source.claim_units.len() * size_of::<ClaimUnit>()
-        + unit_groups * size_of::<u32>();
+/// What a scan holds of its source as it runs: a unit's groups or splits, by claim unit, and
+/// what its reader holds ([`parquet_bytes`], [`CsvScan::bytes_for`]).
+fn source_bytes(program: &ScanProgram) -> Result<usize, ScanTaskError> {
+    let units = &program.source.claim_units;
+    let grouped: usize = units.iter().map(|unit| unit.row_groups.len()).sum();
+    let claims = units.len() * size_of::<ClaimUnit>() + grouped * size_of::<u32>();
+    let read = match &program.source.input {
+        ScanInput::Parquet(parquet) => parquet_bytes(program, parquet)?,
+        #[cfg(feature = "csv")]
+        ScanInput::Csv(csv) => CsvScan::bytes_for(csv, program.batch_rows as usize),
+    };
+    Ok(claims.saturating_add(read))
+}
+
+/// What a scan of Parquet holds: the scanner's ([`scan_bytes`]: its reads, pages, dictionaries
+/// and strings, and a rows output's dictionary copy and row ids); its row groups' chunks as its
+/// program has them, and the footer it reads them by (`groups_footer`), each row group's chunk
+/// of each of its columns: 48 KiB for a scan of one column of full hits' 226 row groups, 76 KiB
+/// for two; and their footer bounds, if a bound may skip row groups by them
+/// ([`skipping_bytes`]).
+fn parquet_bytes(program: &ScanProgram, parquet: &RowGroups) -> Result<usize, ScanTaskError> {
+    let unscannable = |err: Unscannable| ScanTaskError::open(err.to_string());
+    let footer = program.footer().map_err(unscannable)?;
+    let RowGroups { groups, scan } = parquet;
+    let (batch_rows, dictionaries) = (program.batch_rows as usize, program.output.dictionaries());
+    let scanner = scan_bytes(&footer, scan, batch_rows, dictionaries).map_err(unscannable)?;
+    let chunks: usize = groups.iter().map(|group| group.chunks.len()).sum();
+    let planned = groups.len() * size_of::<IngestGroup>() + chunks * size_of::<IngestGroupChunk>();
     // A footer row group's rows and its row group in the file, and its chunks.
-    let read = groups * (size_of::<u64>() + size_of::<u32>())
-        + groups * footer.columns.len() * size_of::<Chunk>();
-    program + read + skipping_bytes(&source.groups, footer.columns.len())
+    let read = groups.len() * (size_of::<u64>() + size_of::<u32>())
+        + groups.len() * footer.columns.len() * size_of::<Chunk>();
+    Ok(scanner + planned + read + skipping_bytes(groups, footer.columns.len()))
 }
 
 /// What a rows output holds besides the scanner's, its sink's ([`SINK_BYTES`], and

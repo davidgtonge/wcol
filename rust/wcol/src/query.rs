@@ -1,4 +1,4 @@
-//! One SQL query over tables of Parquet files on this machine's disk, for the `wcol` command and
+//! One SQL query over tables of Parquet or CSV files on this machine's disk, for the `wcol` command and
 //! for a program that has WCOL inside it. Its answer is the JSON a caller gets ([`Query::json`]),
 //! Parquet files ([`Query::export`]), or its rows as they are made, a batch of typed columns at
 //! a time ([`Query::rows`]).
@@ -7,20 +7,18 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{OwnedColumn, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::tasks::finalise::json::{check_time_of_day, Print, ResultColumn};
-use wcol_parquet::Plan;
 use wcol_plan::plan::job::{check_table_names, Job, PlannerHints};
 use wcol_plan::plan::job_plan::{answer_types, plan_rows, PlanRequest};
-use wcol_plan::plan::{ExecutionPlan, ResultType};
+use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 
 use crate::export::{self, parquet_job, run_export, Exported, Options, Target, Unfinished};
 use crate::native_job::{
-    footer, graph_run, json_job, last_graph, plan, run_job, run_steps, JobRun, NativeTable,
+    graph_run, json_job, last_graph, plan, run_job, run_steps, table_file, JobRun, NativeTable,
 };
 use crate::run_native::{run_until_stopped, Executor, Source, Threads};
 
@@ -34,7 +32,7 @@ pub struct Table {
     pub name: String,
     /// Its files, in order, of one schema.
     pub files: Vec<PathBuf>,
-    /// What integer columns hold that the files do not say
+    /// What columns hold that the files do not say, or their samples say wrong
     /// ([`source_type`](wcol_plan::plan::job::source_type)), by name.
     pub types: Vec<(String, Logical)>,
 }
@@ -49,12 +47,12 @@ pub struct Limits {
     pub memory: u64,
 }
 
-/// A query, its files open and their footers read. It may run more than once.
+/// A query, its files open and what planning needs of them read. It may run more than once.
 pub struct Query {
     tables: Vec<Table>,
-    /// The tables' files, table by table, and the footer of each.
+    /// The tables' files, table by table, and what planning reads of each.
     files: Vec<File>,
-    footers: Vec<Arc<Plan>>,
+    read: Vec<TableFile>,
     sql: String,
     limits: Limits,
 }
@@ -86,13 +84,13 @@ impl Query {
         check_table_names(tables.iter().map(|table| table.name.as_str()))
             .map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
         let paths = tables.iter().flat_map(|table| &table.files);
-        let (files, footers) = paths
+        let (files, read) = paths
             .map(|path| open_file(path))
             .collect::<WcolResult<(Vec<_>, Vec<_>)>>()?;
         Ok(Self {
             tables: tables.to_vec(),
             files,
-            footers,
+            read,
             sql: sql.into(),
             limits,
         })
@@ -122,7 +120,7 @@ impl Query {
             max_nodes: self.limits.scans,
             batch_rows,
             job,
-            footers: self.footers.clone(),
+            files: self.read.clone(),
             min_bytes_per_node: None,
             hash_reducers: None,
         }
@@ -208,12 +206,13 @@ impl Query {
     }
 }
 
-/// `path`'s file and footer.
-fn open_file(path: &Path) -> WcolResult<(File, Arc<Plan>)> {
-    let bad = |why: String| WcolError::new(ErrorClass::BadInput, why).context(path.display());
-    let file = File::open(path).map_err(|err| bad(err.to_string()))?;
-    let footer = footer(&file).map_err(bad)?;
-    Ok((file, footer))
+/// `path`'s file and what planning reads of it.
+fn open_file(path: &Path) -> WcolResult<(File, TableFile)> {
+    let file = File::open(path).map_err(|err| {
+        WcolError::new(ErrorClass::BadInput, err.to_string()).context(path.display())
+    })?;
+    let read = table_file(path, &file).map_err(|why| why.context(path.display()))?;
+    Ok((file, read))
 }
 
 /// `columns`, each with its type.

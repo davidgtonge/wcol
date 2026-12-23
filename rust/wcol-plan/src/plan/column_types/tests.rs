@@ -277,18 +277,20 @@ fn statistics_prove_values_below_the_sign_bit_only_when_every_chunk_does() {
 fn a_query_reading_an_unread_column_is_refused_naming_it() {
     let low = unsigned(&[(Some(0), Some(7), Some(0))]);
     let crossing = unsigned(&[(Some(5), Some(-3), Some(0))]);
-    let objects = [("a", &low), ("b", &crossing)];
-    assert_eq!(check_read(&[0], &objects[..1]), Ok(()));
+    let one = TableFiles::Parquet(vec![("a", &low)]);
+    let both = TableFiles::Parquet(vec![("a", &low), ("b", &crossing)]);
+    assert!(check_read(&[0], &one).is_ok());
     let refusal = Refusal::Column {
         name: "c".to_string(),
         why: Unread::Unsigned { bits: 32 },
     };
-    assert_eq!(check_read(&[0], &objects), Err(refusal.clone()));
+    let refused = check_read(&[0], &both).unwrap_err();
+    assert_eq!(refused.to_string(), refusal.to_string());
     assert_eq!(
         refusal.to_string(),
         "WCOL cannot run this job: column c is INT(32, unsigned), and its statistics do not \
          prove every value below 2^31"
     );
     // Columns past the leaves are the scan's own: row ids and computed columns.
-    assert_eq!(check_read(&[1, 2], &objects), Ok(()));
+    assert!(check_read(&[1, 2], &both).is_ok());
 }

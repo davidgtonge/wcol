@@ -261,6 +261,16 @@ impl ParquetMetadataCatalog {
         (physical, distinct, range)
     }
 
+    /// A table of `leaves` whose files say nothing of their values.
+    #[cfg(feature = "csv")]
+    pub fn without_statistics(leaves: &[wcol_parquet::footer_plan::Leaf]) -> Self {
+        Self {
+            leaf_physical: leaves.iter().map(|leaf| leaf.physical).collect(),
+            row_id: row_id_column(leaves.len()),
+            ..Self::default()
+        }
+    }
+
     /// One table backed by `objects` (same schema), in job-source order. Column statistics
     /// cover every object's chunks, so a table split into parts plans like the whole file.
     pub fn from_footers(table: &str, objects: &[(&str, &wcol_parquet::Plan)]) -> Self {

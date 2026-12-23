@@ -31,6 +31,22 @@ What to expect:
 - One file of several gigabytes takes longer than a folder of the same rows. While it is written, it needs disk space for most of them twice.
 - An `ORDER BY` without a `LIMIT` holds all the rows in memory.
 
+### From CSV
+
+A [CSV file](command.md#csv-files) becomes a Parquet file in the same way, with every row and column:
+
+```sh
+printf 'name,city,joined\nAda,London,2024-03-01\nLin,Taipei,2025-07-19\n' > people.csv
+wcol people.csv "SELECT * FROM hits" --output people.parquet
+wcol people.parquet "SELECT city, joined FROM hits WHERE name = 'Lin'"
+```
+
+```json
+{"columns":["city","joined"],"rows":[["Taipei","2025-07-19"]]}
+```
+
+This takes little memory, whatever the size of the file: [how little](csv.md#converting-to-parquet).
+
 ## On Cloudflare
 
 These examples use the address and token from [the Cloudflare API](job-api.md), and a bucket called `my-bucket`. This one counts the users of each region:

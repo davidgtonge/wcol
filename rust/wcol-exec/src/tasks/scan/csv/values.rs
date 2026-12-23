@@ -1,0 +1,334 @@
+//! A CSV column's values from its fields' bytes: numbers, dates and times straight into
+//! columns at their physical width, text where it lies.
+
+use wcol_data::catalog::{CatalogColumn, Logical, TimeUnit};
+use wcol_data::date::{days_from_text, digits};
+use wcol_data::{FloatVec, IntVec};
+use wcol_parquet::physical_type::{BYTE_ARRAY, DOUBLE, INT32, INT64};
+
+/// Parquet's BOOLEAN.
+const BOOLEAN: i32 = 0;
+
+/// What a column's fields hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Boolean,
+    Integer,
+    Float,
+    /// Days since 1970, an INT32.
+    Date,
+    /// Microseconds since 1970.
+    Timestamp,
+    Text,
+    /// An integer past 64 bits. No scan reads one: a query of its column is refused.
+    Huge,
+}
+
+impl Kind {
+    /// The kinds a scan reads, the strictest first.
+    const READ: [Self; 6] = [
+        Self::Boolean,
+        Self::Date,
+        Self::Timestamp,
+        Self::Integer,
+        Self::Float,
+        Self::Text,
+    ];
+
+    /// The physical and logical type a column of this kind has in a catalog.
+    pub fn types(self) -> (i32, Logical) {
+        let timestamp = Logical::Timestamp {
+            unit: TimeUnit::Micros,
+            utc: false,
+        };
+        match self {
+            Self::Boolean => (BOOLEAN, Logical::None),
+            Self::Integer => (INT64, Logical::None),
+            Self::Float => (DOUBLE, Logical::None),
+            Self::Date => (INT32, Logical::Date),
+            Self::Timestamp => (INT64, timestamp),
+            Self::Text => (BYTE_ARRAY, Logical::String),
+            Self::Huge => (
+                BYTE_ARRAY,
+                Logical::Integer {
+                    bits: 128,
+                    signed: true,
+                },
+            ),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Boolean => "BOOLEAN",
+            Self::Integer => "BIGINT",
+            Self::Float => "DOUBLE",
+            Self::Date => "DATE",
+            Self::Timestamp => "TIMESTAMP",
+            Self::Text => "VARCHAR",
+            Self::Huge => "an integer past 64 bits",
+        }
+    }
+
+    /// The kind of `column`, if a scan reads it.
+    pub fn of(column: &CatalogColumn) -> Option<Self> {
+        let types = (column.physical, column.logical);
+        Self::READ.into_iter().find(|kind| kind.types() == types)
+    }
+
+    /// The strictest kind that reads `field`.
+    pub fn of_field(field: &[u8]) -> Self {
+        match Self::READ.into_iter().find(|kind| kind.reads(field)) {
+            Some(Self::Float) if whole(field.trim_ascii()) => Self::Huge,
+            kind => kind.unwrap_or(Self::Text),
+        }
+    }
+
+    /// The kind that reads the fields of both.
+    pub fn with(self, other: Self) -> Self {
+        use Kind::{Date, Float, Huge, Integer, Text, Timestamp};
+        match (self, other) {
+            (a, b) if a == b => a,
+            (Date | Timestamp, Date | Timestamp) => Timestamp,
+            (Integer | Huge, Integer | Huge) => Huge,
+            (Integer | Huge | Float, Integer | Huge | Float) => Float,
+            _ => Text,
+        }
+    }
+
+    /// Whether `field` is of this kind, as DuckDB tells them apart.
+    pub fn reads(self, field: &[u8]) -> bool {
+        match self {
+            Self::Boolean => boolean(field).is_some(),
+            Self::Integer => !padded(field.trim_ascii()) && spaced(field, integer).is_some(),
+            Self::Float => !padded(field) && float(field).is_some(),
+            Self::Date => spaced(field, date).is_some(),
+            Self::Timestamp => spaced(field, timestamp).is_some(),
+            Self::Text => true,
+            Self::Huge => whole(field.trim_ascii()),
+        }
+    }
+}
+
+/// Whether `field` is text although it parses as a number: an identifier such as 007, a signed
+/// +7, or a word for infinity.
+fn padded(field: &[u8]) -> bool {
+    let digits = field.strip_prefix(b"-").unwrap_or(field);
+    matches!(digits, [b'0', b'0'..=b'9', ..] | [b'+' | b'i' | b'I', ..])
+}
+
+fn whole(field: &[u8]) -> bool {
+    let digits = field.strip_prefix(b"-").unwrap_or(field);
+    !padded(field) && !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
+}
+
+/// `field`'s value, or its value without the spaces around it.
+#[inline(always)]
+fn spaced<T>(field: &[u8], value: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+    value(field).or_else(|| value(field.trim_ascii()))
+}
+
+/// A batch's values of one column.
+pub enum Values {
+    Ints(IntVec),
+    Floats(FloatVec),
+    /// None: text is lent from the bytes read.
+    Text,
+}
+
+/// A row whose field does not read as its column's kind.
+pub struct Mistyped(pub usize);
+
+impl Values {
+    pub fn new(kind: Kind, rows: usize) -> Self {
+        match kind {
+            Kind::Boolean => Self::Ints(IntVec::Bools(vec![0; rows])),
+            Kind::Date => Self::Ints(IntVec::I32(vec![0; rows])),
+            Kind::Integer | Kind::Timestamp => Self::Ints(IntVec::I64(vec![0; rows])),
+            Kind::Float => Self::Floats(FloatVec::F64(vec![0.0; rows])),
+            Kind::Text | Kind::Huge => Self::Text,
+        }
+    }
+
+    /// Read the fields' values, 0 for an empty one, which is NULL; or check that they are text.
+    pub fn fill(
+        &mut self,
+        kind: Kind,
+        bytes: &[u8],
+        starts: &[u32],
+        lengths: &[u32],
+    ) -> Result<(), Mistyped> {
+        match (self, kind) {
+            (Self::Ints(IntVec::Bools(out)), _) => each(out, bytes, starts, lengths, boolean),
+            (Self::Ints(IntVec::I32(out)), _) => {
+                each(out, bytes, starts, lengths, |field| spaced(field, date))
+            }
+            (Self::Ints(IntVec::I64(out)), Kind::Timestamp) => {
+                each(out, bytes, starts, lengths, |field| {
+                    spaced(field, timestamp)
+                })
+            }
+            (Self::Ints(IntVec::I64(out)), _) => {
+                each(out, bytes, starts, lengths, |field| spaced(field, integer))
+            }
+            (Self::Floats(FloatVec::F64(out)), _) => each(out, bytes, starts, lengths, float),
+            (Self::Floats(FloatVec::F32(_)) | Self::Text, _) => text(bytes, starts, lengths),
+        }
+    }
+}
+
+#[inline(always)]
+fn each<T: Copy + Default>(
+    out: &mut [T],
+    bytes: &[u8],
+    starts: &[u32],
+    lengths: &[u32],
+    value: impl Fn(&[u8]) -> Option<T>,
+) -> Result<(), Mistyped> {
+    let fields = starts.iter().zip(lengths).zip(out).enumerate();
+    for (row, ((&start, &length), out)) in fields {
+        let field = &bytes[start as usize..][..length as usize];
+        *out = match field.is_empty() {
+            true => T::default(),
+            false => value(field).ok_or(Mistyped(row))?,
+        };
+    }
+    Ok(())
+}
+
+fn text(bytes: &[u8], starts: &[u32], lengths: &[u32]) -> Result<(), Mistyped> {
+    let mut fields = (starts.iter().zip(lengths))
+        .map(|(&start, &length)| &bytes[start as usize..][..length as usize]);
+    match fields.position(|field| std::str::from_utf8(field).is_err()) {
+        None => Ok(()),
+        Some(row) => Err(Mistyped(row)),
+    }
+}
+
+fn boolean(field: &[u8]) -> Option<u8> {
+    let is =
+        |words: [&str; 3]| (words.iter()).any(|word| field.eq_ignore_ascii_case(word.as_bytes()));
+    match field {
+        _ if is(["true", "t", "yes"]) => Some(1),
+        _ if is(["false", "f", "no"]) => Some(0),
+        _ => None,
+    }
+}
+
+#[inline]
+fn integer(field: &[u8]) -> Option<i64> {
+    let (negative, digits) = match field {
+        [b'-', digits @ ..] => (true, digits),
+        digits => (false, digits),
+    };
+    // 19 digits fit in a u64.
+    if digits.is_empty() || digits.len() > 19 {
+        return None;
+    }
+    let mut value = 0u64;
+    for &byte in digits {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        value = value * 10 + u64::from(digit);
+    }
+    match negative {
+        false => i64::try_from(value).ok(),
+        true => 0i64.checked_sub_unsigned(value),
+    }
+}
+
+fn float(field: &[u8]) -> Option<f64> {
+    std::str::from_utf8(field).ok()?.parse().ok()
+}
+
+fn date(field: &[u8]) -> Option<i32> {
+    i32::try_from(days_from_text(field)?).ok()
+}
+
+/// `YYYY-MM-DD`, alone or with ` HH:MM` or ` HH:MM:SS` after it, `T` for the space, and up to
+/// nine digits of the second's fraction, in microseconds since 1970: what is finer is cut off.
+fn timestamp(field: &[u8]) -> Option<i64> {
+    let (day, time) = field.split_at_checked(10)?;
+    let days = days_from_text(day)?;
+    let (hour, minute, rest) = match time {
+        [] => (0, 0, &[][..]),
+        [b' ' | b'T', a, b, b':', c, d, rest @ ..] => {
+            (digits(&[*a, *b])?, digits(&[*c, *d])?, rest)
+        }
+        _ => return None,
+    };
+    let (second, fraction) = match rest {
+        [] => (0, &[][..]),
+        [b':', a, b] => (digits(&[*a, *b])?, &[][..]),
+        [b':', a, b, b'.', places @ ..] if (1..=9).contains(&places.len()) => {
+            (digits(&[*a, *b])?, places)
+        }
+        _ => return None,
+    };
+    if hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let nanos = digits(fraction)? * 10i64.pow(9 - fraction.len() as u32);
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    Some(seconds * 1_000_000 + nanos / 1_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each as DuckDB 2.0.1 reads it, but for those of [`Kind::Huge`], its HUGEINT.
+    #[test]
+    fn a_field_is_of_the_strictest_kind_that_reads_it() {
+        for (field, expected) in [
+            ("true", Kind::Boolean),
+            ("No", Kind::Boolean),
+            ("-12", Kind::Integer),
+            ("0", Kind::Integer),
+            (" 7 ", Kind::Integer),
+            (" 7.5", Kind::Text),
+            (" ", Kind::Text),
+            ("-", Kind::Text),
+            ("007", Kind::Text),
+            ("+7", Kind::Text),
+            ("-9223372036854775808", Kind::Integer),
+            ("9223372036854775808", Kind::Huge),
+            ("1e3", Kind::Float),
+            (".5", Kind::Float),
+            ("nan", Kind::Float),
+            ("inf", Kind::Text),
+            ("1_000", Kind::Text),
+            ("2000-02-29", Kind::Date),
+            ("1900-02-29", Kind::Text),
+            ("2020-01-02 03:04", Kind::Timestamp),
+            ("2020-01-02 03:04:05 ", Kind::Timestamp),
+            ("2020-01-02T03:04:05.25", Kind::Timestamp),
+            ("2020-01-02 03:04:60", Kind::Text),
+            ("2020-01-02 03:04.5", Kind::Text),
+        ] {
+            assert_eq!(Kind::of_field(field.as_bytes()), expected, "{field}");
+        }
+    }
+
+    #[test]
+    fn a_column_is_of_the_kind_that_reads_all_its_fields() {
+        for (a, b, both) in [
+            (Kind::Date, Kind::Timestamp, Kind::Timestamp),
+            (Kind::Integer, Kind::Float, Kind::Float),
+            (Kind::Huge, Kind::Integer, Kind::Huge),
+            (Kind::Huge, Kind::Float, Kind::Float),
+            (Kind::Boolean, Kind::Integer, Kind::Text),
+            (Kind::Date, Kind::Date, Kind::Date),
+        ] {
+            assert_eq!((a.with(b), b.with(a)), (both, both));
+        }
+    }
+
+    #[test]
+    fn timestamps_count_from_1970() {
+        assert_eq!(timestamp(b"1970-01-02 00:00:01.5"), Some(86_401_500_000));
+        assert_eq!(timestamp(b"1970-01-01 00:00:00.0000019"), Some(1));
+    }
+}

@@ -2,11 +2,12 @@
 //! into, the day or time a text is as a DATE or TIMESTAMP, the number a BOOLEAN is, and whether
 //! a comparison of two holds.
 
-use super::plan::{casts_to_text, date_days, exact_number, expr_to_literal, timestamp, Exact};
+use super::plan::{casts_to_text, exact_number, expr_to_literal, timestamp, Exact};
 use super::{Expr, Ident, PlanError};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use wcol_data::catalog::TimeUnit;
+use wcol_data::date::days_from_text;
 use wcol_predicate::{CmpOp, Literal};
 
 /// `left || right` of two texts, or NULL beside one or another NULL.
@@ -106,7 +107,7 @@ pub(super) fn condition(expr: Expr<'_>) -> Expr<'_> {
 /// The day of `text`, `YYYY-MM-DD` with any time of that day after it.
 fn day(text: &str) -> Option<i64> {
     timestamp(text, false)?;
-    date_days(text.get(..10)?)
+    days_from_text(text.as_bytes().get(..10)?)
 }
 
 /// Whether `left op right` holds of two constants, numbers, texts or days: a text beside a day

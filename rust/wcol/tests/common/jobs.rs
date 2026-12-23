@@ -192,8 +192,9 @@ pub fn staged_tables_answer<'a>(
     let paths = tables.iter().flat_map(|(_, paths)| paths);
     let files = paths.map(|path| File::open(path).map_err(|err| failed(err.to_string())));
     let files: Vec<File> = files.collect::<Result<_, _>>()?;
-    let footers = files.iter().map(native_job::footer);
-    let footers = footers.collect::<Result<_, _>>().map_err(failed)?;
+    let paths = tables.iter().flat_map(|(_, paths)| paths);
+    let read = (paths.zip(&files)).map(|(path, file)| native_job::table_file(path, file));
+    let read = read.collect::<Result<_, _>>().map_err(planning)?;
     let types = |name: &str| match name == run.table {
         true => run.types,
         false => &[],
@@ -212,7 +213,7 @@ pub fn staged_tables_answer<'a>(
         max_nodes: run.nodes,
         batch_rows: run.batch_rows,
         job,
-        footers,
+        files: read,
         min_bytes_per_node: None,
         hash_reducers: run.hash_reducers,
     };

@@ -6,8 +6,8 @@ on:
 permissions:
   contents: read
 jobs:
-  compare:
-    name: before and after (${{ matrix.runner }})
+  threads:
+    name: threads (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
@@ -24,8 +24,8 @@ jobs:
           python-version: "3.14"
       - name: Build before and after
         run: |
-          for which in before after; do
-            [ $which = after ] && git apply python/bench/fix.patch
+          for which in after; do
+            git apply python/bench/fix.patch
             python -m venv "$RUNNER_TEMP/$which"
             . "$RUNNER_TEMP/$which/bin/activate"
             pip install --quiet maturin==1.17.0 -r python/tests/requirements.txt
@@ -34,16 +34,24 @@ jobs:
             pip install --quiet --no-deps "$RUNNER_TEMP"/wheels-$which/*.whl
             deactivate
           done
-      - name: Python tests, after
-        run: |
-          . "$RUNNER_TEMP/after/bin/activate"
-          python -m pytest -q python/tests || echo "::error::python tests failed"
       - name: Data
         run: |
           "$RUNNER_TEMP/after/bin/python" python/bench/compare.py data 10 "$RUNNER_TEMP/data"
           cat "$RUNNER_TEMP"/data/*.parquet > /dev/null
-      - name: Before and after
+      - name: Threads
         run: |
-          set -o pipefail; lscpu | grep 'Model name'
-          cd "$RUNNER_TEMP"
-          "$RUNNER_TEMP/after/bin/python" "$GITHUB_WORKSPACE/python/bench/ab.py" "$RUNNER_TEMP/before/bin/python" "$RUNNER_TEMP/after/bin/python" "$RUNNER_TEMP/data/hits.parquet" 5 | tee -a "$GITHUB_STEP_SUMMARY"
+          . "$RUNNER_TEMP/after/bin/activate"
+          sudo apt-get update -q >/dev/null; sudo apt-get install -yq linux-tools-common "linux-tools-$(uname -r)" >/dev/null
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          cat > "$RUNNER_TEMP/load.py" <<'P'
+          import sys, time, wcol
+          SQL = "SELECT UserID, EventTime, RegionID, ResolutionWidth FROM hits"
+          for _ in range(4):
+              t = time.perf_counter()
+              for batch in wcol.query({"hits": sys.argv[1]}, SQL, threads=4): pass
+              print("take and drop", round((time.perf_counter() - t) * 1e3), "ms")
+          P
+          cd "$RUNNER_TEMP"; python load.py data/hits.parquet
+          perf record -q -e cpu-clock -F 1999 --call-graph fp -o perf.data python load.py data/hits.parquet
+          perf report -i perf.data --no-children --stdio -g none --sort tid 2>/dev/null | grep -v '^#' | head -30
+          echo INCLUSIVE; perf report -i perf.data --children --stdio -g none --sort sym 2>/dev/null | grep -v '^#' | grep -E 'wcol|mem|page|madvise|munmap' | head -60

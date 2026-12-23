@@ -67,13 +67,15 @@ Runs:
 - `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`.
 - All of these within an expression, and over aggregates: `RANK() OVER (ORDER BY COUNT(*) DESC)`.
 - Any `ROWS` frame, and a `RANGE` frame from the partition's start to the current row or the partition's end.
+- `QUALIFY`.
 
 Refused:
 
 - `NTILE`, `NTH_VALUE`, `PERCENT_RANK` and `CUME_DIST`.
 - `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `MIN` and `MAX` of a text; `SUM` and `AVG` of a `DECIMAL`.
 - `DISTINCT`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames and the `WINDOW` clause.
-- `QUALIFY`, or a window in `WHERE`: compute the window in a query in `FROM`, and filter outside it.
+- A window in `WHERE`: write `QUALIFY`.
+- `QUALIFY` by the alias of anything but a window or a group's value, or by an alias that is a column's name too, which DuckDB reads as the column.
 
 ## Aggregates, `ORDER BY` and `LIMIT`
 
@@ -84,7 +86,7 @@ Runs:
 - `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions.
 - `HAVING`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`.
 
-NULLs sort last, with `DESC` too. Rows that `ORDER BY` leaves tied come in any order.
+NULLs sort last, with `DESC` too, unless `NULLS FIRST` says otherwise. Rows that `ORDER BY` leaves tied come in any order.
 
 Refused:
 
@@ -92,7 +94,7 @@ Refused:
 - `SUM(DISTINCT x)`, `AVG(DISTINCT x)` and `COUNT(DISTINCT (a, b))`.
 - `GROUP BY ALL`, `ROLLUP`, `CUBE`, `GROUPING SETS` and `DISTINCT ON`.
 - `HAVING` without `GROUP BY`.
-- `NULLS FIRST`, `NULLS LAST` and `ORDER BY ALL`.
+- `ORDER BY ALL`.
 - A position after a `*`.
 
 `WHERE` reads the table's columns, not the aliases of `SELECT`. Where an alias and a column share a name, `ORDER BY` of the name alone and `HAVING` outside an aggregate read the alias, unless the query groups by that column. Everything else reads the column.

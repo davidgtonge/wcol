@@ -16,6 +16,7 @@ mod cut;
 mod fold;
 mod fuse;
 mod inline;
+mod kept_rows;
 mod lexer;
 mod lift;
 mod lower;

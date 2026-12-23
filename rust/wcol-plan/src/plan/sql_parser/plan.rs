@@ -1,5 +1,7 @@
 //! Query planning against a column list. No file format, dictionaries, or execution state.
 
+use std::ops::Range;
+
 use super::fold;
 use super::inline::has_window;
 use super::lower::same_name;
@@ -211,7 +213,7 @@ pub fn plan_lowered_join<'a>(
     // What each SELECT item, HAVING and each ORDER BY key read of a group. An aggregate's
     // index among the aggregates and values is known once every one of them has joined.
     let mut selected = Vec::new();
-    // A row query's windows, and the column each SELECT item is (none for `*`).
+    // A row query's windows, and the columns each SELECT item is.
     let mut windows = Vec::new();
     let mut picked = Vec::with_capacity(query.select.len());
     for item in &query.select {
@@ -220,12 +222,15 @@ pub fn plan_lowered_join<'a>(
             continue;
         }
         picked.push(match &item.expr {
-            Expr::Star => None,
+            star if star.is_star() => {
+                let given = star.star_of(columns);
+                Picked::First(given.map_or(0, <[_]>::len))
+            }
             Expr::Window(window) => {
                 windows.push(window::plan_window(window, &mut cols)?);
-                Some(RowColumn::Window(windows.len() - 1))
+                Picked::One(RowColumn::Window(windows.len() - 1))
             }
-            expr => Some(RowColumn::Read(cols.resolve(expr)?)),
+            expr => Picked::One(RowColumn::Read(cols.resolve(expr)?)),
         });
     }
     match &query.having {
@@ -260,17 +265,17 @@ pub fn plan_lowered_join<'a>(
     let (mut ordered, mut ordered_rows) = (Vec::new(), Vec::new());
     for item in order_by {
         if grouped {
-            ordered.push((group_operand(&item.expr, &mut cols, &mut agg)?, item.desc));
+            ordered.push((group_operand(&item.expr, &mut cols, &mut agg)?, item));
             continue;
         }
         // A SELECT item orders by its column; any other expression, by the column it is.
         let column = match (query.select.iter().zip(&picked))
             .find(|(selected, _)| selected.expr == item.expr)
         {
-            Some((_, Some(column))) => *column,
+            Some((_, Picked::One(column))) => *column,
             _ => RowColumn::Read(cols.resolve(&item.expr)?),
         };
-        ordered_rows.push((column, item.desc));
+        ordered_rows.push((column, item));
     }
     // A window's column follows every column the query computes.
     let first_window = (columns.len() + 1 + cols.computed.len()) as u32;
@@ -281,19 +286,19 @@ pub fn plan_lowered_join<'a>(
     for (at, window) in windows.iter_mut().enumerate() {
         window.column = id(RowColumn::Window(at));
     }
-    sort.extend(
-        ordered_rows
-            .into_iter()
-            .map(|(column, descending)| SortKey {
-                target: SortTarget::Column(id(column)),
-                descending,
-                nulls_first: false,
-            }),
-    );
-    let picked: Vec<Option<u32>> = picked.into_iter().map(|c| c.map(id)).collect();
+    sort.extend(ordered_rows.into_iter().map(|(column, item)| SortKey {
+        target: SortTarget::Column(id(column)),
+        descending: item.desc,
+        nulls_first: item.nulls_first,
+    }));
+    let picked: Vec<Range<u32>> = (picked.into_iter())
+        .map(|picked| match picked {
+            Picked::First(columns) => 0..columns as u32,
+            Picked::One(column) => id(column)..id(column) + 1,
+        })
+        .collect();
     let mut select = Vec::new();
-    for id in (picked.iter()).flat_map(|item| item.map_or(0..columns.len() as u32, |id| id..id + 1))
-    {
+    for id in picked.iter().cloned().flatten() {
         if !select.contains(&id) {
             select.push(id);
         }
@@ -305,7 +310,7 @@ pub fn plan_lowered_join<'a>(
         Operand::Computed(at) => Some(OutputSource::Aggregate(aggregates + at)),
         Operand::Int(_) | Operand::Float(_) => None,
     };
-    for (operand, descending) in ordered {
+    for (operand, item) in ordered {
         let target = match source(operand) {
             Some(OutputSource::Key(at)) => SortTarget::Column(agg.group_by[at as usize]),
             Some(OutputSource::Aggregate(at)) => SortTarget::Aggregate(at),
@@ -313,8 +318,8 @@ pub fn plan_lowered_join<'a>(
         };
         sort.push(SortKey {
             target,
-            descending,
-            nulls_first: false,
+            descending: item.desc,
+            nulls_first: item.nulls_first,
         });
     }
     let selected = aggregate_query
@@ -409,7 +414,7 @@ fn output_items(
     written: &[super::SelectItem<'_>],
     cols: &Columns<'_, '_>,
     grouped: Option<Vec<(OutputSource, Print)>>,
-    picked: &[Option<u32>],
+    picked: &[Range<u32>],
     windows: &[types::Window],
 ) -> Result<Vec<OutputItem>, PlanError> {
     let columns = cols.table;
@@ -420,18 +425,20 @@ fn output_items(
             sources
                 .next()
                 .ok_or(PlanError::Unsupported("a SELECT item has no value"))?
-        } else if let Some(Some(id)) = picked.get(at) {
-            (OutputSource::Column(*id), window::print(*id, windows, cols))
-        } else {
-            for (id, column) in columns.iter().enumerate() {
+        } else if item.expr.is_star() {
+            for id in picked[at].clone() {
+                let column = &columns[id as usize];
                 out.push(OutputItem {
                     name: column.name.to_string(),
-                    source: OutputSource::Column(id as u32),
+                    source: OutputSource::Column(id),
                     print: column.print,
-                    number: cols.held_as(id as u32),
+                    number: cols.held_as(id),
                 });
             }
             continue;
+        } else {
+            let id = picked[at].start;
+            (OutputSource::Column(id), window::print(id, windows, cols))
         };
         let name = match (written.alias, &written.expr) {
             (Some(alias), _) => alias.0.to_string(),
@@ -577,6 +584,12 @@ fn is_null<'a>(value: &Expr<'a>, negated: bool) -> Expr<'a> {
 enum RowColumn {
     Read(u32),
     Window(usize),
+}
+
+/// What a row query's SELECT item picks: one column, or the table's first so many, a `*`.
+enum Picked {
+    One(RowColumn),
+    First(usize),
 }
 
 /// The columns a query reads, and those it computes from them ([`ColumnExpr`]): one for each

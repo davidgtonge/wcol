@@ -16,6 +16,8 @@ pub struct Query<'a, From = Reads<'a>> {
     pub where_: Option<Expr<'a>>,
     pub group_by: Vec<Expr<'a>>,
     pub having: Option<Expr<'a>>,
+    /// Which rows it keeps once their windows are computed: none after [`super::kept_rows`].
+    pub qualify: Option<Expr<'a>>,
     pub order_by: Vec<OrderItem<'a>>,
     pub offset: Option<u64>,
     pub limit: Option<u64>,
@@ -68,6 +70,7 @@ impl<'a> Written<'a> {
             where_: None,
             group_by: Vec::new(),
             having: None,
+            qualify: None,
             order_by: Vec::new(),
             offset: None,
             limit: None,
@@ -222,6 +225,8 @@ impl<'a> SelectItem<'a> {
 pub struct OrderItem<'a> {
     pub expr: Expr<'a>,
     pub desc: bool,
+    /// `NULLS FIRST`: NULLs sort last without it, `DESC` too.
+    pub nulls_first: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,6 +254,9 @@ impl Names {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr<'a> {
     Star,
+    /// `*` without this many of its last columns, which a rewrite added ([`super::kept_rows`]):
+    /// only a SELECT item.
+    StarBut(usize),
     Ident(Ident<'a>),
     /// `t.c`, a column named with its table, which planning lowers to `c`, but in a join, where
     /// it names a side's column.
@@ -377,6 +385,9 @@ pub struct Window<'a> {
     pub frame: Option<WindowFrame>,
     /// A rank's: the most of it the query's reader keeps ([`super::cut`]). None as written.
     pub at_most: Option<u64>,
+    /// The alias a QUALIFY reads it by, which a column of that name would take first: the
+    /// planner refuses one ([`super::kept_rows`]). None as written.
+    pub alias: Option<Expr<'a>>,
 }
 
 /// `ROWS` or `RANGE` `BETWEEN start AND end`; `start` alone ends at the current row.
@@ -436,3 +447,19 @@ pub struct ParseError {
 }
 
 pub(super) type PResult<T> = Result<T, ParseError>;
+
+impl Expr<'_> {
+    /// Whether it is a SELECT list's `*`, whole or not.
+    pub fn is_star(&self) -> bool {
+        matches!(self, Self::Star | Self::StarBut(_))
+    }
+
+    /// Which of `columns`, all its source has, it gives as a SELECT item: `None` but for a `*`.
+    pub fn star_of<'c, T>(&self, columns: &'c [T]) -> Option<&'c [T]> {
+        match self {
+            Self::Star => Some(columns),
+            Self::StarBut(added) => columns.get(..columns.len().checked_sub(*added)?),
+            _ => None,
+        }
+    }
+}

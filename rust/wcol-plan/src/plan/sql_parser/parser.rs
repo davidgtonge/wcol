@@ -201,8 +201,8 @@ impl<'a> Parser<'a> {
         Ok(Written::plain(vec![Expr::Star], source))
     }
 
-    /// `SELECT ... [FROM source ...] [WHERE ...] [GROUP BY ...] [HAVING ...]`, its source a
-    /// name, a nested query or a join of them; one row without FROM.
+    /// `SELECT ... [FROM source ...] [WHERE ...] [GROUP BY ...] [HAVING ...] [QUALIFY ...]`, its
+    /// source a name, a nested query or a join of them; one row without FROM.
     fn parse_select_core(&mut self) -> PResult<Written<'a>> {
         self.expect(TokKind::KwSelect)?;
         let distinct = self.eat(TokKind::KwDistinct)?;
@@ -229,6 +229,10 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let qualify = match self.eat_ident_word("QUALIFY")? {
+            true => Some(self.parse_or_predicate()?),
+            false => None,
+        };
         Ok(Query {
             distinct,
             select,
@@ -236,6 +240,7 @@ impl<'a> Parser<'a> {
             where_,
             group_by,
             having,
+            qualify,
             ..Written::plain(Vec::new(), source)
         })
     }
@@ -358,8 +363,8 @@ impl<'a> Parser<'a> {
     /// with a join or a set operation.
     fn alias_follows(&self) -> bool {
         let words = "join inner left right full cross natural semi anti asof positional on using \
-                     union intersect except";
-        self.cur.kind == TokKind::Ident && !words.split(' ').any(|word| self.cur_is(word))
+                     union intersect except qualify";
+        self.is_name() && !words.split(' ').any(|word| self.cur_is(word))
     }
 
     /// Whether the token is `word`, an identifier in any case.
@@ -546,7 +551,9 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         loop {
             let expr = self.parse_expr_bp(0)?;
-            let alias = if self.eat(TokKind::KwAs)? || self.alias_follows() {
+            let alias = if self.eat(TokKind::KwAs)? {
+                Some(self.parse_alias()?)
+            } else if self.alias_follows() {
                 Some(self.parse_ident()?)
             } else {
                 None
@@ -572,7 +579,19 @@ impl<'a> Parser<'a> {
             } else {
                 false
             };
-            items.push(OrderItem { expr, desc });
+            let nulls_first = match self.eat_ident_word("NULLS")? {
+                true if self.eat_ident_word("FIRST")? => true,
+                true => {
+                    self.expect_ident_word("LAST")?;
+                    false
+                }
+                false => false,
+            };
+            items.push(OrderItem {
+                expr,
+                desc,
+                nulls_first,
+            });
             if !self.eat(TokKind::Comma)? {
                 break;
             }
@@ -1005,6 +1024,11 @@ impl<'a> Parser<'a> {
             | TokKind::KwMin
             | TokKind::KwMax
             | TokKind::KwApproxCountDistinct => {
+                let name = self.cur.lex;
+                if !self.calls() {
+                    self.bump()?;
+                    return Ok(Expr::Ident(Ident(name)));
+                }
                 let aggregate = self.parse_aggregate()?;
                 self.parse_over(aggregate)
             }
@@ -1159,6 +1183,7 @@ impl<'a> Parser<'a> {
             order,
             frame,
             at_most: None,
+            alias: None,
         })))
     }
 
@@ -1302,8 +1327,39 @@ impl<'a> Parser<'a> {
         Ok(Expr::Call { name, args })
     }
 
+    /// Whether a `(` follows the token, which calls the aggregate it names.
+    fn calls(&self) -> bool {
+        let mut rest = Lexer::new(self.lx.s);
+        rest.i = self.lx.i;
+        rest.next().is_ok_and(|next| next.kind == TokKind::LParen)
+    }
+
+    /// Whether the token is a name: an aggregate's too, which SQL keeps for no other use.
+    fn is_name(&self) -> bool {
+        let aggregates = [
+            TokKind::KwCount,
+            TokKind::KwSum,
+            TokKind::KwAvg,
+            TokKind::KwMin,
+            TokKind::KwMax,
+            TokKind::KwApproxCountDistinct,
+        ];
+        self.cur.kind == TokKind::Ident || aggregates.contains(&self.cur.kind)
+    }
+
+    /// A name after a SELECT item's `AS`, where any word is one.
+    fn parse_alias(&mut self) -> PResult<Ident<'a>> {
+        let word = self.cur.lex.bytes().next().is_some_and(is_ident_start);
+        if !word {
+            return self.parse_ident();
+        }
+        let name = Ident(self.cur.lex);
+        self.bump()?;
+        Ok(name)
+    }
+
     pub(super) fn parse_ident(&mut self) -> PResult<Ident<'a>> {
-        if self.cur.kind == TokKind::Ident {
+        if self.is_name() {
             let t = self.cur;
             self.bump()?;
             Ok(Ident(t.lex))

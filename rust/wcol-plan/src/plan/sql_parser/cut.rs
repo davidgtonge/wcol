@@ -72,6 +72,7 @@ fn cut<'a>(query: &mut Written<'a>, columns: &[Ident<'a>], bounds: &[Bound<'a>])
         where_: _,
         group_by: _,
         having: _,
+        qualify: _,
         alias: _,
         // Only an order, whatever rows it is of.
         order_by: _,
@@ -80,7 +81,7 @@ fn cut<'a>(query: &mut Written<'a>, columns: &[Ident<'a>], bounds: &[Bound<'a>])
     } = &*query;
     // A `*` is as many columns as its table has, so past one a place does not say which of
     // `columns` an item takes, if any. (The planner refuses two columns of one name.)
-    let star = select.iter().position(|item| item.expr == Expr::Star);
+    let star = select.iter().position(|item| item.expr.is_star());
     let name = |at: usize, alias| match star {
         Some(star) if at > star && !columns.is_empty() => None,
         _ => columns.get(at).copied().or(alias),

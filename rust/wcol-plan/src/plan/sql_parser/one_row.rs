@@ -89,7 +89,7 @@ fn one_row_side<'a>(
     let Source::Join(join) = &query.from.source else {
         return None;
     };
-    if join.kind != JoinKind::Inner || query.select.iter().any(|item| item.expr == Expr::Star) {
+    if join.kind != JoinKind::Inner || query.select.iter().any(|item| item.expr.is_star()) {
         return None;
     }
     let (left, right) = (&join.left, &join.right);
@@ -114,7 +114,7 @@ fn columns<'a>(
     outer: &Ctes<'a>,
 ) -> Option<Vec<Ident<'a>>> {
     let select = &read(source, query, outer)?.select;
-    let known = !select.iter().any(|item| item.expr == Expr::Star);
+    let known = !select.iter().any(|item| item.expr.is_star());
     known.then(|| select.iter().filter_map(SelectItem::name).collect())
 }
 

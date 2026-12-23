@@ -151,7 +151,7 @@ pub fn subquery<'a>(
     };
     // IN reads a set: a query of one column's rows, none grouped or cut, gives each value once,
     // grouped by it as `lower` groups a DISTINCT.
-    let one_column = matches!(query.select.as_slice(), [item] if !matches!(item.expr, Expr::Star));
+    let one_column = matches!(query.select.as_slice(), [item] if !item.expr.is_star());
     if nesting == Nesting::Listed && one_column && merges(&query) {
         query.group_by = vec![query.select[0].expr.clone()];
         query.order_by.clear();
@@ -422,7 +422,7 @@ fn merges(query: &Query<'_>) -> bool {
 /// NULL in a row of no match, where the same expression of that row's NULLs may not be: a
 /// constant, a COALESCE. So its reader reads it from a step's table.
 fn computes(query: &Query<'_>) -> bool {
-    let plain = |item: &SelectItem<'_>| matches!(item.expr, Expr::Star | Expr::Ident(_));
+    let plain = |item: &SelectItem<'_>| item.expr.is_star() || matches!(item.expr, Expr::Ident(_));
     !query.select.iter().all(plain)
 }
 
@@ -453,10 +453,7 @@ fn merged<'a>(
     let written = renamed(&query, written, columns)?;
     Ok(Nested {
         names: written.iter().map(SelectItem::name).collect(),
-        star: query
-            .select
-            .iter()
-            .position(|item| matches!(item.expr, Expr::Star)),
+        star: query.select.iter().position(|item| item.expr.is_star()),
         query,
         written,
     })
@@ -468,10 +465,7 @@ fn renamed<'a>(
     written: Vec<SelectItem<'a>>,
     columns: &[Ident<'a>],
 ) -> Result<Vec<SelectItem<'a>>, PlanError> {
-    let star = query
-        .select
-        .iter()
-        .any(|item| matches!(item.expr, Expr::Star));
+    let star = query.select.iter().any(|item| item.expr.is_star());
     if star && !columns.is_empty() {
         return Err(PlanError::Unsupported(
             "names for the columns of a query of *",

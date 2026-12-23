@@ -73,17 +73,14 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "EXISTS of an aggregate, or with OFFSET or LIMIT 0",
         &["S115", "S116", "S117", "S118"],
     ),
-    ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
         "joins, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
         &["S07", "S14", "S23", "S35", "S314", "S318"],
     ),
-    ("QUALIFY", &["S13"]),
     (
         "USING SAMPLE, * EXCLUDE, * REPLACE and read_parquet",
         &["S15", "S16", "S17", "S20"],
     ),
-    ("a keyword as an alias", &["X12"]),
     ("LIST and STRUCT columns", &["P12", "P13"]),
     (
         "unsigned 32- and 64-bit columns whose statistics do not prove every value fits the \

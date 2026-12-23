@@ -22,6 +22,7 @@ pub(super) fn visit_all<'a, From>(
         .chain(&mut query.where_)
         .chain(&mut query.group_by)
         .chain(&mut query.having)
+        .chain(&mut query.qualify)
         .chain(query.order_by.iter_mut().map(|item| &mut item.expr));
     for expr in exprs {
         visit_mut(expr, visit);
@@ -39,6 +40,7 @@ pub(super) fn exprs<'q, 'a>(query: &'q Written<'a>) -> Vec<&'q Expr<'a>> {
         .chain(&query.where_)
         .chain(&query.group_by)
         .chain(&query.having)
+        .chain(&query.qualify)
         .chain(query.order_by.iter().map(|item| &item.expr))
         .collect()
 }
@@ -81,6 +83,7 @@ pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
             .chain(window.order.iter().map(|item| &item.expr))
             .collect(),
         Expr::Star
+        | Expr::StarBut(_)
         | Expr::Ident(_)
         | Expr::Qualified { .. }
         | Expr::Int(_)
@@ -135,6 +138,7 @@ pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'
             .chain(window.order.iter_mut().map(|item| &mut item.expr))
             .collect(),
         Expr::Star
+        | Expr::StarBut(_)
         | Expr::Ident(_)
         | Expr::Qualified { .. }
         | Expr::Int(_)
@@ -176,7 +180,7 @@ pub(super) fn nested<'q, 'a>(query: &'q Written<'a>) -> Vec<&'q Written<'a>> {
 pub(super) type Nested<'s, 'a> = (Option<&'s mut usize>, &'s mut Written<'a>);
 
 /// The queries `query` nests directly, in the order the parser closes them: its WITH's, then
-/// those of its SELECT list, FROM, WHERE, GROUP BY, HAVING and ORDER BY.
+/// those of its SELECT list, FROM, WHERE, GROUP BY, HAVING, QUALIFY and ORDER BY.
 pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, 'a>> {
     let Query {
         distinct: _,
@@ -186,6 +190,7 @@ pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, '
         where_,
         group_by,
         having,
+        qualify,
         order_by,
         offset: _,
         limit: _,
@@ -214,7 +219,10 @@ pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, '
             found.extend(operands.map(|operand| (None, &mut *operand.query)))
         }
     }
-    let clauses = (where_.iter_mut()).chain(group_by).chain(having);
+    let clauses = (where_.iter_mut())
+        .chain(group_by)
+        .chain(having)
+        .chain(qualify);
     for expr in clauses.chain(order_by.iter_mut().map(|item| &mut item.expr)) {
         subqueries(expr, &mut found);
     }

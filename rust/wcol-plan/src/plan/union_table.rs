@@ -75,7 +75,7 @@ pub(crate) fn cast_floats(
         return Ok(());
     }
     // Only its table says which column of a `*` is which.
-    if query.select.iter().any(|item| item.expr == Expr::Star) {
+    if query.select.iter().any(|item| item.expr.is_star()) {
         return Err(WcolError::new(
             ErrorClass::Refused,
             "a set operation of a * whose integers are floats in another of its queries",

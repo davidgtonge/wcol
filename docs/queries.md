@@ -155,7 +155,7 @@ ORDER BY RegionID, place
 | 229 | 1 | ведомосквы вместу | 2711 |
 | 229 | 2 | ведомосквиталия страции | 961 |
 
-`RANK`, `LAG`, `LEAD`, running totals and moving averages work too.
+`QUALIFY` keeps rows by a window function without the query around it. `RANK`, `LAG`, `LEAD`, running totals and moving averages work too.
 
 ## Several queries in one answer
 
@@ -201,16 +201,11 @@ WCOL refuses the SQL on the left. The SQL on the right gives the same answer.
 
 | Refused | Runs |
 |---|---|
-| `COUNT(*) FILTER (WHERE IsRefresh = 1)` | `COUNT(CASE WHEN IsRefresh = 1 THEN 1 END)` |
-| `CASE IsRefresh WHEN 1 THEN 'yes' ELSE 'no' END` | `CASE WHEN IsRefresh = 1 THEN 'yes' ELSE 'no' END` |
 | `RegionID = 229` as a column | `CASE WHEN RegionID = 229 THEN 1 ELSE 0 END` |
-| `REGEXP_REPLACE(URL, '\d+', 'N')` | `REGEXP_REPLACE(URL, '[0-9]+', 'N')` |
 | `COUNT(*) FROM hits WHERE RegionID = '229'` | `COUNT(*) FROM hits WHERE RegionID = 229` |
 | `COUNT(DISTINCT (OS, UserAgent)) FROM hits` | `COUNT(*) FROM (SELECT DISTINCT OS, UserAgent FROM hits) AS pairs` |
 | `RegionID, COUNT(*) FROM hits GROUP BY ALL` | `RegionID, COUNT(*) FROM hits GROUP BY RegionID` |
 | `COUNT(*) FROM hits AS a JOIN hits AS b USING (WatchID)` | `COUNT(*) FROM hits AS a JOIN hits AS b ON a.WatchID = b.WatchID` |
-
-For `QUALIFY`, put the window function in a query in `FROM` and filter outside it, as [above](#window-functions).
 
 Some things have no other way to write them yet: medians and percentiles, `STDDEV`, `STRING_AGG`, `INTERVAL`, `PIVOT`, `ROLLUP` and recursive queries.
 

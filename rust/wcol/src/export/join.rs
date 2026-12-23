@@ -33,6 +33,10 @@ struct Run {
 
 /// Put the rows of `parts` after those of `file`, on as many threads as `executor` has workers.
 pub(super) fn join(file: &File, parts: &[File], executor: Executor) -> WcolResult<()> {
+    // Every chunk's description is large for a long file, and one scan leaves nothing to join.
+    if parts.is_empty() {
+        return Ok(());
+    }
     let plans = std::iter::once(file).chain(parts);
     let plans: Vec<Plan> = plans
         .map(|file| Ok(Plan::clone(&*footer(file)?)))

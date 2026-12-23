@@ -1,5 +1,6 @@
 //! Syntax tree of the hand-written SQL subset.
 
+use super::NumberKind;
 use std::borrow::Cow;
 use std::cell::OnceCell;
 
@@ -257,6 +258,45 @@ impl Names {
     }
 }
 
+/// A number that is no plain integer, and how it is held.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Number<'a> {
+    /// With a point or an exponent, as written: beside a DECIMAL its digits, else a double.
+    Written(&'a str),
+    /// A subquery's DECIMAL, `units` of 10^-`scale`.
+    Scaled { units: i128, scale: u8 },
+    /// A subquery's finite double, and what DuckDB computes it as.
+    Double(f64, NumberKind),
+}
+
+impl Number<'_> {
+    /// The double nearest it.
+    pub(super) fn double(self) -> Option<f64> {
+        match self {
+            Self::Written(text) => text.parse().ok(),
+            Self::Scaled { units, scale } => format!("{units}e-{scale}").parse().ok(),
+            Self::Double(value, _) => Some(value),
+        }
+    }
+
+    /// The units and scale of a subquery's DECIMAL that 64 bits hold.
+    pub(super) fn scaled(self) -> Option<(i64, u8)> {
+        match self {
+            Self::Scaled { units, scale } => Some((units.try_into().ok()?, scale)),
+            Self::Written(_) | Self::Double(..) => None,
+        }
+    }
+
+    /// Whether DuckDB has it as a DOUBLE: one written with an exponent, or a subquery's.
+    pub(super) fn is_double(self) -> bool {
+        match self {
+            Self::Written(text) => text.contains(['e', 'E']),
+            Self::Scaled { .. } => false,
+            Self::Double(_, kind) => kind == NumberKind::Double,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr<'a> {
     Star,
@@ -271,8 +311,7 @@ pub enum Expr<'a> {
         column: Ident<'a>,
     },
     Int(i64),
-    /// A number with a point or an exponent, as written: a DECIMAL compares it exactly.
-    Number(&'a str),
+    Number(Number<'a>),
     /// A string literal's value: the SQL text's, unless a `''` in it is unescaped.
     Str(Cow<'a, str>),
 

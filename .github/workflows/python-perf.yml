@@ -6,24 +6,22 @@ on:
 permissions:
   contents: read
 jobs:
-  compare:
-    name: ${{ matrix.millions }}M rows (${{ matrix.runner }})
+  profile:
+    name: profile (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
-        millions: [1, 10]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+      CARGO_PROFILE_RELEASE_STRIP: none
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: rust
-          shared-key: python-perf-${{ matrix.runner }}
       - name: Build
         run: |
           python -m venv "$RUNNER_TEMP/env"
@@ -31,22 +29,29 @@ jobs:
           pip install --quiet maturin==1.17.0 -r python/tests/requirements.txt
           npm run build:python
       - name: Data
-        if: matrix.millions
         run: |
           . "$RUNNER_TEMP/env/bin/activate"
-          python python/bench/compare.py data ${{ matrix.millions }} "$RUNNER_TEMP/data"
+          python python/bench/compare.py data 10 "$RUNNER_TEMP/data"
           cat "$RUNNER_TEMP"/data/*.parquet > /dev/null
-      - name: Compare
-        if: matrix.millions
+      - name: Stages
         run: |
           . "$RUNNER_TEMP/env/bin/activate"
-          lscpu | grep 'Model name'; free -m | head -2
-          python python/bench/compare.py run "$RUNNER_TEMP/data" 5 > runs.csv 2> >(tee summary.md >&2)
-          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          lscpu | grep 'Model name'
+          python python/bench/stages.py "$RUNNER_TEMP/data/hits.parquet"
+      - name: Profile
+        run: |
+          . "$RUNNER_TEMP/env/bin/activate"
+          sudo apt-get update -q >/dev/null; sudo apt-get install -yq linux-tools-common "linux-tools-$(uname -r)" >/dev/null
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          cat > load.py <<'P'
+          import sys, time, wcol, polars
+          end = time.time() + 8
+          while time.time() < end:
+              polars.DataFrame(wcol.query({"hits": sys.argv[1]}, "SELECT UserID, EventTime, RegionID, ResolutionWidth FROM hits", threads=4))
+          P
+          perf record -q -e cpu-clock -F 999 --call-graph fp -o perf.data python load.py "$RUNNER_TEMP/data/hits.parquet"
+          perf report -i perf.data --no-children --stdio -g none --percent-limit 1 2>/dev/null | grep -v '^#' | head -40
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: matrix.millions
         with:
-          name: runs-${{ matrix.runner }}-${{ matrix.millions }}
-          path: |
-            runs.csv
-            summary.md
+          name: perf-${{ matrix.runner }}
+          path: perf.data

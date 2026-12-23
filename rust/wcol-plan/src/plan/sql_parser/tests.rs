@@ -364,7 +364,7 @@ fn parse_case_when() {
         "SELECT CASE ELSE 1 END FROM t",
         "SELECT CASE END FROM t",
         "SELECT CASE WHEN a = 1 THEN b FROM t",
-        "SELECT CASE WHEN a THEN b END FROM t",
+        "SELECT CASE WHEN 'a' THEN b END FROM t",
         "SELECT CASE WHEN a = 1 b END FROM t",
     ] {
         assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
@@ -395,10 +395,15 @@ fn parenthesised_predicates_and_expressions() {
     for sql in [
         "SELECT COUNT(*) FROM t WHERE (a = 1",
         "SELECT COUNT(*) FROM t WHERE (a = 1) = 2",
-        "SELECT COUNT(*) FROM t WHERE (a + 1)",
+        "SELECT COUNT(*) FROM t WHERE (a + 1) b",
     ] {
         assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
     }
+    // A number that no operator follows is a condition, in as many parentheses as it has.
+    let where_of = |sql| parse_sql_v0(sql).unwrap().where_;
+    let number = where_of("SELECT COUNT(*) FROM t WHERE a + 1");
+    assert!(matches!(number, Some(Expr::Binary { .. })));
+    assert_eq!(where_of("SELECT COUNT(*) FROM t WHERE ((a + 1))"), number);
     let deep = format!(
         "SELECT COUNT(*) FROM t WHERE {}a = 1{}",
         "(".repeat(10_000),

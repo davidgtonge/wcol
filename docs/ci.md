@@ -143,7 +143,7 @@ unless every platform gives the same answers to ClickBench's queries on the 500k
 native host's tests pass on macOS.
 
 ```bash
-git tag v0.1.3 && git push origin v0.1.3
+git tag v0.1.4 && git push origin v0.1.4
 ```
 
 Then write the draft's notes and publish it. [SECURITY.md](../SECURITY.md#verify-a-download) says

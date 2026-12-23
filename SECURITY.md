@@ -8,7 +8,7 @@ you can. Fixes go into the next release; older releases are not patched.
 
 ## Verify a download
 
-Releases after v0.1.2 carry a signed record of the commit and workflow that built each archive.
+Releases after v0.1.3 carry a signed record of the commit and workflow that built each archive.
 Check an archive with the [GitHub CLI](https://cli.github.com/), before you unpack it:
 
 ```bash
@@ -21,5 +21,5 @@ This shows that GitHub Actions built the file from this repository, and that it 
 since. It does not show that the code is free of bugs. To also require one version, add
 `--source-ref refs/tags/<version>`.
 
-v0.1.2 and earlier have only `SHA256SUMS`, which catches a damaged download but does not show who
+v0.1.3 and earlier have only `SHA256SUMS`, which catches a damaged download but does not show who
 built it.

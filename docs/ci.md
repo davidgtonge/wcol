@@ -127,10 +127,9 @@ RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 MIN_FREE_GIB=5 \
   - DuckDB runs with `SET parquet_metadata_cache=true` (off by default in 2.0.1). Its first run
     reads and parses the footer; the others reuse it while the file's device, inode, size and
     modification time are unchanged.
-  - `native_bench` reads and parses the footer once, before the counted run, and keeps it in
-    its footer cache (`native_job::FooterCache`, keyed by the same four and the change time);
-    its timed runs take it from there. `--footer-cache 0` keeps none, so that each run reads and
-    parses the footer, as a process started for each run would.
+  - `native_bench` reads and parses the footer once, before the counted run, and its timed runs
+    plan from that one. With `--reread-footer` each run reads and parses the footer, as a
+    process started for each run would.
 
   So the fastest of 5 is a warm run for both. From PR #36 until this timing, both read and
   parsed the footer in every run: at efd5f8cb WCOL's Q0 and Q6, which only plan, took 7–8 ms

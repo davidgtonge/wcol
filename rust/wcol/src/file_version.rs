@@ -17,7 +17,7 @@ pub(crate) struct FileVersion {
     changed: (i64, i64),
     /// Its device and inode, which are the file's whatever is written to it.
     #[cfg(unix)]
-    pub file: (u64, u64),
+    file: (u64, u64),
 }
 
 impl FileVersion {

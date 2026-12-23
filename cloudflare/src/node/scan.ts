@@ -24,6 +24,7 @@ export async function acceptHashPartition(
   params: {
     jobId: string;
     executionAttempt: number;
+    step: number | undefined;
     scanTaskId: number;
     scanIndex: number;
     dest: { slot: number };
@@ -36,6 +37,7 @@ export async function acceptHashPartition(
   await stub.acceptScanEdge({
     jobId: params.jobId,
     executionAttempt: params.executionAttempt,
+    step: params.step,
     scanTaskId: params.scanTaskId,
     scanIndex: params.scanIndex,
     partition: params.partition,
@@ -66,6 +68,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
     return acceptHashPartition(env, {
       jobId: params.jobId,
       executionAttempt: params.executionAttempt,
+      step: params.step,
       scanTaskId: params.taskId,
       scanIndex: params.hashScanIndex ?? 0,
       dest,

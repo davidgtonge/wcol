@@ -25,7 +25,7 @@ use crate::plan::query_dispatch::{
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
     excluded, one_value, set_joined, subquery, Answer, Expr, Inlined, Nesting, NumberKind,
-    OutputItem, Reads, Source, Value, Written,
+    OutputItem, Reads, Source, TableShape, Value, Written,
 };
 use crate::plan::union_table::{cast_floats, union_columns, written_columns};
 use wcol_data::catalog::CatalogColumn;
@@ -51,6 +51,18 @@ pub struct Sources {
     tables: Vec<SourceTable>,
     /// How many of the objects are the job's own, the first.
     own: usize,
+}
+
+/// How many integers there are from the least to the greatest of column `leaf` in `objects`, where
+/// every row group's statistics have both.
+fn integers_between(objects: &[(String, Arc<Plan>)], leaf: usize) -> Option<u64> {
+    let chunks = objects.iter().flat_map(|(_, footer)| &footer.chunks);
+    let (mut least, mut most) = (i64::MAX, i64::MIN);
+    for chunk in chunks.filter(|chunk| chunk.leaf as usize == leaf) {
+        least = least.min(chunk.min_i64?);
+        most = most.max(chunk.max_i64?);
+    }
+    (least <= most).then(|| most.abs_diff(least).saturating_add(1))
 }
 
 struct SourceTable {
@@ -87,6 +99,25 @@ impl Sources {
             places: start..self.own,
             numbers: Vec::new(),
         });
+    }
+
+    /// What a query's rewrites know of the job's own tables.
+    pub fn shapes(&self) -> Vec<TableShape<'_>> {
+        let own = self
+            .tables
+            .iter()
+            .filter(|table| self.is_own(&table.places));
+        own.filter_map(|table| {
+            let objects = &self.objects[table.places.clone()];
+            let (_, first) = objects.first()?;
+            Some(TableShape {
+                name: &table.name,
+                columns: first.leaves.iter().map(|leaf| leaf.name.as_str()).collect(),
+                rows: objects.iter().map(|(_, footer)| footer.rows).sum(),
+                values: Box::new(|leaf| integers_between(objects, leaf)),
+            })
+        })
+        .collect()
     }
 
     /// Whether the objects at `places` are a table of the job's own, not one a step wrote.

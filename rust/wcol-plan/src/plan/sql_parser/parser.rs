@@ -246,8 +246,28 @@ impl<'a> Parser<'a> {
     }
 
     /// A FROM's source and its alias: a table or nested query, or a join of them, which has
-    /// none of its own. A RIGHT JOIN is read as a LEFT one, its sides swapped.
+    /// none of its own. A comma is a CROSS JOIN that binds less than a JOIN.
     fn parse_from(&mut self) -> PResult<(Source<'a>, Option<Ident<'a>>)> {
+        let (mut source, mut alias) = self.parse_joined()?;
+        while self.eat(TokKind::Comma)? {
+            let (right, right_alias) = self.parse_joined()?;
+            source = Source::Join(Box::new(Join {
+                kind: JoinKind::Inner,
+                left: Joined { source, alias },
+                right: Joined {
+                    source: right,
+                    alias: right_alias,
+                },
+                on: None,
+            }));
+            alias = None;
+        }
+        Ok((source, alias))
+    }
+
+    /// A table or nested query, and what JOINs join to it. A RIGHT JOIN is read as a LEFT one,
+    /// its sides swapped.
+    fn parse_joined(&mut self) -> PResult<(Source<'a>, Option<Ident<'a>>)> {
         let (mut source, mut alias) = self.parse_table()?;
         loop {
             let crossed = self.eat_ident_word("cross")?;
@@ -285,12 +305,6 @@ impl<'a> Parser<'a> {
                 on,
             }));
             alias = None;
-        }
-        if self.cur.kind == TokKind::Comma {
-            return Err(ParseError {
-                msg: "a join of tables listed by commas is not supported; name it with JOIN ... ON",
-                at: self.cur.start,
-            });
         }
         Ok((source, alias))
     }

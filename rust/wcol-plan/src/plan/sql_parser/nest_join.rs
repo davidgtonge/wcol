@@ -13,8 +13,9 @@ use super::{Expr, Ident, Join, Joined, Names, PlanError, Query, SelectItem, Sour
 /// WHERE that reads those tables alone goes into it, unless the outer JOIN keeps rows with that
 /// side's columns NULL.
 ///
-/// Which table has a column named without one is not known here, so such a name is refused, but
-/// for an ORDER BY key that is an alias, which it names first.
+/// [`super::qualify`] has named each column of a JOIN as written with its table. A name still
+/// without one may be a column's or an alias's, so it is refused, but for an ORDER BY key that is
+/// an alias, which it names first.
 pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result<(), PlanError> {
     let Query {
         select,
@@ -119,7 +120,7 @@ pub(super) fn named(name: Ident<'_>, names: &[Ident<'_>]) -> bool {
 }
 
 /// Whether each name in `expr` is of a column of `tables`, and it reads no subquery.
-fn reads_only(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
+pub(super) fn reads_only(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
     match expr {
         Expr::Qualified { table, .. } => named(*table, tables),
         Expr::Ident(_) | Expr::Subquery(_) | Expr::Exists { .. } | Expr::InQuery { .. } => false,

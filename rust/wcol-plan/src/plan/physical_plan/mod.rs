@@ -221,7 +221,8 @@ pub fn lower_splits(
 
 /// Whether a scan of `logical` ends once it has the rows of a LIMIT, whatever it has not read.
 /// Of a CSV file it must be the only one, which reads the splits in order: a split is only known
-/// to start at a row, and not inside a quoted field, once the one before it has ended at one.
+/// to start at a row, and not inside a quoted field, once the one before it has ended at one. A
+/// join reads both its sides to the end, whatever its LIMIT, so their scans need no such rule.
 #[cfg(feature = "csv")]
 fn ends_early(logical: &WcolLogicalPlan) -> bool {
     let Body::Rows { windows, .. } = &logical.body else {

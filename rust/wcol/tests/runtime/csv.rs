@@ -143,19 +143,30 @@ fn a_column_typed_text_reads_what_its_samples_missed() {
     assert!(failed.contains("can be typed VARCHAR alone"), "{failed}");
 }
 
-/// Quoted fields whose lines look like rows lie across every place the file may be cut, so every
-/// split but the first starts inside one. A query that reads them all fails. One that ends once it
-/// has its rows, before the split ahead of them has ended, has none of those lines among them.
-#[test]
-fn a_limit_takes_no_rows_from_inside_a_quoted_field() {
+/// Rows `1,row`, and quoted fields whose lines look like rows of a 9. They lie across every place
+/// the file may be cut, so every split but the first starts inside one, and go on long enough
+/// after it for a scan to send some of those lines before any scan finds the fault.
+fn rows_inside_fields() -> String {
     const CUT: usize = 4 << 20;
     let mut text = String::from("n,s\n");
-    for cut in 1..4 {
-        while text.len() < cut * CUT - (100 << 10) {
-            text += "1,row\n";
+    let rows_to = |text: &mut String, end: usize| {
+        while text.len() < end {
+            *text += "1,row\n";
         }
-        text += &format!("2,\"{}\"\n", "9,line of a field\n".repeat(12_000));
+    };
+    for cut in 1..4 {
+        rows_to(&mut text, cut * CUT - (450 << 10));
+        text += &format!("2,\"{}\"\n", "9,line of a field\n".repeat(50_000));
     }
+    rows_to(&mut text, 4 * CUT - (450 << 10));
+    text
+}
+
+/// A query that reads every split fails. One that ends once it has its rows, before the split
+/// ahead of them has ended, has none of a field's lines among them.
+#[test]
+fn a_limit_takes_no_rows_from_inside_a_quoted_field() {
+    let text = rows_inside_fields();
     let failed = answer("inside", text.as_bytes(), "SELECT COUNT(*) FROM t").unwrap_err();
     // By the split it finds first: one that ends inside a field, or that opens a quote at one's end.
     assert!(failed.contains("does not close"), "{failed}");
@@ -163,6 +174,25 @@ fn a_limit_takes_no_rows_from_inside_a_quoted_field() {
         let read = answer("inside", text.as_bytes(), "SELECT * FROM t LIMIT 3").unwrap();
         let rows = read.split_once(r#""rows":"#).unwrap().1;
         assert_eq!(rows, r#"[[1,"row"],[1,"row"],[1,"row"]]}"#);
+    }
+}
+
+/// A join under a LIMIT may have several scans of a CSV side, and reads every split of it. One that
+/// ended once it had its rows could answer with a field's lines, which `nine` matches.
+#[test]
+fn a_join_under_a_limit_fails_for_a_split_that_starts_inside_a_quoted_field() {
+    let nine = csv_file("nine", b"id,name\n9,Nine\n");
+    let inside = csv_file("joined", rows_inside_fields().as_bytes());
+    let tables = [
+        ("nine", vec![nine.to_path_buf()]),
+        ("t", vec![inside.to_path_buf()]),
+    ];
+    let sql = "SELECT name, s FROM t JOIN nine ON n = id LIMIT 3";
+    for _ in 0..10 {
+        let (_, failed) = staged_tables_answer(&tables, sql, &run(&[])).unwrap_err();
+        let failed = failed.as_str();
+        assert!(failed.contains("CSV: byte "), "{failed}");
+        assert!(failed.contains("does not close"), "{failed}");
     }
 }
 

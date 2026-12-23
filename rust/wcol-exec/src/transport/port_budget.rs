@@ -4,8 +4,10 @@
 //! a floor and the size every port had before the split (still used up to 64 ports).
 //!
 //! The planner counts each task's slots with these, so a task's memory is known before it runs
-//! (`wcol-aggregate/docs/task-memory.md`), and its pool opens with them: on Workers in
-//! `wcs_sp_open_graph`, natively as `run_native` wires the graph.
+//! (`wcol-aggregate/docs/task-memory.md`), and its pool opens with them on Workers, in
+//! `wcs_sp_open_graph`. Natively an edge's slots are [`EDGE_BYTES`].
+
+use wcol_data::wcs_frame::WCS_MAX_FRAME;
 
 const KIB: usize = 1024;
 
@@ -57,16 +59,10 @@ impl Slots {
 }
 
 /// The size of both buffers of a native edge (`docs/native-host.md` §4). They move between
-/// the producer's output port and the consumer's input port, so they are one size: the smaller
-/// of the producer's output share and the consumer's input share, but at least `least_frame`,
-/// the producer's longest indivisible frame. Frames are cut to their slot, so an edge under it
-/// could carry none: a reducer's group with two approximate distinct sketches needs over 32
-/// KiB, which a share at more than 64 inputs is not.
-pub fn edge_bytes(producer_outputs: usize, consumer_inputs: usize, least_frame: usize) -> usize {
-    let share =
-        port_bytes(OUTPUT_SLOTS, producer_outputs).min(port_bytes(INPUT_SLOTS, consumer_inputs));
-    share.max(least_frame)
-}
+/// the producer's output port and the consumer's input port, so they are one size. It is the
+/// longest frame's, whatever the task's ports: an edge under a frame could not carry it, and
+/// one scan may feed reducers of 64 inputs and of 65.
+pub const EDGE_BYTES: usize = WCS_MAX_FRAME;
 
 #[cfg(test)]
 mod tests {
@@ -94,28 +90,6 @@ mod tests {
                 (slots.input / KIB, slots.output / KIB),
                 (input, output),
                 "{ports} ports"
-            );
-        }
-    }
-
-    #[test]
-    fn an_edge_is_the_smaller_of_its_two_shares_but_holds_its_least_frame() {
-        // (producer outputs, consumer inputs, least frame KiB, edge KiB)
-        let cases = [
-            (1, 1, 0, 64),
-            (64, 16, 0, 64),
-            (65, 16, 0, 64),
-            (129, 16, 0, 32),
-            (1, 129, 0, 16),
-            (1, 129, 16, 16),
-            (1, 129, 33, 33),
-            (1, 1, 33, 64),
-        ];
-        for (outputs, inputs, least, edge) in cases {
-            assert_eq!(
-                edge_bytes(outputs, inputs, least * KIB) / KIB,
-                edge,
-                "{outputs} → {inputs}, {least} KiB"
             );
         }
     }

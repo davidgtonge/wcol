@@ -132,7 +132,7 @@ Checked in `wcol-phase6`:
      format, and the reducers, are unchanged. No memory is added: the slot is the buffer.
    - **Frames are capped at the slot's size (changed 2026-12-06, the user's choice (b)).**
      - The task passes its output slot size to the combiner as a frame cap. On Workers that is
-       `port_bytes(OUTPUT_SLOTS, outputs)`; natively, at stage 5, the edge's `edge_bytes`.
+       `port_bytes(OUTPUT_SLOTS, outputs)`; natively, at stage 5, the edge's `EDGE_BYTES`.
      - The combiner never returns a frame longer than the cap. It sizes its buffers and
        `bytes_for` from the cap, and refuses at open a cap smaller than one group needs.
      - Open still checks that a slot holds the cap, and fails with a typed error if not.

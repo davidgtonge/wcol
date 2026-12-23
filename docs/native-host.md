@@ -45,7 +45,7 @@ unchanged.
 | 1. One process, threads as CPUs | Implemented: every task of the plan opens in one process, on the thread that first runs it (`Unopened::open`) |
 | 2. Run until blocked | Implemented, tested; each task's time in the ready queue is not measured yet |
 | 3. Run states | Implemented, tested exhaustively (`run.rs`, `run/tests.rs`); no `Failed` state: a failure ends the run |
-| 4. Edges | Implemented, tested, with a floor of one widest frame (`edge_bytes`) |
+| 4. Edges | Implemented, tested, each buffer the longest frame's size (`EDGE_BYTES`) |
 | 5. I/O ownership | Implemented, tested: reads `pread` the file, spill goes to temporary files, sinks write to the caller's writer |
 | 6. Memory | Implemented, tested: floors reserved at open, growths granted or spilled for (`run_native_grows_reducers_from_the_pool_and_spills_where_refused`), every aggregate finishing within its floor (`clickbench_aggregates_finish_within_their_floors`) |
 | 7. Moving a session between threads | Implemented: cut-over removed the blocker |
@@ -348,45 +348,33 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
 
   Built (2026-12-10): the calls are not in the node Wasm, which is 870,385 bytes (341,890
   gzipped) after B's serialization work.
-- **One buffer size per edge.** Workers sizes a scan's output slots and a reducer's input slots
-  separately, because it streams bytes between them. Moved buffers must be the same size, so a
-  native edge uses the smaller of the two port-budget shares:
-
-  ```text
-  edge_bytes = max(min(OUTPUT_SLOTS share of the producer, INPUT_SLOTS share of the consumer),
-                   the producer's least frame)
-  ```
-
-  Frames are cut to their edge (stage 5), so whatever a producer's slot holds fits the
-  consumer's, because they are the same size. A reducer's least frame is one widest group
-  (`Config::least_frame_bytes`): 32,908 bytes with two approximate distinct sketches, which
-  the 32 KiB share at 65 to 128 reducers would not hold. A combining scan's is its widest
-  combine's one group (`scan::task::least_frame_bytes`), which the 32 KiB share of a reducer
-  fed by 65 to 128 scans would not hold either. Built as `port_budget::edge_bytes`, with each
-  task's least frame from `wiring::least_frame`. A task's ports of a kind share one size, so
-  `run_native` refuses a task whose edges of a kind disagree, as a bad graph
-  (`each_edges_two_ends_are_one_size`), and the floor raises all of a root's input slots
-  together; the budget counts them (`many_reducers_carry_their_widest_group`,
+- **One buffer size for every edge.** Workers sizes a scan's output slots and a reducer's input
+  slots separately, because it streams bytes between them. Moved buffers must be the same size,
+  so every native edge's are the longest frame's: `port_budget::EDGE_BYTES`, `MAX_FRAME`.
+  Whatever a producer writes then fits, and all of a task's edges agree
+  (`each_edges_two_ends_are_one_size`, `many_reducers_carry_their_widest_group`,
   `many_scans_carry_their_widest_group`).
-- **Memory grows with tasks, not with scans × reducers.**
-  - Each task's ports share fixed totals, so all edge buffers together take at most
-    min(16 × scans, 8 × reducers) MiB.
-  - At the proposal's example (10 scans, 64 reducers), the ceilings bind first, and both
-    models give 80 MiB.
-  - At 128 × 128, the port budgets give 1 GiB, where a fixed 64 KiB a buffer would give 2 GiB.
+
+  Until 2026-12-23 an edge was the smaller of its two ends' port-budget shares, or the
+  producer's least frame if that was more. Past 64 scans this refused queries on full hits. A
+  scan that fed reducers of 64 inputs and of 65, as a COUNT(DISTINCT) beside other aggregates
+  has it do, had edges of 64 and 32 KiB. And ClickBench's Q22, whose two text minimums may take
+  32 KiB, had no room left for its group key.
+- **Memory grows with a task's edges:** 128 KiB an edge, its two buffers.
+  - At the proposal's example (10 scans, 64 reducers) all edge buffers take 80 MiB, as before.
+  - At 128 x 128, the most a plan has, they take 2 GiB, where the shares gave 1 GiB. Only a host
+    of more than 64 threads plans so many scans.
 - **Four sizes stay separate:**
 
   | Setting | Controls | Where it is set |
   | --- | --- | --- |
   | Frame size | encoding and decoding granularity | at most the edge's buffer, and at most `MAX_FRAME` |
-  | Port buffer size | communication capacity, buffer moves per byte | port budgets: totals and ceilings |
+  | Port buffer size | communication capacity, buffer moves per byte | `EDGE_BYTES`; a sink's, its port budget |
   | Batch size | cache locality, SIMD | the scan program's batch rows |
   | Read size | storage throughput | the scanner's `read_bytes` |
 
   - **A larger port buffer holds more frames.** It does not make frames larger: a 256 KiB
     buffer holds about four 64 KiB frames.
-  - **Raising the totals alone stops at the ceilings** (64 KiB in, 128 KiB out). Larger
-    buffers need higher ceilings too.
   - **Each step publishes what its slots hold,** so a larger buffer fills only when a task
     writes more than a buffer's worth in one step. Stage 4 measures port size separately from
     everything else, by counting buffer moves per frame. **Outstanding:** buffer moves are
@@ -394,9 +382,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
 - **Decided (2026-12-10), restating the rules above as the contract every host keeps:**
   - **Each edge has exactly two buffers.** The edge's queues and the two tasks' ports hold
     ownership of them, never copies.
-  - **Capacity is not fixed at 64 KiB.** It comes from both ends' budgets: `edge_bytes` is the
-    smaller of the producer's output share and the consumer's input share, and at least the
-    producer's widest indivisible frame.
+  - **Capacity is the longest frame's** (changed 2026-12-23; before, the smaller of the two
+    ends' budget shares).
   - **Four settings stay separate:** frame size (serialization granularity), buffer size
     (communication capacity), batch size (locality and SIMD) and read size (storage
     throughput). A buffer may hold several frames, but each whole frame fits in one buffer, so
@@ -973,9 +960,8 @@ memory, counted in its floor, not a copy.
   into its own frame buffer, and the reducer reassembled frames split across slots in its
   stream buffer. Cutting each frame to its edge's buffer removed both. The cap went into the
   combiner as a frame cap taken at open, chosen by the user on 2026-12-06 over shrinking
-  `MAX_PAYLOAD`. B cut every frame kind on 2026-12-10. A reducer's group cannot be cut, so its
-  output edge has a floor of one widest group (section 4). Raising every edge to 128 KiB
-  instead would have doubled edge memory at high partition counts (2 GiB at 128 × 128).
+  `MAX_PAYLOAD`. B cut every frame kind on 2026-12-10. A reducer's group cannot be cut, so an
+  edge holds the longest frame (section 4).
 - **Natively these copies were a larger share of the time than on Workers, where RPC
   dominates.** So they came out (stage 5) before any scheduler work.
 

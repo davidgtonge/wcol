@@ -8,17 +8,12 @@
 //! refused, since the job was planned for Workers.
 //!
 //! Each edge's two buffers move between its producer's output port and its consumer's input
-//! port, so they are one size, [`edge_bytes`], at least the producer's [`least_frame`]. A
-//! task's ports of a kind share one size, so all its edges of a kind must agree; a sink's port
-//! keeps its share.
+//! port, so every edge's are one size, [`EDGE_BYTES`]; a sink's port keeps its share.
 
 use std::collections::HashMap;
 
-use wcol_exec::tasks::{join, reduce, scan};
-use wcol_exec::transport::port_budget::{edge_bytes, Slots};
-use wcol_plan::plan::execution_graph::{
-    EdgeTransport, ExecutionEdge, ExecutionTask, TaskProgram, WHOLE_STREAM,
-};
+use wcol_exec::transport::port_budget::{port_bytes, Slots, EDGE_BYTES, OUTPUT_SLOTS};
+use wcol_plan::plan::execution_graph::{EdgeTransport, ExecutionEdge, ExecutionTask, WHOLE_STREAM};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TaskPorts {
@@ -101,12 +96,7 @@ pub(super) fn wire(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Result<W
             tier: tiers[at],
         })
         .collect();
-    let least_frames = tasks
-        .iter()
-        .map(least_frame)
-        .collect::<Result<Vec<_>, _>>()?;
-    let slots = slots(&ports, &wires, &least_frames)
-        .map_err(|(at, why)| format!("task {}: {why}", tasks[at].id))?;
+    let slots = ports.iter().map(slots).collect();
     Ok(Wiring {
         tasks: ports,
         wires,
@@ -114,68 +104,15 @@ pub(super) fn wire(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Result<W
     })
 }
 
-/// The longest frame `task` cannot cut: a reducer's frame of one widest group, as its
-/// config computes it, and a combining scan's, as its combiners do. Rows and finalisers'
-/// frames are cut to any slot.
-pub(super) fn least_frame(task: &ExecutionTask) -> Result<usize, String> {
-    match &task.program {
-        // A frame of one group does not depend on how long the others may be.
-        TaskProgram::Reducer(program) => {
-            reduce::config(program, 1, reduce::frame_bytes(usize::MAX))
-                .map(|config| config.least_frame_bytes())
-                .map_err(|why| format!("task {}: the reducer cannot run: {why:?}", task.id))
-        }
-        TaskProgram::Scan(program) => scan::task::least_frame_bytes(program)
-            .map_err(|why| format!("task {}: the scan cannot run: {why}", task.id)),
-        TaskProgram::Join(program) => join::least_frame_bytes(program)
-            .map_err(|why| format!("task {}: the join cannot run: {why}", task.id)),
-        TaskProgram::Finaliser(_) => Ok(0),
+/// The slot sizes of a task's ports.
+pub(super) fn slots(task: &TaskPorts) -> Slots {
+    Slots {
+        input: EDGE_BYTES,
+        output: match task.sink {
+            true => port_bytes(OUTPUT_SLOTS, 1),
+            false => EDGE_BYTES,
+        },
     }
-}
-
-/// Each task's slot sizes: its edges' [`edge_bytes`], which must agree across its ports of a
-/// kind, or its own share where it has no edge of that kind. An error names the task's index.
-fn slots(
-    tasks: &[TaskPorts],
-    wires: &[Wire],
-    least_frames: &[usize],
-) -> Result<Vec<Slots>, (usize, String)> {
-    let (mut inputs, mut outputs) = (vec![None; tasks.len()], vec![None; tasks.len()]);
-    for wire in wires {
-        let bytes = edge_bytes(
-            tasks[wire.from].outputs as usize,
-            tasks[wire.to].inputs as usize,
-            least_frames[wire.from],
-        );
-        let ends = [
-            (wire.from, &mut outputs[wire.from]),
-            (wire.to, &mut inputs[wire.to]),
-        ];
-        for (at, size) in ends {
-            match size.replace(bytes) {
-                Some(other) if other != bytes => {
-                    return Err((
-                        at,
-                        format!(
-                            "its edges are {other} and {bytes} bytes, but its ports share one size"
-                        ),
-                    ))
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(tasks
-        .iter()
-        .zip(inputs.into_iter().zip(outputs))
-        .map(|(task, (input, output))| {
-            let share = Slots::for_ports(task.inputs as usize, task.outputs as usize);
-            Slots {
-                input: input.unwrap_or(share.input),
-                output: output.unwrap_or(share.output),
-            }
-        })
-        .collect())
 }
 
 /// Each task's output ports, 0 for a sink. Every port has exactly one edge, and a task sends

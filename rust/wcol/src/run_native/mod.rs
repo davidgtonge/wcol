@@ -75,7 +75,7 @@ pub use single::Order;
 use spill::{Lent, Spill, SpillIo};
 pub use threads::{outside, Event, Events, Outside};
 pub use threads::{Threads, IO_PLACES};
-use wiring::{least_frame, wire, TaskPorts, Wiring};
+use wiring::{slots, wire, TaskPorts, Wiring};
 
 /// Workers' work per step.
 const STEP_WORK: u32 = 100;
@@ -662,12 +662,8 @@ pub struct Alone {
 /// Task `program`, as [`TaskProgram::encode`] encodes it, alone with `inputs` input and
 /// `outputs` output ports, each an edge to another process whose transport `ring` gives a
 /// doorbell, by the end here and its port: reserved from `budget` as [`prepare`] reserves a
-/// graph's tasks. No edge within this process sizes its ports, so they are its share of the
-/// port budget ([`Slots::for_ports`]), an output at least its longest whole frame, as an
-/// edge's is ([`edge_bytes`]); what reaches an input comes cut, however its producer framed
-/// it, and the task carries the frames cut.
-///
-/// [`edge_bytes`]: wcol_exec::transport::port_budget::edge_bytes
+/// graph's tasks. What reaches an input comes cut, however its producer framed it, and the task
+/// carries the frames cut.
 pub fn alone(
     program: &[u8],
     inputs: u32,
@@ -691,11 +687,7 @@ pub fn alone(
         sink: false,
         tier: 0,
     };
-    let share = Slots::for_ports(inputs as usize, outputs as usize);
-    let slots = Slots {
-        input: share.input,
-        output: share.output.max(least_frame(&task).map_err(graph)?),
-    };
+    let slots = slots(&ports);
     let wiring = Wiring {
         tasks: vec![ports.clone()],
         wires: Vec::new(),

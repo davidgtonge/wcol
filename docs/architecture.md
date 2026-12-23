@@ -12,18 +12,19 @@ WCOL runs a SQL query over Parquet in R2 as a graph of tasks spread over Durable
 | Container reducers | `WcolReducer` DO and container, `rust/wcol-reducer-server` | A hash reducer with the instance's memory and local-disk spill, for large group state |
 | R2 | one bucket, bound as `OUTPUT` | Source Parquet, spill runs, async results, Parquet output and manifests |
 
-The node Wasm has no planner and the coordinator Wasm has no scan code, so each stays small. The build script (`scripts/build-split-wasm.mjs`) fails if the default node Wasm grows past 1,784,000 bytes or 647,000 gzipped, or exports a planner symbol.
+The node Wasm has no planner and the coordinator Wasm has no scan code, so each stays small. The build script (`scripts/build-split-wasm.mjs`) fails if the default node Wasm grows past 1,784,000 bytes or 655,000 gzipped, or exports a planner symbol.
 
 ## A query, end to end
 
 1. `POST /jobs` reaches the coordinator for that job. A client `idempotencyKey` names the job, so a retried request reaches the same coordinator.
 2. The coordinator Wasm validates the body and lists its sources. The host reads each source's Parquet footer from R2 and pins its etag. A source that changes during the job fails it.
 3. `wcol-plan` parses the SQL and builds a logical plan, then a physical plan: which columns each scan reads, which row groups each statistics check can skip, the requests that fetch them, and the shape that runs after the scans. Every task carries a compiled task program.
-4. The plan is a footer answer, or scans and one of five shapes (`Shape`) after them. The graph is built by matching on it:
+4. The plan is a footer answer, or scans and one of six shapes (`Shape`) after them. The graph is built by matching on it:
    - **Metadata only.** `COUNT(*)`, or `MIN`/`MAX` of an integer column whose every chunk has statistics: answered from the footer. Nothing is scanned.
    - **Gather.** Scans aggregate their share, and the coordinator merges what they send. This is used when the group state fits in one place.
    - **Hash.** Scans partition their partial aggregates by key hash, and send each partition to its reducer. Reducers merge, and the coordinator's finalizer reads their outputs. The planner chooses a power-of-two reducer count from its estimate of group state.
    - **Rows.** Scans send their rows to one root, which sorts, limits and projects them. Under a sorted `LIMIT` each scan sends only its first rows.
+   - **Hash windows.** Scans send each row by a hash of the columns all the query's windows partition by, to one of several window tasks, and one root sorts and limits what they compute. Native only.
    - **Parts.** An unordered Parquet export: each scan writes its own part.
    - **Range sort.** A sorted Parquet export on several nodes: scans split their rows by key range, and each range's worker sorts and writes its slice.
 5. The coordinator runs the graph. Scans claim row groups at run time. The planner deals each scan a queue of units by cost, heaviest first, and every claim hands out the front of the fullest queue in the scan's group (its own on a tie). Heavy units start early on whichever scan has room, and the last units handed out are the lightest, so a slow scan finishes on light work. A row top-k's scan instead queues its units by the best first key their footer statistics allow, best first, and gives its scanner one row group until its first bound: the bound tightens on its first units, and the scan passes over unread every later row group whose statistics leave no row the bound keeps.

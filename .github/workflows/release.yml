@@ -1,6 +1,6 @@
 name: Release binaries
 
-# native_run for Linux, macOS and Windows, attested and attached to a draft release when a version
+# wcol for Linux, macOS and Windows, attested and attached to a draft release when a version
 # tag is pushed. It runs on the tag itself, because an attestation names the commit its run started
 # from. A person publishes the draft.
 # A pull request that changes this file builds and tests the same archives and publishes nothing.
@@ -32,7 +32,7 @@ jobs:
         shell: bash
     env:
       NAME: wcol-${{ matrix.target }}
-      BIN: native_run${{ matrix.exe }}
+      BIN: wcol${{ matrix.exe }}
       PYTHONUTF8: "1"
       MSYS_NO_PATHCONV: "1" # Git Bash would rewrite the slashes in a query
     steps:
@@ -40,13 +40,13 @@ jobs:
       # In rust/, so that .cargo/config.toml's target CPU applies, as it does to a source build.
       - name: Build
         working-directory: rust
-        run: cargo build --release --locked -p wcol --features native --bin native_run
+        run: cargo build --release --locked -p wcol --bin wcol
       # The binary links these crates and the C libraries inside them, whose licences ask for
       # their text to go with it.
       - name: Third-party licences
         working-directory: rust
         run: |
-          cargo tree --locked -p wcol --features native -e normal --prefix none --format '{p}' | grep -v '(.*[/\\]' > "$RUNNER_TEMP/linked"
+          cargo tree --locked -p wcol -e normal --prefix none --format '{p}' | grep -v '(.*[/\\]' > "$RUNNER_TEMP/linked"
           cargo metadata --locked --all-features --format-version 1 | python3 -c '
           import json, pathlib, sys
           linked = {tuple(line.split()[:2]) for line in open(sys.argv[1])}
@@ -77,7 +77,7 @@ jobs:
           for image in ubuntu:22.04 ubuntu:24.04; do
             docker run --rm -v "$PWD:/repo:ro" "$image" bash -ec '
               tar xzf "/repo/$1.tar.gz" -C /tmp
-              "/tmp/$1/native_run" /repo/data/hits_subset_500k.parquet "SELECT COUNT(*) FROM hits"
+              "/tmp/$1/wcol" /repo/data/hits_subset_500k.parquet "SELECT COUNT(*) FROM hits"
             ' _ "$NAME" | grep 500000
           done
       - name: ClickBench's answers on the 500k sample
@@ -93,7 +93,7 @@ jobs:
       - name: Native host tests
         if: runner.os == 'macOS'
         working-directory: rust
-        run: cargo test --locked -p wcol --features native --lib --bin native_run
+        run: cargo test --locked -p wcol --lib --bin wcol
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ env.NAME }}

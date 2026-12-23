@@ -3,7 +3,7 @@ name: ClickBench entry
 # A dry run of WCOL's ClickBench entry (clickbench/wcol), as ClickBench runs an entry on its own
 # machine: in a checkout of ClickBench, ./benchmark.sh with its shared driver (lib/), which
 # downloads hits.parquet and times every query three times, a new process a try. It runs
-# native_run built from this commit, or, given a release, the binary that ./install downloads. DuckDB (Parquet, single) and ClickHouse (Parquet, single) run the same way, from
+# wcol built from this commit, or, given a release, the binary that ./install downloads. DuckDB (Parquet, single) and ClickHouse (Parquet, single) run the same way, from
 # ClickBench's own scripts, for the scores; then every WCOL answer is checked against DuckDB's.
 # A runner has 4 vCPUs and 16 GB; ClickBench's c6a.4xlarge has 16 and 32 GiB.
 on:
@@ -12,7 +12,7 @@ on:
       - clickbench/**
       - scripts/clickbench-entry/**
       - scripts/clickbench-oracle.ts
-      - rust/wcol/src/bin/native_run.rs
+      - rust/wcol/src/bin/wcol.rs
       - .github/workflows/clickbench-entry.yml
   workflow_dispatch:
     inputs:
@@ -68,8 +68,8 @@ jobs:
       - name: Build this commit
         if: ${{ !inputs.release }}
         run: |
-          (cd rust && cargo build --release --locked -p wcol --features native --bin native_run)
-          cp rust/target/release/native_run "$CB/wcol/" # ./install keeps it
+          (cd rust && cargo build --release --locked -p wcol --bin wcol)
+          cp rust/target/release/wcol "$CB/wcol/native_run" # its name in the pinned release; ./install keeps it
       - name: WCOL
         run: scripts/clickbench-entry/run.sh "$CB" wcol "$MACHINE"
       # The entry downloaded hits.parquet; the others' downloads find it whole and skip it.

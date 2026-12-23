@@ -105,7 +105,7 @@ Refused:
 
 ### Aggregates, `ORDER BY` and `LIMIT`
 
-- Runs: any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `COUNT(DISTINCT x)` and, of numbers, `APPROX_COUNT_DISTINCT`; `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions; `HAVING`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`. NULLs sort last, with `DESC` too. Rows that `ORDER BY` leaves tied come in any order.
+- Runs: any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `COUNT(DISTINCT x)` (in the browser, of one column a query) and, of numbers, `APPROX_COUNT_DISTINCT`; `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions; `HAVING`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`. NULLs sort last, with `DESC` too. Rows that `ORDER BY` leaves tied come in any order.
 - Refused: every other aggregate, such as `MEDIAN`, `STDDEV`, `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`; `SUM(DISTINCT x)`, `AVG(DISTINCT x)` and `COUNT(DISTINCT (a, b))`; `FILTER (WHERE …)`, for which write `SUM(CASE WHEN … THEN 1 ELSE 0 END)`; `GROUP BY ALL`, `ROLLUP`, `CUBE`, `GROUPING SETS` and `DISTINCT ON`; `HAVING` without `GROUP BY`; `NULLS FIRST`, `NULLS LAST` and `ORDER BY ALL`; a position after a `*`.
 
 `WHERE` reads the table's columns, not the aliases of `SELECT`. Where an alias and a column share a name, `ORDER BY` of the name alone and `HAVING` outside an aggregate read the alias, unless the query groups by that column. Everything else reads the column.
@@ -206,7 +206,7 @@ Writes Parquet files, and then commits them by publishing `<prefix>_manifest.jso
 
 Trains k-means over numeric columns. Each scan loads its partition once and keeps it resident. The coordinator then runs the rounds, and commits each one so that a retry resumes from the last committed round. The model is written to `_models/{name}/model.json`. Options are `num_clusters` (32), `max_iterations` (100), `seed` (42) and `tolerance` (1e-4). `WCOL_RESIDENT_MEMORY_BYTES` on the node Worker caps a partition's feature storage (40 MiB by default).
 
-k-means is the optional Cargo feature `kmeans`. The Workers' Wasm turns it on (`scripts/build-split-wasm.mjs`), so hosted and browser jobs train models. Native builds (`native_bench`, the `wcol` CLI, the container reducer) leave it off: there, `CREATE MODEL` fails planning as `refused`, saying WCOL was built without the `kmeans` feature. Build the `wcol` crate with `--features kmeans` to plan models natively.
+k-means is the optional Cargo feature `kmeans`. The Workers' Wasm turns it on (`scripts/build-split-wasm.mjs`), so hosted jobs train models. The browser refuses `CREATE MODEL`: nothing there keeps the training rows between rounds. Native builds (`native_bench`, the `wcol` CLI, the container reducer) leave it off: there, `CREATE MODEL` fails planning as `refused`, saying WCOL was built without the `kmeans` feature. Build the `wcol` crate with `--features kmeans` to plan models natively.
 
 ## Attempts and output keys
 

@@ -6,10 +6,10 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { latestRun } from "./bench.ts";
+import { benchmarks } from "./benchmarks.ts";
 import { home } from "./home.ts";
-import { benchmarks, docs, howItWorks, page, playground } from "./pages.ts";
-import { readGrid, scaling } from "./scaling.ts";
+import { docs, howItWorks, page, playground } from "./pages.ts";
+import { latestRun, readGrid } from "./results.ts";
 
 const SITE = import.meta.dirname;
 const ROOT = path.dirname(SITE);
@@ -18,8 +18,11 @@ const APP = path.join(ROOT, "dist/browser");
 const SAMPLE = "data/hits_subset_500k.parquet";
 /** The path the site is served under: `/` at wcol.dev, `/<repository>/` on a fork without a domain. */
 const BASE = process.argv.find((arg) => arg.startsWith("--base="))?.slice("--base=".length) ?? "/";
-/** Pages this site replaced, whose addresses were public. */
-const MOVED = ["01-sql-to-graph", "02-exchanges", "03-parquet", "04-streaming", "05-one-graph-two-hosts", "v2-data-flow"];
+/** Files whose addresses were public, and the pages that took their place. */
+const MOVED = [
+  ...["01-sql-to-graph", "02-exchanges", "03-parquet", "04-streaming", "05-one-graph-two-hosts", "v2-data-flow"].map((name) => [`${name}.html`, "/how-it-works/"] as const),
+  ["scaling/index.html", "/benchmarks/#one-machine"],
+] as const;
 
 function write(file: string, html: string): void {
   const to = path.join(DIST, file);
@@ -34,20 +37,31 @@ fs.rmSync(DIST, { recursive: true, force: true });
 const run = latestRun(path.join(ROOT, "docs/results"));
 const grid = readGrid(path.join(ROOT, "docs/results/scaling-grid.csv"));
 write("index.html", page("/", "WCOL: SQL for Parquet files", home(run, grid)));
-write("how-it-works/index.html", page("/how-it-works/", "How it works", howItWorks()));
-write("benchmarks/index.html", page("/benchmarks/", "Benchmarks", benchmarks(run)));
-write("scaling/index.html", page("/scaling/", "Scaling", scaling(grid)));
+write("how-it-works/index.html", page("/how-it-works/", "How it works", howItWorks(fs.readFileSync(path.join(SITE, "query.svg"), "utf8"))));
+write("benchmarks/index.html", page("/benchmarks/", "Benchmarks", benchmarks(run, grid)));
 write("docs/index.html", page("/docs/", "Docs", docs()));
 
 fs.cpSync(APP, path.join(DIST, "playground"), { recursive: true });
 write("playground/index.html", playground(fs.readFileSync(path.join(APP, "index.html"), "utf8")));
 fs.cpSync(path.join(ROOT, SAMPLE), path.join(DIST, "playground", SAMPLE));
 
-for (const file of ["site.css", "nav.css", "scaling.css", "copy.js", "query.svg"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
-for (const name of MOVED) {
+for (const file of ["site.css", "nav.css", "benchmarks.css", "theme.js", "copy.js", "contents.js"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
+for (const [file, to] of MOVED) {
   write(
-    `${name}.html`,
-    `<!DOCTYPE html>\n<meta charset="utf-8">\n<title>Moved</title>\n<meta http-equiv="refresh" content="0; url=how-it-works/">\n<a href="/how-it-works/">This page has moved.</a>\n`,
+    file,
+    `<!DOCTYPE html>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>Moved</title>
+<noscript><meta http-equiv="refresh" content="0; url=${BASE}${to.slice(1)}"></noscript>
+<a href="${to}">This page has moved.</a>
+<script>
+// A link to a section of the old page goes to that section.
+const link = document.querySelector("a");
+link.hash = location.hash || link.hash;
+location.replace(link.href);
+</script>
+`,
   );
 }
 console.log(`wrote ${DIST}, with CI run ${run.x86.run} at ${run.x86.commit}`);

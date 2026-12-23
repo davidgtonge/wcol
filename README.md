@@ -58,12 +58,22 @@ Gzip and ZSTD Parquet decoders are optional.
 
 ## Getting started
 
-Run a query against the included sample with the Rust toolchain pinned in
+Install the `wcol` command from source with Rust and a C compiler:
+
+```bash
+cargo install --git https://github.com/davidgtonge/wcol --locked wcol
+wcol file.parquet 'SELECT COUNT(*) FROM t' --table t
+```
+
+`cargo install` does not read this repository's build settings. On an x86-64 CPU with AVX2, set
+`RUSTFLAGS='-C target-cpu=x86-64-v3'` for the instructions the released binaries use.
+
+From a clone, run a query against the included sample with the Rust toolchain pinned in
 [`rust-toolchain.toml`](rust/rust-toolchain.toml).
 
 ```bash
 cd rust
-cargo run --release -p wcol --features native --bin native_run -- \
+cargo run --release -p wcol -- \
   ../data/hits_subset_500k.parquet \
   'SELECT RegionID, COUNT(DISTINCT UserID) AS users FROM hits GROUP BY RegionID ORDER BY users DESC LIMIT 10' \
   --memory 1073741824 --threads 4

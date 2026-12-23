@@ -18,6 +18,15 @@ pub enum Bounds {
 /// Bounds of columns, by field id.
 pub type Ranges = Vec<(i32, Bounds)>;
 
+/// What `ranges` take.
+pub(crate) fn range_bytes(ranges: &Ranges) -> u64 {
+    let texts = ranges.iter().map(|(_, bounds)| match bounds {
+        Bounds::Int(..) => 0,
+        Bounds::Text(least, greatest) => least.capacity() + greatest.capacity(),
+    });
+    (ranges.capacity() * size_of::<(i32, Bounds)>() + texts.sum::<usize>()) as u64
+}
+
 /// A partition spec: how a table's files were partitioned when they were written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Spec {

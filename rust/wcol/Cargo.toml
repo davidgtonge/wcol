@@ -133,6 +133,11 @@ name = "limit_ties"
 path = "tests/runtime/limit_ties.rs"
 
 [[test]]
+name = "iceberg"
+path = "tests/runtime/iceberg.rs"
+required-features = ["native"]
+
+[[test]]
 name = "csv"
 path = "tests/runtime/csv.rs"
 required-features = ["native"]

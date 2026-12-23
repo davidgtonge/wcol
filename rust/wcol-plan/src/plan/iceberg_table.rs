@@ -7,7 +7,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_iceberg::{
-    manifests, vector_rows, Bounds, Column, Deletes, Error, Ranges, Table, TableFiles,
+    manifests, vector_rows, Bounds, Column, Deletes, Error, Ranges, Room, Table, TableFiles,
 };
 use wcol_parquet::footer_plan::Plan;
 use wcol_predicate::Predicate;
@@ -23,9 +23,9 @@ use crate::plan::sql_parser::{
 };
 use crate::plan::TableFile;
 
-/// The deleted rows a table may have: the coordinator holds them all, and plans each scan with
-/// those of the row groups it reads.
-const MAX_DELETED_ROWS: u64 = 4 << 20;
+/// What a deleted row takes until the host has them all: its number, in a list that grows by
+/// doubling, then its text, which is copied into the table's and the host's.
+const DELETED_ROW_BYTES: u64 = 32;
 
 /// What a table's metadata, as far as it was read, says to do.
 #[derive(Debug, PartialEq)]
@@ -65,7 +65,8 @@ pub fn read_table(name: &str, sql: Option<&str>, read: &[&[u8]]) -> WcolResult<T
     let Some((metadata, read)) = read.split_first() else {
         return Err("no table metadata".into());
     };
-    let table = Table::parse(metadata).map_err(classed)?;
+    let mut room = Room::WHOLE;
+    let table = Table::parse(metadata, &mut room).map_err(classed)?;
     let Some(list) = &table.manifest_list else {
         return Ok(whole(&table.schema, TableFiles::default(), &[]));
     };
@@ -89,7 +90,7 @@ pub fn read_table(name: &str, sql: Option<&str>, read: &[&[u8]]) -> WcolResult<T
                 .iter()
                 .all(|filter| no_row_can_pass(filter, &ruled_out))
     };
-    let mut named = manifests(&table, named, &tested).map_err(classed)?;
+    let mut named = manifests(&table, named, &tested, &mut room).map_err(classed)?;
     named.retain(|manifest| manifest.deletes || may_hold_rows(&manifest.ranges));
     if read.is_empty() && !named.is_empty() {
         let manifests = named.into_iter().map(|manifest| all_of(manifest.path));
@@ -100,22 +101,15 @@ pub fn read_table(name: &str, sql: Option<&str>, read: &[&[u8]]) -> WcolResult<T
     };
     let mut files = TableFiles::default();
     for (manifest, bytes) in named.iter().zip(manifests) {
-        (files.read(&table, manifest, bytes, &tested)).map_err(classed)?;
+        (files.read(&table, manifest, bytes, &tested, &mut room)).map_err(classed)?;
         files.data.retain(|file| may_hold_rows(&file.ranges));
     }
     // Of files skipped, and of files gone: writers leave their deletes behind.
     let data = &files.data;
     (files.deletes).retain(|deletes| data.iter().any(|file| deletes.applies(file)));
     let records = files.deletes.iter().map(|deletes| deletes.records);
-    if records.fold(0, u64::saturating_add) > MAX_DELETED_ROWS {
-        return Err(WcolError::new(
-            ErrorClass::Refused,
-            format!(
-                "WCOL cannot read this Iceberg table: it has more than {MAX_DELETED_ROWS} deleted \
-                 rows, which compacting it removes"
-            ),
-        ));
-    }
+    let rows = records.fold(0, u64::saturating_add);
+    let room = (room.less(rows.saturating_mul(DELETED_ROW_BYTES))).map_err(classed)?;
     if read.is_empty() && !files.deletes.is_empty() {
         let deletes = files.deletes.into_iter().map(|file| MetadataFile {
             path: file.path,
@@ -129,7 +123,7 @@ pub fn read_table(name: &str, sql: Option<&str>, read: &[&[u8]]) -> WcolResult<T
     if read.len() != files.deletes.len() {
         return Err("a table's deleted rows were not all read".into());
     }
-    let deleted = deleted_rows(&files, read)?;
+    let deleted = deleted_rows(&files, read, room)?;
     Ok(whole(&table.schema, files, &deleted))
 }
 
@@ -202,8 +196,8 @@ fn all_of(path: String) -> MetadataFile {
 }
 
 /// The rows of each of `files`' data files that its delete files, whose bytes are `read`,
-/// delete: ascending, each once.
-fn deleted_rows(files: &TableFiles, read: &[&[u8]]) -> WcolResult<Vec<Vec<u64>>> {
+/// delete: ascending, each once. Reading a file takes from `room`.
+fn deleted_rows(files: &TableFiles, read: &[&[u8]], room: Room) -> WcolResult<Vec<Vec<u64>>> {
     let mut deleted = vec![Vec::new(); files.data.len()];
     for (deletes, bytes) in files.deletes.iter().zip(read) {
         let applied: Vec<bool> = (files.data.iter())
@@ -222,7 +216,7 @@ fn deleted_rows(files: &TableFiles, read: &[&[u8]]) -> WcolResult<Vec<Vec<u64>>>
                     .filter(|(_, (_, applied))| **applied)
                     .map(|(at, (file, _))| (file.path.as_bytes(), at))
                     .collect();
-                position_rows(bytes, deletes.records, &paths, &mut deleted)
+                position_rows(bytes, deletes.records, &paths, room, &mut deleted)
                     .map_err(|err| err.context(format!("deleted rows of {}", deletes.path)))?;
             }
         }
@@ -349,7 +343,7 @@ fn table_read_json(read: &TableRead) -> String {
     .to_string()
 }
 
-fn classed(error: Error) -> WcolError {
+pub(crate) fn classed(error: Error) -> WcolError {
     let class = match error {
         Error::Malformed(_) => ErrorClass::BadInput,
         Error::Unsupported(_) => ErrorClass::Refused,

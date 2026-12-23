@@ -1,7 +1,8 @@
 //! A snapshot's manifest list, and the files its manifests name.
 
 use crate::avro::{for_each_record, Record, Value};
-use crate::partition::{spec, Bounds, Ranges, LOWER, UPPER};
+use crate::partition::{range_bytes, spec, Bounds, Ranges, LOWER, UPPER};
+use crate::room::Room;
 use crate::table::{Column, ColumnType, Table};
 use crate::Error::{self, Malformed, Unsupported};
 
@@ -116,19 +117,32 @@ pub enum Deletes {
     },
 }
 
+/// What an item of a list takes that names the file `path`: the list grows by doubling, and the
+/// path is copied into what the host is told, a text that does.
+fn listed_bytes<T>(path: &str) -> u64 {
+    (2 * size_of::<T>() + 4 * path.len()) as u64
+}
+
 /// The manifests that `list`, the manifest list of `table`'s snapshot, names, with the ranges of
-/// `ranged`'s columns.
-pub fn manifests(table: &Table, list: &[u8], ranged: &[&Column]) -> Result<Vec<Manifest>, Error> {
+/// `ranged`'s columns, kept in `room`.
+pub fn manifests(
+    table: &Table,
+    list: &[u8],
+    ranged: &[&Column],
+    room: &mut Room,
+) -> Result<Vec<Manifest>, Error> {
     let mut manifests = Vec::new();
     let wanted = [&listed::ALL[..], &[LOWER, UPPER]].concat();
-    for_each_record(list, &wanted, |record| {
+    for_each_record(list, &wanted, room, |record| {
         let of_spec = record.long(listed::SPEC)?.unwrap_or(0);
         let ranges = match (spec(&table.specs, of_spec), record.get(listed::PARTITIONS)) {
             (Some(spec), Some(Value::Array(summaries))) => spec.summarised(summaries, ranged),
             _ => Vec::new(),
         };
+        let path = required_string(record, listed::PATH)?;
+        let bytes = listed_bytes::<Manifest>(&path) + range_bytes(&ranges);
         manifests.push(Manifest {
-            path: required_string(record, listed::PATH)?,
+            path,
             length: count(record, listed::LENGTH)?,
             // Version 1 has neither: its files are all data, from before any delete.
             sequence_number: record.long(listed::SEQUENCE_NUMBER)?.unwrap_or(0),
@@ -140,7 +154,7 @@ pub fn manifests(table: &Table, list: &[u8], ranged: &[&Column]) -> Result<Vec<M
             spec: of_spec,
             ranges,
         });
-        Ok(())
+        Ok(bytes)
     })?;
     Ok(manifests)
 }
@@ -158,13 +172,14 @@ impl DeleteFile {
 
 impl TableFiles {
     /// Add the live files that `manifest` of `table`, whose bytes are `bytes`, names, with the
-    /// ranges of `ranged`'s columns.
+    /// ranges of `ranged`'s columns, in `room`.
     pub fn read(
         &mut self,
         table: &Table,
         manifest: &Manifest,
         bytes: &[u8],
         ranged: &[&Column],
+        room: &mut Room,
     ) -> Result<(), Error> {
         let mut wanted = entry::ALL.to_vec();
         let spec = spec(&table.specs, manifest.spec).filter(|_| !ranged.is_empty());
@@ -175,12 +190,12 @@ impl TableFiles {
             wanted.push(entry::PARTITION);
             wanted.extend(spec.fields.iter().map(|field| field.id));
         }
-        for_each_record(bytes, &wanted, |record| {
+        for_each_record(bytes, &wanted, room, |record| {
             let inherits = match record.long(entry::STATUS)? {
                 Some(0) => false,
                 Some(1) => true,
                 // Deleted by the commit that wrote the manifest.
-                Some(2) => return Ok(()),
+                Some(2) => return Ok(0),
                 _ => return Err(Malformed("a manifest entry without a status")),
             };
             let sequence_number = match record.long(entry::SEQUENCE_NUMBER)? {
@@ -205,17 +220,20 @@ impl TableFiles {
         })
     }
 
+    /// Add `file`, and return the bytes it takes here.
     fn add(
         &mut self,
         file: &Record<'_>,
         sequence_number: i64,
         deletes: bool,
         ranges: impl FnOnce() -> Ranges,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         if file.get(entry::KEY_METADATA).is_some() {
             return Err(Unsupported("encrypted files".into()));
         }
         let path = required_string(file, entry::PATH)?;
+        let referenced = file.string(entry::REFERENCED_FILE)?.map_or(0, str::len);
+        let mut bytes = listed_bytes::<DeleteFile>(&path) + referenced as u64;
         let length = count(file, entry::LENGTH)?;
         let records = count(file, entry::RECORDS)?;
         let content = file.long(entry::CONTENT)?.unwrap_or(0);
@@ -224,13 +242,17 @@ impl TableFiles {
         }
         let format = required_string(file, entry::FORMAT)?.to_ascii_lowercase();
         match (content, format.as_str()) {
-            (0, "parquet") => self.data.push(DataFile {
-                path,
-                length,
-                records,
-                sequence_number,
-                ranges: ranges(),
-            }),
+            (0, "parquet") => {
+                let ranges = ranges();
+                bytes += range_bytes(&ranges);
+                self.data.push(DataFile {
+                    path,
+                    length,
+                    records,
+                    sequence_number,
+                    ranges,
+                });
+            }
             (1, "parquet" | "puffin") => self.deletes.push(DeleteFile {
                 path,
                 length,
@@ -241,7 +263,7 @@ impl TableFiles {
             (2, _) => return Err(Unsupported("equality deletes".into())),
             _ => return Err(Unsupported(format!("{format} files"))),
         }
-        Ok(())
+        Ok(bytes)
     }
 }
 

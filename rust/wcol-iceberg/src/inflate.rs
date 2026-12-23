@@ -3,28 +3,32 @@
 use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
 use miniz_oxide::inflate::TINFLStatus;
 
-use crate::Error::{self, Malformed, Unsupported};
+use crate::room::Room;
+use crate::Error::{self, Malformed};
 
-/// The most one block or file may hold inflated. Writers cut Avro blocks at tens of kilobytes,
-/// and a table's metadata is JSON of its schemas and snapshots.
-const MAX_BYTES: usize = 64 << 20;
-
-/// `deflated` inflated into `out`, whose room later calls use again.
-pub(crate) fn inflate<'a>(deflated: &[u8], out: &'a mut Vec<u8>) -> Result<&'a [u8], Error> {
+/// `deflated` inflated into `out`, whose bytes later calls use again, and what `out` leaves of
+/// `room`.
+pub(crate) fn inflate<'a>(
+    deflated: &[u8],
+    out: &'a mut Vec<u8>,
+    room: Room,
+) -> Result<(&'a [u8], Room), Error> {
     let flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
     let mut state = Box::<DecompressorOxide>::default();
     let (mut read, mut written) = (0, 0);
     loop {
         if out.len() == written {
-            if written >= MAX_BYTES {
-                return Err(Unsupported("metadata over 64 MiB inflated".into()));
-            }
-            out.resize((written * 2).clamp(64 << 10, MAX_BYTES), 0);
+            let grown = (written * 2).max(64 << 10);
+            room.less(grown as u64)?;
+            out.resize(grown, 0);
         }
         let (status, took, gave) = decompress(&mut state, &deflated[read..], out, written, flags);
         (read, written) = (read + took, written + gave);
         match status {
-            TINFLStatus::Done => return Ok(&out[..written]),
+            TINFLStatus::Done => {
+                let left = room.less(out.len() as u64)?;
+                return Ok((&out[..written], left));
+            }
             TINFLStatus::HasMoreOutput => {}
             _ => return Err(Malformed("deflated bytes that do not inflate")),
         }
@@ -64,6 +68,7 @@ pub(crate) fn gzipped(file: &[u8]) -> Result<Option<&[u8]>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error::Unsupported;
 
     const EVERY_FIELD: u8 = 2 | 4 | 8 | 16;
 
@@ -82,20 +87,20 @@ mod tests {
     }
 
     #[test]
-    fn what_inflates_past_the_limit_is_refused() {
-        // A stored block holds its own bytes: as many as the limit fill it, and one more is over.
+    fn what_inflates_past_the_room_is_refused() {
+        // A stored block holds its own bytes.
         let stored = |blocks: usize| {
             let block = [&[0, 0xff, 0xff, 0, 0][..], &[b' '; 0xffff]].concat();
             [block.repeat(blocks), vec![1, 0, 0, 0xff, 0xff]].concat()
         };
-        let within = MAX_BYTES / 0xffff;
+        let room = Room::WHOLE.less(Room::MAX_BYTES - (1 << 20)).unwrap();
         let mut out = Vec::new();
         assert_eq!(
-            inflate(&stored(within), &mut out).unwrap().len(),
-            within * 0xffff
+            inflate(&stored(15), &mut out, room).unwrap().0.len(),
+            15 * 0xffff
         );
         assert!(matches!(
-            inflate(&stored(within + 1), &mut out),
+            inflate(&stored(17), &mut out, room),
             Err(Unsupported(_))
         ));
     }

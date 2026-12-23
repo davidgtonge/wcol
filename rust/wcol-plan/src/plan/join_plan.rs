@@ -46,22 +46,19 @@ pub(crate) fn plan_join(
         return Err("a join's plan of a query of one table".into());
     };
     let (kind, sides) = (join.kind, join.sides);
-    let places = [sources.read(sides[0].0 .0)?, sources.read(sides[1].0 .0)?];
-    let [left, right] = places.clone().map(|places| sources.files(places));
+    let read = [sources.table(sides[0].0 .0)?, sources.table(sides[1].0 .0)?];
     let tables = [
-        Table::new(sides[0].0 .0, left)?,
-        Table::new(sides[1].0 .0, right)?,
+        Table::new(sides[0].0 .0, read[0].files())?,
+        Table::new(sides[1].0 .0, read[1].files())?,
     ];
     let leaves = [tables[0].files.leaves()?, tables[1].files.leaves()?];
-    let columns: Vec<Column<'_>> = (sides.iter().zip(leaves))
-        .flat_map(|((table, name), leaves)| {
+    let columns: Vec<Column<'_>> = (sides.iter().zip(read).zip(leaves))
+        .flat_map(|(((_, name), table), leaves)| {
             let named = |column| Column {
                 side: Some(name.0),
                 ..column
             };
-            leaf_columns(leaves, sources.numbers(table.0))
-                .into_iter()
-                .map(named)
+            leaf_columns(leaves, table.numbers()).into_iter().map(named)
         })
         .collect();
     let (logical, output, on) = plan_lowered_join(query, written, &columns).map_err(sql_error)?;
@@ -143,7 +140,8 @@ pub(crate) fn plan_join(
                 .plan
                 .project()
                 .ok_or("a join side's scan sends its columns")?;
-            sent_by_key(program, sent, &side.hashed, tasks, places[at].start, at)?;
+            let start = read[at].places().start;
+            sent_by_key(program, sent, &side.hashed, tasks, start, at)?;
         }
         side_scans[usize::from(at == probe)] = programs;
     }

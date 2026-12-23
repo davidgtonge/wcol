@@ -30,8 +30,8 @@ ClickBench has a language model write new queries over its data, so that no engi
 
 ## 5. Read Iceberg tables directly
 
-- **Today:** on Cloudflare, a job can name a table in a REST catalog whose files are in R2. It reads the current snapshot, with renamed and added columns and without deleted rows, and skips files by column statistics.
-- **Next:** the same on your machine and from S3, a chosen snapshot, skipping by partition, equality deletes and widened columns. Reading comes first, writing later.
+- **Today:** on Cloudflare, with a build option, a job can name a table in a REST catalog whose files are in R2. It reads the current snapshot, with renamed and added columns and without deleted rows, and skips files by their partitions and column statistics.
+- **Next:** the same on your machine and from S3, a chosen snapshot, equality deletes and widened columns. Reading comes first, writing later.
 - **Done when:** a query can name an Iceberg table in object storage or a REST catalog, and gives the same answer as another engine, deleted rows included.
 
 ## 6. Run dbt models

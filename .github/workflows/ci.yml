@@ -82,8 +82,7 @@ jobs:
       # sample, with DuckDB as the oracle.
       - name: ClickBench on Miniflare
         run: npm run clickbench:local
-      # Last, as it puts another coordinator in the default one's place. No ZSTD, whose C needs a
-      # compiler for Wasm: the fixtures are Snappy or uncompressed.
+      # Last, as it puts another coordinator in the default one's place.
       - name: Iceberg jobs
         run: |
           node scripts/build-split-wasm.mjs coordinator iceberg

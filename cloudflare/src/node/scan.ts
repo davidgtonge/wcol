@@ -186,7 +186,6 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
     waitUntil,
     { env, wasm: options.wasm, jobId: params.jobId, attempt: params.executionAttempt, taskId: params.taskId, slot: params.slot },
     runScan,
-    undefined,
     owns,
     true,
   );

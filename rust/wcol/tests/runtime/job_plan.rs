@@ -2875,35 +2875,50 @@ fn a_panic_as_a_task_ends_fails_the_run_with_its_message() {
 }
 
 /// A thread the OS refuses fails the run, rather than leaving those already started waiting for
-/// ever. The run is in a child process whose address space has room for some of its threads'
-/// stacks, never all: Linux holds a process to that limit, macOS does not.
+/// ever: a worker as the run starts, or an I/O thread a worker needs later. Each run is in a
+/// child process whose address space has room for some of its threads' stacks, never all: Linux
+/// holds a process to that limit, macOS does not.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_thread_the_os_refuses_fails_the_run() {
-    const CHILD: &str = "WCOL_TEST_FEW_THREADS";
-    if std::env::var_os(CHILD).is_none() {
-        // 4 GiB, in KiB, of stacks of 256 MiB. A run that hangs is stopped.
+    const WORKERS: &str = "WCOL_TEST_WORKERS";
+    const SCANS: usize = 4;
+    if let Ok(workers) = std::env::var(WORKERS) {
+        let file = hits_subset();
+        let sql = "SELECT COUNT(*) AS c FROM t WHERE AdvEngineID <> 0";
+        let JobPlan::Json { exec, .. } = json_job(&file, sql, SCANS as u32, "") else {
+            panic!("expected json");
+        };
+        assert_eq!(scan_programs_in(&exec), SCANS);
+        // Each scan's first read is still out when the next scan's needs a thread.
+        let threads = Threads {
+            io_jitter: Some((7, std::time::Duration::from_millis(200))),
+            ..Threads::new(workers.parse().unwrap())
+        };
+        let sources = [Source::Memory(&file)];
+        match run_native(&exec, &sources, threads, u64::MAX, |_| Vec::new()) {
+            Err(NativeError::Host(why)) => assert!(why.starts_with("start a thread: "), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        return;
+    }
+    // The test's own thread takes a stack, so of 4 GiB: at 2.5 GiB a stack the run's first thread
+    // is refused, at 1 GiB a later one, once others wait. A run's first worker is the calling
+    // thread, so with one worker only an I/O thread can be refused; with one a task, a worker is.
+    for (stack, workers) in [(5 << 29, 1), (5 << 29, 8), (1 << 30, 1), (1 << 30, 8)] {
+        // 4 GiB in KiB. A run that hangs is stopped.
         let limited = "ulimit -v 4194304 && exec timeout 60 \"$0\" --exact \"$1\"";
         let child = std::process::Command::new("sh")
             .args(["-c", limited])
             .arg(std::env::current_exe().unwrap())
             .arg("a_thread_the_os_refuses_fails_the_run")
-            .env(CHILD, "1")
-            .env("RUST_MIN_STACK", (256 << 20).to_string())
+            .env(WORKERS, workers.to_string())
+            .env("RUST_MIN_STACK", (stack as u64).to_string())
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&child.stdout);
-        assert!(child.status.success(), "{}: {said}", child.status);
-        return;
-    }
-    let file = fixture();
-    let JobPlan::Json { exec, .. } = json_job(&file, "SELECT COUNT(d) AS c FROM t", 1, "") else {
-        panic!("expected json");
-    };
-    let sources = [Source::Memory(&file)];
-    match run_native(&exec, &sources, Threads::new(4), u64::MAX, |_| Vec::new()) {
-        Err(NativeError::Host(why)) => assert!(why.starts_with("start a thread: "), "{why}"),
-        other => panic!("{other:?}"),
+        let case = format!("stacks of {stack}, {workers} workers");
+        assert!(child.status.success(), "{case}: {}: {said}", child.status);
     }
 }
 

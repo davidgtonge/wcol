@@ -29,7 +29,7 @@ use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{NodeId, SortTarget, Window};
 use wcol_exec::tasks::join::{JoinKind, JoinProgram, KeyPair, Renamed};
 use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
-use wcol_exec::tasks::scan::program::{RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
+use wcol_exec::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput, ScanProgram, ScanSource};
 use wcol_parquet::Plan;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -631,7 +631,7 @@ fn sent_by_key(
     };
     *rows = Rows {
         columns: sent.to_vec(),
-        top_k: None,
+        keep: Keep::All,
         send: RowSend::Hash {
             keys: keys.to_vec(),
             partitions: tasks,

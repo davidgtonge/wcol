@@ -268,7 +268,7 @@ fail first at an end gone (`Slot::take_task`,
 
 A panic in a task, as it opens, steps or ends (its sink's flush included), is that task's error
 (`threads.rs`, `caught`), and a thread the OS refuses, as a container's process limit does, is
-`NativeError::Host` (`start_threads`). Either way the run fails and its other threads leave.
+`NativeError::Host` (`start_threads`, `start_io`). Either way the run fails and its other threads leave.
 
 - **`wake` and `park` are pure,** and stay so whatever synchronises them.
 - **One mutex guards all scheduling state together,** with a `Condvar` for idle workers:
@@ -430,8 +430,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   (`Host::reserve`, then the read or spill op taken, then `Host::submit`). Spill puts and reads
   moved to the I/O threads on 2026-12-12 (workstream E, part one).
 - **Workers never block on reads or spill.** Reads and spill puts and reads go to one small
-  pool of I/O threads (`Threads::io`, sixteen by default since 2026-12-14, four before,
+  pool of I/O threads (`Threads::io`, at most sixteen by default since 2026-12-14, four before,
   `IO_THREADS`, which records the measurements; `native_bench --io`)
+  each started when an op finds none idle (`IoThreads::grows`),
   through one bounded submission queue (`IO_PLACES`, 64). The task that offered the op waits
   on it, and the worker runs another ready task; the completion queues the task again.
 - **A place in the queue is reserved before the request is taken.** Under the scheduler's

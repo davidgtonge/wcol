@@ -36,7 +36,7 @@ use wcol_exec::tasks::scan::program::scanner::{
     SCAN_BYTES_LIMIT,
 };
 use wcol_exec::tasks::scan::program::{
-    lent_columns, row_id_of, RowSend, ScanOutput, ScanProgram, ScanSource,
+    lent_columns, row_id_of, Keep, RowSend, ScanOutput, ScanProgram, ScanSource,
 };
 use wcol_exec::tasks::scan::task::task_bytes;
 use wcol_exec::transport::port_budget::Slots;
@@ -411,6 +411,16 @@ pub(crate) fn scans_whole(
 /// beside their pipes.
 pub(crate) const COMBINER_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Rows in the batches of an unfiltered scan that keeps `keep` of them, at most `most`: few where
+/// the scan ends after a few rows, as it holds a batch of every column it reads.
+fn batch_kept(keep: &Keep, most: u32) -> u32 {
+    const FEWEST: u64 = 1024;
+    match keep {
+        Keep::Any(n) => u32::try_from((*n).max(FEWEST)).map_or(most, |rows| rows.min(most)),
+        Keep::All | Keep::Top(_) => most,
+    }
+}
+
 /// The scan task program for `source`, `node`'s scan of `plan`, or why the task cannot run it.
 /// A job it cannot run fails here, before its graph is built. The source is sized here: its
 /// output says how it holds its dictionaries, and the output reads the source's columns. Its
@@ -429,6 +439,10 @@ fn scan_program(
 ) -> WcolResult<ScanProgram> {
     let lent = lent_columns(&source.groups, computed);
     let output = scan_output(&plan.shape, &lent, computed, catalog, COMBINER_BYTES)?;
+    let batch_rows = match &output {
+        ScanOutput::Rows(rows) if plan.filter.is_empty() => batch_kept(&rows.keep, batch_rows),
+        ScanOutput::Rows(_) | ScanOutput::Combine(_) => batch_rows,
+    };
     let size = |limit: usize| {
         // At most the window given, so it fits in a u32.
         let window = (reads.window as usize * limit / SCAN_BYTES_LIMIT).max(1) as u32;

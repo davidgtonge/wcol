@@ -35,6 +35,23 @@ pub fn is_zero(mask: &[u32]) -> bool {
     mask.iter().all(|w| *w == 0)
 }
 
+/// The first `n` of the rows `mask` selects of `rows` (all without a mask); `None` where it
+/// selects no more than those.
+pub fn first(mask: Option<&[u32]>, rows: usize, n: u64) -> Option<Vec<u32>> {
+    if mask.map_or(rows as u64, count) <= n {
+        return None;
+    }
+    let mut first = mask.map_or_else(|| full_mask(rows), <[u32]>::to_vec);
+    let mut left = n;
+    for word in &mut first {
+        while u64::from(word.count_ones()) > left {
+            *word &= !(1 << word.ilog2());
+        }
+        left -= u64::from(word.count_ones());
+    }
+    Some(first)
+}
+
 /// Whether `row` is selected.
 #[inline]
 pub fn is_set(mask: &[u32], row: usize) -> bool {
@@ -163,6 +180,17 @@ mod tests {
     fn full_mask_has_no_tail_bits() {
         assert_eq!(full_mask(33), vec![u32::MAX, 1]);
         assert_eq!(count(&full_mask(64)), 64);
+    }
+
+    #[test]
+    fn first_cuts_a_mask_to_its_first_rows() {
+        assert_eq!(first(None, 40, 40), None);
+        assert_eq!(first(None, 40, 33), Some(vec![u32::MAX, 1]));
+        let mask = [0b1011, 0, 1 << 31 | 1];
+        assert_eq!(first(Some(&mask), 96, 5), None);
+        assert_eq!(first(Some(&mask), 96, 4), Some(vec![0b1011, 0, 1]));
+        assert_eq!(first(Some(&mask), 96, 2), Some(vec![0b11, 0, 0]));
+        assert_eq!(first(Some(&mask), 96, 0), Some(vec![0, 0, 0]));
     }
 
     #[test]

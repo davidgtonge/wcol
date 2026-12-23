@@ -3,6 +3,7 @@
 
 use super::*;
 use wcol_exec::program::types::{check_aggregates, check_values};
+use wcol_exec::tasks::scan::program::{Keep, TopK};
 
 /// What runs after a plan's scans, decided once by [`lower_to_physical`]. Each graph is built by
 /// matching on it, so no plan has a shape that no graph runs.
@@ -17,8 +18,8 @@ pub enum Shape {
         partition_columns: Vec<u32>,
     },
     /// The scans send their rows to one root, which computes their `windows`, sorts them,
-    /// limits them, projects them and sends them to `sink`. Under a sorted LIMIT and no window
-    /// each scan sends only its first `skip + fetch` rows, all the root needs of them.
+    /// limits them, projects them and sends them to `sink`. Under a LIMIT and no window each
+    /// scan sends only the rows the root needs of it ([`rows_kept`]).
     Rows {
         windows: Vec<Window>,
         sort: Vec<SortKey>,
@@ -274,6 +275,27 @@ pub(crate) const SMALLEST_GROUPS: u64 = 1024;
 pub(crate) fn smallest_groups(limit: Limit) -> Option<u64> {
     let n = limit.skip.saturating_add(limit.fetch?);
     (n <= SMALLEST_GROUPS).then_some(n)
+}
+
+/// The rows of a scan that the root of a row query needs, to compute `windows`, sort and limit
+/// them: `skip + fetch` of them, the first by `sort` or, with no order, any. A window reads
+/// every row.
+pub(crate) fn rows_kept(windows: &[Window], sort: &[SortKey], limit: Option<Limit>) -> Keep {
+    let Some(Limit {
+        skip,
+        fetch: Some(fetch),
+    }) = limit.filter(|_| windows.is_empty())
+    else {
+        return Keep::All;
+    };
+    let n = skip.saturating_add(fetch);
+    match sort {
+        [] => Keep::Any(n),
+        keys => Keep::Top(TopK {
+            keys: keys.to_vec(),
+            n,
+        }),
+    }
 }
 
 /// The order a grouped LIMIT with no ORDER BY gives its groups. Any groups are a right answer,

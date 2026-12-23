@@ -222,20 +222,24 @@ pub(super) fn lower<'a, From>(
         aliases,
         answers,
     };
+    if query.qualify.is_some() {
+        return Err(PlanError::Unsupported("QUALIFY outside a query job"));
+    }
     let mut select = Vec::with_capacity(query.select.len());
     let mut written = Vec::with_capacity(query.select.len());
     for item in &query.select {
-        if let (Expr::Star, Read::Join { .. }) = (&item.expr, read) {
+        if item.expr.is_star() && matches!(read, Read::Join { .. }) {
             return Err(PlanError::Unsupported("SELECT * of a JOIN"));
         }
-        if let (Expr::Star, Read::Nested { nested, .. }) = (&item.expr, read) {
-            let items = nested.query.select.iter().map(|item| SelectItem {
-                expr: item.expr.clone(),
-                alias: None,
-            });
-            select.extend(items);
-            written.extend(nested.written.iter().cloned());
-            continue;
+        if let Read::Nested { nested, .. } = read {
+            if let Some(items) = item.expr.star_of(&nested.query.select) {
+                select.extend(items.iter().map(|item| SelectItem {
+                    expr: item.expr.clone(),
+                    alias: None,
+                }));
+                written.extend(nested.written.iter().take(items.len()).cloned());
+                continue;
+            }
         }
         select.push(SelectItem {
             expr: lower_expr(&item.expr, names(Aliases::None))?,
@@ -263,6 +267,7 @@ pub(super) fn lower<'a, From>(
         Ok(OrderItem {
             expr: key(&item.expr, aliases)?,
             desc: item.desc,
+            nulls_first: item.nulls_first,
         })
     });
     let order_by = order_by.collect::<Result<_, PlanError>>()?;
@@ -324,6 +329,7 @@ pub(super) fn lower<'a, From>(
         where_,
         group_by,
         having,
+        qualify: None,
         order_by,
         offset: query.offset,
         limit: query.limit,
@@ -360,7 +366,7 @@ fn select_ordinal<'a>(ordinal: i64, select: &[SelectItem<'a>]) -> Result<Expr<'a
             "ordinal out of range of the SELECT list",
         ));
     };
-    if items.iter().any(|item| item.expr == Expr::Star) {
+    if items.iter().any(|item| item.expr.is_star()) {
         return Err(PlanError::Unsupported("an ordinal from a * on"));
     }
     Ok(item.expr.clone())
@@ -381,7 +387,7 @@ fn distinct_keys<'a, From>(
     for item in select {
         match item.expr {
             Expr::Agg { .. } => return refused("SELECT DISTINCT of an aggregate"),
-            Expr::Star => return refused("SELECT DISTINCT *"),
+            Expr::Star | Expr::StarBut(_) => return refused("SELECT DISTINCT *"),
             _ => {}
         }
     }
@@ -452,6 +458,7 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
         Expr::Ident(name) => names.resolve(None, *name)?,
         Expr::Qualified { table, column } => names.resolve(Some(*table), *column)?,
         Expr::Star
+        | Expr::StarBut(_)
         | Expr::Int(_)
         | Expr::Number(_)
         | Expr::Str(_)
@@ -562,11 +569,17 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
                     Ok(OrderItem {
                         expr: lower(&item.expr)?,
                         desc: item.desc,
+                        nulls_first: item.nulls_first,
                     })
                 })
                 .collect::<Result<_, PlanError>>()?,
             frame: window.frame,
             at_most: window.at_most,
+            // What a column of that name is, if what the query reads may have one.
+            alias: match window.alias {
+                Some(Expr::Ident(name)) => names.column(None, name, None).ok(),
+                _ => None,
+            },
         })),
         Expr::Cast { expr, to } => cast(lower(expr)?, *to),
     })

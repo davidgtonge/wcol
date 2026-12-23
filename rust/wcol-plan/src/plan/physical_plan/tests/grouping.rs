@@ -1,4 +1,5 @@
 use super::*;
+use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 
 #[test]
 fn unknown_cardinality_uses_source_rows() {
@@ -140,7 +141,7 @@ fn a_small_dictionary_keeps_the_value_in_the_keys() {
 #[test]
 fn a_distinct_is_written_as_shards_only_of_many_groups() {
     let config = PhysicalPlannerConfig {
-        parquet_row_group_rows: Some(4096),
+        parquet: Some(ExportFormat::plain(4096)),
         ..four_nodes_four_reducers()
     };
     let written = |meta: &ParquetMetadataCatalog| {
@@ -162,7 +163,7 @@ fn a_distinct_is_written_as_shards_only_of_many_groups() {
 fn a_distinct_written_where_memory_holds_one_writer_is_gathered() {
     let gathered = |max_shards: u32| {
         let mut config = PhysicalPlannerConfig {
-            parquet_row_group_rows: Some(4096),
+            parquet: Some(ExportFormat::plain(4096)),
             ..PhysicalPlannerConfig::for_coordinator(4)
         };
         config.hash_aggregate.max_shards = max_shards;

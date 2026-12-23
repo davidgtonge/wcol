@@ -1,0 +1,179 @@
+# SQL in full
+
+What WCOL runs and what it refuses. For a gentler start, read [Queries](queries.md) first.
+
+WCOL runs DuckDB's SQL and gives the answer that DuckDB 2.0.1 gives, but for three [differences](queries.md#differences-from-duckdb). It refuses what it cannot run or cannot prove right, with a message that says why. What no list here names is refused too.
+
+"On your machine only" marks what the [command](command.md) runs, but Cloudflare and the browser refuse.
+
+## `FROM` and joins
+
+A query reads the tables that the [command](command.md#several-files) or the [job](job-api.md#request) names, each of one file or several. In the browser there is one table, of one file. Two tables' names may not differ by case alone, and none may start with `#`.
+
+Runs:
+
+- The table, a `WITH` query, or a query in brackets, `(SELECT …) AS t (a, b)`.
+- `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI JOIN … ON`, several in one query, on your machine only. `ON` needs an equality of the two sides, and may add conditions with `AND`. With `OR`, each branch needs the equality: `(a.k = b.k AND …) OR (a.k = b.k AND …)`.
+- Tables separated by commas, `FROM a, b WHERE a.k = b.k`, on your machine only. A comma is a `CROSS JOIN`, which binds less than a `JOIN`.
+- `INNER` and `LEFT JOIN` everywhere, where both sides group one table by the join's keys, or an inner join's one side selects only the one column it groups by.
+- `CROSS JOIN` with a query of one row, or, on your machine only, with an equality of the two sides in `WHERE`.
+
+In a join, a column needs no table's name if only one table has it. If two have it, name the table. In a subquery, a column that its own tables lack is the outer query's.
+
+Inner joins of three or more tables run in the order that should make the fewest rows, however you write them. WCOL estimates it from what the files say about themselves.
+
+On your machine a table may have 128 files, and each side of a join 64.
+
+Refused:
+
+- `ON` with no equality, or with it in only some branches of an `OR`: every pair of rows would have to be compared.
+- An equality of floats or of two types between the sides.
+- `USING`, `NATURAL`, `ASOF`, `POSITIONAL` and `LATERAL` joins.
+- `SELECT *` of a join.
+- `VALUES`, `UNNEST`, `PIVOT`, `USING SAMPLE`, table functions, and a table's name in another case.
+
+## Set operations, `WITH` and nested queries
+
+Runs:
+
+- `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT` of at most 32 queries. A column may hold an integer in one and a float in another, and is then a float.
+- `WITH` queries and queries in `FROM`: at most 16, counting subqueries.
+
+Refused:
+
+- Any other two types in one column.
+- `INTERSECT ALL`, `EXCEPT ALL` and `BY NAME`.
+- `SELECT *` of the table, but in `UNION ALL`.
+- `WITH RECURSIVE` and `AS MATERIALIZED`.
+- A `SELECT` without `FROM`, unless each item is a subquery's value.
+
+## Subqueries
+
+Runs:
+
+- `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`. A value of no rows is NULL, and one of several is an error.
+- A value that depends on the outer row by equalities, if it is an aggregate: `(SELECT MAX(n) FROM hits b WHERE b.k = a.k)`.
+- `[NOT] EXISTS` that depends on the outer row by equalities, and by inequalities beside them; `EXISTS` by one inequality alone.
+
+The last two run on your machine only, unless the outer query groups by the columns compared, or an `EXISTS` compares only one column.
+
+Refused:
+
+- `ANY`, `ALL` and `(a, b) IN (SELECT …)`.
+- `EXISTS`, or an `IN` that depends on the outer row, inside an `OR`; `EXISTS` in `SELECT`.
+- `EXISTS` of an aggregate, or with `OFFSET` or `LIMIT 0`.
+- A value that depends on the outer row by an inequality, or that may be several rows, such as `… ORDER BY id LIMIT 1`.
+- A subquery of a `TIME`, `TIMESTAMP` or `UUID` column.
+- `NOT IN` of more than 4 MiB of values (about 65,000 numbers) with a NULL among them.
+- `GROUP BY` or `HAVING` of an alias beside several subqueries that depend on the outer row. Write the expression out.
+
+## Window functions
+
+Runs:
+
+- `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`.
+- All of these within an expression, and over aggregates: `RANK() OVER (ORDER BY COUNT(*) DESC)`.
+- Any `ROWS` frame, and a `RANGE` frame from the partition's start to the current row or the partition's end.
+- `QUALIFY`.
+
+Refused:
+
+- `NTILE`, `NTH_VALUE`, `PERCENT_RANK` and `CUME_DIST`.
+- `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `MIN` and `MAX` of a text; `SUM` and `AVG` of a `DECIMAL`.
+- `DISTINCT`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames and the `WINDOW` clause.
+- A window in `WHERE`: write `QUALIFY`.
+- `QUALIFY` by the alias of anything but a window or a group's value, or by an alias that is a column's name too, which DuckDB reads as the column.
+- `EXISTS`, or a subquery that depends on the outer row, in `QUALIFY` or in the `ORDER BY` of a query with one.
+
+## Aggregates, `ORDER BY` and `LIMIT`
+
+Runs:
+
+- Any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `COUNT(DISTINCT x)`, and, of numbers, `APPROX_COUNT_DISTINCT`. In the browser, `COUNT(DISTINCT x)` of one column a query.
+- Each of these with a `FILTER (WHERE …)`.
+- `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions.
+- `HAVING`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`.
+
+NULLs sort last, with `DESC` too, unless `NULLS FIRST` says otherwise. Rows that `ORDER BY` leaves tied come in any order.
+
+Refused:
+
+- Every other aggregate, such as `MEDIAN`, `STDDEV`, `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`.
+- `SUM(DISTINCT x)`, `AVG(DISTINCT x)` and `COUNT(DISTINCT (a, b))`.
+- `GROUP BY ALL`, `ROLLUP`, `CUBE`, `GROUPING SETS` and `DISTINCT ON`.
+- `HAVING` without `GROUP BY`.
+- `ORDER BY ALL`.
+- A position after a `*`.
+
+`WHERE` reads the table's columns, not the aliases of `SELECT`. Where an alias and a column share a name, `ORDER BY` of the name alone and `HAVING` outside an aggregate read the alias, unless the query groups by that column. Everything else reads the column.
+
+## Expressions
+
+Runs:
+
+- `+`, `-`, `*`, `/`, `%`, `ABS`, `SIGN`, `ROUND`, `FLOOR`, `CEIL`, `GREATEST`, `LEAST`.
+- `CASE WHEN`, `CASE x WHEN`, `IF`, `COALESCE`, `IFNULL`, `NULLIF`; casts of numbers to `INTEGER`, `BIGINT` and `DOUBLE`, and of integers to `VARCHAR`.
+- `LENGTH`, `LOWER`, `UPPER`, `TRIM`, `LTRIM`, `RTRIM`, `LEFT`, `RIGHT`, `SUBSTRING`, `REPLACE`, `REGEXP_REPLACE`, `STRPOS`, `CONCAT`, `CONCAT_WS`, `||`.
+- `EXTRACT`, `DATE_TRUNC`, `EPOCH`, `YEAR`, `MONTH` and the like, and `DATE_DIFF` in days, months, quarters or years ([Column types](#column-types)).
+- In conditions: comparisons, `BETWEEN`, `IN`, `IS NULL`, `AND`, `OR`, `NOT`, `LIKE`, `ILIKE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`, `REGEXP_MATCHES`, `~` and `SIMILAR TO`.
+
+Refused:
+
+- `ROUND`, `FLOOR`, `CEIL`, `SIGN`, `%` and casts to an integer of a number such as `x * 0.35`, which DuckDB computes in decimal digits and WCOL in a double: the two may fall on either side of a tie. Write `CAST(x AS DOUBLE) * 0.35`.
+- `FLOOR`, `CEIL`, a cast to an integer or a text, and `ROUND` to fewer digits than it has, of a `DECIMAL` or its `SUM`. Cast it to `DOUBLE` first.
+- A text compared with a number, even in quotes: `id = '1'`.
+- Casts of a text to a number or of a float to a text, casts to `DECIMAL`, and `TRY_CAST`.
+- `CASE x WHEN` where `x` holds a subquery.
+- A comparison, `LIKE`, `TRUE` or `NULL` as a column of the answer: write `CASE WHEN a > b THEN 1 ELSE 0 END`.
+- `\b` and `\p` in a regular expression; the flags of `REGEXP_REPLACE`; `LIKE` of a column's pattern.
+- `IS DISTINCT FROM`, `* EXCLUDE`, `* REPLACE`, `COLUMNS`, `INTERVAL` and every other function, such as `SQRT`, `POWER`, `SPLIT_PART`, `REGEXP_EXTRACT`, `STRFTIME` and `HASH`.
+
+## Column types
+
+A query reads each column as its Parquet file declares it. WCOL reads flat columns of these types, and prints them so:
+
+| Logical type | Physical types | Printed |
+|---|---|---|
+| none, or an integer of any width ([unsigned ones](#columns-it-cannot-read) with a limit) | BOOLEAN, INT32, INT64, FLOAT, DOUBLE | a number; a whole number past ±(2⁵³ − 1) as text |
+| none, STRING, ENUM, JSON | BYTE_ARRAY | text |
+| DATE | INT32 | `"2020-01-02"` |
+| TIME (MILLIS in INT32; MICROS or NANOS in INT64) | INT32, INT64 | `"12:30:00.5"`, or `"12:30:00.5+00"` in UTC |
+| TIMESTAMP (MILLIS, MICROS or NANOS); a column [declared](command.md#dates-kept-as-numbers) `TIMESTAMP_S` | INT64 | `"2020-01-02 12:30:00.5"`, or `"2020-01-02 12:30:00.5+00"` in UTC |
+| DECIMAL of up to 18 digits | INT32, INT64 | a number, `1.15`; one of more than about 15 digits as text |
+| UUID | FIXED_LEN_BYTE_ARRAY(16) | `"cfcd2084-95d5-65ef-66e7-dff9f98764da"` |
+
+"In UTC" is what Parquet calls `isAdjustedToUTC`. Dates and times print as DuckDB writes them: a year before 1 is `"0001-12-31 (BC)"`, and zeros at the end of a second are left out. Times from older files, which have only Parquet's legacy "converted type", print without `+00`. A `TIME` outside a day is an error.
+
+### Comparing
+
+- A text in quotes is read as the type of the column next to it: `'2020-01-02'` for a `DATE`, `'12:30:00.5'` for a `TIME`, and `'2020-01-02 12:30:00.5'` or `'2020-01-02T12:30:00.5'` for a `TIMESTAMP`. Any other form is an error.
+- For a `TIMESTAMP` in UTC, the text may end in an offset (`Z`, `+01` or `-05:30`). Without one, it means UTC.
+- `DATE '2020-01-02'` and `CAST('2020-01-02' AS DATE)` are a `DATE`. A time in the text is left out.
+- `TIMESTAMP '2020-01-02 03:04:05'` and `CAST('…' AS TIMESTAMP)` compare with a `DATE`, or with a `TIMESTAMP` that is not in UTC. `TIMESTAMPTZ '…'` compares with one in UTC. None of them can be a column of the answer.
+- Digits past a microsecond are dropped, as in DuckDB, except next to a column of nanoseconds.
+- A column of plain whole numbers next to `'2020-01-02'` is read as days since 1970.
+- A `DECIMAL` compares exactly: `dec = 1.155` on a `DECIMAL(4, 2)` matches no row, and `dec > 1.155` matches the rows above 1.15.
+- `TRUE` and `FALSE` are the numbers 1 and 0, which a `BOOLEAN` column holds. In a condition any number but 0 is true, so `WHERE b` and `NOT b` work. A text is not a condition.
+- A `UUID` cannot be compared with a text.
+
+### Computing
+
+- `MIN`, `MAX`, `COUNT`, `COUNT(DISTINCT x)`, `GROUP BY` and `ORDER BY` take every type.
+- `SUM` and `AVG` take numbers and `DECIMAL`. The `AVG` of a `DECIMAL` is a float.
+- Arithmetic of a `DECIMAL` is exact. `+`, `-` and `%` keep as many digits after the point as the side with more, and `*` as many as both together. Next to a float, or divided, it becomes a float. `ABS`, `SIGN`, `GREATEST`, `LEAST`, `CASE`, `COALESCE` and `NULLIF` take one too.
+- A `DECIMAL` computed for a row has at most 18 digits after its point and must fit in 64 bits, or the query fails. DuckDB has 38 digits and 128 bits. A `SUM` may be larger.
+- `EXTRACT` takes the `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, `DOW`, `ISODOW`, `DOY`, `HOUR`, `MINUTE` or `SECOND` of a `DATE` or `TIMESTAMP`, as a whole number. Weeks are those of ISO 8601. `EPOCH` is a float, in seconds.
+- `DATE_TRUNC` of a `DATE` or `TIMESTAMP`, from `'year'` to `'second'`, is a `TIMESTAMP`.
+- `CAST(x AS DATE)` of a `TIMESTAMP` that is not in UTC is its day. A text column cannot be cast to a `DATE`.
+- Arithmetic, `LIKE` and other functions of a date, time or `UUID` are errors.
+- A query in `FROM` or `WITH` may hold every type.
+- [Written to Parquet](transform.md), a `DATE` stays a `DATE` and a `TIMESTAMP` a `TIMESTAMP`, unless it was declared `TIMESTAMP_S`. `TIME`, `DECIMAL` and `UUID` cannot be written, and a [model](job-api.md#create-model) cannot be trained on them.
+
+### Columns it cannot read
+
+- Nested columns.
+- `INTERVAL`, `FLOAT16` and INT96 timestamps.
+- `DECIMAL` of more than 18 digits, or stored as FIXED_LEN_BYTE_ARRAY.
+- Unsigned integers of 32 or 64 bits, unless the file's statistics show that all values are below 2³¹ or 2⁶³.
+
+A query that reads one fails before it starts, and names the column and its type. A column that the query does not read may be of any type.

@@ -395,8 +395,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     `a_group_key_over_a_reducers_edge_fails_and_one_that_fits_arrives_whole`). Sketch states
     have a bound known at open (`MAX_SKETCH` each), so they are sized then: a reducer's edge
     floor holds its widest group, and a slot too small for a combine's is refused at open
-    (`Invalid(FrameBytes)`). A row longer than a slot's payload is the row codec's
-    `single_row_too_large`.
+    (`Invalid(FrameBytes)`). A row longer than a slot's payload is refused by
+    the row codec, which gives the row's bytes and the most a frame holds.
 - **How each host implements an edge,** all with the Free → Writing → Published → Reading →
   Free cycle and the same pool contract:
 
@@ -448,7 +448,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - A scan's read lands in its own read buffer: the session lends it with the read
     (`StreamPoolSession::read_lend`), the I/O thread fills it, and the completion gives it
     back (`read_give_back`), so the host copies nothing (copy 1). Only a page copy reads into
-    no buffer of its own, and none runs natively: a read with no buffer lent fails the run.
+    no buffer of its own, and none runs as a native task (an export joins its files itself,
+    below): a read with no buffer lent fails the run.
   - The bins open the file and read its footer once, from its tail. Nothing reads the whole
     file. `Source::Memory`, bytes already in memory, is a test fake.
   - An I/O thread that panics fails the run as a failed read: its place comes back and its
@@ -463,6 +464,29 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     its own. The writer moves with its task, is flushed when the task ends, and comes back in
     `SinkOutput { task, out }`.
   - It writes on the worker. `native_job` gives a `Vec`, since a JSON root is decoded whole.
+- **Parquet files** (`wcol::export`, `wcol --output`): the last graph of a job whose output is
+  `parquet`, planned as Workers plan it, each of its sinks writing to a file.
+  - **Whole or not there.** Each task that writes has its own file, in a hidden folder beside
+    the target (`.<name>.wcol-<pid>`, `Unfinished`). Only a whole export gets its target's name:
+    a folder by a rename, a file by a hard link, which fails on a name taken. A failure removes
+    the hidden folder, and so do Ctrl-C, SIGTERM and SIGHUP in the command, but for one that it
+    was started to ignore, as SIGHUP under `nohup`. SIGKILL and a power cut leave the folder.
+    Nothing is synced, so a power cut soon after may still lose a finished export.
+  - **A folder's files** are `part-00000.parquet` on, in the order of a sorted export's rows, or
+    in a folder for each `partitionBy` value (`export/split.rs`). It has no manifest: once it has
+    its name, every file in it is whole.
+  - **One file from several tasks** (`export/join.rs`): once all have ended, the workers copy the
+    other tasks' pages after those of the first one's file, 1 MiB at a time and none decoded, and
+    one footer places every row group, by the plan of a bucket export's concat
+    (`concat_program`). It keeps each chunk's statistics. Until it ends, the disk holds the
+    other tasks' pages twice.
+  - **Memory:** a scan's sink holds at most a row group's encoded pages, 16 MiB, and a quarter as
+    much of rows and a batch: less within a small budget (`export_format`), and in a partitioned
+    export 16 MiB of rows. So an unordered export needs no more memory for more rows, but for the
+    file's footer, which grows with each row group's columns and is held until the end, uncounted.
+    Its scans take turns where they do not fit together, and wait for room for a large page or
+    long text, which a small budget may still refuse
+    (section 6). A sort holds its rows, as it does for a JSON answer, and spills none.
 - **Spill:** reducer v2's three spill ops (run put, commit, read) go to files. They use the
   same op codes as the R2 pool driver, so v2 sees no difference. A file takes parts of any
   size, so the host opens each session with `RunParts::Any` (`run_native::RUN_PARTS`): each of
@@ -533,12 +557,15 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   Refused a grant, a window's rows spill (`RowSpill`): those held go to a run in 16 parts by a
   hash of the columns every one of its windows partitions by, and once its producers have ended,
   each part is read back, its windows computed and its rows sent before the next. A part refused
-  room is split again by the hash's next digit. Its blocks are in the task's floor, so it can
-  spill whatever it is refused. As it spills only once refused, it would leave none of the pool
+  room is split again by the hash's next digit. A join task's rows spill the same way by its
+  key's hash: refused room for its build rows or their table, it writes those, the build rows
+  still to come and then all its probe rows to the same 16 parts, and joins a part at a time,
+  build rows first. One that is granted its room spills nothing. Its blocks are in the task's
+  floor, so it can spill whatever it is refused. As it spills only once refused, it would leave none of the pool
   to the scans that feed it, whose text has nowhere to spill: a growth for rows that may spill
   leaves them a quarter of their floors, or half the pool if that is less (`Pool::grant`). A
-  sort's rows, a join's, a window's with no such columns, and a part whose rows all have one
-  hash have nowhere to spill, so there a refused grant fails the task (`spill::Room`).
+  sort's rows, a window's with no such columns, and a part whose rows (a join's build rows) all
+  have one hash have nowhere to spill, so there a refused grant fails the task (`spill::Room`).
 - **Edges are not counted again.** An edge's two buffers are its producer's output slot and its
   consumer's input slot, already in those tasks' sums. A host's spill part buffers, where it
   has them, are already in `task_bytes`.
@@ -553,6 +580,10 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   `native_bench` fails a job whose engine peak passes what its graphs reserved, and reports
   each task's heap and holding (`task_heap_bytes`, `task_held_bytes`). Timed runs count
   nothing.
+  `memory_fuzz` (`rust/wcol/examples/memory_fuzz.rs`) holds random queries over random files to
+  the same checks, each at about the least budget that answers it, and to their answers with no
+  budget: `cargo run --release -p wcol --example memory_fuzz --features
+  native,alloc-track-native -- --seconds 60`, then `--seed N` to run a failure again.
 - **The planner sizes a graph to the host's budget** when the job carries it (`memoryBytes`,
   which `native_bench` and `wcol --memory` set; `PhysicalPlannerConfig::within`): no more
   reducers than the budget holds tables of their 16 MiB target, no more partitions written as
@@ -576,7 +607,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   rest as a grant, up to the footer's bound, and the scan goes on from that page (`ScannerRoom`).
   The pages' room at least doubles, so a scan of many large pages moves them few times.
   DuckDB writes a chunk's texts in pages of up to 100 MiB, past any scan's floor. Refused, the
-  scan fails, and says how much it lacked (`PageTooLarge`, `DictionaryTooLarge`). The footer bounds a page
+  scan fails, and says how much it lacked (`PageTooLarge`, `DictionaryTooLarge`); in a graph of
+  rows alone it first waits (below). The footer bounds a page
   by its whole chunk and a dictionary by what its page could decompress to, five to a hundred
   times what ClickBench's file holds, so below the bounds a scan is sized for what its columns
   likely need: a page and a dictionary page each of at most 2 MiB, twice the writers' default
@@ -593,13 +625,21 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   again when a task ends. The rest of the budget holds the rows the root asks for. Such a graph
   is refused only if its largest scan does not fit beside its root and every other scan's
   output slots. A row top-k's read-back is this graph, a scan or more for each of its column
-  groups, so each is planned as if alone in the seven eighths (`read_back_scans`). Sharing them
+  groups, so each is planned as if alone in the seven eighths (`row_scan_memory`), as is a scan that
+  writes its own Parquet file. Sharing them
   out instead gave each scan less than its pages: Q23's nine groups on ten row groups of hits
   had 0.7 MB for WatchID's 1 MiB pages at a 128 MB budget, and it failed when one came
   (`PageTooLarge`). A scan that takes a turn first has mimalloc give back what ended tasks
   freed (`alloc_track::give_back_freed`), which it otherwise keeps for a second: at a 104 MB
   budget and two threads Q23's anonymous memory reached 162 to 183 MB, and 80 to 88 with it.
   A budget that holds every scan at once plans and runs as before.
+- **Such a scan waits for room to grow** (`Pool::grow`). It has nowhere to spill, so a refusal
+  fails the run, though the scans beside it may hold what it lacks only while they move a
+  buffer. Its growth is answered once a task has grown or ended and it fits, and is refused only
+  when no task runs that could give memory back. Before, a larger budget could fail where a
+  smaller one ran: 500k rows of ClickBench's hits, 105 columns, to Parquet on four threads ran at
+  512 MiB, one scan at a time, and failed at 1 GiB, where three scans of 258 MiB shared 128 MiB to
+  grow in and each asked for 59 at once (`a_larger_budget_refuses_no_export_that_ran`).
 - **A plan over budget is a typed error.** Nothing falls back, and the host shrinks nothing to
   fit.
 - **Two measurements, reported apart:**

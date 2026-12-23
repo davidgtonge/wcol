@@ -157,14 +157,17 @@ macOS runners.
 ## Release binaries
 
 `.github/workflows/release.yml` builds `wcol` for Linux (x86-64 and arm64), macOS (Apple
-silicon) and Windows (x86-64), and attaches the archives and their SHA-256 sums to a release that
-exists already. x86-64 builds need AVX2. Nothing is published unless every platform gives the
-same answers to ClickBench's queries on the 500k sample, and the native host's tests pass on
-macOS. Run it by hand after tagging:
+silicon) and Windows (x86-64) when a version tag is pushed. It attests the archives and attaches
+them, with their SHA-256 sums, to a draft release. x86-64 builds need AVX2. There is no draft
+unless every platform gives the same answers to ClickBench's queries on the 500k sample, and the
+native host's tests pass on macOS.
 
 ```bash
-gh workflow run release.yml -f tag=v0.1.1
+git tag v0.1.4 && git push origin v0.1.4
 ```
+
+Then write the draft's notes and publish it. [SECURITY.md](../SECURITY.md#verify-a-download) says
+how to verify an archive.
 
 ## Durations
 

@@ -54,7 +54,7 @@ pub use footer_plan::{
     plan_footer, Leaf, Plan,
 };
 pub use state::{plan_fusion, ColumnPlan, ColumnRole, Fusion, FusionPlan, PageKernel};
-pub use writer::{sink_columns, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
+pub use writer::{sink_columns, FileFooter, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 /// What a scan decodes, and the memory it may use. [`bytes_for`] is the sum.
 #[derive(Clone, Debug, PartialEq, Eq)]

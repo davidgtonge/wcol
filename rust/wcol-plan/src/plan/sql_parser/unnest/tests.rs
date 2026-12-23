@@ -608,3 +608,28 @@ fn refuses_a_join_of_a_join_it_cannot_name_the_columns_of() {
     let twice = "SELECT a.x FROM t a JOIN u b ON a.k = b.k JOIN v a ON a.k = b.k";
     assert!(matches!(unnested(twice), Err(PlanError::Invalid(_))));
 }
+
+/// The rows of a JOIN that a subquery reads are a query of their own, which has the predicates
+/// that read them alone: the subquery is then rewritten as one of a query of one table.
+#[test]
+fn nests_a_join_whose_rows_a_subquery_reads() {
+    let joined =
+        "(SELECT a.x AS \"#j0\", a.k AS \"#j1\" FROM t a JOIN u b ON a.k = b.k WHERE b.w = 1) \
+                  \"#a0\"";
+    rewrites(
+        "SELECT a.x FROM t a JOIN u b ON a.k = b.k WHERE b.w = 1 AND EXISTS (SELECT 1 FROM v c \
+         WHERE c.k = a.k)",
+        &format!(
+            "SELECT \"#a0\".\"#j0\" AS x FROM {joined} WHERE \"#a0\".\"#j1\" IN (SELECT c.k FROM v c \
+             WHERE c.k IS NOT NULL GROUP BY c.k)"
+        ),
+    );
+}
+
+/// A subquery's own table hides its reader's of the same name.
+#[test]
+fn a_subquery_of_a_joined_table_reads_its_own_rows() {
+    let sql = "SELECT a.x FROM t a JOIN u b ON a.k = b.k WHERE a.x IN (SELECT a.x FROM u a WHERE \
+               a.k = 1)";
+    rewrites(sql, sql);
+}

@@ -1,5 +1,5 @@
 /**
- * Ask `sql` of a table of Parquet files. Nothing runs until the answer is read, and it can be
+ * Ask `sql` of tables of Parquet files. Nothing runs until the answer is read, and it can be
  * read once: as rows, all at once, or as columns.
  *
  * ```js
@@ -10,7 +10,7 @@
  */
 export function query<R = Row>(tables: Tables, sql: string, options?: Options): Query<R>;
 
-/** The table a query reads, by its name in the SQL. One, for now. */
+/** The tables a query reads, by their names in the SQL. */
 export interface Tables {
   [name: string]: string | readonly string[] | Table;
 }

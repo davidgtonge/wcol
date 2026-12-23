@@ -5,17 +5,18 @@
 //! - `"batch"`, its count of rows, then three arguments a column ([`values::column`]);
 //! - `"failed"`, a code and a message, or `"ended"`: last.
 
+use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::thread::available_parallelism;
 
 use serde::Deserialize;
-use serde_json::{Map, Value};
 use wcol::native_job::default_scans;
 use wcol::query::{Answer, Limits, Query, Table};
 use wcol::run_native::Threads;
 use wcol::usable_memory::usable_memory;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_plan::plan::job::source_type;
 
 use crate::gate::Gate;
 use crate::napi::{Callback, Js};
@@ -25,9 +26,8 @@ use crate::values::{column, describe, Form};
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Request {
-    table: String,
-    files: Vec<PathBuf>,
-    types: Map<String, Value>,
+    /// By name.
+    tables: BTreeMap<String, Files>,
     sql: String,
     /// Threads that run it: a core each, if not said.
     threads: Option<usize>,
@@ -35,6 +35,14 @@ pub struct Request {
     memory: Option<u64>,
     /// How its answer goes to JavaScript.
     form: Form,
+}
+
+/// A table's files, and what their integer columns hold, by name ([`source_type`]).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Files {
+    files: Vec<PathBuf>,
+    types: BTreeMap<String, String>,
 }
 
 /// Run `request`'s query, telling `to` its events, as far as `gate` lets it.
@@ -61,11 +69,8 @@ fn code(class: ErrorClass) -> &'static str {
 }
 
 fn answer(request: &Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
-    let table = Table {
-        name: request.table.clone(),
-        files: request.files.clone(),
-        types: request.types.clone(),
-    };
+    let tables = request.tables.iter().map(table);
+    let tables = tables.collect::<WcolResult<Vec<Table>>>()?;
     let cores = || available_parallelism().map_or(1, usize::from);
     let threads = Threads::new(request.threads.unwrap_or_else(cores));
     let limits = Limits {
@@ -75,7 +80,7 @@ fn answer(request: &Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
             None => default_memory()?,
         },
     };
-    let query = Query::open(&table, &request.sql, 0, limits)?;
+    let query = Query::open(&tables, &request.sql, limits)?;
     let mut columns = Vec::new();
     query.rows(threads, gate.stopped(), |answer| {
         match answer {
@@ -98,6 +103,21 @@ fn answer(request: &Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
             }
         }
         Ok(())
+    })
+}
+
+fn table((name, Files { files, types }): (&String, &Files)) -> WcolResult<Table> {
+    let typed = |(column, ty): (&String, &String)| {
+        let unknown = || {
+            let why = format!("{name}.types.{column} must be DATE or TIMESTAMP_S");
+            WcolError::new(ErrorClass::BadInput, why)
+        };
+        Ok((column.clone(), source_type(ty).ok_or_else(unknown)?))
+    };
+    Ok(Table {
+        name: name.clone(),
+        files: files.clone(),
+        types: types.iter().map(typed).collect::<WcolResult<_>>()?,
     })
 }
 

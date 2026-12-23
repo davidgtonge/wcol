@@ -37,9 +37,7 @@ pub fn describe(columns: &[Column]) -> String {
             ResultType::Int32 => json!({"type": "int32"}),
             ResultType::Int53 => json!({"type": "int53"}),
             ResultType::Int64 | ResultType::IntegerSum => json!({"type": "int64"}),
-            ResultType::Float32 | ResultType::Float64 | ResultType::ScaledFloat { .. } => {
-                json!({"type": "double"})
-            }
+            ResultType::Float32 | ResultType::Float64 => json!({"type": "double"}),
             ResultType::Decimal { scale, .. } => json!({"type": "decimal", "scale": scale}),
             ResultType::Text => json!({"type": "text"}),
             ResultType::Uuid => json!({"type": "uuid"}),
@@ -62,11 +60,12 @@ pub fn describe(columns: &[Column]) -> String {
 /// row is NULL; the values, as an array of numbers or as one text; and of a text, where each
 /// row's part begins and the last one ends, in UTF-16 units.
 pub fn column(column: OwnedColumn, ty: ResultType, form: Form) -> WcolResult<[Js; 3]> {
-    match (print(ty), form) {
-        (Some(print), Form::Rows) | (Some(print @ Print::Uuid), Form::Columns) => {
+    match (ty.print(), form) {
+        (Print::Plain, _) => {}
+        (print, Form::Rows) | (print @ Print::Uuid, Form::Columns) => {
             return printed(column, print)
         }
-        _ => {}
+        (_, Form::Columns) => {}
     }
     match column {
         OwnedColumn::I64 { values, nulls, .. } => integers(values, nulls, ty),
@@ -91,18 +90,6 @@ pub fn column(column: OwnedColumn, ty: ResultType, form: Form) -> WcolResult<[Js
         },
         OwnedColumn::DictId { .. } => Err("a dictionary's ids".into()),
     }
-}
-
-/// How a value that is text in rows prints.
-fn print(ty: ResultType) -> Option<Print> {
-    Some(match ty {
-        ResultType::Decimal { scale, .. } => Print::Decimal { scale },
-        ResultType::Uuid => Print::Uuid,
-        ResultType::Date => Print::Date,
-        ResultType::Time { unit, utc } => Print::Time { unit, utc },
-        ResultType::Timestamp { unit, utc } => Print::Timestamp { unit, utc },
-        _ => return None,
-    })
 }
 
 /// Integers as `ty` has them in JavaScript, 64-bit ones in the vector they came in. A type of
@@ -140,7 +127,7 @@ fn integers(values: IntVec, nulls: Vec<u8>, ty: ResultType) -> WcolResult<[Js; 3
             IntVec::I64(values) => Js::from(values),
             _ => Js::from(view.iter().collect::<Vec<_>>()),
         },
-        ResultType::Float32 | ResultType::Float64 | ResultType::ScaledFloat { .. } => {
+        ResultType::Float32 | ResultType::Float64 => {
             fits(1, 0)?;
             Js::from(vec![0f64; nulls.len()])
         }
@@ -153,19 +140,13 @@ fn integers(values: IntVec, nulls: Vec<u8>, ty: ResultType) -> WcolResult<[Js; 3
 }
 
 fn doubles(values: FloatVec, ty: ResultType) -> WcolResult<Vec<f64>> {
-    let mut values = match values {
-        FloatVec::F64(values) => values,
-        FloatVec::F32(values) => values.into_iter().map(f64::from).collect(),
-    };
-    match ty {
-        ResultType::Float32 | ResultType::Float64 => {}
-        ResultType::ScaledFloat { scale } => {
-            let units = 10f64.powi(i32::from(scale));
-            values.iter_mut().for_each(|value| *value /= units);
+    match (ty, values) {
+        (ResultType::Float32 | ResultType::Float64, FloatVec::F64(values)) => Ok(values),
+        (ResultType::Float32 | ResultType::Float64, FloatVec::F32(values)) => {
+            Ok(values.into_iter().map(f64::from).collect())
         }
-        _ => return Err(format!("floats in a column of {ty:?}").into()),
+        _ => Err(format!("floats in a column of {ty:?}").into()),
     }
-    Ok(values)
 }
 
 /// The values of `bytes` between each two of `offsets` as one text. A value that is not UTF-8

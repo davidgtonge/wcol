@@ -13,14 +13,12 @@ mod jobs;
 use std::fs::File;
 
 use jobs::{hits_subset_path, table_answer, FileRun};
-use serde_json::{Map, Value};
-use wcol::native_job::{
-    footer, json_body, plan, run_job, run_job_on, task_kind, GraphRun, JobRun, Out,
-};
-use wcol::run_native::{run_native, Executor, Order, Source, Threads};
+use serde_json::Value;
+use wcol::native_job::{footer, json_job, plan, run_job, JobRun, NativeTable};
+use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_data::error::{ErrorClass, WcolResult};
+use wcol_plan::plan::job::PlannerHints;
 use wcol_plan::plan::job_plan::PlanRequest;
-use wcol_plan::plan::ExecutionPlan;
 
 /// The native binaries' batch rows.
 const BATCH_ROWS: u32 = 32_768;
@@ -48,32 +46,35 @@ const QUERIES: [(&str, usize); 5] = [
 /// `sql`'s answer on the hits subset, planned for `nodes` and run on `executor`, or why a graph
 /// failed.
 fn run(sql: &str, nodes: u32, executor: Executor) -> Result<String, String> {
+    run_batches(sql, nodes, executor, BATCH_ROWS)
+}
+
+/// [`run`], in batches of `batch_rows` rows.
+fn run_batches(
+    sql: &str,
+    nodes: u32,
+    executor: Executor,
+    batch_rows: u32,
+) -> Result<String, String> {
     let file = File::open(hits_subset_path()).unwrap();
     let footer = footer(&file).unwrap();
-    let body = json_body("hits", sql, ROW_CAP, None, &Map::new());
+    let job = json_job(
+        &[NativeTable::one("hits")],
+        sql,
+        ROW_CAP,
+        PlannerHints::native(None),
+    );
     let request = PlanRequest {
         max_nodes: nodes,
-        batch_rows: BATCH_ROWS,
-        body: &body,
+        batch_rows,
+        job,
         footers: vec![footer],
         min_bytes_per_node: None,
         hash_reducers: None,
     };
     let job = plan(&request).map_err(|e| e.to_string())?;
-    let mut at = 0;
-    let ran = run_job_on(&request, &job, |exec, _| {
-        let ExecutionPlan::Graph { tasks, .. } = exec else {
-            return Err("no graph".into());
-        };
-        let kinds: Vec<&str> = tasks.iter().map(|task| task_kind(&task.program)).collect();
-        let run = run_native(exec, &[Source::File(&file)], executor, u64::MAX, |_| {
-            Out::Rows(Vec::new())
-        })
-        .map_err(|err| format!("graph {at} {kinds:?}: {err}"))?;
-        at += 1;
-        Ok(GraphRun { kinds, run })
-    })
-    .map_err(|err| err.as_str().to_owned())?;
+    let ran = run_job(&[Source::File(&file)], &request, &job, executor, None)
+        .map_err(|err| err.as_str().to_owned())?;
     Ok(ran.json)
 }
 
@@ -91,6 +92,46 @@ fn a_scan_holds_an_in_list_within_its_floor() {
         if let Err(why) = run(sql, nodes, executor) {
             panic!("on {nodes}: {why}");
         }
+    }
+}
+
+/// A join holds an input slot's rows within its floor, however small the batches they come in:
+/// a slot of small batches holds many.
+#[test]
+fn a_join_holds_a_slot_of_small_batches_within_its_floor() {
+    let sql = "SELECT a.RegionID, COUNT(*) AS c FROM hits a JOIN \
+               (SELECT RegionID, COUNT(*) AS n FROM hits GROUP BY RegionID) b \
+               ON a.RegionID = b.RegionID GROUP BY a.RegionID";
+    for batch_rows in [1024, 8192, BATCH_ROWS] {
+        if let Err(why) = run_batches(sql, 1, Executor::Single(Order::Tiers), batch_rows) {
+            panic!("batches of {batch_rows}: {why}");
+        }
+    }
+}
+
+/// A scan that splits its rows by a text key's hash holds the keys it writes within the room
+/// it asks for its text.
+#[test]
+fn a_scan_splits_long_text_keys_within_its_room() {
+    let sql = "SELECT a.RegionID, COUNT(*) AS c FROM hits a LEFT JOIN \
+               (SELECT URL, COUNT(*) AS n FROM hits GROUP BY URL) b \
+               ON a.URL = b.URL GROUP BY a.RegionID";
+    for batch_rows in [1024, 8192, BATCH_ROWS] {
+        if let Err(why) = run_batches(sql, 1, Executor::Single(Order::Tiers), batch_rows) {
+            panic!("batches of {batch_rows}: {why}");
+        }
+    }
+}
+
+/// A scan of several computations, one for each COUNT(DISTINCT)'s column, holds each one's own
+/// state within its floor.
+#[test]
+fn a_scan_holds_each_of_its_combines_within_its_floor() {
+    let sql =
+        "SELECT COUNT(DISTINCT UserID), COUNT(DISTINCT RegionID), COUNT(DISTINCT CounterID), \
+               COUNT(DISTINCT OS), COUNT(DISTINCT Age), COUNT(DISTINCT UserAgent) FROM hits";
+    if let Err(why) = run(sql, 1, Executor::Single(Order::Tiers)) {
+        panic!("{why}");
     }
 }
 
@@ -124,13 +165,17 @@ fn row_queries_stay_within_what_their_tasks_hold() {
 #[test]
 fn a_merged_step_holds_its_parquet_sink_within_its_floor() {
     let file = File::open(hits_subset_path()).unwrap();
-    let hints = serde_json::from_str(r#"{"hashReducers":4,"targetGroupBytes":65536}"#).unwrap();
+    let hints = PlannerHints {
+        hash_reducers: Some(4),
+        target_group_bytes: Some(65536),
+        ..PlannerHints::native(None)
+    };
     let rows = |sql: &str| -> Result<Value, String> {
-        let body = json_body("hits", sql, ROW_CAP, None, &hints);
+        let job = json_job(&[NativeTable::one("hits")], sql, ROW_CAP, hints);
         let request = PlanRequest {
             max_nodes: 1,
             batch_rows: BATCH_ROWS,
-            body: &body,
+            job,
             footers: vec![footer(&file).unwrap()],
             min_bytes_per_node: None,
             hash_reducers: None,
@@ -169,11 +214,16 @@ fn answer_of(
     (executor, tasks): (Executor, Option<u32>),
 ) -> WcolResult<JobRun> {
     let file = File::open(hits_subset_path()).unwrap();
-    let body = json_body("hits", sql, ROW_CAP, budget, &Map::new());
+    let job = json_job(
+        &[NativeTable::one("hits")],
+        sql,
+        ROW_CAP,
+        PlannerHints::native(budget),
+    );
     let request = PlanRequest {
         max_nodes: nodes,
         batch_rows: BATCH_ROWS,
-        body: &body,
+        job,
         footers: vec![footer(&file).unwrap()],
         min_bytes_per_node: None,
         hash_reducers: tasks,
@@ -269,6 +319,57 @@ fn windows_spill_the_rows_they_have_no_room_for() {
     let all = over("AdvEngineID * 0");
     let refused = within(&all, Some(floors(&all, one) + ROOM), one).unwrap_err();
     assert_eq!(refused.class(), ErrorClass::Refused, "{refused:?}");
+}
+
+/// Joins whose build rows do not fit spill both sides by their key, with two scans a side on
+/// one thread and with four, and as many join tasks, on four, and answer as they do with no
+/// limit: by a key of a row each, by text, and keeping either side's rows of no match.
+#[test]
+fn joins_spill_the_rows_they_have_no_room_for() {
+    let sql = |from: &str| {
+        format!(
+            "SELECT COUNT(*), COUNT(a.WatchID), COUNT(b.WatchID), SUM(b.EventTime), MAX(a.URL), \
+             MIN(b.URL) FROM {from}"
+        )
+    };
+    let filtered = |join: &str, on: &str| {
+        sql(&format!(
+            "(SELECT * FROM hits WHERE RegionID <> 229) a {join} \
+             (SELECT * FROM hits WHERE CounterID <> 62) b ON {on}"
+        ))
+    };
+    let by_id = "a.WatchID = b.WatchID AND a.EventTime = b.EventTime";
+    let by_text = "a.URL = b.URL AND a.WatchID = b.WatchID";
+    // Scans a side, what they and the joins may ask for past the graph's floors, and the
+    // executor and join tasks. A scan's own text has nowhere to spill.
+    let two = (2, 32 << 20, (Order::Tiers.into(), None));
+    let four = (4, 56 << 20, (Executor::Threads(Threads::new(4)), Some(4)));
+    let run = |sql: &str, budget, (nodes, _, on): (u32, u64, _)| -> WcolResult<(Value, u64, u64)> {
+        let ran = answer_of(sql, nodes, budget, on)?;
+        let json: Value = serde_json::from_str(&ran.json).unwrap();
+        let graphs = ran.graphs.iter().map(|graph| &graph.run);
+        let floors = graphs
+            .clone()
+            .map(|run| run.memory.floors + run.memory.host);
+        let spilled = graphs.map(|run| run.spilled_bytes).sum();
+        Ok((json["rows"].clone(), floors.max().unwrap(), spilled))
+    };
+    for sql in [
+        filtered("JOIN", by_id),
+        filtered("JOIN", by_text),
+        filtered("LEFT JOIN", by_text),
+        // Of whole tables: a FULL JOIN writes a filtered one out first. Half its rows match.
+        sql("hits a FULL JOIN hits b ON a.WatchID = b.WatchID + b.EventTime % 2"),
+    ] {
+        let (whole, ..) = run(&sql, None, two).unwrap();
+        for at in [two, four] {
+            let (_, floors, _) = run(&sql, Some(4 << 30), at).unwrap();
+            let (rows, _, spilled) = run(&sql, Some(floors + at.1), at)
+                .unwrap_or_else(|why| panic!("{sql}, {at:?}: {why:?}"));
+            assert_eq!(rows, whole, "{sql}, {at:?}");
+            assert!(spilled > 0, "{sql}, {at:?} spilled nothing");
+        }
+    }
 }
 
 /// Distinct counts beside other aggregates, and alone, of many groups. The reducers that join them

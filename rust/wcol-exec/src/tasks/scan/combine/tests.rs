@@ -511,7 +511,7 @@ fn key(
     inputs: &Inputs,
     batch: &[WcolColumn<'_>],
     rows: Range<usize>,
-) -> Result<usize, String> {
+) -> WcolResult<usize> {
     let mut places = Places::default();
     let batch = WcolBatch {
         row_count: rows.end,
@@ -890,7 +890,10 @@ fn a_key_past_its_proofs_is_an_error() {
         }];
         keyed.keep_words(None, 2);
         let err = key(&mut keyed, &schema, &inputs, &column, 0..2).unwrap_err();
-        assert!(err.contains("breaks what the plan proved"), "{err}");
+        assert!(
+            err.as_str().contains("breaks what the plan proved"),
+            "{err}"
+        );
         assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..1), Ok(1));
         assert_eq!(key_at(&keyed, &schema, keyed.refs[0]), [Part::Int(1)]);
     }
@@ -910,7 +913,7 @@ fn a_key_longer_than_a_frame_holds_is_an_error() {
     keyed.keep_words(None, 2);
     assert_eq!(key(&mut keyed, &schema, &inputs, &column, 0..1), Ok(1));
     let err = key(&mut keyed, &schema, &inputs, &column, 0..2).unwrap_err();
-    assert!(err.contains("longer than a frame holds"), "{err}");
+    assert_eq!(err.class(), ErrorClass::Refused, "{err}");
 }
 
 /// Take `batch` `times` over as the scan task does, flushes and all: each frame's partition

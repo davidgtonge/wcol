@@ -2,8 +2,8 @@
 //! stored.
 
 use super::{
-    column_literal, compare_scaled, expr_to_literal, fold, no_row, ColumnLiteral, Columns,
-    PlanError, TYPED,
+    column_literal, compare_scaled, exact_number, expr_to_literal, fold, no_row, ColumnLiteral,
+    Columns, PlanError, TYPED,
 };
 use crate::plan::sql_parser::Expr;
 use wcol_data::catalog::{ColumnKind, TimeUnit};
@@ -24,7 +24,12 @@ impl Columns<'_, '_> {
             // `literal op operand` is the comparison mirrored.
             (false, true) => (left, right, op),
             (true, false) => (right, left, op.mirror()),
-            (false, false) => return self.truth(op, left, right),
+            (false, false) => match (exact_number(left), exact_number(right)) {
+                // Arithmetic of literals beside a DECIMAL is a number it is compared with.
+                (None, Some(_)) if self.is_decimal(left)? => (left, right, op),
+                (Some(_), None) if self.is_decimal(right)? => (right, left, op.mirror()),
+                _ => return self.truth(op, left, right),
+            },
             (true, true) if fold::holds(op, left, right)? => return Ok(Vec::new()),
             (true, true) => return Ok(no_row(self.resolve(left)?).into()),
         };
@@ -45,6 +50,11 @@ impl Columns<'_, '_> {
         Ok(vec![Predicate::Compare { column, op, value }])
     }
 
+    fn is_decimal(&mut self, expr: &Expr<'_>) -> Result<bool, PlanError> {
+        let id = self.resolve(expr)?;
+        Ok(self.scale(id).is_some())
+    }
+
     /// The rows for which `left op right` holds of two expressions: those where the column of its
     /// truth is 1.
     fn truth(
@@ -59,15 +69,20 @@ impl Columns<'_, '_> {
         Ok(vec![Predicate::Compare { column, op, value }])
     }
 
-    /// The columns of `left` and `right`: two numbers, two texts, or two columns stored as
-    /// integers of one logical type. A DATE beside a TIMESTAMP is its midnight, as DuckDB casts
-    /// it; one beside an instant is not, since that midnight is a time zone's.
+    /// The columns of `left` and `right`: two numbers, DECIMALs in one unit, two texts, or two
+    /// columns stored as integers of one logical type. A DATE beside a TIMESTAMP is its midnight,
+    /// as DuckDB casts it; one beside an instant is not, since that midnight is a time zone's.
     pub(super) fn comparands(
         &mut self,
         left: &Expr<'_>,
         right: &Expr<'_>,
     ) -> Result<(u32, u32), PlanError> {
-        let (left, right) = (self.resolve(left)?, self.resolve(right)?);
+        let (ids, decimals) = self.beside(&[left, right], Self::resolve)?;
+        let ids = match decimals {
+            Some(_) => return Ok(two(self.alike(&[left, right])?.0)),
+            None => ids,
+        };
+        let (left, right) = two(ids);
         let stored = |id| self.kind(id) == Some(ColumnKind::Number);
         match (self.print(left), self.print(right)) {
             (Print::Plain, Print::Plain) => match (self.ty(left), self.ty(right)) {
@@ -107,4 +122,8 @@ impl Columns<'_, '_> {
             of: Type::Int,
         })
     }
+}
+
+fn two(ids: Vec<u32>) -> (u32, u32) {
+    (ids[0], ids[1])
 }

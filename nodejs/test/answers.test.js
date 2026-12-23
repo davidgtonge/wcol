@@ -20,23 +20,30 @@ const CLICKBENCH = {
 const threads = 2;
 const memory = 2 ** 30;
 
+/** The queries of `list`, each over its `tables` or over `file` as table `hits`. */
 const cases = (/** @type {string} */ list, types = {}) =>
   readFileSync(join(FEATURES, list), 'utf8')
     .trim()
     .split('\n')
-    .map((line) => ({ types, ...JSON.parse(line) }))
-    .map(({ id, file, sql, types }) => ({ id, file: join(ROOT, file), sql, types }));
+    .map((line) => JSON.parse(line))
+    .map(({ id, file, sql, tables = { hits: [file] } }) => {
+      const named = Object.entries(tables).map(([name, files]) => {
+        return [name, { files: files.map((path) => join(ROOT, path)), types }];
+      });
+      return { id, sql, tables: Object.fromEntries(named) };
+    });
 const clickbench = readFileSync(join(ROOT, 'clickbench/wcol/queries.sql'), 'utf8')
   .trim()
   .split('\n')
-  .map((sql, n) => ({ id: `Q${n}`, file: HITS, sql, types: CLICKBENCH }));
+  .map((sql, n) => ({ id: `Q${n}`, sql, tables: { hits: { files: [HITS], types: CLICKBENCH } } }));
 
 /** The JSON's parsed answer, all of its rows, or an error that says what the command said. */
-async function json({ file, sql, types }) {
-  const limits = ['--row-cap', '0', '--threads', `${threads}`, '--memory', `${memory}`];
-  const typed = Object.entries(types).map(([column, type]) => `${column}=${type}`);
-  if (typed.length > 0) limits.push('--types', typed.join());
-  const { status, stdout, stderr } = await wcol(file, sql, ...limits);
+async function json({ sql, tables }) {
+  const args = ['--row-cap', '0', '--threads', `${threads}`, '--memory', `${memory}`];
+  for (const [name, { files }] of Object.entries(tables)) args.push('--source', `${name}=${files}`);
+  const typed = Object.entries(tables.hits?.types ?? {}).map(([column, type]) => `${column}=${type}`);
+  if (typed.length > 0) args.push('--types', typed.join());
+  const { status, stdout, stderr } = await wcol(...args, sql);
   if (status !== 0) throw new Error(stderr.trimEnd());
   return JSON.parse(stdout);
 }
@@ -107,8 +114,7 @@ function cell(type, value) {
 }
 
 /** The answer in both forms, as the JSON's rows. */
-async function both({ file, sql, types }) {
-  const tables = { hits: { files: [file], types } };
+async function both({ sql, tables }) {
   const options = { threads, memory };
   const batches = await Array.fromAsync(query(tables, sql, options).columns());
   const columns = batches.flatMap(({ rows, columns }) =>

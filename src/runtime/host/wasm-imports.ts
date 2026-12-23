@@ -5,7 +5,7 @@ export function streamWasmImports(bind: { memory?: WebAssembly.Memory }): WebAss
       wcol_trace(ptr: number, len: number) {
         const memory = bind.memory;
         if (!memory || len <= 0) return;
-        console.error(new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, len)));
+        console.error(new TextDecoder().decode(new Uint8Array(memory.buffer, ptr >>> 0, len)));
       },
     },
   };

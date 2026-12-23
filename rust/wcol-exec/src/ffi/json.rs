@@ -9,9 +9,8 @@
 #![allow(clippy::missing_safety_doc)]
 
 use std::cell::RefCell;
-use std::slice;
 
-use super::memory::{clear_last_error, set_last_error, FfiSymbol};
+use super::memory::{bytes_at, clear_last_error, set_last_error, FfiSymbol};
 use crate::tasks::finalise::json::{decode_result_columns, rows_json};
 use wcol_data::error::WcolError;
 
@@ -33,18 +32,19 @@ pub unsafe extern "C" fn wcol_result_json(
     data_len: u32,
     row_cap: u32,
 ) -> u32 {
-    if columns_ptr.is_null() || columns_len == 0 || (data_ptr.is_null() && data_len > 0) {
+    // SAFETY: the host's bytes, lent for the call.
+    let (columns, data) = unsafe {
+        (
+            bytes_at(columns_ptr, columns_len),
+            bytes_at(data_ptr, data_len),
+        )
+    };
+    let (Some(columns @ [_, ..]), Some(data)) = (columns, data) else {
         return fail("result json needs columns");
-    }
-    let columns =
-        match decode_result_columns(slice::from_raw_parts(columns_ptr, columns_len as usize)) {
-            Ok(columns) => columns,
-            Err(err) => return fail(format!("result columns: {err:?}")),
-        };
-    let data: &[u8] = if data_len == 0 {
-        &[]
-    } else {
-        slice::from_raw_parts(data_ptr, data_len as usize)
+    };
+    let columns = match decode_result_columns(columns) {
+        Ok(columns) => columns,
+        Err(err) => return fail(format!("result columns: {err:?}")),
     };
     let json = match rows_json(&columns, data, row_cap) {
         Ok(json) => json,

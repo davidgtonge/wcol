@@ -17,7 +17,10 @@ use crate::program::compute::{
 };
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_SCAN};
 use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey};
-use crate::tasks::finalise::coordinator::{push_export_columns, read_export_columns, ExportColumn};
+use crate::tasks::finalise::coordinator::{
+    push_export_columns, push_export_format, read_export_columns, read_export_format, ExportColumn,
+    ExportFormat,
+};
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::tasks::scan::program::scanner::{
     chunk_columns, groups_footer, Dictionaries, ScanFooter, ScannerSettings, Unscannable,
@@ -28,7 +31,7 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_predicate::{Literal, Predicate};
 
-const SCAN_WIRE_VERSION: u8 = 5;
+const SCAN_WIRE_VERSION: u8 = 8;
 
 /// What one scan reads: its object, its row groups' chunks, the settings it was
 /// sized with, and the units of work it may claim.
@@ -373,7 +376,7 @@ pub enum RowSend {
     /// Parquet written here, on port 0, its file's `columns` the output's, in order. Non-empty
     /// `partition_columns` writes a file per value.
     Parquet {
-        row_group_rows: u32,
+        format: ExportFormat,
         columns: Vec<ExportColumn>,
         partition_columns: Vec<u32>,
     },
@@ -584,12 +587,12 @@ pub(crate) fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
                     }
                 }
                 RowSend::Parquet {
-                    row_group_rows,
+                    format,
                     columns,
                     partition_columns,
                 } => {
                     out.push(2);
-                    push_u32(out, *row_group_rows);
+                    push_export_format(out, *format);
                     push_export_columns(out, columns);
                     push_u32_list(out, partition_columns);
                 }
@@ -643,7 +646,7 @@ pub(crate) fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, LogicalWireEr
                     splits: read_list(cur, decode_literal_list)?,
                 },
                 2 => RowSend::Parquet {
-                    row_group_rows: read_u32(cur)?,
+                    format: read_export_format(cur)?,
                     columns: read_export_columns(cur)?,
                     partition_columns: read_list(cur, read_u32)?,
                 },

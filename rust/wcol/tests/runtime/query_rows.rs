@@ -1,18 +1,23 @@
-//! [`Query::rows`]: over the feature matrix's queries, an answer's rows are as many and under the
-//! same names as its JSON's, and each column holds what its type, given before the first row,
-//! says it does. `nodejs/test` compares the values.
+//! [`Query::rows`]: over the feature matrix's queries, an answer's rows are its JSON's, printed as
+//! their columns' types say, and each column holds what its type, given before the first row, says
+//! it does.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use serde_json::{Map, Value};
-use wcol::query::{Answer, Batch, Column, Limits, Query, Table, MAX_FILES};
+use serde::Deserialize;
+use serde_json::Value;
+use wcol::query::{Answer, Batch, Column, Limits, Query, Table};
 use wcol::run_native::{Executor, Threads};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{holds_null, OwnedColumn};
+use wcol_data::{holds_null, Entry, FloatVec, OwnedColumn};
+use wcol_exec::tasks::finalise::json::write_value;
+use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
 use wcol_plan::plan::ResultType;
 
-const THREADS: usize = 2;
+/// One, so that of rows that tie, a query's two runs keep the same.
+const THREADS: usize = 1;
 const LIMITS: Limits = Limits {
     scans: 2,
     memory: 1 << 30,
@@ -23,55 +28,116 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// `sql` over table `hits`, `file` under the repository's root.
-fn open(file: &str, sql: &str) -> WcolResult<Query> {
-    let table = Table {
-        name: "hits".into(),
-        files: vec![root().join(file)],
-        types: Map::new(),
-    };
-    Query::open(&table, sql, 0, LIMITS)
+/// Table `name` of `files` under the repository's root.
+fn table(name: &str, files: &[&str]) -> Table {
+    Table {
+        name: name.into(),
+        files: files.iter().map(|file| root().join(file)).collect(),
+        types: Vec::new(),
+    }
 }
 
+/// `sql` over table `hits`, one file.
+fn open(file: &str, sql: &str) -> WcolResult<Query> {
+    Query::open(&[table("hits", &[file])], sql, LIMITS)
+}
+
+fn json(query: &Query) -> WcolResult<Value> {
+    let ran = query.json(0, Executor::Threads(Threads::new(THREADS)))?;
+    Ok(serde_json::from_str(&ran.json).unwrap())
+}
+
+/// A line of `cases.jsonl`.
+#[derive(Deserialize)]
 struct Asked {
     id: String,
-    file: String,
     sql: String,
+    /// The one file of table `hits`, where `tables` names none.
+    #[serde(default)]
+    file: String,
+    #[serde(default)]
+    tables: BTreeMap<String, Vec<String>>,
 }
 
-/// Every query of the feature matrix over a small file. `nodejs/test` has those over `hits`.
+impl Asked {
+    fn open(&self) -> WcolResult<Query> {
+        if self.tables.is_empty() {
+            return open(&self.file, &self.sql);
+        }
+        let named = |(name, files): (&String, &Vec<String>)| {
+            table(name, &files.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let tables: Vec<Table> = self.tables.iter().map(named).collect();
+        Query::open(&tables, &self.sql, LIMITS)
+    }
+}
+
+/// Every query of the feature matrix over small files. `nodejs/test` has those over `hits`.
 fn queries() -> Vec<Asked> {
     let cases = root().join("tests/fixtures/features/cases.jsonl");
-    let case = |line| {
-        let case: Value = serde_json::from_str(line).unwrap();
-        let field = |name: &str| case[name].as_str().unwrap().to_string();
-        Asked {
-            id: field("id"),
-            file: field("file"),
-            sql: field("sql"),
-        }
-    };
     let cases = std::fs::read_to_string(cases).unwrap();
-    let cases = cases.lines().map(case);
-    cases.filter(|case| case.file != HITS).collect()
+    let cases = cases
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap());
+    cases.filter(|case: &Asked| case.file != HITS).collect()
 }
 
-/// The answer to `query`: its columns, how many rows it has, and a batch column that is not of
-/// its type, if any.
-fn rows(query: &Query) -> WcolResult<(Vec<Column>, usize, Option<String>)> {
-    let (mut columns, mut count, mut odd) = (Vec::new(), 0, None);
+/// The answer to `query`: its columns, its rows as the JSON has them, and a batch column that is
+/// not of its type, if any.
+fn rows(query: &Query) -> WcolResult<(Vec<Column>, Vec<Value>, Option<String>)> {
+    let (mut columns, mut rows, mut odd) = (Vec::new(), Vec::new(), None);
     query.rows(Threads::new(THREADS), &AtomicBool::new(false), |answer| {
         match answer {
             Answer::Columns(named) => columns = named,
             Answer::Rows(batch) => {
-                count += batch.rows;
+                rows.extend((0..batch.rows).map(|row| printed(&columns, &batch, row)));
                 let found = misfit(&columns, &batch);
                 odd = odd.take().or(found);
             }
         }
         Ok(())
     })?;
-    Ok((columns, count, odd))
+    Ok((columns, rows, odd))
+}
+
+/// Row `row` of `batch`, each value printed as its column's type says.
+fn printed(columns: &[Column], batch: &Batch, row: usize) -> Value {
+    let value = |(column, values): (&Column, &OwnedColumn)| {
+        let mut text = String::new();
+        match entry(values, row) {
+            Some(entry) => write_value(&mut text, entry, column.ty.print()).unwrap(),
+            None => return Value::Null,
+        }
+        serde_json::from_str(&text).unwrap()
+    };
+    columns.iter().zip(&batch.columns).map(value).collect()
+}
+
+fn entry(column: &OwnedColumn, row: usize) -> Option<Entry<'_>> {
+    let (nulls, entry) = match column {
+        OwnedColumn::I64 { values, nulls, .. } => {
+            let value = values.view().iter().nth(row).unwrap();
+            (nulls, Entry::Int(value))
+        }
+        OwnedColumn::F64 { values, nulls, .. } => {
+            let value = match values {
+                FloatVec::F64(values) => values[row],
+                FloatVec::F32(values) => values[row].into(),
+            };
+            (nulls, Entry::Float(value))
+        }
+        OwnedColumn::Utf8 {
+            offsets,
+            bytes,
+            nulls,
+            ..
+        } => {
+            let span = offsets[row] as usize..offsets[row + 1] as usize;
+            (nulls, Entry::Bytes(&bytes[span]))
+        }
+        OwnedColumn::DictId { .. } => panic!("a dictionary's ids"),
+    };
+    (nulls[row] != 0).then_some(entry)
 }
 
 fn misfit(columns: &[Column], batch: &Batch) -> Option<String> {
@@ -108,11 +174,7 @@ fn fits(ty: ResultType, column: &OwnedColumn, rows: usize) -> bool {
                 && held.all(|(valid, value)| *valid == 0 || (least..=most).contains(&value))
         }
         OwnedColumn::F64 { nulls, .. } => {
-            let float = matches!(
-                ty,
-                ResultType::Float32 | ResultType::Float64 | ResultType::ScaledFloat { .. }
-            );
-            float && nulls.len() == rows
+            matches!(ty, ResultType::Float32 | ResultType::Float64) && nulls.len() == rows
         }
         OwnedColumn::Utf8 { offsets, nulls, .. } => {
             let text = match ty {
@@ -140,28 +202,36 @@ enum Ended {
 use Ended::{Refused, Same, Wrong};
 
 fn run(asked: &Asked) -> Ended {
-    let Ok(query) = open(&asked.file, &asked.sql) else {
+    let Ok(query) = asked.open() else {
         return Refused;
     };
-    let json = query.json(Executor::Threads(Threads::new(THREADS)));
-    let (json, (columns, count, odd)) = match (json, rows(&query)) {
-        (Ok(json), Ok(rows)) => (json.json, rows),
+    let (json, (columns, rows, odd)) = match (json(&query), rows(&query)) {
+        (Ok(json), Ok(rows)) => (json, rows),
         (Err(json), Err(rows)) if json.class() == rows.class() => return Refused,
         (json, rows) => return Wrong(format!("JSON {:?}, rows {:?}", json.err(), rows.err())),
     };
     if let Some(odd) = odd {
         return Wrong(format!("a value that is not of {odd}"));
     }
-    let json: Value = serde_json::from_str(&json).unwrap();
     let names: Vec<&str> = columns.iter().map(|column| column.name.as_str()).collect();
     if json["columns"] != Value::from(names) {
         return Wrong(format!("columns {}, and {columns:?}", json["columns"]));
     }
-    let printed = json["rows"].as_array().unwrap().len();
-    match printed == count {
-        true => Same,
-        false => Wrong(format!("{count} rows, {printed} in the JSON")),
+    let [printed, rows] = [json["rows"].as_array().unwrap().clone(), rows].map(sorted);
+    if printed == rows {
+        return Same;
     }
+    let apart = printed.iter().zip(&rows).find(|(json, row)| json != row);
+    let (count, rows) = (rows.len(), printed.len());
+    Wrong(format!(
+        "{count} rows, {rows} in the JSON: {apart:?} of {columns:?}"
+    ))
+}
+
+/// Two runs may give the rows of a query without ORDER BY in two orders.
+fn sorted(mut rows: Vec<Value>) -> Vec<Value> {
+    rows.sort_by_cached_key(Value::to_string);
+    rows
 }
 
 #[test]
@@ -241,8 +311,7 @@ fn a_time_outside_the_day_is_refused() {
     ] {
         let file = format!("tests/fixtures/duckdb/parquet-testing/{file}");
         let query = open(&file, "SELECT * FROM hits").unwrap();
-        let json = query.json(Executor::Threads(Threads::new(THREADS)));
-        let (json, rows) = (json.err().unwrap(), rows(&query).err().unwrap());
+        let (json, rows) = (json(&query).unwrap_err(), rows(&query).unwrap_err());
         assert_eq!([json.class(), rows.class()], [ErrorClass::BadInput; 2]);
         assert_eq!(rows.as_str(), format!("{time} is not a time of day"));
         assert!(json.as_str().ends_with(rows.as_str()), "{json}");
@@ -253,29 +322,20 @@ fn a_time_outside_the_day_is_refused() {
 /// file that is not there is named.
 #[test]
 fn a_table_is_all_its_files() {
-    let table = |files: &[&str]| Table {
-        name: "t".into(),
-        files: files.iter().map(|file| root().join(file)).collect(),
-        types: Map::new(),
-    };
-    let count = |files: &[&str]| {
-        let query = Query::open(&table(files), "SELECT COUNT(*) FROM t", 0, LIMITS)?;
-        query.json(Executor::Threads(Threads::new(THREADS)))
+    let sum = |files: &[&str]| {
+        let query = Query::open(&[table("t", files)], "SELECT SUM(id) FROM t", LIMITS)?;
+        json(&query)
     };
     let tiny = "tests/fixtures/features/tiny.parquet";
-    let rows = |files: &[&str]| {
-        let json = count(files).unwrap().json;
-        let json: Value = serde_json::from_str(&json).unwrap();
-        json["rows"][0][0].as_u64().unwrap()
-    };
-    let one = rows(&[tiny]);
-    for files in [2, 5, MAX_FILES] {
-        assert_eq!(rows(&vec![tiny; files]), files as u64 * one);
+    let total = |files: &[&str]| sum(files).unwrap()["rows"][0][0].as_u64().unwrap();
+    let one = total(&[tiny]);
+    for files in [2, 5, MAX_STREAM_INPUT_PORTS] {
+        assert_eq!(total(&vec![tiny; files]), files as u64 * one);
     }
-    let many = count(&[tiny; MAX_FILES + 1]).err().unwrap();
+    let many = sum(&[tiny; MAX_STREAM_INPUT_PORTS + 1]).unwrap_err();
     assert_eq!(many.class(), ErrorClass::Refused);
     assert!(many.as_str().contains("a table of 129 files"), "{many}");
-    let missing = count(&[tiny, "none.parquet"]).err().unwrap();
+    let missing = sum(&[tiny, "none.parquet"]).unwrap_err();
     assert_eq!(missing.class(), ErrorClass::BadInput);
     assert!(missing.as_str().contains("none.parquet: "), "{missing}");
 }

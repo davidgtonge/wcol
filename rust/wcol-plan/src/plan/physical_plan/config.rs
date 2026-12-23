@@ -1,6 +1,7 @@
 //! Planner configuration and the reducer and node-count heuristics.
 
 use super::*;
+use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::reduce::program::SpillTarget;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,11 +23,11 @@ pub struct PhysicalPlannerConfig {
     pub memory: Option<usize>,
     /// How edges between different slots move.
     pub cross_slot: CrossSlot,
-    /// When set, the plan ends in a Parquet sink with this many rows per row group.
+    /// When set, the plan ends in a Parquet sink that writes this format.
     /// Placement follows the query: scan, filter, and projection sinks sit on the
     /// nodes; an aggregate, `ORDER BY`, or `LIMIT` sinks on the coordinator after
     /// that final step.
-    pub parquet_row_group_rows: Option<u32>,
+    pub parquet: Option<ExportFormat>,
     /// Output ordinals for `partitionBy`, in request order. Empty means one file
     /// per node. Non-empty is allowed only when every node already emits final
     /// rows. Aggregates, global `ORDER BY`, and `LIMIT` are rejected.
@@ -96,7 +97,7 @@ impl Default for PhysicalPlannerConfig {
             scans_memory: None,
             memory: None,
             cross_slot: CrossSlot::DoRpcWcs,
-            parquet_row_group_rows: None,
+            parquet: None,
             partition_columns: Vec::new(),
             min_bytes_per_node: 1,
             // Each scan is one input stream on a reducer, so this is also the scan ceiling.
@@ -180,6 +181,13 @@ impl PhysicalPlannerConfig {
         self.memory = Some(usize::try_from(memory).unwrap_or(usize::MAX));
     }
 
+    /// What each scan of a graph of rows alone may take, as such scans take turns
+    /// ([`ROW_SCAN_EIGHTHS`]): no scan is refused its floor for the scans beside it.
+    pub fn row_scan_memory(&self) -> Option<usize> {
+        self.memory
+            .map(|memory| memory / 8 * ROW_SCAN_EIGHTHS as usize)
+    }
+
     /// Size the plan to write its share of one table's files, `plans` writing it in turn: a graph
     /// that reads the table takes a scan for each file, and a JOIN may read it
     /// ([`MAX_SIDE_SCANS`]).
@@ -198,7 +206,10 @@ impl PhysicalPlannerConfig {
         if self.fetch_depth == 0 {
             return Err(PlanError::BadConfig);
         }
-        if self.parquet_row_group_rows == Some(0) {
+        if self
+            .parquet
+            .is_some_and(|format| format.row_group_rows == 0)
+        {
             return Err(PlanError::BadConfig);
         }
         if self.min_bytes_per_node == 0 || self.max_nodes == 0 {
@@ -238,7 +249,7 @@ fn shard_bytes() -> u64 {
         aggregates: Vec::new(),
         computed: Vec::new(),
         steps: vec![CoordinatorStep::Parquet {
-            target_row_group_rows: 1,
+            format: ExportFormat::plain(1),
             columns: Vec::new(),
         }],
     };
@@ -301,10 +312,12 @@ pub fn hash_reducer_count(
     Ok(reducers)
 }
 
+/// The most scans of a table: a task takes an input stream from each.
+pub const MAX_SCANS: u32 = wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS as u32;
+
 /// The most scans of either table of a JOIN: a join task takes an input stream from each scan of
 /// both.
-pub const MAX_SIDE_SCANS: u32 =
-    wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS as u32 / 2;
+pub const MAX_SIDE_SCANS: u32 = MAX_SCANS / 2;
 
 /// Who sizes a reducer's table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

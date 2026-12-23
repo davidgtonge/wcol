@@ -200,7 +200,6 @@ test('a failure says what kind it is', async () => {
 test('what cannot be asked is refused at once', async () => {
   const typed = (message) => ({ name: 'TypeError', message });
   assert.throws(() => query({}, 'SELECT 1'), typed(/one table/));
-  assert.throws(() => query({ a: 'a', b: 'b' }, 'SELECT 1'), typed(/one table/));
   assert.throws(() => query({ hits }, undefined), typed(/SQL/));
   assert.throws(() => query({ hits }, 'SELECT 1', { threads: 0 }), typed(/threads/));
   assert.throws(() => query({ hits }, 'SELECT 1', { memory: 1.5 }), typed(/memory/));

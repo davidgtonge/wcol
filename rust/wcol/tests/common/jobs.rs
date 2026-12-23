@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use std::time::Duration;
 
-use wcol::native_job::{self, run_job};
+use wcol::native_job::{self, run_job, NativeTable};
 use wcol::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::tasks::finalise::json::rows_json;
@@ -20,6 +20,7 @@ use wcol_exec::transport::stream_pool::{
 };
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
+use wcol_plan::plan::job::{source_type, PlannerHints};
 use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan, PlanRequest};
 use wcol_plan::plan::ExecutionPlan;
 
@@ -58,10 +59,10 @@ pub fn for_native(body: &str) -> String {
 /// scans of `batch_rows` rows.
 pub fn plan(body: &str, files: &[&[u8]], nodes: u32, batch_rows: u32) -> WcolResult<JobPlan> {
     let body = &for_native(body);
-    let (request, sources) = job_sources(body)?;
+    let (job, sources) = job_sources(body)?;
     assert_eq!(sources.len(), files.len());
     let footers: Vec<_> = files.iter().map(|file| footer(file)).collect();
-    plan_job(&request, &footers, nodes, batch_rows, None, None, body)
+    plan_job(&job, &footers, nodes, batch_rows, None, None)
 }
 
 pub fn job(body: &str, files: &[&[u8]], nodes: u32) -> JobPlan {
@@ -175,26 +176,48 @@ pub fn staged_answer(
     sql: &str,
     run: &FileRun<'_>,
 ) -> Result<String, (Failed, WcolError)> {
+    let tables = [(run.table, vec![path.to_path_buf()])];
+    staged_tables_answer(&tables, sql, run)
+}
+
+/// [`staged_answer`] of `sql` over `tables`, each its name and its files, in the order of their
+/// names; `run.types` are those of table `run.table`.
+pub fn staged_tables_answer<'a>(
+    tables: &[(&'a str, Vec<PathBuf>)],
+    sql: &str,
+    run: &FileRun<'_>,
+) -> Result<String, (Failed, WcolError)> {
     let planning = |err: WcolError| (Failed::Planning, err);
-    let file = File::open(path).map_err(|err| planning(err.to_string().into()))?;
-    let body = native_job::json_body(run.table, sql, 100_000, run.budget, &serde_json::Map::new());
-    let mut body: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let types = run
-        .types
-        .iter()
-        .map(|&(column, ty)| (column.into(), ty.into()));
-    body["sources"][run.table]["types"] = serde_json::Value::Object(types.collect());
-    let body = body.to_string();
+    let failed = |err: String| planning(err.into());
+    let paths = tables.iter().flat_map(|(_, paths)| paths);
+    let files = paths.map(|path| File::open(path).map_err(|err| failed(err.to_string())));
+    let files: Vec<File> = files.collect::<Result<_, _>>()?;
+    let footers = files.iter().map(native_job::footer);
+    let footers = footers.collect::<Result<_, _>>().map_err(failed)?;
+    let types = |name: &str| match name == run.table {
+        true => run.types,
+        false => &[],
+    };
+    let named = |(name, paths): &(&'a str, Vec<PathBuf>)| NativeTable {
+        name,
+        files: paths.len(),
+        types: (types(name).iter())
+            .map(|&(column, ty)| (column.into(), source_type(ty).expect("a source's type")))
+            .collect(),
+    };
+    let tables: Vec<_> = tables.iter().map(named).collect();
+    let hints = PlannerHints::native(run.budget);
+    let job = native_job::json_job(&tables, sql, 100_000, hints);
     let request = PlanRequest {
         max_nodes: run.nodes,
         batch_rows: run.batch_rows,
-        body: &body,
-        footers: vec![native_job::footer(&file).map_err(|err| planning(err.into()))?],
+        job,
+        footers,
         min_bytes_per_node: None,
         hash_reducers: run.hash_reducers,
     };
     let job = native_job::plan(&request).map_err(planning)?;
-    let sources = [Source::File(&file)];
+    let sources: Vec<_> = files.iter().map(Source::File).collect();
     let ran = run_job(&sources, &request, &job, run.executor, run.budget);
     Ok(ran.map_err(|err| (Failed::Running, err))?.json)
 }

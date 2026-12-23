@@ -20,8 +20,8 @@ for await (const row of query({ hits: 'hits.parquet' }, sql)) {
 }
 ```
 
-The first argument names the table. It can be one file or a list of files with the same columns:
-`{ hits: ['a.parquet', 'b.parquet'] }`. A query reads one table.
+The first argument names the tables. Each is one file or a list of files with the same columns:
+`{ orders: ['2025.parquet', '2026.parquet'], customers: 'customers.parquet' }`.
 
 Or from the shell, where the answer prints as JSON:
 
@@ -30,7 +30,9 @@ npx wcol visits.parquet 'SELECT COUNT(*) FROM visits' --table visits
 ```
 
 This is the `wcol` command that WCOL's releases have, with the same options. Without `--table`, the
-table is called `hits`.
+table is called `hits`. It can also read several tables and write Parquet files: see
+[its options](https://github.com/davidgtonge/wcol/blob/main/docs/command.md). Which SQL runs is in
+[the SQL reference](https://github.com/davidgtonge/wcol/blob/main/docs/sql.md).
 
 ## Reading an answer
 

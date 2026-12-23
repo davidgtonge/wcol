@@ -9,7 +9,7 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Rust toolchain
         working-directory: rust
@@ -17,12 +17,12 @@ jobs:
         run: |
           rustup show active-toolchain
           rustup target add wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
       - name: Binaryen (wasm-opt)
         run: sudo apt-get update && sudo apt-get install -y binaryen
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -39,9 +39,10 @@ jobs:
       # MODEL). The native default leaves it out: lint that build, and check it refuses a model.
       - name: Rust without k-means
         run: npm run test:rust:no-kmeans
-      # tests/native-reducer.test.ts runs this binary as its hash reducers.
-      - name: Native reducer
-        run: cd rust && cargo build -p wcol-reducer-server
+      # tests/native-reducer.test.ts runs the first as its hash reducers, and
+      # tests/docs-examples.test.ts the docs' examples on the second.
+      - name: Native reducer and command
+        run: cd rust && cargo build -p wcol-reducer-server && cargo build -p wcol --bin wcol
 
       - name: Build Wasm and Workers
         run: |
@@ -63,34 +64,34 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
       - working-directory: rust
-        run: cargo test --locked -p wcol --lib --bin wcol
+        run: cargo test --locked -p wcol --lib --bin wcol --test native_export
 
   # native_bench's work counters and instruction counts on the 500k sample, against
   # scripts/speed-gate-baseline.json (docs/speed-gate.md). Its own job, beside `check`.
   speed-gate:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Rust toolchain
         working-directory: rust
         run: rustup show active-toolchain
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
       - name: Valgrind
         run: sudo apt-get update && sudo apt-get install -y valgrind
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - name: Speed gate
         run: npm run gate:speed -- --instructions
       # What this run measured, in the baseline's form: the file to commit when a change is meant.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: speed-gate
@@ -109,16 +110,16 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Rust toolchain
         working-directory: rust
         run: rustup show active-toolchain
       # The bench workflow builds the same native_bench.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
           shared-key: native-bench-${{ matrix.arch }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm

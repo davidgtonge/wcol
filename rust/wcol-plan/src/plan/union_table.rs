@@ -4,6 +4,7 @@
 
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::sql_parser::{Expr, Ident, Query};
+use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
 use wcol_exec::tasks::finalise::json::Print;
@@ -54,7 +55,10 @@ fn union_column(
     let column = ExportColumn {
         physical,
         optional: table.optional || operand.optional,
-        date: table.date && operand.date,
+        logical: match table.logical == operand.logical {
+            true => table.logical,
+            false => Logical::None,
+        },
         ..table.clone()
     };
     Ok((column, *print))
@@ -75,7 +79,7 @@ pub(crate) fn cast_floats(
         return Ok(());
     }
     // Only its table says which column of a `*` is which.
-    if query.select.iter().any(|item| item.expr == Expr::Star) {
+    if query.select.iter().any(|item| item.expr.is_star()) {
         return Err(WcolError::new(
             ErrorClass::Refused,
             "a set operation of a * whose integers are floats in another of its queries",
@@ -126,7 +130,7 @@ mod tests {
             optional,
             physical,
             type_length: 0,
-            date: false,
+            logical: Logical::None,
         };
         (column, Print::Plain)
     }

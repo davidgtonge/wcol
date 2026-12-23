@@ -98,6 +98,7 @@ fn node_programs(
     let (read, _) = plan_late_read(
         &planned,
         &objects,
+        0,
         &picked,
         BATCH_ROWS,
         config,

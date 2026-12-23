@@ -11,7 +11,7 @@ use crate::plan::execution_graph::{
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
     lower_to_physical, row_id_column, rows_kept, ChunkMeta, Merge, ParquetMetadataCatalog,
-    PhysicalPlannerConfig, ScanPlan, Shape, Sink, WcolPhysicalPlan, WINDOW_BUFFERS,
+    PhysicalPlannerConfig, ScanPlan, Shape, Sink, WcolPhysicalPlan, MAX_SCANS, WINDOW_BUFFERS,
 };
 use crate::plan::refusal::Refusal;
 use crate::plan::result::{
@@ -384,8 +384,8 @@ fn size_groups(
 }
 
 /// Whether the scanner scans `logical`, a row query, in one pass with room for each page and
-/// dictionary bound: whether one node scanning every row group it reads gets the footer's
-/// bounds within the limit. A plan over more nodes needs no more on any node, and the node
+/// dictionary bound: whether one node an object, scanning every row group it reads of it, gets
+/// the footer's bounds within the limit. A plan over more nodes needs no more on any node, and the node
 /// holding the row group that needs the most needs as much. `false` too when the scanner cannot scan it, which
 /// planning the scan reports.
 pub(crate) fn scans_whole(
@@ -394,7 +394,12 @@ pub(crate) fn scans_whole(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<bool> {
-    let plan = lower_rows(logical, table, 1, config)?;
+    let nodes = (table.objects.len() as u32).clamp(1, MAX_SCANS);
+    let config = &PhysicalPlannerConfig {
+        max_nodes: nodes,
+        ..config.clone()
+    };
+    let plan = lower_rows(logical, table, nodes, config)?;
     // One pass returns rows, and a rows scan copies its dictionaries.
     let held = Dictionaries::Copied;
     let batch_rows = batch_kept(&plan, batch_rows);

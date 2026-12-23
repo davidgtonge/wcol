@@ -27,8 +27,8 @@ The sync budget is `WCOL_JOB_SYNC_MS` (10 s by default). With `0`, every job is 
 }
 ```
 
-- `sources` names the job's one table and maps it to its data: `{ "bucket", "key" }`, `{ "bucket", "keys": [...] }` (several objects with one schema, read as one table), one URL `{ "key": "https://..." }`, or several URLs `{ "keys": ["https://...", ...] }`. A prefix or a glob is not a source. `bucket` names an R2 binding: Workers have one, `output`. A source may also declare `"types": { "EventDate": "DATE", "EventTime": "TIMESTAMP_S" }`: a plain INT32 of days read as a DATE, a plain INT64 of seconds as a TIMESTAMP, as a view's casts would ([Column types](#column-types)).
-- `sql` is the query. What it may hold is under [Queries](#queries). It is optional for a Parquet export, which without it copies every row and column. `FROM` names the table in `sources`.
+- `sources` names the job's tables and maps each to its data: `{ "bucket", "key" }`, `{ "bucket", "keys": [...] }` (several objects with one schema, read as one table), one URL `{ "key": "https://..." }`, or several URLs `{ "keys": ["https://...", ...] }`. A prefix or a glob is not a source. `bucket` names an R2 binding: Workers have one, `output`. A source may also declare `"types": { "EventDate": "DATE", "EventTime": "TIMESTAMP_S" }`: a plain INT32 of days read as a DATE, a plain INT64 of seconds as a TIMESTAMP, as a view's casts would ([Column types](#column-types)).
+- `sql` is the query. What it may hold is under [Queries](#queries). It is optional for a Parquet export, which without it copies every row and column. `FROM` and `JOIN` name the tables in `sources`. A `CREATE MODEL`, and a Parquet export without `sql`, take one table.
 - `idempotencyKey` is optional. A repeated key with the same body returns the first job as `GET /jobs/{jobId}` does, with `"idempotent": true` (and a finished `json` job's rows under `result`), instead of starting another; with a different body it answers `409`.
 - `jobId` is optional and names the job (it must match `[A-Za-z0-9_-]{1,64}`, or the request gets `400`). Without it, the job id comes from `idempotencyKey`, or is random. Reusing a `jobId` with a different body answers `409`.
 
@@ -56,13 +56,15 @@ WCOL runs DuckDB's SQL and gives the answer DuckDB 2.0.1 gives, but for three [d
 
 ### `FROM` and joins
 
-A job has one source table, so a join is of that table with itself, or of queries that read it.
+A query may read any of the tables in the job's `sources`: in a join, a subquery, a set operation or a `WITH` query. Two tables' names may not differ by case alone, and a name may not start with `#`.
+
+A scan reads one file. On the native host a table takes a scan a file, at most 128, and each side of a join at most 64: a table of more files is refused. On the other hosts a table of more files than `maxNodes` is refused. Wide rows of a `LIMIT` are read back with at least one scan for each file that holds one of them, whatever `maxNodes` is, at most 128.
 
 Runs:
 
 - The table, a `WITH` query, or a query in brackets, `(SELECT …) AS t (a, b)`.
 - `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI JOIN … ON`, several in one query: native only. `ON` needs an equality of the two sides, and may add conditions with `AND`.
-- `INNER` and `LEFT JOIN` everywhere, where both sides group the table by the join's keys, or an inner join's one side selects only the one column it groups by.
+- `INNER` and `LEFT JOIN` everywhere, where both sides group one table by the join's keys, or an inner join's one side selects only the one column it groups by.
 - `CROSS JOIN` with a query of one row, or (native only) with an equality of the two sides in `WHERE`.
 
 Refused:

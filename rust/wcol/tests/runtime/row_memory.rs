@@ -15,7 +15,7 @@ use std::fs::File;
 use jobs::{hits_subset_path, table_answer, FileRun};
 use serde_json::{Map, Value};
 use wcol::native_job::{
-    footer, json_body, plan, run_job, run_job_on, task_kind, GraphRun, JobRun, Out,
+    footer, json_body, plan, run_job, run_job_on, task_kind, GraphRun, JobRun, NativeTable, Out,
 };
 use wcol::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_data::error::{ErrorClass, WcolResult};
@@ -50,7 +50,7 @@ const QUERIES: [(&str, usize); 5] = [
 fn run(sql: &str, nodes: u32, executor: Executor) -> Result<String, String> {
     let file = File::open(hits_subset_path()).unwrap();
     let footer = footer(&file).unwrap();
-    let body = json_body("hits", sql, ROW_CAP, None, &Map::new());
+    let body = json_body(&[NativeTable::one("hits")], sql, ROW_CAP, None, &Map::new());
     let request = PlanRequest {
         max_nodes: nodes,
         batch_rows: BATCH_ROWS,
@@ -126,7 +126,7 @@ fn a_merged_step_holds_its_parquet_sink_within_its_floor() {
     let file = File::open(hits_subset_path()).unwrap();
     let hints = serde_json::from_str(r#"{"hashReducers":4,"targetGroupBytes":65536}"#).unwrap();
     let rows = |sql: &str| -> Result<Value, String> {
-        let body = json_body("hits", sql, ROW_CAP, None, &hints);
+        let body = json_body(&[NativeTable::one("hits")], sql, ROW_CAP, None, &hints);
         let request = PlanRequest {
             max_nodes: 1,
             batch_rows: BATCH_ROWS,
@@ -169,7 +169,13 @@ fn answer_of(
     (executor, tasks): (Executor, Option<u32>),
 ) -> WcolResult<JobRun> {
     let file = File::open(hits_subset_path()).unwrap();
-    let body = json_body("hits", sql, ROW_CAP, budget, &Map::new());
+    let body = json_body(
+        &[NativeTable::one("hits")],
+        sql,
+        ROW_CAP,
+        budget,
+        &Map::new(),
+    );
     let request = PlanRequest {
         max_nodes: nodes,
         batch_rows: BATCH_ROWS,

@@ -55,7 +55,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use wcol::alloc_track;
 use wcol::footer_cache::{FooterCache, FOOTER_CACHE_BYTES};
-use wcol::native_job::{json_body, plan, run_job, GraphRun, Out};
+use wcol::native_job::{json_body, plan, run_job, GraphRun, NativeTable, Out};
 use wcol::run_native::{Executor, Memory, NativeRun, Order, Source, Threads};
 use wcol::usage::usage;
 use wcol_data::error::ErrorClass;
@@ -225,7 +225,13 @@ fn counted(
     sql: &str,
     args: &Args,
 ) -> Result<Counted, Map<String, Value>> {
-    let body = json_body("hits", sql, ROW_CAP, args.budget, &args.hints);
+    let body = json_body(
+        &[NativeTable::one("hits")],
+        sql,
+        ROW_CAP,
+        args.budget,
+        &args.hints,
+    );
     let footer = footers
         .footer(file)
         .map_err(|why| report("run failed", why))?;

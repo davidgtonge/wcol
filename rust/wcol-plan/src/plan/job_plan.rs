@@ -23,8 +23,8 @@ use crate::plan::output_plan::{
     OutputLayout, OutputPlan,
 };
 use crate::plan::physical_plan::{
-    CrossSlot, GroupBytes, PhysicalPlannerConfig, Tables, WcolPhysicalPlan, NATIVE_FETCH_DEPTH,
-    NATIVE_READS_AHEAD,
+    CrossSlot, GroupBytes, PhysicalPlannerConfig, Tables, WcolPhysicalPlan, MAX_SCANS,
+    NATIVE_FETCH_DEPTH, NATIVE_READS_AHEAD,
 };
 use crate::plan::query_dispatch::{
     parse_sql, plan_inlined, plan_logical_job, same_schema, sql_error, PlannedQuery,
@@ -34,6 +34,7 @@ use crate::plan::sql_parser::{inline, KMeansOptions, Names, Query, Reads};
 use crate::plan::subquery::{answer_subqueries, one_row, shift_sources, Answered, Sources};
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::program::row_id::MAX_SOURCES;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::{encode_result_columns, Print, ResultColumn};
 use wcol_parquet::physical_type::{INT32, INT64};
@@ -91,11 +92,8 @@ pub enum JobPlan {
 /// The parsed request and the objects whose footers [`plan_job`] needs, in order.
 pub fn job_sources(body: &str) -> WcolResult<(JobRequest, Vec<ObjectLocation>)> {
     let request = parse_job_request(body).map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
-    let sources = match &request {
-        JobRequest::Json { source, .. }
-        | JobRequest::Parquet { source, .. }
-        | JobRequest::CreateModel { source, .. } => source.locations.clone(),
-    };
+    let locations = |source: &NamedObject| source.locations.clone();
+    let sources = request.sources().iter().flat_map(locations).collect();
     Ok((request, sources))
 }
 
@@ -169,14 +167,13 @@ fn plan_steps(
         )),
         #[cfg(feature = "kmeans")]
         JobRequest::CreateModel {
-            source,
             query_sql,
             name,
             options,
             ..
         } => {
             use crate::plan::physical_plan::Shape;
-            let sources = job_tables(source, footers)?;
+            let sources = job_tables(request, footers)?;
             let names = Names::default();
             let written = parse_sql(query_sql, &names)?;
             let (query, items) = inline(&written, &[]).map_err(sql_error)?;
@@ -243,13 +240,8 @@ fn plan_steps(
                 options: options.clone(),
             })
         }
-        JobRequest::Json {
-            source,
-            sql,
-            row_cap,
-            ..
-        } => {
-            let mut sources = job_tables(source, footers)?;
+        JobRequest::Json { sql, row_cap, .. } => {
+            let mut sources = job_tables(request, footers)?;
             let late = Some(LateOutput::Rows);
             let next = next_graph(sql, &mut sources, steps, batch_rows, &config, late)?;
             let step = |exec, columns, group_bytes| JobPlan::StepJson {
@@ -289,7 +281,7 @@ fn plan_steps(
             };
             let objects = sources.objects(places.clone());
             let config = PhysicalPlannerConfig {
-                max_nodes: sources.nodes(&places, config.max_nodes),
+                max_nodes: sources.nodes(&places, config.max_nodes, MAX_SCANS, config.cross_slot),
                 ..config
             };
             let (mut exec, plan, columns) =
@@ -307,7 +299,6 @@ fn plan_steps(
             })
         }
         JobRequest::Parquet {
-            source,
             sql,
             bucket,
             prefix,
@@ -317,9 +308,8 @@ fn plan_steps(
             target_row_group_rows,
             ..
         } => {
-            let mut sources = job_tables(source, footers)?;
-            let footer = &footers[0];
-            let sql = export_sql(sql, &source.table);
+            let mut sources = job_tables(request, footers)?;
+            let sql = export_sql(sql, &request.sources()[0].table);
             // A top-k a JSON answer reads late is exported from the same two graphs. A
             // partitioned export of a top-k is refused below, as one pass refuses it.
             let late = partition_by.is_empty().then_some(LateOutput::Parquet {
@@ -371,13 +361,14 @@ fn plan_steps(
                 }
             };
             let objects = sources.objects(places.clone());
-            let rows = footers.iter().map(|footer| footer.rows).sum();
-            let bytes_per_row = 16u64.saturating_mul(footer.leaves.len().max(1) as u64);
+            let rows = objects.iter().map(|(_, footer)| footer.rows).sum();
+            let leaves = same_schema(&objects)?.leaves.len();
+            let bytes_per_row = 16u64.saturating_mul(leaves.max(1) as u64);
             let estimated = estimate_output_bytes(rows, 1_000_000, bytes_per_row);
             let workers =
                 workers_for_target_file(estimated, *target_file_bytes, max_nodes as usize) as u32;
             let mut config = PhysicalPlannerConfig {
-                max_nodes: sources.nodes(&places, workers.max(1)),
+                max_nodes: sources.nodes(&places, workers.max(1), MAX_SCANS, config.cross_slot),
                 parquet_row_group_rows: Some(*target_row_group_rows),
                 ..config
             };
@@ -498,8 +489,8 @@ fn next_graph(
     let table = one_table(&query)?;
     let places = sources.read(table)?;
     let (objects, numbers) = (sources.objects(places.clone()), sources.numbers(table));
-    // A late read reads the job's own table back, first among its sources.
-    let late = late.filter(|_| places.start == 0);
+    // A late read reads one of the job's own tables back, by row ids that name its sources.
+    let late = late.filter(|_| sources.is_own(&places) && places.end <= MAX_SOURCES as usize);
     let planned =
         plan_inlined(query, &items, same_schema(&objects)?, numbers).map_err(|err| match late {
             Some(_) => err,
@@ -509,17 +500,25 @@ fn next_graph(
     if let Some(LateOutput::Parquet { .. }) = late {
         check_exported(&planned.1)?;
     }
+    let config = &PhysicalPlannerConfig {
+        max_nodes: sources.nodes(&places, config.max_nodes, MAX_SCANS, config.cross_slot),
+        ..config.clone()
+    };
     // A step left after the nested queries' is the pick's: only a late read runs one.
     match (late, steps) {
         (Some(_), []) => match plan_late_pick(&planned, &objects, batch_rows, config)? {
-            Some((exec, plan, columns)) => {
+            Some((mut exec, plan, columns)) => {
+                shift_sources(&mut exec, places.start)?;
                 Ok(Next::Pick(exec, columns, plan.estimated_group_bytes))
             }
             None => Ok(Next::Query(planned, places)),
         },
         (Some(output), [picked]) => {
-            let (exec, columns) =
-                plan_late_read(&planned, &objects, picked, batch_rows, config, output)?;
+            let start = places.start;
+            let (mut exec, columns) = plan_late_read(
+                &planned, &objects, start, picked, batch_rows, config, output,
+            )?;
+            shift_sources(&mut exec, start)?;
             Ok(Next::ReadBack(exec, columns))
         }
         (None, []) => Ok(Next::Query(planned, places)),
@@ -608,23 +607,37 @@ fn finalizer_for_single_file_layout(
     OutputFinalizer::None
 }
 
-/// Planner object ids, in job-source order. One object keeps the table's name.
-fn object_ids(table: &str, footers: &[Arc<Plan>]) -> Result<Vec<String>, String> {
-    match footers.len() {
-        0 => Err("the job's table has no objects".into()),
-        1 => Ok(vec![table.to_string()]),
-        n => Ok((0..n).map(|index| format!("{table}#{index}")).collect()),
+/// Planner ids of a table's `objects`, in its order. One object keeps the table's name.
+fn object_ids(table: &str, objects: usize) -> Vec<String> {
+    match objects {
+        1 => vec![table.to_string()],
+        n => (0..n).map(|index| format!("{table}#{index}")).collect(),
     }
 }
 
-/// The job's table `source`, its objects `footers` with the columns it types read so, before
-/// any table step's.
-fn job_tables(source: &NamedObject, footers: &[Arc<Plan>]) -> WcolResult<Sources> {
-    let table = &source.table;
-    let ids = object_ids(table, footers).map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
-    let typed = |footer| typed_footer(footer, &source.types);
-    let footers: Vec<_> = footers.iter().map(typed).collect::<WcolResult<_>>()?;
-    Ok(Sources::new(table, ids, &footers))
+/// The tables of `request`, their objects `footers` in [`job_sources`] order, each table's
+/// columns read as it types them, before any table step's.
+fn job_tables(request: &JobRequest, footers: &[Arc<Plan>]) -> WcolResult<Sources> {
+    let mut sources = Sources::default();
+    let mut rest = footers;
+    for NamedObject {
+        table,
+        locations,
+        types,
+    } in request.sources()
+    {
+        let (own, after) = rest
+            .split_at_checked(locations.len())
+            .ok_or("fewer footers than the job has source objects")?;
+        rest = after;
+        let typed = own.iter().map(|footer| typed_footer(footer, types));
+        let typed = typed.collect::<WcolResult<_>>()?;
+        sources.add_own(table, object_ids(table, own.len()), typed);
+    }
+    if !rest.is_empty() {
+        return Err("more footers than the job has source objects".into());
+    }
+    Ok(sources)
 }
 
 /// `footer` with each column `types` names read as its type: a DATE of an INT32, a TIMESTAMP

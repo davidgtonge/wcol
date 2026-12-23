@@ -194,7 +194,7 @@ fn output_bytes(output: &ScanOutput) -> usize {
             vec_bytes(combines) + each.sum::<usize>()
         }
         ScanOutput::Rows(rows) => {
-            let top_k = rows.top_k.as_ref().map_or(0, |top| vec_bytes(&top.keys));
+            let keys = rows.top_k().map_or(0, |top| vec_bytes(&top.keys));
             let send = match &rows.send {
                 RowSend::Coordinator => 0,
                 #[cfg(feature = "kmeans")]
@@ -218,7 +218,7 @@ fn output_bytes(output: &ScanOutput) -> usize {
                     vec_bytes(columns) + names.sum::<usize>() + vec_bytes(partition_columns)
                 }
             };
-            vec_bytes(&rows.columns) + top_k + send
+            vec_bytes(&rows.columns) + keys + send
         }
     }
 }
@@ -247,7 +247,7 @@ impl ScanOutput {
     /// their dictionaries, and combines are done with each batch.
     pub fn dictionaries(&self) -> Dictionaries {
         match self {
-            Self::Rows(rows) if rows.top_k.is_none() => Dictionaries::Copied,
+            Self::Rows(rows) if rows.top_k().is_none() => Dictionaries::Copied,
             Self::Rows(_) | Self::Combine(_) => Dictionaries::Lent,
         }
     }
@@ -327,11 +327,29 @@ pub struct Combine {
 pub struct Rows {
     /// The columns copied out of a lent batch, in order: the one copy of a row.
     pub columns: Vec<u32>,
-    /// Then only the first `n` rows in `keys`' order.
-    pub top_k: Option<TopK>,
+    pub keep: Keep,
     pub send: RowSend,
 }
 
+impl Rows {
+    pub fn top_k(&self) -> Option<&TopK> {
+        match &self.keep {
+            Keep::Top(top) => Some(top),
+            Keep::All | Keep::Any(_) => None,
+        }
+    }
+}
+
+/// Which of the rows that pass its filter a rows output sends.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Keep {
+    All,
+    /// The first this many it comes to, whichever they are: its scan then ends, reading no more.
+    Any(u64),
+    Top(TopK),
+}
+
+/// The first `n` rows in `keys`' order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TopK {
     pub keys: Vec<SortKey>,
@@ -543,12 +561,16 @@ pub(crate) fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
         ScanOutput::Rows(rows) => {
             out.push(1);
             push_u32_list(out, &rows.columns);
-            match &rows.top_k {
-                None => out.push(0),
-                Some(top_k) => {
+            match &rows.keep {
+                Keep::All => out.push(0),
+                Keep::Top(top) => {
                     out.push(1);
-                    push_u64(out, top_k.n);
-                    push_sort_keys(out, &top_k.keys);
+                    push_u64(out, top.n);
+                    push_sort_keys(out, &top.keys);
+                }
+                Keep::Any(n) => {
+                    out.push(2);
+                    push_u64(out, *n);
                 }
             }
             match &rows.send {
@@ -605,12 +627,13 @@ pub(crate) fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, LogicalWireEr
         }
         1 => {
             let columns = read_list(cur, read_u32)?;
-            let top_k = match read_u8(cur)? {
-                0 => None,
-                1 => Some(TopK {
+            let keep = match read_u8(cur)? {
+                0 => Keep::All,
+                1 => Keep::Top(TopK {
                     n: read_u64(cur)?,
                     keys: read_list(cur, decode_sort_key)?,
                 }),
+                2 => Keep::Any(read_u64(cur)?),
                 _ => return Err(LogicalWireError::UnknownTag),
             };
             let send = match read_u8(cur)? {
@@ -639,7 +662,7 @@ pub(crate) fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, LogicalWireEr
             };
             ScanOutput::Rows(Rows {
                 columns,
-                top_k,
+                keep,
                 send,
             })
         }

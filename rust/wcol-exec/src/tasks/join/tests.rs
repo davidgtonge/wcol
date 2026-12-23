@@ -2,7 +2,7 @@ use super::*;
 use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::stream_program::{plan_operator, OP_JOIN};
 use crate::tasks::scan::combine::{route, RowHashes};
-use crate::tasks::scan::program::{RowSend, Rows, ScanOutput};
+use crate::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput};
 use crate::tasks::scan::task::Written;
 use crate::testutil::{drive_pool_growing, SLOT_BYTES};
 use crate::transport::spill::RunParts;
@@ -56,7 +56,7 @@ fn program(build_ports: u32, probe_ports: u32, batch_rows: u32, send: RowSend) -
         filter: Vec::new(),
         output: ScanOutput::Rows(Rows {
             columns: vec![0, 1, 2, 3],
-            top_k: None,
+            keep: Keep::All,
             send,
         }),
     }
@@ -258,7 +258,7 @@ fn of_kind(mut program: JoinProgram, kind: JoinKind, residual: bool) -> JoinProg
     if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
         program.output = ScanOutput::Rows(Rows {
             columns: vec![0, 1],
-            top_k: None,
+            keep: Keep::All,
             send: RowSend::Coordinator,
         });
     }

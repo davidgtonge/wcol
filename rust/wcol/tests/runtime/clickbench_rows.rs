@@ -236,7 +236,7 @@ fn assert_sort_key_survives_until_project(
             panic!("a row scan combines");
         };
         assert!(
-            rows.top_k.as_ref().is_some_and(|top| by_key(&top.keys)),
+            rows.top_k().is_some_and(|top| by_key(&top.keys)),
             "scan top-k dropped {key}"
         );
         assert!(

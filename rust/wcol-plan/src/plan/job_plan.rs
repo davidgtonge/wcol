@@ -540,12 +540,12 @@ fn keep_resident(
     program: &mut TaskProgram,
     kmeans: wcol_exec::kernels::kmeans::KMeansConfig,
 ) -> Result<(), String> {
-    use wcol_exec::tasks::scan::program::{RowSend, Rows, ScanOutput};
+    use wcol_exec::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput};
     let TaskProgram::Scan(scan) = program else {
         return Err("a model reads its rows with scan tasks".into());
     };
     let ScanOutput::Rows(Rows {
-        top_k: None,
+        keep: Keep::All,
         send: send @ RowSend::Coordinator,
         ..
     }) = &mut scan.output

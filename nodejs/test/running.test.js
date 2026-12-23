@@ -6,10 +6,11 @@ import { writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { setTimeout as sleep } from 'node:timers/promises';
+import { setImmediate as soon, setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { query, WcolError } from '../index.js';
+import { addon } from '../native.js';
 import { HITS, TINY } from './files.js';
 import { collect, held, parquetFiles, threads, within } from './process.js';
 
@@ -93,6 +94,26 @@ test('an abort ends a query with its reason', async () => {
   };
   await assert.rejects(reading(), reason);
   assert.ok(rows > 0 && rows < 1_000_000);
+  await assertQuiet(idle);
+});
+
+test('an abort while the reader is busy ends its next read at once', async (t) => {
+  // The query is heard no more after its first batch, so that only the abort can end the read.
+  const { start } = addon;
+  t.mock.method(addon, 'start', (request, on) => {
+    // A read that did not end would keep this process up.
+    t.after(() => on('ended'));
+    let quiet = false;
+    return start(request, (...event) => {
+      if (!quiet) on(...event);
+      quiet ||= event[0] === 'batch';
+    });
+  });
+  const [reason, reader] = [new Error('enough'), new AbortController()];
+  const batches = long({ signal: reader.signal }).columns();
+  assert.equal((await batches.next()).done, false);
+  reader.abort(reason);
+  await assert.rejects(Promise.race([batches.next(), soon()]), reason);
   await assertQuiet(idle);
 });
 

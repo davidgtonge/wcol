@@ -93,8 +93,8 @@ to run, and the other forms of `--output`.
 **Memory does not depend on the file's size, but for the footer.** A scan holds its two buffers,
 and the writer one row group, which gets smaller with the budget. The footer lists each column of
 each row group, and is held until the end. At a limit of 96 MB it was 1.9 MB for 8 million rows of
-105 columns. At that rate ClickBench's 100 million rows would make about 24 MB: a file of that size
-has not been converted under a limit.
+105 columns, the largest conversion tried. By that rate, ClickBench's 100 million rows would make a
+footer of about 24 MB. That is an estimate, not a measurement.
 
 ### How little memory
 
@@ -111,9 +111,9 @@ chose its own budget, three quarters of the limit.
 | 1,189 MB | 8,000,000 | 4 | 40 MB | 25 MiB | 64 MB |
 
 With four threads only 96 and 64 MB were tried. On one thread, the command stops below these limits
-with an error that names the budget. DuckDB 2.0.1 on one thread, with its `memory_limit` at three fifths of the
-limit, needed more than 96 MB and at most 192 MB for the 1,189 MB file, and more than 384 MB and at
-most 768 MB for the 6,350 MB one.
+with an error that names the budget. DuckDB 2.0.1 on one thread, with its `memory_limit` at three
+fifths of the limit, needed more than 96 MB and at most 192 MB for the 1,189 MB file, and more than
+384 MB and at most 768 MB for the 6,350 MB one.
 
 **One machine stopped some of these.** The table is from x86-64 (Xeon 6975P-C). On an arm64
 Neoverse-N2, the kernel killed conversions for going over the limit:
@@ -121,7 +121,7 @@ Neoverse-N2, the kernel killed conversions for going over the limit:
 - 105 columns on four threads at 96 MB: the files of 2 and 8 million rows. One thread worked at 96
   and 80 MB for every size.
 - 4 columns and 8 million rows: at 96, 64, 56, 48 and 40 MB on one thread, and at 64 MB on four.
-  80 MB on one thread and 96 MB on four worked, and for 2 million rows so did every limit from 40 MB.
+  80 MB on one thread and 96 MB on four worked. For 2 million rows every limit from 40 MB worked.
 
 The cause is not known. The command's own memory was 32 and 33 MiB in the two kills that reported
 it. The rest may be written pages that wait for the disk, which the kernel cannot drop, but no run

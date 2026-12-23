@@ -31,7 +31,9 @@ use wcol_exec::transport::stream_pool::{
 };
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
-use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_next, JobPlan, PlanRequest};
+use wcol_plan::plan::job_plan::{
+    job_sources, plan_job, plan_next, plan_rows, JobPlan, PlanRequest,
+};
 use wcol_plan::plan::{
     concat_program_from_footers, ExecutionPlan, ExecutionTask, RootOutputKind, TableFile,
     TaskProgram,
@@ -83,6 +85,41 @@ fn scan_sends(exec: &ExecutionPlan) -> Vec<wcol_exec::tasks::scan::program::RowS
             ScanOutput::Combine(_) => panic!("a scan combines"),
         })
         .collect()
+}
+
+/// The steps of the root of `sql` over the hits sample, as rows.
+fn rows_root_steps(sql: &str) -> Vec<CoordinatorStep> {
+    use wcol::native_job::{json_job as native_job, NativeTable};
+    use wcol_plan::plan::job::PlannerHints;
+
+    let request = PlanRequest {
+        max_nodes: 2,
+        batch_rows: 1024,
+        job: native_job(&[NativeTable::one("t")], sql, 0, PlannerHints::native(None)),
+        files: vec![TableFile::Parquet(footer(&hits_subset()))],
+        iceberg: Vec::new(),
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    };
+    let JobPlan::Json { exec, .. } = plan_rows(&request, &[]).unwrap() else {
+        panic!("one graph gives the rows");
+    };
+    root_steps(&exec)
+}
+
+/// Rows whose scans send just the columns asked for need no step at the root, whatever their
+/// order, so their frames pass on whole. A column only a sort reads leaves there.
+#[test]
+fn a_root_projects_only_columns_its_scans_send_besides_the_answers() {
+    for sql in [
+        "SELECT UserID, EventTime, RegionID FROM t",
+        "SELECT UserID, UserID AS u, EventTime FROM t WHERE RegionID = 229",
+    ] {
+        assert_eq!(rows_root_steps(sql), [], "{sql}");
+    }
+    let sorted = rows_root_steps("SELECT UserID FROM t ORDER BY EventTime");
+    let projects = |step: &CoordinatorStep| matches!(step, CoordinatorStep::Project(_));
+    assert!(sorted.iter().any(projects), "{sorted:?}");
 }
 
 /// How many of `exec`'s tasks run a scan program.

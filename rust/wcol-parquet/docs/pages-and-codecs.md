@@ -98,8 +98,8 @@ Snappy, so the C toolchain was accepted, and libzstd is used through `zstd-sys` 
 - **Checksums** are verified when a frame has one (DuckDB writes none), as `Checksum`. A frame
   of another size than its page is `PageSize`; anything else libzstd rejects is `Zstd`. After an
   error libzstd's state is undefined, so it is not called again until the next page resets it.
-- **One feature,** `zstd`, as gzip is: on by default in the crate and in native builds, opt-in for
-  the node Wasm, whose C needs a clang with the WebAssembly backend (`README.md`).
+- **One feature,** `zstd`, as gzip is: on by default in the crate, in native builds and, since
+  2026-12-23, in both Wasm modules, whose C needs a clang with the WebAssembly backend (`README.md`).
 
 ## Decisions for review
 

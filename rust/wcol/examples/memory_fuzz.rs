@@ -395,7 +395,7 @@ impl Table {
             optional: ["k", "j", "s"].contains(&name),
             physical,
             type_length: 0,
-            date: false,
+            logical: wcol_data::catalog::Logical::None,
         };
         let schema = vec![
             column("id", 2),
@@ -477,7 +477,7 @@ impl Table {
 /// that no two rows tie on.
 fn query(rng: &mut Rng) -> String {
     let filter = filter(rng);
-    match rng.below(9) {
+    match rng.below(11) {
         0..=2 => {
             let keys = keys(rng);
             let aggregates = aggregates(rng);
@@ -524,6 +524,39 @@ fn query(rng: &mut Rng) -> String {
                 "WITH g AS (SELECT {keys}, COUNT(*) AS c, MAX(id) AS m FROM t{filter} GROUP BY {keys}) \
                  SELECT c, COUNT(*) AS n, SUM(m) AS m FROM g GROUP BY c"
             )
+        }
+        8 => {
+            // Rows with their text on both sides, `id` a row's own, so no more rows than the file.
+            let join = rng.of(&["JOIN", "LEFT JOIN"]);
+            format!(
+                "SELECT a.id, a.s AS s, b.s AS t, b.v AS v FROM t a \
+                 {join} (SELECT * FROM t{filter}) b ON a.id = b.id ORDER BY a.id LIMIT {}",
+                rng.between(1, 100_000)
+            )
+        }
+        9 => {
+            // A few rows, long texts among them, each joined to a good part of the file.
+            let few = format!(
+                "(SELECT * FROM t WHERE id < {} AND LENGTH(s) > {})",
+                rng.between(1, 1000),
+                rng.of(&["100", "1000", "8000"])
+            );
+            let from = match rng.below(2) {
+                0 => format!("t a LEFT JOIN {few} b"),
+                _ => format!("{few} b JOIN t a"),
+            };
+            let on = format!("a.id % {m} = b.id % {m}", m = rng.between(1, 8));
+            match rng.below(2) {
+                0 => format!(
+                    "SELECT a.id, b.id AS i, b.s AS s FROM {from} ON {on} \
+                     ORDER BY a.id, i LIMIT {}",
+                    rng.between(1, 1000)
+                ),
+                _ => format!(
+                    "SELECT a.d, COUNT(*) AS c, SUM(LENGTH(b.s)) AS n FROM {from} \
+                     ON {on} GROUP BY a.d"
+                ),
+            }
         }
         _ => {
             let key = rng.of(&["k", "j", "s", "id"]);

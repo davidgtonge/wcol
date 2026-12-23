@@ -1,9 +1,9 @@
 //! Correlated subqueries that do not fuse with the query that reads them, as a hash join of what
 //! it reads with the rows they read: a value's as a LEFT JOIN of its aggregates by their keys
 //! ([`beside`]), an EXISTS as a SEMI JOIN, and NOT EXISTS an ANTI JOIN, of the rows' distinct keys
-//! ([`exists_joins`]), the joins of a query with several nested ([`joins_apart`]). Pure rewrites, one rule each, which [`super::unnest`] applies after those
-//! that need no join. A set `IN` tests that is too large to list is joined so too, once its size
-//! is known ([`set_joined`]).
+//! ([`exists_joins`]), several of them nested ([`joins_apart`]). Pure rewrites, one rule each,
+//! which [`super::unnest`] applies after those that need no join. A set `IN` tests that is too
+//! large to list is joined so too, once its size is known ([`set_joined`]).
 
 use super::fuse::{conjunction, conjuncts, fuse, Branch, Keep, Nulls};
 use super::inline::grouped;

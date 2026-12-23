@@ -35,8 +35,9 @@ use crate::plan::subquery::{answer_subqueries, one_row, shift_sources, Answered,
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::row_id::MAX_SOURCES;
-use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportFormat};
 use wcol_exec::tasks::finalise::json::{encode_result_columns, Print, ResultColumn};
+use wcol_parquet::codec::Codec;
 use wcol_parquet::physical_type::{INT32, INT64};
 use wcol_parquet::Plan;
 
@@ -302,9 +303,11 @@ pub fn plan_next(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
             let sql = export_sql(sql, &job.request.sources()[0].table);
             // A top-k a JSON answer reads late is exported from the same two graphs. A
             // partitioned export of a top-k is refused below, as one pass refuses it.
-            let late = partition_by.is_empty().then_some(LateOutput::Parquet {
-                target_row_group_rows: *target_row_group_rows,
-            });
+            let format = ExportFormat {
+                row_group_rows: *target_row_group_rows,
+                codec: export_codec(config.cross_slot),
+            };
+            let late = (partition_by.is_empty()).then_some(LateOutput::Parquet(format));
             let next = next_graph(&sql, &mut sources, steps, batch_rows, &config, late)?;
             let step = |exec, columns, group_bytes| JobPlan::StepParquet {
                 exec,
@@ -359,7 +362,7 @@ pub fn plan_next(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
                 workers_for_target_file(estimated, *target_file_bytes, max_nodes as usize) as u32;
             let mut config = PhysicalPlannerConfig {
                 max_nodes: sources.nodes(&places, workers.max(1), MAX_SCANS, config.cross_slot),
-                parquet_row_group_rows: Some(*target_row_group_rows),
+                parquet: Some(format),
                 ..config
             };
             let place = |config: &PhysicalPlannerConfig| {
@@ -488,7 +491,7 @@ fn next_graph(
             None => err.context("sql"),
         })?;
     // Before the pick runs, not once its rows are to be written.
-    if let Some(LateOutput::Parquet { .. }) = late {
+    if let Some(LateOutput::Parquet(_)) = late {
         check_exported(&planned.1)?;
     }
     let config = &PhysicalPlannerConfig {
@@ -912,6 +915,15 @@ pub fn plan_job_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
     )?))
 }
 
+/// What a job's exported files are compressed with. The native host writes them to a disk, where
+/// Snappy makes ClickBench's hits six times smaller; on Workers they stay as they were, plain.
+fn export_codec(cross_slot: CrossSlot) -> Codec {
+    match cross_slot {
+        CrossSlot::Thread => Codec::Snappy,
+        CrossSlot::DoRpcWcs | CrossSlot::DoFetchWcs => Codec::Uncompressed,
+    }
+}
+
 fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints) {
     if let Some(enabled) = hints.group_spill {
         config.hash_aggregate.group_spill_enabled = enabled;
@@ -1059,6 +1071,18 @@ mod tests {
         assert_eq!(tables(r#"{"host":"native"}"#), Tables::HostShare);
         let fixed = r#"{"host":"native","targetGroupBytes":2048}"#;
         assert_eq!(tables(fixed), Tables::Planned);
+    }
+
+    /// Workers' files stay as they are, uncompressed.
+    #[test]
+    fn only_a_native_hosts_export_is_compressed() {
+        let codec = |body: &str| {
+            let mut config = PhysicalPlannerConfig::default();
+            hint(&mut config, body).unwrap();
+            export_codec(config.cross_slot)
+        };
+        assert_eq!(codec(r#"{"host":"native"}"#), Codec::Snappy);
+        assert_eq!(codec("{}"), Codec::Uncompressed);
     }
 
     #[test]

@@ -576,6 +576,7 @@ fn many_rows() -> Vec<u8> {
     let config = ParquetEncodeConfig {
         max_row_group_rows: ROWS as usize,
         max_row_groups: 64,
+        ..ParquetEncodeConfig::default()
     };
     let mut encode = ParquetEncode::open_typed(vec![column], config).unwrap();
     let mut file = Vec::new();

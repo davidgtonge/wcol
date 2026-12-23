@@ -15,7 +15,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
 use wcol_exec::program::types::{AggKind, Apply, GroupValue, Operand, Window, WindowFunction};
 use wcol_exec::program::types::{SortKey, SortTarget};
-use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
+use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn, ExportFormat};
 use wcol_exec::tasks::finalise::json::{Print, ResultColumn};
 
 /// Result columns for `plan` under the frontend's `SELECT` list `output`. An aggregate's row
@@ -137,11 +137,11 @@ pub fn row_file(
     windows: &[Window],
     results: &[ResultColumn],
 ) -> WcolResult<Option<CoordinatorStep>> {
-    let Sink::Parquet { row_group_rows } = sink else {
+    let Sink::Parquet(format) = sink else {
         return Ok(None);
     };
     Ok(Some(CoordinatorStep::Parquet {
-        target_row_group_rows: row_group_rows,
+        format,
         columns: row_export(catalog, windows, results)?,
     }))
 }
@@ -253,7 +253,7 @@ pub fn export_steps(
     merge: &Merge,
     columns: &[ResultColumn],
     catalog: &[CatalogColumn],
-    target_row_group_rows: u32,
+    format: ExportFormat,
 ) -> WcolResult<Vec<CoordinatorStep>> {
     let (group_by, aggregates) = (&merge.aggregate.group_by, &merge.aggregate.aggregates);
     let mut steps = finalize_steps(merge)?;
@@ -339,7 +339,7 @@ pub fn export_steps(
         columns.iter().map(|c| c.column).collect(),
     ));
     steps.push(CoordinatorStep::Parquet {
-        target_row_group_rows,
+        format,
         columns: export,
     });
     Ok(steps)

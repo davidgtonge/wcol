@@ -7,11 +7,12 @@ mod footer;
 
 use compact_parquet_thrift::encode::{
     scratch_len, write_magic, write_row_group, ChunkPlace, Column, ColumnValues, EncodeError,
-    UNCOMPRESSED,
 };
 
 use wcol_data::catalog::Logical;
 use wcol_data::{DictEntries, Entry, OwnedWcolBatch, WcolColumn};
+
+use crate::codec::Codec;
 
 pub use footer::FileFooter;
 
@@ -37,10 +38,15 @@ const MAX_ROW_GROUP_VALUE_BYTES: usize = 2 << 20;
 /// What a held byte array takes besides its bytes: its end, and its slice as it is encoded.
 const BYTE_ARRAY_OVERHEAD: usize = size_of::<usize>() + size_of::<&[u8]>();
 
+/// Slots of the table Snappy finds repeats with: a page of 64 KiB, its window, fills it.
+const SNAPPY_SLOTS: usize = 1 << 14;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParquetEncodeConfig {
     pub max_row_group_rows: usize,
     pub max_row_groups: usize,
+    /// What the pages are compressed with: Snappy, or nothing.
+    pub codec: Codec,
 }
 
 impl Default for ParquetEncodeConfig {
@@ -48,6 +54,7 @@ impl Default for ParquetEncodeConfig {
         Self {
             max_row_group_rows: 8192,
             max_row_groups: 256,
+            codec: Codec::Uncompressed,
         }
     }
 }
@@ -57,6 +64,7 @@ impl ParquetEncodeConfig {
     pub const FULL_FILE: Self = Self {
         max_row_group_rows: 65_536,
         max_row_groups: 8_192,
+        codec: Codec::Uncompressed,
     };
 }
 
@@ -87,6 +95,9 @@ impl ParquetEncode {
         }
         if config.max_row_group_rows == 0 || config.max_row_groups == 0 {
             return Err("row group limits must be positive".to_string());
+        }
+        if !matches!(config.codec, Codec::Uncompressed | Codec::Snappy) {
+            return Err(format!("the writer has no {:?}", config.codec));
         }
         for column in &schema {
             if !matches!(column.physical, 0 | 1 | 2 | 4 | 5 | 6 | 7) {
@@ -217,7 +228,7 @@ impl ParquetEncode {
         let chunks = (held.into_iter().zip(&self.schema))
             .map(|(held, schema)| held.into_chunk(schema))
             .collect::<Result<Vec<_>, _>>()?;
-        self.out.write_group(&self.schema, &chunks, rows)
+        (self.out).write_group(&self.schema, &chunks, rows, self.config.codec)
     }
 
     /// Write the last row group and the footer.
@@ -520,7 +531,6 @@ struct FileOut {
     /// Sized by the first row group that needs it: a typed sink of short rows never needs the
     /// full-group worst case, and a shard export opens before its first row.
     page_scratch: Vec<u8>,
-    snappy_table: Vec<u32>,
 }
 
 impl FileOut {
@@ -544,6 +554,7 @@ impl FileOut {
         schema: &[ParquetSinkColumn],
         chunks: &[Chunk],
         rows: usize,
+        codec: Codec,
     ) -> Result<(), String> {
         let num_rows = i64::try_from(rows).map_err(|_| "row count overflow")?;
         let slices: Vec<_> = chunks.iter().map(|chunk| chunk.values.slices()).collect();
@@ -557,13 +568,17 @@ impl FileOut {
                 Ok(Column {
                     name: &schema.name,
                     rows,
-                    codec: UNCOMPRESSED,
+                    codec: codec.code(),
                     present: schema.optional.then_some(&chunk.present[..]),
                     values,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
         let mut places = vec![ChunkPlace::default(); columns.len()];
+        let mut snappy_table = match codec {
+            Codec::Snappy => vec![0; SNAPPY_SLOTS],
+            _ => Vec::new(),
+        };
         // Doubled on each retry. The page scratch holds the widest column; the group holds
         // every column, so it is the sum of their needs, not the widest one times the count.
         for slack in (0..6).map(|retry| 1usize << retry) {
@@ -577,7 +592,7 @@ impl FileOut {
             }
             let room = needs.into_iter().fold(4096, usize::saturating_add);
             let written = queue(&mut self.pending, room, |out| {
-                let (scratch, table) = (&mut self.page_scratch, &mut self.snappy_table);
+                let (scratch, table) = (&mut self.page_scratch, &mut snappy_table);
                 write_row_group(out, num_rows, &columns, &mut places, scratch, table)
             })?;
             let Some(len) = written else { continue };
@@ -589,7 +604,7 @@ impl FileOut {
                 place.data_page_offset += start;
                 place.dictionary_page_offset = place.dictionary_page_offset.map(|at| at + start);
             }
-            return self.footer.push(schema, UNCOMPRESSED, num_rows, &places);
+            return self.footer.push(schema, codec.code(), num_rows, &places);
         }
         Err("parquet row group did not fit the encode buffer".to_string())
     }

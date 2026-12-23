@@ -10,6 +10,7 @@ use std::process::Command;
 use temp::TempPath;
 use wcol_data::catalog::Logical;
 use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
+use wcol_parquet::codec::Codec;
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
@@ -304,9 +305,16 @@ fn duckdb_column(path: &Path, name: &str, float: bool) -> Option<Vec<String>> {
 
 #[test]
 fn typed_sink_round_trips_every_physical_type() {
+    for codec in [Codec::Uncompressed, Codec::Snappy] {
+        round_trips_every_physical_type(codec);
+    }
+}
+
+fn round_trips_every_physical_type(codec: Codec) {
     let config = ParquetEncodeConfig {
         max_row_group_rows: 2,
         max_row_groups: 8,
+        codec,
     };
     let mut enc = ParquetEncode::open_typed(schema(), config).unwrap();
     let bytes = encode_file(&mut enc, vec![sample_batch()]).unwrap();
@@ -335,6 +343,7 @@ fn typed_sink_round_trips_every_physical_type() {
     assert_eq!(groups.iter().filter(|group| **group == 1).count(), 11);
     assert_eq!(plan.row_groups, [2, 2]);
     for chunk in &plan.chunks {
+        assert_eq!(chunk.pages.codec, codec.code());
         let dictionary = matches!(chunk.leaf, 8..=10);
         assert_eq!(
             chunk.pages.dictionary.is_some(),
@@ -436,6 +445,7 @@ fn required_null_is_rejected() {
         ParquetEncodeConfig {
             max_row_group_rows: 8,
             max_row_groups: 2,
+            ..ParquetEncodeConfig::default()
         },
     )
     .unwrap();
@@ -451,6 +461,7 @@ fn a_changed_dictionary_starts_a_new_row_group() {
     let config = ParquetEncodeConfig {
         max_row_group_rows: 100,
         max_row_groups: 4,
+        ..ParquetEncodeConfig::default()
     };
     let mut enc =
         ParquetEncode::open_typed(vec![col("s", false, 6, 0, Logical::None)], config).unwrap();
@@ -489,6 +500,7 @@ fn long_strings_cut_row_groups_by_bytes() {
     let config = ParquetEncodeConfig {
         max_row_group_rows: 65_536,
         max_row_groups: 64,
+        ..ParquetEncodeConfig::default()
     };
     let mut enc =
         ParquetEncode::open_typed(vec![col("s", false, 6, 0, Logical::None)], config).unwrap();

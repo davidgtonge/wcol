@@ -27,7 +27,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::program::NodeId;
-use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportFormat};
 use wcol_exec::tasks::finalise::json::{Print, ResultColumn};
 use wcol_parquet::Plan;
 use wcol_predicate::{Literal, Predicate};
@@ -274,8 +274,8 @@ pub fn plan_late_pick(
 pub enum LateOutput {
     /// Row frames, for a JSON answer.
     Rows,
-    /// One Parquet file, its row groups at most `target_row_group_rows` rows.
-    Parquet { target_row_group_rows: u32 },
+    /// One Parquet file.
+    Parquet(ExportFormat),
 }
 
 /// The second graph of a late row query, under its result columns, `items`: scans that read
@@ -305,12 +305,9 @@ pub fn plan_late_read(
         },
         CoordinatorStep::Project(query.projection.clone()),
     ];
-    if let LateOutput::Parquet {
-        target_row_group_rows,
-    } = output
-    {
+    if let LateOutput::Parquet(format) = output {
         steps.push(CoordinatorStep::Parquet {
-            target_row_group_rows,
+            format,
             columns: export_columns_of(&query.projection, &table.catalog)?,
         });
     }

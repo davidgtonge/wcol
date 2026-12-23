@@ -127,6 +127,7 @@ fn parquet_encode_sum_roundtrip() {
         ParquetEncodeConfig {
             max_row_group_rows: 8192,
             max_row_groups: 4,
+            ..ParquetEncodeConfig::default()
         },
     )
     .unwrap();
@@ -144,6 +145,7 @@ fn parquet_encode_writes_an_empty_file_when_no_rows_match() {
         ParquetEncodeConfig {
             max_row_group_rows: 1024,
             max_row_groups: 4,
+            ..ParquetEncodeConfig::default()
         },
     )
     .unwrap();
@@ -162,6 +164,7 @@ fn parquet_encode_honours_selection_mask() {
         ParquetEncodeConfig {
             max_row_group_rows: 100,
             max_row_groups: 4,
+            ..ParquetEncodeConfig::default()
         },
     )
     .unwrap();
@@ -183,6 +186,7 @@ fn parquet_encode_multiple_batches_one_row_group() {
         ParquetEncodeConfig {
             max_row_group_rows: 100,
             max_row_groups: 4,
+            ..ParquetEncodeConfig::default()
         },
     )
     .unwrap();
@@ -200,6 +204,7 @@ fn parquet_encode_multiple_row_groups() {
         ParquetEncodeConfig {
             max_row_group_rows: 2,
             max_row_groups: 8,
+            ..ParquetEncodeConfig::default()
         },
     )
     .unwrap();
@@ -223,6 +228,7 @@ fn parquet_encode_writes_chunk_min_max() {
         ParquetEncodeConfig {
             max_row_group_rows: 10,
             max_row_groups: 8,
+            ..ParquetEncodeConfig::default()
         },
     )
     .unwrap();
@@ -276,6 +282,7 @@ fn a_wide_files_footer_passes_one_mebibyte() {
     let config = ParquetEncodeConfig {
         max_row_group_rows: 1,
         max_row_groups: ROWS,
+        ..ParquetEncodeConfig::default()
     };
     let mut encode = ParquetEncode::open_typed(columns, config).unwrap();
     let mut batch = OwnedWcolBatch::empty();
@@ -302,6 +309,7 @@ fn parquet_encode_memory_budget_fixed_at_open() {
         ParquetEncodeConfig {
             max_row_group_rows: 4,
             max_row_groups: 2,
+            ..ParquetEncodeConfig::default()
         },
     )
     .unwrap();

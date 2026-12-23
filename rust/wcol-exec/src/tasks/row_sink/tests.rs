@@ -11,7 +11,7 @@ fn ended_file() -> RowSink {
         type_length: 0,
         logical: Logical::None,
     };
-    let mut sink = RowSink::parquet(vec![column], 4).unwrap();
+    let mut sink = RowSink::parquet(vec![column], ExportFormat::plain(4)).unwrap();
     let mut batch = OwnedWcolBatch::empty();
     batch.push_i64_column(0, (0..10).collect(), vec![1; 10]);
     batch.set_row_count(10).unwrap();
@@ -78,7 +78,9 @@ fn a_partition_column_wcol_cannot_split_on_is_refused() {
     };
     // `p` is a DOUBLE, `v` an INT64.
     let columns = vec![column("p", 5), column("v", 2)];
-    let file = PartitionedParquetEncode::open(columns, &[0, 1], &[0], config(4)).unwrap();
+    let file =
+        PartitionedParquetEncode::open(columns, &[0, 1], &[0], config(ExportFormat::plain(4)))
+            .unwrap();
     let mut sink = RowSink::Parquet {
         file: ParquetFile::Partitioned(file),
         bytes: Vec::new(),

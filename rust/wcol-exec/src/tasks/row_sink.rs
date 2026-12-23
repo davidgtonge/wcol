@@ -4,7 +4,7 @@
 //! so both write the same bytes for the same rows.
 
 use crate::kernels::range::{split_owned_batch, split_rows, RangePartitionPlan};
-use crate::tasks::finalise::coordinator::export_sink_columns;
+use crate::tasks::finalise::coordinator::{export_sink_columns, ExportFormat};
 #[cfg(feature = "coordinator")]
 use crate::tasks::finalise::json::{JsonSink, ResultColumn};
 use crate::tasks::row_sink::partitioned::PartitionedParquetEncode;
@@ -114,11 +114,12 @@ impl ParquetFile {
 /// The most row groups one Parquet output holds; a task reaches it only past 8,192 row groups.
 const MAX_ROW_GROUPS: usize = 8_192;
 
-/// The encoder's config: row groups of at most `row_group_rows`.
-fn config(row_group_rows: u32) -> ParquetEncodeConfig {
+/// The encoder's config for a file of `format`.
+fn config(format: ExportFormat) -> ParquetEncodeConfig {
     ParquetEncodeConfig {
-        max_row_group_rows: row_group_rows as usize,
+        max_row_group_rows: format.row_group_rows as usize,
         max_row_groups: MAX_ROW_GROUPS,
+        codec: format.codec,
     }
 }
 
@@ -128,12 +129,12 @@ impl RowSink {
         Self::Coordinator(RowBatchWcsEgress::with_frame_bytes(slot_bytes))
     }
 
-    /// One Parquet file of `columns` on port 0, its row groups at most `row_group_rows`.
+    /// One Parquet file of `columns` on port 0.
     pub(crate) fn parquet(
         columns: Vec<ParquetSinkColumn>,
-        row_group_rows: u32,
+        format: ExportFormat,
     ) -> Result<Self, String> {
-        let file = ParquetFile::One(ParquetEncode::open_typed(columns, config(row_group_rows))?);
+        let file = ParquetFile::One(ParquetEncode::open_typed(columns, config(format))?);
         Ok(Self::Parquet {
             file,
             bytes: Vec::new(),
@@ -175,20 +176,20 @@ impl RowSink {
                 ports: part_ports(*partitions, slot_bytes),
             },
             RowSend::Parquet {
-                row_group_rows,
+                format,
                 columns: file,
                 partition_columns,
             } => {
                 let sink = export_sink_columns(file);
                 if partition_columns.is_empty() {
-                    return Self::parquet(sink, *row_group_rows);
+                    return Self::parquet(sink, *format);
                 }
                 let file = ParquetFile::Partitioned(
                     PartitionedParquetEncode::open(
                         sink,
                         columns,
                         partition_columns,
-                        config(*row_group_rows),
+                        config(*format),
                     )
                     .map_err(|why| why.to_string())?,
                 );

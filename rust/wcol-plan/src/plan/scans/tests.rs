@@ -7,7 +7,7 @@ use crate::plan::physical_plan::{
 use wcol_data::catalog::{ColumnKind, Logical};
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{AggExpr, AggKind, SortTarget, WindowFunction};
-use wcol_exec::tasks::finalise::coordinator::ExportColumn;
+use wcol_exec::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
 use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
 use wcol_exec::tasks::scan::program::{lent_columns, ScanSource, TopK};
@@ -387,14 +387,14 @@ fn rows_go_where_the_plan_sends_them() {
     assert_eq!(rows(at_root(vec![key(1)], limit(1, None))).keep, Keep::All);
     let written = rows(Shape::Parts {
         project: Some(vec![1]),
-        row_group_rows: 100,
+        format: ExportFormat::plain(100),
         partition_columns: vec![1],
     });
     assert_eq!(written.columns, [1]);
     assert_eq!(
         written.send,
         RowSend::Parquet {
-            row_group_rows: 100,
+            format: ExportFormat::plain(100),
             columns: vec![ExportColumn {
                 name: "c1".into(),
                 optional: false,
@@ -410,7 +410,7 @@ fn rows_go_where_the_plan_sends_them() {
         sort: vec![key(0)],
         splits: split.clone(),
         project: Some(vec![1]),
-        row_group_rows: 100,
+        format: ExportFormat::plain(100),
     });
     assert_eq!(ranged.columns, [0, 1]);
     assert_eq!(

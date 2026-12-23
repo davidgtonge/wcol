@@ -1,13 +1,19 @@
-/* The links across the top. The playground is a page with its own styles, so these stand apart. */
+/* The links across the top, and the toggle between light and dark. The playground is a page with its own styles, so these stand apart. */
 .site-nav {
   display: flex;
   flex-wrap: wrap;
   gap: 0.3rem 1.2rem;
   padding: 0.75rem 1.25rem;
-  background: #f7f5f0;
-  border-bottom: 1px solid #d8d2c8;
-  font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  font: 15px/1.4 var(--sans);
 }
-.site-nav a { color: #5a564e; text-decoration: none; }
+.site-nav a { color: var(--muted); text-decoration: none; }
 .site-nav a:hover { text-decoration: underline; }
-.site-nav a[aria-current="page"] { color: #1a1a1a; font-weight: 600; }
+.site-nav a[aria-current="page"] { color: var(--ink); font-weight: 600; }
+
+theme-toggle { margin: -0.35rem -0.35rem -0.35rem auto; } /* the button's padding adds nothing to the row */
+theme-toggle button { display: block; padding: 0.35rem; border: 0; border-radius: 6px; background: none; color: var(--muted); cursor: pointer; }
+theme-toggle button:hover { color: var(--ink); }
+theme-toggle svg { display: block; width: 21px; fill: currentColor; }
+theme-toggle circle { fill: none; stroke: currentColor; stroke-width: 1.5; }

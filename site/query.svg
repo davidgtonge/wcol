@@ -1,12 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400">
+<svg xmlns="http://www.w3.org/2000/svg" class="query" viewBox="0 0 400 400" role="img" aria-label="A Parquet file feeds several scans. Their output is split by a hash of the group key between reducers, and a final step sorts, limits and formats the answer.">
   <style>
-    text { font: 11.5px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #5a564e; text-anchor: middle; }
-    .name { font-size: 13.5px; font-weight: 600; fill: #1a1a1a; }
-    rect { fill: #fdfcf9; stroke: #1a1a1a; }
-    .split { fill: #e6edf4; stroke: #3d5a80; }
-    path { stroke: #3d5a80; stroke-width: 1.4; fill: none; marker-end: url(#arrow); }
+    .query text { font: 11.5px var(--sans); fill: var(--muted); text-anchor: middle; }
+    .query .name { font-size: 13.5px; font-weight: 600; fill: var(--ink); }
+    .query rect { fill: var(--surface); stroke: var(--ink); }
+    .query .split { fill: color-mix(in srgb, var(--accent) 12%, var(--surface)); stroke: var(--accent); }
+    .query path { stroke: var(--accent); stroke-width: 1.4; fill: none; marker-end: url(#arrow); }
   </style>
-  <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0.5 L6.5,3.5 L0,6.5 Z" style="fill:#3d5a80;stroke:none;marker-end:none"/></marker>
+  <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0.5 L6.5,3.5 L0,6.5 Z" style="fill:var(--accent);stroke:none;marker-end:none"/></marker>
 
   <rect x="120" y="1" width="160" height="42" rx="4"/>
   <text class="name" x="200" y="19">Parquet file</text>

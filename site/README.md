@@ -2,6 +2,8 @@
 
 Six pages, published at https://wcol.dev/. Their text is in `pages.ts`. The numbers against DuckDB come from the newest `docs/results/ci-full-hits-<commit>.csv`; the older 1 GiB and ClickHouse results are written into the text, each with a link to its source. The Scaling page is `scaling.ts`, with its charts and text, and reads `docs/results/scaling-grid.csv`. The playground is the browser demo in `src/browser`.
 
+Every page is light or dark, as the system is set or as the visitor picks with the toggle (`theme.js`). `src/browser/theme.css` names each colour once, for both; the other styles use its names.
+
 ## Build
 
 ```bash

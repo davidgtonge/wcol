@@ -20,8 +20,12 @@ type Runs = { readonly x86: BenchRun; readonly arm: BenchRun };
 
 function nav(current: Route): string {
   const links = NAV.map(([href, label]) => `<a href="${href}"${href === current ? ' aria-current="page"' : ""}>${label}</a>`);
-  return `<nav class="site-nav" aria-label="Site">${links.join("")}</nav>`;
+  return `<nav class="site-nav" aria-label="Site">${links.join("")}<theme-toggle></theme-toggle></nav>`;
 }
+
+/** What the links and their toggle need. The script comes before anything is drawn. */
+const NAV_HEAD = `<script src="/theme.js"></script>
+<link rel="stylesheet" href="/nav.css">`;
 
 export function page(route: Route, title: string, body: string): string {
   return `<!DOCTYPE html>
@@ -32,7 +36,8 @@ export function page(route: Route, title: string, body: string): string {
 <title>${route === "/" ? title : `${title} · WCOL`}</title>
 <meta name="description" content="A SQL engine for Parquet files, written in Rust. It runs natively, in the browser and on Cloudflare.">
 <link rel="icon" href="data:,">
-<link rel="stylesheet" href="/nav.css">
+${NAV_HEAD}
+<link rel="stylesheet" href="/playground/theme.css">
 <link rel="stylesheet" href="/site.css">
 <script type="module" src="/copy.js"></script>
 </head>
@@ -49,7 +54,7 @@ ${body}
 /** The browser demo's own page, with the site's links above it. */
 export function playground(app: string): string {
   return app
-    .replace("</head>", '<link rel="stylesheet" href="/nav.css">\n</head>')
+    .replace("</head>", `${NAV_HEAD}\n</head>`)
     .replace("<body>", `<body>\n${nav("/playground/")}`)
     .replace(/<title>.*<\/title>/, "<title>Playground · WCOL</title>");
 }
@@ -66,10 +71,11 @@ curl -LO ${GITHUB}/raw/main/data/hits_subset_500k.parquet
 wcol-linux-$(uname -m)/native_run hits_subset_500k.parquet \\
   "SELECT RegionID, COUNT(*) AS n FROM hits GROUP BY RegionID ORDER BY n DESC LIMIT 5"`);
 
-export function howItWorks(): string {
+/** `diagram` is query.svg, part of the page so that it takes the page's colours. */
+export function howItWorks(diagram: string): string {
   return `<h1>How it works</h1>
 <p>WCOL turns a query into small tasks that pass data to one another. A large <code>GROUP BY</code> looks like this:</p>
-<figure><img class="query" src="/query.svg" alt="A Parquet file feeds several scans. Their output is split by a hash of the group key between reducers, and a final step sorts, limits and formats the answer."></figure>
+<figure>${diagram}</figure>
 
 <h2>Planning</h2>
 <p>WCOL first reads the file's footer, which holds the schema and statistics for each row group (a slice of the table's rows). From these it works out which columns to read, which row groups cannot match the <code>WHERE</code> clause, and how many tasks to run. The footer alone can answer a plain <code>COUNT(*)</code>.</p>

@@ -5,26 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:,">
 <title>WCOL in the browser</title>
+<link rel="stylesheet" href="./theme.css">
 <style>
-  :root {
-    --bg: #f6f7f9; --panel: #ffffff; --ink: #14171c; --muted: #5d6673; --line: #e2e5ea;
-    --accent: #2563eb; --accent-soft: #dbe6fd; --ok: #15803d; --ok-soft: #dcf2e3;
-    --bad: #c42b2b; --bad-soft: #fbe0e0; --call: #7c3aed; --number: #b45309; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0e1116; --panel: #161b22; --ink: #e6e9ee; --muted: #8b95a3; --line: #262d37;
-      --accent: #5b8def; --accent-soft: #1c2a44; --ok: #3fb96d; --ok-soft: #15301f;
-      --bad: #f06a6a; --bad-soft: #3c1a1a; --call: #b79bf5; --number: #e0a458;
-    }
-  }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
-  header { display: flex; align-items: baseline; gap: 16px; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 var(--sans); }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--surface); flex-wrap: wrap; }
   header h1 { font-size: 16px; margin: 0; }
   main { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; padding: 16px 20px; max-width: 1400px; margin: 0 auto; }
   @media (max-width: 1000px) { main { grid-template-columns: minmax(0, 1fr); } }
-  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
+  section { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; min-width: 0; }
   section + section { margin-top: 16px; }
   h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
   textarea, input, button { font: inherit; color: var(--ink); }
@@ -34,25 +23,21 @@
   .editor > * { grid-area: 1 / 1; margin: 0; padding: 10px; border: 0; min-width: 0; font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
   .editor textarea { resize: none; overflow: hidden; outline: 0; background: none; color: transparent; caret-color: var(--ink); }
   .editor textarea::selection { background: color-mix(in srgb, var(--accent) 35%, transparent); }
-  .hl-keyword { color: var(--accent); }
-  .hl-call { color: var(--call); }
-  .hl-string { color: var(--ok); }
-  .hl-number { color: var(--number); }
-  .hl-comment { color: var(--muted); }
   input { padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+  input::placeholder { color: var(--muted); opacity: 1; }
   .controls { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: end; margin-top: 10px; }
   .controls label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
   .controls label.wide { flex: 1 1 260px; }
   button { cursor: pointer; }
-  button.run { padding: 8px 18px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font-weight: 600; }
+  button.run { padding: 8px 18px; border: 0; border-radius: 8px; background: var(--accent); color: var(--surface); font-weight: 600; }
   button.run:disabled { opacity: .55; cursor: progress; }
   button.ghost { padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 12px; }
   .drop { border: 1px dashed var(--line); border-radius: 8px; padding: 18px; text-align: center; color: var(--muted); cursor: pointer; }
-  .drop.over { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+  .drop.over { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
   .status { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 10px 0; }
-  .pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--accent-soft); color: var(--accent); }
-  .pill.completed { background: var(--ok-soft); color: var(--ok); }
-  .pill.failed { background: var(--bad-soft); color: var(--bad); }
+  .pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: color-mix(in srgb, currentColor 12%, transparent); color: var(--accent); }
+  .pill.completed { color: var(--ok); }
+  .pill.failed { color: var(--bad); }
   [hidden] { display: none; }
   .muted { color: var(--muted); }
   .mono { font-family: var(--mono); overflow-wrap: anywhere; }
@@ -64,7 +49,7 @@
   .scroll { overflow: auto; max-height: 70vh; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   td, th { padding: 5px 6px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; white-space: nowrap; max-width: 420px; overflow: hidden; text-overflow: ellipsis; }
-  th { font-weight: 600; color: var(--muted); font-size: 12px; position: sticky; top: 0; background: var(--panel); }
+  th { font-weight: 600; color: var(--muted); font-size: 12px; position: sticky; top: 0; background: var(--surface); }
   td.num { text-align: right; font-variant-numeric: tabular-nums; }
 </style>
 </head>

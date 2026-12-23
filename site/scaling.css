@@ -1,27 +1,4 @@
-/* The Scaling page's charts, and its dark theme: the rest of the site is light only. */
-:root {
-  --heat: #5a2a6b;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --bg: #191816;
-    --surface: #24221f;
-    --ink: #ece8e0;
-    --muted: #aaa499;
-    --line: #3b3833;
-    --accent: #8fb4e3;
-    --wcol: #5a8fe6;
-    --duckdb: #d9772e;
-    --clickhouse: #22a586;
-    --heat: #dcb6ec;
-  }
-  .site-nav { background: var(--bg); border-color: var(--line); }
-  .site-nav a { color: var(--muted); }
-  .site-nav a[aria-current="page"] { color: var(--ink); }
-}
-
+/* The Scaling page's charts. */
 .legend { display: flex; flex-wrap: wrap; gap: 0.25rem 1.25rem; font: 0.9rem/1.4 var(--sans); }
 .legend span { display: inline-flex; align-items: center; gap: 0.4rem; }
 .legend svg { width: 1.6rem; }

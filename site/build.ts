@@ -34,7 +34,7 @@ fs.rmSync(DIST, { recursive: true, force: true });
 const run = latestRun(path.join(ROOT, "docs/results"));
 const grid = readGrid(path.join(ROOT, "docs/results/scaling-grid.csv"));
 write("index.html", page("/", "WCOL: SQL for Parquet files", home(run, grid)));
-write("how-it-works/index.html", page("/how-it-works/", "How it works", howItWorks()));
+write("how-it-works/index.html", page("/how-it-works/", "How it works", howItWorks(fs.readFileSync(path.join(SITE, "query.svg"), "utf8"))));
 write("benchmarks/index.html", page("/benchmarks/", "Benchmarks", benchmarks(run)));
 write("scaling/index.html", page("/scaling/", "Scaling", scaling(grid)));
 write("docs/index.html", page("/docs/", "Docs", docs()));
@@ -43,11 +43,11 @@ fs.cpSync(APP, path.join(DIST, "playground"), { recursive: true });
 write("playground/index.html", playground(fs.readFileSync(path.join(APP, "index.html"), "utf8")));
 fs.cpSync(path.join(ROOT, SAMPLE), path.join(DIST, "playground", SAMPLE));
 
-for (const file of ["site.css", "nav.css", "scaling.css", "copy.js", "query.svg"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
+for (const file of ["site.css", "nav.css", "scaling.css", "theme.js", "copy.js"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
 for (const name of MOVED) {
   write(
     `${name}.html`,
-    `<!DOCTYPE html>\n<meta charset="utf-8">\n<title>Moved</title>\n<meta http-equiv="refresh" content="0; url=how-it-works/">\n<a href="/how-it-works/">This page has moved.</a>\n`,
+    `<!DOCTYPE html>\n<meta charset="utf-8">\n<meta name="color-scheme" content="light dark">\n<title>Moved</title>\n<meta http-equiv="refresh" content="0; url=how-it-works/">\n<a href="/how-it-works/">This page has moved.</a>\n`,
   );
 }
 console.log(`wrote ${DIST}, with CI run ${run.x86.run} at ${run.x86.commit}`);

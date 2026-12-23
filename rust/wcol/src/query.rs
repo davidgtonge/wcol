@@ -19,6 +19,7 @@ use wcol_plan::plan::job_plan::{answer_types, plan_rows, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ResultType};
 
 use crate::export::{self, parquet_job, run_export, Exported, Options, Target, Unfinished};
+use crate::file_version::FileVersion;
 use crate::native_job::{
     footer, graph_run, json_job, last_graph, plan, run_job, run_steps, JobRun, NativeTable,
 };
@@ -49,14 +50,26 @@ pub struct Limits {
     pub memory: u64,
 }
 
-/// A query, its files open and their footers read. It may run more than once.
-pub struct Query {
+/// Tables of Parquet files, open and their footers read, for any number of queries.
+pub struct Tables {
     tables: Vec<Table>,
-    /// The tables' files, table by table, and the footer of each.
-    files: Vec<File>,
-    footers: Vec<Arc<Plan>>,
-    sql: String,
-    limits: Limits,
+    /// The tables' files, table by table.
+    files: Vec<OpenFile>,
+}
+
+struct OpenFile {
+    path: PathBuf,
+    file: File,
+    footer: Arc<Plan>,
+    /// The version whose footer that is.
+    version: FileVersion,
+}
+
+/// A query. It may run more than once.
+pub struct Query {
+    pub tables: Arc<Tables>,
+    pub sql: String,
+    pub limits: Limits,
 }
 
 /// What [`Query::rows`] gives: the columns, once and first, then the rows in order.
@@ -80,25 +93,39 @@ pub struct Batch {
     pub columns: Vec<OwnedColumn>,
 }
 
-impl Query {
-    /// `sql` over `tables`.
-    pub fn open(tables: &[Table], sql: &str, limits: Limits) -> WcolResult<Self> {
+impl Tables {
+    pub fn open(tables: Vec<Table>) -> WcolResult<Self> {
         check_table_names(tables.iter().map(|table| table.name.as_str()))
             .map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
         let paths = tables.iter().flat_map(|table| &table.files);
-        let (files, footers) = paths
-            .map(|path| open_file(path))
-            .collect::<WcolResult<(Vec<_>, Vec<_>)>>()?;
+        let files = paths.map(|path| OpenFile::open(path));
         Ok(Self {
-            tables: tables.to_vec(),
-            files,
-            footers,
-            sql: sql.into(),
-            limits,
+            files: files.collect::<WcolResult<_>>()?,
+            tables,
         })
     }
 
-    fn tables(&self) -> Vec<NativeTable<'_>> {
+    /// Whether each file is still the one its path names, with nothing written to it.
+    pub fn current(&self) -> bool {
+        self.files.iter().all(|open| {
+            let now = std::fs::metadata(&open.path).and_then(|file| FileVersion::of(&file));
+            now.is_ok_and(|now| now == open.version)
+        })
+    }
+
+    /// Refuse what was read of files that were written to while they were open.
+    fn check_unwritten(&self) -> WcolResult<()> {
+        self.files.iter().try_for_each(|open| {
+            let now = open.file.metadata().and_then(|file| FileVersion::of(&file));
+            if now.is_ok_and(|now| now.same_bytes(&open.version)) {
+                return Ok(());
+            }
+            let why = "it was written to while a query read it";
+            Err(WcolError::new(ErrorClass::Retryable, why).context(open.path.display()))
+        })
+    }
+
+    fn named(&self) -> Vec<NativeTable<'_>> {
         let tables = self.tables.iter().map(|table| NativeTable {
             name: &table.name,
             files: table.files.len(),
@@ -106,7 +133,9 @@ impl Query {
         });
         tables.collect()
     }
+}
 
+impl Query {
     /// The hints of its jobs: planned for this host, within its memory.
     fn hints(&self) -> PlannerHints {
         PlannerHints::native(Some(self.limits.memory))
@@ -114,7 +143,7 @@ impl Query {
 
     /// The job whose answer is its rows, at most `row_cap` of them (0: all).
     fn rows_job(&self, row_cap: u32) -> Job {
-        json_job(&self.tables(), &self.sql, row_cap, self.hints())
+        json_job(&self.tables.named(), &self.sql, row_cap, self.hints())
     }
 
     fn request(&self, job: Job, batch_rows: u32) -> PlanRequest {
@@ -122,14 +151,16 @@ impl Query {
             max_nodes: self.limits.scans,
             batch_rows,
             job,
-            footers: self.footers.clone(),
+            footers: (self.tables.files.iter())
+                .map(|open| Arc::clone(&open.footer))
+                .collect(),
             min_bytes_per_node: None,
             hash_reducers: None,
         }
     }
 
     fn sources(&self) -> impl Iterator<Item = Source<'_>> {
-        self.files.iter().map(Source::File)
+        (self.tables.files.iter()).map(|open| Source::File(&open.file))
     }
 
     /// Run it on `executor`: the answer as JSON, of at most `row_cap` rows (0: all of them).
@@ -150,7 +181,13 @@ impl Query {
         executor: Executor,
         begin: impl FnOnce() -> WcolResult<Unfinished>,
     ) -> WcolResult<Exported> {
-        let job = parquet_job(&self.tables(), &self.sql, target, options, self.hints());
+        let job = parquet_job(
+            &self.tables.named(),
+            &self.sql,
+            target,
+            options,
+            self.hints(),
+        );
         let request = self.request(job, export::BATCH_ROWS);
         let job = plan(&request)?;
         let to = begin()?;
@@ -161,7 +198,8 @@ impl Query {
 
     /// Run it on `threads`, giving `to` the answer as it is made, from one thread at a time. The
     /// run waits while `to` does, holding no more than its memory, and ends early, with an
-    /// error, once `stop` is set or `to` fails.
+    /// error, once `stop` is set or `to` fails. As it may last, it ends with an error too if one
+    /// of its files was written to since it was opened.
     pub fn rows(
         &self,
         threads: Threads,
@@ -203,17 +241,25 @@ impl Query {
         };
         match failed {
             Some(why) => Err(why),
-            None => ran,
+            // First, as it is why what was read of such a file made no sense.
+            None => self.tables.check_unwritten().and(ran),
         }
     }
 }
 
-/// `path`'s file and footer.
-fn open_file(path: &Path) -> WcolResult<(File, Arc<Plan>)> {
-    let bad = |why: String| WcolError::new(ErrorClass::BadInput, why).context(path.display());
-    let file = File::open(path).map_err(|err| bad(err.to_string()))?;
-    let footer = footer(&file).map_err(bad)?;
-    Ok((file, footer))
+impl OpenFile {
+    fn open(path: &Path) -> WcolResult<Self> {
+        let bad = |why: String| WcolError::new(ErrorClass::BadInput, why).context(path.display());
+        let file = File::open(path).map_err(|err| bad(err.to_string()))?;
+        // Before the footer: a file written to in between is then not current.
+        let version = file.metadata().and_then(|file| FileVersion::of(&file));
+        Ok(Self {
+            path: path.into(),
+            version: version.map_err(|err| bad(err.to_string()))?,
+            footer: footer(&file).map_err(bad)?,
+            file,
+        })
+    }
 }
 
 /// `columns`, each with its type.

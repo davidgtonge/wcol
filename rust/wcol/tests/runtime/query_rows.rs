@@ -5,10 +5,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::Value;
-use wcol::query::{Answer, Batch, Column, Limits, Query, Table};
+use wcol::query::{Answer, Batch, Column, Limits, Query, Table, Tables};
 use wcol::run_native::{Executor, Threads};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{holds_null, Entry, FloatVec, OwnedColumn};
@@ -37,9 +38,18 @@ fn table(name: &str, files: &[&str]) -> Table {
     }
 }
 
+/// `sql` over `tables`.
+fn query(tables: Vec<Table>, sql: &str) -> WcolResult<Query> {
+    Ok(Query {
+        tables: Arc::new(Tables::open(tables)?),
+        sql: sql.into(),
+        limits: LIMITS,
+    })
+}
+
 /// `sql` over table `hits`, one file.
 fn open(file: &str, sql: &str) -> WcolResult<Query> {
-    Query::open(&[table("hits", &[file])], sql, LIMITS)
+    query(vec![table("hits", &[file])], sql)
 }
 
 fn json(query: &Query) -> WcolResult<Value> {
@@ -67,8 +77,7 @@ impl Asked {
         let named = |(name, files): (&String, &Vec<String>)| {
             table(name, &files.iter().map(String::as_str).collect::<Vec<_>>())
         };
-        let tables: Vec<Table> = self.tables.iter().map(named).collect();
-        Query::open(&tables, &self.sql, LIMITS)
+        query(self.tables.iter().map(named).collect(), &self.sql)
     }
 }
 
@@ -322,10 +331,7 @@ fn a_time_outside_the_day_is_refused() {
 /// file that is not there is named.
 #[test]
 fn a_table_is_all_its_files() {
-    let sum = |files: &[&str]| {
-        let query = Query::open(&[table("t", files)], "SELECT SUM(id) FROM t", LIMITS)?;
-        json(&query)
-    };
+    let sum = |files: &[&str]| json(&query(vec![table("t", files)], "SELECT SUM(id) FROM t")?);
     let tiny = "tests/fixtures/features/tiny.parquet";
     let total = |files: &[&str]| sum(files).unwrap()["rows"][0][0].as_u64().unwrap();
     let one = total(&[tiny]);

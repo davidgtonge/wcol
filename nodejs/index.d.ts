@@ -10,6 +10,39 @@
  */
 export function query<R = Row>(tables: Tables, sql: string, options?: Options): Query<R>;
 
+/**
+ * Keep `tables` open for many queries, which run one at a time, in the order they are first read.
+ * The first one opens the files.
+ *
+ * ```js
+ * const db = connect({ hits: 'hits.parquet' });
+ * const [count, first] = await Promise.all([
+ *   db.query('SELECT COUNT(*) AS n FROM hits').all(),
+ *   db.query('SELECT * FROM hits LIMIT 10').all(),
+ * ]);
+ * await db.close();
+ * ```
+ */
+export function connect(tables: Tables, options?: Limits): Connection;
+
+export interface Connection {
+  /**
+   * Ask `sql` of the tables, as they are when it starts. Reading the answer takes its place in the
+   * queue, and the next query starts once this one has ended, failed or been stopped.
+   *
+   * So do not wait for a second query inside a loop over the rows of a first: once the first's
+   * answer is large, each waits for the other. Read the first with `all()`.
+   *
+   * `signal` ends it, or takes it out of the queue.
+   */
+  query<R = Row>(sql: string, options?: { signal?: AbortSignal }): Query<R>;
+  /**
+   * Take no more queries, and close the files once the answers being read, or waited for, have
+   * ended. A query read after this fails with `WCOL_CLOSED`.
+   */
+  close(): Promise<void>;
+}
+
 /** The tables a query reads, by their names in the SQL. */
 export interface Tables {
   [name: string]: string | readonly string[] | Table;
@@ -22,14 +55,18 @@ export interface Table {
   types?: { [column: string]: 'DATE' | 'TIMESTAMP_S' };
 }
 
-export interface Options {
-  /** Threads that run the query. Default: one for each core. */
+export interface Limits {
+  /** Threads that run a query. Default: one for each core. */
   threads?: number;
   /**
-   * Bytes this query may use. Past it, a query writes to temporary files, or is refused if it
-   * cannot. Default: a quarter of what the process may use. Each query has its own.
+   * Bytes a query may use. Past it, a query writes to temporary files, or is refused if it
+   * cannot. Default: half of what the process may use for `connect()`, whose queries run one at a
+   * time, and a quarter for `query()`, each of which has its own.
    */
   memory?: number;
+}
+
+export interface Options extends Limits {
   /** Ends the query: its reader then gets `signal.reason`. */
   signal?: AbortSignal;
 }
@@ -94,8 +131,10 @@ export class WcolError extends Error {
     | 'WCOL_REFUSED'
     /** A file that is not there or not Parquet, or data that is not valid. */
     | 'WCOL_BAD_INPUT'
-    /** The machine failed it, such as a full disk: it may work another time. */
+    /** The machine failed it, such as a full disk, or a file was written to: try again. */
     | 'WCOL_RETRYABLE'
+    /** The connection was closed before this query was read. */
+    | 'WCOL_CLOSED'
     /** A fault in WCOL. */
     | 'WCOL_BUG'
     /** Thrown by the import: WCOL does not run on this machine. */

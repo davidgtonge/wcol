@@ -23,7 +23,7 @@ const long = (options) => query({ hits: [HITS, HITS] }, LONG, { threads: 4, ...o
 /** Whether nothing of a query is left: neither its threads nor its files. */
 async function assertQuiet(before) {
   assert.ok(await within(5, () => threads() <= before), `${threads()} threads, ${before} before`);
-  assert.equal(parquetFiles() ?? 0, 0);
+  assert.ok(await within(5, () => (parquetFiles() ?? 0) === 0));
 }
 
 // The first query makes what Node.js keeps, such as its own threads.
@@ -100,14 +100,15 @@ test('an abort ends a query with its reason', async () => {
 });
 
 test('an abort while the reader is busy ends its next read at once', async (t) => {
-  // The query is heard no more after its first batch, so that only the abort can end the read.
+  // Of the query only its first batch and its end are heard, so that only the abort can end the
+  // read: this query waits for its reader, and ends once it is stopped.
   const { start } = addon;
-  t.mock.method(addon, 'start', (request, on) => {
+  t.mock.method(addon, 'start', (tables, request, on) => {
     // A read that did not end would keep this process up.
     t.after(() => on('ended'));
     let quiet = false;
-    return start(request, (...event) => {
-      if (!quiet) on(...event);
+    return start(tables, request, (...event) => {
+      if (!quiet || event[0] === 'failed') on(...event);
       quiet ||= event[0] === 'batch';
     });
   });

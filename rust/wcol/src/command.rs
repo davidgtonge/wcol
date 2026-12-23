@@ -47,6 +47,7 @@ use std::os::fd::IntoRawFd;
 use std::path::{PathBuf, MAIN_SEPARATOR};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use wcol_data::catalog::Logical;
@@ -56,7 +57,7 @@ use wcol_plan::plan::job::source_type;
 use crate::alloc_track;
 use crate::export::{Options, Target, Unfinished};
 use crate::native_job::default_scans;
-use crate::query::{Limits, Query, Table};
+use crate::query::{Limits, Query, Table, Tables};
 use crate::run_native::{Executor, Order, Threads};
 use crate::usable_memory::{budget_of, usable_memory};
 
@@ -249,12 +250,16 @@ fn answer(args: &Args, out: &mut impl Write) -> Result<(), String> {
             false => Vec::new(),
         },
     };
-    let tables: Vec<Table> = args.tables.iter().map(table).collect();
+    let tables = Tables::open(args.tables.iter().map(table).collect());
     let limits = Limits {
         scans: args.nodes,
         memory: args.budget,
     };
-    let query = Query::open(&tables, &args.sql, limits).map_err(|why| why.to_string())?;
+    let query = Query {
+        tables: Arc::new(tables.map_err(|why| why.to_string())?),
+        sql: args.sql.clone(),
+        limits,
+    };
     let executor = match args.threads {
         0 => Executor::Single(Order::Tiers),
         workers => Executor::Threads(Threads::new(workers)),

@@ -17,12 +17,18 @@ use std::sync::Arc;
 
 use gate::Gate;
 use napi::Call;
+use wcol::alloc_track;
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// What the add-on exports.
-const FUNCTIONS: &[(&str, napi::Function)] = &[("start", start), ("grant", grant), ("stop", stop)];
+const FUNCTIONS: &[(&str, napi::Function)] = &[
+    ("start", start),
+    ("grant", grant),
+    ("stop", stop),
+    ("giveBack", give_back),
+];
 
 /// `start(request, on)`: run the query of `request`, JSON, and call `on` with each of its events
 /// ([`run`]). What it returns is for `grant` and `stop`, and stops the query once it is garbage.
@@ -44,5 +50,13 @@ fn grant(call: &Call) -> Result<Option<Arc<Gate>>, String> {
 /// `stop(query)`: nobody reads on.
 fn stop(call: &Call) -> Result<Option<Arc<Gate>>, String> {
     call.gate(0)?.stop();
+    Ok(None)
+}
+
+/// `giveBack(on)`: return to the system the memory that queries have freed. It takes some 30 ms a GiB,
+/// so on a thread as a query's is, which has nothing to tell `on`.
+fn give_back(call: &Call) -> Result<Option<Arc<Gate>>, String> {
+    let gate = Arc::new(Gate::new());
+    call.spawn(0, &gate, |_| alloc_track::give_back_freed())?;
     Ok(None)
 }

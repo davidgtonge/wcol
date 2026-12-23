@@ -8,6 +8,7 @@ import { PLATFORMS, packageOf } from './platforms.js';
  * @property {(request: string, on: (...event: any[]) => void) => object} start
  * @property {(query: object) => void} grant
  * @property {(query: object) => void} stop
+ * @property {(on: () => void) => void} giveBack
  */
 
 const unsupported = (/** @type {string} */ why, /** @type {unknown} */ cause) =>

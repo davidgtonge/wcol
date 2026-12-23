@@ -89,6 +89,7 @@ query(tables, sql, {
 ```
 
 - `memory` is for one query. Five queries at once may use five times as much.
+- What queries have freed goes back to the system a second after the last one ends.
 - Past its memory, a query writes to temporary files. If it cannot, it is refused.
 - A table has at most 128 files. Each is read on its own, so more files need more memory.
 - Integer columns that hold dates can be named:

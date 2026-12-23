@@ -135,7 +135,10 @@ impl Call {
             sys::napi_unref_threadsafe_function(env, function);
             sys::napi_add_env_cleanup_hook(env, Some(leave), running.cast());
             let callback = Callback(function);
-            let thread = Builder::new().spawn(move || work(callback));
+            let thread = Builder::new().spawn(move || {
+                alloc_track::init_thread();
+                work(callback);
+            });
             let thread = thread.map_err(|err| format!("start a thread: {err}"))?;
             (*running).thread.set(Some(thread));
         }

@@ -12,7 +12,6 @@ use std::thread::available_parallelism;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use wcol::alloc_track;
 use wcol::native_job::default_scans;
 use wcol::query::{Answer, Limits, Query, Table};
 use wcol::run_native::{Executor, Threads};
@@ -43,7 +42,6 @@ pub struct Request {
 
 /// Run `request`'s query, telling `to` its events, as far as `gate` lets it.
 pub fn run(request: &Request, gate: &Gate, to: &Callback) {
-    alloc_track::init_thread();
     let ran = catch_unwind(AssertUnwindSafe(|| answer(request, gate, to)));
     let ran = ran.unwrap_or_else(|_| Err("a panic, whose message is on stderr".into()));
     to.call(match ran {

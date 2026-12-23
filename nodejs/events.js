@@ -2,6 +2,17 @@ import { WcolError } from './error.js';
 import { addon } from './native.js';
 
 /**
+ * Give the system back what queries have freed, once none has ended for a second. The allocator
+ * keeps it until then, hundreds of MiB of it: without it a short query takes twice as long.
+ */
+const rest = () => {
+  clearTimeout(resting);
+  resting = setTimeout(() => addon.giveBack(() => {}), 1000).unref();
+};
+/** @type {NodeJS.Timeout | undefined} */
+let resting;
+
+/**
  * What a query has said and its reader has not read yet, and how to wake a reader that waits.
  * @typedef {{ events: any[][], wake?: () => void }} Inbox
  */
@@ -72,5 +83,6 @@ export async function* events(request, signal) {
     }
   } finally {
     addon.stop(query);
+    rest();
   }
 }

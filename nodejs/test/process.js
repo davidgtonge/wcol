@@ -22,6 +22,14 @@ export function threads() {
   }
 }
 
+/** MiB of memory this process holds. macOS counts what it was given back in the resident size
+ * until it needs it, so there this is the process's footprint. */
+export function held() {
+  if (process.platform !== 'darwin') return Math.round(process.memoryUsage().rss / 2 ** 20);
+  const [, size, unit] = /Footprint: (\d+) (\w+)/.exec(run('footprint', `${process.pid}`)) ?? [];
+  return Number(size) * { KB: 2 ** -10, MB: 1, GB: 2 ** 10 }[unit];
+}
+
 /** Parquet files this process has open, or `undefined` where the system does not say. */
 export function parquetFiles() {
   switch (process.platform) {

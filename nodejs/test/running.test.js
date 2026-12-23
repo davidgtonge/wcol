@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { query, WcolError } from '../index.js';
 import { HITS, TINY } from './files.js';
-import { collect, parquetFiles, threads, within } from './process.js';
+import { collect, held, parquetFiles, threads, within } from './process.js';
 
 const hits = HITS;
 const MIB = 2 ** 20;
@@ -131,21 +131,24 @@ test('reads made at once take turns, and lose no row', async () => {
   assert.ok(reads[9].done);
 });
 
-test('memory does not grow over many queries', async () => {
+test('a program at rest holds no memory of the queries it ran', async () => {
   const sql = 'SELECT URL, COUNT(*) AS n FROM hits GROUP BY URL ORDER BY n DESC LIMIT 5000';
-  const held = [];
-  for (let n = 1; n <= 400; n++) {
+  const after = [];
+  for (let n = 1; n <= 300; n++) {
     if (n % 3 === 0) for await (const row of query({ hits }, sql, { threads: 4 })) void row;
     else if (n % 3 === 1) await Array.fromAsync(query({ hits }, sql, { threads: 4 }).columns());
     else for await (const row of long()) if (row) break;
-    if (n % 40 > 0) continue;
+    if (n % 100 > 0) continue;
+    const busy = held();
+    await sleep(2000);
     await collect();
-    const { rss, heapTotal, external } = process.memoryUsage();
-    held.push([rss, heapTotal, external].map((bytes) => Math.round(bytes / MIB)));
+    after.push([busy, held()]);
   }
-  console.log(`MiB held, of them by V8, and outside it: ${held.join(' | ')}`);
-  const most = (some) => Math.max(...some.map(([rss]) => rss));
-  assert.ok(most(held.slice(5)) - most(held.slice(0, 5)) < 40);
+  console.log(`MiB held after 100 queries, then at rest: ${after.join(' | ')}`);
+  // What stays is Node.js's own, however many queries ran.
+  const [busy, rest] = [after.map(([busy]) => busy), after.map(([, rest]) => rest)];
+  assert.ok(rest[2] - rest[0] < 25);
+  assert.ok(Math.max(...busy) - rest[2] > 100);
   await assertQuiet(idle);
 });
 

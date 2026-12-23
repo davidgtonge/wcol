@@ -108,9 +108,9 @@ pub enum Source<'a> {
     /// `left [INNER | LEFT | SEMI | ANTI] JOIN right ON on`: its reader's alias is `None`, each
     /// side having its own.
     Join(Box<Join<'a>>),
-    /// `left op right`, read as `SELECT * FROM (left op right)`: its ORDER BY and LIMIT are its
-    /// reader's.
-    SetOp(Box<SetOp<'a>>),
+    /// `operand op operand ...`, read as `SELECT * FROM (operand op operand ...)`: its ORDER BY
+    /// and LIMIT are its reader's.
+    SetOp(SetOp<'a>),
     /// No FROM: one row, of its SELECT list's values.
     OneRow,
 }
@@ -131,25 +131,41 @@ pub struct Joined<'a> {
 }
 
 /// Which rows a join keeps: `Inner` the pairs of a match, `Left` those and every left row of
-/// none, `Semi` each left row of a match, once, `Anti` each left row of none.
+/// none, `Full` those of `Left` and every right row of none, `Semi` each left row of a match,
+/// once, `Anti` each left row of none. A RIGHT JOIN is a LEFT one, its sides swapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinKind {
     Inner,
     Left,
+    Full,
     Semi,
     Anti,
 }
 
-/// `left op right`, its operands' columns matched by position, each row once.
+impl JoinKind {
+    /// Whether it keeps rows with the columns of its left side NULL, and of its right.
+    pub fn pads(self) -> [bool; 2] {
+        match self {
+            Self::Inner | Self::Semi | Self::Anti => [false, false],
+            Self::Left => [false, true],
+            Self::Full => [true, true],
+        }
+    }
+}
+
+/// The rows of queries, their columns matched by position and named as the first names them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetOp<'a> {
     pub op: SetOpKind,
-    pub left: Written<'a>,
-    pub right: Written<'a>,
+    /// Two, or of a UNION, two or more.
+    pub operands: Vec<Subquery<'a>>,
 }
 
+/// Which rows a set operation has: all but `UnionAll` each once, a NULL as equal to another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetOpKind {
+    UnionAll,
+    Union,
     Intersect,
     Except,
 }
@@ -334,7 +350,8 @@ pub enum Expr<'a> {
         query: Subquery<'a>,
         negated: bool,
     },
-    /// NULL, as a subquery answers it: its value without a row, or a value among its rows.
+    /// NULL, as written, or as a subquery answers it: its value without a row, or a value among
+    /// its rows.
     Null,
     /// A name that only the table's columns settle: `column`, an [`Expr::Ident`] or
     /// [`Expr::Qualified`], where there is one, else `otherwise`, what the query itself names

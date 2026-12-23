@@ -8,16 +8,20 @@ use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
 use wcol_exec::kernels::compute::{parses, Regex, Replace};
 use wcol_exec::program::compute::{
-    ArithOp, Branch, CastTo, ColumnExpr, Computed, DateField, TextMap, Ticks, Type, Value,
+    ArithOp, CastTo, ColumnExpr, Computed, DateField, TextMap, Ticks, Type, Value,
 };
 use wcol_exec::program::types::{self, AggExpr, AggKind, SortKey, SortTarget};
 use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::float_key::float_text_literal;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
+use decimal::Kind;
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 
+mod case;
 mod compare;
+mod day;
+mod decimal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {
@@ -471,7 +475,7 @@ fn source_print(source: OutputSource, cols: &Columns<'_, '_>, agg: &Aggregate) -
 
 /// DuckDB's column name for an unaliased expression: `count_star()`, `sum(a)`,
 /// `count(DISTINCT a)`, `sum((a + 1))`.
-fn output_name(expr: &Expr<'_>) -> String {
+pub(super) fn output_name(expr: &Expr<'_>) -> String {
     match expr {
         Expr::Star => "*".to_string(),
         Expr::Ident(Ident(name)) => name.to_string(),
@@ -623,6 +627,9 @@ impl<'q, 'a> Columns<'q, 'a> {
                     BinOp::Rem => ArithOp::Rem,
                     BinOp::Concat => return self.concat(expr),
                 };
+                if op == ArithOp::Rem {
+                    self.jumping([&**left, &**right])?;
+                }
                 let (left, right) = (self.number(left)?, self.number(right)?);
                 // DuckDB's `/` gives a float, of integers too.
                 let of = match (op, self.ty(left), self.ty(right)) {
@@ -651,12 +658,18 @@ impl<'q, 'a> Columns<'q, 'a> {
                 }
                 return self.concat(expr);
             }
-            Expr::Cast { expr, to } => ColumnExpr::Cast {
-                column: self.number(expr)?,
-                to: cast_to(*to).ok_or(PlanError::Unsupported(
+            Expr::Cast { expr, to } if to.0.eq_ignore_ascii_case("date") => return self.day(expr),
+            Expr::Cast { expr, to } => {
+                let to = cast_to(*to).ok_or(PlanError::Unsupported(
                     "a cast but of a number to INTEGER, BIGINT or DOUBLE",
-                ))?,
-            },
+                ))?;
+                let mut column = self.number(expr)?;
+                // DuckDB rounds a DECIMAL's tie away from zero, a DOUBLE's to even, as a cast does.
+                if to != CastTo::Float && self.jumping([&**expr])? == Kind::Decimal {
+                    column = self.add(ColumnExpr::Round { column, places: 0 })?;
+                }
+                ColumnExpr::Cast { column, to }
+            }
             Expr::Call { name, args } => match (name.0.to_ascii_lowercase().as_str(), &args[..]) {
                 // Integer seconds since the epoch, UTC, as the table stores them.
                 ("todatetime", [seconds]) => return self.resolve_kind(seconds, ColumnKind::Number),
@@ -669,19 +682,15 @@ impl<'q, 'a> Columns<'q, 'a> {
                 ("strlen", [text]) => ColumnExpr::ByteLength {
                     text: self.resolve_kind(text, ColumnKind::Text)?,
                 },
-                ("floor", [value]) => ColumnExpr::Floor {
-                    column: self.number(value)?,
-                },
+                ("floor", [value]) => {
+                    self.jumping([value])?;
+                    ColumnExpr::Floor {
+                        column: self.number(value)?,
+                    }
+                }
                 // DuckDB's ROUND of an integer is the integer.
-                ("round", [value, places @ ..]) => {
-                    let places = match places {
-                        [] => Some(0),
-                        [Expr::Int(places)] => u32::try_from(*places).ok(),
-                        _ => None,
-                    };
-                    let places = places.ok_or(PlanError::Unsupported(
-                        "ROUND to places but a whole number >= 0",
-                    ))?;
+                ("round", args) => {
+                    let (value, places) = self.rounded(args)?;
                     let column = self.number(value)?;
                     if self.ty(column) == Some(Type::Int) {
                         return Ok(column);
@@ -739,27 +748,7 @@ impl<'q, 'a> Columns<'q, 'a> {
             Expr::Case {
                 branches,
                 otherwise,
-            } => {
-                let mut resolved = Vec::with_capacity(branches.len());
-                for (when, then) in branches {
-                    let when = collect_filters(when, self)?;
-                    let then = self.resolve(then)?;
-                    resolved.push(Branch { when, then });
-                }
-                let otherwise = otherwise.as_deref().map(|value| self.resolve(value));
-                let otherwise = otherwise.transpose()?;
-                let mut types = (resolved.iter().map(|branch| branch.then).chain(otherwise))
-                    .map(|id| self.ty(id));
-                let of = types.next().flatten().filter(|&of| of != Type::Float);
-                let of = of.filter(|&of| types.all(|ty| ty == Some(of))).ok_or(
-                    PlanError::Unsupported("CASE of values but integers or text, all of one"),
-                )?;
-                ColumnExpr::Case {
-                    branches: resolved,
-                    otherwise,
-                    of,
-                }
-            }
+            } => self.case(branches, otherwise.as_deref())?,
             _ => {
                 return Err(PlanError::Unsupported(
                     "an expression the scan cannot compute",
@@ -881,11 +870,16 @@ impl<'q, 'a> Columns<'q, 'a> {
         let field = match field.to_ascii_lowercase().as_str() {
             "year" => DateField::Year,
             "month" => DateField::Month,
+            "week" => DateField::Week,
             "day" => DateField::Day,
             "hour" => DateField::Hour,
             "minute" => DateField::Minute,
             "second" => DateField::Second,
-            _ => return Err(PlanError::Unsupported("a date field but year to second")),
+            _ => {
+                return Err(PlanError::Unsupported(
+                    "a date field but year to second and week",
+                ))
+            }
         };
         let column = self.resolve(value)?;
         let ticks = match self.print(column) {
@@ -951,8 +945,9 @@ impl<'q, 'a> Columns<'q, 'a> {
     }
 
     /// How column `id` prints: a table's as its type does; the start of a date or time as
-    /// the TIMESTAMP DuckDB's `DATE_TRUNC` gives, in its input's unit or a DATE's seconds;
-    /// any other computed column plain.
+    /// the TIMESTAMP DuckDB's `DATE_TRUNC` gives, in its input's unit or a DATE's seconds; a
+    /// TIMESTAMP cast to a DATE as that; a `CASE` as its values, which print alike but for an
+    /// always NULL one; any other computed column plain.
     fn print(&self, id: u32) -> Print {
         if let Some(column) = self.table.get(id as usize) {
             return column.print;
@@ -966,6 +961,18 @@ impl<'q, 'a> Columns<'q, 'a> {
                 },
                 print => print,
             },
+            Some(ColumnExpr::Cast {
+                to: CastTo::Date(_),
+                ..
+            }) => Print::Date,
+            Some(ColumnExpr::Case {
+                branches,
+                otherwise,
+                ..
+            }) => (branches.iter().map(|branch| branch.then).chain(*otherwise))
+                .map(|value| self.print(value))
+                .find(|&print| print != Print::Plain)
+                .unwrap_or(Print::Plain),
             _ => Print::Plain,
         }
     }
@@ -995,7 +1002,7 @@ fn casts_to_text(Ident(to): Ident<'_>) -> bool {
         .any(|name| to.eq_ignore_ascii_case(name))
 }
 
-fn cast_to(Ident(to): Ident<'_>) -> Option<CastTo> {
+pub(super) fn cast_to(Ident(to): Ident<'_>) -> Option<CastTo> {
     match to.to_ascii_lowercase().as_str() {
         "integer" | "int" | "int4" | "signed" => Some(CastTo::Int32),
         "bigint" | "int8" | "long" => Some(CastTo::Int64),
@@ -1324,17 +1331,15 @@ fn group_operand(
         Expr::And(left, right) => (ValueOp::And, left, right),
         Expr::Or(left, right) => (ValueOp::Or, left, right),
         Expr::Call { name, args } if name.0.eq_ignore_ascii_case("round") => {
-            let (value, places) = match &args[..] {
-                [value] => (value, 0),
-                [value, Expr::Int(places @ 0..)] => (value, *places),
-                _ => {
-                    return Err(PlanError::Unsupported(
-                        "ROUND to places but a whole number >= 0",
-                    ))
-                }
-            };
+            let (value, places) = cols.rounded(args)?;
             let value = group_operand(value, cols, agg)?;
-            return apply(ValueOp::Round, value, Operand::Int(places), cols, agg);
+            return apply(
+                ValueOp::Round,
+                value,
+                Operand::Int(places.into()),
+                cols,
+                agg,
+            );
         }
         Expr::Call { name, args } if name.0.eq_ignore_ascii_case("nullif") => {
             let [value, other] = &args[..] else {
@@ -1591,12 +1596,13 @@ fn text_column(expr: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanE
     }
 }
 
-/// A text column matching a string pattern, by DuckDB's function of it: `regexp_matches` finds a
-/// regular expression in the text, and `regexp_full_match` (`~`, SIMILAR TO) matches all of it,
-/// each with DuckDB's options; `~~*` is ILIKE and `~~~` GLOB. NULL on NULL, so `negated` keeps no
-/// NULL either. A pattern LIKE's kernels run is planned as LIKE, which the scan fuses. Any other
-/// is a regular expression, parsed as written, since a full match's wrapping could close what
-/// it leaves open, and compiled as wrapped, so that one the executor cannot run fails planning.
+/// A text column matching a string pattern, by DuckDB's function of it: `regexp_matches` (`~`)
+/// finds a regular expression in the text, and `regexp_full_match` (SIMILAR TO) matches all of
+/// it, each with DuckDB's options; `~~*` is ILIKE and `~~~` GLOB. NULL on NULL, so `negated`
+/// keeps no NULL either. A pattern LIKE's kernels run is planned as LIKE, which the scan fuses.
+/// Any other is a regular expression, parsed as written, since a full match's wrapping could
+/// close what it leaves open, and compiled as wrapped, so that one the executor cannot run
+/// fails planning.
 fn matching(
     call: &Expr<'_>,
     negated: bool,
@@ -2100,6 +2106,7 @@ mod window;
 mod tests {
     use super::*;
     use crate::plan::sql_parser::parse_sql_v0;
+    use wcol_exec::program::compute::Branch;
     use wcol_predicate::CmpOp;
 
     fn columns() -> Vec<Column<'static>> {
@@ -2560,11 +2567,12 @@ mod tests {
         ] {
             assert!(plan(sql).is_ok(), "{sql}");
         }
-        // Values of one type, integers or text, and predicates on the table's columns.
+        // Values of one type, and predicates on the table's columns.
         for sql in [
             "SELECT CASE WHEN CounterID = 1 THEN Income ELSE '' END AS s FROM hits GROUP BY s",
             "SELECT CASE WHEN CounterID = 1 THEN URL ELSE 0 END AS s FROM hits GROUP BY s",
-            "SELECT CASE WHEN CounterID = 1 THEN 1.5 END AS s FROM hits GROUP BY s",
+            "SELECT CASE WHEN CounterID = 1 THEN 1.5 ELSE URL END AS s FROM hits GROUP BY s",
+            "SELECT CASE WHEN CounterID = 1 THEN NULL END AS s FROM hits GROUP BY s",
             "SELECT CASE WHEN Nope = 1 THEN URL END AS s FROM hits GROUP BY s",
         ] {
             assert!(plan(sql).is_err(), "{sql}");
@@ -2684,14 +2692,13 @@ mod tests {
             "SELECT CAST(Income AS SMALLINT), COUNT(*) FROM hits GROUP BY 1",
             "SELECT CAST(SUM(Income) AS BIGINT) FROM hits",
             "SELECT SUM(Income) % 2 FROM hits",
-            "SELECT CASE WHEN Income > 1 THEN Income / 2 END, COUNT(*) FROM hits GROUP BY 1",
         ] {
             assert!(matches!(plan(sql), Err(PlanError::Unsupported(_))), "{sql}");
         }
     }
 
     /// A table's floats are numbers the scan computes with as they are. ROUND of a float rounds
-    /// it there, of an integer is the integer, and to places but a whole number is refused.
+    /// it there, and of an integer is the integer.
     #[test]
     fn a_tables_floats_compute_and_round() {
         let mut table = columns();
@@ -2728,8 +2735,6 @@ mod tests {
             ]
         );
         assert_eq!(planned.project(), Some(&[7, 1, 8][..]));
-        let refused = plan("SELECT ROUND(share, -1) FROM hits").unwrap();
-        assert!(matches!(refused, Err(PlanError::Unsupported(_))));
     }
 
     /// `||` of one text column and constants maps the column's values, the constants run
@@ -2966,7 +2971,8 @@ mod tests {
                 "NOT regexp_matches(URL, '^http://')",
                 like("http://%", true),
             ),
-            ("URL ~ 'abc'", like("abc", false)),
+            ("URL ~ 'abc'", like("%abc%", false)),
+            ("URL SIMILAR TO 'abc'", like("abc", false)),
             ("URL !~ '^abc$'", like("abc", true)),
             ("URL GLOB '*google*'", like("%google%", false)),
             ("regexp_matches(URL, 'a.c', 'l')", regex(r"a\.c", false)),
@@ -2983,7 +2989,7 @@ mod tests {
                 regex(r"(?is)^(?:.*goo.le\..*)$", false),
             ),
             ("URL NOT ILIKE 'a%'", regex("(?is)^(?:a.*)$", true)),
-            ("NOT URL !~ 'a.'", regex("^(?:a.)$", false)),
+            ("NOT URL !~ 'a.'", regex("a.", false)),
         ] {
             assert_eq!(filter(sql).map(|plan| plan.filter), Ok(vec![want]), "{sql}");
         }
@@ -3426,15 +3432,16 @@ mod tests {
         assert_eq!(ungrouped.aggregate().unwrap().computed.len(), 2);
     }
 
-    /// What the finaliser cannot compute as DuckDB does is refused: text, rounding to tens, a
-    /// column neither grouped nor aggregated, and CASE over aggregates.
+    /// What the finaliser cannot compute as DuckDB does is refused: text, a count rounded to
+    /// tens, a column neither grouped nor aggregated, and CASE over aggregates, which a job
+    /// computes as a row query over a step's groups ([`super::super::over_groups`]).
     #[test]
     fn an_expression_over_aggregates_it_cannot_compute_is_refused() {
         for sql in [
             "SELECT CounterID FROM hits GROUP BY CounterID HAVING MIN(URL) = MAX(URL)",
             "SELECT URL, COUNT(*) FROM hits GROUP BY URL HAVING URL > 1",
             "SELECT CounterID, COUNT(*) + 'a' FROM hits GROUP BY CounterID",
-            "SELECT CounterID, round(AVG(Income), -1) FROM hits GROUP BY CounterID",
+            "SELECT CounterID, round(COUNT(*), -1) FROM hits GROUP BY CounterID",
             "SELECT CounterID, COUNT(*) / Income FROM hits GROUP BY CounterID",
             "SELECT COUNT(*) + 1, URL FROM hits",
             "SELECT CounterID, CASE WHEN COUNT(*) > 1 THEN 1 ELSE 0 END FROM hits \

@@ -68,8 +68,8 @@ pub enum ValueOp {
     Mul,
     /// A float, of integers too, as DuckDB's `/` is: by zero, an infinity or NaN.
     Div,
-    /// `left` to `right` decimal places, `right` an integer of at least 0, half away from zero:
-    /// a float's as DuckDB's `round` does it; an integer is itself.
+    /// `left` to `right` decimal places, `right` an integer, half away from zero: a float's as
+    /// DuckDB's `round` does it; an integer is itself, to places of at least 0.
     Round,
     Compare(wcol_predicate::CmpOp),
     And,
@@ -188,11 +188,29 @@ impl Apply {
     }
 }
 
-/// `x` to `places` decimal places, half away from zero, as DuckDB's `round` does: `x` itself
-/// where scaling it leaves no finite value.
+/// `x` to `places` decimal places, before its point where negative, half away from zero, as
+/// DuckDB's `round` does since its 2.0: after the point, of the value `x` holds, so 42.525, held
+/// as a little less, gives 42.52. `x` itself where scaling it leaves no finite value, and 0
+/// where a float holds no unit so large.
 pub fn round(x: f64, places: f64) -> f64 {
-    let scale = 10f64.powf(places);
-    let rounded = (x * scale).round() / scale;
+    let scale = 10f64.powf(places.abs());
+    let rounded = if places < 0.0 {
+        if scale.is_infinite() && x.is_finite() {
+            return 0.0;
+        }
+        (x / scale).round() * scale
+    } else {
+        let scaled = x * scale;
+        let whole = scaled.trunc();
+        // `scaled` is the product rounded: at a tie, the part it dropped says whether the
+        // product lies short of it. Elsewhere both lie on one side of the tie.
+        let short = (scaled - whole).abs() == 0.5 && x.mul_add(scale, -scaled) * scaled < 0.0;
+        if short {
+            whole / scale
+        } else {
+            scaled.round() / scale
+        }
+    };
     if rounded.is_finite() {
         rounded
     } else {
@@ -226,7 +244,7 @@ pub fn check_values(computed: &[GroupValue], keys: usize, aggregates: usize) -> 
             GroupValue::Constant(_) => true,
             GroupValue::Apply(Apply { op, left, right }) => {
                 reads(left)
-                    && (op != ValueOp::Round || matches!(right, Operand::Int(0..)))
+                    && (op != ValueOp::Round || matches!(right, Operand::Int(_)))
                     && reads(right)
             }
         }
@@ -287,7 +305,10 @@ impl Window {
             WindowFunction::Shift {
                 column, default, ..
             } => (Some(column), default),
-            _ => (None, None),
+            WindowFunction::Pick { column, .. } => (Some(column), None),
+            WindowFunction::RowNumber | WindowFunction::Rank | WindowFunction::DenseRank => {
+                (None, None)
+            }
         };
         self.partition
             .iter()
@@ -318,13 +339,29 @@ pub enum WindowFunction {
         by: i64,
         default: Option<u32>,
     },
+    /// `column`'s value at one row of each row's frame, NULL without that row.
+    Pick {
+        column: u32,
+        row: Pick,
+        frame: Frame,
+    },
+}
+
+/// The row of a frame a window takes its value from: its first or last, or one with the least
+/// or greatest value, NULLs aside, in a sort's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    First,
+    Last,
+    Least,
+    Greatest,
 }
 
 impl WindowFunction {
     /// The column its values are values of, if it takes them from one as they are.
     pub fn picks(&self) -> Option<u32> {
         match *self {
-            Self::Shift { column, .. } => Some(column),
+            Self::Shift { column, .. } | Self::Pick { column, .. } => Some(column),
             _ => None,
         }
     }
@@ -421,6 +458,31 @@ mod tests {
         assert_eq!(round(2.5, 0), Some(Float(3.0)));
         assert_eq!(round(-2.5, 0), Some(Float(-3.0)));
         assert_eq!(round(1601.941292, 2), Some(Float(1601.94)));
+        // Held a little below their ties, on them, and a little above; then before the point.
+        for (x, places, rounded) in [
+            (42.525, 2, 42.52),
+            (-1.115, 2, -1.11),
+            (0.285, 2, 0.28),
+            (0.49999999999999994, 0, 0.0),
+            (2608.625, 2, 2608.63),
+            (-0.125, 2, -0.13),
+            (1.255, 2, 1.25),
+            (8.345, 2, 8.35),
+            (-1123454262683412.1, 1, -1123454262683412.2),
+            (1250.0, -2, 1300.0),
+            (-1249.9, -2, -1200.0),
+            (4.0, -1, 0.0),
+            (-5.0, -400, 0.0),
+            (f64::MAX, -20, f64::MAX),
+            (f64::INFINITY, -2, f64::INFINITY),
+        ] {
+            assert_eq!(round(x, places), Some(Float(rounded)), "{x} to {places}");
+        }
+        // The rule needs each power of ten a double holds to be that power on every platform.
+        for places in 0..=22 {
+            let exact: f64 = format!("1e{places}").parse().unwrap();
+            assert_eq!(10f64.powf(f64::from(places)), exact, "{places}");
+        }
         assert_eq!(round(f64::MAX, 2), Some(Float(f64::MAX)));
         assert_eq!(eval(ValueOp::Round, max, Some(Int(2))), max);
         let compare =

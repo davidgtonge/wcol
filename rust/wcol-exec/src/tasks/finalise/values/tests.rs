@@ -524,3 +524,20 @@ fn values_over_aggregates_compute_and_keep_groups_before_the_limit() {
     assert_eq!(rows(&[first_mean.clone(), one.clone()]), [nan]);
     assert_eq!(rows(&[keep, first_mean, one]), [first]);
 }
+
+/// A float rounds to places before its point. An integer does not: ROUND of one is itself.
+#[test]
+fn only_a_float_rounds_before_its_point() {
+    use crate::program::types::{Apply, Operand, ValueOp};
+    let round = |kind| {
+        let schema = schema(&[REGION], &[agg(kind, Some(USER))], &catalog()).unwrap();
+        let tens = GroupValue::Apply(Apply {
+            op: ValueOp::Round,
+            left: Operand::Aggregate(0),
+            right: Operand::Int(-1),
+        });
+        FinalValues::new(schema, vec![tens], GroupOrder::KEYS).err()
+    };
+    assert_eq!(round(AggKind::Avg), None);
+    assert!(round(AggKind::Count).is_some_and(|err| err.contains("reads no number")));
+}

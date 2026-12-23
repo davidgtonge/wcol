@@ -4,6 +4,8 @@
 //! to the row before it in its bucket. A probe walks its bucket's chain and emits every row of an equal
 //! key: a key of several build rows is no special case. After the build rows the table holds
 //! one row NULL in every column, in no chain: the build columns of a probe row with no match.
+//! It keeps which rows a pair has matched, for a FULL JOIN to send the others once every probe
+//! row is joined.
 
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::{OwnedWcolBatch, WcolBatch, WcolColumn};
@@ -18,9 +20,12 @@ const NONE: u32 = u32::MAX;
 const HASH_ROWS: usize = 4096;
 
 /// What the table holds a build row by besides its columns and its key's parts: its key's end,
-/// hash and chain link, and up to two bucket heads.
-pub(crate) const TABLE_ROW_BYTES: usize =
-    size_of::<usize>() + size_of::<u64>() + 2 * size_of::<u32>() + size_of::<u32>();
+/// hash and chain link, up to two bucket heads, and whether a pair matched it.
+pub(crate) const TABLE_ROW_BYTES: usize = size_of::<usize>()
+    + size_of::<u64>()
+    + 2 * size_of::<u32>()
+    + size_of::<u32>()
+    + size_of::<bool>();
 
 /// What a key holds of each part besides a text's bytes: its NULL flag, and an integer or a
 /// text's length.
@@ -34,6 +39,10 @@ pub(crate) struct BuildTable {
     next: Vec<u32>,
     /// Each bucket's last row, by its hash's low bits.
     heads: Vec<u32>,
+    /// Whether a pair has matched each row: any probe batch's may.
+    pub(crate) matched: Vec<bool>,
+    /// The rows before it are matched, or taken as rows of no match ([`Self::take_unmatched`]).
+    taken: usize,
 }
 
 impl BuildTable {
@@ -87,6 +96,8 @@ impl BuildTable {
             hashes,
             next,
             heads,
+            matched: vec![false; n],
+            taken: 0,
         })
     }
 
@@ -98,6 +109,15 @@ impl BuildTable {
     /// The row NULL in every column, last.
     pub(crate) fn null_row(&self) -> usize {
         self.rows.row_count() - 1
+    }
+
+    /// The next rows no pair matched, at most `most`, each taken once; none once all are.
+    pub(crate) fn take_unmatched(&mut self, most: usize) -> Vec<usize> {
+        let rows = self.taken..self.null_row();
+        let unmatched = rows.filter(|&row| !self.matched[row]);
+        let found: Vec<usize> = unmatched.take(most).collect();
+        self.taken = found.last().map_or(self.null_row(), |last| last + 1);
+        found
     }
 
     /// The first build row at or before chain position `at` whose key is `key`, its hash

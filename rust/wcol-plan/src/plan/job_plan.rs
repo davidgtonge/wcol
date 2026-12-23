@@ -416,10 +416,7 @@ fn plan_steps(
             let (mut exec, plan, columns) = placed;
             shift_sources(&mut exec, places.start)?;
             let WcolPhysicalPlan::Scans(plan) = &plan else {
-                return Err(WcolError::new(
-                    ErrorClass::Refused,
-                    "a footer-only answer has no Parquet export",
-                ));
+                return Err("a Parquet export the footer answers".into());
             };
             let layout = if partition_by.is_empty() {
                 layout.clone().unwrap_or_else(|| {
@@ -479,9 +476,9 @@ fn next_graph(
 ) -> WcolResult<Next> {
     let names = Names::default();
     let written = parse_sql(sql, &names)?;
-    let answered = answer_subqueries(&written, sources, steps, batch_rows, config)?;
-    let (answers, steps) = match answered {
-        Answered::All(answers, steps) => (answers, steps),
+    let answered = answer_subqueries(written, sources, steps, batch_rows, config)?;
+    let (written, answers, steps) = match answered {
+        Answered::All(written, answers, steps) => (written, answers, steps),
         Answered::Next(exec, columns, group_bytes) => {
             return Ok(Next::Subquery(exec, columns, group_bytes))
         }

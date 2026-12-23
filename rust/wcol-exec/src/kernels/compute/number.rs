@@ -17,7 +17,7 @@ use wcol_parquet::physical_type;
 use wcol_predicate::CmpOp;
 
 use super::read_column;
-use crate::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Type};
+use crate::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Ticks, Type};
 use crate::program::types::round;
 
 /// The integers an integer column holds, at its physical width.
@@ -35,7 +35,7 @@ enum Op {
     Arith(ArithOp),
     Cast(CastTo),
     Floor,
-    Round(u32),
+    Round(i32),
     Compare(CmpOp),
     /// A date's or time's field, or its start, of values counting this many a day.
     Part(DateField, i64),
@@ -189,6 +189,12 @@ impl Number {
                             Some(i64::from(holds(op, x.cmp(&y))))
                         })
                     }
+                    (Op::Cast(CastTo::Date(unit)), None) => {
+                        let per_day = Ticks::Of(unit).per_day();
+                        checked((a, present, a, present), out, nulls, kept, |x, _| {
+                            Some(x.div_euclid(per_day))
+                        })
+                    }
                     (Op::Cast(to), None) => {
                         let at = if to == CastTo::Int32 { INT32 } else { INT64 };
                         checked((a, present, a, present), out, nulls, kept, |x, _| {
@@ -221,7 +227,9 @@ impl Number {
                             CastTo::Int32 => {
                                 (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&x)
                             }
-                            CastTo::Int64 | CastTo::Float => (-TWO_63..TWO_63).contains(&x),
+                            CastTo::Int64 | CastTo::Float | CastTo::Date(_) => {
+                                (-TWO_63..TWO_63).contains(&x)
+                            }
                         };
                         checked((a, present, a, present), out, nulls, kept, |x, _| {
                             let x = x.round_ties_even();
@@ -357,6 +365,11 @@ fn date_part(
                 Some([year, month, day][at])
             })
         }
+        DateField::Week => checked(one, out, nulls, kept, |x, _| {
+            let thursday = monday(x.div_euclid(per_day)) + 3;
+            let (year, ..) = civil_from_days(thursday);
+            Some((thursday - days_from_civil(year, 1, 1)) / 7 + 1)
+        }),
         _ if per_second == 0 => checked(one, out, nulls, kept, |_, _| Some(0)),
         _ => {
             let unit = unit * per_second;
@@ -400,12 +413,22 @@ fn date_trunc(
                 .checked_mul(per_day)?
                 .checked_mul(scale)
         }),
+        DateField::Week => checked(one, out, nulls, kept, |x, _| {
+            monday(x.div_euclid(per_day))
+                .checked_mul(per_day)?
+                .checked_mul(scale)
+        }),
         // A date's time fields leave the date as it is.
         _ if per_second == 0 => checked(one, out, nulls, kept, |x, _| x.checked_mul(scale)),
         _ => checked(one, out, nulls, kept, |x, _| {
             x.div_euclid(step).checked_mul(step)
         }),
     }
+}
+
+/// The Monday of the week that `day`, counted from Thursday 1970-01-01, is in.
+fn monday(day: i64) -> i64 {
+    day - (day + 3).rem_euclid(7)
 }
 
 /// Whether `op` holds of two values in this order.

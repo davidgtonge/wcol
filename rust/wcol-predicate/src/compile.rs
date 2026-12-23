@@ -95,9 +95,6 @@ fn compile_one(filter: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> {
         } => {
             let meta = *columns.get(*column as usize)?;
             if meta.kind == ColumnKind::Text {
-                if *negated {
-                    return None;
-                }
                 let strings: Vec<&str> = values
                     .iter()
                     .map(|v| match v {
@@ -105,7 +102,7 @@ fn compile_one(filter: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> {
                         Literal::Int(_) | Literal::Float(_) => None,
                     })
                     .collect::<Option<_>>()?;
-                Some(text_filter(*column, compile_text_in(&strings)))
+                Some(text_filter(*column, compile_text_in(&strings, *negated)))
             } else if meta.is_float() {
                 Some(float_filter(
                     *column,

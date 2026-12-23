@@ -78,7 +78,7 @@ Checked in `wcol-phase6`:
        Rows { project: Vec<u32>, top_k: Option<(Vec<SortKey>, u64)>, send: RowSend },
    }
    struct Combine { group_by, aggregates, partitions: u32, table_bytes: u64 }
-   enum RowSend { Coordinator, Ranges(RangePartitionPlan), Parquet { row_group_rows, partition_columns }, Resident(KMeansConfig) }
+   enum RowSend { Coordinator, Ranges(RangePartitionPlan), Parquet { row_group_rows, columns, partition_columns }, Resident(KMeansConfig) }
    ```
 
    A scan may combine more than one computation on the same decoded, filtered batch.
@@ -999,8 +999,9 @@ exchanges as for any column. Scan wire version 3.
   columns are computed, and checked, on the rows the first filter keeps, before it drops
   some: like a `CASE` value, an overflow there can fail where DuckDB's would not.
 - Arithmetic (`+`, `-`, `*`, `/`, `%`), `CAST` (or `::`) to INTEGER, BIGINT or DOUBLE,
-  `FLOOR`, `ROUND(x, places)` of a float (half away from zero, as DuckDB's; of an integer it
-  is the integer) and a comparison of two numbers as a value (1 or 0) are number columns
+  `FLOOR`, `ROUND(x, places)` of a float (half away from zero of the value it holds, as
+  DuckDB's: 42.525, held as a little less, gives 42.52; of an integer it is the integer) and a
+  comparison of two numbers as a value (1 or 0) are number columns
   (`kernels/compute/number.rs`): each operand is a column, a table's floats too, a literal
   a constant one, read as a slice of `i64` or `f64` (borrowed, or widened into a buffer the
   column opens with) and computed in one loop chosen outside it. `/` gives a float, as
@@ -1028,18 +1029,31 @@ exchanges as for any column. Scan wire version 3.
 - A rows output (no top-k) keeps its dictionaries past their row group: a derived
   dictionary is shared, as the scanner's are, so its rows keep it too. A row query's
   computed columns are named in its Parquet output by their result names.
+- DuckDB computes a DECIMAL, which a number written with a point is, by its digits, and the
+  scan in a double. `ROUND`, `FLOOR`, `%` and a cast to an integer jump at a boundary, so of a
+  DECIMAL no double holds, such as `x * 0.35`, they are refused, and the refusal says to write
+  `CAST(x AS DOUBLE) * 0.35`, a DOUBLE in both (`sql_parser/plan/decimal.rs`). A comparison
+  is not: `x * 0.35 = 1.05` is false here where `x` is 3. Nor is a jump of such a DECIMAL read
+  from a step's table, which holds a float.
 - `NULLIF(a, b)` and `COALESCE(a, b, ...)` are `CASE`s (`CASE WHEN a <> b THEN a END`,
   `CASE WHEN a IS NOT NULL THEN a ... ELSE z END`); over aggregates they are values the
   finaliser computes, as is `ROUND`.
+- What a grouped query computes over its keys and aggregates is the finaliser's where it can
+  be: arithmetic, comparisons, `ROUND`, `NULLIF`, `COALESCE` and casts to DOUBLE of numbers.
+  Anything else (a `CASE`, `||`, a text or date function) is a scan's expression over the
+  groups: `sql_parser/over_groups.rs` nests the groups in a row query, whose `SELECT`,
+  `ORDER BY` and, for such a `HAVING`, `WHERE` read them from the step's table. An `ORDER BY`
+  of every key takes its `LIMIT` into the groups, so the step writes only those rows.
 - `toDateTime` of integer seconds is those seconds, UTC; `DATE_TRUNC('minute', ...)` answers
   in seconds too, and `extract(minute FROM ...)` the minute of the hour, 0 to 59. The oracle
   reads them in DuckDB as `make_timestamp(seconds * 1e6)`.
 - `EXTRACT(field FROM x)` and `DATE_TRUNC('field', x)` of a DATE or TIMESTAMP
-  (`ColumnExpr::DatePart` and `DateTrunc`, year to second) are number columns too, each a
+  (`ColumnExpr::DatePart` and `DateTrunc`, year to second and the ISO week) are number columns too, each a
   loop over the stored integers knowing how many make a day (`Ticks`): a time field by
   division, a date field by the civil calendar (`wcol_data::date`), before 1970 as after. A
   start is a TIMESTAMP of its input's unit, of a DATE in seconds, which the planner prints as
-  one (`Columns::print`). A minute of plain integers is still `TruncMinute` and
+  one (`Columns::print`). `CAST(x AS DATE)` of a TIMESTAMP (`CastTo::Date`) is the days
+  before its day, which print as a DATE. A minute of plain integers is still `TruncMinute` and
   `MinuteOfHour`, so ClickBench's plans are unchanged; `TruncMinute` shares `DateTrunc`'s
   loop. `MOD(a, b)` is `a % b`.
 - A `GROUP BY` may name a `SELECT` alias that no column has (Q18's `m`).
@@ -1107,8 +1121,12 @@ exchanges as for any column. Scan wire version 3.
 - A constant is written once when the scan opens: an integer on every row, or text as a
   dictionary of one entry that every row's id picks, under each batch's scope.
 - `CASE WHEN p1 THEN v1 WHEN p2 THEN v2 ... ELSE v END` (`kernels/compute/case.rs`, Q39 and
-  the randomized queries) holds values of one type, integers or text, each a column the scan
-  reads or computes before it (a literal is a constant column). Each branch's predicates, a
+  the randomized queries) holds values of one type, each a column the scan reads or computes
+  before it (a literal is a constant column): text, integers, floats (an integer among them is
+  cast to DOUBLE, as DuckDB casts it), or dates, times, timestamps or decimals of one type,
+  which it holds as the integers they are stored as and prints as its values do. A literal
+  `NULL` is a value of any type: an `ELSE NULL` is no `ELSE`, and a branch's is a `CASE` of no
+  branches, which is always NULL. Each branch's predicates, a
   conjunction as a `WHERE` has, test the table's columns or computed ones before it
   (`LOWER(URL) LIKE '%.html%'`), and run as the scan's filter does (`BatchFilter::select`) on the
   rows the filter keeps that no branch before took, into the branch's mask; the rows none

@@ -140,10 +140,12 @@ fn only_the_native_host_runs_a_join() {
 }
 
 #[test]
-fn a_join_but_on_an_equality_of_each_side_is_refused() {
-    let sql = "SELECT COUNT(*) FROM hits a JOIN hits b ON a.n < b.n";
-    let refused = plan(sql, tiny(), CrossSlot::Thread).unwrap_err();
-    assert_eq!(refused.class(), ErrorClass::Refused);
+fn a_join_but_on_an_equality_of_integers_or_text_is_refused() {
+    for on in ["a.n < b.n", "a.f = b.f", "a.n = b.f"] {
+        let sql = format!("SELECT COUNT(*) FROM hits a JOIN hits b ON {on}");
+        let refused = plan(&sql, tiny(), CrossSlot::Thread).unwrap_err();
+        assert_eq!(refused.class(), ErrorClass::Refused, "{on}");
+    }
 }
 
 /// A LEFT, SEMI or ANTI JOIN builds its right side, however few bytes its left sends, and
@@ -188,6 +190,35 @@ fn a_join_that_keeps_left_rows_builds_its_right_side() {
         let nullable = |id: u32| program.catalog[id as usize].may_be_null();
         assert!(!nullable(0), "{sql}");
         assert_eq!(nullable(width), kind == JoinKind::Left, "{sql}");
+    }
+}
+
+/// A FULL JOIN keeps each side's rows: its ON's predicates are all its residual, its WHERE's all
+/// run after it, no side's scan drops a row, and each side's columns may be NULL. The side of
+/// fewer bytes builds, as an INNER JOIN's does.
+#[test]
+fn a_full_join_drops_no_row_of_a_side() {
+    let width = tiny().leaves.len() as u32;
+    for (sent, build) in [("a.id, a.s", width), ("b.id, b.s", 0)] {
+        let sql = format!(
+            "SELECT {sent} FROM hits a FULL JOIN hits b ON a.n = b.n AND a.id > 2 AND b.id > 3 \
+             AND a.id < b.id WHERE a.f > 0 AND b.f > 0"
+        );
+        let exec = plan(&sql, tiny(), CrossSlot::Thread).unwrap();
+        let ExecutionPlan::Graph { tasks, .. } = &exec else {
+            panic!("a join plans a graph");
+        };
+        let (_, program) = joins(&exec)[0];
+        assert_eq!(program.kind, JoinKind::Full);
+        assert_eq!((program.residual.len(), program.filter.len()), (3, 2));
+        assert_eq!(program.keys[0].build, build + 1, "{sql}");
+        let nullable = |id: u32| program.catalog[id as usize].may_be_null();
+        assert!(nullable(0) && nullable(width));
+        for task in tasks {
+            if let TaskProgram::Scan(scan) = &task.program {
+                assert!(scan.filter.is_empty());
+            }
+        }
     }
 }
 

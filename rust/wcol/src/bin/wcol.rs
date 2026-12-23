@@ -1,7 +1,7 @@
 //! Run one SQL query over a Parquet file on the native host (`docs/native-host.md` stage 3).
 //!
 //! ```text
-//! cargo run --release -p wcol --features native --bin native_run -- \
+//! cargo run --release -p wcol -- \
 //!     data/hits_subset_500k.parquet 'SELECT COUNT(*) FROM hits' [--threads N] [--nodes N] \
 //!     [--table hits] [--memory BYTES] [--share N] [--row-cap N] \
 //!     [--types COLUMN=TYPE,...]
@@ -44,7 +44,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const BATCH_ROWS: u32 = 32_768;
 /// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.
 const ROW_CAP: u32 = 100_000;
-const USAGE: &str = "usage: native_run <file.parquet> <sql> [--threads N] [--nodes N] \
+const USAGE: &str = "usage: wcol <file.parquet> <sql> [--threads N] [--nodes N] \
                      [--table NAME] [--memory BYTES] [--share N] [--row-cap N] \
                      [--types COLUMN=TYPE,...]";
 

@@ -140,7 +140,7 @@ pub struct FileRun<'a> {
     pub hash_reducers: Option<u32>,
 }
 
-/// The answer to `sql` over the Parquet file at `path` (table `t`) as `native_run` gives it, or
+/// The answer to `sql` over the Parquet file at `path` (table `t`) as `wcol` gives it, or
 /// why it is refused: the footer read from the file, one scan of `batch_rows`-row batches, run
 /// by the single-thread executor in tier order within [`FILE_BUDGET`].
 pub fn file_answer(path: &Path, sql: &str, batch_rows: u32) -> Result<String, String> {
@@ -156,7 +156,7 @@ pub fn file_answer(path: &Path, sql: &str, batch_rows: u32) -> Result<String, St
     table_answer(path, sql, &run).map_err(|err| err.as_str().to_owned())
 }
 
-/// The answer to `sql` over the Parquet file at `path` as `native_run` gives it, run as `run`
+/// The answer to `sql` over the Parquet file at `path` as `wcol` gives it, run as `run`
 /// says, or why it failed, with the failure's class: planning's, or a task's.
 pub fn table_answer(path: &Path, sql: &str, run: &FileRun<'_>) -> WcolResult<String> {
     staged_answer(path, sql, run).map_err(|(_, err)| err)

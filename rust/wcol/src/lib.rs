@@ -9,6 +9,7 @@
 #![deny(unused, dead_code)]
 
 pub mod alloc_track;
+pub mod export;
 mod file_at;
 #[cfg(unix)]
 pub mod footer_cache;

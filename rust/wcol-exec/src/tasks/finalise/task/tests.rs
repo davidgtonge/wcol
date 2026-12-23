@@ -29,8 +29,7 @@ use crate::program::types::{
     AggExpr, AggKind, Apply, GroupValue, Operand, SortKey, SortTarget, ValueOp, Window,
     WindowFunction,
 };
-use crate::tasks::finalise::coordinator::CoordinatorStep;
-use crate::tasks::finalise::coordinator::ExportColumn;
+use crate::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn, ExportFormat};
 use crate::transport::spill::{GrowPlan, Room, RunParts, RUN_PART_BYTES};
 use wcol_data::wcs::{encode_frame, FRAME_END};
 use wcol_data::{utf8_span, DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, WcolColumn};
@@ -254,7 +253,7 @@ fn a_streamed_export_keeps_the_schema_types_of_columns_of_nulls() {
         logical: Logical::None,
     };
     let parquet = CoordinatorStep::Parquet {
-        target_row_group_rows: 64,
+        format: ExportFormat::plain(64),
         columns: vec![column("URL", 6), column("RegionID", 2), column("m", 5)],
     };
     let p = FinaliseProgram {
@@ -723,7 +722,7 @@ fn parquet_query() -> (Query, CoordinatorStep) {
         logical: Logical::None,
     };
     let parquet = CoordinatorStep::Parquet {
-        target_row_group_rows: 2,
+        format: ExportFormat::plain(2),
         columns: vec![column("RegionID", 2), column("c", 2), column("s", 5)],
     };
     (q, parquet)
@@ -765,7 +764,7 @@ fn a_streamed_shard_export_equals_its_golden() {
         logical: Logical::None,
     };
     let parquet = CoordinatorStep::Parquet {
-        target_row_group_rows: 64,
+        format: ExportFormat::plain(64),
         columns: vec![column("UserID"), column("c"), column("s")],
     };
     let batches = (0..3).map(|b| batch(300, move |r| Some((b * 300 + r) as i64)));
@@ -1161,7 +1160,7 @@ fn row_parquet_bytes_equal_their_golden() {
         logical: Logical::None,
     };
     let parquet = CoordinatorStep::Parquet {
-        target_row_group_rows: 128,
+        format: ExportFormat::plain(128),
         columns: vec![column("RegionID"), column("UserID")],
     };
     let steps = vec![CoordinatorStep::Project(vec![REGION, USER]), parquet];
@@ -1585,7 +1584,7 @@ fn a_row_finaliser_of_no_producers_writes_its_empty_answer() {
     };
     assert_eq!(row_tail(vec![join()], &[]), row_stream([]));
     let parquet = CoordinatorStep::Parquet {
-        target_row_group_rows: 128,
+        format: ExportFormat::plain(128),
         columns: vec![ExportColumn {
             name: "UserID".into(),
             optional: true,

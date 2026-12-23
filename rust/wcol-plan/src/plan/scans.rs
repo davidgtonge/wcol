@@ -350,12 +350,12 @@ pub fn scan_output(
     Ok(match shape {
         Shape::Parts {
             project,
-            row_group_rows,
+            format,
             partition_columns,
         } => {
             let ids = project.clone().unwrap_or_else(|| lent.to_vec());
             let send = RowSend::Parquet {
-                row_group_rows: *row_group_rows,
+                format: *format,
                 columns: export_columns_of(&ids, catalog)?,
                 partition_columns: partition_columns.clone(),
             };

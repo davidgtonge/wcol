@@ -134,3 +134,8 @@ path = "tests/runtime/feature_matrix.rs"
 [[example]]
 name = "memory_fuzz"
 required-features = ["native", "alloc-track-native"]
+
+[[test]]
+name = "native_export"
+path = "tests/runtime/native_export.rs"
+required-features = ["native"]

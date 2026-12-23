@@ -5,6 +5,7 @@
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_PAGE_COMPACT};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
+use wcol_parquet::codec::Codec;
 
 /// The most inputs one copy reads: the host opens a reader for each.
 pub const MAX_COPY_INPUTS: usize = 256;
@@ -16,6 +17,8 @@ pub struct PageCopyProgram {
     pub inputs: usize,
     /// The schema's leaves, which every input shares.
     pub columns: Vec<CatalogColumn>,
+    /// What every chunk's pages are compressed with.
+    pub codec: Codec,
     /// The output's row groups, in order.
     pub row_groups: Vec<CopiedRowGroup>,
 }
@@ -43,6 +46,7 @@ pub fn encode_page_copy(program: &PageCopyProgram) -> WcolResult<Vec<u8>> {
     let mut out = plan_header(OP_PAGE_COMPACT);
     out.extend_from_slice(&(program.inputs as u32).to_le_bytes());
     encode_catalog(&mut out, &program.columns);
+    out.extend_from_slice(&(program.codec.code() as u32).to_le_bytes());
     out.extend_from_slice(&(program.row_groups.len() as u32).to_le_bytes());
     for group in &program.row_groups {
         out.extend_from_slice(&group.input.to_le_bytes());
@@ -61,6 +65,7 @@ pub fn encode_page_copy(program: &PageCopyProgram) -> WcolResult<Vec<u8>> {
 pub fn decode_page_copy(cur: &mut PlanCursor<'_>) -> WcolResult<PageCopyProgram> {
     let inputs = cur.u32()? as usize;
     let columns = cur.catalog()?;
+    let codec = (Codec::from_code(cur.u32()? as i32)).ok_or("a page copy's codec is unknown")?;
     let row_groups = cur.list(|cur| {
         let input = cur.u16()?;
         let rows = cur.i64()?;
@@ -86,6 +91,7 @@ pub fn decode_page_copy(cur: &mut PlanCursor<'_>) -> WcolResult<PageCopyProgram>
     let program = PageCopyProgram {
         inputs,
         columns,
+        codec,
         row_groups,
     };
     check(&program)?;
@@ -140,6 +146,7 @@ mod tests {
                 max_rep: 0,
                 null_free: false,
             }],
+            codec: Codec::Uncompressed,
             row_groups: vec![CopiedRowGroup {
                 input,
                 rows: 4,

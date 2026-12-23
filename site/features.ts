@@ -78,7 +78,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     group: "Output and tools",
     rows: [
       ["Rows as JSON", EVERYWHERE],
-      ["Results as Parquet files", ["soon", "no", "yes"], "On your machine, converting CSV comes first."],
+      ["Results as Parquet files", ["yes", "no", "yes"], "Not of a join yet."],
       ["A dbt adapter", ["soon", "no", "no"]],
     ],
   },

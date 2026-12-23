@@ -226,8 +226,7 @@ pub(crate) fn plan_logical_job(
     // The footer counts the rows of a client's one group, and does nothing else without a column.
     // Any other plan has a scan, which reads one.
     let one_group = logical.aggregate().is_some_and(|a| a.group_by.is_empty());
-    let counted =
-        one_group && logical.computed.is_empty() && config.parquet_row_group_rows.is_none();
+    let counted = one_group && logical.computed.is_empty() && config.parquet.is_none();
     if logical.columns.is_empty() && !counted {
         logical.columns.extend(narrowest(objects));
     }
@@ -611,11 +610,9 @@ pub(crate) fn shape_graph(
             sort,
             splits,
             project,
-            row_group_rows,
+            format,
         } => {
-            let sink = Sink::Parquet {
-                row_group_rows: *row_group_rows,
-            };
+            let sink = Sink::Parquet(*format);
             let project = root_project(sink, project, columns);
             let file = row_file(sink, catalog(&programs), &[], columns)?;
             let steps = row_steps(&[], sort, None, project.as_deref(), file);
@@ -713,7 +710,7 @@ fn merge_steps(
 ) -> WcolResult<Vec<CoordinatorStep>> {
     match merge.sink {
         Sink::Rows => Ok(finalize_steps(merge)?),
-        Sink::Parquet { row_group_rows } => export_steps(merge, columns, catalog, row_group_rows),
+        Sink::Parquet(format) => export_steps(merge, columns, catalog, format),
     }
 }
 
@@ -756,9 +753,12 @@ pub(crate) fn node_programs(
             .binary_search_by_key(&(row_group, leaf), |chunk| (chunk.row_group, chunk.leaf))
             .map_or(0, |at| footer.chunks[at].pages.uncompressed)
     })?;
-    let memory = config
-        .scans_memory
-        .map(|memory| memory / scans.len().max(1));
+    let memory = match plan.shape {
+        Shape::Parts { .. } => config.row_scan_memory(),
+        _ => config
+            .scans_memory
+            .map(|memory| memory / scans.len().max(1)),
+    };
     scans
         .into_iter()
         .map(|scan| {

@@ -705,7 +705,7 @@ fn row_output_bytes(rows: &Rows, batch_rows: usize, string_bytes: usize) -> Opti
         }
     };
     let send = match &rows.send {
-        RowSend::Parquet { .. } => parquet_sink_bytes(batch)?,
+        RowSend::Parquet { format, .. } => parquet_sink_bytes(*format, batch)?,
         RowSend::Hash { keys, .. } => hash_split_bytes(batch_rows, columns, keys.len())?,
         RowSend::Coordinator | RowSend::Ranges { .. } => 0,
         #[cfg(feature = "kmeans")]

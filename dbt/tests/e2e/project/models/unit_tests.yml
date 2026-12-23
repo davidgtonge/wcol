@@ -1,0 +1,10 @@
+unit_tests:
+  - name: customers_keeps_its_rows
+    model: customers
+    config:
+      enabled: "{{ var('refused_tests', false) }}"
+    given:
+      - input: source('raw', 'customers')
+        rows: [{id: 1, name: a}]
+    expect:
+      rows: [{id: 1, name: a}]

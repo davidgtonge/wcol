@@ -1,0 +1,8 @@
+snapshots:
+  - name: a_snapshot
+    relation: ref('customers')
+    config:
+      enabled: "{{ var('refused', false) }}"
+      unique_key: id
+      strategy: check
+      check_cols: all

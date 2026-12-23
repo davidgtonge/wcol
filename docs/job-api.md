@@ -52,7 +52,7 @@ If a file keeps [dates as plain numbers](command.md#dates-kept-as-numbers), say 
 
 ## Iceberg tables
 
-First [set up the catalog](deploy.md#iceberg-catalogs). A request then names it, and never holds its address or token. `namespace` is a name, or a list of names if one is inside another, with the outermost first.
+First [build WCOL with Iceberg and set up the catalog](deploy.md#iceberg-catalogs). A request then names it, and never holds its address or token. `namespace` is a name, or a list of names if one is inside another, with the outermost first.
 
 A job reads the table as it was when the job was sent:
 

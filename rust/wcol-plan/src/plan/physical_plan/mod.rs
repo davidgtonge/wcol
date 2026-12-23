@@ -77,6 +77,7 @@ use fetch::*;
 use shape::*;
 pub(crate) use shape::{rows_kept, smallest_groups};
 pub use shape::{HashKeys, Merge, Shape, Sink};
+#[cfg(feature = "iceberg")]
 pub(crate) use units::no_row_can_pass;
 use units::*;
 use wcol_exec::program::compute::Computed;

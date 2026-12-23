@@ -2,16 +2,18 @@
 //! at a time. What to read next is decided here; the host reads it.
 
 use std::fmt::Write;
+use std::sync::Arc;
 
 use serde_json::Value;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_iceberg::{
     manifests, vector_rows, Bounds, Column, Deletes, Error, Ranges, Table, TableFiles,
 };
+use wcol_parquet::footer_plan::Plan;
 use wcol_predicate::Predicate;
 
 use crate::plan::iceberg_deletes::position_rows;
-use crate::plan::iceberg_files::without_rows;
+use crate::plan::iceberg_files::{as_table, with_deleted, without_rows};
 use crate::plan::job::TableLocation;
 use crate::plan::job_plan::{job_sources, take_byte_list, take_bytes, take_u32};
 use crate::plan::physical_plan::no_row_can_pass;
@@ -287,6 +289,26 @@ impl IcebergTable {
             columns: wcol_iceberg::columns(&table["schema"]).map_err(classed)?,
             deleted,
         })
+    }
+
+    pub(crate) fn file_count(&self) -> usize {
+        self.files
+    }
+
+    /// The footer of this table when no file of it is read.
+    pub(crate) fn without_rows(&self) -> Plan {
+        without_rows(&self.columns)
+    }
+
+    /// `files`, its data files' own footers, as footers of its schema without its deleted rows.
+    pub(crate) fn footers(&self, files: &[Arc<Plan>]) -> WcolResult<Vec<Arc<Plan>>> {
+        let files: Vec<&Plan> = files.iter().map(AsRef::as_ref).collect();
+        let deleted = self.deleted.iter().map(Vec::as_slice);
+        as_table(&self.columns, &files)?
+            .into_iter()
+            .zip(deleted.chain(std::iter::repeat(&[][..])))
+            .map(|(file, rows)| with_deleted(file, rows).map(Arc::new))
+            .collect()
     }
 }
 

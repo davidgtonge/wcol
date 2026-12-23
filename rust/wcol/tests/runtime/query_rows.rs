@@ -318,8 +318,8 @@ fn a_time_outside_the_day_is_refused() {
     }
 }
 
-/// A table is all its files, more than there are scans included, up to the most WCOL reads. A
-/// file that is not there is named.
+/// A table is all its files, more than there are scans or a task has ports included. A file that
+/// is not there is named.
 #[test]
 fn a_table_is_all_its_files() {
     let sum = |files: &[&str]| {
@@ -329,12 +329,9 @@ fn a_table_is_all_its_files() {
     let tiny = "tests/fixtures/features/tiny.parquet";
     let total = |files: &[&str]| sum(files).unwrap()["rows"][0][0].as_u64().unwrap();
     let one = total(&[tiny]);
-    for files in [2, 5, MAX_STREAM_INPUT_PORTS] {
+    for files in [2, 5, MAX_STREAM_INPUT_PORTS + 1] {
         assert_eq!(total(&vec![tiny; files]), files as u64 * one);
     }
-    let many = sum(&[tiny; MAX_STREAM_INPUT_PORTS + 1]).unwrap_err();
-    assert_eq!(many.class(), ErrorClass::Refused);
-    assert!(many.as_str().contains("a table of 129 files"), "{many}");
     let missing = sum(&[tiny, "none.parquet"]).unwrap_err();
     assert_eq!(missing.class(), ErrorClass::BadInput);
     assert!(missing.as_str().contains("none.parquet: "), "{missing}");

@@ -41,6 +41,8 @@ native = ["zstd", "dep:mimalloc", "dep:libmimalloc-sys"]
 simd = ["wcol-exec/simd"]
 # `CREATE MODEL`'s k-means, which the native binaries leave out; the tests turn it on.
 kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]
+# Iceberg tables in a job, which no native host reads yet; the tests turn it on.
+iceberg = ["wcol-plan/iceberg"]
 
 [[test]]
 name = "clickbench_exec_group"

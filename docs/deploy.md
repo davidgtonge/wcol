@@ -158,10 +158,10 @@ Jobs can read [Iceberg tables](job-api.md#iceberg-tables) from R2 Data Catalog, 
    npx wrangler secret put WCOL_ICEBERG_TOKEN_MAIN --config cloudflare/wrangler.toml
    ```
 
-4. Build with ZSTD, which most Iceberg writers use, and deploy. This build needs `clang` and `llvm`:
+4. Build with Iceberg, which the default build leaves out, and with ZSTD, which most Iceberg writers use. Then deploy. This build needs `clang` and `llvm`:
 
    ```sh
-   npm run build:wasm:zstd
+   npm run build:wasm:iceberg
    npm run deploy
    ```
 
@@ -175,6 +175,8 @@ npm ci
 npm run build:wasm
 npm run deploy
 ```
+
+If you read Iceberg tables, build with `npm run build:wasm:iceberg` here too.
 
 Your changes to the two `wrangler` files stay, unless the new version changes the same lines. Git tells you if so.
 

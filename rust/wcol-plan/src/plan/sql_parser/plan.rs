@@ -6,7 +6,9 @@ use super::fold;
 use super::inline::has_window;
 use super::lower::same_name;
 use super::walk::{children, visit_all, visit_mut};
-use super::{AggFn, BinOp, Expr, Ident, JoinKind, Query, Reads};
+#[cfg(feature = "iceberg")]
+use super::JoinKind;
+use super::{AggFn, BinOp, Expr, Ident, Query, Reads};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
 use wcol_exec::kernels::compute::{parses, Regex, Replace};
@@ -147,6 +149,7 @@ pub fn plan_lowered<'a>(
 /// What a row of `table`, of `columns`, passes wherever `query` uses it: a conjunction for each
 /// time `query` reads the table. A condition that is not of the table's columns alone, or that
 /// does not plan, is left out, and so is one that a JOIN keeps the rows failing.
+#[cfg(feature = "iceberg")]
 pub fn read_filters<'a>(
     query: &Query<'a>,
     table: Ident<'_>,
@@ -195,6 +198,7 @@ pub fn read_filters<'a>(
 
 /// Says of a text column itself what `filter` tests of a column computed from it: that it is
 /// ordered so with a literal ([`Columns::comparison`]).
+#[cfg(feature = "iceberg")]
 fn order_texts(filter: &mut [Predicate], cols: &Columns<'_, '_>) {
     let ordered = |truth: u32| match *cols.expr(truth)? {
         ColumnExpr::Compare { op, left, right } => match cols.expr(right)? {
@@ -236,6 +240,7 @@ fn terms<'q, 'a>(pred: &'q Expr<'a>) -> Vec<&'q Expr<'a>> {
 
 /// Names each column of `term`, of a JOIN's side `side`, as the side's table alone does: `false`
 /// where one is not, or may not be, of that side.
+#[cfg(feature = "iceberg")]
 fn own_columns(term: &mut Expr<'_>, side: Ident<'_>) -> bool {
     let mut own = true;
     visit_mut(term, &mut |expr| {

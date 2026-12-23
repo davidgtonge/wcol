@@ -15,7 +15,6 @@ use crate::plan::execution_graph::{
     attach_output_plan, encode_execution_plan_wire, write_json_at_root, ExecutionPlan,
     RootOutputKind, TaskProgram,
 };
-use crate::plan::iceberg_files::{as_table, with_deleted, without_rows};
 use crate::plan::iceberg_table::IcebergTable;
 use crate::plan::job::{
     parse_job, Host, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
@@ -97,10 +96,15 @@ pub enum JobPlan {
 }
 
 /// The parsed job and the objects whose footers [`plan_job`] needs, in order. An Iceberg table's
-/// are its data files, which its metadata names
-/// ([`read_table`](crate::plan::iceberg_table::read_table)): none here.
+/// are its data files, which its metadata names (`iceberg_table`): none here.
 pub fn job_sources(body: &str) -> WcolResult<(Job, Vec<ObjectLocation>)> {
     let job = parse_job(body).map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
+    #[cfg(not(feature = "iceberg"))]
+    if (job.request.sources().iter())
+        .any(|source| matches!(source.location, TableLocation::Iceberg(_)))
+    {
+        return Err(crate::plan::iceberg_table::not_built());
+    }
     let locations = |source: &NamedObject| match &source.location {
         TableLocation::Objects(objects) => objects.clone(),
         TableLocation::Iceberg(_) => Vec::new(),
@@ -683,11 +687,11 @@ fn job_tables(
                 let iceberg = iceberg
                     .next()
                     .ok_or("an Iceberg table without its metadata")?;
-                if iceberg.files == 0 {
-                    sources.add_empty(table, without_rows(&iceberg.columns));
+                if iceberg.file_count() == 0 {
+                    sources.add_empty(table, iceberg.without_rows());
                     continue;
                 }
-                iceberg_footers(iceberg, take(iceberg.files)?)?
+                iceberg.footers(take(iceberg.file_count())?)?
             }
         };
         sources.add_own(table, object_ids(table, typed.len()), typed);
@@ -696,18 +700,6 @@ fn job_tables(
         return Err("more footers or Iceberg tables than the job has".into());
     }
     Ok(sources)
-}
-
-/// The footers `files` of the data files of `table`, each with the table's columns and without
-/// the rows it deletes.
-fn iceberg_footers(table: &IcebergTable, files: &[Arc<Plan>]) -> WcolResult<Vec<Arc<Plan>>> {
-    let files: Vec<&Plan> = files.iter().map(AsRef::as_ref).collect();
-    let deleted = table.deleted.iter().map(Vec::as_slice);
-    as_table(&table.columns, &files)?
-        .into_iter()
-        .zip(deleted.chain(std::iter::repeat(&[][..])))
-        .map(|(file, rows)| with_deleted(file, rows).map(Arc::new))
-        .collect()
 }
 
 /// `footer` with each column `types` names read as its type: a DATE of an INT32, a TIMESTAMP
@@ -945,7 +937,7 @@ pub struct PlanRequest {
 /// Host input: `u32` max nodes, `u32` batch rows, bytes job JSON, `u32` footer count, then
 /// per footer `u64` file size and bytes footer (each table's in the job's order), then `u32`
 /// table count and bytes per table: its Iceberg ones, as
-/// [`read_table`](crate::plan::iceberg_table::read_table) gave them. Optional trailing `u32` min
+/// `iceberg_table` gave them. Optional trailing `u32` min
 /// bytes per node; a second trailing `u32` is a hash-reducer override (`0` omits).
 fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
     let mut cur = input;

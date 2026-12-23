@@ -70,7 +70,12 @@ const job = (jobId: string, sql: string, table = "events", fields: Record<string
   ...fields,
 });
 
-describe("a job over an Iceberg table", () => {
+/** Why the coordinator these tests run refuses an Iceberg table, if it was built without them. */
+const notBuilt = await cluster()
+  .submit(job("iceberg-built", "SELECT 1 AS n FROM t"))
+  .then(({ body }) => /built without the iceberg feature/.test(String(body.error)) && "build the coordinator with iceberg first");
+
+describe("a job over an Iceberg table", { skip: notBuilt }, () => {
   it("answers on the coordinator and on nodes, in one graph and in steps", { timeout: 60_000 }, async () => {
     const jobs = cluster();
     const ids = Array.from({ length: 300 }, (_, i) => i + 100).filter((id) => id !== 150);

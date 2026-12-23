@@ -8,10 +8,13 @@
  *   node scripts/build-split-wasm.mjs node gzip,zstd
  *   node scripts/build-split-wasm.mjs coordinator
  *   node scripts/build-split-wasm.mjs coordinator zstd
+ *   node scripts/build-split-wasm.mjs coordinator iceberg,zstd
  *
  * `gzip` and `zstd` enable the scanner's gzip and ZSTD page decoders. The coordinator runs a
  * small job's scan itself, so a deployment builds both modules with the same ones. The default
  * builds leave them off.
+ *
+ * `iceberg` lets the coordinator plan over Iceberg tables. The node's scans need nothing for it.
  *
  * Both builds always turn on `kmeans` (`CREATE MODEL`), which native builds leave out: the
  * hosts drive the resident k-means through exports only it links.
@@ -32,9 +35,9 @@ import { NODE_ENTRY_EXPORT, PLANNER_EXPORTS, wasmExportNames } from "./node-wasm
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const rustDir = path.join(root, "rust");
 const which = process.argv[2];
-const CODECS = ["gzip", "zstd"];
+const FEATURES = { node: ["gzip", "zstd"], coordinator: ["gzip", "zstd", "iceberg"] };
 
-function codecs(arg) {
+function optional(arg) {
   if (arg === undefined) return [];
   const names = arg
     .split(",")
@@ -44,16 +47,16 @@ function codecs(arg) {
   if (
     names.length === 0 ||
     unique.size !== names.length ||
-    names.some((name) => !CODECS.includes(name))
+    names.some((name) => !FEATURES[which]?.includes(name))
   ) {
     return null;
   }
   return names;
 }
 
-const features = codecs(process.argv[3]);
+const features = optional(process.argv[3]);
 if ((which !== "node" && which !== "coordinator") || features === null) {
-  console.error("usage: build-split-wasm.mjs node|coordinator [gzip|zstd|gzip,zstd]");
+  console.error("usage: build-split-wasm.mjs node|coordinator [gzip,zstd], and iceberg for the coordinator");
   process.exit(2);
 }
 

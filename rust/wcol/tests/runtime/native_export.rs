@@ -1,0 +1,559 @@
+//! A query's rows as Parquet files on disk (`wcol::export`), and the `wcol` command's `--output`.
+//! Each kind of export is read back by WCOL and has DuckDB's rows, on every executor.
+
+#[path = "../common/duckdb.rs"]
+mod duckdb;
+#[path = "../common/jobs.rs"]
+mod jobs;
+
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use duckdb::duckdb_answers;
+use jobs::{fixture_path, json_rows, same_answer, staged_answer, thread_counts, FileRun};
+use serde_json::Map;
+use wcol::export::{parquet_body, run_export, Exported, Options, Target, Unfinished, Written};
+use wcol::native_job::{footer, plan};
+use wcol::run_native::{Executor, Order, Source, Threads};
+use wcol_data::error::WcolResult;
+use wcol_parquet::footer_plan::Chunk;
+use wcol_parquet::Plan;
+use wcol_plan::plan::job_plan::PlanRequest;
+
+const RANGES: &str = "ranges/duckdb_ranges.parquet";
+const NULLS: &str = "duckdb_nulls.parquet";
+const TEXT: &str = "text/duckdb_text.parquet";
+const TYPES: &str = "types/duckdb_types.parquet";
+const BUDGET: u64 = 1 << 30;
+
+/// A new folder of the system's temporary directory, removed with all it holds when dropped.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("wcol-export-{}-{name}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    /// The names in it, hidden ones among them.
+    fn names(&self) -> Vec<String> {
+        names(&self.0)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn names(folder: &Path) -> Vec<String> {
+    let entries = fs::read_dir(folder).unwrap();
+    let mut names: Vec<String> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The Parquet files of the export at `path`, in the order of their names.
+fn files(path: &Path) -> Vec<PathBuf> {
+    if path.is_file() {
+        return vec![path.to_path_buf()];
+    }
+    let entries = names(path).into_iter().map(|name| path.join(name));
+    entries.flat_map(|entry| files(&entry)).collect()
+}
+
+/// Export `sql` over the file `source`, as table `t`, by at most three scans.
+fn export(
+    source: &Path,
+    sql: &str,
+    target: Target,
+    options: &Options,
+    executor: Executor,
+    budget: u64,
+) -> WcolResult<Exported> {
+    let file = File::open(source).unwrap();
+    let body = parquet_body("t", sql, &target, options, Some(budget), &Map::new());
+    let request = PlanRequest {
+        max_nodes: 3,
+        batch_rows: 1024,
+        body: &body,
+        footers: vec![footer(&file)?],
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    };
+    let job = plan(&request)?;
+    let to = Unfinished::begin(target)?;
+    let sources = [Source::File(&file)];
+    run_export(&sources, &request, &job, executor, Some(budget), to)
+}
+
+/// The rows of `sql` over the export at `path`, one file after another, as JSON arrays.
+fn read_back(path: &Path, sql: &str) -> Vec<String> {
+    let run = FileRun {
+        table: "t",
+        types: &[],
+        batch_rows: 1024,
+        nodes: 1,
+        executor: Executor::Single(Order::Tiers),
+        budget: Some(BUDGET),
+        hash_reducers: None,
+    };
+    let rows = |file: &PathBuf| json_rows(&staged_answer(file, sql, &run).unwrap(), false);
+    files(path).iter().flat_map(rows).collect()
+}
+
+fn executors() -> impl Iterator<Item = Executor> {
+    std::iter::once(Executor::Single(Order::Tiers)).chain(thread_counts().map(Executor::from))
+}
+
+fn threads() -> Executor {
+    Executor::Threads(Threads::new(4))
+}
+
+/// Exports of a fixture, each with the files its folder has, and the file of DuckDB's answers.
+struct Cases {
+    fixture: &'static str,
+    golden: &'static str,
+    exports: &'static [(&'static str, usize)],
+}
+
+const CASES: [Cases; 4] = [
+    Cases {
+        fixture: RANGES,
+        golden: "native_export_ranges",
+        exports: &[
+            // Each scan writes its rows.
+            ("SELECT * FROM t WHERE n % 10 = 0", 3),
+            // Workers each sort and write a range.
+            ("SELECT n, s FROM t WHERE n % 10 = 0 ORDER BY n DESC", 2),
+            // One root sorts, or stops.
+            ("SELECT s, n FROM t ORDER BY s, n LIMIT 700", 1),
+            // Aggregates: of groups, and of all rows.
+            (
+                "SELECT s, MIN(n) AS low, AVG(e) AS mean FROM t GROUP BY s",
+                1,
+            ),
+            ("SELECT COUNT(*) AS c, MAX(e) AS top FROM t", 1),
+            // No rows.
+            ("SELECT * FROM t WHERE e < 0", 1),
+            (
+                "SELECT s, COUNT(*) AS c FROM t WHERE e = 1 AND n = 0 GROUP BY s",
+                1,
+            ),
+            // Steps before the last graph: a subquery's rows, and a CTE's table.
+            ("SELECT n FROM t WHERE e = (SELECT MAX(e) FROM t)", 1),
+            (
+                "WITH g AS (SELECT s, COUNT(*) AS c FROM t GROUP BY s) \
+                 SELECT c, COUNT(*) AS n FROM g GROUP BY c",
+                1,
+            ),
+        ],
+    },
+    Cases {
+        fixture: NULLS,
+        golden: "native_export_nulls",
+        exports: &[
+            ("SELECT p, d FROM t WHERE d < 20 OR d IS NULL", 3),
+            (
+                "SELECT d, COUNT(*) AS c, SUM(p) AS total FROM t GROUP BY d",
+                1,
+            ),
+        ],
+    },
+    Cases {
+        fixture: TEXT,
+        golden: "native_export_text",
+        // NULLs, the empty text, and text not of ASCII.
+        exports: &[("SELECT i, d, p, code FROM t", 1)],
+    },
+    Cases {
+        fixture: TYPES,
+        golden: "native_export_types",
+        // A DATE, and TIMESTAMPs without a time zone and with one.
+        exports: &[("SELECT i, d, ts_ms, tz FROM t", 1)],
+    },
+];
+
+/// Every kind of export, to one file and to a folder of them, on every executor.
+#[test]
+fn an_export_has_duckdbs_rows() {
+    let folder = Folder::new("shapes");
+    for cases in &CASES {
+        let source = fixture_path(cases.fixture);
+        let queries: Vec<&str> = cases.exports.iter().map(|(sql, _)| *sql).collect();
+        let answers = duckdb_answers(&source, cases.golden, &queries);
+        for ((sql, in_folder), expected) in cases.exports.iter().zip(answers) {
+            let count = json_rows(&expected, false).len() as u64;
+            for executor in executors() {
+                let file = folder.join("one.parquet");
+                let many = folder.join("many");
+                for (target, path, files_in) in [
+                    (Target::File(file.clone()), &file, 1),
+                    (Target::Folder(many.clone()), &many, *in_folder),
+                ] {
+                    let options = Options::default();
+                    let exported = export(&source, sql, target, &options, executor, BUDGET)
+                        .unwrap_or_else(|err| panic!("{sql}: {err}"));
+                    let written = files(path);
+                    assert_eq!(written.len(), files_in, "{sql}");
+                    let bytes = |file: &PathBuf| fs::metadata(file).unwrap().len();
+                    let said = Written {
+                        rows: count,
+                        bytes: written.iter().map(bytes).sum(),
+                        files: files_in,
+                    };
+                    assert_eq!(exported.written, said, "{sql}");
+                    let rows = read_back(path, "SELECT * FROM t").join(",");
+                    let rows = format!(r#"{{"rows":[{rows}]}}"#);
+                    let ordered = sql.contains("ORDER BY");
+                    let same = same_answer(&rows, &expected, ordered);
+                    assert!(same, "{sql}, on {executor:?}: {rows}");
+                }
+                fs::remove_file(&file).unwrap();
+                fs::remove_dir_all(&many).unwrap();
+                assert!(folder.names().is_empty(), "{sql}");
+            }
+        }
+    }
+}
+
+/// One file written by three scans keeps what their footers say of its row groups, so a reader
+/// skips those it does not need.
+#[test]
+fn a_joined_file_keeps_its_parts_statistics() {
+    let folder = Folder::new("statistics");
+    let path = folder.join("all.parquet");
+    let target = Target::File(path.clone());
+    let source = fixture_path(RANGES);
+    export(
+        &source,
+        "SELECT * FROM t",
+        target,
+        &Options::default(),
+        threads(),
+        BUDGET,
+    )
+    .unwrap();
+    let plan = footer(&File::open(&path).unwrap()).unwrap();
+    assert_eq!(plan.rows, 6144);
+    // `e` is an integer with NULLs, `n` the rows' numbers, `s` a text.
+    let before = footer(&File::open(&source).unwrap()).unwrap();
+    let nulls = |plan| -> u64 {
+        let chunks = chunks_of(plan, "e").into_iter();
+        chunks.map(|chunk| chunk.null_count.unwrap()).sum()
+    };
+    assert_eq!(nulls(&plan), nulls(&before));
+    // A scan may take another's row groups, so which rows lie together is not given.
+    let ranges: Vec<_> = (chunks_of(&plan, "n").into_iter())
+        .map(|chunk| chunk.min_i64.unwrap()..=chunk.max_i64.unwrap())
+        .collect();
+    assert!((0..6144).all(|n| ranges.iter().any(|range| range.contains(&n))));
+    assert!(ranges.iter().all(|range| *range.end() < 6144));
+}
+
+fn chunks_of<'a>(plan: &'a Plan, name: &str) -> Vec<&'a Chunk> {
+    let named = |chunk: &&Chunk| plan.leaves[chunk.leaf as usize].name == name;
+    plan.chunks.iter().filter(named).collect()
+}
+
+/// `partitionBy` gives each value its folder, and a value's rows are all there: NULL's, the
+/// empty text's and those of texts a disk may take for one another.
+#[test]
+fn rows_go_to_their_values_folders() {
+    let folder = Folder::new("partitions");
+    let source = fixture_path(TEXT);
+    let by = Options {
+        partition_by: vec!["d".into()],
+        ..Options::default()
+    };
+    let sql = "SELECT i, d FROM t";
+    let counts = "SELECT d, COUNT(*) AS c FROM t GROUP BY d";
+    let [expected] = &duckdb_answers(&source, "native_export_partitions", &[counts])[..] else {
+        panic!("one query, one answer");
+    };
+    for (run, executor) in executors().enumerate() {
+        let path = folder.join(&run.to_string());
+        let target = Target::Folder(path.clone());
+        let exported = export(&source, sql, target, &by, executor, BUDGET).unwrap();
+        assert_eq!(exported.written.rows, 12);
+        // One file a value, as one scan wrote them.
+        assert_eq!(exported.written.files, 10);
+        assert_eq!(names(&path).len(), 10);
+        let mut counted = read_back(&path, "SELECT COUNT(*) AS c FROM t");
+        counted.sort();
+        let rows = json_rows(expected, false).into_iter().map(|row| {
+            let row: Vec<serde_json::Value> = serde_json::from_str(&row).unwrap();
+            format!("[{}]", row[1])
+        });
+        let mut rows: Vec<String> = rows.collect();
+        rows.sort();
+        assert_eq!(counted, rows);
+    }
+    // Three scans write files of their own for a value.
+    let path = folder.join("scans");
+    let sql = "SELECT n, n % 2 AS odd FROM t";
+    let target = Target::Folder(path.clone());
+    let by = Options {
+        partition_by: vec!["odd".into()],
+        ..Options::default()
+    };
+    let exported = export(&fixture_path(RANGES), sql, target, &by, threads(), BUDGET).unwrap();
+    assert_eq!(exported.written.rows, 6144);
+    assert_eq!(exported.written.files, files(&path).len());
+    assert_eq!(names(&path), ["odd=0", "odd=1"]);
+}
+
+/// The options of a job's `parquet` output do what they say there.
+#[test]
+fn options_size_the_files_and_row_groups() {
+    let folder = Folder::new("options");
+    let source = fixture_path(RANGES);
+    let sql = "SELECT * FROM t";
+    let (few, groups) = (folder.join("few"), folder.join("groups.parquet"));
+    let options = Options {
+        target_file_bytes: Some(512 << 20),
+        ..Options::default()
+    };
+    let target = Target::Folder(few.clone());
+    let exported = export(&source, sql, target, &options, threads(), BUDGET).unwrap();
+    assert_eq!(exported.written.files, 1);
+    let options = Options {
+        target_row_group_rows: Some(1000),
+        ..Options::default()
+    };
+    let target = Target::File(groups.clone());
+    export(&source, sql, target, &options, threads(), BUDGET).unwrap();
+    let plan = footer(&File::open(&groups).unwrap()).unwrap();
+    assert!(plan.row_groups.iter().all(|rows| *rows <= 1000));
+    assert_eq!(plan.row_groups.iter().sum::<u64>(), 6144);
+}
+
+/// Nothing is replaced, whatever has the name, and nothing is left where the export could not
+/// begin.
+#[test]
+fn a_name_taken_is_refused() {
+    let folder = Folder::new("taken");
+    let source = folder.join("source.parquet");
+    fs::copy(fixture_path(RANGES), &source).unwrap();
+    let before = fs::read(&source).unwrap();
+    let refused = |target: Target| {
+        let options = Options::default();
+        let exported = export(
+            &source,
+            "SELECT * FROM t",
+            target,
+            &options,
+            threads(),
+            BUDGET,
+        );
+        exported.unwrap_err().to_string()
+    };
+    // The file it reads too.
+    assert!(refused(Target::File(source.clone())).contains("exists"));
+    assert!(refused(Target::Folder(source.join(""))).contains("exists"));
+    let empty = folder.join("empty");
+    fs::create_dir(&empty).unwrap();
+    assert!(refused(Target::Folder(empty.clone())).contains("exists"));
+    assert!(refused(Target::File(empty.clone())).contains("exists"));
+    #[cfg(unix)]
+    {
+        let link = folder.join("link");
+        std::os::unix::fs::symlink(folder.join("nowhere"), &link).unwrap();
+        assert!(refused(Target::File(link.clone())).contains("exists"));
+        fs::remove_file(link).unwrap();
+    }
+    let error = refused(Target::File(folder.join("missing").join("out.parquet")));
+    assert!(error.contains("does not exist"), "{error}");
+    assert_eq!(fs::read(&source).unwrap(), before);
+    assert_eq!(folder.names(), ["empty", "source.parquet"]);
+}
+
+/// A name taken while the export runs keeps what took it.
+#[test]
+fn a_name_taken_meanwhile_is_kept() {
+    let folder = Folder::new("raced");
+    let path = folder.join("out.parquet");
+    let source = File::open(fixture_path(RANGES)).unwrap();
+    let target = Target::File(path.clone());
+    let sql = "SELECT * FROM t";
+    let body = parquet_body("t", sql, &target, &Options::default(), None, &Map::new());
+    let request = PlanRequest {
+        max_nodes: 3,
+        batch_rows: 1024,
+        body: &body,
+        footers: vec![footer(&source).unwrap()],
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    };
+    let job = plan(&request).unwrap();
+    let to = Unfinished::begin(target).unwrap();
+    fs::write(&path, "another's").unwrap();
+    let sources = [Source::File(&source)];
+    run_export(&sources, &request, &job, threads(), None, to).unwrap_err();
+    assert_eq!(fs::read(&path).unwrap(), b"another's");
+    assert_eq!(folder.names(), ["out.parquet"]);
+}
+
+/// An export that fails as it runs leaves nothing: here, pages of the source are not what they
+/// were, and it has written some rows by then.
+#[test]
+fn a_failed_export_leaves_nothing() {
+    let folder = Folder::new("failed");
+    let source = folder.join("source.parquet");
+    let mut bytes = fs::read(fixture_path(RANGES)).unwrap();
+    let plan = footer(&File::open(fixture_path(RANGES)).unwrap()).unwrap();
+    let last = plan.chunks.last().unwrap().pages.start as usize;
+    bytes[last..last + 64].fill(0xff);
+    fs::write(&source, bytes).unwrap();
+    let by = Options {
+        partition_by: vec!["s".into()],
+        ..Options::default()
+    };
+    for executor in executors() {
+        for (target, options) in [
+            (Target::File(folder.join("out.parquet")), Options::default()),
+            (Target::Folder(folder.join("out")), Options::default()),
+            (Target::Folder(folder.join("out")), by.clone()),
+        ] {
+            export(
+                &source,
+                "SELECT * FROM t",
+                target,
+                &options,
+                executor,
+                BUDGET,
+            )
+            .unwrap_err();
+            assert_eq!(folder.names(), ["source.parquet"]);
+        }
+    }
+}
+
+fn wcol(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wcol"));
+    command.args(args);
+    command
+}
+
+fn said(output: &Output) -> (&str, &str) {
+    let text = |bytes| std::str::from_utf8(bytes).unwrap();
+    (text(&output.stdout), text(&output.stderr))
+}
+
+/// The command says what it wrote beside its time, and prints nothing.
+#[test]
+fn the_command_writes_and_says_what() {
+    let folder = Folder::new("command");
+    let source = fixture_path(RANGES);
+    let source = source.to_str().unwrap();
+    let run = |sql: &str, options: &[&str]| {
+        let args = [&[source, sql, "--table", "t"], options].concat();
+        wcol(&args).current_dir(&folder.0).output().unwrap()
+    };
+    let output = run("SELECT * FROM t", &["--output", "out.parquet"]);
+    let (stdout, stderr) = said(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stdout, "");
+    let bytes = fs::metadata(folder.join("out.parquet")).unwrap().len();
+    let wrote = format!(", 6144 rows, {bytes} bytes, 1 file\n");
+    assert!(stderr.ends_with(&wrote), "{stderr}");
+
+    let output = run(
+        "SELECT s, n % 3 AS third FROM t",
+        &["--output", "by", "--partition-by", "third"],
+    );
+    let (stdout, stderr) = said(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stdout, "");
+    assert_eq!(names(&folder.join("by")), ["third=0", "third=1", "third=2"]);
+
+    for (options, why) in [
+        (&["--output", "out.parquet"][..], "exists"),
+        (&["--output", "no/out.parquet"], "does not exist"),
+        (&["--partition-by", "s"], "--output"),
+        (
+            &["--output", "one.parquet", "--target-file-bytes", "9"],
+            "folder",
+        ),
+    ] {
+        let output = run("SELECT * FROM t", options);
+        let (stdout, stderr) = said(&output);
+        assert!(!output.status.success(), "{options:?}");
+        assert_eq!(stdout, "");
+        assert!(stderr.contains(why), "{options:?}: {stderr}");
+    }
+    assert_eq!(folder.names(), ["by", "out.parquet"]);
+}
+
+/// A signal ends the command and what it wrote: one file with its parts, or a folder.
+#[cfg(unix)]
+#[test]
+fn a_stopped_command_leaves_nothing() {
+    use std::os::unix::process::ExitStatusExt;
+    let folder = Folder::new("stopped");
+    let source = folder.join("source.parquet");
+    fs::write(&source, many_rows()).unwrap();
+    let source = source.to_str().unwrap();
+    let sql = "SELECT a, a % 7 AS b FROM t";
+    for options in [
+        &["--output", "out.parquet"][..],
+        &["--output", "out/"],
+        &["--output", "out", "--partition-by", "b"],
+    ] {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let args = [&[source, sql, "--table", "t"], options].concat();
+            let mut child = wcol(&args).current_dir(&folder.0).spawn().unwrap();
+            while folder.names().len() == 1 {
+                assert!(child.try_wait().unwrap().is_none(), "it ended too soon");
+            }
+            // SAFETY: the child is not waited for yet, so its id is its own.
+            unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+            assert_eq!(child.wait().unwrap().signal(), Some(signal));
+            assert_eq!(folder.names(), ["source.parquet"], "{options:?}");
+        }
+    }
+}
+
+/// A Parquet file of four million rows, which take a while to export.
+#[cfg(unix)]
+fn many_rows() -> Vec<u8> {
+    use wcol_data::OwnedWcolBatch;
+    use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
+    const ROWS: i64 = 1 << 16;
+    let column = ParquetSinkColumn {
+        name: "a".into(),
+        optional: false,
+        physical: 2,
+        type_length: 0,
+        logical: wcol_data::catalog::Logical::None,
+    };
+    let config = ParquetEncodeConfig {
+        max_row_group_rows: ROWS as usize,
+        max_row_groups: 64,
+    };
+    let mut encode = ParquetEncode::open_typed(vec![column], config).unwrap();
+    let mut file = Vec::new();
+    for at in 0..64 {
+        let mut batch = OwnedWcolBatch::empty();
+        batch.push_i64_column(
+            0,
+            (at * ROWS..(at + 1) * ROWS).collect(),
+            vec![1; ROWS as usize],
+        );
+        batch.set_row_count(ROWS as usize).unwrap();
+        encode.push_rows(&batch).unwrap();
+        encode.take_output(&mut file);
+    }
+    encode.finish_file().unwrap();
+    encode.take_output(&mut file);
+    file
+}

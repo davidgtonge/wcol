@@ -466,19 +466,19 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - It writes on the worker. `native_job` gives a `Vec`, since a JSON root is decoded whole.
 - **Parquet files** (`wcol::export`, `wcol --output`): the last graph of a job whose output is
   `parquet`, planned as Workers plan it, each of its sinks writing to a file.
-  - **Whole or not there.** An export is written under a hidden name beside its target
-    (`.<name>.wcol-<pid>`, `Unfinished`) and gets its target's name at the end: a file by a hard
-    link, which fails on a name taken, and a folder by a rename. A failure removes it, and so do
-    Ctrl-C, SIGTERM and SIGHUP in the command. SIGKILL and a power cut leave the hidden name.
-    Nothing is synced, so a power cut soon after may still lose a finished export.
-  - **A folder** holds a file for each task that writes, `part-00000.parquet` on, in the order of
-    a sorted export's rows, or a folder for each `partitionBy` value (`export/split.rs`). It has
-    no manifest: once it has its name, every file in it is whole.
-  - **One file from several tasks** (`export/join.rs`): the first writes it, and each other one
-    an unnamed file in the same folder. Once all have ended, the workers copy those files' pages
-    after the first one's, 1 MiB at a time and none decoded, and one footer places every row
-    group, by the plan of a bucket export's concat (`concat_program`). It keeps each chunk's
-    statistics. The copy needs disk for the other tasks' files twice until it ends.
+  - **Whole or not there.** Each task that writes has its own file, in a hidden folder beside
+    the target (`.<name>.wcol-<pid>`, `Unfinished`). Only a whole export gets its target's name:
+    a folder by a rename, a file by a hard link, which fails on a name taken. A failure removes
+    the hidden folder, and so do Ctrl-C, SIGTERM and SIGHUP in the command; SIGKILL and a power
+    cut leave it. Nothing is synced, so a power cut soon after may still lose a finished export.
+  - **A folder's files** are `part-00000.parquet` on, in the order of a sorted export's rows, or
+    in a folder for each `partitionBy` value (`export/split.rs`). It has no manifest: once it has
+    its name, every file in it is whole.
+  - **One file from several tasks** (`export/join.rs`): once all have ended, the workers copy the
+    other tasks' pages after those of the first one's file, 1 MiB at a time and none decoded, and
+    one footer places every row group, by the plan of a bucket export's concat
+    (`concat_program`). It keeps each chunk's statistics. Until it ends, the disk holds the
+    other tasks' pages twice.
   - **Memory:** a scan's sink holds at most 16 MiB of rows and a batch, so an unordered export
     of any size runs within its budget. Its scans take turns where they do not fit together
     (section 6). A sort holds its rows, as it does for a JSON answer, and spills none.

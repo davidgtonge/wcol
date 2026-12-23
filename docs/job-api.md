@@ -195,6 +195,18 @@ Writes Parquet files, and then commits them by publishing `<prefix>_manifest.jso
 - A task keeps at most 8 files open. A new value past that closes the least recently used one, and a later row with that value starts another file in the same directory. Data clustered by the partition column (dates in ClickBench's `hits`, say) writes one file per value per task; scattered values write more, smaller files. A task fails if it would write more than 4096.
 - Open files share a 16 MiB budget for rows not yet written: past it, the largest writes a row group early. Each file uploads in 5 MiB parts.
 
+The `wcol` command writes the same files on this machine's disk:
+
+```bash
+wcol hits.parquet "SELECT * FROM t WHERE AdvEngineID <> 0" --table t --output ads.parquet
+wcol hits.parquet "SELECT * FROM t" --table t --output by-region --partition-by RegionID
+```
+
+- `--output FILE` writes one file, however many threads wrote its rows. `--output FOLDER/`, with a `/` at the end, writes a folder of files, one for each task that writes. In a sorted export their names (`part-00000.parquet` and on) are in the order of the rows.
+- `--partition-by COLUMN,...`, `--target-file-bytes N` (a folder only) and `--target-row-group-rows N` are `partitionBy`, `targetFileBytes` and `targetRowGroupRows`. Without `--target-file-bytes` every scan writes, up to one for each thread.
+- Nothing is replaced: an export to a name that exists fails, and so does one into a folder that does not. The name appears once every file is whole, so a folder needs no manifest and has none.
+- Nothing prints to stdout. The rows, bytes and files written follow the time on stderr.
+
 ### `CREATE MODEL`
 
 ```json

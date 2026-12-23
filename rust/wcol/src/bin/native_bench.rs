@@ -116,7 +116,10 @@ fn parse_args() -> Result<Args, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--runs" => runs = number(args.next(), "--runs")?,
-            "--nodes" => nodes = number(args.next(), "--nodes")? as u32,
+            "--nodes" => {
+                nodes = u32::try_from(number(args.next(), "--nodes")?)
+                    .map_err(|_| format!("--nodes is at most {}", u32::MAX))?;
+            }
             "--threads" => workers = number(args.next(), "--threads")?,
             "--io" => io = Some(number(args.next(), "--io")?),
             "--memory" => budget = Some(number(args.next(), "--memory")? as u64),

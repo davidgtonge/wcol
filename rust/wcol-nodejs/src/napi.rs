@@ -314,7 +314,9 @@ unsafe extern "C" fn enter(env: napi_env, info: napi_callback_info) -> napi_valu
     unsafe {
         let (this, args_at) = (null_mut(), args.as_mut_ptr());
         sys::napi_get_cb_info(env, info, &mut count, args_at, this, &mut data);
-        let function = *data.cast::<Function>();
+        let Some(function) = data.cast::<Function>().as_ref() else {
+            return null_mut();
+        };
         let ran = catch_unwind(AssertUnwindSafe(|| function(&Call { env, args })));
         let ran = ran.unwrap_or_else(|_| Err("a panic, whose message is on stderr".into()));
         let made = ran.and_then(|gate| gate.map_or(Ok(null_mut()), |gate| external(env, gate)));

@@ -99,7 +99,7 @@ jobs:
       # An older CPU, emulated, ends the process at any AVX2 instruction: that nothing runs one
       # before the add-on has looked at the CPU is that this ends with its message.
       - name: On a CPU without AVX2
-        if: matrix.platform == 'linux-x64'
+        if: ${{ !cancelled() && env.ADDON && matrix.platform == 'linux-x64' }}
         run: |
           sudo apt-get update && sudo apt-get install -y qemu-user
           on() { cpu=$1; shift; qemu-x86_64 -cpu "$cpu" "$@"; }
@@ -113,7 +113,7 @@ jobs:
           on Nehalem "$node" "${asks[@]}" 2>&1 | tee "$RUNNER_TEMP/nehalem" || true
           grep 'WCOL needs a CPU with AVX2' "$RUNNER_TEMP/nehalem"
       - name: What an answer costs
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && env.ADDON && github.event_name == 'pull_request' }}
         run: |
           (cd rust && cargo build --release --locked -p wcol --bin wcol)
           node nodejs/test/cost.js "rust/target/release/wcol"

@@ -72,6 +72,9 @@ exact up to 2^53.
 A sum of integers can pass 64 bits. A row then still has all of its digits, and `columns()` refuses
 the query, as a typed array cannot hold it.
 
+A column of bytes (BLOB) reads as text, and bytes that are not UTF-8 become `U+FFFD`, the
+replacement character. The JSON does the same.
+
 The strings of a row share memory with the rows read around it. If you keep a few rows of a large
 answer for a long time, copy their strings.
 

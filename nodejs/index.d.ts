@@ -12,12 +12,12 @@ export function query<R = Row>(tables: Tables, sql: string, options?: Options): 
 
 /** The table a query reads, by its name in the SQL. One, for now. */
 export interface Tables {
-  [name: string]: string | string[] | Table;
+  [name: string]: string | readonly string[] | Table;
 }
 
 export interface Table {
   /** Paths of its files, at most 128, which have the same columns. */
-  files: string | string[];
+  files: string | readonly string[];
   /** Integer columns that hold days or seconds since 1970, where the file does not say so. */
   types?: { [column: string]: 'DATE' | 'TIMESTAMP_S' };
 }

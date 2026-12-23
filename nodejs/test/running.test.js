@@ -133,18 +133,19 @@ test('reads made at once take turns, and lose no row', async () => {
 
 test('memory does not grow over many queries', async () => {
   const sql = 'SELECT URL, COUNT(*) AS n FROM hits GROUP BY URL ORDER BY n DESC LIMIT 5000';
-  const some = async (count) => {
-    for (let n = 0; n < count; n++) {
-      if (n % 3 === 0) for await (const row of query({ hits }, sql, { threads: 4 })) void row;
-      else if (n % 3 === 1) await Array.fromAsync(query({ hits }, sql, { threads: 4 }).columns());
-      else for await (const row of long()) if (row) break;
-    }
+  const held = [];
+  for (let n = 1; n <= 400; n++) {
+    if (n % 3 === 0) for await (const row of query({ hits }, sql, { threads: 4 })) void row;
+    else if (n % 3 === 1) await Array.fromAsync(query({ hits }, sql, { threads: 4 }).columns());
+    else for await (const row of long()) if (row) break;
+    if (n % 40 > 0) continue;
     await collect();
-    return process.memoryUsage().rss / MIB;
-  };
-  await some(60);
-  const [early, late] = [await some(60), await some(120)];
-  assert.ok(late - early < 40, `${early.toFixed()} MiB, then ${late.toFixed()} MiB`);
+    const { rss, heapTotal, external } = process.memoryUsage();
+    held.push([rss, heapTotal, external].map((bytes) => Math.round(bytes / MIB)));
+  }
+  console.log(`MiB held, of them by V8, and outside it: ${held.join(' | ')}`);
+  const most = (some) => Math.max(...some.map(([rss]) => rss));
+  assert.ok(most(held.slice(5)) - most(held.slice(0, 5)) < 40);
   await assertQuiet(idle);
 });
 

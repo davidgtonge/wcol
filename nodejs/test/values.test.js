@@ -1,9 +1,11 @@
 // What each type is in JavaScript, in both forms, and that it follows from the type alone.
 
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { events } from '../events.js';
 import { query } from '../index.js';
-import { HITS, TINY, TYPES } from './files.js';
+import { DUCKDB, HITS, TINY, TYPES } from './files.js';
 
 const t = TYPES;
 
@@ -205,4 +207,23 @@ test('an answer of no rows still says what its columns are', async () => {
 test('two files are one table', async () => {
   const [{ n }] = await query({ tiny: [TINY, TINY] }, 'SELECT COUNT(*) AS n FROM tiny').all();
   assert.equal(n, 16);
+});
+
+test('a TIME outside the day is refused in both forms, as in the JSON', async () => {
+  const t = join(DUCKDB, 'invalid_time/time_neg.parquet');
+  const refused = { code: 'WCOL_BAD_INPUT', message: /TIME -3600000000 in MICROS is not a time of day/ };
+  await assert.rejects(query({ t }, 'SELECT t FROM t').all(), refused);
+  await assert.rejects(Array.fromAsync(query({ t }, 'SELECT t FROM t').columns()), refused);
+});
+
+test('bytes that are not UTF-8 read as U+FFFD, as in the JSON', async () => {
+  const sql = 'SELECT blobs FROM t ORDER BY ids';
+  const t = join(DUCKDB, 'blob.parquet');
+  const read = ['\u0004\0', '\u0004\0\uFFFD', '\u0003\uFFFD\0\uFFFD'];
+  assert.deepStrictEqual((await query({ t }, sql).all()).map(({ blobs }) => blobs), read);
+  const [{ columns }] = await Array.fromAsync(query({ t }, sql).columns());
+  assert.deepStrictEqual(columns[0].values, read);
+  const request = { table: 't', files: [t], types: {}, sql, rowCap: 0 };
+  const [[, json]] = await Array.fromAsync(events(request, undefined));
+  assert.deepStrictEqual(JSON.parse(json).rows.flat(), read);
 });

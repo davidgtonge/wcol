@@ -9,3 +9,5 @@ export const TYPES = join(fixtures, 'types/duckdb_types.parquet');
 /** Eight rows, `b` a BOOLEAN of 4 true, 3 false and a NULL. */
 export const TINY = join(fixtures, 'features/tiny.parquet');
 export const FEATURES = join(fixtures, 'features');
+/** DuckDB's Parquet test files, odd and broken ones among them. */
+export const DUCKDB = join(fixtures, 'duckdb/parquet-testing');

@@ -76,3 +76,5 @@ WCOL_MAX_CONTAINER_INSTANCE = "standard-3"
 # URL sources are refused, so a job cannot make the coordinator fetch arbitrary hosts.
 # Redirects are not followed: list the host that serves the file.
 WCOL_URL_SOURCE_HOSTS = ""
+# Iceberg catalogs jobs may name, as JSON; see docs/deploy.md. Unset or empty: none.
+WCOL_ICEBERG_CATALOGS = ""

@@ -1,5 +1,6 @@
 //! Parquet physical types (`Type` in the Parquet Thrift schema) as the footer reports them.
 
+pub const BOOLEAN: i32 = 0;
 pub const INT32: i32 = 1;
 pub const INT64: i32 = 2;
 pub const FLOAT: i32 = 4;

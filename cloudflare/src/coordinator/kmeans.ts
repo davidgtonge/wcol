@@ -77,6 +77,7 @@ export async function runKMeansModel(
     taskId: task.id,
     moments: (await stub.loadResidentKMeans({
       ...common,
+      step: undefined,
       deployId: ctx.env.WCOL_DEPLOY_ID ?? "",
       heartbeatMs: heartbeatMs(ctx.settings.stallMs),
       taskId: task.id,

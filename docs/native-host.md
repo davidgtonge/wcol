@@ -478,8 +478,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - **One file from several tasks** (`export/join.rs`): once all have ended, the workers copy the
     other tasks' pages after those of the first one's file, 1 MiB at a time and none decoded, and
     one footer places every row group, by the plan of a bucket export's concat
-    (`concat_program`). It keeps each chunk's statistics. Until it ends, the disk holds the
-    other tasks' pages twice.
+    (`concat_program`), made a part at a time, as a part's plan takes several times its footer. It
+    keeps each chunk's statistics. Until it ends, the disk holds the other tasks' pages twice.
   - **Memory:** a scan's sink holds at most a row group's encoded pages, 16 MiB, and a quarter as
     much of rows and a batch: less within a small budget (`export_format`), and in a partitioned
     export 16 MiB of rows. So an unordered export needs no more memory for more rows, but for the

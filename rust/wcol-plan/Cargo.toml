@@ -8,6 +8,7 @@ license = "MIT"
 [dependencies]
 wcol-aggregate = { path = "../wcol-aggregate" }
 wcol-predicate = { path = "../wcol-predicate" }
+wcol-iceberg = { path = "../wcol-iceberg", optional = true }
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec", features = ["coordinator"] }
@@ -23,3 +24,5 @@ native = []
 csv = ["wcol-exec/csv"]
 # `CREATE MODEL`: plans its k-means. Without it the planner refuses the job.
 kmeans = ["wcol-exec/kmeans"]
+# Iceberg tables: reads their metadata. Without it the planner refuses a job that names one.
+iceberg = ["dep:wcol-iceberg"]

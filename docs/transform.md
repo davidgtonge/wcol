@@ -176,7 +176,7 @@ curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
   "jobId": "joined",
   "sources": { "hits": { "bucket": "output", "keys": '"$KEYS"' } },
   "output": { "format": "parquet", "bucket": "output", "prefix": "exports/joined/",
-    "layout": "single-file", "targetFileBytes": 1 }
+    "layout": "single-file" }
 }'
 ```
 
@@ -191,12 +191,8 @@ do sleep 1; done
 ```
 
 ```json
-{"objectKey":"_jobs/joined/finalizer/1/result.parquet","bytes":48237862}
+{"objectKey":"_jobs/joined/0000000000000000/1/part.parquet","bytes":48239006}
 ```
-
-`"targetFileBytes": 1` is there because each source file needs a scan of its own, and WCOL starts fewer scans when it expects little output. Without it, small files can be refused with `the table has more objects than scan nodes`. Any Parquet job that reads several small files needs it, with `sql` or without.
-
-[One job](job-api.md#limits) reads at most 32 files.
 
 ## A folder for each value
 

@@ -6,6 +6,8 @@ use super::fold;
 use super::inline::has_window;
 use super::lower::same_name;
 use super::walk::{children, visit_all, visit_mut};
+#[cfg(feature = "iceberg")]
+use super::JoinKind;
 use super::{AggFn, BinOp, Expr, Ident, Number, Query, Reads};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
@@ -145,6 +147,117 @@ pub fn plan_lowered<'a>(
     Ok((logical, output))
 }
 
+/// What a row of `table`, of `columns`, passes wherever `query` uses it: a conjunction for each
+/// time `query` reads the table. A condition that is not of the table's columns alone, or that
+/// does not plan, is left out, and so is one that a JOIN keeps the rows failing.
+#[cfg(feature = "iceberg")]
+pub fn read_filters<'a>(
+    query: &Query<'a>,
+    table: Ident<'_>,
+    columns: &[Column<'a>],
+) -> Vec<Vec<Predicate>> {
+    let planned = |terms: Vec<Expr<'a>>| {
+        let mut filter = Vec::new();
+        for term in &terms {
+            // Its own: a column computed for a term that then fails would be left behind.
+            let (mut own, mut one) = (Columns::new(columns), Vec::new());
+            if collect_filter(term, &mut own, &mut one).is_ok() {
+                order_texts(&mut one, &own);
+                filter.extend(one);
+            }
+        }
+        filter
+    };
+    let join = match &query.from {
+        Reads::Table(read) if same_name(*read, table) => {
+            let query = settled(query.clone(), columns);
+            return vec![planned(
+                query.where_.iter().flat_map(terms).cloned().collect(),
+            )];
+        }
+        Reads::Table(_) => return Vec::new(),
+        Reads::Join(join) => join,
+    };
+    let sides = (0..2).filter(|&at| same_name(join.sides[at].0, table));
+    let of_side = |at: usize| {
+        let kept = (!join.kind.pads()[at]).then_some(&query.where_);
+        let paired = match join.kind {
+            JoinKind::Inner => true,
+            JoinKind::Left | JoinKind::Semi | JoinKind::Anti => at == 1,
+            JoinKind::Full => false,
+        };
+        let paired = paired.then_some(&join.on);
+        let conditions = kept.into_iter().chain(paired).flatten();
+        let own = conditions.flat_map(terms).filter_map(|term| {
+            let mut term = term.clone();
+            own_columns(&mut term, join.sides[at].1).then_some(term)
+        });
+        planned(own.collect())
+    };
+    sides.map(of_side).collect()
+}
+
+/// Says of a text column itself what `filter` tests of a column computed from it: that it is
+/// ordered so with a literal ([`Columns::comparison`]).
+#[cfg(feature = "iceberg")]
+fn order_texts(filter: &mut [Predicate], cols: &Columns<'_, '_>) {
+    let ordered = |truth: u32| match *cols.expr(truth)? {
+        ColumnExpr::Compare { op, left, right } => match cols.expr(right)? {
+            ColumnExpr::Constant(Value::Text(text)) => Some(Predicate::Compare {
+                column: left,
+                op,
+                value: Literal::Text(text.clone()),
+            }),
+            _ => None,
+        },
+        _ => None,
+    };
+    for test in filter {
+        match test {
+            Predicate::Or(branches) => {
+                (branches.iter_mut()).for_each(|branch| order_texts(branch, cols));
+            }
+            Predicate::Compare {
+                column,
+                op: CmpOp::Eq,
+                value: Literal::Int(1),
+            } => {
+                if let Some(ordered) = ordered(*column) {
+                    *test = ordered;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The conditions `pred` is an AND of.
+fn terms<'q, 'a>(pred: &'q Expr<'a>) -> Vec<&'q Expr<'a>> {
+    chain(pred, |pred| match pred {
+        Expr::And(left, right) => Some((left, right)),
+        _ => None,
+    })
+}
+
+/// Names each column of `term`, of a JOIN's side `side`, as the side's table alone does: `false`
+/// where one is not, or may not be, of that side.
+#[cfg(feature = "iceberg")]
+fn own_columns(term: &mut Expr<'_>, side: Ident<'_>) -> bool {
+    let mut own = true;
+    visit_mut(term, &mut |expr| {
+        match *expr {
+            Expr::Qualified { table, column } if same_name(table, side) => {
+                *expr = Expr::Ident(column);
+                return false;
+            }
+            Expr::Qualified { .. } | Expr::Ident(_) | Expr::ColumnOr { .. } => own = false,
+            _ => {}
+        }
+        own
+    });
+    own
+}
+
 /// A JOIN's ON ([`super::JoinReads`]), numbered as its plan's filter is.
 #[derive(Debug, Default)]
 pub struct JoinOn {
@@ -178,19 +291,10 @@ pub fn plan_lowered_join<'a>(
     let skip = row_count(query.offset.unwrap_or(0))?;
     let limit = (fetch.is_some() || skip != 0).then_some(Limit { skip, fetch });
     let mut cols = Columns::new(columns);
-    let mut on = JoinOn::default();
-    if let Reads::Join(join) = &query.from {
-        let mut conjuncts: Vec<_> = join.on.iter().collect();
-        while let Some(conjunct) = conjuncts.pop() {
-            match conjunct {
-                Expr::And(left, right) => conjuncts.extend([&**right, &**left]),
-                _ => match on_key(conjunct, &cols) {
-                    Some(key) => on.keys.push(key),
-                    None => on.predicates.extend(collect_filters(conjunct, &mut cols)?),
-                },
-            }
-        }
-    }
+    let on = match &query.from {
+        Reads::Join(join) => join_on(join.on.as_ref(), &mut cols)?,
+        Reads::Table(_) => JoinOn::default(),
+    };
     let filter = match &query.where_ {
         Some(pred) => collect_filters(pred, &mut cols)?,
         None => Vec::new(),
@@ -241,26 +345,7 @@ pub fn plan_lowered_join<'a>(
     match &query.having {
         None => {}
         Some(_) if !grouped => return Err(PlanError::Unsupported("HAVING without GROUP BY")),
-        Some(having) => {
-            let (mut bounded, mut aggregates, mut bound) =
-                (cols.clone(), groups.agg.aggregates.clone(), None);
-            match count_bound(having, &mut bounded, &mut aggregates, &mut bound) {
-                Ok(()) => {
-                    (cols, groups.agg.aggregates, groups.agg.having) = (bounded, aggregates, bound)
-                }
-                Err(PlanError::Unsupported(_)) => {}
-                Err(other) => return Err(other),
-            }
-            // Any other HAVING keeps a group by its truth, once the group's values are final. So
-            // does one beside a COUNT(DISTINCT), whose partials are pairs that no bound applies to.
-            let distinct = (groups.agg.aggregates.iter()).any(|a| a.kind == AggKind::CountDistinct);
-            if groups.agg.having.is_none() || distinct {
-                groups.agg.keep = match group_operand(having, &mut cols, &mut groups)? {
-                    Operand::Computed(at) => Some(at),
-                    _ => return Err(PlanError::Unsupported("HAVING is not a comparison")),
-                };
-            }
-        }
+        Some(having) => plan_having(having, &mut cols, &mut groups)?,
     }
 
     // An ungrouped aggregate is one row: its ORDER BY is a no-op.
@@ -379,6 +464,48 @@ pub fn plan_lowered_join<'a>(
         limit,
     };
     Ok((logical, output, on))
+}
+
+/// A JOIN's ON, split into the keys it equates and the rest of its conjuncts, in order.
+fn join_on(on: Option<&Expr<'_>>, cols: &mut Columns<'_, '_>) -> Result<JoinOn, PlanError> {
+    let mut split = JoinOn::default();
+    let mut conjuncts: Vec<_> = on.into_iter().collect();
+    while let Some(conjunct) = conjuncts.pop() {
+        match conjunct {
+            Expr::And(left, right) => conjuncts.extend([&**right, &**left]),
+            _ => match on_key(conjunct, cols) {
+                Some(key) => split.keys.push(key),
+                None => split.predicates.extend(collect_filters(conjunct, cols)?),
+            },
+        }
+    }
+    Ok(split)
+}
+
+/// Put a grouped query's HAVING in `groups`: a bound on a count, which partial groups can be
+/// held to, or the value that keeps a group.
+fn plan_having(
+    having: &Expr<'_>,
+    cols: &mut Columns<'_, '_>,
+    groups: &mut Groups,
+) -> Result<(), PlanError> {
+    let (mut bounded, mut aggregates, mut bound) =
+        (cols.clone(), groups.agg.aggregates.clone(), None);
+    match count_bound(having, &mut bounded, &mut aggregates, &mut bound) {
+        Ok(()) => (*cols, groups.agg.aggregates, groups.agg.having) = (bounded, aggregates, bound),
+        Err(PlanError::Unsupported(_)) => {}
+        Err(other) => return Err(other),
+    }
+    // Any other HAVING keeps a group by its truth, once the group's values are final. So
+    // does one beside a COUNT(DISTINCT), whose partials are pairs that no bound applies to.
+    let distinct = (groups.agg.aggregates.iter()).any(|a| a.kind == AggKind::CountDistinct);
+    if groups.agg.having.is_none() || distinct {
+        groups.agg.keep = match group_operand(having, cols, groups)? {
+            Operand::Computed(at) => Some(at),
+            _ => return Err(PlanError::Unsupported("HAVING is not a comparison")),
+        };
+    }
+    Ok(())
 }
 
 /// `plan` ordered as its LIMIT cuts it: after the query's own ORDER BY keys, every result
@@ -1476,10 +1603,7 @@ fn collect_filters(
     pred: &Expr<'_>,
     cols: &mut Columns<'_, '_>,
 ) -> Result<Vec<Predicate>, PlanError> {
-    let terms = chain(pred, |pred| match pred {
-        Expr::And(left, right) => Some((left, right)),
-        _ => None,
-    });
+    let terms = terms(pred);
     let mut out = Vec::with_capacity(terms.len());
     for term in terms {
         collect_filter(term, cols, &mut out)?;

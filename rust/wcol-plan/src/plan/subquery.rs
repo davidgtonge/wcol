@@ -16,9 +16,7 @@ use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::take_footers;
 use crate::plan::join_plan::plan_join;
-use crate::plan::physical_plan::{
-    CrossSlot, GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan, MAX_SCANS,
-};
+use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan};
 use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error};
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
@@ -33,6 +31,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::finalise::json::{cell, Print, ResultColumn};
+use wcol_parquet::Plan;
 
 /// The most a subquery's values may take compiled as an IN list ([`wcol_predicate::in_bytes`]),
 /// which every scan that tests them holds, and its floor counts: 65,536 numbers, fewer texts.
@@ -41,16 +40,11 @@ const MAX_SET_BYTES: usize = 4 << 20;
 /// The most values a list within [`MAX_SET_BYTES`] holds: as many numbers.
 const MAX_VALUES: u64 = (MAX_SET_BYTES / wcol_predicate::in_value_bytes(None)) as u64;
 
-/// The tables a job's graphs read, each a run of objects: its own, in its request's order, then
-/// each table step's, in the order the steps ran. An object's place among them all is the ReadAt
-/// source its scans read, so a host lists the objects it keeps in the same order, after the job's
-/// sources.
+/// The tables a job's graphs read: its own, in its request's order, then each table step's, in
+/// the order the steps ran.
 #[derive(Default)]
 pub struct Sources {
-    files: Vec<(String, TableFile)>,
     tables: Vec<SourceTable>,
-    /// How many of the objects are the job's own, the first.
-    own: usize,
 }
 
 /// How many integers there are from the least to the greatest of column `leaf` in `files`, where
@@ -66,12 +60,17 @@ fn integers_between(files: &[(String, TableFile)], leaf: usize) -> Option<u64> {
     (least <= most).then(|| most.abs_diff(least).saturating_add(1))
 }
 
-struct SourceTable {
+/// A table a job's graphs read.
+pub struct SourceTable {
     name: String,
-    /// Its objects' places.
+    /// Its files by id, whose columns are the table's: of a table that has no data files, one of
+    /// no rows, which no host has.
+    files: Vec<(String, TableFile)>,
+    /// Where its objects are among those of all the tables, in their order: the ReadAt sources
+    /// its scans read. A host lists the objects it keeps so, after the job's sources.
     places: Range<usize>,
-    /// A step's: what DuckDB computes the numbers of each of its columns as.
-    numbers: Vec<NumberKind>,
+    /// Of a step's table, what DuckDB computes the numbers of each of its columns as.
+    numbers: Option<Vec<NumberKind>>,
 }
 
 /// The columns a step writes.
@@ -88,27 +87,80 @@ impl StepColumns {
     }
 }
 
+impl SourceTable {
+    pub(crate) fn files(&self) -> TableFiles<'_> {
+        TableFiles::of(&self.files)
+    }
+
+    pub fn places(&self) -> &Range<usize> {
+        &self.places
+    }
+
+    /// Whether it is one of the job's own, not one a step wrote.
+    pub fn is_own(&self) -> bool {
+        self.numbers.is_none()
+    }
+
+    /// What DuckDB computes the numbers of its columns as: of a step's table alone.
+    pub fn numbers(&self) -> &[NumberKind] {
+        self.numbers.as_deref().unwrap_or(&[])
+    }
+
+    /// `exec`'s scans reading the table's objects where they are among all the tables': planned
+    /// over its files alone, they read from 0.
+    pub(crate) fn place(&self, exec: &mut ExecutionPlan) -> WcolResult<()> {
+        let start = self.places.start;
+        let ExecutionPlan::Graph { tasks, .. } = exec else {
+            return Ok(());
+        };
+        for task in tasks {
+            if let TaskProgram::Scan(scan) = &mut task.program {
+                scan.source.shift(start)?;
+            }
+            if let Some(work) = &mut task.work {
+                work.group += start as u32;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Sources {
+    /// The next table, `name`, of `files` by id, of which a host has the first `hosted`.
+    fn push(
+        &mut self,
+        name: &str,
+        files: Vec<(String, TableFile)>,
+        hosted: usize,
+        numbers: Option<Vec<NumberKind>>,
+    ) {
+        let start = self.tables.last().map_or(0, |table| table.places.end);
+        self.tables.push(SourceTable {
+            name: name.to_string(),
+            files,
+            places: start..start + hosted,
+            numbers,
+        });
+    }
+
     /// The job's next table, `table`, its files `files` by id: each before any step's.
     pub fn add_own(&mut self, table: &str, files: Vec<(String, TableFile)>) {
-        let start = self.files.len();
-        self.files.extend(files);
-        self.own = self.files.len();
-        self.tables.push(SourceTable {
-            name: table.to_string(),
-            places: start..self.own,
-            numbers: Vec::new(),
-        });
+        let hosted = files.len();
+        self.push(table, files, hosted, None);
+    }
+
+    /// The job's next table, `table`, which has no data files, and `columns`' schema: a footer of
+    /// no rows.
+    pub fn add_empty(&mut self, table: &str, columns: Plan) {
+        let file = TableFile::Parquet(Arc::new(columns));
+        self.push(table, vec![(table.to_string(), file)], 0, None);
     }
 
     /// What a query's rewrites know of the job's own tables.
     pub fn shapes(&self) -> Vec<TableShape<'_>> {
-        let own = self
-            .tables
-            .iter()
-            .filter(|table| self.is_own(&table.places));
+        let own = self.tables.iter().filter(|table| table.is_own());
         own.filter_map(|table| {
-            let files = &self.files[table.places.clone()];
+            let files = &table.files;
             let (_, first) = files.first()?;
             Some(TableShape {
                 name: &table.name,
@@ -124,50 +176,13 @@ impl Sources {
         .collect()
     }
 
-    /// Whether the objects at `places` are a table of the job's own, not one a step wrote.
-    pub fn is_own(&self, places: &Range<usize>) -> bool {
-        places.start < self.own
-    }
-
-    /// The places of the objects of table `from`.
-    pub fn read(&self, from: &str) -> WcolResult<Range<usize>> {
-        self.table(from)
-            .map(|table| table.places.clone())
-            .ok_or_else(|| {
-                let message = format!("FROM {from} is not a table in sources");
-                WcolError::new(ErrorClass::BadInput, message)
-            })
-    }
-
-    /// What DuckDB computes the numbers of table `from`'s columns as: of a step's table alone.
-    pub fn numbers(&self, from: &str) -> &[NumberKind] {
-        self.table(from).map_or(&[], |table| &table.numbers)
-    }
-
-    fn table(&self, name: &str) -> Option<&SourceTable> {
-        self.tables.iter().find(|table| table.name == name)
-    }
-
-    pub fn files(&self, places: Range<usize>) -> TableFiles<'_> {
-        TableFiles::of(&self.files[places])
-    }
-
-    /// The scan nodes a plan over the objects at `places` takes at most, of `max_nodes`. A scan
-    /// reads one object, so a table of more objects takes one each, up to `most`, the input
-    /// streams of the task that reads them all: a step's, which are as many as the tasks that
-    /// wrote them, and on the native host, whose nodes are only tasks, the job's own too.
-    pub fn nodes(
-        &self,
-        places: &Range<usize>,
-        max_nodes: u32,
-        most: u32,
-        cross_slot: CrossSlot,
-    ) -> u32 {
-        if self.is_own(places) && cross_slot != CrossSlot::Thread {
-            return max_nodes.min(most);
-        }
-        let objects = u32::try_from(places.len()).unwrap_or(u32::MAX);
-        max_nodes.max(objects).min(most)
+    /// Table `from`.
+    pub fn table(&self, from: &str) -> WcolResult<&SourceTable> {
+        let table = self.tables.iter().find(|table| table.name == from);
+        table.ok_or_else(|| {
+            let message = format!("FROM {from} is not a table in sources");
+            WcolError::new(ErrorClass::BadInput, message)
+        })
     }
 
     /// The table nested query `id` wrote of its `columns`, from `step`, the footers its
@@ -175,47 +190,30 @@ impl Sources {
     /// one wrote it too.
     fn add(&mut self, id: usize, mut step: &[u8], columns: StepColumns) -> WcolResult<String> {
         let name = format!("#{id}");
-        let start = self.files.len();
         let footers = take_footers(&mut step)?;
         if !step.is_empty() {
             return Err("trailing bytes after a table step's footers".into());
         }
-        let ids = (start..).map(|at| format!("{name}#{at}"));
         let typed = footers.into_iter().map(|footer| {
             let typed = typed_step(Arc::unwrap_or_clone(footer), &columns.results);
             TableFile::Parquet(Arc::new(typed))
         });
-        self.files.extend(ids.zip(typed));
-        let end = self.files.len();
-        match self.tables.last_mut() {
-            Some(last) if last.name == name => last.places.end = end,
-            _ => self.tables.push(SourceTable {
-                name: name.clone(),
-                places: start..end,
-                numbers: columns.numbers,
-            }),
+        let last = self.tables.last_mut().filter(|last| last.name == name);
+        let first = last.as_ref().map_or(0, |table| table.files.len());
+        let ids = (first..).map(|at| format!("{name}#{at}"));
+        let files: Vec<_> = ids.zip(typed).collect();
+        match last {
+            Some(table) => {
+                table.places.end += files.len();
+                table.files.extend(files);
+            }
+            None => {
+                let hosted = files.len();
+                self.push(&name, files, hosted, Some(columns.numbers));
+            }
         }
         Ok(name)
     }
-}
-
-/// `exec`'s scans reading the objects of their table where they stand among a job's, the first
-/// at `start`: planned over that table's alone, they read from 0.
-pub(crate) fn shift_sources(exec: &mut ExecutionPlan, start: usize) -> WcolResult<()> {
-    let ExecutionPlan::Graph { tasks, .. } = exec else {
-        return Ok(());
-    };
-    let start = u16::try_from(start).map_err(|_| "more than 65536 source objects")?;
-    for task in tasks {
-        if let TaskProgram::Scan(scan) = &mut task.program {
-            let source = scan.source.source.checked_add(start);
-            scan.source.source = source.ok_or("more than 65536 source objects")?;
-        }
-        if let Some(work) = &mut task.work {
-            work.group += u32::from(start);
-        }
-    }
-    Ok(())
 }
 
 /// What a query job's nested queries answered, from the steps run so far.
@@ -281,7 +279,7 @@ pub fn answer_subqueries<'s, 'a>(
         };
         if let Some(table) = table {
             let table = sources.add(table, step, columns)?;
-            let files = sources.files(sources.read(&table)?);
+            let files = sources.table(&table)?.files();
             let null = |column: &CatalogColumn| column.may_be_null();
             if excluded(&written, id) && files.catalog()?.iter().any(null) {
                 return Err(refused(
@@ -379,16 +377,13 @@ fn plan_nested(
     let (exec, plan, columns) = match query.from {
         Reads::Join(_) => plan_join(query, &written, sources, batch_rows, &config)?,
         Reads::Table(table) => {
-            let places = sources.read(table.0)?;
-            let files = sources.files(places.clone());
-            config.max_nodes =
-                sources.nodes(&places, config.max_nodes, MAX_SCANS, config.cross_slot);
-            let numbers = sources.numbers(table.0);
-            let planned = plan_inlined(query, &written, files.leaves()?, numbers)?;
+            let table = sources.table(table.0)?;
+            let files = table.files();
+            let planned = plan_inlined(query, &written, files.leaves()?, table.numbers())?;
             let output = planned.1.clone();
             let (mut exec, plan, results) =
                 plan_logical_job(planned, files, config.max_nodes, batch_rows, &config)?;
-            shift_sources(&mut exec, places.start)?;
+            table.place(&mut exec)?;
             (exec, plan, StepColumns::new(results, &output))
         }
     };
@@ -538,35 +533,6 @@ fn refused(why: impl Into<String>) -> WcolError {
 mod tests {
     use super::*;
     use crate::plan::sql_parser::parse_sql_v0;
-    use wcol_parquet::Plan;
-
-    /// A table of more files than the job's nodes takes a scan a file on the native host, up to
-    /// what its reader takes; elsewhere only a table a step wrote does.
-    #[test]
-    fn a_table_of_many_files_takes_a_scan_for_each() {
-        let empty = Arc::new(Plan {
-            rows: 0,
-            leaves: Vec::new(),
-            row_groups: Vec::new(),
-            chunks: Vec::new(),
-            min_bytes: Default::default(),
-            max_bytes: Default::default(),
-        });
-        let mut sources = Sources::default();
-        for (table, files) in [("a", 1), ("b", 70)] {
-            let file = (String::new(), TableFile::Parquet(Arc::clone(&empty)));
-            sources.add_own(table, vec![file; files]);
-        }
-        // A step's objects follow the job's own.
-        let (one, many, step) = (0..1, 1..71, 71..111);
-        assert!(sources.is_own(&many) && !sources.is_own(&step));
-        let nodes = |places, most, cross_slot| sources.nodes(places, 8, most, cross_slot);
-        assert_eq!(nodes(&one, MAX_SCANS, CrossSlot::Thread), 8);
-        assert_eq!(nodes(&many, MAX_SCANS, CrossSlot::Thread), 70);
-        assert_eq!(nodes(&many, 64, CrossSlot::Thread), 64);
-        assert_eq!(nodes(&many, MAX_SCANS, CrossSlot::DoRpcWcs), 8);
-        assert_eq!(nodes(&step, MAX_SCANS, CrossSlot::DoRpcWcs), 40);
-    }
 
     /// More than one row for a value is the request's mistake without FROM, as it is with one.
     #[test]

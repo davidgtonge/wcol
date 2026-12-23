@@ -11,6 +11,7 @@ use wcol_parquet::Plan;
 #[cfg(feature = "csv")]
 use crate::plan::csv::CsvFile;
 use crate::plan::physical_plan::ParquetMetadataCatalog;
+use crate::plan::refusal::physical_name;
 
 /// One of a job's files, shared, as a long-lived host keeps what it read of them between jobs.
 #[derive(Clone, Debug)]
@@ -21,6 +22,15 @@ pub enum TableFile {
 }
 
 impl TableFile {
+    /// A Parquet file's.
+    pub(crate) fn footer(&self) -> Option<&Plan> {
+        match self {
+            Self::Parquet(footer) => Some(footer),
+            #[cfg(feature = "csv")]
+            Self::Csv(_) => None,
+        }
+    }
+
     pub(crate) fn leaves(&self) -> &[Leaf] {
         match self {
             Self::Parquet(footer) => &footer.leaves,
@@ -54,7 +64,7 @@ pub(crate) enum TableFiles<'a> {
     /// Its objects, each an id and its footer, in job-source order.
     Parquet(Vec<(&'a str, &'a Plan)>),
     #[cfg(feature = "csv")]
-    Csv(&'a str, &'a CsvFile),
+    Csv(&'a CsvFile),
 }
 
 impl<'a> TableFiles<'a> {
@@ -62,14 +72,10 @@ impl<'a> TableFiles<'a> {
     /// ([`crate::plan::job_plan`]).
     pub fn of(files: &'a [(String, TableFile)]) -> Self {
         #[cfg(feature = "csv")]
-        if let [(id, TableFile::Csv(csv))] = files {
-            return Self::Csv(id, csv);
+        if let [(_, TableFile::Csv(csv))] = files {
+            return Self::Csv(csv);
         }
-        let footer = |(id, file): &'a (String, TableFile)| match file {
-            TableFile::Parquet(footer) => Some((id.as_str(), footer.as_ref())),
-            #[cfg(feature = "csv")]
-            TableFile::Csv(_) => None,
-        };
+        let footer = |(id, file): &'a (String, TableFile)| Some((id.as_str(), file.footer()?));
         Self::Parquet(files.iter().filter_map(footer).collect())
     }
 
@@ -78,15 +84,7 @@ impl<'a> TableFiles<'a> {
         match self {
             Self::Parquet(objects) => objects,
             #[cfg(feature = "csv")]
-            Self::Csv(..) => &[],
-        }
-    }
-
-    pub fn ids(&self) -> Vec<&'a str> {
-        match self {
-            Self::Parquet(objects) => objects.iter().map(|(id, _)| *id).collect(),
-            #[cfg(feature = "csv")]
-            Self::Csv(id, _) => vec![id],
+            Self::Csv(_) => &[],
         }
     }
 
@@ -95,7 +93,7 @@ impl<'a> TableFiles<'a> {
         let objects = match self {
             Self::Parquet(objects) => objects,
             #[cfg(feature = "csv")]
-            Self::Csv(_, csv) => return Ok(&csv.leaves),
+            Self::Csv(csv) => return Ok(&csv.leaves),
         };
         let [(_, first), rest @ ..] = objects.as_slice() else {
             return Err(WcolError::new(
@@ -103,12 +101,15 @@ impl<'a> TableFiles<'a> {
                 "a table needs at least one object",
             ));
         };
-        match (rest.iter()).find(|(_, footer)| footer.leaves != first.leaves) {
+        match (rest.iter().zip(2..)).find(|((_, footer), _)| footer.leaves != first.leaves) {
             None => Ok(&first.leaves),
-            Some((id, _)) => Err(WcolError::new(
-                ErrorClass::BadInput,
-                format!("object {id} has a different schema from the table's first object"),
-            )),
+            Some(((id, footer), number)) => {
+                let differ = difference(&first.leaves, &footer.leaves);
+                Err(WcolError::new(
+                    ErrorClass::BadInput,
+                    format!("file {number} of a table, {id}, does not match its first: {differ}"),
+                ))
+            }
         }
     }
 
@@ -124,7 +125,7 @@ impl<'a> TableFiles<'a> {
                 wcol_parquet::leaf_null_free(leaves, &chunks)
             }
             #[cfg(feature = "csv")]
-            Self::Csv(..) => vec![false; leaves.len()],
+            Self::Csv(_) => vec![false; leaves.len()],
         };
         let column = |(leaf, null_free): (&Leaf, bool)| CatalogColumn {
             name: leaf.name.clone(),
@@ -147,7 +148,7 @@ impl<'a> TableFiles<'a> {
         match self {
             Self::Parquet(objects) => objects.iter().map(|(_, footer)| footer.rows).sum(),
             #[cfg(feature = "csv")]
-            Self::Csv(_, csv) => csv.rows(),
+            Self::Csv(csv) => csv.rows(),
         }
     }
 
@@ -159,7 +160,7 @@ impl<'a> TableFiles<'a> {
                 .filter(|chunk| read(chunk.leaf))
                 .fold(0, |sum, chunk| sum.saturating_add(chunk.pages.uncompressed)),
             #[cfg(feature = "csv")]
-            Self::Csv(_, csv) => {
+            Self::Csv(csv) => {
                 let columns = csv.leaves.len().max(1) as u64;
                 let share = (0..csv.leaves.len() as u32).filter(|&column| read(column));
                 csv.bytes() / columns * share.count() as u64
@@ -173,7 +174,107 @@ impl<'a> TableFiles<'a> {
         match self {
             Self::Parquet(objects) => ParquetMetadataCatalog::from_footers(name, objects),
             #[cfg(feature = "csv")]
-            Self::Csv(_, csv) => ParquetMetadataCatalog::without_statistics(&csv.leaves),
+            Self::Csv(csv) => ParquetMetadataCatalog::without_statistics(&csv.leaves),
         }
+    }
+}
+
+/// Where the columns of a table's `first` file and of an `other`, which are not the same, first
+/// differ.
+fn difference(first: &[Leaf], other: &[Leaf]) -> String {
+    let same = (first.iter().zip(other)).take_while(|(first, other)| first == other);
+    let at = same.count();
+    let column = |leaves: &[Leaf]| leaves.get(at).map_or("missing".to_string(), declared);
+    format!(
+        "column {} is {}, and in the first {}",
+        at + 1,
+        column(other),
+        column(first)
+    )
+}
+
+/// A column as its file declares it: every field two files' columns are compared by.
+fn declared(leaf: &Leaf) -> String {
+    let levels = match (leaf.max_def, leaf.max_rep) {
+        (0, 0) => "REQUIRED".to_string(),
+        (1, 0) => "OPTIONAL".to_string(),
+        (def, rep) => format!("nested (levels {def} and {rep})"),
+    };
+    let width = leaf.type_length.map(|width| format!("({width})"));
+    format!(
+        "{} {levels} {}{} ({})",
+        leaf.name,
+        physical_name(leaf.physical),
+        width.unwrap_or_default(),
+        leaf.logical
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use wcol_data::catalog::Logical;
+    use wcol_parquet::encoding::Physical;
+
+    use super::*;
+
+    fn file(leaves: Vec<Leaf>) -> Plan {
+        Plan {
+            rows: 0,
+            field_ids: vec![None; leaves.len()],
+            leaves,
+            row_groups: Vec::new(),
+            deleted: Vec::new(),
+            chunks: Vec::new(),
+            min_bytes: Vec::new(),
+            max_bytes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_file_unlike_its_tables_first_is_refused_naming_it_and_both_columns() {
+        let id = || Leaf::flat("id", Physical::Int64, false);
+        let url = |optional| Leaf {
+            logical: Logical::String,
+            ..Leaf::flat("URL", Physical::ByteArray, optional)
+        };
+        let refusal = |other: Vec<Leaf>| {
+            let (first, other) = (file(vec![id(), url(false)]), file(other));
+            let files = vec![("hits#0", &first), ("hits#1", &first), ("hits#2", &other)];
+            let refused = TableFiles::Parquet(files).leaves().unwrap_err();
+            assert_eq!(refused.class(), ErrorClass::BadInput);
+            refused.to_string()
+        };
+        let url_is = |other: &str| {
+            format!(
+                "file 3 of a table, hits#2, does not match its first: column 2 is {other}, and \
+                 in the first URL REQUIRED BYTE_ARRAY (STRING)"
+            )
+        };
+        for (other, declared) in [
+            (url(true), "URL OPTIONAL BYTE_ARRAY (STRING)"),
+            (
+                Leaf::flat("URL", Physical::ByteArray, false),
+                "URL REQUIRED BYTE_ARRAY (no logical type)",
+            ),
+            (
+                Leaf::flat("Uid", Physical::FixedLenByteArray(16), false),
+                "Uid REQUIRED FIXED_LEN_BYTE_ARRAY(16) (no logical type)",
+            ),
+            (
+                Leaf {
+                    max_rep: 1,
+                    ..url(true)
+                },
+                "URL nested (levels 1 and 1) BYTE_ARRAY (STRING)",
+            ),
+        ] {
+            assert_eq!(refusal(vec![id(), other]), url_is(declared));
+        }
+        assert_eq!(refusal(vec![id()]), url_is("missing"));
+        assert_eq!(
+            refusal(vec![id(), url(false), id()]),
+            "file 3 of a table, hits#2, does not match its first: column 3 is id REQUIRED INT64 \
+             (no logical type), and in the first missing"
+        );
     }
 }

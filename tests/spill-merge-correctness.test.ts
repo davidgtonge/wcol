@@ -11,6 +11,7 @@ import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinat
 import { runLocalGraph } from "./helpers/in-process.ts";
 import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
+import { fileRangeReader } from "./helpers/streams.ts";
 
 const GROUPS = 50_000;
 
@@ -40,16 +41,7 @@ describe("spill merge correctness", { concurrency: 1 }, () => {
     )).getRows() as string[][];
     expected.sort((a, b) => String(a[0]).localeCompare(String(b[0])));
 
-    const readAt = async (offset: number, length: number) => {
-      const fh = await fs.promises.open(parquet, "r");
-      try {
-        const out = new Uint8Array(length);
-        await fh.read(out, 0, length, offset);
-        return out;
-      } finally {
-        await fh.close();
-      }
-    };
+    const readAt = fileRangeReader(parquet);
     const node = await instantiateNodeWasm();
     const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;

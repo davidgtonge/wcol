@@ -342,7 +342,10 @@ fn read_back_scans(
         .map(|((_, footer), source)| Plan {
             rows: footer.rows,
             leaves: footer.leaves.clone(),
+            field_ids: footer.field_ids.clone(),
             row_groups: footer.row_groups.clone(),
+            // The ids are of rows a scan kept, so of none deleted.
+            deleted: Vec::new(),
             chunks: footer
                 .chunks
                 .iter()

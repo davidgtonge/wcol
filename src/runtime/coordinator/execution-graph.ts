@@ -21,6 +21,14 @@ export function isHashReducer(program: Uint8Array): boolean {
   return program[5] === OP_HASH_REDUCER;
 }
 
+/** Rust `OP_JOIN`: a program that joins one hash partition of two tables. */
+const OP_JOIN = 21;
+
+/** Whether `program` takes edges on a node and sends on what it makes of them: a reducer, or a join. */
+export function takesEdges(program: Uint8Array): boolean {
+  return isHashReducer(program) || program[5] === OP_JOIN;
+}
+
 /** Rust `OP_FINALISE`: the finaliser, a range's rows included. */
 const OP_FINALISE = 20;
 /** Byte of a finaliser program after its header and producer count: its input's kind. */

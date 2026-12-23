@@ -42,6 +42,7 @@ fn request(sql: &str, footer: &Arc<Plan>) -> PlanRequest {
             PlannerHints::native(None),
         ),
         files: vec![TableFile::Parquet(footer.clone())],
+        iceberg: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     }

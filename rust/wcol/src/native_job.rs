@@ -11,6 +11,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+use compact_parquet_thrift::parquet::scan_footer;
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
@@ -20,7 +21,9 @@ use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::csv::CsvFile;
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::execution_graph::{ExecutionEdge, RootOutputKind};
-use wcol_plan::plan::job::{Job, JobRequest, NamedObject, ObjectLocation, PlannerHints};
+use wcol_plan::plan::job::{
+    Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
+};
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TableFile, TaskProgram};
 
@@ -168,7 +171,7 @@ impl<'a> NativeTable<'a> {
         let file = |at| ObjectLocation::Url(format!("http://x/{}/{at}.parquet", self.name));
         NamedObject {
             table: self.name.into(),
-            locations: (0..self.files).map(file).collect(),
+            location: TableLocation::Objects((0..self.files).map(file).collect()),
             types: self.types.clone(),
         }
     }
@@ -228,6 +231,26 @@ pub fn footer(file: &File) -> Result<Arc<Plan>, String> {
     let (n, bytes) = footer_bytes(file).map_err(|err| err.to_string())?;
     let plan = plan_footer(&bytes, n).map_err(|err| format!("{err:?}"))?;
     Ok(Arc::new(plan))
+}
+
+/// What a Parquet file's footer counts.
+pub(crate) struct FooterCounts {
+    pub rows: u64,
+    pub chunks: u64,
+    /// The footer's own bytes.
+    pub bytes: u64,
+}
+
+/// What the footer of `file` counts, without its plan, which takes several times its bytes.
+pub(crate) fn footer_counts(file: &File) -> WcolResult<FooterCounts> {
+    let (_, bytes) = footer_bytes(file)?;
+    let footer = scan_footer(&bytes, |_| Ok(())).map_err(|err| format!("footer: {err}"))?;
+    let rows = footer.num_rows.and_then(|rows| u64::try_from(rows).ok());
+    Ok(FooterCounts {
+        rows: rows.ok_or("a footer without its rows")?,
+        chunks: footer.columns,
+        bytes: bytes.len() as u64,
+    })
 }
 
 /// A Parquet file's size and footer bytes, read from its tail.

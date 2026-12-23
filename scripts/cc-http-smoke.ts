@@ -6,8 +6,7 @@
  *
  *   npx tsx scripts/cc-http-smoke.ts
  */
-import type { Miniflare } from "miniflare";
-import { asText, type JobRecord, jobRows, waitForJob } from "./harness.ts";
+import { asText, type JobRecord, jobRows, postJob, waitForJob } from "./harness.ts";
 import { localWorkers } from "./local-workers.ts";
 
 const URLS = [0, 1, 2].map(
@@ -27,22 +26,6 @@ async function oracle(sql: string): Promise<string[][]> {
   const view = `CREATE VIEW cc AS SELECT * FROM read_parquet([${list}])`;
   await duck.run(view);
   return asText((await duck.runAndReadAll(sql)).getRows() as unknown[][]);
-}
-
-async function postJob(mf: Miniflare, body: unknown): Promise<{ status: number; body: JobRecord }> {
-  const response = await mf.dispatchFetch("http://wcol.local/jobs", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const text = await response.text();
-  let parsed: JobRecord = {};
-  try {
-    parsed = JSON.parse(text) as JobRecord;
-  } catch {
-    parsed = { error: text.slice(0, 800) };
-  }
-  return { status: response.status, body: parsed };
 }
 
 const mf = localWorkers({

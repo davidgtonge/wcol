@@ -14,6 +14,7 @@ import {
   createMemoryR2SpillBucket,
   type MemoryR2SpillBucket,
 } from "./helpers/memory-r2-spill-bucket.ts";
+import { fileRangeReader } from "./helpers/streams.ts";
 
 const GROUPS = 100_000;
 
@@ -26,16 +27,7 @@ describe("R2 spill byte port", () => {
       `COPY (SELECT range AS a FROM range(${GROUPS})) TO '${file}' (FORMAT parquet)`,
     );
     const size = fs.statSync(file).size;
-    const readAt = async (offset: number, length: number) => {
-      const fh = await fs.promises.open(file, "r");
-      try {
-        const out = new Uint8Array(length);
-        await fh.read(out, 0, length, offset);
-        return out;
-      } finally {
-        await fh.close();
-      }
-    };
+    const readAt = fileRangeReader(file);
     const footer = await readParquetFooter(readAt, size);
     const coordinator = await instantiateCoordinatorWasm();
     const node = await instantiateNodeWasm();

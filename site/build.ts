@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
+import esbuild from "esbuild";
 import { benchmarks } from "./benchmarks.ts";
 import { docsPages } from "./docs.ts";
 import { home } from "./home.ts";
@@ -63,6 +64,7 @@ write("playground/index.html", playground(fs.readFileSync(path.join(APP, "index.
 fs.cpSync(path.join(ROOT, SAMPLE), path.join(DIST, "playground", SAMPLE));
 
 for (const file of ["site.css", "nav.css", "contents.css", "benchmarks.css", "docs.css", "walkthroughs.css", "walkthroughs.js", "theme.js", "copy.js", "contents.js"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
+await esbuild.build({ entryPoints: [path.join(SITE, "run.ts")], outdir: DIST, bundle: true, format: "esm", target: "es2022", minify: true, logLevel: "warning" });
 for (const [file, to] of MOVED) {
   write(
     file,

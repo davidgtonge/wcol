@@ -24,6 +24,8 @@ pub struct Split {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CsvInput {
+    /// The job source (object) it is.
+    pub source: u16,
     pub dialect: Dialect,
     /// The columns it lends, ascending: a column's id is its field's place in a row.
     pub columns: Vec<u32>,
@@ -62,6 +64,7 @@ pub fn batch_bytes(columns: usize, rows: usize) -> usize {
 
 impl CsvInput {
     pub(super) fn encode(&self, out: &mut Vec<u8>) {
+        push_var(out, u64::from(self.source));
         out.push(self.dialect.delimiter);
         push_var(out, u64::from(self.dialect.columns));
         super::push_var_ids(out, &self.columns);
@@ -74,6 +77,7 @@ impl CsvInput {
 
     pub(super) fn decode(cur: &mut &[u8]) -> Result<Self, LogicalWireError> {
         Ok(Self {
+            source: super::read_source(cur)?,
             dialect: Dialect {
                 delimiter: read_u8(cur)?,
                 columns: read_var_u32(cur)?,

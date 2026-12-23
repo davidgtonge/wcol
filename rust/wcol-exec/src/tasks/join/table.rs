@@ -110,11 +110,14 @@ impl BuildTable {
         self.rows.row_count() - 1
     }
 
-    /// The next rows no pair matched, at most `most`, each taken once; none once all are.
+    /// The next rows no pair matched, at most `most` and as many as [`fitting`] says, each taken
+    /// once; none once all are.
     pub(crate) fn take_unmatched(&mut self, most: usize) -> Vec<usize> {
         let rows = self.taken..self.null_row();
         let unmatched = rows.filter(|&row| !self.matched[row]);
-        let found: Vec<usize> = unmatched.take(most).collect();
+        let mut found: Vec<usize> = unmatched.take(most).collect();
+        let mut views = Vec::new();
+        found.truncate(fitting(&[(&self.rows.view_with(&mut views), &found)]));
         self.taken = found.last().map_or(self.null_row(), |last| last + 1);
         found
     }
@@ -180,6 +183,33 @@ fn column_text(view: &WcolBatch<'_>, id: u32) -> usize {
         }
         _ => 0,
     }
+}
+
+/// The text a batch of joined rows holds at most, but for one row longer than it. A row is copied
+/// for each one it is joined to, so a long text in one would else be copied as many times as a
+/// batch has rows.
+pub(crate) const JOINED_TEXT_BYTES: usize = 1 << 20;
+
+/// How many joined rows, from the first, go in one batch: as many as [`JOINED_TEXT_BYTES`] holds
+/// the text of, and at least one, so that a join goes on. `sides` are each side's rows and which
+/// of them are joined, in order. A dictionary's entries count as if copied, as a row stream may.
+pub(crate) fn fitting(sides: &[(&WcolBatch<'_>, &[usize])]) -> usize {
+    let columns = || {
+        (sides.iter())
+            .flat_map(|&(view, rows)| view.columns.iter().map(move |column| (column, rows)))
+    };
+    let joined = sides.first().map_or(0, |(_, rows)| rows.len());
+    let all = columns().map(|(column, rows)| column.text_len(rows));
+    if all.sum::<usize>() <= JOINED_TEXT_BYTES {
+        return joined;
+    }
+    let mut held = 0;
+    let fits = (0..joined).take_while(|&at| {
+        let row = columns().map(|(column, rows)| column.text(rows[at]).len());
+        held += row.sum::<usize>();
+        held <= JOINED_TEXT_BYTES
+    });
+    fits.count().max(1)
 }
 
 /// Each row's key of some columns, written so that two rows' keys are equal exactly when their

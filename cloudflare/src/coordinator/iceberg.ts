@@ -1,0 +1,150 @@
+/**
+ * An Iceberg table as a job's sources: its catalog says where its metadata is, and the
+ * metadata, read from R2, names its data files. Which file to read next is the planner's
+ * decision (`readIcebergTable`). Catalogs and the buckets they may name are this deployment's:
+ * a job names a catalog, never a URL, a token or a bucket of its own.
+ */
+import { createLimiter } from "../../../src/runtime/concurrency.ts";
+import { type IcebergName, type IcebergRead, type JobSource, type JobSourceLocation, readIcebergTable } from "../../../src/runtime/coordinator/plan-dispatch.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
+import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
+import { sourceBucket } from "../node/node.ts";
+import { validateObjectKey } from "../r2.ts";
+import type { GraphJobEnv } from "./record.ts";
+
+/** A catalog of the Iceberg REST protocol, as `WCOL_ICEBERG_CATALOGS` gives it by name. */
+export type IcebergCatalog = {
+  readonly uri: string;
+  readonly warehouse: string;
+  /** The R2 buckets its tables may lie in, each with the source bucket name jobs read it by. */
+  readonly buckets: Readonly<Record<string, string>>;
+};
+
+type R2Location = Extract<JobSourceLocation, { bucket: string }>;
+
+const CATALOG_TIMEOUT_MS = 15_000;
+/** Metadata files read at once. */
+const METADATA_READS = 16;
+/**
+ * Metadata one table may have, its deleted rows included. While its files are listed this Worker,
+ * of 128 MB, holds it twice, here and in the planner's memory, beside what the planner makes of it
+ * (`Room::MAX_BYTES`, 40 MiB) and the list of files, up to 30 MiB.
+ */
+const METADATA_MAX_MIB = 16;
+
+/** The catalog this deployment calls `name`. A setting it cannot read fails the job, naming it. */
+export function icebergCatalog(env: Pick<GraphJobEnv, "WCOL_ICEBERG_CATALOGS">, name: string): IcebergCatalog {
+  const invalid = () => new Error("WCOL_ICEBERG_CATALOGS must be a JSON object of catalogs, each with uri, warehouse and buckets");
+  let catalogs: unknown;
+  try {
+    catalogs = JSON.parse(env.WCOL_ICEBERG_CATALOGS?.trim() || "{}");
+  } catch {
+    throw invalid();
+  }
+  if (catalogs === null || typeof catalogs !== "object") throw invalid();
+  if (!Object.hasOwn(catalogs, name)) throw new WcolError("bad_input", `no Iceberg catalog ${name} is configured here`);
+  const catalog = (catalogs as Record<string, Partial<IcebergCatalog> | null>)[name];
+  const buckets = catalog?.buckets;
+  if (typeof catalog?.uri !== "string" || typeof catalog.warehouse !== "string" || buckets === null || typeof buckets !== "object") throw invalid();
+  return { uri: catalog.uri.replace(/\/+$/, ""), warehouse: catalog.warehouse, buckets };
+}
+
+/** Where jobs read `path`, a file of a table of `catalog`. */
+export function fileLocation(catalog: IcebergCatalog, path: string): R2Location {
+  const [, bucket, key] = /^(?:s3|s3a|s3n|r2):\/\/([^/]+)\/(.+)$/.exec(path) ?? [];
+  if (bucket === undefined || key === undefined) throw new WcolError("refused", `an Iceberg table's file is not in R2: ${path}`);
+  if (!Object.hasOwn(catalog.buckets, bucket)) throw new WcolError("refused", `an Iceberg table's file is in bucket ${bucket}, which its catalog does not list here`);
+  if (!validateObjectKey(key)) throw new WcolError("refused", `WCOL does not read an object of this key: ${key}`);
+  return { bucket: catalog.buckets[bucket]!, key };
+}
+
+async function catalogJson(url: string, token: string, what: string): Promise<Record<string, unknown>> {
+  let response: Response;
+  try {
+    // A redirect would take the token elsewhere.
+    response = await fetch(url, {
+      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS),
+    });
+    if (response.ok) return (await response.json()) as Record<string, unknown>;
+  } catch (error) {
+    throw new WcolError("retryable", `the Iceberg catalog did not answer for ${what}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  await response.body?.cancel();
+  const transient = response.status >= 500 || response.status === 429;
+  throw new WcolError(transient ? "retryable" : "bad_input", `the Iceberg catalog answered ${response.status} for ${what}`);
+}
+
+/** Where the catalog says the table's current metadata is. */
+async function metadataLocation(catalog: IcebergCatalog, token: string, name: IcebergName): Promise<string> {
+  const config = await catalogJson(`${catalog.uri}/v1/config?warehouse=${encodeURIComponent(catalog.warehouse)}`, token, `warehouse ${catalog.warehouse}`);
+  const prefixOf = (from: unknown) => (from as { prefix?: unknown } | null | undefined)?.prefix;
+  const prefix = prefixOf(config.overrides) ?? prefixOf(config.defaults);
+  const namespace = encodeURIComponent(name.namespace.join("\u001f"));
+  const path = `${typeof prefix === "string" ? `${prefix}/` : ""}namespaces/${namespace}/tables/${encodeURIComponent(name.table)}`;
+  const what = `table ${[...name.namespace, name.table].join(".")}`;
+  const table = await catalogJson(`${catalog.uri}/v1/${path}?snapshots=refs`, token, what);
+  const location = table["metadata-location"];
+  if (typeof location !== "string") throw new WcolError("bad_input", `the Iceberg catalog gave no metadata location for ${what}`);
+  return location;
+}
+
+/**
+ * Table `name`, number `at` of those of a job of `body`, as of its current snapshot (`table`, the
+ * planner's own text) and its data files that the job reads.
+ */
+async function icebergTable(env: GraphJobEnv, wasm: WcolStreamWasm, body: string, name: IcebergName, at: number): Promise<{ table: string; sources: JobSourceLocation[] }> {
+  const catalog = icebergCatalog(env, name.catalog);
+  const secret = `WCOL_ICEBERG_TOKEN_${name.catalog.toUpperCase()}`;
+  const token = (env as Readonly<Record<string, unknown>>)[secret];
+  if (typeof token !== "string" || token.length === 0) throw new Error(`the secret ${secret} is not set`);
+
+  let held = 0;
+  const limit = createLimiter(METADATA_READS);
+  const read = (file: IcebergRead) =>
+    limit(async () => {
+      const { bucket, key } = fileLocation(catalog, file.path);
+      const range = "offset" in file ? { offset: file.offset, length: file.length } : undefined;
+      const object = await sourceBucket(env, bucket).get(key, range && { range });
+      if (!object || object.body === null) throw new WcolError("bad_input", `object not found: ${bucket}/${key}`);
+      held += range?.length ?? object.size ?? 0;
+      if (held > METADATA_MAX_MIB * 1024 * 1024) {
+        await object.body?.cancel();
+        throw new WcolError("refused", `an Iceberg table's metadata is more than ${METADATA_MAX_MIB} MiB; expiring old snapshots, rewriting manifests and compacting deletes make it smaller`);
+      }
+      return new Uint8Array(await object.arrayBuffer());
+    });
+
+  const metadata: Uint8Array[] = [await read({ path: await metadataLocation(catalog, token, name) })];
+  for (;;) {
+    const table = readIcebergTable(wasm, body, at, metadata);
+    if ("table" in table) return { table: table.table, sources: table.files.map((path) => fileLocation(catalog, path)) };
+    metadata.push(...(await Promise.all(table.read.map(read))));
+  }
+}
+
+/**
+ * A job's sources with each Iceberg table's data files in its place, and those tables, in order.
+ * They are found once per job: what follows plans and runs from these.
+ */
+export async function withIcebergFiles(
+  env: GraphJobEnv,
+  wasm: WcolStreamWasm,
+  body: string,
+  sources: readonly JobSource[],
+): Promise<{ sources: JobSourceLocation[]; tables: string[] }> {
+  const found: JobSourceLocation[] = [];
+  const tables: string[] = [];
+  // One at a time: each may hold METADATA_MAX_MIB.
+  for (const source of sources) {
+    if (!("iceberg" in source)) {
+      found.push(source);
+      continue;
+    }
+    const { table, sources: files } = await icebergTable(env, wasm, body, source.iceberg, tables.length);
+    tables.push(table);
+    for (const file of files) found.push(file);
+  }
+  return { sources: found, tables };
+}

@@ -5,17 +5,22 @@ on one of them: 4 vCPUs and 16 GB, on x86-64 (`ubuntu-24.04`) or arm64 (`ubuntu-
 
 | Job | Workflow | When | Runners | Fails on |
 | --- | --- | --- | --- | --- |
-| `check` | `ci.yml` | every PR and push to main | x86-64 | lint, a test, a Miniflare answer |
+| `rust` | `ci.yml` | every PR and push to main | x86-64 | lint, a Rust test |
+| `check` | `ci.yml` | every PR and push to main | x86-64 | a type error, a test, a Miniflare answer |
 | `speed-gate` | `ci.yml` | every PR and push to main | x86-64 | a counter or instruction count past its slack |
 | `answers` | `ci.yml` | every PR and push to main | x86-64, arm64 | a wrong answer, a refusal, a crash |
 | `full hits` | `bench.yml` | push to main, by hand (at any budget), PRs labelled `bench` | x86-64, arm64 | a wrong answer, a refusal, a crash; never speed |
 
-## `check`
+## `rust`
 
 Lint and the Rust tests, with the optional `kmeans` feature on as the Wasm builds have it,
 then the native default without it (`npm run test:rust:no-kmeans`: clippy over `wcol-exec`,
 `wcol-plan` and `wcol`, and `wcol-plan`'s unit tests, one of which checks `CREATE MODEL` is
-refused). Then the native reducer server, the Wasm and Workers build, the typecheck and
+refused).
+
+## `check`
+
+The native reducer server and command, the Wasm and Workers build, the typecheck and
 `npm test`. Then `npm run clickbench:local`: the real coordinator and node Workers on
 Miniflare, as Wasm, against the committed 500k sample, checked against live DuckDB under
 `scripts/clickbench-oracle.ts`'s rules.

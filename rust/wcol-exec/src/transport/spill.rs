@@ -36,9 +36,9 @@ const ROOM_STEP: u64 = 64 << 10;
 
 /// What a task may keep past its step that its host grants as it grows ([`SPILL_OP_GROW`]),
 /// as a reducer's table grows: a top-k's kept rows, a rows output's batch of text, or the rows
-/// a row finaliser's sort or join holds and the dictionaries its ports keep. A window's rows
-/// spill when a growth is refused ([`RowSpill`](crate::tasks::row_spill::RowSpill)). Others have
-/// nowhere to, so it fails the task: memory stays bounded and counted, but a run may be refused
+/// a row finaliser's sort or join holds and the dictionaries its ports keep. A window's rows and
+/// a join task's spill when a growth is refused
+/// ([`RowSpill`](crate::tasks::row_spill::RowSpill)). Others have nowhere to, so it fails the task: memory stays bounded and counted, but a run may be refused
 /// while it runs, not only before it opens.
 #[derive(Debug)]
 pub(crate) struct Room {
@@ -74,9 +74,9 @@ impl Room {
         self.ask_for(needs, moved, false);
     }
 
-    /// [`Self::ask`], for rows the task spills if it is refused.
-    pub(crate) fn ask_or_spill(&mut self, needs: usize) {
-        self.ask_for(needs, 0, true);
+    /// [`Self::ask_to_move`], for rows the task spills if it is refused.
+    pub(crate) fn ask_or_spill(&mut self, needs: usize, moved: usize) {
+        self.ask_for(needs, moved, true);
     }
 
     fn ask_for(&mut self, needs: usize, moved: usize, or_spill_rows: bool) {

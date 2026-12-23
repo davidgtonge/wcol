@@ -32,9 +32,9 @@ use crate::tasks::reduce;
 use crate::tasks::reduce::program::SpillTarget;
 use crate::tasks::reduce::{schema, sized_config, Output, ReduceTask, Unsupported};
 use crate::tasks::row_sink::{parquet_sink_bytes, SINK_BYTES};
-use crate::tasks::row_spill::{self, RowSpill, Step};
+use crate::tasks::row_spill::{self, needs, Needs, RowSpill, Step};
 use crate::transport::port_budget::Slots;
-use crate::transport::spill::{Room, RunParts, SPILL_OP_RUN_READ};
+use crate::transport::spill::{Room, RunParts};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FinaliseError {
@@ -378,7 +378,7 @@ impl FinaliseTask {
                     room: Room::new(spill_floor(&keys)),
                     spill: Some(keys)
                         .filter(|keys| !keys.is_empty())
-                        .map(|keys| RowSpill::new(keys, parts)),
+                        .map(|keys| RowSpill::new(vec![keys], parts)),
                     scopes: Scopes::default(),
                     copied: 0,
                 }))
@@ -495,28 +495,6 @@ impl Stream {
     }
 }
 
-/// What a task that keeps rows needs before it reads on.
-#[derive(Debug, PartialEq)]
-enum Needs {
-    Nothing,
-    /// Room for this many bytes, or it fails.
-    Room(usize),
-    /// Room for this many bytes, or it spills the rows it holds.
-    RoomOrSpill(usize),
-}
-
-/// What a task that holds `held` bytes needs, `besides` of them not its rows, with room for
-/// `room`. Where its rows may spill, as `splits` says, what cannot must have room first: a
-/// spill needs its blocks and leaves the dictionaries.
-fn needs(held: usize, besides: usize, room: usize, splits: bool) -> Needs {
-    match splits {
-        _ if held <= room => Needs::Nothing,
-        true if besides <= room => Needs::RoomOrSpill(held),
-        true => Needs::Room(besides),
-        false => Needs::Room(held),
-    }
-}
-
 impl Rows {
     /// The growth it waits on its host for, encoded: room for the rows its tail holds.
     pub(crate) fn growth(&self) -> Option<&[u8]> {
@@ -530,9 +508,7 @@ impl Rows {
 
     /// Where the bytes of the run read it waits on go.
     pub(crate) fn read_into(&mut self) -> Option<&mut [u8]> {
-        (self.spill.as_mut())
-            .filter(|spill| spill.host().op_code() == SPILL_OP_RUN_READ)?
-            .read_into()
+        self.spill.as_mut()?.read_into()
     }
 
     /// The host has answered the growth it waited on, or run the run operation.
@@ -608,7 +584,7 @@ impl Rows {
         match self.needs(tail) {
             Needs::Nothing => {}
             Needs::Room(bytes) => self.room.ask(bytes),
-            Needs::RoomOrSpill(bytes) => self.room.ask_or_spill(bytes),
+            Needs::RoomOrSpill(bytes) => self.room.ask_or_spill(bytes, 0),
         }
     }
 

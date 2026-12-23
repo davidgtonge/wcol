@@ -97,8 +97,6 @@ only machinery Arrow adds.
 | SUM of integers | see decision 1 | |
 | NULLs | a bit a row, none if there are none | yes, packed |
 
-A column's type never depends on its values, the same rule as in the Node package.
-
 **Streaming.** Rows without `ORDER BY` go out as they are made. If the reader is slow, the query
 waits. A full sort or a last aggregation is held at the root first, inside the budget, and then
 goes out in batches. A query with subqueries runs those before `query` returns. This is how it is
@@ -109,9 +107,9 @@ with Arrow's own accessors:
 
 | Cases | Equal | Refused by both | Refused by Arrow alone | Different |
 |---|--:|--:|--:|--:|
-| 886 feature cases | 762 | 122 | 2 | 0 |
+| 889 feature cases (CI) | 765 | 122 | 2 | 0 |
 | 300 over each DuckDB type, with NULLs | 209 | 87 | 4 | 0 |
-| 4,973 over 295 DuckDB test files | 3,518 | 1,409 | 20 | 26 |
+| 4,973 over 295 DuckDB test files (CI) | 3,518 | 1,409 | 20 | 26 |
 
 - The first 6 refused by Arrow alone are integer sums past 64 bits (decision 1). The other 20 are
   text that is not UTF-8 (decision 2).
@@ -163,10 +161,11 @@ WCOL copies should. The prototype counts neither.
 **Measured, correctness.** Each case ran over a Parquet file and over the same rows held as Arrow,
 cut at odd offsets, with every other text column a dictionary and wild keys under NULLs:
 
-- 812 of the 886 feature cases, over 50,000 rows of hits. 700 agree (2 of them only in their
-  number of rows, as a `LIMIT` may keep any of its ties) and 110 are refused both ways. 2 differ:
-  one floating sum in its last digit, as its rows add up in another order, and the refusal below.
-  WCOL does not read the whole file of the other 74.
+- 815 of the 889 feature cases, over 500,000 rows of hits (CI). 701 agree (2 of them only in their
+  number of rows, as a `LIMIT` may keep any of its ties), 112 are refused both ways, and 2 are
+  refused over Arrow alone, by the gap below. WCOL does not read the whole file of the other 74.
+  Over 50,000 rows, one floating sum differed in its last digit, as its rows add up in another
+  order.
 - 203 cases over each type with NULLs: 173 agree, 30 are refused both ways.
 
 **Measured, cost** in millions of instructions, making the table included (8 in each):
@@ -179,8 +178,8 @@ cut at odd offsets, with every other text column a dictionary and wild keys unde
 | MIN, MAX and AVG, no key | 33 | 53 |
 
 **Known gap.** The prototype sizes a scan of Arrow as if it were a Parquet scanner. So it refused
-one sort of long text that the same rows in Parquet answer: the scan asked for 5.1 MB and had 4.2.
-The CSV work gives each kind of input its own size, which should fix this.
+two sorts of all 105 columns that the same rows in Parquet answer: each asked for 40.2 MB and had
+39.8. The CSV work gives each kind of input its own size, which should fix this.
 
 **The CSV work's shape fits.** Its `TableFile`, `ScanInput` and `Input` each gain an `Arrow` kind.
 Two things differ from a file. A table in memory cannot travel in a program's bytes, so the host
@@ -207,8 +206,8 @@ files and sockets, can wait until someone asks.
 
 **The Wasm builds.** Neither depends on `wcol`, and no Arrow crate is in either tree. So output as
 recommended cannot change them. **Measured:** the prototype also edits shared crates, and that did
-change them: the coordinator's grew by 109 bytes for output, and with input both were about 400
-bytes smaller than `main`'s. No Arrow code is in them. Moving shared code is enough to do it.
+change them: the coordinator's grew by 109 bytes for output, and with input it is 414 bytes smaller
+than `main`'s and the node's 432 (CI). No Arrow code is in them. Moving shared code is enough.
 **Expected:** after the CSV work, Arrow's own lines in shared crates are all behind a feature, and
 the sizes stay as they are.
 

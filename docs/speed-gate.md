@@ -56,7 +56,7 @@ It compares each query's values with `scripts/speed-gate-baseline.json`.
 - **Exact counters.** Volumes and counts of work have none: they repeat exactly, so any growth
   is a change in what the engine does.
 - **Instructions.** Each count covers one process: one footer read and parse (the timed run
-  takes the footer from the process's footer cache), planning for each run, the counted run
+  takes the footer the process kept), planning for each run, the counted run
   and the timed run. Their noise is about a millionth, so 1% is far above it. At 3%, the rank
   regression below passed.
 

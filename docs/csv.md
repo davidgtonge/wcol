@@ -12,7 +12,7 @@ is behind the `csv` cargo feature, which only `native` turns on.
 
 ## How it is read
 
-Planning (`wcol-plan/src/plan/csv.rs`) reads the first 1 MiB of the file and 64 KiB at each place
+Planning (`wcol-plan/src/plan/csv.rs`) reads the first 4 MiB of the file and 64 KiB at each place
 it may be cut: at least 4 MiB apart, and at most 512 of them. From those it takes the delimiter,
 the column names and types, and splits that each start at a row. Scans claim splits as they claim
 the row groups of a Parquet file. A scan (`wcol-exec/src/tasks/scan/csv.rs`) reads a split 1 MiB at
@@ -24,38 +24,52 @@ There are no statistics, so no part of the file is skipped, and `COUNT(*)` reads
 inside quotes that looks like rows. The scan can: every split must end where a row ends, or the
 query fails and names the byte. A `LIMIT` without `ORDER BY` may end before every split is read, so
 one scan runs it alone and in the file's order: it has read each split to its end before it takes a
-row of the next. The query also fails for a row with more or fewer fields than the others, and a
-field past the sample that does not read as its column's type.
+row of the next. The query also fails for a row with more or fewer fields than the others, and for
+a field that does not read as its column's type.
+
+So a file with long quoted text can fail though nothing is wrong with it. `--nodes 1` then reads it
+as one split on one thread, and takes the types from its first 4 MiB alone.
+
+**The types come from samples**: up to 20,480 rows of the first 4 MiB, and those of the 64 KiB at
+each cut. Two things can lie past them:
+
+- A value that is not of its column's type. The query that meets it fails, and names the column,
+  the value and its byte. `--types` then reads the column as text:
+
+  ```text
+  wcol data.csv 'SELECT ...' --types OpenstatCampaignID=VARCHAR
+  ```
+
+- The first value of a column that is empty in every sample. Such a column is text, with no error:
+  `MAX` of 9 and 10 in it is `9`. DuckDB samples 20,480 rows and does the same. `--types` cannot
+  yet make it a number.
 
 ## What is read
 
 - **Delimiters:** comma, tab, `|` or `;`.
-- **Titles:** the first row names the columns if one of its fields does not read as its column's
-  type, or if every column is text. Else the columns are `column0`, `column1` and so on.
+- **Titles:** the first row names the columns if one of its fields does not fit the type of the
+  rows below it, or is the only value of its column. It also does if every column is text. Else the
+  columns are `column0`, `column1` and so on. A first row of empty fields alone is left out.
 - **Quotes:** a field may be in double quotes, with a quote inside it doubled. Quoted fields may
   hold delimiters and line breaks.
-- **Rows** end in LF or CRLF. The last may lack its line break. Blank lines are skipped, except in
-  a file of one column, where each is a NULL.
+- **Rows** end in LF or CRLF. The last may lack its line break. A carriage return elsewhere is a
+  character of its field. Blank lines are skipped, except those in a file of one column after its
+  first row: each is a NULL.
 - **NULL:** an empty field, quoted or not.
-- **A row** may be up to 1 MiB long.
+- **A row** may be up to 1 MiB long. A query that prints rows, or sends them from one task to
+  another, refuses one of more than about 64 KB. `--output` writes longer ones.
 
 | Type | Fields such as |
 |---|---|
 | BOOLEAN | `true`, `f`, `Yes`, in any case |
 | BIGINT | `-12`, with or without spaces around it |
-| DOUBLE | `1.5`, `.5`, `1e3`, `nan` |
-| DATE | `2020-01-02` |
+| DOUBLE | `1.5`, `.5`, `1e3`, `nan`, `inf`, with or without spaces before it |
+| DATE | `2020-01-02`, with or without spaces around it |
 | TIMESTAMP | `2020-01-02 03:04`, with or without `:05` and `.678`, or `T` for the space |
 | VARCHAR | anything else, `007` and `+7` included |
 
-These follow DuckDB 2.0.1, whose answers the tests hold.
-
-A column whose samples miss a value of another type fails the query that meets it, and the error
-names the column, the value and its byte. `--types` then reads the column as text:
-
-```text
-wcol data.csv 'SELECT ...' --types OpenstatCampaignID=VARCHAR
-```
+These follow DuckDB 2.0.1, whose answers the tests hold. The same rules read the samples and the
+rest of the file.
 
 ## What differs from DuckDB
 
@@ -63,6 +77,8 @@ Refused, with an error that says so:
 
 - compressed files, zip files and UTF-16
 - a quote written `\"`, and a quote inside a field that has none around it
+- anything between a closing quote and the next delimiter, such as a space, when its column is read
+  or it is in the first row
 - rows that end in a carriage return alone
 - text that is not UTF-8, when its column is read
 - integers past 64 bits, when their column is read (DuckDB's HUGEINT)
@@ -72,12 +88,35 @@ Taken as they are, where DuckDB may not take them so:
 
 - a line that starts with `#` is a row, and not a comment to skip
 - single quotes are characters of their field, and not quotes around it
+- a file may have both LF and CRLF. DuckDB refuses some that do
 
 Read as text, where DuckDB finds a type:
 
-- times (`03:04:05`), times with a zone (`2020-01-02T03:04:05Z`), and `24:00:00`
-- dates written `2020/01/02` or `2020-1-2`
-- hexadecimal integers (`0x10`)
+- times (`03:04:05`, `24:00:00`), and times with a zone (`2020-01-02T03:04:05Z`)
+- dates in other forms (`01/02/2020`, `2020/01/02`, `2020-1-2`), alone or before a time. DuckDB
+  has to guess whether the day or the month is first
+- times without a zero before the hour (`2020-01-02 3:04:05`)
+- hexadecimal and binary integers (`0x10`)
+
+Read as a type, where DuckDB may find another or text:
+
+- dates followed by timestamps in one column are TIMESTAMP. In DuckDB they are text, though not the
+  other way round
+- `inf` is a DOUBLE. In DuckDB its column is a DATE, or text, unless a number is before it
+- a `2020-01-02` is a DATE whatever the file's other columns hold. In DuckDB it is a TIMESTAMP or
+  text beside dates in some other forms
+
+Titles told from rows in another way:
+
+- a number above numbers of another type is a row, as in `1.5`, `1`, `2`. DuckDB takes it for a
+  title
+- digits with marks among them are no plain text here, whether they are times, telephone numbers
+  (`555-123-4567`) or addresses (`10.0.0.1`). The first of a column of them is a row, and a text
+  above them is a title. DuckDB does so for the dates and times that it reads
+- a decimal integer above hexadecimal ones is a title
+
+Blank lines before the first row are skipped, and a file of nothing else has no rows. DuckDB counts
+rows in such a file, and after a blank line that ends in CRLF it takes the next row for titles.
 
 ## Converting to Parquet
 

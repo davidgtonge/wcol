@@ -1,6 +1,7 @@
 /** The Benchmarks page: WCOL against DuckDB in CI, and all three engines on one machine as memory and cores change. */
 
 import { type Axis, finishedPanel, heatPanel, heatScale, legend, linePanel, lookOf, type Measure, ratioChart, type Row, rowsPanel, type Scale, secondsText, startupPanel } from "./charts.ts";
+import { contents, type Entry } from "./contents.ts";
 import { GITHUB, MAIN, snippet } from "./pages.ts";
 import { type Answer, type BenchRow, type BenchRun, bestScored, type Cell, cellAt, CORES, costliest, daysOf, dayText, distinct, type Engine, ENGINES, fasterOn, type Grid, listed, meanRatio, memoryName, middleStartup, NAME, scoresAt, threadsName, timesAsFast, totalSeconds } from "./results.ts";
 
@@ -13,8 +14,7 @@ type Section = { readonly id: string; readonly title: string; readonly body: str
 const sectionHtml = ({ id, title, body, parts = [] }: Section, level: 2 | 3): string =>
   [`<section>\n<h${level} id="${id}">${title}</h${level}>\n${body}\n</section>`, ...parts.map((part) => sectionHtml(part, 3))].join("\n\n");
 
-const contentsList = (sections: readonly Section[]): string =>
-  `<ul>${sections.map(({ id, title, parts }) => `<li><a href="#${id}">${title}</a>${parts ? contentsList(parts) : ""}</li>`).join("")}</ul>`;
+const entryOf = ({ id, title, parts }: Section): Entry => ({ href: `#${id}`, title, parts: parts?.map(entryOf) });
 
 /** One of a cell's totals as text, or how many queries it finished. */
 const totalText = (cell: Cell, seconds: number | null) => (seconds === null ? `${cell.finished} of ${cell.answers.length}` : `${seconds.toFixed(1)} s`);
@@ -446,9 +446,7 @@ RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 npx tsx scripts/native-vs-duckdb.ts h
   ];
 
   return `<link rel="stylesheet" href="/benchmarks.css">
-<script type="module" src="/contents.js"></script>
-<div class="contents-bar"><button type="button" popovertarget="contents">On this page</button></div>
-<nav id="contents" popover aria-label="On this page">${contentsList(sections)}</nav>
+${contents("On this page", sections.map(entryOf))}
 <h1>Benchmarks</h1>
 <p>ClickBench is 43 analytical queries over a table of 100 million page views, in a single 14.8 GB Parquet file. These are our own runs, not ClickBench results.</p>
 

@@ -1,219 +1,275 @@
-# Job API
+<a id="job-api"></a>
 
-`POST /jobs` takes a job, and `GET /jobs/{jobId}` reports on it. Every `/jobs` route needs `Authorization: Bearer <token>` matching the Worker's `WCOL_API_TOKEN` secret; a Worker without the secret answers 401 to every job (unless `WCOL_ALLOW_ANONYMOUS` is `"1"`, for local Miniflare runs only).
+# The Cloudflare API
+
+Once WCOL runs [on your Cloudflare account](deploy.md), you send it queries over HTTP. Set its address and your token first:
+
+```sh
+export WCOL_URL=https://wcol-coordinator.YOUR-SUBDOMAIN.workers.dev
+export WCOL_API_TOKEN=YOUR-TOKEN
+```
+
+This asks for an answer as JSON, from the file `hits.parquet` in your R2 bucket:
+
+```sh
+curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
+  "sources": { "hits": { "bucket": "output", "key": "hits.parquet" } },
+  "sql": "SELECT RegionID, COUNT(*) AS n FROM hits GROUP BY RegionID ORDER BY n DESC LIMIT 3",
+  "output": { "format": "json" }
+}' | jq -c '{columns, rows}'
+```
+
+```json
+{"columns":["RegionID","n"],"rows":[[229,235008],[2,89540],[1,21015]]}
+```
+
+Each request to `/jobs` starts a job. A small job answers at once, as here. A longer one gives you an id to [follow](#follow-a-job). To get Parquet files instead of JSON, see [Write Parquet](transform.md).
+
+## Request
+
+`POST /jobs` takes a JSON object of at most 256 KiB:
+
+| Field | Meaning |
+|---|---|
+| `sources` | The table's name, and the files it is made of |
+| `sql` | The query. [Queries](queries.md) shows what it may hold |
+| `output` | `{ "format": "json" }`, or [a Parquet output](transform.md) |
+| `jobId` | Your own name for the job: up to 64 letters, digits, `_` and `-`. Without it, WCOL makes one up |
+| `idempotencyKey` | Any text that is yours alone, so that [a repeated request](#send-a-request-again) does not start a second job |
+
+There are a few [settings](#tuning) too. Most jobs do not need them.
+
+A job reads one table. Its source is one of these:
+
+- `{ "bucket": "output", "key": "hits.parquet" }` is one file. `output` is always the bucket's name here: it stands for the R2 bucket that you deployed with.
+- `{ "bucket": "output", "keys": ["a.parquet", "b.parquet"] }` is several files with the same columns, read as one table. List each file. There are no wildcards.
+- `{ "key": "https://…" }` is a file at a URL. This is off until you [allow the host](deploy.md#settings).
+
+In a shell, a query with text in single quotes ends the quotes around the request. Put the request in a file then, and send it with `-d @job.json`.
+
+If a file keeps [dates as plain numbers](command.md#dates-kept-as-numbers), say so in its source, with `"types": { "EventDate": "DATE", "EventTime": "TIMESTAMP_S" }`.
+
+## Follow a job
+
+A job for JSON has 10 seconds to answer in the same request. After that, and always for Parquet, the request returns `202` with the job's id, and the job goes on. `GET /jobs/{jobId}` says how it is doing:
+
+```sh
+curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
+  "jobId": "regions",
+  "sources": { "hits": { "bucket": "output", "key": "hits.parquet" } },
+  "sql": "SELECT RegionID, COUNT(*) AS n FROM hits GROUP BY RegionID",
+  "output": { "format": "parquet", "bucket": "output", "prefix": "regions/" }
+}'
+```
+
+```json
+{"jobId":"regions","kind":"parquet","state":"accepted"}
+```
+
+```sh
+until curl -s "$WCOL_URL/jobs/regions" -H "Authorization: Bearer $WCOL_API_TOKEN" |
+  jq -e '{jobId, state, error} | select(.state == "completed" or .state == "failed")'
+do sleep 1; done
+```
+
+```json
+{
+  "jobId": "regions",
+  "state": "completed",
+  "error": null
+}
+```
+
+`state` is `accepted`, `running`, `completed` or `failed`. The same answer holds:
+
+- for a finished JSON job, the `columns` and `rows`, under `result`;
+- for a finished Parquet job, the number of files in `outputObjects` and their size in `outputBytes`;
+- for a failed job, `error` and `errorClass` ([errors](#errors));
+- how long each part took in `stages`, and what the job read in `usage`.
+
+## From JavaScript
+
+This function sends a query and waits for its rows:
+
+```js
+const { WCOL_URL, WCOL_API_TOKEN } = process.env;
+
+async function call(path, body) {
+  const response = await fetch(WCOL_URL + path, {
+    method: body ? "POST" : "GET",
+    headers: { Authorization: `Bearer ${WCOL_API_TOKEN}` },
+    body: body && JSON.stringify(body),
+  });
+  const answer = await response.json();
+  if (!response.ok) throw new Error(answer.error);
+  return answer;
+}
+
+async function query(sql) {
+  const sources = { hits: { bucket: "output", key: "hits.parquet" } };
+  let job = await call("/jobs", { sources, sql, output: { format: "json" } });
+  while (job.state === "accepted" || job.state === "running") {
+    await new Promise((done) => setTimeout(done, 1000));
+    job = await call(`/jobs/${job.jobId}`);
+  }
+  if (job.state === "failed") throw new Error(job.error);
+  return job.rows ?? job.result.rows;
+}
+
+console.log(await query("SELECT COUNT(*) AS views, COUNT(DISTINCT UserID) AS users FROM hits"));
+```
+
+```text
+[ [ 500000, 34565 ] ]
+```
+
+Keep the token on a server. A page that holds it gives it to everyone who opens the page.
+
+## Send a request again
+
+If a request fails on the way, you cannot tell whether its job started. Give the request an `idempotencyKey`, and you can send it again. The first request starts the job. Every later one with the same key returns that job, as `GET /jobs/{jobId}` does, with `"idempotent": true`.
+
+A `jobId` of your own works the same way. If the rest of the request is different, both answer `409`.
+
+<a id="attempts-and-output-keys"></a>
+
+## Attempts
+
+If Cloudflare fails while a job runs, WCOL runs the job again, up to three times in all. It does not try again after an error in the query or the data, because the outcome would be the same.
+
+Each attempt writes its files under names of its own. A result counts only once the whole job is done, so you never see half of one.
+
+## Stop a job
+
+A job cannot be paused or cancelled gently. It can be stopped hard: it ends at once, and WCOL forgets it. This needs a second secret, `WCOL_SHUTDOWN_SECRET`, which you set [as you set the token](deploy.md#4-set-a-token):
+
+```sh
+curl -s "$WCOL_URL/admin/shutdown" -H "x-wcol-shutdown: $WCOL_SHUTDOWN_SECRET" \
+  -d '{ "jobIds": ["regions"] }' | jq -c '{jobIds, errors}'
+```
+
+```json
+{"jobIds":["regions"],"errors":0}
+```
+
+Name the jobs. Without `jobIds`, this stops every job that has files in the bucket. Files that a job has written stay there.
+
+## Errors
+
+An error is a JSON object with an `error` in words. Most have an `errorClass` too:
+
+| `errorClass` | Meaning |
+|---|---|
+| `refused` | WCOL does not run this query, or the data is outside its limits |
+| `bad_input` | The request or the data is wrong, such as an unknown column or a missing file |
+| `retryable` | Something in Cloudflare failed. Sending the job again may work |
+| `bug` | A mistake in WCOL. Please [report it](https://github.com/davidgtonge/wcol/issues) |
+
+| Status | When |
+|---|---|
+| `400` | The request, the query or a source is not right. No job was started |
+| `401` | The token is missing or wrong, or you have not [set one](deploy.md#4-set-a-token) |
+| `404` | There is no such job |
+| `409` | The `jobId` or `idempotencyKey` was used before with another request, or a model of that name exists |
+| `413` | The request is larger than 256 KiB |
+| `500` | The job started, and failed before it could answer. A setting that WCOL cannot read does this too |
+
+A query that WCOL does not run:
+
+```sh
+curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
+  "sources": { "hits": { "bucket": "output", "key": "hits.parquet" } },
+  "sql": "SELECT MEDIAN(ResolutionWidth) FROM hits",
+  "output": { "format": "json" }
+}' | jq .
+```
+
+```json
+{
+  "error": "plan job: sql is not supported by the planner: unsupported sql: a function WCOL does not compute",
+  "errorClass": "refused"
+}
+```
+
+<a id="json"></a>
+
+## Limits
+
+- A JSON answer stops at 1000 rows and says `"truncated": true`. Set `"rowCap"` in `output` for more, or to `0` for all.
+- A JSON answer can be 1 MiB. Ask for [Parquet](transform.md) if yours is larger.
+- A job reads at most 32 files, because each needs a scan of its own.
+- A name of a file in the bucket can have letters, digits and `. _ = % - /`, and no spaces.
+- Finished jobs are not removed. Their records stay until you delete them.
+
+`WCOL_JSON_MAX_BYTES` and `WCOL_JOB_SYNC_MS`, among [the settings](deploy.md#settings), change the 1 MiB and the 10 seconds.
+
+## Tuning
+
+WCOL decides all of this by itself. These fields of the request overrule it:
+
+| Field | Meaning |
+|---|---|
+| `maxNodes` | The most scans at once (32) |
+| `minBytesPerNode` | The least that a scan should read. A small file then stays on few scans (64 KiB) |
+| `hashReducers` | How many reducers, in place of WCOL's estimate |
+| `reducers` | Where reducers run: `"auto"`, `"node"` for Durable Objects or `"container"`. With `"auto"`, WCOL starts 64 containers if it expects more groups than Durable Objects can hold |
+| `reducerInstance` | The size of those containers: `lite`, `basic` (the default), or `standard-1` to `standard-4` |
+| `targetGroupBytes` | How large a reducer's table of groups may grow before it writes some of them to R2 |
+| `groupSpill` | `false` makes a reducer fail instead of writing groups to R2 |
+| `maxActiveIngress` | How many scans a reducer reads from at once, 1 to 64 |
+
+[How it works](https://wcol.dev/how-it-works/) explains scans and reducers.
 
 ## Routes
 
 | Route | Answer |
 |---|---|
-| `POST /jobs` | A `json` job that finishes within the sync budget returns its result. Any other job returns `202` with `{ "jobId": ... }` |
-| `GET /jobs/{jobId}` | State (`accepted`, `running`, `completed`, `failed`), attempts, node count, timings and bytes read; plus the result, manifest key or output key once complete |
-| `GET /jobs/{jobId}/live` | A snapshot of the running graph: tasks, edges, bytes and data centres. The console polls this |
-| `GET /version` | The deploy id. The deploy script waits for it to change |
-| `GET /recordings/{name}.json` | A recorded console run, bundled at build time, or `404`. Public: visitors without a token replay these |
-| `POST /admin/shutdown` | Ops only. Needs header `x-wcol-shutdown` matching `WCOL_SHUTDOWN_SECRET` (`403` otherwise, and always when the secret is unset). Aborts and purges a job's node objects, aborts its container reducers and purges its coordinator. Body: optional `jobIds` (default: every job under `_jobs/`), `attempts` (default `[1, 2, 3]`), `slots` (default: found from the job's records in R2) and `timeoutMs` per call (default 5000) |
-| `GET /` | The console |
+| `POST /jobs` | Starts a job |
+| `GET /jobs/{jobId}` | A job's state, and its result once it is done |
+| `GET /jobs/{jobId}/live` | The job's tasks as they run. The console reads this |
+| `GET /` | The console, a page to send queries from and watch them run |
+| `GET /version` | Which deploy is live. The deploy command reads this |
+| `POST /admin/shutdown` | [Stops jobs](#stop-a-job) |
 
-The sync budget is `WCOL_JOB_SYNC_MS` (10 s by default). With `0`, every job is asynchronous.
+All `/jobs` routes need the token.
 
-## Request
+## Create model
 
-```json
+`CREATE MODEL` groups rows into clusters, with k-means over columns of numbers:
+
+```sh
+curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d @- <<'END'
 {
-  "idempotencyKey": "client-token",
+  "jobId": "screens",
   "sources": { "hits": { "bucket": "output", "key": "hits.parquet" } },
-  "sql": "SELECT CounterID, COUNT(*) AS c FROM hits GROUP BY CounterID ORDER BY c DESC LIMIT 20",
-  "output": { "format": "json", "rowCap": 1000 }
+  "sql": "CREATE MODEL screens OPTIONS (model_type = 'kmeans', num_clusters = 3) AS SELECT ResolutionWidth, ResolutionHeight FROM hits"
 }
+END
 ```
-
-- `sources` names the job's one table and maps it to its data: `{ "bucket", "key" }`, `{ "bucket", "keys": [...] }` (several objects with one schema, read as one table), one URL `{ "key": "https://..." }`, or several URLs `{ "keys": ["https://...", ...] }`. A prefix or a glob is not a source. `bucket` names an R2 binding: Workers have one, `output`. A source may also declare `"types": { "EventDate": "DATE", "EventTime": "TIMESTAMP_S" }`: a plain INT32 of days read as a DATE, a plain INT64 of seconds as a TIMESTAMP, as a view's casts would ([Column types](#column-types)).
-- `sql` is the query. What it may hold is under [Queries](#queries). It is optional for a Parquet export, which without it copies every row and column. `FROM` names the table in `sources`.
-- `idempotencyKey` is optional. A repeated key with the same body returns the first job as `GET /jobs/{jobId}` does, with `"idempotent": true` (and a finished `json` job's rows under `result`), instead of starting another; with a different body it answers `409`.
-- `jobId` is optional and names the job (it must match `[A-Za-z0-9_-]{1,64}`, or the request gets `400`). Without it, the job id comes from `idempotencyKey`, or is random. Reusing a `jobId` with a different body answers `409`.
-
-### Tuning
-
-These are optional. Without them, or with `null` or a count of `0`, the planner and the coordinator decide. A value of the wrong type, or one the field does not take, gets `400` naming the field.
-
-| Field | Meaning |
-|---|---|
-| `maxNodes` | The most scan tasks (default `WCOL_MAX_NODES`, 32) |
-| `hashReducers` | A fixed reducer count, instead of the planner's estimate |
-| `reducers` | `"auto"` (default), `"node"` or `"container"`: where hash reducers run |
-| `reducerInstance` | The container instance type: `lite`, `basic` (default), `standard-1` to `standard-4` |
-| `targetGroupBytes` | A reducer's group table size before it spills (16 MiB on nodes; on containers, the instance's memory less 128 MiB) |
-| `groupSpill` | `false` makes a reducer fail at its hard limit instead of spilling |
-| `minBytesPerNode` | The fewest planned scan bytes per scan task (64 KiB by default), so a small scan stays on few nodes |
-| `maxActiveIngress` | Scan streams a reducer reads at once, 1 to 64 (default `WCOL_MAX_ACTIVE_INGRESS`, 8) |
-| `failFirstAttemptTaskId` | Fault injection for retry tests: `"n<taskId>"` makes that task fail mid-stream on the first attempt only |
-
-With `"reducers": "auto"`, the coordinator compares the planner's estimate of group state with what node reducers can hold in memory (128 of them × 16 MiB). It sends larger aggregates to 64 `basic` containers.
-
-## Queries
-
-WCOL runs DuckDB's SQL and gives the answer DuckDB 2.0.1 gives, but for three [differences](#differences-from-duckdb). It refuses what it cannot run or cannot prove right, with a message that says why (`errorClass` `refused`); what no list here names is refused too. "Native only" marks what the native host runs and Workers and browsers refuse.
-
-### `FROM` and joins
-
-A job has one source table, so a join is of that table with itself, or of queries that read it.
-
-Runs:
-
-- The table, a `WITH` query, or a query in brackets, `(SELECT …) AS t (a, b)`.
-- `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI JOIN … ON`, several in one query: native only. `ON` needs an equality of the two sides, and may add conditions with `AND`.
-- `INNER` and `LEFT JOIN` everywhere, where both sides group the table by the join's keys, or an inner join's one side selects only the one column it groups by.
-- `CROSS JOIN` with a query of one row, or (native only) with an equality of the two sides in `WHERE`.
-
-Refused:
-
-- `ON` with no equality, or with it inside an `OR`: every pair of rows would have to be compared.
-- An equality of floats or of two types between the sides.
-- `USING`, `NATURAL`, `ASOF`, `POSITIONAL` and `LATERAL` joins, and tables separated by commas.
-- `SELECT *` of a join. In a `SEMI` or `ANTI JOIN`, name each column with its table.
-- `VALUES`, `UNNEST`, `PIVOT`, `USING SAMPLE`, table functions, and a table's name in another case.
-
-### Set operations, `WITH` and nested queries
-
-- Runs: `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT` of at most 32 queries, an integer beside a float as a float; and `WITH` queries and queries in `FROM`, at most 16 with the subqueries.
-- Refused: two other types in one column; `INTERSECT ALL`, `EXCEPT ALL` and `BY NAME`; `SELECT *` of the table but in `UNION ALL`; `WITH RECURSIVE` and `AS MATERIALIZED`; a `SELECT` without `FROM`, unless each item is a subquery's value.
-
-### Subqueries
-
-Runs:
-
-- `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`. A value of no rows is NULL, and one of several is an error.
-- A value that depends on the outer row by equalities, if it is an aggregate: `(SELECT MAX(n) FROM hits b WHERE b.k = a.k)`.
-- `[NOT] EXISTS` that depends on the outer row by equalities, and by inequalities beside them; `EXISTS` by one inequality alone.
-
-The last two are native only, unless the outer query groups by the columns compared, or an `EXISTS` compares only one column.
-
-Refused:
-
-- `ANY`, `ALL` and `(a, b) IN (SELECT …)`.
-- `EXISTS`, or an `IN` that depends on the outer row, inside an `OR`; `EXISTS` in `SELECT` or in a query that joins.
-- `EXISTS` of an aggregate, or with `OFFSET` or `LIMIT 0`.
-- A value that depends on the outer row by an inequality, or that may be several rows, such as `… ORDER BY id LIMIT 1`.
-- A subquery of a `TIME`, `TIMESTAMP`, `DECIMAL` or `UUID` column.
-- `NOT IN` of more than 4 MiB of values (about 65,000 numbers) with a NULL among them.
-- `GROUP BY` or `HAVING` of an alias beside several subqueries that depend on the outer row. Write the expression out.
-
-### Window functions
-
-- Runs: `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`, also within expressions and over aggregates, `RANK() OVER (ORDER BY COUNT(*) DESC)`; any `ROWS` frame, and a `RANGE` frame from the partition's start to the current row or the partition's end.
-- Refused: `NTILE`, `NTH_VALUE`, `PERCENT_RANK` and `CUME_DIST`; `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `MIN` and `MAX` of a text; `SUM` and `AVG` of a `DECIMAL`; `DISTINCT`, `FILTER`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames and the `WINDOW` clause; `QUALIFY`, or a window in `WHERE`. For the last two, compute the window in a query in `FROM` and filter outside.
-
-### Aggregates, `ORDER BY` and `LIMIT`
-
-- Runs: any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `COUNT(DISTINCT x)` (in the browser, of one column a query) and, of numbers, `APPROX_COUNT_DISTINCT`; `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions; `HAVING`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`. NULLs sort last, with `DESC` too. Rows that `ORDER BY` leaves tied come in any order.
-- Refused: every other aggregate, such as `MEDIAN`, `STDDEV`, `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`; `SUM(DISTINCT x)`, `AVG(DISTINCT x)` and `COUNT(DISTINCT (a, b))`; `FILTER (WHERE …)`, for which write `SUM(CASE WHEN … THEN 1 ELSE 0 END)`; `GROUP BY ALL`, `ROLLUP`, `CUBE`, `GROUPING SETS` and `DISTINCT ON`; `HAVING` without `GROUP BY`; `NULLS FIRST`, `NULLS LAST` and `ORDER BY ALL`; a position after a `*`.
-
-`WHERE` reads the table's columns, not the aliases of `SELECT`. Where an alias and a column share a name, `ORDER BY` of the name alone and `HAVING` outside an aggregate read the alias, unless the query groups by that column. Everything else reads the column.
-
-### Expressions
-
-Runs:
-
-- `+`, `-`, `*`, `/`, `%`, `ABS`, `SIGN`, `ROUND`, `FLOOR`, `CEIL`, `GREATEST`, `LEAST`.
-- `CASE WHEN`, `IF`, `COALESCE`, `IFNULL`, `NULLIF`; casts of numbers to `INTEGER`, `BIGINT` and `DOUBLE`, and of integers to `VARCHAR`.
-- `LENGTH`, `LOWER`, `UPPER`, `TRIM`, `LTRIM`, `RTRIM`, `LEFT`, `RIGHT`, `SUBSTRING`, `REPLACE`, `REGEXP_REPLACE`, `STRPOS`, `CONCAT`, `CONCAT_WS`, `||`.
-- `EXTRACT`, `DATE_TRUNC`, `EPOCH`, `YEAR`, `MONTH` and the like, and `DATE_DIFF` in days, months, quarters or years ([Column types](#column-types)).
-- In conditions: comparisons, `BETWEEN`, `IN`, `IS NULL`, `AND`, `OR`, `NOT`, `LIKE`, `ILIKE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`, `REGEXP_MATCHES`, `~` and `SIMILAR TO`.
-
-Refused:
-
-- `ROUND`, `FLOOR`, `CEIL`, `SIGN`, `%` and casts to an integer of a number such as `x * 0.35`, which DuckDB computes in decimal digits and WCOL in a double: the two may fall on either side of a tie. Write `CAST(x AS DOUBLE) * 0.35`.
-- Arithmetic and functions of a `DECIMAL` or of its `SUM`, and `HAVING` of that `SUM`.
-- A text compared with a number, even in quotes: `id = '1'`.
-- Casts of a text to a number or of a float to a text, casts to `DECIMAL`, and `TRY_CAST`.
-- `CASE x WHEN 1 THEN …`: write `CASE WHEN x = 1 THEN …`.
-- A comparison, `LIKE`, `TRUE` or `NULL` as a column of the answer: write `CASE WHEN a > b THEN 1 ELSE 0 END`.
-- `\d`, `\w`, `\s`, `\b` and `\p` in a regular expression, for which write `[0-9]` and the like; flags; `LIKE` of a column's pattern.
-- `IS DISTINCT FROM`, `* EXCLUDE`, `* REPLACE`, `COLUMNS`, `INTERVAL` and every other function, such as `SQRT`, `POWER`, `SPLIT_PART`, `REGEXP_EXTRACT`, `STRFTIME` and `HASH`.
-
-### Differences from DuckDB
-
-- A number written with a point is a DOUBLE, where DuckDB makes it a DECIMAL. So `x * 0.35 = 1.05` is false for `x = 3`, where DuckDB finds it true: compare with a range instead. A `DECIMAL` column itself compares exactly.
-- Beside such a number, as in `UserID + 0.5` or `CASE WHEN p THEN 1.5 ELSE UserID END`, an integer past 2^53 loses its last digits, which DuckDB keeps.
-- An integer `% 0` is NULL, where DuckDB fails the query.
-
-## Column types
-
-A query reads each column as its Parquet file declares it. WCOL reads flat columns of these types, and a `json` answer prints them so:
-
-| Logical type | Physical types | Printed |
-|---|---|---|
-| none; a signed INT of any width; an unsigned INT(8) or INT(16) | BOOLEAN, INT32, INT64, FLOAT, DOUBLE | a number, an integer past ±(2^53 − 1) as a string |
-| an unsigned INT(32) or INT(64) whose row groups' statistics show every value below 2^31 or 2^63 | INT32, INT64 | a number, as above |
-| none, STRING, ENUM, JSON | BYTE_ARRAY | text |
-| DATE | INT32 | `"2020-01-02"` |
-| TIME (MILLIS in INT32; MICROS or NANOS in INT64) | INT32, INT64 | `"12:30:00.5"`, trailing zeros dropped; isAdjustedToUTC, `"12:30:00.5+00"` |
-| TIMESTAMP (MILLIS, MICROS or NANOS); a source's declared `TIMESTAMP_S` | INT64 | `"2020-01-02 12:30:00.5"`; isAdjustedToUTC in UTC, `"2020-01-02 12:30:00.5+00"` |
-| DECIMAL of up to 18 digits | INT32, INT64 | a number, `1.15`; a string past ±(2^53 − 1) unscaled |
-| UUID | FIXED_LEN_BYTE_ARRAY(16) | `"cfcd2084-95d5-65ef-66e7-dff9f98764da"` |
-
-These print as DuckDB casts them to text, and a DECIMAL as DuckDB's JSON prints it: a year before 1 as `"0001-12-31 (BC)"`. A TIME or TIMESTAMP that only a legacy converted type annotates prints without `+00`, as DuckDB reads it. A TIME outside a day fails the query as bad input.
-
-- A literal compared with a typed column is read as its type: `'2020-01-02'` for a DATE; `'12:30:00.5'` for a TIME; `'2020-01-02 12:30:00.5'` or `'2020-01-02T12:30:00.5'` for a TIMESTAMP, with an offset (`Z`, `+01`, `-05:30`) only for one adjusted to UTC, in which no offset means UTC; a number for a DECIMAL. One between two stored values compares exactly: `dec = 1.155` on a DECIMAL(4, 2) matches no row, `dec > 1.155` the rows above 1.15. A literal of another type is a planning error.
-- `TRUE` and `FALSE` are the 1 and 0 a BOOLEAN column holds, in a condition or a comparison. A number is a condition, true where it is not 0, so `WHERE b`, `NOT b` and `CASE WHEN b` read a BOOLEAN; a text is not.
-- `TIMESTAMP '2020-01-02 03:04:05'` and `CAST('…' AS TIMESTAMP)` compare with a local TIMESTAMP or a DATE, and `TIMESTAMPTZ '…'` with an instant; none is a value to select. Of a time in text, digits past a microsecond are dropped, as DuckDB drops them, but beside a column of nanoseconds.
-- `DATE '2020-01-02'` and `CAST('2020-01-02' AS DATE)` are a DATE, any time in the text left off; another form of a date in text is a planning error, and so is a cast of a text column to a DATE.
-- MIN, MAX, COUNT, COUNT(DISTINCT), GROUP BY and ORDER BY take any of them; SUM and AVG a DECIMAL, its AVG computed in a double. Arithmetic, other functions, `LIKE`, SUM or AVG of another typed column, and comparing a UUID with a literal are planning errors.
-- `EXTRACT(YEAR|QUARTER|MONTH|WEEK|DAY|DOW|ISODOW|DOY|HOUR|MINUTE|SECOND FROM x)` of a DATE or TIMESTAMP is an integer (a DATE's time 0, a second whole, a week ISO 8601's), its `EPOCH` a DOUBLE of seconds, and `DATE_TRUNC('year'|...|'second', x)` a TIMESTAMP in the same unit, or in seconds of a DATE, as DuckDB's are. `CAST(x AS DATE)` of a TIMESTAMP without a time zone is its day. Other fields, and either of a TIME, are planning errors.
-- A `parquet` export writes a DATE as a DATE. Exporting another typed column, or training `CREATE MODEL` on one, is a planning error. A CTE or query in `FROM` may hold any of them but the average of a DECIMAL: its readers know the types its columns have.
-
-A query that reads any other column (another logical type, such as INTERVAL, FLOAT16, or a DECIMAL wider than 18 digits or in a FIXED_LEN_BYTE_ARRAY; a nested column; an unsigned integer its statistics do not prove) fails as it is planned, naming the column and its type, even where the footer alone would answer it. A column the query does not read may be of any type. A `'YYYY-MM-DD'` literal compared with a plain integer column means days since 1970-01-01.
-
-## Outputs
-
-### `json`
 
 ```json
-{ "format": "json", "rowCap": 1000 }
+{"jobId":"screens","kind":"model","state":"accepted"}
 ```
 
-Returns rows. Without a `LIMIT`, the coordinator stops at `rowCap` (default 1000; 0 for no cap).
+The job writes the model to `_models/screens/model.json` in the bucket. The options are `num_clusters` (32 unless set), `max_iterations` (100), `seed` (42) and `tolerance` (0.0001). Only Cloudflare trains models.
 
-### `parquet`
+<a id="queries"></a>
+<a id="from-and-joins"></a>
+<a id="set-operations-with-and-nested-queries"></a>
+<a id="subqueries"></a>
+<a id="window-functions"></a>
+<a id="aggregates-order-by-and-limit"></a>
+<a id="expressions"></a>
+<a id="differences-from-duckdb"></a>
+<a id="column-types"></a>
 
-```json
-{
-  "format": "parquet",
-  "bucket": "output",
-  "prefix": "exports/hits/",
-  "partitionBy": ["EventDate"],
-  "targetFileBytes": 536870912,
-  "targetRowGroupRows": 65536
-}
-```
+## SQL and types
 
-Writes Parquet files, and then commits them by publishing `<prefix>_manifest.json`. The manifest lists every file with its size and task, and is how readers find them: the files themselves stay under the job's attempt keys (`_jobs/<jobId>/...`). A scan, filter or projection writes one file per scan task. An aggregate, sort or limit writes one file from the finalizer. `targetFileBytes` (default 512 MiB) guides the number of writers and is not a maximum.
+These have their own pages now: [Queries](queries.md) for a tour and the [differences from DuckDB](queries.md#differences-from-duckdb), and [SQL in full](sql.md) for every rule and the [column types](sql.md#column-types).
 
-`partitionBy` (optional) names output columns. Each scan task then writes one file per distinct value, under a Hive path such as `EventDate=15887/part-0.parquet`. The partition columns are in the path, not in the files, as Hive, Spark and DuckDB write them. Each manifest entry carries its `partitionValues` and `rows`. Path values are integers in decimal, text percent-encoded except `A-Z a-z 0-9 - _ .`, and `__HIVE_DEFAULT_PARTITION__` for null. Floating-point columns cannot partition, nor can a DATE, TIME, TIMESTAMP, DECIMAL or UUID column.
+<a id="outputs"></a>
+<a id="parquet"></a>
 
-- It applies to a scan, filter or projection. With an aggregate, sort or limit, it is a planning error.
-- A task keeps at most 8 files open. A new value past that closes the least recently used one, and a later row with that value starts another file in the same directory. Data clustered by the partition column (dates in ClickBench's `hits`, say) writes one file per value per task; scattered values write more, smaller files. A task fails if it would write more than 4096.
-- Open files share a 16 MiB budget for rows not yet written: past it, the largest writes a row group early. Each file uploads in 5 MiB parts.
+## Parquet output
 
-### `CREATE MODEL`
-
-```json
-{
-  "sources": { "customers": { "bucket": "output", "key": "customers.parquet" } },
-  "sql": "CREATE MODEL segments OPTIONS (model_type = 'kmeans', num_clusters = 12) AS SELECT income, spending FROM customers"
-}
-```
-
-Trains k-means over numeric columns. Each scan loads its partition once and keeps it resident. The coordinator then runs the rounds, and commits each one so that a retry resumes from the last committed round. The model is written to `_models/{name}/model.json`. Options are `num_clusters` (32), `max_iterations` (100), `seed` (42) and `tolerance` (1e-4). `WCOL_RESIDENT_MEMORY_BYTES` on the node Worker caps a partition's feature storage (40 MiB by default).
-
-k-means is the optional Cargo feature `kmeans`. The Workers' Wasm turns it on (`scripts/build-split-wasm.mjs`), so hosted jobs train models. The browser refuses `CREATE MODEL`: nothing there keeps the training rows between rounds. Native builds (`native_bench`, the `wcol` CLI, the container reducer) leave it off: there, `CREATE MODEL` fails planning as `refused`, saying WCOL was built without the `kmeans` feature. Build the `wcol` crate with `--features kmeans` to plan models natively.
-
-## Attempts and output keys
-
-Each attempt writes under `_jobs/<jobId>/...`, keyed by task and attempt, so a retry never overwrites the attempt before it. Publishing the result record or the manifest is the commit. Readers should read the manifest rather than list `_jobs/`.
-
-When a job completes or fails, the coordinator sweeps its scratch in the background. It deletes every attempt output the published result does not name (earlier attempts' files, and the shards a single-file export concatenated), and any spill runs a failed task left. A job that fails while publishing keeps the files its staged manifest names, as its pointer may name them. The job's records stay: plan, timing, result and manifest. A sweep that fails is logged and leaves only objects no reader is pointed at.
-
-## Errors
-
-Every error carries an `errorClass`: `refused` (WCOL cannot run the job, such as unsupported SQL, or a key, value or row longer than it holds), `bad_input` (the request or its data is invalid, such as an unknown column or a result too large for a JSON answer), `retryable` (infrastructure failed), or `bug` (an invariant of WCOL broke). Planning errors return `400` with `{ "error", "errorClass" }`, and the job is not retried. A reused `idempotencyKey` or `jobId` with a different body, or a `CREATE MODEL` whose model already exists, returns `409`. A failed task fails its attempt. Only a `retryable` failure runs the job again as a new attempt, up to three attempts in all; any other, and a stall (an attempt that makes no progress, a `bug`), fails the job at once. A job that fails reports `failed` with the last error and its `errorClass`; a synchronous `json` request that fails gets `500` with `{ "jobId", "error", "errorClass" }`.
+This has its own page too: [Write Parquet](transform.md).

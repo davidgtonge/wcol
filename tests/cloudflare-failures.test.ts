@@ -7,9 +7,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { strict as assert } from "node:assert";
 import { after, before, describe, it } from "node:test";
-import { Miniflare } from "miniflare";
-import { buildWorkers, coordinatorOut, distDir, LOCAL_COMPATIBILITY, nodeOut, ROOT } from "../scripts/build-workers.ts";
+import type { Miniflare } from "miniflare";
+import { buildWorkers, ROOT } from "../scripts/build-workers.ts";
 import { waitForJob, type JobRecord } from "../scripts/harness.ts";
+import { localWorkers } from "../scripts/local-workers.ts";
 
 const wasmBuilt = fs.existsSync(path.join(ROOT, "rust/target/wasm32-unknown-unknown/release/wcol_node.wasm"));
 
@@ -23,39 +24,6 @@ const server = createServer((request, response) => {
   response.end(file.subarray(start, end + 1));
 });
 
-function miniflare(): Miniflare {
-  const worker = (name: string, script: string, wasm: string) => ({
-    name,
-    modulesRoot: distDir,
-    modules: [
-      { type: "ESModule" as const, path: script },
-      { type: "CompiledWasm" as const, path: path.join(distDir, wasm) },
-    ],
-    r2Buckets: ["OUTPUT"],
-  });
-  return new Miniflare({
-    workers: [
-      {
-        ...worker("wcol-coordinator", coordinatorOut, "wcol_coordinator.wasm"),
-        ...LOCAL_COMPATIBILITY,
-        bindings: { WCOL_ALLOW_ANONYMOUS: "1", WCOL_MAX_NODES: "2", WCOL_URL_SOURCE_HOSTS: "127.0.0.1" },
-        durableObjects: {
-          WCOL_COORDINATOR: { className: "WcolCoordinator", useSQLite: true },
-          WCOL_NODE: { className: "WcolNode", scriptName: "wcol-node", useSQLite: true },
-        },
-      },
-      {
-        ...worker("wcol-node", nodeOut, "wcol_node.wasm"),
-        ...LOCAL_COMPATIBILITY,
-        durableObjects: {
-          WCOL_NODE: { className: "WcolNode", useSQLite: true },
-          WCOL_COORDINATOR: { className: "WcolCoordinator", scriptName: "wcol-coordinator" },
-        },
-      },
-    ],
-  });
-}
-
 describe("a permanent failure on a node", { skip: !wasmBuilt && "build the Wasm first" }, () => {
   let mf: Miniflare;
   let base = "";
@@ -64,7 +32,7 @@ describe("a permanent failure on a node", { skip: !wasmBuilt && "build the Wasm 
     await new Promise<void>((listening) => server.listen(0, "127.0.0.1", listening));
     const address = server.address();
     base = `http://127.0.0.1:${typeof address === "object" ? address?.port : 0}`;
-    mf = miniflare();
+    mf = localWorkers({ WCOL_ALLOW_ANONYMOUS: "1", WCOL_MAX_NODES: "2", WCOL_URL_SOURCE_HOSTS: "127.0.0.1" });
   });
   after(async () => {
     server.close();

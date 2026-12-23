@@ -127,7 +127,7 @@ async function exportWithContainers(sql: string, output: MemoryR2SpillBucket, sp
       prepareTask: async (task, expectedScans, out) => {
         if (out.kind !== "export") throw new Error("every reducer of a Parquet export exports");
         const reducer = containerReducer(nativeContainer(path.join(spillRoot, String(task.taskId))), output);
-        const attempt = { jobId: "job", executionAttempt: 1 };
+        const attempt = { jobId: "job", executionAttempt: 1, step: undefined };
         const handle = await reducer.prepareReducer({
           ...attempt,
           deployId: "",
@@ -228,7 +228,7 @@ describe("container reducer exports", { skip: (!fs.existsSync(reducerBin) && "bu
       const reducers = new Set(graph.edges.filter((edge) => edge.partition !== undefined).map((edge) => edge.to));
       const task = graph.tasks.find((one) => reducers.has(one.id))!;
       const expectedScans = graph.edges.filter((edge) => edge.to === task.id).length;
-      const attempt = { jobId: "job", executionAttempt: 1 };
+      const attempt = { jobId: "job", executionAttempt: 1, step: undefined };
       for (const readFirst of [false, true]) {
         const container = nativeContainer(spillRoot);
         const reducer = containerReducer(container, createMemoryR2SpillBucket());

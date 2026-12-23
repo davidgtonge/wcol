@@ -10,6 +10,7 @@ members = [
   "wcol-reducer-server",
   "wcol-aggregate",
   "wcol-parquet",
+  "wcol-iceberg",
   "wcol-predicate",
 ]
 resolver = "2"

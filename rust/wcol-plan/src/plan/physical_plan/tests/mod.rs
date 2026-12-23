@@ -58,6 +58,7 @@ pub(super) fn catalog(chunks: Vec<ChunkMeta>) -> ParquetMetadataCatalog {
             objects: vec![ParquetObject {
                 object_id: "respondents.parquet".into(),
                 chunks,
+                deleted: Vec::new(),
             }],
         }],
         leaf_physical: Vec::new(),
@@ -177,17 +178,19 @@ pub(super) fn split_catalog(parts: u32, groups: u32) -> ParquetMetadataCatalog {
             chunks: (0..groups)
                 .map(|group| chunk(0, group, 4 + u64::from(group) * 1000, 900))
                 .collect(),
+            deleted: Vec::new(),
         })
         .collect();
     meta
 }
 
-/// The object each scan node reads.
-pub(super) fn objects_per_node(plan: &ScanPlan) -> BTreeMap<NodeId, &str> {
-    plan.scans
-        .iter()
-        .map(|(node, scan)| (*node, scan.object_id.as_str()))
-        .collect()
+/// The row groups each scan node reads, by their objects' places in the table.
+pub(super) fn groups_per_node(plan: &ScanPlan) -> Vec<Vec<(u16, u32)>> {
+    let groups = |scan: &Scan| {
+        let at = |group: &IngestGroup| (group.source, group.row_group);
+        scan.groups.iter().map(at).collect()
+    };
+    plan.scans.values().map(groups).collect()
 }
 
 /// Every fetch of `plan`'s scans, in node order.

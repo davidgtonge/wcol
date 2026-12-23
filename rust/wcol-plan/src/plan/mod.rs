@@ -7,6 +7,12 @@ mod derived_keys;
 mod distributed;
 pub mod execution_graph;
 pub mod host_ffi;
+#[cfg(feature = "iceberg")]
+mod iceberg_deletes;
+#[cfg(feature = "iceberg")]
+mod iceberg_files;
+#[cfg_attr(not(feature = "iceberg"), path = "no_iceberg.rs")]
+pub mod iceberg_table;
 pub mod job;
 pub mod job_plan;
 mod join_plan;

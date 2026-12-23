@@ -100,41 +100,14 @@ impl ResidentExec {
                 continue;
             }
             for column in view.columns {
-                let value = match column {
-                    WcolColumn::I64 { values, nulls, .. } => {
-                        if nulls[row] == 0 {
-                            f64::NAN
-                        } else {
-                            values.get(row) as f64
-                        }
+                let value = match (column, column.entry(row)?) {
+                    // A text column is refused even where its row is NULL.
+                    (WcolColumn::Utf8 { .. }, _) | (_, Some(Entry::Bytes(_))) => {
+                        return Err("resident features must be numeric".into())
                     }
-                    WcolColumn::F64 { values, nulls, .. } => {
-                        if nulls[row] == 0 {
-                            f64::NAN
-                        } else {
-                            values.get(row)
-                        }
-                    }
-                    WcolColumn::DictId {
-                        ids,
-                        nulls,
-                        dictionary,
-                        ..
-                    } => {
-                        if nulls[row] == 0 {
-                            f64::NAN
-                        } else {
-                            let entry = dictionary.as_entries().get(ids[row] as usize);
-                            match entry.ok_or("resident dictionary id out of range")? {
-                                Entry::Int(value) => value as f64,
-                                Entry::Float(value) => value,
-                                Entry::Bytes(_) => {
-                                    return Err("resident features must be numeric".into())
-                                }
-                            }
-                        }
-                    }
-                    _ => return Err("resident features must be numeric".into()),
+                    (_, None) => f64::NAN,
+                    (_, Some(Entry::Int(value))) => value as f64,
+                    (_, Some(Entry::Float(value))) => value,
                 };
                 if value.is_infinite() {
                     return Err("resident feature is infinite".into());

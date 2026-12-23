@@ -23,7 +23,7 @@ use wcol_plan::plan::output_plan::OutputLayout;
 use wcol_plan::plan::ExecutionPlan;
 
 use crate::file_at::storage_failed;
-use crate::native_job::{footer, run_graph, run_steps, sinks, NativeTable};
+use crate::native_job::{footer_counts, run_graph, run_steps, sinks, NativeTable};
 use crate::run_native::{run_native, Executor, Source};
 use split::SplitFiles;
 
@@ -221,7 +221,7 @@ impl Written {
             .metadata()
             .map_err(|err| storage_failed("export", err))?;
         Ok(Self {
-            rows: footer(file)?.rows,
+            rows: footer_counts(file)?.rows,
             bytes: bytes.len(),
             files: 1,
         })
@@ -288,7 +288,7 @@ pub fn run_export(
             let [file, parts @ ..] = &files[..] else {
                 return Err("an export that no task writes".into());
             };
-            join::join(file, parts, executor)?;
+            join::join(file, parts, executor, budget)?;
             Written::file(file)?
         }
         // Each file is closed once counted: Windows renames no folder that has one open.

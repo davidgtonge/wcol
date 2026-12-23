@@ -8,10 +8,12 @@ html { scroll-padding-top: 3.5rem; }
 #contents { inset: 3rem 1.25rem auto; margin: 0; max-height: calc(100vh - 4rem); padding: 0.75rem 1rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); font: 0.9rem/1.35 var(--sans); }
 #contents::backdrop { background: color-mix(in srgb, var(--bg) 70%, transparent); }
 #contents ul { margin: 0; padding: 0; list-style: none; }
-#contents a { display: block; padding: 0.35rem 0.75rem; border-left: 2px solid var(--line); color: var(--muted); text-decoration: none; }
-#contents ul ul a { padding-left: 1.6rem; }
+#contents a { display: block; padding: 0.35rem 0; color: var(--muted); text-decoration: none; }
+#contents ul ul { margin: 0.15rem 0 0.5rem; }
+#contents ul ul a { padding-left: 0.85rem; border-left: 2px solid var(--line); font-size: 0.95em; }
 #contents a:hover { color: var(--ink); }
 #contents a[aria-current] { border-color: var(--accent); color: var(--ink); }
+#contents > ul > li > a[aria-current] { font-weight: 600; }
 
 /* A wide one has room for them beside the text, where they stay in view. */
 @media (min-width: 77rem) {

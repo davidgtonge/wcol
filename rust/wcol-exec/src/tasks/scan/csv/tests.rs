@@ -34,8 +34,8 @@ fn program(file: &str, columns: &[u32], cuts: &[usize]) -> ScanProgram {
             column("text", ColumnKind::Text, Kind::Text),
         ],
         source: ScanSource {
-            source: 0,
             input: ScanInput::Csv(CsvInput {
+                source: 0,
                 dialect: Dialect {
                     delimiter: b',',
                     columns: 2,

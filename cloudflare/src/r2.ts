@@ -28,7 +28,7 @@ export function r2BindingSession(bucket: R2OutputBucket, key: string): R2Multipa
   };
 }
 
-/** The R2 binding a job names as `bucket`. Workers have one: `OUTPUT`. */
+/** The R2 binding a job writes to, and may read from. Those it only reads: `sourceBucket`. */
 export type R2BindingName = "output";
 
 export type R2Env = {

@@ -5,7 +5,7 @@
  * Pure: no I/O.
  */
 import { CONTAINER_INSTANCES, type ContainerInstance } from "../node/containers.ts";
-import type { JobSourceLocation } from "../../../src/runtime/coordinator/plan-dispatch.ts";
+import type { JobSource } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import { containerPlanKnobs, parseReducerRequest, type ReducerRequest } from "./reducer-choice.ts";
 import type { GraphJobEnv } from "./record.ts";
 import { wholeSetting } from "./settings.ts";
@@ -119,7 +119,7 @@ export function withContainerReducers(request: JobRequest, instance: ContainerIn
 }
 
 /** Why `sources` may not be read here, or null. Checked before any source is fetched. */
-export function refuseUrlSources(sources: readonly JobSourceLocation[], limits: JobLimits): string | null {
+export function refuseUrlSources(sources: readonly JobSource[], limits: JobLimits): string | null {
   for (const source of sources) {
     if (!("url" in source)) continue;
     let host: string;

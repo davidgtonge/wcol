@@ -126,7 +126,7 @@ impl CsvScan {
         };
         let most = program.batch_rows as usize;
         Ok(Self {
-            source: program.source.source,
+            source: input.source,
             dialect: input.dialect,
             splits: input.splits.clone(),
             claims,

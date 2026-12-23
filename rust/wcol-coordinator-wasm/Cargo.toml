@@ -23,3 +23,5 @@ dlmalloc = { version = "0.2", features = ["global"] }
 # `CREATE MODEL`: its planning, the resident k-means and the coordinator's k-means exports.
 # `scripts/build-split-wasm.mjs` always turns it on.
 kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]
+# Iceberg tables: `node scripts/build-split-wasm.mjs coordinator iceberg`.
+iceberg = ["wcol-plan/iceberg"]

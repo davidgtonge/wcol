@@ -18,7 +18,7 @@ import { createReducerIngressSession, type ReducerIngressSession } from "../src/
 import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
 import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
-import type { ScanDestination, RunnableTask } from "../src/runtime/coordinator/run-graph.ts";
+import type { EdgeDestination, RunnableTask } from "../src/runtime/coordinator/run-graph.ts";
 import { fileRangeReader } from "./helpers/streams.ts";
 
 type HostWaitNotice = {
@@ -107,7 +107,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
       const task = taskOf(id);
       return { taskId: id, slot: task.slot, program: task.program };
     };
-    const destinations: ScanDestination[] = reducers.map((reducer) => ({
+    const destinations: EdgeDestination[] = reducers.map((reducer) => ({
       partition: reducer.partition,
       slot: taskOf(reducer.id).slot,
       taskId: reducer.id,
@@ -287,16 +287,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
       // to send. These keep each productive scan's edges busy while reducers stay small.
       `COPY (SELECT (i % 100000)::BIGINT AS k FROM range(${totalRows}) t(i)) TO '${idleParquet.replaceAll("'", "''")}' (FORMAT PARQUET, ROW_GROUP_SIZE ${ROWS_PER_SCAN})`,
     );
-    const readAt = async (offset: number, length: number) => {
-      const fh = await fs.promises.open(idleParquet, "r");
-      try {
-        const out = new Uint8Array(length);
-        await fh.read(out, 0, length, offset);
-        return out;
-      } finally {
-        await fh.close();
-      }
-    };
+    const readAt = fileRangeReader(idleParquet);
     const node = await instantiateNodeWasm();
     const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(idleParquet).size;

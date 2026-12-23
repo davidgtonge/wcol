@@ -119,11 +119,12 @@ fn row_group_count(plan: &Plan) -> u32 {
 }
 
 fn copy_row_group(plan: &Plan, input: u16, row_group: u32) -> Result<CopiedRowGroup, String> {
+    // By search, as a footer's chunks are in row group and leaf order: a wide file has very many.
     let chunk = |leaf: usize| {
-        plan.chunks
-            .iter()
-            .find(|c| c.row_group == row_group && c.leaf as usize == leaf)
-            .ok_or_else(|| format!("input {input} row group {row_group} has no leaf {leaf}"))
+        (plan.chunks)
+            .binary_search_by_key(&(row_group, leaf), |c| (c.row_group, c.leaf as usize))
+            .map(|at| &plan.chunks[at])
+            .map_err(|_| format!("input {input} row group {row_group} has no leaf {leaf}"))
     };
     let chunks = (0..plan.leaves.len())
         .map(|leaf| {

@@ -42,6 +42,8 @@ export type CreateStreamPoolOptions = {
   hostBytes?: HostBytes;
   residentMemoryLimitBytes?: number;
   readAt?: SourceReadAt;
+  /** The bytes of rows a task may hold before it spills them; no bound unless set. */
+  rowMemoryBytes?: number;
   /** Called when Rust returns `STEP_SPILL_EXEC` (R2 sorted-run spill). */
   onSpillExec?: (handle: number) => Promise<void>;
   /** Optional macrotask yield between steps. */
@@ -112,6 +114,8 @@ type Pool = {
   /** The attached streams still being read, to cancel. */
   readonly inputReaders: Set<ReadableStreamDefaultReader<Uint8Array>>;
   readonly timing: PoolTiming;
+  /** Granted so far to rows the task can spill instead. */
+  rowBytes: number;
 };
 
 /** One side's ports. A port holds its stream's call until it `isReady`; a stream makes one call at a time. */
@@ -158,6 +162,7 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
     takenInputs: new Set(),
     inputReaders: new Set(),
     timing: createPoolTiming(inputs),
+    rowBytes: 0,
   };
   wake(pool);
   const inputStreams = Array.from({ length: inputs }, (_, port) => inputStream(pool, port));
@@ -292,7 +297,7 @@ async function run(pool: Pool): Promise<void> {
         case "finished":
           return finish(pool);
         case "grow":
-          grantGrowth(pool);
+          answerGrowth(pool);
           break;
         case "spill":
           await startSpill(pool);
@@ -354,16 +359,28 @@ async function yieldNow({ options, timing }: Pool): Promise<void> {
 }
 
 /**
- * Granted, whatever it asks: a Durable Object keeps no byte count to grant from. A
+ * Rows the task can spill instead are granted room up to `rowMemoryBytes`, and past it spill.
+ * Any other growth is granted, whatever it asks: a Durable Object keeps no byte count to grant from. A
  * reducer's table grows past the size it was planned at only into its blocks' budget,
  * within the bytes it was planned with, but a top-k's kept rows, the text a scan's rows
- * copy, and the rows a row finaliser's sort or join holds and its producers'
- * dictionaries grow past theirs, so here only the isolate's memory bounds them; the
+ * copy, and its producers' dictionaries grow past theirs, so here only the isolate's memory
+ * bounds them; the
  * native pool refuses a growth its budget lacks.
  * Answered here, so growing needs no spill bucket.
  */
-function grantGrowth({ wasm, handle }: Pool): void {
-  if (wasm.wcs_sp_spill_complete(handle, 1) !== 0) throw wasmLastError(wasm, "wcs_sp_spill_complete failed");
+function answerGrowth(pool: Pool): void {
+  const { wasm, handle, options } = pool;
+  const { extraBytes, orSpillRows } = decodeGrow(wasmMemoryU8(wasm, wasm.wcs_sp_spill_append_ptr(handle), wasm.wcs_sp_spill_append_len(handle)));
+  const granted = !orSpillRows || pool.rowBytes + extraBytes <= (options.rowMemoryBytes ?? Infinity);
+  if (orSpillRows && granted) pool.rowBytes += extraBytes;
+  if (wasm.wcs_sp_spill_complete(handle, granted ? 1 : 0) !== 0) throw wasmLastError(wasm, "wcs_sp_spill_complete failed");
+}
+
+/** Rust `encode_grow`: the bytes to keep, those held only while growing, and whether a refusal spills rows. */
+function decodeGrow(plan: Uint8Array): { extraBytes: number; orSpillRows: boolean } {
+  if (plan.byteLength !== 17) throw new Error(`a growth plan of ${plan.byteLength} bytes, not 17`);
+  const view = new DataView(plan.buffer, plan.byteOffset, plan.byteLength);
+  return { extraBytes: Number(view.getBigUint64(0, true)), orSpillRows: view.getUint8(16) === 1 };
 }
 
 function startSpill({ options, handle, timing }: Pool): Promise<void> {

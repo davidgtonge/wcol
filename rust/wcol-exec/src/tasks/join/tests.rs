@@ -723,3 +723,88 @@ fn build_rows_of_one_key_with_no_room_are_refused() {
     let refused = run_within(&mut task, &inputs, 1, 0).unwrap_err();
     assert_eq!(refused.class(), ErrorClass::Refused, "{refused:?}");
 }
+
+/// A long text, of an entry or a row that a join copies for each row it is joined to.
+const LONG: &str = match std::str::from_utf8(&[b'x'; 8 << 10]) {
+    Ok(text) => text,
+    Err(_) => unreachable!(),
+};
+
+/// The rows and the text of row frames `bytes`.
+fn rows_and_text(bytes: &[u8]) -> (usize, usize) {
+    let mut ingress = RowBatchWcsIngress::new();
+    ingress.feed(bytes).unwrap();
+    ingress.finish_feed().unwrap();
+    let batches = ingress.take_batches();
+    batches.iter().fold((0, 0), |(rows, text), batch| {
+        let mut views = Vec::new();
+        let view = batch.view_with(&mut views);
+        (
+            rows + view.row_count,
+            text + OwnedWcolBatch::text_bytes(&view, None),
+        )
+    })
+}
+
+/// The build and probe rows of a join, the kinds of join, and the rows each gives.
+type Case = (Vec<Row3>, Vec<Row3>, &'static [JoinKind], usize);
+
+/// A long text of either side is joined to many rows with no room but the floor's, though a batch
+/// of the join's most rows would hold it as many times: of a row with many matches, and of rows
+/// that share it and match nothing.
+#[test]
+fn a_long_text_joined_to_many_rows_needs_no_more_room() {
+    const ROWS: usize = 1000;
+    let one = |text| vec![(Some(1), text, None, 0)];
+    let many = |text| vec![(Some(1), text, None, 0); ROWS];
+    let other = vec![(Some(2), None, None, 0)];
+    let mut catalog = catalog();
+    for name in ["ps", "pt", "bs", "bt"] {
+        let mut column = catalog[0].clone();
+        (column.name, column.kind, column.physical) = (name.into(), ColumnKind::Text, 6);
+        catalog.push(column);
+    }
+    let matched: &[JoinKind] = &[JoinKind::Inner, JoinKind::Left, JoinKind::Full];
+    let cases: [Case; 4] = [
+        (one(Some(LONG)), many(None), matched, ROWS),
+        (many(None), one(Some(LONG)), matched, ROWS),
+        (other.clone(), many(Some(LONG)), &[JoinKind::Left], ROWS),
+        (many(Some(LONG)), other, &[JoinKind::Full], ROWS + 1),
+    ];
+    for (at, (build, probe, kinds, rows)) in cases.iter().enumerate() {
+        for &kind in *kinds {
+            let mut program = program(1, 1, 32_768, RowSend::Coordinator);
+            program.kind = kind;
+            program.catalog = catalog.clone();
+            program.sides = [
+                [(10, 2), (11, 3), (12, 7), (13, 8)],
+                [(0, 0), (1, 1), (2, 5), (3, 6)],
+            ]
+            .map(|side| side.map(|(from, to)| Renamed { from, to }).to_vec());
+            program.output = ScanOutput::Rows(Rows {
+                columns: vec![0, 5, 2, 7],
+                keep: Keep::All,
+                send: RowSend::Coordinator,
+            });
+            let stream = |rows: &[Row3], columns| {
+                let mut egress = RowBatchWcsEgress::new();
+                egress
+                    .push_batch(batch3(rows, columns, &["", LONG]))
+                    .unwrap();
+                egress.push_end().unwrap();
+                egress.drain_to_vec().unwrap()
+            };
+            let inputs = [stream(build, [10, 11, 12, 13]), stream(probe, [0, 1, 2, 3])];
+            let mut task = JoinTask::open(&program, SLOT, RunParts::Any).unwrap();
+            // The last case's build rows hold their text a row each, which has to have room.
+            let room = if at == 3 { 32 << 20 } else { 0 };
+            let (out, _) = run_within(&mut task, &inputs, 1, room)
+                .unwrap_or_else(|why| panic!("case {at}, {kind:?}: {why:?}"));
+            assert_eq!(
+                rows_and_text(&out[0]),
+                (*rows, ROWS * LONG.len()),
+                "case {at}, {kind:?}"
+            );
+        }
+    }
+}

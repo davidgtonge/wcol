@@ -1,5 +1,7 @@
 //! Resumable page kernel: selected once when a data page opens, matched on each resume.
 
+use std::sync::Arc;
+
 use wcol_predicate::integer::IntPred;
 use wcol_predicate::spec::{CmpOp, ColumnMeta, Literal, Predicate};
 use wcol_predicate::CompiledPredicate;
@@ -40,9 +42,37 @@ pub struct Fusion {
     pub roles: Vec<ColumnRole>,
     /// Predicates; `column` is the planned column index.
     pub specs: Vec<Predicate>,
-    /// The only rows to keep, by row group of the footer: each the indexes of its rows,
-    /// ascending. Every other row is dropped before any column reads it. `None` keeps all.
-    pub rows: Option<Vec<Vec<u64>>>,
+    pub rows: Listed,
+}
+
+/// The rows to keep, listed by row group of the footer: each the indexes of its rows, ascending.
+/// The others are dropped before any column reads them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Listed {
+    #[default]
+    All,
+    Only(Vec<Vec<u64>>),
+    /// Shared: a table's deleted rows, which its plan holds too.
+    AllBut(Vec<Arc<[u32]>>),
+}
+
+impl Listed {
+    /// Whether it lists rows of `row_groups`, given by their rows, in order.
+    pub(crate) fn fits(&self, row_groups: &[u64]) -> bool {
+        fn within<T: Copy + Into<u64>>(lists: &[impl AsRef<[T]>], row_groups: &[u64]) -> bool {
+            lists.len() == row_groups.len()
+                && lists.iter().zip(row_groups).all(|(rows, &total)| {
+                    let rows = rows.as_ref();
+                    rows.windows(2).all(|w| w[0].into() < w[1].into())
+                        && rows.last().is_none_or(|&last| last.into() < total)
+                })
+        }
+        match self {
+            Self::All => true,
+            Self::Only(rows) => within(rows, row_groups),
+            Self::AllBut(rows) => within(rows, row_groups),
+        }
+    }
 }
 
 /// What a scan does with one planned column, decided once when its filters are compiled: whether

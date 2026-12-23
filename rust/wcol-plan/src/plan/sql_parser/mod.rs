@@ -4,6 +4,8 @@
 mod plan;
 #[cfg(test)]
 pub use plan::plan_query;
+#[cfg(feature = "iceberg")]
+pub use plan::read_filters;
 pub use plan::{
     break_ties_at_limit, plan_lowered, plan_lowered_join, Column, JoinOn, NumberKind, OutputItem,
     OutputSource, PlanError,

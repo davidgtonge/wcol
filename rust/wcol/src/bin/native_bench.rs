@@ -230,6 +230,7 @@ fn request(job: Job, footer: Arc<Plan>, args: &Args) -> PlanRequest {
         batch_rows: BATCH_ROWS,
         job,
         files: vec![TableFile::Parquet(footer)],
+        iceberg: Vec::new(),
         min_bytes_per_node: None,
         hash_reducers: None,
     }

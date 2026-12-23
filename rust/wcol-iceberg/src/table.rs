@@ -1,0 +1,311 @@
+//! The table metadata JSON: the current schema's columns and the current snapshot.
+
+use serde_json::Value;
+
+use crate::inflate::{gzipped, inflate};
+use crate::partition::{specs, Spec};
+use crate::room::{json_bytes, Room};
+use crate::Error::{self, Malformed, Unsupported};
+
+/// A table as its metadata file describes it. The file is immutable, so its location pins all of
+/// this.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Table {
+    /// The current schema, as the file holds it: [`columns`] reads it.
+    pub schema: Value,
+    /// The current snapshot's manifest list; none for a table without a snapshot, which has no
+    /// rows.
+    pub manifest_list: Option<String>,
+    pub(crate) specs: Vec<Spec>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Column {
+    /// What names the column in a data file: a rename keeps it, and a new column of an old name
+    /// gets another.
+    pub id: i32,
+    pub name: String,
+    pub required: bool,
+    pub column_type: ColumnType,
+    /// The value of rows in files written before the column was added; none is null.
+    pub initial_default: Option<Value>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnType {
+    Boolean,
+    Int,
+    Long,
+    Float,
+    Double,
+    Decimal {
+        precision: u8,
+        scale: u8,
+    },
+    Date,
+    Time,
+    /// Microseconds, without a zone.
+    Timestamp,
+    /// Microseconds, in UTC.
+    Timestamptz,
+    TimestampNs,
+    TimestamptzNs,
+    String,
+    Uuid,
+    Fixed(u32),
+    Binary,
+    /// A type WCOL has no column for (a struct, list, map, variant or geometry). Only a query
+    /// that reads the column needs to refuse it.
+    Other,
+}
+
+impl ColumnType {
+    /// The integer a column of the type stores for `bound`, a value as manifests hold one. None
+    /// for a type not stored as an integer, and for a value of the type the column had before
+    /// it was widened, unless that was an int.
+    pub(crate) fn integer(self, bound: &[u8]) -> Option<i64> {
+        let int = || Some(i64::from(i32::from_le_bytes(bound.try_into().ok()?)));
+        let long = || Some(i64::from_le_bytes(bound.try_into().ok()?));
+        match self {
+            Self::Int | Self::Date => int(),
+            Self::Long => long().or_else(int),
+            Self::Time
+            | Self::Timestamp
+            | Self::Timestamptz
+            | Self::TimestampNs
+            | Self::TimestamptzNs => long(),
+            Self::Boolean
+            | Self::Float
+            | Self::Double
+            | Self::Decimal { .. }
+            | Self::String
+            | Self::Uuid
+            | Self::Fixed(_)
+            | Self::Binary
+            | Self::Other => None,
+        }
+    }
+}
+
+impl Table {
+    /// The table a metadata file, plain or gzipped, describes, kept in `room`.
+    pub fn parse(file: &[u8], room: &mut Room) -> Result<Self, Error> {
+        let mut inflated = Vec::new();
+        let (json, parsing) = match gzipped(file)? {
+            Some(deflated) => inflate(deflated, &mut inflated, *room)?,
+            None => (file, *room),
+        };
+        let parsing = parsing.less(json_bytes(json))?;
+        let json: Value =
+            serde_json::from_slice(json).map_err(|_| Malformed("table metadata is not JSON"))?;
+        match json["format-version"].as_i64() {
+            Some(1..=3) => {}
+            Some(version) => return Err(Unsupported(format!("format version {version}"))),
+            None => return Err(Malformed("no format version")),
+        }
+        let schema = current_schema(&json)?;
+        columns(schema)?;
+        // Kept beside the whole file at first, whose snapshots and other schemas are let go of here.
+        let kept = [schema, &json["partition-specs"], &json["partition-spec"]]
+            .map(|kept| json_bytes(kept.to_string().as_bytes()));
+        let kept = kept.iter().sum();
+        parsing.less(kept)?;
+        *room = room.less(kept)?;
+        Ok(Self {
+            schema: schema.clone(),
+            manifest_list: manifest_list(&json)?,
+            specs: specs(&json),
+        })
+    }
+}
+
+fn current_schema(json: &Value) -> Result<&Value, Error> {
+    let Some(schemas) = json["schemas"].as_array() else {
+        // Version 1 may hold its one schema alone.
+        return Some(&json["schema"])
+            .filter(|schema| schema.is_object())
+            .ok_or(Malformed("no schema"));
+    };
+    let id = json["current-schema-id"]
+        .as_i64()
+        .ok_or(Malformed("no current schema"))?;
+    schemas
+        .iter()
+        .find(|schema| schema["schema-id"].as_i64() == Some(id))
+        .ok_or(Malformed("the current schema is not among the schemas"))
+}
+
+/// A schema's top-level columns, in order.
+pub fn columns(schema: &Value) -> Result<Vec<Column>, Error> {
+    let fields = schema["fields"]
+        .as_array()
+        .ok_or(Malformed("a schema without fields"))?;
+    fields.iter().map(column).collect()
+}
+
+fn column(field: &Value) -> Result<Column, Error> {
+    let id = field["id"].as_i64().and_then(|id| i32::try_from(id).ok());
+    Ok(Column {
+        id: id.ok_or(Malformed("a column without an id"))?,
+        name: field["name"]
+            .as_str()
+            .ok_or(Malformed("a column without a name"))?
+            .to_owned(),
+        required: field["required"].as_bool().unwrap_or(false),
+        column_type: column_type(&field["type"])?,
+        initial_default: Some(&field["initial-default"])
+            .filter(|value| !value.is_null())
+            .cloned(),
+    })
+}
+
+fn column_type(json: &Value) -> Result<ColumnType, Error> {
+    let Some(name) = json.as_str() else {
+        return match json.is_object() {
+            true => Ok(ColumnType::Other),
+            false => Err(Malformed("a column without a type")),
+        };
+    };
+    Ok(match name {
+        "boolean" => ColumnType::Boolean,
+        "int" => ColumnType::Int,
+        "long" => ColumnType::Long,
+        "float" => ColumnType::Float,
+        "double" => ColumnType::Double,
+        "date" => ColumnType::Date,
+        "time" => ColumnType::Time,
+        "timestamp" => ColumnType::Timestamp,
+        "timestamptz" => ColumnType::Timestamptz,
+        "timestamp_ns" => ColumnType::TimestampNs,
+        "timestamptz_ns" => ColumnType::TimestamptzNs,
+        "string" => ColumnType::String,
+        "uuid" => ColumnType::Uuid,
+        "binary" => ColumnType::Binary,
+        _ => sized_type(name)?,
+    })
+}
+
+/// `decimal(P,S)`, `fixed[L]`, or a type this crate does not name.
+fn sized_type(name: &str) -> Result<ColumnType, Error> {
+    let within = |open: &str, close| name.strip_prefix(open)?.strip_suffix(close);
+    if let Some(sizes) = within("decimal(", ')') {
+        let (precision, scale) = sizes.split_once(',').ok_or(Malformed("a decimal's size"))?;
+        let size = |text: &str| {
+            text.trim()
+                .parse()
+                .map_err(|_| Malformed("a decimal's size"))
+        };
+        return Ok(ColumnType::Decimal {
+            precision: size(precision)?,
+            scale: size(scale)?,
+        });
+    }
+    if let Some(length) = within("fixed[", ']') {
+        let length = length.trim().parse();
+        return Ok(ColumnType::Fixed(
+            length.map_err(|_| Malformed("a fixed type's length"))?,
+        ));
+    }
+    Ok(ColumnType::Other)
+}
+
+fn manifest_list(json: &Value) -> Result<Option<String>, Error> {
+    // No snapshot is an absent id, a null, or, from older writers, -1.
+    let Some(id) = json["current-snapshot-id"].as_i64().filter(|&id| id != -1) else {
+        return Ok(None);
+    };
+    let snapshot = json["snapshots"]
+        .as_array()
+        .and_then(|all| {
+            all.iter()
+                .find(|one| one["snapshot-id"].as_i64() == Some(id))
+        })
+        .ok_or(Malformed("the current snapshot is not among the snapshots"))?;
+    match snapshot["manifest-list"].as_str() {
+        Some(path) => Ok(Some(path.to_owned())),
+        None => Err(Unsupported("a snapshot without a manifest list".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse(json: Value) -> Result<Table, Error> {
+        Table::parse(json.to_string().as_bytes(), &mut { Room::WHOLE })
+    }
+
+    #[test]
+    fn a_table_reads_its_current_schema_and_snapshot() {
+        let table = parse(json!({
+            "format-version": 3,
+            "current-schema-id": 1,
+            "schemas": [
+                {"schema-id": 0, "fields": []},
+                {"schema-id": 1, "fields": [
+                    {"id": 4, "name": "price", "required": true, "type": "decimal(9, 2)"},
+                    {"id": 2, "name": "code", "required": false, "type": "fixed[16]",
+                     "initial-default": "00"},
+                    {"id": 7, "name": "tags", "required": false, "type": {"type": "list"}},
+                    {"id": 9, "name": "any", "required": false, "type": "variant"},
+                ]},
+            ],
+            // Beyond what a double holds exactly.
+            "current-snapshot-id": 9_007_199_254_740_993_i64,
+            "snapshots": [
+                {"snapshot-id": 9_007_199_254_740_992_i64, "manifest-list": "old"},
+                {"snapshot-id": 9_007_199_254_740_993_i64, "manifest-list": "new"},
+            ],
+        }))
+        .unwrap();
+        let columns = columns(&table.schema).unwrap();
+        let types: Vec<_> = columns.iter().map(|c| (c.id, c.column_type)).collect();
+        let price = ColumnType::Decimal {
+            precision: 9,
+            scale: 2,
+        };
+        assert_eq!(
+            types,
+            [
+                (4, price),
+                (2, ColumnType::Fixed(16)),
+                (7, ColumnType::Other),
+                (9, ColumnType::Other)
+            ]
+        );
+        assert_eq!(columns[1].initial_default, Some(json!("00")));
+        assert_eq!(table.manifest_list.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn a_version_1_table_may_hold_one_schema_and_no_snapshot() {
+        let table = |snapshot: Value| {
+            parse(json!({
+                "format-version": 1,
+                "schema": {"fields": [{"id": 1, "name": "a", "type": "int"}]},
+                "current-snapshot-id": snapshot,
+            }))
+        };
+        for none in [Value::Null, json!(-1)] {
+            let table = table(none).unwrap();
+            assert_eq!(
+                (columns(&table.schema).unwrap().len(), table.manifest_list),
+                (1, None)
+            );
+        }
+        assert!(matches!(table(json!(5)), Err(Malformed(_))));
+    }
+
+    #[test]
+    fn a_later_version_is_refused() {
+        assert!(matches!(
+            parse(json!({"format-version": 4})),
+            Err(Unsupported(_))
+        ));
+        assert!(matches!(
+            Table::parse(b"{", &mut { Room::WHOLE }),
+            Err(Malformed(_))
+        ));
+    }
+}

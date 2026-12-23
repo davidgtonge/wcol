@@ -16,14 +16,36 @@ fn reads() -> Reads {
     }
 }
 
+/// Each source has addresses of its own, and a chunk too far into a file has none.
+#[test]
+fn a_scan_reads_its_files_as_one_address_space() {
+    for (source, offset) in [(0, 4), (1, 4), (65_534, (1 << 40) + 7)] {
+        let at = address(source, offset, 100).unwrap();
+        assert_eq!(source_offset(at), (source, offset));
+        assert!(at < address(source + 1, 0, 0).unwrap());
+    }
+    assert_eq!(address(0, (1 << 47) - 100, 100), None);
+    assert_eq!(address(0, u64::MAX, 1), None);
+    let mut groups = two_row_groups();
+    groups[1].chunks[0].offset = 1 << 47;
+    assert!(matches!(
+        groups_footer(&groups, None, &catalog()),
+        Err(Unscannable::TooFar { row_group: 3, .. })
+    ));
+}
+
 #[test]
 fn the_footer_holds_the_scans_chunks_in_its_decode_order() {
     let footer = groups_footer(&two_row_groups(), None, &catalog()).unwrap();
     assert_eq!(footer.columns, [0, 2]);
-    assert_eq!(footer.row_groups, [5, 3]);
+    let at = |row_group| RowGroupAt {
+        source: 7,
+        row_group,
+    };
+    assert_eq!(footer.row_groups, [at(5), at(3)]);
     assert_eq!(footer.footer.rows(), 80);
     let chunk = |start, len, uncompressed, dictionary| Chunk {
-        start,
+        start: address(7, start, len).unwrap(),
         len,
         uncompressed,
         dictionary,

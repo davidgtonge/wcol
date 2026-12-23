@@ -61,6 +61,8 @@ export type GraphJobEnv = GraphTaskEnv & {
   WCOL_MAX_CONTAINER_INSTANCE?: string;
   /** Comma-separated hostnames URL sources may name; unset refuses URL sources. */
   WCOL_URL_SOURCE_HOSTS?: string;
+  /** Iceberg catalogs by name, as JSON (`iceberg.ts`); each one's token is the secret `WCOL_ICEBERG_TOKEN_<NAME>`. */
+  WCOL_ICEBERG_CATALOGS?: string;
   /** This worker's own coordinator namespace. */
   WCOL_COORDINATOR?: { idFromName(name: string): unknown; get(id: unknown, options?: { locationHint: string }): unknown };
   /** Node Worker deploy id; must match `wcol-node` for Wasm invalidation. */
@@ -183,6 +185,8 @@ export type PinnedSource = { location: JobSourceLocation; etag: string; size: nu
 export type JobDescriptor = {
   fingerprint: string;
   sources: PinnedSource[];
+  /** The Iceberg tables whose data files are among the sources, in the planner's own text. */
+  icebergTables?: readonly string[];
   rowCap: number;
   byteCap: number;
   bucket?: string;

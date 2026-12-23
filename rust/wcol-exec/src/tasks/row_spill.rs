@@ -1,13 +1,15 @@
 //! Rows a task keeps, past the memory its host grants: they go to the host in parts by a hash
 //! of some key columns, and once the last has come each part is read back alone. Rows alike on
 //! the keys are in one part, so a task whose work on a row needs only those does a part at a
-//! time, in a sixteenth of the memory.
+//! time, in a sixteenth of the memory. The rows come on one side, or on two, one after the other,
+//! each with keys of its own: a join's build rows, then its probe rows. A part holds both sides'.
 //!
 //! - **A spill** gathers the rows held ([`GatheredRows`]), orders them by part, each part's as
 //!   they came ([`by_part`]), and writes each part as a row stream of its own. It is one run,
 //!   through one block, and a part's extents in the runs hold its rows in the order they came.
 //! - **A part that does not fit** is split as it is read back, by the hash's next digit, as the
-//!   task's input was by the first ([`Part::splits`]).
+//!   task's input was by the first ([`Part::splits`]). Its first side's rows are those that must
+//!   fit, so only their hashes say whether that parts them.
 //! - **The runs are the host's**, as a reducer's are ([`Spill`]): one operation at a time, and
 //!   nothing deleted before the task ends.
 //! - **All that changes is one [`State`]**, the parts yet to be read back, and the operation the
@@ -26,11 +28,13 @@ use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress};
 
 use crate::kernels::sort::GatheredRows;
 use crate::tasks::reduce::{Next, Spill};
-use crate::transport::spill::RunParts;
+use crate::transport::spill::{RunParts, SPILL_OP_RUN_READ};
 
 /// The parts a spill makes: a digit of the hash each.
 const PARTS: usize = 1 << DIGIT_BITS;
 const DIGIT_BITS: u32 = 4;
+/// The most sides rows come on.
+const SIDES: usize = 2;
 /// The digits of the hash's low half. Its high half may have picked the task, so the rows of
 /// one share it.
 const DIGITS: u32 = u32::BITS / DIGIT_BITS;
@@ -52,8 +56,10 @@ const STEP_BYTES: usize = 64 << 10;
 const SESSION: u64 = 0;
 
 pub(crate) struct RowSpill {
-    /// The columns whose hash picks a row's part.
-    keys: Vec<u32>,
+    /// Each side's columns whose hash picks a row's part.
+    keys: Vec<Vec<u32>>,
+    /// The side the rows coming now are of.
+    side: usize,
     host: Spill,
     /// Runs written: the number of the one being written, or the next.
     runs: u64,
@@ -86,8 +92,9 @@ type Split = Box<[Part; PARTS]>;
 struct Part {
     /// The digit that splits them.
     digit: u32,
-    /// Where they lie, in the order they came.
-    extents: Vec<Extent>,
+    /// Where each side's lie, in the order they came.
+    extents: [Vec<Extent>; SIDES],
+    /// Those of its first side's rows.
     hashes: Hashes,
 }
 
@@ -151,6 +158,28 @@ pub(crate) enum Step {
     Send,
 }
 
+/// What a task that keeps rows needs before it reads on.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Needs {
+    Nothing,
+    /// Room for this many bytes, or it fails.
+    Room(usize),
+    /// Room for this many bytes, or it spills the rows it holds.
+    RoomOrSpill(usize),
+}
+
+/// What a task that holds `held` bytes needs, `besides` of them not its rows, with room for
+/// `room`. Where its rows may spill, as `splits` says, what cannot must have room first: a
+/// spill needs its blocks and leaves the dictionaries.
+pub(crate) fn needs(held: usize, besides: usize, room: usize, splits: bool) -> Needs {
+    match splits {
+        _ if held <= room => Needs::Nothing,
+        true if besides <= room => Needs::RoomOrSpill(held),
+        true => Needs::Room(besides),
+        false => Needs::Room(held),
+    }
+}
+
 /// The part of a row whose keys hash to `hash`, split by `digit`.
 fn part_of(hash: u64, digit: u32) -> usize {
     (hash >> (digit * DIGIT_BITS)) as usize % PARTS
@@ -186,7 +215,7 @@ fn by_part(hashes: &[u64], digit: u32) -> ByPart {
 /// The parts to read back, the next last: those with rows of `split`, in order, then `rest`. So
 /// a part's own parts go before the ones beside it, and at most a few of each digit wait.
 fn queued(mut rest: Vec<Part>, split: Split) -> Vec<Part> {
-    let filled = split.into_iter().filter(|part| !part.extents.is_empty());
+    let filled = split.into_iter().filter(|part| part.extents() > 0);
     rest.extend(filled.rev());
     rest
 }
@@ -205,9 +234,14 @@ impl Part {
     fn new(digit: u32) -> Self {
         Self {
             digit,
-            extents: Vec::new(),
+            extents: Default::default(),
             hashes: Hashes::NONE,
         }
+    }
+
+    /// The extents it has room for, both sides'.
+    fn extents(&self) -> usize {
+        self.extents.iter().map(Vec::capacity).sum()
     }
 
     /// Whether splitting its rows would part them: not those of one hash, nor past the last
@@ -238,7 +272,7 @@ impl Source {
     fn extents(&self) -> usize {
         match self {
             Self::Input => 0,
-            Self::Part(reading) => reading.part.extents.capacity(),
+            Self::Part(reading) => reading.part.extents(),
         }
     }
 }
@@ -281,10 +315,12 @@ impl State {
 }
 
 impl RowSpill {
-    /// Of rows whose parts `keys` pick, on a host whose runs take `parts`.
-    pub(crate) fn new(keys: Vec<u32>, parts: RunParts) -> Self {
+    /// Of rows whose parts each side's `keys` pick, on a host whose runs take `parts`.
+    pub(crate) fn new(keys: Vec<Vec<u32>>, parts: RunParts) -> Self {
+        assert!((1..=SIDES).contains(&keys.len()), "rows come on some side");
         Self {
             keys,
+            side: 0,
             host: Spill::new(SESSION, parts),
             runs: 0,
             state: State::default(),
@@ -294,13 +330,19 @@ impl RowSpill {
 
     /// What it may hold besides the rows its task counts: its blocks, and where its parts lie.
     pub(crate) fn held(&self) -> usize {
-        let of = |parts: &[Part]| parts.iter().map(|part| part.extents.capacity()).sum();
+        let of = |parts: &[Part]| parts.iter().map(Part::extents).sum();
         let split: usize = match &self.state {
             State::InMemory(_) => 0,
             State::Spilled(_, split) | State::Writing(_, split, _) => of(&split[..]),
         };
         let extents = of(&self.parts) + split + self.state.source().extents();
         BLOCKS + extents * size_of::<Extent>()
+    }
+
+    /// The side the rows coming now are of. Only a join's come on two, on the native host.
+    #[cfg(feature = "native")]
+    pub(crate) fn side(&self) -> usize {
+        self.side
     }
 
     /// Whether a spill would part the rows coming now.
@@ -318,12 +360,14 @@ impl RowSpill {
             order,
             ends,
             hashes,
-        } = by_part(&rows.hashes(&self.keys)?, digit);
+        } = by_part(&rows.hashes(&self.keys[self.side])?, digit);
         rows.keep(order);
         let mut split =
             split.unwrap_or_else(|| Box::new(std::array::from_fn(|_| Part::new(digit + 1))));
-        for (part, hashes) in split.iter_mut().zip(hashes) {
-            part.hashes = part.hashes.with(hashes);
+        if self.side == 0 {
+            for (part, hashes) in split.iter_mut().zip(hashes) {
+                part.hashes = part.hashes.with(hashes);
+            }
         }
         self.state = State::Writing(source, split, Box::new(Writing::new(rows, ends)));
         Ok(())
@@ -335,7 +379,7 @@ impl RowSpill {
             return Ok(false);
         };
         if writing.sent == writing.block.len() {
-            writing.fill(self.runs, split)?;
+            writing.fill(self.runs, self.side, split)?;
         }
         if writing.block.is_empty() {
             self.host.seal(self.runs)?;
@@ -349,7 +393,7 @@ impl RowSpill {
     /// What its task does next, its input ended.
     pub(crate) fn next_step(&mut self) -> WcolResult<Step> {
         if let Some(reading) = self.state.reading() {
-            if let Some(step) = reading.next_step(&mut self.host)? {
+            if let Some(step) = reading.next_step(self.side, &mut self.host)? {
                 return Ok(step);
             }
         }
@@ -360,7 +404,7 @@ impl RowSpill {
     }
 
     /// The rows coming now have all come, and some spilled: spill `held`, the rest, or with none
-    /// left go on to the next part.
+    /// left go on ([`Self::next_part`]).
     pub(crate) fn spill_rest(&mut self, held: Vec<OwnedWcolBatch>) -> Result<(), String> {
         match held.is_empty() {
             true => self.next_part().map(|_| ()),
@@ -368,9 +412,14 @@ impl RowSpill {
         }
     }
 
-    /// The task is done with the rows coming now, or they are all on disk: read the next part
-    /// back, if one is left. Its rows come next.
+    /// The task is done with the rows coming now, or they are all on disk: their next side comes
+    /// next, or after their last the next part, if one is left, its first side first.
     pub(crate) fn next_part(&mut self) -> Result<bool, String> {
+        if self.side + 1 < self.keys.len() {
+            self.side += 1;
+            return Ok(true);
+        }
+        self.side = 0;
         if let (_, Some(split)) = mem::take(&mut self.state).into_source()? {
             self.parts = queued(mem::take(&mut self.parts), split);
         }
@@ -394,8 +443,11 @@ impl RowSpill {
         })
     }
 
-    /// Where the waiting read's bytes go.
+    /// Where the waiting read's bytes go, if one waits.
     pub(crate) fn read_into(&mut self) -> Option<&mut [u8]> {
+        if self.host.op_code() != SPILL_OP_RUN_READ {
+            return None;
+        }
         self.state.reading().map(|reading| &mut reading.block[..])
     }
 
@@ -449,9 +501,9 @@ impl Writing {
         }
     }
 
-    /// Put the next frames of run `run` in the block, all the host has: as many whole ones as
+    /// Put the next frames of run `run`, of `side`'s rows, in the block, all the host has: as many whole ones as
     /// fit, and none once every row is written. A part's extent joins `split`'s with its last.
-    fn fill(&mut self, run: u64, split: &mut Split) -> WcolResult<()> {
+    fn fill(&mut self, run: u64, side: usize, split: &mut Split) -> WcolResult<()> {
         self.sent = 0;
         self.block.resize(BLOCK_BYTES, 0);
         let mut len = 0;
@@ -464,7 +516,7 @@ impl Writing {
             } else if self.stream.ended() {
                 let end = self.end + len as u64;
                 let at = mem::replace(&mut self.start, end);
-                split[self.part].extents.push(Extent { run, at, end });
+                split[self.part].extents[side].push(Extent { run, at, end });
                 self.stream = RowBatchWcsEgress::new();
                 self.part += 1;
             } else {
@@ -493,7 +545,7 @@ impl Writing {
 
 impl Reading {
     fn new(mut part: Part) -> Self {
-        part.extents.reverse();
+        part.extents.iter_mut().for_each(|side| side.reverse());
         Self {
             part,
             stream: RowBatchWcsIngress::new(),
@@ -502,15 +554,16 @@ impl Reading {
         }
     }
 
-    /// Take the part's next rows, or wait while `host` reads them; `None` once it has no more.
-    fn next_step(&mut self, host: &mut Spill) -> WcolResult<Option<Step>> {
+    /// Take the part's next rows of `side`, or wait while `host` reads them; `None` once it has no
+    /// more.
+    fn next_step(&mut self, side: usize, host: &mut Spill) -> WcolResult<Option<Step>> {
         if self.decoded < self.block.len() {
             let end = self.block.len().min(self.decoded + STEP_BYTES);
             self.stream.feed(&self.block[self.decoded..end])?;
             self.decoded = end;
             return Ok(Some(Step::Take(self.stream.take_batches())));
         }
-        while let Some(extent) = self.part.extents.last_mut() {
+        while let Some(extent) = self.part.extents[side].last_mut() {
             if extent.at < extent.end {
                 let len = (extent.end - extent.at).min(BLOCK_BYTES as u64) as usize;
                 // Its bytes are not there to decode until the read is done.
@@ -521,7 +574,7 @@ impl Reading {
                 return Ok(Some(Step::Wait));
             }
             mem::take(&mut self.stream).finish_feed()?;
-            self.part.extents.pop();
+            self.part.extents[side].pop();
         }
         Ok(None)
     }

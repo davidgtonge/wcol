@@ -533,12 +533,15 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   Refused a grant, a window's rows spill (`RowSpill`): those held go to a run in 16 parts by a
   hash of the columns every one of its windows partitions by, and once its producers have ended,
   each part is read back, its windows computed and its rows sent before the next. A part refused
-  room is split again by the hash's next digit. Its blocks are in the task's floor, so it can
-  spill whatever it is refused. As it spills only once refused, it would leave none of the pool
+  room is split again by the hash's next digit. A join task's rows spill the same way by its
+  key's hash: refused room for its build rows or their table, it writes those, the build rows
+  still to come and then all its probe rows to the same 16 parts, and joins a part at a time,
+  build rows first. One that is granted its room spills nothing. Its blocks are in the task's
+  floor, so it can spill whatever it is refused. As it spills only once refused, it would leave none of the pool
   to the scans that feed it, whose text has nowhere to spill: a growth for rows that may spill
   leaves them a quarter of their floors, or half the pool if that is less (`Pool::grant`). A
-  sort's rows, a join's, a window's with no such columns, and a part whose rows all have one
-  hash have nowhere to spill, so there a refused grant fails the task (`spill::Room`).
+  sort's rows, a window's with no such columns, and a part whose rows (a join's build rows) all
+  have one hash have nowhere to spill, so there a refused grant fails the task (`spill::Room`).
 - **Edges are not counted again.** An edge's two buffers are its producer's output slot and its
   consumer's input slot, already in those tasks' sums. A host's spill part buffers, where it
   has them, are already in `task_bytes`.

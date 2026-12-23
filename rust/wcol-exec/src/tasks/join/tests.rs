@@ -5,11 +5,15 @@ use crate::tasks::scan::combine::{route, RowHashes};
 use crate::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput};
 use crate::tasks::scan::task::Written;
 use crate::testutil::{drive_pool_growing, SLOT_BYTES};
-use crate::transport::spill::RunParts;
+use crate::transport::spill::{
+    decode_grow, decode_run_put_open, decode_run_read_open, RunParts, SPILL_OP_RUN_COMMIT,
+    SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
+};
 use crate::transport::stream_pool::StreamPoolSession;
+use std::collections::HashMap;
 use std::sync::Arc;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
-use wcol_data::error::ErrorClass;
+use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_data::{
     DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, RowBatchWcsEgress,
     RowBatchWcsIngress, WcolColumn,
@@ -172,13 +176,27 @@ fn joined_rows(bytes: &[u8]) -> Vec<Joined> {
 /// Run `task` alone over its ports' `inputs`, a quarter slot at a time, granting every growth:
 /// each output port's bytes.
 fn run(task: &mut JoinTask, inputs: &[Vec<u8>], outputs: usize) -> Vec<Vec<u8>> {
+    let (out, spilled) = run_within(task, inputs, outputs, u64::MAX).unwrap();
+    assert_eq!(spilled, 0, "nothing was refused");
+    out
+}
+
+/// [`run`], granting growths up to `room` bytes in all and serving the runs of the rows that
+/// spill for the others: each output port's bytes, and the bytes spilled.
+fn run_within(
+    task: &mut JoinTask,
+    inputs: &[Vec<u8>],
+    outputs: usize,
+    mut room: u64,
+) -> WcolResult<(Vec<Vec<u8>>, u64)> {
     let mut sent = vec![0usize; inputs.len()];
     let mut ended = vec![false; inputs.len()];
     let mut out = vec![Vec::new(); outputs];
     let mut slot = vec![0u8; SLOT];
+    let mut runs: HashMap<String, Vec<u8>> = HashMap::new();
     loop {
-        match task.step().unwrap() {
-            JoinAction::Write { port } => match task.write(port, &mut slot).unwrap() {
+        match task.step()? {
+            JoinAction::Write { port } => match task.write(port, &mut slot)? {
                 Written::Bytes(n) => out[port as usize].extend_from_slice(&slot[..n]),
                 Written::Held => panic!("a rows output holds no frame open"),
             },
@@ -189,17 +207,54 @@ fn run(task: &mut JoinTask, inputs: &[Vec<u8>], outputs: usize) -> Vec<Vec<u8>> 
                 let rest = &inputs[port][sent[port]..];
                 if rest.is_empty() {
                     ended[port] = true;
-                    task.end(port).unwrap();
+                    task.end(port)?;
                 } else {
                     let n = rest.len().min(SLOT / 4);
-                    task.feed(port, &rest[..n]).unwrap();
+                    task.feed(port, &rest[..n])?;
                     sent[port] += n;
                 }
             }
-            JoinAction::Grow => task.grown(true).unwrap(),
+            JoinAction::Host => {
+                let ok = match task.growth() {
+                    Some(plan) => {
+                        let plan = decode_grow(plan).unwrap();
+                        let ok = plan.bytes() <= room;
+                        room -= if ok { plan.extra_bytes } else { 0 };
+                        ok
+                    }
+                    None => {
+                        serve_run(task, &mut runs);
+                        true
+                    }
+                };
+                task.complete(ok)?;
+            }
             JoinAction::Progress => {}
-            JoinAction::Finished => return out,
+            JoinAction::Finished => {
+                return Ok((out, runs.values().map(|run| run.len() as u64).sum()))
+            }
         }
+    }
+}
+
+/// Serve the run operation `task` waits on from `runs`.
+fn serve_run(task: &mut JoinTask, runs: &mut HashMap<String, Vec<u8>>) {
+    let spill = task.spilling().unwrap();
+    let plan = spill.host().plan();
+    match spill.host().op_code() {
+        SPILL_OP_RUN_PUT => {
+            let key = decode_run_put_open(plan).unwrap().object_key;
+            let bytes = spill.upload();
+            runs.entry(key).or_default().extend_from_slice(bytes);
+        }
+        SPILL_OP_RUN_READ => {
+            let read = decode_run_read_open(plan).unwrap();
+            let from = &runs[&read.object_key][read.offset as usize..];
+            task.read_into()
+                .unwrap()
+                .copy_from_slice(&from[..read.length as usize]);
+        }
+        op => assert_eq!(op, SPILL_OP_RUN_COMMIT),
     }
 }
 
@@ -241,7 +296,7 @@ fn an_inner_join_matches_a_nested_loop() {
     for (name, build, probe) in cases {
         for (build_ports, probe_ports, batch_rows) in [(1, 1, 1024), (2, 3, 4), (3, 1, 1)] {
             let program = program(build_ports, probe_ports, batch_rows, RowSend::Coordinator);
-            let mut task = JoinTask::open(&program, SLOT).unwrap();
+            let mut task = JoinTask::open(&program, SLOT, RunParts::Any).unwrap();
             let mut inputs = streams(&build, build_ports as usize, 5);
             inputs.extend(streams(&probe, probe_ports as usize, 0));
             let out = run(&mut task, &inputs, 1);
@@ -311,15 +366,8 @@ fn each_kind_of_join_matches_a_nested_loop() {
         ("empty probe", keyed(&[(1, 1)]), Vec::new()),
         ("both empty", Vec::new(), Vec::new()),
     ];
-    let kinds = [
-        JoinKind::Inner,
-        JoinKind::Left,
-        JoinKind::Full,
-        JoinKind::Semi,
-        JoinKind::Anti,
-    ];
     for (name, build, probe) in &cases {
-        for kind in kinds {
+        for kind in KINDS {
             for residual in [false, true] {
                 let pass: fn(i64, i64) -> bool = match residual {
                     true => |pv, bv| pv < bv,
@@ -330,7 +378,7 @@ fn each_kind_of_join_matches_a_nested_loop() {
                     let program =
                         program(build_ports, probe_ports, batch_rows, RowSend::Coordinator);
                     let program = of_kind(program, kind, residual);
-                    let mut task = JoinTask::open(&program, SLOT).unwrap();
+                    let mut task = JoinTask::open(&program, SLOT, RunParts::Any).unwrap();
                     let mut inputs = streams(build, build_ports as usize, 5);
                     inputs.extend(streams(probe, probe_ports as usize, 0));
                     let out = run(&mut task, &inputs, 1);
@@ -356,7 +404,7 @@ fn a_join_s_filter_keeps_the_joined_rows_that_pass() {
         op: CmpOp::GtEq,
         value: Literal::Int(10),
     }];
-    let mut task = JoinTask::open(&program, SLOT).unwrap();
+    let mut task = JoinTask::open(&program, SLOT, RunParts::Any).unwrap();
     let mut inputs = streams(&build, 2, 5);
     inputs.extend(streams(&probe, 2, 0));
     let mut want = oracle(&build, &probe);
@@ -375,7 +423,7 @@ fn joined_rows_go_on_through_the_hash_exchange() {
         keys: vec![3],
         partitions: 4,
     };
-    let mut task = JoinTask::open(&program(1, 2, 16, send), SLOT).unwrap();
+    let mut task = JoinTask::open(&program(1, 2, 16, send), SLOT, RunParts::Any).unwrap();
     assert_eq!(task.ports(), 4);
     let mut inputs = streams(&build, 1, 5);
     inputs.extend(streams(&probe, 2, 0));
@@ -421,7 +469,7 @@ fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
     float.catalog[0].physical = 5;
     float.catalog[2].physical = 5;
     for refused in [text, types, float] {
-        let Err(error) = JoinTask::open(&refused, SLOT) else {
+        let Err(error) = JoinTask::open(&refused, SLOT, RunParts::Any) else {
             panic!("opened a join on {:?}", refused.keys);
         };
         assert_eq!(error.class(), ErrorClass::Refused, "{error}");
@@ -558,13 +606,7 @@ fn composite_text_and_null_safe_keys_match_a_nested_loop() {
             (None, None) => safe,
             _ => false,
         };
-        for kind in [
-            JoinKind::Inner,
-            JoinKind::Left,
-            JoinKind::Full,
-            JoinKind::Semi,
-            JoinKind::Anti,
-        ] {
+        for kind in KINDS {
             let pair = |&(pi, ps, pt, _): &Row3, &(bi, bs, bt, _): &Row3| {
                 let int = |v: Option<i64>| v.map(|v| v.to_string());
                 equal(int(pi).as_deref(), int(bi).as_deref(), null_safe[0])
@@ -615,7 +657,7 @@ fn composite_text_and_null_safe_keys_match_a_nested_loop() {
                         null_safe,
                     })
                     .collect();
-                let mut task = JoinTask::open(&program, SLOT).unwrap();
+                let mut task = JoinTask::open(&program, SLOT, RunParts::Any).unwrap();
                 let mut inputs = streams3(&build, build_ports as usize, [10, 11, 12, 13]);
                 inputs.extend(streams3(&probe, probe_ports as usize, [0, 1, 2, 3]));
                 let out = run(&mut task, &inputs, 1);
@@ -627,4 +669,57 @@ fn composite_text_and_null_safe_keys_match_a_nested_loop() {
             }
         }
     }
+}
+
+const KINDS: [JoinKind; 5] = [
+    JoinKind::Inner,
+    JoinKind::Left,
+    JoinKind::Full,
+    JoinKind::Semi,
+    JoinKind::Anti,
+];
+
+/// Refused room, a join of each kind spills both sides and sends the rows it does with room for
+/// all: with keys on one side only, keys of several rows, NULL keys on both sides, a residual,
+/// and a build side whose parts are split again. So it does granted some room, its table's or not.
+#[test]
+fn a_join_with_no_room_spills_and_sends_the_same_rows() {
+    let side = |n: i64, keys: i64, step: i64| -> Side {
+        let key = |i: i64| (i % 97 != 0).then_some(i * step % keys);
+        (0..n).map(|i| (key(i), i % 1000)).collect()
+    };
+    let (small, probe) = (side(9_000, 7_001, 3), side(12_000, 9_001, 5));
+    let large = side(90_000, 70_001, 3);
+    for (build, kinds) in [(&small, &KINDS[..]), (&large, &[JoinKind::Full])] {
+        let mut inputs = streams(build, 2, 5);
+        inputs.extend(streams(&probe, 2, 0));
+        for &kind in kinds {
+            for residual in [false, true] {
+                let program = program(2, 2, 1024, RowSend::Coordinator);
+                let program = of_kind(program, kind, residual);
+                let open = || JoinTask::open(&program, SLOT, RunParts::Any).unwrap();
+                let want = joined_rows(&run(&mut open(), &inputs, 1)[0]);
+                for room in [0, 700 << 10] {
+                    let at = format!("{kind:?}, residual {residual}, {room} bytes");
+                    let (out, spilled) = run_within(&mut open(), &inputs, 1, room).unwrap();
+                    assert!(joined_rows(&out[0]) == want, "{at}");
+                    assert!(spilled > 0, "{at} spilled nothing");
+                }
+            }
+        }
+    }
+}
+
+/// Build rows of one key have nowhere to go: with no room for them the join is refused, though
+/// they spilled once, as only that told their keys.
+#[test]
+fn build_rows_of_one_key_with_no_room_are_refused() {
+    let build: Side = (0..20_000).map(|i| (Some(7), i)).collect();
+    let probe = keyed(&[(7, 1), (8, 2)]);
+    let mut inputs = streams(&build, 1, 5);
+    inputs.extend(streams(&probe, 1, 0));
+    let program = program(1, 1, 1024, RowSend::Coordinator);
+    let mut task = JoinTask::open(&program, SLOT, RunParts::Any).unwrap();
+    let refused = run_within(&mut task, &inputs, 1, 0).unwrap_err();
+    assert_eq!(refused.class(), ErrorClass::Refused, "{refused:?}");
 }

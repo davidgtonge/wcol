@@ -312,6 +312,57 @@ fn windows_spill_the_rows_they_have_no_room_for() {
     assert_eq!(refused.class(), ErrorClass::Refused, "{refused:?}");
 }
 
+/// Joins whose build rows do not fit spill both sides by their key, with two scans a side on
+/// one thread and with four, and as many join tasks, on four, and answer as they do with no
+/// limit: by a key of a row each, by text, and keeping either side's rows of no match.
+#[test]
+fn joins_spill_the_rows_they_have_no_room_for() {
+    let sql = |from: &str| {
+        format!(
+            "SELECT COUNT(*), COUNT(a.WatchID), COUNT(b.WatchID), SUM(b.EventTime), MAX(a.URL), \
+             MIN(b.URL) FROM {from}"
+        )
+    };
+    let filtered = |join: &str, on: &str| {
+        sql(&format!(
+            "(SELECT * FROM hits WHERE RegionID <> 229) a {join} \
+             (SELECT * FROM hits WHERE CounterID <> 62) b ON {on}"
+        ))
+    };
+    let by_id = "a.WatchID = b.WatchID AND a.EventTime = b.EventTime";
+    let by_text = "a.URL = b.URL AND a.WatchID = b.WatchID";
+    // Scans a side, what they and the joins may ask for past the graph's floors, and the
+    // executor and join tasks. A scan's own text has nowhere to spill.
+    let two = (2, 32 << 20, (Order::Tiers.into(), None));
+    let four = (4, 56 << 20, (Executor::Threads(Threads::new(4)), Some(4)));
+    let run = |sql: &str, budget, (nodes, _, on): (u32, u64, _)| -> WcolResult<(Value, u64, u64)> {
+        let ran = answer_of(sql, nodes, budget, on)?;
+        let json: Value = serde_json::from_str(&ran.json).unwrap();
+        let graphs = ran.graphs.iter().map(|graph| &graph.run);
+        let floors = graphs
+            .clone()
+            .map(|run| run.memory.floors + run.memory.host);
+        let spilled = graphs.map(|run| run.spilled_bytes).sum();
+        Ok((json["rows"].clone(), floors.max().unwrap(), spilled))
+    };
+    for sql in [
+        filtered("JOIN", by_id),
+        filtered("JOIN", by_text),
+        filtered("LEFT JOIN", by_text),
+        // Of whole tables: a FULL JOIN writes a filtered one out first. Half its rows match.
+        sql("hits a FULL JOIN hits b ON a.WatchID = b.WatchID + b.EventTime % 2"),
+    ] {
+        let (whole, ..) = run(&sql, None, two).unwrap();
+        for at in [two, four] {
+            let (_, floors, _) = run(&sql, Some(4 << 30), at).unwrap();
+            let (rows, _, spilled) = run(&sql, Some(floors + at.1), at)
+                .unwrap_or_else(|why| panic!("{sql}, {at:?}: {why:?}"));
+            assert_eq!(rows, whole, "{sql}, {at:?}");
+            assert!(spilled > 0, "{sql}, {at:?} spilled nothing");
+        }
+    }
+}
+
 /// Distinct counts beside other aggregates, and alone, of many groups. The reducers that join them
 /// read scans that still run beside reducers that end only once every scan has, and take from
 /// each what it sends: on one thread, two and eight, with tasks picked and reads delayed at

@@ -13,11 +13,11 @@ import { createBoundedBytePipe } from "../src/runtime/host/ports/rpc.ts";
 import { createPoolInputLatch } from "../src/runtime/host/pool-streams.ts";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runStreamPool, type WcolHost } from "../src/runtime/host/run-stream-pool.ts";
-import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
 import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
-import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
+import { localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import type { EdgeDestination, RunnableTask } from "../src/runtime/coordinator/run-graph.ts";
+import { createEdgeScans } from "./helpers/edge-scans.ts";
 import { fileRangeReader, readableFrom } from "./helpers/streams.ts";
 
 type HostWaitNotice = {
@@ -174,6 +174,9 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
         }),
       );
 
+      const scans = createEdgeScans({ wasm: node, readAt: readFileAt, nextUnit });
+      for (const [index, reducer] of reducers.entries()) scans.ready(reducer.id, prepared[index]!);
+
       const diagnostics = () => {
         const attached = new Set(prepared.flatMap((reducer) => reducer.attached));
         return {
@@ -195,28 +198,11 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
       };
 
       const startScanner = (scanIndex: number) => {
-        const task = runnable(scanIds[scanIndex]!);
-        const openedPartitions: number[] = [];
         const work = (async () => {
-          const partitionCount = Math.max(...destinations.map((d) => d.partition)) + 1;
-          await runScanStreamPool({
-            wasm: node,
-            program: task.program,
-            partitionCount,
-            readAt: claimingReadAt((_source, offset, length) => readFileAt(Number(offset), length), () => nextUnit(task.taskId)),
-            onPartitionStream: (port, body) => {
-              const dest = destinations.find((item) => item.partition === port);
-              if (!dest) throw new Error(`scan missing destination ${port}`);
-              const target = prepared[dest.partition];
-              if (!target) throw new Error(`reducer ${dest.partition} is not prepared`);
-              openedPartitions.push(port);
-              void target.accept(scanIndex, body);
-            },
-          });
-          const opened = new Set(openedPartitions);
+          const { openedPartitions } = await scans.runScan(runnable(scanIds[scanIndex]!), scanIndex, { kind: "edges", destinations });
           await Promise.all(
             prepared.map((reducer, partition) =>
-              opened.has(partition) ? Promise.resolve() : reducer.completeScan(scanIndex),
+              openedPartitions.includes(partition) ? Promise.resolve() : reducer.completeScan(scanIndex),
             ),
           );
         })();
@@ -341,29 +327,18 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
         slot: reducer.slot,
         taskId: reducer.taskId,
       }));
+      const scans = createEdgeScans({ wasm: node, readAt, nextUnit });
+      for (const { taskId, inputLatch } of prepared) {
+        scans.ready(taskId, { accept: async (scanIndex, stream) => inputLatch.accept(scanIndex, stream) });
+      }
       const startProductive = (scanIndex: number) => {
-        const opened = new Set<number>();
+        const task = taskOf(scanIds[scanIndex]!);
         const work = (async () => {
-          const partitionCount = Math.max(...destinations.map((d) => d.partition)) + 1;
-          const stats = await runScanStreamPool({
-            wasm: node,
-            program: taskOf(scanIds[scanIndex]!).program,
-            partitionCount,
-            readAt: claimingReadAt((_source, offset, length) => readAt(Number(offset), length), () => nextUnit(scanIds[scanIndex]!)),
-            onPartitionStream: (port, body) => {
-              const dest = destinations.find((item) => item.partition === port);
-              if (!dest) throw new Error(`scan missing destination ${port}`);
-              const target = prepared[dest.partition]!;
-              opened.add(port);
-              target.inputLatch.accept(scanIndex, body);
-            },
-          });
-          scannerBytes[scanIndex] = stats.profile.outputBytes;
-          await Promise.all(prepared.map((reducer, partition) => {
-            if (opened.has(partition)) return Promise.resolve();
-            reducer.inputLatch.complete(scanIndex);
-            return Promise.resolve();
-          }));
+          const ran = await scans.runScan({ taskId: task.id, slot: task.slot, program: task.program }, scanIndex, { kind: "edges", destinations });
+          scannerBytes[scanIndex] = ran.sentBytes;
+          for (const [partition, reducer] of prepared.entries()) {
+            if (!ran.openedPartitions.includes(partition)) reducer.inputLatch.complete(scanIndex);
+          }
         })();
         running.push(work);
         return work;

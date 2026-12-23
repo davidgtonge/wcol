@@ -20,7 +20,7 @@ use wcol::native_job::{
 use wcol::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_plan::plan::job_plan::PlanRequest;
-use wcol_plan::plan::ExecutionPlan;
+use wcol_plan::plan::{ExecutionPlan, TableFile};
 
 /// The native binaries' batch rows.
 const BATCH_ROWS: u32 = 32_768;
@@ -55,7 +55,7 @@ fn run(sql: &str, nodes: u32, executor: Executor) -> Result<String, String> {
         max_nodes: nodes,
         batch_rows: BATCH_ROWS,
         body: &body,
-        footers: vec![footer],
+        files: vec![TableFile::Parquet(footer)],
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -131,7 +131,7 @@ fn a_merged_step_holds_its_parquet_sink_within_its_floor() {
             max_nodes: 1,
             batch_rows: BATCH_ROWS,
             body: &body,
-            footers: vec![footer(&file).unwrap()],
+            files: vec![TableFile::Parquet(footer(&file).unwrap())],
             min_bytes_per_node: None,
             hash_reducers: None,
         };
@@ -174,7 +174,7 @@ fn answer_of(
         max_nodes: nodes,
         batch_rows: BATCH_ROWS,
         body: &body,
-        footers: vec![footer(&file).unwrap()],
+        files: vec![TableFile::Parquet(footer(&file).unwrap())],
         min_bytes_per_node: None,
         hash_reducers: tasks,
     };

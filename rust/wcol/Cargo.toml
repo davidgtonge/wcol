@@ -37,7 +37,9 @@ gzip = ["wcol-exec/gzip"]
 # Parquet ZSTD pages, libzstd's C. On in every native build, which has a C compiler at hand; the
 # reducer server, built for musl without the default features, leaves it off, as it does mimalloc.
 zstd = ["wcol-exec/zstd"]
-native = ["zstd", "dep:mimalloc", "dep:libmimalloc-sys"]
+# Tables of CSV files (`docs/csv.md`).
+csv = ["wcol-exec/csv", "wcol-plan/csv"]
+native = ["csv", "zstd", "dep:mimalloc", "dep:libmimalloc-sys"]
 # Portable SIMD in scanner v2. Requires nightly-2026-05-01.
 simd = ["wcol-exec/simd"]
 # `CREATE MODEL`'s k-means, which the native binaries leave out; the tests turn it on.
@@ -109,6 +111,11 @@ path = "tests/runtime/job_plan.rs"
 [[test]]
 name = "limit_ties"
 path = "tests/runtime/limit_ties.rs"
+
+[[test]]
+name = "csv"
+path = "tests/runtime/csv.rs"
+required-features = ["native"]
 
 [[test]]
 name = "duckdb_parquet"

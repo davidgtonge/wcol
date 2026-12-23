@@ -7,34 +7,35 @@
 //! meet text, as literals are planned and results print ([`print`]).
 
 use wcol_data::catalog::{Logical, TimeUnit};
+use wcol_data::error::WcolResult;
 use wcol_exec::tasks::finalise::json::{Print, ResultColumn};
 use wcol_parquet::footer_plan::{Leaf, Plan};
 use wcol_parquet::physical_type::{BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY, INT32, INT64};
 
 use crate::plan::physical_plan::int_range;
 use crate::plan::refusal::{Refusal, Unread};
+use crate::plan::table_files::TableFiles;
 
-/// Refuse a query reading `columns` of `objects`, one table's, unless WCOL reads each as its
+/// Refuse a query reading `columns` of `files`, one table's, unless WCOL reads each as its
 /// files mean it. Columns past the leaves (row ids, computed columns) are WCOL's own.
-pub(crate) fn check_read(columns: &[u32], objects: &[(&str, &Plan)]) -> Result<(), Refusal> {
-    let Some((_, footer)) = objects.first() else {
-        return Ok(());
-    };
+pub(crate) fn check_read(columns: &[u32], files: &TableFiles<'_>) -> WcolResult<()> {
+    let leaves = files.leaves()?;
     for &column in columns {
-        let Some(leaf) = footer.leaves.get(column as usize) else {
+        let Some(leaf) = leaves.get(column as usize) else {
             continue;
         };
-        if let Some(why) = unread(leaf, || below_sign_bit(objects, column)) {
+        if let Some(why) = unread(leaf, || below_sign_bit(files.objects(), column)) {
             let name = leaf.name.clone();
-            return Err(Refusal::Column { name, why });
+            return Err(Refusal::Column { name, why }.into());
         }
     }
     Ok(())
 }
 
-/// The column of `objects`, one table's, whose chunks take the fewest bytes, of those WCOL reads:
-/// what a scan that only counts rows reads.
-pub(crate) fn narrowest(objects: &[(&str, &Plan)]) -> Option<u32> {
+/// The column of `files`, one table's, whose chunks take the fewest bytes, of those WCOL reads:
+/// what a scan that only counts rows reads. A scan of a CSV file counts them without a column.
+pub(crate) fn narrowest(files: &TableFiles<'_>) -> Option<u32> {
+    let objects = files.objects();
     let leaves = objects.first().map_or(0, |(_, footer)| footer.leaves.len());
     let mut bytes = vec![0u64; leaves];
     for chunk in objects.iter().flat_map(|(_, footer)| &footer.chunks) {
@@ -44,7 +45,7 @@ pub(crate) fn narrowest(objects: &[(&str, &Plan)]) -> Option<u32> {
     }
     (0u32..)
         .zip(bytes)
-        .filter(|(column, _)| check_read(&[*column], objects).is_ok())
+        .filter(|(column, _)| check_read(&[*column], files).is_ok())
         .min_by_key(|(_, bytes)| *bytes)
         .map(|(column, _)| column)
 }

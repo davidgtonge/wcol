@@ -20,6 +20,7 @@ use wcol_data::error::WcolResult;
 use wcol_parquet::footer_plan::Chunk;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job_plan::PlanRequest;
+use wcol_plan::plan::TableFile;
 
 const RANGES: &str = "ranges/duckdb_ranges.parquet";
 const NULLS: &str = "duckdb_nulls.parquet";
@@ -86,7 +87,7 @@ fn export(
         max_nodes: 3,
         batch_rows: 1024,
         body: &body,
-        footers: vec![footer(&file)?],
+        files: vec![TableFile::Parquet(footer(&file)?)],
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -390,7 +391,7 @@ fn a_name_taken_meanwhile_is_kept() {
         max_nodes: 3,
         batch_rows: 1024,
         body: &body,
-        footers: vec![footer(&source).unwrap()],
+        files: vec![TableFile::Parquet(footer(&source).unwrap())],
         min_bytes_per_node: None,
         hash_reducers: None,
     };

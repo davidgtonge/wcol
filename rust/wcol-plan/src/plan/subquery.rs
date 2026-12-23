@@ -17,21 +17,19 @@ use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::take_footers;
 use crate::plan::join_plan::plan_join;
 use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan};
-use crate::plan::query_dispatch::{
-    catalog_from_footers, plan_inlined, plan_logical_job, same_schema, sql_error,
-};
+use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error};
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
     excluded, one_value, set_joined, subquery, Answer, Expr, Inlined, Nesting, NumberKind,
     OutputItem, Reads, Source, Value, Written,
 };
+use crate::plan::table_files::{TableFile, TableFiles};
 use crate::plan::union_table::{cast_floats, union_columns, written_columns};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::finalise::json::{cell, Print, ResultColumn};
-use wcol_parquet::Plan;
 
 /// The most a subquery's values may take compiled as an IN list ([`wcol_predicate::in_bytes`]),
 /// which every scan that tests them holds, and its floor counts: 65,536 numbers, fewer texts.
@@ -44,7 +42,7 @@ const MAX_VALUES: u64 = (MAX_SET_BYTES / wcol_predicate::in_value_bytes(None)) a
 /// the order the steps ran. An object's place among them all is the ReadAt source its scans
 /// read, so a host lists the objects it keeps in the same order, after the job's sources.
 pub struct Sources {
-    objects: Vec<(String, Arc<Plan>)>,
+    files: Vec<(String, TableFile)>,
     tables: Vec<SourceTable>,
 }
 
@@ -71,16 +69,15 @@ impl StepColumns {
 }
 
 impl Sources {
-    /// The job's table `table`, its objects `ids` with their `footers`.
-    pub fn new(table: &str, ids: Vec<String>, footers: &[Arc<Plan>]) -> Self {
-        let objects: Vec<_> = ids.into_iter().zip(footers.iter().cloned()).collect();
+    /// The job's table `table`, its files by id.
+    pub fn new(table: &str, files: Vec<(String, TableFile)>) -> Self {
         Self {
             tables: vec![SourceTable {
                 name: table.to_string(),
-                places: 0..objects.len(),
+                places: 0..files.len(),
                 numbers: Vec::new(),
             }],
-            objects,
+            files,
         }
     }
 
@@ -103,11 +100,8 @@ impl Sources {
         self.tables.iter().find(|table| table.name == name)
     }
 
-    pub fn objects(&self, places: Range<usize>) -> Vec<(&str, &Plan)> {
-        let objects = self.objects[places].iter();
-        objects
-            .map(|(id, footer)| (id.as_str(), footer.as_ref()))
-            .collect()
+    pub fn files(&self, places: Range<usize>) -> TableFiles<'_> {
+        TableFiles::of(&self.files[places])
     }
 
     /// The scan nodes a plan over the objects at `places` takes at most, of the job's
@@ -125,17 +119,18 @@ impl Sources {
     /// one wrote it too.
     fn add(&mut self, id: usize, mut step: &[u8], columns: StepColumns) -> WcolResult<String> {
         let name = format!("#{id}");
-        let start = self.objects.len();
+        let start = self.files.len();
         let footers = take_footers(&mut step)?;
         if !step.is_empty() {
             return Err("trailing bytes after a table step's footers".into());
         }
         let ids = (start..).map(|at| format!("{name}#{at}"));
-        let typed = footers
-            .into_iter()
-            .map(|footer| Arc::new(typed_step(Arc::unwrap_or_clone(footer), &columns.results)));
-        self.objects.extend(ids.zip(typed));
-        let end = self.objects.len();
+        let typed = footers.into_iter().map(|footer| {
+            let typed = typed_step(Arc::unwrap_or_clone(footer), &columns.results);
+            TableFile::Parquet(Arc::new(typed))
+        });
+        self.files.extend(ids.zip(typed));
+        let end = self.files.len();
         match self.tables.last_mut() {
             Some(last) if last.name == name => last.places.end = end,
             _ => self.tables.push(SourceTable {
@@ -230,9 +225,9 @@ pub fn answer_subqueries<'s, 'a>(
         };
         if let Some(table) = table {
             let table = sources.add(table, step, columns)?;
-            let objects = sources.objects(sources.read(&table)?);
+            let files = sources.files(sources.read(&table)?);
             let null = |column: &CatalogColumn| column.may_be_null();
-            if excluded(&written, id) && catalog_from_footers(&objects).iter().any(null) {
+            if excluded(&written, id) && files.catalog()?.iter().any(null) {
                 return Err(refused(
                     "NOT IN of a set past an IN list's cap that has a NULL, which keeps no row",
                 ));
@@ -329,13 +324,13 @@ fn plan_nested(
         Reads::Join(_) => plan_join(query, &written, sources, batch_rows, &config)?,
         Reads::Table(table) => {
             let places = sources.read(table.0)?;
-            let objects = sources.objects(places.clone());
+            let files = sources.files(places.clone());
             config.max_nodes = sources.nodes(&places, config.max_nodes);
             let numbers = sources.numbers(table.0);
-            let planned = plan_inlined(query, &written, same_schema(&objects)?, numbers)?;
+            let planned = plan_inlined(query, &written, files.leaves()?, numbers)?;
             let output = planned.1.clone();
             let (mut exec, plan, results) =
-                plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
+                plan_logical_job(planned, files, config.max_nodes, batch_rows, &config)?;
             shift_sources(&mut exec, places.start)?;
             (exec, plan, StepColumns::new(results, &output))
         }

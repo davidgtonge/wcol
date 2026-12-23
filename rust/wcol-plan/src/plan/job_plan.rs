@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+#[cfg(feature = "csv")]
+use crate::plan::csv::CsvFile;
 use crate::plan::distributed::{estimate_output_bytes, workers_for_target_file};
 use crate::plan::execution_graph::{
     attach_output_plan, encode_execution_plan_wire, write_json_at_root, ExecutionPlan,
@@ -27,16 +29,20 @@ use crate::plan::physical_plan::{
     NATIVE_READS_AHEAD,
 };
 use crate::plan::query_dispatch::{
-    parse_sql, plan_inlined, plan_logical_job, same_schema, sql_error, PlannedQuery,
+    parse_sql, plan_inlined, plan_logical_job, sql_error, PlannedQuery,
 };
 use crate::plan::result::check_exported;
 use crate::plan::sql_parser::{inline, KMeansOptions, Names, Query, Reads};
 use crate::plan::subquery::{answer_subqueries, one_row, shift_sources, Answered, Sources};
+use crate::plan::table_files::TableFile;
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportFormat};
 use wcol_exec::tasks::finalise::json::{encode_result_columns, Print, ResultColumn};
+#[cfg(feature = "csv")]
+use wcol_exec::tasks::scan::csv::values::Kind;
 use wcol_parquet::codec::Codec;
+use wcol_parquet::footer_plan::Leaf;
 use wcol_parquet::physical_type::{INT32, INT64};
 use wcol_parquet::Plan;
 
@@ -114,7 +120,7 @@ pub fn plan_job(
         max_nodes,
         batch_rows,
         body: job_body,
-        footers: footers.to_vec(),
+        files: footers.iter().cloned().map(TableFile::Parquet).collect(),
         min_bytes_per_node,
         hash_reducers,
     };
@@ -139,7 +145,7 @@ fn plan_steps(
         max_nodes,
         batch_rows,
         body: job_body,
-        ref footers,
+        ref files,
         min_bytes_per_node,
         hash_reducers,
     } = host;
@@ -177,15 +183,15 @@ fn plan_steps(
             ..
         } => {
             use crate::plan::physical_plan::Shape;
-            let sources = job_tables(source, footers)?;
+            let sources = job_tables(source, files)?;
             let names = Names::default();
             let written = parse_sql(query_sql, &names)?;
             let (query, items) = inline(&written, &[]).map_err(sql_error)?;
-            let objects = sources.objects(sources.read(one_table(&query)?)?);
-            let planned = plan_inlined(query, &items, same_schema(&objects)?, &[])
+            let files = sources.files(sources.read(one_table(&query)?)?);
+            let planned = plan_inlined(query, &items, files.leaves()?, &[])
                 .map_err(|err| err.context("sql"))?;
             let (mut exec, plan, columns) =
-                plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
+                plan_logical_job(planned, files, config.max_nodes, batch_rows, &config)?;
             let WcolPhysicalPlan::Scans(plan) = &plan else {
                 return Err(WcolError::new(
                     ErrorClass::Refused,
@@ -250,7 +256,7 @@ fn plan_steps(
             row_cap,
             ..
         } => {
-            let mut sources = job_tables(source, footers)?;
+            let mut sources = job_tables(source, files)?;
             let late = Some(LateOutput::Rows);
             let next = next_graph(sql, &mut sources, steps, batch_rows, &config, late)?;
             let step = |exec, columns, group_bytes| JobPlan::StepJson {
@@ -288,13 +294,13 @@ fn plan_steps(
                 }
                 Next::Query(planned, places) => (planned, places),
             };
-            let objects = sources.objects(places.clone());
+            let files = sources.files(places.clone());
             let config = PhysicalPlannerConfig {
                 max_nodes: sources.nodes(&places, config.max_nodes),
                 ..config
             };
             let (mut exec, plan, columns) =
-                plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
+                plan_logical_job(planned, files, config.max_nodes, batch_rows, &config)?;
             shift_sources(&mut exec, places.start)?;
             // One extra row lets the JSON formatter see that the cap hid more rows.
             // A smaller SQL limit stays in place: the root fetch is min(limit, rowCap + 1).
@@ -318,8 +324,7 @@ fn plan_steps(
             target_row_group_rows,
             ..
         } => {
-            let mut sources = job_tables(source, footers)?;
-            let footer = &footers[0];
+            let mut sources = job_tables(source, files)?;
             let sql = export_sql(sql, &source.table);
             // A top-k a JSON answer reads late is exported from the same two graphs. A
             // partitioned export of a top-k is refused below, as one pass refuses it.
@@ -370,9 +375,8 @@ fn plan_steps(
                     (planned, places)
                 }
             };
-            let objects = sources.objects(places.clone());
-            let rows = footers.iter().map(|footer| footer.rows).sum();
-            let bytes_per_row = 16u64.saturating_mul(footer.leaves.len().max(1) as u64);
+            let rows = files.iter().map(TableFile::rows).sum();
+            let bytes_per_row = 16u64.saturating_mul(files[0].leaves().len().max(1) as u64);
             let estimated = estimate_output_bytes(rows, 1_000_000, bytes_per_row);
             let workers =
                 workers_for_target_file(estimated, *target_file_bytes, max_nodes as usize) as u32;
@@ -381,10 +385,11 @@ fn plan_steps(
                 parquet: Some(format),
                 ..config
             };
+            let files = sources.files(places.clone());
             let place = |config: &PhysicalPlannerConfig| {
                 plan_logical_job(
                     planned.clone(),
-                    &objects,
+                    files.clone(),
                     config.max_nodes,
                     batch_rows,
                     config,
@@ -497,11 +502,13 @@ fn next_graph(
     }
     let table = one_table(&query)?;
     let places = sources.read(table)?;
-    let (objects, numbers) = (sources.objects(places.clone()), sources.numbers(table));
-    // A late read reads the job's own table back, first among its sources.
-    let late = late.filter(|_| places.start == 0);
+    let (files, numbers) = (sources.files(places.clone()), sources.numbers(table));
+    let objects = files.objects();
+    // A late read reads the job's own table back, first among its sources, by the row ids of
+    // Parquet objects.
+    let late = late.filter(|_| places.start == 0 && !objects.is_empty());
     let planned =
-        plan_inlined(query, &items, same_schema(&objects)?, numbers).map_err(|err| match late {
+        plan_inlined(query, &items, files.leaves()?, numbers).map_err(|err| match late {
             Some(_) => err,
             None => err.context("sql"),
         })?;
@@ -511,7 +518,7 @@ fn next_graph(
     }
     // A step left after the nested queries' is the pick's: only a late read runs one.
     match (late, steps) {
-        (Some(_), []) => match plan_late_pick(&planned, &objects, batch_rows, config)? {
+        (Some(_), []) => match plan_late_pick(&planned, objects, batch_rows, config)? {
             Some((exec, plan, columns)) => {
                 Ok(Next::Pick(exec, columns, plan.estimated_group_bytes))
             }
@@ -519,7 +526,7 @@ fn next_graph(
         },
         (Some(output), [picked]) => {
             let (exec, columns) =
-                plan_late_read(&planned, &objects, picked, batch_rows, config, output)?;
+                plan_late_read(&planned, objects, picked, batch_rows, config, output)?;
             Ok(Next::ReadBack(exec, columns))
         }
         (None, []) => Ok(Next::Query(planned, places)),
@@ -609,22 +616,33 @@ fn finalizer_for_single_file_layout(
 }
 
 /// Planner object ids, in job-source order. One object keeps the table's name.
-fn object_ids(table: &str, footers: &[Arc<Plan>]) -> Result<Vec<String>, String> {
-    match footers.len() {
+fn object_ids(table: &str, files: &[TableFile]) -> Result<Vec<String>, String> {
+    match files.len() {
         0 => Err("the job's table has no objects".into()),
         1 => Ok(vec![table.to_string()]),
         n => Ok((0..n).map(|index| format!("{table}#{index}")).collect()),
     }
 }
 
-/// The job's table `source`, its objects `footers` with the columns it types read so, before
+/// The job's table `source`, its objects `files` with the columns it types read so, before
 /// any table step's.
-fn job_tables(source: &NamedObject, footers: &[Arc<Plan>]) -> WcolResult<Sources> {
+fn job_tables(source: &NamedObject, files: &[TableFile]) -> WcolResult<Sources> {
     let table = &source.table;
-    let ids = object_ids(table, footers).map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
-    let typed = |footer| typed_footer(footer, &source.types);
-    let footers: Vec<_> = footers.iter().map(typed).collect::<WcolResult<_>>()?;
-    Ok(Sources::new(table, ids, &footers))
+    let ids = object_ids(table, files).map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
+    let typed = |file: &TableFile| match file {
+        TableFile::Parquet(footer) => Ok(TableFile::Parquet(typed_footer(footer, &source.types)?)),
+        #[cfg(feature = "csv")]
+        TableFile::Csv(csv) if files.len() == 1 => {
+            Ok(TableFile::Csv(typed_csv(csv, &source.types)?))
+        }
+        #[cfg(feature = "csv")]
+        TableFile::Csv(_) => Err(WcolError::new(
+            ErrorClass::Refused,
+            "a table of several CSV files",
+        )),
+    };
+    let files: Vec<_> = files.iter().map(typed).collect::<WcolResult<_>>()?;
+    Ok(Sources::new(table, ids.into_iter().zip(files).collect()))
 }
 
 /// `footer` with each column `types` names read as its type: a DATE of an INT32, a TIMESTAMP
@@ -635,14 +653,13 @@ fn typed_footer(footer: &Arc<Plan>, types: &[(String, Logical)]) -> WcolResult<A
     }
     let mut typed = Plan::clone(footer);
     for (name, logical) in types {
-        let unknown = || WcolError::new(ErrorClass::BadInput, format!("no column {name} to type"));
-        let leaf = (typed.leaves.iter_mut()).find(|leaf| leaf.name == *name);
-        let leaf = leaf.ok_or_else(unknown)?;
+        let leaf = leaf_to_type(&mut typed.leaves, name)?;
         let physical = match logical {
-            Logical::Date => INT32,
-            _ => INT64,
+            Logical::Date => Some(INT32),
+            Logical::Timestamp { .. } => Some(INT64),
+            _ => None,
         };
-        if leaf.physical != physical
+        if Some(leaf.physical) != physical
             || !matches!(leaf.logical, Logical::None | Logical::Integer { .. })
         {
             let message = format!("{name} is not a plain integer to read as {logical}");
@@ -651,6 +668,27 @@ fn typed_footer(footer: &Arc<Plan>, types: &[(String, Logical)]) -> WcolResult<A
         leaf.logical = *logical;
     }
     Ok(Arc::new(typed))
+}
+
+/// `csv` with each column `types` names read as text, whatever its samples hold.
+#[cfg(feature = "csv")]
+fn typed_csv(csv: &Arc<CsvFile>, types: &[(String, Logical)]) -> WcolResult<Arc<CsvFile>> {
+    let mut typed = Arc::clone(csv);
+    for (name, logical) in types {
+        let leaf = leaf_to_type(&mut Arc::make_mut(&mut typed).leaves, name)?;
+        if *logical != Logical::String {
+            let message = format!("{name} of a CSV file can be typed VARCHAR alone");
+            return Err(WcolError::new(ErrorClass::Refused, message));
+        }
+        (leaf.physical, leaf.logical) = Kind::Text.types();
+    }
+    Ok(typed)
+}
+
+/// The column of `leaves` that a source's `types` call `name`.
+fn leaf_to_type<'a>(leaves: &'a mut [Leaf], name: &str) -> WcolResult<&'a mut Leaf> {
+    let unknown = || WcolError::new(ErrorClass::BadInput, format!("no column {name} to type"));
+    (leaves.iter_mut().find(|leaf| leaf.name == name)).ok_or_else(unknown)
 }
 
 /// The one table `query` reads.
@@ -836,14 +874,13 @@ pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
     out
 }
 
-/// A host planning request: the job, its footers, and the host's planner overrides.
+/// A host planning request: the job, its files, and the host's planner overrides.
 pub struct PlanRequest<'a> {
     pub max_nodes: u32,
     pub batch_rows: u32,
     pub body: &'a str,
-    /// One footer per [`job_sources`] entry, in that order: shared, as a long-lived host keeps
-    /// its parsed footers between jobs.
-    pub footers: Vec<Arc<Plan>>,
+    /// One file per [`job_sources`] entry, in that order.
+    pub files: Vec<TableFile>,
     pub min_bytes_per_node: Option<u64>,
     pub hash_reducers: Option<u32>,
 }
@@ -857,7 +894,8 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest<'_>> {
     let batch_rows = take_u32(&mut cur)?;
     let body = std::str::from_utf8(take_bytes(&mut cur)?)
         .map_err(|_| WcolError::new(ErrorClass::BadInput, "job is not UTF-8"))?;
-    let footers = take_footers(&mut cur)?;
+    let files = take_footers(&mut cur)?.into_iter().map(TableFile::Parquet);
+    let files = files.collect();
     let min_raw = if cur.is_empty() {
         None
     } else {
@@ -887,7 +925,7 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest<'_>> {
         max_nodes,
         batch_rows,
         body,
-        footers,
+        files,
         min_bytes_per_node,
         hash_reducers: hash_raw.filter(|&count| count > 0),
     })

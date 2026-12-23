@@ -1,4 +1,5 @@
-//! Run one SQL query over a Parquet file on the native host (`docs/native-host.md` stage 3).
+//! Run one SQL query over a Parquet or CSV file on the native host (`docs/native-host.md`
+//! stage 3, `docs/csv.md`). A file whose name ends in `.csv` or `.tsv` is read as CSV.
 //!
 //! ```text
 //! cargo run --release -p wcol -- \
@@ -17,8 +18,9 @@
 //! that N such processes run at once: the default workers and budget are then one's share.
 //!
 //! `--types` reads integer columns as `DATE` (days) or `TIMESTAMP_S` (seconds), as a job's
-//! source `types` do: a file such as ClickBench's stores them without a logical type. An answer
-//! of more than `--row-cap` rows (default: 100,000; 0: no cap) is cut there and marked truncated.
+//! source `types` do: a file such as ClickBench's stores them without a logical type. It reads a
+//! column of a CSV file as `VARCHAR`, where the rows sampled make it another type. An answer of
+//! more than `--row-cap` rows (default: 100,000; 0: no cap) is cut there and marked truncated.
 //!
 //! `--output` writes the answer as Parquet instead of printing it (`wcol::export`): to one file,
 //! or to a folder of files, a name that ends in `/`. Nothing may have the name yet, and nothing
@@ -38,7 +40,7 @@ use std::time::Instant;
 use serde_json::{Map, Value};
 use wcol::alloc_track;
 use wcol::export::{self, parquet_body, run_export, Options, Target, Unfinished};
-use wcol::native_job::{default_scans, footer, json_body, plan, run_job};
+use wcol::native_job::{default_scans, json_body, plan, run_job, table_file};
 use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_plan::plan::job_plan::PlanRequest;
 
@@ -52,7 +54,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const BATCH_ROWS: u32 = 32_768;
 /// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.
 const ROW_CAP: u32 = 100_000;
-const USAGE: &str = "usage: wcol <file.parquet> <sql> [--threads N] [--nodes N] \
+const USAGE: &str = "usage: wcol <file.parquet | file.csv> <sql> [--threads N] [--nodes N] \
                      [--table NAME] [--memory BYTES] [--share N] [--row-cap N] \
                      [--types COLUMN=TYPE,...] \
                      [--output FILE | --output FOLDER/ [--partition-by COLUMN,...] \
@@ -288,7 +290,7 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
         max_nodes: args.nodes,
         batch_rows,
         body: &body,
-        footers: vec![footer(&file).map_err(|why| format!("{}: {why}", args.path))?],
+        files: vec![table_file(&args.path, &file).map_err(|why| format!("{}: {why}", args.path))?],
         min_bytes_per_node: None,
         hash_reducers: None,
     };

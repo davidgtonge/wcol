@@ -15,10 +15,12 @@ use wcol_data::error::WcolResult;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
 use wcol_parquet::{plan_footer, Plan};
+#[cfg(feature = "csv")]
+use wcol_plan::plan::csv::CsvFile;
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::execution_graph::{ExecutionEdge, RootOutputKind};
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
-use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TaskProgram};
+use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TableFile, TaskProgram};
 
 use crate::file_at::{read_exact_at, storage_failed, temp_file};
 use crate::run_native::{run_native, Executor, NativeRun, SinkOutput, Source};
@@ -176,6 +178,36 @@ pub(crate) fn job_body(
         ("output".into(), output),
     ]);
     Value::Object(body).to_string()
+}
+
+/// What planning reads of a table's `file`, at `path`: samples of a CSV file, by its name, or
+/// else a Parquet file's footer.
+pub fn table_file(path: &str, file: &File) -> WcolResult<TableFile> {
+    #[cfg(feature = "csv")]
+    if is_csv(path) {
+        let size = file
+            .metadata()
+            .map_err(|err| storage_failed("CSV", err))?
+            .len();
+        let csv = CsvFile::open(size, |offset, len| {
+            let mut bytes = vec![0; len];
+            read_exact_at(file, &mut bytes, offset).map_err(|err| storage_failed("CSV", err))?;
+            Ok(bytes)
+        })?;
+        return Ok(TableFile::Csv(Arc::new(csv)));
+    }
+    #[cfg(not(feature = "csv"))]
+    let _ = path;
+    Ok(TableFile::Parquet(footer(file)?))
+}
+
+/// Whether `path` names a CSV file, or a compressed one, which is then refused as such.
+#[cfg(feature = "csv")]
+fn is_csv(path: &str) -> bool {
+    let name = path.to_ascii_lowercase();
+    let compressed = name.strip_suffix(".gz").or(name.strip_suffix(".zst"));
+    let plain = compressed.unwrap_or(&name);
+    plain.ends_with(".csv") || plain.ends_with(".tsv")
 }
 
 /// A Parquet file's footer, read from its tail and parsed: its length and magic, then the

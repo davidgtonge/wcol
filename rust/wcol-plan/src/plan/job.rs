@@ -301,7 +301,8 @@ fn one_source(sources: BTreeMap<String, NamedObject>) -> Result<NamedObject, Str
 
 /// `"types": {"EventDate": "DATE", "EventTime": "TIMESTAMP_S"}`: integer columns read as days
 /// since 1970-01-01, or as seconds since 1970-01-01 00:00, as a view's casts would read them.
-/// ClickBench's tables so type the integers its Parquet file stores.
+/// ClickBench's tables so type the integers its Parquet file stores. A CSV file's columns can be
+/// typed `VARCHAR`, whatever its samples hold.
 fn parse_types(value: Option<&Value>, what: &str) -> Result<Vec<(String, Logical)>, String> {
     let Some(value) = value else {
         return Ok(Vec::new());
@@ -316,7 +317,11 @@ fn parse_types(value: Option<&Value>, what: &str) -> Result<Vec<(String, Logical
                 unit: TimeUnit::Seconds,
                 utc: false,
             },
-            _ => return Err(format!("{what}.types.{column} must be DATE or TIMESTAMP_S")),
+            Some("VARCHAR") => Logical::String,
+            _ => {
+                let types = "DATE, TIMESTAMP_S or VARCHAR";
+                return Err(format!("{what}.types.{column} must be {types}"));
+            }
         };
         Ok((column.clone(), logical))
     };
@@ -474,11 +479,15 @@ mod tests {
             utc: false,
         };
         assert_eq!(
-            typed(r#"{"d": "DATE", "t": "TIMESTAMP_S"}"#).unwrap(),
-            [("d".into(), Logical::Date), ("t".into(), seconds)]
+            typed(r#"{"d": "DATE", "s": "VARCHAR", "t": "TIMESTAMP_S"}"#).unwrap(),
+            [
+                ("d".into(), Logical::Date),
+                ("s".into(), Logical::String),
+                ("t".into(), seconds)
+            ]
         );
         let err = typed(r#"{"t": "TIMESTAMP"}"#).unwrap_err();
-        assert_eq!(err, "sources.hits.types.t must be DATE or TIMESTAMP_S");
+        assert!(err.contains("types.t must be DATE, TIMESTAMP_S or VARCHAR"));
         assert!(typed(r#"["d"]"#).is_err());
     }
 

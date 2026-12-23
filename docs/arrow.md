@@ -48,9 +48,11 @@ for batch in answer {
 
 - **A query may join tables.** Give `Tables::open` each of them, and each all its files. Later
   queries can share the same `Tables`, which keeps the files open and their footers read.
-- **It streams.** Batches come as they are made, and are of any size. The query makes two ahead of
-  you, then waits. What it holds stays within `memory`. Those two batches, and the ones you keep,
-  are on top.
+- **It streams.** Batches come as they are made, and are of any size. The query makes at most two
+  a thread ahead of you, then waits. What it holds stays within `memory`. Those batches, and the
+  ones you keep, are on top.
+- **Rows have an order only if the query gives them one.** Without an `ORDER BY`, several threads
+  hand over batches as they finish them.
 - **`record_batches` returns once the columns are known.** A query with a subquery runs that
   first.
 - **To cancel**, set `stop` from any thread. The answer gives the batches already made, then an

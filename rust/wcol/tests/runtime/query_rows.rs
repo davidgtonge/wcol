@@ -5,11 +5,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Deserialize;
 use serde_json::Value;
-use wcol::query::{Answer, Batch, Column, Limits, Query, Table, Tables};
+use wcol::query::{Batch, Column, Limits, Query, Table, Tables};
 use wcol::run_native::{Executor, Threads};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{holds_null, Entry, FloatVec, OwnedColumn};
@@ -96,19 +96,19 @@ fn queries() -> Vec<Asked> {
 /// The answer to `query`: its columns, its rows as the JSON has them, and a batch column that is
 /// not of its type, if any.
 fn rows(query: &Query) -> WcolResult<(Vec<Column>, Vec<Value>, Option<String>)> {
-    let (mut columns, mut rows, mut odd) = (Vec::new(), Vec::new(), None);
-    query.rows(Threads::new(THREADS), &AtomicBool::new(false), |answer| {
-        match answer {
-            Answer::Columns(named) => columns = named,
-            Answer::Rows(batch) => {
-                rows.extend((0..batch.rows).map(|row| printed(&columns, &batch, row)));
-                let found = misfit(&columns, &batch);
-                odd = odd.take().or(found);
-            }
-        }
-        Ok(())
+    let (columns, taken) = (OnceLock::new(), Mutex::new((Vec::new(), None)));
+    query.rows(Threads::new(THREADS), &AtomicBool::new(false), |named| {
+        let columns = columns.get_or_init(|| named);
+        Ok(|batch: Batch| {
+            let (rows, odd) = &mut *taken.lock().unwrap();
+            rows.extend((0..batch.rows).map(|row| printed(columns, &batch, row)));
+            let found = misfit(columns, &batch);
+            *odd = odd.take().or(found);
+            Ok(())
+        })
     })?;
-    Ok((columns, rows, odd))
+    let (rows, odd) = taken.into_inner().unwrap();
+    Ok((columns.into_inner().unwrap(), rows, odd))
 }
 
 /// Row `row` of `batch`, each value printed as its column's type says.
@@ -309,13 +309,16 @@ const EVERY_ROW: &str = "SELECT WatchID, URL FROM hits";
 #[test]
 fn a_stopped_query_ends_with_an_error() {
     let query = open(HITS, EVERY_ROW).unwrap();
-    let (stop, mut taken) = (AtomicBool::new(false), 0);
-    let ran = query.rows(Threads::new(THREADS), &stop, |answer| {
-        taken += usize::from(matches!(answer, Answer::Rows(_)));
-        stop.fetch_or(taken == 2, Ordering::Relaxed);
-        Ok(())
+    let (stop, taken) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let ran = query.rows(Threads::new(THREADS), &stop, |_| {
+        Ok(|_| {
+            let second = taken.fetch_add(1, Ordering::Relaxed) == 1;
+            stop.fetch_or(second, Ordering::Relaxed);
+            Ok(())
+        })
     });
     assert_eq!(ran.unwrap_err().class(), ErrorClass::Retryable);
+    let taken = taken.into_inner();
     assert!(taken < 10, "{taken} batches after the stop");
 }
 
@@ -324,14 +327,9 @@ fn a_stopped_query_ends_with_an_error() {
 fn a_reader_that_fails_ends_the_query_with_its_own_error() {
     let query = open(HITS, EVERY_ROW).unwrap();
     let why = WcolError::new(ErrorClass::Refused, "no more of these");
-    let ran = query.rows(
-        Threads::new(THREADS),
-        &AtomicBool::new(false),
-        |answer| match answer {
-            Answer::Columns(_) => Ok(()),
-            Answer::Rows(_) => Err(why.clone()),
-        },
-    );
+    let ran = query.rows(Threads::new(THREADS), &AtomicBool::new(false), |_| {
+        Ok(|_| Err(why.clone()))
+    });
     assert_eq!(ran.unwrap_err(), why);
 }
 

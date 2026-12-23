@@ -10,7 +10,7 @@ use std::thread::available_parallelism;
 
 use serde::Deserialize;
 use wcol::native_job::default_scans;
-use wcol::query::{Answer, Limits, Query};
+use wcol::query::{Batch, Limits, Query};
 use wcol::run_native::Threads;
 use wcol::usable_memory::usable_memory;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -78,28 +78,20 @@ fn answer(connection: &Connection, request: Request, gate: &Gate, to: &Callback)
             },
         },
     };
-    let mut columns = Vec::new();
-    query.rows(threads, gate.stopped(), |answer| {
-        match answer {
-            Answer::Columns(named) => {
-                to.call(vec!["columns".into(), Js::Text(describe(&named))]);
-                columns = named;
+    query.rows(threads, gate.stopped(), |columns| {
+        to.call(vec!["columns".into(), Js::Text(describe(&columns))]);
+        Ok(move |batch: Batch| {
+            if !gate.pass() {
+                return Err("stopped by its reader".into());
             }
-            Answer::Rows(batch) => {
-                if !gate.pass() {
-                    return Err("stopped by its reader".into());
-                }
-                let mut event = vec!["batch".into(), Js::Number(batch.rows as f64)];
-                for (values, named) in batch.columns.into_iter().zip(&columns) {
-                    let values = column(values, named.ty, request.form);
-                    event.extend(
-                        values.map_err(|why| why.context(format!("column {}", named.name)))?,
-                    );
-                }
-                to.call(event);
+            let mut event = vec!["batch".into(), Js::Number(batch.rows as f64)];
+            for (values, named) in batch.columns.into_iter().zip(&columns) {
+                let values = column(values, named.ty, request.form);
+                event.extend(values.map_err(|why| why.context(format!("column {}", named.name)))?);
             }
-        }
-        Ok(())
+            to.call(event);
+            Ok(())
+        })
     })
 }
 

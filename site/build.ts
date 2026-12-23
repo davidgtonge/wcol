@@ -7,8 +7,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { benchmarks } from "./benchmarks.ts";
+import { docsPages } from "./docs.ts";
 import { home } from "./home.ts";
-import { docs, howItWorks, page, playground } from "./pages.ts";
+import { howItWorks, page, playground } from "./pages.ts";
 import { latestRun, readGrid } from "./results.ts";
 import { walkthroughs } from "./walkthroughs/index.ts";
 import { record } from "./walkthroughs/record.ts";
@@ -47,13 +48,13 @@ write("index.html", page("/", "WCOL: SQL for Parquet files", home(run, grid)));
 write("how-it-works/index.html", page("/how-it-works/", "How it works", howItWorks(fs.readFileSync(path.join(SITE, "query.svg"), "utf8"))));
 for (const { route, title, body } of walkthroughs(await record(fs.readFileSync(path.join(ROOT, SAMPLE))))) write(`${route.slice(1)}index.html`, page("/how-it-works/", title, body));
 write("benchmarks/index.html", page("/benchmarks/", "Benchmarks", benchmarks(run, grid)));
-write("docs/index.html", page("/docs/", "Docs", docs()));
+for (const { route, title, body } of docsPages()) write(`${route.slice(1)}index.html`, page("/docs/", title, body));
 
 fs.cpSync(APP, path.join(DIST, "playground"), { recursive: true });
 write("playground/index.html", playground(fs.readFileSync(path.join(APP, "index.html"), "utf8")));
 fs.cpSync(path.join(ROOT, SAMPLE), path.join(DIST, "playground", SAMPLE));
 
-for (const file of ["site.css", "nav.css", "benchmarks.css", "walkthroughs.css", "walkthroughs.js", "theme.js", "copy.js", "contents.js"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
+for (const file of ["site.css", "nav.css", "contents.css", "benchmarks.css", "docs.css", "walkthroughs.css", "walkthroughs.js", "theme.js", "copy.js", "contents.js"]) fs.copyFileSync(path.join(SITE, file), path.join(DIST, file));
 for (const [file, to] of MOVED) {
   write(
     file,

@@ -57,30 +57,26 @@ Gzip and ZSTD Parquet decoders are optional.
 
 ## Getting started
 
-Install the `wcol` command from source with Rust and a C compiler:
+[Download the `wcol` command](docs/install.md) for Linux, Mac or Windows, or build it with Rust and a C compiler:
 
 ```bash
 cargo install --git https://github.com/davidgtonge/wcol --locked wcol
 wcol file.parquet 'SELECT COUNT(*) FROM t' --table t
 ```
 
-`cargo install` does not read this repository's build settings. On an x86-64 CPU with AVX2, set
-`RUSTFLAGS='-C target-cpu=x86-64-v3'` for the instructions the released binaries use.
+The docs cover [the command](docs/command.md) and its options, [queries](docs/queries.md),
+[Cloudflare](docs/deploy.md) with [its API](docs/job-api.md) and [Parquet output](docs/transform.md),
+and [your own web page](docs/browser.md). They are on [wcol.dev](https://wcol.dev/docs/) too.
 
 From a clone, run a query against the included sample with the Rust toolchain pinned in
-[`rust-toolchain.toml`](rust/rust-toolchain.toml).
+[`rust-toolchain.toml`](rust/rust-toolchain.toml):
 
 ```bash
 cd rust
-cargo run --release -p wcol -- \
-  ../data/hits_subset_500k.parquet \
-  'SELECT RegionID, COUNT(DISTINCT UserID) AS users FROM hits GROUP BY RegionID ORDER BY users DESC LIMIT 10' \
-  --memory 1073741824 --threads 4
+cargo run --release -p wcol -- ../data/hits_subset_500k.parquet \
+  'SELECT RegionID, COUNT(DISTINCT UserID) AS users FROM hits GROUP BY RegionID ORDER BY users DESC LIMIT 10'
 ```
 
-The query prints JSON and reports elapsed time to stderr, from opening the file through
-flushing the answer. The memory budget defaults to three quarters of the memory it may use (physical memory, or its
-cgroup's `memory.max` where that is less), or all of it but 1 GiB above 4 GiB.
 See the [native build notes](docs/native-host.md) and [codec support](rust/wcol-parquet/docs/pages-and-codecs.md)
 for older x86-64 Linux CPUs and optional Parquet codecs.
 
@@ -99,7 +95,7 @@ npm run test:rust
 Run `npm run build:browser && npm run serve:browser` after the build to open the local browser
 demo at [localhost:8790](http://localhost:8790/). Drop in a Parquet file or enter its URL.
 
-WCOL is experimental and supports a subset of SQL. See the [SQL and job API](docs/job-api.md),
+WCOL is experimental and supports a subset of SQL. See [SQL in full](docs/sql.md),
 [native host notes](docs/native-host.md), and [contributor guidelines](AGENTS.md).
 
 ## License

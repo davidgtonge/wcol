@@ -134,18 +134,23 @@ export function nodeWasm(lease: NodeSessionLease): NodeWasm {
  */
 export const NODE_HASH_LEASE_MS = 10 * 60 * 1000;
 
+/**
+ * One graph of a job's attempt: the step of index `step`, or the last graph, which is no step
+ * (`runJob`). They run one after another on the same nodes, each node taking at most one task
+ * of each.
+ */
+export type AttemptGraph = { jobId: string; executionAttempt: number; step: number | undefined };
+
 /** One in-flight execution on a node. A second claim is rejected until this one releases. */
-export type NodeExecution = {
+export type NodeExecution = AttemptGraph & {
   id: number;
-  jobId: string;
-  executionAttempt: number;
   expiresAt: number;
 };
 
 export function beginNodeExecution(
   current: NodeExecution | null,
   nextId: number,
-  params: { jobId: string; executionAttempt: number },
+  params: { jobId: string; executionAttempt: number; step?: number },
   now = Date.now(),
 ): NodeExecution {
   if (current) {
@@ -155,6 +160,7 @@ export function beginNodeExecution(
     id: nextId,
     jobId: params.jobId,
     executionAttempt: params.executionAttempt,
+    step: params.step,
     expiresAt: now + NODE_HASH_LEASE_MS,
   };
 }
@@ -171,10 +177,8 @@ export function ownsExecution(current: { id: number } | null, executionId: numbe
   return current?.id === executionId;
 }
 
-export type SessionEnd = {
+export type SessionEnd = AttemptGraph & {
   id: number;
-  jobId: string;
-  executionAttempt: number;
   reason: string;
   at: number;
 };
@@ -198,6 +202,7 @@ export function releaseIfOwner(
       id: current.id,
       jobId: current.jobId,
       executionAttempt: current.executionAttempt,
+      step: current.step,
       reason,
       at: now,
     },
@@ -209,6 +214,10 @@ export function sameNodeAttempt(
   params: { jobId: string; executionAttempt: number },
 ): boolean {
   return execution.jobId === params.jobId && execution.executionAttempt === params.executionAttempt;
+}
+
+export function sameAttemptGraph(execution: AttemptGraph, params: AttemptGraph): boolean {
+  return sameNodeAttempt(execution, params) && execution.step === params.step;
 }
 
 export function emptyNodeSessionLease(): NodeSessionLease {

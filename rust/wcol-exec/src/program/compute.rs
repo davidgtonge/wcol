@@ -30,7 +30,8 @@ pub enum ArithOp {
 }
 
 /// A field of a date or time, as DuckDB's `EXTRACT` and `DATE_TRUNC` name it. A week is ISO
-/// 8601's: it starts on a Monday, and is its year's first if that year has its Thursday.
+/// 8601's: it starts on a Monday, and is its year's first if that year has its Thursday. The
+/// days of a week count from 0, a Sunday, or in ISO 8601 from 1, a Monday.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DateField {
     Year,
@@ -40,6 +41,10 @@ pub enum DateField {
     Minute,
     Second,
     Week,
+    Quarter,
+    DayOfWeek,
+    IsoDayOfWeek,
+    DayOfYear,
 }
 
 /// What a date or time column counts since 1970-01-01: a DATE's days, or a TIMESTAMP's unit.
@@ -93,6 +98,9 @@ pub enum TextMap {
     Upper,
     /// Without the spaces (Unicode's space separators) it starts or ends with.
     Trim,
+    /// Without those it starts with alone, or ends with.
+    TrimStart,
+    TrimEnd,
     /// Each `from`, left to right, replaced by `to`; an empty `from` replaces nothing.
     Replace {
         from: String,
@@ -357,7 +365,7 @@ const CASTS: [CastTo; 7] = [
     CastTo::Date(TimeUnit::Micros),
     CastTo::Date(TimeUnit::Nanos),
 ];
-const FIELDS: [DateField; 7] = [
+const FIELDS: [DateField; 11] = [
     DateField::Year,
     DateField::Month,
     DateField::Day,
@@ -365,6 +373,10 @@ const FIELDS: [DateField; 7] = [
     DateField::Minute,
     DateField::Second,
     DateField::Week,
+    DateField::Quarter,
+    DateField::DayOfWeek,
+    DateField::IsoDayOfWeek,
+    DateField::DayOfYear,
 ];
 /// A [`Ticks`] by its place: days, then each [`TimeUnit`].
 const TICKS: [Ticks; 5] = [
@@ -382,6 +394,8 @@ const TRIM: u8 = 3;
 const REPLACE: u8 = 4;
 const SUBSTRING: u8 = 5;
 const AFFIX: u8 = 6;
+const TRIM_START: u8 = 7;
+const TRIM_END: u8 = 8;
 
 fn read_type(cur: &mut &[u8]) -> Result<Type, LogicalWireError> {
     match read_u8(cur)? {
@@ -527,6 +541,8 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
                 TextMap::Lower => out.push(LOWER),
                 TextMap::Upper => out.push(UPPER),
                 TextMap::Trim => out.push(TRIM),
+                TextMap::TrimStart => out.push(TRIM_START),
+                TextMap::TrimEnd => out.push(TRIM_END),
                 TextMap::Replace { from, to } => {
                     out.push(REPLACE);
                     push_str(out, from);
@@ -643,6 +659,8 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
                 LOWER => TextMap::Lower,
                 UPPER => TextMap::Upper,
                 TRIM => TextMap::Trim,
+                TRIM_START => TextMap::TrimStart,
+                TRIM_END => TextMap::TrimEnd,
                 REPLACE => TextMap::Replace {
                     from: read_str(cur)?,
                     to: read_str(cur)?,

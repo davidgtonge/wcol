@@ -1,12 +1,52 @@
-//! What a comparison of two expressions reads: columns the scan compares as they are stored.
+//! A comparison as the scan runs it: a column against a literal, or two columns as they are
+//! stored.
 
-use super::{Columns, PlanError, TYPED};
+use super::{
+    column_literal, compare_scaled, expr_to_literal, fold, no_row, ColumnLiteral, Columns,
+    PlanError, TYPED,
+};
 use crate::plan::sql_parser::Expr;
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 use wcol_exec::program::compute::{ArithOp, ColumnExpr, DateField, Ticks, Type, Value};
 use wcol_exec::tasks::finalise::json::Print;
+use wcol_predicate::{CmpOp, Literal, Predicate};
 
 impl Columns<'_, '_> {
+    /// The rows for which `left op right` holds: none of two literals of which it does, for
+    /// every row then passes.
+    pub(super) fn comparison(
+        &mut self,
+        op: CmpOp,
+        left: &Expr<'_>,
+        right: &Expr<'_>,
+    ) -> Result<Vec<Predicate>, PlanError> {
+        let literal =
+            |expr: &Expr<'_>| expr_to_literal(expr).is_some() || fold::date(expr).is_some();
+        let (operand, value, op) = match (literal(left), literal(right)) {
+            // `literal op operand` is the comparison mirrored.
+            (false, true) => (left, right, op),
+            (true, false) => (right, left, op.mirror()),
+            // Of two expressions, the column of its truth, which holds where it is 1.
+            (false, false) => {
+                let (left, right) = self.comparands(left, right)?;
+                let column = self.add(ColumnExpr::Compare { op, left, right })?;
+                let (op, value) = (CmpOp::Eq, Literal::Int(1));
+                return Ok(vec![Predicate::Compare { column, op, value }]);
+            }
+            (true, true) if fold::holds(op, left, right)? => return Ok(Vec::new()),
+            (true, true) => return Ok(no_row(self.resolve(left)?).into()),
+        };
+        let column = self.resolve(operand)?;
+        let (op, value) = match column_literal(value, column, self)? {
+            ColumnLiteral::Plain(value) => (op, value),
+            ColumnLiteral::Scaled(value) => {
+                let (op, value) = compare_scaled(op, value);
+                (op, Literal::Int(value))
+            }
+        };
+        Ok(vec![Predicate::Compare { column, op, value }])
+    }
+
     /// The columns of `left` and `right`: two numbers, two texts, or two columns stored as
     /// integers of one logical type. A DATE beside a TIMESTAMP is its midnight, as DuckDB casts
     /// it; one beside an instant is not, since that midnight is a time zone's.

@@ -142,6 +142,15 @@ describe("a job over an Iceberg table", () => {
     await refused("other-bucket", /bucket warehouse, which its catalog does not list/, "refused", "events", { WCOL_ICEBERG_CATALOGS: elsewhere });
   });
 
+  it("refuses more metadata than the coordinator has memory for, and says what to do", { timeout: 60_000 }, async () => {
+    const bucket = lake();
+    bucket.objects.set(tables.events!.replace("s3://warehouse/", ""), new Uint8Array(16 * 1024 * 1024 + 1));
+    const answer = await cluster({ R2_LAKE: bucket }).submit(job("large", "SELECT COUNT(*) FROM t"));
+    assert.equal(answer.status, 400);
+    assert.match(String(answer.body.error), /more than 16 MiB; expiring old snapshots/);
+    assert.equal(answer.body.errorClass, "refused");
+  });
+
   it("reads only the buckets its catalog lists, by keys the Workers read", () => {
     const catalog = icebergCatalog({ WCOL_ICEBERG_CATALOGS: JSON.stringify({ c: { uri: "https://c/", warehouse: "w", buckets: { b: "lake" } } }) }, "c");
     assert.equal(catalog.uri, "https://c");

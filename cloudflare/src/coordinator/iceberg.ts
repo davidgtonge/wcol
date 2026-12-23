@@ -25,8 +25,12 @@ type R2Location = Extract<JobSourceLocation, { bucket: string }>;
 const CATALOG_TIMEOUT_MS = 15_000;
 /** Metadata files read at once. */
 const METADATA_READS = 16;
-/** Metadata one table may have, its deleted rows included: it is held in memory while its files are listed. */
-const METADATA_MAX_BYTES = 48 * 1024 * 1024;
+/**
+ * Metadata one table may have, its deleted rows included. While its files are listed this Worker,
+ * of 128 MB, holds it twice, here and in the planner's memory, beside what the planner makes of it
+ * (`Room::MAX_BYTES`, 40 MiB) and the list of files, up to 30 MiB.
+ */
+const METADATA_MAX_MIB = 16;
 
 /** The catalog this deployment calls `name`. A setting it cannot read fails the job, naming it. */
 export function icebergCatalog(env: Pick<GraphJobEnv, "WCOL_ICEBERG_CATALOGS">, name: string): IcebergCatalog {
@@ -105,9 +109,9 @@ async function icebergTable(env: GraphJobEnv, wasm: WcolStreamWasm, body: string
       const object = await sourceBucket(env, bucket).get(key, range && { range });
       if (!object || object.body === null) throw new WcolError("bad_input", `object not found: ${bucket}/${key}`);
       held += range?.length ?? object.size ?? 0;
-      if (held > METADATA_MAX_BYTES) {
+      if (held > METADATA_MAX_MIB * 1024 * 1024) {
         await object.body?.cancel();
-        throw new WcolError("refused", `an Iceberg table's metadata is more than ${METADATA_MAX_BYTES} bytes`);
+        throw new WcolError("refused", `an Iceberg table's metadata is more than ${METADATA_MAX_MIB} MiB; expiring old snapshots, rewriting manifests and compacting deletes make it smaller`);
       }
       return new Uint8Array(await object.arrayBuffer());
     });
@@ -132,7 +136,7 @@ export async function withIcebergFiles(
 ): Promise<{ sources: JobSourceLocation[]; tables: string[] }> {
   const found: JobSourceLocation[] = [];
   const tables: string[] = [];
-  // One at a time: each may hold METADATA_MAX_BYTES.
+  // One at a time: each may hold METADATA_MAX_MIB.
   for (const source of sources) {
     if (!("iceberg" in source)) {
       found.push(source);

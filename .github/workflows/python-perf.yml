@@ -1,0 +1,52 @@
+name: Python against Polars and pandas
+# A lab: runs on its own branch alone.
+on:
+  push:
+    branches: [python-perf]
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: ${{ matrix.millions }}M rows (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        millions: [1, 10]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          shared-key: python-perf-${{ matrix.runner }}
+      - name: Build
+        run: |
+          python -m venv "$RUNNER_TEMP/env"
+          . "$RUNNER_TEMP/env/bin/activate"
+          pip install --quiet maturin==1.17.0 -r python/tests/requirements.txt
+          npm run build:python
+      - name: Data
+        if: matrix.millions
+        run: |
+          . "$RUNNER_TEMP/env/bin/activate"
+          python python/bench/compare.py data ${{ matrix.millions }} "$RUNNER_TEMP/data"
+          cat "$RUNNER_TEMP"/data/*.parquet > /dev/null
+      - name: Compare
+        if: matrix.millions
+        run: |
+          . "$RUNNER_TEMP/env/bin/activate"
+          lscpu | grep 'Model name'; free -m | head -2
+          python python/bench/compare.py run "$RUNNER_TEMP/data" 5 > runs.csv 2> >(tee summary.md >&2)
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.millions
+        with:
+          name: runs-${{ matrix.runner }}-${{ matrix.millions }}
+          path: |
+            runs.csv
+            summary.md

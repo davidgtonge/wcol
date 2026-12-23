@@ -2637,8 +2637,8 @@ fn a_larger_budget_refuses_no_export_that_ran() {
                 Err(other) => panic!("{mib} MiB: {other:?}"),
             }
         };
-        // At the least of them one scan alone asks for more than is left; the most holds all four.
-        let ran: Vec<bool> = (128..=640).step_by(32).map(runs).collect();
+        // The least holds a scan but not its text, the next one scan's, and the most all four's.
+        let ran: Vec<bool> = (96..=640).step_by(32).map(runs).collect();
         assert_eq!((ran[0], ran[1]), (false, true), "seed {seed}");
         assert!(ran.is_sorted(), "seed {seed}: {ran:?}");
     }

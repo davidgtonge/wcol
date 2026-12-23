@@ -636,10 +636,13 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
 - **Such a scan waits for room to grow** (`Pool::grow`). It has nowhere to spill, so a refusal
   fails the run, though the scans beside it may hold what it lacks only while they move a
   buffer. Its growth is answered once a task has grown or ended and it fits, and is refused only
-  when no task runs that could give memory back. Before, a larger budget could fail where a
-  smaller one ran: 500k rows of ClickBench's hits, 105 columns, to Parquet on four threads ran at
-  512 MiB, one scan at a time, and failed at 1 GiB, where three scans of 258 MiB shared 128 MiB to
-  grow in and each asked for 59 at once (`a_larger_budget_refuses_no_export_that_ran`).
+  when no task runs that could give memory back. Where the eighth kept for growths lacks room,
+  it may have what the scans' seven eighths have left (`Pool::lent`), and no other scan opens
+  while it waits. Before, a larger budget could fail where a smaller one ran: 500k rows of
+  ClickBench's hits, 105 columns, to Parquet on four threads ran at 512 MiB, one scan at a time,
+  and failed at 1 GiB, where three scans of 258 MiB shared 128 MiB to grow in and each asked for
+  59 at once (`a_larger_budget_refuses_no_export_that_ran`). And 2M rows with pages of 34 MiB,
+  which DuckDB wrote, failed at 1 GiB with 119 MiB of the scans' room idle.
 - **A plan over budget is a typed error.** Nothing falls back, and the host shrinks nothing to
   fit.
 - **Two measurements, reported apart:**

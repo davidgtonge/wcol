@@ -440,7 +440,7 @@ pub(crate) fn build_hash_graph(
     // A shard per partition, written from that partition alone on its reducer's slot, needs whole
     // groups there. An ungrouped COUNT(DISTINCT)'s one count is spread over every partition: the
     // one merging finaliser below adds them up.
-    if merge.shards() && whole {
+    if merge.shards && whole {
         let export_base = tasks.len() as u32;
         for partition in 0..outputs {
             tasks.push(ExecutionTask {

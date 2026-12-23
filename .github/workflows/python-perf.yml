@@ -23,8 +23,10 @@ jobs:
           python-version: "3.14"
       - name: Build before and after
         run: |
-          for which in after; do
-            git apply python/bench/forward.patch python/bench/batch.patch
+          git apply python/bench/forward.patch python/bench/batch.patch
+          for which in after deep; do
+            [ $which = after ] || sed -i 's/^const WAITING: usize = 1;/const WAITING: usize = 4096;/' rust/wcol/src/arrow.rs
+            grep '^const WAITING' rust/wcol/src/arrow.rs
             python -m venv "$RUNNER_TEMP/$which"
             . "$RUNNER_TEMP/$which/bin/activate"
             pip install --quiet maturin==1.17.0 -r python/tests/requirements.txt
@@ -37,8 +39,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/after/bin/python" python/bench/compare.py data 10 "$RUNNER_TEMP/data"
           cat "$RUNNER_TEMP"/data/*.parquet > /dev/null
-      - name: Shape
+      - name: Waiting
         run: |
-          set -o pipefail; lscpu | grep 'Model name'; W="$PWD"; cd "$RUNNER_TEMP"
-          after/bin/python "$W/python/bench/shape.py" data/hits.parquet
-          after/bin/python "$W/python/bench/stages.py" data/hits.parquet | sed 's/^/STAGES /'
+          set -o pipefail; lscpu | grep 'Model name'; W="$PWD"; T="$RUNNER_TEMP"; cd "$T"
+          after/bin/python "$W/python/bench/wait.py" "$T/data/hits.parquet" "$T/after/bin/python" "$T/deep/bin/python"

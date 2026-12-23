@@ -2,7 +2,6 @@ import type { ContainerInstance } from "./containers.ts";
 import type { AttemptGraph, ReducerRuntime } from "./session.ts";
 import type { ErrorReceipt } from "../../../src/runtime/error-class.ts";
 import type { HostBytes } from "../../../src/runtime/host/host-bytes.ts";
-import type { ReducerIngressSession } from "../../../src/runtime/host/scan-edge-session.ts";
 import type { StreamRunStats } from "../../../src/runtime/host/wasm-stream.ts";
 import type { R2Env } from "../r2.ts";
 import type { ExportObject } from "../../../src/runtime/host/hive-upload-sink.ts";
@@ -157,7 +156,6 @@ export type GraphTaskNode = {
   runConcatTask(params: RunConcatTaskParams): Promise<{ bytes: number }>;
   prepareReducer(params: PrepareReducerParams): Promise<PrepareReducerHandle>;
   acceptScanEdge(params: AcceptScanEdgeParams): Promise<{ accepted: true }>;
-  waitConsumeReady(params: HashSessionParams): Promise<void>;
   completeScan(params: HashSessionParams): Promise<void>;
   sealReducer(params: HashSessionParams): Promise<void>;
   /** Stop the attempt here. Answers with the first failure its tasks had here before this. */
@@ -251,8 +249,8 @@ export type NodeRunHooks = {
 };
 
 export type HashIngressHolder = {
-  session: ReducerIngressSession | null;
-  stream?: PoolInputLatch | null;
+  /** The attempt prepared here, and what its task's inputs took. */
+  session: { readonly jobId: string; readonly executionAttempt: number; readonly latch: PoolInputLatch } | null;
   /** The reducer's host-byte ledger: each accepted edge counts the bytes it relays. */
   hostBytes?: HostBytes;
   /**
@@ -268,10 +266,8 @@ export function releaseHashIngress(holder: HashIngressHolder, error?: unknown): 
   const reason = error ?? new Error("hash ingress released");
   for (const edge of holder.edges ?? []) edge.abort(reason);
   holder.edges?.clear();
-  holder.session?.abort(reason);
+  holder.session?.latch.abort(reason);
   holder.session = null;
-  void holder.stream?.abort(reason);
-  holder.stream = null;
   holder.hostBytes = undefined;
 }
 

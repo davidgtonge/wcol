@@ -158,8 +158,9 @@ fn a_split_cut_inside_quotes_fails_the_scan() {
         let failed = scan(file, &program(file, columns, &[cut])).unwrap_err();
         assert_eq!(
             failed.as_str(),
-            "CSV: byte 0 of the file: a row runs past the end of its split: a quoted field \
-             holds what looks like rows, or a quote does not close"
+            "CSV: byte 0 of the file: a row runs past the end of its split, or a quote does not \
+             close. A split may start inside quoted text whose lines look like rows: --nodes 1 \
+             reads the file as one split"
         );
     }
 }

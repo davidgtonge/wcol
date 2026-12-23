@@ -6,6 +6,8 @@ mod jobs;
 #[path = "../common/temp.rs"]
 mod temp;
 
+use std::process::Command;
+
 use jobs::{fixture_path, staged_tables_answer, table_answer, FileRun, FILE_BUDGET};
 use temp::TempPath;
 use wcol::run_native::Threads;
@@ -184,6 +186,32 @@ fn a_limit_takes_no_rows_from_inside_a_quoted_field() {
         let rows = read.split_once(r#""rows":"#).unwrap().1;
         assert_eq!(rows, r#"[[1,"row"],[1,"row"],[1,"row"]]}"#);
     }
+}
+
+/// The command reads the file as one split if it is asked to, and says so where it fails. A field's
+/// lines then say nothing of the types, as `x` would of `n`'s.
+#[test]
+fn one_node_reads_quoted_text_that_looks_like_rows() {
+    let text = rows_inside_fields().replace("9,line", "x,line");
+    let file = csv_file("one", text.as_bytes());
+    let wcol = |more: &[&str]| {
+        let sql = "SELECT MAX(n), COUNT(*) FROM hits";
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wcol"));
+        let ran = command.arg(&*file).arg(sql).args(more).output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (text(ran.stdout), text(ran.stderr))
+    };
+    let (_, failed) = wcol(&["--threads", "2"]);
+    assert!(
+        failed.contains("--nodes 1 reads the file as one split"),
+        "{failed}"
+    );
+    let rows = text.matches("1,row\n").count() + 3;
+    let (answer, failed) = wcol(&["--nodes", "1"]);
+    assert!(
+        answer.contains(&format!("[[2,{rows}]]")),
+        "{answer}{failed}"
+    );
 }
 
 /// A join under a LIMIT may have several scans of a CSV side, and reads every split of it. One that

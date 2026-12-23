@@ -76,6 +76,8 @@ struct Args {
     table: String,
     threads: usize,
     nodes: u32,
+    /// Whether a CSV file is read as one split: `--nodes 1` asks for it, one thread does not.
+    uncut: bool,
     budget: u64,
     row_cap: u32,
     types: BTreeMap<String, Logical>,
@@ -158,6 +160,7 @@ fn parse_args() -> Result<Args, String> {
     }
     let cores = || std::thread::available_parallelism().map_or(1, |n| n.get());
     let threads = threads.unwrap_or_else(|| (cores() / share).max(1));
+    let uncut = nodes == Some(1);
     let nodes = nodes.unwrap_or(default_scans(threads));
     if nodes == 0 {
         return Err("--nodes must be positive".into());
@@ -173,6 +176,7 @@ fn parse_args() -> Result<Args, String> {
         table,
         threads,
         nodes,
+        uncut,
         budget,
         row_cap,
         types,
@@ -324,6 +328,7 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
     let files = paths().map(open).collect::<Result<Vec<File>, _>>()?;
     let read = (paths().zip(&files))
         .map(|(path, file)| table_file(path, file).map_err(|why| format!("{path}: {why}")))
+        .map(|file| file.map(|file| if args.uncut { file.uncut() } else { file }))
         .collect::<Result<_, _>>()?;
     let types = args.types.clone().into_iter().collect::<Vec<_>>();
     let tables: Vec<_> = (args.tables.iter())

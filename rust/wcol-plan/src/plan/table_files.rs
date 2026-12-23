@@ -29,6 +29,15 @@ impl TableFile {
         }
     }
 
+    /// The file, a CSV one not cut into splits.
+    pub fn uncut(self) -> Self {
+        match self {
+            Self::Parquet(footer) => Self::Parquet(footer),
+            #[cfg(feature = "csv")]
+            Self::Csv(csv) => Self::Csv(Arc::new(Arc::unwrap_or_clone(csv).uncut())),
+        }
+    }
+
     /// Its rows, or of a CSV file about as many.
     pub(crate) fn rows(&self) -> u64 {
         match self {

@@ -41,6 +41,8 @@ const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
 #[derive(Clone, Debug, PartialEq)]
 pub struct CsvFile {
     pub leaves: Vec<Leaf>,
+    /// The columns by the file's start alone.
+    start_leaves: Vec<Leaf>,
     dialect: Dialect,
     splits: Vec<Split>,
     /// The bytes of a row, by the file's first.
@@ -75,6 +77,7 @@ impl CsvFile {
                 bytes.len()
             )));
         }
+        let start_leaves = leaves(&head.names, &head.kinds);
         let mut starts = vec![head.rows_at];
         let mut place = head.rows_at + split_bytes;
         while place < file_bytes {
@@ -88,6 +91,7 @@ impl CsvFile {
         let ends = starts[1..].iter().copied().chain([file_bytes]);
         Ok(Self {
             leaves: leaves(&head.names, &head.kinds),
+            start_leaves,
             dialect: head.dialect,
             splits: (starts.iter().zip(ends))
                 .map(|(&start, end)| Split { start, end })
@@ -95,6 +99,21 @@ impl CsvFile {
                 .collect(),
             row_bytes: head.row_bytes,
         })
+    }
+
+    /// The file as one split. A cut may be inside quoted text whose lines look like rows, so its
+    /// samples say nothing of the types either.
+    pub fn uncut(self) -> Self {
+        let ends = self.splits.first().zip(self.splits.last());
+        let whole = ends.map(|(first, last)| Split {
+            start: first.start,
+            end: last.end,
+        });
+        Self {
+            leaves: self.start_leaves.clone(),
+            splits: whole.into_iter().collect(),
+            ..self
+        }
     }
 
     /// The rows it may have.

@@ -29,7 +29,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
   {
     group: "Queries",
     rows: [
-      ["<code>WHERE</code>, <code>GROUP BY</code>, <code>HAVING</code>, <code>ORDER BY</code>, <code>LIMIT</code>, <code>DISTINCT</code>", EVERYWHERE],
+      ["<code>WHERE</code>, <code>GROUP BY</code>, <code>HAVING</code>, <code>ORDER BY</code> with <code>NULLS FIRST</code> or <code>LAST</code>, <code>LIMIT</code>, <code>DISTINCT</code>", EVERYWHERE],
       ["<code>WITH</code>, queries in <code>FROM</code>, <code>UNION</code>, <code>INTERSECT</code>, <code>EXCEPT</code>, <code>IN (SELECT …)</code>, and subqueries of one value", EVERYWHERE],
       ["<code>EXISTS</code>, and subqueries that refer to the outer row", ["yes", "soon", "soon"], "In the browser and on Cloudflare, only some forms run today."],
       ["More groups than fit in memory", ["yes", "no", "yes"], "They go to disk, or to R2 on Cloudflare."],
@@ -60,8 +60,9 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     group: "Window functions",
     rows: [
       ["<code>ROW_NUMBER</code>, <code>RANK</code>, <code>DENSE_RANK</code>, and <code>COUNT</code>, <code>SUM</code>, <code>AVG</code> with <code>ROWS</code> frames", EVERYWHERE],
+      ["<code>QUALIFY</code>", EVERYWHERE],
       ["<code>LAG</code>, <code>LEAD</code>, <code>FIRST_VALUE</code>, <code>LAST_VALUE</code>, <code>MIN</code>, <code>MAX</code>", EVERYWHERE, "Not of text."],
-      ["<code>NTILE</code>, <code>PERCENT_RANK</code>, <code>QUALIFY</code>, and <code>RANGE</code> frames by a distance", NOWHERE],
+      ["<code>NTILE</code>, <code>PERCENT_RANK</code>, and <code>RANGE</code> frames by a distance", NOWHERE],
     ],
   },
   {

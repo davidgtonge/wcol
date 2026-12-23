@@ -100,13 +100,13 @@ Refused:
 
 ### Window functions
 
-- Runs: `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`, also within expressions and over aggregates, `RANK() OVER (ORDER BY COUNT(*) DESC)`; any `ROWS` frame, and a `RANGE` frame from the partition's start to the current row or the partition's end.
-- Refused: `NTILE`, `NTH_VALUE`, `PERCENT_RANK` and `CUME_DIST`; `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `MIN` and `MAX` of a text; `SUM` and `AVG` of a `DECIMAL`; `DISTINCT`, `FILTER`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames and the `WINDOW` clause; `QUALIFY`, or a window in `WHERE`. For the last two, compute the window in a query in `FROM` and filter outside.
+- Runs: `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`, also within expressions and over aggregates, `RANK() OVER (ORDER BY COUNT(*) DESC)`; any `ROWS` frame, and a `RANGE` frame from the partition's start to the current row or the partition's end; `QUALIFY`.
+- Refused: `NTILE`, `NTH_VALUE`, `PERCENT_RANK` and `CUME_DIST`; `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `MIN` and `MAX` of a text; `SUM` and `AVG` of a `DECIMAL`; `DISTINCT`, `FILTER`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames and the `WINDOW` clause; a window in `WHERE`, for which write `QUALIFY`; `QUALIFY` by the alias of anything but a window or a group's value, or by an alias that is a column's name too, which DuckDB reads as the column.
 
 ### Aggregates, `ORDER BY` and `LIMIT`
 
-- Runs: any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `COUNT(DISTINCT x)` (in the browser, of one column a query) and, of numbers, `APPROX_COUNT_DISTINCT`; `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions; `HAVING`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`. NULLs sort last, with `DESC` too. Rows that `ORDER BY` leaves tied come in any order.
-- Refused: every other aggregate, such as `MEDIAN`, `STDDEV`, `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`; `SUM(DISTINCT x)`, `AVG(DISTINCT x)` and `COUNT(DISTINCT (a, b))`; `FILTER (WHERE …)`, for which write `SUM(CASE WHEN … THEN 1 ELSE 0 END)`; `GROUP BY ALL`, `ROLLUP`, `CUBE`, `GROUPING SETS` and `DISTINCT ON`; `HAVING` without `GROUP BY`; `NULLS FIRST`, `NULLS LAST` and `ORDER BY ALL`; a position after a `*`.
+- Runs: any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `COUNT(DISTINCT x)` (in the browser, of one column a query) and, of numbers, `APPROX_COUNT_DISTINCT`; `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions; `HAVING`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`. NULLs sort last, with `DESC` too, unless `NULLS FIRST` says otherwise. Rows that `ORDER BY` leaves tied come in any order.
+- Refused: every other aggregate, such as `MEDIAN`, `STDDEV`, `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`; `SUM(DISTINCT x)`, `AVG(DISTINCT x)` and `COUNT(DISTINCT (a, b))`; `FILTER (WHERE …)`, for which write `SUM(CASE WHEN … THEN 1 ELSE 0 END)`; `GROUP BY ALL`, `ROLLUP`, `CUBE`, `GROUPING SETS` and `DISTINCT ON`; `HAVING` without `GROUP BY`; `ORDER BY ALL`; a position after a `*`.
 
 `WHERE` reads the table's columns, not the aliases of `SELECT`. Where an alias and a column share a name, `ORDER BY` of the name alone and `HAVING` outside an aggregate read the alias, unless the query groups by that column. Everything else reads the column.
 

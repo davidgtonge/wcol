@@ -37,6 +37,7 @@ impl<'a> Branch<'a> {
             where_,
             group_by: mut keys,
             mut having,
+            qualify,
             mut order_by,
             offset,
             limit,
@@ -46,12 +47,11 @@ impl<'a> Branch<'a> {
         };
         let cut = limit.is_some() || offset.is_some();
         let ordinal = keys.iter().any(|key| matches!(key, Expr::Int(_)));
-        if cut || ordinal || !from.with.is_empty() {
+        if cut || ordinal || qualify.is_some() || !from.with.is_empty() {
             return None;
         }
         if distinct {
-            let keyless =
-                |item: &SelectItem<'_>| item.expr == Expr::Star || has_aggregate(&item.expr);
+            let keyless = |item: &SelectItem<'_>| item.expr.is_star() || has_aggregate(&item.expr);
             if !keys.is_empty() || having.is_some() || select.iter().any(keyless) {
                 return None;
             }

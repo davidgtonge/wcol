@@ -1174,3 +1174,40 @@ fn parse_exists_and_one_row() {
     assert_eq!(q.from.source, Source::OneRow);
     assert_eq!(q.select[0].alias, Some(Ident("n")));
 }
+
+/// Any word names a SELECT item after AS, and an aggregate's name is a column's unless called.
+#[test]
+fn keywords_name_columns() {
+    let q =
+        parse_sql_v0("SELECT COUNT(*) AS count, a AS end, b sum, max FROM t ORDER BY min").unwrap();
+    let aliases: Vec<_> = q.select.iter().map(|item| item.alias).collect();
+    let named = |name| Some(Ident(name));
+    assert_eq!(aliases, [named("count"), named("end"), named("sum"), None]);
+    assert_eq!(q.select[3].expr, Expr::Ident(Ident("max")));
+    assert_eq!(q.order_by[0].expr, Expr::Ident(Ident("min")));
+    assert!(parse_sql_v0("SELECT a end FROM t").is_err());
+    assert!(parse_sql_v0("SELECT a AS 1 FROM t").is_err());
+}
+
+#[test]
+fn nulls_sort_last_unless_said() {
+    let sql = "SELECT a FROM t ORDER BY a, b DESC, c NULLS FIRST, d DESC NULLS FIRST, e NULLS LAST";
+    let q = parse_sql_v0(sql).unwrap();
+    let order: Vec<_> = q
+        .order_by
+        .iter()
+        .map(|item| (item.desc, item.nulls_first))
+        .collect();
+    let [last, first] = [false, true];
+    assert_eq!(
+        order,
+        [
+            (false, last),
+            (true, last),
+            (false, first),
+            (true, first),
+            (false, last)
+        ]
+    );
+    assert!(parse_sql_v0("SELECT a FROM t ORDER BY a NULLS").is_err());
+}

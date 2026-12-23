@@ -127,6 +127,7 @@ fn place<'a>(
         let part = |&(own, desc): &(Ident<'a>, bool)| OrderItem {
             expr: Expr::Ident(own),
             desc,
+            nulls_first: false,
         };
         let window = Window {
             function: Expr::Call {
@@ -137,6 +138,7 @@ fn place<'a>(
             order: order[..upto].iter().map(part).collect(),
             frame: None,
             at_most: None,
+            alias: None,
         };
         ranked.push(SelectItem {
             expr: Expr::Window(Box::new(window)),

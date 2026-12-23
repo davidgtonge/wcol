@@ -127,23 +127,29 @@ export function jobSources(wasm: WcolStreamWasm, body: string): JobSources {
 export type IcebergRead = { path: string } | { path: string; offset: number; length: number };
 
 /**
- * What an Iceberg table's metadata says once `files` of it are read (its metadata file, its
+ * What an Iceberg table's metadata says to a job of `body` once `files` of it are read (its metadata file, its
  * manifest list, its manifests, its deleted rows): what to read next, in order, or the table,
- * which `JobPlanRequest.icebergTable` hands back, and its data files, the job's sources.
+ * which `JobPlanRequest.icebergTable` hands back, and its data files that may hold rows the job's
+ * query keeps, the job's sources.
  */
 export function readIcebergTable(
   wasm: WcolStreamWasm,
+  body: string,
   files: readonly Uint8Array[],
 ): { read: IcebergRead[] } | { table: string; files: string[] } {
-  const input = new Uint8Array(4 + files.reduce((n, file) => n + 4 + file.byteLength, 0));
+  const job = encoder.encode(body);
+  const input = new Uint8Array(8 + job.byteLength + files.reduce((n, file) => n + 4 + file.byteLength, 0));
   const view = new DataView(input.buffer);
-  view.setUint32(0, files.length, true);
-  let at = 4;
-  for (const file of files) {
-    view.setUint32(at, file.byteLength, true);
-    input.set(file, at + 4);
-    at += 4 + file.byteLength;
-  }
+  let at = 0;
+  const bytes = (value: Uint8Array) => {
+    view.setUint32(at, value.byteLength, true);
+    input.set(value, at + 4);
+    at += 4 + value.byteLength;
+  };
+  bytes(job);
+  view.setUint32(at, files.length, true);
+  at += 4;
+  for (const file of files) bytes(file);
   return JSON.parse(new TextDecoder().decode(callPlanner(wasm, "wcol_iceberg_table", input)));
 }
 

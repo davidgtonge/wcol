@@ -40,21 +40,18 @@ pub unsafe extern "C" fn wcol_job_sources(ptr: *const u8, len: u32) -> u32 {
     }
 }
 
-/// An Iceberg table's metadata files read so far, a `u32` count then each one's bytes, → what to
-/// read next, or the table ([`read_table`](crate::plan::iceberg_table::read_table)), as JSON at
+/// A job's JSON body as bytes, then its Iceberg table's metadata files read so far, a `u32` count
+/// then each one's bytes, → what to read next, or the table
+/// ([`read_table_wire`](crate::plan::iceberg_table::read_table_wire)), as JSON at
 /// [`wcol_plan_output_ptr`].
 #[no_mangle]
 pub unsafe extern "C" fn wcol_iceberg_table(ptr: *const u8, len: u32) -> u32 {
     if ptr.is_null() || len == 0 {
         return fail("empty table metadata request");
     }
-    let mut input = slice::from_raw_parts(ptr, len as usize);
-    let read = crate::plan::job_plan::take_byte_list(&mut input)
-        .and_then(|read| crate::plan::iceberg_table::read_table(&read));
-    match read {
-        Ok(read) => {
-            set_plan_output(crate::plan::iceberg_table::table_read_json(&read).into_bytes())
-        }
+    let input = slice::from_raw_parts(ptr, len as usize);
+    match crate::plan::iceberg_table::read_table_wire(input) {
+        Ok(read) => set_plan_output(read.into_bytes()),
         Err(err) => fail(err.context("iceberg table")),
     }
 }

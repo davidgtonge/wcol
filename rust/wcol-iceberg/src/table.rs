@@ -56,6 +56,34 @@ pub enum ColumnType {
     Other,
 }
 
+impl ColumnType {
+    /// The integer a column of the type stores for `bound`, a value as manifests hold one. None
+    /// for a type not stored as an integer, and for a value of the type the column had before
+    /// it was widened, unless that was an int.
+    pub(crate) fn integer(self, bound: &[u8]) -> Option<i64> {
+        let int = || Some(i64::from(i32::from_le_bytes(bound.try_into().ok()?)));
+        let long = || Some(i64::from_le_bytes(bound.try_into().ok()?));
+        match self {
+            Self::Int | Self::Date => int(),
+            Self::Long => long().or_else(int),
+            Self::Time
+            | Self::Timestamp
+            | Self::Timestamptz
+            | Self::TimestampNs
+            | Self::TimestamptzNs => long(),
+            Self::Boolean
+            | Self::Float
+            | Self::Double
+            | Self::Decimal { .. }
+            | Self::String
+            | Self::Uuid
+            | Self::Fixed(_)
+            | Self::Binary
+            | Self::Other => None,
+        }
+    }
+}
+
 impl Table {
     /// The table a metadata file, plain or gzipped, describes.
     pub fn parse(file: &[u8]) -> Result<Self, Error> {

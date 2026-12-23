@@ -334,7 +334,7 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
   let reducers: ReducerChoice;
   const planStartMs = Date.now();
   try {
-    const table = sources.iceberg && (await icebergTable(ctx.env, await ctx.wasm.load(), sources.iceberg));
+    const table = sources.iceberg && (await icebergTable(ctx.env, await ctx.wasm.load(), request.body, sources.iceberg));
     const pinned = { objects: await pinSources(ctx.env, table?.sources ?? sources.sources), icebergTable: table?.table };
     ({ prepared, reducers } = await planReducers(ctx, request, pinned, fingerprint));
   } catch (error) {

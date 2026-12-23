@@ -39,6 +39,8 @@ The sync budget is `WCOL_JOB_SYNC_MS` (10 s by default). With `0`, every job is 
 
 A job reads the snapshot that is current when it is submitted, to its end: its data files are pinned as any source is. Columns are matched to the files by field id, so a renamed column reads under its name now, and a column added after a file was written is NULL there. Rows deleted by deletion vectors or by position-delete files are left out; compacting the table still makes it faster to read. The coordinator reads the position-delete files, so where they are ZSTD, its Wasm needs that codec, as the nodes' does.
 
+A query of one table skips the data files its `WHERE` rules out by the least and greatest values the table's metadata gives, for integer, date, time and timestamp columns: it reads neither their footers nor their pages. A query with a subquery or a `JOIN` reads every file's footer, and skips by row group from there.
+
 WCOL refuses a table, saying why, rather than answer from part of it:
 
 - one with equality deletes, or with more than 4,194,304 rows deleted and not yet compacted away;

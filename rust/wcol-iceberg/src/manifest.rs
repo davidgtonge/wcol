@@ -1,6 +1,7 @@
 //! A snapshot's manifest list, and the files its manifests name.
 
 use crate::avro::{for_each_record, Record, Value};
+use crate::table::Column;
 use crate::Error::{self, Malformed, Unsupported};
 
 /// Field ids of a manifest list's records.
@@ -21,6 +22,8 @@ mod entry {
     pub const FORMAT: i32 = 101;
     pub const RECORDS: i32 = 103;
     pub const LENGTH: i32 = 104;
+    pub const LOWER_BOUNDS: [i32; 3] = [125, 126, 127];
+    pub const UPPER_BOUNDS: [i32; 3] = [128, 129, 130];
     pub const KEY_METADATA: i32 = 131;
     pub const CONTENT: i32 = 134;
     pub const REFERENCED_FILE: i32 = 143;
@@ -68,6 +71,9 @@ pub struct DataFile {
     pub records: u64,
     /// When its rows were added: only deletes of this sequence number or a later one apply.
     pub sequence_number: i64,
+    /// By field id, the least and greatest values its rows may hold of the columns asked for
+    /// ([`TableFiles::read`]), where it is known: NULLs aside, and as the column's integers.
+    pub ranges: Vec<(i32, (i64, i64))>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,9 +131,19 @@ impl DeleteFile {
 }
 
 impl TableFiles {
-    /// Add the live files `manifest`, whose bytes are `bytes`, names.
-    pub fn read(&mut self, manifest: &Manifest, bytes: &[u8]) -> Result<(), Error> {
-        for_each_record(bytes, &entry::ALL, |record| {
+    /// Add the live files `manifest`, whose bytes are `bytes`, names, with the ranges of
+    /// `ranged`'s columns.
+    pub fn read(
+        &mut self,
+        manifest: &Manifest,
+        bytes: &[u8],
+        ranged: &[&Column],
+    ) -> Result<(), Error> {
+        let mut wanted = entry::ALL.to_vec();
+        if !ranged.is_empty() {
+            wanted.extend(entry::LOWER_BOUNDS.iter().chain(&entry::UPPER_BOUNDS));
+        }
+        for_each_record(bytes, &wanted, |record| {
             let inherits = match record.long(entry::STATUS)? {
                 Some(0) => false,
                 Some(1) => true,
@@ -144,11 +160,17 @@ impl TableFiles {
             let Some(Value::Record(file)) = record.get(entry::DATA_FILE) else {
                 return Err(Malformed("a manifest entry without a file"));
             };
-            self.add(file, sequence_number, manifest.deletes)
+            self.add(file, sequence_number, manifest.deletes, ranged)
         })
     }
 
-    fn add(&mut self, file: &Record<'_>, sequence_number: i64, deletes: bool) -> Result<(), Error> {
+    fn add(
+        &mut self,
+        file: &Record<'_>,
+        sequence_number: i64,
+        deletes: bool,
+        ranged: &[&Column],
+    ) -> Result<(), Error> {
         if file.get(entry::KEY_METADATA).is_some() {
             return Err(Unsupported("encrypted files".into()));
         }
@@ -166,6 +188,10 @@ impl TableFiles {
                 length,
                 records,
                 sequence_number,
+                ranges: ranged
+                    .iter()
+                    .filter_map(|column| Some((column.id, range(file, column)?)))
+                    .collect(),
             }),
             (1, "parquet" | "puffin") => self.deletes.push(DeleteFile {
                 path,
@@ -179,6 +205,26 @@ impl TableFiles {
         }
         Ok(())
     }
+}
+
+/// The least and greatest values `file` may hold of `column`, if its writer said.
+fn range(file: &Record<'_>, column: &Column) -> Option<(i64, i64)> {
+    let bound = |[bounds, key, value]: [i32; 3]| {
+        let Value::Array(bounds) = file.get(bounds)? else {
+            return None;
+        };
+        let bounds = bounds.iter().filter_map(|bound| match bound {
+            Value::Record(bound) => Some(bound),
+            _ => None,
+        });
+        let of_column = |bound: &&Record<'_>| matches!(bound.get(key), Some(Value::Long(id)) if *id == i64::from(column.id));
+        match bounds.into_iter().find(of_column)?.get(value)? {
+            Value::Bytes(value) => column.column_type.integer(value),
+            _ => None,
+        }
+    };
+    let range = (bound(entry::LOWER_BOUNDS)?, bound(entry::UPPER_BOUNDS)?);
+    (range.0 <= range.1).then_some(range)
 }
 
 /// How a file of deleted positions holds them.

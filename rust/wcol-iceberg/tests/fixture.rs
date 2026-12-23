@@ -19,18 +19,24 @@ fn a_table_gives_the_columns_and_live_files_pyiceberg_does() {
     let table = Table::parse(&read("metadata.json")).unwrap();
     assert_eq!(Table::parse(&read("metadata.json.gz")).unwrap(), table);
     let columns = columns(&table.schema).unwrap();
-    let columns: Vec<_> = (columns.iter())
+    let names: Vec<_> = (columns.iter())
         .map(|column| (column.id, column.name.as_str()))
         .collect();
-    assert_eq!(columns, [(1, "id"), (2, "user_name"), (3, "country")]);
+    assert_eq!(names, [(1, "id"), (2, "user_name"), (3, "country")]);
 
     let mut files = TableFiles::default();
     for manifest in manifests(&at(&table.manifest_list.unwrap())).unwrap() {
         let bytes = at(&manifest.path);
         assert_eq!(manifest.length, bytes.len() as u64);
-        files.read(&manifest, &bytes).unwrap();
+        files.read(&manifest, &bytes, &[&columns[0]]).unwrap();
     }
     assert_eq!(files.deletes, []);
+    let mut ranges: Vec<_> = files.data.iter().flat_map(|file| &file.ranges).collect();
+    ranges.sort();
+    assert_eq!(
+        ranges,
+        [&(1, (100, 199)), &(1, (200, 299)), &(1, (300, 399))]
+    );
     let mut data: Vec<_> = (files.data.iter())
         .map(|file| serde_json::json!([file.path, file.length, file.records]))
         .collect();

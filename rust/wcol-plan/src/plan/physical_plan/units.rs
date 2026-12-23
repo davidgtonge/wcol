@@ -50,7 +50,13 @@ pub(super) fn resolve(
         .collect();
     let mut kept: Vec<_> = groups
         .iter()
-        .filter(|(_, _, chunks)| !no_row_can_pass(&plan.filter, chunks))
+        .filter(|(_, _, chunks)| {
+            let range_of = |column| {
+                let mut chunks = chunks.iter();
+                chunks.find(|chunk| chunk.column == column)?.int_range
+            };
+            !no_row_can_pass(&plan.filter, &range_of)
+        })
         .collect();
     if kept.is_empty() {
         // Every row group was pruned. Keep one so the plan still has a scan, and the query
@@ -105,21 +111,19 @@ pub(super) fn units_read(plan: &WcolLogicalPlan, units: &[Unit]) -> usize {
     units.len().min(short + 1)
 }
 
-/// No row of the row group whose `chunks` these are can pass every predicate, by the footer
-/// bounds of the columns they test ([`Predicate::may_pass_int_range`]): an OR, none of its
-/// branches.
-pub(super) fn no_row_can_pass(predicates: &[Predicate], chunks: &[&ChunkMeta]) -> bool {
+/// No row can pass every predicate, of rows whose columns hold integers in the ranges `range_of`
+/// knows ([`Predicate::may_pass_int_range`]): an OR, none of its branches.
+pub(crate) fn no_row_can_pass(
+    predicates: &[Predicate],
+    range_of: &dyn Fn(u32) -> Option<(i64, i64)>,
+) -> bool {
     predicates.iter().any(|predicate| {
         if let Predicate::Or(branches) = predicate {
             return branches
                 .iter()
-                .all(|branch| no_row_can_pass(branch, chunks));
+                .all(|branch| no_row_can_pass(branch, range_of));
         }
-        let column = predicate.column();
-        chunks
-            .iter()
-            .find(|chunk| chunk.column == column)
-            .and_then(|chunk| chunk.int_range)
+        range_of(predicate.column())
             .is_some_and(|(min, max)| !predicate.may_pass_int_range(min, max))
     })
 }

@@ -91,6 +91,24 @@ describe("a job over an Iceberg table", () => {
     assert.ok(asked.includes("/lake/v1/config?warehouse=w"));
   });
 
+  it("reads only the data files its filter may pass", { timeout: 60_000 }, async () => {
+    const bucket = lake();
+    const read = new Set<string>();
+    const get = bucket.get.bind(bucket);
+    bucket.get = (key, options) => {
+      if (/\/data\/.*\.parquet$/.test(key)) read.add(key);
+      return get(key, options);
+    };
+    const jobs = cluster({ R2_LAKE: bucket });
+    for (const [index, [where, rows, files]] of ([["id >= 300", 100, 1], ["id > 1000", 0, 0], ["id >= 199", 201, 3]] as const).entries()) {
+      read.clear();
+      const answer = await jobs.submit(job(`skipping-${index}`, `SELECT COUNT(*) FROM t WHERE ${where}`));
+      assert.equal(answer.status, 200, JSON.stringify(answer.body).slice(0, 500));
+      assert.equal(Number((answer.body.rows as unknown[][])[0]![0]), rows, where);
+      assert.equal(read.size, files, where);
+    }
+  });
+
   it("leaves out deleted rows, in each graph of a job of steps", { timeout: 60_000 }, async () => {
     const jobs = cluster();
     const ids = Array.from({ length: 300 }, (_, i) => i + 100).filter((id) => id !== 150 && !deletedIds.includes(id));

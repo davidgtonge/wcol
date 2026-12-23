@@ -3664,8 +3664,9 @@ fn iceberg_answer(table: &str, data: &[Vec<u8>], sql: &str, nodes: u32) -> serde
 }
 
 /// The table whose metadata file is `metadata`, and its data files, of those PyIceberg wrote
-/// (`tests/fixtures/iceberg/make.py`), and the ids it deletes in `deletes/`.
-fn iceberg_fixture(metadata: &str) -> (String, Vec<Vec<u8>>, Vec<i64>) {
+/// (`tests/fixtures/iceberg/make.py`), as a job of `sql` reads them, and the ids it deletes in
+/// `deletes/`.
+fn iceberg_fixture(metadata: &str, sql: Option<&str>) -> (String, Vec<Vec<u8>>, Vec<i64>) {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/iceberg");
     let read = |name: &str| std::fs::read(fixtures.join(name)).unwrap();
     let expected: serde_json::Value = serde_json::from_slice(&read("expected.json")).unwrap();
@@ -3678,7 +3679,7 @@ fn iceberg_fixture(metadata: &str) -> (String, Vec<Vec<u8>>, Vec<i64>) {
     let mut metadata = vec![read(metadata)];
     let (table, files) = loop {
         let so_far: Vec<&[u8]> = metadata.iter().map(Vec::as_slice).collect();
-        match read_table(&so_far).unwrap() {
+        match read_table(sql, &so_far).unwrap() {
             TableRead::Next(files) => metadata.extend(files.iter().map(part)),
             TableRead::Whole { table, files } => break (table, files),
         }
@@ -3694,7 +3695,7 @@ fn iceberg_fixture(metadata: &str) -> (String, Vec<Vec<u8>>, Vec<i64>) {
 /// Ids 100 to 399 but 150, a column renamed and one added after the file of 200 to 299.
 #[test]
 fn an_iceberg_table_of_renamed_and_added_columns_answers() {
-    let (schema, data, _) = iceberg_fixture("metadata.json");
+    let (schema, data, _) = iceberg_fixture("metadata.json", None);
     let ids = || (100..400).filter(|id| *id != 150);
     for nodes in [1, 2, 3] {
         let rows = |sql: &str| iceberg_answer(&schema, &data, sql, nodes);
@@ -3725,7 +3726,7 @@ fn an_iceberg_table_of_renamed_and_added_columns_answers() {
 /// from before the rows were added, which deletes none.
 #[test]
 fn an_iceberg_table_answers_without_its_deleted_rows() {
-    let (table, data, deleted) = iceberg_fixture("deletes/metadata.json");
+    let (table, data, deleted) = iceberg_fixture("deletes/metadata.json", None);
     assert_eq!(deleted.len(), 18);
     let ids: Vec<i64> = (100..400)
         .filter(|id| *id != 150 && !deleted.contains(id))
@@ -3741,6 +3742,65 @@ fn an_iceberg_table_answers_without_its_deleted_rows() {
         assert_eq!(rows("SELECT id FROM t ORDER BY id"), serde_json::json!(all));
         let some = "SELECT COUNT(*) FROM (SELECT id FROM t LIMIT 250)";
         assert_eq!(rows(some), serde_json::json!([[250]]));
+    }
+}
+
+/// A query reads the data files whose ranges its filter may pass, and answers as over them all.
+#[test]
+fn an_iceberg_table_is_read_without_the_files_a_filter_rules_out() {
+    let (whole, all, _) = iceberg_fixture("deletes/metadata.json", None);
+    let cases = [
+        ("SELECT COUNT(*), SUM(id) FROM t WHERE id >= 300", 1),
+        ("SELECT COUNT(*) FROM t WHERE id = 250 OR id < 110", 2),
+        (
+            "SELECT id FROM t WHERE id IN (101, 104, 399) ORDER BY id",
+            2,
+        ),
+        (
+            "SELECT id FROM t WHERE id > 290 ORDER BY id DESC LIMIT 3",
+            2,
+        ),
+        (
+            "SELECT COUNT(*), MAX(id) FROM (SELECT id FROM t WHERE id < 200)",
+            1,
+        ),
+        (
+            "SELECT COUNT(*), MAX(id), MIN(user_name) FROM t WHERE id > 1000",
+            0,
+        ),
+        ("SELECT id FROM t WHERE id > 1000", 0),
+        (
+            "SELECT COUNT(*) FROM t WHERE id > 1000 OR country = 'GB'",
+            3,
+        ),
+        ("SELECT COUNT(*) FROM t WHERE NOT id < 300", 1),
+        ("SELECT COUNT(*) FROM t WHERE country IS NULL", 3),
+        // Each reads the table more than once.
+        (
+            "WITH n AS (SELECT user_name, COUNT(*) AS c FROM t GROUP BY user_name) \
+             SELECT COUNT(*), SUM(c) FROM t JOIN n ON t.user_name = n.user_name WHERE id >= 300",
+            3,
+        ),
+        (
+            "SELECT COUNT(*) FROM t WHERE id >= 300 AND id > (SELECT AVG(id) FROM t)",
+            3,
+        ),
+        (
+            "SELECT COUNT(*) FROM t AS a JOIN t AS b ON a.id = b.id WHERE a.id >= 300",
+            3,
+        ),
+        (
+            "SELECT COUNT(*) FROM t WHERE id >= 300 UNION ALL SELECT COUNT(*) FROM t",
+            3,
+        ),
+    ];
+    for (sql, files) in cases {
+        let (table, data, _) = iceberg_fixture("deletes/metadata.json", Some(sql));
+        assert_eq!(data.len(), files, "{sql}");
+        for nodes in [1, 3] {
+            let answer = iceberg_answer(&table, &data, sql, nodes);
+            assert_eq!(answer, iceberg_answer(&whole, &all, sql, nodes), "{sql}");
+        }
     }
 }
 

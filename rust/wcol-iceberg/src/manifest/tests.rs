@@ -109,7 +109,7 @@ fn read(deletes: bool, files: &[File]) -> Result<TableFiles, Error> {
         deletes,
     };
     let mut read = TableFiles::default();
-    read.read(&manifest, &manifest_of(files))?;
+    read.read(&manifest, &manifest_of(files), &[])?;
     Ok(read)
 }
 
@@ -189,7 +189,7 @@ fn a_manifest_cut_short_or_damaged_is_an_error_and_never_a_panic() {
     };
     let read = |bytes: &[u8]| {
         let mut files = TableFiles::default();
-        files.read(&manifest, bytes).map(|()| files.data.len())
+        files.read(&manifest, bytes, &[]).map(|()| files.data.len())
     };
     assert_eq!(read(&whole), Ok(2));
     // Cut right after the header it is a file of no blocks, which Avro allows.

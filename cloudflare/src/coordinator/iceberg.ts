@@ -87,10 +87,11 @@ async function metadataLocation(catalog: IcebergCatalog, token: string, name: Ic
 }
 
 /**
- * Table `name` as of its current snapshot (`table`, the planner's own text) and its data files.
+ * Table `name` as of its current snapshot (`table`, the planner's own text) and its data files
+ * that a job of `body` reads.
  * They are read once per job: what follows plans and runs from these.
  */
-export async function icebergTable(env: GraphJobEnv, wasm: WcolStreamWasm, name: IcebergName): Promise<{ table: string; sources: JobSourceLocation[] }> {
+export async function icebergTable(env: GraphJobEnv, wasm: WcolStreamWasm, body: string, name: IcebergName): Promise<{ table: string; sources: JobSourceLocation[] }> {
   const catalog = icebergCatalog(env, name.catalog);
   const secret = `WCOL_ICEBERG_TOKEN_${name.catalog.toUpperCase()}`;
   const token = (env as Readonly<Record<string, unknown>>)[secret];
@@ -114,7 +115,7 @@ export async function icebergTable(env: GraphJobEnv, wasm: WcolStreamWasm, name:
 
   const metadata: Uint8Array[] = [await read({ path: await metadataLocation(catalog, token, name) })];
   for (;;) {
-    const table = readIcebergTable(wasm, metadata);
+    const table = readIcebergTable(wasm, body, metadata);
     if ("table" in table) return { table: table.table, sources: table.files.map((path) => fileLocation(catalog, path)) };
     metadata.push(...(await Promise.all(table.read.map(read))));
   }

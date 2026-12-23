@@ -86,6 +86,15 @@ impl JobRequest {
         }
     }
 
+    /// Its query; none for an export of its whole table.
+    pub fn sql(&self) -> Option<&str> {
+        match self {
+            JobRequest::Json { sql, .. } => Some(sql),
+            JobRequest::CreateModel { query_sql, .. } => Some(query_sql),
+            JobRequest::Parquet { sql, .. } => sql.as_deref(),
+        }
+    }
+
     pub fn idempotency_key(&self) -> Option<&str> {
         match self {
             JobRequest::Json {

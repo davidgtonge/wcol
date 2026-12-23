@@ -1,7 +1,6 @@
-/** The site's pages, but for the home page (home.ts) and Scaling (scaling.ts). */
+/** The site's pages, but for the home page (home.ts) and Benchmarks (benchmarks.ts). */
 
 import { shellHtml } from "../src/browser/highlight.ts";
-import { type BenchRow, type BenchRun, geomean, ratioChart, timingsTable, totalSeconds } from "./bench.ts";
 
 export const GITHUB = "https://github.com/davidgtonge/wcol";
 export const MAIN = `${GITHUB}/blob/main`;
@@ -11,12 +10,10 @@ const NAV = [
   ["/playground/", "Playground"],
   ["/how-it-works/", "How it works"],
   ["/benchmarks/", "Benchmarks"],
-  ["/scaling/", "Scaling"],
   ["/docs/", "Docs"],
 ] as const;
 
 type Route = (typeof NAV)[number][0];
-type Runs = { readonly x86: BenchRun; readonly arm: BenchRun };
 
 function nav(current: Route): string {
   const links = NAV.map(([href, label]) => `<a href="${href}"${href === current ? ' aria-current="page"' : ""}>${label}</a>`);
@@ -59,11 +56,9 @@ export function playground(app: string): string {
     .replace(/<title>.*<\/title>/, "<title>Playground · WCOL</title>");
 }
 
-const runLink = (run: string, text: string) => `<a href="${GITHUB}/actions/runs/${run}">${text}</a>`;
-
 export const LATEST = `${GITHUB}/releases/latest/download`;
 
-const snippet = (commands: string) => `<div class="snippet"><pre><code>${shellHtml(commands)}</code></pre></div>`;
+export const snippet = (commands: string) => `<div class="snippet"><pre><code>${shellHtml(commands)}</code></pre></div>`;
 
 export const QUICKSTART = snippet(`curl -L ${LATEST}/wcol-linux-$(uname -m).tar.gz |
   tar xz
@@ -98,47 +93,6 @@ export function howItWorks(diagram: string): string {
 </ul>
 
 <p>Read more in the <a href="${MAIN}/docs/architecture.md">architecture document</a> and the <a href="${GITHUB}/tree/main/docs/diary">notes on what we tried</a>.</p>`;
-}
-
-const ratioText = (rows: readonly BenchRow[]) => `${geomean(rows).toFixed(2)}×`;
-
-export function benchmarks({ x86, arm }: Runs): string {
-  const row = (arch: string, run: BenchRun) =>
-    `<tr><td>${arch} (${run.cpu})</td><td>${totalSeconds(run, "wcolMs")}</td><td>${totalSeconds(run, "duckdbMs")}</td><td>${ratioText(run.rows)}</td><td>${run.rows.filter((r) => r.ratio < 1).length} of ${run.rows.length}</td></tr>`;
-  const matched = (run: BenchRun) => run.rows.filter((r) => r.matched);
-  const slower = x86.rows.filter((r) => r.ratio > 1).map((r) => r.query);
-  return `<h1>Benchmarks</h1>
-<p>ClickBench is 43 analytical queries over a table of 100 million page views. We run them in CI on its single 14.8 GB Parquet file. These are our own runs, not ClickBench results.</p>
-
-<h2>Against DuckDB 2.0.1</h2>
-<div class="scroll"><table>
-<thead><tr><th>CPU</th><th>WCOL</th><th>DuckDB</th><th>WCOL / DuckDB</th><th>WCOL faster on</th></tr></thead>
-<tbody>${row("x86-64", x86)}${row("arm64", arm)}</tbody>
-</table></div>
-<p>The ratio is the geometric mean over the queries, with 10 ms added to each time, as ClickBench does. Each engine had 4 threads and 12 GiB of memory on a 4-vCPU GitHub machine. Times are the fastest of five runs, with the file's footer already read.</p>
-<p>WCOL's answers matched DuckDB's on ${matched(x86).length} queries. Q17 has a <code>LIMIT</code> without an <code>ORDER BY</code>, so it has many right answers and was only timed. It is also WCOL's largest lead: without it the ratios are ${ratioText(matched(x86))} and ${ratioText(matched(arm))}.</p>
-<p>From ${runLink(x86.run, "this CI run")} of commit <a href="${GITHUB}/commit/${x86.commit}">${x86.commit}</a>. The numbers are in <a href="${MAIN}/docs/results/${x86.file}">one CSV file</a>.</p>
-
-<h2>Query by query</h2>
-<figure>
-${ratioChart(x86, arm)}
-<figcaption>WCOL's time over DuckDB's, on a log scale. Dots left of 1× are queries where WCOL was faster. Filled dots are x86-64, hollow ones arm64. On x86-64, DuckDB was faster on ${slower.join(", ")}.</figcaption>
-</figure>
-<details>
-<summary>All timings, in milliseconds</summary>
-<div class="scroll">${timingsTable(x86, arm)}</div>
-</details>
-
-<h2>With less memory</h2>
-<p>On 20 December an older build ran the same queries with 1 GiB for each engine. Both finished all 43, and WCOL took 0.64× DuckDB's time on x86-64 and 0.65× on arm64. With 0.5 GiB WCOL refused 6 of the queries, and with 0.25 GiB it refused 28, because they need more than that to start. GitHub marks ${runLink("50595273163", "the run")} as failed for that reason.</p>
-
-<h2>Against ClickHouse</h2>
-<p>ClickHouse is faster. On 19 December we ran ClickHouse 27.1 and an older WCOL build on the same machines. WCOL took 2.0× ClickHouse's time on x86-64 and 1.6× on arm64, and was slower on 41 and 39 of the 43 queries. It is furthest behind on queries with many groups and on exact distinct counts. <a href="${MAIN}/docs/benchmarks.md#against-clickhouse-in-a-lab-run">Setup and results</a>.</p>
-
-<h2>Run it yourself</h2>
-<p>In a copy of the repository, with Rust, Node and the DuckDB command line installed, after <code>npm ci</code>:</p>
-${snippet(`curl -O https://datasets.clickhouse.com/hits_compatible/hits.parquet
-RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 npx tsx scripts/native-vs-duckdb.ts hits.parquet`)}`;
 }
 
 export function docs(): string {

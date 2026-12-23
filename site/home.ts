@@ -1,8 +1,7 @@
 /** The home page: what WCOL is good at, each point with its evidence, and the downloads. */
 
-import { type BenchRun, totalSeconds } from "./bench.ts";
 import { GITHUB, LATEST, MAIN, QUICKSTART } from "./pages.ts";
-import { bestScored, type Cell, cellAt, daysOf, type Engine, ENGINES, type Grid, middleStartup, NAME } from "./scaling.ts";
+import { type BenchRun, bestScored, type Cell, cellAt, daysOf, type Engine, ENGINES, type Grid, middleStartup, NAME, totalSeconds } from "./results.ts";
 
 const DOWNLOADS = [
   ["wcol-linux-x86_64.tar.gz", "Linux x64"],
@@ -54,7 +53,7 @@ ${[
   point(
     `Starts in ${startup("wcol")} seconds`,
     `DuckDB takes ${startup("duckdb")}&nbsp;s and ClickHouse ${startup("clickhouse")}&nbsp;s. By ClickBench's cold score, which counts starting up, WCOL came first at every size we tested.`,
-    "/scaling/#startup",
+    "/benchmarks/#startup",
     "Startup and cold times",
   ),
   point(
@@ -77,7 +76,7 @@ ${[
 <figure class="race">
 ${race("With 2 GiB of memory", little!, longest)}
 ${race("With 32 GiB of memory", plenty!, longest)}
-<figcaption>Total time for ClickBench's 43 queries over 100 million rows, on 6 cores. Shorter is faster. Measured on ${daysOf(little!)}. With plenty of memory, ClickHouse is the fastest of the three. <a href="/scaling/">See all the scaling charts</a>.</figcaption>
+<figcaption>Total time for ClickBench's 43 queries over 100 million rows, on 6 cores. Shorter is faster. Measured on ${daysOf(little!)}. With plenty of memory, ClickHouse is the fastest of the three. <a href="/benchmarks/#one-machine">See all the scaling charts</a>.</figcaption>
 </figure>
 
 <h2>Try it</h2>

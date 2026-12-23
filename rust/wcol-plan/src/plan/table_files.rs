@@ -220,8 +220,10 @@ mod tests {
     fn file(leaves: Vec<Leaf>) -> Plan {
         Plan {
             rows: 0,
+            field_ids: vec![None; leaves.len()],
             leaves,
             row_groups: Vec::new(),
+            deleted: Vec::new(),
             chunks: Vec::new(),
             min_bytes: Vec::new(),
             max_bytes: Vec::new(),

@@ -51,7 +51,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use wcol::alloc_track;
 use wcol::footer_cache::{FooterCache, FOOTER_CACHE_BYTES};
@@ -69,10 +68,21 @@ const ROW_CAP: u32 = 100_000;
 /// How often the counted run samples the process's memory.
 const SAMPLE_EVERY: Duration = Duration::from_millis(1);
 
-#[derive(Deserialize)]
 struct Query {
     name: String,
     sql: String,
+}
+
+impl Query {
+    /// A line of stdin: `{"name": …, "sql": …}`.
+    fn parse(line: &str) -> Option<Self> {
+        let query: Value = serde_json::from_str(line).ok()?;
+        let field = |name: &str| Some(query.get(name)?.as_str()?.to_owned());
+        Some(Self {
+            name: field("name")?,
+            sql: field("sql")?,
+        })
+    }
 }
 
 struct Args {
@@ -166,7 +176,7 @@ fn main() {
         .lines()
         .map(|input| input.expect("stdin"))
         .filter(|input| !input.trim().is_empty())
-        .map(|input| serde_json::from_str(&input).expect("a {name, sql} line"))
+        .map(|input| Query::parse(&input).expect("a {name, sql} line"))
         .collect();
     // Every query's counted run comes first: once counting stops, it cannot start again.
     let counted: Vec<_> = queries

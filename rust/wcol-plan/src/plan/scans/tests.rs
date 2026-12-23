@@ -46,6 +46,7 @@ fn sample_meta() -> ParquetMetadataCatalog {
                     chunk(0, 1, 128),
                     chunk(1, 1, 192),
                 ],
+                deleted: Vec::new(),
             }],
         }],
     }
@@ -158,6 +159,7 @@ fn scan_of(source: u16, groups: std::ops::Range<u32>, fetches: &[&[u32]]) -> Sca
                 row_group,
                 rows: 50,
                 chunks: vec![chunk.clone()],
+                deleted: Default::default(),
             })
             .collect(),
         fetches: fetches
@@ -479,6 +481,7 @@ fn top_k_scan(keys: Vec<SortKey>) -> ScanProgram {
             row_group,
             rows: 10,
             chunks: vec![chunk(0), chunk(1)],
+            deleted: Default::default(),
         })
         .collect();
     let unit = |id, row_groups: &[u32]| ClaimUnit {
@@ -528,6 +531,7 @@ fn bounded_objects() -> Vec<ParquetObject> {
             chunks: (0..4)
                 .flat_map(|g| [chunk(0, g, Some((0, 9))), chunk(1, g, ranges[g as usize])])
                 .collect(),
+            deleted: Vec::new(),
         })
         .collect()
 }

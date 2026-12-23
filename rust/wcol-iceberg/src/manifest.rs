@@ -113,6 +113,17 @@ pub fn manifests(list: &[u8]) -> Result<Vec<Manifest>, Error> {
     Ok(manifests)
 }
 
+impl DeleteFile {
+    /// Whether it may delete rows of `file`.
+    pub fn applies(&self, file: &DataFile) -> bool {
+        let named = match &self.deletes {
+            Deletes::Positions { data_file } => data_file.as_ref(),
+            Deletes::Vector { data_file, .. } => Some(data_file),
+        };
+        file.sequence_number <= self.sequence_number && named.is_none_or(|path| *path == file.path)
+    }
+}
+
 impl TableFiles {
     /// Add the live files `manifest`, whose bytes are `bytes`, names.
     pub fn read(&mut self, manifest: &Manifest, bytes: &[u8]) -> Result<(), Error> {

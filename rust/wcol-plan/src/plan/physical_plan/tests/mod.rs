@@ -57,6 +57,7 @@ pub(super) fn catalog(chunks: Vec<ChunkMeta>) -> ParquetMetadataCatalog {
             objects: vec![ParquetObject {
                 object_id: "respondents.parquet".into(),
                 chunks,
+                deleted: Vec::new(),
             }],
         }],
         leaf_physical: Vec::new(),
@@ -176,6 +177,7 @@ pub(super) fn split_catalog(parts: u32, groups: u32) -> ParquetMetadataCatalog {
             chunks: (0..groups)
                 .map(|group| chunk(0, group, 4 + u64::from(group) * 1000, 900))
                 .collect(),
+            deleted: Vec::new(),
         })
         .collect();
     meta

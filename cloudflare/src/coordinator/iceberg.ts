@@ -5,7 +5,7 @@
  * a job names a catalog, never a URL, a token or a bucket of its own.
  */
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
-import { type IcebergName, type JobSourceLocation, readIcebergTable } from "../../../src/runtime/coordinator/plan-dispatch.ts";
+import { type IcebergName, type IcebergRead, type JobSourceLocation, readIcebergTable } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { sourceBucket } from "../node/node.ts";
@@ -25,7 +25,7 @@ type R2Location = Extract<JobSourceLocation, { bucket: string }>;
 const CATALOG_TIMEOUT_MS = 15_000;
 /** Metadata files read at once. */
 const METADATA_READS = 16;
-/** Metadata one table may have: it is held in memory while its files are listed. */
+/** Metadata one table may have, its deleted rows included: it is held in memory while its files are listed. */
 const METADATA_MAX_BYTES = 48 * 1024 * 1024;
 
 /** The catalog this deployment calls `name`. A setting it cannot read fails the job, naming it. */
@@ -87,10 +87,10 @@ async function metadataLocation(catalog: IcebergCatalog, token: string, name: Ic
 }
 
 /**
- * The columns (`schema`, the planner's own text) and data files of the current snapshot of
- * table `name`. They are read once per job: what follows plans and runs from these.
+ * Table `name` as of its current snapshot (`table`, the planner's own text) and its data files.
+ * They are read once per job: what follows plans and runs from these.
  */
-export async function icebergTable(env: GraphJobEnv, wasm: WcolStreamWasm, name: IcebergName): Promise<{ schema: string; sources: JobSourceLocation[] }> {
+export async function icebergTable(env: GraphJobEnv, wasm: WcolStreamWasm, name: IcebergName): Promise<{ table: string; sources: JobSourceLocation[] }> {
   const catalog = icebergCatalog(env, name.catalog);
   const secret = `WCOL_ICEBERG_TOKEN_${name.catalog.toUpperCase()}`;
   const token = (env as Readonly<Record<string, unknown>>)[secret];
@@ -98,12 +98,13 @@ export async function icebergTable(env: GraphJobEnv, wasm: WcolStreamWasm, name:
 
   let held = 0;
   const limit = createLimiter(METADATA_READS);
-  const read = (path: string) =>
+  const read = (file: IcebergRead) =>
     limit(async () => {
-      const { bucket, key } = fileLocation(catalog, path);
-      const object = await sourceBucket(env, bucket).get(key);
+      const { bucket, key } = fileLocation(catalog, file.path);
+      const range = "offset" in file ? { offset: file.offset, length: file.length } : undefined;
+      const object = await sourceBucket(env, bucket).get(key, range && { range });
       if (!object || object.body === null) throw new WcolError("bad_input", `object not found: ${bucket}/${key}`);
-      held += object.size ?? 0;
+      held += range?.length ?? object.size ?? 0;
       if (held > METADATA_MAX_BYTES) {
         await object.body?.cancel();
         throw new WcolError("refused", `an Iceberg table's metadata is more than ${METADATA_MAX_BYTES} bytes`);
@@ -111,10 +112,10 @@ export async function icebergTable(env: GraphJobEnv, wasm: WcolStreamWasm, name:
       return new Uint8Array(await object.arrayBuffer());
     });
 
-  const metadata: Uint8Array[] = [await read(await metadataLocation(catalog, token, name))];
+  const metadata: Uint8Array[] = [await read({ path: await metadataLocation(catalog, token, name) })];
   for (;;) {
     const table = readIcebergTable(wasm, metadata);
-    if ("schema" in table) return { schema: table.schema, sources: table.files.map((path) => fileLocation(catalog, path)) };
+    if ("table" in table) return { table: table.table, sources: table.files.map((path) => fileLocation(catalog, path)) };
     metadata.push(...(await Promise.all(table.read.map(read))));
   }
 }

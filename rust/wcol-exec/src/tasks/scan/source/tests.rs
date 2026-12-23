@@ -221,6 +221,7 @@ fn a_bound_passes_over_the_row_groups_its_column_bounds_exclude() {
             row_group: g as u32,
             rows: 10,
             chunks: vec![chunk(4, None), chunk(7, range)],
+            deleted: Default::default(),
         })
         .collect();
     let mut skipping = Skipping::new(&groups, &[4, 7], 8);

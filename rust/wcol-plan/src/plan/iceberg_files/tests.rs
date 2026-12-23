@@ -38,6 +38,7 @@ fn file(leaves: Vec<(Option<i32>, Leaf)>) -> Plan {
         min_bytes: bounds.clone(),
         max_bytes: bounds,
         leaves,
+        deleted: Vec::new(),
     }
 }
 

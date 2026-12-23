@@ -31,7 +31,7 @@ use wcol_exec::transport::stream_pool::{
 };
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
-use wcol_plan::plan::iceberg_table::{read_table, schema_columns, TableRead};
+use wcol_plan::plan::iceberg_table::{read_table, IcebergTable, MetadataFile, TableRead};
 use wcol_plan::plan::job_plan::{job_sources, plan_job, plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::{
     concat_program_from_footers, ExecutionPlan, ExecutionTask, RootOutputKind, TaskProgram,
@@ -1057,7 +1057,7 @@ fn full_hits_plans_within_256_mib() {
             batch_rows: 32_768,
             body: &body,
             footers: vec![Arc::clone(&footer)],
-            columns: None,
+            iceberg: None,
             min_bytes_per_node: None,
             hash_reducers: None,
         };
@@ -1143,7 +1143,7 @@ fn q23_read_back(
         batch_rows: 32_768,
         body: &body,
         footers: vec![Arc::new(footer)],
-        columns: None,
+        iceberg: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -1818,7 +1818,7 @@ fn late_request<'a>(file: &[u8], body: &'a str, nodes: u32) -> PlanRequest<'a> {
         batch_rows: LATE_BATCH_ROWS,
         body,
         footers: vec![footer(file)],
-        columns: None,
+        iceberg: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     }
@@ -2541,7 +2541,7 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
                 batch_rows: 32_768,
                 body: &body,
                 footers: vec![footer(&file)],
-                columns: None,
+                iceberg: None,
                 min_bytes_per_node: Some(1),
                 hash_reducers: None,
             })
@@ -3482,6 +3482,68 @@ fn a_table_of_more_files_than_scans_answers_as_one_file() {
     }
 }
 
+/// `whole`, the footer of `bytes`, with the rows whose `column` is `gone` deleted.
+fn with_deleted(bytes: &[u8], whole: &Plan, column: &str, gone: impl Fn(i64) -> bool) -> Plan {
+    // One scan on one thread sends its rows in the file's order.
+    let sql = format!("SELECT {column} FROM t");
+    let body = for_native(&capped_json_body(&sql, 0));
+    let request = late_request(bytes, &body, 1);
+    let job = plan_next(&request, &[]).unwrap();
+    let on = Order::Tiers.into();
+    let answer = run_job(&[Source::Memory(bytes)], &request, &job, on, None).unwrap();
+    let answer: serde_json::Value = serde_json::from_str(&answer.json).unwrap();
+    let mut rows = answer["rows"].as_array().unwrap().iter();
+    let deleted = whole.row_groups.iter().map(|&n| {
+        let group = (0u32..).zip(rows.by_ref().take(n as usize));
+        let gone = group.filter(|(_, row)| gone(row[0].as_i64().unwrap()));
+        gone.map(|(at, _)| at).collect()
+    });
+    Plan {
+        deleted: deleted.collect(),
+        ..whole.clone()
+    }
+}
+
+/// A file answers as one written without its deleted rows, whether few of its rows are deleted,
+/// most of them, or all: from the footer or by a scan, late reads and limits included.
+#[test]
+fn a_file_answers_without_its_deleted_rows() {
+    let bytes = hits_subset();
+    let whole = footer(&bytes);
+    type Gone = fn(i64) -> bool;
+    let cases: [(&str, Gone); 3] = [
+        ("RegionID % 9 <> 2", |region| region % 9 == 2),
+        ("RegionID % 9 = 2", |region| region % 9 != 2),
+        ("RegionID < 0", |_| true),
+    ];
+    let more = [
+        "SELECT COUNT(*) FROM t",
+        "SELECT MIN(RegionID), MAX(RegionID), MAX(EventTime), COUNT(*) FROM t",
+        "SELECT 7 AS seven, COUNT(*) FROM t GROUP BY seven",
+        "SELECT COUNT(*) FROM (SELECT 7 AS seven FROM t LIMIT 5000)",
+        "SELECT COUNT(*) FROM (SELECT WatchID FROM t LIMIT 5000)",
+        "SELECT COUNT(*) FROM t WHERE RegionID = 2",
+    ];
+    for (live, gone) in cases {
+        let sql = format!("SELECT * FROM t WHERE {live}");
+        let (_, parts) = export_sized(&bytes, Some(&sql), 1, u64::MAX);
+        let written: Vec<_> = (parts.iter())
+            .map(|part| (part.as_slice(), footer(part)))
+            .collect();
+        let deleted = Arc::new(with_deleted(&bytes, &whole, "RegionID", gone));
+        for sql in FILES_QUERIES.into_iter().chain(more) {
+            let expected = files_answer(&written, sql, 1);
+            for nodes in [1, 4] {
+                let answer = files_answer(&[(&bytes, Arc::clone(&deleted))], sql, nodes);
+                assert!(
+                    same_answer(&answer, &expected, true),
+                    "{live}, {sql} on {nodes}: {answer:.300} not {expected:.300}"
+                );
+            }
+        }
+    }
+}
+
 /// Each row group of the file `bytes` as a file of its own, by a footer that names it alone.
 fn row_group_files<'a>(bytes: &'a [u8], whole: &Plan) -> Vec<(&'a [u8], Arc<Plan>)> {
     (0..)
@@ -3575,9 +3637,9 @@ fn files_written_before_a_column_was_added_read_it_as_null() {
     }
 }
 
-/// The answer to `sql` over an Iceberg table `t` of `schema`, as [`read_table`] gives it, whose
+/// The answer to `sql` over an Iceberg table `t` of the text `table`, as [`read_table`] gives it, whose
 /// data files are `data`, on at most `nodes` scans.
-fn iceberg_answer(schema: &str, data: &[Vec<u8>], sql: &str, nodes: u32) -> serde_json::Value {
+fn iceberg_answer(table: &str, data: &[Vec<u8>], sql: &str, nodes: u32) -> serde_json::Value {
     let body = serde_json::json!({
         "host": "native",
         "sources": {"t": {"iceberg": {"catalog": "c", "namespace": "db", "table": "events"}}},
@@ -3590,7 +3652,7 @@ fn iceberg_answer(schema: &str, data: &[Vec<u8>], sql: &str, nodes: u32) -> serd
         batch_rows: 1024,
         body: &body,
         footers: data.iter().map(|file| footer(file)).collect(),
-        columns: Some(schema_columns(schema.as_bytes()).unwrap()),
+        iceberg: Some(IcebergTable::parse(table.as_bytes()).unwrap()),
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -3601,25 +3663,38 @@ fn iceberg_answer(schema: &str, data: &[Vec<u8>], sql: &str, nodes: u32) -> serd
     serde_json::from_str::<serde_json::Value>(&json).unwrap()["rows"].clone()
 }
 
-/// The table PyIceberg wrote (`tests/fixtures/iceberg/make.py`), read from its metadata alone:
-/// ids 100 to 399 but 150, a column renamed and one added after the file of 200 to 299.
-#[test]
-fn an_iceberg_table_of_renamed_and_added_columns_answers() {
+/// The table whose metadata file is `metadata`, and its data files, of those PyIceberg wrote
+/// (`tests/fixtures/iceberg/make.py`), and the ids it deletes in `deletes/`.
+fn iceberg_fixture(metadata: &str) -> (String, Vec<Vec<u8>>, Vec<i64>) {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/iceberg");
     let read = |name: &str| std::fs::read(fixtures.join(name)).unwrap();
     let expected: serde_json::Value = serde_json::from_slice(&read("expected.json")).unwrap();
-    let at = |path: &String| read(expected["names"][path].as_str().unwrap());
+    let at = |path: &str| read(expected["names"][path].as_str().unwrap());
+    let part = |file: &MetadataFile| match file.range {
+        None => at(&file.path),
+        Some((offset, length)) => at(&file.path)[offset as usize..][..length as usize].to_vec(),
+    };
 
-    let mut metadata = vec![read("metadata.json")];
-    let (schema, files) = loop {
+    let mut metadata = vec![read(metadata)];
+    let (table, files) = loop {
         let so_far: Vec<&[u8]> = metadata.iter().map(Vec::as_slice).collect();
         match read_table(&so_far).unwrap() {
-            TableRead::Next(paths) => metadata.extend(paths.iter().map(at)),
-            TableRead::Whole { schema, files } => break (schema, files),
+            TableRead::Next(files) => metadata.extend(files.iter().map(part)),
+            TableRead::Whole { table, files } => break (table, files),
         }
     };
-    let data: Vec<Vec<u8>> = files.iter().map(at).collect();
+    let deleted = expected["deleted_ids"].as_array().unwrap().iter();
+    (
+        table,
+        files.iter().map(|path| at(path)).collect(),
+        deleted.map(|id| id.as_i64().unwrap()).collect(),
+    )
+}
 
+/// Ids 100 to 399 but 150, a column renamed and one added after the file of 200 to 299.
+#[test]
+fn an_iceberg_table_of_renamed_and_added_columns_answers() {
+    let (schema, data, _) = iceberg_fixture("metadata.json");
     let ids = || (100..400).filter(|id| *id != 150);
     for nodes in [1, 2, 3] {
         let rows = |sql: &str| iceberg_answer(&schema, &data, sql, nodes);
@@ -3646,14 +3721,37 @@ fn an_iceberg_table_of_renamed_and_added_columns_answers() {
     }
 }
 
+/// The same table with rows deleted by a deletion vector and by a file of positions, and by one
+/// from before the rows were added, which deletes none.
+#[test]
+fn an_iceberg_table_answers_without_its_deleted_rows() {
+    let (table, data, deleted) = iceberg_fixture("deletes/metadata.json");
+    assert_eq!(deleted.len(), 18);
+    let ids: Vec<i64> = (100..400)
+        .filter(|id| *id != 150 && !deleted.contains(id))
+        .collect();
+    for nodes in [1, 3] {
+        let rows = |sql: &str| iceberg_answer(&table, &data, sql, nodes);
+        let bounds = [ids.len() as i64, ids[0], ids[ids.len() - 1]];
+        assert_eq!(
+            rows("SELECT COUNT(*), MIN(id), MAX(id) FROM t"),
+            serde_json::json!([bounds])
+        );
+        let all: Vec<_> = ids.iter().map(|id| [id]).collect();
+        assert_eq!(rows("SELECT id FROM t ORDER BY id"), serde_json::json!(all));
+        let some = "SELECT COUNT(*) FROM (SELECT id FROM t LIMIT 250)";
+        assert_eq!(rows(some), serde_json::json!([[250]]));
+    }
+}
+
 /// A table without data files has its columns and no rows, and the tables its steps write are
 /// the host's first sources.
 #[test]
 fn an_iceberg_table_without_files_answers() {
-    let schema = r#"{"fields": [
+    let schema = r#"{"schema": {"fields": [
         {"id": 1, "name": "id", "type": "long", "required": true},
         {"id": 2, "name": "name", "type": "string", "required": false}
-    ]}"#;
+    ]}}"#;
     let rows = |sql: &str| iceberg_answer(schema, &[], sql, 3);
     let none = serde_json::json!([]);
     assert_eq!(

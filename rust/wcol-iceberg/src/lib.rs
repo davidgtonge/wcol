@@ -1,7 +1,7 @@
 //! An Iceberg table's metadata, without I/O. The host reads three kinds of file, each naming the
 //! next: the table's metadata JSON ([`Table::parse`]), its current snapshot's manifest list
 //! ([`manifests`]), and each manifest ([`TableFiles::read`]). Together they give the table's
-//! columns and the files that hold its rows.
+//! columns, the files that hold its rows, and those that say which rows are deleted.
 //!
 //! What this crate does not know it refuses: a file or a delete it passed over would be a wrong
 //! answer.
@@ -10,9 +10,11 @@ mod avro;
 mod inflate;
 mod manifest;
 mod table;
+mod vector;
 
 pub use manifest::{manifests, DataFile, DeleteFile, Deletes, Manifest, TableFiles};
 pub use table::{columns, Column, ColumnType, Table};
+pub use vector::vector_rows;
 
 /// Why a table's metadata could not be read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

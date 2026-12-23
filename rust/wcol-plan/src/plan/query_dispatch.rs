@@ -880,6 +880,7 @@ mod tests {
                 row_group: 0,
                 rows: 1,
                 chunks: (0..columns).map(chunk).collect(),
+                deleted: Default::default(),
             }];
             let config = PhysicalPlannerConfig {
                 fetch_depth,

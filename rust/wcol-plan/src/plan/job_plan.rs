@@ -15,8 +15,8 @@ use crate::plan::execution_graph::{
     attach_output_plan, encode_execution_plan_wire, write_json_at_root, ExecutionPlan,
     RootOutputKind, TaskProgram,
 };
-use crate::plan::iceberg_files::{as_table, without_rows};
-use crate::plan::iceberg_table::schema_columns;
+use crate::plan::iceberg_files::{as_table, with_deleted, without_rows};
+use crate::plan::iceberg_table::IcebergTable;
 use crate::plan::job::{
     optional_u64, parse_job_request, JobRequest, NamedObject, ObjectLocation, TableLocation,
 };
@@ -40,7 +40,6 @@ use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::{encode_result_columns, Print, ResultColumn};
-use wcol_iceberg::Column;
 use wcol_parquet::physical_type::{INT32, INT64};
 use wcol_parquet::Plan;
 
@@ -120,7 +119,7 @@ pub fn plan_job(
         batch_rows,
         body: job_body,
         footers: footers.to_vec(),
-        columns: None,
+        iceberg: None,
         min_bytes_per_node,
         hash_reducers,
     };
@@ -146,7 +145,7 @@ fn plan_steps(
         batch_rows,
         body: job_body,
         ref footers,
-        ref columns,
+        ref iceberg,
         min_bytes_per_node,
         hash_reducers,
     } = host;
@@ -184,7 +183,7 @@ fn plan_steps(
             ..
         } => {
             use crate::plan::physical_plan::Shape;
-            let sources = job_tables(source, footers, columns)?;
+            let sources = job_tables(source, footers, iceberg)?;
             let names = Names::default();
             let written = parse_sql(query_sql, &names)?;
             let (query, items) = inline(&written, &[]).map_err(sql_error)?;
@@ -257,7 +256,7 @@ fn plan_steps(
             row_cap,
             ..
         } => {
-            let mut sources = job_tables(source, footers, columns)?;
+            let mut sources = job_tables(source, footers, iceberg)?;
             let late = Some(LateOutput::Rows);
             let next = next_graph(sql, &mut sources, steps, batch_rows, &config, late)?;
             let step = |exec, columns, group_bytes| JobPlan::StepJson {
@@ -321,7 +320,7 @@ fn plan_steps(
             target_row_group_rows,
             ..
         } => {
-            let mut sources = job_tables(source, footers, columns)?;
+            let mut sources = job_tables(source, footers, iceberg)?;
             let own = sources.objects(sources.read(&source.table)?);
             let rows = own.iter().map(|(_, footer)| footer.rows).sum();
             let leaves = own.first().map_or(0, |(_, footer)| footer.leaves.len());
@@ -623,26 +622,36 @@ fn object_ids(table: &str, footers: &[Arc<Plan>]) -> Result<Vec<String>, String>
 }
 
 /// The job's table `source`, its objects `footers` with the columns it types read so, before
-/// any table step's. An Iceberg table's are data files of the table of `columns`.
+/// any table step's. An Iceberg table's are the data files of `iceberg`.
 fn job_tables(
     source: &NamedObject,
     footers: &[Arc<Plan>],
-    columns: &Option<Vec<Column>>,
+    iceberg: &Option<IcebergTable>,
 ) -> WcolResult<Sources> {
     let table = &source.table;
     let as_columns;
-    let footers = match (&source.location, columns) {
+    let footers = match (&source.location, iceberg) {
         (TableLocation::Objects(_), None) => footers,
-        (TableLocation::Iceberg(_), Some(columns)) if footers.is_empty() => {
-            return Ok(Sources::without_files(table, without_rows(columns)));
+        (TableLocation::Iceberg(_), Some(iceberg)) if footers.is_empty() => {
+            return Ok(Sources::without_files(
+                table,
+                without_rows(&iceberg.columns),
+            ));
         }
-        (TableLocation::Iceberg(_), Some(columns)) => {
+        (TableLocation::Iceberg(_), Some(iceberg)) => {
             let files: Vec<&Plan> = footers.iter().map(AsRef::as_ref).collect();
-            let files = as_table(columns, &files)?.into_iter();
-            as_columns = files.map(Arc::new).collect::<Vec<_>>();
+            if !iceberg.deleted.is_empty() && iceberg.deleted.len() != files.len() {
+                return Err("an Iceberg table's deleted rows are not of its files".into());
+            }
+            let deleted = iceberg.deleted.iter().map(Vec::as_slice);
+            let files = as_table(&iceberg.columns, &files)?.into_iter();
+            as_columns = files
+                .zip(deleted.chain(std::iter::repeat(&[][..])))
+                .map(|(file, rows)| with_deleted(file, rows).map(Arc::new))
+                .collect::<WcolResult<Vec<_>>>()?;
             &as_columns
         }
-        _ => return Err("an Iceberg table's columns come with it, and no other's do".into()),
+        _ => return Err("an Iceberg table's metadata comes with it, and no other's does".into()),
     };
     let ids = object_ids(table, footers).map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
     let typed = |footer| typed_footer(footer, &source.types);
@@ -875,15 +884,15 @@ pub struct PlanRequest<'a> {
     /// One footer per [`job_sources`] entry, in that order: shared, as a long-lived host keeps
     /// its parsed footers between jobs.
     pub footers: Vec<Arc<Plan>>,
-    /// An Iceberg table's columns, from the metadata that names those objects.
-    pub columns: Option<Vec<Column>>,
+    /// The Iceberg table whose data files those objects are, from the metadata that names them.
+    pub iceberg: Option<IcebergTable>,
     pub min_bytes_per_node: Option<u64>,
     pub hash_reducers: Option<u32>,
 }
 
 /// Host input: `u32` max nodes, `u32` batch rows, bytes job JSON, `u32` footer count, then
-/// per footer `u64` file size and bytes footer (in [`job_sources`] order), then bytes schema: an
-/// Iceberg table's, as [`read_table`](crate::plan::iceberg_table::read_table) gave it, else none.
+/// per footer `u64` file size and bytes footer (in [`job_sources`] order), then bytes table: an
+/// Iceberg one, as [`read_table`](crate::plan::iceberg_table::read_table) gave it, else none.
 /// Optional trailing `u32` min bytes per node; a second trailing `u32` is a hash-reducer override (`0` omits).
 fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest<'_>> {
     let mut cur = input;
@@ -892,9 +901,9 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest<'_>> {
     let body = std::str::from_utf8(take_bytes(&mut cur)?)
         .map_err(|_| WcolError::new(ErrorClass::BadInput, "job is not UTF-8"))?;
     let footers = take_footers(&mut cur)?;
-    let columns = match take_bytes(&mut cur)? {
+    let iceberg = match take_bytes(&mut cur)? {
         [] => None,
-        schema => Some(schema_columns(schema)?),
+        table => Some(IcebergTable::parse(table)?),
     };
     let min_raw = if cur.is_empty() {
         None
@@ -926,7 +935,7 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest<'_>> {
         batch_rows,
         body,
         footers,
-        columns,
+        iceberg,
         min_bytes_per_node,
         hash_reducers: hash_raw.filter(|&count| count > 0),
     })

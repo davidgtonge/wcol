@@ -33,6 +33,29 @@ pub fn as_table(columns: &[Column], files: &[&Plan]) -> WcolResult<Vec<Plan>> {
         .collect())
 }
 
+/// `file` with its rows `rows`, by index, ascending, deleted.
+pub fn with_deleted(file: Plan, rows: &[u64]) -> WcolResult<Plan> {
+    let mut rest = rows;
+    let mut first = 0u64;
+    let mut deleted = Vec::with_capacity(file.row_groups.len());
+    for &count in &file.row_groups {
+        let end = first + count;
+        let (ours, more) = rest.split_at(rest.partition_point(|&row| row < end));
+        let index = |&row: &u64| u32::try_from(row - first);
+        let ours = ours.iter().map(index).collect::<Result<_, _>>();
+        deleted.push(ours.map_err(|_| refused("a row group of over 2^32 rows".into()))?);
+        (rest, first) = (more, end);
+    }
+    if !rest.is_empty() {
+        return Err(WcolError::new(
+            ErrorClass::BadInput,
+            "an Iceberg table deletes rows its data file does not have",
+        ));
+    }
+    let deleted = if rows.is_empty() { Vec::new() } else { deleted };
+    Ok(Plan { deleted, ..file })
+}
+
 /// The footer of a table of `columns` without data files.
 pub fn without_rows(columns: &[Column]) -> Plan {
     Plan {
@@ -40,6 +63,7 @@ pub fn without_rows(columns: &[Column]) -> Plan {
         leaves: columns.iter().map(unwritten).collect(),
         field_ids: columns.iter().map(|column| Some(column.id)).collect(),
         row_groups: Vec::new(),
+        deleted: Vec::new(),
         chunks: Vec::new(),
         min_bytes: Vec::new(),
         max_bytes: Vec::new(),
@@ -235,6 +259,7 @@ fn file_as_table(
         leaves: leaves.to_vec(),
         field_ids: columns.iter().map(|column| Some(column.id)).collect(),
         row_groups: file.row_groups.clone(),
+        deleted: file.deleted.clone(),
         chunks,
         min_bytes: bounds(&file.min_bytes),
         max_bytes: bounds(&file.max_bytes),

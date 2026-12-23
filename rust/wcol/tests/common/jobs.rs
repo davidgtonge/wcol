@@ -190,7 +190,7 @@ pub fn staged_answer(
         batch_rows: run.batch_rows,
         body: &body,
         footers: vec![native_job::footer(&file).map_err(|err| planning(err.into()))?],
-        columns: None,
+        iceberg: None,
         min_bytes_per_node: None,
         hash_reducers: run.hash_reducers,
     };

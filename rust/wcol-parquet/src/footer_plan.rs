@@ -2,6 +2,7 @@
 //! chunk's footer entry says beside where its pages are.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use crate::footer;
 pub use crate::footer::Leaf;
@@ -34,6 +35,9 @@ pub struct Plan {
     pub field_ids: Vec<Option<i32>>,
     /// Each row group's rows.
     pub row_groups: Vec<u64>,
+    /// The rows of each row group its table has deleted, by index, ascending; empty when it has
+    /// deleted none of the file's. A footer knows of none.
+    pub deleted: Vec<Arc<[u32]>>,
     /// In the footer's order: by row group, then by leaf.
     pub chunks: Vec<Chunk>,
     /// Each leaf's lexicographic min and max over its chunks' raw statistic bytes (FLOAT,
@@ -73,6 +77,7 @@ pub fn plan_footer(metadata: &[u8], file_size: u64) -> Result<Plan, Error> {
         leaves: footer.leaves,
         field_ids: footer.field_ids,
         row_groups: footer.row_groups,
+        deleted: Vec::new(),
         chunks: footer.chunks,
         min_bytes,
         max_bytes,

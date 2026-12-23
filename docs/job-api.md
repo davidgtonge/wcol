@@ -37,11 +37,11 @@ The sync budget is `WCOL_JOB_SYNC_MS` (10 s by default). With `0`, every job is 
 
 `catalog` is a name the deployment gives an Iceberg REST catalog, such as R2 Data Catalog ([deploy](deploy.md#iceberg-catalogs)); a request never holds a catalog's URL or token. `namespace` is a name, or a list of them for a nested one, outermost first. The source takes no other field: the table types its own columns.
 
-A job reads the snapshot that is current when it is submitted, to its end: its data files are pinned as any source is. Columns are matched to the files by field id, so a renamed column reads under its name now, and a column added after a file was written is NULL there.
+A job reads the snapshot that is current when it is submitted, to its end: its data files are pinned as any source is. Columns are matched to the files by field id, so a renamed column reads under its name now, and a column added after a file was written is NULL there. Rows deleted by deletion vectors or by position-delete files are left out; compacting the table still makes it faster to read. The coordinator reads the position-delete files, so where they are ZSTD, its Wasm needs that codec, as the nodes' does.
 
 WCOL refuses a table, saying why, rather than answer from part of it:
 
-- one with deleted rows (position deletes, deletion vectors, equality deletes);
+- one with equality deletes, or with more than 4,194,304 rows deleted and not yet compacted away;
 - one whose data files are not Parquet, are encrypted, hold no field ids, or lie in a bucket the catalog does not list;
 - one with a column whose type was widened after some files were written, or whose default fills older files.
 

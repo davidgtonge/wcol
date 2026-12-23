@@ -2,6 +2,7 @@
 
 use super::*;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use wcol_exec::program::types::CLAIM_SOURCE;
 use wcol_exec::tasks::scan::program::Keep;
@@ -13,6 +14,8 @@ pub(super) struct Unit {
     pub(super) source: u16,
     pub(super) row_group: u32,
     pub(super) rows: u64,
+    /// Of them, those its table has deleted.
+    pub(super) deleted: Arc<[u32]>,
     /// A read of each column chunk it decodes, as its scan reads them.
     pub(super) chunks: Vec<IngestGroupChunk>,
     pub(super) origin: u64,
@@ -75,6 +78,7 @@ fn no_rows(plan: &WcolLogicalPlan, metadata: &ParquetMetadataCatalog) -> Unit {
         source: 0,
         row_group: 0,
         rows: 0,
+        deleted: Arc::default(),
         chunks: chunks.collect(),
         origin: 0,
         weight: 1,
@@ -94,7 +98,7 @@ pub(super) fn units_read(plan: &WcolLogicalPlan, units: &[Unit]) -> usize {
         return units.len();
     };
     let held = units.iter().scan(0u64, |rows, unit| {
-        *rows = rows.saturating_add(unit.rows);
+        *rows = rows.saturating_add(unit.rows - unit.deleted.len() as u64);
         Some(*rows)
     });
     let short = held.take_while(|&rows| rows < n).count();
@@ -195,6 +199,7 @@ pub(super) fn row_group_unit(
         source,
         row_group,
         rows,
+        deleted: object.deleted(row_group),
         chunks: reads,
         origin,
         weight: bytes.max(1),

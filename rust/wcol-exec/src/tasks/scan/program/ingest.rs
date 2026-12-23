@@ -1,5 +1,6 @@
 //! The row groups and column chunks a node's scan reads, from its fragment.
 
+use std::sync::Arc;
 use wcol_parquet::footer::Chunk;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,4 +56,6 @@ pub struct IngestGroup {
     pub row_group: u32,
     pub rows: u64,
     pub chunks: Vec<IngestGroupChunk>,
+    /// The rows its table has deleted, by index, ascending: the scan drops them.
+    pub deleted: Arc<[u32]>,
 }

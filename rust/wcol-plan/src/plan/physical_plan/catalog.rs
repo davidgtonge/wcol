@@ -1,5 +1,6 @@
 //! Cached Parquet footer metadata the planner reads instead of files.
 
+use std::sync::Arc;
 use wcol_exec::program::compute::{
     ArithOp, CastTo, ColumnExpr, Computed, DateField, Ticks, Type, Value,
 };
@@ -40,6 +41,16 @@ pub(crate) fn int_range(min: Option<i64>, max: Option<i64>) -> Option<(i64, i64)
 pub struct ParquetObject {
     pub object_id: String,
     pub chunks: Vec<ChunkMeta>,
+    /// [`wcol_parquet::Plan::deleted`].
+    pub deleted: Vec<Arc<[u32]>>,
+}
+
+impl ParquetObject {
+    /// The rows of `row_group` its table has deleted.
+    pub fn deleted(&self, row_group: u32) -> Arc<[u32]> {
+        let deleted = self.deleted.get(row_group as usize);
+        deleted.cloned().unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -302,6 +313,7 @@ impl ParquetMetadataCatalog {
                                 int_range: int_range(chunk.min_i64, chunk.max_i64),
                             })
                             .collect(),
+                        deleted: footer.deleted.clone(),
                     })
                     .collect(),
             }],

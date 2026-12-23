@@ -123,15 +123,18 @@ export function jobSources(wasm: WcolStreamWasm, body: string): JobSources {
   return JSON.parse(new TextDecoder().decode(out)) as JobSources;
 }
 
+/** A file of an Iceberg table's metadata, or `length` bytes of it from `offset`. */
+export type IcebergRead = { path: string } | { path: string; offset: number; length: number };
+
 /**
  * What an Iceberg table's metadata says once `files` of it are read (its metadata file, its
- * manifest list, its manifests): the paths to read next, in order, or its schema, which
- * `JobPlanRequest.icebergSchema` hands back, and its data files, the job's sources.
+ * manifest list, its manifests, its deleted rows): what to read next, in order, or the table,
+ * which `JobPlanRequest.icebergTable` hands back, and its data files, the job's sources.
  */
 export function readIcebergTable(
   wasm: WcolStreamWasm,
   files: readonly Uint8Array[],
-): { read: string[] } | { schema: string; files: string[] } {
+): { read: IcebergRead[] } | { table: string; files: string[] } {
   const input = new Uint8Array(4 + files.reduce((n, file) => n + 4 + file.byteLength, 0));
   const view = new DataView(input.buffer);
   view.setUint32(0, files.length, true);
@@ -148,8 +151,8 @@ export function readIcebergTable(
 export type JobPlanRequest = {
   body: string;
   footers: { fileSize: number; footer: Uint8Array }[];
-  /** An Iceberg table's schema, whose data files the footers are (`readIcebergTable`). */
-  icebergSchema?: string;
+  /** The Iceberg table whose data files the footers are, in the planner's own text (`readIcebergTable`). */
+  icebergTable?: string;
   maxNodes: number;
   batchRows?: number;
   /** Planned-read floor per scan node. Omitted keeps the coordinator default (64 KiB). */
@@ -164,11 +167,11 @@ export type JobPlanRequest = {
  */
 function encodeJobPlanRequest(options: JobPlanRequest, steps: readonly Uint8Array[]): Uint8Array {
   const body = encoder.encode(options.body);
-  const schema = encoder.encode(options.icebergSchema ?? "");
+  const table = encoder.encode(options.icebergTable ?? "");
   const extra = options.hashReducers != null ? 8 : options.minBytesPerNode != null ? 4 : 0;
   const size =
     4 + steps.reduce((n, step) => n + 4 + step.byteLength, 0) +
-    12 + body.byteLength + 4 + options.footers.reduce((n, f) => n + 12 + f.footer.byteLength, 0) + 4 + schema.byteLength + extra;
+    12 + body.byteLength + 4 + options.footers.reduce((n, f) => n + 12 + f.footer.byteLength, 0) + 4 + table.byteLength + extra;
   const input = new Uint8Array(size);
   const view = new DataView(input.buffer);
   let at = 0;
@@ -192,7 +195,7 @@ function encodeJobPlanRequest(options: JobPlanRequest, steps: readonly Uint8Arra
     at += 8;
     bytes(footer.footer);
   }
-  bytes(schema);
+  bytes(table);
   if (options.minBytesPerNode != null || options.hashReducers != null) {
     u32(options.minBytesPerNode ?? 0);
   }

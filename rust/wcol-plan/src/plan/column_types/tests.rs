@@ -248,6 +248,7 @@ fn unsigned(chunks: &[(Option<i64>, Option<i64>, Option<u64>)]) -> Plan {
         chunks,
         min_bytes: Vec::new(),
         max_bytes: Vec::new(),
+        deleted: Vec::new(),
     }
 }
 

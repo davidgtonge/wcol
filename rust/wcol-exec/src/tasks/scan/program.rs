@@ -29,7 +29,7 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_predicate::{Literal, Predicate};
 
-const SCAN_WIRE_VERSION: u8 = 6;
+const SCAN_WIRE_VERSION: u8 = 7;
 
 /// What one scan reads: its row groups' chunks, of one object or several, the settings it was
 /// sized with, and the units of work it may claim.
@@ -101,7 +101,11 @@ impl ScanProgram {
     /// ([`crate::program::codec::exact`]): the same for the planner's program and its clone.
     pub fn heap_bytes(&self) -> usize {
         let names = self.catalog.iter().map(|c| c.name.len());
-        let groups = self.source.groups.iter().map(|g| vec_bytes(&g.chunks));
+        let groups = self
+            .source
+            .groups
+            .iter()
+            .map(|g| vec_bytes(&g.chunks) + vec_bytes(&g.deleted));
         let units = self
             .source
             .claim_units
@@ -479,6 +483,12 @@ fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
                 }
             }
         }
+        push_var(out, group.deleted.len() as u64);
+        let mut next = 0;
+        for &row in group.deleted.iter() {
+            push_var(out, u64::from(row - next));
+            next = row + 1;
+        }
     }
 }
 
@@ -513,6 +523,15 @@ fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
                     },
                 })
             })?,
+            deleted: {
+                let mut next = Some(0u32);
+                read_var_list(cur, |cur| {
+                    let row = next.and_then(|next| next.checked_add(read_var_u32(cur).ok()?));
+                    next = row.and_then(|row| row.checked_add(1));
+                    row.ok_or(LogicalWireError::UnknownTag)
+                })?
+                .into()
+            },
         })
     })?;
     Ok(ScanSource {

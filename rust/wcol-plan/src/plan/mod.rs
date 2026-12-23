@@ -5,6 +5,7 @@ mod derived_keys;
 mod distributed;
 pub mod execution_graph;
 pub mod host_ffi;
+mod iceberg_deletes;
 mod iceberg_files;
 pub mod iceberg_table;
 pub mod job;

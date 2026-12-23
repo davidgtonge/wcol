@@ -416,7 +416,7 @@ impl ParquetScan {
     /// Compile fused filters. `specs` use planned column indexes (footer order).
     pub fn set_fusion(&mut self, fusion: wcol_parquet::Fusion) -> WcolResult<()> {
         let roles = fusion.roles.clone();
-        let fused = !fusion.specs.is_empty() || fusion.rows.is_some();
+        let fused = !fusion.specs.is_empty() || fusion.rows != wcol_parquet::Listed::All;
         self.scanner
             .set_fusion(fusion)
             .map_err(|error| describe(error, &self.names, &self.lending.row_groups))?;

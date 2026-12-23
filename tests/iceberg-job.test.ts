@@ -16,8 +16,13 @@ import { inProcessCluster, installWorkerWasm, jobBucket } from "./helpers/in-pro
 installWorkerWasm();
 
 const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures/iceberg");
-const names = (JSON.parse(fs.readFileSync(path.join(fixtures, "expected.json"), "utf8")) as { names: Record<string, string> }).names;
-const metadata = Object.keys(names).find((name) => names[name] === "metadata.json")!;
+const { names, deleted_ids: deletedIds } = JSON.parse(fs.readFileSync(path.join(fixtures, "expected.json"), "utf8")) as {
+  names: Record<string, string>;
+  deleted_ids: number[];
+};
+const located = (file: string) => Object.keys(names).find((name) => names[name] === file)!;
+/** The metadata of each table the catalog has: `trimmed` is `events` with 18 more rows deleted. */
+const tables: Record<string, string> = { events: located("metadata.json"), trimmed: located("deletes/metadata.json") };
 const TOKEN = "a-secret-token";
 
 /** The table's files, under the keys its metadata gives them. */
@@ -40,9 +45,9 @@ before(async () => {
     const answer = (status: number, body: unknown) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
     if (request.headers.authorization !== `Bearer ${TOKEN}`) return answer(401, { error: { message: TOKEN } });
     if (url.pathname === "/lake/v1/config") return answer(200, { overrides: { prefix: "p1" }, defaults: {} });
-    if (url.pathname === "/lake/v1/p1/namespaces/db/tables/events") return answer(200, { "metadata-location": metadata });
     if (url.pathname === "/lake/v1/p1/namespaces/db/tables/busy") return answer(503, {});
-    return answer(404, {});
+    const metadata = tables[url.pathname.replace("/lake/v1/p1/namespaces/db/tables/", "")];
+    return metadata ? answer(200, { "metadata-location": metadata }) : answer(404, {});
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   uri = `http://127.0.0.1:${(server.address() as AddressInfo).port}/lake/`;
@@ -53,7 +58,7 @@ after(() => server.close());
 function cluster(settings: Record<string, unknown> = {}) {
   const catalogs = JSON.stringify({ main: { uri, warehouse: "w", buckets: { warehouse: "lake" } } });
   const env = { WCOL_ICEBERG_CATALOGS: catalogs, WCOL_ICEBERG_TOKEN_MAIN: TOKEN, R2_LAKE: lake(), ...settings };
-  return inProcessCluster(jobBucket(new Uint8Array()), { env: env as Record<string, string> });
+  return inProcessCluster(jobBucket(new Uint8Array()), { env: env as unknown as Record<string, string> });
 }
 
 const job = (jobId: string, sql: string, table = "events", fields: Record<string, unknown> = {}) => ({
@@ -84,6 +89,23 @@ describe("a job over an Iceberg table", () => {
       }
     }
     assert.ok(asked.includes("/lake/v1/config?warehouse=w"));
+  });
+
+  it("leaves out deleted rows, in each graph of a job of steps", { timeout: 60_000 }, async () => {
+    const jobs = cluster();
+    const ids = Array.from({ length: 300 }, (_, i) => i + 100).filter((id) => id !== 150 && !deletedIds.includes(id));
+    const above = ids.filter((id) => id > ids.reduce((a, b) => a + b) / ids.length);
+    const answers: [string, number[]][] = [
+      ["SELECT COUNT(*), MIN(id), SUM(id) FROM t", [ids.length, ids[0]!, ids.reduce((a, b) => a + b)]],
+      ["SELECT COUNT(*), SUM(id) FROM t WHERE id > (SELECT AVG(id) FROM t)", [above.length, above.reduce((a, b) => a + b)]],
+    ];
+    for (const maxNodes of [1, 3]) {
+      for (const [index, [sql, row]] of answers.entries()) {
+        const answer = await jobs.submit(job(`trimmed-${maxNodes}-${index}`, sql, "trimmed", { maxNodes }));
+        assert.equal(answer.status, 200, JSON.stringify(answer.body).slice(0, 500));
+        assert.deepEqual((answer.body.rows as unknown[][])[0]!.map(Number), row, sql);
+      }
+    }
   });
 
   it("says why it cannot find a table, and never the token", { timeout: 60_000 }, async () => {

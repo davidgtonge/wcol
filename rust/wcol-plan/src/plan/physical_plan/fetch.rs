@@ -30,6 +30,7 @@ fn scan_of(units: Vec<Unit>, config: &PhysicalPlannerConfig) -> Result<Scan, Pla
             row_group: unit.row_group,
             rows: unit.rows,
             chunks: unit.chunks,
+            deleted: unit.deleted,
         })
         .collect();
     Ok(Scan { groups, fetches })

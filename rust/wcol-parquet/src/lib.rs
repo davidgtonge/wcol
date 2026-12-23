@@ -53,7 +53,7 @@ pub use footer_plan::{
     leaf_byte_bounds, leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_bounds, leaf_null_free,
     plan_footer, Leaf, Plan,
 };
-pub use state::{plan_fusion, ColumnPlan, ColumnRole, Fusion, FusionPlan, PageKernel};
+pub use state::{plan_fusion, ColumnPlan, ColumnRole, Fusion, FusionPlan, Listed, PageKernel};
 pub use writer::{sink_columns, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 /// What a scan decodes, and the memory it may use. [`bytes_for`] is the sum.
@@ -300,8 +300,7 @@ pub struct Scanner {
     /// The fused predicates [`Scanner::set_fusion`] gave, and the last [`Scanner::bound`].
     specs: Vec<Predicate>,
     bound: Option<Bound>,
-    /// The rows to keep ([`state::Fusion::rows`]).
-    rows: Option<Vec<Vec<u64>>>,
+    rows: state::Listed,
     selection: selection::Selection,
     counters: Counters,
     source_ns: clock::SourceNs,
@@ -797,7 +796,7 @@ impl Scanner {
             plans: vec![state::ColumnPlan::keep(); n],
             specs: Vec::new(),
             bound: None,
-            rows: None,
+            rows: state::Listed::All,
             selection: selection::Selection::all(config.batch_rows),
             counters: Counters::default(),
             source_ns: clock::SourceNs::default(),
@@ -812,14 +811,8 @@ impl Scanner {
     /// scanner cannot evaluate ([`plan_fusion`]) is an error. Empty roles materialize every column.
     pub fn set_fusion(&mut self, fusion: state::Fusion) -> Result<(), Error> {
         let preds = self.column_preds(&fusion.specs)?;
-        let listed = |(rows, &total): (&Vec<u64>, &u64)| {
-            rows.windows(2).all(|w| w[0] < w[1]) && rows.last().is_none_or(|&last| last < total)
-        };
-        if let Some(rows) = &fusion.rows {
-            let groups = &self.footer.row_groups;
-            if rows.len() != groups.len() || !rows.iter().zip(groups).all(listed) {
-                return Err(Error::Config(Setting::Fusion));
-            }
+        if !fusion.rows.fits(&self.footer.row_groups) {
+            return Err(Error::Config(Setting::Fusion));
         }
         self.rows = fusion.rows;
         for ((slot, plan), preds) in self.plans.iter_mut().enumerate().zip(preds) {
@@ -919,7 +912,8 @@ impl Scanner {
     /// Whether any column is filtered, or only some rows are kept, so that batches carry a
     /// selection.
     fn filters(&self) -> bool {
-        self.rows.is_some() || self.plans.iter().any(|plan| !plan.preds.is_empty())
+        !matches!(self.rows, state::Listed::All)
+            || self.plans.iter().any(|plan| !plan.preds.is_empty())
     }
 
     /// Give the scan's pages and its row group's dictionaries the room `budgets` gives them, each
@@ -1173,9 +1167,11 @@ impl Scanner {
         let left = rows - self.done;
         let rows = left.min(self.config.batch_rows as u64) as usize;
         self.selection.reset(rows);
-        if let Some(kept) = &self.rows {
-            self.selection
-                .keep_only(&kept[self.row_groups[0]], self.done);
+        let group = self.row_groups[0];
+        match &self.rows {
+            state::Listed::All => {}
+            state::Listed::Only(kept) => self.selection.keep_only(&kept[group], self.done),
+            state::Listed::AllBut(dropped) => self.selection.drop_all(&dropped[group], self.done),
         }
         self.progress = Progress::Filling { at: 0, rows };
     }

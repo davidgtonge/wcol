@@ -187,17 +187,30 @@ impl ScanTask {
                 Computing::open(&after, catalog, read, limits).map_err(ScanTaskError::open)?;
             Some(Box::new(computing))
         };
-        let filter = if program.filter.is_empty() {
+        let groups = &program.source.groups;
+        let deletes = groups.iter().any(|group| !group.deleted.is_empty());
+        let filter = if program.filter.is_empty() && !deletes {
             Vec::new()
         } else {
             let planned = source.planned_columns();
             let split = split_fusion(program, planned, source.row_id_column())
                 .map_err(ScanTaskError::open)?;
+            let rows = match split.row_ids {
+                Some(_) if deletes => {
+                    return Err(ScanTaskError::open("a read-back's rows are live ones"));
+                }
+                Some(ids) => wcol_parquet::Listed::Only(source.rows_named(ids)),
+                None if deletes => {
+                    wcol_parquet::Listed::AllBut(groups.iter().map(|g| g.deleted.clone()).collect())
+                }
+                None => wcol_parquet::Listed::All,
+            };
+            let selects = rows != wcol_parquet::Listed::All;
             let fused = wcol_parquet::Fusion {
-                rows: split.row_ids.map(|ids| source.rows_named(ids)),
+                rows,
                 ..split.fused
             };
-            if !fused.specs.is_empty() || fused.rows.is_some() {
+            if !fused.specs.is_empty() || selects {
                 source.set_fusion(fused).map_err(ScanTaskError::open)?;
             }
             split.remaining
@@ -869,7 +882,7 @@ fn split_fusion(
         fused: wcol_parquet::Fusion {
             roles,
             specs: plan.accepted,
-            rows: None,
+            rows: wcol_parquet::Listed::All,
         },
         row_ids,
         remaining,

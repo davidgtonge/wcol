@@ -117,6 +117,56 @@ describe("joins of two tables on the coordinator", () => {
     assert.deepEqual(sorted(answer.body.rows as unknown[][]), expected);
   });
 
+  /** The files a completed export published, in a folder of their own, and what its manifest says of each. */
+  async function exported(jobId: string, sql: string, output: Record<string, unknown>, extra: Record<string, unknown>) {
+    const bucket = bucketOf();
+    const jobs = inProcessCluster(bucket);
+    const prefix = `${jobId}/`;
+    const accepted = await jobs.submit(job(jobId, sql, { ...extra, output: { format: "parquet", bucket: "output", prefix, ...output } }));
+    assert.equal(accepted.status, 202, JSON.stringify(accepted.body).slice(0, 500));
+    for (;;) {
+      const status = await jobs.status(jobId);
+      if (status.state === "completed") break;
+      assert.notEqual(status.state, "failed", JSON.stringify(status).slice(0, 500));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    const manifest = JSON.parse(new TextDecoder().decode(bucket.objects.get(`${prefix}_manifest.json`))) as {
+      layout: string;
+      parts: { objectKey: string }[];
+    };
+    const paths = manifest.parts.map(({ objectKey }, at) => {
+      const file = path.join(dir, jobId, String(at), objectKey.replace(/^_jobs\/[^/]+\/[^/]+\/[^/]+\//, ""));
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, bucket.objects.get(objectKey)!);
+      return file;
+    });
+    return { ...manifest, paths };
+  }
+
+  for (const [name, sql] of Object.entries(QUERIES)) {
+    it(`exports ${name} as Parquet of DuckDB's rows, whole, spread and as one file`, { timeout: 60_000 }, async () => {
+      const expected = await duckRows(sql, inputs());
+      const ways = { whole: [{}, { maxNodes: 1 }], spread: [{}, SPREAD], single: [{ layout: "single-file" }, SPREAD] } as const;
+      for (const [way, [output, extra]] of Object.entries(ways)) {
+        const { paths } = await exported(`export-${name}-${way}`, sql, output, extra);
+        if (way === "single") assert.equal(paths.length, 1);
+        assert.deepEqual(await duckRows("SELECT * FROM out", { out: paths }), expected, way);
+      }
+    });
+  }
+
+  it("exports a file from each join task, and a folder for each value", { timeout: 60_000 }, async () => {
+    const sql = "SELECT o.id, c.name, o.amount % 3 AS third FROM orders o LEFT JOIN customers c ON o.customer = c.id";
+    const parts = await exported("export-parts", sql, {}, SPREAD);
+    assert.equal(parts.layout, "partitioned");
+    assert.ok(parts.paths.length > 1, "one join task wrote it all");
+    assert.deepEqual(await duckRows("SELECT * FROM out", { out: parts.paths }), await duckRows(sql, inputs()));
+    const hive = await exported("export-hive", sql, { partitionBy: ["third"] }, SPREAD);
+    assert.equal(hive.layout, "hive");
+    const read = "SELECT id, name, third::INTEGER FROM read_parquet([" + hive.paths.map((file) => `'${file}'`).join(", ") + "], hive_partitioning = true)";
+    assert.deepEqual(await duckRows(read, {}), await duckRows(sql, inputs()));
+  });
+
   it("fails an attempt whose join fails as it sends to reducers, and answers in the next", { timeout: 60_000 }, async () => {
     const jobs = inProcessCluster(bucketOf());
     // Three scans of each table at most, then the join tasks: `n6` is one, on a node.

@@ -545,8 +545,7 @@ fn a_command_out_of_time_leaves_nothing() {
     }
 }
 
-/// Under `nohup`, a closed terminal ends neither the command nor what it writes. Only Linux keeps
-/// an ignored signal that is blocked, so only there could the command have taken it.
+/// Under `nohup`, a closed terminal ends neither the command nor what it writes.
 #[cfg(unix)]
 #[test]
 fn an_ignored_signal_stops_nothing() {

@@ -5,8 +5,9 @@ use super::wcol_batch::{
 use crate::error::{WcolError, WcolResult};
 use crate::mask::{for_each_set, SelectionMask};
 
+/// A column of an [`OwnedWcolBatch`], by its kind: a row is NULL where `nulls` holds 0.
 #[derive(Clone)]
-enum OwnedColumn {
+pub enum OwnedColumn {
     I64 {
         column: u32,
         values: IntVec,
@@ -79,7 +80,8 @@ impl OwnedColumn {
         }
     }
 
-    fn column(&self) -> u32 {
+    /// The catalog column this is.
+    pub fn column(&self) -> u32 {
         match self {
             Self::I64 { column, .. }
             | Self::F64 { column, .. }
@@ -363,6 +365,11 @@ impl OwnedWcolBatch {
             columns: Vec::with_capacity(columns),
             ..Self::default()
         }
+    }
+
+    /// Its columns, for a reader that takes their vectors. Its selection must keep every row.
+    pub fn into_columns(self) -> Vec<OwnedColumn> {
+        self.columns
     }
 
     pub fn clear(&mut self) {

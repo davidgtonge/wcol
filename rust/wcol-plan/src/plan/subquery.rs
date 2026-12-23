@@ -24,8 +24,8 @@ use crate::plan::query_dispatch::{
 };
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
-    excluded, one_value, set_joined, subquery, Answer, Expr, Inlined, Nesting, NumberKind,
-    OutputItem, Reads, Source, TableShape, Value, Written,
+    date_days, excluded, one_value, set_joined, subquery, Answer, Expr, Inlined, Nesting,
+    NumberKind, OutputItem, Reads, Source, TableShape, Value, Written,
 };
 use crate::plan::union_table::{cast_floats, union_columns, written_columns};
 use wcol_data::catalog::CatalogColumn;
@@ -513,7 +513,12 @@ pub fn one_row(
                     }
                 }
             }
-            Some(Value::Text(text) | Value::Date(text)) => {
+            Some(Value::Date(text)) => {
+                print = Print::Date;
+                let days = date_days(text).ok_or("a subquery's DATE")?;
+                batch.push_i64_column(column, vec![days], vec![1]);
+            }
+            Some(Value::Text(text)) => {
                 let offsets = vec![0, text.len() as u32];
                 batch.push_utf8_column(column, offsets, text.clone().into_bytes(), vec![1]);
             }

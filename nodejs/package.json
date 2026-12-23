@@ -1,0 +1,14 @@
+{
+  "name": "wcol",
+  "version": "0.0.0",
+  "description": "SQL over Parquet files on disk, run inside Node.js by WCOL's native engine",
+  "keywords": ["sql", "parquet", "olap", "analytics", "query"],
+  "homepage": "https://wcol.dev",
+  "repository": { "type": "git", "url": "git+https://github.com/davidgtonge/wcol.git", "directory": "nodejs" },
+  "license": "MIT",
+  "type": "module",
+  "engines": { "node": ">=22.12" },
+  "exports": { ".": { "types": "./index.d.ts", "default": "./index.js" }, "./package.json": "./package.json" },
+  "bin": { "wcol": "cli.js" },
+  "files": ["index.js", "index.d.ts", "cli.js", "error.js", "events.js", "native.js", "platforms.js"]
+}

@@ -1,4 +1,5 @@
-//! Run one SQL query over Parquet files on the native host (`docs/native-host.md` stage 3).
+//! The `wcol` command (`docs/command.md`): run one SQL query over Parquet files on the native
+//! host. The binary and the npm package's `wcol` both call [`run`].
 //!
 //! ```text
 //! cargo run --release -p wcol -- \
@@ -17,8 +18,8 @@
 //!
 //! The query is planned for the native host on at most `--nodes` scans (default:
 //! `native_job::default_scans`, one a worker up to the host's 128 input streams; a table of more
-//! files takes one a file) and run on `--threads` workers (default: one a core); `--threads 0` runs the single-thread
-//! executor in tier order. A graph runs within `--memory` bytes (default: three quarters of the
+//! files takes one a file) and run on `--threads` workers (default: one a core); `--threads 0`
+//! runs the single-thread executor in tier order. A graph runs within `--memory` bytes (default: three quarters of the
 //! memory it may use, or all but 1 GiB past 4 GiB, `budget_of`): refused before any task opens
 //! if its tasks' floors exceed it, and its reducers grow from the rest or spill. `--share N` says
 //! that N such processes run at once: the default workers and budget are then one's share.
@@ -33,7 +34,7 @@
 //! `--output` writes the answer as Parquet instead of printing it (`wcol::export`): to one file,
 //! or to a folder of files, a name that ends in `/`. Nothing may have the name yet, and nothing
 //! has it until the export is whole. `--row-cap` does not cut it. The options after it are those
-//! of a job's `parquet` output (`docs/job-api.md`).
+//! of a job's `parquet` output (`docs/transform.md`).
 //!
 //! The answer prints as the JSON a caller gets, and then the time goes to stderr: from opening
 //! the file to the answer written, so it counts reading and parsing the footer, as a process
@@ -41,28 +42,28 @@
 //! process a try and reports this time. An export's rows, bytes and files follow it.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::Write;
+#[cfg(unix)]
+use std::io::{PipeReader, Read};
+#[cfg(unix)]
+use std::os::fd::IntoRawFd;
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use wcol::alloc_track;
-use wcol::export::{self, parquet_job, run_export, Options, Target, Unfinished};
-use wcol::native_job::{default_scans, footer, json_job, plan, run_job, NativeTable};
-use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_data::catalog::Logical;
-use wcol_plan::plan::job::{check_table_names, source_type, PlannerHints};
-use wcol_plan::plan::job_plan::PlanRequest;
+use wcol_data::error::WcolResult;
+use wcol_plan::plan::job::source_type;
 
-/// mimalloc, which `native_bench` measures; built with `alloc-track-native`, the counting
-/// allocator that wraps it (`wcol::alloc_track`) is the global one instead.
-#[cfg(not(feature = "alloc-track-native"))]
-#[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+use crate::alloc_track;
+use crate::export::{Options, Target, Unfinished};
+use crate::native_job::default_scans;
+use crate::query::{Limits, Query, Table};
+use crate::run_native::{Executor, Order, Threads};
+use crate::usable_memory::{budget_of, usable_memory};
 
-/// Rows of a JSON job's batches, as Workers have them (`plan-dispatch.ts`).
-const BATCH_ROWS: u32 = 32_768;
 /// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.
 const ROW_CAP: u32 = 100_000;
 const USAGE: &str = "usage: wcol <file.parquet> | --source NAME=FILE,... <sql> \
@@ -87,8 +88,7 @@ struct Args {
     output: Option<(Target, Options)>,
 }
 
-fn parse_args() -> Result<Args, String> {
-    let mut args = std::env::args().skip(1);
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut positional = Vec::new();
     let mut table = "hits".to_string();
     let mut tables = BTreeMap::new();
@@ -159,7 +159,6 @@ fn parse_args() -> Result<Args, String> {
         (Err(positional), false) if positional.len() == 1 => positional.concat(),
         _ => return Err(USAGE.to_string()),
     };
-    check_table_names(tables.keys().map(String::as_str))?;
     if !types.is_empty() && !tables.contains_key(&table) {
         return Err(format!(
             "--types types table {table}, which no --source names"
@@ -247,152 +246,47 @@ fn parse_types(list: &str) -> Result<BTreeMap<String, Logical>, String> {
     list.split(',').map(typed).collect()
 }
 
-/// The budget unless `--memory` gives one: `budget_of` the memory this process may use, the
-/// machine's physical memory or its cgroups' `memory.max` where that is less.
+/// The budget unless `--memory` gives one: `budget_of` the memory this process may use.
 fn default_budget(share: u64) -> Result<u64, String> {
-    let physical = physical_memory().ok_or("cannot read the machine's memory: give --memory")?;
-    Ok(budget_of(
-        cgroup_limit().map_or(physical, |limit| limit.min(physical)),
-        share,
-    ))
-}
-
-/// The machine's physical memory in bytes, or `None` where the system does not say.
-#[cfg(unix)]
-fn physical_memory() -> Option<u64> {
-    // SAFETY: `sysconf` only reads the system's configuration.
-    let (pages, page) = unsafe {
-        (
-            libc::sysconf(libc::_SC_PHYS_PAGES),
-            libc::sysconf(libc::_SC_PAGESIZE),
-        )
-    };
-    let bytes = u64::try_from(pages)
-        .ok()?
-        .checked_mul(u64::try_from(page).ok()?)?;
-    (bytes > 0).then_some(bytes)
-}
-
-#[cfg(windows)]
-fn physical_memory() -> Option<u64> {
-    /// `MEMORYSTATUSEX`: its size, the percentage in use, then seven sizes in bytes, physical
-    /// memory's first.
-    #[repr(C)]
-    struct MemoryStatus {
-        size: u32,
-        load: u32,
-        bytes: [u64; 7],
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
-    }
-    let mut status = MemoryStatus {
-        size: std::mem::size_of::<MemoryStatus>() as u32,
-        load: 0,
-        bytes: [0; 7],
-    };
-    // SAFETY: the call only fills the struct, whose layout and size are what it expects.
-    let filled = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
-    filled.then_some(status.bytes[0])
-}
-
-/// The budget of each of `share` processes that run at once within `limit`: for one alone,
-/// three quarters of `limit`, or all but 1 GiB of it where that is more (past 4 GiB). The rest is
-/// for what the budget does not count (stacks, the allocator's free pages and huge pages, the
-/// footer), the page cache that holds the file, and the OS: under cgroup limits that came to at
-/// most about 125 MiB up to 4 GiB, and huge pages added 100–200 MiB past it, so a fixed 1 GiB
-/// covers a large machine without leaving a quarter of it idle. Each process past the first adds
-/// what its own budget does not count, 128 MiB.
-fn budget_of(limit: u64, share: u64) -> u64 {
-    let limit = limit.saturating_sub((share - 1) * (128 << 20));
-    (limit / 4 * 3).max(limit.saturating_sub(1 << 30)) / share
-}
-
-/// The least cgroup v2 `memory.max` this process is held to: `None` on cgroup v1, outside Linux,
-/// or where every one it can see is `max`. A container may see no cgroup above its own.
-fn cgroup_limit() -> Option<u64> {
-    let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = cgroups.lines().find_map(|line| line.strip_prefix("0::/"))?;
-    least_limit(Path::new(path), |cgroup| {
-        let max = Path::new("/sys/fs/cgroup").join(cgroup).join("memory.max");
-        std::fs::read_to_string(max).ok()
-    })
-}
-
-/// The least limit of the cgroup at `path` and of those it lies in, which hold it too, as
-/// `max_of` reads each one's `memory.max`. One that reads `max`, or has none, sets no limit.
-fn least_limit(path: &Path, max_of: impl Fn(&Path) -> Option<String>) -> Option<u64> {
-    path.ancestors()
-        .filter_map(|cgroup| max_of(cgroup)?.trim().parse().ok())
-        .min()
+    let usable = usable_memory().ok_or("cannot read the machine's memory: give --memory")?;
+    Ok(budget_of(usable, share))
 }
 
 /// Run the query and write its answer to `out`, or as Parquet where `--output` says, then its
 /// time to stderr. An export's folder is noted in `unfinished` once it is there.
-fn run(args: &Args, out: &mut impl Write, unfinished: &OnceLock<PathBuf>) -> Result<(), String> {
+fn answer(args: &Args, out: &mut impl Write, unfinished: &OnceLock<PathBuf>) -> Result<(), String> {
     let started = Instant::now();
-    let open = |path: &String| File::open(path).map_err(|err| format!("{path}: {err}"));
-    let paths = || args.tables.values().flatten();
-    let files = paths().map(open).collect::<Result<Vec<File>, _>>()?;
-    let footers = (paths().zip(&files))
-        .map(|(path, file)| footer(file).map_err(|why| format!("{path}: {why}")))
-        .collect::<Result<_, _>>()?;
-    let types = args.types.clone().into_iter().collect::<Vec<_>>();
-    let tables: Vec<_> = (args.tables.iter())
-        .map(|(name, files)| NativeTable {
-            name,
-            files: files.len(),
-            types: match *name == args.table {
-                true => types.clone(),
-                false => Vec::new(),
-            },
-        })
-        .collect();
-    let (sql, memory) = (&args.sql, Some(args.budget));
-    let hints = PlannerHints::native(memory);
-    let (job, batch_rows) = match &args.output {
-        None => (json_job(&tables, sql, args.row_cap, hints), BATCH_ROWS),
-        Some((target, options)) => {
-            let job = parquet_job(&tables, sql, target, options, hints);
-            (job, export::BATCH_ROWS)
-        }
+    let table = |(name, files): (&String, &Vec<String>)| Table {
+        name: name.clone(),
+        files: files.iter().map(PathBuf::from).collect(),
+        types: match *name == args.table {
+            true => args.types.clone().into_iter().collect(),
+            false => Vec::new(),
+        },
     };
-    let request = PlanRequest {
-        max_nodes: args.nodes,
-        batch_rows,
-        job,
-        footers,
-        min_bytes_per_node: None,
-        hash_reducers: None,
+    let tables: Vec<Table> = args.tables.iter().map(table).collect();
+    let limits = Limits {
+        scans: args.nodes,
+        memory: args.budget,
     };
+    let query = Query::open(&tables, &args.sql, limits).map_err(|why| why.to_string())?;
     let executor = match args.threads {
         0 => Executor::Single(Order::Tiers),
         workers => Executor::Threads(Threads::new(workers)),
     };
-    let job = plan(&request).map_err(|why| why.to_string())?;
-    let sources: Vec<_> = files.iter().map(Source::File).collect();
     let (tasks, wrote) = match &args.output {
         None => {
-            let ran = run_job(&sources, &request, &job, executor, memory)
-                .map_err(|why| why.to_string())?;
+            let ran = query.json(args.row_cap, executor);
+            let ran = ran.map_err(|why| why.to_string())?;
             writeln!(out, "{}", ran.json)
                 .and_then(|()| out.flush())
                 .map_err(|err| format!("writing the answer: {err}"))?;
             let tasks = ran.graphs.iter().map(|graph| graph.kinds.len()).sum();
             (tasks, String::new())
         }
-        Some((target, _)) => {
-            #[cfg(unix)]
-            let signals = hold_signals();
-            let to = Unfinished::begin(target.clone()).map_err(|why| why.to_string())?;
-            unfinished.get_or_init(|| to.folder().to_path_buf());
-            #[cfg(unix)]
-            if let Some(signals) = signals {
-                remove_if_stopped(signals, to.folder().to_path_buf());
-            }
-            let ran = run_export(&sources, &request, &job, executor, memory, to)
-                .map_err(|why| why.to_string())?;
+        Some((target, options)) => {
+            let ran = query.export(target, options, executor, || begin(target, unfinished));
+            let ran = ran.map_err(|why| why.to_string())?;
             let wrote = ran.written;
             let s = if wrote.files == 1 { "" } else { "s" };
             let wrote = format!(
@@ -411,21 +305,36 @@ fn run(args: &Args, out: &mut impl Write, unfinished: &OnceLock<PathBuf>) -> Res
     Ok(())
 }
 
+/// Begin the export to `target`, of which nothing is left if the process is stopped, or out of
+/// time ([`end_after`], which finds it in `unfinished`).
+fn begin(target: &Target, unfinished: &OnceLock<PathBuf>) -> WcolResult<Unfinished> {
+    #[cfg(unix)]
+    let stopped = hold_signals().map_err(|err| format!("handling signals: {err}"))?;
+    let to = Unfinished::begin(target.clone())?;
+    unfinished.get_or_init(|| to.folder().to_path_buf());
+    #[cfg(unix)]
+    remove_if_stopped(stopped, to.folder().to_path_buf());
+    Ok(to)
+}
+
 /// End the process with an error once `limit` has passed, and remove the folder of an export
 /// that is `unfinished`; the system deletes a run's temporary files however it ends. A thread of
 /// its own does it, rather than the run being cancelled, so that the limit also holds while a
 /// file is opened, its footer read or the query planned, and in a step that never returns.
 fn end_after(limit: Duration, unfinished: Arc<OnceLock<PathBuf>>) -> Result<(), String> {
     let end = move || {
-        // It starts before an export holds them, and one that came here would end the process
-        // before [`remove_if_stopped`] saw it.
-        #[cfg(unix)]
-        hold_signals();
         std::thread::sleep(limit);
         if let Some(folder) = unfinished.get() {
             remove_unfinished(folder);
         }
         eprintln!("the query took longer than --timeout {}", limit.as_secs());
+        // At once: `exit` has Node.js close down what its other threads still use.
+        // SAFETY: it only ends the process.
+        #[cfg(unix)]
+        unsafe {
+            libc::_exit(1)
+        };
+        #[cfg(not(unix))]
         std::process::exit(1);
     };
     (std::thread::Builder::new().spawn(end))
@@ -440,99 +349,80 @@ fn remove_unfinished(folder: &Path) {
     let _ = (0..TRIES).any(|_| std::fs::remove_dir_all(folder).is_ok() || !folder.exists());
 }
 
-/// Block the signals that stop the process, as Ctrl-C does, in this thread and those it starts:
-/// what [`remove_if_stopped`] waits for. None if the process ignores them all.
+/// The pipe that [`tell`] writes to.
+#[cfg(unix)]
+static TOLD: AtomicI32 = AtomicI32::new(-1);
+
+/// Handle a signal by writing its number to a pipe, which a handler may do.
+#[cfg(unix)]
+extern "C" fn tell(signal: libc::c_int) {
+    let number = signal as u8;
+    // SAFETY: it reads the one byte of `number`. The pipe is never closed.
+    unsafe { libc::write(TOLD.load(Ordering::Acquire), (&raw const number).cast(), 1) };
+}
+
+/// Have the signals that stop the process, as Ctrl-C does, tell the pipe this returns instead:
+/// what [`remove_if_stopped`] waits for. One the process ignores, as SIGHUP under `nohup`, still
+/// stops nothing.
 ///
-/// One it ignores, as SIGHUP under `nohup`, stops nothing and is not held: Linux keeps a blocked
-/// signal for `sigwait` even then.
+/// They have a handler and are not blocked for `sigwait`, because under Node.js they may come to
+/// threads that this one did not start.
 #[cfg(unix)]
-fn hold_signals() -> Option<libc::sigset_t> {
-    let stops = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
-    let mut stops = stops.into_iter().filter(|&stop| !ignored(stop)).peekable();
-    stops.peek()?;
-    // SAFETY: an all-zero `sigset_t` is a valid place for `sigemptyset` to fill, and the calls
-    // touch only the set and this thread's mask.
-    unsafe {
-        let mut signals: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut signals);
-        for signal in stops {
-            libc::sigaddset(&mut signals, signal);
+fn hold_signals() -> std::io::Result<PipeReader> {
+    let (stopped, told) = std::io::pipe()?;
+    TOLD.store(told.into_raw_fd(), Ordering::Release);
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: `tell` is a handler of a signal's number, and does only what one may.
+        unsafe {
+            if libc::signal(signal, libc::SIG_IGN) != libc::SIG_IGN {
+                libc::signal(signal, tell as *const () as libc::sighandler_t);
+            }
         }
-        libc::pthread_sigmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut());
-        Some(signals)
     }
+    Ok(stopped)
 }
 
-/// Whether the process ignores `signal`, as whatever started it may have set.
+/// Have the first signal that `stopped` tells of remove `folder`, an unfinished export's, and then
+/// stop the process as it would have.
 #[cfg(unix)]
-fn ignored(signal: libc::c_int) -> bool {
-    // SAFETY: an all-zero `sigaction` is a valid place for the call to fill, and with no new
-    // action it changes nothing.
-    unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        libc::sigaction(signal, std::ptr::null(), &mut action);
-        action.sa_sigaction == libc::SIG_IGN
-    }
-}
-
-/// Have the first of `signals`, which every thread holds, remove `folder`, an unfinished export's,
-/// and then stop the process as it would have.
-#[cfg(unix)]
-fn remove_if_stopped(signals: libc::sigset_t, folder: PathBuf) {
+fn remove_if_stopped(mut stopped: PipeReader, folder: PathBuf) {
     std::thread::spawn(move || {
-        let mut signal = 0;
-        // SAFETY: `signals` holds valid signals, and `signal` takes the one that came.
-        if unsafe { libc::sigwait(&signals, &mut signal) } != 0 {
+        let mut signal = [0];
+        if stopped.read_exact(&mut signal).is_err() {
             return;
         }
         remove_unfinished(&folder);
-        // SAFETY: the signal, no longer blocked here, ends the process.
+        // SAFETY: the signal, no longer handled, ends the process.
         unsafe {
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut());
-            libc::raise(signal);
+            libc::signal(signal[0].into(), libc::SIG_DFL);
+            libc::raise(signal[0].into());
         }
     });
 }
 
-fn main() {
-    let ran = parse_args().and_then(|args| {
+/// Run the command with `args`, what follows its name: the process's exit code. It has the
+/// process to itself, whose standard output and error it writes to.
+pub fn run(args: impl Iterator<Item = String>) -> u8 {
+    let ran = parse_args(args).and_then(|args| {
         let unfinished = Arc::new(OnceLock::new());
         if let Some(limit) = args.timeout {
             end_after(limit, Arc::clone(&unfinished))?;
         }
         alloc_track::fit_pages_to_budget(Some(args.budget));
-        run(&args, &mut std::io::stdout().lock(), &unfinished)
+        answer(&args, &mut std::io::stdout().lock(), &unfinished)
     });
-    if let Err(why) = ran {
-        eprintln!("{why}");
-        std::process::exit(1);
+    match ran {
+        Ok(()) => 0,
+        Err(why) => {
+            eprintln!("{why}");
+            1
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use super::{budget_of, least_limit, parse_source, parse_types, source_type};
-
-    const GIB: u64 = 1 << 30;
-
-    #[test]
-    fn budget_is_three_quarters_up_to_4_gib_then_all_but_1_gib() {
-        assert_eq!(budget_of(GIB, 1), 3 * GIB / 4);
-        assert_eq!(budget_of(2 * GIB, 1), 3 * GIB / 2);
-        assert_eq!(budget_of(4 * GIB, 1), 3 * GIB);
-        assert_eq!(budget_of(8 * GIB, 1), 7 * GIB);
-        assert_eq!(budget_of(32 * GIB, 1), 31 * GIB);
-        assert_eq!(budget_of(0, 1), 0);
-    }
-
-    #[test]
-    fn processes_that_run_at_once_split_what_128_mib_for_each_past_the_first_leaves() {
-        assert_eq!(budget_of(32 * GIB, 4), (31 * GIB - 3 * GIB / 8) / 4);
-        assert_eq!(budget_of(2 * GIB, 4), (2 * GIB - 3 * GIB / 8) / 4 * 3 / 4);
-        assert_eq!(budget_of(GIB / 4, 4), 0);
-    }
+    use super::{parse_source, parse_types, source_type};
 
     #[test]
     fn a_source_is_a_table_and_its_files() {
@@ -542,28 +432,6 @@ mod tests {
         for wrong in ["orders", "=a.parquet", "orders=", "orders=a.parquet,"] {
             assert!(parse_source(wrong).is_err(), "{wrong}");
         }
-    }
-
-    /// A cgroup without a limit is held to those above it, and one with its own to the least.
-    #[test]
-    fn a_cgroup_is_held_to_every_limit_above_it() {
-        let max_of = |cgroup: &Path| {
-            let max = match cgroup.to_str()? {
-                "job" => "1000\n",
-                "job/wide" => "2000\n",
-                "job/narrow" => "500\n",
-                "job/open" => "max\n",
-                _ => return None,
-            };
-            Some(max.to_string())
-        };
-        let limit = |path| least_limit(Path::new(path), max_of);
-        assert_eq!(limit("job/open"), Some(1000));
-        assert_eq!(limit("job/open/no-controller"), Some(1000));
-        assert_eq!(limit("job/wide"), Some(1000));
-        assert_eq!(limit("job/narrow"), Some(500));
-        assert_eq!(limit("other"), None);
-        assert_eq!(limit(""), None);
     }
 
     #[test]

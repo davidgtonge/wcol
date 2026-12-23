@@ -30,7 +30,7 @@ fn units(scale: u8) -> Result<i64, PlanError> {
 
 /// `expr` as DuckDB reads a number beside a DECIMAL, its units and their scale: an integer or a
 /// number written with a point, or arithmetic of them; not one with an exponent, a DOUBLE.
-pub(super) fn literal(expr: &Expr<'_>) -> Option<(i64, u8)> {
+pub(in crate::plan::sql_parser) fn literal(expr: &Expr<'_>) -> Option<(i64, u8)> {
     if fold::is_double(expr) {
         return None;
     }
@@ -40,7 +40,10 @@ pub(super) fn literal(expr: &Expr<'_>) -> Option<(i64, u8)> {
 }
 
 /// The scale of a result of `op` on DECIMALs of `scales`, and the scale each is brought to first.
-fn result_scale(multiplies: bool, [left, right]: [u8; 2]) -> Result<(u8, [u8; 2]), PlanError> {
+pub(in crate::plan::sql_parser) fn result_scale(
+    multiplies: bool,
+    [left, right]: [u8; 2],
+) -> Result<(u8, [u8; 2]), PlanError> {
     let (scale, operands) = match multiplies {
         true => (left + right, [left, right]),
         false => (left.max(right), [left.max(right); 2]),

@@ -44,24 +44,8 @@ jobs:
       # The binary links these crates and the C libraries inside them, whose licences ask for
       # their text to go with it.
       - name: Third-party licences
-        working-directory: rust
         run: |
-          cargo tree --locked -p wcol -e normal --prefix none --format '{p}' | grep -v '(.*[/\\]' > "$RUNNER_TEMP/linked"
-          cargo metadata --locked --all-features --format-version 1 | python3 -c '
-          import json, pathlib, sys
-          linked = {tuple(line.split()[:2]) for line in open(sys.argv[1])}
-          for p in json.load(sys.stdin)["packages"]:
-              crate = (p["name"], "v" + p["version"])
-              if crate not in linked:
-                  continue
-              linked.remove(crate)
-              print("=" * 80, p["name"], p["version"], p["license"], sep="\n")
-              root = pathlib.Path(p["manifest_path"]).parent
-              for f in sorted(root.rglob("*")):
-                  if f.is_file() and f.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE")):
-                      print("-" * 80, f.relative_to(root), f.read_text(errors="replace"), sep="\n")
-          sys.exit(f"no licence for {linked}" if linked else 0)
-          ' "$RUNNER_TEMP/linked" > "$RUNNER_TEMP/THIRD-PARTY-LICENSES"
+          scripts/third-party-licences.sh wcol > "$RUNNER_TEMP/THIRD-PARTY-LICENSES"
           grep -c '^=' "$RUNNER_TEMP/THIRD-PARTY-LICENSES"
       - name: Archive
         run: |

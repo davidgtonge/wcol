@@ -195,7 +195,7 @@ In names, letters, digits and `- _ .` stay as they are, and other characters are
 ## What is in a file
 
 - **Row groups.** A row group is a slice of rows that a reader can take on its own. It has 65,536 rows, or as many as `"targetRowGroupRows"` in `output` says. It ends earlier if a text column in it reaches 2 MiB.
-- **Types.** Whole numbers, floats, booleans, text and dates keep their types. Times, decimals and UUIDs cannot be written yet. Such a query is refused.
+- **Types.** Whole numbers, floats, booleans, text, dates and timestamps keep their types. Times of day, decimals, UUIDs and timestamps [in whole seconds](command.md#dates-kept-as-numbers) cannot be written yet. Such a query is refused.
 - **No compression, and no statistics.** Files are larger than those from other writers, and a reader cannot skip row groups by their lowest and highest values.
 
 A join cannot be written yet either.

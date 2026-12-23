@@ -21,7 +21,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
       ["Numbers, booleans, text, dates, times, UUIDs, and decimals of up to 18 digits", EVERYWHERE],
       ["Nested columns, wider decimals, intervals and INT96 timestamps", NOWHERE],
       ["A file at a URL", ["no", "yes", "yes"], "Its server must answer range requests."],
-      ["Several files read as one table", ["no", "no", "yes"]],
+      ["Several files read as one table", ["yes", "no", "yes"]],
       ["CSV", ["soon", "no", "no"]],
       ["Iceberg tables", ["soon", "soon", "soon"]],
     ],
@@ -40,12 +40,12 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     group: "Joins",
     rows: [
       [
-        "<code>INNER</code>, <code>LEFT</code>, <code>RIGHT</code>, <code>FULL</code>, <code>SEMI</code> and <code>ANTI JOIN</code> of a file with itself",
+        "<code>INNER</code>, <code>LEFT</code>, <code>RIGHT</code>, <code>FULL</code>, <code>SEMI</code> and <code>ANTI JOIN</code>, and tables listed by commas",
         ["yes", "soon", "soon"],
         "In the browser and on Cloudflare, only some forms run today.",
       ],
-      ["Joins of several files", ["soon", "soon", "soon"]],
-      ["Joins with no equality in <code>ON</code>, <code>USING</code>, and tables listed by commas", NOWHERE],
+      ["Joins of several files", ["yes", "soon", "soon"], "What does not fit in memory goes to disk."],
+      ["Joins with no equality in <code>ON</code>, and <code>USING</code>", NOWHERE],
     ],
   },
   {

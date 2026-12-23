@@ -605,6 +605,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wcol-iceberg"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "wcol-node-wasm"
 version = "0.1.0"
 dependencies = [

@@ -66,7 +66,7 @@ fn a_column_the_table_lacks_is_the_requests_and_only_what_wcol_cannot_run_is_uns
         assert_eq!(unknown.class(), ErrorClass::BadInput, "{sql}");
         assert_eq!(unknown.as_str(), "unknown column", "{sql}");
     }
-    for sql in ["SELEKT 1", "SELECT abs(UserID) FROM hits"] {
+    for sql in ["SELEKT 1", "SELECT sqrt(UserID) FROM hits"] {
         let unsupported = plan_sql(sql, &footer).unwrap_err();
         assert_eq!(unsupported.class(), ErrorClass::Refused, "{sql}");
         assert!(

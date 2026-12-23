@@ -579,6 +579,9 @@ fn maps_give_what_duckdb_does() {
         (TextMap::Upper, "", ""),
         (TextMap::Trim, "\u{3000} \u{A0}a b\u{2002} ", "a b"),
         (TextMap::Trim, "\ta\n", "\ta\n"),
+        (TextMap::TrimStart, "\u{3000} a b\u{A0} ", "a b\u{A0} "),
+        (TextMap::TrimEnd, "\u{3000} a b\u{A0} ", "\u{3000} a b"),
+        (TextMap::TrimEnd, "  ", ""),
         (replace("bc", "x"), "abcabcb", "axaxb"),
         (replace("aa", "b"), "aaa", "ba"),
         (replace("", "x"), "abc", "abc"),
@@ -621,6 +624,8 @@ fn maps_of_rows_and_entries_match_each_value_mapped() {
         TextMap::Lower,
         TextMap::Upper,
         TextMap::Trim,
+        TextMap::TrimStart,
+        TextMap::TrimEnd,
         TextMap::Replace {
             from: "ab".into(),
             to: "xyz".into(),

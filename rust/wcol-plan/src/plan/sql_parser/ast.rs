@@ -41,12 +41,12 @@ impl<'a> Reads<'a> {
 /// The two tables a JOIN reads, each under the name that qualifies its columns in the query
 /// ([`Expr::Qualified`]), left then right; which rows it keeps; and its ON, lowered, with the
 /// right side's own filter, which a LEFT, SEMI or ANTI JOIN applies before it pairs rows (the
-/// left side's is in the query's WHERE).
+/// left side's is in the query's WHERE): `None` where neither is.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinReads<'a> {
     pub kind: JoinKind,
     pub sides: [(Ident<'a>, Ident<'a>); 2],
-    pub on: Expr<'a>,
+    pub on: Option<Expr<'a>>,
 }
 
 /// A query as written: its FROM may name a query of its WITH, or nest one.
@@ -121,7 +121,8 @@ pub struct Join<'a> {
     pub kind: JoinKind,
     pub left: Joined<'a>,
     pub right: Joined<'a>,
-    pub on: Expr<'a>,
+    /// `None` of a CROSS JOIN, which is an INNER one that pairs every row.
+    pub on: Option<Expr<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

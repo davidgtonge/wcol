@@ -233,6 +233,10 @@ impl ParquetMetadataCatalog {
                     DateField::Month => Some((1, 12)),
                     DateField::Day => Some((1, 31)),
                     DateField::Week => Some((1, 53)),
+                    DateField::Quarter => Some((1, 4)),
+                    DateField::DayOfWeek => Some((0, 6)),
+                    DateField::IsoDayOfWeek => Some((1, 7)),
+                    DateField::DayOfYear => Some((1, 366)),
                     DateField::Hour => Some((0, 23)),
                     DateField::Minute | DateField::Second => Some((0, 59)),
                 };

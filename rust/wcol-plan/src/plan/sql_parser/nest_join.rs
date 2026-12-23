@@ -4,7 +4,7 @@
 
 use super::fuse::{conjunction, conjuncts};
 use super::lower::same_name;
-use super::unnest::{derived, source_name};
+use super::unnest::{derived, keep_names, source_name};
 use super::walk::{children, visit_mut};
 use super::{Expr, Ident, Join, Joined, Names, PlanError, Query, SelectItem, Source, Written};
 
@@ -54,13 +54,11 @@ pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result
     let nested = names.add("#j".into());
     let aliases: Vec<_> = select.iter().filter_map(|item| item.alias).collect();
     let aliased = |expr: &Expr<'a>| matches!(expr, Expr::Ident(name) if named(*name, &aliases));
-    for item in select.iter_mut() {
-        item.alias = item.name();
-    }
+    keep_names(select, names);
     let mut columns: Vec<(Expr<'a>, Ident<'a>)> = Vec::new();
     let mut unnamed = false;
     let exprs = (select.iter_mut().map(|item| &mut item.expr))
-        .chain([on])
+        .chain(on)
         .chain(where_)
         .chain(group_by)
         .chain(having)
@@ -109,14 +107,14 @@ pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result
 }
 
 /// The names of the tables and queries `side` joins, or its own.
-fn tables<'a>(side: &Joined<'a>) -> Vec<Ident<'a>> {
+pub(super) fn tables<'a>(side: &Joined<'a>) -> Vec<Ident<'a>> {
     match &side.source {
         Source::Join(join) => [tables(&join.left), tables(&join.right)].concat(),
         source => side.alias.or(source_name(source)).into_iter().collect(),
     }
 }
 
-fn named(name: Ident<'_>, names: &[Ident<'_>]) -> bool {
+pub(super) fn named(name: Ident<'_>, names: &[Ident<'_>]) -> bool {
     names.iter().any(|own| same_name(*own, name))
 }
 

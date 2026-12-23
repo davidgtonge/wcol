@@ -46,17 +46,16 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
          and \\p",
         &["F44f"],
     ),
-    ("LIKE with ESCAPE", &["F41"]),
     (
-        "text functions: regexp_extract, split_part, starts_with, contains, strpos, and \
-         regexp_replace with flags or a class the regex build leaves out",
-        &["E14", "E15", "E17", "E18", "F52", "F53", "F55"],
+        "text functions: regexp_extract, split_part, and regexp_replace with flags or a class \
+         the regex build leaves out",
+        &["E14", "E15", "E17", "E18"],
     ),
     (
         "date and time functions and literals",
         &["E29", "E30", "E31", "E32", "F59", "F60", "F61", "F62"],
     ),
-    ("hash and abs", &["E34", "E42"]),
+    ("hash", &["E34"]),
     ("CASE in its simple form", &["E24"]),
     (
         "aggregates WCOL lacks, FILTER, and SUM or AVG of DISTINCT",
@@ -68,7 +67,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
     (
         "a NULL selected, or a constant without FROM",
-        &["T12", "S19", "S255"],
+        &["T12", "S19", "S255", "J30"],
     ),
     (
         "boolean literals and columns in WHERE",
@@ -104,16 +103,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("LZ4 and Brotli pages", &["P05", "P06", "P07b"]),
     ("BYTE_STREAM_SPLIT floats", &["P10", "P10b"]),
-    ("a text range", &["F12", "F12b"]),
     (
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
          besides the above",
         &["Rb033"],
-    ),
-    (
-        "randomized ClickBench queries, Rc001 on, with a CROSS JOIN, or a JOIN beside another \
-         gap",
-        &["Rd048"],
     ),
     (
         "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \
@@ -143,9 +136,17 @@ const REFUSED: &[(&str, &[&str])] = &[
         &["S348"],
     ),
     (
+        "a GROUP BY of an alias in a query joined to several correlated subqueries: only the \
+         table's columns settle whether it is one of them",
+        &["S360"],
+    ),
+    (
         "DuckDB rounds a DECIMAL by its digits; WCOL computes one in a double, which may lie on \
          the other side of a tie or a whole number",
-        &["E463", "E464", "E467", "E468", "E469"],
+        &[
+            "E463", "E464", "E467", "E468", "E469", "E473", "E474", "E475", "E476", "E477", "E478",
+            "E479", "E490", "E491", "E492", "E493", "E494", "E495",
+        ],
     ),
 ];
 

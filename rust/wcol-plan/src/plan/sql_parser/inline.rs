@@ -9,8 +9,8 @@ use super::lower::{lower, same_name, Nested, Read};
 use super::plan::has_aggregate;
 use super::walk::{children, exprs, nested};
 use super::{
-    BinOp, Cte, Expr, Ident, JoinKind, PlanError, Query, SelectItem, SetOp, Source, Subquery,
-    Written,
+    BinOp, Cte, Expr, Ident, JoinKind, NumberKind, PlanError, Query, SelectItem, SetOp, Source,
+    Subquery, Written,
 };
 
 /// What a nested query gave, by its id, once the steps before it ran.
@@ -29,19 +29,25 @@ pub enum Answer {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Int(i64),
-    /// A finite float: its magnitude, printed exactly and with an exponent, as DuckDB reads a
-    /// DOUBLE and no DECIMAL, and its sign.
+    /// A finite float: its magnitude, printed exactly, a DOUBLE's with an exponent and a
+    /// DECIMAL's without, as DuckDB reads each, and its sign.
     Float {
         text: String,
         negative: bool,
     },
     Text(String),
+    /// A day, as `YYYY-MM-DD`.
+    Date(String),
     Null,
 }
 
 impl Value {
-    pub fn float(value: f64) -> Option<Self> {
-        let text = format!("{:e}", value.abs());
+    /// The finite `value`, a `number` in DuckDB.
+    pub fn float(value: f64, number: NumberKind) -> Option<Self> {
+        let text = match number {
+            NumberKind::Integer | NumberKind::Double => format!("{:e}", value.abs()),
+            NumberKind::Decimal | NumberKind::Nearest | NumberKind::Near => value.abs().to_string(),
+        };
         let negative = value.is_sign_negative();
         value.is_finite().then_some(Self::Float { text, negative })
     }
@@ -59,6 +65,10 @@ impl Value {
                 },
             },
             Self::Text(text) => Expr::Str(Cow::Borrowed(text)),
+            Self::Date(day) => Expr::Cast {
+                expr: Box::new(Expr::Str(Cow::Borrowed(day))),
+                to: Ident("date"),
+            },
             Self::Null => Expr::Null,
         }
     }
@@ -303,7 +313,7 @@ fn inline_in<'s, 'a>(
     let read = Read::Join {
         sides: &sides,
         kind: join.kind,
-        on: &join.on,
+        on: join.on.as_ref(),
     };
     lower(query, &read, answers)
 }

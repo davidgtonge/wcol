@@ -180,8 +180,8 @@ fn plan_steps(
             let names = Names::default();
             let written = parse_sql(query_sql, &names)?;
             let (query, items) = inline(&written, &[]).map_err(sql_error)?;
-            let objects = sources.objects(table_places(&query, &sources)?);
-            let planned = plan_inlined(query, &items, same_schema(&objects)?)
+            let objects = sources.objects(sources.read(one_table(&query)?)?);
+            let planned = plan_inlined(query, &items, same_schema(&objects)?, &[])
                 .map_err(|err| err.context("sql"))?;
             let (mut exec, plan, columns) =
                 plan_logical_job(planned, &objects, config.max_nodes, batch_rows, &config)?;
@@ -489,14 +489,19 @@ fn next_graph(
     let (query, items) = inline(&written, &answers).map_err(sql_error)?;
     if let Reads::Join(_) = query.from {
         let (exec, plan, columns) = plan_join(query, &items, sources, batch_rows, config)?;
-        return Ok(Next::Joined(exec, columns, plan.estimated_group_bytes()));
+        return Ok(Next::Joined(
+            exec,
+            columns.results,
+            plan.estimated_group_bytes(),
+        ));
     }
-    let places = table_places(&query, sources)?;
-    let objects = sources.objects(places.clone());
+    let table = one_table(&query)?;
+    let places = sources.read(table)?;
+    let (objects, numbers) = (sources.objects(places.clone()), sources.numbers(table));
     // A late read reads the job's own table back, first among its sources.
     let late = late.filter(|_| places.start == 0);
     let planned =
-        plan_inlined(query, &items, same_schema(&objects)?).map_err(|err| match late {
+        plan_inlined(query, &items, same_schema(&objects)?, numbers).map_err(|err| match late {
             Some(_) => err,
             None => err.context("sql"),
         })?;
@@ -648,12 +653,12 @@ fn typed_footer(footer: &Arc<Plan>, types: &[(String, Logical)]) -> WcolResult<A
     Ok(Arc::new(typed))
 }
 
-/// The places among `sources` of the objects of the one table `query` reads.
-fn table_places(query: &Query<'_>, sources: &Sources) -> WcolResult<Range<usize>> {
-    let Reads::Table(table) = query.from else {
-        return Err(WcolError::new(ErrorClass::Refused, "a model of a JOIN"));
-    };
-    sources.read(table.0)
+/// The one table `query` reads.
+fn one_table<'a>(query: &Query<'a>) -> WcolResult<&'a str> {
+    match query.from {
+        Reads::Table(table) => Ok(table.0),
+        Reads::Join(_) => Err(WcolError::new(ErrorClass::Refused, "a model of a JOIN")),
+    }
 }
 
 /// `{"kind":..,"sources":[{"bucket":..,"key":..} | {"url":..}]}` for the host.

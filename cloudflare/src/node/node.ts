@@ -5,7 +5,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { coloOnce } from "../colo.ts";
-import { errorReceipt, type ErrorReceipt } from "../../../src/runtime/error-class.ts";
+import { errorReceipt, WcolError, type ErrorReceipt } from "../../../src/runtime/error-class.ts";
 import type { ResidentGraph, ResidentMemoryStats } from "../../../src/runtime/host/resident-graph.ts";
 import {
   abortHashAttemptOnNode,
@@ -202,6 +202,7 @@ export class WcolNode extends DurableObject {
    * ended here will not come back.
    */
   private async awaitSession(params: { jobId: string; executionAttempt: number }): Promise<void> {
+    await this.refuseLostSession(params);
     await this.whenReady(
       () =>
         (this.execution !== null && sameNodeAttempt(this.execution, params) && this.hashIngress.session !== null) ||
@@ -211,6 +212,21 @@ export class WcolNode extends DurableObject {
     );
     this.refuseSuperseded(params);
     this.requireActive(params);
+  }
+
+  /**
+   * The runtime can give this object a new instance while the one that was prepared runs on, so
+   * its caller sees nothing break. The session went with it, and nobody prepares an attempt's
+   * object twice: an edge that waited here would hold its scan until the attempt stalls. A
+   * claim arms the lease alarm, and storage outlives the instance, so an alarm found before
+   * this instance's first claim says there was another.
+   */
+  private async refuseLostSession(params: { jobId: string; executionAttempt: number }): Promise<void> {
+    const claimed = () => this.execution !== null || this.lastEnd !== null;
+    if (claimed()) return;
+    const armed = await this.nodeState.storage.getAlarm();
+    if (armed === null || claimed()) return;
+    throw new WcolError("retryable", `this node object restarted and lost its session of ${params.jobId} attempt ${params.executionAttempt}`);
   }
 
   private refuseSuperseded(params: { jobId: string; executionAttempt: number }): void {

@@ -11,7 +11,7 @@ use std::time::Duration;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use wcol::package;
-use wcol::query::{Query, Table};
+use wcol::query::{Query, Table, Tables};
 use wcol_data::error::WcolResult;
 
 use crate::answer::{Answer, Reading};
@@ -72,7 +72,11 @@ impl Connection {
         let stop = Arc::new(AtomicBool::new(false));
         let query = || {
             let (threads, limits) = package::limits(self.threads, self.memory, self.parts)?;
-            let query = Query::open(&self.tables, &sql, limits)?;
+            let query = Query {
+                tables: Arc::new(Tables::open(self.tables.clone())?),
+                sql,
+                limits,
+            };
             let mut batches = query.record_batches(threads, Arc::clone(&stop))?;
             let first = batches.next().transpose();
             Ok((batches, first))

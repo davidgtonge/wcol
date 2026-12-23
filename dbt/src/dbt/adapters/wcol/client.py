@@ -3,10 +3,12 @@
 import json
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import boto3
 import requests
+from boto3.s3.transfer import TransferConfig
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
@@ -15,6 +17,10 @@ from dbt.adapters.wcol.wire import MAX_BODY_BYTES, Done, Failed, Pending, read_a
 
 _TRIES = 3
 _UNAVAILABLE = {502, 503, 504}
+# Files copied at a time.
+_COPIES = 8
+# One request copies at most 5 GiB: a larger file is copied in parts.
+_COPY = TransferConfig(multipart_threshold=1 << 30, multipart_chunksize=512 << 20)
 
 
 class Coordinator:
@@ -111,11 +117,23 @@ class Bucket:
         except (ClientError, BotoCoreError) as error:
             raise self._failed("write", key, error) from error
 
-    def delete(self, key: str) -> None:
+    def copy(self, pairs: Sequence[Tuple[str, str]]) -> None:
+        """Copy each pair's first key to its second, in the bucket itself: no bytes come here."""
+        with ThreadPoolExecutor(_COPIES) as pool:
+            list(pool.map(lambda pair: self._copy(*pair), pairs))
+
+    def _copy(self, key: str, to: str) -> None:
         try:
-            self._s3.delete_object(Bucket=self._name, Key=key)
+            self._s3.copy({"Bucket": self._name, "Key": key}, self._name, to, Config=_COPY)
         except (ClientError, BotoCoreError) as error:
-            raise self._failed("delete", key, error) from error
+            raise self._failed("copy", key, error) from error
+
+    def delete(self, keys: Iterable[str]) -> None:
+        for key in keys:
+            try:
+                self._s3.delete_object(Bucket=self._name, Key=key)
+            except (ClientError, BotoCoreError) as error:
+                raise self._failed("delete", key, error) from error
 
     def keys(self, prefix: str) -> List[str]:
         try:

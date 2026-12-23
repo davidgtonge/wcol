@@ -2,15 +2,16 @@
 Where the adapter keeps tables in the bucket, under the profile's `prefix`:
 
     <prefix>/catalog/<schema>/<identifier>.json        which files the table is now
-    <prefix>/tables/<schema>/<identifier>/<build>/     one build's export: WCOL's _manifest.json
+    <prefix>/tables/<schema>/<identifier>/<build>/     one build's files
 
-A build writes to a prefix of its own, and becomes the table when its catalogue entry is
-written, in one object write. Pure: no I/O.
+A build is named by its job and has a folder of its own. It becomes the table when its catalogue
+entry is written, in one object write. Pure: no I/O.
 """
 
 import json
 import re
-from typing import Iterable, List, Tuple
+from dataclasses import dataclass
+from typing import Iterable, List, Optional, Tuple
 
 from dbt.adapters.wcol.errors import WcolError
 from dbt.adapters.wcol.refs import Model
@@ -36,7 +37,7 @@ def catalog_key(root: str, table: Model) -> str:
     return f"{schema_prefix(root, table.schema)}{_segment(table.identifier)}.json"
 
 
-def export_prefix(root: str, table: Model, build: str) -> str:
+def build_prefix(root: str, table: Model, build: str) -> str:
     return f"{root}/tables/{_segment(table.schema)}/{_segment(table.identifier)}/{build}/"
 
 
@@ -65,12 +66,26 @@ def manifest_files(manifest: str, job_id: str) -> Tuple[str, ...]:
     return files
 
 
-def catalog_entry(job_id: str, files: Tuple[str, ...]) -> str:
-    return json.dumps({"version": 1, "jobId": job_id, "files": list(files)})
+def table_files(folder: str, count: int) -> Tuple[str, ...]:
+    """The keys of a build's `count` files. Their order is the rows' order."""
+    return tuple(f"{folder}part-{index:05}.parquet" for index in range(count))
 
 
-def entry_files(entry: str) -> Tuple[str, ...]:
-    value = json.loads(entry)
-    if value.get("version") != 1 or not value.get("files"):
+@dataclass(frozen=True)
+class Entry:
+    """What a table is now: a build and its files, and the build it replaced."""
+
+    build: str
+    files: Tuple[str, ...]
+    replaced: Optional[str] = None
+
+
+def write_entry(entry: Entry) -> str:
+    return json.dumps({"version": 1, "build": entry.build, "files": list(entry.files), "replaced": entry.replaced})
+
+
+def read_entry(text: str) -> Entry:
+    value = json.loads(text)
+    if value.get("version") != 1 or not value.get("build") or not value.get("files"):
         raise WcolError("a catalogue entry is not one that this version of dbt-wcol writes")
-    return tuple(value["files"])
+    return Entry(value["build"], tuple(value["files"]), value.get("replaced"))

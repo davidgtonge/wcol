@@ -9,7 +9,7 @@
  * Prints its port, and serves until stdin closes.
  */
 import fs from "node:fs";
-import http from "node:http";
+import http, { type IncomingHttpHeaders } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -53,7 +53,7 @@ async function jobs(method: string, url: URL, authorization: string | undefined,
   return json(answer.error === "unknown job" ? 404 : 200, answer);
 }
 
-function objects(method: string, url: URL, body: Buffer): Answer {
+function objects(method: string, url: URL, headers: IncomingHttpHeaders, body: Buffer): Answer {
   const key = decodeURIComponent(url.pathname.slice(`/${BUCKET}/`.length));
   if (url.searchParams.get("list-type") === "2") {
     const prefix = url.searchParams.get("prefix") ?? "";
@@ -66,9 +66,17 @@ function objects(method: string, url: URL, body: Buffer): Answer {
     };
   }
   switch (method) {
-    case "PUT":
+    case "PUT": {
+      const copied = headers["x-amz-copy-source"];
+      if (typeof copied === "string") {
+        const found = bucket.objects.get(decodeURIComponent(copied).slice(`${BUCKET}/`.length));
+        if (!found) return { status: 404, type: "application/xml", body: "<Error><Code>NoSuchKey</Code></Error>" };
+        bucket.objects.set(key, found);
+        return { status: 200, type: "application/xml", body: '<CopyObjectResult><ETag>"copied"</ETag></CopyObjectResult>' };
+      }
       bucket.objects.set(key, new Uint8Array(body));
       return { status: 200, body: "" };
+    }
     case "DELETE":
       bucket.objects.delete(key);
       return { status: 204, body: "" };
@@ -97,11 +105,14 @@ const server = http.createServer(async (request, response) => {
       ? await jobs(request.method ?? "GET", url, request.headers.authorization, body.toString())
       : url.pathname.startsWith("/catalog")
         ? catalog(url)
-        : objects(request.method ?? "GET", url, body);
+        : objects(request.method ?? "GET", url, request.headers, body);
   } catch (error) {
     answer = json(500, { error: String(error) });
   }
-  response.writeHead(answer.status, answer.type ? { "content-type": answer.type } : {}).end(answer.body);
+  response.writeHead(answer.status, {
+    "content-length": Buffer.byteLength(answer.body),
+    ...(answer.type ? { "content-type": answer.type } : {}),
+  }).end(request.method === "HEAD" ? undefined : answer.body);
 });
 
 server.listen(0, "127.0.0.1", () => {

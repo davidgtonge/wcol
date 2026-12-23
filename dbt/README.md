@@ -2,7 +2,7 @@
 
 A [dbt](https://docs.getdbt.com/) adapter for WCOL. It runs `table` models on your [Cloudflare deployment](../docs/deploy.md), writes each as Parquet to your bucket, and runs dbt's tests on them.
 
-This is a first version. It has run against a local WCOL only, never against Cloudflare, and it is not on PyPI. It is for models that read **one table at a time**: WCOL cannot write the result of a join as Parquet.
+This is a first version. It has run against a local WCOL only, never against Cloudflare, and it is not on PyPI. It needs WCOL newer than 0.2.0 for models that join.
 
 ## Install
 
@@ -60,13 +60,13 @@ sources:
               iceberg: { catalog: main, namespace: sales, table: events }
 ```
 
-`key`, `keys`, `bucket` and `types` mean what they do [in a job](../docs/job-api.md#request). In `iceberg`, the namespace is the source's name and the table is the table's name, unless set.
+`key`, `keys`, `bucket` and `types` mean what they do [in a job](../docs/job-api.md#request). In `iceberg`, the namespace is the source's name and the table is the table's name, unless set. WCOL reads Iceberg only if it was [built with it](../docs/deploy.md#iceberg-catalogs).
 
 ## Models
 
 Set `+materialized: table` in `dbt_project.yml`. dbt's default is `view`, which WCOL cannot keep. `ephemeral` models work too.
 
-A model can do what [a Parquet export](../docs/transform.md) can: filter, compute, `GROUP BY`, `ORDER BY`, window functions and `UNION ALL`. It reads `ref()` and `source()`: a table's name written out is not found.
+A model can do what [a Parquet export](../docs/transform.md) can: filter, compute, join, `GROUP BY`, `ORDER BY`, window functions and `UNION ALL`. In a join, name the columns: WCOL refuses `SELECT *` there. It reads `ref()` and `source()`: a table's name written out is not found.
 
 Each table's name in a query is its schema and name, as one word: `"analytics.orders"`. So give a table an alias to name its columns by it, as in `from {{ ref('orders') }} as orders`.
 
@@ -74,17 +74,17 @@ Each table's name in a query is its schema and name, as one word: `"analytics.or
 
 ```text
 dbt/catalog/analytics/orders.json          the files that are analytics.orders now
-dbt/tables/analytics/orders/<job id>/      one build: the _manifest.json of its export
-_jobs/<job id>/…                           the build's Parquet files
+dbt/tables/analytics/orders/<job id>/      one build's Parquet files
 ```
 
-A build is a job that writes to a new prefix. When the job has completed, the adapter reads its manifest and writes the catalog entry, in one write. That write is the replacement: a query reads either the old files or the new ones, never some of each. If a build fails, the entry stays as it was.
+A build is a job, which writes its files under `_jobs/`. When it has completed, the adapter has the bucket copy them to a new folder of the table, writes the catalog entry in one write, and deletes the files under `_jobs/`. That write is the replacement: a query reads either the old files or the new ones, never some of each. If a build fails, the entry stays as it was.
 
 What follows from this:
 
-- **Keep `_jobs/`.** Your tables' files are there. Do not set the [lifecycle rule](../docs/deploy.md) that deletes old files under it.
-- **Old builds stay.** Nothing deletes the files of a replaced or dropped table, as a query may still be reading them. They take space until you delete them yourself.
-- **Two runs at once** that build one table each complete, and the one that writes its entry last wins.
+- **`_jobs/` may be cleaned.** No table's files are there, so the [lifecycle rule](../docs/deploy.md) that deletes old files under it is safe. Do not set one for `dbt/`.
+- **One old build stays,** as a query may still be reading it. The next build of the table deletes it. So a table takes the space of two builds.
+- **A dropped table's files go at once,** and a query that is still reading them fails.
+- **Two runs at once** that build one table each complete, and the one that writes its entry last wins. The other's files may stay in `dbt/tables/`, as may those of a run that was killed. Nothing reads them.
 - **Each build is by itself.** A `dbt run` that fails half way leaves some tables new and some old.
 - Schema and table names have only letters, digits, `_` and `-`.
 
@@ -104,7 +104,6 @@ A test's answer is JSON, so it may join. It may not select a comparison as a col
 Each of these fails with its reason:
 
 - `view`, `materialized_view` and `incremental` models, snapshots, seeds and `dbt clone`.
-- A model that joins.
 - Writing a model as an Iceberg table. WCOL only reads them.
 - Unit tests, `store_failures`, source freshness and functions.
 - `pre_hook`, `post_hook`, `grants`, `sql_header`, `persist_docs`, `partition_by` and enforced contracts.
@@ -129,4 +128,4 @@ dbt/.venv/bin/pip install -e 'dbt[test]'
 dbt/.venv/bin/pytest dbt/tests
 ```
 
-`tests/unit` needs neither. `tests/e2e` runs `dbt build` and `dbt test` on a small project, against the real coordinator and nodes in one process (`tests/e2e/coordinator.ts`). The Worker's front, R2 and its S3 API, and the Iceberg catalog are stand-ins there, so nothing checks the S3 signatures or R2's behaviour.
+`tests/unit` needs neither. The model of an Iceberg source is tested if the Wasm was built with `npm run build:wasm:iceberg`. `tests/e2e` runs `dbt build` and `dbt test` on a small project, against the real coordinator and nodes in one process (`tests/e2e/coordinator.ts`). The Worker's front, R2 and its S3 API, and the Iceberg catalog are stand-ins there, so nothing checks the S3 signatures or R2's behaviour.

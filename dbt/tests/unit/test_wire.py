@@ -50,4 +50,4 @@ def test_column_types():
 
 
 def test_a_refusal_is_explained():
-    assert "cannot write the result of a join" in str(WcolError("plan job: a JOIN's Parquet export", "refused"))
+    assert "needs a ref() or a source()" in str(WcolError("plan job: a SELECT without FROM", "refused"))

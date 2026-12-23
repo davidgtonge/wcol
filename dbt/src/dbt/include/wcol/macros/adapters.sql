@@ -12,7 +12,7 @@
 
 {#- `store_failures` creates a table through this. -#}
 {% macro wcol__create_table_as(temporary, relation, compiled_code, language='sql') %}
-  {% do wcol__unsupported("`store_failures`", "it is not implemented, and the failing rows of a `relationships` test come from a join, which WCOL cannot write as Parquet") %}
+  {% do wcol__unsupported("`store_failures`", "it is not implemented") %}
 {% endmacro %}
 
 {% macro wcol__create_view_as(relation, sql) %}

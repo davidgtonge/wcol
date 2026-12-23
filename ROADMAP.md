@@ -36,6 +36,6 @@ ClickBench has a language model write new queries over its data, so that no engi
 
 ## 6. Run dbt models
 
-- **Today:** a first [dbt adapter](dbt/README.md), tried against a local WCOL only. It builds `table` models that read one table, from declared Parquet or Iceberg sources and from other models, writes them as Parquet, and runs dbt's four generic tests.
-- **Next:** try it on a Cloudflare deployment. Then models that join, which needs WCOL to write a join's result as Parquet, and a job API that names an export's files, so that the adapter needs no keys to the bucket. Writing Iceberg tables comes after.
+- **Today:** a first [dbt adapter](dbt/README.md), tried against a local WCOL only. It builds `table` models, joins too, from declared Parquet or Iceberg sources and from other models, writes them as Parquet, and runs dbt's four generic tests.
+- **Next:** try it on a Cloudflare deployment. Then tables that WCOL itself keeps and names, so that the adapter needs no keys to the bucket, and `incremental` models. Writing Iceberg tables comes after.
 - **Done when:** `dbt build --target wcol --select ...` builds part of a real project, and its tables match the warehouse's.

@@ -106,7 +106,19 @@ def test_build_makes_the_tables_and_passes_their_tests(project, session):
     paid = rows(session, f"select sum(orders), sum(total) from {table('paid_by_customer')}")
     assert paid == [[1667, sum(i % 97 for i in range(5000) if i % 3 == 1)]]
     assert rows(session, f"select count(*) from {table('no_orders')}") == [[0]]
-    # The Iceberg source: 300 ids but one deleted.
+    # Joins of two tables and of three.
+    names = rows(session, f"select count(*), count(distinct name), sum(amount) from {table('orders_with_names')}")
+    assert names == [[5000, 50, sum(i % 97 for i in range(5000))]]
+    by_name = rows(session, f"select sum(orders), count(*) from {table('paid_by_name')}")
+    assert by_name == [[1667, 50]]
+
+
+def test_a_model_reads_an_iceberg_source(project, session):
+    ran, nodes = dbt(project, "run", "--select", "events_by_country", iceberg=True)
+    if "without the iceberg feature" in nodes["events_by_country"][1]:
+        pytest.skip("build the coordinator with iceberg first")
+    assert ran.returncode == 0, ran.stdout
+    # 300 ids but one deleted.
     assert rows(session, f"select sum(events) from {table('events_by_country')}") == [[299]]
 
 
@@ -143,7 +155,6 @@ def test_the_unsupported_fails_and_says_why(project, session):
     for name, reason in {
         "a_view": "does not support views",
         "an_incremental": "incremental models",
-        "a_join": "cannot write the result of a join",
         "an_iceberg_table": "cannot write them",
         "from_undeclared": "has no meta.wcol",
         "with_a_hook": "post",
@@ -153,7 +164,7 @@ def test_the_unsupported_fails_and_says_why(project, session):
         status, message = nodes[name]
         assert status == "error" and reason in message, (name, status, message)
     with pytest.raises(WcolError, match="is not built"):
-        session.query(f"select * from {table('a_join')}")
+        session.query(f"select * from {table('a_view')}")
 
 
 def test_a_test_that_wcol_cannot_run_errors_with_wcols_reason(project):
@@ -182,3 +193,12 @@ def test_docs_and_drop(project, session):
     assert ran.returncode == 0, ran.stdout
     session.drop(Model("shop", "no_orders"))
     assert "no_orders" not in session.tables("shop")
+    assert session.bucket.keys("dbt/tables/shop/no_orders/") == []
+
+
+def test_no_table_needs_the_jobs_folder(session):
+    names = session.tables("shop")
+    assert "orders_with_names" in names
+    session.bucket.delete(session.bucket.keys("_jobs/"))
+    for name in names:
+        rows(session, f"select count(*) from {table(name)}")

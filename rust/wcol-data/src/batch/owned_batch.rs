@@ -857,7 +857,13 @@ impl OwnedWcolBatch {
         };
         view.columns
             .iter()
-            .filter(|col| matches!(col, WcolColumn::Utf8 { .. } | WcolColumn::DictId { .. }))
+            .filter(|col| match col {
+                WcolColumn::Utf8 { .. } => true,
+                WcolColumn::DictId { dictionary, .. } => {
+                    matches!(dictionary.as_entries(), Entries::Bytes(..))
+                }
+                WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => false,
+            })
             .map(text)
             .sum()
     }

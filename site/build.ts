@@ -10,6 +10,7 @@ import { benchmarks } from "./benchmarks.ts";
 import { home } from "./home.ts";
 import { docs, howItWorks, page, playground } from "./pages.ts";
 import { latestRun, readGrid } from "./results.ts";
+import { security } from "./security.ts";
 
 const SITE = import.meta.dirname;
 const ROOT = path.dirname(SITE);
@@ -40,6 +41,7 @@ write("index.html", page("/", "WCOL: SQL for Parquet files", home(run, grid)));
 write("how-it-works/index.html", page("/how-it-works/", "How it works", howItWorks(fs.readFileSync(path.join(SITE, "query.svg"), "utf8"))));
 write("benchmarks/index.html", page("/benchmarks/", "Benchmarks", benchmarks(run, grid)));
 write("docs/index.html", page("/docs/", "Docs", docs()));
+write("security/index.html", page("/security/", "Security", security()));
 
 fs.cpSync(APP, path.join(DIST, "playground"), { recursive: true });
 write("playground/index.html", playground(fs.readFileSync(path.join(APP, "index.html"), "utf8")));

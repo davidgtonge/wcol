@@ -1,4 +1,4 @@
-/** The site's pages, but for the home page (home.ts) and Benchmarks (benchmarks.ts). */
+/** The site's pages, but for the home page (home.ts), Benchmarks (benchmarks.ts) and Security (security.ts). */
 
 import { shellHtml } from "../src/browser/highlight.ts";
 import { featureTable } from "./features.ts";
@@ -15,6 +15,7 @@ const NAV = [
   ["/how-it-works/", "How it works"],
   ["/benchmarks/", "Benchmarks"],
   ["/docs/", "Docs"],
+  ["/security/", "Security"],
 ] as const;
 
 type Route = (typeof NAV)[number][0];

@@ -1,6 +1,6 @@
 # The website
 
-Five pages, published at https://wcol.dev/. Their text is in `pages.ts`, but for the home page (`home.ts`) and Benchmarks (`benchmarks.ts`, with its charts in `charts.ts`). The numbers come from `docs/results` (`results.ts`): against DuckDB from the newest `ci-full-hits-<commit>.csv`, and with other amounts of memory and cores from `scaling-grid.csv`. The older 1 GiB and ClickHouse results are written into the text, each with a link to its source. The playground is the browser demo in `src/browser`.
+Six pages, published at https://wcol.dev/. Their text is in `pages.ts`, but for the home page (`home.ts`), Benchmarks (`benchmarks.ts`, with its charts in `charts.ts`) and Security (`security.ts`, whose dependencies come from `Cargo.lock`). The numbers come from `docs/results` (`results.ts`): against DuckDB from the newest `ci-full-hits-<commit>.csv`, and with other amounts of memory and cores from `scaling-grid.csv`. The older 1 GiB and ClickHouse results are written into the text, each with a link to its source. The playground is the browser demo in `src/browser`.
 
 Every page is light or dark, as the system is set or as the visitor picks with the toggle (`theme.js`). `src/browser/theme.css` names each colour once, for both; the other styles use its names.
 

@@ -6,7 +6,7 @@ name: Pages
 on:
   workflow_dispatch:
   pull_request:
-    paths: [site/**, docs/results/**, src/browser/**, .github/workflows/pages.yml]
+    paths: [site/**, docs/results/**, src/browser/**, rust/Cargo.lock, .github/workflows/pages.yml]
 
 permissions:
   contents: read

@@ -28,6 +28,9 @@ pub struct ParquetSinkColumn {
     pub physical: i32,
     pub type_length: i32,
     pub logical: Logical,
+    /// Its `field_id`, by which a table format names it: an Iceberg table's column. A byte
+    /// array of such a column must be UTF-8, as the file says it is and its table requires.
+    pub field_id: Option<i32>,
 }
 
 /// Value bytes the rows held may have before they are encoded, whatever their count.
@@ -513,6 +516,12 @@ impl Values {
                     if schema.physical == 7 && value.len() != schema.type_length as usize {
                         return Err("value length does not match FIXED_LEN_BYTE_ARRAY".to_string());
                     }
+                    if schema.field_id.is_some() && std::str::from_utf8(value).is_err() {
+                        return Err(format!(
+                            "column {} holds text that is not UTF-8",
+                            schema.name
+                        ));
+                    }
                     bytes.extend_from_slice(value);
                     ends.push(bytes.len());
                     Ok(())
@@ -785,6 +794,7 @@ pub fn sink_columns(
                 physical: column.physical,
                 type_length: column.type_length,
                 logical: column.logical,
+                field_id: None,
             })
         })
         .collect()
@@ -803,6 +813,7 @@ mod tests {
             physical,
             type_length: 0,
             logical: Logical::None,
+            field_id: None,
         }
     }
 

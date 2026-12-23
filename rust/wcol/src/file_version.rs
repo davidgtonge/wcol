@@ -7,7 +7,8 @@ use std::time::SystemTime;
 /// A file's version. A write changes its size or modification time, and on Unix its change time
 /// even when the modification time is set back; there a file renamed over a path is another
 /// inode. What is not seen is a write that keeps the size within one tick of the file system's
-/// clock, some milliseconds, of the version before it.
+/// clock, some milliseconds, of the version before it, and on Windows one that keeps the size and
+/// sets the time back, as a copy of the same file does.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FileVersion {
     size: u64,

@@ -2,7 +2,15 @@
 
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { copyFileSync, mkdtempSync, renameSync, rmSync, truncateSync } from 'node:fs';
+import {
+  copyFileSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  truncateSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -160,8 +168,9 @@ test('a file written to while a query reads it fails the query', async () => {
     const read = async () => {
       let first = true;
       for await (const row of answer) {
-        // The bytes it had, which no query can know.
-        if (row && first) copyFileSync(HITS, path);
+        // The bytes it had, which no query can know. A copy on Windows would keep the time of its
+        // last write too.
+        if (row && first) writeFileSync(path, readFileSync(HITS));
         first = false;
       }
     };

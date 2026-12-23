@@ -29,7 +29,7 @@ const race = (title: string, cells: readonly Cell[], longest: number) =>
     longest,
   );
 
-export function home({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, grid: Grid): string {
+export function home({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, grid: Grid, engineBytes: number): string {
   const speedup = Math.min(...[x86, arm].map((run) => seconds(run, "duckdbMs") / seconds(run, "wcolMs")));
   const startup = (engine: Engine) => (middleStartup(grid.cells, engine) / 1000).toFixed(2);
   if (bestScored(grid.cells, "wcol", "with startup").length !== grid.cells.length / ENGINES.length) throw new Error("WCOL's cold score is no longer the best at every size: change the text on starting up");
@@ -70,7 +70,7 @@ ${[
   ),
   point(
     "Runs in a browser tab",
-    "Open a Parquet file and query it on the page. The engine is 1.3 MB of WebAssembly, and your file stays on your computer.",
+    `Open a Parquet file and query it on the page. The engine is ${(engineBytes / 1e6).toFixed(1)} MB of WebAssembly, and your file stays on your computer.`,
     "/playground/",
     "Playground",
   ),

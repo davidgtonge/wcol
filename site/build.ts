@@ -6,6 +6,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { benchmarks } from "./benchmarks.ts";
 import { home } from "./home.ts";
 import { docs, howItWorks, page, playground } from "./pages.ts";
@@ -36,7 +37,12 @@ fs.rmSync(DIST, { recursive: true, force: true });
 
 const run = latestRun(path.join(ROOT, "docs/results"));
 const grid = readGrid(path.join(ROOT, "docs/results/scaling-grid.csv"));
-write("index.html", page("/", "WCOL: SQL for Parquet files", home(run, grid)));
+/** What a visitor downloads of the engine: its Wasm, compressed as the site's host sends it. */
+const engineBytes = fs
+  .readdirSync(APP)
+  .filter((file) => file.endsWith(".wasm"))
+  .reduce((sum, file) => sum + gzipSync(fs.readFileSync(path.join(APP, file))).length, 0);
+write("index.html", page("/", "WCOL: SQL for Parquet files", home(run, grid, engineBytes)));
 write("how-it-works/index.html", page("/how-it-works/", "How it works", howItWorks(fs.readFileSync(path.join(SITE, "query.svg"), "utf8"))));
 write("benchmarks/index.html", page("/benchmarks/", "Benchmarks", benchmarks(run, grid)));
 write("docs/index.html", page("/docs/", "Docs", docs()));

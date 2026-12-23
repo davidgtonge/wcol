@@ -48,7 +48,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crate::alloc_track;
-use crate::file_at::{read_exact_at, storage_failed};
+use crate::file_at::{count_file_pages, read_exact_at, storage_failed};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::tasks::reduce::frame_bytes;
@@ -1202,6 +1202,7 @@ impl<W: Write> Task<W> {
         }
         sink.write_all(bytes)
             .map_err(|err| task_error(self.id, storage_failed("sink", err)))?;
+        count_file_pages();
         self.session
             .output_release(port)
             .map_err(|err| task_error(self.id, err))?;

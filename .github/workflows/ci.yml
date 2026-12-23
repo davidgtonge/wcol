@@ -180,3 +180,15 @@ jobs:
           BUDGET_MIB: 384
           HINTS: '{"hashReducers":4,"targetGroupBytes":65536}'
         run: npm run bench:native -- --answers
+      # Writes a file four times the container's memory, faster than the disk takes it. Nothing may
+      # read the container's counters as it runs: that alone can save it (docs/ci.md).
+      - name: Exports under a memory limit
+        if: ${{ !cancelled() }}
+        run: |
+          (cd rust && cargo build --release --locked -p wcol --features native,alloc-track-native --bin wcol)
+          head -c 300M /dev/urandom | base64 -w 60 > "$RUNNER_TEMP/text.csv"
+          for run in 1 2; do
+            docker run --rm --memory 96m --memory-swap 96m -v "$RUNNER_TEMP:/data" \
+              -v "$PWD/rust/target/release/wcol:/wcol:ro" ubuntu:24.04 \
+              /wcol /data/text.csv 'SELECT * FROM hits' --output "/data/text-$run.parquet"
+          done

@@ -10,6 +10,11 @@ on one of them: 4 vCPUs and 16 GB, on x86-64 (`ubuntu-24.04`) or arm64 (`ubuntu-
 | `speed-gate` | `ci.yml` | every PR and push to main | x86-64 | a counter or instruction count past its slack |
 | `answers` | `ci.yml` | every PR and push to main | x86-64, arm64 | a wrong answer, a refusal, a crash |
 | `full hits` | `bench.yml` | push to main, by hand (at any budget), PRs labelled `bench` | x86-64, arm64 | a wrong answer, a refusal, a crash; never speed |
+| `build` | `pages.yml` | PRs that change the docs or the site, by hand | x86-64 | a docs example that prints something else, a broken link, a type error |
+
+A change to `*.md`, `docs/` and `site/` alone starts only the last: nothing in `ci.yml` reads them
+but the tests of the docs and the site, which `pages.yml` runs too. Merged to main,
+it starts neither `ci.yml` nor `bench.yml`.
 
 ## `rust`
 

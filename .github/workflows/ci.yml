@@ -1,9 +1,12 @@
 name: CI
 
+# Not for a change to the docs or the site alone: pages.yml checks those.
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", docs/**, site/**]
   pull_request:
+    paths-ignore: ["**.md", docs/**, site/**]
 
 # A newer commit on a PR ends the checks of the one before it. On main it only takes the place of
 # those still waiting.

@@ -8,6 +8,7 @@ runs on your machine, in your browser and on Cloudflare.
 [Docs](https://wcol.dev/docs/) ·
 [Architecture documentation](docs/architecture.md) ·
 [Deploy to Cloudflare](docs/deploy.md) ·
+[Verify a download](SECURITY.md#verify-a-download) ·
 [Roadmap](ROADMAP.md)
 
 - **100 million rows in 96 MB of memory.** WCOL answered all 43 ClickBench queries on a 14.8 GB

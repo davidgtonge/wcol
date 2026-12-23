@@ -14,7 +14,9 @@ on:
       - nodejs/**
       - rust/Cargo.lock
       - rust/wcol-nodejs/**
+      - rust/wcol/src/command.rs
       - rust/wcol/src/query.rs
+      - scripts/third-party-licences.sh
   workflow_dispatch:
     inputs:
       tag:
@@ -116,7 +118,7 @@ jobs:
           echo 'int main(void) { __asm__("vpaddd %ymm0, %ymm0, %ymm0"); }' | gcc -x c - -o "$RUNNER_TEMP/avx2"
           on Haswell "$RUNNER_TEMP/avx2"
           if on Nehalem "$RUNNER_TEMP/avx2"; then echo 'the emulator runs AVX2'; exit 1; fi
-          asks=(nodejs/cli.js data/hits_subset_500k.parquet 'SELECT COUNT(*), MAX(URL) FROM hits_subset_500k')
+          asks=(nodejs/cli.js data/hits_subset_500k.parquet 'SELECT COUNT(*), MAX(URL) FROM hits')
           node=$(command -v node)
           on Haswell "$node" "${asks[@]}" | tee "$RUNNER_TEMP/haswell"
           grep '\[\[500000,' "$RUNNER_TEMP/haswell"
@@ -124,9 +126,7 @@ jobs:
           grep 'WCOL needs a CPU with AVX2' "$RUNNER_TEMP/nehalem"
       - name: What an answer costs
         if: ${{ !cancelled() && env.ADDON && github.event_name == 'pull_request' }}
-        run: |
-          (cd rust && cargo build --release --locked -p wcol --bin wcol)
-          node nodejs/test/cost.js "rust/target/release/wcol"
+        run: node nodejs/test/cost.js
 
   # The packages alone, in an empty folder, on images with nothing else.
   install:
@@ -155,7 +155,7 @@ jobs:
       - name: Run
         run: |
           ask() { docker run --rm -v "$PWD:/repo:ro" -w /repo "$@" 2>&1; }
-          sql='SELECT COUNT(*) FROM hits_subset_500k'
+          sql='SELECT COUNT(*) FROM hits'
           for image in node:22-bookworm-slim node:24-slim node:26-slim; do
             echo "$image"
             ask "$image" app/node_modules/.bin/wcol data/hits_subset_500k.parquet "$sql" | grep 500000

@@ -31,8 +31,7 @@ pub enum Print {
     /// Integers, floats and text as they are.
     Plain,
     /// An integer counting units of 10^-scale, with its digits exact: a number while the
-    /// integer is within ±(2^53 − 1), as plain integers are, else a string. A float (an
-    /// average) is divided by 10^scale.
+    /// integer is within ±(2^53 − 1), as plain integers are, else a string.
     Decimal { scale: u8 },
     /// Days since 1970-01-01, as `"YYYY-MM-DD"`, and a year before 1 as DuckDB prints it,
     /// `"0001-12-31 (BC)"`.
@@ -370,9 +369,6 @@ pub fn write_value(out: &mut String, value: Entry<'_>, print: Print) -> WcolResu
             let quoted = !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&value);
             write_decimal(out, value < 0, &value.unsigned_abs(), scale, quoted);
         }
-        (Print::Decimal { scale }, Entry::Float(value)) => {
-            write_f64(out, value / 10f64.powi(i32::from(scale)));
-        }
         // A SUM past `i64`, as the finaliser prints it: an integer's decimal text.
         (Print::Decimal { scale }, Entry::Bytes(text)) => {
             let (negative, digits) = match text.strip_prefix(b"-") {
@@ -609,7 +605,6 @@ mod tests {
             (Entry::Int(-5), decimal(3), "-0.005"),
             (Entry::Int(1234), decimal(0), "1234"),
             (Entry::Int(1 << 53), decimal(2), r#""90071992547409.92""#),
-            (Entry::Float(150.0), decimal(2), "1.5"),
             (
                 Entry::Bytes(b"-123456789012345678901"),
                 decimal(3),

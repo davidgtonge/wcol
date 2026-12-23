@@ -1,19 +1,24 @@
 use super::ResultType::*;
 use super::*;
-use crate::plan::sql_parser::parse_sql_v0;
+use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column, NumberKind};
+use wcol_data::catalog::ColumnKind;
 
 const PRICE: ResultType = Decimal {
     precision: 9,
     scale: 2,
+};
+const RATE: ResultType = Decimal {
+    precision: 18,
+    scale: 4,
 };
 const AT: ResultType = Timestamp {
     unit: TimeUnit::Micros,
     utc: true,
 };
 
-/// The types of the result columns of `sql` over `t`, a column of each type a file may hold.
-fn types(sql: &str) -> Vec<ResultType> {
-    let table = vec![
+/// A column of each type a file may hold.
+fn columns() -> Vec<(&'static str, ResultType)> {
+    vec![
         ("flag", Boolean),
         ("small", Int32),
         ("unsigned", Int53),
@@ -26,9 +31,17 @@ fn types(sql: &str) -> Vec<ResultType> {
         ("day", Date),
         ("at", AT),
         ("raw", Bytes),
-    ];
+    ]
+}
+
+/// The types of the result columns of `sql` over `t`, of those [`columns`], and `u`.
+fn types(sql: &str) -> Vec<ResultType> {
     let query = parse_sql_v0(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-    result_types(&query, "t", table).unwrap_or_else(|err| panic!("{sql}: {err:?}"))
+    let tables = vec![
+        ("t", columns()),
+        ("u", vec![("key", Int64), ("rate", RATE)]),
+    ];
+    result_types(&query, tables).unwrap_or_else(|err| panic!("{sql}: {err:?}"))
 }
 
 /// The type of `value` selected from `t`.
@@ -42,6 +55,22 @@ fn a_column_keeps_its_type_and_a_star_gives_them_all() {
     assert_eq!(all.len(), 12);
     assert_eq!(types("SELECT T.FLAG, t.at FROM t"), [all[0], all[10]]);
     assert_eq!(types("SELECT a.price FROM t AS a"), [PRICE]);
+}
+
+/// A plan's print says what a column's values are, but not of a plain one, which may be NULL.
+#[test]
+fn the_plans_print_decides_a_type() {
+    let scaled = |precision, scale| Decimal { precision, scale };
+    for (ty, print, expected) in [
+        (PRICE, Print::Decimal { scale: 4 }, scaled(9, 4)),
+        (Float64, Print::Decimal { scale: 1 }, scaled(38, 1)),
+        (Text, Print::Date, Date),
+        (AT, AT.print(), AT),
+        (PRICE, Print::Plain, PRICE),
+        (Int53, Print::Plain, Int53),
+    ] {
+        assert_eq!(ty.printed(print), expected, "{ty:?} printed as {print:?}");
+    }
 }
 
 /// A count is told apart from a column of 64-bit integers, and a sum from both.
@@ -63,7 +92,7 @@ fn an_aggregate_is_typed_by_what_it_reads() {
             },
         ),
         ("AVG(small)", Float64),
-        ("AVG(price)", ScaledFloat { scale: 2 }),
+        ("AVG(price)", Float64),
         ("MIN(big)", Int64),
         ("MAX(half)", Float32),
         ("MIN(name)", Text),
@@ -194,4 +223,80 @@ fn a_set_operation_holds_every_operands_values() {
     assert_eq!(union("SELECT x, 1, NULL FROM t"), [Float64, Int32, Date]);
     let nested = "SELECT n FROM (SELECT small AS n FROM t INTERSECT SELECT COUNT(*) FROM t) AS u";
     assert_eq!(types(nested), [Int53]);
+}
+
+/// A bare name is a column of whichever table has it.
+#[test]
+fn a_join_of_tables_names_the_columns_of_each() {
+    let sql = "SELECT name, rate, T.price * rate, u.key FROM t JOIN u ON big = key";
+    let product = Decimal {
+        precision: COMPUTED_DIGITS,
+        scale: 6,
+    };
+    assert_eq!(types(sql), [Text, RATE, product, Int64]);
+}
+
+/// The scale the query gives a DECIMAL, which one that is always NULL has, is the one its plan
+/// computes it in, and no other column has one.
+#[test]
+fn a_decimals_scale_is_its_plans() {
+    let column = |(name, ty): (_, ResultType)| Column {
+        name,
+        kind: match ty {
+            Text | Bytes | Uuid => ColumnKind::Text,
+            _ => ColumnKind::Number,
+        },
+        integer: !matches!(ty, Text | Bytes | Uuid | Float32 | Float64),
+        narrow: matches!(ty, Int32),
+        float: matches!(ty, Float32 | Float64).then_some(NumberKind::Double),
+        print: ty.print(),
+        side: None,
+    };
+    let columns: Vec<Column<'_>> = columns().into_iter().map(column).collect();
+    for value in [
+        "price",
+        "0 - price",
+        "price + small",
+        "price - 0.125",
+        "0.125 + 1.5 + price",
+        "0.125 * price",
+        "price * price * small",
+        "price * (1 - price)",
+        "price * 1e0",
+        "price * x",
+        "price / 2",
+        "price % 0.125",
+        "MOD(small, price)",
+        "ABS(price * 0.5)",
+        "SIGN(price)",
+        "ROUND(price, 2)",
+        "CAST(price AS DOUBLE)",
+        "GREATEST(price, 0.125, small)",
+        "COALESCE(price, 0)",
+        "NULLIF(price, 0.125)",
+        "CASE WHEN flag THEN 0.125 ELSE price END",
+        "CASE WHEN flag THEN price ELSE x END",
+        "CASE WHEN flag THEN 0.5 ELSE 1 END",
+        "0.5 * small",
+        "SUM(price)",
+        "SUM(price * 0.5)",
+        "SUM(price) * 0.5",
+        "SUM(price) + COUNT(*)",
+        "SUM(price) - MIN(price * price)",
+        "SUM(price) / 2",
+        "MAX(price)",
+        "AVG(price)",
+        "AVG(price) + 1",
+        "AVG(price) * MAX(price)",
+        "DATE_TRUNC('month', day)",
+        "MAX(day)",
+        "MAX(DATE_TRUNC('month', day))",
+    ] {
+        let query = format!("SELECT {value} AS v FROM t");
+        let query = parse_sql_v0(&query).unwrap();
+        let Ok((_, output)) = plan_query(&query, &columns) else {
+            panic!("{value} has no plan");
+        };
+        assert_eq!(of(value).print(), output[0].print, "{value}");
+    }
 }

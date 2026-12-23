@@ -29,13 +29,13 @@ use wcol::run_native::Threads;
 let table = Table {
     name: "hits".into(),
     files: vec!["hits.parquet".into()],
-    types: Default::default(),
+    types: Vec::new(),
 };
 let limits = Limits { scans: 8, memory: 4 << 30 };
 let sql = "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL";
 let stop = Arc::new(AtomicBool::new(false));
 
-let answer = Query::open(&table, sql, 0, limits)?
+let answer = Query::open(&[table], sql, limits)?
     .record_batches(Threads::new(8), Arc::clone(&stop))?;
 println!("{}", answer.schema());
 for batch in answer {
@@ -43,6 +43,7 @@ for batch in answer {
 }
 ```
 
+- **A query may join tables.** Give `Query::open` each of them, and each all its files.
 - **It streams.** Batches come as they are made, and are of any size. The query makes two ahead of
   you, then waits. What it holds stays within `memory`. Those two batches, and the ones you keep,
   are on top.
@@ -64,16 +65,17 @@ let stream = arrow_array::ffi_stream::FFI_ArrowArrayStream::new(Box::new(answer)
 
 ## Types
 
-A column's type follows from the query and the file's schema, never from the values. Any column may
-hold NULL.
+A column's type follows from the query, how WCOL computes it, and the file's schema, never from the
+values. Any column may hold NULL.
 
 | WCOL | Arrow |
 |---|---|
 | INTEGER | Int32 |
 | BIGINT, `COUNT` | Int64 |
 | `SUM` of integers | Decimal128(38, 0) |
-| DECIMAL(p, s), its `SUM` | Decimal128(p, s), Decimal128(38, s) |
-| FLOAT; DOUBLE, any `AVG` | Float32; Float64 |
+| DECIMAL(p, s); its `SUM` | Decimal128(p, s); Decimal128(38, s) |
+| Arithmetic on DECIMALs; with a `SUM` in it | Decimal128(19, s); Decimal128(38, s) |
+| FLOAT; DOUBLE, any `AVG`, any quotient | Float32; Float64 |
 | BOOLEAN | Boolean |
 | Text | Utf8 |
 | A column of bytes that the file does not call text | Binary |

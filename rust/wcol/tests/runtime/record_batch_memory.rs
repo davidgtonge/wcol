@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use serde_json::Map;
 use wcol::alloc_track::{reset_peak, snapshot};
 use wcol::arrow::RecordBatches;
 use wcol::query::{Limits, Query, Table};
@@ -24,13 +23,13 @@ fn query(sql: &str, stop: &Arc<AtomicBool>) -> RecordBatches {
     let table = Table {
         name: "hits".into(),
         files: vec![hits; 2],
-        types: Map::new(),
+        types: Vec::new(),
     };
     let limits = Limits {
         scans: 2,
         memory: MEMORY as u64,
     };
-    let query = Query::open(&table, sql, 0, limits).unwrap();
+    let query = Query::open(&[table], sql, limits).unwrap();
     query
         .record_batches(Threads::new(4), Arc::clone(stop))
         .unwrap()

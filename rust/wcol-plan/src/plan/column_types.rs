@@ -167,7 +167,7 @@ pub(crate) fn stored_type(leaf: &Leaf) -> ResultType {
 
 /// The logical type of a column that prints as `print`, stored as `physical`: [`print`]'s own,
 /// a DECIMAL of as many digits as its integer always holds.
-fn logical(print: Print, physical: i32) -> Logical {
+pub(crate) fn logical(print: Print, physical: i32) -> Logical {
     match print {
         Print::Plain => Logical::None,
         Print::Decimal { scale } => Logical::Decimal {
@@ -182,8 +182,8 @@ fn logical(print: Print, physical: i32) -> Logical {
 }
 
 /// The footer of a file a table step wrote of its result `columns`, in order, each typed as it
-/// prints: the file holds their values, but says of a DATE alone what they mean, and of a
-/// TIMESTAMP in seconds none can.
+/// prints: the file holds their values, but says what they mean of a DATE and a TIMESTAMP
+/// alone, and of one in seconds none can.
 pub(crate) fn typed_step(mut footer: Plan, columns: &[ResultColumn]) -> Plan {
     for (leaf, column) in footer.leaves.iter_mut().zip(columns) {
         if column.print != Print::Plain {

@@ -6,10 +6,11 @@ import { writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { setTimeout as sleep } from 'node:timers/promises';
+import { setImmediate as soon, setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { query, WcolError } from '../index.js';
+import { addon } from '../native.js';
 import { HITS, TINY } from './files.js';
 import { collect, held, parquetFiles, threads, within } from './process.js';
 
@@ -43,7 +44,8 @@ test('an answer larger than the memory waits for a slow reader', async () => {
   const [before, memory] = [process.memoryUsage().rss, 128 * MIB];
   const wide = `SELECT WatchID, ${[...'abcdefgh'].map((name) => `URL AS ${name}`)} FROM hits`;
   let [rows, bytes, most] = [0, 0, 0];
-  for await (const batch of query({ hits: [HITS, HITS] }, wide, { threads: 2, memory }).columns()) {
+  const tables = { hits: Array(4).fill(HITS) };
+  for await (const batch of query(tables, wide, { threads: 2, memory }).columns()) {
     if (rows === 0) await sleep(500);
     rows += batch.rows;
     for (const { values } of batch.columns) {
@@ -51,10 +53,11 @@ test('an answer larger than the memory waits for a slow reader', async () => {
     }
     most = Math.max(most, process.memoryUsage().rss);
   }
-  assert.equal(rows, 1_000_000);
+  assert.equal(rows, 2_000_000);
   const grew = most - before;
   console.log(`${Math.round(bytes / MIB)} MiB read, ${Math.round(grew / MIB)} MiB held at most`);
-  assert.ok(bytes > 4 * memory);
+  assert.ok(bytes > 8 * memory);
+  // Up to some 350 MiB of it is strings that V8 has not collected yet, whatever the answer's size.
   assert.ok(grew < bytes - memory);
   await assertQuiet(idle);
 });
@@ -93,6 +96,26 @@ test('an abort ends a query with its reason', async () => {
   };
   await assert.rejects(reading(), reason);
   assert.ok(rows > 0 && rows < 1_000_000);
+  await assertQuiet(idle);
+});
+
+test('an abort while the reader is busy ends its next read at once', async (t) => {
+  // The query is heard no more after its first batch, so that only the abort can end the read.
+  const { start } = addon;
+  t.mock.method(addon, 'start', (request, on) => {
+    // A read that did not end would keep this process up.
+    t.after(() => on('ended'));
+    let quiet = false;
+    return start(request, (...event) => {
+      if (!quiet) on(...event);
+      quiet ||= event[0] === 'batch';
+    });
+  });
+  const [reason, reader] = [new Error('enough'), new AbortController()];
+  const batches = long({ signal: reader.signal }).columns();
+  assert.equal((await batches.next()).done, false);
+  reader.abort(reason);
+  await assert.rejects(Promise.race([batches.next(), soon()]), reason);
   await assertQuiet(idle);
 });
 
@@ -177,7 +200,6 @@ test('a failure says what kind it is', async () => {
 test('what cannot be asked is refused at once', async () => {
   const typed = (message) => ({ name: 'TypeError', message });
   assert.throws(() => query({}, 'SELECT 1'), typed(/one table/));
-  assert.throws(() => query({ a: 'a', b: 'b' }, 'SELECT 1'), typed(/one table/));
   assert.throws(() => query({ hits }, undefined), typed(/SQL/));
   assert.throws(() => query({ hits }, 'SELECT 1', { threads: 0 }), typed(/threads/));
   assert.throws(() => query({ hits }, 'SELECT 1', { memory: 1.5 }), typed(/memory/));

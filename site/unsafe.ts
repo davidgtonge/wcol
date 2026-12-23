@@ -1,0 +1,105 @@
+/** The Security page's table of `unsafe` Rust, counted in the source as the site is built. */
+
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { MAIN } from "./pages.ts";
+
+const RUST = path.join(import.meta.dirname, "../rust");
+
+type Use = { readonly what: string; readonly why: string; readonly files: readonly string[] };
+
+/** Every file with `unsafe` in what WCOL ships. One that is not here fails the build, so none is added unseen. */
+const USES: readonly Use[] = [
+  {
+    what: "Calls from JavaScript into WebAssembly",
+    why: "JavaScript can only pass numbers, so data arrives as an address and a length, which Rust cannot check",
+    files: [
+      "wcol-exec/src/ffi/pool.rs",
+      "wcol-exec/src/ffi/pool/resident.rs",
+      "wcol-exec/src/ffi/memory.rs",
+      "wcol-exec/src/ffi/kmeans.rs",
+      "wcol-exec/src/ffi/json.rs",
+      "wcol-plan/src/plan/host_ffi.rs",
+    ],
+  },
+  {
+    what: "Calls to mimalloc",
+    why: "It is written in C. Most of these only count memory, in the benchmark build",
+    files: ["wcol/src/alloc_track.rs"],
+  },
+  { what: "Calls to zstd", why: "It is written in C, and unpacks ZSTD pages", files: ["wcol-parquet/src/codec/zstd.rs"] },
+  {
+    what: "Questions to the operating system",
+    why: "How much memory the machine has, and how much WCOL has used",
+    files: ["wcol/src/usable_memory.rs", "wcol/src/usage.rs"],
+  },
+  {
+    what: "Signals such as Ctrl-C",
+    why: "If you stop the command while it writes a file, it first removes the unfinished part",
+    files: ["wcol/src/command.rs"],
+  },
+  {
+    what: "Calls to and from Node.js",
+    why: "Its interface is C. Only the Node.js package has these",
+    files: ["wcol-nodejs/src/napi.rs"],
+  },
+  {
+    what: "Text in Arrow answers",
+    why: "WCOL checks that text is UTF-8, then tells the Arrow library not to check it again. Only a Rust program that turns on the arrow feature has this",
+    files: ["wcol/src/arrow.rs"],
+  },
+  {
+    what: "Temporary files",
+    why: "Lends a block of memory to another thread while it is written or read",
+    files: ["wcol/src/run_native/spill.rs"],
+  },
+  {
+    what: "Buffers that start as zeros",
+    why: "Takes zeroed memory from the system, rather than writing the zeros",
+    files: ["wcol-parquet/src/lib.rs"],
+  },
+  {
+    what: "Hints to the processor",
+    why: "Asks for memory before it is needed. A hint cannot read or change data",
+    files: ["wcol-aggregate/src/table.rs"],
+  },
+];
+
+/** Compiled only for tests, or for measuring WCOL. */
+const NOT_SHIPPED = /(^|\/)(tests|testutil|native_bench)\.rs$|\/tests\//;
+
+/** How often shipped code says `unsafe`, for each file that does. A file's test module is its last item. */
+export function unsafeCounts(): ReadonlyMap<string, number> {
+  const files = readdirSync(RUST, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith("wcol"))
+    .flatMap(({ name }) => readdirSync(path.join(RUST, name, "src"), { recursive: true, encoding: "utf8" }).map((file) => path.posix.join(name, "src", ...file.split(path.sep))))
+    .filter((file) => file.endsWith(".rs") && !NOT_SHIPPED.test(file));
+  const counts = files.map((file) => {
+    const [shipped] = readFileSync(path.join(RUST, file), "utf8").split(/^#\[cfg\((?:all\()?test\b.*\n(?:#.*\n)*(?:pub\S* )?mod \w+ \{/m);
+    return [file, shipped!.replace(/\/\/.*/g, "").match(/\bunsafe\b/g)?.length ?? 0] as const;
+  });
+  return new Map(counts.filter(([, count]) => count > 0));
+}
+
+export function unsafeTable(): string {
+  const counts = unsafeCounts();
+  const explained = new Set(USES.flatMap(({ files }) => files));
+  for (const file of counts.keys()) {
+    if (!explained.has(file)) throw new Error(`rust/${file} uses unsafe: say why in site/unsafe.ts`);
+  }
+  const rows = USES.map(({ what, why, files }) => {
+    const total = files.reduce((sum, file) => {
+      const count = counts.get(file);
+      if (count === undefined) throw new Error(`rust/${file} no longer uses unsafe: take it out of site/unsafe.ts`);
+      return sum + count;
+    }, 0);
+    const links = files.map((file) => `<a href="${MAIN}/rust/${file}">${path.posix.basename(file)}</a>`).join(", ");
+    return `<tr><th scope="row">${what}<small>${why}. In ${links}</small></th><td>${total}</td></tr>`;
+  });
+  return `<table class="counts">
+<thead><tr><td></td><th scope="col">Uses</th></tr></thead>
+<tbody>
+${rows.join("\n")}
+</tbody>
+</table>`;
+}

@@ -24,7 +24,7 @@ const ARRAYS = {
 /**
  * Each of `count` values of a batch's column in JavaScript, `null` where `valid` is 0. The one
  * place that decides what a value is there, but for what the add-on writes as text
- * (`print` of `rust/wcol-nodejs/src/values.rs`): a DECIMAL, a date or a time in rows.
+ * (`printed` of `rust/wcol-nodejs/src/values.rs`): a DECIMAL, a date or a time in rows.
  * @param {Column['type']} type
  * @param {number} count
  * @param {Uint8Array} valid
@@ -228,18 +228,19 @@ class Query {
  * @param {Options} options
  */
 function request(tables, sql, { threads, memory }) {
-  const named = Object.entries(tables);
-  if (named.length !== 1) throw new TypeError('A query reads one table: give one name.');
-  const [table, given] = named[0];
-  const { files, types = {} } =
-    typeof given === 'string' || Array.isArray(given) ? { files: given } : given;
+  const named = Object.entries(tables).map(([name, given]) => {
+    const { files, types = {} } =
+      typeof given === 'string' || Array.isArray(given) ? { files: given } : given;
+    return [name, { files: [files].flat(), types }];
+  });
+  if (named.length === 0) throw new TypeError('A query reads at least one table.');
   if (typeof sql !== 'string') throw new TypeError('The SQL must be a string.');
   for (const [name, value] of Object.entries({ threads, memory })) {
     if (value !== undefined && !(Number.isSafeInteger(value) && value > 0)) {
       throw new TypeError(`${name} must be a whole number above 0.`);
     }
   }
-  return { table, files: [files].flat(), types, sql, threads, memory, rowCap: 0 };
+  return { tables: Object.fromEntries(named), sql, threads, memory };
 }
 
 /**

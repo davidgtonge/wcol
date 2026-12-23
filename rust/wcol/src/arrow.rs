@@ -1,5 +1,6 @@
 //! An answer as Arrow record batches (`docs/arrow.md`), one reader of [`Query::rows`]. The schema
-//! follows from the columns' types ([`ResultType`]), so never from the rows. Vectors that are
+//! follows from the columns' types ([`ResultType`]), so never from the rows, and each array from
+//! its field. Vectors that are
 //! already as Arrow has them become its buffers uncopied: 64-bit numbers, and text with its
 //! offsets. NULLs, a byte a row, are packed to bits.
 
@@ -43,16 +44,16 @@ impl Query {
         let stopped = Arc::clone(&stop);
         let run = move || {
             alloc_track::init_thread();
-            let (mut schema, mut columns) = (Arc::new(Schema::empty()), Vec::new());
+            let mut schema = Arc::new(Schema::empty());
             self.rows(threads, &stopped, |answer| {
                 let batch = match answer {
                     // The first batch has no rows, and tells the schema.
-                    Answer::Columns(named) => {
-                        schema = Arc::new(Schema::new(named.iter().map(field).collect::<Vec<_>>()));
-                        columns = named;
+                    Answer::Columns(columns) => {
+                        let fields: Vec<Field> = columns.iter().map(field).collect();
+                        schema = Arc::new(Schema::new(fields));
                         RecordBatch::new_empty(Arc::clone(&schema))
                     }
-                    Answer::Rows(batch) => record_batch(&schema, &columns, batch)?,
+                    Answer::Rows(batch) => record_batch(&schema, batch)?,
                 };
                 let gone = |_| WcolError::from("an answer's reader is gone");
                 to.send(batch).map_err(gone)
@@ -152,7 +153,7 @@ fn data_type(ty: ResultType) -> DataType {
         ResultType::Int53 | ResultType::Int64 => DataType::Int64,
         ResultType::IntegerSum => DataType::Decimal128(38, 0),
         ResultType::Float32 => DataType::Float32,
-        ResultType::Float64 | ResultType::ScaledFloat { .. } => DataType::Float64,
+        ResultType::Float64 => DataType::Float64,
         ResultType::Decimal { precision, scale } => DataType::Decimal128(precision, scale as i8),
         ResultType::Text => DataType::Utf8,
         ResultType::Bytes => DataType::Binary,
@@ -168,11 +169,12 @@ fn data_type(ty: ResultType) -> DataType {
     }
 }
 
-fn record_batch(schema: &SchemaRef, columns: &[Column], batch: Batch) -> WcolResult<RecordBatch> {
-    let array = |(values, column): (OwnedColumn, &Column)| {
-        array(values, column.ty).map_err(|why| why.context(format!("column {}", column.name)))
+fn record_batch(schema: &SchemaRef, batch: Batch) -> WcolResult<RecordBatch> {
+    let array = |(column, field): (OwnedColumn, &Arc<Field>)| {
+        let named = |why: WcolError| why.context(format!("column {}", field.name()));
+        array(column, field.data_type()).map_err(named)
     };
-    let arrays = batch.columns.into_iter().zip(columns).map(array);
+    let arrays = batch.columns.into_iter().zip(schema.fields()).map(array);
     let arrays = arrays.collect::<WcolResult<_>>()?;
     RecordBatch::try_new(Arc::clone(schema), arrays).map_err(bug)
 }
@@ -182,29 +184,30 @@ fn bug(why: ArrowError) -> WcolError {
     why.to_string().into()
 }
 
-fn array(column: OwnedColumn, ty: ResultType) -> WcolResult<ArrayRef> {
-    let to = data_type(ty);
+fn array(column: OwnedColumn, to: &DataType) -> WcolResult<ArrayRef> {
     let (values, nulls) = match column {
         // Whatever its type, if no row has a value.
         OwnedColumn::I64 { nulls, .. } if nulls.iter().all(|valid| *valid == 0) => {
-            return Ok(new_null_array(&to, nulls.len()))
+            return Ok(new_null_array(to, nulls.len()))
         }
-        OwnedColumn::I64 { values, nulls, .. } => (integers(values, &nulls, &to)?, nulls),
-        OwnedColumn::F64 { values, nulls, .. } => (floats(values, ty)?, nulls),
+        OwnedColumn::I64 { values, nulls, .. } => (integers(values, &nulls, to)?, nulls),
+        OwnedColumn::F64 { values, nulls, .. } => (floats(values, to)?, nulls),
         OwnedColumn::Utf8 {
             offsets,
             bytes,
             nulls,
             ..
-        } => match ty {
-            ResultType::Text | ResultType::Bytes => return strings(offsets, bytes, &nulls, ty),
-            ResultType::Uuid => (uuids(&offsets, &bytes), nulls),
-            ResultType::IntegerSum | ResultType::Decimal { .. } => (sums(&offsets, &bytes)?, nulls),
-            _ => return Err(format!("text in a column of {ty:?}").into()),
+        } => match to {
+            DataType::Utf8 | DataType::Binary => return strings(offsets, bytes, &nulls, to),
+            DataType::FixedSizeBinary(_) => (uuids(&offsets, &bytes), nulls),
+            DataType::Decimal128(..) => (sums(&offsets, &bytes)?, nulls),
+            _ => return Err(format!("text in a column of {to}").into()),
         },
         OwnedColumn::DictId { .. } => return Err("a dictionary's ids".into()),
     };
-    let array = ArrayData::builder(to).len(nulls.len()).add_buffer(values);
+    let array = ArrayData::builder(to.clone())
+        .len(nulls.len())
+        .add_buffer(values);
     let array = array.nulls(null_bits(&nulls)).build().map_err(bug)?;
     Ok(make_array(array))
 }
@@ -237,20 +240,16 @@ fn integers(values: IntVec, nulls: &[u8], to: &DataType) -> WcolResult<Buffer> {
     })
 }
 
-/// Floats at the width of `ty`. They come as the integers do.
-fn floats(values: FloatVec, ty: ResultType) -> WcolResult<Buffer> {
+/// Floats at the width of `to`. They come as the integers do.
+fn floats(values: FloatVec, to: &DataType) -> WcolResult<Buffer> {
     let values = match values {
         FloatVec::F64(values) => values,
         narrower => narrower.view().iter().collect(),
     };
-    Ok(match ty {
-        ResultType::Float32 => values.into_iter().map(|value| value as f32).collect(),
-        ResultType::Float64 => values.into(),
-        ResultType::ScaledFloat { scale } => {
-            let units = 10f64.powi(i32::from(scale));
-            values.into_iter().map(|value| value / units).collect()
-        }
-        _ => return Err(format!("floats in a column of {ty:?}").into()),
+    Ok(match to {
+        DataType::Float32 => values.into_iter().map(|value| value as f32).collect(),
+        DataType::Float64 => values.into(),
+        _ => return Err(format!("floats in a column of {to}").into()),
     })
 }
 
@@ -285,12 +284,7 @@ fn sums(offsets: &[u32], bytes: &[u8]) -> WcolResult<Buffer> {
 }
 
 /// Text or bytes, in the vectors they came in.
-fn strings(
-    offsets: Vec<u32>,
-    bytes: Vec<u8>,
-    nulls: &[u8],
-    ty: ResultType,
-) -> WcolResult<ArrayRef> {
+fn strings(offsets: Vec<u32>, bytes: Vec<u8>, nulls: &[u8], to: &DataType) -> WcolResult<ArrayRef> {
     if i32::try_from(bytes.len()).is_err() {
         let why = "a batch of its text is past Arrow's 2 GiB";
         return Err(WcolError::new(ErrorClass::Refused, why));
@@ -299,7 +293,7 @@ fn strings(
     // Arrow's are signed: the same bits, as none is past the bytes' length.
     let offsets = OffsetBuffer::new(ScalarBuffer::<i32>::new(offsets.into(), 0, ends));
     let array = BinaryArray::try_new(offsets, bytes.into(), null_bits(nulls)).map_err(bug)?;
-    if ty == ResultType::Bytes {
+    if *to == DataType::Binary {
         return Ok(Arc::new(array));
     }
     // The standard library's check takes most of an answer's conversion where text is not ASCII.

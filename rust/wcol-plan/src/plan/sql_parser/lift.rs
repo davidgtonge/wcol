@@ -25,7 +25,7 @@ pub(super) fn lift<'a>(query: &Written<'a>, names: &'a Names) -> Option<Written<
     }
     // An unnamed item's name is DuckDB's for what it computes, which its lifted form's is not.
     let unnamed = |item: &SelectItem<'_>| has_window(&item.expr) && item.alias.is_none();
-    let star = |item: &SelectItem<'_>| item.expr == Expr::Star;
+    let star = |item: &SelectItem<'_>| item.expr.is_star();
     if query.select.iter().any(|item| unnamed(item) || star(item)) {
         return None;
     }

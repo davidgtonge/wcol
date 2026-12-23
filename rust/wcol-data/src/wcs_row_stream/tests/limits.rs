@@ -88,11 +88,9 @@ fn single_row_over_the_frame_limit_is_rejected() {
     let err = RowBatchWcsEgress::new()
         .push_batch(batch.clone())
         .unwrap_err();
-    assert!(
-        err.as_str().contains("single_row_too_large"),
-        "{}",
-        err.as_str()
-    );
+    let budget = MAX_WCS_PAYLOAD - DATA_BATCH_PREFIX;
+    let limit = format!("more than the {budget} WCOL can send in one frame");
+    assert!(err.as_str().contains(&limit), "{}", err.as_str());
 }
 
 #[test]

@@ -10,11 +10,8 @@ pub mod program;
 use std::collections::VecDeque;
 
 use crate::tasks::page_copy::program::PageCopyProgram;
-use compact_parquet_thrift::encode::{
-    write_footer, ChunkPlace, ChunkStats, Column, ColumnValues, EncodeError, RowGroupFooter,
-    MAGIC_LEN, UNCOMPRESSED,
-};
-use wcol_data::catalog::{CatalogColumn, Logical};
+use compact_parquet_thrift::encode::{ChunkPlace, ChunkStats, MAGIC_LEN};
+use wcol_parquet::{sink_columns, FileFooter};
 
 use crate::tasks::scan::task::Action;
 
@@ -62,7 +59,7 @@ impl PageCopy {
                 bytes: Some(b"PAR1".to_vec()),
             }]),
             written: 0,
-            footer: Some(footer(program)?),
+            footer: Some(footer(program, std::iter::repeat(ChunkStats::default()))?),
         })
     }
 
@@ -162,137 +159,41 @@ fn reads(program: &PageCopyProgram) -> Vec<Read> {
 }
 
 /// The footer and trailer for chunks laid one after another from the end of the magic, in
-/// plan order. Each chunk keeps its pages' sizes and where its dictionary ends; the plan carries
-/// no statistics, so the footer claims none.
-fn footer(program: &PageCopyProgram) -> Result<Vec<u8>, String> {
+/// plan order. Each chunk keeps its pages' sizes and where its dictionary ends, and has the next
+/// of `stats`: the plan carries no statistics, so the task's footer claims none.
+pub fn footer(
+    program: &PageCopyProgram,
+    mut stats: impl Iterator<Item = ChunkStats>,
+) -> Result<Vec<u8>, String> {
+    let ids: Vec<u32> = (0..).take(program.columns.len()).collect();
+    let columns = sink_columns(&program.columns, &ids)?;
+    let mut footer = FileFooter::default();
     let mut at = MAGIC_LEN as u64;
-    let mut places = Vec::with_capacity(program.row_groups.len());
     for group in &program.row_groups {
-        let mut group_places = Vec::with_capacity(group.chunks.len());
+        let mut places = Vec::with_capacity(group.chunks.len());
         for chunk in &group.chunks {
             let end = (at.checked_add(chunk.compressed)).ok_or("the copied file is too large")?;
-            group_places.push(ChunkPlace {
+            places.push(ChunkPlace {
                 offset: at,
                 data_page_offset: at + chunk.dictionary,
                 dictionary_page_offset: (chunk.dictionary > 0).then_some(at),
                 compressed_size: chunk.compressed,
                 uncompressed_size: chunk.uncompressed,
-                stats: ChunkStats::default(),
+                stats: stats.next().unwrap_or_default(),
             });
             at = end;
         }
-        places.push(group_places);
+        footer.push(&columns, program.codec.code(), group.rows, &places)?;
     }
-    let schema = program
-        .columns
-        .iter()
-        .map(|column| {
-            Ok(Column {
-                name: &column.name,
-                rows: 0,
-                codec: UNCOMPRESSED,
-                present: (column.max_def > 0).then_some(&[][..]),
-                values: no_values(column)?,
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let columns = program
-        .row_groups
-        .iter()
-        .map(|group| {
-            let rows = usize::try_from(group.rows).map_err(|_| "too many rows".to_string())?;
-            let chunks = schema.iter().zip(&group.chunks);
-            Ok(chunks
-                .map(|(&column, chunk)| Column {
-                    rows,
-                    values: match chunk.dictionary {
-                        0 => column.values,
-                        _ => no_ids(column.values),
-                    },
-                    ..column
-                })
-                .collect())
-        })
-        .collect::<Result<Vec<Vec<Column<'_>>>, String>>()?;
-    let groups: Vec<RowGroupFooter<'_>> = program
-        .row_groups
-        .iter()
-        .zip(&columns)
-        .zip(&places)
-        .map(|((group, columns), places)| RowGroupFooter {
-            num_rows: group.rows,
-            columns,
-            places,
-        })
-        .collect();
-    let mut out = vec![0u8; 4096];
-    loop {
-        match write_footer(&mut out, &schema, &groups) {
-            Ok(len) => {
-                out.truncate(len);
-                return Ok(out);
-            }
-            Err(EncodeError::OutputFull) => out.resize(out.len() * 2, 0),
-            Err(err) => return Err(format!("page copy footer: {err:?}")),
-        }
-    }
-}
-
-/// No values, typed as the column, so the footer declares each column's physical type, and a
-/// DATE's annotation. Byte arrays are written as UTF-8, the only other annotation the shard
-/// writer gives: the concat's planner refuses any other.
-fn no_values(column: &CatalogColumn) -> Result<ColumnValues<'static>, String> {
-    Ok(match column.physical {
-        0 => ColumnValues::Bool(&[]),
-        1 if column.logical == Logical::Date => ColumnValues::Date(&[]),
-        1 => ColumnValues::I32(&[]),
-        2 => ColumnValues::I64(&[]),
-        4 => ColumnValues::F32(&[]),
-        5 => ColumnValues::F64(&[]),
-        6 => ColumnValues::Bytes(&[]),
-        7 => ColumnValues::Fixed {
-            width: u32::try_from(column.type_length)
-                .map_err(|_| format!("column {} has a negative width", column.name))?,
-            values: &[],
-        },
-        other => {
-            return Err(format!(
-                "column {} has unsupported physical type {other}",
-                column.name
-            ))
-        }
-    })
-}
-
-/// `plain`, a column's type and no values, as a chunk with a dictionary: the footer lists its
-/// pages' encoding. No writer gives a BOOLEAN a dictionary.
-fn no_ids(plain: ColumnValues<'_>) -> ColumnValues<'_> {
-    let ids = &[];
-    match plain {
-        ColumnValues::I32(dictionary) | ColumnValues::Date(dictionary) => {
-            ColumnValues::DictI32 { dictionary, ids }
-        }
-        ColumnValues::I64(dictionary) => ColumnValues::DictI64 { dictionary, ids },
-        ColumnValues::F32(dictionary) => ColumnValues::DictF32 { dictionary, ids },
-        ColumnValues::F64(dictionary) => ColumnValues::DictF64 { dictionary, ids },
-        ColumnValues::Bytes(dictionary) => ColumnValues::DictBytes { dictionary, ids },
-        ColumnValues::Fixed {
-            width,
-            values: dictionary,
-        } => ColumnValues::DictFixed {
-            width,
-            dictionary,
-            ids,
-        },
-        other => other,
-    }
+    Ok(footer.finish(&columns)?.concat())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tasks::page_copy::program::{CopiedChunk, CopiedRowGroup};
-    use wcol_data::catalog::ColumnKind;
+    use wcol_data::catalog::{CatalogColumn, ColumnKind};
+    use wcol_parquet::codec::Codec;
 
     /// Two inputs' one-chunk row groups: input 1's chunk takes two reads.
     fn program() -> PageCopyProgram {
@@ -318,6 +219,7 @@ mod tests {
                 max_rep: 0,
                 null_free: false,
             }],
+            codec: Codec::Uncompressed,
             row_groups: vec![group(0, 4, 10), group(1, 100, READ_BYTES + 5)],
         }
     }
@@ -362,7 +264,7 @@ mod tests {
 
     #[test]
     fn chunks_go_out_in_plan_order_whichever_read_completes_first() {
-        let footer = footer(&program()).unwrap();
+        let footer = footer(&program(), std::iter::empty()).unwrap();
         let answers: [fn(&[Read]) -> usize; 2] = [|_| 0, |held| held.len() - 1];
         for answer in answers {
             let mut copy = PageCopy::open(&program()).unwrap();
@@ -389,7 +291,7 @@ mod tests {
     fn a_footer_is_as_long_as_its_row_groups_need() {
         let mut program = program();
         program.row_groups = vec![program.row_groups[0].clone(); 250_000];
-        let footer = footer(&program).unwrap();
+        let footer = footer(&program, std::iter::empty()).unwrap();
         assert!(footer.len() > 8 << 20, "{} bytes", footer.len());
         assert!(footer.ends_with(b"PAR1"));
     }

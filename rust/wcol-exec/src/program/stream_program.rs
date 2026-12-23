@@ -95,6 +95,11 @@ impl<'a> PlanCursor<'a> {
         Ok(Some(self.u8()?))
     }
 
+    /// The bytes not yet read.
+    pub fn rest(&self) -> &'a [u8] {
+        &self.bytes[self.at..]
+    }
+
     pub fn exhausted(&self) -> bool {
         self.at >= self.bytes.len()
     }
@@ -113,7 +118,7 @@ impl<'a> PlanCursor<'a> {
     }
 
     /// A logical type as [`encode_logical`] writes it.
-    fn logical(&mut self) -> WcolResult<Logical> {
+    pub fn logical(&mut self) -> WcolResult<Logical> {
         let flag = |byte: u8| match byte {
             0 => Ok(false),
             1 => Ok(true),
@@ -196,7 +201,7 @@ impl<'a> PlanCursor<'a> {
 }
 
 /// A column's logical type: a tag, then what its kind needs.
-fn encode_logical(out: &mut Vec<u8>, logical: Logical) {
+pub fn encode_logical(out: &mut Vec<u8>, logical: Logical) {
     let unit = |unit| match unit {
         TimeUnit::Millis => 0u8,
         TimeUnit::Micros => 1,

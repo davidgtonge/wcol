@@ -3,20 +3,20 @@
 //!
 //! - `"columns"`, their names and types as JSON ([`values::describe`]): once, before any batch;
 //! - `"batch"`, its count of rows, then three arguments a column ([`values::column`]);
-//! - `"json"`, the whole answer, in place of the two above, if that is the form asked for;
 //! - `"failed"`, a code and a message, or `"ended"`: last.
 
+use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::thread::available_parallelism;
 
 use serde::Deserialize;
-use serde_json::{Map, Value};
 use wcol::native_job::default_scans;
 use wcol::query::{Answer, Limits, Query, Table};
-use wcol::run_native::{Executor, Threads};
-use wcol::usable_memory::{budget_of, usable_memory};
+use wcol::run_native::Threads;
+use wcol::usable_memory::usable_memory;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_plan::plan::job::source_type;
 
 use crate::gate::Gate;
 use crate::napi::{Callback, Js};
@@ -26,18 +26,23 @@ use crate::values::{column, describe, Form};
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Request {
-    table: String,
-    files: Vec<PathBuf>,
-    types: Map<String, Value>,
+    /// By name.
+    tables: BTreeMap<String, Files>,
     sql: String,
     /// Threads that run it: a core each, if not said.
     threads: Option<usize>,
     /// Bytes it runs within ([`default_memory`], if not said).
     memory: Option<u64>,
-    /// The most rows of the JSON form: 0 for all.
-    row_cap: u32,
-    /// How its answer goes to JavaScript: none for the JSON the `wcol` command prints.
-    form: Option<Form>,
+    /// How its answer goes to JavaScript.
+    form: Form,
+}
+
+/// A table's files, and what their integer columns hold, by name ([`source_type`]).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Files {
+    files: Vec<PathBuf>,
+    types: BTreeMap<String, String>,
 }
 
 /// Run `request`'s query, telling `to` its events, as far as `gate` lets it.
@@ -64,26 +69,18 @@ fn code(class: ErrorClass) -> &'static str {
 }
 
 fn answer(request: &Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
-    let table = Table {
-        name: request.table.clone(),
-        files: request.files.clone(),
-        types: request.types.clone(),
-    };
+    let tables = request.tables.iter().map(table);
+    let tables = tables.collect::<WcolResult<Vec<Table>>>()?;
     let cores = || available_parallelism().map_or(1, usize::from);
     let threads = Threads::new(request.threads.unwrap_or_else(cores));
     let limits = Limits {
         scans: default_scans(threads.workers),
         memory: match request.memory {
             Some(bytes) => bytes,
-            None => default_memory(request.form)?,
+            None => default_memory()?,
         },
     };
-    let query = Query::open(&table, &request.sql, request.row_cap, limits)?;
-    let Some(form) = request.form else {
-        let ran = query.json(Executor::Threads(threads))?;
-        to.call(vec!["json".into(), Js::Text(ran.json)]);
-        return Ok(());
-    };
+    let query = Query::open(&tables, &request.sql, limits)?;
     let mut columns = Vec::new();
     query.rows(threads, gate.stopped(), |answer| {
         match answer {
@@ -97,7 +94,7 @@ fn answer(request: &Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
                 }
                 let mut event = vec!["batch".into(), Js::Number(batch.rows as f64)];
                 for (values, named) in batch.columns.into_iter().zip(&columns) {
-                    let values = column(values, named.ty, form);
+                    let values = column(values, named.ty, request.form);
                     event.extend(
                         values.map_err(|why| why.context(format!("column {}", named.name)))?,
                     );
@@ -109,17 +106,27 @@ fn answer(request: &Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
     })
 }
 
-/// The memory of a query that is not told. The JSON is for the package's command, a process of
-/// its own as the native one is, and takes what that takes. Any other shares its process with a
-/// program, and with other queries: a quarter of what the process may use.
-fn default_memory(form: Option<Form>) -> WcolResult<u64> {
+fn table((name, Files { files, types }): (&String, &Files)) -> WcolResult<Table> {
+    let typed = |(column, ty): (&String, &String)| {
+        let unknown = || {
+            let why = format!("{name}.types.{column} must be DATE or TIMESTAMP_S");
+            WcolError::new(ErrorClass::BadInput, why)
+        };
+        Ok((column.clone(), source_type(ty).ok_or_else(unknown)?))
+    };
+    Ok(Table {
+        name: name.clone(),
+        files: files.clone(),
+        types: types.iter().map(typed).collect::<WcolResult<_>>()?,
+    })
+}
+
+/// The memory of a query that is not told: a quarter of what the process may use, which the query
+/// shares with a program and with other queries.
+fn default_memory() -> WcolResult<u64> {
     let unknown = || {
         let why = "cannot read the machine's memory: give `memory`";
         WcolError::new(ErrorClass::BadInput, why)
     };
-    let usable = usable_memory().ok_or_else(unknown)?;
-    Ok(match form {
-        None => budget_of(usable, 1),
-        Some(_) => usable / 4,
-    })
+    Ok(usable_memory().ok_or_else(unknown)? / 4)
 }

@@ -62,8 +62,9 @@ export async function* events(request, signal) {
   const query = addon.start(JSON.stringify(request), into(inbox));
   try {
     for (;;) {
-      const event = inbox.events.shift() ?? (await arrival(inbox, signal));
+      // Before it waits: an abort that came while its reader was busy does not come again.
       signal?.throwIfAborted();
+      const event = inbox.events.shift() ?? (await arrival(inbox, signal));
       switch (event[0]) {
         case 'ended':
           return;
@@ -74,7 +75,6 @@ export async function* events(request, signal) {
           yield event;
           break;
         case 'columns':
-        case 'json':
           yield event;
           break;
         default:

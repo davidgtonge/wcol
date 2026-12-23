@@ -71,6 +71,9 @@ impl Columns<'_, '_> {
     /// `0 - value`.
     fn opposite(&mut self, value: u32) -> Result<u32, PlanError> {
         let left = self.add(ColumnExpr::Constant(Value::Int(0)))?;
+        if let Some(scale) = self.scale(value) {
+            return self.integers(ArithOp::Sub, left, value, scale);
+        }
         self.add(ColumnExpr::Arith {
             op: ArithOp::Sub,
             left,
@@ -81,7 +84,7 @@ impl Columns<'_, '_> {
 
     /// `value`, or its opposite where it is below 0.
     fn absolute(&mut self, value: &Expr<'_>) -> Result<u32, PlanError> {
-        let value = self.number(value)?;
+        let value = self.operand(value)?;
         let below = compare(value, CmpOp::Lt, Literal::Int(0));
         let branch = Branch {
             when: vec![below],
@@ -97,7 +100,7 @@ impl Columns<'_, '_> {
     /// 1 above 0, -1 below it, else 0, as of NaN, which is above every number.
     fn sign(&mut self, value: &Expr<'_>) -> Result<u32, PlanError> {
         self.jumping([value])?;
-        let value = self.number(value)?;
+        let value = self.operand(value)?;
         let number = compare(value, CmpOp::LtEq, Literal::float(f64::INFINITY));
         let above = compare(value, CmpOp::Gt, Literal::Int(0));
         let present = Predicate::IsNull {
@@ -136,14 +139,17 @@ impl Columns<'_, '_> {
     /// The value among `args` that is `op` every other, those that are NULL aside, each cast as
     /// a `CASE` casts its values. NULL where all are.
     fn furthest(&mut self, op: CmpOp, args: &[Expr<'_>]) -> Result<u32, PlanError> {
-        let mut values = Vec::with_capacity(args.len());
-        for arg in args.iter().filter(|arg| !matches!(arg, Expr::Null)) {
-            let value = self.resolve(arg)?;
+        let args: Vec<_> = args
+            .iter()
+            .filter(|arg| !matches!(arg, Expr::Null))
+            .collect();
+        let (columns, of) = self.alike(&args)?;
+        let mut values = Vec::with_capacity(columns.len());
+        for value in columns {
             if !values.contains(&value) {
                 values.push(value);
             }
         }
-        let of = self.common_type(&values)?;
         let mut branches = Vec::with_capacity(values.len());
         for &value in &values {
             let mut when = vec![Predicate::IsNull {
@@ -153,8 +159,7 @@ impl Columns<'_, '_> {
             for &other in values.iter().filter(|&&other| other != value) {
                 when.push(self.absent_or(op, value, other)?);
             }
-            let then = self.as_type(value, of)?;
-            branches.push(Branch { when, then });
+            branches.push(Branch { when, then: value });
         }
         self.add(ColumnExpr::Case {
             branches,

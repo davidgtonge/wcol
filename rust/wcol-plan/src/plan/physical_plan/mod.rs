@@ -54,6 +54,8 @@ pub enum PlanError {
     EmptyRange,
     #[error("{0}")]
     Unsupported(&'static str),
+    #[error("a table of {files} files takes a scan for each, and may take {scans} scans here")]
+    TooManyFiles { files: usize, scans: u32 },
     #[error("{0}")]
     Aggregates(String),
     #[error("range sort boundary planning failed: {0}")]
@@ -178,7 +180,7 @@ pub fn lower_to_physical(
 
     check(logical)?;
     // An export writes files, which only tasks do.
-    let answer = match config.parquet_row_group_rows {
+    let answer = match config.parquet {
         None => metadata_answer(logical, metadata)?,
         Some(_) => None,
     };
@@ -206,9 +208,10 @@ pub fn lower_to_physical(
     // object), so a table of several objects needs at least one node per object.
     let objects = object_count(&units);
     if objects > cap as usize {
-        return Err(PlanError::Unsupported(
-            "the table has more objects than scan nodes",
-        ));
+        return Err(PlanError::TooManyFiles {
+            files: objects,
+            scans: cap,
+        });
     }
     let count = (planned_node_slots(planned_bytes, &capped) as usize).max(objects);
     let placed: Vec<NodeId> = nodes.iter().copied().take(count).collect();

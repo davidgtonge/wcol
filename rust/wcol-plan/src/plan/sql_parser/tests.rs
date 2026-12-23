@@ -559,7 +559,13 @@ fn plans_no_set_operation_as_written() {
         panic!("{sql} reads {:?}", joined.from);
     };
     assert_eq!((join.kind, join.sides), (JoinKind::Inner, sides));
-    assert!(parse_sql_v0("SELECT COUNT(*) FROM hits, users").is_err());
+    // A comma is a CROSS JOIN, which binds less than a JOIN.
+    let listed = parse_sql_v0("SELECT 1 FROM a, b JOIN c ON b.k = c.k").unwrap();
+    let Source::Join(join) = &listed.from.source else {
+        panic!("tables listed by commas are joined");
+    };
+    assert!(join.kind == JoinKind::Inner && join.on.is_none());
+    assert!(matches!(join.right.source, Source::Join(_)));
 }
 
 /// A LEFT, SEMI or ANTI JOIN keeps its kind. A merged side's own filter applies where the join
@@ -1025,7 +1031,6 @@ fn parse_joins() {
         ("SELECT x FROM t ASOF JOIN u ON t.k >= u.k", "ASOF JOIN"),
         ("SELECT x FROM t POSITIONAL JOIN u", "POSITIONAL JOIN"),
         ("SELECT x FROM t JOIN u USING (k)", "USING"),
-        ("SELECT x FROM t, u WHERE t.k = u.k", "commas"),
     ] {
         let err = parse_sql_v0(sql).unwrap_err();
         assert!(err.msg.contains(refusal), "{sql}: {}", err.msg);
@@ -1173,4 +1178,93 @@ fn parse_exists_and_one_row() {
     let q = parse_sql_v0("SELECT (SELECT COUNT(*) FROM t) AS n ORDER BY n").unwrap();
     assert_eq!(q.from.source, Source::OneRow);
     assert_eq!(q.select[0].alias, Some(Ident("n")));
+}
+
+/// `CASE x WHEN v` and `FILTER (WHERE p)` are other spellings of `CASE WHEN`.
+#[test]
+fn simple_case_and_filter_read_as_case_when() {
+    for (written, same) in [
+        (
+            "CASE a + 1 WHEN 2 THEN b WHEN c THEN d ELSE e END",
+            "CASE WHEN a + 1 = 2 THEN b WHEN a + 1 = c THEN d ELSE e END",
+        ),
+        (
+            "COUNT(*) FILTER (WHERE a = 1 OR b = 2)",
+            "COUNT(CASE WHEN a = 1 OR b = 2 THEN 1 END)",
+        ),
+        (
+            "COUNT(DISTINCT c) FILTER (WHERE a = 1)",
+            "COUNT(DISTINCT CASE WHEN a = 1 THEN c END)",
+        ),
+        (
+            "SUM(c) FILTER (WHERE a = 1) OVER (ORDER BY b)",
+            "SUM(CASE WHEN a = 1 THEN c END) OVER (ORDER BY b)",
+        ),
+    ] {
+        let select = |expr: &str| {
+            let sql = format!("SELECT {expr} FROM t");
+            format!("{:?}", parse_sql_v0(&sql).unwrap().select)
+        };
+        assert_eq!(select(written), select(same), "{written}");
+    }
+}
+
+/// Each `WHEN` holds a copy of the value its `CASE` tests, so the copies count toward the most
+/// nodes an expression has: nested in one another, they would double at each level.
+#[test]
+fn a_simple_case_is_bounded_with_its_copies() {
+    let mut nested = "a".to_string();
+    for _ in 0..30 {
+        nested = format!("CASE {nested} WHEN 1 THEN 1 WHEN 2 THEN 2 END");
+    }
+    let wide = format!(
+        "CASE coalesce({}) {} END",
+        vec!["a"; 500].join(", "),
+        "WHEN 1 THEN 1 ".repeat(500)
+    );
+    for expr in [
+        nested.as_str(),
+        &wide,
+        "CASE (SELECT 1) WHEN 1 THEN 1 END",
+        "CASE a THEN 1 END",
+    ] {
+        assert!(parse_sql_v0(&format!("SELECT {expr} FROM t")).is_err());
+    }
+}
+
+/// Any word names a SELECT item after AS, and an aggregate's name is a column's unless called.
+#[test]
+fn keywords_name_columns() {
+    let q =
+        parse_sql_v0("SELECT COUNT(*) AS count, a AS end, b sum, max FROM t ORDER BY min").unwrap();
+    let aliases: Vec<_> = q.select.iter().map(|item| item.alias).collect();
+    let named = |name| Some(Ident(name));
+    assert_eq!(aliases, [named("count"), named("end"), named("sum"), None]);
+    assert_eq!(q.select[3].expr, Expr::Ident(Ident("max")));
+    assert_eq!(q.order_by[0].expr, Expr::Ident(Ident("min")));
+    assert!(parse_sql_v0("SELECT a end FROM t").is_err());
+    assert!(parse_sql_v0("SELECT a AS 1 FROM t").is_err());
+}
+
+#[test]
+fn nulls_sort_last_unless_said() {
+    let sql = "SELECT a FROM t ORDER BY a, b DESC, c NULLS FIRST, d DESC NULLS FIRST, e NULLS LAST";
+    let q = parse_sql_v0(sql).unwrap();
+    let order: Vec<_> = q
+        .order_by
+        .iter()
+        .map(|item| (item.desc, item.nulls_first))
+        .collect();
+    let [last, first] = [false, true];
+    assert_eq!(
+        order,
+        [
+            (false, last),
+            (true, last),
+            (false, first),
+            (true, first),
+            (false, last)
+        ]
+    );
+    assert!(parse_sql_v0("SELECT a FROM t ORDER BY a NULLS").is_err());
 }

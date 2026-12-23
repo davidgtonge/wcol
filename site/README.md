@@ -1,6 +1,10 @@
 # The website
 
-Five pages, published at https://wcol.dev/. Their text is in `pages.ts`, but for the home page (`home.ts`) and Benchmarks (`benchmarks.ts`, with its charts in `charts.ts`). The numbers come from `docs/results` (`results.ts`): against DuckDB from the newest `ci-full-hits-<commit>.csv`, and with other amounts of memory and cores from `scaling-grid.csv`. The older 1 GiB and ClickHouse results are written into the text, each with a link to its source. The playground is the browser demo in `src/browser`.
+Published at https://wcol.dev/. The text of the home page is in `home.ts`, of How it works in `pages.ts`, and of Benchmarks in `benchmarks.ts`, with its charts in `charts.ts`. The numbers come from `docs/results` (`results.ts`): against DuckDB from the newest `ci-full-hits-<commit>.csv`, and with other amounts of memory and cores from `scaling-grid.csv`. The older 1 GiB and ClickHouse results are written into the text, each with a link to its source. The playground is the browser demo in `src/browser`.
+
+The Docs pages are Markdown files in `docs/`, which `docs.ts` draws with [marked](https://marked.js.org) and lists in their order; GitHub shows the same files. What each host runs is in `features.ts`. The Security page is in `security.ts`, and its dependencies come from `Cargo.lock`. Where a query or a command has its answer under it, the answer is what it printed. `tests/docs-examples.test.ts` runs them all, and `npx tsx scripts/docs-examples.ts` writes the answers anew. The other commands are not run: read them again when an install or a deploy changes.
+
+The walkthroughs, under How it works, are in `walkthroughs/`, a file for each page. What they show is real: `record.ts` plans and runs queries over the sample with the engine's Wasm as the site is built, and `parquet-bytes.ts` names the bytes of a small Parquet file that WCOL wrote. A walkthrough shows one part at a time, picked by radio buttons (`parts.ts`), which work without scripts. The numbers follow the engine, but the sentences do not: read them again when a plan or a host changes.
 
 Every page is light or dark, as the system is set or as the visitor picks with the toggle (`theme.js`). `src/browser/theme.css` names each colour once, for both; the other styles use its names.
 

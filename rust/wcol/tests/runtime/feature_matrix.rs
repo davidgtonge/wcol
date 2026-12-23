@@ -25,13 +25,14 @@
 mod jobs;
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use jobs::{staged_answer, Failed, FileRun};
+use jobs::{staged_tables_answer, Failed, FileRun};
 use serde::Deserialize;
 use serde_json::Value;
 use wcol::run_native::{Executor, Order, Threads};
@@ -42,26 +43,19 @@ use wcol_parquet::codec::Codec;
 const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("a table named in another case", &["X02"]),
     (
-        "regular expressions with the classes the regex build leaves out: \\d, \\w, \\s, \\b \
-         and \\p",
-        &["F44f"],
-    ),
-    (
-        "text functions: regexp_extract, split_part, and regexp_replace with flags or a class \
-         the regex build leaves out",
-        &["E14", "E15", "E17", "E18"],
+        "text functions: regexp_extract, split_part, and regexp_replace with flags",
+        &["E14", "E17", "E18"],
     ),
     (
         "date and time functions and literals",
         &["E29", "E30", "E31", "E32", "F59", "F60", "F61", "F62"],
     ),
     ("hash", &["E34"]),
-    ("CASE in its simple form", &["E24"]),
     (
-        "aggregates WCOL lacks, FILTER, and SUM or AVG of DISTINCT",
+        "aggregates WCOL lacks, and SUM or AVG of DISTINCT",
         &[
             "A22", "A23", "A24", "A27", "A28", "A29", "A30", "A31", "A32", "A33", "A34", "A35",
-            "A36", "A46", "A47", "A51", "S18",
+            "A46", "A47", "A51", "S18",
         ],
     ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
@@ -80,17 +74,14 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "EXISTS of an aggregate, or with OFFSET or LIMIT 0",
         &["S115", "S116", "S117", "S118"],
     ),
-    ("NULLS FIRST and NULLS LAST", &["O11", "O12"]),
     (
         "joins, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
-        &["S07", "S14", "S23", "S35", "S314", "S318"],
+        &["S07", "S14", "S23", "S35", "S314", "S318", "S528"],
     ),
-    ("QUALIFY", &["S13"]),
     (
         "USING SAMPLE, * EXCLUDE, * REPLACE and read_parquet",
         &["S15", "S16", "S17", "S20"],
     ),
-    ("a keyword as an alias", &["X12"]),
     ("LIST and STRUCT columns", &["P12", "P13"]),
     (
         "unsigned 32- and 64-bit columns whose statistics do not prove every value fits the \
@@ -103,11 +94,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "randomized ClickBench queries with joins, or IN, EXISTS or scalar subqueries, \
          besides the above",
         &["Rb033"],
-    ),
-    (
-        "a CTE that holds the average of a DECIMAL, a DOUBLE of its integers, which no Parquet \
-         type names",
-        &["T411"],
     ),
     ("a float cast to text", &["E428"]),
     (
@@ -130,6 +116,11 @@ const REFUSED: &[(&str, &[&str])] = &[
     (
         "a NOT IN of a set past the 4 MiB of an IN list, which has a NULL",
         &["S348"],
+    ),
+    (
+        "a join on an equality that only some branches of an OR have, which compares every pair of \
+         rows",
+        &["MT56"],
     ),
     (
         "a GROUP BY of an alias in a query joined to several correlated subqueries: only the \
@@ -163,11 +154,29 @@ const WORKERS: usize = 4;
 struct Case {
     id: String,
     feature: String,
+    /// The file of its one table, `hits`, where `tables` names none.
+    #[serde(default)]
     file: String,
+    /// Its tables' files, by name.
+    #[serde(default)]
+    tables: BTreeMap<String, Vec<String>>,
     sql: String,
     /// A randomized ClickBench query, which reads `hits` with [`CLICKBENCH_TYPES`].
     #[serde(skip)]
     clickbench: bool,
+}
+
+impl Case {
+    /// Each table's name and files.
+    fn tables(&self) -> Vec<(&str, Vec<PathBuf>)> {
+        if self.tables.is_empty() {
+            return vec![("hits", vec![root().join(&self.file)])];
+        }
+        let paths = |files: &Vec<String>| files.iter().map(|file| root().join(file)).collect();
+        (self.tables.iter())
+            .map(|(name, files)| (name.as_str(), paths(files)))
+            .collect()
+    }
 }
 
 /// The types ClickBench's DuckDB table gives the integers the sample stores, as the oracle's
@@ -320,8 +329,10 @@ fn run_with(
         budget: None,
         hash_reducers,
     };
-    let path = root().join(&case.file);
-    let ours = catch_unwind(AssertUnwindSafe(|| staged_answer(&path, &case.sql, &run)));
+    let tables = case.tables();
+    let ours = catch_unwind(AssertUnwindSafe(|| {
+        staged_tables_answer(&tables, &case.sql, &run)
+    }));
     let json = match ours {
         Err(_) => return (Stage::Execution, Ended::Failed("panicked".into())),
         Ok(Err((failed, err))) => {
@@ -586,7 +597,8 @@ fn window_cases_match_through_the_window_exchange() {
 #[test]
 fn a_case_file_is_in_the_repository() {
     for case in cases().0 {
-        let path = root().join(&case.file);
-        assert!(Path::new(&path).is_file(), "{}: {}", case.id, case.file);
+        for path in case.tables().iter().flat_map(|(_, paths)| paths) {
+            assert!(path.is_file(), "{}: {}", case.id, path.display());
+        }
     }
 }

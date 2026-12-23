@@ -3,8 +3,8 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { events } from '../events.js';
 import { query } from '../index.js';
+import { wcol } from './command.js';
 import { DUCKDB, HITS, TINY, TYPES } from './files.js';
 
 const t = TYPES;
@@ -223,7 +223,6 @@ test('bytes that are not UTF-8 read as U+FFFD, as in the JSON', async () => {
   assert.deepStrictEqual((await query({ t }, sql).all()).map(({ blobs }) => blobs), read);
   const [{ columns }] = await Array.fromAsync(query({ t }, sql).columns());
   assert.deepStrictEqual(columns[0].values, read);
-  const request = { table: 't', files: [t], types: {}, sql, rowCap: 0 };
-  const [[, json]] = await Array.fromAsync(events(request, undefined));
-  assert.deepStrictEqual(JSON.parse(json).rows.flat(), read);
+  const { stdout } = await wcol(t, sql, '--table', 't');
+  assert.deepStrictEqual(JSON.parse(stdout).rows.flat(), read);
 });

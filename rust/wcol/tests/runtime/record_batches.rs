@@ -10,7 +10,7 @@ use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow_array::types::Decimal128Type;
 use arrow_array::{Array, RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, DataType, SchemaRef, TimeUnit as ArrowUnit};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use wcol::arrow::RecordBatches;
 use wcol::query::{Limits, Query, Table};
 use wcol::run_native::{Executor, Threads};
@@ -22,19 +22,25 @@ use wcol_exec::tasks::finalise::json::{write_value, Print};
 const HITS: &str = "data/hits_subset_500k.parquet";
 const DUCKDB: &str = "tests/fixtures/duckdb";
 
-/// `sql` over `file`, under the repository's root, as table `hits` or, if it reads none, `t`.
+/// One scan, so that rows that tie keep their order.
+const LIMITS: Limits = Limits {
+    scans: 1,
+    memory: 1 << 30,
+};
+
+/// Table `name` of `files` under the repository's root.
+fn table(name: &str, files: impl IntoIterator<Item = impl AsRef<Path>>) -> Table {
+    Table {
+        name: name.into(),
+        files: files.into_iter().map(|file| root().join(file)).collect(),
+        types: Vec::new(),
+    }
+}
+
+/// `sql` over `file` as table `hits` or, if it reads none, `t`.
 fn open(file: impl AsRef<Path>, sql: &str) -> WcolResult<Query> {
     let name = if sql.contains("hits") { "hits" } else { "t" };
-    let table = Table {
-        name: name.into(),
-        files: vec![root().join(file)],
-        types: Map::new(),
-    };
-    let limits = Limits {
-        scans: 1,
-        memory: 1 << 30,
-    };
-    Query::open(&table, sql, 0, limits)
+    Query::open(&[table(name, [file])], sql, LIMITS)
 }
 
 fn root() -> PathBuf {
@@ -53,32 +59,44 @@ fn failure(why: ArrowError) -> WcolError {
     }
 }
 
-/// `sql`'s schema and batches.
-fn answer(file: impl AsRef<Path>, sql: &str) -> WcolResult<(SchemaRef, Vec<RecordBatch>)> {
-    let answer = batches(open(file, sql)?)?;
+/// `query`'s schema and batches.
+fn answer(query: Query) -> WcolResult<(SchemaRef, Vec<RecordBatch>)> {
+    let answer = batches(query)?;
     let schema = answer.schema();
     let batches = answer.collect::<Result<_, _>>().map_err(failure)?;
     Ok((schema, batches))
 }
 
-/// The queries of `list` over small files, which it names from the folder `under`.
-fn cases(list: &str, under: &str) -> Vec<(PathBuf, String)> {
-    let case = |line: &str| {
-        let case: Value = serde_json::from_str(line).unwrap();
-        let field = |name: &str| case[name].as_str().unwrap().to_string();
-        (Path::new(under).join(field("file")), field("sql"))
+/// The queries of `list` over small files, which it names from the folder `under`: the tables
+/// and the SQL of each. A query that names no tables reads its one file as `name`.
+fn cases(list: &str, under: &str, name: &str) -> Vec<(Vec<Table>, String)> {
+    let path = |file: &Value| Path::new(under).join(file.as_str().unwrap());
+    let case = |case: Value| {
+        let tables = match case["tables"].as_object() {
+            Some(tables) => (tables.iter())
+                .map(|(name, files)| table(name, files.as_array().unwrap().iter().map(path)))
+                .collect(),
+            None => vec![table(name, [path(&case["file"])])],
+        };
+        (tables, case["sql"].as_str().unwrap().to_string())
     };
     let list = std::fs::read_to_string(root().join(list)).unwrap();
-    let cases = list.lines().map(case);
-    cases.filter(|(file, _)| file != Path::new(HITS)).collect()
+    let cases = list.lines().map(|line| serde_json::from_str(line).unwrap());
+    cases
+        .filter(|case: &Value| case["file"] != HITS)
+        .map(case)
+        .collect()
 }
 
-/// Whether `sql` has an answer, the same both ways: if not, what is different.
-fn compare(file: &Path, sql: &str) -> Result<bool, String> {
-    let json = open(file, sql).and_then(|query| query.json(Executor::Threads(Threads::new(1))));
-    let (json, (schema, batches)) = match (json, answer(file, sql)) {
+/// Whether `sql` over `tables` has an answer, the same both ways: if not, what is different.
+fn compare(tables: &[Table], sql: &str) -> Result<bool, String> {
+    let Ok(query) = Query::open(tables, sql, LIMITS) else {
+        return Ok(false);
+    };
+    let json = query.json(0, Executor::Threads(Threads::new(1)));
+    let (json, (schema, batches)) = match (json, answer(query)) {
         (Ok(json), Ok(answer)) => (json.json, answer),
-        (Err(_), Err(_)) => return Ok(false),
+        (Err(json), Err(answer)) if json.class() == answer.class() => return Ok(false),
         (Ok(_), Err(why)) if why.as_str().ends_with("text that is not UTF-8") => return Ok(false),
         (json, answer) => return Err(format!("{:?}, and {:?}", json.err(), answer.err())),
     };
@@ -195,12 +213,12 @@ fn cell(array: &dyn Array, row: usize) -> Value {
 #[test]
 fn every_answer_as_record_batches_is_its_json() {
     let cases = [
-        cases("tests/fixtures/features/cases.jsonl", ""),
-        cases(&format!("{DUCKDB}/answers.jsonl"), DUCKDB),
+        cases("tests/fixtures/features/cases.jsonl", "", "hits"),
+        cases(&format!("{DUCKDB}/answers.jsonl"), DUCKDB, "t"),
     ]
     .concat();
-    let run = |(file, sql): &(PathBuf, String)| {
-        compare(file, sql).map_err(|why| format!("{} {sql}\n    {why}", file.display()))
+    let run = |(tables, sql): &(Vec<Table>, String)| {
+        compare(tables, sql).map_err(|why| format!("{sql}\n    of {tables:?}\n    {why}"))
     };
     let ended: Vec<Result<bool, String>> = std::thread::scope(|scope| {
         let workers: Vec<_> = (cases.chunks(cases.len().div_ceil(4)))
@@ -222,7 +240,7 @@ fn every_answer_as_record_batches_is_its_json() {
 #[test]
 fn a_type_does_not_depend_on_the_values() {
     let first = |file: &str, sql: &str| {
-        let (schema, _) = answer(file, sql).unwrap();
+        let (schema, _) = answer(open(file, sql).unwrap()).unwrap();
         schema.field(0).data_type().clone()
     };
     let tiny = "tests/fixtures/features/tiny.parquet";
@@ -234,11 +252,43 @@ fn a_type_does_not_depend_on_the_values() {
     assert_eq!(first(&blob, "SELECT blobs FROM t"), DataType::Binary);
 }
 
+/// A DECIMAL is of the scale its plan computes it in, the average of one a double, and a
+/// subquery's DATE a date, of joined tables too.
+#[test]
+fn a_type_is_what_the_plan_computes() {
+    let file = |name: &str| format!("tests/fixtures/features/{name}.parquet");
+    let tables = [
+        table("people", [file("people")]),
+        table("visits", [file("visits_1"), file("visits_2")]),
+    ];
+    let types = |select: &str| {
+        let sql = format!("SELECT {select} FROM visits v JOIN people p ON v.person = p.id");
+        let (schema, _) = answer(Query::open(&tables, &sql, LIMITS).unwrap()).unwrap();
+        let types = schema
+            .fields()
+            .iter()
+            .map(|field| field.data_type().clone());
+        types.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        types("price, price * 0.5 AS half, (SELECT MAX(day) FROM visits) AS last"),
+        [
+            DataType::Decimal128(10, 2),
+            DataType::Decimal128(19, 3),
+            DataType::Date32
+        ]
+    );
+    assert_eq!(
+        types("SUM(price) AS s, AVG(price) AS a"),
+        [DataType::Decimal128(38, 2), DataType::Float64]
+    );
+}
+
 /// Text that is not, in a column that its file calls so, ends the answer by the column's name.
 #[test]
 fn text_that_is_not_utf8_is_refused_by_its_columns_name() {
     let file = format!("{DUCKDB}/parquet-testing/invalid_utf8_dba.parquet");
-    let refused = answer(file, "SELECT * FROM t").unwrap_err();
+    let refused = answer(open(file, "SELECT * FROM t").unwrap()).unwrap_err();
     assert_eq!(refused.class(), ErrorClass::BadInput);
     assert_eq!(
         refused.as_str(),
@@ -256,7 +306,7 @@ fn an_answer_goes_through_the_c_stream_interface() {
     let answered = batches(open(file, sql).unwrap()).unwrap();
     let stream = FFI_ArrowArrayStream::new(Box::new(answered));
     let read = RecordBatchStreamReader::try_new(stream).unwrap();
-    let (schema, batches) = answer(file, sql).unwrap();
+    let (schema, batches) = answer(open(file, sql).unwrap()).unwrap();
     assert_eq!(read.schema(), schema);
     assert_eq!(read.collect::<Result<Vec<_>, _>>().unwrap(), batches);
 }

@@ -32,6 +32,7 @@ fn columns() -> Vec<Column<'static>> {
         integer: kind == ColumnKind::Number,
         float: None,
         print,
+        narrow: false,
         side: None,
     };
     let number = ColumnKind::Number;
@@ -211,8 +212,6 @@ fn what_a_typed_value_does_not_mean_is_refused() {
         "SELECT AVG(ts) FROM t",
         "SELECT SUM(u) FROM t",
         "SELECT MIN(d + 1) FROM t",
-        "SELECT SUM(dec + 1) FROM t",
-        "SELECT MAX(dec - 2) FROM t",
         "SELECT d + 1, COUNT(*) FROM t GROUP BY d + 1",
         "SELECT LENGTH(u), COUNT(*) FROM t GROUP BY LENGTH(u)",
         "SELECT DATE_TRUNC('minute', ts) + 1, COUNT(*) FROM t GROUP BY 1",
@@ -222,11 +221,10 @@ fn what_a_typed_value_does_not_mean_is_refused() {
         "SELECT COUNT(*) FROM t WHERE u SIMILAR TO 'a.*'",
         "SELECT COUNT(*) FROM t WHERE NOT regexp_matches(u, 'a')",
         "SELECT COUNT(*) FROM t WHERE n = 1 OR u ~ 'a'",
-        "SELECT MAX(dec) * 2 FROM t",
         "SELECT MAX(d) - MIN(d) FROM t",
-        "SELECT round(AVG(dec), 1) FROM t",
         "SELECT d, COUNT(*) FROM t GROUP BY d HAVING d > 3",
-        "SELECT n, SUM(dec) FROM t GROUP BY n HAVING SUM(dec) > 1",
+        "SELECT n, MAX(d) FROM t GROUP BY n HAVING MAX(d) > 1",
+        "SELECT SUM(dec * d) FROM t",
         "SELECT n FROM t GROUP BY n ORDER BY MAX(ts) - MIN(ts)",
     ] {
         assert_eq!(
@@ -301,7 +299,8 @@ fn dates_and_times_give_their_fields_and_starts() {
     }
 }
 
-/// A key, a column, and a SUM, AVG, MIN or MAX print as their column; a count plainly.
+/// A key, a column, and a SUM, MIN or MAX print as their column; a count plainly, and an AVG,
+/// a double.
 #[test]
 fn a_result_prints_as_the_column_it_holds_or_aggregates() {
     let prints = |sql: &str| -> Vec<Print> {
@@ -318,7 +317,7 @@ fn a_result_prints_as_the_column_it_holds_or_aggregates() {
             Print::Date,
             decimal,
             decimal,
-            decimal,
+            Print::Plain,
             TIME,
             Print::Plain,
             Print::Plain,
@@ -364,7 +363,7 @@ fn two_columns_compare_as_one_type() {
     let seconds = exprs("DATE_TRUNC('month', d) = d");
     assert_eq!(seconds[2..], [compare(CmpOp::Eq, 8, 9)]);
     for filter in [
-        "tz > d", "ts = tz", "dec > n", "t < ts", "u = u", "n = d", "n > u",
+        "tz > d", "ts = tz", "dec > d", "t < ts", "u = u", "n = d", "n > u",
     ] {
         let refused = plan(&format!("SELECT COUNT(*) FROM t WHERE {filter}")).err();
         assert_eq!(refused, Some(PlanError::Unsupported(TYPED)), "{filter}");
@@ -404,13 +403,13 @@ fn a_case_is_of_its_values_type() {
         column: N,
         to: CastTo::Float,
     };
-    let [first, zero, zero_float, casted, whole] = &mixed[..] else {
+    let [first, zero, casted, zero_float, whole] = &mixed[..] else {
         panic!("{mixed:?}")
     };
     assert_eq!(*first, float(1.5));
     assert_eq!(*zero, ColumnExpr::Constant(Value::Int(0)));
     assert_eq!((zero_float, casted), (&float(0.0), &cast));
-    assert_eq!(*whole, case(&[8, 11], Some(10), Type::Float));
+    assert_eq!(*whole, case(&[8, 10], Some(11), Type::Float));
     let null = exprs("CASE WHEN n > 1 THEN NULL WHEN n > 1 THEN n ELSE NULL END");
     let none = ColumnExpr::Case {
         branches: Vec::new(),
@@ -421,7 +420,6 @@ fn a_case_is_of_its_values_type() {
     for value in [
         "CASE WHEN n > 1 THEN d ELSE ts END",
         "CASE WHEN n > 1 THEN d ELSE 0 END",
-        "CASE WHEN n > 1 THEN n ELSE dec END",
         "CASE WHEN n > 1 THEN u END",
         "CASE WHEN n > 1 THEN NULL END",
     ] {

@@ -1,15 +1,19 @@
-//! What each column of an answer holds, for a host that hands typed rows on. It is read off the
-//! query as written and its table's columns, before anything runs or is rewritten: so neither a
-//! value, such as a subquery's NULL, nor the plan chosen for the query changes a column's type.
-//! It takes a query the planner has already accepted, and refuses nothing the planner does not.
+//! What each column of an answer holds, for a host that hands typed rows on. How the plan prints
+//! a column says it of a DATE, TIME, TIMESTAMP, DECIMAL or UUID ([`ResultType::printed`]). The
+//! rest is read off the query as written and its tables' columns: which number a plain one is,
+//! and the type of a column that a subquery's NULL left without one. It takes a query the planner
+//! has already accepted, and refuses nothing the planner does not.
 
 use std::borrow::Cow;
 
 use super::lower::same_name;
-use super::plan::{cast_to, casts_to_text, expr_to_literal, expression, output_name};
+use super::plan::{
+    cast_to, casts_to_text, decimal_literal, expr_to_literal, expression, output_name, result_scale,
+};
 use super::{AggFn, BinOp, Expr, Ident, JoinKind, PlanError, Source, Written};
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::program::compute::CastTo;
+use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::Literal;
 
 /// A result column's type. Any column may hold NULL.
@@ -25,10 +29,6 @@ pub enum ResultType {
     IntegerSum,
     Float32,
     Float64,
-    /// A double that counts units of 10^-scale until it is divided: the average of a DECIMAL.
-    ScaledFloat {
-        scale: u8,
-    },
     /// An integer that counts units of 10^-scale; a SUM of them as [`Self::IntegerSum`] says,
     /// its precision 38.
     Decimal {
@@ -57,24 +57,59 @@ use ResultType::{
     Boolean, Bytes, Decimal, Float32, Float64, Int32, Int53, Int64, IntegerSum, Text,
 };
 
+impl ResultType {
+    /// How its values print, and so what they are held as.
+    pub fn print(self) -> Print {
+        match self {
+            Decimal { scale, .. } => Print::Decimal { scale },
+            Self::Uuid => Print::Uuid,
+            Self::Date => Print::Date,
+            Self::Time { unit, utc } => Print::Time { unit, utc },
+            Self::Timestamp { unit, utc } => Print::Timestamp { unit, utc },
+            Boolean | Int32 | Int53 | Int64 | IntegerSum | Float32 | Float64 | Text | Bytes => {
+                Print::Plain
+            }
+        }
+    }
+
+    /// The type of a column that the query says is of this one and its plan prints as `print`,
+    /// which decides: its values are held so. A plain one is a number or a text, or all NULL.
+    pub fn printed(self, print: Print) -> Self {
+        match (print, self) {
+            (Print::Plain, _) => self,
+            (Print::Decimal { scale }, Decimal { precision, .. }) => Decimal { precision, scale },
+            (Print::Decimal { scale }, _) => Decimal {
+                precision: SUM_DIGITS,
+                scale,
+            },
+            (Print::Uuid, _) => Self::Uuid,
+            (Print::Date, _) => Self::Date,
+            (Print::Time { unit, utc }, _) => Self::Time { unit, utc },
+            (Print::Timestamp { unit, utc }, _) => Self::Timestamp { unit, utc },
+        }
+    }
+}
+
 /// The digits DuckDB gives a SUM of DECIMALs.
 const SUM_DIGITS: u8 = 38;
+/// The digits of a 64-bit integer, in which a DECIMAL is computed.
+const COMPUTED_DIGITS: u8 = 19;
 
 /// The type of an expression: `None` of a NULL, which is of any.
 type Typed = Option<ResultType>;
 
-/// The types of the result columns of `query` over the job's `table`, which has `columns`.
-pub fn result_types(
-    query: &Written<'_>,
-    table: &str,
-    columns: Vec<(&str, ResultType)>,
+/// The types of the result columns of `query` over the job's `tables`, each a name and columns.
+pub fn result_types<'t>(
+    query: &Written<'t>,
+    tables: Vec<(&'t str, Vec<(&'t str, ResultType)>)>,
 ) -> Result<Vec<ResultType>, PlanError> {
     let column = |(name, ty)| (Cow::Borrowed(name), Some(ty));
-    let table = Named {
-        name: Ident(table),
+    let named = |(name, columns): (_, Vec<_>)| Named {
+        name: Ident(name),
         columns: columns.into_iter().map(column).collect(),
     };
-    let columns = query_columns(query, &[table], &[])?;
+    let tables: Vec<Named<'t>> = tables.into_iter().map(named).collect();
+    let columns = query_columns(query, &tables, &[])?;
     // DuckDB types a column that is only ever NULL as an INTEGER.
     Ok((columns.into_iter())
         .map(|(_, ty)| ty.unwrap_or(Int32))
@@ -208,7 +243,7 @@ impl<'a> Scope<'_, 'a> {
             Expr::Agg { func, arg, .. } => match func {
                 AggFn::Count | AggFn::ApproxDistinct => Int53,
                 AggFn::Sum => return Ok(self.of(arg)?.map(sum)),
-                AggFn::Avg => return Ok(self.of(arg)?.map(average)),
+                AggFn::Avg => Float64,
                 AggFn::Min | AggFn::Max => return self.of(arg),
             },
             Expr::Window(window) => return self.of(&window.function),
@@ -226,7 +261,7 @@ impl<'a> Scope<'_, 'a> {
                 return Ok(first.and_then(|(_, ty)| ty));
             }
             Expr::Call { name, args } => return self.call(&name.0.to_ascii_lowercase(), args),
-            Expr::Star | Expr::ColumnOr { .. } => {
+            Expr::Star | Expr::StarBut(_) | Expr::ColumnOr { .. } => {
                 return Err(PlanError::Unsupported(
                     "the type of a * or an unsettled name",
                 ))
@@ -249,10 +284,11 @@ impl<'a> Scope<'_, 'a> {
     where
         'a: 'e,
     {
-        let types = values.into_iter().map(|value| self.of(value));
-        types
-            .reduce(|ty, other| Ok(common(ty?, other?)))
-            .unwrap_or(Ok(None))
+        let typed = values.into_iter().map(|value| Ok((value, self.of(value)?)));
+        let mut typed = typed.collect::<Result<Vec<_>, PlanError>>()?;
+        beside(&mut typed);
+        let types = typed.into_iter().map(|(_, ty)| ty);
+        Ok(types.reduce(common).flatten())
     }
 
     /// The type of a chain of arithmetic, which the parser builds left-deep: walked in a loop,
@@ -264,15 +300,15 @@ impl<'a> Scope<'_, 'a> {
                 negated = Some(literal(value));
                 break;
             }
-            links.push((*op, right));
+            links.push((*op, left, right));
             first = left;
         }
         let first = match negated {
             Some(_) => negated,
             None => self.of(first)?,
         };
-        (links.into_iter().rev()).try_fold(first, |left, (op, right)| {
-            Ok(computed(op, left, self.of(right)?))
+        (links.into_iter().rev()).try_fold(first, |ty, (op, left, right)| {
+            computed(op, [(left, ty), (right, self.of(right)?)])
         })
     }
 
@@ -314,7 +350,10 @@ impl<'a> Scope<'_, 'a> {
             },
             "sign" => Int32,
             "mod" => match args {
-                [left, right] => return Ok(computed(BinOp::Rem, self.of(left)?, self.of(right)?)),
+                [left, right] => {
+                    let sides = [(left, self.of(left)?), (right, self.of(right)?)];
+                    return computed(BinOp::Rem, sides);
+                }
                 _ => return Err(PlanError::Invalid("MOD of other than two numbers")),
             },
             "coalesce" | "greatest" | "least" => return self.common(args),
@@ -345,17 +384,7 @@ fn sum(of: ResultType) -> ResultType {
             precision: SUM_DIGITS,
             scale,
         },
-        scaled @ ResultType::ScaledFloat { .. } => scaled,
         _ => IntegerSum,
-    }
-}
-
-fn average(of: ResultType) -> ResultType {
-    match of {
-        Decimal { scale, .. } | ResultType::ScaledFloat { scale } => {
-            ResultType::ScaledFloat { scale }
-        }
-        _ => Float64,
     }
 }
 
@@ -376,17 +405,49 @@ fn cast(to: Ident<'_>) -> Result<ResultType, PlanError> {
     })
 }
 
+/// Make each of `values` that is a number written with a point a DECIMAL of its own digits, if
+/// any other is a DECIMAL.
+fn beside(values: &mut [(&Expr<'_>, Typed)]) {
+    if !(values.iter()).any(|(_, ty)| matches!(ty, Some(Decimal { .. }))) {
+        return;
+    }
+    for (expr, ty) in values.iter_mut().filter(|(_, ty)| *ty == Some(Float64)) {
+        if let Some((_, scale)) = decimal_literal(expr) {
+            let precision = COMPUTED_DIGITS;
+            *ty = Some(Decimal { precision, scale });
+        }
+    }
+}
+
 /// The type of `left op right`. Of integers, a sum or difference stays within 2^53 where both
 /// are far within it, and a product may not.
-fn computed(op: BinOp, left: Typed, right: Typed) -> Typed {
-    let both = common(left, right);
-    match (op, both) {
+fn computed(op: BinOp, mut sides: [(&Expr<'_>, Typed); 2]) -> Result<Typed, PlanError> {
+    beside(&mut sides);
+    let sides = sides.map(|(_, ty)| ty);
+    let both = common(sides[0], sides[1]);
+    Ok(match (op, both) {
         (BinOp::Concat, _) => Some(Text),
         (_, None) => None,
         (BinOp::Div, _) | (_, Some(Float32 | Float64)) => Some(Float64),
+        (_, Some(Decimal { precision, .. })) => {
+            let scales = sides.map(|ty| ty.and_then(digits).map_or(0, |(_, scale)| scale));
+            let (scale, _) = result_scale(op == BinOp::Mul, scales)?;
+            let precision = precision.max(COMPUTED_DIGITS);
+            Some(Decimal { precision, scale })
+        }
         (BinOp::Add | BinOp::Sub, Some(Boolean | Int32)) => Some(Int53),
         (BinOp::Mul, Some(Boolean | Int32 | Int53)) => Some(Int64),
         (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Rem, both) => both,
+    })
+}
+
+/// The digits of a number beside a DECIMAL, and how many are after its point: `None` of a float.
+fn digits(ty: ResultType) -> Option<(u8, u8)> {
+    match ty {
+        Decimal { precision, scale } => Some((precision, scale)),
+        Boolean | Int32 | Int53 | Int64 => Some((COMPUTED_DIGITS, 0)),
+        IntegerSum => Some((SUM_DIGITS, 0)),
+        _ => None,
     }
 }
 
@@ -406,12 +467,19 @@ fn common(ty: Typed, other: Typed) -> Typed {
     let (Some(own), Some(others)) = (ty, other) else {
         return ty.or(other);
     };
-    if let (Decimal { precision, scale }, Decimal { precision: p, .. }) = (own, others) {
-        let precision = precision.max(p);
-        return Some(Decimal { precision, scale });
+    if own == others {
+        return ty;
+    }
+    if let (Decimal { .. }, _) | (_, Decimal { .. }) = (own, others) {
+        return Some(match (digits(own), digits(others)) {
+            (Some((a, own)), Some((b, others))) => Decimal {
+                precision: a.max(b).max(COMPUTED_DIGITS),
+                scale: own.max(others),
+            },
+            _ => Float64,
+        });
     }
     match (width(own), width(others)) {
-        _ if own == others => ty,
         _ if own == Text && others == Bytes => other,
         (Some(5), Some(_)) | (Some(_), Some(5)) => Some(Float64),
         (Some(own), Some(others)) if others > own => other,

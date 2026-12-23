@@ -16,6 +16,9 @@
 //!   [`ROW_SCAN_EIGHTHS`] of the budget, each is reserved when its scan opens ([`Pool::open`]),
 //!   and a scan there is no room for waits until another ends. Rows have nowhere to spill
 //!   but a window's, so the rest of the budget is kept for what the graph's root asks to hold.
+//! - **A growth of such a scan waits where it does not fit** ([`Pool::grow`]): refused, it would
+//!   fail the run, for memory that another scan may hold only while it moves a buffer. It is
+//!   refused once no task runs that could give any back.
 //! - **What a task held is kept past its end:** its floor, its grants and the most temporary
 //!   bytes it held at once, the bytes its heap may reach (checked on a counted run).
 //! - **Each reducer table has an even share of the pool** ([`share`]), sized when the graph
@@ -148,6 +151,8 @@ pub(super) struct Pool {
     /// The scans whose floors are not reserved yet, and those of them that found no room.
     waiting: usize,
     refused: Vec<usize>,
+    /// The growths that wait for room, oldest first.
+    growths: Vec<(usize, GrowPlan)>,
     tasks: Vec<Held>,
     memory: Memory,
 }
@@ -205,6 +210,7 @@ impl Pool {
             turns: if take_turns { turns } else { 0 },
             waiting: tasks.iter().filter(|held| held.waits).count(),
             refused: Vec::new(),
+            growths: Vec::new(),
             tasks,
             memory,
         })
@@ -238,16 +244,43 @@ impl Pool {
         std::mem::take(&mut self.refused)
     }
 
+    /// Answer task `at`'s growth: granted or refused, or `None` for a scan of rows alone that
+    /// waits for room, to be one of the next [`Self::granted`] or [`Self::refuse_waiting`].
+    pub fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<bool> {
+        let granted = self.grant(at, plan);
+        if !granted && self.tasks[at].floor.may_wait {
+            self.growths.push((at, plan));
+            return None;
+        }
+        self.memory.refusals += u64::from(!granted);
+        Some(granted)
+    }
+
+    /// The tasks whose growths waited and have room now, each granted.
+    pub fn granted(&mut self) -> Vec<usize> {
+        let growths = std::mem::take(&mut self.growths);
+        let (granted, waiting): (Vec<_>, Vec<_>) =
+            (growths.into_iter()).partition(|&(at, plan)| self.grant(at, plan));
+        self.growths = waiting;
+        granted.into_iter().map(|(at, _)| at).collect()
+    }
+
+    /// The tasks whose growths wait, each refused: no task runs that could give memory back.
+    pub fn refuse_waiting(&mut self) -> Vec<usize> {
+        let refused = std::mem::take(&mut self.growths);
+        self.memory.refusals += refused.len() as u64;
+        refused.into_iter().map(|(at, _)| at).collect()
+    }
+
     /// Grant task `at` its growth if the pool holds all of it, both what stays and what goes
     /// back once it has grown (section 6's first policy), beside what is kept from it.
-    pub fn grant(&mut self, at: usize, plan: GrowPlan) -> bool {
+    fn grant(&mut self, at: usize, plan: GrowPlan) -> bool {
         let request = plan.bytes();
         let kept = match plan.or_spill_rows {
             true => self.kept_for_scans(),
             false => 0,
         };
         if request.saturating_add(kept) > self.free {
-            self.memory.refusals += 1;
             return false;
         }
         self.free -= request;
@@ -388,6 +421,29 @@ mod tests {
         assert!(pool.grant(0, plan(240, 0)));
     }
 
+    /// A scan of rows alone waits for what another holds, and is refused only when told that no
+    /// task runs. Any other task is refused at once.
+    #[test]
+    fn a_growth_of_a_scan_of_rows_waits_for_room() {
+        // The least that holds every scan at once, and 104 to grow in.
+        let mut pool = Pool::new(1_264, 0, rows_graph()).unwrap();
+        assert_eq!(pool.grow(1, plan(30, 50)), Some(true));
+        assert_eq!(pool.grow(2, plan(40, 20)), None);
+        assert_eq!(pool.grow(3, plan(90, 0)), None);
+        assert_eq!(pool.grow(0, plan(40, 0)), Some(false));
+        assert!(pool.granted().is_empty());
+        // The first has moved what it held, which leaves 74, and then ends.
+        pool.grown(1);
+        assert_eq!(pool.granted(), [2]);
+        pool.ended(1);
+        assert_eq!(pool.granted(), [3]);
+        assert_eq!(pool.grow(3, plan(1_000, 0)), None);
+        assert_eq!(pool.refuse_waiting(), [3]);
+        assert!(pool.refuse_waiting().is_empty());
+        let memory = pool.memory();
+        assert_eq!((memory.grants, memory.refusals), (3, 2));
+    }
+
     /// Rows that would spill leave what the scans may ask for, up to half of what was free, until
     /// the scans end. A growth whose refusal fails its task may have that too.
     #[test]
@@ -437,9 +493,9 @@ mod tests {
     #[test]
     fn a_growth_is_granted_whole_or_refused() {
         let mut pool = Pool::new(100, 0, vec![floor(70, 0)]).unwrap();
-        assert!(!pool.grant(0, plan(20, 11)));
-        assert!(pool.grant(0, plan(20, 10)));
-        assert!(!pool.grant(0, plan(1, 0)));
+        assert_eq!(pool.grow(0, plan(20, 11)), Some(false));
+        assert_eq!(pool.grow(0, plan(20, 10)), Some(true));
+        assert_eq!(pool.grow(0, plan(1, 0)), Some(false));
         let memory = pool.memory();
         assert_eq!((memory.grants, memory.refusals), (1, 2));
         assert_eq!((memory.granted_bytes, memory.peak), (20, 100));

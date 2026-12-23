@@ -395,8 +395,8 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     `a_group_key_over_a_reducers_edge_fails_and_one_that_fits_arrives_whole`). Sketch states
     have a bound known at open (`MAX_SKETCH` each), so they are sized then: a reducer's edge
     floor holds its widest group, and a slot too small for a combine's is refused at open
-    (`Invalid(FrameBytes)`). A row longer than a slot's payload is the row codec's
-    `single_row_too_large`.
+    (`Invalid(FrameBytes)`). A row longer than a slot's payload is refused by
+    the row codec, which gives the row's bytes and the most a frame holds.
 - **How each host implements an edge,** all with the Free → Writing → Published → Reading →
   Free cycle and the same pool contract:
 

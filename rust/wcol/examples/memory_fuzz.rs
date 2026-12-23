@@ -167,6 +167,15 @@ fn check(rng: &mut Rng, table: &Table, sql: &str) -> Result<Tally, String> {
                     break;
                 }
                 Err(err) => match err.class() {
+                    // Refused without a budget too: a limit only this plan's tasks meet.
+                    ErrorClass::Refused
+                        if budget >= most
+                            && run(nodes, batch_rows, executor, None)
+                                .is_err_and(|err| err.class() == ErrorClass::Refused) =>
+                    {
+                        tally.unsupported += 1;
+                        break;
+                    }
                     ErrorClass::Refused | ErrorClass::Retryable if budget >= most => {
                         tally.unanswered += 1;
                         println!("{at}: {err}");
@@ -579,7 +588,7 @@ struct Tally {
     refused: u64,
     /// Runs refused even an ample budget.
     unanswered: u64,
-    /// Cases refused without a budget.
+    /// Cases and runs refused without a budget too.
     unsupported: u64,
 }
 
@@ -610,7 +619,7 @@ impl std::fmt::Display for Tally {
         write!(
             f,
             "{} runs answered ({} spilled, {} refused a growth), {} budgets too small, \
-             {} runs never answered, {} cases unsupported",
+             {} runs never answered, {} unsupported",
             self.answered,
             self.spilled,
             self.ungranted,

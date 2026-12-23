@@ -69,7 +69,7 @@ jobs:
         if: ${{ !inputs.release }}
         run: |
           (cd rust && cargo build --release --locked -p wcol --bin wcol)
-          cp rust/target/release/wcol "$CB/wcol/native_run" # its name in the pinned release; ./install keeps it
+          cp rust/target/release/wcol "$CB/wcol/" # ./install keeps it
       - name: WCOL
         run: scripts/clickbench-entry/run.sh "$CB" wcol "$MACHINE"
       # The entry downloaded hits.parquet; the others' downloads find it whole and skip it.
@@ -105,7 +105,7 @@ jobs:
           ORACLE_MEMORY: 10GB
         run: npx tsx scripts/clickbench-entry/answers.ts "$CB/wcol" out/answers.jsonl | tee out/answers.txt
       # ClickBench's smallest machine is a t3a.small: 2 vCPUs, 2 GiB. Every query must answer there,
-      # with native_run's own defaults, which read the container's limits as they would a machine's.
+      # with wcol's own defaults, which read the container's limits as they would a machine's.
       - name: 2 CPUs and 2 GiB
         if: ${{ !cancelled() }}
         run: |
@@ -153,6 +153,6 @@ jobs:
               apt-get update -y && apt-get install -y wget curl git jq
               ./install
               ./check
-              ls -l native_run
+              ls -l wcol
               ./query <<< "SELECT COUNT(*) FROM hits" | tee answer
               grep -q 500000 answer'

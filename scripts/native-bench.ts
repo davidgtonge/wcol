@@ -26,12 +26,12 @@
  * threads at once), with the process's footprint and resident memory as the OS counts them, apart
  * from engine memory. The report's `fields` says which run each of WCOL's fields comes from.
  */
-import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { catalogQueries, clickbenchQueries } from "./clickbench-catalog.ts";
 import { duckSql, expectedSql, oracleFor, rowsMatch } from "./clickbench-oracle.ts";
 import { asText, assert, localDuckDb, ROOT } from "./harness.ts";
+import { buildNativeBench, checkBenchFile, type Counted, FIELDS, runNativeBench } from "./native-bench-run.ts";
 
 type Pipeline = {
   combine: {
@@ -106,26 +106,6 @@ type Pipeline = {
   };
 };
 
-/** The process's memory over the counted run, as the OS counts it (`null` where it does not say). */
-type Process = {
-  footprint_start_bytes: number;
-  footprint_peak_bytes: number;
-  engine_at_footprint_peak_bytes: number;
-  resident_start_bytes: number;
-  resident_peak_bytes: number;
-  reclaimable_at_resident_peak_bytes: number;
-};
-
-/** What `native_bench`'s counted run measured. */
-type Counted = {
-  peak_bytes: number;
-  allocations: number;
-  task_open_bytes: number[];
-  task_heap_bytes: number[];
-  task_held_bytes: number[];
-  process: Process | null;
-};
-
 /** A timed run. */
 type Run = {
   ms: number;
@@ -138,28 +118,10 @@ type Run = {
   pipeline?: Pipeline;
 };
 
-type Reported =
-  | { name: string; status: "ok"; plan_ms: number; counted: Counted; runs: Run[]; answer: { rows: unknown[][]; truncated?: boolean } }
-  | { name: string; status: "refused" | "plan failed" | "run failed"; why: string };
-
 type Outcome =
   | { name: string; status: "refused" | "plan failed" | "run failed"; why: string }
   | { name: string; status: "wrong"; why: string }
   | { name: string; status: "ok"; wcol: Run & Counted; wcolRuns: number[]; duckdbRuns: number[] };
-
-/** Which of `native_bench`'s runs each of WCOL's fields comes from, for the report. */
-const FIELDS = {
-  counted:
-    "peak_bytes (engine memory, within what its graphs reserved or the run fails), allocations, task_open_bytes, " +
-    "task_heap_bytes and task_held_bytes (each task's most heap, within the floor and grants it held or the run fails), " +
-    "and process (footprint and resident as the OS counts them, " +
-    "sampled every millisecond; the margin is footprint less engine bytes at the footprint peak): one run before the timed " +
-    "ones, counting every allocation",
-  timed: "every other field: the fastest of the timed runs, with counting off",
-};
-
-/** A DuckDB run on full hits once took the machine: anything near its size needs the user's OK. */
-const MAX_FILE_BYTES = 1 << 30;
 
 const argv = process.argv.slice(2);
 const answersOnly = argv.includes("--answers");
@@ -170,8 +132,7 @@ const threads = Number(process.env.THREADS ?? 0);
 const budgetMib = process.env.BUDGET_MIB === undefined ? undefined : Number(process.env.BUDGET_MIB);
 const only = new Set((process.env.ONLY ?? "").split(",").filter((name) => name.length > 0));
 const hints = process.env.HINTS ? (JSON.parse(process.env.HINTS) as Record<string, unknown>) : {};
-assert(fs.existsSync(file), `missing ${file}`);
-assert(fs.statSync(file).size <= MAX_FILE_BYTES, `${file} is over 1 GiB: ask before running DuckDB on it`);
+checkBenchFile(file);
 assert(runs > 0 && nodes > 0, "RUNS and NODES must be positive");
 assert(Number.isInteger(threads) && threads >= 0, "THREADS must be a whole number");
 assert(budgetMib === undefined || budgetMib > 0, "BUDGET_MIB must be positive");
@@ -180,22 +141,10 @@ const catalog = only.size === 0 ? clickbenchQueries(ROOT) : catalogQueries(ROOT)
 const queries = catalog.filter((query) => only.size === 0 || only.has(query.name));
 assert(queries.length > 0, "no queries selected");
 
-const rust = path.join(ROOT, "rust");
-const features = ["--features", "native,alloc-track-native"];
-execFileSync("cargo", ["build", "--release", "-p", "wcol", ...features, "--bin", "native_bench"], { cwd: rust, stdio: "inherit" });
-const target = process.env.CARGO_TARGET_DIR ?? path.join(rust, "target");
+const bench = buildNativeBench();
 const memory = budgetMib === undefined ? [] : ["--memory", String(budgetMib * 2 ** 20)];
 const benchArgs = [file, "--runs", String(runs), "--nodes", String(nodes), "--threads", String(threads), "--hints", JSON.stringify(hints), ...memory];
-const bench = spawnSync(path.join(target, "release/native_bench"), benchArgs, {
-  input: queries.map((query) => JSON.stringify(query)).join("\n"),
-  maxBuffer: 256 << 20,
-  encoding: "utf8",
-});
-assert(bench.status === 0, `native_bench exited ${bench.status}: ${bench.stderr}`);
-const reported = bench.stdout
-  .trim()
-  .split("\n")
-  .map((line) => JSON.parse(line) as Reported);
+const reported = runNativeBench<Run>(bench, benchArgs, queries);
 assert(reported.length === queries.length, `native_bench answered ${reported.length} of ${queries.length} queries`);
 
 const duck = await localDuckDb(file, 1);

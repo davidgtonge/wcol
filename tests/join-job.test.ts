@@ -117,6 +117,16 @@ describe("joins of two tables on the coordinator", () => {
     assert.deepEqual(sorted(answer.body.rows as unknown[][]), expected);
   });
 
+  it("answers from steps whose edges reach a node of the step before ahead of their own reducer", { timeout: 60_000 }, async () => {
+    for (const name of ["three", "correlated"]) {
+      const jobs = inProcessCluster(bucketOf(), { prepareMs: 20 });
+      const answer = await jobs.submit(job(`join-early-${name}`, QUERIES[name]!, SPREAD));
+      assert.equal(answer.status, 200, `${name}: ${JSON.stringify(answer.body).slice(0, 500)}`);
+      assert.deepEqual(sorted(answer.body.rows as unknown[][]), await duckRows(QUERIES[name]!, inputs()), name);
+      assert.equal((await jobs.status(`join-early-${name}`)).executionAttempt, 1, name);
+    }
+  });
+
   /** The files a completed export published, in a folder of their own, and what its manifest says of each. */
   async function exported(jobId: string, sql: string, output: Record<string, unknown>, extra: Record<string, unknown>) {
     const bucket = bucketOf();

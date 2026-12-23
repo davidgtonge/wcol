@@ -133,8 +133,10 @@ to run, and the other forms of `--output`.
 **Memory does not depend on the file's size, but for the footer.** A scan holds its two buffers,
 and the writer one row group, which gets smaller with the budget. The footer lists each column of
 each row group, and is held until the end. With few columns it is small: 0.24 MB for ClickBench's
-100 million rows of 4 columns, at a limit of 96 MB. With many columns and rows it counts: 16.7 MB
-for the same rows of 105 columns, which needed [128 MB](#how-little-memory).
+100 million rows of 4 columns, at a limit of 96 MB. With many columns and rows it counts: about 24
+MB for each 100 million rows of 105 columns, also at 96 MB. The budget does not count the footer, so
+leave room for it: a file several times larger than that needs a higher limit, or the kernel may
+kill the command.
 
 ### How little memory
 
@@ -170,19 +172,24 @@ At 40 MB on one thread it stopped after 32 s, with the error that names the budg
 both files made at 96 MB with the CSV: every row was there, with the same types, NULLs and hashes.
 The files made at 64 and 48 MB were not compared.
 
-All 105 columns of those rows are 78.49 GB of CSV. On an x86-64 Xeon 6975P-C, one thread converted
-them within 128 MB in 516.5 s, with 76 MiB resident, and DuckDB found every row in the file, with
-the same hashes. The CSV lay on a compressed disk, so there was less than that to read. **At 96 MB the kernel killed the command**, on one thread and on four, though 96 MB
-is enough for 8 million of these rows. That was at the very end, after more than 8 minutes, and with
-no error that names the budget. So for a very large file with many columns, allow 128 MB or more. On
-four threads no limit is known to be enough: the runs at 128 MB and more ended when the disk was
-full.
+All 105 columns of those rows are 78.49 GB of CSV. On an x86-64 EPYC 9V74:
+
+| Threads | Limit | Time | Resident memory | Footer |
+|--:|--:|--:|--:|--:|
+| 1 | 96 MB | 691 s | 63 MiB | 23.8 MB |
+| 1 | 80 MB | 668 s | 64 MiB | 27.0 MB |
+| 4 | 96 MB | 751 s | 86 MiB | 23.8 MB |
+
+DuckDB found every row in both files made at 96 MB, with the same hashes. The file made at 80 MB was
+not compared. The CSV lay on a compressed disk, so there was less than that to read. No limit under
+80 MB was tried on one thread, and none under 96 MB on four, where little was left. Of the 64 MiB at
+80 MB, the footer is most of what 8 million rows did not need.
 
 A command that is killed cannot clean up. It leaves a hidden folder beside its output,
 `.<name>.wcol-<pid>`, which may be as large as the file. Delete it before you try again.
 
-**One other run was killed, and the cause is not known.** The smallest limits above are from an
-x86-64 Xeon 6975P-C. In the same lab on an arm64 Neoverse-N2, these conversions were stopped by a
+**One run was killed, and the cause is not known.** The table of smallest limits is from an x86-64
+Xeon 6975P-C. In the same lab on an arm64 Neoverse-N2, these conversions were stopped by a
 signal, as when a cgroup goes over its limit. The log has no record from the kernel to confirm that.
 
 - 105 columns on four threads at 96 MB: the files of 2 and 8 million rows. One thread worked at 96

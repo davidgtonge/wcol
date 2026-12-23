@@ -28,8 +28,10 @@ import {
   prepareNodeSession,
   releaseIfOwner,
   releaseNodeSession,
+  sameAttemptGraph,
   sameNodeAttempt,
   touchNodeLease,
+  type AttemptGraph,
   type NodeExecution,
   type NodeSessionLease,
   type SessionEnd,
@@ -44,6 +46,7 @@ import {
   type GraphTaskEnv,
   type HashAttemptParams,
   type HashIngressHolder,
+  type HashSessionParams,
   type PrepareReducerParams,
   type ReducerPlacementFacts,
   type RunTaskParams,
@@ -179,7 +182,7 @@ export class WcolNode extends DurableObject {
   }
 
   /** A node runs one execution at a time: wait for the current one, then claim. */
-  private async claim(params: { jobId: string; executionAttempt: number; deployId?: string }): Promise<NodeExecution> {
+  private async claim(params: { jobId: string; executionAttempt: number; step?: number; deployId?: string }): Promise<NodeExecution> {
     this.resetIfStale(params.deployId);
     this.refuseSuperseded(params);
     await this.whenReady(() => this.execution === null || attemptSuperseded(this.aborted, this.execution, params), NODE_CLAIM_WAIT_MS);
@@ -197,16 +200,16 @@ export class WcolNode extends DurableObject {
   }
 
   /**
-   * Scans start alongside reducer setup, so an edge can arrive before this attempt's
-   * reducer is prepared. Wait for the session instead of refusing; an attempt that already
-   * ended here will not come back.
+   * Scans start alongside reducer setup, so an edge can arrive before its graph's reducer is
+   * prepared here, when this node may still hold or remember a step before it. Wait for the
+   * session instead of refusing; a graph whose task already ended here will not come back.
    */
-  private async awaitSession(params: { jobId: string; executionAttempt: number }): Promise<void> {
+  private async awaitSession(params: AttemptGraph): Promise<void> {
     await this.refuseLostSession(params);
     await this.whenReady(
       () =>
-        (this.execution !== null && sameNodeAttempt(this.execution, params) && this.hashIngress.session !== null) ||
-        (this.lastEnd !== null && sameNodeAttempt(this.lastEnd, params)) ||
+        (this.execution !== null && sameAttemptGraph(this.execution, params) && this.hashIngress.session !== null) ||
+        (this.lastEnd !== null && sameAttemptGraph(this.lastEnd, params)) ||
         attemptSuperseded(this.aborted, this.execution, params),
       NODE_CLAIM_WAIT_MS,
     );
@@ -297,17 +300,14 @@ export class WcolNode extends DurableObject {
     await this.nodeState.storage.deleteAlarm({ allowUnconfirmed: true }).catch(() => undefined);
   }
 
-  private requireActive(params: { jobId: string; executionAttempt: number }): void {
-    if (!this.execution || !sameNodeAttempt(this.execution, params)) {
-      const current = this.execution
-        ? `current id ${this.execution.id} job ${this.execution.jobId} attempt ${this.execution.executionAttempt}`
-        : "no current execution";
+  private requireActive(params: AttemptGraph): void {
+    if (!this.execution || !sameAttemptGraph(this.execution, params)) {
+      const named = (graph: AttemptGraph) => `job ${graph.jobId} attempt ${graph.executionAttempt} step ${graph.step ?? "none"}`;
+      const current = this.execution ? `current id ${this.execution.id} ${named(this.execution)}` : "no current execution";
       const last = this.lastEnd
-        ? `last end id ${this.lastEnd.id} job ${this.lastEnd.jobId} attempt ${this.lastEnd.executionAttempt} reason ${this.lastEnd.reason}`
+        ? `last end id ${this.lastEnd.id} ${named(this.lastEnd)} reason ${this.lastEnd.reason}`
         : "no prior end";
-      throw new Error(
-        `hash attempt is not the active node session; rpc job ${params.jobId} attempt ${params.executionAttempt}; ${current}; ${last}`,
-      );
+      throw new Error(`hash attempt is not the active node session; rpc ${named(params)}; ${current}; ${last}`);
     }
     touchNodeLease(this.execution);
   }
@@ -513,21 +513,21 @@ export class WcolNode extends DurableObject {
     }
   }
 
-  async waitConsumeReady(params: HashAttemptParams) {
+  async waitConsumeReady(params: HashSessionParams) {
     await this.awaitSession(params);
     return waitConsumeReadyOnNode(this.hashIngress, params);
   }
 
-  async completeScan(params: HashAttemptParams) {
+  async completeScan(params: HashSessionParams) {
     await this.awaitSession(params);
     completeScanOnNode(this.hashIngress, params);
   }
 
-  async sealReducer(params: HashAttemptParams) {
+  async sealReducer(params: HashSessionParams) {
     // Once every port has reached EOF the reducer finishes and releases before
     // the coordinator's seal arrives. Its result or failure is on the body
-    // stream, so a late seal for that same attempt has nothing left to do.
-    if (!this.execution && this.lastEnd?.reason === "stream settled" && sameNodeAttempt(this.lastEnd, params)) return;
+    // stream, so a late seal for that same graph has nothing left to do.
+    if (!this.execution && this.lastEnd?.reason === "stream settled" && sameAttemptGraph(this.lastEnd, params)) return;
     this.requireActive(params);
     sealReducerOnNode(this.hashIngress, params);
   }

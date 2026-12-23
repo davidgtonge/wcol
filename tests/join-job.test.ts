@@ -155,6 +155,13 @@ describe("joins of two tables on the coordinator", () => {
     });
   }
 
+  it("exports the groups of several reducers as one file, of one table too", { timeout: 60_000 }, async () => {
+    const sql = "SELECT customer, COUNT(*) AS n, MAX(code) AS code FROM orders GROUP BY customer";
+    const one = await exported("export-groups", sql, { layout: "single-file", targetFileBytes: 65_536 }, { ...SPREAD, hashReducers: 4 });
+    assert.deepEqual([one.layout, one.paths.length], ["single_file", 1]);
+    assert.deepEqual(await duckRows("SELECT * FROM out", { out: one.paths }), await duckRows(sql, inputs()));
+  });
+
   it("exports a file from each join task, and a folder for each value", { timeout: 60_000 }, async () => {
     const sql = "SELECT o.id, c.name, o.amount % 3 AS third FROM orders o LEFT JOIN customers c ON o.customer = c.id";
     const parts = await exported("export-parts", sql, {}, SPREAD);

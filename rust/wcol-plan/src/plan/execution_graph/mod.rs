@@ -284,8 +284,7 @@ pub fn edge_transport(from: SlotId, to: SlotId, config: &PhysicalPlannerConfig) 
 }
 
 /// Whether `program` writes a Parquet file: a scan or a join of its own rows, or a finaliser of
-/// merged groups or rows, but not a hash shard export, which streams one reducer's groups
-/// (`FinaliseInput::Stream`).
+/// groups or rows.
 fn writes_parquet_file(program: &TaskProgram) -> bool {
     let sends_parquet = |output: &ScanOutput| match output {
         ScanOutput::Rows(rows) => matches!(rows.send, RowSend::Parquet { .. }),
@@ -294,9 +293,7 @@ fn writes_parquet_file(program: &TaskProgram) -> bool {
     match program {
         TaskProgram::Scan(scan) => sends_parquet(&scan.output),
         TaskProgram::Join(join) => sends_parquet(&join.output),
-        TaskProgram::Finaliser(finaliser) => {
-            finaliser.input != FinaliseInput::Stream && exports_parquet(&finaliser.steps)
-        }
+        TaskProgram::Finaliser(finaliser) => exports_parquet(&finaliser.steps),
         TaskProgram::Reducer(_) => false,
     }
 }
@@ -307,16 +304,24 @@ fn exports_parquet(steps: &[CoordinatorStep]) -> bool {
         .any(|step| matches!(step, CoordinatorStep::Parquet { .. }))
 }
 
-/// Tasks that each write one Parquet attempt object: every task that writes Parquet and sends
-/// nothing on, as `run_native` finds its sinks. A gather's root is one; a range sort has one per
-/// range, and an export of rows as they come one per scan or join task. A hash export's shard exports are not counted: the node uploads their parts
-/// tagged with their reducer's task id (`node/reducer.ts`).
+/// The tasks that Parquet attempt objects are named by, one object each, ascending: every task
+/// that writes Parquet and sends nothing on, as `run_native` finds its sinks. A gather's root is
+/// one; a range sort has one per range, and an export of rows as they come one per scan or join
+/// task. A hash export's shard exports each stream one reducer's groups (`FinaliseInput::Stream`),
+/// and the node that runs both names the object by the reducer (`node/reducer.ts`).
 pub fn parquet_export_shard_task_ids(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Vec<u32> {
+    let named_by = |task: &ExecutionTask| match &task.program {
+        TaskProgram::Finaliser(finaliser) if finaliser.input == FinaliseInput::Stream => {
+            let feeds = edges.iter().find(|edge| edge.to == task.id);
+            feeds.map_or(task.id, |edge| edge.from)
+        }
+        _ => task.id,
+    };
     let mut ids: Vec<u32> = tasks
         .iter()
         .filter(|task| writes_parquet_file(&task.program))
         .filter(|task| !edges.iter().any(|edge| edge.from == task.id))
-        .map(|task| task.id)
+        .map(named_by)
         .collect();
     ids.sort_unstable();
     ids

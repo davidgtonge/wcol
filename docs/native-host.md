@@ -643,6 +643,15 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   and failed at 1 GiB, where three scans of 258 MiB shared 128 MiB to grow in and each asked for
   59 at once (`a_larger_budget_refuses_no_export_that_ran`). And 2M rows with pages of 34 MiB,
   which DuckDB wrote, failed at 1 GiB with 119 MiB of the scans' room idle.
+- **A scan opens beside another only where one could still grow** (`Pool::left_by`). Scans that
+  all wait for room are all refused, since none can end. So past the first, a scan opens only if
+  what is left holds the most any scan has asked for past its floor, and no less than half a
+  floor, as scans open before any has asked: 2M rows that DuckDB wrote asked for two fifths of
+  one. Before, four scans of long text that each asked for 18 MiB ran at 40 to 112 MiB and from
+  136, and failed at 120 and 128, where two opened with 15 MiB left. This is an estimate, not a
+  promise: where scans ask for more than half a floor, or for more than those before them did,
+  an export may still fail at a budget above one where it ran. Texts of 10 KiB, which ask for 60
+  MiB past floors of 57, ran at 128 to 152 MiB and failed at 160 to 184.
 - **A plan over budget is a typed error.** Nothing falls back, and the host shrinks nothing to
   fit.
 - **Two measurements, reported apart:**

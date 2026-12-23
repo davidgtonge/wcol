@@ -20,6 +20,8 @@
 //!   fail the run, for memory that another scan may hold only while it moves a buffer. It may
 //!   have what the room for turns has left, no scan opens before it, and it is refused once no
 //!   task runs that could give any back.
+//! - **A scan opens beside another only where one could still grow** ([`Pool::left_by`]): scans
+//!   that all wait for room would all be refused.
 //! - **What a task held is kept past its end:** its floor, its grants and the most temporary
 //!   bytes it held at once, the bytes its heap may reach (checked on a counted run).
 //! - **Each reducer table has an even share of the pool** ([`share`]), sized when the graph
@@ -156,6 +158,8 @@ pub(super) struct Pool {
     refused: Vec<usize>,
     /// The growths that wait for room, oldest first.
     growths: Vec<(usize, GrowPlan)>,
+    /// The most a scan of rows has asked to hold past its floor.
+    scan_asked: u64,
     tasks: Vec<Held>,
     memory: Memory,
 }
@@ -215,26 +219,25 @@ impl Pool {
             waiting: tasks.iter().filter(|held| held.waits).count(),
             refused: Vec::new(),
             growths: Vec::new(),
+            scan_asked: 0,
             tasks,
             memory,
         })
     }
 
     /// Whether task `at` may open: its floor is reserved, now if it takes turns and there is
-    /// room that no growth waits for, which the process then gets back from what ended tasks
-    /// freed. If not, it is one of the next [`Self::woken`].
+    /// room ([`Self::left_by`]), which the process then gets back from what ended tasks freed.
+    /// If not, it is one of the next [`Self::woken`].
     pub fn open(&mut self, at: usize) -> bool {
-        let held = &mut self.tasks[at];
-        if !held.waits {
+        if !self.tasks[at].waits {
             return true;
         }
-        let left = self.turns.checked_sub(held.floor.bytes);
-        let Some(left) = left.filter(|_| self.growths.is_empty()) else {
+        let Some(left) = self.left_by(self.tasks[at].floor.bytes) else {
             self.refused.push(at);
             return false;
         };
         alloc_track::give_back_freed();
-        held.waits = false;
+        self.tasks[at].waits = false;
         self.turns = left;
         self.waiting -= 1;
         if self.waiting == 0 {
@@ -245,6 +248,16 @@ impl Pool {
         true
     }
 
+    /// What a scan whose floor is `floor` leaves of the room for turns, if it may open: no
+    /// growth waits, and it is alone or what is left holds the most a scan has asked for, and no
+    /// less than half its floor, as scans open before any has asked.
+    fn left_by(&self, floor: u64) -> Option<u64> {
+        let left = self.turns.checked_sub(floor)?;
+        let grows = left + self.free >= self.scan_asked.max(floor / 2);
+        let alone = || !(self.tasks.iter()).any(|held| held.floor.may_wait && !held.waits);
+        (self.growths.is_empty() && (grows || alone())).then_some(left)
+    }
+
     /// The tasks that found no room since a task last ended: there may be room now.
     pub fn woken(&mut self) -> Vec<usize> {
         std::mem::take(&mut self.refused)
@@ -253,8 +266,12 @@ impl Pool {
     /// Answer task `at`'s growth: granted or refused, or `None` for a scan of rows alone that
     /// waits for room, to be one of the next [`Self::granted`] or [`Self::refuse_waiting`].
     pub fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<bool> {
+        let Held { floor, extra, .. } = self.tasks[at];
+        if floor.may_wait {
+            self.scan_asked = self.scan_asked.max(extra.saturating_add(plan.bytes()));
+        }
         let granted = self.grant(at, plan);
-        if !granted && self.tasks[at].floor.may_wait {
+        if !granted && floor.may_wait {
             self.growths.push((at, plan));
             return None;
         }
@@ -420,14 +437,16 @@ mod tests {
         assert_eq!(pool.memory().floors, 760);
         assert!(pool.open(0) && pool.open(1));
         assert!(!pool.open(2));
-        assert!(pool.open(3));
+        // The third's floor would fit, with no room for either to grow.
+        assert!(!pool.open(3));
         assert!(!pool.grant(0, plan(41, 0)));
-        // What a scan frees goes to the one waiting, which has room once both others end.
-        pool.ended(3);
-        assert_eq!(pool.woken(), [2]);
+        // What a scan frees goes to those waiting, the second once both others end.
+        pool.ended(1);
+        assert_eq!(pool.woken(), [2, 3]);
+        assert!(pool.open(3));
         assert!(!pool.open(2));
         assert!(!pool.grant(0, plan(41, 0)));
-        pool.ended(1);
+        pool.ended(3);
         assert_eq!(pool.woken(), [2]);
         assert!(pool.open(2));
         // None waits now, so the room left over is for growths: 40 and 200.
@@ -442,6 +461,30 @@ mod tests {
         assert_eq!(pool.memory().floors, 1_160);
         assert!((0..4).all(|at| pool.open(at)));
         assert!(pool.grant(0, plan(240, 0)));
+    }
+
+    #[test]
+    fn a_scan_opens_beside_another_where_one_could_still_grow() {
+        let scan = Floor {
+            may_wait: true,
+            ..floor(100, 0)
+        };
+        // 350 for turns, and 50 more to grow in.
+        let mut pool = Pool::new(400, 0, vec![scan; 5]).unwrap();
+        // None has asked, so the third leaves room for half a floor: 50 and 50.
+        assert!((0..3).all(|at| pool.open(at)));
+        assert!(!pool.open(3));
+        pool.ended(1);
+        assert_eq!(pool.grow(0, plan(60, 50)), Some(true));
+        pool.grown(0);
+        pool.ended(0);
+        // One asked for 110, which the fourth leaves room for and the fifth, with 100, does not.
+        assert_eq!(pool.woken(), [3]);
+        assert!(pool.open(3));
+        assert!(!pool.open(4));
+        pool.ended(2);
+        assert_eq!(pool.woken(), [4]);
+        assert!(pool.open(4));
     }
 
     /// A scan of rows alone waits for what another holds, and is refused only when told that no
@@ -492,7 +535,6 @@ mod tests {
         assert_eq!(pool.grow(1, plan(641, 0)), None);
         assert!(!pool.open(3));
         assert_eq!(pool.refuse_waiting(), [1]);
-        assert!(pool.open(3));
     }
 
     /// Rows that would spill leave what the scans may ask for, up to half of what was free, until

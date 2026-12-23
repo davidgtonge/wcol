@@ -5,6 +5,7 @@
  */
 
 import { WcolError } from "../../error-class.ts";
+import { concatBytes } from "../bytes.ts";
 
 type Headers = Record<string, string | string[] | undefined>;
 
@@ -54,16 +55,6 @@ function keepAliveAgent(protocol: string): Promise<{ mod: NodeHttpModule; agent:
   return entry;
 }
 
-function joinChunks(chunks: readonly Uint8Array[]): Uint8Array {
-  const out = new Uint8Array(chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0));
-  let at = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, at);
-    at += chunk.byteLength;
-  }
-  return out;
-}
-
 /** One ranged GET over `node:http(s)`. Network errors and the timeout reject. */
 async function nodeGet(url: string, headers: Record<string, string>): Promise<RangeResponse> {
   const target = new URL(url);
@@ -90,7 +81,7 @@ async function nodeGet(url: string, headers: Record<string, string>): Promise<Ra
         }
         const chunks: Uint8Array[] = [];
         response.on("data", (chunk) => chunks.push(chunk));
-        response.on("end", () => resolve({ status, headers: response.headers, body: joinChunks(chunks) }));
+        response.on("end", () => resolve({ status, headers: response.headers, body: concatBytes(chunks) }));
         response.on("error", reject);
       },
     );
@@ -189,8 +180,7 @@ export class HttpRangeSource {
   private tail: { offset: number; bytes: Uint8Array } | null = null;
   private etag: string | null;
 
-  /** `rangeOnly` is the only mode; the option is accepted until callers stop passing it. */
-  constructor(url: string, options: { headers?: Record<string, string>; rangeOnly?: true; etag?: string | null } = {}) {
+  constructor(url: string, options: { headers?: Record<string, string>; etag?: string | null } = {}) {
     this.url = url;
     this.headers = options.headers ?? {};
     this.get = isNode() ? nodeGet : fetchGet;

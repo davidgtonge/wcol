@@ -248,9 +248,12 @@ test('workers run queries, and may be ended in the middle of one', async () => {
     const workers = [new Worker(url), new Worker(url), new Worker(url)];
     assert.deepEqual(await Promise.all(workers.map(message)), Array(3).fill('reading'));
     const [kept, ...ended] = workers;
+    // Listened for first: it may be done before the others have ended.
+    const count = message(kept);
+    const exit = new Promise((resolve) => kept.once('exit', resolve));
     await Promise.all(ended.map((worker) => worker.terminate()));
-    assert.equal(await message(kept), 500_000);
-    await new Promise((resolve) => kept.once('exit', resolve));
+    assert.equal(await count, 500_000);
+    await exit;
   }
   await assertQuiet(idle);
 });

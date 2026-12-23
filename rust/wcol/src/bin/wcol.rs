@@ -4,7 +4,7 @@
 //! cargo run --release -p wcol -- \
 //!     data/hits_subset_500k.parquet 'SELECT COUNT(*) FROM hits' [--threads N] [--nodes N] \
 //!     [--table hits] [--memory BYTES] [--share N] [--row-cap N] \
-//!     [--types COLUMN=TYPE,...]
+//!     [--timeout SECONDS] [--types COLUMN=TYPE,...]
 //! cargo run --release -p wcol -- \
 //!     --source orders=o1.parquet,o2.parquet --source customer=customer.parquet \
 //!     'SELECT COUNT(*) FROM orders o JOIN customer c ON o.custkey = c.custkey' [...]
@@ -25,6 +25,9 @@
 //! source `types` do: a file such as ClickBench's stores them without a logical type. An answer
 //! of more than `--row-cap` rows (default: 100,000; 0: no cap) is cut there and marked truncated.
 //!
+//! `--timeout` ends the process, with an error, once it has run that many seconds (default: no
+//! limit): a small file can claim billions of rows.
+//!
 //! The answer prints as the JSON a caller gets, and then the time goes to stderr: from opening
 //! the file to the answer written, so it counts reading and parsing the footer, as a process
 //! that starts with nothing cached must. ClickBench's entry (`clickbench/wcol`) runs one
@@ -34,7 +37,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use wcol::alloc_track;
 use wcol::native_job::{default_scans, footer, json_job, plan, run_job, NativeTable};
@@ -55,7 +58,7 @@ const BATCH_ROWS: u32 = 32_768;
 const ROW_CAP: u32 = 100_000;
 const USAGE: &str = "usage: wcol <file.parquet> | --source NAME=FILE,... <sql> \
                      [--threads N] [--nodes N] [--table NAME] [--memory BYTES] [--share N] \
-                     [--row-cap N] \
+                     [--row-cap N] [--timeout SECONDS] \
                      [--types COLUMN=TYPE,...]";
 
 struct Args {
@@ -67,6 +70,8 @@ struct Args {
     nodes: u32,
     budget: u64,
     row_cap: u32,
+    /// How long the process may run, if it is limited.
+    timeout: Option<Duration>,
     types: BTreeMap<String, Logical>,
 }
 
@@ -80,6 +85,7 @@ fn parse_args() -> Result<Args, String> {
     let mut nodes = None;
     let mut budget = None;
     let mut row_cap = ROW_CAP;
+    let mut timeout = None;
     let mut types = BTreeMap::new();
     let number = |value: Option<String>, flag: &str| {
         value
@@ -96,6 +102,13 @@ fn parse_args() -> Result<Args, String> {
             "--row-cap" => {
                 row_cap = u32::try_from(number(args.next(), "--row-cap")?)
                     .map_err(|_| format!("--row-cap is at most {}", u32::MAX))?;
+            }
+            "--timeout" => {
+                let seconds = number(args.next(), "--timeout")? as u64;
+                if seconds == 0 {
+                    return Err("--timeout must be positive".into());
+                }
+                timeout = Some(Duration::from_secs(seconds));
             }
             "--source" => {
                 let source = args.next().ok_or("--source needs NAME=FILE,...")?;
@@ -143,6 +156,7 @@ fn parse_args() -> Result<Args, String> {
         nodes,
         budget,
         row_cap,
+        timeout,
         types,
     })
 }
@@ -305,8 +319,24 @@ fn run(args: &Args, out: &mut impl Write) -> Result<(), String> {
     Ok(())
 }
 
+/// End the process with an error once `limit` has passed. A thread of its own does it, rather
+/// than the run being cancelled, so that the limit also holds while a file is opened, its footer
+/// read or the query planned, and in a step that never returns. Nothing is left to clean up: the
+/// system deletes a run's temporary files however the process ends.
+fn end_after(limit: Duration) -> Result<(), String> {
+    let end = move || {
+        std::thread::sleep(limit);
+        eprintln!("the query took longer than --timeout {}", limit.as_secs());
+        std::process::exit(1);
+    };
+    (std::thread::Builder::new().spawn(end))
+        .map(drop)
+        .map_err(|why| format!("start a thread: {why}"))
+}
+
 fn main() {
     let ran = parse_args().and_then(|args| {
+        args.timeout.map_or(Ok(()), end_after)?;
         alloc_track::fit_pages_to_budget(Some(args.budget));
         run(&args, &mut std::io::stdout().lock())
     });

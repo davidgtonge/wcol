@@ -180,6 +180,13 @@ impl PhysicalPlannerConfig {
         self.memory = Some(usize::try_from(memory).unwrap_or(usize::MAX));
     }
 
+    /// What each scan of a graph of rows alone may take, as such scans take turns
+    /// ([`ROW_SCAN_EIGHTHS`]): no scan is refused its floor for the scans beside it.
+    pub fn row_scan_memory(&self) -> Option<usize> {
+        self.memory
+            .map(|memory| memory / 8 * ROW_SCAN_EIGHTHS as usize)
+    }
+
     /// Size the plan to write its share of one table's files, `plans` writing it in turn: a graph
     /// that reads the table takes a scan for each file, and a JOIN may read it
     /// ([`MAX_SIDE_SCANS`]).

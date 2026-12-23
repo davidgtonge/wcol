@@ -59,7 +59,7 @@ impl PageCopy {
                 bytes: Some(b"PAR1".to_vec()),
             }]),
             written: 0,
-            footer: Some(footer(program)?),
+            footer: Some(footer(program, std::iter::repeat(ChunkStats::default()))?),
         })
     }
 
@@ -159,9 +159,12 @@ fn reads(program: &PageCopyProgram) -> Vec<Read> {
 }
 
 /// The footer and trailer for chunks laid one after another from the end of the magic, in
-/// plan order. Each chunk keeps its pages' sizes and where its dictionary ends; the plan carries
-/// no statistics, so the footer claims none.
-fn footer(program: &PageCopyProgram) -> Result<Vec<u8>, String> {
+/// plan order. Each chunk keeps its pages' sizes and where its dictionary ends, and has the next
+/// of `stats`: the plan carries no statistics, so the task's footer claims none.
+pub fn footer(
+    program: &PageCopyProgram,
+    mut stats: impl Iterator<Item = ChunkStats>,
+) -> Result<Vec<u8>, String> {
     let ids: Vec<u32> = (0..).take(program.columns.len()).collect();
     let columns = sink_columns(&program.columns, &ids)?;
     let mut footer = FileFooter::default();
@@ -176,7 +179,7 @@ fn footer(program: &PageCopyProgram) -> Result<Vec<u8>, String> {
                 dictionary_page_offset: (chunk.dictionary > 0).then_some(at),
                 compressed_size: chunk.compressed,
                 uncompressed_size: chunk.uncompressed,
-                stats: ChunkStats::default(),
+                stats: stats.next().unwrap_or_default(),
             });
             at = end;
         }
@@ -259,7 +262,7 @@ mod tests {
 
     #[test]
     fn chunks_go_out_in_plan_order_whichever_read_completes_first() {
-        let footer = footer(&program()).unwrap();
+        let footer = footer(&program(), std::iter::empty()).unwrap();
         let answers: [fn(&[Read]) -> usize; 2] = [|_| 0, |held| held.len() - 1];
         for answer in answers {
             let mut copy = PageCopy::open(&program()).unwrap();
@@ -286,7 +289,7 @@ mod tests {
     fn a_footer_is_as_long_as_its_row_groups_need() {
         let mut program = program();
         program.row_groups = vec![program.row_groups[0].clone(); 250_000];
-        let footer = footer(&program).unwrap();
+        let footer = footer(&program, std::iter::empty()).unwrap();
         assert!(footer.len() > 8 << 20, "{} bytes", footer.len());
         assert!(footer.ends_with(b"PAR1"));
     }

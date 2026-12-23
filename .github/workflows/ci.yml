@@ -69,7 +69,7 @@ jobs:
         with:
           workspaces: rust
       - working-directory: rust
-        run: cargo test --locked -p wcol --lib --bin wcol
+        run: cargo test --locked -p wcol --lib --bin wcol --test native_export
 
   # native_bench's work counters and instruction counts on the 500k sample, against
   # scripts/speed-gate-baseline.json (docs/speed-gate.md). Its own job, beside `check`.

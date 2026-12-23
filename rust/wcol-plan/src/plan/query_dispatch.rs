@@ -756,9 +756,12 @@ pub(crate) fn node_programs(
             .binary_search_by_key(&(row_group, leaf), |chunk| (chunk.row_group, chunk.leaf))
             .map_or(0, |at| footer.chunks[at].pages.uncompressed)
     })?;
-    let memory = config
-        .scans_memory
-        .map(|memory| memory / scans.len().max(1));
+    let memory = match plan.shape {
+        Shape::Parts { .. } => config.row_scan_memory(),
+        _ => config
+            .scans_memory
+            .map(|memory| memory / scans.len().max(1)),
+    };
     scans
         .into_iter()
         .map(|scan| {

@@ -214,6 +214,17 @@ fn one_node_reads_quoted_text_that_looks_like_rows() {
     );
 }
 
+/// Its size is not known, and 0 rows would be no answer.
+#[test]
+#[cfg(unix)]
+fn a_pipe_is_refused() {
+    let device = TempPath::new("null.csv");
+    std::os::unix::fs::symlink("/dev/null", &*device).unwrap();
+    let tables = [("t", vec![device.to_path_buf()])];
+    let (_, failed) = staged_tables_answer(&tables, "SELECT * FROM t", &run(&[])).unwrap_err();
+    assert!(failed.as_str().contains("only a file"), "{failed:?}");
+}
+
 /// A join under a LIMIT may have several scans of a CSV side, and reads every split of it. One that
 /// ended once it had its rows could answer with a field's lines, which `nine` matches.
 #[test]

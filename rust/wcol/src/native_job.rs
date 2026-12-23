@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 use wcol_data::catalog::Logical;
 use wcol_data::error::WcolResult;
+#[cfg(feature = "csv")]
+use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
 use wcol_parquet::{plan_footer, Plan};
@@ -194,11 +196,12 @@ pub fn json_job(tables: &[NativeTable<'_>], sql: &str, row_cap: u32, hints: Plan
 pub fn table_file(path: &str, file: &File) -> WcolResult<TableFile> {
     #[cfg(feature = "csv")]
     if is_csv(path) {
-        let size = file
-            .metadata()
-            .map_err(|err| storage_failed("CSV", err))?
-            .len();
-        let csv = CsvFile::open(size, |offset, len| {
+        let about = file.metadata().map_err(|err| storage_failed("CSV", err))?;
+        if !about.is_file() {
+            let why = "CSV: a pipe is not read, only a file";
+            return Err(WcolError::new(ErrorClass::Refused, why));
+        }
+        let csv = CsvFile::open(about.len(), |offset, len| {
             let mut bytes = vec![0; len];
             read_exact_at(file, &mut bytes, offset).map_err(|err| storage_failed("CSV", err))?;
             Ok(bytes)

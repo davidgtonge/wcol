@@ -143,7 +143,8 @@ pub struct JobRun {
     pub graphs: Vec<GraphRun>,
 }
 
-/// A table of a native job: its name, how many files it has, and its columns read as other types. A job's files are listed table by table, in the tables' order.
+/// A table of a native job: its name, how many files it has, and its columns read as other
+/// types. A job's files are listed table by table, in the tables' order.
 pub struct NativeTable<'a> {
     pub name: &'a str,
     pub files: usize,

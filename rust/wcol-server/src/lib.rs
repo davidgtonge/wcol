@@ -10,6 +10,7 @@
 //! each over its tables as the catalog last named them ([`versions`]), the heavy ones in the
 //! background ([`background`]).
 
+mod addresses;
 mod background;
 pub mod blocks;
 pub mod catalog;

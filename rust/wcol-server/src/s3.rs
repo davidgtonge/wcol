@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io::{self, Read};
+use std::net::ToSocketAddrs;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -9,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use ureq::{Agent, AgentBuilder, Response};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
+use crate::addresses::Addresses;
 use crate::sign::{amz_time, authorization, EMPTY_SHA256};
 
 pub use crate::sign::Credentials;
@@ -21,6 +23,8 @@ const BACKOFF: Duration = Duration::from_millis(50);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a connection may give nothing.
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the endpoint's addresses are used before they are looked up again, as a store may move.
+const ADDRESSES_FRESH: Duration = Duration::from_secs(30);
 
 /// Where S3 is, and who asks. Without credentials requests are not signed, as public buckets
 /// allow.
@@ -115,6 +119,9 @@ impl S3 {
             .timeout_read(READ_TIMEOUT)
             // A redirect names another host than the one that was signed for.
             .redirects(0)
+            .resolver(Addresses::new(ADDRESSES_FRESH, |host: &str| {
+                Ok(host.to_socket_addrs()?.collect())
+            }))
             .build();
         Self {
             agent,

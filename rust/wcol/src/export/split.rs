@@ -11,6 +11,7 @@ use wcol_data::error::WcolResult;
 use wcol_exec::tasks::row_sink::partitioned::{FRAME_CLOSE, FRAME_DATA, FRAME_OPEN};
 
 use super::{new_file, Written};
+use crate::file_at::write_next;
 
 /// Where the stream is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,7 +128,7 @@ impl Write for SplitFiles {
         if let Frame::Data { slot, left } = self.frame {
             let n = left.min(bytes.len());
             let file = self.open.get_mut(&slot).ok_or_else(|| not_open(slot))?;
-            file.write_all(&bytes[..n])?;
+            write_next(file, &bytes[..n])?;
             self.written.bytes += n as u64;
             self.frame = match left - n {
                 0 => Frame::Header,

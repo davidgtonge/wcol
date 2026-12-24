@@ -28,7 +28,7 @@ use wcol_plan::plan::job::{
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TableFile, TaskProgram};
 
-use crate::file_at::{read_exact_at, storage_failed, temp_file};
+use crate::file_at::{read_exact_at, storage_failed, temp_file, write_next};
 use crate::run_native::{run_native, Executor, NativeRun, SinkOutput, Source};
 
 /// One graph's run: each task's kind, in plan order, beside what `run_native` measured. A JSON
@@ -63,7 +63,7 @@ impl Write for Out {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Self::Rows(rows) => rows.write(buf),
-            Self::Table(file) => file.write(buf),
+            Self::Table(file) => write_next(file, buf).map(|()| buf.len()),
         }
     }
 

@@ -26,7 +26,7 @@ use super::run::{BadTransition, Run};
 use super::spill::{Lent, Spill};
 use super::wiring::TaskPorts;
 use super::{NativeError, Wait, BUDGET_SHARE, RUN_PARTS};
-use crate::file_at::{count_file_pages, storage_failed};
+use crate::file_at::storage_failed;
 
 /// Workers' work per step.
 const STEP_WORK: u32 = 100;
@@ -342,7 +342,6 @@ impl<W: Write> Task<W> {
         }
         sink.write_all(bytes)
             .map_err(|err| task_error(self.id, storage_failed("sink", err)))?;
-        count_file_pages();
         self.session
             .output_release(port)
             .map_err(|err| task_error(self.id, err))?;

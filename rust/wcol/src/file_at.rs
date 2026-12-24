@@ -2,11 +2,11 @@
 //! and on Windows calls that carry their offset too, so no thread depends on the file's cursor.
 //! The temporary files a run writes ([`temp_file`]), the class of a failed operation
 //! ([`storage_failed`]), and what keeps a run under a memory limit alive as it writes
-//! ([`count_file_pages`]).
+//! ([`keep_pace`]).
 
 use std::fmt::Display;
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
@@ -42,24 +42,51 @@ pub(crate) fn temp_file() -> io::Result<File> {
     Ok(file)
 }
 
-/// Have the kernel count now what the cgroup that limits this process holds; nothing without one.
-/// Called after each write to what may be a file.
+/// Wait until the disk has the pages of `file` where it is far behind: where pages it has yet to
+/// take hold over an eighth of the limit of the cgroup that limits this process. Called after
+/// each write to a file; does nothing where nothing limits the process.
 ///
-/// Linux slows a process that writes faster than the disk by its cgroup's count of pages not yet
-/// written, but each CPU counts its own and the sum may be seconds old. By then the pages can fill
-/// the limit, and the kernel kills the process, however little memory of its own it has (Linux
-/// 6.12). Reading `memory.stat` sums the counts at once.
-pub(crate) fn count_file_pages() {
+/// Such pages count towards the limit, and none can be dropped before the disk has it. Linux slows
+/// a process that writes faster than the disk, but not always enough: beside a budget of three
+/// quarters of the limit they have filled the rest, and the kernel then kills the process rather
+/// than wait for the disk (Linux 6.12).
+///
+/// To read `memory.stat` also has the kernel sum at once its counts of those pages, which each CPU
+/// keeps for itself. It slows a writer by that sum, which may otherwise be seconds old.
+pub(crate) fn keep_pace(file: &File) -> io::Result<()> {
     // The cgroup is the process's, so one open file serves every run and thread.
-    static COUNTS: OnceLock<Option<File>> = OnceLock::new();
+    static COUNTS: OnceLock<Option<(u64, File)>> = OnceLock::new();
     let counts = COUNTS.get_or_init(|| {
-        let (_, cgroup) = limiting_cgroup()?;
-        File::open(cgroup.join("memory.stat")).ok()
+        let (limit, cgroup) = limiting_cgroup()?;
+        Some((limit, File::open(cgroup.join("memory.stat")).ok()?))
     });
-    if let Some(counts) = counts {
-        // Read for its effect alone: if it fails, the counts are as late as without it.
-        let _ = read_exact_at(counts, &mut [0], 0);
+    let Some((limit, counts)) = counts else {
+        return Ok(());
+    };
+    // The first lines hold both counts. Without them, the disk is taken to keep up.
+    let mut stat = [0; 1024];
+    match read_exact_at(counts, &mut stat, 0) {
+        Ok(()) if unwritten(&stat) > limit / 8 => file.sync_data(),
+        _ => Ok(()),
     }
+}
+
+/// The bytes of file pages the disk has yet to take, by the start of a `memory.stat`.
+fn unwritten(stat: &[u8]) -> u64 {
+    let bytes = |line: &str| match line.split_once(' ')? {
+        ("file_dirty" | "file_writeback", bytes) => bytes.parse::<u64>().ok(),
+        _ => None,
+    };
+    String::from_utf8_lossy(stat)
+        .lines()
+        .filter_map(bytes)
+        .sum()
+}
+
+/// Write all of `bytes` at `file`'s cursor.
+pub(crate) fn write_next(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    file.write_all(bytes)?;
+    keep_pace(file)
 }
 
 /// `what` failed with `err`: the system's failure, not the engine's, so another attempt may
@@ -78,8 +105,7 @@ pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Res
 #[cfg(unix)]
 pub(crate) fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)?;
-    count_file_pages();
-    Ok(())
+    keep_pace(file)
 }
 
 #[cfg(windows)]
@@ -111,6 +137,14 @@ pub(crate) fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pages_the_disk_has_yet_to_take_are_the_dirty_and_those_being_written() {
+        let stat = b"anon 365690880\nfile 163385344\nfile_mapped 7\nfile_dirty 163373056\n\
+            file_writeback 4096\nswapcached 0\nworkingset_restore_f";
+        assert_eq!(unwritten(stat), 163_373_056 + 4096);
+        assert_eq!(unwritten(b""), 0);
+    }
 
     /// A run killed at any moment runs no clean-up, so the file must have no name already.
     #[test]

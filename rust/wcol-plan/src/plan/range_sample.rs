@@ -13,6 +13,11 @@ fn failed(why: impl Into<String>) -> PlanError {
     PlanError::RangeSort(why.into())
 }
 
+/// A sort the planner asked boundaries of that it should not have: its bug.
+fn broken(why: &'static str) -> PlanError {
+    PlanError::RangeSortInvariant(why)
+}
+
 /// Range split points from footer min/max samples: `partitions - 1` interior keys in sort
 /// order (see [`boundaries_from_samples`]).
 pub fn boundaries_from_catalog(
@@ -34,7 +39,7 @@ fn boundaries_from_samples(
     mut samples: Vec<Vec<Literal>>,
 ) -> Result<Vec<Vec<Literal>>, PlanError> {
     if partitions < 2 {
-        return Err(failed("range sort requires at least two partitions"));
+        return Err(broken("range sort requires at least two partitions"));
     }
     if samples.is_empty() {
         return Err(failed("sort-key sample is empty"));
@@ -56,9 +61,6 @@ fn footer_composite_samples(
     metadata: &ParquetMetadataCatalog,
     sample_size: usize,
 ) -> Result<Vec<Vec<Literal>>, PlanError> {
-    if sample_size == 0 {
-        return Err(failed("sort-key sample size must be > 0"));
-    }
     let mut rows = Vec::with_capacity(sample_size);
     for rank in 0..sample_size {
         let t = (rank + 1) as f64 / (sample_size as f64 + 1.0);
@@ -77,7 +79,7 @@ fn scalar_at_quantile(
     metadata: &ParquetMetadataCatalog,
 ) -> Result<Literal, PlanError> {
     let SortTarget::Column(column) = key.target else {
-        return Err(failed("range sort keys must be scan columns"));
+        return Err(broken("range sort keys must be scan columns"));
     };
     let column = column as usize;
     let physical = metadata.leaf_physical.get(column).copied().unwrap_or(-1);
@@ -124,19 +126,14 @@ fn scalar_at_quantile(
 }
 
 fn decode_float(physical: i32, bytes: &[u8]) -> Result<f64, PlanError> {
-    match physical {
-        4 if bytes.len() >= 4 => Ok(f32::from_le_bytes(
-            bytes[..4]
-                .try_into()
-                .map_err(|_| failed("float stat length"))?,
-        ) as f64),
-        5 if bytes.len() >= 8 => Ok(f64::from_le_bytes(
-            bytes[..8]
-                .try_into()
-                .map_err(|_| failed("double stat length"))?,
-        )),
-        _ => Err(failed("float column stat has unexpected encoding")),
-    }
+    let value = match physical {
+        4 => bytes
+            .first_chunk()
+            .map(|bytes| f32::from_le_bytes(*bytes) as f64),
+        5 => bytes.first_chunk().map(|bytes| f64::from_le_bytes(*bytes)),
+        _ => None,
+    };
+    value.ok_or_else(|| failed("float column stat has unexpected encoding"))
 }
 
 fn interpolate_bytes(min: &[u8], max: &[u8], t: f64) -> String {
@@ -183,6 +180,19 @@ mod tests {
             leaf_min_bytes: vec![None],
             leaf_max_bytes: vec![None],
         }
+    }
+
+    /// One partition is no range sort: the planner asked for what it should not have, and no
+    /// request is to blame.
+    #[test]
+    fn a_sort_of_fewer_than_two_partitions_is_the_planners_bug() {
+        let error = boundaries_from_samples(&[], 1, vec![Vec::new()]).unwrap_err();
+        let error = wcol_data::error::WcolError::from(error);
+        assert_eq!(error.class(), wcol_data::error::ErrorClass::Bug);
+        assert_eq!(
+            error.as_str(),
+            "range sort boundary planning failed: range sort requires at least two partitions"
+        );
     }
 
     #[test]

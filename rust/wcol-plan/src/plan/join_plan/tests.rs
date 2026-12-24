@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use wcol_data::error::ErrorClass;
 
 use super::*;
 use crate::plan::execution_graph::{EdgeTransport, ExecutionTask, TaskProgram, COORDINATOR_SLOT};

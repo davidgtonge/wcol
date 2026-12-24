@@ -12,6 +12,7 @@
 //! The second graph's root puts the column groups' rows back together in the first graph's
 //! order (`CoordinatorStep::RowsById`), then prints them or writes them as one Parquet file.
 
+use crate::plan::refusal::refused;
 use std::collections::BTreeSet;
 
 use crate::plan::column_types::{check_read, narrowest};
@@ -23,7 +24,7 @@ use crate::plan::query_dispatch::{
 };
 use crate::plan::result::{export_columns_of, i64_column_values, row_result_columns};
 use crate::plan::table_files::TableFiles;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS};
 use wcol_exec::program::types::{SortKey, SortTarget};
@@ -366,14 +367,11 @@ fn read_back_scans(
     let read: BTreeSet<u16> = winners.iter().map(|(source, _)| *source).collect();
     let read = read.len() as u32;
     if read.saturating_mul(groups.len() as u32) > MAX_SCANS {
-        return Err(WcolError::new(
-            ErrorClass::Refused,
-            format!(
-                "a LIMIT of rows this wide from {read} files, read back in {} scans of each: \
+        return Err(refused(format!(
+            "a LIMIT of rows this wide from {read} files, read back in {} scans of each: \
                  more than {MAX_SCANS} scans",
-                groups.len()
-            ),
-        ));
+            groups.len()
+        )));
     }
     let share = (config.max_nodes / groups.len().max(1) as u32).max(read);
     let holders = (winners.len() as u32).clamp(1, share);

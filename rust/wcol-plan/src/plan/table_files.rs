@@ -1,10 +1,11 @@
 //! The files of a job's tables, as planning reads them: Parquet footers, or what samples say of
 //! a CSV file.
 
+use crate::plan::refusal::bad_input;
 use std::sync::Arc;
 
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::WcolResult;
 use wcol_parquet::footer_plan::Leaf;
 use wcol_parquet::Plan;
 
@@ -96,19 +97,15 @@ impl<'a> TableFiles<'a> {
             Self::Csv(csv) => return Ok(&csv.leaves),
         };
         let [(_, first), rest @ ..] = objects.as_slice() else {
-            return Err(WcolError::new(
-                ErrorClass::BadInput,
-                "a table needs at least one object",
-            ));
+            return Err(bad_input("a table needs at least one object"));
         };
         match (rest.iter().zip(2..)).find(|((_, footer), _)| footer.leaves != first.leaves) {
             None => Ok(&first.leaves),
             Some(((id, footer), number)) => {
                 let differ = difference(&first.leaves, &footer.leaves);
-                Err(WcolError::new(
-                    ErrorClass::BadInput,
-                    format!("file {number} of a table, {id}, does not match its first: {differ}"),
-                ))
+                Err(bad_input(format!(
+                    "file {number} of a table, {id}, does not match its first: {differ}"
+                )))
             }
         }
     }
@@ -213,6 +210,7 @@ fn declared(leaf: &Leaf) -> String {
 #[cfg(test)]
 mod tests {
     use wcol_data::catalog::Logical;
+    use wcol_data::error::ErrorClass;
     use wcol_parquet::encoding::Physical;
 
     use super::*;

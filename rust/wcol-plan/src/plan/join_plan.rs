@@ -4,6 +4,7 @@
 //! shape a scan's rows would feed. An INNER or FULL JOIN builds its smaller side; a LEFT, SEMI
 //! or ANTI JOIN its right side, and probes with the left, whose rows it keeps.
 
+use crate::plan::refusal::refused;
 use std::collections::BTreeSet;
 
 use crate::plan::execution_graph::{build_join_graph, ExecutionPlan};
@@ -25,7 +26,7 @@ use crate::plan::sql_parser::{
 use crate::plan::subquery::{SourceTable, Sources, StepColumns};
 use crate::plan::table_files::TableFiles;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::WcolResult;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{NodeId, SortTarget, Window};
 use wcol_exec::tasks::join::{JoinKind, JoinProgram, KeyPair, Renamed};
@@ -728,10 +729,6 @@ fn sent_by_key(
         work.group = ((side as u32) << 16) | (work.group + start as u32);
     }
     Ok(())
-}
-
-fn refused(why: &'static str) -> WcolError {
-    WcolError::new(ErrorClass::Refused, why)
 }
 
 #[cfg(test)]

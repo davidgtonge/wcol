@@ -1,4 +1,5 @@
 use super::*;
+use wcol_data::error::ErrorClass;
 use wcol_data::OwnedWcolBatch;
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 

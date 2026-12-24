@@ -8,6 +8,7 @@
 //!
 //! [`inline`]: crate::plan::sql_parser::inline
 
+use crate::plan::refusal::{bad_input, refused};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -27,7 +28,7 @@ use crate::plan::table_files::{TableFile, TableFiles};
 use crate::plan::union_table::{cast_floats, union_columns, written_columns};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::date::days_from_text;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
@@ -181,7 +182,7 @@ impl Sources {
         let table = self.tables.iter().find(|table| table.name == from);
         table.ok_or_else(|| {
             let message = format!("FROM {from} is not a table in sources");
-            WcolError::new(ErrorClass::BadInput, message)
+            bad_input(message)
         })
     }
 
@@ -389,10 +390,7 @@ fn plan_nested(
     };
     let width = columns.results.len();
     if matches!(nesting, Nesting::Listed | Nesting::Value) && width != 1 {
-        return Err(WcolError::new(
-            ErrorClass::BadInput,
-            format!("a subquery of {width} columns, not one"),
-        ));
+        return Err(bad_input(format!("a subquery of {width} columns, not one")));
     }
     Ok((exec, plan, columns))
 }
@@ -527,14 +525,11 @@ pub fn one_row(
     Ok(Some((ExecutionPlan::Footer(row_frames(batch)?), columns)))
 }
 
-fn refused(why: impl Into<String>) -> WcolError {
-    WcolError::new(ErrorClass::Refused, why.into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plan::sql_parser::parse_sql_v0;
+    use wcol_data::error::ErrorClass;
 
     /// More than one row for a value is the request's mistake without FROM, as it is with one.
     #[test]

@@ -56,6 +56,9 @@ pub enum PlanError {
     Aggregates(String),
     #[error("range sort boundary planning failed: {0}")]
     RangeSort(String),
+    /// A range sort planned for what it does not take: the planner's own mistake.
+    #[error("range sort boundary planning failed: {0}")]
+    RangeSortInvariant(&'static str),
     #[error("overlapping column chunks need a fetch over max_request_bytes")]
     OverlappingChunks,
 }

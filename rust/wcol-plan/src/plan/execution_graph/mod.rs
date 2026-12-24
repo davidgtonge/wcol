@@ -5,7 +5,8 @@
 use crate::plan::output_plan::{OutputFinalizer, OutputPlan};
 use crate::plan::physical_plan::{CrossSlot, PhysicalPlannerConfig};
 use crate::plan::query_dispatch::NodeProgram;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use crate::plan::refusal::refused;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::rows_json;
@@ -19,18 +20,14 @@ use wcol_exec::transport::ports::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORT
 /// a graph that needs more is refused.
 fn check_stream_pool_layout(inputs: u32, outputs: u32, role: &str) -> WcolResult<()> {
     if inputs as usize > MAX_STREAM_INPUT_PORTS {
-        return Err(WcolError::new(
-            ErrorClass::Refused,
-            format!("{role} needs {inputs} input streams; host limit is {MAX_STREAM_INPUT_PORTS}"),
-        ));
+        return Err(refused(format!(
+            "{role} needs {inputs} input streams; host limit is {MAX_STREAM_INPUT_PORTS}"
+        )));
     }
     if outputs as usize > MAX_STREAM_OUTPUT_PORTS {
-        return Err(WcolError::new(
-            ErrorClass::Refused,
-            format!(
-                "{role} needs {outputs} output streams; host limit is {MAX_STREAM_OUTPUT_PORTS}"
-            ),
-        ));
+        return Err(refused(format!(
+            "{role} needs {outputs} output streams; host limit is {MAX_STREAM_OUTPUT_PORTS}"
+        )));
     }
     Ok(())
 }
@@ -207,10 +204,7 @@ pub fn attach_output_plan(
         ..
     } = exec
     else {
-        return Err(WcolError::new(
-            ErrorClass::Refused,
-            "a footer answer has no output plan",
-        ));
+        return Err(refused("a footer answer has no output plan"));
     };
     Ok(ExecutionPlan::Graph {
         tasks,

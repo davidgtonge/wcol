@@ -9,9 +9,10 @@
 use crate::plan::column_types::logical;
 use crate::plan::logical::Limit;
 use crate::plan::physical_plan::{Merge, Shape, Sink, WcolPhysicalPlan};
+use crate::plan::refusal::refused;
 use crate::plan::sql_parser::{OutputItem, OutputSource};
 use wcol_data::catalog::{CatalogColumn, Logical, TimeUnit};
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::types::{AggKind, Apply, GroupValue, Operand, Window, WindowFunction};
@@ -418,7 +419,7 @@ pub(crate) fn check_exported(items: &[OutputItem]) -> WcolResult<()> {
             "cannot export {}: WCOL writes Parquet's DATE and TIMESTAMP and no other logical type",
             item.name
         );
-        Err(WcolError::new(ErrorClass::Refused, message))
+        Err(refused(message))
     })
 }
 

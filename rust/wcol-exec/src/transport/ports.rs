@@ -1,6 +1,7 @@
 //! The stream pool's input slots and output ports: the buffer each holds, and who has it.
 
 use wcol_aggregate::frame::Origin;
+use wcol_data::error::{WcolError, WcolResult};
 
 /// Streams one pool task may take in or send out: the most scans one reducer reads, and the
 /// most reducers one scan feeds. Fixed buffer totals are split across the ports
@@ -70,6 +71,129 @@ impl InPort {
         }
     }
 
+    /// Where the host writes the free slot: null while it is not free.
+    pub(crate) fn free_ptr(&mut self) -> *mut u8 {
+        match &mut self.slot {
+            Slot::Free(buf) => buf.as_mut_ptr(),
+            _ => std::ptr::null_mut(),
+        }
+    }
+
+    /// The bytes the host may write there: the slot, or 0 while it is not free or has ended.
+    pub(crate) fn free_len(&self) -> u32 {
+        match self {
+            InPort {
+                slot: Slot::Free(buf),
+                ended: false,
+                ..
+            } => buf.len() as u32,
+            _ => 0,
+        }
+    }
+
+    /// The host wrote `length` bytes into the free slot.
+    pub(crate) fn commit(&mut self, length: u32) -> WcolResult<()> {
+        if self.ended {
+            return Err(WcolError::from("input slot busy or closed"));
+        }
+        let Slot::Free(buf) = std::mem::replace(&mut self.slot, Slot::Empty) else {
+            return Err(WcolError::from("input slot busy or closed"));
+        };
+        if length == 0 || length as usize > buf.len() {
+            self.slot = Slot::Free(buf);
+            return Err(WcolError::from("invalid input commit length"));
+        }
+        self.slot = Slot::Full(buf, length as usize, Origin::Outside);
+        Ok(())
+    }
+
+    /// The port's producer has sent its last bytes.
+    pub(crate) fn end(&mut self) -> WcolResult<()> {
+        if self.full() || self.ended {
+            return Err(WcolError::from("input slot busy or closed"));
+        }
+        self.ended = true;
+        Ok(())
+    }
+
+    /// The port's producer never opened its stream, so it has ended too. Said twice is said once.
+    pub(crate) fn end_absent(&mut self) -> WcolResult<()> {
+        if self.absent {
+            return Ok(());
+        }
+        if self.full() || self.ended {
+            return Err(WcolError::from("input slot busy"));
+        }
+        self.absent = true;
+        self.ended = true;
+        Ok(())
+    }
+
+    /// Whether the port has ended and its task is yet to be told: it is told now.
+    pub(crate) fn take_end(&mut self) -> bool {
+        let news = self.ended && !self.end_notified;
+        self.end_notified |= news;
+        news
+    }
+
+    /// A full slot's bytes, for a task that reads them where they lie and then [`Self::release`]s.
+    pub(crate) fn bytes(&self) -> Option<&[u8]> {
+        match &self.slot {
+            Slot::Full(buf, len, _) => Some(&buf[..*len]),
+            _ => None,
+        }
+    }
+
+    /// Take back the buffer lent to the task's stream, once `reclaim` gives it: whether it did.
+    pub(crate) fn reclaim(&mut self, reclaim: impl FnOnce() -> Option<Box<[u8]>>) -> bool {
+        if !matches!(self.slot, Slot::Lent) {
+            return false;
+        }
+        match reclaim() {
+            Some(buf) => {
+                self.slot = Slot::Free(buf);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Give the port, which holds no buffer and has not ended, a buffer of `size` bytes holding
+    /// `len` for the task, from `origin`.
+    #[cfg(feature = "native")]
+    pub(crate) fn give(
+        &mut self,
+        buf: Box<[u8]>,
+        len: usize,
+        origin: Origin,
+        size: usize,
+    ) -> WcolResult<()> {
+        if !matches!(self.slot, Slot::Empty) || self.ended {
+            return Err(WcolError::from("input port holds a buffer or has ended"));
+        }
+        if buf.len() != size || len == 0 || len > size {
+            return Err(WcolError::from(format!(
+                "{len} bytes in a {}-byte buffer for a {size}-byte input port",
+                buf.len()
+            )));
+        }
+        self.slot = Slot::Full(buf, len, origin);
+        Ok(())
+    }
+
+    /// Take the port's buffer once its task has consumed it: `None` while the task still reads
+    /// it, or the port holds none.
+    #[cfg(feature = "native")]
+    pub(crate) fn take(&mut self) -> Option<Box<[u8]>> {
+        match std::mem::replace(&mut self.slot, Slot::Empty) {
+            Slot::Free(buf) => Some(buf),
+            slot => {
+                self.slot = slot;
+                None
+            }
+        }
+    }
+
     /// The task has consumed the slot's bytes: the host may write or take it again.
     pub(crate) fn release(&mut self) {
         if let Slot::Full(buf, ..) = std::mem::replace(&mut self.slot, Slot::Empty) {
@@ -114,5 +238,54 @@ impl OutPort {
     /// Publish what the task has written, if anything.
     pub(crate) fn publish(&mut self) {
         self.full |= self.len > 0;
+    }
+
+    /// What the published slot holds for the host: nothing while it is not published.
+    pub(crate) fn published(&self) -> &[u8] {
+        match self {
+            OutPort {
+                buf: Some(buf),
+                len,
+                full: true,
+            } => &buf[..*len],
+            _ => &[],
+        }
+    }
+
+    /// The host has read the published slot: the task writes it from its start again.
+    pub(crate) fn release(&mut self) -> WcolResult<()> {
+        if !self.full {
+            return Err(WcolError::from("output slot empty"));
+        }
+        self.full = false;
+        self.len = 0;
+        Ok(())
+    }
+
+    /// Take the published buffer and the bytes it holds: `None` while nothing is published.
+    #[cfg(feature = "native")]
+    pub(crate) fn take(&mut self) -> Option<(Box<[u8]>, usize)> {
+        if !self.full {
+            return None;
+        }
+        let len = std::mem::take(&mut self.len);
+        self.full = false;
+        self.buf.take().map(|buf| (buf, len))
+    }
+
+    /// Give the port, which holds no buffer, a free one of `size` bytes.
+    #[cfg(feature = "native")]
+    pub(crate) fn give(&mut self, buf: Box<[u8]>, size: usize) -> WcolResult<()> {
+        if self.buf.is_some() {
+            return Err(WcolError::from("output port already holds a buffer"));
+        }
+        if buf.len() != size {
+            return Err(WcolError::from(format!(
+                "a {}-byte buffer for a {size}-byte output port",
+                buf.len()
+            )));
+        }
+        self.buf = Some(buf);
+        Ok(())
     }
 }

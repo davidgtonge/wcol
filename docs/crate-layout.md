@@ -81,7 +81,7 @@ graph, transport or the host, and is tested without them.
 ```text
 wcol-exec/src/
   ffi/            the exports, which each Wasm build selects
-  stream_pool.rs  one task's session with its host, which steps every kind of task
+  stream_pool/    one task's session with its host, and each kind of task's step
   tasks/          scan/ reduce/ finalise/ page_copy/ iterative/   state, events, actions
   transport/      ports, frames on edges, the spill protocol
   kernels/        project.rs sort.rs topk.rs range.rs kmeans.rs   borrowed in, caller-owned out

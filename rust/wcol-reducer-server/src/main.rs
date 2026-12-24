@@ -22,21 +22,22 @@
 #![forbid(unsafe_code)]
 
 mod http;
+mod protocol;
 
-use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use http::{Method, Reply, Request};
+use http::{Reply, Request};
+use protocol::{
+    route, status_line, take_port, PortState, Refused, Report, Route, StartError, Status,
+};
 use wcol::run_native::{
     alone, outside, run_threads, Event, Events, Here, Item, NativeError, NativeRun, Receiving,
     Ring, Sending, Threads,
 };
-use wcol_data::error::WcolError;
-use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 
 #[global_allocator]
 static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
@@ -52,14 +53,6 @@ const THREADS: Threads = Threads {
 
 /// The reducer's task, alone in the process: the index the executor knows it by.
 const TASK: usize = 0;
-
-#[derive(Clone, Debug)]
-enum Status {
-    Idle,
-    Running,
-    Done(String),
-    Failed(WcolError),
-}
 
 /// The transport's half of one of the reducer's edges, the doorbell the reducer's end rings,
 /// and where to tell the executor what moved.
@@ -97,19 +90,6 @@ struct PortStat {
     state: AtomicU8,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
-enum PortState {
-    Waiting = 0,
-    /// The edge's request has arrived; no bytes yet.
-    Opened = 1,
-    Receiving = 2,
-    /// The port's buffer is published: the reducer has not read it yet.
-    Blocked = 3,
-    Ended = 4,
-    Absent = 5,
-}
-
 impl PortStat {
     fn set(&self, state: PortState) {
         self.state.store(state as u8, Ordering::Relaxed);
@@ -125,18 +105,10 @@ impl PortStat {
             _ => PortState::Absent,
         }
     }
-}
 
-impl PortState {
-    /// The `/status` name of a port still open, or `None` once it has finished.
-    fn open_name(self) -> Option<&'static str> {
-        match self {
-            Self::Waiting => Some("waiting"),
-            Self::Opened => Some("opened"),
-            Self::Receiving => Some("receiving"),
-            Self::Blocked => Some("blocked"),
-            Self::Ended | Self::Absent => None,
-        }
+    /// The port's state and the bytes it has received, as `/status` reads them.
+    fn read(&self) -> (PortState, u64) {
+        (self.get(), self.bytes.load(Ordering::Relaxed))
     }
 }
 
@@ -191,65 +163,53 @@ fn main() {
 }
 
 fn handle(state: &Arc<State>, request: Request<'_>) -> Reply {
-    let url = request.target;
-    let path = url.split('?').next().unwrap_or("");
-    match (request.method, path) {
-        (Method::Get, "/health") => text(200, "ok"),
-        (Method::Get, "/status") => text(200, &status_text(state)),
-        (Method::Get, "/progress") => {
+    route(request.method, &request.target)
+        .and_then(|route| answer(state, route, request.body))
+        .unwrap_or_else(|refused| text(refused.code(), &refused.to_string()))
+}
+
+fn answer(state: &Arc<State>, route: Route, body: &mut dyn Read) -> Result<Reply, Refused> {
+    Ok(match route {
+        Route::Health => text(200, "ok"),
+        Route::Status => text(200, &status_text(state)),
+        Route::Progress => {
             let passes = state.job().events.as_ref().map_or(0, Events::passes);
             text(200, &passes.to_string())
         }
-        (Method::Post, "/stop") => std::process::exit(0),
-        (Method::Post, "/start") => start(state, &url, request.body),
-        (Method::Get, "/output") => output(state),
-        (Method::Put, route) if route.starts_with("/input/") => claim(state, port_of(route))
-            .map_or_else(|refused| refused, |port| port.input(state, request.body)),
-        (Method::Post, route) if route.starts_with("/absent/") => {
-            claim(state, port_of(route)).map_or_else(|refused| refused, |port| port.absent())
-        }
-        _ => text(404, "not found"),
-    }
+        Route::Stop => std::process::exit(0),
+        Route::Start { inputs } => start(state, inputs, body)?,
+        Route::Output => output(state)?,
+        Route::Input(port) => claim(state, port)?.input(state, body),
+        Route::Absent(port) => claim(state, port)?.absent(),
+    })
 }
 
-fn start(state: &Arc<State>, url: &str, body: &mut dyn Read) -> Reply {
-    let Some(inputs) = url
-        .split_once("inputs=")
-        .and_then(|(_, rest)| rest.split('&').next())
-        .and_then(|n| n.parse::<u32>().ok())
-        .filter(|&n| n as usize <= MAX_STREAM_INPUT_PORTS)
-    else {
-        return text(
-            400,
-            &format!("start needs ?inputs=N with N <= {MAX_STREAM_INPUT_PORTS}"),
-        );
-    };
+fn start(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<Reply, Refused> {
     // Claim the process before reading the program: a second `/start` must not replace
     // the job (and its edges) of a reducer that is already running.
     {
         let mut status = state.status();
         if !matches!(*status, Status::Idle) {
-            return text(409, "reducer already started");
+            return Err(Refused::AlreadyStarted);
         }
         *status = Status::Running;
     }
-    match open_job(state, inputs, body) {
+    Ok(match open_job(state, inputs, body) {
         Ok(()) => text(200, "started"),
-        Err((code, error)) => {
-            state.settle(Status::Failed(error));
+        Err(error) => {
+            let code = error.code();
+            state.settle(Status::Failed(error.into()));
             text(code, &status_text(state))
         }
-    }
+    })
 }
 
 /// Prepare the reducer alone, with `inputs` input ports and one output, and run it on its own
 /// thread. The budget is unbounded: the planner sized the reducer's table for the container,
 /// and every growth is granted.
-fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), (u16, WcolError)> {
-    let host = |code: u16, why: String| (code, NativeError::Host(why).into());
+fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), StartError> {
     let mut program = Vec::new();
-    body.read_to_end(&mut program)
-        .map_err(|e| host(400, format!("program body: {e}")))?;
+    body.read_to_end(&mut program).map_err(StartError::Body)?;
     // One doorbell for each input port, by port, then the output's.
     let (rings, mut bells): (Vec<_>, Vec<_>) = (0..=inputs).map(|_| sync_channel(1)).unzip();
     let ring = |here: Here, port: u32| -> Ring {
@@ -264,7 +224,7 @@ fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), 
         })
     };
     let reducer =
-        alone(&program, inputs, 1, u64::MAX, THREADS.into(), ring).map_err(|e| (400, e.into()))?;
+        alone(&program, inputs, 1, u64::MAX, THREADS.into(), ring).map_err(StartError::Program)?;
     drop(rings);
     // Each crossing end may wake the reducer until it is released: its end sent or taken.
     let ends = inputs as usize + 1;
@@ -293,25 +253,25 @@ fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), 
                 Err(e) => Status::Failed(e.into()),
             });
         })
-        .map_err(|e| host(500, format!("starting the reducer: {e}")))?;
+        .map_err(StartError::Thread)?;
     Ok(())
 }
 
-/// What `/status` says of a run that succeeded.
-fn report(run: &NativeRun<io::Sink>) -> String {
+/// What the run and the process used, for `/status`.
+fn report(run: &NativeRun<io::Sink>) -> Report {
     let usage = wcol::usage::usage();
-    format!(
-        "spilledBytes={} inputBytes={} inputCopied={} stepMs={} cpuMs={} peakRssKiB={}",
-        run.spilled_bytes,
-        run.task_input_bytes.iter().sum::<u64>(),
-        run.pipeline.input_copy_bytes,
-        run.step_time
+    Report {
+        spilled_bytes: run.spilled_bytes,
+        input_bytes: run.task_input_bytes.iter().sum(),
+        input_copied: run.pipeline.input_copy_bytes,
+        step_ms: run
+            .step_time
             .iter()
             .sum::<std::time::Duration>()
             .as_millis(),
-        usage.cpu.as_millis(),
-        usage.resident_peak / 1024,
-    )
+        cpu_ms: usage.cpu.as_millis(),
+        peak_rss_kib: usage.resident_peak / 1024,
+    }
 }
 
 /// An input port a request has claimed: its half of the edge, and its stat.
@@ -324,15 +284,9 @@ struct Claimed {
 /// Claim input port `port` for one request: its edge's stream or its absence. A port is
 /// claimed once; a second request for it, a retried edge included, gets 409 rather than
 /// being appended to the first or dropped after it.
-fn claim(state: &State, port: Option<usize>) -> Result<Claimed, Reply> {
-    let port = port.ok_or_else(|| text(400, "bad input port"))?;
+fn claim(state: &State, port: usize) -> Result<Claimed, Refused> {
     let mut job = state.job();
-    let edge = job
-        .inputs
-        .get_mut(port)
-        .ok_or_else(|| text(400, &format!("no input port {port}")))?
-        .take()
-        .ok_or_else(|| text(409, &format!("input port {port} was already claimed")))?;
+    let edge = take_port(&mut job.inputs, port)?;
     Ok(Claimed {
         port,
         edge,
@@ -440,12 +394,10 @@ fn fill(body: &mut dyn Read, buf: &mut [u8]) -> io::Result<usize> {
     Ok(len)
 }
 
-fn output(state: &Arc<State>) -> Reply {
-    let Some(edge) = state.job().output.take() else {
-        return text(409, "no reducer output to read");
-    };
+fn output(state: &Arc<State>) -> Result<Reply, Refused> {
+    let edge = state.job().output.take().ok_or(Refused::NoOutput)?;
     let state = Arc::clone(state);
-    Reply::Stream(Box::new(move |out: &mut dyn Write| {
+    Ok(Reply::Stream(Box::new(move |out: &mut dyn Write| {
         let sent = send(&edge, out);
         if let Err(Broken::Client(e)) = &sent {
             let why = format!("the output's reader closed before it ended: {e}");
@@ -458,7 +410,7 @@ fn output(state: &Arc<State>) -> Reply {
             // A reducer that failed ends its output too: the status says why, a cut one nothing.
             Ok(()) | Err(Broken::Reducer(_)) => Ok(()),
         }
-    }))
+    })))
 }
 
 /// Write each buffer the reducer publishes as it comes, and give it back, until its end.
@@ -487,30 +439,14 @@ fn sent(result: Result<(), String>) -> Reply {
     result.map_or_else(|e| text(409, &e), |()| text(200, "ok"))
 }
 
-fn port_of(route: &str) -> Option<usize> {
-    route.rsplit('/').next().and_then(|n| n.parse().ok())
-}
-
 fn status_text(state: &State) -> String {
     let status = state.status().clone();
-    match status {
-        Status::Idle => "idle".into(),
-        Status::Running => {
-            let ports = Arc::clone(&state.job().ports);
-            // Only the ports still open: `i:state:bytes`.
-            ports
-                .iter()
-                .enumerate()
-                .fold("running".into(), |mut out, (i, port)| {
-                    if let Some(open) = port.get().open_name() {
-                        let _ = write!(out, " {i}:{open}:{}", port.bytes.load(Ordering::Relaxed));
-                    }
-                    out
-                })
-        }
-        Status::Done(report) => format!("ok {report}"),
-        Status::Failed(error) => format!("error {}: {error}", error.class().code()),
-    }
+    // Only a running reducer's status reads its ports.
+    let ports: Vec<_> = match status {
+        Status::Running => state.job().ports.iter().map(PortStat::read).collect(),
+        Status::Idle | Status::Done(_) | Status::Failed(_) => Vec::new(),
+    };
+    status_line(&status, &ports)
 }
 
 fn text(code: u16, body: &str) -> Reply {

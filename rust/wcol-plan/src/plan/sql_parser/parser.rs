@@ -378,6 +378,7 @@ impl<'a> Parser<'a> {
                 },
                 on: None,
                 using: Vec::new(),
+                swapped: false,
             }));
             alias = None;
         }
@@ -426,6 +427,7 @@ impl<'a> Parser<'a> {
                 right,
                 on,
                 using,
+                swapped,
             }));
             alias = None;
         }
@@ -695,6 +697,12 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            if alias.is_some() && matches!(expr, Expr::Star | Expr::StarOf(_)) {
+                return Err(ParseError {
+                    msg: "a name, EXCLUDE or REPLACE after a *",
+                    at: self.cur.start,
+                });
+            }
             items.push(SelectItem { expr, alias });
             if !self.eat(TokKind::Comma)? {
                 break;
@@ -1086,7 +1094,11 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 Ok(Expr::Star)
             }
-            TokKind::Ident if quantile_named(self.cur.lex).is_some() && self.calls() => {
+            TokKind::Ident
+                if (quantile_named(self.cur.lex).is_some()
+                    || Spread::named(self.cur.lex).is_some())
+                    && self.calls() =>
+            {
                 let aggregate = self.parse_aggregate()?;
                 self.parse_over(aggregate)
             }
@@ -1113,6 +1125,9 @@ impl<'a> Parser<'a> {
                     self.expect(TokKind::RParen)?;
                     self.parse_over(call)
                 } else if self.eat(TokKind::Dot)? {
+                    if self.eat(TokKind::Star)? {
+                        return Ok(Expr::StarOf(id));
+                    }
                     Ok(Expr::Qualified {
                         table: id,
                         column: self.parse_ident()?,
@@ -1204,12 +1219,10 @@ impl<'a> Parser<'a> {
             TokKind::KwMin => AggFn::Min,
             TokKind::KwMax => AggFn::Max,
             TokKind::KwApproxCountDistinct => AggFn::ApproxDistinct,
-            _ => {
-                return Err(ParseError {
-                    msg: "expected aggregate",
-                    at: self.cur.start,
-                })
-            }
+            _ => AggFn::Spread(Spread::named(self.cur.lex).ok_or(ParseError {
+                msg: "expected aggregate",
+                at: self.cur.start,
+            })?),
         };
         self.bump()?;
         self.expect(TokKind::LParen)?;
@@ -1221,6 +1234,17 @@ impl<'a> Parser<'a> {
             Expr::Star
         } else {
             self.parse_expr_bp(0)?
+        };
+        let arg = match func {
+            AggFn::Spread(spread) if spread.of_pairs() => {
+                self.expect(TokKind::Comma)?;
+                Expr::Binary {
+                    op: BinOp::Pair,
+                    left: Box::new(arg),
+                    right: Box::new(self.parse_expr_bp(0)?),
+                }
+            }
+            _ => arg,
         };
 
         self.expect(TokKind::RParen)?;

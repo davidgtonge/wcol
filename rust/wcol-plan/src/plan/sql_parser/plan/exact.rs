@@ -124,7 +124,7 @@ pub(in crate::plan::sql_parser) fn exact_number(value: &Expr<'_>) -> Option<Exac
                     digits: left.digits.checked_mul(right.digits)?,
                     frac: left.frac.checked_add(right.frac)?,
                 },
-                BinOp::Div | BinOp::Rem | BinOp::Concat => return None,
+                BinOp::Div | BinOp::Rem | BinOp::Concat | BinOp::Pair => return None,
             })
         }
         _ => None,

@@ -54,17 +54,21 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "aggregates WCOL lacks, and SUM or AVG of DISTINCT",
         &[
-            "A22", "A23", "A24", "A30", "A31", "A32", "A33", "A34", "A35", "A46", "A47", "A51",
-            "S18",
+            "A22", "A23", "A24", "A30", "A33", "A34", "A35", "A46", "A47", "A51", "S18",
         ],
     ),
     (
         "a MEDIAN of a date, a text or a BOOLEAN, of a constant, of distinct values or over a \
          window; several quantiles in a list, one from the greatest value down, a QUANTILE_DISC of \
-         more than 9 digits, or one beside a key that is a whole number",
+         more than 9 digits, or one beside a key that is a whole number or a STDDEV",
         &[
             "A738", "A739", "A740", "A741", "A742", "A743", "A745", "A746", "A765", "A767", "A775",
+            "A778",
         ],
+    ),
+    (
+        "a spread (STDDEV and its like) over a window, or of distinct values",
+        &["A632", "A633"],
     ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
     (
@@ -73,9 +77,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("GROUP BY ALL, and ROLLUP of a BOOLEAN", &["G06", "G49"]),
     ("DISTINCT ON", &["G26"]),
-    ("a FULL JOIN's USING column named alone", &["MT77"]),
-    ("SELECT * of a JOIN", &["S107"]),
-    ("an ordinal from a * on", &["S130"]),
+    (
+        "a FULL JOIN's USING column named alone, or in a *",
+        &["MT77", "MT130"],
+    ),
     (
         "EXISTS of an aggregate, or with OFFSET or LIMIT 0",
         &["S115", "S116", "S117", "S118"],

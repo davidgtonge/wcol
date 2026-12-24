@@ -1,5 +1,5 @@
 //! A group's states as a spill segment holds them: each column's value at the segment's width
-//! for it, little-endian, and a float state or sketch as its two words. A count shared by
+//! for it, little-endian, and a float or held state as its words. A count shared by
 //! several aggregates is written once. A MIN or MAX state that has seen no values is written as
 //! 0, which every width holds. A segment's block holds them a column at a time
 //! ([`Columns::gather`]), and a rebuild reads them back a column at a time
@@ -74,8 +74,9 @@ impl Layout {
             at += w;
             let value = match op {
                 Op::Words(_) => {
-                    into[..8].copy_from_slice(&row[word].to_le_bytes());
-                    into[8..].copy_from_slice(&row[word + 1].to_le_bytes());
+                    for (into, word) in into.chunks_exact_mut(8).zip(&row[word..]) {
+                        into.copy_from_slice(&word.to_le_bytes());
+                    }
                     continue;
                 }
                 Op::Count => i128::from(row[word]),
@@ -118,9 +119,10 @@ impl Layout {
         let rows = rows.chunks_exact_mut(row_words);
         match self.ops[c] {
             Op::Words(_) => {
-                for (v, row) in values.chunks_exact(16).zip(rows) {
-                    row[word] = le_u64(v, 0);
-                    row[word + 1] = le_u64(v, 8);
+                for (v, row) in values.chunks_exact(w).zip(rows) {
+                    for (i, word) in row[word..][..w / 8].iter_mut().enumerate() {
+                        *word = le_u64(v, 8 * i);
+                    }
                 }
             }
             Op::Count if self.shared_column() == Some(c) => {
@@ -180,8 +182,8 @@ fn each_of<'r, const W: usize>(
 impl Columns {
     /// Each column's width, in `out`.
     pub(crate) fn widths(&self, out: &mut [u8]) {
-        for (w, store) in out.iter_mut().zip(&self.stores) {
-            *w = store.width() as u8;
+        for (to, width) in out.iter_mut().zip(self.each_width()) {
+            *to = width as u8;
         }
     }
 }

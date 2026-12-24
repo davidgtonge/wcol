@@ -59,6 +59,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 BinOp::Div => self.arithmetic(ArithOp::Div, left, right),
                 BinOp::Rem => self.remainder(left, right),
                 BinOp::Concat => self.concat(expr),
+                BinOp::Pair => self.floats(left, right),
             },
             // A truth as a value: 1 or 0.
             Expr::Compare { op, left, right } => {

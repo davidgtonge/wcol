@@ -133,6 +133,9 @@ pub struct Join<'a> {
     pub on: Option<Expr<'a>>,
     /// The columns of a USING: none after [`super::qualify`], which makes them its ON.
     pub using: Vec<Ident<'a>>,
+    /// Whether it was written the other way round, a RIGHT JOIN: a `*` gives the right side's
+    /// columns first.
+    pub swapped: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -249,6 +252,17 @@ pub struct Names {
 }
 
 impl Names {
+    /// `names`, kept so too, as one: a table may have thousands.
+    pub(super) fn add_all(&self, names: &[Ident<'_>]) -> impl Iterator<Item = Ident<'_>> {
+        let mut rest = self.add(names.iter().map(|name| name.0).collect()).0;
+        let lengths: Vec<_> = names.iter().map(|name| name.0.len()).collect();
+        lengths.into_iter().map(move |length| {
+            let (name, after) = rest.split_at(length);
+            rest = after;
+            Ident(name)
+        })
+    }
+
     /// `name`, kept as long as these names are.
     pub(super) fn add(&self, name: String) -> Ident<'_> {
         if self.name.get().is_some() {
@@ -309,6 +323,9 @@ pub enum Expr<'a> {
     /// `*` without this many of its last columns, which a rewrite added ([`super::kept_rows`]):
     /// only a SELECT item.
     StarBut(usize),
+    /// `t.*`, each column of `t`: only a SELECT item, and none after [`super::qualify`], which
+    /// spells it out.
+    StarOf(Ident<'a>),
     Ident(Ident<'a>),
     /// `t.c`, a column named with its table, which planning lowers to `c`, but in a join, where
     /// it names a side's column.
@@ -476,7 +493,59 @@ pub enum AggFn {
     Min,
     Max,
     ApproxDistinct,
+    Spread(Spread),
     Quantile(Quantile),
+}
+
+/// An aggregate of how far numbers lie from their mean, or pairs of numbers from both means,
+/// computed in doubles as DuckDB does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spread {
+    /// The query's name for it, in lower case: DuckDB has two for some, and names its column so.
+    pub name: &'static str,
+    pub of: SpreadOf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpreadOf {
+    Variance(Over),
+    /// A variance's square root.
+    Deviation(Over),
+    Covariance(Over),
+    Correlation,
+}
+
+/// What the rows are, whose squares a variance divides by their count, or by one less.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Over {
+    Population,
+    Sample,
+}
+
+impl Spread {
+    /// The one a call of `name` is, if any.
+    pub(super) fn named(name: &str) -> Option<Self> {
+        use {Over::*, SpreadOf::*};
+        const ALL: [(&str, SpreadOf); 9] = [
+            ("stddev", Deviation(Sample)),
+            ("stddev_samp", Deviation(Sample)),
+            ("stddev_pop", Deviation(Population)),
+            ("variance", Variance(Sample)),
+            ("var_samp", Variance(Sample)),
+            ("var_pop", Variance(Population)),
+            ("covar_samp", Covariance(Sample)),
+            ("covar_pop", Covariance(Population)),
+            ("corr", Correlation),
+        ];
+        (ALL.into_iter())
+            .find(|(own, _)| own.eq_ignore_ascii_case(name))
+            .map(|(name, of)| Self { name, of })
+    }
+
+    /// Whether it reads two numbers of each row.
+    pub(super) fn of_pairs(self) -> bool {
+        matches!(self.of, SpreadOf::Covariance(_) | SpreadOf::Correlation)
+    }
 }
 
 /// The value at a place among a group's, in order: [`super::quantiles`] plans it.
@@ -523,6 +592,8 @@ pub enum BinOp {
     Rem,
     /// `||`: text joined.
     Concat,
+    /// `left, right`: the two numbers a [`Spread`] of pairs reads, NULL where either is.
+    Pair,
 }
 
 use wcol_predicate::CmpOp;

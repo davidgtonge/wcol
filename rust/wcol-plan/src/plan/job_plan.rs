@@ -36,9 +36,9 @@ use crate::plan::query_dispatch::{
     parse_sql, plan_inlined, plan_logical_job, sql_error, PlannedQuery,
 };
 use crate::plan::result::check_exported;
-use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads};
 #[cfg(feature = "native")]
-use crate::plan::sql_parser::{parse_query, result_types, ResultType};
+use crate::plan::sql_parser::{arrange, parse_query, result_types, ResultType};
+use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads};
 use crate::plan::subquery::{answer_subqueries, one_row, Answered, SourceTable, Sources};
 use crate::plan::table_files::TableFile;
 use wcol_data::catalog::Logical;
@@ -192,7 +192,9 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
             .map(|leaf| (leaf.name.as_str(), stored_type(leaf)));
         tables.push((table.as_str(), columns.collect()));
     }
-    let written = parse_query(sql).map_err(|err| WcolError::from(err.msg))?;
+    let names = Names::default();
+    let mut written = parse_query(sql).map_err(|err| WcolError::from(err.msg))?;
+    arrange(&mut written, &sources.shapes(), &names).map_err(sql_error)?;
     let types = result_types(&written, tables).map_err(sql_error)?;
     if types.len() != columns.len() {
         return Err(format!("{} types for {} columns", types.len(), columns.len()).into());

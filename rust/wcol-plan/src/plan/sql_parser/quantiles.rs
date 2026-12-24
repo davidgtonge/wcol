@@ -48,20 +48,23 @@ pub(super) fn quantiles_counted<'a>(
     Ok(())
 }
 
+/// Whether `expr` has a quantile of its query's rows.
 pub(super) fn has_quantile(expr: &Expr<'_>) -> bool {
-    let quantile = |expr: &Expr<'_>| {
-        matches!(
-            expr,
-            Expr::Agg {
-                func: AggFn::Quantile(_),
-                ..
-            }
-        )
-    };
+    aggregates(expr, |func| matches!(func, AggFn::Quantile(_)))
+}
+
+/// Whether `expr` has a STDDEV of its query's rows, or its like, which no query computes beside a
+/// quantile.
+pub(super) fn has_spread(expr: &Expr<'_>) -> bool {
+    aggregates(expr, |func| matches!(func, AggFn::Spread(_)))
+}
+
+fn aggregates(expr: &Expr<'_>, of: fn(AggFn) -> bool) -> bool {
     match expr {
         // The planner refuses it.
         Expr::Window(_) => false,
-        _ => quantile(expr) || children(expr).into_iter().any(has_quantile),
+        Expr::Agg { func, .. } if of(*func) => true,
+        _ => (children(expr).into_iter()).any(|part| aggregates(part, of)),
     }
 }
 
@@ -192,6 +195,12 @@ impl<'a> Counted<'_, 'a> {
             AggFn::Avg => {
                 let count = self.over_parts(AggFn::Sum, agg(AggFn::Count, arg.clone()))?;
                 binary(BinOp::Div, self.sum(arg)?, count)
+            }
+            // Its running mean of the rows is no sum of the counted groups'.
+            AggFn::Spread(_) => {
+                return Err(PlanError::Unsupported(
+                    "a STDDEV, VARIANCE, COVAR or CORR beside a MEDIAN or quantile",
+                ))
             }
             AggFn::Count | AggFn::ApproxDistinct if constant(arg) => {
                 return Err(PlanError::Unsupported(

@@ -93,14 +93,12 @@ fn every_predicate_is_kept_once() {
     assert_eq!(conjuncts(query.where_.unwrap()).len(), 3);
 }
 
-/// Two tables, an outer join's sides, and a `*`, whose columns are in the FROM's order, stay as
-/// written.
+/// Two tables, and an outer join's sides, stay as written.
 #[test]
 fn other_joins_stay_as_written() {
     for sql in [
         "SELECT COUNT(*) FROM lineitem, orders WHERE lo = ok",
         "SELECT COUNT(*) FROM lineitem LEFT JOIN orders ON lo = ok LEFT JOIN customer ON oc = ck",
-        "SELECT * FROM lineitem, orders, customer WHERE lo = ok AND oc = ck",
     ] {
         let names = Names::default();
         let written = parse_query(sql).unwrap();

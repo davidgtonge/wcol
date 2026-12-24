@@ -15,8 +15,11 @@ Runs:
 - `USING (k)` in place of `ON a.k = b.k`, of one column or several. The query may then name `k` alone.
 - Tables separated by commas, `FROM a, b WHERE a.k = b.k`. A comma is a `CROSS JOIN`, which binds less than a `JOIN`.
 - `CROSS JOIN` with a query of one row, or with an equality of the two sides in `WHERE`.
+- `SELECT *`, every column of every table in the order you write them, a `USING` column once, and `SELECT t.*`, those of one of them, beside other items too.
 
 In a join, a column needs no table's name if only one table has it. If two have it, name the table. In a subquery, a column that its own tables lack is the outer query's.
+
+Where a nested or `WITH` query has two columns of one name, as `SELECT *` of a join often does, its reader knows the second as `id_1` and the third as `id_2`.
 
 Inner joins of three or more tables run in the order that should make the fewest rows, however you write them. WCOL estimates it from what the files say about themselves.
 
@@ -24,9 +27,9 @@ Refused:
 
 - `ON` with no equality, or with it in only some branches of an `OR`: every pair of rows would have to be compared.
 - An equality of floats or of two types between the sides.
-- After a `FULL JOIN … USING (k)`, `k` alone. Write `COALESCE(a.k, b.k)`.
+- After a `FULL JOIN … USING (k)`, `k` alone and `SELECT *`. Write `COALESCE(a.k, b.k)`.
 - `NATURAL`, `ASOF`, `POSITIONAL` and `LATERAL` joins.
-- `SELECT *` of a join.
+- `t.*` under a name, as `t.* AS x`, in an expression or in an aggregate.
 - `VALUES`, `UNNEST`, `PIVOT`, `USING SAMPLE`, table functions, and a table's name in another case.
 
 ## Set operations, `WITH` and nested queries
@@ -73,7 +76,7 @@ Runs:
 
 Refused:
 
-- `NTILE`, `NTH_VALUE`, `PERCENT_RANK` and `CUME_DIST`, and `MEDIAN` and the quantiles over a window.
+- `NTILE`, `NTH_VALUE`, `PERCENT_RANK` and `CUME_DIST`, and `STDDEV`, `VARIANCE`, `COVAR`, `CORR`, `MEDIAN` and the quantiles over a window.
 - `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `MIN` and `MAX` of a text; `SUM` and `AVG` of a `DECIMAL`.
 - `DISTINCT`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames and the `WINDOW` clause.
 - A window in `WHERE`: write `QUALIFY`.
@@ -85,6 +88,7 @@ Refused:
 Runs:
 
 - Any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `COUNT(DISTINCT x)`, and, of numbers, `APPROX_COUNT_DISTINCT`. In the browser, `COUNT(DISTINCT x)` of one column a query.
+- `STDDEV`, `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE`, `VAR_SAMP`, `VAR_POP`, `COVAR_SAMP`, `COVAR_POP` and `CORR` of numbers, computed in `DOUBLE`.
 - `MEDIAN(x)` and `QUANTILE_CONT(x, 0.9)` of numbers, and `QUANTILE_DISC(x, 0.9)` of any type but `BOOLEAN`. `PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY x)` and `PERCENTILE_DISC` are the same.
 - Each of these with a `FILTER (WHERE …)`.
 - `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions.
@@ -95,14 +99,14 @@ NULLs sort last, with `DESC` too, unless `NULLS FIRST` says otherwise. Rows that
 
 Refused:
 
-- Every other aggregate, such as `STDDEV`, `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`.
-- `SUM(DISTINCT x)`, `AVG(DISTINCT x)`, `MEDIAN(DISTINCT x)` and `COUNT(DISTINCT (a, b))`.
+- Every other aggregate, such as `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`.
+- `SUM(DISTINCT x)`, `AVG(DISTINCT x)`, `STDDEV(DISTINCT x)`, `MEDIAN(DISTINCT x)` and `COUNT(DISTINCT (a, b))`.
 - `MEDIAN` and `QUANTILE_CONT` of a date, a time or a text, for which `QUANTILE_DISC(x, 0.5)` gives the middle value.
 - A median or quantile of a `BOOLEAN` or a constant, several fractions in one call, `QUANTILE_DISC` of a fraction with more than 9 digits after its point, and one beside a `GROUP BY` of a whole number that is a constant.
+- A median or quantile beside `STDDEV`, `VARIANCE`, `COVAR` or `CORR`, in one `SELECT`.
 - `GROUP BY ALL` and `DISTINCT ON`.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` by a `BOOLEAN`, or by a column that `SELECT` writes in another case.
 - `ORDER BY ALL`.
-- A position after a `*`.
 
 A quantile counts each different value of a group. The groups go to disk where they do not fit in memory, but the different values of any one group must fit, at about 75 bytes each, and 16 to 48 more for each other aggregate beside it: a median of a hundred million different numbers, without `GROUP BY`, is refused in less than some 8 GB. Between two infinities of a `FLOAT`, DuckDB's `QUANTILE_CONT` is NaN; WCOL's is infinity, as both have it of a `DOUBLE`.
 

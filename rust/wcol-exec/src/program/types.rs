@@ -14,6 +14,11 @@ pub enum AggKind {
     Avg,
     CountDistinct,
     ApproxDistinct,
+    /// A number's variance over the rows that hold it, or the covariance of a text column's
+    /// pairs of floats: 0 of one row, NULL of none.
+    VarPop,
+    /// [`Self::VarPop`]'s, of a sample: over one less than the rows, NULL of fewer than two.
+    VarSamp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +73,8 @@ pub enum ValueOp {
     Mul,
     /// A float, of integers too, as DuckDB's `/` is: by zero, an infinity or NaN.
     Div,
+    /// The square root of `left / right`, a float.
+    RootDiv,
     /// `left` to `right` decimal places, `right` an integer, half away from zero: a float's as
     /// DuckDB's `round` does it; an integer is itself, to places of at least 0.
     Round,
@@ -88,7 +95,7 @@ impl ValueOp {
     pub fn floats(self, left: bool, right: bool) -> bool {
         match self {
             ValueOp::Compare(_) | ValueOp::And | ValueOp::Or | ValueOp::AddWhole => false,
-            ValueOp::Div => true,
+            ValueOp::Div | ValueOp::RootDiv => true,
             ValueOp::Round | ValueOp::NullIf => left,
             ValueOp::Add | ValueOp::Sub | ValueOp::Mul | ValueOp::Coalesce => left || right,
         }
@@ -169,6 +176,7 @@ impl Apply {
             (ValueOp::Sub, a, b) => Float(a.float() - b.float()),
             (ValueOp::Mul, a, b) => Float(a.float() * b.float()),
             (ValueOp::Div, a, b) => Float(a.float() / b.float()),
+            (ValueOp::RootDiv, a, b) => Float((a.float() / b.float()).sqrt()),
             (ValueOp::AddWhole, a, b) => Int((a.float() + b.float()) as i128),
             (ValueOp::Round, Int(a), _) => Int(a),
             (ValueOp::Round, Float(x), places) => Float(round(x, places.float())),
@@ -440,6 +448,8 @@ mod tests {
             eval(ValueOp::Div, Some(Int(7)), Some(Int(2))),
             Some(Float(3.5))
         );
+        let root = eval(ValueOp::RootDiv, Some(Int(9)), Some(Float(4.0)));
+        assert_eq!(root, Some(Float(1.5)));
         let by_zero = |n| eval(ValueOp::Div, Some(Int(n)), Some(Int(0)));
         assert_eq!(by_zero(-1), Some(Float(f64::NEG_INFINITY)));
         assert!(matches!(by_zero(0), Some(Float(x)) if x.is_nan()));

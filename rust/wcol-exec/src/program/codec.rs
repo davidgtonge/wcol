@@ -341,6 +341,8 @@ pub fn encode_agg_kind(kind: AggKind, out: &mut Vec<u8>) {
         AggKind::Max => 6,
         AggKind::CountDistinct => 7,
         AggKind::ApproxDistinct => 8,
+        AggKind::VarPop => 9,
+        AggKind::VarSamp => 10,
     });
 }
 
@@ -356,6 +358,8 @@ pub fn decode_agg_kind(cur: &mut &[u8]) -> Result<AggKind, LogicalWireError> {
         6 => AggKind::Max,
         7 => AggKind::CountDistinct,
         8 => AggKind::ApproxDistinct,
+        9 => AggKind::VarPop,
+        10 => AggKind::VarSamp,
         _ => return Err(LogicalWireError::UnknownTag),
     })
 }

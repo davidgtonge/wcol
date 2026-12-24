@@ -205,9 +205,10 @@ WCOL refuses the SQL on the left. The SQL on the right gives the same answer.
 | `RegionID = 229` as a column | `CASE WHEN RegionID = 229 THEN 1 ELSE 0 END` |
 | `COUNT(*) FROM hits WHERE RegionID = '229'` | `COUNT(*) FROM hits WHERE RegionID = 229` |
 | `COUNT(DISTINCT (OS, UserAgent)) FROM hits` | `COUNT(*) FROM (SELECT DISTINCT OS, UserAgent FROM hits) AS pairs` |
+| `MEDIAN(Age), STDDEV(Age) FROM hits` | `MEDIAN(Age), (SELECT STDDEV(Age) FROM hits) FROM hits` |
 | `RegionID, COUNT(*) FROM hits GROUP BY ALL` | `RegionID, COUNT(*) FROM hits GROUP BY RegionID` |
 
-Some things have no other way to write them yet: `STDDEV`, `STRING_AGG`, `INTERVAL`, `PIVOT` and recursive queries.
+Some things have no other way to write them yet: `STRING_AGG`, `INTERVAL`, `PIVOT` and recursive queries.
 
 ## Differences from DuckDB
 

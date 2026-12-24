@@ -1,6 +1,7 @@
 use super::*;
 use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::stream_program::{plan_operator, OP_JOIN};
+use crate::stream_pool::StreamPoolSession;
 use crate::tasks::scan::combine::{route, RowHashes};
 use crate::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput};
 use crate::tasks::scan::task::Written;
@@ -9,7 +10,6 @@ use crate::transport::spill::{
     decode_grow, decode_run_put_open, decode_run_read_open, RunParts, SPILL_OP_RUN_COMMIT,
     SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
 };
-use crate::transport::stream_pool::StreamPoolSession;
 use std::collections::HashMap;
 use std::sync::Arc;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};

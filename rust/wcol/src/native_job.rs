@@ -14,7 +14,7 @@ use compact_parquet_thrift::parquet::scan_footer;
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
-use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
+use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 use wcol_parquet::{plan_footer, Plan};
 #[cfg(feature = "csv")]
 use wcol_plan::plan::csv::CsvFile;

@@ -1,6 +1,6 @@
 use super::*;
 use crate::run_native::tests::{feed, feed_last, passing_rows, row_stream, SLOT};
-use wcol_exec::transport::stream_pool::{STEP_FINISHED, STEP_PROGRESS};
+use wcol_exec::stream_pool::{STEP_FINISHED, STEP_PROGRESS};
 
 /// A producer and a consumer on one edge, after the consumer's first pass has given its slot
 /// to the edge's free queue.

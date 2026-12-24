@@ -36,7 +36,7 @@ use wcol::run_native::{
     Ring, Sending, Threads,
 };
 use wcol_data::error::WcolError;
-use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
+use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 
 #[global_allocator]
 static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;

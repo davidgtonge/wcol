@@ -253,7 +253,7 @@ fn bounds_across_the_sign_bit_are_not_trusted() {
 /// such tables scans.
 #[test]
 fn plans_of_one_table_share_its_files() {
-    use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
+    use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
     for plans in [1, 3, 32] {
         let mut config = PhysicalPlannerConfig::default();
         config.share_files(plans);

@@ -14,14 +14,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use crate::program::types::{AggExpr, AggKind};
+use crate::stream_pool::{
+    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
+};
 use crate::tasks::reduce::frames::decode;
 use crate::tasks::scan::combine::testing::scan_stream;
 use crate::transport::spill::{
     decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, RunParts, RUN_PART_BYTES,
     SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
-};
-use crate::transport::stream_pool::{
-    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::OwnedWcolBatch;

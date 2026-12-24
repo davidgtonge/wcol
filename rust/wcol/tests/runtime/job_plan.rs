@@ -21,14 +21,12 @@ use jobs::{
 use wcol::native_job::run_job;
 use wcol::run_native::{check_budget, run_native, Executor, NativeError, Order, Source, Threads};
 use wcol_data::error::ErrorClass;
+use wcol_exec::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::scan::program::ScanProgram;
 use wcol_exec::transport::port_budget::EDGE_BYTES;
 use wcol_exec::transport::spill::RunParts;
-use wcol_exec::transport::stream_pool::{
-    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
-};
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
 use wcol_plan::plan::job_plan::{
@@ -694,7 +692,7 @@ fn create_model_plans_its_select_as_a_row_graph() {
 #[test]
 fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
     use wcol_exec::kernels::kmeans::{standardize, wire, KMeansConfig, KMeansKernel};
-    use wcol_exec::transport::stream_pool::{StreamPoolSession, STEP_RESIDENT_READY};
+    use wcol_exec::stream_pool::{StreamPoolSession, STEP_RESIDENT_READY};
     let file = fixture();
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT d, p FROM t WHERE d > 0"}"#;
     let JobPlan::CreateModel {

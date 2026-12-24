@@ -18,9 +18,9 @@ use std::ptr;
 use crate::ffi::memory::{bytes_at, recorded, set_last_error, FfiSymbol};
 use wcol_data::error::WcolError;
 
+use crate::stream_pool::StreamPoolSession;
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::{RunParts, RUN_PART_BYTES};
-use crate::transport::stream_pool::StreamPoolSession;
 
 #[cfg(feature = "kmeans")]
 pub mod resident;

@@ -609,7 +609,7 @@ fn timing(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Value {
     let host_bytes = most(|memory| memory.host).unwrap_or(0);
     let reserved_peak = most(|memory| memory.peak).unwrap_or(0);
     let ns = |n: u64| n as f64 / 1e6;
-    let mut pipeline = wcol_exec::transport::stream_pool::PipelineStats::default();
+    let mut pipeline = wcol_exec::stream_pool::PipelineStats::default();
     let mut task_combine_bytes = Vec::new();
     let mut task_reduce_bytes = Vec::new();
     let mut task_table_groups = Vec::new();

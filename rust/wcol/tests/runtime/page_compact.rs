@@ -11,10 +11,8 @@ use compact_parquet_thrift::encode::{
 };
 use compact_parquet_thrift::parquet::footer_range;
 use temp::TempPath;
+use wcol_exec::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS};
 use wcol_exec::transport::spill::RunParts;
-use wcol_exec::transport::stream_pool::{
-    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
-};
 use wcol_parquet::open_plan;
 use wcol_plan::plan::concat_program_from_footers;
 

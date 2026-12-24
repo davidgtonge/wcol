@@ -23,6 +23,10 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-reducer-server": ["wcol", "wcol-data", "wcol-exec"],
 };
 
+/** `wcol-exec`'s modules, lowest first. Its tests may use any of them. */
+const EXEC_MODULES = ["program", "kernels", "transport", "tasks", "stream_pool", "ffi"];
+const TEST_FILE = /(?:^|[/\\])(?:tests|testing|fixtures)(?:\.rs$|[/\\])/;
+
 type Metadata = {
   readonly packages: readonly {
     readonly name: string;
@@ -43,15 +47,19 @@ describe("architecture (docs/crate-layout.md)", () => {
     assert.deepEqual(Object.fromEntries(layers), LAYERS);
   });
 
-  it("keeps wcol-exec's kernels free of its tasks, transport and exports", () => {
+  it("has each wcol-exec module use only those below it", () => {
     const src = path.join(rust, "wcol-exec/src");
-    const files = fs.readdirSync(path.join(src, "kernels"), { recursive: true, encoding: "utf8" });
-    const kernels = files.filter((file) => file.endsWith(".rs"));
-    assert.ok(kernels.length > 0, "wcol-exec has no kernels");
-    for (const file of kernels) {
-      const code = fs.readFileSync(path.join(src, "kernels", file), "utf8").replace(/\/\/.*/g, "");
-      const upward = /(?<!std::)\b(?:tasks|transport|ffi)::|(?<!std)::(?:tasks|transport|ffi)\b/.exec(code);
-      assert.equal(upward, null, `kernels/${file} uses ${upward?.[0]}`);
+    const files = fs.readdirSync(src, { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".rs"));
+    for (const [at, module] of EXEC_MODULES.entries()) {
+      const above = EXEC_MODULES.slice(at + 1).join("|");
+      const own = files.filter((file) => (file === `${module}.rs` || file.startsWith(`${module}${path.sep}`)) && !TEST_FILE.test(file));
+      assert.ok(own.length > 0, `wcol-exec has no module ${module}`);
+      if (above === "") continue;
+      const upward = new RegExp(`\\b(?:crate|super)::(?:\\{[^;]*?)?\\b(?:${above})\\b`);
+      for (const file of own) {
+        const code = fs.readFileSync(path.join(src, file), "utf8").replace(/\/\/.*/g, "").split(/#\[cfg\(test\)\]\s+mod \w+ \{/)[0] ?? "";
+        assert.equal(upward.exec(code)?.[0], undefined, `${file} uses a module above its own`);
+      }
     }
   });
 });

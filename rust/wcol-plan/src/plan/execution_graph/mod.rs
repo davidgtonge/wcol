@@ -12,7 +12,7 @@ use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, Finalis
 use wcol_exec::tasks::join::{encode_join_program, JoinProgram};
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_exec::tasks::scan::program::{encode_scan_program, RowSend, ScanOutput, ScanProgram};
-use wcol_exec::transport::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};
+use wcol_exec::transport::ports::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};
 
 /// One node isolate may attach at most this many ingress/egress streams (`createStreamPool`):
 /// a graph that needs more is refused.

@@ -1,6 +1,7 @@
 //! Recursive-descent parser from tokens to the syntax tree.
 
 use super::fold::is_number;
+use super::plan::decimal_literal;
 use super::walk::size;
 use super::*;
 use std::borrow::Cow;
@@ -963,6 +964,10 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 Ok(Expr::Star)
             }
+            TokKind::Ident if quantile_named(self.cur.lex).is_some() && self.calls() => {
+                let aggregate = self.parse_aggregate()?;
+                self.parse_over(aggregate)
+            }
             TokKind::Ident => {
                 let id = self.parse_ident()?;
                 // `DATE '2020-01-02'` is its string cast to a DATE, and so of a TIMESTAMP.
@@ -1067,6 +1072,9 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_aggregate(&mut self) -> PResult<Expr<'a>> {
+        if let Some((of, written)) = quantile_named(self.cur.lex) {
+            return self.parse_quantile(of, written);
+        }
         let func = match self.cur.kind {
             TokKind::KwCount => AggFn::Count,
             TokKind::KwSum => AggFn::Sum,
@@ -1126,6 +1134,11 @@ impl<'a> Parser<'a> {
             });
         }
 
+        self.parse_filtered(func, distinct, arg)
+    }
+
+    /// `func(arg)`, with the FILTER that may follow it.
+    fn parse_filtered(&mut self, func: AggFn, distinct: bool, arg: Expr<'a>) -> PResult<Expr<'a>> {
         let arg = Box::new(match self.eat_ident_word("FILTER")? {
             true => self.parse_filter(arg)?,
             false => arg,
@@ -1135,6 +1148,61 @@ impl<'a> Parser<'a> {
             distinct,
             arg,
         })
+    }
+
+    /// `MEDIAN(x)`, `QUANTILE_CONT(x, f)` or `PERCENTILE_CONT(f) WITHIN GROUP (ORDER BY x)`.
+    fn parse_quantile(&mut self, of: QuantileOf, written: QuantileAs) -> PResult<Expr<'a>> {
+        self.bump()?;
+        self.expect(TokKind::LParen)?;
+        let refused = |at, msg| Err(ParseError { msg, at });
+        if self.cur.kind == TokKind::KwDistinct {
+            return refused(self.cur.start, "DISTINCT only allowed with COUNT");
+        }
+        let half = Fraction { units: 5, scale: 1 };
+        let (arg, fraction, written) = match written {
+            QuantileAs::Median => (self.parse_expr_bp(0)?, half, written),
+            QuantileAs::Call => {
+                let arg = self.parse_expr_bp(0)?;
+                self.expect(TokKind::Comma)?;
+                (arg, self.parse_fraction()?, written)
+            }
+            QuantileAs::WithinGroup | QuantileAs::WithinGroupAsc => {
+                let fraction = self.parse_fraction()?;
+                self.expect(TokKind::RParen)?;
+                self.expect_ident_word("WITHIN")?;
+                self.expect(TokKind::KwGroup)?;
+                self.expect(TokKind::LParen)?;
+                self.expect(TokKind::KwOrder)?;
+                self.expect(TokKind::KwBy)?;
+                let arg = self.parse_expr_bp(0)?;
+                if self.cur.kind == TokKind::KwDesc {
+                    return refused(self.cur.start, "a quantile WITHIN GROUP of a DESC order");
+                }
+                let written = match self.eat(TokKind::KwAsc)? {
+                    true => QuantileAs::WithinGroupAsc,
+                    false => written,
+                };
+                (arg, fraction, written)
+            }
+        };
+        self.expect(TokKind::RParen)?;
+        let quantile = Quantile {
+            of,
+            fraction,
+            written,
+        };
+        self.parse_filtered(AggFn::Quantile(quantile), false, arg)
+    }
+
+    fn parse_fraction(&mut self) -> PResult<Fraction> {
+        let at = self.cur.start;
+        let fraction = decimal_literal(&self.parse_expr_bp(0)?);
+        (fraction.filter(|&(units, scale)| (0..=10i64.pow(scale.into())).contains(&units)))
+            .map(|(units, scale)| Fraction { units, scale })
+            .ok_or(ParseError {
+                msg: "a quantile takes one number from 0 to 1, such as 0.9",
+                at,
+            })
     }
 
     /// `(WHERE p)`, after an aggregate's `FILTER`, as the argument that is NULL on the rows `p`
@@ -1451,4 +1519,19 @@ fn string_value(lex: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(inner)
     }
+}
+
+/// The quantile a call of `name` is, if any.
+fn quantile_named(name: &str) -> Option<(QuantileOf, QuantileAs)> {
+    use {QuantileAs::*, QuantileOf::*};
+    const ALL: [(&str, QuantileOf, QuantileAs); 5] = [
+        ("median", Continuous, Median),
+        ("quantile_cont", Continuous, Call),
+        ("quantile_disc", Discrete, Call),
+        ("percentile_cont", Continuous, WithinGroup),
+        ("percentile_disc", Discrete, WithinGroup),
+    ];
+    (ALL.into_iter())
+        .find(|(own, ..)| own.eq_ignore_ascii_case(name))
+        .map(|(_, of, written)| (of, written))
 }

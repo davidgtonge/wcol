@@ -162,6 +162,11 @@ path = "tests/runtime/row_memory.rs"
 required-features = ["native", "alloc-track-native"]
 
 [[test]]
+name = "quantiles"
+path = "tests/runtime/quantiles.rs"
+required-features = ["native"]
+
+[[test]]
 name = "feature_matrix"
 path = "tests/runtime/feature_matrix.rs"
 

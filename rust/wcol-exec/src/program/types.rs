@@ -78,6 +78,8 @@ pub enum ValueOp {
     NullIf,
     /// `COALESCE`: `left`, or `right` where it is NULL.
     Coalesce,
+    /// `left + right` as an integer, what is past the point dropped.
+    AddWhole,
 }
 
 impl ValueOp {
@@ -85,7 +87,7 @@ impl ValueOp {
     /// quotient is, a ROUND or NULLIF is as its first operand, and any other where either is.
     pub fn floats(self, left: bool, right: bool) -> bool {
         match self {
-            ValueOp::Compare(_) | ValueOp::And | ValueOp::Or => false,
+            ValueOp::Compare(_) | ValueOp::And | ValueOp::Or | ValueOp::AddWhole => false,
             ValueOp::Div => true,
             ValueOp::Round | ValueOp::NullIf => left,
             ValueOp::Add | ValueOp::Sub | ValueOp::Mul | ValueOp::Coalesce => left || right,
@@ -167,6 +169,7 @@ impl Apply {
             (ValueOp::Sub, a, b) => Float(a.float() - b.float()),
             (ValueOp::Mul, a, b) => Float(a.float() * b.float()),
             (ValueOp::Div, a, b) => Float(a.float() / b.float()),
+            (ValueOp::AddWhole, a, b) => Int((a.float() + b.float()) as i128),
             (ValueOp::Round, Int(a), _) => Int(a),
             (ValueOp::Round, Float(x), places) => Float(round(x, places.float())),
             (ValueOp::Compare(op), a, b) => {
@@ -454,6 +457,11 @@ mod tests {
         };
         let overflow = past.eval(|_| Some(Int(i128::MAX)));
         assert_eq!(overflow, Err(wcol_aggregate::agg::AggError::Overflow));
+        let whole = |a, b| eval(ValueOp::AddWhole, Some(Int(a)), Some(Float(b)));
+        assert_eq!(
+            [whole(100, 0.75), whole(-101, 0.25)],
+            [Some(Int(100)), Some(Int(-100))]
+        );
         let round = |x: f64, places| eval(ValueOp::Round, Some(Float(x)), Some(Int(places)));
         assert_eq!(round(2.5, 0), Some(Float(3.0)));
         assert_eq!(round(-2.5, 0), Some(Float(-3.0)));

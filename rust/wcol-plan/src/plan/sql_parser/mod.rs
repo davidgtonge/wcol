@@ -28,6 +28,7 @@ mod order_joins;
 mod over_groups;
 mod parser;
 mod qualify;
+mod quantiles;
 mod ranks;
 #[cfg(feature = "native")]
 mod result_types;

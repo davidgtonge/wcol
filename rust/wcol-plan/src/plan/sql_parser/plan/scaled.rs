@@ -323,7 +323,7 @@ impl Held {
         match op {
             ValueOp::Div => Self::Float,
             ValueOp::Compare(_) | ValueOp::And | ValueOp::Or => Self::Int,
-            ValueOp::Round | ValueOp::NullIf => left,
+            ValueOp::Round | ValueOp::NullIf | ValueOp::AddWhole => left,
             ValueOp::Add | ValueOp::Sub | ValueOp::Mul | ValueOp::Coalesce => match left {
                 Self::Float => left,
                 _ => right,
@@ -366,7 +366,7 @@ impl Groups {
         Operand::Computed(at as u32)
     }
 
-    fn apply(&mut self, op: ValueOp, left: Operand, right: Operand, held: Held) -> Operand {
+    pub fn apply(&mut self, op: ValueOp, left: Operand, right: Operand, held: Held) -> Operand {
         self.add(GroupValue::Apply(Apply { op, left, right }), held)
     }
 
@@ -392,7 +392,7 @@ impl Groups {
 
     /// How `operand` is held. A date's or time's integer is not the value it prints, and a text
     /// is no number: either is refused.
-    fn held(&self, operand: Operand, cols: &Columns<'_, '_>) -> Result<Held, PlanError> {
+    pub fn held(&self, operand: Operand, cols: &Columns<'_, '_>) -> Result<Held, PlanError> {
         let column = |id: Option<u32>| {
             let id = id.ok_or(PlanError::UnknownColumn)?;
             match (cols.kind(id), cols.print(id), cols.ty(id)) {

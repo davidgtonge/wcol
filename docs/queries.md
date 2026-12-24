@@ -208,7 +208,7 @@ WCOL refuses the SQL on the left. The SQL on the right gives the same answer.
 | `RegionID, COUNT(*) FROM hits GROUP BY ALL` | `RegionID, COUNT(*) FROM hits GROUP BY RegionID` |
 | `COUNT(*) FROM hits AS a JOIN hits AS b USING (WatchID)` | `COUNT(*) FROM hits AS a JOIN hits AS b ON a.WatchID = b.WatchID` |
 
-Some things have no other way to write them yet: medians and percentiles, `STDDEV`, `STRING_AGG`, `INTERVAL`, `PIVOT`, `ROLLUP` and recursive queries.
+Some things have no other way to write them yet: `STDDEV`, `STRING_AGG`, `INTERVAL`, `PIVOT`, `ROLLUP` and recursive queries.
 
 ## Differences from DuckDB
 

@@ -53,7 +53,12 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     rows: [
       ["<code>COUNT</code>, <code>SUM</code>, <code>AVG</code>, <code>MIN</code>, <code>MAX</code>, and <code>FILTER (WHERE …)</code>", EVERYWHERE],
       ["<code>COUNT(DISTINCT x)</code> and, of numbers, <code>APPROX_COUNT_DISTINCT</code>", EVERYWHERE, "In the browser, <code>COUNT(DISTINCT x)</code> of one column a query."],
-      ["Medians, percentiles, <code>STDDEV</code>, <code>STRING_AGG</code>", NOWHERE],
+      [
+        "<code>MEDIAN</code>, <code>QUANTILE_CONT</code>, <code>QUANTILE_DISC</code>, and <code>PERCENTILE_CONT</code> and <code>PERCENTILE_DISC</code> <code>WITHIN GROUP</code>",
+        EVERYWHERE,
+        "The different values of one group must fit in memory.",
+      ],
+      ["<code>STDDEV</code>, <code>STRING_AGG</code>", NOWHERE],
     ],
   },
   {

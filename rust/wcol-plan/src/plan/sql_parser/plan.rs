@@ -46,11 +46,9 @@ pub(super) use literal::expr_to_literal;
 pub(super) use output::output_name;
 #[cfg(feature = "iceberg")]
 pub use read_filters::read_filters;
+pub(super) use scaled::literal as decimal_literal;
 #[cfg(feature = "native")]
-pub(super) use {
-    function::expression,
-    scaled::{literal as decimal_literal, result_scale},
-};
+pub(super) use {function::expression, scaled::result_scale};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {

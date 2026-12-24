@@ -12,6 +12,7 @@ use super::constants::constant;
 use super::inline::{grouped, has_window};
 use super::lower::same_name;
 use super::plan::{cast_to, output_name};
+use super::quantiles::{is_between, BETWEEN};
 use super::split::{is_alias, nest};
 use super::walk::{children, children_mut, nested_mut, visit_mut};
 use super::{BinOp, Expr, Ident, Names, OrderItem, Query, SelectItem, Source, Written};
@@ -135,7 +136,7 @@ impl<'a> Groups<'_, 'a> {
                 | Expr::Between { .. } => parts(expr),
                 Expr::Cast { to, .. } => cast_to(*to) == Some(CastTo::Float) && parts(expr),
                 Expr::Call { name, .. } => {
-                    let finalised = ["round", "nullif", "coalesce"];
+                    let finalised = ["round", "nullif", "coalesce", BETWEEN];
                     finalised.iter().any(|f| name.0.eq_ignore_ascii_case(f)) && parts(expr)
                 }
                 _ => false,
@@ -178,7 +179,7 @@ impl<'a> Groups<'_, 'a> {
         if matches!(expr, Expr::Ident(name) if self.hidden(*name, expr)) {
             return None;
         }
-        if self.is_key(expr) || matches!(expr, Expr::Agg { .. }) {
+        if self.is_key(expr) || matches!(expr, Expr::Agg { .. }) || is_between(expr) {
             *expr = Expr::Ident(self.column(expr)?);
             return Some(());
         }
@@ -271,7 +272,7 @@ fn keys<'a>(query: &Written<'a>) -> Option<Vec<Expr<'a>>> {
 }
 
 /// `query`'s GROUP BY, each ordinal in it the SELECT item it counts to, if there is one.
-fn ungrouped_ordinals<'a>(query: &Written<'a>) -> Vec<Expr<'a>> {
+pub(super) fn ungrouped_ordinals<'a>(query: &Written<'a>) -> Vec<Expr<'a>> {
     let item = |at: i64| query.select.get(usize::try_from(at).ok()?.checked_sub(1)?);
     let key = |key: &Expr<'a>| match *key {
         Expr::Int(at) => item(at).map_or_else(|| key.clone(), |item| item.expr.clone()),
@@ -281,7 +282,7 @@ fn ungrouped_ordinals<'a>(query: &Written<'a>) -> Vec<Expr<'a>> {
 }
 
 /// `expr` without the names of the table its columns are named with.
-fn bare<'a>(expr: &Expr<'a>) -> Expr<'a> {
+pub(super) fn bare<'a>(expr: &Expr<'a>) -> Expr<'a> {
     let mut expr = expr.clone();
     visit_mut(&mut expr, &mut |expr| {
         if let Expr::Qualified { column, .. } = *expr {

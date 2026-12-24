@@ -24,6 +24,7 @@ use super::nest_join::{nest_join, rows_apart};
 use super::one_row::one_row;
 use super::over_groups::expressions_apart;
 use super::plan::output_name;
+use super::quantiles::quantiles_counted;
 use super::ranks::ranks;
 use super::scalar::{extremes, groups_apart, scalars, sets_as_exists};
 use super::split::split;
@@ -45,6 +46,7 @@ pub(super) type Ctes<'a> = Vec<(Ident<'a>, Option<Written<'a>>)>;
 /// ranks cut to what their readers keep; the names of the columns it makes up kept in `names`.
 pub fn unnest<'a>(mut query: Written<'a>, names: &'a Names) -> Result<Written<'a>, PlanError> {
     rewrite(&mut query, &Vec::new(), names)?;
+    quantiles_counted(&mut query, names)?;
     expressions_apart(&mut query, names);
     constant_keys(&mut query);
     loop {

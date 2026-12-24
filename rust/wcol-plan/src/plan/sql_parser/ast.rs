@@ -470,6 +470,42 @@ pub enum AggFn {
     Min,
     Max,
     ApproxDistinct,
+    Quantile(Quantile),
+}
+
+/// The value at a place among a group's, in order: [`super::quantiles`] plans it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quantile {
+    pub of: QuantileOf,
+    pub fraction: Fraction,
+    pub written: QuantileAs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantileOf {
+    /// Between the two values around the place, as far as it is between them.
+    Continuous,
+    /// One of the values.
+    Discrete,
+}
+
+/// `units` of 10^-`scale`, from 0 to 1: how much of a group is before a quantile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fraction {
+    pub units: i64,
+    pub scale: u8,
+}
+
+/// How a query writes a quantile, which its column's name follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuantileAs {
+    /// `MEDIAN(x)`
+    Median,
+    /// `QUANTILE_CONT(x, 0.9)`
+    Call,
+    /// `PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY x)`, or with `ASC` after the `x`.
+    WithinGroup,
+    WithinGroupAsc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

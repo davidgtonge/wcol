@@ -2,7 +2,9 @@
 
 use super::columns::find_column;
 use super::{window, Column, Columns, OutputItem, OutputSource};
-use crate::plan::sql_parser::{AggFn, BinOp, Expr, Ident, SelectItem};
+use crate::plan::sql_parser::{
+    AggFn, BinOp, Expr, Fraction, Ident, Quantile, QuantileAs, QuantileOf, SelectItem,
+};
 use std::ops::Range;
 use wcol_exec::program::types;
 use wcol_exec::tasks::finalise::json::Print;
@@ -105,6 +107,7 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
                 AggFn::Min => "min",
                 AggFn::Max => "max",
                 AggFn::ApproxDistinct => "approx_count_distinct",
+                AggFn::Quantile(quantile) => return quantile_name(*quantile, &output_name(arg)),
             };
             let distinct = if *distinct { "DISTINCT " } else { "" };
             format!("{name}({distinct}{})", output_name(arg))
@@ -126,5 +129,26 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
             format!("{}({})", name.0.to_ascii_lowercase(), args.join(", "))
         }
         _ => "?column?".to_string(),
+    }
+}
+
+/// The name of `quantile` of the values named `of`: DuckDB's own function, its fraction with the
+/// digits written.
+fn quantile_name(quantile: Quantile, of: &str) -> String {
+    let name = match quantile.of {
+        QuantileOf::Continuous => "quantile_cont",
+        QuantileOf::Discrete => "quantile_disc",
+    };
+    let Fraction { units, scale } = quantile.fraction;
+    let one = 10i64.pow(scale.into());
+    let digits = match scale {
+        0 => units.to_string(),
+        _ => format!("{}.{:02$}", units / one, units % one, usize::from(scale)),
+    };
+    match quantile.written {
+        QuantileAs::Median => format!("median({of})"),
+        QuantileAs::Call => format!("{name}({of}, {digits})"),
+        QuantileAs::WithinGroup => format!("{name}({digits} ORDER BY {of})"),
+        QuantileAs::WithinGroupAsc => format!("{name}({digits} ORDER BY {of} ASC)"),
     }
 }

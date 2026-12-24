@@ -38,7 +38,7 @@
 //! `bytes_for` counts the old buffer a growing part holds beside its new one.
 //!
 //! [`MAX_FRAME`]: stream::MAX_FRAME
-// Denied, not forbidden, for one exception: the prefetch hint `table::prefetch`.
+// Denied, not forbidden, for one exception: the prefetch hint `table::index::prefetch`.
 #![deny(unsafe_code)]
 
 pub mod agg;

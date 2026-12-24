@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::iceberg_table::tables_named;
+use wcol_remote::concurrent;
 
-use crate::concurrent;
 use crate::lake::{Lake, Table, Version};
 
 /// Tables asked after at once.

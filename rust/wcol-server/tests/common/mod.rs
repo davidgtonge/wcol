@@ -148,6 +148,11 @@ fn object(lake: &Lake, request: &Request, to: &mut TcpStream) -> io::Result<()> 
     let Some(file) = lake.objects.get(&path) else {
         return answer(to, 404, "", 0);
     };
+    // A file here never changes, so its name is its version's.
+    let etag = format!("{file:?}");
+    if (request.headers.get("if-match")).is_some_and(|asked| *asked != etag) {
+        return answer(to, 412, "", 0);
+    }
     let mut file = File::open(file)?;
     let size = file.metadata()?.len();
     lake.asked.lock().unwrap().push((path, range.cloned()));
@@ -165,7 +170,10 @@ fn object(lake: &Lake, request: &Request, to: &mut TcpStream) -> io::Result<()> 
     match range {
         None => answer(to, 200, "", size)?,
         Some(_) => {
-            let range = format!("content-range: bytes {from}-{}/{size}\r\n", end - 1);
+            let range = format!(
+                "etag: {etag}\r\ncontent-range: bytes {from}-{}/{size}\r\n",
+                end - 1
+            );
             answer(to, 206, &range, end - from)?;
         }
     }

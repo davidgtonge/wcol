@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use wcol::file_at::temp_file;
 use wcol_plan::plan::job::IcebergName;
+use wcol_remote::s3::{Config, Credentials, S3};
 use wcol_server::blocks::Blocks;
 use wcol_server::catalog::{self, Catalog};
 use wcol_server::lake::{Lake, Table, S3_REQUESTS};
-use wcol_server::s3::{self, Credentials, S3};
 
 use crate::common::{self, serve};
 
@@ -67,7 +67,7 @@ pub fn client(served: &Arc<common::Lake>, token: &str) -> Lake {
             token: Some(token.into()),
         }),
         S3::new(
-            s3::Config {
+            Config {
                 endpoint: format!("http://{address}/"),
                 region: "auto".into(),
                 credentials: Some(credentials),

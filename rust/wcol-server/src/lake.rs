@@ -9,13 +9,11 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wcol::native_job::{
-    default_scans, footer_range, plan, run_graph_until_stopped, run_job_on, GraphRun, StepTables,
-    TRAILER_BYTES,
-};
+use wcol::native_job::{plan, run_graph_until_stopped, run_job_on, GraphRun, StepTables};
+use wcol::remote::open_parquet;
 use wcol::run_native::{RangeRead, Source, Threads};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_parquet::{plan_footer, Plan};
+use wcol_parquet::Plan;
 use wcol_plan::plan::iceberg_table::{
     read_table, same_in_trino, IcebergTable, MetadataFile, TableRead,
 };
@@ -24,20 +22,19 @@ use wcol_plan::plan::job::{
 };
 use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, TableFile};
+use wcol_remote::concurrent;
+use wcol_remote::s3::{Config, Object, S3};
+use wcol_remote::RemoteFile;
 
 use crate::blocks::{Blocks, Sized};
 use crate::catalog::Catalog;
-use crate::concurrent;
 use crate::kept::Kept;
 use crate::prefetch;
-use crate::s3::{Object, S3};
 
 /// Requests to S3 in flight at once for one query. Each holds a thread that mostly waits.
 const REQUESTS: usize = 64;
 /// The most bytes of one file of a table's metadata.
 const METADATA_FILE_BYTES: u64 = 64 << 20;
-/// What is read of a data file's end at first: most footers whole, so that they take one request.
-const TAIL_BYTES: u64 = 64 << 10;
 /// Requests in flight at once ahead of a query's scans, beside the scans' own.
 const PREFETCHES: usize = 32;
 /// The requests of all queries in flight at once: what one alone may use, and room beside it.
@@ -50,24 +47,10 @@ const WARM_FILES: usize = 1000;
 /// Rows of a scan's batches, as `wcol::query` has them.
 const BATCH_ROWS: u32 = 32_768;
 
-/// A scan mostly waits for S3, so each worker has several to run: against one of 30 ms a request,
-/// four took 40% off seven queries' runs.
-const SCANS_PER_WORKER: usize = 4;
-/// The least memory for each scan past one a worker: a page must fit in a scan's share, and URLs
-/// have pages of 21 MB.
-const SCAN_BYTES: u64 = 64 << 20;
-
-/// The scans of a query on `workers` within `memory` bytes.
-pub fn scans(workers: usize, memory: u64) -> u32 {
-    let most = default_scans(workers.saturating_mul(SCANS_PER_WORKER));
-    let fit = u32::try_from(memory / SCAN_BYTES).unwrap_or(u32::MAX);
-    most.min(fit).max(default_scans(workers))
-}
-
 /// Tables of one catalog, in one store, and what is kept of them between queries.
 pub struct Lake {
     catalog: Catalog,
-    pub s3: S3,
+    pub s3: Arc<S3>,
     pub blocks: Blocks,
     /// The catalog's, once it has said.
     prefix: OnceLock<String>,
@@ -77,16 +60,16 @@ pub struct Lake {
     queries: AtomicU32,
 }
 
+/// A data file as it was when its footer was read.
 struct Footer {
-    /// The file's size.
-    size: u64,
+    file: RemoteFile<Config>,
     plan: Arc<Plan>,
 }
 
 /// A data file as one query's source, read through the lake's blocks.
 struct DataFile<'a> {
     lake: &'a Lake,
-    object: Object,
+    footer: Arc<Footer>,
     sized: Sized,
     query: u32,
 }
@@ -94,16 +77,14 @@ struct DataFile<'a> {
 impl DataFile<'_> {
     fn fetch(&self, bytes: Range<u64>) -> WcolResult<Vec<u8>> {
         let mut fetched = vec![0; (bytes.end - bytes.start) as usize];
-        self.lake
-            .s3
-            .range(&self.object, bytes.start, &mut fetched)?;
+        (self.footer.file).read_exact_at(&mut fetched, bytes.start)?;
         Ok(fetched)
     }
 }
 
 impl fmt::Debug for DataFile<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.object.fmt(f)
+        fmt::Display::fmt(&self.footer.file, f)
     }
 }
 
@@ -182,7 +163,7 @@ impl Lake {
     pub fn new(catalog: Catalog, s3: S3, blocks: Blocks) -> Self {
         Self {
             catalog,
-            s3,
+            s3: Arc::new(s3),
             blocks,
             prefix: OnceLock::new(),
             metadata: Kept::new(KEPT_BYTES),
@@ -256,11 +237,11 @@ impl Lake {
         let planned = clock.lap();
 
         let query = self.queries.fetch_add(1, Ordering::Relaxed);
-        let files: Vec<DataFile> = (files.into_iter().zip(&footers))
+        let files: Vec<DataFile> = (files.iter().zip(footers))
             .map(|(object, footer)| DataFile {
                 lake: self,
-                sized: Sized::new(&object, footer.size),
-                object,
+                sized: Sized::new(object, footer.file.size()),
+                footer,
                 query,
             })
             .collect();
@@ -386,33 +367,12 @@ impl Lake {
         Ok(bytes)
     }
 
-    fn footer(&self, file: &Object) -> WcolResult<Arc<Footer>> {
-        self.footers.get(file.to_string(), || {
-            let footer = self.read_footer(file)?;
-            Ok((plan_bytes(&footer.plan), Arc::new(footer)))
-        })
-    }
-
-    fn read_footer(&self, file: &Object) -> WcolResult<Footer> {
-        let bad = |why: String| WcolError::new(ErrorClass::BadInput, format!("{file}: {why}"));
-        let (size, tail) = self.s3.last(file, TAIL_BYTES)?;
-        let Some((_, trailer)) = tail.split_last_chunk::<{ TRAILER_BYTES as usize }>() else {
-            return Err(bad("not a Parquet file".into()));
-        };
-        let at = footer_range(*trailer, size).map_err(|why| bad(why.to_string()))?;
-        let tail_from = size - tail.len() as u64;
-        let mut rest = Vec::new();
-        let footer = if at.start >= tail_from {
-            &tail[(at.start - tail_from) as usize..(at.end - tail_from) as usize]
-        } else {
-            rest.resize((at.end - at.start) as usize, 0);
-            self.s3.range(file, at.start, &mut rest)?;
-            &rest
-        };
-        let plan = plan_footer(footer, size).map_err(|err| bad(format!("{err:?}")))?;
-        Ok(Footer {
-            size,
-            plan: Arc::new(plan),
+    fn footer(&self, object: &Object) -> WcolResult<Arc<Footer>> {
+        self.footers.get(object.to_string(), || {
+            let (file, plan) = open_parquet(&self.s3, object.clone())?;
+            let bytes = plan_bytes(&plan);
+            let plan = Arc::new(plan);
+            Ok((bytes, Arc::new(Footer { file, plan })))
         })
     }
 }
@@ -499,18 +459,5 @@ impl Clock {
     fn lap(&mut self) -> Duration {
         let now = Instant::now();
         now - std::mem::replace(&mut self.0, now)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::scans;
-
-    #[test]
-    fn scans_are_several_a_worker_where_memory_allows() {
-        assert_eq!(scans(4, 4 << 30), 16);
-        assert_eq!(scans(4, 512 << 20), 8);
-        assert_eq!(scans(4, 256 << 20), 4);
-        assert_eq!(scans(4, 1), 4);
     }
 }

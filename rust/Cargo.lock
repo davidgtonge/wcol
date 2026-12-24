@@ -1367,6 +1367,7 @@ dependencies = [
  "wcol-http",
  "wcol-parquet",
  "wcol-plan",
+ "wcol-remote",
 ]
 
 [[package]]

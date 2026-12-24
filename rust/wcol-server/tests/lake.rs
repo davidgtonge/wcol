@@ -211,6 +211,6 @@ fn says_why_it_cannot_read_a_table_and_never_the_token() {
     refused(
         &client(&Arc::new(gone), TOKEN),
         "events",
-        "storage answered 404",
+        "there is no such file (404",
     );
 }

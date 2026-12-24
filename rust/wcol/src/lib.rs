@@ -26,7 +26,7 @@ pub mod native_job;
 pub mod package;
 pub mod query;
 #[cfg(feature = "remote")]
-mod remote;
+pub mod remote;
 pub mod run_native;
 pub mod usable_memory;
 #[cfg(unix)]

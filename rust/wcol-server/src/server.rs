@@ -27,11 +27,11 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_http::{Connections, Method, Reply, Request};
+use wcol_remote::turns::{Turn, Turns};
 
 use crate::athena::{named_as_athena, Athena};
 use crate::background;
 use crate::lake::{Answer, Lake, Limits, Table};
-use crate::turns::{Turn, Turns};
 use crate::versions::Versions;
 
 /// Each has a thread, and at most one query that runs or waits.
@@ -267,7 +267,7 @@ impl Server {
             "tables": tables,
             "waiting": self.turns.waiting() + self.heavy.waiting(),
             "cache": { "hits": blocks.hits, "unwritten": blocks.unwritten },
-            "s3": { "requests": s3.requests, "bytes": s3.bytes },
+            "s3": { "requests": s3.requests, "bytes": s3.bytes, "repeats": s3.repeats },
         });
         if let Some(beside) = &self.athena {
             let count = |count: &AtomicU64| count.load(Ordering::Relaxed);

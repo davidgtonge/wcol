@@ -19,10 +19,9 @@
 //! - `--cache BYTES`: the most of the disk under `TMPDIR` for blocks of the tables' files. It goes
 //!   with the process.
 //!
-//! The environment says where the tables are: `WCOL_CATALOG_URI`, `WCOL_CATALOG_WAREHOUSE` and
-//! `WCOL_CATALOG_TOKEN` for the catalog; `AWS_REGION`, `AWS_ENDPOINT_URL_S3`, `AWS_ACCESS_KEY_ID`,
-//! `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` for S3, whose requests are not signed without a
-//! key.
+//! `WCOL_CATALOG_URI`, `WCOL_CATALOG_WAREHOUSE` and `WCOL_CATALOG_TOKEN` in the environment say where
+//! the catalog is. S3 and its credentials are found as the AWS tools find them
+//! ([`Config::of_process`]), and requests are not signed without any.
 
 use std::env;
 use std::net::TcpListener;
@@ -31,12 +30,13 @@ use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 
 use wcol::file_at::temp_file;
+use wcol::native_job::remote_scans;
 use wcol::usable_memory::{budget_of, usable_memory};
 use wcol_plan::plan::job::IcebergName;
+use wcol_remote::s3::{Config, S3};
 use wcol_server::blocks::Blocks;
 use wcol_server::catalog::{self, Catalog};
-use wcol_server::lake::{scans, Lake, Limits, Table, KEPT_BYTES, S3_REQUESTS};
-use wcol_server::s3::{self, Credentials, S3};
+use wcol_server::lake::{Lake, Limits, Table, KEPT_BYTES, S3_REQUESTS};
 use wcol_server::server::{Server, Settings};
 
 #[global_allocator]
@@ -213,7 +213,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     };
     let workers = threads.unwrap_or_else(|| available_parallelism().map_or(1, |cores| cores.get()));
     let limits = Limits {
-        scans: scans(workers, memory),
+        scans: remote_scans(workers, memory),
         memory,
         row_cap,
         // Half the cache among them, so that what is fetched is there still when its scan comes
@@ -265,30 +265,12 @@ fn parse_table(table: &str) -> Result<Table, String> {
 
 fn lake(cache: u64) -> Result<Lake, String> {
     let set = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());
-    let region = set("AWS_REGION").unwrap_or_else(|| "us-east-1".into());
-    let endpoint =
-        set("AWS_ENDPOINT_URL_S3").unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
-    let credentials = match (set("AWS_ACCESS_KEY_ID"), set("AWS_SECRET_ACCESS_KEY")) {
-        (Some(access_key_id), Some(secret_access_key)) => Some(Credentials {
-            access_key_id,
-            secret_access_key,
-            session_token: set("AWS_SESSION_TOKEN"),
-        }),
-        (None, None) => None,
-        _ => {
-            return Err("give both AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or neither".into())
-        }
-    };
     let catalog = catalog::Config {
         uri: set("WCOL_CATALOG_URI").ok_or("WCOL_CATALOG_URI is not set")?,
         warehouse: set("WCOL_CATALOG_WAREHOUSE"),
         token: set("WCOL_CATALOG_TOKEN"),
     };
-    let s3 = s3::Config {
-        endpoint,
-        region,
-        credentials,
-    };
+    let s3 = Config::of_process().map_err(|why| why.to_string())?;
     let blocks = temp_file()
         .and_then(|file| Blocks::new(file, cache))
         .map_err(|err| format!("the block cache's file: {err}"))?;

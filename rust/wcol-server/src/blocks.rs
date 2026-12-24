@@ -17,8 +17,8 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use ring::digest;
 use wcol::file_at::{read_exact_at, storage_failed, write_all_at};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_remote::s3::Object;
 
-use crate::s3::Object;
 use crate::s3fifo::S3Fifo;
 
 pub const BLOCK_BYTES: u64 = 256 << 10;
@@ -320,9 +320,9 @@ mod tests {
 
     use wcol::file_at::temp_file;
     use wcol_data::error::WcolResult;
+    use wcol_remote::s3::Object;
 
     use super::{runs, Blocks, Sized, BLOCK_BYTES};
-    use crate::s3::Object;
 
     fn object(name: &str, size: u64) -> Sized {
         Sized::new(&Object::parse(&format!("s3://b/{name}")).unwrap(), size)

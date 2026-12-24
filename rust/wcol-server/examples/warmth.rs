@@ -14,11 +14,12 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 use wcol::file_at::temp_file;
+use wcol::native_job::remote_scans;
 use wcol_plan::plan::job::IcebergName;
+use wcol_remote::s3::{Config, Credentials, S3};
 use wcol_server::blocks::Blocks;
 use wcol_server::catalog::{self, Catalog};
-use wcol_server::lake::{scans, Lake, Limits, Table, S3_REQUESTS};
-use wcol_server::s3::{self, Credentials, S3};
+use wcol_server::lake::{Lake, Limits, Table, S3_REQUESTS};
 
 const WORKERS: usize = 4;
 const MEMORY: u64 = 4 << 30;
@@ -78,7 +79,7 @@ fn ask(lake: &Lake, sql: &str) -> Value {
         },
     };
     let limits = Limits {
-        scans: scans(WORKERS, MEMORY),
+        scans: remote_scans(WORKERS, MEMORY),
         memory: MEMORY,
         row_cap: 0,
         ahead: CACHE / 2,
@@ -101,7 +102,7 @@ fn open(address: &str) -> (Lake, File) {
         warehouse: None,
         token: Some("a-test-token".into()),
     });
-    let config = s3::Config {
+    let config = Config {
         endpoint: format!("http://{address}"),
         region: "auto".into(),
         credentials: Some(Credentials {

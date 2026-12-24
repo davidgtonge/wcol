@@ -93,5 +93,5 @@ impl Catalog {
 
 /// `text` as one part of a path.
 fn encoded(text: &str) -> String {
-    crate::s3::encoded(text).replace('/', "%2F")
+    wcol_remote::s3::encoded(text).replace('/', "%2F")
 }

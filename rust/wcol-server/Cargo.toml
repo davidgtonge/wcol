@@ -10,17 +10,18 @@ publish = false
 workspace = true
 
 [dependencies]
-wcol = { path = "../wcol", default-features = false, features = ["native", "iceberg"] }
+wcol = { path = "../wcol", default-features = false, features = ["iceberg", "remote"] }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec" }
 wcol-http = { path = "../wcol-http" }
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
+wcol-remote = { path = "../wcol-remote" }
 wcol-plan = { path = "../wcol-plan", features = ["native", "iceberg"] }
 mimalloc = "0.1.52"
-# SHA-256 and HMAC, which sign S3 requests: rustls has it built already.
+# SHA-256, which names blocks, and random numbers: rustls has it built already.
 ring = "0.17"
 serde_json = "1"
-# Blocking, as the engine's I/O threads each wait for one read.
+# The catalog's and Athena's requests, each within one time limit. Files are read by `wcol-remote`.
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -9,8 +9,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Number, Value};
 use ureq::{Agent, AgentBuilder};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-
-use crate::sign::hex;
+use wcol_remote::sign::hex;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const ATTEMPTS: u32 = 4;

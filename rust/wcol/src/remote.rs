@@ -104,12 +104,21 @@ fn one_parquet_file(path: &str, wild: &[char]) -> WcolResult<()> {
 
 /// Open Parquet `file` of `client`'s.
 fn parquet<S: Store + 'static>(client: &Arc<Client<S>>, file: S::File) -> WcolResult<OpenFile> {
-    let (file, tail) = RemoteFile::open(client, file, TAIL_BYTES)?;
-    let footer = footer(&file, &tail)?;
+    let (file, footer) = open_parquet(client, file)?;
     Ok(OpenFile {
         read: TableFile::Parquet(Arc::new(footer)),
         from: Place::Elsewhere(Box::new(file)),
     })
+}
+
+/// Parquet `file` of `client`'s as it is now, and its footer.
+pub fn open_parquet<S: Store>(
+    client: &Arc<Client<S>>,
+    file: S::File,
+) -> WcolResult<(RemoteFile<S>, Plan)> {
+    let (file, tail) = RemoteFile::open(client, file, TAIL_BYTES)?;
+    let footer = footer(&file, &tail)?;
+    Ok((file, footer))
 }
 
 /// The footer of `file`, which ends in `tail`.

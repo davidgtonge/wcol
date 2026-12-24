@@ -1,6 +1,6 @@
 /** What one step of a stream pool asks of its host. */
 
-/** `StreamPoolSession::step`'s status bits (`rust/wcol-exec/src/stream_pool.rs`). */
+/** `StreamPoolSession::step`'s status bits (`rust/wcol-exec/src/stream_pool/mod.rs`). */
 const STEP_PROGRESS = 1;
 const STEP_FINISHED = 4;
 const STEP_FAILED = 8;

@@ -3,7 +3,8 @@
 
 use wcol_data::error::{WcolError, WcolResult};
 
-use super::{Driver, StreamPoolSession};
+use super::driver::Driver;
+use super::StreamPoolSession;
 use crate::tasks::iterative::ResidentExec;
 
 impl StreamPoolSession {

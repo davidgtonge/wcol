@@ -7,6 +7,7 @@ use wcol_aggregate::frame::Origin;
 use wcol_aggregate::Reducer;
 
 use super::{config, task_bytes, Merge};
+use crate::stream_pool::StreamPoolSession;
 use crate::tasks::finalise::tail::Tail;
 use crate::tasks::finalise::values::{self, FinalValues, GroupOrder};
 use crate::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
@@ -20,7 +21,6 @@ use crate::testutil::{
     URL, USER,
 };
 use crate::transport::port_budget::Slots;
-use crate::transport::stream_pool::StreamPoolSession;
 use wcol_aggregate::stream::{FrameKind, HEADER_BYTES};
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError};

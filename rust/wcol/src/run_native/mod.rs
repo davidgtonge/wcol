@@ -51,6 +51,9 @@ use crate::alloc_track;
 use crate::file_at::{count_file_pages, read_exact_at, storage_failed};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
+use wcol_exec::stream_pool::{
+    PipelineStats, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
+};
 use wcol_exec::tasks::reduce::frame_bytes;
 use wcol_exec::tasks::reduce::program::SpillTarget;
 use wcol_exec::tasks::{finalise, join, reduce, scan};
@@ -58,9 +61,6 @@ use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{
     decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, RunParts, SPILL_OP_GROW,
     SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
-};
-use wcol_exec::transport::stream_pool::{
-    PipelineStats, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
 use wcol_plan::plan::execution_graph::{
     decode_task_program, ExecutionPlan, ExecutionTask, SlotId, TaskProgram,

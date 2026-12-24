@@ -223,7 +223,7 @@ fn plan_graph(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
         hash_reducers,
         ..
     } = host;
-    let host_stream_cap = wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS as u32;
+    let host_stream_cap = wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32;
     if max_nodes > host_stream_cap {
         return Err(WcolError::new(
             ErrorClass::BadInput,

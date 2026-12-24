@@ -32,7 +32,7 @@ unchanged.
 | 1. Schedule tasks, not operators | Implemented, tested | `Task::run_until_blocked` steps one `StreamPoolSession` (`wcol/src/run_native/mod.rs`); every job test runs whole tasks |
 | 2. One runner, two executors | Implemented, tested | `run_native(exec, sources, Executor, budget, sink)`: `Executor::Single(Order)` (`single.rs`) and `Executor::Threads(Threads)` (`threads.rs`) drive the same `Task::run_until_blocked` through the `Host` trait; `executors()` in `wcol/tests/common/jobs.rs` |
 | 3. Run until blocked, one mutex | Implemented, tested | `threads.rs`: one `Mutex<State>`, a worker takes `Box<Task>` out of `State::tasks`; the park rule in `run_until_blocked`; `NativeError::Stalled` (`tests.rs`, `a_stalled_graph_fails_with_each_tasks_wait`). Fairness measured as idle and lock wait (stage 4); no reservation, affinity or slices |
-| 4. Edges move two buffers | Implemented, tested | `edge.rs` (`edge`, `Out::moves`, `In::moves`, `Item`); pool calls `output_take`, `output_give`, `input_give`, `input_take` (`wcol-exec/src/transport/stream_pool.rs`); `edge/tests.rs` |
+| 4. Edges move two buffers | Implemented, tested | `edge.rs` (`edge`, `Out::moves`, `In::moves`, `Item`); pool calls `output_take`, `output_give`, `input_give`, `input_take` (`wcol-exec/src/stream_pool.rs`); `edge/tests.rs` |
 | 5. A transport of its own | Implemented, tested | `EdgeTransport::Thread`, `CrossSlot::Thread` from a job's `"host": "native"` (`wcol-plan/src/plan/job_plan.rs`, `apply_planner_hints`); `wiring::wire` refuses Durable Object transports; `cross_slot_edges_take_the_configs_transport`, `a_native_plan_moves_edges_between_slots_on_threads`, `graphs_the_ports_cannot_carry_are_refused` |
 | 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::reserve`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_threaded_run_fails_with_reads_in_flight` |
 | 7. Floors at open, each byte once | Implemented, tested | `run_native::check_budget`, `NativeError::OverBudget`; `run_native/memory.rs` reserves every floor before any task opens, but for scans of rows that take turns, and grants the rest (`floors_over_the_budget_open_nothing`, `a_growth_is_granted_whole_or_refused`); a reducer's floor is its opening table, its spill block and two merge blocks. Outstanding: process memory is not checked against the budget |
@@ -109,7 +109,7 @@ The v2 host makes that small:
 
 Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-12-06):
 
-- **`StreamPoolSession`** (`wcol-exec/src/transport/stream_pool.rs`):
+- **`StreamPoolSession`** (`wcol-exec/src/stream_pool.rs`):
   - **Ports:** up to 128 input and 128 output (`MAX_STREAM_INPUT_PORTS`,
     `MAX_STREAM_OUTPUT_PORTS`). An input port's slot is `Empty`, `Free`, `Full` or `Lent`.
   - **Input on Workers:** `input_ptr`, `input_free`, `input_commit`, `input_end` and

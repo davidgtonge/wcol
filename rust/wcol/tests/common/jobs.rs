@@ -13,11 +13,9 @@ use std::time::Duration;
 use wcol::native_job::{self, run_job, NativeTable};
 use wcol::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_data::error::{WcolError, WcolResult};
+use wcol_exec::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_SPILL_EXEC};
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::spill::{RunParts, SPILL_OP_GROW};
-use wcol_exec::transport::stream_pool::{
-    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_SPILL_EXEC,
-};
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::job::{source_type, PlannerHints};

@@ -5,6 +5,9 @@ edition = "2021"
 description = "WCOL as a Python extension module: the native half of the `wcol` Python package (python/)"
 license = "MIT"
 
+[lints]
+workspace = true
+
 [lib]
 crate-type = ["cdylib"]
 # A test of it would link Python itself: python/tests has them, over the built package.

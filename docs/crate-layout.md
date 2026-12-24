@@ -75,16 +75,17 @@ presence, integers, floats, dictionary ids), not how the engine stores columns.
 **tasks call kernels; kernels never call tasks.** A kernel knows nothing of the stream pool, the
 graph, transport or the host, and is tested without them.
 
-`tests/architecture.test.ts` fails on a crate dependency not laid out here, and on a kernel that
-uses `tasks`, `transport` or `ffi`.
+`tests/architecture.test.ts` fails on a crate dependency not laid out here, and on a
+`wcol-exec` module that uses one above it. The modules, highest first:
 
 ```text
 wcol-exec/src/
-  tasks/      scan/ reduce/ finalise/ page_copy/ iterative/   state, events, actions
-  kernels/    project.rs sort.rs topk.rs range.rs kmeans.rs   borrowed in, caller-owned out
-  program/    the task programs and their wire
-  transport/  ports, frames on edges, the spill protocol
-  ffi/        the exports, which each Wasm build selects
+  ffi/            the exports, which each Wasm build selects
+  stream_pool.rs  one task's session with its host, which steps every kind of task
+  tasks/          scan/ reduce/ finalise/ page_copy/ iterative/   state, events, actions
+  transport/      ports, frames on edges, the spill protocol
+  kernels/        project.rs sort.rs topk.rs range.rs kmeans.rs   borrowed in, caller-owned out
+  program/        the task programs and their wire
 ```
 
 The exact directories matter less than the rule. Output encoders follow it too: the JSON writer

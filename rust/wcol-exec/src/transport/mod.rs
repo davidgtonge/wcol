@@ -1,6 +1,6 @@
-//! The stream pool's mailboxes and ports, the buffer each port gets, and the spill protocol a
-//! task speaks to its host.
+//! What a task and its host move bytes through: the stream pool's ports, the buffer each port
+//! gets, and the spill protocol. It knows no task.
 
 pub mod port_budget;
+pub mod ports;
 pub mod spill;
-pub mod stream_pool;

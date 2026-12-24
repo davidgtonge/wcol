@@ -15,13 +15,13 @@ use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::program::stream_program::plan_operator;
 use crate::program::types::AggKind;
+use crate::stream_pool::{StreamPoolSession, STEP_FAILED};
 use crate::tasks::reduce::program::{decode_hash_reducer_program, HashReducerProgram, SpillTarget};
 use crate::testutil::{
     self, agg, assert_golden, catalog, groups_of, scan, scans, wcs_frames, KeyPart, Query,
     SpillHost, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,
 };
 use crate::transport::spill::{RunParts, RUN_PART_BYTES};
-use crate::transport::stream_pool::{StreamPoolSession, STEP_FAILED};
 
 #[derive(Clone, Copy)]
 struct Run {

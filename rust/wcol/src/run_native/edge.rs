@@ -35,7 +35,7 @@ use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 
-use wcol_exec::transport::stream_pool::{Origin, StreamPoolSession};
+use wcol_exec::stream_pool::{Origin, StreamPoolSession};
 
 /// What an edge's full queue carries, in order: each published buffer with the bytes it holds,
 /// then the stream's end, `Absent` when it carried none.

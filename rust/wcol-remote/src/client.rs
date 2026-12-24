@@ -13,6 +13,7 @@ use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::addresses::Addresses;
+use crate::concurrent;
 use crate::turns::Turns;
 
 /// How long the hosts' addresses are used before they are looked up again, as a store may move.
@@ -191,6 +192,12 @@ impl<S: Store> Client<S> {
         self.attempts(file, Part::Range { offset, length }, version, |response| {
             Ok(response.into_reader().read_exact(buf)?)
         })
+    }
+
+    /// Have `count` connections open, by as many requests at once for a byte of `file`: each takes
+    /// one that is open, or opens one.
+    pub fn connect(&self, file: &S::File, count: usize) -> WcolResult<()> {
+        concurrent::map(&vec![(); count], count, |()| self.range(file, 0, &mut [0])).map(drop)
     }
 
     /// `file`'s version, and its last `length` bytes, or all of them if it has fewer.

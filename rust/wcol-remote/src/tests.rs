@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -107,6 +107,19 @@ fn a_file_is_read_whole_by_its_end_and_by_ranges() {
         bytes: 20 + 20 + 3 + 20 + 4,
     };
     assert_eq!(s3.usage(), usage);
+}
+
+/// The server answers none before all have asked, so they are on as many connections.
+#[test]
+fn connections_are_opened_at_once() {
+    let all = Barrier::new(4);
+    let s3 = s3(true, move |request| {
+        all.wait();
+        Reply::bytes(request, FILE, "\"1\"")
+    });
+    s3.connect(&object(), 4).unwrap();
+    let (requests, bytes) = (4, 4);
+    assert_eq!(s3.usage(), Usage { requests, bytes });
 }
 
 /// What arrives is what was signed: the server signs its headers again.

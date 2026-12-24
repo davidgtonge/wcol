@@ -193,6 +193,19 @@ fn a_connection_that_drops_or_goes_quiet_is_asked_again() {
     assert_eq!(class, ErrorClass::Retryable);
     assert!(why.contains("gave nothing for"), "{why}");
 
+    // Quiet only once it has answered, so on a connection that is used again.
+    let answered = AtomicU32::new(0);
+    let quiet = at(move |request| {
+        if answered.fetch_add(1, Ordering::SeqCst) > 0 {
+            thread::sleep(Duration::from_secs(60));
+        }
+        Reply::bytes(request, FILE, "\"1\"")
+    });
+    web.last(&quiet, 2).unwrap();
+    let (class, why) = failure(web.last(&quiet, 2));
+    assert_eq!(class, ErrorClass::Retryable);
+    assert!(why.contains("gave nothing for"), "{why}");
+
     // Nothing listens there any more.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let gone = Address::parse(&format!("http://{}/a", listener.local_addr().unwrap())).unwrap();

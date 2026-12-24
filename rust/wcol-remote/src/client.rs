@@ -5,10 +5,13 @@ use std::io::{self, Read};
 use std::net::ToSocketAddrs;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use ureq::{Agent, AgentBuilder, ErrorKind, Response, Transport};
+use ureq::tls::{RootCerts, TlsConfig};
+use ureq::unversioned::transport::DefaultConnector;
+use ureq::{Agent, Timeout};
 use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
@@ -20,6 +23,13 @@ use crate::turns::Turns;
 const ADDRESSES_FRESH: Duration = Duration::from_secs(30);
 /// The most of a refusal's body that is read for its reason.
 const REASON_BYTES: u64 = 4 << 10;
+/// A connection's buffers: of what comes, a TLS record, and of what is sent, a request, whose
+/// session token may have some thousands of bytes. Each has two of both with TLS, outside any
+/// query's budget.
+const RECEIVE_BYTES: usize = 16 << 10;
+const SEND_BYTES: usize = 16 << 10;
+
+type Response = ureq::http::Response<ureq::Body>;
 
 /// Where files are, and how a request for one is made.
 pub trait Store: Send + Sync {
@@ -128,18 +138,37 @@ enum Failed {
 impl<S: Store> Client<S> {
     /// Asks for at most `at_once` things at a time, and keeps as many connections open.
     pub(crate) fn with(store: S, at_once: usize, patience: Patience) -> Self {
-        let agent = AgentBuilder::new()
+        #[expect(
+            deprecated,
+            reason = "it lacks post-quantum key exchange, and what has it is a second, larger library"
+        )]
+        let ring = rustls::crypto::ring::default_provider();
+        let tls = TlsConfig::builder()
+            .unversioned_rustls_crypto_provider(Arc::new(ring))
+            .root_certs(RootCerts::WebPki);
+        let config = Agent::config_builder()
             .user_agent("wcol")
+            .tls_config(tls.build())
+            .proxy(None)
             .max_idle_connections(at_once)
             .max_idle_connections_per_host(at_once)
-            .timeout_connect(patience.connect)
-            .timeout_read(patience.read)
-            // Those of `Store::REDIRECTS` are followed here, where each address is looked at.
-            .redirects(0)
-            .resolver(Addresses::new(ADDRESSES_FRESH, |host: &str| {
-                Ok(host.to_socket_addrs()?.collect())
-            }))
+            // One is looked at before it is used again, and closed if its server closed it.
+            .max_idle_age(Duration::MAX)
+            .input_buffer_size(RECEIVE_BYTES)
+            .output_buffer_size(SEND_BYTES)
+            .timeout_connect(Some(patience.connect))
+            .timeout_per_read(Some(patience.read))
+            .timeout_per_write(Some(patience.read))
+            // A refusal's body says why, and `Store::REDIRECTS` are followed here, where each
+            // address is looked at.
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
             .build();
+        let addresses = Addresses::new(ADDRESSES_FRESH, |host: &str| {
+            Ok(host.to_socket_addrs()?.collect())
+        });
+        let agent = Agent::with_parts(config, DefaultConnector::default(), addresses);
         Self {
             store,
             agent,
@@ -161,7 +190,7 @@ impl<S: Store> Client<S> {
     pub fn whole(&self, file: &S::File, most: u64) -> WcolResult<Vec<u8>> {
         let bytes = self.attempts(file, Part::Whole, None, |response| {
             let mut bytes = Vec::new();
-            let mut body = response.into_reader().take(most + 1);
+            let mut body = response.into_body().into_reader().take(most + 1);
             body.read_to_end(&mut bytes)?;
             Ok(bytes)
         })?;
@@ -190,7 +219,7 @@ impl<S: Store> Client<S> {
         }
         let length = buf.len() as u64;
         self.attempts(file, Part::Range { offset, length }, version, |response| {
-            Ok(response.into_reader().read_exact(buf)?)
+            Ok(response.into_body().into_reader().read_exact(buf)?)
         })
     }
 
@@ -205,7 +234,7 @@ impl<S: Store> Client<S> {
         self.attempts(file, Part::Last(length), None, |response| {
             let version = Version::of(&response)?;
             let mut bytes = vec![0; length.min(version.size) as usize];
-            response.into_reader().read_exact(&mut bytes)?;
+            response.into_body().into_reader().read_exact(&mut bytes)?;
             Ok((version, bytes))
         })
     }
@@ -256,7 +285,7 @@ impl<S: Store> Client<S> {
             headers.extend(range.clone().map(|range| ("range", range)));
             let headers = self.store.headers(&url, headers);
             let response = self.send(&url, &headers)?;
-            match response.status() {
+            match response.status().as_u16() {
                 301 | 302 | 303 | 307 | 308 if S::REDIRECTS > 0 => url = moved(&url, &response)?,
                 _ => return self.checked(response, part, version),
             }
@@ -266,14 +295,12 @@ impl<S: Store> Client<S> {
     }
 
     fn send(&self, url: &Url, headers: &Headers) -> Result<Response, Failed> {
-        let request = self.agent.request_url("GET", url);
-        let request =
-            (headers.iter()).fold(request, |request, (name, value)| request.set(name, value));
+        let request = self.agent.get(url.as_str());
+        let request = (headers.iter()).fold(request, |request, (name, value)| {
+            request.header(*name, value)
+        });
         self.requests.fetch_add(1, Ordering::Relaxed);
-        match request.call() {
-            Ok(response) | Err(ureq::Error::Status(_, response)) => Ok(response),
-            Err(ureq::Error::Transport(err)) => Err(unanswered(&err, &self.patience)),
-        }
+        (request.call()).map_err(|err| unanswered(err, &self.patience))
     }
 
     /// `response`, if it gives `part` of a file and it is still `version`.
@@ -283,9 +310,9 @@ impl<S: Store> Client<S> {
         part: Part,
         version: Option<&Version>,
     ) -> Result<Response, Failed> {
-        let given = match (response.status(), part) {
+        let given = match (response.status().as_u16(), part) {
             (200, Part::Whole) => {
-                let length = response.header("content-length");
+                let length = header(&response, "content-length");
                 length.and_then(|length| length.parse().ok()).unwrap_or(0)
             }
             (206, Part::Range { .. } | Part::Last(_)) => {
@@ -353,11 +380,11 @@ impl Version {
             let why = "its server gives a part of it without saying how large it is";
             Failed::Lasting(ErrorClass::Refused, why.into())
         })?;
-        let header = |name| response.header(name).map(str::to_owned);
-        let modified = || header("last-modified").map(Stamp::Modified);
+        let given = |name| header(response, name).map(str::to_owned);
+        let modified = || given("last-modified").map(Stamp::Modified);
         Ok(Self {
             size,
-            stamp: header("etag").map(Stamp::ETag).or_else(modified),
+            stamp: given("etag").map(Stamp::ETag).or_else(modified),
         })
     }
 
@@ -377,11 +404,11 @@ impl Version {
 
 impl Refusal {
     fn of(response: Response) -> Self {
-        let status = response.status();
-        let region = response.header("x-amz-bucket-region").and_then(word);
+        let status = response.status().as_u16();
+        let region = header(&response, "x-amz-bucket-region").and_then(word);
         let mut body = Vec::new();
         // What of it cannot be read is a reason not known.
-        let _ = (response.into_reader().take(REASON_BYTES)).read_to_end(&mut body);
+        let _ = (response.into_body().into_reader().take(REASON_BYTES)).read_to_end(&mut body);
         let body = String::from_utf8_lossy(&body);
         Self {
             status,
@@ -412,7 +439,12 @@ impl Refusal {
 /// A body's failure: what was read of it is read again.
 impl From<io::Error> for Failed {
     fn from(err: io::Error) -> Self {
-        Self::Passing(format!("its server stopped answering: {err}"))
+        let why = match ureq::Error::from(err) {
+            ureq::Error::Io(err) => format!(": {err}"),
+            ureq::Error::Timeout(_) => " in the middle of it".into(),
+            _ => String::new(),
+        };
+        Self::Passing(format!("its server stopped answering{why}"))
     }
 }
 
@@ -427,31 +459,40 @@ fn changed() -> Failed {
     Failed::Lasting(ErrorClass::Retryable, why.into())
 }
 
-/// Why no answer came. ureq's own text for it names the URL, whose query may be a signature.
-fn unanswered(err: &Transport, patience: &Patience) -> Failed {
-    let cause = std::error::Error::source(err).and_then(|cause| cause.downcast_ref::<io::Error>());
-    let because = cause.map_or(String::new(), |cause| format!(": {cause}"));
-    match (err.kind(), cause.map(io::Error::kind)) {
-        // What rustls refuses: a certificate, or an answer that is not TLS.
-        (_, Some(io::ErrorKind::InvalidData)) => {
-            let why = format!("no secure connection to its server{because}");
-            Failed::Lasting(ErrorClass::BadInput, why)
+/// Why no answer came. What ureq says of itself may name the URL, whose query may be a signature.
+fn unanswered(err: ureq::Error, patience: &Patience) -> Failed {
+    use io::ErrorKind::{ConnectionRefused, HostUnreachable, InvalidData, NetworkUnreachable};
+    let unreachable = |why: String| Failed::Passing(format!("no connection to its server{why}"));
+    // What rustls refuses: a certificate, or an answer that is not TLS.
+    let insecure = |why: &dyn fmt::Display| {
+        let why = format!("no secure connection to its server: {why}");
+        Failed::Lasting(ErrorClass::BadInput, why)
+    };
+    match err {
+        ureq::Error::Rustls(err) => insecure(&err),
+        ureq::Error::Io(err) => match err.kind() {
+            InvalidData => insecure(&err),
+            ConnectionRefused | HostUnreachable | NetworkUnreachable => {
+                unreachable(format!(": {err}"))
+            }
+            _ => Failed::Passing(format!("no answer from its server: {err}")),
+        },
+        ureq::Error::Timeout(Timeout::Connect) => {
+            unreachable(format!(" in {:?}", patience.connect))
         }
-        (ErrorKind::Dns, _) => Failed::Passing(format!("its host is not found{because}")),
-        (ErrorKind::ConnectionFailed, _) => {
-            Failed::Passing(format!("no connection to its server{because}"))
-        }
-        (_, Some(io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)) => {
+        ureq::Error::Timeout(_) => {
             Failed::Passing(format!("its server gave nothing for {:?}", patience.read))
         }
-        (kind, _) => Failed::Passing(format!("no answer from its server ({kind}){because}")),
+        ureq::Error::ConnectionFailed => unreachable(String::new()),
+        ureq::Error::HostNotFound => Failed::Passing("its host is not found".into()),
+        _ => Failed::Passing("no answer from its server that is HTTP".into()),
     }
 }
 
 /// Where `response`, to a request of `from`, says to ask instead.
 fn moved(from: &Url, response: &Response) -> Result<Url, Failed> {
     let refused = |why: &str| Failed::Lasting(ErrorClass::Refused, why.into());
-    let to = response.header("location");
+    let to = header(response, "location");
     let to = to.and_then(|to| from.join(to).ok());
     let to = to.ok_or_else(|| refused("it was redirected to no address"))?;
     match (from.scheme(), to.scheme()) {
@@ -478,9 +519,13 @@ fn host(url: &Url) -> String {
     }
 }
 
+fn header<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
+    response.headers().get(name)?.to_str().ok()
+}
+
 /// The bytes that `response` gives of a file, and the file's size.
 fn content_range(response: &Response) -> Option<(Range<u64>, u64)> {
-    let range = response.header("content-range")?.strip_prefix("bytes ")?;
+    let range = header(response, "content-range")?.strip_prefix("bytes ")?;
     let (range, size) = range.split_once('/')?;
     let (first, last) = range.split_once('-')?;
     let end = last.parse::<u64>().ok()?.checked_add(1)?;

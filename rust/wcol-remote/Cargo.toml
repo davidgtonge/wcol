@@ -12,9 +12,10 @@ workspace = true
 wcol-data = { path = "../wcol-data" }
 # SHA-256 and HMAC, which sign S3 requests: rustls has it built already.
 ring = "0.17"
-# Blocking, as the engine's I/O threads each wait for one read.
-ureq = { version = "2.12", default-features = false, features = ["tls"] }
-# ureq's own.
+# Blocking, as the engine's I/O threads each wait for one read. Its resolver is of what it does not
+# promise to keep between minor versions. With ring, as rustls would else bring a second library for the same.
+ureq = { version = "~3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 url = "2"
 # This version has no Unicode tables, which later ones take from two dozen crates: a host whose name
 # is not ASCII is given as DNS has it (`xn--...`).

@@ -4,12 +4,17 @@
 //! some unanswered, and a system asks again only after 5 s, for which the query then waited.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ureq::Resolver;
+use ureq::config::Config;
+use ureq::http::Uri;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::NextTimeout;
+use ureq::Error;
 
 /// The addresses of hosts, by `look_up`, which are looked up again when `fresh` has passed.
 pub struct Addresses<F> {
@@ -42,11 +47,37 @@ impl Found {
     }
 }
 
+impl<F> fmt::Debug for Addresses<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Addresses(fresh for {:?})", self.fresh)
+    }
+}
+
 impl<F> Resolver for Addresses<F>
 where
-    F: Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync,
+    F: Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
 {
-    fn resolve(&self, host: &str) -> io::Result<Vec<SocketAddr>> {
+    fn resolve(&self, uri: &Uri, _: &Config, _: NextTimeout) -> Result<ResolvedSocketAddrs, Error> {
+        let host = (uri.scheme().zip(uri.authority()))
+            .and_then(|(scheme, authority)| DefaultResolver::host_and_port(scheme, authority));
+        let mut found = self.empty();
+        let host = host.ok_or(Error::HostNotFound)?;
+        for address in self.of(&host).map_err(|_| Error::HostNotFound)? {
+            // It holds so many, and the first that answers is used.
+            if found.try_push(address).is_err() {
+                break;
+            }
+        }
+        match found.is_empty() {
+            true => Err(Error::HostNotFound),
+            false => Ok(found),
+        }
+    }
+}
+
+impl<F: Fn(&str) -> io::Result<Vec<SocketAddr>>> Addresses<F> {
+    /// The addresses of `host`, which is with its port.
+    fn of(&self, host: &str) -> io::Result<Vec<SocketAddr>> {
         let mut found = self.found.lock().unwrap();
         let Some(old) = found.get_mut(host) else {
             // The others wait for this one's.
@@ -76,8 +107,6 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use ureq::Resolver;
-
     use super::Addresses;
 
     #[test]
@@ -88,7 +117,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
             Ok(vec![([127, 0, 0, 1], port).into()])
         });
-        let port = |host| addresses.resolve(host).unwrap()[0].port();
+        let port = |host| addresses.of(host).unwrap()[0].port();
         thread::scope(|scope| {
             for _ in 0..16 {
                 scope.spawn(|| assert_eq!(port("lake:443"), 0));
@@ -107,7 +136,7 @@ mod tests {
                 port => Ok(vec![([127, 0, 0, 1], port).into()]),
             }
         });
-        let ports = [(); 4].map(|()| addresses.resolve("lake:443").unwrap()[0].port());
+        let ports = [(); 4].map(|()| addresses.of("lake:443").unwrap()[0].port());
         assert_eq!(ports, [0, 1, 1, 3]);
     }
 }

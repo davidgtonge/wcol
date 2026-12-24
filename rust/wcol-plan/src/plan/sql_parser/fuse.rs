@@ -36,6 +36,7 @@ impl<'a> Branch<'a> {
             alias,
             where_,
             group_by: mut keys,
+            sets,
             mut having,
             qualify,
             mut order_by,
@@ -47,7 +48,7 @@ impl<'a> Branch<'a> {
         };
         let cut = limit.is_some() || offset.is_some();
         let ordinal = keys.iter().any(|key| matches!(key, Expr::Int(_)));
-        if cut || ordinal || qualify.is_some() || !from.with.is_empty() {
+        if cut || ordinal || !sets.is_empty() || qualify.is_some() || !from.with.is_empty() {
             return None;
         }
         if distinct {

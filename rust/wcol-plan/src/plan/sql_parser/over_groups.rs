@@ -28,7 +28,7 @@ pub(super) fn expressions_apart<'a>(query: &mut Written<'a>, names: &'a Names) {
 }
 
 /// `query`'s groups, its keys and aggregates, nested in the row query that computes its SELECT
-/// list, its ORDER BY, and a HAVING the finaliser does not compute, as a WHERE. Its LIMIT cuts
+/// list, its ORDER BY, and a HAVING the finaliser does not compute, or of no key, as a WHERE. Its LIMIT cuts
 /// the groups where their order alone decides which it keeps. `None` where the finaliser
 /// computes them all, or they read no group.
 fn apart<'a>(query: &Written<'a>, names: &'a Names) -> Option<Written<'a>> {
@@ -44,9 +44,10 @@ fn apart<'a>(query: &Written<'a>, names: &'a Names) -> Option<Written<'a>> {
         names,
     };
     let having = (query.having.clone()).map(|having| groups.spelled_out(having));
+    // The finaliser keeps groups by their keys: one without a key is its reader's to keep.
     let kept = having
         .as_ref()
-        .is_none_or(|having| groups.finalised(having));
+        .is_none_or(|having| !query.group_by.is_empty() && groups.finalised(having));
     // Beside keys a constant is one more of them ([`super::constants`]), which an aggregate's one
     // group, there even of no rows, cannot have.
     let selected = |item: &SelectItem<'a>| match constant(&item.expr) {
@@ -281,7 +282,7 @@ fn ungrouped_ordinals<'a>(query: &Written<'a>) -> Vec<Expr<'a>> {
 }
 
 /// `expr` without the names of the table its columns are named with.
-fn bare<'a>(expr: &Expr<'a>) -> Expr<'a> {
+pub(super) fn bare<'a>(expr: &Expr<'a>) -> Expr<'a> {
     let mut expr = expr.clone();
     visit_mut(&mut expr, &mut |expr| {
         if let Expr::Qualified { column, .. } = *expr {

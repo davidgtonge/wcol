@@ -95,3 +95,44 @@ fn a_column_two_tables_have_is_refused() {
     let err = qualify(&mut query, &tables(), &names).unwrap_err();
     assert!(err.to_string().contains("two tables"), "{err}");
 }
+
+/// A USING is the equality of its column on both sides, which is the left side's where the query
+/// names it alone, a RIGHT JOIN's the side whose rows it keeps.
+#[test]
+fn a_using_is_an_equality_of_both_sides() {
+    qualifies(
+        "SELECT both, x FROM a JOIN b USING (both) WHERE both = 1",
+        "SELECT a.both, a.x FROM a JOIN b ON a.both = b.both WHERE a.both = 1",
+    );
+    qualifies(
+        "SELECT both FROM a RIGHT JOIN b USING (both)",
+        "SELECT b.both FROM a RIGHT JOIN b ON b.both = a.both",
+    );
+    qualifies(
+        "SELECT y FROM a JOIN b USING (both) JOIN (SELECT z AS both, ck FROM c) d USING (both)",
+        "SELECT b.y FROM a JOIN b ON a.both = b.both \
+         JOIN (SELECT z AS both, ck FROM c) d ON a.both = d.both",
+    );
+    for sql in [
+        // Either side's: DuckDB takes the one that is not NULL.
+        "SELECT both FROM a FULL JOIN b USING (both)",
+        "SELECT x FROM a JOIN b USING (y)",
+        "SELECT z FROM a JOIN b ON ak = bk JOIN c USING (both)",
+    ] {
+        let mut query = parse_query(sql).unwrap();
+        let refused = qualify(&mut query, &tables(), &Names::default());
+        assert!(matches!(refused, Err(PlanError::Invalid(_))), "{sql}");
+    }
+}
+
+/// A key of several sets is the item its position or alias names, but a column of the name first.
+#[test]
+fn a_key_of_a_grouping_set_is_what_it_names() {
+    qualifies(
+        "SELECT x + 1 AS n, ak AS x, COUNT(*) FROM a GROUP BY CUBE (n, 2, x)",
+        "SELECT x + 1 AS n, ak AS x, COUNT(*) FROM a GROUP BY CUBE (x + 1, ak, x)",
+    );
+    let mut query = parse_query("SELECT x FROM a GROUP BY ROLLUP (2)").unwrap();
+    let refused = qualify(&mut query, &tables(), &Names::default());
+    assert!(matches!(refused, Err(PlanError::Invalid(_))));
+}

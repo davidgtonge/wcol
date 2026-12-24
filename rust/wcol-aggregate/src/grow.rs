@@ -187,6 +187,8 @@ fn held_at(r: &Reducer, part: Part, to: usize, full: bool) -> Result<usize, Conf
 /// before the row applies again. Were it left narrow, a group whose parts each fit it but whose
 /// sum does not would spill each time they meet, and a rebuild would split their partition
 /// until its hash ran out.
+///
+/// [`Consumed::Narrow`]: crate::table::Consumed::Narrow
 pub(crate) fn ask_to_widen(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     if r.table.is_empty() {
         return refit(r, w);

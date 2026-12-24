@@ -757,7 +757,9 @@ fn a_table_alias_and_columns_named_with_a_table() {
         "SELECT COUNT(*) FROM hits AS",
         "SELECT a.b.c FROM t",
         "SELECT COUNT(*) FROM hits h k",
-        "SELECT h.* FROM hits h",
+        "SELECT h.* AS c FROM hits h",
+        "SELECT * c FROM hits h",
+        "SELECT main.h.* FROM hits h",
     ] {
         assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
     }
@@ -1011,7 +1013,8 @@ fn parse_joins() {
         assert_eq!((join.kind, join.left.alias), (kind, None));
     }
     // A RIGHT JOIN is a LEFT one, its sides swapped.
-    let swapped = joined("SELECT x FROM u LEFT JOIN t a ON t.k = u.k");
+    let mut swapped = joined("SELECT x FROM u LEFT JOIN t a ON t.k = u.k");
+    swapped.swapped = true;
     for word in ["RIGHT", "RIGHT OUTER"] {
         let sql = format!("SELECT x FROM t a {word} JOIN u ON t.k = u.k");
         let Source::Join(join) = parse_sql_v0(&sql).unwrap().from.source else {

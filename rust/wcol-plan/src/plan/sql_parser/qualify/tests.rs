@@ -95,3 +95,112 @@ fn a_column_two_tables_have_is_refused() {
     let err = qualify(&mut query, &tables(), &names).unwrap_err();
     assert!(err.to_string().contains("two tables"), "{err}");
 }
+
+/// A `*` of a JOIN is every column of its tables, in the order they are written, and `t.*` those
+/// of `t`; of a SEMI JOIN, of its left side alone.
+#[test]
+fn a_star_of_a_join_is_its_columns() {
+    for (stars, columns) in [
+        (
+            "* FROM a JOIN b ON ak = bk",
+            "a.ak, a.x, a.both, b.bk, b.y, b.both FROM a JOIN b ON a.ak = b.bk",
+        ),
+        (
+            "* FROM a RIGHT JOIN c ON ak = ck",
+            "a.ak, a.x, a.both, c.ck, c.z FROM a RIGHT JOIN c ON a.ak = c.ck",
+        ),
+        (
+            "* FROM a RIGHT JOIN c ON ak = ck JOIN (SELECT bk FROM b) d ON bk = ck",
+            "a.ak, a.x, a.both, c.ck, c.z, d.bk FROM a RIGHT JOIN c ON a.ak = c.ck \
+             JOIN (SELECT bk FROM b) d ON d.bk = c.ck",
+        ),
+        (
+            "* FROM c SEMI JOIN b ON ck = bk",
+            "c.ck, c.z FROM c SEMI JOIN b ON c.ck = b.bk",
+        ),
+        (
+            "z, T.*, 1 AS one FROM a t, c",
+            "c.z, t.ak, t.x, t.both, 1 AS one FROM a t, c",
+        ),
+        (
+            "d.*, a.x FROM a JOIN (SELECT * FROM c) d (n) ON ak = n",
+            "d.n, d.z, a.x FROM a JOIN (SELECT * FROM c) d (n) ON a.ak = d.n",
+        ),
+    ] {
+        qualifies(&format!("SELECT {stars}"), &format!("SELECT {columns}"));
+    }
+}
+
+/// `t.*` of the one table a query reads is `*`, and either is its columns where the query groups
+/// by them or counts to them.
+#[test]
+fn a_star_of_one_table_stays_one() {
+    for (stars, columns) in [
+        ("SELECT a.*, x + 1 FROM a", "SELECT *, x + 1 FROM a"),
+        ("SELECT t.* FROM a t", "SELECT * FROM a t"),
+        (
+            "WITH w AS (SELECT x FROM a) SELECT w.* FROM w",
+            "WITH w AS (SELECT x FROM a) SELECT * FROM w",
+        ),
+        ("SELECT DISTINCT * FROM c", "SELECT DISTINCT ck, z FROM c"),
+        (
+            "SELECT c.* FROM c ORDER BY 2",
+            "SELECT ck, z FROM c ORDER BY 2",
+        ),
+        (
+            "SELECT *, COUNT(*) FROM c GROUP BY ck, z",
+            "SELECT ck, z, COUNT(*) FROM c GROUP BY ck, z",
+        ),
+    ] {
+        qualifies(stars, columns);
+    }
+}
+
+/// A nested query's columns are named for its reader as DuckDB names them: an expression by its
+/// text, and one of a name before it by a number too.
+#[test]
+fn a_nested_querys_columns_have_names_of_their_own() {
+    let nested =
+        "SELECT a.both, b.both AS both_1, a.x + 1 AS \"(a.x + 1)\" FROM a JOIN b ON a.ak = b.bk";
+    qualifies(
+        "SELECT d.*, z FROM (SELECT a.both, b.both, a.x + 1 FROM a JOIN b ON ak = bk) d, c",
+        &format!("SELECT d.both, d.both_1, d.\"(a.x + 1)\", c.z FROM ({nested}) d, c"),
+    );
+    qualifies(
+        "WITH w AS (SELECT x AS x_1, x, x, x + 1 FROM a) SELECT * FROM w, c",
+        "WITH w AS (SELECT x AS x_1, x, x AS x_2, x + 1 AS \"(x + 1)\" FROM a) \
+         SELECT w.x_1, w.x, w.x_2, w.\"(x + 1)\", c.ck, c.z FROM w, c",
+    );
+}
+
+/// ORDER BY a name that one column of the SELECT list has is that one, though both tables have it.
+#[test]
+fn an_order_by_names_the_selected_column() {
+    qualifies(
+        "SELECT a.*, y FROM a JOIN b ON ak = bk ORDER BY both",
+        "SELECT a.ak, a.x, a.both, b.y FROM a JOIN b ON a.ak = b.bk ORDER BY a.both",
+    );
+    let names = Names::default();
+    let mut query = parse_query("SELECT * FROM a JOIN b ON ak = bk ORDER BY both").unwrap();
+    assert!(qualify(&mut query, &tables(), &names).is_err());
+}
+
+#[test]
+fn a_star_that_names_no_one_column_each_is_refused() {
+    for (sql, why) in [
+        ("SELECT b.* FROM a", "a table the query does not read"),
+        ("SELECT a.* FROM a t", "a table the query does not read"),
+        (
+            "SELECT * FROM a JOIN a ON a.ak = a.x",
+            "two tables of one name",
+        ),
+        (
+            "SELECT * FROM c, (SELECT x AS y, *, x AS y FROM a) d",
+            "two columns of one name",
+        ),
+    ] {
+        let mut query = parse_query(sql).unwrap();
+        let err = qualify(&mut query, &tables(), &Names::default()).unwrap_err();
+        assert!(err.to_string().contains(why), "{sql}: {err}");
+    }
+}

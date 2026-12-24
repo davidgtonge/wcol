@@ -259,6 +259,7 @@ impl<'a> Parser<'a> {
                     alias: right_alias,
                 },
                 on: None,
+                swapped: false,
             }));
             alias = None;
         }
@@ -303,6 +304,7 @@ impl<'a> Parser<'a> {
                 left,
                 right,
                 on,
+                swapped,
             }));
             alias = None;
         }
@@ -572,6 +574,12 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            if alias.is_some() && matches!(expr, Expr::Star | Expr::StarOf(_)) {
+                return Err(ParseError {
+                    msg: "a name, EXCLUDE or REPLACE after a *",
+                    at: self.cur.start,
+                });
+            }
             items.push(SelectItem { expr, alias });
             if !self.eat(TokKind::Comma)? {
                 break;
@@ -986,6 +994,9 @@ impl<'a> Parser<'a> {
                     self.expect(TokKind::RParen)?;
                     self.parse_over(call)
                 } else if self.eat(TokKind::Dot)? {
+                    if self.eat(TokKind::Star)? {
+                        return Ok(Expr::StarOf(id));
+                    }
                     Ok(Expr::Qualified {
                         table: id,
                         column: self.parse_ident()?,

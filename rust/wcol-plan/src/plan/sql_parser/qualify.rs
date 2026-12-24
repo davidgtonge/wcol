@@ -1,12 +1,16 @@
 //! Columns named without their table, named with it: in a query of several tables, the one that
 //! has the column, and in a subquery, the table of a query around it where its own have none of
-//! the name. A pure rewrite of the syntax tree as parsed, before [`super::unnest`], whose
-//! rewrites tell a join's sides and a subquery's outer columns by those names.
+//! the name; and each `t.*`, and `*` of several tables, spelled out as its columns. A pure
+//! rewrite of the syntax tree as parsed, before [`super::unnest`], whose rewrites tell a join's
+//! sides and a subquery's outer columns by those names.
 
 use super::lower::same_name;
 use super::plan::output_name;
-use super::walk::visit_mut;
-use super::{Expr, Ident, JoinKind, Names, PlanError, SelectItem, Source, TableShape, Written};
+use super::unnest::nests;
+use super::walk::{children, exprs, visit_mut};
+use super::{
+    Expr, Ident, JoinKind, Names, OrderItem, PlanError, SelectItem, Source, TableShape, Written,
+};
 
 /// The names of a table's or query's columns: `None` where they are not known.
 type Columns<'t> = Option<Vec<Ident<'t>>>;
@@ -44,17 +48,19 @@ pub(super) fn qualify<'a>(
     qualify_in(query, &known, None, names).map(|_| ())
 }
 
-/// [`qualify`] of `query`, `outer` the query around it: its columns' names.
+/// [`qualify`] of `query`, `outer` the query around it: the sides it reads.
 fn qualify_in<'a: 't, 't>(
     query: &mut Written<'a>,
     known: &Known<'t>,
     outer: Option<&Scope<'_, 'a, 't>>,
     names: &'a Names,
-) -> Result<Columns<'t>, PlanError> {
+) -> Result<Vec<Side<'a, 't>>, PlanError> {
     let mut known = known.clone();
     for cte in &mut query.from.with {
-        let own = qualify_in(&mut cte.query, &known, outer, names)?;
-        known.push((cte.name, renamed(own, &cte.columns)));
+        let sides = qualify_in(&mut cte.query, &known, outer, names)?;
+        let own = output(&mut cte.query.select, &sides, names);
+        let own = told_apart(&mut cte.query.select, own, &cte.columns, names);
+        known.push((cte.name, own));
     }
     let sides = sides(&mut query.from.source, query.alias, &known, outer, names)?;
     let joined = matches!(query.from.source, Source::Join(_));
@@ -63,6 +69,7 @@ fn qualify_in<'a: 't, 't>(
         joined,
         outer,
     };
+    spell_out(query, &scope, names)?;
     let naming = Naming {
         scope: &scope,
         known: &known,
@@ -104,35 +111,183 @@ fn qualify_in<'a: 't, 't>(
     if let Some(expr) = &mut query.qualify {
         naming.name(expr, &aliases, false)?;
     }
-    let ordered = query.order_by.iter_mut().map(|item| &mut item.expr);
-    for expr in query.having.iter_mut().chain(ordered) {
-        naming.name(expr, &aliases, true)?;
+    if let Some(having) = &mut query.having {
+        naming.name(having, &aliases, true)?;
     }
-    Ok(output(&query.select, &scope.sides))
+    for OrderItem { expr, .. } in &mut query.order_by {
+        match selected(expr, &query.select).filter(|_| joined) {
+            Some(column) => *expr = column.clone(),
+            None => naming.name(expr, &aliases, true)?,
+        }
+    }
+    Ok(scope.sides)
 }
 
-/// The names of the columns `select` gives of `sides`: an expression without an alias has none.
-fn output<'a: 't, 't>(select: &[SelectItem<'a>], sides: &[Side<'a, 't>]) -> Columns<'t> {
+/// The column that name `expr`, an ORDER BY key, is where one item of `select` alone has it, and as
+/// no alias: that one, though two tables have a column of it.
+fn selected<'s, 'a>(expr: &Expr<'a>, select: &'s [SelectItem<'a>]) -> Option<&'s Expr<'a>> {
+    let Expr::Ident(name) = *expr else {
+        return None;
+    };
+    let named = |item: &&SelectItem<'a>| item.name().is_some_and(|own| same_name(own, name));
+    let mut found = select.iter().filter(named);
+    match (found.next(), found.next()) {
+        (Some(item), None) if item.alias.is_none() => Some(&item.expr),
+        _ => None,
+    }
+}
+
+/// Spells out each `t.*` of `query`, which reads `scope`, as the columns of `t`, and each `*` as
+/// those of every side, where the query's rewrites or its other clauses need to know them: of a
+/// JOIN, in a query with a subquery, or whose SELECT items it groups by or counts. Of one table,
+/// `t.*` is else the `*` it is. A star of a JOIN of a side whose columns are not known stays.
+fn spell_out<'a: 't, 't>(
+    query: &mut Written<'a>,
+    scope: &Scope<'_, 'a, 't>,
+    names: &'a Names,
+) -> Result<(), PlanError> {
+    let counted = |item: &OrderItem<'a>| matches!(item.expr, Expr::Int(_));
+    let told = scope.joined
+        || query.distinct
+        || !query.group_by.is_empty()
+        || query.order_by.iter().any(counted)
+        || exprs(query).into_iter().any(holds_query);
+    let mut select = Vec::with_capacity(query.select.len());
+    for item in std::mem::take(&mut query.select) {
+        let sides = match item.expr {
+            Expr::Star => scope.sides.iter().collect(),
+            Expr::StarOf(table) => vec![side_named(scope, table)?],
+            _ => {
+                select.push(item);
+                continue;
+            }
+        };
+        let columns = match told {
+            true => columns_of(&sides, scope, names)?,
+            false => None,
+        };
+        match columns {
+            Some(columns) => select.extend(columns),
+            None if scope.joined => select.push(item),
+            None => select.push(SelectItem {
+                expr: Expr::Star,
+                alias: None,
+            }),
+        }
+    }
+    query.select = select;
+    Ok(())
+}
+
+/// The side of `scope` named `table`, which no other has the name of.
+fn side_named<'s, 'a, 't>(
+    scope: &'s Scope<'_, 'a, 't>,
+    table: Ident<'_>,
+) -> Result<&'s Side<'a, 't>, PlanError> {
+    let own = |side: &&Side<'a, 't>| side.name.is_some_and(|name| same_name(name, table));
+    let mut sides = scope.sides.iter().filter(own);
+    match (sides.next(), sides.next()) {
+        (Some(side), None) => Ok(side),
+        (None, _) => Err(PlanError::UnknownTable),
+        (Some(_), Some(_)) => Err(PlanError::Invalid("a * of two tables of one name")),
+    }
+}
+
+/// The columns of `sides`, of `scope`, as SELECT items: `None` where a side's are not known, or
+/// one table alone is read whose names do not tell its columns apart.
+fn columns_of<'a: 't, 't>(
+    sides: &[&Side<'a, 't>],
+    scope: &Scope<'_, 'a, 't>,
+    names: &'a Names,
+) -> Result<Option<Vec<SelectItem<'a>>>, PlanError> {
+    let mut items = Vec::new();
+    for side in sides {
+        let Some(columns) = &side.columns else {
+            return Ok(None);
+        };
+        let table = match side.name.filter(|_| scope.joined) {
+            Some(name) => side_named(scope, name)?.name,
+            None => None,
+        };
+        let twice = |(at, name): (usize, &Ident<'t>)| has(&columns[..at], *name);
+        if columns.iter().enumerate().any(twice) {
+            return match scope.joined {
+                true => Err(PlanError::Unsupported(
+                    "a * of a JOIN of a table or query with two columns of one name",
+                )),
+                false => Ok(None),
+            };
+        }
+        items.extend(names.add_all(columns).map(|column| SelectItem {
+            expr: match table {
+                Some(table) => Expr::Qualified { table, column },
+                None => Expr::Ident(column),
+            },
+            alias: None,
+        }));
+    }
+    Ok(Some(items))
+}
+
+/// The names of the columns `select` gives of `sides`: an expression without an alias gets
+/// DuckDB's name for it as one.
+fn output<'a: 't, 't>(
+    select: &mut [SelectItem<'a>],
+    sides: &[Side<'a, 't>],
+    names: &'a Names,
+) -> Columns<'t> {
     let mut columns = Vec::new();
     for item in select {
-        match item.expr {
-            Expr::Star => {
-                for side in sides {
-                    columns.extend(side.columns.as_ref()?);
-                }
+        if item.expr.is_star() {
+            for side in sides {
+                columns.extend(side.columns.as_ref()?);
             }
-            _ => columns.extend(item.name()),
+            continue;
         }
+        let name = (item.name()).unwrap_or_else(|| {
+            let name = names.add(output_name(&item.expr));
+            item.alias = Some(name);
+            name
+        });
+        columns.push(name);
     }
     Some(columns)
 }
 
-/// `own`, the columns of a query, as `columns` names them, if it does.
-fn renamed<'a: 't, 't>(own: Columns<'t>, columns: &[Ident<'a>]) -> Columns<'t> {
-    match columns {
-        [] => own,
-        columns => Some(columns.to_vec()),
+/// `columns`, those a query's `select` gives its reader: the first of them under the names
+/// `given`, and any other of a name before it as `name_1`, `name_2`..., which DuckDB calls it. The
+/// columns of a `*` have no item to name so, and keep theirs.
+fn told_apart<'a: 't, 't>(
+    select: &mut [SelectItem<'a>],
+    columns: Columns<'t>,
+    given: &[Ident<'a>],
+    names: &'a Names,
+) -> Columns<'t> {
+    let columns = columns?;
+    let items = select.len() == columns.len() && !select.iter().any(|item| item.expr.is_star());
+    let mut apart: Vec<Ident<'t>> = given.to_vec();
+    for (at, name) in columns.into_iter().enumerate().skip(given.len()) {
+        if !items || !has(&apart, name) {
+            apart.push(name);
+            continue;
+        }
+        let mut others = (1..).map(|nth| format!("{}_{nth}", name.0));
+        let free = others.find(|other| !has(&apart, Ident(other)));
+        let own = names.add(free.unwrap_or_default());
+        select[at].alias = Some(own);
+        apart.push(own);
     }
+    Some(apart)
+}
+
+/// Whether `expr` is a subquery, or holds one.
+fn holds_query(expr: &Expr<'_>) -> bool {
+    nests(expr) || children(expr).into_iter().any(holds_query)
+}
+
+/// Whether `columns` has one named `name`.
+fn has(columns: &[Ident<'_>], name: Ident<'_>) -> bool {
+    columns.iter().any(|own| same_name(*own, name))
 }
 
 /// The sides `source`, named `alias`, gives its reader, each query in it qualified, and each ON,
@@ -151,15 +306,21 @@ fn sides<'a: 't, 't>(
             columns: (known.iter().rfind(|(own, _)| same_name(*own, *name)))
                 .and_then(|(_, columns)| columns.clone()),
         },
-        Source::Nested { query, columns, .. } => Side {
-            name: alias,
-            columns: renamed(qualify_in(query, known, outer, names)?, columns),
-        },
+        Source::Nested { query, columns, .. } => {
+            let sides = qualify_in(query, known, outer, names)?;
+            let own = output(&mut query.select, &sides, names);
+            Side {
+                name: alias,
+                columns: told_apart(&mut query.select, own, columns, names),
+            }
+        }
         Source::SetOp(set_op) => {
             let mut first = None;
             for operand in &mut set_op.operands {
-                let columns = qualify_in(&mut operand.query, known, outer, names)?;
-                first.get_or_insert(columns);
+                let sides = qualify_in(&mut operand.query, known, outer, names)?;
+                if first.is_none() {
+                    first = Some(output(&mut operand.query.select, &sides, names));
+                }
             }
             Side {
                 name: alias,
@@ -168,6 +329,11 @@ fn sides<'a: 't, 't>(
         }
         Source::Join(join) => {
             let (left, right) = (&mut join.left, &mut join.right);
+            for side in [&mut *left, &mut *right] {
+                if side.alias.is_none() && matches!(side.source, Source::Nested { .. }) {
+                    side.alias = Some(names.add(format!("#u{}", names.len())));
+                }
+            }
             let mut both = sides(&mut left.source, left.alias, known, outer, names)?;
             let kept = both.len();
             both.extend(sides(&mut right.source, right.alias, known, outer, names)?);
@@ -186,6 +352,9 @@ fn sides<'a: 't, 't>(
             }
             if matches!(join.kind, JoinKind::Semi | JoinKind::Anti) {
                 scope.sides.truncate(kept);
+            }
+            if join.swapped {
+                scope.sides.rotate_left(kept);
             }
             return Ok(scope.sides);
         }
@@ -282,10 +451,7 @@ fn side_of<'s, 'a, 't>(
     scope: &'s Scope<'_, 'a, 't>,
     column: Ident<'_>,
 ) -> Result<Option<&'s Side<'a, 't>>, PlanError> {
-    let has = |side: &&Side<'a, 't>| {
-        let columns = side.columns.iter().flatten();
-        columns.into_iter().any(|name| same_name(*name, column))
-    };
+    let has = |side: &&Side<'a, 't>| has(side.columns.as_deref().unwrap_or_default(), column);
     let mut sides = scope.sides.iter().filter(has);
     let found = sides.next();
     match sides.next() {

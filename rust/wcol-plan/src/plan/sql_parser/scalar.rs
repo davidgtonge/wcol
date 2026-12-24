@@ -70,7 +70,7 @@ pub(super) fn scalars<'a>(
     let lookups = (found.iter().enumerate())
         .map(|(at, subquery)| lookup(subquery, outer, at, ctes, names))
         .collect::<Result<Vec<_>, _>>()?;
-    let own = resolve(&query.from.source, ctes).map_or(&[][..], |own| &own.select);
+    let own = resolve(&query.from.source, ctes).map(|own| &own.select[..]);
     query.select = named(&query.select, own, outer, names)?;
     let (mut grouped, mut apart): (Vec<_>, Vec<_>) =
         (lookups.iter()).partition(|lookup| fused(query, &[lookup], ctes).is_some());
@@ -156,18 +156,21 @@ fn outer_columns<'a>(inner: &Written<'a>, outer: Ident<'a>) -> Vec<Ident<'a>> {
     found
 }
 
-/// `select`, its `*` as the columns `own` names, and each item that holds a subquery correlated
-/// with the query named `outer` under the name it has as written.
+/// `select`, its `*` as the columns `own` names, which are `None` of a table's own, and each item
+/// that holds a subquery correlated with the query named `outer` under the name it has as written.
 pub(super) fn named<'a>(
     select: &[SelectItem<'a>],
-    own: &[SelectItem<'a>],
+    own: Option<&[SelectItem<'a>]>,
     outer: Ident<'a>,
     names: &'a Names,
 ) -> Result<Vec<SelectItem<'a>>, PlanError> {
     let mut items = Vec::with_capacity(select.len());
     for item in select {
-        if let Some(own) = item.expr.star_of(own) {
-            for column in own {
+        if item.expr.is_star() {
+            let own = own.and_then(|own| item.expr.star_of(own));
+            for column in own.ok_or(PlanError::Unsupported(
+                "a * of a table without known columns, beside a correlated subquery",
+            ))? {
                 let expr = column.name().map(Expr::Ident);
                 let expr = expr.ok_or(PlanError::Unsupported(
                     "a * of a column without a name, beside a correlated subquery",

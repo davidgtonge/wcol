@@ -68,8 +68,6 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         &["G06", "G21", "G22", "G23"],
     ),
     ("DISTINCT ON", &["G26"]),
-    ("SELECT * of a JOIN", &["S107"]),
-    ("an ordinal from a * on", &["S130"]),
     (
         "EXISTS of an aggregate, or with OFFSET or LIMIT 0",
         &["S115", "S116", "S117", "S118"],

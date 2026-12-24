@@ -464,6 +464,7 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
         | Expr::Str(_)
         | Expr::Null
         | Expr::ColumnOr { .. } => expr.clone(),
+        Expr::StarOf(_) => return Err(PlanError::Unsupported("a t.* but as a SELECT item")),
         // A subquery not yet answered stays, for the planner to refuse.
         Expr::Subquery(subquery) => match names.answer(subquery) {
             None => expr.clone(),

@@ -14,6 +14,11 @@ pub enum AggKind {
     Avg,
     CountDistinct,
     ApproxDistinct,
+    /// A number's variance over the rows that hold it, or the covariance of a text column's
+    /// pairs of floats: 0 of one row, NULL of none.
+    VarPop,
+    /// [`Self::VarPop`]'s, of a sample: over one less than the rows, NULL of fewer than two.
+    VarSamp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +73,8 @@ pub enum ValueOp {
     Mul,
     /// A float, of integers too, as DuckDB's `/` is: by zero, an infinity or NaN.
     Div,
+    /// The square root of `left / right`, a float.
+    RootDiv,
     /// `left` to `right` decimal places, `right` an integer, half away from zero: a float's as
     /// DuckDB's `round` does it; an integer is itself, to places of at least 0.
     Round,
@@ -78,6 +85,8 @@ pub enum ValueOp {
     NullIf,
     /// `COALESCE`: `left`, or `right` where it is NULL.
     Coalesce,
+    /// `left + right` as an integer, what is past the point dropped.
+    AddWhole,
 }
 
 impl ValueOp {
@@ -85,8 +94,8 @@ impl ValueOp {
     /// quotient is, a ROUND or NULLIF is as its first operand, and any other where either is.
     pub fn floats(self, left: bool, right: bool) -> bool {
         match self {
-            ValueOp::Compare(_) | ValueOp::And | ValueOp::Or => false,
-            ValueOp::Div => true,
+            ValueOp::Compare(_) | ValueOp::And | ValueOp::Or | ValueOp::AddWhole => false,
+            ValueOp::Div | ValueOp::RootDiv => true,
             ValueOp::Round | ValueOp::NullIf => left,
             ValueOp::Add | ValueOp::Sub | ValueOp::Mul | ValueOp::Coalesce => left || right,
         }
@@ -167,6 +176,8 @@ impl Apply {
             (ValueOp::Sub, a, b) => Float(a.float() - b.float()),
             (ValueOp::Mul, a, b) => Float(a.float() * b.float()),
             (ValueOp::Div, a, b) => Float(a.float() / b.float()),
+            (ValueOp::RootDiv, a, b) => Float((a.float() / b.float()).sqrt()),
+            (ValueOp::AddWhole, a, b) => Int((a.float() + b.float()) as i128),
             (ValueOp::Round, Int(a), _) => Int(a),
             (ValueOp::Round, Float(x), places) => Float(round(x, places.float())),
             (ValueOp::Compare(op), a, b) => {
@@ -437,6 +448,8 @@ mod tests {
             eval(ValueOp::Div, Some(Int(7)), Some(Int(2))),
             Some(Float(3.5))
         );
+        let root = eval(ValueOp::RootDiv, Some(Int(9)), Some(Float(4.0)));
+        assert_eq!(root, Some(Float(1.5)));
         let by_zero = |n| eval(ValueOp::Div, Some(Int(n)), Some(Int(0)));
         assert_eq!(by_zero(-1), Some(Float(f64::NEG_INFINITY)));
         assert!(matches!(by_zero(0), Some(Float(x)) if x.is_nan()));
@@ -454,6 +467,11 @@ mod tests {
         };
         let overflow = past.eval(|_| Some(Int(i128::MAX)));
         assert_eq!(overflow, Err(wcol_aggregate::agg::AggError::Overflow));
+        let whole = |a, b| eval(ValueOp::AddWhole, Some(Int(a)), Some(Float(b)));
+        assert_eq!(
+            [whole(100, 0.75), whole(-101, 0.25)],
+            [Some(Int(100)), Some(Int(-100))]
+        );
         let round = |x: f64, places| eval(ValueOp::Round, Some(Float(x)), Some(Int(places)));
         assert_eq!(round(2.5, 0), Some(Float(3.0)));
         assert_eq!(round(-2.5, 0), Some(Float(-3.0)));

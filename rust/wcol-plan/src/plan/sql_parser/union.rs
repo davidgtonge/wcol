@@ -115,7 +115,7 @@ pub(super) fn unwrap(operand: &mut Written<'_>) {
     }
 }
 
-fn named(name: Ident<'_>) -> SelectItem<'_> {
+pub(super) fn named(name: Ident<'_>) -> SelectItem<'_> {
     SelectItem {
         expr: Expr::Ident(name),
         alias: None,

@@ -41,7 +41,9 @@ use crate::pack::Packing;
 use crate::raw::{self, Shape};
 use crate::schema::{group_hash, key_hash, Schema};
 use crate::stream::{HEADER_BYTES, MAX_FRAME};
-use crate::table::{self, clear, group, Bytes, GroupTable, KeyBatch, TableMemory, TableRows};
+use crate::table::{
+    self, clear, group, Bytes, GroupTable, KeyBatch, TableMemory, TableRows, TableSize,
+};
 use crate::{filled, ConfigError, Invalid};
 
 /// What a group's reducer is a hash of.
@@ -93,6 +95,23 @@ pub struct CombinerConfig {
     pub frame_bytes: usize,
     /// Whether this combiner hashes locally, forwards, or decides from the first window.
     pub mode: CombineMode,
+}
+
+impl CombinerConfig {
+    /// The table's size: `groups`, `key_bytes` and `sketch_bytes`.
+    pub fn table(&self) -> TableSize {
+        TableSize {
+            groups: self.groups,
+            key_bytes: self.key_bytes,
+            sketch_bytes: self.sketch_bytes,
+        }
+    }
+
+    pub fn set_table(&mut self, size: TableSize) {
+        self.groups = size.groups;
+        self.key_bytes = size.key_bytes;
+        self.sketch_bytes = size.sketch_bytes;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,9 +346,7 @@ impl Combiner {
         let table = match starts_forward(config) {
             true => 0,
             false => table::bytes_for(
-                config.groups,
-                config.key_bytes,
-                config.sketch_bytes,
+                config.table(),
                 s.columns().group_bytes(Widths::Widest),
                 s.packing(),
             )?,
@@ -361,9 +378,7 @@ impl Combiner {
         let table = match starts_forward(&config) {
             true => None,
             false => Some(GroupTable::new(
-                config.groups,
-                config.key_bytes,
-                config.sketch_bytes,
+                config.table(),
                 (config.schema.columns(), Widths::Widest),
                 config.schema.packing(),
             )?),

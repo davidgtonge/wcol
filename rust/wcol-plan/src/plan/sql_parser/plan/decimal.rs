@@ -4,9 +4,11 @@
 //! are exact there, such as `x * 0.5`, but `3 * 0.35` lies just short of 1.05, a tie. A jump of
 //! such a one is refused, never answered wrong. `CAST(x AS DOUBLE) * 0.35` is a DOUBLE in both.
 
-use super::{
-    cast_to, column_id, expr_to_literal, function, number_text, scaled, Columns, PlanError, Print,
-};
+use super::columns::{cast_to, column_id};
+use super::exact::number_text;
+use super::literal::expr_to_literal;
+use super::{function, scaled, Columns, PlanError, Print};
+use crate::plan::sql_parser::quantiles::BETWEEN;
 use crate::plan::sql_parser::{AggFn, BinOp, Expr, Number};
 use wcol_exec::program::compute::CastTo;
 use wcol_predicate::Literal;
@@ -39,6 +41,14 @@ impl NumberKind {
         match self {
             Nearest => Near,
             kind => kind,
+        }
+    }
+
+    /// The kind of a number between two of this one.
+    fn between(self) -> Self {
+        match self {
+            Scaled => Scaled,
+            _ => Double,
         }
     }
 
@@ -134,7 +144,9 @@ impl Columns<'_, '_> {
             Expr::Agg { func, arg, .. } => match func {
                 AggFn::Count | AggFn::ApproxDistinct => Integer,
                 AggFn::Avg => self.number_kind(arg).computed().cast(Double),
+                AggFn::Spread(_) => Double,
                 AggFn::Sum | AggFn::Min | AggFn::Max => self.number_kind(arg).computed(),
+                AggFn::Quantile(_) => self.number_kind(arg).between(),
             },
             Expr::Window(window) => match &window.function {
                 Expr::Call { args, .. } => self.greatest_kind(args),
@@ -157,6 +169,7 @@ impl Columns<'_, '_> {
                 ("abs" | "floor" | "ceil" | "ceiling" | "nullif", [value, ..]) => {
                     self.number_kind(value)
                 }
+                (BETWEEN, [value, ..]) => self.number_kind(value).between(),
                 // Of 0.125, the double nearest 0.13.
                 ("round", [value, ..]) => match self.number_kind(value) {
                     Decimal => Nearest,
@@ -199,7 +212,7 @@ mod tests {
     use super::*;
     use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column};
     use wcol_data::catalog::ColumnKind;
-    use wcol_exec::tasks::finalise::json::Print;
+    use wcol_exec::program::result_columns::Print;
 
     /// Why `SELECT value` is refused, of integer `n`, a DOUBLE `x`, and two DECIMALs in a
     /// step's doubles: `half`, which they hold, and `near`, which they do not.

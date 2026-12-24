@@ -5,9 +5,11 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::Arc;
+use std::task::Poll;
 use std::thread::{Builder, JoinHandle};
+use std::time::Duration;
 
 use arrow_array::{
     make_array, new_null_array, ArrayRef, BinaryArray, RecordBatch, RecordBatchReader, StringArray,
@@ -18,7 +20,7 @@ use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef, TimeUnit as ArrowUnit};
 use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{holds_null, FloatVec, IntVec, OwnedColumn};
+use wcol_data::{holds_null, FloatVec, IntVec, OwnedColumn, OwnedData};
 use wcol_plan::plan::ResultType;
 
 use crate::alloc_track;
@@ -84,6 +86,18 @@ struct Running {
 }
 
 impl RecordBatches {
+    /// As `next`, but `Pending` once `time` has passed with nothing to give: for a reader that has
+    /// something else to look at while it waits.
+    pub fn next_within(&mut self, time: Duration) -> Poll<Option<<Self as Iterator>::Item>> {
+        let running = self.running.as_ref();
+        match running.map(|running| running.batches.recv_timeout(time)) {
+            Some(Ok(batch)) => Poll::Ready(Some(Ok(batch))),
+            Some(Err(RecvTimeoutError::Timeout)) => Poll::Pending,
+            // The query has ended, and `next` says how.
+            Some(Err(RecvTimeoutError::Disconnected)) | None => Poll::Ready(self.next()),
+        }
+    }
+
     fn receive(&mut self) -> Option<WcolResult<RecordBatch>> {
         if let Ok(batch) = self.running.as_ref()?.batches.recv() {
             return Some(Ok(batch));
@@ -178,25 +192,21 @@ fn bug(why: ArrowError) -> WcolError {
 }
 
 fn array(column: OwnedColumn, to: &DataType) -> WcolResult<ArrayRef> {
-    let (values, nulls) = match column {
+    let nulls = column.nulls;
+    let values = match column.data {
         // Whatever its type, if no row has a value.
-        OwnedColumn::I64 { nulls, .. } if nulls.iter().all(|valid| *valid == 0) => {
+        OwnedData::I64(_) if nulls.iter().all(|valid| *valid == 0) => {
             return Ok(new_null_array(to, nulls.len()))
         }
-        OwnedColumn::I64 { values, nulls, .. } => (integers(values, &nulls, to)?, nulls),
-        OwnedColumn::F64 { values, nulls, .. } => (floats(values, to)?, nulls),
-        OwnedColumn::Utf8 {
-            offsets,
-            bytes,
-            nulls,
-            ..
-        } => match to {
+        OwnedData::I64(values) => integers(values, &nulls, to)?,
+        OwnedData::F64(values) => floats(values, to)?,
+        OwnedData::Utf8 { offsets, bytes } => match to {
             DataType::Utf8 | DataType::Binary => return strings(offsets, bytes, &nulls, to),
-            DataType::FixedSizeBinary(_) => (uuids(&offsets, &bytes), nulls),
-            DataType::Decimal128(..) => (sums(&offsets, &bytes)?, nulls),
+            DataType::FixedSizeBinary(_) => uuids(&offsets, &bytes),
+            DataType::Decimal128(..) => sums(&offsets, &bytes)?,
             _ => return Err(format!("text in a column of {to}").into()),
         },
-        OwnedColumn::DictId { .. } => return Err("a dictionary's ids".into()),
+        OwnedData::DictId { .. } => return Err("a dictionary's ids".into()),
     };
     let array = ArrayData::builder(to.clone())
         .len(nulls.len())
@@ -281,6 +291,10 @@ fn sums(offsets: &[u32], bytes: &[u8]) -> WcolResult<Buffer> {
 }
 
 /// Text or bytes, in the vectors they came in.
+#[allow(
+    unsafe_code,
+    reason = "Arrow's unchecked string array, of offsets and bytes checked as it needs"
+)]
 fn strings(offsets: Vec<u32>, bytes: Vec<u8>, nulls: &[u8], to: &DataType) -> WcolResult<ArrayRef> {
     if i32::try_from(bytes.len()).is_err() {
         let why = "a batch of its text is past Arrow's 2 GiB";

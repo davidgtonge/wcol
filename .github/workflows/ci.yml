@@ -76,6 +76,8 @@ jobs:
           npm run build
       - name: Typecheck
         run: npm run typecheck
+      - name: Lint TypeScript
+        run: npm run lint:ts
       - name: Tests
         run: npm test
       # The real coordinator and node Workers on Miniflare, against the committed 500k
@@ -86,7 +88,13 @@ jobs:
       - name: Iceberg jobs
         run: |
           node scripts/build-split-wasm.mjs coordinator iceberg
-          npx tsx --test tests/iceberg-job.test.ts
+          npx tsx --test tests/iceberg-job.test.ts tests/iceberg-append.test.ts
+      # On the Wasm of the step above, as one of its models reads an Iceberg table.
+      - name: dbt adapter
+        run: |
+          python3 -m venv dbt/.venv
+          dbt/.venv/bin/pip install --quiet -e 'dbt[test]'
+          dbt/.venv/bin/pytest -rs dbt/tests
 
   # The native host's own tests, spilling included, on Windows. macOS runs them before a
   # release (release.yml): GitHub has too few of its runners for every PR to wait for one.
@@ -100,7 +108,7 @@ jobs:
         with:
           workspaces: rust
       - working-directory: rust
-        run: cargo test --locked -p wcol --lib --bin wcol --test native_export
+        run: cargo test --locked -p wcol -p wcol-remote --lib --bin wcol --test native_export --test remote
 
   # native_bench's work counters and instruction counts on the 500k sample, against
   # scripts/speed-gate-baseline.json (docs/speed-gate.md). Its own job, beside `check`.
@@ -174,3 +182,20 @@ jobs:
           BUDGET_MIB: 384
           HINTS: '{"hashReducers":4,"targetGroupBytes":65536}'
         run: npm run bench:native -- --answers
+      # Writes a file four times the container's memory, faster than the disk takes it. Nothing may
+      # read the container's counters as it runs: that alone can save it (docs/ci.md).
+      - name: Exports under a memory limit
+        if: ${{ !cancelled() }}
+        run: |
+          (cd rust && cargo build --release --locked -p wcol --features native,alloc-track-native --bin wcol)
+          head -c 300M /dev/urandom | base64 -w 60 > "$RUNNER_TEMP/text.csv"
+          for run in 1 2; do
+            docker run --rm --memory 96m --memory-swap 96m -v "$RUNNER_TEMP:/data" \
+              -v "$PWD/rust/target/release/wcol:/wcol:ro" ubuntu:24.04 \
+              /wcol /data/text.csv 'SELECT * FROM hits' --output "/data/text-$run.parquet"
+          done
+      - name: Files at URLs and in S3, and under a memory limit
+        if: ${{ !cancelled() }}
+        run: |
+          (cd rust && cargo build --release --locked -p wcol --bin wcol -p wcol-remote --example serve_files)
+          scripts/remote-answers.sh rust/target/release/wcol rust/target/release/examples/serve_files

@@ -19,6 +19,8 @@
 //! - `POST /stop`: exit now; the container stops with the process.
 //! - `GET /health`: liveness.
 
+#![forbid(unsafe_code)]
+
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
@@ -32,7 +34,7 @@ use wcol::run_native::{
     Ring, Sending, Threads,
 };
 use wcol_data::error::WcolError;
-use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
+use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 use wcol_http::{Connections, Method, Reply, Request};
 
 #[global_allocator]

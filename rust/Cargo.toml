@@ -6,16 +6,28 @@ members = [
   "wcol-plan",
   "wcol-node-wasm",
   "wcol-nodejs",
+  "wcol-python",
   "wcol-coordinator-wasm",
   "wcol-http",
   "wcol-reducer-server",
   "wcol-server",
+  "wcol-remote",
   "wcol-aggregate",
   "wcol-parquet",
   "wcol-iceberg",
   "wcol-predicate",
 ]
 resolver = "2"
+
+# Every crate takes these (`[lints] workspace = true`). CI denies warnings. Which crates may hold
+# `unsafe` is said at each crate's root.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
 
 # Shipped Wasm (Cloudflare worker) and native CLI benchmarks: whole-program optimisation.
 [profile.release]
@@ -47,7 +59,3 @@ opt-level = 1
 opt-level = 1
 [profile.dev.package.wcol-predicate]
 opt-level = 1
-
-# SIMD kernels in wcol-predicate: cargo +nightly-2026-05-01 test -p wcol-predicate --features simd
-[workspace.metadata.wcol-predicate]
-simd-nightly = "nightly-2026-05-01"

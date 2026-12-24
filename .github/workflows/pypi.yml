@@ -1,0 +1,182 @@
+name: Python package
+
+# The `wcol` Python package (python/): a wheel for each platform, built, tested and kept as an
+# artifact, for a release's tag:
+#   gh workflow run pypi.yml -f tag=v0.1.4
+# A pull request that changes it builds and tests the same, but for macOS, of whose runners GitHub
+# has few. `publish` is off until the repository variable PYPI_PUBLISH is `on`.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/pypi.yml
+      - python/**
+      - rust/Cargo.lock
+      - rust/wcol-python/**
+      - rust/wcol/src/arrow.rs
+      - rust/wcol/src/package.rs
+      - rust/wcol/src/query.rs
+      - scripts/third-party-licences.sh
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the release to build the wheels of
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pypi-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+
+jobs:
+  wheel:
+    name: wheel (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-x64", "linux-arm64", "win32-x64"]' || '["linux-x64", "linux-arm64", "win32-x64", "darwin-arm64"]') }}
+    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","win32-x64":"windows-2022","darwin-arm64":"macos-15"}')[matrix.platform] }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+      MATURIN: maturin==1.17.0
+      # glibc 2.28, as the npm packages have it.
+      MANYLINUX: quay.io/pypa/manylinux_2_28_${{ matrix.platform == 'linux-arm64' && 'aarch64' || 'x86_64' }}:2026.12.19-1
+      # A first query, for the odder places.
+      ASK: |
+        import wcol
+        print(*wcol.query({"t": "data/hits_subset_500k.parquet"}, "SELECT COUNT(*), MAX(URL) FROM t"))
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG && format('refs/tags/{0}', env.TAG) || '' }}
+      # The oldest that the package runs on, and the newest, which is `python`.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: |
+            3.10
+            3.14
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          key: python-${{ matrix.platform }}
+      # The tag alone names the version.
+      - name: Version
+        if: env.TAG != ''
+        run: |
+          sed -i.bak "s/^version = \"[^\"]*\"/version = \"${TAG#v}\"/" python/pyproject.toml
+          grep "^version = \"${TAG#v}\"" python/pyproject.toml
+      # Cargo runs in python/, where it does not see the toolchain that rust/ names.
+      - name: Build
+        run: |
+          export RUSTUP_TOOLCHAIN=$(cd rust && rustup show active-toolchain | cut -d' ' -f1)
+          echo "$RUSTUP_TOOLCHAIN"
+          scripts/third-party-licences.sh wcol-python > python/THIRD-PARTY-LICENSES
+          cd python
+          build=(maturin build --release --locked --out "$PWD/wheels")
+          if [ "$RUNNER_OS" = Linux ]; then
+            (cd ../rust && cargo fetch --locked)
+            docker run --rm --user "$(id -u):$(id -g)" -e HOME -e RUSTUP_TOOLCHAIN \
+              -v "$HOME:$HOME" -w "$PWD" "$MANYLINUX" bash -c '
+                /opt/python/cp312-cp312/bin/python -m venv "$HOME/maturin"
+                "$HOME/maturin/bin/pip" install --quiet "$0"
+                PATH="$HOME/maturin/bin:$HOME/.cargo/bin:$PATH" exec "$@"
+              ' "$MATURIN" "${build[@]}" --compatibility manylinux_2_28
+          else
+            pip install --quiet "$MATURIN"
+            "${build[@]}"
+          fi
+          ls -l wheels
+          python -m zipfile -l wheels/*.whl | tee "$RUNNER_TEMP/wheel"
+          grep THIRD-PARTY-LICENSES "$RUNNER_TEMP/wheel"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: python/wheels
+      - name: Exports Python's way in, and nothing else
+        if: runner.os == 'Linux'
+        run: |
+          python -m zipfile -e python/wheels/*.whl "$RUNNER_TEMP/unpacked"
+          exports=$(nm -D --defined-only "$RUNNER_TEMP/unpacked/wcol/_native.abi3.so" | awk '{ print $NF }')
+          echo "$exports"
+          [ "$(echo $exports)" = 'PyInit__checked PyInit__native' ]
+      # Each environment has the wheel and what is named here, and nothing else of WCOL's.
+      - name: Tests, with the libraries that read Arrow
+        run: |
+          python -m venv "$RUNNER_TEMP/with"
+          . "$RUNNER_TEMP/with/$([ "$RUNNER_OS" = Windows ] && echo Scripts || echo bin)/activate"
+          pip install --quiet -r python/tests/requirements.txt python/wheels/*.whl
+          pytest -v --durations=10 python/tests
+      - name: Tests on Python 3.10, without them
+        if: ${{ !cancelled() }}
+        run: |
+          case "$RUNNER_OS" in
+            Windows) py -3.10 -m venv "$RUNNER_TEMP/without"; . "$RUNNER_TEMP/without/Scripts/activate";;
+            *) python3.10 -m venv "$RUNNER_TEMP/without"; . "$RUNNER_TEMP/without/bin/activate";;
+          esac
+          python --version
+          pip install --quiet "$(grep pytest python/tests/requirements.txt)" python/wheels/*.whl
+          pip list
+          pytest -v python/tests --ignore=python/tests/test_arrow.py
+      - name: Types
+        if: ${{ !cancelled() && matrix.platform == 'linux-x64' }}
+        run: |
+          . "$RUNNER_TEMP/with/bin/activate"
+          mypy --strict --python-version 3.10 python/wcol python/tests/typed.py
+      - name: On glibc 2.28
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -w /repo "$MANYLINUX" bash -c '
+            /opt/python/cp313-cp313/bin/python -m venv /tmp/env
+            /tmp/env/bin/pip install --quiet python/wheels/*.whl
+            /tmp/env/bin/python -c "$0"
+          ' "$ASK" | grep 500000
+      # An older CPU, emulated, ends the process at any AVX2 instruction: that nothing runs one
+      # before the module has looked at the CPU is that this ends with its message.
+      - name: On a CPU without AVX2
+        if: ${{ !cancelled() && matrix.platform == 'linux-x64' }}
+        run: |
+          sudo apt-get update && sudo apt-get install -y qemu-user
+          on() { cpu=$1; shift; qemu-x86_64 -cpu "$cpu" "$@"; }
+          echo 'int main(void) { __asm__("vpaddd %ymm0, %ymm0, %ymm0"); }' | gcc -x c - -o "$RUNNER_TEMP/avx2"
+          on Haswell "$RUNNER_TEMP/avx2"
+          if on Nehalem "$RUNNER_TEMP/avx2"; then echo 'the emulator runs AVX2'; exit 1; fi
+          python="$RUNNER_TEMP/with/bin/python"
+          on Haswell "$python" -c "$ASK" | tee "$RUNNER_TEMP/haswell"
+          grep 500000 "$RUNNER_TEMP/haswell"
+          on Nehalem "$python" -c "$ASK" 2>&1 | tee "$RUNNER_TEMP/nehalem" || true
+          grep 'ImportError: WCOL needs a CPU with AVX2' "$RUNNER_TEMP/nehalem"
+      - name: What an answer costs
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && runner.os == 'Linux' }}
+        run: |
+          . "$RUNNER_TEMP/with/bin/activate"
+          python python/tests/cost.py
+
+  # Off. PyPI takes the wheels from this workflow with no token, once the project names the workflow
+  # as its trusted publisher.
+  publish:
+    if: vars.PYPI_PUBLISH == 'on' && github.event_name != 'pull_request'
+    needs: wheel
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: wheels
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: wheels

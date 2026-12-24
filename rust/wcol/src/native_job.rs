@@ -1,10 +1,9 @@
 //! A job of rows on the native host (`docs/native-host.md` stage 3): its hints ask for a native
 //! plan, so edges between slots move between threads; its graphs run through `run_native`, each
 //! step's before the next is planned from its rows or the table it wrote ([`StepTables`]); and
-//! its answer is the JSON a caller gets. The bench and the `wcol` command share it, and a
-//! host that answers many jobs keeps its files' parsed footers in a
-//! [`FooterCache`](crate::footer_cache::FooterCache). A job whose answer is Parquet files runs
-//! its steps here too, and its last graph in [`export`](crate::export).
+//! its answer is the JSON a caller gets. The bench and the `wcol` command share it. A job
+//! whose answer is Parquet files runs its steps here too, and its last graph in
+//! [`export`](crate::export).
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -16,8 +15,9 @@ use std::sync::Arc;
 use compact_parquet_thrift::parquet::scan_footer;
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
-use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
+use wcol_exec::program::result_columns::ResultColumn;
+use wcol_exec::tasks::finalise::json::rows_json;
+use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 use wcol_parquet::{plan_footer, Plan};
 #[cfg(feature = "csv")]
 use wcol_plan::plan::csv::CsvFile;
@@ -222,7 +222,7 @@ pub fn table_file(path: &Path, file: &File) -> WcolResult<TableFile> {
 
 /// Whether `path` names a CSV file, or a compressed one, which is then refused as such.
 #[cfg(feature = "csv")]
-fn is_csv(path: &Path) -> bool {
+pub(crate) fn is_csv(path: &Path) -> bool {
     let name = path.to_string_lossy().to_ascii_lowercase();
     let compressed = name.strip_suffix(".gz").or(name.strip_suffix(".zst"));
     let plain = compressed.unwrap_or(&name);
@@ -274,7 +274,7 @@ pub fn footer_range(trailer: [u8; TRAILER_BYTES as usize], size: u64) -> WcolRes
     Ok(start..end)
 }
 
-fn not_parquet() -> WcolError {
+pub(crate) fn not_parquet() -> WcolError {
     "not a Parquet file".into()
 }
 
@@ -299,6 +299,22 @@ fn footer_bytes(file: &File) -> WcolResult<(u64, Vec<u8>)> {
 /// the reducers and finalisers.
 pub fn default_scans(threads: usize) -> u32 {
     threads.clamp(1, MAX_STREAM_INPUT_PORTS) as u32
+}
+
+/// A scan of remote files mostly waits for their server, so each worker has several to run. On four
+/// cores, with the server 10 ms away, four took 16 to 32% off four of five queries of ten million
+/// rows. Eight were 2 to 11% slower than four there, and took 18 to 27% off three of five queries
+/// of a server 100 ms away.
+const REMOTE_SCANS_PER_WORKER: usize = 4;
+/// The least memory for each scan of remote files past one a worker: a page must fit in a scan's
+/// share, and ClickBench's URLs have pages of 21 MB.
+const REMOTE_SCAN_BYTES: u64 = 64 << 20;
+
+/// As [`default_scans`], of files that are elsewhere, for a run within `memory` bytes.
+pub fn remote_scans(threads: usize, memory: u64) -> u32 {
+    let most = default_scans(threads.saturating_mul(REMOTE_SCANS_PER_WORKER));
+    let fit = u32::try_from(memory / REMOTE_SCAN_BYTES).unwrap_or(u32::MAX);
+    most.min(fit).max(default_scans(threads))
 }
 
 /// Plan `request`'s job.
@@ -460,5 +476,20 @@ pub fn task_kind(program: &TaskProgram) -> &'static str {
         TaskProgram::Reducer(_) => "reducer",
         TaskProgram::Finaliser(_) => "finaliser",
         TaskProgram::Join(_) => "join",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_files_get_more_scans_where_the_memory_holds_them() {
+        assert_eq!(remote_scans(4, 4 << 30), 16);
+        assert_eq!(remote_scans(4, 512 << 20), 8);
+        // Never fewer than files here get, nor more than a node has inputs.
+        assert_eq!(remote_scans(4, 1), 4);
+        assert_eq!(remote_scans(1, 96 << 20), 1);
+        assert_eq!(remote_scans(192, u64::MAX), 128);
     }
 }

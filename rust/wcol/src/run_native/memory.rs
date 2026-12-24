@@ -16,10 +16,10 @@
 //!   [`ROW_SCAN_EIGHTHS`] of the budget, each is reserved when its scan opens ([`Pool::open`]),
 //!   and a scan there is no room for waits until another ends. Rows have nowhere to spill
 //!   but a window's, so the rest of the budget is kept for what the graph's root asks to hold.
-//! - **A growth of such a scan waits where it does not fit** ([`Pool::grow`]): refused, it would
-//!   fail the run, for memory that another scan may hold only while it moves a buffer. It may
-//!   have what the room for turns has left, no scan opens before it, and it is refused once no
-//!   task runs that could give any back.
+//! - **A scan's growth waits where it does not fit** ([`Pool::grow`]), in any graph: refused, it
+//!   would fail the run, for memory that another scan holds only until it ends or has moved a
+//!   buffer. It is refused once no task runs that could give any back. Where scans take turns
+//!   it may have what the room for turns has left, and no scan opens before it.
 //! - **A scan opens beside another only where one could still grow** ([`Pool::left_by`]): scans
 //!   that all wait for room would all be refused.
 //! - **What a task held is kept past its end:** its floor, its grants and the most temporary
@@ -40,10 +40,28 @@ use crate::alloc_track;
 pub(super) struct Floor {
     pub bytes: u64,
     pub outputs: u64,
-    /// A scan's in a graph of rows alone: it may wait for others to end.
-    pub may_wait: bool,
-    /// What a scan may ask for past its floor.
+    /// What a scan's has more.
+    pub scan: Option<ScanFloor>,
+}
+
+/// What sets a scan's floor apart. What a scan reads has nowhere to spill, so a growth of its
+/// own waits for room where another task's is refused ([`Pool::grow`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ScanFloor {
+    /// What it may ask for past its floor.
     pub asks: u64,
+    /// It is in a graph of rows alone: it may wait for others to end before it opens.
+    pub turns: bool,
+}
+
+impl Floor {
+    fn takes_turns(&self) -> bool {
+        self.scan.is_some_and(|scan| scan.turns)
+    }
+
+    fn asks(&self) -> u64 {
+        self.scan.map_or(0, |scan| scan.asks)
+    }
 }
 
 /// The part of its floor a scan may ask for past it: its floor holds a batch of rows, and long
@@ -68,15 +86,29 @@ pub struct Memory {
     pub peak: u64,
 }
 
-/// Each reducer table's share of the pool (`docs/native-host.md` section 6): what `budget`
-/// leaves past every task's floor, `floors` summed, the host's own structures, `host`, and
-/// room for `moves`, in even parts among the graph's `tables`. A table grows at most its share
+/// What a run reserves before any table grows: of its `budget`, every task's floor, `floors`
+/// summed, and the host's own structures, `host`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Reserved {
+    pub budget: u64,
+    pub floors: u64,
+    pub host: u64,
+}
+
+/// Each reducer table's share of the pool (`docs/native-host.md` section 6): what the budget
+/// leaves past what is `reserved` and room for `moves`, in even parts among the graph's
+/// `tables`. A table grows at most its share
 /// past its floor (`reduce::share_target`). A growth's move holds its old buffer only within
 /// the step that grows, on the worker that runs it, so the moves held at once are at most one a
 /// worker, and `moves` is that many of the largest. Merge blocks past the floor's come from
 /// what the pool has free. `None` when the floors and host exceed the budget; moves past what
 /// they leave leave no share.
-pub(super) fn share(budget: u64, floors: u64, host: u64, moves: u64, tables: u64) -> Option<u64> {
+pub(super) fn share(reserved: Reserved, moves: u64, tables: u64) -> Option<u64> {
+    let Reserved {
+        budget,
+        floors,
+        host,
+    } = reserved;
     let pool = budget.checked_sub(floors.checked_add(host)?)?;
     Some(pool.saturating_sub(moves) / tables.max(1))
 }
@@ -91,15 +123,13 @@ pub(super) enum Unsizable {
 }
 
 /// Each task's table sized to its share (section 6), `tables` each task's table as planned, if
-/// it has one ([`reduce::share_target`]): the share of `budget` past `floors`, the planned
-/// floors summed, `host`, and room for `movers` moves of the largest a table makes at the share
+/// it has one ([`reduce::share_target`]): the share of the budget past what is `reserved`, and
+/// room for `movers` moves of the largest a table makes at the share
 /// with no such room. A table's move only shrinks with its share, so that room holds the moves
 /// of the tables sized to what is left.
 pub(super) fn size_tables(
     tables: &[Option<reduce::Config>],
-    budget: u64,
-    floors: u64,
-    host: u64,
+    reserved: Reserved,
     movers: u64,
 ) -> Result<Vec<Option<SharedTable>>, Unsizable> {
     let count = tables.iter().flatten().count() as u64;
@@ -107,7 +137,7 @@ pub(super) fn size_tables(
         // Nothing to size: [`Pool::new`] refuses what does not fit.
         return Ok(vec![None; tables.len()]);
     }
-    let whole = share(budget, floors, host, 0, count).ok_or(Unsizable::OverBudget)?;
+    let whole = share(reserved, 0, count).ok_or(Unsizable::OverBudget)?;
     let most_move = at_share(tables, whole)?
         .iter()
         .flatten()
@@ -115,7 +145,7 @@ pub(super) fn size_tables(
         .max()
         .unwrap_or(0);
     let moves = movers.saturating_mul(most_move);
-    let share = share(budget, floors, host, moves, count).ok_or(Unsizable::OverBudget)?;
+    let share = share(reserved, moves, count).ok_or(Unsizable::OverBudget)?;
     at_share(tables, share)
 }
 
@@ -180,7 +210,7 @@ impl Pool {
     /// room for scans to take turns in: a graph that needs more opens nothing.
     pub fn new(budget: u64, host: u64, floors: Vec<Floor>) -> Result<Self, NativeError> {
         let (scans, others): (Vec<&Floor>, Vec<&Floor>) =
-            floors.iter().partition(|floor| floor.may_wait);
+            floors.iter().partition(|floor| floor.takes_turns());
         let sum = |bytes: &mut dyn Iterator<Item = u64>| bytes.fold(0u64, u64::saturating_add);
         let all = sum(&mut scans.iter().map(|floor| floor.bytes));
         let others = sum(&mut others.iter().map(|floor| floor.bytes));
@@ -201,7 +231,7 @@ impl Pool {
             .into_iter()
             .map(|floor| Held {
                 floor,
-                waits: take_turns && floor.may_wait,
+                waits: take_turns && floor.takes_turns(),
                 ..Held::default()
             })
             .collect();
@@ -254,7 +284,7 @@ impl Pool {
     fn left_by(&self, floor: u64) -> Option<u64> {
         let left = self.turns.checked_sub(floor)?;
         let grows = left + self.free >= self.scan_asked.max(floor / 2);
-        let alone = || !(self.tasks.iter()).any(|held| held.floor.may_wait && !held.waits);
+        let alone = || !(self.tasks.iter()).any(|held| held.floor.takes_turns() && !held.waits);
         (self.growths.is_empty() && (grows || alone())).then_some(left)
     }
 
@@ -263,15 +293,15 @@ impl Pool {
         std::mem::take(&mut self.refused)
     }
 
-    /// Answer task `at`'s growth: granted or refused, or `None` for a scan of rows alone that
-    /// waits for room, to be one of the next [`Self::granted`] or [`Self::refuse_waiting`].
+    /// Answer task `at`'s growth: granted or refused, or `None` for a scan that waits for room,
+    /// to be one of the next [`Self::granted`] or [`Self::refuse_waiting`].
     pub fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<bool> {
         let Held { floor, extra, .. } = self.tasks[at];
-        if floor.may_wait {
+        if floor.takes_turns() {
             self.scan_asked = self.scan_asked.max(extra.saturating_add(plan.bytes()));
         }
         let granted = self.grant(at, plan);
-        if !granted && floor.may_wait {
+        if !granted && floor.scan.is_some() {
             self.growths.push((at, plan));
             return None;
         }
@@ -305,7 +335,7 @@ impl Pool {
             false => 0,
         };
         let lacks = request.saturating_add(kept).saturating_sub(self.free);
-        let lends = match self.tasks[at].floor.may_wait {
+        let lends = match self.tasks[at].floor.takes_turns() {
             true => self.turns,
             false => 0,
         };
@@ -328,7 +358,7 @@ impl Pool {
     /// What rows that would spill leave for the scans yet to end: what those may ask for, up to
     /// half of what was free when the graph opened.
     fn kept_for_scans(&self) -> u64 {
-        let asks: u64 = self.tasks.iter().map(|held| held.floor.asks).sum();
+        let asks: u64 = self.tasks.iter().map(|held| held.floor.asks()).sum();
         let Memory {
             budget,
             floors,
@@ -358,7 +388,7 @@ impl Pool {
         let held = std::mem::take(&mut self.tasks[at]);
         let freed = held.floor.bytes - held.floor.outputs;
         self.give_back(held.extra + held.temporary);
-        if held.floor.may_wait && self.waiting > 0 {
+        if held.floor.takes_turns() && self.waiting > 0 {
             self.turns += freed;
         } else {
             self.free += freed;
@@ -387,10 +417,15 @@ mod tests {
         Floor {
             bytes,
             outputs,
-            may_wait: false,
-            asks: 0,
+            scan: None,
         }
     }
+
+    /// A scan's in a graph of rows alone.
+    const TURNS: ScanFloor = ScanFloor {
+        asks: 0,
+        turns: true,
+    };
 
     fn plan(extra_bytes: u64, temporary_bytes: u64) -> GrowPlan {
         GrowPlan {
@@ -424,7 +459,7 @@ mod tests {
     /// A root and three scans of rows, each with 50 bytes of output slots.
     fn rows_graph() -> Vec<Floor> {
         let scan = |bytes| Floor {
-            may_wait: true,
+            scan: Some(TURNS),
             ..floor(bytes, 50)
         };
         vec![floor(60, 0), scan(400), scan(400), scan(300)]
@@ -466,7 +501,7 @@ mod tests {
     #[test]
     fn a_scan_opens_beside_another_where_one_could_still_grow() {
         let scan = Floor {
-            may_wait: true,
+            scan: Some(TURNS),
             ..floor(100, 0)
         };
         // 350 for turns, and 50 more to grow in.
@@ -510,6 +545,36 @@ mod tests {
         assert_eq!((memory.grants, memory.refusals), (3, 2));
     }
 
+    /// A scan beside a join waits too: for the floor and text of a scan that ends, not for what
+    /// the join took, which stays with it. The join, which can spill, is refused at once.
+    #[test]
+    fn a_growth_of_a_scan_beside_a_join_waits_for_another_scan_to_end() {
+        let scan = Floor {
+            scan: Some(ScanFloor {
+                asks: 10,
+                turns: false,
+            }),
+            ..floor(40, 0)
+        };
+        let rows = GrowPlan {
+            or_spill_rows: true,
+            ..plan(30, 0)
+        };
+        let mut pool = Pool::new(160, 0, vec![floor(20, 0), scan, scan, scan]).unwrap();
+        // The join asks for more than the 20 free.
+        assert_eq!(pool.grow(0, rows), Some(false));
+        assert_eq!(pool.grow(1, plan(15, 0)), Some(true));
+        assert_eq!(pool.grow(2, plan(15, 0)), None);
+        assert_eq!(pool.grow(3, plan(200, 0)), None);
+        assert!(pool.granted().is_empty());
+        pool.ended(1);
+        assert_eq!(pool.granted(), [2]);
+        // The last asks for more than the others ever give back.
+        pool.ended(2);
+        assert!(pool.granted().is_empty());
+        assert_eq!(pool.refuse_waiting(), [3]);
+    }
+
     /// A scan's growth may have what the room for turns has left, and gives it back. The root's
     /// may not, and no scan opens while a growth waits.
     #[test]
@@ -542,7 +607,7 @@ mod tests {
     #[test]
     fn rows_that_would_spill_leave_room_for_the_scans() {
         let scan = |asks| Floor {
-            asks,
+            scan: Some(ScanFloor { asks, turns: false }),
             ..floor(40, 0)
         };
         let rows = |extra| GrowPlan {
@@ -657,6 +722,14 @@ mod tests {
         reduce::config(&reducer(group_by, target), 1, frame_bytes).unwrap()
     }
 
+    fn reserved(budget: u64, floors: u64, host: u64) -> Reserved {
+        Reserved {
+            budget,
+            floors,
+            host,
+        }
+    }
+
     /// Every table grown to its share at once, with a move a mover beside them, fits what the
     /// budget leaves past the floors and the host. Tables of one config are sized alike, a task
     /// with no table has none, and a budget under the floors and the host sizes nothing.
@@ -668,7 +741,7 @@ mod tests {
         let (floors, host) = (1 << 20, 4096);
         for budget in [3 << 20, 16 << 20, 256 << 20] {
             for movers in [1, 4] {
-                let sized = size_tables(&tables, budget, floors, host, movers).unwrap();
+                let sized = size_tables(&tables, reserved(budget, floors, host), movers).unwrap();
                 assert_eq!(sized[1], None);
                 assert_eq!(sized[0], sized[3]);
                 let (mut grown, mut most_move) = (0, 0);
@@ -686,7 +759,7 @@ mod tests {
                 assert!(grown + movers * most_move <= pool, "{budget}, {movers}");
             }
         }
-        let over = size_tables(&tables, floors + host - 1, floors, host, 1);
+        let over = size_tables(&tables, reserved(floors + host - 1, floors, host), 1);
         assert_eq!(over, Err(Unsizable::OverBudget));
     }
 
@@ -695,23 +768,23 @@ mod tests {
     fn a_share_too_small_for_the_least_target_gets_it() {
         let least = config(1, SpillTarget::Bytes(64 << 10));
         let (floors, host) = (1 << 20, 4096);
-        let sized = size_tables(&[Some(least)], floors + host, floors, host, 1).unwrap();
+        let sized = size_tables(&[Some(least)], reserved(floors + host, floors, host), 1).unwrap();
         assert_eq!(sized[0].map(|table| table.target), Some(64 << 10));
     }
 
     #[test]
     fn a_share_is_the_pool_past_the_floors_host_and_moves_in_even_parts() {
-        assert_eq!(share(1_000, 300, 100, 0, 4), Some(150));
-        assert_eq!(share(1_000, 300, 100, 200, 4), Some(100));
+        assert_eq!(share(reserved(1_000, 300, 100), 0, 4), Some(150));
+        assert_eq!(share(reserved(1_000, 300, 100), 200, 4), Some(100));
         // Rounded down, so the shares fit the pool.
-        assert_eq!(share(1_000, 300, 100, 0, 7), Some(85));
+        assert_eq!(share(reserved(1_000, 300, 100), 0, 7), Some(85));
         // With no table, the pool is one part.
-        assert_eq!(share(1_000, 300, 100, 0, 0), Some(600));
-        assert_eq!(share(400, 300, 100, 0, 4), Some(0));
+        assert_eq!(share(reserved(1_000, 300, 100), 0, 0), Some(600));
+        assert_eq!(share(reserved(400, 300, 100), 0, 4), Some(0));
         // Moves are room, not reserved: past the pool they leave no share, not a refusal.
-        assert_eq!(share(1_000, 300, 100, 700, 4), Some(0));
-        assert_eq!(share(399, 300, 100, 0, 4), None);
-        assert_eq!(share(u64::MAX, u64::MAX, 1, 0, 1), None);
+        assert_eq!(share(reserved(1_000, 300, 100), 700, 4), Some(0));
+        assert_eq!(share(reserved(399, 300, 100), 0, 4), None);
+        assert_eq!(share(reserved(u64::MAX, u64::MAX, 1), 0, 1), None);
     }
 
     /// Every reducer grown to its share draws no refusal when the moves held at once are at
@@ -727,7 +800,7 @@ mod tests {
         // growth's extra reaches the share, and its move is the largest.
         let growths = [plan(200, 100), plan(400, 200), plan(600, 300)];
         let moves = workers * growths[2].temporary_bytes;
-        let share = share(budget, sum, host, moves, reducers as u64).unwrap();
+        let share = share(reserved(budget, sum, host), moves, reducers as u64).unwrap();
         let grown: u64 = growths.iter().map(|plan| plan.extra_bytes).sum();
         assert_eq!(grown, share);
         let mut pool = Pool::new(budget, host, floors).unwrap();

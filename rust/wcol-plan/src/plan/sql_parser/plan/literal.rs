@@ -1,0 +1,131 @@
+//! A literal as the scan compares it with a column.
+
+use super::exact::{exact_number, time_of_day, timestamp, Exact, Scaled};
+use super::{fold, Columns, PlanError, TYPED};
+use crate::plan::sql_parser::{BinOp, Expr, Number};
+use wcol_data::catalog::ColumnKind;
+use wcol_data::date::days_from_text;
+use wcol_exec::program::result_columns::Print;
+use wcol_predicate::float_key::float_text_literal;
+use wcol_predicate::Literal;
+
+/// A literal, kept exact: an integer above 2^53 must not round through `f64`.
+pub(in crate::plan::sql_parser) fn expr_to_literal(expr: &Expr<'_>) -> Option<Literal> {
+    match expr {
+        Expr::Int(value) => Some(Literal::Int(*value)),
+        Expr::Number(number) => number.double().map(Literal::float),
+        Expr::Str(value) => Some(Literal::Text(value.to_string())),
+        Expr::Binary {
+            op: BinOp::Sub,
+            left,
+            right,
+        } => match (left.as_ref(), right.as_ref()) {
+            (Expr::Int(0), Expr::Int(value)) => value.checked_neg().map(Literal::Int),
+            // A subquery's DECIMAL negated is a DECIMAL's arithmetic.
+            (Expr::Int(0), Expr::Number(number)) if !matches!(number, Number::Scaled { .. }) => {
+                // Only a DOUBLE's zero has a sign.
+                let zero = if number.is_double() { -0.0 } else { 0.0 };
+                number.double().map(|value| Literal::float(zero - value))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A literal as the scan compares it with a column.
+pub(super) enum ColumnLiteral {
+    /// As [`literal_for_column`] reads it, for a plain column.
+    Plain(Literal),
+    /// In the units of a column printing its own way.
+    Scaled(Scaled),
+}
+
+/// Literal `value` against `column`: a DECIMAL's number, or a DATE's, TIME's or TIMESTAMP's
+/// text, in the column's units; for a plain column, as [`literal_for_column`] reads it. A
+/// UUID's text is refused: a literal holds text, and a UUID column its raw bytes.
+pub(super) fn column_literal(
+    value: &Expr<'_>,
+    column: u32,
+    cols: &Columns<'_, '_>,
+) -> Result<ColumnLiteral, PlanError> {
+    let text = |expected| match value {
+        Expr::Str(text) => Ok(text.as_ref()),
+        _ => Err(PlanError::LiteralType(expected)),
+    };
+    let typed = |exact: Option<Exact>, digits, expected| {
+        let exact = exact.ok_or(PlanError::LiteralType(expected))?;
+        Ok(ColumnLiteral::Scaled(exact.at(digits)))
+    };
+    let date = fold::date(value);
+    match cols.print(column) {
+        Print::Plain => {
+            if let (Some(days), Some(ColumnKind::Number)) = (date, cols.kind(column)) {
+                return Ok(ColumnLiteral::Plain(Literal::Int(days)));
+            }
+            let literal = expr_to_literal(value).ok_or(PlanError::Unsupported(
+                "a value compared with a column is not a literal",
+            ))?;
+            Ok(ColumnLiteral::Plain(literal_for_column(
+                literal, column, cols,
+            )?))
+        }
+        Print::Decimal { scale } => typed(exact_number(value), scale, "a DECIMAL takes a number"),
+        Print::Date => {
+            const EXPECTED: &str = "a DATE takes 'YYYY-MM-DD'";
+            if let Some(time) = fold::time(value, false) {
+                return Ok(ColumnLiteral::Scaled(time.days()));
+            }
+            let days = match date {
+                Some(days) => Some(days),
+                None => days_from_text(text(EXPECTED)?.as_bytes()),
+            };
+            typed(days.map(Exact::integer), 0, EXPECTED)
+        }
+        Print::Time { unit, .. } => {
+            const EXPECTED: &str = "a TIME takes 'HH:MM:SS' and any fraction of a second";
+            let time = time_of_day(text(EXPECTED)?).map(|time| time.read_in(unit));
+            typed(time, unit.digits(), EXPECTED)
+        }
+        Print::Timestamp { unit, utc } => {
+            const EXPECTED: &str =
+                "a TIMESTAMP takes 'YYYY-MM-DD HH:MM:SS', any fraction of a second, and an offset from UTC only if adjusted to UTC";
+            let time = match (date, fold::time(value, utc)) {
+                (Some(_), _) if utc => return Err(PlanError::Unsupported(TYPED)),
+                (Some(days), _) => Some(Exact::integer(days * 86_400)),
+                (None, Some(time)) => Some(time),
+                (None, None) => timestamp(text(EXPECTED)?, utc).map(|time| time.read_in(unit)),
+            };
+            typed(time, unit.digits(), EXPECTED)
+        }
+        Print::Uuid => Err(PlanError::Unsupported(
+            "a UUID column compared with a literal",
+        )),
+    }
+}
+
+/// `value` as column `column` compares with it. A `'YYYY-MM-DD'` literal against a numeric
+/// column means days since 1970-01-01, the storage of Parquet `DATE` (and ClickBench
+/// `EventDate`). `'NaN'` and `'inf'` pass through for float columns. Any other text against a
+/// number, and any number against text, is refused: DuckDB casts one to the other's type, or
+/// refuses, and the executor compares neither.
+fn literal_for_column(
+    value: Literal,
+    column: u32,
+    cols: &Columns<'_, '_>,
+) -> Result<Literal, PlanError> {
+    match (&value, cols.kind(column)) {
+        (Literal::Text(text), Some(ColumnKind::Number)) => {
+            if float_text_literal(text).is_some() {
+                return Ok(value);
+            }
+            days_from_text(text.as_bytes())
+                .map(Literal::Int)
+                .ok_or(PlanError::TextForNumber)
+        }
+        (Literal::Int(_) | Literal::Float(_), Some(ColumnKind::Text)) => {
+            Err(PlanError::NumberForText)
+        }
+        _ => Ok(value),
+    }
+}

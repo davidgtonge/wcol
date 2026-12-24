@@ -10,9 +10,9 @@
 
 use std::cell::RefCell;
 
-use super::memory::{bytes_at, clear_last_error, set_last_error, FfiSymbol};
-use crate::tasks::finalise::json::{decode_result_columns, rows_json};
-use wcol_data::error::WcolError;
+use super::memory::{bytes_at, clear_last_error, fail, FfiSymbol};
+use crate::program::result_columns::decode_result_columns;
+use crate::tasks::finalise::json::rows_json;
 
 thread_local! {
     static RESULT_OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -66,11 +66,6 @@ pub extern "C" fn wcol_result_output_ptr() -> *const u8 {
     RESULT_OUTPUT.with(|cell| cell.borrow().as_ptr())
 }
 
-fn fail(error: impl Into<WcolError>) -> u32 {
-    set_last_error(error.into());
-    0
-}
-
 pub static JSON_FFI: [FfiSymbol; 2] = [
     FfiSymbol::of(wcol_result_json as *const ()),
     FfiSymbol::of(wcol_result_output_ptr as *const ()),
@@ -80,7 +75,7 @@ pub static JSON_FFI: [FfiSymbol; 2] = [
 mod tests {
     use super::*;
     use crate::ffi::memory::wcs_last_error_class;
-    use crate::tasks::finalise::json::{encode_result_columns, Print, ResultColumn};
+    use crate::program::result_columns::{encode_result_columns, Print, ResultColumn};
     use wcol_data::error::ErrorClass;
     use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
 

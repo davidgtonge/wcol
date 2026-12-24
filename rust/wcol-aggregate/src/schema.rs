@@ -25,6 +25,11 @@ const KIND_COUNT: u8 = 1;
 /// The wire kind of `approx_count_distinct(col)`: a count of the non-NULL rows and a sketch.
 pub const APPROX_DISTINCT: u8 = 6;
 
+/// The wire kinds of a [`Agg::Codeviation`] over its count, a population's variance or
+/// covariance, and over one less than its count, a sample's.
+pub const VAR_POP: u8 = 8;
+pub const VAR_SAMP: u8 = 9;
+
 /// What every partial frame of a job carries, fixed by the plan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Schema {
@@ -82,8 +87,8 @@ pub(crate) enum Keys {
 }
 
 /// One aggregate: its wire kind (0 COUNT(*), 1 COUNT, 2 SUM, 3 AVG, 4 MIN, 5 MAX,
-/// [`APPROX_DISTINCT`], [`COUNT_DISTINCT`]), its wire column id, and the state the reducer keeps
-/// for it.
+/// [`APPROX_DISTINCT`], [`COUNT_DISTINCT`], [`VAR_POP`], [`VAR_SAMP`]), its wire column id, and
+/// the state the reducer keeps for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AggSpec {
     pub kind: u8,
@@ -118,6 +123,7 @@ impl Schema {
                     | (4, MinInt | MinFloat | MinText)
                     | (5, MaxInt | MaxFloat | MaxText)
                     | (APPROX_DISTINCT, Sketch)
+                    | (VAR_POP | VAR_SAMP, Codeviation)
             )
         };
         if !specs.iter().all(fits) {

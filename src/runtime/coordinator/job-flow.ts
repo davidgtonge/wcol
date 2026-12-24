@@ -8,6 +8,7 @@
 import type { GraphPlan } from "./job-replay.ts";
 import { encodeFooters, planJob, readParquetFooter, resultJson, type JobPlan, type JobPlanRequest } from "./plan-dispatch.ts";
 import { rootBytes, sinkObjects, type GraphResult, type ObjectPart } from "./run-graph.ts";
+import { createLimiter } from "../concurrency.ts";
 import { WcolError } from "../error-class.ts";
 import type { WcolStreamWasm } from "../host/wasm-stream.ts";
 
@@ -27,6 +28,9 @@ export type JobGraphs = {
   keep(table: GraphResult): Promise<Uint8Array>;
   planNext(steps: readonly Uint8Array[]): QueryPlan | Promise<QueryPlan>;
 };
+
+/** Footers read at once: a query may name any number of files. */
+const FOOTER_READS = 8;
 
 const tooLarge = (byteCap: number) => new WcolError("bad_input", `json result exceeds ${byteCap} bytes`);
 
@@ -98,7 +102,10 @@ export async function runQuery(
   byteCap: number,
 ): Promise<QueryRun> {
   const planStarted = performance.now();
-  const footers = await Promise.all(sources.map(async (source) => ({ fileSize: source.size, footer: await host.footer(source) })));
+  const limit = createLimiter(FOOTER_READS);
+  const footers = await Promise.all(
+    sources.map((source) => limit(async () => ({ fileSize: source.size, footer: await host.footer(source) }))),
+  );
   const planRequest: JobPlanRequest = { ...request, footers };
   const plan = host.admit(planJob(wasm, planRequest));
   const runStarted = performance.now();

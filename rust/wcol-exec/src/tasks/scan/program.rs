@@ -36,7 +36,7 @@ use wcol_data::error::{WcolError, WcolResult};
 use wcol_parquet::Budgets;
 use wcol_predicate::{Literal, Predicate};
 
-const SCAN_WIRE_VERSION: u8 = 10;
+const SCAN_WIRE_VERSION: u8 = 11;
 
 /// What one scan reads, and the units of work it may claim.
 #[derive(Clone, Debug, PartialEq)]

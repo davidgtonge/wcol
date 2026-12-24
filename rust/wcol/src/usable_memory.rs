@@ -1,12 +1,14 @@
 //! The memory this process may use, from which its host sets a query's budget.
 
-use std::path::Path;
+#![allow(unsafe_code, reason = "OS calls for the memory a process may use")]
+
+use std::path::{Path, PathBuf};
 
 /// The machine's physical memory in bytes, or the least its cgroups hold it to where that is
 /// less. `None` where the system does not say.
 pub fn usable_memory() -> Option<u64> {
     let physical = physical_memory()?;
-    Some(cgroup_limit().map_or(physical, |limit| limit.min(physical)))
+    Some(limiting_cgroup().map_or(physical, |(limit, _)| limit.min(physical)))
 }
 
 /// The budget of each of `share` processes that run at once within `limit`: for one alone,
@@ -61,22 +63,25 @@ fn physical_memory() -> Option<u64> {
     filled.then_some(status.bytes[0])
 }
 
-/// The least cgroup v2 `memory.max` this process is held to: `None` on cgroup v1, outside Linux,
-/// or where every one it can see is `max`. A container may see no cgroup above its own.
-fn cgroup_limit() -> Option<u64> {
+/// The cgroup v2 whose `memory.max` holds this process to the least, with that limit: `None` on
+/// cgroup v1, outside Linux, or where every one it can see is `max`. A container may see no
+/// cgroup above its own.
+pub(crate) fn limiting_cgroup() -> Option<(u64, PathBuf)> {
+    let root = Path::new("/sys/fs/cgroup");
     let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let path = cgroups.lines().find_map(|line| line.strip_prefix("0::/"))?;
-    least_limit(Path::new(path), |cgroup| {
-        let max = Path::new("/sys/fs/cgroup").join(cgroup).join("memory.max");
-        std::fs::read_to_string(max).ok()
-    })
+    let (limit, cgroup) = least_limit(Path::new(path), |cgroup| {
+        std::fs::read_to_string(root.join(cgroup).join("memory.max")).ok()
+    })?;
+    Some((limit, root.join(cgroup)))
 }
 
-/// The least limit of the cgroup at `path` and of those it lies in, which hold it too, as
-/// `max_of` reads each one's `memory.max`. One that reads `max`, or has none, sets no limit.
-fn least_limit(path: &Path, max_of: impl Fn(&Path) -> Option<String>) -> Option<u64> {
+/// The least limit of the cgroup at `path` and of those it lies in, which hold it too, and whose
+/// it is, as `max_of` reads each one's `memory.max`. One that reads `max`, or has none, sets no
+/// limit.
+fn least_limit(path: &Path, max_of: impl Fn(&Path) -> Option<String>) -> Option<(u64, &Path)> {
     path.ancestors()
-        .filter_map(|cgroup| max_of(cgroup)?.trim().parse().ok())
+        .filter_map(|cgroup| Some((max_of(cgroup)?.trim().parse().ok()?, cgroup)))
         .min()
 }
 
@@ -119,10 +124,11 @@ mod tests {
             Some(max.to_string())
         };
         let limit = |path| least_limit(Path::new(path), max_of);
-        assert_eq!(limit("job/open"), Some(1000));
-        assert_eq!(limit("job/open/no-controller"), Some(1000));
-        assert_eq!(limit("job/wide"), Some(1000));
-        assert_eq!(limit("job/narrow"), Some(500));
+        let job = Some((1000, Path::new("job")));
+        assert_eq!(limit("job/open"), job);
+        assert_eq!(limit("job/open/no-controller"), job);
+        assert_eq!(limit("job/wide"), job);
+        assert_eq!(limit("job/narrow"), Some((500, Path::new("job/narrow"))));
         assert_eq!(limit("other"), None);
         assert_eq!(limit(""), None);
     }

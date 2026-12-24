@@ -71,6 +71,7 @@ fn run_batches(
         job,
         files: vec![TableFile::Parquet(footer)],
         iceberg: Vec::new(),
+        append: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -180,6 +181,7 @@ fn a_merged_step_holds_its_parquet_sink_within_its_floor() {
             job,
             files: vec![TableFile::Parquet(footer(&file).unwrap())],
             iceberg: Vec::new(),
+            append: None,
             min_bytes_per_node: None,
             hash_reducers: None,
         };
@@ -229,6 +231,7 @@ fn answer_of(
         job,
         files: vec![TableFile::Parquet(footer(&file).unwrap())],
         iceberg: Vec::new(),
+        append: None,
         min_bytes_per_node: None,
         hash_reducers: tasks,
     };
@@ -381,6 +384,31 @@ fn joins_spill_the_rows_they_have_no_room_for() {
     assert!(spilled_on_four > 0, "no join spilled on four threads");
 }
 
+/// Four scans a side each ask for up to 7.7 MB of text, 62 MB if all hold theirs at once, in
+/// half that: a scan there is no room for waits for one that ends, whichever the order picks to
+/// run, on one thread and on four, and the join answers as with no limit.
+#[test]
+fn a_scan_beside_a_join_waits_for_the_text_another_scan_holds() {
+    const ROOM: u64 = 32 << 20;
+    let sql = "SELECT COUNT(*), COUNT(a.WatchID), COUNT(b.WatchID), SUM(b.EventTime), \
+               MAX(a.URL), MIN(b.URL) FROM hits a FULL JOIN hits b \
+               ON a.WatchID = b.WatchID + b.EventTime % 2";
+    let threads = || Executor::Threads(Threads::new(4));
+    let free = answer_of(sql, 4, Some(4 << 30), (threads(), Some(4))).unwrap();
+    let floors = free.graphs.iter().map(|graph| &graph.run.memory);
+    let budget = floors
+        .map(|memory| memory.floors + memory.host)
+        .max()
+        .unwrap()
+        + ROOM;
+    let seeded = (0..6).map(|seed| Order::Seeded(seed).into());
+    for (at, executor) in seeded.chain([threads(), threads()]).enumerate() {
+        let ran = answer_of(sql, 4, Some(budget), (executor, Some(4)))
+            .unwrap_or_else(|why| panic!("order {at}: {why:?}"));
+        assert_eq!(ran.json, free.json, "order {at}");
+    }
+}
+
 /// Distinct counts beside other aggregates, and alone, of many groups. The reducers that join them
 /// read scans that still run beside reducers that end only once every scan has, and take from
 /// each what it sends: on one thread, two and eight, with tasks picked and reads delayed at
@@ -481,6 +509,7 @@ fn many_tiny_files_are_read_in_little_memory() {
             job: json_job(&[table], sql, ROW_CAP, PlannerHints::native(Some(BUDGET))),
             files: vec![TableFile::Parquet(footer.clone()); files],
             iceberg: Vec::new(),
+            append: None,
             min_bytes_per_node: None,
             hash_reducers: None,
         };

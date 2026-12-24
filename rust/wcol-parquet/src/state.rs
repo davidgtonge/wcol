@@ -123,6 +123,8 @@ fn fusable(spec: &Predicate, columns: &[ColumnMeta]) -> bool {
 }
 
 /// Whether the scanner evaluates `spec` on every page of its column, whatever the encoding.
+/// An integer `IN` takes the paths `<>` does: a dictionary page's acceptance, or another
+/// page's decoded values.
 pub(crate) fn evaluates(spec: &Predicate, columns: &[ColumnMeta]) -> bool {
     let Some(meta) = columns.get(spec.column() as usize) else {
         return false;
@@ -133,7 +135,7 @@ pub(crate) fn evaluates(spec: &Predicate, columns: &[ColumnMeta]) -> bool {
             Predicate::Compare {
                 value: Literal::Int(_),
                 ..
-            }
+            } | Predicate::In { .. }
         ),
         6 => matches!(
             spec,

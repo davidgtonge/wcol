@@ -3,7 +3,7 @@ import { errorReceipt } from "../../../src/runtime/error-class.ts";
 import { HttpRangeSource } from "../../../src/runtime/host/ports/http-range.ts";
 import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
 import { runStreamPool } from "../../../src/runtime/host/run-stream-pool.ts";
-import { claimingReadAt } from "../../../src/runtime/coordinator/unit-claims.ts";
+import { claimingReadAt } from "../../../src/runtime/host/claim-read.ts";
 import { isolateId } from "../colo.ts";
 import { createHostBytes } from "../../../src/runtime/host/host-bytes.ts";
 import { createIsolatePeak, isolateLoad, joinIsolate } from "./isolate-load.ts";
@@ -15,7 +15,6 @@ import {
   type GraphTaskEnv,
   type IsolateProgress,
   type RunProgramOptions,
-  type TaskTiming,
 } from "./types.ts";
 import { recordTaskError, writeIsolateProgress, writeTaskTiming } from "./records.ts";
 
@@ -65,21 +64,11 @@ export function nextUnitFromCoordinator(env: GraphTaskEnv, jobId: string, attemp
 
 export function sourceReader(env: GraphTaskEnv, source: GraphJobSource, etag: string | undefined): SourceReader {
   if ("url" in source) {
-    const http = new HttpRangeSource(source.url, { rangeOnly: true, etag: etag || null });
-    return {
-      read: (offset, length) => http.read(offset, length),
-    };
+    return new HttpRangeSource(source.url, { etag: etag || null });
   }
   if (!validateObjectKey(source.key)) throw new Error("object key rejected");
   const bucket = sourceBucket(env, source.bucket);
-  const range = new R2RangeSource(bucket, source.key, etag || undefined);
-  return {
-    read(offset, length) {
-      const hit = range.readIfLoaded(offset, length);
-      if (hit) return hit;
-      return range.read(offset, length);
-    },
-  };
+  return new R2RangeSource(bucket, source.key, etag || undefined);
 }
 
 function byteStream(): TransformStream<Uint8Array, Uint8Array> {
@@ -128,7 +117,7 @@ export function streamed(
 }
 
 /** Run one program. Attach producer bytes via `onPoolReady` or `inputLatch`. */
-export async function runProgram(options: RunProgramOptions): Promise<TaskTiming> {
+export async function runProgram(options: RunProgramOptions): Promise<void> {
   const {
     env,
     params,
@@ -257,19 +246,6 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
     });
     spillDiag = stats.spillDiag;
     outcome = "ok";
-    const profile = pool?.stats().profile;
-    return {
-      wallMs: performance.now() - started,
-      sourceReads: profile?.reads ?? 0,
-      sourceReadBytes: profile?.readBytes ?? 0,
-      wasmLoadMs,
-      writeWaitMs,
-      inputBytes: stats.inputBytes,
-      outputBytes: stats.outputBytes,
-      wasmMemoryBytes: stats.maxWasmMemoryBytes,
-      spillRuns: stats.spillRuns,
-      spillDiag: stats.spillDiag,
-    };
   } catch (error) {
     await recordTaskError(env, params.jobId, params.executionAttempt, params.taskId, params.slot, "runProgram", error);
     throw error;
@@ -321,7 +297,8 @@ export async function runProgram(options: RunProgramOptions): Promise<TaskTiming
 }
 
 export function outputBucketFor(env: GraphTaskEnv, bindingName: string): R2OutputBucket {
-  if (bindingName) return r2Bucket(env, bindingName);
+  // The coordinator names it (`sinkTarget`): `output`, or the bucket of a table appended to.
+  if (bindingName) return sourceBucket(env, bindingName);
   if (!env.OUTPUT) throw new Error("R2 output binding is missing");
   return env.OUTPUT;
 }

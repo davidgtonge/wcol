@@ -6,6 +6,9 @@ license = "MIT"
 description = "Parquet read and write: the sans-I/O scanner, the footer plan, and the encoder"
 publish = false
 
+[lints]
+workspace = true
+
 # gzip and ZSTD pages, on by default so that the crate's own tests cover them. `wcol-exec` turns
 # the default off and asks for each with a feature of its own, so the default node Wasm leaves
 # gzip out; without one, its chunks are unsupported, an error when a scan opens.
@@ -13,8 +16,6 @@ publish = false
 default = ["gzip", "zstd"]
 gzip = ["dep:miniz_oxide", "dep:crc32fast"]
 zstd = ["dep:zstd-sys"]
-# Portable SIMD kernels in wcol-predicate. Requires nightly-2026-05-01.
-simd = ["wcol-predicate/simd"]
 
 [dependencies]
 # gzip pages: the core inflate only, which writes into the caller's buffer. Without its default

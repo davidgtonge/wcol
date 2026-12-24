@@ -4,12 +4,15 @@
  * published object create-once and completes the job. From the mark on, the job's result is
  * that staged body: a retry or recovery finishes publishing it (`finishPublication`) rather
  * than running another attempt, whose result could never match what may already be published.
+ * An append to an Iceberg table publishes by a commit to its catalog instead
+ * (`iceberg-append.ts`).
  */
-import type { OutputLayout } from "../../../src/runtime/coordinator/execution-graph.ts";
+import type { OutputLayout } from "../../../src/runtime/execution-graph.ts";
 import type { ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 import { r2Bucket } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
+import { commitAppend, type IcebergAppend, stageAppend } from "./iceberg-append.ts";
 import { updateAttempt } from "./ledger.ts";
 import { outputBucket } from "./plan.ts";
 import { jobEnded } from "./sweep.ts";
@@ -25,9 +28,13 @@ import {
 } from "./record.ts";
 
 /** Where a job publishes its result: from its descriptor, so recovery publishes to the same place. */
-export type Publication = { kind: "parquet"; bucket: string; prefix: string } | { kind: "model"; name: string };
+export type Publication =
+  | { kind: "parquet"; bucket: string; prefix: string }
+  | { kind: "iceberg"; append: IcebergAppend }
+  | { kind: "model"; name: string };
 
 export function publicationOf(descriptor: JobDescriptor): Publication {
+  if (descriptor.kind === "parquet" && descriptor.append) return { kind: "iceberg", append: descriptor.append };
   if (descriptor.kind === "parquet" && descriptor.bucket && descriptor.prefix !== undefined) {
     return { kind: "parquet", bucket: descriptor.bucket, prefix: descriptor.prefix };
   }
@@ -81,6 +88,18 @@ export async function publishParquet(
   return publish(ctx, job.jobId, attempt, publication, staged);
 }
 
+/** Whether `attempt` completed the job by appending `outputs` to its Iceberg table. */
+export async function publishAppend(
+  ctx: GraphJobContext,
+  job: GraphJobRecord,
+  publication: Extract<Publication, { kind: "iceberg" }>,
+  outputs: ObjectPart[],
+  attempt: number,
+): Promise<boolean> {
+  const staged = await stageAppend(ctx, job.jobId, publication.append, outputs, attempt);
+  return publish(ctx, job.jobId, attempt, publication, staged);
+}
+
 /** Whether `attempt` completed the job by publishing its model. */
 export async function publishModel(
   ctx: GraphJobContext,
@@ -125,7 +144,31 @@ export async function finishPublication(
       return finishParquet(ctx, record.jobId, attempt, publication, staged);
     case "model":
       return finishModel(ctx, record.jobId, attempt, publication, staged);
+    case "iceberg":
+      return finishAppend(ctx, record.jobId, attempt, publication, staged);
   }
+}
+
+async function finishAppend(
+  ctx: GraphJobContext,
+  jobId: string,
+  attempt: number,
+  { append }: Extract<Publication, { kind: "iceberg" }>,
+  staged: string | undefined,
+): Promise<boolean> {
+  const appended = await commitAppend(ctx, jobId, attempt, append, staged);
+  return complete(
+    ctx,
+    jobId,
+    attempt,
+    (record) => {
+      record.snapshotId = appended.snapshotId;
+      record.outputRows = appended.rows;
+      record.outputObjects = appended.files;
+      record.outputBytes = appended.bytes;
+    },
+    [],
+  );
 }
 
 async function finishParquet(

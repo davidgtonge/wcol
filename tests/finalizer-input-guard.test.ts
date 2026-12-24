@@ -112,6 +112,6 @@ test("a gather root's inputs share the budget, checked before the root answers",
     assert.match(String(error), /too large for a JSON response/);
     return true;
   });
-  assert.deepEqual(ran.sort(), [0, 1]);
+  assert.deepEqual(ran.sort((a, b) => a - b), [0, 1]);
   assert.equal(sealed, false, "the root never answers");
 });

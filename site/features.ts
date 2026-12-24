@@ -1,5 +1,7 @@
 /** What each host runs, as the Docs page shows it. Each cell was tried on the release; the finer rules are in `docs/sql.md`. */
 
+import { MAIN } from "./pages.ts";
+
 type Status = "yes" | "soon" | "no";
 
 /** On your machine, in the browser and on Cloudflare. "soon" is only for what `ROADMAP.md` has. */
@@ -19,7 +21,8 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
       ["Parquet with GZIP, LZ4 or Brotli", NOWHERE, "On your machine, GZIP needs a build from source with <code>--features gzip</code>."],
       ["Numbers, booleans, text, dates, times, UUIDs, and decimals of up to 18 digits", EVERYWHERE],
       ["Nested columns, wider decimals, intervals and INT96 timestamps", NOWHERE],
-      ["A file at a URL", ["no", "yes", "yes"], "Its server must answer range requests."],
+      ["A Parquet file at a URL", EVERYWHERE, "Its server must answer range requests."],
+      ["A Parquet file in S3", ["yes", "no", "no"], `It uses <a href="/docs/command/#files-in-s3-and-at-urls">the settings of the AWS tools</a>. Cloudflare reads from R2.`],
       ["Several files read as one table", ["yes", "no", "yes"]],
       ["CSV", ["yes", "no", "no"], "A table of CSV has one file."],
       ["Iceberg tables", ["soon", "soon", "yes"], `They need <a href="/docs/deploy/#iceberg-catalogs">a build with Iceberg</a>.`],
@@ -31,19 +34,21 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
       ["<code>WHERE</code>, <code>GROUP BY</code>, <code>HAVING</code>, <code>ORDER BY</code> with <code>NULLS FIRST</code> or <code>LAST</code>, <code>LIMIT</code>, <code>DISTINCT</code>", EVERYWHERE],
       ["<code>WITH</code>, queries in <code>FROM</code>, <code>UNION</code>, <code>INTERSECT</code>, <code>EXCEPT</code>, <code>IN (SELECT …)</code>, and subqueries of one value", EVERYWHERE],
       ["<code>EXISTS</code>, and subqueries that refer to the outer row", EVERYWHERE],
+      ["<code>SELECT *</code> and <code>SELECT t.*</code>, of a join too", EVERYWHERE],
       ["More groups than fit in memory", ["yes", "no", "yes"], "They go to disk, or to R2 on Cloudflare."],
-      ["<code>WITH RECURSIVE</code>, <code>ROLLUP</code>, <code>CUBE</code>, <code>PIVOT</code>", NOWHERE],
+      ["<code>ROLLUP</code>, <code>CUBE</code>, <code>GROUPING SETS</code>", EVERYWHERE, "Not by a boolean."],
+      ["<code>WITH RECURSIVE</code>, <code>PIVOT</code>", NOWHERE],
     ],
   },
   {
     group: "Joins",
     rows: [
       [
-        "<code>INNER</code>, <code>LEFT</code>, <code>RIGHT</code>, <code>FULL</code>, <code>SEMI</code> and <code>ANTI JOIN</code>, and tables listed by commas",
+        "<code>INNER</code>, <code>LEFT</code>, <code>RIGHT</code>, <code>FULL</code>, <code>SEMI</code> and <code>ANTI JOIN</code>, with <code>ON</code> or <code>USING</code>, and tables listed by commas",
         EVERYWHERE,
       ],
       ["Joins of several files", ["yes", "soon", "yes"], "What does not fit in memory goes to disk, or to R2 on Cloudflare."],
-      ["Joins with no equality in <code>ON</code>, and <code>USING</code>", NOWHERE],
+      ["Joins with no equality in <code>ON</code>, and <code>NATURAL JOIN</code>", NOWHERE],
     ],
   },
   {
@@ -51,7 +56,13 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     rows: [
       ["<code>COUNT</code>, <code>SUM</code>, <code>AVG</code>, <code>MIN</code>, <code>MAX</code>, and <code>FILTER (WHERE …)</code>", EVERYWHERE],
       ["<code>COUNT(DISTINCT x)</code> and, of numbers, <code>APPROX_COUNT_DISTINCT</code>", EVERYWHERE, "In the browser, <code>COUNT(DISTINCT x)</code> of one column a query."],
-      ["Medians, percentiles, <code>STDDEV</code>, <code>STRING_AGG</code>", NOWHERE],
+      ["<code>STDDEV</code>, <code>VARIANCE</code>, <code>COVAR</code> and <code>CORR</code>, of a sample or a population", EVERYWHERE],
+      [
+        "<code>MEDIAN</code>, <code>QUANTILE_CONT</code>, <code>QUANTILE_DISC</code>, and <code>PERCENTILE_CONT</code> and <code>PERCENTILE_DISC</code> <code>WITHIN GROUP</code>",
+        EVERYWHERE,
+        "Not beside a <code>STDDEV</code> or its like. The different values of one group must fit in memory.",
+      ],
+      ["<code>STRING_AGG</code>", NOWHERE],
     ],
   },
   {
@@ -77,6 +88,9 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     rows: [
       ["Rows as JSON", EVERYWHERE],
       ["Results as Parquet files", ["yes", "no", "yes"]],
+      [`<a href="/docs/install/#nodejs">A Node.js package</a>`, ["yes", "no", "no"]],
+      [`<a href="/docs/python/">A Python package</a>`, ["soon", "no", "no"], "Build it from source until then."],
+      ["Answers as Arrow, for programs in Rust", ["yes", "no", "no"], `In <a href="${MAIN}/docs/arrow.md">a build with Arrow</a>.`],
       ["A dbt adapter", ["soon", "no", "no"]],
     ],
   },

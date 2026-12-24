@@ -8,6 +8,8 @@ mod temp;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
 
 use arrow_array::cast::AsArray;
 use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
@@ -22,7 +24,8 @@ use wcol::run_native::{Executor, Threads};
 use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::Entry;
-use wcol_exec::tasks::finalise::json::{write_value, Print};
+use wcol_exec::program::result_columns::Print;
+use wcol_exec::tasks::finalise::json::write_value;
 
 const HITS: &str = "data/hits_subset_500k.parquet";
 const DUCKDB: &str = "tests/fixtures/duckdb";
@@ -410,6 +413,24 @@ fn rows_come_in_large_batches() {
 }
 
 /// Set from another thread, its flag ends a query that has given no rows yet.
+/// A reader that waits only so long misses nothing: neither a batch, nor the end, nor why it came.
+#[test]
+fn a_timed_wait_gives_what_an_untimed_one_does() {
+    let sql = "SELECT URL, COUNT(*) AS n FROM hits GROUP BY URL ORDER BY n DESC, URL";
+    let mut timed = batches(open(HITS, sql).unwrap()).unwrap();
+    let (mut read, mut waits) = (Vec::new(), 0);
+    let ended = loop {
+        match timed.next_within(Duration::from_micros(50)) {
+            Poll::Ready(Some(batch)) => read.push(batch.unwrap()),
+            Poll::Ready(None) => break timed.next_within(Duration::ZERO),
+            Poll::Pending => waits += 1,
+        }
+    };
+    assert!(matches!(ended, Poll::Ready(None)));
+    assert!(waits > 0);
+    assert_eq!(read, answer(open(HITS, sql).unwrap()).unwrap().1);
+}
+
 #[test]
 fn a_cancelled_query_ends_with_an_error() {
     let query = open(HITS, "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL").unwrap();

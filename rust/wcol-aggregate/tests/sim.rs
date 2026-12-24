@@ -49,6 +49,10 @@ thread_local! {
     static LIMIT: Cell<isize> = const { Cell::new(isize::MAX) };
 }
 
+#[allow(
+    clippy::undocumented_unsafe_blocks,
+    reason = "each call hands the caller's own arguments to `System`, or fails as an allocator may"
+)]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let size = layout.size() as isize;
@@ -275,8 +279,8 @@ fn snapshot(rng: &mut Rng, keys: Keys, groups: usize, distinct: usize) -> Partia
                     Agg::SumInt | Agg::MinInt | Agg::MaxInt => int_stat(count, v),
                     Agg::SumFloat => float_stat(count, v as f64),
                     Agg::MinFloat | Agg::MaxFloat => float_stat(count, extreme),
-                    Agg::Sketch | Agg::MinText | Agg::MaxText => {
-                        unreachable!("KINDS holds no held state")
+                    Agg::Sketch | Agg::MinText | Agg::MaxText | Agg::Codeviation => {
+                        unreachable!("KINDS holds no held state or codeviation")
                     }
                 })
                 .collect::<Vec<_>>();
@@ -434,7 +438,9 @@ fn summarize(aggs: &[Agg], groups: &[PartialGroup], into: &mut Summary) {
                         s.sketch.as_ref().expect("a sketch").encode(&mut bytes);
                         Some(Value::Sketch(bytes))
                     }
-                    (_, Agg::MinText | Agg::MaxText) => unreachable!("no simulated text state"),
+                    (_, Agg::MinText | Agg::MaxText | Agg::Codeviation) => {
+                        unreachable!("no simulated text state or codeviation")
+                    }
                 };
                 (s.count, value)
             })

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { COORDINATOR_SLOT } from "../src/runtime/coordinator/execution-graph.ts";
+import { COORDINATOR_SLOT } from "../src/runtime/execution-graph.ts";
 import {
   assertNoStreamFanOut,
   isFullyColocated,
@@ -61,8 +61,8 @@ test("replay keeps verified object sinks and reruns every other sink", () => {
     edges: [{ from: 0, to: 2, transport: "do_rpc_wcs" }],
     rootTaskId: 2,
   });
-  assert.deepEqual(sinksToReplay(graph, new Set([1])).sort(), [2]);
-  assert.deepEqual(sinksToReplay(graph, new Set()).sort(), [1, 2]);
+  assert.deepEqual(sinksToReplay(graph, new Set([1])).sort((a, b) => a - b), [2]);
+  assert.deepEqual(sinksToReplay(graph, new Set()).sort((a, b) => a - b), [1, 2]);
 });
 
 test("a live lease with a null alarm is not a stranded job", () => {

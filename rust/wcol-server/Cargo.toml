@@ -6,6 +6,9 @@ license = "MIT"
 description = "SQL over Iceberg tables in S3, on the native host"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 wcol = { path = "../wcol", default-features = false, features = ["native", "iceberg"] }
 wcol-data = { path = "../wcol-data" }

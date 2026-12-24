@@ -41,6 +41,8 @@ pub enum Agg {
     MinText,
     /// A count and the [`Slot`] of the greatest text value, by bytes.
     MaxText,
+    /// Pairs of numbers' [`Codeviation`]: a number is a pair with itself.
+    Codeviation,
 }
 
 /// The values an aggregate reads of its input ([`Agg::reads`]).
@@ -53,6 +55,8 @@ pub(crate) enum Reads {
     /// Integers or floats.
     Numbers,
     Text,
+    /// Integers or floats, or a text column of [`PAIR`]s.
+    Pairs,
 }
 
 impl Agg {
@@ -65,6 +69,7 @@ impl Agg {
             Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat => Reads::Floats,
             Agg::Sketch => Reads::Numbers,
             Agg::MinText | Agg::MaxText => Reads::Text,
+            Agg::Codeviation => Reads::Pairs,
         }
     }
 
@@ -75,7 +80,8 @@ impl Agg {
     }
 
     /// Words this aggregate occupies in a row: its count, then an `i128` (low word first), an
-    /// `f64` sum's bits, a float min/max's [`float_key`], or a held state's [`Slot::word`].
+    /// `f64` sum's bits, a float min/max's [`float_key`], a [`Codeviation`]'s three `f64`s' or a
+    /// held state's [`Slot::word`].
     pub const fn words(self) -> usize {
         match self {
             Agg::Count => 1,
@@ -86,6 +92,7 @@ impl Agg {
             | Agg::Sketch
             | Agg::MinText
             | Agg::MaxText => 2,
+            Agg::Codeviation => 4,
         }
     }
 
@@ -100,7 +107,8 @@ impl Agg {
             | Agg::MinInt
             | Agg::MaxInt
             | Agg::MinFloat
-            | Agg::MaxFloat => None,
+            | Agg::MaxFloat
+            | Agg::Codeviation => None,
         }
     }
 
@@ -116,7 +124,8 @@ impl Agg {
             | Agg::MaxInt
             | Agg::MinFloat
             | Agg::MaxFloat
-            | Agg::Sketch => unreachable!("{self:?} keeps no text value"),
+            | Agg::Sketch
+            | Agg::Codeviation => unreachable!("{self:?} keeps no text value"),
         }
     }
 }
@@ -280,11 +289,15 @@ pub fn read(agg: Agg, w: &[u64]) -> State {
             count: w[0],
             value: key_to_f64(w[1]),
         },
+        Agg::Codeviation => State::Float {
+            count: w[0],
+            value: Codeviation::of(w).sum,
+        },
     }
 }
 
 /// Set the state in `w`, one aggregate's words of a row (its span from [`spans`]). A held
-/// state's slot is left for the caller to set.
+/// state's slot is left for the caller to set, and a [`Codeviation`] is no `State`.
 pub fn write(agg: Agg, w: &mut [u64], state: State) -> Result<(), AggError> {
     let (State::Count(count) | State::Int { count, .. } | State::Float { count, .. }) = state;
     if count > MAX_COUNT {
@@ -364,9 +377,10 @@ pub(crate) fn apply(agg: Agg, d: &mut [u64], s: &[u64]) {
         d.copy_from_slice(s);
         return;
     }
-    d[0] += s[0];
+    let count = d[0] + s[0];
     match agg {
         Agg::Count | Agg::Sketch | Agg::MinText | Agg::MaxText => {}
+        Agg::Codeviation => Codeviation::of(d).and(Codeviation::of(s)).put(d),
         Agg::SumInt => set_int(d, int_at(d) + int_at(s)),
         Agg::MinInt => set_int(d, int_at(d).min(int_at(s))),
         Agg::MaxInt => set_int(d, int_at(d).max(int_at(s))),
@@ -375,6 +389,65 @@ pub(crate) fn apply(agg: Agg, d: &mut [u64], s: &[u64]) {
         Agg::SumFloat => d[1] = (f64::from_bits(d[1]) + f64::from_bits(s[1])).to_bits(),
         Agg::MinFloat => d[1] = d[1].min(s[1]),
         Agg::MaxFloat => d[1] = d[1].max(s[1]),
+    }
+    d[0] = count;
+}
+
+/// The bytes of a pair in a text column: two `f64`s, little-endian.
+pub const PAIR: usize = 16;
+
+/// Pairs' count, each side's mean, and the sum of the products of their deviations from the
+/// means: a number's variance, of a pair with itself, and two numbers' covariance, but for the
+/// division. The sum is kept beside the means, never taken from sums of squares, which lose it
+/// where the means are large against the deviations. Merging is the pairwise update of Chan,
+/// Golub and LeVeque; a pair merges as a state of its own, and pairs all alike sum to 0 exactly.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Codeviation {
+    count: u64,
+    means: [f64; 2],
+    sum: f64,
+}
+
+impl Codeviation {
+    fn of(w: &[u64]) -> Self {
+        Self {
+            count: w[0],
+            means: [f64::from_bits(w[1]), f64::from_bits(w[2])],
+            sum: f64::from_bits(w[3]),
+        }
+    }
+
+    fn one(means: [f64; 2]) -> Self {
+        Self {
+            count: 1,
+            means,
+            sum: 0.0,
+        }
+    }
+
+    fn put(self, w: &mut [u64]) {
+        let [x, y] = self.means;
+        w[0] = self.count;
+        w[1..4].copy_from_slice(&[x.to_bits(), y.to_bits(), self.sum.to_bits()]);
+    }
+
+    /// Both's pairs, `other`'s at least one.
+    #[inline(always)]
+    fn and(self, other: Self) -> Self {
+        if self.count == 0 {
+            return other;
+        }
+        let count = self.count + other.count;
+        let added = other.count as f64;
+        let share = added / count as f64;
+        let ([x, y], [own_x, own_y]) = (other.means, self.means);
+        let means = [own_x + (x - own_x) * share, own_y + (y - own_y) * share];
+        Self {
+            count,
+            means,
+            // From one mean before and the other after, as DuckDB's: an infinity makes it NaN.
+            sum: self.sum + other.sum + (x - own_x) * (y - means[1]) * added,
+        }
     }
 }
 
@@ -645,6 +718,7 @@ pub fn check_inputs(aggs: &[Agg], inputs: &[(Input, i8)]) -> Result<(), AggError
             Int { .. } | IntDict { .. } | Float { .. } | FloatDict { .. }
         ),
         Reads::Text => matches!(input, Text { .. } | TextDict { .. }),
+        Reads::Pairs => !matches!(input, Rows | Present(_) | TextDict { .. }),
     };
     let reads_all = aggs
         .iter()
@@ -1104,7 +1178,8 @@ pub(crate) fn floats(
             | Agg::MaxInt
             | Agg::Sketch
             | Agg::MinText
-            | Agg::MaxText => return Err(AggError::Mismatch),
+            | Agg::MaxText
+            | Agg::Codeviation => return Err(AggError::Mismatch),
         };
         if count > 0 {
             let total = w[0].checked_add(count).filter(|&c| c <= MAX_COUNT);
@@ -1113,6 +1188,50 @@ pub(crate) fn floats(
         }
     }
     Ok(())
+}
+
+/// [`crate::columns::Columns::update`] of a [`Codeviation`] of `input`'s pairs, or of its numbers
+/// each with itself, at `at(group)` of `rows`: each run folds its kept rows in row order.
+pub(crate) fn codeviations(
+    rows: &mut [u64],
+    at: impl Fn(usize) -> Range<usize>,
+    runs: Runs,
+    input: Input,
+) -> Result<(), AggError> {
+    // One loop for every input: its values are read through `pair`.
+    let mut fold = |present: &[u8], pair: &dyn Fn(usize) -> [f64; 2]| {
+        for (g, run) in runs.each() {
+            let w = &mut rows[at(g)];
+            let kept = runs.kept_rows(run).filter(|&i| present[i] != 0);
+            let state = kept.fold(Codeviation::of(w), |state, i| {
+                state.and(Codeviation::one(pair(i)))
+            });
+            if state.count > MAX_COUNT {
+                return Err(AggError::Overflow);
+            }
+            state.put(w);
+        }
+        Ok(())
+    };
+    use Input::*;
+    match input {
+        Int { values, present } => fold(present, &|i| [values.get(i) as f64; 2]),
+        Float { values, present } => fold(present, &|i| [values.get(i); 2]),
+        IntDict {
+            ids,
+            entries,
+            present,
+        } => fold(present, &|i| [entries.get(ids[i] as usize) as f64; 2]),
+        FloatDict {
+            ids,
+            entries,
+            present,
+        } => fold(present, &|i| [entries.get(ids[i] as usize); 2]),
+        Text { values, present } => fold(present, &|i| {
+            [0, 1].map(|side| f64::from_le_bytes(fixed(values.get(i), side)))
+        }),
+        Rows | Present(_) | TextDict { .. } => Err(AggError::Mismatch),
+    }
 }
 
 /// Row `i`'s value of `input` as a sketch hashes it, `None` when NULL: an integer as it is, a
@@ -1599,6 +1718,111 @@ mod tests {
                     "{a} and {b}"
                 );
                 assert_eq!(row[0], (a + b + 2) as u64);
+            }
+        }
+    }
+
+    /// `rows`' codeviation, each run of `cut` rows a partial of its own, merged in `order`.
+    fn codeviation(rows: &[Option<[f64; 2]>], cut: usize, order: &mut Rng) -> Codeviation {
+        let present: Vec<u8> = rows.iter().map(|row| u8::from(row.is_some())).collect();
+        let mut offsets = vec![0];
+        let mut bytes = Vec::new();
+        for row in rows {
+            row.iter()
+                .flatten()
+                .for_each(|x| bytes.extend(x.to_le_bytes()));
+            offsets.push(bytes.len() as u32);
+        }
+        let mut partials: Vec<[u64; 4]> = (0..rows.len())
+            .step_by(cut)
+            .map(|at| {
+                let end = rows.len().min(at + cut);
+                let pairs = Input::Text {
+                    values: TextRows {
+                        starts: &offsets[at..=end],
+                        lengths: None,
+                        bytes: &bytes,
+                    },
+                    present: &present[at..end],
+                };
+                let mut state = [0; 4];
+                let runs = Runs {
+                    groups: &[0],
+                    heads: &[0],
+                    kept: None,
+                    start: 0,
+                    end: end - at,
+                };
+                codeviations(&mut state, |_| 0..4, runs, pairs).unwrap();
+                state
+            })
+            .collect();
+        while partials.len() > 1 {
+            let taken = partials.swap_remove(order.below(partials.len() as u64) as usize);
+            let into = order.below(partials.len() as u64) as usize;
+            apply(Agg::Codeviation, &mut partials[into], &taken);
+        }
+        Codeviation::of(&partials[0])
+    }
+
+    /// Against integers' exact answer: the error is a rounding of the means, however the rows
+    /// are split and in whatever order they merge.
+    #[test]
+    fn a_codeviation_is_exact_but_for_rounding_the_means_in_any_split_and_order() {
+        let mut rng = Rng::new(61);
+        for case in 0..600 {
+            let rows = 1 + rng.below(90) as usize;
+            let mut up_to = |bits: u64| {
+                let bits = rng.below(bits);
+                rng.below(1 << bits)
+            };
+            let (spread, mean) = (1 + up_to(20), [up_to(50) as i64, up_to(50) as i64]);
+            let pairs: Vec<Option<[i64; 2]>> = (0..rows)
+                .map(|_| {
+                    let pair = mean.map(|mean| mean + rng.below(spread) as i64);
+                    (rng.below(5) > 0).then_some(pair)
+                })
+                .collect();
+            let floats: Vec<_> = (pairs.iter())
+                .map(|pair| pair.map(|pair| pair.map(|x| x as f64)))
+                .collect();
+            let cut = 1 + rng.below(rows as u64) as usize;
+            let state = codeviation(&floats, cut, &mut rng);
+            let kept: Vec<[i128; 2]> = (pairs.iter().flatten())
+                .map(|pair| pair.map(i128::from))
+                .collect();
+            let n = kept.len() as i128;
+            assert_eq!(i128::from(state.count), n);
+            let sum = |of: &dyn Fn(&[i128; 2]) -> i128| kept.iter().map(of).sum::<i128>();
+            let products = n * sum(&|p| p[0] * p[1]) - sum(&|p| p[0]) * sum(&|p| p[1]);
+            let exact = products as f64 / n.max(1) as f64;
+            // A mean is off by a few of its last bits, and so is each deviation from it.
+            let last = mean.map(|mean| (mean as f64 + spread as f64) * f64::EPSILON);
+            let off = 4.0 * n as f64 * spread as f64 * (last[0] + last[1])
+                + 1e-13 * spread as f64 * spread as f64 * n as f64;
+            assert!(
+                (state.sum - exact).abs() <= off,
+                "case {case}: {} for {exact}, off by more than {off}",
+                state.sum
+            );
+        }
+    }
+
+    #[test]
+    fn a_codeviation_of_one_value_or_of_equal_ones_is_0_and_passes_infinities_on() {
+        let mut rng = Rng::new(67);
+        let mut of = |values: &[f64], cut: usize| {
+            let rows: Vec<_> = values.iter().map(|&x| Some([x, x])).collect();
+            codeviation(&rows, cut, &mut rng).sum
+        };
+        for x in [0.1, -7.0, 1e300, f64::NAN, f64::INFINITY] {
+            assert_eq!(of(&[x], 1), 0.0, "{x}");
+        }
+        for cut in [1, 3, 1000] {
+            assert_eq!(of(&[0.1; 1000], cut), 0.0);
+            assert_eq!(of(&[1e200, -1e200, 1e200], cut), f64::INFINITY);
+            for x in [f64::NAN, f64::INFINITY] {
+                assert!(of(&[1.0, x, 2.0], cut).is_nan(), "{x}");
             }
         }
     }

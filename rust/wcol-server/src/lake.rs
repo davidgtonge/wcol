@@ -9,12 +9,11 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wcol::footer_cache::plan_bytes;
 use wcol::native_job::{
     default_scans, footer_range, plan, run_graph_until_stopped, run_job_on, GraphRun, StepTables,
     TRAILER_BYTES,
 };
-use wcol::run_native::{ReadAt, Source, Threads};
+use wcol::run_native::{RangeRead, Source, Threads};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::iceberg_table::{
@@ -108,7 +107,7 @@ impl fmt::Debug for DataFile<'_> {
     }
 }
 
-impl ReadAt for DataFile<'_> {
+impl RangeRead for DataFile<'_> {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
         let fetch = |bytes| self.fetch(bytes);
         (self.lake.blocks).read(&self.sized, offset, buf, self.query, fetch)
@@ -251,6 +250,7 @@ impl Lake {
             iceberg,
             min_bytes_per_node: None,
             hash_reducers: None,
+            append: None,
         };
         let job = plan(&request)?;
         let planned = clock.lap();
@@ -472,6 +472,24 @@ fn job(tables: &[Version], sql: &str, limits: Limits) -> Job {
         },
         hints: PlannerHints::native(Some(limits.memory)),
     }
+}
+
+/// The heap a parsed footer holds, near enough to bound what is kept by: its column chunks, row
+/// groups, leaves and each leaf's statistic bounds.
+fn plan_bytes(plan: &Plan) -> u64 {
+    let bounds = |bounds: &[Option<Vec<u8>>]| -> usize {
+        let bytes: usize = bounds.iter().flatten().map(Vec::len).sum();
+        size_of_val(bounds) + bytes
+    };
+    let names: usize = plan.leaves.iter().map(|leaf| leaf.name.len()).sum();
+    let bytes = size_of_val(plan.chunks.as_slice())
+        + size_of_val(plan.row_groups.as_slice())
+        + size_of_val(plan.leaves.as_slice())
+        + size_of_val(plan.field_ids.as_slice())
+        + names
+        + bounds(&plan.min_bytes)
+        + bounds(&plan.max_bytes);
+    bytes as u64
 }
 
 struct Clock(Instant);

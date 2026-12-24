@@ -40,8 +40,6 @@ pub struct PhysicalPlannerConfig {
     pub max_nodes: u32,
     /// When a grouped aggregate's estimated state exceeds one reducer, partition it.
     pub hash_aggregate: HashAggregateConfig,
-    /// When a row top-k reads its printed columns in a second pass.
-    pub late_rows: crate::plan::late_rows::LateRowsConfig,
 }
 
 /// How the planner's edges between different slots move: between Durable Objects on Workers,
@@ -75,8 +73,6 @@ pub struct HashAggregateConfig {
     /// The most partitions the planner picks on its own for an aggregate written as one
     /// Parquet shard a partition, each shard's sink beside its reducers. At least 1.
     pub max_shards: u32,
-    /// Bytes one scan may buffer across all partition outputs before it blocks.
-    pub shuffle_buffer_bytes: u64,
     /// Force this power-of-two count. `None` uses the memory estimate. `Some(1)` stays on gather.
     pub reducers: Option<u32>,
     /// Spill overflow groups to R2 instead of hard-failing the group budget. On by
@@ -101,9 +97,8 @@ impl Default for PhysicalPlannerConfig {
             partition_columns: Vec::new(),
             min_bytes_per_node: 1,
             // Each scan is one input stream on a reducer, so this is also the scan ceiling.
-            max_nodes: wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS as u32,
+            max_nodes: wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32,
             hash_aggregate: HashAggregateConfig::default(),
-            late_rows: crate::plan::late_rows::LateRowsConfig::default(),
         }
     }
 }
@@ -116,9 +111,8 @@ impl Default for HashAggregateConfig {
             // Up to the stream limit. The estimate picks more than 64 only for groups that do
             // not fit in 64: those spill whatever the count, and 128 reducers spread the spill
             // and its merge (Q32 at 32 x 128: 18-24 s against 37-44 s at 32 x 64).
-            max_reducers: wcol_exec::transport::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
-            max_shards: wcol_exec::transport::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
-            shuffle_buffer_bytes: 1024 * 1024,
+            max_reducers: wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32,
+            max_shards: wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32,
             reducers: None,
             group_spill_enabled: true,
         }
@@ -218,11 +212,10 @@ impl PhysicalPlannerConfig {
         if self.hash_aggregate.max_reducers == 0
             || self.hash_aggregate.max_shards == 0
             || self.hash_aggregate.target_group_bytes == 0
-            || self.hash_aggregate.shuffle_buffer_bytes == 0
         {
             return Err(PlanError::BadConfig);
         }
-        let host_cap = wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS as u32;
+        let host_cap = wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32;
         if self.max_nodes > host_cap {
             return Err(PlanError::Unsupported(
                 "max_nodes exceeds per-node input stream limit",
@@ -313,7 +306,7 @@ pub fn hash_reducer_count(
 }
 
 /// The most scans of a table: a task takes an input stream from each.
-pub const MAX_SCANS: u32 = wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS as u32;
+pub const MAX_SCANS: u32 = wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32;
 
 /// The most scans of either table of a JOIN: a join task takes an input stream from each scan of
 /// both.
@@ -354,7 +347,7 @@ pub const ROWS_PER_REDUCER: u64 = 8 * 1024 * 1024;
 /// Largest power of two the host can fan out to (reducers are a scan's output stream ports).
 pub(super) fn largest_reducer_count(max_reducers: u32) -> u32 {
     let cap = max_reducers
-        .min(wcol_exec::transport::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32)
+        .min(wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32)
         .max(1);
     1 << (31 - cap.leading_zeros())
 }

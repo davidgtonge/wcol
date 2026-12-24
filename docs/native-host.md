@@ -32,7 +32,7 @@ unchanged.
 | 1. Schedule tasks, not operators | Implemented, tested | `Task::run_until_blocked` steps one `StreamPoolSession` (`wcol/src/run_native/mod.rs`); every job test runs whole tasks |
 | 2. One runner, two executors | Implemented, tested | `run_native(exec, sources, Executor, budget, sink)`: `Executor::Single(Order)` (`single.rs`) and `Executor::Threads(Threads)` (`threads.rs`) drive the same `Task::run_until_blocked` through the `Host` trait; `executors()` in `wcol/tests/common/jobs.rs` |
 | 3. Run until blocked, one mutex | Implemented, tested | `threads.rs`: one `Mutex<State>`, a worker takes `Box<Task>` out of `State::tasks`; the park rule in `run_until_blocked`; `NativeError::Stalled` (`tests.rs`, `a_stalled_graph_fails_with_each_tasks_wait`). Fairness measured as idle and lock wait (stage 4); no reservation, affinity or slices |
-| 4. Edges move two buffers | Implemented, tested | `edge.rs` (`edge`, `Out::moves`, `In::moves`, `Item`); pool calls `output_take`, `output_give`, `input_give`, `input_take` (`wcol-exec/src/transport/stream_pool.rs`); `edge/tests.rs` |
+| 4. Edges move two buffers | Implemented, tested | `edge.rs` (`edge`, `Out::moves`, `In::moves`, `Item`); pool calls `output_take`, `output_give`, `input_give`, `input_take` (`wcol-exec/src/stream_pool/mod.rs`); `edge/tests.rs` |
 | 5. A transport of its own | Implemented, tested | `EdgeTransport::Thread`, `CrossSlot::Thread` from a job's `"host": "native"` (`wcol-plan/src/plan/job_plan.rs`, `apply_planner_hints`); `wiring::wire` refuses Durable Object transports; `cross_slot_edges_take_the_configs_transport`, `a_native_plan_moves_edges_between_slots_on_threads`, `graphs_the_ports_cannot_carry_are_refused` |
 | 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::reserve`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_threaded_run_fails_with_reads_in_flight` |
 | 7. Floors at open, each byte once | Implemented, tested | `run_native::check_budget`, `NativeError::OverBudget`; `run_native/memory.rs` reserves every floor before any task opens, but for scans of rows that take turns, and grants the rest (`floors_over_the_budget_open_nothing`, `a_growth_is_granted_whole_or_refused`); a reducer's floor is its opening table, its spill block and two merge blocks. Outstanding: process memory is not checked against the budget |
@@ -109,7 +109,7 @@ The v2 host makes that small:
 
 Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-12-06):
 
-- **`StreamPoolSession`** (`wcol-exec/src/transport/stream_pool.rs`):
+- **`StreamPoolSession`** (`wcol-exec/src/stream_pool/`):
   - **Ports:** up to 128 input and 128 output (`MAX_STREAM_INPUT_PORTS`,
     `MAX_STREAM_OUTPUT_PORTS`). An input port's slot is `Empty`, `Free`, `Full` or `Lent`.
   - **Input on Workers:** `input_ptr`, `input_free`, `input_commit`, `input_end` and
@@ -454,6 +454,31 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     file. `Source::Memory`, bytes already in memory, is a test fake.
   - An I/O thread that panics fails the run as a failed read: its place comes back and its
     task wakes (`threads.rs`, `io`).
+- **Files elsewhere** (2026-12-24): a file in S3 or at a URL is a `Source::Remote`, whose bytes a
+  `RangeRead` gets, `wcol-remote`'s `RemoteFile` for the `wcol` command. Its reads are the ones a
+  local file would have, on the same I/O threads and into the same buffers, so they count in the
+  same floors and nothing is kept beside them. Two numbers differ, as such a read waits for a
+  server and not for this machine:
+  - up to `REMOTE_READS` (64) I/O threads, started when a read finds none idle, and no more than
+    `IO_PLACES`;
+  - up to four scans a worker, within what the memory holds (`native_job::remote_scans`): a scan
+    has two reads of its window in flight, and more scans are how more are.
+
+  Without a file elsewhere the command makes no client, reads no setting and starts no thread
+  for them. Every read of a file asks for the version that its footer came from, and a file with
+  neither an ETag nor a time is refused, as nothing could tell that it changed.
+
+  Now and then one answer comes at a trickle, or stops in the middle, while the others come at full
+  speed, and the query waits for it. The client drops such an answer and asks for the bytes that
+  have not come, of the same version (`traffic.rs`). What counts as such:
+  - At the mean pace of the other requests of the same host, over the time that it has been open,
+    it would have over eight times what it has, and over 128 KiB. There are at least four others.
+  - It has come for a second, and at its own pace the rest would take over a second more.
+
+  So on a slow line, or from a slow server, nothing is asked for again. An answer's rest is asked
+  for at most twice, and the last one is left to come however slow it is. The command says how
+  often it did this, if it did. Any other failure in the middle of an answer also asks only for the
+  rest.
 - **Claims:** answered by the worker between steps, from one queue per claim group, seeded with
   each scan's `own_units` (`claims.rs`, `Claims::next`; built). A scan that runs out takes another scan's units in its group, as the
   coordinator's queue lets it. A claim needs no I/O, so it is not sent to an I/O thread.
@@ -510,6 +535,10 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     completion is applied: the session steps no reducer while its spill op is pending
     (`StreamPoolSession::step_reduce`), and the reducer has one pending op at a time. A commit
     needs no I/O, and completes on the worker.
+  - Under a cgroup's memory limit each write, a sink's too, is followed by a read of a byte of
+    that cgroup's `memory.stat`, which makes Linux count at once the pages it has yet to write
+    to disk (`file_at::count_file_pages`). Its own count can be seconds late, and it killed fast
+    spills and exports that it had not slowed.
   - A task's file is created by the first put that reaches an I/O thread, and has no name once
     it is open (`file_at::temp_file`): it goes when the task ends, and when the run fails or its
     process is killed. A task that never spills creates nothing.
@@ -647,6 +676,13 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   and failed at 1 GiB, where three scans of 258 MiB shared 128 MiB to grow in and each asked for
   59 at once (`a_larger_budget_refuses_no_export_that_ran`). And 2M rows with pages of 34 MiB,
   which DuckDB wrote, failed at 1 GiB with 119 MiB of the scans' room idle.
+- **A scan of any graph waits so** (`ScanFloor`), beside reducers or joins too: only the room
+  for turns is for graphs of rows alone. A FULL JOIN of 500k rows with four scans a side, each
+  asking for up to 7.7 MB of text, was refused on four threads whenever every scan held its
+  text at once: in most runs with 48 MiB past the floors, and in every run with 32. It now runs
+  with 24, as the scan with no room waits for one that ends
+  (`a_scan_beside_a_join_waits_for_the_text_another_scan_holds`). What a join or a window was
+  granted stays with it, so scans that all wait are still refused.
 - **A scan opens beside another only where one could still grow** (`Pool::left_by`). Scans that
   all wait for room are all refused, since none can end. So past the first, a scan opens only if
   what is left holds the most any scan has asked for past its floor, and no less than half a

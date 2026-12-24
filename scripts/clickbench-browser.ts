@@ -12,7 +12,8 @@ import path from "node:path";
 import { browserProfile } from "../src/browser/profile.ts";
 import { runBrowserQuery } from "../src/browser/query.ts";
 import { footerCache, FOOTER_CACHE_BYTES } from "../src/browser/source.ts";
-import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
+import { openNodeSpillFile } from "../tests/helpers/spill-file.ts";
 import { clickbenchQueries } from "./clickbench-catalog.ts";
 import { expectedSql, oracleFor, rowsMatch } from "./clickbench-oracle.ts";
 import { assert, asText, localDuckDb, ROOT } from "./harness.ts";
@@ -32,7 +33,6 @@ const source = {
     return out;
   },
 };
-const wasm = { coordinator: instantiateCoordinatorWasm, node: instantiateNodeWasm };
 const yieldNow = () => new Promise<void>((resolve) => setImmediate(resolve));
 // As the worker keeps them; a local file names no version, so each query reads its footer.
 const footers = footerCache(FOOTER_CACHE_BYTES);
@@ -44,7 +44,7 @@ try {
   for (const { name, sql } of queries) {
     let line: Record<string, unknown>;
     try {
-      const { text, stats } = await runBrowserQuery(wasm, profile, { sql, table: "hits", location: { kind: "file", name: path.basename(parquet) } }, source, footers, yieldNow);
+      const { text, stats } = await runBrowserQuery(instantiateCoordinatorWasm, profile, { sql, table: "hits", location: { kind: "file", name: path.basename(parquet) } }, source, footers, yieldNow, openNodeSpillFile);
       const answer = JSON.parse(text) as { rows: unknown[][]; truncated?: boolean };
       const ours = asText(answer.rows);
       const oracle = oracleFor(sql);
@@ -58,6 +58,7 @@ try {
         runMs: Math.round(stats.runMs),
         reads: stats.reads,
         bytesRead: stats.bytesRead,
+        spilledMiB: Math.round(stats.spilledBytes / 1024 / 1024),
         peakMiB: Math.round(stats.peakMemoryBytes / 1024 / 1024),
       };
     } catch (error) {

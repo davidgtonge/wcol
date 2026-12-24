@@ -12,8 +12,8 @@
 //!   task waits on.
 //! - **Edges move buffers; the host copies no frame byte** (native-host.md §4). Each task owns
 //!   its edges' ends, and moves only those, so nothing guards a session while it steps.
-//! - **Reads** are byte ranges of a [`Source`], a file read in place (`pread`), landing in the
-//!   scan's own buffer, lent out and given back as edge buffers are (copy 1 stays gone off the
+//! - **Reads** are byte ranges of a [`Source`], a file read in place (`pread`) or from elsewhere
+//!   ([`RangeRead`]), landing in the scan's own buffer, lent out and given back as edge buffers are (copy 1 stays gone off the
 //!   worker's thread); claims are answered inline from [`claims`]; spill runs go to a file per
 //!   task, in a directory per run ([`spill`]).
 //! - **I/O is the I/O pool's** ([`Io`]): a source read, or a spill put or read, takes a place in
@@ -48,9 +48,13 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crate::alloc_track;
-use crate::file_at::{read_exact_at, storage_failed};
+use crate::file_at::{count_file_pages, read_exact_at, storage_failed};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
+use wcol_exec::stream_pool::{
+    PipelineStats, PoolPorts, ReadAt, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
+    STEP_SPILL_EXEC,
+};
 use wcol_exec::tasks::reduce::frame_bytes;
 use wcol_exec::tasks::reduce::program::SpillTarget;
 use wcol_exec::tasks::{finalise, join, reduce, scan};
@@ -58,9 +62,6 @@ use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{
     decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, RunParts, SPILL_OP_GROW,
     SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
-};
-use wcol_exec::transport::stream_pool::{
-    PipelineStats, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
 use wcol_plan::plan::execution_graph::{
     decode_task_program, ExecutionPlan, ExecutionTask, SlotId, TaskProgram,
@@ -70,7 +71,7 @@ use claims::Claims;
 use edge::{In, Out};
 pub use edge::{Item, Receiving, Ring, Sending};
 pub use memory::Memory;
-use memory::{Floor, Pool, Unsizable};
+use memory::{Floor, Pool, ScanFloor, Unsizable};
 pub use run::{BadTransition, Run};
 pub use single::Order;
 use spill::{Lent, Spill, SpillIo};
@@ -276,9 +277,10 @@ impl From<Threads> for Executor {
     }
 }
 
-/// An object read from elsewhere than a file here, by any thread. An I/O thread waits in the call.
-pub trait ReadAt: Sync + std::fmt::Debug {
-    /// Fill `buf` with the object's bytes from `offset`; a range past its end is
+/// A file elsewhere than on this machine, which any thread reads by ranges. An I/O thread waits in
+/// the call.
+pub trait RangeRead: Send + Sync + std::fmt::Debug {
+    /// Fill `buf` with the file's bytes from `offset`; a range past its end is
     /// [`ErrorClass::BadInput`].
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()>;
 }
@@ -289,8 +291,8 @@ pub trait ReadAt: Sync + std::fmt::Debug {
 pub enum Source<'a> {
     /// A file, read in place by any thread ([`file_at`](crate::file_at)).
     File(&'a File),
-    /// An object its host reads, as from S3.
-    Remote(&'a dyn ReadAt),
+    /// A file its host reads from elsewhere, as from S3.
+    Remote(&'a dyn RangeRead),
     /// Bytes already in memory: a test fake for fixtures. Production callers read files.
     Memory(&'a [u8]),
 }
@@ -312,7 +314,7 @@ impl Source<'_> {
                     storage_failed(format_args!("read at {offset}+{len}"), err)
                 }
             }),
-            Source::Remote(object) => object.read_exact_at(buf, offset),
+            Source::Remote(file) => file.read_exact_at(buf, offset),
             Source::Memory(bytes) => {
                 let bytes = usize::try_from(offset)
                     .ok()
@@ -463,8 +465,10 @@ fn reserve(
         task_floor(program, &wiring.tasks[at], wiring.slots[at])
             .map(|floor| match program {
                 TaskProgram::Scan(_) => Floor {
-                    may_wait: only_rows,
-                    asks: floor.bytes / memory::SCAN_ASKS,
+                    scan: Some(ScanFloor {
+                        asks: floor.bytes / memory::SCAN_ASKS,
+                        turns: only_rows,
+                    }),
                     ..floor
                 },
                 TaskProgram::Reducer(_) | TaskProgram::Finaliser(_) | TaskProgram::Join(_) => floor,
@@ -491,15 +495,18 @@ fn reserve(
     let planned = floors
         .iter()
         .fold(0u64, |sum, floor| sum.saturating_add(floor.bytes));
+    let reserved = memory::Reserved {
+        budget,
+        floors: planned,
+        host,
+    };
     let sized =
-        memory::size_tables(&tables, budget, planned, host, movers(executor)).map_err(|why| {
-            match why {
-                Unsizable::OverBudget => NativeError::OverBudget {
-                    floors: planned.saturating_add(host),
-                    budget,
-                },
-                Unsizable::Table { at, error } => opened(at)(format!("{error:?}")),
-            }
+        memory::size_tables(&tables, reserved, movers(executor)).map_err(|why| match why {
+            Unsizable::OverBudget => NativeError::OverBudget {
+                floors: planned.saturating_add(host),
+                budget,
+            },
+            Unsizable::Table { at, error } => opened(at)(format!("{error:?}")),
         })?;
     // Only a sized table's program changes: its floor is counted, and it is encoded, again.
     for (at, table) in sized.iter().enumerate() {
@@ -593,8 +600,7 @@ fn task_floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<
     Ok(Floor {
         bytes: floor(program, ports, slots)? as u64,
         outputs: (ports.outputs as u64).saturating_mul(slots.output as u64),
-        may_wait: false,
-        asks: 0,
+        scan: None,
     })
 }
 
@@ -1002,10 +1008,11 @@ impl<W> Unopened<W> {
             .heap(|| {
                 StreamPoolSession::open_graph(
                     &self.program,
-                    self.ports.inputs,
-                    self.ports.outputs,
-                    self.slots.input as u32,
-                    self.slots.output as u32,
+                    PoolPorts {
+                        inputs: self.ports.inputs,
+                        outputs: self.ports.outputs,
+                        slots: self.slots,
+                    },
                     BUDGET_SHARE,
                     RUN_PARTS,
                 )
@@ -1212,6 +1219,7 @@ impl<W: Write> Task<W> {
         }
         sink.write_all(bytes)
             .map_err(|err| task_error(self.id, storage_failed("sink", err)))?;
+        count_file_pages();
         self.session
             .output_release(port)
             .map_err(|err| task_error(self.id, err))?;
@@ -1221,10 +1229,15 @@ impl<W: Write> Task<W> {
     /// Take the read the task offers: a claim is answered at once, a source read submitted
     /// into a place reserved first, with the task's own buffer lent to it.
     fn take_read(&mut self, at: usize, host: &mut impl Host) -> Result<bool, NativeError> {
-        let (ticket, source, offset, len) = self.session.read_at();
-        if len == 0 {
+        let Some(ReadAt {
+            ticket,
+            source,
+            offset,
+            len,
+        }) = self.session.read_at()
+        else {
             return Ok(false);
-        }
+        };
         let fail = |error: String| task_error(self.id, error);
         if source == CLAIM_SOURCE {
             self.session.take_read_at();

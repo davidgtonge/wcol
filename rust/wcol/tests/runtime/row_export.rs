@@ -36,6 +36,7 @@ fn source_bytes() -> Vec<u8> {
             physical: 2,
             type_length: 0,
             logical: Logical::None,
+            field_id: None,
         }],
         ParquetEncodeConfig {
             max_row_group_rows: 10,

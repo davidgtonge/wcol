@@ -7,7 +7,7 @@ export const GITHUB = "https://github.com/davidgtonge/wcol";
 export const MAIN = `${GITHUB}/blob/main`;
 export const LATEST = `${GITHUB}/releases/latest/download`;
 /** The latest release, for the footer and the features. */
-export const RELEASE = "v0.2.0";
+export const RELEASE = "v0.2.1";
 
 const NAV = [
   ["/", "WCOL"],
@@ -101,8 +101,8 @@ export function howItWorks(diagram: string): string {
 <h2>One engine, three hosts</h2>
 <p>Tasks do no reading or networking of their own. They ask the program around them for data, and hand it their output. That lets the same tasks run in three places:</p>
 <ul>
-<li><strong>Native:</strong> on threads, reading local files and spilling to local disk.</li>
-<li><strong>Browser:</strong> as WebAssembly in one background worker, reading a local file or a URL. It cannot spill, so it stops queries that would need to.</li>
+<li><strong>Native:</strong> on threads, reading files on the machine, in S3 or at URLs, and spilling to local disk.</li>
+<li><strong>Browser:</strong> as WebAssembly in one background worker, reading a local file or a URL, and spilling to the browser’s private storage.</li>
 <li><strong>Cloudflare:</strong> as WebAssembly in Durable Objects, which are small servers started on demand. They read files from R2 and stream to one another. Large groupings can go to containers.</li>
 </ul>
 

@@ -2,8 +2,6 @@ import type { ContainerInstance } from "./containers.ts";
 import type { AttemptGraph, ReducerRuntime } from "./session.ts";
 import type { ErrorReceipt } from "../../../src/runtime/error-class.ts";
 import type { HostBytes } from "../../../src/runtime/host/host-bytes.ts";
-import type { ReducerIngressSession } from "../../../src/runtime/host/scan-edge-session.ts";
-import type { StreamRunStats } from "../../../src/runtime/host/wasm-stream.ts";
 import type { R2Env } from "../r2.ts";
 import type { ExportObject } from "../../../src/runtime/host/hive-upload-sink.ts";
 
@@ -63,7 +61,7 @@ export type RunParquetShardParams = RunTaskParams & {
   /** R2 binding name for the output bucket; empty uses `OUTPUT`. */
   outputBucket: string;
   /** The plan's output layout: `hive` splits the task's rows by `partitionBy` values. */
-  layout: import("../../../src/runtime/coordinator/execution-graph.ts").OutputLayout;
+  layout: import("../../../src/runtime/execution-graph.ts").OutputLayout;
 };
 
 export type RunConcatTaskParams = {
@@ -111,7 +109,7 @@ export type PreparedOutput =
       objectKey: string;
       /** R2 binding name for the output bucket; empty uses `OUTPUT`. */
       outputBucket: string;
-      layout: import("../../../src/runtime/coordinator/execution-graph.ts").OutputLayout;
+      layout: import("../../../src/runtime/execution-graph.ts").OutputLayout;
       exportProgram?: Uint8Array;
     };
 
@@ -157,7 +155,6 @@ export type GraphTaskNode = {
   runConcatTask(params: RunConcatTaskParams): Promise<{ bytes: number }>;
   prepareReducer(params: PrepareReducerParams): Promise<PrepareReducerHandle>;
   acceptScanEdge(params: AcceptScanEdgeParams): Promise<{ accepted: true }>;
-  waitConsumeReady(params: HashSessionParams): Promise<void>;
   completeScan(params: HashSessionParams): Promise<void>;
   sealReducer(params: HashSessionParams): Promise<void>;
   /** Stop the attempt here. Answers with the first failure its tasks had here before this. */
@@ -251,8 +248,8 @@ export type NodeRunHooks = {
 };
 
 export type HashIngressHolder = {
-  session: ReducerIngressSession | null;
-  stream?: PoolInputLatch | null;
+  /** The attempt prepared here, and what its task's inputs took. */
+  session: { readonly jobId: string; readonly executionAttempt: number; readonly latch: PoolInputLatch } | null;
   /** The reducer's host-byte ledger: each accepted edge counts the bytes it relays. */
   hostBytes?: HostBytes;
   /**
@@ -268,10 +265,8 @@ export function releaseHashIngress(holder: HashIngressHolder, error?: unknown): 
   const reason = error ?? new Error("hash ingress released");
   for (const edge of holder.edges ?? []) edge.abort(reason);
   holder.edges?.clear();
-  holder.session?.abort(reason);
+  holder.session?.latch.abort(reason);
   holder.session = null;
-  void holder.stream?.abort(reason);
-  holder.stream = null;
   holder.hostBytes = undefined;
 }
 
@@ -282,13 +277,8 @@ export type IsolateProgress = {
   inputBytes: number;
   outputBytes: number;
   wasmMemoryBytes: number;
-  leftoverBytes?: number;
-  outstandingReads?: number;
   spillRuns?: number;
-  egressPendingBytes?: number;
-  egressPeakPendingBytes?: number;
   yieldCount?: number;
-  maxPollsBetweenYields?: number;
 };
 
 /** `t{task}-slots.json`: written by every node program when it ends. Epoch ms. */
@@ -310,20 +300,6 @@ export type TaskTimingRecord = {
   sourceReadBytes?: number;
   /** A reducer's spill run uploads and reads (R2 PUTs and GETs). */
   spillIo?: import("../../../src/runtime/host/spill-r2-pool-driver.ts").SpillIo;
-};
-
-export type TaskTiming = {
-  wallMs: number;
-  /** Source range reads and their bytes, from the pool's read profile. */
-  sourceReads: number;
-  sourceReadBytes: number;
-  wasmLoadMs: number;
-  writeWaitMs: number;
-  inputBytes: number;
-  outputBytes: number;
-  wasmMemoryBytes: number;
-  spillRuns: number;
-  spillDiag?: NonNullable<StreamRunStats["spillDiag"]>;
 };
 
 export type GraphDoLocationHint = "wnam" | "enam" | "sam" | "weur" | "eeur" | "apac" | "oc" | "afr" | "me";

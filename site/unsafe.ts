@@ -44,8 +44,23 @@ const USES: readonly Use[] = [
     files: ["wcol-nodejs/src/napi.rs"],
   },
   {
+    what: "Calls to and from Python",
+    why: "Its interface is C. Only the Python package has these, and those in PyO3, the library it uses",
+    files: ["wcol-python/src/lib.rs", "wcol-python/src/failure.rs"],
+  },
+  {
+    what: "Waiting before a copy of the process is made",
+    why: "If a Python program forks while WCOL gives memory back, the copy could never give back its own. Only the Python package has this",
+    files: ["wcol-python/src/rest.rs"],
+  },
+  {
+    what: "Questions to the processor",
+    why: "Whether it has the instructions WCOL is built for. Only the Node.js and Python packages ask",
+    files: ["wcol/src/package.rs"],
+  },
+  {
     what: "Text in Arrow answers",
-    why: "WCOL checks that text is UTF-8, then tells the Arrow library not to check it again. Only a Rust program that turns on the arrow feature has this",
+    why: "WCOL checks that text is UTF-8, then tells the Arrow library not to check it again. Only the Python package has this, and a Rust program that turns on the arrow feature",
     files: ["wcol/src/arrow.rs"],
   },
   {

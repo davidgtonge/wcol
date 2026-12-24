@@ -431,6 +431,7 @@ fn joined<'a>(
     let source = std::mem::replace(&mut query.from.source, Source::OneRow);
     let alias = (!matches!(source, Source::Join(_))).then_some(outer);
     query.from.source = Source::Join(Box::new(Join {
+        using: Vec::new(),
         kind,
         left: Joined { source, alias },
         right: Joined {
@@ -438,6 +439,7 @@ fn joined<'a>(
             alias: Some(beside),
         },
         on: conjunction(on),
+        swapped: false,
     }));
     query.alias = None;
 }

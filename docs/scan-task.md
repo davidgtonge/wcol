@@ -962,7 +962,7 @@ one-line fix. Line numbers are as of the review.
 
 Since 2026-12-20 all of this is behind `wcol-exec`'s `kmeans` feature, which the Wasm builds
 turn on and native builds leave off: without it `RowSend::Resident`, `RowSink::Resident`, the
-pool's resident hooks (`transport/stream_pool/resident.rs`) and their exports
+pool's resident hooks (`stream_pool/resident.rs`) and their exports
 (`ffi/pool/resident.rs`) are not compiled, a scan program with wire tag 3 is refused, and the
 planner refuses `CREATE MODEL`.
 

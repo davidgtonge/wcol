@@ -47,7 +47,7 @@ function stripSource(text: string): Stripped {
   };
   let i = 0;
   while (i < text.length) {
-    const c = text[i];
+    const c = text.charAt(i);
     const open = isIdent(text[i - 1]) ? null : STRING_OPEN.exec(text.slice(i, i + 64));
     if (c === "\n") {
       newline();
@@ -136,12 +136,12 @@ function scanFile(text: string, test: boolean): FileScan {
     const inTest = test || testItem !== null;
     if (inTest) testLines += attrLines + 1;
     else production += attrLines + 1;
-    const decl = MOD.exec(line);
-    if (decl !== null && decl[2] === ";") {
+    const [, name, end] = MOD.exec(line) ?? [];
+    if (name !== undefined && end === ";") {
       const pathAttr = attrs.map((a) => PATH_ATTR.exec(a)?.[1]).find((p) => p !== undefined) ?? null;
-      mods.push({ name: decl[1], pathAttr, test: inTest, inline: inline.map((m) => m.name) });
-    } else if (decl !== null) {
-      pendingInline = decl[1];
+      mods.push({ name, pathAttr, test: inTest, inline: inline.map((m) => m.name) });
+    } else if (name !== undefined) {
+      pendingInline = name;
     }
     attrs = [];
     attrLines = 0;

@@ -3,11 +3,11 @@ import { describe, it } from "node:test";
 import { loadPrepared } from "../cloudflare/src/coordinator/plan.ts";
 import { publishModel, publishParquet, publishedPointerMatches } from "../cloudflare/src/coordinator/publish.ts";
 import { graphObjectKey, type GraphJobRecord, type JobDescriptor } from "../cloudflare/src/coordinator/record.ts";
-import { abortHashAttemptOnNode, acceptScanEdgeOnNode, refuseScanEdge } from "../cloudflare/src/node/reducer.ts";
+import { abortHashAttemptOnNode, acceptScanEdgeOnNode, completeScanOnNode, refuseScanEdge, sealReducerOnNode } from "../cloudflare/src/node/reducer.ts";
 import { WcolNode } from "../cloudflare/src/node/node.ts";
 import { WcolReducer } from "../cloudflare/src/node/reducer-container.ts";
 import { destinationForPort } from "../cloudflare/src/node/scan.ts";
-import { createReducerIngressSession } from "../src/runtime/host/scan-edge-session.ts";
+import { createPoolInputLatch } from "../src/runtime/host/pool-streams.ts";
 import {
   NODE_HASH_LEASE_MS,
   beginNodeExecution,
@@ -16,7 +16,7 @@ import {
   touchNodeLease,
 } from "../cloudflare/src/node/session.ts";
 import type { HashIngressHolder } from "../cloudflare/src/node/types.ts";
-import { WIRE_TAG_FOOTER_ROWS } from "../src/runtime/coordinator/execution-graph.ts";
+import { WIRE_TAG_FOOTER_ROWS } from "../src/runtime/execution-graph.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 
 describe("node execution lease", () => {
@@ -53,8 +53,10 @@ describe("node execution lease", () => {
       session: {
         jobId: "live",
         executionAttempt: 2,
-        abort() {
-          aborted = true;
+        latch: {
+          abort() {
+            aborted = true;
+          },
         },
       },
     } as unknown as HashIngressHolder;
@@ -105,7 +107,7 @@ describe("a reducer that ends", () => {
     for (let ticks = 0; ticks < 20; ticks++) {
       const { node, output } = await endingNode();
       await output;
-      for (let tick = 0; tick < ticks; tick++) await null;
+      for (let tick = 0; tick < ticks; tick++) await Promise.resolve();
       await node.sealReducer({ jobId: "job", executionAttempt: 1, step: 0 });
     }
   });
@@ -120,9 +122,18 @@ describe("refused scan edges", () => {
     assert.equal(seen.cancelled, false);
   });
 
+  it("a stale attempt's edge, completion and seal are refused, its stream left whole for the refusal", async () => {
+    const holder: HashIngressHolder = { session: { jobId: "job", executionAttempt: 2, latch: createPoolInputLatch(1) } };
+    const stale = { jobId: "job", executionAttempt: 1, step: undefined, scanTaskId: 0, scanIndex: 0, partition: 0 };
+    const { stream, seen } = edgeStream(1);
+    await assert.rejects(acceptScanEdgeOnNode(holder, { ...stale, stream }), /stale hash attempt job@1; have job@2/);
+    assert.deepEqual([stream.locked, seen.cancelled], [false, false]);
+    assert.throws(() => completeScanOnNode(holder, stale), /stale hash attempt/);
+    assert.throws(() => sealReducerOnNode(holder, stale), /stale hash attempt/);
+  });
+
   it("a duplicate edge fails with its stream left whole for the refusal", async () => {
-    const session = createReducerIngressSession({ jobId: "job", executionAttempt: 1, expectedScans: 1 });
-    const holder = { session } as unknown as HashIngressHolder;
+    const holder: HashIngressHolder = { session: { jobId: "job", executionAttempt: 1, latch: createPoolInputLatch(1) } };
     const params = { jobId: "job", executionAttempt: 1, step: undefined, scanTaskId: 0, scanIndex: 0, partition: 0 };
     const first = edgeStream(1);
     void acceptScanEdgeOnNode(holder, { ...params, stream: first.stream });

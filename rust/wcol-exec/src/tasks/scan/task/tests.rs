@@ -137,6 +137,7 @@ fn file(ids: &[u32]) -> Vec<ExportColumn> {
         physical: column.physical,
         type_length: column.type_length,
         logical: column.logical,
+        field_id: None,
     });
     columns.collect()
 }
@@ -184,10 +185,10 @@ fn fused_scan_starts_with_zero_counters() {
 fn fused_plus_residual_without_output_is_both() {
     let filter = vec![
         gt_zero(),
-        Predicate::In {
+        Predicate::Compare {
             column: 0,
-            values: vec![Literal::Int(1)],
-            negated: false,
+            op: CmpOp::Gt,
+            value: Literal::float(0.5),
         },
     ];
     let program = program(filter, count_by(Vec::new(), 1));
@@ -195,6 +196,21 @@ fn fused_plus_residual_without_output_is_both() {
     assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::Both);
     assert_eq!(split.fused.specs.len(), 1);
     assert_eq!(split.remaining.len(), 1);
+}
+
+/// A list of integers on an integer column is the scanner's, as `<>` is: no batch filter runs.
+#[test]
+fn an_integer_list_fuses() {
+    let listed = Predicate::In {
+        column: 0,
+        values: vec![Literal::Int(1), Literal::Int(2)],
+        negated: false,
+    };
+    let program = program(vec![listed], count_by(Vec::new(), 1));
+    let split = split_fusion(&program, &[0, 1, 2], None).unwrap();
+    assert_eq!(split.fused.roles[0], wcol_parquet::ColumnRole::FilterMask);
+    assert_eq!(split.fused.specs.len(), 1);
+    assert!(split.remaining.is_empty());
 }
 
 #[test]
@@ -255,15 +271,15 @@ fn a_list_of_row_ids_is_the_rows_the_scanner_keeps() {
 /// is the scanner's, its acceptance in that room.
 #[test]
 fn a_scans_floor_holds_its_residual_filter() {
-    let values = vec![Literal::Int(1), Literal::Int(2)];
+    let values = vec![Literal::Text("a".into()), Literal::Text("bc".into())];
     let listed = Predicate::In {
-        column: 0,
+        column: 2,
         values: values.clone(),
         negated: false,
     };
     let none = residual_floor(Vec::new(), Vec::new());
     let floor = |filter: Vec<Predicate>| residual_floor(filter, Vec::new()) - none;
-    assert_eq!(floor(vec![gt_zero()]), 0);
+    assert_eq!(floor(vec![gt_zero()]), fused_bytes(&[gt_zero()]));
     let (entries, mask) = (DICTIONARY_BYTES / 4, words_for(512) * size_of::<u32>());
     let residual = entries + mask + wcol_predicate::in_bytes(&values);
     let one = [listed.clone()];
@@ -275,6 +291,22 @@ fn a_scans_floor_holds_its_residual_filter() {
     let or = [Predicate::Or(vec![vec![gt_zero()], vec![listed]])];
     let held = mask + (entries + mask) + residual + predicates_bytes(&or);
     assert_eq!(floor(or.to_vec()), held);
+}
+
+/// An integer list is the scanner's, as long as an IN (subquery)'s set may be: the floor holds
+/// its copy and compiled list twice, for a bound that recompiles them while the last are held.
+#[test]
+fn a_scans_floor_holds_the_lists_it_fuses() {
+    let values: Vec<Literal> = (0..10_000).map(Literal::Int).collect();
+    let listed = [Predicate::In {
+        column: 0,
+        values: values.clone(),
+        negated: false,
+    }];
+    let floor =
+        residual_floor(listed.to_vec(), Vec::new()) - residual_floor(Vec::new(), Vec::new());
+    let held = predicates_bytes(&listed) + wcol_predicate::in_bytes(&values);
+    assert_eq!(floor, 2 * held);
 }
 
 /// A scan filters by the predicates it does not fuse before it computes its columns, and by

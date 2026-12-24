@@ -5,7 +5,7 @@
 import type { GraphPlan } from "../../src/runtime/coordinator/job-replay.ts";
 import type { ReadAt } from "../../src/runtime/coordinator/plan-dispatch.ts";
 import { rootBytes } from "../../src/runtime/coordinator/run-graph.ts";
-import { runInProcess, type InProcessRun } from "../../src/runtime/host/in-process.ts";
+import { runInProcess, type InProcessRun } from "../../src/runtime/coordinator/in-process.ts";
 import { slotWasm } from "../../src/runtime/host/wasm-node.ts";
 import { createMemoryR2SpillBucket } from "./memory-r2-spill-bucket.ts";
 

@@ -181,7 +181,7 @@ impl<'a> PlanCursor<'a> {
                 _ => return Err(WcolError::from("column null proof is invalid")),
             };
             let logical = cur.logical()?;
-            let name_len = u16::from_le_bytes(cur.array()?) as usize;
+            let name_len = cur.u32()? as usize;
             let name_bytes = cur.bytes(name_len)?;
             let name = std::str::from_utf8(name_bytes)
                 .map_err(|_| WcolError::from("column name is not utf-8"))?
@@ -247,7 +247,7 @@ pub fn encode_catalog(out: &mut Vec<u8>, catalog: &[CatalogColumn]) {
         out.push(u8::from(column.null_free));
         encode_logical(out, column.logical);
         let name = column.name.as_bytes();
-        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
         out.extend_from_slice(name);
     }
 }
@@ -332,9 +332,28 @@ mod tests {
         encode_catalog(&mut wire, &catalog);
         assert_eq!(PlanCursor::new(&wire).catalog().unwrap(), catalog);
         // A unit past SECONDS is no unit.
-        let timestamp = [13, 0, 0, 3, 0, b'a', b'.', b'b'];
+        let timestamp = [13, 0, 0, 3, 0, 0, 0, b'a'];
         let at = wire.windows(8).position(|w| w == timestamp).unwrap();
         wire[at + 1] = 4;
         assert!(PlanCursor::new(&wire).catalog().is_err());
+    }
+
+    /// A CSV's first line may be one title of any length.
+    #[test]
+    fn the_catalog_carries_a_name_past_64_kib() {
+        let column = |name: String| CatalogColumn {
+            name,
+            kind: ColumnKind::Text,
+            physical: 6,
+            type_length: 0,
+            logical: Logical::String,
+            max_def: 1,
+            max_rep: 0,
+            null_free: false,
+        };
+        let catalog = vec![column("a".repeat(70_000)), column("b".into())];
+        let mut wire = Vec::new();
+        encode_catalog(&mut wire, &catalog);
+        assert_eq!(PlanCursor::new(&wire).catalog().unwrap(), catalog);
     }
 }

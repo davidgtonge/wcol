@@ -7,7 +7,7 @@
 use std::ptr;
 
 use super::{misused, StreamPoolHandle};
-use crate::ffi::memory::{bytes_at, clear_last_error, set_last_error, FfiSymbol};
+use crate::ffi::memory::{bytes_at, recorded, FfiSymbol};
 
 /// The planned graph retains its sink between explicit commands.
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -29,16 +29,7 @@ pub unsafe extern "C" fn wcs_sp_command(
     let (Some(p), Some(bytes)) = (p, unsafe { bytes_at(bytes, len) }) else {
         return misused("wcs_sp_command", 0);
     };
-    match p.0.resident_command(kind, bytes) {
-        Ok(()) => {
-            clear_last_error();
-            1
-        }
-        Err(error) => {
-            set_last_error(error);
-            0
-        }
-    }
+    recorded(p.0.resident_command(kind, bytes)).map_or(0, |()| 1)
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]

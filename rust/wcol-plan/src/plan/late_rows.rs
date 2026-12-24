@@ -24,11 +24,11 @@ use crate::plan::query_dispatch::{
 use crate::plan::result::{export_columns_of, i64_column_values, row_result_columns};
 use crate::plan::table_files::TableFiles;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::program::NodeId;
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportFormat};
-use wcol_exec::tasks::finalise::json::{Print, ResultColumn};
 use wcol_parquet::Plan;
 use wcol_predicate::{Literal, Predicate};
 
@@ -39,22 +39,9 @@ pub const LATE_MAX_ROWS: u64 = 1024;
 /// of the rows it drops.
 pub const READ_BACK_BATCH_ROWS: u32 = 4096;
 
-/// Memory bounds that decide how a limited row query reads its printed columns late. It reads them
-/// late when one pass does not fit the scanner whole (`query_dispatch::scans_whole`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LateRowsConfig {
-    /// Uncompressed bytes per row group that one second-graph scan decodes. A larger column
-    /// gets a scan of its own.
-    pub group_bytes: u64,
-}
-
-impl Default for LateRowsConfig {
-    fn default() -> Self {
-        Self {
-            group_bytes: 32 << 20,
-        }
-    }
-}
+/// Uncompressed bytes per row group that one second-graph scan decodes. A larger column gets a
+/// scan of its own.
+const SCAN_GROUP_BYTES: u64 = 32 << 20;
 
 /// A limited row query whose printed columns are worth reading late.
 #[derive(Debug, PartialEq)]
@@ -369,15 +356,10 @@ fn read_back_scans(
         &query.table,
         TableFiles::Parquet(ids_of.zip(&narrowed).collect()),
     )?;
-    let groups = column_groups(
-        &query.projection,
-        width,
-        config.late_rows.group_bytes,
-        |group| {
-            let logical = query.read_back(group, ids);
-            scans_whole(&logical, &table, read_back_rows, config).unwrap_or(false)
-        },
-    );
+    let groups = column_groups(&query.projection, width, SCAN_GROUP_BYTES, |group| {
+        let logical = query.read_back(group, ids);
+        scans_whole(&logical, &table, read_back_rows, config).unwrap_or(false)
+    });
     // The job's scan budget, shared by the column groups: each group spreads its winning row
     // groups over its share, so no scan decodes every row group holding a pick. A scan reads one
     // object, so a group takes at least one for each that holds a pick.

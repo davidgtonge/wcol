@@ -40,6 +40,11 @@ pkg-web/
 *.wasm
 *.zip
 *.tsbuildinfo
+__pycache__/
+/python/wcol/_native.*
+!/python/wcol/_native.pyi
+/python/wheels/
+/python/THIRD-PARTY-LICENSES
 
 # Local benchmarks
 perf/
@@ -85,3 +90,11 @@ next-steps.md
 /archive/
 /cloudflare/celld/
 /scripts/create-publish-history.sh
+
+# The dbt adapter's macros and test models are SQL files, and its virtualenv stays out
+!dbt/**/*.sql
+dbt/.venv/
+
+# Python
+__pycache__/
+.pytest_cache/

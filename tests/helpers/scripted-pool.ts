@@ -5,7 +5,7 @@
  */
 import type { PoolWasm } from "../../src/runtime/host/wasm-stream.ts";
 
-/** `StreamPoolSession::step`'s status bits (`rust/wcol-exec/src/transport/stream_pool.rs`). */
+/** `StreamPoolSession::step`'s status bits (`rust/wcol-exec/src/stream_pool/mod.rs`). */
 export const PROGRESS = 1;
 export const RUNNABLE = 2;
 export const FINISHED = 4;

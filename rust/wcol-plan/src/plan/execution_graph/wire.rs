@@ -20,6 +20,11 @@ pub const WIRE_TAG_EXECUTION_GRAPH_V3: u8 = 6;
 /// Host wire tag: a footer-only answer, its row frames.
 pub const WIRE_TAG_FOOTER_ROWS: u8 = 0;
 
+/// The output trailer's format and object key bytes, always these. They stay on the wire: a job's
+/// graph is stored in R2, and recovery may read it back after a later deploy.
+const OUTPUT_FORMAT_PARQUET: u8 = 1;
+const NO_OBJECT_KEY: u8 = 0;
+
 pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
     match plan {
         ExecutionPlan::Footer(rows) => {
@@ -117,10 +122,7 @@ pub(super) fn encode_output_trailer(
 ) {
     if let Some(plan) = output {
         out.push(1);
-        out.push(match plan.format {
-            crate::plan::output_plan::OutputFormat::Json => 0,
-            crate::plan::output_plan::OutputFormat::Parquet => 1,
-        });
+        out.push(OUTPUT_FORMAT_PARQUET);
         out.push(match plan.layout {
             crate::plan::output_plan::OutputLayout::SingleFile => 0,
             crate::plan::output_plan::OutputLayout::Partitioned => 1,
@@ -128,12 +130,7 @@ pub(super) fn encode_output_trailer(
         });
         push_wire_str(out, &plan.destination.bucket);
         push_wire_str(out, &plan.destination.prefix);
-        if let Some(key) = &plan.destination.object_key {
-            out.push(1);
-            push_wire_str(out, key);
-        } else {
-            out.push(0);
-        }
+        out.push(NO_OBJECT_KEY);
     } else {
         out.push(0);
     }
@@ -141,13 +138,6 @@ pub(super) fn encode_output_trailer(
         OutputFinalizer::None => out.push(0),
         OutputFinalizer::ConcatParquet { partition_order } => {
             out.push(1);
-            out.extend_from_slice(&(partition_order.len() as u32).to_le_bytes());
-            for id in partition_order {
-                out.extend_from_slice(&id.to_le_bytes());
-            }
-        }
-        OutputFinalizer::ConcatJson { partition_order } => {
-            out.push(2);
             out.extend_from_slice(&(partition_order.len() as u32).to_le_bytes());
             for id in partition_order {
                 out.extend_from_slice(&id.to_le_bytes());

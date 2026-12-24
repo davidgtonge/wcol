@@ -6,8 +6,9 @@ use serde_json::json;
 use wcol::query::Column;
 use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{Entry, FloatVec, IntVec, OwnedColumn};
-use wcol_exec::tasks::finalise::json::{write_value, Print};
+use wcol_data::{Entry, FloatVec, IntVec, OwnedColumn, OwnedData};
+use wcol_exec::program::result_columns::Print;
+use wcol_exec::tasks::finalise::json::write_value;
 use wcol_plan::plan::ResultType;
 
 use crate::napi::Js;
@@ -67,18 +68,14 @@ pub fn column(column: OwnedColumn, ty: ResultType, form: Form) -> WcolResult<[Js
         }
         (_, Form::Columns) => {}
     }
-    match column {
-        OwnedColumn::I64 { values, nulls, .. } => integers(values, nulls, ty),
-        OwnedColumn::F64 { values, nulls, .. } => {
+    let nulls = column.nulls;
+    match column.data {
+        OwnedData::I64(values) => integers(values, nulls, ty),
+        OwnedData::F64(values) => {
             let values = doubles(values, ty)?;
             Ok([Js::from(nulls), Js::from(values), Js::Undefined])
         }
-        OwnedColumn::Utf8 {
-            offsets,
-            bytes,
-            nulls,
-            ..
-        } => match (ty, form) {
+        OwnedData::Utf8 { offsets, bytes } => match (ty, form) {
             (ResultType::Text | ResultType::Bytes, _) | (ResultType::IntegerSum, Form::Rows) => {
                 Ok(text(offsets, bytes, nulls))
             }
@@ -88,7 +85,7 @@ pub fn column(column: OwnedColumn, ty: ResultType, form: Form) -> WcolResult<[Js
             )),
             _ => Err(format!("text in a column of {ty:?}").into()),
         },
-        OwnedColumn::DictId { .. } => Err("a dictionary's ids".into()),
+        OwnedData::DictId { .. } => Err("a dictionary's ids".into()),
     }
 }
 
@@ -187,28 +184,22 @@ fn printed(column: OwnedColumn, print: Print) -> WcolResult<[Js; 3]> {
         ends.push(text.len() as u32);
         Ok::<_, WcolError>(())
     };
-    let nulls = match column {
-        OwnedColumn::I64 { values, nulls, .. } => {
+    let nulls = column.nulls;
+    match column.data {
+        OwnedData::I64(values) => {
             for (value, valid) in values.view().iter().zip(&nulls) {
                 row((*valid != 0).then_some(Entry::Int(value)))?;
             }
-            nulls
         }
-        OwnedColumn::Utf8 {
-            offsets,
-            bytes,
-            nulls,
-            ..
-        } => {
+        OwnedData::Utf8 { offsets, bytes } => {
             for (span, valid) in offsets.windows(2).zip(&nulls) {
                 let value = &bytes[span[0] as usize..span[1] as usize];
                 row((*valid != 0).then_some(Entry::Bytes(value)))?;
             }
-            nulls
         }
-        OwnedColumn::F64 { .. } | OwnedColumn::DictId { .. } => {
+        OwnedData::F64(_) | OwnedData::DictId { .. } => {
             return Err(format!("floats or ids where {print:?} is").into())
         }
-    };
+    }
     Ok([Js::from(nulls), Js::Text(text), Js::from(ends)])
 }

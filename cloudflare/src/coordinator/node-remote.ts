@@ -5,7 +5,7 @@
  * prepared with `prepareReducer`, its output streamed back, or uploaded as Parquet.
  */
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
-import { COORDINATOR_SLOT, isHashReducer } from "../../../src/runtime/coordinator/execution-graph.ts";
+import { COORDINATOR_SLOT, isHashReducer } from "../../../src/runtime/execution-graph.ts";
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import {
   type GraphRemote,
@@ -17,7 +17,7 @@ import {
 import { receiptError, type WcolError } from "../../../src/runtime/error-class.ts";
 import { concatBytes } from "../../../src/runtime/host/bytes.ts";
 import type { ExportObject } from "../../../src/runtime/host/hive-upload-sink.ts";
-import { attemptObjectKeyJobs } from "../../../src/runtime/host/parquet-attempt-key.ts";
+import { sinkTarget } from "./iceberg-append.ts";
 import { graphNodeStub, type GraphTaskEnv } from "../node/node.ts";
 import { reducerStub, type ReducerRuntime } from "../node/session.ts";
 import type { PreparedOutput } from "../node/types.ts";
@@ -183,7 +183,8 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
   const etags = () => prepared.descriptor.sources.map((source) => source.etag);
   const recordFirstRpc = firstRpcRecorder(ctx, job.jobId, attempt);
   const beatMs = heartbeatMs(ctx.settings.stallMs);
-  const outputBucket = prepared.descriptor.bucket ?? "";
+  const target = sinkTarget(ctx.env, prepared.descriptor, job.jobId, attempt, step);
+  const outputBucket = target.bucket;
   const layout = graph.output?.layout ?? "single_file";
   const programs = new Map(graph.tasks.map((task) => [task.id, task.program]));
   /** Where a task's destinations take its edges: the job's reducers, or nodes. */
@@ -193,7 +194,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
       : "node";
   const parquetOutput = (taskId: number, exportProgram?: Uint8Array): PreparedOutput => ({
     kind: "parquet",
-    objectKey: attemptObjectKeyJobs(job.jobId, taskId, attempt, step),
+    objectKey: target.key(taskId),
     outputBucket,
     layout,
     ...(exportProgram ? { exportProgram } : {}),
@@ -335,7 +336,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
     // The scan RPCs return as soon as a node has its task, so they are not held to `open`'s limit.
     runScan: async (task, scanIndex, output) => {
       const started = Date.now();
-      const target = { taskId: task.taskId, slot: task.slot };
+      const called = { taskId: task.taskId, slot: task.slot };
       const node = graphNodeStub(ctx.env, job.jobId, attempt, task.slot);
       const params = {
         jobId: job.jobId,
@@ -355,13 +356,13 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
         if (graph.rootOutput !== "parquet") {
           throw new Error(`scan ${task.taskId} on slot ${task.slot} sends its rows nowhere: a node streams rows to the task it feeds`);
         }
-        const objectKey = attemptObjectKeyJobs(job.jobId, task.taskId, attempt, step);
-        const uploaded = await callRpc("runParquetShardTask", { taskId: null, scanIndex }, target, started, () =>
+        const objectKey = target.key(task.taskId);
+        const uploaded = await callRpc("runParquetShardTask", { taskId: null, scanIndex }, called, started, () =>
           node.runParquetShardTask({ ...params, objectKey, outputBucket, layout }),
         );
         return { kind: "sink", output: { kind: "objects", objects: uploaded.objects }, invokedSlots: [task.slot] };
       }
-      const handle = await callRpc("runTask", { taskId: null, scanIndex }, target, started, () =>
+      const handle = await callRpc("runTask", { taskId: null, scanIndex }, called, started, () =>
         node.runTask({
           ...params,
           reducerRuntime: runtimeOf(output.destinations),

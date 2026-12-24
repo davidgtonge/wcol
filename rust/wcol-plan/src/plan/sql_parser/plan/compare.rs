@@ -1,14 +1,14 @@
 //! A comparison as the scan runs it: a column against a literal, or two columns as they are
 //! stored.
 
-use super::{
-    column_literal, compare_scaled, exact_number, expr_to_literal, fold, no_row, ColumnLiteral,
-    Columns, PlanError, TYPED,
-};
+use super::exact::{exact_number, Scaled};
+use super::filter::no_row;
+use super::literal::{column_literal, expr_to_literal, ColumnLiteral};
+use super::{fold, Columns, PlanError, TYPED};
 use crate::plan::sql_parser::Expr;
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 use wcol_exec::program::compute::{ArithOp, ColumnExpr, DateField, Ticks, Type, Value};
-use wcol_exec::tasks::finalise::json::Print;
+use wcol_exec::program::result_columns::Print;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 impl Columns<'_, '_> {
@@ -126,4 +126,34 @@ impl Columns<'_, '_> {
 
 fn two(ids: Vec<u32>) -> (u32, u32) {
     (ids[0], ids[1])
+}
+
+/// `column op value` as a comparison of integers. A value between two integers keeps, for `<`
+/// and `<=`, those up to its floor, and for `>` and `>=`, those above it; for `=` none and for
+/// `<>` every one. A value past `i64` keeps every row or none.
+fn compare_scaled(op: CmpOp, value: Scaled) -> (CmpOp, i64) {
+    const ALL: (CmpOp, i64) = (CmpOp::LtEq, i64::MAX);
+    const NONE: (CmpOp, i64) = (CmpOp::Gt, i64::MAX);
+    if let Some(value) = value.value() {
+        return (op, value);
+    }
+    let at_most = |bound: i128| match i64::try_from(bound) {
+        Ok(bound) => (CmpOp::LtEq, bound),
+        Err(_) if bound < 0 => NONE,
+        Err(_) => ALL,
+    };
+    let above = |bound: i128| match i64::try_from(bound) {
+        Ok(bound) => (CmpOp::Gt, bound),
+        Err(_) if bound < 0 => ALL,
+        Err(_) => NONE,
+    };
+    let Scaled { floor, exact } = value;
+    match op {
+        CmpOp::Eq => NONE,
+        CmpOp::NotEq => ALL,
+        CmpOp::Lt if exact => at_most(floor.saturating_sub(1)),
+        CmpOp::Lt | CmpOp::LtEq => at_most(floor),
+        CmpOp::GtEq if exact => above(floor.saturating_sub(1)),
+        CmpOp::Gt | CmpOp::GtEq => above(floor),
+    }
 }

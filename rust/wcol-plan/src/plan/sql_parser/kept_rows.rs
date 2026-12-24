@@ -34,17 +34,23 @@ pub(super) fn kept_rows<'a>(
     }
     let mut select = query.select.clone();
     let star = select.iter().any(|item| item.expr == Expr::Star);
-    let mut written: Vec<Ident<'a>> = Vec::new();
-    for item in select.iter_mut().filter(|item| item.expr != Expr::Star) {
-        let name = (item.name()).unwrap_or_else(|| names.add(output_name(&item.expr)));
-        // The reader tells two of one name apart.
-        let twice = !star && written.iter().any(|before| same_name(*before, name));
-        if twice {
-            item.alias = Some(names.add(format!("#s{}", written.len())));
+    let mut named: Vec<_> = select
+        .iter_mut()
+        .filter(|item| item.expr != Expr::Star)
+        .collect();
+    let name = |item: &SelectItem<'a>| {
+        item.name()
+            .unwrap_or_else(|| names.add(output_name(&item.expr)))
+    };
+    let written: Vec<Ident<'a>> = named.iter().map(|item| name(item)).collect();
+    for (at, (item, name)) in named.iter_mut().zip(&written).enumerate() {
+        // The reader tells two of one name apart, and its ORDER BY too, which reads an alias first.
+        let alike = written.iter().filter(|other| same_name(**other, *name));
+        if !star && alike.count() > 1 {
+            item.alias = Some(names.add(format!("#s{at}")));
         } else if item.name().is_none() {
-            item.alias = Some(name);
+            item.alias = Some(*name);
         }
-        written.push(name);
     }
     let mut rows = Rows {
         query,

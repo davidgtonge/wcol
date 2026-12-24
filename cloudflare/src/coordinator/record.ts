@@ -178,6 +178,10 @@ export type GraphJobRecord = {
   modelName?: string;
   modelKey?: string;
   modelSummary?: ModelTrainingSummary;
+  /** The snapshot an append added to its Iceberg table; none when it had no rows to add. */
+  snapshotId?: string;
+  /** The rows an append added. */
+  outputRows?: number;
 };
 
 export type PinnedSource = { location: JobSourceLocation; etag: string; size: number };
@@ -191,6 +195,8 @@ export type JobDescriptor = {
   byteCap: number;
   bucket?: string;
   prefix?: string;
+  /** Set for a `parquet` job whose files are appended to an Iceberg table, not published under `prefix`. */
+  append?: import("./iceberg-append.ts").IcebergAppend;
   kind: GraphJobRecord["kind"];
   modelName?: string;
   modelOptions?: { numClusters: number; maxIterations: number; seed: number; tolerance: number };

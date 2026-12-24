@@ -4,23 +4,20 @@
  * a failure ends the query with its error.
  */
 
-import { COORDINATOR_SLOT } from "../runtime/coordinator/execution-graph.ts";
+import { COORDINATOR_SLOT } from "../runtime/execution-graph.ts";
 import { runQuery, type QueryHost, type QuerySource } from "../runtime/coordinator/job-flow.ts";
 import type { GraphPlan } from "../runtime/coordinator/job-replay.ts";
-import { bytesSink, runInProcess } from "../runtime/host/in-process.ts";
-import type { PoolWasm, WcolStreamWasm } from "../runtime/host/wasm-stream.ts";
-import { admit, planRequestFor, resultBytesFor, type BrowserProfile, type TableLocation } from "./profile.ts";
+import { bytesSink, runInProcess } from "../runtime/coordinator/in-process.ts";
+import type { WcolStreamWasm } from "../runtime/host/wasm-stream.ts";
+import { admit, planRequestFor, resultBytesFor, rowBytesFor, type BrowserProfile, type TableLocation } from "./profile.ts";
+import { querySpill, type SpillFile } from "./spill.ts";
 
 /**
- * Fresh instances of the two modules, compiled once by the caller. A query never reuses an
- * instance: linear memory never shrinks, and an instance keeps a job's state after it.
+ * A fresh instance of the coordinator module, compiled once by the caller: it runs every task a
+ * node's does, so the browser downloads no other. A query never reuses an instance: linear memory
+ * never shrinks, and an instance keeps a job's state after it.
  */
-export type QueryWasm = {
-  /** The planner, the coordinator slot's tasks and the JSON answer: one instance a query. */
-  coordinator: () => Promise<WcolStreamWasm>;
-  /** Every other slot's tasks: one instance a slot, for each graph. */
-  node: () => Promise<PoolWasm>;
-};
+export type QueryWasm = () => Promise<WcolStreamWasm>;
 
 export type QueryRequest = { sql: string; table: string; location: TableLocation };
 
@@ -35,6 +32,8 @@ export type QueryStats = {
   fileBytes: number;
   /** The most Wasm memory the query's instances held together. */
   peakMemoryBytes: number;
+  /** Bytes the query wrote to its spill file. */
+  spilledBytes: number;
 };
 
 /** `source`, counting its reads. */
@@ -57,6 +56,7 @@ function counted(source: QuerySource): QuerySource & { reads(): number; bytes():
 
 /**
  * Run `request` over `source`, its footer from `footer`; resolves with the answer's JSON text.
+ * What does not fit in its memory goes to the file `openSpill` gives, deleted as the query ends.
  * `confirmDownload` is asked before each graph's first read of a URL, with the bytes its plan may
  * read of it, and ends the query if it says no.
  */
@@ -67,11 +67,13 @@ export async function runBrowserQuery(
   source: QuerySource,
   footer: (source: QuerySource) => Promise<Uint8Array>,
   yieldNow: () => Promise<void>,
+  openSpill: () => Promise<SpillFile>,
   confirmDownload: (bytes: number) => Promise<boolean> = async () => true,
 ): Promise<{ text: string; stats: QueryStats }> {
   const reader = counted(source);
-  const coordinator = await wasm.coordinator();
-  let running: PoolWasm[] = [coordinator];
+  const spill = querySpill(openSpill);
+  const coordinator = await wasm();
+  let running: WcolStreamWasm[] = [coordinator];
   /** What the query's sinks wrote, which it holds until it ends: its steps' rows and tables, its answer's rows. */
   let heldBytes = 0;
   let peakMemoryBytes = 0;
@@ -99,18 +101,21 @@ export async function runBrowserQuery(
     waitedMs += performance.now() - asked;
     if (!goOn) throw new Error("the query was not run: its download was turned down");
   };
+  let graphs = 0;
   const host: QueryHost = {
     footer,
-    admit: (plan) => admit(profile, plan),
+    admit,
     run: (graph, sources) => {
       running = [coordinator];
+      // A query's graphs number their tasks alike, and a task its runs.
+      const graphId = graphs++;
       let confirmed: Promise<void> | undefined;
-      // Placed as Cloudflare places them: the coordinator slot's tasks on the query's own
-      // coordinator instance (only that module has the root's steps), a node instance a slot.
+      // The coordinator slot's tasks run on the instance that planned the query, and every other
+      // slot's on one of its own, for each graph.
       return runInProcess(graph, {
         instance: async (slot) => {
           if (slot === COORDINATOR_SLOT) return coordinator;
-          const instance = await wasm.node();
+          const instance = await wasm();
           running.push(instance);
           return instance;
         },
@@ -122,27 +127,32 @@ export async function runBrowserQuery(
           return read.read(offset, length);
         },
         openSink: () => bytesSink((bytes) => (heldBytes += bytes)),
+        spill: (task) => ({ bucket: spill.bucket, keyPrefix: `g${graphId}/t${task.taskId}/` }),
+        rowMemoryBytes: rowBytesFor(profile),
         yieldToEventLoop: guardedYield,
-        // The answering task takes its inputs in this thread, not over the network: they are
-        // bounded by the query's memory budget, as everything here is, not by the budget a
-        // coordinator puts on what its tasks send it.
-        finalizerInputBytes: profile.memoryBytes,
+        // The answering task takes its inputs in this thread, not over the network, and spills what
+        // it cannot hold: `guardedYield` bounds its memory, whatever is sent to it.
+        finalizerInputBytes: Infinity,
       });
     },
   };
-  const ran = await runQuery(
-    coordinator,
-    planRequestFor(profile, request.sql, request.table, request.location),
-    [reader],
-    host,
-    resultBytesFor(profile),
-  );
-  if (ran.answer.kind !== "json") throw new Error("the browser answers in JSON rows");
-  measure();
-  return {
-    text: ran.answer.text,
-    stats: { planMs: ran.planMs, runMs: ran.runMs - waitedMs, reads: reader.reads(), bytesRead: reader.bytes(), fileBytes: source.size, peakMemoryBytes },
-  };
+  try {
+    const ran = await runQuery(
+      coordinator,
+      planRequestFor(profile, request.sql, request.table, request.location),
+      [reader],
+      host,
+      resultBytesFor(profile),
+    );
+    if (ran.answer.kind !== "json") throw new Error("the browser answers in JSON rows");
+    measure();
+    return {
+      text: ran.answer.text,
+      stats: { planMs: ran.planMs, runMs: ran.runMs - waitedMs, reads: reader.reads(), bytesRead: reader.bytes(), fileBytes: source.size, peakMemoryBytes, spilledBytes: spill.bytesWritten() },
+    };
+  } finally {
+    await spill.end();
+  }
 }
 
 function mib(bytes: number): string {

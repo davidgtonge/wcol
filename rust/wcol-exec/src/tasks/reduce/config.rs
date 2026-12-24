@@ -9,7 +9,8 @@ use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
 use wcol_aggregate::pack::Packing;
 use wcol_aggregate::schema::{AggSpec, Proofs, Schema};
 use wcol_aggregate::stream::MAX_FRAME;
-use wcol_aggregate::{table, Config, ConfigError, Emit, Limit, Reducer, Widths};
+use wcol_aggregate::table::{self, TableSize};
+use wcol_aggregate::{Config, ConfigError, Emit, Limit, Reducer, Widths};
 
 use crate::program::aggregates::{distinct_column, hashes_text_distinct, kind_tag};
 use crate::program::types::AggExpr;
@@ -165,8 +166,12 @@ pub(crate) fn sized_config(
         SpillTarget::HostShare => u64::MAX,
     };
     let target = shared_spill_budget(planned, budget_share).max(MIN_TARGET);
-    let ((groups, key_bytes, sketch_bytes), block_memory) =
-        split(&schema, target).map_err(Unsupported::Config)?;
+    let (table, block_memory) = split(&schema, target).map_err(Unsupported::Config)?;
+    let TableSize {
+        groups,
+        key_bytes,
+        sketch_bytes,
+    } = table;
     let config = Config {
         io_bytes: IO_BYTES.max(Config::min_io_bytes(&schema)),
         block_memory,
@@ -190,14 +195,13 @@ pub(crate) fn sized_config(
 /// [`MIN_TARGET`]'s; the blocks the rest of `target`, at most the other parts' worth of the
 /// table. So the most a target can be, which a native host lowers to a share
 /// ([`share_target`]), gives blocks no larger than its table, whose groups `table_size` bounds.
-fn split(schema: &Schema, target: u64) -> Result<((usize, usize, usize), usize), ConfigError> {
+fn split(schema: &Schema, target: u64) -> Result<(TableSize, usize), ConfigError> {
     let part = (target / TABLE_PART).max(MIN_TARGET);
-    let bytes = |g, k, s| target_bytes(schema, g, k, s);
-    let (groups, key_bytes, sketch_bytes) = table_size(schema, as_usize(part), bytes);
-    let table = target_bytes(schema, groups, key_bytes, sketch_bytes)?;
+    let size = table_size(schema, as_usize(part), |size| target_bytes(schema, size));
+    let table = target_bytes(schema, size)?;
     let others = table.saturating_mul(TABLE_PART as usize - 1);
     let blocks = as_usize(target).saturating_sub(table).min(others);
-    Ok(((groups, key_bytes, sketch_bytes), blocks))
+    Ok((size, blocks))
 }
 
 /// A reducer sized to a share of the pool: its spill target, and the old buffer its largest
@@ -225,11 +229,11 @@ pub fn share_target(planned: &Config, share: u64) -> Result<SharedTable, ConfigE
     // target's reducer holds past its move, `bytes_for` less the move's old buffer, and the move.
     let mut config = planned.clone();
     let mut sized = |target: u64| -> Result<(u64, u64), ConfigError> {
-        let ((groups, key_bytes, sketch_bytes), block_memory) = split(&planned.schema, target)?;
-        config.groups = groups;
-        config.start_groups = groups.min(START_GROUPS);
-        config.key_bytes = key_bytes;
-        config.sketch_bytes = sketch_bytes;
+        let (table, block_memory) = split(&planned.schema, target)?;
+        config.groups = table.groups;
+        config.start_groups = table.groups.min(START_GROUPS);
+        config.key_bytes = table.key_bytes;
+        config.sketch_bytes = table.sketch_bytes;
         config.block_memory = block_memory;
         let moves = Reducer::growth_bytes(&config)?;
         let held = Reducer::bytes_for(&config)?.saturating_sub(moves);
@@ -242,9 +246,8 @@ pub fn share_target(planned: &Config, share: u64) -> Result<SharedTable, ConfigE
             move_bytes: least.1,
         });
     }
-    let (g, k, s) = (planned.groups, planned.key_bytes, planned.sketch_bytes);
-    let schema = &planned.schema;
-    let most = target_bytes(schema, g, k, s)? as u64 + planned.block_memory as u64;
+    let table = target_bytes(&planned.schema, planned.table())?;
+    let most = table as u64 + planned.block_memory as u64;
     // The least target fits; the result is the most that fits, where targets fit up to some
     // target and fail above it.
     let (mut lo, mut hi) = (MIN_TARGET, most.max(MIN_TARGET));
@@ -262,16 +265,10 @@ pub fn share_target(planned: &Config, share: u64) -> Result<SharedTable, ConfigE
     })
 }
 
-/// A table's bytes as a spill target counts them: its groups, key bytes and sketch bytes,
-/// every group's states at their narrowest.
-fn target_bytes(
-    schema: &Schema,
-    groups: usize,
-    key_bytes: usize,
-    sketch_bytes: usize,
-) -> Result<usize, ConfigError> {
+/// A table's bytes as a spill target counts them: every group's states at their narrowest.
+fn target_bytes(schema: &Schema, size: TableSize) -> Result<usize, ConfigError> {
     let narrowest = schema.state_bytes(Widths::Narrowest);
-    table::bytes_for(groups, key_bytes, sketch_bytes, narrowest, schema.packing())
+    table::bytes_for(size, narrowest, schema.packing())
 }
 
 fn as_usize(bytes: u64) -> usize {
@@ -299,11 +296,11 @@ pub fn combiner_config(
         frame_bytes,
         mode: CombineMode::Adaptive,
     };
-    let (groups, key_bytes, sketch_bytes) = table_size(&schema, budget, |g, k, s| {
-        (config.groups, config.key_bytes, config.sketch_bytes) = (g, k, s);
+    let size = table_size(&schema, budget, |size| {
+        config.set_table(size);
         Combiner::bytes_for(&config)
     });
-    (config.groups, config.key_bytes, config.sketch_bytes) = (groups, key_bytes, sketch_bytes);
+    config.set_table(size);
     match Combiner::bytes_for(&config).map_err(Unsupported::Config)? {
         bytes if bytes > budget => Err(Unsupported::Budget(bytes)),
         _ => Ok(config),
@@ -347,7 +344,8 @@ pub fn folded(aggregates: &[AggExpr]) -> Vec<AggExpr> {
 
 /// The partials' schema: a text key part
 /// is a string, a FLOAT or DOUBLE one a float; a FLOAT or DOUBLE column's SUM, MIN and MAX are
-/// floats, and a text column's MIN and MAX text. A COUNT(DISTINCT)'s column is the last key
+/// floats, and a text column's MIN and MAX text. A variance's column is a number, or a text of
+/// pairs of floats whose covariance it is. A COUNT(DISTINCT)'s column is the last key
 /// part, an integer when the scans hash it. An approx distinct is a sketch of a number column,
 /// as the scans only sketch numbers.
 ///
@@ -403,6 +401,7 @@ pub fn schema(
                 AggKind::Min => extreme(Agg::MinInt, Agg::MinFloat, Agg::MinText),
                 AggKind::Max => extreme(Agg::MaxInt, Agg::MaxFloat, Agg::MaxText),
                 AggKind::ApproxDistinct => numeric(Agg::Sketch, Agg::Sketch),
+                AggKind::VarPop | AggKind::VarSamp => Ok(Agg::Codeviation),
             }?;
             Ok(AggSpec {
                 kind: kind_tag(agg.kind),
@@ -455,23 +454,21 @@ fn proofs(keys: &[&CatalogColumn], aggregates: &[AggExpr], catalog: &[CatalogCol
     }
 }
 
-/// The most groups, and their key and sketch arenas, for which `bytes` (of groups, key bytes
-/// and sketch bytes) fits `target`; at least one group, or [`MIN_STRING_GROUPS`] with string
+/// The most groups, and their key and sketch arenas, for which `bytes` of that size fits
+/// `target`; at least one group, or [`MIN_STRING_GROUPS`] with string
 /// keys, past the target if need be. One group with a longest key and sketches is the bound
 /// below which a spill could not progress, and [`MIN_TARGET`] holds it for fixed keys.
 fn table_size(
     schema: &Schema,
     target: usize,
-    mut bytes: impl FnMut(usize, usize, usize) -> Result<usize, ConfigError>,
-) -> (usize, usize, usize) {
-    let mut fits = |groups: usize| {
-        bytes(
-            groups,
-            key_bytes(schema, groups),
-            sketch_bytes(schema, groups),
-        )
-        .is_ok_and(|bytes| bytes <= target)
+    mut bytes: impl FnMut(TableSize) -> Result<usize, ConfigError>,
+) -> TableSize {
+    let sized = |groups: usize| TableSize {
+        groups,
+        key_bytes: key_bytes(schema, groups),
+        sketch_bytes: sketch_bytes(schema, groups),
     };
+    let mut fits = |groups: usize| bytes(sized(groups)).is_ok_and(|bytes| bytes <= target);
     // `fits` holds up to some count and fails above it; the answer is in `lo..=hi`, or the
     // floor `lo` when nothing fits.
     let least = match schema.string_parts() {
@@ -487,7 +484,7 @@ fn table_size(
             hi = mid - 1;
         }
     }
-    (lo, key_bytes(schema, lo), sketch_bytes(schema, lo))
+    sized(lo)
 }
 
 /// The arena of held states planned for `groups` groups: [`SKETCH_BYTES`] a group for each

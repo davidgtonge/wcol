@@ -43,7 +43,9 @@ production lines, counted correctly.
 | `wcol-reducer-server` | `wcol-reducer` | The container reducer: an HTTP server over `wcol`'s native host, which runs the reducer alone (`run_native::alone`) with its spill on local disk; the routes are its edges' transport. No reduction, scheduling or spill logic of its own |
 | `wcol-server` | none | SQL over Iceberg tables in S3: the catalog client, signed range reads, the requests that `wcol-plan`'s metadata reader asks for, and what is kept between queries: metadata and footers in memory, blocks of data files on local disk under S3-FIFO. It answers over HTTP, a bounded number of queries at once, fewer of those that scan much, each over the table versions its background refresh last read. Queries run on `wcol`'s native host, whose sources are then objects (`Source::Remote`) |
 | `wcol-http` | none | A minimal HTTP/1.1 server, one thread per connection, for `wcol-reducer-server` and `wcol-server` |
-| `wcol-nodejs` | none | The Node.js add-on of the `wcol` npm package (`nodejs/`): `wcol::query`'s typed rows as JavaScript values, and the `wcol` command. All of its `unsafe` is in `napi.rs` |
+| `wcol-remote` | none | Files in S3 and at URLs, read by ranges: the HTTP client (a bound on requests at once, retries, an answer far behind the others asked for again, redirects, the version a file is pinned to), signatures, and the AWS settings. Nothing of queries or Parquet. `wcol` depends on it with its `remote` feature, on by default, and only its command uses it |
+| `wcol-nodejs` | none | The Node.js add-on of the `@wcol/node` npm package (`nodejs/`): `wcol::query`'s typed rows as JavaScript values, and the `wcol` command. All of its `unsafe` is in `napi.rs` |
+| `wcol-python` | none | The extension module of the `wcol` Python package (`python/`): `wcol::arrow`'s record batches as Arrow's C stream, or as Python's values |
 
 Dependencies, all one way:
 
@@ -57,9 +59,12 @@ wcol-iceberg     → nothing of WCOL's
 wcol-plan        → wcol-exec, wcol-parquet, wcol-aggregate, wcol-predicate, wcol-data, wcol-iceberg (with the `iceberg` feature)
 entry points     → wcol-exec, and wcol-plan where they plan
 wcol-http        → nothing of WCOL's
+wcol-remote      → wcol-data (its errors)
+wcol             → wcol-remote (with the `remote` feature)
 wcol-reducer-server → wcol (the native host it runs its reducer on), wcol-http
 wcol-server      → wcol (the native host), and wcol-plan, wcol-exec, wcol-parquet, wcol-data to plan over a table's files; wcol-http
 wcol-nodejs      → wcol (`query`), and wcol-exec, wcol-plan, wcol-data for the values it converts
+wcol-python      → wcol (`query`, `arrow`), and wcol-data for its errors
 ```
 
 `wcol-data` has to be its own crate because the Parquet writer reads batches and `wcol-exec`
@@ -77,13 +82,17 @@ presence, integers, floats, dictionary ids), not how the engine stores columns.
 **tasks call kernels; kernels never call tasks.** A kernel knows nothing of the stream pool, the
 graph, transport or the host, and is tested without them.
 
+`tests/architecture.test.ts` fails on a crate dependency not laid out here, and on a
+`wcol-exec` module that uses one above it. The modules, highest first:
+
 ```text
 wcol-exec/src/
-  tasks/      scan/ reduce/ finalise/ page_copy/ iterative/   state, events, actions
-  kernels/    project.rs sort.rs topk.rs range.rs kmeans.rs   borrowed in, caller-owned out
-  program/    the task programs and their wire
-  transport/  ports, frames on edges, the spill protocol
-  ffi/        the exports, which each Wasm build selects
+  ffi/            the exports, which each Wasm build selects
+  stream_pool/    one task's session with its host, and each kind of task's step
+  tasks/          scan/ reduce/ finalise/ page_copy/ iterative/   state, events, actions
+  transport/      ports, frames on edges, the spill protocol
+  kernels/        project.rs sort.rs topk.rs range.rs kmeans.rs   borrowed in, caller-owned out
+  program/        the task programs and their wire
 ```
 
 The exact directories matter less than the rule. Output encoders follow it too: the JSON writer

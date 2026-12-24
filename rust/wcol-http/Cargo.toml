@@ -6,5 +6,8 @@ license = "MIT"
 description = "A minimal HTTP/1.1 server, one thread per connection"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 httparse = "1"

@@ -445,6 +445,15 @@ fn is_text(column: WcolColumn<'_>) -> bool {
     }
 }
 
+/// Whether `column`'s rows are floats: plain, or ids of a dictionary of them.
+fn is_float(column: WcolColumn<'_>) -> bool {
+    match column {
+        WcolColumn::F64 { .. } => true,
+        WcolColumn::DictId { dictionary, .. } => dictionary.as_entries().kind() == EntryKind::Float,
+        WcolColumn::I64 { .. } | WcolColumn::Utf8 { .. } => false,
+    }
+}
+
 /// The computed column at `at` as a view of `batch`'s rows.
 fn view<'a>(
     columns: &'a [Column],

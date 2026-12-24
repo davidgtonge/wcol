@@ -9,14 +9,14 @@ use crate::program::codec::{
     decode_sort_key, decode_window, encode_sort_key, encode_window, push_str, push_u32, push_u64,
     read_list, read_str, read_u32, read_u64, read_u8, LogicalWireError,
 };
+#[cfg(feature = "coordinator")]
+use crate::program::result_columns::{push_result_columns, read_result_columns, ResultColumn};
 use crate::program::stream_program::{encode_logical, PlanCursor};
 use crate::program::types::{SortKey, Window};
-#[cfg(feature = "coordinator")]
-use crate::tasks::finalise::json::{push_result_columns, read_result_columns, ResultColumn};
 use wcol_data::catalog::Logical;
 use wcol_parquet::codec::Codec;
 
-const COORDINATOR_WIRE_VERSION: u8 = 8;
+const COORDINATOR_WIRE_VERSION: u8 = 9;
 
 /// One column of a Parquet file a task writes, in output order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +27,8 @@ pub struct ExportColumn {
     pub type_length: i32,
     /// What its values mean: the file says so of a DATE and a TIMESTAMP.
     pub logical: Logical,
+    /// The id the file gives it, for a table format to name it by.
+    pub field_id: Option<i32>,
 }
 
 /// How a task writes a Parquet file: row groups of at most `row_group_rows` rows, their pages
@@ -65,6 +67,7 @@ pub fn export_sink_columns(columns: &[ExportColumn]) -> Vec<wcol_parquet::Parque
             physical: column.physical,
             type_length: column.type_length,
             logical: column.logical,
+            field_id: column.field_id,
         })
         .collect()
 }
@@ -93,6 +96,13 @@ pub(crate) fn push_export_columns(out: &mut Vec<u8>, columns: &[ExportColumn]) {
         out.extend_from_slice(&column.physical.to_le_bytes());
         out.extend_from_slice(&column.type_length.to_le_bytes());
         encode_logical(out, column.logical);
+        match column.field_id {
+            None => out.push(0),
+            Some(id) => {
+                out.push(1);
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+        }
     }
 }
 
@@ -106,6 +116,11 @@ pub(crate) fn read_export_columns(
             physical: read_i32(bytes)?,
             type_length: read_i32(bytes)?,
             logical: read_logical(bytes)?,
+            field_id: match read_u8(bytes)? {
+                0 => None,
+                1 => Some(read_i32(bytes)?),
+                _ => return Err(LogicalWireError::UnknownTag),
+            },
         })
     })
 }
@@ -272,10 +287,12 @@ mod tests {
 
     #[test]
     fn a_step_count_beyond_the_input_is_rejected_before_allocating() {
-        // Version 1, then a huge step count.
-        let mut steps = vec![1];
+        let mut steps = vec![COORDINATOR_WIRE_VERSION];
         steps.extend_from_slice(&u32::MAX.to_le_bytes());
-        assert!(decode_coordinator_steps(&steps).is_err());
+        assert_eq!(
+            decode_coordinator_steps(&steps),
+            Err(LogicalWireError::UnexpectedEnd)
+        );
     }
 
     /// Each window function crosses the wire whole, a LEAD's offset and a LAG's negative one, a
@@ -350,7 +367,7 @@ mod tests {
         let columns = vec![ResultColumn {
             name: "count_star()".into(),
             column: 3,
-            print: crate::tasks::finalise::json::Print::Plain,
+            print: crate::program::result_columns::Print::Plain,
         }];
         let steps = vec![
             CoordinatorStep::Limit {

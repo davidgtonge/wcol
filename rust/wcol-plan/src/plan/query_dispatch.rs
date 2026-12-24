@@ -30,9 +30,9 @@ use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::OwnedWcolBatch;
 use wcol_exec::program::compute::{ArithOp, ColumnExpr, Computed, Type};
+use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::types::{GroupValue, NodeId, Num, Operand};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
-use wcol_exec::tasks::finalise::json::ResultColumn;
 #[cfg(feature = "csv")]
 use wcol_exec::tasks::scan::program::csv;
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;

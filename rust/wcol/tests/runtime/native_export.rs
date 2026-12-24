@@ -93,6 +93,7 @@ fn export(
         job,
         files: vec![table_file(source, &file)?],
         iceberg: Vec::new(),
+        append: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -492,6 +493,7 @@ fn a_name_taken_meanwhile_is_kept() {
         job,
         files: vec![TableFile::Parquet(footer(&source).unwrap())],
         iceberg: Vec::new(),
+        append: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -595,16 +597,16 @@ fn the_command_writes_and_says_what() {
     assert_eq!(folder.names(), ["by", "out.parquet"]);
 }
 
-/// A signal ends the command and what it wrote: one file with its parts, or a folder.
+/// A signal ends the command and what it wrote: one file with its parts, or a folder. The source
+/// claims billions of rows, so that no export of it ends before its signal.
 #[cfg(unix)]
 #[test]
 fn a_stopped_command_leaves_nothing() {
     use std::os::unix::process::ExitStatusExt;
     let folder = Folder::new("stopped");
-    let source = folder.join("source.parquet");
-    fs::write(&source, many_rows()).unwrap();
+    let source = fixture_path("rows/billions_of_rows.parquet");
     let source = source.to_str().unwrap();
-    let sql = "SELECT a, a % 7 AS b FROM t";
+    let sql = "SELECT v, v % 7 AS b FROM t";
     for options in [
         &["--output", "out.parquet"][..],
         &["--output", "out/"],
@@ -614,14 +616,18 @@ fn a_stopped_command_leaves_nothing() {
         for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             let args = [&[source, sql, "--table", "t"], options].concat();
             let mut child = wcol(&args).current_dir(&folder.0).spawn().unwrap();
-            while folder.names().len() == 1 {
+            while folder.names().is_empty() {
                 assert!(child.try_wait().unwrap().is_none(), "it ended too soon");
             }
             // SAFETY: the child is not waited for yet, so its id is its own.
             unsafe { libc::kill(child.id() as libc::pid_t, signal) };
             let ended = child.wait().unwrap();
             assert_eq!(ended.signal(), Some(signal), "{options:?}: {ended}");
-            assert_eq!(folder.names(), ["source.parquet"], "{options:?}");
+            assert!(
+                folder.names().is_empty(),
+                "{options:?}: {:?}",
+                folder.names()
+            );
         }
     }
 }
@@ -688,6 +694,7 @@ fn many_rows() -> Vec<u8> {
         physical: 2,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
+        field_id: None,
     };
     let config = ParquetEncodeConfig {
         max_row_group_rows: ROWS as usize,

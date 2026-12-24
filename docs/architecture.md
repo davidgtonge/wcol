@@ -12,7 +12,7 @@ WCOL runs a SQL query over Parquet in R2 as a graph of tasks spread over Durable
 | Container reducers | `WcolReducer` DO and container, `rust/wcol-reducer-server` | A hash reducer with the instance's memory and local-disk spill, for large group state |
 | R2 | one bucket, bound as `OUTPUT` | Source Parquet, spill runs, async results, Parquet output and manifests |
 
-The node Wasm has no planner, so it stays small. The coordinator Wasm can scan too: a job of one scan runs it there. The build script (`scripts/build-split-wasm.mjs`) fails if the default node Wasm grows past 1,960,000 bytes or 740,000 gzipped, or exports a planner symbol.
+The node Wasm has no planner, so it stays small. The coordinator Wasm runs every kind of task too: a job of one scan runs there, and the browser downloads no other module. Its planner is compiled for size, as it runs once a query. The build script (`scripts/build-split-wasm.mjs`) fails if the default node Wasm grows past 1,960,000 bytes or 740,000 gzipped, or exports a planner symbol.
 
 ## A query, end to end
 
@@ -41,7 +41,7 @@ Every task is a `StreamPoolSession` (in `wcol-exec`) running one program: a scan
 
 ## Attempts and recovery
 
-A job runs as numbered attempts. An attempt claims a lease in the coordinator's SQLite storage, and every task and edge carries the attempt number. A node refuses work from an attempt that is not current, so a superseded attempt cannot commit. Every write an attempt makes to its job's record is one transaction fenced on the attempt still holding the job (`coordinator/ledger.ts`). Each attempt writes outputs under its own keys. Publication (the result record, or the Parquet manifest) is the commit. A Parquet attempt first stages its manifest under its own key and records that it is publishing; from then the job's result is that manifest, and a retry finishes publishing it (the create-once pointer, then the completion) instead of running another attempt. Those tries are capped as attempts are: when they run out the job fails, and its sweep keeps the files the staged manifest names, which the pointer may already name.
+A job runs as numbered attempts. An attempt claims a lease in the coordinator's SQLite storage, and every task and edge carries the attempt number. A node refuses work from an attempt that is not current, so a superseded attempt cannot commit. Every write an attempt makes to its job's record is one transaction fenced on the attempt still holding the job (`coordinator/ledger.ts`). Each attempt writes outputs under its own keys. Publication (the result record, or the Parquet manifest) is the commit. A Parquet attempt first stages its manifest under its own key and records that it is publishing; from then the job's result is that manifest, and a retry finishes publishing it (the create-once pointer, then the completion) instead of running another attempt. Those tries are capped as attempts are: when they run out the job fails, and its sweep keeps the files the staged manifest names, which the pointer may already name. An append to an Iceberg table (`coordinator/iceberg-append.ts`) publishes the same way, by a commit to the table's catalog: the snapshot id is in the job's descriptor from submit, the attempt stages what its manifest adds, and each try loads the table, stops if it has that snapshot, and otherwise asserts the head it builds on. What a commit holds is the planner's (`wcol_iceberg_append`), written by `wcol-iceberg`.
 
 Every failure has a class, set where it starts and carried beside its message: Rust's `ErrorClass` (`wcol-data/src/error.rs`), read from the Wasm modules by code, and `WcolError` in TypeScript (`src/runtime/error-class.ts`). WCOL refuses the job (`refused`), its input is invalid (`bad_input`), infrastructure failed (`retryable`), or an invariant broke (`bug`). An error thrown over a Durable Object RPC keeps its class (the Workers' `enhanced_error_serialization` flag), but a stream over one says only that it broke: a scan's receipt carries its failure as data, and a reducer, on a node or in a container, answers the attempt's abort with its own first failure. A failure WCOL did not class came from the platform and is `retryable`. When a task fails, the attempt fails as a whole, and one pure decision, `decideRetry` (`coordinator/record.ts`), says what follows, for the request's own retries and alarm recovery alike: only a `retryable` failure runs again, up to three attempts in all. A stall (an attempt that makes no progress) is a `bug` and fails the job at once. Recovery is a planning step: the coordinator reads the persisted graph and starts a new attempt through the same runner. It reads the graph and the job's descriptor from R2, where they are written beside the first attempt, and again before a retry if that failed. An export or a model waits for both before it publishes, because recovery may have to finish the publication from them. A JSON job does not: once its commit is in the job's record, nothing recovers it.
 
@@ -56,18 +56,21 @@ rust/
   wcol-data/       batches, column views, dictionaries, masks, the catalog, the WCS wire
   wcol-predicate/  predicate compile and filter kernels
   wcol-parquet/    the Sans-I/O scanner, the footer plan, the Parquet writer
-  wcol-iceberg/    an Iceberg table's metadata: its columns, data files and deletes
+  wcol-iceberg/    an Iceberg table's metadata: its columns, data files, deletes and appends
   wcol-aggregate/  the group table, aggregates and sketches, the combiner, partial frames, spill
   wcol-exec/       the stream pool (transport), its tasks (scan, reduce, finalise, row sinks),
                    their programs, the kernels they call, and the Wasm exports (ffi)
   wcol-plan/       plan/sql_parser, plan/logical, plan/physical_plan, plan/job_plan
   wcol/            run_native, the bench and CLI binaries, the end-to-end tests
+  wcol-remote/     files in S3 and at URLs, read by ranges, for the wcol command
   wcol-node-wasm, wcol-coordinator-wasm   the two cdylibs
   wcol-reducer-server/  the container reducer: a reducer alone on run_native, its edges over HTTP
   wcol-server/     SQL over Iceberg tables in S3, answered over HTTP on the native host
   wcol-http/       the HTTP/1.1 server of those two
   wcol-nodejs/     the Node.js add-on: wcol::query's typed rows as JavaScript values, and wcol::command
-nodejs/            the `wcol` npm package: the add-on's JavaScript, types, tests and packing
+  wcol-python/     the Python extension module: wcol::arrow's record batches as a C stream, or as Python's values
+nodejs/            the `@wcol/node` npm package: the add-on's JavaScript, types, tests and packing
+python/            the `wcol` Python package: the module's Python, types and tests
 src/runtime/
   host/          Wasm loading and imports, stream pools, ports, R2 spill driver, the
                  in-process adapter
@@ -80,7 +83,9 @@ cloudflare/src/
 cloudflare/console/   the console page
 ```
 
-One runner (`src/runtime/coordinator/run-graph.ts`) runs every query graph, through one adapter per host. On Cloudflare the coordinator's own slot runs in process and every other slot on a node Durable Object; tests and the browser run every slot in process (`src/runtime/host/in-process.ts`), each on its own Wasm instance. The job flow around it (`job-flow.ts`: a job's steps, each graph planned from what those before it gave, such as a subquery's values, a late read's picked rows or the table a CTE wrote, which the host keeps, then the answer) is shared too; attempts, recovery and publication are Cloudflare's alone. [crate-layout.md](crate-layout.md) gives each crate's responsibilities and the rules between them.
+The TypeScript runtime has three layers, each importing only those below it, which `tests/architecture.test.ts` checks: what the graph is (`src/runtime/execution-graph.ts`), a host that runs one task (`src/runtime/host`), and a coordinator that runs the graph (`src/runtime/coordinator`). A Cloudflare node is a host, so `cloudflare/src/node` imports no coordinator.
+
+One runner (`src/runtime/coordinator/run-graph.ts`) runs every query graph, through one adapter per host. On Cloudflare the coordinator's own slot runs in process and every other slot on a node Durable Object; tests and the browser run every slot in process (`src/runtime/coordinator/in-process.ts`), each on its own Wasm instance. The job flow around it (`job-flow.ts`: a job's steps, each graph planned from what those before it gave, such as a subquery's values, a late read's picked rows or the table a CTE wrote, which the host keeps, then the answer) is shared too; attempts, recovery and publication are Cloudflare's alone. [crate-layout.md](crate-layout.md) gives each crate's responsibilities and the rules between them.
 
 ## Older design notes
 

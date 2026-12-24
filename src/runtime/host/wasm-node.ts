@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { COORDINATOR_SLOT } from "../coordinator/execution-graph.ts";
+import { COORDINATOR_SLOT } from "../execution-graph.ts";
 import { instantiateWasm } from "./wasm.ts";
 import type { WcolStreamWasm } from "./wasm-stream.ts";
 

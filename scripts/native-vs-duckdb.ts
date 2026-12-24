@@ -45,7 +45,7 @@
  *   file cache skips local files). Its first execution reads and parses the footer; later ones
  *   reuse it while the file's device, inode, size and modification time are unchanged.
  * - **WCOL's `native_bench`** reads and parses the footer once, before its counted run, and its
- *   timed runs take it from its footer cache (`native_job::FooterCache`).
+ *   timed runs plan from that one.
  *
  * So with `RUNS` of 2 or more the fastest execution is a warm one for both; with 1, DuckDB's
  * only execution reads its metadata and WCOL's does not. WCOL's answer is checked against
@@ -423,7 +423,7 @@ for (const query of queries) {
     nativeBench,
     [
       file,
-      ...["--runs", String(RUNS), "--nodes", String(THREADS), "--threads", String(THREADS), "--memory", String(budgetBytes)],
+      "--runs", String(RUNS), "--nodes", String(THREADS), "--threads", String(THREADS), "--memory", String(budgetBytes),
       ...(IO_THREADS === undefined ? [] : ["--io", IO_THREADS]),
     ],
     JSON.stringify(query) + "\n",
@@ -431,6 +431,7 @@ for (const query of queries) {
     engineEnv({ TMPDIR: wcolTemp }),
   );
   const line = wcol.stdout.trim().split("\n").filter((l) => l.startsWith("{")).pop();
+  // oxlint-disable-next-line typescript/no-explicit-any -- the bench's report, read by path
   const report = line ? (JSON.parse(line) as Record<string, any>) : undefined;
   if (!report || report.status !== "ok") {
     const why = String(wcol.killed ?? report?.why ?? wcol.stderr.slice(-300));

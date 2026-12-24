@@ -1,6 +1,6 @@
 import type { HostBytes } from "./host-bytes.ts";
 import type { PoolWasm } from "./wasm-stream.ts";
-import type { R2OutputBucket } from "./ports/r2-bucket.ts";
+import type { SpillBucket } from "./ports/r2-bucket.ts";
 import type { PoolInputLatch } from "./pool-streams.ts";
 import type { SourceReadAt, StreamPool } from "./stream-pool.ts";
 import type { ResidentGraph } from "./resident-graph.ts";
@@ -10,7 +10,7 @@ export type WcolHost = {
   writePort(port: number, bytes: Uint8Array): void | Promise<void>;
   closePort?(port: number): void | Promise<void>;
   yield(): Promise<void>;
-  spillR2Bucket?: R2OutputBucket;
+  spillR2Bucket?: SpillBucket;
   /**
    * Prefix for spill run object keys. Rust names runs per partition only, so
    * without a per-task prefix every job and attempt writes the same keys.

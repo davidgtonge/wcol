@@ -1,0 +1,161 @@
+//! The task a session runs: which kind a program opens, and how each is stepped.
+
+use wcol_data::error::{WcolError, WcolResult};
+
+use super::join::Joining;
+use super::reading::Reading;
+use super::{finalise, join, reading, reduce, PoolPorts};
+use crate::program::stream_program::{
+    plan_operator, OP_FINALISE, OP_HASH_REDUCER, OP_JOIN, OP_PAGE_COMPACT, OP_SCAN,
+};
+use crate::tasks::finalise::{decode_finalise_program, FinaliseTask};
+use crate::tasks::join::{decode_join_program, JoinTask};
+use crate::tasks::page_copy::program::decode_page_copy;
+use crate::tasks::page_copy::PageCopy;
+use crate::tasks::reduce::ReduceTask;
+use crate::tasks::scan::program::decode_scan_program;
+use crate::tasks::scan::task::ScanTask;
+use crate::transport::ports::{InPort, OutPort, Ports};
+use crate::transport::spill::RunParts;
+
+pub(super) enum Driver {
+    /// A hash reducer program run by the reducer: its partials leave on output port 0.
+    Reduce(Box<ReduceTask>),
+    /// A finaliser: its rows leave on output port 0.
+    Finalise(Box<FinaliseTask>),
+    /// The scan task (`docs/scan-task.md`).
+    Scan(Box<Reading<ScanTask>>),
+    /// The Parquet concat: the file's bytes leave on output port 0.
+    PageCopy(Box<Reading<PageCopy>>),
+    /// A join task: its build ports to their ends, then its probe ports. Native only, for now
+    /// (`docs/hash-join-plan.md`, decision 4): the Wasm builds leave it out.
+    Join(Box<Joining>),
+}
+
+impl Driver {
+    /// The task `program` runs, on a host whose spill runs take `parts`.
+    pub(super) fn open(
+        program: &[u8],
+        ports: PoolPorts,
+        budget_share: u32,
+        parts: RunParts,
+    ) -> WcolResult<Self> {
+        let (input_ports, output_ports) = (ports.inputs, ports.outputs);
+        let output_bytes = ports.slots.output;
+        let (op, mut body) = plan_operator(program)?;
+        Ok(match op {
+            OP_HASH_REDUCER => {
+                if output_ports == 0 {
+                    return Err(WcolError::from("the reducer needs an output port"));
+                }
+                Driver::Reduce(Box::new(ReduceTask::open(
+                    &mut body,
+                    input_ports,
+                    budget_share,
+                    output_bytes,
+                    parts,
+                )?))
+            }
+            OP_FINALISE => {
+                if output_ports == 0 {
+                    return Err(WcolError::from("a finaliser needs an output port"));
+                }
+                Driver::Finalise(Box::new(FinaliseTask::open(
+                    &decode_finalise_program(program)?,
+                    input_ports,
+                    budget_share,
+                    output_bytes,
+                    parts,
+                )?))
+            }
+            OP_SCAN => {
+                let program = decode_scan_program(&mut body)?;
+                let task = ScanTask::open(&program, output_bytes)?;
+                if task.ports() > output_ports {
+                    return Err(WcolError::from(format!(
+                        "the scan writes {} ports but the pool has {output_ports} output ports",
+                        task.ports()
+                    )));
+                }
+                Driver::Scan(Reading::new(task))
+            }
+            OP_JOIN => {
+                let program = decode_join_program(&mut body)?;
+                if program.input_ports() != input_ports {
+                    return Err(WcolError::from(format!(
+                        "the join reads {} ports but the pool has {input_ports} input ports",
+                        program.input_ports()
+                    )));
+                }
+                let task = JoinTask::open(&program, output_bytes, parts)?;
+                if task.ports() > output_ports {
+                    return Err(WcolError::from(format!(
+                        "the join writes {} ports but the pool has {output_ports} output ports",
+                        task.ports()
+                    )));
+                }
+                Driver::Join(Box::new(Joining {
+                    task,
+                    finished: false,
+                }))
+            }
+            OP_PAGE_COMPACT => {
+                if output_ports == 0 {
+                    return Err(WcolError::from("a page copy needs an output port"));
+                }
+                Driver::PageCopy(Reading::new(PageCopy::open(&decode_page_copy(&mut body)?)?))
+            }
+            _ => {
+                return Err(WcolError::from(format!(
+                    "the stream pool runs no opcode {op}"
+                )))
+            }
+        })
+    }
+
+    /// Step the task until it waits on its host or has done `max_work`: the work done, and
+    /// whether a growth or a spill operation waits on the host. `touched` gains the ports the
+    /// step wrote, or would have: a reducer's and a finaliser's, port 0.
+    pub(super) fn step(
+        &mut self,
+        inputs: &mut [InPort],
+        outputs: &mut [OutPort],
+        error: &mut Option<WcolError>,
+        max_work: u32,
+        touched: &mut Ports,
+    ) -> (u32, bool) {
+        match self {
+            Driver::Reduce(task) => {
+                *touched |= 1;
+                reduce::step_ports(inputs, outputs, error, task, max_work as usize)
+            }
+            Driver::Finalise(f) => {
+                *touched |= 1;
+                finalise::step_ports(inputs, outputs, error, f, max_work as usize)
+            }
+            Driver::Scan(scan) => (
+                reading::step_ports(outputs, error, scan, max_work, touched),
+                scan.task.growth().is_some(),
+            ),
+            Driver::PageCopy(copy) => (
+                reading::step_ports(outputs, error, copy, max_work, touched),
+                false,
+            ),
+            Driver::Join(join) => (
+                join::step_ports(inputs, outputs, error, join, max_work, touched),
+                join.task.growth().is_some() || join.task.spilling().is_some(),
+            ),
+        }
+    }
+
+    pub(super) fn is_finished(&self) -> bool {
+        match self {
+            // The reducer finishes only once its last output is in the slot.
+            Driver::Reduce(task) => task.finished,
+            Driver::Finalise(f) => f.finished(),
+            Driver::Scan(scan) => scan.finished,
+            Driver::PageCopy(copy) => copy.finished,
+            Driver::Join(join) => join.finished,
+        }
+    }
+}

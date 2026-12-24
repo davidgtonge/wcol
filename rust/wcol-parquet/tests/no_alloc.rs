@@ -49,6 +49,10 @@ fn counted(layout: Layout) {
     });
 }
 
+#[allow(
+    clippy::undocumented_unsafe_blocks,
+    reason = "each call hands the caller's own arguments to `System`; the counters only observe it"
+)]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         counted(layout);

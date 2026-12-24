@@ -248,18 +248,20 @@ fn the_table_is_the_largest_that_fits_its_part_of_the_shared_target_and_blocks_t
         let target = (16 << 20) / share as usize;
         let c = config(&program, share, MAX_FRAME).unwrap();
         let s = &c.schema;
-        let table = |groups, keys, sketches| {
-            let narrowest = s.state_bytes(Widths::Narrowest);
-            table::bytes_for(groups, keys, sketches, narrowest, s.packing()).unwrap()
-        };
+        let table = |size| target_bytes(s, size).unwrap();
         let part = target / TABLE_PART as usize;
-        let held = table(c.groups, c.key_bytes, c.sketch_bytes);
+        let held = table(c.table());
         assert!(held <= part);
         let next_keys = key_bytes(s, c.groups + 1);
         // Each group plans `SKETCH_BYTES` a sketch.
         let next_sketches =
             ((c.groups + 1) * s.sketches() * SKETCH_BYTES).max(2 * s.max_sketch_bytes());
-        assert!(table(c.groups + 1, next_keys, next_sketches) > part);
+        let next = TableSize {
+            groups: c.groups + 1,
+            key_bytes: next_keys,
+            sketch_bytes: next_sketches,
+        };
+        assert!(table(next) > part);
         assert_eq!(c.block_memory, (target - held).min(3 * held));
         assert!(c.key_bytes >= s.max_key_bytes() && c.sketch_bytes >= s.max_sketch_bytes());
         assert_eq!(c.sketch_bytes > 0, s.sketches() > 0);
@@ -305,10 +307,7 @@ fn a_share_sizes_the_largest_table_whose_growth_fits_it_its_move_apart() {
             assert!(floor_sized <= floor + share, "{group_by:?}, {share}");
             // Blocks take the rest of the target, at most three tables' worth; the next table
             // and its blocks do not fit.
-            let table_of = |c: &Config| {
-                let (g, k, s) = (c.groups, c.key_bytes, c.sketch_bytes);
-                target_bytes(&c.schema, g, k, s).unwrap()
-            };
+            let table_of = |c: &Config| target_bytes(&c.schema, c.table()).unwrap();
             let (table, rest) = (table_of(&sized), shared.target as usize - table_of(&sized));
             assert_eq!(
                 sized.block_memory,
@@ -382,14 +381,7 @@ fn a_tiny_target_gets_the_floor_which_holds_a_longest_key() {
     assert!(c.groups >= 1);
     assert!(c.key_bytes >= c.schema.max_key_bytes());
     assert!(c.sketch_bytes >= c.schema.max_sketch_bytes());
-    let table = table::bytes_for(
-        c.groups,
-        c.key_bytes,
-        c.sketch_bytes,
-        c.schema.state_bytes(Widths::Narrowest),
-        c.schema.packing(),
-    )
-    .unwrap();
+    let table = target_bytes(&c.schema, c.table()).unwrap();
     assert!(table <= MIN_TARGET as usize);
 }
 

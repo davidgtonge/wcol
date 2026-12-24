@@ -50,6 +50,7 @@ const ui = {
   share: element<HTMLElement>("share"),
   reads: element<HTMLElement>("reads"),
   peak: element<HTMLElement>("peak"),
+  spilled: element<HTMLElement>("spilled"),
 };
 
 function useFile(file: File): void {
@@ -185,6 +186,7 @@ function showAnswer(answer: QueryAnswer, wallMs: number): void {
   ui.share.textContent = `read, ${(stats.bytesRead / stats.fileBytes).toLocaleString(undefined, { style: "percent", maximumSignificantDigits: 2 })} of the file's ${bytesText(stats.fileBytes)}`;
   ui.reads.textContent = String(stats.reads);
   ui.peak.textContent = bytesText(stats.peakMemoryBytes);
+  ui.spilled.textContent = bytesText(stats.spilledBytes);
   const drawn = answer.rows.slice(0, DRAWN_ROWS);
   ui.rowCount.textContent =
     `${answer.rows.length}${answer.truncated ? "+" : ""}` + (drawn.length < answer.rows.length ? `, first ${drawn.length} shown` : "");

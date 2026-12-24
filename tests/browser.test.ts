@@ -11,16 +11,17 @@ import path from "node:path";
 import { test } from "node:test";
 import { admit, browserProfile, planRequestFor } from "../src/browser/profile.ts";
 import { runBrowserQuery } from "../src/browser/query.ts";
+import { querySpill } from "../src/browser/spill.ts";
 import { blobSource, footerCache, urlSource } from "../src/browser/source.ts";
 import type { QuerySource } from "../src/runtime/coordinator/job-flow.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import { ROOT } from "../scripts/harness.ts";
 import { rangeServer } from "../scripts/serve-browser.ts";
+import { openNodeSpillFile } from "./helpers/spill-file.ts";
 
 const SAMPLE = path.join(ROOT, "data/hits_subset_500k.parquet");
 const MIB = 1024 * 1024;
-const wasm = { coordinator: instantiateCoordinatorWasm, node: instantiateNodeWasm };
 const yieldNow = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 async function listening(server: http.Server): Promise<{ url: string; close: () => Promise<void> }> {
@@ -30,13 +31,13 @@ async function listening(server: http.Server): Promise<{ url: string; close: () 
 }
 
 function query(sql: string, source: QuerySource, memoryBytes = 1024 * MIB, footers = footerCache(0)) {
-  return runBrowserQuery(wasm, browserProfile({ memoryBytes }), { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } }, source, footers, yieldNow);
+  return runBrowserQuery(instantiateCoordinatorWasm, browserProfile({ memoryBytes }), { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } }, source, footers, yieldNow, openNodeSpillFile);
 }
 
 /** `sql` over `source` at a URL, `confirm` asked before each graph reads it. */
 function queryUrl(sql: string, source: QuerySource, confirm: (bytes: number) => Promise<boolean>) {
   const request = { sql, table: "hits", location: { kind: "url", url: "http://example.invalid/hits.parquet" } } as const;
-  return runBrowserQuery(wasm, browserProfile(), request, source, footerCache(0), yieldNow, confirm);
+  return runBrowserQuery(instantiateCoordinatorWasm, browserProfile(), request, source, footerCache(0), yieldNow, openNodeSpillFile, confirm);
 }
 
 test("a browser budget is 64 MiB to 4 GiB", () => {
@@ -51,34 +52,71 @@ test("the browser refuses Parquet output before it runs", async () => {
   const body = { ...JSON.parse(request.body), output: { format: "parquet", bucket: "out", prefix: "x/" } };
   const footer = await readParquetFooter(source.read, source.size);
   const plan = planJob(await instantiateCoordinatorWasm(), { ...request, body: JSON.stringify(body), footers: [{ fileSize: source.size, footer }] });
-  assert.throws(() => admit(browserProfile(), plan), /Parquet output does not run in the browser/);
+  assert.throws(() => admit(plan), /Parquet output does not run in the browser/);
 });
 
-test("a query whose groups are known to need more than their memory is refused before it runs", async () => {
+test("a query whose groups outgrow their memory spills them, and answers as one that has room", async () => {
   const source = blobSource(await openAsBlob(SAMPLE));
-  const reads = source.read;
-  let bytes = 0;
-  source.read = async (offset, length) => {
-    bytes += length;
-    return reads(offset, length);
+  for (const keys of ["OS, UserAgent, AdvEngineID", "WatchID, URL"]) {
+    const sql = `SELECT ${keys}, COUNT(*) AS c FROM hits GROUP BY ${keys} ORDER BY c DESC, ${keys} LIMIT 20`;
+    const [tight, roomy] = [await query(sql, source, 64 * MIB), await query(sql, source)];
+    assert.equal(tight.text, roomy.text, keys);
+    assert.ok(tight.stats.peakMemoryBytes <= 64 * MIB, `held ${tight.stats.peakMemoryBytes} bytes`);
+    assert.equal(roomy.stats.spilledBytes, 0, keys);
+    if (keys === "WatchID, URL") assert.ok(tight.stats.spilledBytes > 1 * MIB, `spilled ${tight.stats.spilledBytes} bytes`);
+  }
+});
+
+test("a join whose rows outgrow their memory spills them, and answers as one that has room", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const sql = "SELECT COUNT(*), SUM(LENGTH(a.Title)), MAX(b.URL) FROM hits a JOIN hits b ON a.WatchID = b.WatchID";
+  const [tight, roomy] = [await query(sql, source, 224 * MIB), await query(sql, source)];
+  assert.equal(tight.text, roomy.text);
+  assert.ok(tight.stats.spilledBytes > 1 * MIB, `spilled ${tight.stats.spilledBytes} bytes`);
+  assert.equal(roomy.stats.spilledBytes, 0);
+});
+
+test("a query that outgrows its budget for all it spills is stopped, and its spill file deleted", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  let open = 0;
+  const openSpill = async () => {
+    const file = await openNodeSpillFile();
+    open += 1;
+    return { ...file, remove: () => file.remove().then(() => void (open -= 1)) };
   };
-  await assert.rejects(
-    query("SELECT OS, UserAgent, AdvEngineID, COUNT(*) FROM hits GROUP BY OS, UserAgent, AdvEngineID", source, 64 * MIB),
-    /groups need about \d+ MiB, more than the 32 MiB half of its 64 MiB budget, and the browser does not spill/,
-  );
-  assert.ok(bytes < 1 * MIB, `read ${bytes} bytes, its footer`);
+  const sql = "SELECT WatchID, URL, Title, COUNT(*) AS c FROM hits GROUP BY WatchID, URL, Title ORDER BY c DESC LIMIT 1";
+  const request = { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } } as const;
+  const run = runBrowserQuery(instantiateCoordinatorWasm, browserProfile({ memoryBytes: 64 * MIB }), request, source, footerCache(0), yieldNow, openSpill);
+  await assert.rejects(run, /was stopped: it needs more than its 64 MiB memory budget/);
+  assert.equal(open, 0);
 });
 
-// All the planner knows of a UserID's or a WatchID's distinct values is the file's row count.
-test("a query whose groups the planner cannot count runs, and is stopped if it outgrows its budget", async () => {
+test("a query that cannot open a spill file fails with why", async () => {
   const source = blobSource(await openAsBlob(SAMPLE));
-  const { text, stats } = await query("SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID ORDER BY c DESC LIMIT 1", source, 64 * MIB);
-  assert.equal(JSON.parse(text).rows.length, 1);
-  assert.ok(stats.peakMemoryBytes <= 64 * MIB, `held ${stats.peakMemoryBytes} bytes`);
-  const by = (keys: string) => query(`SELECT ${keys}, COUNT(*) AS c FROM hits GROUP BY ${keys} ORDER BY c DESC LIMIT 1`, source, 64 * MIB);
-  // One's groups fill the half of the budget they may have, the other's rows take all of it first.
-  await assert.rejects(by("WatchID, URL"), /was stopped: its groups outgrew their part of its memory budget/);
-  await assert.rejects(by("WatchID, URL, Title"), /was stopped: it needs more than its 64 MiB memory budget/);
+  const request = { sql: "SELECT WatchID, URL, COUNT(*) AS c FROM hits GROUP BY WatchID, URL ORDER BY c DESC LIMIT 1", table: "hits", location: { kind: "file", name: "hits.parquet" } } as const;
+  const run = runBrowserQuery(instantiateCoordinatorWasm, browserProfile({ memoryBytes: 64 * MIB }), request, source, footerCache(0), yieldNow, async () => {
+    throw new Error("no private storage");
+  });
+  await assert.rejects(run, /no private storage/);
+});
+
+test("a spill run is read back across the parts it was written in, beside another's", async () => {
+  const spill = querySpill(openNodeSpillFile);
+  try {
+    const [first, other] = [await spill.bucket.createMultipartUpload("a"), await spill.bucket.createMultipartUpload("b")];
+    const parts = [await first.uploadPart(1, Uint8Array.of(1, 2, 3))];
+    await other.uploadPart(1, Uint8Array.of(9, 9));
+    parts.push(await first.uploadPart(2, Uint8Array.of(4, 5, 6)));
+    await first.complete(parts);
+    const got = async (offset: number, length: number) => [...new Uint8Array(await (await spill.bucket.get("a", { range: { offset, length } }))!.arrayBuffer())];
+    assert.deepEqual(await got(0, 6), [1, 2, 3, 4, 5, 6]);
+    assert.deepEqual(await got(2, 2), [3, 4]);
+    assert.deepEqual(await got(4, 2), [5, 6]);
+    assert.equal(await spill.bucket.get("b", { range: { offset: 0, length: 1 } }), null, "a run whose upload did not complete");
+    assert.equal(spill.bytesWritten(), 8);
+  } finally {
+    await spill.end();
+  }
 });
 
 test("a file and its URL give the same answer, read in ranges", async () => {

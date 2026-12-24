@@ -1,15 +1,15 @@
-# wcol
+# @wcol/node
 
 SQL over Parquet and CSV files on disk, inside Node.js. The [WCOL](https://wcol.dev) engine is
 written in Rust and runs on every core of your machine, in the same process as your code. There is
 no server and no database file.
 
 ```sh
-npm install wcol
+npm install @wcol/node
 ```
 
 ```js
-import { query } from 'wcol';
+import { query } from '@wcol/node';
 
 const sql = `
   SELECT RegionID, COUNT(*) AS visits, SUM(UserID) AS ids
@@ -26,7 +26,7 @@ The first argument names the tables. Each is one file or a list of files with th
 Or from the shell, where the answer prints as JSON:
 
 ```sh
-npx wcol visits.parquet 'SELECT COUNT(*) FROM visits' --table visits
+npx @wcol/node visits.parquet 'SELECT COUNT(*) FROM visits' --table visits
 ```
 
 This is the `wcol` command that WCOL's releases have, with the same options. Without `--table`, the
@@ -59,7 +59,7 @@ Leave the loop early, with `break` or an error, and the query stops.
 `connect` keeps the files open for many queries, which run one at a time:
 
 ```js
-import { connect } from 'wcol';
+import { connect } from '@wcol/node';
 
 const db = connect({ hits: 'hits.parquet' });
 const [visits, regions] = await Promise.all([
@@ -163,8 +163,11 @@ Node.js 22.12 or later, on:
 On x64 the CPU needs AVX2: Intel since 2013, AMD since 2015. Electron does not work, as it does not
 let an add-on share its memory.
 
-It reads files on local disk. It does not read over HTTP or from a `Buffer`, and it does not return
-Arrow yet.
+`query` and `connect` read files on local disk. They refuse a name in S3 or at a URL: a server that
+takes names from its users would let them send requests from its network, with its credentials. The
+`wcol` command in this package
+[reads both](https://github.com/davidgtonge/wcol/blob/main/docs/command.md#files-in-s3-and-at-urls).
+WCOL does not read from a `Buffer`, and it does not return Arrow yet.
 
 ## Licence
 

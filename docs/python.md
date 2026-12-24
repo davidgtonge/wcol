@@ -1,0 +1,69 @@
+# Python
+
+The `wcol` Python package runs queries inside your own process, and hands the answers to Polars, pandas or pyarrow as [Arrow](https://arrow.apache.org). There is no server.
+
+It is not on PyPI yet, so you build it. In a virtual environment, with [Rust](https://rustup.rs) 1.94 or newer and Node.js:
+
+```sh
+git clone https://github.com/davidgtonge/wcol
+cd wcol
+pip install maturin
+npm run build:python
+```
+
+It needs CPython 3.10 or newer, on 64-bit Linux and Windows or a Mac with Apple silicon.
+
+## Run a query
+
+Name each table and its file, then write the SQL. This one reads the repository's sample file:
+
+```python
+import wcol
+
+tables = {"hits": "data/hits_subset_500k.parquet"}
+sql = """
+  SELECT RegionID, COUNT(*) AS n
+  FROM hits GROUP BY RegionID ORDER BY n DESC LIMIT 5"""
+
+for row in wcol.query(tables, sql):
+    print(row["RegionID"], row["n"])
+```
+
+A table can also be a list of Parquet files with the same columns, or one [CSV file](https://github.com/davidgtonge/wcol/blob/main/docs/csv.md). The SQL is the same as [everywhere else](queries.md).
+
+## Load an answer into Polars or pandas
+
+For a large answer, give it to a library that takes Arrow. This is several times as fast as reading rows:
+
+```python
+import pandas, polars, pyarrow
+
+frame = polars.DataFrame(wcol.query(tables, sql))
+frame = pandas.DataFrame.from_arrow(wcol.query(tables, sql))
+table = pyarrow.table(wcol.query(tables, sql))
+```
+
+Nothing runs until you read the answer, and you can read each answer once. `DataFrame.from_arrow` needs pandas 3 or newer.
+
+## Run many queries
+
+`connect` keeps the files open from one query to the next:
+
+```python
+with wcol.connect(tables) as db:
+    for row in db.query("SELECT COUNT(*) AS n FROM hits"):
+        print(row["n"])
+    regions = polars.DataFrame(db.query("SELECT DISTINCT RegionID FROM hits"))
+```
+
+Its queries run one at a time, from any thread.
+
+## Set the memory and threads
+
+```python
+wcol.query(tables, sql, threads=4, memory=512 * 2**20)
+```
+
+Memory is in bytes. A query uses at most a quarter of what your process may use unless you say otherwise, and writes to temporary files what does not fit.
+
+[The package's page](https://github.com/davidgtonge/wcol/blob/main/python/README.md) has the rest: which Python type each column becomes, and what each error means.

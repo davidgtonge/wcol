@@ -10,29 +10,77 @@ const RUST = path.join(import.meta.dirname, "../rust");
 /** What each crate does here. A crate with no entry stops the build, so none is added unseen. */
 const USES: Readonly<Record<string, string>> = {
   adler2: "Checks zlib data, for miniz_oxide",
+  ahash: "Hashes keys, for arrow-array",
+  "arrow-array": "Holds an answer's columns as Arrow, for the Python package and for Rust programs that ask for it",
+  "arrow-buffer": "Memory that Arrow columns share, for arrow-array",
+  "arrow-data": "What an Arrow column is made of, for arrow-array",
+  "arrow-schema": "Names and types of Arrow columns",
+  base64: "Writes the user name of a proxy, for ureq, which WCOL gives none",
+  bitflags: "Sets of options, for arrow-schema",
+  bytes: "Shares memory, for arrow-buffer and http",
   "cfg-if": "Picks code for each platform, for dlmalloc and libloading",
+  chrono: "Turns dates and times into Python's, and is part of arrow-array",
   "compact-parquet-thrift": "Reads Parquet's metadata. Written by WCOL's author",
+  "core-foundation-sys": "Calls macOS, for iana-time-zone",
   cty: "C's types, for mimalloc",
   dlmalloc: "Allocates memory in WebAssembly and in the container",
-  httparse: "Reads HTTP requests in the container",
-  itoa: "Writes integers as text, for serde_json",
+  form_urlencoded: "Reads a URL's query, for url",
+  getrandom: "Random numbers, for ahash and ring",
+  half: "16-bit numbers, for arrow-array",
+  hashbrown: "Hash tables, for arrow-array",
+  http: "What a request and its answer are made of, for ureq",
+  httparse: "Reads HTTP, for ureq and in the container",
+  "iana-time-zone": "Finds the system's time zone, for chrono",
+  idna: "Checks host names, for url",
+  idna_adapter: "Checks host names, for idna",
+  itoa: "Writes integers as text, for serde_json and http",
   libc: "Asks the system about memory and CPU time",
   libloading: "Finds Node.js's functions, in the Node.js package",
+  libm: "Mathematical functions, for num-traits",
   "libmimalloc-sys": "mimalloc itself, which is C",
+  log: "Takes messages from ureq and rustls, which WCOL does not read",
   lz4_flex: "Compresses groups that spill",
   memchr: "Searches text",
   mimalloc: "Allocates memory",
   miniz_oxide: "Decompresses GZIP pages and Iceberg metadata",
   "napi-sys": "Calls Node.js, in the Node.js package",
+  "num-bigint": "Arithmetic on large integers, for arrow-buffer",
+  "num-complex": "Complex numbers, for arrow-array",
+  "num-integer": "Arithmetic on integers, for arrow-array",
+  "num-traits": "What kinds of number have in common, for arrow-array",
+  once_cell: "Makes a value once, for PyO3, ureq and rustls",
+  "percent-encoding": "Writes characters that a URL cannot have, for url",
+  pyo3: "Calls Python, in the Python package",
+  "pyo3-ffi": "Python's functions as C has them, for PyO3",
   "regex-automata": "Runs regular expressions",
   "regex-syntax": "Parses regular expressions",
+  ring: "Encrypts connections, for rustls, and signs requests to S3",
   "rustc-hash": "Hashes the values in a filter's list",
+  rustls: "Makes secure connections, to files at URLs and in S3",
+  "rustls-pki-types": "What a certificate is made of, for rustls",
+  "rustls-webpki": "Checks servers' certificates, for rustls",
   serde: "Reads what the Node.js package is asked",
   serde_core: "What serde_json is built on",
   serde_json: "Reads and writes JSON",
+  simdutf8: "Checks that text in an Arrow answer is UTF-8",
+  smallvec: "Short lists, for idna",
+  subtle: "Compares secrets in constant time, for rustls",
   thiserror: "Defines error messages",
+  untrusted: "Reads bytes from outside with care, for ring",
+  ureq: "Sends HTTP requests, for files at URLs and in S3",
+  "ureq-proto": "Writes HTTP requests and reads their answers, for ureq",
+  url: "Reads URLs",
+  "utf8-zero": "Reads text as it comes, for ureq",
+  utf8_iter: "Reads text one character at a time, for idna",
+  utf_types: "Reads text one character at a time, for url",
+  "webpki-roots": "The certificate authorities that Mozilla trusts, for rustls",
   "windows-link": "Finds Windows' functions, for libloading",
+  "windows-sys": "Calls Windows, for ring",
+  "windows-targets": "Finds Windows' functions, for windows-sys",
+  windows_x86_64_msvc: "Finds Windows' functions, for windows-targets",
   "xxhash-rust": "Hashes group keys and distinct values",
+  zerocopy: "Reads numbers from bytes, for half",
+  zeroize: "Clears secrets from memory, for rustls",
   zmij: "Writes decimals as text, for serde_json",
   "zstd-sys": "Reads ZSTD pages with Facebook's zstd, which is C",
 };
@@ -54,7 +102,7 @@ function crates(...build: readonly string[]): readonly Crate[] {
 const RELEASED = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"];
 
 function dependencyTable(): string {
-  const machine = crates("--package=wcol", "--package=wcol-nodejs", ...RELEASED.map((target) => `--target=${target}`));
+  const machine = crates("--package=wcol", "--package=wcol-nodejs", "--package=wcol-python", ...RELEASED.map((target) => `--target=${target}`));
   const browser = crates("--package=wcol-node-wasm", "--package=wcol-coordinator-wasm", "--target=wasm32-unknown-unknown");
   const container = crates("--package=wcol-reducer-server", "--target=x86_64-unknown-linux-musl");
   const hosts = [machine, browser, [...browser, ...container]].map((host) => new Set(host.map(({ name }) => name)));
@@ -80,7 +128,7 @@ export function security(): string {
 
 <h2>Your data</h2>
 <ul>
-<li><strong>On your machine,</strong> the <code>wcol</code> command makes no network connections. It reads the file you name and never changes it. Some queries write temporary files, which hold your data unencrypted and are deleted when the query ends, even if it crashes.</li>
+<li><strong>On your machine,</strong> the <code>wcol</code> command makes no network connections unless you name a file <a href="/docs/command/#files-in-s3-and-at-urls">in S3 or at a URL</a>. Then it connects to that server, and to one that it redirects to. Your AWS secret key signs requests to S3 and is never sent. The Node.js and Python packages read only files on the machine, as a program may be given their names by other people. WCOL reads the files you name and never changes them. Some queries write temporary files, which hold your data unencrypted and are deleted when the query ends, even if it crashes.</li>
 <li><strong>In the browser,</strong> a file you open stays on your computer. If you enter a URL, your browser fetches the file straight from that server.</li>
 <li><strong>On Cloudflare,</strong> WCOL runs in your own account and reads from your own R2 storage.</li>
 </ul>

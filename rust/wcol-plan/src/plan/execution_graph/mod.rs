@@ -6,13 +6,14 @@ use crate::plan::output_plan::{OutputFinalizer, OutputPlan};
 use crate::plan::physical_plan::{CrossSlot, PhysicalPlannerConfig};
 use crate::plan::query_dispatch::NodeProgram;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
-use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
+use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 use wcol_exec::tasks::join::{encode_join_program, JoinProgram};
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_exec::tasks::scan::program::{encode_scan_program, RowSend, ScanOutput, ScanProgram};
-use wcol_exec::transport::stream_pool::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};
+use wcol_exec::transport::ports::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS};
 
 /// One node isolate may attach at most this many ingress/egress streams (`createStreamPool`):
 /// a graph that needs more is refused.
@@ -114,6 +115,20 @@ pub struct ExecutionTask {
     pub fetched_bytes: u64,
     /// A scan that takes units of work at run time: its queue on the coordinator.
     pub work: Option<TaskWork>,
+}
+
+impl ExecutionTask {
+    /// A task that reads its input edges alone: no source, and no work to take at run time.
+    fn fed_by_edges(id: u32, slot: SlotId, program: TaskProgram) -> Self {
+        Self {
+            id,
+            slot,
+            program,
+            request_count: 0,
+            fetched_bytes: 0,
+            work: None,
+        }
+    }
 }
 
 /// One scan's run-time work: the units planned for it, and the group (the object's source

@@ -98,6 +98,7 @@ fn int64(column: u32) -> ExportColumn {
         physical: 2,
         type_length: 0,
         logical: Logical::None,
+        field_id: None,
     }
 }
 

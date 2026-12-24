@@ -6,6 +6,7 @@
 
 use super::lower::same_name;
 use super::plan::has_aggregate;
+use super::quantiles::{has_quantile, has_spread};
 use super::walk::visit_mut;
 use super::{AggFn, Expr, Ident, OrderItem, Query, SelectItem, Source, Written};
 use wcol_predicate::CmpOp;
@@ -36,6 +37,7 @@ impl<'a> Branch<'a> {
             alias,
             where_,
             group_by: mut keys,
+            sets,
             mut having,
             qualify,
             mut order_by,
@@ -47,7 +49,7 @@ impl<'a> Branch<'a> {
         };
         let cut = limit.is_some() || offset.is_some();
         let ordinal = keys.iter().any(|key| matches!(key, Expr::Int(_)));
-        if cut || ordinal || qualify.is_some() || !from.with.is_empty() {
+        if cut || ordinal || !sets.is_empty() || qualify.is_some() || !from.with.is_empty() {
             return None;
         }
         if distinct {
@@ -111,7 +113,7 @@ pub(super) type Selects<'a> = Vec<Vec<SelectItem<'a>>>;
 /// each kept as its [`Keep`] says: one grouped query of their source, its WHERE what they share
 /// and any of their own filters, its HAVING the combination's, and its SELECT list and ORDER BY
 /// the first part's; and each part's SELECT list over its own rows. `None` where they do not
-/// fuse: their sources or keys differ, a part kept where absent has a HAVING that may be NULL or
+/// fuse: their sources or keys differ, one has a quantile and one a STDDEV or its like, a part kept where absent has a HAVING that may be NULL or
 /// keeps every group, or a part kept either way has a HAVING.
 pub(super) fn fuse<'a>(
     parts: Vec<(Branch<'a>, Keep)>,
@@ -124,7 +126,14 @@ pub(super) fn fuse<'a>(
             branch.keys.len() == keys.len() && keys.iter().all(|key| branch.keys.contains(key));
         same_name(branch.source, source) && same_keys
     };
-    if !parts.iter().all(|(branch, _)| alike(branch)) {
+    let some = |has: fn(&Expr<'_>) -> bool| {
+        (parts.iter()).any(|(part, _)| {
+            let items = part.select.iter().map(|item| &item.expr);
+            items.chain(&part.having).any(has)
+        })
+    };
+    let apart = some(has_quantile) && some(has_spread);
+    if apart || !parts.iter().all(|(branch, _)| alike(branch)) {
         return None;
     }
     let in_all =

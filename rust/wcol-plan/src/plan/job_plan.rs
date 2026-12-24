@@ -16,9 +16,11 @@ use crate::plan::execution_graph::{
     attach_output_plan, encode_execution_plan_wire, write_json_at_root, ExecutionPlan,
     RootOutputKind, TaskProgram,
 };
+use crate::plan::iceberg_append::AppendTarget;
 use crate::plan::iceberg_table::IcebergTable;
 use crate::plan::job::{
-    parse_job, Host, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
+    parse_job, ExportTo, Host, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints,
+    TableLocation,
 };
 use crate::plan::join_plan::{plan_join, PlannedJoin};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
@@ -34,16 +36,16 @@ use crate::plan::query_dispatch::{
     parse_sql, plan_inlined, plan_logical_job, sql_error, PlannedQuery,
 };
 use crate::plan::result::check_exported;
-use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads};
 #[cfg(feature = "native")]
-use crate::plan::sql_parser::{parse_query, result_types, ResultType};
+use crate::plan::sql_parser::{arrange, parse_query, result_types, ResultType};
+use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads};
 use crate::plan::subquery::{answer_subqueries, one_row, Answered, SourceTable, Sources};
 use crate::plan::table_files::TableFile;
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::program::result_columns::{encode_result_columns, Print, ResultColumn};
 use wcol_exec::program::row_id::MAX_SOURCES;
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportFormat};
-use wcol_exec::tasks::finalise::json::{encode_result_columns, Print, ResultColumn};
 #[cfg(feature = "csv")]
 use wcol_exec::tasks::scan::csv::values::Kind;
 use wcol_parquet::codec::Codec;
@@ -105,9 +107,7 @@ pub enum JobPlan {
 pub fn job_sources(body: &str) -> WcolResult<(Job, Vec<ObjectLocation>)> {
     let job = parse_job(body).map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
     #[cfg(not(feature = "iceberg"))]
-    if (job.request.sources().iter())
-        .any(|source| matches!(source.location, TableLocation::Iceberg(_)))
-    {
+    if needs_iceberg(&job.request) {
         return Err(crate::plan::iceberg_table::not_built());
     }
     let locations = |source: &NamedObject| match &source.location {
@@ -116,6 +116,20 @@ pub fn job_sources(body: &str) -> WcolResult<(Job, Vec<ObjectLocation>)> {
     };
     let sources = job.request.sources().iter().flat_map(locations).collect();
     Ok((job, sources))
+}
+
+/// Whether `request` reads or appends to an Iceberg table.
+#[cfg(not(feature = "iceberg"))]
+fn needs_iceberg(request: &JobRequest) -> bool {
+    let appends = matches!(
+        request,
+        JobRequest::Parquet {
+            to: ExportTo::Append(_),
+            ..
+        }
+    );
+    let reads = |source: &NamedObject| matches!(source.location, TableLocation::Iceberg(_));
+    appends || request.sources().iter().any(reads)
 }
 
 /// The first graph of `job`, over `footers`, one per [`job_sources`] entry.
@@ -133,6 +147,7 @@ pub fn plan_job(
         job: job.clone(),
         files: footers.iter().cloned().map(TableFile::Parquet).collect(),
         iceberg: Vec::new(),
+        append: None,
         min_bytes_per_node,
         hash_reducers,
     };
@@ -177,7 +192,9 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
             .map(|leaf| (leaf.name.as_str(), stored_type(leaf)));
         tables.push((table.as_str(), columns.collect()));
     }
-    let written = parse_query(sql).map_err(|err| WcolError::from(err.msg))?;
+    let names = Names::default();
+    let mut written = parse_query(sql).map_err(|err| WcolError::from(err.msg))?;
+    arrange(&mut written, &sources.shapes(), &names).map_err(sql_error)?;
     let types = result_types(&written, tables).map_err(sql_error)?;
     if types.len() != columns.len() {
         return Err(format!("{} types for {} columns", types.len(), columns.len()).into());
@@ -208,7 +225,7 @@ fn plan_graph(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
         hash_reducers,
         ..
     } = host;
-    let host_stream_cap = wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS as u32;
+    let host_stream_cap = wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32;
     if max_nodes > host_stream_cap {
         return Err(WcolError::new(
             ErrorClass::BadInput,
@@ -354,8 +371,7 @@ fn plan_export(
     let request = &host.job.request;
     let JobRequest::Parquet {
         sql,
-        bucket,
-        prefix,
+        to,
         partition_by,
         layout,
         target_file_bytes,
@@ -365,6 +381,26 @@ fn plan_export(
     else {
         return Err("only a Parquet job plans an export".into());
     };
+    // An append's files go where the table says, which the host knows; its steps' tables go
+    // to the job's bucket, as every job's do. Iceberg takes any number of files, so they are
+    // not joined into one.
+    let (bucket, prefix, append, layout) = match to {
+        ExportTo::Prefix { bucket, prefix } => {
+            (bucket.clone(), prefix.clone(), None, layout.clone())
+        }
+        ExportTo::Append(_) => {
+            let target =
+                (host.append.as_ref()).ok_or("an append without the table it appends to")?;
+            let bucket = "output".to_owned();
+            (
+                bucket,
+                String::new(),
+                Some(target),
+                Some(OutputLayout::Partitioned),
+            )
+        }
+    };
+    let (bucket, prefix, layout) = (&bucket, &prefix, &layout);
     let batch_rows = host.batch_rows;
     let mut sources = job_tables(request, &host.files, &host.iceberg)?;
     let sql = export_sql(sql, &request.sources()[0].table);
@@ -396,8 +432,11 @@ fn plan_export(
         Next::Pick(exec, columns, group_bytes) => {
             return Ok(step(late_output(exec)?, columns, group_bytes))
         }
-        Next::ReadBack(exec, columns) => {
-            return Ok(export(late_output(exec)?, columns, GroupBytes::NONE))
+        Next::ReadBack(mut exec, columns) => {
+            if let Some(target) = append {
+                target.write_as(&mut exec)?;
+            }
+            return Ok(export(late_output(exec)?, columns, GroupBytes::NONE));
         }
         Next::OneRow(..) => {
             return Err(WcolError::new(
@@ -443,6 +482,10 @@ fn plan_export(
     let output = OutputPlan::parquet(bucket.clone(), prefix.clone(), layout.clone());
     let finalizer = finalizer_for_single_file_layout(&exec, &layout);
     let exec = attach_output_plan(exec, output, finalizer)?;
+    let mut exec = exec;
+    if let Some(target) = append {
+        target.write_as(&mut exec)?;
+    }
     Ok(export(exec, columns, plan.estimated_group_bytes))
 }
 
@@ -864,6 +907,17 @@ pub fn job_sources_json(request: &JobRequest) -> String {
             "tolerance": options.tolerance,
         });
     }
+    if let JobRequest::Parquet {
+        to: ExportTo::Append(name),
+        ..
+    } = request
+    {
+        value["appendTo"] = serde_json::json!({
+            "catalog": name.catalog,
+            "namespace": name.namespace,
+            "table": name.table,
+        });
+    }
     if let Some(key) = request.idempotency_key() {
         value["idempotencyKey"] = serde_json::Value::from(key);
     }
@@ -1023,6 +1077,8 @@ pub struct PlanRequest {
     /// The job's Iceberg tables, in the order it names them: their data files are among those
     /// objects, where the job names the table.
     pub iceberg: Vec<IcebergTable>,
+    /// The Iceberg table the job appends to, if it does.
+    pub append: Option<AppendTarget>,
     pub min_bytes_per_node: Option<u64>,
     pub hash_reducers: Option<u32>,
 }
@@ -1030,7 +1086,8 @@ pub struct PlanRequest {
 /// Host input: `u32` max nodes, `u32` batch rows, bytes job JSON, `u32` footer count, then
 /// per footer `u64` file size and bytes footer (each table's in the job's order), then `u32`
 /// table count and bytes per table: its Iceberg ones, as
-/// `iceberg_table` gave them. Optional trailing `u32` min
+/// `iceberg_table` gave them, then bytes: the table it appends to, as `iceberg_append` gave it,
+/// or none. Optional trailing `u32` min
 /// bytes per node; a second trailing `u32` is a hash-reducer override (`0` omits).
 fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
     let mut cur = input;
@@ -1044,6 +1101,10 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
     let iceberg = (take_byte_list(&mut cur)?.into_iter())
         .map(IcebergTable::parse)
         .collect::<WcolResult<_>>()?;
+    let append = take_bytes(&mut cur)?;
+    let append = (!append.is_empty())
+        .then(|| AppendTarget::parse(append))
+        .transpose()?;
     let min_raw = if cur.is_empty() {
         None
     } else {
@@ -1075,6 +1136,7 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
         job,
         files,
         iceberg,
+        append,
         min_bytes_per_node,
         hash_reducers: hash_raw.filter(|&count| count > 0),
     })

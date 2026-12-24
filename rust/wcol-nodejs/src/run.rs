@@ -6,16 +6,13 @@
 //! - `"failed"`, a code and a message, or `"ended"`: last.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::thread::available_parallelism;
 
 use serde::Deserialize;
 use wcol::native_job::default_scans;
+use wcol::package::{code, part_of_memory, threads, Connection};
 use wcol::query::{Batch, Limits, Query};
-use wcol::run_native::Threads;
-use wcol::usable_memory::usable_memory;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::WcolResult;
 
-use crate::connection::Connection;
 use crate::gate::Gate;
 use crate::napi::{Callback, Js};
 use crate::values::{column, describe, Form};
@@ -55,18 +52,8 @@ pub fn run(connection: &Connection, request: Request, gate: &Gate, to: &Callback
     });
 }
 
-fn code(class: ErrorClass) -> &'static str {
-    match class {
-        ErrorClass::Refused => "WCOL_REFUSED",
-        ErrorClass::BadInput => "WCOL_BAD_INPUT",
-        ErrorClass::Retryable => "WCOL_RETRYABLE",
-        ErrorClass::Bug => "WCOL_BUG",
-    }
-}
-
 fn answer(connection: &Connection, request: Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
-    let cores = || available_parallelism().map_or(1, usize::from);
-    let threads = Threads::new(request.threads.unwrap_or_else(cores));
+    let threads = threads(request.threads);
     let query = Query {
         tables: connection.tables()?,
         sql: request.sql,
@@ -74,7 +61,7 @@ fn answer(connection: &Connection, request: Request, gate: &Gate, to: &Callback)
             scans: default_scans(threads.workers),
             memory: match request.memory {
                 Memory::Bytes(bytes) => bytes,
-                Memory::Part(of) => usable()? / of,
+                Memory::Part(of) => part_of_memory(of)?,
             },
         },
     };
@@ -93,12 +80,4 @@ fn answer(connection: &Connection, request: Request, gate: &Gate, to: &Callback)
             Ok(())
         })
     })
-}
-
-fn usable() -> WcolResult<u64> {
-    let unknown = || {
-        let why = "cannot read the machine's memory: give `memory`";
-        WcolError::new(ErrorClass::BadInput, why)
-    };
-    usable_memory().ok_or_else(unknown)
 }

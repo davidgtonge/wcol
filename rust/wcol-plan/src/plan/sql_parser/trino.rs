@@ -146,17 +146,33 @@ impl<'a> Names<'a> {
     }
 
     fn check_query(&self, query: &mut Written<'_>) -> Check {
-        let Query { from, qualify, .. } = &*query;
+        let Query {
+            from,
+            qualify,
+            sets,
+            ..
+        } = &*query;
         if qualify.is_some() {
             return Err("QUALIFY");
+        }
+        if !sets.is_empty() {
+            return Err("GROUPING SETS, a ROLLUP or a CUBE");
         }
         let mut sources = vec![&from.source];
         while let Some(source) = sources.pop() {
             match source {
                 Source::Join(join) => {
                     let Join {
-                        kind, left, right, ..
+                        kind,
+                        left,
+                        right,
+                        using,
+                        ..
                     } = &**join;
+                    if !using.is_empty() {
+                        // There the table's own column of that name is no more.
+                        return Err("a JOIN with USING");
+                    }
                     if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
                         // There the word is the table's alias.
                         return Err("a SEMI or ANTI JOIN");
@@ -209,6 +225,9 @@ impl<'a> Names<'a> {
                 }
                 AggFn::Min | AggFn::Max => {}
                 AggFn::ApproxDistinct => return Err("an approximate count"),
+                AggFn::Spread(_) | AggFn::Quantile(_) => {
+                    return Err("a variance, a correlation or a quantile");
+                }
             },
             Expr::Binary { op, left, right } => self.check_binary(*op, left, right)?,
             Expr::Compare { .. }
@@ -227,6 +246,7 @@ impl<'a> Names<'a> {
             }
             // No query as written has one.
             Expr::StarBut(_) | Expr::ColumnOr { .. } => return Err("a rewritten query"),
+            Expr::StarOf(_) => return Err("a * of one table"),
             Expr::Int(_)
             | Expr::Number(_)
             | Expr::Str(_)
@@ -259,6 +279,7 @@ impl<'a> Names<'a> {
             BinOp::Div => Err("a division that may be of integers or by 0"),
             BinOp::Rem if by_a_number && !self.may_be(left, Alike::Double) => Ok(()),
             BinOp::Rem => Err("a remainder of doubles or that may be by 0"),
+            BinOp::Pair => Err("an aggregate of pairs"),
         }
     }
 
@@ -396,6 +417,18 @@ mod tests {
             ("SELECT GREATEST(id, 1) AS g FROM t", "a function"),
             ("SELECT CONCAT(url, 'a') AS c FROM t", "a function"),
             ("SELECT TRIM(url) AS c FROM t", "a function"),
+            ("SELECT STDDEV(id) AS s FROM t", "a variance"),
+            ("SELECT CORR(id, id) AS s FROM t", "a variance"),
+            ("SELECT MEDIAN(id) AS m FROM t", "a variance"),
+            (
+                "SELECT url, COUNT(*) AS n FROM t GROUP BY ROLLUP (url)",
+                "GROUPING SETS",
+            ),
+            (
+                "SELECT id FROM t a JOIN t b USING (id)",
+                "a JOIN with USING",
+            ),
+            ("SELECT a.* FROM t a", "a * of one table"),
             (
                 "SELECT id FROM t WHERE regexp_matches(url, 'a')",
                 "a function",

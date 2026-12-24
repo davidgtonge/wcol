@@ -64,3 +64,14 @@ COPY (
     (i * 37 % 101) / 8 AS x, (i * 53 % 211)::INTEGER AS n
   FROM range(150) t(i)
 ) TO 'tests/fixtures/features/decimals.parquet' (FORMAT parquet, COMPRESSION snappy);
+
+-- FLOATs of 32 bits and the DOUBLEs of the same values, for quantiles of each: of groups 0 to 6,
+-- plain values of an even and an odd count, a NaN, two infinities, one of each sign, only NaNs,
+-- and only NULLs; by DuckDB 2.0.1.
+COPY (
+  SELECT g::INTEGER AS g, v::FLOAT AS f, v::FLOAT::DOUBLE AS d FROM (
+    SELECT i % 2 AS g, (i * 37 % 101 - 50) / 7 AS v FROM range(41) t(i)
+    UNION ALL SELECT * FROM (VALUES
+      (2, 0.1), (2, 'nan'), (2, 1e10), (2, NULL), (3, 1.5), (3, 'inf'), (3, 'inf'), (3, -2.25),
+      (4, '-inf'), (4, 'inf'), (4, NULL), (5, 'nan'), (5, 'nan'), (6, NULL)) u(g, v))
+) TO 'tests/fixtures/features/floats.parquet' (FORMAT parquet);

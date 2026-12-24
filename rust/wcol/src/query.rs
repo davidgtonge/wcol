@@ -1,7 +1,8 @@
-//! One SQL query over tables of Parquet or CSV files on this machine's disk, for the `wcol`
-//! command and for a program that has WCOL inside it. Its answer is the JSON a caller gets
-//! ([`Query::json`]), Parquet files ([`Query::export`]), or its rows as they are made, a batch of
-//! typed columns at a time ([`Query::rows`]).
+//! One SQL query over tables of Parquet or CSV files, for the `wcol` command and for a program that
+//! has WCOL inside it. The files are on this machine's disk, or, for the command, in S3 or at URLs
+//! (`remote`). Its answer is the JSON a caller gets ([`Query::json`]), Parquet files
+//! ([`Query::export`]), or its rows as they are made, a batch of typed columns at a time
+//! ([`Query::rows`]).
 
 use std::fs::File;
 use std::io;
@@ -11,8 +12,9 @@ use std::sync::{Arc, OnceLock};
 
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedWcolBatch, RowBatchWcsIngress};
-use wcol_exec::tasks::finalise::json::{check_time_of_day, Print, ResultColumn};
+use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedData, OwnedWcolBatch, RowBatchWcsIngress};
+use wcol_exec::program::result_columns::{Print, ResultColumn};
+use wcol_exec::tasks::finalise::json::check_time_of_day;
 use wcol_plan::plan::job::{check_table_names, Job, PlannerHints};
 use wcol_plan::plan::job_plan::{answer_types, plan_rows, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
@@ -20,9 +22,10 @@ use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 use crate::export::{self, parquet_job, run_export, Exported, Options, Target, Unfinished};
 use crate::file_version::FileVersion;
 use crate::native_job::{
-    graph_run, json_job, last_graph, plan, run_job, run_steps, table_file, JobRun, NativeTable,
+    default_scans, graph_run, json_job, last_graph, plan, remote_scans, run_job, run_steps,
+    table_file, JobRun, NativeTable,
 };
-use crate::run_native::{run_until_stopped, Executor, Source, Threads};
+use crate::run_native::{run_until_stopped, Executor, RangeRead, Source, Threads, IO_PLACES};
 
 /// Rows of a scan's batches (`plan-dispatch.ts`), but for an export's ([`export::BATCH_ROWS`]).
 const BATCH_ROWS: u32 = 32_768;
@@ -33,6 +36,10 @@ const ANSWER_ROWS: usize = 65_536;
 const ANSWER_BYTES: u64 = 4 << 20;
 /// The most of its memory that all of an answer's batches take, as one part of so many.
 const ANSWER_PART: u64 = 8;
+
+/// The most threads that read files elsewhere, each of which waits for a server and not for this
+/// machine's disk: as many as a run has places for reads.
+pub(crate) const REMOTE_READS: usize = IO_PLACES;
 
 /// A table a query reads.
 #[derive(Clone, Debug)]
@@ -51,7 +58,7 @@ pub struct Table {
 /// How much of the machine a query's graphs take.
 #[derive(Clone, Copy)]
 pub struct Limits {
-    /// The most scans a graph has ([`default_scans`](crate::native_job::default_scans)).
+    /// The most scans a graph has ([`Tables::scans`]).
     pub scans: u32,
     /// Bytes each graph runs within.
     pub memory: u64,
@@ -64,13 +71,23 @@ pub struct Tables {
     files: Vec<OpenFile>,
 }
 
-struct OpenFile {
-    path: PathBuf,
-    file: File,
+pub(crate) struct OpenFile {
     /// What planning reads of it.
-    read: TableFile,
-    /// The version that was read of.
-    version: FileVersion,
+    pub read: TableFile,
+    pub from: Place,
+}
+
+/// Where an open file is.
+pub(crate) enum Place {
+    Here {
+        path: PathBuf,
+        file: File,
+        /// The version that was opened.
+        version: FileVersion,
+    },
+    /// A read of it fails if it is no longer the version that was opened.
+    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
+    Elsewhere(Box<dyn RangeRead>),
 }
 
 /// A query. It may run more than once.
@@ -96,37 +113,86 @@ pub struct Batch {
 }
 
 impl Tables {
+    /// Open `tables`, whose files are on this machine. A name in S3 or a URL is refused: a program
+    /// may be given names by those it answers, whom it would let send requests from its network
+    /// and with its credentials.
     pub fn open(tables: Vec<Table>) -> WcolResult<Self> {
+        Self::open_with(tables, |files| {
+            files
+                .map(|(path, uncut)| OpenFile::here(path, uncut))
+                .collect()
+        })
+    }
+
+    /// Open `tables`, their files by `open`, which is given each one's path and whether it is read
+    /// as one split.
+    pub(crate) fn open_with(
+        tables: Vec<Table>,
+        open: impl FnOnce(&mut dyn Iterator<Item = (&Path, bool)>) -> WcolResult<Vec<OpenFile>>,
+    ) -> WcolResult<Self> {
         check_table_names(tables.iter().map(|table| table.name.as_str()))
             .map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
-        let files = tables.iter().flat_map(|table| {
+        let files = open(&mut tables.iter().flat_map(|table| {
             let paths = table.files.iter();
-            paths.map(move |path| OpenFile::open(path, table.uncut))
-        });
-        Ok(Self {
-            files: files.collect::<WcolResult<_>>()?,
-            tables,
-        })
+            paths.map(move |path| (path.as_path(), table.uncut))
+        }))?;
+        Ok(Self { files, tables })
     }
 
-    /// Whether each file is still the one its path names, with nothing written to it.
+    /// Whether each file is still the one its path names, with nothing written to it. Of one that
+    /// is elsewhere only its server knows, so that is no.
     pub fn current(&self) -> bool {
-        self.files.iter().all(|open| {
-            let now = std::fs::metadata(&open.path).and_then(|file| FileVersion::of(&file));
-            now.is_ok_and(|now| now == open.version)
+        self.files.iter().all(|open| match &open.from {
+            Place::Here { path, version, .. } => {
+                let now = std::fs::metadata(path).and_then(|file| FileVersion::of(&file));
+                now.is_ok_and(|now| now == *version)
+            }
+            Place::Elsewhere(_) => false,
         })
     }
 
-    /// Refuse what was read of files that were written to while they were open.
+    /// Refuse what was read of files that were written to while they were open. Each read of one
+    /// that is elsewhere has said so itself.
     fn check_unwritten(&self) -> WcolResult<()> {
-        self.files.iter().try_for_each(|open| {
-            let now = open.file.metadata().and_then(|file| FileVersion::of(&file));
-            if now.is_ok_and(|now| now.same_bytes(&open.version)) {
-                return Ok(());
+        self.files.iter().try_for_each(|open| match &open.from {
+            Place::Here {
+                path,
+                file,
+                version,
+            } => {
+                let now = file.metadata().and_then(|file| FileVersion::of(&file));
+                if now.is_ok_and(|now| now.same_bytes(version)) {
+                    return Ok(());
+                }
+                let why = "it was written to while a query read it";
+                Err(WcolError::new(ErrorClass::Retryable, why).context(path.display()))
             }
-            let why = "it was written to while a query read it";
-            Err(WcolError::new(ErrorClass::Retryable, why).context(open.path.display()))
+            Place::Elsewhere(_) => Ok(()),
         })
+    }
+
+    fn any_elsewhere(&self) -> bool {
+        (self.files.iter()).any(|open| matches!(open.from, Place::Elsewhere(_)))
+    }
+
+    /// The scans of a query on `workers` within `memory` bytes, if it is not told.
+    pub fn scans(&self, workers: usize, memory: u64) -> u32 {
+        match self.any_elsewhere() {
+            true => remote_scans(workers, memory),
+            false => default_scans(workers),
+        }
+    }
+
+    /// The threads of a query on `workers`.
+    pub fn threads(&self, workers: usize) -> Threads {
+        let threads = Threads::new(workers);
+        Threads {
+            io: match self.any_elsewhere() {
+                true => REMOTE_READS,
+                false => threads.io,
+            },
+            ..threads
+        }
     }
 
     fn named(&self) -> Vec<NativeTable<'_>> {
@@ -159,13 +225,17 @@ impl Query {
                 .map(|open| open.read.clone())
                 .collect(),
             iceberg: Vec::new(),
+            append: None,
             min_bytes_per_node: None,
             hash_reducers: None,
         }
     }
 
     fn sources(&self) -> impl Iterator<Item = Source<'_>> {
-        (self.tables.files.iter()).map(|open| Source::File(&open.file))
+        self.tables.files.iter().map(|open| match &open.from {
+            Place::Here { file, .. } => Source::File(file),
+            Place::Elsewhere(file) => Source::Remote(&**file),
+        })
     }
 
     /// Run it on `executor`: the answer as JSON, of at most `row_cap` rows (0: all of them).
@@ -262,7 +332,12 @@ impl Query {
 }
 
 impl OpenFile {
-    fn open(path: &Path, uncut: bool) -> WcolResult<Self> {
+    pub fn here(path: &Path, uncut: bool) -> WcolResult<Self> {
+        if is_elsewhere(path) {
+            // Without its name, as a URL's query may be a signature.
+            let why = "only the `wcol` command reads files in S3 and at URLs";
+            return Err(WcolError::new(ErrorClass::Refused, why));
+        }
         let bad = |err: io::Error| {
             WcolError::new(ErrorClass::BadInput, err.to_string()).context(path.display())
         };
@@ -272,12 +347,24 @@ impl OpenFile {
         let version = version.map_err(bad)?;
         let read = table_file(path, &file).map_err(|why| why.context(path.display()))?;
         Ok(Self {
-            path: path.into(),
-            version,
             read: if uncut { read.uncut() } else { read },
-            file,
+            from: Place::Here {
+                path: path.into(),
+                file,
+                version,
+            },
         })
     }
+}
+
+/// Whether `path` names a file in S3 or at a URL, and not one on this machine.
+pub(crate) fn is_elsewhere(path: &Path) -> bool {
+    let scheme = path.to_str().and_then(|path| path.split_once("://"));
+    scheme.is_some_and(|(scheme, _)| {
+        ["s3", "s3a", "s3n", "https", "http"]
+            .iter()
+            .any(|known| scheme.eq_ignore_ascii_case(known))
+    })
 }
 
 /// `columns`, each with its type.
@@ -390,47 +477,29 @@ impl<To: Fn(Batch) -> WcolResult<()>> io::Write for Rows<'_, To> {
 /// NULL of no type to the plan, which holds an integer beside it as one.
 fn typed(column: OwnedColumn, ty: ResultType, print: Print) -> WcolResult<OwnedColumn> {
     let past = || WcolError::new(ErrorClass::Refused, PAST);
-    match (column, ty) {
-        (
-            OwnedColumn::I64 {
-                column,
-                values,
-                nulls,
-            },
-            ResultType::Float64,
-        ) => {
+    let data = match (&column.data, ty) {
+        (OwnedData::I64(values), ResultType::Float64) => {
             let values = values.view().iter().map(|value| value as f64);
-            Ok(OwnedColumn::F64 {
-                column,
-                values: FloatVec::F64(values.collect()),
-                nulls,
-            })
+            OwnedData::F64(FloatVec::F64(values.collect()))
         }
-        (
-            OwnedColumn::I64 {
-                column,
-                values,
-                nulls,
-            },
-            ResultType::Decimal { scale, .. },
-        ) if print == Print::Plain => {
+        (OwnedData::I64(values), ResultType::Decimal { scale, .. }) if print == Print::Plain => {
             let units = 10i64.checked_pow(scale.into()).ok_or_else(past)?;
             let scaled = |(value, valid): (i64, &u8)| match valid {
                 0 => Ok(0),
                 _ => value.checked_mul(units).ok_or_else(past),
             };
-            let values = values.view().iter().zip(&nulls).map(scaled);
-            Ok(OwnedColumn::I64 {
-                column,
-                values: IntVec::I64(values.collect::<WcolResult<_>>()?),
-                nulls,
-            })
+            let values = values.view().iter().zip(&column.nulls).map(scaled);
+            OwnedData::I64(IntVec::I64(values.collect::<WcolResult<_>>()?))
         }
-        (OwnedColumn::F64 { nulls, .. }, ResultType::Decimal { .. }) if has_value(&nulls) => {
-            Err(past())
+        (OwnedData::F64(_), ResultType::Decimal { .. }) if has_value(&column.nulls) => {
+            return Err(past())
         }
-        (column, _) => check(&column, ty, print).map(|()| column),
-    }
+        _ => {
+            check(&column, ty, print)?;
+            return Ok(column);
+        }
+    };
+    Ok(OwnedColumn { data, ..column })
 }
 
 /// Why a DECIMAL that JSON prints as the double nearest it is no typed value.
@@ -445,17 +514,13 @@ fn has_value(nulls: &[u8]) -> bool {
 /// time outside the day, as the JSON does, and, of a type that is not what the plan prints, any
 /// but NULL.
 fn check(column: &OwnedColumn, ty: ResultType, print: Print) -> WcolResult<()> {
-    let (OwnedColumn::I64 { nulls, .. }
-    | OwnedColumn::F64 { nulls, .. }
-    | OwnedColumn::Utf8 { nulls, .. }
-    | OwnedColumn::DictId { nulls, .. }) = column;
-    if ty.print() != print && has_value(nulls) {
+    if ty.print() != print && has_value(&column.nulls) {
         return Err(format!("a column of {ty:?} has values that print as {print:?}").into());
     }
-    let (ResultType::Time { unit, .. }, OwnedColumn::I64 { values, .. }) = (ty, column) else {
+    let (ResultType::Time { unit, .. }, OwnedData::I64(values)) = (ty, &column.data) else {
         return Ok(());
     };
-    (values.view().iter().zip(nulls))
+    (values.view().iter().zip(&column.nulls))
         .filter(|(_, valid)| **valid != 0)
         .try_for_each(|(value, _)| check_time_of_day(value, unit))
 }
@@ -465,7 +530,7 @@ fn in_order(batch: OwnedWcolBatch, ids: &[u32]) -> WcolResult<Batch> {
     let rows = batch.row_count();
     let mut held = batch.into_columns();
     let columns = ids.iter().enumerate().map(|(at, id)| {
-        let found = held.iter().position(|column| column.column() == *id);
+        let found = held.iter().position(|column| column.column == *id);
         let found = found.ok_or_else(|| format!("the rows have no column {id}"))?;
         Ok(match ids[at + 1..].contains(id) {
             true => held[found].clone(),

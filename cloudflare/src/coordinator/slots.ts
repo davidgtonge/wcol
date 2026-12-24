@@ -1,5 +1,5 @@
 /** The job record's node count, from the slots an attempt used. */
-import { COORDINATOR_SLOT } from "../../../src/runtime/coordinator/execution-graph.ts";
+import { COORDINATOR_SLOT } from "../../../src/runtime/execution-graph.ts";
 import { updateAttempt } from "./ledger.ts";
 import type { GraphJobContext } from "./record.ts";
 

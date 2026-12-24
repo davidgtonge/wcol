@@ -3,8 +3,8 @@
 use super::{fold, Columns, PlanError};
 use crate::plan::sql_parser::Expr;
 use wcol_data::catalog::TimeUnit;
-use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Type, Value};
-use wcol_exec::tasks::finalise::json::Print;
+use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Ticks, Type, Value};
+use wcol_exec::program::result_columns::Print;
 
 /// The field DuckDB's date functions name `name`, in lower case.
 pub(super) fn field(name: &str) -> Option<DateField> {
@@ -46,8 +46,55 @@ impl Columns<'_, '_> {
         }
     }
 
+    /// DuckDB's `EXTRACT(field FROM value)`, or its `DATE_TRUNC('field', value)` (`trunc`), of
+    /// a DATE or TIMESTAMP; or the minute of an integer of seconds since the epoch, UTC, as
+    /// ClickBench's `toDateTime` reads one.
+    pub(super) fn date(
+        &mut self,
+        field: &str,
+        value: &Expr<'_>,
+        trunc: bool,
+    ) -> Result<ColumnExpr, PlanError> {
+        let field = field.to_ascii_lowercase();
+        if field == "epoch" && !trunc {
+            return self.epoch(value);
+        }
+        let field = self::field(&field).ok_or(PlanError::Unsupported(
+            "a date field but year, quarter, month, week, day, a day's number, hour, minute, \
+             second and epoch",
+        ))?;
+        let column = self.resolve(value)?;
+        let ticks = match self.print(column) {
+            Print::Date => Ticks::Days,
+            Print::Timestamp { unit, .. } => Ticks::Of(unit),
+            Print::Plain if field == DateField::Minute && self.ty(column) == Some(Type::Int) => {
+                return Ok(match trunc {
+                    true => ColumnExpr::TruncMinute { seconds: column },
+                    false => ColumnExpr::MinuteOfHour { seconds: column },
+                });
+            }
+            _ => {
+                return Err(PlanError::Unsupported(
+                    "a date field of other than a date or time",
+                ))
+            }
+        };
+        Ok(match trunc {
+            true => ColumnExpr::DateTrunc {
+                column,
+                field,
+                ticks,
+            },
+            false => ColumnExpr::DatePart {
+                column,
+                field,
+                ticks,
+            },
+        })
+    }
+
     /// The seconds from 1970-01-01 to the DATE or TIMESTAMP `time`, a DOUBLE.
-    pub(super) fn epoch(&mut self, time: &Expr<'_>) -> Result<ColumnExpr, PlanError> {
+    fn epoch(&mut self, time: &Expr<'_>) -> Result<ColumnExpr, PlanError> {
         let left = self.resolve(time)?;
         let (op, by) = match self.print(left) {
             Print::Date => (ArithOp::Mul, 86_400.0),

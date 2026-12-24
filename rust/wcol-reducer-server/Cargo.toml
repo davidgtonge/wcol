@@ -6,6 +6,9 @@ license = "MIT"
 description = "Native hash reducer served over HTTP, for container reducers"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 # The native host: the reducer runs on its executor as a task alone.
 wcol = { path = "../wcol", default-features = false }

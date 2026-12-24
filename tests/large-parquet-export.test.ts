@@ -14,7 +14,7 @@ import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-disp
 import { runLocalGraph } from "./helpers/in-process.ts";
 import { finishParquetShard, ParquetUploadSink } from "../src/runtime/host/parquet-upload-sink.ts";
 import { R2_PART_SIZE, type R2MultipartSession, type R2UploadedPart } from "../src/runtime/host/ports/r2-write.ts";
-import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 
 const ROWS = 2_000_000;
 
@@ -99,7 +99,6 @@ describe("large parquet export", () => {
         FROM range(${ROWS}) t(i)
       ) TO '${file.replaceAll("'", "''")}' (FORMAT PARQUET, COMPRESSION UNCOMPRESSED, ROW_GROUP_SIZE 8192)
     `);
-    const node = await instantiateNodeWasm();
     const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(file).size;
     const footer = await readParquetFooter((offset, length) => readAt(file, offset, length), size);

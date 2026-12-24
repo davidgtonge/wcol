@@ -17,6 +17,7 @@ mod constants;
 mod cut;
 mod fold;
 mod fuse;
+mod grouping_sets;
 mod inline;
 mod kept_rows;
 mod lexer;
@@ -28,6 +29,7 @@ mod order_joins;
 mod over_groups;
 mod parser;
 mod qualify;
+mod quantiles;
 mod ranks;
 #[cfg(feature = "native")]
 mod result_types;

@@ -58,7 +58,7 @@ export class Connection {
   /** @type {Promise<void> | undefined} */
   #closed;
 
-  /** @param {object} tables by name, `Files` of `rust/wcol-nodejs/src/connection.rs` */
+  /** @param {unknown[]} tables each a `Named` of `rust/wcol/src/package.rs` */
   constructor(tables) {
     this.#native = addon.connect(JSON.stringify(tables));
   }
@@ -85,7 +85,7 @@ export class Connection {
       query = addon.start(this.#native, JSON.stringify(request), into(inbox));
     } catch (cause) {
       // It never ran, so the next one waits for those before it.
-      before.then(inbox.end);
+      void before.then(inbox.end);
       throw cause;
     }
     try {

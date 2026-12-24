@@ -181,7 +181,8 @@ pub enum ColumnExpr {
     /// Each value of a text column mapped by `map`.
     MapText { text: u32, map: TextMap },
     /// Its parts' text back to back, NULL where any part is: DuckDB's `||`. A part is text, or
-    /// an integer, which writes its decimal digits as DuckDB casts it to VARCHAR.
+    /// an integer, which writes its decimal digits as DuckDB casts it to VARCHAR. Or a float,
+    /// which writes its 8 bytes, little-endian: two are the pair a covariance reads.
     Concat { parts: Vec<u32> },
     /// `CASE WHEN .. THEN .. ELSE otherwise END`: each row takes the value of the first branch
     /// whose predicates all hold on it, else `otherwise`'s, NULL without one. A predicate on

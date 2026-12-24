@@ -757,7 +757,9 @@ fn a_table_alias_and_columns_named_with_a_table() {
         "SELECT COUNT(*) FROM hits AS",
         "SELECT a.b.c FROM t",
         "SELECT COUNT(*) FROM hits h k",
-        "SELECT h.* FROM hits h",
+        "SELECT h.* AS c FROM hits h",
+        "SELECT * c FROM hits h",
+        "SELECT main.h.* FROM hits h",
     ] {
         assert!(parse_sql_v0(sql).is_err(), "accepted {sql}");
     }
@@ -988,7 +990,7 @@ fn lifts_and_splits_name_as_many_columns_as_they_add() {
 }
 
 /// A JOIN's sides keep their aliases; the words that go on with
-/// a join alias nothing; other joins, USING and comma joins are refused by name.
+/// a join alias nothing; other joins are refused by name.
 #[test]
 fn parse_joins() {
     let joined = |sql| match parse_sql_v0(sql).unwrap().from.source {
@@ -1011,7 +1013,8 @@ fn parse_joins() {
         assert_eq!((join.kind, join.left.alias), (kind, None));
     }
     // A RIGHT JOIN is a LEFT one, its sides swapped.
-    let swapped = joined("SELECT x FROM u LEFT JOIN t a ON t.k = u.k");
+    let mut swapped = joined("SELECT x FROM u LEFT JOIN t a ON t.k = u.k");
+    swapped.swapped = true;
     for word in ["RIGHT", "RIGHT OUTER"] {
         let sql = format!("SELECT x FROM t a {word} JOIN u ON t.k = u.k");
         let Source::Join(join) = parse_sql_v0(&sql).unwrap().from.source else {
@@ -1024,16 +1027,53 @@ fn parse_joins() {
     assert_eq!(join.left.alias, Some(Ident("a")));
     let join = joined("SELECT x FROM t INNER JOIN u ON t.k = u.k INNER JOIN v ON v.k = t.k");
     assert!(matches!(join.left.source, Source::Join(_)));
+    let join = joined("SELECT x FROM t JOIN u USING (k, l)");
+    assert_eq!((join.on, join.using), (None, vec![Ident("k"), Ident("l")]));
     let join = joined("SELECT x FROM t a CROSS JOIN u");
     assert_eq!((join.kind, join.on), (JoinKind::Inner, None));
     for (sql, refusal) in [
         ("SELECT x FROM t NATURAL JOIN u", "NATURAL JOIN"),
         ("SELECT x FROM t ASOF JOIN u ON t.k >= u.k", "ASOF JOIN"),
         ("SELECT x FROM t POSITIONAL JOIN u", "POSITIONAL JOIN"),
-        ("SELECT x FROM t JOIN u USING (k)", "USING"),
+        ("SELECT x FROM t JOIN u", "without ON or USING"),
     ] {
         let err = parse_sql_v0(sql).unwrap_err();
         assert!(err.msg.contains(refusal), "{sql}: {}", err.msg);
+    }
+}
+
+/// Each set of GROUPING SETS, ROLLUP and CUBE by its keys' places; several of them, or keys beside
+/// one, make every pair of their sets. A plain list has none, and a bracket may open an expression.
+#[test]
+fn parse_grouping_sets() {
+    let sets = |keys: &str| {
+        let sql = format!("SELECT COUNT(*) FROM t GROUP BY {keys}");
+        let query = parse_sql_v0(&sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+        (query.group_by.len(), query.sets)
+    };
+    assert_eq!(sets("a, (b), rollup"), (3, vec![]));
+    let rollup = vec![vec![0, 1], vec![0], vec![]];
+    assert_eq!(sets("ROLLUP (a, b)"), (2, rollup));
+    let cube = vec![vec![0, 1], vec![1], vec![0], vec![]];
+    assert_eq!(sets("CUBE (a, b)"), (2, cube));
+    let listed = vec![vec![0, 1], vec![2], vec![], vec![3], vec![]];
+    assert_eq!(
+        sets("GROUPING SETS ((a, b), c, (), ROLLUP (d))"),
+        (4, listed)
+    );
+    assert_eq!(sets("ROLLUP ((a, b))"), (2, vec![vec![0, 1], vec![]]));
+    assert_eq!(sets("ROLLUP ((a + b) * 2)"), (1, vec![vec![0], vec![]]));
+    let pairs = vec![vec![0, 1, 2], vec![0, 1], vec![0, 2], vec![0]];
+    assert_eq!(sets("a, ROLLUP (b), CUBE (c)"), (3, pairs));
+    let past = [
+        "CUBE (a, b, c, d, e, f)".to_string(),
+        "CUBE (a, b, c), CUBE (d, e, f)".to_string(),
+        format!("CUBE ({})", vec!["a"; 70].join(", ")),
+    ];
+    for keys in past {
+        let sql = format!("SELECT COUNT(*) FROM t GROUP BY {keys}");
+        let refused = parse_sql_v0(&sql).unwrap_err();
+        assert!(refused.msg.contains("more than 32 sets"), "{sql}");
     }
 }
 

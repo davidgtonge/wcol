@@ -44,6 +44,8 @@ jobs:
         run: cd rust && cargo build -p wcol --bin wcol
       - name: Typecheck
         run: npm run typecheck
+      - name: Lint TypeScript
+        run: npm run lint:ts
       - name: Tests of the docs and the site
         run: npx tsx --test tests/docs-examples.test.ts tests/highlight.test.ts tests/site*.test.ts
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1

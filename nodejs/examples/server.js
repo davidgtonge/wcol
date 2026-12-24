@@ -6,7 +6,7 @@
 
 import { createServer } from 'node:http';
 import { text } from 'node:stream/consumers';
-import { connect, WcolError } from 'wcol';
+import { connect } from '@wcol/node';
 
 /**
  * The file has these as integers.
@@ -26,7 +26,7 @@ const json = (/** @type {unknown} */ body) =>
   JSON.stringify(body, (_, value) => (typeof value === 'bigint' ? integer(value) : value));
 
 /** A server whose `POST /query` answers the SQL in its body with an array of rows. */
-export const serve = (/** @type {import('wcol').Connection} */ db) =>
+export const serve = (/** @type {import('@wcol/node').Connection} */ db) =>
   createServer(async (request, response) => {
     const reply = (/** @type {number} */ status, /** @type {unknown} */ body) =>
       response.writeHead(status, { 'content-type': 'application/json' }).end(`${json(body)}\n`);
@@ -41,7 +41,7 @@ export const serve = (/** @type {import('wcol').Connection} */ db) =>
       // All at once, so that a client that reads slowly does not hold up the next query.
       reply(200, await db.query(sql, { signal: gone.signal }).all());
     } catch (error) {
-      const { code, message } = /** @type {WcolError} */ (error);
+      const { code, message } = /** @type {import('@wcol/node').WcolError} */ (error);
       const theirs = code === 'WCOL_REFUSED' || code === 'WCOL_BAD_INPUT';
       reply(theirs ? 400 : 500, { code, error: message });
     }
@@ -60,6 +60,6 @@ if (process.argv[1] === import.meta.filename) {
   });
   process.once('SIGINT', () => {
     server.close();
-    db.close();
+    void db.close();
   });
 }

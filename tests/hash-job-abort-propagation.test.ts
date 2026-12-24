@@ -5,11 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { COORDINATOR_SLOT, type ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
+import { COORDINATOR_SLOT, type ExecutionPlan } from "../src/runtime/execution-graph.ts";
 import { bySlot, runGraph, type GraphRemote, type PreparedTask } from "../src/runtime/coordinator/run-graph.ts";
 import { localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import { WcolError } from "../src/runtime/error-class.ts";
-import { createInProcessRemote } from "../src/runtime/host/in-process.ts";
+import { createInProcessRemote } from "../src/runtime/coordinator/in-process.ts";
 import type { WcolStreamWasm } from "../src/runtime/host/wasm-stream.ts";
 import { instantiateNodeWasm, instantiateCoordinatorWasm, slotWasm } from "../src/runtime/host/wasm-node.ts";
 import { runLocalGraph } from "./helpers/in-process.ts";
@@ -92,6 +92,19 @@ describe("hash job failure propagation", () => {
         }),
       /scan failed/,
     );
+  });
+
+  it("a task whose pool cannot open fails, and refuses its edges and seal with that failure", async (t) => {
+    const { graph, readAt } = await countByKey(t, { select: "SELECT 1 AS k FROM range(256)" }, { maxNodes: 1, batchRows: 128 });
+    const task = { taskId: 1, slot: 1, program: new Uint8Array([1, 2, 3]) };
+    const prepared = await inProcess(graph, readAt).prepareTask(task, 2, { kind: "sink" });
+    const stream = new ReadableStream<Uint8Array>();
+    const accepted = await prepared.accept(0, stream).then(() => undefined, (error: unknown) => error);
+    const failed = await prepared.failure;
+    assert.ok(failed, "the task failed");
+    assert.equal(accepted, failed.error);
+    await assert.rejects(prepared.completeInput(1), failed.error as Error);
+    await assert.rejects(prepared.seal(), failed.error as Error);
   });
 
   it("finalizer failure aborts remote scans and surfaces its own error", { timeout: 30_000 }, async (t) => {

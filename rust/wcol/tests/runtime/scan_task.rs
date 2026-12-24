@@ -11,9 +11,10 @@ use wcol_exec::program::compute::{ColumnExpr, Computed};
 
 use duckdb::duckdb_answers;
 use jobs::{fixture_path, json_rows, same_answer};
+use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::row_id::{row_id, RowPosition};
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
-use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
+use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::scan::program::{ScanOutput, ScanProgram};
 use wcol_exec::tasks::scan::task::{Action, ScanTask, Written};
 use wcol_parquet::open_plan;
@@ -61,7 +62,7 @@ fn sent_columns(scan: &ScanProgram) -> Vec<ResultColumn> {
                 .get(column as usize)
                 .map_or("row_id".into(), |entry| entry.name.clone()),
             column,
-            print: wcol_exec::tasks::finalise::json::Print::Plain,
+            print: wcol_exec::program::result_columns::Print::Plain,
         })
         .collect()
 }

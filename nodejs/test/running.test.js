@@ -42,7 +42,7 @@ test('a query nobody reads runs nothing', async () => {
 test('an answer larger than the memory waits for a slow reader', async () => {
   await collect();
   const [before, memory] = [process.memoryUsage().rss, 128 * MIB];
-  const wide = `SELECT WatchID, ${[...'abcdefgh'].map((name) => `URL AS ${name}`)} FROM hits`;
+  const wide = `SELECT WatchID, ${'abcdefgh'.split('').map((name) => `URL AS ${name}`)} FROM hits`;
   let [rows, bytes, most] = [0, 0, 0];
   const tables = { hits: Array(4).fill(HITS) };
   for await (const batch of query(tables, wide, { threads: 2, memory }).columns()) {
@@ -51,14 +51,18 @@ test('an answer larger than the memory waits for a slow reader', async () => {
     for (const { values } of batch.columns) {
       bytes += values.byteLength ?? values.reduce((sum, value) => sum + value.length, 0);
     }
+    // Without the strings of the batches before, which V8 would else free when it pleases: some
+    // 800 MiB of them, and in one run on CI more than the bound below allows.
+    await collect();
     most = Math.max(most, process.memoryUsage().rss);
   }
   assert.equal(rows, 2_000_000);
   const grew = most - before;
   console.log(`${Math.round(bytes / MIB)} MiB read, ${Math.round(grew / MIB)} MiB held at most`);
   assert.ok(bytes > 8 * memory);
-  // Up to some 350 MiB of it is strings that V8 has not collected yet, whatever the answer's size.
-  assert.ok(grew < bytes - memory);
+  // What is held is the batch in hand, the query's memory and what the allocator has not given
+  // back: some 400 MiB, whatever the answer's size.
+  assert.ok(grew < bytes - memory, `${grew} held of ${bytes} read`);
   await assertQuiet(idle);
 });
 
@@ -159,7 +163,7 @@ test('a program at rest holds no memory of the queries it ran', async () => {
   const sql = 'SELECT URL, COUNT(*) AS n FROM hits GROUP BY URL ORDER BY n DESC LIMIT 5000';
   const after = [];
   for (let n = 1; n <= 300; n++) {
-    if (n % 3 === 0) for await (const row of query({ hits }, sql, { threads: 4 })) void row;
+    if (n % 3 === 0) for await (const _row of query({ hits }, sql, { threads: 4 }));
     else if (n % 3 === 1) await Array.fromAsync(query({ hits }, sql, { threads: 4 }).columns());
     else for await (const row of long()) if (row) break;
     if (n % 100 > 0) continue;
@@ -186,6 +190,8 @@ test('a failure says what kind it is', async () => {
     [{ t: 'none.parquet' }, 'SELECT 1 FROM t', {}, 'WCOL_BAD_INPUT', /^none\.parquet: /],
     [{ t: bad }, 'SELECT 1 FROM t', {}, 'WCOL_BAD_INPUT', /not a Parquet file/],
     [{ hits }, LONG, { memory: 1 * MIB }, 'WCOL_REFUSED', /limit is 1048576/],
+    [{ t: 's3://b/k.parquet' }, 'SELECT 1 FROM t', {}, 'WCOL_REFUSED', /only the `wcol` command/],
+    [{ t: 'http://127.0.0.1:9/f' }, 'SELECT 1 FROM t', {}, 'WCOL_REFUSED', /only the `wcol` command/],
   ];
   for (const [tables, sql, options, code, message] of cases) {
     await assert.rejects(fails(tables, sql, options), (error) => {

@@ -174,7 +174,7 @@ describe("coordinator settings", () => {
       ["WCOL_MAX_NODES", "1.5"],
       ["WCOL_MAX_REDUCERS", "abc"],
       ["WCOL_MAX_CONTAINER_INSTANCE", "standard1"],
-    ]) {
+    ] as const) {
       const response = await coordinator({ [name]: value }).fetch(countJob(`bad-${name}`));
       const text = await response.text();
       assert.equal(response.status, 500, `${name}=${value}: ${text}`);

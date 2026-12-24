@@ -56,8 +56,7 @@ fn order<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> f64 {
         let ons = ons_mut(&mut query.from.source);
         ons.into_iter().chain(&mut query.where_).for_each(factor);
     }
-    let star = query.select.iter().any(|item| item.expr == Expr::Star);
-    let several = !star && leaves(&query.from.source) > 2;
+    let several = leaves(&query.from.source) > 2;
     let reordered = several.then(|| reorder(query, &known)).flatten();
     let rows = reordered.unwrap_or_else(|| {
         let filter = query.where_.clone().map_or_else(Vec::new, conjuncts);
@@ -270,10 +269,12 @@ fn reorder<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> Option<f
             None => right,
             Some(left) => Joined {
                 source: Source::Join(Box::new(Join {
+                    using: Vec::new(),
                     kind: JoinKind::Inner,
                     left,
                     right,
                     on: conjunction(own.into_iter().map(|link| link.on).collect()),
+                    swapped: false,
                 })),
                 alias: None,
             },

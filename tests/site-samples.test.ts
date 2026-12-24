@@ -8,7 +8,8 @@ import { errorText } from "../src/browser/answer.ts";
 import { browserProfile } from "../src/browser/profile.ts";
 import { runBrowserQuery } from "../src/browser/query.ts";
 import { blobSource, footerCache } from "../src/browser/source.ts";
-import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
+import { openNodeSpillFile } from "./helpers/spill-file.ts";
 import { ROOT } from "../scripts/harness.ts";
 import { docsPages } from "../site/docs.ts";
 import { queryIn } from "../site/samples.ts";
@@ -49,11 +50,10 @@ const samples = docsPages().flatMap(({ route, body }) =>
 );
 
 describe("a sample that runs in the page gives the answer that the page prints", async () => {
-  const wasm = { coordinator: instantiateCoordinatorWasm, node: instantiateNodeWasm };
   const source = blobSource(await openAsBlob(path.join(ROOT, "data/hits_subset_500k.parquet")));
   const run = async (sql: string, { table = "hits", memoryBytes }: { table?: string; memoryBytes?: number }): Promise<Printed> => {
     try {
-      const { text } = await runBrowserQuery(wasm, browserProfile({ memoryBytes }), { sql, table, location: { kind: "file", name: "hits.parquet" } }, source, footerCache(0), () => new Promise((done) => setImmediate(done)));
+      const { text } = await runBrowserQuery(instantiateCoordinatorWasm, browserProfile({ memoryBytes }), { sql, table, location: { kind: "file", name: "hits.parquet" } }, source, footerCache(0), () => new Promise((done) => setImmediate(done)), openNodeSpillFile);
       const { columns, rows } = JSON.parse(text) as { columns: string[]; rows: unknown[][] };
       return { rows: asText([columns, ...rows]) };
     } catch (error) {
@@ -67,13 +67,13 @@ describe("a sample that runs in the page gives the answer that the page prints",
 
 test("a sample with a query and no Run button does what the browser cannot", () => {
   const CANNOT = [
-    /curl -L|curl\.exe/, // fetches the program
-    /--source|\.csv/, // reads other files
+    /curl -L|curl\.exe|npx /, // fetches the program
+    /--source|\.csv|wcol https:/, // reads other files
     /--types/, // reads numbers as dates
     /--output|"format": "parquet"/, // writes files
     /"keys": '"\$KEYS"'/, // reads what another job wrote
     /CREATE MODEL/,
-    /process\.env|<!DOCTYPE html>/, // a program, or a page, of the reader's own
+    /process\.env|<!DOCTYPE html>|import wcol|wcol\.query|db\.query/, // a program, or a page, of the reader's own
   ];
   const left = samples.filter(({ code, query }) => !query && /\bSELECT\b/.test(code));
   for (const { route, code } of left) assert.ok(CANNOT.some((reason) => reason.test(code)), `${route} has a query with no Run button, and no reason why:\n${code}`);

@@ -8,12 +8,12 @@ export async function reads(signal: AbortSignal): Promise<number> {
   query({ hits: { files: 'a.parquet', types: { EventDate: 'DATETIME' } } }, 'SELECT 1');
 
   for await (const row of query(tables, 'SELECT 1', { signal, threads: 2 })) {
-    const value: Row[string] = row.x;
+    const value: Row[string] | undefined = row.x;
     if (typeof value === 'bigint') return Number(value);
   }
 
   const rows = await query<{ n: number; s: bigint }>({ hits: 'a.parquet' }, 'SELECT 1').all();
-  const sum: bigint = rows[0].s;
+  const sum: bigint = rows[0]?.s ?? 0n;
 
   let total = Number(sum);
   for await (const batch of query({ hits: 'a.parquet' }, 'SELECT 1').columns()) total += added(batch);
@@ -21,6 +21,7 @@ export async function reads(signal: AbortSignal): Promise<number> {
 }
 
 function added({ rows, columns: [column] }: Batch): number {
+  if (column === undefined) return rows;
   if (column.type === 'int64') return Number(column.values[0]);
   if (column.type === 'timestamp') return column.unit === 'ms' ? 1 : Number(column.values[0]);
   if (column.type === 'text') return column.values[0]?.length ?? 0;

@@ -13,10 +13,10 @@ use crate::plan::sql_parser::{OutputItem, OutputSource};
 use wcol_data::catalog::{CatalogColumn, Logical, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
+use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::types::{AggKind, Apply, GroupValue, Operand, Window, WindowFunction};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn, ExportFormat};
-use wcol_exec::tasks::finalise::json::{Print, ResultColumn};
 
 /// Result columns for `plan` under the frontend's `SELECT` list `output`. An aggregate's row
 /// holds its keys, then its aggregates; a footer answer's, its aggregates.
@@ -204,6 +204,7 @@ fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<Expor
         physical,
         type_length: 0,
         logical: Logical::None,
+        field_id: None,
     })
 }
 
@@ -301,6 +302,7 @@ pub fn export_steps(
                     },
                     type_length: 0,
                     logical: logical(result.print, INT64),
+                    field_id: None,
                 });
                 continue;
             };
@@ -310,7 +312,7 @@ pub fn export_steps(
                 | AggKind::Count
                 | AggKind::CountDistinct
                 | AggKind::ApproxDistinct => (INT64, 0, false),
-                AggKind::Avg => (DOUBLE, 0, true),
+                AggKind::Avg | AggKind::VarPop | AggKind::VarSamp => (DOUBLE, 0, true),
                 AggKind::Sum | AggKind::Min | AggKind::Max => {
                     let column = agg.column.ok_or("aggregate has no column")?;
                     let source = leaf(column)?;
@@ -333,6 +335,7 @@ pub fn export_steps(
             physical,
             type_length,
             logical: logical(result.print, physical),
+            field_id: None,
         });
     }
     steps.push(CoordinatorStep::Project(
@@ -357,7 +360,7 @@ fn floats(operand: Operand, merge: &Merge, catalog: &[CatalogColumn]) -> bool {
         Operand::Key(at) => float(aggregate.group_by.get(at as usize).copied()),
         Operand::Aggregate(at) => {
             (aggregate.aggregates.get(at as usize)).is_some_and(|agg| match agg.kind {
-                AggKind::Avg => true,
+                AggKind::Avg | AggKind::VarPop | AggKind::VarSamp => true,
                 AggKind::Sum | AggKind::Min | AggKind::Max => float(agg.column),
                 AggKind::Count
                 | AggKind::CountStar
@@ -395,6 +398,7 @@ fn export_column(id: u32, catalog: &[CatalogColumn]) -> WcolResult<ExportColumn>
         physical: column.physical,
         type_length: column.type_length,
         logical: column.logical,
+        field_id: None,
     })
 }
 

@@ -1,6 +1,6 @@
 name: npm packages
 
-# The `wcol` package and its add-on for each platform (nodejs/), built, tested and kept as
+# The `@wcol/node` package and its add-on for each platform (nodejs/), built, tested and kept as
 # artifacts, for a release's tag:
 #   gh workflow run npm.yml -f tag=v0.1.4
 # A pull request that changes them builds and tests the same, but for macOS, of whose runners
@@ -16,6 +16,7 @@ on:
       - rust/Cargo.lock
       - rust/wcol-nodejs/**
       - rust/wcol/src/command.rs
+      - rust/wcol/src/package.rs
       - rust/wcol/src/query.rs
       - scripts/third-party-licences.sh
   workflow_dispatch:
@@ -94,7 +95,7 @@ jobs:
           path: packages
       # The same for every platform, so packed once: a Windows checkout ends its lines with CRLF,
       # which no other system takes in a command's first line.
-      - name: Package wcol
+      - name: Package @wcol/node
         if: matrix.platform == 'linux-x64'
         run: npm pack --pack-destination "$RUNNER_TEMP" "$(node nodejs/pack.js wcol "$RUNNER_TEMP/packed")"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -168,7 +169,7 @@ jobs:
           done
           echo 'glibc 2.28'
           ask -v "$(dirname "$(dirname "$(command -v node)")"):/node:ro" almalinux:8 \
-            /node/bin/node app/node_modules/wcol/cli.js data/hits_subset_500k.parquet "$sql" | grep 500000
+            /node/bin/node app/node_modules/@wcol/node/cli.js data/hits_subset_500k.parquet "$sql" | grep 500000
           echo 'musl'
           ask node:24-alpine app/node_modules/.bin/wcol data/hits_subset_500k.parquet "$sql" | grep 'WCOL needs glibc'
 
@@ -181,7 +182,7 @@ jobs:
     runs-on: ubuntu-24.04
     environment:
       name: npm
-      url: https://www.npmjs.com/package/wcol
+      url: https://www.npmjs.com/package/@wcol/node
     permissions:
       contents: read
       id-token: write
@@ -197,10 +198,10 @@ jobs:
           pattern: npm-*
           merge-multiple: true
           path: packages
-      # The add-ons first: `wcol` names them. Run again, it goes on from where it failed.
+      # The add-ons first: `@wcol/node` names them. Run again, it goes on from where it failed.
       - run: |
           npm --version
-          for package in packages/wcol-*-*-[0-9]*.tgz packages/wcol-[0-9]*.tgz; do
+          for package in packages/wcol-*-*-[0-9]*.tgz packages/wcol-node-[0-9]*.tgz; do
             id=$(tar -xOf "$package" package/package.json | jq -r '"\(.name)@\(.version)"')
-            npm view "$id" version 2> /dev/null | grep . || npm publish "./$package"
+            npm view "$id" version 2> /dev/null | grep . || npm publish --access public "./$package"
           done

@@ -7,6 +7,7 @@ use wcol_aggregate::frame::Origin;
 use wcol_aggregate::Reducer;
 
 use super::{config, task_bytes, Merge};
+use crate::stream_pool::StreamPoolSession;
 use crate::tasks::finalise::tail::Tail;
 use crate::tasks::finalise::values::{self, FinalValues, GroupOrder};
 use crate::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
@@ -20,7 +21,6 @@ use crate::testutil::{
     URL, USER,
 };
 use crate::transport::port_budget::Slots;
-use crate::transport::stream_pool::StreamPoolSession;
 use wcol_aggregate::stream::{FrameKind, HEADER_BYTES};
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError};
@@ -252,6 +252,7 @@ fn a_streamed_export_keeps_the_schema_types_of_columns_of_nulls() {
         physical,
         type_length: 0,
         logical: Logical::None,
+        field_id: None,
     };
     let parquet = CoordinatorStep::Parquet {
         format: ExportFormat::plain(64),
@@ -661,14 +662,15 @@ fn a_streamed_merge_waits_for_room_and_sends_each_group_once() {
 #[cfg(feature = "coordinator")]
 #[test]
 fn a_json_step_writes_what_the_coordinator_prints_from_row_frames() {
-    use crate::tasks::finalise::json::{rows_json, ResultColumn};
+    use crate::program::result_columns::ResultColumn;
+    use crate::tasks::finalise::json::rows_json;
     let inputs = scans(GROUPS, 3, 5000);
     let columns: Vec<ResultColumn> = [("region", 1), ("url", 0), ("n", 2), ("max", 5)]
         .into_iter()
         .map(|(name, column)| ResultColumn {
             name: name.into(),
             column,
-            print: crate::tasks::finalise::json::Print::Plain,
+            print: crate::program::result_columns::Print::Plain,
         })
         .collect();
     for row_cap in [0, 7, 100_000] {
@@ -721,6 +723,7 @@ fn parquet_query() -> (Query, CoordinatorStep) {
         physical,
         type_length: 0,
         logical: Logical::None,
+        field_id: None,
     };
     let parquet = CoordinatorStep::Parquet {
         format: ExportFormat::plain(2),
@@ -763,6 +766,7 @@ fn a_streamed_shard_export_equals_its_golden() {
         physical: 2,
         type_length: 0,
         logical: Logical::None,
+        field_id: None,
     };
     let parquet = CoordinatorStep::Parquet {
         format: ExportFormat::plain(64),
@@ -1160,6 +1164,7 @@ fn row_parquet_bytes_equal_their_golden() {
         physical: 2,
         type_length: 0,
         logical: Logical::None,
+        field_id: None,
     };
     let parquet = CoordinatorStep::Parquet {
         format: ExportFormat::plain(128),
@@ -1594,6 +1599,7 @@ fn a_row_finaliser_of_no_producers_writes_its_empty_answer() {
             physical: 2,
             type_length: 0,
             logical: Logical::None,
+            field_id: None,
         }],
     };
     let steps = vec![join(), CoordinatorStep::Project(vec![USER]), parquet];

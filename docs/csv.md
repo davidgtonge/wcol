@@ -188,26 +188,16 @@ not compared. The CSV lay on a compressed disk, so there was less than that to r
 A command that is killed cannot clean up. It leaves a hidden folder beside its output,
 `.<name>.wcol-<pid>`, which may be as large as the file. Delete it before you try again.
 
-**One run was killed, and the cause is not known.** The table of smallest limits is from an x86-64
-Xeon 6975P-C. In the same lab on an arm64 Neoverse-N2, these conversions were stopped by a
-signal, as when a cgroup goes over its limit. The log has no record from the kernel to confirm that.
-
-- 105 columns on four threads at 96 MB: the files of 2 and 8 million rows. One thread worked at 96
-  and 80 MB for every size.
-- 4 columns and 8 million rows: at 96, 64, 56, 48 and 40 MB on one thread, and at 64 MB on four.
-  80 MB on one thread and 96 MB on four worked. For 2 million rows every limit from 40 MB worked.
-
-It has not come back. Later runs had no kills:
-
-- On a Neoverse-V3 and an EPYC 9V45, 19 conversions of 8 million rows on each, at limits from 40 MB.
-- On a Neoverse-N2 with the same runner image, 96 conversions: 8 million rows of 4 columns at 96, 64
-  and 48 MB on one thread, and 2 million of 105 at 96 MB on four. The disk's writes were held to 10
-  MB/s, to 40 MB/s and not at all. Half of the 96 were by a build that waits for its written pages.
-
-Written pages that wait for a slow disk were the guess, and that last run did not bear it out: they
-came to 23 MB at most. The runs differ in other ways. The last one's code was newer, and it wrote
-all waiting pages to the disk before each conversion, which the killed run did not. Neither is
-shown to be the cause. To be safe, leave more room than the tables have.
+**Before v0.2.1 the kernel could kill a conversion at any of these limits.** In one early run, on an
+arm64 Neoverse-N2, it stopped conversions at limits up to 96 MB that worked on other machines, and
+more than a hundred later runs did not repeat it. The likely cause was found on 2026-12-23. Pages
+that wait for the disk count towards the limit. Linux slows a process that writes faster than the
+disk, but by a count of those pages that can be seconds late, and by then they can fill the limit.
+Reading the cgroup's counters makes the count fresh, so a test that watches a run's memory can hide
+the fault. On Linux 6.12, with nothing reading them, all nine conversions of 8 million rows of 4
+columns were killed: three each on one thread at 96 and 48 MB, and on four at 96 MB. WCOL now has
+Linux make the count fresh after each write
+([how](native-host.md#5-reads-claims-and-spill-io-ownership)), and the same nine all worked.
 
 A budget under 256 MiB costs an export 10 to 30% of its time, because it gives freed memory back at
 once ([why](native-host.md#6-memory-a-floor-reserved-at-open-more-on-demand-each-byte-counted-once)).

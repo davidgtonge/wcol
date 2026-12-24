@@ -3,6 +3,7 @@
 //! dictionary-frame payloads, row egress and ingress).
 
 #![deny(unused, dead_code)]
+#![forbid(unsafe_code)]
 
 pub mod batch;
 pub mod catalog;
@@ -20,7 +21,7 @@ pub use wcs::{encode_frame, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, FRAME
 
 pub use batch::{
     emptied_views, holds_null, utf8_span, DictEntries, DictRef, DictionaryId, DictionaryValues,
-    Entries, Entry, EntryKind, FloatValues, FloatVec, IntValues, IntVec, OwnedColumn,
+    Entries, Entry, EntryKind, FloatValues, FloatVec, IntValues, IntVec, OwnedColumn, OwnedData,
     OwnedWcolBatch, WcolBatch, WcolColumn,
 };
 pub use mask::SelectionMask;

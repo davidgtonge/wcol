@@ -1,6 +1,8 @@
 //! What the OS counts this process as having used, as `getrusage` reports it: the native
 //! binaries time their runs by it, and each worker reports it with its part of a graph.
 
+#![allow(unsafe_code, reason = "the OS's count of the process's use")]
+
 use std::time::Duration;
 
 /// This process's use so far.

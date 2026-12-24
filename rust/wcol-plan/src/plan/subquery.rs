@@ -29,8 +29,8 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::date::days_from_text;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
+use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
-use wcol_exec::tasks::finalise::json::{cell, Print, ResultColumn};
 use wcol_parquet::Plan;
 
 /// The most a subquery's values may take compiled as an IN list ([`wcol_predicate::in_bytes`]),
@@ -219,7 +219,7 @@ impl Sources {
 /// What a query job's nested queries answered, from the steps run so far.
 pub enum Answered<'s, 'a> {
     /// The query that reads them, each one's answer, by id, and the steps after theirs.
-    All(Written<'a>, Vec<Answer>, &'s [&'s [u8]]),
+    All(Box<Written<'a>>, Vec<Answer>, &'s [&'s [u8]]),
     /// The graph of the next to run, under its result columns, and its estimated group-state
     /// bytes.
     Next(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
@@ -242,7 +242,7 @@ pub fn answer_subqueries<'s, 'a>(
     loop {
         let id = answers.len();
         let Some(nested) = subquery(&written, id, &answers).map_err(sql_error)? else {
-            return Ok(Answered::All(written, answers, &steps[ran..]));
+            return Ok(Answered::All(Box::new(written), answers, &steps[ran..]));
         };
         let nesting = nested.nesting;
         if nesting == Nesting::Merged {
@@ -422,7 +422,7 @@ fn values(
             .ok_or("a subquery's rows lack its column")?;
         let mask = batch.effective_selection_mask();
         for row in (0..view.row_count).filter(|&row| mask.is_selected(row)) {
-            let value = match cell(found, row)? {
+            let value = match found.entry(row)? {
                 None => Value::Null,
                 Some(Entry::Int(days)) if date => {
                     let (year, month, day) = wcol_data::date::civil_from_days(days);

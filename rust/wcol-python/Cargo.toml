@@ -1,0 +1,33 @@
+[package]
+name = "wcol-python"
+version = "0.1.0"
+edition = "2021"
+description = "WCOL as a Python extension module: the native half of the `wcol` Python package (python/)"
+license = "MIT"
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+# A test of it would link Python itself: python/tests has them, over the built package.
+test = false
+doctest = false
+
+[dependencies]
+wcol = { path = "../wcol", features = ["arrow"] }
+wcol-data = { path = "../wcol-data" }
+arrow-array = { version = "60.2", features = ["ffi"], default-features = false }
+arrow-schema = { version = "60.2", default-features = false }
+chrono = { version = "0.4", default-features = false }
+mimalloc = "0.1.52"
+# Python's stable ABI, so that one build serves 3.10 and every later version.
+pyo3 = { version = "0.30.1", features = ["abi3-py310", "chrono"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# An extension module is loaded after its process has started, when the memory for `initial-exec`
+# thread locals may be gone.
+[target.'cfg(target_os = "linux")'.dependencies]
+libmimalloc-sys = { version = "0.1.49", features = ["local_dynamic_tls"] }

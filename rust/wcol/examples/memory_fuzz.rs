@@ -250,6 +250,7 @@ fn answer(
         job,
         files: vec![TableFile::Parquet(footer.clone())],
         iceberg: Vec::new(),
+        append: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -397,6 +398,7 @@ impl Table {
             physical,
             type_length: 0,
             logical: wcol_data::catalog::Logical::None,
+            field_id: None,
         };
         let schema = vec![
             column("id", 2),

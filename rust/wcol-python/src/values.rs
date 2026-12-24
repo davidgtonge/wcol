@@ -123,3 +123,84 @@ fn time(micros: i64) -> Option<NaiveTime> {
     let nanos = u32::try_from(rest * 1_000).ok()?;
     NaiveTime::from_num_seconds_from_midnight_opt(u32::try_from(seconds).ok()?, nanos)
 }
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::{
+        Date32Array, Time32MillisecondArray, Time64NanosecondArray, TimestampSecondArray,
+    };
+
+    use super::*;
+
+    #[test]
+    fn days_and_units_of_time_are_integers_of_either_width_and_none_for_null() {
+        let days = Date32Array::from(vec![Some(393), None, Some(-1)]);
+        assert_eq!(
+            integers(&days).collect::<Vec<_>>(),
+            [Some(393), None, Some(-1)]
+        );
+        let narrow = Time32MillisecondArray::from(vec![Some(i32::MAX), None]);
+        let narrow: Vec<_> = integers(&narrow).collect();
+        assert_eq!(narrow, [Some(i32::MAX.into()), None]);
+        let wide = Time64NanosecondArray::from(vec![None, Some(86_399_999_999_999)]);
+        let wide: Vec<_> = integers(&wide).collect();
+        assert_eq!(wide, [None, Some(86_399_999_999_999)]);
+        let stamps = TimestampSecondArray::from(vec![Some(i64::MIN), Some(1_373_832_000)]);
+        let stamps: Vec<_> = integers(&stamps).collect();
+        assert_eq!(stamps, [Some(i64::MIN), Some(1_373_832_000)]);
+    }
+
+    #[test]
+    fn python_counts_time_in_microseconds() {
+        assert_eq!(
+            micros(981_176_706, TimeUnit::Second),
+            Some(981_176_706_000_000)
+        );
+        assert_eq!(
+            micros(981_176_706_003, TimeUnit::Millisecond),
+            Some(981_176_706_003_000)
+        );
+        assert_eq!(micros(-7, TimeUnit::Microsecond), Some(-7));
+        assert_eq!(
+            micros(2_017_013_001_000, TimeUnit::Nanosecond),
+            Some(2_017_013_001)
+        );
+        assert_eq!(micros(-5_000, TimeUnit::Nanosecond), Some(-5));
+    }
+
+    #[test]
+    fn a_time_python_has_no_place_for_is_none_and_not_rounded() {
+        // A part of a microsecond.
+        assert_eq!(micros(2_017_013_001_001, TimeUnit::Nanosecond), None);
+        assert_eq!(micros(-1, TimeUnit::Nanosecond), None);
+        // More microseconds than 64 bits count.
+        assert_eq!(micros(i64::MAX / 1_000_000 + 1, TimeUnit::Second), None);
+        assert_eq!(micros(i64::MIN / 1_000 - 1, TimeUnit::Millisecond), None);
+        assert_eq!(micros(i64::MAX, TimeUnit::Microsecond), Some(i64::MAX));
+    }
+
+    #[test]
+    fn a_date_is_so_many_days_after_1970() {
+        assert_eq!(date(0), NaiveDate::from_ymd_opt(1970, 1, 1));
+        assert_eq!(date(393), NaiveDate::from_ymd_opt(1971, 1, 29));
+        assert_eq!(date(-1), NaiveDate::from_ymd_opt(1969, 12, 31));
+        assert_eq!(date(15_901), NaiveDate::from_ymd_opt(2013, 7, 15));
+        assert_eq!(date(i64::MAX), None);
+        assert_eq!(date(i64::from(i32::MAX)), None);
+    }
+
+    #[test]
+    fn a_time_is_within_the_day() {
+        let of = |hour, minute, second, micro| {
+            NaiveTime::from_hms_micro_opt(hour, minute, second, micro)
+        };
+        assert_eq!(time(0), of(0, 0, 0, 0));
+        assert_eq!(time(2_017_013_001), of(0, 33, 37, 13_001));
+        assert_eq!(time(86_399_999_999), of(23, 59, 59, 999_999));
+        // 24:00, which Python's time has not, and what is outside the day.
+        assert_eq!(time(86_400_000_000), None);
+        assert_eq!(time(-1), None);
+        assert_eq!(time(-3_600_000_000), None);
+        assert_eq!(time(i64::MAX), None);
+    }
+}

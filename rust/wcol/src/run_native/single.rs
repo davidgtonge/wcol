@@ -10,12 +10,13 @@ use std::time::Duration;
 use wcol_exec::transport::spill::GrowPlan;
 
 use super::claims::Claims;
+use super::io::{run_io, Completion, Io};
+use super::measure::Ended;
 use super::memory::{Memory, Pool};
+use super::pick::{earliest_tier, SplitMix};
 use super::run::{finish, park, start, wake, Enqueue};
-use super::{
-    earliest_tier, ended, run_io, Completion, Ended, Host, Io, NativeError, Run, Slot, Source,
-    SplitMix, Wait,
-};
+use super::task::{ended, Host, Slot};
+use super::{NativeError, Run, Source, Wait};
 
 /// The most steps a seeded run delays a read or spill op.
 const MAX_IO_DELAY: u64 = 8;

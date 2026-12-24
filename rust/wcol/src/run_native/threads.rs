@@ -44,12 +44,14 @@ use wcol_exec::transport::spill::GrowPlan;
 use crate::alloc_track;
 
 use super::claims::Claims;
+use super::error::task_error;
+use super::io::{run_io, Completion, Io};
+use super::measure::{Ended, Waited};
 use super::memory::{Memory, Pool};
+use super::pick::{earliest_tier, SplitMix};
 use super::run::{finish, park, start, wake, BadTransition, Enqueue};
-use super::{
-    earliest_tier, ended, run_io, task_error, Completion, Ended, Host, Io, NativeError, Run, Slot,
-    Source, SplitMix, Task, Unopened, Wait, Waited,
-};
+use super::task::{ended, Host, Slot, Task, Unopened};
+use super::{NativeError, Run, Source, Wait};
 
 /// Places in the I/O submission queue by default: sixty-four reads in flight, eight scans'
 /// widest read windows (`WINDOW_BUFFERS`).

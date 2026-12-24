@@ -145,3 +145,30 @@ impl Drop for Turn {
         rest();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_is_one_threads_until_it_is_dropped() {
+        const SOON: Duration = Duration::from_millis(1);
+        let turns = Arc::new(Turns::default());
+        assert!(!turns.is_mine());
+        let Poll::Ready(turn) = turns.take(SOON) else {
+            panic!("nobody has the turn");
+        };
+        assert!(turn.is_mine() && turns.is_mine());
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| (turn.is_mine(), turns.take(SOON).is_pending()));
+            assert_eq!(other.join().unwrap(), (false, true));
+        });
+        drop(turn);
+        assert!(!turns.is_mine());
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| turns.take(SOON).map(|turn| turn.is_mine()));
+            assert_eq!(other.join().unwrap(), Poll::Ready(true));
+        });
+        assert!(turns.take(SOON).is_ready());
+    }
+}

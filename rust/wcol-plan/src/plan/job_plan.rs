@@ -381,26 +381,7 @@ fn plan_export(
     else {
         return Err("only a Parquet job plans an export".into());
     };
-    // An append's files go where the table says, which the host knows; its steps' tables go
-    // to the job's bucket, as every job's do. Iceberg takes any number of files, so they are
-    // not joined into one.
-    let (bucket, prefix, append, layout) = match to {
-        ExportTo::Prefix { bucket, prefix } => {
-            (bucket.clone(), prefix.clone(), None, layout.clone())
-        }
-        ExportTo::Append(_) => {
-            let target =
-                (host.append.as_ref()).ok_or("an append without the table it appends to")?;
-            let bucket = "output".to_owned();
-            (
-                bucket,
-                String::new(),
-                Some(target),
-                Some(OutputLayout::Partitioned),
-            )
-        }
-    };
-    let (bucket, prefix, layout) = (&bucket, &prefix, &layout);
+    let destination = Destination::of(to, layout, host.append.as_ref())?;
     let batch_rows = host.batch_rows;
     let mut sources = job_tables(request, &host.files, &host.iceberg)?;
     let sql = export_sql(sql, &request.sources()[0].table);
@@ -408,35 +389,17 @@ fn plan_export(
     // partitioned export of a top-k is refused below, as one pass refuses it.
     let format = export_format(*target_row_group_rows, !partition_by.is_empty(), &config);
     let late = (partition_by.is_empty()).then_some(LateOutput::Parquet(format));
-    let step = |exec, columns, group_bytes| JobPlan::StepParquet {
-        exec,
-        columns,
-        bucket: bucket.clone(),
-        prefix: prefix.clone(),
-        group_bytes,
-    };
-    let export = |exec, columns, group_bytes| JobPlan::Parquet {
-        exec,
-        columns,
-        bucket: bucket.clone(),
-        prefix: prefix.clone(),
-        group_bytes,
-    };
-    let late_output = |exec| {
-        let output = late_output_plan(bucket, prefix, layout);
-        attach_output_plan(exec, output, OutputFinalizer::None)
-    };
     let planned = match next_graph(&sql, &mut sources, steps, batch_rows, &config, late)? {
-        Next::Subquery(exec, columns, group_bytes) => return Ok(step(exec, columns, group_bytes)),
+        Next::Subquery(exec, columns, group_bytes) => {
+            return Ok(destination.step(exec, columns, group_bytes))
+        }
         // The pick carries the export's output plan, as the read-back does.
         Next::Pick(exec, columns, group_bytes) => {
-            return Ok(step(late_output(exec)?, columns, group_bytes))
+            return Ok(destination.step(destination.late(exec)?, columns, group_bytes))
         }
         Next::ReadBack(mut exec, columns) => {
-            if let Some(target) = append {
-                target.write_as(&mut exec)?;
-            }
-            return Ok(export(late_output(exec)?, columns, GroupBytes::NONE));
+            destination.written_as(&mut exec)?;
+            return Ok(destination.export(destination.late(exec)?, columns, GroupBytes::NONE));
         }
         Next::OneRow(..) => {
             return Err(WcolError::new(
@@ -473,20 +436,103 @@ fn plan_export(
         return Err("a Parquet export the footer answers".into());
     };
     let layout = if partition_by.is_empty() {
-        layout.clone().unwrap_or_else(|| {
+        destination.layout.clone().unwrap_or_else(|| {
             default_layout_for_parquet_job(&plan.shape, estimated, *target_file_bytes)
         })
     } else {
         OutputLayout::Hive
     };
-    let output = OutputPlan::parquet(bucket.clone(), prefix.clone(), layout.clone());
     let finalizer = finalizer_for_single_file_layout(&exec, &layout);
-    let exec = attach_output_plan(exec, output, finalizer)?;
-    let mut exec = exec;
-    if let Some(target) = append {
-        target.write_as(&mut exec)?;
+    let mut exec = attach_output_plan(exec, destination.output(layout), finalizer)?;
+    destination.written_as(&mut exec)?;
+    Ok(destination.export(exec, columns, plan.estimated_group_bytes))
+}
+
+/// Where a Parquet export's files go.
+struct Destination<'h> {
+    bucket: String,
+    prefix: String,
+    /// The Iceberg table they are appended to, if they are.
+    append: Option<&'h AppendTarget>,
+    /// How they are laid out, where that is decided before the export is planned.
+    layout: Option<OutputLayout>,
+}
+
+impl<'h> Destination<'h> {
+    /// A job's files go under its prefix, laid out as it asks with `layout`. An append's go
+    /// where the table says, which the host knows (`append`); its steps' tables go to the
+    /// job's bucket, as every job's do. Iceberg takes any number of files, so they are not
+    /// joined into one.
+    fn of(
+        to: &ExportTo,
+        layout: &Option<OutputLayout>,
+        append: Option<&'h AppendTarget>,
+    ) -> WcolResult<Self> {
+        match to {
+            ExportTo::Prefix { bucket, prefix } => Ok(Self {
+                bucket: bucket.clone(),
+                prefix: prefix.clone(),
+                append: None,
+                layout: layout.clone(),
+            }),
+            ExportTo::Append(_) => Ok(Self {
+                bucket: "output".to_owned(),
+                prefix: String::new(),
+                append: Some(append.ok_or("an append without the table it appends to")?),
+                layout: Some(OutputLayout::Partitioned),
+            }),
+        }
     }
-    Ok(export(exec, columns, plan.estimated_group_bytes))
+
+    fn output(&self, layout: OutputLayout) -> OutputPlan {
+        OutputPlan::parquet(self.bucket.clone(), self.prefix.clone(), layout)
+    }
+
+    /// `exec` with the output plan of a late read's graph, which no task finalises.
+    fn late(&self, exec: ExecutionPlan) -> WcolResult<ExecutionPlan> {
+        let output = late_output_plan(&self.bucket, &self.prefix, &self.layout);
+        attach_output_plan(exec, output, OutputFinalizer::None)
+    }
+
+    /// Make the files `exec` writes the table's, of an append.
+    fn written_as(&self, exec: &mut ExecutionPlan) -> WcolResult<()> {
+        match self.append {
+            Some(target) => target.write_as(exec),
+            None => Ok(()),
+        }
+    }
+
+    /// A step of the export: a graph whose result a later one reads.
+    fn step(
+        &self,
+        exec: ExecutionPlan,
+        columns: Vec<ResultColumn>,
+        group_bytes: GroupBytes,
+    ) -> JobPlan {
+        JobPlan::StepParquet {
+            exec,
+            columns,
+            bucket: self.bucket.clone(),
+            prefix: self.prefix.clone(),
+            group_bytes,
+        }
+    }
+
+    /// The export's last graph, which writes its files.
+    fn export(
+        &self,
+        exec: ExecutionPlan,
+        columns: Vec<ResultColumn>,
+        group_bytes: GroupBytes,
+    ) -> JobPlan {
+        JobPlan::Parquet {
+            exec,
+            columns,
+            bucket: self.bucket.clone(),
+            prefix: self.prefix.clone(),
+            group_bytes,
+        }
+    }
 }
 
 /// Which of an export's output `columns` its `partitionBy` splits the files by.
@@ -1272,6 +1318,29 @@ pub(crate) fn take_bytes<'a>(cur: &mut &'a [u8]) -> Result<&'a [u8], String> {
 mod tests {
     use super::*;
     use crate::plan::job::parse_hints;
+
+    /// A job's files go to its prefix as it lays them out; an append needs its table.
+    #[test]
+    fn an_export_goes_to_its_prefix_or_its_table() {
+        let to = ExportTo::Prefix {
+            bucket: "b".into(),
+            prefix: "p/".into(),
+        };
+        let layout = Some(OutputLayout::SingleFile);
+        let destination = Destination::of(&to, &layout, None).unwrap();
+        assert_eq!(destination.bucket, "b");
+        assert_eq!(destination.prefix, "p/");
+        assert!(destination.append.is_none());
+        assert_eq!(destination.layout, layout);
+
+        let table = crate::plan::job::IcebergName {
+            catalog: "c".into(),
+            namespace: vec!["n".into()],
+            table: "t".into(),
+        };
+        let unknown = Destination::of(&ExportTo::Append(table), &layout, None);
+        assert!(unknown.is_err(), "an append the host gave no table for");
+    }
 
     fn hint(config: &mut PhysicalPlannerConfig, body: &str) -> Result<(), String> {
         let hints = parse_hints(&serde_json::from_str(body).unwrap())?;

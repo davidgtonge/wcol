@@ -1,4 +1,5 @@
 use super::*;
+use http::Method;
 use wcol_aggregate::{canonical_key_hash, frame, pack, schema, table};
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::error::ErrorClass;
@@ -7,6 +8,7 @@ use wcol_exec::program::types::{AggExpr, AggKind};
 use wcol_exec::tasks::reduce::encode_program;
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_exec::transport::port_budget::Slots;
+use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 
 /// The INT32 column the reducer groups by.
 fn region() -> CatalogColumn {

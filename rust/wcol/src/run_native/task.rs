@@ -28,6 +28,34 @@ use super::wiring::TaskPorts;
 use super::{NativeError, Wait, BUDGET_SHARE, RUN_PARTS};
 use crate::file_at::{count_file_pages, storage_failed};
 
+/// What the host does with a spill op a task offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpillStep {
+    /// The pool answers a growth.
+    Grow,
+    /// A commit is done at once.
+    Commit,
+    /// The I/O pool runs a put or read, into a place reserved first.
+    Run(RunOp),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunOp {
+    Put,
+    Read,
+}
+
+/// What the host does with spill op `op`: `None` for an op it does not know.
+fn spill_step(op: u8) -> Option<SpillStep> {
+    match op {
+        SPILL_OP_GROW => Some(SpillStep::Grow),
+        SPILL_OP_RUN_COMMIT => Some(SpillStep::Commit),
+        SPILL_OP_RUN_PUT => Some(SpillStep::Run(RunOp::Put)),
+        SPILL_OP_RUN_READ => Some(SpillStep::Run(RunOp::Read)),
+        _ => None,
+    }
+}
+
 /// Workers' work per step.
 const STEP_WORK: u32 = 100;
 
@@ -193,6 +221,18 @@ impl<W> Slot<W> {
             }
         }
     }
+}
+
+/// What each parked task waits on, in plan order: what a stalled run fails with.
+pub(super) fn waiting<W: Write>(slots: &[Slot<W>]) -> Vec<(u32, Wait)> {
+    slots
+        .iter()
+        .filter_map(|slot| match slot {
+            Slot::Parked(task) => Some((task.id, task.wait())),
+            // Queued until it first runs, so never what a stall waits on.
+            Slot::Unopened(_) | Slot::Running | Slot::Ended(_) => None,
+        })
+        .collect()
 }
 
 impl<W: Write> Task<W> {
@@ -407,8 +447,9 @@ impl<W: Write> Task<W> {
         let id = self.id;
         let fail = |error: String| task_error(id, error);
         let (session, spill) = (&mut self.session, &mut self.spill);
-        let io = match session.spill_op() {
-            SPILL_OP_GROW => {
+        let op = session.spill_op();
+        let run = match spill_step(op).ok_or_else(|| fail(format!("unknown spill op {op}")))? {
+            SpillStep::Grow => {
                 let plan =
                     decode_grow(session.spill_append_bytes()).map_err(|err| task_error(id, err))?;
                 spill.pending = true;
@@ -418,16 +459,21 @@ impl<W: Write> Task<W> {
             }
             // Each part is written once its put completes, and nothing syncs a run that lives
             // only as long as its task.
-            SPILL_OP_RUN_COMMIT => {
+            SpillStep::Commit => {
                 spill.pending = true;
                 host.spilled(at);
                 return Ok(true);
             }
-            // As for a read, a place first: with none, the op waits, not taken, for room. The
-            // place is filled by the op's `submit` below and freed by its completion, the run
-            // failing on any error between.
-            SPILL_OP_RUN_PUT | SPILL_OP_RUN_READ if !host.reserve(at) => return Ok(false),
-            SPILL_OP_RUN_PUT => {
+            SpillStep::Run(run) => run,
+        };
+        // As for a read, a place first: with none, the op waits, not taken, for room. The
+        // place is filled by the op's `submit` below and freed by its completion, the run
+        // failing on any error between.
+        if !host.reserve(at) {
+            return Ok(false);
+        }
+        let io = match run {
+            RunOp::Put => {
                 let put = decode_run_put_open(session.spill_append_bytes())
                     .map_err(|err| task_error(id, err))?;
                 let body = session.spill_run_upload_body();
@@ -442,7 +488,7 @@ impl<W: Write> Task<W> {
                 let from = Lent::new(body.as_ptr().cast_mut(), body.len()).map_err(fail)?;
                 spill.put(&put.object_key, from).map_err(fail)?
             }
-            SPILL_OP_RUN_READ => {
+            RunOp::Read => {
                 let read = decode_run_read_open(session.spill_append_bytes())
                     .map_err(|err| task_error(id, err))?;
                 let len = read.length as usize;
@@ -454,7 +500,6 @@ impl<W: Write> Task<W> {
                     .read(&read.object_key, read.offset, into)
                     .map_err(fail)?
             }
-            op => return Err(fail(format!("unknown spill op {op}"))),
         };
         spill.pending = true;
         let submitted = Instant::now();
@@ -478,5 +523,28 @@ impl<W: Write> Task<W> {
         } else {
             Wait::Nothing
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A growth and a commit are answered by the host itself, a put and a read go to the I/O
+    /// pool, and any other op is unknown.
+    #[test]
+    fn each_spill_op_has_its_step() {
+        assert_eq!(spill_step(SPILL_OP_GROW), Some(SpillStep::Grow));
+        assert_eq!(spill_step(SPILL_OP_RUN_COMMIT), Some(SpillStep::Commit));
+        assert_eq!(
+            spill_step(SPILL_OP_RUN_PUT),
+            Some(SpillStep::Run(RunOp::Put))
+        );
+        assert_eq!(
+            spill_step(SPILL_OP_RUN_READ),
+            Some(SpillStep::Run(RunOp::Read))
+        );
+        assert_eq!(spill_step(0), None);
+        assert_eq!(spill_step(u8::MAX), None);
     }
 }

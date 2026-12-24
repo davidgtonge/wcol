@@ -49,9 +49,9 @@ use super::io::{run_io, Completion, Io};
 use super::measure::{Ended, Waited};
 use super::memory::{Memory, Pool};
 use super::pick::{earliest_tier, SplitMix};
-use super::run::{finish, park, start, wake, BadTransition, Enqueue};
-use super::task::{ended, Host, Slot, Task, Unopened};
-use super::{NativeError, Run, Source, Wait};
+use super::run::{finish, park, start, wake, BadTransition, Enqueue, Outstanding};
+use super::task::{ended, waiting, Host, Slot, Task, Unopened};
+use super::{NativeError, Run, Source};
 
 /// Places in the I/O submission queue by default: sixty-four reads in flight, eight scans'
 /// widest read windows (`WINDOW_BUFFERS`).
@@ -423,26 +423,20 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
             return;
         }
         let Some(index) = earliest_tier(&state.ready, &shared.tiers) else {
-            let idle = state.running == 0 && state.free_places == shared.places;
-            if idle {
+            let outstanding = Outstanding {
+                running: state.running,
+                io: shared.places - state.free_places,
+                held: state.held,
+            };
+            if outstanding.frees_no_memory() {
                 let refused = state.pool.refuse_waiting();
                 if !refused.is_empty() {
                     shared.answer_waiting(&mut state, refused, false);
                     continue;
                 }
             }
-            if idle && state.held == 0 {
-                // No task runs, none is ready, and no I/O or crossing end is outstanding:
-                // nothing can wake one.
-                let waiting: Vec<(u32, Wait)> = state
-                    .tasks
-                    .iter()
-                    .filter_map(|slot| match slot {
-                        Slot::Parked(task) => Some((task.id, task.wait())),
-                        // Queued until it first runs, so never what a stall waits on.
-                        Slot::Unopened(_) | Slot::Running | Slot::Ended(_) => None,
-                    })
-                    .collect();
+            if outstanding.wakes_no_task() {
+                let waiting = waiting(&state.tasks);
                 shared.fail(&mut state, NativeError::Stalled { waiting });
                 return;
             }

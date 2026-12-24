@@ -276,12 +276,21 @@ impl From<Threads> for Executor {
     }
 }
 
+/// An object read from elsewhere than a file here, by any thread. An I/O thread waits in the call.
+pub trait ReadAt: Sync + std::fmt::Debug {
+    /// Fill `buf` with the object's bytes from `offset`; a range past its end is
+    /// [`ErrorClass::BadInput`].
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()>;
+}
+
 /// Where a source's reads come from. Each read is a byte range, read into the scan's own
 /// buffer, so no source is ever held whole.
 #[derive(Clone, Copy, Debug)]
 pub enum Source<'a> {
     /// A file, read in place by any thread ([`file_at`](crate::file_at)).
     File(&'a File),
+    /// An object its host reads, as from S3.
+    Remote(&'a dyn ReadAt),
     /// Bytes already in memory: a test fake for fixtures. Production callers read files.
     Memory(&'a [u8]),
 }
@@ -303,6 +312,7 @@ impl Source<'_> {
                     storage_failed(format_args!("read at {offset}+{len}"), err)
                 }
             }),
+            Source::Remote(object) => object.read_exact_at(buf, offset),
             Source::Memory(bytes) => {
                 let bytes = usize::try_from(offset)
                     .ok()

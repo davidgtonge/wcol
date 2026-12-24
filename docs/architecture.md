@@ -64,6 +64,7 @@ rust/
   wcol/            run_native, the bench and CLI binaries, the end-to-end tests
   wcol-node-wasm, wcol-coordinator-wasm   the two cdylibs
   wcol-reducer-server/  the container reducer: a reducer alone on run_native, its edges over HTTP
+  wcol-server/     SQL over Iceberg tables in S3, on the native host
   wcol-nodejs/     the Node.js add-on: wcol::query's typed rows as JavaScript values, and wcol::command
 nodejs/            the `wcol` npm package: the add-on's JavaScript, types, tests and packing
 src/runtime/

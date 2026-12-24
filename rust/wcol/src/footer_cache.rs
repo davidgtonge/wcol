@@ -73,7 +73,7 @@ impl FooterCache {
 
 /// The heap a parsed footer holds, near enough to bound the cache by: its column chunks, row
 /// groups, leaves and each leaf's statistic bounds.
-fn plan_bytes(plan: &Plan) -> u64 {
+pub fn plan_bytes(plan: &Plan) -> u64 {
     let bounds = |bounds: &[Option<Vec<u8>>]| -> usize {
         let bytes: usize = bounds.iter().flatten().map(Vec::len).sum();
         size_of_val(bounds) + bytes

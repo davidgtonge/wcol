@@ -1,0 +1,18 @@
+//! SQL over Iceberg tables whose files are in S3, or storage that speaks its protocol. A REST
+//! catalog says where a table's metadata is ([`catalog`]); the planner reads the metadata and
+//! names the data files, which [`lake`] fetches for it; and the native host runs the query,
+//! reading byte ranges of those files ([`s3`]).
+//!
+//! Between queries a [`Lake`](lake::Lake) keeps tables' metadata and footers in memory ([`kept`])
+//! and blocks of their data files on local disk ([`blocks`], [`s3fifo`]). It asks the catalog
+//! anew each time, so a query reads the table as it is then.
+
+pub mod blocks;
+pub mod catalog;
+mod concurrent;
+mod kept;
+pub mod lake;
+mod prefetch;
+pub mod s3;
+mod s3fifo;
+mod sign;

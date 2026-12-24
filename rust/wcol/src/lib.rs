@@ -16,7 +16,7 @@ pub mod arrow;
 #[cfg(feature = "native")]
 pub mod command;
 pub mod export;
-mod file_at;
+pub mod file_at;
 mod file_version;
 #[cfg(unix)]
 pub mod footer_cache;

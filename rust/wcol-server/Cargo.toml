@@ -1,0 +1,22 @@
+[package]
+name = "wcol-server"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "SQL over Iceberg tables in S3, on the native host"
+publish = false
+
+[dependencies]
+wcol = { path = "../wcol", default-features = false, features = ["native", "iceberg"] }
+wcol-data = { path = "../wcol-data" }
+wcol-parquet = { path = "../wcol-parquet", default-features = false }
+wcol-plan = { path = "../wcol-plan", features = ["native", "iceberg"] }
+mimalloc = "0.1.52"
+# SHA-256 and HMAC, which sign S3 requests: rustls has it built already.
+ring = "0.17"
+serde_json = "1"
+# Blocking, as the engine's I/O threads each wait for one read.
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+
+[dev-dependencies]
+libc = "0.2"

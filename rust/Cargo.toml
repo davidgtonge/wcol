@@ -8,6 +8,7 @@ members = [
   "wcol-nodejs",
   "wcol-coordinator-wasm",
   "wcol-reducer-server",
+  "wcol-server",
   "wcol-aggregate",
   "wcol-parquet",
   "wcol-iceberg",

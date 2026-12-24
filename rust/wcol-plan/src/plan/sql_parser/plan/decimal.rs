@@ -212,7 +212,7 @@ mod tests {
     use super::*;
     use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column};
     use wcol_data::catalog::ColumnKind;
-    use wcol_exec::tasks::finalise::json::Print;
+    use wcol_exec::program::result_columns::Print;
 
     /// Why `SELECT value` is refused, of integer `n`, a DOUBLE `x`, and two DECIMALs in a
     /// step's doubles: `half`, which they hold, and `near`, which they do not.

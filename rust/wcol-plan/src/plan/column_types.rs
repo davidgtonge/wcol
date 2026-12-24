@@ -8,7 +8,7 @@
 
 use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::WcolResult;
-use wcol_exec::tasks::finalise::json::{Print, ResultColumn};
+use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_parquet::footer_plan::{Leaf, Plan};
 use wcol_parquet::physical_type::{BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY, INT32, INT64};
 

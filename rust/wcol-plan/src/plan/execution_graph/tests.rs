@@ -1261,7 +1261,7 @@ fn only_a_root_on_the_coordinators_slot_writes_the_json() {
     let columns = vec![ResultColumn {
         name: "s".into(),
         column: 0,
-        print: wcol_exec::tasks::finalise::json::Print::Plain,
+        print: wcol_exec::program::result_columns::Print::Plain,
     }];
     let (mut colocated, plan) =
         plan_query_graph("SELECT SUM(a) FROM flat", "flat", &footer, 2, 8, &config).unwrap();

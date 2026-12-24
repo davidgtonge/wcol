@@ -13,8 +13,8 @@ use super::output::output_name;
 use super::{Columns, PlanError};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{CastTo, ColumnExpr, Type};
+use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{self, AggKind, Frame, Pick, SortKey, SortTarget, WindowFunction};
-use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::Literal;
 
 const FUNCTIONS: &str = "a window function other than ROW_NUMBER(), RANK(), DENSE_RANK(), LAG, \

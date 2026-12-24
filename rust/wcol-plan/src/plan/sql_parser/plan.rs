@@ -8,8 +8,8 @@ use super::walk::{visit_all, visit_mut};
 use super::{Expr, OrderItem, Query, Reads, SelectItem};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use wcol_data::catalog::{ColumnKind, MAX_GROUP_KEYS};
+use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{self, Operand, SortKey, SortTarget};
-use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::{CmpOp, Predicate};
 
 mod aggregate;

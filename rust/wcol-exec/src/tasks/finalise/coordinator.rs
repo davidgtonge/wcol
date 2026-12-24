@@ -9,10 +9,10 @@ use crate::program::codec::{
     decode_sort_key, decode_window, encode_sort_key, encode_window, push_str, push_u32, push_u64,
     read_list, read_str, read_u32, read_u64, read_u8, LogicalWireError,
 };
+#[cfg(feature = "coordinator")]
+use crate::program::result_columns::{push_result_columns, read_result_columns, ResultColumn};
 use crate::program::stream_program::{encode_logical, PlanCursor};
 use crate::program::types::{SortKey, Window};
-#[cfg(feature = "coordinator")]
-use crate::tasks::finalise::json::{push_result_columns, read_result_columns, ResultColumn};
 use wcol_data::catalog::Logical;
 use wcol_parquet::codec::Codec;
 
@@ -367,7 +367,7 @@ mod tests {
         let columns = vec![ResultColumn {
             name: "count_star()".into(),
             column: 3,
-            print: crate::tasks::finalise::json::Print::Plain,
+            print: crate::program::result_columns::Print::Plain,
         }];
         let steps = vec![
             CoordinatorStep::Limit {

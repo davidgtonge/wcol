@@ -72,7 +72,7 @@ export function hostsPage(trace: Trace): string {
       title: "Write to disk",
       shows: kind("spill"),
       text: "A reducer whose table can grow no more writes its groups out, and starts again with an empty table. This is called spilling. The groups are split into 16 parts by their hash. When the input ends, the reducer writes out what is left as well.",
-      answers: { native: "a temporary file, gone when the task ends.", browser: "it cannot spill, so it stops the query with an error.", cloudflare: "objects in R2 storage, deleted when the task ends." },
+      answers: { native: "a temporary file, gone when the task ends.", browser: "a file in the browser’s private storage, deleted when the query ends.", cloudflare: "objects in R2 storage, deleted when the task ends." },
     },
     {
       title: "Read it back",

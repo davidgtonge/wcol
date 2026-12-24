@@ -454,6 +454,31 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     file. `Source::Memory`, bytes already in memory, is a test fake.
   - An I/O thread that panics fails the run as a failed read: its place comes back and its
     task wakes (`threads.rs`, `io`).
+- **Files elsewhere** (2026-12-24): a file in S3 or at a URL is a `Source::Remote`, whose bytes a
+  `RangeRead` gets, `wcol-remote`'s `RemoteFile` for the `wcol` command. Its reads are the ones a
+  local file would have, on the same I/O threads and into the same buffers, so they count in the
+  same floors and nothing is kept beside them. Two numbers differ, as such a read waits for a
+  server and not for this machine:
+  - up to `REMOTE_READS` (64) I/O threads, started when a read finds none idle, and no more than
+    `IO_PLACES`;
+  - up to four scans a worker, within what the memory holds (`native_job::remote_scans`): a scan
+    has two reads of its window in flight, and more scans are how more are.
+
+  Without a file elsewhere the command makes no client, reads no setting and starts no thread
+  for them. Every read of a file asks for the version that its footer came from, and a file with
+  neither an ETag nor a time is refused, as nothing could tell that it changed.
+
+  Now and then one answer comes at a trickle, or stops in the middle, while the others come at full
+  speed, and the query waits for it. The client drops such an answer and asks for the bytes that
+  have not come, of the same version (`traffic.rs`). What counts as such:
+  - At the mean pace of the other requests of the same host, over the time that it has been open,
+    it would have over eight times what it has, and over 128 KiB. There are at least four others.
+  - It has come for a second, and at its own pace the rest would take over a second more.
+
+  So on a slow line, or from a slow server, nothing is asked for again. An answer's rest is asked
+  for at most twice, and the last one is left to come however slow it is. The command says how
+  often it did this, if it did. Any other failure in the middle of an answer also asks only for the
+  rest.
 - **Claims:** answered by the worker between steps, from one queue per claim group, seeded with
   each scan's `own_units` (`claims.rs`, `Claims::next`; built). A scan that runs out takes another scan's units in its group, as the
   coordinator's queue lets it. A claim needs no I/O, so it is not sent to an I/O thread.

@@ -90,8 +90,8 @@ export type JobPlan =
    * later graphs, and whose footers are its result (`encodeFooters`).
    */
   /**
-   * `groupBytes` picks where reducers run, and whether a host that does not spill runs the
-   * query. Fresh planning sets it; a plan read back from storage has no use for it.
+   * `groupBytes` picks where reducers run. Fresh planning sets it; a plan read back from
+   * storage has no use for it.
    */
   | { kind: "json"; rowCap: number; graph: ExecutionPlan; graphWire: Uint8Array; step: boolean; groupBytes?: GroupBytes }
   | { kind: "parquet"; bucket: string; prefix: string; graph: ExecutionPlan; graphWire: Uint8Array; step: boolean; groupBytes?: GroupBytes }

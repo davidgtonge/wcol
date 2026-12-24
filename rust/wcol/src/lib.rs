@@ -2,8 +2,9 @@
 //! tests drive; a job on the native host, whose answer is JSON (`native_job`), which the bench
 //! runs, or Parquet files (`export`); a query over files on disk (`query`), which the Node.js
 //! package runs, as does the `wcol` command (`command`), its answer as Arrow record batches
-//! (`arrow`, a feature), which the Python package gives, what the packages share (`package`), and
-//! the memory a process may use (`usable_memory`); and the allocator probe and the OS's count of
+//! (`arrow`, a feature), which the Python package gives, the command's files in S3 and at URLs
+//! (`remote`, a feature), what the packages share (`package`), and the memory a process may use
+//! (`usable_memory`); and the allocator probe and the OS's count of
 //! the process's use they measure with.
 //!
 //! Windows has what `wcol` needs. The count of the process's use is Unix only.
@@ -24,6 +25,8 @@ pub mod native_job;
 #[cfg(feature = "native")]
 pub mod package;
 pub mod query;
+#[cfg(feature = "remote")]
+mod remote;
 pub mod run_native;
 pub mod usable_memory;
 #[cfg(unix)]

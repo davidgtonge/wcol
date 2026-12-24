@@ -11,8 +11,8 @@ use crate::plan::sql_parser::walk::{children, visit_mut};
 use crate::plan::sql_parser::{AggFn, BinOp, Expr, Ident, Over, SpreadOf};
 use wcol_aggregate::CountBound;
 use wcol_exec::program::compute::CastTo;
+use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind, GroupValue, Operand, ValueOp};
-use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::{CmpOp, Literal};
 
 const NOT_BETWEEN: &str = "a MEDIAN or QUANTILE_CONT of other than numbers: write \

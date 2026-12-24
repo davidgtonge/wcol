@@ -52,6 +52,7 @@ WCOL reads only the parts of the file that the query needs. For that, the server
 
 ## What is different in the browser
 
-- A query cannot write to disk. If its groups do not fit in memory, it stops with an error.
+- A query whose groups do not fit in memory, or the rows of its join or window function, writes them to the browser's private storage for your site, and deletes them when it ends. Your page must be served over HTTPS (or from `localhost`), and the browser limits how much it may store. If the page has no such storage, or it is full, the query stops with an error.
+- A query can still need more than its memory, for example with `ORDER BY` and a very large `LIMIT` or `OFFSET`. It then stops with an error too.
 - It runs on one thread.
 - Some SQL runs only on your machine or on Cloudflare. [What is supported](https://wcol.dev/docs/#features) shows which.

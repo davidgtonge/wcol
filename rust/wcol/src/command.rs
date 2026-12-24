@@ -15,12 +15,13 @@
 //! ```
 //! `--source NAME=FILE,...` names a table and its files, of one schema, and may be given for
 //! several tables; `<file.parquet>` is the one file of the table `--table` names, whose columns
-//! `--types` types. A query reads either. A table of CSV has one file.
+//! `--types` types. A query reads either. A table of CSV has one file. A Parquet file may be in S3
+//! (`s3://bucket/key`) or at a URL (`remote`).
 //!
 //! The query is planned for the native host on at most `--nodes` scans (default:
-//! `native_job::default_scans`, one a worker up to the host's 128 input streams) and run on
-//! `--threads` workers (default: one a core); `--threads 0` runs the single-thread executor in
-//! tier order. A graph runs within `--memory` bytes (default: three quarters of the memory it may
+//! [`Tables::scans`], one a worker up to the host's 128 input streams, and more of files that are
+//! elsewhere) and run on `--threads` workers (default: one a core); `--threads 0` runs the
+//! single-thread executor in tier order. A graph runs within `--memory` bytes (default: three quarters of the memory it may
 //! use, or all but 1 GiB past 4 GiB, `budget_of`): refused before any task opens if its tasks'
 //! floors exceed it, and its reducers grow from the rest or spill. `--share N` says that N such
 //! processes run at once: the default workers and budget are then one's share.
@@ -41,7 +42,8 @@
 //! The answer prints as the JSON a caller gets, and then the time goes to stderr: from opening
 //! the file to the answer written, so it counts reading and parsing the footer, as a process
 //! that starts with nothing cached must. ClickBench's entry (`clickbench/wcol`) runs one
-//! process a try and reports this time. An export's rows, bytes and files follow it.
+//! process a try and reports this time. An export's rows, bytes and files follow it, and then the
+//! requests and bytes that files elsewhere took.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -61,9 +63,8 @@ use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
 use crate::alloc_track;
 use crate::export::{Options, Target, Unfinished};
-use crate::native_job::default_scans;
-use crate::query::{Limits, Query, Table, Tables};
-use crate::run_native::{Executor, Order, Threads};
+use crate::query::{is_elsewhere, Limits, Query, Table, Tables};
+use crate::run_native::{Executor, Order};
 use crate::usable_memory::{budget_of, usable_memory};
 
 /// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.
@@ -86,7 +87,8 @@ struct Args {
     sql: String,
     table: String,
     threads: usize,
-    nodes: u32,
+    /// None is as many as suit the files ([`Tables::scans`]).
+    nodes: Option<u32>,
     /// Whether a CSV file is read as one split: `--nodes 1` asks for it, one thread does not.
     uncut: bool,
     budget: u64,
@@ -146,8 +148,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--source" => {
                 let source = args.next().ok_or("--source needs NAME=FILE,...")?;
                 let (name, files) = parse_source(&source)?;
-                if tables.insert(name, files).is_some() {
-                    return Err(format!("--source {source}: its table is given twice"));
+                if tables.insert(name.clone(), files).is_some() {
+                    return Err(format!("--source: table {name} is given twice"));
                 }
             }
             "--types" => types = parse_types(&args.next().ok_or("--types needs a list")?)?,
@@ -186,8 +188,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let cores = || std::thread::available_parallelism().map_or(1, |n| n.get());
     let threads = threads.unwrap_or_else(|| (cores() / share).max(1));
     let uncut = nodes == Some(1);
-    let nodes = nodes.unwrap_or(default_scans(threads));
-    if nodes == 0 {
+    if nodes == Some(0) {
         return Err("--nodes must be positive".into());
     }
     let budget = match budget {
@@ -210,12 +211,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     })
 }
 
-/// `orders=a.parquet,b.parquet` as a table's name and its files.
+/// `orders=a.parquet,b.parquet` as a table's name and its files. A failure does not say what was
+/// given, which may be a signed URL.
 fn parse_source(source: &str) -> Result<(String, Vec<String>), String> {
     let (name, files) = source
         .split_once('=')
         .filter(|(name, files)| !name.is_empty() && !files.split(',').any(str::is_empty))
-        .ok_or_else(|| format!("--source takes NAME=FILE,..., not {source:?}"))?;
+        .filter(|(name, _)| !name.contains("://"))
+        .ok_or("--source takes NAME=FILE,...: a table's name, then its files")?;
     Ok((name.into(), files.split(',').map(str::to_string).collect()))
 }
 
@@ -235,6 +238,9 @@ fn parse_output(
             _ => Err("--partition-by and the --target options are --output's".into()),
         };
     };
+    if is_elsewhere(Path::new(&name)) {
+        return Err("--output writes to this machine only, not to S3 or a URL".into());
+    }
     if options.target_file_bytes == Some(0) || options.target_row_group_rows == Some(0) {
         return Err("--target-file-bytes and --target-row-group-rows must be positive".into());
     }
@@ -283,19 +289,21 @@ fn answer(args: &Args, out: &mut impl Write, unfinished: &OnceLock<PathBuf>) -> 
         },
         uncut: args.uncut,
     };
-    let tables = Tables::open(args.tables.iter().map(table).collect());
+    let opened = open(args.tables.iter().map(table).collect());
+    let (tables, asked) = opened.map_err(|why| why.to_string())?;
+    let scans = || tables.scans(args.threads, args.budget);
     let limits = Limits {
-        scans: args.nodes,
+        scans: args.nodes.unwrap_or_else(scans),
         memory: args.budget,
-    };
-    let query = Query {
-        tables: Arc::new(tables.map_err(|why| why.to_string())?),
-        sql: args.sql.clone(),
-        limits,
     };
     let executor = match args.threads {
         0 => Executor::Single(Order::Tiers),
-        workers => Executor::Threads(Threads::new(workers)),
+        workers => Executor::Threads(tables.threads(workers)),
+    };
+    let query = Query {
+        tables: Arc::new(tables),
+        sql: args.sql.clone(),
+        limits,
     };
     let (tasks, wrote) = match &args.output {
         None => {
@@ -324,8 +332,34 @@ fn answer(args: &Args, out: &mut impl Write, unfinished: &OnceLock<PathBuf>) -> 
         0 => "one thread".to_string(),
         workers => format!("{workers} workers"),
     };
-    eprintln!("{ms:.1} ms, {tasks} tasks on {on}{wrote}");
+    eprintln!("{ms:.1} ms, {tasks} tasks on {on}{wrote}{}", asked());
     Ok(())
+}
+
+/// Open `tables`, and what then says how much was asked of servers for them, if anything.
+#[cfg(feature = "remote")]
+fn open(tables: Vec<Table>) -> WcolResult<(Tables, impl Fn() -> String)> {
+    let (tables, stores) = crate::remote::open(tables)?;
+    let asked = move || match stores.usage() {
+        Some(usage) => {
+            let s = if usage.requests == 1 { "" } else { "s" };
+            let again = match usage.repeats {
+                0 => String::new(),
+                repeats => format!(", {repeats} of them for the rest of a slow answer"),
+            };
+            format!(
+                ", {} request{s} for {} bytes{again}",
+                usage.requests, usage.bytes
+            )
+        }
+        None => String::new(),
+    };
+    Ok((tables, asked))
+}
+
+#[cfg(not(feature = "remote"))]
+fn open(tables: Vec<Table>) -> WcolResult<(Tables, impl Fn() -> String)> {
+    Ok((Tables::open(tables)?, String::new))
 }
 
 /// Begin the export to `target`, of which nothing is left if the process is stopped, or out of

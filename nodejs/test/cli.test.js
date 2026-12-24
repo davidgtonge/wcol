@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -32,6 +33,25 @@ test('it takes the options of the native command', async () => {
 test('it prints an answer of any size whole', async () => {
   const { stdout } = await wcol(HITS, 'SELECT WatchID, URL FROM hits', '--row-cap', '0');
   assert.equal(JSON.parse(stdout).rows.length, 500_000);
+});
+
+test('it reads a file at a URL, by its parts', async (t) => {
+  const file = readFileSync(TINY);
+  const server = createServer((request, response) => {
+    const [, from, to] = /^bytes=(\d*)-(\d*)$/.exec(request.headers.range ?? '') ?? assert.fail();
+    const start = from === '' ? Math.max(0, file.length - Number(to)) : Number(from);
+    const end = from === '' ? file.length : Math.min(Number(to) + 1, file.length);
+    const range = `bytes ${start}-${end - 1}/${file.length}`;
+    response.writeHead(206, { 'content-range': range, etag: '"1"' }).end(file.subarray(start, end));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const { port } = /** @type {import('node:net').AddressInfo} */ (server.address());
+  const url = `http://127.0.0.1:${port}/tiny.parquet`;
+  const { stdout, stderr } = await wcol(url, 'SELECT id, s FROM hits WHERE id = 1');
+  assert.equal(stdout, '{"columns":["id","s"],"rows":[[1,"apple"]]}\n');
+  assert.match(stderr, / on \d+ workers, 3 requests for [1-9]\d* bytes\n$/);
 });
 
 const noSignals = process.platform === 'win32' && 'Windows has no signals';

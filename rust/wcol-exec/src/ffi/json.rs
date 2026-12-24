@@ -11,7 +11,8 @@
 use std::cell::RefCell;
 
 use super::memory::{bytes_at, clear_last_error, fail, FfiSymbol};
-use crate::tasks::finalise::json::{decode_result_columns, rows_json};
+use crate::program::result_columns::decode_result_columns;
+use crate::tasks::finalise::json::rows_json;
 
 thread_local! {
     static RESULT_OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -74,7 +75,7 @@ pub static JSON_FFI: [FfiSymbol; 2] = [
 mod tests {
     use super::*;
     use crate::ffi::memory::wcs_last_error_class;
-    use crate::tasks::finalise::json::{encode_result_columns, Print, ResultColumn};
+    use crate::program::result_columns::{encode_result_columns, Print, ResultColumn};
     use wcol_data::error::ErrorClass;
     use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
 

@@ -13,7 +13,7 @@ use super::plan::{
 use super::{AggFn, BinOp, Expr, Ident, JoinKind, PlanError, QuantileOf, Source, Written};
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::program::compute::CastTo;
-use wcol_exec::tasks::finalise::json::Print;
+use wcol_exec::program::result_columns::Print;
 use wcol_predicate::Literal;
 
 /// A result column's type. Any column may hold NULL.

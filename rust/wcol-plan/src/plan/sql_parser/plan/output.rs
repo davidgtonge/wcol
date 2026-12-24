@@ -7,8 +7,8 @@ use crate::plan::sql_parser::{
     AggFn, BinOp, Expr, Fraction, Ident, Quantile, QuantileAs, QuantileOf, SelectItem,
 };
 use std::ops::Range;
+use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types;
-use wcol_exec::tasks::finalise::json::Print;
 
 /// An aggregate query's result columns, each the key or value `sources` gives a SELECT item
 /// and how it prints, named as `written` names it.

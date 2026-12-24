@@ -12,8 +12,8 @@ use crate::plan::logical::Aggregate;
 use crate::plan::sql_parser::{Expr, Number};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Type, Value};
+use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{AggExpr, AggKind, Apply, GroupValue, Operand, ValueOp};
-use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::CmpOp;
 
 pub(super) const PAST: PlanError =

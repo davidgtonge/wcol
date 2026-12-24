@@ -7,7 +7,8 @@ use wcol::query::Column;
 use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, FloatVec, IntVec, OwnedColumn, OwnedData};
-use wcol_exec::tasks::finalise::json::{write_value, Print};
+use wcol_exec::program::result_columns::Print;
+use wcol_exec::tasks::finalise::json::write_value;
 use wcol_plan::plan::ResultType;
 
 use crate::napi::Js;

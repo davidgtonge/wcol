@@ -13,10 +13,10 @@ use crate::plan::sql_parser::{OutputItem, OutputSource};
 use wcol_data::catalog::{CatalogColumn, Logical, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
+use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::types::{AggKind, Apply, GroupValue, Operand, Window, WindowFunction};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn, ExportFormat};
-use wcol_exec::tasks::finalise::json::{Print, ResultColumn};
 
 /// Result columns for `plan` under the frontend's `SELECT` list `output`. An aggregate's row
 /// holds its keys, then its aggregates; a footer answer's, its aggregates.

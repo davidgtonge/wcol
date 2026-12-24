@@ -13,7 +13,8 @@ use wcol::query::{Batch, Column, Limits, Query, Table, Tables};
 use wcol::run_native::{Executor, Threads};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{holds_null, Entry, FloatVec, OwnedColumn, OwnedData};
-use wcol_exec::tasks::finalise::json::{write_value, Print};
+use wcol_exec::program::result_columns::Print;
+use wcol_exec::tasks::finalise::json::write_value;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 use wcol_plan::plan::ResultType;
 

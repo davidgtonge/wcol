@@ -5,7 +5,7 @@ use super::{Columns, PlanError, TYPED};
 use crate::plan::sql_parser::Expr;
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::{parses, Regex};
-use wcol_exec::tasks::finalise::json::Print;
+use wcol_exec::program::result_columns::Print;
 use wcol_predicate::Predicate;
 
 /// `text [NOT] LIKE pattern`, of a pattern that is one text for every row, or NULL.

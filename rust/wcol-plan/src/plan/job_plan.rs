@@ -43,9 +43,9 @@ use crate::plan::subquery::{answer_subqueries, one_row, Answered, SourceTable, S
 use crate::plan::table_files::TableFile;
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::program::result_columns::{encode_result_columns, Print, ResultColumn};
 use wcol_exec::program::row_id::MAX_SOURCES;
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportFormat};
-use wcol_exec::tasks::finalise::json::{encode_result_columns, Print, ResultColumn};
 #[cfg(feature = "csv")]
 use wcol_exec::tasks::scan::csv::values::Kind;
 use wcol_parquet::codec::Codec;

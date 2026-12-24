@@ -15,6 +15,8 @@
 //! mimalloc is the native binaries' allocator: `wcol` declares it, and
 //! the counting allocator wraps it, so the bench and the speed gate measure what they run.
 
+#![allow(unsafe_code, reason = "a global allocator")]
+
 #[cfg(not(feature = "alloc-track-native"))]
 mod tracking {
     pub fn live() -> usize {

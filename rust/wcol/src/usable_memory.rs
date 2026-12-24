@@ -1,5 +1,7 @@
 //! The memory this process may use, from which its host sets a query's budget.
 
+#![allow(unsafe_code, reason = "OS calls for the memory a process may use")]
+
 use std::path::{Path, PathBuf};
 
 /// The machine's physical memory in bytes, or the least its cgroups hold it to where that is

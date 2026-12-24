@@ -11,7 +11,7 @@ publish = false
 wcol = { path = "../wcol", default-features = false }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec" }
-httparse = "1"
+wcol-http = { path = "../wcol-http" }
 # The static (musl) build's own malloc is slow; this is the allocator the Wasm engine uses.
 dlmalloc = { version = "0.2", features = ["global"] }
 

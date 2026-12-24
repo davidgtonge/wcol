@@ -12,6 +12,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use crate::sign::{amz_time, authorization, EMPTY_SHA256};
 
 pub use crate::sign::Credentials;
+use crate::turns::Turns;
 
 /// Times a request is sent before its failure is the query's, where another may succeed.
 const ATTEMPTS: u32 = 4;
@@ -77,6 +78,8 @@ pub struct Usage {
 pub struct S3 {
     agent: Agent,
     config: Config,
+    /// Of requests, held until each has given all its bytes.
+    turns: Turns,
     requests: AtomicU64,
     bytes: AtomicU64,
 }
@@ -100,14 +103,14 @@ struct Failed {
 }
 
 impl S3 {
-    /// Keeps up to `connections` open between requests.
-    pub fn new(mut config: Config, connections: usize) -> Self {
+    /// Asks for at most `at_once` things at a time, and keeps as many connections open.
+    pub fn new(mut config: Config, at_once: usize) -> Self {
         config
             .endpoint
             .truncate(config.endpoint.trim_end_matches('/').len());
         let agent = AgentBuilder::new()
-            .max_idle_connections(connections)
-            .max_idle_connections_per_host(connections)
+            .max_idle_connections(at_once)
+            .max_idle_connections_per_host(at_once)
             .timeout_connect(CONNECT_TIMEOUT)
             .timeout_read(READ_TIMEOUT)
             // A redirect names another host than the one that was signed for.
@@ -116,6 +119,7 @@ impl S3 {
         Self {
             agent,
             config,
+            turns: Turns::new(at_once),
             requests: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
         }
@@ -187,12 +191,14 @@ impl S3 {
         let mut wait = BACKOFF;
         let mut attempt = 1;
         loop {
+            let turn = self.turns.wait();
             let got = self.get(object, part).and_then(|response| {
                 read(response).map_err(|err| Failed {
                     transient: true,
                     why: err.to_string(),
                 })
             });
+            drop(turn);
             match got {
                 Ok(got) => return Ok(got),
                 Err(failed) if failed.transient && attempt < ATTEMPTS => {

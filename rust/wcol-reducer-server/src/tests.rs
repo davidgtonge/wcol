@@ -102,7 +102,7 @@ fn call(state: &Arc<State>, method: Method, target: &str, body: &mut dyn Read) -
 
 fn code(reply: Reply) -> u16 {
     match reply {
-        Reply::Text(code, _) => code,
+        Reply::Text(code, _) | Reply::Json(code, ..) => code,
         Reply::Stream(_) => 200,
     }
 }

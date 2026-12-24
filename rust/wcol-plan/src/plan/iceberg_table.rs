@@ -17,9 +17,9 @@ use crate::plan::iceberg_files::{as_table, with_deleted, without_rows};
 use crate::plan::job::TableLocation;
 use crate::plan::job_plan::{job_sources, take_byte_list, take_bytes, take_u32};
 use crate::plan::physical_plan::no_row_can_pass;
-use crate::plan::query_dispatch::{leaf_columns, parse_sql};
+use crate::plan::query_dispatch::{leaf_columns, parse_sql, unparsed};
 use crate::plan::sql_parser::{
-    inline, read_filters, subquery, Answer, Ident, Names, Nesting, TableShape,
+    inline, names_read, read_filters, subquery, Answer, Ident, Names, Nesting, TableShape,
 };
 use crate::plan::TableFile;
 
@@ -137,6 +137,13 @@ fn ranges_rule_out(test: &Predicate, id: i32, ranges: &Ranges) -> bool {
         Bounds::Int(least, most) => !test.may_pass_int_range(*least, *most),
         Bounds::Text(least, most) => !test.may_pass_text_range(least, most),
     })
+}
+
+/// The names `sql` reads rows by, for a host with more tables than a query names, that it may read
+/// the metadata of those alone. A name may also be of a query of the WITH.
+pub fn tables_named(sql: &str) -> WcolResult<Vec<&str>> {
+    let names = names_read(sql).map_err(unparsed)?;
+    Ok(names.into_iter().map(|name| name.0).collect())
 }
 
 /// What `sql` keeps of the rows of table `name`, of `columns`, each time it reads them

@@ -10,6 +10,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use compact_parquet_thrift::parquet::scan_footer;
@@ -29,7 +30,9 @@ use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TableFile, TaskProgram};
 
 use crate::file_at::{read_exact_at, storage_failed, temp_file};
-use crate::run_native::{run_native, Executor, NativeRun, SinkOutput, Source};
+use crate::run_native::{
+    run_native, run_until_stopped, Executor, NativeRun, SinkOutput, Source, Threads,
+};
 
 /// One graph's run: each task's kind, in plan order, beside what `run_native` measured. A JSON
 /// job's root writes into memory, as its answer is decoded whole; a table step's tasks write
@@ -411,8 +414,7 @@ pub(crate) fn run_steps(
     })
 }
 
-/// Run `exec`, a graph of a job over `sources`, whose steps have written `tables`.
-pub fn run_graph(
+pub(crate) fn run_graph(
     sources: &[Source],
     exec: &ExecutionPlan,
     executor: Executor,
@@ -423,6 +425,22 @@ pub fn run_graph(
     let outs = tables.outs(exec)?;
     let sources: Vec<Source> = sources.iter().copied().chain(tables.sources()).collect();
     graph_run(exec, run_native(exec, &sources, executor, budget, outs)?)
+}
+
+/// Run `exec`, a graph of a job over `sources`, whose steps have written `tables`, until `stop`
+/// is set ([`run_until_stopped`]).
+pub fn run_graph_until_stopped(
+    sources: &[Source],
+    exec: &ExecutionPlan,
+    threads: Threads,
+    budget: u64,
+    tables: &mut StepTables,
+    stop: &AtomicBool,
+) -> WcolResult<GraphRun> {
+    let outs = tables.outs(exec)?;
+    let sources: Vec<Source> = sources.iter().copied().chain(tables.sources()).collect();
+    let run = run_until_stopped(exec, &sources, threads, budget, stop, outs)?;
+    graph_run(exec, run)
 }
 
 /// `exec`'s `run`, each task beside its kind.

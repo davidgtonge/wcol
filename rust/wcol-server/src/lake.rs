@@ -4,22 +4,24 @@
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use wcol::footer_cache::plan_bytes;
 use wcol::native_job::{
-    default_scans, footer_range, plan, run_graph, run_job_on, GraphRun, StepTables, TRAILER_BYTES,
+    default_scans, footer_range, plan, run_graph_until_stopped, run_job_on, GraphRun, StepTables,
+    TRAILER_BYTES,
 };
-use wcol::run_native::{Executor, ReadAt, Source, Threads};
+use wcol::run_native::{ReadAt, Source, Threads};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::iceberg_table::{read_table, IcebergTable, MetadataFile, TableRead};
 use wcol_plan::plan::job::{
     check_table_names, IcebergName, Job, JobRequest, NamedObject, PlannerHints, TableLocation,
 };
-use wcol_plan::plan::job_plan::PlanRequest;
+use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, TableFile};
 
 use crate::blocks::{Blocks, Sized};
@@ -37,10 +39,13 @@ const METADATA_FILE_BYTES: u64 = 64 << 20;
 const TAIL_BYTES: u64 = 64 << 10;
 /// Requests in flight at once ahead of a query's scans, beside the scans' own.
 const PREFETCHES: usize = 32;
-/// The connections a lake's one query uses at most.
-pub const CONNECTIONS: usize = REQUESTS + PREFETCHES;
+/// The requests of all queries in flight at once: what one alone may use, and room beside it.
+pub const S3_REQUESTS: usize = 256;
 /// Memory for tables' metadata files, and as much again for footers.
-const KEPT_BYTES: u64 = 256 << 20;
+pub const KEPT_BYTES: u64 = 256 << 20;
+/// Data files whose footers are read before a query asks: of a table with more, the first ones,
+/// as all of theirs might not fit in what is kept.
+const WARM_FILES: usize = 1000;
 /// Rows of a scan's batches, as `wcol::query` has them.
 const BATCH_ROWS: u32 = 32_768;
 
@@ -109,10 +114,18 @@ impl ReadAt for DataFile<'_> {
 }
 
 /// A table under its name in the SQL.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Table {
     pub name: String,
     pub iceberg: IcebergName,
+}
+
+/// A table as of one of its snapshots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version {
+    pub table: Table,
+    /// Its metadata file.
+    location: String,
 }
 
 /// How much of the machine a query takes.
@@ -124,12 +137,15 @@ pub struct Limits {
     pub memory: u64,
     /// The most rows of an answer (0: all).
     pub row_cap: u32,
+    /// Bytes of the cache it fills at most ahead of its scans.
+    pub ahead: u64,
+    /// How long it may run, `None` for as long as it takes.
+    pub time: Option<Duration>,
 }
 
 /// Where a query's time went.
 #[derive(Clone, Copy, Debug)]
 pub struct Times {
-    pub catalog: Duration,
     pub metadata: Duration,
     pub footers: Duration,
     pub plan: Duration,
@@ -142,6 +158,18 @@ pub struct Answer {
     /// Data files that may hold rows the query keeps.
     pub files: usize,
     pub times: Times,
+}
+
+/// A query that is ready to run.
+pub struct Planned<'a> {
+    lake: &'a Lake,
+    request: PlanRequest,
+    job: JobPlan,
+    files: Vec<DataFile<'a>>,
+    limits: Limits,
+    metadata: Duration,
+    footers: Duration,
+    plan: Duration,
 }
 
 /// A table's metadata as planning takes it, and its data files.
@@ -163,12 +191,8 @@ impl Lake {
         }
     }
 
-    /// Run `sql` over `tables`, each as of its snapshot now.
-    pub fn query(&self, tables: &[Table], sql: &str, limits: Limits) -> WcolResult<Answer> {
-        check_table_names(tables.iter().map(|table| table.name.as_str()))
-            .map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
-        let mut clock = Clock(Instant::now());
-
+    /// `table` as the catalog has it now.
+    pub fn locate(&self, table: &Table) -> WcolResult<Version> {
         let prefix = match self.prefix.get() {
             Some(prefix) => prefix,
             None => {
@@ -176,16 +200,28 @@ impl Lake {
                 self.prefix.get_or_init(|| prefix)
             }
         };
-        let located = concurrent::map(tables, REQUESTS, |table| {
-            self.catalog.metadata_location(prefix, &table.iceberg)
-        })?;
-        let catalog = clock.lap();
+        Ok(Version {
+            table: table.clone(),
+            location: self.catalog.metadata_location(prefix, &table.iceberg)?,
+        })
+    }
+
+    /// Read what planning a query over `version` needs, to be kept for the queries to come.
+    pub fn warm(&self, version: &Version) -> WcolResult<()> {
+        let mut files = self.find(version, None)?.files;
+        files.truncate(WARM_FILES);
+        concurrent::map(&files, REQUESTS, |file| self.footer(file)).map(drop)
+    }
+
+    /// Plan `sql` over `tables`, to run within `limits`.
+    pub fn plan(&self, tables: &[Version], sql: &str, limits: Limits) -> WcolResult<Planned<'_>> {
+        check_table_names(tables.iter().map(|version| version.table.name.as_str()))
+            .map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
+        let mut clock = Clock(Instant::now());
 
         // One at a time: each may take the planner's whole room for metadata.
-        let found = tables
-            .iter()
-            .zip(&located)
-            .map(|(table, location)| self.find(&table.name, sql, location))
+        let found = (tables.iter())
+            .map(|version| self.find(version, Some(sql)))
             .collect::<WcolResult<Vec<_>>>()?;
         let metadata = clock.lap();
 
@@ -220,29 +256,27 @@ impl Lake {
                 query,
             })
             .collect();
-        let ran = run_job_on(&request, &job, |exec, tables| {
-            self.run(exec, &files, tables, limits)
-        })?;
-        Ok(Answer {
-            json: ran.json,
-            files: files.len(),
-            times: Times {
-                catalog,
-                metadata,
-                footers: footers_read,
-                plan: planned,
-                run: clock.lap(),
-            },
+        Ok(Planned {
+            lake: self,
+            request,
+            job,
+            files,
+            limits,
+            metadata,
+            footers: footers_read,
+            plan: planned,
         })
     }
 
-    /// Run `exec`, a graph over `files` and then `tables`, fetching ahead what its scans may read.
+    /// Run `exec`, a graph over `files` and then `tables`, fetching ahead what its scans may read,
+    /// for a query that `started` then.
     fn run(
         &self,
         exec: &ExecutionPlan,
         files: &[DataFile],
         tables: &mut StepTables,
         limits: Limits,
+        started: Instant,
     ) -> WcolResult<GraphRun> {
         let sources: Vec<Source> = files.iter().map(|file| Source::Remote(file)).collect();
         let threads = Threads {
@@ -250,15 +284,14 @@ impl Lake {
             io_places: REQUESTS,
             ..Threads::new(limits.workers)
         };
-        // Half the cache, so that what is fetched is there still when its scan comes to it.
-        let mut requests = prefetch::requests(exec, files.len(), self.blocks.capacity() / 2);
+        let mut requests = prefetch::requests(exec, files.len(), limits.ahead);
         requests.retain(|request| {
             let blocks = request.blocks.clone();
             !self.blocks.has(&files[request.source].sized, blocks)
         });
-        let (next, over) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
         let prefetch = || {
-            while !over.load(Ordering::Relaxed) {
+            while !stop.load(Ordering::Relaxed) {
                 let Some(request) = requests.get(next.fetch_add(1, Ordering::Relaxed)) else {
                     break;
                 };
@@ -273,17 +306,34 @@ impl Lake {
             for _ in 0..PREFETCHES.min(requests.len()) {
                 scope.spawn(prefetch);
             }
-            let executor = Executor::Threads(threads);
-            let ran = run_graph(&sources, exec, executor, Some(limits.memory), tables);
-            over.store(true, Ordering::Relaxed);
-            ran
+            let (running, ended) = channel::<()>();
+            if let Some(time) = limits.time {
+                let (stop, left) = (&stop, time.saturating_sub(started.elapsed()));
+                scope.spawn(move || {
+                    if ended.recv_timeout(left) == Err(RecvTimeoutError::Timeout) {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                });
+            }
+            let ran =
+                run_graph_until_stopped(&sources, exec, threads, limits.memory, tables, &stop);
+            drop(running);
+            let stopped = stop.swap(true, Ordering::Relaxed);
+            ran.map_err(|why| match limits.time {
+                Some(time) if stopped => {
+                    let why = format!("stopped at its time limit of {} s", time.as_secs_f64());
+                    WcolError::new(ErrorClass::Refused, why)
+                }
+                _ => why,
+            })
         })
     }
 
-    /// The table whose metadata file is at `location`, called `name` in `sql`.
-    fn find(&self, name: &str, sql: &str, location: &str) -> WcolResult<Found> {
+    /// What planning needs of `version`, and its data files: of those, for `sql`, the ones that may
+    /// hold rows it keeps.
+    fn find(&self, version: &Version, sql: Option<&str>) -> WcolResult<Found> {
         let mut next = vec![MetadataFile {
-            path: location.into(),
+            path: version.location.clone(),
             range: None,
         }];
         let mut read: Vec<Arc<Vec<u8>>> = Vec::new();
@@ -292,7 +342,7 @@ impl Lake {
                 self.metadata(file)
             })?);
             let bytes: Vec<&[u8]> = read.iter().map(|file| file.as_slice()).collect();
-            match read_table(name, Some(sql), &bytes)? {
+            match read_table(&version.table.name, sql, &bytes)? {
                 TableRead::Next(files) => next = files,
                 TableRead::Whole { table, files } => {
                     let files = files.iter().map(|path| Object::parse(path));
@@ -358,8 +408,38 @@ impl Lake {
     }
 }
 
-fn job(tables: &[Table], sql: &str, limits: Limits) -> Job {
-    let source = |table: &Table| NamedObject {
+impl Planned<'_> {
+    /// The bytes of the tables' files that its first graph may scan: a rough measure of what it
+    /// costs, known before it runs. What a step's rows let a later graph skip or read is not.
+    pub fn scanned(&self) -> u64 {
+        let (JobPlan::Json { exec, .. }
+        | JobPlan::StepJson { exec, .. }
+        | JobPlan::Parquet { exec, .. }
+        | JobPlan::StepParquet { exec, .. }
+        | JobPlan::CreateModel { exec, .. }) = &self.job;
+        prefetch::scanned(exec, self.files.len())
+    }
+
+    pub fn run(&self) -> WcolResult<Answer> {
+        let started = Instant::now();
+        let ran = run_job_on(&self.request, &self.job, |exec, tables| {
+            (self.lake).run(exec, &self.files, tables, self.limits, started)
+        })?;
+        Ok(Answer {
+            json: ran.json,
+            files: self.files.len(),
+            times: Times {
+                metadata: self.metadata,
+                footers: self.footers,
+                plan: self.plan,
+                run: started.elapsed(),
+            },
+        })
+    }
+}
+
+fn job(tables: &[Version], sql: &str, limits: Limits) -> Job {
+    let source = |Version { table, .. }: &Version| NamedObject {
         table: table.name.clone(),
         location: TableLocation::Iceberg(table.iceberg.clone()),
         types: Vec::new(),

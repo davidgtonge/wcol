@@ -2,96 +2,17 @@
 //! this process. The answers are those `tests/iceberg-job.test.ts` has of the Cloudflare host.
 
 mod common;
+mod warehouse;
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use common::{serve, TOKEN};
+use common::TOKEN;
 use serde_json::{json, Value};
-use wcol::file_at::temp_file;
+use warehouse::{client, expected, table, warehouse};
 use wcol_data::error::{ErrorClass, WcolResult};
-use wcol_plan::plan::job::IcebergName;
-use wcol_server::blocks::Blocks;
-use wcol_server::catalog::{self, Catalog};
-use wcol_server::lake::{Lake, Limits, Table, CONNECTIONS};
-use wcol_server::s3::{self, Credentials, S3};
+use wcol_server::lake::{Lake, Limits, Table};
 
 const BUDGET: u64 = 1 << 30;
-
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/iceberg")
-}
-
-fn expected() -> Value {
-    let text = std::fs::read_to_string(fixtures().join("expected.json")).unwrap();
-    serde_json::from_str(&text).unwrap()
-}
-
-/// `events` has ids 100 to 399 but 150; `trimmed` is it with more rows deleted; `visits` is
-/// partitioned by day and country.
-fn warehouse() -> common::Lake {
-    let names: BTreeMap<String, String> =
-        serde_json::from_value(expected()["names"].clone()).unwrap();
-    let located = |file: &str| {
-        names
-            .iter()
-            .find(|(_, name)| *name == file)
-            .unwrap()
-            .0
-            .clone()
-    };
-    common::Lake {
-        tables: Mutex::new(BTreeMap::from([
-            ("db/tables/events".into(), located("metadata.json")),
-            ("db/tables/trimmed".into(), located("deletes/metadata.json")),
-            (
-                "db/tables/visits".into(),
-                located("partitioned/metadata.json"),
-            ),
-        ])),
-        objects: (names.iter())
-            .map(|(path, name)| (path.clone(), fixtures().join(name)))
-            .collect(),
-        ..common::Lake::default()
-    }
-}
-
-fn client(served: &Arc<common::Lake>, token: &str) -> Lake {
-    let address = serve(Arc::clone(served), "127.0.0.1:0").unwrap();
-    let credentials = Credentials {
-        access_key_id: "test".into(),
-        secret_access_key: "test".into(),
-        session_token: None,
-    };
-    Lake::new(
-        Catalog::new(catalog::Config {
-            uri: format!("http://{address}/catalog/"),
-            warehouse: Some("w".into()),
-            token: Some(token.into()),
-        }),
-        S3::new(
-            s3::Config {
-                endpoint: format!("http://{address}/"),
-                region: "auto".into(),
-                credentials: Some(credentials),
-            },
-            CONNECTIONS,
-        ),
-        Blocks::new(temp_file().unwrap(), 64 << 20).unwrap(),
-    )
-}
-
-fn table(name: &str, table: &str) -> Table {
-    Table {
-        name: name.into(),
-        iceberg: IcebergName {
-            catalog: String::new(),
-            namespace: vec!["db".into()],
-            table: table.into(),
-        },
-    }
-}
 
 fn rows_on(lake: &Lake, tables: &[Table], sql: &str, workers: usize) -> WcolResult<Value> {
     let limits = Limits {
@@ -99,8 +20,11 @@ fn rows_on(lake: &Lake, tables: &[Table], sql: &str, workers: usize) -> WcolResu
         scans: workers as u32,
         memory: BUDGET,
         row_cap: 0,
+        ahead: 32 << 20,
+        time: None,
     };
-    let answer = lake.query(tables, sql, limits)?;
+    let tables = (tables.iter().map(|table| lake.locate(table))).collect::<WcolResult<Vec<_>>>()?;
+    let answer = lake.plan(&tables, sql, limits)?.run()?;
     Ok(serde_json::from_str::<Value>(&answer.json).unwrap()["rows"].clone())
 }
 

@@ -23,7 +23,7 @@ use crate::plan::result::{
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
 use crate::plan::sql_parser::{
     arrange, break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Names,
-    NumberKind, OutputItem, PlanError, Query, SelectItem, TableShape, Written,
+    NumberKind, OutputItem, ParseError, PlanError, Query, SelectItem, TableShape, Written,
 };
 use crate::plan::table_files::TableFiles;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
@@ -259,14 +259,15 @@ pub(crate) fn parse_sql<'s>(
     tables: &[TableShape<'_>],
     names: &'s Names,
 ) -> WcolResult<Written<'s>> {
-    let mut written = parse_query(sql).map_err(|err| {
-        WcolError::new(
-            ErrorClass::Refused,
-            format!("{UNSUPPORTED}: {} at {}", err.msg, err.at),
-        )
-    })?;
+    let mut written = parse_query(sql).map_err(unparsed)?;
     arrange(&mut written, tables, names).map_err(sql_error)?;
     unnest(written, names).map_err(sql_error)
+}
+
+/// SQL that does not parse, as a job reports it.
+pub(crate) fn unparsed(err: ParseError) -> WcolError {
+    let why = format!("{UNSUPPORTED}: {} at {}", err.msg, err.at);
+    WcolError::new(ErrorClass::Refused, why)
 }
 
 /// A planning error as a job reports it: only what the planner does not run is unsupported; a

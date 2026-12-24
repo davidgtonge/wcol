@@ -1,46 +1,82 @@
-//! Run one query over Iceberg tables in S3:
+//! Queries over Iceberg tables in S3, answered over HTTP ([`wcol_server::server`]):
 //!
 //! ```text
-//! wcol-server --table orders=sales.orders [--table NAME=NAMESPACE.TABLE ...] \
-//!     'SELECT COUNT(*) FROM orders' [--threads N] [--memory BYTES] [--row-cap N] \
-//!     [--cache BYTES]
+//! wcol-server --table orders=sales.orders [--table NAME=NAMESPACE.TABLE ...]
+//! curl localhost:8080/query -d 'SELECT COUNT(*) FROM orders'
 //! ```
 //!
-//! `--cache` is the most of the disk under `TMPDIR` for blocks of the tables' files (default:
-//! 1 GiB), which one query shares among its scans. It goes with the process.
+//! With a query as an argument it runs that one, prints the answer as JSON and where its time
+//! went to stderr, and ends.
 //!
-//! The answer prints as JSON, then where its time went to stderr. The environment says where the
-//! tables are: `WCOL_CATALOG_URI`, `WCOL_CATALOG_WAREHOUSE` and `WCOL_CATALOG_TOKEN` for the
-//! catalog; `AWS_REGION`, `AWS_ENDPOINT_URL_S3`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
-//! `AWS_SESSION_TOKEN` for S3, whose requests are not signed without a key.
+//! - `--listen ADDRESS`: `127.0.0.1:8080` if not given. There is no authentication.
+//! - `--at-once N`: queries that run at once, each within an equal share of the memory.
+//! - `--heavy BYTES`: queries that scan more, of which half as many run at once; 256 MiB if not
+//!   given.
+//! - `--threads N`: each query's workers; the machine's cores if not given.
+//! - `--memory BYTES`: for all queries that run at once; from the machine's if not given.
+//! - `--time-limit SECONDS`: a query's; 30 if not given, and none for one from an argument.
+//! - `--row-cap N`: the most rows of an answer.
+//! - `--cache BYTES`: the most of the disk under `TMPDIR` for blocks of the tables' files. It goes
+//!   with the process.
+//!
+//! The environment says where the tables are: `WCOL_CATALOG_URI`, `WCOL_CATALOG_WAREHOUSE` and
+//! `WCOL_CATALOG_TOKEN` for the catalog; `AWS_REGION`, `AWS_ENDPOINT_URL_S3`, `AWS_ACCESS_KEY_ID`,
+//! `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` for S3, whose requests are not signed without a
+//! key.
 
 use std::env;
+use std::net::TcpListener;
 use std::process::ExitCode;
 use std::thread::available_parallelism;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wcol::file_at::temp_file;
 use wcol::usable_memory::{budget_of, usable_memory};
 use wcol_plan::plan::job::IcebergName;
 use wcol_server::blocks::Blocks;
 use wcol_server::catalog::{self, Catalog};
-use wcol_server::lake::{scans, Lake, Limits, Table, CONNECTIONS};
+use wcol_server::lake::{scans, Lake, Limits, Table, KEPT_BYTES, S3_REQUESTS};
 use wcol_server::s3::{self, Credentials, S3};
+use wcol_server::server::{Server, Settings};
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "usage: wcol-server --table NAME=NAMESPACE.TABLE [--table ...] <sql> \
-                     [--threads N] [--memory BYTES] [--row-cap N] [--cache BYTES]";
+const USAGE: &str = "usage: wcol-server --table NAME=NAMESPACE.TABLE [--table ...] [<sql>] \
+                     [--listen ADDRESS] [--at-once N] [--heavy BYTES] [--threads N] [--memory BYTES] \
+                     [--time-limit SECONDS] [--row-cap N] [--cache BYTES]";
+const LISTEN: &str = "127.0.0.1:8080";
+/// On 10 cores, of 1 to 10 at once, this gave 16 clients the shortest waits at the 95th percentile.
+const AT_ONCE: usize = 4;
+/// On 10 cores such a query took 0.4 s to test each URL, and 3.4 s to group by it; those meant for
+/// this server scan a tenth of it.
+const HEAVY: u64 = 256 << 20;
+const TIME_LIMIT: Duration = Duration::from_secs(30);
+/// Longer than a crowd of the queries this is for takes, and well under a client's patience.
+const WAIT: Duration = Duration::from_secs(5);
+const REFRESH: Duration = Duration::from_secs(5);
+/// Rather an answer a minute old than none while a catalog restarts.
+const STALE: Duration = Duration::from_secs(60);
 /// Rows an answer may hold before it is cut short, as the `wcol` command has it.
 const ROW_CAP: u32 = 100_000;
 const CACHE_BYTES: u64 = 1 << 30;
 
 struct Args {
     tables: Vec<Table>,
-    sql: String,
+    run: Run,
     limits: Limits,
     cache: u64,
+}
+
+enum Run {
+    One {
+        sql: String,
+    },
+    Serve {
+        listen: String,
+        at_once: usize,
+        heavy: u64,
+    },
 }
 
 fn main() -> ExitCode {
@@ -56,18 +92,50 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let args = parse_args(env::args().skip(1))?;
     let lake = lake(args.cache)?;
-    let answer = lake
-        .query(&args.tables, &args.sql, args.limits)
+    match args.run {
+        Run::One { sql } => one(&lake, &args.tables, &sql, args.limits),
+        Run::Serve {
+            listen,
+            at_once,
+            heavy,
+        } => {
+            let settings = Settings {
+                at_once,
+                limits: args.limits,
+                heavy,
+                wait: WAIT,
+                refresh: REFRESH,
+                stale: STALE,
+            };
+            // Before the tables are read, so that an address in use shows at once.
+            let listener = TcpListener::bind(&listen).map_err(|why| format!("{listen}: {why}"))?;
+            let server = Server::new(lake, args.tables, settings).map_err(|why| why.to_string())?;
+            eprintln!("listening on {listen}");
+            server.serve(listener);
+            Ok(())
+        }
+    }
+}
+
+fn one(lake: &Lake, tables: &[Table], sql: &str, limits: Limits) -> Result<(), String> {
+    let started = Instant::now();
+    let tables = (tables.iter())
+        .map(|table| lake.locate(table))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|why| why.to_string())?;
+    let catalog = started.elapsed();
+    let answer = (lake.plan(&tables, sql, limits))
+        .and_then(|planned| planned.run())
         .map_err(|why| why.to_string())?;
     println!("{}", answer.json);
     let ms = |time: Duration| time.as_secs_f64() * 1000.0;
     let (times, usage) = (answer.times, lake.s3.usage());
-    let total = times.catalog + times.metadata + times.footers + times.plan + times.run;
+    let total = catalog + times.metadata + times.footers + times.plan + times.run;
     eprintln!(
         "{:.0} ms: catalog {:.0}, metadata {:.0}, footers {:.0}, plan {:.0}, run {:.0}; \
          {} data files, {} requests, {:.1} MiB",
         ms(total),
-        ms(times.catalog),
+        ms(catalog),
         ms(times.metadata),
         ms(times.footers),
         ms(times.plan),
@@ -85,43 +153,79 @@ fn run() -> Result<(), String> {
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let (mut tables, mut sql) = (Vec::new(), None);
-    let (mut threads, mut memory, mut row_cap) = (None, None, ROW_CAP);
-    let mut cache = CACHE_BYTES;
+    let (mut listen, mut at_once, mut heavy) = (None, None, None);
+    let (mut threads, mut memory, mut time) = (None, None, None);
+    let (mut row_cap, mut cache) = (ROW_CAP, CACHE_BYTES);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--table" => tables.push(parse_table(&args.next().ok_or(USAGE)?)?),
-            "--threads" => threads = Some(number(args.next(), "--threads")?),
-            "--memory" => memory = Some(number(args.next(), "--memory")?),
+            "--listen" => listen = Some(args.next().ok_or(USAGE)?),
+            "--at-once" => at_once = Some(positive(args.next(), "--at-once")?),
+            "--heavy" => heavy = Some(number(args.next(), "--heavy")?),
+            "--threads" => threads = Some(positive(args.next(), "--threads")?),
+            "--memory" => memory = Some(number::<u64>(args.next(), "--memory")?),
+            "--time-limit" => {
+                time = Some(Duration::from_secs(number(args.next(), "--time-limit")?));
+            }
             "--row-cap" => row_cap = number(args.next(), "--row-cap")?,
             "--cache" => cache = number(args.next(), "--cache")?,
             _ if arg.starts_with("--") || sql.is_some() => return Err(USAGE.into()),
             _ => sql = Some(arg),
         }
     }
-    let sql = sql.filter(|_| !tables.is_empty()).ok_or(USAGE)?;
-    let workers = match threads {
-        Some(0) => return Err("--threads must be positive".into()),
-        Some(threads) => threads,
-        None => available_parallelism().map_or(1, |cores| cores.get()),
+    if tables.is_empty() {
+        return Err(USAGE.into());
+    }
+    let run = match sql {
+        // Its caller is one, and waits.
+        Some(_) if listen.is_some() || at_once.is_some() || heavy.is_some() => {
+            return Err(USAGE.into())
+        }
+        Some(sql) => Run::One { sql },
+        None => {
+            time = time.or(Some(TIME_LIMIT));
+            Run::Serve {
+                listen: listen.unwrap_or_else(|| LISTEN.into()),
+                at_once: at_once.unwrap_or(AT_ONCE),
+                heavy: heavy.unwrap_or(HEAVY),
+            }
+        }
+    };
+    let share = match run {
+        Run::One { .. } => 1,
+        Run::Serve { at_once, .. } => at_once as u64,
     };
     let memory = match memory {
-        Some(memory) => memory,
+        Some(memory) => memory / share,
+        // Beside the metadata and the footers.
         None => usable_memory()
-            .map(|usable| budget_of(usable, 1))
+            .map(|usable| budget_of(usable.saturating_sub(2 * KEPT_BYTES), share))
             .ok_or("cannot read the machine's memory: give --memory")?,
     };
+    let workers = threads.unwrap_or_else(|| available_parallelism().map_or(1, |cores| cores.get()));
     let limits = Limits {
         workers,
         scans: scans(workers, memory),
         memory,
         row_cap,
+        // Half the cache among them, so that what is fetched is there still when its scan comes
+        // to it.
+        ahead: cache / 2 / share,
+        time,
     };
     Ok(Args {
         tables,
-        sql,
+        run,
         limits,
         cache,
     })
+}
+
+fn positive(value: Option<String>, flag: &str) -> Result<usize, String> {
+    match number(value, flag)? {
+        0 => Err(format!("{flag} must be positive")),
+        number => Ok(number),
+    }
 }
 
 fn number<T: std::str::FromStr>(value: Option<String>, flag: &str) -> Result<T, String> {
@@ -181,7 +285,7 @@ fn lake(cache: u64) -> Result<Lake, String> {
         .map_err(|err| format!("the block cache's file: {err}"))?;
     Ok(Lake::new(
         Catalog::new(catalog),
-        S3::new(s3, CONNECTIONS),
+        S3::new(s3, S3_REQUESTS),
         blocks,
     ))
 }

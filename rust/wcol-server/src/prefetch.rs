@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use wcol_plan::plan::execution_graph::TaskProgram;
-use wcol_plan::plan::ExecutionPlan;
+use wcol_exec::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
+use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TaskProgram};
 
 use crate::blocks::{blocks_of, runs, BLOCK_BYTES};
 
@@ -19,39 +19,55 @@ pub struct Request {
     pub blocks: Range<u64>,
 }
 
-/// The requests for the column chunks that `exec` scans of a job's first `sources` sources, those
-/// after them being its steps' own, up to `most` bytes: first those of every scan's first row
+/// The column chunks that `exec` scans of a job's first `sources` sources, those after them being
+/// its steps' own, with the turn of each's row group in its scan. Scans that may take each other's
+/// row groups each list them.
+fn chunks(
+    exec: &ExecutionPlan,
+    sources: usize,
+) -> impl Iterator<Item = (usize, &IngestGroup, &IngestGroupChunk)> {
+    let tasks: &[ExecutionTask] = match exec {
+        ExecutionPlan::Graph { tasks, .. } => tasks,
+        ExecutionPlan::Footer(_) => &[],
+    };
+    (tasks.iter())
+        .filter_map(|task| match &task.program {
+            TaskProgram::Scan(scan) => Some(scan.source.input.row_groups()),
+            _ => None,
+        })
+        .flat_map(|groups| groups.iter().enumerate())
+        .filter(move |(_, group)| usize::from(group.source) < sources)
+        .flat_map(|(turn, group)| group.chunks.iter().map(move |chunk| (turn, group, chunk)))
+        // A column its file lacks has no bytes.
+        .filter(|(_, _, chunk)| !chunk.is_absent())
+}
+
+/// The bytes that `exec` may scan of a job's first `sources` sources.
+pub fn scanned(exec: &ExecutionPlan, sources: usize) -> u64 {
+    let once: BTreeMap<_, _> = chunks(exec, sources)
+        .map(|(_, group, chunk)| ((group.source, chunk.offset), u64::from(chunk.length)))
+        .collect();
+    once.values().sum()
+}
+
+/// The requests for the column chunks that `exec` scans of its first `sources` sources, up to `most` bytes: first those of every scan's first row
 /// group, as the scans take them.
 pub fn requests(exec: &ExecutionPlan, sources: usize, most: u64) -> Vec<Request> {
-    let ExecutionPlan::Graph { tasks, .. } = exec else {
-        return Vec::new();
-    };
-    let scans = tasks.iter().filter_map(|task| match &task.program {
-        TaskProgram::Scan(scan) => Some(scan.source.input.row_groups()),
-        _ => None,
-    });
     // By its turn in its scan, then its place.
     let mut turns: BTreeMap<(usize, usize, u32), BTreeSet<u64>> = BTreeMap::new();
-    for groups in scans {
-        for (turn, group) in groups.iter().enumerate() {
-            let source = usize::from(group.source);
-            // A column its file lacks has no bytes.
-            let chunks = group.chunks.iter().filter(|chunk| !chunk.is_absent());
-            if source < sources {
-                turns
-                    .entry((turn, source, group.row_group))
-                    .or_default()
-                    .extend(chunks.flat_map(|chunk| {
-                        blocks_of(chunk.offset..chunk.offset + u64::from(chunk.length))
-                    }));
-            }
-        }
+    for (turn, group, chunk) in chunks(exec, sources) {
+        turns
+            .entry((turn, usize::from(group.source), group.row_group))
+            .or_default()
+            .extend(blocks_of(
+                chunk.offset..chunk.offset + u64::from(chunk.length),
+            ));
     }
     let mut asked = BTreeSet::new();
     let mut left = most / BLOCK_BYTES;
     let mut requests = Vec::new();
     for ((_, source, _), blocks) in turns {
-        // Scans that may take each other's row groups each list them, and neighbours share blocks.
+        // Neighbours share blocks, too.
         let new: Vec<u64> = (blocks.into_iter())
             .filter(|&block| asked.insert((source, block)))
             .take(left as usize)

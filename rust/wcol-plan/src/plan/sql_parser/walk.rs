@@ -1,6 +1,8 @@
 //! The syntax tree's parts: the expressions an expression holds, and, to change in place, the
 //! queries a query nests, in the order the parser numbers them.
 
+#[cfg(feature = "iceberg")]
+use super::Ident;
 use super::{Expr, Join, Query, Source, Subquery, Written};
 
 /// Calls `visit` on `expr` and, where it returns true, on each expression in it, its nested
@@ -252,6 +254,41 @@ pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, '
         .chain(qualify);
     for expr in clauses.chain(order_by.iter_mut().map(|item| &mut item.expr)) {
         subqueries(expr, &mut found);
+    }
+    found
+}
+
+/// The names each FROM in `query` reads, as parsed, and in every query nested in it: tables, and
+/// the queries of a WITH.
+#[cfg(feature = "iceberg")]
+pub(super) fn sources_named<'a>(query: &mut Written<'a>) -> Vec<Ident<'a>> {
+    let mut nested = Vec::new();
+    for expr in exprs_mut(query) {
+        subqueries(expr, &mut nested);
+    }
+    let mut found: Vec<_> = (nested.into_iter())
+        .flat_map(|(_, query)| sources_named(query))
+        .collect();
+    let with = &mut query.from.with;
+    found.extend(
+        with.iter_mut()
+            .flat_map(|cte| sources_named(&mut cte.query)),
+    );
+    let mut sources = vec![&mut query.from.source];
+    while let Some(source) = sources.pop() {
+        match source {
+            Source::Named(name) => found.push(*name),
+            Source::Nested { query, .. } => found.extend(sources_named(query)),
+            Source::SetOp(set_op) => {
+                let operands = set_op.operands.iter_mut();
+                found.extend(operands.flat_map(|operand| sources_named(&mut operand.query)));
+            }
+            Source::Join(join) => {
+                let Join { left, right, .. } = &mut **join;
+                sources.extend([&mut left.source, &mut right.source]);
+            }
+            Source::OneRow => {}
+        }
     }
     found
 }

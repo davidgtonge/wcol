@@ -1268,3 +1268,24 @@ fn nulls_sort_last_unless_said() {
     );
     assert!(parse_sql_v0("SELECT a FROM t ORDER BY a NULLS").is_err());
 }
+
+#[test]
+#[cfg(feature = "iceberg")]
+fn names_every_table_a_query_reads() {
+    let named = |sql| {
+        let mut names: Vec<_> = (super::names_read(sql).unwrap().iter())
+            .map(|name| name.0)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names.join(" ")
+    };
+    assert_eq!(named("SELECT a FROM t WHERE b = 'u'"), "t");
+    assert_eq!(named("SELECT 1"), "");
+    // `b` is read below the inner of two joins.
+    let sql = "SELECT * FROM a JOIN (SELECT k FROM b) AS n ON a.k = n.k JOIN c ON c.k = a.k
+               WHERE a.v > (SELECT AVG(v) FROM d) AND a.k IN (SELECT k FROM e)";
+    assert_eq!(named(sql), "a b c d e");
+    let sql = "WITH w AS (SELECT k FROM a) SELECT k FROM w UNION ALL SELECT k FROM b";
+    assert_eq!(named(sql), "a b w");
+}

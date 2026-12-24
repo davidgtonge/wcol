@@ -75,6 +75,12 @@ pub fn parse_query(input: &str) -> PResult<Written<'_>> {
     Parser::new(input)?.parse_query()
 }
 
+/// The names `sql` reads rows by: its tables', and those its WITH gives its own queries.
+#[cfg(feature = "iceberg")]
+pub fn names_read(sql: &str) -> PResult<Vec<Ident<'_>>> {
+    Ok(walk::sources_named(&mut parse_query(sql)?))
+}
+
 #[cfg(test)]
 pub use parse_query as parse_sql_v0;
 

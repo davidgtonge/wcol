@@ -4,8 +4,10 @@
 //! reading byte ranges of those files ([`s3`]).
 //!
 //! Between queries a [`Lake`](lake::Lake) keeps tables' metadata and footers in memory ([`kept`])
-//! and blocks of their data files on local disk ([`blocks`], [`s3fifo`]). It asks the catalog
-//! anew each time, so a query reads the table as it is then.
+//! and blocks of their data files on local disk ([`blocks`], [`s3fifo`]).
+//!
+//! A [`Server`](server::Server) answers queries over HTTP: a bounded number at once ([`turns`]),
+//! each over its tables as the catalog last named them ([`versions`]).
 
 pub mod blocks;
 pub mod catalog;
@@ -15,4 +17,7 @@ pub mod lake;
 mod prefetch;
 pub mod s3;
 mod s3fifo;
+pub mod server;
 mod sign;
+mod turns;
+mod versions;

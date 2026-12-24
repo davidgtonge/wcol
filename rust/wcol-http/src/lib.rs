@@ -5,14 +5,15 @@
 //! reducer's 33 connections arrived at once, some waited until an earlier edge's connection
 //! closed, about 5 s after that edge ended.
 //!
-//! It speaks what the reducer's one client (its Durable Object) sends: request bodies with a
-//! length or chunked, keep-alive, and replies that are short text or a chunked stream, written
-//! from the caller's own buffers.
+//! It speaks what the container reducer and `wcol-server` need: request bodies with a length or
+//! chunked, keep-alive, and replies that are text, JSON or a chunked stream, written from the
+//! caller's own buffers.
 
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 32;
@@ -36,6 +37,8 @@ pub struct Request<'a> {
 
 pub enum Reply {
     Text(u16, String),
+    /// Its status, headers of its own, and its body.
+    Json(u16, Vec<(&'static str, String)>, String),
     Stream(Writes),
 }
 
@@ -43,26 +46,47 @@ pub enum Reply {
 /// as it is written; the reply ends when the closure returns.
 pub type Writes = Box<dyn FnOnce(&mut dyn Write) -> io::Result<()> + Send>;
 
-/// Serve `handler` on `addr`, each connection on its own thread.
-pub fn serve<F>(addr: &str, handler: F) -> io::Result<()>
+/// What the connections to a server may take of it.
+#[derive(Clone, Copy, Debug)]
+pub struct Connections {
+    /// The most open at once. One more is answered 503 and closed.
+    pub most: usize,
+    /// How long one may neither send nor take a byte; `None` for ever.
+    pub idle: Option<Duration>,
+}
+
+/// Serve `handler` on `listener`, each connection on its own thread, for as long as the process
+/// lives.
+pub fn serve<F>(listener: &TcpListener, connections: Connections, handler: F)
 where
     F: Fn(Request<'_>) -> Reply + Send + Sync + 'static,
 {
-    let listener = TcpListener::bind(addr)?;
+    // Each connection's thread holds one, and this one more.
     let handler = Arc::new(handler);
     for stream in listener.incoming().flatten() {
+        if Arc::strong_count(&handler) > connections.most {
+            let full = Reply::Text(503, "too many connections".into());
+            let _ = write_reply(&mut &stream, full);
+            continue;
+        }
         let handler = Arc::clone(&handler);
-        thread::spawn(move || {
-            let _ = connection(stream, &*handler);
+        // Where the OS has no thread left the connection closes, and the server goes on.
+        let _ = thread::Builder::new().spawn(move || {
+            let _ = connection(&stream, connections.idle, &*handler);
         });
     }
-    Ok(())
 }
 
 /// Requests on one keep-alive connection, in order.
-fn connection(stream: TcpStream, handler: &dyn Fn(Request<'_>) -> Reply) -> io::Result<()> {
+fn connection(
+    stream: &TcpStream,
+    idle: Option<Duration>,
+    handler: &dyn Fn(Request<'_>) -> Reply,
+) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    let mut writer = BufWriter::new(stream.try_clone()?);
+    stream.set_read_timeout(idle)?;
+    stream.set_write_timeout(idle)?;
+    let mut writer = BufWriter::new(stream);
     let mut reader = BufReader::with_capacity(READ_BUFFER, stream);
     while let Some(head) = read_head(&mut reader)? {
         let head = Head::parse(&head)?;
@@ -97,7 +121,7 @@ fn connection(stream: TcpStream, handler: &dyn Fn(Request<'_>) -> Reply) -> io::
     Ok(())
 }
 
-/// What the reducer needs from a request head.
+/// What a server needs from a request head.
 struct Head {
     method: Method,
     target: String,
@@ -213,13 +237,9 @@ impl<R: BufRead> Read for Chunked<R> {
 
 fn write_reply(writer: &mut impl Write, reply: Reply) -> io::Result<()> {
     match reply {
-        Reply::Text(code, body) => {
-            write!(
-                writer,
-                "HTTP/1.1 {code} {}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",
-                if code < 400 { "OK" } else { "Error" },
-                body.len()
-            )?;
+        Reply::Text(code, body) => write_body(writer, code, "text/plain", &[], &body)?,
+        Reply::Json(code, headers, body) => {
+            write_body(writer, code, "application/json", &headers, &body)?;
         }
         Reply::Stream(source) => {
             writer.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")?;
@@ -229,6 +249,25 @@ fn write_reply(writer: &mut impl Write, reply: Reply) -> io::Result<()> {
         }
     }
     writer.flush()
+}
+
+fn write_body(
+    writer: &mut impl Write,
+    code: u16,
+    kind: &str,
+    headers: &[(&str, String)],
+    body: &str,
+) -> io::Result<()> {
+    let reason = if code < 400 { "OK" } else { "Error" };
+    let length = body.len();
+    write!(
+        writer,
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {length}\r\n"
+    )?;
+    for (name, value) in headers {
+        write!(writer, "{name}: {value}\r\n")?;
+    }
+    write!(writer, "\r\n{body}")
 }
 
 /// A chunked reply's body: each write is one chunk, sent from the caller's bytes.

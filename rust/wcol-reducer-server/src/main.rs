@@ -19,22 +19,21 @@
 //! - `POST /stop`: exit now; the container stops with the process.
 //! - `GET /health`: liveness.
 
-mod http;
-
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
-use http::{Method, Reply, Request};
 use wcol::run_native::{
     alone, outside, run_threads, Event, Events, Here, Item, NativeError, NativeRun, Receiving,
     Ring, Sending, Threads,
 };
 use wcol_data::error::WcolError;
 use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
+use wcol_http::{Connections, Method, Reply, Request};
 
 #[global_allocator]
 static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
@@ -46,6 +45,13 @@ const THREADS: Threads = Threads {
     io: 1,
     io_places: 1,
     io_jitter: None,
+};
+
+/// Its one client opens one for each edge and a few more, and an edge may give nothing for as long
+/// as its scan takes.
+const CONNECTIONS: Connections = Connections {
+    most: usize::MAX,
+    idle: None,
 };
 
 /// The reducer's task, alone in the process: the index the executor knows it by.
@@ -182,10 +188,10 @@ impl State {
 fn main() {
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
     let state = Arc::new(State::new());
-    http::serve(&format!("0.0.0.0:{port}"), move |request| {
+    let listener = TcpListener::bind(format!("0.0.0.0:{port}")).expect("bind reducer port");
+    wcol_http::serve(&listener, CONNECTIONS, move |request| {
         handle(&state, request)
-    })
-    .expect("serve reducer port");
+    });
 }
 
 fn handle(state: &Arc<State>, request: Request<'_>) -> Reply {

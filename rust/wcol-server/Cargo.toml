@@ -9,6 +9,8 @@ publish = false
 [dependencies]
 wcol = { path = "../wcol", default-features = false, features = ["native", "iceberg"] }
 wcol-data = { path = "../wcol-data" }
+wcol-exec = { path = "../wcol-exec" }
+wcol-http = { path = "../wcol-http" }
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-plan = { path = "../wcol-plan", features = ["native", "iceberg"] }
 mimalloc = "0.1.52"

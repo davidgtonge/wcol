@@ -17,7 +17,7 @@ use wcol::file_at::temp_file;
 use wcol_plan::plan::job::IcebergName;
 use wcol_server::blocks::Blocks;
 use wcol_server::catalog::{self, Catalog};
-use wcol_server::lake::{scans, Lake, Limits, Table, CONNECTIONS};
+use wcol_server::lake::{scans, Lake, Limits, Table, S3_REQUESTS};
 use wcol_server::s3::{self, Credentials, S3};
 
 const WORKERS: usize = 4;
@@ -82,8 +82,13 @@ fn ask(lake: &Lake, sql: &str) -> Value {
         scans: scans(WORKERS, MEMORY),
         memory: MEMORY,
         row_cap: 0,
+        ahead: CACHE / 2,
+        time: None,
     };
-    let answer = lake.query(&[hits], sql, limits).expect(sql);
+    let answer = (lake.locate(&hits))
+        .and_then(|hits| lake.plan(&[hits], sql, limits))
+        .and_then(|planned| planned.run())
+        .expect(sql);
     let mut answer: Value = serde_json::from_str(&answer.json).expect("JSON");
     answer["rows"].take()
 }
@@ -107,7 +112,7 @@ fn open(address: &str) -> (Lake, File) {
         }),
     };
     (
-        Lake::new(catalog, S3::new(config, CONNECTIONS), blocks),
+        Lake::new(catalog, S3::new(config, S3_REQUESTS), blocks),
         file,
     )
 }

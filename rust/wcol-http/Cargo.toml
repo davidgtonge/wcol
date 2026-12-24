@@ -1,0 +1,10 @@
+[package]
+name = "wcol-http"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "A minimal HTTP/1.1 server, one thread per connection"
+publish = false
+
+[dependencies]
+httparse = "1"

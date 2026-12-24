@@ -1248,6 +1248,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wcol-http"
+version = "0.1.0"
+dependencies = [
+ "httparse",
+]
+
+[[package]]
 name = "wcol-iceberg"
 version = "0.1.0"
 dependencies = [
@@ -1324,11 +1331,11 @@ name = "wcol-reducer-server"
 version = "0.1.0"
 dependencies = [
  "dlmalloc",
- "httparse",
  "wcol",
  "wcol-aggregate",
  "wcol-data",
  "wcol-exec",
+ "wcol-http",
 ]
 
 [[package]]
@@ -1342,6 +1349,8 @@ dependencies = [
  "ureq",
  "wcol",
  "wcol-data",
+ "wcol-exec",
+ "wcol-http",
  "wcol-parquet",
  "wcol-plan",
 ]

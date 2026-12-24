@@ -74,10 +74,15 @@ impl Rng {
     }
 }
 
+/// A cell's number: an integer no JSON number holds is text.
+fn number(cell: &Value) -> Option<f64> {
+    cell.as_f64().or_else(|| cell.as_str()?.parse().ok())
+}
+
 /// The values of `side` of a group's rows that `keep` keeps, in order, NULLs left out.
 fn sorted(rows: &[Vec<Value>], side: usize, keep: impl Fn(&[Value]) -> bool) -> Vec<f64> {
     let kept = rows.iter().filter(|row| keep(row));
-    let mut values: Vec<_> = kept.filter_map(|row| row[side].as_f64()).collect();
+    let mut values: Vec<_> = kept.filter_map(|row| number(&row[side])).collect();
     values.sort_by(f64::total_cmp);
     values
 }
@@ -96,7 +101,7 @@ fn continuous(sorted: &[f64], fraction: f64) -> Option<f64> {
 }
 
 fn close(got: &Value, want: Option<f64>) -> bool {
-    match (got.as_f64(), want) {
+    match (number(got), want) {
         (None, None) => got.is_null(),
         (Some(got), Some(want)) => (got - want).abs() <= 1e-12 * want.abs().max(1.0),
         _ => false,
@@ -118,6 +123,8 @@ fn random_quantiles_are_their_sorted_reference_resident_and_spilled() {
     for case in 0..60 {
         let values = [
             "e",
+            // Its sums pass 64 bits.
+            "e * 90000000000000",
             "n",
             "x",
             "k",

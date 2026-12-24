@@ -60,9 +60,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     (
         "a MEDIAN of a date, a text or a BOOLEAN, of a constant, of distinct values or over a \
-         window; several quantiles in a list, or one from the greatest value down",
+         window; several quantiles in a list, one from the greatest value down, or a QUANTILE_DISC \
+         of more than 9 digits",
         &[
-            "A738", "A739", "A740", "A741", "A742", "A743", "A745", "A746",
+            "A738", "A739", "A740", "A741", "A742", "A743", "A745", "A746", "A765", "A767",
         ],
     ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
@@ -145,7 +146,10 @@ const REFUSED: &[(&str, &[&str])] = &[
 ];
 
 /// Cases WCOL answers other than DuckDB today, and why.
-const KNOWN_WRONG: &[(&str, &[&str])] = &[];
+const KNOWN_WRONG: &[(&str, &[&str])] = &[(
+    "a quantile between two infinities of a FLOAT: DuckDB's is NaN, and infinity of a DOUBLE",
+    &["A770"],
+)];
 
 /// Cases the test does not run, each failing with an error that is not a refusal.
 const NOT_RUN: &[(&str, &[&str])] = &[];

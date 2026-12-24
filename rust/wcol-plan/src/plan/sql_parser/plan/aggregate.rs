@@ -6,7 +6,7 @@ use super::filter::chain;
 use super::literal::expr_to_literal;
 use super::scaled::{literal, Groups, Held};
 use super::{Column, Columns, PlanError, TYPED};
-use crate::plan::sql_parser::quantiles::BETWEEN;
+use crate::plan::sql_parser::quantiles::{BETWEEN, HIGH};
 use crate::plan::sql_parser::walk::children;
 use crate::plan::sql_parser::{AggFn, BinOp, Expr, Ident};
 use wcol_aggregate::CountBound;
@@ -205,6 +205,7 @@ pub(super) fn group_operand(
             return coalesced(args, cols, groups)
         }
         Expr::Call { name, args } if name.0 == BETWEEN => return between(args, cols, groups),
+        Expr::Call { name, args } if name.0 == HIGH => return high(args, cols, groups),
         Expr::Ident(_) | Expr::Qualified { .. } => {
             return Err(PlanError::Unsupported(
                 "selected column is neither a key nor an aggregate",
@@ -329,6 +330,25 @@ fn between(
     };
     let value = groups.apply(add, first, step, held);
     Ok(groups.apply(ValueOp::Coalesce, value, first, held))
+}
+
+/// [`group_operand`] of the 2^32s in the SUM `args` is: near the whole number of them, as the
+/// double nearest the SUM has it, so that it and the rest each fit 64 bits. None in a float's.
+fn high(
+    args: &[Expr<'_>],
+    cols: &mut Columns<'_, '_>,
+    groups: &mut Groups,
+) -> Result<Operand, PlanError> {
+    let [sum] = args else {
+        return Err(PlanError::Invalid("a part of other than one SUM"));
+    };
+    let sum = group_operand(sum, cols, groups)?;
+    let held = groups.held(sum, cols)?;
+    if held == Held::Float {
+        return Ok(groups.add(GroupValue::Constant(0), Held::Int));
+    }
+    let of = groups.apply(ValueOp::Div, sum, Operand::Int(1 << 32), Held::Float);
+    Ok(groups.apply(ValueOp::AddWhole, of, Operand::Int(0), held))
 }
 
 /// The aggregate `func(arg)`, of distinct values when `distinct`.

@@ -12,7 +12,7 @@ use super::constants::constant;
 use super::inline::{grouped, has_window};
 use super::lower::same_name;
 use super::plan::{cast_to, output_name};
-use super::quantiles::{is_between, BETWEEN};
+use super::quantiles::{is_between, BETWEEN, HIGH};
 use super::split::{is_alias, nest};
 use super::walk::{children, children_mut, nested_mut, visit_mut};
 use super::{BinOp, Expr, Ident, Names, OrderItem, Query, SelectItem, Source, Written};
@@ -36,14 +36,7 @@ fn apart<'a>(query: &Written<'a>, names: &'a Names) -> Option<Written<'a>> {
     if !grouped(query) || query.distinct || query.select.iter().any(|i| has_window(&i.expr)) {
         return None;
     }
-    let mut groups = Groups {
-        keys: keys(query)?,
-        // Two sides' columns of one name differ by their table's name alone.
-        joined: matches!(query.from.source, Source::Join(_)),
-        select: &query.select,
-        inner: Vec::new(),
-        names,
-    };
+    let mut groups = Groups::of(query, names)?;
     let having = (query.having.clone()).map(|having| groups.spelled_out(having));
     let kept = having
         .as_ref()
@@ -103,15 +96,28 @@ fn apart<'a>(query: &Written<'a>, names: &'a Names) -> Option<Written<'a>> {
 }
 
 /// A grouped query's keys and aggregates, and the query that holds those read so far.
-struct Groups<'q, 'a> {
+pub(super) struct Groups<'q, 'a> {
     keys: Vec<Expr<'a>>,
     joined: bool,
     select: &'q [SelectItem<'a>],
-    inner: Vec<SelectItem<'a>>,
+    pub(super) inner: Vec<SelectItem<'a>>,
     names: &'a Names,
 }
 
-impl<'a> Groups<'_, 'a> {
+impl<'q, 'a> Groups<'q, 'a> {
+    /// The groups of `query`, none of their columns read; `None` where a key is an ordinal past
+    /// its SELECT list.
+    pub(super) fn of(query: &'q Written<'a>, names: &'a Names) -> Option<Self> {
+        Some(Self {
+            keys: keys(query)?,
+            // Two sides' columns of one name differ by their table's name alone.
+            joined: matches!(query.from.source, Source::Join(_)),
+            select: &query.select,
+            inner: Vec::new(),
+            names,
+        })
+    }
+
     /// Whether the finaliser computes `expr` from each group's keys and aggregates, as
     /// `group_operand` plans it. A name that is no key is the planner's to refuse, or an alias.
     fn finalised(&self, expr: &Expr<'a>) -> bool {
@@ -136,7 +142,7 @@ impl<'a> Groups<'_, 'a> {
                 | Expr::Between { .. } => parts(expr),
                 Expr::Cast { to, .. } => cast_to(*to) == Some(CastTo::Float) && parts(expr),
                 Expr::Call { name, .. } => {
-                    let finalised = ["round", "nullif", "coalesce", BETWEEN];
+                    let finalised = ["round", "nullif", "coalesce", BETWEEN, HIGH];
                     finalised.iter().any(|f| name.0.eq_ignore_ascii_case(f)) && parts(expr)
                 }
                 _ => false,
@@ -144,7 +150,12 @@ impl<'a> Groups<'_, 'a> {
     }
 
     fn is_key(&self, expr: &Expr<'a>) -> bool {
-        (self.keys.iter()).any(|key| key == expr || !self.joined && bare(key) == bare(expr))
+        self.keys.iter().any(|key| self.same(key, expr))
+    }
+
+    /// Whether `key` and `expr` are written alike, but for the name of the one table read.
+    pub(super) fn same(&self, key: &Expr<'a>, expr: &Expr<'a>) -> bool {
+        key == expr || !self.joined && bare(key) == bare(expr)
     }
 
     /// The SELECT item whose alias `name` is, unless the query groups by a column so named,
@@ -157,7 +168,7 @@ impl<'a> Groups<'_, 'a> {
     }
 
     /// `expr`, each alias in it outside its aggregates the expression it names.
-    fn spelled_out(&self, mut expr: Expr<'a>) -> Expr<'a> {
+    pub(super) fn spelled_out(&self, mut expr: Expr<'a>) -> Expr<'a> {
         visit_mut(&mut expr, &mut |expr| {
             let named = match *expr {
                 Expr::Ident(name) => self.aliased(name),
@@ -199,7 +210,7 @@ impl<'a> Groups<'_, 'a> {
     /// The name of the groups' column that is `expr`, added if none is: the alias of the SELECT
     /// item that is it, by which GROUP BY may name it, else its own, else `#k0`, `#k1`... where
     /// it has none or another has it.
-    fn column(&mut self, expr: &Expr<'a>) -> Option<Ident<'a>> {
+    pub(super) fn column(&mut self, expr: &Expr<'a>) -> Option<Ident<'a>> {
         if let Some(item) = self.inner.iter().find(|item| item.expr == *expr) {
             return item.name();
         }
@@ -282,7 +293,7 @@ pub(super) fn ungrouped_ordinals<'a>(query: &Written<'a>) -> Vec<Expr<'a>> {
 }
 
 /// `expr` without the names of the table its columns are named with.
-pub(super) fn bare<'a>(expr: &Expr<'a>) -> Expr<'a> {
+fn bare<'a>(expr: &Expr<'a>) -> Expr<'a> {
     let mut expr = expr.clone();
     visit_mut(&mut expr, &mut |expr| {
         if let Expr::Qualified { column, .. } = *expr {

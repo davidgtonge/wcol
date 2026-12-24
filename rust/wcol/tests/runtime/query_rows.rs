@@ -225,14 +225,28 @@ fn run(asked: &Asked) -> Ended {
         return Wrong(format!("columns {}, and {columns:?}", json["columns"]));
     }
     let [printed, rows] = [json["rows"].as_array().unwrap().clone(), rows].map(sorted);
-    if printed == rows {
+    let apart = printed.iter().zip(&rows).find(|(a, b)| !same_row(a, b));
+    if apart.is_none() && printed.len() == rows.len() {
         return Same;
     }
-    let apart = printed.iter().zip(&rows).find(|(json, row)| json != row);
     let (count, rows) = (rows.len(), printed.len());
     Wrong(format!(
         "{count} rows, {rows} in the JSON: {apart:?} of {columns:?}"
     ))
+}
+
+/// Whether two runs' rows are one row: value for value, but that a fraction folded from several
+/// scans is rounded in the order they end, which reads decide, and may differ in its last digits.
+fn same_row(a: &Value, b: &Value) -> bool {
+    let (a, b) = (a.as_array().unwrap(), b.as_array().unwrap());
+    let same = |(a, b): (&Value, &Value)| match (a, b) {
+        (Value::Number(x), Value::Number(y)) if x.is_f64() && y.is_f64() => {
+            let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
+            (x - y).abs() <= 1e-12 * x.abs().max(y.abs())
+        }
+        _ => a == b,
+    };
+    a.len() == b.len() && a.iter().zip(b).all(same)
 }
 
 /// Two runs may give the rows of a query without ORDER BY in two orders.

@@ -20,11 +20,16 @@ const MIN_MEMORY_BYTES = 64 * MIB;
 /** A Wasm32 instance's address space. */
 const MAX_MEMORY_BYTES = 4 * GIB;
 
+/** Reducers come in powers of two, at most the scans a consumer takes at once. */
+const MAX_THREADS = 8;
+
 export type BrowserProfile = {
   /** The Wasm memory a query's execution may use. */
   memoryBytes: number;
   /** Rows a JSON answer prints. */
   rowCap: number;
+  /** Web Workers the query's scans and reducers share; one runs it all in the query worker. */
+  threads: number;
 };
 
 export function browserProfile(options: Partial<BrowserProfile> = {}): BrowserProfile {
@@ -34,7 +39,14 @@ export function browserProfile(options: Partial<BrowserProfile> = {}): BrowserPr
   }
   const rowCap = options.rowCap ?? 10_000;
   if (!Number.isInteger(rowCap) || rowCap < 1) throw new Error(`row cap must be a positive integer, not ${rowCap}`);
-  return { memoryBytes: Math.floor(memoryBytes), rowCap };
+  const threads = options.threads ?? 1;
+  if (!Number.isInteger(threads) || threads < 1 || threads > MAX_THREADS) throw new Error(`threads must be 1 to ${MAX_THREADS}, not ${threads}`);
+  return { memoryBytes: Math.floor(memoryBytes), rowCap, threads };
+}
+
+/** One reducer a thread, or the next power of two, as the planner takes them. */
+function reducersFor({ threads }: BrowserProfile): number {
+  return 2 ** Math.ceil(Math.log2(threads));
 }
 
 /**
@@ -42,12 +54,12 @@ export function browserProfile(options: Partial<BrowserProfile> = {}): BrowserPr
  * own, and its reads and the frames between them need the rest.
  */
 function groupBytesFor(profile: BrowserProfile): number {
-  return Math.floor(profile.memoryBytes / 2);
+  return Math.floor(profile.memoryBytes / 2 / reducersFor(profile));
 }
 
 /** The rows a task that joins, or computes a window, holds before it spills them. */
 export function rowBytesFor(profile: BrowserProfile): number {
-  return Math.floor(profile.memoryBytes / 4);
+  return Math.floor(profile.memoryBytes / 4 / reducersFor(profile));
 }
 
 /** Bytes a JSON answer may take: a quarter of the budget, as it is built in Wasm memory. */
@@ -72,8 +84,8 @@ export function planRequestFor(profile: BrowserProfile, sql: string, table: stri
       output: { format: "json", rowCap: profile.rowCap },
       targetGroupBytes: groupBytesFor(profile),
     }),
-    maxNodes: 1,
-    hashReducers: 1,
+    maxNodes: profile.threads,
+    hashReducers: reducersFor(profile),
   };
 }
 

@@ -84,10 +84,14 @@ export type InProcessOptions = {
   /** One task-to-task pipe's bytes (`TASK_PIPE_BYTES` unless set). */
   taskPipeBytes?: number;
   yieldToEventLoop?: () => Promise<void>;
+  /** Hands an edge to its consumer, where some run on another adapter; here unless set (`acceptEdge`). */
+  sendEdge?: (to: EdgeDestination, input: number, stream: ReadableStream<Uint8Array>) => Promise<void>;
   onProgress?: (progress: TaskProgress) => void;
 };
 
 export type InProcessRemote = GraphRemote & {
+  /** An edge into input `input` of `taskId`, a task of this adapter, once it is prepared. */
+  acceptEdge(taskId: number, input: number, stream: ReadableStream<Uint8Array>): Promise<void>;
   /** The most bytes task-to-task pipes held at once. */
   peakPipeBytes(): number;
 };
@@ -147,6 +151,11 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
     }
     return entry;
   };
+  const acceptEdge = async (taskId: number, input: number, stream: ReadableStream<Uint8Array>) => {
+    const consumer = await preparedTask(taskId).promise;
+    await consumer.accept(input, stream);
+  };
+  const sendEdge = options.sendEdge ?? ((to, input, stream) => acceptEdge(to.taskId, input, stream));
   /** Scans running, by task id: `abortTask` stops them. */
   const scans = new Map<number, AbortController>();
   const taskPipes = createSharedBytePool(TASK_PIPES_BUDGET_BYTES);
@@ -212,8 +221,7 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
     createScanEdges(`task-${task.taskId}`, abort, async (partition, stream) => {
       const destination = destinations.find((item) => item.partition === partition);
       if (!destination) throw new Error(`task ${task.taskId} has no destination for partition ${partition}`);
-      const consumer = await untilAborted(preparedTask(destination.taskId).promise, abort.signal);
-      await consumer.accept(input, stream);
+      await untilAborted(sendEdge(destination, input, stream), abort.signal);
     });
 
   const edgesOutput = (task: RunnableTask, { input, destinations }: Extract<TaskOutput, { kind: "edges" }>): Output => {
@@ -359,6 +367,7 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
     abortTask: async (task, error) => {
       scans.get(task.taskId)?.abort(error);
     },
+    acceptEdge,
     peakPipeBytes: () => taskPipes.peakUsed,
   };
 }

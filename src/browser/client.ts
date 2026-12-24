@@ -14,6 +14,8 @@ export type QueryOptions = {
   table?: string;
   /** Wasm memory the query may use: 64 MiB to 4 GiB, 1 GiB unless set. */
   memoryBytes?: number;
+  /** Web Workers the query runs on, 1 to 8; 1 unless set. */
+  threads?: number;
   /** Rows the answer may hold; 10,000 unless set. */
   rowCap?: number;
   /**
@@ -82,6 +84,7 @@ export function createWcol(workerUrl: string | URL = new URL("./worker.js", impo
               ? { kind: "url", url: new URL(source, location.href).href }
               : { kind: "file", file: source, name: source instanceof File ? source.name : "blob.parquet" },
           memoryBytes: options.memoryBytes,
+          threads: options.threads,
           rowCap: options.rowCap,
         });
       }),

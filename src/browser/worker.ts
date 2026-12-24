@@ -10,22 +10,21 @@ import { browserProfile } from "./profile.ts";
 import { runBrowserQuery, type QueryWasm } from "./query.ts";
 import { blobSource, footerCache, FOOTER_CACHE_BYTES, urlSource } from "./source.ts";
 import { deleteLeftSpill, openSpillFile } from "./spill.ts";
+import { startThreads } from "./threads.ts";
+import { messageYield } from "./yield.ts";
 
-let compiled: Promise<QueryWasm> | undefined;
+let compiled: Promise<WebAssembly.Module> | undefined;
 const footers = footerCache(FOOTER_CACHE_BYTES);
 
 /**
  * The module, compiled once while it downloads; each query instantiates its own. A download that
  * fails is not kept: the next query tries again.
  */
-function compiledWasm(): Promise<QueryWasm> {
-  compiled ??= compile("wcol_coordinator.wasm").then(
-    (module) => () => instantiateWasm(module),
-    (error: unknown) => {
-      compiled = undefined;
-      throw error;
-    },
-  );
+function compiledModule(): Promise<WebAssembly.Module> {
+  compiled ??= compile("wcol_coordinator.wasm").catch((error: unknown) => {
+    compiled = undefined;
+    throw error;
+  });
   return compiled;
 }
 
@@ -33,21 +32,6 @@ async function compile(name: string): Promise<WebAssembly.Module> {
   const response = await fetch(new URL(name, import.meta.url));
   if (!response.ok) throw new Error(`${name}: ${response.status} ${response.statusText}`);
   return WebAssembly.compileStreaming(response);
-}
-
-/**
- * A yield to the event loop that is not clamped: `setTimeout` waits 4 ms once nested, and
- * the tasks yield every few steps. A message to ourselves is a fresh task with no delay.
- */
-function messageYield(): () => Promise<void> {
-  const channel = new MessageChannel();
-  const waiting: (() => void)[] = [];
-  channel.port1.onmessage = () => waiting.shift()?.();
-  return () =>
-    new Promise((resolve) => {
-      waiting.push(resolve);
-      channel.port2.postMessage(null);
-    });
 }
 
 const yieldNow = messageYield();
@@ -58,8 +42,9 @@ const post = (message: WorkerMessage) => self.postMessage(message);
 let confirmed: (goOn: boolean) => void = () => {};
 
 async function answer(message: QueryMessage): Promise<QueryAnswer> {
-  const profile = browserProfile({ memoryBytes: message.memoryBytes, rowCap: message.rowCap });
-  const wasm = await compiledWasm();
+  const profile = browserProfile({ memoryBytes: message.memoryBytes, rowCap: message.rowCap, threads: message.threads });
+  const module = await compiledModule();
+  const wasm: QueryWasm = () => instantiateWasm(module);
   const { source, location } =
     message.source.kind === "file"
       ? { source: blobSource(message.source.file), location: { kind: "file", name: message.source.name } as const }
@@ -70,7 +55,7 @@ async function answer(message: QueryMessage): Promise<QueryAnswer> {
       post({ kind: "confirm", id: message.id, downloadBytes });
     });
   const request = { sql: message.sql, table: message.table, location };
-  const { text, stats } = await runBrowserQuery(wasm, profile, request, source, footers, yieldNow, openSpillFile, confirmDownload);
+  const { text, stats } = await runBrowserQuery(wasm, profile, request, source, footers, yieldNow, openSpillFile, confirmDownload, () => startThreads(profile.threads, module));
   const parsed = JSON.parse(text) as { columns: string[]; rows: unknown[][]; truncated?: boolean };
   return { columns: parsed.columns, rows: parsed.rows, truncated: parsed.truncated === true, stats };
 }

@@ -7,10 +7,13 @@
 import { COORDINATOR_SLOT } from "../runtime/execution-graph.ts";
 import { runQuery, type QueryHost, type QuerySource } from "../runtime/coordinator/job-flow.ts";
 import type { GraphPlan } from "../runtime/coordinator/job-replay.ts";
-import { bytesSink, runInProcess } from "../runtime/coordinator/in-process.ts";
+import { bytesSink, createInProcessRemote, type InProcessOptions } from "../runtime/coordinator/in-process.ts";
+import { bySlot, runGraph } from "../runtime/coordinator/run-graph.ts";
+import { localWork } from "../runtime/coordinator/unit-claims.ts";
 import type { WcolStreamWasm } from "../runtime/host/wasm-stream.ts";
 import { admit, planRequestFor, resultBytesFor, rowBytesFor, type BrowserProfile, type TableLocation } from "./profile.ts";
 import { querySpill, type SpillFile } from "./spill.ts";
+import type { QueryThreads } from "./threads.ts";
 
 /**
  * A fresh instance of the coordinator module, compiled once by the caller: it runs every task a
@@ -69,6 +72,7 @@ export async function runBrowserQuery(
   yieldNow: () => Promise<void>,
   openSpill: () => Promise<SpillFile>,
   confirmDownload: (bytes: number) => Promise<boolean> = async () => true,
+  startThreads?: () => Promise<QueryThreads>,
 ): Promise<{ text: string; stats: QueryStats }> {
   const reader = counted(source);
   const spill = querySpill(openSpill);
@@ -77,20 +81,26 @@ export async function runBrowserQuery(
   /** What the query's sinks wrote, which it holds until it ends: its steps' rows and tables, its answer's rows. */
   let heldBytes = 0;
   let peakMemoryBytes = 0;
+  /** The Wasm memory each thread last said it holds. */
+  const threadBytes: number[] = [];
+  const threads = profile.threads > 1 ? await startThreads?.() : undefined;
   const measure = () => {
-    const used = running.reduce((sum, instance) => sum + instance.memory.buffer.byteLength, heldBytes);
+    const used = running.reduce((sum, instance) => sum + instance.memory.buffer.byteLength, threadBytes.reduce((sum, bytes) => sum + bytes, heldBytes));
     peakMemoryBytes = Math.max(peakMemoryBytes, used);
     return used;
   };
   // Wasm memory only grows, and nothing caps it here: groups the planner could not count, a sort
   // or a top-k grow past its plan. Checked as the tasks yield, which they do every few steps.
-  const guardedYield = async () => {
+  const checkMemory = () => {
     if (measure() > profile.memoryBytes) {
       throw new Error(
         `the query was stopped: it needs more than its ${mib(profile.memoryBytes)} memory budget. ` +
           "Raise the budget, or group or sort fewer rows",
       );
     }
+  };
+  const guardedYield = async () => {
+    checkMemory();
     await yieldNow();
   };
   let waitedMs = 0;
@@ -105,14 +115,17 @@ export async function runBrowserQuery(
   const host: QueryHost = {
     footer,
     admit,
-    run: (graph, sources) => {
+    run: async (graph, sources) => {
       running = [coordinator];
+      threadBytes.length = 0;
       // A query's graphs number their tasks alike, and a task its runs.
       const graphId = graphs++;
       let confirmed: Promise<void> | undefined;
       // The coordinator slot's tasks run on the instance that planned the query, and every other
       // slot's on one of its own, for each graph.
-      return runInProcess(graph, {
+      const nextUnit = localWork(graph.tasks);
+      const options: InProcessOptions = {
+        nextUnit,
         instance: async (slot) => {
           if (slot === COORDINATOR_SLOT) return coordinator;
           const instance = await wasm();
@@ -130,6 +143,28 @@ export async function runBrowserQuery(
         spill: (task) => ({ bucket: spill.bucket, keyPrefix: `g${graphId}/t${task.taskId}/` }),
         rowMemoryBytes: rowBytesFor(profile),
         yieldToEventLoop: guardedYield,
+      };
+      const here = createInProcessRemote(options);
+      const stopped = new AbortController();
+      const nodes = await threads?.graph(
+        {
+          read: async (source, offset, length) => options.readAt(source, offset, length),
+          nextUnit,
+          memory: (thread, bytes) => {
+            threadBytes[thread] = bytes;
+            try {
+              checkMemory();
+            } catch (error) {
+              stopped.abort(error);
+            }
+          },
+        },
+        rowBytesFor(profile),
+      );
+      return runGraph({
+        plan: graph,
+        remote: nodes ? bySlot(here, nodes) : here,
+        signal: stopped.signal,
         // The answering task takes its inputs in this thread, not over the network, and spills what
         // it cannot hold: `guardedYield` bounds its memory, whatever is sent to it.
         finalizerInputBytes: Infinity,
@@ -146,10 +181,15 @@ export async function runBrowserQuery(
     );
     if (ran.answer.kind !== "json") throw new Error("the browser answers in JSON rows");
     measure();
+    const spilledByThreads = (await threads?.end()) ?? 0;
     return {
       text: ran.answer.text,
-      stats: { planMs: ran.planMs, runMs: ran.runMs - waitedMs, reads: reader.reads(), bytesRead: reader.bytes(), fileBytes: source.size, peakMemoryBytes, spilledBytes: spill.bytesWritten() },
+      stats: { planMs: ran.planMs, runMs: ran.runMs - waitedMs, reads: reader.reads(), bytesRead: reader.bytes(), fileBytes: source.size, peakMemoryBytes, spilledBytes: spill.bytesWritten() + spilledByThreads },
     };
+  } catch (error) {
+    // Its own failure is the news, not that of a thread it stops.
+    await threads?.end().catch(() => undefined);
+    throw error;
   } finally {
     await spill.end();
   }

@@ -42,6 +42,7 @@ impl Failure {
 
     /// The text for a reader that raises an error of its own, and has only this to say why. A
     /// program may catch that error and go on, so Ctrl-C then comes a second time.
+    #[allow(unsafe_code, reason = "Python's C API")]
     pub fn told(&self) -> String {
         match self {
             Self::Query(why) => format!("{}: {why}", code(why.class())),

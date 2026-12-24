@@ -10,6 +10,8 @@
 //! Windows has what `wcol` needs. The count of the process's use is Unix only.
 
 #![deny(unused, dead_code)]
+// `unsafe` is for the OS and the allocator, each use allowed where it is; tests may use it.
+#![cfg_attr(not(test), deny(unsafe_code))]
 
 pub mod alloc_track;
 #[cfg(feature = "arrow")]

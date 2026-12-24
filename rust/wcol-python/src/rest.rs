@@ -84,6 +84,7 @@ mod fork {
     }
 
     /// From now on, every fork of this process waits.
+    #[allow(unsafe_code, reason = "an OS call")]
     pub fn wait_for_rest() {
         static ASKED: Once = Once::new();
         // SAFETY: both are functions of this module, which Python never unloads. If there is no

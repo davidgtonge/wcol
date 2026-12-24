@@ -371,6 +371,7 @@ fn begin(target: &Target, unfinished: &OnceLock<PathBuf>) -> WcolResult<Unfinish
 /// that is `unfinished`; the system deletes a run's temporary files however it ends. A thread of
 /// its own does it, rather than the run being cancelled, so that the limit also holds while a
 /// file is opened, its footer read or the query planned, and in a step that never returns.
+#[allow(unsafe_code, reason = "the OS call that ends the process")]
 fn end_after(limit: Duration, unfinished: Arc<OnceLock<PathBuf>>) -> Result<(), String> {
     let end = move || {
         std::thread::sleep(limit);
@@ -404,6 +405,7 @@ fn remove_unfinished(folder: &Path) {
 static TOLD: AtomicI32 = AtomicI32::new(-1);
 
 /// Handle a signal by writing its number to a pipe, which a handler may do.
+#[allow(unsafe_code, reason = "a signal handler writes one byte to a pipe")]
 #[cfg(unix)]
 extern "C" fn tell(signal: libc::c_int) {
     let number = signal as u8;
@@ -417,6 +419,7 @@ extern "C" fn tell(signal: libc::c_int) {
 ///
 /// They have a handler and are not blocked for `sigwait`, because under Node.js they may come to
 /// threads that this one did not start.
+#[allow(unsafe_code, reason = "the OS calls that set signal handlers")]
 #[cfg(unix)]
 fn hold_signals() -> std::io::Result<PipeReader> {
     let (stopped, told) = std::io::pipe()?;
@@ -434,6 +437,10 @@ fn hold_signals() -> std::io::Result<PipeReader> {
 
 /// Have the first signal that `stopped` tells of remove `folder`, an unfinished export's, and then
 /// stop the process as it would have.
+#[allow(
+    unsafe_code,
+    reason = "the OS calls that restore a signal and raise it"
+)]
 #[cfg(unix)]
 fn remove_if_stopped(mut stopped: PipeReader, folder: PathBuf) {
     std::thread::spawn(move || {

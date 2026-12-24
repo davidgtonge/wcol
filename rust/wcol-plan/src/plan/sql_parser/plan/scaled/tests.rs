@@ -1,8 +1,8 @@
-use super::super::{plan_lowered, plan_query, Column, Literal, OutputItem, Predicate};
+use super::super::{plan_lowered, plan_query, Column, OutputItem, Predicate};
 use super::*;
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::sql_parser::{self, inline, parse_sql_v0, Answer, NumberKind};
-use wcol_predicate::CmpOp;
+use wcol_predicate::{CmpOp, Literal};
 
 /// A DECIMAL(15, 2), a DECIMAL(9, 1) of 32 bits, an integer and a DOUBLE; a row id follows.
 fn columns() -> Vec<Column<'static>> {

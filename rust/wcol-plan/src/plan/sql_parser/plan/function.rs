@@ -1,7 +1,11 @@
 //! DuckDB's functions that are other expressions the scan computes, by name.
 
-use super::{day, escaped, expr_to_literal, is_null, Columns, PlanError};
+use super::case::is_null;
+use super::literal::expr_to_literal;
+use super::pattern::escaped;
+use super::{day, Columns, PlanError};
 use crate::plan::sql_parser::{BinOp, Expr, Ident};
+use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::Replace;
 use wcol_exec::program::compute::{ArithOp, Branch, ColumnExpr, TextMap, Type, Value};
 use wcol_predicate::{CmpOp, Literal, Predicate};
@@ -61,6 +65,16 @@ impl Columns<'_, '_> {
             ("rtrim", [text]) => self.mapped(text, TextMap::TrimEnd),
             _ => Err(PlanError::Unsupported("a function WCOL does not compute")),
         }
+    }
+
+    /// Each value of text `expr` mapped by `map`.
+    pub(super) fn map_text(
+        &mut self,
+        expr: &Expr<'_>,
+        map: TextMap,
+    ) -> Result<ColumnExpr, PlanError> {
+        let text = self.resolve_kind(expr, ColumnKind::Text)?;
+        Ok(ColumnExpr::MapText { text, map })
     }
 
     fn mapped(&mut self, text: &Expr<'_>, map: TextMap) -> Result<u32, PlanError> {

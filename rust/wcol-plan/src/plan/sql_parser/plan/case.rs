@@ -1,10 +1,13 @@
 //! What a `CASE` gives: values of one type, each cast to it as DuckDB casts them.
 
-use super::{collect_filters, Columns, PlanError};
+use super::filter::collect_filters;
+use super::literal::expr_to_literal;
+use super::{Columns, PlanError};
 use crate::plan::sql_parser::Expr;
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{Branch, CastTo, ColumnExpr, Type, Value};
 use wcol_exec::tasks::finalise::json::Print;
+use wcol_predicate::CmpOp;
 
 impl Columns<'_, '_> {
     /// `CASE WHEN .. THEN .. ELSE otherwise END` of `branches`: all text; integers; DECIMALs and
@@ -75,5 +78,45 @@ impl Columns<'_, '_> {
                 to: CastTo::Float,
             },
         })
+    }
+}
+
+/// `NULLIF(value, other)` as the `CASE` the scan computes: `value` where it differs from
+/// `other`, or `other` is NULL, which a literal is not; else NULL.
+pub(super) fn null_if<'a>(value: &Expr<'a>, other: &Expr<'a>) -> Expr<'a> {
+    let boxed = |expr: &Expr<'a>| Box::new(expr.clone());
+    let (left, right) = (boxed(value), boxed(other));
+    let differs = Expr::Compare {
+        op: CmpOp::NotEq,
+        left,
+        right,
+    };
+    let when = match expr_to_literal(other) {
+        Some(_) => differs,
+        None => Expr::Or(Box::new(differs), Box::new(is_null(other, false))),
+    };
+    Expr::Case {
+        branches: vec![(when, value.clone())],
+        otherwise: None,
+    }
+}
+
+/// `COALESCE(values, last)` as the `CASE` the scan computes: the first of `values` not NULL,
+/// else `last`.
+pub(super) fn coalesce<'a>(values: &[Expr<'a>], last: &Expr<'a>) -> Expr<'a> {
+    let branches = values
+        .iter()
+        .map(|value| (is_null(value, true), value.clone()));
+    let otherwise = Some(Box::new(last.clone()));
+    Expr::Case {
+        branches: branches.collect(),
+        otherwise,
+    }
+}
+
+pub(super) fn is_null<'a>(value: &Expr<'a>, negated: bool) -> Expr<'a> {
+    Expr::IsNull {
+        left: Box::new(value.clone()),
+        negated,
     }
 }

@@ -50,13 +50,13 @@ def parquet_files() -> Optional[int]:
     return None
 
 
-def within(seconds: float, done: Callable[[], bool]) -> bool:
-    """Wait until `done` holds, for `seconds` at most: whether it does."""
+def within(seconds: float, done: Callable[[], bool], every: float = 0.02) -> bool:
+    """Wait until `done` holds, for `seconds` at most: whether it does. It is asked `every` so long."""
     until = time.monotonic() + seconds
     while not done():
         if time.monotonic() > until:
             return False
-        time.sleep(0.02)
+        time.sleep(every)
     return True
 
 

@@ -4,7 +4,7 @@ use super::{fold, Columns, PlanError};
 use crate::plan::sql_parser::Expr;
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Ticks, Type, Value};
-use wcol_exec::tasks::finalise::json::Print;
+use wcol_exec::program::result_columns::Print;
 
 /// The field DuckDB's date functions name `name`, in lower case.
 pub(super) fn field(name: &str) -> Option<DateField> {

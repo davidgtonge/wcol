@@ -7,7 +7,7 @@ use crate::plan::sql_parser::lower::same_name;
 use crate::plan::sql_parser::{BinOp, Expr, Ident, Number};
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type, Value};
-use wcol_exec::tasks::finalise::json::Print;
+use wcol_exec::program::result_columns::Print;
 use wcol_predicate::Literal;
 
 /// The columns a query reads, and those it computes from them ([`ColumnExpr`]): one for each

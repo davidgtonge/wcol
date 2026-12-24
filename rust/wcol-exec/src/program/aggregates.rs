@@ -1,7 +1,7 @@
 //! What the tasks and the planner check of a program's aggregates, the aggregate kind tags, and
 //! how a text value becomes a `COUNT(DISTINCT)` key.
 
-use crate::program::types::{AggExpr, AggKind};
+use crate::program::types::{AggExpr, AggKind, Spread};
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 
 /// The column of the plan's `COUNT(DISTINCT ..)` aggregates. All of them must share one
@@ -51,6 +51,11 @@ pub const KIND_APPROX_DISTINCT: u8 = 6;
 /// `COUNT(DISTINCT col)`: in a partial, a state per (groups.., col) pair that nothing reads: a
 /// pair counts once when its value is present.
 pub const KIND_COUNT_DISTINCT: u8 = 7;
+/// The four [`Spread`]s, of one state ([`wcol_aggregate::schema::SPREADS`]).
+pub const KIND_VAR_POP: u8 = 8;
+pub const KIND_VAR_SAMP: u8 = 9;
+pub const KIND_STDDEV_POP: u8 = 10;
+pub const KIND_STDDEV_SAMP: u8 = 11;
 
 pub fn kind_tag(kind: AggKind) -> u8 {
     match kind {
@@ -62,6 +67,10 @@ pub fn kind_tag(kind: AggKind) -> u8 {
         AggKind::Max => KIND_MAX,
         AggKind::ApproxDistinct => KIND_APPROX_DISTINCT,
         AggKind::CountDistinct => KIND_COUNT_DISTINCT,
+        AggKind::Spread(Spread::VarPop) => KIND_VAR_POP,
+        AggKind::Spread(Spread::VarSamp) => KIND_VAR_SAMP,
+        AggKind::Spread(Spread::StddevPop) => KIND_STDDEV_POP,
+        AggKind::Spread(Spread::StddevSamp) => KIND_STDDEV_SAMP,
     }
 }
 

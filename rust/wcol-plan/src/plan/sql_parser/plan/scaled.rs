@@ -417,7 +417,8 @@ impl Groups {
                     ..
                 } => column(id),
                 AggExpr {
-                    kind: AggKind::Avg, ..
+                    kind: AggKind::Avg | AggKind::Spread(_),
+                    ..
                 } => Ok(Held::Float),
                 _ => Ok(Held::Int),
             },

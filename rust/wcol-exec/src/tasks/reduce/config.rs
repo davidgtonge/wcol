@@ -400,6 +400,11 @@ pub fn schema(
                 AggKind::Min => extreme(Agg::MinInt, Agg::MinFloat, Agg::MinText),
                 AggKind::Max => extreme(Agg::MaxInt, Agg::MaxFloat, Agg::MaxText),
                 AggKind::ApproxDistinct => numeric(Agg::Sketch, Agg::Sketch),
+                AggKind::Spread(_) => match column(id()?)? {
+                    c if c.kind == ColumnKind::Number && is_float(c.physical) => Ok(Agg::Moments),
+                    // The planner casts any other number to a double.
+                    _ => Err(Unsupported::NotANumber(id()?)),
+                },
             }?;
             Ok(AggSpec {
                 kind: kind_tag(agg.kind),

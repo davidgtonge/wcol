@@ -565,6 +565,7 @@ fn stat_of(g: Agg, w: &[u64], sketches: &[u8]) -> Result<PartialStat, String> {
                 }
             }
         }
+        State::Moments(_) => return Err("a stat has no variance".into()),
         State::Float { count, value } => {
             stat.count = count;
             if count > 0 {

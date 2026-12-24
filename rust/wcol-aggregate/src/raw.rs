@@ -17,7 +17,9 @@
 
 use core::ops::Range;
 
-use crate::agg::{self, Agg, AggError, FloatEntries, FloatRows, Input, IntEntries, IntRows, Reads};
+use crate::agg::{
+    self, Agg, AggError, FloatEntries, FloatRows, Input, IntEntries, IntRows, Moments, Reads,
+};
 use wcol_data::holds_null;
 
 /// The slot of an aggregate that reads no column: COUNT(*).
@@ -474,6 +476,17 @@ impl States<'_> {
     }
 
     fn floats(self, agg: Agg, offset: i8, present: Option<&[u8]>, value: impl Fn(usize) -> f64) {
+        if agg == Agg::Moments {
+            return self.each(present, |w, r| {
+                let mean = value(r) + f64::from(offset);
+                let one = Moments {
+                    count: 1,
+                    mean,
+                    squares: 0.0,
+                };
+                one.write(w);
+            });
+        }
         let bits = match agg {
             Agg::SumFloat => f64::to_bits,
             Agg::MinFloat | Agg::MaxFloat => agg::float_key,
@@ -481,6 +494,7 @@ impl States<'_> {
             | Agg::SumInt
             | Agg::MinInt
             | Agg::MaxInt
+            | Agg::Moments
             | Agg::Sketch
             | Agg::MinText
             | Agg::MaxText => unreachable!("a checked frame feeds {agg:?} no floats"),

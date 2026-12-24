@@ -14,6 +14,19 @@ pub enum AggKind {
     Avg,
     CountDistinct,
     ApproxDistinct,
+    /// Of a column of floats.
+    Spread(Spread),
+}
+
+/// How far a group's values lie from their mean: the average square of the distances, or its
+/// root. Of a sample, the squares' sum is divided by one less than the values' count, so one
+/// value has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spread {
+    VarPop,
+    VarSamp,
+    StddevPop,
+    StddevSamp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

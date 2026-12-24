@@ -31,7 +31,7 @@
 //! outputs it.
 
 use wcol_aggregate::agg;
-use wcol_aggregate::agg::{Agg, State};
+use wcol_aggregate::agg::{Agg, Moments, State};
 use wcol_aggregate::arena::Kind;
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::{DecodeError, Origin, Rows};
@@ -47,6 +47,7 @@ use crate::kernels::sort::{
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_data::OwnedWcolBatch;
 
+use crate::program::aggregates::{KIND_STDDEV_POP, KIND_STDDEV_SAMP, KIND_VAR_SAMP};
 use crate::program::types::{AddMultiple, Apply, GroupValue, Num, Operand, ValueOp};
 use crate::tasks::reduce::frames;
 
@@ -509,7 +510,9 @@ fn kinds(schema: &Schema) -> Vec<(Resolved, bool)> {
             Agg::MinText | Agg::MaxText => (Resolved::Bytes, false),
             Agg::SumInt | Agg::MinInt | Agg::MaxInt if extreme => (Resolved::Wide, false),
             Agg::SumInt | Agg::MinInt | Agg::MaxInt => (Resolved::F64, false),
-            Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat => (Resolved::F64, extreme),
+            Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat | Agg::Moments => {
+                (Resolved::F64, extreme)
+            }
         }
     });
     keys.chain(aggregates).collect()
@@ -765,6 +768,17 @@ fn push_part(column: &mut PlainCol, part: Part<'_>) -> Result<(), ValuesError> {
     pushed.map_err(ValuesError::Batch)
 }
 
+/// A variance or standard deviation, `kind`: NULL of no value, and of a sample of one.
+fn spread(kind: u8, Moments { count, squares, .. }: Moments) -> Option<f64> {
+    let sample = matches!(kind, KIND_VAR_SAMP | KIND_STDDEV_SAMP);
+    let over = count.checked_sub(u64::from(sample)).filter(|&n| n > 0)?;
+    let variance = squares / over as f64;
+    Some(match kind {
+        KIND_STDDEV_POP | KIND_STDDEV_SAMP => variance.sqrt(),
+        _ => variance,
+    })
+}
+
 /// An aggregate's SQL value onto its column: its state in `words`, a held state's bytes (a
 /// sketch, a text value) in `sketches`.
 fn push_state(
@@ -775,7 +789,7 @@ fn push_state(
     sketches: &[u8],
 ) -> Result<(), ValuesError> {
     let state = agg::read(g, words);
-    let (State::Count(count) | State::Int { count, .. } | State::Float { count, .. }) = state;
+    let count = state.count();
     let present = u8::from(count > 0);
     match &mut column.data {
         ColData::I64(values) => {
@@ -799,13 +813,19 @@ fn push_state(
             column.nulls.push(present);
         }
         ColData::F64(values) => {
+            if let State::Moments(moments) = state {
+                let value = spread(kind, moments);
+                values.push(value.unwrap_or(0.0));
+                column.nulls.push(u8::from(value.is_some()));
+                return Ok(());
+            }
             values.push(match (state, kind) {
                 (State::Int { count: 0, .. } | State::Float { count: 0, .. }, _) => 0.0,
                 (State::Int { count, value }, AVG) => value as f64 / count as f64,
                 (State::Float { count, value }, AVG) => value / count as f64,
                 (State::Float { value, .. }, _) => value,
                 (State::Int { value, .. }, _) => value as f64,
-                (State::Count(_), _) => 0.0,
+                (State::Count(_) | State::Moments(_), _) => 0.0,
             });
             column.nulls.push(present);
         }

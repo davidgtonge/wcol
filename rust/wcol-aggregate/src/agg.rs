@@ -7,7 +7,7 @@
 //! A reducer only ever combines partials, so [`merge_row`] is the one computational kernel:
 //! resident aggregation, spill merging and finalisation all use it.
 //!
-//! AVG keeps a SUM's state; COUNT(*) and COUNT keep a [`Agg::Count`]. Which result to output is
+//! STDDEV and VARIANCE keep [`Moments`]. AVG keeps a SUM's state; COUNT(*) and COUNT keep a [`Agg::Count`]. Which result to output is
 //! decided when the result is written, not here.
 //!
 //! `approx_count_distinct` keeps a [`Agg::Sketch`], and a text MIN or MAX a [`Agg::MinText`] or
@@ -35,6 +35,8 @@ pub enum Agg {
     MaxInt,
     MinFloat,
     MaxFloat,
+    /// A count, a mean and a sum of squares: a variance's state ([`Moments`]), of floats.
+    Moments,
     /// A count and the [`Slot`] of a HyperLogLog sketch.
     Sketch,
     /// A count and the [`Slot`] of the least text value, by bytes.
@@ -62,7 +64,7 @@ impl Agg {
         match self {
             Agg::Count => Reads::Presence,
             Agg::SumInt | Agg::MinInt | Agg::MaxInt => Reads::Ints,
-            Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat => Reads::Floats,
+            Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat | Agg::Moments => Reads::Floats,
             Agg::Sketch => Reads::Numbers,
             Agg::MinText | Agg::MaxText => Reads::Text,
         }
@@ -75,11 +77,12 @@ impl Agg {
     }
 
     /// Words this aggregate occupies in a row: its count, then an `i128` (low word first), an
-    /// `f64` sum's bits, a float min/max's [`float_key`], or a held state's [`Slot::word`].
+    /// `f64` sum's bits, a float min/max's [`float_key`], two `f64`s' bits ([`Moments`]), or a
+    /// held state's [`Slot::word`].
     pub const fn words(self) -> usize {
         match self {
             Agg::Count => 1,
-            Agg::SumInt | Agg::MinInt | Agg::MaxInt => 3,
+            Agg::SumInt | Agg::MinInt | Agg::MaxInt | Agg::Moments => 3,
             Agg::SumFloat
             | Agg::MinFloat
             | Agg::MaxFloat
@@ -100,7 +103,8 @@ impl Agg {
             | Agg::MinInt
             | Agg::MaxInt
             | Agg::MinFloat
-            | Agg::MaxFloat => None,
+            | Agg::MaxFloat
+            | Agg::Moments => None,
         }
     }
 
@@ -116,6 +120,7 @@ impl Agg {
             | Agg::MaxInt
             | Agg::MinFloat
             | Agg::MaxFloat
+            | Agg::Moments
             | Agg::Sketch => unreachable!("{self:?} keeps no text value"),
         }
     }
@@ -144,6 +149,62 @@ pub enum State {
     Count(u64),
     Int { count: u64, value: i128 },
     Float { count: u64, value: f64 },
+    Moments(Moments),
+}
+
+impl State {
+    /// How many values it has seen.
+    pub fn count(self) -> u64 {
+        match self {
+            State::Count(count)
+            | State::Int { count, .. }
+            | State::Float { count, .. }
+            | State::Moments(Moments { count, .. }) => count,
+        }
+    }
+}
+
+/// What a variance is computed from (Welford): no square of a value is summed, so values far
+/// from zero but near each other lose no digits.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Moments {
+    pub count: u64,
+    pub mean: f64,
+    /// The sum of the squares of the values' distances from their mean.
+    pub squares: f64,
+}
+
+impl Moments {
+    /// The moments of these values and `other`'s.
+    fn merged(self, other: Self) -> Self {
+        if self.count == 0 {
+            return other;
+        }
+        let count = self.count + other.count;
+        let share = other.count as f64 / count as f64;
+        let apart = other.mean - self.mean;
+        Self {
+            count,
+            mean: self.mean + apart * share,
+            squares: self.squares + other.squares + apart * apart * self.count as f64 * share,
+        }
+    }
+
+    /// `w`'s, whose mean and squares are stale when it has seen no value.
+    fn read(w: &[u64]) -> Self {
+        match w[0] {
+            0 => Self::default(),
+            count => Self {
+                count,
+                mean: f64::from_bits(w[1]),
+                squares: f64::from_bits(w[2]),
+            },
+        }
+    }
+
+    pub(crate) fn write(self, w: &mut [u64]) {
+        w[..3].copy_from_slice(&[self.count, self.mean.to_bits(), self.squares.to_bits()]);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,14 +341,14 @@ pub fn read(agg: Agg, w: &[u64]) -> State {
             count: w[0],
             value: key_to_f64(w[1]),
         },
+        Agg::Moments => State::Moments(Moments::read(w)),
     }
 }
 
 /// Set the state in `w`, one aggregate's words of a row (its span from [`spans`]). A held
 /// state's slot is left for the caller to set.
 pub fn write(agg: Agg, w: &mut [u64], state: State) -> Result<(), AggError> {
-    let (State::Count(count) | State::Int { count, .. } | State::Float { count, .. }) = state;
-    if count > MAX_COUNT {
+    if state.count() > MAX_COUNT {
         return Err(AggError::Overflow);
     }
     match (agg, state) {
@@ -306,6 +367,7 @@ pub fn write(agg: Agg, w: &mut [u64], state: State) -> Result<(), AggError> {
             w[0] = count;
             w[1] = float_key(value);
         }
+        (Agg::Moments, State::Moments(moments)) => moments.write(w),
         _ => return Err(AggError::Mismatch),
     }
     Ok(())
@@ -364,9 +426,12 @@ pub(crate) fn apply(agg: Agg, d: &mut [u64], s: &[u64]) {
         d.copy_from_slice(s);
         return;
     }
+    if agg == Agg::Moments {
+        return Moments::read(d).merged(Moments::read(s)).write(d);
+    }
     d[0] += s[0];
     match agg {
-        Agg::Count | Agg::Sketch | Agg::MinText | Agg::MaxText => {}
+        Agg::Count | Agg::Sketch | Agg::MinText | Agg::MaxText | Agg::Moments => {}
         Agg::SumInt => set_int(d, int_at(d) + int_at(s)),
         Agg::MinInt => set_int(d, int_at(d).min(int_at(s))),
         Agg::MaxInt => set_int(d, int_at(d).max(int_at(s))),
@@ -1061,7 +1126,7 @@ pub(crate) fn same(a: Input, b: Input) -> bool {
     }
 }
 
-/// [`crate::columns::Columns::update`] of a float SUM, MIN or MAX at `at(group)` of `rows`, row
+/// [`crate::columns::Columns::update`] of a float SUM, MIN, MAX or [`Moments`] at `at(group)` of `rows`, row
 /// `i`'s value `value(i)`, read only where `present`, over `runs`: each run folds its kept rows
 /// from the stored state in row order and writes it once, its count checked.
 pub(crate) fn floats(
@@ -1082,6 +1147,21 @@ pub(crate) fn floats(
             keep.then(|| value(i))
         };
         let kept = runs.kept_rows(run);
+        if agg == Agg::Moments {
+            let mut moments = Moments::read(w);
+            for mean in kept.filter_map(each) {
+                moments = moments.merged(Moments {
+                    count: 1,
+                    mean,
+                    squares: 0.0,
+                });
+            }
+            if moments.count > MAX_COUNT {
+                return Err(AggError::Overflow);
+            }
+            moments.write(w);
+            continue;
+        }
         let bits = match agg {
             Agg::SumFloat => {
                 // Adding -0.0 leaves every sum as it is, -0.0 included, so the first value
@@ -1102,6 +1182,7 @@ pub(crate) fn floats(
             | Agg::SumInt
             | Agg::MinInt
             | Agg::MaxInt
+            | Agg::Moments
             | Agg::Sketch
             | Agg::MinText
             | Agg::MaxText => return Err(AggError::Mismatch),
@@ -1768,7 +1849,7 @@ mod tests {
     /// `agg`'s input from `raw`, in one of the shapes a scan's column has.
     fn input(agg: Agg, raw: &Raw, shape: u64) -> Input<'_> {
         let present = &raw.present[..];
-        let float = matches!(agg, Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat);
+        let float = agg.reads() == Reads::Floats;
         match (shape % 3, float) {
             (0, _) if agg == Agg::Count => Input::Rows,
             (1, _) if agg == Agg::Count => Input::Present(present),
@@ -1821,6 +1902,17 @@ mod tests {
                 let value = (i128::from(raw.ints[i]) + i128::from(offset)) * i128::from(n);
                 (State::Int { count: n, value }, None)
             }
+            Agg::Moments => {
+                let mean = raw.floats[i] + f64::from(offset);
+                (
+                    State::Moments(Moments {
+                        count: n,
+                        mean,
+                        squares: 0.0,
+                    }),
+                    None,
+                )
+            }
             _ => {
                 let value = if n == 1 {
                     raw.floats[i] + f64::from(offset)
@@ -1832,7 +1924,7 @@ mod tests {
         }
     }
 
-    const EVERY: [Agg; 8] = [
+    const EVERY: [Agg; 9] = [
         Agg::Count,
         Agg::SumInt,
         Agg::SumFloat,
@@ -1840,8 +1932,33 @@ mod tests {
         Agg::MaxInt,
         Agg::MinFloat,
         Agg::MaxFloat,
+        Agg::Moments,
         Agg::Sketch,
     ];
+
+    #[test]
+    fn moments_merge_to_the_variance_of_every_value_however_far_from_zero() {
+        for far in [0.0, 1e9, -1e15] {
+            let values = [4.0, 7.0, 13.0, 16.0].map(|v| v + far);
+            let one = |mean| Moments {
+                count: 1,
+                mean,
+                squares: 0.0,
+            };
+            let of = |values: &[f64]| {
+                let each = values.iter().map(|&v| one(v));
+                each.fold(Moments::default(), Moments::merged)
+            };
+            let expect = Moments {
+                count: 4,
+                mean: 10.0 + far,
+                squares: 90.0,
+            };
+            assert_eq!(of(&values[..2]).merged(of(&values[2..])), expect, "{far}");
+            assert_eq!(of(&values[..1]).merged(of(&values[1..])).count, 4);
+            assert_eq!(expect.merged(Moments::default()), expect, "{far}");
+        }
+    }
 
     #[test]
     fn updating_with_raw_values_holds_what_merging_one_value_partials_does() {
@@ -1852,7 +1969,7 @@ mod tests {
         let mut rng = Rng::new(23);
         for case in 0..600 {
             let aggs: Vec<Agg> = (0..1 + rng.below(4))
-                .map(|_| EVERY[rng.below(8) as usize])
+                .map(|_| EVERY[rng.below(9) as usize])
                 .collect();
             let (rw, n, groups) = (
                 row_words(&aggs),
@@ -1990,8 +2107,7 @@ mod tests {
                 before[..],
                 "{agg:?}: the failing row's state"
             );
-            let (State::Count(count) | State::Int { count, .. } | State::Float { count, .. }) =
-                read(agg, &rows[..agg.words()]);
+            let count = read(agg, &rows[..agg.words()]).count();
             assert_eq!(count, 1, "{agg:?}: row 0 applied");
         }
     }

@@ -106,6 +106,7 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
                 AggFn::Min => "min",
                 AggFn::Max => "max",
                 AggFn::ApproxDistinct => "approx_count_distinct",
+                AggFn::Spread(_, name) => name,
             };
             let distinct = if *distinct { "DISTINCT " } else { "" };
             format!("{name}({distinct}{})", output_name(arg))

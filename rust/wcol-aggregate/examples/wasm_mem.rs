@@ -23,7 +23,7 @@ mod host;
 use std::time::Instant;
 
 use wcol_aggregate::agg;
-use wcol_aggregate::agg::{Agg, State};
+use wcol_aggregate::agg::{Agg, Moments, State};
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::Label;
 use wcol_aggregate::pack::CANONICAL;
@@ -88,6 +88,11 @@ fn state(agg: Agg, count: u64, v: i64) -> State {
             count,
             value: v as f64,
         },
+        Agg::Moments => State::Moments(Moments {
+            count,
+            mean: v as f64,
+            squares: 0.0,
+        }),
     }
 }
 

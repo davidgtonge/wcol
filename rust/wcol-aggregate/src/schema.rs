@@ -25,6 +25,10 @@ const KIND_COUNT: u8 = 1;
 /// The wire kind of `approx_count_distinct(col)`: a count of the non-NULL rows and a sketch.
 pub const APPROX_DISTINCT: u8 = 6;
 
+/// The wire kinds of VAR_POP, VAR_SAMP, STDDEV_POP and STDDEV_SAMP, which all keep
+/// [`crate::agg::Moments`].
+pub const SPREADS: core::ops::RangeInclusive<u8> = 8..=11;
+
 /// What every partial frame of a job carries, fixed by the plan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Schema {
@@ -82,7 +86,7 @@ pub(crate) enum Keys {
 }
 
 /// One aggregate: its wire kind (0 COUNT(*), 1 COUNT, 2 SUM, 3 AVG, 4 MIN, 5 MAX,
-/// [`APPROX_DISTINCT`], [`COUNT_DISTINCT`]), its wire column id, and the state the reducer keeps
+/// [`APPROX_DISTINCT`], [`COUNT_DISTINCT`], or a spread's, of [`SPREADS`]), its wire column id, and the state the reducer keeps
 /// for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AggSpec {
@@ -118,7 +122,7 @@ impl Schema {
                     | (4, MinInt | MinFloat | MinText)
                     | (5, MaxInt | MaxFloat | MaxText)
                     | (APPROX_DISTINCT, Sketch)
-            )
+            ) || (SPREADS.contains(&s.kind) && s.agg == Moments)
         };
         if !specs.iter().all(fits) {
             return Err(ConfigError::Invalid(Invalid::AggregateState));

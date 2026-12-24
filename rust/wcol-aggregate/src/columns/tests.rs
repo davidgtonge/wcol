@@ -1,19 +1,21 @@
 use super::*;
-use crate::agg::{merge_row, row_words, write_at, IntRows, State};
+use crate::agg::{merge_row, row_words, write_at, IntRows, Moments, State};
 use crate::testutil::{runs_of, Rng, NO_GROUP};
 
-/// COUNT(*), SUM, MIN and MAX of an integer column, and SUM and MAX of a float one.
-const AGGS: [Agg; 6] = [
+/// COUNT(*), SUM, MIN and MAX of an integer column, and SUM, MAX and a
+/// variance's state of a float one.
+const AGGS: [Agg; 7] = [
     Agg::Count,
     Agg::SumInt,
     Agg::MinInt,
     Agg::MaxInt,
     Agg::SumFloat,
     Agg::MaxFloat,
+    Agg::Moments,
 ];
 
 /// The integer column has no NULLs: COUNT(*) and its SUM, MIN and MAX count alike.
-const SHARED: [bool; 6] = [true, true, true, true, false, false];
+const SHARED: [bool; 7] = [true, true, true, true, false, false, false];
 
 /// A partial row of `count` values of `v`, every state empty when `count` is 0.
 fn partial(count: u64, v: i64) -> Vec<u64> {
@@ -27,6 +29,12 @@ fn partial(count: u64, v: i64) -> Vec<u64> {
     for (a, value) in [(4, v as f64 * n as f64), (5, v as f64)] {
         write_at(&AGGS, &mut row, a, State::Float { count: n, value }).unwrap();
     }
+    let moments = Moments {
+        count: n,
+        mean: v as f64,
+        squares: 0.0,
+    };
+    write_at(&AGGS, &mut row, 6, State::Moments(moments)).unwrap();
     row
 }
 
@@ -90,12 +98,15 @@ fn widths_are_the_narrowest_that_hold_a_value() {
 #[test]
 fn integer_aggregates_that_count_alike_share_one_count() {
     let unshared = Layout::new(&AGGS, &[]);
-    // COUNT, then SUM, MIN and MAX each a count and a value, then two float states.
-    assert_eq!(unshared.group_bytes(Widths::Narrowest), 7 + 2 * 16);
-    assert_eq!(unshared.group_bytes(Widths::Widest), 8 + 3 * 24 + 2 * 16);
+    // COUNT, then SUM, MIN and MAX each a count and a value, then two float states and a variance's.
+    assert_eq!(unshared.group_bytes(Widths::Narrowest), 7 + 2 * 16 + 24);
+    assert_eq!(
+        unshared.group_bytes(Widths::Widest),
+        8 + 3 * 24 + 2 * 16 + 24
+    );
     let shared = Layout::new(&AGGS, &SHARED);
-    assert_eq!(shared.group_bytes(Widths::Narrowest), 4 + 2 * 16);
-    assert_eq!(shared.group_bytes(Widths::Widest), 8 + 3 * 16 + 2 * 16);
+    assert_eq!(shared.group_bytes(Widths::Narrowest), 4 + 2 * 16 + 24);
+    assert_eq!(shared.group_bytes(Widths::Widest), 8 + 3 * 16 + 2 * 16 + 24);
     // One aggregate alone keeps its count.
     let one = Layout::new(&[Agg::SumInt, Agg::SumFloat], &[true, false]);
     assert_eq!(one.group_bytes(Widths::Narrowest), 2 + 16);
@@ -144,11 +155,12 @@ fn a_merge_stops_where_a_column_must_widen_and_resumes_there_once() {
         }
         assert_eq!(rows_of(&c, groups), oracle(groups, &rows));
         // Counts reach two bytes, sums sixteen, MIN and MAX eight, each column straight to the
-        // width it needs; the float states are two words.
+        // width it needs; the float states are two words, and the
+        // variance's three.
         let counts = c.layout.ops.iter().filter(|&&op| op == Op::Count).count();
         assert_eq!(
             c.group_bytes(),
-            2 * counts + 16 + 8 + 8 + 2 * 16,
+            2 * counts + 16 + 8 + 8 + 2 * 16 + 24,
             "seed {seed}"
         );
         assert!(widened >= counts + 3, "{widened} widenings");
@@ -330,7 +342,7 @@ fn first_count(c: &Columns) -> u64 {
 #[test]
 fn a_record_holds_each_column_at_its_width_and_reads_back_as_its_row() {
     let mut rng = Rng::new(41);
-    for (case, shared) in [[false; 6], SHARED].into_iter().enumerate() {
+    for (case, shared) in [[false; 7], SHARED].into_iter().enumerate() {
         let layout = Layout::new(&AGGS, &shared);
         for round in 0..40 {
             // Counts and values of every width, empty states among them.
@@ -383,7 +395,7 @@ fn a_record_holds_each_column_at_its_width_and_reads_back_as_its_row() {
 #[test]
 fn rows_put_a_column_at_a_time_are_each_groups_merged_row() {
     let mut rng = Rng::new(47);
-    for shared in [[false; 6], SHARED] {
+    for shared in [[false; 7], SHARED] {
         let layout = Layout::new(&AGGS, &shared);
         let (groups, rw) = (30, row_words(&AGGS));
         let mut c = Columns::new(&layout, groups, Widths::Narrowest).unwrap();
@@ -426,7 +438,7 @@ fn rows_put_a_column_at_a_time_are_each_groups_merged_row() {
 #[test]
 fn a_gathered_column_holds_what_each_groups_states_put_there() {
     let mut rng = Rng::new(43);
-    for shared in [[false; 6], SHARED] {
+    for shared in [[false; 7], SHARED] {
         let layout = Layout::new(&AGGS, &shared);
         let groups = 40;
         let mut c = Columns::new(&layout, groups, Widths::Narrowest).unwrap();
@@ -469,12 +481,13 @@ fn a_gathered_column_holds_what_each_groups_states_put_there() {
 
 #[test]
 fn a_header_gives_back_only_widths_its_columns_take() {
-    // Columns: the shared count, SUM, MIN and MAX's values, and the two float states' words.
+    // Columns: the shared count, SUM, MIN and MAX's values, the two float states' words
+    // and the variance's.
     let layout = Layout::new(&AGGS, &SHARED);
-    let widths = [2, 16, 1, 4, 16, 16];
-    let mut description = vec![0; 12];
+    let widths = [2, 16, 1, 4, 16, 16, 24];
+    let mut description = vec![0; 14];
     layout.describe(&widths, &mut description);
-    let mut got = [0; 6];
+    let mut got = [0; 7];
     assert!(layout.described(&description, &mut got));
     assert_eq!(got, widths);
     let bad = [

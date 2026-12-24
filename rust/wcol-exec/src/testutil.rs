@@ -475,6 +475,7 @@ fn stat_of(g: Agg, w: &[u64], sketches: &[u8]) -> Stat {
     let mut stat = Stat::default();
     match agg::read(g, w) {
         State::Count(count) => stat.count = count,
+        State::Moments(moments) => stat.count = moments.count,
         State::Int { count, value } => {
             stat.count = count;
             if count > 0 {

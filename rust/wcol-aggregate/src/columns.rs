@@ -1,5 +1,5 @@
 //! A table's aggregate states as columns: each aggregate's count, an integer SUM, MIN or MAX's
-//! value, and a float or held state as the two words a row holds it in. Every group's value of
+//! value, and a float or held state as the words a row holds it in. Every group's value of
 //! a column is at that column's one width. An integer column of a reducer's table opens at one
 //! byte and widens, on its own, to the narrowest width that holds what it must take: widths
 //! belong to columns, not to groups. Integer aggregates the plan proves count exactly
@@ -37,7 +37,7 @@ enum Op {
     Sum,
     Min,
     Max,
-    /// A float or held state: two words a group, as a row holds them.
+    /// A float or held state: its words a group, as a row holds them.
     Words(Agg),
 }
 
@@ -51,11 +51,12 @@ impl Op {
     }
 
     /// The bytes a group of a column of this kind can take, narrowest first: a count's widest
-    /// holds [`MAX_COUNT`], a value's every `i128`, and a float state or sketch is two words.
+    /// holds [`MAX_COUNT`], a value's every `i128`, and a float or held state is its words.
     fn widths(self) -> &'static [u8] {
         match self {
             Op::Count => &[1, 2, 4, 8],
             Op::Sum | Op::Min | Op::Max => &[1, 2, 4, 8, 16],
+            Op::Words(Agg::Moments) => &[24],
             Op::Words(_) => &[16],
         }
     }
@@ -148,6 +149,7 @@ impl Layout {
                 Agg::SumFloat
                 | Agg::MinFloat
                 | Agg::MaxFloat
+                | Agg::Moments
                 | Agg::Sketch
                 | Agg::MinText
                 | Agg::MaxText => {
@@ -429,8 +431,11 @@ fn value_bytes<T>(_: &[T]) -> usize {
 #[derive(Debug)]
 enum Store {
     Values(Values),
-    /// Two words a group.
-    Words(Vec<u64>),
+    /// `each` words a group.
+    Words {
+        words: Vec<u64>,
+        each: usize,
+    },
 }
 
 impl Store {
@@ -438,21 +443,21 @@ impl Store {
     fn width(&self) -> usize {
         match self {
             Store::Values(v) => v.width(),
-            Store::Words(_) => 16,
+            Store::Words { each, .. } => 8 * each,
         }
     }
 
     fn allocated(&self) -> usize {
         match self {
             Store::Values(v) => each!(v, v => v.capacity()) * v.width(),
-            Store::Words(w) => w.capacity() * 8,
+            Store::Words { words, .. } => words.capacity() * 8,
         }
     }
 
     fn int(&self, id: usize) -> i128 {
         match self {
             Store::Values(v) => v.get(id),
-            Store::Words(w) => i128::from(w[2 * id]),
+            Store::Words { words, each } => i128::from(words[each * id]),
         }
     }
 }
@@ -527,8 +532,8 @@ impl<'a> Partials<'a> {
         self.words[rows.start * self.rw..rows.end * self.rw].chunks_exact(self.rw)
     }
 
-    fn state(&self, i: usize, w: usize) -> &[u64] {
-        &self.words[i * self.rw + w..][..2]
+    fn state(&self, i: usize, w: usize, words: usize) -> &[u64] {
+        &self.words[i * self.rw + w..][..words]
     }
 }
 
@@ -610,9 +615,14 @@ impl Columns {
     /// Columns of `layout` at `widths`, with room for `groups`.
     pub(crate) fn new(layout: &Layout, groups: usize, widths: Widths) -> Result<Self, ConfigError> {
         let store = |op: Op| match op {
-            Op::Words(_) => Ok(Store::Words(vec_with(
-                groups.checked_mul(2).ok_or(ConfigError::TooLarge)?,
-            )?)),
+            Op::Words(agg) => Ok(Store::Words {
+                words: vec_with(
+                    groups
+                        .checked_mul(agg.words())
+                        .ok_or(ConfigError::TooLarge)?,
+                )?,
+                each: agg.words(),
+            }),
             _ => Ok(Store::Values(Values::new(op, width(op, widths), groups)?)),
         };
         let mut stores = vec_with(layout.ops.len())?;
@@ -630,7 +640,10 @@ impl Columns {
         for store in &mut self.stores {
             *store = match store {
                 Store::Values(v) => Store::Values(v.emptied()),
-                Store::Words(_) => Store::Words(Vec::new()),
+                &mut Store::Words { each, .. } => Store::Words {
+                    words: Vec::new(),
+                    each,
+                },
             };
         }
     }
@@ -672,7 +685,7 @@ impl Columns {
         for (store, &op) in self.stores.iter_mut().zip(&self.layout.ops) {
             match store {
                 Store::Values(v) => each!(v, v => v.resize(len, Value::identity(op))),
-                Store::Words(w) => w.resize(2 * len, 0),
+                Store::Words { words, each } => words.resize(*each * len, 0),
             }
         }
     }
@@ -683,7 +696,7 @@ impl Columns {
         for (store, &op) in self.stores.iter_mut().zip(&self.layout.ops) {
             match store {
                 Store::Values(v) => each!(v, v => v[ids.clone()].fill(Value::identity(op))),
-                Store::Words(w) => w[2 * ids.start..2 * ids.end].fill(0),
+                Store::Words { words, each } => words[*each * ids.start..*each * ids.end].fill(0),
             }
         }
     }
@@ -727,7 +740,7 @@ impl Columns {
         for store in &mut self.stores {
             match store {
                 Store::Values(v) => each!(v, v => v.truncate(len)),
-                Store::Words(w) => w.truncate(2 * len),
+                Store::Words { words, each } => words.truncate(*each * len),
             }
         }
     }
@@ -737,7 +750,10 @@ impl Columns {
         for store in &mut self.stores {
             match store {
                 Store::Values(v) => each!(v, v => regrow(v, groups)?),
-                Store::Words(w) => regrow(w, groups.checked_mul(2).ok_or(ConfigError::TooLarge)?)?,
+                Store::Words { words, each } => regrow(
+                    words,
+                    groups.checked_mul(*each).ok_or(ConfigError::TooLarge)?,
+                )?,
             }
         }
         Ok(())
@@ -753,9 +769,9 @@ impl Columns {
                         v[kept] = v[id as usize];
                     }
                 }),
-                Store::Words(w) => {
+                Store::Words { words, each } => {
                     for (kept, &id) in ids.iter().enumerate() {
-                        w.copy_within(at_words(id as usize), 2 * kept);
+                        words.copy_within(at_words(id as usize, *each), *each * kept);
                     }
                 }
             }
@@ -789,11 +805,14 @@ impl Columns {
                 Place::Count(c) => (c, None),
                 Place::Int { count, value } => (count, Some(value)),
                 Place::Words(c) => {
-                    let Store::Words(words) = &s[c] else { continue };
+                    let Store::Words { words, each } = &s[c] else {
+                        continue;
+                    };
                     for (k, id) in ids.clone().enumerate() {
-                        let state = &words[at_words(id as usize)];
-                        out.set(k * rw + w, state[0]);
-                        out.set(k * rw + w + 1, state[1]);
+                        let state = &words[at_words(id as usize, *each)];
+                        for (i, &word) in state.iter().enumerate() {
+                            out.set(k * rw + w + i, word);
+                        }
                     }
                     continue;
                 }
@@ -833,11 +852,12 @@ impl Columns {
         match (&self.stores[c], count) {
             (Store::Values(v), None) => each!(v, v => gather(v, ids, out)),
             (Store::Values(v), Some(count)) => each!(v, v => gather_seen(v, count, ids, out)),
-            (Store::Words(w), _) => {
-                for (to, &id) in out.chunks_exact_mut(16).zip(ids) {
-                    let words = &w[at_words(id as usize)];
-                    to[..8].copy_from_slice(&words[0].to_le_bytes());
-                    to[8..].copy_from_slice(&words[1].to_le_bytes());
+            (Store::Words { words, each }, _) => {
+                for (to, &id) in out.chunks_exact_mut(8 * each).zip(ids) {
+                    let state = &words[at_words(id as usize, *each)];
+                    for (to, word) in to.chunks_exact_mut(8).zip(state) {
+                        to.copy_from_slice(&word.to_le_bytes());
+                    }
                 }
             }
         }
@@ -853,8 +873,8 @@ impl Columns {
                     f(id, x.get() as u64);
                 }
             }),
-            Store::Words(w) => {
-                for (id, x) in w[..2 * n].chunks_exact(2).enumerate() {
+            Store::Words { words, each } => {
+                for (id, x) in words[..each * n].chunks_exact(*each).enumerate() {
                     f(id, x[0]);
                 }
             }
@@ -993,7 +1013,7 @@ impl Columns {
             let kind = match agg {
                 Agg::Count => &mut states.count,
                 Agg::SumInt => &mut states.sum_int,
-                Agg::SumFloat => &mut states.sum_float,
+                Agg::SumFloat | Agg::Moments => &mut states.sum_float,
                 Agg::MinInt | Agg::MaxInt => &mut states.min_max_int,
                 Agg::MinFloat | Agg::MaxFloat => &mut states.min_max_float,
                 Agg::Sketch => &mut states.sketch,
@@ -1039,10 +1059,11 @@ impl Columns {
             .each()
             .flat_map(|(g, rows)| runs.kept_rows(rows).map(move |i| (i, g)));
         for (i, g) in kept {
-            let at = at_words(g);
+            // A held state is two words: its count and its slot.
+            let at = at_words(g, 2);
             let (mut growth, mut most) = (0, 0);
             for (c, _, kind, input) in held() {
-                let Store::Words(words) = &stores[c] else {
+                let Store::Words { words, .. } = &stores[c] else {
                     continue;
                 };
                 let w = &words[at.clone()];
@@ -1073,7 +1094,8 @@ impl Columns {
             }
             if growth + most > arena::room(arena) {
                 for (c, agg, _, input) in held() {
-                    let (Some(v), Store::Words(words)) = (text(agg, input, i)?, &stores[c]) else {
+                    let (Some(v), Store::Words { words, .. }) = (text(agg, input, i)?, &stores[c])
+                    else {
                         continue;
                     };
                     growth += agg::text_growth(agg, &words[at.clone()], arena, v);
@@ -1083,7 +1105,7 @@ impl Columns {
                 }
             }
             for (c, agg, kind, input) in held() {
-                let Store::Words(words) = &mut stores[c] else {
+                let Store::Words { words, .. } = &mut stores[c] else {
                     continue;
                 };
                 let w = &mut words[at.clone()];
@@ -1140,13 +1162,14 @@ impl Columns {
             for (a, (&agg, &(input, offset))) in aggs.iter().zip(inputs).enumerate() {
                 let floats = |rows: &mut [u64], value: &dyn Fn(usize) -> f64, present| {
                     let k = f64::from(offset);
-                    agg::floats(agg, rows, at_words, runs, present, |i| value(i) + k)
+                    let at = |g| at_words(g, agg.words());
+                    agg::floats(agg, rows, at, runs, present, |i| value(i) + k)
                 };
                 let sharing = || (a..aggs.len()).filter(|&b| shares(b, input));
                 match layout.places[a] {
                     Place::Words(_) if agg.held().is_some() => {}
                     Place::Words(c) => {
-                        let Store::Words(rows) = &mut stores[c] else {
+                        let Store::Words { words: rows, .. } = &mut stores[c] else {
                             return Err(AggError::Mismatch);
                         };
                         match input {
@@ -1198,8 +1221,8 @@ impl Columns {
                 let s = &rows[id * rw + layout.at[a]..];
                 let (count, value) = match place {
                     Place::Words(w) => {
-                        if let Store::Words(words) = &mut c.stores[w] {
-                            words[at_words(id)].copy_from_slice(&s[..2]);
+                        if let Store::Words { words, each } = &mut c.stores[w] {
+                            words[at_words(id, *each)].copy_from_slice(&s[..*each]);
                         }
                         continue;
                     }
@@ -1254,8 +1277,9 @@ fn text<'a>(agg: Agg, input: Input<'a>, i: usize) -> Result<Option<&'a [u8]>, Ag
     }
 }
 
-fn at_words(g: usize) -> Range<usize> {
-    2 * g..2 * g + 2
+/// Group `g`'s words in a column of `each` a group.
+fn at_words(g: usize, each: usize) -> Range<usize> {
+    each * g..each * g + each
 }
 
 /// `Unproven` unless every aggregate sharing a count counts each of `n` rows as the first does.
@@ -1306,13 +1330,12 @@ fn merge_words(
         return Ok(end);
     }
     for (i, &id) in ids[..end].iter().enumerate() {
-        let at = at_words(id as usize);
         let mut growth = 0;
         for (c, agg, w) in words() {
-            let (Store::Words(d), s) = (&stores[c], p.state(i, w)) else {
+            let (Store::Words { words, each }, s) = (&stores[c], p.state(i, w, agg.words())) else {
                 continue;
             };
-            let d = &d[at.clone()];
+            let d = &words[at_words(id as usize, *each)];
             agg::check(agg, d, s)?;
             growth += agg::held_growth(agg, d, arena, s, sketches);
         }
@@ -1320,10 +1343,11 @@ fn merge_words(
             return Ok(i);
         }
         for (c, agg, w) in words() {
-            let (Store::Words(d), s) = (&mut stores[c], p.state(i, w)) else {
+            let (Store::Words { words, each }, s) = (&mut stores[c], p.state(i, w, agg.words()))
+            else {
                 continue;
             };
-            let d = &mut d[at.clone()];
+            let d = &mut words[at_words(id as usize, *each)];
             match agg.held() {
                 Some(_) => agg::apply_held(agg, d, arena, s, sketches),
                 None => agg::apply(agg, d, s),
@@ -1376,6 +1400,7 @@ fn apply_folds(
         Agg::SumFloat
         | Agg::MinFloat
         | Agg::MaxFloat
+        | Agg::Moments
         | Agg::Sketch
         | Agg::MinText
         | Agg::MaxText => Err(AggError::Mismatch),

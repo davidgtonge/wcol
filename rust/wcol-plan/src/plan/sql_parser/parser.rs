@@ -4,6 +4,7 @@ use super::fold::is_number;
 use super::walk::size;
 use super::*;
 use std::borrow::Cow;
+use wcol_exec::program::types::Spread;
 use wcol_predicate::CmpOp;
 
 /// SQL arrives over HTTP, and the parser and planner recurse over the tree, so input size,
@@ -1103,6 +1104,10 @@ impl<'a> Parser<'a> {
                     return Ok(Expr::Cast { expr, to });
                 }
                 if self.cur.kind == TokKind::LParen {
+                    if let Some((name, spread)) = spread_named(id) {
+                        let aggregate = self.parse_aggregated(AggFn::Spread(spread, name))?;
+                        return self.parse_over(aggregate);
+                    }
                     self.bump()?;
                     let call = self.parse_call(id)?;
                     self.expect(TokKind::RParen)?;
@@ -1204,6 +1209,11 @@ impl<'a> Parser<'a> {
             }
         };
         self.bump()?;
+        self.parse_aggregated(func)
+    }
+
+    /// The rest of a call of `func`, from its parenthesis.
+    fn parse_aggregated(&mut self, func: AggFn) -> PResult<Expr<'a>> {
         self.expect(TokKind::LParen)?;
 
         let distinct = self.eat(TokKind::KwDistinct)?;
@@ -1578,4 +1588,18 @@ fn string_value(lex: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(inner)
     }
+}
+
+/// The variance or standard deviation `name` calls, if it is one, and its name in lower case.
+fn spread_named(name: Ident<'_>) -> Option<(&'static str, Spread)> {
+    [
+        ("stddev", Spread::StddevSamp),
+        ("stddev_samp", Spread::StddevSamp),
+        ("stddev_pop", Spread::StddevPop),
+        ("variance", Spread::VarSamp),
+        ("var_samp", Spread::VarSamp),
+        ("var_pop", Spread::VarPop),
+    ]
+    .into_iter()
+    .find(|(spread, _)| name.0.eq_ignore_ascii_case(spread))
 }

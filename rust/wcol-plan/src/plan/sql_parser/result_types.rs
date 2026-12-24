@@ -243,7 +243,7 @@ impl<'a> Scope<'_, 'a> {
             Expr::Agg { func, arg, .. } => match func {
                 AggFn::Count | AggFn::ApproxDistinct => Int53,
                 AggFn::Sum => return Ok(self.of(arg)?.map(sum)),
-                AggFn::Avg => Float64,
+                AggFn::Avg | AggFn::Spread(..) => Float64,
                 AggFn::Min | AggFn::Max => return self.of(arg),
             },
             Expr::Window(window) => return self.of(&window.function),

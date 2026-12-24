@@ -533,7 +533,7 @@ impl Bytes {
 }
 
 /// Live bytes of aggregate state rows, by kind: [`crate::agg::Agg::words`] words a group each.
-/// AVG is a SUM, which carries its count.
+/// AVG is a SUM, which carries its count, and a variance's state counts as a float SUM's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct States {
     pub count: u64,

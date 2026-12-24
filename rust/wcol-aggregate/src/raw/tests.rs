@@ -149,6 +149,14 @@ fn a_raw_row_decodes_to_the_states_the_combiner_folds_it_into() {
             },
             0,
         ),
+        (
+            Agg::Moments,
+            Input::Float {
+                values: FloatRows::F64(&f64s),
+                present: &some_null,
+            },
+            1,
+        ),
     ];
     let aggs: Vec<Agg> = cases.iter().map(|c| c.0).collect();
     let inputs: Vec<(Input, i8)> = cases.iter().map(|c| (c.1, c.2)).collect();

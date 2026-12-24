@@ -54,7 +54,8 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     rows: [
       ["<code>COUNT</code>, <code>SUM</code>, <code>AVG</code>, <code>MIN</code>, <code>MAX</code>, and <code>FILTER (WHERE …)</code>", EVERYWHERE],
       ["<code>COUNT(DISTINCT x)</code> and, of numbers, <code>APPROX_COUNT_DISTINCT</code>", EVERYWHERE, "In the browser, <code>COUNT(DISTINCT x)</code> of one column a query."],
-      ["Medians, percentiles, <code>STDDEV</code>, <code>STRING_AGG</code>", NOWHERE],
+      ["<code>STDDEV</code> and <code>VARIANCE</code>, of a sample or of all", EVERYWHERE, "Not as window functions."],
+      ["Medians, percentiles, <code>STRING_AGG</code>", NOWHERE],
     ],
   },
   {

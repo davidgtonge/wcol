@@ -476,6 +476,8 @@ pub enum AggFn {
     Min,
     Max,
     ApproxDistinct,
+    /// A variance or standard deviation, and its name as written: STDDEV is STDDEV_SAMP.
+    Spread(Spread, &'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -489,6 +491,7 @@ pub enum BinOp {
     Concat,
 }
 
+use wcol_exec::program::types::Spread;
 use wcol_predicate::CmpOp;
 
 #[derive(Debug, Clone, PartialEq)]

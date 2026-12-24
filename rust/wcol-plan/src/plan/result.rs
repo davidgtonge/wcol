@@ -312,7 +312,7 @@ pub fn export_steps(
                 | AggKind::Count
                 | AggKind::CountDistinct
                 | AggKind::ApproxDistinct => (INT64, 0, false),
-                AggKind::Avg => (DOUBLE, 0, true),
+                AggKind::Avg | AggKind::Spread(_) => (DOUBLE, 0, true),
                 AggKind::Sum | AggKind::Min | AggKind::Max => {
                     let column = agg.column.ok_or("aggregate has no column")?;
                     let source = leaf(column)?;
@@ -360,7 +360,7 @@ fn floats(operand: Operand, merge: &Merge, catalog: &[CatalogColumn]) -> bool {
         Operand::Key(at) => float(aggregate.group_by.get(at as usize).copied()),
         Operand::Aggregate(at) => {
             (aggregate.aggregates.get(at as usize)).is_some_and(|agg| match agg.kind {
-                AggKind::Avg => true,
+                AggKind::Avg | AggKind::Spread(_) => true,
                 AggKind::Sum | AggKind::Min | AggKind::Max => float(agg.column),
                 AggKind::Count
                 | AggKind::CountStar

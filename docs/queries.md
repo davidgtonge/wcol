@@ -207,7 +207,7 @@ WCOL refuses the SQL on the left. The SQL on the right gives the same answer.
 | `COUNT(DISTINCT (OS, UserAgent)) FROM hits` | `COUNT(*) FROM (SELECT DISTINCT OS, UserAgent FROM hits) AS pairs` |
 | `RegionID, COUNT(*) FROM hits GROUP BY ALL` | `RegionID, COUNT(*) FROM hits GROUP BY RegionID` |
 
-Some things have no other way to write them yet: medians and percentiles, `STDDEV`, `STRING_AGG`, `INTERVAL`, `PIVOT` and recursive queries.
+Some things have no other way to write them yet: medians and percentiles, `STRING_AGG`, `INTERVAL`, `PIVOT` and recursive queries.
 
 ## Differences from DuckDB
 

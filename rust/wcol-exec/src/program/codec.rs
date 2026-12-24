@@ -5,7 +5,9 @@
 //! predicate has one encoding.
 
 use super::stream_program::{encode_catalog, PlanCursor};
-use super::types::{AggExpr, AggKind, Frame, Pick, SortKey, SortTarget, Window, WindowFunction};
+use super::types::{
+    AggExpr, AggKind, Frame, Pick, SortKey, SortTarget, Spread, Window, WindowFunction,
+};
 use wcol_aggregate::CountBound;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
@@ -341,6 +343,10 @@ pub fn encode_agg_kind(kind: AggKind, out: &mut Vec<u8>) {
         AggKind::Max => 6,
         AggKind::CountDistinct => 7,
         AggKind::ApproxDistinct => 8,
+        AggKind::Spread(Spread::VarPop) => 9,
+        AggKind::Spread(Spread::VarSamp) => 10,
+        AggKind::Spread(Spread::StddevPop) => 11,
+        AggKind::Spread(Spread::StddevSamp) => 12,
     });
 }
 
@@ -356,6 +362,10 @@ pub fn decode_agg_kind(cur: &mut &[u8]) -> Result<AggKind, LogicalWireError> {
         6 => AggKind::Max,
         7 => AggKind::CountDistinct,
         8 => AggKind::ApproxDistinct,
+        9 => AggKind::Spread(Spread::VarPop),
+        10 => AggKind::Spread(Spread::VarSamp),
+        11 => AggKind::Spread(Spread::StddevPop),
+        12 => AggKind::Spread(Spread::StddevSamp),
         _ => return Err(LogicalWireError::UnknownTag),
     })
 }

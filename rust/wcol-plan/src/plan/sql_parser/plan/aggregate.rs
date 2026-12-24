@@ -9,7 +9,8 @@ use super::{Column, Columns, PlanError, TYPED};
 use crate::plan::sql_parser::walk::children;
 use crate::plan::sql_parser::{AggFn, BinOp, Expr, Ident};
 use wcol_aggregate::CountBound;
-use wcol_exec::program::compute::CastTo;
+use wcol_data::catalog::ColumnKind;
+use wcol_exec::program::compute::{CastTo, Type};
 use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind, GroupValue, Operand, ValueOp};
 use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::{CmpOp, Literal};
@@ -293,6 +294,13 @@ fn aggregate_of(
             offset: 0,
         });
     }
+    if let AggFn::Spread(spread, _) = func {
+        return Ok(AggExpr {
+            column: Some(doubles(arg, cols)?),
+            kind: AggKind::Spread(spread),
+            offset: 0,
+        });
+    }
     let (column, offset) =
         agg_arg(arg, cols)?.ok_or(PlanError::Unsupported("aggregate argument is not a column"))?;
     let kind = if distinct && matches!(func, AggFn::Count) {
@@ -304,7 +312,9 @@ fn aggregate_of(
     match (cols.print(column), kind) {
         (Print::Plain, _) => {}
         (Print::Decimal { .. }, _) | (_, AggKind::Min | AggKind::Max) => {}
-        (_, AggKind::Sum | AggKind::Avg) => return Err(PlanError::Unsupported(TYPED)),
+        (_, AggKind::Sum | AggKind::Avg | AggKind::Spread(_)) => {
+            return Err(PlanError::Unsupported(TYPED))
+        }
         (_, AggKind::Count | AggKind::CountDistinct | AggKind::CountStar) => {}
         (_, AggKind::ApproxDistinct) => {}
     }
@@ -316,6 +326,24 @@ fn aggregate_of(
     })
 }
 
+/// The column of `arg`'s values as floats, which a variance is of: any other number is cast.
+fn doubles(arg: &Expr<'_>, cols: &mut Columns<'_, '_>) -> Result<u32, PlanError> {
+    let column = cols.resolve(arg)?;
+    if cols.kind(column) != Some(ColumnKind::Number) {
+        return Err(PlanError::Unsupported(
+            "STDDEV or VARIANCE of what is not a number",
+        ));
+    }
+    match (cols.print(column), cols.ty(column)) {
+        (Print::Plain, Some(Type::Float)) => Ok(column),
+        (Print::Plain | Print::Decimal { .. }, _) => cols.resolve(&Expr::Cast {
+            expr: Box::new(arg.clone()),
+            to: Ident("DOUBLE"),
+        }),
+        _ => Err(PlanError::Unsupported(TYPED)),
+    }
+}
+
 fn agg_kind(func: AggFn) -> AggKind {
     match func {
         AggFn::Count => AggKind::Count,
@@ -324,6 +352,7 @@ fn agg_kind(func: AggFn) -> AggKind {
         AggFn::Min => AggKind::Min,
         AggFn::Max => AggKind::Max,
         AggFn::ApproxDistinct => AggKind::ApproxDistinct,
+        AggFn::Spread(spread, _) => AggKind::Spread(spread),
     }
 }
 

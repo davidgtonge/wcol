@@ -153,6 +153,7 @@ fn summarize(query: Query, bytes: &[u8]) -> Summary {
                         let word = match agg {
                             _ if s.count == 0 => 0,
                             Agg::Count => 0,
+                            Agg::Moments => unreachable!("no variance here"),
                             Agg::SumInt => s.sum_i,
                             Agg::MinInt => s.min_i,
                             Agg::MaxInt => s.max_i,

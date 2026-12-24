@@ -1,4 +1,4 @@
-/** The measurements in docs/results that the site shows: the newest CI run against DuckDB, and the grid of all three engines on one machine. */
+/** The measurements in docs/results that the site shows: the newest CI run against DuckDB, the grid of all three engines on one machine, and ClickBench's published results. */
 
 import fs from "node:fs";
 import path from "node:path";
@@ -63,7 +63,7 @@ export function latestRun(dir: string): { x86: BenchRun; arm: BenchRun } {
   return { x86: runOf(newest.file, "x86-64", newest.rows), arm: runOf(newest.file, "arm64", newest.rows) };
 }
 
-const geomean = (ratios: readonly number[]) => Math.exp(ratios.reduce((sum, ratio) => sum + Math.log(ratio), 0) / ratios.length);
+export const geomean = (ratios: readonly number[]) => Math.exp(ratios.reduce((sum, ratio) => sum + Math.log(ratio), 0) / ratios.length);
 
 export const meanRatio = (rows: readonly BenchRow[]): number => geomean(rows.map((row) => row.ratio));
 
@@ -154,6 +154,40 @@ export function readGrid(file: string): Grid {
     };
   });
   return { machine: rows[0]!.machine, cells };
+}
+
+/** How many times faster WCOL is than another engine on one of ClickBench's machines, in its published results. */
+export type Published = {
+  /** ClickBench's commit with the results. */
+  readonly commit: string;
+  readonly machine: string;
+  readonly vcpus: number;
+  readonly memoryMib: number;
+  readonly wcolDate: string;
+  readonly against: Exclude<Engine, "wcol">;
+  readonly againstDate: string;
+  readonly hot: number;
+  readonly cold: number;
+};
+
+/** The columns that clickbench-csv.ts writes. */
+type PublishedColumn = "clickbench_commit" | "machine" | "vcpus" | "memory_gib" | "wcol_date" | "against" | "against_date" | "hot_times_faster" | "cold_times_faster";
+
+/** The home and Benchmarks pages say that WCOL is faster than DuckDB on every machine, so no other results are read. */
+export function readPublished(file: string): Published[] {
+  const published = parseCsv<PublishedColumn>(fs.readFileSync(file, "utf8")).map((row) => ({
+    commit: row.clickbench_commit,
+    machine: row.machine,
+    vcpus: Number(row.vcpus),
+    memoryMib: Number(row.memory_gib) * 1024,
+    wcolDate: row.wcol_date,
+    against: row.against as Published["against"],
+    againstDate: row.against_date,
+    hot: Number(row.hot_times_faster),
+    cold: Number(row.cold_times_faster),
+  }));
+  if (published.some(({ against, hot, cold }) => against === "duckdb" && Math.min(hot, cold) <= 1)) throw new Error("WCOL is no longer faster than DuckDB on all of ClickBench's machines: change the text on it");
+  return published;
 }
 
 export const memoryName = (mib: number) => (mib < 1024 ? `${mib} MiB` : `${mib / 1024} GiB`);

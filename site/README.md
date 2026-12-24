@@ -1,6 +1,6 @@
 # The website
 
-Published at https://wcol.dev/. The text of the home page is in `home.ts`, of How it works in `pages.ts`, and of Benchmarks in `benchmarks.ts`, with its charts in `charts.ts`. The numbers come from `docs/results` (`results.ts`): against DuckDB from the newest `ci-full-hits-<commit>.csv`, and with other amounts of memory and cores from `scaling-grid.csv`. The older 1 GiB and ClickHouse results are written into the text, each with a link to its source. The playground is the browser demo in `src/browser`.
+Published at https://wcol.dev/. The text of the home page is in `home.ts`, of How it works in `pages.ts`, and of Benchmarks in `benchmarks.ts`, with its charts in `charts.ts`. The numbers come from `docs/results` (`results.ts`): against DuckDB from the newest `ci-full-hits-<commit>.csv`, with other amounts of memory and cores from `scaling-grid.csv`, and in ClickBench's published results from `clickbench-published.csv`. The older 1 GiB and ClickHouse results are written into the text, each with a link to its source. The playground is the browser demo in `src/browser`.
 
 The Docs pages are Markdown files in `docs/`, which `docs.ts` draws with [marked](https://marked.js.org) and lists in their order; GitHub shows the same files. What each host runs is in `features.ts`. The Security page is in `security.ts`, and its dependencies come from `Cargo.lock`. Where a query or a command has its answer under it, the answer is what it printed. `tests/docs-examples.test.ts` runs them all, and `npx tsx scripts/docs-examples.ts` writes the answers anew. The other commands are not run: read them again when an install or a deploy changes.
 
@@ -27,6 +27,12 @@ npx tsx site/bench-csv.ts <run id>        # a bench.yml run on main, with 12 GiB
 ```
 
 This writes a new CSV, which the next build uses.
+
+```bash
+npx tsx site/clickbench-csv.ts <commit>   # of ClickHouse/ClickBench
+```
+
+This works out how WCOL compares in ClickBench's published results at that commit, by ClickBench's scoring.
 
 The numbers for one machine come from the resource matrix's runner, which needs a quiet Linux machine and is on the branch `bench-matrix` ([#75](https://github.com/davidgtonge/wcol/pull/75), `docs/matrix.md` there). Run every configuration and engine in one stretch, in a drawn order (`--seed`): the disk's speed differs from day to day, and numbers from two days do not compare. Then write the CSV from the runner's records, the oldest file first:
 

@@ -252,6 +252,7 @@ fn a_streamed_export_keeps_the_schema_types_of_columns_of_nulls() {
         physical,
         type_length: 0,
         logical: Logical::None,
+        field_id: None,
     };
     let parquet = CoordinatorStep::Parquet {
         format: ExportFormat::plain(64),
@@ -721,6 +722,7 @@ fn parquet_query() -> (Query, CoordinatorStep) {
         physical,
         type_length: 0,
         logical: Logical::None,
+        field_id: None,
     };
     let parquet = CoordinatorStep::Parquet {
         format: ExportFormat::plain(2),
@@ -763,6 +765,7 @@ fn a_streamed_shard_export_equals_its_golden() {
         physical: 2,
         type_length: 0,
         logical: Logical::None,
+        field_id: None,
     };
     let parquet = CoordinatorStep::Parquet {
         format: ExportFormat::plain(64),
@@ -1160,6 +1163,7 @@ fn row_parquet_bytes_equal_their_golden() {
         physical: 2,
         type_length: 0,
         logical: Logical::None,
+        field_id: None,
     };
     let parquet = CoordinatorStep::Parquet {
         format: ExportFormat::plain(128),
@@ -1594,6 +1598,7 @@ fn a_row_finaliser_of_no_producers_writes_its_empty_answer() {
             physical: 2,
             type_length: 0,
             logical: Logical::None,
+            field_id: None,
         }],
     };
     let steps = vec![join(), CoordinatorStep::Project(vec![USER]), parquet];

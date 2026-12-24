@@ -137,6 +137,7 @@ fn file(ids: &[u32]) -> Vec<ExportColumn> {
         physical: column.physical,
         type_length: column.type_length,
         logical: column.logical,
+        field_id: None,
     });
     columns.collect()
 }

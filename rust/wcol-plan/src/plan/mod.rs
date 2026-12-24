@@ -7,6 +7,8 @@ mod derived_keys;
 mod distributed;
 pub mod execution_graph;
 pub mod host_ffi;
+#[cfg_attr(not(feature = "iceberg"), path = "no_iceberg_append.rs")]
+pub mod iceberg_append;
 #[cfg(feature = "iceberg")]
 mod iceberg_deletes;
 #[cfg(feature = "iceberg")]

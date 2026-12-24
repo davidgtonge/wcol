@@ -93,6 +93,7 @@ fn export(
         job,
         files: vec![table_file(source, &file)?],
         iceberg: Vec::new(),
+        append: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -492,6 +493,7 @@ fn a_name_taken_meanwhile_is_kept() {
         job,
         files: vec![TableFile::Parquet(footer(&source).unwrap())],
         iceberg: Vec::new(),
+        append: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -692,6 +694,7 @@ fn many_rows() -> Vec<u8> {
         physical: 2,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
+        field_id: None,
     };
     let config = ParquetEncodeConfig {
         max_row_group_rows: ROWS as usize,

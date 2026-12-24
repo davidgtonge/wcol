@@ -116,9 +116,18 @@ fn write_leaf(w: &mut Writer<Bytes>, column: &ParquetSinkColumn) -> Result<(), E
     }
     w.field_i32(3, i32::from(column.optional))?;
     w.field_binary(4, column.name.as_bytes())?;
+    let converted = match column.logical {
+        _ if column.physical == BYTE_ARRAY => Some(UTF8),
+        Logical::Date => Some(DATE),
+        _ => None,
+    };
+    if let Some(converted) = converted {
+        w.field_i32(6, converted)?;
+    }
+    if let Some(id) = column.field_id {
+        w.field_i32(9, id)?;
+    }
     match column.logical {
-        _ if column.physical == BYTE_ARRAY => w.field_i32(6, UTF8),
-        Logical::Date => w.field_i32(6, DATE),
         Logical::Timestamp { unit, utc } => {
             let unit = match unit {
                 TimeUnit::Seconds => return Ok(()),

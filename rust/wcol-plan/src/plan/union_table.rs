@@ -131,6 +131,7 @@ mod tests {
             physical,
             type_length: 0,
             logical: Logical::None,
+            field_id: None,
         };
         (column, Print::Plain)
     }

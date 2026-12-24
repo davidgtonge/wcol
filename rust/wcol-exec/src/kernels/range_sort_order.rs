@@ -316,6 +316,7 @@ fn encode_shard(batch: &OwnedWcolBatch) -> Vec<u8> {
         physical: 2,
         type_length: 0,
         logical: Logical::None,
+        field_id: None,
     };
     let mut enc = ParquetEncode::open_typed(
         vec![column("a"), column("b")],

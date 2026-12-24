@@ -413,6 +413,7 @@ fn rows_go_where_the_plan_sends_them() {
                 physical: INT64,
                 type_length: 0,
                 logical: Logical::None,
+                field_id: None,
             }],
             partition_columns: vec![1],
         }

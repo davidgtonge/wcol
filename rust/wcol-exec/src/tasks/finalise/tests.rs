@@ -88,6 +88,7 @@ fn program() -> FinaliseProgram {
                         physical: 6,
                         type_length: 0,
                         logical: Logical::None,
+                        field_id: None,
                     },
                     ExportColumn {
                         name: "EventDate".into(),
@@ -95,6 +96,7 @@ fn program() -> FinaliseProgram {
                         physical: 1,
                         type_length: 0,
                         logical: Logical::Date,
+                        field_id: None,
                     },
                 ],
             },

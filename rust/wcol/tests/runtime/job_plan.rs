@@ -98,6 +98,7 @@ fn rows_graph(sql: &str) -> ExecutionPlan {
         job: native_job(&[NativeTable::one("t")], sql, 0, PlannerHints::native(None)),
         files: vec![TableFile::Parquet(footer(&hits_subset()))],
         iceberg: Vec::new(),
+        append: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -1111,6 +1112,7 @@ fn full_hits_plans_within_256_mib() {
             job,
             files: vec![TableFile::Parquet(Arc::clone(&footer))],
             iceberg: Vec::new(),
+            append: None,
             min_bytes_per_node: None,
             hash_reducers: None,
         };
@@ -1202,6 +1204,7 @@ fn q23_read_back(
         job,
         files: vec![TableFile::Parquet(Arc::new(footer))],
         iceberg: Vec::new(),
+        append: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -1870,6 +1873,7 @@ fn late_request(file: &[u8], body: &str, nodes: u32) -> PlanRequest {
         job: job_sources(body).unwrap().0,
         files: vec![TableFile::Parquet(footer(file))],
         iceberg: Vec::new(),
+        append: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     }
@@ -2588,6 +2592,7 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
                 job,
                 files: vec![TableFile::Parquet(footer(&file))],
                 iceberg: Vec::new(),
+                append: None,
                 min_bytes_per_node: Some(1),
                 hash_reducers: None,
             })
@@ -3793,6 +3798,7 @@ mod iceberg {
                 .map(|file| TableFile::Parquet(footer(file)))
                 .collect(),
             iceberg: vec![IcebergTable::parse(table.as_bytes()).unwrap()],
+            append: None,
             min_bytes_per_node: None,
             hash_reducers: None,
         };
@@ -4086,7 +4092,10 @@ mod iceberg {
 #[test]
 fn an_iceberg_table_is_refused_without_its_feature() {
     let body = r#"{"sources": {"t": {"iceberg": {"catalog": "c", "namespace": "db", "table": "t"}}}, "sql": "SELECT COUNT(*) FROM t", "output": {"format": "json"}}"#;
-    let refused = job_sources(body).unwrap_err();
-    assert_eq!(refused.class(), ErrorClass::Refused);
-    assert!(refused.to_string().contains("iceberg feature"));
+    let append = r#"{"sources": {"t": {"bucket": "output", "key": "t.parquet"}}, "output": {"format": "iceberg", "iceberg": {"catalog": "c", "namespace": "db", "table": "t"}, "mode": "append"}}"#;
+    for body in [body, append] {
+        let refused = job_sources(body).unwrap_err();
+        assert_eq!(refused.class(), ErrorClass::Refused);
+        assert!(refused.to_string().contains("iceberg feature"));
+    }
 }

@@ -59,6 +59,7 @@ fn answer(tables: &[(&str, &JobTable)], sql: &str, nodes: u32) -> Value {
             .map(|file| TableFile::Parquet(footer(file)))
             .collect(),
         iceberg: (files.len()..tables.len()).map(|_| no_files()).collect(),
+        append: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     };

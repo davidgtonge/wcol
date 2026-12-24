@@ -375,10 +375,9 @@ impl<W> Shared<'_, W> {
         }
     }
 
-    /// Complete task `at`'s growth with the pool's answer.
+    /// Complete task `at`'s growth with the pool's answer, or its spill op that needs no I/O.
     fn answer(&self, state: &mut State<W>, at: usize, ok: bool) {
-        let waited = Duration::ZERO;
-        state.completions[at].push_back(Completion::Spill { ok, waited });
+        state.completions[at].push_back(Completion::answered(ok));
         self.pending[at].store(true, Ordering::Release);
     }
 
@@ -436,6 +435,11 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
                 }
             }
             if outstanding.wakes_no_task() {
+                // Some task is parked: the run is over once none is unfinished, a failed open
+                // fails it, and the pool opens a scan that waits its turn once no other holds
+                // the room ([`Pool::open`]). Were none parked, a pool bug, the run still fails
+                // here, with nothing waiting, where the single-thread executor fails at its
+                // end with a task never run ([`ended`]).
                 let waiting = waiting(&state.tasks);
                 shared.fail(&mut state, NativeError::Stalled { waiting });
                 return;
@@ -707,12 +711,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
     /// The op needs no I/O, so it is done: its task, running, applies the completion at its
     /// next pass, which the op's progress guarantees.
     fn spilled(&mut self, at: usize) {
-        let done = Completion::Spill {
-            ok: true,
-            waited: Duration::ZERO,
-        };
-        self.shared.lock().completions[at].push_back(done);
-        self.shared.pending[at].store(true, Ordering::Release);
+        self.shared.answer(&mut self.shared.lock(), at, true);
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) {

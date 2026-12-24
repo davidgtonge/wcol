@@ -50,13 +50,21 @@ pub(super) struct Floor {
 pub(super) struct ScanFloor {
     /// What it may ask for past its floor.
     pub asks: u64,
-    /// It is in a graph of rows alone: it may wait for others to end before it opens.
-    pub turns: bool,
+    pub turns: Turns,
+}
+
+/// Whether a scan may wait for others to end before it opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Turns {
+    #[default]
+    Never,
+    /// It is in a graph of rows alone.
+    Allowed,
 }
 
 impl Floor {
     fn takes_turns(&self) -> bool {
-        self.scan.is_some_and(|scan| scan.turns)
+        self.scan.is_some_and(|scan| scan.turns == Turns::Allowed)
     }
 
     fn asks(&self) -> u64 {
@@ -424,7 +432,7 @@ mod tests {
     /// A scan's in a graph of rows alone.
     const TURNS: ScanFloor = ScanFloor {
         asks: 0,
-        turns: true,
+        turns: Turns::Allowed,
     };
 
     fn plan(extra_bytes: u64, temporary_bytes: u64) -> GrowPlan {
@@ -552,7 +560,7 @@ mod tests {
         let scan = Floor {
             scan: Some(ScanFloor {
                 asks: 10,
-                turns: false,
+                turns: Turns::Never,
             }),
             ..floor(40, 0)
         };
@@ -607,7 +615,10 @@ mod tests {
     #[test]
     fn rows_that_would_spill_leave_room_for_the_scans() {
         let scan = |asks| Floor {
-            scan: Some(ScanFloor { asks, turns: false }),
+            scan: Some(ScanFloor {
+                asks,
+                turns: Turns::Never,
+            }),
             ..floor(40, 0)
         };
         let rows = |extra| GrowPlan {

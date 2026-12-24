@@ -96,6 +96,16 @@ pub(super) enum Completion {
     Failed(WcolError),
 }
 
+impl Completion {
+    /// A spill op that took no I/O is done, or a growth is answered (`ok`): nothing waited.
+    pub(super) fn answered(ok: bool) -> Self {
+        Self::Spill {
+            ok,
+            waited: Duration::ZERO,
+        }
+    }
+}
+
 /// Run `io`, reading `sources`: the I/O itself, on whichever thread runs it.
 pub(super) fn run_io(sources: &[Source], io: Io) -> Completion {
     match io {

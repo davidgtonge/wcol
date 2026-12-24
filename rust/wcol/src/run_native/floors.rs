@@ -10,7 +10,7 @@ use wcol_exec::transport::port_budget::Slots;
 use wcol_plan::plan::execution_graph::{ExecutionTask, TaskProgram};
 
 use super::io::Io;
-use super::memory::{self, Floor, Pool, ScanFloor, Unsizable};
+use super::memory::{self, Floor, Pool, ScanFloor, Turns, Unsizable};
 use super::wiring::{TaskPorts, Wiring};
 use super::{Executor, NativeError, BUDGET_SHARE, RUN_PARTS};
 
@@ -61,7 +61,7 @@ pub(super) fn reserve(
     executor: Executor,
     budget: u64,
 ) -> Result<(Vec<Vec<u8>>, Pool), NativeError> {
-    let turns = rows_alone(tasks.iter().map(|task| &task.program));
+    let turns = turns(tasks.iter().map(|task| &task.program));
     let floor_of = |at: usize, program: &TaskProgram| {
         task_floor(program, &wiring.tasks[at], wiring.slots[at], turns)
             .map_err(|error| opened(tasks, at, error))
@@ -142,10 +142,13 @@ fn sized_tables(
     })
 }
 
-/// Whether every task of `programs` moves rows and groups none: the scans of such a graph may
-/// take turns for memory ([`Pool::open`]).
-fn rows_alone<'a>(mut programs: impl Iterator<Item = &'a TaskProgram>) -> bool {
-    programs.all(only_rows)
+/// Whether the scans of a graph of `programs` may take turns for memory ([`Pool::open`]): where
+/// every task moves rows and groups none.
+fn turns<'a>(mut programs: impl Iterator<Item = &'a TaskProgram>) -> Turns {
+    match programs.all(only_rows) {
+        true => Turns::Allowed,
+        false => Turns::Never,
+    }
 }
 
 /// Whether `program`'s task moves rows and groups none: a scan, or a finaliser of rows.
@@ -161,7 +164,7 @@ fn only_rows(program: &TaskProgram) -> bool {
 
 /// What sets apart the floor of a scan of `bytes`, in a graph whose scans take `turns` or not:
 /// it may ask for a part of its floor again past it.
-fn scan_floor(bytes: u64, turns: bool) -> ScanFloor {
+fn scan_floor(bytes: u64, turns: Turns) -> ScanFloor {
     ScanFloor {
         asks: bytes / memory::SCAN_ASKS,
         turns,
@@ -235,7 +238,7 @@ fn task_floor(
     program: &TaskProgram,
     ports: &TaskPorts,
     slots: Slots,
-    turns: bool,
+    turns: Turns,
 ) -> Result<Floor, String> {
     let bytes = floor(program, ports, slots)? as u64;
     Ok(Floor {
@@ -298,15 +301,15 @@ mod tests {
     fn scans_take_turns_only_in_a_graph_of_rows_alone() {
         let rows = finaliser(finalise::FinaliseInput::Rows);
         let groups = finaliser(finalise::FinaliseInput::Stream);
-        assert!(rows_alone([&rows, &rows].into_iter()));
-        assert!(!rows_alone([&rows, &groups].into_iter()));
-        assert!(!rows_alone([&groups].into_iter()));
+        assert_eq!(turns([&rows, &rows].into_iter()), Turns::Allowed);
+        assert_eq!(turns([&rows, &groups].into_iter()), Turns::Never);
+        assert_eq!(turns([&groups].into_iter()), Turns::Never);
     }
 
     /// A scan may ask for a part of its floor past it, whether or not it takes turns.
     #[test]
     fn a_scan_asks_for_a_part_of_its_floor() {
-        for turns in [false, true] {
+        for turns in [Turns::Never, Turns::Allowed] {
             let floor = scan_floor(8 * memory::SCAN_ASKS, turns);
             assert_eq!(floor, ScanFloor { asks: 8, turns });
         }

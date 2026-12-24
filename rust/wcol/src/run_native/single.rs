@@ -5,7 +5,6 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
-use std::time::Duration;
 
 use wcol_exec::transport::spill::GrowPlan;
 
@@ -154,8 +153,7 @@ impl Sched<'_> {
     /// Answer the growths of `tasks`, which waited.
     fn answer_waiting(&mut self, tasks: Vec<usize>, ok: bool) {
         for &at in &tasks {
-            let waited = Duration::ZERO;
-            self.completions[at].push_back(Completion::Spill { ok, waited });
+            self.completions[at].push_back(Completion::answered(ok));
         }
         self.wake(&tasks);
     }
@@ -212,14 +210,12 @@ impl Host for Sched<'_> {
     }
 
     fn spilled(&mut self, at: usize) {
-        let waited = Duration::ZERO;
-        self.complete(at, Completion::Spill { ok: true, waited });
+        self.complete(at, Completion::answered(true));
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) {
         if let Some(ok) = self.pool.grow(at, plan) {
-            let waited = Duration::ZERO;
-            self.complete(at, Completion::Spill { ok, waited });
+            self.complete(at, Completion::answered(ok));
         }
     }
 

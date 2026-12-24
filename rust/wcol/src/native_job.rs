@@ -297,8 +297,10 @@ pub fn default_scans(threads: usize) -> u32 {
     threads.clamp(1, MAX_STREAM_INPUT_PORTS) as u32
 }
 
-/// A scan of remote files mostly waits for their server, so each worker has several to run: against
-/// one of 30 ms a request, four took 40% off seven queries' runs.
+/// A scan of remote files mostly waits for their server, so each worker has several to run. On four
+/// cores, with the server 10 ms away, four took 16 to 32% off four of five queries of ten million
+/// rows. Eight were 2 to 11% slower than four there, and took 18 to 27% off three of five queries
+/// of a server 100 ms away.
 const REMOTE_SCANS_PER_WORKER: usize = 4;
 /// The least memory for each scan of remote files past one a worker: a page must fit in a scan's
 /// share, and ClickBench's URLs have pages of 21 MB.

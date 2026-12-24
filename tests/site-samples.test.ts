@@ -8,7 +8,7 @@ import { errorText } from "../src/browser/answer.ts";
 import { browserProfile } from "../src/browser/profile.ts";
 import { runBrowserQuery } from "../src/browser/query.ts";
 import { blobSource, footerCache } from "../src/browser/source.ts";
-import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import { ROOT } from "../scripts/harness.ts";
 import { docsPages } from "../site/docs.ts";
 import { queryIn } from "../site/samples.ts";
@@ -49,11 +49,10 @@ const samples = docsPages().flatMap(({ route, body }) =>
 );
 
 describe("a sample that runs in the page gives the answer that the page prints", async () => {
-  const wasm = { coordinator: instantiateCoordinatorWasm, node: instantiateNodeWasm };
   const source = blobSource(await openAsBlob(path.join(ROOT, "data/hits_subset_500k.parquet")));
   const run = async (sql: string, { table = "hits", memoryBytes }: { table?: string; memoryBytes?: number }): Promise<Printed> => {
     try {
-      const { text } = await runBrowserQuery(wasm, browserProfile({ memoryBytes }), { sql, table, location: { kind: "file", name: "hits.parquet" } }, source, footerCache(0), () => new Promise((done) => setImmediate(done)));
+      const { text } = await runBrowserQuery(instantiateCoordinatorWasm, browserProfile({ memoryBytes }), { sql, table, location: { kind: "file", name: "hits.parquet" } }, source, footerCache(0), () => new Promise((done) => setImmediate(done)));
       const { columns, rows } = JSON.parse(text) as { columns: string[]; rows: unknown[][] };
       return { rows: asText([columns, ...rows]) };
     } catch (error) {

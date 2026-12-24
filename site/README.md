@@ -14,7 +14,7 @@ Every page is light or dark, as the system is set or as the visitor picks with t
 
 ```bash
 npm ci
-npm run build:wasm && npm run build:browser
+npm run build:coordinator-wasm && npm run build:browser
 npm run build:site        # writes site/dist, to serve at /
 ```
 

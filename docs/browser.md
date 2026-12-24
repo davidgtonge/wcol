@@ -9,11 +9,11 @@ git clone https://github.com/davidgtonge/wcol.git
 cd wcol
 npm ci
 (cd rust && rustup target add wasm32-unknown-unknown && cargo fetch)
-npm run build:wasm
+npm run build:coordinator-wasm
 npm run build:browser
 ```
 
-From `dist/browser`, copy these four to one folder of your site: `wcol.js`, `worker.js`, `wcol_coordinator.wasm` and `wcol_node.wasm`. A page next to that folder can then ask for a file and query it:
+From `dist/browser`, copy these three to one folder of your site: `wcol.js`, `worker.js` and `wcol_coordinator.wasm`. A page next to that folder can then ask for a file and query it:
 
 ```html
 <!DOCTYPE html>

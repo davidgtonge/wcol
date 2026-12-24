@@ -123,6 +123,8 @@ impl TableMemory {
 }
 
 /// Breakdown of [`grow`]: exclusive nanoseconds, hashes never recomputed.
+///
+/// [`grow`]: super::grow
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GrowNs {
     pub reserve: u64,

@@ -32,6 +32,8 @@ pub(super) struct Canonical {
 
 /// A store of keys as a batch finds and inserts them ([`group`]): each kind compiles into the
 /// batch's loops of its own, so no key matches on its kind.
+///
+/// [`group`]: super::group
 pub(super) trait KeyStore {
     /// Key `id`.
     fn key(&self, id: usize) -> &[u8];

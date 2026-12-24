@@ -15,6 +15,8 @@ const LANES: u64 = 0x0101_0101_0101_0101;
 const HIGH: u64 = 0x8080_8080_8080_8080;
 
 /// How [`group`] gives each key its group.
+///
+/// [`group`]: super::group
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Find {
     /// The table's group of the key, or one inserted for it: a key is in one group.
@@ -173,12 +175,16 @@ pub(super) fn prefetch<T>(p: *const T) {
 /// Whether [`group`] fetches a batch's index slots ahead ([`Slots::warm`]): only from an index of
 /// [`WARM_FROM`] bytes, whose slots a core's first-level cache cannot hold. A smaller one's are
 /// mostly there, and fetching them is only instructions.
+///
+/// [`group`]: super::group
 pub(super) fn warms(slots: usize) -> bool {
     slots * SLOT_BYTES >= WARM_FROM
 }
 
 /// The index bytes from which [`group`] fetches ahead: 32 KiB, the smallest first-level data
 /// cache of the cores WCOL runs on.
+///
+/// [`group`]: super::group
 const WARM_FROM: usize = 32 << 10;
 
 /// The most groups an index of `slots` holds: three quarters of them, so that a probe soon

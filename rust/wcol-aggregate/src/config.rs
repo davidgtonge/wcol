@@ -13,6 +13,9 @@ pub struct Config {
     /// whole frames. At most [`MAX_FRAME`], and at least a frame of one group of
     /// [`Config::written`] with no string values and its sketches at their largest. A group
     /// whose key such a frame cannot hold fails the reducer ([`Error::KeyTooLong`]).
+    ///
+    /// [`Error::KeyTooLong`]: crate::Error::KeyTooLong
+    /// [`MAX_FRAME`]: crate::stream::MAX_FRAME
     pub frame_bytes: usize,
     /// The schema output frames are written in, when it is not the schema's output, and where
     /// the output's aggregates go in it ([`Emit`]). Reducers of one grouping key but different
@@ -26,6 +29,8 @@ pub struct Config {
     /// Groups the table opens with, from 1 to `groups`; past half of `groups` it opens at
     /// `groups`. Its arenas open at the same share. A full part about doubles, up to the
     /// config's size, as the host grants it ([`Action::Grow`]), before the table spills.
+    ///
+    /// [`Action::Grow`]: crate::Action::Grow
     pub start_groups: usize,
     /// Bytes of the key arena, which holds keys with a string part, at least
     /// [`Schema::max_key_bytes`]: a spill also starts when a new group's key does not fit them.
@@ -65,6 +70,9 @@ pub struct Config {
 /// [`Reducer::bytes_for`] counts. A reducer that spilled cuts each partition so: it outputs up to
 /// that many groups a partition. A host whose budget the rank exceeds plans the reducer
 /// without it: the finalizer cuts the same groups, from more of them.
+///
+/// [`Reducer::bytes_for`]: crate::Reducer::bytes_for
+/// [`Reducer::rank_bytes`]: crate::Reducer::rank_bytes
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Limit {
     pub skip: u64,
@@ -123,6 +131,8 @@ pub enum Invalid {
     /// An aggregate's wire kind and state disagree.
     AggregateState,
     /// [`schema::Proofs`] that do not fit their schema.
+    ///
+    /// [`schema::Proofs`]: crate::schema::Proofs
     Proofs,
     /// One row cannot fit a frame.
     RowTooLarge,
@@ -157,6 +167,8 @@ pub enum Invalid {
     Partitions,
     /// A `frame_bytes` past [`stream::MAX_FRAME`], or below a frame of one group with no string
     /// values and its sketches at their largest.
+    ///
+    /// [`stream::MAX_FRAME`]: crate::stream::MAX_FRAME
     FrameBytes,
 }
 

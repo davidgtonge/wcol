@@ -7,6 +7,8 @@ use crate::{frame, table};
 /// Hashing and table probes are inside `upsert_ns`; [`new_groups`] vs [`old_groups`] splits
 /// insertion (copy of the incoming partial when there are no sketches) from merge.
 /// `step_ns` is the whole `step` body; [`accounted_ns`] is the buckets without it.
+///
+/// [`step`]: crate::step
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReduceStats {
     /// Partial frames taken from the streams: their payloads' bytes.
@@ -15,6 +17,8 @@ pub struct ReduceStats {
     pub old_groups: u64,
     /// Rows the receiving table appended as groups of their own, unlooked-up ([`bypass`]):
     /// within `new_groups`.
+    ///
+    /// [`bypass`]: crate::bypass
     pub appended: u64,
     /// Host events: commit, end, completions.
     pub apply_ns: u64,
@@ -41,6 +45,8 @@ pub struct ReduceStats {
     /// Drive/receive dispatch not in a named region.
     pub other_ns: u64,
     /// Whole [`step`] bodies. Host copies around `step` are outside this.
+    ///
+    /// [`step`]: crate::step
     pub step_ns: u64,
     /// Clock samples taken to charge the buckets (one [`Instant::now`] each).
     pub clocks: u64,
@@ -51,6 +57,8 @@ pub struct ReduceStats {
 
 impl ReduceStats {
     /// Exclusive buckets inside [`step`], not including `step_ns` itself.
+    ///
+    /// [`step`]: crate::step
     pub fn accounted_ns(&self) -> u64 {
         self.apply_ns
             + self.inspect_ns

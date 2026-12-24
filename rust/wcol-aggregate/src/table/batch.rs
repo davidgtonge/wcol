@@ -7,6 +7,8 @@ use crate::columns::Widen;
 /// Offsets index `keys` as given, so a range of a larger batch is a batch without rebasing.
 /// The decoder builds batches of the table's row width with non-decreasing offsets; [`upsert`]
 /// relies on that and only checks the width in debug builds.
+///
+/// [`upsert`]: super::upsert
 #[derive(Clone, Copy)]
 pub struct Batch<'a> {
     pub key_offsets: &'a [u32],
@@ -64,10 +66,14 @@ pub(crate) enum Consumed {
     Full(usize, Part),
     /// This many leading rows were applied, and the next one needs a column wider than it is
     /// ([`widen`]). Nothing from it or any later row was applied.
+    ///
+    /// [`widen`]: super::widen
     Narrow(usize, Widen),
 }
 
 /// What a full table ran out of. Each grows on its own ([`grow`]).
+///
+/// [`grow`]: super::grow
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Part {
     /// Groups: their key offsets, rows, hashes and index.

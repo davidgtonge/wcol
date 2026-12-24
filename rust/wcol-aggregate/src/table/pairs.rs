@@ -28,6 +28,8 @@ const DENSE_FIRST: u32 = u32::MAX;
 /// their first pairs come: `order[id]` holds pair `id`'s group's number, and [`PRESENT`] when
 /// its value is. Ungrouped, its pairs are the one group's, and nothing is written. Changes
 /// nothing else: [`reindex`] indexes the pairs again, and [`fold_pairs`] folds them.
+///
+/// [`reindex`]: super::reindex
 pub(crate) fn group_pairs(t: &mut GroupTable, s: &Schema, order: &mut [u32]) -> usize {
     let n = t.len;
     assert!(n < PRESENT as usize, "{n} pairs");
@@ -83,6 +85,8 @@ fn part_hash(s: &Schema, key: &[u8], at: usize) -> u64 {
 /// any group: a COUNT(DISTINCT)'s count, as many as there are pairs, or a count or sum, all of
 /// its pairs' ([`Columns::fold_widen`]). Known before the pairs are grouped, so that a table
 /// widens first, and groups once.
+///
+/// [`Columns::fold_widen`]: crate::columns::Columns::fold_widen
 pub(crate) fn fold_widen(t: &GroupTable, s: &Schema) -> Option<Widen> {
     let distinct = |a: usize| s.specs()[a].kind == COUNT_DISTINCT;
     t.states.fold_widen(t.len, distinct)

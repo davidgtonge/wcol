@@ -10,6 +10,8 @@ pub(crate) struct TableRows<'a, I> {
     pub(crate) ids: I,
     /// Each of the table's aggregates' first word in a row of the frame: where the table's own
     /// rows have it ([`Columns::starts`]), or padded ([`crate::Config::emit`]).
+    ///
+    /// [`Columns::starts`]: crate::columns::Columns::starts
     pub(crate) at: &'a [usize],
     /// Room for one row of the frame. Its words of no aggregate of the table are zeros.
     pub(crate) row: &'a mut [u64],

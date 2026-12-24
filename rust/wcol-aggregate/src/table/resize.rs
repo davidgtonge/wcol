@@ -143,6 +143,9 @@ pub(crate) fn shrink_groups(t: &mut GroupTable, to: usize) -> Result<(), ConfigE
 /// Widen a column to take what [`Consumed::Narrow`] stopped at, keeping its room for the
 /// table's groups ([`Columns::widen`]): its old values are held beside the new while they are
 /// copied, unless the table is empty.
+///
+/// [`Columns::widen`]: crate::columns::Columns::widen
+/// [`Consumed::Narrow`]: super::Consumed::Narrow
 pub(crate) fn widen(t: &mut GroupTable, w: Widen) -> Result<(), ConfigError> {
     t.states.widen(w, t.groups)
 }

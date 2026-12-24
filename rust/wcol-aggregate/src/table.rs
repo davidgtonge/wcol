@@ -92,6 +92,8 @@ pub(crate) struct GroupTable {
     index: Index,
     /// What the table used when it held the most groups, recorded before [`clear`] or a retain
     /// drops them: what [`memory`] reports once it holds fewer.
+    ///
+    /// [`memory`]: fn@memory
     fullest: InUse,
 }
 

@@ -514,6 +514,8 @@ fn sent(r: &mut Reducer, ids: Range<usize>) -> Partial<'_> {
 
 /// `table`'s groups `ids`, as rows of [`Config::written`], which have its aggregates `at` these
 /// words ([`Reducer::written_at`]).
+///
+/// [`Config::written`]: crate::Config::written
 pub(crate) fn table_rows<'a>(
     table: &'a GroupTable,
     at: &'a [usize],

@@ -100,6 +100,8 @@ pub(super) fn held_key(d: &Dims) -> usize {
 }
 
 /// Bytes [`Group::new`] allocates.
+///
+/// [`Group::new`]: crate::Group::new
 fn group_bytes(key: Option<usize>, schema: &Schema) -> Result<usize, ConfigError> {
     let (key, words, sketches) = group_sizes(key, schema);
     add(add(key, mul(words, 8)?)?, mul(sketches, 2)?)

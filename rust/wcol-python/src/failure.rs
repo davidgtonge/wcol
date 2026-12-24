@@ -66,3 +66,58 @@ impl From<Failure> for PyErr {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use wcol_data::error::ErrorClass;
+
+    use super::*;
+
+    /// The query's own failure in `failure`.
+    fn query(failure: Failure) -> Why {
+        match failure {
+            Failure::Query(why) => why,
+            Failure::Signal(_) => panic!("a signal"),
+        }
+    }
+
+    #[test]
+    fn a_querys_failure_keeps_its_class_through_arrow() {
+        for class in [
+            ErrorClass::Refused,
+            ErrorClass::BadInput,
+            ErrorClass::Retryable,
+        ] {
+            let why = Why::new(class, "column X1: it holds text that is not UTF-8");
+            let why = query(Failure::of(ArrowError::ExternalError(Box::new(why))));
+            assert_eq!(why.class(), class);
+            assert_eq!(why.as_str(), "column X1: it holds text that is not UTF-8");
+        }
+    }
+
+    #[test]
+    fn a_failure_that_is_not_a_querys_is_a_bug_with_what_it_says() {
+        let other = std::io::Error::other("no such pipe");
+        let why = query(Failure::of(ArrowError::ExternalError(Box::new(other))));
+        assert_eq!(
+            (why.class(), why.as_str()),
+            (ErrorClass::Bug, "no such pipe")
+        );
+
+        let arrow = ArrowError::SchemaError("two columns of one name".into());
+        let why = query(Failure::of(arrow));
+        assert_eq!(why.class(), ErrorClass::Bug);
+        assert_eq!(why.as_str(), "Schema error: two columns of one name");
+    }
+
+    #[test]
+    fn a_reader_with_an_error_of_its_own_is_told_the_code_and_the_message() {
+        let why = Why::new(ErrorClass::Refused, "a sum is past 64 bits");
+        assert_eq!(
+            Failure::Query(why).told(),
+            "WCOL_REFUSED: a sum is past 64 bits"
+        );
+        let why = Failure::of(ArrowError::ComputeError("overflow".into()));
+        assert_eq!(why.told(), "WCOL_BUG: Compute error: overflow");
+    }
+}

@@ -10,8 +10,9 @@ workspace = true
 
 [lib]
 crate-type = ["cdylib"]
-# A test of it would link Python itself: python/tests has them, over the built package.
-test = false
+# Its unit tests link Python itself, so `cargo test --workspace` leaves this crate out: the Python
+# package's workflow runs them, where there is one. They are of what is decided here without
+# Python; python/tests has the rest, over the built package.
 doctest = false
 
 [dependencies]

@@ -319,6 +319,91 @@ fn smallest_groups_first(
     aggregate.group_by.iter().map(ascending).collect()
 }
 
+/// Whether `plan`'s rows come in an order or to a count, which one task must see them all for.
+fn ordered(plan: &WcolLogicalPlan) -> bool {
+    !plan.sort.is_empty() || plan.limit.is_some()
+}
+
+/// What takes a plan's rows.
+fn sink(config: &PhysicalPlannerConfig) -> Sink {
+    match config.parquet {
+        Some(format) => Sink::Parquet(format),
+        None => Sink::Rows,
+    }
+}
+
+/// Refuses a `partitionBy` of what is not a Parquet export of scanned, filtered or projected
+/// rows.
+fn check_partitioned(
+    plan: &WcolLogicalPlan,
+    config: &PhysicalPlannerConfig,
+) -> Result<(), PlanError> {
+    if config.partition_columns.is_empty() {
+        return Ok(());
+    }
+    if config.parquet.is_none() {
+        return Err(PlanError::Unsupported(
+            "partitionBy requires a parquet sink",
+        ));
+    }
+    let windowed = matches!(&plan.body, Body::Rows { windows, .. } if !windows.is_empty());
+    if plan.aggregate().is_some() || ordered(plan) || windowed {
+        return Err(PlanError::Unsupported(
+            "partitionBy is only supported on scan, filter, and projection",
+        ));
+    }
+    Ok(())
+}
+
+/// The shape of `plan`, which groups by `aggregate`: a hash exchange where one is worth its
+/// partitions, else a gather.
+fn aggregate_shape(
+    plan: &WcolLogicalPlan,
+    aggregate: &Aggregate,
+    estimated_groups: u64,
+    source_rows: u64,
+    config: &PhysicalPlannerConfig,
+    metadata: &ParquetMetadataCatalog,
+) -> Result<Shape, PlanError> {
+    let limit = plan.limit;
+    let sort = match plan.sort.is_empty() {
+        true => smallest_groups_first(aggregate, limit, metadata),
+        false => plan.sort.clone(),
+    };
+    let hash = &config.hash_aggregate;
+    let exchange =
+        |shards| aggregate_exchange(plan, hash, estimated_groups, source_rows, metadata, shards);
+    // An export without ORDER BY or LIMIT needs no one writer to see every group: each
+    // partition writes its own as a shard. Not where partitions hold parts of groups: a
+    // COUNT(DISTINCT) of few is spread by value too, and one finaliser merges it. Where
+    // the finaliser applies its HAVING, shards may cost partitions, as memory may hold
+    // fewer sinks than reducers: it takes them only for many groups, and only more than
+    // one.
+    let group_by = &aggregate.group_by;
+    let whole = |by: Partitioning| by.partial_keys(group_by) == HashKeys::Groups;
+    let many = |by: Partitioning| many_groups(group_by, by.partitions, metadata, source_rows);
+    let shards = config.parquet.is_some()
+        && !ordered(plan)
+        && match aggregate.keep {
+            None => exchange(true)?.is_none_or(whole),
+            Some(_) => hash.max_shards > 1 && exchange(false)?.is_some_and(many),
+        };
+    let merge = Merge {
+        aggregate: aggregate.clone(),
+        sort,
+        limit,
+        sink: sink(config),
+        shards,
+    };
+    Ok(match exchange(shards)? {
+        Some(partitioning) => Shape::Hash {
+            partitioning,
+            merge,
+        },
+        None => Shape::Gather(merge),
+    })
+}
+
 /// The shape `plan` runs as on `node_count` nodes, reading `source_rows` rows.
 ///
 /// A Parquet export of scanned, filtered or projected rows is written by every scan; one with an
@@ -332,70 +417,22 @@ pub(super) fn plan_shape(
     config: &PhysicalPlannerConfig,
     metadata: &ParquetMetadataCatalog,
 ) -> Result<Shape, PlanError> {
-    let ordered = !plan.sort.is_empty() || plan.limit.is_some();
-    let written = config.parquet;
-    if !config.partition_columns.is_empty() {
-        if written.is_none() {
-            return Err(PlanError::Unsupported(
-                "partitionBy requires a parquet sink",
-            ));
-        }
-        let windowed = matches!(&plan.body, Body::Rows { windows, .. } if !windows.is_empty());
-        if plan.aggregate().is_some() || ordered || windowed {
-            return Err(PlanError::Unsupported(
-                "partitionBy is only supported on scan, filter, and projection",
-            ));
-        }
-    }
-    let sink = match written {
-        Some(format) => Sink::Parquet(format),
-        None => Sink::Rows,
-    };
-    let (sort, limit) = (plan.sort.clone(), plan.limit);
+    check_partitioned(plan, config)?;
     let (project, windows) = match &plan.body {
         Body::Aggregate(aggregate) => {
-            let sort = match sort.is_empty() {
-                true => smallest_groups_first(aggregate, limit, metadata),
-                false => sort,
-            };
-            let hash = &config.hash_aggregate;
-            let exchange = |shards| {
-                aggregate_exchange(plan, hash, estimated_groups, source_rows, metadata, shards)
-            };
-            // An export without ORDER BY or LIMIT needs no one writer to see every group: each
-            // partition writes its own as a shard. Not where partitions hold parts of groups: a
-            // COUNT(DISTINCT) of few is spread by value too, and one finaliser merges it. Where
-            // the finaliser applies its HAVING, shards may cost partitions, as memory may hold
-            // fewer sinks than reducers: it takes them only for many groups, and only more than
-            // one.
-            let group_by = &aggregate.group_by;
-            let whole = |by: Partitioning| by.partial_keys(group_by) == HashKeys::Groups;
-            let many =
-                |by: Partitioning| many_groups(group_by, by.partitions, metadata, source_rows);
-            let shards = written.is_some()
-                && !ordered
-                && match aggregate.keep {
-                    None => exchange(true)?.is_none_or(whole),
-                    Some(_) => hash.max_shards > 1 && exchange(false)?.is_some_and(many),
-                };
-            let merge = Merge {
-                aggregate: aggregate.clone(),
-                sort,
-                limit,
-                sink,
-                shards,
-            };
-            let hash = exchange(shards)?;
-            return Ok(match hash {
-                Some(partitioning) => Shape::Hash {
-                    partitioning,
-                    merge,
-                },
-                None => Shape::Gather(merge),
-            });
+            return aggregate_shape(
+                plan,
+                aggregate,
+                estimated_groups,
+                source_rows,
+                config,
+                metadata,
+            );
         }
         Body::Rows { project, windows } => (project.clone(), windows.clone()),
     };
+    let sink = sink(config);
+    let (sort, limit) = (plan.sort.clone(), plan.limit);
     let row_bytes = window_row_bytes(plan.columns.len(), &windows);
     if let Some(partitioning) =
         window_exchange_for(&windows, source_rows, row_bytes, config, metadata)?
@@ -419,7 +456,7 @@ pub(super) fn plan_shape(
             sink,
         });
     };
-    if !ordered {
+    if !ordered(plan) {
         return Ok(Shape::Parts {
             project,
             format,

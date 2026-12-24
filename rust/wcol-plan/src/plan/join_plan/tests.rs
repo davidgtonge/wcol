@@ -371,3 +371,20 @@ fn each_equality_of_each_side_is_a_key_part() {
         assert!(plan(sql, tiny(), CrossSlot::Thread).is_err(), "{sql}");
     }
 }
+
+/// An INNER or a FULL JOIN builds the side that sends fewer bytes, the left of equals; the
+/// others build the right, whatever its size.
+#[test]
+fn a_join_builds_its_smaller_side_where_its_kind_lets_it() {
+    let roles = |build, probe| Roles { build, probe };
+    for kind in [Kind::Inner, Kind::Full] {
+        assert_eq!(Roles::of(kind, [10, 5]), roles(1, 0));
+        assert_eq!(Roles::of(kind, [5, 10]), roles(0, 1));
+        assert_eq!(Roles::of(kind, [5, 5]), roles(0, 1));
+    }
+    for kind in [Kind::Left, Kind::Semi, Kind::Anti] {
+        assert_eq!(Roles::of(kind, [5, 10]), roles(1, 0));
+        assert_eq!(Roles::of(kind, [10, 5]), roles(1, 0));
+    }
+    assert_eq!(roles(1, 0).each(), [1, 0]);
+}

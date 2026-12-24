@@ -24,6 +24,7 @@ use crate::plan::sql_parser::{
 };
 use crate::plan::subquery::{SourceTable, Sources, StepColumns};
 use crate::plan::table_files::TableFiles;
+use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{NodeId, SortTarget, Window};
@@ -92,6 +93,45 @@ pub(crate) fn plan_join<'s>(
     })
 }
 
+/// Which side of a join its tasks hold the rows of, and which they probe those with: 0 the
+/// left, 1 the right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Roles {
+    build: usize,
+    probe: usize,
+}
+
+impl Roles {
+    /// The join holds its build side's rows: the smaller side of an INNER or a FULL JOIN, which
+    /// treat both alike, else the right, whose rows match or not, while the left's are kept
+    /// either way. `sent_bytes` is what each side's scans send.
+    fn of(kind: Kind, sent_bytes: [u64; 2]) -> Self {
+        let build = match kind {
+            Kind::Inner | Kind::Full => usize::from(sent_bytes[1] < sent_bytes[0]),
+            Kind::Left | Kind::Semi | Kind::Anti => 1,
+        };
+        Self {
+            build,
+            probe: 1 - build,
+        }
+    }
+
+    /// The build side then the probe side, as a join's program orders them.
+    fn each(self) -> [usize; 2] {
+        [self.build, self.probe]
+    }
+}
+
+fn join_kind(kind: Kind) -> JoinKind {
+    match kind {
+        Kind::Inner => JoinKind::Inner,
+        Kind::Left => JoinKind::Left,
+        Kind::Full => JoinKind::Full,
+        Kind::Semi => JoinKind::Semi,
+        Kind::Anti => JoinKind::Anti,
+    }
+}
+
 impl PlannedJoin<'_> {
     /// Its graph, its downstream's physical plan, and its result columns.
     pub(crate) fn place(
@@ -100,46 +140,25 @@ impl PlannedJoin<'_> {
         config: &PhysicalPlannerConfig,
     ) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, StepColumns)> {
         let Self {
-            kind,
-            read,
             tables,
-            computed,
             split,
             output,
+            ..
         } = self;
-        let kind = *kind;
-        let widths = catalog_widths(tables);
         let bytes = [0, 1].map(|at| sent_bytes(&tables[at].files, &split.sides[at].plan));
         let rows = tables.each_ref().map(|table| table.files.rows());
-        // The join holds its build side's rows: the smaller side of an INNER or a FULL JOIN, which
-        // treat both alike, else the right, whose rows match or not, while the left's are kept
-        // either way.
-        let build = match kind {
-            Kind::Inner | Kind::Full => usize::from(bytes[1] < bytes[0]),
-            Kind::Left | Kind::Semi | Kind::Anti => 1,
-        };
-        let probe = 1 - build;
-        let tasks = join_task_count(bytes[build], rows[probe], &config.hash_aggregate);
+        let roles = Roles::of(self.kind, bytes);
+        let tasks = join_task_count(
+            bytes[roles.build],
+            rows[roles.probe],
+            &config.hash_aggregate,
+        );
 
-        let mut catalog = [&tables[0].catalog[..], &tables[1].catalog[..]].concat();
-        let (left, right) = catalog.split_at_mut(widths[0] as usize);
-        for (padded, columns) in kind.pads().into_iter().zip([left, right]) {
-            for column in columns.iter_mut().filter(|_| padded) {
-                column.max_def = column.max_def.max(1);
-                column.null_free = false;
-            }
-        }
-        catalog.push(row_id_catalog_column());
-        for column in computed {
-            let entry = computed_catalog_column(column, &catalog)?;
-            catalog.push(entry);
-        }
-        // Each again, as a side that computes it for its key sends it ([`Joining::sent`]).
-        catalog.extend_from_within(catalog.len() - computed.len()..);
-        let metadata = joined_metadata(tables, widths);
+        let catalog = self.joined_catalog()?;
+        let metadata = joined_metadata(tables, catalog_widths(tables));
         let joined = &split.joined;
         let (shape, group_bytes) =
-            join_shape(joined, &metadata, tasks as usize, rows[probe], config)?;
+            join_shape(joined, &metadata, tasks as usize, rows[roles.probe], config)?;
         let plan = ScanPlan {
             shape,
             scans: Default::default(),
@@ -164,58 +183,96 @@ impl PlannedJoin<'_> {
             .collect();
         let exec = shape_graph(&plan, producers, config, &result)?;
 
-        // Each side's scans, which share the memory of a table's scans.
-        let mut side_scans = [Vec::new(), Vec::new()];
-        for at in [build, probe] {
-            let config = PhysicalPlannerConfig {
-                max_nodes: config.max_nodes.min(MAX_SIDE_SCANS),
-                scans_memory: config.scans_memory.map(|memory| memory / 2),
-                parquet: None,
-                partition_columns: Vec::new(),
-                ..config.clone()
-            };
-            let side = &split.sides[at];
-            let planned = lower_rows(&side.plan, &tables[at], config.max_nodes, &config)?;
-            let mut programs = node_programs(&planned, &tables[at], batch_rows, &config)?;
+        let side_scans = self.side_scans(roles, tasks, batch_rows, config)?;
+        let ports = side_scans.each_ref().map(|scans| scans.len() as u32);
+        let join = |stage: ScanProgram| self.program(roles, ports, stage);
+        let exec = build_join_graph(exec, side_scans, join, config)?;
+        let columns = StepColumns::new(result, output);
+        Ok((exec, WcolPhysicalPlan::Scans(plan), columns))
+    }
+
+    /// The joined rows' columns: each table's, those of a side the join pads with NULLs
+    /// nullable, a row id's place, then each computed column, and each again, as a side that
+    /// computes it for its key sends it ([`Joining::sent`]).
+    fn joined_catalog(&self) -> WcolResult<Vec<CatalogColumn>> {
+        let Self {
+            tables, computed, ..
+        } = self;
+        let widths = catalog_widths(tables);
+        let mut catalog = [&tables[0].catalog[..], &tables[1].catalog[..]].concat();
+        let (left, right) = catalog.split_at_mut(widths[0] as usize);
+        for (padded, columns) in self.kind.pads().into_iter().zip([left, right]) {
+            for column in columns.iter_mut().filter(|_| padded) {
+                column.max_def = column.max_def.max(1);
+                column.null_free = false;
+            }
+        }
+        catalog.push(row_id_catalog_column());
+        for column in computed {
+            let entry = computed_catalog_column(column, &catalog)?;
+            catalog.push(entry);
+        }
+        catalog.extend_from_within(catalog.len() - computed.len()..);
+        Ok(catalog)
+    }
+
+    /// Each side's scans, the build side's first, sending their rows to `tasks` join tasks by
+    /// their key's hash. The two sides share the memory of a table's scans.
+    fn side_scans(
+        &self,
+        roles: Roles,
+        tasks: u32,
+        batch_rows: u32,
+        config: &PhysicalPlannerConfig,
+    ) -> WcolResult<[Vec<NodeProgram>; 2]> {
+        let config = PhysicalPlannerConfig {
+            max_nodes: config.max_nodes.min(MAX_SIDE_SCANS),
+            scans_memory: config.scans_memory.map(|memory| memory / 2),
+            parquet: None,
+            partition_columns: Vec::new(),
+            ..config.clone()
+        };
+        let scans = |at: usize| -> WcolResult<Vec<NodeProgram>> {
+            let (side, table) = (&self.split.sides[at], &self.tables[at]);
+            let planned = lower_rows(&side.plan, table, config.max_nodes, &config)?;
+            let mut programs = node_programs(&planned, table, batch_rows, &config)?;
             for program in &mut programs {
                 let sent = side
                     .plan
                     .project()
                     .ok_or("a join side's scan sends its columns")?;
-                let start = read[at].places().start;
+                let start = self.read[at].places().start;
                 sent_by_key(program, sent, &side.hashed, tasks, start, at)?;
             }
-            side_scans[usize::from(at == probe)] = programs;
-        }
-        let ports = side_scans.each_ref().map(|scans| scans.len() as u32);
-        let join = |scan: ScanProgram| JoinProgram {
-            kind: match kind {
-                Kind::Inner => JoinKind::Inner,
-                Kind::Left => JoinKind::Left,
-                Kind::Full => JoinKind::Full,
-                Kind::Semi => JoinKind::Semi,
-                Kind::Anti => JoinKind::Anti,
-            },
+            Ok(programs)
+        };
+        let build = scans(roles.build)?;
+        Ok([build, scans(roles.probe)?])
+    }
+
+    /// A join task's program: it joins the rows of its sides' `ports`, the build side's then
+    /// the probe side's, and runs `stage`, a scan's program, over the joined rows.
+    fn program(&self, roles: Roles, ports: [u32; 2], stage: ScanProgram) -> JoinProgram {
+        let split = &self.split;
+        JoinProgram {
+            kind: join_kind(self.kind),
             build_ports: ports[0],
             probe_ports: ports[1],
-            sides: [build, probe].map(|at| split.sides[at].renamed.clone()),
+            sides: roles.each().map(|at| split.sides[at].renamed.clone()),
             keys: (split.keys.iter())
                 .map(|key| KeyPair {
-                    build: key.sent[build],
-                    probe: key.sent[probe],
+                    build: key.sent[roles.build],
+                    probe: key.sent[roles.probe],
                     null_safe: key.null_safe,
                 })
                 .collect(),
             residual: split.residual.clone(),
-            batch_rows: scan.batch_rows,
-            catalog: scan.catalog,
-            computed: scan.computed,
-            filter: scan.filter,
-            output: scan.output,
-        };
-        let exec = build_join_graph(exec, side_scans, join, config)?;
-        let columns = StepColumns::new(result, output);
-        Ok((exec, WcolPhysicalPlan::Scans(plan), columns))
+            batch_rows: stage.batch_rows,
+            catalog: stage.catalog,
+            computed: stage.computed,
+            filter: stage.filter,
+            output: stage.output,
+        }
     }
 }
 
@@ -620,7 +677,7 @@ fn joined_metadata(tables: &[Table<'_>; 2], widths: [u32; 2]) -> ParquetMetadata
 fn producer(
     task: u32,
     batch_rows: u32,
-    catalog: &[wcol_data::catalog::CatalogColumn],
+    catalog: &[CatalogColumn],
     joined: &WcolLogicalPlan,
     output: ScanOutput,
 ) -> NodeProgram {

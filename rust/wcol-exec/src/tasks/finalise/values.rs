@@ -16,7 +16,8 @@
 //! - a count (COUNT(*), COUNT, COUNT(DISTINCT), approx distinct's rounded estimate) is `i64`
 //!   and never NULL;
 //! - an integer SUM, MIN or MAX is `i64`, or exact decimal text when a SUM outgrows it; AVG and
-//!   float aggregates are `f64`; any of these over no rows is NULL. A float SUM, MIN or MAX
+//!   float aggregates are `f64`; any of these over no rows is NULL, as a sample's variance of
+//!   one row is. A float SUM, MIN or MAX
 //!   column whose every group is empty is typed as an integer, as the recorded answers have it;
 //! - a key column is typed by its first non-NULL value, `i64` when all are NULL, or by the
 //!   schema when there are no rows (which no step or sink sees: the tail drops empty batches).
@@ -36,7 +37,7 @@ use wcol_aggregate::arena::Kind;
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::{DecodeError, Origin, Rows};
 use wcol_aggregate::pack::MAX_FIXED;
-use wcol_aggregate::schema::{read_key, Part, Schema};
+use wcol_aggregate::schema::{read_key, Part, Schema, VAR_POP, VAR_SAMP};
 use wcol_aggregate::stream::MAX_PAYLOAD;
 use wcol_aggregate::{sketch, text};
 
@@ -509,7 +510,9 @@ fn kinds(schema: &Schema) -> Vec<(Resolved, bool)> {
             Agg::MinText | Agg::MaxText => (Resolved::Bytes, false),
             Agg::SumInt | Agg::MinInt | Agg::MaxInt if extreme => (Resolved::Wide, false),
             Agg::SumInt | Agg::MinInt | Agg::MaxInt => (Resolved::F64, false),
-            Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat => (Resolved::F64, extreme),
+            Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat | Agg::Codeviation => {
+                (Resolved::F64, extreme)
+            }
         }
     });
     keys.chain(aggregates).collect()
@@ -776,7 +779,7 @@ fn push_state(
 ) -> Result<(), ValuesError> {
     let state = agg::read(g, words);
     let (State::Count(count) | State::Int { count, .. } | State::Float { count, .. }) = state;
-    let present = u8::from(count > 0);
+    let present = u8::from(count > u64::from(kind == VAR_SAMP));
     match &mut column.data {
         ColData::I64(values) => {
             values.push(match (g, count) {
@@ -802,7 +805,8 @@ fn push_state(
             values.push(match (state, kind) {
                 (State::Int { count: 0, .. } | State::Float { count: 0, .. }, _) => 0.0,
                 (State::Int { count, value }, AVG) => value as f64 / count as f64,
-                (State::Float { count, value }, AVG) => value / count as f64,
+                (State::Float { count, value }, AVG | VAR_POP) => value / count as f64,
+                (State::Float { count, value }, VAR_SAMP) => value / (count - 1) as f64,
                 (State::Float { value, .. }, _) => value,
                 (State::Int { value, .. }, _) => value as f64,
                 (State::Count(_), _) => 0.0,

@@ -35,18 +35,19 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
       ["<code>EXISTS</code>, and subqueries that refer to the outer row", EVERYWHERE],
       ["<code>SELECT *</code> and <code>SELECT t.*</code>, of a join too", EVERYWHERE],
       ["More groups than fit in memory", ["yes", "no", "yes"], "They go to disk, or to R2 on Cloudflare."],
-      ["<code>WITH RECURSIVE</code>, <code>ROLLUP</code>, <code>CUBE</code>, <code>PIVOT</code>", NOWHERE],
+      ["<code>ROLLUP</code>, <code>CUBE</code>, <code>GROUPING SETS</code>", EVERYWHERE, "Not by a boolean."],
+      ["<code>WITH RECURSIVE</code>, <code>PIVOT</code>", NOWHERE],
     ],
   },
   {
     group: "Joins",
     rows: [
       [
-        "<code>INNER</code>, <code>LEFT</code>, <code>RIGHT</code>, <code>FULL</code>, <code>SEMI</code> and <code>ANTI JOIN</code>, and tables listed by commas",
+        "<code>INNER</code>, <code>LEFT</code>, <code>RIGHT</code>, <code>FULL</code>, <code>SEMI</code> and <code>ANTI JOIN</code>, with <code>ON</code> or <code>USING</code>, and tables listed by commas",
         EVERYWHERE,
       ],
       ["Joins of several files", ["yes", "soon", "yes"], "What does not fit in memory goes to disk, or to R2 on Cloudflare."],
-      ["Joins with no equality in <code>ON</code>, and <code>USING</code>", NOWHERE],
+      ["Joins with no equality in <code>ON</code>, and <code>NATURAL JOIN</code>", NOWHERE],
     ],
   },
   {
@@ -54,7 +55,8 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     rows: [
       ["<code>COUNT</code>, <code>SUM</code>, <code>AVG</code>, <code>MIN</code>, <code>MAX</code>, and <code>FILTER (WHERE …)</code>", EVERYWHERE],
       ["<code>COUNT(DISTINCT x)</code> and, of numbers, <code>APPROX_COUNT_DISTINCT</code>", EVERYWHERE, "In the browser, <code>COUNT(DISTINCT x)</code> of one column a query."],
-      ["Medians, percentiles, <code>STDDEV</code>, <code>STRING_AGG</code>", NOWHERE],
+      ["<code>STDDEV</code>, <code>VARIANCE</code>, <code>COVAR</code> and <code>CORR</code>, of a sample or a population", EVERYWHERE],
+      ["Medians, percentiles, <code>STRING_AGG</code>", NOWHERE],
     ],
   },
   {

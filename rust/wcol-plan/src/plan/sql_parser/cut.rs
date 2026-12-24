@@ -71,6 +71,7 @@ fn cut<'a>(query: &mut Written<'a>, columns: &[Ident<'a>], bounds: &[Bound<'a>])
         from: _,
         where_: _,
         group_by: _,
+        sets: _,
         having: _,
         qualify: _,
         alias: _,

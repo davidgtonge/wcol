@@ -2,6 +2,7 @@
 
 use super::columns::find_column;
 use super::{window, Column, Columns, OutputItem, OutputSource};
+use crate::plan::sql_parser::grouping_sets::is_grouping;
 use crate::plan::sql_parser::{AggFn, BinOp, Expr, Ident, SelectItem};
 use std::ops::Range;
 use wcol_exec::program::types;
@@ -105,6 +106,7 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
                 AggFn::Min => "min",
                 AggFn::Max => "max",
                 AggFn::ApproxDistinct => "approx_count_distinct",
+                AggFn::Spread(spread) => spread.name,
             };
             let distinct = if *distinct { "DISTINCT " } else { "" };
             format!("{name}({distinct}{})", output_name(arg))
@@ -112,6 +114,7 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
         Expr::Window(window) => window::window_name(window),
         Expr::Binary { op, left, right } => {
             let op = match op {
+                BinOp::Pair => return format!("{}, {}", output_name(left), output_name(right)),
                 BinOp::Add => "+",
                 BinOp::Sub => "-",
                 BinOp::Mul => "*",
@@ -123,7 +126,11 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
         }
         Expr::Call { name, args } => {
             let args: Vec<String> = args.iter().map(output_name).collect();
-            format!("{}({})", name.0.to_ascii_lowercase(), args.join(", "))
+            let name = match is_grouping(*name) {
+                true => "GROUPING".to_string(),
+                false => name.0.to_ascii_lowercase(),
+            };
+            format!("{name}({})", args.join(", "))
         }
         _ => "?column?".to_string(),
     }

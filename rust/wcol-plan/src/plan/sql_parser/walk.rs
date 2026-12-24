@@ -218,6 +218,7 @@ pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, '
         alias: _,
         where_,
         group_by,
+        sets: _,
         having,
         qualify,
         order_by,

@@ -54,20 +54,25 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "aggregates WCOL lacks, and SUM or AVG of DISTINCT",
         &[
-            "A22", "A23", "A24", "A27", "A28", "A29", "A30", "A31", "A32", "A33", "A34", "A35",
-            "A46", "A47", "A51", "S18",
+            "A22", "A23", "A24", "A27", "A28", "A29", "A30", "A33", "A34", "A35", "A46", "A47",
+            "A51", "S18",
         ],
+    ),
+    (
+        "a spread (STDDEV and its like) over a window, or of distinct values",
+        &["A632", "A633"],
     ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
     (
         "a NULL selected, or a constant without FROM",
         &["T12", "S19", "S255", "J30"],
     ),
-    (
-        "GROUP BY ALL, GROUPING SETS, ROLLUP and CUBE",
-        &["G06", "G21", "G22", "G23"],
-    ),
+    ("GROUP BY ALL, and ROLLUP of a BOOLEAN", &["G06", "G49"]),
     ("DISTINCT ON", &["G26"]),
+    (
+        "a FULL JOIN's USING column named alone, or in a *",
+        &["MT77", "MT130"],
+    ),
     (
         "EXISTS of an aggregate, or with OFFSET or LIMIT 0",
         &["S115", "S116", "S117", "S118"],

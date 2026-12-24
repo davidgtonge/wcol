@@ -34,6 +34,7 @@ pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result
         left,
         right,
         on,
+        using: _,
         swapped: _,
     } = &mut **join;
     let sides = [left, right];

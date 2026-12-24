@@ -217,11 +217,11 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let mut group_by = Vec::new();
+        let (mut group_by, mut sets) = (Vec::new(), Vec::new());
         if self.cur.kind == TokKind::KwGroup {
             self.bump()?;
             self.expect(TokKind::KwBy)?;
-            group_by = self.parse_expr_list()?;
+            sets = self.parse_group_by(&mut group_by)?;
         }
         let having = if self.cur.kind == TokKind::KwHaving {
             self.bump()?;
@@ -239,10 +239,127 @@ impl<'a> Parser<'a> {
             alias,
             where_,
             group_by,
+            sets,
             having,
             qualify,
             ..Written::plain(Vec::new(), source)
         })
+    }
+
+    /// What follows GROUP BY: its keys, onto `keys`, and the sets of them its GROUPING SETS,
+    /// ROLLUPs and CUBEs make, by their places there, several making each pair of their sets; none
+    /// of a plain list of keys.
+    fn parse_group_by(&mut self, keys: &mut Vec<Expr<'a>>) -> PResult<Vec<Vec<usize>>> {
+        let mut plain = true;
+        let mut sets: Vec<Vec<usize>> = vec![Vec::new()];
+        loop {
+            let each = match self.parse_sets(keys)? {
+                Some(each) => {
+                    plain = false;
+                    each
+                }
+                None => {
+                    keys.push(self.parse_expr_bp(0)?);
+                    vec![vec![keys.len() - 1]]
+                }
+            };
+            self.check_sets(sets.len() * each.len())?;
+            let pairs =
+                (sets.iter()).flat_map(|set| each.iter().map(|more| [&set[..], more].concat()));
+            sets = pairs.collect();
+            if !self.eat(TokKind::Comma)? {
+                break;
+            }
+        }
+        if plain {
+            sets.clear();
+        }
+        // Each is an operand of a UNION ALL, once rewritten.
+        self.set_operations += sets.len();
+        self.check_sets(self.set_operations)?;
+        Ok(sets)
+    }
+
+    fn check_sets(&self, sets: usize) -> PResult<()> {
+        (sets <= MAX_OPERANDS).then_some(()).ok_or(ParseError {
+            msg: "GROUPING SETS, ROLLUPs and CUBEs of more than 32 sets",
+            at: self.cur.start,
+        })
+    }
+
+    /// The sets of `ROLLUP (...)`, `CUBE (...)` or `GROUPING SETS (...)`, if one is next, their
+    /// keys onto `keys`.
+    fn parse_sets(&mut self, keys: &mut Vec<Expr<'a>>) -> PResult<Option<Vec<Vec<usize>>>> {
+        let follows = self.peek();
+        let opens = follows.is_some_and(|next| next.kind == TokKind::LParen);
+        let sets_of = follows.is_some_and(|next| next.lex.eq_ignore_ascii_case("sets"));
+        if opens && (self.cur_is("rollup") || self.cur_is("cube")) {
+            let cube = self.cur_is("cube");
+            self.bump()?;
+            self.expect(TokKind::LParen)?;
+            let mut parts = vec![self.parse_set(keys)?];
+            while self.eat(TokKind::Comma)? {
+                parts.push(self.parse_set(keys)?);
+            }
+            self.expect(TokKind::RParen)?;
+            if !cube {
+                let first = |kept| parts[..kept].concat();
+                return Ok(Some((0..=parts.len()).rev().map(first).collect()));
+            }
+            let subsets = u32::try_from(parts.len()).ok();
+            let subsets = subsets.and_then(|parts| 1usize.checked_shl(parts));
+            let subsets = subsets.unwrap_or(usize::MAX);
+            self.check_sets(subsets)?;
+            let subset = |kept: usize| {
+                let parts = parts.iter().enumerate();
+                let kept = parts.filter(|(at, _)| kept >> at & 1 == 1);
+                kept.flat_map(|(_, part)| part.iter().copied()).collect()
+            };
+            return Ok(Some((0..subsets).rev().map(subset).collect()));
+        }
+        if !(sets_of && self.cur_is("grouping")) {
+            return Ok(None);
+        }
+        self.bump()?;
+        self.bump()?;
+        self.expect(TokKind::LParen)?;
+        let mut sets = Vec::new();
+        loop {
+            match self.deeper(|parser| parser.parse_sets(keys))? {
+                Some(nested) => sets.extend(nested),
+                None => sets.push(self.parse_set(keys)?),
+            }
+            if !self.eat(TokKind::Comma)? {
+                break;
+            }
+        }
+        self.expect(TokKind::RParen)?;
+        Ok(Some(sets))
+    }
+
+    /// `key`, `(key, ...)` or `()`, onto `keys`: their places there.
+    fn parse_set(&mut self, keys: &mut Vec<Expr<'a>>) -> PResult<Vec<usize>> {
+        let from = keys.len();
+        let (at, cur, nodes, subqueries) = (self.lx.i, self.cur, self.nodes, self.subqueries);
+        if self.eat(TokKind::LParen)? {
+            if self.eat(TokKind::RParen)? {
+                return Ok(Vec::new());
+            }
+            let listed = self.parse_expr_list().and_then(|listed| {
+                self.expect(TokKind::RParen)?;
+                Ok(listed)
+            });
+            let ends = matches!(self.cur.kind, TokKind::Comma | TokKind::RParen);
+            if let (Ok(listed), true) = (listed, ends) {
+                keys.extend(listed);
+                return Ok((from..keys.len()).collect());
+            }
+            // The bracket opened an expression, `(a + 1) * 2`.
+            (self.lx.i, self.cur) = (at, cur);
+            (self.nodes, self.subqueries) = (nodes, subqueries);
+        }
+        keys.push(self.parse_expr_bp(0)?);
+        Ok(vec![from])
     }
 
     /// A FROM's source and its alias: a table or nested query, or a join of them, which has
@@ -259,6 +376,7 @@ impl<'a> Parser<'a> {
                     alias: right_alias,
                 },
                 on: None,
+                using: Vec::new(),
                 swapped: false,
             }));
             alias = None;
@@ -281,16 +399,19 @@ impl<'a> Parser<'a> {
                 break;
             };
             let (right, right_alias) = self.parse_table()?;
-            let on = match crossed {
-                true => None,
-                false if self.eat_ident_word("on")? => Some(self.parse_or_predicate()?),
-                false => {
+            let (mut on, mut using) = (None, Vec::new());
+            if !crossed {
+                if self.eat_ident_word("using")? {
+                    using = self.parse_names()?;
+                } else if self.eat_ident_word("on")? {
+                    on = Some(self.parse_or_predicate()?);
+                } else {
                     return Err(ParseError {
-                        msg: "a JOIN but with ON, such as USING, is not supported",
+                        msg: "a JOIN without ON or USING",
                         at: self.cur.start,
-                    })
+                    });
                 }
-            };
+            }
             let mut left = Joined { source, alias };
             let mut right = Joined {
                 source: right,
@@ -304,6 +425,7 @@ impl<'a> Parser<'a> {
                 left,
                 right,
                 on,
+                using,
                 swapped,
             }));
             alias = None;
@@ -971,6 +1093,10 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 Ok(Expr::Star)
             }
+            TokKind::Ident if Spread::named(self.cur.lex).is_some() && self.calls() => {
+                let aggregate = self.parse_aggregate()?;
+                self.parse_over(aggregate)
+            }
             TokKind::Ident => {
                 let id = self.parse_ident()?;
                 // `DATE '2020-01-02'` is its string cast to a DATE, and so of a TIMESTAMP.
@@ -1085,12 +1211,10 @@ impl<'a> Parser<'a> {
             TokKind::KwMin => AggFn::Min,
             TokKind::KwMax => AggFn::Max,
             TokKind::KwApproxCountDistinct => AggFn::ApproxDistinct,
-            _ => {
-                return Err(ParseError {
-                    msg: "expected aggregate",
-                    at: self.cur.start,
-                })
-            }
+            _ => AggFn::Spread(Spread::named(self.cur.lex).ok_or(ParseError {
+                msg: "expected aggregate",
+                at: self.cur.start,
+            })?),
         };
         self.bump()?;
         self.expect(TokKind::LParen)?;
@@ -1102,6 +1226,17 @@ impl<'a> Parser<'a> {
             Expr::Star
         } else {
             self.parse_expr_bp(0)?
+        };
+        let arg = match func {
+            AggFn::Spread(spread) if spread.of_pairs() => {
+                self.expect(TokKind::Comma)?;
+                Expr::Binary {
+                    op: BinOp::Pair,
+                    left: Box::new(arg),
+                    right: Box::new(self.parse_expr_bp(0)?),
+                }
+            }
+            _ => arg,
         };
 
         self.expect(TokKind::RParen)?;
@@ -1354,9 +1489,14 @@ impl<'a> Parser<'a> {
 
     /// Whether a `(` follows the token, which calls the aggregate it names.
     fn calls(&self) -> bool {
+        (self.peek()).is_some_and(|next| next.kind == TokKind::LParen)
+    }
+
+    /// The token after this one, if one lexes.
+    fn peek(&self) -> Option<Tok<'a>> {
         let mut rest = Lexer::new(self.lx.s);
         rest.i = self.lx.i;
-        rest.next().is_ok_and(|next| next.kind == TokKind::LParen)
+        rest.next().ok()
     }
 
     /// Whether the token is a name: an aggregate's too, which SQL keeps for no other use.

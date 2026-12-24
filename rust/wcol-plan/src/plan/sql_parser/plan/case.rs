@@ -58,7 +58,9 @@ impl Columns<'_, '_> {
             Some(Print::Plain) if all(&[Type::Int]) => Ok(Type::Int),
             Some(Print::Plain) if all(&[Type::Text]) => Ok(Type::Text),
             Some(Print::Plain) if all(&[Type::Int, Type::Float]) => Ok(Type::Float),
-            Some(Print::Plain) | None => Err(PlanError::Unsupported("CASE of values of two types")),
+            Some(Print::Plain) | None => Err(PlanError::Unsupported(
+                "CASE, FILTER, ROLLUP or CUBE of a BOOLEAN, or CASE of values of two types",
+            )),
             Some(_) if one_print && values.iter().all(stored) => Ok(Type::Int),
             Some(_) => Err(PlanError::Unsupported(
                 "CASE of a DATE, TIME, TIMESTAMP, DECIMAL or UUID beside another type",

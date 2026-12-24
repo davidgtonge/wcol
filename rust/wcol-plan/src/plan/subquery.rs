@@ -219,7 +219,7 @@ impl Sources {
 /// What a query job's nested queries answered, from the steps run so far.
 pub enum Answered<'s, 'a> {
     /// The query that reads them, each one's answer, by id, and the steps after theirs.
-    All(Written<'a>, Vec<Answer>, &'s [&'s [u8]]),
+    All(Box<Written<'a>>, Vec<Answer>, &'s [&'s [u8]]),
     /// The graph of the next to run, under its result columns, and its estimated group-state
     /// bytes.
     Next(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
@@ -242,7 +242,7 @@ pub fn answer_subqueries<'s, 'a>(
     loop {
         let id = answers.len();
         let Some(nested) = subquery(&written, id, &answers).map_err(sql_error)? else {
-            return Ok(Answered::All(written, answers, &steps[ran..]));
+            return Ok(Answered::All(Box::new(written), answers, &steps[ran..]));
         };
         let nesting = nested.nesting;
         if nesting == Nesting::Merged {

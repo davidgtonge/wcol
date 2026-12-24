@@ -815,7 +815,8 @@ fn check_rows(payload: &[u8], schema: &Schema, header: &Header) -> Result<(), De
                 | Agg::MaxInt
                 | Agg::SumFloat
                 | Agg::MinFloat
-                | Agg::MaxFloat => {}
+                | Agg::MaxFloat
+                | Agg::Codeviation => {}
             }
         }
     }

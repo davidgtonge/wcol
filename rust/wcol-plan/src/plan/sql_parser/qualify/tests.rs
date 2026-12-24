@@ -96,6 +96,47 @@ fn a_column_two_tables_have_is_refused() {
     assert!(err.to_string().contains("two tables"), "{err}");
 }
 
+/// A USING is the equality of its column on both sides, which is the left side's where the query
+/// names it alone, a RIGHT JOIN's the side whose rows it keeps.
+#[test]
+fn a_using_is_an_equality_of_both_sides() {
+    qualifies(
+        "SELECT both, x FROM a JOIN b USING (both) WHERE both = 1",
+        "SELECT a.both, a.x FROM a JOIN b ON a.both = b.both WHERE a.both = 1",
+    );
+    qualifies(
+        "SELECT both FROM a RIGHT JOIN b USING (both)",
+        "SELECT b.both FROM a RIGHT JOIN b ON b.both = a.both",
+    );
+    qualifies(
+        "SELECT y FROM a JOIN b USING (both) JOIN (SELECT z AS both, ck FROM c) d USING (both)",
+        "SELECT b.y FROM a JOIN b ON a.both = b.both \
+         JOIN (SELECT z AS both, ck FROM c) d ON a.both = d.both",
+    );
+    for sql in [
+        // Either side's: DuckDB takes the one that is not NULL.
+        "SELECT both FROM a FULL JOIN b USING (both)",
+        "SELECT x FROM a JOIN b USING (y)",
+        "SELECT z FROM a JOIN b ON ak = bk JOIN c USING (both)",
+    ] {
+        let mut query = parse_query(sql).unwrap();
+        let refused = qualify(&mut query, &tables(), &Names::default());
+        assert!(matches!(refused, Err(PlanError::Invalid(_))), "{sql}");
+    }
+}
+
+/// A key of several sets is the item its position or alias names, but a column of the name first.
+#[test]
+fn a_key_of_a_grouping_set_is_what_it_names() {
+    qualifies(
+        "SELECT x + 1 AS n, ak AS x, COUNT(*) FROM a GROUP BY CUBE (n, 2, x)",
+        "SELECT x + 1 AS n, ak AS x, COUNT(*) FROM a GROUP BY CUBE (x + 1, ak, x)",
+    );
+    let mut query = parse_query("SELECT x FROM a GROUP BY ROLLUP (2)").unwrap();
+    let refused = qualify(&mut query, &tables(), &Names::default());
+    assert!(matches!(refused, Err(PlanError::Invalid(_))));
+}
+
 /// A `*` of a JOIN is every column of its tables, in the order they are written, and `t.*` those
 /// of `t`; of a SEMI JOIN, of its left side alone.
 #[test]
@@ -129,6 +170,48 @@ fn a_star_of_a_join_is_its_columns() {
     ] {
         qualifies(&format!("SELECT {stars}"), &format!("SELECT {columns}"));
     }
+}
+
+/// A column that a USING joins is in a `*` once, where the first table has it, and is that of the
+/// table whose rows the JOIN keeps; a `t.*` has the table's own.
+#[test]
+fn a_star_has_a_using_column_once() {
+    for (stars, columns) in [
+        (
+            "* FROM a JOIN b USING (both)",
+            "a.ak, a.x, a.both, b.bk, b.y FROM a JOIN b ON a.both = b.both",
+        ),
+        (
+            "b.*, both FROM a LEFT JOIN b USING (both)",
+            "b.bk, b.y, b.both, a.both FROM a LEFT JOIN b ON a.both = b.both",
+        ),
+        (
+            "* FROM a RIGHT JOIN b USING (both)",
+            "a.ak, a.x, b.both, b.bk, b.y FROM a RIGHT JOIN b ON b.both = a.both",
+        ),
+        (
+            "a.* FROM a RIGHT JOIN b USING (both)",
+            "a.ak, a.x, a.both FROM a RIGHT JOIN b ON b.both = a.both",
+        ),
+        (
+            "* FROM a JOIN b USING (both) RIGHT JOIN (SELECT z AS BOTH FROM c) d USING (both)",
+            "a.ak, a.x, d.BOTH, b.bk, b.y FROM a JOIN b ON a.both = b.both \
+             RIGHT JOIN (SELECT z AS BOTH FROM c) d ON d.both = a.both",
+        ),
+        (
+            "* FROM a SEMI JOIN b USING (both)",
+            "a.ak, a.x, a.both FROM a SEMI JOIN b ON a.both = b.both",
+        ),
+        (
+            "a.*, b.both FROM a FULL JOIN b USING (both)",
+            "a.ak, a.x, a.both, b.both FROM a FULL JOIN b ON a.both = b.both",
+        ),
+    ] {
+        qualifies(&format!("SELECT {stars}"), &format!("SELECT {columns}"));
+    }
+    let mut query = parse_query("SELECT * FROM a FULL JOIN b USING (both)").unwrap();
+    let refused = qualify(&mut query, &tables(), &Names::default());
+    assert!(matches!(refused, Err(PlanError::Unsupported(_))));
 }
 
 /// `t.*` of the one table a query reads is `*`, and either is its columns where the query groups

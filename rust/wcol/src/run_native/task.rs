@@ -409,7 +409,8 @@ impl<W: Write> Task<W> {
         let (session, spill) = (&mut self.session, &mut self.spill);
         let io = match session.spill_op() {
             SPILL_OP_GROW => {
-                let plan = decode_grow(session.spill_append_bytes()).map_err(fail)?;
+                let plan =
+                    decode_grow(session.spill_append_bytes()).map_err(|err| task_error(id, err))?;
                 spill.pending = true;
                 spill.growing = true;
                 host.grow(at, plan);
@@ -427,7 +428,8 @@ impl<W: Write> Task<W> {
             // failing on any error between.
             SPILL_OP_RUN_PUT | SPILL_OP_RUN_READ if !host.reserve(at) => return Ok(false),
             SPILL_OP_RUN_PUT => {
-                let put = decode_run_put_open(session.spill_append_bytes()).map_err(fail)?;
+                let put = decode_run_put_open(session.spill_append_bytes())
+                    .map_err(|err| task_error(id, err))?;
                 let body = session.spill_run_upload_body();
                 if body.len() as u64 != put.byte_length {
                     return Err(fail(format!(
@@ -441,7 +443,8 @@ impl<W: Write> Task<W> {
                 spill.put(&put.object_key, from).map_err(fail)?
             }
             SPILL_OP_RUN_READ => {
-                let read = decode_run_read_open(session.spill_append_bytes()).map_err(fail)?;
+                let read = decode_run_read_open(session.spill_append_bytes())
+                    .map_err(|err| task_error(id, err))?;
                 let len = read.length as usize;
                 let slot = session
                     .spill_run_read_slot(len)

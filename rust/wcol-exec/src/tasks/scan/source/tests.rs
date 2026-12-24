@@ -63,7 +63,7 @@ fn a_claiming_scan_knows_its_units_by_footer_index() {
     assert_eq!(more(Some(&claims)), More::Claimable);
     assert_eq!(more(None), More::Nothing);
     let unplanned = Claims::new(&units, &[3, 7]).err().unwrap();
-    assert!(unplanned.contains("row group 9"), "{unplanned}");
+    assert!(unplanned.as_str().contains("row group 9"), "{unplanned}");
 }
 
 #[test]

@@ -30,7 +30,7 @@ pub struct ResidentExec {
 }
 
 impl ResidentExec {
-    pub fn new(config: KMeansConfig) -> Result<Self, String> {
+    pub fn new(config: KMeansConfig) -> WcolResult<Self> {
         let kernel = KMeansKernel { config };
         kernel
             .validate_config()

@@ -559,7 +559,7 @@ impl JoinTask {
         drop(chunks);
         let table = BuildTable::new(rows, &self.key, &mut self.build_hashes)?;
         self.stage = Stage::Probing(Box::new(table));
-        Ok(self.spill.next_part().map(|_| ())?)
+        self.spill.next_part().map(|_| ())
     }
 
     /// Every row of a side is joined or spilled: go on to the next rows, a part's after the

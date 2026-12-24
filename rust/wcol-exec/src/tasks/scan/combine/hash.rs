@@ -5,6 +5,7 @@
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::Fold;
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::WcolResult;
 use wcol_data::WcolBatch;
 
 use super::{build, place, Columns, Inputs, Places};
@@ -29,7 +30,7 @@ pub(crate) struct RowHashes {
 
 impl RowHashes {
     /// The hashes of keys of columns `keys`, typed by `catalog`, grouped as a GROUP BY of them.
-    pub(crate) fn new(keys: &[u32], catalog: &[CatalogColumn]) -> Result<Self, String> {
+    pub(crate) fn new(keys: &[u32], catalog: &[CatalogColumn]) -> WcolResult<Self> {
         let schema = schema(keys, &[], catalog).map_err(|why| format!("{why:?}"))?;
         Ok(Self {
             schema,
@@ -49,7 +50,7 @@ impl RowHashes {
     }
 
     /// The hash of each of `rows`' keys in `batch`, in order.
-    pub(crate) fn hash(&mut self, batch: &WcolBatch<'_>, rows: &[u32]) -> Result<&[u64], String> {
+    pub(crate) fn hash(&mut self, batch: &WcolBatch<'_>, rows: &[u32]) -> WcolResult<&[u64]> {
         place(&mut self.places, &self.inputs, batch)?;
         let columns = Columns {
             batch: batch.columns,

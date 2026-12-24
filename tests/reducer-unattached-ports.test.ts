@@ -14,7 +14,7 @@ import { createPoolInputLatch } from "../src/runtime/host/pool-streams.ts";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runStreamPool, type WcolHost } from "../src/runtime/host/run-stream-pool.ts";
 import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
-import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
+import type { ExecutionPlan } from "../src/runtime/execution-graph.ts";
 import { localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import type { EdgeDestination, RunnableTask } from "../src/runtime/coordinator/run-graph.ts";
 import { createEdgeScans } from "./helpers/edge-scans.ts";

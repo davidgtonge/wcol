@@ -4,7 +4,7 @@
  * has no R2 binding). Its objects go to R2 as the plan lays them out, through the shard export
  * after the reducer when the plan has one (`exportTaskOutput`, as every host exports).
  */
-import type { SinkObject } from "../../../src/runtime/coordinator/run-graph.ts";
+import type { ExportObject } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { exportSink } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { exportTaskOutput } from "../../../src/runtime/host/task-export.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
@@ -22,7 +22,7 @@ export async function exportReducerOutput(
   taskId: number,
   output: Extract<PreparedOutput, { kind: "parquet" }>,
   run: (write: (port: number, chunk: Uint8Array) => Promise<void>) => Promise<unknown>,
-): Promise<SinkObject[]> {
+): Promise<ExportObject[]> {
   const bucket = outputBucketFor(env, output.outputBucket);
   const sink = exportSink(output.layout, (key) => r2BindingSession(bucket, key), output.objectKey);
   const through = output.exportProgram && {

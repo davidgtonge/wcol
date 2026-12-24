@@ -3,7 +3,7 @@ import { errorReceipt } from "../../../src/runtime/error-class.ts";
 import { HttpRangeSource } from "../../../src/runtime/host/ports/http-range.ts";
 import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
 import { runStreamPool } from "../../../src/runtime/host/run-stream-pool.ts";
-import { claimingReadAt } from "../../../src/runtime/coordinator/unit-claims.ts";
+import { claimingReadAt } from "../../../src/runtime/host/claim-read.ts";
 import { isolateId } from "../colo.ts";
 import { createHostBytes } from "../../../src/runtime/host/host-bytes.ts";
 import { createIsolatePeak, isolateLoad, joinIsolate } from "./isolate-load.ts";

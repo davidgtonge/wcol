@@ -4,7 +4,7 @@
  * operators all come from that one plan. This module only encodes requests and decodes plans.
  */
 
-import { decodeExecutionPlanWire, type ExecutionPlan } from "./execution-graph.ts";
+import { decodeExecutionPlanWire, type ExecutionPlan } from "../execution-graph.ts";
 import { wasmLastError, wasmMemoryOffset, wasmMemoryU8 } from "../host/wasm.ts";
 import { plannerWasm, type PlannerWasm, type WcolStreamWasm } from "../host/wasm-stream.ts";
 

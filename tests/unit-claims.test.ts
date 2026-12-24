@@ -1,15 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import {
-  attemptKey,
-  claimingReadAt,
-  CLAIM_SOURCE,
-  forgetWork,
-  nextUnit,
-  NO_UNIT,
-  registerWork,
-  type WorkQueues,
-} from "../src/runtime/coordinator/unit-claims.ts";
+import { attemptKey, forgetWork, nextUnit, registerWork, type WorkQueues } from "../src/runtime/coordinator/unit-claims.ts";
+import { claimingReadAt, CLAIM_SOURCE, NO_UNIT } from "../src/runtime/host/claim-read.ts";
 
 const tasks = [
   { id: 0, work: { group: 0, ownUnits: [0, 1, 2, 3] } },

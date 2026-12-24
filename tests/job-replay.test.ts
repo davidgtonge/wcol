@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { COORDINATOR_SLOT } from "../src/runtime/coordinator/execution-graph.ts";
+import { COORDINATOR_SLOT } from "../src/runtime/execution-graph.ts";
 import {
   assertNoStreamFanOut,
   isFullyColocated,

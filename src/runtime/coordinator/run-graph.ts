@@ -8,7 +8,8 @@
  * edge moves its bytes is the adapter's.
  */
 
-import { COORDINATOR_SLOT, isShardExport } from "./execution-graph.ts";
+import { COORDINATOR_SLOT, isShardExport } from "../execution-graph.ts";
+import type { ExportObject } from "../host/hive-upload-sink.ts";
 import type { GraphPlan } from "./job-replay.ts";
 import { finalizerInputBudget, finalizerInputGuard } from "./task-errors.ts";
 import { classOf, type WcolError } from "../error-class.ts";
@@ -73,26 +74,11 @@ export type RunnableTask = {
 /** One of a task's edges: its output port `partition` (0 for a whole stream) into `taskId` on `slot`. */
 export type EdgeDestination = { partition: number; slot: number; taskId: number };
 
-/** The output ports of a task whose edges go to `destinations`: a partition's id is its port. */
-export function portCount(destinations: readonly { partition: number }[]): number {
-  return Math.max(...destinations.map((destination) => destination.partition)) + 1;
-}
-
-/** One object a sink uploaded. */
-export type SinkObject = {
-  objectKey: string;
-  /** Encoded `partitionBy` values in the object's Hive path; empty when unpartitioned. */
-  partitionValues: string[];
-  bytes: number;
-  /** Rows in the object, when the writer counted them. */
-  rows?: number;
-};
-
 /** An object of a job's output, as the job records it. */
-export type ObjectPart = SinkObject & { parts: number; taskId?: number };
+export type ObjectPart = ExportObject & { parts: number; taskId?: number };
 
 /** What a task whose output leaves the graph wrote: bytes this host holds, or objects it uploaded. */
-export type SinkOutput = { kind: "bytes"; bytes: Uint8Array } | { kind: "objects"; objects: SinkObject[] };
+export type SinkOutput = { kind: "bytes"; bytes: Uint8Array } | { kind: "objects"; objects: ExportObject[] };
 
 /** Where a scan's output goes: along its edges, which the scan's host opens, or into its sink. */
 export type ScanOutput = { kind: "edges"; destinations: readonly EdgeDestination[] } | { kind: "sink" };

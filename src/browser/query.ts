@@ -4,10 +4,10 @@
  * a failure ends the query with its error.
  */
 
-import { COORDINATOR_SLOT } from "../runtime/coordinator/execution-graph.ts";
+import { COORDINATOR_SLOT } from "../runtime/execution-graph.ts";
 import { runQuery, type QueryHost, type QuerySource } from "../runtime/coordinator/job-flow.ts";
 import type { GraphPlan } from "../runtime/coordinator/job-replay.ts";
-import { bytesSink, runInProcess } from "../runtime/host/in-process.ts";
+import { bytesSink, runInProcess } from "../runtime/coordinator/in-process.ts";
 import type { WcolStreamWasm } from "../runtime/host/wasm-stream.ts";
 import { admit, planRequestFor, resultBytesFor, type BrowserProfile, type TableLocation } from "./profile.ts";
 

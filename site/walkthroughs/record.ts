@@ -3,12 +3,13 @@
  * queries over the sample file, on the Wasm that the browser and Cloudflare run.
  */
 
-import { isHashReducer } from "../../src/runtime/coordinator/execution-graph.ts";
+import { isHashReducer } from "../../src/runtime/execution-graph.ts";
 import type { GraphPlan } from "../../src/runtime/coordinator/job-replay.ts";
 import { type GroupBytes, type JobPlan, planJob, readParquetFooter, resultJson } from "../../src/runtime/coordinator/plan-dispatch.ts";
 import { type GraphResult, rootBytes, runGraph } from "../../src/runtime/coordinator/run-graph.ts";
-import { CLAIM_SOURCE, localWork } from "../../src/runtime/coordinator/unit-claims.ts";
-import { createInProcessRemote } from "../../src/runtime/host/in-process.ts";
+import { localWork } from "../../src/runtime/coordinator/unit-claims.ts";
+import { CLAIM_SOURCE } from "../../src/runtime/host/claim-read.ts";
+import { createInProcessRemote } from "../../src/runtime/coordinator/in-process.ts";
 import { stepAsk } from "../../src/runtime/host/pool-step.ts";
 import type { R2OutputBucket } from "../../src/runtime/host/ports/r2-bucket.ts";
 import { SPILL_OP_RUN_PUT } from "../../src/runtime/host/spill-r2-pool-driver.ts";

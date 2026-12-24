@@ -11,11 +11,11 @@ import path from "node:path";
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
-import { isHashReducer } from "../src/runtime/coordinator/execution-graph.ts";
+import { isHashReducer } from "../src/runtime/execution-graph.ts";
 import { rootBytes, runGraph, type PreparedTask } from "../src/runtime/coordinator/run-graph.ts";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { localWork } from "../src/runtime/coordinator/unit-claims.ts";
-import { createInProcessRemote } from "../src/runtime/host/in-process.ts";
+import { createInProcessRemote } from "../src/runtime/coordinator/in-process.ts";
 import { instantiateCoordinatorWasm, slotWasm } from "../src/runtime/host/wasm-node.ts";
 import { fileRangeReader } from "./helpers/streams.ts";
 

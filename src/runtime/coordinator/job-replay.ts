@@ -1,4 +1,4 @@
-import { COORDINATOR_SLOT, type ExecutionPlan } from "./execution-graph.ts";
+import { COORDINATOR_SLOT, type ExecutionPlan } from "../execution-graph.ts";
 
 export type GraphPlan = Extract<ExecutionPlan, { kind: "graph" }>;
 

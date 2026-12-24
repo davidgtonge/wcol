@@ -1,5 +1,5 @@
 /** Hash scans: read sources, partition rows, and push each partition to its reducer. */
-import { claimingReadAt } from "../../../src/runtime/coordinator/unit-claims.ts";
+import { claimingReadAt } from "../../../src/runtime/host/claim-read.ts";
 import { coloOnce, isolateId } from "../colo.ts";
 import { sha256Hex } from "../digest.ts";
 import { runScanStreamPool } from "../../../src/runtime/host/run-scan-stream-pool.ts";

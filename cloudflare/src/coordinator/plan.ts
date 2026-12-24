@@ -7,7 +7,7 @@ import {
   planJob,
   readParquetFooter,
 } from "../../../src/runtime/coordinator/plan-dispatch.ts";
-import { decodeExecutionPlanWire, type ExecutionPlan } from "../../../src/runtime/coordinator/execution-graph.ts";
+import { decodeExecutionPlanWire, type ExecutionPlan } from "../../../src/runtime/execution-graph.ts";
 import type { QueryPlan } from "../../../src/runtime/coordinator/job-flow.ts";
 import { assertNoStreamFanOut, isFullyColocated, type GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";

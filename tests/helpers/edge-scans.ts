@@ -1,5 +1,6 @@
-import { portCount, type PreparedTask, type RunnableTask, type ScanOutput, type ScanResult } from "../../src/runtime/coordinator/run-graph.ts";
-import { claimingReadAt } from "../../src/runtime/coordinator/unit-claims.ts";
+import { portCount } from "../../src/runtime/execution-graph.ts";
+import { type PreparedTask, type RunnableTask, type ScanOutput, type ScanResult } from "../../src/runtime/coordinator/run-graph.ts";
+import { claimingReadAt } from "../../src/runtime/host/claim-read.ts";
 import { runScanStreamPool } from "../../src/runtime/host/run-scan-stream-pool.ts";
 import type { PoolWasm } from "../../src/runtime/host/wasm-stream.ts";
 

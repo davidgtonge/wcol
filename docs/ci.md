@@ -27,7 +27,8 @@ and `wcol-plan`'s unit tests, and that `CREATE MODEL` and an Iceberg table are r
 
 ## `check`
 
-The native reducer server and command, the Wasm and Workers build, the typecheck and
+The native reducer server and command, the Wasm and Workers build, the typecheck, the TypeScript
+lint (`npm run lint:ts`: a promise nobody awaits, an `any`, an unused name; `.oxlintrc.json`) and
 `npm test`. Then `npm run clickbench:local`: the real coordinator and node Workers on
 Miniflare, as Wasm, against the committed 500k sample, checked against live DuckDB under
 `scripts/clickbench-oracle.ts`'s rules. Last, a coordinator built with `iceberg`, and

@@ -11,7 +11,7 @@ import { describe, it, type TestContext } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runLocalGraph } from "./helpers/in-process.ts";
-import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 
 const ROWS_PER_GROUP = 200_000;
 /** Growth allowed between the small and the large run (allocator rounding, page buffers). */
@@ -37,7 +37,6 @@ async function scanOnce(t: TestContext, rowGroups: number): Promise<ScanRun> {
   );
   fd = fs.openSync(parquet, "r");
   try {
-    const node = await instantiateNodeWasm();
     const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(readFileAt, size);

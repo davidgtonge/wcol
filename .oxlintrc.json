@@ -1,0 +1,20 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "categories": { "correctness": "error" },
+  "rules": {
+    // node:test's `it`, `test` and `describe` return promises that the runner awaits.
+    "typescript/no-floating-promises": [
+      "error",
+      { "allowForKnownSafeCalls": [{ "from": "package", "package": "node:test", "name": ["it", "test", "describe"] }] }
+    ],
+    // AGENTS.md: no `any`.
+    "typescript/no-explicit-any": "error",
+    // The hosts are closures in object literals, whose types use method syntax: none reads `this`.
+    "typescript/unbound-method": "off",
+    // `String(value)` of an unknown thrown value, for a message.
+    "typescript/no-base-to-string": "off",
+    "typescript/restrict-template-expressions": "off",
+    // `new Array(n).fill(x)` is how a table of a known size is made.
+    "unicorn/no-new-array": "off"
+  }
+}

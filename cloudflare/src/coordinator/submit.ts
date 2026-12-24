@@ -10,7 +10,6 @@ import { jobSources, type JobSources } from "../../../src/runtime/coordinator/pl
 import type { StageSpan, StageSummary } from "../../../src/runtime/coordinator/stage-timeline.ts";
 import type { AttemptUsage } from "../../../src/runtime/coordinator/attempt-usage.ts";
 import { shouldArmAlarm, sinkTaskIds, sinksToReplay, type GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
-import type { ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
 import { classOf, WcolError } from "../../../src/runtime/error-class.ts";
 import { sha256Hex } from "../digest.ts";
 import type { R2OutputBucket } from "../r2.ts";

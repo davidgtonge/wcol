@@ -28,9 +28,11 @@ const SOURCE_SQL = `SELECT i::BIGINT AS id, (CASE WHEN i % 7 = 0 THEN NULL ELSE 
   FROM range(${ROWS}) r(i)`;
 const COLUMNS = "id, n, name, score, ratio, ok, day, at, atz";
 
+// oxlint-disable-next-line typescript/no-explicit-any -- catalog and manifest JSON, read by path
 type Json = Record<string, any>;
 
 /** JSON with integers past a double kept as their digits, as snapshot ids are. */
+// oxlint-disable-next-line typescript/no-explicit-any -- as `Json`
 const exact = (text: string): any =>
   JSON.parse(text, (_key, value, context?: { source: string }) =>
     typeof value === "number" && !Number.isSafeInteger(value) && /^-?\d+$/.test(context?.source ?? "")
@@ -381,7 +383,9 @@ describe("a job that appends to an Iceberg table", { skip: notBuilt }, () => {
     catalog.create("late");
     const { jobs } = cluster(lake, uri);
     const before = catalog.commits.length;
-    catalog.faults.push("failed-before", async () => void assert.ok(catalog.apply("late", catalog.commits[before]!)));
+    catalog.faults.push("failed-before", async () => {
+      assert.ok(catalog.apply("late", catalog.commits[before]!));
+    });
     const answer = await run(jobs, append("late", `SELECT ${COLUMNS} FROM t`, "late"));
     assert.equal(answer.state, "completed", JSON.stringify(answer));
     assert.equal(catalog.commits.length - before, 2);
@@ -432,7 +436,9 @@ describe("a job that appends to an Iceberg table", { skip: notBuilt }, () => {
       const { jobs } = cluster(lake, uri);
       // With the catalog down before it answers, the commit is applied and its answer refused.
       catalog.faults.push(...faults);
-      if (table === "gone") catalog.faults[0] = async () => void queueMicrotask(() => (catalog.down = true));
+      if (table === "gone") catalog.faults[0] = async () => {
+        queueMicrotask(() => (catalog.down = true));
+      };
       const pending = await run(jobs, append(`pending-${table}`, `SELECT ${COLUMNS} FROM t`, table));
       if (table === "stubborn") {
         assert.equal(pending.state, "running", JSON.stringify(pending));

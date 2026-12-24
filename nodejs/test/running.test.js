@@ -42,7 +42,7 @@ test('a query nobody reads runs nothing', async () => {
 test('an answer larger than the memory waits for a slow reader', async () => {
   await collect();
   const [before, memory] = [process.memoryUsage().rss, 128 * MIB];
-  const wide = `SELECT WatchID, ${[...'abcdefgh'].map((name) => `URL AS ${name}`)} FROM hits`;
+  const wide = `SELECT WatchID, ${'abcdefgh'.split('').map((name) => `URL AS ${name}`)} FROM hits`;
   let [rows, bytes, most] = [0, 0, 0];
   const tables = { hits: Array(4).fill(HITS) };
   for await (const batch of query(tables, wide, { threads: 2, memory }).columns()) {
@@ -159,7 +159,7 @@ test('a program at rest holds no memory of the queries it ran', async () => {
   const sql = 'SELECT URL, COUNT(*) AS n FROM hits GROUP BY URL ORDER BY n DESC LIMIT 5000';
   const after = [];
   for (let n = 1; n <= 300; n++) {
-    if (n % 3 === 0) for await (const row of query({ hits }, sql, { threads: 4 })) void row;
+    if (n % 3 === 0) for await (const _row of query({ hits }, sql, { threads: 4 }));
     else if (n % 3 === 1) await Array.fromAsync(query({ hits }, sql, { threads: 4 }).columns());
     else for await (const row of long()) if (row) break;
     if (n % 100 > 0) continue;

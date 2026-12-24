@@ -11,7 +11,7 @@ import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runLocalGraph } from "./helpers/in-process.ts";
-import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 
 function heapMb(): number {
   return process.memoryUsage().heapUsed / (1024 * 1024);
@@ -37,7 +37,6 @@ describe("scale milestone", { concurrency: 1 }, () => {
     await duck.run(
       `COPY (SELECT i::BIGINT AS k FROM range(${rows}) t(i)) TO '${file.replaceAll("'", "''")}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)`,
     );
-    const node = await instantiateNodeWasm();
     const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(file).size;
     const footer = await readParquetFooter((offset, length) => readAt(file, offset, length), size);
@@ -108,7 +107,6 @@ describe("scale milestone", { concurrency: 1 }, () => {
     await duck.run(
       `COPY (SELECT i::BIGINT AS k FROM range(${rows}) t(i)) TO '${file.replaceAll("'", "''")}' (FORMAT PARQUET)`,
     );
-    const node = await instantiateNodeWasm();
     const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(file).size;
     const footer = await readParquetFooter((offset, length) => readAt(file, offset, length), size);

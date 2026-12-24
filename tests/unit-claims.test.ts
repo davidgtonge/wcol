@@ -63,7 +63,7 @@ describe("scan work queues", () => {
       }
       given.push(unit);
     }
-    assert.deepEqual(given.sort(), [0, 1, 2, 3, 4]);
+    assert.deepEqual(given.sort((a, b) => a - b), [0, 1, 2, 3, 4]);
   });
 
   it("keeps attempts apart and refuses a task without a queue", () => {

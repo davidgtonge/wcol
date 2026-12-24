@@ -86,6 +86,14 @@ test("threads spill within their budget, and answer as one that has room", async
   assert.ok(tight.stats.peakMemoryBytes <= 128 * MIB, `held ${tight.stats.peakMemoryBytes} bytes`);
 });
 
+test("a table a step writes on threads counts in the query's memory", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const table = (columns: string) => `WITH a AS (SELECT ${columns}, COUNT(*) AS c FROM hits GROUP BY ${columns}) SELECT SUM(x.c) FROM a x JOIN a y ON x.WatchID = y.WatchID`;
+  const [wide, narrow] = [await queryOnThreads(2, table("WatchID, URL"), source), await queryOnThreads(2, table("WatchID"), source)];
+  assert.equal(wide.text, narrow.text);
+  assert.ok(wide.stats.peakMemoryBytes > narrow.stats.peakMemoryBytes + 10 * MIB, `${wide.stats.peakMemoryBytes} and ${narrow.stats.peakMemoryBytes} bytes`);
+});
+
 test("a query on threads that fails stops them, and says why", async () => {
   const source = blobSource(await openAsBlob(SAMPLE));
   let ended = 0;

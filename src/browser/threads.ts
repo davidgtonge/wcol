@@ -14,7 +14,7 @@ import type { ThreadMethods } from "./thread.ts";
 export type ThreadHost = {
   read(source: number, offset: number, length: number): Promise<Uint8Array>;
   nextUnit(taskId: number): number | null;
-  /** Told the Wasm memory thread `thread` holds, whenever it changes. */
+  /** Told what thread `thread` holds, its Wasm memory and its sinks' bytes, whenever it changes. */
   memory(thread: number, bytes: number): void;
 };
 

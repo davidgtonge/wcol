@@ -4,7 +4,7 @@
  * worker, sends edges to the other threads itself, and spills to a file of its own.
  */
 
-import { createInProcessRemote, type InProcessRemote } from "../runtime/coordinator/in-process.ts";
+import { bytesSink, createInProcessRemote, type InProcessRemote } from "../runtime/coordinator/in-process.ts";
 import type { EdgeDestination, PreparedTask, RunnableTask, ScanOutput, TaskOutput } from "../runtime/coordinator/run-graph.ts";
 import { errorReceipt, receiptError, type ErrorReceipt } from "../runtime/error-class.ts";
 import { instantiateWasm } from "../runtime/host/wasm.ts";
@@ -64,6 +64,8 @@ function threadMethods(query: Caller<QueryMethods>, openSpill: () => Promise<Spi
     begin: async ({ module, rowMemoryBytes }: { module: WebAssembly.Module; rowMemoryBytes: number }) => {
       const graphId = graphs++;
       const memories: WebAssembly.Memory[] = [];
+      /** What the graph's sinks here wrote, held until the query worker takes it. */
+      let sinkBytes = 0;
       let reported = 0;
       const remote = createInProcessRemote({
         instance: async () => {
@@ -73,10 +75,11 @@ function threadMethods(query: Caller<QueryMethods>, openSpill: () => Promise<Spi
         },
         readAt: (source, offset, length) => query("read", { source, offset, length }),
         nextUnit: (taskId) => query("nextUnit", taskId),
+        openSink: () => bytesSink((bytes) => (sinkBytes += bytes)),
         spill: (task) => ({ bucket: spill.bucket, keyPrefix: `g${graphId}/t${task.taskId}/` }),
         rowMemoryBytes,
         yieldToEventLoop: async () => {
-          const held = memories.reduce((sum, { buffer }) => sum + buffer.byteLength, 0);
+          const held = memories.reduce((sum, { buffer }) => sum + buffer.byteLength, sinkBytes);
           if (held !== reported) await query("memory", (reported = held));
           await yieldNow();
         },

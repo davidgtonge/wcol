@@ -84,7 +84,7 @@ export async function runBrowserQuery(
   /** What the query's sinks wrote, which it holds until it ends: its steps' rows and tables, its answer's rows. */
   let heldBytes = 0;
   let peakMemoryBytes = 0;
-  /** The Wasm memory each thread last said it holds. */
+  /** What each thread last said it holds. */
   const threadBytes: number[] = [];
   let threads: QueryThreads | undefined;
   const measure = () => {
@@ -120,7 +120,6 @@ export async function runBrowserQuery(
     admit,
     run: async (graph, sources) => {
       running = [coordinator];
-      threadBytes.length = 0;
       // A query's graphs number their tasks alike, and a task its runs.
       const graphId = graphs++;
       let confirmed: Promise<void> | undefined;
@@ -172,7 +171,12 @@ export async function runBrowserQuery(
         },
         rowBytesFor(profile),
       );
-      return runGraph({ ...plan, remote: bySlot(here, nodes), signal: stopped.signal });
+      const ran = await runGraph({ ...plan, remote: bySlot(here, nodes), signal: stopped.signal });
+      // Held here from now on; the sinks of tasks here counted theirs as they wrote.
+      const onThreads = new Set(graph.tasks.filter((task) => task.slot !== COORDINATOR_SLOT).map((task) => task.id));
+      for (const { taskId, output } of ran.sinks) if (onThreads.has(taskId) && output.kind === "bytes") heldBytes += output.bytes.byteLength;
+      threadBytes.length = 0;
+      return ran;
     },
   };
   try {

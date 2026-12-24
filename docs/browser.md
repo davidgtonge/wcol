@@ -41,7 +41,7 @@ The file is not uploaded. WCOL reads it from the disk, in background workers, so
 |---|---|---|
 | `table` | `"hits"` | What the query calls the file |
 | `memoryBytes` | 1 GiB | The memory the query may use, from 64 MiB to 4 GiB |
-| `threads` | up to 4 | The workers to share the query between, from 1 to 8. Without it, WCOL uses at most one for each core and each 256 MiB of memory |
+| `threads` | up to 4 | The workers to share the query between, from 1 to 8. Without it, WCOL uses at most one for each core and each 256 MiB of memory. Fewer threads hold less memory |
 | `rowCap` | 10,000 | The most rows to return. If there were more, `truncated` is true |
 | `confirmDownload` | does not ask | A function that gets the number of bytes a query may read from its URL, and returns whether to go on |
 

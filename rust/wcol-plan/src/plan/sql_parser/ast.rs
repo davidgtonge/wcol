@@ -16,6 +16,9 @@ pub struct Query<'a, From = Reads<'a>> {
     pub alias: Option<Ident<'a>>,
     pub where_: Option<Expr<'a>>,
     pub group_by: Vec<Expr<'a>>,
+    /// The sets of GROUPING SETS, ROLLUP or CUBE, each its keys' places in `group_by`: none of a
+    /// plain GROUP BY, nor after [`super::grouping_sets`].
+    pub sets: Vec<Vec<usize>>,
     pub having: Option<Expr<'a>>,
     /// Which rows it keeps once their windows are computed: none after [`super::kept_rows`].
     pub qualify: Option<Expr<'a>>,
@@ -70,6 +73,7 @@ impl<'a> Written<'a> {
             alias: None,
             where_: None,
             group_by: Vec::new(),
+            sets: Vec::new(),
             having: None,
             qualify: None,
             order_by: Vec::new(),
@@ -127,6 +131,8 @@ pub struct Join<'a> {
     pub right: Joined<'a>,
     /// `None` of a CROSS JOIN, which is an INNER one that pairs every row.
     pub on: Option<Expr<'a>>,
+    /// The columns of a USING: none after [`super::qualify`], which makes them its ON.
+    pub using: Vec<Ident<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

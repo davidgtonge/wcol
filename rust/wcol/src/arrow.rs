@@ -291,6 +291,10 @@ fn sums(offsets: &[u32], bytes: &[u8]) -> WcolResult<Buffer> {
 }
 
 /// Text or bytes, in the vectors they came in.
+#[allow(
+    unsafe_code,
+    reason = "Arrow's unchecked string array, of offsets and bytes checked as it needs"
+)]
 fn strings(offsets: Vec<u32>, bytes: Vec<u8>, nulls: &[u8], to: &DataType) -> WcolResult<ArrayRef> {
     if i32::try_from(bytes.len()).is_err() {
         let why = "a batch of its text is past Arrow's 2 GiB";

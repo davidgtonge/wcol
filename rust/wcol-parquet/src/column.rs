@@ -1114,17 +1114,30 @@ impl ChunkReader {
         if !self.join(page.mode, out, cx) {
             return Ok(0);
         }
-        if page.kernel != PageKernel::Materialize {
-            let read = self.filter(&mut page, rows, out, cx)?;
-            self.phase = Phase::Reading(page);
-            return match read {
-                0 if out.rows == 0 => Err(Problem::ValueTooLong),
-                read => Ok(read),
-            };
+        let read = match page.kernel {
+            PageKernel::Materialize => self.materialize(&mut page, rows, out, cx),
+            _ => self.filter(&mut page, rows, out, cx),
+        };
+        self.phase = Phase::Reading(page);
+        match read? {
+            // Only byte arrays stop before a row: one that does not fit an empty region never
+            // will.
+            0 if out.rows == 0 => Err(Problem::ValueTooLong),
+            read => Ok(read),
         }
-        // The materializing read stays here, not in a method beside `filter`: as one, it was
-        // inlined into `fill` whole, and the fused kernels' loops there lost registers to it
-        // (3 instructions a row of a PLAIN byte-array filter).
+    }
+
+    /// Read up to `rows` rows as the batch's mode gives them, ids or values, and test the values
+    /// by the column's predicates.
+    // Inlined into `fill`, it cost the fused kernels' loops there 3 instructions a row (Q20).
+    #[inline(never)]
+    fn materialize(
+        &self,
+        page: &mut Page,
+        rows: usize,
+        out: &mut Output,
+        cx: &mut Context<'_>,
+    ) -> Result<usize, Problem> {
         let fresh = out.unread();
         let Output {
             present,
@@ -1215,14 +1228,7 @@ impl ChunkReader {
                 };
                 page.reader.read(bytes, present, out)
             }
-        };
-        self.phase = Phase::Reading(page);
-        let read = match read? {
-            // Only byte arrays stop before a row: one that does not fit an empty region never
-            // will.
-            0 if filled == 0 => return Err(Problem::ValueTooLong),
-            read => read,
-        };
+        }?;
         if let Some(c) = cx.counters.as_mut().filter(|_| mode == Mode::Values) {
             c.value_bytes += number_bytes(values, read);
         }
@@ -1293,12 +1299,8 @@ impl ChunkReader {
             ..
         } = out;
         let filled = *filled;
-        let room = cx
-            .arena
-            .page_mut(self.slot)
-            .expect("a column's page is in its slot");
-        let (bytes, _) = room.split_at_mut(page.size);
-        let present = &mut present[filled..filled + rows];
+        let room = self.page(cx.arena).expect("a column's page is in its slot");
+        let (bytes, present) = (&room[..page.size], &mut present[filled..filled + rows]);
         let (reader, selection) = (&mut page.reader, cx.selection.as_deref_mut());
         let counters = cx.counters.as_deref_mut();
         let read = match page.kernel {

@@ -129,7 +129,7 @@ impl Reply {
             Some((from, to)) => from.parse().unwrap()..size.min(to.parse::<u64>().unwrap() + 1),
         };
         if part.is_empty() {
-            return Self::status(416);
+            return Self::status(416).with("content-range", format!("bytes */{size}"));
         }
         let reply = match range {
             None => Self::status(200),

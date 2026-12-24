@@ -9,6 +9,7 @@
 //! - [`rest`]: the memory queries have freed, given back.
 
 #![deny(unused, dead_code)]
+#![deny(unsafe_code)]
 
 mod answer;
 mod connection;
@@ -33,6 +34,7 @@ mod _checked {
     use crate::failure::WcolError;
 }
 
+#[allow(unsafe_code, reason = "Python's entry point")]
 unsafe extern "C" {
     /// What `#[pymodule]` makes of [`_checked`].
     fn PyInit__checked() -> *mut ffi::PyObject;
@@ -43,6 +45,7 @@ unsafe extern "C" {
 ///
 /// # Safety
 /// For Python alone to call, as it imports the module.
+#[allow(unsafe_code, reason = "Python's entry point")]
 #[no_mangle]
 pub unsafe extern "C" fn PyInit__native() -> *mut ffi::PyObject {
     // SAFETY: Python calls this attached, and so may this.

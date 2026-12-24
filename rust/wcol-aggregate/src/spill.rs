@@ -90,7 +90,8 @@ pub struct SpillStats {
     pub read: Volume,
     /// Spills started because the host refused to grow the table.
     pub refused: Triggers,
-    /// Spills started because the table was already at its planned size. The rest of
+    /// Spills started because the table was already at its planned size, or gained nothing by
+    /// growing to it ([`bypass::ends_early`]). The rest of
     /// `spilled.runs` are the groups resident once the streams end, or once a partition that
     /// split is read.
     pub at_size: Triggers,

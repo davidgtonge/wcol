@@ -1120,7 +1120,16 @@ fn next_size(part: Part, have: usize, most: usize) -> usize {
 /// A part past the config's size counts the others at least at theirs: it grows into room past
 /// the whole table at the config's size, never into room the others have yet to take, so a
 /// table that grew and one opened at full size grow alike.
+///
+/// A receiving table that gains nothing by growing spills instead ([`bypass::ends_early`]).
 pub(crate) fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
+    if let Phase::Receiving = r.phase {
+        if let Some(intake) = bypass::ends_early(r.intake, r.table.len(), r.target.is_none()) {
+            r.intake = intake;
+            *r.stats.spill.at_size.of(part) += 1;
+            return spill::no_room(r, part, Then::Receive);
+        }
+    }
     let (have, most) = (r.table.capacity(part), most(&r.config, part));
     let past = have >= most
         && match r.rebuild {

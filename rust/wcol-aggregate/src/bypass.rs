@@ -17,6 +17,14 @@
 //! An appending table holds a key in as many groups as it came, so it must spill rather than
 //! output: only a reducer that has spilled appends, and such a reducer spills every table it
 //! receives into. A combiner's frames are partials, which may repeat a key.
+//!
+//! A reducer's first filling does not wait to be full ([`ends_early`]). A table of keys that
+//! mostly come once grows past the cache only to spill, and every key then goes into a table
+//! twice: that filling ends at [`EARLY`] groups, and the next [`APPENDED`] append at that size.
+//! Each key is then looked up once, in its partition's rebuild, whose table is small. How often
+//! keys repeat over the whole input is not known by then, so this happens once a reducer: the
+//! fillings after those find groups by key in a table that grows, and what was appended is a
+//! few times the groups a table would have held.
 
 use crate::table::Find;
 
@@ -26,6 +34,14 @@ pub(crate) const RECEIVING: u64 = 100;
 
 /// Fillings appended before one finds groups by key again.
 const APPENDED: u32 = 8;
+
+/// The groups at which a reducer's first filling may end, and those appended after it: a table
+/// this large, its index aside, is under a megabyte of narrow groups.
+const EARLY: usize = 24_576;
+
+/// A first filling that at [`EARLY`] groups has saved under one byte in this many ends there:
+/// keys drawn evenly then repeat so rarely only when there are over four times [`EARLY`].
+const EARLY_SAVES_UNDER: u64 = 8;
 
 /// How a filling of the receiving table takes rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +75,19 @@ pub(crate) fn next(filled: Intake, saves_under: u64) -> Intake {
         }
         Intake::Append { more } if more > 0 => Intake::Append { more: more - 1 },
         Intake::ByKey { .. } | Intake::Append { .. } => Intake::FIRST,
+    }
+}
+
+/// What a receiving table of `groups` that `filled` takes, when it asks to grow, spills as
+/// instead: its `first` filling, when it saved little so far, and each filling appended. `None`
+/// when it grows.
+pub(crate) fn ends_early(filled: Intake, groups: usize, first: bool) -> Option<Intake> {
+    match filled {
+        _ if groups < EARLY => None,
+        Intake::ByKey { brought, saved } => (first
+            && saved.saturating_mul(EARLY_SAVES_UNDER) < brought)
+            .then_some(Intake::Append { more: APPENDED }),
+        Intake::Append { .. } => Some(filled),
     }
 }
 
@@ -104,6 +133,23 @@ mod tests {
         // Another threshold: a tenth.
         assert_eq!(next(by_key(10_000, 999), 10).find(), Find::Append);
         assert_eq!(next(by_key(10_000, 1_000), 10), Intake::FIRST);
+    }
+
+    #[test]
+    fn a_first_filling_that_saves_little_ends_early_and_the_next_eight_append_at_its_size() {
+        let by_key = |saved| Intake::ByKey {
+            brought: 8_000,
+            saved,
+        };
+        assert_eq!(ends_early(by_key(0), EARLY - 1, true), None);
+        assert_eq!(ends_early(by_key(1_000), EARLY, true), None);
+        assert_eq!(ends_early(by_key(0), EARLY, false), None);
+        let mut i = ends_early(by_key(999), EARLY, true).expect("it ends");
+        for _ in 0..APPENDED {
+            i = next(i, RECEIVING);
+            assert_eq!(ends_early(i, EARLY, false), Some(i));
+        }
+        assert_eq!(next(i, RECEIVING), Intake::FIRST);
     }
 
     #[test]

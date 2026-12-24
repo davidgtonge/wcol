@@ -4368,3 +4368,31 @@ fn rows_that_hardly_repeat_bypass_the_lookup_and_rebuild_alike() {
         }
     }
 }
+
+/// A table with room for every key still spills once at 24,576 groups when they hardly repeat,
+/// and appends the fillings after it; when they do repeat, it grows and never spills.
+#[test]
+fn a_large_table_of_keys_that_hardly_repeat_spills_early_and_rebuilds_alike() {
+    let mut rng = Rng(98);
+    for keys in [Keys::Numeric, Keys::Strings] {
+        let schema = keys.schema();
+        for (distinct, early) in [(1 << 30, true), (10_000, false)] {
+            let input = (0..60)
+                .map(|_| snapshot(&mut rng, keys, 1_000, distinct))
+                .collect();
+            let (stream, payloads) = stream_of(&schema, input);
+            let (expect, expect_passed) = oracle(&grouped_aggs(), &payloads);
+            let c = config(schema.clone(), 1, 80_000, 4_096);
+            let (out, stats) = run_granting(c, vec![stream], 1, 40_000, isize::MAX);
+            let (got, passed, _) = read_output(&schema, &out);
+            let case = format!("{keys:?} of {distinct}: {stats:?}");
+            assert_same(&got, &expect, &case);
+            assert_eq!(passed, expect_passed, "{case}");
+            assert_eq!(
+                (stats.spills > 0, stats.appended > 0),
+                (early, early),
+                "{case}"
+            );
+        }
+    }
+}

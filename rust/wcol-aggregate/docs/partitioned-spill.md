@@ -154,6 +154,13 @@ within a segment. Each block's check is therefore bound to its offset in the seg
 - An appending table holds a key in several groups, so it must never output. Only a reducer
   that has spilled appends, and such a reducer spills every receiving table at the end. A
   rebuild always finds by key: the mode is set as each spill empties the table.
+- A reducer's first filling ends early when it saves little: under an eighth of its bytes at
+  24,576 groups, where it would ask to grow (`bypass::ends_early`). The next 8 append, each at
+  that size, and the fillings after them find by key in a table that grows, as before. Without
+  it, keys that mostly come once all go into a growing table that then spills, and into their
+  partition's rebuild after: `COUNT(DISTINCT UserID)` over ClickBench's 100M rows inserted 35.5M
+  keys for the 21.9M its reducers took. What is appended is at most 9 fillings, a few times the
+  groups such a table would have held, since keys that saved so little number over 4 fillings.
 - The table is the one find-or-insert (`table::group`); appending skips its probe and index
   put. The index stays empty while a table appends, so a growth does not rebuild it.
 - Tests: `bypass::tests` (the policy and the byte count), and

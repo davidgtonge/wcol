@@ -2,13 +2,12 @@
 //! backed by one bounded egress buffer per logical output port.
 
 use crate::program::stream_program::{
-    plan_operator, OP_FINALISE, OP_HASH_REDUCER, OP_PAGE_COMPACT, OP_SCAN,
+    plan_operator, OP_FINALISE, OP_HASH_REDUCER, OP_JOIN, OP_PAGE_COMPACT, OP_SCAN,
 };
 use crate::program::types::CLAIM_TICKETS;
 use crate::tasks::finalise::{
     decode_finalise_program, FinaliseError, FinaliseTask, Input, Rows, Streamed, Tail,
 };
-#[cfg(feature = "native")]
 use crate::tasks::join::{decode_join_program, JoinAction, JoinTask};
 use crate::tasks::page_copy::program::decode_page_copy;
 use crate::tasks::page_copy::PageCopy;
@@ -211,12 +210,10 @@ enum Driver {
     PageCopy(Box<Reading<PageCopy>>),
     /// A join task: its build ports to their ends, then its probe ports. Native only, for now
     /// (`docs/hash-join-plan.md`, decision 4): the Wasm builds leave it out.
-    #[cfg(feature = "native")]
     Join(Box<Joining>),
 }
 
 /// A join task, and whether it has finished.
-#[cfg(feature = "native")]
 struct Joining {
     task: JoinTask,
     finished: bool,
@@ -323,105 +320,75 @@ impl StreamPoolSession {
     ) -> WcolResult<Self> {
         Self::validate_counts(input_ports, output_ports)?;
         let (op, mut body) = plan_operator(program)?;
-        if op == OP_HASH_REDUCER {
-            if output_ports == 0 {
-                return Err(WcolError::from("the reducer needs an output port"));
+        let driver = match op {
+            OP_HASH_REDUCER => {
+                if output_ports == 0 {
+                    return Err(WcolError::from("the reducer needs an output port"));
+                }
+                Driver::Reduce(Box::new(ReduceTask::open(
+                    &mut body,
+                    input_ports,
+                    budget_share,
+                    output_bytes as usize,
+                    parts,
+                )?))
             }
-            let reducer = ReduceTask::open(
-                &mut body,
-                input_ports,
-                budget_share,
-                output_bytes as usize,
-                parts,
-            )?;
-            return Self::open(
-                input_ports,
-                output_ports,
-                input_bytes,
-                output_bytes,
-                Driver::Reduce(Box::new(reducer)),
-            );
-        }
-        if op == OP_FINALISE {
-            if output_ports == 0 {
-                return Err(WcolError::from("a finaliser needs an output port"));
+            OP_FINALISE => {
+                if output_ports == 0 {
+                    return Err(WcolError::from("a finaliser needs an output port"));
+                }
+                Driver::Finalise(Box::new(FinaliseTask::open(
+                    &decode_finalise_program(program)?,
+                    input_ports,
+                    budget_share,
+                    output_bytes as usize,
+                    parts,
+                )?))
             }
-            let finaliser = FinaliseTask::open(
-                &decode_finalise_program(program)?,
-                input_ports,
-                budget_share,
-                output_bytes as usize,
-                parts,
-            )?;
-            return Self::open(
-                input_ports,
-                output_ports,
-                input_bytes,
-                output_bytes,
-                Driver::Finalise(Box::new(finaliser)),
-            );
-        }
-        if op == OP_SCAN {
-            let program = decode_scan_program(&mut body)?;
-            let task = ScanTask::open(&program, output_bytes as usize)?;
-            if task.ports() > output_ports {
+            OP_SCAN => {
+                let program = decode_scan_program(&mut body)?;
+                let task = ScanTask::open(&program, output_bytes as usize)?;
+                if task.ports() > output_ports {
+                    return Err(WcolError::from(format!(
+                        "the scan writes {} ports but the pool has {output_ports} output ports",
+                        task.ports()
+                    )));
+                }
+                Driver::Scan(Reading::new(task))
+            }
+            OP_JOIN => {
+                let program = decode_join_program(&mut body)?;
+                if program.input_ports() != input_ports {
+                    return Err(WcolError::from(format!(
+                        "the join reads {} ports but the pool has {input_ports} input ports",
+                        program.input_ports()
+                    )));
+                }
+                let task = JoinTask::open(&program, output_bytes as usize, parts)?;
+                if task.ports() > output_ports {
+                    return Err(WcolError::from(format!(
+                        "the join writes {} ports but the pool has {output_ports} output ports",
+                        task.ports()
+                    )));
+                }
+                Driver::Join(Box::new(Joining {
+                    task,
+                    finished: false,
+                }))
+            }
+            OP_PAGE_COMPACT => {
+                if output_ports == 0 {
+                    return Err(WcolError::from("a page copy needs an output port"));
+                }
+                Driver::PageCopy(Reading::new(PageCopy::open(&decode_page_copy(&mut body)?)?))
+            }
+            _ => {
                 return Err(WcolError::from(format!(
-                    "the scan writes {} ports but the pool has {output_ports} output ports",
-                    task.ports()
-                )));
+                    "the stream pool runs no opcode {op}"
+                )))
             }
-            return Self::open(
-                input_ports,
-                output_ports,
-                input_bytes,
-                output_bytes,
-                Driver::Scan(Reading::new(task)),
-            );
-        }
-        #[cfg(feature = "native")]
-        if op == crate::program::stream_program::OP_JOIN {
-            let program = decode_join_program(&mut body)?;
-            if program.input_ports() != input_ports {
-                return Err(WcolError::from(format!(
-                    "the join reads {} ports but the pool has {input_ports} input ports",
-                    program.input_ports()
-                )));
-            }
-            let task = JoinTask::open(&program, output_bytes as usize, parts)?;
-            if task.ports() > output_ports {
-                return Err(WcolError::from(format!(
-                    "the join writes {} ports but the pool has {output_ports} output ports",
-                    task.ports()
-                )));
-            }
-            let joining = Joining {
-                task,
-                finished: false,
-            };
-            return Self::open(
-                input_ports,
-                output_ports,
-                input_bytes,
-                output_bytes,
-                Driver::Join(Box::new(joining)),
-            );
-        }
-        if op == OP_PAGE_COMPACT {
-            if output_ports == 0 {
-                return Err(WcolError::from("a page copy needs an output port"));
-            }
-            let copy = PageCopy::open(&decode_page_copy(&mut body)?).map_err(WcolError::from)?;
-            return Self::open(
-                input_ports,
-                output_ports,
-                input_bytes,
-                output_bytes,
-                Driver::PageCopy(Reading::new(copy)),
-            );
-        }
-        Err(WcolError::from(format!(
-            "the stream pool runs no opcode {op}"
-        )))
+        };
+        Self::open(input_ports, output_ports, input_bytes, output_bytes, driver)
     }
 
     fn open(
@@ -480,7 +447,6 @@ impl StreamPoolSession {
                 Input::Rows(r) => r.copied(),
             },
             Driver::Scan(_) | Driver::PageCopy(_) => 0,
-            #[cfg(feature = "native")]
             Driver::Join(_) => 0,
         }
     }
@@ -736,7 +702,6 @@ impl StreamPoolSession {
         let mut touched: Ports = match self.driver {
             Driver::Reduce(_) | Driver::Finalise(_) => 1,
             Driver::Scan(_) | Driver::PageCopy(_) => 0,
-            #[cfg(feature = "native")]
             Driver::Join(_) => 0,
         };
         let (processed, spill_exec) = match &mut self.driver {
@@ -774,7 +739,6 @@ impl StreamPoolSession {
                 ),
                 false,
             ),
-            #[cfg(feature = "native")]
             Driver::Join(join) => (
                 Self::step_join_ports(
                     &mut self.inputs,
@@ -835,7 +799,6 @@ impl StreamPoolSession {
             Driver::Finalise(f) => f.finished(),
             Driver::Scan(scan) => scan.finished,
             Driver::PageCopy(copy) => copy.finished,
-            #[cfg(feature = "native")]
             Driver::Join(join) => join.finished,
         }
     }
@@ -1267,7 +1230,6 @@ impl StreamPoolSession {
         }
     }
 
-    #[cfg(feature = "native")]
     /// Step the join task until it waits on the host: for input none of the ports it reads
     /// has, room in a port's slot, a growth, or its spill's operation. It reads only its build
     /// ports until they have all ended: its probe ports' slots stay full, which holds the probe
@@ -1306,7 +1268,6 @@ impl StreamPoolSession {
         work
     }
 
-    #[cfg(feature = "native")]
     /// The next slot's bytes, or end, of a port the join task reads now: whether there was
     /// any.
     fn feed_join(inputs: &mut [InPort], task: &mut JoinTask) -> WcolResult<bool> {
@@ -1331,7 +1292,6 @@ impl StreamPoolSession {
             Driver::Scan(scan) => scan.read_at,
             Driver::PageCopy(copy) => copy.read_at,
             Driver::Reduce(_) | Driver::Finalise(_) => (0, 0, 0, 0),
-            #[cfg(feature = "native")]
             Driver::Join(_) => (0, 0, 0, 0),
         }
     }
@@ -1430,7 +1390,6 @@ impl StreamPoolSession {
             Driver::Scan(scan) => scan.read_at = (0, 0, 0, 0),
             Driver::PageCopy(copy) => copy.read_at = (0, 0, 0, 0),
             Driver::Reduce(_) | Driver::Finalise(_) => {}
-            #[cfg(feature = "native")]
             Driver::Join(_) => {}
         }
     }
@@ -1444,7 +1403,6 @@ impl StreamPoolSession {
                 Input::Stream(_) | Input::Rows(_) => None,
             },
             Driver::Scan(_) | Driver::PageCopy(_) => None,
-            #[cfg(feature = "native")]
             Driver::Join(_) => None,
         }
     }
@@ -1457,7 +1415,6 @@ impl StreamPoolSession {
                 Input::Stream(_) | Input::Rows(_) => None,
             },
             Driver::Scan(_) | Driver::PageCopy(_) => None,
-            #[cfg(feature = "native")]
             Driver::Join(_) => None,
         }
     }
@@ -1477,7 +1434,6 @@ impl StreamPoolSession {
                 Input::Rows(rows) => rows.spilling(),
                 Input::Merge(_) | Input::Stream(_) => None,
             },
-            #[cfg(feature = "native")]
             Driver::Join(join) => join.task.spilling(),
             _ => None,
         }
@@ -1490,7 +1446,6 @@ impl StreamPoolSession {
                 Input::Rows(rows) => rows.read_into(),
                 Input::Merge(_) | Input::Stream(_) => None,
             },
-            #[cfg(feature = "native")]
             Driver::Join(join) => join.task.read_into(),
             _ => None,
         }
@@ -1506,7 +1461,6 @@ impl StreamPoolSession {
                 Input::Merge(m) => m.growth(),
                 Input::Stream(_) => None,
             },
-            #[cfg(feature = "native")]
             Driver::Join(join) => join.task.growth(),
             Driver::Reduce(_) | Driver::PageCopy(_) => None,
         }
@@ -1572,7 +1526,6 @@ impl StreamPoolSession {
                 Input::Rows(rows) => rows.complete(ok, &mut f.tail),
                 Input::Stream(_) => Err(no_spill()),
             },
-            #[cfg(feature = "native")]
             Driver::Join(join) => join.task.complete(ok),
             Driver::PageCopy(_) => Err(no_spill()),
         }

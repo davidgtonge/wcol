@@ -22,7 +22,7 @@ interface DurableObjectStorage {
   delete(key: string): Promise<boolean>;
   deleteAll(): Promise<void>;
   setAlarm(scheduledTime: number | Date, options?: { allowUnconfirmed?: boolean }): Promise<void>;
-  deleteAlarm(): Promise<void>;
+  deleteAlarm(options?: { allowUnconfirmed?: boolean }): Promise<void>;
   getAlarm(): Promise<number | null>;
   list(options?: { prefix?: string }): Promise<Map<string, unknown>>;
   transaction<T>(run: (txn: DurableObjectTransaction) => Promise<T>): Promise<T>;

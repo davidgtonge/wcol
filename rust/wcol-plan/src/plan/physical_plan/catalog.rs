@@ -1,5 +1,6 @@
 //! Cached Parquet footer metadata the planner reads instead of files.
 
+use std::sync::Arc;
 use wcol_exec::program::compute::{
     ArithOp, CastTo, ColumnExpr, Computed, DateField, Ticks, Type, Value,
 };
@@ -40,6 +41,16 @@ pub(crate) fn int_range(min: Option<i64>, max: Option<i64>) -> Option<(i64, i64)
 pub struct ParquetObject {
     pub object_id: String,
     pub chunks: Vec<ChunkMeta>,
+    /// [`wcol_parquet::Plan::deleted`].
+    pub deleted: Vec<Arc<[u32]>>,
+}
+
+impl ParquetObject {
+    /// The rows of `row_group` its table has deleted.
+    pub fn deleted(&self, row_group: u32) -> Arc<[u32]> {
+        let deleted = self.deleted.get(row_group as usize);
+        deleted.cloned().unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,10 +99,6 @@ pub fn row_id_column(leaves: usize) -> Option<u32> {
 }
 
 impl ParquetMetadataCatalog {
-    pub fn row_id_column(&self) -> Option<u32> {
-        self.row_id
-    }
-
     /// These statistics and `computed`'s, each bounded from its input's as its expression
     /// maps them, so the planner sizes a computed column as any other.
     pub fn with_computed(&self, computed: &[Computed]) -> Self {
@@ -261,6 +268,16 @@ impl ParquetMetadataCatalog {
         (physical, distinct, range)
     }
 
+    /// A table of `leaves` whose files say nothing of their values.
+    #[cfg(feature = "csv")]
+    pub fn without_statistics(leaves: &[wcol_parquet::footer_plan::Leaf]) -> Self {
+        Self {
+            leaf_physical: leaves.iter().map(|leaf| leaf.physical).collect(),
+            row_id: row_id_column(leaves.len()),
+            ..Self::default()
+        }
+    }
+
     /// One table backed by `objects` (same schema), in job-source order. Column statistics
     /// cover every object's chunks, so a table split into parts plans like the whole file.
     pub fn from_footers(table: &str, objects: &[(&str, &wcol_parquet::Plan)]) -> Self {
@@ -302,6 +319,7 @@ impl ParquetMetadataCatalog {
                                 int_range: int_range(chunk.min_i64, chunk.max_i64),
                             })
                             .collect(),
+                        deleted: footer.deleted.clone(),
                     })
                     .collect(),
             }],

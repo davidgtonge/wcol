@@ -10,10 +10,11 @@ use crate::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD, WCS_VERSION};
 /// The longest frame, header included.
 pub const WCS_MAX_FRAME: usize = WCS_HEADER_BYTES + WCS_MAX_PAYLOAD;
 
-/// What a frame header says: the frame's type and its payload's length.
+/// What a frame header says: the frame's type, its partition and its payload's length.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     pub frame_type: u8,
+    pub partition: u32,
     pub payload: usize,
 }
 
@@ -48,6 +49,7 @@ pub fn read_header(header: &[u8; WCS_HEADER_BYTES]) -> Result<Header, HeaderErro
     }
     Ok(Header {
         frame_type: header[5],
+        partition: word(12),
         payload,
     })
 }
@@ -123,27 +125,24 @@ impl Carry {
     }
 }
 
-/// Pass each frame `input` completes, in order, to `frame` as its type and payload: one the
+/// Pass each frame `input` completes, in order, to `frame` as its header and payload: one the
 /// carry completes, then each whole one where it lies. Then carry the start of the frame
 /// `input`'s end cuts.
 pub(crate) fn feed(
     carry: &mut Carry,
     mut input: &[u8],
-    mut frame: impl FnMut(u8, &[u8]) -> WcolResult<()>,
+    mut frame: impl FnMut(Header, &[u8]) -> WcolResult<()>,
 ) -> WcolResult<()> {
     if !carry.is_empty() {
         input = &input[carry.complete(input)..];
         let Some(header) = whole(carry.bytes())? else {
             return Ok(());
         };
-        frame(
-            header.frame_type,
-            &carry.bytes()[WCS_HEADER_BYTES..header.whole()],
-        )?;
+        frame(header, &carry.bytes()[WCS_HEADER_BYTES..header.whole()])?;
         carry.clear();
     }
     while let Some(header) = whole(input)? {
-        frame(header.frame_type, &input[WCS_HEADER_BYTES..header.whole()])?;
+        frame(header, &input[WCS_HEADER_BYTES..header.whole()])?;
         input = &input[header.whole()..];
     }
     if !input.is_empty() {
@@ -176,8 +175,8 @@ mod tests {
 
     fn frames(carry: &mut Carry, input: &[u8]) -> Vec<(u8, Vec<u8>)> {
         let mut out = Vec::new();
-        feed(carry, input, |frame_type, payload| {
-            out.push((frame_type, payload.to_vec()));
+        feed(carry, input, |header, payload| {
+            out.push((header.frame_type, payload.to_vec()));
             Ok(())
         })
         .unwrap();

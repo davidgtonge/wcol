@@ -2,9 +2,10 @@
 //! No dependencies, so it stays small in Wasm; strict about what it accepts.
 
 mod plan;
-pub(super) use plan::date_days;
 #[cfg(test)]
 pub use plan::plan_query;
+#[cfg(feature = "iceberg")]
+pub use plan::read_filters;
 pub use plan::{
     break_ties_at_limit, plan_lowered, plan_lowered_join, Column, JoinOn, NumberKind, OutputItem,
     OutputSource, PlanError,

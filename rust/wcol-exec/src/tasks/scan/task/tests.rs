@@ -22,17 +22,18 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 
 fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
     let source = ScanSource {
-        source: 0,
-        groups: two_row_groups(),
-        scan: ScannerSettings {
-            page_bytes: 1 << 20,
-            dictionary_bytes: 1 << 20,
-            string_bytes: 1 << 20,
-            window: 4,
-            reads: 4,
-            read_bytes: 1 << 20,
-            gap_bytes: 1 << 10,
-        },
+        input: ScanInput::Parquet(RowGroups {
+            groups: two_row_groups(),
+            scan: ScannerSettings {
+                page_bytes: 1 << 20,
+                dictionary_bytes: 1 << 20,
+                string_bytes: 1 << 20,
+                window: 4,
+                reads: 4,
+                read_bytes: 1 << 20,
+                gap_bytes: 1 << 10,
+            },
+        }),
         claim_units: Vec::new(),
     };
     ScanProgram {
@@ -339,7 +340,7 @@ fn rows_to_the_coordinator_open_and_first_ask_for_a_read() {
         .map(|_| task.step().unwrap())
         .find(|action| *action != Action::Progress);
     assert!(
-        matches!(action, Some(Action::Read { source: 0, .. })),
+        matches!(action, Some(Action::Read { source: 7, .. })),
         "{action:?}"
     );
     let mut out = [0; 16];

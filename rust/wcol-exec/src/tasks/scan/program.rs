@@ -1,6 +1,9 @@
 //! The scan task program (`docs/scan-task.md`): what one scan reads, the rows it
 //! keeps, and where they go. The planner builds one for each scan of its physical plan.
 
+pub(crate) mod absent;
+#[cfg(feature = "csv")]
+pub mod csv;
 pub mod ingest;
 pub mod scanner;
 
@@ -16,41 +19,141 @@ use crate::program::compute::{
     decode_computed, encode_computed, Branch, ColumnExpr, Computed, TextMap, Value,
 };
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_SCAN};
-use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey};
+use crate::program::types::{AggExpr, AggKind, ClaimUnit, SortKey, CLAIM_SOURCE};
 use crate::tasks::finalise::coordinator::{
     push_export_columns, push_export_format, read_export_columns, read_export_format, ExportColumn,
     ExportFormat,
 };
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::tasks::scan::program::scanner::{
-    chunk_columns, groups_footer, Dictionaries, ScanFooter, ScannerSettings, Unscannable,
+    chunk_columns, groups_footer, scan_budgets, Dictionaries, ScanFooter, ScannerSettings,
+    Unscannable,
 };
 use crate::tasks::scan::program::scanner::{decode_scanner_settings, encode_scanner_settings};
 use wcol_aggregate::combine::Route;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
+use wcol_parquet::Budgets;
 use wcol_predicate::{Literal, Predicate};
 
-const SCAN_WIRE_VERSION: u8 = 8;
+const SCAN_WIRE_VERSION: u8 = 10;
 
-/// What one scan reads: its object, its row groups' chunks, the settings it was
-/// sized with, and the units of work it may claim.
+/// What one scan reads, and the units of work it may claim.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScanSource {
-    /// ReadAt source (index into the job's sources) of the object it reads.
-    pub source: u16,
-    pub groups: Vec<IngestGroup>,
-    pub scan: ScannerSettings,
-    /// Empty: scan every group. Otherwise the units it may claim, which hold its groups.
+    pub input: ScanInput,
+    /// Empty: scan all of `input`. Otherwise the units it may claim, which hold all of it, and
+    /// all of one object.
     pub claim_units: Vec<ClaimUnit>,
 }
 
-/// The columns a scan of `groups` that computes `computed` lends: its chunks' columns,
-/// ascending, then those it computes, in order.
-pub fn lent_columns(groups: &[IngestGroup], computed: &[Computed]) -> Vec<u32> {
-    let mut columns = chunk_columns(groups);
-    columns.extend(computed.iter().map(|column| column.id));
-    columns
+impl ScanSource {
+    /// Read the objects of its table where they stand among a job's, the first at `start`.
+    pub fn shift(&mut self, start: usize) -> Result<(), &'static str> {
+        match &mut self.input {
+            ScanInput::Parquet(parquet) => (parquet.groups.iter_mut())
+                .try_for_each(|group| shift_source(&mut group.source, start)),
+            #[cfg(feature = "csv")]
+            ScanInput::Csv(csv) => shift_source(&mut csv.source, start),
+        }
+    }
+}
+
+fn shift_source(source: &mut u16, start: usize) -> Result<(), &'static str> {
+    *source = u16::try_from(usize::from(*source).saturating_add(start))
+        .ok()
+        .filter(|&source| source != CLAIM_SOURCE)
+        .ok_or("more than 65535 source objects")?;
+    Ok(())
+}
+
+/// What a scan reads, by the format of its objects.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScanInput {
+    Parquet(RowGroups),
+    #[cfg(feature = "csv")]
+    Csv(csv::CsvInput),
+}
+
+/// Row groups' chunks, of one Parquet file or several, and the settings the scanner was sized with.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RowGroups {
+    pub groups: Vec<IngestGroup>,
+    pub scan: ScannerSettings,
+}
+
+impl ScanInput {
+    /// The job source (object) of the first of what it reads, if it reads anything.
+    pub fn source(&self) -> Option<u16> {
+        match self {
+            Self::Parquet(parquet) => parquet.groups.first().map(|group| group.source),
+            #[cfg(feature = "csv")]
+            Self::Csv(csv) => Some(csv.source),
+        }
+    }
+
+    /// The columns it reads, ascending.
+    pub fn columns(&self) -> Vec<u32> {
+        match self {
+            Self::Parquet(parquet) => chunk_columns(&parquet.groups),
+            #[cfg(feature = "csv")]
+            Self::Csv(csv) => csv.columns.clone(),
+        }
+    }
+
+    /// The columns whose predicates a scanner may run as it decodes: none but Parquet's.
+    pub fn scanned_columns(&self) -> Vec<u32> {
+        chunk_columns(self.row_groups())
+    }
+
+    /// Its Parquet row groups: none of any other format.
+    pub fn row_groups(&self) -> &[IngestGroup] {
+        self.parquet().map_or(&[], |parquet| &parquet.groups)
+    }
+
+    pub fn parquet(&self) -> Option<&RowGroups> {
+        match self {
+            Self::Parquet(parquet) => Some(parquet),
+            #[cfg(feature = "csv")]
+            Self::Csv(_) => None,
+        }
+    }
+
+    pub fn parquet_mut(&mut self) -> Option<&mut RowGroups> {
+        match self {
+            Self::Parquet(parquet) => Some(parquet),
+            #[cfg(feature = "csv")]
+            Self::Csv(_) => None,
+        }
+    }
+
+    /// The most a batch it lends holds in one text column, and in its dictionaries, and the
+    /// text a rows output first has room for.
+    pub fn budgets(&self) -> Budgets {
+        match self {
+            Self::Parquet(parquet) => scan_budgets(&parquet.scan),
+            #[cfg(feature = "csv")]
+            Self::Csv(_) => csv::BUDGETS,
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Parquet(RowGroups { groups, .. }) => {
+                let group = |g: &IngestGroup| vec_bytes(&g.chunks) + vec_bytes(&g.deleted);
+                vec_bytes(groups) + groups.iter().map(group).sum::<usize>()
+            }
+            #[cfg(feature = "csv")]
+            Self::Csv(csv) => vec_bytes(&csv.columns) + vec_bytes(&csv.splits),
+        }
+    }
+}
+
+/// The columns a scan that reads `read`, ascending, and computes `computed` lends: those it
+/// reads, then those it computes, in order.
+pub fn lent_columns(mut read: Vec<u32>, computed: &[Computed]) -> Vec<u32> {
+    read.extend(computed.iter().map(|column| column.id));
+    read
 }
 
 /// The column of `computed` that holds row ids, if one does.
@@ -75,8 +178,9 @@ pub struct ScanProgram {
 }
 
 impl ScanProgram {
+    /// The footer of the chunks a scan of Parquet reads: of none, for any other format.
     pub fn footer(&self) -> Result<ScanFooter, Unscannable> {
-        groups_footer(&self.source.groups, self.row_id(), &self.catalog)
+        groups_footer(self.source.input.row_groups(), self.row_id(), &self.catalog)
     }
 
     pub fn row_id(&self) -> Option<u32> {
@@ -89,7 +193,6 @@ impl ScanProgram {
     /// ([`crate::program::codec::exact`]): the same for the planner's program and its clone.
     pub fn heap_bytes(&self) -> usize {
         let names = self.catalog.iter().map(|c| c.name.len());
-        let groups = self.source.groups.iter().map(|g| vec_bytes(&g.chunks));
         let units = self
             .source
             .claim_units
@@ -97,8 +200,7 @@ impl ScanProgram {
             .map(|u| vec_bytes(&u.row_groups));
         vec_bytes(&self.catalog)
             + names.sum::<usize>()
-            + vec_bytes(&self.source.groups)
-            + groups.sum::<usize>()
+            + self.source.input.heap_bytes()
             + vec_bytes(&self.source.claim_units)
             + units.sum::<usize>()
             + vec_bytes(&self.computed)
@@ -437,15 +539,49 @@ pub fn decode_scan_program(cur: &mut PlanCursor<'_>) -> WcolResult<ScanProgram> 
 }
 
 fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
-    push_var(out, u64::from(source.source));
-    encode_scanner_settings(&source.scan, out);
     push_var(out, source.claim_units.len() as u64);
     for unit in &source.claim_units {
         push_var(out, u64::from(unit.id));
         push_var_ids(out, &unit.row_groups);
     }
-    push_var(out, source.groups.len() as u64);
-    for group in &source.groups {
+    match &source.input {
+        ScanInput::Parquet(parquet) => {
+            out.push(0);
+            encode_row_groups(parquet, out);
+        }
+        #[cfg(feature = "csv")]
+        ScanInput::Csv(csv) => {
+            out.push(1);
+            csv.encode(out);
+        }
+    }
+}
+
+fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
+    let claim_units = read_var_list(cur, |cur| {
+        Ok(ClaimUnit {
+            id: read_var_u32(cur)?,
+            row_groups: read_var_list(cur, read_var_u32)?,
+        })
+    })?;
+    let input = match read_u8(cur)? {
+        0 => ScanInput::Parquet(decode_row_groups(cur)?),
+        #[cfg(feature = "csv")]
+        1 => ScanInput::Csv(csv::CsvInput::decode(cur)?),
+        _ => return Err(LogicalWireError::UnknownTag),
+    };
+    Ok(ScanSource { input, claim_units })
+}
+
+fn read_source(cur: &mut &[u8]) -> Result<u16, LogicalWireError> {
+    u16::try_from(read_var(cur)?).map_err(|_| LogicalWireError::UnknownTag)
+}
+
+fn encode_row_groups(RowGroups { groups, scan }: &RowGroups, out: &mut Vec<u8>) {
+    encode_scanner_settings(scan, out);
+    push_var(out, groups.len() as u64);
+    for group in groups {
+        push_var(out, u64::from(group.source));
         push_var(out, u64::from(group.row_group));
         push_var(out, group.rows);
         push_var(out, group.chunks.len() as u64);
@@ -467,20 +603,20 @@ fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
                 }
             }
         }
+        push_var(out, group.deleted.len() as u64);
+        let mut next = 0;
+        for &row in group.deleted.iter() {
+            push_var(out, u64::from(row - next));
+            next = row + 1;
+        }
     }
 }
 
-fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
-    let source = u16::try_from(read_var(cur)?).map_err(|_| LogicalWireError::UnknownTag)?;
+fn decode_row_groups(cur: &mut &[u8]) -> Result<RowGroups, LogicalWireError> {
     let scan = decode_scanner_settings(cur)?;
-    let claim_units = read_var_list(cur, |cur| {
-        Ok(ClaimUnit {
-            id: read_var_u32(cur)?,
-            row_groups: read_var_list(cur, read_var_u32)?,
-        })
-    })?;
     let groups = read_var_list(cur, |cur| {
         Ok(IngestGroup {
+            source: read_source(cur)?,
             row_group: read_var_u32(cur)?,
             rows: read_var(cur)?,
             chunks: read_var_list(cur, |cur| {
@@ -501,14 +637,18 @@ fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
                     },
                 })
             })?,
+            deleted: {
+                let mut next = Some(0u32);
+                read_var_list(cur, |cur| {
+                    let row = next.and_then(|next| next.checked_add(read_var_u32(cur).ok()?));
+                    next = row.and_then(|row| row.checked_add(1));
+                    row.ok_or(LogicalWireError::UnknownTag)
+                })?
+                .into()
+            },
         })
     })?;
-    Ok(ScanSource {
-        source,
-        groups,
-        scan,
-        claim_units,
-    })
+    Ok(RowGroups { groups, scan })
 }
 
 fn encode_combine(combine: &Combine, out: &mut Vec<u8>) {

@@ -9,7 +9,8 @@ import wcol
 
 def reads() -> int:
     tables: dict[str, wcol.Table] = {
-        "hits": {"files": ["a.parquet", Path("b.parquet")], "types": {"EventDate": "DATE"}}
+        "hits": {"files": ["a.parquet", Path("b.parquet")], "types": {"EventDate": "DATE"}},
+        "codes": {"files": "codes.csv", "types": {"Code": "VARCHAR"}},
     }
     wcol.query(tables, "SELECT 1", threads=2, memory=2**30)
     wcol.query({"a": "a.parquet", "b": Path("b.parquet"), "c": ["c.parquet"]}, "SELECT 1")

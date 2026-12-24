@@ -1,14 +1,22 @@
 //! Row-group units: pruning, request costs and placement on nodes.
 
 use super::*;
+use std::collections::BTreeSet;
+use std::ops::Range;
+use std::sync::Arc;
+
+use wcol_exec::program::types::CLAIM_SOURCE;
 use wcol_exec::tasks::scan::program::Keep;
 
 /// A row group the plan reads, and the node it is placed on.
 pub(super) struct Unit {
     pub(super) node: NodeId,
-    pub(super) object_id: String,
+    /// Its object's place among the table's.
+    pub(super) source: u16,
     pub(super) row_group: u32,
     pub(super) rows: u64,
+    /// Of them, those its table has deleted.
+    pub(super) deleted: Arc<[u32]>,
     /// A read of each column chunk it decodes, as its scan reads them.
     pub(super) chunks: Vec<IngestGroupChunk>,
     pub(super) origin: u64,
@@ -20,19 +28,20 @@ pub(super) fn resolve(
     metadata: &ParquetMetadataCatalog,
 ) -> Result<Vec<Unit>, PlanError> {
     let table = find_table(metadata, &plan.table)?;
-    let mut objects = table.objects.clone();
-    objects.sort_by(|left, right| left.object_id.cmp(&right.object_id));
-    if let Some(pair) = objects
-        .windows(2)
-        .find(|pair| pair[0].object_id == pair[1].object_id)
-    {
-        return Err(PlanError::DuplicateObject(pair[0].object_id.clone()));
+    let objects = &table.objects;
+    let mut ids = BTreeSet::new();
+    if let Some(twice) = objects.iter().find(|object| !ids.insert(&object.object_id)) {
+        return Err(PlanError::DuplicateObject(twice.object_id.clone()));
     }
-    let groups: Vec<(&ParquetObject, u32, Vec<&ChunkMeta>)> = objects
-        .iter()
+    // The last source is the claims' own.
+    if objects.len() > usize::from(CLAIM_SOURCE) {
+        return Err(PlanError::Unsupported("more than 65535 source objects"));
+    }
+    let groups: Vec<(Object<'_>, u32, Vec<&ChunkMeta>)> = (0u16..)
+        .zip(objects)
         .flat_map(|object| {
             let mut groups: BTreeMap<u32, Vec<&ChunkMeta>> = BTreeMap::new();
-            for chunk in &object.chunks {
+            for chunk in &object.1.chunks {
                 groups.entry(chunk.row_group).or_default().push(chunk);
             }
             groups
@@ -42,7 +51,16 @@ pub(super) fn resolve(
         .collect();
     let mut kept: Vec<_> = groups
         .iter()
-        .filter(|(_, _, chunks)| !no_row_can_pass(&plan.filter, chunks))
+        .filter(|(_, _, chunks)| {
+            let ruled_out = |test: &Predicate| {
+                let mut chunks = chunks.iter();
+                let chunk = chunks.find(|chunk| chunk.column == test.column());
+                chunk
+                    .and_then(|chunk| chunk.int_range)
+                    .is_some_and(|(min, max)| !test.may_pass_int_range(min, max))
+            };
+            !no_row_can_pass(&plan.filter, &ruled_out)
+        })
         .collect();
     if kept.is_empty() {
         // Every row group was pruned. Keep one so the plan still has a scan, and the query
@@ -50,44 +68,27 @@ pub(super) fn resolve(
         kept.extend(groups.first());
     }
     if kept.is_empty() {
-        let object = objects.first().filter(|_| !plan.columns.is_empty());
-        return Ok(object
-            .map(|object| no_rows(plan, metadata, object))
-            .into_iter()
-            .collect());
+        let read = !objects.is_empty() && !plan.columns.is_empty();
+        return Ok(read.then(|| no_rows(plan, metadata)).into_iter().collect());
     }
     kept.into_iter()
         .map(|(object, row_group, chunks)| {
-            row_group_unit(plan, metadata, object, *row_group, chunks)
+            row_group_unit(plan, metadata, *object, *row_group, chunks)
         })
         .collect()
 }
 
-/// `object`, of a table without a row group, read as one of no rows: its scan reads none of the
-/// file's bytes, and answers as one that keeps no row.
-fn no_rows(
-    plan: &WcolLogicalPlan,
-    metadata: &ParquetMetadataCatalog,
-    object: &ParquetObject,
-) -> Unit {
-    let read = (plan.columns.iter()).filter(|&&column| Some(column) != metadata.row_id_column());
-    let chunks = read.map(|&column| IngestGroupChunk {
-        column,
-        // Past the file's magic, where a footer may place a page.
-        offset: 4,
-        codec: 0,
-        length: 0,
-        dict_encoded: false,
-        uncompressed: 0,
-        encodings: None,
-        dictionary_bytes: None,
-        int_range: None,
-    });
+/// The first object of a table without a row group, read as one of no rows: its scan reads
+/// none of the file's bytes, and answers as one that keeps no row.
+fn no_rows(plan: &WcolLogicalPlan, metadata: &ParquetMetadataCatalog) -> Unit {
+    let read = (plan.columns.iter()).filter(|&&column| Some(column) != metadata.row_id);
+    let chunks = read.map(|&column| IngestGroupChunk::absent(column));
     Unit {
         node: NodeId(0),
-        object_id: object.object_id.clone(),
+        source: 0,
         row_group: 0,
         rows: 0,
+        deleted: Arc::default(),
         chunks: chunks.collect(),
         origin: 0,
         weight: 1,
@@ -107,36 +108,36 @@ pub(super) fn units_read(plan: &WcolLogicalPlan, units: &[Unit]) -> usize {
         return units.len();
     };
     let held = units.iter().scan(0u64, |rows, unit| {
-        *rows = rows.saturating_add(unit.rows);
+        *rows = rows.saturating_add(unit.rows - unit.deleted.len() as u64);
         Some(*rows)
     });
     let short = held.take_while(|&rows| rows < n).count();
     units.len().min(short + 1)
 }
 
-/// No row of the row group whose `chunks` these are can pass every predicate, by the footer
-/// bounds of the columns they test ([`Predicate::may_pass_int_range`]): an OR, none of its
-/// branches.
-pub(super) fn no_row_can_pass(predicates: &[Predicate], chunks: &[&ChunkMeta]) -> bool {
+/// No row can pass every predicate, where `ruled_out` says of a test of one column that no row
+/// passes it, as statistics do ([`Predicate::may_pass_int_range`]): an OR, none of its branches.
+pub(crate) fn no_row_can_pass(
+    predicates: &[Predicate],
+    ruled_out: &dyn Fn(&Predicate) -> bool,
+) -> bool {
     predicates.iter().any(|predicate| {
         if let Predicate::Or(branches) = predicate {
             return branches
                 .iter()
-                .all(|branch| no_row_can_pass(branch, chunks));
+                .all(|branch| no_row_can_pass(branch, ruled_out));
         }
-        let column = predicate.column();
-        chunks
-            .iter()
-            .find(|chunk| chunk.column == column)
-            .and_then(|chunk| chunk.int_range)
-            .is_some_and(|(min, max)| !predicate.may_pass_int_range(min, max))
+        ruled_out(predicate)
     })
 }
+
+/// An object of a table, and its place among the table's.
+type Object<'a> = (u16, &'a ParquetObject);
 
 pub(super) fn row_group_unit(
     plan: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
-    object: &ParquetObject,
+    (source, object): Object<'_>,
     row_group: u32,
     chunks: &[&ChunkMeta],
 ) -> Result<Unit, PlanError> {
@@ -153,7 +154,7 @@ pub(super) fn row_group_unit(
     let read = plan
         .columns
         .iter()
-        .filter(|&&column| Some(column) != metadata.row_id_column());
+        .filter(|&&column| Some(column) != metadata.row_id);
     for &column in read {
         let mut matches = chunks.iter().filter(|chunk| chunk.column == column);
         let Some(chunk) = matches.next() else {
@@ -172,9 +173,6 @@ pub(super) fn row_group_unit(
             });
         }
         range_end(chunk.offset, chunk.length)?;
-        if chunk.length == 0 {
-            return Err(PlanError::EmptyRange);
-        }
         reads.push(IngestGroupChunk {
             column,
             offset: chunk.offset,
@@ -193,7 +191,8 @@ pub(super) fn row_group_unit(
             .then(left.offset.cmp(&right.offset))
             .then(u8::from(left.dict_encoded).cmp(&u8::from(right.dict_encoded)))
     });
-    if let Some(first) = reads.iter().map(|read| read.offset).min() {
+    let held = reads.iter().filter(|read| !read.is_absent());
+    if let Some(first) = held.map(|read| read.offset).min() {
         origin = first;
     }
     let mut bytes = 0u64;
@@ -204,9 +203,10 @@ pub(super) fn row_group_unit(
     }
     Ok(Unit {
         node: NodeId(0),
-        object_id: object.object_id.clone(),
+        source,
         row_group,
         rows,
+        deleted: object.deleted(row_group),
         chunks: reads,
         origin,
         weight: bytes.max(1),
@@ -247,6 +247,7 @@ pub(super) fn estimated_requests(
 ) -> u64 {
     let mut spans: Vec<(u64, u64)> = chunks
         .iter()
+        .filter(|chunk| !chunk.is_absent())
         .map(|chunk| (chunk.offset, u64::from(chunk.length)))
         .collect();
     spans.sort_unstable();
@@ -286,42 +287,67 @@ pub(super) fn unit_cost(chunks: &[IngestGroupChunk], config: &PhysicalPlannerCon
 }
 
 pub(super) fn object_count(units: &[Unit]) -> usize {
-    let mut objects: Vec<&str> = units.iter().map(|unit| unit.object_id.as_str()).collect();
-    objects.sort_unstable();
-    objects.dedup();
+    let objects: BTreeSet<u16> = units.iter().map(|unit| unit.source).collect();
     objects.len()
 }
 
-/// Each object gets its own nodes (at least one; the rest in proportion to its weight),
-/// and its units are split across those nodes as one object's would be.
+/// Each object gets its own nodes, and its units are split across them ([`object_shares`]); or the
+/// table is split as if it were one object, and a node's units may then be of several.
 pub(super) fn place(units: &mut [Unit], nodes: &[NodeId]) {
     units.sort_by(|left, right| {
-        left.object_id
-            .cmp(&right.object_id)
+        left.source
+            .cmp(&right.source)
             .then(left.origin.cmp(&right.origin))
             .then(left.row_group.cmp(&right.row_group))
     });
-    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut objects: Vec<Range<usize>> = Vec::new();
     for (index, unit) in units.iter().enumerate() {
-        match runs.last_mut() {
-            Some(run) if units[run.start].object_id == unit.object_id => run.end = index + 1,
-            _ => runs.push(index..index + 1),
+        match objects.last_mut() {
+            Some(run) if units[run.start].source == unit.source => run.end = index + 1,
+            _ => objects.push(index..index + 1),
         }
     }
-    let weight = |run: &std::ops::Range<usize>| {
-        units[run.clone()]
-            .iter()
-            .fold(0u64, |sum, unit| sum.saturating_add(unit.weight))
+    let weights: Vec<u64> = units.iter().map(|unit| unit.weight).collect();
+    let runs = match object_shares(&weights, &objects, nodes.len()) {
+        Some(shares) => objects.into_iter().zip(shares).collect(),
+        None => vec![(0..units.len(), nodes.len())],
     };
-    let shares = node_shares(&runs.iter().map(weight).collect::<Vec<_>>(), nodes.len());
     let mut base = 0;
-    for (run, share) in runs.into_iter().zip(shares) {
-        let weights: Vec<u64> = units[run.clone()].iter().map(|unit| unit.weight).collect();
-        for (unit, slot) in units[run].iter_mut().zip(assign(&weights, share)) {
+    for (run, share) in runs {
+        let slots = assign(&weights[run.clone()], share);
+        for (unit, slot) in units[run].iter_mut().zip(slots) {
             unit.node = nodes[base + slot];
         }
         base += share;
     }
+}
+
+/// How many of `nodes` each of `objects`, runs of the units' `weights`, has to itself. None where
+/// there are more objects than nodes, or where one node would read far more than if the table were
+/// split as one object: a large object beside a few small ones.
+pub(super) fn object_shares(
+    weights: &[u64],
+    objects: &[Range<usize>],
+    nodes: usize,
+) -> Option<Vec<usize>> {
+    if objects.len() > nodes {
+        return None;
+    }
+    let totals: Vec<u64> = (objects.iter())
+        .map(|run| {
+            weights[run.clone()]
+                .iter()
+                .copied()
+                .fold(0, u64::saturating_add)
+        })
+        .collect();
+    let shares = node_shares(&totals, nodes);
+    let per_node = totals.iter().zip(&shares);
+    let largest = per_node.map(|(&total, &share)| total.div_ceil(share as u64));
+    // Under three quarters, as objects of about one size keep their nodes: scans of one object take
+    // units from each other as they run, and those of several cannot.
+    let split = u128::from(smallest_cap(weights, nodes)) * 4;
+    (split >= u128::from(largest.max().unwrap_or(0)) * 3).then_some(shares)
 }
 
 /// `nodes` split across objects of these weights: one each, the rest by largest remainder.
@@ -366,6 +392,11 @@ pub(super) fn assign(weights: &[u64], node_count: usize) -> Vec<usize> {
     if node_count <= 1 {
         return vec![0; weights.len()];
     }
+    greedy_slots(weights, smallest_cap(weights, node_count), node_count)
+}
+
+/// The largest node load of the contiguous partition that minimises it.
+fn smallest_cap(weights: &[u64], node_count: usize) -> u64 {
     let total: u64 = weights
         .iter()
         .fold(0, |sum, weight| sum.saturating_add(*weight));
@@ -379,7 +410,7 @@ pub(super) fn assign(weights: &[u64], node_count: usize) -> Vec<usize> {
             lo = mid + 1;
         }
     }
-    greedy_slots(weights, lo, node_count)
+    lo
 }
 
 pub(super) fn nodes_for_cap(weights: &[u64], cap: u64) -> usize {

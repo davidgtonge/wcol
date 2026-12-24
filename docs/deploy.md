@@ -9,6 +9,7 @@ This is the newest part of WCOL, and still experimental. There is no hosted serv
 - A Cloudflare account on the [Workers Paid plan](https://developers.cloudflare.com/workers/platform/pricing/), with R2 switched on. The free plan has no containers.
 - [Node](https://nodejs.org) 22.12 or newer and [Rust](https://rustup.rs).
 - `wasm-opt`, from the package `binaryen`.
+- `clang` and `llvm-ar`, from the packages `clang` and `llvm`, or on a Mac from Homebrew's `llvm`. WCOL compiles its ZSTD reader with them.
 - [Docker](https://docs.docker.com/get-started/get-docker/), running. `docker buildx version` has to print a version. Docker Desktop has this. With Homebrew's `docker`, run `brew install docker-buildx` and follow what it prints.
 
 ## 1. Get the code
@@ -76,17 +77,28 @@ npx wrangler secret put WCOL_API_TOKEN --config cloudflare/wrangler.toml
 
 ## 5. Send a query
 
+Set the address and your token:
+
 ```sh
 export WCOL_URL=https://wcol-coordinator.YOUR-SUBDOMAIN.workers.dev
 export WCOL_API_TOKEN=YOUR-TOKEN
+```
+
+Then count the views and users in the file. [jq](https://jqlang.org) picks the answer out of what comes back:
+
+```sh
 curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
   "sources": { "hits": { "bucket": "output", "key": "hits.parquet" } },
   "sql": "SELECT COUNT(*) AS views, COUNT(DISTINCT UserID) AS users FROM hits",
   "output": { "format": "json" }
-}'
+}' | jq -c '{columns, rows}'
 ```
 
-The answer has `"columns":["views","users"],"rows":[[500000,34565]]`. In the request, `"bucket": "output"` always stands for the bucket you set in step 2, whatever its name.
+```json
+{"columns":["views","users"],"rows":[[500000,34565]]}
+```
+
+In the request, `"bucket": "output"` always stands for the bucket you set in step 2, whatever its name.
 
 You can also open the address in a browser. That is the console: enter the token, send a query, and watch its tasks run.
 
@@ -134,6 +146,39 @@ These are at the end of `cloudflare/wrangler.toml`. Deploy again after a change.
 
 A value that WCOL cannot read makes every query fail with a message that names the setting.
 
+## Iceberg catalogs
+
+Jobs can read [Iceberg tables](job-api.md#iceberg-tables) from R2 Data Catalog, or from another REST catalog whose tables are in R2. To set one up:
+
+1. Add the bucket of the tables to both `wrangler` files. Its `binding` starts with `R2_`:
+
+   ```toml
+   [[r2_buckets]]
+   binding = "R2_LAKE"
+   bucket_name = "my-lake"
+   ```
+
+2. Name the catalog at the end of `cloudflare/wrangler.toml`, here `main`. `buckets` lists each bucket with its binding, in lower case and without `R2_`:
+
+   ```toml
+   WCOL_ICEBERG_CATALOGS = '{ "main": { "uri": "https://catalog.cloudflarestorage.com/ACCOUNT-ID/my-lake", "warehouse": "ACCOUNT-ID_my-lake", "buckets": { "my-lake": "lake" } } }'
+   ```
+
+3. Paste a token that may read the catalog. The secret's name ends in the catalog's:
+
+   ```sh
+   npx wrangler secret put WCOL_ICEBERG_TOKEN_MAIN --config cloudflare/wrangler.toml
+   ```
+
+4. Build with Iceberg, which the default build leaves out, and deploy:
+
+   ```sh
+   npm run build:wasm:iceberg
+   npm run deploy
+   ```
+
+A job can also read plain files from such a bucket, as `"bucket": "lake"`. WCOL writes only to `output`.
+
 ## Get a newer version
 
 ```sh
@@ -142,6 +187,8 @@ npm ci
 npm run build:wasm
 npm run deploy
 ```
+
+If you read Iceberg tables, build with `npm run build:wasm:iceberg` here too.
 
 Your changes to the two `wrangler` files stay, unless the new version changes the same lines. Git tells you if so.
 

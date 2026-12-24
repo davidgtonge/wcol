@@ -9,6 +9,7 @@ const RUST = path.join(import.meta.dirname, "../rust");
 
 /** What each crate does here. A crate with no entry stops the build, so none is added unseen. */
 const USES: Readonly<Record<string, string>> = {
+  adler2: "Checks zlib data, for miniz_oxide",
   ahash: "Hashes keys, for arrow-array",
   "arrow-array": "Holds an answer's columns as Arrow, for the Python package and for Rust programs that ask for it",
   "arrow-buffer": "Memory that Arrow columns share, for arrow-array",
@@ -35,6 +36,7 @@ const USES: Readonly<Record<string, string>> = {
   lz4_flex: "Compresses groups that spill",
   memchr: "Searches text",
   mimalloc: "Allocates memory",
+  miniz_oxide: "Decompresses GZIP pages and Iceberg metadata",
   "napi-sys": "Calls Node.js, in the Node.js package",
   "num-bigint": "Arithmetic on large integers, for arrow-buffer",
   "num-complex": "Complex numbers, for arrow-array",

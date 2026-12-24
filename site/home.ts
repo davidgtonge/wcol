@@ -1,4 +1,4 @@
-/** The home page: what WCOL is good at, each point with its evidence, and the downloads. */
+/** The home page: the README's text, shortened, with the evidence for its claims and the downloads. */
 
 import { quickstart } from "./docs.ts";
 import { GITHUB, LATEST, MAIN } from "./pages.ts";
@@ -38,24 +38,30 @@ export function home({ x86, arm }: { readonly x86: BenchRun; readonly arm: Bench
   const queries = smallest[0]!.answers.length;
   const [little, plenty] = [2, 32].map((gib) => ENGINES.map((engine) => cellAt(grid.cells, engine, 6, gib * 1024)));
   const longest = Math.max(...[...little!, ...plenty!].map((cell) => cell.seconds ?? 0));
-  return `<h1>Fast SQL on Parquet files, in very little memory</h1>
-<p class="lead">WCOL is a query engine written in Rust. The same engine runs on your machine, in your browser and on Cloudflare.</p>
+  return `<h1>A high-performance query engine written in safe, readable Rust</h1>
+<p class="lead">WCOL runs SQL on Parquet files, CSV and Iceberg tables, in very little memory. The same engine runs on your machine, in your browser and on Cloudflare. <a href="/docs/#features">See what works where</a>.</p>
 <p class="actions"><a class="primary" href="/playground/">Try it in your browser</a><a href="${GITHUB}">Source on GitHub</a></p>
-<p class="downloads" id="download"><span>Download for</span>${DOWNLOADS.map(([file, label]) => `<a href="${LATEST}/${file}">${label}</a>`).join("")}</p>
+<p class="downloads" id="download"><span>Download (2 MB) for</span>${DOWNLOADS.map(([file, label]) => `<a href="${LATEST}/${file}">${label}</a>`).join("")}</p>
 
 <ul class="points">
 ${[
   point(
-    "100 million rows in 96 MB of memory",
-    "WCOL answered all 43 ClickBench queries on a 14.8 GB file. Linux held the whole process to 96 MB, file cache included, with no swap. What does not fit goes to disk.",
+    "Very memory efficient",
+    "WCOL can execute queries that process gigabytes of data using less than 100 MB of RAM. All 43 ClickBench queries, over 100 million rows in a 14.8 GB file, ran with the whole process held to 96 MB.",
     `${MAIN}/docs/benchmarks.md#in-96-mb-of-memory`,
     "How we measured",
   ),
   point(
-    `${speedup.toFixed(1)} times faster than DuckDB on ClickBench`,
-    `The 43 queries over 100 million rows took ${totalSeconds(x86, "wcolMs")}. DuckDB took ${totalSeconds(x86, "duckdbMs")} on the same machine.`,
+    "Fast, especially at low memory",
+    `WCOL achieves ${speedup.toFixed(1)}× DuckDB's performance on ClickBench: ${totalSeconds(x86, "wcolMs")} against ${totalSeconds(x86, "duckdbMs")}. It remains effective under ridiculously low memory, where other engines bail out.`,
     "/benchmarks/",
     "Every query",
+  ),
+  point(
+    "Portable",
+    "Runs as a native multi-threaded binary, in the browser with Web Workers, or across a pool of Cloudflare Durable Objects, with the same core execution code on all three.",
+    "/how-it-works/hosts/",
+    "One engine, three hosts",
   ),
   point(
     `Starts in ${startup("wcol")} seconds`,
@@ -75,7 +81,6 @@ ${[
     "/playground/",
     "Playground",
   ),
-  point("A 2 MB download", "One small open source program for Linux, Mac and Windows, about 4 MB unpacked, with no server to run.", "/docs/install/", "Install it"),
 ].join("\n")}
 </ul>
 
@@ -92,18 +97,42 @@ ${race("Total time with 32 GiB, on 6 cores", plenty!, longest)}
 ${quickstart()}
 <p class="small">For a Mac or Windows, or to build it yourself, see <a href="/docs/install/">Install</a>.</p>
 
-<h2>When WCOL fits</h2>
+<h2>Try out WCOL if</h2>
 <ul>
-<li>Your Parquet files are in Cloudflare's R2, and you do not want to keep a server running.</li>
-<li>The machine is small, or other programs need its memory.</li>
-<li>You want to query a file in the browser, and the file must stay on the computer.</li>
+<li>You've ever had memory issues with DuckDB.</li>
+<li>You want to squeeze some extra performance out of your existing analytical workloads.</li>
+<li>You want to run fully serverless queries over large Parquet datasets or Iceberg tables.</li>
+<li>You want to query data in the browser or another JavaScript environment.</li>
+<li>You want a query engine you can understand, hack on or include in your Rust project.</li>
+<li>You're in the DataFusion ecosystem and are tired of burning CPU cycles compiling.</li>
 </ul>
 
-<h2>When it does not</h2>
+<h2>When it does not fit</h2>
 <ul>
 <li>You need SQL that WCOL does not run. It is refused with an error. <a href="/docs/#features">What is supported</a></li>
 <li>You need a database to write to. WCOL does not change the files it reads.</li>
 <li>You have plenty of memory and want the most speed. ClickHouse is faster then.</li>
 </ul>
+
+<h2>Why?</h2>
+<ul>
+<li>Improving performance by just 10% can save a hell of a lot of compute (and trees).</li>
+<li>I wanted to prove that a solid architecture with clear, readable code can deliver best-in-class performance.</li>
+<li>I don't like long compile times (looking at you, DataFusion).</li>
+<li>I like a challenge and have implemented various columnar data stores and query engines over the last few years.</li>
+<li>I like Cloudflare's Durable Object primitive and wanted to see if I could build a Trino-like engine on top of it.</li>
+</ul>
+<p>The result is WCOL. Originally, I was focused on building an efficient WASM columnar store. The scope expanded :-)</p>
+
+<h2>Design and architecture</h2>
+<p>As coding agents become better and better at implementing code, I believe architecture becomes more important than ever. WCOL has a clear overarching architecture and some strict design constraints. These have enabled coding agents, with careful supervision, to build a query engine that is faster than DuckDB and runs with less memory.</p>
+<ol>
+<li><strong>Sans-I/O.</strong> Deterministic computation kernels, with effects such as I/O handled outside the kernels.</li>
+<li><strong>Explicit state management.</strong> State is in as few places as possible, with clear ownership and lifecycles.</li>
+<li><strong>Strict memory management.</strong> A task can finish its work and ask for more memory; it can't allocate memory itself.</li>
+<li><strong>Explicit execution boundaries.</strong> Computation is broken down into tasks that can be scheduled independently of where and how they execute.</li>
+</ol>
+<p><a href="/how-it-works/">How it works</a> walks through the code and the architecture in more detail.</p>
+<p>Find a bug or missing a feature? Please <a href="${GITHUB}/issues">raise an issue</a> (or a PR).</p>
 <p class="small">WCOL is young. All times here are from our own runs, not ClickBench's published results.</p>`;
 }

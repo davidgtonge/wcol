@@ -13,13 +13,12 @@ import { createBoundedBytePipe } from "../src/runtime/host/ports/rpc.ts";
 import { createPoolInputLatch } from "../src/runtime/host/pool-streams.ts";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runStreamPool, type WcolHost } from "../src/runtime/host/run-stream-pool.ts";
-import { runScanStreamPool } from "../src/runtime/host/run-scan-stream-pool.ts";
-import { createReducerIngressSession, type ReducerIngressSession } from "../src/runtime/host/scan-edge-session.ts";
 import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
-import { claimingReadAt, localWork } from "../src/runtime/coordinator/unit-claims.ts";
-import type { ScanDestination, RunnableTask } from "../src/runtime/coordinator/run-graph.ts";
-import { fileRangeReader } from "./helpers/streams.ts";
+import { localWork } from "../src/runtime/coordinator/unit-claims.ts";
+import type { EdgeDestination, RunnableTask } from "../src/runtime/coordinator/run-graph.ts";
+import { createEdgeScans } from "./helpers/edge-scans.ts";
+import { fileRangeReader, readableFrom } from "./helpers/streams.ts";
 
 type HostWaitNotice = {
   phase?: string;
@@ -107,18 +106,17 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
       const task = taskOf(id);
       return { taskId: id, slot: task.slot, program: task.program };
     };
-    const destinations: ScanDestination[] = reducers.map((reducer) => ({
+    const destinations: EdgeDestination[] = reducers.map((reducer) => ({
       partition: reducer.partition,
       slot: taskOf(reducer.id).slot,
       taskId: reducer.id,
     }));
 
-    const sessions: ReducerIngressSession[] = [];
     const notices: Array<HostWaitNotice | null> = [];
     const scannerBytes = new Array<number>(PLANNED_SCANS).fill(0);
     const runningScans: Promise<unknown>[] = [];
     const aborts: Array<(error: unknown) => Promise<void>> = [];
-    const finalizerLatch = createPoolInputLatch();
+    const finalizerLatch = createPoolInputLatch(reducers.length);
     const finalizerParts: Uint8Array[] = [];
     const root = taskOf(plan.rootTaskId);
     const finalizerWork = runStreamPool({
@@ -137,17 +135,11 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
     try {
       const prepared = await Promise.all(
         reducers.map(async (reducer, reducerIndex) => {
-          const session = createReducerIngressSession({
-            jobId: "unattached-ports",
-            executionAttempt: 1,
-            expectedScans: scanIds.length,
-          });
-          sessions.push(session);
           notices.push(null);
-          const inputLatch = createPoolInputLatch();
-          session.readyToAccept();
+          const inputLatch = createPoolInputLatch(scanIds.length);
+          const attached: number[] = [];
           const pipe = createBoundedBytePipe(1024 * 1024);
-          finalizerLatch.attachInput(reducerIndex, pipe.readable);
+          finalizerLatch.accept(reducerIndex, pipe.readable);
           const writer = pipe.writable.getWriter();
           const host: WcolHost = {
             writePort: async (_port, chunk) => {
@@ -166,33 +158,27 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
             () => writer.close(),
             (error: unknown) => writer.abort(error),
           );
-          aborts.push(async (error) => {
-            session.abort(error);
-            inputLatch.abort(error);
-          });
+          aborts.push(async (error) => inputLatch.abort(error));
           return {
-            session,
-            inputLatch,
-            waitConsumeReady: (scanIndex: number) => session.waitConsumeReady(scanIndex),
+            attached,
             accept: async (scanIndex: number, stream: ReadableStream<Uint8Array>) => {
-              session.acceptScanEdge(scanIndex, stream);
-              inputLatch.attachInput(scanIndex, stream);
+              inputLatch.accept(scanIndex, stream);
+              attached.push(scanIndex);
             },
-            completeScan: async (scanIndex: number) => {
-              session.completeScan(scanIndex);
-              inputLatch.sealInput(scanIndex);
-            },
+            completeScan: async (scanIndex: number) => inputLatch.complete(scanIndex),
             seal: async () => {
               await done;
-              session.seal();
-              for (let index = 0; index < scanIds.length; index++) inputLatch.sealInput(index);
+              inputLatch.seal();
             },
           };
         }),
       );
 
+      const scans = createEdgeScans({ wasm: node, readAt: readFileAt, nextUnit });
+      for (const [index, reducer] of reducers.entries()) scans.ready(reducer.id, prepared[index]!);
+
       const diagnostics = () => {
-        const attached = new Set(prepared.flatMap((reducer) => reducer.session.acceptedScanIndexes()));
+        const attached = new Set(prepared.flatMap((reducer) => reducer.attached));
         return {
           plannedPorts: PLANNED_SCANS,
           attachedPorts: [...attached],
@@ -212,29 +198,11 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
       };
 
       const startScanner = (scanIndex: number) => {
-        const task = runnable(scanIds[scanIndex]!);
-        const openedPartitions: number[] = [];
         const work = (async () => {
-          await Promise.all(prepared.map((reducer) => reducer.waitConsumeReady(scanIndex)));
-          const partitionCount = Math.max(...destinations.map((d) => d.partition)) + 1;
-          await runScanStreamPool({
-            wasm: node,
-            program: task.program,
-            partitionCount,
-            readAt: claimingReadAt((_source, offset, length) => readFileAt(Number(offset), length), () => nextUnit(task.taskId)),
-            onPartitionStream: (port, body) => {
-              const dest = destinations.find((item) => item.partition === port);
-              if (!dest) throw new Error(`scan missing destination ${port}`);
-              const target = prepared[dest.partition];
-              if (!target) throw new Error(`reducer ${dest.partition} is not prepared`);
-              openedPartitions.push(port);
-              void target.accept(scanIndex, body);
-            },
-          });
-          const opened = new Set(openedPartitions);
+          const { openedPartitions } = await scans.runScan(runnable(scanIds[scanIndex]!), scanIndex, { kind: "edges", destinations });
           await Promise.all(
             prepared.map((reducer, partition) =>
-              opened.has(partition) ? Promise.resolve() : reducer.completeScan(scanIndex),
+              openedPartitions.includes(partition) ? Promise.resolve() : reducer.completeScan(scanIndex),
             ),
           );
         })();
@@ -257,7 +225,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
         await withTimeout(Promise.all(wave), WAVE_TIMEOUT_MS, diagnostics);
       }
       await Promise.all(prepared.map((reducer) => reducer.seal()));
-      for (let index = 0; index < reducers.length; index++) finalizerLatch.sealInput(index);
+      finalizerLatch.seal();
 
       await finalizerWork;
       const parts = finalizerParts;
@@ -287,16 +255,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
       // to send. These keep each productive scan's edges busy while reducers stay small.
       `COPY (SELECT (i % 100000)::BIGINT AS k FROM range(${totalRows}) t(i)) TO '${idleParquet.replaceAll("'", "''")}' (FORMAT PARQUET, ROW_GROUP_SIZE ${ROWS_PER_SCAN})`,
     );
-    const readAt = async (offset: number, length: number) => {
-      const fh = await fs.promises.open(idleParquet, "r");
-      try {
-        const out = new Uint8Array(length);
-        await fh.read(out, 0, length, offset);
-        return out;
-      } finally {
-        await fh.close();
-      }
-    };
+    const readAt = fileRangeReader(idleParquet);
     const node = await instantiateNodeWasm();
     const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(idleParquet).size;
@@ -334,13 +293,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
     const aborts: Array<(error: unknown) => Promise<void>> = [];
     try {
       const prepared = await Promise.all(reducers.map(async (reducer) => {
-        const session = createReducerIngressSession({
-          jobId: "idle-ports",
-          executionAttempt: 1,
-          expectedScans: scanIds.length,
-        });
-        const inputLatch = createPoolInputLatch();
-        session.readyToAccept();
+        const inputLatch = createPoolInputLatch(scanIds.length);
         const pipe = createBoundedBytePipe(1024 * 1024);
         const writer = pipe.writable.getWriter();
         const running = runStreamPool({
@@ -355,21 +308,18 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
         });
         engines.push(running);
         aborts.push(async (error) => {
-          session.abort(error);
           inputLatch.abort(error);
           await writer.abort(error).catch(() => undefined);
         });
         for (let port = 0; port < IO_SLOTS; port++) {
           const stream = new ReadableStream<Uint8Array>({ pull: () => new Promise(() => undefined) });
-          session.acceptScanEdge(port, stream);
-          inputLatch.attachInput(port, stream);
+          inputLatch.accept(port, stream);
         }
         return {
           partition: reducer.partition,
           slot: taskOf(reducer.id).slot,
           taskId: reducer.id,
           inputLatch,
-          session,
         };
       }));
       const destinations = prepared.map((reducer) => ({
@@ -377,31 +327,18 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
         slot: reducer.slot,
         taskId: reducer.taskId,
       }));
+      const scans = createEdgeScans({ wasm: node, readAt, nextUnit });
+      for (const { taskId, inputLatch } of prepared) {
+        scans.ready(taskId, { accept: async (scanIndex, stream) => inputLatch.accept(scanIndex, stream) });
+      }
       const startProductive = (scanIndex: number) => {
-        const opened = new Set<number>();
+        const task = taskOf(scanIds[scanIndex]!);
         const work = (async () => {
-          const partitionCount = Math.max(...destinations.map((d) => d.partition)) + 1;
-          const stats = await runScanStreamPool({
-            wasm: node,
-            program: taskOf(scanIds[scanIndex]!).program,
-            partitionCount,
-            readAt: claimingReadAt((_source, offset, length) => readAt(Number(offset), length), () => nextUnit(scanIds[scanIndex]!)),
-            onPartitionStream: (port, body) => {
-              const dest = destinations.find((item) => item.partition === port);
-              if (!dest) throw new Error(`scan missing destination ${port}`);
-              const target = prepared[dest.partition]!;
-              opened.add(port);
-              target.session.acceptScanEdge(scanIndex, body);
-              target.inputLatch.attachInput(scanIndex, body);
-            },
-          });
-          scannerBytes[scanIndex] = stats.profile.outputBytes;
-          await Promise.all(prepared.map((reducer, partition) => {
-            if (opened.has(partition)) return Promise.resolve();
-            reducer.session.completeScan(scanIndex);
-            reducer.inputLatch.sealInput(scanIndex);
-            return Promise.resolve();
-          }));
+          const ran = await scans.runScan({ taskId: task.id, slot: task.slot, program: task.program }, scanIndex, { kind: "edges", destinations });
+          scannerBytes[scanIndex] = ran.sentBytes;
+          for (const [partition, reducer] of prepared.entries()) {
+            if (!ran.openedPartitions.includes(partition)) reducer.inputLatch.complete(scanIndex);
+          }
         })();
         running.push(work);
         return work;
@@ -409,7 +346,6 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
       const productive = Array.from({ length: IO_SLOTS }, (_, offset) => startProductive(IO_SLOTS + offset));
       await withTimeout(Promise.all(productive), WAVE_TIMEOUT_MS, () => ({
         scannerBytes: scannerBytes.slice(IO_SLOTS),
-        idleAttached: prepared.map((reducer) => reducer.session.acceptedScanIndexes().slice(0, IO_SLOTS)),
         copySlots: seen.map((list) => list.at(-1)?.pendingOperations.map((op) => op.port) ?? []),
       }));
       for (let scan = IO_SLOTS; scan < PLANNED_SCANS; scan++) {
@@ -417,8 +353,9 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
       }
       for (const reducer of prepared) {
         for (let port = 0; port < IO_SLOTS; port++) {
-          assert.ok(
-            reducer.session.acceptedScanIndexes().includes(port),
+          assert.throws(
+            () => reducer.inputLatch.accept(port, readableFrom([])),
+            /duplicate/,
             `idle attach ${port} on partition ${reducer.partition} missing`,
           );
         }

@@ -272,10 +272,12 @@ mod tests {
 
     #[test]
     fn a_step_count_beyond_the_input_is_rejected_before_allocating() {
-        // Version 1, then a huge step count.
-        let mut steps = vec![1];
+        let mut steps = vec![COORDINATOR_WIRE_VERSION];
         steps.extend_from_slice(&u32::MAX.to_le_bytes());
-        assert!(decode_coordinator_steps(&steps).is_err());
+        assert_eq!(
+            decode_coordinator_steps(&steps),
+            Err(LogicalWireError::UnexpectedEnd)
+        );
     }
 
     /// Each window function crosses the wire whole, a LEAD's offset and a LAG's negative one, a

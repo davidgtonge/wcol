@@ -2,9 +2,7 @@
 
 What WCOL runs and what it refuses. For a gentler start, read [Queries](queries.md) first.
 
-WCOL runs DuckDB's SQL and gives the answer that DuckDB 2.0.1 gives, but for three [differences](queries.md#differences-from-duckdb). It refuses what it cannot run or cannot prove right, with a message that says why. What no list here names is refused too.
-
-"On your machine only" marks what the [command](command.md) runs, but Cloudflare and the browser refuse.
+WCOL runs DuckDB's SQL and gives the answer that DuckDB 2.0.1 gives, but for four [differences](queries.md#differences-from-duckdb). It refuses what it cannot run or cannot prove right, with a message that says why. What no list here names is refused too.
 
 ## `FROM` and joins
 
@@ -13,16 +11,13 @@ A query reads the tables that the [command](command.md#several-files) or the [jo
 Runs:
 
 - The table, a `WITH` query, or a query in brackets, `(SELECT …) AS t (a, b)`.
-- `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI JOIN … ON`, several in one query, on your machine only. `ON` needs an equality of the two sides, and may add conditions with `AND`. With `OR`, each branch needs the equality: `(a.k = b.k AND …) OR (a.k = b.k AND …)`.
-- Tables separated by commas, `FROM a, b WHERE a.k = b.k`, on your machine only. A comma is a `CROSS JOIN`, which binds less than a `JOIN`.
-- `INNER` and `LEFT JOIN` everywhere, where both sides group one table by the join's keys, or an inner join's one side selects only the one column it groups by.
-- `CROSS JOIN` with a query of one row, or, on your machine only, with an equality of the two sides in `WHERE`.
+- `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI JOIN … ON`, several in one query. `ON` needs an equality of the two sides, and may add conditions with `AND`. With `OR`, each branch needs the equality: `(a.k = b.k AND …) OR (a.k = b.k AND …)`.
+- Tables separated by commas, `FROM a, b WHERE a.k = b.k`. A comma is a `CROSS JOIN`, which binds less than a `JOIN`.
+- `CROSS JOIN` with a query of one row, or with an equality of the two sides in `WHERE`.
 
 In a join, a column needs no table's name if only one table has it. If two have it, name the table. In a subquery, a column that its own tables lack is the outer query's.
 
 Inner joins of three or more tables run in the order that should make the fewest rows, however you write them. WCOL estimates it from what the files say about themselves.
-
-On your machine a table may have 128 files, and each side of a join 64.
 
 Refused:
 
@@ -54,8 +49,6 @@ Runs:
 - `x [NOT] IN (SELECT …)` in a condition, and a value `(SELECT …)` in `SELECT`, `WHERE` or `HAVING`. A value of no rows is NULL, and one of several is an error.
 - A value that depends on the outer row by equalities, if it is an aggregate: `(SELECT MAX(n) FROM hits b WHERE b.k = a.k)`.
 - `[NOT] EXISTS` that depends on the outer row by equalities, and by inequalities beside them; `EXISTS` by one inequality alone.
-
-The last two run on your machine only, unless the outer query groups by the columns compared, or an `EXISTS` compares only one column.
 
 Refused:
 
@@ -160,7 +153,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 
 - `MIN`, `MAX`, `COUNT`, `COUNT(DISTINCT x)`, `GROUP BY` and `ORDER BY` take every type.
 - `SUM` and `AVG` take numbers and `DECIMAL`. The `AVG` of a `DECIMAL` is a float.
-- Arithmetic of a `DECIMAL` is exact. `+`, `-` and `%` keep as many digits after the point as the side with more, and `*` as many as both together. Next to a float, or divided, it becomes a float. `ABS`, `SIGN`, `GREATEST`, `LEAST`, `CASE`, `COALESCE` and `NULLIF` take one too.
+- Arithmetic of a `DECIMAL` is exact. `+`, `-` and `%` keep as many digits after the point as the side with more, and `*` as many as both together. Next to a float, or divided, it becomes a float. `ABS`, `SIGN`, `GREATEST`, `LEAST`, `CASE`, `COALESCE` and `NULLIF` take one too. The `DECIMAL` a subquery gives, as `(SELECT MAX(price) FROM t)`, is exact as well.
 - A `DECIMAL` computed for a row has at most 18 digits after its point and must fit in 64 bits, or the query fails. DuckDB has 38 digits and 128 bits. A `SUM` may be larger.
 - `EXTRACT` takes the `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, `DOW`, `ISODOW`, `DOY`, `HOUR`, `MINUTE` or `SECOND` of a `DATE` or `TIMESTAMP`, as a whole number. Weeks are those of ISO 8601. `EPOCH` is a float, in seconds.
 - `DATE_TRUNC` of a `DATE` or `TIMESTAMP`, from `'year'` to `'second'`, is a `TIMESTAMP`.

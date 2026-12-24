@@ -2,7 +2,7 @@
 name = "wcol-nodejs"
 version = "0.1.0"
 edition = "2021"
-description = "WCOL as a Node.js add-on: the native half of the `wcol` npm package (nodejs/)"
+description = "WCOL as a Node.js add-on: the native half of the `@wcol/node` npm package (nodejs/)"
 license = "MIT"
 
 [lib]

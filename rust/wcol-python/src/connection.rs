@@ -1,7 +1,5 @@
 //! Tables, and the queries that read them one at a time.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::Poll;
@@ -10,9 +8,9 @@ use std::time::Duration;
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use wcol::package;
-use wcol::query::{Query, Table};
-use wcol_data::error::WcolResult;
+use wcol::native_job::default_scans;
+use wcol::package::{self, part_of_memory, threads, Named};
+use wcol::query::{Limits, Query};
 
 use crate::answer::{Answer, Reading};
 use crate::failure::{Failure, WcolError};
@@ -22,7 +20,7 @@ use crate::wait::{attend, wait};
 /// The tables a program names, and how their queries run.
 #[pyclass(frozen, module = "wcol._native")]
 pub struct Connection {
-    tables: Vec<Table>,
+    tables: package::Connection,
     threads: Option<usize>,
     memory: Option<u64>,
     /// Of what the process may use, one of so many parts is a query's `memory` if it has none.
@@ -33,24 +31,16 @@ pub struct Connection {
 
 #[pymethods]
 impl Connection {
-    /// `tables` are each a name, its files, and what its integer columns hold.
     #[new]
-    fn new(
-        tables: Vec<(String, Vec<PathBuf>, BTreeMap<String, String>)>,
-        threads: Option<usize>,
-        memory: Option<u64>,
-        parts: u64,
-    ) -> PyResult<Self> {
-        let table = |(name, files, types): (String, _, _)| package::table(&name, files, &types);
-        let tables = tables.into_iter().map(table).collect::<WcolResult<_>>();
-        Ok(Self {
-            tables: tables.map_err(Failure::Query)?,
+    fn new(tables: Vec<Named>, threads: Option<usize>, memory: Option<u64>, parts: u64) -> Self {
+        Self {
+            tables: package::Connection::new(tables),
             threads,
             memory,
             parts,
             turns: Arc::default(),
             closed: AtomicBool::new(false),
-        })
+        }
     }
 
     /// Run `sql` once it is its turn, and wait for its first batch. Most of what can fail has
@@ -71,22 +61,42 @@ impl Connection {
         let turn = wait(py, |time| self.turns.take(time))?;
         let stop = Arc::new(AtomicBool::new(false));
         let query = || {
-            let (threads, limits) = package::limits(self.threads, self.memory, self.parts)?;
-            let query = Query::open(&self.tables, &sql, limits)?;
+            let threads = threads(self.threads);
+            let query = Query {
+                tables: self.tables.tables()?,
+                sql,
+                limits: Limits {
+                    scans: default_scans(threads.workers),
+                    memory: match self.memory {
+                        Some(bytes) => bytes,
+                        None => part_of_memory(self.parts)?,
+                    },
+                },
+            };
+            // Closed as this query waited its turn, it keeps no file that this one opened.
+            if self.closed.load(Ordering::Relaxed) {
+                self.tables.close();
+            }
             let mut batches = query.record_batches(threads, Arc::clone(&stop))?;
             let first = batches.next().transpose();
             Ok((batches, first))
         };
         let panicked = || Err("a panic, whose message is on stderr".into());
-        let asked = attend(py, &stop, query)?.unwrap_or_else(panicked);
-        let (batches, first) = asked.map_err(Failure::Query)?;
-        let answer = Answer::new(first.map_err(Failure::of)?, batches, turn);
-        Ok(Reading::new(answer))
+        let answer = attend(py, &stop, query).and_then(|asked| {
+            let (batches, first) = asked.unwrap_or_else(panicked).map_err(Failure::Query)?;
+            Ok(Answer::new(first.map_err(Failure::of)?, batches, turn))
+        });
+        // The exception's traceback may hold this connection for long: it must not hold the files.
+        if answer.is_err() {
+            self.tables.close();
+        }
+        answer.map(Reading::new)
     }
 
-    /// Take no more queries.
+    /// Take no more queries, and close the files once the one that reads them has ended.
     fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
+        self.tables.close();
     }
 }
 

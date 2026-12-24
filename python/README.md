@@ -1,8 +1,9 @@
 # wcol
 
-SQL over Parquet files on disk, inside Python. The [WCOL](https://wcol.dev) engine is written in
-Rust and runs on every core of your machine, in the same process as your code. There is no server
-and no database file. Answers are [Arrow](https://arrow.apache.org), and the package needs no other.
+SQL over Parquet and CSV files on disk, inside Python. The [WCOL](https://wcol.dev) engine is
+written in Rust and runs on every core of your machine, in the same process as your code. There is
+no server and no database file. Answers are [Arrow](https://arrow.apache.org), and the package needs
+no other.
 
 It is not on PyPI yet. To build it from the repository you need
 [Rust](https://rustup.rs) and `pip install maturin`, in a virtual environment:
@@ -53,7 +54,7 @@ the reader, and the query stops. So does Ctrl-C.
 
 ## Many queries
 
-`connect` keeps the tables for many queries:
+`connect` keeps the files open for many queries:
 
 ```python
 with wcol.connect({"hits": "hits.parquet"}) as db:
@@ -67,8 +68,8 @@ waits until the answer that another thread is reading has ended. A thread that i
 middle of an answer cannot wait for it, so there a second query is a `RuntimeError`. Read the first
 to its end or close its reader, or use `wcol.query()` for one of them.
 
-Once the connection is closed it takes no more queries. An answer that is being read can be read to
-its end.
+Each query reads the files as they are when it starts. Once the connection is closed it takes no more
+queries. An answer that is being read can be read to its end, and then the files close.
 
 ## Values
 
@@ -110,14 +111,17 @@ wcol.query(tables, sql, threads=4, memory=512 * 2**20)
 - A table has at most 128 files. Each is read on its own, so more files need more memory.
 - Integer columns that hold dates can be named:
   `{"hits": {"files": "hits.parquet", "types": {"EventDate": "DATE", "EventTime": "TIMESTAMP_S"}}}`.
+- A table can be one CSV file, whose name ends in `.csv`. Its columns' types come from samples of
+  it, and `"types": {"Code": "VARCHAR"}` reads a column as text instead. See
+  [how CSV is read](https://github.com/davidgtonge/wcol/blob/main/docs/csv.md).
 
 ## Errors
 
 A query that fails raises a `wcol.WcolError` with a `code`:
 
 - `WCOL_REFUSED`: WCOL does not support this SQL, or cannot run it in this much memory.
-- `WCOL_BAD_INPUT`: a file or column that is not there, or a file that is not valid Parquet.
-- `WCOL_RETRYABLE`: the machine failed, such as a full disk.
+- `WCOL_BAD_INPUT`: a file or column that is not there, or a file that is not valid Parquet or CSV.
+- `WCOL_RETRYABLE`: the machine failed, such as a full disk, or a file was written to meanwhile.
 - `WCOL_CLOSED`: the connection was closed before the answer was read.
 - `WCOL_BUG`: a fault in WCOL. Please [report it](https://github.com/davidgtonge/wcol/issues).
 

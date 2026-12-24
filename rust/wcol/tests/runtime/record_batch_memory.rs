@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use wcol::alloc_track::{reset_peak, snapshot};
 use wcol::arrow::RecordBatches;
-use wcol::query::{Limits, Query, Table};
+use wcol::query::{Limits, Query, Table, Tables};
 use wcol::run_native::Threads;
 
 const MIB: usize = 1 << 20;
@@ -24,12 +24,17 @@ fn query(sql: &str, stop: &Arc<AtomicBool>) -> RecordBatches {
         name: "hits".into(),
         files: vec![hits; 2],
         types: Vec::new(),
+        uncut: false,
     };
     let limits = Limits {
         scans: 2,
         memory: MEMORY as u64,
     };
-    let query = Query::open(&[table], sql, limits).unwrap();
+    let query = Query {
+        tables: Arc::new(Tables::open(vec![table]).unwrap()),
+        sql: sql.into(),
+        limits,
+    };
     query
         .record_batches(Threads::new(4), Arc::clone(stop))
         .unwrap()
@@ -83,8 +88,8 @@ fn a_query_holds_its_memory_while_unread_and_nothing_once_dropped() {
     println!("{read} MiB read, {at_most} held at most, {unread} while unread");
     assert_eq!(rows, 1_000_000);
     assert!(bytes > 2 * peak);
-    // The reader's batch, the one that waits for it, and the one the query has in hand.
-    assert!(peak < MEMORY + 3 * most);
+    // The reader's batch, the four that wait for it, and one in each scan's hands.
+    assert!(peak < MEMORY + 7 * most);
     assert_gone(none);
 
     // Dropped as it waits for its reader; as it writes temporary files; and cancelled there.

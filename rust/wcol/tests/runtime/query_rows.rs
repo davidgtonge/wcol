@@ -5,14 +5,15 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Deserialize;
 use serde_json::Value;
-use wcol::query::{Answer, Batch, Column, Limits, Query, Table};
+use wcol::query::{Batch, Column, Limits, Query, Table, Tables};
 use wcol::run_native::{Executor, Threads};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{holds_null, Entry, FloatVec, OwnedColumn};
-use wcol_exec::tasks::finalise::json::write_value;
+use wcol_data::{holds_null, Entry, FloatVec, OwnedColumn, OwnedData};
+use wcol_exec::tasks::finalise::json::{write_value, Print};
 use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
 use wcol_plan::plan::ResultType;
 
@@ -23,6 +24,7 @@ const LIMITS: Limits = Limits {
     memory: 1 << 30,
 };
 const HITS: &str = "data/hits_subset_500k.parquet";
+const DECIMALS: &str = "tests/fixtures/features/decimals.parquet";
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -34,12 +36,22 @@ fn table(name: &str, files: &[&str]) -> Table {
         name: name.into(),
         files: files.iter().map(|file| root().join(file)).collect(),
         types: Vec::new(),
+        uncut: false,
     }
+}
+
+/// `sql` over `tables`.
+fn query(tables: Vec<Table>, sql: &str) -> WcolResult<Query> {
+    Ok(Query {
+        tables: Arc::new(Tables::open(tables)?),
+        sql: sql.into(),
+        limits: LIMITS,
+    })
 }
 
 /// `sql` over table `hits`, one file.
 fn open(file: &str, sql: &str) -> WcolResult<Query> {
-    Query::open(&[table("hits", &[file])], sql, LIMITS)
+    query(vec![table("hits", &[file])], sql)
 }
 
 fn json(query: &Query) -> WcolResult<Value> {
@@ -67,8 +79,7 @@ impl Asked {
         let named = |(name, files): (&String, &Vec<String>)| {
             table(name, &files.iter().map(String::as_str).collect::<Vec<_>>())
         };
-        let tables: Vec<Table> = self.tables.iter().map(named).collect();
-        Query::open(&tables, &self.sql, LIMITS)
+        query(self.tables.iter().map(named).collect(), &self.sql)
     }
 }
 
@@ -85,19 +96,24 @@ fn queries() -> Vec<Asked> {
 /// The answer to `query`: its columns, its rows as the JSON has them, and a batch column that is
 /// not of its type, if any.
 fn rows(query: &Query) -> WcolResult<(Vec<Column>, Vec<Value>, Option<String>)> {
-    let (mut columns, mut rows, mut odd) = (Vec::new(), Vec::new(), None);
-    query.rows(Threads::new(THREADS), &AtomicBool::new(false), |answer| {
-        match answer {
-            Answer::Columns(named) => columns = named,
-            Answer::Rows(batch) => {
-                rows.extend((0..batch.rows).map(|row| printed(&columns, &batch, row)));
-                let found = misfit(&columns, &batch);
-                odd = odd.take().or(found);
-            }
-        }
-        Ok(())
+    rows_on(THREADS, query)
+}
+
+/// [`rows`], on `threads`.
+fn rows_on(threads: usize, query: &Query) -> WcolResult<(Vec<Column>, Vec<Value>, Option<String>)> {
+    let (columns, taken) = (OnceLock::new(), Mutex::new((Vec::new(), None)));
+    query.rows(Threads::new(threads), &AtomicBool::new(false), |named| {
+        let columns = columns.get_or_init(|| named);
+        Ok(|batch: Batch| {
+            let (rows, odd) = &mut *taken.lock().unwrap();
+            rows.extend((0..batch.rows).map(|row| printed(columns, &batch, row)));
+            let found = misfit(columns, &batch);
+            *odd = odd.take().or(found);
+            Ok(())
+        })
     })?;
-    Ok((columns, rows, odd))
+    let (rows, odd) = taken.into_inner().unwrap();
+    Ok((columns.into_inner().unwrap(), rows, odd))
 }
 
 /// Row `row` of `batch`, each value printed as its column's type says.
@@ -114,30 +130,16 @@ fn printed(columns: &[Column], batch: &Batch, row: usize) -> Value {
 }
 
 fn entry(column: &OwnedColumn, row: usize) -> Option<Entry<'_>> {
-    let (nulls, entry) = match column {
-        OwnedColumn::I64 { values, nulls, .. } => {
-            let value = values.view().iter().nth(row).unwrap();
-            (nulls, Entry::Int(value))
+    let entry = match &column.data {
+        OwnedData::I64(values) => Entry::Int(values.view().get(row)),
+        OwnedData::F64(FloatVec::F64(values)) => Entry::Float(values[row]),
+        OwnedData::F64(FloatVec::F32(values)) => Entry::Float(values[row].into()),
+        OwnedData::Utf8 { offsets, bytes } => {
+            Entry::Bytes(&bytes[offsets[row] as usize..offsets[row + 1] as usize])
         }
-        OwnedColumn::F64 { values, nulls, .. } => {
-            let value = match values {
-                FloatVec::F64(values) => values[row],
-                FloatVec::F32(values) => values[row].into(),
-            };
-            (nulls, Entry::Float(value))
-        }
-        OwnedColumn::Utf8 {
-            offsets,
-            bytes,
-            nulls,
-            ..
-        } => {
-            let span = offsets[row] as usize..offsets[row + 1] as usize;
-            (nulls, Entry::Bytes(&bytes[span]))
-        }
-        OwnedColumn::DictId { .. } => panic!("a dictionary's ids"),
+        OwnedData::DictId { .. } => panic!("a dictionary's ids"),
     };
-    (nulls[row] != 0).then_some(entry)
+    (column.nulls[row] != 0).then_some(entry)
 }
 
 fn misfit(columns: &[Column], batch: &Batch) -> Option<String> {
@@ -155,8 +157,9 @@ fn misfit(columns: &[Column], batch: &Batch) -> Option<String> {
 
 /// Whether `rows` values are of `ty`.
 fn fits(ty: ResultType, column: &OwnedColumn, rows: usize) -> bool {
-    match column {
-        OwnedColumn::I64 { values, nulls, .. } => {
+    let nulls = &column.nulls;
+    match &column.data {
+        OwnedData::I64(values) => {
             let (least, most) = match ty {
                 ResultType::Boolean => (0, 1),
                 ResultType::Int32 | ResultType::Date => (i32::MIN.into(), i32::MAX.into()),
@@ -173,10 +176,10 @@ fn fits(ty: ResultType, column: &OwnedColumn, rows: usize) -> bool {
             nulls.len() == rows
                 && held.all(|(valid, value)| *valid == 0 || (least..=most).contains(&value))
         }
-        OwnedColumn::F64 { nulls, .. } => {
+        OwnedData::F64(_) => {
             matches!(ty, ResultType::Float32 | ResultType::Float64) && nulls.len() == rows
         }
-        OwnedColumn::Utf8 { offsets, nulls, .. } => {
+        OwnedData::Utf8 { offsets, .. } => {
             let text = match ty {
                 ResultType::Text
                 | ResultType::Bytes
@@ -189,7 +192,7 @@ fn fits(ty: ResultType, column: &OwnedColumn, rows: usize) -> bool {
             };
             text && nulls.len() == rows && offsets.len() == rows + 1
         }
-        OwnedColumn::DictId { .. } => false,
+        OwnedData::DictId { .. } => false,
     }
 }
 
@@ -266,19 +269,48 @@ fn every_answers_rows_are_its_jsons_and_of_their_declared_types() {
     assert!(same > queries.len() / 2, "most queries have an answer");
 }
 
+/// A subquery without a row is a NULL of no type to the plan: what is beside it is of the column's
+/// type still.
+#[test]
+fn a_value_beside_an_empty_subquery_is_of_its_columns_type() {
+    for (value, print) in [
+        ("MIN(m)", Print::Decimal { scale: 2 }),
+        ("MIN(x)", Print::Plain),
+    ] {
+        let none = format!("SELECT {value} FROM hits WHERE id < 0");
+        let sql = format!("SELECT COALESCE(id, ({none})) AS v FROM hits WHERE id = 7");
+        let (columns, rows, odd) = rows(&open(DECIMALS, &sql).unwrap()).unwrap();
+        assert_eq!((columns[0].ty.print(), odd), (print, None), "{sql}");
+        assert_eq!(rows[0][0].as_f64(), Some(7.0), "{sql}");
+    }
+}
+
+/// Its digits are not known where only a double holds it, as the message says.
+#[test]
+fn a_subquerys_decimal_past_64_bits_is_refused_but_as_a_double() {
+    let past = "NULLIF(id, 1) + (SELECT SUM(big) * 1.00001 FROM hits)";
+    let refused = rows(&open(DECIMALS, &format!("SELECT {past} FROM hits")).unwrap());
+    assert_eq!(refused.unwrap_err().class(), ErrorClass::Refused);
+    let double = format!("SELECT CAST({past} AS DOUBLE) AS v FROM hits");
+    assert_eq!(rows(&open(DECIMALS, &double).unwrap()).unwrap().2, None);
+}
+
 const EVERY_ROW: &str = "SELECT WatchID, URL FROM hits";
 
 /// A run ends with an error, not a short answer, once its caller sets the flag.
 #[test]
 fn a_stopped_query_ends_with_an_error() {
     let query = open(HITS, EVERY_ROW).unwrap();
-    let (stop, mut taken) = (AtomicBool::new(false), 0);
-    let ran = query.rows(Threads::new(THREADS), &stop, |answer| {
-        taken += usize::from(matches!(answer, Answer::Rows(_)));
-        stop.fetch_or(taken == 2, Ordering::Relaxed);
-        Ok(())
+    let (stop, taken) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let ran = query.rows(Threads::new(THREADS), &stop, |_| {
+        Ok(|_| {
+            let second = taken.fetch_add(1, Ordering::Relaxed) == 1;
+            stop.fetch_or(second, Ordering::Relaxed);
+            Ok(())
+        })
     });
     assert_eq!(ran.unwrap_err().class(), ErrorClass::Retryable);
+    let taken = taken.into_inner();
     assert!(taken < 10, "{taken} batches after the stop");
 }
 
@@ -287,15 +319,66 @@ fn a_stopped_query_ends_with_an_error() {
 fn a_reader_that_fails_ends_the_query_with_its_own_error() {
     let query = open(HITS, EVERY_ROW).unwrap();
     let why = WcolError::new(ErrorClass::Refused, "no more of these");
-    let ran = query.rows(
-        Threads::new(THREADS),
-        &AtomicBool::new(false),
-        |answer| match answer {
-            Answer::Columns(_) => Ok(()),
-            Answer::Rows(_) => Err(why.clone()),
-        },
-    );
+    let ran = query.rows(Threads::new(THREADS), &AtomicBool::new(false), |_| {
+        Ok(|_| Err(why.clone()))
+    });
     assert_eq!(ran.unwrap_err(), why);
+}
+
+/// Scans that hand their rows over side by side give each of them once, whatever the threads.
+#[test]
+fn an_answers_rows_do_not_depend_on_its_threads() {
+    let hits = || table("hits", &[HITS, HITS]);
+    let cases = [
+        (
+            vec![hits()],
+            "SELECT WatchID, URL FROM hits WHERE RegionID = 229",
+        ),
+        (vec![table("t", &[DECIMALS; 5])], "SELECT * FROM t"),
+        (
+            vec![hits(), table("one", &[HITS])],
+            "SELECT hits.WatchID, one.URL FROM hits JOIN one ON hits.WatchID = one.WatchID \
+             WHERE hits.RegionID = 39",
+        ),
+    ];
+    for (tables, sql) in cases {
+        let answer = |threads: usize| {
+            let mut query = query(tables.clone(), sql).unwrap();
+            query.limits.scans = threads as u32;
+            let (_, rows, odd) = rows_on(threads, &query).unwrap();
+            assert_eq!(odd, None, "{sql}");
+            sorted(rows)
+        };
+        let one = answer(1);
+        assert!(one.len() > 1, "{sql}");
+        for threads in [2, 8] {
+            assert!(answer(threads) == one, "{sql} on {threads} threads");
+        }
+    }
+}
+
+/// One scan's file is damaged: the query ends with that error, though the other scans wait for
+/// a reader that takes its time.
+#[test]
+fn a_scan_that_fails_ends_the_ones_that_wait() {
+    let mut bytes = std::fs::read(root().join(HITS)).unwrap();
+    let end = bytes.len() - (1 << 20);
+    bytes[1 << 20..end].fill(0xff);
+    let name = format!("wcol-damaged-{}.parquet", std::process::id());
+    let damaged = std::env::temp_dir().join(name);
+    std::fs::write(&damaged, bytes).unwrap();
+    let mut hits = table("hits", &[HITS; 3]);
+    hits.files.push(damaged.clone());
+    let mut query = query(vec![hits], EVERY_ROW).unwrap();
+    query.limits.scans = 4;
+    let ran = query.rows(Threads::new(4), &AtomicBool::new(false), |_| {
+        Ok(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(())
+        })
+    });
+    std::fs::remove_file(damaged).unwrap();
+    assert_eq!(ran.unwrap_err().class(), ErrorClass::BadInput);
 }
 
 /// A TIME outside the day ends the query as it ends the JSON, whoever reads the rows.
@@ -321,23 +404,24 @@ fn a_time_outside_the_day_is_refused() {
     }
 }
 
-/// A table is all its files, more than there are scans included, up to the most WCOL reads. A
-/// file that is not there is named.
+/// A table is all its files, more than there are scans or a task has ports included, as a side of a
+/// join too. A file that is not there is named.
 #[test]
 fn a_table_is_all_its_files() {
-    let sum = |files: &[&str]| {
-        let query = Query::open(&[table("t", files)], "SELECT SUM(id) FROM t", LIMITS)?;
-        json(&query)
-    };
+    let sum = |files: &[&str]| json(&query(vec![table("t", files)], "SELECT SUM(id) FROM t")?);
     let tiny = "tests/fixtures/features/tiny.parquet";
     let total = |files: &[&str]| sum(files).unwrap()["rows"][0][0].as_u64().unwrap();
     let one = total(&[tiny]);
-    for files in [2, 5, MAX_STREAM_INPUT_PORTS] {
+    let many = MAX_STREAM_INPUT_PORTS + 1;
+    for files in [2, 5, many] {
         assert_eq!(total(&vec![tiny; files]), files as u64 * one);
     }
-    let many = sum(&[tiny; MAX_STREAM_INPUT_PORTS + 1]).unwrap_err();
-    assert_eq!(many.class(), ErrorClass::Refused);
-    assert!(many.as_str().contains("a table of 129 files"), "{many}");
+    let joined = |files| {
+        let sides = vec![table("a", &vec![tiny; files]), table("b", &[tiny])];
+        let sql = "SELECT COUNT(*) FROM a JOIN b ON a.id = b.id";
+        json(&query(sides, sql).unwrap()).unwrap()["rows"][0][0].as_u64()
+    };
+    assert_eq!(joined(many), joined(1).map(|rows| rows * many as u64));
     let missing = sum(&[tiny, "none.parquet"]).unwrap_err();
     assert_eq!(missing.class(), ErrorClass::BadInput);
     assert!(missing.as_str().contains("none.parquet: "), "{missing}");

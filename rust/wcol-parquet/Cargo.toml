@@ -7,14 +7,12 @@ description = "Parquet read and write: the sans-I/O scanner, the footer plan, an
 publish = false
 
 # gzip and ZSTD pages, on by default so that the crate's own tests cover them. `wcol-exec` turns
-# the default off and asks for each with a feature of its own, so the default node Wasm stays
-# Snappy only; without one, its chunks are unsupported, an error when a scan opens.
+# the default off and asks for each with a feature of its own, so the default node Wasm leaves
+# gzip out; without one, its chunks are unsupported, an error when a scan opens.
 [features]
 default = ["gzip", "zstd"]
 gzip = ["dep:miniz_oxide", "dep:crc32fast"]
 zstd = ["dep:zstd-sys"]
-# Portable SIMD kernels in wcol-predicate. Requires nightly-2026-05-01.
-simd = ["wcol-predicate/simd"]
 
 [dependencies]
 # gzip pages: the core inflate only, which writes into the caller's buffer. Without its default
@@ -30,8 +28,10 @@ crc32fast = { version = "1.5", optional = true }
 # formats: a static context cannot decode them.
 zstd-sys = { version = "2.2", default-features = false, features = ["experimental"], optional = true }
 # Page headers and the footer: an allocation-free Thrift Compact reader.
-compact-parquet-thrift = "0.4.2"
+compact-parquet-thrift = "0.4.4"
 wcol-predicate = { path = "../wcol-predicate" }
+# Hashes the byte arrays of a dictionary the encoder builds.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # The encoder writes batches.
 wcol-data = { path = "../wcol-data" }
 

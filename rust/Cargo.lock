@@ -218,9 +218,9 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "compact-parquet-thrift"
-version = "0.4.2"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd1a452863605728b3c512b62822d34ea48ad5d17ddff1eeaf910f375a9c2be5"
+checksum = "ea25ab8e281bb4b984d498112ee40de099a6035e2a6696cde94070e8a07a958d"
 
 [[package]]
 name = "const-random"
@@ -1020,6 +1020,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "wcol-iceberg"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "wcol-node-wasm"
 version = "0.1.0"
 dependencies = [
@@ -1052,6 +1061,7 @@ dependencies = [
  "miniz_oxide",
  "wcol-data",
  "wcol-predicate",
+ "xxhash-rust",
  "zstd-safe",
  "zstd-sys",
 ]
@@ -1066,6 +1076,7 @@ dependencies = [
  "wcol-aggregate",
  "wcol-data",
  "wcol-exec",
+ "wcol-iceberg",
  "wcol-parquet",
  "wcol-predicate",
 ]

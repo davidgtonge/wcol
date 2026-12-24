@@ -21,6 +21,14 @@ export function isHashReducer(program: Uint8Array): boolean {
   return program[5] === OP_HASH_REDUCER;
 }
 
+/** Rust `OP_JOIN`: a program that joins one hash partition of two tables. */
+const OP_JOIN = 21;
+
+/** Whether `program` takes edges on a node and sends on what it makes of them: a reducer, or a join. */
+export function takesEdges(program: Uint8Array): boolean {
+  return isHashReducer(program) || program[5] === OP_JOIN;
+}
+
 /** Rust `OP_FINALISE`: the finaliser, a range's rows included. */
 const OP_FINALISE = 20;
 /** Byte of a finaliser program after its header and producer count: its input's kind. */
@@ -59,7 +67,6 @@ export type ExecutionEdge = {
 /** `json`: the root, on the coordinator, wrote the client JSON itself (Rust `write_json_at_root`). */
 export type RootOutputKind = "rows" | "parquet" | "json";
 
-export type OutputFormat = "json" | "parquet";
 /** `hive`: files split by `partitionBy` values, framed by the node sink (`HiveUploadSink`). */
 export type OutputLayout = "single_file" | "partitioned" | "hive";
 const OUTPUT_LAYOUTS: readonly OutputLayout[] = ["single_file", "partitioned", "hive"];
@@ -67,19 +74,17 @@ const OUTPUT_LAYOUTS: readonly OutputLayout[] = ["single_file", "partitioned", "
 export type OutputDestination = {
   bucket: string;
   prefix: string;
-  objectKey?: string;
 };
 
+/** Where and how a Parquet job writes its files. */
 export type OutputPlan = {
-  format: OutputFormat;
   destination: OutputDestination;
   layout: OutputLayout;
 };
 
 export type OutputFinalizer =
   | { kind: "none" }
-  | { kind: "concat_parquet"; partitionOrder: number[] }
-  | { kind: "concat_json"; partitionOrder: number[] };
+  | { kind: "concat_parquet"; partitionOrder: number[] };
 
 /**
  * Result columns (Rust `encode_result_columns`): each output name, the root's row-frame
@@ -115,13 +120,20 @@ function edgeTransportFromWire(byte: number | undefined): EdgeTransport {
 }
 
 const ROOT_OUTPUTS: readonly RootOutputKind[] = ["rows", "parquet", "json"];
-const OUTPUT_FORMATS: readonly OutputFormat[] = ["json", "parquet"];
+/** The output trailer's format and object key bytes, always these (Rust `encode_output_trailer`). */
+const OUTPUT_FORMAT_PARQUET = 1;
+const NO_OBJECT_KEY = 0;
 
 /** `table[byte]`, or an error naming the field: an unknown wire byte is a broken plan. */
 function wireEnum<T>(table: readonly T[], byte: number | undefined, what: string): T {
   const value = byte === undefined ? undefined : table[byte];
   if (value === undefined) throw new Error(`unknown ${what} ${byte} in execution graph wire`);
   return value;
+}
+
+/** Check a wire byte that has one value. */
+function wireConstant(expected: number, byte: number | undefined, what: string): void {
+  if (byte !== expected) throw new Error(`unknown ${what} ${byte} in execution graph wire`);
 }
 
 /** A wire flag: 0 or 1, nothing else. */
@@ -209,18 +221,17 @@ export function decodeExecutionPlanWire(out: Uint8Array): ExecutionPlan {
     const hasOutput = wireFlag(out[at], "output flag");
     at += 1;
     if (hasOutput) {
-      const format = wireEnum(OUTPUT_FORMATS, out[at], "output format");
+      wireConstant(OUTPUT_FORMAT_PARQUET, out[at], "output format");
       at += 1;
       const layout = wireEnum(OUTPUT_LAYOUTS, out[at], "output layout");
       at += 1;
       const bucket = readStr();
       const prefix = readStr();
-      const hasKey = wireFlag(out[at], "object key flag");
+      wireConstant(NO_OBJECT_KEY, out[at], "object key flag");
       at += 1;
-      const objectKey = hasKey ? readStr() : undefined;
-      output = { format, destination: { bucket, prefix, objectKey }, layout };
+      output = { destination: { bucket, prefix }, layout };
     }
-    const finTag = wireEnum(["none", "concat_parquet", "concat_json"] as const, out[at], "finalizer");
+    const finTag = wireEnum(["none", "concat_parquet"] as const, out[at], "finalizer");
     at += 1;
     if (finTag !== "none") {
       const partitionOrder: number[] = [];

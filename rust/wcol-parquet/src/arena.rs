@@ -107,12 +107,7 @@ impl Arena {
         Ok(&mut self.bytes[range])
     }
 
-    /// Bytes currently held: live pages, including those a lent batch still pins.
-    pub fn occupied(&self) -> usize {
-        self.end
-    }
-
-    /// Peak of [`Self::occupied`] since open.
+    /// Most bytes held at once since open: live pages, including those a lent batch still pins.
     pub fn peak(&self) -> usize {
         self.peak
     }

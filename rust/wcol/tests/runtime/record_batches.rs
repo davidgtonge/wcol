@@ -1,5 +1,9 @@
 //! [`Query::record_batches`]: an answer's record batches are its JSON, value for value, over the
-//! feature matrix's queries and those over DuckDB's files; and how an answer ends early.
+//! feature matrix's queries, those over DuckDB's files, and some over a CSV file; and how an answer
+//! ends early.
+
+#[path = "../common/temp.rs"]
+mod temp;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,8 +17,9 @@ use arrow_array::types::Decimal128Type;
 use arrow_array::{Array, RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, DataType, SchemaRef, TimeUnit as ArrowUnit};
 use serde_json::{json, Value};
+use temp::TempPath;
 use wcol::arrow::RecordBatches;
-use wcol::query::{Limits, Query, Table};
+use wcol::query::{Limits, Query, Table, Tables};
 use wcol::run_native::{Executor, Threads};
 use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -36,13 +41,23 @@ fn table(name: &str, files: impl IntoIterator<Item = impl AsRef<Path>>) -> Table
         name: name.into(),
         files: files.into_iter().map(|file| root().join(file)).collect(),
         types: Vec::new(),
+        uncut: false,
     }
+}
+
+/// `sql` over `tables`.
+fn query(tables: Vec<Table>, sql: &str) -> WcolResult<Query> {
+    Ok(Query {
+        tables: Arc::new(Tables::open(tables)?),
+        sql: sql.into(),
+        limits: LIMITS,
+    })
 }
 
 /// `sql` over `file` as table `hits` or, if it reads none, `t`.
 fn open(file: impl AsRef<Path>, sql: &str) -> WcolResult<Query> {
     let name = if sql.contains("hits") { "hits" } else { "t" };
-    Query::open(&[table(name, [file])], sql, LIMITS)
+    query(vec![table(name, [file])], sql)
 }
 
 fn root() -> PathBuf {
@@ -92,7 +107,7 @@ fn cases(list: &str, under: &str, name: &str) -> Vec<(Vec<Table>, String)> {
 
 /// Whether `sql` over `tables` has an answer, the same both ways: if not, what is different.
 fn compare(tables: &[Table], sql: &str) -> Result<bool, String> {
-    let Ok(query) = Query::open(tables, sql, LIMITS) else {
+    let Ok(query) = query(tables.to_vec(), sql) else {
         return Ok(false);
     };
     let json = query.json(0, Executor::Threads(Threads::new(1)));
@@ -265,7 +280,7 @@ fn a_type_is_what_the_plan_computes() {
     ];
     let types = |select: &str| {
         let sql = format!("SELECT {select} FROM visits v JOIN people p ON v.person = p.id");
-        let (schema, _) = answer(Query::open(&tables, &sql, LIMITS).unwrap()).unwrap();
+        let (schema, _) = answer(query(tables.to_vec(), &sql).unwrap()).unwrap();
         let types = schema
             .fields()
             .iter()
@@ -284,6 +299,50 @@ fn a_type_is_what_the_plan_computes() {
         types("SUM(price) AS s, AVG(price) AS a"),
         [DataType::Decimal128(38, 2), DataType::Float64]
     );
+}
+
+/// A CSV file of each type that one has, and a NULL of each.
+const TRIPS: &str = r#"person,fare,shared,day,at,note
+1,12.5,true,2024-03-01,2024-03-01 08:15:00,"to ""The Shard"", quickly"
+2,-7,false,1969-12-31,1969-12-31 23:59:59.25,Zürich
+,,,,,
+40,1e3,true,2024-02-29,2024-02-29 00:00:00,"two
+lines"
+"#;
+
+/// Its rows, none of them, and those that a row of a Parquet file joins.
+#[test]
+fn a_csv_files_answers_are_their_json_too() {
+    let file = TempPath::new("trips.csv");
+    std::fs::write(&file, TRIPS).unwrap();
+    let tables = [
+        table("trips", [&file]),
+        table("people", ["tests/fixtures/features/people.parquet"]),
+    ];
+    let joined = "SELECT person, fare, shared, t.day, at, note, name, score, p.day AS born
+                  FROM trips t JOIN people p ON t.person = p.id";
+    for (sql, rows) in [
+        ("SELECT * FROM trips", 4),
+        ("SELECT * FROM trips WHERE person > 40", 0),
+        (joined, 2),
+    ] {
+        let (schema, batches) = answer(query(tables.to_vec(), sql).unwrap()).unwrap();
+        assert_eq!(compare(&tables, sql), Ok(true), "{sql}");
+        let given: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(given, rows, "{sql}");
+        let types: Vec<&DataType> = (schema.fields().iter())
+            .map(|field| field.data_type())
+            .collect();
+        let expected = [
+            DataType::Int64,
+            DataType::Float64,
+            DataType::Boolean,
+            DataType::Date32,
+            DataType::Timestamp(ArrowUnit::Microsecond, None),
+            DataType::Utf8,
+        ];
+        assert_eq!(types[..6], expected.each_ref(), "{sql}");
+    }
 }
 
 /// Text that is not, in a column that its file calls so, ends the answer by the column's name.
@@ -317,6 +376,39 @@ fn an_answer_goes_through_the_c_stream_interface() {
 fn a_query_that_cannot_run_is_refused_before_its_answer() {
     let refused = batches(open(HITS, "SELECT Nothing FROM hits").unwrap()).err();
     assert_eq!(refused.unwrap().class(), ErrorClass::BadInput);
+}
+
+/// Scans send their rows in frames of 64 KiB, which fill batches of at most 65,536 rows or
+/// 4 MiB: only a scan's last is much smaller.
+#[test]
+fn rows_come_in_large_batches() {
+    const ROWS: usize = 65_536;
+    const MIB: usize = 1 << 20;
+    const FILES: usize = 2;
+    for columns in ["CounterID, EventTime", "URL, Title, Referer"] {
+        let sql = format!("SELECT {columns} FROM hits");
+        let (_, batches) =
+            answer(query(vec![table("hits", [HITS; FILES])], &sql).unwrap()).unwrap();
+        let sizes: Vec<(usize, usize)> = (batches.iter())
+            .map(|batch| (batch.num_rows(), batch.get_array_memory_size()))
+            .collect();
+        assert_eq!(
+            sizes.iter().map(|size| size.0).sum::<usize>(),
+            FILES * 500_000
+        );
+        assert!(
+            sizes.iter().all(|size| size.0 <= ROWS && size.1 < 5 * MIB),
+            "{columns}: {sizes:?}"
+        );
+        let small = |size: &&(usize, usize)| size.0 < ROWS / 2 && size.1 < 2 * MIB;
+        // The first, which tells the schema, and each scan's last.
+        let most = 1 + LIMITS.scans as usize * FILES;
+        assert!(
+            sizes.iter().filter(small).count() <= most,
+            "{columns}: {sizes:?}"
+        );
+        assert!(sizes.len() > most, "{columns}: {sizes:?}");
+    }
 }
 
 /// Set from another thread, its flag ends a query that has given no rows yet.

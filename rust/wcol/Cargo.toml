@@ -11,6 +11,7 @@ wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec", features = ["coordinator", "native"] }
 wcol-plan = { path = "../wcol-plan", features = ["native"] }
+compact-parquet-thrift = "0.4.0"
 serde_json = "1"
 # The process's CPU time and resident peak (`getrusage`), and the machine's memory.
 libc = "0.2"
@@ -27,7 +28,6 @@ simdutf8 = { version = "0.1.5", optional = true }
 [dev-dependencies]
 # The scan-split example reads its combiner stats.
 wcol-aggregate = { path = "../wcol-aggregate" }
-compact-parquet-thrift = "0.4.0"
 serde = { version = "1", features = ["derive"] }
 # Tests read answers back exactly: WCOL writes a double in all its digits, and serde_json's
 # default parser overflows on f64::MAX's 309.
@@ -42,7 +42,9 @@ gzip = ["wcol-exec/gzip"]
 # Parquet ZSTD pages, libzstd's C. On in every native build, which has a C compiler at hand; the
 # reducer server, built for musl without the default features, leaves it off, as it does mimalloc.
 zstd = ["wcol-exec/zstd"]
-native = ["zstd", "dep:mimalloc", "dep:libmimalloc-sys"]
+# Tables of CSV files (`docs/csv.md`).
+csv = ["wcol-exec/csv", "wcol-plan/csv"]
+native = ["csv", "zstd", "dep:mimalloc", "dep:libmimalloc-sys"]
 # `Query::record_batches`. Off by default, so that the `wcol` command builds without Arrow.
 arrow = [
     "native",
@@ -52,14 +54,18 @@ arrow = [
     "dep:arrow-schema",
     "dep:simdutf8",
 ]
-# Portable SIMD in scanner v2. Requires nightly-2026-05-01.
-simd = ["wcol-exec/simd"]
 # `CREATE MODEL`'s k-means, which the native binaries leave out; the tests turn it on.
 kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]
+# Iceberg tables in a job, which no native host reads yet; the tests turn it on.
+iceberg = ["wcol-plan/iceberg"]
 
 [[test]]
 name = "clickbench_exec_group"
 path = "tests/runtime/clickbench_exec_group.rs"
+[[test]]
+name = "command"
+path = "tests/runtime/command.rs"
+required-features = ["native"]
 [[test]]
 name = "duckdb_fixture"
 path = "tests/runtime/duckdb_fixture.rs"
@@ -123,6 +129,16 @@ path = "tests/runtime/job_plan.rs"
 [[test]]
 name = "limit_ties"
 path = "tests/runtime/limit_ties.rs"
+
+[[test]]
+name = "iceberg"
+path = "tests/runtime/iceberg.rs"
+required-features = ["native"]
+
+[[test]]
+name = "csv"
+path = "tests/runtime/csv.rs"
+required-features = ["native"]
 
 [[test]]
 name = "duckdb_parquet"

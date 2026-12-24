@@ -31,27 +31,56 @@ fn scan_tasks(programs: Vec<NodeProgram>, colocated: bool) -> Vec<ExecutionTask>
         .collect()
 }
 
-/// Edges from every task of `producers` to `root` on `root_slot`, whole streams: in process
-/// when one scan shares the coordinator, else as the slots say.
-fn edges_to_root(
-    producers: &[ExecutionTask],
-    root: u32,
-    root_slot: SlotId,
+/// The edge from `from` to `to` carrying `partition`, over what their slots say.
+fn edge(
+    from: &ExecutionTask,
+    to: &ExecutionTask,
+    partition: u32,
+    config: &PhysicalPlannerConfig,
+) -> ExecutionEdge {
+    ExecutionEdge {
+        from: from.id,
+        to: to.id,
+        transport: edge_transport(from.slot, to.slot, config),
+        partition,
+    }
+}
+
+/// Edges from every one of `scans` to every one of `consumers`, a partition each in order.
+fn partition_edges<'a>(
+    scans: &[ExecutionTask],
+    consumers: impl Iterator<Item = &'a ExecutionTask> + Clone,
     config: &PhysicalPlannerConfig,
 ) -> Vec<ExecutionEdge> {
-    let colocated = producers.len() == 1;
-    producers
-        .iter()
-        .map(|task| ExecutionEdge {
-            from: task.id,
-            to: root,
-            transport: if colocated {
-                EdgeTransport::Colocated
-            } else {
-                edge_transport(task.slot, root_slot, config)
-            },
-            partition: WHOLE_STREAM,
-        })
+    let to_each = |scan| {
+        let consumers = (0..).zip(consumers.clone());
+        consumers.map(move |(partition, to)| edge(scan, to, partition, config))
+    };
+    scans.iter().flat_map(to_each).collect()
+}
+
+/// Edges from every task of `producers` to `root`, whole streams: in process when one scan
+/// shares the coordinator, else as the slots say.
+fn edges_to_root(
+    producers: &[ExecutionTask],
+    root: &ExecutionTask,
+    config: &PhysicalPlannerConfig,
+) -> Vec<ExecutionEdge> {
+    let mut edges = whole_streams(producers, root, config);
+    if let [only] = edges.as_mut_slice() {
+        only.transport = EdgeTransport::Colocated;
+    }
+    edges
+}
+
+/// Edges from every task of `producers` to `root`, whole streams, as the slots say.
+fn whole_streams(
+    producers: &[ExecutionTask],
+    root: &ExecutionTask,
+    config: &PhysicalPlannerConfig,
+) -> Vec<ExecutionEdge> {
+    (producers.iter())
+        .map(|task| edge(task, root, WHOLE_STREAM, config))
         .collect()
 }
 
@@ -107,20 +136,15 @@ pub(crate) fn build_aggregate_graph(
         aggregate.computed.clone(),
         steps,
     )?;
-    let reduce_id = tasks.len() as u32;
-    let edges = edges_to_root(&tasks, reduce_id, reduce_slot, config);
-    tasks.push(ExecutionTask {
-        id: reduce_id,
-        slot: reduce_slot,
-        program: TaskProgram::Finaliser(program),
-        request_count: 0,
-        fetched_bytes: 0,
-        work: None,
-    });
+    let program = TaskProgram::Finaliser(program);
+    let root = ExecutionTask::fed_by_edges(tasks.len() as u32, reduce_slot, program);
+    let edges = edges_to_root(&tasks, &root, config);
+    let root_id = root.id;
+    tasks.push(root);
     Ok(execution_graph(
         tasks,
         edges,
-        reduce_id,
+        root_id,
         sink_output(merge.sink),
     ))
 }
@@ -211,14 +235,11 @@ fn add_reducers(
     slot: u32,
 ) {
     for partition in partitions {
-        tasks.push(ExecutionTask {
-            id: tasks.len() as u32,
-            slot: SlotId(slot + partition),
-            program: hash_reducer_program(reducer, partition),
-            request_count: 0,
-            fetched_bytes: 0,
-            work: None,
-        });
+        tasks.push(ExecutionTask::fed_by_edges(
+            tasks.len() as u32,
+            SlotId(slot + partition),
+            hash_reducer_program(reducer, partition),
+        ));
     }
 }
 
@@ -402,27 +423,12 @@ pub(crate) fn build_hash_graph(
         add_reducers(&mut tasks, &program, first..first + partitions, slot);
     }
     let root_output = sink_output(merge.sink);
-    let mut edges =
-        Vec::with_capacity(scan_count as usize * scan_ports as usize + reducer_count as usize);
-    for scan in &tasks[..scan_count as usize] {
-        for port in 0..scan_ports {
-            let to = first_fed + port;
-            edges.push(ExecutionEdge {
-                from: scan.id,
-                to: scan_count + to,
-                transport: edge_transport(scan.slot, SlotId(slot + to), config),
-                partition: port,
-            });
-        }
-    }
-    for from in outputs..reducer_count {
-        let to = from % partitions;
-        edges.push(ExecutionEdge {
-            from: scan_count + from,
-            to: scan_count + to,
-            transport: edge_transport(SlotId(slot + from), SlotId(slot + to), config),
-            partition: WHOLE_STREAM,
-        });
+    let (scans, reducers) = tasks.split_at(scan_count as usize);
+    let mut edges = partition_edges(scans, reducers[first_fed as usize..].iter(), config);
+    // A family's reducers feed the joining one of their partition, where any joins.
+    let (read, folding) = reducers.split_at(outputs as usize);
+    for (reducer, joining) in folding.iter().zip(read.iter().cycle()) {
+        edges.push(edge(reducer, joining, WHOLE_STREAM, config));
     }
     let v2_finaliser = |producer_count, input| {
         finaliser_program(
@@ -443,50 +449,31 @@ pub(crate) fn build_hash_graph(
     if merge.shards && whole {
         let export_base = tasks.len() as u32;
         for partition in 0..outputs {
-            tasks.push(ExecutionTask {
-                id: export_base + partition,
-                slot: SlotId(slot + partition),
-                program: v2_finaliser(1, FinaliseInput::Stream)?,
-                request_count: 0,
-                fetched_bytes: 0,
-                work: None,
-            });
+            let program = v2_finaliser(1, FinaliseInput::Stream)?;
+            let (id, slot) = (export_base + partition, SlotId(slot + partition));
+            tasks.push(ExecutionTask::fed_by_edges(id, slot, program));
             edges.push(ExecutionEdge {
                 from: scan_count + partition,
-                to: export_base + partition,
+                to: id,
                 transport: EdgeTransport::Colocated,
                 partition: WHOLE_STREAM,
             });
         }
         return Ok(execution_graph(tasks, edges, export_base, root_output));
     }
-    let reduce_id = tasks.len() as u32;
-    let reduce_slot = COORDINATOR_SLOT;
-    tasks.push(ExecutionTask {
-        id: reduce_id,
-        slot: reduce_slot,
-        // Its table is sized as a reducer's, and its spill runs follow the reducers' sessions.
-        program: v2_finaliser(
-            outputs,
-            FinaliseInput::Merge {
-                spill_target: target,
-                partition: reducer_count,
-                having: aggregate.bound().filter(|_| !whole),
-            },
-        )?,
-        request_count: 0,
-        fetched_bytes: 0,
-        work: None,
-    });
-    for reducer in 0..outputs {
-        edges.push(ExecutionEdge {
-            from: scan_count + reducer,
-            to: reduce_id,
-            transport: edge_transport(SlotId(slot + reducer), reduce_slot, config),
-            partition: WHOLE_STREAM,
-        });
-    }
-    Ok(execution_graph(tasks, edges, reduce_id, root_output))
+    // Its table is sized as a reducer's, and its spill runs follow the reducers' sessions.
+    let input = FinaliseInput::Merge {
+        spill_target: target,
+        partition: reducer_count,
+        having: aggregate.bound().filter(|_| !whole),
+    };
+    let program = v2_finaliser(outputs, input)?;
+    let root = ExecutionTask::fed_by_edges(tasks.len() as u32, COORDINATOR_SLOT, program);
+    let read = &tasks[scan_count as usize..][..outputs as usize];
+    edges.extend(whole_streams(read, &root, config));
+    let root_id = root.id;
+    tasks.push(root);
+    Ok(execution_graph(tasks, edges, root_id, root_output))
 }
 
 /// `nodes`' scans streaming rows into `root`. With no scans the root runs alone (a late read
@@ -502,17 +489,12 @@ pub(crate) fn build_row_graph(
     let root_output = root_output(&root.steps);
     let coord_slot = root_slot(&nodes);
     let mut tasks = scan_tasks(nodes, producer_count == 1);
-    let coord_id = tasks.len() as u32;
-    let edges = edges_to_root(&tasks, coord_id, coord_slot, config);
-    tasks.push(ExecutionTask {
-        id: coord_id,
-        slot: coord_slot,
-        program: TaskProgram::Finaliser(root),
-        request_count: 0,
-        fetched_bytes: 0,
-        work: None,
-    });
-    Ok(execution_graph(tasks, edges, coord_id, root_output))
+    let program = TaskProgram::Finaliser(root);
+    let root = ExecutionTask::fed_by_edges(tasks.len() as u32, coord_slot, program);
+    let edges = edges_to_root(&tasks, &root, config);
+    let root_id = root.id;
+    tasks.push(root);
+    Ok(execution_graph(tasks, edges, root_id, root_output))
 }
 
 /// Whether the query takes any `skip + fetch` of its groups: a LIMIT, and after the final
@@ -638,45 +620,21 @@ pub(crate) fn build_hash_window_graph(
     let last_scan = programs.iter().map(|node| node.node.0).max().unwrap_or(0);
     let root_output = root_output(&root);
     let mut tasks = scan_tasks(programs, false);
-    let window_base = scan_count;
-    let window_slot = |partition: u32| SlotId(last_scan + 1 + partition);
-    let mut edges = Vec::with_capacity((scan_count as usize + 1) * partitions as usize);
-    for scan in &tasks {
-        for partition in 0..partitions {
-            edges.push(ExecutionEdge {
-                from: scan.id,
-                to: window_base + partition,
-                transport: edge_transport(scan.slot, window_slot(partition), config),
-                partition,
-            });
-        }
-    }
-    let root_id = window_base + partitions;
     for partition in 0..partitions {
-        tasks.push(ExecutionTask {
-            id: window_base + partition,
-            slot: window_slot(partition),
+        tasks.push(ExecutionTask::fed_by_edges(
+            scan_count + partition,
+            SlotId(last_scan + 1 + partition),
             // One input port per scan: each scan's stream stays its own (AGENTS.md, 6).
-            program: TaskProgram::Finaliser(row_root_program(scan_count, window.clone())),
-            request_count: 0,
-            fetched_bytes: 0,
-            work: None,
-        });
-        edges.push(ExecutionEdge {
-            from: window_base + partition,
-            to: root_id,
-            transport: edge_transport(window_slot(partition), COORDINATOR_SLOT, config),
-            partition: WHOLE_STREAM,
-        });
+            TaskProgram::Finaliser(row_root_program(scan_count, window.clone())),
+        ));
     }
-    tasks.push(ExecutionTask {
-        id: root_id,
-        slot: COORDINATOR_SLOT,
-        program: TaskProgram::Finaliser(row_root_program(partitions, root)),
-        request_count: 0,
-        fetched_bytes: 0,
-        work: None,
-    });
+    let program = TaskProgram::Finaliser(row_root_program(partitions, root));
+    let root = ExecutionTask::fed_by_edges(scan_count + partitions, COORDINATOR_SLOT, program);
+    let (scans, windows) = tasks.split_at(scan_count as usize);
+    let mut edges = partition_edges(scans, windows.iter(), config);
+    edges.extend(whole_streams(windows, &root, config));
+    let root_id = root.id;
+    tasks.push(root);
     Ok(execution_graph(tasks, edges, root_id, root_output))
 }
 
@@ -695,41 +653,57 @@ pub(crate) fn build_range_sort_graph(
     check_stream_pool_layout(scan_count, 1, "range worker")?;
     let last_scan = programs.iter().map(|node| node.node.0).max().unwrap_or(0);
     let mut tasks = scan_tasks(programs, false);
-    let worker_base = scan_count;
-    let mut edges = Vec::with_capacity(scan_count as usize * partitions as usize);
-    for scan in &tasks {
-        for partition in 0..partitions {
-            edges.push(ExecutionEdge {
-                from: scan.id,
-                to: worker_base + partition,
-                transport: edge_transport(scan.slot, SlotId(last_scan + 1 + partition), config),
-                partition,
-            });
-        }
-    }
     for partition in 0..partitions {
-        tasks.push(ExecutionTask {
-            id: worker_base + partition,
-            slot: SlotId(last_scan + 1 + partition),
+        tasks.push(ExecutionTask::fed_by_edges(
+            scan_count + partition,
+            SlotId(last_scan + 1 + partition),
             // One input port per scan: each scan's stream stays its own (AGENTS.md, 6).
-            program: TaskProgram::Finaliser(row_root_program(scan_count, steps.clone())),
-            request_count: 0,
-            fetched_bytes: 0,
-            work: None,
-        });
+            TaskProgram::Finaliser(row_root_program(scan_count, steps.clone())),
+        ));
     }
+    let (scans, workers) = tasks.split_at(scan_count as usize);
+    let edges = partition_edges(scans, workers.iter(), config);
     Ok(execution_graph(
         tasks,
         edges,
-        worker_base,
+        scan_count,
         RootOutputKind::Parquet,
     ))
+}
+
+/// Places `joined`, a graph over a join's tasks, still its scans, for Workers, whose coordinator
+/// takes edges from nodes only as whole streams. One join of a scan of each side runs with them
+/// all on the coordinator's slot, as a lone scan does, unless reducers follow it: true. Any
+/// other's tasks run on nodes, and the task that takes their whole streams on the coordinator's
+/// slot, as a hash graph's finaliser does.
+fn join_slots(joined: &mut [ExecutionTask], edges: &[ExecutionEdge], side_scans: u32) -> bool {
+    let join = |task: &ExecutionTask| matches!(task.program, TaskProgram::Scan(_));
+    let joins: Vec<u32> = (joined.iter().filter(|task| join(task)))
+        .map(|task| task.id)
+        .collect();
+    let whole = edges.iter().all(|edge| edge.partition == WHOLE_STREAM);
+    if joins.len() == 1 && side_scans == 2 && whole {
+        (joined.iter_mut()).for_each(|task| task.slot = COORDINATOR_SLOT);
+        return true;
+    }
+    for task in joined {
+        let gathers = |edge: &ExecutionEdge| {
+            edge.to == task.id && edge.partition == WHOLE_STREAM && joins.contains(&edge.from)
+        };
+        if edges.iter().any(gathers) {
+            task.slot = COORDINATOR_SLOT;
+        } else if task.slot == COORDINATOR_SLOT && joins == [task.id] {
+            task.slot = SlotId(0);
+        }
+    }
+    false
 }
 
 /// `exec`, the graph that runs what a join's tasks feed, built over them as producers in
 /// scans' places, its producers made join tasks by `join`, after each side's `scans`, the
 /// build side's first: each sends its rows to every join task, one port a task, by its key's
-/// hash. A join task's input ports are the build side's scans', then the probe side's.
+/// hash. A join task's input ports are the build side's scans', then the probe side's. Workers
+/// place its tasks their own way ([`join_slots`]).
 pub(crate) fn build_join_graph(
     exec: ExecutionPlan,
     scans: [Vec<NodeProgram>; 2],
@@ -737,7 +711,7 @@ pub(crate) fn build_join_graph(
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<ExecutionPlan> {
     let ExecutionPlan::Graph {
-        tasks: joined,
+        tasks: mut joined,
         edges: after,
         root_task_id,
         root_output,
@@ -746,37 +720,37 @@ pub(crate) fn build_join_graph(
     else {
         return Err("a join's tasks run in a graph".into());
     };
-    let producers: Vec<&ExecutionTask> = (joined.iter())
-        .filter(|task| matches!(task.program, TaskProgram::Scan(_)))
-        .collect();
     let scan_count = (scans.iter().map(Vec::len).sum::<usize>()) as u32;
-    check_stream_pool_layout(0, producers.len() as u32, "join side scan")?;
+    let on_workers = config.cross_slot != CrossSlot::Thread;
+    let colocated = on_workers && join_slots(&mut joined, &after, scan_count);
+    // The graph's tasks follow the scans.
+    (joined.iter_mut()).for_each(|task| task.id += scan_count);
+    let joins = (joined.iter()).filter(|task| matches!(task.program, TaskProgram::Scan(_)));
+    check_stream_pool_layout(0, joins.clone().count() as u32, "join side scan")?;
     check_stream_pool_layout(scan_count, 1, "join task")?;
-    // Each scan on a slot of its own, after the graph's.
+    // Each scan on a slot of its own, after the graph's, or beside the lone join they feed.
     let used = (joined.iter().map(|task| task.slot))
         .filter(|&slot| slot != COORDINATOR_SLOT)
         .map(|slot| slot.0 + 1)
         .max()
         .unwrap_or(0);
-    let mut tasks = scan_tasks(scans.into_iter().flatten().collect(), false);
-    for (task, slot) in tasks.iter_mut().zip(used..) {
+    let mut tasks = scan_tasks(scans.into_iter().flatten().collect(), colocated);
+    for (task, slot) in tasks.iter_mut().zip(used..).filter(|_| !colocated) {
         task.slot = SlotId(slot);
     }
-    let mut edges = Vec::with_capacity(tasks.len() * producers.len() + after.len());
-    for scan in &tasks {
-        for (partition, task) in (0..).zip(&producers) {
-            edges.push(ExecutionEdge {
-                from: scan.id,
-                to: scan_count + task.id,
-                transport: edge_transport(scan.slot, task.slot, config),
-                partition,
-            });
+    let mut edges = partition_edges(&tasks, joins, config);
+    let slots: Vec<SlotId> = joined.iter().map(|task| task.slot).collect();
+    edges.extend(after.into_iter().map(|edge| {
+        let (from, to) = (slots[edge.from as usize], slots[edge.to as usize]);
+        ExecutionEdge {
+            from: scan_count + edge.from,
+            to: scan_count + edge.to,
+            transport: match on_workers {
+                true => edge_transport(from, to, config),
+                false => edge.transport,
+            },
+            ..edge
         }
-    }
-    edges.extend(after.into_iter().map(|edge| ExecutionEdge {
-        from: scan_count + edge.from,
-        to: scan_count + edge.to,
-        ..edge
     }));
     for task in joined {
         let program = match task.program {
@@ -788,11 +762,7 @@ pub(crate) fn build_join_graph(
             }
             program => program,
         };
-        tasks.push(ExecutionTask {
-            id: scan_count + task.id,
-            program,
-            ..task
-        });
+        tasks.push(ExecutionTask { program, ..task });
     }
     Ok(execution_graph(
         tasks,

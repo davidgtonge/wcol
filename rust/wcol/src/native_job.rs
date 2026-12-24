@@ -1,25 +1,30 @@
 //! A job of rows on the native host (`docs/native-host.md` stage 3): its hints ask for a native
 //! plan, so edges between slots move between threads; its graphs run through `run_native`, each
 //! step's before the next is planned from its rows or the table it wrote ([`StepTables`]); and
-//! its answer is the JSON a caller gets. The bench and the `wcol` command share it, and a
-//! host that answers many jobs keeps its files' parsed footers in a
-//! [`FooterCache`](crate::footer_cache::FooterCache). A job whose answer is Parquet files runs
-//! its steps here too, and its last graph in [`export`](crate::export).
+//! its answer is the JSON a caller gets. The bench and the `wcol` command share it. A job
+//! whose answer is Parquet files runs its steps here too, and its last graph in
+//! [`export`](crate::export).
 
 use std::fs::File;
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::Arc;
 
+use compact_parquet_thrift::parquet::scan_footer;
 use wcol_data::catalog::Logical;
-use wcol_data::error::WcolResult;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
 use wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS;
 use wcol_parquet::{plan_footer, Plan};
+#[cfg(feature = "csv")]
+use wcol_plan::plan::csv::CsvFile;
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::execution_graph::{ExecutionEdge, RootOutputKind};
-use wcol_plan::plan::job::{Job, JobRequest, NamedObject, ObjectLocation, PlannerHints};
+use wcol_plan::plan::job::{
+    Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
+};
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
-use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TaskProgram};
+use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TableFile, TaskProgram};
 
 use crate::file_at::{read_exact_at, storage_failed, temp_file};
 use crate::run_native::{run_native, Executor, NativeRun, SinkOutput, Source};
@@ -141,8 +146,8 @@ pub struct JobRun {
     pub graphs: Vec<GraphRun>,
 }
 
-/// A table of a native job: its name, how many Parquet files it has, and its integer columns
-/// read as other types. A job's files are listed table by table, in the tables' order.
+/// A table of a native job: its name, how many files it has, and its columns read as other
+/// types. A job's files are listed table by table, in the tables' order.
 pub struct NativeTable<'a> {
     pub name: &'a str,
     pub files: usize,
@@ -165,7 +170,7 @@ impl<'a> NativeTable<'a> {
         let file = |at| ObjectLocation::Url(format!("http://x/{}/{at}.parquet", self.name));
         NamedObject {
             table: self.name.into(),
-            locations: (0..self.files).map(file).collect(),
+            location: TableLocation::Objects((0..self.files).map(file).collect()),
             types: self.types.clone(),
         }
     }
@@ -187,12 +192,64 @@ pub fn json_job(tables: &[NativeTable<'_>], sql: &str, row_cap: u32, hints: Plan
     }
 }
 
+/// What planning reads of a table's `file`, at `path`: samples of a CSV file, by its name, or
+/// else a Parquet file's footer.
+pub fn table_file(path: &Path, file: &File) -> WcolResult<TableFile> {
+    #[cfg(feature = "csv")]
+    if is_csv(path) {
+        let about = file.metadata().map_err(|err| storage_failed("CSV", err))?;
+        if !about.is_file() {
+            let why = "CSV: a pipe is not read, only a file";
+            return Err(WcolError::new(ErrorClass::Refused, why));
+        }
+        let csv = CsvFile::open(about.len(), |offset, len| {
+            let mut bytes = vec![0; len];
+            read_exact_at(file, &mut bytes, offset).map_err(|err| storage_failed("CSV", err))?;
+            Ok(bytes)
+        })?;
+        return Ok(TableFile::Csv(Arc::new(csv)));
+    }
+    #[cfg(not(feature = "csv"))]
+    let _ = path;
+    let footer = footer(file).map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
+    Ok(TableFile::Parquet(footer))
+}
+
+/// Whether `path` names a CSV file, or a compressed one, which is then refused as such.
+#[cfg(feature = "csv")]
+fn is_csv(path: &Path) -> bool {
+    let name = path.to_string_lossy().to_ascii_lowercase();
+    let compressed = name.strip_suffix(".gz").or(name.strip_suffix(".zst"));
+    let plain = compressed.unwrap_or(&name);
+    plain.ends_with(".csv") || plain.ends_with(".tsv")
+}
+
 /// A Parquet file's footer, read from its tail and parsed: its length and magic, then the
 /// footer itself.
 pub fn footer(file: &File) -> Result<Arc<Plan>, String> {
     let (n, bytes) = footer_bytes(file).map_err(|err| err.to_string())?;
     let plan = plan_footer(&bytes, n).map_err(|err| format!("{err:?}"))?;
     Ok(Arc::new(plan))
+}
+
+/// What a Parquet file's footer counts.
+pub(crate) struct FooterCounts {
+    pub rows: u64,
+    pub chunks: u64,
+    /// The footer's own bytes.
+    pub bytes: u64,
+}
+
+/// What the footer of `file` counts, without its plan, which takes several times its bytes.
+pub(crate) fn footer_counts(file: &File) -> WcolResult<FooterCounts> {
+    let (_, bytes) = footer_bytes(file)?;
+    let footer = scan_footer(&bytes, |_| Ok(())).map_err(|err| format!("footer: {err}"))?;
+    let rows = footer.num_rows.and_then(|rows| u64::try_from(rows).ok());
+    Ok(FooterCounts {
+        rows: rows.ok_or("a footer without its rows")?,
+        chunks: footer.columns,
+        bytes: bytes.len() as u64,
+    })
 }
 
 /// A Parquet file's size and footer bytes, read from its tail.

@@ -10,8 +10,12 @@
 # Row groups whose sort key ranges do not overlap, written by DuckDB (see
 # rust/wcol/tests/runtime/scan_task.rs).
 !tests/fixtures/ranges/duckdb_ranges.parquet
+# A few bytes that claim billions of rows (see rust/wcol/tests/runtime/command.rs).
+!tests/fixtures/rows/billions_of_rows.parquet
 # Tiny encoder fixture; several tests read it, so it must not depend on test order.
 !tests/fixtures/flat.parquet
+# An Iceberg table's data files (see tests/fixtures/iceberg/make.py).
+!tests/fixtures/iceberg/*.parquet
 !tests/fixtures/legacy_encodings.parquet
 # DuckDB's Parquet test files (see tests/fixtures/duckdb/NOTICE); written.sql is let in below.
 !tests/fixtures/duckdb/**/*.parquet
@@ -86,3 +90,11 @@ next-steps.md
 /archive/
 /cloudflare/celld/
 /scripts/create-publish-history.sh
+
+# The dbt adapter's macros and test models are SQL files, and its virtualenv stays out
+!dbt/**/*.sql
+dbt/.venv/
+
+# Python
+__pycache__/
+.pytest_cache/

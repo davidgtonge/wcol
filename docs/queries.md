@@ -165,6 +165,7 @@ ORDER BY RegionID, place
 SELECT 'searches' AS kind, COUNT(*) AS views FROM hits WHERE SearchPhrase <> ''
 UNION ALL
 SELECT 'adverts', COUNT(*) FROM hits WHERE AdvEngineID <> 0
+ORDER BY views DESC
 ```
 
 | kind | views |
@@ -174,7 +175,7 @@ SELECT 'adverts', COUNT(*) FROM hits WHERE AdvEngineID <> 0
 
 ## Joins
 
-On your machine, a query can join [several files](command.md#several-files), and a file with itself. This joins two queries of one file, to compare all views with those from tablets:
+A query can join several tables, each of one or more files: name them in [the command](command.md#several-files) or in [the job](job-api.md#request). In the browser there is one file, which can be joined with itself. This joins two queries of one file, to compare all views with those from tablets:
 
 ```sql
 SELECT everyone.RegionID, everyone.views, tablets.views AS tablet_views
@@ -193,7 +194,7 @@ LIMIT 3
 | 2 | 89540 | 2102 |
 | 1 | 21015 | 228 |
 
-Joins like this one, where both sides group by the join's column, run everywhere. The others, such as a join of single rows, run only on your machine for now. [The rules for joins](sql.md#from-and-joins) say which.
+[The rules for joins](sql.md#from-and-joins) say what a join may be.
 
 ## Write this instead
 
@@ -211,10 +212,11 @@ Some things have no other way to write them yet: medians and percentiles, `STDDE
 
 ## Differences from DuckDB
 
-In three places the answer is not DuckDB's:
+In four places the answer is not DuckDB's:
 
 - A number with a point, such as `0.35`, is a float, unless it is next to a `DECIMAL`. DuckDB always makes it an exact decimal. So `x * 0.35 = 1.05` is false for `x = 3`, where DuckDB finds it true. Compare with a range instead. For the same reason WCOL refuses `ROUND(x * 0.35)`, and runs `ROUND(CAST(x AS DOUBLE) * 0.35)`. A `DECIMAL` column does compare and compute exactly.
 - Next to such a number, as in `UserID + 0.5`, a whole number past 2⁵³ loses its last digits. DuckDB keeps them.
-- A whole number `% 0` is `NULL`. DuckDB stops the query with an error.
+- A whole number or a `DECIMAL` `% 0` is `NULL`. DuckDB stops the query with an error.
+- The `SUM` of a `DECIMAL` next to a number with more digits after its point keeps them all in `CASE`, `COALESCE`, `GREATEST`, `LEAST` and comparisons. DuckDB cuts them to the `SUM`'s: where no row has a `DECIMAL(9, 2)` price, `COALESCE(SUM(price), 0.1234)` is `0.1234`, and `0.12` in DuckDB.
 
 Rows that `ORDER BY` leaves tied can come in any order, in both.

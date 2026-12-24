@@ -1,0 +1,24 @@
+version: 2
+
+sources:
+  - name: raw
+    tables:
+      - name: orders
+        config:
+          meta:
+            wcol: { key: raw/orders.parquet }
+        columns:
+          - name: id
+            data_tests: [not_null, unique]
+      - name: customers
+        config:
+          meta:
+            wcol: { keys: [raw/customers.parquet] }
+      - name: undeclared
+  - name: lake
+    tables:
+      - name: events
+        config:
+          meta:
+            wcol:
+              iceberg: { namespace: db }

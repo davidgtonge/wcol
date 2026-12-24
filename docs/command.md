@@ -9,7 +9,7 @@ wcol hits_subset_500k.parquet \
 {"columns":["RegionID","n"],"rows":[[229,235008],[2,89540],[1,21015]]}
 ```
 
-`wcol` reads Parquet files, answers one query, and stops. It never changes a file. It prints the answer, or [writes it to Parquet files](transform.md#on-your-machine). These examples use the sample file from the [install](install.md) page.
+`wcol` reads Parquet and [CSV](#csv-files) files, answers one query, and stops. It never changes a file. It prints the answer, or [writes it to Parquet files](transform.md#on-your-machine). These examples use the sample file from the [install](install.md) page.
 
 In the query, the file is a table called `hits`. Use `--table` to give it a better name:
 
@@ -31,18 +31,36 @@ wcol --source orders=o1.parquet,o2.parquet --source customer=customer.parquet \
    JOIN customer AS c ON o.custkey = c.custkey GROUP BY c.name"
 ```
 
-Here `orders` is the rows of both its files. The files of a table need the same columns.
+Here `orders` is the rows of both its files. The files of a table need the same columns. A table of CSV has one file.
+
+## CSV files
+
+A file whose name ends in `.csv` or `.tsv` is read as CSV:
+
+```sh
+printf 'name,city,joined\nAda,London,2024-03-01\nLin,Taipei,2025-07-19\n' > people.csv
+wcol people.csv "SELECT city, joined FROM people WHERE name = 'Lin'" --table people
+```
+
+```json
+{"columns":["city","joined"],"rows":[["Taipei","2025-07-19"]]}
+```
+
+WCOL finds the delimiter, the names and the types from samples of the file. If a later value does not fit its column's type, the query fails and names the value and the column. To read that column as text, add `--types COLUMN=VARCHAR`.
+
+[CSV files](csv.md) says what is read and what is refused, and how to [turn a CSV file into Parquet](transform.md#from-csv).
 
 ## Options
 
-Options come before or after the file and the query, which are always in that order. Put a space between an option and its value, not `=`.
+Options come before or after the file and the query, which are always in that order. Put a space between an option and its value, not `=`. `wcol --help` lists them, and `wcol --version` names the release.
 
 | Option | Without it | Meaning |
 |---|---|---|
 | `--table NAME` | `hits` | What the query calls the file |
 | `--source NAME=FILE,…` | the file before the query | A table's name and [its files](#several-files), once for each table |
-| `--types COLUMN=TYPE,…` | the file's own types | Reads whole numbers [as dates or times](#dates-kept-as-numbers). With `--source`, these are columns of the table that `--table` names |
+| `--types COLUMN=TYPE,…` | the file's own types | Reads whole numbers [as dates or times](#dates-kept-as-numbers), or a [CSV](#csv-files) column as text. With `--source`, these are columns of the table that `--table` names |
 | `--row-cap N` | 100,000 | The most rows to print. `0` prints them all |
+| `--timeout SECONDS` | no limit | How long the command may run, in whole seconds. Past that it stops [with an error](#errors) |
 | `--memory BYTES` | most of the machine's memory | [The memory budget](#memory-and-threads), in bytes |
 | `--output FILE` or `FOLDER/` | the answer is printed | [Writes the answer](transform.md#on-your-machine) as a Parquet file, or a folder of them. It replaces nothing |
 | `--partition-by COLUMN,…` | all rows together | With `--output`, [a folder for each value](transform.md#a-folder-for-each-value) |
@@ -50,7 +68,7 @@ Options come before or after the file and the query, which are always in that or
 | `--target-row-group-rows N` | 122,880 | With `--output`, the most rows of a [row group](transform.md#what-is-in-a-file) |
 | `--threads N` | one a core | How many threads work on the query |
 | `--share N` | 1 | How many copies of `wcol` run at once. Each then takes its share of the memory and threads |
-| `--nodes N` | one a thread, up to 128 | The most scans to split the file between. There is rarely a reason to set it |
+| `--nodes N` | one a thread, up to 128 | The most scans to split the file between. There is rarely a reason to set it, but `--nodes 1` reads a [CSV file with long quoted text](csv.md#how-it-is-read) that is refused without it |
 
 ## What it prints
 
@@ -99,11 +117,11 @@ wcol hits_subset_500k.parquet \
 {"columns":["first","last"],"rows":[["2013-07-14 20:00:00","2013-07-15 19:59:59"]]}
 ```
 
-`DATE` is for days and `TIMESTAMP_S` is for seconds. There are no others. A column that the file already calls a date or a time needs nothing.
+`DATE` is for days and `TIMESTAMP_S` is for seconds. The only other type is `VARCHAR`, for [CSV](#csv-files). A column that the file already calls a date or a time needs nothing.
 
 ## Memory and threads
 
-A query keeps to a memory budget. It is three quarters of the machine's memory, or all but 1 GiB of it on a machine with more than 4 GiB. In a container, the container's limit counts as the machine's memory. What does not fit in the budget goes to temporary files, which are gone when the command ends.
+A query keeps to a memory budget. It is three quarters of the machine's memory, or all but 1 GiB of it on a machine with more than 4 GiB. In a container, the container's limit counts as the machine's memory. What does not fit in the budget goes to temporary files, which only your user can open and which are gone when the command ends.
 
 To leave more for other programs, set a smaller budget. This is 256 MiB, on two threads:
 
@@ -122,6 +140,10 @@ A query that cannot run in its budget is refused before it starts, with a messag
 
 Temporary files go to the folder that `TMPDIR` names, or `/tmp`.
 
+## Files you do not trust
+
+A file of a few hundred bytes can claim billions of rows, which take minutes to add up. Set `--timeout` when a file or a query comes from someone else, so that it cannot run for ever. The time counts from when the command starts, and includes printing the answer. An answer that is still printing when it runs out is cut short, so check that the command exited with 0. An export that runs out of time leaves no file.
+
 ## Errors
 
 `wcol` exits with 0 when it has printed or written the answer. For any problem it exits with 1, prints nothing to standard output, and says what is wrong on standard error:
@@ -136,10 +158,11 @@ unknown column
 
 | Message | What to do |
 |---|---|
-| `usage: wcol <file.parquet> …` | The file or the query is missing, or an option is misspelled |
+| `usage: wcol <file.parquet \| file.csv> …` | The file or the query is missing, or an option is misspelled |
 | `…: exists, and an export replaces nothing` | Give `--output` another name, or delete what is there |
-| `not a Parquet file` | Check the path. WCOL reads only Parquet |
+| `not a Parquet file` | Check the path. WCOL reads Parquet, and CSV if the name ends in `.csv` or `.tsv` |
 | `unknown column` | Check the name. Case does not matter |
 | `FROM … is not a table in sources` | Call the table `hits`, or name it with `--table` or `--source` |
 | `sql is not supported by the planner: …` | WCOL [does not run this SQL](queries.md#write-this-instead). The rest of the message says which part |
+| `the query took longer than --timeout …` | Raise `--timeout`, or ask for less |
 | `… over the host's budget of …` | Raise `--memory`, or lower `--threads` |

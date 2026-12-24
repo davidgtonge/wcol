@@ -20,18 +20,18 @@ it starts neither `ci.yml` nor `bench.yml`.
 
 ## `rust`
 
-Lint and the Rust tests, with the optional `kmeans` feature on as the Wasm builds have it, and
-with `arrow` ([arrow.md](arrow.md)) for lint and for the tests of memory and of record batches.
-Then the native default without either (`npm run test:rust:no-kmeans`: clippy over `wcol-exec`,
-`wcol-plan` and `wcol`, and `wcol-plan`'s unit tests, one of which checks `CREATE MODEL` is
-refused).
+Lint and the Rust tests, with the optional `kmeans` and `iceberg` features on, and with `arrow`
+([arrow.md](arrow.md)) for lint and for the tests of memory and of record batches. Then the native
+default without any (`npm run test:rust:default`: clippy over `wcol-exec`, `wcol-plan` and `wcol`,
+and `wcol-plan`'s unit tests, and that `CREATE MODEL` and an Iceberg table are refused).
 
 ## `check`
 
 The native reducer server and command, the Wasm and Workers build, the typecheck and
 `npm test`. Then `npm run clickbench:local`: the real coordinator and node Workers on
 Miniflare, as Wasm, against the committed 500k sample, checked against live DuckDB under
-`scripts/clickbench-oracle.ts`'s rules.
+`scripts/clickbench-oracle.ts`'s rules. Last, a coordinator built with `iceberg`, and
+`tests/iceberg-job.test.ts`, which `npm test` skips on the default one.
 
 ## `speed-gate`
 
@@ -70,25 +70,33 @@ THREADS=4 NODES=4 BUDGET_MIB=384 HINTS='{"hashReducers":4,"targetGroupBytes":655
   query's floors at four scans, and gives the reducers the speed gate's tables of 64 KiB
   (`targetGroupBytes`), with four of them. Then 20 queries spill, from 86 KB (Q10) to 50 MB
   (Q18) each, and every query runs.
+- **Exports under a memory limit.** The command converts 400 MB of CSV to Parquet, twice, in a
+  container limited to 96 MB. Linux kills a process that fills its limit with pages not yet on
+  disk, and slows it in time only if their count is fresh, which WCOL sees to
+  ([native-host.md](native-host.md#5-reads-claims-and-spill-io-ownership)). v0.2.0 was killed in 5
+  of 6 such exports on these runners. Reading the container's counters, as a tool that records its
+  memory does, also makes the count fresh, so nothing here reads them.
 - **What fails.** Any answer that differs, any refusal (every ClickBench query is supported), a
   failed run or a crash. The three configurations run as separate steps, each after the last
   even when it fails, so one run shows all three.
 
 ## `add-on` and `install`
 
-The `wcol` npm package (`nodejs/`) and its add-on for each platform. `add-on` builds them, on
+The `@wcol/node` npm package (`nodejs/`) and its add-on for each platform. `add-on` builds them, on
 Linux against glibc 2.28, the oldest that Node.js 22 runs on, and keeps them as artifacts. Then
 its tests run (`npm run test:nodejs` on your machine):
 
 - every query of the feature matrix, the randomized ClickBench list and ClickBench, in rows and in
   typed arrays, each value against the `wcol` command's JSON;
 - what a query holds: its threads, files and memory when it is unread, read slowly, left early,
-  aborted, or forgotten.
+  aborted, or forgotten;
+- a connection's queue, and files that change under it. The example server gets ClickBench's 43
+  queries at once, and no two may run at the same time.
 
 On x86-64 Linux the package also runs under an emulated Nehalem, which has no AVX2: any AVX2
 instruction before the add-on has looked at the CPU would end the process, and the test expects the
 message instead. On a PR, `nodejs/test/cost.js` measures what an answer of a million rows costs in
-JavaScript each way. `install` runs the packages alone on clean images: Node.js 22, 24 and 26, glibc
+JavaScript each way, and `nodejs/test/connection-cost.js` what a connection saves a query. `install` runs the packages alone on clean images: Node.js 22, 24 and 26, glibc
 2.28, and Alpine, where it expects the message that WCOL needs glibc.
 
 Publishing to npm is in the workflow and off, until the repository variable `NPM_PUBLISH` is `on`.
@@ -145,10 +153,9 @@ RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 MIN_FREE_GIB=5 \
   - DuckDB runs with `SET parquet_metadata_cache=true` (off by default in 2.0.1). Its first run
     reads and parses the footer; the others reuse it while the file's device, inode, size and
     modification time are unchanged.
-  - `native_bench` reads and parses the footer once, before the counted run, and keeps it in
-    its footer cache (`native_job::FooterCache`, keyed by the same four and the change time);
-    its timed runs take it from there. `--footer-cache 0` keeps none, so that each run reads and
-    parses the footer, as a process started for each run would.
+  - `native_bench` reads and parses the footer once, before the counted run, and its timed runs
+    plan from that one. With `--reread-footer` each run reads and parses the footer, as a
+    process started for each run would.
 
   So the fastest of 5 is a warm run for both. From PR #36 until this timing, both read and
   parsed the footer in every run: at efd5f8cb WCOL's Q0 and Q6, which only plan, took 7–8 ms

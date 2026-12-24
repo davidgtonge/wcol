@@ -6,17 +6,19 @@ use std::fmt;
 
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer::{Chunk, Footer, FooterError, Leaf};
-use wcol_parquet::{bytes_for, fit_reads, footer_budgets, Config, Error, HEADER_BYTES};
+use wcol_parquet::{bytes_for, fit_reads, footer_budgets, Budgets, Config, Error, HEADER_BYTES};
 
 use crate::program::codec::{push_var, read_var, read_var_u32, LogicalWireError};
+use crate::tasks::scan::program::absent;
 use crate::tasks::scan::program::ingest::IngestGroup;
 use wcol_data::catalog::CatalogColumn;
 
 /// The most memory a scan may hold ([`scan_bytes`]): what a node can give a scan.
 pub const SCAN_BYTES_LIMIT: usize = 60 << 20;
 
-/// The scanner's settings for one scan, besides its columns and batch size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The scanner's settings for one scan, besides its columns and batch size. The default holds
+/// nothing: a scan not yet sized, or one of nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScannerSettings {
     pub page_bytes: u64,
     pub dictionary_bytes: u64,
@@ -84,14 +86,39 @@ pub struct Reads {
     pub buffers: u32,
 }
 
+/// Where a row group is: its job source (object), and its number in that file. Two files of a
+/// table number theirs alike, so neither part names one alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RowGroupAt {
+    pub source: u16,
+    pub row_group: u32,
+}
+
+/// The scanner reads one file, so a scan of several gives it their bytes as one address space:
+/// each source's from `source << OFFSET_BITS`. No read joins two sources, as a file and the gap
+/// a read bridges are far shorter than a source's share ([`address`] checks the file).
+pub(super) const OFFSET_BITS: u32 = 48;
+
+/// The scanner's address of `len` bytes at `offset` of `source`; `None` past a source's share.
+fn address(source: u16, offset: u64, len: u64) -> Option<u64> {
+    let end = offset.checked_add(len)?;
+    (end < 1 << (OFFSET_BITS - 1)).then_some(u64::from(source) << OFFSET_BITS | offset)
+}
+
+/// The source and offset of a scanner's address.
+pub fn source_offset(address: u64) -> (u16, u64) {
+    let offset = address & ((1 << OFFSET_BITS) - 1);
+    ((address >> OFFSET_BITS) as u16, offset)
+}
+
 /// The footer of the chunks a scan reads: its columns, ascending, by its row groups, in its
 /// decode order.
 pub struct ScanFooter {
     pub footer: Footer,
     /// Each footer column's catalog id.
     pub columns: Vec<u32>,
-    /// Each footer row group's row group in the file.
-    pub row_groups: Vec<u32>,
+    /// Where each footer row group is.
+    pub row_groups: Vec<RowGroupAt>,
     /// The column the scan fills with each row's id, if it has one.
     pub row_id: Option<u32>,
 }
@@ -106,6 +133,11 @@ pub enum Unscannable {
     },
     /// A read of a column the catalog does not have.
     UnknownColumn(u32),
+    /// A chunk that ends at 128 TiB or more of its file.
+    TooFar {
+        row_group: u32,
+        column: u32,
+    },
     Footer(FooterError),
     /// A column or chunk the scanner cannot scan, such as an LZ4 chunk, or a gzip or ZSTD chunk in
     /// a build without its decoder; or settings it refuses.
@@ -126,6 +158,10 @@ impl fmt::Display for Unscannable {
                 "scanner: row group {row_group} does not read column {column}, which others do"
             ),
             Self::UnknownColumn(column) => write!(f, "scanner: no catalog column {column}"),
+            Self::TooFar { row_group, column } => write!(
+                f,
+                "scanner: column {column} of row group {row_group} ends past 128 TiB of its file"
+            ),
             Self::Footer(err) => write!(f, "scanner: the scan's footer: {err:?}"),
             Self::Scanner(err) => write!(f, "the scanner cannot scan its row groups: {err:?}"),
             Self::TooLarge { bytes, limit } => write!(
@@ -184,9 +220,18 @@ pub fn groups_footer(
                     row_group: group.row_group,
                     column,
                 })?;
+            if chunk.is_absent() && group.rows > 0 {
+                chunks.push(absent_chunk(group, column, catalog)?);
+                continue;
+            }
+            let len = u64::from(chunk.length);
+            let start = address(group.source, chunk.offset, len).ok_or(Unscannable::TooFar {
+                row_group: group.row_group,
+                column,
+            })?;
             chunks.push(Chunk {
-                start: chunk.offset,
-                len: u64::from(chunk.length),
+                start,
+                len,
                 uncompressed: chunk.uncompressed,
                 dictionary: chunk.dictionary_bytes,
                 codec: chunk.codec,
@@ -199,27 +244,59 @@ pub fn groups_footer(
     Ok(ScanFooter {
         footer,
         columns,
-        row_groups: groups.iter().map(|group| group.row_group).collect(),
+        row_groups: groups
+            .iter()
+            .map(|group| RowGroupAt {
+                source: group.source,
+                row_group: group.row_group,
+            })
+            .collect(),
         row_id,
     })
+}
+
+/// The chunk of `column`, which `group`'s file lacks. Only an optional column has levels to say
+/// so by.
+fn absent_chunk(
+    group: &IngestGroup,
+    column: u32,
+    catalog: &[CatalogColumn],
+) -> Result<Chunk, Unscannable> {
+    if catalog[column as usize].max_def == 0 {
+        return Err(Unscannable::MissingChunk {
+            row_group: group.row_group,
+            column,
+        });
+    }
+    absent::chunk(group.rows).ok_or(Unscannable::Footer(FooterError::Rows))
+}
+
+/// The scanner's room for pages, dictionaries and strings.
+pub fn scan_budgets(scan: &ScannerSettings) -> Budgets {
+    let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+    Budgets {
+        page_bytes: size(scan.page_bytes),
+        dictionary_bytes: size(scan.dictionary_bytes),
+        string_bytes: size(scan.string_bytes),
+    }
 }
 
 /// The scanner's config for a scan of every column of its footer, `columns` of them.
 /// It queues as many row groups as its window's bytes make reads, and reads ahead all but one
 /// of them, however many buffers hold them.
 pub fn scan_config(scan: &ScannerSettings, columns: usize, batch_rows: usize) -> Config {
-    let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+    let budgets = scan_budgets(scan);
     let window = scan.window as usize;
     let reads = (scan.reads.min(scan.window) as usize).max(1);
     Config {
         columns: (0..columns).collect(),
         batch_rows,
-        page_bytes: size(scan.page_bytes),
-        dictionary_bytes: size(scan.dictionary_bytes),
-        string_bytes: size(scan.string_bytes),
+        page_bytes: budgets.page_bytes,
+        dictionary_bytes: budgets.dictionary_bytes,
+        string_bytes: budgets.string_bytes,
         window,
         ahead: reads - 1,
-        read_bytes: size(scan.read_bytes),
+        read_bytes: usize::try_from(scan.read_bytes).unwrap_or(usize::MAX),
         gap_bytes: scan.gap_bytes,
         header_bytes: HEADER_BYTES,
         queued_row_groups: reads,

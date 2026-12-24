@@ -1,10 +1,12 @@
 use super::*;
 use crate::plan::refusal::Refusal;
+use crate::plan::table_files::TableFiles;
 use crate::plan::{
     plan_query_graph, CrossSlot, Merge, PhysicalPlannerConfig, Shape, Tables, WcolPhysicalPlan,
 };
 use std::path::PathBuf;
 use wcol_aggregate::Cut;
+use wcol_data::catalog::CatalogColumn;
 use wcol_exec::program::stream_program::{
     OP_FINALISE, OP_HASH_REDUCER, OP_JOIN, OP_SCAN, PROGRAM_TAG,
 };
@@ -84,6 +86,10 @@ fn root_program(exec: &ExecutionPlan) -> &FinaliseProgram {
         TaskProgram::Finaliser(finaliser) => finaliser,
         other => panic!("the root is not a finaliser: {other:?}"),
     }
+}
+
+fn catalog_from_footers(objects: &[(&str, &Plan)]) -> Vec<CatalogColumn> {
+    (TableFiles::Parquet(objects.to_vec()).catalog()).unwrap()
 }
 
 fn flat_footer() -> Plan {
@@ -412,7 +418,7 @@ fn the_reducer_accepts_every_clickbench_reducer() {
 fn count_by_a(spill: Option<(u64, u32)>) -> HashReducerProgram {
     HashReducerProgram {
         producer_count: 2,
-        catalog: crate::plan::catalog_from_footers(&[("", &flat_footer())]),
+        catalog: catalog_from_footers(&[("", &flat_footer())]),
         group_by: vec![0],
         aggregates: vec![wcol_exec::program::types::AggExpr {
             kind: wcol_exec::program::types::AggKind::CountStar,
@@ -606,24 +612,27 @@ fn ranks_only_a_limit_whose_counts_fit_a_mebibyte() {
 fn a_scan_task_is_encoded_as_its_program() {
     use wcol_exec::program::stream_program::PlanCursor;
     use wcol_exec::tasks::scan::program::scanner::ScannerSettings;
-    use wcol_exec::tasks::scan::program::{decode_scan_program, Keep, RowSend, Rows, ScanSource};
-    let catalog = crate::plan::catalog_from_footers(&[("", &flat_footer())]);
+    use wcol_exec::tasks::scan::program::{
+        decode_scan_program, Keep, RowGroups, RowSend, Rows, ScanInput, ScanSource,
+    };
+    let catalog = catalog_from_footers(&[("", &flat_footer())]);
     let program = ScanProgram {
         computed: Vec::new(),
         batch_rows: 512,
         catalog: catalog.clone(),
         source: ScanSource {
-            source: 0,
-            groups: Vec::new(),
-            scan: ScannerSettings {
-                page_bytes: 1 << 20,
-                dictionary_bytes: 1 << 20,
-                string_bytes: 1 << 20,
-                window: 4,
-                reads: 4,
-                read_bytes: 1 << 20,
-                gap_bytes: 1 << 10,
-            },
+            input: ScanInput::Parquet(RowGroups {
+                groups: Vec::new(),
+                scan: ScannerSettings {
+                    page_bytes: 1 << 20,
+                    dictionary_bytes: 1 << 20,
+                    string_bytes: 1 << 20,
+                    window: 4,
+                    reads: 4,
+                    read_bytes: 1 << 20,
+                    gap_bytes: 1 << 10,
+                },
+            }),
             claim_units: Vec::new(),
         },
         filter: Vec::new(),
@@ -769,7 +778,7 @@ fn a_finaliser_v2_cannot_read_is_refused() {
     let err = finaliser_program(
         1,
         FinaliseInput::Stream,
-        crate::plan::catalog_from_footers(&[("", &flat_footer())]),
+        catalog_from_footers(&[("", &flat_footer())]),
         vec![9],
         Vec::new(),
         Vec::new(),
@@ -1331,22 +1340,24 @@ fn every_clickbench_task_program_decodes_to_itself() {
 
 #[test]
 fn an_export_encodes_with_its_output_trailer() {
-    use crate::plan::output_plan::{OutputDestination, OutputFormat, OutputLayout};
+    use crate::plan::output_plan::OutputLayout;
     let (exec, _) = built("SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a", 2, None);
-    let output = OutputPlan {
-        format: OutputFormat::Parquet,
-        destination: OutputDestination {
-            bucket: "bucket".into(),
-            prefix: "jobs/1/".into(),
-            object_key: Some("jobs/1/out.parquet".into()),
-        },
-        layout: OutputLayout::SingleFile,
-    };
+    let output = OutputPlan::parquet("bucket".into(), "jobs/1/".into(), OutputLayout::SingleFile);
     let finalizer = OutputFinalizer::ConcatParquet {
         partition_order: vec![3, 1, 2],
     };
     let mut trailer = Vec::new();
     encode_output_trailer(&mut trailer, Some(&output), &finalizer);
+    // Stored graphs hold these bytes: output, Parquet, single file, bucket, prefix, no object key,
+    // concat, its order.
+    let stored = [
+        &[1, 1, 0][..],
+        b"\x06\0\0\0bucket",
+        b"\x07\0\0\0jobs/1/",
+        &[0, 1],
+        &[3, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0],
+    ];
+    assert_eq!(trailer, stored.concat());
     let export = attach_output_plan(exec, output, finalizer).unwrap();
     let wire = encode_execution_plan_wire(&export);
     assert_eq!(wire[0], WIRE_TAG_EXECUTION_GRAPH_V3);
@@ -1381,7 +1392,7 @@ fn every_clickbench_count_by_a_limit_ranks_with_its_keys() {
 #[test]
 fn a_column_is_null_free_when_every_footer_counts_no_null() {
     let footer = flat_footer();
-    let one = crate::plan::catalog_from_footers(&[("a", &footer)]);
+    let one = catalog_from_footers(&[("a", &footer)]);
     let free = one
         .iter()
         .position(|column| column.null_free)
@@ -1394,7 +1405,7 @@ fn a_column_is_null_free_when_every_footer_counts_no_null() {
         for chunk in other.chunks.iter_mut().filter(|c| c.leaf as usize == free) {
             chunk.null_count = count;
         }
-        let both = crate::plan::catalog_from_footers(&[("a", &footer), ("b", &other)]);
+        let both = catalog_from_footers(&[("a", &footer), ("b", &other)]);
         assert!(!both[free].null_free, "a chunk counting {count:?}");
         assert_eq!(frees(&both), frees(&one) - 1, "a chunk counting {count:?}");
     }

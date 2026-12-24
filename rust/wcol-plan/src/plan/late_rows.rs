@@ -19,10 +19,10 @@ use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionP
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{PhysicalPlannerConfig, MAX_SCANS};
 use crate::plan::query_dispatch::{
-    lower_rows, node_programs, same_schema, scan_graph, scans_whole, NodeProgram, PlannedQuery,
-    Table,
+    lower_rows, node_programs, scan_graph, scans_whole, NodeProgram, PlannedQuery, Table,
 };
 use crate::plan::result::{export_columns_of, i64_column_values, row_result_columns};
+use crate::plan::table_files::TableFiles;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS};
 use wcol_exec::program::types::{SortKey, SortTarget};
@@ -39,22 +39,9 @@ pub const LATE_MAX_ROWS: u64 = 1024;
 /// of the rows it drops.
 pub const READ_BACK_BATCH_ROWS: u32 = 4096;
 
-/// Memory bounds that decide how a limited row query reads its printed columns late. It reads them
-/// late when one pass does not fit the scanner whole (`query_dispatch::scans_whole`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LateRowsConfig {
-    /// Uncompressed bytes per row group that one second-graph scan decodes. A larger column
-    /// gets a scan of its own.
-    pub group_bytes: u64,
-}
-
-impl Default for LateRowsConfig {
-    fn default() -> Self {
-        Self {
-            group_bytes: 32 << 20,
-        }
-    }
-}
+/// Uncompressed bytes per row group that one second-graph scan decodes. A larger column gets a
+/// scan of its own.
+const SCAN_GROUP_BYTES: u64 = 32 << 20;
 
 /// A limited row query whose printed columns are worth reading late.
 #[derive(Debug, PartialEq)]
@@ -126,7 +113,7 @@ fn worth_reading_late(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<bool> {
-    let objects = table.objects;
+    let objects = table.files.objects();
     let wide: Vec<u32> = query
         .projection
         .iter()
@@ -166,22 +153,22 @@ fn group_bytes<'a>(
 /// reads it.
 fn late_query<'a>(
     logical: &WcolLogicalPlan,
-    objects: &'a [(&'a str, &'a Plan)],
+    objects: &[(&'a str, &'a Plan)],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Option<(LateQuery, Table<'a>)>> {
-    let footer = same_schema(objects)?;
-    check_read(&logical.columns, objects)?;
-    let row_id = footer.leaves.len() as u32;
+    let files = TableFiles::Parquet(objects.to_vec());
+    check_read(&logical.columns, &files)?;
+    let row_id = files.leaves()?.len() as u32;
     let Some(mut query) = limited_rows(logical, row_id) else {
         return Ok(None);
     };
-    let table = Table::new(&logical.table, objects)?;
+    let table = Table::new(&logical.table, files)?;
     if !worth_reading_late(&query, logical, &table, batch_rows, config)? {
         return Ok(None);
     }
     if query.narrow.is_empty() {
-        query.narrow.extend(narrowest(objects));
+        query.narrow.extend(narrowest(&table.files));
     }
     Ok(Some((query, table)))
 }
@@ -342,7 +329,10 @@ fn read_back_scans(
         .map(|((_, footer), source)| Plan {
             rows: footer.rows,
             leaves: footer.leaves.clone(),
+            field_ids: footer.field_ids.clone(),
             row_groups: footer.row_groups.clone(),
+            // The ids are of rows a scan kept, so of none deleted.
+            deleted: Vec::new(),
             chunks: footer
                 .chunks
                 .iter()
@@ -354,28 +344,22 @@ fn read_back_scans(
             max_bytes: footer.max_bytes.clone(),
         })
         .collect();
-    let narrowed: Vec<(&str, &Plan)> = objects
-        .iter()
-        .zip(&narrowed)
-        .map(|((id, _), footer)| (*id, footer))
-        .collect();
     let width = |column: u32| {
         narrowed
             .iter()
-            .flat_map(|(_, footer)| group_bytes(footer, std::slice::from_ref(&column), |_| true))
+            .flat_map(|footer| group_bytes(footer, std::slice::from_ref(&column), |_| true))
             .max()
             .unwrap_or(0)
     };
-    let table = Table::new(&query.table, &narrowed)?;
-    let groups = column_groups(
-        &query.projection,
-        width,
-        config.late_rows.group_bytes,
-        |group| {
-            let logical = query.read_back(group, ids);
-            scans_whole(&logical, &table, read_back_rows, config).unwrap_or(false)
-        },
-    );
+    let ids_of = objects.iter().map(|(id, _)| *id);
+    let table = Table::new(
+        &query.table,
+        TableFiles::Parquet(ids_of.zip(&narrowed).collect()),
+    )?;
+    let groups = column_groups(&query.projection, width, SCAN_GROUP_BYTES, |group| {
+        let logical = query.read_back(group, ids);
+        scans_whole(&logical, &table, read_back_rows, config).unwrap_or(false)
+    });
     // The job's scan budget, shared by the column groups: each group spreads its winning row
     // groups over its share, so no scan decodes every row group holding a pick. A scan reads one
     // object, so a group takes at least one for each that holds a pick.

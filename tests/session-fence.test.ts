@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -18,14 +18,14 @@ describe("session ownership fence", () => {
       platform: "neutral",
       external: ["cloudflare:workers"],
     });
-    const mf = new Miniflare({
+    const mf = new Miniflare(convertV4MiniflareOptions({
       modulesRoot: path.join(root, "cloudflare", "dist"),
       modules: [{ type: "ESModule", path: outfile }],
       compatibilityDate: "2026-01-01",
       durableObjects: {
         FENCE: { className: "SessionFence", useSQLite: true },
       },
-    });
+    }));
     try {
       const response = await mf.dispatchFetch("http://fence.test/exercise");
       const text = await response.text();

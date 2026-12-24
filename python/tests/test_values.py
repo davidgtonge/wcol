@@ -92,8 +92,17 @@ def test_a_file_may_be_told_which_integers_are_dates():
     sql = "SELECT MIN(EventDate) AS d, MIN(EventTime) AS t FROM hits"
     [row] = rows(sql, hits={"files": [HITS], "types": types})
     assert row == {"d": date(2013, 7, 15), "t": datetime(2013, 7, 14, 20)}
-    with pytest.raises(wcol.WcolError, match="hits.types.EventDate must be DATE or TIMESTAMP_S"):
+    with pytest.raises(wcol.WcolError, match="hits.types.EventDate must be DATE, TIMESTAMP_S or"):
         rows(sql, hits={"files": [HITS], "types": {"EventDate": "TIME"}})
+
+
+def test_a_csv_file_is_a_table_and_may_be_told_which_columns_are_text(tmp_path):
+    path = tmp_path / "t.csv"
+    path.write_text("id,code,day,price\n1,10,2020-01-02,1.5\n2,20,,-3\n")
+    every = "SELECT * FROM t ORDER BY id"
+    assert rows(every, t=path)[1] == {"id": 2, "code": 20, "day": None, "price": -3.0}
+    [first, _] = rows(every, t={"files": path, "types": {"code": "VARCHAR"}})
+    assert first == {"id": 1, "code": "10", "day": date(2020, 1, 2), "price": 1.5}
 
 
 def test_columns_of_one_name_are_kept_apart():

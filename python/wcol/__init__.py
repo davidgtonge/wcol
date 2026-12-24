@@ -1,4 +1,4 @@
-"""SQL over Parquet files on disk, inside Python.
+"""SQL over Parquet and CSV files on disk, inside Python.
 
     import pyarrow, wcol
 
@@ -27,13 +27,14 @@ class _Files(TypedDict):
 
 
 class Table(_Files, total=False):
-    """A table whose file does not say which of its integers are dates.
+    """A table whose files do not say what every column holds.
 
-    `files` are paths of files, at most 128, which have the same columns. `types` names the integer
-    columns that hold days (`DATE`) or seconds (`TIMESTAMP_S`) since 1970.
+    `files` are paths of files, at most 128, which have the same columns. `types` names integer
+    columns that hold days (`DATE`) or seconds (`TIMESTAMP_S`) since 1970, or of a CSV file only
+    columns to read as text (`VARCHAR`).
     """
 
-    types: Mapping[str, Literal["DATE", "TIMESTAMP_S"]]
+    types: Mapping[str, Literal["DATE", "TIMESTAMP_S", "VARCHAR"]]
 
 
 Tables = Mapping[str, Union[Path, Sequence[Path], Table]]
@@ -56,7 +57,9 @@ def query(
 def connect(
     tables: Tables, *, threads: int | None = None, memory: int | None = None
 ) -> Connection:
-    """Keep `tables` for many queries, which run one at a time, from any thread.
+    """Keep `tables` open for many queries, which run one at a time, from any thread.
+
+    The first query opens the files.
 
     `threads` and `memory` are as for `query`, but as only one query runs, `memory` is the limit for
     all of them together, and by default half of what the process may use.
@@ -80,7 +83,10 @@ class Connection:
         return Answer(self._native, sql)
 
     def close(self) -> None:
-        """Take no more queries: one read after this fails with `WCOL_CLOSED`."""
+        """Take no more queries, and close the files once the answer being read has ended.
+
+        An answer first read after this fails with `WCOL_CLOSED`.
+        """
         self._native.close()
 
     def __enter__(self) -> Connection:

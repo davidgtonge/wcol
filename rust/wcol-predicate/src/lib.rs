@@ -1,4 +1,3 @@
-#![cfg_attr(feature = "simd", feature(portable_simd))]
 #![forbid(unsafe_code)]
 //! Typed predicates, packed selection masks, and batch filter evaluation.
 //!
@@ -11,7 +10,6 @@ pub mod float;
 pub mod float_key;
 pub mod integer;
 pub mod mask;
-pub mod simd;
 pub mod spec;
 pub mod text;
 

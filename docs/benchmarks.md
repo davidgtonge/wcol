@@ -1,6 +1,6 @@
 # Benchmark notes
 
-The [README](../README.md#performance) summarizes a recent run. This page records earlier
+[The website](https://wcol.dev/benchmarks/) summarizes a recent run. This page records earlier
 measurements, including their methods and per-query results. See [CI](ci.md#full-hits) for the
 current benchmark command and [workflow runs](https://github.com/davidgtonge/wcol/actions/workflows/bench.yml)
 for newer measurements.
@@ -118,6 +118,7 @@ WCOL answered all 43 ClickBench queries on the full `hits.parquet` (100 million 
 | 200 MB, again | 128 MB | 43 of 43 | 350 s | 154 MB | 26.4 GB | 5.3 GB |
 
 - The limit is a hard one from Linux (cgroup `memory.max`), with no swap, and it covers the file cache too. WCOL's own memory leaves that cache out, and was read every 50 ms, so a shorter peak could be missed.
+- **Reading that figure helped the runs to pass.** It makes Linux count at once the pages not yet on disk, by which it slows a process that writes faster than the disk. With nobody reading it, v0.2.0 was killed on 19 of the 43 at 96 MB. From v0.2.1 WCOL has Linux count them itself: with that, and nothing reading the counters, all 43 were right at 96 MB, in 647 s, on 2026-12-23 ([#301](https://github.com/davidgtonge/wcol/pull/301)).
 - What does not fit in memory goes to temporary files, so this needs a disk. The machine was a 6-core AMD Ryzen 5 3600 with local NVMe drives. Other work ran on it at times.
 - Each query ran once a pass, one at a time. The answers match DuckDB 2.0.1's. Q17 has an unordered `LIMIT`, so DuckDB counted the groups that WCOL named. Where a `LIMIT` cuts through tied rows, DuckDB was given WCOL's order for the ties.
 - Every query's time, memory and spill is in [docs/results/low-memory-5a0c1e4.csv](results/low-memory-5a0c1e4.csv).

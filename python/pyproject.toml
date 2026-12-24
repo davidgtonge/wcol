@@ -5,12 +5,12 @@ build-backend = "maturin"
 [project]
 name = "wcol"
 version = "0.0.0" # A release's tag names it (.github/workflows/pypi.yml).
-description = "SQL over Parquet files on disk, run inside Python by WCOL's native engine"
+description = "SQL over Parquet and CSV files on disk, run inside Python by WCOL's native engine"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["*LICENSE*"]
-keywords = ["sql", "parquet", "arrow", "olap", "analytics"]
+keywords = ["sql", "parquet", "csv", "arrow", "olap", "analytics"]
 classifiers = [
   "Operating System :: MacOS",
   "Operating System :: Microsoft :: Windows",

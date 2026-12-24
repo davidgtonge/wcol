@@ -10,7 +10,7 @@ use std::fmt::Write;
 
 use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{utf8_span, Entry, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
+use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
 
 use crate::program::codec::{
     push_str, push_u32, read_list, read_str, read_u32, read_u8, LogicalWireError,
@@ -320,43 +320,11 @@ fn write_cell(
     row: usize,
     print: Print,
 ) -> WcolResult<()> {
-    match cell(column, row)? {
+    match column.entry(row)? {
         None => out.push_str("null"),
         Some(value) => write_value(out, value, print)?,
     }
     Ok(())
-}
-
-/// The entry `column` holds at `row`, as stored: `None` for NULL.
-pub fn cell<'c>(column: &WcolColumn<'c>, row: usize) -> WcolResult<Option<Entry<'c>>> {
-    Ok(match column {
-        WcolColumn::I64 { values, nulls, .. } => {
-            (nulls[row] != 0).then(|| Entry::Int(values.get(row)))
-        }
-        WcolColumn::F64 { values, nulls, .. } => {
-            (nulls[row] != 0).then(|| Entry::Float(values.get(row)))
-        }
-        WcolColumn::Utf8 {
-            offsets,
-            lengths,
-            bytes,
-            nulls,
-            ..
-        } => (nulls[row] != 0).then(|| Entry::Bytes(utf8_span(offsets, *lengths, bytes, row))),
-        WcolColumn::DictId {
-            ids,
-            nulls,
-            dictionary,
-            ..
-        } => match nulls[row] {
-            0 => None,
-            _ => {
-                let id = ids[row] as usize;
-                let entry = dictionary.as_entries().get(id);
-                Some(entry.ok_or_else(|| format!("dictionary id {id} is out of range"))?)
-            }
-        },
-    })
 }
 
 /// One value, printed as `print` says.

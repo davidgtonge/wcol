@@ -1,4 +1,4 @@
-// `npx wcol`: what it prints, where, and how it exits.
+// `npx @wcol/node`: what it prints, where, and how it exits.
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -57,6 +57,6 @@ test('it exits with 1, and says why, if it has no answer', async () => {
   const failed = await wcol(TINY, 'SELECT nope FROM hits');
   assert.deepEqual(failed, { status: 1, stdout: '', stderr: 'unknown column\n' });
   const mistyped = await wcol();
-  assert.match(mistyped.stderr, /^usage: wcol <file\.parquet> /);
+  assert.match(mistyped.stderr, /^usage: wcol <file\.parquet \| file\.csv> /);
   assert.deepEqual([mistyped.status, mistyped.stdout], [1, '']);
 });

@@ -4,6 +4,7 @@
  */
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { Miniflare } from "miniflare";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -36,6 +37,23 @@ export type JobRecord = {
   schedule?: HashSchedule;
   stages?: StageSummary[];
 };
+
+/** `POST /jobs` on local Workers. An answer that is not JSON is the record's error. */
+export async function postJob(mf: Miniflare, body: unknown): Promise<{ status: number; body: JobRecord }> {
+  const response = await mf.dispatchFetch("http://wcol.local/jobs", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const text = await response.text();
+  let parsed: JobRecord = {};
+  try {
+    parsed = JSON.parse(text) as JobRecord;
+  } catch {
+    parsed = { error: text.slice(0, 800) };
+  }
+  return { status: response.status, body: parsed };
+}
 
 export type GetJob = (jobId: string) => Promise<JobRecord>;
 

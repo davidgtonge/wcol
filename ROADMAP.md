@@ -12,8 +12,8 @@ ClickBench has a language model write new queries over its data, so that no engi
 
 ## 2. Join several tables
 
-- **Today:** a query reads several tables, each of one or more files. The native host joins them, spilling to disk when memory is short: `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI`, several in a query, inner ones in the order it estimates is best. It runs the 22 queries of TPC-H. Cloudflare and the browser run only a few forms.
-- **Next:** run the same joins on Cloudflare and in the browser.
+- **Today:** a query reads several tables, each of one or more files. The native host and Cloudflare join them, spilling to disk or to R2 when memory is short: `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI` and `ANTI`, several in a query, inner ones in the order it estimates is best. The browser runs the same joins of one file with itself. The native host runs the 22 queries of TPC-H.
+- **Next:** run TPC-H on Cloudflare, and read several files in the browser.
 - **Done when:** the 22 queries of TPC-H give the right answers on all three.
 
 ## 3. Test on more data
@@ -24,18 +24,18 @@ ClickBench has a language model write new queries over its data, so that no engi
 
 ## 4. Read CSV files
 
-- **Today:** in work. A prototype reads CSV on the native host.
-- **Next:** finish it there, and convert CSV files to Parquet.
-- **Done when:** a query can name a CSV file and gives the same answer as DuckDB, and one command turns that file into Parquet.
+- **Today:** the native command reads a CSV file as a table, and turns it into Parquet in little memory ([docs/csv.md](docs/csv.md)).
+- **Next:** what it still refuses, such as compressed files, and several CSV files as one table.
+- **Done when:** those give the same answers as DuckDB.
 
 ## 5. Read Iceberg tables directly
 
-- **Today:** WCOL reads the Parquet files it is given.
-- **Next:** find a table's files from its Iceberg metadata, for a chosen snapshot, and skip files by partition and column statistics. Then changed schemas and deleted rows. Reading comes first, writing later.
+- **Today:** on Cloudflare, with a build option, a job can name a table in a REST catalog whose files are in R2. It reads the current snapshot, with renamed and added columns and without deleted rows, and skips files by their partitions and column statistics.
+- **Next:** the same on your machine and from S3, a chosen snapshot, equality deletes and widened columns. Reading comes first, writing later.
 - **Done when:** a query can name an Iceberg table in object storage or a REST catalog, and gives the same answer as another engine, deleted rows included.
 
 ## 6. Run dbt models
 
-- **Today:** nothing yet.
-- **Next:** a dbt adapter, so that chosen models of an existing project run on WCOL and not on the warehouse. It needs joins, and a way to write results as Parquet or Iceberg tables. It starts with `table` models and dbt's own tests.
+- **Today:** a first [dbt adapter](dbt/README.md), tried on Cloudflare with one small project. It builds `table` models, joins too, from declared Parquet or Iceberg sources and from other models, writes them as Parquet, and runs dbt's four generic tests.
+- **Next:** tables that WCOL itself keeps and names, so that the adapter needs no keys to the bucket, and `incremental` models. Writing Iceberg tables comes after.
 - **Done when:** `dbt build --target wcol --select ...` builds part of a real project, and its tables match the warehouse's.

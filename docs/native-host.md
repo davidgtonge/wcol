@@ -469,7 +469,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - **Whole or not there.** Each task that writes has its own file, in a hidden folder beside
     the target (`.<name>.wcol-<pid>`, `Unfinished`). Only a whole export gets its target's name:
     a folder by a rename, a file by a hard link, which fails on a name taken. A failure removes
-    the hidden folder, and so do Ctrl-C, SIGTERM and SIGHUP in the command, but for one that it
+    the hidden folder, and so do `--timeout`, Ctrl-C, SIGTERM and SIGHUP in the command, but for one that it
     was started to ignore, as SIGHUP under `nohup`. SIGKILL and a power cut leave the folder.
     Nothing is synced, so a power cut soon after may still lose a finished export.
   - **A folder's files** are `part-00000.parquet` on, in the order of a sorted export's rows, or
@@ -478,10 +478,14 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - **One file from several tasks** (`export/join.rs`): once all have ended, the workers copy the
     other tasks' pages after those of the first one's file, 1 MiB at a time and none decoded, and
     one footer places every row group, by the plan of a bucket export's concat
-    (`concat_program`). It keeps each chunk's statistics. Until it ends, the disk holds the
-    other tasks' pages twice.
-  - **Memory:** a scan's sink holds at most a row group's encoded pages, 16 MiB, and a quarter as
-    much of rows and a batch: less within a small budget (`export_format`), and in a partitioned
+    (`concat_program`), made a part at a time, as a part's plan takes several times its footer. It
+    keeps each chunk's statistics. Until it ends, the disk holds the other tasks' pages twice.
+  - **Dictionaries** (`wcol-parquet/src/writer/dictionary.rs`): rows that gather in a row group go
+    to a dictionary a column, a run of held rows at a time, for as long as it and its ids take
+    less than half the plain values, and it no more than a quarter of the row group's bytes. The
+    chunk then goes on in plain pages. A column that reaches the sink as ids keeps its own.
+  - **Memory:** a scan's sink holds at most a row group's encoded pages and dictionaries, 16 MiB,
+    and a quarter as much of rows and a batch: less within a small budget (`export_format`), and in a partitioned
     export 16 MiB of rows. So an unordered export needs no more memory for more rows, but for the
     file's footer, which grows with each row group's columns and is held until the end, uncounted.
     Its scans take turns where they do not fit together, and wait for room for a large page or
@@ -506,6 +510,10 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     completion is applied: the session steps no reducer while its spill op is pending
     (`StreamPoolSession::step_reduce`), and the reducer has one pending op at a time. A commit
     needs no I/O, and completes on the worker.
+  - Under a cgroup's memory limit each write, a sink's too, is followed by a read of a byte of
+    that cgroup's `memory.stat`, which makes Linux count at once the pages it has yet to write
+    to disk (`file_at::count_file_pages`). Its own count can be seconds late, and it killed fast
+    spills and exports that it had not slowed.
   - A task's file is created by the first put that reaches an I/O thread, and has no name once
     it is open (`file_at::temp_file`): it goes when the task ends, and when the run fails or its
     process is killed. A task that never spills creates nothing.
@@ -701,6 +709,15 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   (`purge_delay` 0) saved another 10 to 20 MiB but cost 1.41x over those nine queries, 1.6 to
   1.8x on the short ones, which fault their pages in again every run; CI's bench, with both,
   went from 0.63 to 0.80 of DuckDB's time on arm64.
+- **An export under a budget below 256 MiB gives freed pages back at once** (2026-12-23,
+  `alloc_track::free_at_once`). It frees batches and encoded pages all the time, so mimalloc's
+  second of kept pages holds 50 to 130 MB of them however small the budget. Converting 105
+  columns of CSV on six threads at a 72 MB budget took 145 MB of anonymous memory, and takes 43
+  now; at 192 MB and up the budget covers them. In an arm64 container limited to 96 MiB, with
+  four threads, the kernel stopped the conversion before and not after, but one CI machine
+  [still stopped some](csv.md#how-little-memory). It costs an export 10 to 30% of its time (the
+  same container), so larger budgets keep the pages. A query's tables stay until it ends, and
+  `purge_delay` 0 cost short queries more, as above: they keep them at any budget.
 - **Spill is on disk, not in engine memory.** It is reported as bytes spilled, apart from the
   budget. It goes under `TMPDIR`: where that is a tmpfs, as `/tmp` is on many Linux hosts,
   spill is memory after all, charged to a cgroup as shared memory, so such a host needs

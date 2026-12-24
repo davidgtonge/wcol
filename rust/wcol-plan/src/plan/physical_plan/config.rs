@@ -40,8 +40,6 @@ pub struct PhysicalPlannerConfig {
     pub max_nodes: u32,
     /// When a grouped aggregate's estimated state exceeds one reducer, partition it.
     pub hash_aggregate: HashAggregateConfig,
-    /// When a row top-k reads its printed columns in a second pass.
-    pub late_rows: crate::plan::late_rows::LateRowsConfig,
 }
 
 /// How the planner's edges between different slots move: between Durable Objects on Workers,
@@ -75,8 +73,6 @@ pub struct HashAggregateConfig {
     /// The most partitions the planner picks on its own for an aggregate written as one
     /// Parquet shard a partition, each shard's sink beside its reducers. At least 1.
     pub max_shards: u32,
-    /// Bytes one scan may buffer across all partition outputs before it blocks.
-    pub shuffle_buffer_bytes: u64,
     /// Force this power-of-two count. `None` uses the memory estimate. `Some(1)` stays on gather.
     pub reducers: Option<u32>,
     /// Spill overflow groups to R2 instead of hard-failing the group budget. On by
@@ -103,7 +99,6 @@ impl Default for PhysicalPlannerConfig {
             // Each scan is one input stream on a reducer, so this is also the scan ceiling.
             max_nodes: wcol_exec::transport::stream_pool::MAX_STREAM_INPUT_PORTS as u32,
             hash_aggregate: HashAggregateConfig::default(),
-            late_rows: crate::plan::late_rows::LateRowsConfig::default(),
         }
     }
 }
@@ -118,7 +113,6 @@ impl Default for HashAggregateConfig {
             // and its merge (Q32 at 32 x 128: 18-24 s against 37-44 s at 32 x 64).
             max_reducers: wcol_exec::transport::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
             max_shards: wcol_exec::transport::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
-            shuffle_buffer_bytes: 1024 * 1024,
             reducers: None,
             group_spill_enabled: true,
         }
@@ -218,7 +212,6 @@ impl PhysicalPlannerConfig {
         if self.hash_aggregate.max_reducers == 0
             || self.hash_aggregate.max_shards == 0
             || self.hash_aggregate.target_group_bytes == 0
-            || self.hash_aggregate.shuffle_buffer_bytes == 0
         {
             return Err(PlanError::BadConfig);
         }

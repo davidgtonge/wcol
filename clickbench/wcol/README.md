@@ -2,7 +2,7 @@
 
 Single (1 file) Parquet dataset.
 
-[WCOL](https://github.com/davidgtonge/wcol) is a SQL engine for Parquet files, written in Rust (MIT). It runs natively on threads, as this entry does, and as WebAssembly on Cloudflare Workers and in the browser. It reads `hits.parquet` in place: there is nothing to load.
+[WCOL](https://github.com/davidgtonge/wcol) is a SQL engine written in Rust (MIT), for Parquet and CSV files, and for Iceberg tables on Cloudflare. It runs natively on threads, as this entry does, and as WebAssembly on Cloudflare Workers and in the browser. It reads `hits.parquet` in place: there is nothing to load.
 
 - **Install.** `install` downloads WCOL's `wcol` command, under 5 MB, from the release pinned in `install`, for x86-64 (AVX2 and later) or arm64. Set `WCOL_VERSION` before the first install for another release. WCOL's `release.yml` workflow builds it from the release's tag.
 - **One process a query.** `query` runs a fresh `wcol hits.parquet '<sql>'` for every try, so nothing is kept between tries: like DuckDB (Parquet), each try opens the file and reads and parses its footer. The time is WCOL's own, measured in the process: from opening the file to the answer written to stdout. It does not count starting the process, which the benchmark measures as the startup time.

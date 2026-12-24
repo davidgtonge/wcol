@@ -1,8 +1,8 @@
 # WCOL in a Rust program, with Arrow out
 
-The `wcol` crate answers SQL over Parquet files as [Arrow](https://arrow.apache.org) record
-batches, inside your program. It is behind the cargo feature `arrow`, which is off by default. It
-is native only, and new: its names may still change.
+The `wcol` crate answers SQL over Parquet and CSV files as [Arrow](https://arrow.apache.org)
+record batches, inside your program. It is behind the cargo feature `arrow`, which is off by
+default. It is native only, and new: its names may still change.
 
 It is not on crates.io. The crate called `wcol` there is another project. Depend on the repository,
 at a commit of your choice:
@@ -23,30 +23,37 @@ worth having where speed matters.
 use std::sync::{atomic::AtomicBool, Arc};
 
 use arrow_array::RecordBatchReader;
-use wcol::query::{Limits, Query, Table};
+use wcol::query::{Limits, Query, Table, Tables};
 use wcol::run_native::Threads;
 
 let table = Table {
     name: "hits".into(),
     files: vec!["hits.parquet".into()],
     types: Vec::new(),
+    uncut: false,
 };
-let limits = Limits { scans: 8, memory: 4 << 30 };
-let sql = "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL";
+let query = Query {
+    tables: Arc::new(Tables::open(vec![table])?),
+    sql: "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL".into(),
+    limits: Limits { scans: 8, memory: 4 << 30 },
+};
 let stop = Arc::new(AtomicBool::new(false));
 
-let answer = Query::open(&[table], sql, limits)?
-    .record_batches(Threads::new(8), Arc::clone(&stop))?;
+let answer = query.record_batches(Threads::new(8), Arc::clone(&stop))?;
 println!("{}", answer.schema());
 for batch in answer {
     println!("{} rows", batch?.num_rows());
 }
 ```
 
-- **A query may join tables.** Give `Query::open` each of them, and each all its files.
-- **It streams.** Batches come as they are made, and are of any size. The query makes two ahead of
-  you, then waits. What it holds stays within `memory`. Those two batches, and the ones you keep,
-  are on top.
+- **A query may join tables.** Give `Tables::open` each of them, and each all its files. Later
+  queries can share the same `Tables`, which keeps the files open and their footers read.
+- **It streams.** Batches come as they are made, each of at most 65,536 rows or about 4 MiB, less
+  if `memory` is small. Only the last of each scan is much smaller. The query makes at most two a
+  thread ahead of you, then waits. What it holds, those batches included, stays within `memory`.
+  The ones you keep are on top.
+- **Rows have an order only if the query gives them one.** Without an `ORDER BY`, several threads
+  hand over batches as they finish them.
 - **`record_batches` returns once the columns are known.** A query with a subquery runs that
   first.
 - **To cancel**, set `stop` from any thread. The answer gives the batches already made, then an
@@ -56,7 +63,7 @@ for batch in answer {
 - **An error** is the answer's last item, an `ArrowError::ExternalError` that holds WCOL's own
   `WcolError`.
 
-Python has [a package](../python/README.md) of its own. For C, or another version of the `arrow`
+Python has [a package](python.md) of its own. For C, or another version of the `arrow`
 crates, pass the answer on through Arrow's
 [C stream interface](https://arrow.apache.org/docs/format/CStreamInterface.html):
 

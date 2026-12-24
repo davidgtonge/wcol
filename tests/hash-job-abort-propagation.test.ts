@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,11 +13,46 @@ import { createInProcessRemote } from "../src/runtime/host/in-process.ts";
 import type { WcolStreamWasm } from "../src/runtime/host/wasm-stream.ts";
 import { instantiateNodeWasm, instantiateCoordinatorWasm, slotWasm } from "../src/runtime/host/wasm-node.ts";
 import { runLocalGraph } from "./helpers/in-process.ts";
+import { fileRangeReader } from "./helpers/streams.ts";
 
 function graphOf(planned: ReturnType<typeof planJob>): Extract<ExecutionPlan, { kind: "graph" }> {
   const graph = planned.kind === "json" ? planned.graph : undefined;
   if (graph?.kind !== "graph") throw new Error("bad plan");
   return graph;
+}
+
+/**
+ * A hash plan of `COUNT(*) GROUP BY k` over the `k` that `table.select` gives, written to a
+ * Parquet file that lasts as long as `t`; `hints` go in the job's body.
+ */
+async function countByKey(
+  t: TestContext,
+  table: { select: string; rowGroupSize?: number },
+  host: { maxNodes: number; batchRows: number; minBytesPerNode?: number },
+  hints: { groupSpill?: boolean; targetGroupBytes?: number } = {},
+) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wcol-abort-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const parquet = path.join(dir, "t.parquet");
+  const duck = await (await DuckDBInstance.create(":memory:")).connect();
+  const rowGroups = table.rowGroupSize === undefined ? "" : `, ROW_GROUP_SIZE ${table.rowGroupSize}`;
+  await duck.run(`COPY (${table.select}) TO '${parquet.replaceAll("'", "''")}' (FORMAT PARQUET${rowGroups})`);
+  const readAt = fileRangeReader(parquet);
+  const coordinator = await instantiateCoordinatorWasm();
+  const size = fs.statSync(parquet).size;
+  const planned = planJob(coordinator, {
+    body: JSON.stringify({
+      sources: { t: { key: "http://example.invalid/t.parquet" } },
+      sql: "SELECT k, COUNT(*) AS c FROM t GROUP BY k",
+      output: { format: "json" },
+      hashReducers: 2,
+      ...hints,
+    }),
+    footers: [{ fileSize: size, footer: await readParquetFooter(readAt, size) }],
+    hashReducers: 2,
+    ...host,
+  });
+  return { coordinator, graph: graphOf(planned), readAt };
 }
 
 /** The in-process host for `graph`, reading `readAt`. */
@@ -41,38 +76,7 @@ function failingFinalizerWasm(wasm: WcolStreamWasm, error: Error): WcolStreamWas
 
 describe("hash job failure propagation", () => {
   it("scan failure aborts finalizer (no hang)", { timeout: 30_000 }, async (t) => {
-    const parquet = path.join(os.tmpdir(), `wcol-abort-scan-${process.pid}.parquet`);
-    t.after(() => fs.rmSync(parquet, { force: true }));
-    const duck = await (await DuckDBInstance.create(":memory:")).connect();
-    await duck.run(
-      `COPY (SELECT 1 AS k FROM range(256)) TO '${parquet.replaceAll("'", "''")}' (FORMAT PARQUET)`,
-    );
-    const readAt = async (offset: number, length: number) => {
-      const fh = await fs.promises.open(parquet, "r");
-      try {
-        const out = new Uint8Array(length);
-        await fh.read(out, 0, length, offset);
-        return out;
-      } finally {
-        await fh.close();
-      }
-    };
-    const coordinator = await instantiateCoordinatorWasm();
-    const size = fs.statSync(parquet).size;
-    const footer = await readParquetFooter(readAt, size);
-    const planned = planJob(coordinator, {
-      body: JSON.stringify({
-        sources: { t: { key: "http://example.invalid/t.parquet" } },
-        sql: "SELECT k, COUNT(*) AS c FROM t GROUP BY k",
-        output: { format: "json" },
-        hashReducers: 2,
-      }),
-      footers: [{ fileSize: size, footer }],
-      maxNodes: 1,
-      batchRows: 128,
-      hashReducers: 2,
-    });
-    const graph = graphOf(planned);
+    const { graph, readAt } = await countByKey(t, { select: "SELECT 1 AS k FROM range(256)" }, { maxNodes: 1, batchRows: 128 });
 
     const local = inProcess(graph, readAt);
     await assert.rejects(
@@ -90,42 +94,24 @@ describe("hash job failure propagation", () => {
     );
   });
 
+  it("a task whose pool cannot open fails, and refuses its edges and seal with that failure", async (t) => {
+    const { graph, readAt } = await countByKey(t, { select: "SELECT 1 AS k FROM range(256)" }, { maxNodes: 1, batchRows: 128 });
+    const task = { taskId: 1, slot: 1, program: new Uint8Array([1, 2, 3]) };
+    const prepared = await inProcess(graph, readAt).prepareTask(task, 2, { kind: "sink" });
+    const stream = new ReadableStream<Uint8Array>();
+    const accepted = await prepared.accept(0, stream).then(() => undefined, (error: unknown) => error);
+    const failed = await prepared.failure;
+    assert.ok(failed, "the task failed");
+    assert.equal(accepted, failed.error);
+    await assert.rejects(prepared.completeInput(1), failed.error as Error);
+    await assert.rejects(prepared.seal(), failed.error as Error);
+  });
+
   it("finalizer failure aborts remote scans and surfaces its own error", { timeout: 30_000 }, async (t) => {
     // Cloudflare shape: aborting a reducer does not reach the scan DOs, so a scan
     // stays in flight until the coordinator aborts it. Before, the job waited for
     // the stall watchdog and reported "stalled" instead of the finalizer error.
-    const parquet = path.join(os.tmpdir(), `wcol-abort-remote-scan-${process.pid}.parquet`);
-    t.after(() => fs.rmSync(parquet, { force: true }));
-    const duck = await (await DuckDBInstance.create(":memory:")).connect();
-    await duck.run(
-      `COPY (SELECT 1 AS k FROM range(256)) TO '${parquet.replaceAll("'", "''")}' (FORMAT PARQUET)`,
-    );
-    const readAt = async (offset: number, length: number) => {
-      const fh = await fs.promises.open(parquet, "r");
-      try {
-        const out = new Uint8Array(length);
-        await fh.read(out, 0, length, offset);
-        return out;
-      } finally {
-        await fh.close();
-      }
-    };
-    const coordinator = await instantiateCoordinatorWasm();
-    const size = fs.statSync(parquet).size;
-    const footer = await readParquetFooter(readAt, size);
-    const planned = planJob(coordinator, {
-      body: JSON.stringify({
-        sources: { t: { key: "http://example.invalid/t.parquet" } },
-        sql: "SELECT k, COUNT(*) AS c FROM t GROUP BY k",
-        output: { format: "json" },
-        hashReducers: 2,
-      }),
-      footers: [{ fileSize: size, footer }],
-      maxNodes: 1,
-      batchRows: 128,
-      hashReducers: 2,
-    });
-    const graph = graphOf(planned);
+    const { graph, readAt } = await countByKey(t, { select: "SELECT 1 AS k FROM range(256)" }, { maxNodes: 1, batchRows: 128 });
 
     const scanAborts = new Map<number, () => void>();
     const abortedTasks: number[] = [];
@@ -175,40 +161,12 @@ describe("hash job failure propagation", () => {
   });
 
   it("finalizer failure aborts reducers (no hang)", { timeout: 60_000 }, async (t) => {
-    const parquet = path.join(os.tmpdir(), `wcol-abort-finalizer-${process.pid}.parquet`);
-    t.after(() => fs.rmSync(parquet, { force: true }));
-    const duck = await (await DuckDBInstance.create(":memory:")).connect();
-    await duck.run(
-      `COPY (SELECT printf('user-%d', i) AS k FROM range(4096) t(i)) TO '${parquet.replaceAll("'", "''")}' (FORMAT PARQUET)`,
+    const { coordinator, graph, readAt } = await countByKey(
+      t,
+      { select: "SELECT printf('user-%d', i) AS k FROM range(4096) t(i)" },
+      { maxNodes: 1, batchRows: 512 },
+      { groupSpill: true, targetGroupBytes: 32 * 1024 },
     );
-    const readAt = async (offset: number, length: number) => {
-      const fh = await fs.promises.open(parquet, "r");
-      try {
-        const out = new Uint8Array(length);
-        await fh.read(out, 0, length, offset);
-        return out;
-      } finally {
-        await fh.close();
-      }
-    };
-    const coordinator = await instantiateCoordinatorWasm();
-    const size = fs.statSync(parquet).size;
-    const footer = await readParquetFooter(readAt, size);
-    const planned = planJob(coordinator, {
-      body: JSON.stringify({
-        sources: { t: { key: "http://example.invalid/t.parquet" } },
-        sql: "SELECT k, COUNT(*) AS c FROM t GROUP BY k",
-        output: { format: "json" },
-        hashReducers: 2,
-        groupSpill: true,
-        targetGroupBytes: 32 * 1024,
-      }),
-      footers: [{ fileSize: size, footer }],
-      maxNodes: 1,
-      batchRows: 512,
-      hashReducers: 2,
-    });
-    const graph = graphOf(planned);
 
     await assert.rejects(
       () =>
@@ -222,39 +180,11 @@ describe("hash job failure propagation", () => {
   });
 
   it("a fatal producer failure cancels the other scan streams", { timeout: 60_000 }, async (t) => {
-    const parquet = path.join(os.tmpdir(), `wcol-abort-fatal-${process.pid}.parquet`);
-    t.after(() => fs.rmSync(parquet, { force: true }));
-    const duck = await (await DuckDBInstance.create(":memory:")).connect();
-    await duck.run(
-      `COPY (SELECT i::BIGINT AS k FROM range(4096) t(i)) TO '${parquet.replaceAll("'", "''")}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)`,
+    const { graph, readAt } = await countByKey(
+      t,
+      { select: "SELECT i::BIGINT AS k FROM range(4096) t(i)", rowGroupSize: 2048 },
+      { maxNodes: 2, batchRows: 256, minBytesPerNode: 1 },
     );
-    const readAt = async (offset: number, length: number) => {
-      const fh = await fs.promises.open(parquet, "r");
-      try {
-        const out = new Uint8Array(length);
-        await fh.read(out, 0, length, offset);
-        return out;
-      } finally {
-        await fh.close();
-      }
-    };
-    const coordinator = await instantiateCoordinatorWasm();
-    const size = fs.statSync(parquet).size;
-    const footer = await readParquetFooter(readAt, size);
-    const planned = planJob(coordinator, {
-      body: JSON.stringify({
-        sources: { t: { key: "http://example.invalid/t.parquet" } },
-        sql: "SELECT k, COUNT(*) AS c FROM t GROUP BY k",
-        output: { format: "json" },
-        hashReducers: 2,
-      }),
-      footers: [{ fileSize: size, footer }],
-      maxNodes: 2,
-      batchRows: 256,
-      minBytesPerNode: 1,
-      hashReducers: 2,
-    });
-    const graph = graphOf(planned);
     const scans = new Set(
       graph.edges.filter((edge) => edge.partition !== undefined).map((edge) => edge.from),
     );

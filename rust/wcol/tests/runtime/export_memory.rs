@@ -10,20 +10,26 @@ mod counting;
 mod jobs;
 
 use jobs::footer;
-use wcol::run_native::{check_budget, run_native, Order, Source};
+use wcol::export::{parquet_job, run_export, Options, Target, Unfinished};
+use wcol::native_job::{plan, NativeTable};
+use wcol::run_native::{check_budget, run_native, Executor, Order, Source};
 use wcol_data::catalog::Logical;
+use wcol_data::error::WcolResult;
 use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
-use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan};
+use wcol_plan::plan::job::PlannerHints;
+use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan, PlanRequest};
+use wcol_plan::plan::TableFile;
 
 /// Columns of the wide table: ClickBench's hits has 105.
 const COLUMNS: usize = 105;
 /// Rows of the wide table: past a row group of the default 65,536.
 const ROWS: usize = 70_000;
 
-/// A Parquet file of `COLUMNS` columns and `ROWS` rows, `group_rows` to a row group: BIGINTs all
-/// distinct, or the same thousand texts over and over, which reach a sink as dictionary ids.
-fn wide_file(logical: Logical, group_rows: usize) -> Vec<u8> {
+/// A Parquet file of `COLUMNS` columns and `ROWS` rows, `group_rows` to a row group: BIGINTs, the
+/// same `distinct` over and over, or the same thousand texts, which reach a sink as dictionary
+/// ids.
+fn wide_file(logical: Logical, distinct: usize, group_rows: usize) -> Vec<u8> {
     let texts = logical == Logical::String;
     let columns = (0..COLUMNS)
         .map(|column| ParquetSinkColumn {
@@ -59,7 +65,7 @@ fn wide_file(logical: Logical, group_rows: usize) -> Vec<u8> {
                 let ids = numbers.map(|number| (number % 1000) as u32).collect();
                 batch.push_dict_id_column(column as u32, ids, valid, dictionary.clone());
             } else {
-                let values = numbers.map(|number| number as i64).collect();
+                let values = numbers.map(|number| (number % distinct) as i64).collect();
                 batch.push_i64_column(column as u32, values, valid);
             }
         }
@@ -94,10 +100,12 @@ fn peak_and_floors(exec: &wcol_plan::plan::ExecutionPlan, file: &[u8]) -> (usize
 /// rows, and a root that writes the rows a LIMIT keeps, in scan batches of the tests' rows and
 /// the native binaries'. Row groups are the default 65,536 rows, which at 105 columns would
 /// hold about 60 MiB of cells.
-#[test]
 fn a_wide_single_file_export_stays_within_its_floors() {
-    let plain = wide_file(Logical::None, 8192);
-    let coded = wide_file(Logical::String, ROWS);
+    let plain = wide_file(Logical::None, usize::MAX, 8192);
+    // Plain values that the sink builds dictionaries of: few entries, and many.
+    let few = wide_file(Logical::None, 1000, 8192);
+    let many = wide_file(Logical::None, 1_000_003, 8192);
+    let coded = wide_file(Logical::String, 1000, ROWS);
     // (the file, rows a batch, the query, the memory it is planned for: 0 for any)
     let whole = "SELECT * FROM t";
     let limited = "SELECT * FROM t LIMIT 69000";
@@ -107,6 +115,11 @@ fn a_wide_single_file_export_stays_within_its_floors() {
         (&plain, 1024, limited, 0),
         (&plain, 32_768, whole, 0),
         (&plain, 32_768, limited, 0),
+        (&few, 1024, whole, 0),
+        (&few, 1024, whole, 64 << 20),
+        (&few, 32_768, whole, 0),
+        (&few, 1024, limited, 0),
+        (&many, 1024, whole, 0),
         (&coded, 1024, whole, 0),
         (&coded, 1024, whole, 64 << 20),
         (&coded, 1024, limited, 0),
@@ -127,4 +140,63 @@ fn a_wide_single_file_export_stays_within_its_floors() {
             "{name}: {peak} bytes past floors of {floors}"
         );
     }
+}
+
+/// What an export of `file` in row groups of `rows` by at most `scans` scans holds at its most
+/// while its tasks write, and in all.
+fn exported(file: &[u8], rows: u32, scans: u32) -> WcolResult<(usize, usize)> {
+    let path = std::env::temp_dir().join(format!("wcol-end-{}.parquet", std::process::id()));
+    let target = Target::File(path.clone());
+    let options = Options {
+        target_row_group_rows: Some(rows),
+        ..Options::default()
+    };
+    let hints = PlannerHints::native(None);
+    let tables = [NativeTable::one("t")];
+    let request = PlanRequest {
+        max_nodes: scans,
+        batch_rows: 1024,
+        job: parquet_job(&tables, "SELECT * FROM t", &target, &options, hints),
+        files: vec![TableFile::Parquet(footer(file))],
+        iceberg: Vec::new(),
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    };
+    let job = plan(&request)?;
+    let JobPlan::Parquet { exec, .. } = &job else {
+        panic!("not a parquet plan");
+    };
+    let (writing, _) = peak_and_floors(exec, file);
+    let to = Unfinished::begin(target)?;
+    let executor = Executor::Single(Order::Tiers);
+    let sources = [Source::Memory(file)];
+    let (run, all) = counting::peak_of(|| run_export(&sources, &request, &job, executor, None, to));
+    let written = run?.written;
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(written.rows, ROWS as u64);
+    Ok((writing, all))
+}
+
+/// A file of many columns and tiny row groups has a long footer, whose plan takes several times
+/// its bytes. The end of an export, which counts the rows and joins what its scans wrote, holds no
+/// more than the writing did.
+fn the_end_of_an_export_holds_no_more_than_its_writing() {
+    const TINY: u32 = 32;
+    // Past what the counting itself and the names of the files take.
+    const BESIDES: usize = 64 << 10;
+    let file = wide_file(Logical::None, usize::MAX, 8192);
+    for scans in [1, 3] {
+        let (writing, all) = exported(&file, TINY, scans).unwrap();
+        assert!(
+            all <= writing + BESIDES,
+            "{all} bytes in all, {writing} writing"
+        );
+    }
+}
+
+/// One test: the heap counted is the whole process's.
+#[test]
+fn an_export_holds_what_its_budget_counts() {
+    a_wide_single_file_export_stays_within_its_floors();
+    the_end_of_an_export_holds_no_more_than_its_writing();
 }

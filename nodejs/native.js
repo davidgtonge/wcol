@@ -5,7 +5,9 @@ import { PLATFORMS, packageOf } from './platforms.js';
 /**
  * The add-on (`rust/wcol-nodejs`): its queries are for `events.js`, its command for `cli.js`.
  * @typedef {object} Addon
- * @property {(request: string, on: (...event: any[]) => void) => object} start
+ * @property {(tables: string) => object} connect
+ * @property {(connection: object) => void} close
+ * @property {(connection: object, request: string, on: (...event: any[]) => void) => object} start
  * @property {(query: object) => void} grant
  * @property {(query: object) => void} stop
  * @property {(on: () => void) => void} giveBack
@@ -30,8 +32,8 @@ function hasGlibc() {
 function whyNot(/** @type {string} */ platform, /** @type {any} */ cause) {
   if (cause.code === 'MODULE_NOT_FOUND') {
     const why =
-      `${packageOf(platform)} is not installed. npm installs it beside wcol, as an optional ` +
-      'dependency: install again on this machine, without --omit=optional.';
+      `${packageOf(platform)} is not installed. npm installs it beside @wcol/node, as an ` +
+      'optional dependency: install again on this machine, without --omit=optional.';
     return unsupported(why, cause);
   }
   return unsupported(`WCOL did not load: ${cause.message}`, cause);

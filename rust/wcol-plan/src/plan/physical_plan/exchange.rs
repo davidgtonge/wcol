@@ -3,34 +3,21 @@
 use super::*;
 use wcol_exec::tasks::scan::program::{distinct_columns, scan_computations, RowSend};
 
-/// How a producer's output is laid out over the tasks after it: each key of columns `keys`
-/// in the one partition of `partitions` its `hash` routes it to. A producer that has one (a
-/// scan of a step table written a shard per partition, a join task) carries it, and an
-/// exchange of the same layout after it is skipped ([`Exchange::skipped_after`]).
+/// How a hash exchange lays rows or partials out over the tasks after it: each key of columns
+/// `keys` in one of `partitions`. The hash is the aggregate's: `wcol_aggregate`'s key hash of
+/// the key written as a GROUP BY of its columns writes it, its high half routed by
+/// `wcol_aggregate::combine::route`. A row sent by it reaches the partition its group's
+/// partials would.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Partitioning {
     pub keys: Vec<u32>,
-    pub hash: KeyHash,
     pub partitions: u32,
 }
 
-/// The hash a [`Partitioning`] routes keys by.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyHash {
-    /// The aggregate's: `wcol_aggregate`'s key hash of the key written as a GROUP BY of its
-    /// columns writes it, its high half routed by `wcol_aggregate::combine::route`. A row sent
-    /// by it reaches the partition its group's partials would.
-    Aggregate,
-}
-
 impl Partitioning {
-    /// Keys of columns `keys` over `partitions`, by the aggregate's hash.
+    /// Keys of columns `keys` over `partitions`.
     pub fn by(keys: Vec<u32>, partitions: u32) -> Self {
-        Self {
-            keys,
-            hash: KeyHash::Aggregate,
-            partitions,
-        }
+        Self { keys, partitions }
     }
 
     /// An aggregate's partials of groups by `group_by`, routed as `keys` says
@@ -58,35 +45,6 @@ impl Partitioning {
             keys: self.keys.clone(),
             partitions: self.partitions,
         }
-    }
-}
-
-/// What a hash exchange moves to its partitions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Payload {
-    /// A combiner's partial aggregates, for reducers.
-    Partials,
-    /// Row frames ([`RowSend::Hash`]), for window tasks, and join tasks.
-    Rows,
-}
-
-/// One hash exchange, whatever it moves: an aggregate's partials, or rows, by their key's
-/// hash, to the partitions of `partitioning`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Exchange {
-    pub partitioning: Partitioning,
-    pub payload: Payload,
-}
-
-impl Exchange {
-    /// Whether a producer laid out as `input` already holds what this exchange would send each
-    /// partition: the same keys, hash and partitions. Its partition `p` then feeds partition
-    /// `p` directly, with no exchange.
-    ///
-    /// Not for an aggregate with `COUNT(DISTINCT)`s of several columns: each is partitioned on
-    /// its own value ([`exchange_keys`]), and its partitioning here names only the first.
-    pub fn skipped_after(&self, input: Option<&Partitioning>) -> bool {
-        input == Some(&self.partitioning)
     }
 }
 
@@ -120,12 +78,13 @@ pub(super) fn range_exchange_for(
     if node_count < 2 || plan.limit.is_some() {
         return Ok(None);
     }
-    let partitions = crate::plan::range_sort::partition_count_for_sort(
-        estimated_sort_bytes.max(1),
+    let partitions = crate::plan::range_sort::sort_partitions(
+        estimated_sort_bytes,
         wcol_exec::transport::stream_pool::MAX_STREAM_OUTPUT_PORTS as u32,
-    );
-    crate::plan::range_sort::refuse_if_exceeds_sort_capacity(estimated_sort_bytes, partitions, 0.9)
-        .map_err(|_| PlanError::Unsupported("sort working set exceeds partition memory budget"))?;
+    )
+    .ok_or(PlanError::Unsupported(
+        "sort working set exceeds partition memory budget",
+    ))?;
     let splits =
         crate::plan::range_sample::boundaries_from_catalog(&plan.sort, partitions, metadata)
             .map_err(PlanError::RangeSort)?;

@@ -1,34 +1,16 @@
-//! Distributed global sort planning: partition counts and in-memory capacity limits.
+//! Distributed global sort planning: how many partitions a sort needs.
 
 use wcol_exec::kernels::sort::DEFAULT_SORT_BYTE_BUDGET;
 
-/// Refuse plans whose estimated sort working set exceeds aggregate partition memory.
-pub fn refuse_if_exceeds_sort_capacity(
-    estimated_sort_bytes: u64,
-    partitions: u32,
-    safety_margin: f64,
-) -> Result<(), String> {
-    if partitions == 0 {
-        return Err("range sort requires at least one partition".into());
-    }
-    let budget = (partitions as u64).saturating_mul(DEFAULT_SORT_BYTE_BUDGET as u64);
-    let allowed = ((budget as f64) * safety_margin) as u64;
-    if estimated_sort_bytes > allowed {
-        return Err(format!(
-            "estimated sort working set {estimated_sort_bytes} bytes exceeds allowed {allowed} \
-             (partitions={partitions}, per-partition budget={DEFAULT_SORT_BYTE_BUDGET})"
-        ));
-    }
-    Ok(())
-}
+/// The estimated bytes planned for each partition: nine tenths of what its sort may hold, as
+/// partitions are not even.
+const PARTITION_BYTES: u64 = DEFAULT_SORT_BYTE_BUDGET as u64 / 10 * 9;
 
-/// Partition count from estimated bytes and per-partition sort budget.
-pub fn partition_count_for_sort(estimated_sort_bytes: u64, max_partitions: u32) -> u32 {
-    let max_partitions = max_partitions.max(1);
-    let needed = estimated_sort_bytes
-        .max(1)
-        .div_ceil(DEFAULT_SORT_BYTE_BUDGET as u64) as u32;
-    needed.clamp(2, max_partitions)
+/// The partitions, two or more, that hold `estimated_bytes` of rows to sort; `None` if that
+/// takes more than `most`.
+pub fn sort_partitions(estimated_bytes: u64, most: u32) -> Option<u32> {
+    let needed = estimated_bytes.div_ceil(PARTITION_BYTES).max(2);
+    u32::try_from(needed).ok().filter(|&needed| needed <= most)
 }
 
 #[cfg(test)]
@@ -36,9 +18,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn refuses_when_estimate_exceeds_capacity() {
-        let err = refuse_if_exceeds_sort_capacity(DEFAULT_SORT_BYTE_BUDGET as u64 * 200, 100, 0.9)
-            .unwrap_err();
-        assert!(err.contains("exceeds allowed"));
+    fn a_sort_takes_one_more_partition_until_there_are_no_more() {
+        assert_eq!(sort_partitions(0, 128), Some(2));
+        for partitions in 2..=128 {
+            let full = u64::from(partitions) * PARTITION_BYTES;
+            assert_eq!(sort_partitions(full, 128), Some(partitions));
+            let next = Some(partitions + 1).filter(|&next| next <= 128);
+            assert_eq!(sort_partitions(full + 1, 128), next);
+        }
+        assert_eq!(sort_partitions(u64::MAX, 128), None);
     }
 }

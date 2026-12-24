@@ -5,7 +5,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 import { coloOnce } from "../colo.ts";
-import { errorReceipt, type ErrorReceipt } from "../../../src/runtime/error-class.ts";
+import { errorReceipt, WcolError, type ErrorReceipt } from "../../../src/runtime/error-class.ts";
 import type { ResidentGraph, ResidentMemoryStats } from "../../../src/runtime/host/resident-graph.ts";
 import {
   abortHashAttemptOnNode,
@@ -14,7 +14,6 @@ import {
   completeScanOnNode,
   prepareReducerOnNode,
   sealReducerOnNode,
-  waitConsumeReadyOnNode,
 } from "./reducer.ts";
 import { runResidentTaskOnNode, runConcatTaskOnNode, runParquetShardTaskOnNode } from "./run.ts";
 import { runTaskOnNode } from "./scan.ts";
@@ -28,8 +27,10 @@ import {
   prepareNodeSession,
   releaseIfOwner,
   releaseNodeSession,
+  sameAttemptGraph,
   sameNodeAttempt,
   touchNodeLease,
+  type AttemptGraph,
   type NodeExecution,
   type NodeSessionLease,
   type SessionEnd,
@@ -44,6 +45,7 @@ import {
   type GraphTaskEnv,
   type HashAttemptParams,
   type HashIngressHolder,
+  type HashSessionParams,
   type PrepareReducerParams,
   type ReducerPlacementFacts,
   type RunTaskParams,
@@ -60,7 +62,7 @@ export {
   prepareNodeSession,
   releaseNodeSession,
 } from "./session.ts";
-export { r2Bucket } from "./program.ts";
+export { r2Bucket, sourceBucket } from "./program.ts";
 export type {
   GraphJobSource,
   GraphTaskEnv,
@@ -179,7 +181,7 @@ export class WcolNode extends DurableObject {
   }
 
   /** A node runs one execution at a time: wait for the current one, then claim. */
-  private async claim(params: { jobId: string; executionAttempt: number; deployId?: string }): Promise<NodeExecution> {
+  private async claim(params: { jobId: string; executionAttempt: number; step?: number; deployId?: string }): Promise<NodeExecution> {
     this.resetIfStale(params.deployId);
     this.refuseSuperseded(params);
     await this.whenReady(() => this.execution === null || attemptSuperseded(this.aborted, this.execution, params), NODE_CLAIM_WAIT_MS);
@@ -197,20 +199,37 @@ export class WcolNode extends DurableObject {
   }
 
   /**
-   * Scans start alongside reducer setup, so an edge can arrive before this attempt's
-   * reducer is prepared. Wait for the session instead of refusing; an attempt that already
-   * ended here will not come back.
+   * Scans start alongside reducer setup, so an edge can arrive before its graph's reducer is
+   * prepared here, when this node may still hold or remember a step before it. Wait for the
+   * session instead of refusing; a graph whose task already ended here will not come back.
+   * `use` starts in the same turn as the last check, so the session cannot end between them.
    */
-  private async awaitSession(params: { jobId: string; executionAttempt: number }): Promise<void> {
+  private async withSession<T>(params: AttemptGraph, use: () => T | Promise<T>): Promise<T> {
+    await this.refuseLostSession(params);
     await this.whenReady(
       () =>
-        (this.execution !== null && sameNodeAttempt(this.execution, params) && this.hashIngress.session !== null) ||
-        (this.lastEnd !== null && sameNodeAttempt(this.lastEnd, params)) ||
+        (this.execution !== null && sameAttemptGraph(this.execution, params) && this.hashIngress.session !== null) ||
+        (this.lastEnd !== null && sameAttemptGraph(this.lastEnd, params)) ||
         attemptSuperseded(this.aborted, this.execution, params),
       NODE_CLAIM_WAIT_MS,
     );
     this.refuseSuperseded(params);
     this.requireActive(params);
+    return use();
+  }
+
+  /**
+   * If this object's instance was replaced after it was prepared, the session went with it, and
+   * nobody prepares an attempt's object twice: an edge would wait here for nothing. A claim arms
+   * the lease alarm, and storage outlives the instance, so an alarm found before this instance's
+   * first claim is an earlier one's.
+   */
+  private async refuseLostSession(params: { jobId: string; executionAttempt: number }): Promise<void> {
+    const claimed = () => this.execution !== null || this.lastEnd !== null;
+    if (claimed()) return;
+    const armed = await this.nodeState.storage.getAlarm();
+    if (armed === null || claimed()) return;
+    throw new WcolError("retryable", `this node object restarted and lost its session of ${params.jobId} attempt ${params.executionAttempt}`);
   }
 
   private refuseSuperseded(params: { jobId: string; executionAttempt: number }): void {
@@ -252,7 +271,7 @@ export class WcolNode extends DurableObject {
     releaseHashIngress(this.hashIngress);
     if (!this.residentKMeans) releaseNodeSession(this.sessionLease);
     if (this.residentKMeans) void this.nodeState.storage.setAlarm(this.residentKMeans.expiresAt).catch(() => undefined);
-    else void this.nodeState.storage.deleteAlarm().catch(() => undefined);
+    else void this.disarm();
     this.stateChanged();
   }
 
@@ -269,24 +288,27 @@ export class WcolNode extends DurableObject {
   private readonly background = (write: Promise<unknown>): void => this.nodeState.waitUntil(write);
 
   /**
-   * The lease alarm only backstops a hung node. `allowUnconfirmed` lets the RPC reply
-   * without waiting for that storage write to be confirmed (the output gate).
+   * The lease alarm only backstops a hung node. `allowUnconfirmed` lets an RPC reply without
+   * waiting for these storage writes to be confirmed (the output gate). Without it on the
+   * delete, a finished reducer's answer to its seal waits on any write of the object that is
+   * stuck, and is lost when the platform resets the object for that write.
    */
   private async arm(execution: NodeExecution): Promise<void> {
     await this.nodeState.storage.setAlarm(execution.expiresAt, { allowUnconfirmed: true });
   }
 
-  private requireActive(params: { jobId: string; executionAttempt: number }): void {
-    if (!this.execution || !sameNodeAttempt(this.execution, params)) {
-      const current = this.execution
-        ? `current id ${this.execution.id} job ${this.execution.jobId} attempt ${this.execution.executionAttempt}`
-        : "no current execution";
+  private async disarm(): Promise<void> {
+    await this.nodeState.storage.deleteAlarm({ allowUnconfirmed: true }).catch(() => undefined);
+  }
+
+  private requireActive(params: AttemptGraph): void {
+    if (!this.execution || !sameAttemptGraph(this.execution, params)) {
+      const named = (graph: AttemptGraph) => `job ${graph.jobId} attempt ${graph.executionAttempt} step ${graph.step ?? "none"}`;
+      const current = this.execution ? `current id ${this.execution.id} ${named(this.execution)}` : "no current execution";
       const last = this.lastEnd
-        ? `last end id ${this.lastEnd.id} job ${this.lastEnd.jobId} attempt ${this.lastEnd.executionAttempt} reason ${this.lastEnd.reason}`
+        ? `last end id ${this.lastEnd.id} ${named(this.lastEnd)} reason ${this.lastEnd.reason}`
         : "no prior end";
-      throw new Error(
-        `hash attempt is not the active node session; rpc job ${params.jobId} attempt ${params.executionAttempt}; ${current}; ${last}`,
-      );
+      throw new Error(`hash attempt is not the active node session; rpc ${named(params)}; ${current}; ${last}`);
     }
     touchNodeLease(this.execution);
   }
@@ -395,7 +417,7 @@ export class WcolNode extends DurableObject {
     const session = this.residentKMeans;
     if (!session || session.jobId !== params.jobId || session.attempt !== params.executionAttempt || session.sessionId !== params.sessionId) return;
     await this.dropResidentKMeans();
-    if (!this.execution && !this.residentKMeans) await this.nodeState.storage.deleteAlarm().catch(() => undefined);
+    if (!this.execution && !this.residentKMeans) await this.disarm();
   }
 
   private async dropResidentKMeans(): Promise<void> {
@@ -484,29 +506,22 @@ export class WcolNode extends DurableObject {
 
   async acceptScanEdge(params: AcceptScanEdgeParams) {
     try {
-      await this.awaitSession(params);
-      return await acceptScanEdgeOnNode(this.hashIngress, params);
+      return await this.withSession(params, () => acceptScanEdgeOnNode(this.hashIngress, params));
     } catch (error) {
       refuseScanEdge(params.stream);
       throw error;
     }
   }
 
-  async waitConsumeReady(params: HashAttemptParams) {
-    await this.awaitSession(params);
-    return waitConsumeReadyOnNode(this.hashIngress, params);
+  async completeScan(params: HashSessionParams) {
+    return this.withSession(params, () => completeScanOnNode(this.hashIngress, params));
   }
 
-  async completeScan(params: HashAttemptParams) {
-    await this.awaitSession(params);
-    completeScanOnNode(this.hashIngress, params);
-  }
-
-  async sealReducer(params: HashAttemptParams) {
+  async sealReducer(params: HashSessionParams) {
     // Once every port has reached EOF the reducer finishes and releases before
     // the coordinator's seal arrives. Its result or failure is on the body
-    // stream, so a late seal for that same attempt has nothing left to do.
-    if (!this.execution && this.lastEnd?.reason === "stream settled" && sameNodeAttempt(this.lastEnd, params)) return;
+    // stream, so a late seal for that same graph has nothing left to do.
+    if (!this.execution && this.lastEnd?.reason === "stream settled" && sameAttemptGraph(this.lastEnd, params)) return;
     this.requireActive(params);
     sealReducerOnNode(this.hashIngress, params);
   }
@@ -525,10 +540,10 @@ export class WcolNode extends DurableObject {
       this.releaseOwned(this.execution.id, "abortHashAttempt");
     }
     else if (this.residentKMeans) await this.nodeState.storage.setAlarm(this.residentKMeans.expiresAt).catch(() => undefined);
-    else await this.nodeState.storage.deleteAlarm().catch(() => undefined);
+    else await this.disarm();
     if (this.residentKMeans?.jobId === params.jobId && this.residentKMeans.attempt === params.executionAttempt) {
       await this.dropResidentKMeans();
-      if (!this.execution && !this.residentKMeans) await this.nodeState.storage.deleteAlarm().catch(() => undefined);
+      if (!this.execution && !this.residentKMeans) await this.disarm();
     }
     return this.failure;
   }
@@ -541,7 +556,7 @@ export class WcolNode extends DurableObject {
         return;
       }
       await this.dropResidentKMeans();
-      if (!this.execution && !this.residentKMeans) await this.nodeState.storage.deleteAlarm().catch(() => undefined);
+      if (!this.execution && !this.residentKMeans) await this.disarm();
       return;
     }
     if (!nodeLeaseExpired(execution)) {
@@ -556,7 +571,7 @@ export class WcolNode extends DurableObject {
     this.releaseOwned(execution.id, "lease expired");
     if (this.residentKMeans?.jobId === execution.jobId && this.residentKMeans.attempt === execution.executionAttempt) {
       await this.dropResidentKMeans();
-      if (!this.execution && !this.residentKMeans) await this.nodeState.storage.deleteAlarm().catch(() => undefined);
+      if (!this.execution && !this.residentKMeans) await this.disarm();
     }
   }
 
@@ -568,7 +583,7 @@ export class WcolNode extends DurableObject {
     } catch {
       tablesBefore = -2;
     }
-    await this.nodeState.storage.deleteAlarm().catch(() => undefined);
+    await this.disarm();
     await this.dropResidentKMeans();
     await this.nodeState.storage.deleteAll();
     this.execution = null;

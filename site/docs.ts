@@ -3,24 +3,26 @@
 import fs from "node:fs";
 import path from "node:path";
 import { Lexer, Parser, Renderer, type Token, type Tokens } from "marked";
-import { escaped, sqlHtml } from "../src/browser/highlight.ts";
+import { escaped, shellHtml, sqlHtml } from "../src/browser/highlight.ts";
 import { contents, type Entry } from "./contents.ts";
 import { featureTable } from "./features.ts";
-import { GITHUB, MAIN, RELEASE, snippet } from "./pages.ts";
+import { codeBox, GITHUB, MAIN, RELEASE, snippet } from "./pages.ts";
+import { queryIn } from "./samples.ts";
 import type { Page } from "./walkthroughs/index.ts";
 
 export const DOCS = path.join(import.meta.dirname, "../docs");
 
 /** The files, in reading order, and what each is about. */
 const FILES = {
-  install: "get the program for Linux, Mac or Windows, and check that it works.",
-  command: "query a file, read the answer, and set the memory and threads.",
-  queries: "a tour of the SQL that runs, what to write in place of what does not, and the differences from DuckDB.",
-  sql: "every rule, and the types of columns.",
-  browser: "query files in a web page of your own.",
-  deploy: "from nothing to a first query, what it creates, and how to remove it.",
-  "job-api": "send queries over HTTP, follow them, and handle errors.",
-  transform: "turn files into other files: filter, group, sort and split them.",
+  install: "Get the program for Linux, Mac or Windows, and check that it works.",
+  command: "Query a file, read the answer, and set the memory and threads.",
+  queries: "A tour of the SQL that runs, what to write in place of what does not, and the differences from DuckDB.",
+  sql: "Every rule, and the types of columns.",
+  python: "Query files from Python, and load the answers into Polars or pandas.",
+  browser: "Query files in a web page of your own.",
+  deploy: "From nothing to a first query, what it creates, and how to remove it.",
+  "job-api": "Send queries over HTTP, follow them, and handle errors.",
+  transform: "Turn files into other files: filter, group, sort and split them.",
 } as const;
 
 type Name = keyof typeof FILES;
@@ -39,19 +41,59 @@ function siteLink(href: string): string {
   return href.startsWith("#") ? href : new URL(href, `${MAIN}/docs/`).href;
 }
 
-/** Code to copy has a copy button, and what a command prints has none. */
-function codeHtml(text: string, language = ""): string {
-  if (language === "json" || language === "text") return `<pre><code>${escaped(text)}</code></pre>`;
-  if (language === "sh") return snippet(text);
-  return snippet(text, language === "sql" ? sqlHtml : escaped);
+/** What a sample is, or where it runs. */
+const LABELS: Readonly<Record<string, string>> = { sql: "SQL", sh: "Terminal", powershell: "PowerShell", js: "Node.js", python: "Python", html: "Your web page", toml: "Settings" };
+
+function labelOf(code: string, language: string): string {
+  if (language === "sh" && /\bwrangler\b|\bWCOL_|run deploy\b/.test(code)) return "Your Cloudflare account";
+  const label = LABELS[language];
+  if (!label) throw new Error(`a sample is in ${language || "no language"}: say what that is in site/docs.ts`);
+  return label;
+}
+
+const PAINT: Readonly<Record<string, (code: string) => string>> = { sql: sqlHtml, sh: shellHtml };
+
+/** The line under a sample that runs, where run.ts says how a run went. The first on a page says what the button does. */
+const NOTE = `<p class="note" role="status"></p>`;
+const FIRST_NOTE = `<p class="note" role="status">Run answers this query in your browser, from the sample file. You can change the query first.</p>`;
+
+/** A sample's box, with `printed`, its answer's HTML, under it. One whose query the browser can run has it marked for run.ts. */
+function sampleHtml(code: string, language: string, printed: string): string {
+  const painted = (PAINT[language] ?? escaped)(code);
+  const answer = printed && `<div class="answer">${printed}</div>`;
+  const query = queryIn(code, language);
+  if (!query) return codeBox(labelOf(code, language), painted, answer);
+  const sql = sqlHtml(query.sql);
+  if (!painted.includes(sql) || !answer) throw new Error(`a sample's query is not as written in its code, or has no answer under it: ${code}`);
+  const marked = painted.replace(sql, () => `<code class="sql" data-options='${JSON.stringify(query.options)}'>${sql}</code>`);
+  return codeBox(labelOf(code, language), marked, answer + NOTE);
+}
+
+/** A sample, and what it printed. */
+type Sample = Tokens.Code & { readonly printed?: Token };
+
+const isPrinted = (token: Token): boolean => token.type === "table" || (token.type === "code" && ["json", "text"].includes((token as Tokens.Code).lang ?? ""));
+
+/** `tokens` without the space between them, each sample with the answer right under it. */
+function withAnswers(tokens: readonly Token[]): Token[] {
+  const written = tokens.filter(({ type }) => type !== "space");
+  const isAnswer = (at: number) => isPrinted(written[at]!) && written[at - 1]?.type === "code" && !isPrinted(written[at - 1]!);
+  return written.flatMap((token, at) => {
+    if (isAnswer(at)) return [];
+    return token.type === "code" && at + 1 < written.length && isAnswer(at + 1) ? [{ ...token, printed: written[at + 1] }] : [token];
+  });
 }
 
 class SiteRenderer extends Renderer {
   override heading({ depth, text, tokens }: Tokens.Heading): string {
     return `<h${depth} id="${idOf(text)}">${this.parser.parseInline(tokens)}</h${depth}>\n`;
   }
-  override code({ text, lang }: Tokens.Code): string {
-    return `${codeHtml(text, lang)}\n`;
+  override code({ text, lang = "", printed }: Sample): string {
+    if (lang === "json" || lang === "text") return `<pre><code>${escaped(text)}</code></pre>`;
+    return `${sampleHtml(text, lang, printed ? this.parser.parse([printed]) : "")}\n`;
+  }
+  override codespan({ text }: Tokens.Codespan): string {
+    return `<code${text.length < 22 ? ' class="short"' : ""}>${escaped(text)}</code>`;
   }
   override table(token: Tokens.Table): string {
     return `<div class="scroll">${super.table(token)}</div>\n`;
@@ -61,7 +103,7 @@ class SiteRenderer extends Renderer {
   }
 }
 
-const html = (tokens: Token[]): string => Parser.parse(tokens, { renderer: new SiteRenderer() });
+const html = (tokens: Token[]): string => Parser.parse(withAnswers(tokens), { renderer: new SiteRenderer() });
 
 const isHeading = (token: Token): token is Tokens.Heading => token.type === "heading";
 
@@ -79,7 +121,7 @@ function readDoc(name: Name): Doc {
 /** The commands at the top of the install page, which the home page shows too. */
 export const quickstart = (): string => {
   const commands = readDoc("install").intro.find((token) => token.type === "code") as Tokens.Code;
-  return codeHtml(commands.text, commands.lang);
+  return snippet(commands.text);
 };
 
 const partEntry = ([heading]: Token[]): Entry => {
@@ -93,8 +135,8 @@ const INDEX = { route: "/docs/", title: "Docs" };
 function indexPage(docs: readonly (Doc & { readonly name: Name })[]): string {
   return `<h1>${INDEX.title}</h1>
 <p>WCOL answers SQL queries over Parquet files. Start with <a href="${routeOf("install")}">installing it</a>, or try it in the <a href="/playground/">playground</a> first.</p>
-<ul>
-${docs.map(({ name, title }) => `<li><a href="${routeOf(name)}">${title}</a>: ${FILES[name]}</li>`).join("\n")}
+<ul class="pages">
+${docs.map(({ name, title }) => `<li><a href="${routeOf(name)}">${title}</a> <span>${FILES[name]}</span></li>`).join("\n")}
 </ul>
 
 <section>
@@ -120,7 +162,7 @@ export function docsPages(): readonly Page[] {
     ...docs.map(({ name, title, intro, parts }) => ({
       route: routeOf(name),
       title,
-      body: [html(intro), ...parts.map((part) => `<section>\n${html(part)}</section>\n`)].join(""),
+      body: [html(intro).replace("</h1>", `</h1>\n<p class="lead">${FILES[name]}</p>`), ...parts.map((part) => `<section>\n${html(part)}</section>\n`)].join("").replace(NOTE, FIRST_NOTE),
       parts: parts.map(partEntry),
     })),
   ];
@@ -129,6 +171,7 @@ export function docsPages(): readonly Page[] {
     route,
     title,
     body: `<link rel="stylesheet" href="/docs.css">
+<script type="module" src="/run.js"></script>
 ${contents("Contents", all.map((page, other) => (other === at ? { ...page, href: route, current: true } : { href: page.route, title: page.title })))}
 ${body}
 <nav class="neighbours" aria-label="Previous and next page">${neighbour(at - 1, "prev")}${neighbour(at + 1, "next")}</nav>`,

@@ -2,14 +2,15 @@
 //! (`wcol-nodejs`) and the Python extension module (`wcol-python`). They take the same tables,
 //! options and defaults, and tell failures apart by the same codes.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::available_parallelism;
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_plan::plan::job::source_type;
+use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
-use crate::native_job::default_scans;
-use crate::query::{Limits, Table};
+use crate::query::{Table, Tables};
 use crate::run_native::Threads;
 use crate::usable_memory::usable_memory;
 
@@ -23,45 +24,74 @@ pub fn code(class: ErrorClass) -> &'static str {
     }
 }
 
-/// Table `name` of `files`, whose integer columns hold what `types` names ([`source_type`]).
-pub fn table<'a>(
-    name: &str,
-    files: Vec<PathBuf>,
-    types: impl IntoIterator<Item = (&'a String, &'a String)>,
-) -> WcolResult<Table> {
+/// A query's threads: `asked` of them, or one for each core.
+pub fn threads(asked: Option<usize>) -> Threads {
+    let cores = || available_parallelism().map_or(1, usize::from);
+    Threads::new(asked.unwrap_or_else(cores))
+}
+
+/// One of `parts` parts of the memory that the process may use: a query's, if it is not told, as
+/// it shares that with a program and with other queries.
+pub fn part_of_memory(parts: u64) -> WcolResult<u64> {
+    let unknown = || {
+        let why = "cannot read the machine's memory: give `memory`";
+        WcolError::new(ErrorClass::BadInput, why)
+    };
+    Ok(usable_memory().ok_or_else(unknown)? / parts)
+}
+
+/// A table as a program names it: its name, its files, and what its columns hold, by theirs
+/// ([`source_type`]).
+pub type Named = (String, Vec<PathBuf>, BTreeMap<String, String>);
+
+/// Tables that queries read one after the other, their files open in between. A query opens them
+/// on its own thread, unless one before it did and their files are still the same.
+pub struct Connection {
+    named: Vec<Named>,
+    open: Mutex<Option<Arc<Tables>>>,
+}
+
+impl Connection {
+    pub fn new(named: Vec<Named>) -> Self {
+        Self {
+            named,
+            open: Mutex::new(None),
+        }
+    }
+
+    /// Its tables as they are now.
+    pub fn tables(&self) -> WcolResult<Arc<Tables>> {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(tables) = open.as_ref().filter(|tables| tables.current()) {
+            return Ok(Arc::clone(tables));
+        }
+        // Let go first, so that a failure leaves nothing of the old files.
+        *open = None;
+        let tables = self.named.iter().map(table);
+        let tables = Tables::open(tables.collect::<WcolResult<_>>()?)?;
+        Ok(Arc::clone(open.insert(Arc::new(tables))))
+    }
+
+    /// Close its files, once the queries that read them have ended.
+    pub fn close(&self) {
+        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+fn table((name, files, types): &Named) -> WcolResult<Table> {
     let typed = |(column, ty): (&String, &String)| {
         let unknown = || {
-            let why = format!("{name}.types.{column} must be DATE or TIMESTAMP_S");
+            let why = format!("{name}.types.{column} must be {SOURCE_TYPES}");
             WcolError::new(ErrorClass::BadInput, why)
         };
         Ok((column.clone(), source_type(ty).ok_or_else(unknown)?))
     };
     Ok(Table {
-        name: name.into(),
-        files,
-        types: types.into_iter().map(typed).collect::<WcolResult<_>>()?,
+        name: name.clone(),
+        files: files.clone(),
+        types: types.iter().map(typed).collect::<WcolResult<_>>()?,
+        uncut: false,
     })
-}
-
-/// How a query runs: on `threads`, or one for each core, and within `memory` bytes, or one of so
-/// many `parts` of what the process may use, which it shares with a program and other queries.
-pub fn limits(
-    threads: Option<usize>,
-    memory: Option<u64>,
-    parts: u64,
-) -> WcolResult<(Threads, Limits)> {
-    let cores = || available_parallelism().map_or(1, usize::from);
-    let threads = Threads::new(threads.unwrap_or_else(cores));
-    let unknown = || {
-        let why = "cannot read the machine's memory: give `memory`";
-        WcolError::new(ErrorClass::BadInput, why)
-    };
-    let memory = match memory {
-        Some(bytes) => bytes,
-        None => usable_memory().ok_or_else(unknown)? / parts,
-    };
-    let scans = default_scans(threads.workers);
-    Ok((threads, Limits { scans, memory }))
 }
 
 /// Whether the CPU and the OS run x86-64-v3, which the packages are built for: a package asks

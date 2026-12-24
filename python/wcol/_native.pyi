@@ -8,7 +8,8 @@ class WcolError(Exception):
 
     - `WCOL_REFUSED`: WCOL does not run this SQL, or not within this memory.
     - `WCOL_BAD_INPUT`: a file or column that is not there, or data that is not valid.
-    - `WCOL_RETRYABLE`: the machine failed it, such as a full disk: it may work another time.
+    - `WCOL_RETRYABLE`: the machine failed it, such as a full disk, or a file was written to
+      meanwhile: it may work another time.
     - `WCOL_CLOSED`: the connection was closed before this query was read.
     - `WCOL_BUG`: a fault in WCOL.
     """

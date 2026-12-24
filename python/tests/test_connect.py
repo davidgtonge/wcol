@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 import wcol
 from matrix import HITS, TINY, TYPES
-from process import assert_quiet, threads
+from process import assert_quiet, parquet_files, threads, within
 
 COUNT = "SELECT COUNT(*) AS n FROM t"
 LONG = "SELECT WatchID, URL, Title, Referer FROM t"
@@ -82,7 +82,7 @@ def test_it_takes_no_query_once_it_is_closed():
         with pytest.raises(wcol.WcolError, match="^The connection is closed.$") as raised:
             list(answer)
         assert raised.value.code == "WCOL_CLOSED"
-    # The one being read is read to its end.
+    # The one being read is read to its end, and then the files close.
     assert sum(1 for _ in reading) == 499_999
     db.close()
     assert_quiet(idle)
@@ -98,6 +98,47 @@ def test_a_query_that_waits_as_the_connection_closes_still_runs():
         db.close()
         rows.close()
         assert waiting.result(20) == [{"n": 500_000}]
+    assert not parquet_files()
+
+
+def test_its_files_stay_open_between_queries_and_no_thread_does():
+    idle = threads()
+    db = wcol.connect({"t": HITS, "u": [TINY, TINY]})
+    assert not parquet_files()
+    assert list(db.query(COUNT)) == [{"n": 500_000}]
+    assert parquet_files() in (3, None)
+    assert within(5, lambda: threads() <= idle)
+    db.close()
+    assert not parquet_files()
+    # One that is forgotten open closes them too.
+    list(wcol.connect({"t": TINY}).query(COUNT))
+    assert not parquet_files()
+
+
+def test_a_query_that_failed_holds_no_file():
+    answer = wcol.query({"t": TINY}, "SELECT nope FROM t")
+    with pytest.raises(wcol.WcolError):
+        list(answer)
+    assert not parquet_files()
+    with wcol.connect({"t": TINY}) as db:
+        with pytest.raises(wcol.WcolError):
+            list(db.query("SELECT nope FROM t"))
+        assert not parquet_files()
+        assert len(list(db.query("SELECT * FROM t"))) > 0
+
+
+def test_a_file_written_to_while_a_query_reads_it_fails_the_query(tmp_path):
+    path = tmp_path / "read.parquet"
+    shutil.copyfile(HITS, path)
+    with wcol.connect({"t": path}) as db:
+        for answer in (db.query(LONG), wcol.query({"t": path}, LONG)):
+            rows = iter(answer)
+            next(rows)
+            # The bytes it had, which no query can know.
+            path.write_bytes(HITS.read_bytes())
+            with pytest.raises(wcol.WcolError, match="written to while") as raised:
+                list(rows)
+            assert raised.value.code == "WCOL_RETRYABLE"
 
 
 def test_a_query_reads_the_files_as_they_are_when_it_starts(tmp_path):

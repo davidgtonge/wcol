@@ -11,21 +11,15 @@
 // The shared contract above covers each `unsafe extern "C"` export.
 #![allow(clippy::missing_safety_doc)]
 
-use super::memory::{bytes_at, clear_last_error, set_last_error, FfiSymbol};
+use super::memory::{bytes_at, clear_last_error, fail, FfiSymbol};
 use std::cell::RefCell;
 
-use crate::kernels::kmeans::{IterativeKernel, KMeansConfig, KMeansKernel};
+use crate::kernels::kmeans::{standardize, KMeansConfig, KMeansKernel};
 
 use wcol_data::error::{ErrorClass, WcolError};
 
-/// Record `error`, a bare message a bug, and answer the failure.
-fn fail(error: impl Into<WcolError>) -> u32 {
-    set_last_error(error.into());
-    0
-}
-
 use crate::kernels::kmeans::wire::{
-    decode_kmeans_moments, encode_kmeans_moments, encode_kmeans_normalization, kmeans_normalization,
+    decode_kmeans_moments, encode_kmeans_moments, encode_kmeans_normalization,
 };
 
 thread_local! {
@@ -96,19 +90,8 @@ pub unsafe extern "C" fn wcol_iterative_kmeans_prepare(
             "K-means initialization sample is empty",
         ));
     }
-    let (means, scales) = kmeans_normalization(&moments);
-    let normalized: Vec<f32> = sample
-        .chunks_exact(dims)
-        .flat_map(|row| {
-            row.iter().enumerate().map(|(column, value)| {
-                if value.is_nan() || scales[column] == 0.0 {
-                    0.0
-                } else {
-                    ((value - means[column]) / scales[column]) as f32
-                }
-            })
-        })
-        .collect();
+    let (means, scales) = moments.normalization();
+    let normalized = standardize(&sample, &means, &scales);
     let kernel = KMeansKernel {
         config: KMeansConfig {
             clusters: clusters as usize,

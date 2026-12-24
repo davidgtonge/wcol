@@ -226,27 +226,6 @@ fn window_tasks_scale_with_rows_and_bytes() {
     assert_eq!(window_task_count(100_000_000, 100, &shared), 16);
 }
 
-/// An exchange is skipped after a producer laid out as it would lay out its output, and only
-/// then: the same keys in the same order, the same hash, and the same partitions.
-#[test]
-fn an_exchange_is_skipped_only_after_its_own_partitioning() {
-    let exchange = Exchange {
-        partitioning: Partitioning::by(vec![3, 1], 8),
-        payload: Payload::Rows,
-    };
-    assert!(exchange.skipped_after(Some(&Partitioning::by(vec![3, 1], 8))));
-    assert!(!exchange.skipped_after(None));
-    assert!(!exchange.skipped_after(Some(&Partitioning::by(vec![1, 3], 8))));
-    assert!(!exchange.skipped_after(Some(&Partitioning::by(vec![3], 8))));
-    assert!(!exchange.skipped_after(Some(&Partitioning::by(vec![3, 1], 4))));
-    // A partials exchange on the same keys lays its groups out as rows would be laid out.
-    let partials = Exchange {
-        partitioning: Partitioning::of_partials(&[3, 1], HashKeys::Groups, 8),
-        payload: Payload::Partials,
-    };
-    assert!(partials.skipped_after(Some(&exchange.partitioning)));
-}
-
 /// An aggregate's partitioning keys its partials as `hash_exchange_for` said, and sends rows
 /// by those same columns: its group's, then a COUNT(DISTINCT)'s value.
 #[test]
@@ -270,33 +249,4 @@ fn an_aggregate_s_partitioning_keeps_how_it_routes() {
     let value = Partitioning::of_partials(&[], HashKeys::GroupsAndValue(5), 4);
     assert_eq!(value.keys, vec![5]);
     assert_eq!(value.partial_keys(&[]), HashKeys::GroupsAndValue(5));
-}
-
-/// A shape's exchange: partials to an aggregate's reducers, rows to window tasks, none for a
-/// gather.
-#[test]
-fn a_shape_names_the_exchange_after_its_scans() {
-    let shared = vec![row_number(8, vec![1, 0]), row_number(9, vec![0])];
-    let windows = windowed(shared, &native_fixed());
-    assert_eq!(
-        windows.exchange(),
-        Some(Exchange {
-            partitioning: Partitioning::by(vec![0], 4),
-            payload: Payload::Rows,
-        })
-    );
-    let gathered = windowed(vec![row_number(8, vec![])], &native_fixed());
-    assert_eq!(gathered.exchange(), None);
-    let plan = placed(
-        lower_to_physical(
-            &grouped_distinct(vec![0], false),
-            &million_row_keys(),
-            &nodes(1),
-            &native_fixed(),
-        )
-        .unwrap(),
-    );
-    let exchange = plan.shape.exchange().expect("a hash aggregate");
-    assert_eq!(exchange.payload, Payload::Partials);
-    assert_eq!(exchange.partitioning, Partitioning::by(vec![0], 4));
 }

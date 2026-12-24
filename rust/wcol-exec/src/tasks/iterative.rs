@@ -1,7 +1,7 @@
 //! Resident sink of a planned graph. Typed batches stay in the graph's Wasm instance.
 
 use crate::kernels::kmeans::{
-    wire, FeatureMoments, IterativeKernel, KMeansConfig, KMeansKernel, KMeansResident,
+    standardize, wire, FeatureMoments, KMeansConfig, KMeansKernel, KMeansResident,
 };
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, WcolColumn};
@@ -100,41 +100,14 @@ impl ResidentExec {
                 continue;
             }
             for column in view.columns {
-                let value = match column {
-                    WcolColumn::I64 { values, nulls, .. } => {
-                        if nulls[row] == 0 {
-                            f64::NAN
-                        } else {
-                            values.get(row) as f64
-                        }
+                let value = match (column, column.entry(row)?) {
+                    // A text column is refused even where its row is NULL.
+                    (WcolColumn::Utf8 { .. }, _) | (_, Some(Entry::Bytes(_))) => {
+                        return Err("resident features must be numeric".into())
                     }
-                    WcolColumn::F64 { values, nulls, .. } => {
-                        if nulls[row] == 0 {
-                            f64::NAN
-                        } else {
-                            values.get(row)
-                        }
-                    }
-                    WcolColumn::DictId {
-                        ids,
-                        nulls,
-                        dictionary,
-                        ..
-                    } => {
-                        if nulls[row] == 0 {
-                            f64::NAN
-                        } else {
-                            let entry = dictionary.as_entries().get(ids[row] as usize);
-                            match entry.ok_or("resident dictionary id out of range")? {
-                                Entry::Int(value) => value as f64,
-                                Entry::Float(value) => value,
-                                Entry::Bytes(_) => {
-                                    return Err("resident features must be numeric".into())
-                                }
-                            }
-                        }
-                    }
-                    _ => return Err("resident features must be numeric".into()),
+                    (_, None) => f64::NAN,
+                    (_, Some(Entry::Int(value))) => value as f64,
+                    (_, Some(Entry::Float(value))) => value,
                 };
                 if value.is_infinite() {
                     return Err("resident feature is infinite".into());
@@ -215,21 +188,9 @@ impl ResidentExec {
                     .ok_or("resident feature size overflow")?;
                 check_memory_limit(peak, self.memory_limit)?;
                 self.normalize_peak = self.normalize_peak.max(peak);
-                let values = raw
-                    .iter()
-                    .enumerate()
-                    .map(|(index, value)| {
-                        let column = index % dims;
-                        if value.is_nan() || scales[column] == 0.0 {
-                            0.0
-                        } else {
-                            ((value - means[column]) / scales[column]) as f32
-                        }
-                    })
-                    .collect();
                 let resident = self
                     .kernel
-                    .load_owned(values, dims)
+                    .load_owned(standardize(raw, &means, &scales), dims)
                     .map_err(|e| format!("resident normalization: {e:?}"))?;
                 self.data = Data::Normalized(resident);
             }
@@ -263,7 +224,7 @@ impl ResidentExec {
                     .map_err(|e| format!("resident state: {e:?}"))?;
                 let partial = self
                     .kernel
-                    .compute(resident, &state, 0)
+                    .compute(resident, &state)
                     .map_err(|e| format!("resident round: {e:?}"))?;
                 self.response = self
                     .kernel

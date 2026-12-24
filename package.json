@@ -10,8 +10,8 @@
     "build:wasm": "npm run build:node-wasm && npm run build:coordinator-wasm",
     "build:node-wasm": "node scripts/build-split-wasm.mjs node",
     "build:node-wasm:gzip": "node scripts/build-split-wasm.mjs node gzip",
-    "build:node-wasm:zstd": "node scripts/build-split-wasm.mjs node zstd",
     "build:coordinator-wasm": "node scripts/build-split-wasm.mjs coordinator",
+    "build:wasm:iceberg": "npm run build:node-wasm && node scripts/build-split-wasm.mjs coordinator iceberg",
     "build:workers": "tsx scripts/build-workers.ts",
     "build:browser": "tsx scripts/build-browser.ts",
     "serve:browser": "tsx scripts/serve-browser.ts",
@@ -22,10 +22,10 @@
     "test": "tsx --test 'tests/*.test.ts'",
     "test:nodejs": "npm run build:nodejs && node --test 'nodejs/test/*.test.js'",
     "test:python": "npm run build:python && pytest python/tests",
-    "test:rust": "cd rust && cargo test --workspace --exclude wcol-python --features wcol/native,wcol/kmeans && cargo test -p wcol --features native,alloc-track-native,kmeans,arrow --test row_memory --test record_batches --test record_batch_memory",
-    "test:rust:no-kmeans": "cd rust && cargo clippy -p wcol-exec -p wcol-plan -p wcol --all-targets -- -D warnings && cargo test -p wcol-plan --lib",
+    "test:rust": "cd rust && cargo test --workspace --exclude wcol-python --features wcol/native,wcol/kmeans,wcol/iceberg && cargo test -p wcol --features native,alloc-track-native,kmeans,arrow --test row_memory --test record_batches --test record_batch_memory",
+    "test:rust:default": "cd rust && cargo clippy -p wcol-exec -p wcol-plan -p wcol --all-targets -- -D warnings && cargo test -p wcol-plan --lib && cargo test -p wcol --test job_plan refused_without",
     "typecheck": "tsc -p tsconfig.json && tsc -p src/browser/tsconfig.json && tsc -p nodejs",
-    "lint:rust": "cd rust && cargo fmt --all --check && cargo clippy --workspace --all-targets --features wcol/kmeans,wcol/arrow -- -D warnings",
+    "lint:rust": "cd rust && cargo fmt --all --check && cargo clippy --workspace --all-targets --features wcol/kmeans,wcol/arrow,wcol/iceberg -- -D warnings && cargo clippy -p wcol --example memory_fuzz --features native,alloc-track-native -- -D warnings",
     "clickbench:local": "tsx scripts/cf-clickbench-miniflare.ts",
     "clickbench:browser": "tsx scripts/clickbench-browser.ts",
     "bench:native": "tsx scripts/native-bench.ts",
@@ -37,14 +37,13 @@
     "build:site": "tsx site/build.ts"
   },
   "devDependencies": {
-    "@duckdb/node-api": "^1.5.3-r.3",
-    "@types/node": "^25.1.0",
-    "esbuild": "^0.25.1",
+    "@duckdb/node-api": "^2.0.0-r.1",
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
     "marked": "^18.4.4",
-    "miniflare": "^4.20260730.0",
-    "tsx": "^4.21.0",
-    "typescript": "^5.9.3",
-    "wasm-bindgen-lite": "*",
-    "wrangler": "^4.166.0"
+    "miniflare": "^5.20261217.1",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "wrangler": "^4.177.0"
   }
 }

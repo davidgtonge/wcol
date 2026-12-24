@@ -9,9 +9,11 @@ use crate::plan::execution_graph::{
     build_range_sort_graph, build_row_graph, row_root_program, ExecutionPlan, TaskWork,
 };
 use crate::plan::logical::WcolLogicalPlan;
+#[cfg(feature = "csv")]
+use crate::plan::physical_plan::lower_splits;
 use crate::plan::physical_plan::{
-    lower_to_physical, row_id_column, rows_kept, ChunkMeta, Merge, ParquetMetadataCatalog,
-    PhysicalPlannerConfig, ScanPlan, Shape, Sink, WcolPhysicalPlan, MAX_SCANS, WINDOW_BUFFERS,
+    lower_to_physical, row_id_column, rows_kept, Merge, ParquetMetadataCatalog,
+    PhysicalPlannerConfig, ScanPlan, Shape, Sink, WcolPhysicalPlan, WINDOW_BUFFERS,
 };
 use crate::plan::refusal::Refusal;
 use crate::plan::result::{
@@ -23,6 +25,7 @@ use crate::plan::sql_parser::{
     arrange, break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Names,
     NumberKind, OutputItem, PlanError, Query, SelectItem, TableShape, Written,
 };
+use crate::plan::table_files::TableFiles;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::OwnedWcolBatch;
@@ -30,16 +33,19 @@ use wcol_exec::program::compute::{ArithOp, ColumnExpr, Computed, Type};
 use wcol_exec::program::types::{GroupValue, NodeId, Num, Operand};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::ResultColumn;
+#[cfg(feature = "csv")]
+use wcol_exec::tasks::scan::program::csv;
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
 use wcol_exec::tasks::scan::program::scanner::{
     chunk_columns, groups_footer, size_scan, Dictionaries, Reads, ScannerSettings, Unscannable,
     SCAN_BYTES_LIMIT,
 };
 use wcol_exec::tasks::scan::program::{
-    lent_columns, row_id_of, Keep, RowSend, ScanOutput, ScanProgram, ScanSource,
+    lent_columns, Keep, RowGroups, RowSend, ScanInput, ScanOutput, ScanProgram, ScanSource,
 };
 use wcol_exec::tasks::scan::task::task_bytes;
 use wcol_exec::transport::port_budget::Slots;
+use wcol_parquet::footer_plan::Leaf;
 use wcol_parquet::Plan;
 
 /// One worker slot's scan and the reads the plan expects it to make.
@@ -52,56 +58,23 @@ pub struct NodeProgram {
     pub work: Option<TaskWork>,
 }
 
-/// The Parquet leaves of `objects`, of one schema, as the tasks' catalog: BYTE_ARRAY and
-/// FIXED_LEN_BYTE_ARRAY are text, and a leaf is null-free when every object's statistics count
-/// no NULL in it.
-pub fn catalog_from_footers(objects: &[(&str, &Plan)]) -> Vec<CatalogColumn> {
-    let leaves = objects
-        .first()
-        .map_or(&[][..], |(_, footer)| &footer.leaves[..]);
-    let chunks: Vec<_> = objects
-        .iter()
-        .flat_map(|(_, footer)| &footer.chunks)
-        .collect();
-    let null_free = wcol_parquet::leaf_null_free(leaves, &chunks);
-    leaves
-        .iter()
-        .zip(null_free)
-        .map(|(leaf, null_free)| CatalogColumn {
-            name: leaf.name.clone(),
-            kind: if wcol_parquet::physical_type::is_bytes(leaf.physical) {
-                ColumnKind::Text
-            } else {
-                ColumnKind::Number
-            },
-            physical: leaf.physical,
-            type_length: leaf.type_length.unwrap_or(-1),
-            logical: leaf.logical,
-            max_def: leaf.max_def,
-            max_rep: leaf.max_rep,
-            null_free,
-        })
-        .collect()
-}
-
-/// A table's objects and what planning reads of their footers, derived once and lent to
-/// every plan over them: the physical planner's metadata and the tasks' catalog. A late read
+/// A table's files and what planning reads of them, derived once and lent to every plan over
+/// them: the physical planner's metadata and the tasks' catalog. A late read
 /// plans a scan for each column group it tries; deriving both for each cost more than the
 /// plans did.
 pub(crate) struct Table<'a> {
-    pub objects: &'a [(&'a str, &'a Plan)],
+    pub files: TableFiles<'a>,
     pub metadata: ParquetMetadataCatalog,
     pub catalog: Vec<CatalogColumn>,
 }
 
 impl<'a> Table<'a> {
-    /// Table `name`, backed by `objects`, which share one schema.
-    pub fn new(name: &str, objects: &'a [(&'a str, &'a Plan)]) -> WcolResult<Self> {
-        same_schema(objects)?;
+    /// Table `name`, backed by `files`, which share one schema.
+    pub fn new(name: &str, files: TableFiles<'a>) -> WcolResult<Self> {
         Ok(Self {
-            objects,
-            metadata: ParquetMetadataCatalog::from_footers(name, objects),
-            catalog: catalog_from_footers(objects),
+            catalog: files.catalog()?,
+            metadata: files.statistics(name),
+            files,
         })
     }
 }
@@ -207,15 +180,15 @@ pub fn plan_query_job(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
-    let footer = same_schema(objects)?;
-    let planned = plan_sql(sql, footer).map_err(|err| err.context("sql"))?;
-    plan_logical_job(planned, objects, node_count, batch_rows, config)
+    let files = TableFiles::Parquet(objects.to_vec());
+    let planned = plan_leaves(sql, files.leaves()?).map_err(|err| err.context("sql"))?;
+    plan_logical_job(planned, files, node_count, batch_rows, config)
 }
 
 /// [`plan_query_job`] of a query already planned.
 pub(crate) fn plan_logical_job(
     (mut logical, output): PlannedQuery,
-    objects: &[(&str, &Plan)],
+    files: TableFiles<'_>,
     node_count: u32,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
@@ -224,16 +197,16 @@ pub(crate) fn plan_logical_job(
         return Err("query needs at least one node slot".into());
     }
     // The footer counts the rows of a client's one group, and does nothing else without a column.
-    // Any other plan has a scan, which reads one.
+    // Any other plan has a scan, whose scanner reads one.
     let one_group = logical.aggregate().is_some_and(|a| a.group_by.is_empty());
     let counted = one_group && logical.computed.is_empty() && config.parquet.is_none();
     if logical.columns.is_empty() && !counted {
-        logical.columns.extend(narrowest(objects));
+        logical.columns.extend(narrowest(&files));
     }
-    check_read(&logical.columns, objects)?;
+    check_read(&logical.columns, &files)?;
     let logical =
         break_ties_at_limit(logical, &output).map_err(|err| WcolError::from(err).context("sql"))?;
-    let table = Table::new(&logical.table, objects)?;
+    let table = Table::new(&logical.table, files)?;
     let (logical, output) = derive_keys(logical, output, &table.metadata);
     let plan = lower(&logical, &table, node_count, config)?;
     let columns = result_columns(&plan, &output)?;
@@ -249,7 +222,18 @@ pub(crate) fn lower(
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<WcolPhysicalPlan> {
     let nodes: Vec<NodeId> = (0..node_count).map(NodeId).collect();
-    Ok(lower_to_physical(logical, &table.metadata, &nodes, config)?)
+    let metadata = &table.metadata;
+    Ok(match &table.files {
+        TableFiles::Parquet(_) => lower_to_physical(logical, metadata, &nodes, config)?,
+        #[cfg(feature = "csv")]
+        TableFiles::Csv(csv) => WcolPhysicalPlan::Scans(lower_splits(
+            logical,
+            csv.splits(),
+            metadata,
+            &nodes,
+            config,
+        )?),
+    })
 }
 
 /// `logical`, a row query, placed as [`lower`] places it: the footer answers no row query.
@@ -300,28 +284,32 @@ pub type PlannedQuery = (WcolLogicalPlan, Vec<OutputItem>);
 
 /// `sql`, none of whose nested queries runs first, planned against `footer`'s columns.
 pub fn plan_sql(sql: &str, footer: &Plan) -> WcolResult<PlannedQuery> {
-    let names = Names::default();
-    let (query, written) = inline(&parse_sql(sql, &[], &names)?, &[]).map_err(sql_error)?;
-    plan_inlined(query, &written, footer, &[])
+    plan_leaves(sql, &footer.leaves)
 }
 
-/// [`plan_sql`] of `query`, inlined, its SELECT list as `written`, of a table whose numbers are
-/// `numbers` ([`footer_columns`]).
+fn plan_leaves(sql: &str, leaves: &[Leaf]) -> WcolResult<PlannedQuery> {
+    let names = Names::default();
+    let (query, written) = inline(&parse_sql(sql, &[], &names)?, &[]).map_err(sql_error)?;
+    plan_inlined(query, &written, leaves, &[])
+}
+
+/// [`plan_sql`] of `query`, inlined, its SELECT list as `written`, of a table of columns
+/// `leaves`, whose numbers are `numbers` ([`leaf_columns`]).
 pub(crate) fn plan_inlined(
     query: Query<'_>,
     written: &[SelectItem<'_>],
-    footer: &Plan,
+    leaves: &[Leaf],
     numbers: &[NumberKind],
 ) -> WcolResult<PlannedQuery> {
-    plan_lowered(query, written, &footer_columns(footer, numbers)).map_err(sql_error)
+    plan_lowered(query, written, &leaf_columns(leaves, numbers)).map_err(sql_error)
 }
 
-/// What the SQL frontend knows of `footer`'s columns: of a step's, `numbers` too, what DuckDB
-/// computes each as, for a file says of a DECIMAL held in a double only that it is one. A file's
-/// own doubles are DOUBLEs.
-pub(crate) fn footer_columns<'a>(footer: &'a Plan, numbers: &[NumberKind]) -> Vec<Column<'a>> {
+/// What the SQL frontend knows of a file's columns, `leaves`: of a step's, `numbers` too, what
+/// DuckDB computes each as, for a file says of a DECIMAL held in a double only that it is one. A
+/// file's own doubles are DOUBLEs.
+pub(crate) fn leaf_columns<'a>(leaves: &'a [Leaf], numbers: &[NumberKind]) -> Vec<Column<'a>> {
     let number = |at: usize| numbers.get(at).copied().unwrap_or(NumberKind::Double);
-    (footer.leaves.iter().enumerate())
+    (leaves.iter().enumerate())
         .map(|(at, leaf)| Column {
             name: leaf.name.as_str(),
             kind: if wcol_parquet::physical_type::is_bytes(leaf.physical) {
@@ -336,26 +324,6 @@ pub(crate) fn footer_columns<'a>(footer: &'a Plan, numbers: &[NumberKind]) -> Ve
             side: None,
         })
         .collect()
-}
-
-/// The schema every object shares: the first footer's, once each object's columns match it.
-pub(crate) fn same_schema<'a>(objects: &[(&str, &'a Plan)]) -> WcolResult<&'a Plan> {
-    let [(_, first), rest @ ..] = objects else {
-        return Err(WcolError::new(
-            ErrorClass::BadInput,
-            "a table needs at least one object",
-        ));
-    };
-    if let Some((id, _)) = rest
-        .iter()
-        .find(|(_, footer)| footer.leaves != first.leaves)
-    {
-        return Err(WcolError::new(
-            ErrorClass::BadInput,
-            format!("object {id} has a different schema from the table's first object"),
-        ));
-    }
-    Ok(first)
 }
 
 /// The planner's fetch settings for a scan of `groups`, as the scanner takes them: its window,
@@ -389,9 +357,9 @@ fn size_groups(
 }
 
 /// Whether the scanner scans `logical`, a row query, in one pass with room for each page and
-/// dictionary bound: whether one node an object, scanning every row group it reads of it, gets
-/// the footer's bounds within the limit. A plan over more nodes needs no more on any node, and the node
-/// holding the row group that needs the most needs as much. `false` too when the scanner cannot scan it, which
+/// dictionary bound: whether one node scanning every row group it reads gets the footer's bounds
+/// within the limit. A plan over more nodes needs no more on any node, and the node holding the row
+/// group that needs the most needs as much. `false` too when the scanner cannot scan it, which
 /// planning the scan reports.
 pub(crate) fn scans_whole(
     logical: &WcolLogicalPlan,
@@ -399,12 +367,7 @@ pub(crate) fn scans_whole(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<bool> {
-    let nodes = (table.objects.len() as u32).clamp(1, MAX_SCANS);
-    let config = &PhysicalPlannerConfig {
-        max_nodes: nodes,
-        ..config.clone()
-    };
-    let plan = lower_rows(logical, table, nodes, config)?;
+    let plan = lower_rows(logical, table, 1, config)?;
     // One pass returns rows, and a rows scan copies its dictionaries.
     let held = Dictionaries::Copied;
     let batch_rows = batch_kept(&plan, batch_rows);
@@ -442,40 +405,24 @@ fn batch_kept(plan: &ScanPlan, most: u32) -> u32 {
 }
 
 /// The scan task program for `source`, `node`'s scan of `plan`, or why the task cannot run it.
-/// A job it cannot run fails here, before its graph is built. The source is sized here: its
-/// output says how it holds its dictionaries, and the output reads the source's columns. Its
-/// scanner holds at most [`SCAN_BYTES_LIMIT`], or less if the scan's floor must fit `memory`
-/// ([`fit_scan`]), its read window shrinking with its limit.
+/// A job it cannot run fails here, before its graph is built. A scanner is sized here
+/// ([`size_scanner`]): its output says how it holds its dictionaries, and the output reads the
+/// source's columns.
 #[allow(clippy::too_many_arguments)]
 fn scan_program(
     plan: &ScanPlan,
     node: NodeId,
-    mut source: ScanSource,
+    source: ScanSource,
     computed: &[Computed],
     catalog: &[CatalogColumn],
     batch_rows: u32,
-    reads: Reads,
+    config: &PhysicalPlannerConfig,
     memory: Option<usize>,
 ) -> WcolResult<ScanProgram> {
-    let lent = lent_columns(&source.groups, computed);
+    let lent = lent_columns(source.input.columns(), computed);
     let output = scan_output(&plan.shape, &lent, computed, catalog, COMBINER_BYTES)?;
     let batch_rows = batch_kept(plan, batch_rows);
-    let size = |limit: usize| {
-        // At most the window given, so it fits in a u32.
-        let window = (reads.window as usize * limit / SCAN_BYTES_LIMIT).max(1) as u32;
-        let reads = Reads { window, ..reads };
-        let held = output.dictionaries();
-        size_groups(
-            &source.groups,
-            row_id_of(computed),
-            catalog,
-            reads,
-            batch_rows,
-            held,
-            limit,
-        )
-    };
-    let program = |source: ScanSource, output: ScanOutput| ScanProgram {
+    let mut program = ScanProgram {
         batch_rows,
         catalog: catalog.to_vec(),
         source,
@@ -483,33 +430,65 @@ fn scan_program(
         filter: plan.filter.clone(),
         output,
     };
-    let limit = memory.map_or(SCAN_BYTES_LIMIT, |memory| {
-        fit_scan(memory, |limit| {
-            let scan = size(limit).ok()?;
-            let sized = program(
-                ScanSource {
-                    scan,
-                    ..source.clone()
-                },
-                output.clone(),
-            );
-            Some(scan_floor(&sized))
-        })
-    });
-    source.scan = size(limit).map_err(|err| {
+    let scan = match &program.source.input {
+        ScanInput::Parquet(parquet) => size_scanner(&program, &parquet.groups, config, memory),
+        #[cfg(feature = "csv")]
+        ScanInput::Csv(input) => {
+            program.batch_rows = csv::batch_rows(input.columns.len(), batch_rows);
+            Ok(ScannerSettings::default())
+        }
+    };
+    let scan = scan.map_err(|err| {
         // The planner sized the scan from footers it checked: what is left is what the scanner
         // cannot scan.
         let class = match err {
-            Unscannable::Scanner(_) | Unscannable::TooLarge { .. } => ErrorClass::Refused,
+            Unscannable::Scanner(_) | Unscannable::TooLarge { .. } | Unscannable::TooFar { .. } => {
+                ErrorClass::Refused
+            }
             Unscannable::MissingChunk { .. }
             | Unscannable::UnknownColumn(_)
             | Unscannable::Footer(_) => ErrorClass::Bug,
         };
         WcolError::new(class, format!("node {}: {err}", node.0))
     })?;
-    let program = program(source, output);
+    if let Some(parquet) = program.source.input.parquet_mut() {
+        parquet.scan = scan;
+    }
     wcol_exec::tasks::scan::task::check(&program).map_err(Refusal::ScanTask)?;
     Ok(program)
+}
+
+/// The settings of `program`'s scanner of `groups`: it holds at most [`SCAN_BYTES_LIMIT`], or
+/// less if the scan's floor must fit `memory` ([`fit_scan`]), its read window shrinking with its
+/// limit.
+fn size_scanner(
+    program: &ScanProgram,
+    groups: &[IngestGroup],
+    config: &PhysicalPlannerConfig,
+    memory: Option<usize>,
+) -> Result<ScannerSettings, Unscannable> {
+    let reads = scan_reads(config, groups);
+    let size = |limit: usize| {
+        // At most the window given, so it fits in a u32.
+        let window = (reads.window as usize * limit / SCAN_BYTES_LIMIT).max(1) as u32;
+        size_groups(
+            groups,
+            program.row_id(),
+            &program.catalog,
+            Reads { window, ..reads },
+            program.batch_rows,
+            program.output.dictionaries(),
+            limit,
+        )
+    };
+    let limit = memory.map_or(SCAN_BYTES_LIMIT, |memory| {
+        fit_scan(memory, |limit| {
+            let mut sized = program.clone();
+            sized.source.input.parquet_mut()?.scan = size(limit).ok()?;
+            Some(scan_floor(&sized))
+        })
+    });
+    size(limit)
 }
 
 /// The floor a host reserves for `program` ([`task_bytes`]), or `usize::MAX` if that is past
@@ -625,7 +604,10 @@ pub(crate) fn shape_graph(
             project,
             sink,
         } => {
-            let project = root_project(*sink, project, columns);
+            // An answer's reader finds each column by its id, so rows that hold just those it has
+            // need no projection, and with no other step their frames pass on whole.
+            let project = root_project(*sink, project, columns)
+                .filter(|project| *sink != Sink::Rows || !send_just(&programs, project));
             let file = row_file(*sink, catalog(&programs), windows, columns)?;
             let steps = row_steps(windows, sort, *limit, project.as_deref(), file);
             let root = row_root_program(programs.len() as u32, steps);
@@ -667,6 +649,17 @@ pub(crate) fn shape_graph(
             )
         }
     }
+}
+
+/// Whether every one of `programs` sends rows of just `columns`, in any order.
+fn send_just(programs: &[NodeProgram], columns: &[u32]) -> bool {
+    programs.iter().all(|node| match &node.program.output {
+        ScanOutput::Rows(rows) => {
+            rows.columns.iter().all(|column| columns.contains(column))
+                && columns.iter().all(|column| rows.columns.contains(column))
+        }
+        ScanOutput::Combine(_) => false,
+    })
 }
 
 /// What a row query's root projects its rows to, in the order of `columns`: a file has every
@@ -721,7 +714,7 @@ pub(crate) fn node_programs(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Vec<NodeProgram>> {
-    let objects = table.objects;
+    let objects = table.files.objects();
     let mut catalog = table.catalog.clone();
     let row_id = row_id_column(catalog.len()).filter(|column| plan.columns.contains(column));
     // Computed columns are numbered after the row id, which keeps its place without them.
@@ -740,12 +733,11 @@ pub(crate) fn node_programs(
         .into_iter()
         .chain(plan.computed.iter().cloned())
         .collect();
-    let object_ids: Vec<&str> = objects.iter().map(|(id, _)| *id).collect();
     // Uncompressed bytes are the decode work; compressed sizes hide dense string columns. Found
     // by search, as a footer's chunks are in row group and leaf order: only the scanned chunks
     // are looked up, where a map of every chunk took most of a small query's plan.
-    let scans = node_scans(&plan.scans, &object_ids, &|object, row_group, leaf| {
-        let Some((_, footer)) = objects.iter().find(|(id, _)| *id == object) else {
+    let scans = node_scans(&plan.scans, &|source, row_group, leaf| {
+        let Some((_, footer)) = objects.get(usize::from(source)) else {
             return 0;
         };
         footer
@@ -764,32 +756,35 @@ pub(crate) fn node_programs(
         .map(|scan| {
             let node = scan.node;
             let mut own_units = scan.own_units;
-            let reads = scan_reads(config, &scan.groups);
             let source = ScanSource {
-                source: scan.source,
-                groups: scan.groups,
-                // Unsized until `scan_program` decides the scan's output.
-                scan: ScannerSettings {
-                    page_bytes: 0,
-                    dictionary_bytes: 0,
-                    string_bytes: 0,
-                    window: 0,
-                    reads: 0,
-                    read_bytes: 0,
-                    gap_bytes: 0,
+                input: match &table.files {
+                    // Unsized until `scan_program` decides the scan's output.
+                    TableFiles::Parquet(_) => ScanInput::Parquet(RowGroups {
+                        groups: scan.groups,
+                        scan: ScannerSettings::default(),
+                    }),
+                    #[cfg(feature = "csv")]
+                    TableFiles::Csv(csv) => ScanInput::Csv(csv.input(&plan.columns)),
                 },
                 claim_units: scan.claim_units,
             };
-            let object = usize::from(scan.source);
             let mut program = scan_program(
-                plan, node, source, &computed, &catalog, batch_rows, reads, memory,
+                plan, node, source, &computed, &catalog, batch_rows, config, memory,
             )?;
-            top_k_ranges(&mut program, object_chunks(&table.metadata, object));
+            let table_objects = table.metadata.tables.first();
+            top_k_ranges(
+                &mut program,
+                table_objects.map_or(&[], |table| &table.objects),
+            );
             best_units_first(&mut own_units, &program);
-            let work = (!own_units.is_empty()).then(|| TaskWork {
-                group: u32::from(scan.source),
-                own_units,
-            });
+            // Units are of one object, whose scans share them.
+            let source = program.source.input.source();
+            let work = source
+                .filter(|_| !own_units.is_empty())
+                .map(|source| TaskWork {
+                    group: u32::from(source),
+                    own_units,
+                });
             Ok(NodeProgram {
                 node,
                 program,
@@ -801,14 +796,6 @@ pub(crate) fn node_programs(
         .collect()
 }
 
-/// The chunks of the `object`th of a table's objects, in job-source order.
-fn object_chunks(metadata: &ParquetMetadataCatalog, object: usize) -> &[ChunkMeta] {
-    let table = metadata.tables.first();
-    table
-        .and_then(|table| table.objects.get(object))
-        .map_or(&[], |object| &object.chunks)
-}
-
 /// The footer's answer as `rows` rows, its one or none: aggregate `i`'s value is column `i`, then
 /// the values `computed` from them, as in a finaliser's result row.
 fn footer_rows(
@@ -818,15 +805,16 @@ fn footer_rows(
 ) -> Result<OwnedWcolBatch, String> {
     let mut numbers: Vec<Option<Num>> = values.iter().map(|&v| Some(Num::Int(v.into()))).collect();
     for value in computed {
-        let GroupValue::Apply(apply) = value else {
-            return Err(format!("a footer answer computes {value:?}"));
-        };
         let read = |operand| match operand {
             Operand::Aggregate(at) => numbers.get(at as usize).copied().flatten(),
             Operand::Computed(at) => numbers.get(values.len() + at as usize).copied().flatten(),
             Operand::Key(_) | Operand::Int(_) | Operand::Float(_) => None,
         };
-        let number = apply.eval(read).map_err(|err| format!("{err:?}"))?;
+        let number = match value {
+            GroupValue::Constant(value) => Some(Num::Int((*value).into())),
+            GroupValue::Apply(apply) => apply.eval(read).map_err(|err| format!("{err:?}"))?,
+            _ => return Err(format!("a footer answer computes {value:?}")),
+        };
         numbers.push(number);
     }
     let mut batch = OwnedWcolBatch::empty();
@@ -888,9 +876,11 @@ mod tests {
         };
         let window = |columns: u32, fetch_depth, reads_ahead| {
             let groups = [IngestGroup {
+                source: 0,
                 row_group: 0,
                 rows: 1,
                 chunks: (0..columns).map(chunk).collect(),
+                deleted: Default::default(),
             }];
             let config = PhysicalPlannerConfig {
                 fetch_depth,

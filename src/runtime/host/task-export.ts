@@ -52,8 +52,8 @@ export function startTaskExport<T>(sink: Sink<T>, through?: ShardExport): TaskEx
   const pipe = createBoundedBytePipe(through.pipe);
   const writer = pipe.writable.getWriter();
   void writer.closed.catch(() => undefined);
-  const latch = createPoolInputLatch();
-  latch.attachInput(0, pipe.readable);
+  const latch = createPoolInputLatch(1);
+  latch.accept(0, pipe.readable);
   const exporting = runStreamPool({
     wasm: through.wasm,
     plan: through.program,
@@ -67,7 +67,6 @@ export function startTaskExport<T>(sink: Sink<T>, through?: ShardExport): TaskEx
     write: (_port, chunk) => writer.write(chunk),
     end: async () => {
       await writer.close();
-      latch.sealInput(0);
       await exporting;
       return finish();
     },

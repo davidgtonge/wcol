@@ -11,7 +11,9 @@ name = "wcol_coordinator"
 crate-type = ["cdylib"]
 
 [dependencies]
-wcol-exec = { path = "../wcol-exec", features = ["coordinator"] }
+# A job of one scan runs it here. ZSTD pages are libzstd's C, so a build needs a clang for wasm32
+# (`README.md`).
+wcol-exec = { path = "../wcol-exec", features = ["coordinator", "zstd"] }
 wcol-plan = { path = "../wcol-plan" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -21,3 +23,5 @@ dlmalloc = { version = "0.2", features = ["global"] }
 # `CREATE MODEL`: its planning, the resident k-means and the coordinator's k-means exports.
 # `scripts/build-split-wasm.mjs` always turns it on.
 kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]
+# Iceberg tables: `node scripts/build-split-wasm.mjs coordinator iceberg`.
+iceberg = ["wcol-plan/iceberg"]

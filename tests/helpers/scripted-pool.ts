@@ -30,6 +30,8 @@ export type ScriptedPool = {
   /** Bytes a port's slot has room for: 0 once the host fills it, until a step frees it. */
   readonly free: number[];
   spillOp: number;
+  /** The bytes that say what the spill operation is. */
+  spillPlan: Uint8Array;
   /** The host's next command, or read landing, is refused with this. */
   refusal: string | undefined;
   readonly response: number[];
@@ -160,8 +162,8 @@ export function scriptedPool(
     wcs_sp_error_len: (handle) => (opened(handle) ? poolError[1] : 0),
     wcs_sp_error_class: (handle) => (opened(handle) ? poolErrorClass : 0),
     wcs_sp_spill_op: (handle) => (opened(handle) ? pool.spillOp : 0),
-    wcs_sp_spill_append_len: () => 0,
-    wcs_sp_spill_append_ptr: () => 0,
+    wcs_sp_spill_append_len: () => pool.spillPlan.byteLength,
+    wcs_sp_spill_append_ptr: () => place(pool.spillPlan)[0],
     wcs_sp_spill_run_upload_len: () => 0,
     wcs_sp_spill_run_upload_ptr: () => 0,
     wcs_sp_spill_read_slot: () => 0,
@@ -184,6 +186,7 @@ export function scriptedPool(
     ended: [],
     free: Array.from({ length: inputs }, () => SLOT_BYTES),
     spillOp: 0,
+    spillPlan: new Uint8Array(),
     refusal: undefined,
     response: [],
     publish(port, bytes) {

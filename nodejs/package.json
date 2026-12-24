@@ -1,8 +1,8 @@
 {
-  "name": "wcol",
+  "name": "@wcol/node",
   "version": "0.0.0",
-  "description": "SQL over Parquet files on disk, run inside Node.js by WCOL's native engine",
-  "keywords": ["sql", "parquet", "olap", "analytics", "query"],
+  "description": "SQL over Parquet and CSV files on disk, run inside Node.js by WCOL's native engine",
+  "keywords": ["sql", "parquet", "csv", "olap", "analytics", "query"],
   "homepage": "https://wcol.dev",
   "repository": { "type": "git", "url": "git+https://github.com/davidgtonge/wcol.git", "directory": "nodejs" },
   "license": "MIT",

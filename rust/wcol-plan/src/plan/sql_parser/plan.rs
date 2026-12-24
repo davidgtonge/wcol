@@ -6,7 +6,9 @@ use super::fold;
 use super::inline::has_window;
 use super::lower::same_name;
 use super::walk::{children, visit_all, visit_mut};
-use super::{AggFn, BinOp, Expr, Ident, Query, Reads};
+#[cfg(feature = "iceberg")]
+use super::JoinKind;
+use super::{AggFn, BinOp, Expr, Ident, Number, Query, Reads};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use wcol_aggregate::CountBound;
 use wcol_exec::kernels::compute::{parses, Regex, Replace};
@@ -20,6 +22,7 @@ use wcol_predicate::{CmpOp, Literal, Predicate};
 
 pub use decimal::NumberKind;
 use wcol_data::catalog::{ColumnKind, TimeUnit};
+use wcol_data::date::days_from_text;
 
 mod case;
 mod compare;
@@ -144,6 +147,117 @@ pub fn plan_lowered<'a>(
     Ok((logical, output))
 }
 
+/// What a row of `table`, of `columns`, passes wherever `query` uses it: a conjunction for each
+/// time `query` reads the table. A condition that is not of the table's columns alone, or that
+/// does not plan, is left out, and so is one that a JOIN keeps the rows failing.
+#[cfg(feature = "iceberg")]
+pub fn read_filters<'a>(
+    query: &Query<'a>,
+    table: Ident<'_>,
+    columns: &[Column<'a>],
+) -> Vec<Vec<Predicate>> {
+    let planned = |terms: Vec<Expr<'a>>| {
+        let mut filter = Vec::new();
+        for term in &terms {
+            // Its own: a column computed for a term that then fails would be left behind.
+            let (mut own, mut one) = (Columns::new(columns), Vec::new());
+            if collect_filter(term, &mut own, &mut one).is_ok() {
+                order_texts(&mut one, &own);
+                filter.extend(one);
+            }
+        }
+        filter
+    };
+    let join = match &query.from {
+        Reads::Table(read) if same_name(*read, table) => {
+            let query = settled(query.clone(), columns);
+            return vec![planned(
+                query.where_.iter().flat_map(terms).cloned().collect(),
+            )];
+        }
+        Reads::Table(_) => return Vec::new(),
+        Reads::Join(join) => join,
+    };
+    let sides = (0..2).filter(|&at| same_name(join.sides[at].0, table));
+    let of_side = |at: usize| {
+        let kept = (!join.kind.pads()[at]).then_some(&query.where_);
+        let paired = match join.kind {
+            JoinKind::Inner => true,
+            JoinKind::Left | JoinKind::Semi | JoinKind::Anti => at == 1,
+            JoinKind::Full => false,
+        };
+        let paired = paired.then_some(&join.on);
+        let conditions = kept.into_iter().chain(paired).flatten();
+        let own = conditions.flat_map(terms).filter_map(|term| {
+            let mut term = term.clone();
+            own_columns(&mut term, join.sides[at].1).then_some(term)
+        });
+        planned(own.collect())
+    };
+    sides.map(of_side).collect()
+}
+
+/// Says of a text column itself what `filter` tests of a column computed from it: that it is
+/// ordered so with a literal ([`Columns::comparison`]).
+#[cfg(feature = "iceberg")]
+fn order_texts(filter: &mut [Predicate], cols: &Columns<'_, '_>) {
+    let ordered = |truth: u32| match *cols.expr(truth)? {
+        ColumnExpr::Compare { op, left, right } => match cols.expr(right)? {
+            ColumnExpr::Constant(Value::Text(text)) => Some(Predicate::Compare {
+                column: left,
+                op,
+                value: Literal::Text(text.clone()),
+            }),
+            _ => None,
+        },
+        _ => None,
+    };
+    for test in filter {
+        match test {
+            Predicate::Or(branches) => {
+                (branches.iter_mut()).for_each(|branch| order_texts(branch, cols));
+            }
+            Predicate::Compare {
+                column,
+                op: CmpOp::Eq,
+                value: Literal::Int(1),
+            } => {
+                if let Some(ordered) = ordered(*column) {
+                    *test = ordered;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The conditions `pred` is an AND of.
+fn terms<'q, 'a>(pred: &'q Expr<'a>) -> Vec<&'q Expr<'a>> {
+    chain(pred, |pred| match pred {
+        Expr::And(left, right) => Some((left, right)),
+        _ => None,
+    })
+}
+
+/// Names each column of `term`, of a JOIN's side `side`, as the side's table alone does: `false`
+/// where one is not, or may not be, of that side.
+#[cfg(feature = "iceberg")]
+fn own_columns(term: &mut Expr<'_>, side: Ident<'_>) -> bool {
+    let mut own = true;
+    visit_mut(term, &mut |expr| {
+        match *expr {
+            Expr::Qualified { table, column } if same_name(table, side) => {
+                *expr = Expr::Ident(column);
+                return false;
+            }
+            Expr::Qualified { .. } | Expr::Ident(_) | Expr::ColumnOr { .. } => own = false,
+            _ => {}
+        }
+        own
+    });
+    own
+}
+
 /// A JOIN's ON ([`super::JoinReads`]), numbered as its plan's filter is.
 #[derive(Debug, Default)]
 pub struct JoinOn {
@@ -177,19 +291,10 @@ pub fn plan_lowered_join<'a>(
     let skip = row_count(query.offset.unwrap_or(0))?;
     let limit = (fetch.is_some() || skip != 0).then_some(Limit { skip, fetch });
     let mut cols = Columns::new(columns);
-    let mut on = JoinOn::default();
-    if let Reads::Join(join) = &query.from {
-        let mut conjuncts: Vec<_> = join.on.iter().collect();
-        while let Some(conjunct) = conjuncts.pop() {
-            match conjunct {
-                Expr::And(left, right) => conjuncts.extend([&**right, &**left]),
-                _ => match on_key(conjunct, &cols) {
-                    Some(key) => on.keys.push(key),
-                    None => on.predicates.extend(collect_filters(conjunct, &mut cols)?),
-                },
-            }
-        }
-    }
+    let on = match &query.from {
+        Reads::Join(join) => join_on(join.on.as_ref(), &mut cols)?,
+        Reads::Table(_) => JoinOn::default(),
+    };
     let filter = match &query.where_ {
         Some(pred) => collect_filters(pred, &mut cols)?,
         None => Vec::new(),
@@ -240,26 +345,7 @@ pub fn plan_lowered_join<'a>(
     match &query.having {
         None => {}
         Some(_) if !grouped => return Err(PlanError::Unsupported("HAVING without GROUP BY")),
-        Some(having) => {
-            let (mut bounded, mut aggregates, mut bound) =
-                (cols.clone(), groups.agg.aggregates.clone(), None);
-            match count_bound(having, &mut bounded, &mut aggregates, &mut bound) {
-                Ok(()) => {
-                    (cols, groups.agg.aggregates, groups.agg.having) = (bounded, aggregates, bound)
-                }
-                Err(PlanError::Unsupported(_)) => {}
-                Err(other) => return Err(other),
-            }
-            // Any other HAVING keeps a group by its truth, once the group's values are final. So
-            // does one beside a COUNT(DISTINCT), whose partials are pairs that no bound applies to.
-            let distinct = (groups.agg.aggregates.iter()).any(|a| a.kind == AggKind::CountDistinct);
-            if groups.agg.having.is_none() || distinct {
-                groups.agg.keep = match group_operand(having, &mut cols, &mut groups)? {
-                    Operand::Computed(at) => Some(at),
-                    _ => return Err(PlanError::Unsupported("HAVING is not a comparison")),
-                };
-            }
-        }
+        Some(having) => plan_having(having, &mut cols, &mut groups)?,
     }
 
     // An ungrouped aggregate is one row: its ORDER BY is a no-op.
@@ -380,6 +466,48 @@ pub fn plan_lowered_join<'a>(
     Ok((logical, output, on))
 }
 
+/// A JOIN's ON, split into the keys it equates and the rest of its conjuncts, in order.
+fn join_on(on: Option<&Expr<'_>>, cols: &mut Columns<'_, '_>) -> Result<JoinOn, PlanError> {
+    let mut split = JoinOn::default();
+    let mut conjuncts: Vec<_> = on.into_iter().collect();
+    while let Some(conjunct) = conjuncts.pop() {
+        match conjunct {
+            Expr::And(left, right) => conjuncts.extend([&**right, &**left]),
+            _ => match on_key(conjunct, cols) {
+                Some(key) => split.keys.push(key),
+                None => split.predicates.extend(collect_filters(conjunct, cols)?),
+            },
+        }
+    }
+    Ok(split)
+}
+
+/// Put a grouped query's HAVING in `groups`: a bound on a count, which partial groups can be
+/// held to, or the value that keeps a group.
+fn plan_having(
+    having: &Expr<'_>,
+    cols: &mut Columns<'_, '_>,
+    groups: &mut Groups,
+) -> Result<(), PlanError> {
+    let (mut bounded, mut aggregates, mut bound) =
+        (cols.clone(), groups.agg.aggregates.clone(), None);
+    match count_bound(having, &mut bounded, &mut aggregates, &mut bound) {
+        Ok(()) => (*cols, groups.agg.aggregates, groups.agg.having) = (bounded, aggregates, bound),
+        Err(PlanError::Unsupported(_)) => {}
+        Err(other) => return Err(other),
+    }
+    // Any other HAVING keeps a group by its truth, once the group's values are final. So
+    // does one beside a COUNT(DISTINCT), whose partials are pairs that no bound applies to.
+    let distinct = (groups.agg.aggregates.iter()).any(|a| a.kind == AggKind::CountDistinct);
+    if groups.agg.having.is_none() || distinct {
+        groups.agg.keep = match group_operand(having, cols, groups)? {
+            Operand::Computed(at) => Some(at),
+            _ => return Err(PlanError::Unsupported("HAVING is not a comparison")),
+        };
+    }
+    Ok(())
+}
+
 /// `plan` ordered as its LIMIT cuts it: after the query's own ORDER BY keys, every result
 /// column in `SELECT` order, ascending with NULLs last, as DuckDB orders
 /// `ORDER BY …, 1, 2, …, n`. Rows tied on all of them print the same, so the LIMIT keeps the
@@ -481,9 +609,7 @@ pub(super) fn output_name(expr: &Expr<'_>) -> String {
         Expr::Ident(Ident(name)) => name.to_string(),
         Expr::Qualified { table, column } => format!("{}.{}", table.0, column.0),
         Expr::Int(value) => value.to_string(),
-        Expr::Number(text) => text
-            .parse::<f64>()
-            .map_or(text.to_string(), |v| v.to_string()),
+        Expr::Number(number) => number.double().unwrap_or_default().to_string(),
         Expr::Str(value) => format!("'{value}'"),
         Expr::Agg {
             func: AggFn::Count,
@@ -616,9 +742,13 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// The column `expr` is: a table column, or the column computing it, added if new.
     fn resolve(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
+        if let Expr::Number(number @ Number::Scaled { .. }) = expr {
+            let (units, scale) = number.scaled().ok_or(scaled::PAST)?;
+            return self.add_scaled(ColumnExpr::Constant(Value::Int(units)), Some(scale));
+        }
         // A negated literal is the literal: `-1` is no arithmetic on a constant column. A
-        // float is DuckDB's DOUBLE, as a subquery's float answer is; DuckDB reads one written
-        // with a point as a DECIMAL, which agrees with it to about 15 digits.
+        // float is DuckDB's DOUBLE; DuckDB reads one written with a point as a DECIMAL, which
+        // agrees with it to about 15 digits.
         match (expr, expr_to_literal(expr)) {
             (Expr::Binary { .. }, Some(Literal::Int(value))) => {
                 return self.resolve(&Expr::Int(value))
@@ -644,8 +774,9 @@ impl<'q, 'a> Columns<'q, 'a> {
                     BinOp::Rem => ArithOp::Rem,
                     BinOp::Concat => return self.concat(expr),
                 };
-                if op == ArithOp::Rem {
-                    self.jumping([&**left, &**right])?;
+                if op == ArithOp::Rem && self.jumping([&**left, &**right])? == NumberKind::Decimal {
+                    // By 0 it is NULL, of a DECIMAL held in a double too, not the double's NaN.
+                    return self.arithmetic(op, left, &null_if(right, &Expr::Int(0)));
                 }
                 return self.arithmetic(op, left, right);
             }
@@ -1078,7 +1209,7 @@ fn column_id(expr: &Expr<'_>, columns: &[Column<'_>]) -> Result<u32, PlanError> 
 pub(super) fn expr_to_literal(expr: &Expr<'_>) -> Option<Literal> {
     match expr {
         Expr::Int(value) => Some(Literal::Int(*value)),
-        Expr::Number(text) => text.parse().ok().map(Literal::float),
+        Expr::Number(number) => number.double().map(Literal::float),
         Expr::Str(value) => Some(Literal::Text(value.to_string())),
         Expr::Binary {
             op: BinOp::Sub,
@@ -1086,8 +1217,11 @@ pub(super) fn expr_to_literal(expr: &Expr<'_>) -> Option<Literal> {
             right,
         } => match (left.as_ref(), right.as_ref()) {
             (Expr::Int(0), Expr::Int(value)) => value.checked_neg().map(Literal::Int),
-            (Expr::Int(0), Expr::Number(text)) => {
-                text.parse::<f64>().ok().map(|v| Literal::float(-v))
+            // A subquery's DECIMAL negated is a DECIMAL's arithmetic.
+            (Expr::Int(0), Expr::Number(number)) if !matches!(number, Number::Scaled { .. }) => {
+                // Only a DOUBLE's zero has a sign.
+                let zero = if number.is_double() { -0.0 } else { 0.0 };
+                number.double().map(|value| Literal::float(zero - value))
             }
             _ => None,
         },
@@ -1321,6 +1455,11 @@ fn group_operand(
     {
         return Ok(Operand::Key(key as u32));
     }
+    if let Expr::Number(number) = expr {
+        if let Some((units, scale)) = number.scaled() {
+            return Ok(groups.add(GroupValue::Constant(units), Held::Decimal(scale)));
+        }
+    }
     match expr_to_literal(expr) {
         Some(Literal::Int(value)) => return Ok(Operand::Int(value)),
         Some(Literal::Float(bits)) => return Ok(Operand::Float(bits)),
@@ -1464,10 +1603,7 @@ fn collect_filters(
     pred: &Expr<'_>,
     cols: &mut Columns<'_, '_>,
 ) -> Result<Vec<Predicate>, PlanError> {
-    let terms = chain(pred, |pred| match pred {
-        Expr::And(left, right) => Some((left, right)),
-        _ => None,
-    });
+    let terms = terms(pred);
     let mut out = Vec::with_capacity(terms.len());
     for term in terms {
         collect_filter(term, cols, &mut out)?;
@@ -1822,7 +1958,7 @@ fn literal_for_column(
             if float_text_literal(text).is_some() {
                 return Ok(value);
             }
-            date_days(text)
+            days_from_text(text.as_bytes())
                 .map(Literal::Int)
                 .ok_or(PlanError::TextForNumber)
         }
@@ -1878,7 +2014,7 @@ fn column_literal(
             }
             let days = match date {
                 Some(days) => Some(days),
-                None => date_days(text(EXPECTED)?),
+                None => days_from_text(text(EXPECTED)?.as_bytes()),
             };
             typed(days.map(Exact::integer), 0, EXPECTED)
         }
@@ -2036,7 +2172,7 @@ impl Exact {
 pub(super) fn exact_number(value: &Expr<'_>) -> Option<Exact> {
     match value {
         Expr::Int(value) => Some(Exact::integer(*value)),
-        Expr::Number(text) => number_text(text),
+        Expr::Number(number) => exact(*number),
         Expr::Binary { op, left, right } => {
             let (left, right) = (exact_number(left)?, exact_number(right)?);
             let frac = left.frac.max(right.frac);
@@ -2058,6 +2194,22 @@ pub(super) fn exact_number(value: &Expr<'_>) -> Option<Exact> {
             })
         }
         _ => None,
+    }
+}
+
+/// `number` by its digits, a double's as few as tell it from the next.
+fn exact(number: Number<'_>) -> Option<Exact> {
+    match number {
+        Number::Written(text) => number_text(text),
+        Number::Scaled { units, scale } => Some(Exact {
+            digits: units,
+            frac: scale.into(),
+        }),
+        Number::Double(value, _) => {
+            let Exact { digits, frac } = number_text(&format!("{:e}", value.abs()))?;
+            let digits = if value < 0.0 { -digits } else { digits };
+            Some(Exact { digits, frac })
+        }
     }
 }
 
@@ -2121,7 +2273,7 @@ fn time_of_day(text: &str) -> Option<Exact> {
 /// fraction of a second. An instant's (`utc`) may end in its offset from UTC, `Z` or
 /// `±HH[:MM]`; without one it is UTC.
 pub(super) fn timestamp(text: &str, utc: bool) -> Option<Exact> {
-    let days = date_days(text.get(..10)?)?;
+    let days = days_from_text(text.as_bytes().get(..10)?)?;
     let seconds = i128::from(days) * 86_400;
     let Some(rest) = text.get(10..).filter(|rest| !rest.is_empty()) else {
         return Some(Exact {
@@ -2153,33 +2305,6 @@ pub(super) fn timestamp(text: &str, utc: bool) -> Option<Exact> {
         digits: (seconds - offset) * unit + time.digits,
         frac: time.frac,
     })
-}
-
-/// Days since 1970-01-01 for an ISO `YYYY-MM-DD` date.
-pub(in crate::plan) fn date_days(text: &str) -> Option<i64> {
-    let bytes = text.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return None;
-    }
-    let digits = |range: std::ops::Range<usize>| -> Option<i64> {
-        let part = text.get(range)?;
-        part.bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| part.parse().ok())?
-    };
-    let (year, month, day) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let month_days = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    if !(1..=month_days).contains(&day) {
-        return None;
-    }
-    Some(wcol_data::date::days_from_civil(year, month, day))
 }
 
 #[cfg(test)]
@@ -2934,12 +3059,6 @@ mod tests {
 
     #[test]
     fn date_literals_become_days_for_numeric_columns() {
-        assert_eq!(date_days("1970-01-01"), Some(0));
-        assert_eq!(date_days("2013-07-01"), Some(15_887));
-        assert_eq!(date_days("2000-02-29"), Some(11_016));
-        assert_eq!(date_days("1969-12-31"), Some(-1));
-        assert_eq!(date_days("2013-02-29"), None);
-        assert_eq!(date_days("2013-7-1"), None);
         let plan = plan(
             "SELECT COUNT(*) FROM hits WHERE CounterID >= '2013-07-01' AND URL = '2013-07-01'",
         )

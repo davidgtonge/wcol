@@ -20,14 +20,33 @@ pub enum ObjectLocation {
     Url(String),
 }
 
-/// A table a job reads: one object, or several with one schema (`"keys": [...]` in one bucket, or
-/// http(s) URLs with no bucket). A job's objects are its tables' in the tables' order, each one's
-/// in the order listed.
+/// An Iceberg table, as a catalog the host knows by name names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergName {
+    pub catalog: String,
+    /// Its levels, outermost first.
+    pub namespace: Vec<String>,
+    pub table: String,
+}
+
+/// Where a table's rows are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableLocation {
+    /// One object, or several with one schema (`"keys": [...]` in one bucket, or http(s) URLs
+    /// with no bucket). Order is the job's source order.
+    Objects(Vec<ObjectLocation>),
+    /// The data files of its current snapshot, which the host finds
+    /// ([`read_table`](crate::plan::iceberg_table::read_table)).
+    Iceberg(IcebergName),
+}
+
+/// A table a job reads. A job's objects are its tables' in the tables' order, each one's in the
+/// order listed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamedObject {
     pub table: String,
-    pub locations: Vec<ObjectLocation>,
-    /// Its integer columns read as another type ([`parse_types`]).
+    pub location: TableLocation,
+    /// Its columns read as another type ([`parse_types`]).
     pub types: Vec<(String, Logical)>,
 }
 
@@ -100,6 +119,15 @@ impl PlannerHints {
 }
 
 impl JobRequest {
+    /// Its query; none for an export of its whole table.
+    pub fn sql(&self) -> Option<&str> {
+        match self {
+            JobRequest::Json { sql, .. } => Some(sql),
+            JobRequest::CreateModel { query_sql, .. } => Some(query_sql),
+            JobRequest::Parquet { sql, .. } => sql.as_deref(),
+        }
+    }
+
     pub fn idempotency_key(&self) -> Option<&str> {
         match self {
             JobRequest::Json {
@@ -384,8 +412,11 @@ fn parse_sources(value: Option<&Value>) -> Result<Vec<NamedObject>, String> {
         let what = format!("sources.{table}");
         Ok(NamedObject {
             table: table.clone(),
-            locations: parse_table_objects(location, &what)?,
             types: parse_types(location.get("types"), &what)?,
+            location: match location.get("iceberg") {
+                Some(name) => TableLocation::Iceberg(parse_iceberg(name, location, &what)?),
+                None => TableLocation::Objects(parse_table_objects(location, &what)?),
+            },
         })
     };
     tables.iter().map(source).collect()
@@ -393,7 +424,8 @@ fn parse_sources(value: Option<&Value>) -> Result<Vec<NamedObject>, String> {
 
 /// `"types": {"EventDate": "DATE", "EventTime": "TIMESTAMP_S"}`: integer columns read as days
 /// since 1970-01-01, or as seconds since 1970-01-01 00:00, as a view's casts would read them.
-/// ClickBench's tables so type the integers its Parquet file stores.
+/// ClickBench's tables so type the integers its Parquet file stores. A CSV file's columns can be
+/// typed `VARCHAR`, whatever its samples hold.
 fn parse_types(value: Option<&Value>, what: &str) -> Result<Vec<(String, Logical)>, String> {
     let Some(value) = value else {
         return Ok(Vec::new());
@@ -404,13 +436,46 @@ fn parse_types(value: Option<&Value>, what: &str) -> Result<Vec<(String, Logical
     let typed = |(column, ty): (&String, &Value)| {
         let logical = ty.as_str().and_then(source_type);
         let logical =
-            logical.ok_or_else(|| format!("{what}.types.{column} must be DATE or TIMESTAMP_S"))?;
+            logical.ok_or_else(|| format!("{what}.types.{column} must be {SOURCE_TYPES}"))?;
         Ok((column.clone(), logical))
     };
     types.iter().map(typed).collect()
 }
 
-/// The type a source's `types` names.
+/// `{"iceberg": {"catalog": .., "namespace": .. | [.., ..], "table": ..}}`, alone in `source`:
+/// the table's own schema types its columns.
+fn parse_iceberg(name: &Value, source: &Value, what: &str) -> Result<IcebergName, String> {
+    if source.as_object().is_none_or(|fields| fields.len() != 1) {
+        return Err(format!("{what} takes iceberg and nothing else"));
+    }
+    let text = |value: &Value, field: &str| {
+        let text = value.as_str().filter(|text| !text.is_empty());
+        text.map(str::to_owned)
+            .ok_or_else(|| format!("{what}.iceberg.{field} is required"))
+    };
+    // Both are parts of a URL of the catalog, which these would make another of.
+    let name_in_url = |value: &Value, field: &str| match text(value, field)?.as_str() {
+        dots @ ("." | "..") => Err(format!("{what}.iceberg.{field} cannot be {dots}")),
+        name => Ok(name.to_owned()),
+    };
+    let namespace = match &name["namespace"] {
+        Value::Array(levels) if !levels.is_empty() => levels
+            .iter()
+            .map(|level| name_in_url(level, "namespace"))
+            .collect::<Result<_, _>>()?,
+        level => vec![name_in_url(level, "namespace")?],
+    };
+    Ok(IcebergName {
+        catalog: text(&name["catalog"], "catalog")?,
+        namespace,
+        table: name_in_url(&name["table"], "table")?,
+    })
+}
+
+/// The types a source's `types` may name.
+pub const SOURCE_TYPES: &str = "DATE, TIMESTAMP_S or VARCHAR";
+
+/// The type a source's `types` names: one of [`SOURCE_TYPES`].
 pub fn source_type(name: &str) -> Option<Logical> {
     match name {
         "DATE" => Some(Logical::Date),
@@ -418,6 +483,7 @@ pub fn source_type(name: &str) -> Option<Logical> {
             unit: TimeUnit::Seconds,
             utc: false,
         }),
+        "VARCHAR" => Some(Logical::String),
         _ => None,
     }
 }
@@ -608,11 +674,15 @@ mod tests {
             utc: false,
         };
         assert_eq!(
-            typed(r#"{"d": "DATE", "t": "TIMESTAMP_S"}"#).unwrap(),
-            [("d".into(), Logical::Date), ("t".into(), seconds)]
+            typed(r#"{"d": "DATE", "s": "VARCHAR", "t": "TIMESTAMP_S"}"#).unwrap(),
+            [
+                ("d".into(), Logical::Date),
+                ("s".into(), Logical::String),
+                ("t".into(), seconds)
+            ]
         );
         let err = typed(r#"{"t": "TIMESTAMP"}"#).unwrap_err();
-        assert_eq!(err, "sources.hits.types.t must be DATE or TIMESTAMP_S");
+        assert!(err.contains("types.t must be DATE, TIMESTAMP_S or VARCHAR"));
         assert!(typed(r#"["d"]"#).is_err());
     }
 
@@ -670,8 +740,8 @@ mod tests {
             panic!("not json");
         };
         assert_eq!(
-            sources[0].locations,
-            vec![
+            sources[0].location,
+            TableLocation::Objects(vec![
                 ObjectLocation::Bucket {
                     bucket: "b".into(),
                     key: "p/0.parquet".into()
@@ -680,7 +750,7 @@ mod tests {
                     bucket: "b".into(),
                     key: "p/1.parquet".into()
                 },
-            ]
+            ])
         );
         let JobRequest::Json { sources, .. } = parse_job_request(&body(
             r#"{"keys":["https://data.example/a.parquet","http://data.example/b.parquet"]}"#,
@@ -689,13 +759,34 @@ mod tests {
             panic!("not json");
         };
         assert_eq!(
-            sources[0].locations,
-            vec![
+            sources[0].location,
+            TableLocation::Objects(vec![
                 ObjectLocation::Url("https://data.example/a.parquet".into()),
                 ObjectLocation::Url("http://data.example/b.parquet".into()),
-            ]
+            ])
+        );
+        let JobRequest::Json { sources, .. } = parse_job_request(&body(
+            r#"{"iceberg":{"catalog":"c","namespace":["a","b"],"table":"t"}}"#,
+        ))
+        .unwrap() else {
+            panic!("not json");
+        };
+        assert_eq!(
+            sources[0].location,
+            TableLocation::Iceberg(IcebergName {
+                catalog: "c".into(),
+                namespace: vec!["a".into(), "b".into()],
+                table: "t".into(),
+            })
         );
         for bad in [
+            r#"{"iceberg":{"catalog":"c","namespace":[],"table":"t"}}"#,
+            r#"{"iceberg":{"catalog":"c","namespace":"a"}}"#,
+            r#"{"iceberg":{"catalog":"c","namespace":"a","table":"t"},"types":{"d":"DATE"}}"#,
+            r#"{"iceberg":{"catalog":"c","namespace":"..","table":"t"}}"#,
+            r#"{"iceberg":{"catalog":"c","namespace":["a","."],"table":"t"}}"#,
+            r#"{"iceberg":{"catalog":"c","namespace":"a","table":".."}}"#,
+            r#"{"iceberg":"t"}"#,
             r#"{"bucket":"b","keys":[]}"#,
             r#"{"keys":["p/0.parquet"]}"#,
             r#"{"bucket":"b","key":"a","keys":["c"]}"#,

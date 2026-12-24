@@ -192,6 +192,18 @@ fn a_scan_of_several_objects_claims_nothing() {
     }
 }
 
+/// The lengths are a footer's, so a sum past `u64` is the job's data, not the planner's bug.
+#[test]
+fn fetches_whose_bytes_overflow_are_bad_input() {
+    let mut scan = scan_of(0, 0..2, &[&[0], &[1]]);
+    for fetch in &mut scan.fetches {
+        fetch.length = u64::MAX;
+    }
+    let err = node_scans(&BTreeMap::from([(NodeId(3), scan)]), &|_, _, _| 1).unwrap_err();
+    assert_eq!(err.class(), ErrorClass::BadInput);
+    assert_eq!(err.as_str(), "node 3: fetched bytes overflow");
+}
+
 #[test]
 fn a_table_of_no_row_groups_scans_nothing_on_the_first_slot() {
     let scans = node_scans(&BTreeMap::new(), &|_, _, _| 0).unwrap();

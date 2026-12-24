@@ -1,6 +1,6 @@
 //! Merge bounded composite-key samples from scan nodes into range split points.
 
-use crate::plan::physical_plan::ParquetMetadataCatalog;
+use crate::plan::physical_plan::{ParquetMetadataCatalog, PlanError};
 use wcol_exec::kernels::range::compare_composite;
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_predicate::Literal;
@@ -8,13 +8,18 @@ use wcol_predicate::Literal;
 /// Footer samples drawn per sort key.
 const SAMPLE_SIZE: usize = 8192;
 
+/// Why a sort's boundaries were not planned: WCOL refuses the query.
+fn failed(why: impl Into<String>) -> PlanError {
+    PlanError::RangeSort(why.into())
+}
+
 /// Range split points from footer min/max samples: `partitions - 1` interior keys in sort
 /// order (see [`boundaries_from_samples`]).
 pub fn boundaries_from_catalog(
     keys: &[SortKey],
     partitions: u32,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Vec<Vec<Literal>>, String> {
+) -> Result<Vec<Vec<Literal>>, PlanError> {
     boundaries_from_samples(
         keys,
         partitions,
@@ -27,12 +32,12 @@ fn boundaries_from_samples(
     keys: &[SortKey],
     partitions: u32,
     mut samples: Vec<Vec<Literal>>,
-) -> Result<Vec<Vec<Literal>>, String> {
+) -> Result<Vec<Vec<Literal>>, PlanError> {
     if partitions < 2 {
-        return Err("range sort requires at least two partitions".into());
+        return Err(failed("range sort requires at least two partitions"));
     }
     if samples.is_empty() {
-        return Err("sort-key sample is empty".into());
+        return Err(failed("sort-key sample is empty"));
     }
     samples.sort_by(|left, right| compare_composite(keys, left, right, |value| Some(value)));
     let splits_needed = (partitions - 1) as usize;
@@ -50,9 +55,9 @@ fn footer_composite_samples(
     keys: &[SortKey],
     metadata: &ParquetMetadataCatalog,
     sample_size: usize,
-) -> Result<Vec<Vec<Literal>>, String> {
+) -> Result<Vec<Vec<Literal>>, PlanError> {
     if sample_size == 0 {
-        return Err("sort-key sample size must be > 0".into());
+        return Err(failed("sort-key sample size must be > 0"));
     }
     let mut rows = Vec::with_capacity(sample_size);
     for rank in 0..sample_size {
@@ -70,9 +75,9 @@ fn scalar_at_quantile(
     key: &SortKey,
     t: f64,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Literal, String> {
+) -> Result<Literal, PlanError> {
     let SortTarget::Column(column) = key.target else {
-        return Err("range sort keys must be scan columns".into());
+        return Err(failed("range sort keys must be scan columns"));
     };
     let column = column as usize;
     let physical = metadata.leaf_physical.get(column).copied().unwrap_or(-1);
@@ -113,20 +118,24 @@ fn scalar_at_quantile(
         return Ok(Literal::Text(text_quantile_from_ndv(column, t, metadata)));
     }
 
-    Err(format!(
+    Err(failed(format!(
         "footer has no usable statistics for sort column {column} (physical={physical})"
-    ))
+    )))
 }
 
-fn decode_float(physical: i32, bytes: &[u8]) -> Result<f64, String> {
+fn decode_float(physical: i32, bytes: &[u8]) -> Result<f64, PlanError> {
     match physical {
-        4 if bytes.len() >= 4 => {
-            Ok(f32::from_le_bytes(bytes[..4].try_into().map_err(|_| "float stat length")?) as f64)
-        }
+        4 if bytes.len() >= 4 => Ok(f32::from_le_bytes(
+            bytes[..4]
+                .try_into()
+                .map_err(|_| failed("float stat length"))?,
+        ) as f64),
         5 if bytes.len() >= 8 => Ok(f64::from_le_bytes(
-            bytes[..8].try_into().map_err(|_| "double stat length")?,
+            bytes[..8]
+                .try_into()
+                .map_err(|_| failed("double stat length"))?,
         )),
-        _ => Err("float column stat has unexpected encoding".into()),
+        _ => Err(failed("float column stat has unexpected encoding")),
     }
 }
 

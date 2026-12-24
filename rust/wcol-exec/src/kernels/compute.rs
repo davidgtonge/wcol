@@ -11,7 +11,7 @@ use std::sync::Arc;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::emptied_views;
 use wcol_data::error::WcolResult;
-use wcol_data::mask::words_for;
+use wcol_data::mask::{for_each_set, words_for};
 
 use wcol_data::{
     DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, EntryKind, FloatValues,
@@ -128,6 +128,9 @@ enum Kind {
     Text(Box<Text>),
     Case(Box<Case>),
     Number(Box<Number>),
+    Fingerprint(Box<Fingerprints>),
+    /// The high halves the fingerprint column it reads holds: no rows of its own.
+    FingerprintHigh,
     TextCompare(Box<TextCompare>),
     Concat(Box<Concat>),
     /// The same text on every row: each row's id 0, of a dictionary of it alone, which takes
@@ -136,6 +139,17 @@ enum Kind {
         ids: Vec<u32>,
         dictionary: DictionaryValues,
     },
+}
+
+/// A text column's fingerprints, a batch's rows: each row's low half, its own column, and
+/// its high half, which the column after it lends ([`Kind::FingerprintHigh`]). So a row's text
+/// is hashed once for both.
+struct Fingerprints {
+    low: Vec<i64>,
+    high: Vec<i64>,
+    /// Each entry's halves of the last dictionary, `from`: an entry is hashed once.
+    entries: Vec<(i64, i64)>,
+    from: Option<DictionaryId>,
 }
 
 struct Ints {
@@ -231,6 +245,16 @@ impl Computing {
                 ColumnExpr::Concat { parts } => {
                     Kind::Concat(Box::new(Concat::new(parts, batch_rows, bound.rows)))
                 }
+                ColumnExpr::Fingerprint { .. } => {
+                    Kind::Fingerprint(Box::new(Fingerprints::new(batch_rows)))
+                }
+                ColumnExpr::FingerprintHigh { low } => {
+                    let fingerprint = |at: usize| matches!(columns[at].kind, Kind::Fingerprint(_));
+                    if !before(*low).is_some_and(fingerprint) {
+                        return Err(format!("computed column {id} reads no fingerprint").into());
+                    }
+                    Kind::FingerprintHigh
+                }
                 // A constant's rows are written once, here.
                 ColumnExpr::Constant(Value::Int(value)) => {
                     Kind::Int(Ints::new(expr, *value, batch_rows))
@@ -294,6 +318,9 @@ impl Computing {
                 ColumnExpr::MinuteOfHour { .. }
                 | ColumnExpr::ByteLength { .. }
                 | ColumnExpr::CharLength { .. } => ints + 2 * dictionary_bytes + dictionary,
+                // Both halves of each row, and of each dictionary entry.
+                ColumnExpr::Fingerprint { .. } => 2 * ints + 4 * dictionary_bytes,
+                ColumnExpr::FingerprintHigh { .. } => 0,
                 ColumnExpr::RowId | ColumnExpr::Constant(Value::Int(_) | Value::Float(_)) => ints,
                 // Its rows, and each operand's widened, which is more than two texts' mask.
                 ColumnExpr::Arith { .. }
@@ -356,6 +383,13 @@ impl Computing {
             let (id, nulls) = (column.id, &mut column.nulls[..]);
             match (&mut column.kind, input) {
                 (Kind::Int(ints), input) => ints.compute(id, input, rows, nulls)?,
+                (Kind::Fingerprint(prints), Some(input)) => {
+                    prints.compute(id, input, rows, selected, nulls)?
+                }
+                (Kind::Fingerprint(_), None) => {
+                    return Err(format!("fingerprint column {id} has no input").into())
+                }
+                (Kind::FingerprintHigh, _) => {}
                 (Kind::Text(text), Some(input)) => {
                     text.compute(id, input, batch, selected, nulls)?
                 }
@@ -496,6 +530,26 @@ fn view<'a>(columns: &'a [Column], at: usize, batch: &WcolBatch<'a>) -> WcolResu
         },
         Kind::Case(case) => case.view(id, rows, nulls),
         Kind::Number(number) => number.view(id, rows, nulls),
+        Kind::Fingerprint(prints) => WcolColumn::I64 {
+            column: id,
+            values: IntValues::I64(&prints.low[..rows]),
+            nulls,
+        },
+        Kind::FingerprintHigh => match column.input {
+            Input::Computed(from) => match &columns[from] {
+                Column {
+                    kind: Kind::Fingerprint(prints),
+                    nulls,
+                    ..
+                } => WcolColumn::I64 {
+                    column: id,
+                    values: IntValues::I64(&prints.high[..rows]),
+                    nulls: &nulls[..rows],
+                },
+                _ => return Err(format!("computed column {id} reads no fingerprint").into()),
+            },
+            _ => return Err(format!("computed column {id} reads no fingerprint").into()),
+        },
         Kind::TextCompare(compare) => compare.view(id, rows, nulls),
         Kind::Concat(concat) => concat.view(id, rows, nulls),
         Kind::Word { ids, dictionary } => dict((&ids[..rows], nulls), dictionary),
@@ -505,6 +559,93 @@ fn view<'a>(columns: &'a [Column], at: usize, batch: &WcolBatch<'a>) -> WcolResu
             nulls,
         },
     })
+}
+
+/// The halves of `text`'s fingerprint, low then high.
+#[inline]
+fn halves(text: &[u8]) -> (i64, i64) {
+    let print = wcol_aggregate::fingerprint(text);
+    (print as u64 as i64, (print >> 64) as u64 as i64)
+}
+
+impl Fingerprints {
+    fn new(batch_rows: usize) -> Self {
+        Self {
+            low: vec![0; batch_rows],
+            high: vec![0; batch_rows],
+            entries: Vec::new(),
+            from: None,
+        }
+    }
+
+    /// The halves of each row that `selected` keeps (all without): a row it drops is not
+    /// hashed, and holds whatever the last batch left. A row whose span lies outside its
+    /// bytes, as one the scanner left unset may, takes those of no bytes.
+    fn compute(
+        &mut self,
+        id: u32,
+        input: WcolColumn<'_>,
+        rows: usize,
+        selected: Option<&[u32]>,
+        nulls: &mut [u8],
+    ) -> WcolResult<()> {
+        match input {
+            WcolColumn::Utf8 {
+                offsets,
+                lengths,
+                bytes,
+                nulls: present,
+                ..
+            } => {
+                let span = |row: usize| match lengths {
+                    Some(lengths) => {
+                        let rest = bytes.get(*offsets.get(row)? as usize..)?;
+                        rest.get(..*lengths.get(row)? as usize)
+                    }
+                    None => bytes.get(*offsets.get(row)? as usize..*offsets.get(row + 1)? as usize),
+                };
+                let (low, high) = (&mut self.low[..rows], &mut self.high[..rows]);
+                let mut hash =
+                    |row: usize| (low[row], high[row]) = halves(span(row).unwrap_or(&[]));
+                match selected {
+                    Some(kept) => for_each_set(kept, |row| {
+                        if row < rows {
+                            hash(row)
+                        }
+                    }),
+                    None => (0..rows).for_each(hash),
+                }
+                nulls[..rows].copy_from_slice(&present[..rows]);
+                Ok(())
+            }
+            WcolColumn::DictId {
+                ids,
+                nulls: present,
+                dictionary,
+                ..
+            } => {
+                if self.from != Some(dictionary.id()) {
+                    let entries = dictionary.as_entries();
+                    self.entries.clear();
+                    for at in 0..entries.len() {
+                        let text = entries.bytes(at).ok_or("a text dictionary entry")?;
+                        self.entries.push(halves(text));
+                    }
+                    self.from = Some(dictionary.id());
+                }
+                // A NULL row's id may be any. Each row is a lookup, so dropped rows take one too.
+                let out = self.low[..rows].iter_mut().zip(&mut self.high[..rows]);
+                out.zip(ids).for_each(|((low, high), &entry)| {
+                    (*low, *high) = (self.entries.get(entry as usize).copied()).unwrap_or((0, 0));
+                });
+                nulls[..rows].copy_from_slice(&present[..rows]);
+                Ok(())
+            }
+            WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => {
+                Err(format!("computed column {id} needs text").into())
+            }
+        }
+    }
 }
 
 impl Ints {
@@ -543,6 +684,8 @@ impl Ints {
                 | ColumnExpr::TruncMinute { .. }
                 | ColumnExpr::DatePart { .. }
                 | ColumnExpr::DateTrunc { .. }
+                | ColumnExpr::Fingerprint { .. }
+                | ColumnExpr::FingerprintHigh { .. }
                 | ColumnExpr::Concat { .. },
                 _,
             ) => Err(format!("computed column {id} is not an integer expression").into()),

@@ -16,7 +16,7 @@ use crate::program::types::{SortKey, Window};
 use wcol_data::catalog::Logical;
 use wcol_parquet::codec::Codec;
 
-const COORDINATOR_WIRE_VERSION: u8 = 9;
+const COORDINATOR_WIRE_VERSION: u8 = 10;
 
 /// One column of a Parquet file a task writes, in output order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,10 +143,13 @@ pub enum CoordinatorStep {
         columns: Vec<ExportColumn>,
     },
     /// The rows `ids` names, in that order, put back together from a late read's column
-    /// groups by their `row_id` column (`ops::sort::rows_by_id`).
+    /// groups by their `row_id` column (`ops::sort::rows_by_id`). `beside` is one more column
+    /// group, which the planner holds already: row frames of those rows, with their row ids,
+    /// or none.
     RowsById {
         row_id: u32,
         ids: Vec<i64>,
+        beside: Vec<u8>,
     },
     /// Client JSON of `columns`, at most `row_cap` rows (0: no cap), from a root on the
     /// coordinator's slot (`finalise::json`). Only the coordinator build links the writer, so a
@@ -201,13 +204,19 @@ pub fn encode_coordinator_steps(steps: &[CoordinatorStep]) -> Vec<u8> {
                 push_export_format(&mut out, *format);
                 push_export_columns(&mut out, columns);
             }
-            CoordinatorStep::RowsById { row_id, ids } => {
+            CoordinatorStep::RowsById {
+                row_id,
+                ids,
+                beside,
+            } => {
                 out.push(5);
                 push_u32(&mut out, *row_id);
                 push_u32(&mut out, ids.len() as u32);
                 for id in ids {
                     push_u64(&mut out, *id as u64);
                 }
+                push_u32(&mut out, beside.len() as u32);
+                out.extend_from_slice(beside);
             }
             CoordinatorStep::Keep(column) => {
                 out.push(7);
@@ -269,6 +278,7 @@ fn decode_coordinator_step(bytes: &mut &[u8]) -> Result<CoordinatorStep, Logical
         5 => CoordinatorStep::RowsById {
             row_id: read_u32(bytes)?,
             ids: read_list(bytes, |bytes| Ok(read_u64(bytes)? as i64))?,
+            beside: read_list(bytes, read_u8)?,
         },
         7 => CoordinatorStep::Keep(read_u32(bytes)?),
         8 => CoordinatorStep::Window(read_list(bytes, decode_window)?),

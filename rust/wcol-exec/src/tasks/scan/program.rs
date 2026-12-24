@@ -286,7 +286,9 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
         | ColumnExpr::DatePart { .. }
         | ColumnExpr::DateTrunc { .. }
         | ColumnExpr::ByteLength { .. }
-        | ColumnExpr::CharLength { .. } => 0,
+        | ColumnExpr::CharLength { .. }
+        | ColumnExpr::Fingerprint { .. }
+        | ColumnExpr::FingerprintHigh { .. } => 0,
     }
 }
 

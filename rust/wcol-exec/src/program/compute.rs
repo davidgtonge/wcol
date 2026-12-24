@@ -178,6 +178,11 @@ pub enum ColumnExpr {
     ByteLength { text: u32 },
     /// The characters (Unicode code points) of a text column: DuckDB's `length`.
     CharLength { text: u32 },
+    /// The low half of a text column's 128-bit fingerprint ([`wcol_aggregate::fingerprint`]):
+    /// with [`Self::FingerprintHigh`], a fixed-width stand-in for the text as a group key.
+    Fingerprint { text: u32 },
+    /// The high half of the fingerprint whose low half computed column `low` holds.
+    FingerprintHigh { low: u32 },
     /// Each value of a text column mapped by `map`.
     MapText { text: u32, map: TextMap },
     /// Its parts' text back to back, NULL where any part is: DuckDB's `||`. A part is text, or
@@ -217,9 +222,11 @@ impl ColumnExpr {
             }
             Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
             Self::DatePart { column, .. } | Self::DateTrunc { column, .. } => Some(column),
-            Self::ByteLength { text } | Self::CharLength { text } | Self::MapText { text, .. } => {
-                Some(text)
-            }
+            Self::ByteLength { text }
+            | Self::CharLength { text }
+            | Self::Fingerprint { text }
+            | Self::FingerprintHigh { low: text }
+            | Self::MapText { text, .. } => Some(text),
         }
     }
 
@@ -241,6 +248,8 @@ impl ColumnExpr {
             | Self::MinuteOfHour { seconds: column }
             | Self::ByteLength { text: column }
             | Self::CharLength { text: column }
+            | Self::Fingerprint { text: column }
+            | Self::FingerprintHigh { low: column }
             | Self::MapText { text: column, .. } => *column = to(*column),
             Self::Concat { parts } => parts.iter_mut().for_each(|part| *part = to(*part)),
             Self::Case {
@@ -317,7 +326,9 @@ impl ColumnExpr {
             | Self::DatePart { .. }
             | Self::DateTrunc { .. }
             | Self::ByteLength { .. }
-            | Self::CharLength { .. } => Type::Int,
+            | Self::CharLength { .. }
+            | Self::Fingerprint { .. }
+            | Self::FingerprintHigh { .. } => Type::Int,
         }
     }
 
@@ -345,6 +356,8 @@ const CONCAT: u8 = 12;
 const ROUND: u8 = 13;
 const DATE_PART: u8 = 14;
 const DATE_TRUNC: u8 = 15;
+const FINGERPRINT: u8 = 16;
+const FINGERPRINT_HIGH: u8 = 17;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;
@@ -527,6 +540,14 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             out.push(CHAR_LENGTH);
             push_var(out, u64::from(text));
         }
+        &ColumnExpr::Fingerprint { text } => {
+            out.push(FINGERPRINT);
+            push_var(out, u64::from(text));
+        }
+        &ColumnExpr::FingerprintHigh { low } => {
+            out.push(FINGERPRINT_HIGH);
+            push_var(out, u64::from(low));
+        }
         ColumnExpr::MapText { text, map } => {
             out.push(MAP_TEXT);
             push_var(out, u64::from(*text));
@@ -650,6 +671,12 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
         CHAR_LENGTH => ColumnExpr::CharLength {
             text: read_var_u32(cur)?,
         },
+        FINGERPRINT => ColumnExpr::Fingerprint {
+            text: read_var_u32(cur)?,
+        },
+        FINGERPRINT_HIGH => ColumnExpr::FingerprintHigh {
+            low: read_var_u32(cur)?,
+        },
         MAP_TEXT => ColumnExpr::MapText {
             text: read_var_u32(cur)?,
             map: match read_u8(cur)? {
@@ -713,6 +740,8 @@ mod tests {
             ColumnExpr::Constant(Value::Text("a'b".into())),
             ColumnExpr::Constant(Value::Float((-0.5f64).to_bits())),
             ColumnExpr::CharLength { text: 3 },
+            ColumnExpr::Fingerprint { text: 3 },
+            ColumnExpr::FingerprintHigh { low: 4 },
             ColumnExpr::DatePart {
                 column: 3,
                 field: DateField::Second,

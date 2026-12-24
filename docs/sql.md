@@ -97,6 +97,8 @@ Runs:
 
 NULLs sort last, with `DESC` too, unless `NULLS FIRST` says otherwise. Rows that `ORDER BY` leaves tied come in any order.
 
+The few most counted groups of one text column, as `SELECT url, COUNT(*) AS c … GROUP BY url ORDER BY c DESC LIMIT 10` asks for, are grouped by a 128-bit fingerprint of the text, and the text is read only for the groups printed. Two different texts with one fingerprint would be counted as one group: among 18 million different texts the chance of any such pair is about 5 in 10²⁵.
+
 Refused:
 
 - Every other aggregate, such as `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`.

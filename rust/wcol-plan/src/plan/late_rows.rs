@@ -45,7 +45,7 @@ const SCAN_GROUP_BYTES: u64 = 32 << 20;
 
 /// A limited row query whose printed columns are worth reading late.
 #[derive(Debug, PartialEq)]
-struct LateQuery {
+pub(crate) struct LateQuery {
     table: String,
     predicates: Vec<Predicate>,
     keys: Vec<SortKey>,
@@ -120,16 +120,21 @@ fn worth_reading_late(
         .copied()
         .filter(|column| !query.narrow.contains(column))
         .collect();
-    let fits_ids = objects.iter().all(|(_, footer)| {
-        footer.chunks.iter().all(|chunk| {
-            chunk.row_group < MAX_ROW_GROUPS
-                && footer.row_groups[chunk.row_group as usize] < MAX_GROUP_ROWS
-        })
-    });
+    let fits_ids = fits_row_ids(objects.iter().map(|(_, footer)| *footer));
     if query.skip.saturating_add(query.fetch) > LATE_MAX_ROWS || wide.is_empty() || !fits_ids {
         return Ok(false);
     }
     Ok(!scans_whole(logical, table, batch_rows, config)?)
+}
+
+/// Whether every row of `footers`' files has a row id.
+pub(crate) fn fits_row_ids<'a>(mut footers: impl Iterator<Item = &'a Plan>) -> bool {
+    footers.all(|footer| {
+        footer.chunks.iter().all(|chunk| {
+            chunk.row_group < MAX_ROW_GROUPS
+                && footer.row_groups[chunk.row_group as usize] < MAX_GROUP_ROWS
+        })
+    })
 }
 
 /// Uncompressed bytes of `columns` in each row group of `footer` that `keep` accepts.
@@ -196,6 +201,20 @@ fn scan_plan(
 }
 
 impl LateQuery {
+    /// `columns` of `table` to read back for rows another graph picked: no pick of its own.
+    pub(crate) fn of_columns(table: &str, columns: Vec<u32>, row_id: u32) -> Self {
+        Self {
+            table: table.to_string(),
+            predicates: Vec::new(),
+            keys: Vec::new(),
+            skip: 0,
+            fetch: 0,
+            projection: columns,
+            narrow: Vec::new(),
+            row_id,
+        }
+    }
+
     /// The winners' row ids, in result order. Rows tied on the query's keys go by row id, their
     /// position in the table, so the same rows win at the cut whichever scan arrives first.
     fn pick(&self) -> WcolLogicalPlan {
@@ -284,22 +303,39 @@ pub fn plan_late_read(
         .ok_or("this query does not read its rows late")?;
     let columns = row_result_columns(items)?;
     let ids = i64_column_values(picked, query.row_id)?;
-    let nodes = read_back_scans(&query, objects, start, &ids, batch_rows, config)?;
-    let mut steps = vec![
-        CoordinatorStep::RowsById {
-            row_id: query.row_id,
-            ids,
-        },
-        CoordinatorStep::Project(query.projection.clone()),
-    ];
+    let mut then = vec![CoordinatorStep::Project(query.projection.clone())];
     if let LateOutput::Parquet(format) = output {
-        steps.push(CoordinatorStep::Parquet {
+        then.push(CoordinatorStep::Parquet {
             format,
             columns: export_columns_of(&query.projection, &table.catalog)?,
         });
     }
+    let (sources, beside) = ((objects, start), Vec::new());
+    let exec = read_back_graph(&query, sources, ids, beside, then, batch_rows, config)?;
+    Ok((exec, columns))
+}
+
+/// A graph that reads `query`'s columns back for the rows `ids` names, of `objects`, the
+/// job's sources from `start` on: scans, and a root that puts their rows together in `ids`'
+/// order with `beside`, row frames of one more column group of those rows, then runs `then`.
+pub(crate) fn read_back_graph(
+    query: &LateQuery,
+    (objects, start): (&[(&str, &Plan)], usize),
+    ids: Vec<i64>,
+    beside: Vec<u8>,
+    then: Vec<CoordinatorStep>,
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> WcolResult<ExecutionPlan> {
+    let nodes = read_back_scans(query, objects, start, &ids, batch_rows, config)?;
+    let join = CoordinatorStep::RowsById {
+        row_id: query.row_id,
+        ids,
+        beside,
+    };
+    let steps = std::iter::once(join).chain(then).collect();
     let root = row_root_program(nodes.len() as u32, steps);
-    Ok((build_row_graph(nodes, root, config)?, columns))
+    build_row_graph(nodes, root, config)
 }
 
 /// The scans that read `query`'s `SELECT` list back for the rows `ids` names: one per column

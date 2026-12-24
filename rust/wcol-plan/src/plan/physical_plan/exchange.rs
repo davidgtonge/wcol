@@ -194,7 +194,7 @@ pub(super) const GROUP_ONLY_DISTINCT_MIN_GROUPS: u64 = 4096;
 pub(super) const FEW_VALUES_DICTIONARY_BYTES: u64 = 64 * 1024;
 
 /// Every chunk of `column` is dictionary-encoded with a small dictionary.
-pub(super) fn few_valued_key(column: u32, metadata: &ParquetMetadataCatalog) -> bool {
+pub(crate) fn few_valued_key(column: u32, metadata: &ParquetMetadataCatalog) -> bool {
     metadata
         .leaf_dictionary_bytes
         .get(column as usize)

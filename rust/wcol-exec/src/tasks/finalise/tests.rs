@@ -78,6 +78,7 @@ fn program() -> FinaliseProgram {
             CoordinatorStep::RowsById {
                 row_id: 3,
                 ids: vec![-1, 7, 1 << 40],
+                beside: vec![1, 2, 3],
             },
             CoordinatorStep::Parquet {
                 format: ExportFormat::plain(4096),

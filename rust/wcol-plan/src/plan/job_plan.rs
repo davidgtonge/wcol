@@ -16,6 +16,7 @@ use crate::plan::execution_graph::{
     attach_output_plan, encode_execution_plan_wire, write_json_at_root, ExecutionPlan,
     RootOutputKind, TaskProgram,
 };
+use crate::plan::fingerprint_keys::{fingerprint_query, has_row_ids, top_counts};
 use crate::plan::iceberg_append::AppendTarget;
 use crate::plan::iceberg_table::IcebergTable;
 use crate::plan::job::{
@@ -33,7 +34,7 @@ use crate::plan::physical_plan::{
     NATIVE_READS_AHEAD,
 };
 use crate::plan::query_dispatch::{
-    parse_sql, plan_inlined, plan_logical_job, sql_error, PlannedQuery,
+    parse_sql, plan_inlined, plan_logical_job, sql_error, PlannedQuery, Table,
 };
 use crate::plan::result::check_exported;
 #[cfg(feature = "native")]
@@ -343,7 +344,9 @@ fn plan_json(
         group_bytes,
     };
     match next_graph(sql, &mut sources, steps, batch_rows, &config, late)? {
-        Next::Subquery(exec, columns, group_bytes) => Ok(step(exec, columns, group_bytes)),
+        Next::Subquery(exec, columns, group_bytes) | Next::Groups(exec, columns, group_bytes) => {
+            Ok(step(exec, columns, group_bytes))
+        }
         Next::Pick(mut exec, columns, group_bytes) => {
             tighten_root_row_cap(&mut exec, row_cap)?;
             Ok(step(exec, columns, group_bytes))
@@ -406,6 +409,7 @@ fn plan_export(
                 "a SELECT without FROM has no Parquet export",
             ))
         }
+        Next::Groups(..) => return Err("a fingerprint query's groups for an export".into()),
         Next::Query(planned) => planned,
     };
     check_exported(planned.output())?;
@@ -567,6 +571,9 @@ enum Next<'s> {
     Subquery(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
     /// A late read's first step, which picks its rows.
     Pick(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
+    /// A fingerprint query's first step, which picks its groups ([`fingerprint_query`]). Its
+    /// rows come back whole: a row cap would hide a tie past it.
+    Groups(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
     /// A late read's last graph, which reads the picked rows back.
     ReadBack(ExecutionPlan, Vec<ResultColumn>),
     /// The one row of a query without FROM, which reads nothing ([`one_row`]).
@@ -627,7 +634,8 @@ impl Planned<'_> {
 
 /// What of a query job of `sql` over `sources` runs after `steps`: each nested query that runs
 /// first, in order ([`answer_subqueries`]), then a late read's two graphs where `late` says
-/// where its rows go and the query reads late, else the query's one graph.
+/// where its rows go and the query reads late, else the query's one graph. A JSON job's query
+/// of a few of a text key's most counted groups runs as its two graphs ([`fingerprint_query`]).
 fn next_graph<'s>(
     sql: &str,
     sources: &'s mut Sources,
@@ -671,6 +679,39 @@ fn next_graph<'s>(
     // Before the pick runs, not once its rows are to be written.
     if let Some(LateOutput::Parquet(_)) = late {
         check_exported(&planned.1)?;
+    }
+    // The cheap test first: the rest reads the table's catalog.
+    let by_fingerprint = match late {
+        Some(LateOutput::Rows) if top_counts(&planned.0).is_some() => {
+            let read = Table::new(&planned.0.table, table.files())?;
+            Some(read)
+                .filter(has_row_ids)
+                .and_then(|read| fingerprint_query(&planned, &read.catalog, &read.metadata))
+        }
+        _ => None,
+    };
+    if let Some(query) = by_fingerprint {
+        return match steps {
+            [] => {
+                let pick = query.pick.clone();
+                let (mut exec, plan, columns) =
+                    plan_logical_job(pick, table.files(), config.max_nodes, batch_rows, config)?;
+                table.place(&mut exec)?;
+                Ok(Next::Groups(exec, columns, plan.estimated_group_bytes()))
+            }
+            [picked] => {
+                let start = table.places().start;
+                match query.read_back(objects, start, picked, batch_rows, config)? {
+                    Some((mut exec, columns)) => {
+                        table.place(&mut exec)?;
+                        Ok(Next::ReadBack(exec, columns))
+                    }
+                    // Groups tie at the cut: the query's one graph orders them by text.
+                    None => Ok(Next::Query(Planned::Table(Box::new(planned), table))),
+                }
+            }
+            _ => Err("more step results than the job has steps".into()),
+        };
     }
     // A step left after the nested queries' is the pick's: only a late read runs one.
     match (late, steps) {

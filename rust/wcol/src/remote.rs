@@ -86,10 +86,7 @@ impl Stores {
     pub fn usage(&self) -> Option<Usage> {
         let s3 = self.s3.iter().map(|s3| s3.usage());
         let web = self.web.iter().map(|web| web.usage());
-        s3.chain(web).reduce(|a, b| Usage {
-            requests: a.requests + b.requests,
-            bytes: a.bytes + b.bytes,
-        })
+        s3.chain(web).reduce(|a, b| a + b)
     }
 }
 

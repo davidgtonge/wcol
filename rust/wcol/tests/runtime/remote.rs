@@ -12,8 +12,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
-use server::{serve, Reply, Request};
+use server::{serve, Pace, Reply, Request};
 use temp::TempPath;
 use wcol::query::{Table, Tables};
 use wcol_data::error::ErrorClass;
@@ -226,6 +227,27 @@ fn a_server_that_fails_now_and_then_still_answers() {
     let there = format!("{server}/hits.parquet");
     let there = answer(wcol(&[&there, sql, "--threads", "0"]));
     assert_eq!(there.0, here.0);
+}
+
+/// Its rest is asked for well before the 15 s that a connection may be quiet, and the run says so.
+#[test]
+fn an_answer_that_stops_among_others_holds_no_query_up() {
+    let hits = hits();
+    let (asked, path) = (AtomicU32::new(0), hits.clone());
+    let server = at(serve("127.0.0.1:0", move |request| Reply {
+        pace: match asked.fetch_add(1, Ordering::SeqCst) {
+            4 => Pace::Pieces(1 << 10, Duration::from_secs(60)),
+            _ => Pace::AtOnce,
+        },
+        ..part(&path, request, "\"1\"")
+    }));
+    let sql = "SELECT Title, COUNT(*) AS n FROM hits GROUP BY Title ORDER BY n DESC, Title LIMIT 5";
+    let here = answer(wcol(&[hits.to_str().unwrap(), sql]));
+    let there = format!("{server}/hits.parquet");
+    let there = wcol(&[&there, sql, "--threads", "4"]);
+    let says = ", 1 of them for the rest of a slow answer";
+    assert!(there.err.trim_end().ends_with(says), "{}", there.err);
+    assert_eq!(answer(there).0, here.0);
 }
 
 #[test]

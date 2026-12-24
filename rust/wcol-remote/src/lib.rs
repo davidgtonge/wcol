@@ -2,7 +2,8 @@
 //! speaks its protocol ([`s3`]), and files at URLs ([`web`]).
 //!
 //! One client ([`client`]) asks for both: at most so many requests at once ([`turns`]), each sent
-//! again where that may help, and no answer taken for what it is not. A [`RemoteFile`] is a file
+//! again where that may help, or for what is left of an answer that falls far behind the others
+//! ([`traffic`]), and no answer taken for what it is not. A [`RemoteFile`] is a file
 //! as it was when it was opened, and a read of any later version of it fails.
 //!
 //! Nothing here reads the environment, a file or the network, or sets TLS up, before it is asked
@@ -19,6 +20,8 @@ mod settings;
 pub mod sign;
 #[cfg(test)]
 mod tests;
+mod ticks;
+mod traffic;
 pub mod turns;
 pub mod web;
 

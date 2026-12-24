@@ -78,3 +78,12 @@ fn other_queries_are_left_as_written() {
         rewrites(sql, sql);
     }
 }
+
+/// One group has no key for the finaliser to keep it by.
+#[test]
+fn a_having_without_a_key_filters_the_one_row() {
+    rewrites(
+        "SELECT SUM(a) AS s FROM t HAVING COUNT(*) > 1",
+        "SELECT s AS s FROM (SELECT SUM(a) AS s, COUNT(*) AS \"#k1\" FROM t) WHERE \"#k1\" > 1",
+    );
+}

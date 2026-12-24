@@ -270,6 +270,7 @@ fn reorder<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> Option<f
             None => right,
             Some(left) => Joined {
                 source: Source::Join(Box::new(Join {
+                    using: Vec::new(),
                     kind: JoinKind::Inner,
                     left,
                     right,

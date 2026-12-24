@@ -450,7 +450,8 @@ impl<W: Write> Task<W> {
         let op = session.spill_op();
         let run = match spill_step(op).ok_or_else(|| fail(format!("unknown spill op {op}")))? {
             SpillStep::Grow => {
-                let plan = decode_grow(session.spill_append_bytes()).map_err(fail)?;
+                let plan =
+                    decode_grow(session.spill_append_bytes()).map_err(|err| task_error(id, err))?;
                 spill.pending = true;
                 spill.growing = true;
                 host.grow(at, plan);
@@ -473,7 +474,8 @@ impl<W: Write> Task<W> {
         }
         let io = match run {
             RunOp::Put => {
-                let put = decode_run_put_open(session.spill_append_bytes()).map_err(fail)?;
+                let put = decode_run_put_open(session.spill_append_bytes())
+                    .map_err(|err| task_error(id, err))?;
                 let body = session.spill_run_upload_body();
                 if body.len() as u64 != put.byte_length {
                     return Err(fail(format!(
@@ -487,7 +489,8 @@ impl<W: Write> Task<W> {
                 spill.put(&put.object_key, from).map_err(fail)?
             }
             RunOp::Read => {
-                let read = decode_run_read_open(session.spill_append_bytes()).map_err(fail)?;
+                let read = decode_run_read_open(session.spill_append_bytes())
+                    .map_err(|err| task_error(id, err))?;
                 let len = read.length as usize;
                 let slot = session
                     .spill_run_read_slot(len)

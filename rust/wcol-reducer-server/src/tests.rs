@@ -271,6 +271,41 @@ fn a_second_start_is_refused() {
     assert_eq!(code(reply), 400);
 }
 
+/// What a short answer says: its code and its text.
+fn said(reply: Reply) -> (u16, String) {
+    match reply {
+        Reply::Text(code, text) => (code, text),
+        Reply::Stream(_) => panic!("a stream, not a short answer"),
+    }
+}
+
+/// The host may tell these apart by their codes: they stay as they are.
+#[test]
+fn a_port_asked_before_any_start_is_no_port() {
+    let state = Arc::new(State::new());
+    let put = call(&state, Method::Put, "/input/3", &mut &b"early"[..]);
+    assert_eq!(said(put), (400, "no input port 3".into()));
+    let absent = call(&state, Method::Post, "/absent/3", &mut io::empty());
+    assert_eq!(said(absent), (400, "no input port 3".into()));
+    assert_eq!(status_text(&state), "idle");
+}
+
+#[test]
+fn the_output_is_read_once_and_only_of_a_reducer_that_started() {
+    let none = || (409, "no reducer output to read".to_string());
+    let output = |state: &Arc<State>| call(state, Method::Get, "/output", &mut io::empty());
+    assert_eq!(said(output(&Arc::new(State::new()))), none());
+
+    let state = started(1);
+    assert_eq!(absent(&state, 0), 200);
+    let Reply::Stream(first) = output(&state) else {
+        panic!("no output stream");
+    };
+    assert_eq!(said(output(&state)), none());
+    first(&mut Vec::new()).unwrap();
+    assert_eq!(said(output(&state)), none());
+}
+
 #[test]
 fn port_states_round_trip_through_the_atomic() {
     let stat = PortStat::default();

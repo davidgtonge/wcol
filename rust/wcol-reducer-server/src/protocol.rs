@@ -73,13 +73,13 @@ impl fmt::Display for Refused {
 
 /// The route `method target` names; `target` is the path and query as sent.
 pub fn route(method: Method, target: &str) -> Result<Route, Refused> {
-    let path = target.split('?').next().unwrap_or("");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     match (method, path) {
         (Method::Get, "/health") => Ok(Route::Health),
         (Method::Get, "/status") => Ok(Route::Status),
         (Method::Get, "/progress") => Ok(Route::Progress),
         (Method::Post, "/stop") => Ok(Route::Stop),
-        (Method::Post, "/start") => start_inputs(target)
+        (Method::Post, "/start") => start_inputs(query)
             .map(|inputs| Route::Start { inputs })
             .ok_or(Refused::BadStart),
         (Method::Get, "/output") => Ok(Route::Output),
@@ -93,11 +93,12 @@ pub fn route(method: Method, target: &str) -> Result<Route, Refused> {
     }
 }
 
-/// `inputs=N` of a `/start` target, if `N` is a count of ports a task can have.
-fn start_inputs(target: &str) -> Option<u32> {
-    target
-        .split_once("inputs=")
-        .and_then(|(_, rest)| rest.split('&').next())
+/// `N` of a `/start` query's first parameter named `inputs`, if it is a count of ports a task
+/// can have. A parameter whose name or value only contains `inputs=` is not that one.
+fn start_inputs(query: &str) -> Option<u32> {
+    query
+        .split('&')
+        .find_map(|parameter| parameter.strip_prefix("inputs="))
         .and_then(|n| n.parse::<u32>().ok())
         .filter(|&n| n as usize <= MAX_STREAM_INPUT_PORTS)
 }
@@ -196,6 +197,25 @@ pub enum PortState {
 }
 
 impl PortState {
+    /// What an atomic holds of it: [`PortState::of`] reads it back.
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// The state `code` is of. Any other number is one no state wrote, which is a bug, not a
+    /// state.
+    pub fn of(code: u8) -> Self {
+        match code {
+            0 => Self::Waiting,
+            1 => Self::Opened,
+            2 => Self::Receiving,
+            3 => Self::Blocked,
+            4 => Self::Ended,
+            5 => Self::Absent,
+            _ => unreachable!("{code} is no port state"),
+        }
+    }
+
     /// The `/status` name of a port still open, or `None` once it has finished.
     fn open_name(self) -> Option<&'static str> {
         match self {
@@ -279,6 +299,51 @@ mod tests {
         for target in ["/start", "/start?inputs=", "/start?inputs=two", &too_many] {
             assert_eq!(start(target), Err(Refused::BadStart), "{target}");
         }
+    }
+
+    #[test]
+    fn only_a_parameter_named_inputs_is_the_count() {
+        let start = |target: &str| route(Method::Post, target);
+        for target in [
+            "/start?xinputs=3",
+            "/start?x=inputs=3",
+            "/start?attempt=2&my_inputs=3",
+            "/start?inputs",
+            "/start?Inputs=3",
+        ] {
+            assert_eq!(start(target), Err(Refused::BadStart), "{target}");
+        }
+        // The one named so is read, whatever another's value says.
+        assert_eq!(
+            start("/start?x=inputs=9&inputs=3"),
+            Ok(Route::Start { inputs: 3 })
+        );
+        assert_eq!(
+            route(Method::Post, "/start/inputs=3"),
+            Err(Refused::NotFound)
+        );
+    }
+
+    #[test]
+    fn each_port_state_is_read_back_from_its_code() {
+        let states = [
+            PortState::Waiting,
+            PortState::Opened,
+            PortState::Receiving,
+            PortState::Blocked,
+            PortState::Ended,
+            PortState::Absent,
+        ];
+        for (code, state) in states.into_iter().enumerate() {
+            assert_eq!(state.code(), code as u8);
+            assert_eq!(PortState::of(state.code()), state);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "6 is no port state")]
+    fn a_code_no_state_wrote_is_a_bug() {
+        PortState::of(6);
     }
 
     #[test]

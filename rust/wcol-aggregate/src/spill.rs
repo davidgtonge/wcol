@@ -65,7 +65,9 @@ use crate::bypass;
 use crate::columns::Widen;
 use crate::fold;
 use crate::frame;
+use crate::grow::{ask_to_grow, ask_to_widen, give_back, refit};
 use crate::key;
+use crate::machine::{issue, make_room, table_rows, upserted};
 use crate::pack::{Packing, CANONICAL, MAX_FIXED};
 use crate::rank;
 use crate::run::{self, Next, Segment, Shape};
@@ -76,8 +78,7 @@ use crate::table::{
     Part,
 };
 use crate::{
-    ask_to_grow, ask_to_widen, filled, give_back, issue, make_room, refit, table_rows, upserted,
-    vec_with, Charge, Config, Error, Group, Growth, Io, Phase, Reducer, Run, Then,
+    filled, vec_with, Charge, Config, Error, Group, Growth, Io, Phase, Reducer, Run, Then,
 };
 
 /// What a reducer's spill moved, counted as each write and read is issued: a failed one fails

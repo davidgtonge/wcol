@@ -262,7 +262,7 @@ pub(crate) struct Scopes {
 
 impl Scopes {
     /// Give `rows`, arrived on `port`, the scope they leave in.
-    pub(crate) fn rescope(&mut self, port: usize, rows: &mut OwnedWcolBatch) -> Result<(), String> {
+    pub(crate) fn rescope(&mut self, port: usize, rows: &mut OwnedWcolBatch) -> WcolResult<()> {
         let arrived = (port, rows.dict_scope());
         let left = match self.last {
             Some((from, left)) if from == arrived => left,
@@ -668,9 +668,7 @@ impl Rows {
         ingress.feed(bytes).map_err(FinaliseError::Rows)?;
         let mut batches = ingress.take_batches();
         for rows in &mut batches {
-            scopes
-                .rescope(port, rows)
-                .map_err(|why| FinaliseError::Rows(why.into()))?;
+            scopes.rescope(port, rows).map_err(FinaliseError::Rows)?;
         }
         self.take(batches, tail)
     }

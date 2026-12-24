@@ -338,11 +338,11 @@ impl Combines {
         self.items.iter().map(CombineOutput::ports).sum()
     }
 
-    fn item(&mut self, port: u32) -> Result<&mut CombineOutput, String> {
+    fn item(&mut self, port: u32) -> WcolResult<&mut CombineOutput> {
         self.items
             .iter_mut()
             .find(|item| (item.port_base()..item.port_base() + item.ports()).contains(&port))
-            .ok_or_else(|| format!("no computation writes port {port}"))
+            .ok_or_else(|| format!("no computation writes port {port}").into())
     }
 
     fn needs_rows(&mut self, port: u32) -> bool {

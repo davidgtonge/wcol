@@ -86,24 +86,17 @@ struct Job {
 #[derive(Default)]
 struct PortStat {
     bytes: AtomicU64,
-    /// A [`PortState`], stored as its discriminant so HTTP threads can update it lock-free.
+    /// A [`PortState`], stored as its code so HTTP threads can update it lock-free.
     state: AtomicU8,
 }
 
 impl PortStat {
     fn set(&self, state: PortState) {
-        self.state.store(state as u8, Ordering::Relaxed);
+        self.state.store(state.code(), Ordering::Relaxed);
     }
 
     fn get(&self) -> PortState {
-        match self.state.load(Ordering::Relaxed) {
-            0 => PortState::Waiting,
-            1 => PortState::Opened,
-            2 => PortState::Receiving,
-            3 => PortState::Blocked,
-            4 => PortState::Ended,
-            _ => PortState::Absent,
-        }
+        PortState::of(self.state.load(Ordering::Relaxed))
     }
 
     /// The port's state and the bytes it has received, as `/status` reads them.

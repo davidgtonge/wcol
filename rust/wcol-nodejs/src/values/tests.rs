@@ -229,6 +229,9 @@ fn a_decimal_keeps_the_digits_of_its_scale() {
     assert_eq!(rows, [Some("-377".to_string())]);
 }
 
+/// Typed arrays hold a TIME as the integer it is, and `column` does not look at it: the query
+/// refuses a time outside the day before any batch of either form is made (`check` of
+/// `wcol::query`, which `a_time_outside_the_day_is_refused` of its tests holds to).
 #[test]
 fn a_time_outside_the_day_is_the_files_error_in_a_row() {
     let ty = ResultType::Time {
@@ -250,6 +253,8 @@ fn a_time_outside_the_day_is_the_files_error_in_a_row() {
     );
     // A row that is NULL holds no time to refuse.
     assert_eq!(parts(wide(&[-1], &[0]), ty, Form::Rows), [None]);
+    let [_, values, _] = column(wide(&[day + 1], &[1]), ty, Form::Columns).unwrap();
+    assert_eq!(values.numbers::<i64>(), [day + 1]);
 }
 
 #[test]

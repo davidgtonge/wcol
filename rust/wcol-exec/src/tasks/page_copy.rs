@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use crate::tasks::page_copy::program::PageCopyProgram;
 use compact_parquet_thrift::encode::{ChunkPlace, ChunkStats, MAGIC_LEN};
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::WcolResult;
 use wcol_parquet::{sink_columns, FileFooter, ParquetSinkColumn};
 
 use crate::tasks::scan::task::Action;
@@ -49,9 +50,9 @@ pub struct PageCopy {
 }
 
 impl PageCopy {
-    pub fn open(program: &PageCopyProgram) -> Result<Self, String> {
+    pub fn open(program: &PageCopyProgram) -> WcolResult<Self> {
         let reads = reads(program);
-        u32::try_from(reads.len()).map_err(|_| "a page copy has too many reads".to_string())?;
+        u32::try_from(reads.len()).map_err(|_| "a page copy has too many reads")?;
         Ok(Self {
             reads,
             offered: 0,
@@ -104,7 +105,7 @@ impl PageCopy {
     }
 
     /// The host read all of `ticket`'s bytes. Reads may complete in any order.
-    pub fn complete_read(&mut self, ticket: u32, bytes: Vec<u8>) -> Result<(), String> {
+    pub fn complete_read(&mut self, ticket: u32, bytes: Vec<u8>) -> WcolResult<()> {
         let piece = self
             .queue
             .iter_mut()
@@ -115,7 +116,8 @@ impl PageCopy {
             return Err(format!(
                 "page copy read {ticket} returned {} bytes, not {asked}",
                 bytes.len()
-            ));
+            )
+            .into());
         }
         piece.bytes = Some(bytes);
         Ok(())
@@ -160,7 +162,7 @@ fn reads(program: &PageCopyProgram) -> Vec<Read> {
 }
 
 /// The footer and trailer of `program`'s copy. The plan carries no statistics, so it claims none.
-fn footer(program: &PageCopyProgram) -> Result<Vec<u8>, String> {
+fn footer(program: &PageCopyProgram) -> WcolResult<Vec<u8>> {
     let mut footer = CopiedFooter::default();
     footer.push(program, std::iter::empty())?;
     Ok(footer.finish()?.concat())
@@ -185,7 +187,7 @@ impl CopiedFooter {
         &mut self,
         program: &PageCopyProgram,
         mut stats: impl Iterator<Item = ChunkStats>,
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         if self.columns.is_empty() {
             self.columns.clone_from(&program.columns);
         } else if self.columns != program.columns {
@@ -214,14 +216,14 @@ impl CopiedFooter {
     }
 
     /// The last bytes of the file, in pieces.
-    pub fn finish(self) -> Result<Vec<Vec<u8>>, String> {
+    pub fn finish(self) -> WcolResult<Vec<Vec<u8>>> {
         let columns = self.sink_columns()?;
-        self.row_groups.finish(&columns)
+        Ok(self.row_groups.finish(&columns)?)
     }
 
-    fn sink_columns(&self) -> Result<Vec<ParquetSinkColumn>, String> {
+    fn sink_columns(&self) -> WcolResult<Vec<ParquetSinkColumn>> {
         let ids: Vec<u32> = (0..).take(self.columns.len()).collect();
-        sink_columns(&self.columns, &ids)
+        Ok(sink_columns(&self.columns, &ids)?)
     }
 }
 

@@ -137,7 +137,7 @@ impl RowSink {
     pub(crate) fn parquet(
         columns: Vec<ParquetSinkColumn>,
         format: ExportFormat,
-    ) -> Result<Self, String> {
+    ) -> WcolResult<Self> {
         let file = ParquetFile::One(ParquetEncode::open_typed(columns, config(format))?);
         Ok(Self::Parquet {
             file,
@@ -159,7 +159,7 @@ impl RowSink {
         columns: &[u32],
         catalog: &[CatalogColumn],
         slot_bytes: usize,
-    ) -> Result<Self, String> {
+    ) -> WcolResult<Self> {
         Ok(match send {
             RowSend::Coordinator => Self::rows(slot_bytes),
             RowSend::Ranges { keys, splits } => {
@@ -188,15 +188,12 @@ impl RowSink {
                 if partition_columns.is_empty() {
                     return Self::parquet(sink, *format);
                 }
-                let file = ParquetFile::Partitioned(
-                    PartitionedParquetEncode::open(
-                        sink,
-                        columns,
-                        partition_columns,
-                        config(*format),
-                    )
-                    .map_err(|why| why.to_string())?,
-                );
+                let file = ParquetFile::Partitioned(PartitionedParquetEncode::open(
+                    sink,
+                    columns,
+                    partition_columns,
+                    config(*format),
+                )?);
                 Self::Parquet {
                     file,
                     pieces: VecDeque::new(),

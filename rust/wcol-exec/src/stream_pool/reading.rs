@@ -44,7 +44,7 @@ impl HostReader for PageCopy {
     }
 
     fn complete_read(&mut self, ticket: u32, bytes: Vec<u8>) -> WcolResult<()> {
-        Ok(PageCopy::complete_read(self, ticket, bytes)?)
+        PageCopy::complete_read(self, ticket, bytes)
     }
 }
 

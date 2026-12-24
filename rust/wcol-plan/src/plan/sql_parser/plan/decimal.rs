@@ -4,9 +4,10 @@
 //! are exact there, such as `x * 0.5`, but `3 * 0.35` lies just short of 1.05, a tie. A jump of
 //! such a one is refused, never answered wrong. `CAST(x AS DOUBLE) * 0.35` is a DOUBLE in both.
 
-use super::{
-    cast_to, column_id, expr_to_literal, function, number_text, scaled, Columns, PlanError, Print,
-};
+use super::columns::{cast_to, column_id};
+use super::exact::number_text;
+use super::literal::expr_to_literal;
+use super::{function, scaled, Columns, PlanError, Print};
 use crate::plan::sql_parser::{AggFn, BinOp, Expr, Number};
 use wcol_exec::program::compute::CastTo;
 use wcol_predicate::Literal;

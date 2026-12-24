@@ -5,7 +5,9 @@
 //! DOUBLE, a DECIMAL is the double nearest it. A row's result past 64 bits, or a group's past
 //! 128, fails the query.
 
-use super::{exact_number, group_operand, Columns, OutputSource, PlanError, TYPED};
+use super::aggregate::group_operand;
+use super::exact::exact_number;
+use super::{Columns, OutputSource, PlanError, TYPED};
 use crate::plan::logical::Aggregate;
 use crate::plan::sql_parser::{Expr, Number};
 use wcol_data::catalog::ColumnKind;

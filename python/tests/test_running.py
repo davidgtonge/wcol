@@ -218,6 +218,20 @@ def test_a_forked_process_runs_queries_and_gives_back_what_they_freed():
     assert child.exitcode == 0
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux forks by custom")
+def test_a_process_forked_while_memory_goes_back_can_give_back_its_own():
+    sql = "SELECT URL, WatchID, COUNT(*) AS n FROM t GROUP BY URL, WatchID ORDER BY n DESC, WatchID LIMIT 3"
+    fork = multiprocessing.get_context("fork")
+    child = fork.Process(target=test_a_process_at_rest_gives_back_what_queries_freed)
+    list(ask(sql, memory=2**30))
+    most = held()
+    # The fork is to come between the first page that goes back and the last.
+    assert within(10, lambda: held() < most - 4, every=0)
+    child.start()
+    child.join(60)
+    assert child.exitcode == 0
+
+
 def test_a_signal_handler_that_raises_ends_the_query_with_what_it_raised():
     class Enough(Exception):
         pass

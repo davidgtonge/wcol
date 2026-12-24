@@ -1098,6 +1098,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "chrono",
+ "libc",
  "libmimalloc-sys",
  "mimalloc",
  "pyo3",

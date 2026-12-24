@@ -182,8 +182,8 @@ fn each_of<'r, const W: usize>(
 impl Columns {
     /// Each column's width, in `out`.
     pub(crate) fn widths(&self, out: &mut [u8]) {
-        for (w, store) in out.iter_mut().zip(&self.stores) {
-            *w = store.width() as u8;
+        for (to, width) in out.iter_mut().zip(self.each_width()) {
+            *to = width as u8;
         }
     }
 }

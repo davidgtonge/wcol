@@ -60,6 +60,16 @@ impl Op {
             Op::Words(_) => &[16],
         }
     }
+
+    /// The words of a group's state in a column of states.
+    fn words(self) -> usize {
+        usize::from(self.widths()[0]) / 8
+    }
+
+    /// Where group `g`'s are.
+    fn at(self, g: usize) -> Range<usize> {
+        self.words() * g..self.words() * (g + 1)
+    }
 }
 
 /// Where an aggregate's state is: its columns.
@@ -431,43 +441,30 @@ fn value_bytes<T>(_: &[T]) -> usize {
 #[derive(Debug)]
 enum Store {
     Values(Values),
-    Words(StateWords),
-}
-
-/// States of `each` words a group, end to end.
-#[derive(Debug)]
-struct StateWords {
-    each: usize,
-    words: Vec<u64>,
-}
-
-impl StateWords {
-    /// Where group `g`'s state is in `words`.
-    fn at(&self, g: usize) -> Range<usize> {
-        at_words(self.each, g)
-    }
+    /// States end to end, of as many words a group as the column's kind takes ([`Op::words`]).
+    Words(Vec<u64>),
 }
 
 impl Store {
     /// Bytes a group.
-    fn width(&self) -> usize {
+    fn width(&self, op: Op) -> usize {
         match self {
             Store::Values(v) => v.width(),
-            Store::Words(w) => 8 * w.each,
+            Store::Words(_) => 8 * op.words(),
         }
     }
 
     fn allocated(&self) -> usize {
         match self {
             Store::Values(v) => each!(v, v => v.capacity()) * v.width(),
-            Store::Words(w) => w.words.capacity() * 8,
+            Store::Words(w) => w.capacity() * 8,
         }
     }
 
     fn int(&self, id: usize) -> i128 {
         match self {
             Store::Values(v) => v.get(id),
-            Store::Words(w) => i128::from(w.words[w.at(id).start]),
+            Store::Words(w) => i128::from(w[2 * id]),
         }
     }
 }
@@ -626,11 +623,9 @@ impl Columns {
     /// Columns of `layout` at `widths`, with room for `groups`.
     pub(crate) fn new(layout: &Layout, groups: usize, widths: Widths) -> Result<Self, ConfigError> {
         let store = |op: Op| match op {
-            Op::Words(agg) => {
-                let each = agg.words();
-                let words = vec_with(groups.checked_mul(each).ok_or(ConfigError::TooLarge)?)?;
-                Ok(Store::Words(StateWords { each, words }))
-            }
+            Op::Words(_) => Ok(Store::Words(vec_with(
+                (groups.checked_mul(op.words())).ok_or(ConfigError::TooLarge)?,
+            )?)),
             _ => Ok(Store::Values(Values::new(op, width(op, widths), groups)?)),
         };
         let mut stores = vec_with(layout.ops.len())?;
@@ -646,21 +641,30 @@ impl Columns {
     /// Free every column's values, keeping its width.
     pub(crate) fn release(&mut self) {
         for store in &mut self.stores {
-            match store {
-                Store::Values(v) => *v = v.emptied(),
-                Store::Words(w) => w.words = Vec::new(),
-            }
+            *store = match store {
+                Store::Values(v) => Store::Values(v.emptied()),
+                Store::Words(_) => Store::Words(Vec::new()),
+            };
         }
+    }
+
+    /// Bytes a group of column `c` takes now.
+    fn width(&self, c: usize) -> usize {
+        self.stores[c].width(self.layout.ops[c])
+    }
+
+    fn each_width(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.stores.len()).map(|c| self.width(c))
     }
 
     /// Bytes a group's states take at the columns' widths now.
     pub(crate) fn group_bytes(&self) -> usize {
-        self.stores.iter().map(Store::width).sum()
+        self.each_width().sum()
     }
 
     /// Bytes a group of the widest column takes now.
     pub(crate) fn largest(&self) -> usize {
-        self.stores.iter().map(Store::width).max().unwrap_or(0)
+        self.each_width().max().unwrap_or(0)
     }
 
     /// Bytes the columns allocated.
@@ -682,7 +686,7 @@ impl Columns {
     /// Bytes a group takes once `w` widens its column; `None` when no width holds its need.
     pub(crate) fn widened_bytes(&self, w: Widen) -> Option<usize> {
         let to = width_of(self.layout.ops[w.column], w.need)?;
-        Some(self.group_bytes() - self.stores[w.column].width() + to)
+        Some(self.group_bytes() - self.width(w.column) + to)
     }
 
     /// Give the groups up to `len` empty states: each integer column its identity, words zero.
@@ -690,7 +694,7 @@ impl Columns {
         for (store, &op) in self.stores.iter_mut().zip(&self.layout.ops) {
             match store {
                 Store::Values(v) => each!(v, v => v.resize(len, Value::identity(op))),
-                Store::Words(w) => w.words.resize(w.each * len, 0),
+                Store::Words(w) => w.resize(op.words() * len, 0),
             }
         }
     }
@@ -701,7 +705,7 @@ impl Columns {
         for (store, &op) in self.stores.iter_mut().zip(&self.layout.ops) {
             match store {
                 Store::Values(v) => each!(v, v => v[ids.clone()].fill(Value::identity(op))),
-                Store::Words(w) => w.words[w.each * ids.start..w.each * ids.end].fill(0),
+                Store::Words(w) => w[op.words() * ids.start..op.words() * ids.end].fill(0),
             }
         }
     }
@@ -742,22 +746,22 @@ impl Columns {
     }
 
     pub(crate) fn truncate(&mut self, len: usize) {
-        for store in &mut self.stores {
+        for (store, &op) in self.stores.iter_mut().zip(&self.layout.ops) {
             match store {
                 Store::Values(v) => each!(v, v => v.truncate(len)),
-                Store::Words(w) => w.words.truncate(w.each * len),
+                Store::Words(w) => w.truncate(op.words() * len),
             }
         }
     }
 
     /// Room for `groups`, a column at a time.
     pub(crate) fn reserve(&mut self, groups: usize) -> Result<(), ConfigError> {
-        for store in &mut self.stores {
+        for (store, &op) in self.stores.iter_mut().zip(&self.layout.ops) {
             match store {
                 Store::Values(v) => each!(v, v => regrow(v, groups)?),
                 Store::Words(w) => {
-                    let words = groups.checked_mul(w.each).ok_or(ConfigError::TooLarge)?;
-                    regrow(&mut w.words, words)?
+                    let words = groups.checked_mul(op.words());
+                    regrow(w, words.ok_or(ConfigError::TooLarge)?)?
                 }
             }
         }
@@ -767,7 +771,7 @@ impl Columns {
     /// Move group `ids[k]` to `k`, for each `k`; `ids` increase, so a group is read before it
     /// is written over. The caller truncates.
     pub(crate) fn retain(&mut self, ids: &[u32]) {
-        for store in &mut self.stores {
+        for (store, &op) in self.stores.iter_mut().zip(&self.layout.ops) {
             match store {
                 Store::Values(v) => each!(v, v => {
                     for (kept, &id) in ids.iter().enumerate() {
@@ -776,8 +780,7 @@ impl Columns {
                 }),
                 Store::Words(w) => {
                     for (kept, &id) in ids.iter().enumerate() {
-                        let from = w.at(id as usize);
-                        w.words.copy_within(from, w.each * kept);
+                        w.copy_within(op.at(id as usize), op.words() * kept);
                     }
                 }
             }
@@ -811,12 +814,10 @@ impl Columns {
                 Place::Count(c) => (c, None),
                 Place::Int { count, value } => (count, Some(value)),
                 Place::Words(c) => {
-                    let Store::Words(states) = &s[c] else {
-                        continue;
-                    };
+                    let Store::Words(words) = &s[c] else { continue };
+                    let op = self.layout.ops[c];
                     for (k, id) in ids.clone().enumerate() {
-                        let state = &states.words[states.at(id as usize)];
-                        for (i, &word) in state.iter().enumerate() {
+                        for (i, &word) in words[op.at(id as usize)].iter().enumerate() {
                             out.set(k * rw + w + i, word);
                         }
                     }
@@ -859,8 +860,9 @@ impl Columns {
             (Store::Values(v), None) => each!(v, v => gather(v, ids, out)),
             (Store::Values(v), Some(count)) => each!(v, v => gather_seen(v, count, ids, out)),
             (Store::Words(w), _) => {
-                for (to, &id) in out.chunks_exact_mut(8 * w.each).zip(ids) {
-                    for (to, word) in to.chunks_exact_mut(8).zip(&w.words[w.at(id as usize)]) {
+                let op = self.layout.ops[c];
+                for (to, &id) in out.chunks_exact_mut(8 * op.words()).zip(ids) {
+                    for (to, word) in to.chunks_exact_mut(8).zip(&w[op.at(id as usize)]) {
                         to.copy_from_slice(&word.to_le_bytes());
                     }
                 }
@@ -872,27 +874,28 @@ impl Columns {
     /// with its id: the column's width is matched once, not once a group. `word` starts an
     /// aggregate's state, as a rank's does ([`crate::Config::limit`]); any other is a bug.
     pub(crate) fn each_count(&self, word: usize, n: usize, mut f: impl FnMut(usize, u64)) {
-        match self.counts(word) {
+        let (counts, op) = self.counts(word);
+        match counts {
             Store::Values(v) => each!(v, v => {
                 for (id, x) in v[..n].iter().enumerate() {
                     f(id, x.get() as u64);
                 }
             }),
             Store::Words(w) => {
-                for (id, x) in w.words[..w.each * n].chunks_exact(w.each).enumerate() {
+                for (id, x) in w[..op.words() * n].chunks_exact(op.words()).enumerate() {
                     f(id, x[0]);
                 }
             }
         }
     }
 
-    /// The column holding the counts of the state whose words start at `word`.
-    fn counts(&self, word: usize) -> &Store {
+    /// The column holding the counts of the state whose words start at `word`, and its kind.
+    fn counts(&self, word: usize) -> (&Store, Op) {
         let a = self.layout.at.iter().position(|&w| w == word);
         let a = a.expect("a word that starts an aggregate's state");
         let (Place::Count(c) | Place::Int { count: c, .. } | Place::Words(c)) =
             self.layout.places[a];
-        &self.stores[c]
+        (&self.stores[c], self.layout.ops[c])
     }
 
     /// Words a row of these states takes.
@@ -1028,7 +1031,7 @@ impl Columns {
                 * columns
                     .iter()
                     .flatten()
-                    .map(|&c| self.stores[c].width() as u64)
+                    .map(|&c| self.width(c) as u64)
                     .sum::<u64>();
         }
         states
@@ -1064,13 +1067,13 @@ impl Columns {
             .each()
             .flat_map(|(g, rows)| runs.kept_rows(rows).map(move |i| (i, g)));
         for (i, g) in kept {
-            let at = at_words(HELD, g);
+            let at = 2 * g..2 * g + 2;
             let (mut growth, mut most) = (0, 0);
             for (c, _, kind, input) in held() {
                 let Store::Words(words) = &stores[c] else {
                     continue;
                 };
-                let w = &words.words[at.clone()];
+                let w = &words[at.clone()];
                 match kind {
                     Kind::Sketch => {
                         let Some(v) = agg::sketched(input, i)? else {
@@ -1101,7 +1104,7 @@ impl Columns {
                     let (Some(v), Store::Words(words)) = (text(agg, input, i)?, &stores[c]) else {
                         continue;
                     };
-                    growth += agg::text_growth(agg, &words.words[at.clone()], arena, v);
+                    growth += agg::text_growth(agg, &words[at.clone()], arena, v);
                 }
                 if growth > arena::room(arena) {
                     return Ok(i);
@@ -1111,7 +1114,7 @@ impl Columns {
                 let Store::Words(words) = &mut stores[c] else {
                     continue;
                 };
-                let w = &mut words.words[at.clone()];
+                let w = &mut words[at.clone()];
                 match kind {
                     Kind::Sketch => {
                         let Some(v) = agg::sketched(input, i)? else {
@@ -1164,19 +1167,26 @@ impl Columns {
             let folds = &mut folds[..runs.groups.len()];
             for (a, (&agg, &(input, offset))) in aggs.iter().zip(inputs).enumerate() {
                 let floats = |rows: &mut [u64], value: &dyn Fn(usize) -> f64, present| {
-                    let (k, at) = (f64::from(offset), |g| at_words(agg.words(), g));
-                    agg::floats(agg, rows, at, runs, present, |i| value(i) + k)
+                    let k = f64::from(offset);
+                    agg::floats(
+                        agg,
+                        rows,
+                        |g| 2 * g..2 * g + 2,
+                        runs,
+                        present,
+                        |i| value(i) + k,
+                    )
                 };
                 let sharing = || (a..aggs.len()).filter(|&b| shares(b, input));
                 match layout.places[a] {
                     Place::Words(_) if agg.held().is_some() => {}
                     Place::Words(c) => {
-                        let Store::Words(StateWords { words: rows, each }) = &mut stores[c] else {
+                        let Store::Words(rows) = &mut stores[c] else {
                             return Err(AggError::Mismatch);
                         };
                         match input {
                             _ if agg == Agg::Codeviation => {
-                                agg::codeviations(rows, |g| at_words(*each, g), runs, input)?
+                                agg::codeviations(rows, |g| layout.ops[c].at(g), runs, input)?
                             }
                             Float { values, present } => agg::by_width!(FloatRows, values, |v| {
                                 floats(rows, &|i| f64::from(v[i]), present)
@@ -1227,8 +1237,8 @@ impl Columns {
                 let (count, value) = match place {
                     Place::Words(w) => {
                         if let Store::Words(words) = &mut c.stores[w] {
-                            let at = words.at(id);
-                            words.words[at].copy_from_slice(&s[..words.each]);
+                            let op = layout.ops[w];
+                            words[op.at(id)].copy_from_slice(&s[..op.words()]);
                         }
                         continue;
                     }
@@ -1281,14 +1291,6 @@ fn text<'a>(agg: Agg, input: Input<'a>, i: usize) -> Result<Option<&'a [u8]>, Ag
         Some(Kind::Text) => agg::text_at(input, i),
         _ => Ok(None),
     }
-}
-
-/// The words of a held state: its count and its slot.
-const HELD: usize = 2;
-
-/// Where group `g`'s state is in a column of `each` words a group.
-fn at_words(each: usize, g: usize) -> Range<usize> {
-    each * g..each * (g + 1)
 }
 
 /// `Unproven` unless every aggregate sharing a count counts each of `n` rows as the first does.
@@ -1344,7 +1346,7 @@ fn merge_words(
             let (Store::Words(d), s) = (&stores[c], p.state(i, w, agg)) else {
                 continue;
             };
-            let d = &d.words[d.at(id as usize)];
+            let d = &d[layout.ops[c].at(id as usize)];
             agg::check(agg, d, s)?;
             growth += agg::held_growth(agg, d, arena, s, sketches);
         }
@@ -1355,8 +1357,7 @@ fn merge_words(
             let (Store::Words(d), s) = (&mut stores[c], p.state(i, w, agg)) else {
                 continue;
             };
-            let at = d.at(id as usize);
-            let d = &mut d.words[at];
+            let d = &mut d[layout.ops[c].at(id as usize)];
             match agg.held() {
                 Some(_) => agg::apply_held(agg, d, arena, s, sketches),
                 None => agg::apply(agg, d, s),

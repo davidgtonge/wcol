@@ -536,6 +536,8 @@ describe("a job that appends to an Iceberg table", { skip: notBuilt }, () => {
     await refused(/price is decimal\(9,2\)|cannot export price/, { sql: "SELECT id, price FROM t" }, (m) => m.schemas[0].fields.push(field(11, "price", "decimal(9,2)")));
     await refused(/unused is uuid, which WCOL cannot write/, { sql: "SELECT id, name AS unused FROM t" }, (m) => (m.schemas[0].fields[9].type = "uuid"));
     await refused(/n is long in the table, and the result's is INT32/, {}, (m) => (m.schemas[0].fields[1].type = "long"));
+    // WCOL computes whole numbers in 64 bits, whatever the cast.
+    await refused(/n is int in the table, and the result's is INT64/, { sql: "SELECT id, CAST(score AS INTEGER) AS n FROM t" });
     await refused(/two columns called id/, { sql: "SELECT id, id FROM t" });
     const output = { format: "iceberg", iceberg: target("refused-0"), mode: "append" };
     await refused(/output\.mode must be "append"/, { output: { ...output, mode: "overwrite" } });

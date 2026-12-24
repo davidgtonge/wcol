@@ -86,7 +86,7 @@ jobs:
       - name: Iceberg jobs
         run: |
           node scripts/build-split-wasm.mjs coordinator iceberg
-          npx tsx --test tests/iceberg-job.test.ts
+          npx tsx --test tests/iceberg-job.test.ts tests/iceberg-append.test.ts
       # On the Wasm of the step above, as one of its models reads an Iceberg table.
       - name: dbt adapter
         run: |

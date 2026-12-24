@@ -89,7 +89,7 @@ A job can add its result to a table that exists, instead of writing Parquet file
 
 `mode` must be `"append"`: WCOL does not create, replace, overwrite or delete from a table. The catalog's token must be allowed to write. `targetFileBytes` and `targetRowGroupRows` work as for [Parquet](transform.md). The job answers at once with its id. When it completes, its status has `outputRows`, `outputObjects` (the data files added), `outputBytes` and `snapshotId`. A result without rows adds no snapshot.
 
-The result's columns are matched to the table's by name, and their types must be the table's. WCOL converts nothing, so use `CAST` where a type differs:
+The result's columns are matched to the table's by name, and their types must be the table's. WCOL converts nothing. `CAST` to `BIGINT` or `DOUBLE` fits a `long` or `double` column:
 
 | Table | The result's column |
 | --- | --- |
@@ -97,6 +97,8 @@ The result's columns are matched to the table's by name, and their types must be
 | `string` | text, which must be UTF-8 |
 | `date` | a date |
 | `timestamp`, `timestamptz` | a time in microseconds, without or with a time zone |
+
+An `int` or `float` column takes only a source column of that type, as it is: WCOL computes whole numbers in 64 bits, `CAST(… AS INTEGER)`, `COUNT` and `MIN` among them, and fractions as `DOUBLE`. Make the table's column `long` or `double` for those.
 
 A column of the table that the result lacks is `NULL` in the new rows.
 

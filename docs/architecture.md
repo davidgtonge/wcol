@@ -12,7 +12,7 @@ WCOL runs a SQL query over Parquet in R2 as a graph of tasks spread over Durable
 | Container reducers | `WcolReducer` DO and container, `rust/wcol-reducer-server` | A hash reducer with the instance's memory and local-disk spill, for large group state |
 | R2 | one bucket, bound as `OUTPUT` | Source Parquet, spill runs, async results, Parquet output and manifests |
 
-The node Wasm has no planner, so it stays small. The coordinator Wasm can scan too: a job of one scan runs it there. The build script (`scripts/build-split-wasm.mjs`) fails if the default node Wasm grows past 1,960,000 bytes or 740,000 gzipped, or exports a planner symbol.
+The node Wasm has no planner, so it stays small. The coordinator Wasm runs every kind of task too: a job of one scan runs there, and the browser downloads no other module. Its planner is compiled for size, as it runs once a query. The build script (`scripts/build-split-wasm.mjs`) fails if the default node Wasm grows past 1,960,000 bytes or 740,000 gzipped, or exports a planner symbol.
 
 ## A query, end to end
 
@@ -65,7 +65,9 @@ rust/
   wcol-node-wasm, wcol-coordinator-wasm   the two cdylibs
   wcol-reducer-server/  the container reducer: a reducer alone on run_native, its edges over HTTP
   wcol-nodejs/     the Node.js add-on: wcol::query's typed rows as JavaScript values, and wcol::command
+  wcol-python/     the Python extension module: wcol::arrow's record batches as a C stream, or as Python's values
 nodejs/            the `@wcol/node` npm package: the add-on's JavaScript, types, tests and packing
+python/            the `wcol` Python package: the module's Python, types and tests
 src/runtime/
   host/          Wasm loading and imports, stream pools, ports, R2 spill driver, the
                  in-process adapter

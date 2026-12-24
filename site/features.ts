@@ -80,6 +80,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
       ["Rows as JSON", EVERYWHERE],
       ["Results as Parquet files", ["yes", "no", "yes"]],
       [`<a href="/docs/install/#nodejs">A Node.js package</a>`, ["yes", "no", "no"]],
+      [`<a href="/docs/python/">A Python package</a>`, ["soon", "no", "no"], "Build it from source until then."],
       ["Answers as Arrow, for programs in Rust", ["yes", "no", "no"], `In <a href="${MAIN}/docs/arrow.md">a build with Arrow</a>.`],
       ["A dbt adapter", ["soon", "no", "no"]],
     ],

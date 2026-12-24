@@ -1,8 +1,8 @@
 /**
  * Build the browser demo into `dist/browser`, a folder any static server can host: the page,
- * its script, the query worker and the two Wasm modules `npm run build:wasm` wrote.
+ * its script, the query worker and the coordinator Wasm, which runs all of a query.
  *
- *   npm run build:wasm && npm run build:browser && npm run serve:browser
+ *   npm run build:coordinator-wasm && npm run build:browser && npm run serve:browser
  */
 
 import esbuild from "esbuild";
@@ -11,16 +11,13 @@ import path from "node:path";
 import { ROOT } from "./harness.ts";
 
 const browserDir = path.join(ROOT, "dist", "browser");
-const wasmDir = path.join(ROOT, "rust/target/wasm32-unknown-unknown/release");
-const WASM = ["wcol_coordinator.wasm", "wcol_node.wasm"];
+const WASM = "wcol_coordinator.wasm";
+const wasmFile = path.join(ROOT, "rust/target/wasm32-unknown-unknown/release", WASM);
 
+if (!fs.existsSync(wasmFile)) throw new Error(`missing ${wasmFile}: run npm run build:coordinator-wasm first`);
 fs.rmSync(browserDir, { recursive: true, force: true });
 fs.mkdirSync(browserDir, { recursive: true });
-for (const name of WASM) {
-  const file = path.join(wasmDir, name);
-  if (!fs.existsSync(file)) throw new Error(`missing ${file}: run npm run build:wasm first`);
-  fs.copyFileSync(file, path.join(browserDir, name));
-}
+fs.copyFileSync(wasmFile, path.join(browserDir, WASM));
 for (const file of ["index.html", "theme.css"]) fs.copyFileSync(path.join(ROOT, "src/browser", file), path.join(browserDir, file));
 await esbuild.build({
   // `wcol.js` is the client alone, for other pages to import (`createWcol`).

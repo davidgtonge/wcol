@@ -9,20 +9,17 @@ import { test } from "node:test";
 import { browserProfile } from "../src/browser/profile.ts";
 import { runBrowserQuery } from "../src/browser/query.ts";
 import { blobSource, footerCache } from "../src/browser/source.ts";
-import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import { ROOT } from "../scripts/harness.ts";
 import { stillHeld } from "./helpers/collect-garbage.ts";
 
 test("a query's Wasm memory goes when it ends", async () => {
   const memories: WeakRef<WebAssembly.Memory>[] = [];
-  const watched =
-    <T extends { memory: WebAssembly.Memory }>(make: () => Promise<T>) =>
-    async (): Promise<T> => {
-      const instance = await make();
-      memories.push(new WeakRef(instance.memory));
-      return instance;
-    };
-  const wasm = { coordinator: watched(instantiateCoordinatorWasm), node: watched(instantiateNodeWasm) };
+  const wasm = async () => {
+    const instance = await instantiateCoordinatorWasm();
+    memories.push(new WeakRef(instance.memory));
+    return instance;
+  };
   const source = blobSource(await openAsBlob(path.join(ROOT, "data/hits_subset_500k.parquet")));
   const yieldNow = () => new Promise<void>((resolve) => setImmediate(resolve));
   for (const sql of [

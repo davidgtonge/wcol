@@ -222,10 +222,10 @@ function opened(/** @type {Tables} */ tables) {
   const named = Object.entries(tables).map(([name, given]) => {
     const { files, types = {} } =
       typeof given === 'string' || Array.isArray(given) ? { files: given } : given;
-    return [name, { files: [files].flat(), types }];
+    return [name, [files].flat(), types];
   });
   if (named.length === 0) throw new TypeError('A query reads at least one table.');
-  return new Connection(Object.fromEntries(named));
+  return new Connection(named);
 }
 
 /**

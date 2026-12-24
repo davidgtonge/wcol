@@ -71,6 +71,10 @@ Your program then runs queries in its own process. [The package's page](https://
 npx @wcol/node hits_subset_500k.parquet "SELECT COUNT(*) FROM hits"
 ```
 
+## Python
+
+The Python package is not on PyPI yet. [Python](python.md) shows how to build it and what it does.
+
 ## Which machines it runs on
 
 | Download | Needs |

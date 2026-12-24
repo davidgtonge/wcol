@@ -5,8 +5,9 @@
 //! Strings compare as bytes, which is DuckDB's default binary collation. Dictionary ids compare
 //! as their resolved values, so ids from different scopes are not mixed.
 
-use crate::program::types::{SortKey, SortTarget};
+use crate::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_aggregate::Fold;
+use wcol_data::error::WcolResult;
 use wcol_data::{utf8_span, Entry, EntryKind, OwnedWcolBatch, WcolColumn};
 use wcol_predicate::float_key::float_key;
 
@@ -24,15 +25,22 @@ pub struct RowSortKey {
 
 impl RowSortKey {
     /// `key` on rows. An aggregate ordinal is not a row column.
-    pub fn of(key: &SortKey) -> Result<Self, String> {
+    pub fn of(key: &SortKey) -> WcolResult<Self> {
         let SortTarget::Column(column) = key.target else {
-            return Err("row sort key is not a column".to_string());
+            return Err("row sort key is not a column".into());
         };
         Ok(Self {
             column,
             descending: key.descending,
             nulls_first: key.nulls_first,
         })
+    }
+
+    pub fn order(&self) -> KeyOrder {
+        KeyOrder {
+            descending: self.descending,
+            nulls_first: self.nulls_first,
+        }
     }
 }
 
@@ -106,7 +114,7 @@ impl PlainCol {
     }
 
     /// Its rows `order` names, in that order.
-    fn ordered(&self, order: &[usize]) -> Result<Self, String> {
+    fn ordered(&self, order: &[usize]) -> WcolResult<Self> {
         let data = match &self.data {
             ColData::I64(values) => ColData::I64(order.iter().map(|&row| values[row]).collect()),
             ColData::F64(values) => ColData::F64(order.iter().map(|&row| values[row]).collect()),
@@ -161,14 +169,14 @@ pub struct GatheredRows {
 impl GatheredRows {
     /// The selected rows of `batches`, which share their columns, in the order they came. A
     /// column is copied at a time, and each batch lets its own go once it is.
-    pub fn gather(batches: Vec<OwnedWcolBatch>) -> Result<Self, String> {
+    pub fn gather(batches: Vec<OwnedWcolBatch>) -> WcolResult<Self> {
         let kinds = column_kinds(&batches)?;
         Self::gather_as(batches, kinds)
     }
 
     /// [`Self::gather`] for rows a scan sent, whose text is a table's and never a SUM's: it is
     /// text whatever it spells, so some of the rows order as they do among all.
-    pub fn gather_scanned(batches: Vec<OwnedWcolBatch>) -> Result<Self, String> {
+    pub fn gather_scanned(batches: Vec<OwnedWcolBatch>) -> WcolResult<Self> {
         let mut kinds = column_kinds(&batches)?;
         for (_, kind) in &mut kinds {
             if *kind == Resolved::Wide {
@@ -181,7 +189,7 @@ impl GatheredRows {
     fn gather_as(
         mut batches: Vec<OwnedWcolBatch>,
         kinds: Vec<(u32, Resolved)>,
-    ) -> Result<Self, String> {
+    ) -> WcolResult<Self> {
         let rows = batches.iter().map(|batch| selected(batch).count()).sum();
         // From the last column, which a batch lets go without moving its others.
         let mut columns = Vec::with_capacity(kinds.len());
@@ -213,7 +221,7 @@ impl GatheredRows {
     /// holds the row-id column `row_id` and one column group's columns, and a group's rows may
     /// span several batches. Each id must be selected in every group exactly once; other rows
     /// are dropped.
-    pub fn by_id(batches: Vec<OwnedWcolBatch>, row_id: u32, ids: &[i64]) -> Result<Self, String> {
+    pub fn by_id(batches: Vec<OwnedWcolBatch>, row_id: u32, ids: &[i64]) -> WcolResult<Self> {
         let mut groups: Vec<(Vec<u32>, Vec<OwnedWcolBatch>)> = Vec::new();
         for batch in batches {
             let mut views = Vec::new();
@@ -225,7 +233,7 @@ impl GatheredRows {
             }
         }
         if groups.is_empty() && !ids.is_empty() {
-            return Err(format!("none of {} rows were read back", ids.len()));
+            return Err(format!("none of {} rows were read back", ids.len()).into());
         }
         let mut columns = Vec::new();
         for (index, (_, group)) in groups.into_iter().enumerate() {
@@ -263,7 +271,7 @@ impl GatheredRows {
 
     /// A hash of each row's values of `columns`, in the order the rows came: alike for rows a
     /// sort by them would leave as they were, NULL with NULL and floats by [`float_key`].
-    pub(crate) fn hashes(&self, columns: &[u32]) -> Result<Vec<u64>, String> {
+    pub(crate) fn hashes(&self, columns: &[u32]) -> WcolResult<Vec<u64>> {
         let mut folds = vec![Fold::START; self.rows];
         for id in columns {
             let col = (self.columns.iter())
@@ -275,9 +283,9 @@ impl GatheredRows {
     }
 
     /// Order the rows by `keys`, those equal on every key as they were.
-    pub fn sort(&mut self, keys: &[RowSortKey]) -> Result<(), String> {
+    pub fn sort(&mut self, keys: &[RowSortKey]) -> WcolResult<()> {
         if keys.is_empty() {
-            return Err("sort needs a key".to_string());
+            return Err("sort needs a key".into());
         }
         if self.is_empty() {
             return Ok(());
@@ -299,7 +307,7 @@ impl GatheredRows {
     }
 
     /// The next rows to leave: as many as `bytes` hold, and at least one. `None` once all have.
-    pub fn next_batch(&mut self, bytes: usize) -> Result<Option<OwnedWcolBatch>, String> {
+    pub fn next_batch(&mut self, bytes: usize) -> WcolResult<Option<OwnedWcolBatch>> {
         self.next_batch_to(self.rows, bytes)
     }
 
@@ -308,7 +316,7 @@ impl GatheredRows {
         &mut self,
         end: usize,
         bytes: usize,
-    ) -> Result<Option<OwnedWcolBatch>, String> {
+    ) -> WcolResult<Option<OwnedWcolBatch>> {
         if self.left == end {
             return Ok(None);
         }
@@ -351,7 +359,7 @@ impl GatheredRows {
 
     /// The rows, none of which has left, as one batch: a column is copied at a time, and let go
     /// once it is.
-    pub(crate) fn into_batch(self) -> Result<OwnedWcolBatch, String> {
+    pub(crate) fn into_batch(self) -> WcolResult<OwnedWcolBatch> {
         let order = self.order.unwrap_or_else(|| (0..self.rows).collect());
         let mut out = OwnedWcolBatch::empty();
         for col in self.columns {
@@ -377,25 +385,25 @@ fn last_column_text(batch: &OwnedWcolBatch) -> usize {
 }
 
 /// Where each of `ids` is in `columns`' row-id column `row_id`, which has each of its own once.
-fn places(columns: &[PlainCol], row_id: u32, ids: &[i64]) -> Result<Vec<usize>, String> {
+fn places(columns: &[PlainCol], row_id: u32, ids: &[i64]) -> WcolResult<Vec<usize>> {
     let Some(ColData::I64(read)) = columns
         .iter()
         .find(|col| col.id == row_id)
         .map(|col| &col.data)
     else {
-        return Err(format!("read-back rows have no row id column {row_id}"));
+        return Err(format!("read-back rows have no row id column {row_id}").into());
     };
     let mut at = std::collections::HashMap::with_capacity(read.len());
     for (row, &id) in read.iter().enumerate() {
         if at.insert(id, row).is_some() {
-            return Err(format!("row {id} was read back twice"));
+            return Err(format!("row {id} was read back twice").into());
         }
     }
     ids.iter()
         .map(|id| {
             at.get(id)
                 .copied()
-                .ok_or_else(|| format!("row {id} was not read back"))
+                .ok_or_else(|| format!("row {id} was not read back").into())
         })
         .collect()
 }
@@ -444,7 +452,7 @@ struct ColumnEvidence {
 /// in another's could not be sorted at all.
 fn column_kinds<'a>(
     batches: impl IntoIterator<Item = &'a OwnedWcolBatch>,
-) -> Result<Vec<(u32, Resolved)>, String> {
+) -> WcolResult<Vec<(u32, Resolved)>> {
     let mut evidence: Vec<ColumnEvidence> = Vec::new();
     let mut view_buf = Vec::new();
     for batch in batches {
@@ -462,14 +470,14 @@ fn column_kinds<'a>(
                         past_i64: false,
                     })
                 })
-                .collect::<Result<_, String>>()?;
+                .collect::<WcolResult<_>>()?;
         }
         if view.columns.len() != evidence.len() {
-            return Err("sort batches have different columns".to_string());
+            return Err("sort batches have different columns".into());
         }
         for (seen, col) in evidence.iter_mut().zip(view.columns) {
             if col.column() != seen.id {
-                return Err("sort batches have different columns".to_string());
+                return Err("sort batches have different columns".into());
             }
             match col {
                 WcolColumn::I64 { .. } => seen.saw_i64 = true,
@@ -504,7 +512,7 @@ fn column_kinds<'a>(
                     (Resolved::I64, Resolved::Bytes) | (Resolved::Bytes, Resolved::I64)
                 );
                 if !integer {
-                    return Err("sort column changed type".to_string());
+                    return Err("sort column changed type".into());
                 }
                 seen.kind = Resolved::Wide;
             }
@@ -515,7 +523,7 @@ fn column_kinds<'a>(
         .map(|seen| {
             let kind = match seen.kind {
                 Resolved::Wide if !seen.integer_text => {
-                    return Err("sort column changed type".to_string());
+                    return Err("sort column changed type".into());
                 }
                 Resolved::Bytes if seen.integer_text && seen.past_i64 => Resolved::Wide,
                 kind => kind,
@@ -558,7 +566,7 @@ fn push_rows(
     col: &mut PlainCol,
     src: &WcolColumn<'_>,
     rows: impl Iterator<Item = usize>,
-) -> Result<(), String> {
+) -> WcolResult<()> {
     const CHANGED: &str = "sort column changed type";
     match (&mut col.data, src) {
         (ColData::I64(to), WcolColumn::I64 { values, nulls, .. }) => {
@@ -620,11 +628,11 @@ fn push_rows(
                         col.nulls.push(1);
                     }
                     (_, Entry::Bytes(bytes)) => push_bytes(col, bytes, 1)?,
-                    _ => return Err(CHANGED.to_string()),
+                    _ => return Err(CHANGED.into()),
                 }
             }
         }
-        _ => return Err(CHANGED.to_string()),
+        _ => return Err(CHANGED.into()),
     }
     Ok(())
 }
@@ -642,7 +650,7 @@ pub(crate) fn push_resolved_null(col: &mut PlainCol) -> Result<(), String> {
 
 pub(crate) fn push_bytes(col: &mut PlainCol, value: &[u8], present: u8) -> Result<(), String> {
     let ColData::Bytes { offsets, bytes } = &mut col.data else {
-        return Err("sort column changed type".to_string());
+        return Err("sort column changed type".into());
     };
     bytes.extend_from_slice(value);
     offsets.push(u32::try_from(bytes.len()).map_err(|_| "sort string offset overflow")?);
@@ -657,7 +665,7 @@ pub(crate) fn cmp_rows(
     b: usize,
 ) -> std::cmp::Ordering {
     for &(slot, key) in keys {
-        let ord = cmp_cell(&columns[slot], a, b, key.descending, key.nulls_first);
+        let ord = cmp_cell(&columns[slot], a, b, key.order());
         if ord.is_ne() {
             return ord;
         }
@@ -665,16 +673,10 @@ pub(crate) fn cmp_rows(
     std::cmp::Ordering::Equal
 }
 
-pub(crate) fn cmp_cell(
-    col: &PlainCol,
-    a: usize,
-    b: usize,
-    desc: bool,
-    nulls_first: bool,
-) -> std::cmp::Ordering {
+pub(crate) fn cmp_cell(col: &PlainCol, a: usize, b: usize, order: KeyOrder) -> std::cmp::Ordering {
     let pa = col.nulls[a] != 0;
     let pb = col.nulls[b] != 0;
-    cmp_sort_presence(pa, pb, nulls_first, desc, || match &col.data {
+    cmp_sort_presence(pa, pb, order, || match &col.data {
         ColData::I64(values) => values[a].cmp(&values[b]),
         ColData::Wide(values) => values[a].cmp(&values[b]),
         ColData::F64(values) => float_key(values[a]).cmp(&float_key(values[b])),
@@ -686,12 +688,14 @@ pub(crate) fn cmp_cell(
     })
 }
 
-/// Null placement is independent of sort direction. `descending` reverses present values only.
+/// Two values in `order`, by which is present and then, both present, by `values`.
 pub(crate) fn cmp_sort_presence(
     left_present: bool,
     right_present: bool,
-    nulls_first: bool,
-    descending: bool,
+    KeyOrder {
+        descending,
+        nulls_first,
+    }: KeyOrder,
     values: impl FnOnce() -> std::cmp::Ordering,
 ) -> std::cmp::Ordering {
     match (left_present, right_present) {
@@ -726,7 +730,7 @@ pub(crate) fn push_ordered(
     out: &mut OwnedWcolBatch,
     column: &PlainCol,
     order: &[usize],
-) -> Result<(), String> {
+) -> WcolResult<()> {
     let PlainCol { id, data, nulls } = column.ordered(order)?;
     match data {
         ColData::I64(values) => out.push_i64_column(id, values, nulls),
@@ -744,7 +748,7 @@ pub(crate) fn push_decimal_text(
     column: &PlainCol,
     values: &[i128],
     order: &[usize],
-) -> Result<(), String> {
+) -> WcolResult<()> {
     let mut offsets = Vec::with_capacity(order.len() + 1);
     offsets.push(0u32);
     let mut bytes = Vec::new();
@@ -767,7 +771,7 @@ pub fn push_wide_integer_column(
     column: u32,
     values: &[i128],
     valid: Vec<u8>,
-) -> Result<(), String> {
+) -> WcolResult<()> {
     if values.iter().all(|value| i64::try_from(*value).is_ok()) {
         batch.push_i64_column(column, values.iter().map(|v| *v as i64).collect(), valid);
         return Ok(());
@@ -790,7 +794,7 @@ pub fn push_wide_integer_column(
 pub(crate) fn sort_rows(
     batches: &[OwnedWcolBatch],
     keys: &[RowSortKey],
-) -> Result<OwnedWcolBatch, String> {
+) -> WcolResult<OwnedWcolBatch> {
     let mut rows = GatheredRows::gather(batches.to_vec())?;
     rows.sort(keys)?;
     Ok(rows.next_batch(usize::MAX)?.unwrap_or_default())

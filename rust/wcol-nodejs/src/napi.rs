@@ -30,7 +30,7 @@ pub enum Js {
     Number(f64),
     Text(String),
     /// An `ArrayBuffer` over these numbers where they are.
-    Numbers(Box<dyn Numbers>),
+    Numbers(Numbers),
     /// What JavaScript can only give back ([`Call::held`]), dropped once it is garbage.
     Held(Box<dyn Any>),
 }
@@ -41,28 +41,46 @@ impl From<&str> for Js {
     }
 }
 
-/// Numbers an `ArrayBuffer` can hold: a vector of plain values. `Any`, so that a test can read
-/// them back as the vector they are.
-pub trait Numbers: Send + Any {
-    /// Where its values are, which stays so while it lives, and how many bytes they take.
-    fn span(&mut self) -> (*mut c_void, usize);
+/// Numbers an `ArrayBuffer` can hold: a vector of plain values, of each type an answer has.
+pub enum Numbers {
+    U8(Vec<u8>),
+    I32(Vec<i32>),
+    U32(Vec<u32>),
+    I64(Vec<i64>),
+    F64(Vec<f64>),
 }
 
 macro_rules! numbers {
-    ($($plain:ty),*) => {$(
-        impl Numbers for Vec<$plain> {
+    ($($of:ident($plain:ty)),*) => {
+        impl Numbers {
+            /// Where its values are, which stays so while it lives, and how many bytes they
+            /// take.
             fn span(&mut self) -> (*mut c_void, usize) {
-                (self.as_mut_ptr().cast(), size_of_val(self.as_slice()))
+                match self {
+                    $(Self::$of(values) => {
+                        (values.as_mut_ptr().cast(), size_of_val(values.as_slice()))
+                    })*
+                }
+            }
+
+            /// The vector it is, for a test to read back.
+            #[cfg(test)]
+            fn vector(&self) -> &dyn Any {
+                match self {
+                    $(Self::$of(values) => values,)*
+                }
             }
         }
-        impl From<Vec<$plain>> for Js {
-            fn from(values: Vec<$plain>) -> Self {
-                Self::Numbers(Box::new(values))
+        $(
+            impl From<Vec<$plain>> for Js {
+                fn from(values: Vec<$plain>) -> Self {
+                    Self::Numbers(Numbers::$of(values))
+                }
             }
-        }
-    )*};
+        )*
+    };
 }
-numbers!(u8, i32, u32, i64, f64);
+numbers!(U8(u8), I32(i32), U32(u32), I64(i64), F64(f64));
 
 /// What a test reads back of a value, which is the wrong test if the value is another.
 #[cfg(test)]
@@ -85,7 +103,7 @@ impl Js {
         let Self::Numbers(numbers) = self else {
             panic!("not numbers");
         };
-        let numbers: &dyn Any = numbers.as_ref();
+        let numbers = numbers.vector();
         numbers.downcast_ref::<Vec<T>>().expect("numbers of T")
     }
 }
@@ -312,12 +330,14 @@ unsafe fn text(env: napi_env, value: String) -> Result<napi_value, String> {
 
 /// # Safety
 /// As [`js`].
-unsafe fn numbers(env: napi_env, mut values: Box<dyn Numbers>) -> Result<napi_value, String> {
+unsafe fn numbers(env: napi_env, values: Numbers) -> Result<napi_value, String> {
+    // `free` is given the box; the ArrayBuffer's bytes are the vector's own, which do not move.
+    let mut values = Box::new(values);
     let (at, bytes) = values.span();
-    let values = Box::into_raw(Box::new(values));
+    let values = Box::into_raw(values);
     unsafe extern "C" fn free(_: napi_env, _: *mut c_void, values: *mut c_void) {
-        // SAFETY: boxed below, and freed once, when the ArrayBuffer is garbage.
-        drop(unsafe { Box::from_raw(values.cast::<Box<dyn Numbers>>()) });
+        // SAFETY: boxed above, and freed once, when the ArrayBuffer is garbage.
+        drop(unsafe { Box::from_raw(values.cast::<Numbers>()) });
     }
     // SAFETY: the caller's; the values stay where they are until `free`.
     unsafe {

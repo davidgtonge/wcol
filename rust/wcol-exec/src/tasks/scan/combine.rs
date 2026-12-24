@@ -82,8 +82,9 @@ impl KeyingStats {
 #[derive(Debug, PartialEq, Eq)]
 struct Inputs {
     keys: Vec<u32>,
-    /// The only key part is a text value keyed by its hash (`hashes_text_distinct`).
-    hashed: bool,
+    /// Hashed when the only key part is a text value keyed by its hash
+    /// (`hashes_text_distinct`).
+    text: build::TextKeys,
     /// Each aggregate, in the schema's order.
     aggs: Vec<AggInput>,
 }
@@ -334,7 +335,15 @@ impl Inputs {
         }
         Ok(Self {
             keys: combine.group_by.iter().copied().chain(distinct).collect(),
-            hashed: hashes_text_distinct(&combine.group_by, &combine.aggregates, distinct, catalog),
+            text: match hashes_text_distinct(
+                &combine.group_by,
+                &combine.aggregates,
+                distinct,
+                catalog,
+            ) {
+                true => build::TextKeys::Hashed,
+                false => build::TextKeys::Stored,
+            },
             aggs: combine
                 .aggregates
                 .iter()
@@ -636,7 +645,7 @@ fn forward(
 }
 
 /// Where each of `inputs` is in `batch`.
-fn place(places: &mut Places, inputs: &Inputs, batch: &WcolBatch<'_>) -> Result<(), String> {
+fn place(places: &mut Places, inputs: &Inputs, batch: &WcolBatch<'_>) -> WcolResult<()> {
     let find = |id: u32| {
         batch
             .columns
@@ -829,11 +838,13 @@ impl Keyed {
         build::write_keys(
             schema,
             columns,
-            inputs.hashed,
+            inputs.text,
             scratch,
-            &mut self.key_offsets[..=n],
-            &mut self.keys,
-            &mut self.hashes[..n],
+            build::Written {
+                offsets: &mut self.key_offsets[..=n],
+                keys: &mut self.keys,
+                hashes: &mut self.hashes[..n],
+            },
         )
         .map_err(|fault| match fault {
             build::Fault::Unproven => format!(
@@ -999,7 +1010,7 @@ pub(super) fn words(rows: Range<usize>) -> impl Iterator<Item = (usize, u32)> {
 #[derive(Debug, PartialEq)]
 enum Failed {
     Combiner(CombineError),
-    Input(String),
+    Input(WcolError),
 }
 
 impl From<CombineError> for Failed {
@@ -1012,7 +1023,7 @@ impl Failed {
     fn describe(self, inputs: &Inputs) -> WcolError {
         match self {
             Failed::Combiner(error) => combine_error(error, inputs),
-            Failed::Input(why) => why.into(),
+            Failed::Input(why) => why,
         }
     }
 }
@@ -1049,16 +1060,11 @@ fn input<'c>(
     agg: Agg,
     column: Option<&WcolColumn<'c>>,
     rows: Range<usize>,
-) -> Result<Input<'c>, String> {
+) -> WcolResult<Input<'c>> {
     let Some(column) = column else {
         return Ok(Input::Rows);
     };
-    let text = || {
-        Err(format!(
-            "a {agg:?} of column {} reads text",
-            column.column()
-        ))
-    };
+    let text = || Err(format!("a {agg:?} of column {} reads text", column.column()).into());
     Ok(match *column {
         WcolColumn::I64 { nulls, .. }
         | WcolColumn::F64 { nulls, .. }
@@ -1097,17 +1103,11 @@ fn input<'c>(
                 present: &nulls[rows],
             },
             _ => {
-                return Err(format!(
-                    "a {agg:?} of column {} reads numbers",
-                    column.column()
-                ))
+                return Err(format!("a {agg:?} of column {} reads numbers", column.column()).into())
             }
         },
         WcolColumn::I64 { .. } | WcolColumn::F64 { .. } if agg.held() == Some(Kind::Text) => {
-            return Err(format!(
-                "a {agg:?} of column {} reads numbers",
-                column.column()
-            ))
+            return Err(format!("a {agg:?} of column {} reads numbers", column.column()).into())
         }
         WcolColumn::I64 { values, nulls, .. } => Input::Int {
             values: match values.slice(rows.clone()) {

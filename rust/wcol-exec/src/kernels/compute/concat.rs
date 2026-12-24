@@ -3,6 +3,7 @@
 //! bytes. Rows are written plain in two
 //! passes, each row's length and then its bytes, into a buffer grown at most once a batch.
 
+use wcol_data::error::WcolResult;
 use wcol_data::mask::{for_each_set, words_for};
 use wcol_data::{WcolBatch, WcolColumn};
 
@@ -43,7 +44,7 @@ impl Concat {
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
         nulls: &mut [u8],
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         let rows = batch.row_count;
         let Self {
             parts,

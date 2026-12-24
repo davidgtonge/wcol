@@ -178,5 +178,5 @@ fn a_batch_past_its_bound_fails() {
     assert_eq!(concat.bytes.capacity(), 12);
     let mut concat = Concat::new(&[0, 0, 0], 2, 12);
     let failed = concat.compute(9, &batch, None, &mut nulls).unwrap_err();
-    assert!(failed.contains("18 bytes"), "{failed}");
+    assert!(failed.as_str().contains("18 bytes"), "{failed}");
 }

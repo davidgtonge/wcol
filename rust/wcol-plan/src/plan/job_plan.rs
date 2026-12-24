@@ -105,7 +105,7 @@ pub enum JobPlan {
 /// The parsed job and the objects whose footers [`plan_job`] needs, in order. An Iceberg table's
 /// are its data files, which its metadata names (`iceberg_table`): none here.
 pub fn job_sources(body: &str) -> WcolResult<(Job, Vec<ObjectLocation>)> {
-    let job = parse_job(body).map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
+    let job = parse_job(body)?;
     #[cfg(not(feature = "iceberg"))]
     if needs_iceberg(&job.request) {
         return Err(crate::plan::iceberg_table::not_built());
@@ -242,8 +242,7 @@ fn plan_graph(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
             ));
         }
     }
-    let config = job_config(max_nodes, min_bytes_per_node, hash_reducers, &job.hints)
-        .map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
+    let config = job_config(max_nodes, min_bytes_per_node, hash_reducers, &job.hints)?;
     match &job.request {
         #[cfg(not(feature = "kmeans"))]
         JobRequest::CreateModel { .. } => Err(WcolError::new(
@@ -538,9 +537,7 @@ impl<'h> Destination<'h> {
 /// Which of an export's output `columns` its `partitionBy` splits the files by.
 fn partition_columns(request: &JobRequest, columns: &[ResultColumn]) -> WcolResult<Vec<u32>> {
     let names: Vec<String> = columns.iter().map(|col| col.name.clone()).collect();
-    let split = request
-        .bind_partition_by(&names)
-        .map_err(|e| WcolError::new(ErrorClass::BadInput, e))?;
+    let split = request.bind_partition_by(&names)?;
     // A path holds a stored integer or text, not a typed column's printed value.
     let typed = (split.iter())
         .filter_map(|&index| columns.get(index as usize))
@@ -708,7 +705,7 @@ fn late_output_plan(bucket: &str, prefix: &str, layout: &Option<OutputLayout>) -
 fn keep_scans_resident(
     exec: &mut ExecutionPlan,
     kmeans: wcol_exec::kernels::kmeans::KMeansConfig,
-) -> Result<(), String> {
+) -> WcolResult<()> {
     let ExecutionPlan::Graph {
         tasks,
         edges,
@@ -732,7 +729,7 @@ fn keep_scans_resident(
 fn keep_resident(
     program: &mut TaskProgram,
     kmeans: wcol_exec::kernels::kmeans::KMeansConfig,
-) -> Result<(), String> {
+) -> WcolResult<()> {
     use wcol_exec::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput};
     let TaskProgram::Scan(scan) = program else {
         return Err("a model reads its rows with scan tasks".into());
@@ -755,12 +752,15 @@ fn job_config(
     min_bytes_per_node: Option<u64>,
     hash_reducers: Option<u32>,
     hints: &PlannerHints,
-) -> Result<PhysicalPlannerConfig, String> {
+) -> WcolResult<PhysicalPlannerConfig> {
     let mut config = PhysicalPlannerConfig::for_coordinator(max_nodes);
     apply_planner_hints(&mut config, hints);
     if let Some(bytes) = min_bytes_per_node {
         if bytes == 0 {
-            return Err("min_bytes_per_node must be at least 1".into());
+            return Err(WcolError::new(
+                ErrorClass::BadInput,
+                "min_bytes_per_node must be at least 1",
+            ));
         }
         config.min_bytes_per_node = bytes;
     }
@@ -972,7 +972,7 @@ pub fn job_sources_json(request: &JobRequest) -> String {
 
 /// After SQL `ORDER BY`, `LIMIT`, and offset, ask the root for `row_cap + 1` rows.
 /// `row_cap == 0` leaves the plan unchanged. A footer-only answer has no root program.
-fn tighten_root_row_cap(exec: &mut ExecutionPlan, row_cap: u32) -> Result<(), String> {
+fn tighten_root_row_cap(exec: &mut ExecutionPlan, row_cap: u32) -> WcolResult<()> {
     if row_cap == 0 {
         return Ok(());
     }
@@ -1264,13 +1264,12 @@ pub fn concat_program_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
             .map_err(|err| WcolError::from(err).context("footer"))?;
         footers.push(plan);
     }
-    // Shards of one export that do not concatenate are the job's data, not the planner's.
     crate::plan::parquet_concat::concat_program_from_footers(&footers)
-        .map_err(|e| WcolError::new(ErrorClass::BadInput, e))
 }
 
-/// Host requests' fields: little-endian integers, and bytes after their `u32` length.
-fn take<'a>(cur: &mut &'a [u8], len: usize) -> Result<&'a [u8], String> {
+/// Host requests' fields: little-endian integers, and bytes after their `u32` length. A request
+/// cut short is its host's bug.
+fn take<'a>(cur: &mut &'a [u8], len: usize) -> WcolResult<&'a [u8]> {
     if cur.len() < len {
         return Err("plan request is truncated".into());
     }
@@ -1282,7 +1281,7 @@ fn take<'a>(cur: &mut &'a [u8], len: usize) -> Result<&'a [u8], String> {
 /// A `u32` count, then each one's bytes.
 pub(crate) fn take_byte_list<'a>(cur: &mut &'a [u8]) -> WcolResult<Vec<&'a [u8]>> {
     let count = take_u32(cur)?;
-    (0..count).map(|_| Ok(take_bytes(cur)?)).collect()
+    (0..count).map(|_| take_bytes(cur)).collect()
 }
 
 /// Objects' footers as a host lists them: their count, then each one's size and footer bytes.
@@ -1299,17 +1298,17 @@ pub(crate) fn take_footers(cur: &mut &[u8]) -> WcolResult<Vec<Arc<Plan>>> {
     Ok(footers)
 }
 
-pub(crate) fn take_u64(cur: &mut &[u8]) -> Result<u64, String> {
+pub(crate) fn take_u64(cur: &mut &[u8]) -> WcolResult<u64> {
     let bytes = take(cur, 8)?;
     Ok(u64::from_le_bytes(bytes.try_into().expect("8 bytes")))
 }
 
-pub(crate) fn take_u32(cur: &mut &[u8]) -> Result<u32, String> {
+pub(crate) fn take_u32(cur: &mut &[u8]) -> WcolResult<u32> {
     let bytes = take(cur, 4)?;
     Ok(u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
 }
 
-pub(crate) fn take_bytes<'a>(cur: &mut &'a [u8]) -> Result<&'a [u8], String> {
+pub(crate) fn take_bytes<'a>(cur: &mut &'a [u8]) -> WcolResult<&'a [u8]> {
     let len = take_u32(cur)? as usize;
     take(cur, len)
 }
@@ -1342,13 +1341,13 @@ mod tests {
         assert!(unknown.is_err(), "an append the host gave no table for");
     }
 
-    fn hint(config: &mut PhysicalPlannerConfig, body: &str) -> Result<(), String> {
+    fn hint(config: &mut PhysicalPlannerConfig, body: &str) -> WcolResult<()> {
         let hints = parse_hints(&serde_json::from_str(body).unwrap())?;
         apply_planner_hints(config, &hints);
         Ok(())
     }
 
-    fn hinted(body: &str) -> Result<crate::plan::physical_plan::HashAggregateConfig, String> {
+    fn hinted(body: &str) -> WcolResult<crate::plan::physical_plan::HashAggregateConfig> {
         let mut config = PhysicalPlannerConfig::default();
         hint(&mut config, body)?;
         Ok(config.hash_aggregate)
@@ -1388,7 +1387,8 @@ mod tests {
             ("memoryBytes", "-1"),
         ] {
             let error = hinted(&format!(r#"{{"{field}":{value}}}"#)).unwrap_err();
-            assert!(error.contains(field), "{field}: {value}: {error}");
+            assert_eq!(error.class(), ErrorClass::BadInput, "{field}: {value}");
+            assert!(error.as_str().contains(field), "{field}: {value}: {error}");
         }
         let unset = r#"{"groupSpill":null,"targetGroupBytes":null,"hashReducers":0}"#;
         assert_eq!(hinted(unset), hinted("{}"));

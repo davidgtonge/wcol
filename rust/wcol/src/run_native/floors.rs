@@ -61,36 +61,15 @@ pub(super) fn reserve(
     executor: Executor,
     budget: u64,
 ) -> Result<(Vec<Vec<u8>>, Pool), NativeError> {
-    let opened = |at: usize| {
-        move |error: String| NativeError::Open {
-            task: tasks[at].id,
-            error: error.into(),
-        }
-    };
-    let only_rows = tasks.iter().all(|task| only_rows(&task.program));
+    let turns = rows_alone(tasks.iter().map(|task| &task.program));
     let floor_of = |at: usize, program: &TaskProgram| {
-        task_floor(program, &wiring.tasks[at], wiring.slots[at])
-            .map(|floor| match program {
-                TaskProgram::Scan(_) => Floor {
-                    scan: Some(ScanFloor {
-                        asks: floor.bytes / memory::SCAN_ASKS,
-                        turns: only_rows,
-                    }),
-                    ..floor
-                },
-                TaskProgram::Reducer(_) | TaskProgram::Finaliser(_) | TaskProgram::Join(_) => floor,
-            })
-            .map_err(opened(at))
+        task_floor(program, &wiring.tasks[at], wiring.slots[at], turns)
+            .map_err(|error| opened(tasks, at, error))
     };
     let mut floors = tasks
         .iter()
         .enumerate()
         .map(|(at, task)| floor_of(at, &task.program))
-        .collect::<Result<Vec<_>, _>>()?;
-    let tables = tasks
-        .iter()
-        .enumerate()
-        .map(|(at, task)| table_config(&task.program, wiring.slots[at]).map_err(opened(at)))
         .collect::<Result<Vec<_>, _>>()?;
     let mut programs: Vec<Vec<u8>> = tasks.iter().map(|task| task.program.encode()).collect();
     // A sized program encodes as long as its planned one: only its spill target changes.
@@ -99,22 +78,12 @@ pub(super) fn reserve(
         edges,
         io_places(executor),
     );
-    let planned = floors
-        .iter()
-        .fold(0u64, |sum, floor| sum.saturating_add(floor.bytes));
     let reserved = memory::Reserved {
         budget,
-        floors: planned,
+        floors: planned(&floors),
         host,
     };
-    let sized =
-        memory::size_tables(&tables, reserved, movers(executor)).map_err(|why| match why {
-            Unsizable::OverBudget => NativeError::OverBudget {
-                floors: planned.saturating_add(host),
-                budget,
-            },
-            Unsizable::Table { at, error } => opened(at)(format!("{error:?}")),
-        })?;
+    let sized = sized_tables(tasks, wiring, reserved, movers(executor))?;
     // Only a sized table's program changes: its floor is counted, and it is encoded, again.
     for (at, table) in sized.iter().enumerate() {
         let Some(table) = table else {
@@ -129,8 +98,57 @@ pub(super) fn reserve(
     Ok((programs, Pool::new(budget, host, floors)?))
 }
 
-/// Whether `program`'s task moves rows and groups none: a scan, or a finaliser of rows. The
-/// scans of a graph of such tasks may take turns for memory ([`Pool::open`]).
+/// The task at `at` of `tasks` cannot open, for `error`.
+fn opened(tasks: &[ExecutionTask], at: usize, error: String) -> NativeError {
+    NativeError::Open {
+        task: tasks[at].id,
+        error: error.into(),
+    }
+}
+
+/// The planned floors' sum.
+fn planned(floors: &[Floor]) -> u64 {
+    floors
+        .iter()
+        .fold(0u64, |sum, floor| sum.saturating_add(floor.bytes))
+}
+
+/// Each task's table as planned, if it has one ([`table_config`]), sized to its share of what
+/// the budget leaves past what is `reserved` ([`memory::size_tables`]).
+fn sized_tables(
+    tasks: &[ExecutionTask],
+    wiring: &Wiring,
+    reserved: memory::Reserved,
+    movers: u64,
+) -> Result<Vec<Option<reduce::SharedTable>>, NativeError> {
+    let tables = tasks
+        .iter()
+        .enumerate()
+        .map(|(at, task)| {
+            table_config(&task.program, wiring.slots[at]).map_err(|error| opened(tasks, at, error))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let memory::Reserved {
+        budget,
+        floors,
+        host,
+    } = reserved;
+    memory::size_tables(&tables, reserved, movers).map_err(|why| match why {
+        Unsizable::OverBudget => NativeError::OverBudget {
+            floors: floors.saturating_add(host),
+            budget,
+        },
+        Unsizable::Table { at, error } => opened(tasks, at, format!("{error:?}")),
+    })
+}
+
+/// Whether every task of `programs` moves rows and groups none: the scans of such a graph may
+/// take turns for memory ([`Pool::open`]).
+fn rows_alone<'a>(mut programs: impl Iterator<Item = &'a TaskProgram>) -> bool {
+    programs.all(only_rows)
+}
+
+/// Whether `program`'s task moves rows and groups none: a scan, or a finaliser of rows.
 fn only_rows(program: &TaskProgram) -> bool {
     match program {
         TaskProgram::Scan(_) => true,
@@ -138,6 +156,15 @@ fn only_rows(program: &TaskProgram) -> bool {
             matches!(finaliser.input, finalise::FinaliseInput::Rows)
         }
         TaskProgram::Reducer(_) | TaskProgram::Join(_) => false,
+    }
+}
+
+/// What sets apart the floor of a scan of `bytes`, in a graph whose scans take `turns` or not:
+/// it may ask for a part of its floor again past it.
+fn scan_floor(bytes: u64, turns: bool) -> ScanFloor {
+    ScanFloor {
+        asks: bytes / memory::SCAN_ASKS,
+        turns,
     }
 }
 
@@ -202,12 +229,22 @@ fn host_bytes(programs: impl Iterator<Item = usize>, edges: usize, places: usize
     encoded + count * TASK_HOST_BYTES + edges as u64 * EDGE_HOST_BYTES + queue as u64
 }
 
-/// A task's floor, and the part of it in its output slots.
-fn task_floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<Floor, String> {
+/// A task's floor, the part of it in its output slots, and a scan's own part, its graph's
+/// scans taking `turns` or not.
+fn task_floor(
+    program: &TaskProgram,
+    ports: &TaskPorts,
+    slots: Slots,
+    turns: bool,
+) -> Result<Floor, String> {
+    let bytes = floor(program, ports, slots)? as u64;
     Ok(Floor {
-        bytes: floor(program, ports, slots)? as u64,
+        bytes,
         outputs: (ports.outputs as u64).saturating_mul(slots.output as u64),
-        scan: None,
+        scan: match program {
+            TaskProgram::Scan(_) => Some(scan_floor(bytes, turns)),
+            TaskProgram::Reducer(_) | TaskProgram::Finaliser(_) | TaskProgram::Join(_) => None,
+        },
     })
 }
 
@@ -237,4 +274,41 @@ fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize
     }?;
     kind.checked_add(session)
         .ok_or_else(|| "the task's floor is larger than memory".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finaliser(input: finalise::FinaliseInput) -> TaskProgram {
+        TaskProgram::Finaliser(finalise::FinaliseProgram {
+            producer_count: 1,
+            input,
+            catalog: Vec::new(),
+            group_by: Vec::new(),
+            aggregates: Vec::new(),
+            computed: Vec::new(),
+            steps: Vec::new(),
+        })
+    }
+
+    /// A graph's scans take turns only when every task moves rows: one task that groups, and
+    /// none does.
+    #[test]
+    fn scans_take_turns_only_in_a_graph_of_rows_alone() {
+        let rows = finaliser(finalise::FinaliseInput::Rows);
+        let groups = finaliser(finalise::FinaliseInput::Stream);
+        assert!(rows_alone([&rows, &rows].into_iter()));
+        assert!(!rows_alone([&rows, &groups].into_iter()));
+        assert!(!rows_alone([&groups].into_iter()));
+    }
+
+    /// A scan may ask for a part of its floor past it, whether or not it takes turns.
+    #[test]
+    fn a_scan_asks_for_a_part_of_its_floor() {
+        for turns in [false, true] {
+            let floor = scan_floor(8 * memory::SCAN_ASKS, turns);
+            assert_eq!(floor, ScanFloor { asks: 8, turns });
+        }
+    }
 }

@@ -70,9 +70,9 @@ impl JsonRows {
                     .iter()
                     .find(|column| column.column() == result.column)
                     .map(|column| (column, result.print))
-                    .ok_or_else(|| format!("rows have no column {}", result.column))
+                    .ok_or_else(|| format!("rows have no column {}", result.column).into())
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect::<WcolResult<Vec<_>>>()?;
         let mask = batch.effective_selection_mask();
         for row in (from..view.row_count).filter(|&row| mask.is_selected(row)) {
             if self.left == 0 {

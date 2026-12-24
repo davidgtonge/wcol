@@ -11,7 +11,7 @@ use crate::kernels::topk::TopKOp;
 use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::types::{ClaimUnit, SortTarget};
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::error::{ErrorClass, WcolError};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{emptied_views, WcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -836,7 +836,7 @@ fn split_fusion(
     program: &ScanProgram,
     planned: &[u32],
     row_id: Option<u32>,
-) -> Result<FusionSplit, String> {
+) -> WcolResult<FusionSplit> {
     let mut needed = needed_catalog_ids(&program.output);
     needed.extend(
         program
@@ -851,7 +851,7 @@ fn split_fusion(
     for (i, predicate) in program.filter.iter().enumerate() {
         let mut tested = predicate.columns();
         if let Some(column) = tested.find(|&id| program.catalog.get(id as usize).is_none()) {
-            return Err(format!("filter column {column} is not in the catalog"));
+            return Err(format!("filter column {column} is not in the catalog").into());
         }
         // No scanner kernel runs an OR: it stays on the batch, over every column it tests.
         if let Predicate::Or(_) = predicate {

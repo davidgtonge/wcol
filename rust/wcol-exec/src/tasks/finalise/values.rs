@@ -46,6 +46,7 @@ use crate::kernels::sort::{
     PlainCol, Resolved, RowSortKey,
 };
 use crate::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_data::error::WcolResult;
 use wcol_data::OwnedWcolBatch;
 
 use crate::program::types::{AddMultiple, Apply, GroupValue, Num, Operand, ValueOp};
@@ -94,9 +95,7 @@ impl GroupOrder {
     /// The order a merge's final values take from `steps`, and the steps left to its tail: the
     /// first keep, the first sort and the first limit, with only projections before them. A
     /// projection keeps its columns' ids and the rows' order, so it may run after them.
-    pub(crate) fn split(
-        steps: &[CoordinatorStep],
-    ) -> Result<(Self, Vec<&CoordinatorStep>), String> {
+    pub(crate) fn split(steps: &[CoordinatorStep]) -> WcolResult<(Self, Vec<&CoordinatorStep>)> {
         let mut order = Self::KEYS;
         let mut rest = Vec::with_capacity(steps.len());
         for (at, step) in steps.iter().enumerate() {
@@ -105,7 +104,7 @@ impl GroupOrder {
                 CoordinatorStep::Keep(column) if order.keep.is_none() => order.keep = Some(*column),
                 CoordinatorStep::Sort(keys) if order.sort.is_empty() => {
                     if keys.is_empty() {
-                        return Err("sort needs a key".to_string());
+                        return Err("sort needs a key".into());
                     }
                     order.sort = keys.iter().map(RowSortKey::of).collect::<Result<_, _>>()?;
                 }
@@ -181,7 +180,7 @@ impl FinalValues {
         schema: Schema,
         computed: Vec<GroupValue>,
         order: GroupOrder,
-    ) -> Result<Self, String> {
+    ) -> WcolResult<Self> {
         let mut kinds = kinds(&schema);
         let (parts, aggregates) = (schema.key_parts(), schema.aggs().len());
         for &value in &computed {
@@ -191,14 +190,14 @@ impl FinalValues {
         }
         let keep = order.keep.map(|column| column as usize);
         if keep.is_some_and(|column| kinds.get(column).map(|kind| kind.0) != Some(Resolved::I64)) {
-            return Err(format!("keep column {keep:?} is not a truth"));
+            return Err(format!("keep column {keep:?} is not a truth").into());
         }
         if let Some(key) = order
             .sort
             .iter()
             .find(|key| key.column as usize >= kinds.len())
         {
-            return Err(format!("sort column {} was not decoded", key.column));
+            return Err(format!("sort column {} was not decoded", key.column).into());
         }
         let group_key = (0..schema.key_parts()).map(|part| {
             let key = RowSortKey {
@@ -350,7 +349,7 @@ impl FinalValues {
                 }
                 _ => push_ordered(&mut batch, column, order),
             }
-            .map_err(ValuesError::Batch)?;
+            .map_err(|e| ValuesError::Batch(e.to_string()))?;
         }
         batch
             .set_row_count(order.len())

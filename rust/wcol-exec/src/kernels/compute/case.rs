@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::WcolResult;
 use wcol_data::mask::{clear_tail, for_each_set, words_for};
 use wcol_data::{
     utf8_span, DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, EntryKind,
@@ -69,7 +70,7 @@ impl Case {
         catalog: &[CatalogColumn],
         batch_rows: usize,
         most: usize,
-    ) -> Result<Self, String> {
+    ) -> WcolResult<Self> {
         let whens = (branches.iter())
             .map(|branch| {
                 BatchFilter::from_predicates(&branch.when, catalog, batch_rows)?
@@ -107,7 +108,7 @@ impl Case {
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
         nulls: &mut [u8],
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         let rows = batch.row_count;
         let Self {
             whens,
@@ -194,10 +195,10 @@ impl Text {
         column: u32,
         scope: u32,
         count: usize,
-        value: impl Fn(usize) -> Result<WcolColumn<'a>, String>,
+        value: impl Fn(usize) -> WcolResult<WcolColumn<'a>>,
         taken: impl Fn(usize) -> &'a [u32],
         nulls: &mut [u8],
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         let needs = |what: &str| format!("CASE column {column} needs {what}");
         let dictionary = |at: usize| match value(at) {
             Ok(WcolColumn::DictId { dictionary, .. })
@@ -219,7 +220,7 @@ impl Text {
                     ..
                 } = value(at)?
                 else {
-                    return Err(needs("a dictionary"));
+                    return Err(needs("a dictionary").into());
                 };
                 let base = self.bases[at];
                 for_each_set(taken(at), |row| {
@@ -264,7 +265,7 @@ impl Text {
         scope: u32,
         count: usize,
         dictionary: impl Fn(usize) -> Option<DictRef<'a>>,
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         let held = matches!(self.held, Held::Joined(_))
             && (0..count).all(|at| dictionary(at).map(DictRef::id) == Some(self.joined_from[at]));
         if held {

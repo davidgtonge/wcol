@@ -338,11 +338,11 @@ impl Combines {
         self.items.iter().map(CombineOutput::ports).sum()
     }
 
-    fn item(&mut self, port: u32) -> Result<&mut CombineOutput, String> {
+    fn item(&mut self, port: u32) -> WcolResult<&mut CombineOutput> {
         self.items
             .iter_mut()
             .find(|item| (item.port_base()..item.port_base() + item.ports()).contains(&port))
-            .ok_or_else(|| format!("no computation writes port {port}"))
+            .ok_or_else(|| format!("no computation writes port {port}").into())
     }
 
     fn needs_rows(&mut self, port: u32) -> bool {
@@ -535,8 +535,10 @@ impl RowOutput {
                     Kept::All | Kept::Any(_) => {
                         match OwnedWcolBatch::text_bytes(&view, selected).saturating_mul(copies) {
                             bytes if bytes > room => Ok((Offered::Needs { bytes, row: 0 }, None)),
-                            _ => OwnedWcolBatch::from_view(&view, selected)
-                                .map(|rows| (Offered::All, Some(rows))),
+                            _ => Ok((
+                                Offered::All,
+                                Some(OwnedWcolBatch::from_view(&view, selected)?),
+                            )),
                         }
                     }
                 });

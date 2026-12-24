@@ -12,9 +12,10 @@
 //! rows need not all be in to drop it ([`cut`]).
 
 use super::sort::{cmp_cell, cmp_rows, ColData, GatheredRows, PlainCol, RowSortKey};
-use crate::program::types::{AggKind, Frame, Pick, Window, WindowFunction};
+use crate::program::types::{AggKind, Frame, KeyOrder, Pick, Window, WindowFunction};
 use std::collections::VecDeque;
 use std::ops::Range;
+use wcol_data::error::WcolResult;
 use wcol_data::OwnedWcolBatch;
 
 /// The most `window`'s values take for each row, each with whether it has one: a sum's, whatever
@@ -52,7 +53,7 @@ pub fn shared_partition(windows: &[Window]) -> Vec<u32> {
 
 /// Give `rows` a column for each of `windows`, its values over all of them. Under a limit only
 /// the rows it keeps go on, in its window's order.
-pub fn add_windows(rows: &mut GatheredRows, windows: &[Window]) -> Result<(), String> {
+pub fn add_windows(rows: &mut GatheredRows, windows: &[Window]) -> WcolResult<()> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -78,7 +79,7 @@ pub fn add_windows(rows: &mut GatheredRows, windows: &[Window]) -> Result<(), St
 /// The rows of `batches`, a scan's, that `window`'s limit keeps, in its order, as one batch
 /// without its column. Before any rows to come, it ranks them as it would beside those dropped:
 /// rows tied on every key stay in the order they came.
-pub fn cut(batches: Vec<OwnedWcolBatch>, window: &Window) -> Result<OwnedWcolBatch, String> {
+pub fn cut(batches: Vec<OwnedWcolBatch>, window: &Window) -> WcolResult<OwnedWcolBatch> {
     let mut rows = GatheredRows::gather_scanned(batches)?;
     add_windows(&mut rows, std::slice::from_ref(window))?;
     rows.columns.retain(|column| column.id != window.column);
@@ -91,7 +92,7 @@ fn window_column(
     columns: &[PlainCol],
     sorted: &mut [usize],
     window: &Window,
-) -> Result<Values, String> {
+) -> WcolResult<Values> {
     let slot = |column: u32| {
         (columns.iter().position(|col| col.id == column))
             .ok_or_else(|| format!("window column {column} was not decoded"))
@@ -105,13 +106,13 @@ fn window_column(
                 nulls_first: false,
             })
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<WcolResult<Vec<_>>>()?;
     let order = (window.order.iter())
         .map(|order| key(RowSortKey::of(order)?))
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<WcolResult<Vec<_>>>()?;
     let read = |column: Option<u32>| match column {
         Some(column) => Ok(Some(&columns[slot(column)?])),
-        None => Ok::<_, String>(None),
+        None => WcolResult::Ok(None),
     };
     let (arg, default) = match window.function {
         WindowFunction::Aggregate { column, .. } => (read(column)?, None),
@@ -259,13 +260,17 @@ impl Extremes {
         places: Range<usize>,
         greatest: bool,
     ) -> Option<usize> {
+        // A NULL is never compared: it is skipped below.
+        let order = KeyOrder {
+            descending: greatest,
+            nulls_first: false,
+        };
         for place in self.read.max(places.start)..places.end {
             let row = sorted[place];
             if col.nulls[row] == 0 {
                 continue;
             }
-            let outlasts =
-                |&last: &usize| cmp_cell(col, sorted[last], row, greatest, false).is_ge();
+            let outlasts = |&last: &usize| cmp_cell(col, sorted[last], row, order).is_ge();
             while self.places.back().is_some_and(outlasts) {
                 self.places.pop_back();
             }
@@ -360,7 +365,7 @@ enum Values {
 
 impl Values {
     /// Room for `function`'s value at `rows` rows, `arg` the column it aggregates.
-    fn of(function: WindowFunction, arg: Option<&PlainCol>, rows: usize) -> Result<Self, String> {
+    fn of(function: WindowFunction, arg: Option<&PlainCol>, rows: usize) -> WcolResult<Self> {
         let data = arg.map(|arg| &arg.data);
         let kind = match function {
             WindowFunction::Shift { .. } | WindowFunction::Pick { .. } => {
@@ -374,7 +379,7 @@ impl Values {
             }
             WindowFunction::Aggregate { kind, column, .. } => {
                 if (kind == AggKind::CountStar) != column.is_none() {
-                    return Err(format!("window {kind:?} with the wrong column"));
+                    return Err(format!("window {kind:?} with the wrong column").into());
                 }
                 kind
             }
@@ -392,9 +397,9 @@ impl Values {
                 Self::Float(vec![0.0; rows], vec![0; rows])
             }
             (AggKind::Sum | AggKind::Avg, _) => {
-                return Err(format!("window {kind:?} of a column that is not a number"))
+                return Err(format!("window {kind:?} of a column that is not a number").into())
             }
-            (kind, _) => return Err(format!("{kind:?} is not a window function")),
+            (kind, _) => return Err(format!("{kind:?} is not a window function").into()),
         })
     }
 

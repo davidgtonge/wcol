@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::emptied_views;
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::WcolResult;
 use wcol_data::mask::words_for;
 
 use wcol_data::{
@@ -175,7 +175,7 @@ impl Computing {
         catalog: &[CatalogColumn],
         read: impl Fn(u32) -> bool,
         limits: Limits,
-    ) -> Result<Self, String> {
+    ) -> WcolResult<Self> {
         let batch_rows = limits.batch_rows;
         let bounds = bounds(computed, limits);
         let of_text =
@@ -183,17 +183,17 @@ impl Computing {
         let mut columns: Vec<Column> = Vec::with_capacity(computed.len());
         for (Computed { id, expr }, bound) in computed.iter().zip(bounds) {
             if *expr == ColumnExpr::RowId {
-                return Err(format!("row id {id} is the source's to fill"));
+                return Err(format!("row id {id} is the source's to fill").into());
             }
             if read(*id) || columns.iter().any(|column| column.id == *id) {
-                return Err(format!("computed column {id} is already a column"));
+                return Err(format!("computed column {id} is already a column").into());
             }
             let before = |from: u32| columns.iter().position(|column| column.id == from);
             if let Some(from) = expr
                 .inputs()
                 .find(|&from| !read(from) && before(from).is_none())
             {
-                return Err(format!("computed column {id} reads {from}, not before it"));
+                return Err(format!("computed column {id} reads {from}, not before it").into());
             }
             let input = match expr.input() {
                 Some(from) if !read(from) => before(from).map_or(Input::Nothing, Input::Computed),
@@ -364,18 +364,18 @@ impl Computing {
                 }
                 // These may read any columns before them.
                 (Kind::Case(case), _) => with_lent(&mut self.room, done, batch, |lent| {
-                    Ok(case.compute(id, lent, selected, nulls)?)
+                    case.compute(id, lent, selected, nulls)
                 })?,
                 (Kind::Number(number), _) => with_lent(&mut self.room, done, batch, |lent| {
                     number.compute(id, lent, selected, nulls)
                 })?,
                 (Kind::TextCompare(compare), _) => {
                     with_lent(&mut self.room, done, batch, |lent| {
-                        Ok(compare.compute(id, lent, selected, nulls)?)
+                        compare.compute(id, lent, selected, nulls)
                     })?
                 }
                 (Kind::Concat(concat), _) => with_lent(&mut self.room, done, batch, |lent| {
-                    Ok(concat.compute(id, lent, selected, nulls)?)
+                    concat.compute(id, lent, selected, nulls)
                 })?,
                 (Kind::Word { dictionary, .. }, _) => dictionary.scope = batch.dict_scope,
                 (Kind::Float(_), _) => {}
@@ -402,9 +402,7 @@ fn with_lent<T>(
     f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,
 ) -> WcolResult<T> {
     let mut lent = emptied_views(mem::take(room));
-    let result = lend(columns, batch, &mut lent)
-        .map_err(WcolError::from)
-        .and_then(|batch| f(&batch));
+    let result = lend(columns, batch, &mut lent).and_then(|batch| f(&batch));
     *room = emptied_views(lent);
     result
 }
@@ -414,7 +412,7 @@ fn lend<'v, 'a>(
     columns: &'a [Column],
     batch: &WcolBatch<'a>,
     room: &'v mut Vec<WcolColumn<'a>>,
-) -> Result<WcolBatch<'v>, String> {
+) -> WcolResult<WcolBatch<'v>> {
     room.reserve_exact(batch.columns.len() + columns.len());
     room.extend_from_slice(batch.columns);
     for at in 0..columns.len() {
@@ -427,13 +425,13 @@ fn lend<'v, 'a>(
     })
 }
 
-fn read_column<'a>(batch: &WcolBatch<'a>, id: u32) -> Result<WcolColumn<'a>, String> {
+fn read_column<'a>(batch: &WcolBatch<'a>, id: u32) -> WcolResult<WcolColumn<'a>> {
     batch
         .columns
         .iter()
         .find(|column| column.column() == id)
         .copied()
-        .ok_or_else(|| format!("column {id} was not decoded"))
+        .ok_or_else(|| format!("column {id} was not decoded").into())
 }
 
 /// Whether `column`'s rows are text: plain, or ids of a dictionary of it.
@@ -455,16 +453,12 @@ fn is_float(column: WcolColumn<'_>) -> bool {
 }
 
 /// The computed column at `at` as a view of `batch`'s rows.
-fn view<'a>(
-    columns: &'a [Column],
-    at: usize,
-    batch: &WcolBatch<'a>,
-) -> Result<WcolColumn<'a>, String> {
+fn view<'a>(columns: &'a [Column], at: usize, batch: &WcolBatch<'a>) -> WcolResult<WcolColumn<'a>> {
     let column = &columns[at];
     let (id, rows) = (column.id, batch.row_count);
     let nulls = &column.nulls[..rows];
     // A dictionary derived entry by entry has its input's ids and nulls.
-    let input = || -> Result<(&'a [u32], &'a [u8]), String> {
+    let input = || -> WcolResult<(&'a [u32], &'a [u8])> {
         let input = match column.input {
             Input::Read(id) => read_column(batch, id)?,
             Input::Computed(from) => view(columns, from, batch)?,
@@ -472,7 +466,7 @@ fn view<'a>(
         };
         match input {
             WcolColumn::DictId { ids, nulls, .. } => Ok((ids, nulls)),
-            _ => Err(format!("computed column {id}'s input lost its dictionary")),
+            _ => Err(format!("computed column {id}'s input lost its dictionary").into()),
         }
     };
     let dict = |(ids, nulls), dictionary| WcolColumn::DictId {
@@ -528,11 +522,11 @@ impl Ints {
         input: Option<WcolColumn<'_>>,
         rows: usize,
         nulls: &mut [u8],
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         let column = Out { id, nulls };
         match (&self.expr, input) {
             (ColumnExpr::Constant(_), _) => Ok(()),
-            (ColumnExpr::RowId, _) => Err(format!("row id {id} is the source's to fill")),
+            (ColumnExpr::RowId, _) => Err(format!("row id {id} is the source's to fill").into()),
             (ColumnExpr::MinuteOfHour { .. }, Some(input)) => {
                 self.map_int(column, input, rows, |seconds| seconds.rem_euclid(3600) / 60)
             }
@@ -551,8 +545,8 @@ impl Ints {
                 | ColumnExpr::DateTrunc { .. }
                 | ColumnExpr::Concat { .. },
                 _,
-            ) => Err(format!("computed column {id} is not an integer expression")),
-            (_, None) => Err(format!("computed column {id} has no input")),
+            ) => Err(format!("computed column {id} is not an integer expression").into()),
+            (_, None) => Err(format!("computed column {id} has no input").into()),
         }
     }
 
@@ -564,7 +558,7 @@ impl Ints {
         input: WcolColumn<'_>,
         rows: usize,
         f: impl Fn(i64) -> i64,
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         match input {
             WcolColumn::I64 {
                 values,
@@ -593,7 +587,7 @@ impl Ints {
                 entries.int(at).map(&f).ok_or("an integer dictionary entry")
             }),
             WcolColumn::F64 { .. } | WcolColumn::Utf8 { .. } => {
-                Err(format!("computed column {id} needs integers"))
+                Err(format!("computed column {id} needs integers").into())
             }
         }
     }
@@ -603,7 +597,7 @@ impl Ints {
         Out { id, nulls }: Out<'_>,
         input: WcolColumn<'_>,
         rows: usize,
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         match input {
             WcolColumn::Utf8 {
                 offsets,
@@ -632,7 +626,7 @@ impl Ints {
                 Ok(bytes.len() as i64)
             }),
             WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => {
-                Err(format!("computed column {id} needs text"))
+                Err(format!("computed column {id} needs text").into())
             }
         }
     }
@@ -644,7 +638,7 @@ impl Ints {
         Out { id, nulls }: Out<'_>,
         input: WcolColumn<'_>,
         rows: usize,
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         match input {
             WcolColumn::Utf8 {
                 offsets,
@@ -680,7 +674,7 @@ impl Ints {
                     .ok_or("a text dictionary entry")
             }),
             WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => {
-                Err(format!("computed column {id} needs text"))
+                Err(format!("computed column {id} needs text").into())
             }
         }
     }
@@ -692,7 +686,7 @@ impl Ints {
         column: u32,
         dictionary: DictRef<'_>,
         entry: impl Fn(Entries<'_>, usize) -> Result<i64, &'static str>,
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         let id = dictionary.id();
         if !matches!(self.held, Held::Derived { from, .. } if from == id) {
             self.held = Held::Plain;
@@ -730,7 +724,7 @@ struct Out<'a> {
 }
 
 /// The ids of `out.len()` rows from `first` on: what [`ColumnExpr::RowId`] holds.
-pub fn row_ids(out: &mut [i64], first: RowPosition) -> Result<(), String> {
+pub fn row_ids(out: &mut [i64], first: RowPosition) -> WcolResult<()> {
     for (row, slot) in (first.row..).zip(out) {
         *slot = row_id(RowPosition { row, ..first })
             .ok_or_else(|| format!("row {row} of row group {} has no id", first.row_group))?;

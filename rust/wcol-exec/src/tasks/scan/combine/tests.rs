@@ -207,7 +207,7 @@ fn text_keys_are_written_as_their_canonical_keys() {
 fn text_keyed_by_its_hash_is_written_as_the_hash() {
     let (schema, inputs, mut keyed) =
         keying_with(vec![], vec![agg(AggKind::CountDistinct, Some(2), 0)], 3);
-    assert!(inputs.hashed);
+    assert_eq!(inputs.text, build::TextKeys::Hashed);
     let column = [WcolColumn::Utf8 {
         column: 2,
         offsets: &[0, 2, 2, 4],
@@ -386,7 +386,9 @@ fn every_third_dropped(n: usize) -> SelectionMask {
 #[test]
 fn an_aggregate_reads_its_rows_of_a_column_as_an_input() {
     fn shown(agg: Agg, column: Option<&WcolColumn<'_>>) -> Result<String, String> {
-        input(agg, column, 1..3).map(|input| format!("{input:?}"))
+        input(agg, column, 1..3)
+            .map(|input| format!("{input:?}"))
+            .map_err(|error| error.to_string())
     }
     fn show(input: Input<'_>) -> Result<String, String> {
         Ok(format!("{input:?}"))

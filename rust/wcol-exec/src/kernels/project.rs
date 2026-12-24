@@ -1,5 +1,6 @@
 //! Project: keep `SELECT` columns in list order. Rows stay dense; the selection mask is copied.
 
+use wcol_data::error::WcolResult;
 use wcol_data::{OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
 
 pub struct ProjectOp {
@@ -7,9 +8,9 @@ pub struct ProjectOp {
 }
 
 impl ProjectOp {
-    pub fn from_columns(output_ids: Vec<u32>) -> Result<Self, String> {
+    pub fn from_columns(output_ids: Vec<u32>) -> WcolResult<Self> {
         if output_ids.is_empty() {
-            return Err("project has no output columns".to_string());
+            return Err("project has no output columns".into());
         }
         Ok(Self { output_ids })
     }
@@ -19,7 +20,7 @@ impl ProjectOp {
         &self,
         view: &WcolBatch<'a>,
         columns: &'v mut Vec<WcolColumn<'a>>,
-    ) -> Result<WcolBatch<'v>, String> {
+    ) -> WcolResult<WcolBatch<'v>> {
         columns.reserve_exact(self.output_ids.len());
         for id in &self.output_ids {
             let column = view
@@ -39,7 +40,7 @@ impl ProjectOp {
         &self,
         view: &WcolBatch<'_>,
         selection: Option<&SelectionMask>,
-    ) -> Result<OwnedWcolBatch, String> {
+    ) -> WcolResult<OwnedWcolBatch> {
         let mut columns = Vec::with_capacity(self.output_ids.len());
         let mut out = OwnedWcolBatch::from_view(&self.select(view, &mut columns)?, None)?;
         if let Some(mask) = selection {

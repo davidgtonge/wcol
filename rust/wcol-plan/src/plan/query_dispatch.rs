@@ -33,6 +33,7 @@ use wcol_exec::program::compute::{ArithOp, ColumnExpr, Computed, Type};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::types::{GroupValue, NodeId, Num, Operand};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_exec::tasks::reduce::aggregate_class;
 #[cfg(feature = "csv")]
 use wcol_exec::tasks::scan::program::csv;
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
@@ -101,10 +102,14 @@ pub(crate) fn row_id_catalog_column() -> CatalogColumn {
 pub(crate) fn computed_catalog_column(
     computed: &Computed,
     catalog: &[CatalogColumn],
-) -> Result<CatalogColumn, String> {
+) -> WcolResult<CatalogColumn> {
     let read = |id: u32| {
-        (catalog.get(id as usize))
-            .ok_or_else(|| format!("computed column {} reads no column {id}", computed.id))
+        (catalog.get(id as usize)).ok_or_else(|| {
+            WcolError::from(format!(
+                "computed column {} reads no column {id}",
+                computed.id
+            ))
+        })
     };
     let expr = &computed.expr;
     let int64 = row_id_catalog_column();
@@ -138,7 +143,7 @@ pub(crate) fn computed_catalog_column(
             read(left)?.may_be_null() || read(right)?.may_be_null()
         }
         ColumnExpr::Concat { ref parts } => (parts.iter()).try_fold(false, |any, &part| {
-            Ok::<_, String>(any || read(part)?.may_be_null())
+            Ok::<_, WcolError>(any || read(part)?.may_be_null())
         })?,
         _ => false,
     };
@@ -798,11 +803,7 @@ pub(crate) fn node_programs(
 
 /// The footer's answer as `rows` rows, its one or none: aggregate `i`'s value is column `i`, then
 /// the values `computed` from them, as in a finaliser's result row.
-fn footer_rows(
-    values: &[i64],
-    computed: &[GroupValue],
-    rows: usize,
-) -> Result<OwnedWcolBatch, String> {
+fn footer_rows(values: &[i64], computed: &[GroupValue], rows: usize) -> WcolResult<OwnedWcolBatch> {
     let mut numbers: Vec<Option<Num>> = values.iter().map(|&v| Some(Num::Int(v.into()))).collect();
     for value in computed {
         let read = |operand| match operand {
@@ -812,8 +813,11 @@ fn footer_rows(
         };
         let number = match value {
             GroupValue::Constant(value) => Some(Num::Int((*value).into())),
-            GroupValue::Apply(apply) => apply.eval(read).map_err(|err| format!("{err:?}"))?,
-            _ => return Err(format!("a footer answer computes {value:?}")),
+            // Classed as a finaliser's is, which computes the same of a table that is scanned.
+            GroupValue::Apply(apply) => apply
+                .eval(read)
+                .map_err(|err| WcolError::new(aggregate_class(&err), format!("{err:?}")))?,
+            _ => return Err(format!("a footer answer computes {value:?}").into()),
         };
         numbers.push(number);
     }
@@ -835,7 +839,7 @@ fn footer_rows(
             },
         }
     }
-    batch.set_row_count(rows).map_err(|err| err.to_string())?;
+    batch.set_row_count(rows)?;
     Ok(batch)
 }
 
@@ -845,6 +849,27 @@ mod tests {
     use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
 
     const MIB: usize = 1 << 20;
+
+    /// As a finaliser classes it: the query's own arithmetic on its table's values.
+    #[test]
+    fn a_footer_answer_past_i128_is_bad_input() {
+        use wcol_exec::program::types::{Apply, ValueOp};
+        let times = |left, right| {
+            GroupValue::Apply(Apply {
+                op: ValueOp::Mul,
+                left,
+                right,
+            })
+        };
+        let squared = times(Operand::Aggregate(0), Operand::Aggregate(0));
+        let cubed = times(Operand::Computed(0), Operand::Aggregate(0));
+        assert!(footer_rows(&[i64::MAX], &[squared], 1).is_ok());
+        let err = footer_rows(&[i64::MAX], &[squared, cubed], 1)
+            .err()
+            .expect("an overflow");
+        assert_eq!(err.class(), ErrorClass::BadInput);
+        assert_eq!(err.as_str(), "Overflow");
+    }
 
     #[test]
     fn a_scan_keeps_the_largest_limit_whose_floor_fits() {

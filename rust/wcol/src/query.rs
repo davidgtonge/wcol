@@ -130,8 +130,7 @@ impl Tables {
         tables: Vec<Table>,
         open: impl FnOnce(&mut dyn Iterator<Item = (&Path, bool)>) -> WcolResult<Vec<OpenFile>>,
     ) -> WcolResult<Self> {
-        check_table_names(tables.iter().map(|table| table.name.as_str()))
-            .map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
+        check_table_names(tables.iter().map(|table| table.name.as_str()))?;
         let files = open(&mut tables.iter().flat_map(|table| {
             let paths = table.files.iter();
             paths.map(move |path| (path.as_path(), table.uncut))

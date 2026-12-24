@@ -539,5 +539,5 @@ fn only_a_float_rounds_before_its_point() {
         FinalValues::new(schema, vec![tens], GroupOrder::KEYS).err()
     };
     assert_eq!(round(AggKind::Avg), None);
-    assert!(round(AggKind::Count).is_some_and(|err| err.contains("reads no number")));
+    assert!(round(AggKind::Count).is_some_and(|err| err.as_str().contains("reads no number")));
 }

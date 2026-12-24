@@ -1,0 +1,25 @@
+//! Files elsewhere than on this machine, read by byte ranges: objects of S3, and of storage that
+//! speaks its protocol ([`s3`]), and files at URLs ([`web`]).
+//!
+//! One client ([`client`]) asks for both: at most so many requests at once ([`turns`]), each sent
+//! again where that may help, and no answer taken for what it is not. A [`RemoteFile`] is a file
+//! as it was when it was opened, and a read of any later version of it fails.
+//!
+//! Nothing here reads the environment, a file or the network, or sets TLS up, before it is asked
+//! for a file.
+
+#![forbid(unsafe_code)]
+
+mod addresses;
+pub mod client;
+pub mod concurrent;
+mod file;
+pub mod s3;
+mod settings;
+pub mod sign;
+#[cfg(test)]
+mod tests;
+pub mod turns;
+pub mod web;
+
+pub use file::RemoteFile;

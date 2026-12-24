@@ -190,6 +190,8 @@ test('a failure says what kind it is', async () => {
     [{ t: 'none.parquet' }, 'SELECT 1 FROM t', {}, 'WCOL_BAD_INPUT', /^none\.parquet: /],
     [{ t: bad }, 'SELECT 1 FROM t', {}, 'WCOL_BAD_INPUT', /not a Parquet file/],
     [{ hits }, LONG, { memory: 1 * MIB }, 'WCOL_REFUSED', /limit is 1048576/],
+    [{ t: 's3://b/k.parquet' }, 'SELECT 1 FROM t', {}, 'WCOL_REFUSED', /only the `wcol` command/],
+    [{ t: 'http://127.0.0.1:9/f' }, 'SELECT 1 FROM t', {}, 'WCOL_REFUSED', /only the `wcol` command/],
   ];
   for (const [tables, sql, options, code, message] of cases) {
     await assert.rejects(fails(tables, sql, options), (error) => {

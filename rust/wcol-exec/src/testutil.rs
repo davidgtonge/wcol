@@ -15,10 +15,11 @@ use std::sync::Mutex;
 
 use crate::program::types::{AggExpr, AggKind};
 use crate::stream_pool::{
-    StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
+    PoolPorts, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
 use crate::tasks::reduce::frames::decode;
 use crate::tasks::scan::combine::testing::scan_stream;
+use crate::transport::port_budget::Slots;
 use crate::transport::spill::{
     decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, RunParts, RUN_PART_BYTES,
     SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
@@ -172,7 +173,19 @@ pub(crate) fn open_pool(
     inputs: usize,
 ) -> Result<StreamPoolSession, WcolError> {
     let n = inputs as u32;
-    StreamPoolSession::open_graph(program, n, 1, SLOT_BYTES, OUTPUT_SLOT_BYTES, 1, parts)
+    StreamPoolSession::open_graph(
+        program,
+        PoolPorts {
+            inputs: n,
+            outputs: 1,
+            slots: Slots {
+                input: SLOT_BYTES as usize,
+                output: OUTPUT_SLOT_BYTES as usize,
+            },
+        },
+        1,
+        parts,
+    )
 }
 
 /// Drive open session `s` over `inputs`, as [`run_pool`] does. An empty input is a producer that

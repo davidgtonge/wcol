@@ -13,8 +13,11 @@ use std::time::Duration;
 use wcol::native_job::{self, run_job, NativeTable};
 use wcol::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_data::error::{WcolError, WcolResult};
-use wcol_exec::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_SPILL_EXEC};
+use wcol_exec::stream_pool::{
+    PoolPorts, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_SPILL_EXEC,
+};
 use wcol_exec::tasks::finalise::json::rows_json;
+use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{RunParts, SPILL_OP_GROW};
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
@@ -309,9 +312,20 @@ pub fn same_answer(a: &str, b: &str, ordered: bool) -> bool {
 pub fn run_finaliser(program: &[u8], streams: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     const SLOT: usize = 64 << 10;
     let ports = streams.len() as u32;
-    let slot = SLOT as u32;
-    let mut pool = StreamPoolSession::open_graph(program, ports, 1, slot, slot, 1, RunParts::Any)
-        .map_err(|err| err.to_string())?;
+    let mut pool = StreamPoolSession::open_graph(
+        program,
+        PoolPorts {
+            inputs: ports,
+            outputs: 1,
+            slots: Slots {
+                input: SLOT,
+                output: SLOT,
+            },
+        },
+        1,
+        RunParts::Any,
+    )
+    .map_err(|err| err.to_string())?;
     let mut fed = vec![0; streams.len()];
     let mut ended = vec![false; streams.len()];
     let mut out = Vec::new();

@@ -51,9 +51,18 @@ impl HostReader for PageCopy {
 pub(super) struct Reading<T> {
     pub(super) task: T,
     pub(super) finished: bool,
-    /// The read the task offers, `(ticket, source, offset, len)`, until the host takes it;
-    /// all zero when none is offered.
-    pub(super) read_at: (u32, u16, u64, u32),
+    /// The read the task offers, until the host takes it.
+    pub(super) read_at: Option<ReadAt>,
+}
+
+/// A read a task asks its host for: `len` bytes at `offset` of its source `source`, answered
+/// by `ticket`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadAt {
+    pub ticket: u32,
+    pub source: u16,
+    pub offset: u64,
+    pub len: u32,
 }
 
 impl<T> Reading<T> {
@@ -61,7 +70,7 @@ impl<T> Reading<T> {
         Box::new(Self {
             task,
             finished: false,
-            read_at: (0, 0, 0, 0),
+            read_at: None,
         })
     }
 }
@@ -78,7 +87,7 @@ pub(super) fn step_ports<T: HostReader>(
 ) -> u32 {
     let mut work = 0;
     // An offered read stays offered until the host takes it (`take_read_at`).
-    while work < max_work && !reading.finished && reading.read_at == (0, 0, 0, 0) {
+    while work < max_work && !reading.finished && reading.read_at.is_none() {
         let action = match reading.task.step() {
             Ok(action) => action,
             Err(err) => {
@@ -93,7 +102,12 @@ pub(super) fn step_ports<T: HostReader>(
                 offset,
                 length,
             } => {
-                reading.read_at = (ticket, source, offset, length);
+                reading.read_at = Some(ReadAt {
+                    ticket,
+                    source,
+                    offset,
+                    len: length,
+                });
                 work += 1;
             }
             TaskAction::Write { port } => {
@@ -117,11 +131,12 @@ pub(super) fn step_ports<T: HostReader>(
 }
 
 impl StreamPoolSession {
-    pub fn read_at(&self) -> (u32, u16, u64, u32) {
+    /// The read the task offers, if any, until the host takes it ([`Self::take_read_at`]).
+    pub fn read_at(&self) -> Option<ReadAt> {
         match &self.driver {
             Driver::Scan(scan) => scan.read_at,
             Driver::PageCopy(copy) => copy.read_at,
-            Driver::Reduce(_) | Driver::Finalise(_) | Driver::Join(_) => (0, 0, 0, 0),
+            Driver::Reduce(_) | Driver::Finalise(_) | Driver::Join(_) => None,
         }
     }
 
@@ -216,8 +231,8 @@ impl StreamPoolSession {
     /// next one while earlier reads are still in flight (bounded by the plan's fetch depth).
     pub fn take_read_at(&mut self) {
         match &mut self.driver {
-            Driver::Scan(scan) => scan.read_at = (0, 0, 0, 0),
-            Driver::PageCopy(copy) => copy.read_at = (0, 0, 0, 0),
+            Driver::Scan(scan) => scan.read_at = None,
+            Driver::PageCopy(copy) => copy.read_at = None,
             Driver::Reduce(_) | Driver::Finalise(_) | Driver::Join(_) => {}
         }
     }

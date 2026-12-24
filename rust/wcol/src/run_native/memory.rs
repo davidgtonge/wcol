@@ -68,15 +68,29 @@ pub struct Memory {
     pub peak: u64,
 }
 
-/// Each reducer table's share of the pool (`docs/native-host.md` section 6): what `budget`
-/// leaves past every task's floor, `floors` summed, the host's own structures, `host`, and
-/// room for `moves`, in even parts among the graph's `tables`. A table grows at most its share
+/// What a run reserves before any table grows: of its `budget`, every task's floor, `floors`
+/// summed, and the host's own structures, `host`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Reserved {
+    pub budget: u64,
+    pub floors: u64,
+    pub host: u64,
+}
+
+/// Each reducer table's share of the pool (`docs/native-host.md` section 6): what the budget
+/// leaves past what is `reserved` and room for `moves`, in even parts among the graph's
+/// `tables`. A table grows at most its share
 /// past its floor (`reduce::share_target`). A growth's move holds its old buffer only within
 /// the step that grows, on the worker that runs it, so the moves held at once are at most one a
 /// worker, and `moves` is that many of the largest. Merge blocks past the floor's come from
 /// what the pool has free. `None` when the floors and host exceed the budget; moves past what
 /// they leave leave no share.
-pub(super) fn share(budget: u64, floors: u64, host: u64, moves: u64, tables: u64) -> Option<u64> {
+pub(super) fn share(reserved: Reserved, moves: u64, tables: u64) -> Option<u64> {
+    let Reserved {
+        budget,
+        floors,
+        host,
+    } = reserved;
     let pool = budget.checked_sub(floors.checked_add(host)?)?;
     Some(pool.saturating_sub(moves) / tables.max(1))
 }
@@ -91,15 +105,13 @@ pub(super) enum Unsizable {
 }
 
 /// Each task's table sized to its share (section 6), `tables` each task's table as planned, if
-/// it has one ([`reduce::share_target`]): the share of `budget` past `floors`, the planned
-/// floors summed, `host`, and room for `movers` moves of the largest a table makes at the share
+/// it has one ([`reduce::share_target`]): the share of the budget past what is `reserved`, and
+/// room for `movers` moves of the largest a table makes at the share
 /// with no such room. A table's move only shrinks with its share, so that room holds the moves
 /// of the tables sized to what is left.
 pub(super) fn size_tables(
     tables: &[Option<reduce::Config>],
-    budget: u64,
-    floors: u64,
-    host: u64,
+    reserved: Reserved,
     movers: u64,
 ) -> Result<Vec<Option<SharedTable>>, Unsizable> {
     let count = tables.iter().flatten().count() as u64;
@@ -107,7 +119,7 @@ pub(super) fn size_tables(
         // Nothing to size: [`Pool::new`] refuses what does not fit.
         return Ok(vec![None; tables.len()]);
     }
-    let whole = share(budget, floors, host, 0, count).ok_or(Unsizable::OverBudget)?;
+    let whole = share(reserved, 0, count).ok_or(Unsizable::OverBudget)?;
     let most_move = at_share(tables, whole)?
         .iter()
         .flatten()
@@ -115,7 +127,7 @@ pub(super) fn size_tables(
         .max()
         .unwrap_or(0);
     let moves = movers.saturating_mul(most_move);
-    let share = share(budget, floors, host, moves, count).ok_or(Unsizable::OverBudget)?;
+    let share = share(reserved, moves, count).ok_or(Unsizable::OverBudget)?;
     at_share(tables, share)
 }
 
@@ -657,6 +669,14 @@ mod tests {
         reduce::config(&reducer(group_by, target), 1, frame_bytes).unwrap()
     }
 
+    fn reserved(budget: u64, floors: u64, host: u64) -> Reserved {
+        Reserved {
+            budget,
+            floors,
+            host,
+        }
+    }
+
     /// Every table grown to its share at once, with a move a mover beside them, fits what the
     /// budget leaves past the floors and the host. Tables of one config are sized alike, a task
     /// with no table has none, and a budget under the floors and the host sizes nothing.
@@ -668,7 +688,7 @@ mod tests {
         let (floors, host) = (1 << 20, 4096);
         for budget in [3 << 20, 16 << 20, 256 << 20] {
             for movers in [1, 4] {
-                let sized = size_tables(&tables, budget, floors, host, movers).unwrap();
+                let sized = size_tables(&tables, reserved(budget, floors, host), movers).unwrap();
                 assert_eq!(sized[1], None);
                 assert_eq!(sized[0], sized[3]);
                 let (mut grown, mut most_move) = (0, 0);
@@ -686,7 +706,7 @@ mod tests {
                 assert!(grown + movers * most_move <= pool, "{budget}, {movers}");
             }
         }
-        let over = size_tables(&tables, floors + host - 1, floors, host, 1);
+        let over = size_tables(&tables, reserved(floors + host - 1, floors, host), 1);
         assert_eq!(over, Err(Unsizable::OverBudget));
     }
 
@@ -695,23 +715,23 @@ mod tests {
     fn a_share_too_small_for_the_least_target_gets_it() {
         let least = config(1, SpillTarget::Bytes(64 << 10));
         let (floors, host) = (1 << 20, 4096);
-        let sized = size_tables(&[Some(least)], floors + host, floors, host, 1).unwrap();
+        let sized = size_tables(&[Some(least)], reserved(floors + host, floors, host), 1).unwrap();
         assert_eq!(sized[0].map(|table| table.target), Some(64 << 10));
     }
 
     #[test]
     fn a_share_is_the_pool_past_the_floors_host_and_moves_in_even_parts() {
-        assert_eq!(share(1_000, 300, 100, 0, 4), Some(150));
-        assert_eq!(share(1_000, 300, 100, 200, 4), Some(100));
+        assert_eq!(share(reserved(1_000, 300, 100), 0, 4), Some(150));
+        assert_eq!(share(reserved(1_000, 300, 100), 200, 4), Some(100));
         // Rounded down, so the shares fit the pool.
-        assert_eq!(share(1_000, 300, 100, 0, 7), Some(85));
+        assert_eq!(share(reserved(1_000, 300, 100), 0, 7), Some(85));
         // With no table, the pool is one part.
-        assert_eq!(share(1_000, 300, 100, 0, 0), Some(600));
-        assert_eq!(share(400, 300, 100, 0, 4), Some(0));
+        assert_eq!(share(reserved(1_000, 300, 100), 0, 0), Some(600));
+        assert_eq!(share(reserved(400, 300, 100), 0, 4), Some(0));
         // Moves are room, not reserved: past the pool they leave no share, not a refusal.
-        assert_eq!(share(1_000, 300, 100, 700, 4), Some(0));
-        assert_eq!(share(399, 300, 100, 0, 4), None);
-        assert_eq!(share(u64::MAX, u64::MAX, 1, 0, 1), None);
+        assert_eq!(share(reserved(1_000, 300, 100), 700, 4), Some(0));
+        assert_eq!(share(reserved(399, 300, 100), 0, 4), None);
+        assert_eq!(share(reserved(u64::MAX, u64::MAX, 1), 0, 1), None);
     }
 
     /// Every reducer grown to its share draws no refusal when the moves held at once are at
@@ -727,7 +747,7 @@ mod tests {
         // growth's extra reaches the share, and its move is the largest.
         let growths = [plan(200, 100), plan(400, 200), plan(600, 300)];
         let moves = workers * growths[2].temporary_bytes;
-        let share = share(budget, sum, host, moves, reducers as u64).unwrap();
+        let share = share(reserved(budget, sum, host), moves, reducers as u64).unwrap();
         let grown: u64 = growths.iter().map(|plan| plan.extra_bytes).sum();
         assert_eq!(grown, share);
         let mut pool = Pool::new(budget, host, floors).unwrap();

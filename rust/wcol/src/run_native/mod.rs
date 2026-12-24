@@ -52,7 +52,8 @@ use crate::file_at::{count_file_pages, read_exact_at, storage_failed};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::stream_pool::{
-    PipelineStats, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
+    PipelineStats, PoolPorts, ReadAt, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
+    STEP_SPILL_EXEC,
 };
 use wcol_exec::tasks::reduce::frame_bytes;
 use wcol_exec::tasks::reduce::program::SpillTarget;
@@ -481,15 +482,18 @@ fn reserve(
     let planned = floors
         .iter()
         .fold(0u64, |sum, floor| sum.saturating_add(floor.bytes));
+    let reserved = memory::Reserved {
+        budget,
+        floors: planned,
+        host,
+    };
     let sized =
-        memory::size_tables(&tables, budget, planned, host, movers(executor)).map_err(|why| {
-            match why {
-                Unsizable::OverBudget => NativeError::OverBudget {
-                    floors: planned.saturating_add(host),
-                    budget,
-                },
-                Unsizable::Table { at, error } => opened(at)(format!("{error:?}")),
-            }
+        memory::size_tables(&tables, reserved, movers(executor)).map_err(|why| match why {
+            Unsizable::OverBudget => NativeError::OverBudget {
+                floors: planned.saturating_add(host),
+                budget,
+            },
+            Unsizable::Table { at, error } => opened(at)(format!("{error:?}")),
         })?;
     // Only a sized table's program changes: its floor is counted, and it is encoded, again.
     for (at, table) in sized.iter().enumerate() {
@@ -992,10 +996,11 @@ impl<W> Unopened<W> {
             .heap(|| {
                 StreamPoolSession::open_graph(
                     &self.program,
-                    self.ports.inputs,
-                    self.ports.outputs,
-                    self.slots.input as u32,
-                    self.slots.output as u32,
+                    PoolPorts {
+                        inputs: self.ports.inputs,
+                        outputs: self.ports.outputs,
+                        slots: self.slots,
+                    },
                     BUDGET_SHARE,
                     RUN_PARTS,
                 )
@@ -1212,10 +1217,15 @@ impl<W: Write> Task<W> {
     /// Take the read the task offers: a claim is answered at once, a source read submitted
     /// into a place reserved first, with the task's own buffer lent to it.
     fn take_read(&mut self, at: usize, host: &mut impl Host) -> Result<bool, NativeError> {
-        let (ticket, source, offset, len) = self.session.read_at();
-        if len == 0 {
+        let Some(ReadAt {
+            ticket,
+            source,
+            offset,
+            len,
+        }) = self.session.read_at()
+        else {
             return Ok(false);
-        }
+        };
         let fail = |error: String| task_error(self.id, error);
         if source == CLAIM_SOURCE {
             self.session.take_read_at();

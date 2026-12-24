@@ -8,7 +8,7 @@ use super::{fold, Columns, PlanError, TYPED};
 use crate::plan::sql_parser::Expr;
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 use wcol_exec::program::compute::{ArithOp, ColumnExpr, DateField, Ticks, Type, Value};
-use wcol_exec::tasks::finalise::json::Print;
+use wcol_exec::program::result_columns::Print;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 impl Columns<'_, '_> {

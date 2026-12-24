@@ -13,7 +13,8 @@ use std::sync::Arc;
 use compact_parquet_thrift::parquet::scan_footer;
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_exec::tasks::finalise::json::{rows_json, ResultColumn};
+use wcol_exec::program::result_columns::ResultColumn;
+use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 use wcol_parquet::{plan_footer, Plan};
 #[cfg(feature = "csv")]

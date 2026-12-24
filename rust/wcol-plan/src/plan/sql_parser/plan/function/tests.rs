@@ -2,7 +2,7 @@ use super::super::{plan_query, Column, NumberKind, PlanError};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::sql_parser::parse_sql_v0;
 use wcol_data::catalog::{ColumnKind, TimeUnit};
-use wcol_exec::tasks::finalise::json::Print;
+use wcol_exec::program::result_columns::Print;
 
 /// The plan of `SELECT expr` over an integer `n`, a float `f`, two texts, a DATE and a TIMESTAMP.
 fn plan(expr: &str) -> Result<WcolLogicalPlan, PlanError> {

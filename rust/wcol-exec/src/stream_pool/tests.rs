@@ -51,10 +51,10 @@ fn a_tail_left_with_rows_past_its_cap_writes_nothing_and_goes_on() {
         batch.set_row_count(keys.len()).unwrap();
         batch
     };
-    let column = crate::tasks::finalise::json::ResultColumn {
+    let column = crate::program::result_columns::ResultColumn {
         name: "k".into(),
         column: 0,
-        print: crate::tasks::finalise::json::Print::Plain,
+        print: crate::program::result_columns::Print::Plain,
     };
     let mut sink = RowSink::json(vec![column], 2);
     sink.push(batch(vec![1, 2])).unwrap();

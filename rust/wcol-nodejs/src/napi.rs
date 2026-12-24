@@ -20,7 +20,7 @@ use std::thread::{Builder, JoinHandle};
 
 use napi_sys::{self as sys, napi_callback_info, napi_env, napi_value};
 use wcol::alloc_track;
-use wcol::package::cpu_runs_this;
+use wcol::package::{cpu_runs_this, PANICKED};
 
 use crate::gate::Gate;
 
@@ -32,7 +32,7 @@ pub enum Js {
     /// An `ArrayBuffer` over these numbers where they are.
     Numbers(Numbers),
     /// What JavaScript can only give back ([`Call::held`]), dropped once it is garbage.
-    Held(Box<dyn Any>),
+    Held(Box<dyn Any + Send>),
 }
 
 impl From<&str> for Js {
@@ -122,7 +122,7 @@ impl Call {
     pub fn text(&self, at: usize) -> Result<String, String> {
         let (env, value) = (self.env, self.args[at]);
         let read = |to: *mut c_char, room| {
-            // SAFETY: `to` is null, or has `room` bytes.
+            // SAFETY: `env` and `value` are this call's; `to` is null, or has `room` bytes.
             given("a string", |length| unsafe {
                 sys::napi_get_value_string_utf8(env, value, to, room, length)
             })
@@ -141,7 +141,7 @@ impl Call {
         let held = unsafe {
             let (env, value) = (self.env, self.args[at]);
             let held = |to| sys::napi_get_value_external(env, value, to);
-            &*given("a held value", held)?.cast::<Box<dyn Any>>()
+            &*given("a held value", held)?.cast::<Box<dyn Any + Send>>()
         };
         let other = || format!("argument {at} is not a {}", type_name::<T>());
         held.downcast_ref().ok_or_else(other)
@@ -165,7 +165,8 @@ impl Call {
         }));
         // SAFETY: `running` lives until `ended` frees it: the function calls that once, when its
         // last holder, the `Callback`, has let it go and every call of it is done. `spawn`
-        // drops `work`, and the `Callback` in it, if it cannot start a thread.
+        // drops `work`, and the `Callback` in it, if it cannot start a thread. Only JavaScript's
+        // thread reads or writes `running`: here, in `leave` and in `ended`.
         unsafe {
             let function = given("a callback", |to| {
                 sys::napi_create_threadsafe_function(
@@ -208,9 +209,13 @@ unsafe impl Sync for Callback {}
 
 impl Callback {
     /// Call it with `args` once JavaScript's thread is free, after the calls before this one.
-    pub fn call(&self, args: Vec<Js>) {
+    pub fn call(&self, args: Vec<Js>)
+    where
+        Js: Send,
+    {
         let args = Box::into_raw(Box::new(args));
-        // SAFETY: `deliver` takes the box back, unless the call was not queued.
+        // SAFETY: `deliver` takes the box back, on JavaScript's thread, which `Js` may go to,
+        // unless the call was not queued.
         unsafe {
             let mode = sys::ThreadsafeFunctionCallMode::nonblocking;
             if sys::napi_call_threadsafe_function(self.0, args.cast(), mode) != sys::Status::napi_ok
@@ -350,10 +355,10 @@ unsafe fn numbers(env: napi_env, values: Numbers) -> Result<napi_value, String> 
 
 /// # Safety
 /// As [`js`].
-unsafe fn external(env: napi_env, held: Box<dyn Any>) -> Result<napi_value, String> {
+unsafe fn external(env: napi_env, held: Box<dyn Any + Send>) -> Result<napi_value, String> {
     unsafe extern "C" fn free(_: napi_env, held: *mut c_void, _: *mut c_void) {
         // SAFETY: boxed below, and freed once.
-        drop(unsafe { Box::from_raw(held.cast::<Box<dyn Any>>()) });
+        drop(unsafe { Box::from_raw(held.cast::<Box<dyn Any + Send>>()) });
     }
     let held = Box::into_raw(Box::new(held));
     // SAFETY: the caller's.
@@ -374,7 +379,7 @@ unsafe extern "C" fn enter(env: napi_env, info: napi_callback_info) -> napi_valu
             return null_mut();
         };
         let ran = catch_unwind(AssertUnwindSafe(|| function(&Call { env, args })));
-        let ran = ran.unwrap_or_else(|_| Err("a panic, whose message is on stderr".into()));
+        let ran = ran.unwrap_or_else(|_| Err(PANICKED.into()));
         let made = ran.and_then(|value| js(env, value));
         made.unwrap_or_else(|why| {
             let why = why.replace('\0', "") + "\0";

@@ -1,11 +1,12 @@
 use super::*;
 use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::stream_program::{plan_operator, OP_JOIN};
-use crate::stream_pool::StreamPoolSession;
+use crate::stream_pool::{PoolPorts, StreamPoolSession};
 use crate::tasks::scan::combine::{route, RowHashes};
 use crate::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput};
 use crate::tasks::scan::task::Written;
 use crate::testutil::{drive_pool_growing, SLOT_BYTES};
+use crate::transport::port_budget::Slots;
 use crate::transport::spill::{
     decode_grow, decode_run_put_open, decode_run_read_open, RunParts, SPILL_OP_RUN_COMMIT,
     SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
@@ -485,8 +486,20 @@ fn a_join_session_reads_its_probe_ports_only_after_its_build() {
     let probe: Side = (0..700).map(|i| (Some(i % 50), 100 + i)).collect();
     let bytes = encode_join_program(&program(2, 2, 256, RowSend::Coordinator));
     let open = || {
-        StreamPoolSession::open_graph(&bytes, 4, 1, SLOT_BYTES, SLOT_BYTES, 1, RunParts::Any)
-            .unwrap()
+        StreamPoolSession::open_graph(
+            &bytes,
+            PoolPorts {
+                inputs: 4,
+                outputs: 1,
+                slots: Slots {
+                    input: SLOT_BYTES as usize,
+                    output: SLOT_BYTES as usize,
+                },
+            },
+            1,
+            RunParts::Any,
+        )
+        .unwrap()
     };
     let mut inputs = streams(&build, 2, 5);
     inputs.extend(streams(&probe, 2, 0));

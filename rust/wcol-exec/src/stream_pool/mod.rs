@@ -20,11 +20,13 @@ mod stats;
 mod tests;
 mod write;
 
+pub use reading::ReadAt;
 pub use stats::PipelineStats;
 pub use wcol_aggregate::frame::Origin;
 use wcol_data::error::{WcolError, WcolResult};
 
 use self::driver::Driver;
+use crate::transport::port_budget::Slots;
 use crate::transport::ports::{
     first_ports, InPort, OutPort, Ports, MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORTS,
 };
@@ -64,59 +66,17 @@ const _: () = {
     assert_send::<StreamPoolSession>();
 };
 
-impl StreamPoolSession {
-    /// Open the task `program` runs, on a host whose spill runs take `parts`.
-    pub fn open_graph(
-        program: &[u8],
-        input_ports: u32,
-        output_ports: u32,
-        input_bytes: u32,
-        output_bytes: u32,
-        budget_share: u32,
-        parts: RunParts,
-    ) -> WcolResult<Self> {
-        Self::validate_counts(input_ports, output_ports)?;
-        let driver = Driver::open(
-            program,
-            input_ports,
-            output_ports,
-            output_bytes,
-            budget_share,
-            parts,
-        )?;
-        Self::open(input_ports, output_ports, input_bytes, output_bytes, driver)
-    }
+/// A pool's ports, and the bytes of each one's slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolPorts {
+    pub inputs: u32,
+    pub outputs: u32,
+    pub slots: Slots,
+}
 
-    fn open(
-        input_ports: u32,
-        output_ports: u32,
-        input_bytes: u32,
-        output_bytes: u32,
-        driver: Driver,
-    ) -> WcolResult<Self> {
-        Self::validate_counts(input_ports, output_ports)?;
-        let in_cap = input_bytes as usize;
-        let out_cap = if output_ports == 0 {
-            0
-        } else {
-            output_bytes as usize
-        };
-        Ok(Self {
-            inputs: (0..input_ports).map(|_| InPort::new(in_cap)).collect(),
-            outputs: (0..output_ports).map(|_| OutPort::new(out_cap)).collect(),
-            #[cfg(feature = "native")]
-            input_bytes: in_cap,
-            #[cfg(feature = "native")]
-            output_bytes: out_cap,
-            driver,
-            error: None,
-            read_copy_bytes: 0,
-            changed: 0,
-            ends_told: false,
-        })
-    }
-
-    fn validate_counts(input_ports: u32, output_ports: u32) -> WcolResult<()> {
+impl PoolPorts {
+    fn validate(self) -> WcolResult<()> {
+        let (input_ports, output_ports) = (self.inputs, self.outputs);
         if input_ports as usize > MAX_STREAM_INPUT_PORTS {
             return Err(WcolError::from(format!(
                 "stream pool input port count exceeds {MAX_STREAM_INPUT_PORTS}"
@@ -131,6 +91,43 @@ impl StreamPoolSession {
             return Err(WcolError::from("stream pool needs at least one port"));
         }
         Ok(())
+    }
+}
+
+impl StreamPoolSession {
+    /// Open the task `program` runs, on a host whose spill runs take `parts`.
+    pub fn open_graph(
+        program: &[u8],
+        ports: PoolPorts,
+        budget_share: u32,
+        parts: RunParts,
+    ) -> WcolResult<Self> {
+        ports.validate()?;
+        let driver = Driver::open(program, ports, budget_share, parts)?;
+        Self::open(ports, driver)
+    }
+
+    fn open(ports: PoolPorts, driver: Driver) -> WcolResult<Self> {
+        ports.validate()?;
+        let in_cap = ports.slots.input;
+        let out_cap = if ports.outputs == 0 {
+            0
+        } else {
+            ports.slots.output
+        };
+        Ok(Self {
+            inputs: (0..ports.inputs).map(|_| InPort::new(in_cap)).collect(),
+            outputs: (0..ports.outputs).map(|_| OutPort::new(out_cap)).collect(),
+            #[cfg(feature = "native")]
+            input_bytes: in_cap,
+            #[cfg(feature = "native")]
+            output_bytes: out_cap,
+            driver,
+            error: None,
+            read_copy_bytes: 0,
+            changed: 0,
+            ends_told: false,
+        })
     }
 
     pub fn error(&self) -> Option<&WcolError> {

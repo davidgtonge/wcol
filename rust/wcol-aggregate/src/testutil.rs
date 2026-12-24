@@ -11,7 +11,7 @@ use crate::arena::Slot;
 use crate::columns::{Layout, Widths};
 use crate::pack::{Packing, CANONICAL};
 use crate::schema::{AggSpec, Schema};
-use crate::table::{self, Batch, Consumed, GroupTable};
+use crate::table::{self, Batch, Consumed, GroupTable, TableSize};
 use crate::ConfigError;
 
 /// A table of `aggs`' states, every column at its widest, as rows of a table took them.
@@ -23,7 +23,12 @@ pub fn open(
     packing: &Packing,
 ) -> Result<GroupTable, ConfigError> {
     let states = (&Layout::new(aggs, &[]), Widths::Widest);
-    GroupTable::new(groups, key_bytes, sketch_bytes, states, packing)
+    let size = TableSize {
+        groups,
+        key_bytes,
+        sketch_bytes,
+    };
+    GroupTable::new(size, states, packing)
 }
 
 /// [`table::upsert`], with ids of its own.

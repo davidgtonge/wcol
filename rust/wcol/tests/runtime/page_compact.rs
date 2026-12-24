@@ -11,7 +11,10 @@ use compact_parquet_thrift::encode::{
 };
 use compact_parquet_thrift::parquet::footer_range;
 use temp::TempPath;
-use wcol_exec::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS};
+use wcol_exec::stream_pool::{
+    PoolPorts, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
+};
+use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::RunParts;
 use wcol_parquet::open_plan;
 use wcol_plan::plan::concat_program_from_footers;
@@ -76,8 +79,20 @@ fn compact_file(path: &std::path::Path) -> (Vec<u8>, usize) {
     let (_, plan) = open_plan(path).unwrap();
     let file = std::fs::read(path).unwrap();
     let wire = concat_program_from_footers(&[plan]).unwrap();
-    let mut pool =
-        StreamPoolSession::open_graph(&wire, 0, 1, 64 << 10, 64 << 10, 1, RunParts::Any).unwrap();
+    let mut pool = StreamPoolSession::open_graph(
+        &wire,
+        PoolPorts {
+            inputs: 0,
+            outputs: 1,
+            slots: Slots {
+                input: 64 << 10,
+                output: 64 << 10,
+            },
+        },
+        1,
+        RunParts::Any,
+    )
+    .unwrap();
     let (mut output, mut reads) = (Vec::new(), 0);
     loop {
         let status = pool.step(100);
@@ -88,12 +103,11 @@ fn compact_file(path: &std::path::Path) -> (Vec<u8>, usize) {
             output.extend_from_slice(bytes);
             pool.output_release(0).unwrap();
         }
-        let (ticket, _, offset, length) = pool.read_at();
-        if ticket != 0 {
+        if let Some(read) = pool.read_at() {
             pool.take_read_at();
             reads += 1;
-            let bytes = file[offset as usize..][..length as usize].to_vec();
-            pool.complete_read_at(ticket, bytes).unwrap();
+            let bytes = file[read.offset as usize..][..read.len as usize].to_vec();
+            pool.complete_read_at(read.ticket, bytes).unwrap();
         } else if status & STEP_FINISHED != 0 && !drained {
             break;
         } else {

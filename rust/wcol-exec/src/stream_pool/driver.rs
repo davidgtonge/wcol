@@ -4,7 +4,7 @@ use wcol_data::error::{WcolError, WcolResult};
 
 use super::join::Joining;
 use super::reading::Reading;
-use super::{finalise, join, reading, reduce};
+use super::{finalise, join, reading, reduce, PoolPorts};
 use crate::program::stream_program::{
     plan_operator, OP_FINALISE, OP_HASH_REDUCER, OP_JOIN, OP_PAGE_COMPACT, OP_SCAN,
 };
@@ -36,12 +36,12 @@ impl Driver {
     /// The task `program` runs, on a host whose spill runs take `parts`.
     pub(super) fn open(
         program: &[u8],
-        input_ports: u32,
-        output_ports: u32,
-        output_bytes: u32,
+        ports: PoolPorts,
         budget_share: u32,
         parts: RunParts,
     ) -> WcolResult<Self> {
+        let (input_ports, output_ports) = (ports.inputs, ports.outputs);
+        let output_bytes = ports.slots.output;
         let (op, mut body) = plan_operator(program)?;
         Ok(match op {
             OP_HASH_REDUCER => {
@@ -52,7 +52,7 @@ impl Driver {
                     &mut body,
                     input_ports,
                     budget_share,
-                    output_bytes as usize,
+                    output_bytes,
                     parts,
                 )?))
             }
@@ -64,13 +64,13 @@ impl Driver {
                     &decode_finalise_program(program)?,
                     input_ports,
                     budget_share,
-                    output_bytes as usize,
+                    output_bytes,
                     parts,
                 )?))
             }
             OP_SCAN => {
                 let program = decode_scan_program(&mut body)?;
-                let task = ScanTask::open(&program, output_bytes as usize)?;
+                let task = ScanTask::open(&program, output_bytes)?;
                 if task.ports() > output_ports {
                     return Err(WcolError::from(format!(
                         "the scan writes {} ports but the pool has {output_ports} output ports",
@@ -87,7 +87,7 @@ impl Driver {
                         program.input_ports()
                     )));
                 }
-                let task = JoinTask::open(&program, output_bytes as usize, parts)?;
+                let task = JoinTask::open(&program, output_bytes, parts)?;
                 if task.ports() > output_ports {
                     return Err(WcolError::from(format!(
                         "the join writes {} ports but the pool has {output_ports} output ports",

@@ -15,12 +15,13 @@ use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::program::stream_program::plan_operator;
 use crate::program::types::AggKind;
-use crate::stream_pool::{StreamPoolSession, STEP_FAILED};
+use crate::stream_pool::{PoolPorts, StreamPoolSession, STEP_FAILED};
 use crate::tasks::reduce::program::{decode_hash_reducer_program, HashReducerProgram, SpillTarget};
 use crate::testutil::{
     self, agg, assert_golden, catalog, groups_of, scan, scans, wcs_frames, KeyPart, Query,
     SpillHost, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES, STEP_WORK, URL, USER,
 };
+use crate::transport::port_budget::Slots;
 use crate::transport::spill::{RunParts, RUN_PART_BYTES};
 
 #[derive(Clone, Copy)]
@@ -95,8 +96,19 @@ fn a_spill_target_keeps_its_length_and_an_host_sharereducer_does_not_open() {
     let decoded = decode_hash_reducer_program(&mut body).unwrap();
     assert_eq!(decoded.spill, Some((SpillTarget::HostShare, 2)));
     let parts = RunParts::Equal(RUN_PART_BYTES);
-    let open =
-        StreamPoolSession::open_graph(&host_share, INPUTS as u32, 1, 1 << 20, 1 << 20, 1, parts);
+    let open = StreamPoolSession::open_graph(
+        &host_share,
+        PoolPorts {
+            inputs: INPUTS as u32,
+            outputs: 1,
+            slots: Slots {
+                input: 1 << 20,
+                output: 1 << 20,
+            },
+        },
+        1,
+        parts,
+    );
     let err = open
         .err()
         .expect("an unsized reducer refuses to open")
@@ -369,8 +381,21 @@ fn a_scan_that_sent_a_partition_nothing_is_an_absent_port() {
 fn a_program_needs_one_input_port_per_scan_and_absent_ports_that_had_no_input() {
     let program = program(SPILLED);
     let r2 = RunParts::Equal(RUN_PART_BYTES);
-    let open =
-        |inputs| StreamPoolSession::open_graph(&program, inputs, 1, SLOT_BYTES, SLOT_BYTES, 1, r2);
+    let open = |inputs| {
+        StreamPoolSession::open_graph(
+            &program,
+            PoolPorts {
+                inputs,
+                outputs: 1,
+                slots: Slots {
+                    input: SLOT_BYTES as usize,
+                    output: SLOT_BYTES as usize,
+                },
+            },
+            1,
+            r2,
+        )
+    };
     assert!(open(INPUTS as u32 + 1).is_err());
     let mut s = open(INPUTS as u32).unwrap();
     let bytes = &scan(GROUPS, 0, 1, 10)[..100];
@@ -419,8 +444,20 @@ fn a_port_checks_a_frame_as_its_origin_says() {
     let (program, bad) = (program(RESIDENT), a_frame_with_a_bad_key());
     let open = || {
         let parts = RunParts::Equal(RUN_PART_BYTES);
-        StreamPoolSession::open_graph(&program, INPUTS as u32, 1, SLOT_BYTES, SLOT_BYTES, 1, parts)
-            .unwrap()
+        StreamPoolSession::open_graph(
+            &program,
+            PoolPorts {
+                inputs: INPUTS as u32,
+                outputs: 1,
+                slots: Slots {
+                    input: SLOT_BYTES as usize,
+                    output: SLOT_BYTES as usize,
+                },
+            },
+            1,
+            parts,
+        )
+        .unwrap()
     };
     let mut committed = open();
     // SAFETY: a free slot has `SLOT_BYTES` writable bytes until `input_commit`.

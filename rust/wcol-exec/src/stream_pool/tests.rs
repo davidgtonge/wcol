@@ -8,6 +8,18 @@ use crate::transport::ports::OutPort;
 /// Every slot in these tests: a row frame of one value fits, two do not.
 const SLOT: u32 = 128;
 
+fn ports(inputs: u32, outputs: u32) -> PoolPorts {
+    let slots = Slots {
+        input: SLOT as usize,
+        output: SLOT as usize,
+    };
+    PoolPorts {
+        inputs,
+        outputs,
+        slots,
+    }
+}
+
 /// A session of a small real program, a row finaliser with no steps: the row frames that
 /// arrive on its input ports leave on output port 0, then the stream's end.
 fn passing_rows(input_ports: u32, output_ports: u32) -> WcolResult<StreamPoolSession> {
@@ -22,7 +34,7 @@ fn passing_rows(input_ports: u32, output_ports: u32) -> WcolResult<StreamPoolSes
     };
     let task = FinaliseTask::open(&program, input_ports, 1, SLOT as usize, RunParts::Any)?;
     let driver = Driver::Finalise(Box::new(task));
-    StreamPoolSession::open(input_ports, output_ports, SLOT, SLOT, driver)
+    StreamPoolSession::open(ports(input_ports, output_ports), driver)
 }
 
 /// A JSON tail whose cap falls on a batch's last row learns it has truncated only from the
@@ -187,11 +199,11 @@ mod moved_buffers {
             }],
         });
         let driver = Driver::PageCopy(Reading::new(copy.unwrap()));
-        let mut s = StreamPoolSession::open(0, 1, SLOT, SLOT, driver).unwrap();
+        let mut s = StreamPoolSession::open(ports(0, 1), driver).unwrap();
         s.step(10);
         assert_eq!(changed(&mut s), [0]);
         let (buf, _) = s.output_take(0).unwrap();
-        let (ticket, ..) = s.read_at();
+        let ticket = s.read_at().unwrap().ticket;
         s.take_read_at();
         s.step(10);
         assert_eq!(changed(&mut s), [], "nothing to write");

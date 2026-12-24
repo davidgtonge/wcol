@@ -21,11 +21,13 @@ use jobs::{
 use wcol::native_job::run_job;
 use wcol::run_native::{check_budget, run_native, Executor, NativeError, Order, Source, Threads};
 use wcol_data::error::ErrorClass;
-use wcol_exec::stream_pool::{StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS};
+use wcol_exec::stream_pool::{
+    PoolPorts, ReadAt, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
+};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::scan::program::ScanProgram;
-use wcol_exec::transport::port_budget::EDGE_BYTES;
+use wcol_exec::transport::port_budget::{Slots, EDGE_BYTES};
 use wcol_exec::transport::spill::RunParts;
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
@@ -141,8 +143,20 @@ fn scan_programs_in(exec: &ExecutionPlan) -> usize {
 fn run_pool(files: &[&[u8]], program: &[u8], own_units: &[u32], ports: u32) -> Vec<Vec<u8>> {
     let mut claims = claims::Claims::new(own_units);
     let parts = RunParts::Any;
-    let mut pool =
-        StreamPoolSession::open_graph(program, 0, ports, 64 << 10, 64 << 10, 1, parts).unwrap();
+    let mut pool = StreamPoolSession::open_graph(
+        program,
+        PoolPorts {
+            inputs: 0,
+            outputs: ports,
+            slots: Slots {
+                input: 64 << 10,
+                output: 64 << 10,
+            },
+        },
+        1,
+        parts,
+    )
+    .unwrap();
     let mut out = vec![Vec::new(); ports as usize];
     loop {
         let status = pool.step(100);
@@ -156,8 +170,13 @@ fn run_pool(files: &[&[u8]], program: &[u8], own_units: &[u32], ports: u32) -> V
                 drained = true;
             }
         }
-        let (ticket, source, offset, length) = pool.read_at();
-        if ticket != 0 {
+        if let Some(ReadAt {
+            ticket,
+            source,
+            offset,
+            len: length,
+        }) = pool.read_at()
+        {
             pool.take_read_at();
             match claims.answer(source) {
                 Some(unit) => pool.complete_read_at(ticket, unit.to_vec()).unwrap(),
@@ -692,7 +711,7 @@ fn create_model_plans_its_select_as_a_row_graph() {
 #[test]
 fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
     use wcol_exec::kernels::kmeans::{standardize, wire, KMeansConfig, KMeansKernel};
-    use wcol_exec::stream_pool::{StreamPoolSession, STEP_RESIDENT_READY};
+    use wcol_exec::stream_pool::STEP_RESIDENT_READY;
     let file = fixture();
     let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT d, p FROM t WHERE d > 0"}"#;
     let JobPlan::CreateModel {
@@ -707,8 +726,20 @@ fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
     assert!(matches!(tasks[0].program, TaskProgram::Scan(_)));
     let program = tasks[0].program.encode();
     let parts = RunParts::Any;
-    let mut pool =
-        StreamPoolSession::open_graph(&program, 0, 1, 64 * 1024, 128 * 1024, 1, parts).unwrap();
+    let mut pool = StreamPoolSession::open_graph(
+        &program,
+        PoolPorts {
+            inputs: 0,
+            outputs: 1,
+            slots: Slots {
+                input: 64 * 1024,
+                output: 128 * 1024,
+            },
+        },
+        1,
+        parts,
+    )
+    .unwrap();
     assert!(pool.is_resident());
     let mut reads = 0;
     for _ in 0..10_000 {
@@ -727,10 +758,10 @@ fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
         if status & STEP_RESIDENT_READY != 0 {
             break;
         }
-        let (ticket, _, offset, len) = pool.read_at();
-        if len > 0 {
+        if let Some(read) = pool.read_at() {
             pool.take_read_at();
-            land_read(&mut pool, ticket, &file[offset as usize..][..len as usize]);
+            let bytes = &file[read.offset as usize..][..read.len as usize];
+            land_read(&mut pool, read.ticket, bytes);
             reads += 1;
         }
     }
@@ -761,8 +792,8 @@ fn resident_graph_retains_rows_and_resumes_through_the_stream_pool() {
         pool.resident_command(2, &encoded).unwrap();
         assert_eq!(pool.step(100) & STEP_RESIDENT_READY, STEP_RESIDENT_READY);
         assert_eq!(
-            pool.read_at().3,
-            0,
+            pool.read_at(),
+            None,
             "rounds must reuse resident data without reads"
         );
         if round == 0 {
@@ -1764,10 +1795,14 @@ fn range_scans_send_each_row_to_one_range() {
             sent.extend(ranges.into_iter().flatten());
             let short = StreamPoolSession::open_graph(
                 &program,
-                0,
-                ports - 1,
-                64 << 10,
-                64 << 10,
+                PoolPorts {
+                    inputs: 0,
+                    outputs: ports - 1,
+                    slots: Slots {
+                        input: 64 << 10,
+                        output: 64 << 10,
+                    },
+                },
                 1,
                 RunParts::Any,
             );

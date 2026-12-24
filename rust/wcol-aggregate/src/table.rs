@@ -709,19 +709,16 @@ impl GroupTable {
     /// Fails as [`bytes_for`] does, or with `OutOfMemory`.
     /// Its states' columns open at `widths`.
     pub fn new(
-        groups: usize,
-        key_bytes: usize,
-        sketch_bytes: usize,
+        size: TableSize,
         (layout, widths): (&Layout, Widths),
         packing: &Packing,
     ) -> Result<Self, ConfigError> {
-        bytes_for(
+        bytes_for(size, layout.group_bytes(widths), packing)?;
+        let TableSize {
             groups,
             key_bytes,
             sketch_bytes,
-            layout.group_bytes(widths),
-            packing,
-        )?;
+        } = size;
         Ok(Self {
             len: 0,
             find: Find::ByKey,
@@ -890,6 +887,25 @@ impl<I: ExactSizeIterator<Item = u32> + Clone> frame::Rows for TableRows<'_, I> 
     }
 }
 
+/// A table's size: its groups, and the bytes of its key and sketch arenas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableSize {
+    pub groups: usize,
+    pub key_bytes: usize,
+    pub sketch_bytes: usize,
+}
+
+impl TableSize {
+    /// This size's count or bytes of `part`.
+    pub(crate) fn of(self, part: Part) -> usize {
+        match part {
+            Part::Groups => self.groups,
+            Part::Keys => self.key_bytes,
+            Part::Sketches => self.sketch_bytes,
+        }
+    }
+}
+
 /// Bytes [`GroupTable::new`] allocates. [`Invalid::Groups`] when `groups` is outside
 /// `1..u32::MAX` (ids must fit the index's `u32`s), [`Invalid::KeyArena`] when canonical keys'
 /// offsets would not fit a `u32`, and `TooLarge` when sketch slots would not, or the size
@@ -898,12 +914,15 @@ impl<I: ExactSizeIterator<Item = u32> + Clone> frame::Rows for TableRows<'_, I> 
 /// The caller makes `key_bytes` hold the longest key, and `sketch_bytes` a longest sketch of
 /// each aggregate, so every row fits an empty table and a spill always makes progress.
 pub fn bytes_for(
-    groups: usize,
-    key_bytes: usize,
-    sketch_bytes: usize,
+    size: TableSize,
     state_bytes: usize,
     packing: &Packing,
 ) -> Result<usize, ConfigError> {
+    let TableSize {
+        groups,
+        key_bytes,
+        sketch_bytes,
+    } = size;
     if !(1..u32::MAX as usize).contains(&groups) {
         return Err(ConfigError::Invalid(Invalid::Groups));
     }
@@ -1284,13 +1303,12 @@ pub(crate) fn release(t: &mut GroupTable) -> Result<usize, ConfigError> {
     if t.groups == 0 {
         return Ok(0);
     }
-    let held = bytes_for(
-        t.groups,
-        t.capacity(Part::Keys),
-        t.sketches.capacity(),
-        t.states.group_bytes(),
-        &packing_of(&t.keys),
-    )?;
+    let size = TableSize {
+        groups: t.groups,
+        key_bytes: t.capacity(Part::Keys),
+        sketch_bytes: t.sketches.capacity(),
+    };
+    let held = bytes_for(size, t.states.group_bytes(), &packing_of(&t.keys))?;
     (t.len, t.groups) = (0, 0);
     t.keys = t.keys.released();
     t.states.release();
@@ -1806,6 +1824,21 @@ fn packing_of(keys: &Keys) -> Packing {
 
 #[cfg(test)]
 mod tests {
+    /// [`bytes_for`] of `groups`, `key_bytes` and `sketch_bytes`.
+    fn bytes_of(
+        groups: usize,
+        key_bytes: usize,
+        sketch_bytes: usize,
+        state_bytes: usize,
+        packing: &Packing,
+    ) -> Result<usize, ConfigError> {
+        let size = TableSize {
+            groups,
+            key_bytes,
+            sketch_bytes,
+        };
+        bytes_for(size, state_bytes, packing)
+    }
     use super::*;
     use crate::agg::{merge_row, read_at, write_at, Agg, State};
     use crate::pack::{Segment, CANONICAL, MAX_FIXED};
@@ -1995,7 +2028,7 @@ mod tests {
         let n = t.len() as u64;
         assert_eq!(
             m.total().allocated,
-            bytes_for(300, 300 * 14, 0, RW * 8, &CANONICAL).unwrap() as u64
+            bytes_of(300, 300 * 14, 0, RW * 8, &CANONICAL).unwrap() as u64
         );
         assert_eq!((m.tables, m.groups, m.capacity), (1, n, 300));
         assert_eq!(
@@ -2040,7 +2073,7 @@ mod tests {
         );
         assert_eq!(
             m.total().allocated,
-            bytes_for(600, 600 * 14, 0, RW * 8, &CANONICAL).unwrap() as u64
+            bytes_of(600, 600 * 14, 0, RW * 8, &CANONICAL).unwrap() as u64
         );
     }
 
@@ -2377,27 +2410,27 @@ mod tests {
     #[test]
     fn capacity_arithmetic_is_checked() {
         let invalid = Err(ConfigError::Invalid(Invalid::Groups));
-        assert_eq!(bytes_for(0, 1, 0, 1, &CANONICAL), invalid);
-        assert_eq!(bytes_for(u32::MAX as usize, 1, 0, 1, &CANONICAL), invalid);
+        assert_eq!(bytes_of(0, 1, 0, 1, &CANONICAL), invalid);
+        assert_eq!(bytes_of(u32::MAX as usize, 1, 0, 1, &CANONICAL), invalid);
         assert!(open(0, 1, 0, &AGGS, &CANONICAL).is_err());
         if let Ok(past) = usize::try_from(u64::from(u32::MAX) + 1) {
             assert_eq!(
-                bytes_for(1, past, 0, 1, &CANONICAL),
+                bytes_of(1, past, 0, 1, &CANONICAL),
                 Err(ConfigError::Invalid(Invalid::KeyArena))
             );
             assert_eq!(
-                bytes_for(1, 0, past, 1, &CANONICAL),
+                bytes_of(1, 0, past, 1, &CANONICAL),
                 Err(ConfigError::TooLarge)
             );
         }
         assert_eq!(
-            bytes_for(8, 0, 0, usize::MAX / 2, &CANONICAL),
+            bytes_of(8, 0, 0, usize::MAX / 2, &CANONICAL),
             Err(ConfigError::TooLarge)
         );
         // 4 offsets, 3 hashes, 10 key bytes, 3 groups' states of 4 bytes, 8 slots and 5
         // sketch bytes.
         assert_eq!(
-            bytes_for(3, 10, 5, 4, &CANONICAL),
+            bytes_of(3, 10, 5, 4, &CANONICAL),
             Ok(4 * 4 + 8 * 3 + 10 + 3 * 4 + 5 * 8 + 5)
         );
         // Packed keys of 5 bytes take 5 a group and a hash, whatever the key bytes.
@@ -2406,7 +2439,7 @@ mod tests {
             widths: &[4],
         }]));
         assert_eq!(
-            bytes_for(3, 99, 5, 4, &five),
+            bytes_of(3, 99, 5, 4, &five),
             Ok(5 * 3 + 8 * 3 + 3 * 4 + 5 * 8 + 5)
         );
     }
@@ -2511,7 +2544,7 @@ mod tests {
         let n = t.len() as u64;
         assert_eq!((m.keys.live, m.key_fixed), (13 * n, 13 * n));
         assert_eq!((m.hashes.live, m.offsets), (8 * n, Bytes::default()));
-        let held = bytes_for(t.capacity(Part::Groups), 0, 0, RW * 8, &packing).unwrap();
+        let held = bytes_of(t.capacity(Part::Groups), 0, 0, RW * 8, &packing).unwrap();
         assert_eq!(m.total().allocated, held as u64);
     }
 

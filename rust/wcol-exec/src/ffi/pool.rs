@@ -18,7 +18,7 @@ use std::ptr;
 use crate::ffi::memory::{bytes_at, recorded, set_last_error, FfiSymbol};
 use wcol_data::error::WcolError;
 
-use crate::stream_pool::StreamPoolSession;
+use crate::stream_pool::{PoolPorts, StreamPoolSession};
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::{RunParts, RUN_PART_BYTES};
 
@@ -42,13 +42,14 @@ pub unsafe extern "C" fn wcs_sp_open_graph(
         set_last_error(WcolError::from("wcs_sp_open_graph: empty program"));
         return None;
     };
-    let slots = Slots::for_ports(input_ports as usize, output_ports as usize);
+    let ports = PoolPorts {
+        inputs: input_ports,
+        outputs: output_ports,
+        slots: Slots::for_ports(input_ports as usize, output_ports as usize),
+    };
     let opened = StreamPoolSession::open_graph(
         program,
-        input_ports,
-        output_ports,
-        slots.input as u32,
-        slots.output as u32,
+        ports,
         budget_share,
         // Workers' runs are R2 objects.
         RunParts::Equal(RUN_PART_BYTES),
@@ -172,7 +173,7 @@ pub extern "C" fn wcs_sp_read_at_ticket(p: Option<&mut StreamPoolHandle>) -> u32
     let Some(p) = p else {
         return 0;
     };
-    p.0.read_at().0
+    p.0.read_at().map_or(0, |read| read.ticket)
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -180,7 +181,7 @@ pub extern "C" fn wcs_sp_read_at_source(p: Option<&mut StreamPoolHandle>) -> u16
     let Some(p) = p else {
         return 0;
     };
-    p.0.read_at().1
+    p.0.read_at().map_or(0, |read| read.source)
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -188,7 +189,7 @@ pub extern "C" fn wcs_sp_read_at_offset(p: Option<&mut StreamPoolHandle>) -> u64
     let Some(p) = p else {
         return 0;
     };
-    p.0.read_at().2
+    p.0.read_at().map_or(0, |read| read.offset)
 }
 
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
@@ -196,7 +197,7 @@ pub extern "C" fn wcs_sp_read_at_len(p: Option<&mut StreamPoolHandle>) -> u32 {
     let Some(p) = p else {
         return 0;
     };
-    p.0.read_at().3
+    p.0.read_at().map_or(0, |read| read.len)
 }
 
 /// Claim the exposed ReadAt so the next step can expose another.

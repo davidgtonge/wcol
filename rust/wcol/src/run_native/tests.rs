@@ -21,7 +21,20 @@ pub(super) fn passing_rows(output_ports: u32) -> StreamPoolSession {
         computed: Vec::new(),
         steps: Vec::new(),
     });
-    StreamPoolSession::open_graph(&program, 1, output_ports, SLOT, SLOT, 1, RunParts::Any).unwrap()
+    StreamPoolSession::open_graph(
+        &program,
+        PoolPorts {
+            inputs: 1,
+            outputs: output_ports,
+            slots: Slots {
+                input: SLOT as usize,
+                output: SLOT as usize,
+            },
+        },
+        1,
+        RunParts::Any,
+    )
+    .unwrap()
 }
 
 /// A stream of rows, one value each: a frame for each of `values`, its last with the stream's

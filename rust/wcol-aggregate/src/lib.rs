@@ -77,7 +77,7 @@ pub use spill::{SpillStats, Volume};
 use stream::{
     Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD,
 };
-use table::{upsert, Batch, Consumed, GroupTable, Part, TableRows};
+use table::{upsert, Batch, Consumed, GroupTable, Part, TableRows, TableSize};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -794,6 +794,15 @@ pub struct Emit {
 }
 
 impl Config {
+    /// The table at its full size: `groups`, `key_bytes` and `sketch_bytes`.
+    pub fn table(&self) -> TableSize {
+        TableSize {
+            groups: self.groups,
+            key_bytes: self.key_bytes,
+            sketch_bytes: self.sketch_bytes,
+        }
+    }
+
     /// The schema of the output frames: [`Config::emit`]'s, or the schema's output.
     pub fn written(&self) -> &Schema {
         self.emit
@@ -903,16 +912,16 @@ impl Reducer {
         for _ in 0..config.inputs {
             streams.push(StreamState::new(Box::default()));
         }
-        let (groups, key_bytes, sketch_bytes) = opening(&config, s);
         let states = (s.columns(), Widths::Narrowest);
-        let table = GroupTable::new(groups, key_bytes, sketch_bytes, states, s.packing())?;
+        let opening = opening(&config, s);
+        let table = GroupTable::new(opening, states, s.packing())?;
         let ws = Workspace {
             key_offsets: filled(dims.frame_rows + 1, 0)?,
             hashes: filled(dims.frame_rows, 0)?,
             rows: filled(mul(dims.frame_rows, rw)?, 0)?,
             ids: filled(dims.frame_rows, 0)?,
             sink: Arena::new(dims.sink_sketches)?,
-            order: filled(mul(groups, spill::ORDER_WORDS)?, 0)?,
+            order: filled(mul(opening.groups, spill::ORDER_WORDS)?, 0)?,
             bounds: [0; spill::FAN + 1],
             starts: [0; spill::FAN],
             shared: [spill::Shared::Empty; spill::FAN],
@@ -1049,7 +1058,7 @@ impl ReduceStats {
 /// What [`Reducer::new`]'s table holds: [`Config::start_groups`], and the same share of the
 /// config's key and sketch bytes, still holding a longest key and sketches, so that an empty
 /// table takes any row. A part that would open past [`half`] its size opens at its size.
-fn opening(config: &Config, s: &Schema) -> (usize, usize, usize) {
+fn opening(config: &Config, s: &Schema) -> TableSize {
     let snap = |open: usize, most: usize| match open > half(most) {
         true => most,
         false => open,
@@ -1059,16 +1068,11 @@ fn opening(config: &Config, s: &Schema) -> (usize, usize, usize) {
         let scaled = bytes.div_ceil(config.groups).saturating_mul(groups);
         snap(scaled.clamp(least, bytes), bytes)
     };
-    (
+    TableSize {
         groups,
-        share(config.key_bytes, s.max_key_bytes()),
-        share(config.sketch_bytes, Config::min_sketch_bytes(s)),
-    )
-}
-
-/// The table at the config's size: groups, key bytes and sketch bytes.
-fn full(config: &Config) -> (usize, usize, usize) {
-    (config.groups, config.key_bytes, config.sketch_bytes)
+        key_bytes: share(config.key_bytes, s.max_key_bytes()),
+        sketch_bytes: share(config.sketch_bytes, Config::min_sketch_bytes(s)),
+    }
 }
 
 /// The config's size of `part`: groups, key bytes or sketch bytes.
@@ -1213,11 +1217,11 @@ fn held_at(r: &Reducer, part: Part, to: usize, full: bool) -> Result<usize, Conf
         (false, true) => r.table.capacity(p).max(most(&r.config, p)),
         (false, false) => r.table.capacity(p),
     };
-    let table = (
-        capacity(Part::Groups),
-        capacity(Part::Keys),
-        capacity(Part::Sketches),
-    );
+    let table = TableSize {
+        groups: capacity(Part::Groups),
+        key_bytes: capacity(Part::Keys),
+        sketch_bytes: capacity(Part::Sketches),
+    };
     held(&r.config, table, r.table.states().group_bytes())
 }
 
@@ -1249,7 +1253,11 @@ fn widened_held(r: &Reducer, w: Widen, groups: usize) -> Result<usize, Error> {
     let t = &r.table;
     let state_bytes = t.states().widened_bytes(w);
     let state_bytes = state_bytes.ok_or(Error::Aggregate(AggError::Overflow))?;
-    let table = (groups, t.capacity(Part::Keys), t.capacity(Part::Sketches));
+    let table = TableSize {
+        groups,
+        key_bytes: t.capacity(Part::Keys),
+        sketch_bytes: t.capacity(Part::Sketches),
+    };
     held(&r.config, table, state_bytes).map_err(|_| Error::Internal("a widening's size"))
 }
 
@@ -1264,7 +1272,7 @@ pub(crate) fn refit(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     if fits(have)? {
         return widen(r, w);
     }
-    let (least, ..) = opening(&r.config, &r.config.schema);
+    let least = opening(&r.config, &r.config.schema).groups;
     let shrunk = match least < have && fits(least)? {
         true => Some(largest(least, have, fits)?),
         false => None,
@@ -1294,32 +1302,34 @@ pub(crate) fn give_back(r: &mut Reducer) -> Result<(), Error> {
         return Ok(());
     }
     (r.held, r.blocks.granted) = (r.dims.most_held, r.blocks.granted + past);
-    let (groups, keys, sketches) = full(&r.config);
+    let full = r.config.table();
     let state_bytes = r.table.states().group_bytes();
     let fits = |groups| {
-        let held = held(&r.config, (groups, keys, sketches), state_bytes);
+        let held = held(&r.config, TableSize { groups, ..full }, state_bytes);
         Ok::<_, Error>(held.is_ok_and(|held| held <= r.held))
     };
-    let (least, ..) = opening(&r.config, &r.config.schema);
-    let sizes = match (fits(groups)?, fits(least)?) {
-        (true, _) => (groups, keys, sketches),
-        (false, true) => (largest(least, groups, fits)?, keys, sketches),
-        (false, false) => opening(&r.config, &r.config.schema),
+    let opening = opening(&r.config, &r.config.schema);
+    let size = match (fits(full.groups)?, fits(opening.groups)?) {
+        (true, _) => full,
+        (false, true) => TableSize {
+            groups: largest(opening.groups, full.groups, fits)?,
+            ..full
+        },
+        (false, false) => opening,
     };
-    reopen(r, sizes)
+    reopen(r, size)
 }
 
-/// Release the empty table and open it again at `sizes`: groups, key bytes and sketch bytes.
-fn reopen(r: &mut Reducer, sizes: (usize, usize, usize)) -> Result<(), Error> {
+/// Release the empty table and open it again at `size`.
+fn reopen(r: &mut Reducer, size: TableSize) -> Result<(), Error> {
     let oom = |_| Error::OutOfMemory;
     table::release(&mut r.table).map_err(oom)?;
-    let (groups, keys, sketches) = sizes;
     r.ws.order = Box::default();
-    r.ws.order = filled(groups * spill::ORDER_WORDS, 0).map_err(oom)?;
+    r.ws.order = filled(size.groups * spill::ORDER_WORDS, 0).map_err(oom)?;
     for (part, to) in [
-        (Part::Groups, groups),
-        (Part::Keys, keys),
-        (Part::Sketches, sketches),
+        (Part::Groups, size.groups),
+        (Part::Keys, size.key_bytes),
+        (Part::Sketches, size.sketch_bytes),
     ] {
         table::grow(&mut r.table, part, to).map_err(oom)?;
     }
@@ -1392,33 +1402,22 @@ fn grow(r: &mut Reducer, part: Part, to: usize) -> Result<(), Error> {
 /// the index is freed before its new one is allocated. A widening holds the column it widens,
 /// at most the config's groups at the width it widens from.
 fn growth_bytes(config: &Config) -> Result<usize, ConfigError> {
-    let (s, (groups, keys, sketches)) = (&config.schema, opening(config, &config.schema));
+    let (s, opening) = (&config.schema, opening(config, &config.schema));
     let widest = s.columns().largest(Widths::Widest);
     let widening = mul(config.groups, s.columns().widened_from())?;
-    [
-        (Part::Groups, groups),
-        (Part::Keys, keys),
-        (Part::Sketches, sketches),
-    ]
-    .into_iter()
-    .filter(|&(part, open)| open < most(config, part))
-    .try_fold(widening, |largest, (part, _)| {
-        let from = half(most(config, part));
-        Ok(largest.max(old_buffer(part, from, widest, s.packing())?))
-    })
+    [Part::Groups, Part::Keys, Part::Sketches]
+        .into_iter()
+        .filter(|&part| opening.of(part) < most(config, part))
+        .try_fold(widening, |largest, part| {
+            let from = half(most(config, part));
+            Ok(largest.max(old_buffer(part, from, widest, s.packing())?))
+        })
 }
 
-/// The bytes the table and `ws.order` hold at `table` (groups, key bytes, sketch bytes), a
-/// group's states `state_bytes`.
-fn held(
-    config: &Config,
-    table: (usize, usize, usize),
-    state_bytes: usize,
-) -> Result<usize, ConfigError> {
-    let (groups, keys, sketches) = table;
-    let packing = config.schema.packing();
-    let table = table::bytes_for(groups, keys, sketches, state_bytes, packing)?;
-    add(table, mul(groups, ORDER_BYTES)?)
+/// The bytes the table and `ws.order` hold at `table`, a group's states `state_bytes`.
+fn held(config: &Config, table: TableSize, state_bytes: usize) -> Result<usize, ConfigError> {
+    let bytes = table::bytes_for(table, state_bytes, config.schema.packing())?;
+    add(bytes, mul(table.groups, ORDER_BYTES)?)
 }
 
 /// The most bytes the table and `ws.order` hold: the config's size with every column of its
@@ -1426,7 +1425,7 @@ fn held(
 /// columns widen holds fewer groups: what it holds is bounded in bytes, not in groups.
 fn most_held(config: &Config) -> Result<usize, ConfigError> {
     let narrowest = config.schema.columns().group_bytes(Widths::Narrowest);
-    Ok(held(config, full(config), narrowest)?.max(floor_held(config)?))
+    Ok(held(config, config.table(), narrowest)?.max(floor_held(config)?))
 }
 
 /// The bytes the floor holds for the table and `ws.order`: the table at its opening size with
@@ -2250,9 +2249,9 @@ mod tests {
                             Reducer::bytes_for(&full).unwrap(),
                         );
                         let rw = dims(&config).unwrap().row_words;
-                        let (g, k, s) = opening(&config, &config.schema);
-                        for (part, open) in
-                            [(Part::Groups, g), (Part::Keys, k), (Part::Sketches, s)]
+                        let opening = opening(&config, &config.schema);
+                        for (part, open) in [Part::Groups, Part::Keys, Part::Sketches]
+                            .map(|part| (part, opening.of(part)))
                         {
                             let (mut have, most) = (open, most(&config, part));
                             while have < most {
@@ -2358,18 +2357,30 @@ mod tests {
             limit: Limit::default(),
         };
         let mut r = Reducer::new(config).unwrap();
-        let (groups, keys, _) = full(&r.config);
+        let TableSize {
+            groups,
+            key_bytes: keys,
+            ..
+        } = r.config.table();
         let widest = (schema.columns(), Widths::Widest);
-        r.table = GroupTable::new(2 * groups, keys, 0, widest, schema.packing()).unwrap();
+        let double = TableSize {
+            groups: 2 * groups,
+            key_bytes: keys,
+            sketch_bytes: 0,
+        };
+        r.table = GroupTable::new(double, widest, schema.packing()).unwrap();
         let past = 1_000;
         r.held = r.dims.most_held + past;
         give_back(&mut r).unwrap();
         assert_eq!((r.held, r.blocks.granted), (r.dims.most_held, past));
         let opening = opening(&r.config, &schema);
         let sizes = [Part::Groups, Part::Keys, Part::Sketches].map(|p| r.table.capacity(p));
-        assert_eq!(sizes, [opening.0, opening.1, opening.2]);
+        assert_eq!(
+            sizes,
+            [opening.groups, opening.key_bytes, opening.sketch_bytes]
+        );
         assert!(
-            opening.1 < keys,
+            opening.key_bytes < keys,
             "the floor holds the opening arena, not the config's"
         );
     }

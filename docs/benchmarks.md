@@ -274,7 +274,7 @@ There is no single-core run on full hits yet. The fewest cores measured is 2, on
 
 #### Among ClickBench's published results
 
-This is not a ClickBench submission, and it covers only part of the benchmark: the 33 queries timed on GCP at `6e309f7`'s code (run as `e6d37c7`) on 2026-12-17, with 16 threads and 8 GiB, [above](#against-duckdb-201-on-16-vcpus). Redoing it needs a GCP run that times all 43. The published results are ClickBench's for the single Parquet file on `c6a.4xlarge` (AMD EPYC, 16 vCPUs, 32 GiB), taken from ClickBench at `d664a895` on 2026-12-17.
+ClickBench has published its own results for WCOL since 2026-12-24, and [docs/results/clickbench-published.csv](results/clickbench-published.csv) compares them with DuckDB's and ClickHouse's. What follows is an older estimate, from before that. It covers only part of the benchmark: the 33 queries timed on GCP at `6e309f7`'s code (run as `e6d37c7`) on 2026-12-17, with 16 threads and 8 GiB, [above](#against-duckdb-201-on-16-vcpus). Redoing it needs a GCP run that times all 43. The published results are ClickBench's for the single Parquet file on `c6a.4xlarge` (AMD EPYC, 16 vCPUs, 32 GiB), taken from ClickBench at `d664a895` on 2026-12-17.
 
 To put WCOL on ClickBench's machine, each query's time is scaled by DuckDB 2.0.1's: as run with ClickBench's own script on WCOL's VM on 2026-12-17, and as published for `c6a.4xlarge` on 2026-12-12. Over these 33 queries the published DuckDB took 1.20 times as long as on our VM. Scaled this way, WCOL's 14.2 s becomes 17.5 s. This assumes WCOL gains or loses on ClickBench's machine as DuckDB does, query by query.
 

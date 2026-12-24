@@ -126,8 +126,8 @@ ${readouts.join("\n")}
 </svg>`;
 }
 
-/** A configuration and its engines' values: `null` where an engine has none. */
-export type Row = { readonly threads: number; readonly memoryMib: number; readonly items: readonly (Item & { readonly value: number | null })[] };
+/** A configuration and its engines' values: `null` where an engine has none. A gap parts one group's rows from the next's. */
+export type Row = { readonly name: string; readonly group: number; readonly items: readonly (Item & { readonly value: number | null })[] };
 export type Scale = {
   readonly range: readonly [number, number];
   readonly ticks: readonly number[];
@@ -141,8 +141,8 @@ export function rowsPanel(title: string, rows: readonly Row[], { range: [least, 
   const unfinished = rows.some((row) => row.items.some((item) => item.value === null));
   const [left, right, top, rowHeight] = [106, WIDTH - (unfinished ? 58 : 14), unfinished ? 44 : turn ? 34 : 26, 22];
   const x = (value: number) => Math.round((left + (Math.log2(value / least) / Math.log2(most / least)) * (right - left)) * 10) / 10;
-  const groups = distinct(rows.map((row) => row.threads));
-  const placed = rows.map((row, i) => ({ ...row, name: `${threadsName(row.threads)}, ${memoryName(row.memoryMib)}`, y: top + 12 + i * rowHeight + groups.indexOf(row.threads) * 8 }));
+  const groups = distinct(rows.map((row) => row.group));
+  const placed = rows.map((row, i) => ({ ...row, y: top + 12 + i * rowHeight + groups.indexOf(row.group) * 8 }));
   const bottom = placed.at(-1)!.y + 12;
   const grid = ticks.map((value) => `<line class="grid" x1="${x(value)}" x2="${x(value)}" y1="${top}" y2="${bottom}"/><text x="${x(value)}" y="${bottom + 14}" text-anchor="middle">${tick(value)}</text>`);
   const sides = turn ? `<line class="turn" x1="${x(turn.at)}" x2="${x(turn.at)}" y1="${top - 12}" y2="${bottom}"/><text x="${x(turn.at) - 6}" y="${top - 5}" text-anchor="end">${turn.below}</text><text x="${x(turn.at) + 6}" y="${top - 5}">${turn.above}</text>` : "";

@@ -141,22 +141,7 @@ pub(super) fn group_operand(
         distinct,
     } = expr
     {
-        let Some((column, offset)) = sum_plus(*func, arg, cols.table) else {
-            let aggregate = aggregate_of(*func, arg, *distinct, cols)?;
-            let operand = Operand::Aggregate(add_new(&mut groups.agg.aggregates, aggregate));
-            // The average of a DECIMAL's units is a double, and so is that of its values.
-            return match (func, aggregate.column.and_then(|id| cols.scale(id))) {
-                (AggFn::Avg, Some(scale @ 1..)) => groups.float(operand, Held::Decimal(scale)),
-                _ => Ok(operand),
-            };
-        };
-        let [base, times] = sum_and_count(column).map(|a| add_new(&mut groups.agg.aggregates, a));
-        let value = GroupValue::AddMultiple(AddMultiple {
-            base,
-            times,
-            factor: offset.into(),
-        });
-        return Ok(groups.add(value, Held::Int));
+        return aggregate_operand(*func, arg, *distinct, cols, groups);
     }
     if let Some(key) =
         (cols.find(expr)).and_then(|id| groups.agg.group_by.iter().position(|&k| k == id))
@@ -200,22 +185,7 @@ pub(super) fn group_operand(
             return groups.cast_float(value, cols);
         }
         Expr::Compare { op, left, right } => (ValueOp::Compare(*op), left, right),
-        Expr::And(..) | Expr::Or(..) => {
-            // In a loop: a HAVING may have a thousand terms.
-            let and = matches!(expr, Expr::And(..));
-            let terms = chain(expr, |expr| match expr {
-                Expr::And(left, right) if and => Some((left, right)),
-                Expr::Or(left, right) if !and => Some((left, right)),
-                _ => None,
-            });
-            let op = if and { ValueOp::And } else { ValueOp::Or };
-            let mut all = group_operand(terms[0], cols, groups)?;
-            for term in &terms[1..] {
-                let operands = [all, group_operand(term, cols, groups)?];
-                all = groups.combine(op, operands, [None; 2], cols)?;
-            }
-            return Ok(all);
-        }
+        Expr::And(..) | Expr::Or(..) => return connected(expr, cols, groups),
         Expr::Call { name, args } if name.0.eq_ignore_ascii_case("round") => {
             let (value, places) = cols.rounded(args)?;
             let value = group_operand(value, cols, groups)?;
@@ -227,18 +197,8 @@ pub(super) fn group_operand(
             };
             return groups.compute(ValueOp::NullIf, value, other, cols);
         }
-        // COALESCE(a, b, c) is COALESCE(a, COALESCE(b, c)).
         Expr::Call { name, args } if name.0.eq_ignore_ascii_case("coalesce") => {
-            let Some((last, values)) = args.split_last() else {
-                return Err(PlanError::Invalid("COALESCE of no value"));
-            };
-            let (mut rest, mut written) = (group_operand(last, cols, groups)?, literal(last));
-            for value in values.iter().rev() {
-                let operands = [group_operand(value, cols, groups)?, rest];
-                let literals = [literal(value), written.take()];
-                rest = groups.combine(ValueOp::Coalesce, operands, literals, cols)?;
-            }
-            return Ok(rest);
+            return coalesced(args, cols, groups)
         }
         Expr::Ident(_) | Expr::Qualified { .. } => {
             return Err(PlanError::Unsupported(
@@ -252,6 +212,71 @@ pub(super) fn group_operand(
         }
     };
     groups.compute(op, left, right, cols)
+}
+
+/// [`group_operand`] of the aggregate `func(arg)`, of distinct values when `distinct`.
+fn aggregate_operand(
+    func: AggFn,
+    arg: &Expr<'_>,
+    distinct: bool,
+    cols: &mut Columns<'_, '_>,
+    groups: &mut Groups,
+) -> Result<Operand, PlanError> {
+    if let Some((column, offset)) = sum_plus(func, arg, cols.table) {
+        let [base, times] = sum_and_count(column).map(|a| add_new(&mut groups.agg.aggregates, a));
+        let value = GroupValue::AddMultiple(AddMultiple {
+            base,
+            times,
+            factor: offset.into(),
+        });
+        return Ok(groups.add(value, Held::Int));
+    }
+    let aggregate = aggregate_of(func, arg, distinct, cols)?;
+    let operand = Operand::Aggregate(add_new(&mut groups.agg.aggregates, aggregate));
+    // The average of a DECIMAL's units is a double, and so is that of its values.
+    match (func, aggregate.column.and_then(|id| cols.scale(id))) {
+        (AggFn::Avg, Some(scale @ 1..)) => groups.float(operand, Held::Decimal(scale)),
+        _ => Ok(operand),
+    }
+}
+
+/// [`group_operand`] of `expr`, an AND or OR: in a loop, as a HAVING may have a thousand terms.
+fn connected(
+    expr: &Expr<'_>,
+    cols: &mut Columns<'_, '_>,
+    groups: &mut Groups,
+) -> Result<Operand, PlanError> {
+    let and = matches!(expr, Expr::And(..));
+    let terms = chain(expr, |expr| match expr {
+        Expr::And(left, right) if and => Some((left, right)),
+        Expr::Or(left, right) if !and => Some((left, right)),
+        _ => None,
+    });
+    let op = if and { ValueOp::And } else { ValueOp::Or };
+    let mut all = group_operand(terms[0], cols, groups)?;
+    for term in &terms[1..] {
+        let operands = [all, group_operand(term, cols, groups)?];
+        all = groups.combine(op, operands, [None; 2], cols)?;
+    }
+    Ok(all)
+}
+
+/// [`group_operand`] of COALESCE of `args`: COALESCE(a, b, c) is COALESCE(a, COALESCE(b, c)).
+fn coalesced(
+    args: &[Expr<'_>],
+    cols: &mut Columns<'_, '_>,
+    groups: &mut Groups,
+) -> Result<Operand, PlanError> {
+    let Some((last, values)) = args.split_last() else {
+        return Err(PlanError::Invalid("COALESCE of no value"));
+    };
+    let (mut rest, mut written) = (group_operand(last, cols, groups)?, literal(last));
+    for value in values.iter().rev() {
+        let operands = [group_operand(value, cols, groups)?, rest];
+        let literals = [literal(value), written.take()];
+        rest = groups.combine(ValueOp::Coalesce, operands, literals, cols)?;
+    }
+    Ok(rest)
 }
 
 /// The aggregate `func(arg)`, of distinct values when `distinct`.

@@ -13,10 +13,12 @@ fn bytes_of(
     };
     bytes_for(size, state_bytes, packing)
 }
+use super::keys::Canonical;
 use super::*;
 use crate::agg::{merge_row, read_at, write_at, Agg, State};
-use crate::pack::{Segment, CANONICAL, MAX_FIXED};
+use crate::pack::{Fixed, Segment, CANONICAL, MAX_FIXED};
 use crate::testutil::{open, row_of, upsert, Groups, Rng};
+use crate::Invalid;
 use std::collections::HashMap;
 use std::mem::size_of;
 

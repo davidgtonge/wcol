@@ -76,7 +76,7 @@ const USES: readonly Use[] = [
   {
     what: "Hints to the processor",
     why: "Asks for memory before it is needed. A hint cannot read or change data",
-    files: ["wcol-aggregate/src/table.rs"],
+    files: ["wcol-aggregate/src/table/index.rs"],
   },
 ];
 

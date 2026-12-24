@@ -9,8 +9,7 @@ use std::time::Instant;
 
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::stream_pool::{
-    PoolPorts, ReadAt, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
-    STEP_SPILL_EXEC,
+    PoolPorts, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
 use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{
@@ -53,6 +52,23 @@ fn spill_step(op: u8) -> Option<SpillStep> {
         SPILL_OP_RUN_PUT => Some(SpillStep::Run(RunOp::Put)),
         SPILL_OP_RUN_READ => Some(SpillStep::Run(RunOp::Read)),
         _ => None,
+    }
+}
+
+/// What the host does with a read a task offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadStep {
+    /// The scans' claim queue answers it at once.
+    Claim,
+    /// The I/O pool reads the source of this index, into a place reserved first.
+    Source(usize),
+}
+
+/// What the host does with a read of `source`.
+fn read_step(source: u16) -> ReadStep {
+    match source {
+        CLAIM_SOURCE => ReadStep::Claim,
+        source => ReadStep::Source(source.into()),
     }
 }
 
@@ -389,47 +405,45 @@ impl<W: Write> Task<W> {
         Ok(true)
     }
 
-    /// Take the read the task offers: a claim is answered at once, a source read submitted
-    /// into a place reserved first, with the task's own buffer lent to it.
+    /// Take the read the task offers ([`read_step`]): a claim is answered at once, a source read
+    /// submitted into a place reserved first, with the task's own buffer lent to it.
     fn take_read(&mut self, at: usize, host: &mut impl Host) -> Result<bool, NativeError> {
-        let Some(ReadAt {
-            ticket,
-            source,
-            offset,
-            len,
-        }) = self.session.read_at()
-        else {
+        let Some(read) = self.session.read_at() else {
             return Ok(false);
         };
         let fail = |error: String| task_error(self.id, error);
-        if source == CLAIM_SOURCE {
-            self.session.take_read_at();
-            let unit = host.claim(self.id).map_err(fail)?;
-            let bytes = unit.unwrap_or(NO_UNIT).to_le_bytes().to_vec();
-            let session = &mut self.session;
-            self.measured
-                .heap(|| session.complete_read_at(ticket, bytes))
-                .map_err(|err| task_error(self.id, err))?;
-            return Ok(true);
-        }
-        // A reserved place is filled by this read's `submit` and freed by its completion. The
-        // only way out between is an error, which fails the run, so no place is left held
-        // while the run goes on (stall detection counts them).
+        let source = match read_step(read.source) {
+            ReadStep::Claim => {
+                self.session.take_read_at();
+                let unit = host.claim(self.id).map_err(fail)?;
+                let bytes = unit.unwrap_or(NO_UNIT).to_le_bytes().to_vec();
+                let session = &mut self.session;
+                self.measured
+                    .heap(|| session.complete_read_at(read.ticket, bytes))
+                    .map_err(|err| task_error(self.id, err))?;
+                return Ok(true);
+            }
+            ReadStep::Source(source) => source,
+        };
+        // A place first: with none, the read waits, not taken, for room. A reserved place is
+        // filled by this read's `submit` and freed by its completion. The only way out between
+        // is an error, which fails the run, so no place is left held while the run goes on
+        // (stall detection counts them).
         if !host.reserve(at) {
             return Ok(false);
         }
         self.session.take_read_at();
         // Only a page copy reads into no buffer of its own, and none runs natively.
-        let into = match self.session.read_lend(ticket) {
+        let into = match self.session.read_lend(read.ticket) {
             Ok(Some(buf)) => buf,
             Ok(None) => return Err(fail("a read with no buffer of its own to land in".into())),
             Err(err) => return Err(task_error(self.id, err)),
         };
         let read = Read {
-            ticket,
-            source: source as usize,
-            offset,
-            len: len as usize,
+            ticket: read.ticket,
+            source,
+            offset: read.offset,
+            len: read.len as usize,
             into,
         };
         host.submit(at, Io::Read(read));
@@ -546,5 +560,16 @@ mod tests {
         );
         assert_eq!(spill_step(0), None);
         assert_eq!(spill_step(u8::MAX), None);
+    }
+
+    /// Only the claim source is answered by the host itself: every other is a source to read.
+    #[test]
+    fn a_read_is_a_claim_or_of_a_source() {
+        assert_eq!(read_step(CLAIM_SOURCE), ReadStep::Claim);
+        assert_eq!(read_step(0), ReadStep::Source(0));
+        assert_eq!(
+            read_step(CLAIM_SOURCE - 1),
+            ReadStep::Source(usize::from(CLAIM_SOURCE) - 1)
+        );
     }
 }

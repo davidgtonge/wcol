@@ -36,7 +36,9 @@
 //! spill block and the list of partitions are allocated at the first spill, and the read buffer
 //! at the first rebuild.
 //! `bytes_for` counts the old buffer a growing part holds beside its new one.
-// Denied, not forbidden, for one exception: the prefetch hint `table::prefetch`.
+//!
+//! [`MAX_FRAME`]: stream::MAX_FRAME
+// Denied, not forbidden, for one exception: the prefetch hint `table::index::prefetch`.
 #![deny(unsafe_code)]
 
 pub mod agg;
@@ -282,6 +284,8 @@ pub struct Reducer {
     /// every column at its widest, and the extra bytes of every growth, granted by the host or,
     /// in a rebuild, moved from the blocks' grant; less what the first spill gave the blocks
     /// ([`give_back`]).
+    ///
+    /// [`give_back`]: grow::give_back
     held: usize,
     /// Spilled blocks kept in memory.
     blocks: spill::Blocks,
@@ -505,10 +509,14 @@ struct Workspace {
     /// A decoded slice of the pending frame or of a segment's block, its keys and sketches
     /// where they lie; in a fold, a slice of pairs' contributions, their sketches in `sink`
     /// ([`table::fold_pairs`]). At most `frame_rows` rows, laid out as a [`Batch`].
+    ///
+    /// [`Batch`]: table::Batch
     key_offsets: Box<[u32]>,
     hashes: Box<[u64]>,
     rows: Box<[u64]>,
     /// The groups of a decoded slice's rows ([`upsert`]).
+    ///
+    /// [`upsert`]: table::upsert
     ids: Box<[u32]>,
     sink: Arena,
     /// Resident group ids, [`spill::ORDER_WORDS`] words a group: by partition while spilling,
@@ -558,6 +566,8 @@ impl Reducer {
     /// cut frame, which one that lends whole frames never allocates ([`stream`]). Fails exactly
     /// as [`Reducer::new`] would before it allocates: a host can check a config against its
     /// memory budget without allocating.
+    ///
+    /// [`MAX_FRAME`]: stream::MAX_FRAME
     pub fn bytes_for(config: &Config) -> Result<usize, ConfigError> {
         let d = dims(config)?;
         let held = bytes(config, &d, d.most_held, growth_bytes(config)?)?;

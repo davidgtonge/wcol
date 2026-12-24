@@ -13,6 +13,7 @@ import { browserProfile } from "../src/browser/profile.ts";
 import { runBrowserQuery } from "../src/browser/query.ts";
 import { footerCache, FOOTER_CACHE_BYTES } from "../src/browser/source.ts";
 import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
+import { openNodeSpillFile } from "../tests/helpers/spill-file.ts";
 import { clickbenchQueries } from "./clickbench-catalog.ts";
 import { expectedSql, oracleFor, rowsMatch } from "./clickbench-oracle.ts";
 import { assert, asText, localDuckDb, ROOT } from "./harness.ts";
@@ -43,7 +44,7 @@ try {
   for (const { name, sql } of queries) {
     let line: Record<string, unknown>;
     try {
-      const { text, stats } = await runBrowserQuery(instantiateCoordinatorWasm, profile, { sql, table: "hits", location: { kind: "file", name: path.basename(parquet) } }, source, footers, yieldNow);
+      const { text, stats } = await runBrowserQuery(instantiateCoordinatorWasm, profile, { sql, table: "hits", location: { kind: "file", name: path.basename(parquet) } }, source, footers, yieldNow, openNodeSpillFile);
       const answer = JSON.parse(text) as { rows: unknown[][]; truncated?: boolean };
       const ours = asText(answer.rows);
       const oracle = oracleFor(sql);
@@ -57,6 +58,7 @@ try {
         runMs: Math.round(stats.runMs),
         reads: stats.reads,
         bytesRead: stats.bytesRead,
+        spilledMiB: Math.round(stats.spilledBytes / 1024 / 1024),
         peakMiB: Math.round(stats.peakMemoryBytes / 1024 / 1024),
       };
     } catch (error) {

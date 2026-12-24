@@ -9,6 +9,7 @@ import type { PageMessage, QueryAnswer, QueryMessage, WorkerMessage } from "./pr
 import { browserProfile } from "./profile.ts";
 import { runBrowserQuery, type QueryWasm } from "./query.ts";
 import { blobSource, footerCache, FOOTER_CACHE_BYTES, urlSource } from "./source.ts";
+import { deleteLeftSpill, openSpillFile } from "./spill.ts";
 
 let compiled: Promise<QueryWasm> | undefined;
 const footers = footerCache(FOOTER_CACHE_BYTES);
@@ -69,10 +70,13 @@ async function answer(message: QueryMessage): Promise<QueryAnswer> {
       post({ kind: "confirm", id: message.id, downloadBytes });
     });
   const request = { sql: message.sql, table: message.table, location };
-  const { text, stats } = await runBrowserQuery(wasm, profile, request, source, footers, yieldNow, confirmDownload);
+  const { text, stats } = await runBrowserQuery(wasm, profile, request, source, footers, yieldNow, openSpillFile, confirmDownload);
   const parsed = JSON.parse(text) as { columns: string[]; rows: unknown[][]; truncated?: boolean };
   return { columns: parsed.columns, rows: parsed.rows, truncated: parsed.truncated === true, stats };
 }
+
+// Room on the disk, not what a query needs: one that fails to spill says why.
+void deleteLeftSpill().catch((error: unknown) => console.warn("old spill files could not be deleted", error));
 
 // One query at a time: each holds up to its whole memory budget.
 let queue: Promise<void> = Promise.resolve();

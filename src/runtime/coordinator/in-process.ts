@@ -26,7 +26,7 @@ import { portCount } from "../execution-graph.ts";
 import { concatBytes } from "../host/bytes.ts";
 import { createPoolInputLatch } from "../host/pool-streams.ts";
 import { createBoundedBytePipe } from "../host/ports/rpc.ts";
-import type { R2OutputBucket } from "../host/ports/r2-bucket.ts";
+import type { SpillBucket } from "../host/ports/r2-bucket.ts";
 import { runScanStreamPool } from "../host/run-scan-stream-pool.ts";
 import { runStreamPool } from "../host/run-stream-pool.ts";
 import { createScanEdges, type ScanEdges } from "../host/scan-edges.ts";
@@ -78,7 +78,7 @@ export type InProcessOptions = {
   /** Where a task whose output leaves the graph writes; in memory unless set. */
   openSink?: (task: RunnableTask) => TaskSink;
   /** Where a task that merges groups spills. Without it this host does not spill: a task that must, fails. */
-  spill?: (task: RunnableTask) => { bucket: R2OutputBucket; keyPrefix?: string };
+  spill?: (task: RunnableTask) => { bucket: SpillBucket; keyPrefix?: string };
   /** The rows a task holds before it spills them (`runStreamPool`'s own bound unless set). */
   rowMemoryBytes?: number;
   /** One task-to-task pipe's bytes (`TASK_PIPE_BYTES` unless set). */

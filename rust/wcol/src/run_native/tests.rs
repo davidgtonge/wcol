@@ -3,6 +3,16 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 
+use std::fs::File;
+use std::time::Duration;
+
+use wcol_data::error::ErrorClass;
+use wcol_exec::stream_pool::{PoolPorts, StreamPoolSession};
+use wcol_exec::transport::port_budget::Slots;
+
+use super::measure::Measured;
+use super::memory::Floor;
+use super::task::Task;
 use super::*;
 
 /// Every slot in these tests, an edge's two buffers among them: a row frame of one value and

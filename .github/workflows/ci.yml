@@ -182,20 +182,61 @@ jobs:
           BUDGET_MIB: 384
           HINTS: '{"hashReducers":4,"targetGroupBytes":65536}'
         run: npm run bench:native -- --answers
-      # Writes a file four times the container's memory, faster than the disk takes it. Nothing may
-      # read the container's counters as it runs: that alone can save it (docs/ci.md).
-      - name: Exports under a memory limit
+      - name: Files at URLs and in S3, and under a memory limit
         if: ${{ !cancelled() }}
         run: |
-          (cd rust && cargo build --release --locked -p wcol --features native,alloc-track-native --bin wcol)
+          (cd rust && cargo build --release --locked -p wcol --bin wcol -p wcol-remote --example serve_files)
+          scripts/remote-answers.sh rust/target/release/wcol rust/target/release/examples/serve_files
+
+  # Nothing may be killed or answer wrong in a container that Linux holds to little memory: 20
+  # million rows, which spill, and an export. Nothing here may read the container's counters as it
+  # runs: that alone can save it (docs/ci.md).
+  low-memory:
+    name: low memory (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x86-64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust toolchain
+        working-directory: rust
+        run: rustup show active-toolchain
+      # The answers job keeps this cache.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust
+          shared-key: native-bench-${{ matrix.arch }}
+          save-if: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install
+        run: npm ci
+      - name: The wcol command
+        run: cd rust && cargo build --release --locked -p wcol --bin wcol
+      # Writes a file four times the container's memory, faster than the disk takes it.
+      - name: Exports within 96 MB
+        run: |
           head -c 300M /dev/urandom | base64 -w 60 > "$RUNNER_TEMP/text.csv"
           for run in 1 2; do
             docker run --rm --memory 96m --memory-swap 96m -v "$RUNNER_TEMP:/data" \
               -v "$PWD/rust/target/release/wcol:/wcol:ro" ubuntu:24.04 \
               /wcol /data/text.csv 'SELECT * FROM hits' --output "/data/text-$run.parquet"
           done
-      - name: Files at URLs and in S3, and under a memory limit
+      - name: A fifth of hits
         if: ${{ !cancelled() }}
         run: |
-          (cd rust && cargo build --release --locked -p wcol --bin wcol -p wcol-remote --example serve_files)
-          scripts/remote-answers.sh rust/target/release/wcol rust/target/release/examples/serve_files
+          curl -fsS --retry 5 --retry-all-errors --parallel --create-dirs -o "$RUNNER_TEMP/hits/#1.parquet" \
+            "https://datasets.clickhouse.com/hits_compatible/athena_partitioned/hits_[0-19].parquet"
+          du -sh "$RUNNER_TEMP/hits"
+      - name: ClickBench within 512 and 96 MB
+        if: ${{ !cancelled() }}
+        env:
+          ORACLE_MEMORY: 10GB
+        run: scripts/low-memory-answers.sh rust/target/release/wcol "$RUNNER_TEMP/hits"

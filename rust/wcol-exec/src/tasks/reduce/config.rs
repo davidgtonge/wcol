@@ -344,7 +344,8 @@ pub fn folded(aggregates: &[AggExpr]) -> Vec<AggExpr> {
 
 /// The partials' schema: a text key part
 /// is a string, a FLOAT or DOUBLE one a float; a FLOAT or DOUBLE column's SUM, MIN and MAX are
-/// floats, and a text column's MIN and MAX text. A COUNT(DISTINCT)'s column is the last key
+/// floats, and a text column's MIN and MAX text. A variance's column is a number, or a text of
+/// pairs of floats whose covariance it is. A COUNT(DISTINCT)'s column is the last key
 /// part, an integer when the scans hash it. An approx distinct is a sketch of a number column,
 /// as the scans only sketch numbers.
 ///
@@ -400,6 +401,7 @@ pub fn schema(
                 AggKind::Min => extreme(Agg::MinInt, Agg::MinFloat, Agg::MinText),
                 AggKind::Max => extreme(Agg::MaxInt, Agg::MaxFloat, Agg::MaxText),
                 AggKind::ApproxDistinct => numeric(Agg::Sketch, Agg::Sketch),
+                AggKind::VarPop | AggKind::VarSamp => Ok(Agg::Codeviation),
             }?;
             Ok(AggSpec {
                 kind: kind_tag(agg.kind),

@@ -24,11 +24,11 @@ use crate::plan::query_dispatch::{
 use crate::plan::result::{export_columns_of, i64_column_values, row_result_columns};
 use crate::plan::table_files::TableFiles;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS};
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_exec::program::NodeId;
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportFormat};
-use wcol_exec::tasks::finalise::json::{Print, ResultColumn};
 use wcol_parquet::Plan;
 use wcol_predicate::{Literal, Predicate};
 

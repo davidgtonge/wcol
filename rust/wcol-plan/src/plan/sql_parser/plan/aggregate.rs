@@ -6,12 +6,12 @@ use super::filter::chain;
 use super::literal::expr_to_literal;
 use super::scaled::{literal, Groups, Held};
 use super::{Column, Columns, PlanError, TYPED};
-use crate::plan::sql_parser::walk::children;
-use crate::plan::sql_parser::{AggFn, BinOp, Expr, Ident};
+use crate::plan::sql_parser::walk::{children, visit_mut};
+use crate::plan::sql_parser::{AggFn, BinOp, Expr, Ident, Over, SpreadOf};
 use wcol_aggregate::CountBound;
 use wcol_exec::program::compute::CastTo;
+use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind, GroupValue, Operand, ValueOp};
-use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::{CmpOp, Literal};
 
 /// Whether `expr` aggregates: a SELECT item that does is a value of the one group of an
@@ -171,7 +171,9 @@ pub(super) fn group_operand(
                 BinOp::Mul => ValueOp::Mul,
                 BinOp::Div => ValueOp::Div,
                 BinOp::Rem => return Err(PlanError::Unsupported("% over aggregates")),
-                BinOp::Concat => return Err(PlanError::Unsupported("|| over aggregates")),
+                BinOp::Concat | BinOp::Pair => {
+                    return Err(PlanError::Unsupported("|| over aggregates"))
+                }
             };
             (op, left, right)
         }
@@ -222,6 +224,9 @@ fn aggregate_operand(
     cols: &mut Columns<'_, '_>,
     groups: &mut Groups,
 ) -> Result<Operand, PlanError> {
+    if let AggFn::Spread(spread) = func {
+        return spread_operand(spread.of, arg, cols, groups);
+    }
     if let Some((column, offset)) = sum_plus(func, arg, cols.table) {
         let [base, times] = sum_and_count(column).map(|a| add_new(&mut groups.agg.aggregates, a));
         let value = GroupValue::AddMultiple(AddMultiple {
@@ -238,6 +243,95 @@ fn aggregate_operand(
         (AggFn::Avg, Some(scale @ 1..)) => groups.float(operand, Held::Decimal(scale)),
         _ => Ok(operand),
     }
+}
+
+/// [`group_operand`] of the spread `of` of `arg`'s numbers, or its pairs of them. A pair's
+/// covariance is over both sides' deviations: the correlation, over the rows that hold both.
+fn spread_operand(
+    of: SpreadOf,
+    arg: &Expr<'_>,
+    cols: &mut Columns<'_, '_>,
+    groups: &mut Groups,
+) -> Result<Operand, PlanError> {
+    match of {
+        SpreadOf::Variance(over) => variance(over, ValueOp::Div, arg, cols, groups),
+        SpreadOf::Deviation(over) => variance(over, ValueOp::RootDiv, arg, cols, groups),
+        SpreadOf::Covariance(over) => {
+            let pairs = cols.resolve(arg)?;
+            Ok(variance_of(pairs, over, groups))
+        }
+        SpreadOf::Correlation => {
+            let mut of = |spread: fn(Over) -> SpreadOf, arg: &Expr<'_>| {
+                spread_operand(spread(Over::Population), arg, cols, groups)
+            };
+            let covariance = of(SpreadOf::Covariance, arg)?;
+            let [left, right] = sides(arg);
+            let left = of(SpreadOf::Deviation, &left)?;
+            let right = of(SpreadOf::Deviation, &right)?;
+            let deviations = groups.apply(ValueOp::Mul, left, right, Held::Float);
+            Ok(groups.apply(ValueOp::Div, covariance, deviations, Held::Float))
+        }
+    }
+}
+
+/// The variance of `arg`'s numbers, `op` its division by the square of a DECIMAL's units: its
+/// square root is the deviation.
+fn variance(
+    over: Over,
+    op: ValueOp,
+    arg: &Expr<'_>,
+    cols: &mut Columns<'_, '_>,
+    groups: &mut Groups,
+) -> Result<Operand, PlanError> {
+    let numbers = cols.operand(arg)?;
+    let squares = variance_of(numbers, over, groups);
+    let units = 10f64.powi(2 * i32::from(cols.scale(numbers).unwrap_or(0)));
+    if op == ValueOp::Div && units == 1.0 {
+        return Ok(squares);
+    }
+    let units = Operand::Float(units.to_bits());
+    Ok(groups.apply(op, squares, units, Held::Float))
+}
+
+/// The variance of `column`, or the covariance of its pairs, as an aggregate of `groups`.
+fn variance_of(column: u32, over: Over, groups: &mut Groups) -> Operand {
+    let aggregate = AggExpr {
+        kind: match over {
+            Over::Population => AggKind::VarPop,
+            Over::Sample => AggKind::VarSamp,
+        },
+        column: Some(column),
+        offset: 0,
+    };
+    Operand::Aggregate(add_new(&mut groups.agg.aggregates, aggregate))
+}
+
+/// Each side's numbers of `pairs`, an aggregate's argument, where the other side has one too.
+fn sides<'a>(pairs: &Expr<'a>) -> [Expr<'a>; 2] {
+    [0, 1].map(|side| {
+        let mut numbers = pairs.clone();
+        visit_mut(&mut numbers, &mut |expr| {
+            let Expr::Binary {
+                op: BinOp::Pair,
+                left,
+                right,
+            } = expr
+            else {
+                return true;
+            };
+            let both = [left, right];
+            let there = Expr::IsNull {
+                left: both[1 - side].clone(),
+                negated: true,
+            };
+            *expr = Expr::Case {
+                branches: vec![(there, (**both[side]).clone())],
+                otherwise: None,
+            };
+            false
+        });
+        numbers
+    })
 }
 
 /// [`group_operand`] of `expr`, an AND or OR: in a loop, as a HAVING may have a thousand terms.
@@ -298,7 +392,7 @@ fn aggregate_of(
     let kind = if distinct && matches!(func, AggFn::Count) {
         AggKind::CountDistinct
     } else {
-        agg_kind(func)
+        agg_kind(func)?
     };
     // A sum of dates means nothing its integer does.
     match (cols.print(column), kind) {
@@ -306,7 +400,7 @@ fn aggregate_of(
         (Print::Decimal { .. }, _) | (_, AggKind::Min | AggKind::Max) => {}
         (_, AggKind::Sum | AggKind::Avg) => return Err(PlanError::Unsupported(TYPED)),
         (_, AggKind::Count | AggKind::CountDistinct | AggKind::CountStar) => {}
-        (_, AggKind::ApproxDistinct) => {}
+        (_, AggKind::ApproxDistinct | AggKind::VarPop | AggKind::VarSamp) => {}
     }
     // Text aggregates stay in the plan; executors reject what they cannot run.
     Ok(AggExpr {
@@ -316,15 +410,17 @@ fn aggregate_of(
     })
 }
 
-fn agg_kind(func: AggFn) -> AggKind {
-    match func {
+/// The one aggregate `func` is, but for a spread, which [`spread_operand`] computes from its own.
+fn agg_kind(func: AggFn) -> Result<AggKind, PlanError> {
+    Ok(match func {
         AggFn::Count => AggKind::Count,
         AggFn::Sum => AggKind::Sum,
         AggFn::Avg => AggKind::Avg,
         AggFn::Min => AggKind::Min,
         AggFn::Max => AggKind::Max,
         AggFn::ApproxDistinct => AggKind::ApproxDistinct,
-    }
+        AggFn::Spread(_) => return Err(PlanError::Unsupported("a spread as one aggregate")),
+    })
 }
 
 /// Adds `item` to `items` if it is new; its index there.

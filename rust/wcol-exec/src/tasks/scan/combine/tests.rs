@@ -997,6 +997,7 @@ impl Stat {
             Agg::SumFloat => (0, stat.sum_f),
             Agg::MinFloat => (0, stat.min_f),
             Agg::MaxFloat => (0, stat.max_f),
+            Agg::Codeviation => unreachable!("no aggregate here is one"),
         };
         Self {
             count: stat.count,
@@ -1032,6 +1033,7 @@ impl Stat {
             Agg::SumFloat => (0, self.float + other.float),
             Agg::MinFloat => (0, self.float.min(other.float)),
             Agg::MaxFloat => (0, self.float.max(other.float)),
+            Agg::Codeviation => unreachable!("no aggregate here is one"),
         };
         Self {
             count: self.count + other.count,

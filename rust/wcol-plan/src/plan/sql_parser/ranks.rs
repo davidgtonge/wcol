@@ -16,13 +16,15 @@ use wcol_predicate::CmpOp;
 /// Each correlated subquery of `query` that counts the rows of a WITH query before one of the
 /// rows `query` reads of it, as that row's rank, which a query nested in `query` computes.
 pub(super) fn ranks<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>, names: &'a Names) {
-    let own = resolve(&query.from.source, ctes).map_or(&[][..], |read| &read.select);
+    let Some(own) = resolve(&query.from.source, ctes).map(|read| &read.select[..]) else {
+        return;
+    };
     let columns = own.iter().map(|item| item.name().map(Expr::Ident));
     let outer = query.alias.or(source_name(&query.from.source));
     let Some((outer, columns)) = outer.zip(columns.collect::<Option<Vec<_>>>()) else {
         return;
     };
-    let Ok(select) = named(&query.select, own, outer, names) else {
+    let Ok(select) = named(&query.select, Some(own), outer, names) else {
         return;
     };
     let read = query.from.source.clone();

@@ -6,7 +6,7 @@ use super::{Columns, PlanError};
 use crate::plan::sql_parser::Expr;
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{Branch, CastTo, ColumnExpr, Type, Value};
-use wcol_exec::tasks::finalise::json::Print;
+use wcol_exec::program::result_columns::Print;
 use wcol_predicate::CmpOp;
 
 impl Columns<'_, '_> {

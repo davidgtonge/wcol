@@ -13,7 +13,7 @@ use super::plan::{
 use super::{AggFn, BinOp, Expr, Ident, JoinKind, PlanError, Source, Written};
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::program::compute::CastTo;
-use wcol_exec::tasks::finalise::json::Print;
+use wcol_exec::program::result_columns::Print;
 use wcol_predicate::Literal;
 
 /// A result column's type. Any column may hold NULL.
@@ -243,7 +243,7 @@ impl<'a> Scope<'_, 'a> {
             Expr::Agg { func, arg, .. } => match func {
                 AggFn::Count | AggFn::ApproxDistinct => Int53,
                 AggFn::Sum => return Ok(self.of(arg)?.map(sum)),
-                AggFn::Avg => Float64,
+                AggFn::Avg | AggFn::Spread(_) => Float64,
                 AggFn::Min | AggFn::Max => return self.of(arg),
             },
             Expr::Window(window) => return self.of(&window.function),
@@ -261,7 +261,7 @@ impl<'a> Scope<'_, 'a> {
                 return Ok(first.and_then(|(_, ty)| ty));
             }
             Expr::Call { name, args } => return self.call(&name.0.to_ascii_lowercase(), args),
-            Expr::Star | Expr::StarBut(_) | Expr::ColumnOr { .. } => {
+            Expr::Star | Expr::StarBut(_) | Expr::StarOf(_) | Expr::ColumnOr { .. } => {
                 return Err(PlanError::Unsupported(
                     "the type of a * or an unsettled name",
                 ))
@@ -426,7 +426,7 @@ fn computed(op: BinOp, mut sides: [(&Expr<'_>, Typed); 2]) -> Result<Typed, Plan
     let sides = sides.map(|(_, ty)| ty);
     let both = common(sides[0], sides[1]);
     Ok(match (op, both) {
-        (BinOp::Concat, _) => Some(Text),
+        (BinOp::Concat | BinOp::Pair, _) => Some(Text),
         (_, None) => None,
         (BinOp::Div, _) | (_, Some(Float32 | Float64)) => Some(Float64),
         (_, Some(Decimal { precision, .. })) => {

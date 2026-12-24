@@ -1722,7 +1722,7 @@ fn ordered_exports_sort_before_they_project_or_skip() {
 /// the query's rows, DuckDB's, once each, and a pool short of a port does not open.
 #[test]
 fn range_scans_send_each_row_to_one_range() {
-    use wcol_exec::tasks::finalise::json::ResultColumn;
+    use wcol_exec::program::result_columns::ResultColumn;
     use wcol_exec::tasks::scan::program::{RowSend, ScanOutput};
     let file = fixture();
     // The last query's rows all sort before the split, so its upper range gets nothing.
@@ -1770,7 +1770,7 @@ fn range_scans_send_each_row_to_one_range() {
                     ResultColumn {
                         name: name.to_string(),
                         column,
-                        print: wcol_exec::tasks::finalise::json::Print::Plain,
+                        print: wcol_exec::program::result_columns::Print::Plain,
                     }
                 })
                 .collect();

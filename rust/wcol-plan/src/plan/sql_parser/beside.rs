@@ -439,6 +439,7 @@ fn joined<'a>(
             alias: Some(beside),
         },
         on: conjunction(on),
+        swapped: false,
     }));
     query.alias = None;
 }

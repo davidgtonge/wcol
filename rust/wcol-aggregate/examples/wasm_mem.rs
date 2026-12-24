@@ -88,6 +88,7 @@ fn state(agg: Agg, count: u64, v: i64) -> State {
             count,
             value: v as f64,
         },
+        Agg::Codeviation => unreachable!("no shape holds one"),
     }
 }
 

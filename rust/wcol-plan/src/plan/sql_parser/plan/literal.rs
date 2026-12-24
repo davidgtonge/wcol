@@ -5,7 +5,7 @@ use super::{fold, Columns, PlanError, TYPED};
 use crate::plan::sql_parser::{BinOp, Expr, Number};
 use wcol_data::catalog::ColumnKind;
 use wcol_data::date::days_from_text;
-use wcol_exec::tasks::finalise::json::Print;
+use wcol_exec::program::result_columns::Print;
 use wcol_predicate::float_key::float_text_literal;
 use wcol_predicate::Literal;
 

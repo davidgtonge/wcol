@@ -163,6 +163,7 @@ fn summarize(query: Query, bytes: &[u8]) -> Summary {
                                 let bytes = s.held.clone().expect("a held state");
                                 return (s.count, Value::Sketch(bytes));
                             }
+                            Agg::Codeviation => unreachable!("no query here has one"),
                         };
                         (s.count, Value::Word(word))
                     })

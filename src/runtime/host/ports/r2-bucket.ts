@@ -31,6 +31,15 @@ export type R2PutOptions = {
   httpMetadata?: { contentType?: string };
 };
 
+/** What a task's spill runs need of where they go: an R2 bucket is one, and so is a browser's file. */
+export type SpillBucket = {
+  createMultipartUpload(key: string, options?: R2PutOptions): Promise<Omit<R2MultipartUpload, "uploadId">>;
+  put(key: string, value: Uint8Array, options?: R2PutOptions): Promise<unknown>;
+  get(key: string, options: { range: { offset: number; length: number } }): Promise<Pick<R2ObjectBody, "arrayBuffer"> | null>;
+  list?: R2OutputBucket["list"];
+  delete?: R2OutputBucket["delete"];
+};
+
 /** R2 binding surface used by export, spill and compaction. Bytes are not interpreted. */
 export type R2OutputBucket = {
   createMultipartUpload(key: string, options?: R2PutOptions): Promise<R2MultipartUpload>;

@@ -199,7 +199,7 @@ pub enum Here {
 /// Reserve the host's structures, `executor`'s I/O submission queue among them, and every task's
 /// floor from `budget` ([`reserve`]), so a graph refused opens nothing, then make each task, its
 /// ports the size of its edges and a sink with its writer, and give each edge's ends to its
-/// tasks. A task opens on the thread that first runs it ([`Unopened::open`]).
+/// tasks. A task opens on the thread that first runs it ([`Slot::take_task`]).
 fn prepare<W: Write>(
     exec: &ExecutionPlan,
     budget: u64,

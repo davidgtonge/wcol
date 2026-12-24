@@ -70,5 +70,30 @@ pub(super) fn finish(run: Run) -> Result<Run, BadTransition> {
     }
 }
 
+/// What may still wake a task of a run that has none ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Outstanding {
+    /// Tasks a worker runs.
+    pub running: usize,
+    /// Reads and spill ops reserved, queued or in flight.
+    pub io: usize,
+    /// Crossing ends that may still wake a task.
+    pub held: usize,
+}
+
+impl Outstanding {
+    /// No task runs and no I/O is out, so no memory comes back for a growth that waits: each
+    /// is refused, which wakes its task.
+    pub(super) fn frees_no_memory(self) -> bool {
+        self.running == 0 && self.io == 0
+    }
+
+    /// No task runs, and no I/O or crossing end is outstanding: nothing can wake a task, so a
+    /// run with none ready is stalled.
+    pub(super) fn wakes_no_task(self) -> bool {
+        self.frees_no_memory() && self.held == 0
+    }
+}
+
 #[cfg(test)]
 mod tests;

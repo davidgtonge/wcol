@@ -229,6 +229,21 @@ fn a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours() {
     }
 }
 
+/// A stall names the parked tasks alone, in plan order, each with what it waits on: a task
+/// that never ran is queued, and one running or ended waits on nothing.
+#[test]
+fn only_parked_tasks_are_what_a_stall_waits_on() {
+    assert_eq!(task::waiting(&unopenable()), [(1, Wait::Input)]);
+    let mut slots = chain(passing(1, false), passing(2, true));
+    assert_eq!(
+        task::waiting(&slots),
+        [(1, Wait::Nothing), (2, Wait::Input)]
+    );
+    slots[0] = Slot::Running;
+    assert_eq!(task::waiting(&slots), [(2, Wait::Input)]);
+    assert_eq!(task::waiting::<Vec<u8>>(&[]), []);
+}
+
 /// A file and the same bytes in memory read alike, into a buffer of the read's length, and a
 /// read past the end fails as out of range from either: the input is at fault. A file the
 /// system cannot read fails as one another attempt may finish.

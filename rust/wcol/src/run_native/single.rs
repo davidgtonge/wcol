@@ -15,8 +15,8 @@ use super::measure::Ended;
 use super::memory::{Memory, Pool};
 use super::pick::{earliest_tier, SplitMix};
 use super::run::{finish, park, start, wake, Enqueue};
-use super::task::{ended, Host, Slot};
-use super::{NativeError, Run, Source, Wait};
+use super::task::{ended, waiting, Host, Slot};
+use super::{NativeError, Run, Source};
 
 /// The most steps a seeded run delays a read or spill op.
 const MAX_IO_DELAY: u64 = 8;
@@ -66,14 +66,7 @@ pub(super) fn run<W: Write>(
                 sched.answer_waiting(refused, false);
                 continue;
             }
-            let waiting: Vec<(u32, Wait)> = slots
-                .iter()
-                .filter_map(|slot| match slot {
-                    Slot::Parked(task) => Some((task.id, task.wait())),
-                    // Queued until it first runs, so never what a stall waits on.
-                    Slot::Unopened(_) | Slot::Running | Slot::Ended(_) => None,
-                })
-                .collect();
+            let waiting = waiting(&slots);
             if waiting.is_empty() {
                 return Ok((ended(slots)?, sched.pool.memory()));
             }

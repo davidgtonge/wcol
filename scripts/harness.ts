@@ -98,7 +98,8 @@ export function asText(rows: readonly unknown[][]): string[][] {
 /**
  * DuckDB over one local Parquet file as `hits`. Capped: an uncapped DuckDB oracle on full
  * hits once exhausted the machine. `threads` fixes its thread count, as a benchmark does. It
- * keeps the file's Parquet metadata between queries, as WCOL's native hosts keep its footer.
+ * keeps the file's Parquet metadata between queries, as WCOL's native hosts keep its footer, and
+ * reads text that a file does not mark as such, as ClickBench's `hits` in parts does not, as text.
  */
 export async function localDuckDb(file: string, threads?: number): Promise<(sql: string) => Promise<string[][]>> {
   const { DuckDBInstance } = await import("@duckdb/node-api");
@@ -106,6 +107,7 @@ export async function localDuckDb(file: string, threads?: number): Promise<(sql:
   await duck.run(`SET memory_limit='${process.env.ORACLE_MEMORY ?? "4GB"}'`);
   if (threads !== undefined) await duck.run(`SET threads=${threads}`);
   await duck.run("SET parquet_metadata_cache=true");
+  await duck.run("SET binary_as_string=true");
   await duck.run(`CREATE VIEW hits AS SELECT * FROM read_parquet('${file.replaceAll("'", "''")}')`);
   return async (sql) => asText((await duck.runAndReadAll(sql)).getRows() as unknown[][]);
 }

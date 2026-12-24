@@ -4,11 +4,12 @@
  *
  *   npx tsx scripts/clickbench-entry/answers.ts <entry dir> [report.jsonl]
  *
- * The entry dir holds `query`, `queries.sql` and `hits.parquet`, as after its benchmark. Every
- * query runs through `./query` first, once, its answer taken from its stdout; only then does
- * DuckDB (`@duckdb/node-api`, `ORACLE_MEMORY`, 4GB by default) open the file, so the two never
- * hold memory at once. Fails if any answer is missing or differs. DuckDB on full hits once took
- * a laptop down, so a file over 1 GiB is only read on CI.
+ * The entry dir holds `query`, `queries.sql` and `hits.parquet`, as after its benchmark, or a
+ * directory of that name with the table in parts. Every query runs through `./query` first, once,
+ * its answer taken from its stdout; only then does DuckDB (`@duckdb/node-api`, `ORACLE_MEMORY`,
+ * 4GB by default) open the file, so the two never hold memory at once. Fails if any answer is
+ * missing or differs. DuckDB on full hits once took a laptop down, so a file over 1 GiB, and one
+ * in parts, is only read on CI.
  */
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -25,9 +26,10 @@ const MAX_LOCAL_BYTES = 1 << 30;
 const [dir, report] = process.argv.slice(2);
 assert(dir !== undefined, "usage: answers.ts <entry dir> [report.jsonl]");
 const file = path.resolve(dir, "hits.parquet");
+const inParts = fs.statSync(file).isDirectory();
 assert(
-  fs.statSync(file).size <= MAX_LOCAL_BYTES || process.env.CI === "true",
-  `${file} is over 1 GiB: DuckDB reads it only on CI`,
+  (!inParts && fs.statSync(file).size <= MAX_LOCAL_BYTES) || process.env.CI === "true",
+  `${file} is over 1 GiB or in parts: DuckDB reads it only on CI`,
 );
 
 const queries = fs
@@ -37,13 +39,15 @@ const queries = fs
 
 function run(sql: string, at: number): Ran {
   const name = `Q${at}`;
+  const start = performance.now();
   const ran = spawnSync("./query", { cwd: dir, input: `${sql}\n`, encoding: "utf8", maxBuffer: 256 << 20 });
+  console.log(`${name.padEnd(4)} ran ${((performance.now() - start) / 1000).toFixed(1)} s`);
   if (ran.status !== 0) return { name, sql, why: `exit ${ran.status ?? ran.signal}: ${ran.stderr.trim().slice(-300)}` };
   return { name, sql, answer: JSON.parse(ran.stdout) as Answer };
 }
 
 const ran = queries.map(run);
-const duck = await localDuckDb(file);
+const duck = await localDuckDb(inParts ? `${file}/*.parquet` : file);
 const checked: Checked[] = [];
 for (const query of ran) {
   if (!("answer" in query)) {

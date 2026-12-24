@@ -81,7 +81,7 @@ THREADS=4 NODES=4 BUDGET_MIB=384 HINTS='{"hashReducers":4,"targetGroupBytes":655
 
 ## `add-on` and `install`
 
-The `wcol` npm package (`nodejs/`) and its add-on for each platform. `add-on` builds them, on
+The `@wcol/node` npm package (`nodejs/`) and its add-on for each platform. `add-on` builds them, on
 Linux against glibc 2.28, the oldest that Node.js 22 runs on, and keeps them as artifacts. Then
 its tests run (`npm run test:nodejs` on your machine):
 

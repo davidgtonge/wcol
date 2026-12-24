@@ -1,4 +1,4 @@
-//! WCOL as a Node.js add-on: the native half of the `wcol` npm package (`nodejs/`), the only code
+//! WCOL as a Node.js add-on: the native half of the `@wcol/node` npm package (`nodejs/`), the only code
 //! that loads it. `events.js` connects to tables, starts a query of them, says each time it takes
 //! a batch, and stops it early. `cli.js` runs the `wcol` command.
 //!

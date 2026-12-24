@@ -21,6 +21,7 @@ use jobs::{
 use wcol::native_job::run_job;
 use wcol::run_native::{check_budget, run_native, Executor, NativeError, Order, Source, Threads};
 use wcol_data::error::ErrorClass;
+use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::stream_pool::{
     PoolPorts, ReadAt, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
 };
@@ -1077,14 +1078,16 @@ fn full_hits_distinct_exchange_keys() {
     ));
 }
 
-/// A pick graph's root frames of ten rows of `row_id_column`, one in each of ten row groups
-/// spread over the full hits file.
-fn ten_picks(row_id_column: u32) -> Vec<u8> {
-    picks(row_id_column, |index| index * 20)
+/// A step's root frames of ten rows, one in each of ten row groups spread over the full hits
+/// file ([`picks`]).
+fn ten_picks(columns: &[ResultColumn]) -> Vec<u8> {
+    picks(columns, |index| index * 20)
 }
 
-/// Ten picked rows, the `index`th in row group `row_group(index)`.
-fn picks(row_id_column: u32, row_group: impl Fn(u32) -> u32) -> Vec<u8> {
+/// Ten picked rows, the `index`th in row group `row_group(index)`: each of `columns`, the
+/// step's, holds the rows' ids. A late read's pick prints them alone; a fingerprint query's
+/// groups print their counts before them, which no two share here.
+fn picks(columns: &[ResultColumn], row_group: impl Fn(u32) -> u32) -> Vec<u8> {
     use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
     use wcol_exec::program::row_id::{row_id, RowPosition};
     let ids: Vec<i64> = (0..10u32)
@@ -1100,7 +1103,9 @@ fn picks(row_id_column: u32, row_group: impl Fn(u32) -> u32) -> Vec<u8> {
         })
         .collect();
     let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(row_id_column, ids.clone(), vec![1; ids.len()]);
+    for column in columns {
+        batch.push_i64_column(column.column, ids.clone(), vec![1; ids.len()]);
+    }
     batch.set_row_count(ids.len()).unwrap();
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch).unwrap();
@@ -1110,7 +1115,8 @@ fn picks(row_id_column: u32, row_group: impl Fn(u32) -> u32) -> Vec<u8> {
 
 /// Every ClickBench query plans within 256 MiB on four threads on the full hits footer: the
 /// host's budget in the job body (`memoryBytes`) sizes the reducers and scans, so every task's
-/// floor and the host's structures fit it at once. Q23's read-back is planned from ten picks.
+/// floor and the host's structures fit it at once. A step's next graph, Q23's read-back or a
+/// fingerprint query's, is planned from ten picks.
 #[test]
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_plans_within_256_mib() {
@@ -1152,7 +1158,7 @@ fn full_hits_plans_within_256_mib() {
         let graphs = match plan(&request).unwrap_or_else(|err| panic!("{label}: {err}")) {
             JobPlan::Json { exec, .. } => vec![exec],
             JobPlan::StepJson { exec, columns, .. } => {
-                let picked = ten_picks(columns[0].column);
+                let picked = ten_picks(&columns);
                 let Ok(JobPlan::Json { exec: read, .. }) = plan_next(&request, &[&picked]) else {
                     panic!("{label}: the read-back is not the job's last graph");
                 };
@@ -1244,7 +1250,7 @@ fn q23_read_back(
     let Ok(JobPlan::StepJson { columns, .. }) = plan(&request) else {
         panic!("Q23 reads its rows late");
     };
-    let picked = picks(columns[0].column, row_group);
+    let picked = picks(&columns, row_group);
     let Ok(JobPlan::Json { exec, .. }) = plan_next(&request, &[&picked]) else {
         panic!("Q23's read-back is the job's last graph");
     };
@@ -1289,7 +1295,7 @@ fn full_hits_wide_topk_reads_rows_late() {
         );
     }
     // Ten winners in the largest row groups: each read-back scan stays near its budget.
-    let picked = ten_picks(row_id_column);
+    let picked = ten_picks(&columns);
     let (ExecutionPlan::Graph { tasks, edges, .. }, columns) = plan_late_read(
         &planned,
         &objects,
@@ -1726,7 +1732,6 @@ fn ordered_exports_sort_before_they_project_or_skip() {
 /// the query's rows, DuckDB's, once each, and a pool short of a port does not open.
 #[test]
 fn range_scans_send_each_row_to_one_range() {
-    use wcol_exec::program::result_columns::ResultColumn;
     use wcol_exec::tasks::scan::program::{RowSend, ScanOutput};
     let file = fixture();
     // The last query's rows all sort before the split, so its upper range gets nothing.

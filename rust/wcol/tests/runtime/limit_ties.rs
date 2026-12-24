@@ -28,7 +28,7 @@ mod jobs;
 use duckdb::duckdb_answers;
 use jobs::{
     capped_json_body, executors, fixture_path, hits_subset_path, job, json_job, json_rows,
-    native_answer,
+    last_json_job, native_answer,
 };
 use wcol::run_native::{run_native, Executor, Order, Source};
 use wcol_aggregate::Cut;
@@ -89,7 +89,9 @@ const GROUPS: [(&str, &str); 3] = [
 
 /// GROUP BY top-k by a count, which every reducer ranks: it sends only its first groups in rank
 /// order, the count's ties going by the group keys in select order. Each query cuts through
-/// groups that canonical key bytes would order otherwise.
+/// groups that canonical key bytes would order otherwise. A job that counts `v` alone first
+/// groups by its fingerprint ([`TOP`]): its cut falls between tied groups here, so this graph
+/// is its last.
 const RANKED: [(&str, &str); 6] = [
     (
         "SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY c DESC LIMIT 3",
@@ -119,6 +121,13 @@ const RANKED: [(&str, &str); 6] = [
     ),
 ];
 
+/// A text key's most counted groups, which a job picks by the text's fingerprint: 'top' has
+/// five rows, 'x' four and the next `v` three, so the cut falls between no tied groups.
+const TOP: [(&str, &str); 1] = [(
+    "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY c DESC LIMIT 2",
+    "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY c DESC, 1, 2 LIMIT 2",
+)];
+
 /// Two reducers whose group target is the least, so that each spills.
 const SPILLED: &str = r#","hashReducers":2,"groupSpill":true,"targetGroupBytes":2048"#;
 
@@ -144,8 +153,8 @@ fn check(golden: &str, queries: &[(&str, &str)], plans: &[(u32, &str)]) {
     for ((sql, _), expected) in queries.iter().zip(&answers) {
         let expected = json_rows(expected, false);
         for &(nodes, hints) in plans {
-            let plan = json_job(&file, sql, nodes, hints);
             for executor in executors() {
+                let plan = last_json_job(&file, sql, nodes, hints, executor);
                 let rows = json_rows(&native_answer(&file, &plan, executor), false);
                 assert_eq!(rows, expected, "{sql} on {nodes}{hints}, {executor:?}");
             }
@@ -202,7 +211,8 @@ fn a_ranked_count_keeps_the_same_tied_groups_resident_or_spilled() {
             ranks.collect::<Vec<_>>()
         };
         let ranked = vec![(Cut::Rank(0), ties.to_vec()); 2];
-        assert_eq!(ranks(&json_job(&file, sql, 3, SPILLED)), ranked, "{sql}");
+        let last = last_json_job(&file, sql, 3, SPILLED, Order::Tiers);
+        assert_eq!(ranks(&last), ranked, "{sql}");
     }
     let resident = r#","hashReducers":2"#;
     for (hints, spills) in [(resident, false), (SPILLED, true)] {
@@ -218,6 +228,40 @@ fn a_ranked_count_keeps_the_same_tied_groups_resident_or_spilled() {
         }
     }
     check("limit_ties_ranked", &RANKED, &[(3, resident), (3, SPILLED)]);
+}
+
+/// A text key's few most counted groups are picked by the text's fingerprint, resident or
+/// spilled, and their text is read back by row id, in a graph with no reducer. Where the cut
+/// falls between tied groups (`RANKED`'s second query), the job's last graph is its one graph
+/// instead, whose reducers rank by the text.
+#[test]
+fn a_text_keys_most_counted_groups_are_picked_by_fingerprint() {
+    let file = std::fs::read(fixture_path(TIES)).unwrap();
+    let resident = r#","hashReducers":2"#;
+    let spills = |hints| {
+        let JobPlan::StepJson { exec, .. } = json_job(&file, TOP[0].0, 3, hints) else {
+            panic!("its groups are not picked by fingerprint");
+        };
+        let tiers = Executor::from(Order::Tiers);
+        let run = run_native(&exec, &[Source::Memory(&file)], tiers, u64::MAX, |_| {
+            Vec::new()
+        });
+        run.unwrap().spilled_bytes > 0
+    };
+    assert_eq!([spills(resident), spills(SPILLED)], [false, true]);
+    let reducers = |sql| {
+        let first = json_job(&file, sql, 3, SPILLED);
+        assert!(matches!(first, JobPlan::StepJson { .. }), "{sql}");
+        let last = last_json_job(&file, sql, 3, SPILLED, Order::Tiers);
+        tasks(&last, |p| matches!(p, TaskProgram::Reducer(_)))
+    };
+    assert_eq!(reducers(TOP[0].0), 0);
+    assert_eq!(reducers(RANKED[1].0), 2);
+    check(
+        "limit_ties_top",
+        &TOP,
+        &[(1, ""), (3, resident), (3, SPILLED)],
+    );
 }
 
 /// A LIMIT with no ORDER BY may keep any of the groups: each reducer, holding its groups whole,

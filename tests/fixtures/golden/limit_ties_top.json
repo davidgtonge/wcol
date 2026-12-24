@@ -1,0 +1,12 @@
+{
+  "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY c DESC, 1, 2 LIMIT 2": [
+    [
+      "top",
+      5
+    ],
+    [
+      "x",
+      4
+    ]
+  ]
+}

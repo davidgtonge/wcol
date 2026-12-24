@@ -8,9 +8,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::athena::Says;
 use common::TOKEN;
 use serde_json::{json, Value};
 use warehouse::{client, table, warehouse};
+use wcol_server::athena::{self, Athena};
 use wcol_server::lake::Limits;
 use wcol_server::server::{Server, Settings};
 
@@ -35,8 +37,24 @@ const SUM: &str = "SELECT SUM(id) FROM events WHERE id <> 7";
 
 /// The address of a server of `events` and `trimmed`.
 fn start(served: &Arc<common::Lake>, settings: Settings) -> String {
+    start_beside(served, settings, None)
+}
+
+/// The address of one that hands `athena` what it does not answer.
+fn start_beside(
+    served: &Arc<common::Lake>,
+    settings: Settings,
+    athena: Option<&Arc<common::athena::Athena>>,
+) -> String {
+    let athena = athena.map(|athena| {
+        Athena::new(athena::Config {
+            endpoint: format!("http://{}", common::athena::serve(Arc::clone(athena))),
+            database: "db".into(),
+            workgroup: None,
+        })
+    });
     let tables = vec![table("events", "events"), table("trimmed", "trimmed")];
-    let server = Server::new(client(served, TOKEN), tables, settings).unwrap();
+    let server = Server::new(client(served, TOKEN), tables, settings, athena).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     thread::spawn(move || server.serve(listener));
@@ -47,6 +65,8 @@ struct Got {
     status: u16,
     retry_after: Option<String>,
     timing: Option<String>,
+    engine: Option<String>,
+    reason: Option<String>,
     body: Value,
 }
 
@@ -59,6 +79,8 @@ fn got(sent: Result<ureq::Response, ureq::Error>) -> Got {
         status: response.status(),
         retry_after: response.header("retry-after").map(str::to_owned),
         timing: response.header("server-timing").map(str::to_owned),
+        engine: response.header("x-wcol-engine").map(str::to_owned),
+        reason: response.header("x-wcol-reason").map(str::to_owned),
         body: serde_json::from_reader(response.into_reader()).unwrap(),
     }
 }
@@ -228,4 +250,178 @@ fn heavy_queries_leave_turns_for_others() {
         let ids = (100..400).filter(|id| *id != 150).sum::<i64>();
         assert_eq!(answered[0].body["rows"], json!([[ids]]));
     });
+}
+
+fn some(cells: &[&str]) -> Vec<Option<String>> {
+    cells.iter().map(|cell| Some((*cell).into())).collect()
+}
+
+/// The answer of the engine named `engine`, for a reason that holds `why`.
+fn by(got: Got, engine: &str, why: &str) -> Value {
+    assert_eq!(
+        got.engine.as_deref(),
+        Some(engine),
+        "{:?}: {}",
+        got.reason,
+        got.body
+    );
+    assert!(got.reason.unwrap_or_default().contains(why), "{why}");
+    got.body
+}
+
+#[test]
+fn athena_answers_what_is_not_answered_here() {
+    let halves = "SELECT id / 2 AS half FROM events WHERE id = 105";
+    let shown = "SHOW TABLES";
+    let athena = Arc::new(common::athena::Athena::default());
+    athena.answers.lock().unwrap().extend([
+        (
+            halves.to_owned(),
+            Says::Rows(vec![("half", "bigint")], vec![some(&["52"])]),
+        ),
+        (
+            "SELECT * FROM other".to_owned(),
+            Says::Rows(
+                vec![("Name", "varchar"), ("n", "double")],
+                vec![some(&["", "1.50"]), vec![None, None]],
+            ),
+        ),
+        (
+            "SELECT nope FROM events".to_owned(),
+            Says::Fails("COLUMN_NOT_FOUND: nope"),
+        ),
+        (
+            shown.to_owned(),
+            Says::Rows(vec![("tab_name", "string")], Vec::new()),
+        ),
+    ]);
+    let address = start_beside(&Arc::new(warehouse()), SETTINGS, Some(&athena));
+
+    // Its columns are named as Athena would.
+    let body = by(ask(&address, COUNT), "wcol", "");
+    assert_eq!(body, json!({ "columns": ["_col0"], "rows": [[299]] }));
+    assert!(athena.started.lock().unwrap().is_empty());
+
+    let body = by(ask(&address, halves), "athena", "a division");
+    assert_eq!(body, json!({ "columns": ["half"], "rows": [[52]] }));
+    let body = by(
+        ask(&address, "SELECT * FROM other"),
+        "athena",
+        "none of the tables here",
+    );
+    assert_eq!(
+        body,
+        json!({ "columns": ["name", "n"], "rows": [["", 1.5], [null, null]] })
+    );
+    let body = by(ask(&address, shown), "athena", "not supported");
+    assert_eq!(body["rows"], json!([]));
+
+    // What is wrong with a query, Athena says.
+    let wrong = ask(&address, "SELECT nope FROM events");
+    assert_eq!(wrong.status, 400);
+    let body = by(wrong, "athena", "unknown column");
+    assert!(body["error"].as_str().unwrap().contains("COLUMN_NOT_FOUND"));
+
+    let status = got(ureq::get(&format!("{address}/status")).call()).body;
+    let answered = json!({ "wcol": 1, "athena": 4, "athena_scanned": 3000 });
+    assert_eq!(status["answered"], answered);
+}
+
+#[test]
+fn a_query_runs_once_in_athena() {
+    let sql = "INSERT INTO events SELECT * FROM events";
+    let athena = Arc::new(common::athena::Athena::default());
+    let says = Says::Rows(vec![("rows", "bigint")], Vec::new());
+    athena.answers.lock().unwrap().insert(sql.into(), says);
+    *athena.lost.lock().unwrap() = 1;
+    *athena.running.lock().unwrap() = 2;
+    let address = start_beside(&Arc::new(warehouse()), SETTINGS, Some(&athena));
+    assert_eq!(ask(&address, sql).status, 200);
+    *athena.busy.lock().unwrap() = 2;
+    assert_eq!(ask(&address, sql).status, 200);
+    assert_eq!(athena.started.lock().unwrap().len(), 2);
+
+    *athena.busy.lock().unwrap() = 4;
+    assert_eq!(ask(&address, sql).status, 503);
+    assert_eq!(athena.started.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn athena_takes_a_crowd_and_what_takes_too_long() {
+    let served = || {
+        Arc::new(common::Lake {
+            latency: Duration::from_millis(400),
+            ..warehouse()
+        })
+    };
+    let ids = (100..400).filter(|id| *id != 150).sum::<i64>();
+    let athena = Arc::new(common::athena::Athena::default());
+    let says = Says::Rows(vec![("_col0", "bigint")], vec![some(&[&ids.to_string()])]);
+    athena.answers.lock().unwrap().insert(SUM.into(), says);
+    let one = Settings {
+        at_once: 1,
+        wait: Duration::from_millis(30),
+        ..SETTINGS
+    };
+    let address = start_beside(&served(), one, Some(&athena));
+    let answers: Vec<Got> = thread::scope(|scope| {
+        let asked: Vec<_> = (0..4).map(|_| scope.spawn(|| ask(&address, SUM))).collect();
+        asked
+            .into_iter()
+            .map(|asked| asked.join().unwrap())
+            .collect()
+    });
+    let wanted = json!({ "columns": ["_col0"], "rows": [[ids]] });
+    assert!(answers.iter().all(|got| got.body == wanted));
+    let here = answers
+        .iter()
+        .filter(|got| got.engine.as_deref() == Some("wcol"));
+    assert_eq!(here.count(), 1);
+
+    let mut hasty = SETTINGS;
+    hasty.limits.time = Some(Duration::from_millis(50));
+    let address = start_beside(&served(), hasty, Some(&athena));
+    assert_eq!(by(ask(&address, SUM), "athena", "time limit"), wanted);
+}
+
+#[test]
+fn reads_athenas_pages_up_to_the_row_cap() {
+    let sql = "SELECT id / 1 AS n FROM events";
+    let rows = |count: usize| (0..count).map(|n| some(&[&n.to_string()])).collect();
+    let athena = Arc::new(common::athena::Athena::default());
+    let answer = |count| {
+        let says = Says::Rows(vec![("n", "bigint")], rows(count));
+        athena.answers.lock().unwrap().insert(sql.into(), says);
+    };
+    let mut capped = SETTINGS;
+    capped.limits.row_cap = 1500;
+    let address = start_beside(&Arc::new(warehouse()), capped, Some(&athena));
+    for (count, read, truncated) in [
+        (999, 999, false),
+        (1000, 1000, false),
+        (1500, 1500, false),
+        (2500, 1500, true),
+    ] {
+        answer(count);
+        let body = ask(&address, sql).body;
+        let numbers: Vec<Value> = (0..read).map(|n| json!([n])).collect();
+        assert_eq!(body["rows"], json!(numbers));
+        assert_eq!(body["truncated"] == true, truncated, "{count}");
+    }
+}
+
+/// A name in the SQL that is another table in Athena would be answered from either.
+#[test]
+fn athena_must_know_the_tables_by_the_same_names() {
+    let athena = Athena::new(athena::Config {
+        endpoint: "http://127.0.0.1:1".into(),
+        database: "db".into(),
+        workgroup: None,
+    });
+    let tables = vec![table("e", "events")];
+    let lake = client(&Arc::new(warehouse()), TOKEN);
+    let Err(why) = Server::new(lake, tables, SETTINGS, Some(athena)) else {
+        panic!("it took another name");
+    };
+    assert!(why.as_str().contains("Athena would read db.e"), "{why}");
 }

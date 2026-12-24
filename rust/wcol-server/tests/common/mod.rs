@@ -1,5 +1,8 @@
 //! A catalog and an S3 of files on disk, in this process, for tests and `examples/fake_lake.rs`.
 
+#[allow(dead_code)] // Only the server's tests have one.
+pub mod athena;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};

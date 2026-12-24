@@ -35,6 +35,8 @@ mod scalar;
 mod split;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "iceberg")]
+mod trino;
 mod union;
 mod unnest;
 mod walk;
@@ -47,6 +49,8 @@ pub use lower::one_value;
 use parser::*;
 #[cfg(feature = "native")]
 pub use result_types::{result_types, ResultType};
+#[cfg(feature = "iceberg")]
+pub use trino::{unnamed_in_trino, Alike};
 pub use unnest::unnest;
 
 /// What a query's rewrites know of a table before it is planned: its columns' names, its rows,

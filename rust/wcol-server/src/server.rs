@@ -11,9 +11,15 @@
 //! background, so that others always have a turn to wait for and cores to run on. One that waits too
 //! long for its turn is answered 503, so that a crowd is told to come back rather than all being
 //! slow. There is no authentication: a proxy's job.
+//!
+//! With an [`Athena`] beside it, every query that is not answered here goes there: one that the
+//! engine refuses or fails, that comes when no turn is free, or that Athena may read otherwise, whose
+//! SQL is Trino's. So does what is no query, a write among them. `x-wcol-engine` says which of the two
+//! answered, and `x-wcol-reason` why it was not this one.
 
 use std::io::Read;
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,6 +28,7 @@ use serde_json::json;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_http::{Connections, Method, Reply, Request};
 
+use crate::athena::{named_as_athena, Athena};
 use crate::background;
 use crate::lake::{Answer, Lake, Limits, Table};
 use crate::turns::{Turn, Turns};
@@ -33,6 +40,11 @@ const CONNECTIONS: Connections = Connections {
     idle: Some(Duration::from_secs(60)),
 };
 const SQL_BYTES: u64 = 1 << 20;
+/// Queries that wait for Athena at once. Each holds a connection, of which half are left for those
+/// answered here.
+const DELEGATED: usize = 128;
+/// The most of a reason that a header gives.
+const REASON_CHARS: usize = 200;
 /// How often the store's connections are used, that it may not close them. R2 leaves an idle one
 /// open for over 240 s.
 const RECONNECT: Duration = Duration::from_secs(120);
@@ -61,6 +73,18 @@ pub struct Server {
     /// The heavy queries' own, each taken before one of `turns`.
     heavy: Turns,
     settings: Settings,
+    athena: Option<Beside>,
+}
+
+/// Athena, and what has gone there.
+struct Beside {
+    athena: Athena,
+    turns: Turns,
+    /// Queries answered here.
+    kept: AtomicU64,
+    delegated: AtomicU64,
+    /// Bytes Athena scanned for those.
+    scanned: AtomicU64,
 }
 
 enum Failed {
@@ -76,8 +100,17 @@ impl From<WcolError> for Failed {
 }
 
 impl Server {
-    /// Of `tables`, each of which is read once now, so that a mistake shows at the start.
-    pub fn new(lake: Lake, tables: Vec<Table>, settings: Settings) -> WcolResult<Self> {
+    /// Of `tables`, each of which is read once now, so that a mistake shows at the start. What it
+    /// does not answer goes to `athena`, if there is one.
+    pub fn new(
+        lake: Lake,
+        tables: Vec<Table>,
+        settings: Settings,
+        athena: Option<Athena>,
+    ) -> WcolResult<Self> {
+        if let Some(athena) = &athena {
+            check_names(&tables, athena.database())?;
+        }
         let versions = Versions::of(&lake, tables, settings.stale)?;
         versions.connect(&lake);
         Ok(Self {
@@ -86,6 +119,13 @@ impl Server {
             turns: Turns::new(settings.at_once),
             heavy: Turns::new(settings.at_once.div_ceil(2)),
             settings,
+            athena: athena.map(|athena| Beside {
+                athena,
+                turns: Turns::new(DELEGATED),
+                kept: AtomicU64::new(0),
+                delegated: AtomicU64::new(0),
+                scanned: AtomicU64::new(0),
+            }),
         })
     }
 
@@ -128,16 +168,48 @@ impl Server {
         if sql.len() as u64 > SQL_BYTES {
             return failed(413, "the query is over 1 MiB");
         }
-        match self.answer(&sql) {
-            Ok((waited, answer)) => {
-                let timing = server_timing(waited, &answer);
-                Reply::Json(200, vec![("server-timing", timing)], answer.json)
+        let answered = self.answer(&sql);
+        match (answered, &self.athena) {
+            (Ok((waited, answer)), beside) => {
+                let mut headers = vec![("server-timing", server_timing(waited, &answer))];
+                if let Some(beside) = beside {
+                    beside.kept.fetch_add(1, Ordering::Relaxed);
+                    headers.push(("x-wcol-engine", "wcol".into()));
+                }
+                Reply::Json(200, headers, answer.json)
             }
-            Err(Failed::Crowded) => {
-                let why = error("too many queries at once");
-                Reply::Json(503, vec![("retry-after", "1".into())], why)
+            (Err(why), Some(beside)) => self.delegate(beside, &sql, why),
+            (Err(Failed::Crowded), None) => crowded(Vec::new()),
+            (Err(Failed::Query(why)), None) => failed(status_of(&why), why.as_str()),
+        }
+    }
+
+    /// Athena's answer to `sql`, which was not answered here, for `why`.
+    fn delegate(&self, beside: &Beside, sql: &str, why: Failed) -> Reply {
+        let reason = match &why {
+            Failed::Crowded => "no turn was free",
+            Failed::Query(why) => why.as_str(),
+        };
+        if matches!(&why, Failed::Query(why) if why.class() == ErrorClass::Bug) {
+            // Athena's answer would hide it.
+            eprintln!("a fault of the engine: {reason}");
+        }
+        let mut headers = vec![
+            ("x-wcol-engine", "athena".into()),
+            ("x-wcol-reason", header_text(reason)),
+        ];
+        let Some(_turn) = beside.turns.wait_for(Duration::ZERO) else {
+            return crowded(headers);
+        };
+        beside.delegated.fetch_add(1, Ordering::Relaxed);
+        match beside.athena.run(sql, self.settings.limits.row_cap) {
+            Ok(answer) => {
+                beside.scanned.fetch_add(answer.scanned, Ordering::Relaxed);
+                headers.push(("x-wcol-athena-query", header_text(&answer.id)));
+                headers.push(("x-wcol-athena-scanned", answer.scanned.to_string()));
+                Reply::Json(200, headers, answer.json)
             }
-            Err(Failed::Query(why)) => failed(status_of(&why), why.as_str()),
+            Err(why) => Reply::Json(status_of(&why), headers, error(why.as_str())),
         }
     }
 
@@ -148,9 +220,19 @@ impl Server {
         // Its version is chosen now, not when it came.
         let versions = self.versions.named_in(sql)?;
         let planned = self.lake.plan(&versions, sql, self.settings.limits)?;
+        let unnamed = match self.athena {
+            Some(_) => Some(planned.same_in_athena(sql)?),
+            None => None,
+        };
+        let named = |mut answer: Answer| -> Result<Answer, Failed> {
+            if let Some(unnamed) = &unnamed {
+                answer.json = named_as_athena(&answer.json, unnamed)?;
+            }
+            Ok(answer)
+        };
         let workers = self.settings.workers;
         if planned.scanned() <= self.settings.heavy {
-            return Ok((waited, planned.run(workers)?));
+            return Ok((waited, named(planned.run(workers)?)?));
         }
         // Never hold a turn while waiting for a heavy one's: others could run in it.
         drop(turn);
@@ -161,7 +243,7 @@ impl Server {
             let why = format!("run a heavy query at a low priority: {why}");
             WcolError::new(ErrorClass::Retryable, why)
         })??;
-        Ok((waited, answer))
+        Ok((waited, named(answer)?))
     }
 
     /// One of `turns`, for a query that has `waited` so long already.
@@ -181,14 +263,51 @@ impl Server {
             })
             .collect();
         let (blocks, s3) = (self.lake.blocks.usage(), self.lake.s3.usage());
-        let status = json!({
+        let mut status = json!({
             "tables": tables,
             "waiting": self.turns.waiting() + self.heavy.waiting(),
             "cache": { "hits": blocks.hits, "unwritten": blocks.unwritten },
             "s3": { "requests": s3.requests, "bytes": s3.bytes },
         });
+        if let Some(beside) = &self.athena {
+            let count = |count: &AtomicU64| count.load(Ordering::Relaxed);
+            status["answered"] = json!({
+                "wcol": count(&beside.kept),
+                "athena": count(&beside.delegated),
+                "athena_scanned": count(&beside.scanned),
+            });
+        }
         Reply::Json(200, Vec::new(), status.to_string())
     }
+}
+
+/// That the SQL's names are the same tables' in Athena's `database`.
+fn check_names(tables: &[Table], database: &str) -> WcolResult<()> {
+    for Table { name, iceberg } in tables {
+        if iceberg.namespace != [database] || iceberg.table != *name {
+            let why = format!(
+                "table {name} is {}.{} in the catalog: Athena would read {database}.{name}",
+                iceberg.namespace.join("."),
+                iceberg.table,
+            );
+            return Err(WcolError::new(ErrorClass::BadInput, why));
+        }
+    }
+    Ok(())
+}
+
+/// `text` as a header may give it.
+fn header_text(text: &str) -> String {
+    let safe = |c: char| match c.is_ascii_graphic() || c == ' ' {
+        true => c,
+        false => '?',
+    };
+    text.chars().take(REASON_CHARS).map(safe).collect()
+}
+
+fn crowded(mut headers: Vec<(&'static str, String)>) -> Reply {
+    headers.push(("retry-after", "1".into()));
+    Reply::Json(503, headers, error("too many queries at once"))
 }
 
 fn status_of(why: &WcolError) -> u16 {

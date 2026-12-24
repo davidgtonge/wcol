@@ -111,7 +111,8 @@ fn run() -> Result<(), String> {
             };
             // Before the tables are read, so that an address in use shows at once.
             let listener = TcpListener::bind(&listen).map_err(|why| format!("{listen}: {why}"))?;
-            let server = Server::new(lake, args.tables, settings).map_err(|why| why.to_string())?;
+            let server =
+                Server::new(lake, args.tables, settings, None).map_err(|why| why.to_string())?;
             eprintln!("listening on {listen}");
             server.serve(listener);
             Ok(())

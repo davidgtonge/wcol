@@ -8,9 +8,10 @@
 //!
 //! A [`Server`](server::Server) answers queries over HTTP: a bounded number at once ([`turns`]),
 //! each over its tables as the catalog last named them ([`versions`]), the heavy ones in the
-//! background ([`background`]).
+//! background ([`background`]). What it does not answer it may hand to Athena ([`athena`]).
 
 mod addresses;
+pub mod athena;
 mod background;
 pub mod blocks;
 pub mod catalog;

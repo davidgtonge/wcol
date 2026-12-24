@@ -7,7 +7,8 @@ use std::sync::Arc;
 use serde_json::Value;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_iceberg::{
-    manifests, vector_rows, Bounds, Column, Deletes, Error, Ranges, Room, Table, TableFiles,
+    manifests, vector_rows, Bounds, Column, ColumnType, Deletes, Error, Ranges, Room, Table,
+    TableFiles,
 };
 use wcol_parquet::footer_plan::Plan;
 use wcol_predicate::Predicate;
@@ -19,7 +20,8 @@ use crate::plan::job_plan::{job_sources, take_byte_list, take_bytes, take_u32};
 use crate::plan::physical_plan::no_row_can_pass;
 use crate::plan::query_dispatch::{leaf_columns, parse_sql, unparsed};
 use crate::plan::sql_parser::{
-    inline, names_read, read_filters, subquery, Answer, Ident, Names, Nesting, TableShape,
+    inline, names_read, read_filters, subquery, unnamed_in_trino, Alike, Answer, Ident, Names,
+    Nesting, TableShape,
 };
 use crate::plan::TableFile;
 
@@ -144,6 +146,41 @@ fn ranges_rule_out(test: &Predicate, id: i32, ranges: &Ranges) -> bool {
 pub fn tables_named(sql: &str) -> WcolResult<Vec<&str>> {
     let names = names_read(sql).map_err(unparsed)?;
     Ok(names.into_iter().map(|name| name.0).collect())
+}
+
+/// Which columns of the answer to `sql`, over `tables`, it leaves without a name, if Trino's SQL,
+/// and so Athena's, gives it the same meaning; else what may differ.
+pub fn same_in_trino(
+    sql: &str,
+    tables: &[IcebergTable],
+) -> WcolResult<Result<Vec<usize>, &'static str>> {
+    let columns: Vec<(&str, Alike)> = (tables.iter())
+        .flat_map(|table| &table.columns)
+        .map(|column| (column.name.as_str(), alike(column.column_type)))
+        .collect();
+    unnamed_in_trino(sql, &columns).map_err(unparsed)
+}
+
+fn alike(column_type: ColumnType) -> Alike {
+    match column_type {
+        ColumnType::Int | ColumnType::Long | ColumnType::String | ColumnType::Timestamp => {
+            Alike::Yes
+        }
+        ColumnType::Date => Alike::Date,
+        ColumnType::Double => Alike::Double,
+        // Trino's sum of a FLOAT is one, its average of a DECIMAL is one; the others print otherwise.
+        ColumnType::Boolean
+        | ColumnType::Float
+        | ColumnType::Decimal { .. }
+        | ColumnType::Time
+        | ColumnType::Timestamptz
+        | ColumnType::TimestampNs
+        | ColumnType::TimestamptzNs
+        | ColumnType::Uuid
+        | ColumnType::Fixed(_)
+        | ColumnType::Binary
+        | ColumnType::Other => Alike::No,
+    }
 }
 
 /// What `sql` keeps of the rows of table `name`, of `columns`, each time it reads them

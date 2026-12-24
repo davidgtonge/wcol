@@ -17,7 +17,9 @@ use wcol::native_job::{
 use wcol::run_native::{ReadAt, Source, Threads};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_parquet::{plan_footer, Plan};
-use wcol_plan::plan::iceberg_table::{read_table, IcebergTable, MetadataFile, TableRead};
+use wcol_plan::plan::iceberg_table::{
+    read_table, same_in_trino, IcebergTable, MetadataFile, TableRead,
+};
 use wcol_plan::plan::job::{
     check_table_names, IcebergName, Job, JobRequest, NamedObject, PlannerHints, TableLocation,
 };
@@ -416,6 +418,15 @@ impl Lake {
 }
 
 impl Planned<'_> {
+    /// Which columns of its answer `sql`, its query, leaves without a name; or an error if Athena
+    /// may give another answer.
+    pub fn same_in_athena(&self, sql: &str) -> WcolResult<Vec<usize>> {
+        same_in_trino(sql, &self.request.iceberg)?.map_err(|what| {
+            let why = format!("Athena may read it otherwise: {what}");
+            WcolError::new(ErrorClass::Refused, why)
+        })
+    }
+
     /// The bytes of the tables' files that its first graph may scan: a rough measure of what it
     /// costs, known before it runs. What a step's rows let a later graph skip or read is not.
     pub fn scanned(&self) -> u64 {

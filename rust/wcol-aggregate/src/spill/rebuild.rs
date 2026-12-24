@@ -8,13 +8,13 @@ use crate::agg;
 use crate::machine::{issue, make_room, upserted};
 use crate::run::{self, Next, Segment, Shape};
 use crate::table::{upsert, Batch};
-use crate::{filled, Charge, Error, Io, Reducer, Then};
+use crate::{filled, oom, Charge, Error, Io, Reducer, Then};
 
 /// One move of the rebuild: apply the decoded groups of the block at hand, decode its next
 /// ones, or find the next block, reading the segment's next bytes as it needs and taking the
 /// segment its header links once it is exhausted.
 pub(crate) fn rebuild(r: &mut Reducer) -> Result<(), Error> {
-    let b = rebuilding(r)?;
+    let b = r.rebuild.as_ref().ok_or(NO_REBUILD)?;
     let (block, decoded, next) = (b.cursor.block, b.decoded.1, b.next);
     let (segment, fetched, shape) = (b.segment, b.cursor.fetched, b.shape);
     if block.n > 0 {
@@ -26,7 +26,7 @@ pub(crate) fn rebuild(r: &mut Reducer) -> Result<(), Error> {
             r.charge(Charge::Decode);
             return decode_block(r);
         }
-        let b = rebuilding_mut(r)?;
+        let b = r.rebuild.as_mut().ok_or(NO_REBUILD)?;
         b.cursor.pos += block.len;
         (b.cursor.block, b.decoded, b.next) = (run::Block::default(), (0, 0), 0);
         return Ok(());
@@ -52,7 +52,7 @@ pub(crate) fn rebuild(r: &mut Reducer) -> Result<(), Error> {
                     (b.segment, b.shape) = (previous, None);
                     b.cursor = run::Cursor::default();
                 }
-                None => end_rebuild(r)?,
+                None => end_intake(r)?,
             }
         }
         Next::Corrupt => return Err(Error::CorruptRun(segment.run)),
@@ -61,14 +61,6 @@ pub(crate) fn rebuild(r: &mut Reducer) -> Result<(), Error> {
 }
 
 pub(super) const NO_REBUILD: Error = Error::Internal("no partition to rebuild");
-
-fn rebuilding(r: &Reducer) -> Result<&Rebuild, Error> {
-    r.rebuild.as_ref().ok_or(NO_REBUILD)
-}
-
-fn rebuilding_mut(r: &mut Reducer) -> Result<&mut Rebuild, Error> {
-    r.rebuild.as_mut().ok_or(NO_REBUILD)
-}
 
 /// The read the rebuild issued has filled `len` bytes after the `keep` left unread.
 pub(crate) fn read_done(b: &mut Rebuild, keep: usize, len: usize) {
@@ -89,20 +81,16 @@ pub(crate) fn projected(r: &Reducer, held: usize) -> usize {
     }
 }
 
-/// Every segment of the partition is read: output its groups, or, when it split, spill the
-/// rest of them to its children too.
-fn end_rebuild(r: &mut Reducer) -> Result<(), Error> {
+/// The table has taken every row it will, the streams' or those of the partition being
+/// rebuilt: output its groups, or, when spills split them, spill the rest of them to those
+/// partitions too.
+pub(crate) fn end_intake(r: &mut Reducer) -> Result<(), Error> {
     match (r.target, r.table.is_empty()) {
-        (Some(_), false) => start_spill(r, Then::Finish, None),
-        (Some(_), true) => {
-            next_partition(r);
-            Ok(())
-        }
-        (None, _) => {
-            output_table(r);
-            Ok(())
-        }
+        (Some(_), false) => return start_spill(r, Then::Finish, None),
+        (Some(_), true) => next_partition(r),
+        (None, _) => output_table(r),
     }
+    Ok(())
 }
 
 /// Read the segment's next bytes into the read buffer, after those still unread: take the
@@ -118,7 +106,7 @@ fn read_segment(r: &mut Reducer) -> Result<(), Error> {
     // A kept block taken as the buffer holds its own length: the host fills a whole one.
     if r.ws.read.len() < r.config.io_bytes {
         r.ws.read = Box::default();
-        r.ws.read = filled(r.config.io_bytes, 0).map_err(|_| Error::OutOfMemory)?;
+        r.ws.read = filled(r.config.io_bytes, 0).map_err(oom)?;
     }
     let b = r.rebuild.as_ref().ok_or(NO_REBUILD)?;
     let (keep, len) = run::refill(&mut r.ws.read, b.cursor, segment.bytes);
@@ -199,7 +187,7 @@ fn decode_block(r: &mut Reducer) -> Result<(), Error> {
 /// input frame's rows are.
 fn apply_block(r: &mut Reducer) -> Result<(), Error> {
     let rw = r.dims.row_words;
-    let b = rebuilding(r)?;
+    let b = r.rebuild.as_ref().ok_or(NO_REBUILD)?;
     let shape = b.shape.ok_or(Error::Internal("a block of no segment"))?;
     let (cursor, (start, end)) = (b.cursor, b.decoded);
     let (from, to, n) = (b.next - start, end - start, cursor.block.n);
@@ -216,7 +204,7 @@ fn apply_block(r: &mut Reducer) -> Result<(), Error> {
     let consumed = upsert(&mut r.table, batch, &mut ws.ids);
     let consumed = consumed.map_err(Error::Aggregate)?;
     let applied = upserted(r, consumed, before, to - from)?;
-    rebuilding_mut(r)?.next += applied;
+    r.rebuild.as_mut().ok_or(NO_REBUILD)?.next += applied;
     make_room(r, consumed)
 }
 

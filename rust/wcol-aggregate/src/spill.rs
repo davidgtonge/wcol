@@ -11,7 +11,7 @@
 //! Once the streams end, the resident groups spill too, and each partition is rebuilt in the
 //! emptied table, one at a time: its segments read back a block at a time through one buffer,
 //! their groups upserted as an input frame's are, with the hashes they carry, and the table
-//! output as one that never spilled is ([`output_table`]). Every group of a partition is
+//! output as one that never spilled is ([`output::output_table`]). Every group of a partition is
 //! complete, its every spill being in that partition, so each group is output once. A table
 //! that appended rows ([`crate::bypass`]) holds a key in several groups, which spill to the
 //! same partition and so combine in its rebuild, which always finds groups by key.
@@ -71,7 +71,7 @@ use crate::pack::MAX_FIXED;
 use crate::run::{self, Segment, Shape};
 use crate::schema::{group_hash, Keys, Schema};
 use crate::table::{clear, upsert, Batch, Consumed, Find, GroupTable, Part};
-use crate::{filled, Charge, Config, Error, Growth, Io, Phase, Reducer, Run, Then};
+use crate::{filled, oom, Charge, Config, Error, Growth, Io, Phase, Reducer, Run, Then};
 
 mod blocks;
 mod output;
@@ -81,8 +81,8 @@ mod stats;
 pub(crate) use blocks::{block_budget, blocks_bytes, unused_grant, Blocks};
 use blocks::{keep, place, Place};
 use output::hold;
-pub(crate) use output::{fold, output_table, send};
-pub(crate) use rebuild::{projected, read_done, rebuild};
+pub(crate) use output::{fold, send};
+pub(crate) use rebuild::{end_intake, projected, read_done, rebuild};
 pub use stats::{SpillStats, Volume};
 
 /// Partitions a spill splits groups into: one a value of a digit.
@@ -251,13 +251,11 @@ pub(crate) fn start_spill(r: &mut Reducer, then: Then, widen: Option<Widen>) -> 
     // a reducer that never spills never holds them.
     if r.ws.spill.is_empty() {
         let room = room(&r.config);
-        r.ws.spill = filled(r.config.io_bytes, 0).map_err(|_| Error::OutOfMemory)?;
-        r.ws.encoded = filled(run::zip_bytes(room), 0).map_err(|_| Error::OutOfMemory)?;
-        r.ws.decoded = filled(room, 0).map_err(|_| Error::OutOfMemory)?;
+        r.ws.spill = filled(r.config.io_bytes, 0).map_err(oom)?;
+        r.ws.encoded = filled(run::zip_bytes(room), 0).map_err(oom)?;
+        r.ws.decoded = filled(room, 0).map_err(oom)?;
         let most = most_partitions(&r.config.schema);
-        r.partitions
-            .try_reserve_exact(most)
-            .map_err(|_| Error::OutOfMemory)?;
+        r.partitions.try_reserve_exact(most).map_err(oom)?;
     }
     r.charge(Charge::Finalize);
     let split = match r.target {
@@ -545,7 +543,7 @@ pub(crate) fn sealed(
 /// Rebuild the next partition that holds segments, the last created first, so that a split
 /// partition's children come before the partitions after it, from its newest segment; once
 /// none is left, close.
-pub(crate) fn next_partition(r: &mut Reducer) {
+fn next_partition(r: &mut Reducer) {
     if let Some(target) = r.target.take() {
         settle_folds(r, target);
     }

@@ -20,7 +20,7 @@ use crate::{Charge, Error, Group, Io, Phase, Reducer};
 /// partition's. Pairs fold into their groups first ([`fold`]). Groups go in table order,
 /// straight from the table, those a HAVING drops gone and a rank having cut them first without
 /// sorting them all, or a cut to any to the first it still owes.
-pub(crate) fn output_table(r: &mut Reducer) {
+pub(super) fn output_table(r: &mut Reducer) {
     match r.config.schema.pairs() {
         true => r.phase = Phase::Folding,
         false => output_groups(r),
@@ -83,17 +83,14 @@ pub(crate) fn fold(r: &mut Reducer) -> Result<(), Error> {
     let groups = table::group_pairs(t, s, &mut ws.order);
     if groups == 1 {
         fold_one(r)?;
-        return match r.fold {
-            Fold::Continues => {
-                output_done(r);
-                Ok(())
-            }
+        match r.fold {
+            Fold::Continues => output_done(r),
             Fold::Ends => {
                 unfold_carried(r)?;
                 output_groups(r);
-                Ok(())
             }
-        };
+        }
+        return Ok(());
     }
     if r.fold == Fold::Continues || r.carried.is_some() {
         return Err(Error::Internal("pairs split by their hash hold two groups"));

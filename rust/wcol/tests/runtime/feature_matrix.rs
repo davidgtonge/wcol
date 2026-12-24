@@ -54,9 +54,13 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "aggregates WCOL lacks, and SUM or AVG of DISTINCT",
         &[
-            "A22", "A23", "A24", "A27", "A28", "A29", "A30", "A31", "A32", "A33", "A34", "A35",
-            "A46", "A47", "A51", "S18",
+            "A22", "A23", "A24", "A27", "A28", "A29", "A30", "A33", "A34", "A35", "A46", "A47",
+            "A51", "S18",
         ],
+    ),
+    (
+        "a spread (STDDEV and its like) over a window, or of distinct values",
+        &["A632", "A633"],
     ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),
     (

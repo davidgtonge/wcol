@@ -73,7 +73,7 @@ Runs:
 
 Refused:
 
-- `NTILE`, `NTH_VALUE`, `PERCENT_RANK` and `CUME_DIST`.
+- `NTILE`, `NTH_VALUE`, `PERCENT_RANK` and `CUME_DIST`, and `STDDEV`, `VARIANCE`, `COVAR` and `CORR` over a window.
 - `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `MIN` and `MAX` of a text; `SUM` and `AVG` of a `DECIMAL`.
 - `DISTINCT`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames and the `WINDOW` clause.
 - A window in `WHERE`: write `QUALIFY`.
@@ -85,6 +85,7 @@ Refused:
 Runs:
 
 - Any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `COUNT(DISTINCT x)`, and, of numbers, `APPROX_COUNT_DISTINCT`. In the browser, `COUNT(DISTINCT x)` of one column a query.
+- `STDDEV`, `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE`, `VAR_SAMP`, `VAR_POP`, `COVAR_SAMP`, `COVAR_POP` and `CORR` of numbers, computed in `DOUBLE`.
 - Each of these with a `FILTER (WHERE …)`.
 - `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` of at most 32 sets, and `GROUPING(k)`. WCOL reads the table once for each set.
@@ -94,8 +95,8 @@ NULLs sort last, with `DESC` too, unless `NULLS FIRST` says otherwise. Rows that
 
 Refused:
 
-- Every other aggregate, such as `MEDIAN`, `STDDEV`, `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`.
-- `SUM(DISTINCT x)`, `AVG(DISTINCT x)` and `COUNT(DISTINCT (a, b))`.
+- Every other aggregate, such as `MEDIAN`, `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`.
+- `SUM(DISTINCT x)`, `AVG(DISTINCT x)`, `STDDEV(DISTINCT x)` and `COUNT(DISTINCT (a, b))`.
 - `GROUP BY ALL` and `DISTINCT ON`.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` by a `BOOLEAN`, or by a column that `SELECT` writes in another case.
 - `ORDER BY ALL`.

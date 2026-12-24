@@ -1,5 +1,5 @@
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
-use wcol_data::{DictEntries, DictRef, DictionaryValues, IntValues};
+use wcol_data::{DictEntries, DictRef, DictionaryValues, FloatValues, IntValues};
 
 use super::*;
 use crate::kernels::compute::tests::{limits, strings, text_column, Rng};
@@ -105,6 +105,50 @@ fn parts_join_as_duckdb_writes_them() {
         [None, s("/-7/x10"), None, None, s("/-2147483648/x-1")]
     );
     assert_eq!(digits, [None, s("-7"), None, None, s("-2147483648")]);
+}
+
+/// Two floats, plain or a dictionary's, are the 16 bytes a codeviation reads, NULL where either
+/// is.
+#[test]
+fn a_pair_of_floats_joins_by_its_bytes() {
+    let entries = [0f64, 0.1].map(f64::to_le_bytes).concat();
+    let doubles = DictionaryValues {
+        scope: 0,
+        column: 1,
+        entries: DictEntries::Double(entries.into()),
+    };
+    let columns = [
+        WcolColumn::F64 {
+            column: 0,
+            values: FloatValues::F32(&[1.5, -0.0, 3.0]),
+            nulls: &[1, 1, 0],
+        },
+        WcolColumn::DictId {
+            column: 1,
+            ids: &[1, 0, 1],
+            nulls: &[1, 1, 1],
+            dictionary: DictRef::Shared(&doubles),
+        },
+    ];
+    let batch = WcolBatch {
+        row_count: 3,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let pair = Computed {
+        id: 4,
+        expr: ColumnExpr::Concat { parts: vec![0, 1] },
+    };
+    let mut computing = Computing::open(&[pair], &catalog(), |id| id < 4, limits(3)).unwrap();
+    computing.fill(&batch, None).unwrap();
+    let written = computing.with(&batch, |lent| {
+        let WcolColumn::Utf8 { bytes, nulls, .. } = lent.columns[2] else {
+            panic!("pairs are text");
+        };
+        Ok((bytes[..32].to_vec(), nulls.to_vec()))
+    });
+    let pairs = [1.5, 0.1, -0.0, 0.0].map(f64::to_le_bytes).concat();
+    assert_eq!(written.unwrap(), (pairs, vec![1, 1, 0]));
 }
 
 /// An integer's digits are Rust's, which DuckDB's are too.

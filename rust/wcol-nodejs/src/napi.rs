@@ -41,8 +41,9 @@ impl From<&str> for Js {
     }
 }
 
-/// Numbers an `ArrayBuffer` can hold: a vector of plain values.
-pub trait Numbers: Send {
+/// Numbers an `ArrayBuffer` can hold: a vector of plain values. `Any`, so that a test can read
+/// them back as the vector they are.
+pub trait Numbers: Send + Any {
     /// Where its values are, which stays so while it lives, and how many bytes they take.
     fn span(&mut self) -> (*mut c_void, usize);
 }
@@ -62,6 +63,32 @@ macro_rules! numbers {
     )*};
 }
 numbers!(u8, i32, u32, i64, f64);
+
+/// What a test reads back of a value, which is the wrong test if the value is another.
+#[cfg(test)]
+impl Js {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            _ => panic!("not a text"),
+        }
+    }
+
+    pub fn number(&self) -> f64 {
+        match self {
+            Self::Number(number) => *number,
+            _ => panic!("not a number"),
+        }
+    }
+
+    pub fn numbers<T: 'static>(&self) -> &[T] {
+        let Self::Numbers(numbers) = self else {
+            panic!("not numbers");
+        };
+        let numbers: &dyn Any = numbers.as_ref();
+        numbers.downcast_ref::<Vec<T>>().expect("numbers of T")
+    }
+}
 
 /// An exported function.
 pub type Function = fn(&Call) -> Result<Js, String>;

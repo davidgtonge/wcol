@@ -132,6 +132,15 @@ jobs:
         run: |
           . "$RUNNER_TEMP/with/bin/activate"
           mypy --strict --python-version 3.10 python/wcol python/tests/typed.py
+      # What the extension decides without Python, tested where it is decided. The test links
+      # Python, which `cargo test --workspace` in CI's own workflow has none to link.
+      - name: Unit tests of the extension
+        if: ${{ !cancelled() && matrix.platform == 'linux-x64' }}
+        working-directory: rust
+        run: |
+          libraries=$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
+          export LD_LIBRARY_PATH="$libraries${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cargo test --locked -p wcol-python --lib
       - name: On glibc 2.28
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |

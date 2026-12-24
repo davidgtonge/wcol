@@ -100,31 +100,31 @@ impl Input {
     pub fn lent<'s, 'v>(
         &'s self,
         views: &'v mut Vec<WcolColumn<'s>>,
-    ) -> Result<Option<Lent<'v>>, String> {
+    ) -> WcolResult<Option<Lent<'v>>> {
         either!(self, scan => scan.lent(views))
     }
 
-    pub fn answer_claim(&mut self, ticket: u32, bytes: &[u8]) -> Result<(), String> {
+    pub fn answer_claim(&mut self, ticket: u32, bytes: &[u8]) -> WcolResult<()> {
         either!(self, scan => scan.answer_claim(ticket, bytes))
     }
 
-    pub fn room(&mut self, ticket: u32) -> Result<&mut [u8], String> {
+    pub fn room(&mut self, ticket: u32) -> WcolResult<&mut [u8]> {
         either!(self, scan => scan.room(ticket))
     }
 
-    pub fn landed(&mut self, ticket: u32, len: usize) -> Result<(), String> {
+    pub fn landed(&mut self, ticket: u32, len: usize) -> WcolResult<()> {
         either!(self, scan => scan.landed(ticket, len))
     }
 
-    pub fn lend(&mut self, ticket: u32) -> Result<Box<[u8]>, String> {
+    pub fn lend(&mut self, ticket: u32) -> WcolResult<Box<[u8]>> {
         either!(self, scan => scan.lend(ticket))
     }
 
-    pub fn give_back(&mut self, ticket: u32, buf: Box<[u8]>, len: usize) -> Result<(), String> {
+    pub fn give_back(&mut self, ticket: u32, buf: Box<[u8]>, len: usize) -> WcolResult<()> {
         either!(self, scan => scan.give_back(ticket, buf, len))
     }
 
-    pub fn cancel_read(&mut self, ticket: u32) -> Result<(), String> {
+    pub fn cancel_read(&mut self, ticket: u32) -> WcolResult<()> {
         either!(self, scan => scan.cancel_read(ticket))
     }
 }

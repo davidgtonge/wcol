@@ -22,6 +22,7 @@ use crate::kernels::window::{add_windows, cut, shared_partition, window_row_byte
 use crate::program::types::Window;
 use crate::tasks::finalise::coordinator::export_sink_columns;
 use crate::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_data::error::WcolResult;
 use wcol_data::OwnedWcolBatch;
 
 use super::task::FinaliseError;
@@ -120,7 +121,6 @@ impl Tail {
         streamed: bool,
         slot_bytes: usize,
     ) -> Result<Self, FinaliseError> {
-        let failed = FinaliseError::tail;
         let mut tail = Self {
             whole: Vec::new(),
             steps: Vec::with_capacity(steps.len()),
@@ -133,7 +133,7 @@ impl Tail {
         for step in steps {
             match step {
                 CoordinatorStep::Project(columns) => tail.steps.push(Step::Project(
-                    ProjectOp::from_columns(columns.clone()).map_err(failed)?,
+                    ProjectOp::from_columns(columns.clone()).map_err(FinaliseError::tail)?,
                 )),
                 CoordinatorStep::Sort(_)
                 | CoordinatorStep::Window(_)
@@ -154,7 +154,8 @@ impl Tail {
                 }
                 CoordinatorStep::Sort(keys) => {
                     let keys = keys.iter().map(RowSortKey::of).collect::<Result<_, _>>();
-                    tail.whole.push(WholeStep::Sort(keys.map_err(failed)?));
+                    tail.whole
+                        .push(WholeStep::Sort(keys.map_err(FinaliseError::tail)?));
                 }
                 CoordinatorStep::Window(windows) => {
                     tail.whole.push(WholeStep::Window(windows.clone()));
@@ -178,8 +179,8 @@ impl Tail {
                     ));
                 }
                 CoordinatorStep::Parquet { format, columns } => {
-                    tail.sink =
-                        RowSink::parquet(export_sink_columns(columns), *format).map_err(failed)?;
+                    tail.sink = RowSink::parquet(export_sink_columns(columns), *format)
+                        .map_err(FinaliseError::tail)?;
                 }
                 #[cfg(feature = "coordinator")]
                 CoordinatorStep::Json { columns, row_cap } => {
@@ -325,7 +326,7 @@ impl Tail {
     }
 
     /// Every row of `held`, the whole steps done.
-    fn run_whole(&self, held: Vec<OwnedWcolBatch>) -> Result<GatheredRows, String> {
+    fn run_whole(&self, held: Vec<OwnedWcolBatch>) -> WcolResult<GatheredRows> {
         let mut rows = match self.whole.first() {
             // Even with nothing held: every row it names must have been read back.
             Some(WholeStep::RowsById { row_id, ids }) => GatheredRows::by_id(held, *row_id, ids),
@@ -353,11 +354,11 @@ impl Tail {
 
 impl Step {
     /// The rows of `batch` that go on.
-    fn take(&mut self, batch: OwnedWcolBatch) -> Result<OwnedWcolBatch, String> {
+    fn take(&mut self, batch: OwnedWcolBatch) -> WcolResult<OwnedWcolBatch> {
         match self {
             Step::Project(project) => {
                 let mut columns = Vec::new();
-                project.project(&batch.view_with(&mut columns), None)
+                Ok(project.project(&batch.view_with(&mut columns), None)?)
             }
             Step::Limit { skip, fetch } => limit(batch, skip, fetch),
         }
@@ -370,7 +371,7 @@ fn limit(
     batch: OwnedWcolBatch,
     skip: &mut u64,
     fetch: &mut Option<u64>,
-) -> Result<OwnedWcolBatch, String> {
+) -> WcolResult<OwnedWcolBatch> {
     let n = batch.row_count();
     let start = usize::try_from(*skip).unwrap_or(n).min(n);
     let end = fetch

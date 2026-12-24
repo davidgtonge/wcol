@@ -126,7 +126,7 @@ pub fn encode_grow(plan: GrowPlan) -> Vec<u8> {
         .collect()
 }
 
-pub fn decode_grow(payload: &[u8]) -> Result<GrowPlan, String> {
+pub fn decode_grow(payload: &[u8]) -> WcolResult<GrowPlan> {
     let word = |at: usize| {
         payload
             .get(at..at + 8)
@@ -141,7 +141,7 @@ pub fn decode_grow(payload: &[u8]) -> Result<GrowPlan, String> {
                 or_spill_rows: or_spill_rows == 1,
             })
         }
-        _ => Err(format!("a growth plan of {} bytes, not 17", payload.len())),
+        _ => Err(format!("a growth plan of {} bytes, not 17", payload.len()).into()),
     }
 }
 
@@ -208,7 +208,7 @@ pub struct RunReadPlan {
     pub length: u32,
 }
 
-pub fn decode_run_put_open(payload: &[u8]) -> Result<RunPutPlan, String> {
+pub fn decode_run_put_open(payload: &[u8]) -> WcolResult<RunPutPlan> {
     if payload.len() < 4 + RUN_PUT_TRAILER {
         return Err("run put open payload truncated".into());
     }
@@ -229,7 +229,7 @@ pub fn decode_run_put_open(payload: &[u8]) -> Result<RunPutPlan, String> {
     })
 }
 
-pub fn encode_run_put_open(plan: &RunPutPlan) -> Result<Vec<u8>, String> {
+pub fn encode_run_put_open(plan: &RunPutPlan) -> WcolResult<Vec<u8>> {
     let key = plan.object_key.as_bytes();
     if key.len() > u32::MAX as usize {
         return Err("run put key too long".into());
@@ -244,7 +244,7 @@ pub fn encode_run_put_open(plan: &RunPutPlan) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-pub fn decode_run_read_open(payload: &[u8]) -> Result<RunReadPlan, String> {
+pub fn decode_run_read_open(payload: &[u8]) -> WcolResult<RunReadPlan> {
     if payload.len() < 20 {
         return Err("run read open payload truncated".into());
     }
@@ -267,7 +267,7 @@ pub fn decode_run_read_open(payload: &[u8]) -> Result<RunReadPlan, String> {
     })
 }
 
-pub fn encode_run_read_open(plan: &RunReadPlan) -> Result<Vec<u8>, String> {
+pub fn encode_run_read_open(plan: &RunReadPlan) -> WcolResult<Vec<u8>> {
     let key = plan.object_key.as_bytes();
     if key.len() > u32::MAX as usize {
         return Err("run read key too long".into());

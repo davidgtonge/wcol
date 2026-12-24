@@ -187,8 +187,7 @@ impl Spill {
             until,
             offset,
             length: u32::try_from(len).map_err(|_| WcolError::from("run read over 4 GiB"))?,
-        })
-        .map_err(WcolError::from)?;
+        })?;
         self.expose(SPILL_OP_RUN_READ, plan, Then::Filled);
         Ok(())
     }
@@ -251,8 +250,7 @@ impl Spill {
             byte_length: len as u64,
             // Only R2 metadata, and the reducer does not count a run's records.
             record_count: 0,
-        })
-        .map_err(WcolError::from)?;
+        })?;
         self.expose(SPILL_OP_RUN_PUT, plan, then);
         Ok(())
     }

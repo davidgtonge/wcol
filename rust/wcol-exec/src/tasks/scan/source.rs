@@ -493,7 +493,7 @@ impl ParquetScan {
                     self.asked = None;
                     Event::NoMoreRowGroups
                 }
-                Some(Answer::Claim) => return Ok(self.claim()?),
+                Some(Answer::Claim) => return self.claim(),
                 Some(Answer::Hold) | None => Event::Poll,
             },
         };
@@ -584,7 +584,7 @@ impl ParquetScan {
     pub fn lent<'s, 'v>(
         &'s self,
         views: &'v mut Vec<WcolColumn<'s>>,
-    ) -> Result<Option<Lent<'v>>, String> {
+    ) -> WcolResult<Option<Lent<'v>>> {
         let Some(batch) = self.scanner.lent() else {
             return Ok(None);
         };
@@ -609,7 +609,7 @@ impl ParquetScan {
         self.answer()
     }
 
-    fn claim(&mut self) -> Result<Next<'static>, String> {
+    fn claim(&mut self) -> WcolResult<Next<'static>> {
         let claims = self.claims.as_mut().ok_or("a claim without claims")?;
         Ok(claims.ask())
     }
@@ -617,7 +617,7 @@ impl ParquetScan {
     /// Where the host writes read `ticket`'s next bytes: the rest of the read's own buffer, so
     /// nothing is copied after the host's write (copy 1). [`Self::landed`] says how many it
     /// wrote. The buffer stays the read's until then, so the host may step in between.
-    pub fn room(&mut self, ticket: u32) -> Result<&mut [u8], String> {
+    pub fn room(&mut self, ticket: u32) -> WcolResult<&mut [u8]> {
         let (op, filled) = self.reads[self.read_at(ticket)?];
         let buffer = self
             .scanner
@@ -628,21 +628,22 @@ impl ParquetScan {
 
     /// Lend read `ticket`'s buffer to a host that reads its bytes into the buffer's start, on
     /// any thread, so nothing is copied after the read: [`Self::give_back`] returns it.
-    pub fn lend(&mut self, ticket: u32) -> Result<Box<[u8]>, String> {
+    pub fn lend(&mut self, ticket: u32) -> WcolResult<Box<[u8]>> {
         match self.reads[self.read_at(ticket)?] {
             (op, 0) => self
                 .scanner
                 .lend(op)
-                .ok_or_else(|| format!("read ticket {ticket}'s buffer is lent already")),
+                .ok_or_else(|| format!("read ticket {ticket}'s buffer is lent already").into()),
             (_, filled) => Err(format!(
                 "read ticket {ticket} is {filled} bytes filled: only a whole read is lent"
-            )),
+            )
+            .into()),
         }
     }
 
     /// The host read `len` of `ticket`'s bytes into the start of `buf`, which [`Self::lend`]
     /// lent.
-    pub fn give_back(&mut self, ticket: u32, buf: Box<[u8]>, len: usize) -> Result<(), String> {
+    pub fn give_back(&mut self, ticket: u32, buf: Box<[u8]>, len: usize) -> WcolResult<()> {
         let (op, _) = self.reads[self.read_at(ticket)?];
         self.scanner
             .give_back(op, buf)
@@ -652,7 +653,7 @@ impl ParquetScan {
 
     /// The host wrote the next `len` of `ticket`'s bytes at the start of [`Self::room`]. The
     /// read is done once its buffer is full.
-    pub fn landed(&mut self, ticket: u32, len: usize) -> Result<(), String> {
+    pub fn landed(&mut self, ticket: u32, len: usize) -> WcolResult<()> {
         let at = self.read_at(ticket)?;
         let (op, filled) = self.reads[at];
         let size = self
@@ -662,7 +663,8 @@ impl ParquetScan {
         if filled + len > size {
             return Err(format!(
                 "read ticket {ticket} gave {len} bytes past {filled} of a {size}-byte read"
-            ));
+            )
+            .into());
         }
         if filled + len == size {
             self.reads.swap_remove(at);
@@ -674,7 +676,7 @@ impl ParquetScan {
     }
 
     /// The host gave up on `ticket`: a claim is asked again, and a read fails the scan.
-    pub fn cancel_read(&mut self, ticket: u32) -> Result<(), String> {
+    pub fn cancel_read(&mut self, ticket: u32) -> WcolResult<()> {
         if CLAIM_TICKETS.contains(&ticket) {
             let claims = self
                 .claims
@@ -688,15 +690,15 @@ impl ParquetScan {
         Ok(())
     }
 
-    fn read_at(&self, ticket: u32) -> Result<usize, String> {
+    fn read_at(&self, ticket: u32) -> WcolResult<usize> {
         self.reads
             .iter()
             .position(|&(op, _)| read_ticket(op) == ticket)
-            .ok_or_else(|| format!("unknown read ticket {ticket}"))
+            .ok_or_else(|| format!("unknown read ticket {ticket}").into())
     }
 
     /// The host's answer to claim `ticket`: a unit's id, or [`NO_UNIT`], in 4 bytes.
-    pub fn answer_claim(&mut self, ticket: u32, bytes: &[u8]) -> Result<(), String> {
+    pub fn answer_claim(&mut self, ticket: u32, bytes: &[u8]) -> WcolResult<()> {
         let claims = self
             .claims
             .as_mut()
@@ -716,7 +718,7 @@ pub(super) fn more(claims: Option<&Claims>) -> More {
 }
 
 /// The numbers of `row_groups` in the one object they are in, as claim units name them.
-fn of_one_object(row_groups: &[RowGroupAt]) -> Result<Vec<u32>, String> {
+fn of_one_object(row_groups: &[RowGroupAt]) -> WcolResult<Vec<u32>> {
     if (row_groups.windows(2)).any(|two| two[0].source != two[1].source) {
         return Err("a scan of several objects claims units".into());
     }
@@ -725,7 +727,7 @@ fn of_one_object(row_groups: &[RowGroupAt]) -> Result<Vec<u32>, String> {
 
 impl Claims {
     /// `units` by the place in `members` of each row group or split they name.
-    pub(super) fn new(units: &[ClaimUnit], members: &[u32]) -> Result<Self, String> {
+    pub(super) fn new(units: &[ClaimUnit], members: &[u32]) -> WcolResult<Self> {
         let index: BTreeMap<u32, usize> = members
             .iter()
             .enumerate()
@@ -743,12 +745,13 @@ impl Claims {
                                 "claim unit {} names row group {group} this scan has no plan for",
                                 unit.id
                             )
+                            .into()
                         })
                     })
-                    .collect::<Result<Vec<_>, String>>()?;
+                    .collect::<WcolResult<Vec<_>>>()?;
                 Ok((unit.id, groups))
             })
-            .collect::<Result<_, String>>()?;
+            .collect::<WcolResult<_>>()?;
         Ok(Self {
             units,
             asking: None,
@@ -775,9 +778,9 @@ impl Claims {
     }
 
     /// The host gave up on claim `ticket`, which may be asked again.
-    pub(super) fn cancel(&mut self, ticket: u32) -> Result<(), String> {
+    pub(super) fn cancel(&mut self, ticket: u32) -> WcolResult<()> {
         if self.asking != Some(ticket) {
-            return Err(format!("unknown claim ticket {ticket}"));
+            return Err(format!("unknown claim ticket {ticket}").into());
         }
         self.asking = None;
         Ok(())
@@ -785,7 +788,7 @@ impl Claims {
 
     /// The host's answer to claim `ticket`: a unit's row groups, by footer index, or none when
     /// no unit is left.
-    pub(super) fn answer(&mut self, ticket: u32, bytes: &[u8]) -> Result<Vec<usize>, String> {
+    pub(super) fn answer(&mut self, ticket: u32, bytes: &[u8]) -> WcolResult<Vec<usize>> {
         self.cancel(ticket)?;
         let id = u32::from_le_bytes(
             bytes
@@ -797,15 +800,15 @@ impl Claims {
             self.units.clear();
             return Ok(Vec::new());
         }
-        self.units
-            .remove(&id)
-            .ok_or_else(|| format!("unit {id} is not in this scan's plan, or was given twice"))
+        self.units.remove(&id).ok_or_else(|| {
+            format!("unit {id} is not in this scan's plan, or was given twice").into()
+        })
     }
 }
 
 /// What `batch`, newly lent, needs besides the scanner's: copies of its row group's
 /// dictionaries, when the scan copies them and the row group is new, and its row ids.
-fn begin(batch: &Batch<'_>, lending: &mut Lending) -> Result<(), String> {
+fn begin(batch: &Batch<'_>, lending: &mut Lending) -> WcolResult<()> {
     let Lending {
         columns,
         row_groups,
@@ -866,7 +869,7 @@ fn lend<'s, 'v>(
     batch: Batch<'s>,
     lending: &'s Lending,
     views: &'v mut Vec<WcolColumn<'s>>,
-) -> Result<WcolBatch<'v>, String> {
+) -> WcolResult<WcolBatch<'v>> {
     let Lending {
         columns,
         copies,

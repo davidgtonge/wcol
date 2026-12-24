@@ -29,7 +29,7 @@ unchanged.
 
 | Decision | Status | Code and tests |
 | --- | --- | --- |
-| 1. Schedule tasks, not operators | Implemented, tested | `Task::run_until_blocked` steps one `StreamPoolSession` (`wcol/src/run_native/mod.rs`); every job test runs whole tasks |
+| 1. Schedule tasks, not operators | Implemented, tested | `Task::run_until_blocked` steps one `StreamPoolSession` (`wcol/src/run_native/task.rs`); every job test runs whole tasks |
 | 2. One runner, two executors | Implemented, tested | `run_native(exec, sources, Executor, budget, sink)`: `Executor::Single(Order)` (`single.rs`) and `Executor::Threads(Threads)` (`threads.rs`) drive the same `Task::run_until_blocked` through the `Host` trait; `executors()` in `wcol/tests/common/jobs.rs` |
 | 3. Run until blocked, one mutex | Implemented, tested | `threads.rs`: one `Mutex<State>`, a worker takes `Box<Task>` out of `State::tasks`; the park rule in `run_until_blocked`; `NativeError::Stalled` (`tests.rs`, `a_stalled_graph_fails_with_each_tasks_wait`). Fairness measured as idle and lock wait (stage 4); no reservation, affinity or slices |
 | 4. Edges move two buffers | Implemented, tested | `edge.rs` (`edge`, `Out::moves`, `In::moves`, `Item`); pool calls `output_take`, `output_give`, `input_give`, `input_take` (`wcol-exec/src/stream_pool/mod.rs`); `edge/tests.rs` |
@@ -222,8 +222,8 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
 - **A stalled graph is an error, not a hang.** If every unfinished task is idle, the ready queue
   is empty, and no I/O or completion is outstanding, nothing can wake anything. The host fails
   the job with a typed `Stalled` error naming each task's wait reason. Both executors check this.
-- **`STEP_WORK` starts at Workers' 100** (`run_native::STEP_WORK`).
-- **Built** in `Task::run_until_blocked` (`wcol/src/run_native/mod.rs`) for both executors:
+- **`STEP_WORK` starts at Workers' 100** (`run_native/task.rs`, `STEP_WORK`).
+- **Built** in `Task::run_until_blocked` (`wcol/src/run_native/task.rs`) for both executors:
   the wait reasons are `Wait`, and the stall check is `NativeError::Stalled`, tested by
   `a_stalled_graph_fails_with_each_tasks_wait` and `run_native_fails_a_graph_missing_a_producer`.
 - **Fairness is measured, not assumed.** Bounded ports give backpressure, not fairness. A scan
@@ -559,7 +559,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   planned target. Which floor each kind declares is decided with stage 6.
 - **The host has one budget,** given or detected. Before opening any task, it sums each task's
   floor once, as the task's own sum gives it, with its session's own structures, a constant
-  and an amount a port (`run_native::floor`, `SESSION_BYTES`, `PORT_BYTES`):
+  and an amount a port (`run_native/floors.rs`: `floor`, `SESSION_BYTES`, `PORT_BYTES`):
   - a reducer: `reduce::task_bytes`, its buffers with its table at its opening size, its spill
     block and read buffer (`Reducer::floor_bytes`), 512 KiB at today's 256 KiB blocks, and its
     port slots; natively no part buffer (stage 5's `RunParts::Any`), which on R2 is 5 MiB a
@@ -818,7 +818,7 @@ row on the subsets, the worst spiller) is the case to measure first.
        (`Reducer::growth_bytes`). A target buys a table of a quarter of it and blocks of the
        rest, at most three tables' worth (`reduce::config::split`, `TABLE_PART`; step 5 of the
        partitioned spill, 2026-12-14). The program's spill target is lowered to that target,
-       and that program's floor is counted again (`run_native::reserve`). A share too small
+       and that program's floor is counted again (`run_native/floors.rs`, `reserve`). A share too small
        for the least target (64 KiB) gets the least target, deliberately: its growth past the
        share is granted only from what the pool has free, and a refused growth spills.
      - **A move is not in the share.** Its old buffer is held only from the `Grow` answer to the

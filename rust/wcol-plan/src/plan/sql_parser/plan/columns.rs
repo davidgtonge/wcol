@@ -1,13 +1,12 @@
 //! The columns a query reads, and those the scan computes from them.
 
-use super::case::{coalesce, null_if};
+use super::case::null_if;
 use super::literal::expr_to_literal;
 use super::{scaled, Column, NumberKind, PlanError, TYPED};
 use crate::plan::sql_parser::lower::same_name;
 use crate::plan::sql_parser::{BinOp, Expr, Ident, Number};
 use wcol_data::catalog::{ColumnKind, TimeUnit};
-use wcol_exec::kernels::compute::Replace;
-use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, TextMap, Type, Value};
+use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type, Value};
 use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::Literal;
 
@@ -47,166 +46,96 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// The column `expr` is: a table column, or the column computing it, added if new.
     pub(super) fn resolve(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
-        if let Expr::Number(number @ Number::Scaled { .. }) = expr {
-            let (units, scale) = number.scaled().ok_or(scaled::PAST)?;
-            return self.add_scaled(ColumnExpr::Constant(Value::Int(units)), Some(scale));
+        if let Some(constant) = self.number_literal(expr)? {
+            return Ok(constant);
         }
-        // A negated literal is the literal: `-1` is no arithmetic on a constant column. A
-        // float is DuckDB's DOUBLE; DuckDB reads one written with a point as a DECIMAL, which
-        // agrees with it to about 15 digits.
-        match (expr, expr_to_literal(expr)) {
-            (Expr::Binary { .. }, Some(Literal::Int(value))) => {
-                return self.resolve(&Expr::Int(value))
-            }
-            (Expr::Binary { .. } | Expr::Number(_), Some(Literal::Float(bits))) => {
-                return match f64::from_bits(bits).is_finite() {
-                    true => self.add(ColumnExpr::Constant(Value::Float(bits))),
-                    false => Err(PlanError::Unsupported("a number past DOUBLE's range")),
-                };
-            }
-            _ => {}
-        }
-        let computed = match expr {
-            Expr::Ident(_) | Expr::Qualified { .. } => return column_id(expr, self.table),
-            Expr::Int(value) => ColumnExpr::Constant(Value::Int(*value)),
-            Expr::Str(text) => ColumnExpr::Constant(Value::Text(text.to_string())),
-            Expr::Binary { op, left, right } => {
-                let op = match op {
-                    BinOp::Add => ArithOp::Add,
-                    BinOp::Sub => ArithOp::Sub,
-                    BinOp::Mul => ArithOp::Mul,
-                    BinOp::Div => ArithOp::Div,
-                    BinOp::Rem => ArithOp::Rem,
-                    BinOp::Concat => return self.concat(expr),
-                };
-                if op == ArithOp::Rem && self.jumping([&**left, &**right])? == NumberKind::Decimal {
-                    // By 0 it is NULL, of a DECIMAL held in a double too, not the double's NaN.
-                    return self.arithmetic(op, left, &null_if(right, &Expr::Int(0)));
-                }
-                return self.arithmetic(op, left, right);
-            }
+        match expr {
+            Expr::Ident(_) | Expr::Qualified { .. } => column_id(expr, self.table),
+            Expr::Str(text) => self.add(ColumnExpr::Constant(Value::Text(text.to_string()))),
+            Expr::Binary { op, left, right } => match op {
+                BinOp::Add => self.arithmetic(ArithOp::Add, left, right),
+                BinOp::Sub => self.arithmetic(ArithOp::Sub, left, right),
+                BinOp::Mul => self.arithmetic(ArithOp::Mul, left, right),
+                BinOp::Div => self.arithmetic(ArithOp::Div, left, right),
+                BinOp::Rem => self.remainder(left, right),
+                BinOp::Concat => self.concat(expr),
+            },
             // A truth as a value: 1 or 0.
             Expr::Compare { op, left, right } => {
                 let (op, (left, right)) = (*op, self.comparands(left, right)?);
-                ColumnExpr::Compare { op, left, right }
+                self.add(ColumnExpr::Compare { op, left, right })
             }
-            // DuckDB writes an integer's digits, and text is itself.
-            Expr::Cast { expr: value, to } if casts_to_text(*to) => {
-                let id = self.resolve(value)?;
-                if self.ty(id) == Some(Type::Text) {
-                    return Ok(id);
-                }
-                return self.concat(expr);
-            }
-            Expr::Cast { expr: time, to } if to.0.eq_ignore_ascii_case("date") => {
-                return self.day(expr, time)
-            }
-            Expr::Cast { expr, to } => {
-                let to = cast_to(*to).ok_or(PlanError::Unsupported(
-                    "a cast but of a number to INTEGER, BIGINT or DOUBLE",
-                ))?;
-                let mut column = match to {
-                    CastTo::Float => self.operand(expr)?,
-                    _ => self.number(expr)?,
-                };
-                if let scale @ Some(_) = self.scale(column) {
-                    return self.float(column, scale);
-                }
-                // DuckDB rounds a DECIMAL's tie away from zero, a DOUBLE's to even, as a cast does.
-                if to != CastTo::Float && self.jumping([&**expr])? == NumberKind::Decimal {
-                    column = self.add(ColumnExpr::Round { column, places: 0 })?;
-                }
-                ColumnExpr::Cast { column, to }
-            }
-            Expr::Call { name, args } => match (name.0.to_ascii_lowercase().as_str(), &args[..]) {
-                // Integer seconds since the epoch, UTC, as the table stores them.
-                ("todatetime", [seconds]) => return self.resolve_kind(seconds, ColumnKind::Number),
-                ("extract", [Expr::Str(field), value]) => self.date(field, value, false)?,
-                ("date_trunc", [Expr::Str(field), value]) => self.date(field, value, true)?,
-                // DuckDB's `length` counts characters; its `strlen`, bytes.
-                ("length" | "char_length" | "character_length", [text]) => ColumnExpr::CharLength {
-                    text: self.resolve_kind(text, ColumnKind::Text)?,
-                },
-                ("strlen", [text]) => ColumnExpr::ByteLength {
-                    text: self.resolve_kind(text, ColumnKind::Text)?,
-                },
-                ("floor", [value]) => {
-                    self.jumping([value])?;
-                    ColumnExpr::Floor {
-                        column: self.number(value)?,
-                    }
-                }
-                // DuckDB's ROUND of an integer is the integer.
-                ("round", args) => {
-                    let (value, places) = self.rounded(args)?;
-                    let column = self.operand(value)?;
-                    match self.scale(column) {
-                        Some(scale) if i32::from(scale) <= places => return Ok(column),
-                        Some(_) => return Err(PlanError::Unsupported(scaled::ROUNDED)),
-                        None if self.ty(column) == Some(Type::Int) => return Ok(column),
-                        None => {}
-                    }
-                    ColumnExpr::Round { column, places }
-                }
-                ("nullif", [value, other]) => return self.resolve(&null_if(value, other)),
-                ("coalesce", [values @ .., last]) => return self.resolve(&coalesce(values, last)),
-                ("mod", [left, right]) => {
-                    return self.resolve(&Expr::Binary {
-                        op: BinOp::Rem,
-                        left: Box::new(left.clone()),
-                        right: Box::new(right.clone()),
-                    })
-                }
-                ("regexp_replace", [text, Expr::Str(pattern), Expr::Str(replacement)]) => {
-                    Replace::new(pattern, replacement).map_err(|_| {
-                        PlanError::Unsupported(
-                            "a REGEXP_REPLACE pattern or rewrite the scan cannot run as RE2 does",
-                        )
-                    })?;
-                    self.map_text(
-                        text,
-                        TextMap::RegexpReplace {
-                            pattern: pattern.to_string(),
-                            replacement: replacement.to_string(),
-                        },
-                    )?
-                }
-                ("lower" | "lcase", [text]) => self.map_text(text, TextMap::Lower)?,
-                ("upper" | "ucase", [text]) => self.map_text(text, TextMap::Upper)?,
-                ("trim", [text]) => self.map_text(text, TextMap::Trim)?,
-                ("replace", [text, Expr::Str(from), Expr::Str(to)]) => {
-                    let (from, to) = (from.to_string(), to.to_string());
-                    self.map_text(text, TextMap::Replace { from, to })?
-                }
-                ("substring" | "substr", [text, Expr::Int(start), length @ ..]) => {
-                    // DuckDB counts a start before the first code point from the end, and a
-                    // negative length back from the start.
-                    let start = u32::try_from(*start).ok().filter(|&start| start >= 1);
-                    let length = match length {
-                        [] => Some(None),
-                        [Expr::Int(length)] => u32::try_from(*length).ok().map(Some),
-                        _ => None,
-                    };
-                    let (Some(start), Some(length)) = (start, length) else {
-                        return Err(PlanError::Unsupported(
-                            "SUBSTRING but from a code point on, of a length",
-                        ));
-                    };
-                    self.map_text(text, TextMap::Substring { start, length })?
-                }
-                (name, args) => return self.function(name, args),
-            },
+            Expr::Cast { expr: value, to } => self.cast(expr, value, *to),
+            Expr::Call { name, args } => self.call(&name.0.to_ascii_lowercase(), args),
             Expr::Case {
                 branches,
                 otherwise,
-            } => self.case(branches, otherwise.as_deref())?,
-            _ => {
-                return Err(PlanError::Unsupported(
-                    "an expression the scan cannot compute",
-                ))
+            } => {
+                let case = self.case(branches, otherwise.as_deref())?;
+                self.add(case)
             }
+            _ => Err(PlanError::Unsupported(
+                "an expression the scan cannot compute",
+            )),
+        }
+    }
+
+    /// The constant column of the number `expr` writes, if it is one. A negated literal is the
+    /// literal: `-1` is no arithmetic on a constant column. A float is DuckDB's DOUBLE; DuckDB
+    /// reads one written with a point as a DECIMAL, which agrees with it to about 15 digits.
+    fn number_literal(&mut self, expr: &Expr<'_>) -> Result<Option<u32>, PlanError> {
+        if let Expr::Number(number @ Number::Scaled { .. }) = expr {
+            let (units, scale) = number.scaled().ok_or(scaled::PAST)?;
+            let units = ColumnExpr::Constant(Value::Int(units));
+            return self.add_scaled(units, Some(scale)).map(Some);
+        }
+        let value = match expr_to_literal(expr) {
+            Some(Literal::Int(value)) => Value::Int(value),
+            Some(Literal::Float(bits)) if f64::from_bits(bits).is_finite() => Value::Float(bits),
+            Some(Literal::Float(_)) => {
+                return Err(PlanError::Unsupported("a number past DOUBLE's range"))
+            }
+            _ => return Ok(None),
         };
-        self.add(computed)
+        self.add(ColumnExpr::Constant(value)).map(Some)
+    }
+
+    /// `left % right`: by 0 it is NULL, of a DECIMAL held in a double too, not the double's NaN.
+    fn remainder(&mut self, left: &Expr<'_>, right: &Expr<'_>) -> Result<u32, PlanError> {
+        if self.jumping([left, right])? == NumberKind::Decimal {
+            return self.arithmetic(ArithOp::Rem, left, &null_if(right, &Expr::Int(0)));
+        }
+        self.arithmetic(ArithOp::Rem, left, right)
+    }
+
+    /// `cast`, `CAST(value AS to)`.
+    fn cast(&mut self, cast: &Expr<'_>, value: &Expr<'_>, to: Ident<'_>) -> Result<u32, PlanError> {
+        // DuckDB writes an integer's digits, and text is itself.
+        if casts_to_text(to) {
+            let id = self.resolve(value)?;
+            if self.ty(id) == Some(Type::Text) {
+                return Ok(id);
+            }
+            return self.concat(cast);
+        }
+        if to.0.eq_ignore_ascii_case("date") {
+            return self.day(cast, value);
+        }
+        let to = cast_to(to).ok_or(PlanError::Unsupported(
+            "a cast but of a number to INTEGER, BIGINT or DOUBLE",
+        ))?;
+        let mut column = match to {
+            CastTo::Float => self.operand(value)?,
+            _ => self.number(value)?,
+        };
+        if let scale @ Some(_) = self.scale(column) {
+            return self.float(column, scale);
+        }
+        // DuckDB rounds a DECIMAL's tie away from zero, a DOUBLE's to even, as a cast does.
+        if to != CastTo::Float && self.jumping([value])? == NumberKind::Decimal {
+            column = self.add(ColumnExpr::Round { column, places: 0 })?;
+        }
+        self.add(ColumnExpr::Cast { column, to })
     }
 
     /// The column computing `expr`, added if new.
@@ -343,7 +272,6 @@ fn column_kind(id: u32, columns: &[Column<'_>]) -> Option<ColumnKind> {
     columns.get(id as usize).map(|column| column.kind)
 }
 
-/// How column `id` prints: a computed column, plainly.
 /// The table column `name` names, as DuckDB names columns: in its own spelling or with any of
 /// its ASCII letters in the other case. A name more than one column answers to is the request's
 /// mistake, though one of them is spelt so: DuckDB renames the later one as it reads the file.

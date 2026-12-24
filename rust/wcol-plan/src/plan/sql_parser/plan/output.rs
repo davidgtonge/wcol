@@ -1,69 +1,81 @@
 //! A query's result columns, and their names.
 
 use super::columns::find_column;
-use super::{window, Columns, OutputItem, OutputSource, PlanError};
+use super::{window, Column, Columns, OutputItem, OutputSource};
 use crate::plan::sql_parser::{AggFn, BinOp, Expr, Ident, SelectItem};
 use std::ops::Range;
 use wcol_exec::program::types;
 use wcol_exec::tasks::finalise::json::Print;
 
-/// Result columns for the `SELECT` list, named as `written` names them: an aggregate query's
-/// from `grouped`, each item's key or value and how it prints; a row query's, the column
-/// `picked` gives each item (`*`, none, expands to all of the table's), some of `windows`.
-pub(super) fn output_items(
+/// An aggregate query's result columns, each the key or value `sources` gives a SELECT item
+/// and how it prints, named as `written` names it.
+pub(super) fn group_items(
     select: &[SelectItem<'_>],
     written: &[SelectItem<'_>],
+    sources: Vec<(OutputSource, Print)>,
     cols: &Columns<'_, '_>,
-    grouped: Option<Vec<(OutputSource, Print)>>,
+) -> Vec<OutputItem> {
+    (select.iter().zip(written).zip(sources))
+        .map(|((item, written), (source, print))| OutputItem {
+            name: item_name(written, cols.table),
+            source,
+            print,
+            number: cols.number_kind(&item.expr),
+        })
+        .collect()
+}
+
+/// A row query's result columns: the one `picked` gives a SELECT item, some of `windows`, named
+/// as `written` names it, or all that it gives a `*`.
+pub(super) fn row_items(
+    select: &[SelectItem<'_>],
+    written: &[SelectItem<'_>],
     picked: &[Range<u32>],
     windows: &[types::Window],
-) -> Result<Vec<OutputItem>, PlanError> {
-    let columns = cols.table;
-    let mut grouped = grouped.map(Vec::into_iter);
+    cols: &Columns<'_, '_>,
+) -> Vec<OutputItem> {
     let mut out = Vec::with_capacity(select.len());
-    for (at, (item, written)) in select.iter().zip(written).enumerate() {
-        let (source, print) = if let Some(sources) = &mut grouped {
-            sources
-                .next()
-                .ok_or(PlanError::Unsupported("a SELECT item has no value"))?
-        } else if item.expr.is_star() {
-            for id in picked[at].clone() {
-                let column = &columns[id as usize];
-                out.push(OutputItem {
+    for ((item, written), picked) in select.iter().zip(written).zip(picked) {
+        if item.expr.is_star() {
+            out.extend(picked.clone().map(|id| {
+                let column = &cols.table[id as usize];
+                OutputItem {
                     name: column.name.to_string(),
                     source: OutputSource::Column(id),
                     print: column.print,
                     number: cols.held_as(id),
-                });
-            }
+                }
+            }));
             continue;
-        } else {
-            let id = picked[at].start;
-            (OutputSource::Column(id), window::print(id, windows, cols))
-        };
-        let name = match (written.alias, &written.expr) {
-            (Some(alias), _) => alias.0.to_string(),
-            // A column is named as the table names it, however the query spells it.
-            (
-                None,
-                Expr::Ident(Ident(name))
-                | Expr::Qualified {
-                    column: Ident(name),
-                    ..
-                },
-            ) => find_column(name, columns)
-                .map_or(*name, |id| columns[id as usize].name)
-                .to_string(),
-            (None, expr) => output_name(expr),
-        };
+        }
+        let id = picked.start;
         out.push(OutputItem {
-            name,
-            source,
-            print,
+            name: item_name(written, cols.table),
+            source: OutputSource::Column(id),
+            print: window::print(id, windows, cols),
             number: cols.number_kind(&item.expr),
         });
     }
-    Ok(out)
+    out
+}
+
+/// The name of the result column `item`: its alias, or its expression's name.
+fn item_name(item: &SelectItem<'_>, columns: &[Column<'_>]) -> String {
+    match (item.alias, &item.expr) {
+        (Some(alias), _) => alias.0.to_string(),
+        // A column is named as the table names it, however the query spells it.
+        (
+            None,
+            Expr::Ident(Ident(name))
+            | Expr::Qualified {
+                column: Ident(name),
+                ..
+            },
+        ) => find_column(name, columns)
+            .map_or(*name, |id| columns[id as usize].name)
+            .to_string(),
+        (None, expr) => output_name(expr),
+    }
 }
 
 /// DuckDB's column name for an unaliased expression: `count_star()`, `sum(a)`,

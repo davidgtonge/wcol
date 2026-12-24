@@ -1,9 +1,9 @@
-//! DuckDB's functions that are other expressions the scan computes, by name.
+//! DuckDB's functions by name: each one the scan computes, or other expressions it does.
 
-use super::case::is_null;
+use super::case::{coalesce, is_null, null_if};
 use super::literal::expr_to_literal;
 use super::pattern::escaped;
-use super::{day, Columns, PlanError};
+use super::{day, scaled, Columns, PlanError};
 use crate::plan::sql_parser::{BinOp, Expr, Ident};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::Replace;
@@ -42,7 +42,106 @@ pub(in crate::plan::sql_parser) fn expression<'a>(
 
 impl Columns<'_, '_> {
     /// The column computing DuckDB's function `name`, in lower case, of `args`.
-    pub(super) fn function(&mut self, name: &str, args: &[Expr<'_>]) -> Result<u32, PlanError> {
+    pub(super) fn call(&mut self, name: &str, args: &[Expr<'_>]) -> Result<u32, PlanError> {
+        let computed = match (name, args) {
+            // Integer seconds since the epoch, UTC, as the table stores them.
+            ("todatetime", [seconds]) => return self.resolve_kind(seconds, ColumnKind::Number),
+            ("extract", [Expr::Str(field), value]) => self.date(field, value, false)?,
+            ("date_trunc", [Expr::Str(field), value]) => self.date(field, value, true)?,
+            // DuckDB's `length` counts characters; its `strlen`, bytes.
+            ("length" | "char_length" | "character_length", [text]) => ColumnExpr::CharLength {
+                text: self.resolve_kind(text, ColumnKind::Text)?,
+            },
+            ("strlen", [text]) => ColumnExpr::ByteLength {
+                text: self.resolve_kind(text, ColumnKind::Text)?,
+            },
+            ("floor", [value]) => {
+                self.jumping([value])?;
+                ColumnExpr::Floor {
+                    column: self.number(value)?,
+                }
+            }
+            ("round", args) => return self.round(args),
+            ("nullif", [value, other]) => return self.resolve(&null_if(value, other)),
+            ("coalesce", [values @ .., last]) => return self.resolve(&coalesce(values, last)),
+            ("mod", [left, right]) => {
+                return self.resolve(&binary(BinOp::Rem, left.clone(), right.clone()))
+            }
+            ("regexp_replace", [text, Expr::Str(pattern), Expr::Str(replacement)]) => {
+                self.regexp_replace(text, pattern, replacement)?
+            }
+            ("lower" | "lcase", [text]) => self.map_text(text, TextMap::Lower)?,
+            ("upper" | "ucase", [text]) => self.map_text(text, TextMap::Upper)?,
+            ("trim", [text]) => self.map_text(text, TextMap::Trim)?,
+            ("replace", [text, Expr::Str(from), Expr::Str(to)]) => {
+                let (from, to) = (from.to_string(), to.to_string());
+                self.map_text(text, TextMap::Replace { from, to })?
+            }
+            ("substring" | "substr", [text, Expr::Int(start), length @ ..]) => {
+                self.substring(text, *start, length)?
+            }
+            _ => return self.composed(name, args),
+        };
+        self.add(computed)
+    }
+
+    /// `ROUND(value, places)`, of `args`: DuckDB's of an integer is the integer.
+    fn round(&mut self, args: &[Expr<'_>]) -> Result<u32, PlanError> {
+        let (value, places) = self.rounded(args)?;
+        let column = self.operand(value)?;
+        match self.scale(column) {
+            Some(scale) if i32::from(scale) <= places => Ok(column),
+            Some(_) => Err(PlanError::Unsupported(scaled::ROUNDED)),
+            None if self.ty(column) == Some(Type::Int) => Ok(column),
+            None => self.add(ColumnExpr::Round { column, places }),
+        }
+    }
+
+    fn regexp_replace(
+        &mut self,
+        text: &Expr<'_>,
+        pattern: &str,
+        replacement: &str,
+    ) -> Result<ColumnExpr, PlanError> {
+        Replace::new(pattern, replacement).map_err(|_| {
+            PlanError::Unsupported(
+                "a REGEXP_REPLACE pattern or rewrite the scan cannot run as RE2 does",
+            )
+        })?;
+        let (pattern, replacement) = (pattern.to_string(), replacement.to_string());
+        self.map_text(
+            text,
+            TextMap::RegexpReplace {
+                pattern,
+                replacement,
+            },
+        )
+    }
+
+    /// `SUBSTRING(text, start, length)`, `length` none or one. DuckDB counts a start before the
+    /// first code point from the end, and a negative length back from the start.
+    fn substring(
+        &mut self,
+        text: &Expr<'_>,
+        start: i64,
+        length: &[Expr<'_>],
+    ) -> Result<ColumnExpr, PlanError> {
+        let start = u32::try_from(start).ok().filter(|&start| start >= 1);
+        let length = match length {
+            [] => Some(None),
+            [Expr::Int(length)] => u32::try_from(*length).ok().map(Some),
+            _ => None,
+        };
+        let (Some(start), Some(length)) = (start, length) else {
+            return Err(PlanError::Unsupported(
+                "SUBSTRING but from a code point on, of a length",
+            ));
+        };
+        self.map_text(text, TextMap::Substring { start, length })
+    }
+
+    /// [`Self::call`] of a function that is other expressions the scan computes.
+    fn composed(&mut self, name: &str, args: &[Expr<'_>]) -> Result<u32, PlanError> {
         if let Some(expr) = expression(name, args) {
             return self.resolve(&expr);
         }
@@ -68,11 +167,7 @@ impl Columns<'_, '_> {
     }
 
     /// Each value of text `expr` mapped by `map`.
-    pub(super) fn map_text(
-        &mut self,
-        expr: &Expr<'_>,
-        map: TextMap,
-    ) -> Result<ColumnExpr, PlanError> {
+    fn map_text(&mut self, expr: &Expr<'_>, map: TextMap) -> Result<ColumnExpr, PlanError> {
         let text = self.resolve_kind(expr, ColumnKind::Text)?;
         Ok(ColumnExpr::MapText { text, map })
     }

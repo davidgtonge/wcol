@@ -5,7 +5,7 @@ use std::ops::Range;
 use super::fold;
 use super::inline::has_window;
 use super::walk::{visit_all, visit_mut};
-use super::{Expr, Query, Reads};
+use super::{Expr, OrderItem, Query, Reads, SelectItem};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use wcol_data::catalog::{ColumnKind, MAX_GROUP_KEYS};
 use wcol_exec::program::types::{self, Operand, SortKey, SortTarget};
@@ -35,7 +35,7 @@ mod window;
 use aggregate::{group_operand, plan_having};
 use columns::{column_id, Columns};
 use filter::collect_filters;
-use output::output_items;
+use output::{group_items, row_items};
 use scaled::Groups;
 
 pub(super) use aggregate::has_aggregate;
@@ -116,6 +116,8 @@ pub enum PlanError {
 /// What a column of a logical type WCOL prints its own way does not take.
 const TYPED: &str = "a DATE, TIME, TIMESTAMP, DECIMAL or UUID column";
 
+const UNGROUPED_HAVING: PlanError = PlanError::Unsupported("HAVING without GROUP BY");
+
 /// Plan `query`, none of whose subqueries has run, against `columns`: what it asks of its table,
 /// and its result columns, named by alias or by the expression as DuckDB prints it.
 #[cfg(test)]
@@ -152,7 +154,7 @@ fn settled<'a>(mut query: Query<'a>, columns: &[Column<'_>]) -> Query<'a> {
 /// are named as `written`, its SELECT list before lowering, names them.
 pub fn plan_lowered<'a>(
     query: Query<'a>,
-    written: &[super::SelectItem<'_>],
+    written: &[SelectItem<'_>],
     columns: &[Column<'a>],
 ) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
     let (logical, output, _) = plan_lowered_join(query, written, columns)?;
@@ -179,18 +181,11 @@ pub struct OnKey {
 /// [`plan_lowered`] of a query of a JOIN, and its ON: none for a query of one table.
 pub fn plan_lowered_join<'a>(
     query: Query<'a>,
-    written: &[super::SelectItem<'_>],
+    written: &[SelectItem<'_>],
     columns: &[Column<'a>],
 ) -> Result<(WcolLogicalPlan, Vec<OutputItem>, JoinOn), PlanError> {
-    let row_count = |value: u64| {
-        u32::try_from(value)
-            .map(u64::from)
-            .map_err(|_| PlanError::Unsupported("LIMIT or OFFSET above 2^32 - 1"))
-    };
     let query = &settled(query, columns);
-    let fetch = query.limit.map(row_count).transpose()?;
-    let skip = row_count(query.offset.unwrap_or(0))?;
-    let limit = (fetch.is_some() || skip != 0).then_some(Limit { skip, fetch });
+    let limit = row_limit(query)?;
     let mut cols = Columns::new(columns);
     let on = match &query.from {
         Reads::Join(join) => join_on(join.on.as_ref(), &mut cols)?,
@@ -200,102 +195,91 @@ pub fn plan_lowered_join<'a>(
         Some(pred) => collect_filters(pred, &mut cols)?,
         None => Vec::new(),
     };
+    let groups = group_keys(&query.group_by, &mut cols)?;
+    let aggregates = query.select.iter().any(|item| has_aggregate(&item.expr));
+    let (body, sort, output) = if aggregates || !groups.agg.group_by.is_empty() {
+        plan_groups(query, written, groups, &mut cols)?
+    } else {
+        plan_rows(query, written, &mut cols)?
+    };
+    let computed = cols.computed.into_iter().map(|(column, _)| column);
+    let mut plan = WcolLogicalPlan {
+        table: (query.from.table()).map_or_else(String::new, |table| table.0.to_string()),
+        columns: Vec::new(),
+        computed: computed.collect(),
+        filter,
+        body,
+        sort,
+        limit,
+    };
+    plan.columns = scanned(&plan, &on, columns.len());
+    if let Body::Rows { project, .. } = &mut plan.body {
+        // A row query whose SELECT list is exactly the scanned columns needs no projection.
+        project.take_if(|select| select.is_empty() || *select == plan.columns);
+    }
+    Ok((plan, output, on))
+}
+
+/// `query`'s LIMIT and OFFSET, if it has either.
+fn row_limit(query: &Query<'_>) -> Result<Option<Limit>, PlanError> {
+    let row_count = |value: u64| {
+        u32::try_from(value)
+            .map(u64::from)
+            .map_err(|_| PlanError::Unsupported("LIMIT or OFFSET above 2^32 - 1"))
+    };
+    let fetch = query.limit.map(row_count).transpose()?;
+    let skip = row_count(query.offset.unwrap_or(0))?;
+    Ok((fetch.is_some() || skip != 0).then_some(Limit { skip, fetch }))
+}
+
+/// The groups of `group_by`'s keys, each once, with no aggregate yet.
+fn group_keys(group_by: &[Expr<'_>], cols: &mut Columns<'_, '_>) -> Result<Groups, PlanError> {
     let mut groups = Groups::new();
-    for expr in &query.group_by {
+    let keys = &mut groups.agg.group_by;
+    for expr in group_by {
         let id = cols.resolve(expr)?;
-        let agg = &mut groups.agg;
-        if agg.group_by.contains(&id) {
+        if keys.contains(&id) {
             continue;
         }
-        if agg.group_by.len() >= MAX_GROUP_KEYS {
+        if keys.len() >= MAX_GROUP_KEYS {
             return Err(PlanError::Unsupported("too many GROUP BY keys"));
         }
-        agg.group_by.push(id);
+        keys.push(id);
     }
+    Ok(groups)
+}
 
+/// The body, order and result columns of a grouped or aggregate query of `groups`' keys.
+fn plan_groups(
+    query: &Query<'_>,
+    written: &[SelectItem<'_>],
+    mut groups: Groups,
+    cols: &mut Columns<'_, '_>,
+) -> Result<(Body, Vec<SortKey>, Vec<OutputItem>), PlanError> {
     let grouped = !groups.agg.group_by.is_empty();
-    let aggregate_query = grouped || query.select.iter().any(|item| has_aggregate(&item.expr));
-    if aggregate_query && query.select.iter().any(|item| has_window(&item.expr)) {
+    if query.select.iter().any(|item| has_window(&item.expr)) {
         return Err(PlanError::Unsupported(
             "a window function in a grouped or aggregate query",
         ));
     }
     // What each SELECT item, HAVING and each ORDER BY key read of a group. An aggregate's
     // index among the aggregates and values is known once every one of them has joined.
-    let mut selected = Vec::new();
-    // A row query's windows, and the columns each SELECT item is.
-    let mut windows = Vec::new();
-    let mut picked = Vec::with_capacity(query.select.len());
+    let mut selected = Vec::with_capacity(query.select.len());
     for item in &query.select {
-        if aggregate_query {
-            selected.push(group_operand(&item.expr, &mut cols, &mut groups)?);
-            continue;
-        }
-        picked.push(match &item.expr {
-            star if star.is_star() => {
-                let given = star.star_of(columns);
-                Picked::First(given.map_or(0, <[_]>::len))
-            }
-            Expr::Window(window) => {
-                windows.push(window::plan_window(window, &mut cols)?);
-                Picked::One(RowColumn::Window(windows.len() - 1))
-            }
-            expr => Picked::One(RowColumn::Read(cols.resolve(expr)?)),
-        });
+        selected.push(group_operand(&item.expr, cols, &mut groups)?);
     }
     match &query.having {
         None => {}
-        Some(_) if !grouped => return Err(PlanError::Unsupported("HAVING without GROUP BY")),
-        Some(having) => plan_having(having, &mut cols, &mut groups)?,
+        Some(_) if !grouped => return Err(UNGROUPED_HAVING),
+        Some(having) => plan_having(having, cols, &mut groups)?,
+    }
+    // An ungrouped aggregate is one row: its ORDER BY is a no-op.
+    let order_by = if grouped { &query.order_by[..] } else { &[] };
+    let mut ordered = Vec::with_capacity(order_by.len());
+    for item in order_by {
+        ordered.push((group_operand(&item.expr, cols, &mut groups)?, item));
     }
 
-    // An ungrouped aggregate is one row: its ORDER BY is a no-op.
-    let order_by = match aggregate_query && !grouped {
-        true => &[][..],
-        false => &query.order_by[..],
-    };
-    let mut sort = Vec::new();
-    let (mut ordered, mut ordered_rows) = (Vec::new(), Vec::new());
-    for item in order_by {
-        if grouped {
-            ordered.push((group_operand(&item.expr, &mut cols, &mut groups)?, item));
-            continue;
-        }
-        // A SELECT item orders by its column; any other expression, by the column it is.
-        let column = match (query.select.iter().zip(&picked))
-            .find(|(selected, _)| selected.expr == item.expr)
-        {
-            Some((_, Picked::One(column))) => *column,
-            _ => RowColumn::Read(cols.resolve(&item.expr)?),
-        };
-        ordered_rows.push((column, item));
-    }
-    // A window's column follows every column the query computes.
-    let first_window = (columns.len() + 1 + cols.computed.len()) as u32;
-    let id = |column| match column {
-        RowColumn::Read(id) => id,
-        RowColumn::Window(at) => first_window + at as u32,
-    };
-    for (at, window) in windows.iter_mut().enumerate() {
-        window.column = id(RowColumn::Window(at));
-    }
-    sort.extend(ordered_rows.into_iter().map(|(column, item)| SortKey {
-        target: SortTarget::Column(id(column)),
-        descending: item.desc,
-        nulls_first: item.nulls_first,
-    }));
-    let picked: Vec<Range<u32>> = (picked.into_iter())
-        .map(|picked| match picked {
-            Picked::First(columns) => 0..columns as u32,
-            Picked::One(column) => id(column)..id(column) + 1,
-        })
-        .collect();
-    let mut select = Vec::new();
-    for id in picked.iter().cloned().flatten() {
-        if !select.contains(&id) {
-            select.push(id);
-        }
-    }
     let aggregates = groups.agg.aggregates.len() as u32;
     let source = |operand| match operand {
         Operand::Key(at) => Some(OutputSource::Key(at)),
@@ -303,68 +287,144 @@ pub fn plan_lowered_join<'a>(
         Operand::Computed(at) => Some(OutputSource::Aggregate(aggregates + at)),
         Operand::Int(_) | Operand::Float(_) => None,
     };
+    let mut sort = Vec::with_capacity(ordered.len());
     for (operand, item) in ordered {
         let target = match source(operand) {
             Some(OutputSource::Key(at)) => SortTarget::Column(groups.agg.group_by[at as usize]),
             Some(OutputSource::Aggregate(at)) => SortTarget::Aggregate(at),
             _ => return Err(PlanError::Unsupported("ORDER BY a constant")),
         };
-        sort.push(SortKey {
-            target,
-            descending: item.desc,
-            nulls_first: item.nulls_first,
+        sort.push(sort_key(target, item));
+    }
+    let mut sources = Vec::with_capacity(selected.len());
+    for operand in selected {
+        let source = source(operand).ok_or(PlanError::Unsupported(
+            "selected column is neither a key nor an aggregate",
+        ))?;
+        sources.push((source, groups.print(source, cols)));
+    }
+    let output = group_items(&query.select, written, sources, cols);
+    Ok((Body::Aggregate(groups.agg), sort, output))
+}
+
+/// The body, order and result columns of a query of its table's rows, projected to its SELECT
+/// list's columns even where the scan reads no others.
+fn plan_rows(
+    query: &Query<'_>,
+    written: &[SelectItem<'_>],
+    cols: &mut Columns<'_, '_>,
+) -> Result<(Body, Vec<SortKey>, Vec<OutputItem>), PlanError> {
+    let (picked, mut windows) = pick_columns(&query.select, cols)?;
+    if query.having.is_some() {
+        return Err(UNGROUPED_HAVING);
+    }
+    let ordered = order_columns(query, &picked, cols)?;
+    // A window's column follows every column the query computes.
+    let first_window = (cols.table.len() + 1 + cols.computed.len()) as u32;
+    let id = |column| match column {
+        RowColumn::Read(id) => id,
+        RowColumn::Window(at) => first_window + at as u32,
+    };
+    for (at, window) in windows.iter_mut().enumerate() {
+        window.column = id(RowColumn::Window(at));
+    }
+    let sort = (ordered.into_iter().zip(&query.order_by))
+        .map(|(column, item)| sort_key(SortTarget::Column(id(column)), item))
+        .collect();
+    let picked: Vec<Range<u32>> = (picked.into_iter())
+        .map(|picked| match picked {
+            Picked::First(columns) => 0..columns as u32,
+            Picked::One(column) => id(column)..id(column) + 1,
+        })
+        .collect();
+    let output = row_items(&query.select, written, &picked, &windows, cols);
+    let mut select = Vec::new();
+    for id in picked.into_iter().flatten() {
+        if !select.contains(&id) {
+            select.push(id);
+        }
+    }
+    let project = Some(select);
+    Ok((Body::Rows { project, windows }, sort, output))
+}
+
+/// What each item of a row query's `select` picks, and the windows among them.
+fn pick_columns(
+    select: &[SelectItem<'_>],
+    cols: &mut Columns<'_, '_>,
+) -> Result<(Vec<Picked>, Vec<types::Window>), PlanError> {
+    let mut windows = Vec::new();
+    let mut picked = Vec::with_capacity(select.len());
+    for item in select {
+        picked.push(match &item.expr {
+            star if star.is_star() => {
+                let given = star.star_of(cols.table);
+                Picked::First(given.map_or(0, <[_]>::len))
+            }
+            Expr::Window(window) => {
+                windows.push(window::plan_window(window, cols)?);
+                Picked::One(RowColumn::Window(windows.len() - 1))
+            }
+            expr => Picked::One(RowColumn::Read(cols.resolve(expr)?)),
         });
     }
-    let selected = aggregate_query
-        .then(|| {
-            let not_grouped =
-                PlanError::Unsupported("selected column is neither a key nor an aggregate");
-            selected
-                .into_iter()
-                .map(|operand| {
-                    let source = source(operand).ok_or(not_grouped)?;
-                    Ok((source, groups.print(source, &cols)))
-                })
-                .collect()
-        })
-        .transpose()?;
-    let output = output_items(&query.select, written, &cols, selected, &picked, &windows)?;
-    let mut scanned: Vec<u32> = (filter.iter().chain(&on.predicates))
+    Ok((picked, windows))
+}
+
+/// The column each ORDER BY key of a row query is, whose SELECT items are `picked`: a SELECT
+/// item orders by its column; any other expression, by the column it is.
+fn order_columns(
+    query: &Query<'_>,
+    picked: &[Picked],
+    cols: &mut Columns<'_, '_>,
+) -> Result<Vec<RowColumn>, PlanError> {
+    let mut ordered = Vec::with_capacity(query.order_by.len());
+    for item in &query.order_by {
+        let mut selected = query.select.iter().zip(picked);
+        ordered.push(
+            match selected.find(|(selected, _)| selected.expr == item.expr) {
+                Some((_, Picked::One(column))) => *column,
+                _ => RowColumn::Read(cols.resolve(&item.expr)?),
+            },
+        );
+    }
+    Ok(ordered)
+}
+
+fn sort_key(target: SortTarget, item: &OrderItem<'_>) -> SortKey {
+    SortKey {
+        target,
+        descending: item.desc,
+        nulls_first: item.nulls_first,
+    }
+}
+
+/// The columns of its table, of `columns`, that `plan` and its join's `on` read, ascending. A
+/// computed column is read through its inputs, and a window's is made after the scan.
+fn scanned(plan: &WcolLogicalPlan, on: &JoinOn, columns: usize) -> Vec<u32> {
+    let mut scanned: Vec<u32> = (plan.filter.iter().chain(&on.predicates))
         .flat_map(Predicate::columns)
         .chain(on.keys.iter().flat_map(|key| key.columns))
         .collect();
-    let agg = groups.agg;
-    scanned.extend(&agg.group_by);
-    scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
-    scanned.extend((cols.computed.iter()).flat_map(|(column, _)| column.expr.inputs()));
-    scanned.extend(&select);
-    scanned.extend(windows.iter().flat_map(types::Window::inputs));
-    scanned.extend(sort.iter().filter_map(|key| match key.target {
+    scanned.extend((plan.computed.iter()).flat_map(|column| column.expr.inputs()));
+    match &plan.body {
+        Body::Aggregate(agg) => {
+            scanned.extend(&agg.group_by);
+            scanned.extend(agg.aggregates.iter().filter_map(|agg| agg.column));
+        }
+        Body::Rows { project, windows } => {
+            scanned.extend(project.iter().flatten());
+            scanned.extend(windows.iter().flat_map(types::Window::inputs));
+        }
+    }
+    scanned.extend(plan.sort.iter().filter_map(|key| match key.target {
         SortTarget::Column(column) => Some(column),
         SortTarget::Aggregate(_) => None,
     }));
-    // A computed column is read through its inputs, and a window's is made after the scan.
-    scanned.retain(|&id| (id as usize) < columns.len());
+    scanned.retain(|&id| (id as usize) < columns);
     scanned.sort_unstable();
     scanned.dedup();
-    let body = if aggregate_query {
-        Body::Aggregate(agg)
-    } else {
-        // A row query whose SELECT list is exactly the scanned columns needs no projection.
-        let project = (!select.is_empty() && select != scanned).then_some(select);
-        Body::Rows { project, windows }
-    };
-    let computed = cols.computed.into_iter().map(|(column, _)| column);
-    let logical = WcolLogicalPlan {
-        table: (query.from.table()).map_or_else(String::new, |table| table.0.to_string()),
-        columns: scanned,
-        computed: computed.collect(),
-        filter,
-        body,
-        sort,
-        limit,
-    };
-    Ok((logical, output, on))
+    scanned
 }
 
 /// A JOIN's ON, split into the keys it equates and the rest of its conjuncts, in order.

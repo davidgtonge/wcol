@@ -271,7 +271,8 @@ fn rows_of_gaps(text: &str) -> Option<Vec<u64>> {
 impl IcebergTable {
     /// The table of `text`, which [`read_table`] gave.
     pub fn parse(text: &[u8]) -> WcolResult<Self> {
-        let mut table: Value = serde_json::from_slice(text).map_err(|_| "a table is not JSON")?;
+        let mut table: Value =
+            serde_json::from_slice(text).map_err(|err| format!("a table is not JSON: {err}"))?;
         let deleted = match table.get("deleted") {
             None => Some(Vec::new()),
             Some(deleted) => deleted.as_array().and_then(|files| {
@@ -288,8 +289,9 @@ impl IcebergTable {
         }
         let partitioned: Vec<Vec<i32>> = match table.get_mut("partitioned") {
             None => Vec::new(),
-            Some(files) => serde_json::from_value(files.take())
-                .map_err(|_| "a table's partitioned columns are not its planner's")?,
+            Some(files) => serde_json::from_value(files.take()).map_err(|err| {
+                format!("a table's partitioned columns are not its planner's: {err}")
+            })?,
         };
         if !partitioned.is_empty() && partitioned.len() as u64 != files {
             return Err("an Iceberg table's partitioned columns are not of its files".into());

@@ -25,7 +25,8 @@ pub struct AppendTarget(Target);
 
 impl AppendTarget {
     pub fn parse(text: &[u8]) -> WcolResult<Self> {
-        let json: Value = serde_json::from_slice(text).map_err(|_| "a table is not JSON")?;
+        let json: Value =
+            serde_json::from_slice(text).map_err(|err| format!("a table is not JSON: {err}"))?;
         Ok(Self(Target::parse(&json).map_err(classed)?))
     }
 
@@ -265,7 +266,8 @@ pub fn append_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
     let mut cur = input;
     let parts = take_byte_list(&mut cur)?;
     let (step, rest) = parts.split_first().ok_or("no append step")?;
-    let step: Value = serde_json::from_slice(step).map_err(|_| "an append step is not JSON")?;
+    let step: Value =
+        serde_json::from_slice(step).map_err(|err| format!("an append step is not JSON: {err}"))?;
     let (answer, file) = match step["op"].as_str() {
         Some("target") => {
             let loaded = loaded(rest.first(), &mut Room::WHOLE.clone())?;

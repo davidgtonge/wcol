@@ -410,12 +410,12 @@ fn read_back_scans(
 }
 
 /// The (source, row group) of every id.
-fn winning_groups(ids: &[i64]) -> Result<BTreeSet<(u16, u32)>, String> {
+fn winning_groups(ids: &[i64]) -> WcolResult<BTreeSet<(u16, u32)>> {
     ids.iter()
         .map(|&id| {
             row_position(id)
                 .map(|position| (position.source, position.row_group))
-                .ok_or_else(|| format!("{id} is not a row id"))
+                .ok_or_else(|| WcolError::from(format!("{id} is not a row id")))
         })
         .collect()
 }

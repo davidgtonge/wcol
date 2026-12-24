@@ -14,7 +14,7 @@ use crate::plan::physical_plan::{
 use crate::plan::result::export_columns_of;
 use wcol_aggregate::combine::Route;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::error::WcolResult;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::compute::Computed;
 use wcol_exec::program::types::{AggExpr, ClaimUnit, NodeId, SortKey, SortTarget, Window};
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
@@ -56,7 +56,7 @@ pub type ChunkCost<'a> = dyn Fn(u16, u32, u32) -> u64 + 'a;
 pub fn node_scans(
     planned: &BTreeMap<NodeId, Scan>,
     chunk_cost: &ChunkCost,
-) -> Result<Vec<NodeScan>, String> {
+) -> WcolResult<Vec<NodeScan>> {
     if planned.is_empty() {
         return Ok(vec![NodeScan {
             node: NodeId(0),
@@ -75,7 +75,11 @@ pub fn node_scans(
                 .fetches
                 .iter()
                 .try_fold(0u64, |sum, fetch| sum.checked_add(fetch.length))
-                .ok_or_else(|| format!("node {}: fetched bytes overflow", node.0))?;
+                // Lengths a footer gives, as `PlanError::Overflow` is.
+                .ok_or_else(|| {
+                    let why = format!("node {}: fetched bytes overflow", node.0);
+                    WcolError::new(ErrorClass::BadInput, why)
+                })?;
             Ok(NodeScan {
                 node: *node,
                 groups: scan.groups.clone(),
@@ -85,7 +89,7 @@ pub fn node_scans(
                 fetched_bytes,
             })
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<WcolResult<Vec<_>>>()?;
     let mut by_object: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
     for (index, (_, scan)) in planned.iter().enumerate() {
         if let Some(source) = only_source(scan) {

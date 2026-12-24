@@ -86,8 +86,7 @@ pub(super) fn range_exchange_for(
         "sort working set exceeds partition memory budget",
     ))?;
     let splits =
-        crate::plan::range_sample::boundaries_from_catalog(&plan.sort, partitions, metadata)
-            .map_err(PlanError::RangeSort)?;
+        crate::plan::range_sample::boundaries_from_catalog(&plan.sort, partitions, metadata)?;
     Ok(Some(splits))
 }
 

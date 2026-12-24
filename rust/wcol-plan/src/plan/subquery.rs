@@ -446,7 +446,9 @@ fn values(
                     match column.print {
                         // A SUM past `i64`, as the finaliser writes it.
                         Print::Decimal { scale } => {
-                            let units = text.parse().map_err(|_| "a subquery's DECIMAL")?;
+                            let units = text.parse().map_err(|err: std::num::ParseIntError| {
+                                format!("a subquery's DECIMAL: {err}")
+                            })?;
                             Value::Decimal { units, scale }
                         }
                         _ => Value::Text(text.to_owned()),

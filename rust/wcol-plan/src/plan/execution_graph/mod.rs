@@ -231,7 +231,7 @@ pub fn write_json_at_root(
     exec: &mut ExecutionPlan,
     columns: &[ResultColumn],
     row_cap: u32,
-) -> Result<(), String> {
+) -> WcolResult<()> {
     let ExecutionPlan::Graph {
         tasks,
         root_task_id,
@@ -252,7 +252,7 @@ pub fn write_json_at_root(
         return Err("json root is not a finaliser".into());
     };
     if *root_output != RootOutputKind::Rows {
-        return Err(format!("a json root that writes {root_output:?}"));
+        return Err(format!("a json root that writes {root_output:?}").into());
     }
     finaliser.steps.push(CoordinatorStep::Json {
         columns: columns.to_vec(),

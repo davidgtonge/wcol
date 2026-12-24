@@ -23,7 +23,7 @@ use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn, Exp
 pub fn result_columns(
     plan: &WcolPhysicalPlan,
     output: &[OutputItem],
-) -> Result<Vec<ResultColumn>, String> {
+) -> WcolResult<Vec<ResultColumn>> {
     let keys = match plan {
         WcolPhysicalPlan::Footer { .. } => 0,
         WcolPhysicalPlan::Scans(plan) => match &plan.shape {
@@ -54,7 +54,7 @@ pub fn result_columns(
 }
 
 /// A row query's result columns: each `SELECT` item prints the scan column it names.
-pub fn row_result_columns(output: &[OutputItem]) -> Result<Vec<ResultColumn>, String> {
+pub fn row_result_columns(output: &[OutputItem]) -> WcolResult<Vec<ResultColumn>> {
     output
         .iter()
         .map(|item| match item.source {
@@ -68,8 +68,9 @@ pub fn row_result_columns(output: &[OutputItem]) -> Result<Vec<ResultColumn>, St
         .collect()
 }
 
-fn misfit(item: &OutputItem) -> String {
-    format!("result column {} does not fit the plan", item.name)
+/// The planner's own mistake: a query's shape and its `SELECT` list are planned together.
+fn misfit(item: &OutputItem) -> WcolError {
+    format!("result column {} does not fit the plan", item.name).into()
 }
 
 /// A sort, when `sort` orders anything, then a limit, when there is one.
@@ -211,7 +212,7 @@ fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<Expor
 /// The finalizer's steps for an aggregate: the truth HAVING keeps its groups by, when a count
 /// does not bound them; its sort, with sort targets moved onto the finalized row columns; and
 /// its limit.
-pub fn finalize_steps(merge: &Merge) -> Result<Vec<CoordinatorStep>, String> {
+pub fn finalize_steps(merge: &Merge) -> WcolResult<Vec<CoordinatorStep>> {
     let group_by = &merge.aggregate.group_by;
     let keys = group_by.len() as u32;
     let values = keys + merge.aggregate.aggregates.len() as u32;
@@ -236,7 +237,7 @@ pub fn finalize_steps(merge: &Merge) -> Result<Vec<CoordinatorStep>, String> {
                 ..key.clone()
             })
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<WcolResult<Vec<_>>>()?;
     Ok(keep
         .into_iter()
         .chain(order_steps(sort, merge.limit))
@@ -422,19 +423,19 @@ pub(crate) fn check_exported(items: &[OutputItem]) -> WcolResult<()> {
 }
 
 /// `batch` as the WCS1 row frames a root task sends, ended.
-pub fn row_frames(batch: OwnedWcolBatch) -> Result<Vec<u8>, String> {
+pub fn row_frames(batch: OwnedWcolBatch) -> WcolResult<Vec<u8>> {
     let mut egress = RowBatchWcsEgress::new();
-    egress.push_batch(batch).map_err(|err| err.to_string())?;
-    egress.push_end().map_err(|err| err.to_string())?;
-    egress.drain_to_vec().map_err(|err| err.to_string())
+    egress.push_batch(batch)?;
+    egress.push_end()?;
+    egress.drain_to_vec()
 }
 
 /// The selected values of I64 column `column` in WCS1 row frames, which must end, in frame
 /// order.
-pub fn i64_column_values(wcs: &[u8], column: u32) -> Result<Vec<i64>, String> {
+pub fn i64_column_values(wcs: &[u8], column: u32) -> WcolResult<Vec<i64>> {
     let mut ingress = RowBatchWcsIngress::new();
-    ingress.feed(wcs).map_err(|err| err.to_string())?;
-    ingress.finish_feed().map_err(|err| err.to_string())?;
+    ingress.feed(wcs)?;
+    ingress.finish_feed()?;
     let mut values = Vec::new();
     for batch in ingress.take_batches() {
         let mut storage = Vec::new();
@@ -442,7 +443,7 @@ pub fn i64_column_values(wcs: &[u8], column: u32) -> Result<Vec<i64>, String> {
         let Some(WcolColumn::I64 { values: ids, .. }) =
             view.columns.iter().find(|c| c.column() == column)
         else {
-            return Err(format!("row frames have no integer column {column}"));
+            return Err(format!("row frames have no integer column {column}").into());
         };
         let mask = batch.effective_selection_mask();
         values.extend(

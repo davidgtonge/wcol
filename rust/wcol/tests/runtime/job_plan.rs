@@ -583,7 +583,11 @@ fn dates_and_timestamps_export_as_such_and_other_typed_columns_are_refused() {
     );
     assert!(concat_program_from_footers(&[(*footer(&parts[0])).clone()]).is_ok());
     let err = concat_program_from_footers(&[(*footer(&file)).clone()]).unwrap_err();
-    assert!(err.contains("which page copy cannot annotate"), "{err}");
+    assert_eq!(err.class(), ErrorClass::BadInput);
+    assert!(
+        err.as_str().contains("which page copy cannot annotate"),
+        "{err}"
+    );
     let sql =
         "SELECT d, MAX(d) AS hi, MIN(ts_ms) AS lo, COUNT(*) AS n FROM t GROUP BY d ORDER BY d";
     let (_, parts) = export(&file, Some(sql), 2);

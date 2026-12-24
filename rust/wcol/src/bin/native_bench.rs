@@ -128,7 +128,7 @@ fn parse_args() -> Result<Args, String> {
                     .next()
                     .and_then(|v| serde_json::from_str(&v).ok())
                     .ok_or("--hints needs a JSON object")?;
-                hints = parse_hints(&Value::Object(given))?;
+                hints = parse_hints(&Value::Object(given)).map_err(|why| why.to_string())?;
             }
             _ if path.is_none() => path = Some(arg),
             other => return Err(format!("unexpected argument {other}")),

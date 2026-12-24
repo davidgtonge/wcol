@@ -35,7 +35,8 @@ fn computed(
     selected: Option<&[u32]>,
 ) -> Result<Vec<Option<Num>>, String> {
     let constant = |id| constants.iter().find(|c| c.0 == id).map(|c| c.1);
-    let mut number = Number::new(&expr, &catalog(physical), constant, rows)?;
+    let mut number = Number::new(&expr, &catalog(physical), constant, rows)
+        .map_err(|error| error.to_string())?;
     let batch = WcolBatch {
         row_count: rows,
         dict_scope: 0,

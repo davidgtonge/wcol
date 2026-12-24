@@ -9,6 +9,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use wcol_data::error::WcolResult;
 use wcol_data::mask::is_set;
 use wcol_data::{
     emptied_views, Entry, EntryKind, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn,
@@ -67,7 +68,7 @@ impl TopKOp {
         keys: Vec<RowSortKey>,
         n: usize,
         batches: &[OwnedWcolBatch],
-    ) -> Result<OwnedWcolBatch, String> {
+    ) -> WcolResult<OwnedWcolBatch> {
         let mut op = Self::new(keys, n);
         for batch in batches {
             let mut col_view = Vec::new();
@@ -75,7 +76,7 @@ impl TopKOp {
             op.push_batch(&batch.view_with(&mut col_view), selected, usize::MAX, 0)?;
         }
         op.finish()?
-            .ok_or_else(|| "top-k finished before any batch".to_string())
+            .ok_or_else(|| "top-k finished before any batch".into())
     }
 }
 
@@ -89,7 +90,7 @@ impl TopKOp {
         selected: Option<&[u32]>,
         room: usize,
         from: usize,
-    ) -> Result<Offered, String> {
+    ) -> WcolResult<Offered> {
         if self.empty.is_none() {
             self.empty = Some(empty_like(view)?);
         }
@@ -110,7 +111,7 @@ impl TopKOp {
         selected: Option<&[u32]>,
         room: usize,
         from: usize,
-    ) -> Result<Offered, String> {
+    ) -> WcolResult<Offered> {
         for key in &self.keys {
             let column = view
                 .columns
@@ -224,7 +225,7 @@ impl TopKOp {
     /// The best rows, in sort order: none kept is an empty batch in the input's columns, and
     /// `None` if no batch came. The kept rows are copied once into the answer, the heap's
     /// order being the sort's, ties in arrival order; none is kept after.
-    pub fn finish(&mut self) -> Result<Option<OwnedWcolBatch>, String> {
+    pub fn finish(&mut self) -> WcolResult<Option<OwnedWcolBatch>> {
         if self.rows.is_empty() {
             return Ok(self.empty.clone());
         }
@@ -260,7 +261,7 @@ fn key_bytes(key_columns: &[WcolColumn<'_>], row: usize) -> Result<usize, String
     })
 }
 
-fn empty_like(view: &WcolBatch<'_>) -> Result<OwnedWcolBatch, String> {
+fn empty_like(view: &WcolBatch<'_>) -> WcolResult<OwnedWcolBatch> {
     let mut out = OwnedWcolBatch::empty();
     out.set_scope(view.dict_scope);
     for col in view.columns {

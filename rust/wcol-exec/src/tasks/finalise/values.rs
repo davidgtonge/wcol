@@ -349,7 +349,7 @@ impl FinalValues {
                 }
                 _ => push_ordered(&mut batch, column, order),
             }
-            .map_err(ValuesError::Batch)?;
+            .map_err(|e| ValuesError::Batch(e.to_string()))?;
         }
         batch
             .set_row_count(order.len())

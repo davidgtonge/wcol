@@ -1,18 +1,19 @@
 use super::FeatureMoments;
+use wcol_data::error::WcolResult;
 
 pub fn decode_kmeans_moments(
     bytes: &[u8],
     dimensions: usize,
-) -> Result<(FeatureMoments, Vec<f64>), String> {
+) -> WcolResult<(FeatureMoments, Vec<f64>)> {
     let header = 8usize
         .checked_add(dimensions.checked_mul(24).ok_or("moments size overflow")?)
         .and_then(|size| size.checked_add(4))
         .ok_or("moments size overflow")?;
     if bytes.len() < header || &bytes[..4] != b"WFM1" {
-        return Err("invalid iterative feature moments".to_string());
+        return Err("invalid iterative feature moments".into());
     }
     if u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize != dimensions {
-        return Err("iterative feature moment dimensions mismatch".to_string());
+        return Err("iterative feature moment dimensions mismatch".into());
     }
     let mut counts = Vec::with_capacity(dimensions);
     let mut sums = Vec::with_capacity(dimensions);
@@ -32,7 +33,7 @@ pub fn decode_kmeans_moments(
     at += 4;
     let values = rows.checked_mul(dimensions).ok_or("sample size overflow")?;
     if bytes.len() != at + values * 8 {
-        return Err("invalid iterative initialization sample".to_string());
+        return Err("invalid iterative initialization sample".into());
     }
     let sample = bytes[at..]
         .chunks_exact(8)
@@ -78,12 +79,12 @@ pub fn encode_kmeans_normalization(means: &[f64], scales: &[f64]) -> Vec<u8> {
 pub fn decode_kmeans_normalization(
     bytes: &[u8],
     dimensions: usize,
-) -> Result<(Vec<f64>, Vec<f64>), String> {
+) -> WcolResult<(Vec<f64>, Vec<f64>)> {
     if bytes.len() != 8 + dimensions * 16
         || &bytes[..4] != b"WKN1"
         || u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize != dimensions
     {
-        return Err("invalid iterative normalization wire".to_string());
+        return Err("invalid iterative normalization wire".into());
     }
     let values: Vec<f64> = bytes[8..]
         .chunks_exact(8)
@@ -91,7 +92,7 @@ pub fn decode_kmeans_normalization(
         .collect();
     let (means, scales) = values.split_at(dimensions);
     if values.iter().any(|value| !value.is_finite()) || scales.iter().any(|value| *value < 0.0) {
-        return Err("invalid iterative normalization values".to_string());
+        return Err("invalid iterative normalization values".into());
     }
     Ok((means.to_vec(), scales.to_vec()))
 }

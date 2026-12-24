@@ -66,8 +66,8 @@ impl Kind {
             Reads::Presence => true,
             Reads::Ints => matches!(self, Kind::I64 | Kind::I32 | Kind::Bool),
             Reads::Floats => matches!(self, Kind::F64 | Kind::F32),
-            // Held states stay on their scan's table ([`sends`]).
-            Reads::Numbers | Reads::Text => false,
+            // Held states and codeviations stay on their scan's table ([`sends`]).
+            Reads::Numbers | Reads::Text | Reads::Pairs => false,
         }
     }
 
@@ -99,10 +99,12 @@ impl Kind {
     }
 }
 
-/// Whether a schema of `aggs` can send Raw frames: no held state (a sketch, a text MIN or MAX),
-/// which stays on its scan's table, and few enough aggregates that each has a slot byte.
+/// Whether a schema of `aggs` can send Raw frames: no held state (a sketch, a text MIN or MAX)
+/// or codeviation, whose pairs no slot sends: they stay on their scan's table. And few enough
+/// aggregates that each has a slot byte.
 pub(crate) fn sends(aggs: &[Agg]) -> bool {
-    aggs.iter().all(|agg| agg.held().is_none()) && aggs.len() < usize::from(NONE)
+    let sent = |agg: &Agg| agg.held().is_none() && *agg != Agg::Codeviation;
+    aggs.iter().all(sent) && aggs.len() < usize::from(NONE)
 }
 
 /// The most bytes the inputs of `rows` rows of `aggs` take: each aggregate a slot of its own,
@@ -483,7 +485,8 @@ impl States<'_> {
             | Agg::MaxInt
             | Agg::Sketch
             | Agg::MinText
-            | Agg::MaxText => unreachable!("a checked frame feeds {agg:?} no floats"),
+            | Agg::MaxText
+            | Agg::Codeviation => unreachable!("a checked frame feeds {agg:?} no floats"),
         };
         self.each(present, |w, r| {
             w[0] = 1;

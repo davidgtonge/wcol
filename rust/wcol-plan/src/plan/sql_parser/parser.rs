@@ -111,19 +111,41 @@ impl<'a> Parser<'a> {
             self.expect(TokKind::KwBy)?;
             query.order_by = self.parse_order_list()?;
         }
-        // `LIMIT n OFFSET m` (standard) or `OFFSET m LIMIT n`, each at most once.
+        // `LIMIT n OFFSET m` or `OFFSET m LIMIT n`, each at most once, or in the standard's words
+        // `OFFSET m ROWS FETCH FIRST n ROWS ONLY`.
         loop {
             if self.cur.kind == TokKind::KwOffset && query.offset.is_none() {
                 self.bump()?;
                 query.offset = Some(self.parse_u64()?);
+                self.eat_rows()?;
             } else if self.cur.kind == TokKind::KwLimit && query.limit.is_none() {
                 self.bump()?;
                 query.limit = Some(self.parse_u64()?);
+            } else if query.limit.is_none() && self.eat_ident_word("fetch")? {
+                if !self.eat_ident_word("first")? && !self.eat_ident_word("next")? {
+                    return Err(self.fetch_error());
+                }
+                let counted = self.cur.kind == TokKind::Int;
+                query.limit = Some(if counted { self.parse_u64()? } else { 1 });
+                if !self.eat_rows()? || !self.eat_ident_word("only")? {
+                    return Err(self.fetch_error());
+                }
             } else {
                 break;
             }
         }
         Ok(query)
+    }
+
+    fn eat_rows(&mut self) -> PResult<bool> {
+        Ok(self.eat_ident_word("rows")? || self.eat_ident_word("row")?)
+    }
+
+    fn fetch_error(&self) -> ParseError {
+        ParseError {
+            msg: "FETCH takes FIRST n ROWS ONLY",
+            at: self.cur.start,
+        }
     }
 
     /// `operand [INTERSECT operand ...]`.

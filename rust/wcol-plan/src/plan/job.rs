@@ -13,6 +13,8 @@ use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::output_plan::OutputLayout;
 use crate::plan::sql_parser::{inline, parse_statement, unnest, KMeansOptions, Names, Statement};
 
+pub use crate::plan::sql_parser::{Dialect, Sql};
+
 /// One object. A prefix, a glob, and a list are not a source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObjectLocation {
@@ -91,6 +93,8 @@ pub enum JobRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Job {
     pub request: JobRequest,
+    /// Its SQL's.
+    pub dialect: Dialect,
     pub hints: PlannerHints,
 }
 
@@ -123,6 +127,14 @@ impl PlannerHints {
             memory_bytes: memory.filter(|&bytes| bytes > 0),
             ..Self::default()
         }
+    }
+}
+
+impl Job {
+    /// `text`, SQL of its request.
+    pub fn written<'a>(&self, text: &'a str) -> Sql<'a> {
+        let dialect = self.dialect;
+        Sql { text, dialect }
     }
 }
 
@@ -176,6 +188,7 @@ pub fn parse_job(body: &str) -> Result<Job, String> {
     let value: Value = serde_json::from_str(body).map_err(|err| format!("job json: {err}"))?;
     Ok(Job {
         request: parse_request(&value)?,
+        dialect: Dialect::default(),
         hints: parse_hints(&value)?,
     })
 }

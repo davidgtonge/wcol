@@ -11,6 +11,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+#[cfg(feature = "native")]
+use crate::plan::column_types::alike;
 use crate::plan::column_types::typed_step;
 use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
@@ -169,6 +171,8 @@ impl Sources {
                     .iter()
                     .map(|leaf| leaf.name.as_str())
                     .collect(),
+                #[cfg(feature = "native")]
+                alike: first.leaves().iter().map(alike).collect(),
                 rows: files.iter().map(|(_, file)| file.rows()).sum(),
                 values: Box::new(|leaf| integers_between(files, leaf)),
             })

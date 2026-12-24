@@ -7,7 +7,7 @@ use wcol_exec::tasks::finalise::FinaliseInput;
 use wcol_parquet::{open_plan, plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{ExecutionPlan, RootOutputKind, WHOLE_STREAM};
 use wcol_plan::plan::job::{
-    ExportTo, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
+    Dialect, ExportTo, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
 };
 use wcol_plan::plan::job_plan::{plan_job, JobPlan};
 use wcol_plan::plan::{PhysicalPlannerConfig, ScanPlan, Shape, TaskProgram, WcolPhysicalPlan};
@@ -46,7 +46,11 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
         hash_reducers: Some(2),
         ..PlannerHints::default()
     };
-    let job = Job { request, hints };
+    let job = Job {
+        request,
+        dialect: Dialect::default(),
+        hints,
+    };
     let planned = plan_job(&job, &[duckdb_footer()], 2, 1024, None, Some(2)).unwrap();
     let JobPlan::Parquet { exec, .. } = planned else {
         panic!("expected parquet job plan");

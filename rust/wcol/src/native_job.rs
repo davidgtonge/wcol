@@ -24,7 +24,7 @@ use wcol_plan::plan::csv::CsvFile;
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::execution_graph::{ExecutionEdge, RootOutputKind};
 use wcol_plan::plan::job::{
-    Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
+    Dialect, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
 };
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TableFile, TaskProgram};
@@ -193,6 +193,7 @@ pub fn json_job(tables: &[NativeTable<'_>], sql: &str, row_cap: u32, hints: Plan
             sql: sql.into(),
             row_cap,
         },
+        dialect: Dialect::default(),
         hints,
     }
 }

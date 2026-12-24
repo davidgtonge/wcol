@@ -1,19 +1,21 @@
-//! Which queries mean in Trino's SQL, and so in Athena's, what they mean here, so that either
-//! engine may answer them. What is not known to mean the same differs. A query is taken to be one
-//! that Trino accepts: of any other, this says nothing.
+//! Trino's SQL, and so Athena's, read as the queries of WCOL's own that give Trino's answer: a
+//! name, a NULL or a rounding of Trino's becomes the expression here that means it. What is not
+//! known to mean the same is refused. A query is taken to be one that Trino accepts: of any other,
+//! this says nothing. `docs/sql.md` lists where the answers still differ.
 //!
 //! Sums and averages of doubles may differ in their last digits, as they do from run to run.
 
-use super::walk::{children, exprs_mut, visit_queries};
+use super::walk::{children, children_mut, exprs_mut, size, visit_queries};
 use super::{
-    parse_query, AggFn, BinOp, Expr, Ident, Join, JoinKind, PResult, Query, SelectItem, Source,
-    Written,
+    AggFn, BinOp, Expr, Ident, Join, JoinKind, Names as MadeUp, PlanError, Query, SelectItem,
+    Source, TableShape, Written,
 };
+use std::mem::take;
 
 /// A column's type, as far as Trino differs in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Alike {
-    /// In every use that [`unnamed_in_trino`] allows.
+    /// In every use that [`from_trino`] allows.
     Yes,
     /// Trino's DATE_TRUNC of a DATE is a DATE, and here a TIMESTAMP.
     Date,
@@ -23,37 +25,52 @@ pub enum Alike {
     No,
 }
 
-/// Which columns of the answer to `sql` it leaves without a name; or why it may mean another
-/// thing in Trino. `columns` are those of the tables it reads.
-pub fn unnamed_in_trino(
-    sql: &str,
-    columns: &[(&str, Alike)],
-) -> PResult<Result<Vec<usize>, &'static str>> {
-    let mut query = parse_query(sql)?;
-    Ok(Names::of(&mut query, columns)
-        .and_then(|names| {
-            let mut found = Ok(());
-            visit_queries(&mut query, &mut |query| {
-                if found.is_ok() {
-                    found = names.check_query(query);
-                }
-            });
-            found
+/// The most expressions an argument is that a GREATEST or LEAST repeats, to test it for NULL: one
+/// within another would double at each level.
+const REPEATED: usize = 64;
+
+/// Make `query`, as parsed from Trino's SQL over `tables`, one that gives Trino's answer here, its
+/// columns named as Trino names them; refused if it may give another.
+pub fn from_trino<'a>(
+    query: &mut Written<'a>,
+    tables: &[TableShape<'_>],
+    made_up: &'a MadeUp,
+) -> Result<(), PlanError> {
+    let columns: Vec<(&str, Alike)> = (tables.iter())
+        .flat_map(|table| {
+            table
+                .columns
+                .iter()
+                .copied()
+                .zip(table.alike.iter().copied())
         })
-        .and_then(|()| unnamed(&query, &[])))
+        .collect();
+    read(query, &columns, made_up).map_err(PlanError::Unsupported)
 }
 
 type Check = Result<(), &'static str>;
 
+fn read<'a>(query: &mut Written<'a>, columns: &[(&str, Alike)], made_up: &'a MadeUp) -> Check {
+    let names = Names::of(query, columns)?;
+    let mut done = Ok(());
+    visit_queries(query, &mut |query| {
+        if done.is_ok() {
+            done = names.read_query(query);
+        }
+    });
+    done?;
+    name_columns(query, &[], made_up)
+}
+
 /// What the names in a query stand for. No alias is a column's name, nor of two expressions.
-struct Names<'a> {
-    columns: &'a [(&'a str, Alike)],
+struct Names<'c, 'a> {
+    columns: &'c [(&'c str, Alike)],
     /// The aliases of what may be, or is computed from, a column of a kind but `Yes`.
     aliases: Vec<(&'a str, Alike)>,
 }
 
-impl<'a> Names<'a> {
-    fn of(query: &mut Written<'a>, columns: &'a [(&'a str, Alike)]) -> Result<Self, &'static str> {
+impl<'c, 'a> Names<'c, 'a> {
+    fn of(query: &mut Written<'a>, columns: &'c [(&'c str, Alike)]) -> Result<Self, &'static str> {
         let mut aliased: Vec<SelectItem<'a>> = Vec::new();
         visit_queries(query, &mut |query| {
             aliased.extend(
@@ -72,6 +89,9 @@ impl<'a> Names<'a> {
                 | Expr::Qualified { column: Ident(name), .. } if name.eq_ignore_ascii_case(alias));
             let others = (aliased.iter().take(at)).filter_map(|item| Some(item.alias?.0));
             let mut names = columns.iter().map(|(name, _)| *name).chain(others);
+            if starts_with_col(alias) {
+                return Err("an alias such as Trino gives a column without one");
+            }
             if !itself && names.any(|name| name.eq_ignore_ascii_case(alias)) {
                 // The two choose between them by different rules.
                 return Err("an alias that is another column's name");
@@ -107,6 +127,11 @@ impl<'a> Names<'a> {
                 func: AggFn::Count, ..
             } => false,
             Expr::Subquery(nested) => self.any_item_may_be(&nested.query, kind),
+            Expr::Cast { to: name, .. } | Expr::Call { name, .. }
+                if kind == Alike::Date && name.0.eq_ignore_ascii_case("date") =>
+            {
+                true
+            }
             _ => children(expr)
                 .into_iter()
                 .any(|child| self.may_be(child, kind)),
@@ -117,18 +142,19 @@ impl<'a> Names<'a> {
         (query.select.iter()).any(|item| self.may_be(&item.expr, kind))
     }
 
-    /// Whether `expr` is a DOUBLE for certain.
+    /// Whether each column `name` may be is of `kind`.
+    fn is_only(&self, name: &str, kind: Alike) -> bool {
+        let mut named = (self.columns.iter())
+            .filter(|(own, _)| own.eq_ignore_ascii_case(name))
+            .peekable();
+        named.peek().is_some() && named.all(|(_, own_kind)| *own_kind == kind)
+    }
+
+    /// Whether `expr`, already read, is a DOUBLE for certain.
     fn is_double(&self, expr: &Expr<'_>) -> bool {
         match expr {
-            Expr::Ident(Ident(name))
-            | Expr::Qualified {
-                column: Ident(name),
-                ..
-            } => {
-                let mut named = (self.columns.iter())
-                    .filter(|(own, _)| own.eq_ignore_ascii_case(name))
-                    .peekable();
-                named.peek().is_some() && named.all(|(_, kind)| *kind == Alike::Double)
+            Expr::Ident(name) | Expr::Qualified { column: name, .. } => {
+                self.is_only(name.0, Alike::Double)
             }
             Expr::Number(number) => number.is_double(),
             Expr::Cast { to, .. } => to.0.eq_ignore_ascii_case("double"),
@@ -141,11 +167,31 @@ impl<'a> Names<'a> {
                 ..
             } => self.is_double(arg),
             Expr::Binary { left, right, .. } => self.is_double(left) || self.is_double(right),
+            Expr::Call { name, args } if name.0.eq_ignore_ascii_case("round") => {
+                args.first().is_some_and(|arg| self.is_double(arg))
+            }
+            Expr::Call { name, .. } => name.0 == EPOCH,
             _ => false,
         }
     }
 
-    fn check_query(&self, query: &mut Written<'_>) -> Check {
+    /// Whether `expr`, already read, is a DATE for certain.
+    fn is_date(&self, expr: &Expr<'_>) -> bool {
+        match expr {
+            Expr::Ident(name) | Expr::Qualified { column: name, .. } => {
+                self.is_only(name.0, Alike::Date)
+            }
+            Expr::Cast { to, .. } => to.0.eq_ignore_ascii_case("date"),
+            Expr::Agg {
+                func: AggFn::Min | AggFn::Max,
+                arg,
+                ..
+            } => self.is_date(arg),
+            _ => false,
+        }
+    }
+
+    fn read_query(&self, query: &mut Written<'a>) -> Check {
         let Query {
             from,
             qualify,
@@ -194,10 +240,11 @@ impl<'a> Names<'a> {
         }
         exprs_mut(query)
             .into_iter()
-            .try_for_each(|expr| self.check(expr))
+            .try_for_each(|expr| self.read(expr))
     }
 
-    fn check(&self, expr: &Expr<'_>) -> Check {
+    /// Make `expr` the one that means here what it means in Trino.
+    fn read(&self, expr: &mut Expr<'a>) -> Check {
         match expr {
             Expr::Ident(name) | Expr::Qualified { column: name, .. } => {
                 if self.is(name.0, Alike::No) {
@@ -216,33 +263,37 @@ impl<'a> Names<'a> {
                 func,
                 arg,
                 distinct,
-                ..
             } => match func {
-                AggFn::Count if !distinct && arg.is_star() => return Ok(()),
+                AggFn::Count if !*distinct && arg.is_star() => return Ok(()),
                 AggFn::Count | AggFn::Sum | AggFn::Avg => {}
                 AggFn::Min | AggFn::Max if self.may_be(arg, Alike::Double) => {
                     return Err("the least or greatest of doubles");
                 }
                 AggFn::Min | AggFn::Max => {}
-                AggFn::ApproxDistinct => return Err("an approximate count"),
+                // Trino's name for it is another: see `read_call`.
+                AggFn::ApproxDistinct => return Err("a function that may differ"),
                 AggFn::Spread(_) | AggFn::Quantile(_) => {
                     return Err("a variance, a correlation or a quantile");
                 }
             },
-            Expr::Binary { op, left, right } => self.check_binary(*op, left, right)?,
             Expr::Compare { .. }
             | Expr::NotDistinct { .. }
             | Expr::Between { .. }
-            | Expr::In { .. } => return self.check_compared(children(expr)),
+            | Expr::In { .. } => return self.read_compared(children_mut(expr)),
             Expr::InQuery { left, query, .. } => {
                 if self.any_item_may_be(&query.query, Alike::Double) {
                     return Err("a comparison of doubles");
                 }
-                return self.check_compared(vec![left]);
+                return self.read_compared(vec![left]);
             }
-            Expr::Cast { expr, to } => return self.check_cast(expr, to.0),
-            Expr::Call { name, args } => {
-                self.check_call(&name.0.to_ascii_lowercase(), args)?;
+            Expr::Cast { expr, to } if to.0.eq_ignore_ascii_case("double") => {
+                return match **expr {
+                    Expr::Number(_) => Ok(()),
+                    _ => self.read(expr),
+                };
+            }
+            Expr::Call { name, args } if name.0.eq_ignore_ascii_case("nullif") => {
+                return self.read_compared(args.iter_mut().collect());
             }
             // No query as written has one.
             Expr::StarBut(_) | Expr::ColumnOr { .. } => return Err("a rewritten query"),
@@ -251,19 +302,34 @@ impl<'a> Names<'a> {
             | Expr::Number(_)
             | Expr::Str(_)
             | Expr::Null
+            | Expr::Binary { .. }
             | Expr::Like { .. }
             | Expr::And(..)
             | Expr::Or(..)
             | Expr::Not(_)
             | Expr::IsNull { .. }
             | Expr::Case { .. }
+            | Expr::Cast { .. }
+            | Expr::Call { .. }
             | Expr::Window(_)
             | Expr::Subquery(_)
             | Expr::Exists { .. } => {}
         }
-        children(expr)
-            .into_iter()
-            .try_for_each(|child| self.check(child))
+        for child in children_mut(expr) {
+            self.read(child)?;
+        }
+        match expr {
+            Expr::Binary { op, left, right } => self.check_binary(*op, left, right)?,
+            Expr::Cast { expr, to } => read_cast(expr, to.0)?,
+            Expr::Call { name, args } => {
+                let name = name.0.to_ascii_lowercase();
+                if let Some(read) = self.read_call(&name, args)? {
+                    *expr = read;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn check_binary(&self, op: BinOp, left: &Expr<'_>, right: &Expr<'_>) -> Check {
@@ -285,215 +351,226 @@ impl<'a> Names<'a> {
 
     /// Of values compared with each other, where a decimal literal is its exact value or the
     /// other's double.
-    fn check_compared(&self, operands: Vec<&Expr<'_>>) -> Check {
+    fn read_compared(&self, operands: Vec<&mut Expr<'a>>) -> Check {
         for operand in operands {
             if self.may_be(operand, Alike::Double) {
                 return Err("a comparison of doubles");
             }
             if !matches!(operand, Expr::Number(_)) {
-                self.check(operand)?;
+                self.read(operand)?;
             }
         }
         Ok(())
     }
 
-    fn check_cast(&self, expr: &Expr<'_>, to: &str) -> Check {
-        let to = to.to_ascii_lowercase();
-        match (to.as_str(), expr) {
-            ("double", Expr::Number(_)) => Ok(()),
-            ("double" | "varchar" | "date" | "timestamp", _) => self.check(expr),
-            // They round halves by different rules.
-            _ => Err("a cast but to DOUBLE, VARCHAR, DATE or TIMESTAMP"),
-        }
-    }
-
-    /// Of a call, its arguments' own expressions aside.
-    fn check_call(&self, name: &str, args: &[Expr<'_>]) -> Check {
-        const UNITS: [&str; 8] = [
-            "year", "quarter", "month", "week", "day", "hour", "minute", "second",
-        ];
-        let unit = |unit: &str| UNITS.iter().any(|own| own.eq_ignore_ascii_case(unit));
-        let same = match (name, args) {
+    /// What Trino's function `name`, in lower case, of `args`, already read, is here; `None` where
+    /// it is the function of that name.
+    fn read_call(
+        &self,
+        name: &str,
+        args: &mut Vec<Expr<'a>>,
+    ) -> Result<Option<Expr<'a>>, &'static str> {
+        const DIFFERS: &str = "a function that may differ";
+        Ok(Some(match (name, &mut args[..]) {
             (
                 "abs" | "floor" | "ceil" | "ceiling" | "length" | "lower" | "upper" | "coalesce"
                 | "starts_with" | "row_number" | "rank" | "dense_rank" | "lag" | "lead"
                 | "first_value" | "last_value",
                 _,
-            ) => true,
-            ("nullif", args) => return self.check_compared(args.iter().collect()),
+            )
+            | ("round", [_] | [_, Expr::Int(0..=15)])
+            | ("concat_ws", [Expr::Str(_), _, ..]) => return Ok(None),
             // From 0 there is no text there, and here from 1.
-            ("substring" | "substr", [_, Expr::Int(from), length @ ..]) => {
-                *from > 0 && matches!(length, [] | [Expr::Int(_)])
+            ("substring" | "substr", [_, Expr::Int(1..)] | [_, Expr::Int(1..), Expr::Int(_)]) => {
+                return Ok(None)
             }
-            ("replace", [_, Expr::Str(found), _]) | ("strpos", [_, Expr::Str(found)]) => {
-                !found.is_empty()
+            ("replace", [_, Expr::Str(found), _]) | ("strpos", [_, Expr::Str(found)])
+                if !found.is_empty() =>
+            {
+                return Ok(None)
             }
-            ("extract", [Expr::Str(field), _]) => unit(field),
-            ("date_trunc", [Expr::Str(field), time]) => {
-                unit(field) && !self.may_be(time, Alike::Date)
+            // There a NULL among them makes the answer NULL, and here it is left out.
+            ("concat", [_, _, ..]) => {
+                let mut joined = args.drain(..);
+                let first = joined.next().ok_or(DIFFERS)?;
+                joined.fold(first, |left, right| binary(BinOp::Concat, left, right))
             }
-            (name, [_]) => unit(name),
-            _ => false,
-        };
-        match same {
-            true => Ok(()),
-            false => Err("a function that may differ"),
-        }
+            ("greatest" | "least", [_, _, ..]) => {
+                if args.iter().any(|arg| self.may_be(arg, Alike::Double)) {
+                    return Err("the least or greatest of doubles");
+                }
+                let found = if name == "greatest" {
+                    "greatest"
+                } else {
+                    "least"
+                };
+                unless_null(found, take(args))?
+            }
+            ("mod", [left, right]) => {
+                self.check_binary(BinOp::Rem, left, right)?;
+                binary(BinOp::Rem, taken(left), taken(right))
+            }
+            ("approx_distinct", [value]) => Expr::Agg {
+                func: AggFn::ApproxDistinct,
+                distinct: false,
+                arg: Box::new(taken(value)),
+            },
+            ("date", [time]) => cast(taken(time), "date"),
+            ("to_unixtime", [time]) => call(EPOCH, vec![taken(time)]),
+            ("date_trunc", [Expr::Str(unit), time]) => {
+                let unit = field(unit).ok_or(DIFFERS)?;
+                if !self.may_be(time, Alike::Date) {
+                    return Ok(None);
+                }
+                if !self.is_date(time) || ["hour", "minute", "second"].contains(&unit) {
+                    return Err("a DATE_TRUNC of what may be a DATE");
+                }
+                // There it is a DATE, and here a TIMESTAMP.
+                let trunc = call("date_trunc", vec![Expr::Str(unit.into()), taken(time)]);
+                cast(trunc, "date")
+            }
+            ("extract", [Expr::Str(name), time]) => {
+                let field = Expr::Str(field(name).ok_or(DIFFERS)?.into());
+                call("extract", vec![field, taken(time)])
+            }
+            (name, [time]) => {
+                let field = Expr::Str(field(name).ok_or(DIFFERS)?.into());
+                call("extract", vec![field, taken(time)])
+            }
+            _ => return Err(DIFFERS),
+        }))
     }
 }
 
-/// The places in `query`'s answer of columns with neither an alias nor a column's name. `with`
-/// names the queries of a WITH around it.
-fn unnamed(query: &Written<'_>, with: &[&str]) -> Result<Vec<usize>, &'static str> {
-    if !query.select.iter().any(|item| item.expr.is_star()) {
-        return Ok((query.select.iter().enumerate())
-            .filter(|(_, item)| item.name().is_none())
-            .map(|(at, _)| at)
-            .collect());
+/// DuckDB's name for the seconds since 1970, a DOUBLE.
+const EPOCH: &str = "epoch";
+
+/// DuckDB's name for the part of a date that Trino names `name`, of those that are the same.
+fn field(name: &str) -> Option<&'static str> {
+    const FIELDS: [(&str, &str); 14] = [
+        ("year", "year"),
+        ("quarter", "quarter"),
+        ("month", "month"),
+        ("week", "week"),
+        ("week_of_year", "week"),
+        ("day", "day"),
+        ("day_of_month", "day"),
+        // Of Sunday 7, where DuckDB's DOW has 0.
+        ("dow", "isodow"),
+        ("day_of_week", "isodow"),
+        ("doy", "doy"),
+        ("day_of_year", "doy"),
+        ("hour", "hour"),
+        ("minute", "minute"),
+        ("second", "second"),
+    ];
+    let mut named = FIELDS
+        .iter()
+        .filter(|(own, _)| own.eq_ignore_ascii_case(name));
+    named.next().map(|(_, field)| *field)
+}
+
+/// Make a cast of `expr`, already read, to `to`, but DOUBLE, round as Trino's does.
+fn read_cast(expr: &mut Expr<'_>, to: &str) -> Check {
+    match (to.to_ascii_lowercase().as_str(), &*expr) {
+        // A tie goes away from zero there, and here to the even number. An integer stays itself.
+        ("integer" | "int" | "bigint", _) => {
+            *expr = call("round", vec![taken(expr)]);
+            Ok(())
+        }
+        ("varchar" | "date", _) => Ok(()),
+        ("timestamp", Expr::Str(text)) if fraction_digits(text) <= 3 => Ok(()),
+        ("timestamp", _) => Err("a cast to TIMESTAMP, there of milliseconds"),
+        _ => Err("a cast but to INTEGER, BIGINT, DOUBLE, VARCHAR, DATE or TIMESTAMP"),
     }
-    let own = query.from.with.iter().map(|cte| cte.name.0);
-    let with: Vec<&str> = with.iter().copied().chain(own).collect();
-    let of_with = |name: &str| with.iter().any(|own| own.eq_ignore_ascii_case(name));
-    match (&query.select[..], &query.from.source) {
-        ([_], Source::Named(name)) if !of_with(name.0) => Ok(Vec::new()),
-        ([_], Source::Nested { query, .. }) => unnamed(query, &with),
-        ([_], Source::SetOp(set_op)) => unnamed(&set_op.operands[0].query, &with),
+}
+
+/// How many digits `time` has after its seconds' point.
+fn fraction_digits(time: &str) -> usize {
+    let digits = |(_, after): (&str, &str)| after.bytes().take_while(u8::is_ascii_digit).count();
+    time.split_once('.').map_or(0, digits)
+}
+
+/// `function`, a GREATEST or LEAST, of `args`, or NULL if one of them is.
+fn unless_null<'a>(function: &'static str, args: Vec<Expr<'a>>) -> Result<Expr<'a>, &'static str> {
+    let known = |arg: &Expr<'_>| matches!(arg, Expr::Int(_) | Expr::Number(_) | Expr::Str(_));
+    let mut tests: Vec<Expr<'a>> = Vec::new();
+    for arg in args.iter().filter(|arg| !known(arg)) {
+        // A copy of a subquery would be another of the same number.
+        if size(arg) > REPEATED || has_query(arg) {
+            return Err("a GREATEST or LEAST of a subquery or a long expression");
+        }
+        tests.push(Expr::IsNull {
+            left: Box::new(arg.clone()),
+            negated: true,
+        });
+    }
+    let found = call(function, args);
+    let all = tests
+        .into_iter()
+        .reduce(|left, right| Expr::And(Box::new(left), Box::new(right)));
+    Ok(match all {
+        None => found,
+        Some(all) => Expr::Case {
+            branches: vec![(all, found)],
+            otherwise: None,
+        },
+    })
+}
+
+fn has_query(expr: &Expr<'_>) -> bool {
+    let is_one = matches!(
+        expr,
+        Expr::Subquery(_) | Expr::InQuery { .. } | Expr::Exists { .. }
+    );
+    is_one || children(expr).into_iter().any(has_query)
+}
+
+fn taken<'a>(expr: &mut Expr<'a>) -> Expr<'a> {
+    std::mem::replace(expr, Expr::Null)
+}
+
+fn call<'a>(name: &'static str, args: Vec<Expr<'a>>) -> Expr<'a> {
+    let name = Ident(name);
+    Expr::Call { name, args }
+}
+
+fn cast<'a>(expr: Expr<'a>, to: &'static str) -> Expr<'a> {
+    let (expr, to) = (Box::new(expr), Ident(to));
+    Expr::Cast { expr, to }
+}
+
+fn binary<'a>(op: BinOp, left: Expr<'a>, right: Expr<'a>) -> Expr<'a> {
+    let (left, right) = (Box::new(left), Box::new(right));
+    Expr::Binary { op, left, right }
+}
+
+fn starts_with_col(name: &str) -> bool {
+    name.get(..4)
+        .is_some_and(|start| start.eq_ignore_ascii_case("_col"))
+}
+
+/// Name each column of `query`'s answer that has neither an alias nor a column's name by its place,
+/// as Trino does. `with` names the queries of a WITH around it.
+fn name_columns<'a>(query: &mut Written<'a>, with: &[Ident<'a>], made_up: &'a MadeUp) -> Check {
+    if !query.select.iter().any(|item| item.expr.is_star()) {
+        for (at, item) in query.select.iter_mut().enumerate() {
+            if item.name().is_none() {
+                item.alias = Some(made_up.add(format!("_col{at}")));
+            }
+        }
+        return Ok(());
+    }
+    let own = query.from.with.iter().map(|cte| cte.name);
+    let with: Vec<Ident> = with.iter().copied().chain(own).collect();
+    let of_with = |name: &str| with.iter().any(|own| own.0.eq_ignore_ascii_case(name));
+    match (&query.select[..], &mut query.from.source) {
+        ([_], Source::Named(name)) if !of_with(name.0) => Ok(()),
+        ([_], Source::Nested { query, .. }) => name_columns(query, &with, made_up),
+        ([_], Source::SetOp(set_op)) => name_columns(&mut set_op.operands[0].query, &with, made_up),
         _ => Err("a * of a WITH's query or a join, or beside other columns"),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{unnamed_in_trino, Alike};
-
-    const COLUMNS: [(&str, Alike); 6] = [
-        ("id", Alike::Yes),
-        ("url", Alike::Yes),
-        ("at", Alike::Yes),
-        ("day", Alike::Date),
-        ("price", Alike::Double),
-        ("total", Alike::No),
-    ];
-
-    fn checked(sql: &str) -> Result<Vec<usize>, &'static str> {
-        unnamed_in_trino(sql, &COLUMNS).unwrap()
-    }
-
-    #[test]
-    fn finds_queries_that_mean_the_same() {
-        for sql in [
-            "SELECT url, COUNT(*) AS n FROM t WHERE id > 1.5 GROUP BY url ORDER BY n DESC LIMIT 10",
-            "SELECT url FROM t WHERE url LIKE '%a%' AND day >= DATE '2020-01-01'",
-            "SELECT date_trunc('hour', at) AS h, SUM(price) AS s FROM t GROUP BY 1 ORDER BY 1",
-            "SELECT AVG(id) / 100 AS a, price / 2 AS b, id % 10 AS c FROM t",
-            "SELECT day, EXTRACT(YEAR FROM day) AS y, month(at) AS m FROM t",
-            "SELECT COUNT(DISTINCT url) AS n, MAX(at) AS last, MIN(id) AS first FROM t",
-            "WITH w AS (SELECT url, COUNT(price) AS n FROM t GROUP BY url) SELECT url FROM w WHERE n > 5",
-            "SELECT a.id AS id FROM t a LEFT JOIN t b ON a.id = b.id WHERE b.url IS NULL",
-            "SELECT id, ROW_NUMBER() OVER (PARTITION BY url ORDER BY at) AS r FROM t",
-            "SELECT CASE id WHEN 1 THEN 'one' ELSE url END AS name FROM t",
-        ] {
-            assert_eq!(checked(sql), Ok(Vec::new()), "{sql}");
-        }
-        let sql = "SELECT url, COUNT(*), id + 1 FROM t GROUP BY url, id + 1";
-        assert_eq!(checked(sql), Ok(vec![1, 2]));
-        let sql = "SELECT * FROM (SELECT COUNT(*) FROM t)";
-        let id = [("id", Alike::Yes)];
-        assert_eq!(unnamed_in_trino(sql, &id).unwrap(), Ok(vec![0]));
-    }
-
-    #[test]
-    fn says_what_may_differ() {
-        for (sql, why) in [
-            ("SELECT id / 2 AS h FROM t", "a division"),
-            ("SELECT price / id AS h FROM t", "a division"),
-            ("SELECT SUM(id) / 0 AS h FROM t", "a division"),
-            ("SELECT id % id AS h FROM t", "a remainder"),
-            ("SELECT id * 1.1 AS x FROM t", "decimals"),
-            ("SELECT id FROM t WHERE price > 5", "comparison of doubles"),
-            ("SELECT MAX(price) AS m FROM t", "greatest of doubles"),
-            ("SELECT EXTRACT(DOW FROM at) AS d FROM t", "a function"),
-            ("SELECT date_trunc('month', day) AS m FROM t", "a function"),
-            ("SELECT GREATEST(id, 1) AS g FROM t", "a function"),
-            ("SELECT CONCAT(url, 'a') AS c FROM t", "a function"),
-            ("SELECT TRIM(url) AS c FROM t", "a function"),
-            ("SELECT STDDEV(id) AS s FROM t", "a variance"),
-            ("SELECT CORR(id, id) AS s FROM t", "a variance"),
-            ("SELECT MEDIAN(id) AS m FROM t", "a variance"),
-            (
-                "SELECT url, COUNT(*) AS n FROM t GROUP BY ROLLUP (url)",
-                "GROUPING SETS",
-            ),
-            (
-                "SELECT id FROM t a JOIN t b USING (id)",
-                "a JOIN with USING",
-            ),
-            ("SELECT a.* FROM t a", "a * of one table"),
-            (
-                "SELECT id FROM t WHERE regexp_matches(url, 'a')",
-                "a function",
-            ),
-            ("SELECT CAST(price AS BIGINT) AS c FROM t", "a cast"),
-            ("SELECT SUM(total) AS s FROM t", "unlike type"),
-            ("SELECT * FROM t", "unlike type"),
-            ("SELECT lower(url) AS url FROM t", "an alias"),
-            (
-                "SELECT n + 1 AS n FROM (SELECT COUNT(*) AS n FROM t) AS s ORDER BY n + 1",
-                "an alias",
-            ),
-            (
-                "SELECT n AS n, id AS n FROM (SELECT COUNT(*) AS n FROM t) AS s",
-                "an alias",
-            ),
-            ("SELECT id FROM t semi JOIN t b ON t.id = b.id", "SEMI"),
-            ("SELECT id FROM t UNION SELECT id FROM t", "set operation"),
-            (
-                "SELECT x FROM (SELECT id FROM t) AS s (x)",
-                "list of column names",
-            ),
-            // Through an alias, a subquery's value and a list of them.
-            (
-                "SELECT p FROM (SELECT price * 2 AS p FROM t) AS s WHERE p > 5",
-                "comparison of doubles",
-            ),
-            (
-                "SELECT date_trunc('year', d) AS y FROM (SELECT day AS d FROM t) AS s",
-                "a function",
-            ),
-            (
-                "SELECT id FROM t WHERE id < (SELECT SUM(price) FROM t)",
-                "comparison of doubles",
-            ),
-            (
-                "SELECT id FROM t WHERE id IN (SELECT price FROM t)",
-                "comparison of doubles",
-            ),
-            // In every place a query may be.
-            (
-                "SELECT id FROM t WHERE EXISTS (SELECT id / 2 AS h FROM t)",
-                "a division",
-            ),
-            (
-                "SELECT 1 AS o FROM t a JOIN t b ON a.id = b.id / 2 JOIN t c ON a.id = c.id",
-                "a division",
-            ),
-            (
-                "WITH w AS (SELECT id / 2 AS h FROM t) SELECT h FROM w",
-                "a division",
-            ),
-            (
-                "WITH w AS (SELECT COUNT(*) FROM t) SELECT * FROM (SELECT * FROM w) AS s",
-                "unlike type",
-            ),
-        ] {
-            let found = checked(sql);
-            assert!(
-                found.as_ref().is_err_and(|found| found.contains(why)),
-                "{sql}: {found:?}"
-            );
-        }
-        let of = [("id", Alike::Yes)];
-        let sql = "WITH w AS (SELECT COUNT(*) FROM t) SELECT * FROM (SELECT * FROM w) AS s";
-        assert!(unnamed_in_trino(sql, &of).unwrap().is_err());
-    }
-}
+mod tests;

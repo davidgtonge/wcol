@@ -21,9 +21,12 @@ use crate::plan::result::{
     window_task_steps,
 };
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
+#[cfg(feature = "native")]
+use crate::plan::sql_parser::from_trino;
 use crate::plan::sql_parser::{
-    arrange, break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Names,
-    NumberKind, OutputItem, ParseError, PlanError, Query, SelectItem, TableShape, Written,
+    arrange, break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Dialect,
+    Names, NumberKind, OutputItem, ParseError, PlanError, Query, SelectItem, Sql, TableShape,
+    Written,
 };
 use crate::plan::table_files::TableFiles;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
@@ -251,17 +254,31 @@ pub(crate) fn lower_rows(
 
 const UNSUPPORTED: &str = "sql is not supported by the planner";
 
-/// `sql`, of `tables`, parsed, its columns named and joins ordered ([`arrange`]), and its joins,
-/// set operations and EXISTS rewritten ([`unnest`]); the names the rewrites make up kept in
-/// `names`.
-pub(crate) fn parse_sql<'s>(
-    sql: &'s str,
+/// `sql`, of `tables`, parsed, of either dialect one tree, and its columns named and joins ordered
+/// ([`arrange`]); the names the rewrites make up kept in `names`.
+pub(crate) fn read_sql<'s>(
+    sql: Sql<'s>,
     tables: &[TableShape<'_>],
     names: &'s Names,
 ) -> WcolResult<Written<'s>> {
-    let mut written = parse_query(sql).map_err(unparsed)?;
+    let mut written = parse_query(sql.text).map_err(unparsed)?;
+    match sql.dialect {
+        Dialect::DuckDb => {}
+        #[cfg(feature = "native")]
+        Dialect::Trino => from_trino(&mut written, tables, names)
+            .map_err(|err| sql_error(err).context("Trino's SQL may mean another thing here"))?,
+    }
     arrange(&mut written, tables, names).map_err(sql_error)?;
-    unnest(written, names).map_err(sql_error)
+    Ok(written)
+}
+
+/// [`read_sql`], its joins, set operations and EXISTS rewritten ([`unnest`]).
+pub(crate) fn parse_sql<'s>(
+    sql: Sql<'s>,
+    tables: &[TableShape<'_>],
+    names: &'s Names,
+) -> WcolResult<Written<'s>> {
+    unnest(read_sql(sql, tables, names)?, names).map_err(sql_error)
 }
 
 /// SQL that does not parse, as a job reports it.
@@ -290,7 +307,7 @@ pub fn plan_sql(sql: &str, footer: &Plan) -> WcolResult<PlannedQuery> {
 
 fn plan_leaves(sql: &str, leaves: &[Leaf]) -> WcolResult<PlannedQuery> {
     let names = Names::default();
-    let (query, written) = inline(&parse_sql(sql, &[], &names)?, &[]).map_err(sql_error)?;
+    let (query, written) = inline(&parse_sql(sql.into(), &[], &names)?, &[]).map_err(sql_error)?;
     plan_inlined(query, &written, leaves, &[])
 }
 

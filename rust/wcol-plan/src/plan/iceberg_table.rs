@@ -7,12 +7,13 @@ use std::sync::Arc;
 use serde_json::Value;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_iceberg::{
-    manifests, vector_rows, Bounds, Column, ColumnType, Deletes, Error, Ranges, Room, Table,
-    TableFiles,
+    manifests, vector_rows, Bounds, Column, Deletes, Error, Ranges, Room, Table, TableFiles,
 };
 use wcol_parquet::footer_plan::Plan;
 use wcol_predicate::Predicate;
 
+#[cfg(feature = "native")]
+use crate::plan::column_types::alike;
 use crate::plan::iceberg_deletes::position_rows;
 use crate::plan::iceberg_files::{as_table, with_deleted, without_rows};
 use crate::plan::job::TableLocation;
@@ -20,8 +21,7 @@ use crate::plan::job_plan::{job_sources, take_byte_list, take_bytes, take_u32};
 use crate::plan::physical_plan::no_row_can_pass;
 use crate::plan::query_dispatch::{leaf_columns, parse_sql, unparsed};
 use crate::plan::sql_parser::{
-    inline, names_read, read_filters, subquery, unnamed_in_trino, Alike, Answer, Ident, Names,
-    Nesting, TableShape,
+    inline, names_read, read_filters, subquery, Answer, Ident, Names, Nesting, Sql, TableShape,
 };
 use crate::plan::TableFile;
 
@@ -66,7 +66,7 @@ pub struct IcebergTable {
 /// The table whose metadata file, then manifest list, then manifests, then files of deleted
 /// rows, in the order asked for, are `read`, as far as they were read, for a job of `sql` that
 /// calls it `name`.
-pub fn read_table(name: &str, sql: Option<&str>, read: &[&[u8]]) -> WcolResult<TableRead> {
+pub fn read_table(name: &str, sql: Option<Sql<'_>>, read: &[&[u8]]) -> WcolResult<TableRead> {
     let Some((metadata, read)) = read.split_first() else {
         return Err("no table metadata".into());
     };
@@ -148,50 +148,17 @@ pub fn tables_named(sql: &str) -> WcolResult<Vec<&str>> {
     Ok(names.into_iter().map(|name| name.0).collect())
 }
 
-/// Which columns of the answer to `sql`, over `tables`, it leaves without a name, if Trino's SQL,
-/// and so Athena's, gives it the same meaning; else what may differ.
-pub fn same_in_trino(
-    sql: &str,
-    tables: &[IcebergTable],
-) -> WcolResult<Result<Vec<usize>, &'static str>> {
-    let columns: Vec<(&str, Alike)> = (tables.iter())
-        .flat_map(|table| &table.columns)
-        .map(|column| (column.name.as_str(), alike(column.column_type)))
-        .collect();
-    unnamed_in_trino(sql, &columns).map_err(unparsed)
-}
-
-fn alike(column_type: ColumnType) -> Alike {
-    match column_type {
-        ColumnType::Int | ColumnType::Long | ColumnType::String | ColumnType::Timestamp => {
-            Alike::Yes
-        }
-        ColumnType::Date => Alike::Date,
-        ColumnType::Double => Alike::Double,
-        // Trino's sum of a FLOAT is one, its average of a DECIMAL is one; the others print otherwise.
-        ColumnType::Boolean
-        | ColumnType::Float
-        | ColumnType::Decimal { .. }
-        | ColumnType::Time
-        | ColumnType::Timestamptz
-        | ColumnType::TimestampNs
-        | ColumnType::TimestamptzNs
-        | ColumnType::Uuid
-        | ColumnType::Fixed(_)
-        | ColumnType::Binary
-        | ColumnType::Other => Alike::No,
-    }
-}
-
 /// What `sql` keeps of the rows of table `name`, of `columns`, each time it reads them
 /// ([`read_filters`]): a row that passes none is not needed. Nothing is known (no list) of a
 /// query that does not plan, which planning the job then says.
-fn table_filters(name: &str, sql: &str, columns: &[Column]) -> Vec<Vec<Predicate>> {
+fn table_filters(name: &str, sql: Sql<'_>, columns: &[Column]) -> Vec<Vec<Predicate>> {
     let footer = without_rows(columns);
     let columns = leaf_columns(&footer.leaves, &[]);
     let shape = TableShape {
         name,
         columns: columns.iter().map(|column| column.name).collect(),
+        #[cfg(feature = "native")]
+        alike: footer.leaves.iter().map(alike).collect(),
         rows: 0,
         values: Box::new(|_| None),
     };
@@ -379,7 +346,11 @@ pub fn read_table_wire(input: &[u8]) -> WcolResult<String> {
         .filter(|source| matches!(source.location, TableLocation::Iceberg(_)));
     let source = tables.nth(at).ok_or("no such Iceberg table in the job")?;
     let read = take_byte_list(&mut cur)?;
-    let read = read_table(&source.table, job.request.sql(), &read)?;
+    let read = read_table(
+        &source.table,
+        job.request.sql().map(|sql| job.written(sql)),
+        &read,
+    )?;
     Ok(table_read_json(&read))
 }
 

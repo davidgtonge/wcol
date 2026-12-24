@@ -12,11 +12,12 @@ use common::TOKEN;
 use serde_json::{json, Value};
 use warehouse::{client, expected, table, warehouse};
 use wcol_data::error::{ErrorClass, WcolResult};
+use wcol_plan::plan::job::{Dialect, Sql};
 use wcol_server::lake::{Lake, Limits, Table};
 
 const BUDGET: u64 = 1 << 30;
 
-fn rows_on(lake: &Lake, tables: &[Table], sql: &str, workers: usize) -> WcolResult<Value> {
+fn answer_on(lake: &Lake, tables: &[Table], sql: Sql, workers: usize) -> WcolResult<Value> {
     let limits = Limits {
         scans: workers as u32,
         memory: BUDGET,
@@ -26,7 +27,11 @@ fn rows_on(lake: &Lake, tables: &[Table], sql: &str, workers: usize) -> WcolResu
     };
     let tables = (tables.iter().map(|table| lake.locate(table))).collect::<WcolResult<Vec<_>>>()?;
     let answer = lake.plan(&tables, sql, limits)?.run(workers)?;
-    Ok(serde_json::from_str::<Value>(&answer.json).unwrap()["rows"].clone())
+    Ok(serde_json::from_str(&answer.json).unwrap())
+}
+
+fn rows_on(lake: &Lake, tables: &[Table], sql: &str, workers: usize) -> WcolResult<Value> {
+    Ok(answer_on(lake, tables, sql.into(), workers)?["rows"].clone())
 }
 
 fn sum(ids: &[i64]) -> i64 {
@@ -213,4 +218,113 @@ fn says_why_it_cannot_read_a_table_and_never_the_token() {
         "events",
         "there is no such file (404",
     );
+}
+
+/// The answers are Trino's by its documentation and source, not by a run of it.
+#[test]
+fn answers_trinos_sql_as_trino_does() {
+    let lake = client(&Arc::new(warehouse()), TOKEN);
+    let cases = [
+        // 2026-03-01 is a Sunday.
+        (
+            "visits",
+            "SELECT day_of_week(at), COUNT(*) FROM t GROUP BY 1 ORDER BY 1",
+            json!(["_col0", "_col1"]),
+            json!([[1, 100], [2, 100], [7, 100]]),
+        ),
+        (
+            "visits",
+            "SELECT date_trunc('month', date(at)) AS Month, COUNT(*) AS n FROM t
+             WHERE date(at) = DATE '2026-03-02' GROUP BY 1",
+            json!(["month", "n"]),
+            json!([["2026-03-01", 100]]),
+        ),
+        (
+            "visits",
+            "SELECT to_unixtime(at) FROM t WHERE id = 1",
+            json!(["_col0"]),
+            json!([[1_772_324_040]]),
+        ),
+        // A tie goes away from zero.
+        (
+            "visits",
+            "SELECT CAST(CAST(id AS DOUBLE) / 2 AS BIGINT) AS up,
+             CAST(CAST(0 - id AS DOUBLE) / 2 AS INTEGER) AS down, round(CAST(id AS DOUBLE) / 4, 1) AS r
+             FROM t WHERE id IN (1, 3, 5) ORDER BY id",
+            json!(["up", "down", "r"]),
+            json!([[1, -1, 0.3], [2, -2, 0.8], [3, -3, 1.3]]),
+        ),
+        (
+            "visits",
+            "SELECT country, CAST(AVG(id) AS BIGINT) AS a, CAST(SUM(id) AS BIGINT) AS s FROM t
+             WHERE id IN (0, 1, 4, 5) GROUP BY country ORDER BY country",
+            json!(["country", "a", "s"]),
+            json!([["DE", 3, 6], ["GB", 2, 4]]),
+        ),
+        (
+            "visits",
+            "SELECT CAST(a AS BIGINT) AS up FROM (SELECT AVG(id) AS a FROM t WHERE id IN (2, 3)) AS s",
+            json!(["up"]),
+            json!([[3]]),
+        ),
+        (
+            "visits",
+            "SELECT day_of_month(at) AS d, COUNT(*) AS n FROM t GROUP BY day_of_month(at)
+             HAVING CAST(AVG(id) AS BIGINT) = 150",
+            json!(["d", "n"]),
+            json!([[2, 100]]),
+        ),
+        // One NULL makes the answer NULL.
+        (
+            "events",
+            "SELECT concat(user_name, '-', country), greatest(user_name, country), least(id, 299),
+             mod(id, 10) FROM t WHERE id IN (299, 300) ORDER BY id",
+            json!(["_col0", "_col1", "_col2", "_col3"]),
+            json!([[null, null, 299, 9], ["user0-GB", "user0", 299, 0]]),
+        ),
+        (
+            "events",
+            "SELECT greatest(MAX(country), 'A'), greatest(MIN(id), 300) FROM t WHERE id < 200",
+            json!(["_col0", "_col1"]),
+            json!([[null, 300]]),
+        ),
+        (
+            "events",
+            "SELECT greatest(id, 398) AS g, COUNT(*) AS n FROM t GROUP BY greatest(id, 398) ORDER BY g",
+            json!(["g", "n"]),
+            json!([[398, 298], [399, 1]]),
+        ),
+        (
+            "events",
+            "SELECT approx_distinct(id) FROM t WHERE id IN (299, 300)",
+            json!(["_col0"]),
+            json!([[2]]),
+        ),
+        (
+            "events",
+            "SELECT ID FROM t ORDER BY id OFFSET 1 ROW FETCH NEXT 2 ROWS ONLY",
+            json!(["id"]),
+            json!([[101], [102]]),
+        ),
+        (
+            "events",
+            "SELECT * FROM (SELECT MAX(id), COUNT(*) FROM t) AS s",
+            json!(["_col0", "_col1"]),
+            json!([[399, 299]]),
+        ),
+        (
+            "events",
+            "SELECT id + 1 FROM t WHERE id = 100 UNION ALL SELECT id FROM t WHERE id = 200 ORDER BY 1",
+            json!(["_col0"]),
+            json!([[101], [200]]),
+        ),
+    ];
+    for workers in [1, 4] {
+        for (name, text, columns, rows) in &cases {
+            let dialect = Dialect::Trino;
+            let got = answer_on(&lake, &[table("t", name)], Sql { text, dialect }, workers);
+            let got = got.unwrap_or_else(|why| panic!("{text}: {why}"));
+            assert_eq!((&got["columns"], &got["rows"]), (columns, rows), "{text}");
+        }
+    }
 }

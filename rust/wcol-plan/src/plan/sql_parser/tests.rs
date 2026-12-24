@@ -86,6 +86,7 @@ fn limit_and_offset_in_either_order() {
     for sql in [
         "SELECT COUNT(*) FROM hits LIMIT 10 OFFSET 100",
         "SELECT COUNT(*) FROM hits OFFSET 100 LIMIT 10",
+        "SELECT COUNT(*) FROM hits OFFSET 100 ROWS FETCH FIRST 10 ROWS ONLY",
     ] {
         let query = parse_sql_v0(sql).unwrap();
         assert_eq!((query.limit, query.offset), (Some(10), Some(100)), "{sql}");

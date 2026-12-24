@@ -32,13 +32,15 @@ use crate::plan::physical_plan::{
     CrossSlot, GroupBytes, PhysicalPlannerConfig, Tables, WcolPhysicalPlan, NATIVE_FETCH_DEPTH,
     NATIVE_READS_AHEAD,
 };
+#[cfg(feature = "native")]
+use crate::plan::query_dispatch::read_sql;
 use crate::plan::query_dispatch::{
     parse_sql, plan_inlined, plan_logical_job, sql_error, PlannedQuery,
 };
 use crate::plan::result::check_exported;
+use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads, Sql};
 #[cfg(feature = "native")]
-use crate::plan::sql_parser::{arrange, parse_query, result_types, ResultType};
-use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads};
+use crate::plan::sql_parser::{result_types, ResultType};
 use crate::plan::subquery::{answer_subqueries, one_row, Answered, SourceTable, Sources};
 use crate::plan::table_files::TableFile;
 use wcol_data::catalog::Logical;
@@ -193,8 +195,8 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
         tables.push((table.as_str(), columns.collect()));
     }
     let names = Names::default();
-    let mut written = parse_query(sql).map_err(|err| WcolError::from(err.msg))?;
-    arrange(&mut written, &sources.shapes(), &names).map_err(sql_error)?;
+    let sql = host.job.written(sql);
+    let written = read_sql(sql, &sources.shapes(), &names)?;
     let types = result_types(&written, tables).map_err(sql_error)?;
     if types.len() != columns.len() {
         return Err(format!("{} types for {} columns", types.len(), columns.len()).into());
@@ -274,7 +276,7 @@ fn plan_model(
     use crate::plan::physical_plan::Shape;
     let sources = job_tables(&host.job.request, &host.files, &host.iceberg)?;
     let names = Names::default();
-    let written = parse_sql(query_sql, &sources.shapes(), &names)?;
+    let written = parse_sql(host.job.written(query_sql), &sources.shapes(), &names)?;
     let (query, items) = inline(&written, &[]).map_err(sql_error)?;
     let files = sources.table(one_table(&query)?)?.files();
     let planned =
@@ -343,6 +345,7 @@ fn plan_json(
         row_cap,
         group_bytes,
     };
+    let sql = host.job.written(sql);
     match next_graph(sql, &mut sources, steps, batch_rows, &config, late)? {
         Next::Subquery(exec, columns, group_bytes) => Ok(step(exec, columns, group_bytes)),
         Next::Pick(mut exec, columns, group_bytes) => {
@@ -426,7 +429,14 @@ fn plan_export(
         let output = late_output_plan(bucket, prefix, layout);
         attach_output_plan(exec, output, OutputFinalizer::None)
     };
-    let planned = match next_graph(&sql, &mut sources, steps, batch_rows, &config, late)? {
+    let planned = match next_graph(
+        host.job.written(&sql),
+        &mut sources,
+        steps,
+        batch_rows,
+        &config,
+        late,
+    )? {
         Next::Subquery(exec, columns, group_bytes) => return Ok(step(exec, columns, group_bytes)),
         // The pick carries the export's output plan, as the read-back does.
         Next::Pick(exec, columns, group_bytes) => {
@@ -586,7 +596,7 @@ impl Planned<'_> {
 /// first, in order ([`answer_subqueries`]), then a late read's two graphs where `late` says
 /// where its rows go and the query reads late, else the query's one graph.
 fn next_graph<'s>(
-    sql: &str,
+    sql: Sql<'_>,
     sources: &'s mut Sources,
     steps: &[&[u8]],
     batch_rows: u32,

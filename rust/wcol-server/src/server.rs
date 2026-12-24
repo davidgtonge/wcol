@@ -27,9 +27,10 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_http::{Connections, Method, Reply, Request};
+use wcol_plan::plan::job::{Dialect, Sql};
 use wcol_remote::turns::{Turn, Turns};
 
-use crate::athena::{named_as_athena, Athena};
+use crate::athena::Athena;
 use crate::background;
 use crate::lake::{Answer, Lake, Limits, Table};
 use crate::versions::Versions;
@@ -51,6 +52,8 @@ const RECONNECT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
+    /// Whose SQL the queries are.
+    pub dialect: Dialect,
     /// Queries that run at once.
     pub at_once: usize,
     /// Each one's.
@@ -109,6 +112,10 @@ impl Server {
         athena: Option<Athena>,
     ) -> WcolResult<Self> {
         if let Some(athena) = &athena {
+            if settings.dialect != Dialect::Trino {
+                let why = "Athena answers Trino's SQL: the queries must be of it";
+                return Err(WcolError::new(ErrorClass::BadInput, why));
+            }
             check_names(&tables, athena.database())?;
         }
         let versions = Versions::of(&lake, tables, settings.stale)?;
@@ -219,20 +226,14 @@ impl Server {
         let turn = self.turn(&self.turns, &mut waited)?;
         // Its version is chosen now, not when it came.
         let versions = self.versions.named_in(sql)?;
+        let sql = Sql {
+            text: sql,
+            dialect: self.settings.dialect,
+        };
         let planned = self.lake.plan(&versions, sql, self.settings.limits)?;
-        let unnamed = match self.athena {
-            Some(_) => Some(planned.same_in_athena(sql)?),
-            None => None,
-        };
-        let named = |mut answer: Answer| -> Result<Answer, Failed> {
-            if let Some(unnamed) = &unnamed {
-                answer.json = named_as_athena(&answer.json, unnamed)?;
-            }
-            Ok(answer)
-        };
         let workers = self.settings.workers;
         if planned.scanned() <= self.settings.heavy {
-            return Ok((waited, named(planned.run(workers)?)?));
+            return Ok((waited, planned.run(workers)?));
         }
         // Never hold a turn while waiting for a heavy one's: others could run in it.
         drop(turn);
@@ -243,7 +244,7 @@ impl Server {
             let why = format!("run a heavy query at a low priority: {why}");
             WcolError::new(ErrorClass::Retryable, why)
         })??;
-        Ok((waited, named(answer)?))
+        Ok((waited, answer))
     }
 
     /// One of `turns`, for a query that has `waited` so long already.

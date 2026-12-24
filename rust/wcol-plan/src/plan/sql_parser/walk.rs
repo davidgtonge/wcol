@@ -280,7 +280,7 @@ pub(super) fn sources_named<'a>(query: &mut Written<'a>) -> Vec<Ident<'a>> {
 }
 
 /// Calls `visit` on `query`, as parsed, and on every query nested in it, at any depth.
-#[cfg(feature = "iceberg")]
+#[cfg(any(feature = "iceberg", feature = "native"))]
 pub(super) fn visit_queries<'a>(query: &mut Written<'a>, visit: &mut impl FnMut(&mut Written<'a>)) {
     visit(query);
     let mut nested = Vec::new();

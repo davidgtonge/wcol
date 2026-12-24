@@ -184,27 +184,6 @@ impl Athena {
     }
 }
 
-/// WCOL's `answer` with its columns named as Athena names them: in lower case, and those at
-/// `unnamed` by their places.
-pub fn named_as_athena(answer: &str, unnamed: &[usize]) -> WcolResult<String> {
-    const HEAD: &str = "{\"columns\":";
-    let wrong = || WcolError::new(ErrorClass::Bug, "an answer without columns");
-    let rest = answer.strip_prefix(HEAD).ok_or_else(wrong)?;
-    // Its rows, which may be many, are not parsed.
-    let mut names = serde_json::Deserializer::from_str(rest).into_iter::<Vec<String>>();
-    let Some(Ok(mut columns)) = names.next() else {
-        return Err(wrong());
-    };
-    let rows = &rest[names.byte_offset()..];
-    columns
-        .iter_mut()
-        .for_each(|name| *name = name.to_lowercase());
-    for &at in unnamed {
-        *columns.get_mut(at).ok_or_else(wrong)? = format!("_col{at}");
-    }
-    Ok(format!("{HEAD}{}{rows}", json!(columns)))
-}
-
 /// Whether a query of `status` has its rows; an error if it never will.
 fn ended(status: &Value) -> WcolResult<bool> {
     let failed = |class| {
@@ -293,16 +272,7 @@ fn token() -> WcolResult<String> {
 mod tests {
     use serde_json::{json, Value};
 
-    use super::{json_value, named_as_athena};
-
-    #[test]
-    fn names_columns_as_athena_does() {
-        let answer = r#"{"columns":["URL","count_star()"],"rows":[["a]",1]]}"#;
-        let named = r#"{"columns":["url","_col1"],"rows":[["a]",1]]}"#;
-        assert_eq!(named_as_athena(answer, &[1]).unwrap(), named);
-        assert!(named_as_athena(answer, &[2]).is_err());
-        assert!(named_as_athena("{}", &[]).is_err());
-    }
+    use super::json_value;
 
     #[test]
     fn prints_values_as_wcol_does() {

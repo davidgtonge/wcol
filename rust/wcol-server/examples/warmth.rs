@@ -86,7 +86,7 @@ fn ask(lake: &Lake, sql: &str) -> Value {
         time: None,
     };
     let answer = (lake.locate(&hits))
-        .and_then(|hits| lake.plan(&[hits], sql, limits))
+        .and_then(|hits| lake.plan(&[hits], sql.into(), limits))
         .and_then(|planned| planned.run(WORKERS))
         .expect(sql);
     let mut answer: Value = serde_json::from_str(&answer.json).expect("JSON");

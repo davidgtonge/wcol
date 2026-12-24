@@ -5,6 +5,8 @@ fn tables() -> Vec<TableShape<'static>> {
     let table = |name, columns: &[&'static str]| TableShape {
         name,
         columns: columns.to_vec(),
+        #[cfg(feature = "native")]
+        alike: Vec::new(),
         rows: 1,
         values: Box::new(|_| None),
     };

@@ -15,7 +15,7 @@ use wcol_parquet::physical_type::{BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY, INT32, INT64
 use crate::plan::physical_plan::int_range;
 use crate::plan::refusal::{Refusal, Unread};
 #[cfg(feature = "native")]
-use crate::plan::sql_parser::ResultType;
+use crate::plan::sql_parser::{Alike, ResultType};
 use crate::plan::table_files::TableFiles;
 #[cfg(feature = "native")]
 use wcol_parquet::physical_type::{DOUBLE, FLOAT};
@@ -163,6 +163,35 @@ pub(crate) fn stored_type(leaf: &Leaf) -> ResultType {
         (_, DOUBLE) => ResultType::Float64,
         (Logical::String | Logical::Enum | Logical::Json, _) => ResultType::Text,
         _ => ResultType::Bytes,
+    }
+}
+
+/// How Trino differs in the type of `leaf`'s values.
+#[cfg(feature = "native")]
+pub(crate) fn alike(leaf: &Leaf) -> Alike {
+    if !leaf.is_flat() {
+        return Alike::No;
+    }
+    match stored_type(leaf) {
+        ResultType::Int32
+        | ResultType::Int64
+        | ResultType::Text
+        | ResultType::Timestamp {
+            unit: TimeUnit::Millis | TimeUnit::Micros,
+            utc: false,
+        } => Alike::Yes,
+        ResultType::Date => Alike::Date,
+        ResultType::Float64 => Alike::Double,
+        // Trino's sum of a REAL is one, its average of a DECIMAL is one; the others print otherwise.
+        ResultType::Boolean
+        | ResultType::Int53
+        | ResultType::IntegerSum
+        | ResultType::Float32
+        | ResultType::Decimal { .. }
+        | ResultType::Bytes
+        | ResultType::Uuid
+        | ResultType::Time { .. }
+        | ResultType::Timestamp { .. } => Alike::No,
     }
 }
 

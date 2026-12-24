@@ -12,11 +12,13 @@ use common::athena::Says;
 use common::TOKEN;
 use serde_json::{json, Value};
 use warehouse::{client, table, warehouse};
+use wcol_plan::plan::job::Dialect;
 use wcol_server::athena::{self, Athena};
 use wcol_server::lake::Limits;
 use wcol_server::server::{Server, Settings};
 
 const SETTINGS: Settings = Settings {
+    dialect: Dialect::DuckDb,
     at_once: 2,
     limits: Limits {
         scans: 2,
@@ -40,12 +42,20 @@ fn start(served: &Arc<common::Lake>, settings: Settings) -> String {
     start_beside(served, settings, None)
 }
 
-/// The address of one that hands `athena` what it does not answer.
+/// The address of one that hands `athena`, if there is one, what it does not answer.
 fn start_beside(
     served: &Arc<common::Lake>,
     settings: Settings,
     athena: Option<&Arc<common::athena::Athena>>,
 ) -> String {
+    let dialect = match athena {
+        Some(_) => Dialect::Trino,
+        None => settings.dialect,
+    };
+    let settings = Settings {
+        dialect,
+        ..settings
+    };
     let athena = athena.map(|athena| {
         Athena::new(athena::Config {
             endpoint: format!("http://{}", common::athena::serve(Arc::clone(athena))),
@@ -410,18 +420,26 @@ fn reads_athenas_pages_up_to_the_row_cap() {
     }
 }
 
-/// A name in the SQL that is another table in Athena would be answered from either.
+/// Of another dialect, or of a name that is another table in Athena, a query would have either's
+/// answer.
 #[test]
-fn athena_must_know_the_tables_by_the_same_names() {
-    let athena = Athena::new(athena::Config {
-        endpoint: "http://127.0.0.1:1".into(),
-        database: "db".into(),
-        workgroup: None,
-    });
-    let tables = vec![table("e", "events")];
-    let lake = client(&Arc::new(warehouse()), TOKEN);
-    let Err(why) = Server::new(lake, tables, SETTINGS, Some(athena)) else {
-        panic!("it took another name");
+fn athena_must_read_the_queries_alike() {
+    let refused = |name, dialect| {
+        let athena = Athena::new(athena::Config {
+            endpoint: "http://127.0.0.1:1".into(),
+            database: "db".into(),
+            workgroup: None,
+        });
+        let settings = Settings {
+            dialect,
+            ..SETTINGS
+        };
+        let lake = client(&Arc::new(warehouse()), TOKEN);
+        let server = Server::new(lake, vec![table(name, "events")], settings, Some(athena));
+        server.err().expect("it is refused").to_string()
     };
-    assert!(why.as_str().contains("Athena would read db.e"), "{why}");
+    let why = refused("e", Dialect::Trino);
+    assert!(why.contains("Athena would read db.e"), "{why}");
+    let why = refused("events", Dialect::DuckDb);
+    assert!(why.contains("Trino's SQL"), "{why}");
 }

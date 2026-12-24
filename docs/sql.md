@@ -93,7 +93,7 @@ Runs:
 - Each of these with a `FILTER (WHERE …)`.
 - `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` of at most 32 sets, and `GROUPING(k)`. WCOL reads the table once for each set.
-- `HAVING`, with or without `GROUP BY`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`.
+- `HAVING`, with or without `GROUP BY`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`, or `OFFSET 10 ROWS FETCH FIRST 5 ROWS ONLY`.
 
 NULLs sort last, with `DESC` too, unless `NULLS FIRST` says otherwise. Rows that `ORDER BY` leaves tied come in any order.
 
@@ -182,3 +182,41 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - Unsigned integers of 32 or 64 bits, unless the file's statistics show that all values are below 2³¹ or 2⁶³.
 
 A query that reads one fails before it starts, and names the column and its type. A column that the query does not read may be of any type.
+
+## Trino's and Athena's SQL
+
+`wcol-server --dialect trino` reads queries as Trino's SQL, which is Athena's too. It gives Trino's answer, or refuses. The `wcol` command, the packages and jobs read DuckDB's.
+
+It is a part of what the lists above run. These mean what they do in Trino:
+
+| Trino | Here |
+|---|---|
+| `day_of_week`, `dow` | 1 to 7, Sunday 7 |
+| `day_of_month`, `day_of_year`, `doy`, `week_of_year` | the same, also in `EXTRACT` |
+| `to_unixtime(t)`, `date(t)`, `mod(a, b)`, `approx_distinct(x)` | the same |
+| `date_trunc` of a `DATE` | a `DATE` |
+| `concat`, `greatest`, `least` with a NULL | NULL |
+| `CAST(2.5 AS BIGINT)` of a `DOUBLE` | 3: a tie goes away from zero |
+| a column without a name | `_col0`, by its place; every name in lower case |
+
+Refused, as the answer would differ or might:
+
+- `/` that may be of two integers, or by 0; `%` that may be by 0.
+- A comparison, `MIN`, `MAX`, `GREATEST` or `LEAST` of a `DOUBLE` column, for its `NaN`.
+- Arithmetic of a number with a point, such as `x * 0.35`, which Trino does in decimal digits. Write `x * 35e-2`.
+- `DECIMAL`, `REAL`, `BOOLEAN`, `TIME` and `UUID` columns, and a `TIMESTAMP` in UTC or of nanoseconds.
+- `CAST(x AS TIMESTAMP)`, which rounds to milliseconds there, but of a text of at most three digits after the second.
+- `trim`, `date_diff` and regular expressions: the names are the same and the answers are not.
+- Medians, quantiles, `STDDEV` and its kin, `ROLLUP`, `CUBE`, `GROUPING SETS`, `JOIN … USING` and `t.*`.
+- An alias that is also another column's name, or another alias.
+
+The answer still differs from Trino's in these:
+
+- `upper('ß')` is `ẞ`. In Trino it stays `ß`.
+- `approx_distinct` estimates in another way: close to the true count, but not Trino's number.
+- `SUM` and `AVG` of a `DOUBLE` may differ in their last digits, as they do in Trino from run to run.
+- `to_unixtime` takes a `TIMESTAMP` to be in UTC, where Trino takes the session's time zone. Of microseconds, its last digit may differ.
+- A `SUM` of integers past 64 bits is exact. Trino stops the query with an error.
+- What Trino turns away, WCOL may answer: a `DATE` compared with a text, `GROUP BY` of an alias, `concat` of numbers.
+
+These come from Trino's documentation and source. No Trino or Athena has been run beside WCOL to check them.

@@ -8,6 +8,8 @@ fn tables() -> Vec<TableShape<'static>> {
         TableShape {
             name,
             columns: columns.iter().map(|(name, _)| *name).collect(),
+            #[cfg(feature = "native")]
+            alike: Vec::new(),
             rows,
             values: Box::new(move |at| Some(values[at])),
         }

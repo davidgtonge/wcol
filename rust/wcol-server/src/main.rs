@@ -8,6 +8,8 @@
 //! With a query as an argument it runs that one, prints the answer as JSON and where its time
 //! went to stderr, and ends.
 //!
+//! - `--dialect duckdb|trino`: whose SQL the queries are; DuckDB's if not given. Trino's is
+//!   Athena's too.
 //! - `--listen ADDRESS`: `127.0.0.1:8080` if not given. There is no authentication.
 //! - `--at-once N`: queries that run at once, each within an equal share of the memory.
 //! - `--heavy BYTES`: queries that scan more, of which half as many run at once, and in
@@ -32,7 +34,7 @@ use std::time::{Duration, Instant};
 use wcol::file_at::temp_file;
 use wcol::native_job::remote_scans;
 use wcol::usable_memory::{budget_of, usable_memory};
-use wcol_plan::plan::job::IcebergName;
+use wcol_plan::plan::job::{Dialect, IcebergName, Sql};
 use wcol_remote::s3::{Config, S3};
 use wcol_server::blocks::Blocks;
 use wcol_server::catalog::{self, Catalog};
@@ -43,7 +45,7 @@ use wcol_server::server::{Server, Settings};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "usage: wcol-server --table NAME=NAMESPACE.TABLE [--table ...] [<sql>] \
-                     [--listen ADDRESS] [--at-once N] [--heavy BYTES] [--threads N] [--memory BYTES] \
+                     [--dialect duckdb|trino] [--listen ADDRESS] [--at-once N] [--heavy BYTES] [--threads N] [--memory BYTES] \
                      [--time-limit SECONDS] [--row-cap N] [--cache BYTES]";
 const LISTEN: &str = "127.0.0.1:8080";
 /// On 10 cores, of 1 to 10 at once, this gave 16 clients the shortest waits at the 95th percentile.
@@ -63,6 +65,7 @@ const CACHE_BYTES: u64 = 1 << 30;
 
 struct Args {
     tables: Vec<Table>,
+    dialect: Dialect,
     run: Run,
     limits: Limits,
     workers: usize,
@@ -94,13 +97,20 @@ fn run() -> Result<(), String> {
     let args = parse_args(env::args().skip(1))?;
     let lake = lake(args.cache)?;
     match args.run {
-        Run::One { sql } => one(&lake, &args.tables, &sql, args.limits, args.workers),
+        Run::One { sql } => {
+            let sql = Sql {
+                text: &sql,
+                dialect: args.dialect,
+            };
+            one(&lake, &args.tables, sql, args.limits, args.workers)
+        }
         Run::Serve {
             listen,
             at_once,
             heavy,
         } => {
             let settings = Settings {
+                dialect: args.dialect,
                 at_once,
                 limits: args.limits,
                 workers: args.workers,
@@ -123,7 +133,7 @@ fn run() -> Result<(), String> {
 fn one(
     lake: &Lake,
     tables: &[Table],
-    sql: &str,
+    sql: Sql<'_>,
     limits: Limits,
     workers: usize,
 ) -> Result<(), String> {
@@ -161,13 +171,14 @@ fn one(
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
-    let (mut tables, mut sql) = (Vec::new(), None);
+    let (mut tables, mut sql, mut dialect) = (Vec::new(), None, Dialect::default());
     let (mut listen, mut at_once, mut heavy) = (None, None, None);
     let (mut threads, mut memory, mut time) = (None, None, None);
     let (mut row_cap, mut cache) = (ROW_CAP, CACHE_BYTES);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--table" => tables.push(parse_table(&args.next().ok_or(USAGE)?)?),
+            "--dialect" => dialect = parse_dialect(&args.next().ok_or(USAGE)?)?,
             "--listen" => listen = Some(args.next().ok_or(USAGE)?),
             "--at-once" => at_once = Some(positive(args.next(), "--at-once")?),
             "--heavy" => heavy = Some(number(args.next(), "--heavy")?),
@@ -223,6 +234,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     };
     Ok(Args {
         tables,
+        dialect,
         run,
         limits,
         workers,
@@ -241,6 +253,14 @@ fn number<T: std::str::FromStr>(value: Option<String>, flag: &str) -> Result<T, 
     value
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| format!("{flag} needs a number"))
+}
+
+fn parse_dialect(name: &str) -> Result<Dialect, String> {
+    match name {
+        "duckdb" => Ok(Dialect::DuckDb),
+        "trino" => Ok(Dialect::Trino),
+        _ => Err(format!("--dialect takes duckdb or trino, not {name:?}")),
+    }
 }
 
 /// `orders=sales.eu.orders`: table `orders` of namespace `sales`, `eu`.

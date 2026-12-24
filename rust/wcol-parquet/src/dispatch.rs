@@ -9,20 +9,30 @@ use crate::selection::Selection;
 use crate::Counters;
 use crate::Malformed;
 
+/// Where a fused kernel marks the rows it reads: the batch's selection, when a filter is running,
+/// and the batch's row that the first row read is.
+// Two words, so it is passed as the two arguments it replaces, and the kernels take it apart
+// before their loops. One struct of everything the kernels share, read through `&mut self`,
+// cost the PLAIN byte-array filter 10 instructions a row (Q20, +1.6%).
+pub struct Mask<'a> {
+    pub selection: Option<&'a mut Selection>,
+    pub row_base: usize,
+}
+
 /// PLAIN integers of `W` bytes, tested by `pass` where they lie in the page → mask, a word of rows
 /// at a time.
 pub fn consume_plain_ints<const W: usize>(
     page: &mut DataPage,
     bytes: &[u8],
     present: &mut [u8],
-    row_base: usize,
-    mut mask: Option<&mut Selection>,
+    mask: Mask<'_>,
     pass: impl Fn([u8; W]) -> bool,
     counters: Option<&mut Counters>,
 ) -> Result<usize, Malformed> {
+    let (mut selection, row_base) = (mask.selection, mask.row_base);
     let read = page.consume_plain_ints(bytes, present, pass, |row, passed, rows| {
-        if let Some(mask) = mask.as_mut() {
-            mask::and_bits(&mut mask.words, row_base + row, passed, rows);
+        if let Some(selection) = selection.as_mut() {
+            mask::and_bits(&mut selection.words, row_base + row, passed, rows);
         }
     })?;
     if let Some(c) = counters {
@@ -32,24 +42,22 @@ pub fn consume_plain_ints<const W: usize>(
 }
 
 /// Dictionary ids → acceptance lookup → mask. Repeat runs update a range; packed ids a word.
-// Each argument is a separate buffer the decode loop reads or writes; a struct would only rename them.
-#[allow(clippy::too_many_arguments)]
 pub fn consume_dict(
     page: &mut DataPage,
     bytes: &[u8],
     present: &mut [u8],
-    row_base: usize,
-    mut mask: Option<&mut Selection>,
+    mask: Mask<'_>,
     mut ids: Option<&mut [u32]>,
     accept: &[u8],
     mut counters: Option<&mut Counters>,
 ) -> Result<usize, Malformed> {
+    let (mut selection, row_base) = (mask.selection, mask.row_base);
     let mut scratch = [0u32; 32];
     page.consume_dict(bytes, present, &mut scratch, |op| match op {
         crate::page::DictEmit::Run { row, id, count } => {
             let pass = accept.get(id as usize).copied().unwrap_or(0) != 0;
-            if let Some(mask) = mask.as_mut() {
-                predicate::and_dict_run(mask, row_base + row, count, pass);
+            if let Some(selection) = selection.as_mut() {
+                predicate::and_dict_run(selection, row_base + row, count, pass);
             }
             if let Some(out) = ids.as_mut() {
                 out[row..row + count as usize].fill(id);
@@ -59,8 +67,8 @@ pub fn consume_dict(
             }
         }
         crate::page::DictEmit::Block { row, ids: block } => {
-            if let Some(mask) = mask.as_mut() {
-                predicate::and_dict_ids(mask, row_base + row, block, accept);
+            if let Some(selection) = selection.as_mut() {
+                predicate::and_dict_ids(selection, row_base + row, block, accept);
             }
             if let Some(out) = ids.as_mut() {
                 out[row..row + block.len()].copy_from_slice(block);
@@ -70,8 +78,8 @@ pub fn consume_dict(
             }
         }
         crate::page::DictEmit::Null { row } => {
-            if let Some(mask) = mask.as_mut() {
-                mask.retain(row_base + row, false);
+            if let Some(selection) = selection.as_mut() {
+                selection.retain(row_base + row, false);
             }
         }
     })
@@ -82,11 +90,11 @@ pub fn consume_plain_bytes(
     page: &mut DataPage,
     bytes: &[u8],
     present: &mut [u8],
-    row_base: usize,
-    mut mask: Option<&mut Selection>,
+    mask: Mask<'_>,
     preds: &[wcol_predicate::CompiledPredicate],
     mut counters: Option<&mut Counters>,
 ) -> Result<usize, Malformed> {
+    let (mut selection, row_base) = (mask.selection, mask.row_base);
     use wcol_predicate::text::{LikeMatcher, TextPred};
     use wcol_predicate::CompiledPredicate;
     let mut searched = |slice: Option<&[u8]>| {
@@ -99,8 +107,8 @@ pub fn consume_plain_bytes(
             let want = want.as_ref();
             page.consume_plain_bytes(bytes, present, |row, slice| {
                 searched(slice);
-                if let Some(mask) = mask.as_mut() {
-                    mask.retain(row_base + row, slice == Some(want));
+                if let Some(selection) = selection.as_mut() {
+                    selection.retain(row_base + row, slice == Some(want));
                 }
             })
         }
@@ -111,9 +119,9 @@ pub fn consume_plain_bytes(
             let negated = *negated;
             page.consume_plain_bytes(bytes, present, |row, slice| {
                 searched(slice);
-                if let Some(mask) = mask.as_mut() {
+                if let Some(selection) = selection.as_mut() {
                     let hit = slice.is_some_and(|s| finder.find(s).is_some());
-                    mask.retain(
+                    selection.retain(
                         row_base + row,
                         if negated {
                             slice.is_some() && !hit
@@ -126,8 +134,8 @@ pub fn consume_plain_bytes(
         }
         _ => page.consume_plain_bytes(bytes, present, |row, slice| {
             searched(slice);
-            if let Some(mask) = mask.as_mut() {
-                mask.retain(
+            if let Some(selection) = selection.as_mut() {
+                selection.retain(
                     row_base + row,
                     slice.is_some_and(|s| predicate::bytes_pass(preds, s)),
                 );
@@ -154,8 +162,10 @@ mod tests {
                 &mut page,
                 &bytes,
                 &mut present,
-                start,
-                Some(&mut mask),
+                Mask {
+                    selection: Some(&mut mask),
+                    row_base: start,
+                },
                 |v| (30..=64).contains(&i32::from_le_bytes(v)),
                 Some(&mut counters),
             )

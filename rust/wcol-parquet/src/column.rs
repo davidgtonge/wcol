@@ -32,7 +32,7 @@ pub use self::output::{IdRoom, Output};
 
 use crate::arena::{Arena, TooLarge};
 use crate::codec::Decompressor;
-use crate::dispatch::{consume_dict, consume_plain_bytes, consume_plain_ints};
+use crate::dispatch::{consume_dict, consume_plain_bytes, consume_plain_ints, Mask};
 use crate::encoding::Encoding;
 use crate::footer;
 use crate::page::{self, ColumnType, DataPage, Kind, Out};
@@ -808,23 +808,26 @@ impl ChunkReader {
         let filled = *filled;
         let room = self.page(cx.arena).expect("a column's page is in its slot");
         let (bytes, present) = (&room[..page.size], &mut present[filled..filled + rows]);
-        let (reader, selection) = (&mut page.reader, cx.selection.as_deref_mut());
+        let reader = &mut page.reader;
+        let mask = Mask {
+            selection: cx.selection.as_deref_mut(),
+            row_base: filled,
+        };
         let counters = cx.counters.as_deref_mut();
         let read = match page.kernel {
             PageKernel::PlainInt32 { lo, hi } => {
                 let pass = |v| in_range(lo, hi, i32::from_le_bytes(v));
-                consume_plain_ints(reader, bytes, present, filled, selection, pass, counters)?
+                consume_plain_ints(reader, bytes, present, mask, pass, counters)?
             }
             PageKernel::PlainInt64 { lo, hi } => {
                 let pass = |v| in_range(lo, hi, i64::from_le_bytes(v));
-                consume_plain_ints(reader, bytes, present, filled, selection, pass, counters)?
+                consume_plain_ints(reader, bytes, present, mask, pass, counters)?
             }
             PageKernel::DictFilter => consume_dict(
                 reader,
                 bytes,
                 present,
-                filled,
-                selection,
+                mask,
                 // Only a page of ids has room for them: `UndeclaredIds`, before any read.
                 cx.plan.materialize.then(|| &mut ids[filled..]),
                 self.dictionary
@@ -834,9 +837,7 @@ impl ChunkReader {
             )?,
             PageKernel::PlainBytes => {
                 let preds = &cx.plan.preds;
-                let read = consume_plain_bytes(
-                    reader, bytes, present, filled, selection, preds, counters,
-                )?;
+                let read = consume_plain_bytes(reader, bytes, present, mask, preds, counters)?;
                 // The rows' values are not kept, but they are rows of a packed output: they
                 // get empty values, so that every row has its offsets for packing, filtering
                 // and keeping to go on from.

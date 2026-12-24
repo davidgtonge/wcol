@@ -23,6 +23,8 @@ flags=(--share "${RANDOM_PARALLEL_QUERIES:-4}"
 
 if [ "$status" -ne 0 ]; then
     printf '%s\n' "$err" >&2
+    # A process that a signal ends leaves no message of its own.
+    [ "$status" -le 128 ] || echo "wcol was killed by signal $((status - 128))" >&2
     exit "$status"
 fi
 

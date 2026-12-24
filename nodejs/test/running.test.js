@@ -51,14 +51,18 @@ test('an answer larger than the memory waits for a slow reader', async () => {
     for (const { values } of batch.columns) {
       bytes += values.byteLength ?? values.reduce((sum, value) => sum + value.length, 0);
     }
+    // Without the strings of the batches before, which V8 would else free when it pleases: some
+    // 800 MiB of them, and in one run on CI more than the bound below allows.
+    await collect();
     most = Math.max(most, process.memoryUsage().rss);
   }
   assert.equal(rows, 2_000_000);
   const grew = most - before;
   console.log(`${Math.round(bytes / MIB)} MiB read, ${Math.round(grew / MIB)} MiB held at most`);
   assert.ok(bytes > 8 * memory);
-  // Up to some 350 MiB of it is strings that V8 has not collected yet, whatever the answer's size.
-  assert.ok(grew < bytes - memory);
+  // What is held is the batch in hand, the query's memory and what the allocator has not given
+  // back: some 400 MiB, whatever the answer's size.
+  assert.ok(grew < bytes - memory, `${grew} held of ${bytes} read`);
   await assertQuiet(idle);
 });
 

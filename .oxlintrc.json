@@ -16,5 +16,13 @@
     "typescript/restrict-template-expressions": "off",
     // `new Array(n).fill(x)` is how a table of a known size is made.
     "unicorn/no-new-array": "off"
-  }
+  },
+  "overrides": [
+    {
+      // AGENTS.md: no non-null assertions, in what runs a job. A value an invariant says is
+      // there goes through `present`, which says what was missing.
+      "files": ["src/**", "cloudflare/src/**"],
+      "rules": { "typescript/no-non-null-assertion": "error" }
+    }
+  ]
 }

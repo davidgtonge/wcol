@@ -11,6 +11,7 @@
  */
 import { R2_MIN_PART_SIZE, type R2MultipartSession } from "./ports/r2-write.ts";
 import { ParquetUploadSink } from "./parquet-upload-sink.ts";
+import { present } from "../error-class.ts";
 
 const FRAME_OPEN = 1;
 const FRAME_DATA = 2;
@@ -86,8 +87,10 @@ export class HiveUploadSink implements ExportSink {
         if (this.payloadLeft === 0) await this.payloadEnd();
         continue;
       }
-      this.header[this.headerAt++] = chunk[at++]!;
-      const tag = this.header[0]!;
+      this.header.set(chunk.subarray(at, at + 1), this.headerAt);
+      at += 1;
+      this.headerAt += 1;
+      const tag = present(this.header[0], "a frame's tag");
       const need = HEADER[tag as keyof typeof HEADER];
       if (need === undefined) throw new Error(`partitioned parquet stream: unknown frame ${tag}`);
       if (this.headerAt === need + 1) await this.headerEnd(tag);

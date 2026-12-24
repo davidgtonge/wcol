@@ -12,7 +12,7 @@ import { COORDINATOR_SLOT, isShardExport } from "../execution-graph.ts";
 import type { ExportObject } from "../host/hive-upload-sink.ts";
 import type { GraphPlan } from "./job-replay.ts";
 import { finalizerInputBudget, finalizerInputGuard } from "./task-errors.ts";
-import { classOf, type WcolError } from "../error-class.ts";
+import { classOf, present, type WcolError } from "../error-class.ts";
 import { createStageTimeline, type StageTimeline } from "./stage-timeline.ts";
 import { createLimiter } from "../concurrency.ts";
 
@@ -262,7 +262,8 @@ export function graphShape(plan: GraphPlan): GraphShape {
     }
     const task = runnable(id);
     if (isShardExport(task.program)) {
-      const producer = edges.length === 1 ? byId.get(edges[0]!.from) : undefined;
+      const [only, ...others] = edges;
+      const producer = only && others.length === 0 ? byId.get(only.from) : undefined;
       if (!producer || producer.slot !== task.slot) {
         throw new Error(`shard export ${id} takes ${edges.length} producers; it must take one, on its own slot`);
       }
@@ -473,7 +474,7 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
 
   /** One scan: run it, then complete the consumers it sent nothing to. Failures are noted, not thrown. */
   const runScan = async (scanIndex: number): Promise<{ openedEdges: number }> => {
-    const scan = scans[scanIndex]!;
+    const scan = present(scans[scanIndex], `scan ${scanIndex}`);
     const ids = { taskId: scan.task.taskId, scanIndex };
     const queuedAt = timeline.now();
     // Time between entering the scan window and getting an opening permit.
@@ -494,7 +495,8 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
       const empty = scan.output.destinations.filter((destination) => !opened.has(destination.partition));
       if (empty.length > 0) {
         const handles = await prepareConsumers();
-        const handleOf = (taskId: number) => handles[consumers.findIndex((consumer) => consumer.task.taskId === taskId)]!;
+        const handleOf = (taskId: number) =>
+          present(handles[consumers.findIndex((consumer) => consumer.task.taskId === taskId)], `the consumer task ${taskId}`);
         await timeline.span("completeScan", ids, () =>
           Promise.all(empty.map((destination) => handleOf(destination.taskId).completeInput(scanIndex))),
         );

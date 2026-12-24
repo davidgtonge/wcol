@@ -1,18 +1,20 @@
 /**
  * A query's threads: Web Workers that run every task the plan puts on a node's slot, slot `s` on
- * thread `s % count`. The query worker keeps the coordinator's tasks, the reads and the units the
- * scans claim.
+ * thread `s % count`. The query worker keeps the coordinator's tasks, the reads, the units the
+ * scans claim and the memory budget.
  */
 
-import type { GraphRemote, PreparedTask } from "../runtime/coordinator/run-graph.ts";
-import { connect, moved, movedBytes, type Caller } from "./calls.ts";
-import type { ThreadMethods, ThreadOutput } from "./thread.ts";
+import { COORDINATOR_SLOT } from "../runtime/execution-graph.ts";
+import type { GraphRemote } from "../runtime/coordinator/run-graph.ts";
+import { errorReceipt, receiptError } from "../runtime/error-class.ts";
+import { connect, moved, movedBytes, type Caller, type Port } from "./calls.ts";
+import type { ThreadMethods } from "./thread.ts";
 
-/** What a thread asks of the query worker. */
+/** What a graph's threads ask of the query worker. */
 export type ThreadHost = {
   read(source: number, offset: number, length: number): Promise<Uint8Array>;
   nextUnit(taskId: number): number | null;
-  /** The Wasm memory thread `thread` holds now. */
+  /** Told the Wasm memory thread `thread` holds, whenever it changes. */
   memory(thread: number, bytes: number): void;
 };
 
@@ -29,78 +31,111 @@ function queryMethods(thread: number, host: () => ThreadHost) {
   };
 }
 
+/** A worker that runs `runThread`, `failed` told if its script fails. */
+export type ThreadWorker = Port & { terminate(): void };
+export type OpenThread = (failed: (error: Error) => void) => ThreadWorker;
+
 export type QueryThreads = {
-  /** The adapter of one graph: its tasks run on fresh instances of the module. */
+  /** The adapter of the query's next graph, for its tasks off the coordinator. */
   graph(host: ThreadHost, rowMemoryBytes: number): Promise<GraphRemote>;
-  /** Delete the threads' spill files and stop them; the bytes they spilled. */
+  /** Delete the threads' spill files, and stop them; resolves with the bytes they spilled. */
   end(): Promise<number>;
 };
 
-export async function startThreads(count: number, module: WebAssembly.Module): Promise<QueryThreads> {
+/** Whether `tasks` need threads: some run off the coordinator's slot. */
+export function needsThreads(tasks: readonly { slot: number }[]): boolean {
+  return tasks.some((task) => task.slot !== COORDINATOR_SLOT);
+}
+
+/** Whether this browser can give a stream to another worker, as threads do with their edges. */
+export function canRunThreads(): boolean {
+  const stream = new ReadableStream();
+  try {
+    structuredClone(stream, { transfer: [stream] });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Start `count` threads, connected to each other. */
+export async function startThreads(count: number, module: WebAssembly.Module, open: OpenThread): Promise<QueryThreads> {
   let current: ThreadHost | undefined;
-  const host = () => {
-    if (!current) throw new Error("a thread asked for work before a graph began");
+  const host = (): ThreadHost => {
+    if (!current) throw new Error("a thread asked for work before its graph began");
     return current;
   };
-  const workers = Array.from({ length: count }, () => new Worker(new URL("./thread.js", import.meta.url), { type: "module" }));
-  let failed!: (error: Error) => void;
-  /** Rejects if a thread's script fails: its calls are never answered. */
+  let failed: (error: Error) => void = () => undefined;
+  // A thread whose script fails answers no call: this fails them all.
   const broken = new Promise<never>((_resolve, reject) => (failed = reject));
   broken.catch(() => undefined);
-  const threads = workers.map((worker, thread) => {
-    worker.addEventListener("error", (event) => failed(new Error(`query thread failed: ${event.message || "it did not load"}`)));
-    const call = connect<ThreadMethods>(worker, queryMethods(thread, host));
-    return ((method, args, transfer) => Promise.race([call(method, args, transfer), broken])) as Caller<ThreadMethods>;
+  const threads = Array.from({ length: count }, (_, index) => {
+    const worker = open(failed);
+    const call = connect<ThreadMethods>(worker, queryMethods(index, host));
+    const calling: Caller<ThreadMethods> = (method, args, transfer) => Promise.race([call(method, args, transfer), broken]);
+    return { worker, call: calling, ports: Array.from({ length: count }, (): MessagePort | null => null) };
   });
-  const ports: (MessagePort | null)[][] = workers.map(() => workers.map(() => null));
-  for (let a = 0; a < count; a++) {
-    for (let b = a + 1; b < count; b++) {
+  for (const [a, left] of threads.entries()) {
+    for (const [b, right] of threads.entries()) {
+      if (a >= b) continue;
       const { port1, port2 } = new MessageChannel();
-      ports[a]![b] = port1;
-      ports[b]![a] = port2;
+      left.ports[b] = port1;
+      right.ports[a] = port2;
     }
   }
-  await Promise.all(threads.map((thread, i) => thread("connect", ports[i]!, ports[i]!.filter((port) => port !== null))));
-  const of = (task: { slot: number }): Caller<ThreadMethods> => threads[task.slot % count]!;
-
+  const of = ({ slot }: { slot: number }): Caller<ThreadMethods> => {
+    const thread = threads[slot % count];
+    if (!thread) throw new Error(`slot ${slot} has no thread`);
+    return thread.call;
+  };
   const remote: GraphRemote = {
     prepareTask: async (task, inputs, output) => {
-      const thread = of(task);
+      const call = of(task);
       const { taskId } = task;
-      const crossing: ThreadOutput = output.kind === "stream" ? { kind: "stream" } : output;
-      const { invokedSlots, body } = await thread("prepare", { task, inputs, output: crossing });
+      const { invokedSlots, body } = await call("prepare", { task, inputs, output: output.kind === "stream" ? { kind: "stream" } : output });
       if (output.kind === "stream" && body) output.attach(body);
-      const handle: PreparedTask = {
+      return {
         accept: async () => {
-          throw new Error(`task ${taskId} takes its edges on its own thread`);
+          throw new Error(`task ${taskId} takes its edges on its thread, from the threads that send them`);
         },
-        completeInput: async (input) => void (await thread("completeInput", { taskId, input })),
-        seal: () => thread("seal", taskId),
-        abort: (error) => thread("abort", { taskId, error }),
-        failure: thread("failure", taskId).catch((error: unknown) => ({ error })),
+        completeInput: async (input) => call("completeInput", { taskId, input }),
+        seal: () => call("seal", taskId),
+        abort: async (error) => {
+          const own = await call("abort", { taskId, reason: errorReceipt(error) });
+          return own ? receiptError(own) : null;
+        },
+        failure: call("ended", taskId).then(() => null, (error: unknown) => ({ error })),
         invokedSlots,
       };
-      return handle;
     },
     runScan: async (task, scanIndex, output, open) => {
-      // Its instance opens on its thread; the limit bounds only how many start at once.
+      // Its instance opens on its thread: the runner's limit bounds only the start.
       await open(async () => undefined);
       return of(task)("scan", { task, scanIndex, output });
     },
-    abortTask: async (task, error) => void (await of(task)("abortScan", { task, error })),
+    abortTask: (task, error) => of(task)("abortScan", { task, reason: errorReceipt(error) }),
   };
+  const stop = () => {
+    for (const { worker } of threads) worker.terminate();
+  };
+  try {
+    await Promise.all(threads.map(({ call, ports }) => call("connect", ports, ports.filter((port) => port !== null))));
+  } catch (error) {
+    stop();
+    throw error;
+  }
   return {
     graph: async (next, rowMemoryBytes) => {
       current = next;
-      await Promise.all(threads.map((thread) => thread("begin", { module, rowMemoryBytes })));
+      await Promise.all(threads.map(({ call }) => call("begin", { module, rowMemoryBytes })));
       return remote;
     },
     end: async () => {
       try {
-        const spilled = await Promise.all(threads.map((thread) => thread("end", undefined as never)));
+        const spilled = await Promise.all(threads.map(({ call }) => call("end", undefined)));
         return spilled.reduce((sum, bytes) => sum + bytes, 0);
       } finally {
-        for (const worker of workers) worker.terminate();
+        stop();
       }
     },
   };

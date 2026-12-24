@@ -9,7 +9,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { admit, browserProfile, planRequestFor } from "../src/browser/profile.ts";
+import { admit, browserProfile, defaultThreads, planRequestFor } from "../src/browser/profile.ts";
 import { runBrowserQuery } from "../src/browser/query.ts";
 import { querySpill } from "../src/browser/spill.ts";
 import { blobSource, footerCache, urlSource } from "../src/browser/source.ts";
@@ -19,6 +19,7 @@ import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import { ROOT } from "../scripts/harness.ts";
 import { rangeServer } from "../scripts/serve-browser.ts";
 import { openNodeSpillFile } from "./helpers/spill-file.ts";
+import { startNodeThreads } from "./helpers/threads.ts";
 
 const SAMPLE = path.join(ROOT, "data/hits_subset_500k.parquet");
 const MIB = 1024 * 1024;
@@ -34,6 +35,11 @@ function query(sql: string, source: QuerySource, memoryBytes = 1024 * MIB, foote
   return runBrowserQuery(instantiateCoordinatorWasm, browserProfile({ memoryBytes }), { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } }, source, footers, yieldNow, openNodeSpillFile);
 }
 
+function queryOnThreads(threads: number, sql: string, source: QuerySource, memoryBytes = 1024 * MIB, start = () => startNodeThreads(threads)) {
+  const request = { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } } as const;
+  return runBrowserQuery(instantiateCoordinatorWasm, browserProfile({ memoryBytes, threads }), request, source, footerCache(0), yieldNow, openNodeSpillFile, undefined, start);
+}
+
 /** `sql` over `source` at a URL, `confirm` asked before each graph reads it. */
 function queryUrl(sql: string, source: QuerySource, confirm: (bytes: number) => Promise<boolean>) {
   const request = { sql, table: "hits", location: { kind: "url", url: "http://example.invalid/hits.parquet" } } as const;
@@ -44,6 +50,74 @@ test("a browser budget is 64 MiB to 4 GiB", () => {
   assert.equal(browserProfile().memoryBytes, 1024 * MIB);
   assert.throws(() => browserProfile({ memoryBytes: 32 * MIB }), /64 MiB to 4096 MiB/);
   assert.throws(() => browserProfile({ memoryBytes: 5 * 1024 * MIB }), /64 MiB to 4096 MiB/);
+});
+
+test("a query gets a thread for each core and 256 MiB, up to four, in powers of two", () => {
+  const cases: [cores: number, mib: number | undefined, threads: number][] = [
+    [1, undefined, 1], [2, undefined, 2], [3, undefined, 2], [16, undefined, 4], [16, 4096, 4], [16, 512, 2], [16, 511, 1], [16, 64, 1],
+  ];
+  for (const [cores, mib, threads] of cases) assert.equal(defaultThreads(cores, mib && mib * MIB), threads, `${cores} cores, ${mib} MiB`);
+  assert.throws(() => browserProfile({ threads: 9 }), /threads must be 1 to 8, not 9/);
+});
+
+test("threads give the answers one gives", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  for (const sql of [
+    "SELECT COUNT(*) FROM hits",
+    "SELECT SUM(ResolutionWidth), MIN(URL) FROM hits WHERE AdvEngineID <> 0",
+    "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY RegionID ORDER BY u DESC, RegionID LIMIT 10",
+    "SELECT URL, COUNT(*) AS c FROM hits WHERE RegionID = -1 GROUP BY URL",
+    "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime, WatchID LIMIT 10",
+    "SELECT COUNT(*), SUM(LENGTH(a.Title)), MAX(b.URL) FROM hits a JOIN hits b ON a.WatchID = b.WatchID",
+    "WITH a AS (SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID) SELECT c, COUNT(*) AS n FROM a GROUP BY c ORDER BY n DESC, c LIMIT 5",
+    "SELECT UserID, WatchID, ROW_NUMBER() OVER (PARTITION BY UserID ORDER BY WatchID) AS r FROM hits ORDER BY r DESC, UserID, WatchID LIMIT 5",
+  ]) {
+    const one = await query(sql, source);
+    for (const threads of [2, 3]) assert.equal((await queryOnThreads(threads, sql, source)).text, one.text, `${threads} threads: ${sql}`);
+  }
+});
+
+test("threads spill within their budget, and answer as one that has room", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const sql = "SELECT WatchID, URL, COUNT(*) AS c FROM hits GROUP BY WatchID, URL ORDER BY c DESC, WatchID LIMIT 20";
+  const tight = await queryOnThreads(2, sql, source, 128 * MIB);
+  assert.equal(tight.text, (await query(sql, source)).text);
+  assert.ok(tight.stats.spilledBytes > 1 * MIB, `spilled ${tight.stats.spilledBytes} bytes`);
+  assert.ok(tight.stats.peakMemoryBytes <= 128 * MIB, `held ${tight.stats.peakMemoryBytes} bytes`);
+});
+
+test("a query on threads that fails stops them, and says why", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  let ended = 0;
+  const start = async () => {
+    const threads = await startNodeThreads(2);
+    return { ...threads, end: () => threads.end().finally(() => void (ended += 1)) };
+  };
+  const grouped = "SELECT WatchID, URL, Title, COUNT(*) AS c FROM hits GROUP BY WatchID, URL, Title ORDER BY c DESC LIMIT 1";
+  await assert.rejects(queryOnThreads(2, grouped, source, 64 * MIB, start), /needs more than its 64 MiB memory budget/);
+  assert.equal(ended, 1);
+  let reads = 0;
+  const failing: QuerySource = {
+    ...source,
+    read: async (offset, length) => {
+      if ((reads += 1) > 6) throw new Error("the disk went away");
+      return source.read(offset, length);
+    },
+  };
+  await assert.rejects(queryOnThreads(2, grouped, failing, undefined, start), /the disk went away/);
+  assert.equal(ended, 2);
+});
+
+test("a thread that does not start fails the query", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  let stopped = 0;
+  const start = () =>
+    startNodeThreads(2, (failed) => {
+      setImmediate(() => failed(new Error("it did not load")));
+      return { postMessage: () => undefined, addEventListener: () => undefined, terminate: () => void (stopped += 1) };
+    });
+  await assert.rejects(queryOnThreads(2, "SELECT RegionID, COUNT(*) FROM hits GROUP BY RegionID", source, undefined, start), /it did not load/);
+  assert.equal(stopped, 2);
 });
 
 test("the browser refuses Parquet output before it runs", async () => {

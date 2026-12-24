@@ -4,108 +4,120 @@
  * worker, sends edges to the other threads itself, and spills to a file of its own.
  */
 
-import { bytesSink, createInProcessRemote, type InProcessRemote } from "../runtime/coordinator/in-process.ts";
-import type { EdgeDestination, PreparedTask, RunnableTask, ScanOutput, ScanResult, SinkOutput } from "../runtime/coordinator/run-graph.ts";
+import { createInProcessRemote, type InProcessRemote } from "../runtime/coordinator/in-process.ts";
+import type { EdgeDestination, PreparedTask, RunnableTask, ScanOutput, TaskOutput } from "../runtime/coordinator/run-graph.ts";
+import { errorReceipt, receiptError, type ErrorReceipt } from "../runtime/error-class.ts";
 import { instantiateWasm } from "../runtime/host/wasm.ts";
-import { connect, moved, type Caller } from "./calls.ts";
-import { openSpillFile, querySpill } from "./spill.ts";
+import { connect, moved, type Caller, type Port } from "./calls.ts";
+import { querySpill, type SpillFile } from "./spill.ts";
 import type { QueryMethods } from "./threads.ts";
-import { messageYield } from "./yield.ts";
 
-/** A prepared task's output, as it crosses to a thread: a stream comes back with the task. */
-export type ThreadOutput = { kind: "stream" } | { kind: "edges"; input: number; destinations: readonly EdgeDestination[] } | { kind: "sink" } | { kind: "export"; taskId: number; program: Uint8Array };
+/** A prepared task's output, as it crosses to its thread: a stream comes back with the task. */
+export type ThreadOutput = Exclude<TaskOutput, { kind: "stream" }> | { kind: "stream" };
 
-type PeerMethods = { accept(edge: { taskId: number; input: number; stream: ReadableStream<Uint8Array> }): ReturnType<typeof nothing> };
+type Edge = { taskId: number; input: number; stream: ReadableStream<Uint8Array> };
+type PeerMethods = { accept(edge: Edge): Promise<{ value: undefined; transfer: Transferable[] }> };
 
-const nothing = async () => moved(undefined);
-const yieldNow = messageYield();
+const nothing = () => moved(undefined);
 
-let remote: InProcessRemote | undefined;
-const running = (): InProcessRemote => {
-  if (!remote) throw new Error("the thread has no graph");
-  return remote;
-};
-const prepared = new Map<number, PreparedTask>();
-const taskOf = (taskId: number): PreparedTask => {
-  const task = prepared.get(taskId);
-  if (!task) throw new Error(`the thread has no task ${taskId}`);
-  return task;
-};
-const peers: (Caller<PeerMethods> | undefined)[] = [];
-const spill = querySpill(openSpillFile);
-let graphs = 0;
+/** A graph as this thread runs its part of it. */
+type Running = { remote: InProcessRemote; prepared: Map<number, PreparedTask> };
 
-const peerMethods: PeerMethods = {
-  accept: async ({ taskId, input, stream }) => {
-    await running().acceptEdge(taskId, input, stream);
+export type ThreadMethods = ReturnType<typeof threadMethods>;
+
+/** Run a thread of the query worker at the other end of `port`. */
+export function runThread(port: Port, openSpill: () => Promise<SpillFile>, yieldNow: () => Promise<void>): void {
+  const query: Caller<QueryMethods> = connect<QueryMethods>(port, threadMethods((...call) => query(...call), openSpill, yieldNow));
+}
+
+function threadMethods(query: Caller<QueryMethods>, openSpill: () => Promise<SpillFile>, yieldNow: () => Promise<void>) {
+  const spill = querySpill(openSpill);
+  /** The other threads, by index; none at this one's own. */
+  let peers: (Caller<PeerMethods> | undefined)[] = [];
+  let graphs = 0;
+  let current: Running | undefined;
+  const running = (): Running => {
+    if (!current) throw new Error("the thread has no graph");
+    return current;
+  };
+  const taskOf = (taskId: number): PreparedTask => {
+    const task = running().prepared.get(taskId);
+    if (!task) throw new Error(`the thread has no task ${taskId}`);
+    return task;
+  };
+  const accept = async ({ taskId, input, stream }: Edge) => {
+    await running().remote.acceptEdge(taskId, input, stream);
     return nothing();
-  },
-};
-
-const methods = {
-  /** Port `i` leads to thread `i`; this thread has none to itself. */
-  connect: async (ports: (MessagePort | null)[]) => {
-    for (const port of ports) {
-      peers.push(port ? connect<PeerMethods>(port, peerMethods) : undefined);
-      port?.start();
-    }
-    return nothing();
-  },
-  /** Take up a new graph, on fresh instances of `module`. */
-  begin: async ({ module, rowMemoryBytes }: { module: WebAssembly.Module; rowMemoryBytes: number }) => {
-    const graphId = graphs++;
-    const instances: { memory: WebAssembly.Memory }[] = [];
-    let reported = 0;
-    prepared.clear();
-    remote = createInProcessRemote({
-      instance: async () => {
-        const instance = await instantiateWasm(module);
-        instances.push(instance);
-        return instance;
-      },
-      readAt: (source, offset, length) => query("read", { source, offset, length }),
-      nextUnit: (taskId) => query("nextUnit", taskId),
-      openSink: () => bytesSink(),
-      spill: (task) => ({ bucket: spill.bucket, keyPrefix: `g${graphId}/t${task.taskId}/` }),
-      rowMemoryBytes,
-      yieldToEventLoop: async () => {
-        const used = instances.reduce((sum, { memory }) => sum + memory.buffer.byteLength, 0);
-        if (used !== reported) await query("memory", (reported = used));
-        await yieldNow();
-      },
-      sendEdge: async ({ taskId, slot }, input, stream) => {
-        const peer = peers[slot % peers.length];
-        if (peer) await peer("accept", { taskId, input, stream }, [stream]);
-        else await running().acceptEdge(taskId, input, stream);
-      },
-    });
-    return nothing();
-  },
-  prepare: async ({ task, inputs, output }: { task: RunnableTask; inputs: number; output: ThreadOutput }) => {
-    let body: ReadableStream<Uint8Array> | undefined;
-    const handle = await running().prepareTask(task, inputs, output.kind === "stream" ? { kind: "stream", attach: (stream) => (body = stream) } : output);
-    prepared.set(task.taskId, handle);
-    return moved({ invokedSlots: handle.invokedSlots, body }, ...(body ? [body] : []));
-  },
-  failure: async (taskId: number) => moved(await taskOf(taskId).failure),
-  completeInput: async ({ taskId, input }: { taskId: number; input: number }) => {
-    await taskOf(taskId).completeInput(input);
-    return nothing();
-  },
-  seal: async (taskId: number) => moved<SinkOutput | null>(await taskOf(taskId).seal()),
-  abort: async ({ taskId, error }: { taskId: number; error: unknown }) => moved(await taskOf(taskId).abort(error)),
-  scan: async ({ task, scanIndex, output }: { task: RunnableTask; scanIndex: number; output: ScanOutput }) =>
-    moved<ScanResult>(await running().runScan(task, scanIndex, output, (open) => open())),
-  abortScan: async ({ task, error }: { task: RunnableTask; error: unknown }) => {
-    await running().abortTask?.(task, error);
-    return nothing();
-  },
-  /** Delete what the thread spilled; the bytes it wrote. */
-  end: async () => {
-    await spill.end();
-    return moved(spill.bytesWritten());
-  },
-};
-export type ThreadMethods = typeof methods;
-
-const query = connect<QueryMethods>(self as unknown as MessagePort, methods);
+  };
+  const sendEdge = async ({ taskId, slot }: EdgeDestination, input: number, stream: ReadableStream<Uint8Array>) => {
+    const peer = peers[slot % peers.length];
+    await (peer ? peer("accept", { taskId, input, stream }, [stream]) : accept({ taskId, input, stream }));
+  };
+  return {
+    /** Port `i` leads to thread `i`, null at this one's own index. */
+    connect: async (ports: readonly (MessagePort | null)[]) => {
+      peers = ports.map((port) => (port ? connect<PeerMethods>(port, { accept }) : undefined));
+      for (const port of ports) port?.start();
+      return nothing();
+    },
+    /** Take up the query's next graph, on fresh instances of `module`. */
+    begin: async ({ module, rowMemoryBytes }: { module: WebAssembly.Module; rowMemoryBytes: number }) => {
+      const graphId = graphs++;
+      const memories: WebAssembly.Memory[] = [];
+      let reported = 0;
+      const remote = createInProcessRemote({
+        instance: async () => {
+          const instance = await instantiateWasm(module);
+          memories.push(instance.memory);
+          return instance;
+        },
+        readAt: (source, offset, length) => query("read", { source, offset, length }),
+        nextUnit: (taskId) => query("nextUnit", taskId),
+        spill: (task) => ({ bucket: spill.bucket, keyPrefix: `g${graphId}/t${task.taskId}/` }),
+        rowMemoryBytes,
+        yieldToEventLoop: async () => {
+          const held = memories.reduce((sum, { buffer }) => sum + buffer.byteLength, 0);
+          if (held !== reported) await query("memory", (reported = held));
+          await yieldNow();
+        },
+        sendEdge,
+      });
+      current = { remote, prepared: new Map() };
+      return nothing();
+    },
+    prepare: async ({ task, inputs, output }: { task: RunnableTask; inputs: number; output: ThreadOutput }) => {
+      const { remote, prepared } = running();
+      let body: ReadableStream<Uint8Array> | undefined;
+      const handle = await remote.prepareTask(task, inputs, output.kind === "stream" ? { kind: "stream", attach: (stream) => (body = stream) } : output);
+      prepared.set(task.taskId, handle);
+      return moved({ invokedSlots: handle.invokedSlots, body }, ...(body ? [body] : []));
+    },
+    /** Answered once the task ends; fails as the task did. */
+    ended: async (taskId: number) => {
+      const failed = await taskOf(taskId).failure;
+      if (failed) throw failed.error;
+      return nothing();
+    },
+    completeInput: async ({ taskId, input }: { taskId: number; input: number }) => {
+      await taskOf(taskId).completeInput(input);
+      return nothing();
+    },
+    seal: async (taskId: number) => moved(await taskOf(taskId).seal()),
+    /** Answers with the failure the task had first, if any. */
+    abort: async ({ taskId, reason }: { taskId: number; reason: ErrorReceipt }) => {
+      const own = await taskOf(taskId).abort(receiptError(reason));
+      return moved(own ? errorReceipt(own) : null);
+    },
+    scan: async ({ task, scanIndex, output }: { task: RunnableTask; scanIndex: number; output: ScanOutput }) =>
+      moved(await running().remote.runScan(task, scanIndex, output, (open) => open())),
+    abortScan: async ({ task, reason }: { task: RunnableTask; reason: ErrorReceipt }) => {
+      await running().remote.abortTask?.(task, receiptError(reason));
+      return nothing();
+    },
+    /** Delete what the thread spilled; answers with the bytes it wrote. */
+    end: async () => {
+      await spill.end();
+      return moved(spill.bytesWritten());
+    },
+  };
+}

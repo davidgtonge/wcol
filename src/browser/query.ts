@@ -13,7 +13,7 @@ import { localWork } from "../runtime/coordinator/unit-claims.ts";
 import type { WcolStreamWasm } from "../runtime/host/wasm-stream.ts";
 import { admit, planRequestFor, resultBytesFor, rowBytesFor, type BrowserProfile, type TableLocation } from "./profile.ts";
 import { querySpill, type SpillFile } from "./spill.ts";
-import type { QueryThreads } from "./threads.ts";
+import { needsThreads, type QueryThreads } from "./threads.ts";
 
 /**
  * A fresh instance of the coordinator module, compiled once by the caller: it runs every task a
@@ -60,6 +60,7 @@ function counted(source: QuerySource): QuerySource & { reads(): number; bytes():
 /**
  * Run `request` over `source`, its footer from `footer`; resolves with the answer's JSON text.
  * What does not fit in its memory goes to the file `openSpill` gives, deleted as the query ends.
+ * With more than one thread, `startThreads` starts them, at the first graph that needs any.
  * `confirmDownload` is asked before each graph's first read of a URL, with the bytes its plan may
  * read of it, and ends the query if it says no.
  */
@@ -72,7 +73,9 @@ export async function runBrowserQuery(
   yieldNow: () => Promise<void>,
   openSpill: () => Promise<SpillFile>,
   confirmDownload: (bytes: number) => Promise<boolean> = async () => true,
-  startThreads?: () => Promise<QueryThreads>,
+  startThreads: () => Promise<QueryThreads> = async () => {
+    throw new Error("this host starts no threads");
+  },
 ): Promise<{ text: string; stats: QueryStats }> {
   const reader = counted(source);
   const spill = querySpill(openSpill);
@@ -83,7 +86,7 @@ export async function runBrowserQuery(
   let peakMemoryBytes = 0;
   /** The Wasm memory each thread last said it holds. */
   const threadBytes: number[] = [];
-  const threads = profile.threads > 1 ? await startThreads?.() : undefined;
+  let threads: QueryThreads | undefined;
   const measure = () => {
     const used = running.reduce((sum, instance) => sum + instance.memory.buffer.byteLength, threadBytes.reduce((sum, bytes) => sum + bytes, heldBytes));
     peakMemoryBytes = Math.max(peakMemoryBytes, used);
@@ -121,9 +124,9 @@ export async function runBrowserQuery(
       // A query's graphs number their tasks alike, and a task its runs.
       const graphId = graphs++;
       let confirmed: Promise<void> | undefined;
+      const nextUnit = localWork(graph.tasks);
       // The coordinator slot's tasks run on the instance that planned the query, and every other
       // slot's on one of its own, for each graph.
-      const nextUnit = localWork(graph.tasks);
       const options: InProcessOptions = {
         nextUnit,
         instance: async (slot) => {
@@ -145,8 +148,16 @@ export async function runBrowserQuery(
         yieldToEventLoop: guardedYield,
       };
       const here = createInProcessRemote(options);
+      const plan = {
+        plan: graph,
+        // The answering task takes its inputs in this thread, not over the network, and spills what
+        // it cannot hold: `guardedYield` bounds its memory, whatever is sent to it.
+        finalizerInputBytes: Infinity,
+      };
+      if (profile.threads === 1 || !needsThreads(graph.tasks)) return runGraph({ ...plan, remote: here });
       const stopped = new AbortController();
-      const nodes = await threads?.graph(
+      threads ??= await startThreads();
+      const nodes = await threads.graph(
         {
           read: async (source, offset, length) => options.readAt(source, offset, length),
           nextUnit,
@@ -161,14 +172,7 @@ export async function runBrowserQuery(
         },
         rowBytesFor(profile),
       );
-      return runGraph({
-        plan: graph,
-        remote: nodes ? bySlot(here, nodes) : here,
-        signal: stopped.signal,
-        // The answering task takes its inputs in this thread, not over the network, and spills what
-        // it cannot hold: `guardedYield` bounds its memory, whatever is sent to it.
-        finalizerInputBytes: Infinity,
-      });
+      return runGraph({ ...plan, remote: bySlot(here, nodes), signal: stopped.signal });
     },
   };
   try {

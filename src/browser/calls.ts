@@ -1,11 +1,17 @@
-/** Calls between two workers over a message port: each is answered with its value or its error. */
+/**
+ * Calls between two workers over a message port: each is answered with its value, or its error,
+ * which keeps its class (a posted `Error` loses it).
+ */
 
-type Port = {
+import { errorReceipt, receiptError, type ErrorReceipt } from "../runtime/error-class.ts";
+
+/** A message port, or a worker as one. */
+export type Port = {
   postMessage(message: unknown, transfer: Transferable[]): void;
   addEventListener(type: "message", listener: (event: MessageEvent) => void): void;
 };
 type Call = { call: number; method: string; args: unknown };
-type Reply = { reply: number; value: unknown } | { reply: number; error: unknown };
+type Reply = { reply: number; value: unknown } | { reply: number; failed: ErrorReceipt };
 
 /** What a call moves to the other side: a value, and the buffers, streams and ports in it that are given away. */
 export type Moved<T> = { value: T; transfer: Transferable[] };
@@ -34,7 +40,7 @@ export function connect<Theirs extends Methods>(port: Port, methods: Methods): C
       const { value, transfer } = await run(args as never);
       port.postMessage({ reply: call, value }, transfer);
     } catch (error) {
-      port.postMessage({ reply: call, error }, []);
+      port.postMessage({ reply: call, failed: errorReceipt(error) }, []);
     }
   };
   port.addEventListener("message", ({ data }: MessageEvent<Call | Reply>) => {
@@ -44,7 +50,7 @@ export function connect<Theirs extends Methods>(port: Port, methods: Methods): C
     }
     const waiter = waiting.get(data.reply);
     waiting.delete(data.reply);
-    if ("error" in data) waiter?.reject(data.error);
+    if ("failed" in data) waiter?.reject(receiptError(data.failed) ?? new Error("a call failed without a message"));
     else waiter?.resolve(data.value);
   });
   return (method, args, transfer = []) =>

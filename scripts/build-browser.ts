@@ -25,7 +25,6 @@ await esbuild.build({
     page: path.join(ROOT, "src/browser/page.ts"),
     wcol: path.join(ROOT, "src/browser/client.ts"),
     worker: path.join(ROOT, "src/browser/worker.ts"),
-    thread: path.join(ROOT, "src/browser/thread.ts"),
   },
   outdir: browserDir,
   bundle: true,

@@ -3,20 +3,21 @@
 use std::fmt;
 use std::io::{self, Read};
 use std::net::ToSocketAddrs;
-use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::ops::{Add, Range};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ureq::tls::{RootCerts, TlsConfig};
-use ureq::unversioned::transport::DefaultConnector;
+use ureq::unversioned::transport::{Connector, DefaultConnector};
 use ureq::{Agent, Timeout};
 use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::addresses::Addresses;
 use crate::concurrent;
+use crate::ticks::{is_tick, Ticks};
+use crate::traffic::{Next, Open, Progress, Traffic};
 use crate::turns::Turns;
 
 /// How long the hosts' addresses are used before they are looked up again, as a store may move.
@@ -65,6 +66,20 @@ pub struct Refusal {
 pub struct Usage {
     pub requests: u64,
     pub bytes: u64,
+    /// Those of the requests that were for the rest of an answer that fell far behind the others.
+    pub repeats: u64,
+}
+
+impl Add for Usage {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            requests: self.requests + other.requests,
+            bytes: self.bytes + other.bytes,
+            repeats: self.repeats + other.repeats,
+        }
+    }
 }
 
 /// One version of a file: its size, and what its store calls it.
@@ -87,8 +102,7 @@ pub struct Client<S> {
     patience: Patience,
     /// Of requests, held until each has given all its bytes.
     turns: Turns,
-    requests: AtomicU64,
-    bytes: AtomicU64,
+    traffic: Traffic,
 }
 
 /// How long a client waits.
@@ -101,6 +115,8 @@ pub(crate) struct Patience {
     pub connect: Duration,
     /// How long a connection may give nothing.
     pub read: Duration,
+    /// How long a body comes before it is compared with others, and is waited for at a time.
+    pub slow: Duration,
 }
 
 impl Default for Patience {
@@ -110,6 +126,7 @@ impl Default for Patience {
             backoff: Duration::from_millis(50),
             connect: Duration::from_secs(5),
             read: Duration::from_secs(15),
+            slow: Duration::from_secs(1),
         }
     }
 }
@@ -127,10 +144,29 @@ enum Part {
     Last(u64),
 }
 
+/// An answer that gives what was asked for.
+struct Answer<'a> {
+    /// Of the file, if the answer is a part of it.
+    version: Option<Version>,
+    body: Body<'a>,
+}
+
+/// An answer's body, yet to be read.
+struct Body<'a> {
+    reader: ureq::BodyReader<'static>,
+    open: Open<'a>,
+    patience: Patience,
+    began: Instant,
+    /// When it last gave something.
+    heard: Instant,
+}
+
 /// Why an attempt failed.
 enum Failed {
     /// Another may succeed.
     Passing(String),
+    /// It came far slower than others do, and another for the rest should be sooner.
+    Behind,
     /// Another would fail too.
     Lasting(ErrorClass, String),
 }
@@ -157,7 +193,7 @@ impl<S: Store> Client<S> {
             .input_buffer_size(RECEIVE_BYTES)
             .output_buffer_size(SEND_BYTES)
             .timeout_connect(Some(patience.connect))
-            .timeout_per_read(Some(patience.read))
+            .timeout_recv_response(Some(patience.read))
             .timeout_per_write(Some(patience.read))
             // A refusal's body says why, and `Store::REDIRECTS` are followed here, where each
             // address is looked at.
@@ -168,30 +204,32 @@ impl<S: Store> Client<S> {
         let addresses = Addresses::new(ADDRESSES_FRESH, |host: &str| {
             Ok(host.to_socket_addrs()?.collect())
         });
-        let agent = Agent::with_parts(config, DefaultConnector::default(), addresses);
+        let connector = DefaultConnector::default().chain(Ticks(patience.slow));
+        let agent = Agent::with_parts(config, connector, addresses);
         Self {
             store,
             agent,
             patience,
             turns: Turns::new(at_once),
-            requests: AtomicU64::new(0),
-            bytes: AtomicU64::new(0),
+            traffic: Traffic::new(),
         }
     }
 
     pub fn usage(&self) -> Usage {
-        Usage {
-            requests: self.requests.load(Ordering::Relaxed),
-            bytes: self.bytes.load(Ordering::Relaxed),
-        }
+        self.traffic.usage()
     }
 
     /// All of `file`, which may have at most `most` bytes.
     pub fn whole(&self, file: &S::File, most: u64) -> WcolResult<Vec<u8>> {
-        let bytes = self.attempts(file, Part::Whole, None, |response| {
-            let mut bytes = Vec::new();
-            let mut body = response.into_body().into_reader().take(most + 1);
-            body.read_to_end(&mut bytes)?;
+        let bytes = self.attempts(file, |_| {
+            let mut body = self.get(file, Part::Whole, None)?.body;
+            let (mut bytes, mut piece) = (Vec::new(), [0; RECEIVE_BYTES]);
+            while bytes.len() as u64 <= most {
+                match body.some(&mut piece)? {
+                    Some(0) => break,
+                    given => bytes.extend_from_slice(&piece[..given.unwrap_or(0)]),
+                }
+            }
             Ok(bytes)
         })?;
         if bytes.len() as u64 > most {
@@ -217,9 +255,20 @@ impl<S: Store> Client<S> {
         if buf.is_empty() {
             return Ok(());
         }
-        let length = buf.len() as u64;
-        self.attempts(file, Part::Range { offset, length }, version, |response| {
-            Ok(response.into_body().into_reader().read_exact(buf)?)
+        // What has come of it, and of which version: an attempt asks for the rest of that one.
+        let (mut arrived, mut seen) = (0, None);
+        self.attempts(file, |repeats| {
+            let part = Part::Range {
+                offset: offset + arrived as u64,
+                length: (buf.len() - arrived) as u64,
+            };
+            let mut answer = self.get(file, part, version.or(seen.as_ref()))?;
+            let got = answer.body.fill(buf, &mut arrived, repeats);
+            match answer.version.filter(Version::is_told) {
+                Some(version) if arrived > 0 => seen = Some(version),
+                _ => arrived = 0,
+            }
+            got
         })
     }
 
@@ -231,31 +280,36 @@ impl<S: Store> Client<S> {
 
     /// `file`'s version, and its last `length` bytes, or all of them if it has fewer.
     pub fn last(&self, file: &S::File, length: u64) -> WcolResult<(Version, Vec<u8>)> {
-        self.attempts(file, Part::Last(length), None, |response| {
-            let version = Version::of(&response)?;
+        self.attempts(file, |repeats| {
+            let mut answer = self.get(file, Part::Last(length), None)?;
+            let version = answer.version.ok_or_else(sizeless)?;
             let mut bytes = vec![0; length.min(version.size) as usize];
-            response.into_body().into_reader().read_exact(&mut bytes)?;
+            answer.body.fill(&mut bytes, &mut 0, repeats)?;
             Ok((version, bytes))
         })
     }
 
-    /// Ask for `part` of `file`, of `version` if one is given, until `read` has its body or
-    /// asking again would not help.
+    /// `ask` for something of `file` until it has it or asking again would not help. It is told how
+    /// often it was asked again as an answer was slow.
     fn attempts<T>(
         &self,
         file: &S::File,
-        part: Part,
-        version: Option<&Version>,
-        mut read: impl FnMut(Response) -> Result<T, Failed>,
+        mut ask: impl FnMut(u32) -> Result<T, Failed>,
     ) -> WcolResult<T> {
         let mut wait = self.patience.backoff;
-        let mut attempt = 1;
+        let (mut attempt, mut repeats) = (1, 0);
         loop {
             let turn = self.turns.wait();
-            let got = self.get(file, part, version).and_then(&mut read);
+            let got = ask(repeats);
             drop(turn);
             let (class, why) = match got {
                 Ok(got) => return Ok(got),
+                // No failure: the next may fail as often as this one could.
+                Err(Failed::Behind) => {
+                    repeats += 1;
+                    (wait, attempt) = (self.patience.backoff, 1);
+                    continue;
+                }
                 Err(Failed::Passing(_)) if attempt < self.patience.attempts => {
                     thread::sleep(wait);
                     wait *= 2;
@@ -269,13 +323,13 @@ impl<S: Store> Client<S> {
         }
     }
 
-    /// An answer that gives `part` of `file`, its body yet to be read.
+    /// An answer that gives `part` of `file`, of `version` if one is given.
     fn get(
         &self,
         file: &S::File,
         part: Part,
         version: Option<&Version>,
-    ) -> Result<Response, Failed> {
+    ) -> Result<Answer<'_>, Failed> {
         let range = part.header();
         let mut url = self.store.url(file)?;
         for _ in 0..=S::REDIRECTS {
@@ -284,11 +338,22 @@ impl<S: Store> Client<S> {
             headers.extend(etag.map(|etag| ("if-match", etag.to_owned())));
             headers.extend(range.clone().map(|range| ("range", range)));
             let headers = self.store.headers(&url, headers);
+            let open = self.traffic.open(host(&url));
             let response = self.send(&url, &headers)?;
-            match response.status().as_u16() {
-                301 | 302 | 303 | 307 | 308 if S::REDIRECTS > 0 => url = moved(&url, &response)?,
-                _ => return self.checked(response, part, version),
+            if S::REDIRECTS > 0 && matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
+            {
+                url = moved(&url, &response)?;
+                continue;
             }
+            let (version, response) = self.checked(response, part, version)?;
+            let body = Body {
+                reader: response.into_body().into_reader(),
+                open,
+                patience: self.patience,
+                began: Instant::now(),
+                heard: Instant::now(),
+            };
+            return Ok(Answer { version, body });
         }
         let why = format!("it was redirected more than {} times", S::REDIRECTS);
         Err(Failed::Lasting(ErrorClass::BadInput, why))
@@ -299,44 +364,87 @@ impl<S: Store> Client<S> {
         let request = (headers.iter()).fold(request, |request, (name, value)| {
             request.header(*name, value)
         });
-        self.requests.fetch_add(1, Ordering::Relaxed);
         (request.call()).map_err(|err| unanswered(err, &self.patience))
     }
 
-    /// `response`, if it gives `part` of a file and it is still `version`.
+    /// `response`, if it gives `part` of a file and that is still of `version`, with the version
+    /// that it says it is of.
     fn checked(
         &self,
         response: Response,
         part: Part,
         version: Option<&Version>,
-    ) -> Result<Response, Failed> {
-        let given = match (response.status().as_u16(), part) {
-            (200, Part::Whole) => {
-                let length = header(&response, "content-length");
-                length.and_then(|length| length.parse().ok()).unwrap_or(0)
-            }
+    ) -> Result<(Option<Version>, Response), Failed> {
+        match (response.status().as_u16(), part) {
+            (200, Part::Whole) => Ok((None, response)),
             (206, Part::Range { .. } | Part::Last(_)) => {
-                let now = Version::of(&response)?;
+                let now = Version::of(&response).ok_or_else(sizeless)?;
                 if version.is_some_and(|version| *version != now) {
                     return Err(changed());
                 }
-                part.check(&response, now.size)?
+                part.check(&response, now.size)?;
+                Ok((Some(now), response))
             }
             (200, Part::Range { .. } | Part::Last(_)) => {
                 // Dropped with its body unread, which ends the connection.
                 let why = "its server sends the whole file when asked for a part of it, and WCOL \
                            reads files in parts";
-                return Err(Failed::Lasting(ErrorClass::Refused, why.into()));
+                Err(Failed::Lasting(ErrorClass::Refused, why.into()))
             }
             // A store that compares no `ETag` may say 416, of a version that is shorter.
-            (412, _) | (416, Part::Range { .. }) if version.is_some() => return Err(changed()),
+            (412, _) | (416, Part::Range { .. }) if version.is_some() => Err(changed()),
             _ => {
                 let refusal = Refusal::of(response);
-                return Err(refusal.failed(self.store.advice(&refusal)));
+                Err(refusal.failed(self.store.advice(&refusal)))
             }
-        };
-        self.bytes.fetch_add(given, Ordering::Relaxed);
-        Ok(response)
+        }
+    }
+}
+
+impl Body<'_> {
+    /// Fill the rest of `buf`, of which so much has `arrived`, with all that it gives. Its rest was
+    /// asked for again `repeats` times before.
+    fn fill(&mut self, buf: &mut [u8], arrived: &mut usize, repeats: u32) -> Result<(), Failed> {
+        while *arrived < buf.len() {
+            let given = self.some(&mut buf[*arrived..])?;
+            if given == Some(0) {
+                return Err(Failed::Passing("its server stopped answering".into()));
+            }
+            *arrived += given.unwrap_or(0);
+            let progress = Progress {
+                given: self.open.given,
+                left: (buf.len() - *arrived) as u64,
+                took: self.began.elapsed(),
+                repeats,
+            };
+            if progress.next(self.open.others(), self.patience.slow) == Next::AskAgain {
+                self.open.repeated();
+                return Err(Failed::Behind);
+            }
+        }
+        Ok(())
+    }
+
+    /// What comes next of it, into `buf`: no bytes at its end, and `None` if there is nothing yet.
+    fn some(&mut self, buf: &mut [u8]) -> Result<Option<usize>, Failed> {
+        match self.reader.read(buf).map_err(ureq::Error::from) {
+            Ok(given) => {
+                self.heard = Instant::now();
+                self.open.give(given as u64);
+                Ok(Some(given))
+            }
+            Err(err) if is_tick(&err) && self.heard.elapsed() < self.patience.read => Ok(None),
+            Err(err) => {
+                let why = match err {
+                    ureq::Error::Io(err) => format!(": {err}"),
+                    ureq::Error::Timeout(_) => " in the middle of it".into(),
+                    _ => String::new(),
+                };
+                Err(Failed::Passing(format!(
+                    "its server stopped answering{why}"
+                )))
+            }
+        }
     }
 }
 
@@ -352,8 +460,8 @@ impl Part {
         }
     }
 
-    /// How many bytes `response` gives, if they are these of a file of `size` and no others.
-    fn check(self, response: &Response, size: u64) -> Result<u64, Failed> {
+    /// Fails if `response` does not give these bytes of a file of `size` and no others.
+    fn check(self, response: &Response, size: u64) -> Result<(), Failed> {
         let asked = match self {
             Self::Whole => 0..size,
             Self::Range { offset, length } => offset..offset + length,
@@ -364,7 +472,7 @@ impl Part {
             return Err(Failed::Lasting(ErrorClass::BadInput, why));
         }
         match content_range(response) {
-            Some((given, _)) if given == asked => Ok(given.end - given.start),
+            Some((given, _)) if given == asked => Ok(()),
             _ => {
                 let why = "its server gives other bytes than those it is asked for";
                 Err(Failed::Lasting(ErrorClass::Refused, why.into()))
@@ -374,15 +482,12 @@ impl Part {
 }
 
 impl Version {
-    /// The version of the file that `response` gives a part of.
-    fn of(response: &Response) -> Result<Self, Failed> {
-        let (_, size) = content_range(response).ok_or_else(|| {
-            let why = "its server gives a part of it without saying how large it is";
-            Failed::Lasting(ErrorClass::Refused, why.into())
-        })?;
+    /// The version of the file that `response` gives a part of, if it says how large that is.
+    fn of(response: &Response) -> Option<Self> {
+        let (_, size) = content_range(response)?;
         let given = |name| header(response, name).map(str::to_owned);
         let modified = || given("last-modified").map(Stamp::Modified);
-        Ok(Self {
+        Some(Self {
             size,
             stamp: given("etag").map(Stamp::ETag).or_else(modified),
         })
@@ -436,22 +541,15 @@ impl Refusal {
     }
 }
 
-/// A body's failure: what was read of it is read again.
-impl From<io::Error> for Failed {
-    fn from(err: io::Error) -> Self {
-        let why = match ureq::Error::from(err) {
-            ureq::Error::Io(err) => format!(": {err}"),
-            ureq::Error::Timeout(_) => " in the middle of it".into(),
-            _ => String::new(),
-        };
-        Self::Passing(format!("its server stopped answering{why}"))
-    }
-}
-
 impl From<WcolError> for Failed {
     fn from(err: WcolError) -> Self {
         Self::Lasting(err.class(), err.as_str().to_owned())
     }
+}
+
+fn sizeless() -> Failed {
+    let why = "its server gives a part of it without saying how large it is";
+    Failed::Lasting(ErrorClass::Refused, why.into())
 }
 
 fn changed() -> Failed {

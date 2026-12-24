@@ -119,7 +119,7 @@ The answer goes to standard output, as one line of JSON:
 - `rows` holds the rows, each a list of values in the same order.
 - `truncated` is there, and `true`, only if `--row-cap` cut the answer short.
 
-When the query is done, the time and the number of tasks go to standard error, as in `4.9 ms, 6 tasks on 10 workers`. So do the requests and bytes that files in S3 or at URLs took. Add `2>/dev/null` to hide them.
+When the query is done, the time and the number of tasks go to standard error, as in `4.9 ms, 6 tasks on 10 workers`. So do the requests and bytes that files in S3 or at URLs took, and how many of the requests were for the rest of an answer that came far slower than the others. Add `2>/dev/null` to hide them.
 
 Most values look as you would expect. A few need care:
 

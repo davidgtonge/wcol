@@ -10,6 +10,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::ops::Range;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 pub struct Request {
     /// As it was sent, with its query.
@@ -26,6 +27,15 @@ pub struct Reply {
     pub length: Option<u64>,
     /// Whether the connection ends with it.
     pub close: bool,
+    pub pace: Pace,
+}
+
+/// How a body is sent.
+#[derive(Clone, Copy)]
+pub enum Pace {
+    AtOnce,
+    /// In pieces of so many bytes, with such a pause after each.
+    Pieces(usize, Duration),
 }
 
 /// Answer the requests that come to `on` with `reply`, on a thread for each connection, until the
@@ -61,7 +71,15 @@ fn connection(reply: &dyn Fn(&Request) -> Reply, mut stream: TcpStream) -> io::R
             head.push_str(&format!("{name}: {value}\r\n"));
         }
         stream.write_all((head + "\r\n").as_bytes())?;
-        stream.write_all(&reply.body)?;
+        match reply.pace {
+            Pace::AtOnce => stream.write_all(&reply.body)?,
+            Pace::Pieces(bytes, pause) => {
+                for piece in reply.body.chunks(bytes) {
+                    stream.write_all(piece)?;
+                    thread::sleep(pause);
+                }
+            }
+        }
         if reply.close {
             break;
         }
@@ -100,6 +118,7 @@ impl Reply {
             body: Vec::new(),
             length: None,
             close: false,
+            pace: Pace::AtOnce,
         }
     }
 

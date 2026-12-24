@@ -17,7 +17,7 @@ use crate::RemoteFile;
 
 #[path = "../tests/server/mod.rs"]
 mod server;
-use server::{serve, Reply, Request};
+use server::{serve, Pace, Reply, Request};
 
 /// Made up, and in no message.
 const SECRET: &str = "HUSH/secret";
@@ -31,6 +31,7 @@ const QUICK: Patience = Patience {
     backoff: Duration::from_millis(1),
     connect: Duration::from_secs(5),
     read: Duration::from_millis(500),
+    slow: Duration::from_millis(100),
 };
 
 fn credentials() -> Credentials {
@@ -105,6 +106,7 @@ fn a_file_is_read_whole_by_its_end_and_by_ranges() {
     let usage = Usage {
         requests: 6,
         bytes: 20 + 20 + 3 + 20 + 4,
+        repeats: 0,
     };
     assert_eq!(s3.usage(), usage);
 }
@@ -118,8 +120,12 @@ fn connections_are_opened_at_once() {
         Reply::bytes(request, FILE, "\"1\"")
     });
     s3.connect(&object(), 4).unwrap();
-    let (requests, bytes) = (4, 4);
-    assert_eq!(s3.usage(), Usage { requests, bytes });
+    let once = Usage {
+        requests: 4,
+        bytes: 4,
+        repeats: 0,
+    };
+    assert_eq!(s3.usage(), once);
 }
 
 /// What arrives is what was signed: the server signs its headers again.
@@ -183,7 +189,13 @@ fn a_connection_that_drops_or_goes_quiet_is_asked_again() {
     let mut bytes = [0; 10];
     web.range(&address, 5, &mut bytes).unwrap();
     assert_eq!(bytes, FILE[5..15]);
-    assert_eq!(web.usage().requests, 3);
+    // Each asked for the rest of what came before.
+    let usage = Usage {
+        requests: 3,
+        bytes: 10,
+        repeats: 0,
+    };
+    assert_eq!(web.usage(), usage);
 
     let slow = at(|_| {
         thread::sleep(Duration::from_secs(60));
@@ -213,6 +225,143 @@ fn a_connection_that_drops_or_goes_quiet_is_asked_again() {
     let (class, why) = failure(web.last(&gone, 2));
     assert_eq!(class, ErrorClass::Retryable);
     assert!(why.contains("no connection to its server"), "{why}");
+}
+
+/// A file of which one part comes slowly, and the rest at once.
+const LARGE: u64 = 4 << 20;
+/// The slow part, which is asked for first.
+const SLOW: u64 = 256 << 10;
+/// 200 KB/s, so that all of it takes over a second.
+const TRICKLE: Pace = Pace::Pieces(1 << 10, Duration::from_millis(5));
+
+/// The byte at each place of the large file.
+fn large(part: std::ops::Range<u64>) -> Vec<u8> {
+    part.map(|at| (at % 251) as u8).collect()
+}
+
+/// A server of the large file, at a URL, which answers the requests for bytes of its slow part, in
+/// order, with `slow`, and what those asked for: their ranges, and the version they are to be of.
+#[expect(clippy::type_complexity)]
+fn at_large(
+    slow: impl Fn(u32, &Request) -> Reply + Send + Sync + 'static,
+) -> (Address, Arc<Mutex<Vec<(String, Option<String>)>>>) {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&asked);
+    let address = at(move |request| {
+        let range = request.header("range").unwrap();
+        let from = range["bytes=".len()..].split('-').next().unwrap();
+        if from.parse::<u64>().unwrap() >= SLOW {
+            return Reply::file(request, LARGE, "\"1\"", large);
+        }
+        let number = {
+            let mut noted = noted.lock().unwrap();
+            let etag = request.header("if-match").map(str::to_owned);
+            noted.push((range.to_owned(), etag));
+            noted.len() as u32 - 1
+        };
+        slow(number, request)
+    });
+    (address, asked)
+}
+
+/// The slow part of the file at `address`, read while others read the rest of it over and over.
+fn among_others(web: &Web, address: &Address) -> Result<Vec<u8>, WcolError> {
+    let done = AtomicU32::new(0);
+    thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                let mut bytes = vec![0; 256 << 10];
+                while done.load(Ordering::SeqCst) == 0 {
+                    web.range(address, SLOW, &mut bytes).unwrap();
+                }
+            });
+        }
+        let mut bytes = vec![0; SLOW as usize];
+        let got = web.range(address, 0, &mut bytes);
+        done.store(1, Ordering::SeqCst);
+        got.map(|()| bytes)
+    })
+}
+
+fn eight_at_once() -> Arc<Web> {
+    Arc::new(Web::with(Servers, 8, QUICK))
+}
+
+#[test]
+fn the_rest_of_an_answer_far_behind_the_others_is_asked_for_again() {
+    // It trickles, or stops after its first bytes.
+    for pace in [TRICKLE, Pace::Pieces(10 << 10, Duration::from_secs(60))] {
+        let (address, asked) = at_large(move |number, request| Reply {
+            pace: if number == 0 { pace } else { Pace::AtOnce },
+            ..Reply::file(request, LARGE, "\"1\"", large)
+        });
+        let web = eight_at_once();
+        assert_eq!(among_others(&web, &address).unwrap(), large(0..SLOW));
+        assert_eq!(web.usage().repeats, 1);
+        let asked = asked.lock().unwrap();
+        let [(first, None), (rest, Some(etag))] = &asked[..] else {
+            panic!("{asked:?}");
+        };
+        assert_eq!((&**first, &**etag), ("bytes=0-262143", "\"1\""));
+        // Some of it had come, and was not asked for again.
+        assert!(rest.ends_with("-262143") && rest != first, "{rest}");
+    }
+}
+
+#[test]
+fn an_answer_that_is_slow_each_time_still_comes() {
+    let (address, asked) = at_large(|_, request| Reply {
+        pace: TRICKLE,
+        ..Reply::file(request, LARGE, "\"1\"", large)
+    });
+    let web = eight_at_once();
+    assert_eq!(among_others(&web, &address).unwrap(), large(0..SLOW));
+    assert_eq!((web.usage().repeats, asked.lock().unwrap().len()), (2, 3));
+}
+
+#[test]
+fn answers_that_are_all_slow_are_left_to_come() {
+    let (address, asked) = at_large(|number, request| Reply {
+        // One has half as much as the others.
+        pace: match number {
+            0 => TRICKLE,
+            _ => Pace::Pieces(2 << 10, Duration::from_millis(5)),
+        },
+        ..Reply::file(request, LARGE, "\"1\"", large)
+    });
+    let web = eight_at_once();
+    let got = crate::concurrent::map(&[(); 8], 8, |()| {
+        let mut bytes = vec![0; SLOW as usize];
+        (web.range(&address, 0, &mut bytes)).map(|()| bytes)
+    });
+    assert!((got.unwrap().iter()).all(|bytes| *bytes == large(0..SLOW)));
+    assert_eq!((web.usage().repeats, asked.lock().unwrap().len()), (0, 8));
+}
+
+/// Whether its server compares the `ETag` that it is given or not.
+#[test]
+fn the_rest_of_an_answer_is_never_of_another_version() {
+    for heeds in [true, false] {
+        let (address, asked) = at_large(move |number, request| match number {
+            0 => Reply {
+                pace: TRICKLE,
+                ..Reply::file(request, LARGE, "\"1\"", large)
+            },
+            _ if heeds => Reply::file(request, LARGE, "\"2\"", large),
+            _ => {
+                let mut heedless = Request {
+                    path: request.path.clone(),
+                    headers: request.headers.clone(),
+                };
+                heedless.headers.remove("if-match");
+                Reply::file(&heedless, LARGE, "\"2\"", large)
+            }
+        });
+        let (class, why) = failure(among_others(&eight_at_once(), &address));
+        assert_eq!(class, ErrorClass::Retryable);
+        assert!(why.ends_with("it changed while a query read it"), "{why}");
+        assert_eq!(asked.lock().unwrap().len(), 2);
+    }
 }
 
 #[test]
@@ -387,7 +536,7 @@ fn an_answer_that_is_not_the_part_asked_for_is_refused() {
     assert!(why.contains("sends the whole file"), "{why}");
     let once = Usage {
         requests: 1,
-        bytes: 0,
+        ..Usage::default()
     };
     assert_eq!(web.usage(), once);
 

@@ -343,7 +343,14 @@ fn open(tables: Vec<Table>) -> WcolResult<(Tables, impl Fn() -> String)> {
     let asked = move || match stores.usage() {
         Some(usage) => {
             let s = if usage.requests == 1 { "" } else { "s" };
-            format!(", {} request{s} for {} bytes", usage.requests, usage.bytes)
+            let again = match usage.repeats {
+                0 => String::new(),
+                repeats => format!(", {repeats} of them for the rest of a slow answer"),
+            };
+            format!(
+                ", {} request{s} for {} bytes{again}",
+                usage.requests, usage.bytes
+            )
         }
         None => String::new(),
     };

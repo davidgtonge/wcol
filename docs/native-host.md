@@ -468,8 +468,17 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   for them. Every read of a file asks for the version that its footer came from, and a file with
   neither an ETag nor a time is refused, as nothing could tell that it changed.
 
-  A known gap: a server that sends nothing for 15 s is asked again, but one that sends very slowly
-  is waited for, as bytes still arrive.
+  Now and then one answer comes at a trickle, or stops in the middle, while the others come at full
+  speed, and the query waits for it. The client drops such an answer and asks for the bytes that
+  have not come, of the same version (`traffic.rs`). What counts as such:
+  - At the mean pace of the other requests of the same host, over the time that it has been open,
+    it would have over eight times what it has, and over 128 KiB. There are at least four others.
+  - It has come for a second, and at its own pace the rest would take over a second more.
+
+  So on a slow line, or from a slow server, nothing is asked for again. An answer's rest is asked
+  for at most twice, and the last one is left to come however slow it is. The command says how
+  often it did this, if it did. Any other failure in the middle of an answer also asks only for the
+  rest.
 - **Claims:** answered by the worker between steps, from one queue per claim group, seeded with
   each scan's `own_units` (`claims.rs`, `Claims::next`; built). A scan that runs out takes another scan's units in its group, as the
   coordinator's queue lets it. A claim needs no I/O, so it is not sent to an I/O thread.

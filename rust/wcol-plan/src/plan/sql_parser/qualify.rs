@@ -6,6 +6,7 @@
 
 use super::lower::same_name;
 use super::plan::output_name;
+use super::quantiles::has_quantile;
 use super::unnest::nests;
 use super::walk::{children, exprs, visit_mut};
 use super::{
@@ -133,24 +134,30 @@ fn qualify_in<'a: 't, 't>(
         naming.name(expr, &[], false)?;
     }
     let sets = !query.sets.is_empty();
+    let spelled_out = joined || sets || exprs(query).into_iter().any(has_quantile);
     for expr in &mut query.group_by {
         naming.name(expr, &aliases, false)?;
-        // A key of a JOIN, or of one of several sets, that no table has a column of is the item of
-        // its name, which their rewrites could not tell from a column.
+        // A key of a JOIN, of one of several sets or beside a quantile, that no table has a column
+        // of is the item of its name, which their rewrites could not tell from a column.
         let known = scope.sides.iter().all(|side| side.columns.is_some());
         if let (Expr::Int(at), true) = (&*expr, sets) {
             let item = usize::try_from(*at).ok().and_then(|at| at.checked_sub(1));
             let item = item.and_then(|at| query.select.get(at));
             let past = PlanError::Invalid("GROUP BY a position that SELECT does not have");
             *expr = item.ok_or(past)?.expr.clone();
-        } else if let (Expr::Ident(name), true, true) = (&*expr, known, joined || sets) {
+        } else if let (Expr::Ident(name), true, true) = (&*expr, known, spelled_out) {
             if side_of(&scope, *name)?.is_some() {
                 continue;
             }
-            let of_name =
-                |item: &&SelectItem<'a>| item.alias.is_some_and(|alias| same_name(alias, *name));
-            if let Some(item) = query.select.iter().find(of_name) {
-                *expr = item.expr.clone();
+            let of_name = |(_, item): &(i64, &SelectItem<'a>)| {
+                item.alias.is_some_and(|alias| same_name(alias, *name))
+            };
+            if let Some((at, item)) = (1..).zip(&query.select).find(of_name) {
+                *expr = match item.expr {
+                    // Of one set, a whole number would be a position.
+                    Expr::Int(_) if !sets => Expr::Int(at),
+                    _ => item.expr.clone(),
+                };
             }
         }
     }

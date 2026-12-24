@@ -54,8 +54,16 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     (
         "aggregates WCOL lacks, and SUM or AVG of DISTINCT",
         &[
-            "A22", "A23", "A24", "A27", "A28", "A29", "A30", "A33", "A34", "A35", "A46", "A47",
-            "A51", "S18",
+            "A22", "A23", "A24", "A30", "A33", "A34", "A35", "A46", "A47", "A51", "S18",
+        ],
+    ),
+    (
+        "a MEDIAN of a date, a text or a BOOLEAN, of a constant, of distinct values or over a \
+         window; several quantiles in a list, one from the greatest value down, a QUANTILE_DISC of \
+         more than 9 digits, or one beside a key that is a whole number or a STDDEV",
+        &[
+            "A738", "A739", "A740", "A741", "A742", "A743", "A745", "A746", "A765", "A767", "A775",
+            "A778",
         ],
     ),
     (

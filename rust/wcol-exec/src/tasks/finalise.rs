@@ -77,7 +77,7 @@ const CONSTANT: u8 = 2;
 const APPLY: u8 = 3;
 
 /// The operations of an [`Apply`], tagged by place.
-const OPS: [ValueOp; 16] = [
+const OPS: [ValueOp; 17] = [
     ValueOp::Add,
     ValueOp::Sub,
     ValueOp::Mul,
@@ -94,6 +94,7 @@ const OPS: [ValueOp; 16] = [
     ValueOp::NullIf,
     ValueOp::Coalesce,
     ValueOp::RootDiv,
+    ValueOp::AddWhole,
 ];
 
 fn encode_value(value: GroupValue, out: &mut Vec<u8>) {

@@ -54,13 +54,15 @@ impl Columns<'_, '_> {
             (values.iter()).all(|&value| self.ty(value).is_some_and(|ty| of.contains(&ty)))
         };
         let stored = |&value: &u32| self.kind(value) == Some(ColumnKind::Number);
+        let truth = |&value: &u32| self.print(value) == Print::Plain && self.ty(value).is_none();
         match print {
             Some(Print::Plain) if all(&[Type::Int]) => Ok(Type::Int),
             Some(Print::Plain) if all(&[Type::Text]) => Ok(Type::Text),
             Some(Print::Plain) if all(&[Type::Int, Type::Float]) => Ok(Type::Float),
-            Some(Print::Plain) | None => Err(PlanError::Unsupported(
-                "CASE, FILTER, ROLLUP or CUBE of a BOOLEAN, or CASE of values of two types",
+            Some(Print::Plain) if values.iter().any(truth) => Err(PlanError::Unsupported(
+                "a CASE, FILTER, MEDIAN, quantile, ROLLUP or CUBE of a BOOLEAN",
             )),
+            Some(Print::Plain) | None => Err(PlanError::Unsupported("CASE of values of two types")),
             Some(_) if one_print && values.iter().all(stored) => Ok(Type::Int),
             Some(_) => Err(PlanError::Unsupported(
                 "CASE of a DATE, TIME, TIMESTAMP, DECIMAL or UUID beside another type",

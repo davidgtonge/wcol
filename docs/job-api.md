@@ -249,7 +249,7 @@ A query that WCOL does not run:
 ```sh
 curl -s "$WCOL_URL/jobs" -H "Authorization: Bearer $WCOL_API_TOKEN" -d '{
   "sources": { "hits": { "bucket": "output", "key": "hits.parquet" } },
-  "sql": "SELECT MEDIAN(ResolutionWidth) FROM hits",
+  "sql": "SELECT STRING_AGG(Title) FROM hits",
   "output": { "format": "json" }
 }' | jq .
 ```

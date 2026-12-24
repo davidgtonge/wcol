@@ -8,6 +8,7 @@ use super::columns::{cast_to, column_id};
 use super::exact::number_text;
 use super::literal::expr_to_literal;
 use super::{function, scaled, Columns, PlanError, Print};
+use crate::plan::sql_parser::quantiles::BETWEEN;
 use crate::plan::sql_parser::{AggFn, BinOp, Expr, Number};
 use wcol_exec::program::compute::CastTo;
 use wcol_predicate::Literal;
@@ -40,6 +41,14 @@ impl NumberKind {
         match self {
             Nearest => Near,
             kind => kind,
+        }
+    }
+
+    /// The kind of a number between two of this one.
+    fn between(self) -> Self {
+        match self {
+            Scaled => Scaled,
+            _ => Double,
         }
     }
 
@@ -137,6 +146,7 @@ impl Columns<'_, '_> {
                 AggFn::Avg => self.number_kind(arg).computed().cast(Double),
                 AggFn::Spread(_) => Double,
                 AggFn::Sum | AggFn::Min | AggFn::Max => self.number_kind(arg).computed(),
+                AggFn::Quantile(_) => self.number_kind(arg).between(),
             },
             Expr::Window(window) => match &window.function {
                 Expr::Call { args, .. } => self.greatest_kind(args),
@@ -159,6 +169,7 @@ impl Columns<'_, '_> {
                 ("abs" | "floor" | "ceil" | "ceiling" | "nullif", [value, ..]) => {
                     self.number_kind(value)
                 }
+                (BETWEEN, [value, ..]) => self.number_kind(value).between(),
                 // Of 0.125, the double nearest 0.13.
                 ("round", [value, ..]) => match self.number_kind(value) {
                     Decimal => Nearest,

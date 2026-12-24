@@ -76,7 +76,7 @@ Runs:
 
 Refused:
 
-- `NTILE`, `NTH_VALUE`, `PERCENT_RANK` and `CUME_DIST`, and `STDDEV`, `VARIANCE`, `COVAR` and `CORR` over a window.
+- `NTILE`, `NTH_VALUE`, `PERCENT_RANK` and `CUME_DIST`, and `STDDEV`, `VARIANCE`, `COVAR`, `CORR`, `MEDIAN` and the quantiles over a window.
 - `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `MIN` and `MAX` of a text; `SUM` and `AVG` of a `DECIMAL`.
 - `DISTINCT`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames and the `WINDOW` clause.
 - A window in `WHERE`: write `QUALIFY`.
@@ -89,6 +89,7 @@ Runs:
 
 - Any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `COUNT(DISTINCT x)`, and, of numbers, `APPROX_COUNT_DISTINCT`. In the browser, `COUNT(DISTINCT x)` of one column a query.
 - `STDDEV`, `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE`, `VAR_SAMP`, `VAR_POP`, `COVAR_SAMP`, `COVAR_POP` and `CORR` of numbers, computed in `DOUBLE`.
+- `MEDIAN(x)` and `QUANTILE_CONT(x, 0.9)` of numbers, and `QUANTILE_DISC(x, 0.9)` of any type but `BOOLEAN`. `PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY x)` and `PERCENTILE_DISC` are the same.
 - Each of these with a `FILTER (WHERE …)`.
 - `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` of at most 32 sets, and `GROUPING(k)`. WCOL reads the table once for each set.
@@ -98,11 +99,16 @@ NULLs sort last, with `DESC` too, unless `NULLS FIRST` says otherwise. Rows that
 
 Refused:
 
-- Every other aggregate, such as `MEDIAN`, `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`.
-- `SUM(DISTINCT x)`, `AVG(DISTINCT x)`, `STDDEV(DISTINCT x)` and `COUNT(DISTINCT (a, b))`.
+- Every other aggregate, such as `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`.
+- `SUM(DISTINCT x)`, `AVG(DISTINCT x)`, `STDDEV(DISTINCT x)`, `MEDIAN(DISTINCT x)` and `COUNT(DISTINCT (a, b))`.
+- `MEDIAN` and `QUANTILE_CONT` of a date, a time or a text, for which `QUANTILE_DISC(x, 0.5)` gives the middle value.
+- A median or quantile of a `BOOLEAN` or a constant, several fractions in one call, `QUANTILE_DISC` of a fraction with more than 9 digits after its point, and one beside a `GROUP BY` of a whole number that is a constant.
+- A median or quantile beside `STDDEV`, `VARIANCE`, `COVAR` or `CORR`, in one `SELECT`.
 - `GROUP BY ALL` and `DISTINCT ON`.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` by a `BOOLEAN`, or by a column that `SELECT` writes in another case.
 - `ORDER BY ALL`.
+
+A quantile counts each different value of a group. The groups go to disk where they do not fit in memory, but the different values of any one group must fit, at about 75 bytes each, and 16 to 48 more for each other aggregate beside it: a median of a hundred million different numbers, without `GROUP BY`, is refused in less than some 8 GB. Between two infinities of a `FLOAT`, DuckDB's `QUANTILE_CONT` is NaN; WCOL's is infinity, as both have it of a `DOUBLE`.
 
 `WHERE` reads the table's columns, not the aliases of `SELECT`. Where an alias and a column share a name, `ORDER BY` of the name alone and `HAVING` outside an aggregate read the alias, unless the query groups by that column. Everything else reads the column.
 

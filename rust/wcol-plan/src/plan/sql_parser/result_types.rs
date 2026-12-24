@@ -10,7 +10,7 @@ use super::lower::same_name;
 use super::plan::{
     cast_to, casts_to_text, decimal_literal, expr_to_literal, expression, output_name, result_scale,
 };
-use super::{AggFn, BinOp, Expr, Ident, JoinKind, PlanError, Source, Written};
+use super::{AggFn, BinOp, Expr, Ident, JoinKind, PlanError, QuantileOf, Source, Written};
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::program::compute::CastTo;
 use wcol_exec::program::result_columns::Print;
@@ -245,6 +245,11 @@ impl<'a> Scope<'_, 'a> {
                 AggFn::Sum => return Ok(self.of(arg)?.map(sum)),
                 AggFn::Avg | AggFn::Spread(_) => Float64,
                 AggFn::Min | AggFn::Max => return self.of(arg),
+                AggFn::Quantile(quantile) => match (quantile.of, self.of(arg)?) {
+                    (QuantileOf::Discrete, of) => return Ok(of),
+                    (QuantileOf::Continuous, Some(of @ (Decimal { .. } | Float32))) => of,
+                    (QuantileOf::Continuous, _) => Float64,
+                },
             },
             Expr::Window(window) => return self.of(&window.function),
             Expr::Case {

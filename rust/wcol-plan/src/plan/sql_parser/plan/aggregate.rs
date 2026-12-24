@@ -6,6 +6,7 @@ use super::filter::chain;
 use super::literal::expr_to_literal;
 use super::scaled::{literal, Groups, Held};
 use super::{Column, Columns, PlanError, TYPED};
+use crate::plan::sql_parser::quantiles::{BETWEEN, HIGH};
 use crate::plan::sql_parser::walk::{children, visit_mut};
 use crate::plan::sql_parser::{AggFn, BinOp, Expr, Ident, Over, SpreadOf};
 use wcol_aggregate::CountBound;
@@ -13,6 +14,9 @@ use wcol_exec::program::compute::CastTo;
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind, GroupValue, Operand, ValueOp};
 use wcol_predicate::{CmpOp, Literal};
+
+const NOT_BETWEEN: &str = "a MEDIAN or QUANTILE_CONT of other than numbers: write \
+    QUANTILE_DISC(x, 0.5), which is one of the values";
 
 /// Whether `expr` aggregates: a SELECT item that does is a value of the one group of an
 /// aggregate without GROUP BY. A window's function is no aggregate of the rows.
@@ -202,6 +206,8 @@ pub(super) fn group_operand(
         Expr::Call { name, args } if name.0.eq_ignore_ascii_case("coalesce") => {
             return coalesced(args, cols, groups)
         }
+        Expr::Call { name, args } if name.0 == BETWEEN => return between(args, cols, groups),
+        Expr::Call { name, args } if name.0 == HIGH => return high(args, cols, groups),
         Expr::Ident(_) | Expr::Qualified { .. } => {
             return Err(PlanError::Unsupported(
                 "selected column is neither a key nor an aggregate",
@@ -373,6 +379,72 @@ fn coalesced(
     Ok(rest)
 }
 
+/// [`group_operand`] of a QUANTILE_CONT's `args`: two values around its place, and how far past
+/// the first it is of what is between them. In doubles, but a DECIMAL's is one of its own scale,
+/// what is past that dropped, as DuckDB has them.
+fn between(
+    args: &[Expr<'_>],
+    cols: &mut Columns<'_, '_>,
+    groups: &mut Groups,
+) -> Result<Operand, PlanError> {
+    let [first, second, past] = args else {
+        return Err(PlanError::Invalid(
+            "a quantile between other than two values",
+        ));
+    };
+    let operands = [
+        group_operand(first, cols, groups)?,
+        group_operand(second, cols, groups)?,
+    ];
+    let past = group_operand(past, cols, groups)?;
+    let decimal = match groups.held(operands[0], cols) {
+        Ok(held @ Held::Decimal(_)) => Some(held),
+        Ok(Held::Int | Held::Float) => None,
+        Err(_) => return Err(PlanError::Unsupported(NOT_BETWEEN)),
+    };
+    let [first, second] = match decimal {
+        Some(_) => operands,
+        None => {
+            let [first, second] = operands.map(|operand| groups.cast_float(operand, cols));
+            [first?, second?]
+        }
+    };
+    // NULL where they are equal, two infinities too, whose difference is no number.
+    let other = groups.apply(
+        ValueOp::NullIf,
+        second,
+        first,
+        decimal.unwrap_or(Held::Float),
+    );
+    let apart = groups.apply(ValueOp::Sub, other, first, decimal.unwrap_or(Held::Float));
+    let step = groups.apply(ValueOp::Mul, apart, past, Held::Float);
+    let (add, held) = match decimal {
+        Some(held) => (ValueOp::AddWhole, held),
+        None => (ValueOp::Add, Held::Float),
+    };
+    let value = groups.apply(add, first, step, held);
+    Ok(groups.apply(ValueOp::Coalesce, value, first, held))
+}
+
+/// [`group_operand`] of the 2^32s in the SUM `args` is: near the whole number of them, as the
+/// double nearest the SUM has it, so that it and the rest each fit 64 bits. None in a float's.
+fn high(
+    args: &[Expr<'_>],
+    cols: &mut Columns<'_, '_>,
+    groups: &mut Groups,
+) -> Result<Operand, PlanError> {
+    let [sum] = args else {
+        return Err(PlanError::Invalid("a part of other than one SUM"));
+    };
+    let sum = group_operand(sum, cols, groups)?;
+    let held = groups.held(sum, cols)?;
+    if held == Held::Float {
+        return Ok(groups.add(GroupValue::Constant(0), Held::Int));
+    }
+    let of = groups.apply(ValueOp::Div, sum, Operand::Int(1 << 32), Held::Float);
+    Ok(groups.apply(ValueOp::AddWhole, of, Operand::Int(0), held))
+}
+
 /// The aggregate `func(arg)`, of distinct values when `distinct`.
 fn aggregate_of(
     func: AggFn,
@@ -419,6 +491,7 @@ fn agg_kind(func: AggFn) -> Result<AggKind, PlanError> {
         AggFn::Min => AggKind::Min,
         AggFn::Max => AggKind::Max,
         AggFn::ApproxDistinct => AggKind::ApproxDistinct,
+        AggFn::Quantile(_) => return Err(PlanError::Unsupported("a quantile as one aggregate")),
         AggFn::Spread(_) => return Err(PlanError::Unsupported("a spread as one aggregate")),
     })
 }

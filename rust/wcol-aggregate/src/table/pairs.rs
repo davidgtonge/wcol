@@ -2,8 +2,10 @@
 
 use core::ops::Range;
 
+use super::index::EMPTY;
+use super::keys::Store;
 use super::resize::compact_len;
-use super::{GroupTable, Store, EMPTY};
+use super::GroupTable;
 use crate::agg::{self, Agg, AggError};
 use crate::arena::{self, Arena, Kind};
 use crate::columns::{Merged, Widen};

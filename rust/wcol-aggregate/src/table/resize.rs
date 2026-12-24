@@ -1,9 +1,9 @@
 //! Keeping some of a table's groups, and growing, shrinking, widening and reindexing it.
 
-use super::{
-    grow_elapsed, grow_tick, key_buffers, note_fullest, slot_count, Find, GroupTable, GrowNs,
-    Index, Part, Store,
-};
+use super::index::Index;
+use super::keys::Store;
+use super::memory::{key_buffers, note_fullest};
+use super::{grow_elapsed, grow_tick, slot_count, Find, GroupTable, GrowNs, Part};
 use crate::columns::Widen;
 use crate::pack::Packing;
 use crate::{regrow, ConfigError};

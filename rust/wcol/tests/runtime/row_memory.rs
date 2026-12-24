@@ -349,12 +349,9 @@ fn joins_spill_the_rows_they_have_no_room_for() {
     let by_id = "a.WatchID = b.WatchID AND a.EventTime = b.EventTime";
     let by_text = "a.URL = b.URL AND a.WatchID = b.WatchID";
     // Scans a side, what they and the joins may ask for past the graph's floors, and the
-    // executor and join tasks. A scan's own text has nowhere to spill: each asks for up to
-    // 7.7 MB of it. Two a side run one after another. Four a side may all hold theirs at once
-    // on four threads, 62 MB, beside what the joins took before them: less room than that is
-    // refused whenever every scan finds rows to read.
+    // executor and join tasks. A scan's own text has nowhere to spill.
     let two = (2, 32 << 20, (Order::Tiers.into(), None));
-    let four = (4, 96 << 20, (Executor::Threads(Threads::new(4)), Some(4)));
+    let four = (4, 56 << 20, (Executor::Threads(Threads::new(4)), Some(4)));
     let run = |sql: &str, budget, (nodes, _, on): (u32, u64, _)| -> WcolResult<(Value, u64, u64)> {
         let ran = answer_of(sql, nodes, budget, on)?;
         let json: Value = serde_json::from_str(&ran.json).unwrap();
@@ -385,6 +382,31 @@ fn joins_spill_the_rows_they_have_no_room_for() {
         spilled_on_four += on_four;
     }
     assert!(spilled_on_four > 0, "no join spilled on four threads");
+}
+
+/// Four scans a side each ask for up to 7.7 MB of text, 62 MB if all hold theirs at once, in
+/// half that: a scan there is no room for waits for one that ends, whichever the order picks to
+/// run, on one thread and on four, and the join answers as with no limit.
+#[test]
+fn a_scan_beside_a_join_waits_for_the_text_another_scan_holds() {
+    const ROOM: u64 = 32 << 20;
+    let sql = "SELECT COUNT(*), COUNT(a.WatchID), COUNT(b.WatchID), SUM(b.EventTime), \
+               MAX(a.URL), MIN(b.URL) FROM hits a FULL JOIN hits b \
+               ON a.WatchID = b.WatchID + b.EventTime % 2";
+    let threads = || Executor::Threads(Threads::new(4));
+    let free = answer_of(sql, 4, Some(4 << 30), (threads(), Some(4))).unwrap();
+    let floors = free.graphs.iter().map(|graph| &graph.run.memory);
+    let budget = floors
+        .map(|memory| memory.floors + memory.host)
+        .max()
+        .unwrap()
+        + ROOM;
+    let seeded = (0..6).map(|seed| Order::Seeded(seed).into());
+    for (at, executor) in seeded.chain([threads(), threads()]).enumerate() {
+        let ran = answer_of(sql, 4, Some(budget), (executor, Some(4)))
+            .unwrap_or_else(|why| panic!("order {at}: {why:?}"));
+        assert_eq!(ran.json, free.json, "order {at}");
+    }
 }
 
 /// Distinct counts beside other aggregates, and alone, of many groups. The reducers that join them

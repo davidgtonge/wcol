@@ -9,7 +9,7 @@ wcol hits_subset_500k.parquet \
 {"columns":["RegionID","n"],"rows":[[229,235008],[2,89540],[1,21015]]}
 ```
 
-`wcol` reads Parquet and [CSV](#csv-files) files, answers one query, and stops. It never changes a file. It prints the answer, or [writes it to Parquet files](transform.md#on-your-machine). These examples use the sample file from the [install](install.md) page.
+`wcol` reads Parquet and [CSV](#csv-files) files, answers one query, and stops. The files are on your machine, or [in S3 or at a URL](#files-in-s3-and-at-urls). It never changes a file. It prints the answer, or [writes it to Parquet files](transform.md#on-your-machine). These examples use the sample file from the [install](install.md) page.
 
 In the query, the file is a table called `hits`. Use `--table` to give it a better name:
 
@@ -32,6 +32,47 @@ wcol --source orders=o1.parquet,o2.parquet --source customer=customer.parquet \
 ```
 
 Here `orders` is the rows of both its files. The files of a table need the same columns. A table of CSV has one file.
+
+## Files in S3 and at URLs
+
+A Parquet file can be somewhere else:
+
+```sh
+wcol https://datasets.clickhouse.com/hits_compatible/hits.parquet "SELECT COUNT(*) FROM hits"
+```
+
+That file has 14.8 GB, and WCOL counts its 99,997,497 rows by reading 2.4 MB of it. It asks for the end of the file, which says where everything is, and then only for the parts that the query needs. When the query is done, the requests and bytes go to standard error with the time.
+
+These names work wherever a file's name does, so `--source` can take several, and join them with files on your machine:
+
+| Name | File |
+|---|---|
+| `s3://bucket/path/file.parquet` | An object in S3, or in storage that speaks its protocol, such as R2 or MinIO |
+| `https://host/path/file.parquet` | A file on any web server that answers range requests. `http://` works too. In `--source`, write a comma in a URL as `%2C` |
+
+For S3, WCOL finds its settings where the AWS tools do. Environment variables come first:
+
+| Setting | Variables | In the shared files |
+|---|---|---|
+| Credentials | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_SESSION_TOKEN` if they are temporary | `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token` |
+| Region, if not `us-east-1` | `AWS_REGION`, `AWS_DEFAULT_REGION` | `region` |
+| Endpoint, if not AWS | `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL` | `endpoint_url` |
+
+- **Shared files.** They are `~/.aws/credentials` and `~/.aws/config`, or those that `AWS_SHARED_CREDENTIALS_FILE` and `AWS_CONFIG_FILE` name. `AWS_PROFILE` picks the profile. WCOL opens them only for a query that names a file in S3.
+- **Public buckets.** Without credentials, WCOL sends requests that are not signed, which is enough for a public bucket.
+- **AWS Lambda.** It sets the variables itself, so there is nothing to do.
+- **Not used.** WCOL does not get credentials from SSO, an instance's or a container's role, or a profile that assumes a role or runs a program. To use one of those, run `aws configure export-credentials --format env` and set the variables that it prints.
+
+If a file changes while a query reads it, the query fails. It never mixes two versions of a file.
+
+These are refused, each with a message:
+
+- a CSV file, a pattern such as `*.parquet`, and a bucket or a folder in place of a file
+- `--output` to S3 or a URL
+- a server that sends the whole file when asked for a part of it, or that gives a file neither an `ETag` nor a `Last-Modified` time
+- a URL with a user name or a password in it
+
+WCOL does not use the proxy that `HTTPS_PROXY` names. It trusts the certificates that Mozilla does, and no others.
 
 ## CSV files
 
@@ -68,7 +109,7 @@ Options come before or after the file and the query, which are always in that or
 | `--target-row-group-rows N` | 122,880 | With `--output`, the most rows of a [row group](transform.md#what-is-in-a-file) |
 | `--threads N` | one a core | How many threads work on the query |
 | `--share N` | 1 | How many copies of `wcol` run at once. Each then takes its share of the memory and threads |
-| `--nodes N` | one a thread, up to 128 | The most scans to split the file between. There is rarely a reason to set it, but `--nodes 1` reads a [CSV file with long quoted text](csv.md#how-it-is-read) that is refused without it |
+| `--nodes N` | one a thread, up to 128 | The most scans to split the file between. For files [in S3 or at URLs](#files-in-s3-and-at-urls) the default is up to four a thread, as they mostly wait. There is rarely a reason to set it, but `--nodes 1` reads a [CSV file with long quoted text](csv.md#how-it-is-read) that is refused without it |
 
 ## What it prints
 
@@ -78,7 +119,7 @@ The answer goes to standard output, as one line of JSON:
 - `rows` holds the rows, each a list of values in the same order.
 - `truncated` is there, and `true`, only if `--row-cap` cut the answer short.
 
-When the query is done, the time and the number of tasks go to standard error, as in `4.9 ms, 6 tasks on 10 workers`. Add `2>/dev/null` to hide them.
+When the query is done, the time and the number of tasks go to standard error, as in `4.9 ms, 6 tasks on 10 workers`. So do the requests and bytes that files in S3 or at URLs took. Add `2>/dev/null` to hide them.
 
 Most values look as you would expect. A few need care:
 
@@ -160,6 +201,10 @@ unknown column
 |---|---|
 | `usage: wcol <file.parquet \| file.csv> …` | The file or the query is missing, or an option is misspelled |
 | `…: exists, and an export replaces nothing` | Give `--output` another name, or delete what is there |
+| `…: there is no such file (404 …)` | Check the bucket and the key, or the URL |
+| `…: access is denied (403 …)` | Check [the credentials](#files-in-s3-and-at-urls) and what they may read. If the request was not signed, the message says so |
+| `…: its bucket is in …, not …` | Set `AWS_REGION` to what the message says |
+| `…: its server …`, `…: no connection to its server …` | The server is slow, busy or away. WCOL has already asked four times, so try later |
 | `not a Parquet file` | Check the path. WCOL reads Parquet, and CSV if the name ends in `.csv` or `.tsv` |
 | `unknown column` | Check the name. Case does not matter |
 | `FROM … is not a table in sources` | Call the table `hits`, or name it with `--table` or `--source` |

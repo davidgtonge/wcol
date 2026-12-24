@@ -454,6 +454,19 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     file. `Source::Memory`, bytes already in memory, is a test fake.
   - An I/O thread that panics fails the run as a failed read: its place comes back and its
     task wakes (`threads.rs`, `io`).
+- **Files elsewhere** (2026-12-24): a file in S3 or at a URL is a `Source::Remote`, whose bytes a
+  `RangeRead` gets, `wcol-remote`'s `RemoteFile` for the `wcol` command. Its reads are the ones a
+  local file would have, on the same I/O threads and into the same buffers, so they count in the
+  same floors and nothing is kept beside them. Two numbers differ, as such a read waits for a
+  server and not for this machine:
+  - up to `REMOTE_READS` (64) I/O threads, started when a read finds none idle, and no more than
+    `IO_PLACES`;
+  - up to four scans a worker, within what the memory holds (`native_job::remote_scans`): a scan
+    has two reads of its window in flight, and more scans are how more are.
+
+  Without a file elsewhere the command makes no client, reads no setting and starts no thread
+  for them. Every read of a file asks for the version that its footer came from, and a file with
+  neither an ETag nor a time is refused, as nothing could tell that it changed.
 - **Claims:** answered by the worker between steps, from one queue per claim group, seeded with
   each scan's `own_units` (`claims.rs`, `Claims::next`; built). A scan that runs out takes another scan's units in its group, as the
   coordinator's queue lets it. A claim needs no I/O, so it is not sent to an I/O thread.

@@ -77,9 +77,16 @@ THREADS=4 NODES=4 BUDGET_MIB=384 HINTS='{"hashReducers":4,"targetGroupBytes":655
   ([native-host.md](native-host.md#5-reads-claims-and-spill-io-ownership)). v0.2.0 was killed in 5
   of 6 such exports on these runners. Reading the container's counters, as a tool that records its
   memory does, also makes the count fresh, so nothing here reads them.
+- **Files at URLs and in S3.** `scripts/remote-answers.sh` starts a small server of files
+  (`wcol-remote`'s example `serve_files`) and runs the 43 queries on the sample twice: at a URL
+  with four threads, and as an object in S3 from a container limited to 128 MB, with one thread and
+  84 MiB of `--memory`. Then the sample is four files of one table, 240 MB, in the same container,
+  for two groupings that spill and a sort of text. The server is outside the container, and nothing
+  reads its counters. How many requests and bytes a query takes is held by
+  `rust/wcol/tests/runtime/remote.rs`, which the `rust` job runs, and the Windows one.
 - **What fails.** Any answer that differs, any refusal (every ClickBench query is supported), a
-  failed run or a crash. The three configurations run as separate steps, each after the last
-  even when it fails, so one run shows all three.
+  failed run or a crash. Each configuration runs as a step of its own, after the last even when
+  that fails, so one run shows them all.
 
 ## `add-on` and `install`
 
@@ -188,8 +195,9 @@ RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 MIN_FREE_GIB=5 \
 
 ## `native host`
 
-The native host's own tests (`cargo test -p wcol --lib --bin wcol`), on Windows, which
-leaves out what `wcol` does not use (`rust/wcol/src/lib.rs`). `check` runs them on Linux
+The native host's own tests and those of files at URLs and in S3 (`cargo test -p wcol -p
+wcol-remote`, with the targets that `ci.yml` names), on Windows, which leaves out what `wcol` does
+not use (`rust/wcol/src/lib.rs`). `check` runs them on Linux
 with the rest. macOS runs them only as a release is built (below), as GitHub is often short of
 macOS runners.
 

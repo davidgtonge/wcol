@@ -108,7 +108,7 @@ jobs:
         with:
           workspaces: rust
       - working-directory: rust
-        run: cargo test --locked -p wcol --lib --bin wcol --test native_export
+        run: cargo test --locked -p wcol -p wcol-remote --lib --bin wcol --test native_export --test remote
 
   # native_bench's work counters and instruction counts on the 500k sample, against
   # scripts/speed-gate-baseline.json (docs/speed-gate.md). Its own job, beside `check`.
@@ -194,3 +194,8 @@ jobs:
               -v "$PWD/rust/target/release/wcol:/wcol:ro" ubuntu:24.04 \
               /wcol /data/text.csv 'SELECT * FROM hits' --output "/data/text-$run.parquet"
           done
+      - name: Files at URLs and in S3, and under a memory limit
+        if: ${{ !cancelled() }}
+        run: |
+          (cd rust && cargo build --release --locked -p wcol --bin wcol -p wcol-remote --example serve_files)
+          scripts/remote-answers.sh rust/target/release/wcol rust/target/release/examples/serve_files

@@ -163,8 +163,11 @@ Node.js 22.12 or later, on:
 On x64 the CPU needs AVX2: Intel since 2013, AMD since 2015. Electron does not work, as it does not
 let an add-on share its memory.
 
-It reads files on local disk. It does not read over HTTP or from a `Buffer`, and it does not return
-Arrow yet.
+`query` and `connect` read files on local disk. They refuse a name in S3 or at a URL: a server that
+takes names from its users would let them send requests from its network, with its credentials. The
+`wcol` command in this package
+[reads both](https://github.com/davidgtonge/wcol/blob/main/docs/command.md#files-in-s3-and-at-urls).
+WCOL does not read from a `Buffer`, and it does not return Arrow yet.
 
 ## Licence
 

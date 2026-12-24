@@ -189,7 +189,8 @@ jobs:
           scripts/remote-answers.sh rust/target/release/wcol rust/target/release/examples/serve_files
 
   # Nothing may be killed or answer wrong in a container that Linux holds to little memory: 20
-  # million rows, which spill, and an export (docs/ci.md).
+  # million rows, which spill, and an export. Nothing here may read the container's counters as it
+  # runs: that alone can save it (docs/ci.md).
   low-memory:
     name: low memory (${{ matrix.arch }})
     strategy:

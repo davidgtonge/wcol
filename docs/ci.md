@@ -93,21 +93,17 @@ The `wcol` command as it is released, in containers that Linux kills at their me
   (`scripts/low-memory-answers.sh`). Once within 512 MB by WCOL's defaults, as a small machine runs
   it: a worker for each CPU, and three quarters of the limit as its budget. Once within 96 MB on one
   thread with a budget of 48 MB, the least that [benchmarks.md](benchmarks.md) says is enough.
-- **What waits for the disk.** Q32 within 512 MB, twice, on a disk slowed to 100 MB/s. The pages
-  the disk has yet to take must stay under 80 MB: WCOL waits for it at an eighth of the limit.
-
 - **Why.** The other jobs' budgets make queries spill, but nothing limits what the process and its
   files hold together. Pages written to a spill or an export count towards the limit until they are
   on disk, and Linux can kill the process when they fill it
   ([native-host.md](native-host.md#5-reads-claims-and-spill-io-ownership)). v0.2.0 was killed in 5
-  of 6 such exports on these runners, and v0.2.1 on Q32 within 512 MB and 1 GB on Linux 6.12.
-- **Why the last is measured, not only survived.** v0.2.1's Q32 was never killed on these runners,
-  on Linux 6.8 or 7.0, however slow the disk. What waited for the disk was 93 to 125 MB on
-  x86-64 with Linux 7.0, and is 67 to 68 MB now that WCOL waits for it.
-- **Nothing reads the other containers' counters,** as a tool that records its memory would: that
-  has Linux count those pages at once, which can save a run that a user's would not survive.
+  of 6 such exports on these runners.
+- **Nothing reads the containers' counters,** as a tool that records its memory would: that has
+  Linux count those pages at once, which can save a run that a user's would not survive.
 - **What it does not hold.** Speed: it prints each query's time, from the container's start, to
-  compare by eye. How much each query spills, and how often it splits, is the speed gate's.
+  compare by eye. How much each query spills, and how often it splits, is the speed gate's. Nor the
+  kill of v0.2.1's Q32 within 512 MB, which a faster server with all of `hits` met every time and
+  these runners never did: not with a slower disk, nor on that server's Linux.
 
 ## `add-on` and `install`
 

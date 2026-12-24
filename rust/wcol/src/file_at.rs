@@ -48,8 +48,8 @@ pub(crate) fn temp_file() -> io::Result<File> {
 ///
 /// Such pages count towards the limit, and none can be dropped before the disk has it. Linux slows
 /// a process that writes faster than the disk, but not always enough: beside a budget of three
-/// quarters of the limit they have filled the rest, and the kernel then kills the process rather
-/// than wait for the disk (Linux 6.12).
+/// quarters of the limit they have filled the rest, and the kernel then killed the process rather
+/// than wait for the disk (seen on a server with Linux 6.12).
 ///
 /// To read `memory.stat` also has the kernel sum at once its counts of those pages, which each CPU
 /// keeps for itself. It slows a writer by that sum, which may otherwise be seconds old.

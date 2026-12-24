@@ -108,25 +108,34 @@ fn and_each<T: Copy + Into<W>, W>(
     });
 }
 
-// Each argument is a separate buffer the decode loop reads or writes; a struct would only rename them.
-#[allow(clippy::too_many_arguments)]
+/// Byte arrays by row, as [`wcol_data::utf8_span`] reads them: packed, row `r` being
+/// `bytes[offsets[r]..offsets[r + 1]]`, or with `lengths`, `lengths[r]` bytes from `offsets[r]`.
+#[derive(Clone, Copy)]
+pub struct ByteValues<'a> {
+    pub offsets: &'a [u32],
+    pub lengths: Option<&'a [u32]>,
+    pub bytes: &'a [u8],
+}
+
+/// As [`and_preds_ints`], for the byte arrays of rows `start..start + present.len()` of `values`.
 pub fn and_preds_bytes(
     mask: &mut Selection,
     start: usize,
-    n: usize,
-    offsets: &[u32],
-    lengths: Option<&[u32]>,
-    bytes: &[u8],
+    values: ByteValues<'_>,
     present: &[u8],
     preds: &[wcol_predicate::CompiledPredicate],
 ) {
     use wcol_predicate::CompiledPredicate::Text;
-    debug_assert_eq!(present.len(), n);
+    let ByteValues {
+        offsets,
+        lengths,
+        bytes,
+    } = values;
     for pred in preds {
         let Text(pred) = pred else {
             continue;
         };
-        mask::retain_range(&mut mask.words, start, start + n, |row| {
+        mask::retain_range(&mut mask.words, start, start + present.len(), |row| {
             let i = row - start;
             present[i] != 0
                 && wcol_predicate::text::test_bytes(

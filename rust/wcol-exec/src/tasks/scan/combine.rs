@@ -82,8 +82,9 @@ impl KeyingStats {
 #[derive(Debug, PartialEq, Eq)]
 struct Inputs {
     keys: Vec<u32>,
-    /// The only key part is a text value keyed by its hash (`hashes_text_distinct`).
-    hashed: bool,
+    /// Hashed when the only key part is a text value keyed by its hash
+    /// (`hashes_text_distinct`).
+    text: build::TextKeys,
     /// Each aggregate, in the schema's order.
     aggs: Vec<AggInput>,
 }
@@ -334,7 +335,15 @@ impl Inputs {
         }
         Ok(Self {
             keys: combine.group_by.iter().copied().chain(distinct).collect(),
-            hashed: hashes_text_distinct(&combine.group_by, &combine.aggregates, distinct, catalog),
+            text: match hashes_text_distinct(
+                &combine.group_by,
+                &combine.aggregates,
+                distinct,
+                catalog,
+            ) {
+                true => build::TextKeys::Hashed,
+                false => build::TextKeys::Stored,
+            },
             aggs: combine
                 .aggregates
                 .iter()
@@ -829,11 +838,13 @@ impl Keyed {
         build::write_keys(
             schema,
             columns,
-            inputs.hashed,
+            inputs.text,
             scratch,
-            &mut self.key_offsets[..=n],
-            &mut self.keys,
-            &mut self.hashes[..n],
+            build::Written {
+                offsets: &mut self.key_offsets[..=n],
+                keys: &mut self.keys,
+                hashes: &mut self.hashes[..n],
+            },
         )
         .map_err(|fault| match fault {
             build::Fault::Unproven => format!(

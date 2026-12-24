@@ -207,7 +207,7 @@ fn text_keys_are_written_as_their_canonical_keys() {
 fn text_keyed_by_its_hash_is_written_as_the_hash() {
     let (schema, inputs, mut keyed) =
         keying_with(vec![], vec![agg(AggKind::CountDistinct, Some(2), 0)], 3);
-    assert!(inputs.hashed);
+    assert_eq!(inputs.text, build::TextKeys::Hashed);
     let column = [WcolColumn::Utf8 {
         column: 2,
         offsets: &[0, 2, 2, 4],

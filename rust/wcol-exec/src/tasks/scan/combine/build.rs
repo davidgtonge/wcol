@@ -231,22 +231,41 @@ pub(super) struct Scratch<'a> {
     pub folds: &'a mut [Fold],
 }
 
+/// Where the new keys go: key `k` at `offsets[k]..offsets[k + 1]` of `keys`, its hash at
+/// `hashes[k]`.
+pub(super) struct Written<'a> {
+    pub offsets: &'a mut [u32],
+    pub keys: &'a mut [u8],
+    pub hashes: &'a mut [u64],
+}
+
+/// How a key holds a text part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TextKeys {
+    /// Its bytes.
+    Stored,
+    /// Its hash, a numeric part (`hashes_text_distinct`).
+    Hashed,
+}
+
 /// Write the keys of the rows `scratch.heads`, one key each, as `schema`'s tables store them,
 /// key `k` at `offsets[k]..offsets[k + 1]` of `keys`, and each one's hash into `hashes`: segment
 /// by segment, its mask, its numeric parts', then its text parts' values, each folded into the
-/// keys' hashes as it is stored. `hashed` keys text by its hash.
+/// keys' hashes as it is stored.
 pub(super) fn write_keys(
     schema: &Schema,
     columns: Columns<'_, '_>,
-    hashed: bool,
+    text: TextKeys,
     mut scratch: Scratch<'_>,
-    offsets: &mut [u32],
-    keys: &mut [u8],
-    hashes: &mut [u64],
+    Written {
+        offsets,
+        keys,
+        hashes,
+    }: Written<'_>,
 ) -> Result<(), Fault> {
     scratch.folds.fill(Fold::START);
     match schema.packing() {
-        Packing::Fixed(fixed) => write_packed(schema, fixed, columns, hashed, &mut scratch, keys)?,
+        Packing::Fixed(fixed) => write_packed(schema, fixed, columns, text, &mut scratch, keys)?,
         Packing::Canonical => write_canonical(schema, columns, &mut scratch, offsets, keys)?,
     }
     for (hash, fold) in hashes.iter_mut().zip(scratch.folds.iter()) {
@@ -261,7 +280,7 @@ fn write_packed(
     schema: &Schema,
     fixed: &Fixed,
     columns: Columns<'_, '_>,
-    hashed: bool,
+    text: TextKeys,
     s: &mut Scratch<'_>,
     keys: &mut [u8],
 ) -> Result<(), Fault> {
@@ -276,7 +295,7 @@ fn write_packed(
         fits &= fixed.put_column(fixed.mask_field(segment), s.words, keys);
         for (i, p) in parts.enumerate() {
             let float = schema.float_keys() >> p & 1 == 1;
-            gather(columns.key(p), p, float, hashed, s.heads, s.words)?;
+            gather(columns.key(p), p, float, text, s.heads, s.words)?;
             fold_words(s.folds, s.words);
             fits &= fixed.put_column(fixed.part_field(segment, i), s.words, keys);
         }
@@ -316,7 +335,7 @@ fn write_canonical(
                 columns.key(p),
                 p,
                 floats >> p & 1 == 1,
-                false,
+                TextKeys::Stored,
                 s.heads,
                 s.words,
             )?;
@@ -421,12 +440,12 @@ fn gather(
     column: &WcolColumn<'_>,
     p: usize,
     float: bool,
-    hashed: bool,
+    text: TextKeys,
     heads: &[u32],
     words: &mut [u64],
 ) -> Result<(), Fault> {
     match (column, float) {
-        (column, false) if hashed && is_text(column) => {
+        (column, false) if text == TextKeys::Hashed && is_text(column) => {
             fill(words, heads, column.nulls(), |r| text_word(column, r))
         }
         (&WcolColumn::I64 { values, nulls, .. }, false) => match values {

@@ -375,14 +375,14 @@ fn split_by_hash(
         .map(|row| row as u32)
         .collect();
     if rows.is_empty() {
-        return Ok(split_rows(batch, staging)?);
+        return split_rows(batch, staging);
     }
     let mut columns = Vec::new();
     let view = batch.view_with(&mut columns);
     for (&row, &hash) in rows.iter().zip(hashes.hash(&view, &rows)?) {
         staging[route(hash, partitions as u32) as usize].push(row as usize);
     }
-    Ok(split_rows(batch, staging)?)
+    split_rows(batch, staging)
 }
 
 #[cfg(feature = "kmeans")]

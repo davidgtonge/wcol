@@ -535,8 +535,10 @@ impl RowOutput {
                     Kept::All | Kept::Any(_) => {
                         match OwnedWcolBatch::text_bytes(&view, selected).saturating_mul(copies) {
                             bytes if bytes > room => Ok((Offered::Needs { bytes, row: 0 }, None)),
-                            _ => OwnedWcolBatch::from_view(&view, selected)
-                                .map(|rows| (Offered::All, Some(rows))),
+                            _ => Ok((
+                                Offered::All,
+                                Some(OwnedWcolBatch::from_view(&view, selected)?),
+                            )),
                         }
                     }
                 });

@@ -74,7 +74,7 @@ impl Number {
         catalog: &[CatalogColumn],
         constant: impl Fn(u32) -> Option<i64>,
         batch_rows: usize,
-    ) -> Result<Self, String> {
+    ) -> WcolResult<Self> {
         let (op, operands) = match *expr {
             ColumnExpr::Arith {
                 op, left, right, ..

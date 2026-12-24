@@ -345,7 +345,7 @@ fn texts_of(batch: &OwnedWcolBatch, slot: usize) -> Vec<Option<Vec<u8>>> {
 }
 
 /// The rows `ids` names of `batches`, joined by column 0, as one batch.
-fn rows_by_id(batches: &[OwnedWcolBatch], ids: &[i64]) -> Result<OwnedWcolBatch, String> {
+fn rows_by_id(batches: &[OwnedWcolBatch], ids: &[i64]) -> WcolResult<OwnedWcolBatch> {
     let mut rows = GatheredRows::by_id(batches.to_vec(), 0, ids)?;
     Ok(rows.next_batch(usize::MAX)?.unwrap_or_default())
 }
@@ -386,7 +386,7 @@ fn rows_by_id_joins_column_groups_in_the_given_order() {
 
     let error = |batches: &[OwnedWcolBatch], ids: &[i64]| match rows_by_id(batches, ids) {
         Ok(_) => panic!("{ids:?} joined"),
-        Err(error) => error,
+        Err(error) => error.to_string(),
     };
     assert_eq!(
         error(std::slice::from_ref(&first), &[5]),

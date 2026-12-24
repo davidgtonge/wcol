@@ -3,6 +3,7 @@
 //!
 //! [`ColumnExpr::Compare`]: crate::program::compute::ColumnExpr::Compare
 
+use wcol_data::error::WcolResult;
 use wcol_data::mask::{for_each_set, words_for};
 use wcol_data::{IntValues, WcolBatch, WcolColumn};
 use wcol_predicate::CmpOp;
@@ -38,12 +39,12 @@ impl TextCompare {
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
         nulls: &mut [u8],
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         let rows = batch.row_count;
         let left = read_column(batch, self.left)?;
         let right = read_column(batch, self.right)?;
         if !is_text(left) || !is_text(right) {
-            return Err(format!("computed column {id} needs two texts"));
+            return Err(format!("computed column {id} needs two texts").into());
         }
         kept_rows(&mut self.kept, selected, rows);
         let (kept, out, nulls) = (&self.kept, &mut self.values[..rows], &mut nulls[..rows]);

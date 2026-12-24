@@ -512,7 +512,7 @@ impl Refusal {
         let status = response.status().as_u16();
         let region = header(&response, "x-amz-bucket-region").and_then(word);
         let mut body = Vec::new();
-        // What of it cannot be read is a reason not known.
+        // What of it does not come, or not in time, is a reason not known.
         let _ = (response.into_body().into_reader().take(REASON_BYTES)).read_to_end(&mut body);
         let body = String::from_utf8_lossy(&body);
         Self {

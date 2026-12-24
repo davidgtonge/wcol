@@ -198,6 +198,7 @@ fn a_nested_query_gives_its_columns_types() {
         ("WITH c AS (SELECT COUNT(*) AS n FROM t), t AS (SELECT n AS m FROM c) SELECT m, m * 2 FROM t", vec![Int53, Int64]),
         ("SELECT \"count_star()\" FROM (SELECT COUNT(*) FROM t)", vec![Int53]),
         ("SELECT SUM(n) FROM (SELECT COUNT(*) AS n FROM t GROUP BY day) AS c", vec![IntegerSum]),
+        ("SELECT day, GROUPING(day) FROM t GROUP BY ROLLUP (day)", vec![Date, Int53]),
     ] {
         assert_eq!(types(sql), expected, "{sql}");
     }

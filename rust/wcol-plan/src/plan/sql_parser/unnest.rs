@@ -1,5 +1,6 @@
 //! A query as written, rewritten as what planning runs, by each rewrite in turn ([`rewrite`]).
 //! A QUALIFY becomes the WHERE of a reader ([`super::kept_rows`]). Windows over groups or inside expressions are nested apart ([`super::split`], [`super::lift`]).
+//! GROUPING SETS, ROLLUP and CUBE become a UNION ALL of groups ([`super::grouping_sets`]).
 //! Joins, INTERSECT, EXCEPT, EXISTS, IN and correlated subqueries ([`super::scalar`]) become
 //! fusion ([`super::fuse`]) where the queries they combine group one source by the keys they are
 //! combined on. Otherwise a join stays, for a hash join to run, and a correlated subquery becomes
@@ -16,6 +17,7 @@ use super::cut::cut_ranks;
 use super::fuse::{
     conjunction, conjuncts, fuse, names_key, null_where_absent, Branch, Keep, Nulls,
 };
+use super::grouping_sets::grouping_sets;
 use super::inline::grouped;
 use super::kept_rows::kept_rows;
 use super::lift::lift;
@@ -77,6 +79,7 @@ fn rewrite<'a>(
             *query = apart;
         }
     }
+    grouping_sets(query, names)?;
     nest_join(query, names)?;
     // A WITH query sees those before it, and the rest of `query` sees them all.
     let with = query.from.with.iter();
@@ -760,6 +763,7 @@ fn branch_through<'a>(query: &Written<'a>, ctes: &Ctes<'a>) -> Option<Branch<'a>
         alias,
         where_,
         group_by,
+        sets: _,
         having,
         qualify,
         order_by: _,

@@ -328,6 +328,7 @@ pub(super) fn lower<'a, From>(
         alias,
         where_,
         group_by,
+        sets: Vec::new(),
         having,
         qualify: None,
         order_by,

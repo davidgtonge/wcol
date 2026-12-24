@@ -17,6 +17,8 @@ pub enum LogicalWireError {
     TrailingBytes,
     UnexpectedEnd,
     UnknownTag,
+    /// A value of a logical type that is none of its kind's, and which.
+    Invalid(&'static str),
     /// ORs nested deeper than a program's may be.
     TooDeep,
 }

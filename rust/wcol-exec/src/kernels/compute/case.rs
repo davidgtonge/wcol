@@ -21,6 +21,7 @@ use wcol_data::{
 use super::read_column;
 use super::text::make_room;
 use crate::kernels::filter::BatchFilter;
+use crate::kernels::sort::text_end;
 use crate::program::compute::{Branch, Type};
 
 pub struct Case {
@@ -74,9 +75,9 @@ impl Case {
         let whens = (branches.iter())
             .map(|branch| {
                 BatchFilter::from_predicates(&branch.when, catalog, batch_rows)?
-                    .ok_or_else(|| "a CASE predicate the batch kernel does not run".to_string())
+                    .ok_or_else(|| "a CASE predicate the batch kernel does not run".into())
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<WcolResult<_>>()?;
         let values: Vec<u32> = branches.iter().map(|b| b.then).chain(otherwise).collect();
         let rows = match of {
             Type::Int => Rows::Int(vec![0; batch_rows]),
@@ -279,7 +280,7 @@ impl Text {
             _ => 0,
         };
         let (entries, bytes) = parts().fold((0, 0), |(n, len), e| (n + e.len(), len + used(e)));
-        u32::try_from(entries.max(bytes)).map_err(|_| "a CASE's dictionary past 4 GiB")?;
+        text_end(entries.max(bytes), "a CASE's dictionary past 4 GiB")?;
         let (mut all_ends, mut all) = (Vec::with_capacity(entries), Vec::with_capacity(bytes));
         for at in 0..count {
             let part = dictionary(at).ok_or("a CASE value that is not a dictionary")?;

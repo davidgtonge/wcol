@@ -559,10 +559,70 @@ fn an_answer_that_is_not_the_part_asked_for_is_refused() {
         assert_eq!(class, ErrorClass::Refused);
         assert!(why.contains(says), "{why}");
     }
-    let empty = at(|request| Reply::bytes(request, b"", "\"1\""));
-    let (class, why) = failure(web.last(&empty, 2));
-    assert_eq!(class, ErrorClass::BadInput);
-    assert!(why.contains("it is empty"), "{why}");
+}
+
+/// The answer of a server that has no more last bytes to give than a file has.
+fn refusing_more(request: &Request, bytes: &[u8]) -> Reply {
+    let last = request.header("range").unwrap().strip_prefix("bytes=-");
+    match last.map(|last| last.parse::<usize>().unwrap()) {
+        Some(last) if last > bytes.len() => {
+            Reply::status(416).with("content-range", format!("bytes */{}", bytes.len()))
+        }
+        _ => Reply::bytes(request, bytes, "\"1\""),
+    }
+}
+
+#[test]
+fn a_file_shorter_than_the_end_asked_for_is_read_whole() {
+    let web = web();
+    let small = at(|request| refusing_more(request, FILE));
+    let (file, end) = RemoteFile::open(&web, small, 50).unwrap();
+    assert_eq!((file.size(), &*end), (20, FILE));
+    let mut bytes = [0; 4];
+    file.read_exact_at(&mut bytes, 10).unwrap();
+    assert_eq!(&bytes, b"abcd");
+    let usage = Usage {
+        requests: 3,
+        bytes: 24,
+        repeats: 0,
+    };
+    assert_eq!(web.usage(), usage);
+    // Signed, and where no redirect is followed.
+    let s3 = s3(true, |request| refusing_more(request, FILE));
+    assert_eq!(s3.last(&object(), 50).unwrap().1, FILE);
+    assert_eq!(s3.last(&object(), 20).unwrap().1, FILE);
+    assert_eq!(s3.usage().requests, 3);
+
+    // It has another size by the time that it is asked for.
+    for (before, now) in [(&FILE[..19], FILE), (FILE, &FILE[..19]), (FILE, b"")] {
+        let asked = AtomicU32::new(0);
+        let changing = at(move |request| match asked.fetch_add(1, Ordering::SeqCst) {
+            0 => refusing_more(request, before),
+            _ => refusing_more(request, now),
+        });
+        let (class, why) = failure(web.last(&changing, 50));
+        assert_eq!(class, ErrorClass::Retryable);
+        assert!(why.ends_with("it changed while a query read it"), "{why}");
+    }
+}
+
+#[test]
+fn a_file_is_called_empty_only_if_its_server_says_so() {
+    for (size, says) in [
+        (Some("bytes */0"), "it is empty"),
+        (None, "it may be empty (416)"),
+        (Some("bytes */?"), "it may be empty (416)"),
+    ] {
+        let refusing = at(move |_| Reply {
+            headers: Vec::from_iter(size.map(|size| ("content-range", size.into()))),
+            ..Reply::status(416)
+        });
+        let web = web();
+        let (class, why) = failure(web.last(&refusing, 50));
+        assert_eq!(class, ErrorClass::BadInput);
+        assert!(why.ends_with(says), "{why}");
+        assert_eq!(web.usage().requests, 1);
+    }
 }
 
 #[test]

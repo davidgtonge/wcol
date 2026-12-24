@@ -345,6 +345,10 @@ impl<S: Store> Client<S> {
                 url = moved(&url, &response)?;
                 continue;
             }
+            if let Some((all, version)) = part.instead(&response) {
+                drop((open, response));
+                return self.get(file, all, Some(&version));
+            }
             let (version, response) = self.checked(response, part, version)?;
             let body = Body {
                 reader: response.into_body().into_reader(),
@@ -379,7 +383,7 @@ impl<S: Store> Client<S> {
             (200, Part::Whole) => Ok((None, response)),
             (206, Part::Range { .. } | Part::Last(_)) => {
                 let now = Version::of(&response).ok_or_else(sizeless)?;
-                if version.is_some_and(|version| *version != now) {
+                if version.is_some_and(|version| !version.is_still(&now)) {
                     return Err(changed());
                 }
                 part.check(&response, now.size)?;
@@ -393,6 +397,9 @@ impl<S: Store> Client<S> {
             }
             // A store that compares no `ETag` may say 416, of a version that is shorter.
             (412, _) | (416, Part::Range { .. }) if version.is_some() => Err(changed()),
+            (416, _) if refused_size(&response) == Some(0) => {
+                Err(Failed::Lasting(ErrorClass::BadInput, "it is empty".into()))
+            }
             _ => {
                 let refusal = Refusal::of(response);
                 Err(refusal.failed(self.store.advice(&refusal)))
@@ -460,6 +467,20 @@ impl Part {
         }
     }
 
+    /// All of the file, and what is known of its version, if `response` refuses its last bytes as
+    /// there are fewer than were asked for: most servers give what there is, and some do not.
+    fn instead(self, response: &Response) -> Option<(Self, Version)> {
+        let Self::Last(length) = self else {
+            return None;
+        };
+        let size = refused_size(response).filter(|size| *size > 0)?;
+        // No more than was asked for, whatever size a server says.
+        let length = length.min(size);
+        let offset = size - length;
+        let version = Version { size, stamp: None };
+        Some((Self::Range { offset, length }, version))
+    }
+
     /// Fails if `response` does not give these bytes of a file of `size` and no others.
     fn check(self, response: &Response, size: u64) -> Result<(), Failed> {
         let asked = match self {
@@ -491,6 +512,11 @@ impl Version {
             size,
             stamp: given("etag").map(Stamp::ETag).or_else(modified),
         })
+    }
+
+    /// Whether `now` is this version, by all that is known of this one.
+    fn is_still(&self, now: &Self) -> bool {
+        self.size == now.size && (self.stamp.is_none() || self.stamp == now.stamp)
     }
 
     /// Whether another version of the file would be seen to be one.
@@ -526,7 +552,8 @@ impl Refusal {
         let what = match self.status {
             401 | 403 => "access is denied",
             404 | 410 => "there is no such file",
-            416 => "it is empty",
+            // S3 says so of an empty file, and does not say its size.
+            416 => "its server gives none of the bytes asked for: it may be empty",
             408 | 429 | 500..=599 => "its server is overloaded or failing",
             _ => "its server refuses the request",
         };
@@ -628,6 +655,12 @@ fn content_range(response: &Response) -> Option<(Range<u64>, u64)> {
     let (first, last) = range.split_once('-')?;
     let end = last.parse::<u64>().ok()?.checked_add(1)?;
     Some((first.parse().ok()?..end, size.parse().ok()?))
+}
+
+/// The file's size, if `response` says it to refuse a range as not in the file.
+fn refused_size(response: &Response) -> Option<u64> {
+    let size = header(response, "content-range")?.strip_prefix("bytes */")?;
+    size.parse().ok().filter(|_| response.status() == 416)
 }
 
 /// What the first `name` element of the XML `body` holds, if that is a [`word`].

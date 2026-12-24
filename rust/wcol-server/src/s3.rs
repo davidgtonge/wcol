@@ -11,6 +11,7 @@ use ureq::{Agent, AgentBuilder, Response};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::addresses::Addresses;
+use crate::concurrent;
 use crate::sign::{amz_time, authorization, EMPTY_SHA256};
 
 pub use crate::sign::Credentials;
@@ -167,6 +168,15 @@ impl S3 {
         self.attempts(object, Part::Range { offset, length }, |response| {
             response.into_reader().read_exact(buf)
         })
+    }
+
+    /// Have `count` connections open, by as many requests at once for a byte of `object`: each
+    /// takes one that is open, or opens one.
+    pub fn connect(&self, object: &Object, count: usize) -> WcolResult<()> {
+        concurrent::map(&vec![(); count], count, |()| {
+            self.range(object, 0, &mut [0])
+        })
+        .map(drop)
     }
 
     /// `object`'s size, and its last `length` bytes, or all of them if it has fewer.

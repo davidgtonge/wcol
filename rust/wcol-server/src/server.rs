@@ -33,6 +33,9 @@ const CONNECTIONS: Connections = Connections {
     idle: Some(Duration::from_secs(60)),
 };
 const SQL_BYTES: u64 = 1 << 20;
+/// How often the store's connections are used, that it may not close them. R2 leaves an idle one
+/// open for over 240 s.
+const RECONNECT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
@@ -75,8 +78,10 @@ impl From<WcolError> for Failed {
 impl Server {
     /// Of `tables`, each of which is read once now, so that a mistake shows at the start.
     pub fn new(lake: Lake, tables: Vec<Table>, settings: Settings) -> WcolResult<Self> {
+        let versions = Versions::of(&lake, tables, settings.stale)?;
+        versions.connect(&lake);
         Ok(Self {
-            versions: Versions::of(&lake, tables, settings.stale)?,
+            versions,
             lake,
             turns: Turns::new(settings.at_once),
             heavy: Turns::new(settings.at_once.div_ceil(2)),
@@ -88,10 +93,17 @@ impl Server {
     pub fn serve(self, listener: TcpListener) {
         let server = Arc::new(self);
         let refreshing = Arc::clone(&server);
-        thread::spawn(move || loop {
-            thread::sleep(refreshing.settings.refresh);
-            // Each table keeps its own failure, for its queries and `/status`.
-            let _ = refreshing.versions.refresh(&refreshing.lake);
+        thread::spawn(move || {
+            let mut connected = Instant::now();
+            loop {
+                thread::sleep(refreshing.settings.refresh);
+                // Each table keeps its own failure, for its queries and `/status`.
+                let _ = refreshing.versions.refresh(&refreshing.lake);
+                if connected.elapsed() >= RECONNECT {
+                    refreshing.versions.connect(&refreshing.lake);
+                    connected = Instant::now();
+                }
+            }
         });
         wcol_http::serve(&listener, CONNECTIONS, move |request| {
             server.handle(request)

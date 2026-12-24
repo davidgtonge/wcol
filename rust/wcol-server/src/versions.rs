@@ -64,6 +64,14 @@ impl Versions {
         refreshed.into_iter().collect()
     }
 
+    /// Open the store's connections ahead of the queries. Where that fails, they open their own.
+    pub fn connect(&self, lake: &Lake) {
+        let version = |known: &Known| Some(known.lock().version.as_ref()?.0.clone());
+        if let Some(version) = self.tables.iter().find_map(version) {
+            let _ = lake.connect(&version);
+        }
+    }
+
     /// The versions of the tables that `sql` names.
     pub fn named_in(&self, sql: &str) -> WcolResult<Vec<Version>> {
         let names = tables_named(sql)?;

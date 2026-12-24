@@ -4,7 +4,9 @@
 mod common;
 mod warehouse;
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::TOKEN;
 use serde_json::{json, Value};
@@ -119,6 +121,23 @@ fn reads_only_files_the_filter_may_pass() {
         read.dedup();
         assert_eq!(read.len(), files, "{sql}");
     }
+}
+
+/// Once connected, a query on data that nobody has read opens no connection.
+#[test]
+fn a_query_finds_its_connections_open() {
+    let served = Arc::new(common::Lake {
+        // Longer than it takes to ask on all of them, so that none is used twice.
+        latency: Duration::from_millis(100),
+        ..warehouse()
+    });
+    let lake = client(&served, TOKEN);
+    let events = table("t", "events");
+    lake.connect(&lake.locate(&events).unwrap()).unwrap();
+    let open = served.connections.load(Ordering::Relaxed);
+    assert!(open > 64, "{open}");
+    rows_on(&lake, &[events], "SELECT * FROM t", 4).unwrap();
+    assert_eq!(served.connections.load(Ordering::Relaxed), open);
 }
 
 /// Once a query has read a table, the same one asks S3 for nothing; and a table that moved on is

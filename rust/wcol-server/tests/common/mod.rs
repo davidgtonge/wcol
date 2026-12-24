@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -23,6 +24,8 @@ pub struct Lake {
     pub latency: Duration,
     /// The wait for each 64 KiB of an S3 answer.
     pub per_chunk: Duration,
+    /// Connections taken, the catalog's included.
+    pub connections: AtomicUsize,
     /// S3 requests yet to answer 503.
     pub failures: Mutex<u32>,
     /// S3 requests answered: each path and its range.
@@ -35,6 +38,7 @@ pub fn serve(lake: Arc<Lake>, on: &str) -> io::Result<SocketAddr> {
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let lake = Arc::clone(&lake);
+            lake.connections.fetch_add(1, Ordering::Relaxed);
             // A client that goes away ends its connection, and no more.
             thread::spawn(move || drop(connection(&lake, stream)));
         }

@@ -205,6 +205,13 @@ impl Lake {
         })
     }
 
+    /// Have as many connections open as a query may use, by way of a file of `version`. One opened
+    /// while a query's blocks fill the line may lose its first packet, and then waits 1 s.
+    pub fn connect(&self, version: &Version) -> WcolResult<()> {
+        let object = Object::parse(&version.location)?;
+        self.s3.connect(&object, REQUESTS + PREFETCHES)
+    }
+
     /// Read what planning a query over `version` needs, to be kept for the queries to come.
     pub fn warm(&self, version: &Version) -> WcolResult<()> {
         let mut files = self.find(version, None)?.files;

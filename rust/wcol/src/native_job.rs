@@ -7,6 +7,7 @@
 
 use std::fs::File;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -217,7 +218,7 @@ pub fn table_file(path: &Path, file: &File) -> WcolResult<TableFile> {
 
 /// Whether `path` names a CSV file, or a compressed one, which is then refused as such.
 #[cfg(feature = "csv")]
-fn is_csv(path: &Path) -> bool {
+pub(crate) fn is_csv(path: &Path) -> bool {
     let name = path.to_string_lossy().to_ascii_lowercase();
     let compressed = name.strip_suffix(".gz").or(name.strip_suffix(".zst"));
     let plain = compressed.unwrap_or(&name);
@@ -252,25 +253,40 @@ pub(crate) fn footer_counts(file: &File) -> WcolResult<FooterCounts> {
     })
 }
 
+/// The end of a Parquet file, which says how long the footer before it is.
+pub const TRAILER_BYTES: u64 = 8;
+
+/// Where the footer lies in a Parquet file of `size` bytes that ends in `trailer`.
+pub fn footer_range(trailer: [u8; TRAILER_BYTES as usize], size: u64) -> WcolResult<Range<u64>> {
+    let [a, b, c, d, magic @ ..] = trailer;
+    // The least file: its magic, then a trailer.
+    if size < 4 + TRAILER_BYTES || &magic != b"PAR1" {
+        return Err(not_parquet());
+    }
+    let end = size - TRAILER_BYTES;
+    let start = end
+        .checked_sub(u64::from(u32::from_le_bytes([a, b, c, d])))
+        .ok_or("footer longer than the file")?;
+    Ok(start..end)
+}
+
+pub(crate) fn not_parquet() -> WcolError {
+    "not a Parquet file".into()
+}
+
 /// A Parquet file's size and footer bytes, read from its tail.
 fn footer_bytes(file: &File) -> WcolResult<(u64, Vec<u8>)> {
     let failed = |err| storage_failed("footer", err);
     let read = |buf: &mut [u8], offset: u64| read_exact_at(file, buf, offset).map_err(failed);
     let n = file.metadata().map_err(failed)?.len();
-    let mut tail = [0u8; 8];
-    if n < 12 {
-        return Err("not a Parquet file".into());
+    let mut trailer = [0u8; TRAILER_BYTES as usize];
+    if n < TRAILER_BYTES {
+        return Err(not_parquet());
     }
-    read(&mut tail, n - 8)?;
-    if &tail[4..] != b"PAR1" {
-        return Err("not a Parquet file".into());
-    }
-    let len = u32::from_le_bytes(tail[..4].try_into().expect("4 bytes"));
-    let start = n
-        .checked_sub(8 + u64::from(len))
-        .ok_or("footer longer than the file")?;
-    let mut bytes = vec![0; len as usize];
-    read(&mut bytes, start)?;
+    read(&mut trailer, n - TRAILER_BYTES)?;
+    let at = footer_range(trailer, n)?;
+    let mut bytes = vec![0; (at.end - at.start) as usize];
+    read(&mut bytes, at.start)?;
     Ok((n, bytes))
 }
 
@@ -279,6 +295,20 @@ fn footer_bytes(file: &File) -> WcolResult<(u64, Vec<u8>)> {
 /// the reducers and finalisers.
 pub fn default_scans(threads: usize) -> u32 {
     threads.clamp(1, MAX_STREAM_INPUT_PORTS) as u32
+}
+
+/// A scan of remote files mostly waits for their server, so each worker has several to run: against
+/// one of 30 ms a request, four took 40% off seven queries' runs.
+const REMOTE_SCANS_PER_WORKER: usize = 4;
+/// The least memory for each scan of remote files past one a worker: a page must fit in a scan's
+/// share, and ClickBench's URLs have pages of 21 MB.
+const REMOTE_SCAN_BYTES: u64 = 64 << 20;
+
+/// As [`default_scans`], of files that are elsewhere, for a run within `memory` bytes.
+pub fn remote_scans(threads: usize, memory: u64) -> u32 {
+    let most = default_scans(threads.saturating_mul(REMOTE_SCANS_PER_WORKER));
+    let fit = u32::try_from(memory / REMOTE_SCAN_BYTES).unwrap_or(u32::MAX);
+    most.min(fit).max(default_scans(threads))
 }
 
 /// Plan `request`'s job.

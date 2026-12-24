@@ -27,6 +27,7 @@ arrow-buffer = { version = "60.2", optional = true }
 arrow-data = { version = "60.2", optional = true }
 arrow-schema = { version = "60.2", default-features = false, optional = true }
 simdutf8 = { version = "0.1.5", optional = true }
+wcol-remote = { path = "../wcol-remote", optional = true }
 
 [dev-dependencies]
 # The scan-split example reads its combiner stats.
@@ -39,7 +40,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [features]
 # So that `cargo install` gives the `wcol` command with no flags.
-default = ["native"]
+default = ["native", "remote"]
 alloc-track-native = ["dep:mimalloc"]
 gzip = ["wcol-exec/gzip"]
 # Parquet ZSTD pages, libzstd's C. On in every native build, which has a C compiler at hand; the
@@ -48,6 +49,8 @@ zstd = ["wcol-exec/zstd"]
 # Tables of CSV files (`docs/csv.md`).
 csv = ["wcol-exec/csv", "wcol-plan/csv"]
 native = ["csv", "zstd", "dep:mimalloc", "dep:libmimalloc-sys"]
+# The `wcol` command's files in S3 and at URLs, with an HTTP client and TLS.
+remote = ["native", "dep:wcol-remote"]
 # `Query::record_batches`. Off by default, so that the `wcol` command builds without Arrow.
 arrow = [
     "native",
@@ -183,6 +186,11 @@ required-features = ["arrow", "alloc-track-native"]
 [[example]]
 name = "memory_fuzz"
 required-features = ["native", "alloc-track-native"]
+
+[[test]]
+name = "remote"
+path = "tests/runtime/remote.rs"
+required-features = ["remote"]
 
 [[test]]
 name = "native_export"

@@ -1,0 +1,442 @@
+//! Files read from servers that answer well, badly and not at all.
+
+use std::io::Write;
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use wcol_data::error::{ErrorClass, WcolError};
+
+use crate::client::{Patience, Usage};
+use crate::s3::{Config, Object, S3};
+use crate::sign::{authorization, Credentials};
+use crate::web::{Address, Servers, Web};
+use crate::RemoteFile;
+
+#[path = "../tests/server/mod.rs"]
+mod server;
+use server::{serve, Reply, Request};
+
+/// Made up, and in no message.
+const SECRET: &str = "HUSH/secret";
+const TOKEN: &str = "HUSH/token";
+const ID: &str = "HUSH-ID";
+
+const FILE: &[u8] = b"0123456789abcdefghij";
+
+const QUICK: Patience = Patience {
+    attempts: 4,
+    backoff: Duration::from_millis(1),
+    connect: Duration::from_secs(5),
+    read: Duration::from_millis(500),
+};
+
+fn credentials() -> Credentials {
+    Credentials {
+        access_key_id: ID.into(),
+        secret_access_key: SECRET.into(),
+        session_token: Some(TOKEN.into()),
+    }
+}
+
+/// S3 at a server that answers with `reply`, asked with or without credentials.
+fn s3(signed: bool, reply: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Arc<S3> {
+    let config = Config {
+        endpoint: format!("http://{}", serve("127.0.0.1:0", reply).unwrap()),
+        region: "eu-west-1".into(),
+        credentials: signed.then(credentials),
+    };
+    Arc::new(S3::with(config, 4, QUICK))
+}
+
+fn web() -> Arc<Web> {
+    Arc::new(Web::with(Servers, 4, QUICK))
+}
+
+fn object() -> Object {
+    Object::parse("s3://lake/day=1/a b.parquet").unwrap()
+}
+
+/// The URL of a file at a server that answers with `reply`.
+fn at(reply: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Address {
+    let server = serve("127.0.0.1:0", reply).unwrap();
+    Address::parse(&format!("http://{server}/file?Signature=HUSH")).unwrap()
+}
+
+/// `reply` for the requests before `count` of them, by their number, and [`FILE`] after.
+fn at_first(
+    count: u32,
+    reply: impl Fn(u32, &Request) -> Reply + Send + Sync + 'static,
+) -> impl Fn(&Request) -> Reply + Send + Sync + 'static {
+    let asked = AtomicU32::new(0);
+    move |request| match asked.fetch_add(1, Ordering::SeqCst) {
+        number if number < count => reply(number, request),
+        _ => Reply::bytes(request, FILE, "\"1\""),
+    }
+}
+
+/// `result`'s failure, which shows no secret.
+fn failure<T>(result: Result<T, WcolError>) -> (ErrorClass, String) {
+    let why = result.map(drop).unwrap_err();
+    assert!(!why.as_str().contains("HUSH"), "{why}");
+    (why.class(), why.as_str().to_owned())
+}
+
+#[test]
+fn a_file_is_read_whole_by_its_end_and_by_ranges() {
+    let s3 = s3(true, |request| Reply::bytes(request, FILE, "\"1\""));
+    assert_eq!(s3.whole(&object(), 20).unwrap(), FILE);
+    let (class, why) = failure(s3.whole(&object(), 19));
+    assert_eq!(class, ErrorClass::Refused);
+    assert!(why.contains("over 19 bytes"), "{why}");
+
+    let (version, end) = s3.last(&object(), 3).unwrap();
+    assert_eq!((version.size, &*end), (20, &b"hij"[..]));
+    assert_eq!(s3.last(&object(), 50).unwrap().1, FILE);
+
+    let mut part = [0; 4];
+    s3.range(&object(), 8, &mut part).unwrap();
+    assert_eq!(&part, b"89ab");
+    s3.range(&object(), 8, &mut []).unwrap();
+    let (class, _) = failure(s3.range(&object(), 18, &mut part));
+    assert_eq!(class, ErrorClass::BadInput);
+    let usage = Usage {
+        requests: 6,
+        bytes: 20 + 20 + 3 + 20 + 4,
+    };
+    assert_eq!(s3.usage(), usage);
+}
+
+/// What arrives is what was signed: the server signs its headers again.
+#[test]
+fn a_request_is_signed_as_it_is_sent() {
+    let s3 = s3(true, |request| {
+        assert_eq!(request.path, "/lake/day%3D1/a%20b.parquet");
+        let sent = request.header("authorization").unwrap();
+        let names = sent.split("SignedHeaders=").nth(1).unwrap();
+        let names = names.split(',').next().unwrap().split(';');
+        let headers: Vec<(&str, &str)> = names
+            .map(|name| (name, request.header(name).unwrap()))
+            .collect();
+        for name in ["host", "range", "x-amz-date", "x-amz-security-token"] {
+            assert!(headers.iter().any(|(signed, _)| *signed == name), "{name}");
+        }
+        let time = request.header("x-amz-date").unwrap();
+        let signed = authorization(&credentials(), "eu-west-1", time, &request.path, &headers);
+        assert_eq!(sent, signed);
+        Reply::bytes(request, FILE, "\"1\"")
+    });
+    let (file, _) = RemoteFile::open(&s3, object(), 8).unwrap();
+    file.read_exact_at(&mut [0; 4], 0).unwrap();
+}
+
+#[test]
+fn what_may_pass_is_asked_again_and_no_more_than_so_often() {
+    let failing =
+        |statuses: [u16; 3]| at_first(3, move |number, _| Reply::status(statuses[number as usize]));
+    let client = s3(true, failing([503, 500, 429]));
+    assert_eq!(client.last(&object(), 2).unwrap().1, b"ij");
+    assert_eq!(client.usage().requests, 4);
+
+    let slow_down = "<Error><Code>SlowDown</Code></Error>";
+    let client = s3(true, move |_| Reply {
+        body: slow_down.into(),
+        ..Reply::status(503)
+    });
+    let (class, why) = failure(client.last(&object(), 2));
+    assert_eq!(class, ErrorClass::Retryable);
+    assert!(
+        why.contains("overloaded or failing (503 SlowDown)"),
+        "{why}"
+    );
+    assert_eq!(client.usage().requests, 4);
+}
+
+#[test]
+fn a_connection_that_drops_or_goes_quiet_is_asked_again() {
+    let dropped = at_first(2, |number, request| {
+        let whole = Reply::bytes(request, FILE, "\"1\"");
+        Reply {
+            length: Some(whole.body.len() as u64),
+            body: whole.body[..3].to_vec(),
+            // The first ends early; the second never sends the rest.
+            close: number == 0,
+            ..whole
+        }
+    });
+    let (web, address) = (web(), at(dropped));
+    let mut bytes = [0; 10];
+    web.range(&address, 5, &mut bytes).unwrap();
+    assert_eq!(bytes, FILE[5..15]);
+    assert_eq!(web.usage().requests, 3);
+
+    let slow = at(|_| {
+        thread::sleep(Duration::from_secs(60));
+        Reply::status(200)
+    });
+    let (class, why) = failure(web.last(&slow, 2));
+    assert_eq!(class, ErrorClass::Retryable);
+    assert!(why.contains("gave nothing for"), "{why}");
+
+    // Nothing listens there any more.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gone = Address::parse(&format!("http://{}/a", listener.local_addr().unwrap())).unwrap();
+    drop(listener);
+    let (class, why) = failure(web.last(&gone, 2));
+    assert_eq!(class, ErrorClass::Retryable);
+    assert!(why.contains("no connection to its server"), "{why}");
+}
+
+#[test]
+fn what_lasts_is_asked_once_and_says_what_failed() {
+    for (status, code, says) in [
+        (404, "NoSuchKey", "there is no such file (404 NoSuchKey)"),
+        (403, "AccessDenied", "access is denied (403 AccessDenied)"),
+        (
+            400,
+            "Expired",
+            "its server refuses the request (400 Expired)",
+        ),
+        // Not a word S3 has, so not shown.
+        (403, "it is HUSH", "access is denied (403)"),
+    ] {
+        let body = format!("<Error><Code>{code}</Code><Key>HUSH</Key></Error>");
+        let client = s3(true, move |_| Reply {
+            body: body.clone().into(),
+            ..Reply::status(status)
+        });
+        let (class, why) = failure(client.last(&object(), 2));
+        assert_eq!(class, ErrorClass::BadInput);
+        assert_eq!(why, format!("s3://lake/day=1/a b.parquet: {says}"));
+        assert_eq!(client.usage().requests, 1);
+    }
+    let unsigned = s3(false, |request| {
+        assert_eq!(request.header("authorization"), None);
+        Reply::status(403)
+    });
+    let (_, why) = failure(unsigned.last(&object(), 2));
+    assert!(why.contains("AWS_ACCESS_KEY_ID"), "{why}");
+    assert!(why.contains("instance roles, SSO"), "{why}");
+
+    // TLS to a server that speaks none.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let plain = Address::parse(&format!("https://{}/a", listener.local_addr().unwrap())).unwrap();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            .unwrap();
+    });
+    let web = web();
+    let (class, why) = failure(web.last(&plain, 2));
+    assert_eq!(class, ErrorClass::BadInput);
+    assert!(why.contains("no secure connection"), "{why}");
+    assert_eq!(web.usage().requests, 1);
+}
+
+#[test]
+fn a_wrong_region_says_which_is_right() {
+    let by_header = s3(true, |_| {
+        Reply::status(301).with("x-amz-bucket-region", "us-west-2")
+    });
+    let by_body = s3(true, |_| Reply {
+        body: b"<Code>AuthorizationHeaderMalformed</Code><Region>us-west-2</Region>".to_vec(),
+        ..Reply::status(400)
+    });
+    for client in [by_header, by_body] {
+        let (class, why) = failure(client.last(&object(), 2));
+        assert_eq!(class, ErrorClass::BadInput);
+        let says = "its bucket is in us-west-2, not eu-west-1: set AWS_REGION=us-west-2";
+        assert!(why.ends_with(says), "{why}");
+    }
+}
+
+#[test]
+fn a_file_that_changes_is_never_read_as_two_versions() {
+    /// The replies of one version of the file, then of another.
+    fn changing(
+        before: fn(&Request) -> Reply,
+        after: fn(&Request) -> Reply,
+    ) -> impl Fn(&Request) -> Reply {
+        let asked = AtomicU32::new(0);
+        move |request| match asked.fetch_add(1, Ordering::SeqCst) {
+            0 | 1 => before(request),
+            _ => after(request),
+        }
+    }
+    /// A server that compares nothing, and has `headers` for the file.
+    fn heedless(request: &Request, bytes: &[u8], name: &'static str, value: &str) -> Reply {
+        let mut reply = Reply::bytes(&heeding_nothing(request), bytes, "");
+        reply.headers.retain(|(name, _)| *name != "etag");
+        reply.with(name, value)
+    }
+    fn heeding_nothing(request: &Request) -> Request {
+        let mut headers = request.headers.clone();
+        headers.remove("if-match");
+        Request {
+            path: request.path.clone(),
+            headers,
+        }
+    }
+    const OTHER: &[u8] = b"ABCDEFGHIJ0123456789";
+    type Version = fn(&Request) -> Reply;
+    let cases: [(Version, Version); 5] = [
+        // S3 compares the `ETag` it is given.
+        (
+            |request| Reply::bytes(request, FILE, "\"1\""),
+            |request| Reply::bytes(request, OTHER, "\"2\""),
+        ),
+        (
+            |request| heedless(request, FILE, "etag", "\"1\""),
+            |request| heedless(request, OTHER, "etag", "\"2\""),
+        ),
+        (
+            |request| heedless(request, FILE, "etag", "W/\"1\""),
+            |request| heedless(request, OTHER, "etag", "W/\"2\""),
+        ),
+        (
+            |request| {
+                heedless(
+                    request,
+                    FILE,
+                    "last-modified",
+                    "Mon, 01 Jan 2024 00:00:00 GMT",
+                )
+            },
+            |request| {
+                heedless(
+                    request,
+                    OTHER,
+                    "last-modified",
+                    "Mon, 01 Jan 2024 00:00:01 GMT",
+                )
+            },
+        ),
+        // Shorter than what is asked for.
+        (
+            |request| heedless(request, FILE, "etag", "W/\"1\""),
+            |request| heedless(request, &OTHER[..4], "etag", "W/\"2\""),
+        ),
+    ];
+    for (case, (before, after)) in cases.into_iter().enumerate() {
+        let web = web();
+        let (file, end) = RemoteFile::open(&web, at(changing(before, after)), 2).unwrap();
+        assert_eq!(end, b"ij");
+        let mut bytes = [0; 4];
+        file.read_exact_at(&mut bytes, 10).unwrap();
+        assert_eq!(&bytes, b"abcd");
+        let (class, why) = failure(file.read_exact_at(&mut bytes, 10));
+        assert_eq!(class, ErrorClass::Retryable, "case {case}: {why}");
+        assert!(why.ends_with("it changed while a query read it"), "{why}");
+        // Asked once, as it will not change back.
+        assert_eq!(web.usage().requests, 3, "case {case}");
+        // A range past the end of the version that was opened is not asked for.
+        assert_eq!(
+            failure(file.read_exact_at(&mut bytes, 17)).0,
+            ErrorClass::BadInput
+        );
+        assert_eq!(web.usage().requests, 3);
+    }
+    // One whose change could not be seen.
+    let untold = at(|request| heedless(request, FILE, "x", "y"));
+    let (class, why) = failure(RemoteFile::open(&web(), untold, 2));
+    assert_eq!(class, ErrorClass::Refused);
+    assert!(why.contains("neither an ETag"), "{why}");
+}
+
+#[test]
+fn an_answer_that_is_not_the_part_asked_for_is_refused() {
+    // The body never comes: to read any of it would time out.
+    let whole = at(|_| Reply {
+        length: Some(1 << 40),
+        ..Reply::status(200)
+    });
+    let web = web();
+    let (class, why) = failure(web.last(&whole, 2));
+    assert_eq!(class, ErrorClass::Refused);
+    assert!(why.contains("sends the whole file"), "{why}");
+    let once = Usage {
+        requests: 1,
+        bytes: 0,
+    };
+    assert_eq!(web.usage(), once);
+
+    for (range, says) in [
+        ("bytes 0-1/20", "other bytes than those it is asked for"),
+        ("bytes 18-19/*", "without saying how large"),
+        (
+            "bytes 18-18446744073709551615/20",
+            "without saying how large",
+        ),
+    ] {
+        let other = at(move |_| Reply {
+            body: b"ij".to_vec(),
+            ..Reply::status(206).with("content-range", range)
+        });
+        let (class, why) = failure(web.last(&other, 2));
+        assert_eq!(class, ErrorClass::Refused);
+        assert!(why.contains(says), "{why}");
+    }
+    let empty = at(|request| Reply::bytes(request, b"", "\"1\""));
+    let (class, why) = failure(web.last(&empty, 2));
+    assert_eq!(class, ErrorClass::BadInput);
+    assert!(why.contains("it is empty"), "{why}");
+}
+
+#[test]
+fn a_url_is_redirected_and_a_signed_request_is_not() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let noted = Arc::clone(&asked);
+    let to = serve("127.0.0.1:0", move |request| {
+        noted.lock().unwrap().push(request.headers.clone());
+        Reply::bytes(request, FILE, "\"1\"")
+    });
+    let to = format!("http://{}/there", to.unwrap());
+
+    let moved = to.clone();
+    let from = at(move |_| Reply::status(302).with("location", moved.clone()));
+    let web = web();
+    let (file, _) = RemoteFile::open(&web, from, 2).unwrap();
+    let mut bytes = [0; 4];
+    file.read_exact_at(&mut bytes, 10).unwrap();
+    assert_eq!(&bytes, b"abcd");
+    let headers = std::mem::take(&mut *asked.lock().unwrap());
+    let sent = |name: &str| {
+        headers
+            .iter()
+            .map(|sent| sent.get(name).cloned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        sent("range"),
+        [Some("bytes=-2".into()), Some("bytes=10-13".into())]
+    );
+    assert_eq!(sent("if-match"), [None, Some("\"1\"".into())]);
+    assert_eq!(web.usage().requests, 4);
+
+    let moved = to.clone();
+    let s3 = s3(true, move |_| {
+        Reply::status(307).with("location", moved.clone())
+    });
+    let (class, _) = failure(s3.last(&object(), 2));
+    assert_eq!(class, ErrorClass::BadInput);
+    assert_eq!(s3.usage().requests, 1);
+    assert!(asked.lock().unwrap().is_empty());
+
+    let around = at(|_| Reply::status(302).with("location", "/file?Signature=HUSH"));
+    assert!(failure(web.last(&around, 2))
+        .1
+        .contains("redirected more than 5 times"));
+    for (location, says) in [
+        ("http://me:HUSH@127.0.0.1/", "with a user name"),
+        ("file:///HUSH", "that is not HTTPS"),
+        ("http://[HUSH", "to no address"),
+    ] {
+        let from = at(move |_| Reply::status(302).with("location", location));
+        let (class, why) = failure(web.last(&from, 2));
+        assert_eq!(class, ErrorClass::Refused);
+        assert!(why.contains(says), "{why}");
+    }
+}

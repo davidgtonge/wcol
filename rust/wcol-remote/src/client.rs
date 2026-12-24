@@ -1,0 +1,494 @@
+//! A client that reads files by range, wherever its [`Store`] has them.
+
+use std::fmt;
+use std::io::{self, Read};
+use std::net::ToSocketAddrs;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use ureq::{Agent, AgentBuilder, ErrorKind, Response, Transport};
+use url::Url;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+
+use crate::addresses::Addresses;
+use crate::turns::Turns;
+
+/// How long the hosts' addresses are used before they are looked up again, as a store may move.
+const ADDRESSES_FRESH: Duration = Duration::from_secs(30);
+/// The most of a refusal's body that is read for its reason.
+const REASON_BYTES: u64 = 4 << 10;
+
+/// Where files are, and how a request for one is made.
+pub trait Store: Send + Sync {
+    /// Names a file. As text it holds nothing secret, for a message.
+    type File: fmt::Display + Send + Sync;
+    /// The most redirects a request follows.
+    const REDIRECTS: usize;
+
+    fn url(&self, file: &Self::File) -> WcolResult<Url>;
+
+    /// All the headers of a request of `url`, of which `headers`, in order of name, are those
+    /// that say what is asked for.
+    fn headers(&self, url: &Url, headers: Headers) -> Headers;
+
+    /// What a user could do about `refusal`, if this store knows.
+    fn advice(&self, refusal: &Refusal) -> Option<String>;
+}
+
+/// Lowercase names, each with its value.
+pub type Headers = Vec<(&'static str, String)>;
+
+/// Why a store gave nothing, as far as it said.
+pub struct Refusal {
+    pub status: u16,
+    /// S3's word for it, as `NoSuchKey`.
+    pub code: Option<String>,
+    /// Where the bucket is, which S3 says to one who asks elsewhere.
+    pub region: Option<String>,
+}
+
+/// What was asked for, attempts that failed included, and what was given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub requests: u64,
+    pub bytes: u64,
+}
+
+/// One version of a file: its size, and what its store calls it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version {
+    pub size: u64,
+    stamp: Option<Stamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Stamp {
+    ETag(String),
+    /// When it was last written to, of a store that gives no `ETag`.
+    Modified(String),
+}
+
+pub struct Client<S> {
+    store: S,
+    agent: Agent,
+    patience: Patience,
+    /// Of requests, held until each has given all its bytes.
+    turns: Turns,
+    requests: AtomicU64,
+    bytes: AtomicU64,
+}
+
+/// How long a client waits.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Patience {
+    /// Times a request is sent before its failure is the query's, where another may succeed.
+    pub attempts: u32,
+    /// The wait before the second attempt, which doubles before each later one.
+    pub backoff: Duration,
+    pub connect: Duration,
+    /// How long a connection may give nothing.
+    pub read: Duration,
+}
+
+impl Default for Patience {
+    fn default() -> Self {
+        Self {
+            attempts: 4,
+            backoff: Duration::from_millis(50),
+            connect: Duration::from_secs(5),
+            read: Duration::from_secs(15),
+        }
+    }
+}
+
+/// The part of a file to read.
+#[derive(Clone, Copy)]
+enum Part {
+    Whole,
+    /// At least one byte, from `offset`.
+    Range {
+        offset: u64,
+        length: u64,
+    },
+    /// Its last bytes, or all of it if it has fewer.
+    Last(u64),
+}
+
+/// Why an attempt failed.
+enum Failed {
+    /// Another may succeed.
+    Passing(String),
+    /// Another would fail too.
+    Lasting(ErrorClass, String),
+}
+
+impl<S: Store> Client<S> {
+    /// Asks for at most `at_once` things at a time, and keeps as many connections open.
+    pub(crate) fn with(store: S, at_once: usize, patience: Patience) -> Self {
+        let agent = AgentBuilder::new()
+            .user_agent("wcol")
+            .max_idle_connections(at_once)
+            .max_idle_connections_per_host(at_once)
+            .timeout_connect(patience.connect)
+            .timeout_read(patience.read)
+            // Those of `Store::REDIRECTS` are followed here, where each address is looked at.
+            .redirects(0)
+            .resolver(Addresses::new(ADDRESSES_FRESH, |host: &str| {
+                Ok(host.to_socket_addrs()?.collect())
+            }))
+            .build();
+        Self {
+            store,
+            agent,
+            patience,
+            turns: Turns::new(at_once),
+            requests: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+        }
+    }
+
+    pub fn usage(&self) -> Usage {
+        Usage {
+            requests: self.requests.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    /// All of `file`, which may have at most `most` bytes.
+    pub fn whole(&self, file: &S::File, most: u64) -> WcolResult<Vec<u8>> {
+        let bytes = self.attempts(file, Part::Whole, None, |response| {
+            let mut bytes = Vec::new();
+            let mut body = response.into_reader().take(most + 1);
+            body.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })?;
+        if bytes.len() as u64 > most {
+            let why = format!("{file} is over {most} bytes");
+            return Err(WcolError::new(ErrorClass::Refused, why));
+        }
+        Ok(bytes)
+    }
+
+    /// Fill `buf` with `file`'s bytes from `offset`.
+    pub fn range(&self, file: &S::File, offset: u64, buf: &mut [u8]) -> WcolResult<()> {
+        self.range_of(file, None, offset, buf)
+    }
+
+    /// As [`Self::range`], of `version` if one is given.
+    pub(crate) fn range_of(
+        &self,
+        file: &S::File,
+        version: Option<&Version>,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> WcolResult<()> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let length = buf.len() as u64;
+        self.attempts(file, Part::Range { offset, length }, version, |response| {
+            Ok(response.into_reader().read_exact(buf)?)
+        })
+    }
+
+    /// `file`'s version, and its last `length` bytes, or all of them if it has fewer.
+    pub fn last(&self, file: &S::File, length: u64) -> WcolResult<(Version, Vec<u8>)> {
+        self.attempts(file, Part::Last(length), None, |response| {
+            let version = Version::of(&response)?;
+            let mut bytes = vec![0; length.min(version.size) as usize];
+            response.into_reader().read_exact(&mut bytes)?;
+            Ok((version, bytes))
+        })
+    }
+
+    /// Ask for `part` of `file`, of `version` if one is given, until `read` has its body or
+    /// asking again would not help.
+    fn attempts<T>(
+        &self,
+        file: &S::File,
+        part: Part,
+        version: Option<&Version>,
+        mut read: impl FnMut(Response) -> Result<T, Failed>,
+    ) -> WcolResult<T> {
+        let mut wait = self.patience.backoff;
+        let mut attempt = 1;
+        loop {
+            let turn = self.turns.wait();
+            let got = self.get(file, part, version).and_then(&mut read);
+            drop(turn);
+            let (class, why) = match got {
+                Ok(got) => return Ok(got),
+                Err(Failed::Passing(_)) if attempt < self.patience.attempts => {
+                    thread::sleep(wait);
+                    wait *= 2;
+                    attempt += 1;
+                    continue;
+                }
+                Err(Failed::Passing(why)) => (ErrorClass::Retryable, why),
+                Err(Failed::Lasting(class, why)) => (class, why),
+            };
+            return Err(WcolError::new(class, format!("{file}: {why}")));
+        }
+    }
+
+    /// An answer that gives `part` of `file`, its body yet to be read.
+    fn get(
+        &self,
+        file: &S::File,
+        part: Part,
+        version: Option<&Version>,
+    ) -> Result<Response, Failed> {
+        let range = part.header();
+        let mut url = self.store.url(file)?;
+        for _ in 0..=S::REDIRECTS {
+            let mut headers = vec![("host", host(&url))];
+            let etag = version.and_then(Version::strong_etag);
+            headers.extend(etag.map(|etag| ("if-match", etag.to_owned())));
+            headers.extend(range.clone().map(|range| ("range", range)));
+            let headers = self.store.headers(&url, headers);
+            let response = self.send(&url, &headers)?;
+            match response.status() {
+                301 | 302 | 303 | 307 | 308 if S::REDIRECTS > 0 => url = moved(&url, &response)?,
+                _ => return self.checked(response, part, version),
+            }
+        }
+        let why = format!("it was redirected more than {} times", S::REDIRECTS);
+        Err(Failed::Lasting(ErrorClass::BadInput, why))
+    }
+
+    fn send(&self, url: &Url, headers: &Headers) -> Result<Response, Failed> {
+        let request = self.agent.request_url("GET", url);
+        let request =
+            (headers.iter()).fold(request, |request, (name, value)| request.set(name, value));
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        match request.call() {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => Ok(response),
+            Err(ureq::Error::Transport(err)) => Err(unanswered(&err, &self.patience)),
+        }
+    }
+
+    /// `response`, if it gives `part` of a file and it is still `version`.
+    fn checked(
+        &self,
+        response: Response,
+        part: Part,
+        version: Option<&Version>,
+    ) -> Result<Response, Failed> {
+        match (response.status(), part) {
+            (200, Part::Whole) => {}
+            (206, Part::Range { .. } | Part::Last(_)) => {
+                let now = Version::of(&response)?;
+                if version.is_some_and(|version| *version != now) {
+                    return Err(changed());
+                }
+                part.check(&response, now.size)?;
+            }
+            (200, Part::Range { .. } | Part::Last(_)) => {
+                // Dropped with its body unread, which ends the connection.
+                let why = "its server sends the whole file when asked for a part of it, and WCOL \
+                           reads files in parts";
+                return Err(Failed::Lasting(ErrorClass::Refused, why.into()));
+            }
+            // A store that compares no `ETag` may say 416, of a version that is shorter.
+            (412, _) | (416, Part::Range { .. }) if version.is_some() => return Err(changed()),
+            _ => {
+                let refusal = Refusal::of(response);
+                return Err(refusal.failed(self.store.advice(&refusal)));
+            }
+        }
+        let length = response.header("content-length");
+        let length = length.and_then(|length| length.parse().ok()).unwrap_or(0);
+        self.bytes.fetch_add(length, Ordering::Relaxed);
+        Ok(response)
+    }
+}
+
+impl Part {
+    /// The `Range` header that asks for it.
+    fn header(self) -> Option<String> {
+        match self {
+            Self::Whole => None,
+            Self::Range { offset, length } => {
+                Some(format!("bytes={offset}-{}", offset + length - 1))
+            }
+            Self::Last(length) => Some(format!("bytes=-{length}")),
+        }
+    }
+
+    /// Whether `response` gives these bytes of a file of `size`, and no others.
+    fn check(self, response: &Response, size: u64) -> Result<(), Failed> {
+        let asked = match self {
+            Self::Whole => 0..size,
+            Self::Range { offset, length } => offset..offset + length,
+            Self::Last(length) => size.saturating_sub(length)..size,
+        };
+        if asked.end > size {
+            let why = format!("bytes {asked:?} are asked of a file of {size}");
+            return Err(Failed::Lasting(ErrorClass::BadInput, why));
+        }
+        match content_range(response) {
+            Some((given, _)) if given == asked => Ok(()),
+            _ => {
+                let why = "its server gives other bytes than those it is asked for";
+                Err(Failed::Lasting(ErrorClass::Refused, why.into()))
+            }
+        }
+    }
+}
+
+impl Version {
+    /// The version of the file that `response` gives a part of.
+    fn of(response: &Response) -> Result<Self, Failed> {
+        let (_, size) = content_range(response).ok_or_else(|| {
+            let why = "its server gives a part of it without saying how large it is";
+            Failed::Lasting(ErrorClass::Refused, why.into())
+        })?;
+        let header = |name| response.header(name).map(str::to_owned);
+        let modified = || header("last-modified").map(Stamp::Modified);
+        Ok(Self {
+            size,
+            stamp: header("etag").map(Stamp::ETag).or_else(modified),
+        })
+    }
+
+    /// Whether another version of the file would be seen to be one.
+    pub(crate) fn is_told(&self) -> bool {
+        self.stamp.is_some()
+    }
+
+    /// Its `ETag`, if a server compares it: never one that is weak.
+    fn strong_etag(&self) -> Option<&str> {
+        match &self.stamp {
+            Some(Stamp::ETag(etag)) if !etag.starts_with("W/") => Some(etag),
+            _ => None,
+        }
+    }
+}
+
+impl Refusal {
+    fn of(response: Response) -> Self {
+        let status = response.status();
+        let region = response.header("x-amz-bucket-region").and_then(word);
+        let mut body = Vec::new();
+        // What of it cannot be read is a reason not known.
+        let _ = (response.into_reader().take(REASON_BYTES)).read_to_end(&mut body);
+        let body = String::from_utf8_lossy(&body);
+        Self {
+            status,
+            code: element(&body, "Code"),
+            region: region.or_else(|| element(&body, "Region")),
+        }
+    }
+
+    fn failed(&self, advice: Option<String>) -> Failed {
+        let what = match self.status {
+            401 | 403 => "access is denied",
+            404 | 410 => "there is no such file",
+            416 => "it is empty",
+            408 | 429 | 500..=599 => "its server is overloaded or failing",
+            _ => "its server refuses the request",
+        };
+        let code = self.code.as_ref().map(|code| format!(" {code}"));
+        let advice = advice.map(|advice| format!(": {advice}"));
+        let (code, advice) = (code.unwrap_or_default(), advice.unwrap_or_default());
+        let why = format!("{what} ({}{code}){advice}", self.status);
+        match self.status {
+            408 | 429 | 500..=599 => Failed::Passing(why),
+            _ => Failed::Lasting(ErrorClass::BadInput, why),
+        }
+    }
+}
+
+/// A body's failure: what was read of it is read again.
+impl From<io::Error> for Failed {
+    fn from(err: io::Error) -> Self {
+        Self::Passing(format!("its server stopped answering: {err}"))
+    }
+}
+
+impl From<WcolError> for Failed {
+    fn from(err: WcolError) -> Self {
+        Self::Lasting(err.class(), err.as_str().to_owned())
+    }
+}
+
+fn changed() -> Failed {
+    let why = "it changed while a query read it";
+    Failed::Lasting(ErrorClass::Retryable, why.into())
+}
+
+/// Why no answer came. ureq's own text for it names the URL, whose query may be a signature.
+fn unanswered(err: &Transport, patience: &Patience) -> Failed {
+    let cause = std::error::Error::source(err).and_then(|cause| cause.downcast_ref::<io::Error>());
+    let because = cause.map_or(String::new(), |cause| format!(": {cause}"));
+    match (err.kind(), cause.map(io::Error::kind)) {
+        // What rustls refuses: a certificate, or an answer that is not TLS.
+        (_, Some(io::ErrorKind::InvalidData)) => {
+            let why = format!("no secure connection to its server{because}");
+            Failed::Lasting(ErrorClass::BadInput, why)
+        }
+        (ErrorKind::Dns, _) => Failed::Passing(format!("its host is not found{because}")),
+        (ErrorKind::ConnectionFailed, _) => {
+            Failed::Passing(format!("no connection to its server{because}"))
+        }
+        (_, Some(io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)) => {
+            Failed::Passing(format!("its server gave nothing for {:?}", patience.read))
+        }
+        (kind, _) => Failed::Passing(format!("no answer from its server ({kind}){because}")),
+    }
+}
+
+/// Where `response`, to a request of `from`, says to ask instead.
+fn moved(from: &Url, response: &Response) -> Result<Url, Failed> {
+    let refused = |why: &str| Failed::Lasting(ErrorClass::Refused, why.into());
+    let to = response.header("location");
+    let to = to.and_then(|to| from.join(to).ok());
+    let to = to.ok_or_else(|| refused("it was redirected to no address"))?;
+    match (from.scheme(), to.scheme()) {
+        ("http", "http") | (_, "https") => {}
+        _ => return Err(refused("it was redirected to an address that is not HTTPS")),
+    }
+    if has_user(&to) {
+        return Err(refused("it was redirected to an address with a user name"));
+    }
+    Ok(to)
+}
+
+/// Whether `url` has a user name or password, which ureq would send.
+pub(crate) fn has_user(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+/// The `Host` of a request of `url`.
+fn host(url: &Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    }
+}
+
+/// The bytes that `response` gives of a file, and the file's size.
+fn content_range(response: &Response) -> Option<(Range<u64>, u64)> {
+    let range = response.header("content-range")?.strip_prefix("bytes ")?;
+    let (range, size) = range.split_once('/')?;
+    let (first, last) = range.split_once('-')?;
+    let end = last.parse::<u64>().ok()?.checked_add(1)?;
+    Some((first.parse().ok()?..end, size.parse().ok()?))
+}
+
+/// What the first `name` element of the XML `body` holds, if that is a [`word`].
+fn element(body: &str, name: &str) -> Option<String> {
+    let (_, rest) = body.split_once(&format!("<{name}>"))?;
+    word(rest.split_once('<')?.0)
+}
+
+/// `text`, if a message may hold it: S3's words for errors and regions are letters, digits and
+/// dashes, and a server could send anything.
+fn word(text: &str) -> Option<String> {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
+    let fits = (1..=64).contains(&text.len()) && text.bytes().all(plain);
+    fits.then(|| text.to_owned())
+}

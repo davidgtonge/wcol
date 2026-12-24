@@ -9,6 +9,7 @@ members = [
   "wcol-python",
   "wcol-coordinator-wasm",
   "wcol-reducer-server",
+  "wcol-remote",
   "wcol-aggregate",
   "wcol-parquet",
   "wcol-iceberg",

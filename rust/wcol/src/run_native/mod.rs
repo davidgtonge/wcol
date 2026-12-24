@@ -12,8 +12,8 @@
 //!   task waits on.
 //! - **Edges move buffers; the host copies no frame byte** (native-host.md §4). Each task owns
 //!   its edges' ends, and moves only those, so nothing guards a session while it steps.
-//! - **Reads** are byte ranges of a [`Source`], a file read in place (`pread`), landing in the
-//!   scan's own buffer, lent out and given back as edge buffers are (copy 1 stays gone off the
+//! - **Reads** are byte ranges of a [`Source`], a file read in place (`pread`) or from elsewhere
+//!   ([`RangeRead`]), landing in the scan's own buffer, lent out and given back as edge buffers are (copy 1 stays gone off the
 //!   worker's thread); claims are answered inline from [`claims`]; spill runs go to a file per
 //!   task, in a directory per run ([`spill`]).
 //! - **I/O is the I/O pool's** ([`Io`]): a source read, or a spill put or read, takes a place in
@@ -277,12 +277,22 @@ impl From<Threads> for Executor {
     }
 }
 
+/// A file elsewhere than on this machine, which any thread reads by ranges. An I/O thread waits in
+/// the call.
+pub trait RangeRead: Send + Sync + std::fmt::Debug {
+    /// Fill `buf` with the file's bytes from `offset`; a range past its end is
+    /// [`ErrorClass::BadInput`].
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()>;
+}
+
 /// Where a source's reads come from. Each read is a byte range, read into the scan's own
 /// buffer, so no source is ever held whole.
 #[derive(Clone, Copy, Debug)]
 pub enum Source<'a> {
     /// A file, read in place by any thread ([`file_at`](crate::file_at)).
     File(&'a File),
+    /// A file its host reads from elsewhere, as from S3.
+    Remote(&'a dyn RangeRead),
     /// Bytes already in memory: a test fake for fixtures. Production callers read files.
     Memory(&'a [u8]),
 }
@@ -304,6 +314,7 @@ impl Source<'_> {
                     storage_failed(format_args!("read at {offset}+{len}"), err)
                 }
             }),
+            Source::Remote(file) => file.read_exact_at(buf, offset),
             Source::Memory(bytes) => {
                 let bytes = usize::try_from(offset)
                     .ok()

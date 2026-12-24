@@ -932,8 +932,8 @@ fn predicates_the_scanner_cannot_evaluate_are_errors() {
         compare(1, CmpOp::Lt, Literal::float(5.0)),
         compare(2, CmpOp::Eq, Literal::Int(5)),
         Predicate::In {
-            column: 0,
-            values: vec![Literal::Int(5)],
+            column: 2,
+            values: vec![Literal::Text("5".into())],
             negated: false,
         },
         compare(3, CmpOp::Eq, Literal::Int(5)),
@@ -2056,8 +2056,9 @@ fn kept_rows(column: &Rows, keep: &[bool]) -> Rows {
 /// Whether a value passes a column's predicates.
 type Passes = Box<dyn Fn(&Value) -> bool>;
 
-/// Two predicates on planned column `column` of `physical` type, and the test they make, with
-/// thresholds among `truth`'s values: ranges that merge into one, and pairs that do not.
+/// Predicates on planned column `column` of `physical` type, and the test they make, with
+/// thresholds among `truth`'s values: ranges that merge into one, pairs that do not, one
+/// value, and an integer list in or not in.
 fn predicates(
     rng: &mut Rng,
     column: u32,
@@ -2100,7 +2101,12 @@ fn predicates(
     let at = |q: usize| present.get(present.len() * q / 4).copied().unwrap_or(0);
     let (lo, hi) = (at(1), at(3));
     let (lo_, hi_) = (Literal::Int(lo), Literal::Int(hi));
-    match rng.below(4) {
+    let listed = |negated| Predicate::In {
+        column,
+        values: vec![lo_.clone(), hi_.clone()],
+        negated,
+    };
+    match rng.below(6) {
         0 => (
             vec![compare(CmpOp::Gt, lo_), compare(CmpOp::Lt, hi_)],
             Box::new(move |v| int(v) > lo && int(v) < hi),
@@ -2112,6 +2118,14 @@ fn predicates(
         2 => (
             vec![compare(CmpOp::Gt, lo_), compare(CmpOp::NotEq, hi_)],
             Box::new(move |v| int(v) > lo && int(v) != hi),
+        ),
+        3 => (
+            vec![listed(false)],
+            Box::new(move |v| int(v) == lo || int(v) == hi),
+        ),
+        4 => (
+            vec![listed(true)],
+            Box::new(move |v| int(v) != lo && int(v) != hi),
         ),
         _ => (
             vec![compare(CmpOp::Eq, hi_)],

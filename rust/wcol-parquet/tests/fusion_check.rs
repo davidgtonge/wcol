@@ -240,8 +240,8 @@ fn plan_fusion_accepts_scanner_shapes_only() {
         },
     ];
     let plan = wcol_parquet::plan_fusion(&specs, &columns);
-    assert_eq!(plan.accepted.len(), 2);
-    assert_eq!(plan.residual, vec![1, 3]);
+    assert_eq!(plan.accepted.len(), 3);
+    assert_eq!(plan.residual, vec![1]);
 }
 
 #[test]

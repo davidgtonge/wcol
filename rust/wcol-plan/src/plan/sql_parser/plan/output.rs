@@ -5,8 +5,8 @@ use super::{window, Column, Columns, OutputItem, OutputSource};
 use crate::plan::sql_parser::grouping_sets::is_grouping;
 use crate::plan::sql_parser::{AggFn, BinOp, Expr, Ident, SelectItem};
 use std::ops::Range;
+use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types;
-use wcol_exec::tasks::finalise::json::Print;
 
 /// An aggregate query's result columns, each the key or value `sources` gives a SELECT item
 /// and how it prints, named as `written` names it.
@@ -106,6 +106,7 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
                 AggFn::Min => "min",
                 AggFn::Max => "max",
                 AggFn::ApproxDistinct => "approx_count_distinct",
+                AggFn::Spread(spread) => spread.name,
             };
             let distinct = if *distinct { "DISTINCT " } else { "" };
             format!("{name}({distinct}{})", output_name(arg))
@@ -113,6 +114,7 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
         Expr::Window(window) => window::window_name(window),
         Expr::Binary { op, left, right } => {
             let op = match op {
+                BinOp::Pair => return format!("{}, {}", output_name(left), output_name(right)),
                 BinOp::Add => "+",
                 BinOp::Sub => "-",
                 BinOp::Mul => "*",

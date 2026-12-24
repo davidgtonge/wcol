@@ -1,12 +1,13 @@
 //! Text joined from parts, DuckDB's `||`: each part a text column, or an integer one, which
-//! writes its decimal digits as DuckDB casts it to VARCHAR. Rows are written plain in two
+//! writes its decimal digits as DuckDB casts it to VARCHAR; or a pair of floats, by their
+//! bytes. Rows are written plain in two
 //! passes, each row's length and then its bytes, into a buffer grown at most once a batch.
 
 use wcol_data::mask::{for_each_set, words_for};
 use wcol_data::{WcolBatch, WcolColumn};
 
-use super::case::{each_int, each_text, kept_rows, summed};
-use super::{is_text, read_column};
+use super::case::{each_float, each_int, each_text, kept_rows, summed};
+use super::{is_float, is_text, read_column};
 
 /// The most bytes an integer's digits take: `-9223372036854775808`.
 pub const DIGITS: usize = 20;
@@ -94,8 +95,8 @@ impl Concat {
     }
 }
 
-/// Each row of text or integer `column` that `mask` marks, as `put` takes it: its row, its
-/// text or an integer's digits, and its presence. A NULL row's text is any.
+/// Each row of `column` that `mask` marks, as `put` takes it: its row, its text, an integer's
+/// digits or a float's bytes, and its presence. A NULL row's text is any.
 fn each_part(
     column: WcolColumn<'_>,
     mask: &[u32],
@@ -103,6 +104,11 @@ fn each_part(
 ) -> Result<(), &'static str> {
     if is_text(column) {
         return each_text(column, mask, put);
+    }
+    if is_float(column) {
+        return each_float(column, mask, |row, float, present| {
+            put(row, &float.to_le_bytes(), present)
+        });
     }
     let mut digits = [0; DIGITS];
     each_int(column, mask, |row, int, present| {

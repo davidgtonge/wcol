@@ -71,7 +71,7 @@ use claims::Claims;
 use edge::{In, Out};
 pub use edge::{Item, Receiving, Ring, Sending};
 pub use memory::Memory;
-use memory::{Floor, Pool, Unsizable};
+use memory::{Floor, Pool, ScanFloor, Unsizable};
 pub use run::{BadTransition, Run};
 pub use single::Order;
 use spill::{Lent, Spill, SpillIo};
@@ -465,8 +465,10 @@ fn reserve(
         task_floor(program, &wiring.tasks[at], wiring.slots[at])
             .map(|floor| match program {
                 TaskProgram::Scan(_) => Floor {
-                    may_wait: only_rows,
-                    asks: floor.bytes / memory::SCAN_ASKS,
+                    scan: Some(ScanFloor {
+                        asks: floor.bytes / memory::SCAN_ASKS,
+                        turns: only_rows,
+                    }),
                     ..floor
                 },
                 TaskProgram::Reducer(_) | TaskProgram::Finaliser(_) | TaskProgram::Join(_) => floor,
@@ -598,8 +600,7 @@ fn task_floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<
     Ok(Floor {
         bytes: floor(program, ports, slots)? as u64,
         outputs: (ports.outputs as u64).saturating_mul(slots.output as u64),
-        may_wait: false,
-        asks: 0,
+        scan: None,
     })
 }
 

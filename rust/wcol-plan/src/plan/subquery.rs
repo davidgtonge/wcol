@@ -29,8 +29,8 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::date::days_from_text;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
+use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
-use wcol_exec::tasks::finalise::json::{Print, ResultColumn};
 use wcol_parquet::Plan;
 
 /// The most a subquery's values may take compiled as an IN list ([`wcol_predicate::in_bytes`]),

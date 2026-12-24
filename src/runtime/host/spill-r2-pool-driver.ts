@@ -1,7 +1,7 @@
 import type { HostBytes } from "./host-bytes.ts";
 import type { PoolWasm } from "./wasm-stream.ts";
 import type { WcolHost } from "./host-types.ts";
-import type { R2MultipartUpload, R2OutputBucket, R2UploadedPart } from "./ports/r2-bucket.ts";
+import type { R2UploadedPart, SpillBucket } from "./ports/r2-bucket.ts";
 import { decodeRunPutOpen, decodeRunReadOpen, type RunPutPart } from "./ports/r2-spill-put.ts";
 import { wasmLastError, wasmMemoryU8 } from "./wasm.ts";
 import { createLimiter } from "../concurrency.ts";
@@ -37,7 +37,7 @@ export function spillObjectKey(prefix: string | undefined, runKey: string): stri
  * merge, so they go whether the task succeeded or failed. Requires a prefix:
  * unscoped run names are shared across tasks and must not be swept.
  */
-export async function deleteSpillRuns(bucket: R2OutputBucket, prefix: string): Promise<number> {
+export async function deleteSpillRuns(bucket: SpillBucket, prefix: string): Promise<number> {
   if (!prefix || !bucket.list || !bucket.delete) return 0;
   const runPrefix = `${prefix}wcol-spill/`;
   // List everything first so paging never depends on cursor behaviour after deletes.
@@ -158,7 +158,7 @@ export const MAX_PART_UPLOADS = 1;
  * every later put or commit, with the original error.
  */
 export function createRunUploads(
-  bucket: R2OutputBucket,
+  bucket: SpillBucket,
   objectKeyOf: (runKey: string) => string,
   maxParts = MAX_PART_UPLOADS,
   hostBytes?: HostBytes,
@@ -167,7 +167,7 @@ export function createRunUploads(
   const runs = new Map<string, Promise<void>>();
   /** Every upload still running, so a failed task can wait for them before cleanup. */
   const pending = new Set<Promise<unknown>>();
-  let open: { runKey: string; upload: Promise<R2MultipartUpload>; parts: Promise<R2UploadedPart>[] } | undefined;
+  let open: { runKey: string; upload: ReturnType<SpillBucket["createMultipartUpload"]>; parts: Promise<R2UploadedPart>[] } | undefined;
   let failure: { error: unknown } | undefined;
 
   const options = (recordCount: number) => ({
@@ -286,7 +286,7 @@ export function createPoolSpillDriver(
     const obj = await bucket.get(spillObjectKey(host.spillKeyPrefix, objectKey), {
       range: { offset, length },
     });
-    if (!obj?.body) {
+    if (!obj) {
       throw new Error(`Missing spill run: ${objectKey}`);
     }
     const bytes = new Uint8Array(await obj.arrayBuffer());

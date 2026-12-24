@@ -6,9 +6,11 @@
 use std::collections::VecDeque;
 
 use crate::kernels::range::{split_owned_batch, split_rows, RangePartitionPlan};
+#[cfg(feature = "coordinator")]
+use crate::program::result_columns::ResultColumn;
 use crate::tasks::finalise::coordinator::{export_sink_columns, ExportFormat};
 #[cfg(feature = "coordinator")]
-use crate::tasks::finalise::json::{JsonSink, ResultColumn};
+use crate::tasks::finalise::json::JsonSink;
 use crate::tasks::row_sink::partitioned::PartitionedParquetEncode;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;

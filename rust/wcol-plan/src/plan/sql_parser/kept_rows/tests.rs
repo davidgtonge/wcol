@@ -28,9 +28,10 @@ fn a_qualify_is_its_readers_where() {
         ),
         (
             "SELECT x.a, y.a, x.b FROM x JOIN y ON x.k = y.k \
-             QUALIFY RANK() OVER (ORDER BY y.a) = 1",
-            "SELECT a, \"#s1\" AS a, b FROM (SELECT x.a, y.a AS \"#s1\", x.b, \
-             RANK() OVER (ORDER BY y.a) AS \"#q0\" FROM x JOIN y ON x.k = y.k) WHERE \"#q0\" = 1",
+             QUALIFY RANK() OVER (ORDER BY y.a) = 1 ORDER BY x.a",
+            "SELECT \"#s0\" AS a, \"#s1\" AS a, b FROM (SELECT x.a AS \"#s0\", y.a AS \"#s1\", \
+             x.b, RANK() OVER (ORDER BY y.a) AS \"#q0\" FROM x JOIN y ON x.k = y.k) \
+             WHERE \"#q0\" = 1 ORDER BY \"#s0\"",
         ),
         (
             "SELECT DISTINCT a FROM t GROUP BY a \

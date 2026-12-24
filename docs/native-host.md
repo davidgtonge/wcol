@@ -667,6 +667,13 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   and failed at 1 GiB, where three scans of 258 MiB shared 128 MiB to grow in and each asked for
   59 at once (`a_larger_budget_refuses_no_export_that_ran`). And 2M rows with pages of 34 MiB,
   which DuckDB wrote, failed at 1 GiB with 119 MiB of the scans' room idle.
+- **A scan of any graph waits so** (`ScanFloor`), beside reducers or joins too: only the room
+  for turns is for graphs of rows alone. A FULL JOIN of 500k rows with four scans a side, each
+  asking for up to 7.7 MB of text, was refused on four threads whenever every scan held its
+  text at once: in most runs with 48 MiB past the floors, and in every run with 32. It now runs
+  with 24, as the scan with no room waits for one that ends
+  (`a_scan_beside_a_join_waits_for_the_text_another_scan_holds`). What a join or a window was
+  granted stays with it, so scans that all wait are still refused.
 - **A scan opens beside another only where one could still grow** (`Pool::left_by`). Scans that
   all wait for room are all refused, since none can end. So past the first, a scan opens only if
   what is left holds the most any scan has asked for past its floor, and no less than half a

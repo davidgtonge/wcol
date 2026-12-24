@@ -7,7 +7,7 @@ use crate::plan::sql_parser::lower::same_name;
 use crate::plan::sql_parser::{BinOp, Expr, Ident, Number};
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type, Value};
-use wcol_exec::tasks::finalise::json::Print;
+use wcol_exec::program::result_columns::Print;
 use wcol_predicate::Literal;
 
 /// The columns a query reads, and those it computes from them ([`ColumnExpr`]): one for each
@@ -59,6 +59,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 BinOp::Div => self.arithmetic(ArithOp::Div, left, right),
                 BinOp::Rem => self.remainder(left, right),
                 BinOp::Concat => self.concat(expr),
+                BinOp::Pair => self.floats(left, right),
             },
             // A truth as a value: 1 or 0.
             Expr::Compare { op, left, right } => {

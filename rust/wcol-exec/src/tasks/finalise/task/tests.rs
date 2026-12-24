@@ -662,14 +662,15 @@ fn a_streamed_merge_waits_for_room_and_sends_each_group_once() {
 #[cfg(feature = "coordinator")]
 #[test]
 fn a_json_step_writes_what_the_coordinator_prints_from_row_frames() {
-    use crate::tasks::finalise::json::{rows_json, ResultColumn};
+    use crate::program::result_columns::ResultColumn;
+    use crate::tasks::finalise::json::rows_json;
     let inputs = scans(GROUPS, 3, 5000);
     let columns: Vec<ResultColumn> = [("region", 1), ("url", 0), ("n", 2), ("max", 5)]
         .into_iter()
         .map(|(name, column)| ResultColumn {
             name: name.into(),
             column,
-            print: crate::tasks::finalise::json::Print::Plain,
+            print: crate::program::result_columns::Print::Plain,
         })
         .collect();
     for row_cap in [0, 7, 100_000] {

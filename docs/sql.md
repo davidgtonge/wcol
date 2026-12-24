@@ -15,8 +15,11 @@ Runs:
 - `USING (k)` in place of `ON a.k = b.k`, of one column or several. The query may then name `k` alone.
 - Tables separated by commas, `FROM a, b WHERE a.k = b.k`. A comma is a `CROSS JOIN`, which binds less than a `JOIN`.
 - `CROSS JOIN` with a query of one row, or with an equality of the two sides in `WHERE`.
+- `SELECT *`, every column of every table in the order you write them, a `USING` column once, and `SELECT t.*`, those of one of them, beside other items too.
 
 In a join, a column needs no table's name if only one table has it. If two have it, name the table. In a subquery, a column that its own tables lack is the outer query's.
+
+Where a nested or `WITH` query has two columns of one name, as `SELECT *` of a join often does, its reader knows the second as `id_1` and the third as `id_2`.
 
 Inner joins of three or more tables run in the order that should make the fewest rows, however you write them. WCOL estimates it from what the files say about themselves.
 
@@ -24,9 +27,9 @@ Refused:
 
 - `ON` with no equality, or with it in only some branches of an `OR`: every pair of rows would have to be compared.
 - An equality of floats or of two types between the sides.
-- After a `FULL JOIN … USING (k)`, `k` alone. Write `COALESCE(a.k, b.k)`.
+- After a `FULL JOIN … USING (k)`, `k` alone and `SELECT *`. Write `COALESCE(a.k, b.k)`.
 - `NATURAL`, `ASOF`, `POSITIONAL` and `LATERAL` joins.
-- `SELECT *` of a join.
+- `t.*` under a name, as `t.* AS x`, in an expression or in an aggregate.
 - `VALUES`, `UNNEST`, `PIVOT`, `USING SAMPLE`, table functions, and a table's name in another case.
 
 ## Set operations, `WITH` and nested queries
@@ -73,7 +76,7 @@ Runs:
 
 Refused:
 
-- `NTILE`, `NTH_VALUE`, `PERCENT_RANK` and `CUME_DIST`.
+- `NTILE`, `NTH_VALUE`, `PERCENT_RANK` and `CUME_DIST`, and `STDDEV`, `VARIANCE`, `COVAR` and `CORR` over a window.
 - `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `MIN` and `MAX` of a text; `SUM` and `AVG` of a `DECIMAL`.
 - `DISTINCT`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames and the `WINDOW` clause.
 - A window in `WHERE`: write `QUALIFY`.
@@ -85,6 +88,7 @@ Refused:
 Runs:
 
 - Any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `COUNT(DISTINCT x)`, and, of numbers, `APPROX_COUNT_DISTINCT`. In the browser, `COUNT(DISTINCT x)` of one column a query.
+- `STDDEV`, `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE`, `VAR_SAMP`, `VAR_POP`, `COVAR_SAMP`, `COVAR_POP` and `CORR` of numbers, computed in `DOUBLE`.
 - Each of these with a `FILTER (WHERE …)`.
 - `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` of at most 32 sets, and `GROUPING(k)`. WCOL reads the table once for each set.
@@ -94,12 +98,11 @@ NULLs sort last, with `DESC` too, unless `NULLS FIRST` says otherwise. Rows that
 
 Refused:
 
-- Every other aggregate, such as `MEDIAN`, `STDDEV`, `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`.
-- `SUM(DISTINCT x)`, `AVG(DISTINCT x)` and `COUNT(DISTINCT (a, b))`.
+- Every other aggregate, such as `MEDIAN`, `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`.
+- `SUM(DISTINCT x)`, `AVG(DISTINCT x)`, `STDDEV(DISTINCT x)` and `COUNT(DISTINCT (a, b))`.
 - `GROUP BY ALL` and `DISTINCT ON`.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` by a `BOOLEAN`, or by a column that `SELECT` writes in another case.
 - `ORDER BY ALL`.
-- A position after a `*`.
 
 `WHERE` reads the table's columns, not the aliases of `SELECT`. Where an alias and a column share a name, `ORDER BY` of the name alone and `HAVING` outside an aggregate read the alias, unless the query groups by that column. Everything else reads the column.
 

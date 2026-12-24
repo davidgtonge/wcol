@@ -12,8 +12,8 @@ use crate::plan::logical::Aggregate;
 use crate::plan::sql_parser::{Expr, Number};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Type, Value};
+use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{AggExpr, AggKind, Apply, GroupValue, Operand, ValueOp};
-use wcol_exec::tasks::finalise::json::Print;
 use wcol_predicate::CmpOp;
 
 pub(super) const PAST: PlanError =
@@ -261,6 +261,16 @@ impl Columns<'_, '_> {
         }
     }
 
+    /// The text column of `left` and `right`'s pairs, each a number as a double.
+    pub(super) fn floats(&mut self, left: &Expr<'_>, right: &Expr<'_>) -> Result<u32, PlanError> {
+        let mut parts = Vec::with_capacity(2);
+        for side in [left, right] {
+            let id = self.operand(side)?;
+            parts.push(self.float(id, self.scale(id))?);
+        }
+        self.add(ColumnExpr::Concat { parts })
+    }
+
     /// `exprs` as columns of one type, as DuckDB casts a `CASE`'s values, and that type: DECIMALs
     /// among them in the smallest of their units, or floats beside one.
     pub(super) fn alike(&mut self, exprs: &[&Expr<'_>]) -> Result<(Vec<u32>, Type), PlanError> {
@@ -321,7 +331,7 @@ impl Held {
     /// What `op` gives of two numbers held so, neither a DECIMAL.
     fn result(op: ValueOp, [left, right]: [Self; 2]) -> Self {
         match op {
-            ValueOp::Div => Self::Float,
+            ValueOp::Div | ValueOp::RootDiv => Self::Float,
             ValueOp::Compare(_) | ValueOp::And | ValueOp::Or => Self::Int,
             ValueOp::Round | ValueOp::NullIf => left,
             ValueOp::Add | ValueOp::Sub | ValueOp::Mul | ValueOp::Coalesce => match left {
@@ -366,7 +376,7 @@ impl Groups {
         Operand::Computed(at as u32)
     }
 
-    fn apply(&mut self, op: ValueOp, left: Operand, right: Operand, held: Held) -> Operand {
+    pub fn apply(&mut self, op: ValueOp, left: Operand, right: Operand, held: Held) -> Operand {
         self.add(GroupValue::Apply(Apply { op, left, right }), held)
     }
 
@@ -417,7 +427,8 @@ impl Groups {
                     ..
                 } => column(id),
                 AggExpr {
-                    kind: AggKind::Avg, ..
+                    kind: AggKind::Avg | AggKind::VarPop | AggKind::VarSamp,
+                    ..
                 } => Ok(Held::Float),
                 _ => Ok(Held::Int),
             },

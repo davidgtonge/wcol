@@ -2,9 +2,9 @@
  * How a browser plans and admits a query: plan data and pure decisions, no I/O, so Node runs
  * the same rules (`scripts/clickbench-browser.ts`). A query runs in one Web Worker, planned on
  * one node: one scan beside its root, its groups held in memory (a late read's read-back puts
- * each scan of the rows it picked on a slot of its own). The browser does not spill: a query
- * whose groups are known to need more memory than they may have is refused before it runs, and
- * one that outgrows its budget is stopped as it does (`runBrowserQuery`).
+ * each scan of the rows it picked on a slot of its own). Groups and rows past their share
+ * of the budget spill to the browser's private storage (`spill.ts`); a query that outgrows its
+ * budget all the same is stopped as it does (`runBrowserQuery`).
  */
 
 import type { QueryPlan } from "../runtime/coordinator/job-flow.ts";
@@ -45,6 +45,11 @@ function groupBytesFor(profile: BrowserProfile): number {
   return Math.floor(profile.memoryBytes / 2);
 }
 
+/** The rows a task that joins, or computes a window, holds before it spills them. */
+export function rowBytesFor(profile: BrowserProfile): number {
+  return Math.floor(profile.memoryBytes / 4);
+}
+
 /** Bytes a JSON answer may take: a quarter of the budget, as it is built in Wasm memory. */
 export function resultBytesFor(profile: BrowserProfile): number {
   return Math.floor(profile.memoryBytes / 4);
@@ -55,7 +60,7 @@ export type TableLocation = { kind: "file"; name: string } | { kind: "url"; url:
 
 /**
  * The planner request for `sql` over `table`: one scan node and one hash reducer, which is the
- * gather plan, its scan beside its root on the coordinator's slot; spill off.
+ * gather plan, its scan beside its root on the coordinator's slot.
  */
 export function planRequestFor(profile: BrowserProfile, sql: string, table: string, location: TableLocation): Omit<JobPlanRequest, "footers"> {
   // The planner reads only the footer handed to it; a file's "bucket" names nothing it opens.
@@ -65,7 +70,6 @@ export function planRequestFor(profile: BrowserProfile, sql: string, table: stri
       sources: { [table]: source },
       sql,
       output: { format: "json", rowCap: profile.rowCap },
-      groupSpill: false,
       targetGroupBytes: groupBytesFor(profile),
     }),
     maxNodes: 1,
@@ -74,7 +78,7 @@ export function planRequestFor(profile: BrowserProfile, sql: string, table: stri
 }
 
 /** The plan as the browser runs it, or why it does not. */
-export function admit(profile: BrowserProfile, plan: JobPlan): QueryPlan {
+export function admit(plan: JobPlan): QueryPlan {
   switch (plan.kind) {
     case "model":
       throw new Error("CREATE MODEL does not run in the browser: it needs nodes that keep the training rows between rounds");
@@ -82,15 +86,6 @@ export function admit(profile: BrowserProfile, plan: JobPlan): QueryPlan {
       throw new Error("Parquet output does not run in the browser: ask for JSON rows");
     case "json":
       break;
-  }
-  const groups = plan.groupBytes;
-  const room = groupBytesFor(profile);
-  // An upper bound, a group a row, says nothing of how many there are: such a query runs.
-  if (groups?.kind === "estimate" && groups.bytes > room) {
-    throw new Error(
-      `the query's groups need about ${mib(groups.bytes)}, more than the ${mib(room)} half of its ${mib(profile.memoryBytes)} budget, ` +
-        "and the browser does not spill: raise the memory budget, or group by fewer keys",
-    );
   }
   return plan;
 }

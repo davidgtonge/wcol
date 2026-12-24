@@ -16,10 +16,10 @@
 //!   [`ROW_SCAN_EIGHTHS`] of the budget, each is reserved when its scan opens ([`Pool::open`]),
 //!   and a scan there is no room for waits until another ends. Rows have nowhere to spill
 //!   but a window's, so the rest of the budget is kept for what the graph's root asks to hold.
-//! - **A growth of such a scan waits where it does not fit** ([`Pool::grow`]): refused, it would
-//!   fail the run, for memory that another scan may hold only while it moves a buffer. It may
-//!   have what the room for turns has left, no scan opens before it, and it is refused once no
-//!   task runs that could give any back.
+//! - **A scan's growth waits where it does not fit** ([`Pool::grow`]), in any graph: refused, it
+//!   would fail the run, for memory that another scan holds only until it ends or has moved a
+//!   buffer. It is refused once no task runs that could give any back. Where scans take turns
+//!   it may have what the room for turns has left, and no scan opens before it.
 //! - **A scan opens beside another only where one could still grow** ([`Pool::left_by`]): scans
 //!   that all wait for room would all be refused.
 //! - **What a task held is kept past its end:** its floor, its grants and the most temporary
@@ -40,10 +40,28 @@ use crate::alloc_track;
 pub(super) struct Floor {
     pub bytes: u64,
     pub outputs: u64,
-    /// A scan's in a graph of rows alone: it may wait for others to end.
-    pub may_wait: bool,
-    /// What a scan may ask for past its floor.
+    /// What a scan's has more.
+    pub scan: Option<ScanFloor>,
+}
+
+/// What sets a scan's floor apart. What a scan reads has nowhere to spill, so a growth of its
+/// own waits for room where another task's is refused ([`Pool::grow`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ScanFloor {
+    /// What it may ask for past its floor.
     pub asks: u64,
+    /// It is in a graph of rows alone: it may wait for others to end before it opens.
+    pub turns: bool,
+}
+
+impl Floor {
+    fn takes_turns(&self) -> bool {
+        self.scan.is_some_and(|scan| scan.turns)
+    }
+
+    fn asks(&self) -> u64 {
+        self.scan.map_or(0, |scan| scan.asks)
+    }
 }
 
 /// The part of its floor a scan may ask for past it: its floor holds a batch of rows, and long
@@ -192,7 +210,7 @@ impl Pool {
     /// room for scans to take turns in: a graph that needs more opens nothing.
     pub fn new(budget: u64, host: u64, floors: Vec<Floor>) -> Result<Self, NativeError> {
         let (scans, others): (Vec<&Floor>, Vec<&Floor>) =
-            floors.iter().partition(|floor| floor.may_wait);
+            floors.iter().partition(|floor| floor.takes_turns());
         let sum = |bytes: &mut dyn Iterator<Item = u64>| bytes.fold(0u64, u64::saturating_add);
         let all = sum(&mut scans.iter().map(|floor| floor.bytes));
         let others = sum(&mut others.iter().map(|floor| floor.bytes));
@@ -213,7 +231,7 @@ impl Pool {
             .into_iter()
             .map(|floor| Held {
                 floor,
-                waits: take_turns && floor.may_wait,
+                waits: take_turns && floor.takes_turns(),
                 ..Held::default()
             })
             .collect();
@@ -266,7 +284,7 @@ impl Pool {
     fn left_by(&self, floor: u64) -> Option<u64> {
         let left = self.turns.checked_sub(floor)?;
         let grows = left + self.free >= self.scan_asked.max(floor / 2);
-        let alone = || !(self.tasks.iter()).any(|held| held.floor.may_wait && !held.waits);
+        let alone = || !(self.tasks.iter()).any(|held| held.floor.takes_turns() && !held.waits);
         (self.growths.is_empty() && (grows || alone())).then_some(left)
     }
 
@@ -275,15 +293,15 @@ impl Pool {
         std::mem::take(&mut self.refused)
     }
 
-    /// Answer task `at`'s growth: granted or refused, or `None` for a scan of rows alone that
-    /// waits for room, to be one of the next [`Self::granted`] or [`Self::refuse_waiting`].
+    /// Answer task `at`'s growth: granted or refused, or `None` for a scan that waits for room,
+    /// to be one of the next [`Self::granted`] or [`Self::refuse_waiting`].
     pub fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<bool> {
         let Held { floor, extra, .. } = self.tasks[at];
-        if floor.may_wait {
+        if floor.takes_turns() {
             self.scan_asked = self.scan_asked.max(extra.saturating_add(plan.bytes()));
         }
         let granted = self.grant(at, plan);
-        if !granted && floor.may_wait {
+        if !granted && floor.scan.is_some() {
             self.growths.push((at, plan));
             return None;
         }
@@ -317,7 +335,7 @@ impl Pool {
             false => 0,
         };
         let lacks = request.saturating_add(kept).saturating_sub(self.free);
-        let lends = match self.tasks[at].floor.may_wait {
+        let lends = match self.tasks[at].floor.takes_turns() {
             true => self.turns,
             false => 0,
         };
@@ -340,7 +358,7 @@ impl Pool {
     /// What rows that would spill leave for the scans yet to end: what those may ask for, up to
     /// half of what was free when the graph opened.
     fn kept_for_scans(&self) -> u64 {
-        let asks: u64 = self.tasks.iter().map(|held| held.floor.asks).sum();
+        let asks: u64 = self.tasks.iter().map(|held| held.floor.asks()).sum();
         let Memory {
             budget,
             floors,
@@ -370,7 +388,7 @@ impl Pool {
         let held = std::mem::take(&mut self.tasks[at]);
         let freed = held.floor.bytes - held.floor.outputs;
         self.give_back(held.extra + held.temporary);
-        if held.floor.may_wait && self.waiting > 0 {
+        if held.floor.takes_turns() && self.waiting > 0 {
             self.turns += freed;
         } else {
             self.free += freed;
@@ -399,10 +417,15 @@ mod tests {
         Floor {
             bytes,
             outputs,
-            may_wait: false,
-            asks: 0,
+            scan: None,
         }
     }
+
+    /// A scan's in a graph of rows alone.
+    const TURNS: ScanFloor = ScanFloor {
+        asks: 0,
+        turns: true,
+    };
 
     fn plan(extra_bytes: u64, temporary_bytes: u64) -> GrowPlan {
         GrowPlan {
@@ -436,7 +459,7 @@ mod tests {
     /// A root and three scans of rows, each with 50 bytes of output slots.
     fn rows_graph() -> Vec<Floor> {
         let scan = |bytes| Floor {
-            may_wait: true,
+            scan: Some(TURNS),
             ..floor(bytes, 50)
         };
         vec![floor(60, 0), scan(400), scan(400), scan(300)]
@@ -478,7 +501,7 @@ mod tests {
     #[test]
     fn a_scan_opens_beside_another_where_one_could_still_grow() {
         let scan = Floor {
-            may_wait: true,
+            scan: Some(TURNS),
             ..floor(100, 0)
         };
         // 350 for turns, and 50 more to grow in.
@@ -522,6 +545,36 @@ mod tests {
         assert_eq!((memory.grants, memory.refusals), (3, 2));
     }
 
+    /// A scan beside a join waits too: for the floor and text of a scan that ends, not for what
+    /// the join took, which stays with it. The join, which can spill, is refused at once.
+    #[test]
+    fn a_growth_of_a_scan_beside_a_join_waits_for_another_scan_to_end() {
+        let scan = Floor {
+            scan: Some(ScanFloor {
+                asks: 10,
+                turns: false,
+            }),
+            ..floor(40, 0)
+        };
+        let rows = GrowPlan {
+            or_spill_rows: true,
+            ..plan(30, 0)
+        };
+        let mut pool = Pool::new(160, 0, vec![floor(20, 0), scan, scan, scan]).unwrap();
+        // The join asks for more than the 20 free.
+        assert_eq!(pool.grow(0, rows), Some(false));
+        assert_eq!(pool.grow(1, plan(15, 0)), Some(true));
+        assert_eq!(pool.grow(2, plan(15, 0)), None);
+        assert_eq!(pool.grow(3, plan(200, 0)), None);
+        assert!(pool.granted().is_empty());
+        pool.ended(1);
+        assert_eq!(pool.granted(), [2]);
+        // The last asks for more than the others ever give back.
+        pool.ended(2);
+        assert!(pool.granted().is_empty());
+        assert_eq!(pool.refuse_waiting(), [3]);
+    }
+
     /// A scan's growth may have what the room for turns has left, and gives it back. The root's
     /// may not, and no scan opens while a growth waits.
     #[test]
@@ -554,7 +607,7 @@ mod tests {
     #[test]
     fn rows_that_would_spill_leave_room_for_the_scans() {
         let scan = |asks| Floor {
-            asks,
+            scan: Some(ScanFloor { asks, turns: false }),
             ..floor(40, 0)
         };
         let rows = |extra| GrowPlan {

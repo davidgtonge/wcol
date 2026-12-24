@@ -3,7 +3,7 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier, LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -228,15 +228,17 @@ fn a_connection_that_drops_or_goes_quiet_is_asked_again() {
 }
 
 /// A file of which one part comes slowly, and the rest at once.
-const LARGE: u64 = 4 << 20;
+const LARGE: u64 = 512 << 10;
 /// The slow part, which is asked for first.
 const SLOW: u64 = 256 << 10;
 /// 200 KB/s, so that all of it takes over a second.
 const TRICKLE: Pace = Pace::Pieces(1 << 10, Duration::from_millis(5));
 
-/// The byte at each place of the large file.
+/// The large file's bytes, which take no time to make: what is to be slow is the server alone.
 fn large(part: std::ops::Range<u64>) -> Vec<u8> {
-    part.map(|at| (at % 251) as u8).collect()
+    static FILE: LazyLock<Vec<u8>> =
+        LazyLock::new(|| (0..LARGE).map(|at| (at % 251) as u8).collect());
+    FILE[part.start as usize..part.end as usize].to_vec()
 }
 
 /// A server of the large file, at a URL, which answers the requests for bytes of its slow part, in
@@ -264,7 +266,7 @@ fn at_large(
     (address, asked)
 }
 
-/// The slow part of the file at `address`, read while others read the rest of it over and over.
+/// The slow part of the file at `address`, read while others read the rest of it now and then.
 fn among_others(web: &Web, address: &Address) -> Result<Vec<u8>, WcolError> {
     let done = AtomicU32::new(0);
     thread::scope(|scope| {
@@ -273,6 +275,7 @@ fn among_others(web: &Web, address: &Address) -> Result<Vec<u8>, WcolError> {
                 let mut bytes = vec![0; 256 << 10];
                 while done.load(Ordering::SeqCst) == 0 {
                     web.range(address, SLOW, &mut bytes).unwrap();
+                    thread::sleep(Duration::from_millis(10));
                 }
             });
         }

@@ -470,6 +470,58 @@ pub enum AggFn {
     Min,
     Max,
     ApproxDistinct,
+    Spread(Spread),
+}
+
+/// An aggregate of how far numbers lie from their mean, or pairs of numbers from both means,
+/// computed in doubles as DuckDB does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spread {
+    /// The query's name for it, in lower case: DuckDB has two for some, and names its column so.
+    pub name: &'static str,
+    pub of: SpreadOf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpreadOf {
+    Variance(Over),
+    /// A variance's square root.
+    Deviation(Over),
+    Covariance(Over),
+    Correlation,
+}
+
+/// What the rows are, whose squares a variance divides by their count, or by one less.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Over {
+    Population,
+    Sample,
+}
+
+impl Spread {
+    /// The one a call of `name` is, if any.
+    pub(super) fn named(name: &str) -> Option<Self> {
+        use {Over::*, SpreadOf::*};
+        const ALL: [(&str, SpreadOf); 9] = [
+            ("stddev", Deviation(Sample)),
+            ("stddev_samp", Deviation(Sample)),
+            ("stddev_pop", Deviation(Population)),
+            ("variance", Variance(Sample)),
+            ("var_samp", Variance(Sample)),
+            ("var_pop", Variance(Population)),
+            ("covar_samp", Covariance(Sample)),
+            ("covar_pop", Covariance(Population)),
+            ("corr", Correlation),
+        ];
+        (ALL.into_iter())
+            .find(|(own, _)| own.eq_ignore_ascii_case(name))
+            .map(|(name, of)| Self { name, of })
+    }
+
+    /// Whether it reads two numbers of each row.
+    pub(super) fn of_pairs(self) -> bool {
+        matches!(self.of, SpreadOf::Covariance(_) | SpreadOf::Correlation)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -481,6 +533,8 @@ pub enum BinOp {
     Rem,
     /// `||`: text joined.
     Concat,
+    /// `left, right`: the two numbers a [`Spread`] of pairs reads, NULL where either is.
+    Pair,
 }
 
 use wcol_predicate::CmpOp;

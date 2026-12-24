@@ -963,6 +963,10 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 Ok(Expr::Star)
             }
+            TokKind::Ident if Spread::named(self.cur.lex).is_some() && self.calls() => {
+                let aggregate = self.parse_aggregate()?;
+                self.parse_over(aggregate)
+            }
             TokKind::Ident => {
                 let id = self.parse_ident()?;
                 // `DATE '2020-01-02'` is its string cast to a DATE, and so of a TIMESTAMP.
@@ -1074,12 +1078,10 @@ impl<'a> Parser<'a> {
             TokKind::KwMin => AggFn::Min,
             TokKind::KwMax => AggFn::Max,
             TokKind::KwApproxCountDistinct => AggFn::ApproxDistinct,
-            _ => {
-                return Err(ParseError {
-                    msg: "expected aggregate",
-                    at: self.cur.start,
-                })
-            }
+            _ => AggFn::Spread(Spread::named(self.cur.lex).ok_or(ParseError {
+                msg: "expected aggregate",
+                at: self.cur.start,
+            })?),
         };
         self.bump()?;
         self.expect(TokKind::LParen)?;
@@ -1091,6 +1093,17 @@ impl<'a> Parser<'a> {
             Expr::Star
         } else {
             self.parse_expr_bp(0)?
+        };
+        let arg = match func {
+            AggFn::Spread(spread) if spread.of_pairs() => {
+                self.expect(TokKind::Comma)?;
+                Expr::Binary {
+                    op: BinOp::Pair,
+                    left: Box::new(arg),
+                    right: Box::new(self.parse_expr_bp(0)?),
+                }
+            }
+            _ => arg,
         };
 
         self.expect(TokKind::RParen)?;

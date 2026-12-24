@@ -135,6 +135,7 @@ impl Columns<'_, '_> {
             Expr::Agg { func, arg, .. } => match func {
                 AggFn::Count | AggFn::ApproxDistinct => Integer,
                 AggFn::Avg => self.number_kind(arg).computed().cast(Double),
+                AggFn::Spread(_) => Double,
                 AggFn::Sum | AggFn::Min | AggFn::Max => self.number_kind(arg).computed(),
             },
             Expr::Window(window) => match &window.function {

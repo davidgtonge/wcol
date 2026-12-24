@@ -1043,8 +1043,8 @@ fn emptied<'b>(mut values: Vec<(Input<'_>, i8)>) -> Vec<(Input<'b>, i8)> {
 }
 
 /// `agg`'s input from `rows` of `column` (none for COUNT(*)): COUNT reads only whether each
-/// value is present; a text MIN or MAX reads text; the others read numbers, a dictionary's
-/// gathered from its entries.
+/// value is present; a text MIN or MAX reads text, and a codeviation text that holds pairs, or
+/// numbers; the others read numbers, a dictionary's gathered from its entries.
 fn input<'c>(
     agg: Agg,
     column: Option<&WcolColumn<'c>>,
@@ -1074,7 +1074,7 @@ fn input<'c>(
             bytes,
             nulls,
             ..
-        } if agg.held() == Some(Kind::Text) => Input::Text {
+        } if agg.held() == Some(Kind::Text) || agg == Agg::Codeviation => Input::Text {
             values: TextRows {
                 starts: match lengths {
                     Some(_) => &offsets[rows.clone()],

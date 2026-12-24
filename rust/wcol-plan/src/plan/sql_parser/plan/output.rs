@@ -105,6 +105,7 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
                 AggFn::Min => "min",
                 AggFn::Max => "max",
                 AggFn::ApproxDistinct => "approx_count_distinct",
+                AggFn::Spread(spread) => spread.name,
             };
             let distinct = if *distinct { "DISTINCT " } else { "" };
             format!("{name}({distinct}{})", output_name(arg))
@@ -112,6 +113,7 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
         Expr::Window(window) => window::window_name(window),
         Expr::Binary { op, left, right } => {
             let op = match op {
+                BinOp::Pair => return format!("{}, {}", output_name(left), output_name(right)),
                 BinOp::Add => "+",
                 BinOp::Sub => "-",
                 BinOp::Mul => "*",

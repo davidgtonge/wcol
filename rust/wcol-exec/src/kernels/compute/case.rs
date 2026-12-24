@@ -384,7 +384,7 @@ pub(super) fn each_int(
 
 /// Each float row of `column` that `mask` marks, as `put` takes it: its row, value (0 when
 /// NULL) and presence.
-fn each_float(
+pub(super) fn each_float(
     column: WcolColumn<'_>,
     mask: &[u32],
     mut put: impl FnMut(usize, f64, u8),

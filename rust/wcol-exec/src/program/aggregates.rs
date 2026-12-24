@@ -2,6 +2,7 @@
 //! how a text value becomes a `COUNT(DISTINCT)` key.
 
 use crate::program::types::{AggExpr, AggKind};
+use wcol_aggregate::schema::{VAR_POP, VAR_SAMP};
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 
 /// The column of the plan's `COUNT(DISTINCT ..)` aggregates. All of them must share one
@@ -62,6 +63,8 @@ pub fn kind_tag(kind: AggKind) -> u8 {
         AggKind::Max => KIND_MAX,
         AggKind::ApproxDistinct => KIND_APPROX_DISTINCT,
         AggKind::CountDistinct => KIND_COUNT_DISTINCT,
+        AggKind::VarPop => VAR_POP,
+        AggKind::VarSamp => VAR_SAMP,
     }
 }
 

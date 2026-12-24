@@ -456,3 +456,18 @@ pub fn task_kind(program: &TaskProgram) -> &'static str {
         TaskProgram::Join(_) => "join",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_files_get_more_scans_where_the_memory_holds_them() {
+        assert_eq!(remote_scans(4, 4 << 30), 16);
+        assert_eq!(remote_scans(4, 512 << 20), 8);
+        // Never fewer than files here get, nor more than a node has inputs.
+        assert_eq!(remote_scans(4, 1), 4);
+        assert_eq!(remote_scans(1, 96 << 20), 1);
+        assert_eq!(remote_scans(192, u64::MAX), 128);
+    }
+}

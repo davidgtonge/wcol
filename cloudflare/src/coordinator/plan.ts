@@ -10,7 +10,7 @@ import {
 import { decodeExecutionPlanWire, type ExecutionPlan } from "../../../src/runtime/execution-graph.ts";
 import type { QueryPlan } from "../../../src/runtime/coordinator/job-flow.ts";
 import { assertNoStreamFanOut, isFullyColocated, type GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
-import { WcolError } from "../../../src/runtime/error-class.ts";
+import { present, WcolError } from "../../../src/runtime/error-class.ts";
 import { HttpRangeSource } from "../../../src/runtime/host/ports/http-range.ts";
 import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
 import { sha256Hex } from "../digest.ts";
@@ -186,13 +186,14 @@ export async function writeImmutable(env: GraphJobEnv, jobId: string, prepared: 
     putImmutable(bucket, graphObjectKey(jobId, digest), prepared.graphWire, digest),
     sha256Hex(descriptorBytes).then((descriptorDigest) => putImmutable(bucket, descriptorKey(jobId, digest), descriptorBytes, descriptorDigest)),
   ]);
-  if (env.WCOL_DISPATCH_TRACE === "1" && prepared.graph) {
+  const { graph } = prepared;
+  if (env.WCOL_DISPATCH_TRACE === "1" && graph) {
     const tasks = await Promise.all(
-      prepared.graph.tasks.map(async (task) => ({
+      graph.tasks.map(async (task) => ({
         taskId: task.id,
         slot: task.slot,
         programSha256: await sha256Hex(task.program),
-        kind: task.id === prepared.graph!.rootTaskId && prepared.graph!.edges.length > 0 ? "finalizer" : "scan",
+        kind: task.id === graph.rootTaskId && graph.edges.length > 0 ? "finalizer" : "scan",
       })),
     );
     await bucket.put(`_jobs/${jobId}/planned-${digest}.json`, JSON.stringify({ tasks }), {
@@ -305,7 +306,7 @@ export async function pinnedFooters(
 ): Promise<{ fileSize: number; footer: Uint8Array }[]> {
   const pinned = await pinSources(env, sources.map((source) => source.location));
   return pinned.map((read, index) => {
-    if (read.etag !== sources[index]!.etag) throw new WcolError("bad_input", "a job source changed while the job ran");
+    if (read.etag !== present(sources[index], `pinned source ${index}`).etag) throw new WcolError("bad_input", "a job source changed while the job ran");
     return { fileSize: read.size, footer: read.footer };
   });
 }

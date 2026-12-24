@@ -8,20 +8,24 @@ export type KMeansWireConfig = {
   tolerance: number;
 };
 
-function withWasmInput<T>(
+/** The byte length of each of `Parts`, in their order. */
+type Lengths<Parts extends readonly Uint8Array[]> = { readonly [At in keyof Parts]: number };
+
+function withWasmInput<const Parts extends readonly Uint8Array[], T>(
   wasm: WcolStreamWasm,
-  parts: readonly Uint8Array[],
-  use: (ptr: number, lengths: readonly number[]) => T,
+  parts: Parts,
+  use: (ptr: number, lengths: Lengths<Parts>) => T,
 ): T {
-  const lengths = parts.map((part) => part.byteLength);
-  const total = lengths.reduce((sum, length) => sum + length, 0);
+  // `map` forgets that it keeps a tuple's length.
+  const lengths = parts.map((part) => part.byteLength) as Lengths<Parts>;
+  const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
   const ptr = wasm.wcs_alloc(total);
   if (!ptr) throw new Error("wcs_alloc failed");
   try {
     let at = ptr;
-    for (const [index, part] of parts.entries()) {
+    for (const part of parts) {
       wasmMemoryU8(wasm, at, part.byteLength).set(part);
-      at += lengths[index]!;
+      at += part.byteLength;
     }
     return use(ptr, lengths);
   } finally {
@@ -41,7 +45,7 @@ export function mergeResidentKMeansMoments(
 ): Uint8Array {
   const fn = plannerWasm(wasm, "wcol_iterative_kmeans_merge_moments").wcol_iterative_kmeans_merge_moments;
   return withWasmInput(wasm, [left, right], (ptr, lengths) => {
-    const length = fn(ptr, lengths[0]!, ptr + lengths[0]!, lengths[1]!, dimensions);
+    const length = fn(ptr, lengths[0], ptr + lengths[0], lengths[1], dimensions);
     if (!length) throw wasmLastError(wasm, "K-means moments merge failed");
     return copyWasmOutput(wasm, length);
   });
@@ -55,7 +59,7 @@ export function prepareResidentKMeans(
   const fn = plannerWasm(wasm, "wcol_iterative_kmeans_prepare").wcol_iterative_kmeans_prepare;
   return withWasmInput(wasm, [moments], (ptr, [length]) => {
     const outputLength = fn(
-      ptr, length!, config.dimensions, config.clusters, config.maxIterations,
+      ptr, length, config.dimensions, config.clusters, config.maxIterations,
       config.tolerance, BigInt(Math.trunc(config.seed)),
     );
     if (!outputLength) throw wasmLastError(wasm, "K-means preparation failed");
@@ -96,7 +100,7 @@ export function mergeResidentKMeansPartials(
   const fn = plannerWasm(wasm, "wcol_iterative_kmeans_merge").wcol_iterative_kmeans_merge;
   return withWasmInput(wasm, [left, right], (ptr, lengths) => {
     const length = fn(
-      ptr, lengths[0]!, ptr + lengths[0]!, lengths[1]!,
+      ptr, lengths[0], ptr + lengths[0], lengths[1],
       config.dimensions,
       config.clusters,
       config.maxIterations,
@@ -117,7 +121,7 @@ export function updateResidentKMeans(
   const fn = plannerWasm(wasm, "wcol_iterative_kmeans_update").wcol_iterative_kmeans_update;
   return withWasmInput(wasm, [state, partial], (ptr, lengths) => {
     const length = fn(
-      ptr, lengths[0]!, ptr + lengths[0]!, lengths[1]!,
+      ptr, lengths[0], ptr + lengths[0], lengths[1],
       config.dimensions,
       config.clusters,
       config.maxIterations,
@@ -150,7 +154,7 @@ export function residentKMeansCentroids(
 ): number[] {
   const fn = plannerWasm(wasm, "wcol_iterative_kmeans_centroids_json").wcol_iterative_kmeans_centroids_json;
   return withWasmInput(wasm, [state], (ptr, [length]) => {
-    const outputLength = fn(ptr, length!, config.dimensions, config.clusters, config.maxIterations, config.tolerance);
+    const outputLength = fn(ptr, length, config.dimensions, config.clusters, config.maxIterations, config.tolerance);
     if (!outputLength) throw wasmLastError(wasm, "K-means artifact serialization failed");
     const artifact = JSON.parse(new TextDecoder().decode(copyWasmOutput(wasm, outputLength))) as { centroids?: unknown };
     if (!Array.isArray(artifact.centroids) || !artifact.centroids.every((value) => typeof value === "number" && Number.isFinite(value))) {

@@ -151,16 +151,11 @@ function mergeTree<T>(
 ): T {
   if (values.length === 0)
     throw new Error("iterative round returned no partials");
-  while (values.length > 1) {
+  // Each pass merges runs of `fanIn`; the last, of `fanIn` at most, leaves the one.
+  while (values.length > fanIn) {
     const next: T[] = [];
-    for (let at = 0; at < values.length; at += fanIn) {
-      let current: T = values[at]!;
-      const end = Math.min(values.length, at + fanIn);
-      for (let index = at + 1; index < end; index++)
-        current = merge(current, values[index]!);
-      next.push(current);
-    }
+    for (let at = 0; at < values.length; at += fanIn) next.push(values.slice(at, at + fanIn).reduce(merge));
     values = next;
   }
-  return values[0]!;
+  return values.reduce(merge);
 }

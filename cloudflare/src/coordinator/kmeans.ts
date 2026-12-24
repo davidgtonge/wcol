@@ -19,6 +19,7 @@ import type { GraphRun } from "./run.ts";
 import type { AttemptReport } from "./attempt-timing.ts";
 import { rememberSlots } from "./slots.ts";
 import { heartbeatMs } from "./renewal.ts";
+import { present } from "../../../src/runtime/error-class.ts";
 
 /** The last committed round. `state` is stored as bytes: a JSON number array is 4x larger. */
 type KMeansCheckpoint = {
@@ -65,11 +66,10 @@ export async function runKMeansModel(
     executionAttempt: attempt,
     sessionId,
   };
-  const residentNodes = residentTasks.map((task, index) => ({
-    task,
-    slot: slots[index]!,
-    stub: graphNodeStub(ctx.env, job.jobId, attempt, slots[index]!),
-  }));
+  const residentNodes = residentTasks.map((task, index) => {
+    const slot = present(slots[index], `the slot of resident task ${index}`);
+    return { task, slot, stub: graphNodeStub(ctx.env, job.jobId, attempt, slot) };
+  });
   const releaseResidents = () => Promise.allSettled(residentNodes.map(({ stub }) => opening(() => stub.releaseResidentKMeans(common))));
   await rememberSlots(ctx, job.jobId, attempt, slots);
   const loadedResults = await report.timeline.span("iterativeLoad", {}, () => Promise.allSettled(residentNodes.map(({ task, slot, stub }) => opening(async () => ({

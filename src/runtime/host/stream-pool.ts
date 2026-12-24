@@ -6,7 +6,7 @@
  */
 import type { HostBytes } from "./host-bytes.ts";
 import type { PoolWasm } from "./wasm-stream.ts";
-import { errorClassOfCode, WcolError } from "../error-class.ts";
+import { errorClassOfCode, present, WcolError } from "../error-class.ts";
 import { wasmLastError, wasmMemoryU8 } from "./wasm.ts";
 import { stepAsk, type StepAsk } from "./pool-step.ts";
 import { pumpReadableToWriter } from "./pool-streams.ts";
@@ -550,7 +550,7 @@ function attachInput(
 ): void {
   if (isTaken(pool, "attachInput", port)) throw new Error(`input port ${port} already has an attached stream`);
   pool.takenInputs.add(port);
-  const writer = inputStreams[port]!.getWriter();
+  const writer = present(inputStreams[port], `input port ${port}`).getWriter();
   pumpReadableToWriter(stream, writer, pool.failure.signal, pool.inputReaders).then(
     () => pool.timing.inputEnds(),
     (error: unknown) => fail(pool, error),

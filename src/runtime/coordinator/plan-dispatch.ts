@@ -15,7 +15,7 @@ export type ReadAt = (offset: number, length: number) => Promise<Uint8Array>;
 export async function readParquetFooter(read: (offset: number, length: number) => Uint8Array | Promise<Uint8Array>, fileSize: number): Promise<Uint8Array> {
   if (fileSize < 12) throw new Error("file is too small to be Parquet");
   const tail = await read(fileSize - 8, 8);
-  const magic = String.fromCharCode(tail[4]!, tail[5]!, tail[6]!, tail[7]!);
+  const magic = String.fromCharCode(...tail.subarray(4, 8));
   if (magic !== "PAR1") throw new Error("missing Parquet footer magic");
   const len = new DataView(tail.buffer, tail.byteOffset, 8).getUint32(0, true);
   if (len === 0 || len > fileSize - 12) throw new Error("invalid Parquet footer length");

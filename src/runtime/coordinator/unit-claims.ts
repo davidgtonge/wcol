@@ -45,8 +45,8 @@ export function forgetWork(queues: WorkQueues, attempt: string): void {
 /** The next unit for `taskId`: the front of its group's fullest queue, its own on a tie. */
 export function nextUnit(queues: WorkQueues, attempt: string, taskId: number): number | null {
   const group = [...(queues.get(attempt)?.values() ?? [])].find((tasks) => tasks.has(taskId));
-  if (!group) throw new Error(`task ${taskId} has no work queue in ${attempt}`);
-  let fullest = group.get(taskId)!;
+  let fullest = group?.get(taskId);
+  if (!group || !fullest) throw new Error(`task ${taskId} has no work queue in ${attempt}`);
   for (const queue of group.values()) {
     if (queue.length > fullest.length) fullest = queue;
   }

@@ -69,9 +69,9 @@ async function taskRecords(ctx: GraphJobContext, job: GraphJobRecord, attempt: n
 function attemptUsage(entries: readonly TaskRecordEntry[], report: AttemptReport): AttemptUsage {
   const scans = report.timeline
     .spans()
-    .filter((span) => span.stage === "scan" && span.taskId !== undefined)
+    .flatMap((span) => (span.stage === "scan" && span.taskId !== undefined ? [{ ...span, taskId: span.taskId }] : []))
     .map((span) => {
-      const facts = report.facts.get(span.taskId!);
+      const facts = report.facts.get(span.taskId);
       const reads = facts?.kind === "scan" ? facts : undefined;
       return {
         role: "scan" as const,

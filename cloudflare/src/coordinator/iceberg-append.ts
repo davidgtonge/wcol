@@ -12,7 +12,7 @@
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { type IcebergName, icebergAppendStep } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import type { ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
-import { classOf, WcolError } from "../../../src/runtime/error-class.ts";
+import { classOf, present, WcolError } from "../../../src/runtime/error-class.ts";
 import { attemptObjectKeyJobs, taskIdHex } from "../../../src/runtime/host/parquet-attempt-key.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { r2Bucket, sourceBucket } from "../node/node.ts";
@@ -55,8 +55,8 @@ const stagedKey = (jobId: string, attempt: number) => `_jobs/${jobId}/a${attempt
 
 /** A positive 63-bit number, as snapshot ids are. */
 function newSnapshotId(): string {
-  const [random] = crypto.getRandomValues(new BigUint64Array(1));
-  return String((random! >> 1n) || 1n);
+  const [random = 0n] = crypto.getRandomValues(new BigUint64Array(1));
+  return String((random >> 1n) || 1n);
 }
 
 /** The append to `name`, refused if the table cannot take one. Reads the catalog, writes nothing. */
@@ -140,7 +140,7 @@ export async function stageAppend(ctx: GraphJobContext, jobId: string, append: I
     staged = { added: { ...answer.added, path } };
   }
   // A scan that kept no row wrote a file the table is not given.
-  if (answer.empty.length > 0) await data.store.delete?.(answer.empty.map((at) => written[at]!.objectKey));
+  if (answer.empty.length > 0) await data.store.delete?.(answer.empty.map((at) => present(written[at], `written file ${at}`).objectKey));
   const body = JSON.stringify(staged);
   await outputBucket(ctx.env).put(stagedKey(jobId, attempt), body);
   return body;

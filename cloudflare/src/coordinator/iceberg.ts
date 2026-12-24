@@ -54,9 +54,10 @@ export function icebergCatalog(env: Pick<GraphJobEnv, "WCOL_ICEBERG_CATALOGS">, 
 export function fileLocation(catalog: IcebergCatalog, path: string): R2Location {
   const [, bucket, key] = /^(?:s3|s3a|s3n|r2):\/\/([^/]+)\/(.+)$/.exec(path) ?? [];
   if (bucket === undefined || key === undefined) throw new WcolError("refused", `an Iceberg table's file is not in R2: ${path}`);
-  if (!Object.hasOwn(catalog.buckets, bucket)) throw new WcolError("refused", `an Iceberg table's file is in bucket ${bucket}, which its catalog does not list here`);
+  const name = Object.hasOwn(catalog.buckets, bucket) ? catalog.buckets[bucket] : undefined;
+  if (name === undefined) throw new WcolError("refused", `an Iceberg table's file is in bucket ${bucket}, which its catalog does not list here`);
   if (!validateObjectKey(key)) throw new WcolError("refused", `WCOL does not read an object of this key: ${key}`);
-  return { bucket: catalog.buckets[bucket]!, key };
+  return { bucket: name, key };
 }
 
 /** One request to a catalog, with its token. What it answers is the caller's to read. */

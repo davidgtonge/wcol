@@ -16,6 +16,12 @@ export class WcolError extends Error {
   }
 }
 
+/** `value`, which an invariant of the engine says is there: a bug where it is not. */
+export function present<T>(value: T | undefined, what: string): T {
+  if (value === undefined) throw new WcolError("bug", `${what} is missing`);
+  return value;
+}
+
 /**
  * The class a Wasm module reports by `ErrorClass::code`. A call that failed without recording
  * why (0), or a code this host does not know, broke the module's contract: a bug.

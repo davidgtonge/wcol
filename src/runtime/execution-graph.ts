@@ -158,8 +158,8 @@ function resultColumnsAt(out: Uint8Array, view: DataView, at: number): Uint8Arra
 
 /** Decode an execution graph wire: a job plan's graph, or a late read-back. */
 export function decodeExecutionPlanWire(out: Uint8Array): ExecutionPlan {
-  if (out.length === 0) throw new Error("empty plan wire");
-  const tag = out[0]!;
+  const [tag] = out;
+  if (tag === undefined) throw new Error("empty plan wire");
   const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
   if (tag === WIRE_TAG_FOOTER_ROWS) {
     const len = view.getUint32(1, true);

@@ -19,6 +19,8 @@
 //! - `POST /stop`: exit now; the container stops with the process.
 //! - `GET /health`: liveness.
 
+#![forbid(unsafe_code)]
+
 mod http;
 
 use std::fmt::Write as _;

@@ -6,6 +6,9 @@ license = "MIT"
 description = "Aggregation: the group table, aggregates and sketches, the combiner, partial frames, spill and merge"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 # The WCS1 envelope only: frame headers and the carry for a cut frame (docs/crate-layout.md).
 wcol-data = { path = "../wcol-data" }

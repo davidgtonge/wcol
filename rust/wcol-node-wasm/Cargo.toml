@@ -6,6 +6,9 @@ description = "Node Worker cdylib: fragment execution only. No planner, no reduc
 license = "MIT"
 publish = false
 
+[lints]
+workspace = true
+
 [lib]
 name = "wcol_node"
 crate-type = ["cdylib"]

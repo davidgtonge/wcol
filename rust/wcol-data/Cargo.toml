@@ -5,5 +5,8 @@ edition = "2021"
 description = "WCOL's canonical data: batches, column views, dictionaries, the catalog and the WCS1 wire"
 license = "MIT"
 
+[lints]
+workspace = true
+
 [dependencies]
 thiserror = "2"

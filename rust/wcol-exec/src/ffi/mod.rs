@@ -3,8 +3,7 @@
 //! `pool::resident::RESIDENT_FFI`; the coordinator also keeps `json::JSON_FFI`, and with
 //! `kmeans` `kmeans::ITERATIVE_COORDINATOR_FFI`.
 
-// Each `unsafe` operation says so itself, in an `unsafe` function too.
-#![deny(unsafe_op_in_unsafe_fn)]
+#![allow(unsafe_code)]
 
 #[cfg(feature = "coordinator")]
 pub mod json;

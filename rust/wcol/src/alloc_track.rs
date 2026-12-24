@@ -142,9 +142,13 @@ mod tracking {
 
     struct Track;
 
+    #[allow(
+        clippy::undocumented_unsafe_blocks,
+        reason = "each call hands the caller's own arguments to `MiMalloc`; the counters only observe it"
+    )]
     unsafe impl GlobalAlloc for Track {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let ptr = MiMalloc.alloc(layout);
+            let ptr = unsafe { MiMalloc.alloc(layout) };
             if !ptr.is_null() && counting() {
                 add(layout.size());
             }
@@ -152,14 +156,14 @@ mod tracking {
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            MiMalloc.dealloc(ptr, layout);
+            unsafe { MiMalloc.dealloc(ptr, layout) };
             if counting() {
                 sub(layout.size());
             }
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            let ptr = MiMalloc.alloc_zeroed(layout);
+            let ptr = unsafe { MiMalloc.alloc_zeroed(layout) };
             if !ptr.is_null() && counting() {
                 add(layout.size());
             }
@@ -169,7 +173,7 @@ mod tracking {
         // Forwarded so a growing buffer can grow in place, as on Wasm: the default copies,
         // which slows what a benchmark times and counts old and new together at the peak.
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            let grown = MiMalloc.realloc(ptr, layout, new_size);
+            let grown = unsafe { MiMalloc.realloc(ptr, layout, new_size) };
             if !grown.is_null() && counting() {
                 sub(layout.size());
                 add(new_size);

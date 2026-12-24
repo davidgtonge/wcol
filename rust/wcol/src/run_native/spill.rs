@@ -129,15 +129,15 @@ impl SpillIo {
     /// Write or read the file, on whichever thread runs it.
     pub fn run(self) -> WcolResult<()> {
         match self {
-            // SAFETY: the bytes are lent for the op ([`Lent`]), which this is.
             SpillIo::Put { file, at, from } => {
+                // SAFETY: the bytes are lent for the op ([`Lent`]), which this is.
                 let bytes = unsafe { std::slice::from_raw_parts(from.at.as_ptr(), from.len) };
                 file.file()
                     .and_then(|f| write_all_at(f, bytes, at))
                     .map_err(|err| storage_failed(format_args!("spill write at {at}"), err))
             }
-            // SAFETY: as for a put; the read alone writes them until it completes.
             SpillIo::Read { file, at, into } => {
+                // SAFETY: as for a put; the read alone writes them until it completes.
                 let bytes = unsafe { std::slice::from_raw_parts_mut(into.at.as_ptr(), into.len) };
                 file.file()
                     .and_then(|f| read_exact_at(f, bytes, at))

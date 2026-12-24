@@ -3,6 +3,7 @@
 //! dictionary-frame payloads, row egress and ingress).
 
 #![deny(unused, dead_code)]
+#![forbid(unsafe_code)]
 
 pub mod batch;
 pub mod catalog;

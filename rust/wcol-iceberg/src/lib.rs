@@ -6,6 +6,8 @@
 //! What this crate does not know it refuses: a file or a delete it passed over would be a wrong
 //! answer.
 
+#![forbid(unsafe_code)]
+
 mod avro;
 mod inflate;
 mod manifest;

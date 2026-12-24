@@ -15,6 +15,16 @@ members = [
 ]
 resolver = "2"
 
+# Every crate takes these (`[lints] workspace = true`). CI denies warnings. Which crates may hold
+# `unsafe` is said at each crate's root.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+
 # Shipped Wasm (Cloudflare worker) and native CLI benchmarks: whole-program optimisation.
 [profile.release]
 lto = "fat"

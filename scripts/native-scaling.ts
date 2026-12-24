@@ -136,7 +136,8 @@ function print(file: string, blocks: Block[]) {
   }
   console.log("\ntotals over queries that matched at every T");
   const everywhere = queries.filter((query) => blocks.every((b) => ok(b, query.name)));
-  const first = blocks[0];
+  const [first] = blocks;
+  if (first === undefined) return;
   const sum = (b: Block, pick: (cell: Extract<Cell, { status: "ok" }>) => number) =>
     everywhere.reduce((total, query) => total + pick(ok(b, query.name)!), 0);
   const base = { wcol: sum(first, (c) => c.wcol.ms), duck: sum(first, (c) => c.duckdb.ms) };

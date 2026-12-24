@@ -4,6 +4,8 @@
 //! never call tasks.
 
 #![deny(unused, dead_code)]
+// Only `ffi` holds `unsafe`; tests also fill and read a session's slots as a host does.
+#![cfg_attr(not(test), deny(unsafe_code))]
 
 pub mod ffi;
 pub mod kernels;

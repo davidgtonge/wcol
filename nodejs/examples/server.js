@@ -6,7 +6,7 @@
 
 import { createServer } from 'node:http';
 import { text } from 'node:stream/consumers';
-import { connect, WcolError } from 'wcol';
+import { connect, WcolError } from '@wcol/node';
 
 /**
  * The file has these as integers.
@@ -26,7 +26,7 @@ const json = (/** @type {unknown} */ body) =>
   JSON.stringify(body, (_, value) => (typeof value === 'bigint' ? integer(value) : value));
 
 /** A server whose `POST /query` answers the SQL in its body with an array of rows. */
-export const serve = (/** @type {import('wcol').Connection} */ db) =>
+export const serve = (/** @type {import('@wcol/node').Connection} */ db) =>
   createServer(async (request, response) => {
     const reply = (/** @type {number} */ status, /** @type {unknown} */ body) =>
       response.writeHead(status, { 'content-type': 'application/json' }).end(`${json(body)}\n`);

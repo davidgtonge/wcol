@@ -65,7 +65,7 @@ rust/
   wcol-node-wasm, wcol-coordinator-wasm   the two cdylibs
   wcol-reducer-server/  the container reducer: a reducer alone on run_native, its edges over HTTP
   wcol-nodejs/     the Node.js add-on: wcol::query's typed rows as JavaScript values, and wcol::command
-nodejs/            the `wcol` npm package: the add-on's JavaScript, types, tests and packing
+nodejs/            the `@wcol/node` npm package: the add-on's JavaScript, types, tests and packing
 src/runtime/
   host/          Wasm loading and imports, stream pools, ports, R2 spill driver, the
                  in-process adapter

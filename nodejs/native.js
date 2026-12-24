@@ -32,8 +32,8 @@ function hasGlibc() {
 function whyNot(/** @type {string} */ platform, /** @type {any} */ cause) {
   if (cause.code === 'MODULE_NOT_FOUND') {
     const why =
-      `${packageOf(platform)} is not installed. npm installs it beside wcol, as an optional ` +
-      'dependency: install again on this machine, without --omit=optional.';
+      `${packageOf(platform)} is not installed. npm installs it beside @wcol/node, as an ` +
+      'optional dependency: install again on this machine, without --omit=optional.';
     return unsupported(why, cause);
   }
   return unsupported(`WCOL did not load: ${cause.message}`, cause);

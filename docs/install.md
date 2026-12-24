@@ -57,6 +57,20 @@ curl.exe -LO https://github.com/davidgtonge/wcol/raw/main/data/hits_subset_500k.
 
 The examples in these pages are for a Unix shell. The queries are the same on Windows, but the quoting of longer commands may differ.
 
+## Node.js
+
+With Node.js 22.12 or newer, on 64-bit Linux and Windows or a Mac with Apple silicon:
+
+```sh
+npm install @wcol/node
+```
+
+Your program then runs queries in its own process. [The package's page](https://github.com/davidgtonge/wcol/blob/main/nodejs/README.md) shows how. It has the command too:
+
+```sh
+npx @wcol/node hits_subset_500k.parquet "SELECT COUNT(*) FROM hits"
+```
+
 ## Which machines it runs on
 
 | Download | Needs |

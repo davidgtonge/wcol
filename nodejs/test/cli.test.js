@@ -1,4 +1,4 @@
-// `npx wcol`: what it prints, where, and how it exits.
+// `npx @wcol/node`: what it prints, where, and how it exits.
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';

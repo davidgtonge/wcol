@@ -1,5 +1,7 @@
 /** What each host runs, as the Docs page shows it. Each cell was tried on the release; the finer rules are in `docs/sql.md`. */
 
+import { MAIN } from "./pages.ts";
+
 type Status = "yes" | "soon" | "no";
 
 /** On your machine, in the browser and on Cloudflare. "soon" is only for what `ROADMAP.md` has. */
@@ -77,6 +79,8 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     rows: [
       ["Rows as JSON", EVERYWHERE],
       ["Results as Parquet files", ["yes", "no", "yes"]],
+      [`<a href="/docs/install/#nodejs">A Node.js package</a>`, ["yes", "no", "no"]],
+      ["Answers as Arrow, for programs in Rust", ["yes", "no", "no"], `In <a href="${MAIN}/docs/arrow.md">a build with Arrow</a>.`],
       ["A dbt adapter", ["soon", "no", "no"]],
     ],
   },

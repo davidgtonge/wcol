@@ -1,15 +1,15 @@
-# wcol
+# @wcol/node
 
 SQL over Parquet and CSV files on disk, inside Node.js. The [WCOL](https://wcol.dev) engine is
 written in Rust and runs on every core of your machine, in the same process as your code. There is
 no server and no database file.
 
 ```sh
-npm install wcol
+npm install @wcol/node
 ```
 
 ```js
-import { query } from 'wcol';
+import { query } from '@wcol/node';
 
 const sql = `
   SELECT RegionID, COUNT(*) AS visits, SUM(UserID) AS ids
@@ -26,7 +26,7 @@ The first argument names the tables. Each is one file or a list of files with th
 Or from the shell, where the answer prints as JSON:
 
 ```sh
-npx wcol visits.parquet 'SELECT COUNT(*) FROM visits' --table visits
+npx @wcol/node visits.parquet 'SELECT COUNT(*) FROM visits' --table visits
 ```
 
 This is the `wcol` command that WCOL's releases have, with the same options. Without `--table`, the
@@ -59,7 +59,7 @@ Leave the loop early, with `break` or an error, and the query stops.
 `connect` keeps the files open for many queries, which run one at a time:
 
 ```js
-import { connect } from 'wcol';
+import { connect } from '@wcol/node';
 
 const db = connect({ hits: 'hits.parquet' });
 const [visits, regions] = await Promise.all([

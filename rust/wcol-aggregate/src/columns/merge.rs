@@ -169,7 +169,7 @@ impl Columns {
                 end = i;
             }
         }
-        let applied = merge_words(layout, stores, ids, p, arena, sketches, end)?;
+        let applied = merge_words(layout, stores, &ids[..end], p, arena, sketches)?;
         if applied < end {
             take_back(layout, stores, ids, p, applied..end);
             (end, stop, overflow) = (applied, Some(Stop::Sketches), false);
@@ -218,9 +218,9 @@ fn take_back(layout: &Layout, stores: &mut [Store], ids: &[u32], p: Partials, ro
     }
 }
 
-/// Merge the float and held states of rows up to `end`, a row at a time, as
-/// [`agg::merge_row`] merges a row: how many rows, fewer than `end` when the next row's held
-/// states need more of `arena` than is left.
+/// Merge the float and held states of `ids`' rows, a row at a time, as [`agg::merge_row`]
+/// merges a row: how many rows, fewer than all when the next row's held states need more of
+/// `arena` than is left.
 fn merge_words(
     layout: &Layout,
     stores: &mut [Store],
@@ -228,7 +228,6 @@ fn merge_words(
     p: Partials,
     arena: &mut Arena,
     sketches: &[u8],
-    end: usize,
 ) -> Result<usize, AggError> {
     let words = || {
         let ops = layout.ops.iter().zip(&layout.feeds).enumerate();
@@ -238,9 +237,9 @@ fn merge_words(
         })
     };
     if words().next().is_none() {
-        return Ok(end);
+        return Ok(ids.len());
     }
-    for (i, &id) in ids[..end].iter().enumerate() {
+    for (i, &id) in ids.iter().enumerate() {
         let mut growth = 0;
         for (c, agg, w) in words() {
             let (Store::Words(d), s) = (&stores[c], p.state(i, w, agg)) else {
@@ -264,5 +263,5 @@ fn merge_words(
             }
         }
     }
-    Ok(end)
+    Ok(ids.len())
 }

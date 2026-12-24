@@ -20,6 +20,7 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-node-wasm": ["wcol-exec"],
   "wcol-coordinator-wasm": ["wcol-exec", "wcol-plan"],
   "wcol-nodejs": ["wcol", "wcol-data", "wcol-exec", "wcol-plan"],
+  "wcol-python": ["wcol", "wcol-data"],
   "wcol-reducer-server": ["wcol", "wcol-data", "wcol-exec"],
 };
 

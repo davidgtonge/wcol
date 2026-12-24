@@ -349,9 +349,12 @@ fn joins_spill_the_rows_they_have_no_room_for() {
     let by_id = "a.WatchID = b.WatchID AND a.EventTime = b.EventTime";
     let by_text = "a.URL = b.URL AND a.WatchID = b.WatchID";
     // Scans a side, what they and the joins may ask for past the graph's floors, and the
-    // executor and join tasks. A scan's own text has nowhere to spill.
+    // executor and join tasks. A scan's own text has nowhere to spill: each asks for up to
+    // 7.7 MB of it. Two a side run one after another. Four a side may all hold theirs at once
+    // on four threads, 62 MB, beside what the joins took before them: less room than that is
+    // refused whenever every scan finds rows to read.
     let two = (2, 32 << 20, (Order::Tiers.into(), None));
-    let four = (4, 56 << 20, (Executor::Threads(Threads::new(4)), Some(4)));
+    let four = (4, 96 << 20, (Executor::Threads(Threads::new(4)), Some(4)));
     let run = |sql: &str, budget, (nodes, _, on): (u32, u64, _)| -> WcolResult<(Value, u64, u64)> {
         let ran = answer_of(sql, nodes, budget, on)?;
         let json: Value = serde_json::from_str(&ran.json).unwrap();

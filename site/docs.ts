@@ -18,6 +18,7 @@ const FILES = {
   command: "Query a file, read the answer, and set the memory and threads.",
   queries: "A tour of the SQL that runs, what to write in place of what does not, and the differences from DuckDB.",
   sql: "Every rule, and the types of columns.",
+  python: "Query files from Python, and load the answers into Polars or pandas.",
   browser: "Query files in a web page of your own.",
   deploy: "From nothing to a first query, what it creates, and how to remove it.",
   "job-api": "Send queries over HTTP, follow them, and handle errors.",
@@ -41,7 +42,7 @@ function siteLink(href: string): string {
 }
 
 /** What a sample is, or where it runs. */
-const LABELS: Readonly<Record<string, string>> = { sql: "SQL", sh: "Terminal", powershell: "PowerShell", js: "Node.js", html: "Your web page", toml: "Settings" };
+const LABELS: Readonly<Record<string, string>> = { sql: "SQL", sh: "Terminal", powershell: "PowerShell", js: "Node.js", python: "Python", html: "Your web page", toml: "Settings" };
 
 function labelOf(code: string, language: string): string {
   if (language === "sh" && /\bwrangler\b|\bWCOL_|run deploy\b/.test(code)) return "Your Cloudflare account";

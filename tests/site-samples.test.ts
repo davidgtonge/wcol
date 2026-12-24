@@ -73,7 +73,7 @@ test("a sample with a query and no Run button does what the browser cannot", () 
     /--output|"format": "parquet"/, // writes files
     /"keys": '"\$KEYS"'/, // reads what another job wrote
     /CREATE MODEL/,
-    /process\.env|<!DOCTYPE html>/, // a program, or a page, of the reader's own
+    /process\.env|<!DOCTYPE html>|import wcol|wcol\.query|db\.query/, // a program, or a page, of the reader's own
   ];
   const left = samples.filter(({ code, query }) => !query && /\bSELECT\b/.test(code));
   for (const { route, code } of left) assert.ok(CANNOT.some((reason) => reason.test(code)), `${route} has a query with no Run button, and no reason why:\n${code}`);

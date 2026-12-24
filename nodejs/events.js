@@ -58,7 +58,7 @@ export class Connection {
   /** @type {Promise<void> | undefined} */
   #closed;
 
-  /** @param {object} tables by name, `Files` of `rust/wcol-nodejs/src/connection.rs` */
+  /** @param {unknown[]} tables each a `Named` of `rust/wcol/src/package.rs` */
   constructor(tables) {
     this.#native = addon.connect(JSON.stringify(tables));
   }

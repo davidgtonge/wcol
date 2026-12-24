@@ -2,7 +2,6 @@
 //! that loads it. `events.js` connects to tables, starts a query of them, says each time it takes
 //! a batch, and stops it early. `cli.js` runs the `wcol` command.
 //!
-//! - [`connection`]: tables whose files stay open between queries.
 //! - [`run`]: a query on a thread of its own, from its request to its last event.
 //! - [`values`]: an answer's columns as the JavaScript side reads them.
 //! - [`gate`]: how far a query runs ahead of its reader, and its end when nobody reads on.
@@ -10,7 +9,6 @@
 
 #![deny(unused, dead_code)]
 
-mod connection;
 mod gate;
 mod napi;
 mod run;
@@ -18,10 +16,10 @@ mod values;
 
 use std::sync::Arc;
 
-use connection::Connection;
 use gate::{Gate, Reader};
 use napi::{Call, Js};
 use serde::de::DeserializeOwned;
+use wcol::package::Connection;
 use wcol::{alloc_track, command};
 
 #[global_allocator]
@@ -38,7 +36,8 @@ const FUNCTIONS: &[(&str, napi::Function)] = &[
     ("command", run_command),
 ];
 
-/// `connect(tables)`: tables for `start` to query, JSON. It opens nothing yet.
+/// `connect(tables)`: tables for `start` to query, JSON ([`Named`](wcol::package::Named), an array
+/// of each). It opens nothing yet.
 fn connect(call: &Call) -> Result<Js, String> {
     let connection = Arc::new(Connection::new(json(call, 0)?));
     Ok(Js::Held(Box::new(connection)))

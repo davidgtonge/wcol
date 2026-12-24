@@ -7,6 +7,7 @@ use super::lower::same_name;
 use super::plan::output_name;
 use super::walk::visit_mut;
 use super::{Expr, Ident, JoinKind, Names, PlanError, SelectItem, Source, TableShape, Written};
+use wcol_predicate::CmpOp;
 
 /// The names of a table's or query's columns: `None` where they are not known.
 type Columns<'t> = Option<Vec<Ident<'t>>>;
@@ -88,12 +89,21 @@ fn qualify_in<'a: 't, 't>(
     if let Some(expr) = &mut query.where_ {
         naming.name(expr, &[], false)?;
     }
+    let sets = !query.sets.is_empty();
     for expr in &mut query.group_by {
         naming.name(expr, &aliases, false)?;
-        // A key of a JOIN that none of them has a column of is the item of its name, which
-        // the rewrites of a JOIN could not tell from a column.
+        // A key of a JOIN, or of one of several sets, that no table has a column of is the item of
+        // its name, which their rewrites could not tell from a column.
         let known = scope.sides.iter().all(|side| side.columns.is_some());
-        if let (Expr::Ident(name), true, true) = (&*expr, known, joined) {
+        if let (Expr::Int(at), true) = (&*expr, sets) {
+            let item = usize::try_from(*at).ok().and_then(|at| at.checked_sub(1));
+            let item = item.and_then(|at| query.select.get(at));
+            let past = PlanError::Invalid("GROUP BY a position that SELECT does not have");
+            *expr = item.ok_or(past)?.expr.clone();
+        } else if let (Expr::Ident(name), true, true) = (&*expr, known, joined || sets) {
+            if side_of(&scope, *name)?.is_some() {
+                continue;
+            }
             let of_name =
                 |item: &&SelectItem<'a>| item.alias.is_some_and(|alias| same_name(alias, *name));
             if let Some(item) = query.select.iter().find(of_name) {
@@ -176,6 +186,13 @@ fn sides<'a: 't, 't>(
                 joined: true,
                 outer,
             };
+            for column in std::mem::take(&mut join.using) {
+                let equal = joined_by(&mut scope.sides, kept, column, join.kind)?;
+                join.on = Some(match join.on.take() {
+                    Some(on) => Expr::And(Box::new(on), Box::new(equal)),
+                    None => equal,
+                });
+            }
             if let Some(on) = &mut join.on {
                 let naming = Naming {
                     scope: &scope,
@@ -191,6 +208,50 @@ fn sides<'a: 't, 't>(
         }
     };
     Ok(vec![side])
+}
+
+/// The equality that `USING (column)` is of a JOIN of `sides`, the first `left` of them its left
+/// ones. Its column is then the left side's alone where it is named without a table: a FULL JOIN's
+/// is either's, so there it must be named with one.
+fn joined_by<'a: 't, 't>(
+    sides: &mut [Side<'a, 't>],
+    left: usize,
+    column: Ident<'a>,
+    kind: JoinKind,
+) -> Result<Expr<'a>, PlanError> {
+    let (left, right) = sides.split_at_mut(left);
+    let of = |sides: &[Side<'a, 't>]| {
+        let has = |side: &&Side<'a, 't>| match &side.columns {
+            Some(columns) => columns.iter().any(|name| same_name(*name, column)),
+            None => true,
+        };
+        let mut having = sides.iter().filter(has);
+        match (having.next(), having.next()) {
+            (
+                Some(Side {
+                    name: Some(table), ..
+                }),
+                None,
+            ) => Ok(Box::new(Expr::Qualified {
+                table: *table,
+                column,
+            })),
+            _ => Err(PlanError::Invalid(
+                "USING a column that not just one table on each side of its JOIN has",
+            )),
+        }
+    };
+    let equal = Expr::Compare {
+        op: CmpOp::Eq,
+        left: of(left)?,
+        right: of(right)?,
+    };
+    if kind != JoinKind::Full {
+        for columns in right.iter_mut().filter_map(|side| side.columns.as_mut()) {
+            columns.retain(|name| !same_name(*name, column));
+        }
+    }
+    Ok(equal)
 }
 
 /// What names the columns of a query's expressions.

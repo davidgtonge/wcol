@@ -1,5 +1,5 @@
 use super::super::{parse_query, Names};
-use super::{read, Alike};
+use super::{read, Alike, SPACES};
 
 const COLUMNS: [(&str, Alike); 6] = [
     ("id", Alike::Yes),
@@ -56,6 +56,16 @@ fn reads_trinos_names() {
         ("mod(id, 10)", "id % 10"),
         ("approx_distinct(url)", "APPROX_COUNT_DISTINCT(url)"),
         ("date_trunc('hour', at)", "date_trunc('hour', at)"),
+        ("trim(url, 'x')", "trim(url, 'x')"),
+        ("trim(LEADING 'x' FROM url)", "ltrim(url, 'x')"),
+        (
+            "date_diff('DAY', date(at), day)",
+            "date_sub('day', CAST(at AS date), day)",
+        ),
+        (
+            "date_diff('hour', at, t.at)",
+            "date_sub('hour', date_trunc('millisecond', at), date_trunc('millisecond', t.at))",
+        ),
         (
             "date_trunc('month', day)",
             "CAST(date_trunc('month', day) AS date)",
@@ -68,6 +78,14 @@ fn reads_trinos_names() {
         let of = |expr: &str| format!("SELECT {expr} AS x FROM t");
         means(&of(sql), &of(expected));
     }
+}
+
+#[test]
+fn a_trim_strips_line_breaks() {
+    means(
+        "SELECT rtrim(url) AS x FROM t",
+        &format!("SELECT rtrim(url, '{SPACES}') AS x FROM t"),
+    );
 }
 
 #[test]
@@ -147,7 +165,9 @@ fn says_what_may_differ() {
         ),
         ("SELECT mod(id, id) AS m FROM t", "a remainder"),
         ("SELECT round(id, -1) AS r FROM t", "a function"),
-        ("SELECT TRIM(url) AS c FROM t", "a function"),
+        ("SELECT TRIM(url, url) AS c FROM t", "a function"),
+        ("SELECT date_diff('dow', at, at) AS d FROM t", "a function"),
+        ("SELECT date_sub('day', at, at) AS d FROM t", "a function"),
         ("SELECT STDDEV(id) AS s FROM t", "a variance"),
         ("SELECT CORR(id, id) AS s FROM t", "a variance"),
         ("SELECT MEDIAN(id) AS m FROM t", "a variance"),

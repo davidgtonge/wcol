@@ -594,6 +594,10 @@ fn maps_give_what_duckdb_does() {
         to: to.into(),
     };
     let substring = |start, length| TextMap::Substring { start, length };
+    let trim = |ends, of: &str| TextMap::Trim {
+        ends,
+        of: of.into(),
+    };
     for (map, value, want) in [
         (
             TextMap::Lower,
@@ -606,11 +610,17 @@ fn maps_give_what_duckdb_does() {
             "HELLO, ΩΜΈΓΑ ẞ ᾼ ᾈ ŉ ǰ ﬃ Ȿ I",
         ),
         (TextMap::Upper, "", ""),
-        (TextMap::Trim, "\u{3000} \u{A0}a b\u{2002} ", "a b"),
-        (TextMap::Trim, "\ta\n", "\ta\n"),
-        (TextMap::TrimStart, "\u{3000} a b\u{A0} ", "a b\u{A0} "),
-        (TextMap::TrimEnd, "\u{3000} a b\u{A0} ", "\u{3000} a b"),
-        (TextMap::TrimEnd, "  ", ""),
+        (
+            trim(Ends::Both, " é\u{3000}"),
+            "\u{3000} éa éb\u{3000}é ",
+            "a éb",
+        ),
+        (trim(Ends::Both, " é"), "\ta\n", "\ta\n"),
+        (trim(Ends::Start, " é"), "é a é", "a é"),
+        (trim(Ends::End, " é"), "é a é", "é a"),
+        (trim(Ends::End, " "), "  ", ""),
+        (trim(Ends::Both, ""), " a ", " a "),
+        (trim(Ends::Both, "\0\u{7F}"), "\u{7F}\0a?\0", "a?"),
         (replace("bc", "x"), "abcabcb", "axaxb"),
         (replace("aa", "b"), "aaa", "ba"),
         (replace("", "x"), "abc", "abc"),
@@ -649,12 +659,16 @@ fn a_case_takes_at_most_half_again_the_bytes() {
 #[test]
 fn maps_of_rows_and_entries_match_each_value_mapped() {
     const PIECES: [&str; 8] = ["a", "B", " ", "\u{3000}", "ß", "Ω", "ab", "ᾳ"];
+    let trim = |ends, of: &str| TextMap::Trim {
+        ends,
+        of: of.into(),
+    };
     let maps = [
         TextMap::Lower,
         TextMap::Upper,
-        TextMap::Trim,
-        TextMap::TrimStart,
-        TextMap::TrimEnd,
+        trim(Ends::Both, " \u{3000}"),
+        trim(Ends::Start, " a"),
+        trim(Ends::End, "Ωß"),
         TextMap::Replace {
             from: "ab".into(),
             to: "xyz".into(),

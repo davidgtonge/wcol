@@ -54,6 +54,11 @@ fn a_function_plans_as_the_expression_it_is() {
             "CONCAT(a, 'x')",
             "CASE WHEN a IS NOT NULL THEN a ELSE '' END || 'x'",
         ),
+        ("TRIM(BOTH 'x' FROM a)", "TRIM(a, 'x')"),
+        ("TRIM(LEADING 'x' FROM a)", "LTRIM(a, 'x')"),
+        ("TRIM(TRAILING FROM a)", "RTRIM(a)"),
+        ("TRIM(FROM a)", "TRIM(a)"),
+        ("DATESUB('Month', d, ts)", "DATE_SUB('month', d, ts)"),
         (
             "DATE_DIFF('month', d, ts)",
             "(EXTRACT(YEAR FROM ts) * 12 + EXTRACT(MONTH FROM ts)) \
@@ -86,6 +91,10 @@ fn a_function_of_what_it_does_not_take_is_refused() {
         "YEAR(n)",
         "DATE_DIFF('week', d, d)",
         "DATE_DIFF('day', n, d)",
+        "DATE_SUB('day', n, d)",
+        "DATE_SUB('epoch', d, d)",
+        "TRIM(a, b)",
+        "TRIM(a, 'x', 'y')",
         "SQRT(n)",
     ] {
         let refused = plan(expr);

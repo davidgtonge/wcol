@@ -45,6 +45,8 @@ pub enum DateField {
     DayOfWeek,
     IsoDayOfWeek,
     DayOfYear,
+    /// Of a minute, its seconds' among them.
+    Millisecond,
 }
 
 /// What a date or time column counts since 1970-01-01: a DATE's days, or a TIMESTAMP's unit.
@@ -96,11 +98,11 @@ pub enum TextMap {
     /// Each code point in lower case, or upper: one code point for one, as DuckDB maps them.
     Lower,
     Upper,
-    /// Without the spaces (Unicode's space separators) it starts or ends with.
-    Trim,
-    /// Without those it starts with alone, or ends with.
-    TrimStart,
-    TrimEnd,
+    /// Without the code points at its `ends` that are among `of`.
+    Trim {
+        ends: Ends,
+        of: String,
+    },
     /// Each `from`, left to right, replaced by `to`; an empty `from` replaces nothing.
     Replace {
         from: String,
@@ -116,6 +118,14 @@ pub enum TextMap {
         before: String,
         after: String,
     },
+}
+
+/// Which ends of a text a [`TextMap::Trim`] strips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ends {
+    Both,
+    Start,
+    End,
 }
 
 /// `WHEN when THEN then` of a [`ColumnExpr::Case`]: the column whose value a row takes when
@@ -174,6 +184,15 @@ pub enum ColumnExpr {
         field: DateField,
         ticks: Ticks,
     },
+    /// How many whole `field`s lie from one date or time to another, below 0 where `to` is the
+    /// earlier: DuckDB's `DATE_SUB`. From a day that the last month does not have, months are
+    /// whole on its last day. `ticks` are what `from` and `to` count.
+    DateSub {
+        field: DateField,
+        from: u32,
+        to: u32,
+        ticks: [Ticks; 2],
+    },
     /// The bytes of a text column: DuckDB's `strlen`.
     ByteLength { text: u32 },
     /// The characters (Unicode code points) of a text column: DuckDB's `length`.
@@ -211,6 +230,7 @@ impl ColumnExpr {
             | Self::Case { .. }
             | Self::Arith { .. }
             | Self::Compare { .. }
+            | Self::DateSub { .. }
             | Self::Concat { .. } => None,
             Self::Cast { column, .. } | Self::Floor { column } | Self::Round { column, .. } => {
                 Some(column)
@@ -229,7 +249,13 @@ impl ColumnExpr {
         let mut expr = self.clone();
         match &mut expr {
             Self::RowId | Self::Constant(_) => {}
-            Self::Arith { left, right, .. } | Self::Compare { left, right, .. } => {
+            Self::Arith { left, right, .. }
+            | Self::Compare { left, right, .. }
+            | Self::DateSub {
+                from: left,
+                to: right,
+                ..
+            } => {
                 (*left, *right) = (to(*left), to(*right));
             }
             Self::Cast { column, .. }
@@ -275,9 +301,13 @@ impl ColumnExpr {
             _ => (&[][..], None),
         };
         let operands = match *self {
-            Self::Arith { left, right, .. } | Self::Compare { left, right, .. } => {
-                [Some(left), Some(right)]
-            }
+            Self::Arith { left, right, .. }
+            | Self::Compare { left, right, .. }
+            | Self::DateSub {
+                from: left,
+                to: right,
+                ..
+            } => [Some(left), Some(right)],
             _ => [None, None],
         };
         let parts = match self {
@@ -316,6 +346,7 @@ impl ColumnExpr {
             | Self::MinuteOfHour { .. }
             | Self::DatePart { .. }
             | Self::DateTrunc { .. }
+            | Self::DateSub { .. }
             | Self::ByteLength { .. }
             | Self::CharLength { .. } => Type::Int,
         }
@@ -345,6 +376,7 @@ const CONCAT: u8 = 12;
 const ROUND: u8 = 13;
 const DATE_PART: u8 = 14;
 const DATE_TRUNC: u8 = 15;
+const DATE_SUB: u8 = 16;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;
@@ -366,7 +398,7 @@ const CASTS: [CastTo; 7] = [
     CastTo::Date(TimeUnit::Micros),
     CastTo::Date(TimeUnit::Nanos),
 ];
-const FIELDS: [DateField; 11] = [
+const FIELDS: [DateField; 12] = [
     DateField::Year,
     DateField::Month,
     DateField::Day,
@@ -378,7 +410,9 @@ const FIELDS: [DateField; 11] = [
     DateField::DayOfWeek,
     DateField::IsoDayOfWeek,
     DateField::DayOfYear,
+    DateField::Millisecond,
 ];
+const ENDS: [Ends; 3] = [Ends::Both, Ends::Start, Ends::End];
 /// A [`Ticks`] by its place: days, then each [`TimeUnit`].
 const TICKS: [Ticks; 5] = [
     Ticks::Days,
@@ -395,8 +429,6 @@ const TRIM: u8 = 3;
 const REPLACE: u8 = 4;
 const SUBSTRING: u8 = 5;
 const AFFIX: u8 = 6;
-const TRIM_START: u8 = 7;
-const TRIM_END: u8 = 8;
 
 fn read_type(cur: &mut &[u8]) -> Result<Type, LogicalWireError> {
     match read_u8(cur)? {
@@ -519,6 +551,20 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             out.push(field as u8);
             push_tag(out, &TICKS, ticks);
         }
+        &ColumnExpr::DateSub {
+            field,
+            from,
+            to,
+            ticks,
+        } => {
+            out.push(DATE_SUB);
+            out.push(field as u8);
+            push_var(out, u64::from(from));
+            push_var(out, u64::from(to));
+            for ticks in ticks {
+                push_tag(out, &TICKS, ticks);
+            }
+        }
         &ColumnExpr::ByteLength { text } => {
             out.push(BYTE_LENGTH);
             push_var(out, u64::from(text));
@@ -541,9 +587,11 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
                 }
                 TextMap::Lower => out.push(LOWER),
                 TextMap::Upper => out.push(UPPER),
-                TextMap::Trim => out.push(TRIM),
-                TextMap::TrimStart => out.push(TRIM_START),
-                TextMap::TrimEnd => out.push(TRIM_END),
+                TextMap::Trim { ends, of } => {
+                    out.push(TRIM);
+                    out.push(*ends as u8);
+                    push_str(out, of);
+                }
                 TextMap::Replace { from, to } => {
                     out.push(REPLACE);
                     push_str(out, from);
@@ -644,6 +692,12 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
                 },
             }
         }
+        DATE_SUB => ColumnExpr::DateSub {
+            field: read_tag(cur, &FIELDS)?,
+            from: read_var_u32(cur)?,
+            to: read_var_u32(cur)?,
+            ticks: [read_tag(cur, &TICKS)?, read_tag(cur, &TICKS)?],
+        },
         BYTE_LENGTH => ColumnExpr::ByteLength {
             text: read_var_u32(cur)?,
         },
@@ -659,9 +713,10 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
                 },
                 LOWER => TextMap::Lower,
                 UPPER => TextMap::Upper,
-                TRIM => TextMap::Trim,
-                TRIM_START => TextMap::TrimStart,
-                TRIM_END => TextMap::TrimEnd,
+                TRIM => TextMap::Trim {
+                    ends: read_tag(cur, &ENDS)?,
+                    of: read_str(cur)?,
+                },
                 REPLACE => TextMap::Replace {
                     from: read_str(cur)?,
                     to: read_str(cur)?,
@@ -723,6 +778,12 @@ mod tests {
                 field: DateField::Month,
                 ticks: Ticks::Days,
             },
+            ColumnExpr::DateSub {
+                field: DateField::Millisecond,
+                from: 3,
+                to: 300,
+                ticks: [Ticks::Days, Ticks::Of(TimeUnit::Micros)],
+            },
             ColumnExpr::Round {
                 column: 3,
                 places: -2,
@@ -758,6 +819,13 @@ mod tests {
             ColumnExpr::MapText {
                 text: 9,
                 map: TextMap::Upper,
+            },
+            ColumnExpr::MapText {
+                text: 9,
+                map: TextMap::Trim {
+                    ends: Ends::End,
+                    of: "\t é".into(),
+                },
             },
             ColumnExpr::Case {
                 branches: vec![

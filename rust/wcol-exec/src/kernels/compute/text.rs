@@ -22,7 +22,7 @@ use wcol_data::{
     utf8_span, DictEntries, DictionaryId, DictionaryValues, Entries, WcolBatch, WcolColumn,
 };
 
-use crate::program::compute::TextMap;
+use crate::program::compute::{Ends, TextMap};
 use plan::{plan_bytes, Plan};
 
 /// The most a pattern compiles to, as `regex-automata` counts it while it builds the NFA: its
@@ -265,11 +265,9 @@ impl Growth {
             TextMap::Replace { from, to } if to.len() > from.len() && !from.is_empty() => {
                 times(to.len(), from.len())
             }
-            TextMap::Trim
-            | TextMap::TrimStart
-            | TextMap::TrimEnd
-            | TextMap::Replace { .. }
-            | TextMap::Substring { .. } => times(1, 1),
+            TextMap::Trim { .. } | TextMap::Replace { .. } | TextMap::Substring { .. } => {
+                times(1, 1)
+            }
             TextMap::Affix { before, after } => Self {
                 text: before.len() + after.len(),
                 ..times(1, 1)
@@ -401,9 +399,10 @@ enum Map {
     Regexp(Box<Replace>),
     Lower,
     Upper,
-    Trim,
-    TrimStart,
-    TrimEnd,
+    Trim {
+        ends: Ends,
+        of: CharSet,
+    },
     Replace {
         from: String,
         to: String,
@@ -427,9 +426,10 @@ impl Map {
             } => Self::Regexp(Box::new(Replace::new(pattern, replacement)?)),
             TextMap::Lower => Self::Lower,
             TextMap::Upper => Self::Upper,
-            TextMap::Trim => Self::Trim,
-            TextMap::TrimStart => Self::TrimStart,
-            TextMap::TrimEnd => Self::TrimEnd,
+            TextMap::Trim { ends, of } => Self::Trim {
+                ends: *ends,
+                of: CharSet::new(of),
+            },
             TextMap::Replace { from, to } => Self::Replace {
                 from: from.clone(),
                 to: to.clone(),
@@ -460,12 +460,14 @@ impl Map {
             Self::Regexp(replace) => replace.replace_into(value, out),
             Self::Lower => cased_into(utf8(value)?, out, u8::to_ascii_lowercase, lower),
             Self::Upper => cased_into(utf8(value)?, out, u8::to_ascii_uppercase, upper),
-            Self::Trim => out.extend_from_slice(utf8(value)?.trim_matches(is_space).as_bytes()),
-            Self::TrimStart => {
-                out.extend_from_slice(utf8(value)?.trim_start_matches(is_space).as_bytes())
-            }
-            Self::TrimEnd => {
-                out.extend_from_slice(utf8(value)?.trim_end_matches(is_space).as_bytes())
+            Self::Trim { ends, of } => {
+                let (value, stripped) = (utf8(value)?, |c| of.contains(c));
+                let kept = match ends {
+                    Ends::Both => value.trim_matches(stripped),
+                    Ends::Start => value.trim_start_matches(stripped),
+                    Ends::End => value.trim_end_matches(stripped),
+                };
+                out.extend_from_slice(kept.as_bytes());
             }
             Self::Replace { from, to } => replaced_into(utf8(value)?, from, to, out),
             &mut Self::Substring { skip, length } => {
@@ -525,13 +527,26 @@ fn lower(c: char) -> char {
     lower.next().unwrap_or(c)
 }
 
-/// Whether DuckDB's `TRIM` takes `c` for a space: one of Unicode's space separators.
-fn is_space(c: char) -> bool {
-    matches!(
-        c,
-        ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
-    )
+/// The code points a TRIM strips. An ASCII one is a bit to test; the others are searched as
+/// `char`s, a tenth of what decoding them from a text costs a value.
+struct CharSet {
+    ascii: u128,
+    others: Vec<char>,
+}
+
+impl CharSet {
+    fn new(of: &str) -> Self {
+        let (ascii, others): (Vec<char>, _) = of.chars().partition(char::is_ascii);
+        let ascii = (ascii.into_iter()).fold(0, |bits, c| bits | 1u128 << c as u32);
+        Self { ascii, others }
+    }
+
+    fn contains(&self, c: char) -> bool {
+        match c.is_ascii() {
+            true => self.ascii >> c as u32 & 1 != 0,
+            false => self.others.contains(&c),
+        }
+    }
 }
 
 /// `value` with each `from`, left to right, replaced by `to`, onto `out`: an empty `from`

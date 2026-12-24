@@ -1057,6 +1057,7 @@ exchanges as for any column. Scan wire version 3.
   `INSTR` and `POSITION` of a text the query writes, the length before it; `YEAR(x)` and the like
   and `DATE_PART`, `EXTRACT`s; `DATE_DIFF` in days, months, quarters or years, a subtraction. As
   predicates, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH` and `LIKE ... ESCAPE` are patterns.
+  `DATE_SUB`, which counts whole units, is a kernel of its own (`kernels/compute/number.rs`).
 - What the query's constants settle is settled as it is planned (`sql_parser/fold.rs`): two
   texts joined, the day a text cast to a DATE is, and a comparison of two literals, which is no
   predicate where it holds and one no row passes where it does not.

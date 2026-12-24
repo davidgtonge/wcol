@@ -118,8 +118,9 @@ Runs:
 
 - `+`, `-`, `*`, `/`, `%`, `ABS`, `SIGN`, `ROUND`, `FLOOR`, `CEIL`, `GREATEST`, `LEAST`.
 - `CASE WHEN`, `CASE x WHEN`, `IF`, `COALESCE`, `IFNULL`, `NULLIF`; casts of numbers to `INTEGER`, `BIGINT` and `DOUBLE`, and of integers to `VARCHAR`.
-- `LENGTH`, `LOWER`, `UPPER`, `TRIM`, `LTRIM`, `RTRIM`, `LEFT`, `RIGHT`, `SUBSTRING`, `REPLACE`, `REGEXP_REPLACE`, `STRPOS`, `CONCAT`, `CONCAT_WS`, `||`.
-- `EXTRACT`, `DATE_TRUNC`, `EPOCH`, `YEAR`, `MONTH` and the like, and `DATE_DIFF` in days, months, quarters or years ([Column types](#column-types)).
+- `LENGTH`, `LOWER`, `UPPER`, `LEFT`, `RIGHT`, `SUBSTRING`, `REPLACE`, `REGEXP_REPLACE`, `STRPOS`, `CONCAT`, `CONCAT_WS`, `||`.
+- `TRIM`, `LTRIM` and `RTRIM`, of spaces or of the characters named: `TRIM(x, '/.')` or `TRIM(LEADING '/' FROM x)`.
+- `EXTRACT`, `DATE_TRUNC`, `EPOCH`, `YEAR`, `MONTH` and the like, `DATE_DIFF` in days, months, quarters or years, and `DATE_SUB` ([Column types](#column-types)).
 - In conditions: comparisons, `BETWEEN`, `IN`, `IS NULL`, `AND`, `OR`, `NOT`, `LIKE`, `ILIKE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`, `REGEXP_MATCHES`, `~` and `SIMILAR TO`.
 
 Refused:
@@ -167,8 +168,9 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - `SUM` and `AVG` take numbers and `DECIMAL`. The `AVG` of a `DECIMAL` is a float.
 - Arithmetic of a `DECIMAL` is exact. `+`, `-` and `%` keep as many digits after the point as the side with more, and `*` as many as both together. Next to a float, or divided, it becomes a float. `ABS`, `SIGN`, `GREATEST`, `LEAST`, `CASE`, `COALESCE` and `NULLIF` take one too. The `DECIMAL` a subquery gives, as `(SELECT MAX(price) FROM t)`, is exact as well.
 - A `DECIMAL` computed for a row has at most 18 digits after its point and must fit in 64 bits, or the query fails. DuckDB has 38 digits and 128 bits. A `SUM` may be larger.
-- `EXTRACT` takes the `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, `DOW`, `ISODOW`, `DOY`, `HOUR`, `MINUTE` or `SECOND` of a `DATE` or `TIMESTAMP`, as a whole number. Weeks are those of ISO 8601. `EPOCH` is a float, in seconds.
-- `DATE_TRUNC` of a `DATE` or `TIMESTAMP`, from `'year'` to `'second'`, is a `TIMESTAMP`.
+- `EXTRACT` takes the `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, `DOW`, `ISODOW`, `DOY`, `HOUR`, `MINUTE`, `SECOND` or `MILLISECOND` of a `DATE` or `TIMESTAMP`, as a whole number. Weeks are those of ISO 8601. `EPOCH` is a float, in seconds.
+- `DATE_TRUNC` of a `DATE` or `TIMESTAMP`, from `'year'` to `'millisecond'`, is a `TIMESTAMP`.
+- `DATE_DIFF` counts the boundaries crossed, and `DATE_SUB` the whole units, from `'year'` to `'millisecond'`: from 23:00 to 01:00 is a day by the first and none by the second.
 - `CAST(x AS DATE)` of a `TIMESTAMP` that is not in UTC is its day. A text column cannot be cast to a `DATE`.
 - Arithmetic, `LIKE` and other functions of a date, time or `UUID` are errors.
 - A query in `FROM` or `WITH` may hold every type.
@@ -195,6 +197,8 @@ It is a part of what the lists above run. These mean what they do in Trino:
 | `day_of_month`, `day_of_year`, `doy`, `week_of_year` | the same, also in `EXTRACT` |
 | `to_unixtime(t)`, `date(t)`, `mod(a, b)`, `approx_distinct(x)` | the same |
 | `date_trunc` of a `DATE` | a `DATE` |
+| `date_diff` | whole units, as `DATE_SUB` counts, from `'millisecond'` to `'year'` |
+| `trim`, `ltrim`, `rtrim` | line breaks and tabs are stripped too |
 | `concat`, `greatest`, `least` with a NULL | NULL |
 | `CAST(2.5 AS BIGINT)` of a `DOUBLE` | 3: a tie goes away from zero |
 | a column without a name | `_col0`, by its place; every name in lower case |
@@ -206,7 +210,7 @@ Refused, as the answer would differ or might:
 - Arithmetic of a number with a point, such as `x * 0.35`, which Trino does in decimal digits. Write `x * 35e-2`.
 - `DECIMAL`, `REAL`, `BOOLEAN`, `TIME` and `UUID` columns, and a `TIMESTAMP` in UTC or of nanoseconds.
 - `CAST(x AS TIMESTAMP)`, which rounds to milliseconds there, but of a text of at most three digits after the second.
-- `trim`, `date_diff` and regular expressions: the names are the same and the answers are not.
+- Regular expressions: the names are the same and the answers are not.
 - Medians, quantiles, `STDDEV` and its kin, `ROLLUP`, `CUBE`, `GROUPING SETS`, `JOIN … USING` and `t.*`.
 - An alias that is also another column's name, or another alias.
 

@@ -40,6 +40,9 @@ enum Op {
     /// A date's or time's field, or its start, of values counting this many a day.
     Part(DateField, i64),
     Trunc(DateField, i64),
+    /// How many whole fields lie from one date or time to another, of values each counting so
+    /// many a day.
+    Since(DateField, [i64; 2]),
 }
 
 pub struct Number {
@@ -95,6 +98,15 @@ impl Number {
                 field,
                 ticks,
             } => (Op::Trunc(field, ticks.per_day()), [Some(column), None]),
+            ColumnExpr::DateSub {
+                field,
+                from,
+                to,
+                ticks,
+            } => {
+                let op = Op::Since(field, ticks.map(Ticks::per_day));
+                (op, [Some(from), Some(to)])
+            }
             ColumnExpr::Compare { op, left, right } => (Op::Compare(op), [Some(left), Some(right)]),
             _ => return Err("not a number expression".into()),
         };
@@ -106,7 +118,7 @@ impl Number {
             (Op::Arith(_), of) => of == Type::Float,
             (Op::Floor | Op::Round(_) | Op::Cast(CastTo::Float), _) => true,
             (Op::Cast(_) | Op::Compare(_), _) => operands.iter().flatten().any(float),
-            (Op::Part(..) | Op::Trunc(..), _) => false,
+            (Op::Part(..) | Op::Trunc(..) | Op::Since(..), _) => false,
         };
         let room = operands.map(|id| id.map_or(0, |_| batch_rows));
         Ok(Self {
@@ -187,6 +199,12 @@ impl Number {
                         let (b, b_present, _) = ints(second, rows, b).ok_or_else(needs)?;
                         checked((a, present, b, b_present), out, nulls, kept, |x, y| {
                             Some(i64::from(op.holds(x.cmp(&y))))
+                        })
+                    }
+                    (Op::Since(field, [from_day, to_day]), Some(second)) => {
+                        let (b, b_present, _) = ints(second, rows, b).ok_or_else(needs)?;
+                        checked((a, present, b, b_present), out, nulls, kept, |x, y| {
+                            whole_fields(field, day_and_time(x, from_day), day_and_time(y, to_day))
                         })
                     }
                     (Op::Cast(CastTo::Date(unit)), None) => {
@@ -353,6 +371,11 @@ fn date_part(
 ) -> Option<usize> {
     let per_second = per_day / 86_400;
     let (unit, of) = match field {
+        DateField::Millisecond => {
+            return checked(one, out, nulls, kept, |x, _| {
+                Some(day_and_time(x, per_day).1 / 1_000_000 % 60_000)
+            })
+        }
         DateField::Hour => (3600, 24),
         DateField::Minute => (60, 60),
         DateField::Second => (1, 60),
@@ -404,9 +427,11 @@ fn date_trunc(
     let per_second = per_day / 86_400;
     let scale = if per_day == 1 { 86_400 } else { 1 };
     let step = match field {
-        DateField::Hour => 3600,
-        DateField::Minute => 60,
-        DateField::Second => 1,
+        DateField::Hour => 3600 * per_second,
+        DateField::Minute => 60 * per_second,
+        DateField::Second => per_second,
+        // Coarser ticks have none within one.
+        DateField::Millisecond => (per_second / 1000).max(1),
         _ => {
             return checked(one, out, nulls, kept, |x, _| {
                 first_day(field, x.div_euclid(per_day))
@@ -419,10 +444,59 @@ fn date_trunc(
     if per_second == 0 {
         return checked(one, out, nulls, kept, |x, _| x.checked_mul(scale));
     }
-    let step = step * per_second;
     checked(one, out, nulls, kept, |x, _| {
         x.div_euclid(step).checked_mul(step)
     })
+}
+
+const NANOS_A_DAY: i64 = 86_400_000_000_000;
+
+/// A date or time counting `per_day` a day: its day from 1970-01-01, and the nanoseconds since
+/// that began.
+fn day_and_time(value: i64, per_day: i64) -> (i64, i64) {
+    let time = value.rem_euclid(per_day) * (NANOS_A_DAY / per_day);
+    (value.div_euclid(per_day), time)
+}
+
+/// How many whole `field`s lie from `from` to `to`, each a day and its nanoseconds, as DuckDB's
+/// `DATE_SUB` counts them; a day's number in its week or year counts days. `None` past an `i64`.
+fn whole_fields(field: DateField, from: (i64, i64), to: (i64, i64)) -> Option<i64> {
+    if from > to {
+        return whole_fields(field, to, from).map(|fields| -fields);
+    }
+    let borrowed = i64::from(from.1 > to.1);
+    let days = (to.0.checked_sub(from.0)?).checked_sub(borrowed)?;
+    let time = to.1 - from.1 + borrowed * NANOS_A_DAY;
+    let of_a_day =
+        |per_day: i64| (days.checked_mul(per_day)?).checked_add(time / (NANOS_A_DAY / per_day));
+    match field {
+        DateField::Year => Some(whole_months(from, to) / 12),
+        DateField::Quarter => Some(whole_months(from, to) / 3),
+        DateField::Month => Some(whole_months(from, to)),
+        DateField::Week => Some(days / 7),
+        DateField::Hour => of_a_day(24),
+        DateField::Minute => of_a_day(1440),
+        DateField::Second => of_a_day(86_400),
+        DateField::Millisecond => of_a_day(86_400_000),
+        DateField::Day | DateField::DayOfWeek | DateField::IsoDayOfWeek | DateField::DayOfYear => {
+            Some(days)
+        }
+    }
+}
+
+/// How many whole months lie from `from` to `to`, not before it. From a day that the month of
+/// `to` does not have, they are whole on its last day.
+fn whole_months(from: (i64, i64), to: (i64, i64)) -> i64 {
+    let (from_year, from_month, from_day) = civil_from_days(from.0);
+    let (year, month, day) = civil_from_days(to.0);
+    let is_last = || civil_from_days(to.0 + 1).2 == 1;
+    let starts_on = if from_day > day && is_last() {
+        day
+    } else {
+        from_day
+    };
+    let months = (year - from_year) * 12 + month - from_month;
+    months - i64::from((starts_on, from.1) > (day, to.1))
 }
 
 /// The day, counted from 1970-01-01, on which the `field` that `day` is in starts. A day's number

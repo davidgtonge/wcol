@@ -1535,7 +1535,7 @@ impl<'a> Parser<'a> {
 
     /// What follows `name(`, up to its `)`: `extract(unit FROM expr)` as `extract('unit', expr)`,
     /// `position(found IN text)` as `strpos(text, found)`, `substring(text FROM start FOR length)`
-    /// as with commas, `ifnull(a, b)` as `coalesce(a, b)`, and `if(predicate, then, otherwise)` as
+    /// as with commas, `trim(LEADING found FROM text)` as `ltrim(text, found)`, `ifnull(a, b)` as `coalesce(a, b)`, and `if(predicate, then, otherwise)` as
     /// the `CASE` it is.
     fn parse_call(&mut self, name: Ident<'a>) -> PResult<Expr<'a>> {
         let is = |function: &str| name.0.eq_ignore_ascii_case(function);
@@ -1555,6 +1555,9 @@ impl<'a> Parser<'a> {
             let args = vec![unit, self.parse_expr_bp(0)?];
             return Ok(Expr::Call { name, args });
         }
+        if is("trim") {
+            return self.parse_trim(name);
+        }
         let mut args = match self.cur.kind {
             TokKind::RParen => Vec::new(),
             _ => self.parse_expr_list()?,
@@ -1573,6 +1576,27 @@ impl<'a> Parser<'a> {
             if self.eat_ident_word("for")? {
                 args.push(self.parse_expr_bp(0)?);
             }
+        }
+        Ok(Expr::Call { name, args })
+    }
+
+    /// What follows `trim(`, up to its `)`: `[BOTH | LEADING | TRAILING] [[found] FROM] text`, or
+    /// `text, found`.
+    fn parse_trim(&mut self, both: Ident<'a>) -> PResult<Expr<'a>> {
+        let name = if self.eat_ident_word("leading")? {
+            Ident("ltrim")
+        } else if self.eat_ident_word("trailing")? {
+            Ident("rtrim")
+        } else {
+            self.eat_ident_word("both")?;
+            both
+        };
+        let mut args = match self.cur.kind {
+            TokKind::KwFrom => Vec::new(),
+            _ => self.parse_expr_list()?,
+        };
+        if args.len() < 2 && self.eat(TokKind::KwFrom)? {
+            args.insert(0, self.parse_expr_bp(0)?);
         }
         Ok(Expr::Call { name, args })
     }

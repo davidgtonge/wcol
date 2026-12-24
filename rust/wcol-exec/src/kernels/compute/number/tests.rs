@@ -423,6 +423,66 @@ fn dates_and_times_give_their_fields_and_starts() {
     let micros = of(2, Ticks::Of(TimeUnit::Micros));
     assert_eq!(micros(part!(Second)), [7, 59]);
     assert_eq!(micros(trunc!(Second)), [1_373_864_767_000_000, -1_000_000]);
+    assert_eq!(micros(part!(Millisecond)), [7_500, 59_999]);
+    assert_eq!(time(part!(Millisecond)), [7_000, 59_000]);
+    assert_eq!(date(part!(Millisecond)), [0, 0]);
+    assert_eq!(micros(trunc!(Millisecond)), [1_373_864_767_500_000, -1000]);
+    assert_eq!(time(trunc!(Millisecond)), [1_373_864_767, -1]);
+    assert_eq!(date(trunc!(Millisecond)), [1_373_846_400, -86_400]);
     assert_eq!(time(day), [15_901, -1]);
     assert_eq!(micros(day), [15_901, -1]);
+}
+
+/// DuckDB's answers, checked by running it: a unit is counted once it is whole, either way round.
+#[test]
+fn whole_fields_lie_between_two_times() {
+    use crate::program::compute::DateField::*;
+    const HOUR: i64 = 3_600_000_000_000;
+    let day = days_from_civil;
+    let second = HOUR / 3600;
+    for (field, from, to, want) in [
+        (
+            Day,
+            (day(2024, 1, 1), 23 * HOUR),
+            (day(2024, 1, 2), HOUR),
+            0,
+        ),
+        (
+            Hour,
+            (day(2024, 1, 1), 23 * HOUR),
+            (day(2024, 1, 2), HOUR),
+            2,
+        ),
+        (
+            Minute,
+            (day(2024, 1, 1), HOUR),
+            (day(2024, 1, 1), HOUR - 1),
+            0,
+        ),
+        (Second, (0, 9 * second / 10), (0, 2 * second), 1),
+        (Millisecond, (-1, 24 * HOUR - 1), (0, 1_000_000), 1),
+        // From a Sunday to the next day.
+        (Week, (day(2024, 1, 7), 0), (day(2024, 1, 8), 0), 0),
+        (Week, (day(2024, 1, 7), 0), (day(2024, 1, 21), 0), 2),
+        (Month, (day(2024, 1, 31), 0), (day(2024, 2, 1), 0), 0),
+        (Month, (day(2020, 1, 31), 0), (day(2020, 2, 28), 0), 0),
+        (Month, (day(2020, 1, 31), 0), (day(2020, 2, 29), 0), 1),
+        (Month, (day(2020, 1, 31), HOUR), (day(2020, 2, 29), 0), 0),
+        (Quarter, (day(2023, 11, 30), 0), (day(2024, 2, 29), 0), 1),
+        (Year, (day(2020, 2, 29), 0), (day(2021, 2, 28), 0), 1),
+        (Year, (day(2020, 2, 29), 1), (day(2021, 2, 28), 0), 0),
+    ] {
+        assert_eq!(
+            whole_fields(field, from, to),
+            Some(want),
+            "{field:?} {from:?} {to:?}"
+        );
+        assert_eq!(
+            whole_fields(field, to, from),
+            Some(-want),
+            "{field:?} {to:?} {from:?}"
+        );
+    }
+    assert_eq!(whole_fields(Millisecond, (0, 0), (i64::MAX, 0)), None);
+    assert_eq!(whole_fields(Day, (i64::MIN, 0), (i64::MAX, 0)), None);
 }

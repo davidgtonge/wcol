@@ -6,6 +6,11 @@ use wcol_data::catalog::TimeUnit;
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Ticks, Type, Value};
 use wcol_exec::program::result_columns::Print;
 
+const FIELD: PlanError = PlanError::Unsupported(
+    "a date field but year, quarter, month, week, day, a day's number, hour, minute, second, \
+     millisecond and epoch",
+);
+
 /// The field DuckDB's date functions name `name`, in lower case.
 pub(super) fn field(name: &str) -> Option<DateField> {
     Some(match name {
@@ -20,6 +25,7 @@ pub(super) fn field(name: &str) -> Option<DateField> {
         "hour" => DateField::Hour,
         "minute" => DateField::Minute,
         "second" => DateField::Second,
+        "millisecond" => DateField::Millisecond,
         _ => return None,
     })
 }
@@ -59,26 +65,18 @@ impl Columns<'_, '_> {
         if field == "epoch" && !trunc {
             return self.epoch(value);
         }
-        let field = self::field(&field).ok_or(PlanError::Unsupported(
-            "a date field but year, quarter, month, week, day, a day's number, hour, minute, \
-             second and epoch",
-        ))?;
+        let field = self::field(&field).ok_or(FIELD)?;
         let column = self.resolve(value)?;
-        let ticks = match self.print(column) {
-            Print::Date => Ticks::Days,
-            Print::Timestamp { unit, .. } => Ticks::Of(unit),
-            Print::Plain if field == DateField::Minute && self.ty(column) == Some(Type::Int) => {
-                return Ok(match trunc {
-                    true => ColumnExpr::TruncMinute { seconds: column },
-                    false => ColumnExpr::MinuteOfHour { seconds: column },
-                });
-            }
-            _ => {
-                return Err(PlanError::Unsupported(
-                    "a date field of other than a date or time",
-                ))
-            }
-        };
+        if field == DateField::Minute
+            && self.print(column) == Print::Plain
+            && self.ty(column) == Some(Type::Int)
+        {
+            return Ok(match trunc {
+                true => ColumnExpr::TruncMinute { seconds: column },
+                false => ColumnExpr::MinuteOfHour { seconds: column },
+            });
+        }
+        let ticks = self.ticks(column)?;
         Ok(match trunc {
             true => ColumnExpr::DateTrunc {
                 column,
@@ -93,17 +91,40 @@ impl Columns<'_, '_> {
         })
     }
 
+    /// DuckDB's `DATE_SUB('field', from, to)`, of two DATEs or TIMESTAMPs.
+    pub(super) fn date_sub(
+        &mut self,
+        field: &str,
+        from: &Expr<'_>,
+        to: &Expr<'_>,
+    ) -> Result<ColumnExpr, PlanError> {
+        let field = self::field(&field.to_ascii_lowercase()).ok_or(FIELD)?;
+        let (from, to) = (self.resolve(from)?, self.resolve(to)?);
+        Ok(ColumnExpr::DateSub {
+            field,
+            from,
+            to,
+            ticks: [self.ticks(from)?, self.ticks(to)?],
+        })
+    }
+
+    /// What `column`, a DATE or TIMESTAMP, counts.
+    fn ticks(&self, column: u32) -> Result<Ticks, PlanError> {
+        match self.print(column) {
+            Print::Date => Ok(Ticks::Days),
+            Print::Timestamp { unit, .. } => Ok(Ticks::Of(unit)),
+            _ => Err(PlanError::Unsupported(
+                "a date field of other than a date or time",
+            )),
+        }
+    }
+
     /// The seconds from 1970-01-01 to the DATE or TIMESTAMP `time`, a DOUBLE.
     fn epoch(&mut self, time: &Expr<'_>) -> Result<ColumnExpr, PlanError> {
         let left = self.resolve(time)?;
-        let (op, by) = match self.print(left) {
-            Print::Date => (ArithOp::Mul, 86_400.0),
-            Print::Timestamp { unit, .. } => (ArithOp::Div, 10f64.powi(i32::from(unit.digits()))),
-            _ => {
-                return Err(PlanError::Unsupported(
-                    "a date field of other than a date or time",
-                ))
-            }
+        let (op, by) = match self.ticks(left)? {
+            Ticks::Days => (ArithOp::Mul, 86_400.0),
+            Ticks::Of(unit) => (ArithOp::Div, 10f64.powi(i32::from(unit.digits()))),
         };
         let right = self.add(ColumnExpr::Constant(Value::Float(by.to_bits())))?;
         Ok(ColumnExpr::Arith {

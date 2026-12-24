@@ -259,12 +259,8 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
                 before: a,
                 after: b,
             } => a.len() + b.len(),
-            TextMap::Lower
-            | TextMap::Upper
-            | TextMap::Trim
-            | TextMap::TrimStart
-            | TextMap::TrimEnd
-            | TextMap::Substring { .. } => 0,
+            TextMap::Trim { of, .. } => of.len(),
+            TextMap::Lower | TextMap::Upper | TextMap::Substring { .. } => 0,
         },
         ColumnExpr::Case { branches, .. } => {
             let branch = |branch: &Branch| {
@@ -285,6 +281,7 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
         | ColumnExpr::MinuteOfHour { .. }
         | ColumnExpr::DatePart { .. }
         | ColumnExpr::DateTrunc { .. }
+        | ColumnExpr::DateSub { .. }
         | ColumnExpr::ByteLength { .. }
         | ColumnExpr::CharLength { .. } => 0,
     }

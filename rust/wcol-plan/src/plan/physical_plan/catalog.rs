@@ -246,11 +246,16 @@ impl ParquetMetadataCatalog {
                     DateField::DayOfYear => Some((1, 366)),
                     DateField::Hour => Some((0, 23)),
                     DateField::Minute | DateField::Second => Some((0, 59)),
+                    DateField::Millisecond => Some((0, 59_999)),
                 };
                 let values = range.map(|(min, max)| (max - min + 1) as u64);
                 (min_known(column(id).1, values), range)
             }
             ColumnExpr::DateTrunc { column: id, .. } => (column(id).1, None),
+            ColumnExpr::DateSub { from, to, .. } => {
+                let distinct = column(from).1.zip(column(to).1);
+                (distinct.and_then(|(from, to)| from.checked_mul(to)), None)
+            }
             ColumnExpr::ByteLength { text } | ColumnExpr::CharLength { text } => {
                 (column(text).1, None)
             }

@@ -274,6 +274,29 @@ fn answers_trinos_sql_as_trino_does() {
             json!(["d", "n"]),
             json!([[2, 100]]),
         ),
+        // From 23:06 to midnight, and from a week before to those: only whole units count.
+        (
+            "visits",
+            "SELECT date_diff('day', a, b), date_diff('hour', b, a), date_diff('minute', b, a),
+             date_diff('week', DATE '2026-02-22', a), date_diff('month', DATE '2026-02-02', b)
+             FROM (SELECT MIN(at) AS a, MAX(at) AS b FROM t WHERE id IN (99, 100)) AS s",
+            json!(["_col0", "_col1", "_col2", "_col3", "_col4"]),
+            json!([[0, 0, -54, 1, 1]]),
+        ),
+        (
+            "visits",
+            "SELECT date_diff('minute', MIN(at), MAX(at)) AS m FROM t WHERE id IN (99, 100)",
+            json!(["m"]),
+            json!([[54]]),
+        ),
+        // Line breaks and tabs are spaces, and one that does not break is not.
+        (
+            "events",
+            "SELECT trim(concat('\t ', country, '\r\n')) AS a, rtrim(concat(country, '\u{A0}\n')) AS b,
+             trim(LEADING 'G' FROM country) AS c FROM t WHERE id = 300",
+            json!(["a", "b", "c"]),
+            json!([["GB", "GB\u{A0}", "B"]]),
+        ),
         // One NULL makes the answer NULL.
         (
             "events",

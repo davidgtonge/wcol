@@ -415,6 +415,26 @@ impl<'c, 'a> Names<'c, 'a> {
                 distinct: false,
                 arg: Box::new(taken(value)),
             },
+            ("trim" | "ltrim" | "rtrim", [_, Expr::Str(_)]) => return Ok(None),
+            ("trim" | "ltrim" | "rtrim", [_]) => {
+                args.push(Expr::Str(SPACES.into()));
+                return Ok(None);
+            }
+            // Its DATE_DIFF counts whole units, of times down to their millisecond.
+            ("date_diff", [Expr::Str(unit), from, to]) => {
+                let unit = unit.to_ascii_lowercase();
+                if !UNITS.contains(&unit.as_str()) {
+                    return Err(DIFFERS);
+                }
+                let [from, to] = [from, to].map(|time| match self.is_date(time) {
+                    true => taken(time),
+                    false => {
+                        let unit = Expr::Str("millisecond".into());
+                        call("date_trunc", vec![unit, taken(time)])
+                    }
+                });
+                call("date_sub", vec![Expr::Str(unit.into()), from, to])
+            }
             ("date", [time]) => cast(taken(time), "date"),
             ("to_unixtime", [time]) => call(EPOCH, vec![taken(time)]),
             ("date_trunc", [Expr::Str(unit), time]) => {
@@ -441,6 +461,25 @@ impl<'c, 'a> Names<'c, 'a> {
         }))
     }
 }
+
+/// What Trino's TRIM strips of a text unless told: Java's whitespace, so line breaks and tabs too,
+/// and no space that does not break.
+const SPACES: &str = "\t\n\u{B}\u{C}\r\u{1C}\u{1D}\u{1E}\u{1F} \u{1680}\u{2000}\u{2001}\u{2002}\
+                      \u{2003}\u{2004}\u{2005}\u{2006}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\
+                      \u{205F}\u{3000}";
+
+/// The units of Trino's DATE_DIFF.
+const UNITS: [&str; 9] = [
+    "millisecond",
+    "second",
+    "minute",
+    "hour",
+    "day",
+    "week",
+    "month",
+    "quarter",
+    "year",
+];
 
 /// DuckDB's name for the seconds since 1970, a DOUBLE.
 const EPOCH: &str = "epoch";

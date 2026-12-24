@@ -294,11 +294,12 @@ and Q34's 1.6 (CI counters, arm64).
 
 ## LZ4 blocks (2026-12-20)
 
-- A block's payload is stored as LZ4 (`lz4_flex`'s unsafe build, faster than its safe one; its
+- A block that goes to the host has its payload stored as LZ4 (`lz4_flex`'s unsafe build, faster than its safe one; its
   decoder checks every bound whatever the features from 0.11.1) when that saves a sixteenth of
   it, raw when not; the encoding byte in its head says which (`run.rs`). Every host stores and
   reads a block's bytes as before: the encoding lies within the block, and nothing a host does
-  changes. A kept block is held compressed, so the blocks' grant holds more of them.
+  changes. A block kept in memory stays raw: its bytes are not written, and distinct counts
+  spent 8 to 14% of their time compressing them for at most 6% fewer.
 - The check is of the bytes stored, verified before an LZ4 payload is decoded; a payload that
   does not decode to the length it states is corrupt.
 - A reducer allocates at its first spill an LZ4 output buffer (LZ4's longest output of a

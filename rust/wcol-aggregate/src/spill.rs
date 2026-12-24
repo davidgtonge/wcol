@@ -629,7 +629,12 @@ pub(crate) fn spill(
         table.states().gather(c, ids, region);
     }
     let place = run.bytes + at as u64 - ws.starts[p];
-    let filled = at + run::finish(block, place, shape, fill, &mut ws.encoded);
+    // A block kept in memory stays raw: compressing it takes longer than the bytes it saves.
+    let zip = match goes {
+        Place::Memory => &mut [][..],
+        Place::Host | Place::Ask(_) => &mut ws.encoded[..],
+    };
+    let filled = at + run::finish(block, place, shape, fill, zip);
     let spilled = &mut r.stats.spill.spilled;
     spilled.records += groups as u64;
     spilled.bytes += filled as u64;

@@ -10,7 +10,7 @@ import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runLocalGraph } from "./helpers/in-process.ts";
-import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 import { concatBytes } from "../src/runtime/host/bytes.ts";
 import { openTask, planTasks, scanStreams } from "./helpers/planned-tasks.ts";
@@ -78,7 +78,6 @@ describe("stream pool local stress", { concurrency: 1 }, () => {
 
     const readAt = fileRangeReader(parquet);
 
-    const node = await instantiateNodeWasm();
     const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(readAt, size);

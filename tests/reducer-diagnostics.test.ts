@@ -86,7 +86,7 @@ describe("a reducer's records", () => {
     const status = await jobs.status("retried");
     assert.equal(status.executionAttempt, 2);
     assert.deepEqual(reducersOf(status), { count: 2, failed: 0 });
-    const attempts = new Set(records().map((key) => key.split("/")[2]));
+    const attempts = new Set(records().map((key) => key.split("/")[2] ?? ""));
     assert.deepEqual([...attempts].sort(), ["a1", "a2"]);
   });
 });

@@ -12,7 +12,7 @@ import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runLocalGraph } from "./helpers/in-process.ts";
 import { isHashReducer } from "../src/runtime/coordinator/execution-graph.ts";
-import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import { fileRangeReader } from "./helpers/streams.ts";
 
 const GROUPS = 200_000;
@@ -39,7 +39,6 @@ describe("reducer spill memory", { concurrency: 1 }, () => {
         SELECT printf('user-%d', i) AS k FROM range(${GROUPS}) t(i)
       ) TO '${parquet.replaceAll("'", "''")}' (FORMAT PARQUET)`,
     );
-    const node = await instantiateNodeWasm();
     const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(readFileAt, size);

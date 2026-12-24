@@ -76,6 +76,8 @@ jobs:
           npm run build
       - name: Typecheck
         run: npm run typecheck
+      - name: Lint TypeScript
+        run: npm run lint:ts
       - name: Tests
         run: npm test
       # The real coordinator and node Workers on Miniflare, against the committed 500k

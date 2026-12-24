@@ -9,7 +9,7 @@ import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runLocalGraph } from "./helpers/in-process.ts";
-import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 import { fileRangeReader } from "./helpers/streams.ts";
 
@@ -42,7 +42,6 @@ describe("spill merge correctness", { concurrency: 1 }, () => {
     expected.sort((a, b) => String(a[0]).localeCompare(String(b[0])));
 
     const readAt = fileRangeReader(parquet);
-    const node = await instantiateNodeWasm();
     const coordinator = await instantiateCoordinatorWasm();
     const size = fs.statSync(parquet).size;
     const footer = await readParquetFooter(readAt, size);

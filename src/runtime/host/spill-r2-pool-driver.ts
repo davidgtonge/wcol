@@ -256,7 +256,7 @@ export function createRunUploads(
      * them, and the open multipart upload, behind.
      */
     async settle(): Promise<void> {
-      while (pending.size > 0) await Promise.allSettled([...pending]);
+      while (pending.size > 0) await Promise.allSettled(pending);
       const unfinished = open;
       open = undefined;
       if (unfinished) await (await unfinished.upload.catch(() => undefined))?.abort().catch(() => undefined);

@@ -25,6 +25,7 @@
     "test:rust": "cd rust && cargo test --workspace --exclude wcol-python --features wcol/native,wcol/kmeans,wcol/iceberg && cargo test -p wcol --features native,alloc-track-native,kmeans,arrow --test row_memory --test record_batches --test record_batch_memory",
     "test:rust:default": "cd rust && cargo clippy -p wcol-exec -p wcol-plan -p wcol --all-targets -- -D warnings && cargo test -p wcol-plan --lib && cargo test -p wcol --test job_plan refused_without",
     "typecheck": "tsc -p tsconfig.json && tsc -p src/browser/tsconfig.json && tsc -p nodejs",
+    "lint:ts": "oxlint --type-aware src cloudflare/src cloudflare/console tests scripts site nodejs",
     "lint:rust": "cd rust && cargo fmt --all --check && cargo clippy --workspace --all-targets --features wcol/kmeans,wcol/arrow,wcol/iceberg -- -D warnings && cargo clippy -p wcol --example memory_fuzz --features native,alloc-track-native -- -D warnings",
     "clickbench:local": "tsx scripts/cf-clickbench-miniflare.ts",
     "clickbench:browser": "tsx scripts/clickbench-browser.ts",
@@ -42,6 +43,8 @@
     "esbuild": "^0.28.2",
     "marked": "^18.4.4",
     "miniflare": "^5.20261217.1",
+    "oxlint": "^1.99.0",
+    "oxlint-tsgolint": "^7.1.2000",
     "tsx": "^4.23.16",
     "typescript": "^7.1.2",
     "wrangler": "^4.177.0"

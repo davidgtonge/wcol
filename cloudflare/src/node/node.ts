@@ -151,7 +151,10 @@ export class WcolNode extends DurableObject {
     if (check.kind === "coordinator-stale") throw new Error(check.message);
     const reason = check.message;
     console.warn(JSON.stringify({ event: "stale_node_reset", doId: this.nodeState.id.toString().slice(0, 8), reason }));
-    this.dropResidentKMeans();
+    // The object is aborted next, so the drop is not awaited: its failure is logged.
+    void this.dropResidentKMeans().catch((error: unknown) => {
+      console.warn(JSON.stringify({ event: "stale_node_resident_drop_failed", error: String(error) }));
+    });
     releaseHashIngress(this.hashIngress, new Error(reason));
     this.nodeState.abort(reason);
     throw new Error(reason);

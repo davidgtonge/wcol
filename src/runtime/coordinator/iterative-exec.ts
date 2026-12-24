@@ -139,6 +139,7 @@ export async function runIterativeExec<State, Partial>(options: {
     const failed = settled.find(
       (result): result is PromiseRejectedResult => result.status === "rejected",
     );
+    // oxlint-disable-next-line no-unsafe-finally -- only when the rounds did not fail: their error is never replaced
     if (failed && !executionFailed) throw failed.reason;
   }
 }

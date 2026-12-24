@@ -6,7 +6,7 @@
 
 import { createServer } from 'node:http';
 import { text } from 'node:stream/consumers';
-import { connect, WcolError } from '@wcol/node';
+import { connect } from '@wcol/node';
 
 /**
  * The file has these as integers.
@@ -41,7 +41,7 @@ export const serve = (/** @type {import('@wcol/node').Connection} */ db) =>
       // All at once, so that a client that reads slowly does not hold up the next query.
       reply(200, await db.query(sql, { signal: gone.signal }).all());
     } catch (error) {
-      const { code, message } = /** @type {WcolError} */ (error);
+      const { code, message } = /** @type {import('@wcol/node').WcolError} */ (error);
       const theirs = code === 'WCOL_REFUSED' || code === 'WCOL_BAD_INPUT';
       reply(theirs ? 400 : 500, { code, error: message });
     }
@@ -60,6 +60,6 @@ if (process.argv[1] === import.meta.filename) {
   });
   process.once('SIGINT', () => {
     server.close();
-    db.close();
+    void db.close();
   });
 }

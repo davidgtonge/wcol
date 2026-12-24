@@ -423,7 +423,7 @@ for (const query of queries) {
     nativeBench,
     [
       file,
-      ...["--runs", String(RUNS), "--nodes", String(THREADS), "--threads", String(THREADS), "--memory", String(budgetBytes)],
+      "--runs", String(RUNS), "--nodes", String(THREADS), "--threads", String(THREADS), "--memory", String(budgetBytes),
       ...(IO_THREADS === undefined ? [] : ["--io", IO_THREADS]),
     ],
     JSON.stringify(query) + "\n",
@@ -431,6 +431,7 @@ for (const query of queries) {
     engineEnv({ TMPDIR: wcolTemp }),
   );
   const line = wcol.stdout.trim().split("\n").filter((l) => l.startsWith("{")).pop();
+  // oxlint-disable-next-line typescript/no-explicit-any -- the bench's report, read by path
   const report = line ? (JSON.parse(line) as Record<string, any>) : undefined;
   if (!report || report.status !== "ok") {
     const why = String(wcol.killed ?? report?.why ?? wcol.stderr.slice(-300));

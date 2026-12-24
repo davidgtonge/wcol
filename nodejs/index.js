@@ -70,6 +70,7 @@ function rowMaker(names) {
   const key = (/** @type {string} */ name) =>
     name === '__proto__' ? '["__proto__"]' : JSON.stringify(name);
   const fields = names.map((name, at) => `${key(name)}: columns[${at}][row]`);
+  // oxlint-disable-next-line typescript/no-implied-eval -- the text is column names as JSON, and a compiled row is several times faster to make
   return /** @type {any} */ (new Function('columns', 'row', `return { ${fields.join(', ')} }`));
 }
 
@@ -281,7 +282,7 @@ export function query(tables, sql, { signal, ...options } = {}) {
     try {
       yield* connection.events({ ...request, form }, signal);
     } finally {
-      connection.close();
+      void connection.close();
     }
   });
 }

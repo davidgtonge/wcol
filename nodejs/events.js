@@ -85,7 +85,7 @@ export class Connection {
       query = addon.start(this.#native, JSON.stringify(request), into(inbox));
     } catch (cause) {
       // It never ran, so the next one waits for those before it.
-      before.then(inbox.end);
+      void before.then(inbox.end);
       throw cause;
     }
     try {

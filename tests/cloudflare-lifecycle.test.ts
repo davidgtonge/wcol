@@ -107,7 +107,7 @@ describe("a reducer that ends", () => {
     for (let ticks = 0; ticks < 20; ticks++) {
       const { node, output } = await endingNode();
       await output;
-      for (let tick = 0; tick < ticks; tick++) await null;
+      for (let tick = 0; tick < ticks; tick++) await Promise.resolve();
       await node.sealReducer({ jobId: "job", executionAttempt: 1, step: 0 });
     }
   });

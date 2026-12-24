@@ -216,7 +216,9 @@ async function runAttempt(
         ...limits,
         stalled: watch.stalled,
         // Recorded as the attempt's failure at once: it fails the job before the abort ends.
-        onStall: async (stall) => void (await recordFailure(ctx, job.jobId, attempt, stall)),
+        onStall: async (stall) => {
+          await recordFailure(ctx, job.jobId, attempt, stall);
+        },
         timeline: report.timeline,
       });
     } finally {

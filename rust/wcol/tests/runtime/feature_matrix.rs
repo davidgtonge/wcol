@@ -149,10 +149,7 @@ const REFUSED: &[(&str, &[&str])] = &[
 ];
 
 /// Cases WCOL answers other than DuckDB today, and why.
-const KNOWN_WRONG: &[(&str, &[&str])] = &[(
-    "a quantile between two infinities of a FLOAT: DuckDB's is NaN, and infinity of a DOUBLE",
-    &["A770"],
-)];
+const KNOWN_WRONG: &[(&str, &[&str])] = &[];
 
 /// Cases the test does not run, each failing with an error that is not a refusal.
 const NOT_RUN: &[(&str, &[&str])] = &[];

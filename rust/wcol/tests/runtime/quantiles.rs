@@ -108,6 +108,18 @@ fn close(got: &Value, want: Option<f64>) -> bool {
     }
 }
 
+/// DuckDB has infinity of the DOUBLE and NaN of the FLOAT, whose values are the same. The feature
+/// matrix, whose every answer is DuckDB's, asks for the DOUBLE's.
+#[test]
+fn a_quantile_between_two_infinities_is_infinity() {
+    let file = File::open(fixture_path("features/floats.parquet")).unwrap();
+    let sql = "SELECT QUANTILE_CONT(f, 0.9), QUANTILE_CONT(d, 0.9) FROM t WHERE g = 3";
+    for executor in executors() {
+        let ran = run(&file, sql, PlannerHints::native(None), None, executor).unwrap();
+        assert_eq!(ran.rows, [["Infinity", "Infinity"]]);
+    }
+}
+
 #[test]
 fn random_quantiles_are_their_sorted_reference_resident_and_spilled() {
     let file = File::open(fixture_path("ties/duckdb_ties.parquet")).unwrap();

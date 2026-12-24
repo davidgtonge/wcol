@@ -326,7 +326,7 @@
 {"id":"A767","group":"3. Aggregates","feature":"a COUNT(DISTINCT) of a constant beside a median","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT COUNT(DISTINCT 1), median(id) FROM hits"}
 {"id":"A768","group":"3. Aggregates","feature":"a key and an aggregate each named as the other's column","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT g AS n, median(n) AS g, SUM(n) FROM hits GROUP BY hits.g ORDER BY hits.g"}
 {"id":"A769","group":"3. Aggregates","feature":"a key by the alias of an expression beside a median of its column","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT id % 3 AS k, median(id) AS m, SUM(id) AS id FROM hits GROUP BY k ORDER BY k"}
-{"id":"A770","group":"3. Aggregates","feature":"quantile_cont() between two infinities of a FLOAT","file":"tests/fixtures/features/floats.parquet","sql":"SELECT quantile_cont(f, 0.9), quantile_cont(d, 0.9) FROM hits WHERE g = 3"}
+{"id":"A770","group":"3. Aggregates","feature":"quantile_cont() between two infinities of a DOUBLE","file":"tests/fixtures/features/floats.parquet","sql":"SELECT quantile_cont(d, 0.9) FROM hits WHERE g = 3"}
 {"id":"A30","group":"3. Aggregates","feature":"approx_quantile()","file":"data/hits_subset_500k.parquet","sql":"SELECT approx_quantile(ResolutionWidth, 0.5) FROM hits","check":"count"}
 {"id":"A31","group":"3. Aggregates","feature":"stddev_samp()","file":"data/hits_subset_500k.parquet","sql":"SELECT stddev_samp(ResolutionWidth) FROM hits"}
 {"id":"A32","group":"3. Aggregates","feature":"var_pop()","file":"data/hits_subset_500k.parquet","sql":"SELECT var_pop(ResolutionWidth) FROM hits"}

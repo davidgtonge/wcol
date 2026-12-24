@@ -1,0 +1,180 @@
+//! A condition as the predicates the scan tests.
+
+use super::literal::{column_literal, ColumnLiteral};
+use super::pattern::{like, matching};
+use super::{Columns, PlanError};
+use crate::plan::sql_parser::Expr;
+use wcol_predicate::{CmpOp, Literal, Predicate};
+
+/// The conditions `pred` is an AND of.
+pub(super) fn terms<'q, 'a>(pred: &'q Expr<'a>) -> Vec<&'q Expr<'a>> {
+    chain(pred, |pred| match pred {
+        Expr::And(left, right) => Some((left, right)),
+        _ => None,
+    })
+}
+
+/// The terms of the chain `first` is, in order: `link` gives the two sides of a link. The
+/// parser builds one left-deep, so it is walked in a loop.
+pub(super) fn chain<'e, 'a>(
+    first: &'e Expr<'a>,
+    link: impl Fn(&'e Expr<'a>) -> Option<(&'e Expr<'a>, &'e Expr<'a>)>,
+) -> Vec<&'e Expr<'a>> {
+    let mut terms = Vec::new();
+    let mut rest = first;
+    while let Some((left, right)) = link(rest) {
+        terms.push(right);
+        rest = left;
+    }
+    terms.push(rest);
+    terms.reverse();
+    terms
+}
+
+/// `pred`'s conjunction: predicates on the columns, a table's or computed ones, that `cols`
+/// resolves its operands to.
+pub(super) fn collect_filters(
+    pred: &Expr<'_>,
+    cols: &mut Columns<'_, '_>,
+) -> Result<Vec<Predicate>, PlanError> {
+    let terms = terms(pred);
+    let mut out = Vec::with_capacity(terms.len());
+    for term in terms {
+        collect_filter(term, cols, &mut out)?;
+    }
+    Ok(out)
+}
+
+pub(super) fn collect_filter(
+    pred: &Expr<'_>,
+    cols: &mut Columns<'_, '_>,
+    out: &mut Vec<Predicate>,
+) -> Result<(), PlanError> {
+    match pred {
+        Expr::And(..) => out.extend(collect_filters(pred, cols)?),
+        // NULL, a subquery's answer without a row, compares as NULL: so does its negation.
+        Expr::Compare { left, right, .. } if matches!(**right, Expr::Null) => {
+            out.extend(no_row(cols.resolve(left)?))
+        }
+        Expr::Compare { left, right, .. } if matches!(**left, Expr::Null) => {
+            out.extend(no_row(cols.resolve(right)?))
+        }
+        Expr::Compare { op, left, right } => out.extend(cols.comparison(*op, left, right)?),
+        Expr::In {
+            left,
+            values,
+            negated,
+        } => {
+            let column = cols.resolve(left)?;
+            // A subquery's rows may be none or hold a NULL. As SQL has it, IN of none holds for
+            // no row and NOT IN of none for every row, NULL's too; with a NULL among them, IN
+            // holds only where a value matches, and NOT IN for no row.
+            let null = values.iter().any(|value| matches!(value, Expr::Null));
+            match (values.is_empty(), null, *negated) {
+                (true, _, false) | (_, true, true) => {
+                    out.extend(no_row(column));
+                    return Ok(());
+                }
+                (true, _, true) => {
+                    let [null, not_null] = no_row(column);
+                    out.push(Predicate::Or(vec![vec![null], vec![not_null]]));
+                    return Ok(());
+                }
+                _ => {}
+            }
+            // A value the column cannot hold matches no row.
+            let values = (values.iter())
+                .filter(|value| !matches!(value, Expr::Null))
+                .map(|value| match column_literal(value, column, cols)? {
+                    ColumnLiteral::Plain(value) => Ok(Some(value)),
+                    ColumnLiteral::Scaled(value) => Ok(value.value().map(Literal::Int)),
+                })
+                .filter_map(Result::transpose)
+                .collect::<Result<Vec<_>, PlanError>>()?;
+            out.push(Predicate::In {
+                column,
+                values,
+                negated: *negated,
+            });
+        }
+        Expr::Like {
+            left,
+            pattern,
+            negated,
+        } => out.extend(like(left, pattern, *negated, cols)?),
+        Expr::IsNull { left, negated } => {
+            out.push(Predicate::IsNull {
+                column: cols.resolve(left)?,
+                negated: *negated,
+            });
+        }
+        Expr::Or(..) => out.extend(disjunction(pred, cols)?),
+        Expr::Call { .. } => out.push(matching(pred, false, cols)?),
+        // NOT of a pattern's match, NULL on NULL as the match is.
+        Expr::Not(call) => out.push(matching(call, true, cols)?),
+        // Anything else (functions, arithmetic, bare columns) is not a predicate we can run;
+        // dropping it would silently widen the result.
+        _ => return Err(PlanError::Unsupported("predicate")),
+    }
+    Ok(())
+}
+
+/// The two predicates of `column` no row passes together: it is NULL, and it is not. Each
+/// alone, as an OR's branch, is one every row passes.
+pub(super) fn no_row(column: u32) -> [Predicate; 2] {
+    [false, true].map(|negated| Predicate::IsNull { column, negated })
+}
+
+/// An OR chain as one predicate, each of its terms a branch, and a term that is an OR its own
+/// branches. `None` where a term holds for every row.
+fn disjunction(
+    pred: &Expr<'_>,
+    cols: &mut Columns<'_, '_>,
+) -> Result<Option<Predicate>, PlanError> {
+    let terms = chain(pred, |pred| match pred {
+        Expr::Or(left, right) => Some((left, right)),
+        _ => None,
+    });
+    let mut branches = Vec::with_capacity(terms.len());
+    for term in terms {
+        let mut branch = collect_filters(term, cols)?;
+        match branch.as_mut_slice() {
+            [] => return Ok(None),
+            [Predicate::Or(inner)] => branches.append(inner),
+            _ => branches.push(branch),
+        }
+    }
+    Ok(Some(one_list(&branches).unwrap_or(Predicate::Or(branches))))
+}
+
+/// An OR of equalities and IN lists on one column, as one IN list of their values, which one
+/// kernel runs: `x = 1 OR x IN (2, 3)` is `x IN (1, 2, 3)`, NULL where they all are.
+fn one_list(branches: &[Vec<Predicate>]) -> Option<Predicate> {
+    let mut list: Option<(u32, Vec<Literal>)> = None;
+    for branch in branches {
+        let (column, values) = match branch.as_slice() {
+            [Predicate::Compare {
+                column,
+                op: CmpOp::Eq,
+                value,
+            }] => (*column, std::slice::from_ref(value)),
+            [Predicate::In {
+                column,
+                values,
+                negated: false,
+            }] => (*column, values.as_slice()),
+            _ => return None,
+        };
+        let (listed, all) = list.get_or_insert_with(|| (column, Vec::new()));
+        if *listed != column {
+            return None;
+        }
+        all.extend_from_slice(values);
+    }
+    let (column, values) = list?;
+    Some(Predicate::In {
+        column,
+        values,
+        negated: false,
+    })
+}

@@ -73,6 +73,8 @@ export interface PlannerExports {
   wcol_job_sources(ptr: number, len: number): number;
   /** An Iceberg table's metadata files read so far → what to read next, or the table (JSON at `wcol_plan_output_ptr`). */
   wcol_iceberg_table(ptr: number, len: number): number;
+  /** One step of an append to an Iceberg table (JSON and the file it made at `wcol_plan_output_ptr`). */
+  wcol_iceberg_append(ptr: number, len: number): number;
   /** Plan a job's next graph from its steps' root rows, body and footers (binary at `wcol_plan_output_ptr`). */
   wcol_plan_job(ptr: number, len: number): number;
   wcol_concat_program(ptr: number, len: number): number;
@@ -136,7 +138,7 @@ const POOL_EXPORTS = [
 
 /** The coordinator module's exports besides the pool's: the planner, JSON and K-means. */
 const COORDINATOR_EXPORTS = [
-  "wcol_plan_output_ptr", "wcol_job_sources", "wcol_iceberg_table", "wcol_plan_job",
+  "wcol_plan_output_ptr", "wcol_job_sources", "wcol_iceberg_table", "wcol_iceberg_append", "wcol_plan_job",
   "wcol_concat_program", "wcol_result_json", "wcol_result_output_ptr",
   "wcol_iterative_kmeans_merge_moments", "wcol_iterative_kmeans_prepare",
   "wcol_iterative_kmeans_merge", "wcol_iterative_kmeans_update", "wcol_iterative_kmeans_centroids_json",

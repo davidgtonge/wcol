@@ -58,6 +58,21 @@ pub unsafe extern "C" fn wcol_iceberg_table(ptr: *const u8, len: u32) -> u32 {
     }
 }
 
+/// One step of an append to an Iceberg table (`iceberg_append`): a `u32` count of byte strings,
+/// each a `u32` length then its bytes, the first JSON that names the step → a `u32` length, that
+/// much JSON, then the file the step made, at [`wcol_plan_output_ptr`].
+#[cfg_attr(target_arch = "wasm32", no_mangle)]
+pub unsafe extern "C" fn wcol_iceberg_append(ptr: *const u8, len: u32) -> u32 {
+    // SAFETY: the host's request, lent for the call.
+    let Some(input @ [_, ..]) = (unsafe { bytes_at(ptr, len) }) else {
+        return fail("empty table append request");
+    };
+    match crate::plan::iceberg_append::append_wire(input) {
+        Ok(out) => set_plan_output(out),
+        Err(err) => fail(err.context("iceberg append")),
+    }
+}
+
 /// Build a page-compact concat program from shard footers (preserve row groups).
 #[cfg_attr(target_arch = "wasm32", no_mangle)]
 pub unsafe extern "C" fn wcol_concat_program(ptr: *const u8, len: u32) -> u32 {
@@ -104,13 +119,14 @@ pub extern "C" fn wcol_plan_output_ptr() -> *const u8 {
 
 /// C ABI exports. The `wcol` cdylib copies this into a `#[used]` static so the linker
 /// keeps the symbols when this crate is only an rlib dependency.
-pub const EXPORTED_FFI_LEN: usize = 5;
+pub const EXPORTED_FFI_LEN: usize = 6;
 
 pub static EXPORTED_FFI: [FfiSymbol; EXPORTED_FFI_LEN] = [
     FfiSymbol::of(wcol_plan_output_ptr as *const ()),
     FfiSymbol::of(wcol_job_sources as *const ()),
     FfiSymbol::of(wcol_plan_job as *const ()),
     FfiSymbol::of(wcol_iceberg_table as *const ()),
+    FfiSymbol::of(wcol_iceberg_append as *const ()),
     FfiSymbol::of(wcol_concat_program as *const ()),
 ];
 

@@ -17,7 +17,7 @@ use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_plan::plan::job::{Job, JobRequest, PlannerHints};
+use wcol_plan::plan::job::{ExportTo, Job, JobRequest, PlannerHints};
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::output_plan::OutputLayout;
 use wcol_plan::plan::ExecutionPlan;
@@ -71,8 +71,10 @@ pub fn parquet_job(
             idempotency_key: None,
             sources: tables.iter().map(NativeTable::source).collect(),
             sql: Some(sql.into()),
-            bucket: "disk".into(),
-            prefix: "export".into(),
+            to: ExportTo::Prefix {
+                bucket: "disk".into(),
+                prefix: "export".into(),
+            },
             partition_by: options.partition_by.clone(),
             layout: Some(layout),
             // The planner takes as many scans as files of this size need. One byte needs them all.

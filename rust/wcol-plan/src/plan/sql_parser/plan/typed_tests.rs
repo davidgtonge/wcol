@@ -4,7 +4,10 @@
 use super::*;
 use crate::plan::sql_parser::parse_sql_v0;
 use wcol_data::catalog::TimeUnit;
-use wcol_exec::program::compute::Branch;
+use wcol_exec::program::compute::{
+    ArithOp, Branch, CastTo, ColumnExpr, DateField, Ticks, Type, Value,
+};
+use wcol_predicate::Literal;
 
 const TIME: Print = Print::Time {
     unit: TimeUnit::Millis,

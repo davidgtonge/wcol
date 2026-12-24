@@ -7,7 +7,7 @@ use wcol_exec::tasks::finalise::FinaliseInput;
 use wcol_parquet::{open_plan, plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{ExecutionPlan, RootOutputKind, WHOLE_STREAM};
 use wcol_plan::plan::job::{
-    Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
+    ExportTo, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
 };
 use wcol_plan::plan::job_plan::{plan_job, JobPlan};
 use wcol_plan::plan::{PhysicalPlannerConfig, ScanPlan, Shape, TaskProgram, WcolPhysicalPlan};
@@ -32,8 +32,10 @@ fn parquet_export(sql: &str) -> ExecutionPlan {
             types: vec![],
         }],
         sql: Some(sql.into()),
-        bucket: "output".into(),
-        prefix: "out/".into(),
+        to: ExportTo::Prefix {
+            bucket: "output".into(),
+            prefix: "out/".into(),
+        },
         partition_by: vec![],
         layout: None,
         target_file_bytes: 999_999_999,

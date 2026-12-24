@@ -1,8 +1,8 @@
-/** Commit one attempt: record outputs, then publish JSON, Parquet or a model. */
+/** Commit one attempt: record outputs, then publish JSON, Parquet, an append or a model. */
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import { type ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
 import { outputBucket, type Prepared } from "./plan.ts";
-import { publicationOf, publishModel, publishParquet } from "./publish.ts";
+import { publicationOf, publishAppend, publishModel, publishParquet } from "./publish.ts";
 import { runQueryConcatFinalizer } from "./finalizer-concat.ts";
 import { updateAttempt } from "./ledger.ts";
 import { jobEnded } from "./sweep.ts";
@@ -116,6 +116,10 @@ export async function finishPrepared(
     case "model": {
       if (!ran.model) throw new Error("iterative model execution returned no model artifact");
       const published = await publishModel(ctx, job, attempt, publication, ran.model.artifact, ran.model.summary);
+      return published ? { kind: "published" } : SUPERSEDED;
+    }
+    case "iceberg": {
+      const published = await publishAppend(ctx, job, publication, ran.outputs, attempt);
       return published ? { kind: "published" } : SUPERSEDED;
     }
     case "parquet": {

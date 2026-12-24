@@ -7,9 +7,10 @@
 //! and is refused where that cannot name its columns.
 
 use super::super::{AggFn, Expr, FrameBound, Window, WindowFrame};
-use super::{
-    column_id, column_literal, expr_to_literal, output_name, ColumnLiteral, Columns, PlanError,
-};
+use super::columns::column_id;
+use super::literal::{column_literal, expr_to_literal, ColumnLiteral};
+use super::output::output_name;
+use super::{Columns, PlanError};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{CastTo, ColumnExpr, Type};
 use wcol_exec::program::types::{self, AggKind, Frame, Pick, SortKey, SortTarget, WindowFunction};

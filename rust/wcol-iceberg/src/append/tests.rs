@@ -1,0 +1,194 @@
+use super::*;
+use crate::{manifests, Table, TableFiles};
+use serde_json::json;
+
+fn metadata(format_version: u8) -> Json {
+    json!({
+        "format-version": format_version,
+        "table-uuid": "u-1",
+        "location": "s3://lake/db/t/",
+        "last-sequence-number": 0,
+        "last-updated-ms": 5,
+        "next-row-id": 0,
+        "current-schema-id": 0,
+        "schemas": [{"type": "struct", "schema-id": 0, "fields": [
+            {"id": 1, "name": "id", "required": true, "type": "long"},
+        ]}],
+        "default-spec-id": 0,
+        "partition-specs": [{"spec-id": 0, "fields": []}],
+        "default-sort-order-id": 0,
+        "sort-orders": [{"order-id": 0, "fields": []}],
+        "properties": {},
+        "current-snapshot-id": -1,
+        "snapshots": [],
+    })
+}
+
+fn loaded(metadata: &Json) -> Loaded {
+    let answer = json!({"metadata-location": "s3://lake/m.json", "metadata": metadata});
+    Loaded::parse(answer.to_string().as_bytes(), &mut Room::WHOLE.clone()).unwrap()
+}
+
+fn file(name: &str, records: u64) -> NewFile {
+    NewFile {
+        path: format!("s3://lake/db/t/data/{name}"),
+        length: 100 + records,
+        records,
+        columns: vec![FileColumn {
+            field_id: 1,
+            size: 40,
+            nulls: Some(0),
+            bounds: Some((3i64.to_le_bytes().into(), 9i64.to_le_bytes().into())),
+        }],
+        split_offsets: vec![4],
+    }
+}
+
+/// Commit `files` on `metadata` as a catalog would, and the manifest list it names.
+fn append(
+    metadata: &mut Json,
+    id: i64,
+    files: &[NewFile],
+    base: Option<&[u8]>,
+) -> (Vec<u8>, Vec<u8>, Json) {
+    let loaded = loaded(metadata);
+    let (target, head) = (loaded.target().unwrap(), loaded.head().unwrap());
+    let manifest = manifest(&target, id, files).unwrap();
+    let added = Added {
+        path: format!("s3://lake/db/t/metadata/m{id}.avro"),
+        length: manifest.len() as u64,
+        files: files.len() as u64,
+        records: files.iter().map(|file| file.records).sum(),
+        bytes: files.iter().map(|file| file.length).sum(),
+    };
+    let list = manifest_list(&target, &head, id, &added, base, Room::WHOLE).unwrap();
+    let request: Json = serde_json::from_str(&commit_request(
+        &target,
+        &head,
+        &added,
+        &Snapshot {
+            id,
+            manifest_list: "s3://lake/list.avro",
+            row_ids: list.row_ids,
+            now_ms: 1,
+            summary: &[("wcol.job-id", "j")],
+        },
+    ))
+    .unwrap();
+    let snapshot = request["updates"][0]["snapshot"].clone();
+    metadata["last-sequence-number"] = snapshot["sequence-number"].clone();
+    metadata["current-snapshot-id"] = id.into();
+    if let Some(first) = snapshot["first-row-id"].as_i64() {
+        metadata["next-row-id"] = (first + snapshot["added-rows"].as_i64().unwrap()).into();
+    }
+    metadata["snapshots"].as_array_mut().unwrap().push(snapshot);
+    (manifest, list.file, request)
+}
+
+#[test]
+fn a_second_append_keeps_the_first_and_counts_on_from_it() {
+    for format_version in [2, 3] {
+        let mut table = metadata(format_version);
+        // Beyond what a double holds exactly.
+        let (first, second) = (9_007_199_254_740_993, 2);
+        let (manifest_1, list_1, request) = append(&mut table, first, &[file("a", 10)], None);
+        assert_eq!(
+            request["requirements"][1],
+            json!({"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": null})
+        );
+        let (manifest_2, list_2, request) =
+            append(&mut table, second, &[file("b", 5)], Some(&list_1));
+        assert_eq!(request["requirements"][1]["snapshot-id"], first);
+        assert_eq!(
+            request["requirements"][0],
+            json!({"type": "assert-table-uuid", "uuid": "u-1"})
+        );
+        let snapshot = &request["updates"][0]["snapshot"];
+        assert_eq!(snapshot["parent-snapshot-id"], first);
+        assert_eq!(snapshot["sequence-number"], 2);
+        assert_eq!(snapshot["timestamp-ms"], 5, "not before the last update");
+        let summary = &snapshot["summary"];
+        assert_eq!(
+            (&summary["total-records"], &summary["total-data-files"]),
+            (&json!("15"), &json!("2"))
+        );
+        assert_eq!(summary["wcol.job-id"], "j");
+        if format_version == 3 {
+            assert_eq!(
+                (&snapshot["first-row-id"], &snapshot["added-rows"]),
+                (&json!(10), &json!(5))
+            );
+        } else {
+            assert!(snapshot.get("first-row-id").is_none());
+        }
+
+        // Read back with this crate's own reader.
+        let room = &mut Room::WHOLE.clone();
+        let read = Table::parse(table.to_string().as_bytes(), room).unwrap();
+        let named = manifests(&read, &list_2, &[], room).unwrap();
+        let mut files = TableFiles::default();
+        for (of, bytes) in named.iter().zip([&manifest_2, &manifest_1]) {
+            assert_eq!(of.length, bytes.len() as u64);
+            files.read(&read, of, bytes, &[], room).unwrap();
+        }
+        let read: Vec<_> = files
+            .data
+            .iter()
+            .map(|f| (f.records, f.sequence_number))
+            .collect();
+        assert_eq!(read, [(5, 2), (10, 1)]);
+    }
+}
+
+#[test]
+fn tables_an_append_does_not_keep_are_refused() {
+    let refused = |change: fn(&mut Json), why: &str| {
+        let mut table = metadata(2);
+        change(&mut table);
+        let error = loaded(&table).target().unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+    };
+    refused(|t| t["format-version"] = 1.into(), "not 1");
+    refused(|t| t["format-version"] = 4.into(), "not 4");
+    refused(
+        |t| t["partition-specs"][0]["fields"] = json!([{"name": "day"}]),
+        "partitioned",
+    );
+    refused(
+        |t| t["sort-orders"][0]["fields"] = json!([{"source-id": 1}]),
+        "sort order",
+    );
+    refused(
+        |t| t["properties"]["encryption.key-id"] = "k".into(),
+        "encrypted",
+    );
+}
+
+#[test]
+fn metadata_past_a_tables_memory_is_refused() {
+    // An empty list of a few bytes stands for one of room for 4 values.
+    let lists = vec!["[]"; 400_000].join(",");
+    let answer = format!(r#"{{"metadata": {{"snapshots": [{lists}]}}}}"#);
+    let error = Loaded::parse(answer.as_bytes(), &mut Room::WHOLE.clone()).unwrap_err();
+    assert!(error.to_string().contains("40 MiB of memory"), "{error}");
+
+    let mut table = metadata(2);
+    let (_, list, _) = append(&mut table, 1, &[file("a", 10)], None);
+    let (loaded, added) = (loaded(&table), Added::default());
+    let (target, head) = (loaded.target().unwrap(), loaded.head().unwrap());
+    let within = |room| manifest_list(&target, &head, 2, &added, Some(&list), room).map(|_| ());
+    assert_eq!(within(Room::WHOLE), Ok(()));
+    let error = within(Room::WHOLE.less(Room::MAX_BYTES - 64).unwrap()).unwrap_err();
+    assert!(error.to_string().contains("40 MiB of memory"), "{error}");
+}
+
+#[test]
+fn a_target_is_read_back_and_its_folders_follow_its_properties() {
+    let mut table = metadata(2);
+    let target = loaded(&table).target().unwrap();
+    assert_eq!(target.data_path, "s3://lake/db/t/data");
+    assert_eq!(Target::parse(&target.to_json()).unwrap(), target);
+    table["properties"]["write.data.path"] = "s3://lake/elsewhere/".into();
+    let target = loaded(&table).target().unwrap();
+    assert_eq!(target.data_path, "s3://lake/elsewhere");
+}

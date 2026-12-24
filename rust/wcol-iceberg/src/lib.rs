@@ -1,4 +1,5 @@
-//! An Iceberg table's metadata, without I/O. The host reads three kinds of file, each naming the
+//! An Iceberg table's metadata, without I/O, read and, to append to a table, written
+//! ([`append`]). The host reads three kinds of file, each naming the
 //! next: the table's metadata JSON ([`Table::parse`]), its current snapshot's manifest list
 //! ([`manifests`]), and each manifest ([`TableFiles::read`]). Together they give the table's
 //! columns, the files that hold its rows, and those that say which rows are deleted.
@@ -8,7 +9,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod append;
 mod avro;
+mod avro_write;
 mod inflate;
 mod manifest;
 mod partition;

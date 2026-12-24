@@ -71,6 +71,54 @@ WCOL refuses a table that it cannot read in full, and says why:
 
 A nested column is refused only if the query reads it.
 
+### Append to a table
+
+A job can add its result to a table that exists, instead of writing Parquet files of its own:
+
+```json
+{
+  "sources": { "hits": { "bucket": "output", "key": "hits.parquet" } },
+  "sql": "SELECT RegionID AS region, COUNT(*) AS hits FROM hits GROUP BY RegionID",
+  "output": {
+    "format": "iceberg",
+    "iceberg": { "catalog": "main", "namespace": "sales", "table": "regions" },
+    "mode": "append"
+  }
+}
+```
+
+`mode` must be `"append"`: WCOL does not create, replace, overwrite or delete from a table. The catalog's token must be allowed to write. `targetFileBytes` and `targetRowGroupRows` work as for [Parquet](transform.md). The job answers at once with its id. When it completes, its status has `outputRows`, `outputObjects` (the data files added), `outputBytes` and `snapshotId`. A result without rows adds no snapshot.
+
+The result's columns are matched to the table's by name, and their types must be the table's. WCOL converts nothing. `CAST` to `BIGINT` or `DOUBLE` fits a `long` or `double` column:
+
+| Table | The result's column |
+| --- | --- |
+| `boolean`, `int`, `long`, `float`, `double` | `BOOLEAN`, `INTEGER`, `BIGINT`, `FLOAT`, `DOUBLE` |
+| `string` | text, which must be UTF-8 |
+| `date` | a date |
+| `timestamp`, `timestamptz` | a time in microseconds, without or with a time zone |
+
+An `int` or `float` column takes only a source column of that type, as it is: WCOL computes whole numbers in 64 bits, `CAST(… AS INTEGER)`, `COUNT` and `MIN` among them, and fractions as `DOUBLE`. Make the table's column `long` or `double` for those.
+
+A column of the table that the result lacks is `NULL` in the new rows.
+
+WCOL refuses, and leaves the table as it was, when:
+
+- The table is partitioned, has a sort order, is encrypted, or has a format version other than 2 or 3.
+- The result has a column that the table does not, or lacks one that the table requires or gives a default.
+- A type differs, or is one that WCOL cannot write: decimals, `time`, `uuid`, `binary`, `fixed` and nested types.
+- A required column would get a `NULL`.
+- The table's schema, partitioning, sort order or location changed while the job ran.
+- Its metadata is over the limits that [reading](#iceberg-tables) has. An append reads the metadata of every snapshot, and the list of manifests, but not the manifests.
+
+Most of these are answered before the job runs. A query that runs in several steps is checked at its last one, and a `NULL` in a required column when it is met: then the job fails.
+
+The new files are in the table's data folder, so their bucket and the metadata's must be in the catalog's `buckets`. The snapshot lists the column counts and, but for `float`, `double` and `string`, their least and greatest values.
+
+If another writer commits first, WCOL builds its commit again on theirs, without writing the data again. If the catalog does not answer a commit, WCOL looks in the table for the job's snapshot before it sends another, so the rows are added once. If a job's error names a snapshot id, the job failed while it was committing: **look for that snapshot in the table before you send another job**, as the catalog may still have applied the commit. Another job with the same query appends again, so give the request an [`idempotencyKey`](#send-a-request-again) if you may have to repeat it.
+
+A job that fails, or is run again, can leave files that no snapshot lists, in the table's `data` and `metadata` folders, with names that start with `wcol-` and `snap-`. Readers do not see them. Your catalog's removal of orphan files deletes them.
+
 ## Follow a job
 
 A job for JSON has 10 seconds to answer in the same request. After that, and always for Parquet, the request returns `202` with the job's id, and the job goes on. `GET /jobs/{jobId}` says how it is doing:

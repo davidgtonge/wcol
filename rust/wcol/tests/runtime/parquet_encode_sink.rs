@@ -110,6 +110,7 @@ fn int64(name: &str, optional: bool) -> Vec<ParquetSinkColumn> {
         physical: 2,
         type_length: 0,
         logical: Logical::None,
+        field_id: None,
     }]
 }
 

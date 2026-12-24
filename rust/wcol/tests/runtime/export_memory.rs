@@ -38,6 +38,7 @@ fn wide_file(logical: Logical, distinct: usize, group_rows: usize) -> Vec<u8> {
             physical: if texts { 6 } else { 2 },
             type_length: 0,
             logical,
+            field_id: None,
         })
         .collect();
     let config = ParquetEncodeConfig {
@@ -159,6 +160,7 @@ fn exported(file: &[u8], rows: u32, scans: u32) -> WcolResult<(usize, usize)> {
         job: parquet_job(&tables, "SELECT * FROM t", &target, &options, hints),
         files: vec![TableFile::Parquet(footer(file))],
         iceberg: Vec::new(),
+        append: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     };

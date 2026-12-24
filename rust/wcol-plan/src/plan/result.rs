@@ -204,6 +204,7 @@ fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<Expor
         physical,
         type_length: 0,
         logical: Logical::None,
+        field_id: None,
     })
 }
 
@@ -301,6 +302,7 @@ pub fn export_steps(
                     },
                     type_length: 0,
                     logical: logical(result.print, INT64),
+                    field_id: None,
                 });
                 continue;
             };
@@ -333,6 +335,7 @@ pub fn export_steps(
             physical,
             type_length,
             logical: logical(result.print, physical),
+            field_id: None,
         });
     }
     steps.push(CoordinatorStep::Project(
@@ -395,6 +398,7 @@ fn export_column(id: u32, catalog: &[CatalogColumn]) -> WcolResult<ExportColumn>
         physical: column.physical,
         type_length: column.type_length,
         logical: column.logical,
+        field_id: None,
     })
 }
 

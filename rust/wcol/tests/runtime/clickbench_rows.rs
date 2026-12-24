@@ -367,6 +367,7 @@ fn sample_two_column_file() -> Vec<u8> {
                 physical: 2,
                 type_length: 0,
                 logical: Logical::None,
+                field_id: None,
             },
             ParquetSinkColumn {
                 name: "b".into(),
@@ -374,6 +375,7 @@ fn sample_two_column_file() -> Vec<u8> {
                 physical: 2,
                 type_length: 0,
                 logical: Logical::None,
+                field_id: None,
             },
         ],
         ParquetEncodeConfig {

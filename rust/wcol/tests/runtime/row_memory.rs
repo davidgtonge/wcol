@@ -71,6 +71,7 @@ fn run_batches(
         job,
         files: vec![TableFile::Parquet(footer)],
         iceberg: Vec::new(),
+        append: None,
         min_bytes_per_node: None,
         hash_reducers: None,
     };
@@ -180,6 +181,7 @@ fn a_merged_step_holds_its_parquet_sink_within_its_floor() {
             job,
             files: vec![TableFile::Parquet(footer(&file).unwrap())],
             iceberg: Vec::new(),
+            append: None,
             min_bytes_per_node: None,
             hash_reducers: None,
         };
@@ -229,6 +231,7 @@ fn answer_of(
         job,
         files: vec![TableFile::Parquet(footer(&file).unwrap())],
         iceberg: Vec::new(),
+        append: None,
         min_bytes_per_node: None,
         hash_reducers: tasks,
     };
@@ -481,6 +484,7 @@ fn many_tiny_files_are_read_in_little_memory() {
             job: json_job(&[table], sql, ROW_CAP, PlannerHints::native(Some(BUDGET))),
             files: vec![TableFile::Parquet(footer.clone()); files],
             iceberg: Vec::new(),
+            append: None,
             min_bytes_per_node: None,
             hash_reducers: None,
         };

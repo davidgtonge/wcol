@@ -10,6 +10,7 @@ fn ended_file() -> RowSink {
         physical: 2,
         type_length: 0,
         logical: Logical::None,
+        field_id: None,
     };
     let mut sink = RowSink::parquet(vec![column], ExportFormat::plain(4)).unwrap();
     let mut batch = OwnedWcolBatch::empty();
@@ -75,6 +76,7 @@ fn a_partition_column_wcol_cannot_split_on_is_refused() {
         physical,
         type_length: 0,
         logical: Logical::None,
+        field_id: None,
     };
     // `p` is a DOUBLE, `v` an INT64.
     let columns = vec![column("p", 5), column("v", 2)];

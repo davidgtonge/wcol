@@ -14,13 +14,12 @@ import { runBrowserQuery } from "../src/browser/query.ts";
 import { blobSource, footerCache, urlSource } from "../src/browser/source.ts";
 import type { QuerySource } from "../src/runtime/coordinator/job-flow.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import { ROOT } from "../scripts/harness.ts";
 import { rangeServer } from "../scripts/serve-browser.ts";
 
 const SAMPLE = path.join(ROOT, "data/hits_subset_500k.parquet");
 const MIB = 1024 * 1024;
-const wasm = { coordinator: instantiateCoordinatorWasm, node: instantiateNodeWasm };
 const yieldNow = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 async function listening(server: http.Server): Promise<{ url: string; close: () => Promise<void> }> {
@@ -30,13 +29,13 @@ async function listening(server: http.Server): Promise<{ url: string; close: () 
 }
 
 function query(sql: string, source: QuerySource, memoryBytes = 1024 * MIB, footers = footerCache(0)) {
-  return runBrowserQuery(wasm, browserProfile({ memoryBytes }), { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } }, source, footers, yieldNow);
+  return runBrowserQuery(instantiateCoordinatorWasm, browserProfile({ memoryBytes }), { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } }, source, footers, yieldNow);
 }
 
 /** `sql` over `source` at a URL, `confirm` asked before each graph reads it. */
 function queryUrl(sql: string, source: QuerySource, confirm: (bytes: number) => Promise<boolean>) {
   const request = { sql, table: "hits", location: { kind: "url", url: "http://example.invalid/hits.parquet" } } as const;
-  return runBrowserQuery(wasm, browserProfile(), request, source, footerCache(0), yieldNow, confirm);
+  return runBrowserQuery(instantiateCoordinatorWasm, browserProfile(), request, source, footerCache(0), yieldNow, confirm);
 }
 
 test("a browser budget is 64 MiB to 4 GiB", () => {

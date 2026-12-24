@@ -52,6 +52,9 @@ const cargo = [
   "--offline",
 ];
 cargo.push("--features", ["kmeans", ...(option ? [option] : [])].join(","));
+// The planner runs once a query, so its code is made small rather than fast. Only it: the scans
+// and reducers in the same module stay at opt-level 3.
+if (which === "coordinator") cargo.push("--config", 'profile.release.package.wcol-plan.opt-level="z"');
 /**
  * libzstd without its second decoder, which saves 3.9 KB gzipped. It is only ever used for blocks
  * with over 16 MB of their frame before them, and Parquet's pages are far smaller. The first

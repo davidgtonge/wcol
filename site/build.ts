@@ -1,7 +1,7 @@
 /**
  * Builds the project's site into site/dist (site/README.md).
  *
- *   npm run build:wasm && npm run build:browser && npm run build:site [-- --base=/wcol/]
+ *   npm run build:coordinator-wasm && npm run build:browser && npm run build:site [-- --base=/wcol/]
  */
 
 import fs from "node:fs";
@@ -42,7 +42,7 @@ function write(file: string, html: string): void {
   fs.writeFileSync(to, html.replace(/\b(href|src)="\/(?!\/)/g, `$1="${BASE}`));
 }
 
-if (!fs.existsSync(APP)) throw new Error("no dist/browser: run npm run build:wasm && npm run build:browser first");
+if (!fs.existsSync(APP)) throw new Error("no dist/browser: run npm run build:coordinator-wasm && npm run build:browser first");
 fs.rmSync(DIST, { recursive: true, force: true });
 
 const run = latestRun(path.join(ROOT, "docs/results"));

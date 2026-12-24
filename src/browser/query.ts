@@ -8,19 +8,15 @@ import { COORDINATOR_SLOT } from "../runtime/coordinator/execution-graph.ts";
 import { runQuery, type QueryHost, type QuerySource } from "../runtime/coordinator/job-flow.ts";
 import type { GraphPlan } from "../runtime/coordinator/job-replay.ts";
 import { bytesSink, runInProcess } from "../runtime/host/in-process.ts";
-import type { PoolWasm, WcolStreamWasm } from "../runtime/host/wasm-stream.ts";
+import type { WcolStreamWasm } from "../runtime/host/wasm-stream.ts";
 import { admit, planRequestFor, resultBytesFor, type BrowserProfile, type TableLocation } from "./profile.ts";
 
 /**
- * Fresh instances of the two modules, compiled once by the caller. A query never reuses an
- * instance: linear memory never shrinks, and an instance keeps a job's state after it.
+ * A fresh instance of the coordinator module, compiled once by the caller: it runs every task a
+ * node's does, so the browser downloads no other. A query never reuses an instance: linear memory
+ * never shrinks, and an instance keeps a job's state after it.
  */
-export type QueryWasm = {
-  /** The planner, the coordinator slot's tasks and the JSON answer: one instance a query. */
-  coordinator: () => Promise<WcolStreamWasm>;
-  /** Every other slot's tasks: one instance a slot, for each graph. */
-  node: () => Promise<PoolWasm>;
-};
+export type QueryWasm = () => Promise<WcolStreamWasm>;
 
 export type QueryRequest = { sql: string; table: string; location: TableLocation };
 
@@ -70,8 +66,8 @@ export async function runBrowserQuery(
   confirmDownload: (bytes: number) => Promise<boolean> = async () => true,
 ): Promise<{ text: string; stats: QueryStats }> {
   const reader = counted(source);
-  const coordinator = await wasm.coordinator();
-  let running: PoolWasm[] = [coordinator];
+  const coordinator = await wasm();
+  let running: WcolStreamWasm[] = [coordinator];
   /** What the query's sinks wrote, which it holds until it ends: its steps' rows and tables, its answer's rows. */
   let heldBytes = 0;
   let peakMemoryBytes = 0;
@@ -105,12 +101,12 @@ export async function runBrowserQuery(
     run: (graph, sources) => {
       running = [coordinator];
       let confirmed: Promise<void> | undefined;
-      // Placed as Cloudflare places them: the coordinator slot's tasks on the query's own
-      // coordinator instance (only that module has the root's steps), a node instance a slot.
+      // The coordinator slot's tasks run on the instance that planned the query, and every other
+      // slot's on one of its own, for each graph.
       return runInProcess(graph, {
         instance: async (slot) => {
           if (slot === COORDINATOR_SLOT) return coordinator;
-          const instance = await wasm.node();
+          const instance = await wasm();
           running.push(instance);
           return instance;
         },

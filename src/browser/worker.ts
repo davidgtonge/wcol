@@ -1,7 +1,7 @@
 /**
- * The query worker: WCOL's coordinator and node Wasm in one Web Worker. It compiles both
- * modules once, streamed beside this script, and runs one query at a time on fresh instances
- * of them (`runBrowserQuery`), keeping URLs' footers between queries (`footerCache`).
+ * The query worker: WCOL's coordinator Wasm in a Web Worker. It compiles the module once,
+ * streamed beside this script, and runs one query at a time on fresh instances of it
+ * (`runBrowserQuery`), keeping URLs' footers between queries (`footerCache`).
  */
 
 import { instantiateWasm } from "../runtime/host/wasm.ts";
@@ -10,25 +10,22 @@ import { browserProfile } from "./profile.ts";
 import { runBrowserQuery, type QueryWasm } from "./query.ts";
 import { blobSource, footerCache, FOOTER_CACHE_BYTES, urlSource } from "./source.ts";
 
-let modules: Promise<QueryWasm> | undefined;
+let compiled: Promise<QueryWasm> | undefined;
 const footers = footerCache(FOOTER_CACHE_BYTES);
 
 /**
- * Both modules, compiled once while they download; each query instantiates its own. A download
- * that fails is not kept: the next query tries again.
+ * The module, compiled once while it downloads; each query instantiates its own. A download that
+ * fails is not kept: the next query tries again.
  */
 function compiledWasm(): Promise<QueryWasm> {
-  modules ??= Promise.all([compile("wcol_coordinator.wasm"), compile("wcol_node.wasm")]).then(
-    ([coordinator, node]) => ({
-      coordinator: () => instantiateWasm(coordinator),
-      node: () => instantiateWasm(node),
-    }),
+  compiled ??= compile("wcol_coordinator.wasm").then(
+    (module) => () => instantiateWasm(module),
     (error: unknown) => {
-      modules = undefined;
+      compiled = undefined;
       throw error;
     },
   );
-  return modules;
+  return compiled;
 }
 
 async function compile(name: string): Promise<WebAssembly.Module> {

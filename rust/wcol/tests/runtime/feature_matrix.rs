@@ -69,9 +69,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     ("GROUP BY ALL, and ROLLUP of a BOOLEAN", &["G06", "G49"]),
     ("DISTINCT ON", &["G26"]),
-    ("a FULL JOIN's USING column named alone", &["MT77"]),
-    ("SELECT * of a JOIN", &["S107"]),
-    ("an ordinal from a * on", &["S130"]),
+    (
+        "a FULL JOIN's USING column named alone, or in a *",
+        &["MT77", "MT130"],
+    ),
     (
         "EXISTS of an aggregate, or with OFFSET or LIMIT 0",
         &["S115", "S116", "S117", "S118"],

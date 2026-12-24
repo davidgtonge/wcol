@@ -133,6 +133,9 @@ pub struct Join<'a> {
     pub on: Option<Expr<'a>>,
     /// The columns of a USING: none after [`super::qualify`], which makes them its ON.
     pub using: Vec<Ident<'a>>,
+    /// Whether it was written the other way round, a RIGHT JOIN: a `*` gives the right side's
+    /// columns first.
+    pub swapped: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -249,6 +252,17 @@ pub struct Names {
 }
 
 impl Names {
+    /// `names`, kept so too, as one: a table may have thousands.
+    pub(super) fn add_all(&self, names: &[Ident<'_>]) -> impl Iterator<Item = Ident<'_>> {
+        let mut rest = self.add(names.iter().map(|name| name.0).collect()).0;
+        let lengths: Vec<_> = names.iter().map(|name| name.0.len()).collect();
+        lengths.into_iter().map(move |length| {
+            let (name, after) = rest.split_at(length);
+            rest = after;
+            Ident(name)
+        })
+    }
+
     /// `name`, kept as long as these names are.
     pub(super) fn add(&self, name: String) -> Ident<'_> {
         if self.name.get().is_some() {
@@ -309,6 +323,9 @@ pub enum Expr<'a> {
     /// `*` without this many of its last columns, which a rewrite added ([`super::kept_rows`]):
     /// only a SELECT item.
     StarBut(usize),
+    /// `t.*`, each column of `t`: only a SELECT item, and none after [`super::qualify`], which
+    /// spells it out.
+    StarOf(Ident<'a>),
     Ident(Ident<'a>),
     /// `t.c`, a column named with its table, which planning lowers to `c`, but in a join, where
     /// it names a side's column.

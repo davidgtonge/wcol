@@ -60,7 +60,7 @@ impl Columns<'_, '_> {
             Some(Print::Plain) if all(&[Type::Text]) => Ok(Type::Text),
             Some(Print::Plain) if all(&[Type::Int, Type::Float]) => Ok(Type::Float),
             Some(Print::Plain) if values.iter().any(truth) => Err(PlanError::Unsupported(
-                "a CASE, MEDIAN or quantile of a BOOLEAN",
+                "a CASE, FILTER, MEDIAN, quantile, ROLLUP or CUBE of a BOOLEAN",
             )),
             Some(Print::Plain) | None => Err(PlanError::Unsupported("CASE of values of two types")),
             Some(_) if one_print && values.iter().all(stored) => Ok(Type::Int),

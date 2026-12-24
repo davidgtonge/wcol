@@ -71,11 +71,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "a NULL selected, or a constant without FROM",
         &["T12", "S19", "S255", "J30"],
     ),
-    (
-        "GROUP BY ALL, GROUPING SETS, ROLLUP and CUBE",
-        &["G06", "G21", "G22", "G23"],
-    ),
+    ("GROUP BY ALL, and ROLLUP of a BOOLEAN", &["G06", "G49"]),
     ("DISTINCT ON", &["G26"]),
+    ("a FULL JOIN's USING column named alone", &["MT77"]),
     ("SELECT * of a JOIN", &["S107"]),
     ("an ordinal from a * on", &["S130"]),
     (

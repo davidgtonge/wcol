@@ -17,6 +17,7 @@ mod constants;
 mod cut;
 mod fold;
 mod fuse;
+mod grouping_sets;
 mod inline;
 mod kept_rows;
 mod lexer;

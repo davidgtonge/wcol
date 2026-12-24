@@ -2,6 +2,7 @@
 
 use super::columns::find_column;
 use super::{window, Column, Columns, OutputItem, OutputSource};
+use crate::plan::sql_parser::grouping_sets::is_grouping;
 use crate::plan::sql_parser::{
     AggFn, BinOp, Expr, Fraction, Ident, Quantile, QuantileAs, QuantileOf, SelectItem,
 };
@@ -126,7 +127,11 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
         }
         Expr::Call { name, args } => {
             let args: Vec<String> = args.iter().map(output_name).collect();
-            format!("{}({})", name.0.to_ascii_lowercase(), args.join(", "))
+            let name = match is_grouping(*name) {
+                true => "GROUPING".to_string(),
+                false => name.0.to_ascii_lowercase(),
+            };
+            format!("{name}({})", args.join(", "))
         }
         _ => "?column?".to_string(),
     }

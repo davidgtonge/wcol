@@ -8,6 +8,7 @@ use super::plan::output_name;
 use super::quantiles::has_quantile;
 use super::walk::{exprs, visit_mut};
 use super::{Expr, Ident, JoinKind, Names, PlanError, SelectItem, Source, TableShape, Written};
+use wcol_predicate::CmpOp;
 
 /// The names of a table's or query's columns: `None` where they are not known.
 type Columns<'t> = Option<Vec<Ident<'t>>>;
@@ -89,21 +90,29 @@ fn qualify_in<'a: 't, 't>(
     if let Some(expr) = &mut query.where_ {
         naming.name(expr, &[], false)?;
     }
-    let spelled_out = joined || exprs(query).into_iter().any(has_quantile);
+    let sets = !query.sets.is_empty();
+    let spelled_out = joined || sets || exprs(query).into_iter().any(has_quantile);
     for expr in &mut query.group_by {
         naming.name(expr, &aliases, false)?;
-        // A key that no table has a column of is the item of its name, which the rewrites of a
-        // JOIN, and of quantiles, could not tell from a column.
+        // A key of a JOIN, of one of several sets or beside a quantile, that no table has a column
+        // of is the item of its name, which their rewrites could not tell from a column.
         let known = scope.sides.iter().all(|side| side.columns.is_some());
-        let Expr::Ident(name) = *expr else { continue };
-        if spelled_out && known && side_of(&scope, name)?.is_none() {
+        if let (Expr::Int(at), true) = (&*expr, sets) {
+            let item = usize::try_from(*at).ok().and_then(|at| at.checked_sub(1));
+            let item = item.and_then(|at| query.select.get(at));
+            let past = PlanError::Invalid("GROUP BY a position that SELECT does not have");
+            *expr = item.ok_or(past)?.expr.clone();
+        } else if let (Expr::Ident(name), true, true) = (&*expr, known, spelled_out) {
+            if side_of(&scope, *name)?.is_some() {
+                continue;
+            }
             let of_name = |(_, item): &(i64, &SelectItem<'a>)| {
-                item.alias.is_some_and(|alias| same_name(alias, name))
+                item.alias.is_some_and(|alias| same_name(alias, *name))
             };
             if let Some((at, item)) = (1..).zip(&query.select).find(of_name) {
-                // A whole number is a position there.
                 *expr = match item.expr {
-                    Expr::Int(_) => Expr::Int(at),
+                    // Of one set, a whole number would be a position.
+                    Expr::Int(_) if !sets => Expr::Int(at),
                     _ => item.expr.clone(),
                 };
             }
@@ -184,6 +193,13 @@ fn sides<'a: 't, 't>(
                 joined: true,
                 outer,
             };
+            for column in std::mem::take(&mut join.using) {
+                let equal = joined_by(&mut scope.sides, kept, column, join.kind)?;
+                join.on = Some(match join.on.take() {
+                    Some(on) => Expr::And(Box::new(on), Box::new(equal)),
+                    None => equal,
+                });
+            }
             if let Some(on) = &mut join.on {
                 let naming = Naming {
                     scope: &scope,
@@ -199,6 +215,50 @@ fn sides<'a: 't, 't>(
         }
     };
     Ok(vec![side])
+}
+
+/// The equality that `USING (column)` is of a JOIN of `sides`, the first `left` of them its left
+/// ones. Its column is then the left side's alone where it is named without a table: a FULL JOIN's
+/// is either's, so there it must be named with one.
+fn joined_by<'a: 't, 't>(
+    sides: &mut [Side<'a, 't>],
+    left: usize,
+    column: Ident<'a>,
+    kind: JoinKind,
+) -> Result<Expr<'a>, PlanError> {
+    let (left, right) = sides.split_at_mut(left);
+    let of = |sides: &[Side<'a, 't>]| {
+        let has = |side: &&Side<'a, 't>| match &side.columns {
+            Some(columns) => columns.iter().any(|name| same_name(*name, column)),
+            None => true,
+        };
+        let mut having = sides.iter().filter(has);
+        match (having.next(), having.next()) {
+            (
+                Some(Side {
+                    name: Some(table), ..
+                }),
+                None,
+            ) => Ok(Box::new(Expr::Qualified {
+                table: *table,
+                column,
+            })),
+            _ => Err(PlanError::Invalid(
+                "USING a column that not just one table on each side of its JOIN has",
+            )),
+        }
+    };
+    let equal = Expr::Compare {
+        op: CmpOp::Eq,
+        left: of(left)?,
+        right: of(right)?,
+    };
+    if kind != JoinKind::Full {
+        for columns in right.iter_mut().filter_map(|side| side.columns.as_mut()) {
+            columns.retain(|name| !same_name(*name, column));
+        }
+    }
+    Ok(equal)
 }
 
 /// What names the columns of a query's expressions.

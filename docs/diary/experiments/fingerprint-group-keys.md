@@ -1,0 +1,47 @@
+# Grouping a long text key by its fingerprint
+
+> **Open** (draft, awaiting review) · [PR #367](https://github.com/davidgtonge/wcol/pull/367)
+
+## Hypothesis
+
+`SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC LIMIT 10` (Q33, and Q34 with a constant key) moves 8.5 GB of URL text through the group tables, and their spill, to print ten URLs. On ClickBench's 2 GB machine the two take 73 of WCOL's 302 seconds, about 36 s each, where reading the column alone takes 10 s (Q20). Grouping by a fixed 16-byte stand-in for the text, and reading the text only for the groups printed, should remove most of the gap to the read.
+
+The file gives no shortcut: 217 of its 226 row groups store URL as plain text, having given up their dictionary after about 1 MB, so the file's own dictionary ids cannot stand in for the text.
+
+## What was tried & results
+
+All on full hits, a 6-core Ryzen 5 3600 that other work shares, so the ratios hold better than the seconds.
+
+- **Sizing with a stand-in, before any code.** `GROUP BY URLHash` with `COUNT(*)` and `MIN(WatchID)`, reading the length of URL so that the column is still read: 21.0 s against Q33's 34.2 s at 2 threads in a 2 GiB cgroup, with no spill where Q33 wrote 1.36 GB, and 23.2 s of CPU time against 39.7 s.
+- **Two graphs, as a late read's ([PR #367](https://github.com/davidgtonge/wcol/pull/367)).** The scan computes the text's 128-bit xxh3 as two integer columns, hashing each text once. The aggregate groups by those, with the query's counts and the group's least row id, and the root picks `OFFSET + LIMIT + 1` groups. A second graph reads the text back for the winners' row ids, and its root orders those few rows as the one graph would. Against main `c33e36ca`, a scan for each thread:
+
+  | | main | branch |
+  |---|---|---|
+  | **2 threads, 2 GiB limit** | | |
+  | Q33 | 29.8 s | 10.3 s |
+  | Q34 | 28.6 s | 10.3 s |
+  | Q12 (SearchPhrase) | 3.42 s | 1.75 s |
+  | `GROUP BY Title`, top 10 | 13.4 s | 8.7 s |
+  | Q36 | 126 ms | 110 ms |
+  | Q37 | 72 ms | 72 ms |
+  | **12 threads, no limit** | | |
+  | Q33 | 5.23 s | 3.15 s |
+  | Q34 | 5.73 s | 2.99 s |
+  | Q12 | 753 ms | 582 ms |
+  | Q37 | 56 ms | 66 ms |
+
+  Q33's CPU time at 2 threads fell from 41.2 to 20.5 s. About two thirds of what is left is the scan: reading, unpacking and hashing the text.
+- **Ties at the cut.** The first graph cannot order tied groups by text, as the one graph does. It picks one group past the cut, and where that one ties with the last taken, the query runs as its one graph after all. That spends the first graph for nothing, so the rule keeps to queries whose cut is unlikely to tie:
+  - `ORDER BY c LIMIT 10`, ascending, always ties among the groups counted once: left to the one graph.
+  - Q38 takes ranks 1001 to 1010 of ten thousand groups, and its cut tied: 60 to 90 ms became 118 ms. So the rule takes at most 100 groups.
+- **A key of few values.** `GROUP BY MobilePhoneModel` went from 193 to 338 ms: scans group a small dictionary's rows by its ids, which costs less than their fingerprints. The planner's `few_valued_key` leaves such keys to the one graph (195 against 199 ms with it).
+- **Rows a filter drops are not hashed.** The fingerprint kernel hashes only the rows the scan's selection keeps, as Q36 and Q37 keep few of the rows in their row groups.
+
+Not built:
+
+- **An exact two-pass count** (count 64-bit hashes, then count the real text for the candidate hashes alone). The stand-in for its first pass alone took 17.0 s against the fingerprint stand-in's 21.0 s for the whole answer, so it would land near 27 to 35 s on the 2 GB machine, little better than today.
+- **A dictionary file beside the data**, written once. It is what lets engines that load the data answer in under 2 s, and it is a load step, which WCOL does not have.
+
+## Decision
+
+Open. The trade to accept is exactness: two different texts with one fingerprint would be counted as one group, a chance of about 5 in 10²⁵ among the 18.3 million URLs of hits. `docs/sql.md` states it.

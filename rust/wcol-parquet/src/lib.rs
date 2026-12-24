@@ -901,7 +901,7 @@ impl Scanner {
     /// Order the batch rule's columns by [`fill_rank`], then as planned.
     fn order_columns(&mut self) {
         let (plans, outputs) = (&self.plans, &self.outputs);
-        let rank = |k: usize| fill_rank(!plans[k].preds.is_empty(), outputs[k].holds_bytes());
+        let rank = |k: usize| fill_rank(&plans[k], &outputs[k]);
         self.order.clear();
         for r in 0..4 {
             self.order
@@ -1364,8 +1364,8 @@ impl Scanner {
 /// them read only the rows they keep: numbers, which reach every row, then byte arrays; then the
 /// other byte arrays, which may cut the batch short, before the numbers, which must reach what
 /// is left of it. A column that reads past the batch keeps those rows for the next.
-fn fill_rank(filtered: bool, bytes: bool) -> u8 {
-    match (filtered, bytes) {
+fn fill_rank(plan: &ColumnPlan, output: &Output) -> u8 {
+    match (!plan.preds.is_empty(), output.holds_bytes()) {
         (true, false) => 0,
         (true, true) => 1,
         (false, true) => 2,

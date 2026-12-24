@@ -24,10 +24,11 @@ use std::ops::Range;
 
 use crate::arena::{Arena, TooLarge};
 use crate::codec::Decompressor;
-use crate::dispatch::{consume_dict, consume_plain_bytes, consume_plain_ints};
+use crate::dispatch::{consume_dict, consume_plain_bytes, consume_plain_ints, FusedRead};
 use crate::encoding::{plain_bools, Encoding, Physical};
 use crate::footer;
 use crate::page::{self, ColumnType, DataPage, Kind, Out};
+use crate::predicate::{and_preds_bytes, and_preds_floats, and_preds_ints, ByteValues};
 use crate::selection::Selection;
 use crate::state::{ColumnPlan, PageKernel};
 use crate::{zeroed, Error, Malformed};
@@ -473,6 +474,12 @@ impl Output {
                 }
             }
         }
+    }
+
+    /// Whether no row of its batch has been read: rows read fix the batch's mode; rows only
+    /// passed over do not.
+    fn unread(&self) -> bool {
+        self.rows == self.passed
     }
 
     fn is_lent_bytes(&self) -> bool {
@@ -1101,35 +1108,56 @@ impl ChunkReader {
         out: &mut Output,
         cx: &mut Context<'_>,
     ) -> Result<usize, Problem> {
+        if page.mode == Mode::Ids && out.ids.is_empty() {
+            return Err(Problem::UndeclaredIds);
+        }
+        if !self.join(page.mode, out, cx) {
+            return Ok(0);
+        }
+        let read = match page.kernel {
+            PageKernel::Materialize => self.materialize(&mut page, rows, out, cx),
+            _ => self.filter(&mut page, rows, out, cx),
+        };
+        self.phase = Phase::Reading(page);
+        match read? {
+            // Only byte arrays stop before a row: one that does not fit an empty region never
+            // will.
+            0 if out.rows == 0 => Err(Problem::ValueTooLong),
+            read => Ok(read),
+        }
+    }
+
+    /// Its dictionary's entries, for a page of ids.
+    fn entries<'d>(&self, dictionaries: &'d Dictionaries) -> Entries<'d> {
+        self.dictionary(dictionaries)
+            .expect("`DataPage::new` refuses a dictionary-encoded page without one")
+    }
+
+    /// Settle the mode `out`'s batch goes on in, on reaching a page of `page`'s, and say whether
+    /// the batch can take the page's rows.
+    fn join(&self, page: Mode, out: &mut Output, cx: &mut Context<'_>) -> bool {
+        if out.unread() {
+            out.mode = page;
+        }
         let Output {
             present,
             mode,
             values,
             ids,
             rows: filled,
-            passed,
+            ..
         } = out;
-        // Rows read so far fix the batch's mode; rows only passed over do not.
-        let (filled, fresh) = (*filled, *filled == *passed);
-        if page.mode == Mode::Ids && ids.is_empty() {
-            return Err(Problem::UndeclaredIds);
-        }
-        let entries = || {
-            self.dictionary(cx.dictionaries)
-                .expect("`DataPage::new` refuses a dictionary-encoded page without one")
-        };
-        if fresh {
-            *mode = page.mode;
-        }
-        match (*mode, page.mode, &mut *values) {
+        let filled = *filled;
+        match (*mode, page, &mut *values) {
             (now, next, _) if now == next => {}
             // A batch's byte arrays are all ids or all values, as its first page gives.
-            (_, _, Values::Bytes { .. }) => return Ok(0),
+            (_, _, Values::Bytes { .. }) => return false,
             // Numbers go on in values: the ids read so far become values. A column only
             // filtered keeps none, and its filter kernel writes no ids to resolve.
             (Mode::Ids, _, values) => {
                 if cx.plan.materialize {
-                    resolve((&ids[..filled], &present[..filled]), entries(), values, 0);
+                    let read = (&ids[..filled], &present[..filled]);
+                    resolve(read, self.entries(cx.dictionaries), values, 0);
                     if let Some(c) = cx.counters.as_mut() {
                         c.value_bytes += number_bytes(values, filled);
                     }
@@ -1139,79 +1167,108 @@ impl ChunkReader {
             // A page of ids in a batch of values is resolved as it is read.
             (Mode::Values, ..) => {}
         }
-        let accept = self.dictionary.map(|d| cx.dictionaries.accept(d));
+        true
+    }
+
+    /// Read up to `rows` rows through the page's fused kernel, which marks the selection as it
+    /// reads and keeps no value but a dictionary id.
+    fn filter(
+        &self,
+        page: &mut Page,
+        rows: usize,
+        out: &mut Output,
+        cx: &mut Context<'_>,
+    ) -> Result<usize, Problem> {
+        let Output {
+            present,
+            mode,
+            values,
+            ids,
+            rows: filled,
+            ..
+        } = out;
+        let filled = *filled;
+        let bytes = self.page(cx.arena).expect("a column's page is in its slot");
+        let present = &mut present[filled..filled + rows];
+        let fused = FusedRead {
+            page: &mut page.reader,
+            bytes: &bytes[..page.size],
+            present,
+            row_base: filled,
+            mask: cx.selection.as_deref_mut(),
+            counters: cx.counters.as_deref_mut(),
+        };
+        let read = match page.kernel {
+            PageKernel::PlainInt32 { lo, hi } => {
+                consume_plain_ints(fused, |v| in_range(lo, hi, i32::from_le_bytes(v)))?
+            }
+            PageKernel::PlainInt64 { lo, hi } => {
+                consume_plain_ints(fused, |v| in_range(lo, hi, i64::from_le_bytes(v)))?
+            }
+            PageKernel::DictFilter => {
+                let dictionary = self.dictionary;
+                let accept = dictionary.expect("dictionary kernel without a dictionary");
+                // Only a page of ids has room for them: `UndeclaredIds`, before any read.
+                let ids = cx.plan.materialize.then(|| &mut ids[filled..]);
+                consume_dict(fused, ids, cx.dictionaries.accept(accept))?
+            }
+            PageKernel::PlainBytes => {
+                let read = consume_plain_bytes(fused, &cx.plan.preds)?;
+                // The rows' values are not kept, but they are rows of a packed output: they
+                // get empty values, so that every row has its offsets for packing, filtering
+                // and keeping to go on from.
+                if let Values::Bytes {
+                    offsets,
+                    used,
+                    lent,
+                    ..
+                } = values
+                {
+                    debug_assert!(!*lent, "a column only filtered is never lent");
+                    offsets[filled + 1..=filled + read].fill(*used as u32);
+                }
+                read
+            }
+            PageKernel::Materialize => unreachable!("not a fused kernel"),
+        };
+        // A page of ids in a batch of numbers' values: the ids kept become values, as the
+        // read path resolves them.
+        if page.kernel == PageKernel::DictFilter && cx.plan.materialize && *mode == Mode::Values {
+            let read_ids = (&ids[filled..filled + read], &present[..read]);
+            resolve(read_ids, self.entries(cx.dictionaries), values, filled);
+            if let Some(c) = cx.counters.as_mut() {
+                c.value_bytes += number_bytes(values, read);
+            }
+        }
+        Ok(read)
+    }
+
+    /// Read up to `rows` rows as the batch's mode gives them, ids or values, and test the values
+    /// by the column's predicates.
+    fn materialize(
+        &self,
+        page: &mut Page,
+        rows: usize,
+        out: &mut Output,
+        cx: &mut Context<'_>,
+    ) -> Result<usize, Problem> {
+        let fresh = out.unread();
+        let Output {
+            present,
+            mode,
+            values,
+            ids,
+            rows: filled,
+            ..
+        } = out;
+        let (filled, mode) = (*filled, *mode);
         let room = cx
             .arena
             .page_mut(self.slot)
             .expect("a column's page is in its slot");
         let (bytes, previous) = room.split_at_mut(page.size);
         let present = &mut present[filled..filled + rows];
-        if page.kernel != PageKernel::Materialize {
-            let (reader, selection) = (&mut page.reader, cx.selection.as_deref_mut());
-            let counters = cx.counters.as_deref_mut();
-            let read = match page.kernel {
-                PageKernel::PlainInt32 { lo, hi } => {
-                    let pass = |v| in_range(lo, hi, i32::from_le_bytes(v));
-                    consume_plain_ints(reader, bytes, present, filled, selection, pass, counters)?
-                }
-                PageKernel::PlainInt64 { lo, hi } => {
-                    let pass = |v| in_range(lo, hi, i64::from_le_bytes(v));
-                    consume_plain_ints(reader, bytes, present, filled, selection, pass, counters)?
-                }
-                PageKernel::DictFilter => consume_dict(
-                    reader,
-                    bytes,
-                    present,
-                    filled,
-                    selection,
-                    // Only a page of ids has room for them: `UndeclaredIds` above.
-                    cx.plan.materialize.then(|| &mut ids[filled..]),
-                    accept.expect("dictionary kernel without a dictionary"),
-                    counters,
-                )?,
-                PageKernel::PlainBytes => {
-                    let preds = &cx.plan.preds;
-                    let read = consume_plain_bytes(
-                        reader, bytes, present, filled, selection, preds, counters,
-                    )?;
-                    // The rows' values are not kept, but they are rows of a packed output: they
-                    // get empty values, so that every row has its offsets for packing, filtering
-                    // and keeping to go on from.
-                    if let Values::Bytes {
-                        offsets,
-                        used,
-                        lent,
-                        ..
-                    } = values
-                    {
-                        debug_assert!(!*lent, "a column only filtered is never lent");
-                        offsets[filled + 1..=filled + read].fill(*used as u32);
-                    }
-                    read
-                }
-                PageKernel::Materialize => unreachable!("not a fused kernel"),
-            };
-            // A page of ids in a batch of numbers' values: the ids kept become values, as the
-            // read path resolves them.
-            if page.kernel == PageKernel::DictFilter && cx.plan.materialize && *mode == Mode::Values
-            {
-                resolve(
-                    (&ids[filled..filled + read], &present[..read]),
-                    entries(),
-                    values,
-                    filled,
-                );
-                if let Some(c) = cx.counters.as_mut() {
-                    c.value_bytes += number_bytes(values, read);
-                }
-            }
-            self.phase = Phase::Reading(page);
-            return match read {
-                0 if filled == 0 => Err(Problem::ValueTooLong),
-                read => Ok(read),
-            };
-        }
-        let read = match (*mode, &mut *values) {
+        let read = match (mode, &mut *values) {
             (Mode::Ids, _) => page
                 .reader
                 .read(bytes, present, Out::Ids(&mut ids[filled..])),
@@ -1221,7 +1278,7 @@ impl ChunkReader {
                     .read(bytes, present, Out::Ids(ids))
                     .inspect(|&read| {
                         let read = (&ids[..read], &present[..read]);
-                        resolve(read, entries(), values, filled);
+                        resolve(read, self.entries(cx.dictionaries), values, filled);
                     })
             }
             // Ends are written from `offsets[1]`, after the leading 0. PLAIN pages lend
@@ -1285,73 +1342,61 @@ impl ChunkReader {
                 };
                 page.reader.read(bytes, present, out)
             }
-        };
-        self.phase = Phase::Reading(page);
-        let read = match read? {
-            // Only byte arrays stop before a row: one that does not fit an empty region never
-            // will.
-            0 if filled == 0 => return Err(Problem::ValueTooLong),
-            read => read,
-        };
-        if let Some(c) = cx.counters.as_mut().filter(|_| *mode == Mode::Values) {
+        }?;
+        if let Some(c) = cx.counters.as_mut().filter(|_| mode == Mode::Values) {
             c.value_bytes += number_bytes(values, read);
         }
         if !cx.plan.preds.is_empty() {
-            if let Some(mask) = cx.selection.as_mut() {
-                match values {
-                    Values::Ints(v) => crate::predicate::and_preds_ints(
-                        mask,
-                        filled,
-                        v.view().slice(filled..filled + read),
-                        &present[..read],
-                        &cx.plan.preds,
-                    ),
-                    Values::Floats(v) => crate::predicate::and_preds_floats(
-                        mask,
-                        filled,
-                        v.view().slice(filled..filled + read),
-                        &present[..read],
-                        &cx.plan.preds,
-                    ),
-                    Values::Bytes {
-                        offsets,
-                        lengths,
-                        lent,
-                        ..
-                    } => {
-                        if *lent {
-                            crate::predicate::and_preds_bytes(
-                                mask,
-                                filled,
-                                read,
-                                offsets,
-                                Some(lengths),
-                                bytes,
-                                &present[..read],
-                                &cx.plan.preds,
-                            );
-                        } else {
-                            crate::predicate::and_preds_bytes(
-                                mask,
-                                filled,
-                                read,
-                                offsets,
-                                None,
-                                cx.strings,
-                                &present[..read],
-                                &cx.plan.preds,
-                            );
-                        }
-                    }
+            self.test_values(read, out, cx);
+        }
+        Ok(read)
+    }
+
+    /// Drop from the selection the rows whose values fail the column's predicates, of the
+    /// `read` rows just read to the end of `out`: a page that no fused kernel filters is tested
+    /// in the values read from it.
+    fn test_values(&self, read: usize, out: &Output, cx: &mut Context<'_>) {
+        let (filled, preds) = (out.rows, cx.plan.preds.as_slice());
+        if let Some(mask) = cx.selection.as_mut() {
+            let present = &out.present[filled..filled + read];
+            match &out.values {
+                Values::Ints(v) => {
+                    let values = v.view().slice(filled..filled + read);
+                    and_preds_ints(mask, filled, values, present, preds)
                 }
-            }
-            if !cx.plan.materialize {
-                if let Some(c) = cx.counters.as_mut() {
-                    c.filter_only_materialized_bytes += value_bytes(values, filled, read);
+                Values::Floats(v) => {
+                    let values = v.view().slice(filled..filled + read);
+                    and_preds_floats(mask, filled, values, present, preds)
+                }
+                Values::Bytes {
+                    offsets,
+                    lengths,
+                    lent,
+                    ..
+                } => {
+                    // Lent values are where the page holds them; packed ones in the column's
+                    // string region.
+                    let values = match *lent {
+                        true => ByteValues {
+                            offsets,
+                            lengths: Some(lengths),
+                            bytes: self.page(cx.arena).expect("a column's page is in its slot"),
+                        },
+                        false => ByteValues {
+                            offsets,
+                            lengths: None,
+                            bytes: cx.strings,
+                        },
+                    };
+                    and_preds_bytes(mask, filled, values, present, preds)
                 }
             }
         }
-        Ok(read)
+        if !cx.plan.materialize {
+            if let Some(c) = cx.counters.as_mut() {
+                c.filter_only_materialized_bytes += value_bytes(&out.values, filled, read);
+            }
+        }
     }
 }
 

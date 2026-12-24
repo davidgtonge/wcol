@@ -9,17 +9,31 @@ use crate::selection::Selection;
 use crate::Counters;
 use crate::Malformed;
 
+/// What every fused kernel takes of a read: the page and its bytes, whether each row read is
+/// present, and where the rows are marked. Row `r` of the read is row `row_base + r` of `mask`.
+pub struct FusedRead<'a> {
+    pub page: &'a mut DataPage,
+    pub bytes: &'a [u8],
+    pub present: &'a mut [u8],
+    pub row_base: usize,
+    pub mask: Option<&'a mut Selection>,
+    pub counters: Option<&'a mut Counters>,
+}
+
 /// PLAIN integers of `W` bytes, tested by `pass` where they lie in the page → mask, a word of rows
 /// at a time.
 pub fn consume_plain_ints<const W: usize>(
-    page: &mut DataPage,
-    bytes: &[u8],
-    present: &mut [u8],
-    row_base: usize,
-    mut mask: Option<&mut Selection>,
+    read: FusedRead<'_>,
     pass: impl Fn([u8; W]) -> bool,
-    counters: Option<&mut Counters>,
 ) -> Result<usize, Malformed> {
+    let FusedRead {
+        page,
+        bytes,
+        present,
+        row_base,
+        mut mask,
+        counters,
+    } = read;
     let read = page.consume_plain_ints(bytes, present, pass, |row, passed, rows| {
         if let Some(mask) = mask.as_mut() {
             mask::and_bits(&mut mask.words, row_base + row, passed, rows);
@@ -32,18 +46,20 @@ pub fn consume_plain_ints<const W: usize>(
 }
 
 /// Dictionary ids → acceptance lookup → mask. Repeat runs update a range; packed ids a word.
-// Each argument is a separate buffer the decode loop reads or writes; a struct would only rename them.
-#[allow(clippy::too_many_arguments)]
+/// The ids go to `ids` too, when the column keeps them.
 pub fn consume_dict(
-    page: &mut DataPage,
-    bytes: &[u8],
-    present: &mut [u8],
-    row_base: usize,
-    mut mask: Option<&mut Selection>,
+    read: FusedRead<'_>,
     mut ids: Option<&mut [u32]>,
     accept: &[u8],
-    mut counters: Option<&mut Counters>,
 ) -> Result<usize, Malformed> {
+    let FusedRead {
+        page,
+        bytes,
+        present,
+        row_base,
+        mut mask,
+        mut counters,
+    } = read;
     let mut scratch = [0u32; 32];
     page.consume_dict(bytes, present, &mut scratch, |op| match op {
         crate::page::DictEmit::Run { row, id, count } => {
@@ -79,14 +95,17 @@ pub fn consume_dict(
 
 /// Borrowed PLAIN BYTE_ARRAY slices → text predicates → mask. Does not copy into the string buffer.
 pub fn consume_plain_bytes(
-    page: &mut DataPage,
-    bytes: &[u8],
-    present: &mut [u8],
-    row_base: usize,
-    mut mask: Option<&mut Selection>,
+    read: FusedRead<'_>,
     preds: &[wcol_predicate::CompiledPredicate],
-    mut counters: Option<&mut Counters>,
 ) -> Result<usize, Malformed> {
+    let FusedRead {
+        page,
+        bytes,
+        present,
+        row_base,
+        mut mask,
+        mut counters,
+    } = read;
     use wcol_predicate::text::{LikeMatcher, TextPred};
     use wcol_predicate::CompiledPredicate;
     let mut searched = |slice: Option<&[u8]>| {
@@ -150,16 +169,15 @@ mod tests {
         let mut counters = Counters::default();
         // The page's rows are the batch's from the fifth on, and its last read is cut short.
         for start in [5, 45] {
-            consume_plain_ints(
-                &mut page,
-                &bytes,
-                &mut present,
-                start,
-                Some(&mut mask),
-                |v| (30..=64).contains(&i32::from_le_bytes(v)),
-                Some(&mut counters),
-            )
-            .unwrap();
+            let read = FusedRead {
+                page: &mut page,
+                bytes: &bytes,
+                present: &mut present,
+                row_base: start,
+                mask: Some(&mut mask),
+                counters: Some(&mut counters),
+            };
+            consume_plain_ints(read, |v| (30..=64).contains(&i32::from_le_bytes(v))).unwrap();
         }
         let mut kept = Vec::new();
         wcol_data::mask::for_each_set(&mask.words, |row| kept.push(row));

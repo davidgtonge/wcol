@@ -17,13 +17,13 @@ import { attemptKey, forgetWork, nextUnit, registerWork } from "../../../src/run
 import { coloOnce } from "../colo.ts";
 import { FOOTER_READS, planNext, type Prepared, readSources, writtenFooter } from "./plan.ts";
 import { exportSink } from "../../../src/runtime/host/hive-upload-sink.ts";
-import { createInProcessRemote, type TaskSink } from "../../../src/runtime/host/in-process.ts";
+import { createInProcessRemote, type TaskSink } from "../../../src/runtime/coordinator/in-process.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { sinkTarget } from "./iceberg-append.ts";
 import { r2BindingSession } from "../r2.ts";
 import { type GraphJobContext, type GraphJobRecord, type LiveAttempt, toTaskSource } from "./record.ts";
 import { liveGraph } from "./live.ts";
-import { takesEdges } from "../../../src/runtime/coordinator/execution-graph.ts";
+import { takesEdges } from "../../../src/runtime/execution-graph.ts";
 import { type AttemptReport, writeAttemptTiming } from "./attempt-timing.ts";
 import { runKMeansModel } from "./kmeans.ts";
 import { abortAttempt, createNodeRemote } from "./node-remote.ts";

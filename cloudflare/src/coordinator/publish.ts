@@ -7,7 +7,7 @@
  * An append to an Iceberg table publishes by a commit to its catalog instead
  * (`iceberg-append.ts`).
  */
-import type { OutputLayout } from "../../../src/runtime/coordinator/execution-graph.ts";
+import type { OutputLayout } from "../../../src/runtime/execution-graph.ts";
 import type { ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 import { r2Bucket } from "../node/node.ts";

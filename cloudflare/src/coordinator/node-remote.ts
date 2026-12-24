@@ -5,7 +5,7 @@
  * prepared with `prepareReducer`, its output streamed back, or uploaded as Parquet.
  */
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
-import { COORDINATOR_SLOT, isHashReducer } from "../../../src/runtime/coordinator/execution-graph.ts";
+import { COORDINATOR_SLOT, isHashReducer } from "../../../src/runtime/execution-graph.ts";
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import {
   type GraphRemote,

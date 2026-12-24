@@ -4,7 +4,7 @@
  */
 import { createHostBytes } from "../../../src/runtime/host/host-bytes.ts";
 import { createScanEdges } from "../../../src/runtime/host/scan-edges.ts";
-import { portCount } from "../../../src/runtime/coordinator/run-graph.ts";
+import { portCount } from "../../../src/runtime/execution-graph.ts";
 import { drainReadable } from "../../../src/runtime/host/ports/rpc.ts";
 import { createPoolInputLatch, type PoolInputLatch } from "../../../src/runtime/host/pool-streams.ts";
 import { EDGE_READ_AHEAD, portBytes } from "../../../src/runtime/host/port-budget.ts";

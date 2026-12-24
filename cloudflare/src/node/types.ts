@@ -61,7 +61,7 @@ export type RunParquetShardParams = RunTaskParams & {
   /** R2 binding name for the output bucket; empty uses `OUTPUT`. */
   outputBucket: string;
   /** The plan's output layout: `hive` splits the task's rows by `partitionBy` values. */
-  layout: import("../../../src/runtime/coordinator/execution-graph.ts").OutputLayout;
+  layout: import("../../../src/runtime/execution-graph.ts").OutputLayout;
 };
 
 export type RunConcatTaskParams = {
@@ -109,7 +109,7 @@ export type PreparedOutput =
       objectKey: string;
       /** R2 binding name for the output bucket; empty uses `OUTPUT`. */
       outputBucket: string;
-      layout: import("../../../src/runtime/coordinator/execution-graph.ts").OutputLayout;
+      layout: import("../../../src/runtime/execution-graph.ts").OutputLayout;
       exportProgram?: Uint8Array;
     };
 

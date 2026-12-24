@@ -8,7 +8,7 @@ import {
   WIRE_TAG_EXECUTION_GRAPH_V1,
   WIRE_TAG_EXECUTION_GRAPH_V2,
   WIRE_TAG_FOOTER_ROWS,
-} from "../src/runtime/coordinator/execution-graph.ts";
+} from "../src/runtime/execution-graph.ts";
 
 describe("execution graph wire", () => {
   it("decodes footer rows tag 0", () => {

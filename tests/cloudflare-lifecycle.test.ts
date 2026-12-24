@@ -16,7 +16,7 @@ import {
   touchNodeLease,
 } from "../cloudflare/src/node/session.ts";
 import type { HashIngressHolder } from "../cloudflare/src/node/types.ts";
-import { WIRE_TAG_FOOTER_ROWS } from "../src/runtime/coordinator/execution-graph.ts";
+import { WIRE_TAG_FOOTER_ROWS } from "../src/runtime/execution-graph.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 
 describe("node execution lease", () => {

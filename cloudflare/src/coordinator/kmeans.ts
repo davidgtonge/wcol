@@ -1,6 +1,6 @@
 /** CREATE MODEL: K-means over resident scan partitions, checkpointed per round. */
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
-import { COORDINATOR_SLOT } from "../../../src/runtime/coordinator/execution-graph.ts";
+import { COORDINATOR_SLOT } from "../../../src/runtime/execution-graph.ts";
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { graphNodeStub } from "../node/node.ts";
 import type { Prepared } from "./plan.ts";

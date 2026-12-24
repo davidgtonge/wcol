@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import {
   decodeExecutionPlanWire,
   WIRE_TAG_EXECUTION_GRAPH_V3,
-} from "../src/runtime/coordinator/execution-graph.ts";
+} from "../src/runtime/execution-graph.ts";
 
 describe("output plan wire v3", () => {
   it("decodes output plan and concat finaliser trailer", () => {

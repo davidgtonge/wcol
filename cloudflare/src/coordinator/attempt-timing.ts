@@ -1,5 +1,5 @@
 /** The attempt report and its `timing.json`: stage spans, reducer records and usage. */
-import { isHashReducer } from "../../../src/runtime/coordinator/execution-graph.ts";
+import { isHashReducer } from "../../../src/runtime/execution-graph.ts";
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import { type GraphTiming } from "../../../src/runtime/coordinator/run-graph.ts";
 import {

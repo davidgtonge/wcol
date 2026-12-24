@@ -4,7 +4,7 @@
  */
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
-import { COORDINATOR_SLOT, type ExecutionEdge } from "../src/runtime/coordinator/execution-graph.ts";
+import { COORDINATOR_SLOT, type ExecutionEdge } from "../src/runtime/execution-graph.ts";
 import type { GraphPlan } from "../src/runtime/coordinator/job-replay.ts";
 import { graphShape } from "../src/runtime/coordinator/run-graph.ts";
 

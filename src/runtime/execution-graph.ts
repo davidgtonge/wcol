@@ -1,6 +1,5 @@
 /** Immutable execution graph from Rust `encode_execution_plan_wire`. */
 
-import type { TaskWork } from "./unit-claims.ts";
 
 /** A footer-only answer: its one row, as the row frames a root task sends. */
 export const WIRE_TAG_FOOTER_ROWS = 0;
@@ -45,6 +44,14 @@ export type EdgeTransport = "in_process" | "do_rpc_wcs" | "do_fetch_wcs" | "colo
 
 /** Task wire: a task without run-time work carries this group. */
 const NO_WORK_GROUP = 0xffff_ffff;
+
+/** A scan's planned queue of units (`coordinator/unit-claims.ts`). */
+export type TaskWork = { readonly group: number; readonly ownUnits: readonly number[] };
+
+/** The output ports of a task whose edges go to `destinations`: a partition's id is its port. */
+export function portCount(destinations: readonly { partition: number }[]): number {
+  return Math.max(...destinations.map((destination) => destination.partition)) + 1;
+}
 
 export type ExecutionTask = {
   id: number;

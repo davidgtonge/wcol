@@ -6,9 +6,8 @@
  * One adapter runs one graph.
  */
 
-import type { GraphPlan } from "../coordinator/job-replay.ts";
+import type { GraphPlan } from "./job-replay.ts";
 import {
-  portCount,
   runGraph,
   type EdgeDestination,
   type GraphRemote,
@@ -20,19 +19,21 @@ import {
   type ScanResult,
   type SinkOutput,
   type TaskOutput,
-} from "../coordinator/run-graph.ts";
-import { claimingReadAt, localWork } from "../coordinator/unit-claims.ts";
-import { concatBytes } from "./bytes.ts";
-import { createPoolInputLatch } from "./pool-streams.ts";
-import { createBoundedBytePipe } from "./ports/rpc.ts";
-import type { R2OutputBucket } from "./ports/r2-bucket.ts";
-import { runScanStreamPool } from "./run-scan-stream-pool.ts";
-import { runStreamPool } from "./run-stream-pool.ts";
-import { createScanEdges, type ScanEdges } from "./scan-edges.ts";
-import { startTaskExport, type Sink } from "./task-export.ts";
-import { createSharedBytePool } from "./shared-byte-pool.ts";
-import type { SourceReadAt } from "./stream-pool.ts";
-import type { PoolWasm } from "./wasm-stream.ts";
+} from "./run-graph.ts";
+import { localWork } from "./unit-claims.ts";
+import { claimingReadAt } from "../host/claim-read.ts";
+import { portCount } from "../execution-graph.ts";
+import { concatBytes } from "../host/bytes.ts";
+import { createPoolInputLatch } from "../host/pool-streams.ts";
+import { createBoundedBytePipe } from "../host/ports/rpc.ts";
+import type { R2OutputBucket } from "../host/ports/r2-bucket.ts";
+import { runScanStreamPool } from "../host/run-scan-stream-pool.ts";
+import { runStreamPool } from "../host/run-stream-pool.ts";
+import { createScanEdges, type ScanEdges } from "../host/scan-edges.ts";
+import { startTaskExport, type Sink } from "../host/task-export.ts";
+import { createSharedBytePool } from "../host/shared-byte-pool.ts";
+import type { SourceReadAt } from "../host/stream-pool.ts";
+import type { PoolWasm } from "../host/wasm-stream.ts";
 
 /** Bytes buffered in every task-to-task pipe of a graph together. */
 const TASK_PIPES_BUDGET_BYTES = 32 * 1024 * 1024;

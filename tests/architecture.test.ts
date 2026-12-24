@@ -5,7 +5,13 @@ import { fileURLToPath } from "node:url";
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 
-const rust = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../rust");
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const rust = path.join(root, "rust");
+
+function sources(dir: string): string[] {
+  const files = fs.readdirSync(dir, { recursive: true, encoding: "utf8" });
+  return files.filter((file) => file.endsWith(".ts")).map((file) => path.join(dir, file));
+}
 
 /** The WCOL crates each crate may build on, as docs/crate-layout.md lays them out. */
 const LAYERS: Readonly<Record<string, readonly string[]>> = {
@@ -23,6 +29,21 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-python": ["wcol", "wcol-data"],
   "wcol-reducer-server": ["wcol", "wcol-data", "wcol-exec"],
 };
+
+/**
+ * The TypeScript runtime, lowest first: what the graph is, a host that runs one task of it,
+ * and a coordinator that runs the graph. A Cloudflare node is a host, so it knows no coordinator.
+ */
+const TS_LAYERS: readonly { readonly folder: string; readonly above: readonly string[] }[] = [
+  { folder: "src/runtime/concurrency.ts", above: ["src/runtime/host", "src/runtime/coordinator", "cloudflare"] },
+  { folder: "src/runtime/error-class.ts", above: ["src/runtime/host", "src/runtime/coordinator", "cloudflare"] },
+  { folder: "src/runtime/execution-graph.ts", above: ["src/runtime/host", "src/runtime/coordinator", "cloudflare"] },
+  { folder: "src/runtime/host", above: ["src/runtime/coordinator", "cloudflare"] },
+  { folder: "src/runtime/coordinator", above: ["cloudflare"] },
+  { folder: "cloudflare/src/node", above: ["src/runtime/coordinator", "cloudflare/src/coordinator"] },
+];
+/** A static or dynamic import's, or a re-export's, module. */
+const IMPORT = /(?:\bfrom|\bimport)\s*\(?\s*["']([^"']+)["']/g;
 
 /** `wcol-exec`'s modules, lowest first. Its tests may use any of them. */
 const EXEC_MODULES = ["program", "kernels", "transport", "tasks", "stream_pool", "ffi"];
@@ -60,6 +81,22 @@ describe("architecture (docs/crate-layout.md)", () => {
       for (const file of own) {
         const code = fs.readFileSync(path.join(src, file), "utf8").replace(/\/\/.*/g, "").split(/#\[cfg\(test\)\]\s+mod \w+ \{/)[0] ?? "";
         assert.equal(upward.exec(code)?.[0], undefined, `${file} uses a module above its own`);
+      }
+    }
+  });
+
+  it("has the TypeScript runtime's lower layers import nothing from above", () => {
+    for (const { folder, above } of TS_LAYERS) {
+      const dir = path.join(root, folder);
+      const files = fs.statSync(dir).isFile() ? [dir] : sources(dir);
+      assert.ok(files.length > 0, `${folder} has no TypeScript`);
+      for (const file of files) {
+        for (const [, spec] of fs.readFileSync(file, "utf8").matchAll(IMPORT)) {
+          if (spec === undefined || !spec.startsWith(".")) continue;
+          const target = path.relative(root, path.resolve(path.dirname(file), spec));
+          const upward = above.find((layer) => target === layer || target.startsWith(`${layer}${path.sep}`));
+          assert.equal(upward, undefined, `${path.relative(root, file)} imports ${target}, which is above it`);
+        }
       }
     }
   });

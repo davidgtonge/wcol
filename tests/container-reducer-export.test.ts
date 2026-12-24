@@ -12,9 +12,10 @@ import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { WcolReducer } from "../cloudflare/src/node/reducer-container.ts";
 import { installNodeWasm } from "../cloudflare/src/wasm.ts";
-import type { ExecutionPlan } from "../src/runtime/coordinator/execution-graph.ts";
+import type { ExecutionPlan } from "../src/runtime/execution-graph.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { runGraph, sinkObjects, type GraphRemote, type ObjectPart, type PreparedTask, type SinkObject } from "../src/runtime/coordinator/run-graph.ts";
+import { runGraph, sinkObjects, type GraphRemote, type ObjectPart, type PreparedTask } from "../src/runtime/coordinator/run-graph.ts";
+import type { ExportObject } from "../src/runtime/host/hive-upload-sink.ts";
 import { localWork } from "../src/runtime/coordinator/unit-claims.ts";
 import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { createEdgeScans } from "./helpers/edge-scans.ts";
@@ -88,7 +89,7 @@ async function exportWithContainers(sql: string, output: MemoryR2SpillBucket, co
           exportProgram: out.program,
         },
       });
-      const receipt = new Response(handle.body).text().then((text) => (JSON.parse(text) as { objects: SinkObject[] }).objects);
+      const receipt = new Response(handle.body).text().then((text) => (JSON.parse(text) as { objects: ExportObject[] }).objects);
       receipt.catch(() => undefined);
       const prepared: PreparedTask = {
         invokedSlots: handle.invokedSlots,

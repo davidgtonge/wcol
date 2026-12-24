@@ -95,7 +95,7 @@ Refused:
 - Every other aggregate, such as `STDDEV`, `ANY_VALUE`, `ARG_MAX` and `STRING_AGG`.
 - `SUM(DISTINCT x)`, `AVG(DISTINCT x)`, `MEDIAN(DISTINCT x)` and `COUNT(DISTINCT (a, b))`.
 - `MEDIAN` and `QUANTILE_CONT` of a date, a time or a text, for which `QUANTILE_DISC(x, 0.5)` gives the middle value.
-- A median or quantile of a `BOOLEAN` or a constant, several fractions in one call, and `QUANTILE_DISC` of a fraction with more than 9 digits after its point.
+- A median or quantile of a `BOOLEAN` or a constant, several fractions in one call, `QUANTILE_DISC` of a fraction with more than 9 digits after its point, and one beside a `GROUP BY` of a whole number that is a constant.
 - `GROUP BY ALL`, `ROLLUP`, `CUBE`, `GROUPING SETS` and `DISTINCT ON`.
 - `HAVING` without `GROUP BY`.
 - `ORDER BY ALL`.

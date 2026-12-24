@@ -7,7 +7,6 @@
 //! rewrite of the syntax tree, which [`super::unnest`] applies once every query stands alone.
 
 use super::constants::constant;
-use super::lower::same_name;
 use super::over_groups::{ungrouped_ordinals, Groups};
 use super::plan::output_name;
 use super::split::{is_alias, nest};
@@ -49,7 +48,7 @@ pub(super) fn quantiles_counted<'a>(
     Ok(())
 }
 
-fn has_quantile(expr: &Expr<'_>) -> bool {
+pub(super) fn has_quantile(expr: &Expr<'_>) -> bool {
     let quantile = |expr: &Expr<'_>| {
         matches!(
             expr,
@@ -68,17 +67,23 @@ fn has_quantile(expr: &Expr<'_>) -> bool {
 
 /// `query` over the running counts of the values its quantiles are of.
 fn counted<'a>(query: &Written<'a>, names: &'a Names) -> Result<Written<'a>, PlanError> {
+    let group_by = ungrouped_ordinals(query);
+    // The counted groups would read it as a position of theirs.
+    if (group_by.iter()).any(|key| matches!(key, Expr::Int(_))) {
+        return Err(PlanError::Unsupported(
+            "a GROUP BY of a whole number that is no column's position, beside a MEDIAN or quantile",
+        ));
+    }
     let mut rows = Counted {
         groups: Groups::of(query, names).ok_or(UNGROUPED)?,
         keys: Vec::new(),
-        group_by: ungrouped_ordinals(query),
+        group_by,
         values: Vec::new(),
         names,
     };
     for key in &rows.group_by {
-        let key = key_of(key, &query.select);
-        let column = rows.groups.column(&key).ok_or(UNGROUPED)?;
-        rows.keys.push((key, column));
+        let column = rows.groups.column(key).ok_or(UNGROUPED)?;
+        rows.keys.push((key.clone(), column));
     }
     let mut select = query.select.clone();
     for item in &mut select {
@@ -123,17 +128,6 @@ fn counted<'a>(query: &Written<'a>, names: &'a Names) -> Result<Written<'a>, Pla
         offset: query.offset,
         ..nest(counts, running, select, order)
     })
-}
-
-/// What `key` of a GROUP BY is: the item of `select` whose alias it names, but for one that reads
-/// a column of that name, which is then the key.
-fn key_of<'a>(key: &Expr<'a>, select: &[SelectItem<'a>]) -> Expr<'a> {
-    let Expr::Ident(name) = *key else {
-        return key.clone();
-    };
-    let alias = |item: &&SelectItem<'a>| item.alias.is_some_and(|a| same_name(a, name));
-    let item = (select.iter().find(alias)).filter(|item| !reads(&item.expr, name));
-    item.map_or_else(|| key.clone(), |item| item.expr.clone())
 }
 
 /// The rows of a query, grouped by its keys and the values its quantiles are of.
@@ -324,14 +318,6 @@ impl<'a> Value<'a> {
             })),
             alias: Some(name),
         })
-    }
-}
-
-/// Whether `expr` reads a column named `name`, of whichever table.
-fn reads(expr: &Expr<'_>, name: Ident<'_>) -> bool {
-    match expr {
-        Expr::Ident(own) | Expr::Qualified { column: own, .. } => same_name(*own, name),
-        _ => children(expr).into_iter().any(|part| reads(part, name)),
     }
 }
 

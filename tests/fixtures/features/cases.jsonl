@@ -297,6 +297,11 @@
 {"id":"A746","group":"3. Aggregates","feature":"a median of a BOOLEAN","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT median(b) FROM hits"}
 {"id":"A747","group":"3. Aggregates","feature":"a column named median","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT median FROM (SELECT id AS median FROM hits) ORDER BY median LIMIT 2"}
 {"id":"A748","group":"3. Aggregates","feature":"a median named by its alias in HAVING","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT median(id) AS m FROM hits GROUP BY g HAVING m > 3 ORDER BY 1 DESC"}
+{"id":"A771","group":"3. Aggregates","feature":"a median by a column whose name is an alias too","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT id % 2 AS a, id % 2 AS b, MEDIAN(n) AS m FROM hits GROUP BY a, b ORDER BY a, m"}
+{"id":"A772","group":"3. Aggregates","feature":"a median by a key and a column of its alias","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT g AS s, MEDIAN(n) AS m FROM hits GROUP BY g, s ORDER BY s, m"}
+{"id":"A773","group":"3. Aggregates","feature":"a median by a column an item of its name is computed from","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT n % 20 AS n, MEDIAN(id) AS m FROM hits GROUP BY n ORDER BY m"}
+{"id":"A774","group":"3. Aggregates","feature":"a median beside a constant key","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT 'a' AS x, g, MEDIAN(n) AS m FROM hits GROUP BY 1, 2 ORDER BY g"}
+{"id":"A775","group":"3. Aggregates","feature":"a median beside a whole number as a key","file":"tests/fixtures/features/tiny.parquet","sql":"SELECT 4 AS x, g, MEDIAN(n) AS m FROM hits GROUP BY 1, 2 ORDER BY g"}
 {"id":"A750","group":"3. Aggregates","feature":"a SUM past 64 bits beside a median","file":"data/hits_subset_500k.parquet","sql":"SELECT SUM(UserID), MEDIAN(ResolutionWidth) FROM hits"}
 {"id":"A751","group":"3. Aggregates","feature":"an AVG of a BIGINT beside a median","file":"data/hits_subset_500k.parquet","sql":"SELECT AVG(UserID), MEDIAN(ResolutionWidth), COUNT(*) FROM hits"}
 {"id":"A752","group":"3. Aggregates","feature":"SUM and AVG past 64 bits by a key beside a median","file":"data/hits_subset_500k.parquet","sql":"SELECT RegionID, SUM(WatchID) AS s, AVG(WatchID) AS a, MEDIAN(ResolutionWidth) AS m FROM hits GROUP BY RegionID ORDER BY RegionID LIMIT 10"}

@@ -60,10 +60,10 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     (
         "a MEDIAN of a date, a text or a BOOLEAN, of a constant, of distinct values or over a \
-         window; several quantiles in a list, one from the greatest value down, or a QUANTILE_DISC \
-         of more than 9 digits",
+         window; several quantiles in a list, one from the greatest value down, a QUANTILE_DISC of \
+         more than 9 digits, or one beside a key that is a whole number",
         &[
-            "A738", "A739", "A740", "A741", "A742", "A743", "A745", "A746", "A765", "A767",
+            "A738", "A739", "A740", "A741", "A742", "A743", "A745", "A746", "A765", "A767", "A775",
         ],
     ),
     ("approx_count_distinct of text", &["A25", "A25b", "A25d"]),

@@ -5,7 +5,8 @@
 
 use super::lower::same_name;
 use super::plan::output_name;
-use super::walk::visit_mut;
+use super::quantiles::has_quantile;
+use super::walk::{exprs, visit_mut};
 use super::{Expr, Ident, JoinKind, Names, PlanError, SelectItem, Source, TableShape, Written};
 
 /// The names of a table's or query's columns: `None` where they are not known.
@@ -88,16 +89,23 @@ fn qualify_in<'a: 't, 't>(
     if let Some(expr) = &mut query.where_ {
         naming.name(expr, &[], false)?;
     }
+    let spelled_out = joined || exprs(query).into_iter().any(has_quantile);
     for expr in &mut query.group_by {
         naming.name(expr, &aliases, false)?;
-        // A key of a JOIN that none of them has a column of is the item of its name, which
-        // the rewrites of a JOIN could not tell from a column.
+        // A key that no table has a column of is the item of its name, which the rewrites of a
+        // JOIN, and of quantiles, could not tell from a column.
         let known = scope.sides.iter().all(|side| side.columns.is_some());
-        if let (Expr::Ident(name), true, true) = (&*expr, known, joined) {
-            let of_name =
-                |item: &&SelectItem<'a>| item.alias.is_some_and(|alias| same_name(alias, *name));
-            if let Some(item) = query.select.iter().find(of_name) {
-                *expr = item.expr.clone();
+        let Expr::Ident(name) = *expr else { continue };
+        if spelled_out && known && side_of(&scope, name)?.is_none() {
+            let of_name = |(_, item): &(i64, &SelectItem<'a>)| {
+                item.alias.is_some_and(|alias| same_name(alias, name))
+            };
+            if let Some((at, item)) = (1..).zip(&query.select).find(of_name) {
+                // A whole number is a position there.
+                *expr = match item.expr {
+                    Expr::Int(_) => Expr::Int(at),
+                    _ => item.expr.clone(),
+                };
             }
         }
     }

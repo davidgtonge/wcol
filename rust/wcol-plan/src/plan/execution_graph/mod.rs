@@ -364,6 +364,7 @@ pub fn parquet_export_shard_task_ids(tasks: &[ExecutionTask], edges: &[Execution
 }
 
 mod builders;
+mod hash_layout;
 #[cfg(test)]
 mod tests;
 mod wire;

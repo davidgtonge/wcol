@@ -5,6 +5,7 @@ use crate::plan::physical_plan::{HashKeys, Merge, Sink};
 use crate::plan::query_dispatch::computed_catalog_column;
 use crate::plan::refusal::Refusal;
 use core::ops::Range;
+use hash_layout::{HashLayout, HashShape, Join};
 use wcol_aggregate::{CountBound, Cut};
 use wcol_exec::program::compute::{ColumnExpr, Computed, Type};
 use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, SortKey, SortTarget};
@@ -342,41 +343,25 @@ pub(crate) fn build_hash_graph(
     let aggregate = &merge.aggregate;
     // The computations each scan combines, one output port per partition each.
     let families = scan_computations(&aggregate.group_by, &aggregate.aggregates);
-    let family_count = families.len() as u32;
-    let scan_ports = partitions.saturating_mul(family_count);
-    check_stream_pool_layout(0, scan_ports, "hash scan")?;
+    let distinct = |agg: &AggExpr| agg.kind == AggKind::CountDistinct;
+    let layout = HashLayout::of(HashShape {
+        scans: scan_count,
+        families: families.len() as u32,
+        partitions,
+        keys,
+        ordinary: !families[0].1.iter().any(distinct),
+        cross_slot: config.cross_slot,
+    });
+    check_stream_pool_layout(0, layout.scan_ports(), "hash scan")?;
     check_stream_pool_layout(scan_count, 1, "hash reducer")?;
-    check_stream_pool_layout(scan_ports, 1, "hash finalizer")?;
+    check_stream_pool_layout(layout.scan_ports(), 1, "hash finalizer")?;
     let (skip, fetch) = merge
         .limit
         .map_or((0, None), |limit| (limit.skip, limit.fetch));
-    let by_group = keys == HashKeys::Groups;
-    let distinct = |agg: &AggExpr| agg.kind == AggKind::CountDistinct;
-    let ordinary = !families[0].1.iter().any(distinct);
-    let joins = match ordinary {
-        true => scan_count + family_count - 1,
-        false => family_count,
-    };
-    let joined = by_group
-        && family_count > 1
-        && config.cross_slot == CrossSlot::Thread
-        && joins as usize <= MAX_STREAM_INPUT_PORTS;
-    if joined && ordinary {
+    if layout.join == Join::FirstFamily {
         pad_partials(&mut programs, &aggregate.aggregates)?;
     }
-    // Whether the reducers the finaliser reads hold whole groups; if not, its merge makes them.
-    let whole = by_group && (family_count == 1 || joined);
-    // Reducers are numbered a family's partitions after another's, the joining ones first, which
-    // are then all the finaliser reads. A scan's first port goes to the first that reads scans.
-    let first_fed = match joined && !ordinary {
-        true => partitions,
-        false => 0,
-    };
-    let reducer_count = first_fed + scan_ports;
-    let outputs = match joined {
-        true => partitions,
-        false => reducer_count,
-    };
+    let (whole, outputs) = (layout.whole, layout.outputs());
     let target = crate::plan::physical_plan::reducer_target(&config.hash_aggregate);
     let spill = config.hash_aggregate.group_spill_enabled;
     let reducer = |producer_count, aggregates: &[AggExpr], kept: Kept, emit_aggregates| {
@@ -402,17 +387,16 @@ pub(crate) fn build_hash_graph(
     // The slot of the first reducer.
     let slot = programs.iter().map(|node| node.node.0).max().unwrap_or(0) + 1;
     let mut tasks = scan_tasks(programs, false);
-    if joined {
+    if let Some(inputs) = layout.joining_inputs() {
         let kept = Kept::of(keys, &folded, whole);
-        let joining = reducer(joins, &folded.aggregate.aggregates, kept, None)?;
+        let joining = reducer(inputs, &folded.aggregate.aggregates, kept, None)?;
         add_reducers(&mut tasks, &joining, 0..partitions, slot);
     }
-    for (family, (_, aggregates)) in families.iter().enumerate() {
-        let first = first_fed + family as u32 * partitions;
-        if joined && first == 0 {
+    for (family, (_, aggregates)) in (0..).zip(&families) {
+        let Some(numbers) = layout.family(family) else {
             continue;
-        }
-        let program = match family_count {
+        };
+        let program = match families.len() {
             1 => reducer(scan_count, aggregates, Kept::of(keys, merge, whole), None)?,
             // Padded to every family's aggregates, its own folded.
             _ => {
@@ -420,11 +404,15 @@ pub(crate) fn build_hash_graph(
                 reducer(scan_count, aggregates, Kept::ALL, Some(union))?
             }
         };
-        add_reducers(&mut tasks, &program, first..first + partitions, slot);
+        add_reducers(&mut tasks, &program, numbers, slot);
     }
     let root_output = sink_output(merge.sink);
     let (scans, reducers) = tasks.split_at(scan_count as usize);
-    let mut edges = partition_edges(scans, reducers[first_fed as usize..].iter(), config);
+    let mut edges = partition_edges(
+        scans,
+        reducers[layout.first_fed() as usize..].iter(),
+        config,
+    );
     // A family's reducers feed the joining one of their partition, where any joins.
     let (read, folding) = reducers.split_at(outputs as usize);
     for (reducer, joining) in folding.iter().zip(read.iter().cycle()) {
@@ -464,7 +452,7 @@ pub(crate) fn build_hash_graph(
     // Its table is sized as a reducer's, and its spill runs follow the reducers' sessions.
     let input = FinaliseInput::Merge {
         spill_target: target,
-        partition: reducer_count,
+        partition: layout.reducers(),
         having: aggregate.bound().filter(|_| !whole),
     };
     let program = v2_finaliser(outputs, input)?;

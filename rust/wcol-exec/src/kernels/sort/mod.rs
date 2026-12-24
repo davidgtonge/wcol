@@ -5,7 +5,7 @@
 //! Strings compare as bytes, which is DuckDB's default binary collation. Dictionary ids compare
 //! as their resolved values, so ids from different scopes are not mixed.
 
-use crate::program::types::{SortKey, SortTarget};
+use crate::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_aggregate::Fold;
 use wcol_data::{utf8_span, Entry, EntryKind, OwnedWcolBatch, WcolColumn};
 use wcol_predicate::float_key::float_key;
@@ -33,6 +33,13 @@ impl RowSortKey {
             descending: key.descending,
             nulls_first: key.nulls_first,
         })
+    }
+
+    pub fn order(&self) -> KeyOrder {
+        KeyOrder {
+            descending: self.descending,
+            nulls_first: self.nulls_first,
+        }
     }
 }
 
@@ -657,7 +664,7 @@ pub(crate) fn cmp_rows(
     b: usize,
 ) -> std::cmp::Ordering {
     for &(slot, key) in keys {
-        let ord = cmp_cell(&columns[slot], a, b, key.descending, key.nulls_first);
+        let ord = cmp_cell(&columns[slot], a, b, key.order());
         if ord.is_ne() {
             return ord;
         }
@@ -665,16 +672,10 @@ pub(crate) fn cmp_rows(
     std::cmp::Ordering::Equal
 }
 
-pub(crate) fn cmp_cell(
-    col: &PlainCol,
-    a: usize,
-    b: usize,
-    desc: bool,
-    nulls_first: bool,
-) -> std::cmp::Ordering {
+pub(crate) fn cmp_cell(col: &PlainCol, a: usize, b: usize, order: KeyOrder) -> std::cmp::Ordering {
     let pa = col.nulls[a] != 0;
     let pb = col.nulls[b] != 0;
-    cmp_sort_presence(pa, pb, nulls_first, desc, || match &col.data {
+    cmp_sort_presence(pa, pb, order, || match &col.data {
         ColData::I64(values) => values[a].cmp(&values[b]),
         ColData::Wide(values) => values[a].cmp(&values[b]),
         ColData::F64(values) => float_key(values[a]).cmp(&float_key(values[b])),
@@ -686,12 +687,14 @@ pub(crate) fn cmp_cell(
     })
 }
 
-/// Null placement is independent of sort direction. `descending` reverses present values only.
+/// Two values in `order`, by which is present and then, both present, by `values`.
 pub(crate) fn cmp_sort_presence(
     left_present: bool,
     right_present: bool,
-    nulls_first: bool,
-    descending: bool,
+    KeyOrder {
+        descending,
+        nulls_first,
+    }: KeyOrder,
     values: impl FnOnce() -> std::cmp::Ordering,
 ) -> std::cmp::Ordering {
     match (left_present, right_present) {

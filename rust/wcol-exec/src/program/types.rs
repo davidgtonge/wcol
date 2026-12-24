@@ -289,6 +289,23 @@ pub struct SortKey {
     pub nulls_first: bool,
 }
 
+impl SortKey {
+    pub fn order(&self) -> KeyOrder {
+        KeyOrder {
+            descending: self.descending,
+            nulls_first: self.nulls_first,
+        }
+    }
+}
+
+/// How a sort key orders two values. Where NULLs go does not depend on the direction:
+/// `descending` reverses present values only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyOrder {
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
 /// A column each row gains: `function` over the rows of its partition, those with its values of
 /// `partition`'s columns, in `order`. Rows tied on `order` are peers, which a rank and the
 /// default frame take as one.

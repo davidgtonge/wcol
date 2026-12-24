@@ -141,16 +141,13 @@ fn cmp_row_split(
 ) -> Result<Ordering, String> {
     for ((column, key), bound) in columns.iter().zip(keys).zip(split) {
         let value = column.entry(row)?;
-        let ordering = cmp_sort_presence(
-            value.is_some(),
-            bound.is_some(),
-            key.nulls_first,
-            key.descending,
-            || match (value, bound) {
-                (Some(value), Some(bound)) => cmp_literal(value, bound),
-                _ => Ordering::Equal,
-            },
-        );
+        let ordering =
+            cmp_sort_presence(value.is_some(), bound.is_some(), key.order(), || {
+                match (value, bound) {
+                    (Some(value), Some(bound)) => cmp_literal(value, bound),
+                    _ => Ordering::Equal,
+                }
+            });
         if ordering != Ordering::Equal {
             return Ok(ordering);
         }
@@ -180,16 +177,12 @@ pub fn compare_composite<T>(
     for (index, key) in keys.iter().enumerate() {
         let left = left.get(index).and_then(&value);
         let right = right.get(index).and_then(&value);
-        let ordering = cmp_sort_presence(
-            left.is_some(),
-            right.is_some(),
-            key.nulls_first,
-            key.descending,
-            || match (left, right) {
+        let ordering = cmp_sort_presence(left.is_some(), right.is_some(), key.order(), || {
+            match (left, right) {
                 (Some(left), Some(right)) => left.cmp_value(right),
                 _ => Ordering::Equal,
-            },
-        );
+            }
+        });
         if ordering != Ordering::Equal {
             return ordering;
         }

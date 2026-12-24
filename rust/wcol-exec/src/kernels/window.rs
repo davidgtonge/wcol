@@ -12,7 +12,7 @@
 //! rows need not all be in to drop it ([`cut`]).
 
 use super::sort::{cmp_cell, cmp_rows, ColData, GatheredRows, PlainCol, RowSortKey};
-use crate::program::types::{AggKind, Frame, Pick, Window, WindowFunction};
+use crate::program::types::{AggKind, Frame, KeyOrder, Pick, Window, WindowFunction};
 use std::collections::VecDeque;
 use std::ops::Range;
 use wcol_data::OwnedWcolBatch;
@@ -259,13 +259,17 @@ impl Extremes {
         places: Range<usize>,
         greatest: bool,
     ) -> Option<usize> {
+        // A NULL is never compared: it is skipped below.
+        let order = KeyOrder {
+            descending: greatest,
+            nulls_first: false,
+        };
         for place in self.read.max(places.start)..places.end {
             let row = sorted[place];
             if col.nulls[row] == 0 {
                 continue;
             }
-            let outlasts =
-                |&last: &usize| cmp_cell(col, sorted[last], row, greatest, false).is_ge();
+            let outlasts = |&last: &usize| cmp_cell(col, sorted[last], row, order).is_ge();
             while self.places.back().is_some_and(outlasts) {
                 self.places.pop_back();
             }

@@ -383,18 +383,12 @@ fn cmp_row(key_columns: &[WcolColumn<'_>], row: usize, kept: &[Piece]) -> Result
 
 fn cmp_part(a: Part<'_>, b: Part<'_>, key: &RowSortKey) -> Ordering {
     let present = |part: &Part<'_>| !matches!(part, Part::Null);
-    cmp_sort_presence(
-        present(&a),
-        present(&b),
-        key.nulls_first,
-        key.descending,
-        || match (a, b) {
-            (Part::Int(x), Part::Int(y)) => x.cmp(&y),
-            (Part::Float(x), Part::Float(y)) => x.cmp(&y),
-            (Part::Bytes(x), Part::Bytes(y)) => x.cmp(y),
-            _ => Ordering::Equal,
-        },
-    )
+    cmp_sort_presence(present(&a), present(&b), key.order(), || match (a, b) {
+        (Part::Int(x), Part::Int(y)) => x.cmp(&y),
+        (Part::Float(x), Part::Float(y)) => x.cmp(&y),
+        (Part::Bytes(x), Part::Bytes(y)) => x.cmp(y),
+        _ => Ordering::Equal,
+    })
 }
 
 fn cell_part<'a>(col: &WcolColumn<'a>, row: usize) -> Result<Part<'a>, String> {

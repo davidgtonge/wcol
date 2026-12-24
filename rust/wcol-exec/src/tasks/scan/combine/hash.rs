@@ -36,7 +36,7 @@ impl RowHashes {
             schema,
             inputs: Inputs {
                 keys: keys.to_vec(),
-                hashed: false,
+                text: build::TextKeys::Stored,
                 aggs: Vec::new(),
             },
             places: Places::default(),
@@ -86,11 +86,13 @@ impl RowHashes {
         build::write_keys(
             &self.schema,
             columns,
-            false,
+            self.inputs.text,
             scratch,
-            &mut self.offsets,
-            &mut self.keys,
-            &mut self.hashes,
+            build::Written {
+                offsets: &mut self.offsets,
+                keys: &mut self.keys,
+                hashes: &mut self.hashes,
+            },
         )
         .map_err(|fault| format!("a row's key of columns {:?}: {fault:?}", self.inputs.keys))?;
         Ok(&self.hashes)

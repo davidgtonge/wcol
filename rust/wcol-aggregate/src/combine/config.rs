@@ -47,9 +47,9 @@ pub struct CombinerConfig {
     /// Reducers, at least 1.
     pub partitions: u32,
     pub route: Route,
-    /// The longest frame [`Combiner::next_frame_into`] writes, header included: the slot a host
-    /// lends it. At most [`MAX_FRAME`], and at least a frame of one group with
-    /// no string values and its sketches at their largest. A smaller frame needs a smaller
+    /// The longest frame [`super::Combiner::next_frame_into`] writes, header included: the slot
+    /// a host lends it. At most [`crate::stream::MAX_FRAME`], and at least a frame of one group
+    /// with no string values and its sketches at their largest. A smaller frame needs a smaller
     /// slot and holds shorter string keys.
     pub frame_bytes: usize,
     /// Whether this combiner hashes locally, forwards, or decides from the first window.
@@ -90,11 +90,12 @@ pub enum CombineError {
 /// and to compare the frames it sends against what the reducers ingest.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CombineStats {
-    /// Rows applied through [`Combiner::update`], [`Combiner::forward`] or a fold.
+    /// Rows applied through [`super::Combiner::update`], [`super::Combiner::forward`] or a fold.
     pub rows: u64,
     pub inserted: u64,
     pub updated: u64,
-    /// Keys appended as groups of their own, unlooked-up ([`COMBINING`]), within `inserted`.
+    /// Keys appended as groups of their own, unlooked-up ([`super::COMBINING`]), within
+    /// `inserted`.
     pub appended: u64,
     pub flushes: u64,
     /// Encoded frames taken by the host.

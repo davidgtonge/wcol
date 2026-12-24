@@ -2,9 +2,9 @@
 //! on (`docs/native-frames.md`).
 //!
 //! A frame is of one of two kinds, fixed width and little-endian after a header. A States frame
-//! is a [`Batch`] written out: a table's groups, as a scan's combiner flushes them or a reducer
-//! outputs them. A Raw frame is a forwarding scan's rows, its aggregates' inputs sent as the
-//! scan's columns hold them ([`crate::raw`]).
+//! is a [`crate::table::Batch`] written out: a table's groups, as a scan's combiner flushes them
+//! or a reducer outputs them. A Raw frame is a forwarding scan's rows, its aggregates' inputs
+//! sent as the scan's columns hold them ([`crate::raw`]).
 //!
 //! ```text
 //! header     "V2PF", version 5, flags (bit 0: ranked, bit 1: raw), 2 zero bytes, the schema's
@@ -120,7 +120,7 @@ pub enum DecodeError {
     /// A key that is not one the schema's tables store: not a canonical key, or longer than
     /// any group's, or packed, one that does not pack a canonical key.
     Key,
-    /// A state the reducer cannot hold: a count past [`MAX_COUNT`], or a float MIN or MAX
+    /// A state the reducer cannot hold: a count past [`agg::MAX_COUNT`], or a float MIN or MAX
     /// that is not canonical.
     State,
     /// A held state that is not a valid one of its aggregate's kind, or held states that do not
@@ -213,7 +213,8 @@ pub fn least_bytes(schema: &Schema) -> usize {
     HEADER_BYTES + one_row_bytes(schema, schema.min_stored_key_bytes())
 }
 
-/// Whether such a frame fits a payload of `payload` bytes, at most [`MAX_PAYLOAD`].
+/// Whether such a frame fits a payload of `payload` bytes, at most
+/// [`crate::stream::MAX_PAYLOAD`].
 pub fn fits(
     schema: &Schema,
     payload: usize,

@@ -16,7 +16,6 @@ const BUDGET: u64 = 1 << 30;
 
 fn rows_on(lake: &Lake, tables: &[Table], sql: &str, workers: usize) -> WcolResult<Value> {
     let limits = Limits {
-        workers,
         scans: workers as u32,
         memory: BUDGET,
         row_cap: 0,
@@ -24,7 +23,7 @@ fn rows_on(lake: &Lake, tables: &[Table], sql: &str, workers: usize) -> WcolResu
         time: None,
     };
     let tables = (tables.iter().map(|table| lake.locate(table))).collect::<WcolResult<Vec<_>>>()?;
-    let answer = lake.plan(&tables, sql, limits)?.run()?;
+    let answer = lake.plan(&tables, sql, limits)?.run(workers)?;
     Ok(serde_json::from_str::<Value>(&answer.json).unwrap()["rows"].clone())
 }
 

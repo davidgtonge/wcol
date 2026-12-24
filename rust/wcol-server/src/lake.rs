@@ -131,7 +131,6 @@ pub struct Version {
 /// How much of the machine a query takes.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    pub workers: usize,
     pub scans: u32,
     /// Bytes each graph runs within.
     pub memory: u64,
@@ -276,13 +275,14 @@ impl Lake {
         files: &[DataFile],
         tables: &mut StepTables,
         limits: Limits,
+        workers: usize,
         started: Instant,
     ) -> WcolResult<GraphRun> {
         let sources: Vec<Source> = files.iter().map(|file| Source::Remote(file)).collect();
         let threads = Threads {
             io: REQUESTS,
             io_places: REQUESTS,
-            ..Threads::new(limits.workers)
+            ..Threads::new(workers)
         };
         let mut requests = prefetch::requests(exec, files.len(), limits.ahead);
         requests.retain(|request| {
@@ -420,10 +420,11 @@ impl Planned<'_> {
         prefetch::scanned(exec, self.files.len())
     }
 
-    pub fn run(&self) -> WcolResult<Answer> {
+    /// Run it on `workers`.
+    pub fn run(&self, workers: usize) -> WcolResult<Answer> {
         let started = Instant::now();
         let ran = run_job_on(&self.request, &self.job, |exec, tables| {
-            (self.lake).run(exec, &self.files, tables, self.limits, started)
+            (self.lake).run(exec, &self.files, tables, self.limits, workers, started)
         })?;
         Ok(Answer {
             json: ran.json,

@@ -7,8 +7,10 @@
 //! and blocks of their data files on local disk ([`blocks`], [`s3fifo`]).
 //!
 //! A [`Server`](server::Server) answers queries over HTTP: a bounded number at once ([`turns`]),
-//! each over its tables as the catalog last named them ([`versions`]).
+//! each over its tables as the catalog last named them ([`versions`]), the heavy ones in the
+//! background ([`background`]).
 
+mod background;
 pub mod blocks;
 pub mod catalog;
 mod concurrent;

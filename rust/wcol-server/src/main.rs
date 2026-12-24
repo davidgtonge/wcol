@@ -10,8 +10,8 @@
 //!
 //! - `--listen ADDRESS`: `127.0.0.1:8080` if not given. There is no authentication.
 //! - `--at-once N`: queries that run at once, each within an equal share of the memory.
-//! - `--heavy BYTES`: queries that scan more, of which half as many run at once; 256 MiB if not
-//!   given.
+//! - `--heavy BYTES`: queries that scan more, of which half as many run at once, and in
+//!   the background; 128 MiB if not given.
 //! - `--threads N`: each query's workers; the machine's cores if not given.
 //! - `--memory BYTES`: for all queries that run at once; from the machine's if not given.
 //! - `--time-limit SECONDS`: a query's; 30 if not given, and none for one from an argument.
@@ -48,9 +48,9 @@ const USAGE: &str = "usage: wcol-server --table NAME=NAMESPACE.TABLE [--table ..
 const LISTEN: &str = "127.0.0.1:8080";
 /// On 10 cores, of 1 to 10 at once, this gave 16 clients the shortest waits at the 95th percentile.
 const AT_ONCE: usize = 4;
-/// On 10 cores such a query took 0.4 s to test each URL, and 3.4 s to group by it; those meant for
-/// this server scan a tenth of it.
-const HEAVY: u64 = 256 << 20;
+/// Of 100M rows of ClickBench's hits, on 10 cores: queries for a dashboard scanned up to 77 MiB, in
+/// about 0.1 s; those that took 0.7 to 2 s, 222 MiB and more.
+const HEAVY: u64 = 128 << 20;
 const TIME_LIMIT: Duration = Duration::from_secs(30);
 /// Longer than a crowd of the queries this is for takes, and well under a client's patience.
 const WAIT: Duration = Duration::from_secs(5);
@@ -65,6 +65,7 @@ struct Args {
     tables: Vec<Table>,
     run: Run,
     limits: Limits,
+    workers: usize,
     cache: u64,
 }
 
@@ -93,7 +94,7 @@ fn run() -> Result<(), String> {
     let args = parse_args(env::args().skip(1))?;
     let lake = lake(args.cache)?;
     match args.run {
-        Run::One { sql } => one(&lake, &args.tables, &sql, args.limits),
+        Run::One { sql } => one(&lake, &args.tables, &sql, args.limits, args.workers),
         Run::Serve {
             listen,
             at_once,
@@ -102,6 +103,7 @@ fn run() -> Result<(), String> {
             let settings = Settings {
                 at_once,
                 limits: args.limits,
+                workers: args.workers,
                 heavy,
                 wait: WAIT,
                 refresh: REFRESH,
@@ -117,7 +119,13 @@ fn run() -> Result<(), String> {
     }
 }
 
-fn one(lake: &Lake, tables: &[Table], sql: &str, limits: Limits) -> Result<(), String> {
+fn one(
+    lake: &Lake,
+    tables: &[Table],
+    sql: &str,
+    limits: Limits,
+    workers: usize,
+) -> Result<(), String> {
     let started = Instant::now();
     let tables = (tables.iter())
         .map(|table| lake.locate(table))
@@ -125,7 +133,7 @@ fn one(lake: &Lake, tables: &[Table], sql: &str, limits: Limits) -> Result<(), S
         .map_err(|why| why.to_string())?;
     let catalog = started.elapsed();
     let answer = (lake.plan(&tables, sql, limits))
-        .and_then(|planned| planned.run())
+        .and_then(|planned| planned.run(workers))
         .map_err(|why| why.to_string())?;
     println!("{}", answer.json);
     let ms = |time: Duration| time.as_secs_f64() * 1000.0;
@@ -204,7 +212,6 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     };
     let workers = threads.unwrap_or_else(|| available_parallelism().map_or(1, |cores| cores.get()));
     let limits = Limits {
-        workers,
         scans: scans(workers, memory),
         memory,
         row_cap,
@@ -217,6 +224,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         tables,
         run,
         limits,
+        workers,
         cache,
     })
 }

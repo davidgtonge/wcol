@@ -78,7 +78,6 @@ fn ask(lake: &Lake, sql: &str) -> Value {
         },
     };
     let limits = Limits {
-        workers: WORKERS,
         scans: scans(WORKERS, MEMORY),
         memory: MEMORY,
         row_cap: 0,
@@ -87,7 +86,7 @@ fn ask(lake: &Lake, sql: &str) -> Value {
     };
     let answer = (lake.locate(&hits))
         .and_then(|hits| lake.plan(&[hits], sql, limits))
-        .and_then(|planned| planned.run())
+        .and_then(|planned| planned.run(WORKERS))
         .expect(sql);
     let mut answer: Value = serde_json::from_str(&answer.json).expect("JSON");
     answer["rows"].take()

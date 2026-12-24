@@ -17,13 +17,13 @@ use wcol_server::server::{Server, Settings};
 const SETTINGS: Settings = Settings {
     at_once: 2,
     limits: Limits {
-        workers: 2,
         scans: 2,
         memory: 1 << 30,
         row_cap: 0,
         ahead: 32 << 20,
         time: Some(Duration::from_secs(20)),
     },
+    workers: 2,
     heavy: 1 << 30,
     wait: Duration::from_secs(20),
     refresh: Duration::from_millis(20),
@@ -222,7 +222,10 @@ fn heavy_queries_leave_turns_for_others() {
         thread::sleep(Duration::from_millis(50));
         // It is answered from the metadata, and scans nothing.
         assert_eq!(ask(&address, COUNT).status, 200);
-        let answered = heavy.into_iter().map(|asked| asked.join().unwrap().status);
-        assert_eq!(answered.filter(|status| *status == 200).count(), 1);
+        let asked = heavy.into_iter().map(|asked| asked.join().unwrap());
+        let answered: Vec<_> = asked.filter(|got| got.status == 200).collect();
+        assert_eq!(answered.len(), 1);
+        let ids = (100..400).filter(|id| *id != 150).sum::<i64>();
+        assert_eq!(answered[0].body["rows"], json!([[ids]]));
     });
 }

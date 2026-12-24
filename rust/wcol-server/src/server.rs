@@ -7,9 +7,10 @@
 //! - `GET /status`: how current each table is, and what was read.
 //!
 //! A bounded number of queries run at once, each within its own share of the memory, in the order
-//! they came. Of heavy ones, which scan much, only half as many run at once, so that others always
-//! have a turn to wait for. One that waits too long for its turn is answered 503, so that a crowd is told to
-//! come back rather than all being slow. There is no authentication: a proxy's job.
+//! they came. Of heavy ones, which scan much, only half as many run at once, and in the
+//! background, so that others always have a turn to wait for and cores to run on. One that waits too
+//! long for its turn is answered 503, so that a crowd is told to come back rather than all being
+//! slow. There is no authentication: a proxy's job.
 
 use std::io::Read;
 use std::net::TcpListener;
@@ -21,6 +22,7 @@ use serde_json::json;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_http::{Connections, Method, Reply, Request};
 
+use crate::background;
 use crate::lake::{Answer, Lake, Limits, Table};
 use crate::turns::{Turn, Turns};
 use crate::versions::Versions;
@@ -38,6 +40,7 @@ pub struct Settings {
     pub at_once: usize,
     /// Each one's.
     pub limits: Limits,
+    pub workers: usize,
     /// Bytes scanned past which a query is a heavy one, of which half as many run at once.
     pub heavy: u64,
     /// How long a query waits for its turn.
@@ -129,21 +132,23 @@ impl Server {
     /// The answer to `sql`, and how long it waited for its turns.
     fn answer(&self, sql: &str) -> Result<(Duration, Answer), Failed> {
         let mut waited = Duration::ZERO;
-        let mut turn = self.turn(&self.turns, &mut waited)?;
+        let turn = self.turn(&self.turns, &mut waited)?;
         // Its version is chosen now, not when it came.
         let versions = self.versions.named_in(sql)?;
         let planned = self.lake.plan(&versions, sql, self.settings.limits)?;
-        let _heavy = if planned.scanned() > self.settings.heavy {
-            // Never hold a turn while waiting for a heavy one's: others could run in it.
-            drop(turn);
-            let heavy = self.turn(&self.heavy, &mut waited)?;
-            turn = self.turn(&self.turns, &mut waited)?;
-            Some(heavy)
-        } else {
-            None
-        };
-        let answer = planned.run()?;
+        let workers = self.settings.workers;
+        if planned.scanned() <= self.settings.heavy {
+            return Ok((waited, planned.run(workers)?));
+        }
+        // Never hold a turn while waiting for a heavy one's: others could run in it.
         drop(turn);
+        let _heavy = self.turn(&self.heavy, &mut waited)?;
+        let _turn = self.turn(&self.turns, &mut waited)?;
+        let ran = background::run(|| planned.run(background::workers(workers)));
+        let answer = ran.map_err(|why| {
+            let why = format!("run a heavy query at a low priority: {why}");
+            WcolError::new(ErrorClass::Retryable, why)
+        })??;
         Ok((waited, answer))
     }
 

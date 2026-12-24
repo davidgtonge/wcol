@@ -75,6 +75,9 @@ presence, integers, floats, dictionary ids), not how the engine stores columns.
 **tasks call kernels; kernels never call tasks.** A kernel knows nothing of the stream pool, the
 graph, transport or the host, and is tested without them.
 
+`tests/architecture.test.ts` fails on a crate dependency not laid out here, and on a kernel that
+uses `tasks`, `transport` or `ffi`.
+
 ```text
 wcol-exec/src/
   tasks/      scan/ reduce/ finalise/ page_copy/ iterative/   state, events, actions

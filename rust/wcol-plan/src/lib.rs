@@ -2,5 +2,7 @@
 //! emits the programs `wcol-exec` runs; `wcol-exec` does not depend on it.
 
 #![deny(unused, dead_code)]
+// Only `plan::host_ffi` holds `unsafe`.
+#![deny(unsafe_code)]
 
 pub mod plan;

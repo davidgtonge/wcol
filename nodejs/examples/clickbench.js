@@ -23,7 +23,7 @@ export async function askAll(/** @type {string} */ url) {
   const answers = await Promise.all(QUERIES.map(ask));
   answers.sort((a, b) => a.ended - b.ended);
   return answers.map(({ query, rows, ended }, at) => {
-    const waited = at === 0 ? 0 : answers[at - 1].ended;
+    const waited = answers[at - 1]?.ended ?? 0;
     return { query, rows, waited, ran: ended - waited };
   });
 }

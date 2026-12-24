@@ -2,6 +2,7 @@
 //! telemetry, the stream pool, and with `kmeans` its resident k-means.
 
 #![deny(unused, dead_code)]
+#![forbid(unsafe_code)]
 
 /// dlmalloc grows a block in place on `realloc`, so a growing buffer never holds two copies
 /// at once (about 96 KB of Wasm, which the size budget allows for).

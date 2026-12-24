@@ -8,6 +8,8 @@
 //! - [`napi`]: Node-API, with every `unsafe` of the crate.
 
 #![deny(unused, dead_code)]
+// Only `napi` holds `unsafe`.
+#![deny(unsafe_code)]
 
 mod gate;
 mod napi;

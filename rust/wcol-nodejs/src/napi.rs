@@ -7,6 +7,8 @@
 //!   the add-on returned;
 //! - a query's thread has ended before its environment has ([`leave`]).
 
+#![allow(unsafe_code)]
+
 use std::any::{type_name, Any};
 use std::cell::Cell;
 use std::ffi::{c_char, c_void};

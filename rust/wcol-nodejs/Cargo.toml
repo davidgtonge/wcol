@@ -5,6 +5,9 @@ edition = "2021"
 description = "WCOL as a Node.js add-on: the native half of the `@wcol/node` npm package (nodejs/)"
 license = "MIT"
 
+[lints]
+workspace = true
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 

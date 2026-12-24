@@ -647,7 +647,7 @@ describe("an independent reader of what WCOL appends", { skip: notBuilt || (!pyt
       rows(float, String).map((row) => row.map((cell, column) => (column === 8 && cell !== null ? String(cell).replace("+00:00", "+00") : cell))),
     );
     assert.deepEqual(read.schema, [...FIELDS].map(({ name, type, required }) => [name, type, required]));
-    assert.deepEqual(read.pyiceberg.types.map(([, type]: string[]) => type.replace("large_string", "string")), ["int64", "int32", "string", "double", "float", "bool", "date32[day]", "timestamp[us]", "timestamp[us, tz=UTC]", "string"]);
+    assert.deepEqual(read.pyiceberg.types.map(([, type]: string[]) => type?.replace("large_string", "string")), ["int64", "int32", "string", "double", "float", "bool", "date32[day]", "timestamp[us]", "timestamp[us, tz=UTC]", "string"]);
     assert.deepEqual(read.duckdb.types.map(([, type]: string[]) => type), ["BIGINT", "INTEGER", "VARCHAR", "DOUBLE", "FLOAT", "BOOLEAN", "DATE", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE", "VARCHAR"]);
     const nulls = (every: number) => appended.filter((i) => i % every === 0).length;
     assert.deepEqual(read.pyiceberg.nulls, { id: 0, n: nulls(7), name: nulls(11), score: 0, ratio: 0, ok: 0, day: 0, at: 0, atz: 0, unused: appended.length });

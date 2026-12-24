@@ -6,6 +6,9 @@ license = "MIT"
 description = "Iceberg table metadata, sans I/O: a table's columns and the files of its current snapshot"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 # Deflated Avro blocks: the core inflate only, as in `wcol-parquet`.
 miniz_oxide = { version = "0.8.9", default-features = false }

@@ -6,6 +6,9 @@ description = "Native entry points: run_native, the bench and CLI binaries, the 
 license = "MIT"
 default-run = "wcol"
 
+[lints]
+workspace = true
+
 [dependencies]
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-data = { path = "../wcol-data" }

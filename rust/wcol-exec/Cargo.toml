@@ -5,6 +5,9 @@ edition = "2021"
 description = "Execution: the stream pool's tasks, the kernels they call, their programs, ports and spill, and the Wasm exports"
 license = "MIT"
 
+[lints]
+workspace = true
+
 [dependencies]
 wcol-data = { path = "../wcol-data" }
 wcol-aggregate = { path = "../wcol-aggregate" }

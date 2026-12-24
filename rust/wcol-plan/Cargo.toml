@@ -5,6 +5,9 @@ edition = "2021"
 description = "WCOL coordinator planner (SQL parser, logical and physical planning)"
 license = "MIT"
 
+[lints]
+workspace = true
+
 [dependencies]
 wcol-aggregate = { path = "../wcol-aggregate" }
 wcol-predicate = { path = "../wcol-predicate" }

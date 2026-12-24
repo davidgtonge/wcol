@@ -6,6 +6,9 @@ license = "MIT"
 description = "Typed predicate compile, mask operations, and batch filter evaluation"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 wcol-data = { path = "../wcol-data" }
 rustc-hash = "2.0"

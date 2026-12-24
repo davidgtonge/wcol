@@ -9,6 +9,7 @@
     "noEmit": true,
     "skipLibCheck": true,
     "strict": true,
+    "noUncheckedIndexedAccess": true,
     "paths": {
       "cloudflare:workers": ["./cloudflare/workers-stub.ts"]
     }

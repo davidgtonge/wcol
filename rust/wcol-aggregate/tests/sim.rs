@@ -49,6 +49,10 @@ thread_local! {
     static LIMIT: Cell<isize> = const { Cell::new(isize::MAX) };
 }
 
+#[allow(
+    clippy::undocumented_unsafe_blocks,
+    reason = "each call hands the caller's own arguments to `System`, or fails as an allocator may"
+)]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let size = layout.size() as isize;

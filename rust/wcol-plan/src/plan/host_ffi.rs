@@ -8,7 +8,7 @@
 
 // The shared contract above covers each `unsafe extern "C"` export.
 #![allow(clippy::missing_safety_doc)]
-#![deny(unsafe_op_in_unsafe_fn)]
+#![allow(unsafe_code)]
 
 use std::cell::RefCell;
 

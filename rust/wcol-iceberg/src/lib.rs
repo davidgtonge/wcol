@@ -7,6 +7,8 @@
 //! What this crate does not know it refuses: a file or a delete it passed over would be a wrong
 //! answer.
 
+#![forbid(unsafe_code)]
+
 pub mod append;
 mod avro;
 mod avro_write;

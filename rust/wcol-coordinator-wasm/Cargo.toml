@@ -6,6 +6,9 @@ description = "Coordinator Worker cdylib: planning, streaming reduce, coordinato
 license = "MIT"
 publish = false
 
+[lints]
+workspace = true
+
 [lib]
 name = "wcol_coordinator"
 crate-type = ["cdylib"]

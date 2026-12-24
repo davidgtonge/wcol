@@ -23,8 +23,10 @@ fn grew(bytes: usize) {
     PEAK.fetch_max(live, Ordering::Relaxed);
 }
 
-// SAFETY: every call goes to `System` as asked, or fails as an allocator may; the counters
-// only observe it.
+#[allow(
+    clippy::undocumented_unsafe_blocks,
+    reason = "each call hands the caller's own arguments to `System`, or fails as an allocator may"
+)]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if !room_for(layout.size()) {

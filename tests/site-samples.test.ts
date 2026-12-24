@@ -67,7 +67,7 @@ describe("a sample that runs in the page gives the answer that the page prints",
 test("a sample with a query and no Run button does what the browser cannot", () => {
   const CANNOT = [
     /curl -L|curl\.exe|npx /, // fetches the program
-    /--source|\.csv/, // reads other files
+    /--source|\.csv|wcol https:/, // reads other files
     /--types/, // reads numbers as dates
     /--output|"format": "parquet"/, // writes files
     /"keys": '"\$KEYS"'/, // reads what another job wrote

@@ -467,6 +467,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   Without a file elsewhere the command makes no client, reads no setting and starts no thread
   for them. Every read of a file asks for the version that its footer came from, and a file with
   neither an ETag nor a time is refused, as nothing could tell that it changed.
+
+  A known gap: a server that sends nothing for 15 s is asked again, but one that sends very slowly
+  is waited for, as bytes still arrive.
 - **Claims:** answered by the worker between steps, from one queue per claim group, seeded with
   each scan's `own_units` (`claims.rs`, `Claims::next`; built). A scan that runs out takes another scan's units in its group, as the
   coordinator's queue lets it. A claim needs no I/O, so it is not sent to an I/O thread.

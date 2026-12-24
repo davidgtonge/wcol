@@ -51,7 +51,7 @@ test('it reads a file at a URL, by its parts', async (t) => {
   const url = `http://127.0.0.1:${port}/tiny.parquet`;
   const { stdout, stderr } = await wcol(url, 'SELECT id, s FROM hits WHERE id = 1');
   assert.equal(stdout, '{"columns":["id","s"],"rows":[[1,"apple"]]}\n');
-  assert.match(stderr, / on \d+ workers, 1 request for \d+ bytes\n$/);
+  assert.match(stderr, / on \d+ workers, 3 requests for [1-9]\d* bytes\n$/);
 });
 
 const noSignals = process.platform === 'win32' && 'Windows has no signals';

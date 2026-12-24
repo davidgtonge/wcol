@@ -276,14 +276,17 @@ impl<S: Store> Client<S> {
         part: Part,
         version: Option<&Version>,
     ) -> Result<Response, Failed> {
-        match (response.status(), part) {
-            (200, Part::Whole) => {}
+        let given = match (response.status(), part) {
+            (200, Part::Whole) => {
+                let length = response.header("content-length");
+                length.and_then(|length| length.parse().ok()).unwrap_or(0)
+            }
             (206, Part::Range { .. } | Part::Last(_)) => {
                 let now = Version::of(&response)?;
                 if version.is_some_and(|version| *version != now) {
                     return Err(changed());
                 }
-                part.check(&response, now.size)?;
+                part.check(&response, now.size)?
             }
             (200, Part::Range { .. } | Part::Last(_)) => {
                 // Dropped with its body unread, which ends the connection.
@@ -297,10 +300,8 @@ impl<S: Store> Client<S> {
                 let refusal = Refusal::of(response);
                 return Err(refusal.failed(self.store.advice(&refusal)));
             }
-        }
-        let length = response.header("content-length");
-        let length = length.and_then(|length| length.parse().ok()).unwrap_or(0);
-        self.bytes.fetch_add(length, Ordering::Relaxed);
+        };
+        self.bytes.fetch_add(given, Ordering::Relaxed);
         Ok(response)
     }
 }
@@ -317,8 +318,8 @@ impl Part {
         }
     }
 
-    /// Whether `response` gives these bytes of a file of `size`, and no others.
-    fn check(self, response: &Response, size: u64) -> Result<(), Failed> {
+    /// How many bytes `response` gives, if they are these of a file of `size` and no others.
+    fn check(self, response: &Response, size: u64) -> Result<u64, Failed> {
         let asked = match self {
             Self::Whole => 0..size,
             Self::Range { offset, length } => offset..offset + length,
@@ -329,7 +330,7 @@ impl Part {
             return Err(Failed::Lasting(ErrorClass::BadInput, why));
         }
         match content_range(response) {
-            Some((given, _)) if given == asked => Ok(()),
+            Some((given, _)) if given == asked => Ok(given.end - given.start),
             _ => {
                 let why = "its server gives other bytes than those it is asked for";
                 Err(Failed::Lasting(ErrorClass::Refused, why.into()))

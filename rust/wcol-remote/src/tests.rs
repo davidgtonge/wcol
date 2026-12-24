@@ -1,6 +1,6 @@
 //! Files read from servers that answer well, badly and not at all.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -228,6 +228,8 @@ fn what_lasts_is_asked_once_and_says_what_failed() {
         stream
             .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
             .unwrap();
+        // Closed with what the client sent unread, Windows would reset the connection first.
+        let _ = stream.read_to_end(&mut Vec::new());
     });
     let web = web();
     let (class, why) = failure(web.last(&plain, 2));

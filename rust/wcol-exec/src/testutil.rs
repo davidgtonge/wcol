@@ -24,7 +24,7 @@ use crate::transport::spill::{
     decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, RunParts, RUN_PART_BYTES,
     SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
 };
-use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
 use wcol_data::OwnedWcolBatch;
 
 pub(crate) const URL: u32 = 0;
@@ -53,10 +53,10 @@ pub(crate) fn catalog() -> Vec<CatalogColumn> {
         null_free: false,
     };
     vec![
-        column("URL", ColumnKind::Text, 6),
-        column("RegionID", ColumnKind::Number, 1),
-        column("UserID", ColumnKind::Number, 2),
-        column("Price", ColumnKind::Number, 5),
+        column("URL", ColumnKind::Text, PhysicalType::ByteArray),
+        column("RegionID", ColumnKind::Number, PhysicalType::Int32),
+        column("UserID", ColumnKind::Number, PhysicalType::Int64),
+        column("Price", ColumnKind::Number, PhysicalType::Double),
     ]
 }
 

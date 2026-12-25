@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use wcol_data::catalog::PhysicalType;
 
 use wcol_parquet::codec::{Codec, Decompressor};
 use wcol_parquet::encoding::{Encoding, Physical};
@@ -173,7 +174,7 @@ fn gather<T: Copy>(ids: &[u32], dictionary: &[T], out: &mut [T]) {
     }
 }
 
-fn kind(physical: i32, dictionary: bool) -> String {
+fn kind(physical: PhysicalType, dictionary: bool) -> String {
     let name = [
         "boolean",
         "int32",
@@ -185,7 +186,7 @@ fn kind(physical: i32, dictionary: bool) -> String {
         "fixed_len",
     ];
     let encoding = if dictionary { "dictionary" } else { "plain" };
-    format!("{} {encoding}", name[physical as usize])
+    format!("{} {encoding}", name[physical.code() as usize])
 }
 
 fn main() {

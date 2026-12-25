@@ -1,8 +1,8 @@
 use super::*;
 use wcol_data::catalog::ColumnKind;
-use wcol_parquet::physical_type::{BYTE_ARRAY, INT32, INT64};
+use wcol_parquet::physical_type::{PhysicalType, BYTE_ARRAY, INT32, INT64};
 
-fn held(physical: i32, logical: Logical) -> CatalogColumn {
+fn held(physical: PhysicalType, logical: Logical) -> CatalogColumn {
     CatalogColumn {
         name: "held".into(),
         kind: ColumnKind::Number,

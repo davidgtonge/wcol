@@ -11,7 +11,7 @@ use crate::plan::logical::Limit;
 use crate::plan::physical_plan::{Merge, Shape, Sink, WcolPhysicalPlan};
 use crate::plan::refusal::refused;
 use crate::plan::sql_parser::{OutputItem, OutputSource};
-use wcol_data::catalog::{CatalogColumn, Logical, TimeUnit};
+use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType, TimeUnit};
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
@@ -180,7 +180,7 @@ pub fn row_export(
 
 /// How a file stores and types values that print as `print`, held as `physical`: a DATE is an
 /// INT32, whatever integer held its days.
-fn printed(print: Print, physical: i32) -> (i32, Logical) {
+fn printed(print: Print, physical: PhysicalType) -> (PhysicalType, Logical) {
     let physical = match print {
         Print::Date => wcol_parquet::physical_type::INT32,
         _ => physical,

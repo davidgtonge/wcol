@@ -15,7 +15,7 @@ use std::ops::Range;
 
 use compact_parquet_thrift::parquet::{footer_range, scan_footer_with, ColumnChunkInfo};
 use compact_parquet_thrift::Error as Thrift;
-use wcol_data::catalog::Logical;
+use wcol_data::catalog::{Logical, PhysicalType};
 
 use crate::codec::Codec;
 use crate::encoding::{Encoding, Physical};
@@ -31,14 +31,15 @@ pub enum FooterError {
     Thrift(Thrift),
     /// The schema is missing, empty, not a tree or after the row groups; or an element has a
     /// repetition the format does not define, a leaf has no physical type, a
-    /// FIXED_LEN_BYTE_ARRAY no positive length, a name is not UTF-8, a logical type is no
+    /// physical type of a code the format does not define, a FIXED_LEN_BYTE_ARRAY no positive
+    /// length, a name is not UTF-8, a logical type is no
     /// member of its union, or the leaves' paths outgrow the metadata ([`path_budget`]).
     Schema,
     /// A row group without exactly one chunk per column, in schema order, or without a row
     /// count.
     RowGroup(usize),
-    /// A column chunk outside the file's data, without a codec or data page, or whose physical
-    /// type differs from its column's.
+    /// A column chunk outside the file's data, without a codec or data page, with a codec of a
+    /// code the format does not define, or whose physical type differs from its column's.
     Chunk { row_group: usize, column: usize },
     /// The file's rows differ from the sum of its row groups' rows.
     Rows,
@@ -57,9 +58,10 @@ impl From<Thrift> for FooterError {
 pub enum Unsupported {
     /// Repeated, or with more than one optional level: the scanner reads flat columns only.
     Nested,
-    /// INT96 (3), which nothing in WCOL reads, or a code the format does not define.
-    Physical(i32),
-    /// A codec the scanner does not decompress, by its Thrift code.
+    /// INT96, which nothing in WCOL reads.
+    Int96,
+    /// A codec the scanner does not decompress, by its Thrift code: LZO (3), BROTLI (4), LZ4 (5)
+    /// or LZ4_RAW (7) in a footer [`read`] checked.
     Codec(i32),
     /// A codec this build was compiled without: gzip without the `gzip` feature. Raised when a
     /// scan opens, since a planner without it may still size the scan.
@@ -72,8 +74,7 @@ pub struct Leaf {
     /// Its path: the names of the groups above it and its own, joined by dots. A top-level
     /// column's is its name.
     pub name: String,
-    /// Its physical type's Thrift code.
-    pub physical: i32,
+    pub physical: PhysicalType,
     /// A FIXED_LEN_BYTE_ARRAY's width.
     pub type_length: Option<i32>,
     /// What its values mean beyond their physical type.
@@ -91,18 +92,13 @@ impl Leaf {
 
     /// A flat leaf of `physical`, optional or not, without a logical type.
     pub fn flat(name: &str, physical: Physical, optional: bool) -> Self {
-        let (physical, type_length) = match physical {
-            Physical::Boolean => (0, None),
-            Physical::Int32 => (1, None),
-            Physical::Int64 => (2, None),
-            Physical::Float => (4, None),
-            Physical::Double => (5, None),
-            Physical::ByteArray => (6, None),
-            Physical::FixedLenByteArray(width) => (7, i32::try_from(width).ok()),
+        let type_length = match physical {
+            Physical::FixedLenByteArray(width) => i32::try_from(width).ok(),
+            _ => None,
         };
         Self {
             name: name.to_owned(),
-            physical,
+            physical: physical.into(),
             type_length,
             logical: Logical::None,
             max_def: optional.into(),
@@ -123,17 +119,19 @@ pub struct Layout {
 /// without a positive length is a malformed schema.
 fn layout(leaf: &Leaf) -> Result<Result<Layout, Unsupported>, FooterError> {
     let physical = match leaf.physical {
-        0 => Physical::Boolean,
-        1 => Physical::Int32,
-        2 => Physical::Int64,
-        4 => Physical::Float,
-        5 => Physical::Double,
-        6 => Physical::ByteArray,
-        7 => match leaf.type_length.and_then(|len| usize::try_from(len).ok()) {
-            Some(width) if width > 0 => Physical::FixedLenByteArray(width),
-            _ => return Err(FooterError::Schema),
-        },
-        code => return Ok(Err(Unsupported::Physical(code))),
+        PhysicalType::Boolean => Physical::Boolean,
+        PhysicalType::Int32 => Physical::Int32,
+        PhysicalType::Int64 => Physical::Int64,
+        PhysicalType::Float => Physical::Float,
+        PhysicalType::Double => Physical::Double,
+        PhysicalType::ByteArray => Physical::ByteArray,
+        PhysicalType::FixedLenByteArray => {
+            match leaf.type_length.and_then(|len| usize::try_from(len).ok()) {
+                Some(width) if width > 0 => Physical::FixedLenByteArray(width),
+                _ => return Err(FooterError::Schema),
+            }
+        }
+        PhysicalType::Int96 => return Ok(Err(Unsupported::Int96)),
     };
     if !leaf.is_flat() {
         return Ok(Err(Unsupported::Nested));
@@ -202,8 +200,8 @@ impl Footer {
     ///
     /// Checked as [`read`] checks what it can without the file: there are columns, none of
     /// fixed-length byte arrays of no width; there is a chunk for each column of each row group;
-    /// chunks start after the file's magic; and chunks' ends and the rows add up without
-    /// overflow. That each chunk lies in the file's data is for the sender to have checked: a
+    /// chunks start after the file's magic, with a codec the format defines; and chunks' ends
+    /// and the rows add up without overflow. That each chunk lies in the file's data is for the sender to have checked: a
     /// read past the file's end fails at the host.
     pub fn new(
         leaves: Vec<Leaf>,
@@ -225,6 +223,7 @@ impl Footer {
         let placed = |chunk: &Chunk| {
             chunk.start >= FIRST_PAGE
                 && chunk.start.checked_add(chunk.len).is_some()
+                && DEFINED_CODECS.contains(&chunk.codec)
                 && chunk
                     .dictionary
                     .is_none_or(|dictionary| dictionary < chunk.len)
@@ -421,6 +420,10 @@ fn add(
 /// The file's magic comes before any page.
 const FIRST_PAGE: u64 = 4;
 
+/// The codes the format defines for codecs: UNCOMPRESSED (0) to LZ4_RAW (7). A chunk of any
+/// other is malformed; one of these that the scanner does not decompress is [`Unsupported`].
+const DEFINED_CODECS: std::ops::RangeInclusive<i32> = 0..=7;
+
 /// Where a column chunk's pages start, from its first data page's offset and the footer's
 /// dictionary page offset. Some writers set a dictionary offset on chunks without a dictionary
 /// page (0, for one); as parquet-java does, it counts only after the magic and before the
@@ -437,14 +440,14 @@ fn chunk_encodings(info: &ColumnChunkInfo<'_>) -> Option<u64> {
     info.data_page_encodings.or(info.encodings)
 }
 
-fn chunk(info: &ColumnChunkInfo<'_>, code: i32, data_end: u64) -> Option<Chunk> {
+fn chunk(info: &ColumnChunkInfo<'_>, physical: PhysicalType, data_end: u64) -> Option<Chunk> {
     let offset = |value: Option<i64>| value.and_then(|v| u64::try_from(v).ok());
     let data = offset(info.data_page_offset)?;
     let start = chunk_start(data, offset(info.dictionary_page_offset));
     let len = offset(info.compressed_size)?;
     let end = start.checked_add(len)?;
     let inside = start >= FIRST_PAGE && data < end && end <= data_end;
-    if !inside || info.physical_type != Some(code) {
+    if !inside || info.physical_type != Some(physical.code()) {
         return None;
     }
     Some(Chunk {
@@ -452,7 +455,7 @@ fn chunk(info: &ColumnChunkInfo<'_>, code: i32, data_end: u64) -> Option<Chunk> 
         len,
         uncompressed: offset(info.uncompressed_size)?,
         dictionary: (start < data).then(|| data - start),
-        codec: info.codec?,
+        codec: info.codec.filter(|code| DEFINED_CODECS.contains(code))?,
         encodings: chunk_encodings(info),
     })
 }

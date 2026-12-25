@@ -1,7 +1,7 @@
 //! Independent batch-oracle tests for every compiled predicate variant.
 //! These do not share a decoder with a fused path.
 
-use wcol_data::catalog::ColumnKind;
+use wcol_data::catalog::{ColumnKind, PhysicalType};
 use wcol_data::mask::{count, for_each_set, full_mask};
 use wcol_data::{
     DictEntries, DictRef, DictionaryValues, FloatValues, IntValues, WcolBatch, WcolColumn,
@@ -15,7 +15,7 @@ use wcol_predicate::{compile, evaluate_conjunction, scratch_for};
 fn int_meta() -> ColumnMeta {
     ColumnMeta {
         kind: ColumnKind::Number,
-        physical: 2,
+        physical: PhysicalType::Int64,
     }
 }
 
@@ -39,14 +39,14 @@ fn apply(filters: &[wcol_predicate::Filter], column: WcolColumn<'_>, mask: &mut 
 fn float_meta() -> ColumnMeta {
     ColumnMeta {
         kind: ColumnKind::Number,
-        physical: 5,
+        physical: PhysicalType::Double,
     }
 }
 
 fn text_meta() -> ColumnMeta {
     ColumnMeta {
         kind: ColumnKind::Text,
-        physical: 6,
+        physical: PhysicalType::ByteArray,
     }
 }
 

@@ -189,7 +189,7 @@ mod tests {
             })
             .collect();
         let metadata = ParquetMetadataCatalog {
-            leaf_physical: columns.iter().map(|c| c.2).collect(),
+            leaf_physical: columns.iter().map(|c| c.2.code()).collect(),
             leaf_min_i64: vec![ip.map(|r| r.0), None],
             leaf_max_i64: vec![ip.map(|r| r.1), None],
             ..ParquetMetadataCatalog::default()

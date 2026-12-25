@@ -97,7 +97,8 @@ fn scalar_at_quantile(
         }
     }
 
-    if wcol_parquet::physical_type::is_float(physical) {
+    let known = wcol_parquet::physical_type::PhysicalType::from_code(physical);
+    if known.is_some_and(wcol_parquet::physical_type::is_float) {
         if let (Some(min_b), Some(max_b)) = (
             metadata.leaf_min_bytes.get(column).and_then(|v| v.as_ref()),
             metadata.leaf_max_bytes.get(column).and_then(|v| v.as_ref()),
@@ -110,7 +111,7 @@ fn scalar_at_quantile(
         }
     }
 
-    if wcol_parquet::physical_type::is_bytes(physical) {
+    if known.is_some_and(wcol_parquet::physical_type::is_bytes) {
         if let (Some(min_b), Some(max_b)) = (
             metadata.leaf_min_bytes.get(column).and_then(|v| v.as_ref()),
             metadata.leaf_max_bytes.get(column).and_then(|v| v.as_ref()),

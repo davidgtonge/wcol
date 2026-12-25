@@ -1,13 +1,10 @@
 //! A CSV column's values from its fields' bytes: numbers, dates and times straight into
 //! columns at their physical width, text where it lies.
 
-use wcol_data::catalog::{CatalogColumn, Logical, TimeUnit};
+use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType, TimeUnit};
 use wcol_data::date::{days_from_text, digits};
 use wcol_data::{FloatVec, IntVec};
-use wcol_parquet::physical_type::{BYTE_ARRAY, DOUBLE, INT32, INT64};
-
-/// Parquet's BOOLEAN.
-const BOOLEAN: i32 = 0;
+use wcol_parquet::physical_type::{BOOLEAN, BYTE_ARRAY, DOUBLE, INT32, INT64};
 
 /// What a column's fields hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +35,7 @@ impl Kind {
     ];
 
     /// The physical and logical type a column of this kind has in a catalog.
-    pub fn types(self) -> (i32, Logical) {
+    pub fn types(self) -> (PhysicalType, Logical) {
         let timestamp = Logical::Timestamp {
             unit: TimeUnit::Micros,
             utc: false,

@@ -11,7 +11,7 @@ use wcol_exec::tasks::page_copy::program::{
 };
 use wcol_parquet::codec::Codec;
 use wcol_parquet::footer_plan::{Leaf, Plan};
-use wcol_parquet::physical_type::{INT32, INT64};
+use wcol_parquet::physical_type::{PhysicalType, BOOLEAN, INT32, INT64};
 
 /// [`concat_program`], encoded.
 pub fn concat_program_from_footers(footers: &[Plan]) -> WcolResult<Vec<u8>> {
@@ -51,9 +51,9 @@ pub fn chunk_stats(footers: &[Plan]) -> impl Iterator<Item = ChunkStats> + '_ {
 }
 
 /// The range of a column of integers, or of booleans (0), stored as `physical`.
-fn value_range(physical: i32, min: i64, max: i64) -> Option<ValueRange> {
+fn value_range(physical: PhysicalType, min: i64, max: i64) -> Option<ValueRange> {
     Some(match physical {
-        0 => ValueRange::Bool {
+        BOOLEAN => ValueRange::Bool {
             min: min != 0,
             max: max != 0,
         },

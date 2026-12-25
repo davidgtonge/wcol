@@ -225,6 +225,10 @@ fn a_footer_is_built_from_its_parts_and_checked() {
     let (columns, row_groups, mut chunks) = parts();
     chunks[4].len = u64::MAX;
     assert_eq!(Footer::new(columns, row_groups, chunks), bad);
+    // A codec past LZ4_RAW (7), the last the format defines.
+    let (columns, row_groups, mut chunks) = parts();
+    chunks[4].codec = 8;
+    assert_eq!(Footer::new(columns, row_groups, chunks), bad);
     // A dictionary page that fills the chunk leaves no room for its data pages.
     let (columns, row_groups, mut chunks) = parts();
     chunks[4].dictionary = Some(chunks[4].len);
@@ -352,8 +356,8 @@ fn unsupported_types_and_codecs_fail_only_their_columns() {
         groups[1].1[2].codec = Some(7);
     })
     .unwrap();
-    assert_eq!(footer.layout(0), Err(Unsupported::Physical(3)));
-    assert_eq!(footer.column_type(0, 0), Err(Unsupported::Physical(3)));
+    assert_eq!(footer.layout(0), Err(Unsupported::Int96));
+    assert_eq!(footer.column_type(0, 0), Err(Unsupported::Int96));
     assert_eq!(footer.column_type(1, 2), Err(Unsupported::Codec(7)));
     assert!(footer.column_type(0, 2).is_ok());
 }
@@ -387,7 +391,7 @@ fn a_dictionary_offset_counts_only_before_the_data_page() {
 fn bad_footers_are_errors() {
     type Change = fn(&mut Vec<El>, &mut Groups);
     let chunk = |row_group, column| FooterError::Chunk { row_group, column };
-    let cases: [(Change, FooterError); 23] = [
+    let cases: [(Change, FooterError); 25] = [
         (|_, g| g[1].1[2].data = None, chunk(1, 2)),
         (|_, g| g[1].1[2].data = Some(-1), chunk(1, 2)),
         // The data page past the chunk's end, its dictionary page at the start.
@@ -403,6 +407,9 @@ fn bad_footers_are_errors() {
         (|_, g| g[1].1[2].compressed = None, chunk(1, 2)),
         (|_, g| g[1].1[2].uncompressed = None, chunk(1, 2)),
         (|_, g| g[1].1[2].codec = None, chunk(1, 2)),
+        // Codecs the format does not define: one past LZ4_RAW (7), and one below 0.
+        (|_, g| g[1].1[2].codec = Some(8), chunk(1, 2)),
+        (|_, g| g[1].1[2].codec = Some(-1), chunk(1, 2)),
         (|_, g| g[1].1[2].physical = Some(1), chunk(1, 2)),
         (|_, g| g[1].1[2].physical = None, chunk(1, 2)),
         (|_, g| g[1].1[1].external = true, FooterError::ExternalFile),
@@ -424,7 +431,7 @@ fn bad_footers_are_errors() {
 #[test]
 fn bad_schemas_are_errors() {
     let int = leaf("a", 1, 0);
-    let schemas: [&[El]; 9] = [
+    let schemas: [&[El]; 11] = [
         &[],
         &[group("schema", 0, 0)],
         &[group("schema", 0, 2), int],
@@ -437,6 +444,10 @@ fn bad_schemas_are_errors() {
             ("\u{ff}", Some(1), None, Some(0), None),
         ],
         &[int],
+        // Physical types the format does not define: one past FIXED_LEN_BYTE_ARRAY (7), and
+        // one below 0.
+        &[group("schema", 0, 1), leaf("a", 8, 0)],
+        &[group("schema", 0, 1), leaf("a", -1, 0)],
     ];
     for (i, schema) in schemas.into_iter().enumerate() {
         let mut bytes = metadata(schema, &[], Some(0));

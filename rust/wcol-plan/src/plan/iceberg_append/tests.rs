@@ -1,4 +1,5 @@
 use super::*;
+use wcol_data::catalog::PhysicalType;
 use wcol_data::error::ErrorClass;
 use wcol_data::OwnedWcolBatch;
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
@@ -21,7 +22,7 @@ fn field(id: i32, name: &str, required: bool, of: &str) -> Value {
     json!({"id": id, "name": name, "required": required, "type": of})
 }
 
-fn column(name: &str, physical: i32, logical: Logical) -> ExportColumn {
+fn column(name: &str, physical: PhysicalType, logical: Logical) -> ExportColumn {
     ExportColumn {
         name: name.into(),
         optional: true,

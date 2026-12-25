@@ -10,7 +10,7 @@ use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_parquet::footer_plan::{Leaf, Plan};
-use wcol_parquet::physical_type::{BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY, INT32, INT64};
+use wcol_parquet::physical_type::{PhysicalType, BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY, INT32, INT64};
 
 use crate::plan::physical_plan::int_range;
 use crate::plan::refusal::{Refusal, Unread};
@@ -18,11 +18,7 @@ use crate::plan::refusal::{Refusal, Unread};
 use crate::plan::sql_parser::ResultType;
 use crate::plan::table_files::TableFiles;
 #[cfg(feature = "native")]
-use wcol_parquet::physical_type::{DOUBLE, FLOAT};
-
-/// Parquet's code of BOOLEAN, which the planner has no other use for.
-#[cfg(feature = "native")]
-const BOOLEAN: i32 = 0;
+use wcol_parquet::physical_type::{BOOLEAN, DOUBLE, FLOAT};
 
 /// Refuse a query reading `columns` of `files`, one table's, unless WCOL reads each as its
 /// files mean it. Columns past the leaves (row ids, computed columns) are WCOL's own.
@@ -168,7 +164,7 @@ pub(crate) fn stored_type(leaf: &Leaf) -> ResultType {
 
 /// The logical type of a column that prints as `print`, stored as `physical`: [`print`]'s own,
 /// a DECIMAL of as many digits as its integer always holds.
-pub(crate) fn logical(print: Print, physical: i32) -> Logical {
+pub(crate) fn logical(print: Print, physical: PhysicalType) -> Logical {
     match print {
         Print::Plain => Logical::None,
         Print::Decimal { scale } => Logical::Decimal {

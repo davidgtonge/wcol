@@ -6,7 +6,7 @@ use crate::integer as int_pred;
 use crate::integer::IntPred;
 use crate::spec::{ColumnMeta, Literal, Predicate};
 use crate::text::{compile_like, compile_text_compare, compile_text_in, TextPred};
-use wcol_data::catalog::ColumnKind;
+use wcol_data::catalog::{ColumnKind, PhysicalType};
 
 /// Compile plan filters. `None` means a filter shape these kernels do not run.
 pub fn compile<'a>(
@@ -141,8 +141,8 @@ fn compile_one(filter: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> {
     }
 }
 
-fn int_filter(column: u32, pred: IntPred, negated: bool, physical: i32) -> Filter {
-    let pred = if physical == 1 {
+fn int_filter(column: u32, pred: IntPred, negated: bool, physical: PhysicalType) -> Filter {
+    let pred = if physical == PhysicalType::Int32 {
         pred.narrow_i32()
     } else {
         pred

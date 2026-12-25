@@ -13,7 +13,7 @@ use crate::program::codec::{
 use crate::program::result_columns::{push_result_columns, read_result_columns, ResultColumn};
 use crate::program::stream_program::{encode_logical, read_logical};
 use crate::program::types::{SortKey, Window};
-use wcol_data::catalog::Logical;
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_parquet::codec::Codec;
 
 const COORDINATOR_WIRE_VERSION: u8 = 9;
@@ -23,7 +23,7 @@ const COORDINATOR_WIRE_VERSION: u8 = 9;
 pub struct ExportColumn {
     pub name: String,
     pub optional: bool,
-    pub physical: i32,
+    pub physical: PhysicalType,
     pub type_length: i32,
     /// What its values mean: the file says so of a DATE and a TIMESTAMP.
     pub logical: Logical,
@@ -93,7 +93,7 @@ pub(crate) fn push_export_columns(out: &mut Vec<u8>, columns: &[ExportColumn]) {
     for column in columns {
         push_str(out, &column.name);
         out.push(u8::from(column.optional));
-        out.extend_from_slice(&column.physical.to_le_bytes());
+        out.extend_from_slice(&column.physical.code().to_le_bytes());
         out.extend_from_slice(&column.type_length.to_le_bytes());
         encode_logical(out, column.logical);
         match column.field_id {
@@ -113,7 +113,8 @@ pub(crate) fn read_export_columns(
         Ok(ExportColumn {
             name: read_str(bytes)?,
             optional: read_u8(bytes)? != 0,
-            physical: read_i32(bytes)?,
+            physical: PhysicalType::from_code(read_i32(bytes)?)
+                .ok_or(LogicalWireError::UnknownTag)?,
             type_length: read_i32(bytes)?,
             logical: read_logical(bytes)?,
             field_id: match read_u8(bytes)? {
@@ -295,7 +296,7 @@ mod tests {
         let column = ExportColumn {
             name: "n".into(),
             optional: false,
-            physical: 1,
+            physical: PhysicalType::Int32,
             type_length: 0,
             logical: Logical::Integer {
                 bits: 32,

@@ -11,7 +11,9 @@ use wcol_exec::program::result_columns::Print;
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
 use wcol_exec::tasks::join::JoinProgram;
 use wcol_exec::tasks::scan::program::{RowSend, Rows, ScanOutput, ScanProgram};
-use wcol_parquet::physical_type::{is_float, is_integer, DOUBLE, FIXED_LEN_BYTE_ARRAY, INT64};
+use wcol_parquet::physical_type::{
+    is_float, is_integer, PhysicalType, DOUBLE, FIXED_LEN_BYTE_ARRAY, INT64,
+};
 
 /// The columns of the table written by operands that would each write `operands`' columns alone,
 /// each beside how its values print, which is what they mean.
@@ -36,7 +38,7 @@ pub(crate) fn union_columns(
 fn union_column(
     ((table, print), (operand, own)): (&(ExportColumn, Print), &(ExportColumn, Print)),
 ) -> WcolResult<(ExportColumn, Print)> {
-    let both = |is: fn(i32) -> bool| is(table.physical) && is(operand.physical);
+    let both = |is: fn(PhysicalType) -> bool| is(table.physical) && is(operand.physical);
     let number = |physical| is_integer(physical) || is_float(physical);
     // Only a fixed-length type has a length.
     let lengths =
@@ -124,7 +126,7 @@ mod tests {
     use wcol_data::error::ErrorClass;
     use wcol_parquet::physical_type::{BYTE_ARRAY, INT32};
 
-    fn column(name: &str, physical: i32, optional: bool) -> (ExportColumn, Print) {
+    fn column(name: &str, physical: PhysicalType, optional: bool) -> (ExportColumn, Print) {
         let column = ExportColumn {
             name: name.to_string(),
             optional,

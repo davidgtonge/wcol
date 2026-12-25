@@ -294,7 +294,7 @@ impl ParquetMetadataCatalog {
             Type::Int => physical_type::INT64,
             Type::Float => physical_type::DOUBLE,
         };
-        (physical, distinct, range)
+        (physical.code(), distinct, range)
     }
 
     /// Leaf `id`'s integer bounds, where the footers give both.
@@ -313,7 +313,7 @@ impl ParquetMetadataCatalog {
                 expr: ColumnExpr::Constant(Value::Int(value)),
                 ..
             }) => i32::try_from(*value).is_ok(),
-            _ => self.leaf_physical.get(id as usize) == Some(&physical_type::INT32),
+            _ => self.leaf_physical.get(id as usize) == Some(&physical_type::INT32.code()),
         };
         match narrow(left) && narrow(right) {
             true => IntWidth::Int32,
@@ -325,7 +325,7 @@ impl ParquetMetadataCatalog {
     #[cfg(feature = "csv")]
     pub fn without_statistics(leaves: &[wcol_parquet::footer_plan::Leaf]) -> Self {
         Self {
-            leaf_physical: leaves.iter().map(|leaf| leaf.physical).collect(),
+            leaf_physical: leaves.iter().map(|leaf| leaf.physical.code()).collect(),
             row_id: row_id_column(leaves.len()),
             ..Self::default()
         }
@@ -376,7 +376,7 @@ impl ParquetMetadataCatalog {
                     })
                     .collect(),
             }],
-            leaf_physical: leaves.iter().map(|leaf| leaf.physical).collect(),
+            leaf_physical: leaves.iter().map(|leaf| leaf.physical.code()).collect(),
             leaf_distinct_upper: leaf_distinct_upper(leaves, &chunks),
             leaf_dictionary_bytes: leaf_dictionary_bytes(leaves, &chunks),
             leaf_min_i64,
@@ -397,7 +397,7 @@ mod tests {
     #[test]
     fn a_computed_range_is_none_where_it_would_overflow() {
         let catalog = ParquetMetadataCatalog {
-            leaf_physical: vec![physical_type::INT32, physical_type::INT64],
+            leaf_physical: vec![1, 2],
             leaf_min_i64: vec![Some(0), Some(i64::MIN)],
             leaf_max_i64: vec![Some(i64::from(i32::MAX)), Some(119)],
             ..ParquetMetadataCatalog::default()

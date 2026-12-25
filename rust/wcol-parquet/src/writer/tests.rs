@@ -1,8 +1,9 @@
 use super::*;
 use compact_parquet_thrift::{Error as ThriftError, Reader, WireType};
+use wcol_data::catalog::PhysicalType::{Int32, Int64};
 use wcol_data::catalog::TimeUnit;
 
-fn column(name: &str, optional: bool, physical: i32) -> ParquetSinkColumn {
+fn column(name: &str, optional: bool, physical: PhysicalType) -> ParquetSinkColumn {
     ParquetSinkColumn {
         name: name.into(),
         optional,
@@ -17,7 +18,7 @@ fn column(name: &str, optional: bool, physical: i32) -> ParquetSinkColumn {
 /// made `partitionBy` files five times the size of an unpartitioned export.
 #[test]
 fn row_groups_keep_only_the_dictionary_entries_they_use() {
-    let schema = column("d", false, 6);
+    let schema = column("d", false, PhysicalType::ByteArray);
     let chunk = |ids: &[u32]| {
         let held = Held {
             dictionary: Some(DictEntries::byte_arrays(&["a", "b", "c", "d"])),
@@ -36,7 +37,7 @@ fn row_groups_keep_only_the_dictionary_entries_they_use() {
 /// last one ended at, and only rows with a value have one.
 #[test]
 fn presence_goes_on_from_one_batch_to_the_next() {
-    let schema = column("n", true, 2);
+    let schema = column("n", true, PhysicalType::Int64);
     let mut held = Held::new(&schema);
     let batch = WcolColumn::I64 {
         column: 0,
@@ -61,7 +62,7 @@ fn dates_and_timestamps_are_annotated() {
         timestamp(TimeUnit::Micros, false),
         timestamp(TimeUnit::Nanos, true),
     ];
-    let schema = |physical: [i32; 5]| -> Vec<_> {
+    let schema = |physical: [PhysicalType; 5]| -> Vec<_> {
         (logicals.iter().zip(physical))
             .map(|(&logical, physical)| ParquetSinkColumn {
                 logical,
@@ -71,15 +72,15 @@ fn dates_and_timestamps_are_annotated() {
     };
     let open =
         |physical| ParquetEncode::open_typed(schema(physical), ParquetEncodeConfig::FULL_FILE);
-    let mut file = open([1, 1, 2, 2, 2]).unwrap();
+    let mut file = open([Int32, Int32, Int64, Int64, Int64]).unwrap();
     file.finish_file().unwrap();
     let mut bytes = Vec::new();
     file.take_output(&mut bytes);
     let footer = crate::plan_footer(&bytes[4..bytes.len() - 8], bytes.len() as u64).unwrap();
     let read: Vec<_> = footer.leaves.iter().map(|leaf| leaf.logical).collect();
     assert_eq!(read, logicals);
-    assert!(open([1, 2, 2, 2, 2]).is_err());
-    assert!(open([1, 1, 2, 1, 2]).is_err());
+    assert!(open([Int32, Int64, Int64, Int64, Int64]).is_err());
+    assert!(open([Int32, Int32, Int64, Int32, Int64]).is_err());
 }
 
 /// A file of two row groups, of a column of dictionary ids and one of integers.
@@ -88,7 +89,10 @@ fn two_row_groups() -> Vec<u8> {
         max_row_group_rows: 2,
         ..ParquetEncodeConfig::default()
     };
-    let schema = vec![column("d", false, 6), column("n", true, 2)];
+    let schema = vec![
+        column("d", false, PhysicalType::ByteArray),
+        column("n", true, PhysicalType::Int64),
+    ];
     let mut file = ParquetEncode::open_typed(schema, config).unwrap();
     let dictionary = wcol_data::DictionaryValues {
         scope: 0,
@@ -218,44 +222,56 @@ fn a_failure_says_whether_the_writer_the_rows_or_the_engine_is_at_fault() {
     let said = |class, text: &str| (class, text.to_string());
 
     assert_eq!(
-        failure(column("n", false, 2), gzip, &[]),
+        failure(column("n", false, PhysicalType::Int64), gzip, &[]),
         said(ErrorClass::Refused, "the writer has no Gzip")
     );
     assert_eq!(
-        failure(column("n", false, 3), default, &[]),
+        failure(column("n", false, PhysicalType::Int96), default, &[]),
         said(ErrorClass::Refused, "unsupported parquet physical type 3")
     );
     assert_eq!(
         failure(
-            column("n", false, 2),
+            column("n", false, PhysicalType::Int64),
             one_row_group,
             &[ints(&[1, 2], &[1, 1])]
         ),
         said(ErrorClass::Refused, "max_row_groups exceeded")
     );
     assert_eq!(
-        failure(table(column("n", false, 2)), default, &null),
+        failure(
+            table(column("n", false, PhysicalType::Int64)),
+            default,
+            &null
+        ),
         said(ErrorClass::BadInput, "null in required column n")
     );
     assert_eq!(
-        failure(table(column("s", false, 6)), default, &[blob]),
+        failure(
+            table(column("s", false, PhysicalType::ByteArray)),
+            default,
+            &[blob]
+        ),
         said(
             ErrorClass::BadInput,
             "column s holds text that is not UTF-8"
         )
     );
     assert_eq!(
-        failure(column("n", false, 2), default, &null),
+        failure(column("n", false, PhysicalType::Int64), default, &null),
         said(ErrorClass::Bug, "null in required column n")
     );
     assert_eq!(
-        failure(column("n", false, 1), default, &[ints(&[1 << 40], &[1])]),
+        failure(
+            column("n", false, PhysicalType::Int32),
+            default,
+            &[ints(&[1 << 40], &[1])]
+        ),
         said(ErrorClass::Bug, "value 1099511627776 does not fit INT32")
     );
     // A DATE's days are the rows' own: past INT32, what a Parquet DATE does not hold.
     let day = ParquetSinkColumn {
         logical: Logical::Date,
-        ..column("d", false, 1)
+        ..column("d", false, PhysicalType::Int32)
     };
     assert_eq!(
         failure(day, default, &[ints(&[1 << 40], &[1])]),
@@ -265,7 +281,11 @@ fn a_failure_says_whether_the_writer_the_rows_or_the_engine_is_at_fault() {
         )
     );
     assert_eq!(
-        failure(column("b", false, 0), default, &[ints(&[2], &[1])]),
+        failure(
+            column("b", false, PhysicalType::Boolean),
+            default,
+            &[ints(&[2], &[1])]
+        ),
         said(ErrorClass::Bug, "boolean value 2 is not 0 or 1")
     );
 }
@@ -275,7 +295,10 @@ fn a_failure_says_whether_the_writer_the_rows_or_the_engine_is_at_fault() {
 #[test]
 fn opening_a_sink_reserves_no_row_group() {
     let sink = ParquetEncode::open_typed(
-        vec![column("Title", true, 6), column("c", false, 2)],
+        vec![
+            column("Title", true, PhysicalType::ByteArray),
+            column("c", false, PhysicalType::Int64),
+        ],
         ParquetEncodeConfig::FULL_FILE,
     )
     .unwrap();

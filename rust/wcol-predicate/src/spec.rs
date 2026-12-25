@@ -2,16 +2,15 @@
 //! carries it and [`compile`](crate::compile) turns it into a [`Filter`](crate::Filter); and
 //! what compiling needs to know of a column.
 
-use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
 
 use crate::float_key::float_key;
 
-/// Minimal column metadata for compile. `physical` is the Parquet physical type tag
-/// (`4` FLOAT, `5` DOUBLE).
+/// Minimal column metadata for compile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColumnMeta {
     pub kind: ColumnKind,
-    pub physical: i32,
+    pub physical: PhysicalType,
 }
 
 impl ColumnMeta {
@@ -23,7 +22,7 @@ impl ColumnMeta {
     }
 
     pub fn is_float(self) -> bool {
-        matches!(self.physical, 4 | 5)
+        self.physical.is_float()
     }
 }
 

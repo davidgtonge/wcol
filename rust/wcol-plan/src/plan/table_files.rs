@@ -12,7 +12,6 @@ use wcol_parquet::Plan;
 #[cfg(feature = "csv")]
 use crate::plan::csv::CsvFile;
 use crate::plan::physical_plan::ParquetMetadataCatalog;
-use crate::plan::refusal::physical_name;
 
 /// One of a job's files, shared, as a long-lived host keeps what it read of them between jobs.
 #[derive(Clone, Debug)]
@@ -201,7 +200,7 @@ fn declared(leaf: &Leaf) -> String {
     format!(
         "{} {levels} {}{} ({})",
         leaf.name,
-        physical_name(leaf.physical),
+        leaf.physical.name(),
         width.unwrap_or_default(),
         leaf.logical
     )

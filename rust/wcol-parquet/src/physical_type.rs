@@ -1,22 +1,25 @@
-//! Parquet physical types (`Type` in the Parquet Thrift schema) as the footer reports them.
+//! Parquet physical types (`Type` in the Parquet Thrift schema) as the footer reports them:
+//! [`PhysicalType`]'s cases and tests under the names the planner and the tasks import.
 
-pub const BOOLEAN: i32 = 0;
-pub const INT32: i32 = 1;
-pub const INT64: i32 = 2;
-pub const FLOAT: i32 = 4;
-pub const DOUBLE: i32 = 5;
-pub const BYTE_ARRAY: i32 = 6;
-pub const FIXED_LEN_BYTE_ARRAY: i32 = 7;
+pub use wcol_data::catalog::PhysicalType;
 
-pub fn is_float(physical: i32) -> bool {
-    matches!(physical, FLOAT | DOUBLE)
+pub const BOOLEAN: PhysicalType = PhysicalType::Boolean;
+pub const INT32: PhysicalType = PhysicalType::Int32;
+pub const INT64: PhysicalType = PhysicalType::Int64;
+pub const FLOAT: PhysicalType = PhysicalType::Float;
+pub const DOUBLE: PhysicalType = PhysicalType::Double;
+pub const BYTE_ARRAY: PhysicalType = PhysicalType::ByteArray;
+pub const FIXED_LEN_BYTE_ARRAY: PhysicalType = PhysicalType::FixedLenByteArray;
+
+pub fn is_float(physical: PhysicalType) -> bool {
+    physical.is_float()
 }
 
-pub fn is_integer(physical: i32) -> bool {
-    matches!(physical, INT32 | INT64)
+pub fn is_integer(physical: PhysicalType) -> bool {
+    physical.is_integer()
 }
 
 /// Byte-string columns: text to SQL.
-pub fn is_bytes(physical: i32) -> bool {
-    matches!(physical, BYTE_ARRAY | FIXED_LEN_BYTE_ARRAY)
+pub fn is_bytes(physical: PhysicalType) -> bool {
+    physical.is_bytes()
 }

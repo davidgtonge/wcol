@@ -245,29 +245,25 @@ pub(crate) enum Wrote {
     TooLarge,
 }
 
-/// What an output port holds.
-enum Out {
-    /// No buffer: a native host took the last one, and gives the port another.
-    Taken,
-    /// A buffer the task writes.
-    Open(Box<[u8]>),
-    /// A buffer the host reads or takes: the task writes no more until the host releases it
-    /// or gives the port another.
-    Published(Box<[u8]>),
-}
-
 /// An output port: a buffer the task writes, then publishes for the host to read or take.
+/// Its buffer and whether it is published are two plain fields, read on every step: one enum
+/// of the three states moved the buffer through each publish, release and take.
 pub(crate) struct OutPort {
-    slot: Out,
+    /// `None` once a native host took the buffer, until it gives the port another.
+    buf: Option<Box<[u8]>>,
     /// Bytes the task has written into the buffer.
     len: usize,
+    /// Published: the host reads or takes the buffer, and the task writes no more until the
+    /// host releases it or gives the port another. Never set without a buffer.
+    full: bool,
 }
 
 impl OutPort {
     pub(crate) fn new(cap: usize) -> Self {
         Self {
-            slot: Out::Open(vec![0; cap].into_boxed_slice()),
+            buf: Some(vec![0; cap].into_boxed_slice()),
             len: 0,
+            full: false,
         }
     }
 
@@ -278,8 +274,8 @@ impl OutPort {
         &mut self,
         write: impl FnOnce(&mut [u8]) -> Result<Option<usize>, E>,
     ) -> Result<Wrote, E> {
-        let room = match &mut self.slot {
-            Out::Open(buf) if self.len < buf.len() => &mut buf[self.len..],
+        let room = match &mut self.buf {
+            Some(buf) if !self.full && self.len < buf.len() => &mut buf[self.len..],
             _ => {
                 self.publish();
                 return Ok(Wrote::Blocked);
@@ -291,7 +287,7 @@ impl OutPort {
                 Wrote::Moved
             }
             None if self.len > 0 => {
-                self.publish();
+                self.full = true;
                 Wrote::Blocked
             }
             None => Wrote::TooLarge,
@@ -301,75 +297,59 @@ impl OutPort {
     /// What the task has written, published or not.
     #[cfg(test)]
     pub(crate) fn written(&self) -> &[u8] {
-        match &self.slot {
-            Out::Open(buf) | Out::Published(buf) => &buf[..self.len],
-            Out::Taken => &[],
-        }
+        self.buf.as_deref().map_or(&[], |buf| &buf[..self.len])
     }
 
     /// Bytes the port's buffer holds in all.
     #[cfg(test)]
     pub(crate) fn cap(&self) -> usize {
-        match &self.slot {
-            Out::Open(buf) | Out::Published(buf) => buf.len(),
-            Out::Taken => 0,
-        }
+        self.buf.as_deref().map_or(0, <[u8]>::len)
     }
 
     /// Publish what the task has written, if anything: whether the port has news for its host,
     /// bytes to read or take, or, natively, no buffer to write into.
     pub(crate) fn publish(&mut self) -> bool {
-        self.slot = match std::mem::replace(&mut self.slot, Out::Taken) {
-            Out::Open(buf) if self.len > 0 => Out::Published(buf),
-            slot => slot,
-        };
-        !matches!(self.slot, Out::Open(_))
+        self.full |= self.len > 0;
+        self.full || self.buf.is_none()
     }
 
     /// Whether the host has published bytes still to read or take.
     pub(crate) fn is_published(&self) -> bool {
-        matches!(self.slot, Out::Published(_))
+        self.full
     }
 
     /// What the published slot holds for the host: nothing while it is not published.
     pub(crate) fn published(&self) -> &[u8] {
-        match &self.slot {
-            Out::Published(buf) => &buf[..self.len],
-            Out::Open(_) | Out::Taken => &[],
+        match &self.buf {
+            Some(buf) if self.full => &buf[..self.len],
+            _ => &[],
         }
     }
 
     /// The host has read the published slot: the task writes it from its start again.
     pub(crate) fn release(&mut self) -> WcolResult<()> {
-        match std::mem::replace(&mut self.slot, Out::Taken) {
-            Out::Published(buf) => {
-                self.slot = Out::Open(buf);
-                self.len = 0;
-                Ok(())
-            }
-            slot => {
-                self.slot = slot;
-                Err(WcolError::from("output slot empty"))
-            }
+        if !self.full {
+            return Err(WcolError::from("output slot empty"));
         }
+        self.len = 0;
+        self.full = false;
+        Ok(())
     }
 
     /// Take the published buffer and the bytes it holds: `None` while nothing is published.
     #[cfg(feature = "native")]
     pub(crate) fn take(&mut self) -> Option<(Box<[u8]>, usize)> {
-        match std::mem::replace(&mut self.slot, Out::Taken) {
-            Out::Published(buf) => Some((buf, std::mem::take(&mut self.len))),
-            slot => {
-                self.slot = slot;
-                None
-            }
+        if !self.full {
+            return None;
         }
+        self.full = false;
+        Some((self.buf.take()?, std::mem::take(&mut self.len)))
     }
 
     /// Give the port, which holds no buffer, a free one of `size` bytes.
     #[cfg(feature = "native")]
     pub(crate) fn give(&mut self, buf: Box<[u8]>, size: usize) -> WcolResult<()> {
-        if !matches!(self.slot, Out::Taken) {
+        if self.buf.is_some() {
             return Err(WcolError::from("output port already holds a buffer"));
         }
         if buf.len() != size {
@@ -378,7 +358,7 @@ impl OutPort {
                 buf.len()
             )));
         }
-        self.slot = Out::Open(buf);
+        self.buf = Some(buf);
         Ok(())
     }
 }

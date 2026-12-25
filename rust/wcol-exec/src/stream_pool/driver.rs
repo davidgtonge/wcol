@@ -168,6 +168,7 @@ impl Driver {
 /// Repeat `step`, which says whether it moved the task on, until it does not, fails, or has
 /// done `max_work`: the work done. A failure is the session's `error`. Every kind of task is
 /// stepped through here.
+#[inline(always)]
 pub(super) fn step_until(
     max_work: u32,
     error: &mut Option<WcolError>,

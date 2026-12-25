@@ -19,6 +19,9 @@ const PAGE_ROWS: u32 = 1000;
 /// The integers a JSON reader holds exactly as a double: WCOL prints larger ones as text.
 const SAFE_INTEGER: u64 = (1 << 53) - 1;
 
+/// What Athena calls the Glue catalog, in any case.
+pub const CATALOG: &str = "AwsDataCatalog";
+
 pub struct Athena {
     pub api: Api,
     /// What a query's table names are in.

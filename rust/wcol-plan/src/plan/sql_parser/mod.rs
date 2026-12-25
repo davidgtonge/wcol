@@ -43,6 +43,9 @@ mod union;
 mod unnest;
 mod walk;
 
+#[cfg(feature = "iceberg")]
+use std::borrow::Cow;
+
 pub use ast::*;
 pub use beside::{excluded, set_joined};
 pub use inline::{inline, subquery, Answer, Inlined, Nesting, Value};
@@ -112,6 +115,37 @@ pub fn parse_query(input: &str) -> PResult<Written<'_>> {
 #[cfg(feature = "iceberg")]
 pub fn names_read(sql: &str) -> PResult<Vec<Ident<'_>>> {
     Ok(walk::sources_named(&mut parse_query(sql)?))
+}
+
+/// `sql` with each table named alone that it names `within` a catalog and database, or the last of
+/// these. Blanks stand for what is left out, so that all else keeps its place. An error if a table is
+/// in another, or if a query of a WITH has its name, which it would then be read as.
+#[cfg(feature = "iceberg")]
+pub fn tables_alone<'a>(sql: &'a str, within: &[&str]) -> PResult<Cow<'a, str>> {
+    let mut parser = Parser::new(sql)?;
+    parser.parse_whole()?;
+    let mut alone = Cow::Borrowed(sql);
+    for Within { at, path, table } in &parser.within {
+        let refused = |msg| Err(ParseError { msg, at: at.start });
+        let is_ours = within.len().checked_sub(path.len()).is_some_and(|from| {
+            let ours = within[from..].iter();
+            (ours.zip(path)).all(|(ours, name)| ours.eq_ignore_ascii_case(name.0))
+        });
+        if !is_ours {
+            return refused("a table of another database is not supported");
+        }
+        if parser
+            .with
+            .iter()
+            .any(|name| lower::same_name(*name, *table))
+        {
+            return refused("a table with the name of a WITH query is not supported");
+        }
+        // Of as many bytes, whatever they were.
+        let blank = " ".repeat(at.len());
+        alone.to_mut().replace_range(at.clone(), &blank);
+    }
+    Ok(alone)
 }
 
 #[cfg(test)]

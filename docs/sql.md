@@ -30,7 +30,7 @@ Refused:
 - After a `FULL JOIN … USING (k)`, `k` alone and `SELECT *`. Write `COALESCE(a.k, b.k)`.
 - `NATURAL`, `ASOF`, `POSITIONAL` and `LATERAL` joins.
 - `t.*` under a name, as `t.* AS x`, in an expression or in an aggregate.
-- `VALUES`, `UNNEST`, `PIVOT`, `USING SAMPLE`, table functions, and a table's name in another case.
+- `VALUES`, `UNNEST`, `PIVOT`, `USING SAMPLE`, table functions, and a table named with its schema, as `sales.orders`, but [in front of Athena](athena.md#what-happens-to-a-query).
 
 ## Set operations, `WITH` and nested queries
 

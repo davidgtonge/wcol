@@ -1330,3 +1330,45 @@ fn names_every_table_a_query_reads() {
     let sql = "WITH w AS (SELECT k FROM a) SELECT k FROM w UNION ALL SELECT k FROM b";
     assert_eq!(named(sql), "a b w");
 }
+
+#[test]
+#[cfg(feature = "iceberg")]
+fn a_table_may_be_named_with_its_database() {
+    let within = ["awsdatacatalog", "sales"];
+    let alone = |sql| super::tables_alone(sql, &within);
+    let cases = [
+        ("SELECT a FROM orders", "SELECT a FROM orders"),
+        (
+            r#"SELECT "sales"."orders"."a" FROM "AwsDataCatalog"."sales"."orders" LIMIT 1"#,
+            r#"SELECT         "orders"."a" FROM                          "orders" LIMIT 1"#,
+        ),
+        (
+            "SELECT o.a FROM Sales . orders o JOIN sales.lines AS l ON o.k = l.k",
+            "SELECT o.a FROM         orders o JOIN       lines AS l ON o.k = l.k",
+        ),
+        (
+            "WITH w AS (SELECT a FROM sales.orders) SELECT a FROM w WHERE a > (SELECT 1 FROM sales.lines)",
+            "WITH w AS (SELECT a FROM       orders) SELECT a FROM w WHERE a > (SELECT 1 FROM       lines)",
+        ),
+        // A text is none.
+        ("SELECT a FROM t WHERE b = 'sales.orders'", "SELECT a FROM t WHERE b = 'sales.orders'"),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(alone(sql).unwrap(), expected);
+    }
+    for sql in [
+        "SELECT a FROM hr.orders",
+        "SELECT a FROM other.sales.orders",
+        "SELECT a FROM x.awsdatacatalog.sales.orders",
+        "SELECT hr.orders.a FROM orders",
+        "SELECT a FROM orders JOIN hr.orders AS o ON orders.a = o.a",
+        // It is the table, where `orders` alone would be the query.
+        "WITH orders AS (SELECT 1 AS a) SELECT a FROM sales.orders",
+        "WITH Orders AS (SELECT a FROM sales.orders) SELECT a FROM orders",
+    ] {
+        assert!(alone(sql).is_err(), "{sql}");
+    }
+    // Without a database that is known, none is taken for another.
+    let why = parse_sql_v0("SELECT a FROM sales.orders").unwrap_err();
+    assert_eq!(why.at, 14);
+}

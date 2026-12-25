@@ -739,7 +739,8 @@ fn the_command_learns_athenas_tables_with_a_containers_role() {
     ]);
     let (_command, address) = command(&served, &athena);
     // A query of a WITH is no table, and needs none of its name.
-    let sql = "WITH big AS (SELECT id FROM events WHERE id > 397) SELECT COUNT(*) FROM big";
+    let sql =
+        r#"WITH big AS (SELECT id FROM "db"."Events" WHERE id > 397) SELECT COUNT(*) FROM big"#;
     let theirs = |id: &str| id.len() < 36;
     let first = begin(&address, sql, "0");
     assert!(theirs(&first), "{first}");

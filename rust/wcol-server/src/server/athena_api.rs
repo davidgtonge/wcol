@@ -18,6 +18,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_http::Reply;
 
 use super::{header_text, Beside, Failed, Server};
+use crate::athena::CATALOG;
 use crate::executions::{Begun, Execution, Outcome, ROWS_BYTES};
 use crate::output::Output;
 use crate::result_set::ResultSet;
@@ -163,7 +164,7 @@ fn is_ours(request: &Value, database: &str) -> Result<(), String> {
     if context["Database"].is_null() || other("Database", database) {
         return Err(format!("its database is not {database}"));
     }
-    if other("Catalog", "AwsDataCatalog") {
+    if other("Catalog", CATALOG) {
         return Err("it is of another catalog".into());
     }
     match request["ExecutionParameters"].as_array() {

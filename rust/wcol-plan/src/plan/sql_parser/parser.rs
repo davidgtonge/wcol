@@ -5,6 +5,7 @@ use super::plan::decimal_literal;
 use super::walk::size;
 use super::*;
 use std::borrow::Cow;
+use std::ops::Range;
 use wcol_predicate::CmpOp;
 
 /// SQL arrives over HTTP, and the parser and planner recurse over the tree, so input size,
@@ -28,6 +29,23 @@ pub(super) struct Parser<'a> {
     /// Nested queries closed so far, each [`Subquery::id`] the count before it.
     subqueries: usize,
     set_operations: usize,
+    /// The names of tables written with what they are in.
+    pub(super) within: Vec<Within<'a>>,
+    /// The names of all WITH queries.
+    pub(super) with: Vec<Ident<'a>>,
+}
+
+/// `"sales"."orders"`: a table by its database, or by its catalog and database.
+#[cfg_attr(
+    not(feature = "iceberg"),
+    expect(dead_code, reason = "only where it is, for its refusal")
+)]
+pub(super) struct Within<'a> {
+    /// The text before the table's own name.
+    pub(super) at: Range<usize>,
+    /// The database, and the catalog before it.
+    pub(super) path: Vec<Ident<'a>>,
+    pub(super) table: Ident<'a>,
 }
 
 impl<'a> Parser<'a> {
@@ -47,6 +65,8 @@ impl<'a> Parser<'a> {
             nodes: 0,
             subqueries: 0,
             set_operations: 0,
+            within: Vec::new(),
+            with: Vec::new(),
         })
     }
 
@@ -89,11 +109,44 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub fn parse_query(mut self) -> PResult<Written<'a>> {
+    /// The statement, all of it.
+    pub(super) fn parse_whole(&mut self) -> PResult<Written<'a>> {
         let query = self.parse_select()?;
         let _ = self.eat(TokKind::Semi)?;
         self.expect(TokKind::Eof)?;
         Ok(query)
+    }
+
+    pub fn parse_query(mut self) -> PResult<Written<'a>> {
+        let query = self.parse_whole()?;
+        match self.within.first() {
+            Some(within) => Err(ParseError {
+                msg: "a table's name with its database's is not supported",
+                at: within.at.start,
+            }),
+            None => Ok(query),
+        }
+    }
+
+    /// A name with where it starts.
+    fn parse_part(&mut self) -> PResult<(usize, Ident<'a>)> {
+        Ok((self.cur.start, self.parse_ident()?))
+    }
+
+    /// `table`, as `within` a database or that of a catalog, which is noted.
+    fn table_in(
+        &mut self,
+        within: &[(usize, Ident<'a>)],
+        (at, table): (usize, Ident<'a>),
+    ) -> Ident<'a> {
+        if let Some((start, _)) = within.first() {
+            self.within.push(Within {
+                at: *start..at,
+                path: within.iter().map(|(_, name)| *name).collect(),
+                table,
+            });
+        }
+        table
     }
 
     /// `[WITH ...] select [op select ...] [ORDER BY ...] [LIMIT ...]`: a query, INTERSECT binding
@@ -506,7 +559,11 @@ impl<'a> Parser<'a> {
                 columns: Vec::new(),
             }
         } else {
-            Source::Named(self.parse_ident()?)
+            let (mut within, mut table) = (Vec::new(), self.parse_part()?);
+            while self.eat(TokKind::Dot)? {
+                within.push(std::mem::replace(&mut table, self.parse_part()?));
+            }
+            Source::Named(self.table_in(&within, table))
         };
         let alias = match self.eat(TokKind::KwAs)? || self.alias_follows() {
             true => Some(self.parse_ident()?),
@@ -556,6 +613,7 @@ impl<'a> Parser<'a> {
             self.expect(TokKind::LParen)?;
             let query = self.deeper(Self::parse_select)?;
             self.expect(TokKind::RParen)?;
+            self.with.push(name);
             with.push(Cte {
                 id: self.close()?,
                 name,
@@ -1125,6 +1183,7 @@ impl<'a> Parser<'a> {
                 self.parse_over(aggregate)
             }
             TokKind::Ident => {
+                let start = self.cur.start;
                 let id = self.parse_ident()?;
                 // `DATE '2020-01-02'` is its string cast to a DATE, and so of a TIMESTAMP.
                 let typed = ["date", "timestamp", "timestamptz"];
@@ -1150,9 +1209,18 @@ impl<'a> Parser<'a> {
                     if self.eat(TokKind::Star)? {
                         return Ok(Expr::StarOf(id));
                     }
+                    let (mut within, mut table) = (Vec::new(), (start, id));
+                    let mut column = self.parse_part()?;
+                    while self.eat(TokKind::Dot)? {
+                        let next = self.parse_part()?;
+                        within.push(std::mem::replace(
+                            &mut table,
+                            std::mem::replace(&mut column, next),
+                        ));
+                    }
                     Ok(Expr::Qualified {
-                        table: id,
-                        column: self.parse_ident()?,
+                        table: self.table_in(&within, table),
+                        column: column.1,
                     })
                 } else {
                     Ok(Expr::Ident(id))

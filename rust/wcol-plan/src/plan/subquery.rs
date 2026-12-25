@@ -182,7 +182,10 @@ impl Sources {
 
     /// Table `from`.
     pub fn table(&self, from: &str) -> WcolResult<&SourceTable> {
-        let table = self.tables.iter().find(|table| table.name == from);
+        let table = self
+            .tables
+            .iter()
+            .find(|table| table.name.eq_ignore_ascii_case(from));
         table.ok_or_else(|| {
             let message = format!("FROM {from} is not a table in sources");
             WcolError::new(ErrorClass::BadInput, message)

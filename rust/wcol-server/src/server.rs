@@ -18,6 +18,7 @@
 //! SQL is Trino's. So does what is no query, a write among them. `x-wcol-engine` says which of the two
 //! answered, and `x-wcol-reason` why it was not this one.
 
+use std::borrow::Cow;
 use std::io::Read;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,10 +29,11 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_http::{Connections, Method, Reply, Request};
+use wcol_plan::plan::iceberg_table::tables_alone;
 use wcol_plan::plan::job::{Dialect, Sql};
 use wcol_remote::turns::{Turn, Turns};
 
-use crate::athena::Athena;
+use crate::athena::{Athena, CATALOG};
 use crate::background;
 use crate::executions::Executions;
 use crate::lake::{Answer, Lake, Limits, Table};
@@ -271,10 +273,14 @@ impl Server {
     fn answer(&self, sql: &str, stop: &AtomicBool) -> Result<(Duration, Answer), Failed> {
         let mut waited = Duration::ZERO;
         let turn = self.turn(&self.turns, &mut waited)?;
+        let alone = match &self.athena {
+            Some(beside) => tables_alone(sql, &[CATALOG, &beside.athena.database])?,
+            None => Cow::Borrowed(sql),
+        };
         // Its version is chosen now, not when it came.
-        let versions = self.versions.named_in(sql)?;
+        let versions = self.versions.named_in(&alone)?;
         let sql = Sql {
-            text: sql,
+            text: &alone,
             dialect: self.settings.dialect,
         };
         let planned = self.lake.plan(&versions, sql, self.settings.limits)?;

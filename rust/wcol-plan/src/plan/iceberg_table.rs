@@ -1,6 +1,7 @@
 //! An Iceberg table's columns, data files and deleted rows, found by reading its metadata a file
 //! at a time. What to read next is decided here; the host reads it.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -146,6 +147,12 @@ fn ranges_rule_out(test: &Predicate, id: i32, ranges: &Ranges) -> bool {
 pub fn tables_named(sql: &str) -> WcolResult<Vec<&str>> {
     let names = names_read(sql).map_err(unparsed)?;
     Ok(names.into_iter().map(|name| name.0).collect())
+}
+
+/// `sql` with the tables that it names `within` a catalog and database named alone
+/// ([`sql_parser::tables_alone`](crate::plan::sql_parser::tables_alone)).
+pub fn tables_alone<'a>(sql: &'a str, within: &[&str]) -> WcolResult<Cow<'a, str>> {
+    crate::plan::sql_parser::tables_alone(sql, within).map_err(unparsed)
 }
 
 /// What `sql` keeps of the rows of table `name`, of `columns`, each time it reads them

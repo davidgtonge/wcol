@@ -11,7 +11,6 @@ import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runLocalGraph } from "./helpers/in-process.ts";
-import { isHashReducer } from "../src/runtime/execution-graph.ts";
 import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import { fileRangeReader } from "./helpers/streams.ts";
 
@@ -62,7 +61,7 @@ describe("reducer spill memory", { concurrency: 1 }, () => {
     }
     // Each reducer's Wasm memory once each of its runs commits.
     const memory = new Map<number, number[]>();
-    const reducers = new Set(planned.graph.tasks.filter((task) => isHashReducer(task.program)).map((task) => task.id));
+    const reducers = new Set(planned.graph.tasks.filter((task) => task.kind === "reducer").map((task) => task.id));
     const { bytes: rows } = await runLocalGraph(planned.graph, readFileAt, {
       onProgress: ({ taskId, spillRuns, wasmMemoryBytes }) => {
         if (!reducers.has(taskId)) return;

@@ -28,6 +28,7 @@ use tables::job_tables;
 use crate::plan::column_types::stored_type;
 use crate::plan::distributed::estimate_output_bytes;
 use crate::plan::execution_graph::{write_json_at_root, ExecutionPlan};
+use crate::plan::fingerprint_keys::{fingerprint_query, has_row_ids, top_counts};
 use crate::plan::iceberg_append::AppendTarget;
 use crate::plan::iceberg_table::IcebergTable;
 use crate::plan::job::{
@@ -43,7 +44,7 @@ use crate::plan::physical_plan::{
 #[cfg(feature = "native")]
 use crate::plan::query_dispatch::parse_arranged;
 use crate::plan::query_dispatch::{
-    parse_sql, plan_inlined, plan_logical_job, sql_error, PlannedQuery,
+    parse_sql, plan_inlined, plan_logical_job, sql_error, PlannedQuery, Table,
 };
 use crate::plan::result::check_exported;
 use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads};
@@ -288,9 +289,9 @@ fn plan_json(
         group_bytes,
     };
     match next_graph(sql, &mut sources, steps, batch_rows, &config, late)? {
-        Next::Subquery(exec, columns, group_bytes) | Next::Pick(exec, columns, group_bytes) => {
-            Ok(step(exec, columns, group_bytes))
-        }
+        Next::Subquery(exec, columns, group_bytes)
+        | Next::Groups(exec, columns, group_bytes)
+        | Next::Pick(exec, columns, group_bytes) => Ok(step(exec, columns, group_bytes)),
         Next::ReadBack(exec, columns) | Next::OneRow(exec, columns) => {
             Ok(answer(exec, columns, GroupBytes::NONE))
         }
@@ -307,6 +308,9 @@ enum Next<'s> {
     Subquery(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
     /// A late read's first step, which picks its rows.
     Pick(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
+    /// A fingerprint query's first step, which picks its groups ([`fingerprint_query`]). Its
+    /// rows come back whole: a row cap would hide a tie past it.
+    Groups(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
     /// A late read's last graph, which reads the picked rows back.
     ReadBack(ExecutionPlan, Vec<ResultColumn>),
     /// The one row of a query without FROM, which reads nothing ([`one_row`]).
@@ -317,7 +321,9 @@ enum Next<'s> {
 
 /// A query of the tables a job reads, planned but for where it runs and what takes its rows.
 enum Planned<'s> {
-    Table(Box<PlannedQuery>, &'s SourceTable),
+    /// A query of one table, and what planning reads of that table's files, derived once: a
+    /// rule that judged the query by them hands them on, and each placing plans over them.
+    Table(Box<PlannedQuery>, Box<Table<'s>>, &'s SourceTable),
     Join(Box<PlannedJoin<'s>>),
 }
 
@@ -329,10 +335,9 @@ impl Planned<'_> {
         config: &PhysicalPlannerConfig,
     ) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
         match self {
-            Self::Table(planned, table) => {
+            Self::Table(planned, read, _) => {
                 let planned = PlannedQuery::clone(planned);
-                let table = table.planned(&planned.0.table)?;
-                plan_logical_job(planned, &table, config.max_nodes, batch_rows, config)
+                plan_logical_job(planned, read, config.max_nodes, batch_rows, config)
             }
             Self::Join(join) => {
                 let (exec, plan, columns) = join.place(batch_rows, config)?;
@@ -343,7 +348,7 @@ impl Planned<'_> {
 
     fn output(&self) -> &[OutputItem] {
         match self {
-            Self::Table(planned, _) => &planned.1,
+            Self::Table(planned, ..) => &planned.1,
             Self::Join(join) => &join.output,
         }
     }
@@ -351,7 +356,7 @@ impl Planned<'_> {
     /// Its result's bytes, taken to be those of all it reads.
     fn estimated_bytes(&self) -> WcolResult<u64> {
         let read = match self {
-            Self::Table(_, table) => &[*table][..],
+            Self::Table(.., table) => &[*table][..],
             Self::Join(join) => &join.read[..],
         };
         read.iter().try_fold(0u64, |bytes, table| {
@@ -365,7 +370,8 @@ impl Planned<'_> {
 
 /// What of a query job of `sql` over `sources` runs after `steps`: each nested query that runs
 /// first, in order ([`answer_subqueries`]), then a late read's two graphs where `late` says
-/// where its rows go and the query reads late, else the query's one graph.
+/// where its rows go and the query reads late, else the query's one graph. A JSON job's query
+/// of a few of a text key's most counted groups runs as its two graphs ([`fingerprint_query`]).
 fn next_graph<'s>(
     sql: &str,
     sources: &'s mut Sources,
@@ -411,20 +417,54 @@ fn next_graph<'s>(
         check_exported(&planned.1)?;
     }
     let start = table.places().start;
+    // What planning reads of the table's files, and the query's one graph over that.
+    let derive = || table.planned(&planned.0.table);
+    let whole =
+        |read, planned| Next::Query(Planned::Table(Box::new(planned), Box::new(read), table));
+    // A few of a column's most counted groups, as far as the query says, are an aggregate's, so
+    // no late read picks its rows. The table's statistics judge the rest, and are derived once:
+    // the graph that runs next is planned over the same ones.
+    if let (Some(Sink::Rows { .. }), Some(_)) = (late, top_counts(&planned.0)) {
+        let read = derive()?;
+        let fewest_rows = config.fingerprint_rows;
+        let query = fingerprint_query(&planned, &read.catalog, &read.metadata, fewest_rows)
+            .filter(|_| has_row_ids(&read));
+        return match (query, steps) {
+            (None, []) => Ok(whole(read, planned)),
+            (Some(query), []) => {
+                // Its groups come back whole: a row cap would hide a tie past it.
+                let config = &PhysicalPlannerConfig {
+                    sink: Sink::ROWS,
+                    ..config.clone()
+                };
+                let (exec, plan, columns) =
+                    plan_logical_job(query.pick, &read, config.max_nodes, batch_rows, config)?;
+                Ok(Next::Groups(exec, columns, plan.estimated_group_bytes()))
+            }
+            (Some(query), [picked]) => {
+                match query.read_back(objects, start, picked, batch_rows, config)? {
+                    Some((exec, columns)) => Ok(Next::ReadBack(exec, columns)),
+                    // Groups tie at the cut: the query's one graph orders them by text.
+                    None => Ok(whole(read, planned)),
+                }
+            }
+            _ => Err("more step results than the job has steps".into()),
+        };
+    }
     // A step left after the nested queries' is the pick's: only a late read runs one.
     match (late, steps) {
         (Some(_), []) => match plan_late_pick(&planned, objects, start, batch_rows, config)? {
             Some((exec, plan, columns)) => {
                 Ok(Next::Pick(exec, columns, plan.estimated_group_bytes))
             }
-            None => Ok(Next::Query(Planned::Table(Box::new(planned), table))),
+            None => Ok(whole(derive()?, planned)),
         },
         (Some(sink), [picked]) => {
             let (exec, columns) =
                 plan_late_read(&planned, objects, start, picked, batch_rows, config, sink)?;
             Ok(Next::ReadBack(exec, columns))
         }
-        (None, []) => Ok(Next::Query(Planned::Table(Box::new(planned), table))),
+        (None, []) => Ok(whole(derive()?, planned)),
         _ => Err("more step results than the job has steps".into()),
     }
 }
@@ -548,6 +588,9 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints)
     }
     if let Some(memory) = hints.memory_bytes {
         config.within(memory);
+    }
+    if let Some(rows) = hints.fingerprint_rows {
+        config.fingerprint_rows = rows;
     }
 }
 

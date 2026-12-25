@@ -85,7 +85,7 @@ pub use combine::CombineStats;
 pub use config::{Config, ConfigError, CountBound, Cut, Emit, Invalid, Limit};
 use frame::DecodeError;
 use grow::opening;
-pub use key::{Fold, Layout};
+pub use key::{fingerprint, Fold, Layout};
 pub use machine::{input_carried, input_lend, input_reclaim, step};
 use schema::Schema;
 pub use schema::{canonical_key_hash, key_hash};

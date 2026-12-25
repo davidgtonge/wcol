@@ -79,6 +79,7 @@ fn a_mistyped_hint_is_refused_by_name() {
         ("hashReducers", r#""8""#),
         ("hashReducers", "4294967304"),
         ("memoryBytes", "-1"),
+        ("fingerprintRows", r#""all""#),
     ] {
         let error = hinted(&format!(r#"{{"{field}":{value}}}"#)).unwrap_err();
         assert_eq!(error.class(), ErrorClass::BadInput, "{field}: {value}");
@@ -124,6 +125,19 @@ fn a_hosts_memory_sizes_the_plan_to_it() {
     let unbounded = PhysicalPlannerConfig::for_coordinator(4);
     assert_eq!(config(r#"{"sql":"SELECT 1"}"#), unbounded);
     assert_eq!(config(r#"{"memoryBytes":0}"#), unbounded);
+}
+
+#[test]
+fn a_job_says_how_few_rows_a_fingerprint_query_may_read() {
+    use crate::plan::physical_plan::FINGERPRINT_ROWS;
+    let fewest = |body: &str| {
+        let mut config = PhysicalPlannerConfig::default();
+        hint(&mut config, body).unwrap();
+        config.fingerprint_rows
+    };
+    assert_eq!(fewest(r#"{"sql":"SELECT 1"}"#), FINGERPRINT_ROWS);
+    assert_eq!(fewest(r#"{"fingerprintRows":0}"#), FINGERPRINT_ROWS);
+    assert_eq!(fewest(r#"{"fingerprintRows":1}"#), 1);
 }
 
 /// SQL that does not parse is refused where it stops, whether the job is planned or its

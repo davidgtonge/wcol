@@ -3,44 +3,29 @@
 
 /** A footer-only answer: its one row, as the row frames a root task sends. */
 export const WIRE_TAG_FOOTER_ROWS = 0;
-export const WIRE_TAG_EXECUTION_GRAPH_V1 = 4;
-/** Tag 4 plus a partition id on every edge. `0xffffffff` is the whole stream. */
-export const WIRE_TAG_EXECUTION_GRAPH_V2 = 5;
-/** Tag 5 body plus output plan and finaliser trailer. */
-export const WIRE_TAG_EXECUTION_GRAPH_V3 = 6;
+/** An execution graph: the one layout Rust writes. */
+export const WIRE_TAG_EXECUTION_GRAPH = 7;
+/** An edge's partition id when it carries the producer's whole stream. */
 export const WHOLE_STREAM = 0xffff_ffff;
 
 export const COORDINATOR_SLOT = 0xffff_ffff;
 
-/** Rust `OP_HASH_REDUCER`: a program that reduces one hash partition. */
-const OP_HASH_REDUCER = 18;
+/**
+ * What a task is, by its wire byte (Rust `TaskKind`, which reads it off the typed program).
+ * `reducer`: reduces one hash partition, on the job's reducers and not its scan nodes.
+ * `shard_export`: a finaliser that writes one reducer's final groups as they come.
+ */
+export const TASK_KINDS = ["scan", "reducer", "join", "finaliser", "shard_export"] as const;
+export type TaskKind = (typeof TASK_KINDS)[number];
 
-/** Whether `program` reduces one hash partition: it runs on the job's reducers, not its scan nodes. */
-export function isHashReducer(program: Uint8Array): boolean {
-  return program[5] === OP_HASH_REDUCER;
+/** Whether a task of `kind` takes edges on a node and sends on what it makes of them. */
+export function takesEdges(kind: TaskKind): boolean {
+  return kind === "reducer" || kind === "join";
 }
 
-/** Rust `OP_JOIN`: a program that joins one hash partition of two tables. */
-const OP_JOIN = 21;
-
-/** Whether `program` takes edges on a node and sends on what it makes of them: a reducer, or a join. */
-export function takesEdges(program: Uint8Array): boolean {
-  return isHashReducer(program) || program[5] === OP_JOIN;
-}
-
-/** Rust `OP_FINALISE`: the finaliser, a range's rows included. */
-const OP_FINALISE = 20;
-/** Byte of a finaliser program after its header and producer count: its input's kind. */
-const FINALISE_INPUT_AT = 10;
-/** Rust `FinaliseInput::Stream`: one reducer's final groups, streamed. Only a shard export reads it. */
-const FINALISE_INPUT_STREAM = 1;
-
-/** Whether `program` writes one reducer's final groups as they come: a shard export. */
-export function isShardExport(program: Uint8Array): boolean {
-  return program[5] === OP_FINALISE && program[FINALISE_INPUT_AT] === FINALISE_INPUT_STREAM;
-}
-
-export type EdgeTransport = "in_process" | "do_rpc_wcs" | "do_fetch_wcs" | "colocated";
+/** By wire byte (Rust `EdgeTransport`). The native host's `Thread` follows them: no Worker runs it. */
+export const EDGE_TRANSPORTS = ["in_process", "do_rpc_wcs", "colocated"] as const;
+export type EdgeTransport = (typeof EDGE_TRANSPORTS)[number];
 
 /** Task wire: a task without run-time work carries this group. */
 const NO_WORK_GROUP = 0xffff_ffff;
@@ -56,6 +41,7 @@ export function portCount(destinations: readonly { partition: number }[]): numbe
 export type ExecutionTask = {
   id: number;
   slot: number;
+  kind: TaskKind;
   program: Uint8Array;
   requestCount: number;
   fetchedBytes: number;
@@ -111,36 +97,13 @@ export type ExecutionPlan =
       resultColumns: Uint8Array;
     };
 
-function edgeTransportFromWire(byte: number | undefined): EdgeTransport {
-  switch (byte) {
-    case 0:
-      return "in_process";
-    case 1:
-      return "do_rpc_wcs";
-    case 2:
-      return "do_fetch_wcs";
-    case 3:
-      return "colocated";
-    default:
-      throw new Error(`unknown edge transport ${byte}`);
-  }
-}
-
 const ROOT_OUTPUTS: readonly RootOutputKind[] = ["rows", "parquet", "json"];
-/** The output trailer's format and object key bytes, always these (Rust `encode_output_trailer`). */
-const OUTPUT_FORMAT_PARQUET = 1;
-const NO_OBJECT_KEY = 0;
 
 /** `table[byte]`, or an error naming the field: an unknown wire byte is a broken plan. */
 function wireEnum<T>(table: readonly T[], byte: number | undefined, what: string): T {
   const value = byte === undefined ? undefined : table[byte];
   if (value === undefined) throw new Error(`unknown ${what} ${byte} in execution graph wire`);
   return value;
-}
-
-/** Check a wire byte that has one value. */
-function wireConstant(expected: number, byte: number | undefined, what: string): void {
-  if (byte !== expected) throw new Error(`unknown ${what} ${byte} in execution graph wire`);
 }
 
 /** A wire flag: 0 or 1, nothing else. */
@@ -170,10 +133,7 @@ export function decodeExecutionPlanWire(out: Uint8Array): ExecutionPlan {
       resultColumns: resultColumnsAt(out, view, at + len),
     };
   }
-  if (tag !== WIRE_TAG_EXECUTION_GRAPH_V1 && tag !== WIRE_TAG_EXECUTION_GRAPH_V2 && tag !== WIRE_TAG_EXECUTION_GRAPH_V3) {
-    throw new Error(`unsupported plan wire tag ${tag}`);
-  }
-  const partitioned = tag === WIRE_TAG_EXECUTION_GRAPH_V2 || tag === WIRE_TAG_EXECUTION_GRAPH_V3;
+  if (tag !== WIRE_TAG_EXECUTION_GRAPH) throw new Error(`unsupported plan wire tag ${tag}`);
   let at = 1;
   const u32 = () => {
     const value = view.getUint32(at, true);
@@ -184,6 +144,8 @@ export function decodeExecutionPlanWire(out: Uint8Array): ExecutionPlan {
   for (let count = u32(); count > 0; count--) {
     const id = u32();
     const slot = u32();
+    const kind = wireEnum(TASK_KINDS, out[at], "task kind");
+    at += 1;
     const requestCount = u32();
     const fetchedBytes = Number(view.getBigUint64(at, true));
     at += 8;
@@ -198,53 +160,43 @@ export function decodeExecutionPlanWire(out: Uint8Array): ExecutionPlan {
       for (let units = u32(); units > 0; units--) ownUnits.push(u32());
       work = { group, ownUnits };
     }
-    tasks.push({ id, slot, requestCount, fetchedBytes, program, ...(work ? { work } : {}) });
+    tasks.push({ id, slot, kind, requestCount, fetchedBytes, program, ...(work ? { work } : {}) });
   }
   const edges: ExecutionEdge[] = [];
   for (let count = u32(); count > 0; count--) {
     const from = u32();
     const to = u32();
-    const transport = edgeTransportFromWire(out[at]);
+    const transport = wireEnum(EDGE_TRANSPORTS, out[at], "edge transport");
     at += 1;
-    let partition: number | undefined;
-    if (partitioned) {
-      const id = u32();
-      if (id !== WHOLE_STREAM) partition = id;
-    }
-    edges.push({ from, to, transport, partition });
+    const id = u32();
+    edges.push({ from, to, transport, partition: id === WHOLE_STREAM ? undefined : id });
   }
   const rootTaskId = u32();
   const rootOutput = wireEnum(ROOT_OUTPUTS, out[at], "root output");
   at += 1;
+  const readStr = () => {
+    const len = u32();
+    const bytes = out.subarray(at, at + len);
+    at += len;
+    return new TextDecoder().decode(bytes);
+  };
   let output: OutputPlan | undefined;
+  const hasOutput = wireFlag(out[at], "output flag");
+  at += 1;
+  if (hasOutput) {
+    const layout = wireEnum(OUTPUT_LAYOUTS, out[at], "output layout");
+    at += 1;
+    const bucket = readStr();
+    const prefix = readStr();
+    output = { destination: { bucket, prefix }, layout };
+  }
   let finalizer: OutputFinalizer = { kind: "none" };
-  if (tag === WIRE_TAG_EXECUTION_GRAPH_V3) {
-    const readStr = () => {
-      const len = u32();
-      const bytes = out.subarray(at, at + len);
-      at += len;
-      return new TextDecoder().decode(bytes);
-    };
-    const hasOutput = wireFlag(out[at], "output flag");
-    at += 1;
-    if (hasOutput) {
-      wireConstant(OUTPUT_FORMAT_PARQUET, out[at], "output format");
-      at += 1;
-      const layout = wireEnum(OUTPUT_LAYOUTS, out[at], "output layout");
-      at += 1;
-      const bucket = readStr();
-      const prefix = readStr();
-      wireConstant(NO_OBJECT_KEY, out[at], "object key flag");
-      at += 1;
-      output = { destination: { bucket, prefix }, layout };
-    }
-    const finTag = wireEnum(["none", "concat_parquet"] as const, out[at], "finalizer");
-    at += 1;
-    if (finTag !== "none") {
-      const partitionOrder: number[] = [];
-      for (let count = u32(); count > 0; count--) partitionOrder.push(u32());
-      finalizer = { kind: finTag, partitionOrder };
-    }
+  const finTag = wireEnum(["none", "concat_parquet"] as const, out[at], "finalizer");
+  at += 1;
+  if (finTag !== "none") {
+    const partitionOrder: number[] = [];
+    for (let count = u32(); count > 0; count--) partitionOrder.push(u32());
+    finalizer = { kind: finTag, partitionOrder };
   }
   const resultColumns = resultColumnsAt(out, view, at);
   return { kind: "graph", tasks, edges, rootTaskId, rootOutput, output, finalizer, resultColumns };

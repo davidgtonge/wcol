@@ -66,7 +66,7 @@ pub(super) fn wire(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Result<W
         }
         match edge.transport {
             EdgeTransport::Thread | EdgeTransport::InProcess | EdgeTransport::Colocated => {}
-            EdgeTransport::DoRpcWcs | EdgeTransport::DoFetchWcs => {
+            EdgeTransport::DoRpcWcs => {
                 return Err(format!(
                     "edge {} to {} is planned for Workers ({:?}): plan the job for the native host",
                     edge.from, edge.to, edge.transport

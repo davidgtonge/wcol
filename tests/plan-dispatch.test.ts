@@ -3,8 +3,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
-import { edgesInto, type ExecutionPlan } from "../src/runtime/execution-graph.ts";
-import { planJob, readParquetFooter, resultJson, type ReadAt } from "../src/runtime/coordinator/plan-dispatch.ts";
+import { edgesInto } from "../src/runtime/execution-graph.ts";
+import { runJob, type QueryPlan } from "../src/runtime/coordinator/job-flow.ts";
+import type { GraphPlan } from "../src/runtime/coordinator/job-replay.ts";
+import { planJob, readParquetFooter, type JobPlanRequest, type ReadAt } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { claimingReadAt } from "../src/runtime/host/claim-read.ts";
 import { runStreamPool } from "../src/runtime/host/run-stream-pool.ts";
 import type { WcolStreamWasm } from "../src/runtime/host/wasm-stream.ts";
@@ -62,16 +64,23 @@ async function runScanAlone(wasm: WcolStreamWasm, program: Uint8Array, readAt: R
   });
 }
 
-/** A JSON job's graph over the hits subset, planned for at most `maxNodes` scan slots. */
-function planHits(coordinator: WcolStreamWasm, sql: string, file: { size: number; footer: Uint8Array }, maxNodes: number): ExecutionPlan {
-  const planned = planJob(coordinator, {
-    body: JSON.stringify({ sources: { hits: { key: "http://example.invalid/hits.parquet" } }, sql, output: { format: "json" } }),
+/**
+ * The planner's request for a JSON job over the hits subset, on at most `maxNodes` scan slots.
+ * The subset's 500,000 rows are enough for it to group a text key by fingerprint (`fingerprintRows`).
+ */
+function hitsRequest(sql: string, file: { size: number; footer: Uint8Array }, maxNodes: number): JobPlanRequest {
+  return {
+    body: JSON.stringify({ sources: { hits: { key: "http://example.invalid/hits.parquet" } }, sql, output: { format: "json" }, fingerprintRows: 1 }),
     footers: [{ fileSize: file.size, footer: file.footer }],
     maxNodes,
-  });
-  assert.equal(planned.kind, "json", sql);
-  assert.ok(!planned.step, `${sql} plans a step`);
-  return planned.graph;
+  };
+}
+
+/** The job's graph after `steps`, each what a step's root printed: with none, its first. */
+function planHits(coordinator: WcolStreamWasm, request: JobPlanRequest, steps: readonly Uint8Array[] = []): QueryPlan {
+  const planned = planJob(coordinator, request, steps);
+  if (planned.kind !== "json") throw new Error(`${request.body}: planned ${planned.kind}`);
+  return planned;
 }
 
 /**
@@ -96,8 +105,11 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
     const node = await instantiateNodeWasm();
     const reader = fileReader(hits);
     try {
-      const footer = await readParquetFooter(reader.read, reader.size);
-      const dispatch = planHits(coordinator, QUERIES[4]!, { size: reader.size, footer }, 2);
+      const file = { size: reader.size, footer: await readParquetFooter(reader.read, reader.size) };
+      // The job's first graph, which picks its groups: a second reads their text back.
+      const first = planHits(coordinator, hitsRequest(QUERIES[4]!, file, 2));
+      assert.ok(first.step, "its groups are picked by fingerprint");
+      const dispatch = first.graph;
       assert.equal(dispatch.kind, "graph");
       if (dispatch.kind !== "graph") return;
       for (const task of dispatch.tasks) assertNoSqlInProgram(task.program);
@@ -109,7 +121,7 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
       for (const task of workers) await runScanAlone(node, task.program, reader.read, task.work?.ownUnits);
       const sum = (pick: (task: (typeof workers)[number]) => number) => workers.reduce((total, task) => total + pick(task), 0);
       assert.deepEqual(reader.stats(), { calls: sum((task) => task.requestCount), bytes: sum((task) => task.fetchedBytes) });
-      const count = planHits(coordinator, QUERIES[0]!, { size: reader.size, footer }, 2);
+      const count = planHits(coordinator, hitsRequest(QUERIES[0]!, file, 2)).graph;
       assert.equal(count.kind, "footer", "COUNT(*) comes from the footer");
     } finally {
       reader.close();
@@ -120,22 +132,32 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
     const coordinator = await instantiateCoordinatorWasm();
     const reader = fileReader(hits);
     try {
-      const footer = await readParquetFooter(reader.read, reader.size);
+      const file = { size: reader.size, footer: await readParquetFooter(reader.read, reader.size) };
       for (const sql of QUERIES) {
-        const planned = planHits(coordinator, sql, { size: reader.size, footer }, 2);
-        if (planned.kind === "graph") {
-          for (const task of planned.tasks) assertNoSqlInProgram(task.program);
-        }
         let expected: string | undefined;
         for (const nodeCount of [1, 2, 4]) {
           reader.reset();
-          // Each node count places its root apart, so each result is read with its own plan.
-          const plan = planHits(coordinator, sql, { size: reader.size, footer }, nodeCount);
-          const rows = plan.kind === "footer" ? plan.rows : (await runLocalGraph(plan, reader.read)).bytes;
-          const json = resultJson(coordinator, plan, rows);
-          if (!expected) expected = json;
-          assert.equal(json, expected, `${sql} on ${nodeCount} nodes`);
-          const scans = plan.kind === "graph" ? plan.tasks.filter((task) => edgesInto(task.id, plan.edges).length === 0) : [];
+          // Each node count places its roots apart, so each answer is read with its own plans.
+          const request = hitsRequest(sql, file, nodeCount);
+          const graphs: GraphPlan[] = [];
+          const answer = await runJob(
+            coordinator,
+            planHits(coordinator, request),
+            {
+              run: (graph) => {
+                graphs.push(graph);
+                return runLocalGraph(graph, reader.read);
+              },
+              keep: () => Promise.reject(new Error(`${sql}: no step writes a table`)),
+              planNext: (steps) => planHits(coordinator, request, steps),
+            },
+            Number.MAX_SAFE_INTEGER,
+          );
+          if (answer.kind !== "json") throw new Error(`${sql}: answered ${answer.kind}`);
+          for (const task of graphs.flatMap((graph) => graph.tasks)) assertNoSqlInProgram(task.program);
+          if (!expected) expected = answer.text;
+          assert.equal(answer.text, expected, `${sql} on ${nodeCount} nodes`);
+          const scans = graphs.flatMap((graph) => graph.tasks.filter((task) => edgesInto(task.id, graph.edges).length === 0));
           assert.equal(reader.stats().calls, scans.reduce((n, task) => n + task.requestCount, 0), `${sql}: reads made`);
           assert.equal(reader.stats().bytes, scans.reduce((n, task) => n + task.fetchedBytes, 0), `${sql}: bytes read`);
         }

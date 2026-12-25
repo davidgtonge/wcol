@@ -358,6 +358,7 @@ pub fn parquet_export_shard_task_ids(tasks: &[ExecutionTask], edges: &[Execution
 }
 
 mod builders;
+mod hash_graph;
 mod hash_layout;
 #[cfg(test)]
 mod tests;
@@ -365,4 +366,5 @@ mod wire;
 
 pub use builders::row_root_program;
 pub(crate) use builders::*;
+pub(crate) use hash_graph::*;
 pub use wire::*;

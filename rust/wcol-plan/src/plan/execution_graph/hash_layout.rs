@@ -1,5 +1,5 @@
 //! How a hash graph numbers its reducers, and which of them its finaliser reads: decided from
-//! counts alone, before any task is made (`builders::build_hash_graph`).
+//! counts alone, before any task is made (`hash_graph::build_hash_graph`).
 //!
 //! A scan combines a family of aggregates for each computation it needs, and sends each
 //! family's partials by hash to one reducer a partition. Families that partition by the group

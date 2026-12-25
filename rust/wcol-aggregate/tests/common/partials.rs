@@ -446,9 +446,11 @@ pub fn snapshot_of(schema: &Schema, payload: &[u8]) -> Result<PartialSnapshot, S
         schema,
         &header,
         0..n,
-        &mut offsets,
-        &mut hashes,
-        &mut rows,
+        frame::RowsOut {
+            key_offsets: &mut offsets,
+            hashes: &mut hashes,
+            states: &mut rows,
+        },
     );
     let (keys, sketches) = (header.keys(payload), header.sketches(payload));
     let groups = (0..n)

@@ -360,9 +360,11 @@ fn a_q32_row_is_28_bytes_and_opens_to_its_states() {
         &s,
         &header,
         0..n,
-        &mut offsets,
-        &mut hashes,
-        &mut states,
+        frame::RowsOut {
+            key_offsets: &mut offsets,
+            hashes: &mut hashes,
+            states: &mut states,
+        },
     );
     assert_eq!(hashes, [0, 1, 2, 3, 4]);
     assert_eq!(offsets, [0, 12, 24, 36, 48, 60]);

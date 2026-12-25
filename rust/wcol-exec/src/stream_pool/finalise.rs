@@ -34,6 +34,14 @@ pub(super) fn step_ports(
     (work, spill || f.reducer_waits())
 }
 
+#[cfg(test)]
+impl super::StreamPoolSession {
+    /// Whether a finaliser's queued rows wait for port 0.
+    pub(crate) fn rows_wait(&self) -> bool {
+        matches!(&self.driver, super::driver::Driver::Finalise(f) if f.tail.sink.pending_port().is_some())
+    }
+}
+
 /// The next bytes, or end, of an input port, as the finaliser's input reads them: whether
 /// there was either.
 fn feed(inputs: &mut [InPort], f: &mut FinaliseTask) -> WcolResult<bool> {

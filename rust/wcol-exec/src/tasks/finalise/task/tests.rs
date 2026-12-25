@@ -31,7 +31,7 @@ use crate::program::types::{
     WindowFunction,
 };
 use crate::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn, ExportFormat};
-use crate::transport::spill::{GrowPlan, Room, RunParts, RUN_PART_BYTES};
+use crate::transport::spill::{GrowPlan, Room, RunParts, RUN_PART_BYTES, SPILL_OP_RUN_READ};
 use wcol_data::wcs::{encode_frame, FRAME_END};
 use wcol_data::{utf8_span, DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
@@ -828,7 +828,9 @@ fn past_the_table() -> (FinaliseProgram, Vec<Vec<u8>>) {
 }
 
 /// What both hosts rely on: a merging finaliser's step tells its host of an operation exactly
-/// when one waits, also when the step ends on its work limit as the reducer asks for it.
+/// when one waits, also when the step ends on its work limit as the reducer asks for it. And
+/// its reducer asks for a run read while the rows it sent still wait for port 0, so the read
+/// is under way as they go.
 #[test]
 fn a_merging_finaliser_tells_its_host_of_a_spill_op_in_the_step_that_asks() {
     let (p, inputs) = past_the_table();
@@ -840,16 +842,18 @@ fn a_merging_finaliser_tells_its_host_of_a_spill_op_in_the_step_that_asks() {
     .unwrap();
     let mut host = SpillHost::default();
     // The steps that did work and asked: each ended on its limit.
-    let mut limits = 0;
+    let (mut limits, mut ahead) = (0, 0);
     let watch = |status: u32, s: &StreamPoolSession| {
         let (told, op) = (status & STEP_SPILL_EXEC != 0, s.spill_op());
         assert_eq!(told, op != 0, "a step tells its host of the operation {op}");
         limits += usize::from(told && status & STEP_PROGRESS != 0);
+        ahead += usize::from(op == SPILL_OP_RUN_READ && s.rows_wait());
     };
     // One unit of work a step, so every operation is asked for on a step's limit.
     let (rows, _) =
         drive_pool_watched(session, &inputs, |s| host.serve(s), |_| true, 1, watch).unwrap();
     assert!(limits > 0 && host.reads > 0, "it spilled on a step's limit");
+    assert!(ahead > 0, "a run read was asked for ahead of the rows");
     let mut host = SpillHost::default();
     let whole = v2_rows_of(&p, &inputs, |s| host.serve(s)).unwrap();
     assert_eq!(sorted_cells(&rows), sorted_cells(&whole));

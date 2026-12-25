@@ -131,8 +131,9 @@ impl Driver {
                 let work = reduce::step_ports(inputs, outputs, error, task, max_work);
                 (work, task.spill.op_code() != 0)
             }
-            // A finaliser asks its host only once its queued rows have gone to port 0, so its
-            // step says whether it stopped to ask.
+            // A finaliser's step says whether it waits on its host. One that reads rows or a
+            // stream asks only once its queued rows have gone to port 0; a merge's reducer may
+            // ask for its next run operation while they wait.
             Driver::Finalise(f) => {
                 *touched |= 1;
                 finalise::step_ports(inputs, outputs, error, f, max_work)

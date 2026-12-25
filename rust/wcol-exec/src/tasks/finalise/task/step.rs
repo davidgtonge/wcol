@@ -24,9 +24,11 @@ pub(crate) enum FinaliseAction {
 }
 
 impl FinaliseTask {
-    /// Make one step. Its queued rows go to port 0 before it reads on, so it holds at most one
-    /// batch of rows: a merge's whole output, or a stream's one frame. A merge reads by
-    /// stepping its reducer, spill included; a stream, a frame at a time.
+    /// Make one step. Its queued rows go to port 0 before it takes more, so it holds at most
+    /// one batch of rows: a merge's whole output, or a stream's one frame. A merge reads by
+    /// stepping its reducer, spill included, and its reducer alone goes on while rows are
+    /// queued, as far as its next frame or its next run operation; a stream reads a frame at a
+    /// time.
     pub(crate) fn step(&mut self) -> WcolResult<FinaliseAction> {
         if self.tail.sink.pending_port().is_some() {
             return Ok(FinaliseAction::Write);
@@ -49,7 +51,8 @@ impl FinaliseTask {
                     None => Ok(true),
                 };
                 return Ok(match m.reduce.step(keep)? {
-                    ReduceAction::Progress => {
+                    // A reducer that has not finished says so only on a later step.
+                    ReduceAction::Progress | ReduceAction::Finished => {
                         // A frame's rows now wait in the tail. The reducer goes on to what it
                         // needs next before they are written, so a run read it asks its host
                         // for is under way while they go to port 0 ([`Self::reducer_waits`]).
@@ -58,7 +61,6 @@ impl FinaliseTask {
                         }
                         FinaliseAction::Progress
                     }
-                    ReduceAction::Finished => FinaliseAction::Progress,
                     ReduceAction::Input => FinaliseAction::Input,
                     // The tail holds no rows here, so a frame is refused only while its values
                     // wait for room for the groups they hold: on the host, as a spill op is.

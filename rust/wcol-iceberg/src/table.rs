@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::inflate::{gzipped, inflate};
+use crate::inflate::{gunzip, gzipped};
 use crate::partition::{specs, Spec};
 use crate::room::{json_bytes, Room};
 use crate::Error::{self, Malformed, Unsupported};
@@ -92,7 +92,7 @@ impl Table {
     pub fn parse(file: &[u8], room: &mut Room) -> Result<Self, Error> {
         let mut inflated = Vec::new();
         let (json, parsing) = match gzipped(file)? {
-            Some(deflated) => inflate(deflated, &mut inflated, *room)?,
+            Some(deflated) => gunzip(deflated, &mut inflated, *room)?,
             None => (file, *room),
         };
         let parsing = parsing.less(json_bytes(json))?;
@@ -295,6 +295,29 @@ mod tests {
             );
         }
         assert!(matches!(table(json!(5)), Err(Malformed(_))));
+    }
+
+    /// A corrupt file may still inflate, and to JSON: its trailer tells.
+    #[test]
+    fn a_gzipped_table_is_read_only_if_its_checksum_and_length_are_its_own() {
+        // `{"format-version":4}`, as gzip writes it: 30 bytes, then the CRC-32 and the length.
+        const FILE: [u8; 40] = [
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xab, 0x56, 0x4a, 0xcb,
+            0x2f, 0xca, 0x4d, 0x2c, 0xd1, 0x2d, 0x4b, 0x2d, 0x2a, 0xce, 0xcc, 0xcf, 0x53, 0xb2,
+            0x32, 0xa9, 0x05, 0x00, 0x5c, 0x96, 0x76, 0x5d, 0x14, 0x00, 0x00, 0x00,
+        ];
+        let parse = |file: &[u8]| Table::parse(file, &mut { Room::WHOLE });
+        assert_eq!(parse(&FILE), Err(Unsupported("format version 4".into())));
+        for (at, what) in [(32, "checksum"), (36, "length")] {
+            let mut wrong = FILE;
+            wrong[at] ^= 1;
+            let corrupt = Malformed("a gzipped file does not inflate to what was gzipped");
+            assert_eq!(parse(&wrong), Err(corrupt), "a wrong {what}");
+        }
+        for end in 32..40 {
+            let cut = Malformed("a gzipped file is cut short");
+            assert_eq!(parse(&FILE[..end]), Err(cut), "cut at {end}");
+        }
     }
 
     #[test]

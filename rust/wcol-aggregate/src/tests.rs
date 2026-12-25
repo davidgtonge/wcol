@@ -1,6 +1,6 @@
 use super::*;
 use crate::agg::Agg;
-use crate::grow::{ask_to_grow, give_back, most, next_size, old_buffer};
+use crate::grow::{ask_to_grow, give_back, most, next_size, old_buffer, refused};
 use crate::stream::MAX_FRAME;
 use crate::table::TableSize;
 use crate::testutil::spec;
@@ -181,4 +181,14 @@ fn a_first_spill_at_the_widest_widths_reopens_the_table_at_its_opening_size() {
         opening.key_bytes < keys,
         "the floor holds the opening arena, not the config's"
     );
+}
+
+/// Only the allocator's refusal is memory running out, which another attempt may not: a part
+/// of the table whose size no `usize` counts was summed before it grew, so it is a bug.
+#[test]
+fn a_table_that_cannot_grow_is_out_of_memory_only_when_the_allocator_refused() {
+    assert_eq!(refused(ConfigError::OutOfMemory), Error::OutOfMemory);
+    for error in [ConfigError::TooLarge, ConfigError::Invalid(Invalid::Groups)] {
+        assert!(matches!(refused(error), Error::Internal(_)), "{error:?}");
+    }
 }

@@ -14,7 +14,7 @@ use crate::transport::spill::{
 use std::collections::HashMap;
 use std::sync::Arc;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
-use wcol_data::error::{ErrorClass, WcolResult};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{
     DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, RowBatchWcsEgress,
     RowBatchWcsIngress, WcolColumn,
@@ -820,4 +820,21 @@ fn a_long_text_joined_to_many_rows_needs_no_more_room() {
             );
         }
     }
+}
+
+/// A join's floor past what `usize` counts is refused, not a bug: its sizes are the plan's,
+/// here slots as large as memory.
+#[test]
+fn a_join_s_floor_past_memory_is_refused() {
+    let most = Slots {
+        input: 0,
+        output: usize::MAX,
+    };
+    let program = program(1, 1, 1024, RowSend::Coordinator);
+    let refused = WcolError::from(task_bytes(&program, most, 2).unwrap_err());
+    assert_eq!(refused.class(), ErrorClass::Refused);
+    assert_eq!(
+        refused.as_str(),
+        "the scan task cannot open: the join's floor is larger than memory"
+    );
 }

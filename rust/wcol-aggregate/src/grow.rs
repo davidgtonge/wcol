@@ -8,7 +8,7 @@ use crate::columns::Widen;
 use crate::machine::{issue, resume};
 use crate::schema::Schema;
 use crate::table::{self, Part, TableSize};
-use crate::{oom, pack, spill, Charge, Config, ConfigError, Error, Growth, Io, Reducer};
+use crate::{pack, spill, Charge, Config, ConfigError, Error, Growth, Io, Reducer};
 
 /// What [`Reducer::new`]'s table holds: [`Config::start_groups`], and the same share of the
 /// config's key and sketch bytes, still holding a longest key and sketches, so that an empty
@@ -238,9 +238,9 @@ pub(crate) fn refit(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     r.charge(Charge::Release);
     match shrunk {
         Some(groups) => {
-            table::shrink_groups(&mut r.table, groups).map_err(oom)?;
+            table::shrink_groups(&mut r.table, groups).map_err(refused)?;
             r.ws.order = Box::default();
-            r.ws.order = filled(groups * spill::ORDER_WORDS, 0).map_err(oom)?;
+            r.ws.order = filled(groups * spill::ORDER_WORDS, 0).map_err(refused)?;
         }
         None => reopen(r, opening(&r.config, &r.config.schema))?,
     }
@@ -278,17 +278,29 @@ pub(crate) fn give_back(r: &mut Reducer) -> Result<(), Error> {
 
 /// Release the empty table and open it again at `size`.
 fn reopen(r: &mut Reducer, size: TableSize) -> Result<(), Error> {
-    table::release(&mut r.table).map_err(oom)?;
+    table::release(&mut r.table).map_err(refused)?;
     r.ws.order = Box::default();
-    r.ws.order = filled(size.groups * spill::ORDER_WORDS, 0).map_err(oom)?;
+    r.ws.order = filled(size.groups * spill::ORDER_WORDS, 0).map_err(refused)?;
     for (part, to) in [
         (Part::Groups, size.groups),
         (Part::Keys, size.key_bytes),
         (Part::Sketches, size.sketch_bytes),
     ] {
-        table::grow(&mut r.table, part, to).map_err(oom)?;
+        table::grow(&mut r.table, part, to).map_err(refused)?;
     }
     Ok(())
+}
+
+/// Why `step` could not allocate a part of the table: the allocator refused it, which another
+/// attempt may not. Its size is summed before it is asked for ([`held`]), so one past `usize`
+/// here is a bug, not memory running out.
+pub(crate) fn refused(error: ConfigError) -> Error {
+    match error {
+        ConfigError::OutOfMemory => Error::OutOfMemory,
+        ConfigError::TooLarge | ConfigError::Invalid(_) => {
+            Error::Internal("a table's size past the one summed for it")
+        }
+    }
 }
 
 /// The largest of `fit..over` that `fits`, given that `fit` does and `over` does not.
@@ -308,7 +320,7 @@ fn largest(
 pub(super) fn widen(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     r.charge(Charge::Grow);
     let t0 = table::grow_tick();
-    table::widen(&mut r.table, w).map_err(oom)?;
+    table::widen(&mut r.table, w).map_err(refused)?;
     r.stats.widenings += 1;
     r.stats.widen_ns += table::grow_elapsed(t0);
     Ok(())
@@ -340,10 +352,10 @@ pub(super) fn grow(r: &mut Reducer, part: Part, to: usize) -> Result<(), Error> 
     // the reducer consistent.
     if part == Part::Groups {
         let t0 = table::grow_tick();
-        lengthen(&mut r.ws.order, to * spill::ORDER_WORDS, 0).map_err(oom)?;
+        lengthen(&mut r.ws.order, to * spill::ORDER_WORDS, 0).map_err(refused)?;
         r.stats.grow_reserve_ns += table::grow_elapsed(t0);
     }
-    let ns = table::grow(&mut r.table, part, to).map_err(oom)?;
+    let ns = table::grow(&mut r.table, part, to).map_err(refused)?;
     r.stats.grow_reserve_ns += ns.reserve;
     r.stats.grow_slots_ns += ns.slots;
     r.stats.grow_reindex_ns += ns.reindex;

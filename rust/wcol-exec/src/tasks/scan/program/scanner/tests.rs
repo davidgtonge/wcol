@@ -419,3 +419,56 @@ fn a_scan_that_scanner_v2_cannot_run_is_an_error() {
         }))
     ));
 }
+
+/// A scan the scanner cannot size fails with the class its error has when a scan runs: only
+/// what it does not scan of a valid file is refused. Its settings are the task's, so a bug;
+/// memory may be there another time; and a chunk that is wrong is the file's.
+#[test]
+fn a_scan_the_scanner_cannot_size_keeps_its_error_s_class() {
+    use wcol_parquet::column::{ColumnError, Problem};
+    use wcol_parquet::Setting;
+    let column = |problem| {
+        Error::Column(ColumnError {
+            column: 1,
+            row_group: 0,
+            problem,
+        })
+    };
+    let lz4 = Error::Unsupported {
+        column: 1,
+        row_group: Some(1),
+        why: Unsupported::Codec(LZ4_RAW),
+    };
+    let cases = [
+        (
+            lz4,
+            ErrorClass::Refused,
+            "Unsupported { column: 1, row_group: Some(1), why: Codec(7) }",
+        ),
+        (
+            column(Problem::HeaderTooLarge),
+            ErrorClass::Refused,
+            "Column(ColumnError { column: 1, row_group: 0, problem: HeaderTooLarge })",
+        ),
+        (
+            column(Problem::Rows),
+            ErrorClass::BadInput,
+            "Column(ColumnError { column: 1, row_group: 0, problem: Rows })",
+        ),
+        (Error::OutOfMemory, ErrorClass::Retryable, "OutOfMemory"),
+        (
+            Error::Config(Setting::Window),
+            ErrorClass::Bug,
+            "Config(Window)",
+        ),
+        (Error::RowGroups, ErrorClass::Bug, "RowGroups"),
+    ];
+    for (error, class, text) in cases {
+        let failed = WcolError::from(Unscannable::Scanner(error));
+        assert_eq!(failed.class(), class, "{error:?}");
+        assert_eq!(
+            failed.as_str(),
+            format!("the scanner cannot scan its row groups: {text}")
+        );
+    }
+}

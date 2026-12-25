@@ -810,7 +810,7 @@ pub fn task_bytes(
     slots: Slots,
     outputs: usize,
 ) -> Result<usize, ScanTaskError> {
-    let too_large = || ScanTaskError::open("the join's floor is larger than memory");
+    let too_large = || ScanTaskError::past_memory("the join's floor is larger than memory");
     let batch_rows = (program.batch_rows as usize).max(1);
     // A joined batch holds what both sides send and what the join computes over it.
     let sent: usize = program.sides.iter().map(Vec::len).sum();

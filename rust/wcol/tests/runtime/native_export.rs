@@ -872,3 +872,43 @@ fn a_column_a_file_cannot_type_is_refused() {
         assert!(folder.names().is_empty(), "{sql}");
     }
 }
+
+/// A TIMESTAMP is any INT64 of its unit, and one far enough ahead is a day past the INT32 of
+/// a Parquet DATE: the rows are valid and no file holds their DATE, so the export is refused,
+/// not a bug of the engine's.
+#[test]
+fn a_date_past_what_a_file_holds_is_refused() {
+    use wcol_data::OwnedWcolBatch;
+    use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
+    let column = ParquetSinkColumn {
+        name: "ts".into(),
+        optional: false,
+        physical: 2,
+        type_length: 0,
+        logical: Logical::Timestamp {
+            unit: TimeUnit::Millis,
+            utc: false,
+        },
+        field_id: None,
+    };
+    let mut encode =
+        ParquetEncode::open_typed(vec![column], ParquetEncodeConfig::default()).unwrap();
+    let mut batch = OwnedWcolBatch::empty();
+    batch.push_i64_column(0, vec![0, 1 << 60], vec![1, 1]);
+    batch.set_row_count(2).unwrap();
+    encode.push_rows(&batch).unwrap();
+    encode.finish_file().unwrap();
+    let mut file = Vec::new();
+    encode.take_output(&mut file);
+    let folder = Folder::new("far-date");
+    let source = folder.join("far.parquet");
+    fs::write(&source, file).unwrap();
+    for executor in [Executor::Single(Order::Tiers), threads()] {
+        let target = Target::File(folder.join("x.parquet"));
+        let sql = "SELECT CAST(ts AS DATE) AS x FROM t";
+        let err = export(&source, sql, target, &Options::default(), executor, BUDGET).unwrap_err();
+        assert_eq!(err.class(), ErrorClass::Refused, "{err}");
+        let past = "value 13343998895 does not fit INT32";
+        assert!(err.to_string().ends_with(past), "{err}");
+    }
+}

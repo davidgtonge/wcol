@@ -4,9 +4,10 @@ use crate::spill::SpillStats;
 use crate::{frame, table};
 
 /// Exclusive time inside [`step`]: each nanosecond of a step is charged to one bucket.
-/// Hashing and table probes are inside `upsert_ns`; [`new_groups`] vs [`old_groups`] splits
-/// insertion (copy of the incoming partial when there are no sketches) from merge.
-/// `step_ns` is the whole `step` body; [`accounted_ns`] is the buckets without it.
+/// Hashing and table probes are inside `upsert_ns`; [`Self::new_groups`] vs
+/// [`Self::old_groups`] splits insertion (copy of the incoming partial when there are no
+/// sketches) from merge.
+/// `step_ns` is the whole `step` body; [`Self::accounted_ns`] is the buckets without it.
 ///
 /// [`step`]: crate::step
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,14 +28,14 @@ pub struct ReduceStats {
     pub decode_ns: u64,
     pub upsert_ns: u64,
     pub grow_ns: u64,
-    /// Breakdown of [`grow_ns`]: reserve (alloc and copy of live data in every growing buffer,
-    /// `ws.order` and the sketch arena included, no zeroing of unused key/row capacity),
+    /// Breakdown of [`Self::grow_ns`]: reserve (alloc and copy of live data in every growing
+    /// buffer, `ws.order` and the sketch arena included, no zeroing of unused key/row capacity),
     /// EMPTY-init of new index slots, reinsert from stored hashes.
     pub grow_reserve_ns: u64,
     pub grow_slots_ns: u64,
     pub grow_reindex_ns: u64,
     /// Columns of the table's states widened to hold a row, and the time it took, within
-    /// [`grow_ns`].
+    /// [`Self::grow_ns`].
     pub widenings: u64,
     pub widen_ns: u64,
     /// Widenings of an empty table that held too few bytes for them, which gave up room to fit.
@@ -48,7 +49,7 @@ pub struct ReduceStats {
     ///
     /// [`step`]: crate::step
     pub step_ns: u64,
-    /// Clock samples taken to charge the buckets (one [`Instant::now`] each).
+    /// Clock samples taken to charge the buckets (one [`std::time::Instant::now`] each).
     pub clocks: u64,
     pub spill: SpillStats,
     /// The group table at its fullest, and the ids its spills and output sort, one a group.

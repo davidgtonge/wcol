@@ -472,3 +472,31 @@ fn rows_alike_on_their_columns_hash_alike() {
     }
     assert!(rows.hashes(&[11]).is_err(), "a column no row has");
 }
+
+/// Text past the 4 GiB a column's offsets reach is WCOL's limit on valid rows, refused and
+/// not a bug: every offset a sort's rows or an aggregate's text gains is made by `text_end`.
+#[test]
+fn text_past_4_gib_is_refused() {
+    let most = u32::MAX as usize;
+    assert_eq!(text_end(most, "fits"), Ok(u32::MAX));
+    for what in [
+        "sort string offset overflow",
+        "aggregate text exceeds 4 GiB",
+    ] {
+        let refused = text_end(most + 1, what).unwrap_err();
+        assert_eq!(
+            (refused.class(), refused.as_str()),
+            (ErrorClass::Refused, what)
+        );
+    }
+    // A megabyte row, named 4097 times: its copy is refused before it is made.
+    let mut column = plain_col(0, Resolved::Bytes);
+    push_bytes(&mut column, &vec![b'a'; 1 << 20], 1).unwrap();
+    let order = vec![0; 4097];
+    let refused = push_ordered(&mut OwnedWcolBatch::empty(), &column, &order).unwrap_err();
+    assert_eq!(refused.class(), ErrorClass::Refused);
+    // A column of another type than its rows' is still a broken invariant.
+    let mut numbers = plain_col(0, Resolved::I64);
+    let bug = push_bytes(&mut numbers, b"a", 1).unwrap_err();
+    assert_eq!(bug.class(), ErrorClass::Bug);
+}

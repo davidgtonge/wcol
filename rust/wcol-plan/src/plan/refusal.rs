@@ -3,6 +3,8 @@
 //! (`rust/wcol-aggregate/docs/one-host.md`) cannot run, fails planning. And the class of each
 //! planner failure, set here once for the host to match on.
 
+use std::borrow::Cow;
+
 use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::tasks::reduce::Unsupported;
@@ -81,8 +83,18 @@ impl core::fmt::Display for Refusal {
 
 impl From<Refusal> for WcolError {
     fn from(refusal: Refusal) -> Self {
-        WcolError::new(ErrorClass::Refused, refusal.to_string())
+        refused(refusal.to_string())
     }
+}
+
+/// A valid job WCOL does not run.
+pub(crate) fn refused(message: impl Into<Cow<'static, str>>) -> WcolError {
+    WcolError::new(ErrorClass::Refused, message)
+}
+
+/// A job, or the data it reads, that is invalid: whoever sent it must change it.
+pub(crate) fn bad_input(message: impl Into<Cow<'static, str>>) -> WcolError {
+    WcolError::new(ErrorClass::BadInput, message)
 }
 
 /// SQL the planner cannot read, or asks for what it does not run, is refused; SQL that names
@@ -121,7 +133,9 @@ impl From<physical_plan::PlanError> for WcolError {
             | E::DuplicateColumn { .. }
             | E::InconsistentRows { .. }
             | E::Overflow => ErrorClass::BadInput,
-            E::EmptyNodes | E::DuplicateNode | E::BadConfig => ErrorClass::Bug,
+            E::EmptyNodes | E::DuplicateNode | E::BadConfig | E::RangeSortInvariant(_) => {
+                ErrorClass::Bug
+            }
         };
         WcolError::new(class, error.to_string())
     }

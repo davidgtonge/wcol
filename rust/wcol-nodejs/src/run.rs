@@ -8,9 +8,8 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use serde::Deserialize;
-use wcol::native_job::default_scans;
-use wcol::package::{code, part_of_memory, threads, Connection};
-use wcol::query::{Batch, Column, Limits, Query};
+use wcol::package::{code, part_of_memory, Connection, PANICKED};
+use wcol::query::{Batch, Column};
 use wcol_data::error::WcolResult;
 
 use crate::gate::Gate;
@@ -41,7 +40,7 @@ enum Memory {
 /// Run `request`'s query of `connection`, telling `to` its events, as far as `gate` lets it.
 pub fn run(connection: &Connection, request: Request, gate: &Gate, to: &Callback) {
     let ran = catch_unwind(AssertUnwindSafe(|| answer(connection, request, gate, to)));
-    let ran = ran.unwrap_or_else(|_| Err("a panic, whose message is on stderr".into()));
+    let ran = ran.unwrap_or_else(|_| Err(PANICKED.into()));
     to.call(last(ran));
 }
 
@@ -58,18 +57,11 @@ fn last(ran: WcolResult<()>) -> Vec<Js> {
 }
 
 fn answer(connection: &Connection, request: Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
-    let threads = threads(request.threads);
-    let query = Query {
-        tables: connection.tables()?,
-        sql: request.sql,
-        limits: Limits {
-            scans: default_scans(threads.workers),
-            memory: match request.memory {
-                Memory::Bytes(bytes) => bytes,
-                Memory::Part(of) => part_of_memory(of)?,
-            },
-        },
+    let memory = match request.memory {
+        Memory::Bytes(bytes) => Ok(bytes),
+        Memory::Part(of) => part_of_memory(of),
     };
+    let (query, threads) = connection.query(request.sql, request.threads, memory)?;
     query.rows(threads, gate.stopped(), |columns| {
         to.call(vec!["columns".into(), Js::Text(describe(&columns))]);
         Ok(move |batch: Batch| {

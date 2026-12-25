@@ -67,16 +67,16 @@ impl FinaliseError {
 impl From<FinaliseError> for WcolError {
     fn from(e: FinaliseError) -> Self {
         let class = match e {
-            FinaliseError::Rows(why) | FinaliseError::Tail(why) => return why.context("finaliser"),
+            FinaliseError::Rows(why)
+            | FinaliseError::Tail(why)
+            | FinaliseError::Values(ValuesError::Batch(why)) => return why.context("finaliser"),
             FinaliseError::Unsupported(ref why) => why.class(),
             FinaliseError::Stream(ref why) => reduce::stream_class(why),
             FinaliseError::Values(ValuesError::Aggregate(ref why)) => reduce::aggregate_class(why),
             FinaliseError::StreamOfPairs
             | FinaliseError::StreamSortsOrLimits
             | FinaliseError::UnexpectedFrame(_)
-            | FinaliseError::Values(ValuesError::Frame(_) | ValuesError::Batch(_)) => {
-                ErrorClass::Bug
-            }
+            | FinaliseError::Values(ValuesError::Frame(_)) => ErrorClass::Bug,
         };
         WcolError::new(class, format!("finaliser: {e:?}"))
     }

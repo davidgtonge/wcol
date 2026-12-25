@@ -1,9 +1,14 @@
 use super::*;
-use crate::agg::State;
+use crate::agg::{Agg, State, MAX_COUNT};
+use crate::arena::Slot;
+use crate::bytes::le_u32;
 use crate::pack::MAX_FIXED;
-use crate::schema::{canonical_key_hash, put_key, Part, Proofs, APPROX_DISTINCT, COUNT_DISTINCT};
+use crate::schema::{
+    canonical_key_hash, is_canonical_key, put_key, Part, Proofs, APPROX_DISTINCT, COUNT_DISTINCT,
+};
 use crate::sketch::{DENSE, SPARSE};
-use crate::stream::MAX_FRAME;
+use crate::stream::{MAX_FRAME, MAX_PAYLOAD};
+use crate::table::Batch;
 use crate::testutil::{spec, Groups};
 
 /// GROUP BY (int, string, float) with COUNT, SUM, MIN of a float, and an approx distinct.

@@ -8,7 +8,7 @@ use crate::columns::Widen;
 use crate::machine::{issue, resume};
 use crate::schema::Schema;
 use crate::table::{self, Part, TableSize};
-use crate::{pack, spill, Charge, Config, ConfigError, Error, Growth, Io, Reducer};
+use crate::{oom, pack, spill, Charge, Config, ConfigError, Error, Growth, Io, Reducer};
 
 /// What [`Reducer::new`]'s table holds: [`Config::start_groups`], and the same share of the
 /// config's key and sketch bytes, still holding a longest key and sketches, so that an empty
@@ -115,10 +115,10 @@ pub(crate) fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
 
 /// The most bytes the table and `ws.order` may hold while a growth holds `temporary` bytes of
 /// old buffer beside them: while receiving, [`receiving_room`]. A rebuild may take the table
-/// past [`most_held`], rather than split its partition, into what the blocks kept in memory
-/// leave ([`spill::block_budget`]): the blocks it reads free theirs. A growth's old buffer past
-/// [`growth_bytes`] comes out of that room too, so the table, its move and the blocks stay
-/// within [`Reducer::bytes_for`]; a split is left for when they do not fit.
+/// past [`crate::Dims::most_held`], rather than split its partition, into what the blocks kept
+/// in memory leave ([`spill::block_budget`]): the blocks it reads free theirs. A growth's old
+/// buffer past [`growth_bytes`] comes out of that room too, so the table, its move and the
+/// blocks stay within [`Reducer::bytes_for`]; a split is left for when they do not fit.
 fn table_room(r: &Reducer, temporary: usize) -> Result<usize, Error> {
     let room = match r.rebuild {
         Some(_) => r.dims.most_held + spill::block_budget(r, spill::blocks_bytes(&r.blocks)),
@@ -128,12 +128,12 @@ fn table_room(r: &Reducer, temporary: usize) -> Result<usize, Error> {
     Ok(room.saturating_sub(temporary.saturating_sub(growth)))
 }
 
-/// The most bytes a receiving table and `ws.order` may hold: [`most_held`], the config's size,
-/// which favours a table near the cache; but before the first spill, half of what the table
-/// and the blocks share, when that is more. So a query whose groups fit them never spills, and
-/// one whose groups do not still keeps its first spill in memory, as a spill writes fewer bytes
-/// than the table holds; that spill gives back what the table held past [`most_held`]
-/// ([`give_back`]).
+/// The most bytes a receiving table and `ws.order` may hold: [`crate::Dims::most_held`], the
+/// config's size, which favours a table near the cache; but before the first spill, half of
+/// what the table and the blocks share, when that is more. So a query whose groups fit them
+/// never spills, and one whose groups do not still keeps its first spill in memory, as a spill
+/// writes fewer bytes than the table holds; that spill gives back what the table held past
+/// that size ([`give_back`]).
 fn receiving_room(r: &Reducer) -> usize {
     let most = r.dims.most_held;
     match r.target {
@@ -238,7 +238,6 @@ pub(crate) fn refit(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     r.charge(Charge::Release);
     match shrunk {
         Some(groups) => {
-            let oom = |_| Error::OutOfMemory;
             table::shrink_groups(&mut r.table, groups).map_err(oom)?;
             r.ws.order = Box::default();
             r.ws.order = filled(groups * spill::ORDER_WORDS, 0).map_err(oom)?;
@@ -249,10 +248,10 @@ pub(crate) fn refit(r: &mut Reducer, w: Widen) -> Result<(), Error> {
 }
 
 /// The receiving reducer's first spill has emptied its table: what the table held past
-/// [`most_held`] ([`receiving_room`]) goes to the blocks, which hold that spill and those after it,
-/// and the table reopens at the config's size, as many of its groups as [`most_held`] holds at
-/// its columns' widths, or at its opening size when none do. Its later fillings spill as a
-/// table that never grew past the config's size does.
+/// [`crate::Dims::most_held`] ([`receiving_room`]) goes to the blocks, which hold that spill and
+/// those after it, and the table reopens at the config's size, as many of its groups as that
+/// holds at its columns' widths, or at its opening size when none do. Its later fillings spill
+/// as a table that never grew past the config's size does.
 pub(crate) fn give_back(r: &mut Reducer) -> Result<(), Error> {
     let past = r.held.saturating_sub(r.dims.most_held);
     if past == 0 {
@@ -279,7 +278,6 @@ pub(crate) fn give_back(r: &mut Reducer) -> Result<(), Error> {
 
 /// Release the empty table and open it again at `size`.
 fn reopen(r: &mut Reducer, size: TableSize) -> Result<(), Error> {
-    let oom = |_| Error::OutOfMemory;
     table::release(&mut r.table).map_err(oom)?;
     r.ws.order = Box::default();
     r.ws.order = filled(size.groups * spill::ORDER_WORDS, 0).map_err(oom)?;
@@ -310,7 +308,7 @@ fn largest(
 pub(super) fn widen(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     r.charge(Charge::Grow);
     let t0 = table::grow_tick();
-    table::widen(&mut r.table, w).map_err(|_| Error::OutOfMemory)?;
+    table::widen(&mut r.table, w).map_err(oom)?;
     r.stats.widenings += 1;
     r.stats.widen_ns += table::grow_elapsed(t0);
     Ok(())
@@ -338,7 +336,6 @@ pub(super) fn old_buffer(
 /// [`spill::ORDER_WORDS`] words a group.
 pub(super) fn grow(r: &mut Reducer, part: Part, to: usize) -> Result<(), Error> {
     r.charge(Charge::Grow);
-    let oom = |_| Error::OutOfMemory;
     // `order` first: longer than the table needs is harmless, so a refusal at either leaves
     // the reducer consistent.
     if part == Part::Groups {

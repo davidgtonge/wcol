@@ -2,11 +2,12 @@
 //! and, once they are written, their manifest and the commit that adds it
 //! (`wcol_iceberg::append`). The host does the I/O, a step at a time ([`append_wire`]).
 
+use crate::plan::refusal::{bad_input, refused};
 use std::collections::HashSet;
 
 use serde_json::{json, Value};
 use wcol_data::catalog::{Logical, TimeUnit};
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::WcolResult;
 use wcol_exec::tasks::finalise::coordinator::ExportColumn;
 use wcol_iceberg::append::{
     commit_request, manifest, manifest_list, Added, FileColumn, Loaded, NewFile, Snapshot, Target,
@@ -37,7 +38,7 @@ impl AppendTarget {
         let columns = self.0.columns().map_err(classed)?;
         let written = written_columns(exec);
         if written.is_empty() {
-            return Err(refused("this query's result cannot be appended".into()));
+            return Err(refused("this query's result cannot be appended"));
         }
         for file in written {
             self.check(&columns, file)?;
@@ -175,10 +176,6 @@ fn type_name(column_type: ColumnType) -> String {
         T::Other => "nested or of a type WCOL does not know",
     }
     .to_owned()
-}
-
-fn refused(message: String) -> WcolError {
-    WcolError::new(ErrorClass::Refused, message)
 }
 
 /// The data file of `length` bytes at `path`, as its footer describes it.
@@ -348,8 +345,7 @@ fn manifest_step(step: &Value, footers: &[&[u8]]) -> WcolResult<(Value, Vec<u8>)
 fn unchanged(target: &Target, loaded: &Loaded) -> WcolResult<()> {
     let now = loaded.target().map_err(classed)?;
     if now != *target {
-        return Err(WcolError::new(
-            ErrorClass::BadInput,
+        return Err(bad_input(
             "the table's schema, partitioning, sort order, location or identity changed while \
              the job ran: send the job again",
         ));

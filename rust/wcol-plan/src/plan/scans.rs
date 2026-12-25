@@ -2,6 +2,7 @@
 //! their work, and what every scan makes of the rows it keeps. The planner builds the scan
 //! programs from them.
 
+use crate::plan::refusal::bad_input;
 use std::collections::{BTreeMap, BTreeSet};
 
 use wcol_exec::tasks::scan::program::{
@@ -14,7 +15,7 @@ use crate::plan::physical_plan::{
 use crate::plan::result::export_columns_of;
 use wcol_aggregate::combine::Route;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::WcolResult;
 use wcol_exec::program::compute::Computed;
 use wcol_exec::program::types::{AggExpr, ClaimUnit, NodeId, SortKey, SortTarget, Window};
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
@@ -78,7 +79,7 @@ pub fn node_scans(
                 // Lengths a footer gives, as `PlanError::Overflow` is.
                 .ok_or_else(|| {
                     let why = format!("node {}: fetched bytes overflow", node.0);
-                    WcolError::new(ErrorClass::BadInput, why)
+                    bad_input(why)
                 })?;
             Ok(NodeScan {
                 node: *node,

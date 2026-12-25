@@ -429,7 +429,7 @@ impl Values {
 
     /// `column`'s value at `row` at `at`. The column holds what [`Self::of`]'s does: integers
     /// or floats.
-    fn copy(&mut self, at: usize, column: &PlainCol, row: usize) -> Result<(), String> {
+    fn copy(&mut self, at: usize, column: &PlainCol, row: usize) -> Result<(), &'static str> {
         let present = column.nulls[row];
         match (self, &column.data) {
             (Self::Wide(values, presence), ColData::I64(from)) => {
@@ -441,7 +441,7 @@ impl Values {
             (Self::Float(values, presence), ColData::F64(from)) => {
                 (values[at], presence[at]) = (from[row], present)
             }
-            _ => return Err("a window's default is not of its column's type".into()),
+            _ => return Err("a window's default is not of its column's type"),
         }
         Ok(())
     }

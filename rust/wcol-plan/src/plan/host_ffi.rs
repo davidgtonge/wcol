@@ -10,9 +10,10 @@
 #![allow(clippy::missing_safety_doc)]
 #![allow(unsafe_code)]
 
+use crate::plan::refusal::bad_input;
 use std::cell::RefCell;
 
-use wcol_data::error::{ErrorClass, WcolError};
+use wcol_data::error::WcolError;
 use wcol_exec::ffi::memory::{bytes_at, clear_last_error, set_last_error, FfiSymbol};
 
 thread_local! {
@@ -26,13 +27,10 @@ thread_local! {
 pub unsafe extern "C" fn wcol_job_sources(ptr: *const u8, len: u32) -> u32 {
     // SAFETY: the host's request, lent for the call.
     let Some(request @ [_, ..]) = (unsafe { bytes_at(ptr, len) }) else {
-        return fail(WcolError::new(ErrorClass::BadInput, "empty job body"));
+        return fail(bad_input("empty job body"));
     };
     let Ok(body) = std::str::from_utf8(request) else {
-        return fail(WcolError::new(
-            ErrorClass::BadInput,
-            "job body is not UTF-8",
-        ));
+        return fail(bad_input("job body is not UTF-8"));
     };
     match crate::plan::job_plan::job_sources(body) {
         Ok((job, _)) => {
@@ -139,6 +137,7 @@ fn fail(error: impl Into<WcolError>) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_data::error::ErrorClass;
     use wcol_exec::ffi::memory::wcs_last_error_class;
 
     #[test]

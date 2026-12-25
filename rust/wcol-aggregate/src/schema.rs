@@ -218,7 +218,7 @@ impl Schema {
         }
     }
 
-    /// What a spill block holds, its states at `widths` ([`columns::Layout::put_state`]).
+    /// What a spill block holds, its states at `widths` ([`columns::Columns::gather`]).
     pub(crate) fn run_shape(&self, widths: &[u8]) -> run::Shape {
         run::Shape {
             key: self.run_key(),

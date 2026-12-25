@@ -521,7 +521,7 @@ impl ParquetScan {
                     return Err("fused predicates produced no selection".into());
                 }
                 let selection = batch.selection();
-                Ok(lend(batch, &self.lending, views).map(|rows| Next::Rows(rows, selection))?)
+                Ok(Next::Rows(lend(batch, &self.lending, views), selection))
             }
             Action::NeedRowGroups { room } => {
                 self.asked = Some(room);
@@ -589,7 +589,7 @@ impl ParquetScan {
             return Ok(None);
         };
         let selection = batch.selection();
-        lend(batch, &self.lending, views).map(|rows| Some((rows, selection)))
+        Ok(Some((lend(batch, &self.lending, views), selection)))
     }
 
     fn answer(&self) -> Option<Answer> {
@@ -869,7 +869,7 @@ fn lend<'s, 'v>(
     batch: Batch<'s>,
     lending: &'s Lending,
     views: &'v mut Vec<WcolColumn<'s>>,
-) -> WcolResult<WcolBatch<'v>> {
+) -> WcolBatch<'v> {
     let Lending {
         columns,
         copies,
@@ -910,11 +910,11 @@ fn lend<'s, 'v>(
         });
     }
     let views: &'v [WcolColumn<'s>] = views;
-    Ok(WcolBatch {
+    WcolBatch {
         row_count: batch.rows,
         dict_scope: scope,
         columns: views,
-    })
+    }
 }
 
 /// The rows `ids` names in each of the scan's `row_groups`, ascending: what a filter on the row-id

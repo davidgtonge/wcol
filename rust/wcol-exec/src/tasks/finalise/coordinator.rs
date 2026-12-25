@@ -11,7 +11,7 @@ use crate::program::codec::{
 };
 #[cfg(feature = "coordinator")]
 use crate::program::result_columns::{push_result_columns, read_result_columns, ResultColumn};
-use crate::program::stream_program::{encode_logical, PlanCursor};
+use crate::program::stream_program::{encode_logical, read_logical};
 use crate::program::types::{SortKey, Window};
 use wcol_data::catalog::Logical;
 use wcol_parquet::codec::Codec;
@@ -252,13 +252,6 @@ fn read_i32(bytes: &mut &[u8]) -> Result<i32, LogicalWireError> {
     Ok(read_u32(bytes)? as i32)
 }
 
-fn read_logical(bytes: &mut &[u8]) -> Result<Logical, LogicalWireError> {
-    let mut cursor = PlanCursor::new(bytes);
-    let logical = cursor.logical();
-    *bytes = cursor.rest();
-    logical.map_err(|_| LogicalWireError::UnknownTag)
-}
-
 fn decode_coordinator_step(bytes: &mut &[u8]) -> Result<CoordinatorStep, LogicalWireError> {
     Ok(match read_u8(bytes)? {
         1 => CoordinatorStep::Project(read_list(bytes, read_u32)?),
@@ -302,6 +295,36 @@ mod tests {
         assert_eq!(
             decode_coordinator_steps(&steps),
             Err(LogicalWireError::UnexpectedEnd)
+        );
+    }
+
+    /// A column's logical type cut short is the program's end, and a flag that is neither of
+    /// its two says which it is: neither is an unknown tag.
+    #[test]
+    fn a_cut_or_invalid_logical_type_says_which() {
+        let column = ExportColumn {
+            name: "n".into(),
+            optional: false,
+            physical: 1,
+            type_length: 0,
+            logical: Logical::Integer {
+                bits: 32,
+                signed: true,
+            },
+            field_id: None,
+        };
+        let mut wire = Vec::new();
+        push_export_columns(&mut wire, &[column]);
+        // The last bytes are the type's flag and the field id's absence.
+        let flag = wire.len() - 2;
+        assert_eq!(
+            read_export_columns(&mut &wire[..flag]),
+            Err(LogicalWireError::UnexpectedEnd)
+        );
+        wire[flag] = 2;
+        assert_eq!(
+            read_export_columns(&mut &wire[..]),
+            Err(LogicalWireError::Invalid("logical type flag is invalid"))
         );
     }
 

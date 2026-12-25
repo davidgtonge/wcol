@@ -242,6 +242,11 @@ pub enum Error {
     Internal(&'static str),
 }
 
+/// [`Error::OutOfMemory`] for an allocation `step` was refused, whatever refused it.
+fn oom<E>(_: E) -> Error {
+    Error::OutOfMemory
+}
+
 /// Which exclusive bucket [`Reducer`] is charging. Host time between `step` calls is not a
 /// bucket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,7 +329,7 @@ pub struct Reducer {
 #[derive(Clone, Copy)]
 struct Dims {
     row_words: usize,
-    /// The most bytes the table and `ws.order` hold ([`most_held`]).
+    /// The most bytes the table and `ws.order` hold (`budget::most_held`).
     most_held: usize,
     /// The longest key.
     max_key: usize,
@@ -440,7 +445,7 @@ enum Io {
         len: usize,
     },
     /// The table's next `groups` groups as one Partial frame, `bytes` long: none, of a reducer
-    /// that sent no group ([`close`]).
+    /// that sent no group (`machine::close`).
     Output {
         groups: usize,
         bytes: usize,
@@ -549,7 +554,7 @@ struct Workspace {
     /// A run header's column description.
     state: Box<[u8]>,
     /// The widths of the segment being read, then of the run being written: one byte a column
-    /// ([`columns::Layout::put_state`]).
+    /// ([`columns::Columns::gather`]).
     widths: Box<[u8]>,
     /// A row of [`Config::written`]: one an output frame is measured by, or is read from.
     written: Box<[u64]>,

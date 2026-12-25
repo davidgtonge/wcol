@@ -1630,3 +1630,17 @@ fn a_row_finaliser_of_no_producers_writes_its_empty_answer() {
     assert_eq!(&bytes[..4], b"PAR1");
     assert_eq!(&bytes[bytes.len() - 4..], b"PAR1");
 }
+
+/// Rows a batch cannot hold fail the finaliser in their own class: text past 4 GiB is
+/// refused, a column of another type than its schema's a bug.
+#[test]
+fn a_batch_failure_keeps_its_class() {
+    let class = |why: WcolError| {
+        let failed = super::FinaliseError::Values(values::ValuesError::Batch(why));
+        WcolError::from(failed).class()
+    };
+    let too_long = WcolError::new(ErrorClass::Refused, "aggregate text exceeds 4 GiB");
+    assert_eq!(class(too_long), ErrorClass::Refused);
+    let mistyped = WcolError::from("a key part is not its schema's type");
+    assert_eq!(class(mistyped), ErrorClass::Bug);
+}

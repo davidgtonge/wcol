@@ -7,8 +7,7 @@ use ring::{digest, hmac};
 use wcol_data::date::civil_from_days;
 
 /// The hash of an empty body, which every `GET` has.
-pub(crate) const EMPTY_SHA256: &str =
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 #[derive(Clone)]
 pub struct Credentials {
@@ -19,7 +18,7 @@ pub struct Credentials {
 
 /// The `authorization` header of a `GET` of `path`, percent-encoded and without a query, at
 /// `time` ([`amz_time`]). `headers` are all that are signed: lowercase names, in order.
-pub(crate) fn authorization(
+pub fn authorization(
     credentials: &Credentials,
     region: &str,
     time: &str,
@@ -50,7 +49,7 @@ pub(crate) fn authorization(
 }
 
 /// `time` as AWS writes it: `20130524T000000Z`.
-pub(crate) fn amz_time(time: SystemTime) -> String {
+pub fn amz_time(time: SystemTime) -> String {
     let seconds = time
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)

@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Thread};
+use std::time::{Duration, Instant};
 
 pub struct Turns {
     state: Mutex<State>,
@@ -31,21 +32,41 @@ impl Turns {
     }
 
     pub fn wait(&self) -> Turn<'_> {
+        loop {
+            if let Some(turn) = self.wait_for(Duration::MAX) {
+                return turn;
+            }
+        }
+    }
+
+    /// A turn, if one comes within `most`.
+    pub fn wait_for(&self, most: Duration) -> Option<Turn<'_>> {
+        let started = Instant::now();
         let mut state = self.lock();
         if state.free > 0 {
             state.free -= 1;
-            return Turn(self);
+            return Some(Turn(self));
         }
         state.asked += 1;
         let id = state.asked;
         state.waiting.push_back((id, thread::current()));
-        // A thread may wake without its turn.
-        while state.waiting.iter().any(|(other, _)| *other == id) {
+        loop {
             drop(state);
-            thread::park();
+            thread::park_timeout(most.saturating_sub(started.elapsed()));
             state = self.lock();
+            let Some(at) = state.waiting.iter().position(|(other, _)| *other == id) else {
+                return Some(Turn(self));
+            };
+            if started.elapsed() >= most {
+                state.waiting.remove(at);
+                return None;
+            }
         }
-        Turn(self)
+    }
+
+    /// How many wait.
+    pub fn waiting(&self) -> usize {
+        self.lock().waiting.len()
     }
 
     /// The state, which every holder leaves whole.
@@ -70,6 +91,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     use std::thread;
+    use std::time::Duration;
 
     use super::Turns;
 
@@ -84,7 +106,7 @@ mod tests {
                     let _turn = turns.wait();
                     order.lock().unwrap().push(at);
                 });
-                while turns.lock().waiting.len() <= at {
+                while turns.waiting() <= at {
                     thread::yield_now();
                 }
             }
@@ -106,5 +128,15 @@ mod tests {
             }
         });
         assert_eq!(turns.lock().free, 3);
+    }
+
+    #[test]
+    fn one_that_gives_up_leaves_its_place() {
+        let turns = Turns::new(1);
+        let turn = turns.wait();
+        assert!(turns.wait_for(Duration::from_millis(5)).is_none());
+        assert_eq!(turns.waiting(), 0);
+        drop(turn);
+        assert!(turns.wait_for(Duration::ZERO).is_some());
     }
 }

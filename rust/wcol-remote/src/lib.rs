@@ -17,12 +17,12 @@ pub mod concurrent;
 mod file;
 pub mod s3;
 mod settings;
-mod sign;
+pub mod sign;
 #[cfg(test)]
 mod tests;
 mod ticks;
 mod traffic;
-mod turns;
+pub mod turns;
 pub mod web;
 
 pub use file::RemoteFile;

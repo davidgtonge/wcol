@@ -9,11 +9,12 @@ use std::process::Command;
 
 use temp::TempPath;
 use wcol_data::catalog::Logical;
+use wcol_data::error::WcolResult;
 use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
 use wcol_parquet::codec::Codec;
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
-fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
+fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> WcolResult<Vec<u8>> {
     let mut file = Vec::new();
     for batch in &batches {
         enc.push_rows(batch)?;
@@ -602,7 +603,7 @@ fn required_null_is_rejected() {
     batch.push_i64_column(0, vec![1, 0], vec![1, 0]);
     batch.set_row_count(2).unwrap();
     let err = encode_file(&mut enc, vec![batch]).unwrap_err();
-    assert!(err.contains("null in required column"), "{err}");
+    assert!(err.as_str().contains("null in required column"), "{err}");
 }
 
 #[test]

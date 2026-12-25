@@ -19,7 +19,8 @@ use wcol_aggregate::Fold;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::is_set;
 use wcol_data::{
-    utf8_span, DictEntries, DictionaryId, DictionaryValues, Entries, WcolBatch, WcolColumn,
+    text_end, utf8_span, DictEntries, DictionaryId, DictionaryValues, Entries, WcolBatch,
+    WcolColumn,
 };
 
 use crate::program::compute::TextMap;
@@ -723,7 +724,7 @@ fn write_rows(
     most: usize,
     mut write: impl FnMut(usize, &mut Vec<u8>, &[u32]) -> WcolResult<()>,
 ) -> WcolResult<()> {
-    u32::try_from(most).map_err(|_| "a batch of text past 4 GiB")?;
+    text_end(most, "a batch of text past 4 GiB")?;
     make_room(bytes, most);
     offsets[0] = 0;
     for row in 0..rows {
@@ -776,10 +777,9 @@ fn mapped(map: &mut Map, growth: Growth, entries: Entries<'_>) -> WcolResult<Dic
         return Err("a text function of a column that is not text".into());
     };
     let len = ends.last().map_or(0, |&end| end as usize);
-    let most = growth
-        .most(len, ends.len())
-        .filter(|&most| u32::try_from(most).is_ok())
-        .ok_or("a dictionary's mapped text past 4 GiB")?;
+    let past = "a dictionary's mapped text past 4 GiB";
+    let most = (growth.most(len, ends.len())).ok_or(WcolError::new(ErrorClass::Refused, past))?;
+    text_end(most, past)?;
     let mut out_ends = Vec::with_capacity(ends.len());
     let mut out = Vec::with_capacity(most);
     for at in 0..ends.len() {

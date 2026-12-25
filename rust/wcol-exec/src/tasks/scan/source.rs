@@ -5,30 +5,31 @@
 //! than one task step. [`ParquetScan::next`] makes at most one scanner step, so that a lent
 //! batch is returned out of no loop.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::mem::size_of;
 use std::ops::Range;
 
-use wcol_parquet::arena::TooLarge;
 use wcol_parquet::column::{ColumnError, Problem};
 use wcol_parquet::schedule::Op;
-use wcol_parquet::{footer_budgets, reservation, Action, Batch, Budgets, Error, Event, Scanner};
+use wcol_parquet::{footer_budgets, reservation, Action, Budgets, Error, Event, Scanner};
 
+use super::claims::{more, Claims, More};
 use super::scan_memory::ScanMemory;
 
-use crate::kernels::compute;
-use crate::program::row_id::{row_position, RowPosition};
-use crate::program::types::ClaimUnit;
-use crate::program::types::{CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
+use crate::program::row_id::row_position;
+use crate::program::types::CLAIM_TICKETS;
 use crate::tasks::scan::program::absent::{self, ABSENT_SOURCE};
 use crate::tasks::scan::program::scanner::{scan_config, source_offset, Dictionaries, RowGroupAt};
-use crate::transport::spill::Room;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{DictRef, DictionaryValues, IntValues, WcolBatch, WcolColumn};
+use wcol_data::{WcolBatch, WcolColumn};
 use wcol_predicate::Predicate;
 
-use super::program::ingest::IngestGroup;
 use super::program::{RowGroups, ScanProgram};
+
+use lending::{begin, lend, Lending, RowIds};
+use room::ScannerRoom;
+pub use skipping::skipping_bytes;
+use skipping::Skipping;
 
 /// The tickets of this scan's reads, apart from claim tickets.
 const READ_TICKETS: Range<u32> = 0x6000_0000..0x8000_0000;
@@ -82,220 +83,12 @@ pub struct ParquetScan {
     room: ScannerRoom,
 }
 
-/// The room the columns' pages and a row group's dictionaries take, which grows as the host
-/// grants it, up to the footer's bounds. A scan reserves what they likely need (`size_scan`),
-/// not those bounds, so a larger page or dictionary asks its host for the rest rather than
-/// failing the scan.
-struct ScannerRoom {
-    /// The scanner's room, and the most it grows to.
-    now: Budgets,
-    bound: Budgets,
-    /// What the room takes, as its floor charged it and as each growth granted.
-    held: Room,
-    /// Bytes a rows scan's copy of the dictionaries takes for a byte of room: its widest
-    /// type's growth ([`dictionary_copy_bytes`]), none when they are lent.
-    ///
-    /// [`dictionary_copy_bytes`]: crate::tasks::scan::program::scanner::dictionary_copy_bytes
-    copy: usize,
-    /// The room asked of the host, and the failure a refusal fails the scan with.
-    asked: Option<(Budgets, Error)>,
-}
-
-impl ScannerRoom {
-    fn new(now: Budgets, bound: Budgets, copy: usize) -> Self {
-        let mut room = Self {
-            now,
-            bound,
-            held: Room::new(0),
-            copy,
-            asked: None,
-        };
-        room.held = Room::new(room.charge(now));
-        room
-    }
-
-    /// What `room` takes: the scanner's pages and dictionaries, and the copy's growth.
-    fn charge(&self, room: Budgets) -> usize {
-        room.page_bytes
-            .saturating_add(wcol_parquet::column::Dictionaries::bytes_for(
-                room.dictionary_bytes,
-            ))
-            .saturating_add(room.dictionary_bytes.saturating_mul(self.copy))
-    }
-
-    /// Whether a scan that failed with `error` asks its host for more room ([`room_for`]). If not,
-    /// the scan fails.
-    fn ask(&mut self, error: Error) -> bool {
-        let Error::Column(ColumnError { problem, .. }) = error else {
-            return false;
-        };
-        let Some(wanted) = room_for(problem, self.now, self.bound) else {
-            return false;
-        };
-        // The pages move to a new buffer.
-        let moved = match wanted.page_bytes > self.now.page_bytes {
-            true => self.now.page_bytes,
-            false => 0,
-        };
-        self.held.ask_to_move(self.charge(wanted), moved);
-        self.asked = Some((wanted, error));
-        true
-    }
-}
-
-/// The room a scanner with room `now` needs to go on from `problem`: for a page or a dictionary
-/// past what is free of it, room for it beside the others held. `None` past `bound`, the footer's,
-/// and for any other failure. The pages' room at least doubles, up to `bound`: a scan of a hundred
-/// columns, each a page too many, would else move all its pages a hundred times.
-fn room_for(problem: Problem, now: Budgets, bound: Budgets) -> Option<Budgets> {
-    match problem {
-        Problem::PageTooLarge(TooLarge { page, held, .. }) => {
-            let needs = held.saturating_add(page);
-            let page_bytes = needs.max(now.page_bytes.saturating_mul(2).min(bound.page_bytes));
-            (needs <= bound.page_bytes).then_some(Budgets { page_bytes, ..now })
-        }
-        Problem::DictionaryTooLarge { needs, free } => {
-            let dictionary_bytes = (now.dictionary_bytes - free).saturating_add(needs);
-            (dictionary_bytes <= bound.dictionary_bytes).then_some(Budgets {
-                dictionary_bytes,
-                ..now
-            })
-        }
-        _ => None,
-    }
-}
-
-/// What passes over a row group unread: the last bound given ([`ParquetScan::bound`]), and
-/// the footer bounds of each row group's planned columns that it tests
-/// ([`int_range`](super::program::ingest::IngestGroupChunk::int_range)).
-struct Skipping {
-    bound: Option<Predicate>,
-    /// Row group major, a range a planned column; empty where no chunk has bounds.
-    ranges: Vec<Option<(i64, i64)>>,
-    columns: usize,
-    /// The scanner's room with no row group queued.
-    window: usize,
-    /// Whether the scan awaits its first bound ([`Skipping::room`]): until one is given, or
-    /// the scanner ends its row group queued without one. Never where no chunk has bounds.
-    awaiting: bool,
-}
-
-impl Skipping {
-    fn new(groups: &[IngestGroup], columns: &[u32], window: usize) -> Self {
-        let range = |group: &IngestGroup, column: u32| {
-            let chunk = group.chunks.iter().find(|chunk| chunk.column == column);
-            chunk.and_then(|chunk| chunk.int_range)
-        };
-        let ranges = match bounded(groups) {
-            true => groups
-                .iter()
-                .flat_map(|group| columns.iter().map(|&column| range(group, column)))
-                .collect(),
-            false => Vec::new(),
-        };
-        Self {
-            bound: None,
-            awaiting: !ranges.is_empty(),
-            ranges,
-            columns: columns.len(),
-            window,
-        }
-    }
-
-    /// How much of the scanner's `room` the scan fills: while it awaits its first bound, all
-    /// but `window - 1`, so that one row group is queued at a time, and the bound it gives
-    /// passes over the rest unread rather than after a window of them. None leaves the ask
-    /// open. A room asked for only grows as the scanner ends row groups, so it never
-    /// overfills.
-    fn room(&self, room: usize) -> usize {
-        match self.awaiting {
-            true => room.saturating_sub(self.window.saturating_sub(1)),
-            false => room,
-        }
-    }
-
-    /// Whether the bound passes no row of footer row group `g`, by its column's footer bounds.
-    fn excludes(&self, g: usize) -> bool {
-        let Some(bound) = &self.bound else {
-            return false;
-        };
-        let at = g * self.columns + bound.column() as usize;
-        self.ranges
-            .get(at)
-            .copied()
-            .flatten()
-            .is_some_and(|(min, max)| !bound.may_pass_int_range(min, max))
-    }
-}
-
-/// What a scan of `groups`, `columns` planned columns, keeps of their footer bounds
-/// ([`Skipping`]).
-pub fn skipping_bytes(groups: &[IngestGroup], columns: usize) -> usize {
-    match bounded(groups) {
-        true => groups.len() * columns * size_of::<Option<(i64, i64)>>(),
-        false => 0,
-    }
-}
-
-/// Whether any chunk of `groups` has footer bounds.
-fn bounded(groups: &[IngestGroup]) -> bool {
-    groups
-        .iter()
-        .any(|group| group.chunks.iter().any(|chunk| chunk.int_range.is_some()))
-}
-
-/// What a lent batch is built from besides the scanner's.
-struct Lending {
-    /// Each footer column's catalog id, and where each footer row group is.
-    columns: Vec<u32>,
-    row_groups: Vec<RowGroupAt>,
-    /// The copies of `row_group`'s dictionaries, by footer column, when the scan copies them
-    /// ([`Dictionaries::Copied`]).
-    copies: Option<Vec<Option<DictionaryValues>>>,
-    /// Bytes this scan has copied out of dictionaries.
-    dict_copied: u64,
-    /// Of those, the bytes of `row_group`'s, and the most any row group's took.
-    dict_held: u64,
-    dict_held_peak: u64,
-    row_group: Option<usize>,
-    /// Rows of `row_group` lent so far.
-    rows_lent: u64,
-    row_ids: Option<RowIds>,
-    /// Planned-column roles. Empty: every column is lent.
-    roles: Vec<wcol_parquet::ColumnRole>,
-}
-
-/// The row-id column, allocated for a whole batch at open.
-struct RowIds {
-    column: u32,
-    ids: Vec<i64>,
-    present: Vec<u8>,
-}
-
-/// The units a claiming scan may be given.
-pub(super) struct Claims {
-    /// Each unit's row groups, by footer index.
-    units: BTreeMap<u32, Vec<usize>>,
-    asking: Option<u32>,
-    next_ticket: u32,
-    /// The coordinator said no unit is left.
-    ended: bool,
-}
-
 #[derive(Clone, Copy, Debug)]
 enum Finished {
     Done(Op),
     /// A read of absent columns' pages, which the scan fills itself, from this offset.
     Absent(Op, u64),
     Failed(Op),
-}
-
-/// What may come besides the row groups at hand.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum More {
-    Nothing,
-    Claimable,
-    Claiming,
 }
 
 /// The answer to the scanner's ask for up to `room` row groups.
@@ -345,7 +138,7 @@ impl ParquetScan {
     ) -> WcolResult<Self> {
         let (source, catalog) = (&program.source, &program.catalog);
         let batch_rows = program.batch_rows as usize;
-        let footer = program.footer().map_err(|err| err.to_string())?;
+        let footer = program.footer()?;
         let names: Vec<String> = footer
             .columns
             .iter()
@@ -708,213 +501,12 @@ impl ParquetScan {
     }
 }
 
-pub(super) fn more(claims: Option<&Claims>) -> More {
-    match claims {
-        None => More::Nothing,
-        Some(claims) if claims.asking.is_some() => More::Claiming,
-        Some(claims) if claims.ended => More::Nothing,
-        Some(_) => More::Claimable,
-    }
-}
-
 /// The numbers of `row_groups` in the one object they are in, as claim units name them.
 fn of_one_object(row_groups: &[RowGroupAt]) -> WcolResult<Vec<u32>> {
     if (row_groups.windows(2)).any(|two| two[0].source != two[1].source) {
         return Err("a scan of several objects claims units".into());
     }
     Ok(row_groups.iter().map(|at| at.row_group).collect())
-}
-
-impl Claims {
-    /// `units` by the place in `members` of each row group or split they name.
-    pub(super) fn new(units: &[ClaimUnit], members: &[u32]) -> WcolResult<Self> {
-        let index: BTreeMap<u32, usize> = members
-            .iter()
-            .enumerate()
-            .map(|(at, &member)| (member, at))
-            .collect();
-        let units = units
-            .iter()
-            .map(|unit| {
-                let groups = unit
-                    .row_groups
-                    .iter()
-                    .map(|group| {
-                        index.get(group).copied().ok_or_else(|| {
-                            format!(
-                                "claim unit {} names row group {group} this scan has no plan for",
-                                unit.id
-                            )
-                            .into()
-                        })
-                    })
-                    .collect::<WcolResult<Vec<_>>>()?;
-                Ok((unit.id, groups))
-            })
-            .collect::<WcolResult<_>>()?;
-        Ok(Self {
-            units,
-            asking: None,
-            next_ticket: CLAIM_TICKETS.start,
-            ended: false,
-        })
-    }
-
-    /// Ask the host for a unit.
-    pub(super) fn ask(&mut self) -> Next<'static> {
-        let ticket = self.next_ticket;
-        self.next_ticket = if ticket + 1 == CLAIM_TICKETS.end {
-            CLAIM_TICKETS.start
-        } else {
-            ticket + 1
-        };
-        self.asking = Some(ticket);
-        Next::Read {
-            ticket,
-            source: CLAIM_SOURCE,
-            offset: 0,
-            length: 4,
-        }
-    }
-
-    /// The host gave up on claim `ticket`, which may be asked again.
-    pub(super) fn cancel(&mut self, ticket: u32) -> WcolResult<()> {
-        if self.asking != Some(ticket) {
-            return Err(format!("unknown claim ticket {ticket}").into());
-        }
-        self.asking = None;
-        Ok(())
-    }
-
-    /// The host's answer to claim `ticket`: a unit's row groups, by footer index, or none when
-    /// no unit is left.
-    pub(super) fn answer(&mut self, ticket: u32, bytes: &[u8]) -> WcolResult<Vec<usize>> {
-        self.cancel(ticket)?;
-        let id = u32::from_le_bytes(
-            bytes
-                .try_into()
-                .map_err(|_| format!("a unit answer is 4 bytes, got {}", bytes.len()))?,
-        );
-        if id == NO_UNIT {
-            self.ended = true;
-            self.units.clear();
-            return Ok(Vec::new());
-        }
-        self.units.remove(&id).ok_or_else(|| {
-            format!("unit {id} is not in this scan's plan, or was given twice").into()
-        })
-    }
-}
-
-/// What `batch`, newly lent, needs besides the scanner's: copies of its row group's
-/// dictionaries, when the scan copies them and the row group is new, and its row ids.
-fn begin(batch: &Batch<'_>, lending: &mut Lending) -> WcolResult<()> {
-    let Lending {
-        columns,
-        row_groups,
-        copies,
-        dict_copied,
-        dict_held,
-        dict_held_peak,
-        row_group,
-        rows_lent,
-        row_ids,
-        roles,
-    } = lending;
-    if *row_group != Some(batch.row_group) {
-        // Each row group's column has its own dictionary.
-        copies.iter_mut().flatten().for_each(|copy| *copy = None);
-        *row_group = Some(batch.row_group);
-        *rows_lent = 0;
-        *dict_held = 0;
-    }
-    let scope = batch.row_group as u32;
-    for (k, copy) in copies.iter_mut().flatten().enumerate() {
-        if copy.is_some() || !lent_slot(roles, k) {
-            continue;
-        }
-        if let WcolColumn::DictId { dictionary, .. } = batch.column(k, columns[k], scope) {
-            // The scanner clears its row-group arena between steps; kept rows outlive them.
-            let kept = dictionary.keep();
-            let copied = kept.entries.byte_len() as u64;
-            *dict_copied += copied;
-            *dict_held += copied;
-            *dict_held_peak = (*dict_held_peak).max(*dict_held);
-            *copy = Some(kept);
-        }
-    }
-    if let Some(ids) = row_ids.as_mut() {
-        let batch_rows = ids.ids.len();
-        let out = ids.ids.get_mut(..batch.rows).ok_or_else(|| {
-            format!(
-                "a batch of {} rows past the scan's {batch_rows}",
-                batch.rows
-            )
-        })?;
-        let at = row_groups[batch.row_group];
-        let first = RowPosition {
-            source: at.source,
-            row_group: at.row_group,
-            row: *rows_lent,
-        };
-        compute::row_ids(out, first)?;
-    }
-    *rows_lent += batch.rows as u64;
-    Ok(())
-}
-
-/// `batch`'s columns under their catalog ids, over the dictionary copies and the row ids that
-/// [`begin`] made for it.
-fn lend<'s, 'v>(
-    batch: Batch<'s>,
-    lending: &'s Lending,
-    views: &'v mut Vec<WcolColumn<'s>>,
-) -> WcolBatch<'v> {
-    let Lending {
-        columns,
-        copies,
-        row_ids,
-        roles,
-        ..
-    } = lending;
-    // Its place in the scan's footer: files number their row groups alike, and a scope names one
-    // row group's dictionaries.
-    let scope = batch.row_group as u32;
-    views.reserve_exact(columns.len() + usize::from(row_ids.is_some()));
-    for (k, &id) in columns.iter().enumerate() {
-        if !lent_slot(roles, k) {
-            continue;
-        }
-        let view = batch.column(k, id, scope);
-        let copy = copies.as_ref().and_then(|copies| copies[k].as_ref());
-        views.push(match (view, copy) {
-            (
-                WcolColumn::DictId {
-                    column, ids, nulls, ..
-                },
-                Some(copy),
-            ) => WcolColumn::DictId {
-                column,
-                ids,
-                nulls,
-                dictionary: DictRef::Shared(copy),
-            },
-            (view, _) => view,
-        });
-    }
-    if let Some(ids) = row_ids {
-        views.push(WcolColumn::I64 {
-            column: ids.column,
-            values: IntValues::I64(&ids.ids[..batch.rows]),
-            nulls: &ids.present[..batch.rows],
-        });
-    }
-    let views: &'v [WcolColumn<'s>] = views;
-    WcolBatch {
-        row_count: batch.rows,
-        dict_scope: scope,
-        columns: views,
-    }
 }
 
 /// The rows `ids` names in each of the scan's `row_groups`, ascending: what a filter on the row-id
@@ -937,14 +529,6 @@ fn rows_named(mut ids: Vec<i64>, row_groups: &[RowGroupAt]) -> Vec<Vec<u64>> {
         }
     }
     rows
-}
-
-fn lent_slot(roles: &[wcol_parquet::ColumnRole], k: usize) -> bool {
-    roles
-        .get(k)
-        .copied()
-        .unwrap_or(wcol_parquet::ColumnRole::Materialize)
-        .materialize()
 }
 
 /// A column chunk's problem's class: one past what the scan's buffers hold is WCOL's limit on a
@@ -1003,5 +587,8 @@ fn describe(error: Error, names: &[String], row_groups: &[RowGroupAt]) -> WcolEr
     WcolError::new(class, message)
 }
 
+mod lending;
+mod room;
+mod skipping;
 #[cfg(test)]
 mod tests;

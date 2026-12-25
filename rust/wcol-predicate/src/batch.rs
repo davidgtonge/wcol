@@ -1,5 +1,6 @@
 //! Evaluate compiled filters on a batch's columns.
 
+use wcol_data::error::WcolResult;
 use wcol_data::mask::is_zero;
 use wcol_data::{
     utf8_span, DictRef, DictionaryId, EntryKind, FloatValues, IntValues, WcolBatch, WcolColumn,
@@ -55,7 +56,7 @@ impl Filter {
         scratch: &mut DictScratch,
         col: &WcolColumn<'_>,
         mask: &mut [u32],
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         match &self.pred {
             CompiledPredicate::Int { pred, negated } => {
                 retain_int(pred, *negated, scratch, col, mask)
@@ -116,9 +117,9 @@ pub fn evaluate_conjunction(
     scratch: &mut [DictScratch],
     batch: &WcolBatch<'_>,
     mask: &mut [u32],
-) -> Result<(), String> {
+) -> WcolResult<()> {
     if scratch.len() < filters.len() {
-        return Err("filter scratch shorter than filters".to_string());
+        return Err("filter scratch shorter than filters".into());
     }
     for (filter, scratch) in filters.iter().zip(scratch.iter_mut()) {
         if is_zero(mask) {
@@ -158,7 +159,7 @@ fn retain_int(
     scratch: &mut DictScratch,
     col: &WcolColumn<'_>,
     mask: &mut [u32],
-) -> Result<(), String> {
+) -> WcolResult<()> {
     match *col {
         WcolColumn::I64 { values, nulls, .. } => {
             let test = |v: i64| pred.test(v);
@@ -179,7 +180,7 @@ fn retain_int(
         } => {
             let entries = dictionary.as_entries();
             if entries.kind() != EntryKind::Int {
-                return Err("integer filter on a non-integer column".to_string());
+                return Err("integer filter on a non-integer column".into());
             }
             let table = scratch.fill(dictionary, |id| {
                 entries.int(id).is_some_and(|v| pred.test(v))
@@ -191,8 +192,8 @@ fn retain_int(
                 keep_row(table[ids[row] as usize] != 0, negated, true)
             });
         }
-        WcolColumn::F64 { .. } => return Err("integer filter on float column".to_string()),
-        WcolColumn::Utf8 { .. } => return Err("integer filter on string column".to_string()),
+        WcolColumn::F64 { .. } => return Err("integer filter on float column".into()),
+        WcolColumn::Utf8 { .. } => return Err("integer filter on string column".into()),
     }
     Ok(())
 }
@@ -203,7 +204,7 @@ fn retain_float(
     scratch: &mut DictScratch,
     col: &WcolColumn<'_>,
     mask: &mut [u32],
-) -> Result<(), String> {
+) -> WcolResult<()> {
     match *col {
         WcolColumn::F64 { values, nulls, .. } => {
             let test = |v: f64| pred.test(v);
@@ -220,7 +221,7 @@ fn retain_float(
         } => {
             let entries = dictionary.as_entries();
             if entries.kind() != EntryKind::Float {
-                return Err("float filter on a non-float column".to_string());
+                return Err("float filter on a non-float column".into());
             }
             let table = scratch.fill(dictionary, |id| {
                 entries.float(id).is_some_and(|v| pred.test(v))
@@ -233,7 +234,7 @@ fn retain_float(
             });
         }
         WcolColumn::I64 { .. } | WcolColumn::Utf8 { .. } => {
-            return Err("float filter on a non-float column".to_string());
+            return Err("float filter on a non-float column".into());
         }
     }
     Ok(())
@@ -244,7 +245,7 @@ fn retain_text(
     scratch: &mut DictScratch,
     col: &WcolColumn<'_>,
     mask: &mut [u32],
-) -> Result<(), String> {
+) -> WcolResult<()> {
     if let WcolColumn::Utf8 {
         offsets,
         lengths,
@@ -269,7 +270,7 @@ pub fn retain_text_by(
     col: &WcolColumn<'_>,
     mask: &mut [u32],
     mut test: impl FnMut(&[u8]) -> bool,
-) -> Result<(), String> {
+) -> WcolResult<()> {
     if let WcolColumn::Utf8 {
         offsets,
         lengths,
@@ -290,11 +291,11 @@ pub fn retain_text_by(
         ..
     } = *col
     else {
-        return Err("string filter on numeric column".to_string());
+        return Err("string filter on numeric column".into());
     };
     let entries = dictionary.as_entries();
     if entries.kind() != EntryKind::Bytes {
-        return Err("string filter on numeric column".to_string());
+        return Err("string filter on numeric column".into());
     }
     let table = scratch.lazy(dictionary);
     mask::retain(mask, |row| {

@@ -7,6 +7,7 @@
 use compact_parquet_thrift::encode::{ChunkPlace, ChunkStats, ValueRange};
 use compact_parquet_thrift::{Error, Sink, WireType, Writer};
 use wcol_data::catalog::{Logical, TimeUnit};
+use wcol_data::error::WcolResult;
 
 use super::ParquetSinkColumn;
 use crate::physical_type::{BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY};
@@ -39,7 +40,7 @@ impl FileFooter {
         codec: i32,
         rows: i64,
         places: &[ChunkPlace],
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         let total = |size: fn(&ChunkPlace) -> u64| long(places.iter().map(size).sum());
         let group = encoded(|w| {
             w.field_header(1, WireType::List)?;
@@ -63,7 +64,7 @@ impl FileFooter {
     }
 
     /// The last bytes of the file of `columns`, its footer and trailer, in pieces.
-    pub fn finish(self, columns: &[ParquetSinkColumn]) -> Result<Vec<Vec<u8>>, String> {
+    pub fn finish(self, columns: &[ParquetSinkColumn]) -> WcolResult<Vec<Vec<u8>>> {
         let mut head = encoded(|w| {
             w.field_i32(1, 1)?;
             w.field_header(2, WireType::List)?;
@@ -217,7 +218,7 @@ impl Sink for Bytes {
 }
 
 /// The struct whose fields `write` writes, and its STOP.
-fn encoded(write: impl FnOnce(&mut Writer<Bytes>) -> Result<(), Error>) -> Result<Vec<u8>, String> {
+fn encoded(write: impl FnOnce(&mut Writer<Bytes>) -> Result<(), Error>) -> WcolResult<Vec<u8>> {
     let mut writer = Writer::new(Bytes(Vec::new()));
     let written = writer.structure(write);
     written.map_err(|err| format!("parquet footer: {err}"))?;

@@ -5,15 +5,13 @@
 //! which [`super::unnest`] applies after those that need no join. A set `IN` tests that is too
 //! large to list is joined so too, once its size is known ([`set_joined`]).
 
+use super::exists::{correlate, outer_column, Correlated};
 use super::fuse::{conjunction, conjuncts, fuse, Branch, Keep, Nulls};
 use super::inline::grouped;
 use super::lower::same_name;
 use super::nest_join::nest_join;
 use super::scalar::{Lookup, FIRST_GROUPS};
-use super::unnest::{
-    column_of, correlate, derived, nests, outer_column, reads, resolve, source_name, Correlated,
-    Ctes,
-};
+use super::unnest::{column_of, derived, nests, reads, resolve, source_name, Ctes};
 use super::walk::{children, exprs, nested, nested_mut, visit_all, visit_mut};
 use super::{
     Expr, Ident, Join, JoinKind, Joined, Names, PlanError, SelectItem, Source, Subquery, Written,

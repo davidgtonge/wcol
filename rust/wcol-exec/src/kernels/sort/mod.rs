@@ -7,7 +7,8 @@
 
 use crate::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_aggregate::Fold;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::WcolResult;
+pub(crate) use wcol_data::text_end;
 use wcol_data::{utf8_span, Entry, EntryKind, OwnedWcolBatch, WcolColumn};
 use wcol_predicate::float_key::float_key;
 
@@ -641,14 +642,6 @@ pub(crate) fn push_resolved_null(col: &mut PlainCol) {
         ColData::Bytes { offsets, .. } => offsets.push(*offsets.last().unwrap_or(&0)),
     }
     col.nulls.push(0);
-}
-
-/// `len` bytes of a column's text as its last offset. Text past the 4 GiB a `u32` offset
-/// reaches is WCOL's limit on valid rows, refused as a reducer refuses a value too long for
-/// it (`AggError::TooLong`): no invariant broke.
-#[inline]
-pub(crate) fn text_end(len: usize, what: &'static str) -> WcolResult<u32> {
-    u32::try_from(len).map_err(|_| WcolError::new(ErrorClass::Refused, what))
 }
 
 pub(crate) fn push_bytes(col: &mut PlainCol, value: &[u8], present: u8) -> WcolResult<()> {

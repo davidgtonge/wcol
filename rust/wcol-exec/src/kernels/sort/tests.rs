@@ -3,6 +3,7 @@ use super::*;
 use crate::kernels::topk::TopKOp;
 use std::collections::HashSet;
 use std::sync::Arc;
+use wcol_data::error::ErrorClass;
 use wcol_data::SelectionMask;
 use wcol_predicate::float_key::float_key;
 

@@ -12,6 +12,7 @@ use crate::kernels::sort::sort_rows;
 use crate::kernels::sort::RowSortKey;
 use crate::program::types::{SortKey, SortTarget};
 use wcol_data::catalog::Logical;
+use wcol_data::error::WcolResult;
 use wcol_data::{OwnedWcolBatch, WcolColumn};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_predicate::Literal;
@@ -330,7 +331,7 @@ fn encode_shard(batch: &OwnedWcolBatch) -> Vec<u8> {
     encode_file(&mut enc, vec![batch.clone()]).unwrap()
 }
 
-fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
+fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> WcolResult<Vec<u8>> {
     let mut file = Vec::new();
     for batch in &batches {
         enc.push_rows(batch)?;

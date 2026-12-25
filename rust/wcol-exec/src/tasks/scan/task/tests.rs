@@ -1,3 +1,4 @@
+use super::memory::fused_bytes;
 use super::*;
 use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
 use crate::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
@@ -6,10 +7,12 @@ use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use crate::tasks::scan::program::scanner::ScannerSettings;
+use crate::tasks::scan::program::{predicates_bytes, RowGroups, ScanInput};
 use crate::tasks::scan::program::{
     Combine, Keep, RowSend, Rows, ScanOutput, ScanProgram, ScanSource, TopK,
 };
 use crate::tasks::scan::split_combine::{end_stream, group_rows, reduce};
+use crate::transport::port_budget::Slots;
 use crate::transport::spill::Room;
 use wcol_aggregate::combine::Route;
 use wcol_aggregate::stream::HEADER_BYTES;

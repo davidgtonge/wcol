@@ -377,19 +377,12 @@ mod tests {
         );
     }
 
-    /// As `footer::read` gives a physical type, and a chunk's codec, of a code the format does
-    /// not define.
+    /// As `footer::read` gives a physical type of a code the format does not define.
     #[test]
-    fn a_code_the_format_does_not_define_is_bad_input() {
+    fn a_physical_type_the_format_does_not_define_is_bad_input() {
         assert_eq!(
             classed(FooterError::Schema.into()),
             (ErrorClass::BadInput, "parquet footer Schema".into())
         );
-        let chunk = FooterError::Chunk {
-            row_group: 1,
-            column: 2,
-        };
-        let text = "parquet footer Chunk { row_group: 1, column: 2 }";
-        assert_eq!(classed(chunk.into()), (ErrorClass::BadInput, text.into()));
     }
 }

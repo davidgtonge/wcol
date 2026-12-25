@@ -225,10 +225,6 @@ fn a_footer_is_built_from_its_parts_and_checked() {
     let (columns, row_groups, mut chunks) = parts();
     chunks[4].len = u64::MAX;
     assert_eq!(Footer::new(columns, row_groups, chunks), bad);
-    // A codec past LZ4_RAW (7), the last the format defines.
-    let (columns, row_groups, mut chunks) = parts();
-    chunks[4].codec = 8;
-    assert_eq!(Footer::new(columns, row_groups, chunks), bad);
     // A dictionary page that fills the chunk leaves no room for its data pages.
     let (columns, row_groups, mut chunks) = parts();
     chunks[4].dictionary = Some(chunks[4].len);
@@ -362,6 +358,19 @@ fn unsupported_types_and_codecs_fail_only_their_columns() {
     assert!(footer.column_type(0, 2).is_ok());
 }
 
+/// The format gains codecs: one it does not define yet, in a chunk of one column, leaves the
+/// footer read and every other chunk scanned. Only a scan of that chunk is refused.
+#[test]
+fn a_codec_the_format_does_not_define_fails_only_its_chunk() {
+    for code in [8, 99, -1] {
+        let footer = read_flat(|_, groups| groups[1].1[2].codec = Some(code)).unwrap();
+        assert_eq!(footer.column_type(1, 2), Err(Unsupported::Codec(code)));
+        for (row_group, column) in [(0, 2), (1, 0), (1, 1), (1, 3)] {
+            assert!(footer.column_type(row_group, column).is_ok(), "{code}");
+        }
+    }
+}
+
 #[test]
 fn a_dictionary_offset_counts_only_before_the_data_page() {
     let start = |dictionary| {
@@ -391,7 +400,7 @@ fn a_dictionary_offset_counts_only_before_the_data_page() {
 fn bad_footers_are_errors() {
     type Change = fn(&mut Vec<El>, &mut Groups);
     let chunk = |row_group, column| FooterError::Chunk { row_group, column };
-    let cases: [(Change, FooterError); 25] = [
+    let cases: [(Change, FooterError); 23] = [
         (|_, g| g[1].1[2].data = None, chunk(1, 2)),
         (|_, g| g[1].1[2].data = Some(-1), chunk(1, 2)),
         // The data page past the chunk's end, its dictionary page at the start.
@@ -407,9 +416,6 @@ fn bad_footers_are_errors() {
         (|_, g| g[1].1[2].compressed = None, chunk(1, 2)),
         (|_, g| g[1].1[2].uncompressed = None, chunk(1, 2)),
         (|_, g| g[1].1[2].codec = None, chunk(1, 2)),
-        // Codecs the format does not define: one past LZ4_RAW (7), and one below 0.
-        (|_, g| g[1].1[2].codec = Some(8), chunk(1, 2)),
-        (|_, g| g[1].1[2].codec = Some(-1), chunk(1, 2)),
         (|_, g| g[1].1[2].physical = Some(1), chunk(1, 2)),
         (|_, g| g[1].1[2].physical = None, chunk(1, 2)),
         (|_, g| g[1].1[1].external = true, FooterError::ExternalFile),

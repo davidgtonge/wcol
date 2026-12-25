@@ -38,8 +38,8 @@ pub enum FooterError {
     /// A row group without exactly one chunk per column, in schema order, or without a row
     /// count.
     RowGroup(usize),
-    /// A column chunk outside the file's data, without a codec or data page, with a codec of a
-    /// code the format does not define, or whose physical type differs from its column's.
+    /// A column chunk outside the file's data, without a codec or data page, or whose physical
+    /// type differs from its column's.
     Chunk { row_group: usize, column: usize },
     /// The file's rows differ from the sum of its row groups' rows.
     Rows,
@@ -60,8 +60,8 @@ pub enum Unsupported {
     Nested,
     /// INT96, which nothing in WCOL reads.
     Int96,
-    /// A codec the scanner does not decompress, by its Thrift code: LZO (3), BROTLI (4), LZ4 (5)
-    /// or LZ4_RAW (7) in a footer [`read`] checked.
+    /// A codec the scanner does not decompress, by its Thrift code: one the format defines, or
+    /// one it has gained since. It fails only a scan of its chunk.
     Codec(i32),
     /// A codec this build was compiled without: gzip without the `gzip` feature. Raised when a
     /// scan opens, since a planner without it may still size the scan.
@@ -200,8 +200,8 @@ impl Footer {
     ///
     /// Checked as [`read`] checks what it can without the file: there are columns, none of
     /// fixed-length byte arrays of no width; there is a chunk for each column of each row group;
-    /// chunks start after the file's magic, with a codec the format defines; and chunks' ends
-    /// and the rows add up without overflow. That each chunk lies in the file's data is for the sender to have checked: a
+    /// chunks start after the file's magic; and chunks' ends and the rows add up without
+    /// overflow. That each chunk lies in the file's data is for the sender to have checked: a
     /// read past the file's end fails at the host.
     pub fn new(
         leaves: Vec<Leaf>,
@@ -223,7 +223,6 @@ impl Footer {
         let placed = |chunk: &Chunk| {
             chunk.start >= FIRST_PAGE
                 && chunk.start.checked_add(chunk.len).is_some()
-                && DEFINED_CODECS.contains(&chunk.codec)
                 && chunk
                     .dictionary
                     .is_none_or(|dictionary| dictionary < chunk.len)
@@ -420,10 +419,6 @@ fn add(
 /// The file's magic comes before any page.
 const FIRST_PAGE: u64 = 4;
 
-/// The codes the format defines for codecs: UNCOMPRESSED (0) to LZ4_RAW (7). A chunk of any
-/// other is malformed; one of these that the scanner does not decompress is [`Unsupported`].
-const DEFINED_CODECS: std::ops::RangeInclusive<i32> = 0..=7;
-
 /// Where a column chunk's pages start, from its first data page's offset and the footer's
 /// dictionary page offset. Some writers set a dictionary offset on chunks without a dictionary
 /// page (0, for one); as parquet-java does, it counts only after the magic and before the
@@ -455,7 +450,7 @@ fn chunk(info: &ColumnChunkInfo<'_>, physical: PhysicalType, data_end: u64) -> O
         len,
         uncompressed: offset(info.uncompressed_size)?,
         dictionary: (start < data).then(|| data - start),
-        codec: info.codec.filter(|code| DEFINED_CODECS.contains(code))?,
+        codec: info.codec?,
         encodings: chunk_encodings(info),
     })
 }

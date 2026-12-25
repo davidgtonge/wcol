@@ -150,20 +150,24 @@ pub fn inspect(s: &StreamState) -> StreamStatus {
         (Life::Ended, true) => return StreamStatus::Ended,
         (Life::Unopened | Life::Open | Life::Closed, _) => {}
     }
-    frame_at(bytes, s.life == Life::Closed)
+    frame_at(bytes, s.life)
 }
 
-/// The frame at the start of `bytes`, which are all the stream will have if `closed`.
-fn frame_at(bytes: &[u8], closed: bool) -> StreamStatus {
+/// The frame at the start of `bytes`, which are all the stream will have if it is
+/// [`Life::Closed`].
+fn frame_at(bytes: &[u8], life: Life) -> StreamStatus {
     let Some(header) = bytes.first_chunk() else {
-        return starved(closed, bytes.is_empty());
+        return match bytes.is_empty() {
+            true => starved(life, StreamError::MissingEnd),
+            false => starved(life, StreamError::Truncated),
+        };
     };
     let frame = match parse_header(header) {
         Ok(frame) => frame,
         Err(error) => return StreamStatus::Invalid(error),
     };
     if bytes.len() < HEADER_BYTES + frame.len {
-        return starved(closed, false);
+        return starved(life, StreamError::Truncated);
     }
     StreamStatus::FrameReady(frame)
 }
@@ -223,7 +227,7 @@ pub fn reclaim(s: &mut StreamState) -> Option<Box<[u8]>> {
     let lent = s.lent.as_ref()?;
     let rest = &lent.buf[lent.read..lent.len];
     if !rest.is_empty() {
-        if !s.carry.is_empty() || frame_at(rest, false) != StreamStatus::NeedBytes {
+        if !s.carry.is_empty() || frame_at(rest, Life::Open) != StreamStatus::NeedBytes {
             return None;
         }
         if s.carry.keep(rest).is_err() {
@@ -315,11 +319,12 @@ pub fn split(bytes: &[u8]) -> impl Iterator<Item = Result<(Frame, &[u8]), Stream
     })
 }
 
-fn starved(closed: bool, empty: bool) -> StreamStatus {
-    match (closed, empty) {
-        (false, _) => StreamStatus::NeedBytes,
-        (true, true) => StreamStatus::Invalid(StreamError::MissingEnd),
-        (true, false) => StreamStatus::Invalid(StreamError::Truncated),
+/// A stream short of a whole frame waits for bytes; closed, it will have none, and `cut` is
+/// what that makes it.
+fn starved(life: Life, cut: StreamError) -> StreamStatus {
+    match life {
+        Life::Closed => StreamStatus::Invalid(cut),
+        _ => StreamStatus::NeedBytes,
     }
 }
 

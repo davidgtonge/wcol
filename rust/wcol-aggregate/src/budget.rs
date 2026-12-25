@@ -244,11 +244,9 @@ impl Reducer {
     /// it keeps in memory or its table past that size ([`Config::block_memory`]), and the
     /// old buffer a part holds while it
     /// grows. A host whose buffers cut frames adds [`MAX_FRAME`] an input, a stream's carry for a
-    /// cut frame, which one that lends whole frames never allocates ([`stream`]). Fails exactly
-    /// as [`Reducer::new`] would before it allocates: a host can check a config against its
-    /// memory budget without allocating.
-    ///
-    /// [`MAX_FRAME`]: stream::MAX_FRAME
+    /// cut frame, which one that lends whole frames never allocates ([`crate::stream`]). Fails
+    /// exactly as [`Reducer::new`] would before it allocates: a host can check a config against
+    /// its memory budget without allocating.
     pub fn bytes_for(config: &Config) -> Result<usize, ConfigError> {
         let d = dims(config)?;
         let held = bytes(config, &d, d.most_held, growth_bytes(config)?)?;
@@ -257,7 +255,7 @@ impl Reducer {
 
     /// What a reducer of `config` needs to make progress, spilling included: [`bytes_for`]'s
     /// buffers, but its table at the size it opens with, every column of its states at its
-    /// widest so that it holds any row. Each growth past it is granted ([`Action::Grow`]), so a
+    /// widest so that it holds any row. Each growth past it is granted ([`crate::Action::Grow`]), so a
     /// host that grants every one holds at most [`bytes_for`].
     ///
     /// [`bytes_for`]: Reducer::bytes_for
@@ -286,7 +284,7 @@ impl Reducer {
     }
 
     /// The bytes the rank of `config`'s LIMIT holds, within [`Reducer::bytes_for`] and
-    /// [`Reducer::floor_bytes`] alike: `keep` counts to cut the table's groups ([`rank`]). 0
+    /// [`Reducer::floor_bytes`] alike: `keep` counts to cut the table's groups ([`crate::rank`]). 0
     /// without a cut.
     pub fn rank_bytes(config: &Config) -> Result<usize, ConfigError> {
         match dims(config)?.rank {

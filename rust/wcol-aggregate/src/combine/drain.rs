@@ -119,7 +119,9 @@ impl Combiner {
             (Source::Table { .. }, _) => {
                 let (schema, payload) =
                     (&self.config.schema, self.config.frame_bytes - HEADER_BYTES);
-                let table = self.table.as_ref().expect("a table drain has its table");
+                let Some(table) = self.table.as_ref() else {
+                    return Err(CombineError::Internal("a table drain without its table"));
+                };
                 let run = &self.order[next..self.starts[partition as usize] as usize];
                 let mut rows = TableRows {
                     table,
@@ -154,8 +156,7 @@ impl Combiner {
         }
         // The table stays whole until its groups are written.
         self.drain = Drain::None;
-        if let Source::Table { rows, sent } = source {
-            let table = self.table.as_mut().expect("a table drain has its table");
+        if let (Source::Table { rows, sent }, Some(table)) = (source, self.table.as_mut()) {
             clear(table);
             self.intake = bypass::next(self.intake, COMBINING);
             table.set_find(self.intake.find());

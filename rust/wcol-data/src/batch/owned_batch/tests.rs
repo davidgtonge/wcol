@@ -1,5 +1,5 @@
 use super::*;
-use crate::{DictEntries, Entry, FloatValues, IntValues};
+use crate::{DictEntries, DictRef, Entry, FloatValues, IntValues};
 use std::sync::Arc;
 
 /// A column of a row stream is a dictionary's ids in one frame and plain values in the next,

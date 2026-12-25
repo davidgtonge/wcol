@@ -2,6 +2,7 @@
 
 use super::case::null_if;
 use super::literal::expr_to_literal;
+use super::output::output_name;
 use super::{scaled, Column, NumberKind, PlanError, TYPED};
 use crate::plan::sql_parser::lower::same_name;
 use crate::plan::sql_parser::{BinOp, Expr, Ident, Number};
@@ -280,10 +281,25 @@ pub(super) fn find_column(name: &str, columns: &[Column<'_>]) -> Result<u32, Pla
     let mut named = (0..)
         .zip(columns)
         .filter(|(_, column)| same_name(Ident(column.name), Ident(name)));
-    match (named.next(), named.next()) {
+    let (first, second) = (named.next(), named.next());
+    match (first, second) {
         (Some((id, _)), None) => Ok(id),
-        (None, _) => Err(PlanError::UnknownColumn),
-        (Some(_), Some(_)) => Err(PlanError::AmbiguousColumn),
+        (None, _) => Err(PlanError::UnknownColumn(name.into())),
+        (Some(first), Some(second)) => {
+            let spelt = |(_, column): (u32, &Column<'_>)| match column.side {
+                Some(side) => format!("{side}.{}", column.name),
+                None => column.name.to_string(),
+            };
+            let could_be: Vec<_> = [first, second]
+                .into_iter()
+                .chain(named)
+                .map(spelt)
+                .collect();
+            Err(PlanError::AmbiguousColumn {
+                name: name.into(),
+                could_be: could_be.join(" or ").into(),
+            })
+        }
     }
 }
 
@@ -292,11 +308,11 @@ pub(super) fn column_id(expr: &Expr<'_>, columns: &[Column<'_>]) -> Result<u32, 
     let (table, name) = match *expr {
         Expr::Ident(Ident(name)) => return find_column(name, columns),
         Expr::Qualified { table, column } => (table, column.0),
-        _ => return Err(PlanError::UnknownColumn),
+        _ => return Err(PlanError::UnknownColumn(output_name(expr).into())),
     };
     let of_side = |column: &Column<'_>| column.side.is_some_and(|own| same_name(Ident(own), table));
     let first = columns.iter().position(of_side);
-    let first = first.ok_or(PlanError::UnknownTable)?;
+    let first = first.ok_or_else(|| PlanError::UnknownTable(table.0.into()))?;
     let count = columns[first..].iter().take_while(|c| of_side(c)).count();
     Ok(first as u32 + find_column(name, &columns[first..first + count])?)
 }

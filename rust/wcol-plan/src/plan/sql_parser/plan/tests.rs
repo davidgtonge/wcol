@@ -2,6 +2,7 @@ use super::*;
 use crate::plan::logical::Aggregate;
 use crate::plan::sql_parser::parse_query;
 use wcol_aggregate::CountBound;
+use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::program::compute::{
     ArithOp, Branch, CastTo, ColumnExpr, Computed, TextMap, Type, Value,
 };
@@ -236,15 +237,47 @@ fn a_column_is_named_in_any_case() {
         narrow: false,
         side: None,
     });
-    for sql in [
-        "SELECT a FROM t",
-        "SELECT COUNT(*) FROM t WHERE A = 1",
-        "SELECT a, COUNT(*) FROM t GROUP BY a",
-        "SELECT SUM(a) FROM t",
+    for (sql, name) in [
+        ("SELECT a FROM t", "a"),
+        ("SELECT COUNT(*) FROM t WHERE A = 1", "A"),
+        ("SELECT a, COUNT(*) FROM t GROUP BY a", "a"),
+        ("SELECT SUM(a) FROM t", "a"),
     ] {
         let query = parse_query(sql).unwrap();
         let planned = plan_query(&query, &table).map(|_| ());
-        assert_eq!(planned, Err(PlanError::AmbiguousColumn), "{sql}");
+        let ambiguous = PlanError::AmbiguousColumn {
+            name: name.into(),
+            could_be: "a or A".into(),
+        };
+        assert_eq!(planned, Err(ambiguous), "{sql}");
+    }
+    let query = parse_query("SELECT a FROM t").unwrap();
+    let error = WcolError::from(plan_query(&query, &table).unwrap_err());
+    assert_eq!(error.class(), ErrorClass::BadInput);
+    assert_eq!(
+        error.as_str(),
+        "column \"a\" is ambiguous: it could be a or A"
+    );
+}
+
+/// A name the query gets wrong is the request's mistake, and what it is told names it.
+#[test]
+fn a_name_the_table_lacks_is_named() {
+    for (sql, text) in [
+        ("SELECT nope FROM hits", "unknown column \"nope\""),
+        (
+            "SELECT COUNT(*) FROM hits WHERE Nope = 1",
+            "unknown column \"Nope\"",
+        ),
+        (
+            "SELECT URL FROM hits ORDER BY h.URL",
+            "the query reads no table named \"h\"",
+        ),
+    ] {
+        let query = parse_query(sql).unwrap();
+        let error = WcolError::from(plan_query(&query, &columns()).unwrap_err());
+        assert_eq!(error.class(), ErrorClass::BadInput, "{sql}");
+        assert_eq!(error.as_str(), text, "{sql}");
     }
 }
 

@@ -30,7 +30,7 @@ pub(super) fn plan_window(
         // DuckDB's QUALIFY reads the column.
         let absent = matches!(
             column_id(alias, cols.table),
-            Err(PlanError::UnknownColumn | PlanError::UnknownTable)
+            Err(PlanError::UnknownColumn(_) | PlanError::UnknownTable(_))
         );
         if !absent || !matches!(alias, Expr::Ident(_) | Expr::Qualified { .. }) {
             return Err(PlanError::Unsupported(

@@ -68,12 +68,16 @@ fn a_column_named_with_its_table_is_the_column() {
     ] {
         assert_eq!(lowered(sql), lowered(plain), "{sql}");
     }
-    for sql in [
-        "SELECT COUNT(*) FROM hits WHERE users.CounterID = 38",
-        "SELECT hits.URL FROM hits h",
-        "SELECT COUNT(*) FROM hits h HAVING COUNT(x.a) > 1",
+    for (sql, table) in [
+        (
+            "SELECT COUNT(*) FROM hits WHERE users.CounterID = 38",
+            "users",
+        ),
+        ("SELECT hits.URL FROM hits h", "hits"),
+        ("SELECT COUNT(*) FROM hits h HAVING COUNT(x.a) > 1", "x"),
     ] {
-        assert_eq!(lowered(sql), Err(PlanError::UnknownTable), "{sql}");
+        let unknown = PlanError::UnknownTable(table.into());
+        assert_eq!(lowered(sql), Err(unknown), "{sql}");
     }
 }
 

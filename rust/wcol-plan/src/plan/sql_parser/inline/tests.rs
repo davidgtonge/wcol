@@ -134,28 +134,31 @@ fn names_are_scoped() {
     for (sql, error) in [
         (
             "SELECT b FROM (SELECT a FROM hits)",
-            PlanError::UnknownColumn,
+            PlanError::UnknownColumn("b".into()),
         ),
         (
             "SELECT COUNT(*) FROM (SELECT a FROM hits) WHERE b = 1",
-            PlanError::UnknownColumn,
+            PlanError::UnknownColumn("b".into()),
         ),
         (
             "SELECT u.a FROM (SELECT a FROM hits) t",
-            PlanError::UnknownTable,
+            PlanError::UnknownTable("u".into()),
         ),
         (
             "SELECT hits.a FROM (SELECT a FROM hits) t",
-            PlanError::UnknownTable,
+            PlanError::UnknownTable("hits".into()),
         ),
         (
             "SELECT t.a FROM (SELECT a FROM hits)",
-            PlanError::UnknownTable,
+            PlanError::UnknownTable("t".into()),
         ),
-        ("SELECT t.a FROM t AS u", PlanError::UnknownTable),
+        (
+            "SELECT t.a FROM t AS u",
+            PlanError::UnknownTable("t".into()),
+        ),
         (
             "WITH t AS (SELECT a FROM hits) SELECT t.a FROM t u",
-            PlanError::UnknownTable,
+            PlanError::UnknownTable("t".into()),
         ),
         (
             "WITH t AS (SELECT a FROM hits), T AS (SELECT a FROM hits) SELECT a FROM t",

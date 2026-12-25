@@ -117,8 +117,10 @@ impl<'a> Names<'_, 'a> {
             Read::Nested { name, nested } => (*name, Some(nested)),
             Read::Join { sides, .. } => return self.joined(sides, qualifier, name, alias),
         };
-        if qualifier.is_some_and(|qualifier| !own.is_some_and(|own| same_name(own, qualifier))) {
-            return Err(PlanError::UnknownTable);
+        if let Some(qualifier) = qualifier {
+            if !own.is_some_and(|own| same_name(own, qualifier)) {
+                return Err(PlanError::UnknownTable(qualifier.0.into()));
+            }
         }
         let Some(nested) = nested else {
             return Ok(column_or(alias));
@@ -128,7 +130,7 @@ impl<'a> Names<'_, 'a> {
             (Some(at), Some(star)) if star < at => Ok(column_or(Some(selected(at)))),
             (Some(at), _) => Ok(selected(at)),
             (None, Some(_)) => Ok(column_or(alias)),
-            (None, None) => alias.ok_or(PlanError::UnknownColumn),
+            (None, None) => alias.ok_or_else(|| PlanError::UnknownColumn(name.0.into())),
         }
     }
 
@@ -149,7 +151,7 @@ impl<'a> Names<'_, 'a> {
         };
         if let Some(qualifier) = qualifier {
             let at = (sides.iter()).position(|(own, _)| same_name(*own, qualifier));
-            return of_side(at.ok_or(PlanError::UnknownTable)?);
+            return of_side(at.ok_or_else(|| PlanError::UnknownTable(qualifier.0.into()))?);
         }
         let selects = |nested: &Nested<'a>| nested.column(name).is_some();
         let which = |has: &dyn Fn(&Read<'_, 'a>) -> bool| -> Vec<usize> {
@@ -164,9 +166,13 @@ impl<'a> Names<'_, 'a> {
         match (&sure[..], &may[..]) {
             ([at], _) => of_side(*at),
             ([], [at]) => Ok(column_or(of_side(*at)?, alias)),
-            ([], []) => alias.ok_or(PlanError::UnknownColumn),
+            ([], []) => alias.ok_or_else(|| PlanError::UnknownColumn(name.0.into())),
             ([], _) => Ok(column_or(Expr::Ident(name), alias)),
-            _ => alias.ok_or(PlanError::AmbiguousColumn),
+            _ => alias.ok_or_else(|| PlanError::AmbiguousColumn {
+                name: name.0.into(),
+                could_be: format!("{0}.{2} or {1}.{2}", sides[0].0 .0, sides[1].0 .0, name.0)
+                    .into(),
+            }),
         }
     }
 }

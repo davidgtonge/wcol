@@ -167,13 +167,9 @@ fn graphs_the_ports_cannot_carry_are_refused() {
         transport,
         ..edge(1, 2, Whole)
     };
-    let (rpc, fetch) = (
-        workers(EdgeTransport::DoRpcWcs),
-        workers(EdgeTransport::DoFetchWcs),
-    );
-    let cases: [(&[ExecutionTask], &[ExecutionEdge], &str); 8] = [
+    let rpc = workers(EdgeTransport::DoRpcWcs);
+    let cases: [(&[ExecutionTask], &[ExecutionEdge], &str); 7] = [
         (&[task(1), task(2)], &[rpc], "planned for Workers"),
-        (&[task(1), task(2)], &[fetch], "planned for Workers"),
         (&[task(1), task(1)], &[], "repeats a task id"),
         (&[task(1)], &[edge(1, 9, Whole)], "does not have"),
         (&[task(1)], &[edge(1, 1, Whole)], "feeds itself"),

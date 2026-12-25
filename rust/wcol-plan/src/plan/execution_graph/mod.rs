@@ -73,8 +73,6 @@ pub enum EdgeTransport {
     InProcess,
     /// Different slots; Workers RPC native WCS stream (default).
     DoRpcWcs,
-    /// Different slots; HTTP `fetch` egress (planner config only).
-    DoFetchWcs,
     /// One worker fragment shares the coordinator isolate. No node Durable Object.
     Colocated,
     /// Different slots of the native host: the edge's two buffers move between threads.
@@ -86,9 +84,8 @@ impl EdgeTransport {
         match self {
             Self::InProcess => 0,
             Self::DoRpcWcs => 1,
-            Self::DoFetchWcs => 2,
-            Self::Colocated => 3,
-            Self::Thread => 4,
+            Self::Colocated => 2,
+            Self::Thread => 3,
         }
     }
 }
@@ -365,7 +362,6 @@ pub fn edge_transport(from: SlotId, to: SlotId, config: &PhysicalPlannerConfig) 
     }
     match config.cross_slot {
         CrossSlot::DoRpcWcs => EdgeTransport::DoRpcWcs,
-        CrossSlot::DoFetchWcs => EdgeTransport::DoFetchWcs,
         CrossSlot::Thread => EdgeTransport::Thread,
     }
 }

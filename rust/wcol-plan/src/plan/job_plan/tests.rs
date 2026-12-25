@@ -31,6 +31,38 @@ fn create_model_without_kmeans_is_refused() {
     assert!(error.to_string().contains("kmeans feature"), "{error}");
 }
 
+/// A host's zero bytes per node is refused, whether the wire or a caller hands it over; before a
+/// hash-reducer override the wire's zero leaves it out.
+#[test]
+fn zero_bytes_per_node_is_refused_unless_the_wire_omits_it() {
+    let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT 1 FROM t","output":{"format":"json"}}"#;
+    let (job, _) = job_sources(body).unwrap();
+    let refused = |planned: WcolResult<()>| {
+        let error = planned.unwrap_err();
+        assert_eq!(error.class(), ErrorClass::BadInput);
+        assert_eq!(error.as_str(), "min_bytes_per_node must be at least 1");
+    };
+    refused(plan_job(&job, &[], 4, 1024, Some(0), None).map(drop));
+
+    // No steps; 4 nodes, 1024 rows a batch, the job; no footers, Iceberg tables or append.
+    let mut request = [0u32, 4, 1024, body.len() as u32]
+        .map(u32::to_le_bytes)
+        .concat();
+    request.extend_from_slice(body.as_bytes());
+    request.extend_from_slice(&[0; 12]);
+    let with = |trailer: &[u32]| {
+        let trailer = trailer.iter().flat_map(|field| field.to_le_bytes());
+        let request: Vec<u8> = request.iter().copied().chain(trailer).collect();
+        plan_job_wire(&request).map(drop)
+    };
+    refused(with(&[0]));
+    let omitted = with(&[0, 2]).unwrap_err();
+    assert_eq!(
+        omitted.as_str(),
+        "fewer files than the job has source objects"
+    );
+}
+
 #[test]
 fn group_spill_defaults_on_and_job_can_turn_it_off() {
     assert!(spill_after(r#"{"sql":"SELECT 1"}"#));

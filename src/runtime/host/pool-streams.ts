@@ -1,5 +1,6 @@
 /** Streams into and out of a stream pool's ports. */
 import type { StreamPool } from "./stream-pool.ts";
+import { WcolError } from "../error-class.ts";
 
 /**
  * The inputs of one attempt of a task, which can arrive before its pool opens. Each port takes
@@ -30,7 +31,7 @@ type PoolInput =
   | { readonly kind: "absent" };
 
 export function createPoolInputLatch(ports: number): PoolInputLatch {
-  if (ports < 1) throw new Error("a task that takes edges needs at least one input");
+  if (ports < 1) throw new WcolError("bug", "a task that takes edges needs at least one input");
   const inputs = Array.from({ length: ports }, (): PoolInput => ({ kind: "waiting" }));
   let pool: InputPool | undefined;
   let sealed = false;
@@ -39,7 +40,7 @@ export function createPoolInputLatch(ports: number): PoolInputLatch {
   /** What `port` holds, unless the attempt failed or has no such port. */
   const inputAt = (port: number): PoolInput => {
     const input = inputs[port];
-    if (!input) throw new Error(`scan index ${port} is outside 0..${ports - 1}`);
+    if (!input) throw new WcolError("bug", `scan index ${port} is outside 0..${ports - 1}`);
     if (failure) throw failure.error;
     return input;
   };
@@ -53,9 +54,9 @@ export function createPoolInputLatch(ports: number): PoolInputLatch {
     ports,
     accept(port, stream) {
       const { kind } = inputAt(port);
-      if (sealed) throw new Error("acceptScanEdge after seal");
-      if (kind === "accepted") throw new Error(`duplicate acceptScanEdge for scan ${port}`);
-      if (kind === "absent") throw new Error(`acceptScanEdge for completed scan ${port}`);
+      if (sealed) throw new WcolError("bug", "acceptScanEdge after seal");
+      if (kind === "accepted") throw new WcolError("bug", `duplicate acceptScanEdge for scan ${port}`);
+      if (kind === "absent") throw new WcolError("bug", `acceptScanEdge for completed scan ${port}`);
       inputs[port] = { kind: "accepted", stream };
       pool?.attachInput(port, stream);
     },
@@ -75,7 +76,7 @@ export function createPoolInputLatch(ports: number): PoolInputLatch {
       pool?.abort(error);
     },
     bind(next) {
-      if (pool) throw new Error("pool input latch is already bound");
+      if (pool) throw new WcolError("bug", "pool input latch is already bound");
       pool = next;
       if (failure) {
         next.abort(failure.error);
@@ -141,7 +142,7 @@ export async function hashScanOutputStream(
         }
       },
       cancel(reason) {
-        drained.reject(reason ?? new Error("hash scan output cancelled"));
+        drained.reject(reason ?? new WcolError("retryable", "hash scan output cancelled"));
         return reader.cancel(reason).catch(() => undefined);
       },
     });
@@ -168,7 +169,7 @@ export async function pumpReadableToWriter(
   trackReaders?.add(reader);
   try {
     for (;;) {
-      if (signal?.aborted) throw signal.reason ?? new Error("pumpReadableToWriter aborted");
+      if (signal?.aborted) throw signal.reason ?? new WcolError("retryable", "pumpReadableToWriter aborted");
       const result = await reader.read();
       if (result.done) break;
       if (result.value.byteLength > 0) await writer.write(result.value);

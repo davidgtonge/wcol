@@ -11,7 +11,7 @@
  */
 import { R2_MIN_PART_SIZE, type R2MultipartSession } from "./ports/r2-write.ts";
 import { ParquetUploadSink } from "./parquet-upload-sink.ts";
-import { present } from "../error-class.ts";
+import { present, WcolError } from "../error-class.ts";
 
 const FRAME_OPEN = 1;
 const FRAME_DATA = 2;
@@ -92,7 +92,7 @@ export class HiveUploadSink implements ExportSink {
       this.headerAt += 1;
       const tag = present(this.header[0], "a frame's tag");
       const need = HEADER[tag as keyof typeof HEADER];
-      if (need === undefined) throw new Error(`partitioned parquet stream: unknown frame ${tag}`);
+      if (need === undefined) throw new WcolError("bug", `partitioned parquet stream: unknown frame ${tag}`);
       if (this.headerAt === need + 1) await this.headerEnd(tag);
     }
   };
@@ -100,7 +100,7 @@ export class HiveUploadSink implements ExportSink {
   /** Every file the sink wrote. Fails if a file was opened and never closed. */
   async finish(): Promise<ExportObject[]> {
     if (this.open.size > 0 || this.headerAt > 0 || this.payloadLeft > 0) {
-      throw new Error("partitioned parquet stream ended inside a file");
+      throw new WcolError("bug", "partitioned parquet stream ended inside a file");
     }
     return this.done.slice();
   }
@@ -128,7 +128,7 @@ export class HiveUploadSink implements ExportSink {
     }
     const len = view.getUint32(5, true);
     if (tag === FRAME_OPEN) {
-      if (this.open.has(slot)) throw new Error(`partitioned parquet stream reopened slot ${slot}`);
+      if (this.open.has(slot)) throw new WcolError("bug", `partitioned parquet stream reopened slot ${slot}`);
       this.path = new Uint8Array(len);
       this.pathSlot = slot;
     } else {
@@ -161,7 +161,7 @@ export class HiveUploadSink implements ExportSink {
 
   private file(slot: number): Open {
     const file = this.open.get(slot);
-    if (!file) throw new Error(`partitioned parquet stream wrote to slot ${slot}, which is not open`);
+    if (!file) throw new WcolError("bug", `partitioned parquet stream wrote to slot ${slot}, which is not open`);
     return file;
   }
 }

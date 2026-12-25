@@ -130,7 +130,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
   }
 
   async completeScan(params: HashAttemptParams): Promise<void> {
-    if (params.scanIndex == null) throw new Error("completeScan needs scanIndex");
+    if (params.scanIndex == null) throw new WcolError("bug", "completeScan needs scanIndex");
     await this.started.promise;
     await this.markAbsent(params.scanIndex);
   }
@@ -141,7 +141,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
   }
 
   async abortHashAttempt(params: HashAttemptParams & { error?: string }): Promise<ErrorReceipt | undefined> {
-    this.started.fail(new Error(`attempt aborted: ${params.error ?? "no reason"}`));
+    this.started.fail(new WcolError("retryable", `attempt aborted: ${params.error ?? "no reason"}`));
     // A scan the failed reducer cut off can bring the abort before the reducer's output ends.
     if (!this.failure && this.container().running) {
       const status = await raceTimeout(this.reducerCall("/status"), STATUS_TIMEOUT_MS);
@@ -163,7 +163,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     if (this.ctx.container?.running) {
       console.warn(JSON.stringify({ event: "container_reducer_deadline", slot: this.slot, ms: DEADLINE_MS }));
     }
-    const late = new Error(`container reducer passed its ${DEADLINE_MS} ms deadline`);
+    const late = new WcolError("retryable", `container reducer passed its ${DEADLINE_MS} ms deadline`);
     this.noteFailure(late);
     this.started.fail(late);
     await this.shutDown();
@@ -171,7 +171,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
 
   private container(): Container {
     const container = this.ctx.container;
-    if (!container) throw new Error("WcolReducer has no container: check the containers entry in wrangler.node.toml");
+    if (!container) throw new WcolError("bug", "WcolReducer has no container: check the containers entry in wrangler.node.toml");
     return container;
   }
 
@@ -186,7 +186,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
   private async reducerCall(path: string, init?: RequestInit): Promise<string> {
     const response = await this.reducerFetch(path, init);
     const text = await response.text();
-    if (!response.ok) throw reducerFailure(text) ?? new Error(`container reducer ${path}: ${response.status} ${text}`);
+    if (!response.ok) throw reducerFailure(text) ?? new WcolError("retryable", `container reducer ${path}: ${response.status} ${text}`);
     return text;
   }
 
@@ -196,7 +196,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     // A container still running here belongs to an earlier, abandoned prepare.
     if (container.running) await container.destroy();
     const image = container.images[REDUCER_IMAGE];
-    if (!image) throw new Error(`no container image named ${REDUCER_IMAGE}`);
+    if (!image) throw new WcolError("bug", `no container image named ${REDUCER_IMAGE}`);
     const startedAt = Date.now();
     this.stopping = false;
     container.start({ image, instance, enableInternet: false });
@@ -210,7 +210,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     while (!(await this.reducerCall("/health").then(() => true, () => false))) {
       if (Date.now() - startedAt > READY_TIMEOUT_MS) {
         await this.shutDown();
-        throw new Error(`container reducer not ready after ${READY_TIMEOUT_MS} ms`);
+        throw new WcolError("retryable", `container reducer not ready after ${READY_TIMEOUT_MS} ms`);
       }
       await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
     }
@@ -267,14 +267,14 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
         pull: async (controller) => {
           try {
             reader ??= (await response).body?.getReader();
-            if (!reader) throw new Error("container reducer sent no output");
+            if (!reader) throw new WcolError("retryable", "container reducer sent no output");
             const { value, done } = await reader.read();
             if (!done) {
               controller.enqueue(value);
               return;
             }
             const status = await this.reducerCall("/status");
-            if (!status.startsWith("ok")) throw reducerFailure(status) ?? new Error(`container reducer: ${status}`);
+            if (!status.startsWith("ok")) throw reducerFailure(status) ?? new WcolError("retryable", `container reducer: ${status}`);
             console.log(JSON.stringify({ event: "container_reducer_done", slot: this.slot, status }));
             controller.close();
             await this.shutDown();

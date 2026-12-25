@@ -7,6 +7,7 @@ import type { R2OutputBucket } from "../r2.ts";
 import type { ObjectWasm } from "../wasm.ts";
 import type { Liveness } from "./renewal.ts";
 import type { ErrorClass } from "../../../src/runtime/error-class.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 
 /** Durable Object values stay small. Payloads move on the WCS stream, not in storage. */
 export const MAX_DO_VALUE_BYTES = 64 * 1024;
@@ -25,7 +26,7 @@ export function encodedValueBytes(value: unknown): number {
 export function assertDoValue(key: string, value: unknown): void {
   const bytes = encodedValueBytes(value);
   if (bytes > MAX_DO_VALUE_BYTES) {
-    throw new Error(`durable object value ${key} is ${bytes} bytes; limit is ${MAX_DO_VALUE_BYTES}`);
+    throw new WcolError("bug", `durable object value ${key} is ${bytes} bytes; limit is ${MAX_DO_VALUE_BYTES}`);
   }
 }
 
@@ -225,7 +226,7 @@ export function readJobRecord(value: unknown): GraphJobRecord | undefined {
 
 export function requireJobRecord(value: unknown): GraphJobRecord {
   const record = readJobRecord(value);
-  if (!record) throw new Error("job ledger row is missing or invalid");
+  if (!record) throw new WcolError("bug", "job ledger row is missing or invalid");
   return record;
 }
 

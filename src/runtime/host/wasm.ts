@@ -30,7 +30,7 @@ export function wasmMemoryU8(wasm: Pick<PoolWasm, "memory">, ptr: number, byteLe
   const offset = wasmMemoryOffset(ptr);
   const buffer = wasm.memory.buffer;
   if (offset + byteLength > buffer.byteLength) {
-    throw new Error(
+    throw new WcolError("bug", 
       `wasm memory view out of bounds: offset=${offset} len=${byteLength} mem=${buffer.byteLength}`,
     );
   }

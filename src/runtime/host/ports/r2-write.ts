@@ -1,4 +1,5 @@
 import type { R2UploadedPart } from "./r2-bucket.ts";
+import { WcolError } from "../../error-class.ts";
 
 /**
  * Format-agnostic multipart sink. It stores bytes and part receipts.
@@ -64,7 +65,7 @@ export class R2MultipartWritePort {
     private readonly account?: ByteCharge,
     private readonly partBytes = R2_PART_SIZE,
   ) {
-    if (partBytes < R2_MIN_PART_SIZE) throw new Error(`multipart parts must be at least ${R2_MIN_PART_SIZE} bytes`);
+    if (partBytes < R2_MIN_PART_SIZE) throw new WcolError("bug", `multipart parts must be at least ${R2_MIN_PART_SIZE} bytes`);
     this.buffer = new Uint8Array(partBytes);
     this.stagingCharged = false;
     if (account) {
@@ -107,7 +108,7 @@ export class R2MultipartWritePort {
       await this.putPart(body);
     }
     if (!this.uploadId || this.parts.length === 0) {
-      throw new Error("multipart upload received no bytes");
+      throw new WcolError("bug", "multipart upload received no bytes");
     }
     const uploadId = this.uploadId;
     try {
@@ -137,7 +138,7 @@ export class R2MultipartWritePort {
     if (this.partNumber > R2_MAX_PARTS) {
       this.failed = true;
       await this.safeAbort();
-      throw new Error(`multipart upload exceeded ${R2_MAX_PARTS} parts`);
+      throw new WcolError("refused", `multipart upload exceeded ${R2_MAX_PARTS} parts`);
     }
     if (!this.uploadId) this.uploadId = await this.session.create(this.key);
     const number = this.partNumber;
@@ -167,7 +168,7 @@ export class R2MultipartWritePort {
       this.failed = true;
       await this.safeAbort();
       this.releaseStaging();
-      throw lastError instanceof Error ? lastError : new Error("multipart part upload failed");
+      throw lastError instanceof Error ? lastError : new WcolError("retryable", "multipart part upload failed");
     } finally {
       if (charged) this.account?.release(body.byteLength);
     }
@@ -191,7 +192,7 @@ export class R2MultipartWritePort {
   }
 
   private assertOpen(): void {
-    if (this.closed || this.failed) throw new Error("multipart upload is closed");
+    if (this.closed || this.failed) throw new WcolError("retryable", "multipart upload is closed");
   }
 
   private noteAccounted(): void {

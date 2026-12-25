@@ -1,3 +1,4 @@
+import { WcolError } from "../../error-class.ts";
 /**
  * Spill sorted-run wire payloads: the part a run put carries and the range a run read asks for.
  */
@@ -17,11 +18,11 @@ export type RunPutPart = {
 const RUN_PUT_TRAILER = 4 + 1 + 8 + 8;
 
 export function decodeRunPutOpen(payload: Uint8Array): RunPutPart {
-  if (payload.byteLength < 4 + RUN_PUT_TRAILER) throw new Error("run put open payload truncated");
+  if (payload.byteLength < 4 + RUN_PUT_TRAILER) throw new WcolError("bug", "run put open payload truncated");
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   const keyLen = view.getUint32(0, true);
   const end = 4 + keyLen;
-  if (end + RUN_PUT_TRAILER > payload.byteLength) throw new Error("run put key truncated");
+  if (end + RUN_PUT_TRAILER > payload.byteLength) throw new WcolError("bug", "run put key truncated");
   const objectKey = new TextDecoder().decode(payload.subarray(4, end));
   return {
     objectKey,
@@ -39,11 +40,11 @@ export function decodeRunReadOpen(payload: Uint8Array): {
   offset: number;
   length: number;
 } {
-  if (payload.byteLength < 20) throw new Error("run read open payload truncated");
+  if (payload.byteLength < 20) throw new WcolError("bug", "run read open payload truncated");
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   const keyLen = view.getUint32(0, true);
   const end = 4 + keyLen;
-  if (end + 20 > payload.byteLength) throw new Error("run read key truncated");
+  if (end + 20 > payload.byteLength) throw new WcolError("bug", "run read key truncated");
   const objectKey = new TextDecoder().decode(payload.subarray(4, end));
   const until = Number(view.getBigUint64(end, true));
   const offset = Number(view.getBigUint64(end + 8, true));

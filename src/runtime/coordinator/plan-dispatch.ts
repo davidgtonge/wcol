@@ -7,19 +7,20 @@
 import { decodeExecutionPlanWire, type ExecutionPlan } from "../execution-graph.ts";
 import { wasmLastError, wasmMemoryOffset, wasmMemoryU8 } from "../host/wasm.ts";
 import { plannerWasm, type PlannerWasm, type WcolStreamWasm } from "../host/wasm-stream.ts";
+import { WcolError } from "../error-class.ts";
 
 /** Range reads of one object. */
 export type ReadAt = (offset: number, length: number) => Promise<Uint8Array>;
 
 /** Footer bytes of a Parquet object: the last 8 bytes are `u32 footer length` + `PAR1`. */
 export async function readParquetFooter(read: (offset: number, length: number) => Uint8Array | Promise<Uint8Array>, fileSize: number): Promise<Uint8Array> {
-  if (fileSize < 12) throw new Error("file is too small to be Parquet");
+  if (fileSize < 12) throw new WcolError("bad_input", "file is too small to be Parquet");
   const tail = await read(fileSize - 8, 8);
   const magic = String.fromCharCode(...tail.subarray(4, 8));
-  if (magic !== "PAR1") throw new Error("missing Parquet footer magic");
+  if (magic !== "PAR1") throw new WcolError("bad_input", "missing Parquet footer magic");
   const len = new DataView(tail.buffer, tail.byteOffset, 8).getUint32(0, true);
-  if (len === 0 || len > fileSize - 12) throw new Error("invalid Parquet footer length");
-  if (len > 32 * 1024 * 1024) throw new Error(`parquet footer of ${len} bytes is unreasonably large`);
+  if (len === 0 || len > fileSize - 12) throw new WcolError("bad_input", "invalid Parquet footer length");
+  if (len > 32 * 1024 * 1024) throw new WcolError("refused", `parquet footer of ${len} bytes is unreasonably large`);
   return read(fileSize - 8 - len, len);
 }
 
@@ -38,10 +39,10 @@ export function resultJson(
 ): string {
   if (plan.kind === "graph" && plan.rootOutput === "json") return new TextDecoder().decode(bytes);
   const wasm = plannerWasm(module, "wcol_result_json");
-  if (plan.resultColumns.byteLength === 0) throw new Error("plan has no result columns");
+  if (plan.resultColumns.byteLength === 0) throw new WcolError("bug", "plan has no result columns");
   const total = plan.resultColumns.byteLength + bytes.byteLength;
   const ptr = wasm.wcs_alloc(total);
-  if (!ptr) throw new Error(`wcs_alloc failed for ${total} bytes`);
+  if (!ptr) throw new WcolError("retryable", `wcs_alloc failed for ${total} bytes`);
   try {
     const mem = wasmMemoryU8(wasm, ptr, total);
     mem.set(plan.resultColumns, 0);
@@ -110,7 +111,7 @@ function callPlanner(module: WcolStreamWasm, call: PlannerCall, parts: readonly 
   const wasm: PlannerWasm = plannerWasm(module, call);
   const length = parts.reduce((n, part) => n + part.byteLength, 0);
   const ptr = wasm.wcs_alloc(length);
-  if (!ptr) throw new Error(`wcs_alloc failed for a ${length}-byte ${call} request`);
+  if (!ptr) throw new WcolError("retryable", `wcs_alloc failed for a ${length}-byte ${call} request`);
   try {
     const input = wasmMemoryU8(wasm, ptr, length);
     let at = 0;
@@ -286,7 +287,7 @@ export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest, steps: re
       };
     }
     default:
-      throw new Error(`unknown job plan kind ${out[0]}`);
+      throw new WcolError("bug", `unknown job plan kind ${out[0]}`);
   }
 }
 

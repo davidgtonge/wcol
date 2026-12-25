@@ -14,7 +14,7 @@ import {
   type EdgeDestination,
   type TaskOutput,
 } from "../../../src/runtime/coordinator/run-graph.ts";
-import { receiptError, type WcolError } from "../../../src/runtime/error-class.ts";
+import { receiptError, WcolError } from "../../../src/runtime/error-class.ts";
 import { concatBytes } from "../../../src/runtime/host/bytes.ts";
 import type { ExportObject } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { sinkTarget } from "./iceberg-append.ts";
@@ -142,7 +142,7 @@ function firstRpcRecorder(ctx: GraphJobContext, jobId: string, attempt: number):
 /** A node's upload receipt: the objects it wrote. */
 function parseReceipt(bytes: Uint8Array): ExportObject[] {
   const receipt = JSON.parse(new TextDecoder().decode(bytes)) as { objects?: ExportObject[] };
-  if (!receipt.objects) throw new Error("parquet upload produced no receipt");
+  if (!receipt.objects) throw new WcolError("bug", "parquet upload produced no receipt");
   return receipt.objects;
 }
 
@@ -354,7 +354,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
       };
       if (output.kind === "sink") {
         if (graph.rootOutput !== "parquet") {
-          throw new Error(`scan ${task.taskId} on slot ${task.slot} sends its rows nowhere: a node streams rows to the task it feeds`);
+          throw new WcolError("bug", `scan ${task.taskId} on slot ${task.slot} sends its rows nowhere: a node streams rows to the task it feeds`);
         }
         const objectKey = target.key(task.taskId);
         const uploaded = await callRpc("runParquetShardTask", { taskId: null, scanIndex }, called, started, () =>

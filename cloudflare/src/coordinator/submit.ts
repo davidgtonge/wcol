@@ -10,7 +10,7 @@ import { jobSources, type JobSources } from "../../../src/runtime/coordinator/pl
 import type { StageSpan, StageSummary } from "../../../src/runtime/coordinator/stage-timeline.ts";
 import type { AttemptUsage } from "../../../src/runtime/coordinator/attempt-usage.ts";
 import { shouldArmAlarm, sinkTaskIds, sinksToReplay, type GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
-import { classOf, WcolError } from "../../../src/runtime/error-class.ts";
+import { classOf, httpStatusOf, WcolError } from "../../../src/runtime/error-class.ts";
 import { sha256Hex } from "../digest.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import { jobLimits, refuseUrlSources, withContainerReducers, type JobRequest } from "./job-request.ts";
@@ -317,7 +317,7 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     sources = jobSources(await ctx.wasm.load(), request.body);
   } catch (error) {
     ctx.wasm.reset();
-    return json({ error: errorMessage(error), errorClass: classOf(error) }, 400);
+    return json({ error: errorMessage(error), errorClass: classOf(error) }, httpStatusOf(classOf(error)));
   }
   const refused = refuseUrlSources(sources.sources, jobLimits(ctx.env));
   if (refused) return json({ error: refused }, 400);
@@ -340,7 +340,7 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     ({ prepared, reducers } = await planReducers(ctx, request, pinned, fingerprint));
   } catch (error) {
     ctx.wasm.reset();
-    return json({ error: errorMessage(error), errorClass: classOf(error) }, 400);
+    return json({ error: errorMessage(error), errorClass: classOf(error) }, httpStatusOf(classOf(error)));
   }
   if (prepared.plan.kind === "model") {
     const existing = await ctx.env.OUTPUT?.get(modelKey(prepared.plan.name));
@@ -395,7 +395,7 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     writeImmutable(ctx.env, jobId, prepared, digest).then(
       () => undefined,
       (error: unknown) => {
-        const failure = new Error(`recovery artefacts not written: ${errorMessage(error)}`);
+        const failure = new WcolError(classOf(error), `recovery artefacts not written: ${errorMessage(error)}`);
         console.warn(JSON.stringify({ event: "artefacts_not_written", jobId, error: failure.message }));
         return failure;
       },
@@ -522,7 +522,7 @@ function jsonAnswer(record: GraphJobRecord, outcome: Committed): Response {
     case "superseded":
       return json({ jobId: record.jobId, kind: "json", state: record.state }, 202);
     case "published":
-      throw new Error("a json job published an export");
+      throw new WcolError("bug", "a json job published an export");
   }
 }
 
@@ -540,7 +540,7 @@ export async function graphJobStatus(
   jobId: string,
 ): Promise<GraphJobRecord & AttemptTiming & { result?: unknown; idempotent?: boolean }> {
   const record = readJobRecord(await ctx.store.get(jobKey(jobId)));
-  if (!record) throw new Error("unknown job");
+  if (!record) throw new WcolError("bad_input", "unknown job");
   const alarmAt = await ctx.getAlarm();
   if (shouldArmAlarm(record, alarmAt, Date.now())) await arm(ctx);
   const timing = await readAttemptTiming(ctx, jobId);

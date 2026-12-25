@@ -1,7 +1,9 @@
+use super::agg_inputs::input;
 use super::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use wcol_data::SelectionMask;
+use wcol_aggregate::agg::{FloatEntries, FloatRows, Input, IntEntries, IntRows};
+use wcol_data::{FloatValues, IntValues, SelectionMask};
 
 use crate::program::aggregates::text_hash;
 use crate::program::types::{AggExpr, AggKind};

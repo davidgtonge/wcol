@@ -1,6 +1,7 @@
 //! The scan task (`docs/scan-task.md`): its program, the scanner as its source, and
 //! the task that runs them.
 
+mod claims;
 pub mod combine;
 #[cfg(feature = "csv")]
 pub mod csv;

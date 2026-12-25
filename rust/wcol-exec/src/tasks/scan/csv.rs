@@ -18,9 +18,10 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{WcolBatch, WcolColumn};
 
+use super::claims::{more, Claims, More};
 use super::program::csv::{batch_bytes, CsvInput, Dialect, Split, ROW_BYTES, WINDOW_BYTES};
 use super::program::ScanProgram;
-use super::source::{more, Claims, Lent, More, Next};
+use super::source::{Lent, Next};
 use crate::program::types::CLAIM_TICKETS;
 use lines::{find_rows, Malformed, Spans, QUOTE};
 use values::{Kind, Mistyped, Values};

@@ -1,7 +1,10 @@
+use super::lending::lent_slot;
+use super::room::room_for;
 use super::*;
-use crate::program::row_id::row_id;
-use crate::tasks::scan::program::ingest::IngestGroupChunk;
+use crate::program::row_id::{row_id, RowPosition};
+use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use wcol_data::{DictEntries, Entries};
+use wcol_parquet::arena::TooLarge;
 use wcol_parquet::column::Problem;
 
 fn at(source: u16, row_group: u32) -> RowGroupAt {
@@ -41,29 +44,6 @@ fn row_groups_at_hand_are_given_before_another_unit_is_claimed() {
     assert_eq!(answer(4, 0, More::Claimable), Answer::Claim);
     assert_eq!(answer(4, 0, More::Claiming), Answer::Hold);
     assert_eq!(answer(4, 0, More::Nothing), Answer::NoMore);
-}
-
-#[test]
-fn a_claiming_scan_knows_its_units_by_footer_index() {
-    let units = [
-        ClaimUnit {
-            id: 7,
-            row_groups: vec![7, 9],
-        },
-        ClaimUnit {
-            id: 3,
-            row_groups: vec![3],
-        },
-    ];
-    let claims = Claims::new(&units, &[3, 7, 9]).unwrap();
-    assert_eq!(
-        claims.units,
-        BTreeMap::from([(3, vec![0]), (7, vec![1, 2])])
-    );
-    assert_eq!(more(Some(&claims)), More::Claimable);
-    assert_eq!(more(None), More::Nothing);
-    let unplanned = Claims::new(&units, &[3, 7]).err().unwrap();
-    assert!(unplanned.as_str().contains("row group 9"), "{unplanned}");
 }
 
 #[test]

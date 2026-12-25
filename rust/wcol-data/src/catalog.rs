@@ -129,21 +129,26 @@ impl core::fmt::Display for Logical {
 /// A column's Parquet physical type (`Type` in the Parquet Thrift schema): every type the
 /// format defines, read once where a footer or a wire is. A FIXED_LEN_BYTE_ARRAY's width is
 /// beside it, as the schema has it.
+///
+/// Each case is its Thrift code, in the code's four bytes: the structures that hold one keep
+/// the sizes they had with the code itself, and so their allocations' size classes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
 pub enum PhysicalType {
-    Boolean,
-    Int32,
-    Int64,
+    Boolean = 0,
+    Int32 = 1,
+    Int64 = 2,
     /// Which nothing in WCOL reads.
-    Int96,
-    Float,
-    Double,
-    ByteArray,
-    FixedLenByteArray,
+    Int96 = 3,
+    Float = 4,
+    Double = 5,
+    ByteArray = 6,
+    FixedLenByteArray = 7,
 }
 
 impl PhysicalType {
     /// The type of a Thrift code; `None` for a code the format does not define.
+    #[inline]
     pub fn from_code(code: i32) -> Option<Self> {
         Some(match code {
             0 => Self::Boolean,
@@ -160,17 +165,9 @@ impl PhysicalType {
 
     /// Its Thrift code, as footers and WCOL's wires carry it. The inverse of
     /// [`Self::from_code`].
+    #[inline]
     pub fn code(self) -> i32 {
-        match self {
-            Self::Boolean => 0,
-            Self::Int32 => 1,
-            Self::Int64 => 2,
-            Self::Int96 => 3,
-            Self::Float => 4,
-            Self::Double => 5,
-            Self::ByteArray => 6,
-            Self::FixedLenByteArray => 7,
-        }
+        self as i32
     }
 
     pub fn is_float(self) -> bool {

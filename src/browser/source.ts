@@ -6,7 +6,7 @@
 
 import type { QuerySource } from "../runtime/coordinator/job-flow.ts";
 import { readParquetFooter } from "../runtime/coordinator/plan-dispatch.ts";
-import { messageOf, WcolError } from "../runtime/error-class.ts";
+import { classOfStatus, messageOf, WcolError } from "../runtime/error-class.ts";
 
 /** The footer bytes a worker keeps: full hits' footer is 2.4 MB. */
 export const FOOTER_CACHE_BYTES = 32 * 1024 * 1024;
@@ -82,7 +82,10 @@ async function urlHead(url: string): Promise<{ size: number; etag: string | unde
   const head = await explainedFetch(url, { method: "HEAD", headers: { Range: "bytes=0-" } });
   const length = Number(head.headers.get("Content-Length"));
   if (!head.ok || !Number.isSafeInteger(length) || length <= 0) {
-    throw new WcolError("refused", 
+    // A server that is failing may yet say the size; one that answers and does not is not read.
+    const errorClass = !head.ok && classOfStatus(head.status) === "retryable" ? "retryable" : "refused";
+    throw new WcolError(
+      errorClass,
       `${url} gives no file size: it must expose Content-Range on range requests, or answer HEAD with Content-Length`,
     );
   }
@@ -102,7 +105,7 @@ async function rangeFetch(url: string, start: number, end: number): Promise<Resp
   if (response.status === 200) {
     throw new WcolError("refused", `${url} answered a range request with the whole file (200): its server must answer Range requests with 206`);
   }
-  throw new WcolError("bad_input", `${url} answered ${response.status} ${response.statusText} to a range request`);
+  throw new WcolError(classOfStatus(response.status), `${url} answered ${response.status} ${response.statusText} to a range request`);
 }
 
 /** `fetch`, whose network errors say what a browser hides: CORS refusals look like them. */
@@ -110,7 +113,7 @@ async function explainedFetch(url: string, init: RequestInit): Promise<Response>
   try {
     return await fetch(url, init);
   } catch (error) {
-    throw new WcolError("retryable", 
+    throw new WcolError("retryable",
       `could not fetch ${url} (${messageOf(error)}): ` +
         "from another origin its server must allow this page with CORS (Access-Control-Allow-Origin), " +
         "and expose Content-Range",

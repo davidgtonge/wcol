@@ -292,7 +292,7 @@ export function createPoolSpillDriver(
     }
     const bytes = new Uint8Array(await obj.arrayBuffer());
     if (bytes.byteLength !== length) {
-      throw new WcolError("retryable", 
+      throw new WcolError("retryable",
         `Short spill read: ${objectKey}, offset=${offset}, expected=${length}, actual=${bytes.byteLength}`,
       );
     }

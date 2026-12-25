@@ -108,6 +108,7 @@ export class R2MultipartWritePort {
       await this.putPart(body);
     }
     if (!this.uploadId || this.parts.length === 0) {
+      // A bug, not a cut stream: see `HiveUploadSink.finish`.
       throw new WcolError("bug", "multipart upload received no bytes");
     }
     const uploadId = this.uploadId;
@@ -192,7 +193,10 @@ export class R2MultipartWritePort {
   }
 
   private assertOpen(): void {
-    if (this.closed || this.failed) throw new WcolError("retryable", "multipart upload is closed");
+    // After a failed or aborted upload this follows that failure, whose class decides. After a
+    // finished one, nothing may write: the caller broke the order.
+    if (this.failed) throw new WcolError("retryable", "multipart upload is closed");
+    if (this.closed) throw new WcolError("bug", "multipart upload is closed");
   }
 
   private noteAccounted(): void {

@@ -1,7 +1,8 @@
-import { WcolError } from "../../error-class.ts";
 /**
  * Spill sorted-run wire payloads: the part a run put carries and the range a run read asks for.
  */
+
+import { WcolError } from "../../error-class.ts";
 
 /** One part of a sorted-run upload (`RunPutPlan` in `spill/r2/codec.rs`). */
 export type RunPutPart = {

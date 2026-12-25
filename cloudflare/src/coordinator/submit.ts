@@ -321,7 +321,7 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     return json({ error: errorMessage(error), errorClass: classOf(error) }, httpStatusOf(classOf(error)));
   }
   const refused = refuseUrlSources(sources.sources, jobLimits(ctx.env));
-  if (refused) return json({ error: refused }, 400);
+  if (refused) return json({ error: refused, errorClass: "refused" }, httpStatusOf("refused"));
   const fingerprint = await sha256Hex(new TextEncoder().encode(request.body));
   if (sources.idempotencyKey) {
     const existing = (await ctx.store.get(idempotencyKey(sources.idempotencyKey))) as { jobId: string; fingerprint: string } | undefined;

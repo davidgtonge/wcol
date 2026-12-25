@@ -128,7 +128,7 @@ type Ports = {
 export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
   const { inputs, outputs, wasm } = options;
   if (inputs > MAX_INPUT_PORTS || outputs > MAX_OUTPUT_PORTS || (inputs === 0 && outputs === 0)) {
-    throw new WcolError("bug", 
+    throw new WcolError("bug",
       `stream pool expects 0–${MAX_INPUT_PORTS} inputs, 0–${MAX_OUTPUT_PORTS} outputs, at least one port total`,
     );
   }
@@ -372,7 +372,7 @@ function decodeGrow(plan: Uint8Array): { extraBytes: number; orSpillRows: boolea
 
 function startSpill({ options, handle, timing }: Pool): Promise<void> {
   if (!options.onSpillExec) {
-    throw new WcolError("refused", 
+    throw new WcolError("refused",
       "the query was stopped: its groups outgrew their part of its memory budget, and this host does not spill: " +
         "raise the memory budget, or group by fewer keys",
     );

@@ -47,7 +47,9 @@ export function forgetWork(queues: WorkQueues, attempt: string): void {
 export function nextUnit(queues: WorkQueues, attempt: string, taskId: number): number | null {
   const group = [...(queues.get(attempt)?.values() ?? [])].find((tasks) => tasks.has(taskId));
   let fullest = group?.get(taskId);
-  if (!group || !fullest) throw new WcolError("bug", `task ${taskId} has no work queue in ${attempt}`);
+  // A fence: the queues live in this coordinator's memory, an attempt at a time, and one that
+  // was forgotten, or lost with the isolate, is another attempt's to make again.
+  if (!group || !fullest) throw new WcolError("retryable", `task ${taskId} has no work queue in ${attempt}`);
   for (const queue of group.values()) {
     if (queue.length > fullest.length) fullest = queue;
   }

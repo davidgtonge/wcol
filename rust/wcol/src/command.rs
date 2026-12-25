@@ -63,6 +63,8 @@ use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
 use crate::alloc_track;
 use crate::export::{Options, Target, Unfinished};
+#[cfg(unix)]
+use crate::file_at::storage_failed;
 use crate::query::{is_elsewhere, Limits, Query, Table, Tables};
 use crate::run_native::{Executor, Order};
 use crate::usable_memory::{budget_of, usable_memory};
@@ -391,7 +393,7 @@ fn unless_ending(export: &Mutex<Export>) -> MutexGuard<'_, Export> {
 /// time ([`end_after`]): `export` has its folder for them from when it is there.
 fn begin(target: &Target, export: &Arc<Mutex<Export>>) -> WcolResult<Unfinished> {
     #[cfg(unix)]
-    let stopped = hold_signals().map_err(|err| format!("handling signals: {err}"))?;
+    let stopped = hold_signals().map_err(|err| storage_failed("handling signals", err))?;
     let mut at = unless_ending(export);
     let to = Unfinished::begin(target.clone())?;
     *at = Export::Unfinished(to.folder().to_path_buf());

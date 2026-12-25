@@ -82,4 +82,14 @@ impl FinaliseTask {
         }
         Ok(FinaliseAction::Progress)
     }
+
+    /// The host has answered the growth the task waited on, or run its spill's operation.
+    pub(crate) fn complete(&mut self, ok: bool) -> WcolResult<()> {
+        match &mut self.input {
+            Input::Merge(m) if m.growth().is_some() => m.grown(ok).map_err(WcolError::from),
+            Input::Merge(m) => m.reduce.complete_spill(ok),
+            Input::Rows(rows) => rows.complete(ok, &mut self.tail),
+            Input::Stream(_) => Err(WcolError::from("spill on a session that does not spill")),
+        }
+    }
 }

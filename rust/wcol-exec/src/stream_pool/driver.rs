@@ -124,28 +124,22 @@ impl Driver {
         max_work: u32,
         touched: &mut Ports,
     ) -> (u32, bool) {
-        match self {
+        let work = match self {
             Driver::Reduce(task) => {
                 *touched |= 1;
-                reduce::step_ports(inputs, outputs, error, task, max_work as usize)
+                reduce::step_ports(inputs, outputs, error, task, max_work)
             }
+            // A finaliser asks its host only once its queued rows have gone to port 0, so its
+            // step says whether it stopped to ask.
             Driver::Finalise(f) => {
                 *touched |= 1;
-                finalise::step_ports(inputs, outputs, error, f, max_work as usize)
+                return finalise::step_ports(inputs, outputs, error, f, max_work);
             }
-            Driver::Scan(scan) => (
-                reading::step_ports(outputs, error, scan, max_work, touched),
-                scan.task.growth().is_some(),
-            ),
-            Driver::PageCopy(copy) => (
-                reading::step_ports(outputs, error, copy, max_work, touched),
-                false,
-            ),
-            Driver::Join(join) => (
-                join::step_ports(inputs, outputs, error, join, max_work, touched),
-                join.task.growth().is_some() || join.task.spilling().is_some(),
-            ),
-        }
+            Driver::Scan(scan) => reading::step_ports(outputs, error, scan, max_work, touched),
+            Driver::PageCopy(copy) => reading::step_ports(outputs, error, copy, max_work, touched),
+            Driver::Join(join) => join::step_ports(inputs, outputs, error, join, max_work, touched),
+        };
+        (work, self.wait().is_some())
     }
 
     pub(super) fn is_finished(&self) -> bool {

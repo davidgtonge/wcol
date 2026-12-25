@@ -14,8 +14,8 @@ pub(super) fn step_ports(
     outputs: &mut [OutPort],
     error: &mut Option<WcolError>,
     task: &mut ReduceTask,
-    max_work: usize,
-) -> (u32, bool) {
+    max_work: u32,
+) -> u32 {
     let out = &mut outputs[0];
     let mut work = 0;
     while work < max_work && !task.finished {
@@ -36,7 +36,7 @@ pub(super) fn step_ports(
         }
     }
     // The reducer waits on the host, so the frames it has written go when the step ends.
-    (work as u32, task.spill.op_code() != 0)
+    work
 }
 
 /// Encode `frame` into `out`'s slot: whether it went. Each output is one frame, at most the

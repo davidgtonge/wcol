@@ -16,7 +16,7 @@ pub(super) fn step_ports(
     outputs: &mut [OutPort],
     error: &mut Option<WcolError>,
     f: &mut FinaliseTask,
-    max_work: usize,
+    max_work: u32,
 ) -> (u32, bool) {
     let (mut work, mut spill) = (0, false);
     while work < max_work {
@@ -42,7 +42,7 @@ pub(super) fn step_ports(
         }
     }
     // The rows written so far go when the step ends.
-    (work as u32, spill)
+    (work, spill)
 }
 
 /// The next bytes, or end, of an input port, as the finaliser's input reads them: whether

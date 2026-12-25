@@ -1427,7 +1427,8 @@ fn transport_name(transport: EdgeTransport) -> &'static str {
 /// side changes one alone.
 #[test]
 fn the_wire_bytes_are_those_the_typescript_decoder_is_held_to() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/graph-wire.json");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/graph-wire.json");
     let text = std::fs::read_to_string(path).unwrap();
     let pinned: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(pinned["footerTag"], WIRE_TAG_FOOTER_ROWS);

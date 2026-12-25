@@ -354,6 +354,36 @@ fn residual_floor(filter: Vec<Predicate>, computed: Vec<Computed>) -> usize {
     task_bytes(&program, slots, 1).unwrap() - program.heap_bytes()
 }
 
+/// A floor past what `usize` counts is refused, not a bug: its sizes are the plan's and its
+/// files', here slots as large as memory and a footer's strings as long.
+#[test]
+fn a_floor_past_memory_is_refused() {
+    let most = Slots {
+        input: 0,
+        output: usize::MAX,
+    };
+    let said = |refused: ScanTaskError| {
+        let refused = WcolError::from(refused);
+        (refused.class(), refused.as_str().to_string())
+    };
+    let program = program(Vec::new(), rows(RowSend::Coordinator));
+    assert_eq!(
+        said(task_bytes(&program, most, 2).unwrap_err()),
+        (
+            ErrorClass::Refused,
+            "the scan task cannot open: the scan's floor is larger than memory".to_string()
+        )
+    );
+    let output = memory::output_bytes(&program.output, &program.catalog, 1024, usize::MAX, most);
+    assert_eq!(
+        said(output.unwrap_err()),
+        (
+            ErrorClass::Refused,
+            "the scan task cannot open: the output's floor is larger than memory".to_string()
+        )
+    );
+}
+
 /// A scan the scanner does not scan is its limit on a valid file, so its floor is refused with
 /// the scanner's own message, as its planner refuses it: here a chunk past 128 TiB of its file.
 #[test]

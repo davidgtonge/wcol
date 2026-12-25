@@ -47,6 +47,17 @@ impl ParquetSinkColumn {
         };
         WcolError::new(class, format!("null in required column {}", self.name))
     }
+
+    /// A `value` past the column's INT32. A DATE's days are the rows' own, as a far
+    /// TIMESTAMP's cast to one: valid, and past what a Parquet DATE holds, so refused. Any
+    /// other column the planner types INT32 because its values fit, so it or a kernel is wrong.
+    fn past_int32(&self, value: i64) -> WcolError {
+        let class = match self.logical {
+            Logical::Date => ErrorClass::Refused,
+            _ => ErrorClass::Bug,
+        };
+        WcolError::new(class, format!("value {value} does not fit INT32"))
+    }
 }
 
 /// Value bytes the rows held may have before they are encoded, whatever their count.
@@ -555,7 +566,7 @@ impl Values {
             Self::I32(values) => from.try_for_each(|value| {
                 let value = int(value)?;
                 let narrow = i32::try_from(value);
-                values.push(narrow.map_err(|_| format!("value {value} does not fit INT32"))?);
+                values.push(narrow.map_err(|_| schema.past_int32(value))?);
                 Ok::<_, WcolError>(())
             })?,
             Self::I64(values) => from.try_for_each(|value| int(value).map(|v| values.push(v)))?,
@@ -1156,6 +1167,18 @@ mod tests {
         assert_eq!(
             failure(column("n", false, 1), default, &[ints(&[1 << 40], &[1])]),
             said(ErrorClass::Bug, "value 1099511627776 does not fit INT32")
+        );
+        // A DATE's days are the rows' own: past INT32, what a Parquet DATE does not hold.
+        let day = ParquetSinkColumn {
+            logical: Logical::Date,
+            ..column("d", false, 1)
+        };
+        assert_eq!(
+            failure(day, default, &[ints(&[1 << 40], &[1])]),
+            said(
+                ErrorClass::Refused,
+                "value 1099511627776 does not fit INT32"
+            )
         );
         assert_eq!(
             failure(column("b", false, 0), default, &[ints(&[2], &[1])]),

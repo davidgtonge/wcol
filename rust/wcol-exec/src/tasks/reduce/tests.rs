@@ -523,6 +523,20 @@ fn a_reducer_failure_takes_its_class_from_where_it_started() {
     assert_eq!(class(Error::Internal("broken")), ErrorClass::Bug);
 }
 
+/// A table past what `usize` counts is WCOL's limit on a valid plan's sizes, and one the
+/// allocator refuses may fit another time; any other config the planner should not have made.
+#[test]
+fn a_config_s_failure_takes_its_class_from_what_refused_it() {
+    use crate::tasks::reduce::{config_class, ConfigError, Unsupported};
+    use wcol_aggregate::Invalid;
+    let class = |error| (config_class(error), Unsupported::Config(error).class());
+    let both = |class| (class, class);
+    assert_eq!(class(ConfigError::TooLarge), both(ErrorClass::Refused));
+    assert_eq!(class(ConfigError::OutOfMemory), both(ErrorClass::Retryable));
+    let invalid = ConfigError::Invalid(Invalid::KeyParts);
+    assert_eq!(class(invalid), both(ErrorClass::Bug));
+}
+
 #[test]
 fn a_count_distinct_is_every_groups_resident_spilled_and_ranked() {
     let users = || vec![agg(AggKind::CountDistinct, Some(USER))];

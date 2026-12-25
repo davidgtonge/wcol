@@ -3,7 +3,7 @@
 //! table sized to its share ([`reserve`]). The pool that holds what is reserved, and grants the
 //! rest, is [`memory`].
 
-use wcol_data::error::WcolError;
+use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::tasks::reduce::frame_bytes;
 use wcol_exec::tasks::reduce::program::SpillTarget;
 use wcol_exec::tasks::{finalise, join, reduce, scan};
@@ -291,8 +291,10 @@ fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize
             join::task_bytes(program, slots, ports.outputs as usize).map_err(WcolError::from)
         }
     }?;
-    kind.checked_add(session)
-        .ok_or_else(|| "the task's floor is larger than memory".into())
+    kind.checked_add(session).ok_or(WcolError::new(
+        ErrorClass::Refused,
+        "the task's floor is larger than memory",
+    ))
 }
 
 #[cfg(test)]
@@ -387,10 +389,27 @@ mod tests {
              ends past 128 TiB of its file"
         );
         // A reducer's and a finaliser's keep their text, a config's as its fields are printed.
-        let invalid = reduce::ConfigError::TooLarge;
-        let unsized_table = config_error(invalid);
-        assert_eq!(unsized_table.class(), reduce::config_class(invalid));
-        assert_eq!(unsized_table.as_str(), "TooLarge");
+        // A table past what `usize` counts is WCOL's limit on a valid plan, as a floor is.
+        let past_memory = config_error(reduce::ConfigError::TooLarge);
+        assert_eq!(past_memory.class(), ErrorClass::Refused);
+        assert_eq!(past_memory.as_str(), "TooLarge");
+        let merge = finalise_error(finalise::FinaliseError::Unsupported(
+            reduce::Unsupported::Config(reduce::ConfigError::TooLarge),
+        ));
+        assert_eq!(merge.class(), ErrorClass::Refused);
+        assert_eq!(merge.as_str(), "Unsupported(Config(TooLarge))");
+        let most = Slots {
+            input: 0,
+            output: usize::MAX - SESSION_BYTES,
+        };
+        let stream = finaliser(finalise::FinaliseInput::Stream);
+        let summed = floor(&stream, &ports, most).unwrap_err();
+        assert_eq!(summed.class(), ErrorClass::Refused);
+        assert_eq!(summed.as_str(), "the task's floor is larger than memory");
+        let invalid = config_error(reduce::ConfigError::Invalid(
+            wcol_aggregate::Invalid::KeyParts,
+        ));
+        assert_eq!(invalid.class(), ErrorClass::Bug);
         let no_memory = unsupported(reduce::Unsupported::Config(
             reduce::ConfigError::OutOfMemory,
         ));

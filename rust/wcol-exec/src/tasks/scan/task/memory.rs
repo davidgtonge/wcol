@@ -38,7 +38,7 @@ pub fn task_bytes(
     slots: Slots,
     outputs: usize,
 ) -> Result<usize, ScanTaskError> {
-    let too_large = || ScanTaskError::open("the scan's floor is larger than memory");
+    let too_large = || ScanTaskError::past_memory("the scan's floor is larger than memory");
     let batch_rows = program.batch_rows as usize;
     // A batch lends each column the scan reads, and its row ids if it has them; one that
     // computes columns lends it again with them.
@@ -76,7 +76,7 @@ pub(crate) fn output_bytes(
     string_bytes: usize,
     slots: Slots,
 ) -> Result<usize, ScanTaskError> {
-    let too_large = || ScanTaskError::open("the output's floor is larger than memory");
+    let too_large = || ScanTaskError::past_memory("the output's floor is larger than memory");
     let rows = match output {
         ScanOutput::Rows(rows) => {
             row_output_bytes(rows, batch_rows, string_bytes).ok_or_else(too_large)?

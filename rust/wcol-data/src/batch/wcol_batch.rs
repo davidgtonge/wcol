@@ -375,10 +375,12 @@ pub fn holds_null(nulls: &[u8]) -> bool {
 
 /// `len` bytes of a column's text as its last offset, its largest: if it fits, every one does.
 /// Text past the 4 GiB a `u32` offset reaches is WCOL's limit on valid rows, refused as a
-/// reducer refuses a value too long for it (`AggError::TooLong`): no invariant broke.
+/// reducer refuses a value too long for it (`AggError::TooLong`): no invariant broke. A
+/// length summed over rows, which may name one value many times, is summed as a `u64`: where
+/// `usize` is 32 bits it would wrap before it was refused here.
 #[inline]
-pub fn text_end(len: usize, what: &'static str) -> WcolResult<u32> {
-    u32::try_from(len).map_err(|_| WcolError::new(ErrorClass::Refused, what))
+pub fn text_end(len: impl TryInto<u32>, what: &'static str) -> WcolResult<u32> {
+    (len.try_into()).map_err(|_| WcolError::new(ErrorClass::Refused, what))
 }
 
 /// Row `row`'s bytes in a [`WcolColumn::Utf8`] column.

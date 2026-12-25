@@ -632,6 +632,40 @@ fn a_stopped_command_leaves_nothing() {
     }
 }
 
+/// So does one stopped as its tasks make files, which they no longer can: it says nothing of
+/// that, and the signal is still its end.
+#[cfg(unix)]
+#[test]
+fn a_command_stopped_as_it_makes_files_says_nothing() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+    let folder = Folder::new("stopped-making-files");
+    let source = folder.join("source.parquet");
+    fs::write(&source, many_rows()).unwrap();
+    // 4096 folders, each made as its rows come.
+    let sql = "SELECT a, a - a % 1024 AS p FROM t";
+    let args = [source.to_str().unwrap(), sql, "--table", "t"];
+    let args = [&args[..], &["--output", "out", "--partition-by", "p"]].concat();
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let mut child = wcol(&args);
+        child.current_dir(&folder.0).stderr(Stdio::piped());
+        let mut child = child.spawn().unwrap();
+        let makes_files = || match &folder.names()[..] {
+            [hidden, _source] => !names(&folder.join(hidden)).is_empty(),
+            _ => false,
+        };
+        while !makes_files() {
+            assert!(child.try_wait().unwrap().is_none(), "it ended too soon");
+        }
+        // SAFETY: the child is not waited for yet, so its id is its own.
+        unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+        let ended = child.wait_with_output().unwrap();
+        assert_eq!(said(&ended), ("", ""));
+        assert_eq!(ended.status.signal(), Some(signal), "{}", ended.status);
+        assert_eq!(folder.names(), ["source.parquet"]);
+    }
+}
+
 /// So does its time limit.
 #[test]
 fn a_command_out_of_time_leaves_nothing() {

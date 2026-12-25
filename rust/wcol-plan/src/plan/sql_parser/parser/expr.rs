@@ -51,8 +51,21 @@ impl<'a> Parser<'a> {
     pub(super) fn parse_primary(&mut self) -> PResult<Expr<'a>> {
         match self.cur.kind {
             TokKind::Minus => {
+                let minus = self.cur.start;
                 self.bump()?;
                 self.grow()?;
+                // The lowest integer's digits are past an i64 without their sign, so they are
+                // read with it; any others past one are below it.
+                if self.cur.kind == TokKind::Int && self.cur.lex.parse::<i64>().is_err() {
+                    if self.cur.lex.parse::<u64>() != Ok(i64::MIN.unsigned_abs()) {
+                        return Err(ParseError {
+                            msg: "an integer below -9223372036854775808",
+                            at: minus,
+                        });
+                    }
+                    self.bump()?;
+                    return Ok(Expr::Int(i64::MIN));
+                }
                 let e = self.parse_expr_bp(2)?; // binding power so -1+2 is (-1)+2
                 Ok(Expr::Binary {
                     op: BinOp::Sub,

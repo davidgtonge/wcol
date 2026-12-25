@@ -293,7 +293,10 @@ fn reopen(r: &mut Reducer, size: TableSize) -> Result<(), Error> {
 
 /// Why `step` could not allocate a part of the table: the allocator refused it, which another
 /// attempt may not. Its size is summed before it is asked for ([`held`]), so one past `usize`
-/// here is a bug, not memory running out.
+/// here is a bug, not memory running out: a growth's and a widening's before the host is asked
+/// for their bytes ([`ask_to_grow`], [`widened_held`], which also finds the width), and a table
+/// reopened or shrunk takes no more than the config's size, which [`Reducer::new`] summed, or
+/// than it held.
 pub(crate) fn refused(error: ConfigError) -> Error {
     match error {
         ConfigError::OutOfMemory => Error::OutOfMemory,

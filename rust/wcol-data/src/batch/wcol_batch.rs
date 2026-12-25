@@ -220,7 +220,6 @@ impl DictEntries {
         }
     }
 
-    /// Bytes the entries take.
     /// Where its entries are: the same for every holder of them while one holds them, so a
     /// holder of many batches can tell a dictionary they share from another.
     pub fn place(&self) -> usize {
@@ -232,6 +231,7 @@ impl DictEntries {
         }
     }
 
+    /// Bytes the entries take.
     pub fn byte_len(&self) -> usize {
         match self {
             Self::Bools(e) | Self::Int32(e) | Self::Int64(e) | Self::Float(e) | Self::Double(e) => {
@@ -403,7 +403,7 @@ pub fn utf8_span<'a>(
 /// Copy `rows` of a Utf8 column into packed offsets and bytes. Keepers retain this. Both are
 /// allocated exactly, so a copy holds its strings' bytes, as its owner counts them, not a
 /// doubling.
-pub fn pack_utf8(
+pub(crate) fn pack_utf8(
     offsets: &[u32],
     lengths: Option<&[u32]>,
     bytes: &[u8],

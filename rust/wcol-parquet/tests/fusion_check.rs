@@ -6,7 +6,7 @@ use wcol_data::IntValues;
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::predicate;
 use wcol_parquet::selection::Selection;
-use wcol_parquet::state::{ColumnPlan, ColumnRole, PageKernel};
+use wcol_parquet::{ColumnPlan, ColumnRole, PageKernel};
 use wcol_predicate::integer::IntPred;
 use wcol_predicate::{CmpOp, ColumnMeta, Literal, Predicate};
 

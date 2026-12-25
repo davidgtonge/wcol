@@ -18,7 +18,7 @@ use wcol::export::{parquet_job, run_export, Exported, Options, Target, Unfinishe
 use wcol::native_job::{footer, plan, table_file, NativeTable};
 use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_data::catalog::{Logical, TimeUnit};
-use wcol_data::error::WcolResult;
+use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_parquet::footer_plan::Chunk;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::PlannerHints;
@@ -717,4 +717,158 @@ fn many_rows() -> Vec<u8> {
     encode.finish_file().unwrap();
     encode.take_output(&mut file);
     file
+}
+
+/// A file says what each of its columns means as the JSON answer prints it, of a column the
+/// query computes as of one a file holds: a DATE is an INT32 of days, a TIMESTAMP an INT64 in
+/// its unit, an instant or not. Read back, the file has the answer's rows. Rows as they come,
+/// sorted, cut short, windowed, joined and of a step's table are typed as groups are.
+#[test]
+fn a_computed_column_is_exported_as_it_prints() {
+    const INT64: (i32, Logical) = (2, Logical::None);
+    const DATE: (i32, Logical) = (1, Logical::Date);
+    let timestamp = |unit, utc| (2, Logical::Timestamp { unit, utc });
+    let millis = timestamp(TimeUnit::Millis, false);
+    let micros = timestamp(TimeUnit::Micros, false);
+    let instant = timestamp(TimeUnit::Micros, true);
+    let cases: &[(&str, &[(i32, Logical)])] = &[
+        ("SELECT i, CAST(ts_ms AS DATE) AS x FROM t", &[INT64, DATE]),
+        (
+            "SELECT i, DATE_TRUNC('month', ts_ms) AS x FROM t",
+            &[INT64, millis],
+        ),
+        (
+            "SELECT i, CAST(ts AS DATE) AS x, DATE_TRUNC('day', ts) AS y, \
+             DATE_TRUNC('hour', tz) AS z, d, ts_ms FROM t",
+            &[INT64, DATE, micros, instant, DATE, millis],
+        ),
+        (
+            "SELECT i, DATE '2000-01-02' AS x, COALESCE(d, DATE '2000-01-01') AS y, \
+             NULLIF(d, DATE '1969-12-25') AS z, GREATEST(d, DATE '1975-01-01') AS g FROM t",
+            &[INT64, DATE, DATE, DATE, DATE],
+        ),
+        // Sorted by workers, by one root, and read late by the row ids of the first rows.
+        (
+            "SELECT CAST(ts AS DATE) AS x, i FROM t ORDER BY 1, 2",
+            &[DATE, INT64],
+        ),
+        (
+            "SELECT i, DATE_TRUNC('month', ts) AS x FROM t ORDER BY i LIMIT 5",
+            &[INT64, micros],
+        ),
+        (
+            "SELECT i AS a, CAST(ts AS DATE) AS x FROM t ORDER BY ts DESC, i LIMIT 3",
+            &[INT64, DATE],
+        ),
+        // Windows: an aggregate's, and a value another row has.
+        (
+            "SELECT i, MAX(CAST(ts_ms AS DATE)) OVER (PARTITION BY bo) AS x, \
+             LAG(DATE_TRUNC('hour', tz)) OVER (ORDER BY i) AS y, MIN(d) OVER () AS z FROM t",
+            &[INT64, DATE, instant, DATE],
+        ),
+        // Groups, which were typed so before.
+        (
+            "SELECT CAST(ts AS DATE) AS x, MIN(DATE_TRUNC('month', ts_ms)) AS low, \
+             MAX(CAST(ts_ms AS DATE)) AS top, COUNT(*) AS c FROM t GROUP BY 1",
+            &[DATE, millis, DATE, INT64],
+        ),
+        (
+            "SELECT a.i, CAST(b.ts AS DATE) AS x, DATE_TRUNC('hour', a.tz) AS y FROM t AS a \
+             JOIN t AS b ON a.i = b.i",
+            &[INT64, DATE, instant],
+        ),
+        // A step's table holds a computed DATE as the last graph reads one.
+        (
+            "WITH g AS (SELECT i, CAST(ts AS DATE) AS x, DATE_TRUNC('month', ts_ms) AS y FROM t) \
+             SELECT i, x, y FROM g",
+            &[INT64, DATE, millis],
+        ),
+        (
+            "SELECT i, CAST(ts AS DATE) AS x FROM t UNION ALL SELECT i, d AS x FROM t",
+            &[INT64, DATE],
+        ),
+    ];
+    let folder = Folder::new("computed");
+    let source = fixture_path(TYPES);
+    for (sql, types) in cases {
+        for executor in [Executor::Single(Order::Tiers), threads()] {
+            let run = FileRun {
+                table: "t",
+                types: &[],
+                batch_rows: 1024,
+                nodes: 3,
+                executor,
+                budget: Some(BUDGET),
+                hash_reducers: None,
+            };
+            let answer =
+                table_answer(&source, sql, &run).unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let file = folder.join("one.parquet");
+            let many = folder.join("many");
+            for (target, path) in [
+                (Target::File(file.clone()), &file),
+                (Target::Folder(many.clone()), &many),
+            ] {
+                export(&source, sql, target, &Options::default(), executor, BUDGET)
+                    .unwrap_or_else(|err| panic!("{sql}: {err}"));
+                for written in files(path) {
+                    let leaves = &footer(&File::open(written).unwrap()).unwrap().leaves;
+                    let stored: Vec<_> = leaves
+                        .iter()
+                        .map(|leaf| (leaf.physical, leaf.logical))
+                        .collect();
+                    assert_eq!(stored, *types, "{sql}");
+                }
+                let mut rows = read_back(path, "SELECT * FROM t");
+                rows.sort();
+                assert_eq!(rows, json_rows(&answer, true), "{sql}, on {executor:?}");
+            }
+            fs::remove_file(&file).unwrap();
+            fs::remove_dir_all(&many).unwrap();
+        }
+    }
+}
+
+/// A file cannot say what a DECIMAL, a TIME, a UUID or a TIMESTAMP in seconds is, so a query
+/// whose answer prints one is refused before it writes anything, computed or not.
+#[test]
+fn a_column_a_file_cannot_type_is_refused() {
+    let folder = Folder::new("untyped");
+    let source = fixture_path(TYPES);
+    for select in [
+        "i, dec4 + 1 AS x",
+        "i, dec4 AS x",
+        "i, t AS x",
+        "i, uuid AS x",
+        // A DATE's months begin at midnights, which WCOL counts in seconds.
+        "i, DATE_TRUNC('month', d) AS x",
+        "i, MAX(DATE_TRUNC('month', d)) OVER (PARTITION BY bo) AS x",
+        "bo, MIN(dec4 * 2) AS x",
+        "DATE_TRUNC('month', d) AS x, COUNT(*) AS c",
+    ] {
+        let grouped = match select.starts_with("i,") {
+            true => "",
+            false => " GROUP BY 1",
+        };
+        let sql = format!("SELECT {select} FROM t{grouped}");
+        let target = Target::File(folder.join("x.parquet"));
+        let err = export(
+            &source,
+            &sql,
+            target,
+            &Options::default(),
+            threads(),
+            BUDGET,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.class(), err.to_string().as_str()),
+            (
+                ErrorClass::Refused,
+                "cannot export x: WCOL writes Parquet's DATE and TIMESTAMP and no other logical type"
+            ),
+            "{sql}"
+        );
+        assert!(folder.names().is_empty(), "{sql}");
+    }
 }

@@ -33,8 +33,8 @@ use crate::kernels::filter::BatchFilter;
 use crate::kernels::sort::SORT_ROW_BYTES;
 use crate::program::compute::Computed;
 use crate::tasks::finalise::Scopes;
-use crate::tasks::output::{with_computed, OpenError, Output};
-use crate::tasks::row_spill::{self, needs, Needs, RowSpill, Step};
+use crate::tasks::output::{with_computed, OpenError, Output, Sizes};
+use crate::tasks::row_spill::{self, Holding, Needs, RowSpill, Step};
 use crate::tasks::scan::combine::{self, RowHashes};
 use crate::tasks::scan::task::{output_bytes, rows_bytes, ScanTaskError, Written};
 use crate::transport::port_budget::Slots;
@@ -260,9 +260,11 @@ impl JoinTask {
         let output = Output::open(
             &program.output,
             catalog,
-            slot_bytes,
-            batch_rows,
-            JOINED_TEXT_BYTES,
+            Sizes {
+                slot_bytes,
+                batch_rows,
+                string_bytes: JOINED_TEXT_BYTES,
+            },
             None,
         )
         .map_err(|why| match why {
@@ -516,7 +518,13 @@ impl JoinTask {
         };
         let besides = self.spill.held();
         let holds = held.bytes.saturating_add(besides);
-        match needs(holds, besides, self.room.bytes(), self.spill.splits()) {
+        let holding = Holding {
+            held: holds,
+            besides,
+            room: self.room.bytes(),
+            splits: self.spill.splits(),
+        };
+        match holding.needs() {
             Needs::Nothing => {}
             Needs::Room(bytes) => self.room.ask(bytes),
             Needs::RoomOrSpill(bytes) => self.room.ask_or_spill(bytes, 0),

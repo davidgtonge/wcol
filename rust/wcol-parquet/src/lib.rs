@@ -14,10 +14,10 @@ mod bytes;
 pub mod clock;
 pub mod codec;
 pub mod column;
-mod counters;
+pub mod counters;
 pub mod decode;
 pub mod delta;
-mod dispatch;
+pub mod dispatch;
 pub mod encoding;
 pub mod footer;
 pub mod footer_plan;
@@ -28,7 +28,7 @@ pub mod predicate;
 mod scanner;
 pub mod schedule;
 pub mod selection;
-mod state;
+pub mod state;
 #[cfg(feature = "test-support")]
 mod test_support;
 #[cfg(test)]

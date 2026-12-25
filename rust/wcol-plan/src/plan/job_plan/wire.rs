@@ -146,12 +146,11 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
     if !cur.is_empty() {
         return Err("trailing bytes after job plan request".into());
     }
+    // A zero before a hash-reducer override omits it; alone it is refused, as planning refuses
+    // any (`job_config`).
     let min_bytes_per_node = match (min_raw, hash_raw) {
-        (None, None) => None,
-        (Some(0), Some(_)) => None,
-        (Some(0), None) => return Err(bad_input("min_bytes_per_node must be at least 1")),
+        (None, _) | (Some(0), Some(_)) => None,
         (Some(bytes), _) => Some(u64::from(bytes)),
-        (None, Some(_)) => None,
     };
     Ok(PlanRequest {
         max_nodes,

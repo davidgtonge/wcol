@@ -12,16 +12,14 @@ use crate::plan::logical::WcolLogicalPlan;
 #[cfg(feature = "csv")]
 use crate::plan::physical_plan::lower_splits;
 use crate::plan::physical_plan::{
-    lower_to_physical, row_id_column, rows_kept, Merge, ParquetMetadataCatalog,
-    PhysicalPlannerConfig, ScanPlan, Shape, Sink, WcolPhysicalPlan, WINDOW_BUFFERS,
+    lower_to_physical, Merge, ParquetMetadataCatalog, PhysicalPlannerConfig, ScanPlan, Shape, Sink,
+    WcolPhysicalPlan,
 };
 use crate::plan::refusal::refused;
-use crate::plan::refusal::Refusal;
 use crate::plan::result::{
     export_steps, finalize_steps, result_columns, row_export, row_file, row_frames, row_steps,
     window_task_steps,
 };
-use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
 use crate::plan::sql_parser::{
     arrange, break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Names,
     NumberKind, OutputItem, PlanError, Query, SelectItem, TableShape, Written,
@@ -35,20 +33,12 @@ use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::types::{GroupValue, NodeId, Num, Operand};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::reduce::aggregate_class;
-#[cfg(feature = "csv")]
-use wcol_exec::tasks::scan::program::csv;
-use wcol_exec::tasks::scan::program::ingest::IngestGroup;
-use wcol_exec::tasks::scan::program::scanner::{
-    chunk_columns, groups_footer, size_scan, Dictionaries, Reads, ScannerSettings, Unscannable,
-    SCAN_BYTES_LIMIT,
-};
-use wcol_exec::tasks::scan::program::{
-    lent_columns, Keep, RowGroups, RowSend, ScanInput, ScanOutput, ScanProgram, ScanSource,
-};
-use wcol_exec::tasks::scan::task::task_bytes;
-use wcol_exec::transport::port_budget::Slots;
+use wcol_exec::tasks::scan::program::{RowSend, ScanOutput, ScanProgram};
 use wcol_parquet::footer_plan::Leaf;
 use wcol_parquet::Plan;
+
+mod scan_programs;
+pub(crate) use scan_programs::{node_programs, scans_whole, COMBINER_BYTES};
 
 /// One worker slot's scan and the reads the plan expects it to make.
 #[derive(Clone, Debug, PartialEq)]
@@ -338,201 +328,6 @@ pub(crate) fn leaf_columns<'a>(leaves: &'a [Leaf], numbers: &[NumberKind]) -> Ve
         .collect()
 }
 
-/// The planner's fetch settings for a scan of `groups`, as the scanner takes them: its window,
-/// split into a buffer for each column it reads and the reads ahead where the host reads
-/// ahead so ([`PhysicalPlannerConfig::reads_ahead`]), at most [`WINDOW_BUFFERS`].
-fn scan_reads(config: &PhysicalPlannerConfig, groups: &[IngestGroup]) -> Reads {
-    // One buffer asks for no split: the window's own reads.
-    let buffers =
-        (config.reads_ahead).map_or(1, |ahead| chunk_columns(groups).len().saturating_add(ahead));
-    Reads {
-        window: u32::try_from(config.fetch_depth).unwrap_or(u32::MAX),
-        read_bytes: config.max_request_bytes,
-        gap_bytes: config.max_gap_bytes,
-        buffers: buffers.min(WINDOW_BUFFERS) as u32,
-    }
-}
-
-/// The scan of `groups`, holding its dictionaries as `held`, sized from their chunks in at
-/// most `limit` bytes.
-fn size_groups(
-    groups: &[IngestGroup],
-    row_id: Option<u32>,
-    catalog: &[CatalogColumn],
-    reads: Reads,
-    batch_rows: u32,
-    held: Dictionaries,
-    limit: usize,
-) -> Result<ScannerSettings, Unscannable> {
-    let footer = groups_footer(groups, row_id, catalog)?;
-    size_scan(&footer, reads, batch_rows as usize, held, limit)
-}
-
-/// Whether the scanner scans `logical`, a row query, in one pass with room for each page and
-/// dictionary bound: whether one node scanning every row group it reads gets the footer's bounds
-/// within the limit. A plan over more nodes needs no more on any node, and the node holding the row
-/// group that needs the most needs as much. `false` too when the scanner cannot scan it, which
-/// planning the scan reports.
-pub(crate) fn scans_whole(
-    logical: &WcolLogicalPlan,
-    table: &Table<'_>,
-    batch_rows: u32,
-    config: &PhysicalPlannerConfig,
-) -> WcolResult<bool> {
-    let plan = lower_rows(logical, table, 1, config)?;
-    // One pass returns rows, and a rows scan copies its dictionaries.
-    let held = Dictionaries::Copied;
-    let batch_rows = batch_kept(&plan, batch_rows);
-    Ok(plan.scans.values().all(|scan| {
-        let groups = &scan.groups;
-        let reads = scan_reads(config, groups);
-        let sized =
-            |limit| size_groups(groups, None, &table.catalog, reads, batch_rows, held, limit);
-        matches!((sized(SCAN_BYTES_LIMIT), sized(usize::MAX)), (Ok(scan), Ok(bounds)) if scan == bounds)
-    }))
-}
-
-/// The bytes a scan's combiner holds before it sends its groups on. Linear memory never
-/// shrinks, so a flush's peak is the scan's: at 16 MiB, scans combining URLs ran out of memory
-/// beside their pipes.
-pub(crate) const COMBINER_BYTES: u64 = 4 * 1024 * 1024;
-
-/// Rows in the batches of `plan`'s scans, at most `most`: few where a scan ends after a few rows,
-/// all of which pass, as it holds a batch of every column it reads.
-fn batch_kept(plan: &ScanPlan, most: u32) -> u32 {
-    const FEWEST: u64 = 1024;
-    let keep = match &plan.shape {
-        Shape::Rows {
-            windows,
-            sort,
-            limit,
-            ..
-        } if plan.filter.is_empty() => rows_kept(windows, sort, *limit),
-        _ => Keep::All,
-    };
-    match keep {
-        Keep::Any(n) => u32::try_from(n.max(FEWEST)).map_or(most, |rows| rows.min(most)),
-        Keep::All | Keep::Top(_) => most,
-    }
-}
-
-/// The scan task program for `source`, `node`'s scan of `plan`, or why the task cannot run it.
-/// A job it cannot run fails here, before its graph is built. A scanner is sized here
-/// ([`size_scanner`]): its output says how it holds its dictionaries, and the output reads the
-/// source's columns.
-#[allow(clippy::too_many_arguments)]
-fn scan_program(
-    plan: &ScanPlan,
-    node: NodeId,
-    source: ScanSource,
-    computed: &[Computed],
-    catalog: &[CatalogColumn],
-    batch_rows: u32,
-    config: &PhysicalPlannerConfig,
-    memory: Option<usize>,
-) -> WcolResult<ScanProgram> {
-    let lent = lent_columns(source.input.columns(), computed);
-    let output = scan_output(&plan.shape, &lent, computed, catalog, COMBINER_BYTES)?;
-    let batch_rows = batch_kept(plan, batch_rows);
-    let mut program = ScanProgram {
-        batch_rows,
-        catalog: catalog.to_vec(),
-        source,
-        computed: computed.to_vec(),
-        filter: plan.filter.clone(),
-        output,
-    };
-    let scan = match &program.source.input {
-        ScanInput::Parquet(parquet) => size_scanner(&program, &parquet.groups, config, memory),
-        #[cfg(feature = "csv")]
-        ScanInput::Csv(input) => {
-            program.batch_rows = csv::batch_rows(input.columns.len(), batch_rows);
-            Ok(ScannerSettings::default())
-        }
-    };
-    let scan = scan.map_err(|err| {
-        // The planner sized the scan from footers it checked: what is left is what the scanner
-        // cannot scan.
-        WcolError::from(err).context(format_args!("node {}", node.0))
-    })?;
-    if let Some(parquet) = program.source.input.parquet_mut() {
-        parquet.scan = scan;
-    }
-    wcol_exec::tasks::scan::task::check(&program).map_err(Refusal::ScanTask)?;
-    Ok(program)
-}
-
-/// The settings of `program`'s scanner of `groups`: it holds at most [`SCAN_BYTES_LIMIT`], or
-/// less if the scan's floor must fit `memory` ([`fit_scan`]), its read window shrinking with its
-/// limit.
-fn size_scanner(
-    program: &ScanProgram,
-    groups: &[IngestGroup],
-    config: &PhysicalPlannerConfig,
-    memory: Option<usize>,
-) -> Result<ScannerSettings, Unscannable> {
-    let reads = scan_reads(config, groups);
-    let size = |limit: usize| {
-        // At most the window given, so it fits in a u32.
-        let window = (reads.window as usize * limit / SCAN_BYTES_LIMIT).max(1) as u32;
-        size_groups(
-            groups,
-            program.row_id(),
-            &program.catalog,
-            Reads { window, ..reads },
-            program.batch_rows,
-            program.output.dictionaries(),
-            limit,
-        )
-    };
-    let limit = memory.map_or(SCAN_BYTES_LIMIT, |memory| {
-        fit_scan(memory, |limit| {
-            let mut sized = program.clone();
-            sized.source.input.parquet_mut()?.scan = size(limit).ok()?;
-            Some(scan_floor(&sized))
-        })
-    });
-    size(limit)
-}
-
-/// The floor a host reserves for `program` ([`task_bytes`]), or `usize::MAX` if that is past
-/// counting.
-fn scan_floor(program: &ScanProgram) -> usize {
-    // A host reserves a slot for each of the scan's outputs.
-    let outputs = match &program.output {
-        ScanOutput::Combine(combines) => combines.iter().map(|c| c.partitions as usize).sum(),
-        ScanOutput::Rows(_) => 1,
-    };
-    task_bytes(program, Slots::for_ports(0, outputs), outputs).unwrap_or(usize::MAX)
-}
-
-/// The largest scanner limit, in whole MiB up to [`SCAN_BYTES_LIMIT`], at which a scan's
-/// `floor` is within `memory`. A limit the scanner cannot scan within (`None`) counts as
-/// fitting, as a floor only grows with its limit. If none fits, the scanner keeps its own
-/// limit, and the host refuses the floors.
-fn fit_scan(memory: usize, floor: impl Fn(usize) -> Option<usize>) -> usize {
-    const MIB: usize = 1 << 20;
-    let fits = |mib: usize| floor(mib * MIB).is_none_or(|floor| floor <= memory);
-    let most = SCAN_BYTES_LIMIT / MIB;
-    if fits(most) {
-        return SCAN_BYTES_LIMIT;
-    }
-    // `fits(low)` (a limit of nothing scans nothing) and not `fits(high)`.
-    let (mut low, mut high) = (0, most);
-    while high - low > 1 {
-        let mid = low + (high - low) / 2;
-        if fits(mid) {
-            low = mid;
-        } else {
-            high = mid;
-        }
-    }
-    match low {
-        0 => SCAN_BYTES_LIMIT,
-        mib => mib * MIB,
-    }
-}
-
 /// The graph that runs `plan` over `table`: the footer's answer, or its [`scan_graph`].
 /// `columns` are its result columns, which an aggregate export writes.
 fn plan_graph(
@@ -711,95 +506,6 @@ fn merge_steps(
     }
 }
 
-/// The scan program of each node of `plan` over `table`, sized for the scanner.
-pub(crate) fn node_programs(
-    plan: &ScanPlan,
-    table: &Table<'_>,
-    batch_rows: u32,
-    config: &PhysicalPlannerConfig,
-) -> WcolResult<Vec<NodeProgram>> {
-    let objects = table.files.objects();
-    let mut catalog = table.catalog.clone();
-    let row_id = row_id_column(catalog.len()).filter(|column| plan.columns.contains(column));
-    // Computed columns are numbered after the row id, which keeps its place without them.
-    if row_id.is_some() || !plan.computed.is_empty() {
-        catalog.push(row_id_catalog_column());
-    }
-    for column in &plan.computed {
-        let entry = computed_catalog_column(column, &catalog)?;
-        catalog.push(entry);
-    }
-    let computed: Vec<Computed> = row_id
-        .map(|id| Computed {
-            id,
-            expr: ColumnExpr::RowId,
-        })
-        .into_iter()
-        .chain(plan.computed.iter().cloned())
-        .collect();
-    // Uncompressed bytes are the decode work; compressed sizes hide dense string columns. Found
-    // by search, as a footer's chunks are in row group and leaf order: only the scanned chunks
-    // are looked up, where a map of every chunk took most of a small query's plan.
-    let scans = node_scans(&plan.scans, &|source, row_group, leaf| {
-        let Some((_, footer)) = objects.get(usize::from(source)) else {
-            return 0;
-        };
-        footer
-            .chunks
-            .binary_search_by_key(&(row_group, leaf), |chunk| (chunk.row_group, chunk.leaf))
-            .map_or(0, |at| footer.chunks[at].pages.uncompressed)
-    })?;
-    let memory = match plan.shape {
-        Shape::Parts { .. } => config.row_scan_memory(),
-        _ => config
-            .scans_memory
-            .map(|memory| memory / scans.len().max(1)),
-    };
-    scans
-        .into_iter()
-        .map(|scan| {
-            let node = scan.node;
-            let mut own_units = scan.own_units;
-            let source = ScanSource {
-                input: match &table.files {
-                    // Unsized until `scan_program` decides the scan's output.
-                    TableFiles::Parquet(_) => ScanInput::Parquet(RowGroups {
-                        groups: scan.groups,
-                        scan: ScannerSettings::default(),
-                    }),
-                    #[cfg(feature = "csv")]
-                    TableFiles::Csv(csv) => ScanInput::Csv(csv.input(&plan.columns)),
-                },
-                claim_units: scan.claim_units,
-            };
-            let mut program = scan_program(
-                plan, node, source, &computed, &catalog, batch_rows, config, memory,
-            )?;
-            let table_objects = table.metadata.tables.first();
-            top_k_ranges(
-                &mut program,
-                table_objects.map_or(&[], |table| &table.objects),
-            );
-            best_units_first(&mut own_units, &program);
-            // Units are of one object, whose scans share them.
-            let source = program.source.input.source();
-            let work = source
-                .filter(|_| !own_units.is_empty())
-                .map(|source| TaskWork {
-                    group: u32::from(source),
-                    own_units,
-                });
-            Ok(NodeProgram {
-                node,
-                program,
-                request_count: scan.request_count,
-                fetched_bytes: scan.fetched_bytes,
-                work,
-            })
-        })
-        .collect()
-}
-
 /// The footer's answer as `rows` rows, its one or none: aggregate `i`'s value is column `i`, then
 /// the values `computed` from them, as in a finaliser's result row.
 fn footer_rows(values: &[i64], computed: &[GroupValue], rows: usize) -> WcolResult<OwnedWcolBatch> {
@@ -845,9 +551,6 @@ fn footer_rows(values: &[i64], computed: &[GroupValue], rows: usize) -> WcolResu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
-
-    const MIB: usize = 1 << 20;
 
     /// As a finaliser classes it: the query's own arithmetic on its table's values.
     #[test]
@@ -868,58 +571,5 @@ mod tests {
             .expect("an overflow");
         assert_eq!(err.class(), ErrorClass::BadInput);
         assert_eq!(err.as_str(), "Overflow");
-    }
-
-    #[test]
-    fn a_scan_keeps_the_largest_limit_whose_floor_fits() {
-        // A floor of its limit and 10 MiB besides fits 40 MiB at 30.
-        assert_eq!(fit_scan(40 * MIB, |limit| Some(limit + 10 * MIB)), 30 * MIB);
-        // Its own limit, when that fits.
-        assert_eq!(fit_scan(usize::MAX, Some), SCAN_BYTES_LIMIT);
-        // Limits the scanner cannot scan within fit: 20 MiB is the largest of twice its limit.
-        let floor = |limit: usize| (limit >= 5 * MIB).then_some(2 * limit);
-        assert_eq!(fit_scan(40 * MIB, floor), 20 * MIB);
-        // None fits: its own limit, for the host to refuse.
-        assert_eq!(fit_scan(MIB, |limit| Some(limit + MIB)), SCAN_BYTES_LIMIT);
-    }
-
-    /// A scan's window holds `fetch_depth` reads' bytes, split into a buffer for each column it
-    /// reads and the reads ahead: on the native host two reads, on R2 eight.
-    #[test]
-    fn a_scan_splits_its_window_into_a_buffer_a_column_and_its_reads_ahead() {
-        let chunk = |column| IngestGroupChunk {
-            column,
-            offset: 0,
-            codec: 0,
-            length: 1,
-            dict_encoded: false,
-            uncompressed: 1,
-            encodings: None,
-            dictionary_bytes: None,
-            int_range: None,
-        };
-        let window = |columns: u32, fetch_depth, reads_ahead| {
-            let groups = [IngestGroup {
-                source: 0,
-                row_group: 0,
-                rows: 1,
-                chunks: (0..columns).map(chunk).collect(),
-                deleted: Default::default(),
-            }];
-            let config = PhysicalPlannerConfig {
-                fetch_depth,
-                reads_ahead,
-                ..PhysicalPlannerConfig::default()
-            };
-            let reads = scan_reads(&config, &groups);
-            (reads.window, reads.buffers)
-        };
-        // Native: two reads' bytes, in a buffer a column and one ahead.
-        assert_eq!(window(1, 2, Some(1)), (2, 2));
-        assert_eq!(window(3, 2, Some(1)), (2, 4));
-        assert_eq!(window(105, 2, Some(1)), (2, 8));
-        // R2, and a read-back: the window's own reads, unsplit.
-        assert_eq!((window(1, 8, None), window(105, 8, None)), ((8, 1), (8, 1)));
-        assert_eq!(window(105, 2, None), (2, 1));
     }
 }

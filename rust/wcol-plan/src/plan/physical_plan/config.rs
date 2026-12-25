@@ -4,13 +4,15 @@ use super::*;
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::reduce::program::SpillTarget;
 
+/// Two ranges in the same object merge into one request when the gap between them is at most
+/// this many bytes.
+pub(crate) const MAX_GAP_BYTES: u64 = 128 * 1024;
+/// A coalesced request does not grow past this many bytes.
+pub(crate) const MAX_REQUEST_BYTES: u64 = 2 * 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhysicalPlannerConfig {
-    /// Merge two ranges in the same object when the gap between them is at most this many bytes.
-    pub max_gap_bytes: u64,
-    /// Do not grow a coalesced request past this many bytes.
-    pub max_request_bytes: u64,
-    /// A scan's read window, in reads of `max_request_bytes`: what its buffers hold together.
+    /// A scan's read window, in reads of [`MAX_REQUEST_BYTES`]: what its buffers hold together.
     pub fetch_depth: usize,
     /// Where set, a scan's window is split into a buffer for each column it reads and this many
     /// more, its reads ahead, at most [`WINDOW_BUFFERS`] in all; else `fetch_depth` buffers.
@@ -83,8 +85,6 @@ pub struct HashAggregateConfig {
 impl Default for PhysicalPlannerConfig {
     fn default() -> Self {
         Self {
-            max_gap_bytes: 128 * 1024,
-            max_request_bytes: 2 * 1024 * 1024,
             // Scans are bound by R2 request latency, not bytes: eight 2 MiB fetches in
             // flight, and in flight plus resident at most sixteen, cap a node's read
             // buffering at 32 MiB.
@@ -194,26 +194,22 @@ impl PhysicalPlannerConfig {
     }
 
     pub fn validate(&self) -> Result<(), PlanError> {
-        if self.max_request_bytes == 0 {
-            return Err(PlanError::BadConfig);
-        }
-        if self.fetch_depth == 0 {
-            return Err(PlanError::BadConfig);
-        }
-        if self
-            .parquet
-            .is_some_and(|format| format.row_group_rows == 0)
-        {
-            return Err(PlanError::BadConfig);
-        }
-        if self.min_bytes_per_node == 0 || self.max_nodes == 0 {
-            return Err(PlanError::BadConfig);
-        }
-        if self.hash_aggregate.max_reducers == 0
-            || self.hash_aggregate.max_shards == 0
-            || self.hash_aggregate.target_group_bytes == 0
-        {
-            return Err(PlanError::BadConfig);
+        let hash = &self.hash_aggregate;
+        let row_group_rows = self.parquet.map(|format| format.row_group_rows);
+        let zero = [
+            (self.fetch_depth == 0, "fetch_depth"),
+            (row_group_rows == Some(0), "parquet.row_group_rows"),
+            (self.min_bytes_per_node == 0, "min_bytes_per_node"),
+            (self.max_nodes == 0, "max_nodes"),
+            (hash.max_reducers == 0, "hash_aggregate.max_reducers"),
+            (hash.max_shards == 0, "hash_aggregate.max_shards"),
+            (
+                hash.target_group_bytes == 0,
+                "hash_aggregate.target_group_bytes",
+            ),
+        ];
+        if let Some(&(_, setting)) = zero.iter().find(|(is_zero, _)| *is_zero) {
+            return Err(PlanError::BadConfig(BadConfig::Zero(setting)));
         }
         let host_cap = wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32;
         if self.max_nodes > host_cap {
@@ -221,8 +217,8 @@ impl PhysicalPlannerConfig {
                 "max_nodes exceeds per-node input stream limit",
             ));
         }
-        if self.hash_aggregate.max_reducers > host_cap {
-            return Err(PlanError::BadConfig);
+        if hash.max_reducers > host_cap {
+            return Err(PlanError::BadConfig(BadConfig::ReducersPastStreams));
         }
         Ok(())
     }

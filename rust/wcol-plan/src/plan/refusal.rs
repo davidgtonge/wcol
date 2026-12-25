@@ -135,7 +135,7 @@ impl From<physical_plan::PlanError> for WcolError {
             | E::DuplicateColumn { .. }
             | E::InconsistentRows { .. }
             | E::Overflow => ErrorClass::BadInput,
-            E::EmptyNodes | E::DuplicateNode | E::BadConfig | E::RangeSortInvariant(_) => {
+            E::EmptyNodes | E::DuplicateNode | E::BadConfig(_) | E::RangeSortInvariant(_) => {
                 ErrorClass::Bug
             }
         };

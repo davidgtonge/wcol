@@ -25,8 +25,8 @@ pub enum PlanError {
     EmptyNodes,
     #[error("node ids must be unique")]
     DuplicateNode,
-    #[error("max_request_bytes must be positive")]
-    BadConfig,
+    #[error("planner config: {0}")]
+    BadConfig(BadConfig),
     #[error("unknown table {0}")]
     UnknownTable(String),
     #[error("duplicate table {0}")]
@@ -61,6 +61,16 @@ pub enum PlanError {
     RangeSortInvariant(&'static str),
     #[error("overlapping column chunks need a fetch over max_request_bytes")]
     OverlappingChunks,
+}
+
+/// What a [`PhysicalPlannerConfig`] its host made may not hold.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum BadConfig {
+    /// The setting named is 0.
+    #[error("{0} must be positive")]
+    Zero(&'static str),
+    #[error("hash_aggregate.max_reducers exceeds the per-node input stream limit")]
+    ReducersPastStreams,
 }
 
 mod catalog;
@@ -181,7 +191,7 @@ pub fn lower_to_physical(
     let mut units = resolve(logical, metadata)?;
     units.truncate(units_read(logical, &units));
     for unit in units.iter_mut() {
-        unit.weight = unit_cost(&unit.chunks, config);
+        unit.weight = unit_cost(&unit.chunks);
     }
     let plan = place_units(logical, units, metadata, nodes, config)?;
     Ok(WcolPhysicalPlan::Scans(plan))
@@ -278,7 +288,7 @@ fn place_units(
         shape_after(logical, nodes.len(), source_rows, config, metadata)?;
     Ok(ScanPlan {
         shape,
-        scans: scans_by_node(units, config)?,
+        scans: scans_by_node(units)?,
         columns: logical.columns.clone(),
         filter: logical.filter.clone(),
         computed: logical.computed.clone(),

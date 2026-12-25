@@ -5,7 +5,8 @@ use super::{computed_catalog_column, lower_rows, row_id_catalog_column, NodeProg
 use crate::plan::execution_graph::TaskWork;
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
-    row_id_column, rows_kept, PhysicalPlannerConfig, ScanPlan, Shape, WINDOW_BUFFERS,
+    row_id_column, rows_kept, PhysicalPlannerConfig, ScanPlan, Shape, MAX_GAP_BYTES,
+    MAX_REQUEST_BYTES, WINDOW_BUFFERS,
 };
 use crate::plan::refusal::Refusal;
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
@@ -36,8 +37,8 @@ fn scan_reads(config: &PhysicalPlannerConfig, groups: &[IngestGroup]) -> Reads {
         (config.reads_ahead).map_or(1, |ahead| chunk_columns(groups).len().saturating_add(ahead));
     Reads {
         window: u32::try_from(config.fetch_depth).unwrap_or(u32::MAX),
-        read_bytes: config.max_request_bytes,
-        gap_bytes: config.max_gap_bytes,
+        read_bytes: MAX_REQUEST_BYTES,
+        gap_bytes: MAX_GAP_BYTES,
         buffers: buffers.min(WINDOW_BUFFERS) as u32,
     }
 }

@@ -7,6 +7,7 @@ mod config;
 pub mod frames;
 pub mod program;
 mod spill;
+mod step;
 
 pub use config::{
     combiner_config, config, folded, frame_bytes, schema, share_target, task_bytes, SharedTable,
@@ -14,6 +15,7 @@ pub use config::{
 };
 pub(crate) use config::{sized_config, Output};
 pub(crate) use spill::{Next, Spill};
+pub(crate) use step::ReduceAction;
 /// The reducer's config, which [`config`] gives and [`share_target`] sizes, and why one is
 /// refused.
 pub use wcol_aggregate::{Config, ConfigError};
@@ -36,17 +38,18 @@ pub fn encode_program(program: &HashReducerProgram) -> Vec<u8> {
     out
 }
 
-/// One reducer task: the reducer, its spill, and where the pool is in the reducer's protocol.
+/// One reducer task: the reducer, its spill, and where it is in the reducer's protocol
+/// ([`ReduceTask::step`]).
 pub(crate) struct ReduceTask {
     pub(crate) reducer: Reducer,
     pub(crate) spill: Spill,
     /// The next `step`'s event: the answer to the last action, or `Poll` to see the pending
     /// action again.
-    pub(crate) next: Event,
+    next: Event,
     /// The reducer operation the spill's host operation answers.
-    pub(crate) waiting: Option<Op>,
+    waiting: Option<Op>,
     /// Bytes of the pending `Write` already moved.
-    pub(crate) moved: usize,
+    moved: usize,
     pub(crate) finished: bool,
     /// `NeedInput` polls that found no full slot: the reducer was scheduled without work.
     pub(crate) wait_polls: u64,

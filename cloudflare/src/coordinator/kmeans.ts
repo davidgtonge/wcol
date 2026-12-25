@@ -19,7 +19,7 @@ import type { GraphRun } from "./run.ts";
 import type { AttemptReport } from "./attempt-timing.ts";
 import { rememberSlots } from "./slots.ts";
 import { heartbeatMs } from "./renewal.ts";
-import { present } from "../../../src/runtime/error-class.ts";
+import { present, WcolError } from "../../../src/runtime/error-class.ts";
 
 /** The last committed round. `state` is stored as bytes: a JSON number array is 4x larger. */
 type KMeansCheckpoint = {
@@ -38,16 +38,16 @@ export async function runKMeansModel(
   report: AttemptReport,
   coordinatorWasm: WcolStreamWasm,
 ): Promise<GraphRun> {
-  if (prepared.plan.kind !== "model" || prepared.plan.graph.kind !== "graph" || !prepared.graph) throw new Error("invalid model plan");
+  if (prepared.plan.kind !== "model" || prepared.plan.graph.kind !== "graph" || !prepared.graph) throw new WcolError("bug", "invalid model plan");
   const plan = prepared.plan.graph;
   const modelOptions = prepared.plan.options;
   const residentTasks = plan.tasks;
-  if (residentTasks.length === 0) throw new Error("model plan has no resident scan tasks");
+  if (residentTasks.length === 0) throw new WcolError("bug", "model plan has no resident scan tasks");
   const slots = residentTasks.map((task) => task.slot === COORDINATOR_SLOT ? 0 : task.slot);
-  if (new Set(slots).size !== slots.length) throw new Error("model scan tasks share a node slot and cannot own separate resident partitions");
+  if (new Set(slots).size !== slots.length) throw new WcolError("bug", "model scan tasks share a node slot and cannot own separate resident partitions");
   const featureColumns = decodeFeatureNames(plan.resultColumns);
   const dimensions = featureColumns.length;
-  if (dimensions === 0) throw new Error("model query must select at least one feature");
+  if (dimensions === 0) throw new WcolError("bad_input", "model query must select at least one feature");
   const clusters = modelOptions.numClusters;
   const checkpointKey = `graph-job-iterative:${job.jobId}`;
   const saved = await ctx.store.get(checkpointKey) as KMeansCheckpoint | undefined;
@@ -57,7 +57,7 @@ export async function runKMeansModel(
     !Number.isInteger(checkpoint.iteration) || checkpoint.iteration < 0 || checkpoint.iteration > modelOptions.maxIterations ||
     !(checkpoint.state instanceof Uint8Array) || checkpoint.state.byteLength === 0 ||
     !Number.isFinite(checkpoint.inertia) || checkpoint.inertia < 0 || typeof checkpoint.converged !== "boolean"
-  )) throw new Error("stored K-means barrier checkpoint is invalid");
+  )) throw new WcolError("bug", "stored K-means barrier checkpoint is invalid");
   const sessionId = `a${attempt}-${crypto.randomUUID()}`;
   const rpcConcurrency = ctx.settings.dispatchConcurrency;
   const opening = createLimiter(rpcConcurrency);
@@ -182,7 +182,7 @@ export async function runKMeansModel(
           converged: committedConverged,
         };
         const held = await updateAttempt(ctx, job.jobId, committingAttempt, (_record, txn) => txn.put(checkpointKey, committed));
-        if (!held) throw new Error("model barrier attempt was superseded");
+        if (!held) throw new WcolError("retryable", "model barrier attempt was superseded");
       },
     },
   });
@@ -207,18 +207,18 @@ export async function runKMeansModel(
 
 function decodeFeatureNames(bytes: Uint8Array): string[] {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (bytes.byteLength < 4) throw new Error("model plan has no result columns");
+  if (bytes.byteLength < 4) throw new WcolError("bug", "model plan has no result columns");
   let at = 0;
   const count = view.getUint32(at, true); at += 4;
   const names: string[] = [];
   for (let i = 0; i < count; i++) {
-    if (at + 4 > bytes.byteLength) throw new Error("truncated model result columns");
+    if (at + 4 > bytes.byteLength) throw new WcolError("bug", "truncated model result columns");
     const length = view.getUint32(at, true); at += 4;
-    if (at + length + 6 > bytes.byteLength) throw new Error("truncated model result column name");
+    if (at + length + 6 > bytes.byteLength) throw new WcolError("bug", "truncated model result column name");
     names.push(new TextDecoder().decode(bytes.subarray(at, at + length))); at += length;
     // The column id, then how it prints (two bytes).
     at += 4 + 2;
   }
-  if (at !== bytes.byteLength) throw new Error("trailing model result columns bytes");
+  if (at !== bytes.byteLength) throw new WcolError("bug", "trailing model result columns bytes");
   return names;
 }

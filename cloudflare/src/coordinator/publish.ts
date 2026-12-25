@@ -262,7 +262,7 @@ async function complete(
 async function putOnce(bucket: R2OutputBucket, key: string, body: string): Promise<string> {
   if ((await bucket.put(key, body, { onlyIf: { etagDoesNotMatch: "*" } })) != null) return body;
   const existing = await bucket.get(key);
-  if (!existing || existing.body == null) throw new Error(`${key} is missing after a create-once put found it`);
+  if (!existing || existing.body == null) throw new WcolError("retryable", `${key} is missing after a create-once put found it`);
   return existing.text();
 }
 

@@ -46,6 +46,9 @@ const TS_LAYERS: readonly { readonly folder: string; readonly above: readonly st
 /** A static or dynamic import's, or a re-export's, module. */
 const IMPORT = /(?:\bfrom|\bimport)\s*\(?\s*["']([^"']+)["']/g;
 
+/** An error made with no class: `new Error(`, `new RangeError(` and the like, not `new WcolError(`. */
+const PLAIN_ERROR = /\bnew (?!WcolError\b)\w*Error\(/;
+
 /** `wcol-exec`'s modules, lowest first. Its tests may use any of them. */
 const EXEC_MODULES = ["program", "kernels", "transport", "tasks", "stream_pool", "ffi"];
 const TEST_FILE = /(?:^|[/\\])(?:tests|testing|fixtures)(?:\.rs$|[/\\])/;
@@ -100,5 +103,15 @@ describe("architecture (docs/crate-layout.md)", () => {
         }
       }
     }
+  });
+
+  it("classes every error the shipped TypeScript makes (src/runtime/error-class.ts)", () => {
+    const shipped = [...sources(path.join(root, "src")), ...sources(path.join(root, "cloudflare/src"))];
+    const plain = shipped.flatMap((file) => {
+      const name = path.relative(root, file);
+      const lines = fs.readFileSync(file, "utf8").split("\n");
+      return lines.flatMap((line, at) => (PLAIN_ERROR.test(line) ? [`${name}:${at + 1}`] : []));
+    });
+    assert.deepEqual(plain, [], "make it a WcolError, which says what the failure means for the job");
   });
 });

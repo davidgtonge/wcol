@@ -3,6 +3,8 @@
  * Waiters are FIFO. A chunk larger than the pool is an error, not a stall.
  */
 
+import { WcolError } from "../error-class.ts";
+
 export type SharedBytePool = {
   readonly maxBytes: number;
   readonly used: number;
@@ -14,7 +16,7 @@ export type SharedBytePool = {
 };
 
 export function createSharedBytePool(maxBytes: number): SharedBytePool {
-  if (maxBytes < 1) throw new Error("byte pool must be positive");
+  if (maxBytes < 1) throw new WcolError("bug", "byte pool must be positive");
   let used = 0;
   let peakUsed = 0;
   const waiters: Array<() => void> = [];
@@ -26,10 +28,10 @@ export function createSharedBytePool(maxBytes: number): SharedBytePool {
   };
 
   const tryAcquire = (bytes: number): boolean => {
-    if (bytes < 0) throw new Error("byte pool acquire must be non-negative");
+    if (bytes < 0) throw new WcolError("bug", "byte pool acquire must be non-negative");
     if (bytes === 0) return true;
     if (bytes > maxBytes) {
-      throw new Error(`chunk is ${bytes} bytes and the byte pool is ${maxBytes}`);
+      throw new WcolError("bug", `chunk is ${bytes} bytes and the byte pool is ${maxBytes}`);
     }
     if (aborted) throw aborted;
     if (used + bytes > maxBytes) return false;
@@ -60,7 +62,7 @@ export function createSharedBytePool(maxBytes: number): SharedBytePool {
       wake();
     },
     abort(reason?: unknown) {
-      aborted ??= reason ?? new Error("byte pool aborted");
+      aborted ??= reason ?? new WcolError("retryable", "byte pool aborted");
       wake();
     },
   };

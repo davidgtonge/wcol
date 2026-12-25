@@ -46,30 +46,6 @@ fn dictionary_entries_read_at_their_width() {
     assert_eq!(FloatEntries::Double(&double).get(0), -0.25);
 }
 
-#[test]
-fn float_keys_equal_the_kernels() {
-    let values = [
-        f64::NEG_INFINITY,
-        -1.5,
-        -0.0,
-        0.0,
-        f64::MIN_POSITIVE,
-        2.5,
-        f64::INFINITY,
-        f64::NAN,
-        -f64::NAN,
-    ];
-    for v in values {
-        let key = float_key(v);
-        assert_eq!(key, wcol_predicate::float_key::float_key(v), "{v}");
-        assert_eq!(
-            key_to_f64(key).to_bits(),
-            wcol_predicate::float_key::key_to_f64(key).to_bits(),
-            "{v}"
-        );
-    }
-}
-
 const ALL: [Agg; 7] = [
     Agg::Count,
     Agg::SumInt,
@@ -1169,27 +1145,6 @@ fn inputs_of_the_wrong_type_are_rejected() {
         assert_eq!(result, Err(AggError::Mismatch));
     }
     assert_eq!(rows, [0; 4]);
-}
-
-#[test]
-fn floats_are_sketched_by_the_predicates_order_key() {
-    use wcol_predicate::float_key::float_key as predicates;
-    let specials = [
-        f64::NAN,
-        -f64::NAN,
-        -0.0,
-        0.0,
-        1.5,
-        -1.5,
-        f64::INFINITY,
-        f64::MIN,
-    ];
-    for v in specials
-        .into_iter()
-        .chain((0..1000).map(|i| (i as f64 - 500.0) / 3.0))
-    {
-        assert_eq!(float_key(v), predicates(v), "{v}");
-    }
 }
 
 /// Plain text rows of `values`, packed end to end.

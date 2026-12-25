@@ -1,5 +1,6 @@
 import { wasmLastError, wasmMemoryU8 } from "./wasm.ts";
 import { plannerWasm, type WcolStreamWasm } from "./wasm-stream.ts";
+import { WcolError } from "../error-class.ts";
 
 export type KMeansWireConfig = {
   dimensions: number;
@@ -20,7 +21,7 @@ function withWasmInput<const Parts extends readonly Uint8Array[], T>(
   const lengths = parts.map((part) => part.byteLength) as Lengths<Parts>;
   const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
   const ptr = wasm.wcs_alloc(total);
-  if (!ptr) throw new Error("wcs_alloc failed");
+  if (!ptr) throw new WcolError("retryable", "wcs_alloc failed");
   try {
     let at = ptr;
     for (const part of parts) {
@@ -66,13 +67,13 @@ export function prepareResidentKMeans(
     const packed = copyWasmOutput(wasm, outputLength);
     const view = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
     if (packed.byteLength < 12 || new TextDecoder().decode(packed.subarray(0, 4)) !== "WKP1") {
-      throw new Error("invalid K-means preparation response");
+      throw new WcolError("bug", "invalid K-means preparation response");
     }
     const stateLength = view.getUint32(4, true);
     const normalizationLengthAt = 8 + stateLength;
-    if (normalizationLengthAt + 4 > packed.byteLength) throw new Error("truncated K-means preparation response");
+    if (normalizationLengthAt + 4 > packed.byteLength) throw new WcolError("bug", "truncated K-means preparation response");
     const normalizationLength = view.getUint32(normalizationLengthAt, true);
-    if (normalizationLengthAt + 4 + normalizationLength !== packed.byteLength) throw new Error("invalid K-means preparation response length");
+    if (normalizationLengthAt + 4 + normalizationLength !== packed.byteLength) throw new WcolError("bug", "invalid K-means preparation response length");
     return {
       state: packed.slice(8, normalizationLengthAt),
       normalization: packed.slice(normalizationLengthAt + 4),
@@ -82,12 +83,12 @@ export function prepareResidentKMeans(
 
 export function decodeResidentKMeansNormalization(bytes: Uint8Array, dimensions: number): { means: number[]; scales: number[] } {
   if (bytes.byteLength !== 8 + dimensions * 16 || new TextDecoder().decode(bytes.subarray(0, 4)) !== "WKN1") {
-    throw new Error("invalid K-means normalization metadata");
+    throw new WcolError("bug", "invalid K-means normalization metadata");
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (view.getUint32(4, true) !== dimensions) throw new Error("K-means normalization dimensions mismatch");
+  if (view.getUint32(4, true) !== dimensions) throw new WcolError("bug", "K-means normalization dimensions mismatch");
   const values = Array.from({ length: dimensions * 2 }, (_, index) => view.getFloat64(8 + index * 8, true));
-  if (values.some((value) => !Number.isFinite(value))) throw new Error("invalid K-means normalization values");
+  if (values.some((value) => !Number.isFinite(value))) throw new WcolError("bug", "invalid K-means normalization values");
   return { means: values.slice(0, dimensions), scales: values.slice(dimensions) };
 }
 
@@ -134,11 +135,11 @@ export function updateResidentKMeans(
       bytes.byteLength < 17 ||
       new TextDecoder().decode(bytes.subarray(0, 4)) !== "WKR1"
     )
-      throw new Error("invalid K-means update response");
+      throw new WcolError("bug", "invalid K-means update response");
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const stateLength = view.getUint32(5, true);
     if (bytes.byteLength !== 17 + stateLength)
-      throw new Error("invalid K-means update state length");
+      throw new WcolError("bug", "invalid K-means update state length");
     return {
       state: bytes.slice(9, 9 + stateLength),
       converged: bytes[4] === 1,
@@ -158,7 +159,7 @@ export function residentKMeansCentroids(
     if (!outputLength) throw wasmLastError(wasm, "K-means artifact serialization failed");
     const artifact = JSON.parse(new TextDecoder().decode(copyWasmOutput(wasm, outputLength))) as { centroids?: unknown };
     if (!Array.isArray(artifact.centroids) || !artifact.centroids.every((value) => typeof value === "number" && Number.isFinite(value))) {
-      throw new Error("invalid K-means centroid artifact");
+      throw new WcolError("bug", "invalid K-means centroid artifact");
     }
     return artifact.centroids as number[];
   });

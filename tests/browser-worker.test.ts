@@ -57,7 +57,7 @@ async function query(id: number, sql = "SELECT COUNT(*) FROM hits", memoryBytes?
 }
 
 test("a query after a failed Wasm download downloads it again", async () => {
-  assert.deepEqual(await query(1), { kind: "error", id: 1, error: "Failed to fetch" });
+  assert.deepEqual(await query(1), { kind: "error", id: 1, error: "Failed to fetch", errorClass: "retryable" });
   online = true;
   const second = await query(2);
   assert.ok(second.kind === "answer", JSON.stringify(second));

@@ -1,5 +1,6 @@
+use super::row_key::fold;
 use super::*;
-use crate::pack::MAX_FIXED;
+use crate::pack::{CANONICAL, MAX_FIXED};
 use crate::testutil::spec;
 use crate::{ConfigError, Invalid};
 

@@ -38,8 +38,8 @@ jobs:
       # Includes the memory-plateau harness (`--features memory-plateau`).
       - name: Tests
         run: npm run test:rust
-      # The Python extension's own unit tests, which link Python and so are left out above. The
-      # Python package's workflow runs them too, but only when its own files change.
+      # The Python extension's own unit tests, which link Python and so are left out above: what
+      # the extension decides without Python, tested where it is decided.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'

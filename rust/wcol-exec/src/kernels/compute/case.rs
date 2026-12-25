@@ -279,9 +279,14 @@ impl Text {
             Entries::Bytes(ends, _) => ends.last().map_or(0, |&end| end as usize),
             _ => 0,
         };
-        let (entries, bytes) = parts().fold((0, 0), |(n, len), e| (n + e.len(), len + used(e)));
+        // Summed as `u64`: values may name one dictionary, so where `usize` is 32 bits their
+        // lengths would wrap before they were refused.
+        let (entries, bytes) = parts().fold((0u64, 0u64), |(n, len), e| {
+            (n + e.len() as u64, len + used(e) as u64)
+        });
         text_end(entries.max(bytes), "a CASE's dictionary past 4 GiB")?;
-        let (mut all_ends, mut all) = (Vec::with_capacity(entries), Vec::with_capacity(bytes));
+        let mut all_ends = Vec::with_capacity(entries as usize);
+        let mut all = Vec::with_capacity(bytes as usize);
         for at in 0..count {
             let part = dictionary(at).ok_or("a CASE value that is not a dictionary")?;
             let Entries::Bytes(ends, from) = part.as_entries() else {
@@ -322,15 +327,18 @@ pub(super) fn kept_rows(mask: &mut Vec<u32>, selected: Option<&[u32]>, rows: usi
 
 /// Each row's length in `offsets`, after its leading 0, summed into its end, and `bytes` the
 /// room for them all, of their length ([`make_room`]); or the bytes in all, past `most`.
-pub(super) fn summed(offsets: &mut [u32], bytes: &mut Vec<u8>, most: usize) -> Result<(), usize> {
-    let mut end = 0usize;
+/// Summed as `u64`: rows may name one value, so where `usize` is 32 bits their lengths would
+/// wrap before they were refused.
+pub(super) fn summed(offsets: &mut [u32], bytes: &mut Vec<u8>, most: usize) -> Result<(), u64> {
+    let mut end = 0u64;
     for offset in &mut offsets[1..] {
-        end += *offset as usize;
+        end += u64::from(*offset);
         *offset = end as u32;
     }
-    if end > most || u32::try_from(end).is_err() {
+    if end > most as u64 || u32::try_from(end).is_err() {
         return Err(end);
     }
+    let end = end as usize;
     make_room(bytes, end);
     bytes.resize(end, 0);
     Ok(())

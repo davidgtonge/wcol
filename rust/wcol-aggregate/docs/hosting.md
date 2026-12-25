@@ -7,6 +7,14 @@ refused, and a job names its host instead (`"host": "v2"`, `CLICKBENCH_HOST=v2`)
 runs reducer v2 or fails planning; it never hands a job's reducers to the engine (decision 2
 below no longer holds).
 
+Names here are of their time. "v2" is this crate's `Reducer`: the crate was `wcol-reducer-v2`
+and is now `wcol-aggregate`, and `wcol-engine` is now `wcol-exec` (`reducer_v2::config` is
+`wcol-exec/src/tasks/reduce/config.rs`). The engine's own reducer (`AggregateOp`) has since been
+removed, so every hash reducer is this one and decision 6 no longer holds: no other reducer is
+left to keep. `groupSpill` is still a planner hint (`wcol-plan/src/plan/job.rs`); with it off
+the planner gives a reducer no spill target and may refuse a plan whose groups do not fit its
+reducers.
+
 ## Why
 
 Nothing outside this crate runs v2. Every hash reducer runs the engine's `AggregateOp`
@@ -141,7 +149,7 @@ read-ahead learns to serve reads of varying length (decision 7).
 5. **A rank whose buffer is large is dropped by the planner.** As decision 3 of
    `limit-and-rank.md` says: when the rank's counts and keys (`Reducer::rank_bytes`) exceed
    1 MiB, the planner gives v2 no rank; the finalizer cuts the same rows from more groups.
-6. **v2 needs spill on.** With `groupSpill: false` the engine fails at its hard budget; v2
+6. **v2 needs spill on.** (No longer holds: see the note at the top.) With `groupSpill: false` the engine fails at its hard budget; v2
    would need a "never spill" mode. The default is spill on, so the planner simply keeps the
    engine's reducer when spill is off.
 7. **The JavaScript host stays; its run read-ahead serves any read inside the chunk ahead.**

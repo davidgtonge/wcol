@@ -11,7 +11,7 @@ pub mod date;
 pub mod dictionary_frame;
 pub mod error;
 pub mod mask;
-pub mod projection;
+mod projection;
 pub mod wcs;
 pub mod wcs_frame;
 mod wcs_projection;
@@ -25,7 +25,6 @@ pub use batch::{
     OwnedColumn, OwnedData, OwnedWcolBatch, WcolBatch, WcolColumn,
 };
 pub use mask::SelectionMask;
-pub use wcs_projection::owned_batch_from_projection_body_with_dicts;
 pub use wcs_row_stream::{
     RowBatchWcsEgress, RowBatchWcsIngress, RowFrameForward, DECODED_PER_FRAME_BYTE,
 };

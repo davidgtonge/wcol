@@ -22,8 +22,8 @@ fn large_batch_splits_on_row_boundaries_and_round_trips() {
     while off + crate::wcs::WCS_HEADER_BYTES <= wire.len() {
         let payload = u32::from_le_bytes(wire[off + 8..off + 12].try_into().unwrap()) as usize;
         assert!(
-            payload <= MAX_WCS_PAYLOAD,
-            "payload {payload} exceeds {MAX_WCS_PAYLOAD}"
+            payload <= WCS_MAX_PAYLOAD,
+            "payload {payload} exceeds {WCS_MAX_PAYLOAD}"
         );
         if wire[off + 5] == FRAME_DATA_BATCH {
             data_frames += 1;
@@ -82,13 +82,13 @@ fn composite_key_columns_round_trip() {
 #[test]
 fn single_row_over_the_frame_limit_is_rejected() {
     let mut batch = OwnedWcolBatch::empty();
-    let bytes = vec![b'a'; MAX_WCS_PAYLOAD];
+    let bytes = vec![b'a'; WCS_MAX_PAYLOAD];
     batch.push_utf8_column(0, vec![0, bytes.len() as u32], bytes, vec![1]);
     batch.set_row_count(1).unwrap();
     let err = RowBatchWcsEgress::new()
         .push_batch(batch.clone())
         .unwrap_err();
-    let budget = MAX_WCS_PAYLOAD - DATA_BATCH_PREFIX;
+    let budget = WCS_MAX_PAYLOAD - DATA_BATCH_PREFIX;
     let limit = format!("more than the {budget} WCOL can send in one frame");
     assert!(err.as_str().contains(&limit), "{}", err.as_str());
 }
@@ -107,7 +107,7 @@ fn a_dictionary_goes_as_frames_each_written_into_its_slot() {
     egress.push_batch(batch.clone()).unwrap();
     let header = crate::wcs::WCS_HEADER_BYTES;
     assert!(egress.has_pending_output());
-    let mut slot = vec![0u8; header + MAX_WCS_PAYLOAD];
+    let mut slot = vec![0u8; header + WCS_MAX_PAYLOAD];
     let first = egress.poll_write(&mut slot).unwrap();
     assert!(first > header, "first frame {first} bytes");
     let rest = egress.drain_to_vec().unwrap();
@@ -117,7 +117,7 @@ fn a_dictionary_goes_as_frames_each_written_into_its_slot() {
 
 #[test]
 fn oversized_dictionary_entry_fails_before_a_frame_is_queued() {
-    let huge = vec![b'x'; MAX_WCS_PAYLOAD];
+    let huge = vec![b'x'; WCS_MAX_PAYLOAD];
     let dict = dict_bytes(0, 1, &[&huge]);
     let mut batch = OwnedWcolBatch::empty();
     batch.push_dict_id_column(1, vec![0], vec![1], dict);
@@ -133,7 +133,7 @@ fn oversized_dictionary_entry_fails_before_a_frame_is_queued() {
 
 #[test]
 fn later_oversized_dictionary_entry_keeps_failing() {
-    let huge = vec![b'y'; MAX_WCS_PAYLOAD];
+    let huge = vec![b'y'; WCS_MAX_PAYLOAD];
     let dict = dict_bytes(0, 1, &[b"ok", &huge]);
     let mut batch = OwnedWcolBatch::empty();
     batch.push_dict_id_column(1, vec![0, 0], vec![1, 1], dict);
@@ -158,7 +158,7 @@ fn high_cardinality_streams_bound_frames_and_retain_dictionaries() {
     const STREAMS: usize = 100;
     const ENTRIES: usize = 2_500;
     let header = crate::wcs::WCS_HEADER_BYTES;
-    let frame_cap = header + MAX_WCS_PAYLOAD;
+    let frame_cap = header + WCS_MAX_PAYLOAD;
     let mut egresses = Vec::with_capacity(STREAMS);
     let mut peak_frame = 0usize;
     for stream in 0..STREAMS {

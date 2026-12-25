@@ -11,10 +11,10 @@ use wcol_exec::tasks::scan::program::{Keep, TopK};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
     /// An export with no aggregate, order or limit: each scan writes its own Parquet part of the
-    /// rows it keeps, projected to `project`. Each part's files split by `partition_columns`
-    /// (output ordinals); the host keeps one object open per distinct value of them.
+    /// rows it keeps, of the plan's result columns. Each part's files split by
+    /// `partition_columns` (output ordinals); the host keeps one object open per distinct value
+    /// of them.
     Parts {
-        project: Option<Vec<u32>>,
         format: ExportFormat,
         partition_columns: Vec<u32>,
     },
@@ -454,7 +454,6 @@ pub(super) fn plan_shape(
     };
     if !ordered(plan) {
         return Ok(Shape::Parts {
-            project,
             format,
             partition_columns: config.partition_columns.clone(),
         });

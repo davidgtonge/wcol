@@ -7,7 +7,8 @@ use crate::schema::{Keys, Schema};
 use crate::stream::{StreamState, HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 use crate::table::{self, Part, TableSize};
 use crate::{
-    agg, frame, group_sizes, Config, ConfigError, Cut, Dims, Emit, Invalid, Rank, Reducer,
+    agg, frame, group_sizes, run, spill, Config, ConfigError, Cut, Dims, Emit, Invalid, Rank,
+    Reducer,
 };
 
 /// The old buffer a growth or a widening holds beside its new one, at its largest. Buffers
@@ -235,4 +236,60 @@ pub(super) fn written_at(config: &Config) -> Result<Box<[usize]>, ConfigError> {
         Some(emit) => at.extend(emit.at.iter().filter_map(|&j| starts.clone().nth(j))),
     }
     Ok(at.into_boxed_slice())
+}
+
+impl Reducer {
+    /// The most bytes a reducer of `config` holds, however many times it spills: its table grown
+    /// to the config's size, what it allocates to spill ([`Reducer::spill_bytes`]), the blocks
+    /// it keeps in memory or its table past that size ([`Config::block_memory`]), and the
+    /// old buffer a part holds while it
+    /// grows. A host whose buffers cut frames adds [`MAX_FRAME`] an input, a stream's carry for a
+    /// cut frame, which one that lends whole frames never allocates ([`crate::stream`]). Fails
+    /// exactly as [`Reducer::new`] would before it allocates: a host can check a config against
+    /// its memory budget without allocating.
+    pub fn bytes_for(config: &Config) -> Result<usize, ConfigError> {
+        let d = dims(config)?;
+        let held = bytes(config, &d, d.most_held, growth_bytes(config)?)?;
+        add(held, config.block_memory)
+    }
+
+    /// What a reducer of `config` needs to make progress, spilling included: [`bytes_for`]'s
+    /// buffers, but its table at the size it opens with, every column of its states at its
+    /// widest so that it holds any row. Each growth past it is granted ([`crate::Action::Grow`]), so a
+    /// host that grants every one holds at most [`bytes_for`].
+    ///
+    /// [`bytes_for`]: Reducer::bytes_for
+    pub fn floor_bytes(config: &Config) -> Result<usize, ConfigError> {
+        let d = dims(config)?;
+        bytes(config, &d, floor_held(config)?, 0)
+    }
+
+    /// The bytes a reducer of `config` allocates only once it spills, within
+    /// [`Reducer::floor_bytes`]: its spill block, its read buffer, its LZ4 buffers and the
+    /// encoder's table, and the list of the partitions its spills write, at its most.
+    pub fn spill_bytes(config: &Config) -> Result<usize, ConfigError> {
+        let partitions = spill::most_partitions(&config.schema);
+        let room = spill::room(config);
+        let lz4 = add(add(run::zip_bytes(room), room)?, run::LZ4_TABLE)?;
+        add(
+            add(mul(2, config.io_bytes)?, lz4)?,
+            mul(partitions, size_of::<spill::Partition>())?,
+        )
+    }
+
+    /// The old buffer a growth or a widening of `config`'s table holds beside its new one, at
+    /// its largest: within [`Reducer::bytes_for`], held only while the table moves.
+    pub fn growth_bytes(config: &Config) -> Result<usize, ConfigError> {
+        growth_bytes(config)
+    }
+
+    /// The bytes the rank of `config`'s LIMIT holds, within [`Reducer::bytes_for`] and
+    /// [`Reducer::floor_bytes`] alike: `keep` counts to cut the table's groups ([`crate::rank`]). 0
+    /// without a cut.
+    pub fn rank_bytes(config: &Config) -> Result<usize, ConfigError> {
+        match dims(config)?.rank {
+            Some(cut) => mul(cut.keep, size_of::<u64>()),
+            None => Ok(0),
+        }
+    }
 }

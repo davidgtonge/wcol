@@ -48,7 +48,6 @@ fn partition_by_sinks_on_each_scan_node() {
     assert_eq!(
         plan.shape,
         Shape::Parts {
-            project: None,
             format: ExportFormat::plain(1024),
             partition_columns: vec![0],
         }

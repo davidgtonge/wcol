@@ -400,15 +400,13 @@ fn aggregate_shape(
     let group_by = &aggregate.group_by;
     let whole = |by: Partitioning| by.partial_keys(group_by) == HashKeys::Groups;
     let many = |by: Partitioning| many_groups(group_by, by.partitions, metadata, rows.source);
-    let shards = config.sink.format().is_some()
-        && !ordered(plan)
-        && match aggregate.keep {
-            None => exchange(Writers::EachPartition)?.is_none_or(whole),
-            Some(_) => hash.max_shards > 1 && exchange(Writers::One)?.is_some_and(many),
-        };
-    let writers = match shards {
-        true => Writers::EachPartition,
-        false => Writers::One,
+    let writers = match aggregate.keep {
+        _ if config.sink.format().is_none() || ordered(plan) => Writers::One,
+        None if exchange(Writers::EachPartition)?.is_none_or(whole) => Writers::EachPartition,
+        Some(_) if hash.max_shards > 1 && exchange(Writers::One)?.is_some_and(many) => {
+            Writers::EachPartition
+        }
+        _ => Writers::One,
     };
     let merge = Merge {
         aggregate: aggregate.clone(),

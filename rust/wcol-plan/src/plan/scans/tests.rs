@@ -272,7 +272,7 @@ fn output(shape: &Shape) -> ScanOutput {
     let catalog = [0, 1].map(|column| CatalogColumn {
         name: format!("c{column}"),
         kind: ColumnKind::Number,
-        physical: INT64,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
         max_def: 0,
@@ -427,7 +427,7 @@ fn rows_go_where_the_plan_sends_them() {
             columns: vec![ExportColumn {
                 name: "written".into(),
                 optional: false,
-                physical: INT64,
+                physical: PhysicalType::Int64,
                 type_length: 0,
                 logical: Logical::None,
                 field_id: None,

@@ -168,14 +168,14 @@ mod tests {
     use super::*;
     use crate::plan::sql_parser::{break_ties_at_limit, parse_sql_v0, plan_query, Column};
     use wcol_data::catalog::ColumnKind;
+    use wcol_data::catalog::PhysicalType;
     use wcol_exec::program::types::KeyOrder;
-    use wcol_parquet::physical_type::{BYTE_ARRAY, INT32};
 
     /// `ClientIP` (an INT32 of `ip`'s range) and `URL`, planned as a query is.
     fn derived(sql: &str, ip: Option<(i64, i64)>) -> (WcolLogicalPlan, Vec<OutputItem>) {
         let columns = [
-            ("ClientIP", ColumnKind::Number, INT32),
-            ("URL", ColumnKind::Text, BYTE_ARRAY),
+            ("ClientIP", ColumnKind::Number, PhysicalType::Int32),
+            ("URL", ColumnKind::Text, PhysicalType::ByteArray),
         ];
         let table: Vec<Column> = (columns.iter())
             .map(|&(name, kind, _)| Column {

@@ -1,6 +1,6 @@
 use super::*;
 use wcol_data::catalog::ColumnKind;
-use wcol_parquet::physical_type::{PhysicalType, BYTE_ARRAY, INT32, INT64};
+use wcol_data::catalog::PhysicalType;
 
 fn held(physical: PhysicalType, logical: Logical) -> CatalogColumn {
     CatalogColumn {
@@ -29,18 +29,42 @@ fn a_row_export_types_a_column_as_it_prints() {
     };
     let cases = [
         // Computed: a DATE narrows to the INT32 Parquet stores one in.
-        ((INT64, Logical::None), Print::Date, (INT32, Logical::Date)),
-        ((INT64, Logical::None), print(millis), (INT64, millis)),
-        ((INT64, Logical::None), Print::Plain, (INT64, Logical::None)),
-        // Scanned: as the file types it, a text's annotation and a DECIMAL's digits kept.
-        ((INT32, Logical::Date), Print::Date, (INT32, Logical::Date)),
-        ((INT64, millis), print(millis), (INT64, millis)),
         (
-            (BYTE_ARRAY, Logical::String),
-            Print::Plain,
-            (BYTE_ARRAY, Logical::String),
+            (PhysicalType::Int64, Logical::None),
+            Print::Date,
+            (PhysicalType::Int32, Logical::Date),
         ),
-        ((INT32, decimal), print(decimal), (INT32, decimal)),
+        (
+            (PhysicalType::Int64, Logical::None),
+            print(millis),
+            (PhysicalType::Int64, millis),
+        ),
+        (
+            (PhysicalType::Int64, Logical::None),
+            Print::Plain,
+            (PhysicalType::Int64, Logical::None),
+        ),
+        // Scanned: as the file types it, a text's annotation and a DECIMAL's digits kept.
+        (
+            (PhysicalType::Int32, Logical::Date),
+            Print::Date,
+            (PhysicalType::Int32, Logical::Date),
+        ),
+        (
+            (PhysicalType::Int64, millis),
+            print(millis),
+            (PhysicalType::Int64, millis),
+        ),
+        (
+            (PhysicalType::ByteArray, Logical::String),
+            Print::Plain,
+            (PhysicalType::ByteArray, Logical::String),
+        ),
+        (
+            (PhysicalType::Int32, decimal),
+            print(decimal),
+            (PhysicalType::Int32, decimal),
+        ),
     ];
     for ((physical, logical), print, typed) in cases {
         let result = ResultColumn {

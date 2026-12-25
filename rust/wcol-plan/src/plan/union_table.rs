@@ -6,14 +6,12 @@ use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::refusal::{bad_input, refused};
 use crate::plan::sql_parser::{Expr, Ident, Query};
 use wcol_data::catalog::Logical;
+use wcol_data::catalog::PhysicalType;
 use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
 use wcol_exec::tasks::join::JoinProgram;
 use wcol_exec::tasks::scan::program::{RowSend, Rows, ScanOutput, ScanProgram};
-use wcol_parquet::physical_type::{
-    is_float, is_integer, PhysicalType, DOUBLE, FIXED_LEN_BYTE_ARRAY, INT64,
-};
 
 /// The columns of the table written by operands that would each write `operands`' columns alone,
 /// each beside how its values print, which is what they mean.
@@ -39,14 +37,14 @@ fn union_column(
     ((table, print), (operand, own)): (&(ExportColumn, Print), &(ExportColumn, Print)),
 ) -> WcolResult<(ExportColumn, Print)> {
     let both = |is: fn(PhysicalType) -> bool| is(table.physical) && is(operand.physical);
-    let number = |physical| is_integer(physical) || is_float(physical);
+    let number = |physical| PhysicalType::is_integer(physical) || PhysicalType::is_float(physical);
     // Only a fixed-length type has a length.
-    let lengths =
-        table.physical != FIXED_LEN_BYTE_ARRAY || table.type_length == operand.type_length;
+    let lengths = table.physical != PhysicalType::FixedLenByteArray
+        || table.type_length == operand.type_length;
     let physical = match print == own {
         true if table.physical == operand.physical && lengths => table.physical,
-        true if both(is_integer) => INT64,
-        true if *print == Print::Plain && both(number) => DOUBLE,
+        true if both(PhysicalType::is_integer) => PhysicalType::Int64,
+        true if *print == Print::Plain && both(number) => PhysicalType::Double,
         _ => {
             return Err(refused(format!(
                 "a set operation of two types in column {}",
@@ -74,7 +72,7 @@ pub(crate) fn cast_floats(
     table: &[(ExportColumn, Print)],
 ) -> WcolResult<()> {
     let cast = |((own, _), (table, _)): (&(ExportColumn, Print), &(ExportColumn, Print))| {
-        is_integer(own.physical) && is_float(table.physical)
+        PhysicalType::is_integer(own.physical) && PhysicalType::is_float(table.physical)
     };
     let casts: Vec<bool> = own.iter().zip(table).map(cast).collect();
     if !casts.contains(&true) {
@@ -124,7 +122,6 @@ mod tests {
     use super::*;
     use wcol_data::catalog::TimeUnit;
     use wcol_data::error::ErrorClass;
-    use wcol_parquet::physical_type::{BYTE_ARRAY, INT32};
 
     fn column(name: &str, physical: PhysicalType, optional: bool) -> (ExportColumn, Print) {
         let column = ExportColumn {
@@ -151,20 +148,20 @@ mod tests {
     #[test]
     fn a_table_holds_the_values_of_every_operand() {
         let first = [
-            column("a", INT32, false),
-            column("b", INT64, false),
-            column("c", BYTE_ARRAY, false),
+            column("a", PhysicalType::Int32, false),
+            column("b", PhysicalType::Int64, false),
+            column("c", PhysicalType::ByteArray, false),
         ];
         // A scanned column's length is -1 where its type has none.
         let second = [
-            column("x", INT64, false),
-            column("y", DOUBLE, true),
-            of_length(column("z", BYTE_ARRAY, true), -1),
+            column("x", PhysicalType::Int64, false),
+            column("y", PhysicalType::Double, true),
+            of_length(column("z", PhysicalType::ByteArray, true), -1),
         ];
         let expected = [
-            column("a", INT64, false),
-            column("b", DOUBLE, true),
-            column("c", BYTE_ARRAY, true),
+            column("a", PhysicalType::Int64, false),
+            column("b", PhysicalType::Double, true),
+            column("c", PhysicalType::ByteArray, true),
         ];
         let table = union_columns(&[first.to_vec(), second.to_vec()]).unwrap();
         assert_eq!(table, expected);
@@ -177,22 +174,22 @@ mod tests {
             unit: TimeUnit::Seconds,
             utc: false,
         };
-        let day = printed(INT32, Print::Date);
-        let fixed = |length| of_length(column("f", FIXED_LEN_BYTE_ARRAY, false), length);
-        let number = column("n", INT32, false);
-        let text = column("t", BYTE_ARRAY, false);
+        let day = printed(PhysicalType::Int32, Print::Date);
+        let fixed = |length| of_length(column("f", PhysicalType::FixedLenByteArray, false), length);
+        let number = column("n", PhysicalType::Int32, false);
+        let text = column("t", PhysicalType::ByteArray, false);
         for (one, other) in [
             (&number, &text),
             (&number, &day),
             (&day, &text),
-            (&day, &printed(INT64, seconds)),
+            (&day, &printed(PhysicalType::Int64, seconds)),
             (&fixed(2), &fixed(4)),
         ] {
             let error = union_columns(&[vec![one.clone()], vec![other.clone()]]).unwrap_err();
             assert_eq!(error.class(), ErrorClass::Refused, "{error}");
         }
         // Days a scan computed are wider than those a file stores.
-        let computed = printed(INT64, Print::Date);
+        let computed = printed(PhysicalType::Int64, Print::Date);
         let table = union_columns(&[vec![day.clone()], vec![computed.clone()]]).unwrap();
         assert_eq!(table, [computed]);
         let error = union_columns(&[vec![number.clone()], vec![number, text]]).unwrap_err();

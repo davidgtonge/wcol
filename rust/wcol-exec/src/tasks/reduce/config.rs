@@ -18,8 +18,8 @@ use crate::program::types::{check_aggregates, AggKind};
 use crate::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::RunParts;
+use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
-use wcol_parquet::physical_type::{is_float, INT32};
 
 /// Bytes per spill write and per segment read.
 const IO_BYTES: usize = 256 * 1024;
@@ -380,7 +380,7 @@ pub fn schema(
     };
     // A hashed value, the only key part, is an integer, as the scans key it.
     let string_keys = mask(&|c| c.kind == ColumnKind::Text && !hashed);
-    let float_keys = mask(&|c| c.kind == ColumnKind::Number && is_float(c.physical));
+    let float_keys = mask(&|c| c.kind == ColumnKind::Number && PhysicalType::is_float(c.physical));
     let specs = aggregates
         .iter()
         .map(|agg| {
@@ -388,7 +388,7 @@ pub fn schema(
             let id = || agg.column.ok_or(Unsupported::Invalid("no column".into()));
             let numeric = |int: Agg, float: Agg| match column(id()?)? {
                 c if c.kind != ColumnKind::Number => Err(Unsupported::NotANumber(id()?)),
-                c if is_float(c.physical) => Ok(float),
+                c if PhysicalType::is_float(c.physical) => Ok(float),
                 _ => Ok(int),
             };
             let extreme = |int: Agg, float: Agg, text: Agg| match column(id()?)?.kind {
@@ -430,7 +430,7 @@ fn proofs(keys: &[&CatalogColumn], aggregates: &[AggExpr], catalog: &[CatalogCol
     let key_widths = keys
         .iter()
         .map(|c| match c.physical {
-            INT32 => 4,
+            PhysicalType::Int32 => 4,
             _ => 8,
         })
         .collect();

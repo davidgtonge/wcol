@@ -462,7 +462,111 @@ pub fn task_kind(program: &TaskProgram) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use compact_parquet_thrift::{SliceSink, WireType, Writer};
+
     use super::*;
+
+    /// A file of `tail`'s bytes after the magic a Parquet file starts with.
+    fn file_ending(tail: &[u8]) -> File {
+        let mut file = temp_file().unwrap();
+        file.write_all(&[b"PAR1", tail].concat()).unwrap();
+        file
+    }
+
+    /// A Parquet file of `metadata`, with no pages.
+    fn file_of(metadata: &[u8]) -> File {
+        let len = (metadata.len() as u32).to_le_bytes();
+        file_ending(&[metadata, &len, b"PAR1"].concat())
+    }
+
+    /// The metadata of a file of one column, whose one chunk is in another file.
+    fn chunk_elsewhere() -> Vec<u8> {
+        let mut buffer = [0u8; 256];
+        let mut w = Writer::new(SliceSink::new(&mut buffer));
+        w.structure(|w| {
+            w.field_i32(1, 2)?;
+            w.field_header(2, WireType::List)?;
+            w.list_header(WireType::Struct, 2)?;
+            w.structure(|w| {
+                w.field_binary(4, b"schema")?;
+                w.field_i32(5, 1)
+            })?;
+            w.structure(|w| {
+                w.field_i32(1, 2)?;
+                w.field_i32(3, 0)?;
+                w.field_binary(4, b"id")
+            })?;
+            w.field_i64(3, 1)?;
+            w.field_header(4, WireType::List)?;
+            w.list_header(WireType::Struct, 1)?;
+            w.structure(|w| {
+                w.field_header(1, WireType::List)?;
+                w.list_header(WireType::Struct, 1)?;
+                w.structure(|w| {
+                    w.field_binary(1, b"other.parquet")?;
+                    w.field_i64(2, 0)
+                })?;
+                w.field_i64(2, 0)?;
+                w.field_i64(3, 1)
+            })
+        })
+        .unwrap();
+        w.into_inner().as_written().to_vec()
+    }
+
+    fn classed<T>(failed: WcolResult<T>) -> (ErrorClass, String) {
+        let why = failed.err().expect("a failure");
+        (why.class(), why.to_string())
+    }
+
+    fn table(file: &File) -> WcolResult<TableFile> {
+        table_file(Path::new("x.parquet"), file)
+    }
+
+    #[test]
+    fn a_file_that_is_not_parquet_is_bad_input() {
+        let bad = (ErrorClass::BadInput, "not a Parquet file".to_string());
+        let trailer = |len: u32, magic: &[u8; 4]| [len.to_le_bytes(), *magic].concat();
+        let files = [
+            file_ending(b""),
+            file_ending(b"some words, and no trailer"),
+            file_ending(&trailer(0, b"PAR2")),
+            // A footer longer than the file, and one that would hold the file's first magic.
+            file_ending(&trailer(100, b"PAR1")),
+            file_ending(&trailer(1, b"PAR1")),
+        ];
+        for (at, file) in files.iter().enumerate() {
+            assert_eq!(classed(table(file)), bad, "file {at}");
+            assert_eq!(classed(footer_counts(file)), bad, "file {at}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_footer_is_bad_input() {
+        let file = file_of(&[0xff; 16]);
+        let (class, why) = classed(table(&file));
+        assert_eq!(class, ErrorClass::BadInput, "{why}");
+        assert!(why.starts_with("Thrift("), "{why}");
+        let (class, why) = classed(footer_counts(&file));
+        assert_eq!(class, ErrorClass::BadInput, "{why}");
+        assert!(why.starts_with("footer: "), "{why}");
+    }
+
+    #[test]
+    fn chunks_in_another_file_are_refused() {
+        let refused = (ErrorClass::Refused, "Footer(ExternalFile)".to_string());
+        assert_eq!(classed(table(&file_of(&chunk_elsewhere()))), refused);
+    }
+
+    /// A folder opens as a file on Unix, and no read of it succeeds.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_that_fails_is_retryable() {
+        let folder = File::open(std::env::temp_dir()).unwrap();
+        let (class, why) = classed(table(&folder));
+        assert_eq!(class, ErrorClass::Retryable, "{why}");
+        assert!(why.starts_with("footer: "), "{why}");
+    }
 
     #[test]
     fn remote_files_get_more_scans_where_the_memory_holds_them() {

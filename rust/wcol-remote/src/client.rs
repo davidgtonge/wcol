@@ -654,7 +654,6 @@ pub(crate) fn has_user(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
 }
 
-/// The `Host` of a request of `url`.
 /// How any server is known to be itself.
 pub(crate) fn tls() -> TlsConfig {
     #[expect(

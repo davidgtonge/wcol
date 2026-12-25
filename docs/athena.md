@@ -14,6 +14,44 @@ It answers for the Iceberg tables of one database of the Glue catalog, here `sal
 
 At the start the server asks Glue for the database, so a wrong role, region or name shows at once. The region is `us-east-1` if nothing says another.
 
+### In a container
+
+Build the image from the root of the repository. It is not published anywhere yet:
+
+```sh
+docker build -f rust/wcol-server/Dockerfile -t wcol-server rust
+```
+
+It needs one setting, the database:
+
+```sh
+docker run -p 8080:8080 -e AWS_REGION=eu-west-1 -e WCOL_ATHENA=sales wcol-server
+```
+
+An image built on an ARM machine runs on ARM only (Graviton), and one built on x86-64 on that. On x86-64 it needs a processor of 2013 or later.
+
+Every flag but `--table` can be set in the environment, by its name in capitals after `WCOL_`:
+
+| Setting | If not given | |
+|---|---|---|
+| `WCOL_ATHENA` | | The database |
+| `WCOL_AT_ONCE` | 4 | Queries that run at once, which share the memory equally |
+| `WCOL_THREADS` | the container's cores | Each query's threads |
+| `WCOL_MEMORY` | most of the container's limit | Bytes for all queries that run at once |
+| `WCOL_CACHE` | 1 GiB | Bytes of disk for blocks of the tables' files. More saves reads from S3 |
+| `WCOL_TIME_LIMIT` | 30 | Seconds a query may run here before it goes to Athena |
+| `WCOL_ROW_CAP` | 100,000 | The most rows of an answer given here |
+| `WCOL_HEAVY` | 128 MiB | Bytes a query scans to be a heavy one, of which half as many run at once |
+
+On ECS and Kubernetes:
+
+- **Its role**: the task role on ECS, or the service account's on EKS.
+- **Disk**: the cache and what queries spill are under `/tmp`. If the container's own disk is read-only, mount a volume there. Do not mount memory, as it would count towards the limit. The cache is empty after a restart.
+- **Health**: `GET /health` on port 8080 is `ok` once queries are answered. ECS and Kubernetes ignore the image's own health check, so give it to the load balancer or the pod's probes.
+- **User**: it runs as user 10001, needs no privileges, and takes a read-only disk.
+- **Copies**: run one. Only the copy that ran a query knows it, so a client whose next request reached another would be told there is no such query.
+- **Restarts**: it stops at once when told to. The queries running then are lost, and so are answers not yet fetched.
+
 ### Its role
 
 The server finds its credentials as the AWS tools do, in this order:

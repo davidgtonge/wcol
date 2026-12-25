@@ -28,6 +28,9 @@
 //! - `--cache BYTES`: the most of the disk under `TMPDIR` for blocks of the tables' files. It goes
 //!   with the process.
 //!
+//! Each of these, but `--table`, may be in the environment instead, `--at-once` as `WCOL_AT_ONCE`.
+//! A flag goes before it.
+//!
 //! `WCOL_CATALOG_URI`, `WCOL_CATALOG_WAREHOUSE` and `WCOL_CATALOG_TOKEN` in the environment say where
 //! the catalog is. S3 and its credentials are found as the AWS tools find them
 //! ([`Config::of_process`]), and requests are not signed without any. With `--athena` the catalog is
@@ -60,7 +63,8 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const USAGE: &str = "usage: wcol-server --table NAME=NAMESPACE.TABLE [--table ...] [<sql>], or \
                      wcol-server --athena DATABASE; \
                      [--dialect duckdb|trino] [--listen ADDRESS] [--at-once N] [--heavy BYTES] [--threads N] [--memory BYTES] \
-                     [--time-limit SECONDS] [--row-cap N] [--cache BYTES]";
+                     [--time-limit SECONDS] [--row-cap N] [--cache BYTES]. \
+                     Each but --table may be in the environment: WCOL_ATHENA=DATABASE, WCOL_AT_ONCE=N";
 const LISTEN: &str = "127.0.0.1:8080";
 /// On 10 cores, of 1 to 10 at once, this gave 16 clients the shortest waits at the 95th percentile.
 const AT_ONCE: usize = 4;
@@ -78,6 +82,20 @@ const STALE: Duration = Duration::from_secs(60);
 /// Rows an answer may hold before it is cut short, as the `wcol` command has it.
 const ROW_CAP: u32 = 100_000;
 const CACHE_BYTES: u64 = 1 << 30;
+
+/// The flags that the environment may give ([`from_environment`]).
+const SETTINGS: [&str; 10] = [
+    "--athena",
+    "--dialect",
+    "--listen",
+    "--at-once",
+    "--heavy",
+    "--threads",
+    "--memory",
+    "--time-limit",
+    "--row-cap",
+    "--cache",
+];
 
 struct Args {
     dialect: Dialect,
@@ -108,6 +126,8 @@ enum Of {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    end_when_told();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
@@ -117,8 +137,21 @@ fn main() -> ExitCode {
     }
 }
 
+/// End at a SIGTERM. A process does so by itself, unless it is a container's first: then the system
+/// drops the signal, and whoever stops the container waits, and kills it.
+#[cfg(target_os = "linux")]
+fn end_when_told() {
+    extern "C" fn end(_: libc::c_int) {
+        // SAFETY: a signal handler may call it.
+        unsafe { libc::_exit(0) }
+    }
+    // SAFETY: `end` is a handler's function, and calls only what one may.
+    unsafe { libc::signal(libc::SIGTERM, end as *const () as libc::sighandler_t) };
+}
+
 fn run() -> Result<(), String> {
-    let args = parse_args(env::args().skip(1))?;
+    // The last of a flag counts.
+    let args = parse_args(from_environment().chain(env::args().skip(1)))?;
     match args.run {
         Run::One { sql, tables } => {
             let lake = lake(args.cache)?;
@@ -204,6 +237,20 @@ fn one(
         blocks => eprintln!("{blocks} blocks were not cached: the disk did not take them"),
     }
     Ok(())
+}
+
+/// The flags of [`SETTINGS`] that the environment sets, each with its value.
+fn from_environment() -> impl Iterator<Item = String> {
+    SETTINGS.into_iter().flat_map(|flag| {
+        let name = flag.replacen("--", "WCOL_", 1).replace('-', "_");
+        let flag = set(&name.to_uppercase()).map(|value| [flag.to_owned(), value]);
+        flag.into_iter().flatten()
+    })
+}
+
+/// The variable `name` of the environment, unless it is empty.
+fn set(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.is_empty())
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -324,7 +371,6 @@ fn parse_table(table: &str) -> Result<Table, String> {
 }
 
 fn lake(cache: u64) -> Result<Lake, String> {
-    let set = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());
     let catalog = catalog::Config {
         uri: set("WCOL_CATALOG_URI").ok_or("WCOL_CATALOG_URI is not set")?,
         warehouse: set("WCOL_CATALOG_WAREHOUSE"),

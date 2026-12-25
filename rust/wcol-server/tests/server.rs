@@ -688,15 +688,13 @@ fn command(served: &Arc<common::Lake>, athena: &Arc<common::athena::Athena>) -> 
     let token = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pod-token");
     std::fs::write(&token, common::athena::POD_TOKEN).unwrap();
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_wcol-server"))
-        .args([
-            "--athena",
-            "db",
-            "--listen",
-            "127.0.0.1:0",
-            "--memory",
-            "1000000000",
-        ])
+        .args(["--listen", "127.0.0.1:0"])
         .env_clear()
+        .env("WCOL_ATHENA", "db")
+        .env("WCOL_MEMORY", "1000000000")
+        // The flag goes before it.
+        .env("WCOL_LISTEN", "nowhere")
+        .env("WCOL_CACHE", "")
         .env("AWS_REGION", "eu-west-1")
         .env("AWS_ENDPOINT_URL_S3", format!("http://{s3}"))
         .env("AWS_ENDPOINT_URL_ATHENA", &aws)

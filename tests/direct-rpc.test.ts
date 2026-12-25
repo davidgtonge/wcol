@@ -11,7 +11,6 @@ import path from "node:path";
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
-import { isHashReducer } from "../src/runtime/execution-graph.ts";
 import { rootBytes, runGraph, type PreparedTask } from "../src/runtime/coordinator/run-graph.ts";
 import { planJob, readParquetFooter, resultJson } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { localWork } from "../src/runtime/coordinator/unit-claims.ts";
@@ -96,7 +95,7 @@ describe("real wasm direct RPC hash exchange", () => {
       row.map((value) => (value === null ? null : String(value))),
     );
     assert.deepEqual(ours, expectedRows);
-    const reducer = plan.tasks.find((task) => isHashReducer(task.program));
+    const reducer = plan.tasks.find((task) => task.kind === "reducer");
     const sealed = reducer && handles.get(reducer.id);
     assert.ok(sealed, "a reducer was prepared");
     await assert.rejects(sealed.accept(0, new ReadableStream({ start(c) { c.close(); } })), /after seal/);

@@ -280,9 +280,12 @@ impl ParquetMetadataCatalog {
                 (min_known(distinct(id), values), range)
             }
             ColumnExpr::DateTrunc { column: id, .. } => (distinct(id), None),
-            ColumnExpr::ByteLength { text } | ColumnExpr::CharLength { text } => {
-                (distinct(text), None)
-            }
+            ColumnExpr::ByteLength { text }
+            | ColumnExpr::CharLength { text }
+            | ColumnExpr::Fingerprint { text } => (distinct(text), None),
+            // Both halves are of one text: as a key beside its low half, the high one adds no
+            // groups to the bound of the two, their product.
+            ColumnExpr::FingerprintHigh { .. } => (Some(1), None),
             ColumnExpr::MapText { text, .. } => (distinct(text), None),
             ColumnExpr::Concat { ref parts } => {
                 let product = |product: u64, &part| product.checked_mul(distinct(part)?);

@@ -408,3 +408,17 @@ fn i64_width_roundtrip() {
         });
     }
 }
+
+/// A header holds its counts in 32 bits: rows past them are an error, not a count cut short.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn rows_past_32_bits_are_not_written_cut_short() {
+    let batch = WcolBatch {
+        row_count: (1 << 32) + 1,
+        dict_scope: 0,
+        columns: &[],
+    };
+    let err = write_projection(batch, 0..(1 << 32) + 1, &mut [0; 16]).unwrap_err();
+    assert_eq!(err.class(), crate::error::ErrorClass::Bug);
+    assert_eq!(err.as_str(), "projection body past 4 GiB");
+}

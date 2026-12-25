@@ -475,8 +475,8 @@ pub fn write_projection(
         .any(|column| matches!(column, WcolColumn::F64 { .. } | WcolColumn::Utf8 { .. }));
     let head = out.get_mut(..header).ok_or_else(short)?;
     head[..8].copy_from_slice(if v2 { PROJ_MAGIC_V2 } else { PROJ_MAGIC });
-    head[8..12].copy_from_slice(&(rows.len() as u32).to_le_bytes());
-    head[12..16].copy_from_slice(&(columns.len() as u32).to_le_bytes());
+    head[8..12].copy_from_slice(&word(rows.len())?);
+    head[12..16].copy_from_slice(&word(columns.len())?);
     let mut at = header;
     for (index, column) in columns.iter().enumerate() {
         let column = rows_of(column, rows.clone())?;
@@ -489,13 +489,20 @@ pub fn write_projection(
             section.nulls.encoding(),
             0,
         ]);
-        entry[8..12].copy_from_slice(&(at as u32).to_le_bytes());
-        entry[12..16].copy_from_slice(&(section.len as u32).to_le_bytes());
+        entry[8..12].copy_from_slice(&word(at)?);
+        entry[12..16].copy_from_slice(&word(section.len)?);
         let out = out.get_mut(at..at + section.len).ok_or_else(short)?;
         write_section(&column, &section, out);
         at += section.len;
     }
     Ok(at)
+}
+
+/// A count or a length as a body's header holds one. A frame's body is far under 4 GiB, so
+/// one past it is a caller's mistake, and is not written cut to 32 bits.
+fn word(value: usize) -> WcolResult<[u8; 4]> {
+    let value = u32::try_from(value).map_err(|_| "projection body past 4 GiB")?;
+    Ok(value.to_le_bytes())
 }
 
 /// Write `column`'s `section`, exactly `out`.

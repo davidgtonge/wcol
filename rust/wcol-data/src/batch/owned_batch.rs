@@ -38,7 +38,7 @@ impl OwnedWcolBatch {
 
     /// An empty batch with room for exactly `columns` columns, as a decoder that knows how
     /// many it reads makes one.
-    pub fn with_columns(columns: usize) -> Self {
+    pub(crate) fn with_columns(columns: usize) -> Self {
         Self {
             columns: Vec::with_capacity(columns),
             ..Self::default()
@@ -84,7 +84,7 @@ impl OwnedWcolBatch {
     }
 
     /// Rewrite each dictionary-id column in place: `remap(column, ids, nulls, dictionary)`.
-    pub fn remap_dict_ids<E>(
+    pub(crate) fn remap_dict_ids<E>(
         &mut self,
         mut remap: impl FnMut(u32, &mut [u32], &[u8], &mut DictionaryValues) -> Result<(), E>,
     ) -> Result<(), E> {

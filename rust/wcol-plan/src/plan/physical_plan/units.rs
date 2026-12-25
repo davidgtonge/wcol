@@ -54,7 +54,7 @@ pub(super) fn resolve(
         .filter(|(_, _, chunks)| {
             let ruled_out = |test: &Predicate| {
                 let mut chunks = chunks.iter();
-                let chunk = chunks.find(|chunk| chunk.column == test.column());
+                let chunk = chunks.find(|chunk| Some(chunk.column) == test.column());
                 chunk
                     .and_then(|chunk| chunk.int_range)
                     .is_some_and(|(min, max)| !test.may_pass_int_range(min, max))

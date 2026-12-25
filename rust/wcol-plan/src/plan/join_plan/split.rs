@@ -133,10 +133,9 @@ impl Joining<'_> {
 
     /// The side whose table's column alone `predicate` tests.
     fn tests(&self, predicate: &Predicate) -> Option<usize> {
-        let column = predicate.column();
-        let alone = column < self.base() && predicate.columns().all(|other| other == column);
+        let column = predicate.column()?;
         match self.of(column) {
-            Of::Side(side) if alone => Some(side),
+            Of::Side(side) if column < self.base() => Some(side),
             _ => None,
         }
     }
@@ -301,12 +300,12 @@ fn side(
     }
     let filter: Vec<Predicate> = (filter.into_iter())
         .map(|mut predicate| {
-            predicate.set_column(local(predicate.column()));
+            predicate.map_columns(&local);
             predicate
         })
         .collect();
     let read: BTreeSet<u32> = (renamed.iter().map(|sent| sent.from))
-        .chain(filter.iter().map(Predicate::column))
+        .chain(filter.iter().flat_map(Predicate::columns))
         .chain(own.iter().map(|&id| local(id)))
         .filter(|&id| id < width)
         .collect();

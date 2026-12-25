@@ -7,7 +7,7 @@
 
 use crate::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_aggregate::Fold;
-use wcol_data::error::WcolResult;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{utf8_span, Entry, EntryKind, OwnedWcolBatch, WcolColumn};
 use wcol_predicate::float_key::float_key;
 
@@ -123,7 +123,7 @@ impl PlainCol {
                 let span = |row: usize| offsets[row] as usize..offsets[row + 1] as usize;
                 let len: usize = order.iter().map(|&row| span(row).len()).sum();
                 // The last offset is the largest: if it fits, every one does.
-                u32::try_from(len).map_err(|_| "sort string offset overflow")?;
+                text_end(len, "sort string offset overflow")?;
                 let mut out_offsets = Vec::with_capacity(order.len() + 1);
                 let mut out_bytes = Vec::with_capacity(len);
                 out_offsets.push(0);
@@ -351,8 +351,7 @@ impl GatheredRows {
                 _ => push_ordered(&mut out, col, &next)?,
             }
         }
-        out.set_row_count(next.len())
-            .map_err(|err| err.to_string())?;
+        out.set_row_count(next.len())?;
         self.left += next.len();
         Ok(Some(out))
     }
@@ -365,8 +364,7 @@ impl GatheredRows {
         for col in self.columns {
             push_ordered(&mut out, &col, &order)?;
         }
-        out.set_row_count(order.len())
-            .map_err(|err| err.to_string())?;
+        out.set_row_count(order.len())?;
         Ok(out)
     }
 }
@@ -461,16 +459,14 @@ fn column_kinds<'a>(
             evidence = view
                 .columns
                 .iter()
-                .map(|col| {
-                    Ok(ColumnEvidence {
-                        id: col.column(),
-                        kind: resolved_data(col)?,
-                        saw_i64: false,
-                        integer_text: true,
-                        past_i64: false,
-                    })
+                .map(|col| ColumnEvidence {
+                    id: col.column(),
+                    kind: resolved_data(col),
+                    saw_i64: false,
+                    integer_text: true,
+                    past_i64: false,
                 })
-                .collect::<WcolResult<_>>()?;
+                .collect();
         }
         if view.columns.len() != evidence.len() {
             return Err("sort batches have different columns".into());
@@ -505,7 +501,7 @@ fn column_kinds<'a>(
                 WcolColumn::DictId { .. } => seen.integer_text = false,
                 _ => {}
             }
-            let kind = resolved_data(col)?;
+            let kind = resolved_data(col);
             if kind != seen.kind && seen.kind != Resolved::Wide {
                 let integer = matches!(
                     (seen.kind, kind),
@@ -548,15 +544,15 @@ fn canonical_integer(text: &[u8]) -> Option<i128> {
     std::str::from_utf8(text).ok()?.parse().ok()
 }
 
-fn resolved_data(col: &WcolColumn<'_>) -> Result<Resolved, String> {
+fn resolved_data(col: &WcolColumn<'_>) -> Resolved {
     match col {
-        WcolColumn::I64 { .. } => Ok(Resolved::I64),
-        WcolColumn::F64 { .. } => Ok(Resolved::F64),
-        WcolColumn::Utf8 { .. } => Ok(Resolved::Bytes),
+        WcolColumn::I64 { .. } => Resolved::I64,
+        WcolColumn::F64 { .. } => Resolved::F64,
+        WcolColumn::Utf8 { .. } => Resolved::Bytes,
         WcolColumn::DictId { dictionary, .. } => match dictionary.as_entries().kind() {
-            EntryKind::Int => Ok(Resolved::I64),
-            EntryKind::Float => Ok(Resolved::F64),
-            EntryKind::Bytes => Ok(Resolved::Bytes),
+            EntryKind::Int => Resolved::I64,
+            EntryKind::Float => Resolved::F64,
+            EntryKind::Bytes => Resolved::Bytes,
         },
     }
 }
@@ -614,7 +610,7 @@ fn push_rows(
             let entries = dictionary.as_entries();
             for row in rows {
                 if nulls[row] == 0 {
-                    push_resolved_null(col)?;
+                    push_resolved_null(col);
                     continue;
                 }
                 let entry = entries.get(ids[row] as usize);
@@ -637,7 +633,7 @@ fn push_rows(
     Ok(())
 }
 
-pub(crate) fn push_resolved_null(col: &mut PlainCol) -> Result<(), String> {
+pub(crate) fn push_resolved_null(col: &mut PlainCol) {
     match &mut col.data {
         ColData::I64(values) => values.push(0),
         ColData::Wide(values) => values.push(0),
@@ -645,15 +641,22 @@ pub(crate) fn push_resolved_null(col: &mut PlainCol) -> Result<(), String> {
         ColData::Bytes { offsets, .. } => offsets.push(*offsets.last().unwrap_or(&0)),
     }
     col.nulls.push(0);
-    Ok(())
 }
 
-pub(crate) fn push_bytes(col: &mut PlainCol, value: &[u8], present: u8) -> Result<(), String> {
+/// `len` bytes of a column's text as its last offset. Text past the 4 GiB a `u32` offset
+/// reaches is WCOL's limit on valid rows, refused as a reducer refuses a value too long for
+/// it (`AggError::TooLong`): no invariant broke.
+#[inline]
+pub(crate) fn text_end(len: usize, what: &'static str) -> WcolResult<u32> {
+    u32::try_from(len).map_err(|_| WcolError::new(ErrorClass::Refused, what))
+}
+
+pub(crate) fn push_bytes(col: &mut PlainCol, value: &[u8], present: u8) -> WcolResult<()> {
     let ColData::Bytes { offsets, bytes } = &mut col.data else {
         return Err("sort column changed type".into());
     };
     bytes.extend_from_slice(value);
-    offsets.push(u32::try_from(bytes.len()).map_err(|_| "sort string offset overflow")?);
+    offsets.push(text_end(bytes.len(), "sort string offset overflow")?);
     col.nulls.push(present);
     Ok(())
 }
@@ -749,15 +752,8 @@ pub(crate) fn push_decimal_text(
     values: &[i128],
     order: &[usize],
 ) -> WcolResult<()> {
-    let mut offsets = Vec::with_capacity(order.len() + 1);
-    offsets.push(0u32);
-    let mut bytes = Vec::new();
-    for &row in order {
-        if column.nulls[row] != 0 {
-            bytes.extend_from_slice(values[row].to_string().as_bytes());
-        }
-        offsets.push(u32::try_from(bytes.len()).map_err(|_| "aggregate text exceeds 4 GiB")?);
-    }
+    let rows = order.iter().map(|&row| (values[row], column.nulls[row]));
+    let (offsets, bytes) = decimal_text(rows)?;
     let nulls = order.iter().map(|&row| column.nulls[row]).collect();
     batch.push_utf8_column(column.id, offsets, bytes, nulls);
     Ok(())
@@ -776,17 +772,23 @@ pub fn push_wide_integer_column(
         batch.push_i64_column(column, values.iter().map(|v| *v as i64).collect(), valid);
         return Ok(());
     }
-    let mut offsets = Vec::with_capacity(values.len() + 1);
-    offsets.push(0u32);
-    let mut bytes = Vec::new();
-    for (value, present) in values.iter().zip(&valid) {
-        if *present != 0 {
-            bytes.extend_from_slice(value.to_string().as_bytes());
-        }
-        offsets.push(u32::try_from(bytes.len()).map_err(|_| "aggregate text exceeds 4 GiB")?);
-    }
+    let (offsets, bytes) = decimal_text(values.iter().copied().zip(valid.iter().copied()))?;
     batch.push_utf8_column(column, offsets, bytes, valid);
     Ok(())
+}
+
+/// Each row's value, where it is present, as decimal text: the rows' offsets and bytes.
+fn decimal_text(rows: impl Iterator<Item = (i128, u8)>) -> WcolResult<(Vec<u32>, Vec<u8>)> {
+    let mut offsets = Vec::with_capacity(rows.size_hint().0 + 1);
+    offsets.push(0);
+    let mut bytes = Vec::new();
+    for (value, present) in rows {
+        if present != 0 {
+            bytes.extend_from_slice(value.to_string().as_bytes());
+        }
+        offsets.push(text_end(bytes.len(), "aggregate text exceeds 4 GiB")?);
+    }
+    Ok((offsets, bytes))
 }
 
 /// All of `batches`' rows sorted by `keys`, as one batch.

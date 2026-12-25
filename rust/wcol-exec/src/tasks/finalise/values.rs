@@ -46,7 +46,7 @@ use crate::kernels::sort::{
     PlainCol, Resolved, RowSortKey,
 };
 use crate::tasks::finalise::coordinator::CoordinatorStep;
-use wcol_data::error::WcolResult;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::OwnedWcolBatch;
 
 use crate::program::types::{AddMultiple, Apply, GroupValue, Num, Operand, ValueOp};
@@ -67,8 +67,9 @@ const HELD_ROWS: usize = 256;
 pub enum ValuesError {
     /// A frame of the reducer's output that does not decode: a reducer bug.
     Frame(DecodeError),
-    /// Rows the batch cannot hold, such as text past 4 GiB.
-    Batch(String),
+    /// Rows the batch cannot hold, of the failure's class: text past 4 GiB is refused, a
+    /// column of another type than its schema's a bug.
+    Batch(WcolError),
     /// A computed value that does not fit an `i128`, as an integer sum's state must.
     Aggregate(wcol_aggregate::agg::AggError),
 }
@@ -349,11 +350,11 @@ impl FinalValues {
                 }
                 _ => push_ordered(&mut batch, column, order),
             }
-            .map_err(|e| ValuesError::Batch(e.to_string()))?;
+            .map_err(ValuesError::Batch)?;
         }
         batch
             .set_row_count(order.len())
-            .map_err(|e| ValuesError::Batch(e.to_string()))?;
+            .map_err(ValuesError::Batch)?;
         Ok(batch)
     }
 
@@ -716,7 +717,8 @@ fn last_number(column: &PlainCol) -> Option<Num> {
 /// A computed `value` onto `column`, of the type [`value_kind`] gave it.
 fn push_number(column: &mut PlainCol, value: Option<Num>) -> Result<(), ValuesError> {
     let Some(value) = value else {
-        return push_resolved_null(column).map_err(ValuesError::Batch);
+        push_resolved_null(column);
+        return Ok(());
     };
     match (&mut column.data, value) {
         (ColData::Wide(values), Num::Int(value)) => values.push(value),
@@ -749,22 +751,26 @@ fn empty(kinds: &[(Resolved, bool)]) -> Vec<PlainCol> {
 
 /// A key part onto its column, of the part's type (the schema's).
 fn push_part(column: &mut PlainCol, part: Part<'_>) -> Result<(), ValuesError> {
-    let pushed = match (part, &mut column.data) {
+    match (part, &mut column.data) {
         (Part::Null, _) => push_resolved_null(column),
-        (Part::Bytes(bytes), ColData::Bytes { .. }) => push_bytes(column, bytes, 1),
+        (Part::Bytes(bytes), ColData::Bytes { .. }) => {
+            push_bytes(column, bytes, 1).map_err(ValuesError::Batch)?
+        }
         (Part::Int(value), ColData::I64(values)) => {
             values.push(value);
             column.nulls.push(1);
-            Ok(())
         }
         (Part::Float(value), ColData::F64(values)) => {
             values.push(value);
             column.nulls.push(1);
-            Ok(())
         }
-        _ => Err("a key part is not its schema's type".to_string()),
-    };
-    pushed.map_err(ValuesError::Batch)
+        _ => {
+            return Err(ValuesError::Batch(
+                "a key part is not its schema's type".into(),
+            ))
+        }
+    }
+    Ok(())
 }
 
 /// An aggregate's SQL value onto its column: its state in `words`, a held state's bytes (a

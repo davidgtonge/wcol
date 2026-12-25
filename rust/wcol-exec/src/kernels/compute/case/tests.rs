@@ -574,3 +574,30 @@ fn cmp(op: CmpOp, x: i64, value: i64) -> bool {
         CmpOp::GtEq => x >= value,
     }
 }
+
+/// Dictionaries too long to hold back to back are WCOL's limit on valid rows, refused and not
+/// a bug.
+#[test]
+fn dictionaries_past_4_gib_together_are_refused() {
+    let mut text = Text {
+        offsets: vec![0],
+        bytes: Vec::new(),
+        most: 0,
+        ids: Vec::new(),
+        bases: vec![0; 2],
+        joined_from: Vec::new(),
+        held: Held::Plain,
+    };
+    // Each says it ends at 2 GiB: their length is checked before a byte of them is read.
+    let ends = [1 << 31];
+    let lent = |_| {
+        Some(DictRef::Lent {
+            scope: 0,
+            column: 0,
+            entries: Entries::Bytes(&ends, &[]),
+        })
+    };
+    let refused = text.join(1, 0, 2, lent).unwrap_err();
+    assert_eq!(refused.class(), wcol_data::error::ErrorClass::Refused);
+    assert_eq!(refused.as_str(), "a CASE's dictionary past 4 GiB");
+}

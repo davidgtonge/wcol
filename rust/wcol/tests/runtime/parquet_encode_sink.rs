@@ -7,11 +7,12 @@ use compact_parquet_thrift::pages::{
 use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 use compact_parquet_thrift::values::DeltaByteParts;
 use wcol_data::catalog::Logical;
+use wcol_data::error::WcolResult;
 use wcol_data::OwnedWcolBatch;
 use wcol_data::SelectionMask;
 use wcol_parquet::{plan_footer, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
-fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
+fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> WcolResult<Vec<u8>> {
     let mut file = Vec::new();
     for batch in &batches {
         enc.push_rows(batch)?;

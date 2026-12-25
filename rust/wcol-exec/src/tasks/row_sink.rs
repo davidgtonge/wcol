@@ -88,14 +88,14 @@ pub(crate) enum ParquetFile {
 impl ParquetFile {
     fn push_rows(&mut self, batch: &OwnedWcolBatch) -> WcolResult<()> {
         match self {
-            Self::One(encode) => Ok(encode.push_rows(batch)?),
+            Self::One(encode) => encode.push_rows(batch),
             Self::Partitioned(encode) => encode.push_rows(batch),
         }
     }
 
     fn finish(&mut self) -> WcolResult<()> {
         match self {
-            Self::One(encode) => Ok(encode.finish_file()?),
+            Self::One(encode) => encode.finish_file(),
             Self::Partitioned(encode) => encode.finish(),
         }
     }

@@ -10,11 +10,12 @@ use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 
 use temp::TempPath;
 use wcol_data::catalog::Logical;
+use wcol_data::error::WcolResult;
 use wcol_data::OwnedWcolBatch;
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_plan::plan::{plan_query_graph, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan};
 
-fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
+fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> WcolResult<Vec<u8>> {
     let mut file = Vec::new();
     for batch in &batches {
         enc.push_rows(batch)?;

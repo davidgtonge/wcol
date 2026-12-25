@@ -413,7 +413,8 @@ impl Table {
             max_row_group_rows: self.group_rows,
             ..ParquetEncodeConfig::FULL_FILE
         };
-        let mut encode = ParquetEncode::open_typed(schema, config)?;
+        let mut encode =
+            ParquetEncode::open_typed(schema, config).map_err(|err| err.to_string())?;
         let words: Vec<String> = (0..1 + rng.below(200))
             .map(|n| format!("word {n}"))
             .collect();
@@ -465,10 +466,10 @@ impl Table {
             };
             batch.push_dict_id_column(6, ids, all(), words);
             batch.set_row_count(n).map_err(|err| err.to_string())?;
-            encode.push_rows(&batch)?;
+            encode.push_rows(&batch).map_err(|err| err.to_string())?;
             encode.take_output(&mut out);
         }
-        encode.finish_file()?;
+        encode.finish_file().map_err(|err| err.to_string())?;
         encode.take_output(&mut out);
         Ok(out)
     }

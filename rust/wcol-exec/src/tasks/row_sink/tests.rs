@@ -97,6 +97,48 @@ fn a_partition_column_wcol_cannot_split_on_is_refused() {
     assert_eq!(error.class(), wcol_data::error::ErrorClass::Refused);
 }
 
+/// The Parquet writer's failures reach the task with the class the writer gave them, from
+/// opening the sink and from its rows: a codec it does not write is refused, and a NULL where a
+/// table requires a value is the rows' fault.
+#[test]
+fn a_parquet_sink_keeps_the_writers_class() {
+    use crate::tasks::finalise::coordinator::ExportColumn;
+    use wcol_data::error::ErrorClass;
+    use wcol_parquet::codec::Codec;
+    let send = |codec| RowSend::Parquet {
+        format: ExportFormat {
+            codec,
+            ..ExportFormat::plain(4)
+        },
+        columns: vec![ExportColumn {
+            name: "n".into(),
+            optional: false,
+            physical: 2,
+            type_length: 0,
+            logical: Logical::None,
+            field_id: Some(1),
+        }],
+        partition_columns: Vec::new(),
+    };
+    let Err(error) = RowSink::open(&send(Codec::Gzip), &[0], &[], 1024) else {
+        panic!("the writer has no gzip");
+    };
+    assert_eq!(
+        (error.class(), error.as_str()),
+        (ErrorClass::Refused, "the writer has no Gzip")
+    );
+
+    let mut sink = RowSink::open(&send(Codec::Snappy), &[0], &[], 1024).unwrap();
+    let mut batch = OwnedWcolBatch::empty();
+    batch.push_i64_column(0, vec![0], vec![0]);
+    batch.set_row_count(1).unwrap();
+    let error = sink.push(batch).unwrap_err();
+    assert_eq!(
+        (error.class(), error.as_str()),
+        (ErrorClass::BadInput, "null in required column n")
+    );
+}
+
 /// A hash split sends each selected row to the partition its key hashes to, every row of a key
 /// to one partition, and drops the rows the selection drops.
 #[test]

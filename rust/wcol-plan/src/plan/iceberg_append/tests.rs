@@ -187,5 +187,5 @@ fn a_string_column_refuses_bytes_that_are_not_text() {
     batch.push_utf8_column(0, vec![0, 1], vec![0xff], vec![1]);
     batch.set_row_count(1).unwrap();
     let error = encode.push_rows(&batch).unwrap_err();
-    assert!(error.contains("not UTF-8"), "{error}");
+    assert!(error.as_str().contains("not UTF-8"), "{error}");
 }

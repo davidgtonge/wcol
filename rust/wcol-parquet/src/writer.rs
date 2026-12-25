@@ -12,6 +12,7 @@ use compact_parquet_thrift::encode::{
 };
 
 use wcol_data::catalog::Logical;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{DictEntries, Entry, OwnedWcolBatch, WcolColumn};
 
 use crate::codec::Codec;
@@ -33,6 +34,19 @@ pub struct ParquetSinkColumn {
     /// Its `field_id`, by which a table format names it: an Iceberg table's column. A byte
     /// array of such a column must be UTF-8, as the file says it is and its table requires.
     pub field_id: Option<i32>,
+}
+
+impl ParquetSinkColumn {
+    /// A NULL among the column's rows, which it does not take. A table's column is required
+    /// because its table says so, so the rows are wrong for it; any other because the planner
+    /// found that no NULL reaches it, so the planner or a kernel is.
+    fn null_in_required(&self) -> WcolError {
+        let class = match self.field_id {
+            Some(_) => ErrorClass::BadInput,
+            None => ErrorClass::Bug,
+        };
+        WcolError::new(class, format!("null in required column {}", self.name))
+    }
 }
 
 /// Value bytes the rows held may have before they are encoded, whatever their count.
@@ -110,25 +124,25 @@ impl ParquetEncode {
     pub fn open_typed(
         schema: Vec<ParquetSinkColumn>,
         config: ParquetEncodeConfig,
-    ) -> Result<Self, String> {
+    ) -> WcolResult<Self> {
         if schema.is_empty() {
-            return Err("parquet encode requires at least one column".to_string());
+            return Err("parquet encode requires at least one column".into());
         }
         if config.max_row_group_rows == 0 || config.max_row_groups == 0 {
-            return Err("row group limits must be positive".to_string());
+            return Err("row group limits must be positive".into());
         }
         if !matches!(config.codec, Codec::Uncompressed | Codec::Snappy) {
-            return Err(format!("the writer has no {:?}", config.codec));
+            return Err(refused(format!("the writer has no {:?}", config.codec)));
         }
         for column in &schema {
             if !matches!(column.physical, 0 | 1 | 2 | 4 | 5 | 6 | 7) {
-                return Err(format!(
+                return Err(refused(format!(
                     "unsupported parquet physical type {}",
                     column.physical
-                ));
+                )));
             }
             if column.physical == 7 && column.type_length <= 0 {
-                return Err("FIXED_LEN_BYTE_ARRAY needs a positive type_length".to_string());
+                return Err("FIXED_LEN_BYTE_ARRAY needs a positive type_length".into());
             }
             let stored = match column.logical {
                 Logical::Date => 1,
@@ -137,7 +151,7 @@ impl ParquetEncode {
             };
             if column.physical != stored {
                 let (name, logical) = (&column.name, column.logical);
-                return Err(format!("column {name} is stored as no {logical} is"));
+                return Err(format!("column {name} is stored as no {logical} is").into());
             }
         }
         Ok(Self {
@@ -161,7 +175,7 @@ impl ParquetEncode {
     }
 
     /// Append the batch's selected rows, writing a row group when one fills.
-    pub fn push_rows(&mut self, batch: &OwnedWcolBatch) -> Result<(), String> {
+    pub fn push_rows(&mut self, batch: &OwnedWcolBatch) -> WcolResult<()> {
         self.out.begin()?;
         if batch.row_count() == 0 {
             return Ok(());
@@ -173,7 +187,8 @@ impl ParquetEncode {
                 "batch column count {} != schema {}",
                 columns.len(),
                 self.schema.len()
-            ));
+            )
+            .into());
         }
         // The row group goes on with these rows when each column is plain in both, or ids of one
         // dictionary. Batches that share a dictionary are told so without reading it.
@@ -244,7 +259,7 @@ impl ParquetEncode {
     /// Encode the plain values held, to release their memory, and end the row group if it then has
     /// its bytes. Dictionary ids wait for that end: a chunk has one dictionary, which holds the
     /// entries all of its ids use.
-    pub fn write_held_rows(&mut self) -> Result<(), String> {
+    pub fn write_held_rows(&mut self) -> WcolResult<()> {
         self.encode_held(|held| held.dictionary.is_none())?;
         match self.row_group_bytes() >= self.config.row_group_bytes {
             true => self.end_row_group(),
@@ -252,12 +267,12 @@ impl ParquetEncode {
         }
     }
 
-    fn end_row_group(&mut self) -> Result<(), String> {
+    fn end_row_group(&mut self) -> WcolResult<()> {
         if self.rows == 0 {
             return Ok(());
         }
         if self.out.footer.row_groups() >= self.config.max_row_groups {
-            return Err("max_row_groups exceeded".to_string());
+            return Err(refused("max_row_groups exceeded"));
         }
         self.encode_held(|_| true)?;
         self.encode_dictionaries()?;
@@ -269,7 +284,7 @@ impl ParquetEncode {
 
     /// Encode the rows held of the columns that `which` picks, a column at a time. Plain values
     /// from the start of a chunk that gathers go to a dictionary instead, for as long as it pays.
-    fn encode_held(&mut self, which: fn(&Held) -> bool) -> Result<(), String> {
+    fn encode_held(&mut self, which: fn(&Held) -> bool) -> WcolResult<()> {
         let mut encoder = PageEncoder::new(self.config.codec);
         // Wasm goes without dictionaries of its own: its module's size is limited.
         let gathers = cfg!(not(target_arch = "wasm32")) && self.config.row_group_bytes > 0;
@@ -300,7 +315,7 @@ impl ParquetEncode {
     }
 
     /// Encode the rows that dictionaries hold, a column at a time.
-    fn encode_dictionaries(&mut self) -> Result<(), String> {
+    fn encode_dictionaries(&mut self) -> WcolResult<()> {
         let mut encoder = PageEncoder::new(self.config.codec);
         for (schema, pages) in self.schema.iter().zip(&mut self.pages) {
             let dictionary = pages.dictionary.take();
@@ -312,7 +327,7 @@ impl ParquetEncode {
     }
 
     /// Write the last row group and the footer.
-    pub fn finish_file(&mut self) -> Result<(), String> {
+    pub fn finish_file(&mut self) -> WcolResult<()> {
         self.out.begin()?;
         self.end_row_group()?;
         self.out.finish(&self.schema)
@@ -402,7 +417,7 @@ impl Held {
         schema: &ParquetSinkColumn,
         column: &WcolColumn<'_>,
         rows: &[usize],
-    ) -> Result<usize, String> {
+    ) -> WcolResult<usize> {
         let at = self.rows;
         self.rows += rows.len();
         let nulls = column.nulls();
@@ -412,7 +427,7 @@ impl Held {
                 self.present[at / 8] |= u8::from(has_value(nulls, row)) << (at % 8);
             }
         } else if !rows.iter().all(|&row| has_value(nulls, row)) {
-            return Err(format!("null in required column {}", schema.name));
+            return Err(schema.null_in_required());
         }
         let rows = rows.iter().copied().filter(|&row| has_value(nulls, row));
         let values = &mut self.values;
@@ -436,7 +451,7 @@ impl Held {
     /// The rows as they are encoded: ids index only the dictionary entries they use, in
     /// first-use order. A row group holding a subset of a batch's rows (a filter's, or one
     /// partition's) would otherwise write the batch's whole dictionary.
-    fn into_chunk(mut self, schema: &ParquetSinkColumn) -> Result<Chunk, String> {
+    fn into_chunk(mut self, schema: &ParquetSinkColumn) -> WcolResult<Chunk> {
         if let Some(dictionary) = &self.dictionary {
             let entries = dictionary.as_entries();
             let mut places = vec![u32::MAX; entries.len()];
@@ -519,7 +534,7 @@ impl Values {
         &mut self,
         schema: &ParquetSinkColumn,
         mut from: impl Iterator<Item = Entry<'a>>,
-    ) -> Result<usize, String> {
+    ) -> WcolResult<usize> {
         let int = |value| match value {
             Entry::Int(value) => Ok(value),
             _ => Err(mismatch(schema)),
@@ -533,15 +548,15 @@ impl Values {
                 values.push(match int(value)? {
                     0 => false,
                     1 => true,
-                    value => return Err(format!("boolean value {value} is not 0 or 1")),
+                    value => return Err(format!("boolean value {value} is not 0 or 1").into()),
                 });
-                Ok(())
+                Ok::<_, WcolError>(())
             })?,
             Self::I32(values) => from.try_for_each(|value| {
                 let value = int(value)?;
                 let narrow = i32::try_from(value);
                 values.push(narrow.map_err(|_| format!("value {value} does not fit INT32"))?);
-                Ok::<_, String>(())
+                Ok::<_, WcolError>(())
             })?,
             Self::I64(values) => from.try_for_each(|value| int(value).map(|v| values.push(v)))?,
             Self::F32(values) => {
@@ -555,12 +570,12 @@ impl Values {
                         return Err(mismatch(schema));
                     };
                     if schema.physical == 7 && value.len() != schema.type_length as usize {
-                        return Err("value length does not match FIXED_LEN_BYTE_ARRAY".to_string());
+                        return Err("value length does not match FIXED_LEN_BYTE_ARRAY".into());
                     }
                     if schema.field_id.is_some() && std::str::from_utf8(value).is_err() {
-                        return Err(format!(
-                            "column {} holds text that is not UTF-8",
-                            schema.name
+                        return Err(WcolError::new(
+                            ErrorClass::BadInput,
+                            format!("column {} holds text that is not UTF-8", schema.name),
                         ));
                     }
                     bytes.extend_from_slice(value);
@@ -653,15 +668,21 @@ impl Values {
     }
 }
 
-fn mismatch(schema: &ParquetSinkColumn) -> String {
+fn mismatch(schema: &ParquetSinkColumn) -> WcolError {
     format!(
         "column {} of physical type {} cannot hold its batch's values",
         schema.name, schema.physical
     )
+    .into()
+}
+
+/// What the writer does not write, of what Parquet allows.
+fn refused(message: impl Into<std::borrow::Cow<'static, str>>) -> WcolError {
+    WcolError::new(ErrorClass::Refused, message)
 }
 
 /// `values` as the dictionary `ids` index.
-fn with_ids<'a>(values: ColumnValues<'a>, ids: &'a [u32]) -> Result<ColumnValues<'a>, String> {
+fn with_ids<'a>(values: ColumnValues<'a>, ids: &'a [u32]) -> WcolResult<ColumnValues<'a>> {
     Ok(match values {
         ColumnValues::I32(dictionary) => ColumnValues::DictI32 { dictionary, ids },
         ColumnValues::I64(dictionary) => ColumnValues::DictI64 { dictionary, ids },
@@ -673,7 +694,7 @@ fn with_ids<'a>(values: ColumnValues<'a>, ids: &'a [u32]) -> Result<ColumnValues
             dictionary: values,
             ids,
         },
-        _ => return Err("a BOOLEAN column has no dictionary".to_string()),
+        _ => return Err("a BOOLEAN column has no dictionary".into()),
     })
 }
 
@@ -754,7 +775,7 @@ impl PageEncoder {
         &mut self,
         schema: &ParquetSinkColumn,
         chunk: Chunk,
-    ) -> Result<(Vec<u8>, ChunkPlace), String> {
+    ) -> WcolResult<(Vec<u8>, ChunkPlace)> {
         let rows = chunk.rows;
         let num_rows = i64::try_from(rows).map_err(|_| "row count overflow")?;
         let slices = chunk.values.slices();
@@ -781,10 +802,10 @@ impl PageEncoder {
             match write_row_group(out, num_rows, &[column], &mut places, scratch, table) {
                 Ok(len) => return Ok((out[..len].to_vec(), places[0])),
                 Err(EncodeError::OutputFull) => {}
-                Err(err) => return Err(format!("parquet encode: {err:?}")),
+                Err(err) => return Err(format!("parquet encode: {err:?}").into()),
             }
         }
-        Err("parquet page did not fit the encode buffer".to_string())
+        Err("parquet page did not fit the encode buffer".into())
     }
 }
 
@@ -803,7 +824,7 @@ struct FileOut {
 
 impl FileOut {
     /// Write the magic, once.
-    fn begin(&mut self) -> Result<(), String> {
+    fn begin(&mut self) -> WcolResult<()> {
         if self.len > 0 {
             return Ok(());
         }
@@ -811,7 +832,7 @@ impl FileOut {
         self.advance(MAGIC_LEN as u64)
     }
 
-    fn advance(&mut self, len: u64) -> Result<(), String> {
+    fn advance(&mut self, len: u64) -> WcolResult<()> {
         self.len = self.len.checked_add(len).ok_or("file size overflow")?;
         Ok(())
     }
@@ -823,7 +844,7 @@ impl FileOut {
         pages: impl Iterator<Item = Pages>,
         rows: usize,
         codec: Codec,
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         let mut places = Vec::with_capacity(schema.len());
         for Pages { encoded, place, .. } in pages {
             let start = self.len;
@@ -842,7 +863,7 @@ impl FileOut {
     }
 
     /// Write the footer, once.
-    fn finish(&mut self, schema: &[ParquetSinkColumn]) -> Result<(), String> {
+    fn finish(&mut self, schema: &[ParquetSinkColumn]) -> WcolResult<()> {
         if self.finished {
             return Ok(());
         }
@@ -859,9 +880,9 @@ impl FileOut {
 pub fn sink_columns(
     catalog: &[wcol_data::catalog::CatalogColumn],
     ids: &[u32],
-) -> Result<Vec<ParquetSinkColumn>, String> {
+) -> WcolResult<Vec<ParquetSinkColumn>> {
     if ids.is_empty() {
-        return Err("parquet sink has no output columns".to_string());
+        return Err("parquet sink has no output columns".into());
     }
     ids.iter()
         .map(|id| {
@@ -1052,6 +1073,94 @@ mod tests {
         let file = two_row_groups();
         let orders = listed(footer_of(&file), 7).unwrap();
         assert_eq!(orders, [[(1, None)], [(1, None)]]);
+    }
+
+    fn ints(values: &[i64], present: &[u8]) -> OwnedWcolBatch {
+        let mut batch = OwnedWcolBatch::empty();
+        batch.push_i64_column(0, values.to_vec(), present.to_vec());
+        batch.set_row_count(values.len()).unwrap();
+        batch
+    }
+
+    /// How a sink of `column` alone fails, opened with `config` and given `batches`.
+    fn failure(
+        column: ParquetSinkColumn,
+        config: ParquetEncodeConfig,
+        batches: &[OwnedWcolBatch],
+    ) -> (ErrorClass, String) {
+        let written = ParquetEncode::open_typed(vec![column], config).and_then(|mut sink| {
+            batches.iter().try_for_each(|batch| sink.push_rows(batch))?;
+            sink.finish_file()
+        });
+        let error = written.unwrap_err();
+        (error.class(), error.as_str().to_string())
+    }
+
+    /// A failure says whose it is, for whoever decides what to do about the job. What Parquet
+    /// allows and the writer does not write is refused; rows a table cannot take are bad input,
+    /// which only an Iceberg append can give it; and anything else is the planner's or a
+    /// kernel's doing, since they make every other schema and batch the writer is given.
+    #[test]
+    fn a_failure_says_whether_the_writer_the_rows_or_the_engine_is_at_fault() {
+        let default = ParquetEncodeConfig::default();
+        let one_row_group = ParquetEncodeConfig {
+            max_row_group_rows: 1,
+            max_row_groups: 1,
+            ..default
+        };
+        let gzip = ParquetEncodeConfig {
+            codec: Codec::Gzip,
+            ..default
+        };
+        let table = |column: ParquetSinkColumn| ParquetSinkColumn {
+            field_id: Some(1),
+            ..column
+        };
+        let mut blob = OwnedWcolBatch::empty();
+        blob.push_utf8_column(0, vec![0, 1], vec![0xff], vec![1]);
+        blob.set_row_count(1).unwrap();
+        let null = [ints(&[1, 0], &[1, 0])];
+        let said = |class, text: &str| (class, text.to_string());
+
+        assert_eq!(
+            failure(column("n", false, 2), gzip, &[]),
+            said(ErrorClass::Refused, "the writer has no Gzip")
+        );
+        assert_eq!(
+            failure(column("n", false, 3), default, &[]),
+            said(ErrorClass::Refused, "unsupported parquet physical type 3")
+        );
+        assert_eq!(
+            failure(
+                column("n", false, 2),
+                one_row_group,
+                &[ints(&[1, 2], &[1, 1])]
+            ),
+            said(ErrorClass::Refused, "max_row_groups exceeded")
+        );
+        assert_eq!(
+            failure(table(column("n", false, 2)), default, &null),
+            said(ErrorClass::BadInput, "null in required column n")
+        );
+        assert_eq!(
+            failure(table(column("s", false, 6)), default, &[blob]),
+            said(
+                ErrorClass::BadInput,
+                "column s holds text that is not UTF-8"
+            )
+        );
+        assert_eq!(
+            failure(column("n", false, 2), default, &null),
+            said(ErrorClass::Bug, "null in required column n")
+        );
+        assert_eq!(
+            failure(column("n", false, 1), default, &[ints(&[1 << 40], &[1])]),
+            said(ErrorClass::Bug, "value 1099511627776 does not fit INT32")
+        );
+        assert_eq!(
+            failure(column("b", false, 0), default, &[ints(&[2], &[1])]),
+            said(ErrorClass::Bug, "boolean value 2 is not 0 or 1")
+        );
     }
 
     /// A shard export opens its sink when the reducer starts, long before its first row:

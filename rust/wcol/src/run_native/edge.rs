@@ -35,6 +35,7 @@ use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::stream_pool::{Origin, StreamPoolSession};
 
 /// What an edge's full queue carries, in order: each published buffer with the bytes it holds,
@@ -66,6 +67,16 @@ impl Peer {
         match self {
             Peer::Task(_) => Origin::Process,
             Peer::Remote(_) => Origin::Outside,
+        }
+    }
+
+    /// What it means that this peer's end of the edge is gone. A task of this process keeps its
+    /// ends until the run is over, so one gone is a bug of the host's. A transport lets its half
+    /// go when the other process's connection ends, which the job may be run again past.
+    fn gone(&self) -> ErrorClass {
+        match self {
+            Peer::Task(_) => ErrorClass::Bug,
+            Peer::Remote(_) => ErrorClass::Retryable,
         }
     }
 
@@ -211,30 +222,29 @@ impl Out {
     /// the port a free buffer if it has none: at once if one is back, else, when the task would
     /// write here, once its consumer gives one back and wakes it. The host calls it for a port
     /// with news ([`StreamPoolSession::changed_output`]).
-    pub fn moves(&mut self, session: &mut StreamPoolSession) -> Result<Moved, String> {
+    pub fn moves(&mut self, session: &mut StreamPoolSession) -> WcolResult<Moved> {
         let mut moved = Moved::default();
         let published = session.output_take(self.port);
         let took = published.is_some();
         if let Some((buf, len)) = published {
-            send(&self.full, Item::Published(buf, len))?;
+            send(&self.full, Item::Published(buf, len), self.to.gone())?;
             (self.sent, self.empty, moved.any, moved.wake) = (true, true, true, true);
             moved.carried = len;
         }
         if !self.ended && session.output_done(self.port) == 1 {
-            send(&self.full, if self.sent { Item::End } else { Item::Absent })?;
+            let end = if self.sent { Item::End } else { Item::Absent };
+            send(&self.full, end, self.to.gone())?;
             (self.ended, moved.any, moved.wake) = (true, true, true);
         }
         if self.empty && !self.ended {
             // A port with news that published nothing and has not ended is one its task would
             // write.
-            let buf = match receive(&self.free)? {
+            let buf = match receive(&self.free, self.to.gone())? {
                 None if !took => self.wait_for_free()?,
                 buf => buf,
             };
             if let Some(buf) = buf {
-                session
-                    .output_give(self.port, buf)
-                    .map_err(|err| err.to_string())?;
+                session.output_give(self.port, buf)?;
                 (self.empty, moved.any) = (false, true);
             }
         }
@@ -243,10 +253,10 @@ impl Out {
 
     /// Ask the consumer to wake the producer when it gives a buffer back, then look again: one
     /// may have come back meanwhile.
-    fn wait_for_free(&self) -> Result<Option<Box<[u8]>>, String> {
+    fn wait_for_free(&self) -> WcolResult<Option<Box<[u8]>>> {
         self.waiting.store(true, Ordering::SeqCst);
         fence(Ordering::SeqCst);
-        let buf = receive(&self.free)?;
+        let buf = receive(&self.free, self.to.gone())?;
         if buf.is_some() {
             self.waiting.store(false, Ordering::SeqCst);
         }
@@ -275,7 +285,7 @@ impl In {
 
     /// Give back the buffer the consumer has read, and give its empty port the next published
     /// buffer, or the end once every buffer before it is read.
-    pub fn moves(&mut self, session: &mut StreamPoolSession) -> Result<Moved, String> {
+    pub fn moves(&mut self, session: &mut StreamPoolSession) -> WcolResult<Moved> {
         let mut moved = Moved::default();
         if !self.empty {
             if let Some(buf) = session.input_take(self.port) {
@@ -285,7 +295,7 @@ impl In {
             }
         }
         if self.empty && !self.closed {
-            let Some(item) = receive(&self.full)? else {
+            let Some(item) = receive(&self.full, self.from.gone())? else {
                 return Ok(moved);
             };
             let given = match item {
@@ -302,7 +312,7 @@ impl In {
                     session.input_absent(self.port)
                 }
             };
-            given.map_err(|err| err.to_string())?;
+            given?;
             moved.any = true;
         }
         Ok(moved)
@@ -311,26 +321,26 @@ impl In {
 
 impl Sending {
     /// What the producer published next, if anything.
-    pub fn next(&self) -> Result<Option<Item>, String> {
-        receive(&self.full)
+    pub fn next(&self) -> WcolResult<Option<Item>> {
+        receive(&self.full, TASK_GONE)
     }
 
     /// The producer's buffer, its bytes sent: whether the producer waits for it, and needs a
     /// wake.
-    pub fn give_back(&self, buf: Box<[u8]>) -> Result<bool, String> {
+    pub fn give_back(&self, buf: Box<[u8]>) -> WcolResult<bool> {
         give_back(&self.free, &self.waiting, buf)
     }
 }
 
 impl Receiving {
     /// A buffer the consumer gave back, if any: where the next bytes land.
-    pub fn free(&self) -> Result<Option<Box<[u8]>>, String> {
-        receive(&self.free)
+    pub fn free(&self) -> WcolResult<Option<Box<[u8]>>> {
+        receive(&self.free, TASK_GONE)
     }
 
     /// Publish a buffer that holds the producer's bytes, or the stream's end.
-    pub fn publish(&self, item: Item) -> Result<(), String> {
-        send(&self.full, item)
+    pub fn publish(&self, item: Item) -> WcolResult<()> {
+        send(&self.full, item, TASK_GONE)
     }
 }
 
@@ -340,30 +350,43 @@ fn give_back(
     free: &SyncSender<Box<[u8]>>,
     waiting: &AtomicBool,
     buf: Box<[u8]>,
-) -> Result<bool, String> {
+) -> WcolResult<bool> {
     match free.try_send(buf) {
         // A producer that has ended takes nothing back: the buffer is freed here.
         Ok(()) | Err(TrySendError::Disconnected(_)) => {}
-        Err(TrySendError::Full(_)) => {
-            return Err("an edge queue is full, which its places rule out".into())
-        }
+        Err(TrySendError::Full(_)) => return Err(full()),
     }
     fence(Ordering::SeqCst);
     Ok(waiting.swap(false, Ordering::SeqCst))
 }
 
-fn send<T>(queue: &SyncSender<T>, item: T) -> Result<(), String> {
+/// What it means to a transport's half that the task's end of the edge is gone: the task
+/// stopped, for a reason that is its own and that its run tells.
+const TASK_GONE: ErrorClass = ErrorClass::Retryable;
+
+/// A queue has a place for every item its edge can hold at once: a full one is a bug.
+fn full() -> WcolError {
+    let why = "an edge queue is full, which its places rule out";
+    WcolError::new(ErrorClass::Bug, why)
+}
+
+/// The queue's other end was dropped, which is of class `gone` to this one.
+fn gone(gone: ErrorClass) -> WcolError {
+    WcolError::new(gone, "an edge's other end is gone")
+}
+
+fn send<T>(queue: &SyncSender<T>, item: T, gone_is: ErrorClass) -> WcolResult<()> {
     queue.try_send(item).map_err(|err| match err {
-        TrySendError::Full(_) => "an edge queue is full, which its places rule out".into(),
-        TrySendError::Disconnected(_) => "an edge's other end is gone".into(),
+        TrySendError::Full(_) => full(),
+        TrySendError::Disconnected(_) => gone(gone_is),
     })
 }
 
-fn receive<T>(queue: &Receiver<T>) -> Result<Option<T>, String> {
+fn receive<T>(queue: &Receiver<T>, gone_is: ErrorClass) -> WcolResult<Option<T>> {
     match queue.try_recv() {
         Ok(item) => Ok(Some(item)),
         Err(TryRecvError::Empty) => Ok(None),
-        Err(TryRecvError::Disconnected) => Err("an edge's other end is gone".into()),
+        Err(TryRecvError::Disconnected) => Err(gone(gone_is)),
     }
 }
 

@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::execution_graph::ExecutionTask;
 
 /// Remaining units by group, then by task in task order.
@@ -28,7 +29,7 @@ impl Claims {
 
     /// The next unit for `task`, `None` when its group has none left; an error for a task
     /// that has no work.
-    pub(super) fn next(&mut self, task: u32) -> Result<Option<u32>, String> {
+    pub(super) fn next(&mut self, task: u32) -> WcolResult<Option<u32>> {
         let (group, own) = self
             .0
             .values_mut()
@@ -36,7 +37,11 @@ impl Claims {
                 let own = group.iter().position(|(id, _)| *id == task)?;
                 Some((group, own))
             })
-            .ok_or_else(|| format!("task {task} claims a unit but has no work"))?;
+            .ok_or_else(|| {
+                // A plan gives every scan that claims its work: the graph is wrong, not the job.
+                let why = format!("task {task} claims a unit but has no work");
+                WcolError::new(ErrorClass::Bug, why)
+            })?;
         let mut fullest = own;
         for (index, (_, queue)) in group.iter().enumerate() {
             if queue.len() > group[fullest].1.len() {
@@ -102,7 +107,9 @@ mod tests {
             }
         }
         assert_eq!(given, [(2, 1), (2, 2), (3, 30), (1, 3), (2, 4)]);
-        assert!(claims.next(4).is_err());
+        let err = claims.next(4).err().unwrap();
+        let why = "task 4 claims a unit but has no work".to_string();
+        assert_eq!((err.class(), err.to_string()), (ErrorClass::Bug, why));
     }
 
     #[test]

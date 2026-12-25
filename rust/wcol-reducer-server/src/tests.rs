@@ -8,7 +8,6 @@ use wcol_exec::program::types::{AggExpr, AggKind};
 use wcol_exec::tasks::reduce::encode_program;
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_exec::transport::port_budget::Slots;
-use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 
 /// The INT32 column the reducer groups by.
 fn region() -> CatalogColumn {
@@ -196,6 +195,30 @@ fn a_broken_edge_fails_the_reducer() {
     read_output(&state).unwrap();
 }
 
+/// An edge that comes once the reducer has stopped is told so as a failure of the service, not
+/// as a conflict of the sender's making: the reducer's status says why it stopped.
+#[test]
+fn an_edge_to_a_reducer_that_stopped_is_answered_by_its_failures_class() {
+    let state = started(2);
+    assert_eq!(put(&state, 0, &mut Broken(None)), 400);
+    let target = "/absent/1";
+    let Reply::Text(code, why) = call(&state, Method::Post, target, &mut io::empty()) else {
+        panic!("a stream");
+    };
+    assert_eq!((code, why.as_str()), (503, "an edge's other end is gone"));
+    let codes = [
+        (ErrorClass::BadInput, 400),
+        (ErrorClass::Refused, 422),
+        (ErrorClass::Retryable, 503),
+        (ErrorClass::Bug, 500),
+    ];
+    for (class, code) in codes {
+        assert_eq!(edge_failure_code(class), code);
+    }
+    assert_eq!(stopped().class(), ErrorClass::Retryable);
+    assert_eq!(stopped().to_string(), "the reducer stopped");
+}
+
 #[test]
 fn a_program_the_reducer_cannot_run_is_answered_with_its_class() {
     let state = Arc::new(State::new());
@@ -269,6 +292,18 @@ fn a_second_start_is_refused() {
         &mut io::empty(),
     );
     assert_eq!(code(reply), 400);
+}
+
+#[test]
+fn a_program_past_its_length_is_refused_before_it_is_held() {
+    let state = Arc::new(State::new());
+    let mut endless = io::repeat(0);
+    let reply = call(&state, Method::Post, "/start?inputs=1", &mut endless);
+    let refused = format!(
+        "error {}: the reducer's program is longer than 16777216 bytes",
+        ErrorClass::Refused.code()
+    );
+    assert_eq!(said(reply), (413, refused));
 }
 
 /// What a short answer says: its code and its text.

@@ -16,7 +16,7 @@ mod values;
 pub(crate) use tail::Tail;
 pub(crate) use task::Scopes;
 pub use task::{config, task_bytes, FinaliseError};
-pub(crate) use task::{FinaliseTask, Input, Merge, Rows, Streamed};
+pub(crate) use task::{FinaliseAction, FinaliseTask, Input, Rows};
 pub use values::ValuesError;
 
 use crate::program::codec::{

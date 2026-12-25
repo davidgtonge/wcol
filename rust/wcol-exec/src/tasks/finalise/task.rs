@@ -246,7 +246,7 @@ pub(crate) struct FinaliseTask {
     pub(crate) input: Input,
     pub(crate) tail: Tail,
     /// The tail's end is queued: nothing more is read.
-    pub(crate) ended: bool,
+    ended: bool,
 }
 
 /// A threaded native host moves a task between threads (`docs/native-host.md`, section 7).
@@ -444,8 +444,10 @@ impl Stream {
 }
 
 mod rows;
+mod step;
 use rows::RowPort;
 pub(crate) use rows::{Rows, Scopes};
+pub(crate) use step::FinaliseAction;
 
 #[cfg(test)]
 mod tests;

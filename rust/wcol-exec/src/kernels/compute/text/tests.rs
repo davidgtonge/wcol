@@ -761,3 +761,35 @@ fn maps_of_rows_and_entries_match_each_value_mapped() {
         }
     }
 }
+
+/// Text past the 4 GiB a column's offsets reach is WCOL's limit on valid rows, refused and
+/// not a bug, before its room is asked for: a batch's mapped rows, and a dictionary's entries.
+#[test]
+fn mapped_text_past_4_gib_is_refused() {
+    let past = u32::MAX as usize + 1;
+    let refused = |err: WcolError| (err.class(), err.as_str().to_string());
+    let batch = write_rows(&mut [0], &mut Vec::new(), 0, past, |_, _, _| Ok(()));
+    assert_eq!(
+        refused(batch.unwrap_err()),
+        (
+            ErrorClass::Refused,
+            "a batch of text past 4 GiB".to_string()
+        )
+    );
+    // A megabyte entry that a map may make 4097 times as long.
+    let (ends, bytes) = ([1u32 << 20], vec![b'a'; 1 << 20]);
+    let entries = Entries::Bytes(&ends, &bytes);
+    let dictionary = "a dictionary's mapped text past 4 GiB".to_string();
+    for times in [4097, usize::MAX] {
+        let growth = Growth {
+            times,
+            per: 1,
+            text: 0,
+        };
+        let mut map = Map::new(&TextMap::Lower).unwrap();
+        assert_eq!(
+            refused(mapped(&mut map, growth, entries).unwrap_err()),
+            (ErrorClass::Refused, dictionary.clone())
+        );
+    }
+}

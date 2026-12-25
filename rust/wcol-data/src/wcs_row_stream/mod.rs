@@ -213,7 +213,7 @@ impl RowBatchWcsEgress {
         }
         self.views = emptied_views(columns);
         if !self.plain.is_empty() {
-            batch.expand_dicts(&self.plain).map_err(WcolError::from)?;
+            batch.expand_dicts(&self.plain)?;
         }
         Ok(())
     }
@@ -264,7 +264,7 @@ impl RowBatchWcsEgress {
                 }
             }
             if first || !added.is_empty() {
-                let chunk = dict.subset(&added).map_err(WcolError::from)?;
+                let chunk = dict.subset(&added)?;
                 chunks.push((chunk, base));
             }
             Ok(())

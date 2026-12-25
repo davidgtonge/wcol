@@ -1,6 +1,7 @@
 use super::values::{gather, FloatVec, IntVec};
 use super::wcol_batch::{
-    holds_null, pack_utf8, utf8_span, DictRef, DictionaryValues, Entries, WcolBatch, WcolColumn,
+    holds_null, pack_utf8, text_end, utf8_span, DictRef, DictionaryValues, Entries, WcolBatch,
+    WcolColumn,
 };
 use crate::error::{WcolError, WcolResult};
 use crate::mask::{for_each_set, SelectionMask};
@@ -158,13 +159,13 @@ impl OwnedColumn {
 
     /// No rows yet of its column, kind and width, a dictionary's as [`Self::empty_resolved`]
     /// has them, with room for `rows` rows and, a string column, `strings` bytes.
-    fn empty_with(&self, rows: usize, strings: usize) -> Result<Self, String> {
+    fn empty_with(&self, rows: usize, strings: usize) -> WcolResult<Self> {
         let data = match &self.data {
             OwnedData::I64(values) => OwnedData::I64(values.with_capacity(rows)),
             OwnedData::F64(values) => OwnedData::F64(values.with_capacity(rows)),
             OwnedData::Utf8 { .. } => {
                 // Its last offset is its largest: if that fits, every one does.
-                u32::try_from(strings).map_err(|_| "a batch of text past 4 GiB")?;
+                text_end(strings, "a batch of text past 4 GiB")?;
                 OwnedData::empty_utf8(rows, strings)
             }
             OwnedData::DictId { .. } => {
@@ -231,9 +232,9 @@ impl OwnedColumn {
 
     /// Append `from`'s rows, whole, a dictionary's as its entries' values: a null row's is zero,
     /// or empty. Numbers of two widths are held at 64 bits.
-    fn append(&mut self, from: &Self) -> Result<(), String> {
+    fn append(&mut self, from: &Self) -> WcolResult<()> {
         if self.column != from.column {
-            return Err("append of another column".to_string());
+            return Err("append of another column".into());
         }
         let present = &from.nulls;
         match (&mut self.data, &from.data) {
@@ -253,14 +254,14 @@ impl OwnedColumn {
                 },
             ) => {
                 let base = bytes.len();
-                u32::try_from(base + text.len()).map_err(|_| "a batch of text past 4 GiB")?;
+                text_end(base + text.len(), "a batch of text past 4 GiB")?;
                 offsets.extend(from.iter().skip(1).map(|end| base as u32 + end));
                 bytes.extend_from_slice(text);
             }
             (OwnedData::Utf8 { offsets, bytes }, OwnedData::DictId { ids, dict }) => {
                 append_strings(offsets, bytes, ids, present, dict.as_entries())?
             }
-            _ => return Err("append of a column of another kind".to_string()),
+            _ => return Err("append of a column of another kind".into()),
         }
         self.nulls.extend_from_slice(present);
         Ok(())
@@ -401,7 +402,7 @@ impl OwnedWcolBatch {
 
     /// Each column, and a dictionary column's dictionary, numbered as `to` numbers it: a
     /// column it does not number is an error.
-    pub fn renumber(&mut self, to: impl Fn(u32) -> Option<u32>) -> Result<(), String> {
+    pub fn renumber(&mut self, to: impl Fn(u32) -> Option<u32>) -> WcolResult<()> {
         for col in &mut self.columns {
             let column = col.column;
             col.column = to(column).ok_or_else(|| format!("no number for column {column}"))?;
@@ -472,7 +473,7 @@ impl OwnedWcolBatch {
     }
 
     /// Replace the dictionary columns `columns` with their plain values.
-    pub fn expand_dicts(&mut self, columns: &[u32]) -> Result<(), String> {
+    pub fn expand_dicts(&mut self, columns: &[u32]) -> WcolResult<()> {
         for col in &mut self.columns {
             let OwnedData::DictId { ids, .. } = &col.data else {
                 continue;
@@ -488,16 +489,16 @@ impl OwnedWcolBatch {
 
     /// `other`'s columns after this batch's: the same rows, side by side, neither masked.
     /// `other` holds no dictionary ids, so its columns need none of this batch's scope.
-    pub fn append_columns(&mut self, other: Self) -> Result<(), String> {
+    pub fn append_columns(&mut self, other: Self) -> WcolResult<()> {
         if other.row_count != self.row_count {
-            return Err("appended columns of another row count".to_string());
+            return Err("appended columns of another row count".into());
         }
         if self.selection.is_some() || other.selection.is_some() {
-            return Err("appended columns of a masked batch".to_string());
+            return Err("appended columns of a masked batch".into());
         }
         let dictionary = |col: &OwnedColumn| matches!(col.data, OwnedData::DictId { .. });
         if other.columns.iter().any(dictionary) {
-            return Err("appended columns of dictionary ids".to_string());
+            return Err("appended columns of dictionary ids".into());
         }
         self.columns.extend(other.columns);
         Ok(())
@@ -505,9 +506,9 @@ impl OwnedWcolBatch {
 
     /// One more row, NULL in every column: a value of zero (an empty string, id 0), not
     /// present. An empty `nulls` means every row is present, so it is filled out first.
-    pub fn push_null_row(&mut self) -> Result<(), String> {
+    pub fn push_null_row(&mut self) -> WcolResult<()> {
         if self.selection.is_some() {
-            return Err("a NULL row pushed to a masked batch".to_string());
+            return Err("a NULL row pushed to a masked batch".into());
         }
         let rows = self.row_count;
         for col in &mut self.columns {
@@ -551,7 +552,7 @@ impl OwnedWcolBatch {
     /// The rows of `view` that `selected` selects, mask words of its rows, or all of them
     /// without, copied into a batch with no mask. Shared dictionaries are shared, lent ones
     /// copied.
-    pub fn from_view(view: &WcolBatch<'_>, selected: Option<&[u32]>) -> Result<Self, String> {
+    pub fn from_view(view: &WcolBatch<'_>, selected: Option<&[u32]>) -> WcolResult<Self> {
         let mut out = Self::empty();
         let Some(words) = selected else {
             out.dict_scope = view.dict_scope;
@@ -582,8 +583,7 @@ impl OwnedWcolBatch {
                     data,
                 });
             }
-            out.set_row_count(view.row_count)
-                .map_err(|e| e.to_string())?;
+            out.set_row_count(view.row_count)?;
             return Ok(out);
         };
         let mut rows = Vec::with_capacity(crate::mask::count(words) as usize);
@@ -600,20 +600,20 @@ impl OwnedWcolBatch {
     /// them. Its scope and dictionaries become `src`'s. A column keeps its room where it holds
     /// `src`'s column at the same place, kind and width, so a batch refilled again and again,
     /// as top-k refills an evicted row's, allocates only as its columns grow.
-    pub fn refill_from(&mut self, src: &WcolBatch<'_>, rows: &[usize]) -> Result<(), String> {
+    pub fn refill_from(&mut self, src: &WcolBatch<'_>, rows: &[usize]) -> WcolResult<()> {
         self.refill(src, rows, Ids::Kept)
     }
 
     /// This batch's rows become rows `rows` of `src` as [`Self::refill_from`] makes them, but
     /// each dictionary column's rows as its entries' values: the batch holds no dictionary,
     /// so it keeps none alive, and it may refill from one lent only for the step.
-    pub fn refill_resolved(&mut self, src: &WcolBatch<'_>, rows: &[usize]) -> Result<(), String> {
+    pub fn refill_resolved(&mut self, src: &WcolBatch<'_>, rows: &[usize]) -> WcolResult<()> {
         self.refill(src, rows, Ids::Resolved)
     }
 
-    fn refill(&mut self, src: &WcolBatch<'_>, rows: &[usize], ids: Ids) -> Result<(), String> {
+    fn refill(&mut self, src: &WcolBatch<'_>, rows: &[usize], ids: Ids) -> WcolResult<()> {
         if rows.iter().any(|&row| row >= src.row_count) {
-            return Err("gather row out of range".to_string());
+            return Err("gather row out of range".into());
         }
         self.row_count = 0;
         self.selection = None;
@@ -644,7 +644,7 @@ impl OwnedWcolBatch {
 
     /// The rows of `batches`, in order, in one batch: each column's room is reserved once for
     /// all of them. Every batch has the first's columns, and no mask.
-    pub fn concat(batches: &[&OwnedWcolBatch]) -> Result<Self, String> {
+    pub fn concat(batches: &[&OwnedWcolBatch]) -> WcolResult<Self> {
         let Some(first) = batches.first() else {
             return Ok(Self::empty());
         };
@@ -662,7 +662,7 @@ impl OwnedWcolBatch {
 
     /// No rows yet of its columns, dictionaries' as plain ones, with room for `rows` whose
     /// strings are as long as its own on average.
-    pub fn with_room(&self, rows: usize) -> Result<Self, String> {
+    pub fn with_room(&self, rows: usize) -> WcolResult<Self> {
         let text = |at: usize| {
             let text = self.columns[at].text_bytes().unwrap_or(0);
             text.saturating_mul(rows) / self.row_count.max(1)
@@ -670,7 +670,7 @@ impl OwnedWcolBatch {
         self.empty_with(rows, text)
     }
 
-    fn empty_with(&self, rows: usize, text: impl Fn(usize) -> usize) -> Result<Self, String> {
+    fn empty_with(&self, rows: usize, text: impl Fn(usize) -> usize) -> WcolResult<Self> {
         let columns = self.columns.iter().enumerate();
         Ok(Self {
             dict_scope: self.dict_scope,
@@ -683,12 +683,12 @@ impl OwnedWcolBatch {
 
     /// Append `from`'s rows, whole columns at a time, to a batch of the same columns that holds
     /// no dictionary: theirs arrive as their entries' values.
-    pub fn append(&mut self, from: &Self) -> Result<(), String> {
+    pub fn append(&mut self, from: &Self) -> WcolResult<()> {
         if self.selection.is_some() || from.selection.is_some() {
-            return Err("append of a masked batch".to_string());
+            return Err("append of a masked batch".into());
         }
         if self.columns.len() != from.columns.len() {
-            return Err("append of other columns".to_string());
+            return Err("append of other columns".into());
         }
         for (column, from) in self.columns.iter_mut().zip(&from.columns) {
             column.append(from)?;
@@ -818,10 +818,10 @@ impl OwnedWcolBatch {
     /// Append rows `rows` of `view`, all in range, column by column: each column's room is
     /// reserved once, for every row it gains. Columns pair by place, as a view may hold one
     /// column twice.
-    fn gather(&mut self, view: &WcolBatch<'_>, rows: &[usize]) -> Result<(), String> {
+    fn gather(&mut self, view: &WcolBatch<'_>, rows: &[usize]) -> WcolResult<()> {
         let ids = self.columns.iter().map(|col| col.column);
         if !ids.eq(view.columns.iter().map(WcolColumn::column)) {
-            return Err("gather of other columns".to_string());
+            return Err("gather of other columns".into());
         }
         for (dest, col) in self.columns.iter_mut().zip(view.columns) {
             match (&mut dest.data, *col) {
@@ -855,7 +855,7 @@ impl OwnedWcolBatch {
                     let span = |row| utf8_span(from, lengths, data, row);
                     let len: usize = rows.iter().map(|&row| span(row).len()).sum();
                     // The last offset is the largest: if it fits, every one does.
-                    u32::try_from(bytes.len() + len).map_err(|_| "utf8 gather overflow")?;
+                    text_end(bytes.len() + len, "utf8 gather overflow")?;
                     // Exact: a refilled row's room is what its string needs, as a top-k counts
                     // it, not a doubling.
                     bytes.reserve_exact(len);
@@ -865,12 +865,12 @@ impl OwnedWcolBatch {
                         offsets.push(bytes.len() as u32);
                     }
                 }
-                _ => return Err("gather column type mismatch".to_string()),
+                _ => return Err("gather column type mismatch".into()),
             }
             gather(&mut dest.nulls, col.nulls(), rows);
         }
         let next = self.row_count + rows.len();
-        self.set_row_count(next).map_err(|e| e.to_string())
+        self.set_row_count(next)
     }
 
     /// Build a batch view whose column slices borrow `self`, its columns in `out`, which is
@@ -894,7 +894,7 @@ fn gather_resolved(
     present: &[u8],
     entries: Entries<'_>,
     rows: &[usize],
-) -> Result<(), String> {
+) -> WcolResult<()> {
     let missing = |row: usize| format!("dictionary id {} out of range", ids[row]);
     let int = |row: usize| match present[row] {
         0 => Ok(0),
@@ -932,7 +932,7 @@ fn gather_resolved(
             for &row in rows {
                 len += span(row)?.len();
             }
-            u32::try_from(bytes.len() + len).map_err(|_| "utf8 gather overflow")?;
+            text_end(bytes.len() + len, "utf8 gather overflow")?;
             bytes.reserve_exact(len);
             offsets.reserve(rows.len());
             for &row in rows {
@@ -940,18 +940,13 @@ fn gather_resolved(
                 offsets.push(bytes.len() as u32);
             }
         }
-        _ => return Err("gather column type mismatch".to_string()),
+        _ => return Err("gather column type mismatch".into()),
     }
     Ok(())
 }
 
 /// Append each row's entry of a dictionary of integers.
-fn append_ints(
-    to: &mut IntVec,
-    ids: &[u32],
-    nulls: &[u8],
-    entries: Entries<'_>,
-) -> Result<(), String> {
+fn append_ints(to: &mut IntVec, ids: &[u32], nulls: &[u8], entries: Entries<'_>) -> WcolResult<()> {
     match (&mut *to, entries) {
         (IntVec::Bools(to), Entries::Bools(e)) => append_ids(to, ids, nulls, e, |[b]| b),
         (IntVec::I32(to), Entries::Int32(e)) => append_ids(to, ids, nulls, e, i32::from_le_bytes),
@@ -964,7 +959,7 @@ fn append_ints(
             to.widen();
             append_ints(to, ids, nulls, entries)
         }
-        _ => Err("append of a column of another kind".to_string()),
+        _ => Err("append of a column of another kind".into()),
     }
 }
 
@@ -974,7 +969,7 @@ fn append_floats(
     ids: &[u32],
     nulls: &[u8],
     entries: Entries<'_>,
-) -> Result<(), String> {
+) -> WcolResult<()> {
     match (&mut *to, entries) {
         (FloatVec::F32(to), Entries::Float(e)) => append_ids(to, ids, nulls, e, f32::from_le_bytes),
         (FloatVec::F64(to), Entries::Double(e)) => {
@@ -987,7 +982,7 @@ fn append_floats(
             to.widen();
             append_floats(to, ids, nulls, entries)
         }
-        _ => Err("append of a column of another kind".to_string()),
+        _ => Err("append of a column of another kind".into()),
     }
 }
 
@@ -998,9 +993,9 @@ fn append_strings(
     ids: &[u32],
     nulls: &[u8],
     entries: Entries<'_>,
-) -> Result<(), String> {
+) -> WcolResult<()> {
     let Entries::Bytes(..) = entries else {
-        return Err("append of a column of another kind".to_string());
+        return Err("append of a column of another kind".into());
     };
     offsets.reserve(ids.len());
     for (&id, &present) in ids.iter().zip(nulls) {
@@ -1013,7 +1008,7 @@ fn append_strings(
         offsets.push(bytes.len() as u32);
     }
     // The last offset is the largest: if it fits, every one does.
-    u32::try_from(bytes.len()).map_err(|_| "a batch of text past 4 GiB")?;
+    text_end(bytes.len(), "a batch of text past 4 GiB")?;
     Ok(())
 }
 
@@ -1025,7 +1020,7 @@ fn append_ids<const N: usize, T: Default>(
     nulls: &[u8],
     entries: &[u8],
     read: impl Fn([u8; N]) -> T,
-) -> Result<(), String> {
+) -> WcolResult<()> {
     let entries = entries.as_chunks::<N>().0;
     // Most batches have no NULL and every id in range, which one look at the whole batch tells:
     // then no row is checked by itself.
@@ -1490,5 +1485,48 @@ mod tests {
             rest.view_with(&mut got_columns).columns,
             &want.view_with(&mut want_columns).columns[..kept]
         );
+    }
+
+    /// Text past the 4 GiB a column's offsets reach is WCOL's limit on valid rows, refused and
+    /// not a bug, before its room is asked for: a megabyte string, plain or a dictionary's,
+    /// gathered or joined 4097 times.
+    #[test]
+    fn text_past_4_gib_is_refused() {
+        use crate::error::ErrorClass;
+        let text = vec![b'a'; 1 << 20];
+        let mut plain = OwnedWcolBatch::empty();
+        plain.push_utf8_column(7, vec![0, 1 << 20], text.clone(), vec![1]);
+        plain.set_row_count(1).unwrap();
+        let dict = DictionaryValues {
+            scope: 0,
+            column: 7,
+            entries: DictEntries::Bytes {
+                ends: Arc::new(vec![1 << 20]),
+                bytes: Arc::new(text),
+            },
+        };
+        let mut ids = OwnedWcolBatch::empty();
+        ids.push_dict_id_column(7, vec![0], vec![1], dict);
+        ids.set_row_count(1).unwrap();
+        let refused = |result: WcolResult<()>, what: &str| {
+            let err = result.unwrap_err();
+            assert_eq!((err.class(), err.as_str()), (ErrorClass::Refused, what));
+        };
+        let rows = vec![0; 4097];
+        let mut views = Vec::new();
+        for batch in [&plain, &ids] {
+            let view = batch.view_with(&mut views);
+            let mut out = OwnedWcolBatch::empty();
+            refused(out.refill_resolved(&view, &rows), "utf8 gather overflow");
+            let joined = OwnedWcolBatch::concat(&vec![batch; 4097]);
+            refused(joined.map(drop), "a batch of text past 4 GiB");
+            refused(
+                batch.with_room(4097).map(drop),
+                "a batch of text past 4 GiB",
+            );
+        }
+        let mut out = OwnedWcolBatch::empty();
+        let gathered = out.refill_from(&plain.view_with(&mut views), &rows);
+        refused(gathered, "utf8 gather overflow");
     }
 }

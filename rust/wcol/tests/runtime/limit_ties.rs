@@ -32,7 +32,7 @@ use jobs::{
 };
 use wcol::run_native::{run_native, Executor, Order, Source};
 use wcol_aggregate::Cut;
-use wcol_exec::program::types::{SortKey, SortTarget};
+use wcol_exec::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_plan::plan::job_plan::JobPlan;
 use wcol_plan::plan::late_rows::plan_late_pick;
 use wcol_plan::plan::{plan_sql, ExecutionPlan, PhysicalPlannerConfig, Shape, TaskProgram};
@@ -415,8 +415,7 @@ fn a_late_read_picks_by_the_querys_own_keys_then_row_id() {
     };
     let ascending = |column| SortKey {
         target: SortTarget::Column(column),
-        descending: false,
-        nulls_first: false,
+        order: KeyOrder::ASCENDING,
     };
     let picked_by = [
         ascending(column("EventTime") as u32),

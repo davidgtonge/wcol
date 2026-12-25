@@ -206,18 +206,15 @@ impl TopKOp {
         }
         let first = self.heap.peek()?.parts.first()?;
         match (&first.cell, first.key) {
-            (
-                &Cell::Int(value),
-                RowSortKey {
-                    column,
-                    descending,
-                    nulls_first: false,
-                },
-            ) => Some(Predicate::Compare {
-                column,
-                op: if descending { CmpOp::GtEq } else { CmpOp::LtEq },
-                value: Literal::Int(value),
-            }),
+            (&Cell::Int(value), RowSortKey { column, order }) if !order.nulls_first => {
+                let op = if order.descending {
+                    CmpOp::GtEq
+                } else {
+                    CmpOp::LtEq
+                };
+                let value = Literal::Int(value);
+                Some(Predicate::Compare { column, op, value })
+            }
             _ => None,
         }
     }
@@ -388,7 +385,7 @@ fn cmp_row(
 
 fn cmp_part(a: Part<'_>, b: Part<'_>, key: &RowSortKey) -> Ordering {
     let present = |part: &Part<'_>| !matches!(part, Part::Null);
-    cmp_sort_presence(present(&a), present(&b), key.order(), || match (a, b) {
+    cmp_sort_presence(present(&a), present(&b), key.order, || match (a, b) {
         (Part::Int(x), Part::Int(y)) => x.cmp(&y),
         (Part::Float(x), Part::Float(y)) => x.cmp(&y),
         (Part::Bytes(x), Part::Bytes(y)) => x.cmp(y),

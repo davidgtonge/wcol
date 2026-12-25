@@ -10,11 +10,11 @@ use super::super::{AggFn, Expr, FrameBound, Window, WindowFrame};
 use super::columns::column_id;
 use super::literal::{column_literal, expr_to_literal, ColumnLiteral};
 use super::output::output_name;
-use super::{Columns, PlanError};
+use super::{sort_key, Columns, PlanError};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{CastTo, ColumnExpr, Type};
 use wcol_exec::program::result_columns::Print;
-use wcol_exec::program::types::{self, AggKind, Frame, Pick, SortKey, SortTarget, WindowFunction};
+use wcol_exec::program::types::{self, AggKind, Frame, Pick, SortTarget, WindowFunction};
 use wcol_predicate::Literal;
 
 const FUNCTIONS: &str = "a window function other than ROW_NUMBER(), RANK(), DENSE_RANK(), LAG, \
@@ -96,11 +96,10 @@ pub(super) fn plan_window(
     let partition = window.partition.iter().map(|key| cols.resolve(key));
     let partition = partition.collect::<Result<_, _>>()?;
     let order = window.order.iter().map(|item| {
-        Ok(SortKey {
-            target: SortTarget::Column(cols.resolve(&item.expr)?),
-            descending: item.desc,
-            nulls_first: item.nulls_first,
-        })
+        Ok(sort_key(
+            SortTarget::Column(cols.resolve(&item.expr)?),
+            item,
+        ))
     });
     Ok(types::Window {
         column: 0,

@@ -1,6 +1,6 @@
 use super::memory::fused_bytes;
 use super::*;
-use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
+use crate::program::types::{AggExpr, AggKind, KeyOrder, SortKey, SortTarget};
 use crate::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use crate::tasks::output::{Combines, Kept, RowOutput};
 use crate::tasks::reduce::Unsupported;
@@ -108,8 +108,7 @@ fn top_k(n: u64) -> ScanOutput {
         keep: Keep::Top(TopK {
             keys: vec![SortKey {
                 target: SortTarget::Column(0),
-                descending: false,
-                nulls_first: false,
+                order: KeyOrder::ASCENDING,
             }],
             n,
         }),
@@ -156,8 +155,7 @@ fn row_outputs_write_their_ports() {
     let ranges = RowSend::Ranges {
         keys: vec![SortKey {
             target: SortTarget::Column(0),
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }],
         splits: vec![vec![Literal::Int(10)], vec![Literal::Int(20)]],
     };
@@ -354,6 +352,31 @@ fn residual_floor(filter: Vec<Predicate>, computed: Vec<Computed>) -> usize {
         .extend(computed.iter().map(|_| catalog()[0].clone()));
     program.computed = computed;
     task_bytes(&program, slots, 1).unwrap() - program.heap_bytes()
+}
+
+/// A scan the scanner does not scan is its limit on a valid file, so its floor is refused with
+/// the scanner's own message, as its planner refuses it: here a chunk past 128 TiB of its file.
+#[test]
+fn a_floor_of_a_scan_the_scanner_refuses_is_refused() {
+    let slots = Slots {
+        input: 0,
+        output: 32 << 10,
+    };
+    let mut program = program(Vec::new(), rows(RowSend::Coordinator));
+    let parquet = program.source.input.parquet_mut().unwrap();
+    parquet.groups[1].chunks[0].offset = 1 << 47;
+    let refused = task_bytes(&program, slots, 1).unwrap_err();
+    let far = "scanner: column 2 of row group 3 ends past 128 TiB of its file";
+    assert_eq!(
+        refused,
+        ScanTaskError::Open(WcolError::new(ErrorClass::Refused, far))
+    );
+    let refused = WcolError::from(refused);
+    assert_eq!(refused.class(), ErrorClass::Refused);
+    assert_eq!(
+        refused.as_str(),
+        format!("the scan task cannot open: {far}")
+    );
 }
 
 #[test]

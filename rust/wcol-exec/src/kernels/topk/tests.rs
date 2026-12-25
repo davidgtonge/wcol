@@ -1,5 +1,6 @@
 use super::*;
 use crate::kernels::filter::BatchFilter;
+use crate::program::types::KeyOrder;
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 
 /// Rows of an id (column 0), a first key (1) and a second key (2), NULL where `None`.
@@ -38,8 +39,10 @@ fn catalog() -> Vec<CatalogColumn> {
 fn key(column: u32, descending: bool, nulls_first: bool) -> RowSortKey {
     RowSortKey {
         column,
-        descending,
-        nulls_first,
+        order: KeyOrder {
+            descending,
+            nulls_first,
+        },
     }
 }
 

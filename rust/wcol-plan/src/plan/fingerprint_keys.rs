@@ -39,7 +39,7 @@ use wcol_data::error::WcolResult;
 use wcol_data::OwnedWcolBatch;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
-use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, SortKey, SortTarget};
+use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, KeyOrder, SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_parquet::Plan;
 
@@ -97,7 +97,7 @@ pub(crate) fn top_counts(logical: &WcolLogicalPlan) -> Option<(u64, u64)> {
         return None;
     };
     let by_counts = |key: &SortKey| matches!(key.target, SortTarget::Aggregate(_));
-    let most_first = logical.sort.first().is_some_and(|key| key.descending);
+    let most_first = logical.sort.first().is_some_and(|key| key.order.descending);
     let few = skip.saturating_add(fetch) <= MOST_GROUPS;
     (few && most_first && logical.sort.iter().all(by_counts)).then_some((skip, fetch))
 }
@@ -182,8 +182,7 @@ pub(crate) fn fingerprint_query(
     let sort = std::mem::take(&mut plan.sort);
     let by_print = [low, high].map(|part| SortKey {
         target: SortTarget::Column(part),
-        descending: false,
-        nulls_first: false,
+        order: KeyOrder::ASCENDING,
     });
     plan.sort = (sort[..own_keys].iter().cloned().chain(by_print)).collect();
     // One group past those taken shows whether the cut falls between tied groups.
@@ -422,7 +421,7 @@ mod tests {
         let targets: Vec<_> = plan
             .sort
             .iter()
-            .map(|key| (key.target, key.descending))
+            .map(|key| (key.target, key.order.descending))
             .collect();
         let (by, column) = (SortTarget::Aggregate, SortTarget::Column);
         assert_eq!(

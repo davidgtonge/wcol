@@ -17,7 +17,9 @@ use wcol_aggregate::combine::Route;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;
 use wcol_exec::program::compute::Computed;
-use wcol_exec::program::types::{AggExpr, ClaimUnit, NodeId, SortKey, SortTarget, Window};
+use wcol_exec::program::types::{
+    AggExpr, ClaimUnit, KeyOrder, NodeId, SortKey, SortTarget, Window,
+};
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
 use wcol_parquet::physical_type::{INT32, INT64};
 
@@ -300,7 +302,9 @@ fn first_key(program: &ScanProgram) -> Option<(u32, bool)> {
         ScanOutput::Rows(_) => return None,
     };
     match key.target {
-        SortTarget::Column(column) if !key.nulls_first => Some((column, key.descending)),
+        SortTarget::Column(column) if !key.order.nulls_first => {
+            Some((column, key.order.descending))
+        }
         _ => None,
     }
 }
@@ -434,7 +438,7 @@ fn smallest(merge: &Merge, catalog: &[CatalogColumn], computed: &[Computed]) -> 
     let n = smallest_groups(merge.limit?)?;
     let first = merge.sort.first()?;
     let (key, aggregate) = (*merge.aggregate.group_by.first()?, &merge.aggregate);
-    let ascending = !first.descending && !first.nulls_first;
+    let ascending = first.order == KeyOrder::ASCENDING;
     let having = aggregate.having.is_some() || aggregate.keep.is_some();
     let read = !computed.iter().any(|column| column.id == key);
     let int = catalog

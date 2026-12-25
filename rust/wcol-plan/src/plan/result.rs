@@ -6,7 +6,7 @@
 //! them under these names ([`wcol_exec::tasks::finalise::json`]). Nothing here orders, windows
 //! or merges anything: a row root's steps name the windows it computes.
 
-use crate::plan::column_types::logical;
+use crate::plan::column_types::{logical, print};
 use crate::plan::logical::Limit;
 use crate::plan::physical_plan::{Merge, Shape, Sink, WcolPhysicalPlan};
 use crate::plan::refusal::refused;
@@ -149,7 +149,9 @@ pub fn row_file(
 }
 
 /// The Parquet column of each of a row query's result columns `results`, in order and under its
-/// name: a scanned or computed one as `catalog` types it, a window's as its function makes it.
+/// name: a scanned or computed one stored as `catalog` says, a window's as its function makes
+/// it, and each meaning what it prints as. The catalog types a computed column as the integer
+/// the scan holds, so only its result column says it is a DATE or a TIMESTAMP.
 pub fn row_export(
     catalog: &[CatalogColumn],
     windows: &[Window],
@@ -160,12 +162,30 @@ pub fn row_export(
             Some(window) => window_export(window, catalog)?,
             None => export_column(result.column, catalog)?,
         };
+        // A scanned column that prints as its file types it keeps that type whole: a text's
+        // annotation, a DECIMAL's precision.
+        let (physical, logical) = match print(column.logical) == result.print {
+            true => (column.physical, column.logical),
+            false => printed(result.print, column.physical),
+        };
         Ok(ExportColumn {
             name: result.name.clone(),
+            physical,
+            logical,
             ..column
         })
     });
     columns.collect()
+}
+
+/// How a file stores and types values that print as `print`, held as `physical`: a DATE is an
+/// INT32, whatever integer held its days.
+fn printed(print: Print, physical: i32) -> (i32, Logical) {
+    let physical = match print {
+        Print::Date => wcol_parquet::physical_type::INT32,
+        _ => physical,
+    };
+    (physical, logical(print, physical))
 }
 
 /// The Parquet column of `window`, which [`row_export`] names: a rank or count is INT64, a
@@ -327,16 +347,13 @@ pub fn export_steps(
                 }
             }
         };
-        let physical = match result.print == Print::Date {
-            true => INT32,
-            false => physical,
-        };
+        let (physical, logical) = printed(result.print, physical);
         export.push(ExportColumn {
             name: result.name.clone(),
             optional,
             physical,
             type_length,
-            logical: logical(result.print, physical),
+            logical,
             field_id: None,
         });
     }
@@ -455,3 +472,6 @@ pub fn i64_column_values(wcs: &[u8], column: u32) -> WcolResult<Vec<i64>> {
     }
     Ok(values)
 }
+
+#[cfg(test)]
+mod tests;

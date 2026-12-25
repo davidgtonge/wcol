@@ -103,10 +103,9 @@ impl Columns<'_, '_> {
         pattern: &str,
         replacement: &str,
     ) -> Result<ColumnExpr, PlanError> {
-        Replace::new(pattern, replacement).map_err(|_| {
-            PlanError::Unsupported(
-                "a REGEXP_REPLACE pattern or rewrite the scan cannot run as RE2 does",
-            )
+        Replace::new(pattern, replacement).map_err(|why| {
+            let refused = "a REGEXP_REPLACE pattern or rewrite the scan cannot run as RE2 does";
+            PlanError::UnsupportedFor(refused, why.into())
         })?;
         let (pattern, replacement) = (pattern.to_string(), replacement.to_string());
         self.map_text(

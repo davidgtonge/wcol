@@ -937,10 +937,13 @@ fn scans_are_sized_at_dispatch_or_refused() {
     // batches of 65,536 rows.
     let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
     let refused = plan_query_job(q23, &[("hits", &footer)], 32, 65_536, &config).unwrap_err();
+    // The scanner's own message and class, led by the node it was sized for.
+    let (needs, limit) = (
+        "node 0: resource limit: the scanner needs ",
+        " bytes for the scan before its pages and dictionaries, and the limit is 62914560",
+    );
     assert!(
-        refused
-            .as_str()
-            .contains("resource limit: the scanner needs"),
+        refused.as_str().starts_with(needs) && refused.as_str().ends_with(limit),
         "{refused}"
     );
     assert_eq!(refused.class(), ErrorClass::Refused);

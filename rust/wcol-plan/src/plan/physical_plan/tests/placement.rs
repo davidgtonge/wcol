@@ -1,4 +1,5 @@
 use super::*;
+use wcol_exec::program::types::KeyOrder;
 
 #[test]
 fn q1_sized_scan_is_one_node_and_a_full_file_uses_several() {
@@ -74,8 +75,7 @@ fn an_unordered_limit_reads_the_first_row_groups_that_hold_its_rows() {
     let ordered = WcolLogicalPlan {
         sort: vec![SortKey {
             target: SortTarget::Column(0),
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }],
         ..limited(0, Some(1))
     };

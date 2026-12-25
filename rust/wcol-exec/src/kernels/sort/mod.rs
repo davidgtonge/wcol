@@ -1,6 +1,6 @@
 //! Sort row batches by integer, float, string, or dictionary columns.
 //!
-//! Nulls sort last in both directions unless [`RowSortKey::nulls_first`]. Equal keys keep
+//! Nulls sort last in both directions unless [`KeyOrder::nulls_first`]. Equal keys keep
 //! input order. Floats use [`float_key`], so NaN sorts above `+inf` and `-0.0` ties with `0.0`.
 //! Strings compare as bytes, which is DuckDB's default binary collation. Dictionary ids compare
 //! as their resolved values, so ids from different scopes are not mixed.
@@ -20,8 +20,7 @@ pub const DEFAULT_SORT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowSortKey {
     pub column: u32,
-    pub descending: bool,
-    pub nulls_first: bool,
+    pub order: KeyOrder,
 }
 
 impl RowSortKey {
@@ -32,16 +31,8 @@ impl RowSortKey {
         };
         Ok(Self {
             column,
-            descending: key.descending,
-            nulls_first: key.nulls_first,
+            order: key.order,
         })
-    }
-
-    pub fn order(&self) -> KeyOrder {
-        KeyOrder {
-            descending: self.descending,
-            nulls_first: self.nulls_first,
-        }
     }
 }
 
@@ -661,7 +652,7 @@ pub(crate) fn cmp_rows(
     b: usize,
 ) -> std::cmp::Ordering {
     for &(slot, key) in keys {
-        let ord = cmp_cell(&columns[slot], a, b, key.order());
+        let ord = cmp_cell(&columns[slot], a, b, key.order);
         if ord.is_ne() {
             return ord;
         }

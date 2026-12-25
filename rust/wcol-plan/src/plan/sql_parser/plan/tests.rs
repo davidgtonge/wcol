@@ -259,7 +259,7 @@ fn sort_columns(plan: &WcolLogicalPlan) -> Vec<(u32, bool)> {
     };
     plan.sort
         .iter()
-        .map(|key| (column(key), key.descending))
+        .map(|key| (column(key), key.order.descending))
         .collect()
 }
 
@@ -964,9 +964,14 @@ fn patterns_plan_as_like_where_they_can_else_as_a_regex() {
     ] {
         assert!(matches!(filter(sql), Err(PlanError::Invalid(_))), "{sql}");
     }
+    // A pattern the scan cannot run as RE2 does is refused with why.
+    for sql in [r"regexp_matches(URL, '\b1')", r"regexp_matches(URL, '\pL')"] {
+        assert!(
+            matches!(filter(sql), Err(PlanError::UnsupportedFor(..))),
+            "{sql}"
+        );
+    }
     for sql in [
-        r"regexp_matches(URL, '\b1')",
-        r"regexp_matches(URL, '\pL')",
         "URL GLOB 'a?b'",
         "regexp_matches(URL, 'a', URL)",
         "strpos(URL, 'a')",
@@ -1107,8 +1112,10 @@ fn a_limit_breaks_ties_by_every_result_column_in_select_order() {
     };
     let key = |target, descending| SortKey {
         target,
-        descending,
-        nulls_first: false,
+        order: KeyOrder {
+            descending,
+            nulls_first: false,
+        },
     };
     // A result column that is already a key adds nothing.
     assert_eq!(
@@ -1381,7 +1388,7 @@ fn expressions_over_aggregates_are_values_of_each_group() {
     let targets: Vec<_> = logical
         .sort
         .iter()
-        .map(|k| (k.target, k.descending))
+        .map(|k| (k.target, k.order.descending))
         .collect();
     let values = |at: u32| SortTarget::Aggregate(5 + at);
     assert_eq!(targets, [(values(6), true), (values(0), false)]);

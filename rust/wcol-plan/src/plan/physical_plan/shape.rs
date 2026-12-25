@@ -2,7 +2,7 @@
 //! the shape that runs after its scans.
 
 use super::*;
-use wcol_exec::program::types::{check_aggregates, check_values};
+use wcol_exec::program::types::{check_aggregates, check_values, KeyOrder};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::scan::program::{Keep, TopK};
 
@@ -313,8 +313,7 @@ fn smallest_groups_first(
     }
     let ascending = |&key| SortKey {
         target: SortTarget::Column(key),
-        descending: false,
-        nulls_first: false,
+        order: KeyOrder::ASCENDING,
     };
     aggregate.group_by.iter().map(ascending).collect()
 }

@@ -99,7 +99,9 @@ pub(crate) fn row_id_catalog_column() -> CatalogColumn {
 /// the rest INT64 ([`ColumnExpr::ty`]), NULL where its input is, so the reducer proves nothing
 /// of it that its input's entry does not prove. Two numbers' arithmetic or comparison is NULL
 /// where either may be; a `CASE`, a remainder (by zero) and a float's arithmetic (past f64)
-/// may be NULL anywhere.
+/// may be NULL anywhere. It has no logical type: what its integer means is for its result
+/// column's print to say, as an answer and an export read it
+/// ([`row_export`](super::result::row_export)).
 pub(crate) fn computed_catalog_column(
     computed: &Computed,
     catalog: &[CatalogColumn],
@@ -451,15 +453,7 @@ fn scan_program(
     let scan = scan.map_err(|err| {
         // The planner sized the scan from footers it checked: what is left is what the scanner
         // cannot scan.
-        let class = match err {
-            Unscannable::Scanner(_) | Unscannable::TooLarge { .. } | Unscannable::TooFar { .. } => {
-                ErrorClass::Refused
-            }
-            Unscannable::MissingChunk { .. }
-            | Unscannable::UnknownColumn(_)
-            | Unscannable::Footer(_) => ErrorClass::Bug,
-        };
-        WcolError::new(class, format!("node {}: {err}", node.0))
+        WcolError::from(err).context(format_args!("node {}", node.0))
     })?;
     if let Some(parquet) = program.source.input.parquet_mut() {
         parquet.scan = scan;

@@ -129,9 +129,15 @@ fn a_finaliser_program_round_trips() {
     assert_eq!(format!("{decoded:?}"), format!("{stream:?}"));
 }
 
+/// Every operation's tag decodes to it, and the tags run from 0 with no gap, as they are on
+/// the wire.
 #[test]
 fn every_operation_of_a_value_round_trips() {
-    for op in OPS {
+    let ops: Vec<ValueOp> = (0..=u8::MAX).map_while(tag_op).collect();
+    assert_eq!(ops.len(), 17);
+    assert!((17..=u8::MAX).all(|tag| tag_op(tag).is_none()));
+    for (tag, op) in ops.into_iter().enumerate() {
+        assert_eq!(usize::from(op_tag(op)), tag);
         let apply = FinaliseProgram {
             computed: vec![GroupValue::Apply(Apply {
                 op,

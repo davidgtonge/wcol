@@ -112,13 +112,22 @@ pub(crate) fn split_keys(steps: &[CoordinatorStep]) -> Vec<u32> {
 /// its cuts together handle a third more rows than its last one does.
 const CUT_AFTER: usize = 3;
 
+/// How much of its input a tail may see at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sees {
+    /// All of it, should a step hold it.
+    Whole,
+    /// A frame's rows: it refuses a sort or a join, which would hold its whole input, and a
+    /// limit, which a shard export never takes.
+    Frames,
+}
+
 impl Tail {
-    /// The tail of `steps`, its row frames each at most a `slot_bytes` slot. A `streamed` tail
-    /// refuses a sort or a join, which would hold its whole input, and a limit, which a shard
-    /// export never takes.
+    /// The tail of `steps`, its row frames each at most a `slot_bytes` slot, which `sees` so
+    /// much of its input.
     pub(crate) fn open(
         steps: &[&CoordinatorStep],
-        streamed: bool,
+        sees: Sees,
         slot_bytes: usize,
     ) -> Result<Self, FinaliseError> {
         let mut tail = Self {
@@ -139,7 +148,7 @@ impl Tail {
                 | CoordinatorStep::Window(_)
                 | CoordinatorStep::Limit { .. }
                 | CoordinatorStep::RowsById { .. }
-                    if streamed =>
+                    if sees == Sees::Frames =>
                 {
                     return Err(FinaliseError::StreamSortsOrLimits);
                 }

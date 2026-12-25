@@ -7,8 +7,8 @@ use wcol_aggregate::frame::Origin;
 use wcol_aggregate::Reducer;
 
 use super::{config, task_bytes, Merge};
-use crate::stream_pool::StreamPoolSession;
-use crate::tasks::finalise::tail::Tail;
+use crate::stream_pool::{StreamPoolSession, STEP_PROGRESS, STEP_SPILL_EXEC};
+use crate::tasks::finalise::tail::{Sees, Tail};
 use crate::tasks::finalise::values::{self, FinalValues, GroupOrder};
 use crate::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 use crate::tasks::reduce::program::SpillTarget;
@@ -16,9 +16,9 @@ use crate::tasks::reduce::{frames, schema};
 use crate::tasks::row_sink::SINK_BYTES;
 use crate::testutil::wcs_frames;
 use crate::testutil::{
-    agg, assert_golden, catalog, drive_pool_growing, open_pool, run_pool, scan, scans, stream_of,
-    Query, SpillHost, BATCH_ROWS, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES,
-    URL, USER,
+    agg, assert_golden, catalog, drive_pool_growing, drive_pool_watched, open_pool, run_pool, scan,
+    scans, stream_of, Query, SpillHost, BATCH_ROWS, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE,
+    REGION, SLOT_BYTES, URL, USER,
 };
 use crate::transport::port_budget::Slots;
 use wcol_aggregate::stream::{FrameKind, HEADER_BYTES};
@@ -31,7 +31,7 @@ use crate::program::types::{
     WindowFunction,
 };
 use crate::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn, ExportFormat};
-use crate::transport::spill::{GrowPlan, Room, RunParts, RUN_PART_BYTES};
+use crate::transport::spill::{GrowPlan, Room, RunParts, RUN_PART_BYTES, SPILL_OP_RUN_READ};
 use wcol_data::wcs::{encode_frame, FRAME_END};
 use wcol_data::{utf8_span, DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
@@ -602,7 +602,7 @@ fn a_frame_refused_while_the_tail_waits_is_taken_once_when_offered_again() {
     assert!(frames.len() > 2, "several frames");
     let mut values = FinalValues::new(schema.clone(), Vec::new(), GroupOrder::KEYS).unwrap();
     let mut room = Room::new(0);
-    let mut tail = Tail::open(&[], false, 4096).unwrap();
+    let mut tail = Tail::open(&[], Sees::Whole, 4096).unwrap();
     let mut out = Vec::new();
     for frame in &frames {
         assert!(Merge::offer(&mut values, &mut room, &mut tail, frame.groups()).unwrap());
@@ -833,6 +833,38 @@ fn past_the_table() -> (FinaliseProgram, Vec<Vec<u8>>) {
         p,
         (0..INPUTS).map(|i| scan(q, 100 * i, 20, 1 << 30)).collect(),
     )
+}
+
+/// What both hosts rely on: a merging finaliser's step tells its host of an operation exactly
+/// when one waits, also when the step ends on its work limit as the reducer asks for it. And
+/// its reducer asks for a run read while the rows it sent still wait for port 0, so the read
+/// is under way as they go.
+#[test]
+fn a_merging_finaliser_tells_its_host_of_a_spill_op_in_the_step_that_asks() {
+    let (p, inputs) = past_the_table();
+    let session = open_pool(
+        RunParts::Equal(RUN_PART_BYTES),
+        &encode_finalise_program(&p),
+        inputs.len(),
+    )
+    .unwrap();
+    let mut host = SpillHost::default();
+    // The steps that did work and asked: each ended on its limit.
+    let (mut limits, mut ahead) = (0, 0);
+    let watch = |status: u32, s: &StreamPoolSession| {
+        let (told, op) = (status & STEP_SPILL_EXEC != 0, s.spill_op());
+        assert_eq!(told, op != 0, "a step tells its host of the operation {op}");
+        limits += usize::from(told && status & STEP_PROGRESS != 0);
+        ahead += usize::from(op == SPILL_OP_RUN_READ && s.rows_wait());
+    };
+    // One unit of work a step, so every operation is asked for on a step's limit.
+    let (rows, _) =
+        drive_pool_watched(session, &inputs, |s| host.serve(s), |_| true, 1, watch).unwrap();
+    assert!(limits > 0 && host.reads > 0, "it spilled on a step's limit");
+    assert!(ahead > 0, "a run read was asked for ahead of the rows");
+    let mut host = SpillHost::default();
+    let whole = v2_rows_of(&p, &inputs, |s| host.serve(s)).unwrap();
+    assert_eq!(sorted_cells(&rows), sorted_cells(&whole));
 }
 
 #[test]
@@ -1267,7 +1299,7 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
     let bytes = row_batches(|b, r| (b * 300 + r) as i64);
     let sort_users = CoordinatorStep::Sort(vec![sort(USER, true)]);
     for granted in [true, false] {
-        let mut tail = Tail::open(&[&sort_users], false, SLOT_BYTES as usize).unwrap();
+        let mut tail = Tail::open(&[&sort_users], Sees::Whole, SLOT_BYTES as usize).unwrap();
         let mut rows = Rows {
             ports: vec![RowPort::Waiting],
             room: Room::new(0),
@@ -1313,7 +1345,7 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
 #[test]
 fn a_sort_holds_a_dictionary_its_batches_share_once() {
     let sort_users = CoordinatorStep::Sort(vec![sort(USER, true)]);
-    let mut tail = Tail::open(&[&sort_users], false, SLOT_BYTES as usize).unwrap();
+    let mut tail = Tail::open(&[&sort_users], Sees::Whole, SLOT_BYTES as usize).unwrap();
     let first = dictionary_batch(0, 300, (0..1000).collect());
     let shared = first.clone();
     let own = dictionary_batch(0, 300, (0..1000).collect());
@@ -1509,7 +1541,7 @@ fn sorted_rows_leave_a_slot_at_a_time() {
     };
     let sends = |fetch| {
         let steps = steps(fetch);
-        let mut tail = Tail::open(&steps.iter().collect::<Vec<_>>(), false, 4096).unwrap();
+        let mut tail = Tail::open(&steps.iter().collect::<Vec<_>>(), Sees::Whole, 4096).unwrap();
         let mut ingress = RowBatchWcsIngress::new();
         ingress.feed(&input).unwrap();
         for batch in ingress.take_batches() {
@@ -1541,7 +1573,7 @@ fn a_sort_after_a_limit_is_refused() {
     ];
     assert!(Tail::open(
         &steps.iter().collect::<Vec<_>>(),
-        false,
+        Sees::Whole,
         SLOT_BYTES as usize
     )
     .is_err());

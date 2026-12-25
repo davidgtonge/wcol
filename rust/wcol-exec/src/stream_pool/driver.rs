@@ -124,27 +124,33 @@ impl Driver {
         max_work: u32,
         touched: &mut Ports,
     ) -> (u32, bool) {
+        // Each kind's flag is read where its task lies: this runs on every step of a session.
         match self {
             Driver::Reduce(task) => {
                 *touched |= 1;
-                reduce::step_ports(inputs, outputs, error, task, max_work as usize)
+                let work = reduce::step_ports(inputs, outputs, error, task, max_work);
+                (work, task.spill.op_code() != 0)
             }
+            // A finaliser's step says whether it waits on its host. One that reads rows or a
+            // stream asks only once its queued rows have gone to port 0; a merge's reducer may
+            // ask for its next run operation while they wait.
             Driver::Finalise(f) => {
                 *touched |= 1;
-                finalise::step_ports(inputs, outputs, error, f, max_work as usize)
+                finalise::step_ports(inputs, outputs, error, f, max_work)
             }
-            Driver::Scan(scan) => (
-                reading::step_ports(outputs, error, scan, max_work, touched),
-                scan.task.growth().is_some(),
-            ),
-            Driver::PageCopy(copy) => (
-                reading::step_ports(outputs, error, copy, max_work, touched),
-                false,
-            ),
-            Driver::Join(join) => (
-                join::step_ports(inputs, outputs, error, join, max_work, touched),
-                join.task.growth().is_some() || join.task.spilling().is_some(),
-            ),
+            Driver::Scan(scan) => {
+                let work = reading::step_ports(outputs, error, scan, max_work, touched);
+                (work, scan.task.growth().is_some())
+            }
+            Driver::PageCopy(copy) => {
+                let work = reading::step_ports(outputs, error, copy, max_work, touched);
+                (work, false)
+            }
+            Driver::Join(join) => {
+                let work = join::step_ports(inputs, outputs, error, join, max_work, touched);
+                let task = &join.task;
+                (work, task.growth().is_some() || task.spilling().is_some())
+            }
         }
     }
 
@@ -158,4 +164,27 @@ impl Driver {
             Driver::Join(join) => join.finished,
         }
     }
+}
+
+/// Repeat `step`, which says whether it moved the task on, until it does not, fails, or has
+/// done `max_work`: the work done. A failure is the session's `error`. Every kind of task is
+/// stepped through here.
+#[inline(always)]
+pub(super) fn step_until(
+    max_work: u32,
+    error: &mut Option<WcolError>,
+    mut step: impl FnMut() -> WcolResult<bool>,
+) -> u32 {
+    let mut work = 0;
+    while work < max_work {
+        match step() {
+            Ok(true) => work += 1,
+            Ok(false) => break,
+            Err(err) => {
+                *error = Some(err);
+                break;
+            }
+        }
+    }
+    work
 }

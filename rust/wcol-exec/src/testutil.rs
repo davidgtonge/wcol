@@ -201,10 +201,23 @@ pub(crate) fn drive_pool(
 /// [`drive_pool`], answering each growth the session asks for with `grant`: granted, or
 /// refused.
 pub(crate) fn drive_pool_growing(
+    s: StreamPoolSession,
+    inputs: &[Vec<u8>],
+    serve: impl FnMut(&mut StreamPoolSession),
+    grant: impl FnMut(GrowPlan) -> bool,
+) -> Result<(Vec<u8>, Vec<usize>), WcolError> {
+    drive_pool_watched(s, inputs, serve, grant, STEP_WORK, |_, _| {})
+}
+
+/// [`drive_pool_growing`] in steps of `work`, showing `watch` each step's status and the session
+/// as the step left it.
+pub(crate) fn drive_pool_watched(
     mut s: StreamPoolSession,
     inputs: &[Vec<u8>],
     mut serve: impl FnMut(&mut StreamPoolSession),
     mut grant: impl FnMut(GrowPlan) -> bool,
+    work: u32,
+    mut watch: impl FnMut(u32, &StreamPoolSession),
 ) -> Result<(Vec<u8>, Vec<usize>), WcolError> {
     let (mut fed, mut ended) = (vec![0; inputs.len()], vec![false; inputs.len()]);
     let (mut out, mut slots) = (Vec::new(), Vec::new());
@@ -233,10 +246,11 @@ pub(crate) fn drive_pool_growing(
             fed[i] += take;
         }
         let free: Vec<u32> = (0..inputs.len() as u32).map(|p| s.input_free(p)).collect();
-        let status = s.step(STEP_WORK);
+        let status = s.step(work);
         if status & STEP_FAILED != 0 {
             return Err(s.error().cloned().unwrap_or_else(|| "failed".into()));
         }
+        watch(status, &s);
         // A host may wait after a step without progress, so a step that frees a slot says so.
         if status & STEP_PROGRESS == 0 {
             for (port, was) in free.iter().enumerate() {

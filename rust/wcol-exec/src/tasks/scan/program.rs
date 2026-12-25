@@ -253,6 +253,7 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
             TextMap::RegexpReplace {
                 pattern: a,
                 replacement: b,
+                ..
             }
             | TextMap::Replace { from: a, to: b }
             | TextMap::Affix {

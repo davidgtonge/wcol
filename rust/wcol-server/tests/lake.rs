@@ -297,6 +297,26 @@ fn answers_trinos_sql_as_trino_does() {
             json!(["a", "b", "c"]),
             json!([["GB", "GB\u{A0}", "B"]]),
         ),
+        // A `$` is also before the last line break; each match is replaced; no match is NULL.
+        (
+            "events",
+            "SELECT COUNT(*) FROM t WHERE regexp_like(concat(country, '\n'), '^G[A-C]$')
+             AND id IN (299, 300)",
+            json!(["_col0"]),
+            json!([[1]]),
+        ),
+        (
+            "events",
+            "SELECT regexp_replace(user_name, '[a-z]', '<$0>') AS a, regexp_replace(user_name, 's|r') AS b,
+             regexp_extract(user_name, '([a-z]+)(\\d)', 2) AS c, regexp_extract(user_name, 'x') AS d,
+             regexp_count(user_name, '[a-z]') AS e, regexp_extract(country, '.') AS f
+             FROM t WHERE id IN (299, 300) ORDER BY id",
+            json!(["a", "b", "c", "d", "e", "f"]),
+            json!([
+                ["<u><s><e><r>4", "ue4", "4", null, 4, null],
+                ["<u><s><e><r>0", "ue0", "0", null, 4, "G"]
+            ]),
+        ),
         // One NULL makes the answer NULL.
         (
             "events",

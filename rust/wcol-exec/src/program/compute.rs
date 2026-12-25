@@ -88,12 +88,13 @@ pub enum Value {
 /// How a [`ColumnExpr::MapText`] maps each value, as DuckDB's function of its name does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextMap {
-    /// The first match of `pattern` replaced by `replacement`, as DuckDB's `REGEXP_REPLACE`
+    /// Those `matches` of `pattern` replaced by `replacement`, as DuckDB's `REGEXP_REPLACE`
     /// (RE2) does: `\0` to `\9` in it are the match and its groups, `\\` a backslash. A value
     /// with no match is itself.
     RegexpReplace {
         pattern: String,
         replacement: String,
+        matches: Matches,
     },
     /// Each code point in lower case, or upper: one code point for one, as DuckDB maps them.
     Lower,
@@ -118,6 +119,13 @@ pub enum TextMap {
         before: String,
         after: String,
     },
+}
+
+/// Which matches a [`TextMap::RegexpReplace`] replaces: DuckDB's option `g` is all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Matches {
+    First,
+    All,
 }
 
 /// Which ends of a text a [`TextMap::Trim`] strips.
@@ -412,6 +420,7 @@ const FIELDS: [DateField; 12] = [
     DateField::DayOfYear,
     DateField::Millisecond,
 ];
+const MATCHES: [Matches; 2] = [Matches::First, Matches::All];
 const ENDS: [Ends; 3] = [Ends::Both, Ends::Start, Ends::End];
 /// A [`Ticks`] by its place: days, then each [`TimeUnit`].
 const TICKS: [Ticks; 5] = [
@@ -580,8 +589,10 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
                 TextMap::RegexpReplace {
                     pattern,
                     replacement,
+                    matches,
                 } => {
                     out.push(REGEXP_REPLACE);
+                    out.push(*matches as u8);
                     push_str(out, pattern);
                     push_str(out, replacement);
                 }
@@ -708,6 +719,7 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
             text: read_var_u32(cur)?,
             map: match read_u8(cur)? {
                 REGEXP_REPLACE => TextMap::RegexpReplace {
+                    matches: read_tag(cur, &MATCHES)?,
                     pattern: read_str(cur)?,
                     replacement: read_str(cur)?,
                 },
@@ -793,6 +805,7 @@ mod tests {
                 map: TextMap::RegexpReplace {
                     pattern: r"^https?://([^/]+)/.*$".into(),
                     replacement: r"\1".into(),
+                    matches: Matches::All,
                 },
             },
             ColumnExpr::MapText {

@@ -125,7 +125,10 @@ pub(super) fn matching(
 /// `pattern` with DuckDB's regex `options`, and the flags they set: `i` ignores case and `c`
 /// does not; `s` lets `.` match a line break and `m`, `n` and `p` do not, the last of each
 /// winning; `l` reads the pattern as text, each character itself. `g` is REGEXP_REPLACE's alone.
-fn regex_options(pattern: &str, options: &str) -> Result<(String, &'static str), PlanError> {
+pub(super) fn regex_options(
+    pattern: &str,
+    options: &str,
+) -> Result<(String, &'static str), PlanError> {
     let (mut fold, mut dot_newline, mut literal) = (false, false, false);
     for option in options.chars() {
         match option {

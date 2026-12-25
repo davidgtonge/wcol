@@ -19,10 +19,12 @@ wcol-exec = { path = "../wcol-exec", features = ["coordinator"] }
 compact-parquet-thrift = "0.4.0"
 thiserror = "2"
 serde_json = "1"
+regex-syntax = { version = "0.8.11", default-features = false, optional = true }
 
 [features]
 default = []
-native = []
+# Trino's SQL, whose regular expressions it reads.
+native = ["dep:regex-syntax"]
 # Tables of CSV files (`docs/csv.md`), which only the native host opens.
 csv = ["wcol-exec/csv"]
 # `CREATE MODEL`: plans its k-means. Without it the planner refuses the job.

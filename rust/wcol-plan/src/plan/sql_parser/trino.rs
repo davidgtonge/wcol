@@ -10,6 +10,7 @@ use super::{
     AggFn, BinOp, Expr, Ident, Join, JoinKind, Names as MadeUp, PlanError, Query, SelectItem,
     Source, TableShape, Written,
 };
+use regex::Pattern;
 use std::mem::take;
 
 /// A column's type, as far as Trino differs in it.
@@ -25,8 +26,8 @@ pub enum Alike {
     No,
 }
 
-/// The most expressions an argument is that a GREATEST or LEAST repeats, to test it for NULL: one
-/// within another would double at each level.
+/// The most expressions an argument is that is repeated, as a GREATEST's is to test it for NULL:
+/// one within another would double at each level.
 const REPEATED: usize = 64;
 
 /// Make `query`, as parsed from Trino's SQL over `tables`, one that gives Trino's answer here, its
@@ -420,6 +421,31 @@ impl<'c, 'a> Names<'c, 'a> {
                 args.push(Expr::Str(SPACES.into()));
                 return Ok(None);
             }
+            ("regexp_like", [text, Expr::Str(pattern)]) => {
+                let finds = Pattern::read(pattern)?.finds;
+                call("regexp_matches", vec![taken(text), Expr::Str(finds.into())])
+            }
+            ("regexp_replace", [text, Expr::Str(pattern)]) => {
+                let pattern = Pattern::read(pattern)?.each_match()?;
+                replace_all(taken(text), pattern.text, String::new())
+            }
+            ("regexp_replace", [text, Expr::Str(pattern), Expr::Str(replacement)]) => {
+                let pattern = Pattern::read(pattern)?.each_match()?;
+                let replacement = pattern.replacement(replacement)?;
+                replace_all(taken(text), pattern.text, replacement)
+            }
+            // One character more for each match.
+            ("regexp_count", [text, Expr::Str(pattern)]) => {
+                let pattern = Pattern::read(pattern)?.each_match()?;
+                let text = repeatable(text)?;
+                let longer = replace_all(text.clone(), pattern.text, r"\0#".into());
+                let length = |text| call("length", vec![text]);
+                binary(BinOp::Sub, length(longer), length(text))
+            }
+            ("regexp_extract", [text, Expr::Str(pattern)]) => extract(text, pattern, 0)?,
+            ("regexp_extract", [text, Expr::Str(pattern), Expr::Int(group)]) => {
+                extract(text, pattern, *group)?
+            }
             // Its DATE_DIFF counts whole units, of times down to their millisecond.
             ("date_diff", [Expr::Str(unit), from, to]) => {
                 let unit = unit.to_ascii_lowercase();
@@ -535,12 +561,8 @@ fn unless_null<'a>(function: &'static str, args: Vec<Expr<'a>>) -> Result<Expr<'
     let known = |arg: &Expr<'_>| matches!(arg, Expr::Int(_) | Expr::Number(_) | Expr::Str(_));
     let mut tests: Vec<Expr<'a>> = Vec::new();
     for arg in args.iter().filter(|arg| !known(arg)) {
-        // A copy of a subquery would be another of the same number.
-        if size(arg) > REPEATED || has_query(arg) {
-            return Err("a GREATEST or LEAST of a subquery or a long expression");
-        }
         tests.push(Expr::IsNull {
-            left: Box::new(arg.clone()),
+            left: Box::new(repeatable(arg)?),
             negated: true,
         });
     }
@@ -555,6 +577,39 @@ fn unless_null<'a>(function: &'static str, args: Vec<Expr<'a>>) -> Result<Expr<'
             otherwise: None,
         },
     })
+}
+
+/// `text`'s part that `group` of the first match of `pattern` is, 0 the match, or NULL.
+fn extract<'a>(text: &Expr<'a>, pattern: &str, group: i64) -> Result<Expr<'a>, &'static str> {
+    let pattern = Pattern::read(pattern)?;
+    let (whole, group) = pattern.extract(group)?;
+    let text = repeatable(text)?;
+    let found = call(
+        "regexp_matches",
+        vec![text.clone(), Expr::Str(pattern.text.into())],
+    );
+    let part = call(
+        "regexp_replace",
+        vec![text, Expr::Str(whole.into()), Expr::Str(group.into())],
+    );
+    Ok(Expr::Case {
+        branches: vec![(found, part)],
+        otherwise: None,
+    })
+}
+
+fn replace_all(text: Expr<'_>, pattern: String, replacement: String) -> Expr<'_> {
+    let written = [pattern, replacement, "g".into()].map(|text| Expr::Str(text.into()));
+    let args = std::iter::once(text).chain(written).collect();
+    call("regexp_replace", args)
+}
+
+/// A copy of `expr`, to stand beside it: one of a subquery would be another of the same number.
+fn repeatable<'a>(expr: &Expr<'a>) -> Result<Expr<'a>, &'static str> {
+    match size(expr) > REPEATED || has_query(expr) {
+        true => Err("a function read as one of its argument twice, of a subquery or a long one"),
+        false => Ok(expr.clone()),
+    }
 }
 
 fn has_query(expr: &Expr<'_>) -> bool {
@@ -611,5 +666,6 @@ fn name_columns<'a>(query: &mut Written<'a>, with: &[Ident<'a>], made_up: &'a Ma
     }
 }
 
+mod regex;
 #[cfg(test)]
 mod tests;

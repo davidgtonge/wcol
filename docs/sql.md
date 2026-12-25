@@ -119,6 +119,7 @@ Runs:
 - `+`, `-`, `*`, `/`, `%`, `ABS`, `SIGN`, `ROUND`, `FLOOR`, `CEIL`, `GREATEST`, `LEAST`.
 - `CASE WHEN`, `CASE x WHEN`, `IF`, `COALESCE`, `IFNULL`, `NULLIF`; casts of numbers to `INTEGER`, `BIGINT` and `DOUBLE`, and of integers to `VARCHAR`.
 - `LENGTH`, `LOWER`, `UPPER`, `LEFT`, `RIGHT`, `SUBSTRING`, `REPLACE`, `REGEXP_REPLACE`, `STRPOS`, `CONCAT`, `CONCAT_WS`, `||`.
+- `REGEXP_REPLACE(x, pattern, new, 'g')` replaces every match, and without `g` the first. Its other options are DuckDB's: `i`, `c`, `s`, `l` and the like.
 - `TRIM`, `LTRIM` and `RTRIM`, of spaces or of the characters named: `TRIM(x, '/.')` or `TRIM(LEADING '/' FROM x)`.
 - `EXTRACT`, `DATE_TRUNC`, `EPOCH`, `YEAR`, `MONTH` and the like, `DATE_DIFF` in days, months, quarters or years, and `DATE_SUB` ([Column types](#column-types)).
 - In conditions: comparisons, `BETWEEN`, `IN`, `IS NULL`, `AND`, `OR`, `NOT`, `LIKE`, `ILIKE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`, `REGEXP_MATCHES`, `~` and `SIMILAR TO`.
@@ -131,7 +132,7 @@ Refused:
 - Casts of a text to a number or of a float to a text, casts to `DECIMAL`, and `TRY_CAST`.
 - `CASE x WHEN` where `x` holds a subquery.
 - A comparison, `LIKE`, `TRUE` or `NULL` as a column of the answer: write `CASE WHEN a > b THEN 1 ELSE 0 END`.
-- `\b` and `\p` in a regular expression; the flags of `REGEXP_REPLACE`; `LIKE` of a column's pattern.
+- `\b` and `\p` in a regular expression; `LIKE` of a column's pattern.
 - `IS DISTINCT FROM`, `* EXCLUDE`, `* REPLACE`, `COLUMNS`, `INTERVAL` and every other function, such as `SQRT`, `POWER`, `SPLIT_PART`, `REGEXP_EXTRACT`, `STRFTIME` and `HASH`.
 
 ## Column types
@@ -199,6 +200,9 @@ It is a part of what the lists above run. These mean what they do in Trino:
 | `date_trunc` of a `DATE` | a `DATE` |
 | `date_diff` | whole units, as `DATE_SUB` counts, from `'millisecond'` to `'year'` |
 | `trim`, `ltrim`, `rtrim` | line breaks and tabs are stripped too |
+| `regexp_like(x, p)`, `regexp_count(x, p)` | the same |
+| `regexp_replace(x, p, '$1')` | every match, its groups named by `$` |
+| `regexp_extract(x, p, 1)` | the group, or NULL without a match |
 | `concat`, `greatest`, `least` with a NULL | NULL |
 | `CAST(2.5 AS BIGINT)` of a `DOUBLE` | 3: a tie goes away from zero |
 | a column without a name | `_col0`, by its place; every name in lower case |
@@ -210,7 +214,9 @@ Refused, as the answer would differ or might:
 - Arithmetic of a number with a point, such as `x * 0.35`, which Trino does in decimal digits. Write `x * 35e-2`.
 - `DECIMAL`, `REAL`, `BOOLEAN`, `TIME` and `UUID` columns, and a `TIMESTAMP` in UTC or of nanoseconds.
 - `CAST(x AS TIMESTAMP)`, which rounds to milliseconds there, but of a text of at most three digits after the second.
-- Regular expressions: the names are the same and the answers are not.
+- A regular expression but of characters, `.`, `^`, a `$` at the end, sets such as `[a-z\d]`, `\d`, `\w`, `\s`, groups, `|`, repeats, and `(?i)` at the start. So `\b`, `\p`, `(?s)`, lookaheads, `\1` and `a*+` are refused, and a repeat of what may be empty, as `(a*)+`.
+- `regexp_replace` and `regexp_count` of a pattern that may match nothing, as `x*`, and `regexp_extract` of a group that a match may leave out, as in `(a)?b`.
+- `regexp_split`, `regexp_extract_all` and `regexp_position`.
 - Medians, quantiles, `STDDEV` and its kin, `ROLLUP`, `CUBE`, `GROUPING SETS`, `JOIN … USING` and `t.*`.
 - An alias that is also another column's name, or another alias.
 
@@ -218,6 +224,8 @@ The answer still differs from Trino's in these:
 
 - `upper('ß')` is `ẞ`. In Trino it stays `ß`.
 - `approx_distinct` estimates in another way: close to the true count, but not Trino's number.
+- In `regexp_replace`, `regexp_extract` and `regexp_count`, `$` is the end of the text alone. In Trino it is also before a line break that ends the text, as `regexp_like` has it here too.
+- `(?i)` matches letter by letter. In Trino, `ss` may also match `ß`.
 - `SUM` and `AVG` of a `DOUBLE` may differ in their last digits, as they do in Trino from run to run.
 - `to_unixtime` takes a `TIMESTAMP` to be in UTC, where Trino takes the session's time zone. Of microseconds, its last digit may differ.
 - A `SUM` of integers past 64 bits is exact. Trino stops the query with an error.

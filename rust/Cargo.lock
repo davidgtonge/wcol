@@ -1293,6 +1293,7 @@ name = "wcol-plan"
 version = "0.1.0"
 dependencies = [
  "compact-parquet-thrift",
+ "regex-syntax",
  "serde_json",
  "thiserror",
  "wcol-aggregate",

@@ -5,6 +5,7 @@ use regex_automata::Input;
 use super::*;
 use crate::kernels::compute::tests::Rng;
 use crate::kernels::compute::text::Regex;
+use crate::program::compute::Matches;
 
 /// ClickBench Q28's pattern without its `.*$`.
 const HOST: &str = r"^https?://(?:www\.)?([^/]+)/";
@@ -124,7 +125,7 @@ fn planned_match_as_the_pikevm(seed: u64, patterns: usize, values: usize) -> usi
     for _ in 0..patterns {
         let pattern = pattern(&mut rng);
         let (Ok(mut replace), Ok(mut found)) = (
-            crate::kernels::compute::Replace::new(&pattern, ""),
+            crate::kernels::compute::Replace::new(&pattern, "", Matches::First),
             Regex::new(&pattern),
         ) else {
             continue;

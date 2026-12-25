@@ -2,12 +2,14 @@
 
 use super::case::{coalesce, is_null, null_if};
 use super::literal::expr_to_literal;
-use super::pattern::escaped;
+use super::pattern::{escaped, regex_options};
 use super::{day, scaled, Columns, PlanError};
 use crate::plan::sql_parser::{BinOp, Expr, Ident};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::Replace;
-use wcol_exec::program::compute::{ArithOp, Branch, ColumnExpr, Ends, TextMap, Type, Value};
+use wcol_exec::program::compute::{
+    ArithOp, Branch, ColumnExpr, Ends, Matches, TextMap, Type, Value,
+};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 /// What DuckDB's TRIM strips of a text unless told: Unicode's space separators.
@@ -72,8 +74,12 @@ impl Columns<'_, '_> {
                 return self.resolve(&binary(BinOp::Rem, left.clone(), right.clone()))
             }
             ("regexp_replace", [text, Expr::Str(pattern), Expr::Str(replacement)]) => {
-                self.regexp_replace(text, pattern, replacement)?
+                self.regexp_replace(text, pattern, replacement, "")?
             }
+            (
+                "regexp_replace",
+                [text, Expr::Str(pattern), Expr::Str(replacement), Expr::Str(options)],
+            ) => self.regexp_replace(text, pattern, replacement, options)?,
             ("lower" | "lcase", [text]) => self.map_text(text, TextMap::Lower)?,
             ("upper" | "ucase", [text]) => self.map_text(text, TextMap::Upper)?,
             ("trim", args) => self.trim(Ends::Both, args)?,
@@ -111,18 +117,26 @@ impl Columns<'_, '_> {
         text: &Expr<'_>,
         pattern: &str,
         replacement: &str,
+        options: &str,
     ) -> Result<ColumnExpr, PlanError> {
-        Replace::new(pattern, replacement).map_err(|_| {
+        let matches = match options.contains('g') {
+            true => Matches::All,
+            false => Matches::First,
+        };
+        let (pattern, flags) = regex_options(pattern, &options.replace('g', ""))?;
+        let pattern = format!("{flags}{pattern}");
+        Replace::new(&pattern, replacement, matches).map_err(|_| {
             PlanError::Unsupported(
                 "a REGEXP_REPLACE pattern or rewrite the scan cannot run as RE2 does",
             )
         })?;
-        let (pattern, replacement) = (pattern.to_string(), replacement.to_string());
+        let replacement = replacement.to_string();
         self.map_text(
             text,
             TextMap::RegexpReplace {
                 pattern,
                 replacement,
+                matches,
             },
         )
     }
@@ -312,7 +326,7 @@ impl Columns<'_, '_> {
     /// `text`'s last `length` code points, or all of it.
     fn last(&mut self, text: &Expr<'_>, length: i64) -> Result<u32, PlanError> {
         let (pattern, group) = (format!("(?s)^.*(.{{{length}}})$"), r"\1");
-        Replace::new(&pattern, group)
+        Replace::new(&pattern, group, Matches::First)
             .map_err(|_| PlanError::Unsupported("the last of so many characters"))?;
         self.resolve(&replaced(text, &pattern, group))
     }

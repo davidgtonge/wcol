@@ -57,6 +57,23 @@ fn reads_trinos_names() {
         ("approx_distinct(url)", "APPROX_COUNT_DISTINCT(url)"),
         ("date_trunc('hour', at)", "date_trunc('hour', at)"),
         ("trim(url, 'x')", "trim(url, 'x')"),
+        (
+            "regexp_replace(url, '\\d', '<$0>')",
+            "regexp_replace(url, '\\d', '<\\0>', 'g')",
+        ),
+        (
+            "regexp_replace(url, 'a')",
+            "regexp_replace(url, 'a', '', 'g')",
+        ),
+        (
+            "regexp_extract(url, 'a(b)', 1)",
+            "CASE WHEN regexp_matches(url, 'a(b)')
+             THEN regexp_replace(url, '(?s:^.*?)(?:a(b))(?s:.*$)', '\\1') END",
+        ),
+        (
+            "regexp_count(url, 'a')",
+            "length(regexp_replace(url, 'a', '\\0#', 'g')) - length(url)",
+        ),
         ("trim(LEADING 'x' FROM url)", "ltrim(url, 'x')"),
         (
             "date_diff('DAY', date(at), day)",
@@ -78,6 +95,14 @@ fn reads_trinos_names() {
         let of = |expr: &str| format!("SELECT {expr} AS x FROM t");
         means(&of(sql), &of(expected));
     }
+}
+
+#[test]
+fn finds_a_pattern_as_joni_does() {
+    means(
+        r"SELECT id FROM t WHERE NOT regexp_like(url, 'a\.html$')",
+        r"SELECT id FROM t WHERE NOT regexp_matches(url, 'a\.html(?:\n?\z)')",
+    );
 }
 
 #[test]
@@ -165,6 +190,20 @@ fn says_what_may_differ() {
         ),
         ("SELECT mod(id, id) AS m FROM t", "a remainder"),
         ("SELECT round(id, -1) AS r FROM t", "a function"),
+        (
+            r"SELECT id FROM t WHERE regexp_like(url, '\bword')",
+            "a regular expression",
+        ),
+        ("SELECT id FROM t WHERE regexp_like(url, url)", "a function"),
+        (
+            "SELECT regexp_replace(url, 'x*', '-') AS r FROM t",
+            "may be empty",
+        ),
+        (
+            "SELECT regexp_extract((SELECT MAX(url) FROM t), 'x') AS r FROM t",
+            "of a subquery",
+        ),
+        ("SELECT regexp_split(url, 'x') AS r FROM t", "a function"),
         ("SELECT TRIM(url, url) AS c FROM t", "a function"),
         ("SELECT date_diff('dow', at, at) AS d FROM t", "a function"),
         ("SELECT date_sub('day', at, at) AS d FROM t", "a function"),

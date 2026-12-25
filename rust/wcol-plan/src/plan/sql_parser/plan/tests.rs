@@ -3,7 +3,7 @@ use crate::plan::logical::Aggregate;
 use crate::plan::sql_parser::parse_sql_v0;
 use wcol_aggregate::CountBound;
 use wcol_exec::program::compute::{
-    ArithOp, Branch, CastTo, ColumnExpr, Computed, Ends, TextMap, Type, Value,
+    ArithOp, Branch, CastTo, ColumnExpr, Computed, Ends, Matches, TextMap, Type, Value,
 };
 use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind, Apply, GroupValue, ValueOp};
 use wcol_predicate::Literal;
@@ -691,6 +691,7 @@ fn a_text_function_becomes_a_text_column() {
         map: TextMap::RegexpReplace {
             pattern: "^https?://([^/]+)/.*$".into(),
             replacement: "\\1".into(),
+            matches: Matches::First,
         },
     };
     assert_eq!(texts.computed[0], Computed { id: 4, expr: host });

@@ -22,7 +22,7 @@ use wcol_data::{
     utf8_span, DictEntries, DictionaryId, DictionaryValues, Entries, WcolBatch, WcolColumn,
 };
 
-use crate::program::compute::{Ends, TextMap};
+use crate::program::compute::{Ends, Matches, TextMap};
 use plan::{plan_bytes, Plan};
 
 /// The most a pattern compiles to, as `regex-automata` counts it while it builds the NFA: its
@@ -137,6 +137,8 @@ impl Regex {
     ) -> Option<PatternID> {
         let value = input.haystack();
         let head = match &self.plan {
+            // A plan starts with `^`: past the value's start it has no match.
+            Some(_) if input.start() > 0 => Some(None),
             Some(plan) => Some(plan.search(value, slots).map(|()| PatternID::ZERO)),
             None => (value.len() <= self.backtracker.max_haystack_len()).then(|| {
                 self.backtracker
@@ -216,12 +218,13 @@ pub fn parses(pattern: &str) -> bool {
         .is_ok()
 }
 
-/// `REGEXP_REPLACE(text, pattern, replacement)`: the first match replaced, as RE2 rewrites it.
+/// `REGEXP_REPLACE(text, pattern, replacement)`: matches replaced, as RE2 rewrites them.
 pub struct Replace {
     regex: Regex,
     /// The match's and its groups' starts and ends, two slots a group.
     slots: Box<[Option<NonMaxUsize>]>,
     rewrite: Vec<Part>,
+    matches: Matches,
 }
 
 /// A piece of a rewrite: text as written, or a group of the match (0 is the whole match).
@@ -244,7 +247,8 @@ impl Growth {
     /// The bound of `map`. A replacement writes the value's bytes outside the match, each
     /// group the rewrite names, at most the match, and the rewrite's own bytes: so with `n`
     /// groups named, at most `max(1, n)` times the value besides the rewrite. It counts each
-    /// backslash as a group, so it holds whether or not the rewrite parses. A code point's
+    /// backslash as a group, so it holds whether or not the rewrite parses. Of all matches, there
+    /// is at most one for each byte and one more, each writing the rewrite's bytes. A code point's
     /// other case is at most half again as long, two bytes for three, `REPLACE` writes at most
     /// `to` for each `from` of a value, and an affix its own bytes once a value.
     pub fn of(map: &TextMap) -> Self {
@@ -254,11 +258,19 @@ impl Growth {
             text: 0,
         };
         match map {
-            TextMap::RegexpReplace { replacement, .. } => {
+            TextMap::RegexpReplace {
+                replacement,
+                matches,
+                ..
+            } => {
                 let groups = replacement.bytes().filter(|&b| b == b'\\').count();
+                let each = match matches {
+                    Matches::First => 0,
+                    Matches::All => replacement.len(),
+                };
                 Self {
                     text: replacement.len(),
-                    ..times(groups.max(1), 1)
+                    ..times(groups.max(1) + each, 1)
                 }
             }
             TextMap::Lower | TextMap::Upper => times(3, 2),
@@ -287,7 +299,7 @@ impl Replace {
     /// pattern does not have, or a backslash before anything but a digit or a backslash:
     /// DuckDB then leaves every value as it is, and a replacement that does nothing is refused
     /// rather than run.
-    pub fn new(pattern: &str, replacement: &str) -> Result<Self, String> {
+    pub fn new(pattern: &str, replacement: &str, matches: Matches) -> Result<Self, String> {
         let regex = Regex::compiled(pattern, WhichCaptures::All)?;
         let info = regex.pikevm.get_nfa().group_info();
         let (groups, slots) = (info.group_len(PatternID::ZERO), info.slot_len());
@@ -301,12 +313,14 @@ impl Replace {
             regex,
             slots: vec![None; slots].into(),
             rewrite: rewrite(replacement, groups)?,
+            matches,
         })
     }
 
-    /// Where the first match in `value` lies, if any; `slots` then hold its groups.
-    fn find(&mut self, value: &[u8]) -> Option<(usize, usize)> {
-        let found = self.regex.search(&Input::new(value), &mut self.slots);
+    /// Where the first match in `value` from `from` on lies, if any; `slots` then hold its groups.
+    fn find(&mut self, value: &[u8], from: usize) -> Option<(usize, usize)> {
+        let input = Input::new(value).range(from..);
+        let found = self.regex.search(&input, &mut self.slots);
         found.and_then(|_| self.group(0))
     }
 
@@ -318,13 +332,31 @@ impl Replace {
         Some((start.get(), end.get()))
     }
 
-    /// `value` with its first match replaced, onto `out`; `value` itself when none matches.
+    /// `bytes` with its matches replaced, onto `out`; `bytes` itself when none matches. As in RE2,
+    /// no match is an empty one where the last ended: the search goes on a code point later.
     fn replace_into(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
-        let Some((start, end)) = self.find(bytes) else {
-            out.extend_from_slice(bytes);
-            return;
-        };
-        out.extend_from_slice(&bytes[..start]);
+        let (mut done, mut last_end) = (0, None);
+        while let Some((start, end)) = self.find(bytes, done) {
+            out.extend_from_slice(&bytes[done..start]);
+            if start == end && last_end == Some(end) {
+                done = code_point_end(bytes, end);
+                out.extend_from_slice(&bytes[end..done]);
+                if done == end {
+                    break;
+                }
+                continue;
+            }
+            self.rewrite_into(bytes, out);
+            (done, last_end) = (end, Some(end));
+            if self.matches == Matches::First {
+                break;
+            }
+        }
+        out.extend_from_slice(&bytes[done..]);
+    }
+
+    /// The rewrite of the last match in `bytes`, onto `out`.
+    fn rewrite_into(&self, bytes: &[u8], out: &mut Vec<u8>) {
         for part in &self.rewrite {
             match *part {
                 Part::Text(ref text) => out.extend_from_slice(text),
@@ -336,8 +368,13 @@ impl Replace {
                 }
             }
         }
-        out.extend_from_slice(&bytes[end..]);
     }
+}
+
+/// Where the code point that starts at `at` ends: at `bytes`' end there is none.
+fn code_point_end(bytes: &[u8], at: usize) -> usize {
+    let mut after = (at + 1..bytes.len()).filter(|&next| bytes[next] & 0xC0 != 0x80);
+    after.next().unwrap_or(bytes.len())
 }
 
 /// `replacement` as RE2 reads a rewrite: `\0` to `\9` name the match and its groups, of which
@@ -423,7 +460,8 @@ impl Map {
             TextMap::RegexpReplace {
                 pattern,
                 replacement,
-            } => Self::Regexp(Box::new(Replace::new(pattern, replacement)?)),
+                matches,
+            } => Self::Regexp(Box::new(Replace::new(pattern, replacement, *matches)?)),
             TextMap::Lower => Self::Lower,
             TextMap::Upper => Self::Upper,
             TextMap::Trim { ends, of } => Self::Trim {

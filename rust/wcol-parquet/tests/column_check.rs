@@ -16,7 +16,7 @@ use wcol_data::{DictRef, Entries, WcolColumn};
 use wcol_parquet::arena::Arena;
 use wcol_parquet::codec::{Codec, Decompressor};
 use wcol_parquet::column::{
-    ChunkReader, Context, Dictionaries, Fill, IdRoom, Load, Output, Problem,
+    ChunkReader, Context, Dictionaries, Fill, IdRoom, Load, Output, Place, Problem,
 };
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer::Chunk;
@@ -223,7 +223,16 @@ fn read_chunk(
         counters: None,
         source_ns: None,
     };
-    let mut reader = ChunkReader::new(0, 0, 0, column, at, rows);
+    let mut reader = ChunkReader::new(
+        Place {
+            index: 0,
+            row_group: 0,
+            slot: 0,
+        },
+        column,
+        at,
+        rows,
+    );
     let mut out = Output::new(column.physical, MOST, IdRoom::Rows).unwrap();
     let mut asks = Vec::new();
     let (mut input, mut input_at): (&[u8], u64) = (&[], 0);
@@ -360,7 +369,16 @@ fn a_read_page_gives_its_room_back_at_once() {
         source_ns: None,
     };
     for (slot, start) in [(0, 4), (1, 4 + page.len() as u64)] {
-        let mut reader = ChunkReader::new(slot, 0, slot, column, chunk(start), 100);
+        let mut reader = ChunkReader::new(
+            Place {
+                index: slot,
+                row_group: 0,
+                slot: slot,
+            },
+            column,
+            chunk(start),
+            100,
+        );
         let mut out = Output::new(column.physical, 100, IdRoom::Rows).unwrap();
         assert_eq!(reader.load(&file, 0, &mut cx), Ok(Load::Ready));
         assert_eq!(reader.fill(100, &mut out, &mut cx), Ok(Fill::Reached));
@@ -486,7 +504,16 @@ fn numbers_switch_from_ids_to_values_within_a_batch() {
             counters: None,
             source_ns: None,
         };
-        let mut reader = ChunkReader::new(0, 0, 0, column, at, rows as u64);
+        let mut reader = ChunkReader::new(
+            Place {
+                index: 0,
+                row_group: 0,
+                slot: 0,
+            },
+            column,
+            at,
+            rows as u64,
+        );
         let mut out = Output::new(column.physical, batch, IdRoom::Rows).unwrap();
         let mut got = rows::empty(column.physical);
         while reader.rows_left() > 0 {
@@ -550,7 +577,16 @@ fn ids_without_room_are_an_error() {
         counters: None,
         source_ns: None,
     };
-    let mut reader = ChunkReader::new(0, 0, 0, column, at, 300);
+    let mut reader = ChunkReader::new(
+        Place {
+            index: 0,
+            row_group: 0,
+            slot: 0,
+        },
+        column,
+        at,
+        300,
+    );
     let mut out = Output::new(column.physical, 300, IdRoom::None).unwrap();
     let failed = loop {
         match reader.fill(300, &mut out, &mut cx) {
@@ -573,7 +609,16 @@ fn any_bytes_may_be_given_at_any_time() {
     let mut dictionaries = Dictionaries::new(chunk.dictionary_room).unwrap();
     let mut decompressor = Decompressor::default();
     let (mut header, mut strings) = (vec![0; HEADER_BYTES], vec![0; 1 << 16]);
-    let mut reader = ChunkReader::new(0, 0, 0, column, at, 500);
+    let mut reader = ChunkReader::new(
+        Place {
+            index: 0,
+            row_group: 0,
+            slot: 0,
+        },
+        column,
+        at,
+        500,
+    );
     let mut out = Output::new(column.physical, MOST, IdRoom::Rows).unwrap();
     let mut rows = rows::empty(column.physical);
     let (mut batches, mut pages) = (0, 0);
@@ -638,7 +683,16 @@ fn a_row_group_of_no_rows_is_not_read() {
         counters: None,
         source_ns: None,
     };
-    let mut reader = ChunkReader::new(0, 0, 0, column, at, 0);
+    let mut reader = ChunkReader::new(
+        Place {
+            index: 0,
+            row_group: 0,
+            slot: 0,
+        },
+        column,
+        at,
+        0,
+    );
     let mut out = Output::new(column.physical, MOST, IdRoom::Rows).unwrap();
     assert_eq!(reader.load(&[], 0, &mut cx), Ok(Load::Ready));
     assert_eq!(reader.fill(MOST, &mut out, &mut cx), Ok(Fill::Reached));

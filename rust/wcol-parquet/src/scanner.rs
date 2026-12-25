@@ -9,7 +9,9 @@ use crate::budget::{
     check, check_decodes, codecs, id_room, physical, split, string_share, Budgets,
 };
 use crate::codec::Decompressor;
-use crate::column::{ChunkReader, ColumnError, Context, Dictionaries, Fill, Load, Output, Problem};
+use crate::column::{
+    ChunkReader, ColumnError, Context, Dictionaries, Fill, Load, Output, Place, Problem,
+};
 use crate::encoding::Physical;
 use crate::footer::Footer;
 use crate::schedule::{self, Buffer, Chunk, Limits, Next, Op, Read};
@@ -482,8 +484,13 @@ impl Scanner {
             for (slot, &index) in self.config.columns.iter().enumerate() {
                 let column = self.footer.column_type(g, index).expect("checked");
                 let chunk = self.footer.chunk(g, index);
+                let place = Place {
+                    index,
+                    row_group: g,
+                    slot,
+                };
                 self.columns
-                    .push(ChunkReader::new(index, g, slot, column, chunk, rows));
+                    .push(ChunkReader::new(place, column, chunk, rows));
             }
             debug_assert!(self.outputs.iter().all(|o| o.rows() == 0), "rows kept");
             let shares = self

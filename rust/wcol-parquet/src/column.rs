@@ -187,18 +187,25 @@ struct Page {
     kernel: PageKernel,
 }
 
+/// Which chunk a [`ChunkReader`] decodes, and where its pages go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    /// The column's index in the file.
+    pub index: usize,
+    pub row_group: usize,
+    /// The column's slot in the page arena.
+    pub slot: usize,
+}
+
 impl ChunkReader {
-    /// Begin decoding `chunk`, of `column` type, of row group `row_group` with `rows` rows.
-    /// `index` is the column's in the file, and `slot` its place in the page arena. A row
-    /// group of no rows is not read, so its chunk's bytes are never looked at.
-    pub fn new(
-        index: usize,
-        row_group: usize,
-        slot: usize,
-        column: ColumnType,
-        chunk: footer::Chunk,
-        rows: u64,
-    ) -> Self {
+    /// Begin decoding `chunk`, of `column` type, at `place`, whose row group has `rows` rows. A
+    /// row group of no rows is not read, so its chunk's bytes are never looked at.
+    pub fn new(place: Place, column: ColumnType, chunk: footer::Chunk, rows: u64) -> Self {
+        let Place {
+            index,
+            row_group,
+            slot,
+        } = place;
         Self {
             index,
             row_group,

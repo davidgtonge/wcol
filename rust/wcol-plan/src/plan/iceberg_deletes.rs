@@ -142,7 +142,7 @@ fn add_rows(
 }
 
 fn bad_footer(error: FooterError) -> WcolError {
-    footer_plan::Error::from(error).into()
+    footer_plan::FooterPlanError::from(error).into()
 }
 
 fn unreadable(error: wcol_parquet::Error) -> WcolError {

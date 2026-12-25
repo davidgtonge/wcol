@@ -49,7 +49,7 @@ pub struct Plan {
 
 /// The plan of the metadata of a file of `file_size` bytes, checked as the scanner reads it. The
 /// metadata ends where the file's last 8 bytes, its length and magic, start.
-pub fn plan_footer(metadata: &[u8], file_size: u64) -> Result<Plan, Error> {
+pub fn plan_footer(metadata: &[u8], file_size: u64) -> Result<Plan, FooterPlanError> {
     let data_end = file_size
         .checked_sub(8)
         .and_then(|end| end.checked_sub(metadata.len() as u64))
@@ -258,53 +258,56 @@ pub fn leaf_distinct_upper(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<Option<u64
         .collect()
 }
 
+/// Why a file has no footer plan.
 #[derive(Debug)]
-pub enum Error {
+pub enum FooterPlanError {
     Message(&'static str),
     Footer(crate::footer::FooterError),
     Io(std::io::Error),
     Thrift(compact_parquet_thrift::Error),
 }
 
-impl std::fmt::Display for Error {
+impl std::fmt::Display for FooterPlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Message(message) => f.write_str(message),
-            Error::Footer(err) => write!(f, "parquet footer {err:?}"),
-            Error::Io(err) => write!(f, "{err}"),
-            Error::Thrift(err) => write!(f, "thrift {err:?}"),
+            Self::Message(message) => f.write_str(message),
+            Self::Footer(err) => write!(f, "parquet footer {err:?}"),
+            Self::Io(err) => write!(f, "{err}"),
+            Self::Thrift(err) => write!(f, "thrift {err:?}"),
         }
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for FooterPlanError {}
 
-impl From<Error> for wcol_data::error::WcolError {
-    fn from(value: Error) -> Self {
+impl From<FooterPlanError> for wcol_data::error::WcolError {
+    fn from(value: FooterPlanError) -> Self {
         use wcol_data::error::ErrorClass;
         let class = match value {
-            Error::Io(_) => ErrorClass::Retryable,
-            Error::Message(_) | Error::Footer(_) | Error::Thrift(_) => ErrorClass::BadInput,
+            FooterPlanError::Io(_) => ErrorClass::Retryable,
+            FooterPlanError::Message(_)
+            | FooterPlanError::Footer(_)
+            | FooterPlanError::Thrift(_) => ErrorClass::BadInput,
         };
         Self::new(class, value.to_string())
     }
 }
 
-impl From<compact_parquet_thrift::Error> for Error {
+impl From<compact_parquet_thrift::Error> for FooterPlanError {
     fn from(err: compact_parquet_thrift::Error) -> Self {
-        Error::Thrift(err)
+        Self::Thrift(err)
     }
 }
 
-impl From<crate::footer::FooterError> for Error {
+impl From<crate::footer::FooterError> for FooterPlanError {
     fn from(err: crate::footer::FooterError) -> Self {
-        Error::Footer(err)
+        Self::Footer(err)
     }
 }
 
-impl From<std::io::Error> for Error {
+impl From<std::io::Error> for FooterPlanError {
     fn from(err: std::io::Error) -> Self {
-        Error::Io(err)
+        Self::Io(err)
     }
 }
 
@@ -315,7 +318,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 /// A file's footer plan, and the file.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn open_plan(path: &std::path::Path) -> Result<(File, Plan), Error> {
+pub fn open_plan(path: &std::path::Path) -> Result<(File, Plan), FooterPlanError> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
     let mut tail = [0u8; 8];
@@ -323,7 +326,7 @@ pub fn open_plan(path: &std::path::Path) -> Result<(File, Plan), Error> {
     file.read_exact(&mut tail)?;
     let range = crate::footer::metadata_range(size, &tail)?;
     let len = usize::try_from(range.end - range.start)
-        .map_err(|_| Error::Message("footer larger than address space"))?;
+        .map_err(|_| FooterPlanError::Message("footer larger than address space"))?;
     let mut metadata = vec![0u8; len];
     file.seek(SeekFrom::Start(range.start))?;
     file.read_exact(&mut metadata)?;

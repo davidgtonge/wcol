@@ -77,3 +77,63 @@ fn a_column_the_table_lacks_is_the_requests_and_only_what_wcol_cannot_run_is_uns
         );
     }
 }
+
+/// A pattern or rewrite the scan cannot run as RE2 does is refused with why: its size, a class
+/// the scan lacks, its groups, or a group its rewrite names that it does not have.
+#[test]
+fn a_refused_pattern_says_why_it_is_refused() {
+    use wcol_data::error::ErrorClass;
+    let schema = root().join("data/hits_subset_500k.parquet");
+    let (_file, footer) = wcol_parquet::open_plan(&schema).unwrap();
+    let matches = |pattern: &str, why: &str| {
+        let sql = format!("SELECT COUNT(*) FROM hits WHERE regexp_matches(URL, '{pattern}')");
+        let refused = "a regular expression the scan cannot run as RE2 does";
+        (
+            sql,
+            format!("{refused}: regular expression {pattern:?}: {why}"),
+        )
+    };
+    let replace = |pattern: &str, rewrite: &str, why: &str| {
+        let replaced = format!("REGEXP_REPLACE(URL, '{pattern}', '{rewrite}')");
+        let sql = format!("SELECT {replaced} AS k FROM hits GROUP BY k");
+        let refused = "a REGEXP_REPLACE pattern or rewrite the scan cannot run as RE2 does";
+        (sql, format!("{refused}: {why}"))
+    };
+    let cases = [
+        matches(r"a\bc", "NFA contains Unicode word boundary"),
+        matches(
+            "a{1000}b{1000}",
+            "heap usage during NFA compilation exceeded limit of 16384",
+        ),
+        matches(r"\pL+x", "error parsing pattern"),
+        replace(
+            r"\bx",
+            "b",
+            r#"regular expression "\\bx": NFA contains Unicode word boundary"#,
+        ),
+        replace(
+            &"(a)".repeat(10),
+            "b",
+            "REGEXP_REPLACE pattern with more than 9 groups",
+        ),
+        replace(
+            "a",
+            r"\1",
+            "REGEXP_REPLACE rewrite names group 1 of a pattern with 0",
+        ),
+        replace(
+            "a",
+            r"b\",
+            "a backslash in a REGEXP_REPLACE rewrite comes before a digit or a backslash",
+        ),
+    ];
+    for (sql, why) in cases {
+        let refused = plan_sql(&sql, &footer).unwrap_err();
+        assert_eq!(refused.class(), ErrorClass::Refused, "{sql}");
+        assert_eq!(
+            refused.as_str(),
+            format!("sql is not supported by the planner: unsupported sql: {why}"),
+            "{sql}"
+        );
+    }
+}

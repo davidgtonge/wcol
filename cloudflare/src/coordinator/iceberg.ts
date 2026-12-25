@@ -6,12 +6,12 @@
  */
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { type IcebergName, type IcebergRead, type JobSource, type JobSourceLocation, readIcebergTable } from "../../../src/runtime/coordinator/plan-dispatch.ts";
-import { WcolError } from "../../../src/runtime/error-class.ts";
+import { messageOf, WcolError } from "../../../src/runtime/error-class.ts";
 import { concatBytes } from "../../../src/runtime/host/bytes.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { sourceBucket } from "../node/node.ts";
 import { validateObjectKey } from "../r2.ts";
-import type { GraphJobEnv } from "./record.ts";
+import { jsonObject, type GraphJobEnv } from "./record.ts";
 
 /** A catalog of the Iceberg REST protocol, as `WCOL_ICEBERG_CATALOGS` gives it by name. */
 export type IcebergCatalog = {
@@ -109,14 +109,17 @@ async function catalogGet(url: string, token: string, what: string): Promise<Uin
     if (response.ok) return response.body ? await readMetadata(response.body) : new Uint8Array();
   } catch (error) {
     if (error instanceof WcolError) throw error;
-    throw new WcolError("retryable", `the Iceberg catalog did not answer for ${what}: ${error instanceof Error ? error.message : String(error)}`);
+    throw new WcolError("retryable", `the Iceberg catalog did not answer for ${what}: ${messageOf(error)}`);
   }
   await response.body?.cancel();
   throw catalogError(response.status, what);
 }
 
-async function catalogJson(url: string, token: string, what: string): Promise<Record<string, unknown>> {
-  return JSON.parse(new TextDecoder().decode(await catalogGet(url, token, what))) as Record<string, unknown>;
+/** The JSON object the catalog answered `what` with. Anything else is its mistake, and the same again. */
+export function catalogObject(answer: Uint8Array, what: string): Record<string, unknown> {
+  const object = jsonObject(new TextDecoder().decode(answer));
+  if (!object) throw new WcolError("bad_input", `the Iceberg catalog's answer for ${what} is not a JSON object`);
+  return object;
 }
 
 /** A table of a catalog of this deployment: how to load it, and to post a commit to it. */
@@ -134,7 +137,7 @@ export async function catalogTable(env: GraphJobEnv, name: IcebergName): Promise
   const secret = `WCOL_ICEBERG_TOKEN_${name.catalog.toUpperCase()}`;
   const token = (env as Readonly<Record<string, unknown>>)[secret];
   if (typeof token !== "string" || token.length === 0) throw new WcolError("bug", `the secret ${secret} is not set`);
-  const config = await catalogJson(`${catalog.uri}/v1/config?warehouse=${encodeURIComponent(catalog.warehouse)}`, token, `warehouse ${catalog.warehouse}`);
+  const config = catalogObject(await catalogGet(`${catalog.uri}/v1/config?warehouse=${encodeURIComponent(catalog.warehouse)}`, token, `warehouse ${catalog.warehouse}`), `warehouse ${catalog.warehouse}`);
   const prefixOf = (from: unknown) => (from as { prefix?: unknown } | null | undefined)?.prefix;
   const prefix = prefixOf(config.overrides) ?? prefixOf(config.defaults);
   const namespace = encodeURIComponent(name.namespace.join("\u001f"));
@@ -151,7 +154,7 @@ export async function catalogTable(env: GraphJobEnv, name: IcebergName): Promise
 
 /** Where the catalog says the table's current metadata is. */
 async function metadataLocation(table: CatalogTable): Promise<string> {
-  const loaded = JSON.parse(new TextDecoder().decode(await table.load("?snapshots=refs"))) as Record<string, unknown>;
+  const loaded = catalogObject(await table.load("?snapshots=refs"), table.what);
   const location = loaded["metadata-location"];
   if (typeof location !== "string") throw new WcolError("bad_input", `the Iceberg catalog gave no metadata location for ${table.what}`);
   return location;

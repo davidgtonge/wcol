@@ -1,3 +1,4 @@
+import { messageOf } from "../../src/runtime/error-class.ts";
 type Handler = (request: Request, url: URL) => Response | Promise<Response>;
 
 /** Exact `METHOD /path` lookup. No parameters, middleware, or pattern matching. */
@@ -24,7 +25,7 @@ export function createRouter() {
       try {
         return await handler(request, url);
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const message = messageOf(error);
         return Response.json({ error: message.slice(0, 500) }, { status: 500 });
       }
     },

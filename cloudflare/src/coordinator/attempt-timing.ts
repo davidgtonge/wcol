@@ -14,6 +14,7 @@ import { summarizeUsage, type AttemptUsage } from "../../../src/runtime/coordina
 import { outputBucket } from "./plan.ts";
 import type { GraphJobContext, GraphJobRecord } from "./record.ts";
 import type { TaskFacts } from "./live.ts";
+import { messageOf } from "../../../src/runtime/error-class.ts";
 
 /** What one attempt reports besides its outputs; persisted even when the attempt fails. */
 export type AttemptReport = {
@@ -130,7 +131,7 @@ export async function writeAttemptTiming(
     JSON.stringify({
       attempt,
       outcome: failure === undefined ? "ok" : "failed",
-      ...(failure === undefined ? {} : { error: failure instanceof Error ? failure.message : String(failure) }),
+      ...(failure === undefined ? {} : { error: messageOf(failure) }),
       ...(report.schedule ? { schedule: report.schedule } : {}),
       stages: summarizeStages(spans),
       ...(graph ? { usage: attemptUsage(records, report) } : {}),

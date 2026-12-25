@@ -35,6 +35,7 @@ import { createSharedBytePool } from "../host/shared-byte-pool.ts";
 import type { SourceReadAt } from "../host/stream-pool.ts";
 import type { PoolWasm } from "../host/wasm-stream.ts";
 import { WcolError } from "../error-class.ts";
+import { deferred, type Deferred } from "../concurrency.ts";
 
 /** Bytes buffered in every task-to-task pipe of a graph together. */
 const TASK_PIPES_BUDGET_BYTES = 32 * 1024 * 1024;
@@ -106,18 +107,6 @@ type Output = {
   result(): Promise<SinkOutput | null>;
 };
 
-/** A promise settled from outside, observed so an unawaited rejection is never unhandled. */
-function deferred<T>(): { promise: Promise<T>; resolve(value: T): void; reject(error: unknown): void } {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((done, fail) => {
-    resolve = done;
-    reject = fail;
-  });
-  promise.catch(() => undefined);
-  return { promise, resolve, reject };
-}
-
 /** `work`, or the signal's reason once it aborts first. */
 function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(signal.reason);
@@ -139,7 +128,7 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
     return instance;
   };
   /** Prepared tasks by id; a scan's edge waits here for its consumer, as an RPC waits for its object. */
-  const prepared = new Map<number, ReturnType<typeof deferred<PreparedTask>>>();
+  const prepared = new Map<number, Deferred<PreparedTask>>();
   const preparedTask = (taskId: number) => {
     let entry = prepared.get(taskId);
     if (!entry) {

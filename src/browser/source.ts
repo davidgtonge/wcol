@@ -6,7 +6,7 @@
 
 import type { QuerySource } from "../runtime/coordinator/job-flow.ts";
 import { readParquetFooter } from "../runtime/coordinator/plan-dispatch.ts";
-import { WcolError } from "../runtime/error-class.ts";
+import { messageOf, WcolError } from "../runtime/error-class.ts";
 
 /** The footer bytes a worker keeps: full hits' footer is 2.4 MB. */
 export const FOOTER_CACHE_BYTES = 32 * 1024 * 1024;
@@ -111,7 +111,7 @@ async function explainedFetch(url: string, init: RequestInit): Promise<Response>
     return await fetch(url, init);
   } catch (error) {
     throw new WcolError("retryable", 
-      `could not fetch ${url} (${error instanceof Error ? error.message : String(error)}): ` +
+      `could not fetch ${url} (${messageOf(error)}): ` +
         "from another origin its server must allow this page with CORS (Access-Control-Allow-Origin), " +
         "and expose Content-Range",
       { cause: error },

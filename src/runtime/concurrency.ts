@@ -19,3 +19,18 @@ export function createLimiter(max: number): <T>(run: () => Promise<T>) => Promis
     }
   };
 }
+
+/** A promise and the calls that settle it. */
+export type Deferred<T> = { readonly promise: Promise<T>; readonly resolve: (value: T) => void; readonly reject: (error: unknown) => void };
+
+/** A promise settled from outside, observed so an unawaited rejection is never unhandled. */
+export function deferred<T = void>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  promise.catch(() => undefined);
+  return { promise, resolve, reject };
+}

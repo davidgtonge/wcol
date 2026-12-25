@@ -1,3 +1,4 @@
+import { messageOf } from "../../src/runtime/error-class.ts";
 /** A call's outcome within `timeoutMs`. The call itself is not cancelled: an RPC cannot be. */
 export type Timed<T> = { kind: "ok"; value: T } | { kind: "timeout" } | { kind: "error"; error: string };
 
@@ -11,7 +12,7 @@ export async function raceTimeout<T>(promise: Promise<T>, timeoutMs: number): Pr
       }),
     ]);
   } catch (error) {
-    return { kind: "error", error: error instanceof Error ? error.message : String(error) };
+    return { kind: "error", error: messageOf(error) };
   } finally {
     clearTimeout(timer);
   }

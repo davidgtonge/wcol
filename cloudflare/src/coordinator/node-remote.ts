@@ -12,9 +12,10 @@ import {
   type PreparedTask,
   type RunnableTask,
   type EdgeDestination,
+  saysOverloaded,
   type TaskOutput,
 } from "../../../src/runtime/coordinator/run-graph.ts";
-import { receiptError, WcolError } from "../../../src/runtime/error-class.ts";
+import { messageOf, receiptError, WcolError } from "../../../src/runtime/error-class.ts";
 import { concatBytes } from "../../../src/runtime/host/bytes.ts";
 import type { ExportObject } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { sinkTarget } from "./iceberg-append.ts";
@@ -117,15 +118,13 @@ export async function readBytes(stream: ReadableStream<Uint8Array>, stalled?: Pr
   return concatBytes(parts);
 }
 
-const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-
 /** Records the attempt's first failed RPC, and separately its first overload, to R2. */
 function firstRpcRecorder(ctx: GraphJobContext, jobId: string, attempt: number): (info: FirstRpcFailure) => Promise<void> {
   let firstRpcRecorded = false;
   let firstOverloadRecorded = false;
   return async (info) => {
     if (!ctx.env.OUTPUT) return;
-    const overload = info.message.includes("Durable Object is overloaded");
+    const overload = saysOverloaded(info.message);
     if (firstRpcRecorded && (firstOverloadRecorded || !overload)) return;
     const body = JSON.stringify({ ...info, failed: Date.now() });
     if (!firstRpcRecorded) {
@@ -228,7 +227,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
         targetTaskId: target.taskId,
         targetSlot: target.slot,
         started,
-        message: message(error),
+        message: messageOf(error),
       });
       throw error;
     }
@@ -276,7 +275,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
         await rpc("completeScan", () => stub.completeScan({ ...graphParams, scanIndex: input }));
       },
       abort: async (error: unknown) => {
-        const failed = await rpc("abortHashAttempt", () => stub.abortHashAttempt({ ...graphParams, error: message(error) }));
+        const failed = await rpc("abortHashAttempt", () => stub.abortHashAttempt({ ...graphParams, error: messageOf(error) }));
         return failed && receiptError(failed);
       },
     };
@@ -329,7 +328,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
         taskStub(ctx.env, job, attempt, task).abortHashAttempt({
           jobId: job.jobId,
           executionAttempt: attempt,
-          error: message(error),
+          error: messageOf(error),
         }),
       );
     },
@@ -389,7 +388,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
           targetTaskId: task.taskId,
           targetSlot: task.slot,
           started,
-          message: message(error),
+          message: messageOf(error),
         });
         throw error;
       }

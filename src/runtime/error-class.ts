@@ -78,6 +78,11 @@ export function isErrorClass(value: unknown): value is ErrorClass {
   return CLASSES.has(value);
 }
 
+/** What a thrown value says: an error's message, or the value as text. */
+export function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /**
  * A failure as data, for where an error cannot carry it: a stream over a Durable Object RPC,
  * whose reader learns only that it broke.
@@ -85,7 +90,7 @@ export function isErrorClass(value: unknown): value is ErrorClass {
 export type ErrorReceipt = { error: string; errorClass: ErrorClass };
 
 export function errorReceipt(error: unknown): ErrorReceipt {
-  return { error: error instanceof Error ? error.message : String(error), errorClass: classOf(error) };
+  return { error: messageOf(error), errorClass: classOf(error) };
 }
 
 /** The failure a receipt reports, if it reports one. */

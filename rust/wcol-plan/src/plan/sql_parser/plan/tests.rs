@@ -964,9 +964,14 @@ fn patterns_plan_as_like_where_they_can_else_as_a_regex() {
     ] {
         assert!(matches!(filter(sql), Err(PlanError::Invalid(_))), "{sql}");
     }
+    // A pattern the scan cannot run as RE2 does is refused with why.
+    for sql in [r"regexp_matches(URL, '\b1')", r"regexp_matches(URL, '\pL')"] {
+        assert!(
+            matches!(filter(sql), Err(PlanError::UnsupportedFor(..))),
+            "{sql}"
+        );
+    }
     for sql in [
-        r"regexp_matches(URL, '\b1')",
-        r"regexp_matches(URL, '\pL')",
         "URL GLOB 'a?b'",
         "regexp_matches(URL, 'a', URL)",
         "strpos(URL, 'a')",

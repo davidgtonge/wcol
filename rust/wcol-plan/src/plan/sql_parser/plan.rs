@@ -90,10 +90,14 @@ pub enum OutputSource {
     Column(u32),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlanError {
     #[error("unsupported sql: {0}")]
     Unsupported(&'static str),
+    /// As [`Self::Unsupported`], with why this query's own text is: what its pattern has that the
+    /// scan does not run.
+    #[error("unsupported sql: {0}: {1}")]
+    UnsupportedFor(&'static str, Box<str>),
     #[error("unknown column")]
     UnknownColumn,
     #[error("a text literal is compared with a numeric column")]

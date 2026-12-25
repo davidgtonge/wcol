@@ -39,7 +39,7 @@ pub(super) fn plan_having(
         (cols.clone(), groups.agg.aggregates.clone(), None);
     match count_bound(having, &mut bounded, &mut aggregates, &mut bound) {
         Ok(()) => (*cols, groups.agg.aggregates, groups.agg.having) = (bounded, aggregates, bound),
-        Err(PlanError::Unsupported(_)) => {}
+        Err(PlanError::Unsupported(_) | PlanError::UnsupportedFor(..)) => {}
         Err(other) => return Err(other),
     }
     // Any other HAVING keeps a group by its truth, once the group's values are final. So

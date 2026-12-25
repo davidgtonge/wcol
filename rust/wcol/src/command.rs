@@ -54,7 +54,7 @@ use std::os::fd::IntoRawFd;
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wcol_data::catalog::Logical;
@@ -62,7 +62,7 @@ use wcol_data::error::WcolResult;
 use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
 use crate::alloc_track;
-use crate::export::{Options, Target, Unfinished};
+use crate::export::{Options, Progress, Target, Unfinished};
 #[cfg(unix)]
 use crate::file_at::storage_failed;
 use crate::query::{is_elsewhere, Limits, Query, Table, Tables};
@@ -280,7 +280,7 @@ fn default_budget(share: u64) -> Result<u64, String> {
 
 /// Run the query and write its answer to `out`, or as Parquet where `--output` says, then its
 /// time to stderr. `export` is told of an export's folder once it is there.
-fn answer(args: &Args, out: &mut impl Write, export: &Arc<Mutex<Export>>) -> Result<(), String> {
+fn answer(args: &Args, out: &mut impl Write, export: &Progress) -> Result<(), String> {
     let started = Instant::now();
     let table = |(name, files): (&String, &Vec<String>)| Table {
         name: name.clone(),
@@ -364,42 +364,22 @@ fn open(tables: Vec<Table>) -> WcolResult<(Tables, impl Fn() -> String)> {
     Ok((Tables::open(tables)?, String::new))
 }
 
-/// How far the command's export is, for a thread that ends the process before it is whole.
-#[derive(Default)]
-enum Export {
-    #[default]
-    NotBegun,
-    /// Its hidden folder is there.
-    Unfinished(PathBuf),
-    /// A thread is ending the process, and removes the folder if there was one: what the command
-    /// then lacks is no failure of its own to tell of.
-    Ending,
-}
-
-/// What `export` is at, unless a thread is ending the process: then the end is that thread's,
-/// and this waits for it.
-fn unless_ending(export: &Mutex<Export>) -> MutexGuard<'_, Export> {
-    let at = export.lock().unwrap_or_else(PoisonError::into_inner);
-    if matches!(*at, Export::Ending) {
-        drop(at);
-        loop {
-            std::thread::park();
-        }
+/// Wait for the process's end if a thread is ending it, which removes the folder of `export` if
+/// there is one: what the command then lacks is no failure of its own to tell of.
+fn unless_ending(export: &Progress) {
+    while export.is_ending() {
+        std::thread::park();
     }
-    at
 }
 
 /// Begin the export to `target`, of which nothing is left if the process is stopped, or out of
 /// time ([`end_after`]): `export` has its folder for them from when it is there.
-fn begin(target: &Target, export: &Arc<Mutex<Export>>) -> WcolResult<Unfinished> {
+fn begin(target: &Target, export: &Progress) -> WcolResult<Unfinished> {
     #[cfg(unix)]
     let stopped = hold_signals().map_err(|err| storage_failed("handling signals", err))?;
-    let mut at = unless_ending(export);
-    let to = Unfinished::begin(target.clone())?;
-    *at = Export::Unfinished(to.folder().to_path_buf());
-    drop(at);
+    let to = Unfinished::begin(target.clone(), export)?;
     #[cfg(unix)]
-    remove_if_stopped(stopped, Arc::clone(export));
+    remove_if_stopped(stopped, export.clone());
     Ok(to)
 }
 
@@ -408,7 +388,7 @@ fn begin(target: &Target, export: &Arc<Mutex<Export>>) -> WcolResult<Unfinished>
 /// its own does it, rather than the run being cancelled, so that the limit also holds while a
 /// file is opened, its footer read or the query planned, and in a step that never returns.
 #[allow(unsafe_code, reason = "the OS call that ends the process")]
-fn end_after(limit: Duration, export: Arc<Mutex<Export>>) -> Result<(), String> {
+fn end_after(limit: Duration, export: Progress) -> Result<(), String> {
     let end = move || {
         std::thread::sleep(limit);
         remove_unfinished(&export);
@@ -430,12 +410,10 @@ fn end_after(limit: Duration, export: Arc<Mutex<Export>>) -> Result<(), String> 
 /// Have the process be ending, and remove the folder of an `export` that is unfinished, whose
 /// tasks still write. It first gets another name, under which they make no file: one made in it
 /// as it is removed would keep it there, and the export could end whole with files gone.
-fn remove_unfinished(export: &Mutex<Export>) {
-    let mut at = export.lock().unwrap_or_else(PoisonError::into_inner);
-    let Export::Unfinished(folder) = std::mem::replace(&mut *at, Export::Ending) else {
+fn remove_unfinished(export: &Progress) {
+    let Some(folder) = export.end() else {
         return;
     };
-    drop(at);
     let mut ending = folder.clone().into_os_string();
     ending.push(".ending");
     // Windows renames no folder that has a file open: there it is removed where it is, which
@@ -490,7 +468,7 @@ fn hold_signals() -> std::io::Result<PipeReader> {
     reason = "the OS calls that restore a signal and raise it"
 )]
 #[cfg(unix)]
-fn remove_if_stopped(mut stopped: PipeReader, export: Arc<Mutex<Export>>) {
+fn remove_if_stopped(mut stopped: PipeReader, export: Progress) {
     std::thread::spawn(move || {
         let mut signal = [0];
         if stopped.read_exact(&mut signal).is_err() {
@@ -516,10 +494,10 @@ pub fn run(args: impl Iterator<Item = String>) -> u8 {
         println!("{told}");
         return 0;
     }
-    let export = Arc::new(Mutex::new(Export::NotBegun));
+    let export = Progress::default();
     let ran = parse_args(args.into_iter()).and_then(|args| {
         if let Some(limit) = args.timeout {
-            end_after(limit, Arc::clone(&export))?;
+            end_after(limit, export.clone())?;
         }
         alloc_track::fit_pages_to_budget(Some(args.budget));
         if args.output.is_some() {
@@ -530,7 +508,7 @@ pub fn run(args: impl Iterator<Item = String>) -> u8 {
     match ran {
         Ok(()) => 0,
         Err(why) => {
-            drop(unless_ending(&export));
+            unless_ending(&export);
             eprintln!("{why}");
             1
         }

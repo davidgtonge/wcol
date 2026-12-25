@@ -13,6 +13,7 @@ use crate::plan::table_files::TableFiles;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::program::compute::{ColumnExpr, Computed};
+use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::types::NodeId;
 #[cfg(feature = "csv")]
 use wcol_exec::tasks::scan::program::csv;
@@ -119,9 +120,17 @@ fn scan_program(
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
     memory: Option<usize>,
+    results: &[ResultColumn],
 ) -> WcolResult<ScanProgram> {
     let lent = lent_columns(source.input.columns(), computed);
-    let output = scan_output(&plan.shape, &lent, computed, catalog, COMBINER_BYTES)?;
+    let output = scan_output(
+        &plan.shape,
+        &lent,
+        computed,
+        catalog,
+        COMBINER_BYTES,
+        results,
+    )?;
     let batch_rows = batch_kept(plan, batch_rows);
     let mut program = ScanProgram {
         batch_rows,
@@ -222,12 +231,14 @@ fn fit_scan(memory: usize, floor: impl Fn(usize) -> Option<usize>) -> usize {
     }
 }
 
-/// The scan program of each node of `plan` over `table`, sized for the scanner.
+/// The scan program of each node of `plan` over `table`, sized for the scanner. `results` are
+/// the plan's result columns, which scans that write their rows as Parquet write.
 pub(crate) fn node_programs(
     plan: &ScanPlan,
     table: &Table<'_>,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
+    results: &[ResultColumn],
 ) -> WcolResult<Vec<NodeProgram>> {
     let objects = table.files.objects();
     let mut catalog = table.catalog.clone();
@@ -284,7 +295,7 @@ pub(crate) fn node_programs(
                 claim_units: scan.claim_units,
             };
             let mut program = scan_program(
-                plan, node, source, &computed, &catalog, batch_rows, config, memory,
+                plan, node, source, &computed, &catalog, batch_rows, config, memory, results,
             )?;
             let table_objects = table.metadata.tables.first();
             top_k_ranges(

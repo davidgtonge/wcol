@@ -12,17 +12,19 @@ use std::process::{Command, Output};
 
 use duckdb::duckdb_answers;
 use jobs::{
-    fixture_path, json_rows, same_answer, staged_answer, table_answer, thread_counts, FileRun,
+    fixture_path, hits_subset_path, json_rows, same_answer, staged_answer, table_answer,
+    thread_counts, FileRun,
 };
 use wcol::export::{parquet_job, run_export, Exported, Options, Target, Unfinished, Written};
 use wcol::native_job::{footer, plan, table_file, NativeTable};
 use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolResult};
+use wcol_parquet::footer::Leaf;
 use wcol_parquet::footer_plan::Chunk;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::PlannerHints;
-use wcol_plan::plan::job_plan::PlanRequest;
+use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
 use wcol_plan::plan::TableFile;
 
 const RANGES: &str = "ranges/duckdb_ranges.parquet";
@@ -75,7 +77,30 @@ fn files(path: &Path) -> Vec<PathBuf> {
     entries.flat_map(|entry| files(&entry)).collect()
 }
 
-/// Export `sql` over the file `source`, as table `t`, by at most three scans.
+/// The request to export `sql` over the file `source`, as table `t`, by at most three scans.
+fn export_request(
+    source: &Path,
+    file: &File,
+    sql: &str,
+    target: &Target,
+    options: &Options,
+    budget: u64,
+) -> WcolResult<PlanRequest> {
+    let hints = PlannerHints::native(Some(budget));
+    let job = parquet_job(&[NativeTable::one("t")], sql, target, options, hints);
+    Ok(PlanRequest {
+        max_nodes: 3,
+        batch_rows: 1024,
+        job,
+        files: vec![table_file(source, file)?],
+        iceberg: Vec::new(),
+        append: None,
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    })
+}
+
+/// Export `sql` over the file `source` ([`export_request`]).
 fn export(
     source: &Path,
     sql: &str,
@@ -85,18 +110,7 @@ fn export(
     budget: u64,
 ) -> WcolResult<Exported> {
     let file = File::open(source).unwrap();
-    let hints = PlannerHints::native(Some(budget));
-    let job = parquet_job(&[NativeTable::one("t")], sql, &target, options, hints);
-    let request = PlanRequest {
-        max_nodes: 3,
-        batch_rows: 1024,
-        job,
-        files: vec![table_file(source, &file)?],
-        iceberg: Vec::new(),
-        append: None,
-        min_bytes_per_node: None,
-        hash_reducers: None,
-    };
+    let request = export_request(source, &file, sql, &target, options, budget)?;
     let job = plan(&request)?;
     let to = Unfinished::begin(target)?;
     let sources = [Source::File(&file)];
@@ -781,7 +795,8 @@ fn a_computed_column_is_exported_as_it_prints() {
              NULLIF(d, DATE '1969-12-25') AS z, GREATEST(d, DATE '1975-01-01') AS g FROM t",
             &[INT64, DATE, DATE, DATE, DATE],
         ),
-        // Sorted by workers, by one root, and read late by the row ids of the first rows.
+        // Sorted by workers, and by one root that keeps the first rows: none is read late, as
+        // a late read computes no column.
         (
             "SELECT CAST(ts AS DATE) AS x, i FROM t ORDER BY 1, 2",
             &[DATE, INT64],
@@ -861,6 +876,85 @@ fn a_computed_column_is_exported_as_it_prints() {
             fs::remove_dir_all(&many).unwrap();
         }
     }
+}
+
+/// The name and type of each column of the one file at `path`.
+fn file_columns(path: &Path) -> Vec<(String, i32, Logical)> {
+    let leaves = &footer(&File::open(path).unwrap()).unwrap().leaves;
+    let column = |leaf: &Leaf| (leaf.name.clone(), leaf.physical, leaf.logical);
+    leaves.iter().map(column).collect()
+}
+
+/// A few wide rows read late, by the row ids of the first, go to a file whose columns are the
+/// query's result columns, each under its name and a column named twice written twice, typed as
+/// the file of a query read in one pass types them.
+#[test]
+fn rows_read_late_are_exported_as_the_querys_columns() {
+    const LIST: &str = "URL AS u, EventDate AS day, * FROM t WHERE URL LIKE '%google%'";
+    let late = format!("SELECT {LIST} ORDER BY EventTime, WatchID LIMIT 10");
+    let folder = Folder::new("late");
+    let source = hits_subset_path();
+    let (file, whole) = (folder.join("late.parquet"), folder.join("whole.parquet"));
+    let options = Options::default();
+    let planned = |sql: &str| {
+        let target = Target::File(file.clone());
+        let opened = File::open(&source).unwrap();
+        plan(&export_request(&source, &opened, sql, &target, &options, BUDGET).unwrap()).unwrap()
+    };
+    // The late read's pick is a step that prints row ids; one pass has no step.
+    let JobPlan::StepParquet { columns, .. } = planned(&late) else {
+        panic!("{late} is read late");
+    };
+    assert_eq!(columns[0].name, "__row_id");
+    let one_pass = format!("SELECT {LIST}");
+    assert!(matches!(planned(&one_pass), JobPlan::Parquet { .. }));
+
+    let executor = Executor::Single(Order::Tiers);
+    export(
+        &source,
+        &late,
+        Target::File(file.clone()),
+        &options,
+        executor,
+        BUDGET,
+    )
+    .unwrap();
+    export(
+        &source,
+        &one_pass,
+        Target::File(whole.clone()),
+        &options,
+        executor,
+        BUDGET,
+    )
+    .unwrap();
+    let written = file_columns(&file);
+    let table = file_columns(&source);
+    let names: Vec<&str> = written.iter().map(|(name, ..)| name.as_str()).collect();
+    let expected = ["u", "day"].into_iter();
+    let expected: Vec<&str> = expected
+        .chain(table.iter().map(|(name, ..)| name.as_str()))
+        .collect();
+    assert_eq!(names, expected);
+    assert_eq!(written, file_columns(&whole));
+    // A computed column is never read late: one root types it, as it prints.
+    let computed = format!("SELECT EventTime + 1 AS next, {LIST} ORDER BY EventTime LIMIT 10");
+    assert!(matches!(planned(&computed), JobPlan::Parquet { .. }));
+
+    let run = FileRun {
+        table: "t",
+        types: &[],
+        batch_rows: 1024,
+        nodes: 3,
+        executor,
+        budget: Some(BUDGET),
+        hash_reducers: None,
+    };
+    let answer = table_answer(&source, &late, &run).unwrap();
+    assert_eq!(
+        read_back(&file, "SELECT * FROM t"),
+        json_rows(&answer, false)
+    );
 }
 
 /// A file cannot say what a DECIMAL, a TIME, a UUID or a TIMESTAMP in seconds is, so a query

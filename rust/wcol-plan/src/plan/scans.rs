@@ -12,11 +12,12 @@ use wcol_exec::tasks::scan::program::{
 use crate::plan::physical_plan::{
     rows_kept, smallest_groups, HashKeys, Merge, ParquetObject, Scan, Shape,
 };
-use crate::plan::result::export_columns_of;
+use crate::plan::result::row_export;
 use wcol_aggregate::combine::Route;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::WcolResult;
 use wcol_exec::program::compute::Computed;
+use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::types::{
     AggExpr, ClaimUnit, KeyOrder, NodeId, SortKey, SortTarget, Window,
 };
@@ -322,14 +323,16 @@ fn route(keys: HashKeys) -> Route {
 
 /// What a scan, or a join's task, of a plan of `shape` makes of the rows it keeps. `lent` is the
 /// columns of them, among `catalog`'s, `computed` those of these it computes; its combiners, if it
-/// aggregates, hold `table_bytes` between them. A column that WCOL cannot write as Parquet is
-/// refused where the task writes it.
+/// aggregates, hold `table_bytes` between them. One that writes its rows as Parquet writes the
+/// plan's result columns, `results`, as a root does ([`row_export`]); no other reads them. A
+/// column that WCOL cannot write as Parquet is refused where the task writes it.
 pub fn scan_output(
     shape: &Shape,
     lent: &[u32],
     computed: &[Computed],
     catalog: &[CatalogColumn],
     table_bytes: u64,
+    results: &[ResultColumn],
 ) -> WcolResult<ScanOutput> {
     let rows = |project: &Option<Vec<u32>>, keep, send| {
         ScanOutput::Rows(Rows {
@@ -357,17 +360,17 @@ pub fn scan_output(
     };
     Ok(match shape {
         Shape::Parts {
-            project,
             format,
             partition_columns,
+            ..
         } => {
-            let ids = project.clone().unwrap_or_else(|| lent.to_vec());
             let send = RowSend::Parquet {
                 format: *format,
-                columns: export_columns_of(&ids, catalog)?,
+                columns: row_export(catalog, &[], results)?,
                 partition_columns: partition_columns.clone(),
             };
-            rows(&Some(ids), Keep::All, send)
+            let written = results.iter().map(|result| result.column).collect();
+            rows(&Some(written), Keep::All, send)
         }
         Shape::Rows {
             windows,

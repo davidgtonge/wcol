@@ -24,7 +24,7 @@ use wcol_aggregate::{Config, ConfigError, Limit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use super::coordinator::CoordinatorStep;
-use super::tail::{split_keys, Tail};
+use super::tail::{split_keys, Sees, Tail};
 use super::values;
 use super::values::{FinalValues, GroupOrder, ValuesError};
 use super::{FinaliseInput, FinaliseProgram};
@@ -281,8 +281,11 @@ impl FinaliseTask {
             FinaliseInput::Stream => GroupOrder::of_stream(&program.steps),
             FinaliseInput::Rows => (GroupOrder::KEYS, program.steps.iter().collect()),
         };
-        let streamed = program.input == FinaliseInput::Stream;
-        let mut tail = Tail::open(&steps, streamed, slot_bytes)?;
+        let sees = match program.input {
+            FinaliseInput::Stream => Sees::Frames,
+            FinaliseInput::Merge { .. } | FinaliseInput::Rows => Sees::Whole,
+        };
+        let mut tail = Tail::open(&steps, sees, slot_bytes)?;
         let input = match program.input {
             FinaliseInput::Merge {
                 spill_target,

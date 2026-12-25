@@ -8,7 +8,7 @@ use wcol_aggregate::Reducer;
 
 use super::{config, task_bytes, Merge};
 use crate::stream_pool::StreamPoolSession;
-use crate::tasks::finalise::tail::Tail;
+use crate::tasks::finalise::tail::{Sees, Tail};
 use crate::tasks::finalise::values::{self, FinalValues, GroupOrder};
 use crate::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 use crate::tasks::reduce::program::SpillTarget;
@@ -598,7 +598,7 @@ fn a_frame_refused_while_the_tail_waits_is_taken_once_when_offered_again() {
     assert!(frames.len() > 2, "several frames");
     let mut values = FinalValues::new(schema.clone(), Vec::new(), GroupOrder::KEYS).unwrap();
     let mut room = Room::new(0);
-    let mut tail = Tail::open(&[], false, 4096).unwrap();
+    let mut tail = Tail::open(&[], Sees::Whole, 4096).unwrap();
     let mut out = Vec::new();
     for frame in &frames {
         assert!(Merge::offer(&mut values, &mut room, &mut tail, frame.groups()).unwrap());
@@ -1259,7 +1259,7 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
     let bytes = row_batches(|b, r| (b * 300 + r) as i64);
     let sort_users = CoordinatorStep::Sort(vec![sort(USER, true)]);
     for granted in [true, false] {
-        let mut tail = Tail::open(&[&sort_users], false, SLOT_BYTES as usize).unwrap();
+        let mut tail = Tail::open(&[&sort_users], Sees::Whole, SLOT_BYTES as usize).unwrap();
         let mut rows = Rows {
             ports: vec![RowPort::Waiting],
             room: Room::new(0),
@@ -1305,7 +1305,7 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
 #[test]
 fn a_sort_holds_a_dictionary_its_batches_share_once() {
     let sort_users = CoordinatorStep::Sort(vec![sort(USER, true)]);
-    let mut tail = Tail::open(&[&sort_users], false, SLOT_BYTES as usize).unwrap();
+    let mut tail = Tail::open(&[&sort_users], Sees::Whole, SLOT_BYTES as usize).unwrap();
     let first = dictionary_batch(0, 300, (0..1000).collect());
     let shared = first.clone();
     let own = dictionary_batch(0, 300, (0..1000).collect());
@@ -1501,7 +1501,7 @@ fn sorted_rows_leave_a_slot_at_a_time() {
     };
     let sends = |fetch| {
         let steps = steps(fetch);
-        let mut tail = Tail::open(&steps.iter().collect::<Vec<_>>(), false, 4096).unwrap();
+        let mut tail = Tail::open(&steps.iter().collect::<Vec<_>>(), Sees::Whole, 4096).unwrap();
         let mut ingress = RowBatchWcsIngress::new();
         ingress.feed(&input).unwrap();
         for batch in ingress.take_batches() {
@@ -1533,7 +1533,7 @@ fn a_sort_after_a_limit_is_refused() {
     ];
     assert!(Tail::open(
         &steps.iter().collect::<Vec<_>>(),
-        false,
+        Sees::Whole,
         SLOT_BYTES as usize
     )
     .is_err());

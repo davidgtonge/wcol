@@ -17,6 +17,8 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
+use wcol_parquet::footer::metadata_range;
+use wcol_parquet::footer_plan::FooterPlanError;
 use wcol_parquet::{plan_footer, Plan};
 #[cfg(feature = "csv")]
 use wcol_plan::plan::csv::CsvFile;
@@ -213,8 +215,7 @@ pub fn table_file(path: &Path, file: &File) -> WcolResult<TableFile> {
     }
     #[cfg(not(feature = "csv"))]
     let _ = path;
-    let footer = footer(file).map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
-    Ok(TableFile::Parquet(footer))
+    Ok(TableFile::Parquet(footer(file)?))
 }
 
 /// Whether `path` names a CSV file, or a compressed one, which is then refused as such.
@@ -227,11 +228,17 @@ pub(crate) fn is_csv(path: &Path) -> bool {
 }
 
 /// A Parquet file's footer, read from its tail and parsed: its length and magic, then the
-/// footer itself.
-pub fn footer(file: &File) -> Result<Arc<Plan>, String> {
-    let (n, bytes) = footer_bytes(file).map_err(|err| err.to_string())?;
-    let plan = plan_footer(&bytes, n).map_err(|err| format!("{err:?}"))?;
-    Ok(Arc::new(plan))
+/// footer itself. A failure keeps its class: a read's may pass, a file that WCOL does not read
+/// is refused, and one that is damaged is its sender's.
+pub fn footer(file: &File) -> WcolResult<Arc<Plan>> {
+    let (n, bytes) = footer_bytes(file)?;
+    Ok(Arc::new(plan_footer(&bytes, n).map_err(plan_failed)?))
+}
+
+/// Why a footer has no plan, in its own class, worded as this host words it.
+pub(crate) fn plan_failed(err: FooterPlanError) -> WcolError {
+    let why = format!("{err:?}");
+    WcolError::new(WcolError::from(err).class(), why)
 }
 
 /// What a Parquet file's footer counts.
@@ -245,34 +252,24 @@ pub(crate) struct FooterCounts {
 /// What the footer of `file` counts, without its plan, which takes several times its bytes.
 pub(crate) fn footer_counts(file: &File) -> WcolResult<FooterCounts> {
     let (_, bytes) = footer_bytes(file)?;
-    let footer = scan_footer(&bytes, |_| Ok(())).map_err(|err| format!("footer: {err}"))?;
+    let bad = |why| WcolError::new(ErrorClass::BadInput, why);
+    let footer = scan_footer(&bytes, |_| Ok(())).map_err(|err| bad(format!("footer: {err}")))?;
     let rows = footer.num_rows.and_then(|rows| u64::try_from(rows).ok());
     Ok(FooterCounts {
-        rows: rows.ok_or("a footer without its rows")?,
+        rows: rows.ok_or_else(|| bad("a footer without its rows".into()))?,
         chunks: footer.columns,
         bytes: bytes.len() as u64,
     })
 }
 
-/// The end of a Parquet file, which says how long the footer before it is.
-pub const TRAILER_BYTES: u64 = 8;
-
-/// Where the footer lies in a Parquet file of `size` bytes that ends in `trailer`.
-pub fn footer_range(trailer: [u8; TRAILER_BYTES as usize], size: u64) -> WcolResult<Range<u64>> {
-    let [a, b, c, d, magic @ ..] = trailer;
-    // The least file: its magic, then a trailer.
-    if size < 4 + TRAILER_BYTES || &magic != b"PAR1" {
-        return Err(not_parquet());
-    }
-    let end = size - TRAILER_BYTES;
-    let start = end
-        .checked_sub(u64::from(u32::from_le_bytes([a, b, c, d])))
-        .ok_or("footer longer than the file")?;
-    Ok(start..end)
+/// Where the footer lies in a Parquet file of `size` bytes that ends in `trailer`, which says how
+/// long the footer before it is.
+pub(crate) fn footer_range(trailer: &[u8; 8], size: u64) -> WcolResult<Range<u64>> {
+    metadata_range(size, trailer).map_err(|_| not_parquet())
 }
 
 pub(crate) fn not_parquet() -> WcolError {
-    "not a Parquet file".into()
+    WcolError::new(ErrorClass::BadInput, "not a Parquet file")
 }
 
 /// A Parquet file's size and footer bytes, read from its tail.
@@ -280,12 +277,12 @@ fn footer_bytes(file: &File) -> WcolResult<(u64, Vec<u8>)> {
     let failed = |err| storage_failed("footer", err);
     let read = |buf: &mut [u8], offset: u64| read_exact_at(file, buf, offset).map_err(failed);
     let n = file.metadata().map_err(failed)?.len();
-    let mut trailer = [0u8; TRAILER_BYTES as usize];
-    if n < TRAILER_BYTES {
+    let mut trailer = [0u8; 8];
+    let Some(trailer_at) = n.checked_sub(trailer.len() as u64) else {
         return Err(not_parquet());
-    }
-    read(&mut trailer, n - TRAILER_BYTES)?;
-    let at = footer_range(trailer, n)?;
+    };
+    read(&mut trailer, trailer_at)?;
+    let at = footer_range(&trailer, n)?;
     let mut bytes = vec![0; (at.end - at.start) as usize];
     read(&mut bytes, at.start)?;
     Ok((n, bytes))
@@ -546,7 +543,7 @@ mod tests {
         let file = file_of(&[0xff; 16]);
         let (class, why) = classed(table(&file));
         assert_eq!(class, ErrorClass::BadInput, "{why}");
-        assert!(why.starts_with("Thrift("), "{why}");
+        assert!(why.starts_with("Footer(Thrift("), "{why}");
         let (class, why) = classed(footer_counts(&file));
         assert_eq!(class, ErrorClass::BadInput, "{why}");
         assert!(why.starts_with("footer: "), "{why}");

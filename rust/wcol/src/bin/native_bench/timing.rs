@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 use wcol::native_job::GraphRun;
 use wcol::run_native::Memory;
+use wcol_exec::stream_pool::PipelineStats;
 
 /// Group tables' bytes at their fullest, summed over the tables: groups, and each part's
 /// allocated and live bytes (`wcol_aggregate::table::TableMemory`). A macro, as this crate does
@@ -66,9 +67,9 @@ macro_rules! spill {
     }};
 }
 
-/// A run's time, spill, and split: taking the footer and planning (`planned`), opening the
-/// sessions, each task kind's steps, the host's copies on edges, and the rest of the wall time.
-pub fn timing(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Value {
+/// Where a run's wall time went: taking the footer and planning (`planned`), opening the
+/// sessions, each task kind's steps, the host's copies on edges, and the rest.
+fn split(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Map<String, Value> {
     let mut split = Map::new();
     let mut counted = Duration::ZERO;
     let mut add = |name: String, time: Duration| {
@@ -85,57 +86,13 @@ pub fn timing(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Value {
         add("edges".into(), graph.run.edge_time);
     }
     split.insert("other".into(), json!(ms(wall.saturating_sub(counted))));
-    let tasks: usize = graphs.iter().map(|graph| graph.kinds.len()).sum();
-    let spilled: u64 = graphs.iter().map(|graph| graph.run.spilled_bytes).sum();
-    let idle: Duration = graphs.iter().map(|graph| graph.run.idle_time).sum();
-    let spill_wait: Duration = graphs.iter().map(|graph| graph.run.spill_wait).sum();
-    let lock_wait: Duration = graphs.iter().map(|graph| graph.run.lock_wait).sum();
-    let most = |of: fn(&Memory) -> u64| graphs.iter().map(|g| of(&g.run.memory)).max();
-    let sum = |of: fn(&Memory) -> u64| graphs.iter().map(|g| of(&g.run.memory)).sum::<u64>();
-    let floor_bytes = most(|memory| memory.floors).unwrap_or(0);
-    let host_bytes = most(|memory| memory.host).unwrap_or(0);
-    let reserved_peak = most(|memory| memory.peak).unwrap_or(0);
-    let ns = |n: u64| n as f64 / 1e6;
-    let mut pipeline = wcol_exec::stream_pool::PipelineStats::default();
-    let mut task_combine_bytes = Vec::new();
-    let mut task_reduce_bytes = Vec::new();
-    let mut task_table_groups = Vec::new();
-    let mut task_table_bytes = Vec::new();
-    let mut task_grow_ms = Vec::new();
-    let mut task_kind = Vec::new();
-    let mut task_input_bytes: Vec<u64> = Vec::new();
-    let mut task_output_bytes: Vec<u64> = Vec::new();
-    let mut spilled_reducers = Vec::new();
-    for graph in graphs {
-        pipeline.absorb(graph.run.pipeline);
-        task_kind.extend(graph.kinds.iter().map(|op| op.to_string()));
-        task_input_bytes.extend(&graph.run.task_input_bytes);
-        task_output_bytes.extend(&graph.run.task_output_bytes);
-        for stats in &graph.run.task_pipeline {
-            if stats.reduce.spill.spilled.runs > 0 {
-                let mut reducer = spill!(stats.reduce.spill);
-                reducer["task"] = json!(task_combine_bytes.len());
-                spilled_reducers.push(reducer);
-            }
-            task_combine_bytes.push(stats.combine.sent.bytes);
-            task_reduce_bytes.push(stats.reduce.taken.bytes);
-            task_table_groups.push(stats.reduce.table.groups);
-            task_table_bytes.push(stats.reduce.table.total().allocated);
-            task_grow_ms.push(ns(stats.reduce.grow_ns));
-        }
-    }
-    let avg = |bytes: u64, n: u64| if n == 0 { 0.0 } else { bytes as f64 / n as f64 };
-    let (scanner, sent, taken) = (
-        &pipeline.scanner,
-        pipeline.combine.sent,
-        pipeline.reduce.taken,
-    );
-    let batch_avg = avg(scanner.batch_rows, scanner.batches);
-    let combine_table = table_memory!(pipeline.combine.table);
-    let reduce_table = table_memory!(pipeline.reduce.table);
-    let mut spill = spill!(pipeline.reduce.spill);
-    spill["reducers"] = json!(spilled_reducers);
-    let reduce = json!({
+    split
+}
+
+/// What the reducers did over a run, with their `spill` and their tables' memory.
+fn reduce(pipeline: &PipelineStats, spill: Value, table: Value) -> Value {
+    let taken = pipeline.reduce.taken;
+    json!({
         "frames": taken.frames,
         "rows": taken.rows,
         "bytes": taken.bytes,
@@ -169,8 +126,59 @@ pub fn timing(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Value {
         "input_ms": ns(pipeline.reduce_input_ns),
         "port_output_ms": ns(pipeline.reduce_output_ns),
         "spill": spill,
-        "table": reduce_table,
-    });
+        "table": table,
+    })
+}
+
+/// A run's time, spill, and split: taking the footer and planning (`planned`), opening the
+/// sessions, each task kind's steps, the host's copies on edges, and the rest of the wall time.
+pub fn timing(wall: Duration, planned: Duration, graphs: &[GraphRun]) -> Value {
+    let split = split(wall, planned, graphs);
+    let tasks: usize = graphs.iter().map(|graph| graph.kinds.len()).sum();
+    let spilled: u64 = graphs.iter().map(|graph| graph.run.spilled_bytes).sum();
+    let idle: Duration = graphs.iter().map(|graph| graph.run.idle_time).sum();
+    let spill_wait: Duration = graphs.iter().map(|graph| graph.run.spill_wait).sum();
+    let lock_wait: Duration = graphs.iter().map(|graph| graph.run.lock_wait).sum();
+    let most = |of: fn(&Memory) -> u64| graphs.iter().map(|g| of(&g.run.memory)).max();
+    let sum = |of: fn(&Memory) -> u64| graphs.iter().map(|g| of(&g.run.memory)).sum::<u64>();
+    let floor_bytes = most(|memory| memory.floors).unwrap_or(0);
+    let host_bytes = most(|memory| memory.host).unwrap_or(0);
+    let reserved_peak = most(|memory| memory.peak).unwrap_or(0);
+    let mut pipeline = PipelineStats::default();
+    let mut task_combine_bytes = Vec::new();
+    let mut task_reduce_bytes = Vec::new();
+    let mut task_table_groups = Vec::new();
+    let mut task_table_bytes = Vec::new();
+    let mut task_grow_ms = Vec::new();
+    let mut task_kind = Vec::new();
+    let mut task_input_bytes: Vec<u64> = Vec::new();
+    let mut task_output_bytes: Vec<u64> = Vec::new();
+    let mut spilled_reducers = Vec::new();
+    for graph in graphs {
+        pipeline.absorb(graph.run.pipeline);
+        task_kind.extend(graph.kinds.iter().map(|op| op.to_string()));
+        task_input_bytes.extend(&graph.run.task_input_bytes);
+        task_output_bytes.extend(&graph.run.task_output_bytes);
+        for stats in &graph.run.task_pipeline {
+            if stats.reduce.spill.spilled.runs > 0 {
+                let mut reducer = spill!(stats.reduce.spill);
+                reducer["task"] = json!(task_combine_bytes.len());
+                spilled_reducers.push(reducer);
+            }
+            task_combine_bytes.push(stats.combine.sent.bytes);
+            task_reduce_bytes.push(stats.reduce.taken.bytes);
+            task_table_groups.push(stats.reduce.table.groups);
+            task_table_bytes.push(stats.reduce.table.total().allocated);
+            task_grow_ms.push(ns(stats.reduce.grow_ns));
+        }
+    }
+    let (scanner, sent) = (&pipeline.scanner, pipeline.combine.sent);
+    let batch_avg = avg(scanner.batch_rows, scanner.batches);
+    let combine_table = table_memory!(pipeline.combine.table);
+    let reduce_table = table_memory!(pipeline.reduce.table);
+    let mut spill = spill!(pipeline.reduce.spill);
+    spill["reducers"] = json!(spilled_reducers);
+    let reduce = reduce(&pipeline, spill, reduce_table);
     let mut out = json!({
         "ms": ms(wall),
         "floor_bytes": floor_bytes,
@@ -262,6 +270,20 @@ fn scan_memory(m: &wcol_exec::tasks::scan::ScanMemory, scanner: &wcol_parquet::C
         "bookkeeping": part(r.bookkeeping, None),
         "decompressor": part(r.decompressor, None),
     })
+}
+
+/// Nanoseconds as milliseconds.
+fn ns(n: u64) -> f64 {
+    n as f64 / 1e6
+}
+
+/// The mean of `bytes` over `n`, 0 of none.
+fn avg(bytes: u64, n: u64) -> f64 {
+    if n == 0 {
+        0.0
+    } else {
+        bytes as f64 / n as f64
+    }
 }
 
 pub fn ms(time: Duration) -> f64 {

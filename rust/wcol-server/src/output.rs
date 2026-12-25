@@ -25,7 +25,9 @@ impl Workgroups {
                 return Ok(settings.clone());
             }
         }
-        let mut answer = athena.ask("GetWorkGroup", &json!({ "WorkGroup": name }))?;
+        let mut answer = athena
+            .api
+            .ask("GetWorkGroup", &json!({ "WorkGroup": name }))?;
         let settings = answer["WorkGroup"].take();
         lock().insert(name.into(), (Instant::now(), settings.clone()));
         Ok(settings)

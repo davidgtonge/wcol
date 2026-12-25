@@ -63,7 +63,7 @@ impl Server {
 
     fn start(self: &Arc<Self>, beside: &Beside, request: Value) -> Reply {
         let request = Arc::new(request);
-        if let Err(why) = is_ours(&request, beside.athena.database()) {
+        if let Err(why) = is_ours(&request, &beside.athena.database) {
             return handed_over(beside, &request, &why);
         }
         let id = match name() {
@@ -120,7 +120,7 @@ impl Server {
             // It was stopped while it was started there.
             if let Some(theirs) = theirs {
                 let stop = json!({ "QueryExecutionId": theirs });
-                let _ = beside.athena.forward("StopQueryExecution", &stop);
+                let _ = beside.athena.api.forward("StopQueryExecution", &stop);
             }
         }
     }
@@ -193,7 +193,7 @@ fn handed_over(beside: &Beside, request: &Value, why: &str) -> Reply {
 }
 
 fn delegated(beside: &Beside, request: &Value) -> Outcome {
-    let (status, body) = beside.athena.forward("StartQueryExecution", request);
+    let (status, body) = beside.athena.api.forward("StartQueryExecution", request);
     match body["QueryExecutionId"].as_str() {
         Some(theirs) if status == 200 => {
             beside.delegated.fetch_add(1, Ordering::Relaxed);
@@ -213,7 +213,7 @@ fn named(id: &str, engine: &str) -> Reply {
 }
 
 fn forwarded(beside: &Beside, operation: &str, request: &Value) -> Reply {
-    let (status, body) = beside.athena.forward(operation, request);
+    let (status, body) = beside.athena.api.forward(operation, request);
     said(status, &body)
 }
 
@@ -226,7 +226,7 @@ fn renamed(
     ours: &str,
 ) -> Reply {
     request["QueryExecutionId"] = json!(theirs);
-    let (status, mut body) = beside.athena.forward(operation, &request);
+    let (status, mut body) = beside.athena.api.forward(operation, &request);
     if let Some(id) = body.pointer_mut("/QueryExecution/QueryExecutionId") {
         *id = json!(ours);
     }
@@ -248,7 +248,7 @@ fn batch(beside: &Beside, request: &Value) -> Reply {
             continue;
         };
         let asked = json!({ "QueryExecutionId": other });
-        let (status, mut body) = beside.athena.forward("GetQueryExecution", &asked);
+        let (status, mut body) = beside.athena.api.forward("GetQueryExecution", &asked);
         if status != 200 {
             return said(status, &body);
         }
@@ -258,7 +258,7 @@ fn batch(beside: &Beside, request: &Value) -> Reply {
     let mut answer = json!({ "QueryExecutions": [], "UnprocessedQueryExecutionIds": [] });
     if !theirs.is_empty() || ours.is_empty() {
         let asked = json!({ "QueryExecutionIds": theirs });
-        let (status, body) = beside.athena.forward("BatchGetQueryExecution", &asked);
+        let (status, body) = beside.athena.api.forward("BatchGetQueryExecution", &asked);
         if status != 200 {
             return said(status, &body);
         }

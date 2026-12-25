@@ -2,7 +2,48 @@
 
 `wcol-server` can stand in front of Amazon Athena. It answers Athena's own API, so a client needs only another address. It runs the queries it can on its own machine, and Athena runs the rest.
 
-**It is not ready for AWS.** Its requests to Athena are not signed yet, it does not read the Glue catalog, and the `wcol-server` command has no option that turns this on. It has run beside a stand-in for Athena, with the `aws` command and in tests, and never beside Athena itself.
+**It has never run in a real AWS account.** It has run beside stand-ins for Athena, Glue, S3 and a role's keys. Its signatures for Athena and Glue match those of the `aws` command.
+
+## Starting it
+
+```sh
+AWS_REGION=eu-west-1 wcol-server --athena sales --listen 0.0.0.0:8080
+```
+
+It answers for the Iceberg tables of one database of the Glue catalog, here `sales`. There is no list of tables to give. The first query of a table goes to Athena while the server reads where the table is, and later ones run here. After an hour in which no query names a table, it is forgotten.
+
+At the start the server asks Glue for the database, so a wrong role, region or name shows at once. The region is `us-east-1` if nothing says another.
+
+### Its role
+
+The server finds its credentials as the AWS tools do, in this order:
+
+1. `AWS_ACCESS_KEY_ID` and the variables beside it
+2. a web identity (`AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`), as EKS gives service accounts
+3. an access key in the profile of the shared files
+4. the container's role, on ECS or by EKS Pod Identity
+5. the role of the EC2 machine. In a container there, the machine's metadata hop limit must be 2
+
+A role's keys are replaced 5 minutes before they end.
+
+The role needs these permissions. Name your own tables, buckets and workgroups in place of `*` where you can:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow", "Action": ["glue:GetDatabase", "glue:GetTable"], "Resource": "*" },
+    { "Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::your-tables/*" },
+    { "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": "arn:aws:s3:::your-query-results/*" }
+  ]
+}
+```
+
+It also needs all that your clients do in Athena now, as Athena sees the server's role and not theirs. That includes `athena:GetWorkGroup`, the operations your tools use, and what Athena itself needs of Glue and S3. Files encrypted with a KMS key need `kms:Decrypt`, and results `kms:GenerateDataKey`.
+
+### What it costs in Glue
+
+The server asks Glue after each table it knows every 5 s, so an answer can be that much older than Athena's. That is about 520,000 requests a month for each table in use. AWS charges about $1 for each million after the first million of the month.
 
 ## Pointing a client at it
 
@@ -18,9 +59,11 @@ QuickSight has no such setting.
 3. A query that cannot run here starts in Athena, with the client's own request. The client is told Athena's name for it, and what it asks after that goes to Athena as it is. If the client has our name already, its questions go to Athena under Athena's.
 4. Every other operation, such as `ListDatabases`, goes to Athena.
 
-A query goes to Athena if WCOL refuses it or fails, if no turn is free, or if it takes longer than its time limit. So does one:
+A query goes to Athena if WCOL refuses it or fails, if it is the first of its table, if no turn is free, or if it takes longer than its time limit. So does one:
 
 - of another database or catalog, or with no database
+- that writes a table as `sales.orders`, or its name in another case than Glue has it
+- of a table that is not Iceberg, or that Lake Formation governs, since its rules may hide rows or columns
 - with `ExecutionParameters`
 - whose answer has more rows than `--row-cap`, or over 64 MiB
 - with a `SUM` of integers past 64 bits, which fails in Athena, or a column of a type that is not given here, such as `UUID`

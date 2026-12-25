@@ -12,6 +12,8 @@ workspace = true
 wcol-data = { path = "../wcol-data" }
 # SHA-256 and HMAC, which sign S3 requests: rustls has it built already.
 ring = "0.17"
+# What a role's keys come as.
+serde_json = "1"
 # Blocking, as the engine's I/O threads each wait for one read. Its resolver is of what it does not
 # promise to keep between minor versions. With ring, as rustls would else bring a second library for the same.
 ureq = { version = "~3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }

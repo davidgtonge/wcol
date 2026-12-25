@@ -3,7 +3,10 @@
 mod common;
 mod warehouse;
 
+use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
+use std::path::Path;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,9 +16,11 @@ use common::TOKEN;
 use serde_json::{json, Value};
 use warehouse::{client, table, warehouse};
 use wcol_plan::plan::job::Dialect;
-use wcol_server::athena::{self, Athena};
+use wcol_remote::s3::{Config, Credentials};
+use wcol_server::athena::Athena;
+use wcol_server::aws::Api;
 use wcol_server::lake::Limits;
-use wcol_server::server::{Server, Settings};
+use wcol_server::server::{Server, Settings, Tables};
 
 const SETTINGS: Settings = Settings {
     dialect: Dialect::DuckDb,
@@ -38,6 +43,25 @@ const COUNT: &str = "SELECT COUNT(*) FROM events";
 /// It reads rows, where the count is in the metadata.
 const SUM: &str = "SELECT SUM(id) FROM events WHERE id <> 7";
 
+/// The Athena at `endpoint`.
+fn beside(endpoint: &str) -> Athena {
+    let key = Credentials {
+        access_key_id: "test".into(),
+        secret_access_key: "test".into(),
+        session_token: None,
+    };
+    let config = Config {
+        endpoint: endpoint.into(),
+        service: "athena",
+        region: "eu-west-1".into(),
+        identity: Some(key.into()),
+    };
+    Athena {
+        api: Api::athena(config).unwrap(),
+        database: "db".into(),
+    }
+}
+
 /// The address of a server of `events` and `trimmed`.
 fn start(served: &Arc<common::Lake>, settings: Settings) -> String {
     start_beside(served, settings, None)
@@ -58,13 +82,12 @@ fn start_beside(
         ..settings
     };
     let athena = athena.map(|athena| {
-        Athena::new(athena::Config {
-            endpoint: format!("http://{}", common::athena::serve(Arc::clone(athena))),
-            database: "db".into(),
-            workgroup: None,
-        })
+        beside(&format!(
+            "http://{}",
+            common::athena::serve(Arc::clone(athena))
+        ))
     });
-    let tables = vec![table("events", "events"), table("trimmed", "trimmed")];
+    let tables = Tables::Named(vec![table("events", "events"), table("trimmed", "trimmed")]);
     let server = Server::new(client(served, TOKEN), tables, settings, athena).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
@@ -627,21 +650,121 @@ fn a_long_query_is_stopped_or_goes_on_in_athena() {
 #[test]
 fn athena_must_read_the_queries_alike() {
     let refused = |name, dialect| {
-        let athena = Athena::new(athena::Config {
-            endpoint: "http://127.0.0.1:1".into(),
-            database: "db".into(),
-            workgroup: None,
-        });
+        let athena = beside("http://127.0.0.1:1");
         let settings = Settings {
             dialect,
             ..SETTINGS
         };
         let lake = client(&Arc::new(warehouse()), TOKEN);
-        let server = Server::new(lake, vec![table(name, "events")], settings, Some(athena));
+        let server = Server::new(
+            lake,
+            Tables::Named(vec![table(name, "events")]),
+            settings,
+            Some(athena),
+        );
         server.err().expect("it is refused").to_string()
     };
     let why = refused("e", Dialect::Trino);
     assert!(why.contains("Athena would read db.e"), "{why}");
     let why = refused("events", Dialect::DuckDb);
     assert!(why.contains("Trino's SQL"), "{why}");
+}
+
+/// The `wcol-server` command, ended with the test.
+struct Command(std::process::Child);
+
+impl Drop for Command {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `wcol-server --athena db` as a container on EKS has it, but that AWS is this process: the
+/// command, and its address.
+fn command(served: &Arc<common::Lake>, athena: &Arc<common::athena::Athena>) -> (Command, String) {
+    let s3 = common::serve(Arc::clone(served), "127.0.0.1:0").unwrap();
+    let aws = format!("http://{}", common::athena::serve(Arc::clone(athena)));
+    let token = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pod-token");
+    std::fs::write(&token, common::athena::POD_TOKEN).unwrap();
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_wcol-server"))
+        .args([
+            "--athena",
+            "db",
+            "--listen",
+            "127.0.0.1:0",
+            "--memory",
+            "1000000000",
+        ])
+        .env_clear()
+        .env("AWS_REGION", "eu-west-1")
+        .env("AWS_ENDPOINT_URL_S3", format!("http://{s3}"))
+        .env("AWS_ENDPOINT_URL_ATHENA", &aws)
+        .env("AWS_ENDPOINT_URL_GLUE", &aws)
+        .env("AWS_CONTAINER_CREDENTIALS_FULL_URI", format!("{aws}/keys"))
+        .env("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", &token)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut command = Command(child);
+    let mut said = BufReader::new(command.0.stderr.take().unwrap()).lines();
+    let address = (said.by_ref().map(Result::unwrap))
+        .inspect(|line| println!("{line}"))
+        .find_map(|line| Some(format!("http://{}", line.strip_prefix("listening on ")?)))
+        .expect("it listens");
+    // Whoever stops reading ends a process that writes.
+    thread::spawn(move || {
+        said.map(Result::unwrap)
+            .for_each(|line| eprintln!("{line}"))
+    });
+    (command, address)
+}
+
+/// The first query of a table goes to Athena, and once Glue has said where the table is, the next
+/// ones run here; one that Lake Formation governs stays Athena's.
+#[test]
+fn the_command_learns_athenas_tables_with_a_containers_role() {
+    let served = Arc::new(warehouse());
+    let location = served.tables.lock().unwrap()["db/tables/events"].clone();
+    let described = |governed: bool| {
+        json!({
+            "IsRegisteredWithLakeFormation": governed,
+            "Parameters": { "table_type": "ICEBERG", "metadata_location": location },
+        })
+    };
+    let athena = Arc::new(common::athena::Athena::default());
+    athena.tables.lock().unwrap().extend([
+        ("events".to_owned(), described(false)),
+        ("salaries".to_owned(), described(true)),
+    ]);
+    let (_command, address) = command(&served, &athena);
+    // A query of a WITH is no table, and needs none of its name.
+    let sql = "WITH big AS (SELECT id FROM events WHERE id > 397) SELECT COUNT(*) FROM big";
+    let theirs = |id: &str| id.len() < 36;
+    let first = begin(&address, sql, "0");
+    assert!(theirs(&first), "{first}");
+    let governed = begin(&address, "SELECT COUNT(*) FROM salaries", "governed");
+    assert!(theirs(&governed), "{governed}");
+    let began = Instant::now();
+    let ours = (1..)
+        .find_map(|n: u32| {
+            assert!(
+                began.elapsed() < Duration::from_secs(30),
+                "it was never learned"
+            );
+            thread::sleep(Duration::from_millis(500));
+            let id = begin(&address, sql, &n.to_string());
+            (!theirs(&id)).then_some(id)
+        })
+        .unwrap();
+    let (_, answer) = call(&address, "GetQueryResults", named(&ours));
+    assert_eq!(cells(&answer), [["_col0"], ["2"]]);
+    let written = served.written.lock().unwrap();
+    assert!(written.contains_key(&format!("s3://results/{ours}.csv")));
+    let governed = begin(&address, "SELECT COUNT(*) FROM salaries", "governed again");
+    assert!(theirs(&governed), "{governed}");
+    let status = ureq::get(&format!("{address}/status")).call().unwrap();
+    let status: Value = serde_json::from_reader(status.into_reader()).unwrap();
+    let why = status["tables"]["salaries"]["error"].as_str().unwrap();
+    assert!(why.contains("Lake Formation"), "{why}");
 }

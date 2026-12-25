@@ -1,20 +1,16 @@
 //! Amazon Athena's API: a query is started, asked after until it ends, and its rows read a page at
-//! a time, into the JSON WCOL answers with. Its requests are not signed yet, which AWS asks for, so
-//! only a stand-in answers them.
+//! a time, into the JSON WCOL answers with.
 
 use std::thread;
 use std::time::Duration;
 
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Number, Value};
-use ureq::{Agent, AgentBuilder};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_remote::sign::hex;
 
-const TIMEOUT: Duration = Duration::from_secs(15);
-const ATTEMPTS: u32 = 4;
-/// Before the second attempt, and twice as long before each after it.
-const RETRY: Duration = Duration::from_millis(100);
+use crate::aws::Api;
+
 /// Between asking whether a query has ended: longer each time, as a long one's end is no nearer.
 const FIRST_POLL: Duration = Duration::from_millis(100);
 const LAST_POLL: Duration = Duration::from_secs(2);
@@ -23,16 +19,10 @@ const PAGE_ROWS: u32 = 1000;
 /// The integers a JSON reader holds exactly as a double: WCOL prints larger ones as text.
 const SAFE_INTEGER: u64 = (1 << 53) - 1;
 
-pub struct Config {
-    pub endpoint: String,
+pub struct Athena {
+    pub api: Api,
     /// What a query's table names are in.
     pub database: String,
-    pub workgroup: Option<String>,
-}
-
-pub struct Athena {
-    agent: Agent,
-    config: Config,
 }
 
 /// An answer of Athena's.
@@ -46,29 +36,15 @@ pub struct Delegated {
 }
 
 impl Athena {
-    pub fn new(mut config: Config) -> Self {
-        let length = config.endpoint.trim_end_matches('/').len();
-        config.endpoint.truncate(length);
-        let agent = AgentBuilder::new().timeout(TIMEOUT).redirects(0).build();
-        Self { agent, config }
-    }
-
-    pub fn database(&self) -> &str {
-        &self.config.database
-    }
-
     /// Run `sql`, for as long as Athena lets it, and read at most `row_cap` rows (0: all).
     pub fn run(&self, sql: &str, row_cap: u32) -> WcolResult<Delegated> {
-        let mut start = json!({
+        let start = json!({
             "QueryString": sql,
             // An attempt after one whose answer was lost finds its query, and starts no other.
             "ClientRequestToken": token()?,
-            "QueryExecutionContext": { "Database": self.config.database },
+            "QueryExecutionContext": { "Database": self.database },
         });
-        if let Some(workgroup) = &self.config.workgroup {
-            start["WorkGroup"] = json!(workgroup);
-        }
-        let started = self.ask("StartQueryExecution", &start)?;
+        let started = self.api.ask("StartQueryExecution", &start)?;
         let id = text(&started, "QueryExecutionId")?;
         self.finish(id, row_cap)
             .map_err(|why| why.context(format!("Athena's query {id}")))
@@ -77,7 +53,9 @@ impl Athena {
     fn finish(&self, id: &str, row_cap: u32) -> WcolResult<Delegated> {
         let mut pause = FIRST_POLL;
         let ended = loop {
-            let asked = self.ask("GetQueryExecution", &json!({ "QueryExecutionId": id }))?;
+            let asked = self
+                .api
+                .ask("GetQueryExecution", &json!({ "QueryExecutionId": id }))?;
             if ended(&asked["QueryExecution"]["Status"])? {
                 break asked;
             }
@@ -106,7 +84,7 @@ impl Athena {
             if let Some(next) = &next {
                 request["NextToken"] = json!(next);
             }
-            let page = self.ask("GetQueryResults", &request)?;
+            let page = self.api.ask("GetQueryResults", &request)?;
             let columns = list(&page["ResultSet"]["ResultSetMetadata"], "ColumnInfo");
             let names: Vec<String> = (columns.iter())
                 .map(|column| column["Name"].as_str().unwrap_or_default().to_lowercase())
@@ -129,71 +107,6 @@ impl Athena {
                 return Ok(answer.to_string());
             }
         }
-    }
-
-    /// `action`'s answer to `request`, asked again where Athena is busy or not heard.
-    pub fn ask(&self, action: &str, request: &Value) -> WcolResult<Value> {
-        let mut pause = RETRY;
-        for _ in 1..ATTEMPTS {
-            match self.attempt(action, request) {
-                Err(why) if why.class() == ErrorClass::Retryable => {}
-                answered => return answered,
-            }
-            thread::sleep(pause);
-            pause *= 2;
-        }
-        self.attempt(action, request)
-    }
-
-    /// `action`'s answer to a client's own `request`, and its status, an error's too. It is asked
-    /// once, as a client asks again itself.
-    pub fn forward(&self, action: &str, request: &Value) -> (u16, Value) {
-        self.send(action, request).unwrap_or_else(|why| {
-            let why = json!({ "__type": "InternalServerException", "Message": why.as_str() });
-            (500, why)
-        })
-    }
-
-    fn send(&self, action: &str, request: &Value) -> WcolResult<(u16, Value)> {
-        let failed =
-            |why: String| WcolError::new(ErrorClass::Retryable, format!("{action}: {why}"));
-        let sent = (self.agent.post(&format!("{}/", self.config.endpoint)))
-            .set("content-type", "application/x-amz-json-1.1")
-            .set("x-amz-target", &format!("AmazonAthena.{action}"))
-            .send_string(&request.to_string());
-        let (status, response) = match sent {
-            Ok(response) => (response.status(), response),
-            Err(ureq::Error::Status(status, response)) => (status, response),
-            Err(ureq::Error::Transport(why)) => return Err(failed(why.kind().to_string())),
-        };
-        match serde_json::from_reader(response.into_reader()) {
-            Ok(answer) => Ok((status, answer)),
-            Err(_) if status != 200 => Ok((status, Value::Null)),
-            Err(why) => Err(failed(why.to_string())),
-        }
-    }
-
-    fn attempt(&self, action: &str, request: &Value) -> WcolResult<Value> {
-        let failed = |class, why: String| WcolError::new(class, format!("{action}: {why}"));
-        let (status, answer) = self.send(action, request)?;
-        if status == 200 {
-            return Ok(answer);
-        }
-        let kind = answer["__type"].as_str().unwrap_or_default();
-        // `namespace#TooManyRequestsException`, of status 400 as a wrong query's is.
-        let busy =
-            kind.ends_with("TooManyRequestsException") || kind.ends_with("ThrottlingException");
-        let class = match status >= 500 || busy {
-            true => ErrorClass::Retryable,
-            false => ErrorClass::BadInput,
-        };
-        let message = ["Message", "message"]
-            .iter()
-            .find_map(|key| answer[key].as_str());
-        Err(failed(
-            class,
-            format!("{status} {kind}: {}", message.unwrap_or_default()),
-        ))
     }
 }
 

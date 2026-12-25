@@ -43,7 +43,7 @@ pub trait Store: Send + Sync {
 
     /// All the headers of a request of `url`, of which `headers` are those that say what is asked
     /// for.
-    fn headers(&self, method: Method<'_>, url: &Url, headers: Headers) -> Headers;
+    fn headers(&self, method: Method<'_>, url: &Url, headers: Headers) -> WcolResult<Headers>;
 
     /// What a user could do about `refusal`, if this store knows.
     fn advice(&self, refusal: &Refusal) -> Option<String>;
@@ -181,17 +181,9 @@ enum Failed {
 impl<S: Store> Client<S> {
     /// Asks for at most `at_once` things at a time, and keeps as many connections open.
     pub(crate) fn with(store: S, at_once: usize, patience: Patience) -> Self {
-        #[expect(
-            deprecated,
-            reason = "it lacks post-quantum key exchange, and what has it is a second, larger library"
-        )]
-        let ring = rustls::crypto::ring::default_provider();
-        let tls = TlsConfig::builder()
-            .unversioned_rustls_crypto_provider(Arc::new(ring))
-            .root_certs(RootCerts::WebPki);
         let config = Agent::config_builder()
             .user_agent("wcol")
-            .tls_config(tls.build())
+            .tls_config(tls())
             .proxy(None)
             .max_idle_connections(at_once)
             .max_idle_connections_per_host(at_once)
@@ -302,7 +294,7 @@ impl<S: Store> Client<S> {
             let url = self.store.url(file)?;
             let mut headers = headers.clone();
             headers.push(("host", host(&url)));
-            let headers = self.store.headers(Method::Put(bytes), &url, headers);
+            let headers = self.store.headers(Method::Put(bytes), &url, headers)?;
             let request = (headers.iter()).fold(self.agent.put(url.as_str()), |request, header| {
                 request.header(header.0, header.1.as_str())
             });
@@ -364,7 +356,7 @@ impl<S: Store> Client<S> {
             let etag = version.and_then(Version::strong_etag);
             headers.extend(etag.map(|etag| ("if-match", etag.to_owned())));
             headers.extend(range.clone().map(|range| ("range", range)));
-            let headers = self.store.headers(Method::Get, &url, headers);
+            let headers = self.store.headers(Method::Get, &url, headers)?;
             let open = self.traffic.open(host(&url));
             let response = self.send(&url, &headers)?;
             if S::REDIRECTS > 0 && matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
@@ -663,7 +655,21 @@ pub(crate) fn has_user(url: &Url) -> bool {
 }
 
 /// The `Host` of a request of `url`.
-fn host(url: &Url) -> String {
+/// How any server is known to be itself.
+pub(crate) fn tls() -> TlsConfig {
+    #[expect(
+        deprecated,
+        reason = "it lacks post-quantum key exchange, and what has it is a second, larger library"
+    )]
+    let ring = rustls::crypto::ring::default_provider();
+    TlsConfig::builder()
+        .unversioned_rustls_crypto_provider(Arc::new(ring))
+        .root_certs(RootCerts::WebPki)
+        .build()
+}
+
+/// The `host` header of a request of `url`.
+pub fn host(url: &Url) -> String {
     let host = url.host_str().unwrap_or_default();
     match url.port() {
         Some(port) => format!("{host}:{port}"),

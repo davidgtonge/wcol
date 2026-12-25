@@ -23,6 +23,7 @@ ring = "0.17"
 serde_json = { version = "1", features = ["raw_value"] }
 # The catalog's and Athena's requests, each within one time limit. Files are read by `wcol-remote`.
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
+url = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

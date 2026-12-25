@@ -1,5 +1,5 @@
 //! SQL over Iceberg tables whose files are in S3, or storage that speaks its protocol. A REST
-//! catalog says where a table's metadata is ([`catalog`]); the planner reads the metadata and
+//! catalog, or AWS Glue, says where a table's metadata is ([`catalog`]); the planner reads the metadata and
 //! names the data files, which [`lake`] fetches for it; and the native host runs the query,
 //! reading byte ranges of those files (`wcol-remote`).
 //!
@@ -12,6 +12,7 @@
 //! it then answers too.
 
 pub mod athena;
+pub mod aws;
 mod background;
 pub mod blocks;
 pub mod catalog;

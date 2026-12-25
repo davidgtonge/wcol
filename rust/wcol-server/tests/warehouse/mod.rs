@@ -10,7 +10,7 @@ use wcol::file_at::temp_file;
 use wcol_plan::plan::job::IcebergName;
 use wcol_remote::s3::{Config, Credentials, S3};
 use wcol_server::blocks::Blocks;
-use wcol_server::catalog::{self, Catalog};
+use wcol_server::catalog::{self, Catalog, Rest};
 use wcol_server::lake::{Lake, Table, S3_REQUESTS};
 
 use crate::common::{self, serve};
@@ -61,16 +61,17 @@ pub fn client(served: &Arc<common::Lake>, token: &str) -> Lake {
         session_token: None,
     };
     Lake::new(
-        Catalog::new(catalog::Config {
+        Catalog::Rest(Rest::new(catalog::Config {
             uri: format!("http://{address}/catalog/"),
             warehouse: Some("w".into()),
             token: Some(token.into()),
-        }),
+        })),
         S3::new(
             Config {
                 endpoint: format!("http://{address}/"),
+                service: "s3",
                 region: "auto".into(),
-                credentials: Some(credentials),
+                identity: Some(credentials.into()),
             },
             S3_REQUESTS,
         ),

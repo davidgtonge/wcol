@@ -77,6 +77,14 @@ pub struct Settings {
     pub stale: Duration,
 }
 
+/// Which tables' queries are answered here.
+pub enum Tables {
+    /// These, each of which is read once at the start, so that a mistake shows then.
+    Named(Vec<Table>),
+    /// Any of Athena's database, from the first query of one on: that goes to Athena.
+    Learned,
+}
+
 pub struct Server {
     lake: Lake,
     versions: Versions,
@@ -130,22 +138,32 @@ impl From<WcolError> for Failed {
 }
 
 impl Server {
-    /// Of `tables`, each of which is read once now, so that a mistake shows at the start. What it
-    /// does not answer goes to `athena`, if there is one.
+    /// Of `tables`. What it does not answer goes to `athena`, if there is one.
     pub fn new(
         lake: Lake,
-        tables: Vec<Table>,
+        tables: Tables,
         settings: Settings,
         athena: Option<Athena>,
     ) -> WcolResult<Self> {
-        if let Some(athena) = &athena {
-            if settings.dialect != Dialect::Trino {
-                let why = "Athena answers Trino's SQL: the queries must be of it";
+        if athena.is_some() && settings.dialect != Dialect::Trino {
+            let why = "Athena answers Trino's SQL: the queries must be of it";
+            return Err(WcolError::new(ErrorClass::BadInput, why));
+        }
+        let versions = match (tables, &athena) {
+            (Tables::Named(tables), athena) => {
+                if let Some(athena) = athena {
+                    check_names(&tables, &athena.database)?;
+                }
+                Versions::of(&lake, tables, settings.stale)?
+            }
+            (Tables::Learned, Some(athena)) => {
+                Versions::learned(athena.database.clone(), settings.stale)
+            }
+            (Tables::Learned, None) => {
+                let why = "without Athena there is no first answer to learn a table by";
                 return Err(WcolError::new(ErrorClass::BadInput, why));
             }
-            check_names(&tables, athena.database())?;
-        }
-        let versions = Versions::of(&lake, tables, settings.stale)?;
+        };
         versions.connect(&lake);
         Ok(Self {
             versions,
@@ -170,14 +188,15 @@ impl Server {
         let server = Arc::new(self);
         let refreshing = Arc::clone(&server);
         thread::spawn(move || {
-            let mut connected = Instant::now();
+            let mut connected = None::<Instant>;
             loop {
                 thread::sleep(refreshing.settings.refresh);
                 // Each table keeps its own failure, for its queries and `/status`.
                 let _ = refreshing.versions.refresh(&refreshing.lake);
-                if connected.elapsed() >= RECONNECT {
-                    refreshing.versions.connect(&refreshing.lake);
-                    connected = Instant::now();
+                if connected.is_none_or(|at| at.elapsed() >= RECONNECT)
+                    && refreshing.versions.connect(&refreshing.lake)
+                {
+                    connected = Some(Instant::now());
                 }
             }
         });
@@ -284,11 +303,11 @@ impl Server {
     }
 
     fn status(&self) -> Reply {
-        let tables: serde_json::Map<_, _> = (self.versions.status())
+        let tables: serde_json::Map<_, _> = (self.versions.status().into_iter())
             .map(|status| {
                 let age = status.age.map(|age| age.as_secs_f64());
                 let failed = status.failed.as_ref().map(WcolError::as_str);
-                (status.table.into(), json!({ "age": age, "error": failed }))
+                (status.table, json!({ "age": age, "error": failed }))
             })
             .collect();
         let (blocks, s3) = (self.lake.blocks.usage(), self.lake.s3.usage());

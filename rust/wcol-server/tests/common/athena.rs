@@ -1,5 +1,5 @@
-//! An Athena in this process, whose answers are given beforehand. It checks what Athena would of
-//! each request but its signature, and runs no SQL.
+//! An Athena in this process, whose answers are given beforehand, and a Glue. It checks what they
+//! would of each request, of its signature only what it says it is of, and runs no SQL.
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -15,8 +15,13 @@ pub enum Says {
     Fails(&'static str),
 }
 
+/// What it shows for its keys, and a server of a role's keys gives for `/keys`.
+pub const POD_TOKEN: &str = "a-pod's-token";
+
 #[derive(Default)]
 pub struct Athena {
+    /// Glue's tables of `db`, as it describes them.
+    pub tables: Mutex<BTreeMap<String, Value>>,
     pub answers: Mutex<BTreeMap<String, Says>>,
     /// The queries started, whose numbers name them.
     pub started: Mutex<Vec<String>>,
@@ -59,11 +64,12 @@ pub fn serve(athena: Arc<Athena>) -> SocketAddr {
 fn connection(athena: &Athena, mut to: TcpStream) -> io::Result<()> {
     let mut from = BufReader::new(to.try_clone()?);
     loop {
-        let (mut action, mut length) = (String::new(), 0);
+        let (mut action, mut length, mut signed) = (String::new(), 0, String::new());
         let mut line = String::new();
         if from.read_line(&mut line)? == 0 {
             return Ok(());
         }
+        let of_keys = line.starts_with("GET /keys ");
         loop {
             line.clear();
             from.read_line(&mut line)?;
@@ -71,7 +77,8 @@ fn connection(athena: &Athena, mut to: TcpStream) -> io::Result<()> {
                 break;
             };
             match name.to_ascii_lowercase().as_str() {
-                "x-amz-target" => action = value.replace("AmazonAthena.", ""),
+                "x-amz-target" => action = value.to_owned(),
+                "authorization" => signed = value.to_owned(),
                 "content-type" => assert_eq!(value, "application/x-amz-json-1.1"),
                 "content-length" => length = value.parse().unwrap(),
                 _ => {}
@@ -79,12 +86,38 @@ fn connection(athena: &Athena, mut to: TcpStream) -> io::Result<()> {
         }
         let mut body = vec![0; length];
         from.read_exact(&mut body)?;
+        if of_keys {
+            assert_eq!(signed, POD_TOKEN);
+            let keys = r#"{"AccessKeyId": "ROLE", "SecretAccessKey": "s", "Token": "t",
+                "Expiration": "2100-01-01T00:00:00Z"}"#;
+            let length = keys.len();
+            write!(
+                to,
+                "HTTP/1.1 200 -\r\ncontent-length: {length}\r\n\r\n{keys}"
+            )?;
+            continue;
+        }
+        let (service, action) = action.split_once('.').unwrap();
+        let scope = match service {
+            "AmazonAthena" => "/eu-west-1/athena/aws4_request",
+            _ => "/eu-west-1/glue/aws4_request",
+        };
+        assert!(signed.contains(scope), "{signed}");
+        if service == "AWSGlue" {
+            let (status, answer) = glue(athena, action, &serde_json::from_slice(&body).unwrap());
+            let (answer, length) = (answer.to_string(), answer.to_string().len());
+            write!(
+                to,
+                "HTTP/1.1 {status} -\r\ncontent-length: {length}\r\n\r\n{answer}"
+            )?;
+            continue;
+        }
         let (status, answer) = match took(&athena.busy) {
             true => (
                 400,
                 json!({ "__type": "com.amazonaws.athena#TooManyRequestsException" }),
             ),
-            false => answer(athena, &action, &serde_json::from_slice(&body).unwrap()),
+            false => answer(athena, action, &serde_json::from_slice(&body).unwrap()),
         };
         if action == "StartQueryExecution" && status == 200 && took(&athena.lost) {
             return Ok(());
@@ -95,6 +128,30 @@ fn connection(athena: &Athena, mut to: TcpStream) -> io::Result<()> {
             to,
             "HTTP/1.1 {status} -\r\ncontent-length: {length}\r\n\r\n{answer}"
         )?;
+    }
+}
+
+fn glue(athena: &Athena, action: &str, request: &Value) -> (u16, Value) {
+    let missing = || {
+        (
+            400,
+            json!({ "__type": "EntityNotFoundException", "Message": "none" }),
+        )
+    };
+    if action == "GetDatabase" {
+        return match request["Name"] == "db" {
+            true => (200, json!({ "Database": { "Name": "db" } })),
+            false => missing(),
+        };
+    }
+    assert_eq!(
+        (action, &request["DatabaseName"]),
+        ("GetTable", &json!("db"))
+    );
+    let tables = athena.tables.lock().unwrap();
+    match tables.get(request["Name"].as_str().unwrap()) {
+        Some(table) => (200, json!({ "Table": table })),
+        None => missing(),
     }
 }
 

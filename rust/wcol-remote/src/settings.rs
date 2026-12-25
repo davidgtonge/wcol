@@ -1,4 +1,4 @@
-//! Where a process's S3 is and who asks, found as the AWS tools find them: the environment, then
+//! Where AWS is for a process and who asks, found as the AWS tools find them: the environment, then
 //! the profile of the shared credentials and config files.
 
 use std::collections::BTreeMap;
@@ -9,6 +9,7 @@ use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::client::has_user;
+use crate::identity::{is_beside, Identity, Role, Token};
 use crate::s3::{Config, Credentials};
 
 /// What a profile without keys may have instead, none of which is used: each asks another server
@@ -25,66 +26,184 @@ const OTHER_SOURCES: [&str; 8] = [
 ];
 
 impl Config {
-    /// This process's: `AWS_ACCESS_KEY_ID` and the variables beside it, then the profile that
-    /// `AWS_PROFILE` names, or `default`, in the shared files. No credentials at all is no error,
-    /// as a public bucket needs none.
+    /// This process's S3: `AWS_ACCESS_KEY_ID` and the variables beside it, or those of a role for
+    /// a container, or the profile that `AWS_PROFILE` names, or `default`, in the shared files. No
+    /// credentials at all is no error, as a public bucket needs none.
     pub fn of_process() -> WcolResult<Self> {
-        let variable = |name: &str| std::env::var(name).ok();
-        find(&variable, &|path| std::fs::read_to_string(path))
+        let found = Found::of_process()?;
+        found.config("s3", found.identity.clone())
+    }
+
+    /// Each of `services` for this process, all asked as one: found as [`Config::of_process`]
+    /// finds S3's, or else as the role of the machine this runs on.
+    pub fn of_services<const N: usize>(services: [&'static str; N]) -> WcolResult<[Self; N]> {
+        let found = Found::of_process()?;
+        let identity = match &found.identity {
+            Some(identity) => identity.clone(),
+            None => found.machine()?.into(),
+        };
+        let configs = services
+            .iter()
+            .map(|service| found.config(service, Some(identity.clone())))
+            .collect::<WcolResult<Vec<_>>>()?;
+        Ok(configs
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("each service has its own")))
     }
 }
 
 type Profile = BTreeMap<String, String>;
+type Variable<'a> = &'a dyn Fn(&str) -> Option<String>;
 
-/// The config that the environment, `variable` by name, and the files that `read` reads give.
-fn find(
-    variable: &dyn Fn(&str) -> Option<String>,
-    read: &dyn Fn(&Path) -> io::Result<String>,
-) -> WcolResult<Config> {
-    // One that is empty is as one that is not set, as to the AWS tools.
-    let variable = |name: &str| variable(name).filter(|value| !value.is_empty());
-    let keys = (
-        variable("AWS_ACCESS_KEY_ID"),
-        variable("AWS_SECRET_ACCESS_KEY"),
-    );
-    let from_environment = match keys {
-        (Some(id), Some(secret)) => Some(credentials(id, secret, variable("AWS_SESSION_TOKEN"))?),
-        (None, None) => None,
-        _ => {
-            let why = "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are set together or not at all";
+/// What the environment and the shared files give.
+struct Found<'a> {
+    variable: Variable<'a>,
+    profile: Profile,
+    region: String,
+    identity: Option<Identity>,
+}
+
+/// An environment variable, unless it is empty: that is as one that is not set, as to the AWS
+/// tools.
+fn environment(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+impl Found<'static> {
+    fn of_process() -> WcolResult<Self> {
+        Self::of(&environment, &|path| std::fs::read_to_string(path))
+    }
+}
+
+impl<'a> Found<'a> {
+    /// What `variable`, by name, and the files that `read` reads give.
+    fn of(variable: Variable<'a>, read: &dyn Fn(&Path) -> io::Result<String>) -> WcolResult<Self> {
+        let profile = profile(variable, read)?;
+        let region = ["AWS_REGION", "AWS_DEFAULT_REGION"].iter();
+        let region = (region.copied().find_map(variable))
+            .or_else(|| profile.get("region").cloned())
+            .unwrap_or_else(|| "us-east-1".into());
+        if !region
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(bad("the AWS region is not a region's name"));
+        }
+        let mut found = Self {
+            variable,
+            profile,
+            region,
+            identity: None,
+        };
+        found.identity = found.identity()?;
+        Ok(found)
+    }
+
+    fn config(&self, service: &'static str, identity: Option<Identity>) -> WcolResult<Config> {
+        Ok(Config {
+            endpoint: self.endpoint(service)?,
+            service,
+            region: self.region.clone(),
+            identity,
+        })
+    }
+
+    fn endpoint(&self, service: &str) -> WcolResult<String> {
+        let own = format!("AWS_ENDPOINT_URL_{}", service.to_ascii_uppercase());
+        let given = (self.variable)(&own)
+            .or_else(|| (self.variable)("AWS_ENDPOINT_URL"))
+            .or_else(|| self.profile.get("endpoint_url").cloned());
+        match given {
+            Some(endpoint) => checked_endpoint(endpoint),
+            None => {
+                let region = &self.region;
+                let china = if region.starts_with("cn-") { ".cn" } else { "" };
+                Ok(format!("https://{service}.{region}.amazonaws.com{china}"))
+            }
+        }
+    }
+
+    fn identity(&self) -> WcolResult<Option<Identity>> {
+        let variable = self.variable;
+        let keys = (
+            variable("AWS_ACCESS_KEY_ID"),
+            variable("AWS_SECRET_ACCESS_KEY"),
+        );
+        match keys {
+            (Some(id), Some(secret)) => {
+                let key = Credentials::checked(id, secret, variable("AWS_SESSION_TOKEN"))?;
+                return Ok(Some(key.into()));
+            }
+            (None, None) => {}
+            _ => {
+                let why =
+                    "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are set together or not at all";
+                return Err(bad(why));
+            }
+        }
+        if let Some(role) = self.web_identity()? {
+            return Ok(Some(role.into()));
+        }
+        if let Some(key) = profile_credentials(&self.profile)? {
+            return Ok(Some(key.into()));
+        }
+        Ok(self.container()?.map(Identity::from))
+    }
+
+    fn web_identity(&self) -> WcolResult<Option<Role>> {
+        let variable = self.variable;
+        let given = (
+            variable("AWS_WEB_IDENTITY_TOKEN_FILE"),
+            variable("AWS_ROLE_ARN"),
+        );
+        let (Some(token), Some(role)) = given else {
+            return Ok(None);
+        };
+        Ok(Some(Role::WebIdentity {
+            sts: self.endpoint("sts")?,
+            role,
+            session: variable("AWS_ROLE_SESSION_NAME").unwrap_or_else(|| "wcol".into()),
+            token: token.into(),
+        }))
+    }
+
+    fn container(&self) -> WcolResult<Option<Role>> {
+        let variable = self.variable;
+        let relative = variable("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+            .map(|path| format!("http://169.254.170.2{path}"));
+        let Some(url) = relative.or_else(|| variable("AWS_CONTAINER_CREDENTIALS_FULL_URI")) else {
+            return Ok(None);
+        };
+        if !is_beside(&url) {
+            let why = "AWS_CONTAINER_CREDENTIALS_FULL_URI must be https:// or of this machine";
             return Err(bad(why));
         }
-    };
-    let profile = profile(&variable, read)?;
-    let found = |names: &[&str], setting: &str| {
-        let set = names.iter().find_map(|name| variable(name));
-        set.or_else(|| profile.get(setting).cloned())
-    };
-    let region = found(&["AWS_REGION", "AWS_DEFAULT_REGION"], "region");
-    let region = region.unwrap_or_else(|| "us-east-1".into());
-    if !region
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
-        return Err(bad("the AWS region is not a region's name"));
+        let file = variable("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE");
+        let token = file.map(|path| Token::File(path.into()));
+        let text = || variable("AWS_CONTAINER_AUTHORIZATION_TOKEN").map(Token::Text);
+        Ok(Some(Role::Container {
+            url,
+            token: token.or_else(text),
+        }))
     }
-    let endpoint = found(&["AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL"], "endpoint_url");
-    Ok(Config {
-        endpoint: match endpoint {
-            Some(endpoint) => checked_endpoint(endpoint)?,
-            None => format!("https://s3.{region}.amazonaws.com"),
-        },
-        region,
-        credentials: match from_environment {
-            Some(credentials) => Some(credentials),
-            None => profile_credentials(&profile)?,
-        },
-    })
+
+    fn machine(&self) -> WcolResult<Role> {
+        let off = (self.variable)("AWS_EC2_METADATA_DISABLED");
+        if off.is_some_and(|off| off.eq_ignore_ascii_case("true")) {
+            let why = "there are no AWS credentials: no access key, and no role for a container; \
+                       and AWS_EC2_METADATA_DISABLED rules out a machine's";
+            return Err(bad(why));
+        }
+        let endpoint = (self.variable)("AWS_EC2_METADATA_SERVICE_ENDPOINT");
+        Ok(Role::Machine {
+            endpoint: endpoint.unwrap_or_else(|| "http://169.254.169.254".into()),
+        })
+    }
 }
 
 /// The settings of the profile the process uses, those of the credentials file first.
 fn profile(
-    variable: &dyn Fn(&str) -> Option<String>,
+    variable: Variable<'_>,
     read: &dyn Fn(&Path) -> io::Result<String>,
 ) -> WcolResult<Profile> {
     let home = variable("HOME").or_else(|| variable("USERPROFILE"));
@@ -147,7 +266,9 @@ fn profile_credentials(profile: &Profile) -> WcolResult<Option<Credentials>> {
         setting("aws_secret_access_key"),
     );
     match keys {
-        (Some(id), Some(secret)) => credentials(id, secret, setting("aws_session_token")).map(Some),
+        (Some(id), Some(secret)) => {
+            Credentials::checked(id, secret, setting("aws_session_token")).map(Some)
+        }
         (None, None) => match OTHER_SOURCES
             .iter()
             .find(|name| profile.contains_key(**name))
@@ -168,20 +289,6 @@ fn profile_credentials(profile: &Profile) -> WcolResult<Option<Credentials>> {
     }
 }
 
-/// Credentials that can be a header: the text of an HTTP client's refusal would show them.
-fn credentials(id: String, secret: String, token: Option<String>) -> WcolResult<Credentials> {
-    let plain = |text: &str| text.bytes().all(|byte| byte.is_ascii_graphic());
-    if !plain(&id) || !token.as_deref().is_none_or(plain) {
-        let why = "the AWS access key's id or session token has a character that none has";
-        return Err(bad(why));
-    }
-    Ok(Credentials {
-        access_key_id: id,
-        secret_access_key: secret,
-        session_token: token,
-    })
-}
-
 fn checked_endpoint(endpoint: String) -> WcolResult<String> {
     let usable = Url::parse(&endpoint).is_ok_and(|url| {
         matches!(url.scheme(), "http" | "https")
@@ -193,7 +300,7 @@ fn checked_endpoint(endpoint: String) -> WcolResult<String> {
         return Ok(endpoint);
     }
     Err(bad(
-        "the S3 endpoint must be an https:// or http:// URL without a user name or a query",
+        "an AWS endpoint must be an https:// or http:// URL without a user name or a query",
     ))
 }
 
@@ -208,7 +315,8 @@ mod tests {
 
     use wcol_data::error::{ErrorClass, WcolResult};
 
-    use super::find;
+    use super::Found;
+    use crate::identity::{Role, Token};
     use crate::s3::Config;
 
     /// What a process with `variables` finds, its home holding these two files.
@@ -231,14 +339,27 @@ mod tests {
             text.map(str::to_owned)
                 .ok_or_else(|| io::ErrorKind::NotFound.into())
         };
-        find(&variable, &read)
+        let found = Found::of(&variable, &read)?;
+        found.config("s3", found.identity.clone())
     }
 
     /// The id, secret and token of a config's credentials.
-    fn keys(config: &Config) -> Option<(&str, &str, Option<&str>)> {
-        let keys = config.credentials.as_ref()?;
-        let token = keys.session_token.as_deref();
-        Some((&keys.access_key_id, &keys.secret_access_key, token))
+    fn keys(config: &Config) -> Option<(String, String, Option<String>)> {
+        let keys = config.identity.as_ref()?.credentials().unwrap();
+        let token = keys.session_token.clone();
+        Some((
+            keys.access_key_id.clone(),
+            keys.secret_access_key.clone(),
+            token,
+        ))
+    }
+
+    fn key(
+        id: &str,
+        secret: &str,
+        token: Option<&str>,
+    ) -> Option<(String, String, Option<String>)> {
+        Some((id.into(), secret.into(), token.map(str::to_owned)))
     }
 
     const CREDENTIALS: &str = "[default]\naws_access_key_id = ID\naws_secret_access_key=SE/CR=ET\n\
@@ -253,7 +374,7 @@ mod tests {
         let config = found(&[], None, None).unwrap();
         assert_eq!(config.endpoint, "https://s3.us-east-1.amazonaws.com");
         assert_eq!(config.region, "us-east-1");
-        assert!(config.credentials.is_none());
+        assert!(config.identity.is_none());
     }
 
     #[test]
@@ -266,7 +387,7 @@ mod tests {
             ("AWS_ENDPOINT_URL", "https://all.test"),
         ];
         let config = found(&variables, Some(CREDENTIALS), Some(CONFIG)).unwrap();
-        assert_eq!(keys(&config), Some(("EID", "ESECRET", Some("ETOKEN"))));
+        assert_eq!(keys(&config), key("EID", "ESECRET", Some("ETOKEN")));
         assert_eq!(config.region, "ap-south-1");
         assert_eq!(config.endpoint, "https://all.test");
 
@@ -284,14 +405,60 @@ mod tests {
     #[test]
     fn a_profile_has_keys_a_region_and_an_endpoint() {
         let config = found(&[], Some(CREDENTIALS), Some(CONFIG)).unwrap();
-        assert_eq!(keys(&config), Some(("ID", "SE/CR=ET", None)));
+        assert_eq!(keys(&config), key("ID", "SE/CR=ET", None));
         assert_eq!(config.endpoint, "https://s3.eu-west-1.amazonaws.com");
 
         let work = [("AWS_PROFILE", "work")];
         let config = found(&work, Some(CREDENTIALS), Some(CONFIG)).unwrap();
-        assert_eq!(keys(&config), Some(("WID", "WSECRET", Some("WTOKEN"))));
+        assert_eq!(keys(&config), key("WID", "WSECRET", Some("WTOKEN")));
         assert_eq!(config.region, "eu-north-1");
         assert_eq!(config.endpoint, "http://127.0.0.1:9000");
+    }
+
+    #[test]
+    fn a_role_is_found_where_ecs_and_eks_name_it() {
+        let role = |variables: &[(&str, &str)], credentials| {
+            let config = found(variables, credentials, None).unwrap();
+            config
+                .identity
+                .and_then(|identity| identity.role().cloned())
+        };
+        let ecs = [("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/v2/x")];
+        let container = |url: &str, token| {
+            let url = url.into();
+            Some(Role::Container { url, token })
+        };
+        let expected = container("http://169.254.170.2/v2/x", None);
+        assert_eq!(role(&ecs, None), expected);
+        // As to the AWS tools, a profile's keys go before a container's.
+        assert_eq!(role(&ecs, Some(CREDENTIALS)), None);
+
+        let eks = "http://169.254.170.23/v1/credentials";
+        let pod = [
+            ("AWS_CONTAINER_CREDENTIALS_FULL_URI", eks),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN", "text"),
+            ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "/run/token"),
+        ];
+        let file = Token::File("/run/token".into());
+        assert_eq!(role(&pod, None), container(eks, Some(file)));
+        let text = Token::Text("text".into());
+        assert_eq!(role(&pod[..2], None), container(eks, Some(text)));
+
+        let web = [
+            ("AWS_WEB_IDENTITY_TOKEN_FILE", "/run/token"),
+            ("AWS_ROLE_ARN", "arn:aws:iam::1:role/r"),
+            ("AWS_REGION", "eu-west-1"),
+        ];
+        let expected = Role::WebIdentity {
+            sts: "https://sts.eu-west-1.amazonaws.com".into(),
+            role: "arn:aws:iam::1:role/r".into(),
+            session: "wcol".into(),
+            token: "/run/token".into(),
+        };
+        assert_eq!(role(&web, Some(CREDENTIALS)), Some(expected));
+
+        let far = [("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://keys.test/")];
+        assert!(found(&far, None, None).is_err());
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::time::Duration;
 use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::client::{Patience, Usage};
+use crate::identity::{Identity, Role, Token};
 use crate::s3::{Config, Object, S3};
 use crate::sign::{authorization, body_hash, Asked, Credentials};
 use crate::web::{Address, Servers, Web};
@@ -46,8 +47,9 @@ fn credentials() -> Credentials {
 fn s3(signed: bool, reply: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Arc<S3> {
     let config = Config {
         endpoint: format!("http://{}", serve("127.0.0.1:0", reply).unwrap()),
+        service: "s3",
         region: "eu-west-1".into(),
-        credentials: signed.then(credentials),
+        identity: signed.then(|| credentials().into()),
     };
     Arc::new(S3::with(config, 4, QUICK))
 }
@@ -149,7 +151,7 @@ fn check_signed(request: &Request, wanted: &[&str]) {
         path: &request.path,
         body: &body_hash(&request.body),
     };
-    let signed = authorization(&credentials(), "eu-west-1", time, &asked, &headers);
+    let signed = authorization(&credentials(), ("s3", "eu-west-1"), time, &asked, &headers);
     assert_eq!(sent, signed);
 }
 
@@ -434,7 +436,7 @@ fn what_lasts_is_asked_once_and_says_what_failed() {
     });
     let (_, why) = failure(unsigned.last(&object(), 2));
     assert!(why.contains("AWS_ACCESS_KEY_ID"), "{why}");
-    assert!(why.contains("instance roles, SSO"), "{why}");
+    assert!(why.contains("does not use SSO"), "{why}");
 
     // TLS to a server that speaks none.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -719,4 +721,97 @@ fn a_url_is_redirected_and_a_signed_request_is_not() {
         assert_eq!(class, ErrorClass::Refused);
         assert!(why.contains(says), "{why}");
     }
+}
+
+/// A role's keys as ECS, EKS and EC2 give them, and as STS does.
+#[test]
+fn a_roles_keys_come_from_where_it_is() {
+    const JSON: &str = r#"{"Code": "Success", "AccessKeyId": "HUSH-ID", "SecretAccessKey": "s",
+        "Token": "HUSH\/token", "Expiration": "2100-01-01T00:00:00Z"}"#;
+    const XML: &str = "<R><Credentials><SessionToken>HUSH/token</SessionToken>\
+        <SecretAccessKey>s</SecretAccessKey><Expiration>2100-01-01T00:00:00Z</Expiration>\
+        <AccessKeyId>HUSH-ID</AccessKeyId></Credentials></R>";
+    let asked = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&asked);
+    let said = |text: &str| Reply {
+        body: text.into(),
+        ..Reply::status(200)
+    };
+    let server = serve("127.0.0.1:0", move |request| {
+        count.fetch_add(1, Ordering::SeqCst);
+        let body = String::from_utf8_lossy(&request.body);
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/keys") if request.header("authorization") == Some("shown") => said(JSON),
+            ("PUT", "/latest/api/token") => {
+                let seconds = request.header("x-aws-ec2-metadata-token-ttl-seconds");
+                assert!(seconds.is_some());
+                said("machine")
+            }
+            ("GET", path) if request.header("x-aws-ec2-metadata-token") == Some("machine") => {
+                match path.strip_prefix("/latest/meta-data/iam/security-credentials/") {
+                    Some("") => said("a-role\n"),
+                    Some("a-role") => said(JSON),
+                    _ => Reply::status(404),
+                }
+            }
+            ("POST", "/") => {
+                assert_eq!(
+                    body,
+                    "Action=AssumeRoleWithWebIdentity&Version=2011-06-15\
+                     &RoleArn=arn%3Aaws%3Aiam%3A%3A1%3Arole/r&RoleSessionName=me\
+                     &WebIdentityToken=shown"
+                );
+                said(XML)
+            }
+            _ => Reply::status(403),
+        }
+    })
+    .unwrap();
+    let at = format!("http://{server}");
+    let file = std::env::temp_dir().join(format!("wcol-token-{}", std::process::id()));
+    std::fs::write(&file, "shown\n").unwrap();
+    let container = |token| Role::Container {
+        url: format!("{at}/keys"),
+        token: Some(token),
+    };
+    let web = Role::WebIdentity {
+        sts: at.clone(),
+        role: "arn:aws:iam::1:role/r".into(),
+        session: "me".into(),
+        token: file.clone(),
+    };
+    let machine = Role::Machine {
+        endpoint: at.clone(),
+    };
+    for (role, requests) in [
+        (container(Token::File(file.clone())), 1),
+        (web, 1),
+        (machine, 3),
+    ] {
+        asked.store(0, Ordering::SeqCst);
+        let identity = Identity::from(role);
+        // All at once, who have the one answer.
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let keys = identity.credentials().unwrap();
+                    assert_eq!(keys.access_key_id, ID);
+                    assert_eq!(keys.session_token.as_deref(), Some(TOKEN));
+                });
+            }
+        });
+        assert_eq!(asked.load(Ordering::SeqCst), requests);
+    }
+    std::fs::remove_file(&file).unwrap();
+
+    // Refused, it is not asked again at once, and nothing that was sent is told.
+    asked.store(0, Ordering::SeqCst);
+    let refused = Identity::from(container(Token::Text(TOKEN.into())));
+    for _ in 0..2 {
+        let why = refused.credentials().err().unwrap();
+        assert_eq!(why.class(), ErrorClass::Refused);
+        assert!(why.as_str().contains("403"), "{why}");
+        assert!(!why.as_str().contains("HUSH"), "{why}");
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
 }

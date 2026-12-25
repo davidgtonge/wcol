@@ -5,7 +5,7 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -51,8 +51,6 @@ pub struct Lake {
     catalog: Catalog,
     pub s3: Arc<S3>,
     pub blocks: Blocks,
-    /// The catalog's, once it has said.
-    prefix: OnceLock<String>,
     metadata: Kept<Arc<Vec<u8>>>,
     footers: Kept<Arc<Footer>>,
     /// Queries begun, which number them.
@@ -166,7 +164,6 @@ impl Lake {
             catalog,
             s3: Arc::new(s3),
             blocks,
-            prefix: OnceLock::new(),
             metadata: Kept::new(KEPT_BYTES),
             footers: Kept::new(KEPT_BYTES),
             queries: AtomicU32::new(0),
@@ -175,16 +172,9 @@ impl Lake {
 
     /// `table` as the catalog has it now.
     pub fn locate(&self, table: &Table) -> WcolResult<Version> {
-        let prefix = match self.prefix.get() {
-            Some(prefix) => prefix,
-            None => {
-                let prefix = self.catalog.prefix()?;
-                self.prefix.get_or_init(|| prefix)
-            }
-        };
         Ok(Version {
             table: table.clone(),
-            location: self.catalog.metadata_location(prefix, &table.iceberg)?,
+            location: self.catalog.metadata_location(&table.iceberg)?,
         })
     }
 

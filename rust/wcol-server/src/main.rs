@@ -5,11 +5,18 @@
 //! curl localhost:8080/query -d 'SELECT COUNT(*) FROM orders'
 //! ```
 //!
+//! In front of Athena it answers Athena's own API too, of the Iceberg tables of one database, and
+//! Athena answers what it does not (`docs/athena.md`):
+//!
+//! ```text
+//! wcol-server --athena sales --listen 0.0.0.0:8080
+//! ```
+//!
 //! With a query as an argument it runs that one, prints the answer as JSON and where its time
 //! went to stderr, and ends.
 //!
-//! - `--dialect duckdb|trino`: whose SQL the queries are; DuckDB's if not given. Trino's is
-//!   Athena's too.
+//! - `--dialect duckdb|trino`: whose SQL the queries are; DuckDB's if not given, and Trino's, which is
+//!   Athena's too, with `--athena`.
 //! - `--listen ADDRESS`: `127.0.0.1:8080` if not given. There is no authentication.
 //! - `--at-once N`: queries that run at once, each within an equal share of the memory.
 //! - `--heavy BYTES`: queries that scan more, of which half as many run at once, and in
@@ -23,7 +30,8 @@
 //!
 //! `WCOL_CATALOG_URI`, `WCOL_CATALOG_WAREHOUSE` and `WCOL_CATALOG_TOKEN` in the environment say where
 //! the catalog is. S3 and its credentials are found as the AWS tools find them
-//! ([`Config::of_process`]), and requests are not signed without any.
+//! ([`Config::of_process`]), and requests are not signed without any. With `--athena` the catalog is
+//! AWS Glue, and the machine's own role is used if there are no others ([`Config::of_services`]).
 
 use std::env;
 use std::net::TcpListener;
@@ -32,20 +40,25 @@ use std::sync::atomic::AtomicBool;
 use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 
+use serde_json::json;
 use wcol::file_at::temp_file;
 use wcol::native_job::remote_scans;
 use wcol::usable_memory::{budget_of, usable_memory};
+use wcol_data::error::WcolError;
 use wcol_plan::plan::job::{Dialect, IcebergName, Sql};
 use wcol_remote::s3::{Config, S3};
+use wcol_server::athena::Athena;
+use wcol_server::aws::Api;
 use wcol_server::blocks::Blocks;
-use wcol_server::catalog::{self, Catalog};
+use wcol_server::catalog::{self, Catalog, Rest};
 use wcol_server::lake::{Lake, Limits, Table, KEPT_BYTES, S3_REQUESTS};
-use wcol_server::server::{Server, Settings};
+use wcol_server::server::{Server, Settings, Tables};
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "usage: wcol-server --table NAME=NAMESPACE.TABLE [--table ...] [<sql>] \
+const USAGE: &str = "usage: wcol-server --table NAME=NAMESPACE.TABLE [--table ...] [<sql>], or \
+                     wcol-server --athena DATABASE; \
                      [--dialect duckdb|trino] [--listen ADDRESS] [--at-once N] [--heavy BYTES] [--threads N] [--memory BYTES] \
                      [--time-limit SECONDS] [--row-cap N] [--cache BYTES]";
 const LISTEN: &str = "127.0.0.1:8080";
@@ -67,7 +80,6 @@ const ROW_CAP: u32 = 100_000;
 const CACHE_BYTES: u64 = 1 << 30;
 
 struct Args {
-    tables: Vec<Table>,
     dialect: Dialect,
     run: Run,
     limits: Limits,
@@ -78,12 +90,21 @@ struct Args {
 enum Run {
     One {
         sql: String,
+        tables: Vec<Table>,
     },
     Serve {
+        of: Of,
         listen: String,
         at_once: usize,
         heavy: u64,
     },
+}
+
+/// Whose queries are answered.
+enum Of {
+    Tables(Vec<Table>),
+    /// Of this database of Athena's.
+    Athena(String),
 }
 
 fn main() -> ExitCode {
@@ -98,16 +119,17 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let args = parse_args(env::args().skip(1))?;
-    let lake = lake(args.cache)?;
     match args.run {
-        Run::One { sql } => {
+        Run::One { sql, tables } => {
+            let lake = lake(args.cache)?;
             let sql = Sql {
                 text: &sql,
                 dialect: args.dialect,
             };
-            one(&lake, &args.tables, sql, args.limits, args.workers)
+            one(&lake, &tables, sql, args.limits, args.workers)
         }
         Run::Serve {
+            of,
             listen,
             at_once,
             heavy,
@@ -125,9 +147,19 @@ fn run() -> Result<(), String> {
             };
             // Before the tables are read, so that an address in use shows at once.
             let listener = TcpListener::bind(&listen).map_err(|why| format!("{listen}: {why}"))?;
-            let server =
-                Server::new(lake, args.tables, settings, None).map_err(|why| why.to_string())?;
-            eprintln!("listening on {listen}");
+            let server = match of {
+                Of::Tables(tables) => {
+                    Server::new(lake(args.cache)?, Tables::Named(tables), settings, None)
+                }
+                Of::Athena(database) => {
+                    let (lake, athena) = in_front_of(database, args.cache)?;
+                    Server::new(lake, Tables::Learned, settings, Some(athena))
+                }
+            };
+            let server = server.map_err(|why| why.to_string())?;
+            // Which port, where it was to be any that is free.
+            let address = listener.local_addr().map_err(|why| why.to_string())?;
+            eprintln!("listening on {address}");
             server.serve(listener);
             Ok(())
         }
@@ -175,14 +207,15 @@ fn one(
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
-    let (mut tables, mut sql, mut dialect) = (Vec::new(), None, Dialect::default());
+    let (mut tables, mut athena, mut sql, mut dialect) = (Vec::new(), None, None, None);
     let (mut listen, mut at_once, mut heavy) = (None, None, None);
     let (mut threads, mut memory, mut time) = (None, None, None);
     let (mut row_cap, mut cache) = (ROW_CAP, CACHE_BYTES);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--table" => tables.push(parse_table(&args.next().ok_or(USAGE)?)?),
-            "--dialect" => dialect = parse_dialect(&args.next().ok_or(USAGE)?)?,
+            "--athena" => athena = Some(args.next().ok_or(USAGE)?),
+            "--dialect" => dialect = Some(parse_dialect(&args.next().ok_or(USAGE)?)?),
             "--listen" => listen = Some(args.next().ok_or(USAGE)?),
             "--at-once" => at_once = Some(positive(args.next(), "--at-once")?),
             "--heavy" => heavy = Some(number(args.next(), "--heavy")?),
@@ -197,18 +230,22 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             _ => sql = Some(arg),
         }
     }
-    if tables.is_empty() {
-        return Err(USAGE.into());
-    }
-    let run = match sql {
+    let (of, usual) = match (tables.is_empty(), athena) {
+        (false, None) => (Of::Tables(tables), Dialect::default()),
+        (true, Some(database)) => (Of::Athena(database), Dialect::Trino),
+        _ => return Err(USAGE.into()),
+    };
+    let run = match (sql, of) {
         // Its caller is one, and waits.
-        Some(_) if listen.is_some() || at_once.is_some() || heavy.is_some() => {
+        (Some(_), _) if listen.is_some() || at_once.is_some() || heavy.is_some() => {
             return Err(USAGE.into())
         }
-        Some(sql) => Run::One { sql },
-        None => {
+        (Some(sql), Of::Tables(tables)) => Run::One { sql, tables },
+        (Some(_), Of::Athena(_)) => return Err(USAGE.into()),
+        (None, of) => {
             time = time.or(Some(TIME_LIMIT));
             Run::Serve {
+                of,
                 listen: listen.unwrap_or_else(|| LISTEN.into()),
                 at_once: at_once.unwrap_or(AT_ONCE),
                 heavy: heavy.unwrap_or(HEAVY),
@@ -237,8 +274,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         time,
     };
     Ok(Args {
-        tables,
-        dialect,
+        dialect: dialect.unwrap_or(usual),
         run,
         limits,
         workers,
@@ -295,12 +331,27 @@ fn lake(cache: u64) -> Result<Lake, String> {
         token: set("WCOL_CATALOG_TOKEN"),
     };
     let s3 = Config::of_process().map_err(|why| why.to_string())?;
+    lake_of(Catalog::Rest(Rest::new(catalog)), s3, cache)
+}
+
+/// Athena, and a lake of what it reads of `database`.
+fn in_front_of(database: String, cache: u64) -> Result<(Lake, Athena), String> {
+    let connect = || {
+        let [s3, athena, glue] = Config::of_services(["s3", "athena", "glue"])?;
+        let (athena, glue) = (Api::athena(athena)?, Api::glue(glue)?);
+        // So that a wrong role, region or database shows now.
+        glue.ask("GetDatabase", &json!({ "Name": database }))?;
+        Ok::<_, WcolError>((s3, athena, glue))
+    };
+    let (s3, api, glue) = connect().map_err(|why| why.to_string())?;
+    eprintln!("database {database} in {}", s3.region);
+    let athena = Athena { api, database };
+    Ok((lake_of(Catalog::Glue(glue), s3, cache)?, athena))
+}
+
+fn lake_of(catalog: Catalog, s3: Config, cache: u64) -> Result<Lake, String> {
     let blocks = temp_file()
         .and_then(|file| Blocks::new(file, cache))
         .map_err(|err| format!("the block cache's file: {err}"))?;
-    Ok(Lake::new(
-        Catalog::new(catalog),
-        S3::new(s3, S3_REQUESTS),
-        blocks,
-    ))
+    Ok(Lake::new(catalog, S3::new(s3, S3_REQUESTS), blocks))
 }

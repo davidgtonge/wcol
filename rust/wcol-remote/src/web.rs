@@ -67,8 +67,8 @@ impl Store for Servers {
         Ok(address.0.clone())
     }
 
-    fn headers(&self, _: Method<'_>, _: &Url, headers: Headers) -> Headers {
-        headers
+    fn headers(&self, _: Method<'_>, _: &Url, headers: Headers) -> WcolResult<Headers> {
+        Ok(headers)
     }
 
     fn advice(&self, _: &Refusal) -> Option<String> {

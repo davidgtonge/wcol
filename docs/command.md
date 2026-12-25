@@ -61,7 +61,8 @@ For S3, WCOL finds its settings where the AWS tools do. Environment variables co
 - **Shared files.** They are `~/.aws/credentials` and `~/.aws/config`, or those that `AWS_SHARED_CREDENTIALS_FILE` and `AWS_CONFIG_FILE` name. `AWS_PROFILE` picks the profile. WCOL opens them only for a query that names a file in S3.
 - **Public buckets.** Without credentials, WCOL sends requests that are not signed, which is enough for a public bucket.
 - **AWS Lambda.** It sets the variables itself, so there is nothing to do.
-- **Not used.** WCOL does not get credentials from SSO, an instance's or a container's role, or a profile that assumes a role or runs a program. To use one of those, run `aws configure export-credentials --format env` and set the variables that it prints.
+- **Roles.** Without an access key in the variables, WCOL uses the role that EKS gives a service account (`AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`). Without one in the shared files either, it uses a container's role on ECS or EKS (`AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` or `AWS_CONTAINER_CREDENTIALS_FULL_URI`).
+- **Not used.** WCOL does not get credentials from SSO, an EC2 machine's role, or a profile that assumes a role or runs a program. To use one of those, run `aws configure export-credentials --format env` and set the variables that it prints.
 
 If a file changes while a query reads it, the query fails. It never mixes two versions of a file.
 

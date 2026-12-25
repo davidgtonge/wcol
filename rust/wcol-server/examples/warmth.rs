@@ -19,7 +19,7 @@ use wcol::native_job::remote_scans;
 use wcol_plan::plan::job::IcebergName;
 use wcol_remote::s3::{Config, Credentials, S3};
 use wcol_server::blocks::Blocks;
-use wcol_server::catalog::{self, Catalog};
+use wcol_server::catalog::{self, Catalog, Rest};
 use wcol_server::lake::{Lake, Limits, Table, S3_REQUESTS};
 
 const WORKERS: usize = 4;
@@ -98,19 +98,23 @@ fn ask(lake: &Lake, sql: &str) -> Value {
 fn open(address: &str) -> (Lake, File) {
     let file = temp_file().expect("a file for the cache");
     let blocks = Blocks::new(file.try_clone().expect("its handle"), CACHE).expect("a cache");
-    let catalog = Catalog::new(catalog::Config {
+    let catalog = Catalog::Rest(Rest::new(catalog::Config {
         uri: format!("http://{address}/catalog"),
         warehouse: None,
         token: Some("a-test-token".into()),
-    });
+    }));
     let config = Config {
         endpoint: format!("http://{address}"),
+        service: "s3",
         region: "auto".into(),
-        credentials: Some(Credentials {
-            access_key_id: "test".into(),
-            secret_access_key: "test".into(),
-            session_token: None,
-        }),
+        identity: Some(
+            Credentials {
+                access_key_id: "test".into(),
+                secret_access_key: "test".into(),
+                session_token: None,
+            }
+            .into(),
+        ),
     };
     (
         Lake::new(catalog, S3::new(config, S3_REQUESTS), blocks),

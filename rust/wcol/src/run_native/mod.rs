@@ -254,15 +254,21 @@ pub struct Alone {
     pub outputs: Vec<Sending>,
 }
 
-/// Task `program`, as [`TaskProgram::encode`] encodes it, alone with `inputs` input and
-/// `outputs` output ports, each an edge to another process whose transport `ring` gives a
+/// The ports of a task [`alone`], each an edge to another process.
+#[derive(Clone, Copy, Debug)]
+pub struct Crossing {
+    pub inputs: u32,
+    pub outputs: u32,
+}
+
+/// Task `program`, as [`TaskProgram::encode`] encodes it, alone with `crossing`'s input and
+/// output ports, each an edge to another process whose transport `ring` gives a
 /// doorbell, by the end here and its port: reserved from `budget` as [`prepare`] reserves a
 /// graph's tasks. What reaches an input comes cut, however its producer framed it, and the task
 /// carries the frames cut.
 pub fn alone(
     program: &[u8],
-    inputs: u32,
-    outputs: u32,
+    Crossing { inputs, outputs }: Crossing,
     budget: u64,
     executor: Executor,
     mut ring: impl FnMut(Here, u32) -> Ring,

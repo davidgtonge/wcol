@@ -8,7 +8,7 @@
  * edge moves its bytes is the adapter's.
  */
 
-import { COORDINATOR_SLOT, isShardExport } from "../execution-graph.ts";
+import { COORDINATOR_SLOT, type TaskKind } from "../execution-graph.ts";
 import type { ExportObject } from "../host/hive-upload-sink.ts";
 import type { GraphPlan } from "./job-replay.ts";
 import { finalizerInputBudget, finalizerInputGuard } from "./task-errors.ts";
@@ -69,6 +69,7 @@ function settleWithin(work: Promise<unknown>, ms: number): Promise<void> {
 export type RunnableTask = {
   taskId: number;
   slot: number;
+  kind: TaskKind;
   program: Uint8Array;
 };
 
@@ -231,7 +232,7 @@ export function graphShape(plan: GraphPlan): GraphShape {
   const runnable = (id: number): RunnableTask => {
     const task = byId.get(id);
     if (!task) throw new WcolError("bug", `graph missing task ${id}`);
-    return { taskId: id, slot: task.slot, program: task.program };
+    return { taskId: id, slot: task.slot, kind: task.kind, program: task.program };
   };
   const into = (id: number) => plan.edges.filter((edge) => edge.to === id);
   const outOf = (id: number) => plan.edges.filter((edge) => edge.from === id);
@@ -262,7 +263,7 @@ export function graphShape(plan: GraphPlan): GraphShape {
       throw new WcolError("bug", `task ${id} is deeper than scans, the tasks they feed and one finalizer`);
     }
     const task = runnable(id);
-    if (isShardExport(task.program)) {
+    if (task.kind === "shard_export") {
       const [only, ...others] = edges;
       const producer = only && others.length === 0 ? byId.get(only.from) : undefined;
       if (!producer || producer.slot !== task.slot) {

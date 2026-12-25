@@ -5,7 +5,7 @@
  * prepared with `prepareReducer`, its output streamed back, or uploaded as Parquet.
  */
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
-import { COORDINATOR_SLOT, isHashReducer } from "../../../src/runtime/execution-graph.ts";
+import { COORDINATOR_SLOT, type TaskKind } from "../../../src/runtime/execution-graph.ts";
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import {
   type GraphRemote,
@@ -44,8 +44,8 @@ type NodeRemoteContext = {
 };
 
 /** A task's object in one attempt: reducers run where the job asked, every other task on nodes. */
-function taskStub(env: GraphTaskEnv, job: GraphJobRecord, attempt: number, task: { slot: number; program: Uint8Array }) {
-  return isHashReducer(task.program)
+function taskStub(env: GraphTaskEnv, job: GraphJobRecord, attempt: number, task: { slot: number; kind: TaskKind }) {
+  return task.kind === "reducer"
     ? reducerStub(env, job.jobId, attempt, task.slot, job.reducerRuntime ?? "node")
     : graphNodeStub(env, job.jobId, attempt, task.slot);
 }
@@ -185,10 +185,10 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
   const target = sinkTarget(ctx.env, prepared.descriptor, job.jobId, attempt, step);
   const outputBucket = target.bucket;
   const layout = graph.output?.layout ?? "single_file";
-  const programs = new Map(graph.tasks.map((task) => [task.id, task.program]));
+  const kinds = new Map(graph.tasks.map((task) => [task.id, task.kind]));
   /** Where a task's destinations take its edges: the job's reducers, or nodes. */
   const runtimeOf = (destinations: readonly EdgeDestination[]): ReducerRuntime =>
-    destinations.some((destination) => isHashReducer(programs.get(destination.taskId) ?? new Uint8Array()))
+    destinations.some((destination) => kinds.get(destination.taskId) === "reducer")
       ? (job.reducerRuntime ?? "node")
       : "node";
   const parquetOutput = (taskId: number, exportProgram?: Uint8Array): PreparedOutput => ({

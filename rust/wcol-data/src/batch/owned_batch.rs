@@ -458,22 +458,29 @@ impl OwnedWcolBatch {
     /// without): each string column's values, and each byte dictionary column's entries. What
     /// a copy of them ([`Self::from_view`]) holds past their offsets, ids and nulls, or holds
     /// once a row stream sends their ids as plain values ([`Self::expand_dicts`]). Computed
-    /// before the copy, so its room can be asked for first.
+    /// before the copy, so its room can be asked for first. Summed as a `u64`: rows may share
+    /// a dictionary entry, so where `usize` is 32 bits their sum may pass it, and is then the
+    /// most a `usize` holds, more than any room, not a sum that wrapped to less.
     pub fn text_bytes(view: &WcolBatch<'_>, selected: Option<&[u32]>) -> usize {
         let rows = view.row_count;
-        let text = |col: &WcolColumn<'_>| -> usize {
+        let text = |col: &WcolColumn<'_>| -> u64 {
             match selected {
-                None => (0..rows).map(|row| col.text(row).len()).sum(),
+                None => (0..rows).map(|row| col.text(row).len() as u64).sum(),
                 Some(words) => {
                     let mut sum = 0;
                     for_each_set(words, |row| {
-                        sum += if row < rows { col.text(row).len() } else { 0 }
+                        sum += if row < rows {
+                            col.text(row).len() as u64
+                        } else {
+                            0
+                        }
                     });
                     sum
                 }
             }
         };
-        view.columns
+        let text: u64 = view
+            .columns
             .iter()
             .filter(|col| match col {
                 WcolColumn::Utf8 { .. } => true,
@@ -483,7 +490,8 @@ impl OwnedWcolBatch {
                 WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => false,
             })
             .map(text)
-            .sum()
+            .sum();
+        usize::try_from(text).unwrap_or(usize::MAX)
     }
 
     /// What holding it takes until its rows are gathered into plain columns with other batches',

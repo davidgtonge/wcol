@@ -479,3 +479,36 @@ fn text_past_4_gib_is_refused() {
     let gathered = out.refill_from(&plain.view_with(&mut views), &rows);
     refused(gathered, "utf8 gather overflow");
 }
+
+/// The text of rows that share a dictionary entry is counted past 4 GiB without wrapping: a
+/// megabyte entry that 4097 rows have, in two columns. Where `usize` is 32 bits the count is
+/// the most it holds, so a copy asks for more room than there is instead of too little.
+#[test]
+fn text_counted_past_4_gib_does_not_wrap() {
+    let dictionary = DictionaryValues {
+        scope: 0,
+        column: 7,
+        entries: DictEntries::Bytes {
+            ends: Arc::new(vec![1 << 20]),
+            bytes: Arc::new(vec![b'a'; 1 << 20]),
+        },
+    };
+    let (ids, nulls) = (vec![0; 4097], vec![1; 4097]);
+    let column = WcolColumn::DictId {
+        column: 7,
+        ids: &ids,
+        nulls: &nulls,
+        dictionary: DictRef::Shared(&dictionary),
+    };
+    let view = WcolBatch {
+        row_count: 4097,
+        dict_scope: 0,
+        columns: &[column, column],
+    };
+    let counted = |text: u64| usize::try_from(text).unwrap_or(usize::MAX);
+    let all = OwnedWcolBatch::text_bytes(&view, None);
+    assert_eq!(all, counted((2 * 4097) << 20));
+    let but_one = [vec![u32::MAX; 128], vec![0]].concat();
+    let selected = OwnedWcolBatch::text_bytes(&view, Some(&but_one));
+    assert_eq!(selected, counted((2 * 4096) << 20));
+}

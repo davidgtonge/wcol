@@ -63,24 +63,50 @@ fn int_width(v: i64) -> u8 {
     }
 }
 
-fn nulls_all_present(nulls: &[u8]) -> bool {
-    !holds_null(nulls)
+/// How a section says which of its rows are NULL: nothing where none is, or a bitmap.
+#[derive(Clone, Copy)]
+enum Nulls {
+    AllValid,
+    Bitmap,
 }
 
-fn null_bytes_for_encoding(nulls: &[u8], null_encoding: u8) -> usize {
-    match null_encoding {
-        PROJ_NULL_ALL_VALID => 0,
-        PROJ_NULL_BITMAP => nulls.len().div_ceil(8),
-        _ => nulls.len(),
+impl Nulls {
+    fn of(nulls: &[u8]) -> Self {
+        match holds_null(nulls) {
+            true => Self::Bitmap,
+            false => Self::AllValid,
+        }
+    }
+
+    /// As a section's header entry names it.
+    fn encoding(self) -> u8 {
+        match self {
+            Self::AllValid => PROJ_NULL_ALL_VALID,
+            Self::Bitmap => PROJ_NULL_BITMAP,
+        }
+    }
+
+    /// The bytes it takes for `rows` rows.
+    fn bytes(self, rows: usize) -> usize {
+        match self {
+            Self::AllValid => 0,
+            Self::Bitmap => rows.div_ceil(8),
+        }
     }
 }
 
-fn choose_null_encoding(nulls: &[u8]) -> u8 {
-    if nulls_all_present(nulls) {
-        PROJ_NULL_ALL_VALID
-    } else {
-        PROJ_NULL_BITMAP
+/// The span of `bytes` that `offsets`, a packed text column's, name: from its first to its
+/// last, if they ascend within `bytes`.
+#[inline]
+fn text_span(offsets: &[u32], bytes: &[u8]) -> WcolResult<(usize, usize)> {
+    let (base, end) = (offsets[0] as usize, offsets[offsets.len() - 1] as usize);
+    if end < base || end > bytes.len() {
+        return Err(WcolError::from("utf8 offsets out of range"));
     }
+    if offsets.windows(2).any(|pair| pair[1] < pair[0]) {
+        return Err(WcolError::from("utf8 offsets are not monotonic"));
+    }
+    Ok((base, end))
 }
 
 /// One column's section of a body, for the rows written: what its entry in the header says,
@@ -88,20 +114,20 @@ fn choose_null_encoding(nulls: &[u8]) -> u8 {
 struct Section {
     kind: u8,
     value_width: u8,
-    null_encoding: u8,
+    nulls: Nulls,
     values_bytes: usize,
     len: usize,
 }
 
 impl Section {
     fn new(kind: u8, value_width: u8, values_bytes: usize, nulls: &[u8]) -> Self {
-        let null_encoding = choose_null_encoding(nulls);
+        let encoding = Nulls::of(nulls);
         Self {
             kind,
             value_width,
-            null_encoding,
+            nulls: encoding,
             values_bytes,
-            len: values_bytes + null_bytes_for_encoding(nulls, null_encoding),
+            len: values_bytes + encoding.bytes(nulls.len()),
         }
     }
 
@@ -136,13 +162,7 @@ impl Section {
                 nulls,
                 ..
             } => {
-                let (base, end) = (offsets[0] as usize, offsets[offsets.len() - 1] as usize);
-                if end < base || end > bytes.len() {
-                    return Err(WcolError::from("utf8 offsets out of range"));
-                }
-                if offsets.windows(2).any(|pair| pair[1] < pair[0]) {
-                    return Err(WcolError::from("utf8 offsets are not monotonic"));
-                }
+                let (base, end) = text_span(offsets, bytes)?;
                 Self::new(
                     PROJ_KIND_UTF8,
                     4,
@@ -262,14 +282,7 @@ impl ColumnSize {
             WcolColumn::F64 { .. } => (8, 0),
             WcolColumn::DictId { ids, .. } => (dict_id_value_width(&ids[rows]), 0),
             WcolColumn::Utf8 { offsets, bytes, .. } => {
-                let offsets = &offsets[rows.start..=rows.end];
-                let (base, end) = (offsets[0] as usize, offsets[offsets.len() - 1] as usize);
-                if end < base || end > bytes.len() {
-                    return Err(WcolError::from("utf8 offsets out of range"));
-                }
-                if offsets.windows(2).any(|pair| pair[1] < pair[0]) {
-                    return Err(WcolError::from("utf8 offsets are not monotonic"));
-                }
+                let (base, end) = text_span(&offsets[rows.start..=rows.end], bytes)?;
                 (4, end - base)
             }
         };
@@ -470,7 +483,12 @@ pub fn write_projection(
         let section = Section::of(&column)?;
         let entry = &mut out[16 + index * 16..32 + index * 16];
         entry[..4].copy_from_slice(&column.column().to_le_bytes());
-        entry[4..8].copy_from_slice(&[section.kind, section.value_width, section.null_encoding, 0]);
+        entry[4..8].copy_from_slice(&[
+            section.kind,
+            section.value_width,
+            section.nulls.encoding(),
+            0,
+        ]);
         entry[8..12].copy_from_slice(&(at as u32).to_le_bytes());
         entry[12..16].copy_from_slice(&(section.len as u32).to_le_bytes());
         let out = out.get_mut(at..at + section.len).ok_or_else(short)?;
@@ -508,14 +526,9 @@ fn write_section(column: &WcolColumn<'_>, section: &Section, out: &mut [u8]) {
             values.copy_from_slice(&bytes[base as usize..end as usize]);
         }
     }
-    write_nulls_into(nulls_out, column.nulls(), section.null_encoding);
-}
-
-fn write_nulls_into(out: &mut [u8], nulls: &[u8], null_encoding: u8) {
-    match null_encoding {
-        PROJ_NULL_ALL_VALID => {}
-        PROJ_NULL_BITMAP => write_null_bitmap(out, nulls),
-        _ => out[..nulls.len()].copy_from_slice(nulls),
+    match section.nulls {
+        Nulls::AllValid => {}
+        Nulls::Bitmap => write_null_bitmap(nulls_out, column.nulls()),
     }
 }
 

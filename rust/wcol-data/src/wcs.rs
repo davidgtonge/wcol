@@ -6,8 +6,6 @@ pub const WCS_MAX_PAYLOAD: usize = 64 * 1024;
 pub const WCS_MAGIC: u32 = 0x3153_4357; // WCS1 little-endian
 pub const WCS_VERSION: u8 = 1;
 
-pub const MAX_WCS_PAYLOAD: usize = WCS_MAX_PAYLOAD;
-
 pub const FRAME_DATA_BATCH: u8 = 3;
 pub const FRAME_PARTIAL: u8 = 4;
 pub const FRAME_END: u8 = 5;
@@ -18,7 +16,9 @@ pub const FRAME_DICTIONARY: u8 = 6;
 pub const FRAME_SOURCE_END: u8 = 7;
 
 /// A `DATA_BATCH` payload's prefix: kind, dict scope, chunk id, projection body length.
-pub const DATA_BATCH_PREFIX: usize = 13;
+pub(crate) const DATA_BATCH_PREFIX: usize = 13;
+/// The kind of a `DATA_BATCH` that holds a projection body, the only one.
+pub(crate) const BATCH_KIND_PROJECTION: u8 = 2;
 
 pub fn encode_frame(
     frame_type: u8,
@@ -26,7 +26,7 @@ pub fn encode_frame(
     payload: &[u8],
     out: &mut [u8],
 ) -> Option<usize> {
-    if payload.len() > MAX_WCS_PAYLOAD {
+    if payload.len() > WCS_MAX_PAYLOAD {
         return None;
     }
     let total = WCS_HEADER_BYTES + payload.len();
@@ -36,7 +36,7 @@ pub fn encode_frame(
     Some(total)
 }
 
-/// Write the header of a frame of `payload_len` bytes, at most [`MAX_WCS_PAYLOAD`], at the
+/// Write the header of a frame of `payload_len` bytes, at most [`WCS_MAX_PAYLOAD`], at the
 /// start of `out`, stamped with its sequence and partition.
 pub fn write_header(
     out: &mut [u8],
@@ -45,7 +45,7 @@ pub fn write_header(
     partition: u32,
     payload_len: usize,
 ) {
-    debug_assert!(payload_len <= MAX_WCS_PAYLOAD);
+    debug_assert!(payload_len <= WCS_MAX_PAYLOAD);
     let header = &mut out[..WCS_HEADER_BYTES];
     header.fill(0);
     header[..4].copy_from_slice(&WCS_MAGIC.to_le_bytes());
@@ -58,8 +58,8 @@ pub fn write_header(
 
 /// Write a `DATA_BATCH` payload's prefix, for a projection body of `body_len` bytes in chunk 0,
 /// at the start of `out`.
-pub fn write_data_batch_prefix(out: &mut [u8], dict_scope: u32, body_len: usize) {
-    out[0] = 2; // BatchKind::PROJECTION
+pub(crate) fn write_data_batch_prefix(out: &mut [u8], dict_scope: u32, body_len: usize) {
+    out[0] = BATCH_KIND_PROJECTION;
     out[1..5].copy_from_slice(&dict_scope.to_le_bytes());
     out[5..9].fill(0);
     out[9..13].copy_from_slice(&(body_len as u32).to_le_bytes());

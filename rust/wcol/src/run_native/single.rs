@@ -15,6 +15,8 @@ use super::memory::{Memory, Pool};
 use super::pick::{earliest_tier, SplitMix};
 use super::run::{finish, park, start, wake, Enqueue};
 use super::task::{ended, waiting, Host, Slot};
+use wcol_data::error::WcolResult;
+
 use super::{NativeError, Run, Source};
 
 /// The most steps a seeded run delays a read or spill op.
@@ -192,7 +194,7 @@ impl Host for Sched<'_> {
         }
     }
 
-    fn claim(&mut self, task: u32) -> Result<Option<u32>, String> {
+    fn claim(&mut self, task: u32) -> WcolResult<Option<u32>> {
         self.claims.next(task)
     }
 

@@ -39,6 +39,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::{Builder, Scope};
 use std::time::{Duration, Instant};
 
+use wcol_data::error::WcolResult;
 use wcol_exec::transport::spill::GrowPlan;
 
 use crate::alloc_track;
@@ -600,7 +601,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
         }
     }
 
-    fn claim(&mut self, task: u32) -> Result<Option<u32>, String> {
+    fn claim(&mut self, task: u32) -> WcolResult<Option<u32>> {
         self.shared.lock().claims.next(task)
     }
 

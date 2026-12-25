@@ -18,11 +18,13 @@ use wcol_exec::transport::spill::{
 };
 
 use super::edge::{In, Out};
+use wcol_data::error::{WcolError, WcolResult};
+
 use super::error::task_error;
 use super::io::{Completion, Io, Read};
 use super::measure::{Ended, Measured};
 use super::run::{BadTransition, Run};
-use super::spill::{Lent, Spill};
+use super::spill::{Lent, Spill, SpillOp};
 use super::wiring::TaskPorts;
 use super::{NativeError, Wait, BUDGET_SHARE, RUN_PARTS};
 use crate::file_at::storage_failed;
@@ -128,7 +130,7 @@ pub(super) trait Host {
     /// An event for each task of `tasks`, whose edges moved. Spurious wakes are fine.
     fn wake(&mut self, tasks: &[usize]);
     /// The next unit for scan `task`, `None` when its group has none left.
-    fn claim(&mut self, task: u32) -> Result<Option<u32>, String>;
+    fn claim(&mut self, task: u32) -> WcolResult<Option<u32>>;
     /// A task's pass made progress.
     fn progressed(&mut self);
     /// A place in the I/O submission queue for I/O of task `at`, a read or a spill op, taken
@@ -304,8 +306,8 @@ impl<W: Write> Task<W> {
             }
             progress |= status & STEP_PROGRESS != 0;
             // A granted growth is done in the step after its answer is applied.
-            if self.spill.growing && !self.spill.pending {
-                self.spill.growing = false;
+            if self.spill.op == SpillOp::Granted {
+                self.spill.op = SpillOp::None;
                 host.grown(at);
             }
             progress |= self.take_read(at, host)?;
@@ -321,7 +323,7 @@ impl<W: Write> Task<W> {
                 host.progressed();
             }
             // A task with a spill op out holds its session until the op completes.
-            if status & STEP_FINISHED != 0 && !self.spill.pending && self.outputs_done() {
+            if status & STEP_FINISHED != 0 && !self.spill.op.pending() && self.outputs_done() {
                 return Ok(true);
             }
             if !progress || host.cancelled() {
@@ -339,8 +341,7 @@ impl<W: Write> Task<W> {
                     .measured
                     .heap(|| session.read_give_back(ticket, buf, len)),
                 Completion::Spill { ok, waited } => {
-                    self.spill.pending = false;
-                    self.spill.growing &= ok;
+                    self.spill.op = self.spill.op.completed(ok);
                     self.measured.spill_wait += waited;
                     self.measured.heap(|| session.complete_spill(ok))
                 }
@@ -358,7 +359,7 @@ impl<W: Write> Task<W> {
         let moving = Instant::now();
         let mut any = false;
         let id = self.id;
-        let fail = |error: String| task_error(id, error);
+        let fail = |error: WcolError| task_error(id, error);
         while let Some(port) = self.session.changed_output() {
             // `outs` is in port order ([`Unopened::opened`]); a sink's port 0 has none.
             let Ok(at) = self.outs.binary_search_by_key(&port, |out| out.port) else {
@@ -410,7 +411,7 @@ impl<W: Write> Task<W> {
         let Some(read) = self.session.read_at() else {
             return Ok(false);
         };
-        let fail = |error: String| task_error(self.id, error);
+        let fail = |error: WcolError| task_error(self.id, error);
         let source = match read_step(read.source) {
             ReadStep::Claim => {
                 self.session.take_read_at();
@@ -454,31 +455,31 @@ impl<W: Write> Task<W> {
     /// the task's write where it lies in its own block ([`RUN_PARTS`]), and a read lands in
     /// the task's own block: each lent until the op completes ([`Lent`]).
     fn take_spill(&mut self, at: usize, host: &mut impl Host) -> Result<bool, NativeError> {
-        if self.spill.pending {
+        if self.spill.op.pending() {
             return Ok(false);
         }
         let id = self.id;
-        let fail = |error: String| task_error(id, error);
+        let fail = |error: WcolError| task_error(id, error);
         let (session, spill) = (&mut self.session, &mut self.spill);
         let op = session.spill_op();
-        let run = match spill_step(op).ok_or_else(|| fail(format!("unknown spill op {op}")))? {
-            SpillStep::Grow => {
-                let plan =
-                    decode_grow(session.spill_append_bytes()).map_err(|err| task_error(id, err))?;
-                spill.pending = true;
-                spill.growing = true;
-                host.grow(at, plan);
-                return Ok(true);
-            }
-            // Each part is written once its put completes, and nothing syncs a run that lives
-            // only as long as its task.
-            SpillStep::Commit => {
-                spill.pending = true;
-                host.spilled(at);
-                return Ok(true);
-            }
-            SpillStep::Run(run) => run,
-        };
+        let run =
+            match spill_step(op).ok_or_else(|| fail(format!("unknown spill op {op}").into()))? {
+                SpillStep::Grow => {
+                    let plan = decode_grow(session.spill_append_bytes())
+                        .map_err(|err| task_error(id, err))?;
+                    spill.op = SpillOp::Asked;
+                    host.grow(at, plan);
+                    return Ok(true);
+                }
+                // Each part is written once its put completes, and nothing syncs a run that lives
+                // only as long as its task.
+                SpillStep::Commit => {
+                    spill.op = SpillOp::Out;
+                    host.spilled(at);
+                    return Ok(true);
+                }
+                SpillStep::Run(run) => run,
+            };
         // As for a read, a place first: with none, the op waits, not taken, for room. The
         // place is filled by the op's `submit` below and freed by its completion, the run
         // failing on any error between.
@@ -491,12 +492,13 @@ impl<W: Write> Task<W> {
                     .map_err(|err| task_error(id, err))?;
                 let body = session.spill_run_upload_body();
                 if body.len() as u64 != put.byte_length {
-                    return Err(fail(format!(
+                    let why = format!(
                         "run {} part is {} bytes, not {}",
                         put.object_key,
                         body.len(),
                         put.byte_length
-                    )));
+                    );
+                    return Err(fail(why.into()));
                 }
                 let from = Lent::new(body.as_ptr().cast_mut(), body.len()).map_err(fail)?;
                 spill.put(&put.object_key, from).map_err(fail)?
@@ -514,7 +516,7 @@ impl<W: Write> Task<W> {
                     .map_err(fail)?
             }
         };
-        spill.pending = true;
+        spill.op = SpillOp::Out;
         let submitted = Instant::now();
         host.submit(at, Io::Spill { io, submitted });
         Ok(true)

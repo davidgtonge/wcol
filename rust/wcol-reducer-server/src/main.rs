@@ -32,12 +32,14 @@ use std::thread;
 
 use http::{Reply, Request};
 use protocol::{
-    route, status_line, take_port, PortState, Refused, Report, Route, StartError, Status,
+    edge_failure_code, route, status_line, take_port, PortState, Refused, Report, Route,
+    StartError, Status,
 };
 use wcol::run_native::{
     alone, outside, run_threads, Crossing, Event, Events, Here, Item, NativeError, NativeRun,
     Receiving, Ring, Sending, Threads,
 };
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 #[global_allocator]
 static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
@@ -294,7 +296,7 @@ enum Broken {
     /// output's reader is gone.
     Client(io::Error),
     /// The reducer stopped, or refused what the edge sent.
-    Reducer(String),
+    Reducer(WcolError),
 }
 
 impl Claimed {
@@ -317,7 +319,7 @@ impl Claimed {
                 state.settled();
                 text(400, &error)
             }
-            Err(Broken::Reducer(e)) => text(409, &e),
+            Err(Broken::Reducer(e)) => failed(&e),
         }
     }
 
@@ -345,7 +347,7 @@ impl Claimed {
     }
 
     /// The buffer the port gave back, once it has.
-    fn free(&self) -> Result<Box<[u8]>, String> {
+    fn free(&self) -> WcolResult<Box<[u8]>> {
         loop {
             if let Some(buf) = self.edge.half.free()? {
                 return Ok(buf);
@@ -355,14 +357,14 @@ impl Claimed {
         }
     }
 
-    fn publish(&self, item: Item) -> Result<(), String> {
+    fn publish(&self, item: Item) -> WcolResult<()> {
         self.edge.half.publish(item)?;
         self.edge.events.send(Event::Wake(TASK));
         Ok(())
     }
 
     /// Publish the edge's end: the port can wake the reducer no more.
-    fn end(&self, end: Item) -> Result<(), String> {
+    fn end(&self, end: Item) -> WcolResult<()> {
         let state = match end {
             Item::Absent => PortState::Absent,
             _ => PortState::Ended,
@@ -425,12 +427,19 @@ fn send(edge: &Far<Sending>, out: &mut dyn Write) -> Result<(), Broken> {
     }
 }
 
-fn stopped() -> String {
-    "the reducer stopped".into()
+/// The reducer's thread is gone with its doorbells: its status says why, and the job may be
+/// run again past it.
+fn stopped() -> WcolError {
+    WcolError::new(ErrorClass::Retryable, "the reducer stopped")
 }
 
-fn sent(result: Result<(), String>) -> Reply {
-    result.map_or_else(|e| text(409, &e), |()| text(200, "ok"))
+fn sent(result: WcolResult<()>) -> Reply {
+    result.map_or_else(|e| failed(&e), |()| text(200, "ok"))
+}
+
+/// The answer to a request that the reducer's side of its edge cut short.
+fn failed(error: &WcolError) -> Reply {
+    text(edge_failure_code(error.class()), &error.to_string())
 }
 
 fn status_text(state: &State) -> String {

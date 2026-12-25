@@ -246,7 +246,8 @@ fn request(job: Job, footer: Arc<Plan>, args: &Args) -> PlanRequest {
 
 /// The footer a run plans from: the one `kept`, else read from `file` again.
 fn run_footer(file: &File, kept: Option<&Arc<Plan>>) -> Result<Arc<Plan>, String> {
-    kept.map_or_else(|| footer(file), |kept| Ok(Arc::clone(kept)))
+    let read = || footer(file).map_err(|why| why.to_string());
+    kept.map_or_else(read, |kept| Ok(Arc::clone(kept)))
 }
 
 /// Plan `sql` over `file`, whose footer is `kept` or read again, and run it once, counting its

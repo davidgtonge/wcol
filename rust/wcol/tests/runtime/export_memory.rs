@@ -10,7 +10,7 @@ mod counting;
 mod jobs;
 
 use jobs::footer;
-use wcol::export::{parquet_job, run_export, Options, Target, Unfinished};
+use wcol::export::{parquet_job, run_export, Options, Progress, Target, Unfinished};
 use wcol::native_job::{plan, NativeTable};
 use wcol::run_native::{check_budget, run_native, Executor, Order, Source};
 use wcol_data::catalog::Logical;
@@ -169,7 +169,7 @@ fn exported(file: &[u8], rows: u32, scans: u32) -> WcolResult<(usize, usize)> {
         panic!("not a parquet plan");
     };
     let (writing, _) = peak_and_floors(exec, file);
-    let to = Unfinished::begin(target)?;
+    let to = Unfinished::begin(target, &Progress::default())?;
     let executor = Executor::Single(Order::Tiers);
     let sources = [Source::Memory(file)];
     let (run, all) = counting::peak_of(|| run_export(&sources, &request, &job, executor, None, to));

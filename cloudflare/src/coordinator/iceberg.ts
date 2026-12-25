@@ -35,7 +35,7 @@ const METADATA_MAX_MIB = 16;
 
 /** The catalog this deployment calls `name`. A setting it cannot read fails the job, naming it. */
 export function icebergCatalog(env: Pick<GraphJobEnv, "WCOL_ICEBERG_CATALOGS">, name: string): IcebergCatalog {
-  const invalid = () => new Error("WCOL_ICEBERG_CATALOGS must be a JSON object of catalogs, each with uri, warehouse and buckets");
+  const invalid = () => new WcolError("bug", "WCOL_ICEBERG_CATALOGS must be a JSON object of catalogs, each with uri, warehouse and buckets");
   let catalogs: unknown;
   try {
     catalogs = JSON.parse(env.WCOL_ICEBERG_CATALOGS?.trim() || "{}");
@@ -133,7 +133,7 @@ export async function catalogTable(env: GraphJobEnv, name: IcebergName): Promise
   const catalog = icebergCatalog(env, name.catalog);
   const secret = `WCOL_ICEBERG_TOKEN_${name.catalog.toUpperCase()}`;
   const token = (env as Readonly<Record<string, unknown>>)[secret];
-  if (typeof token !== "string" || token.length === 0) throw new Error(`the secret ${secret} is not set`);
+  if (typeof token !== "string" || token.length === 0) throw new WcolError("bug", `the secret ${secret} is not set`);
   const config = await catalogJson(`${catalog.uri}/v1/config?warehouse=${encodeURIComponent(catalog.warehouse)}`, token, `warehouse ${catalog.warehouse}`);
   const prefixOf = (from: unknown) => (from as { prefix?: unknown } | null | undefined)?.prefix;
   const prefix = prefixOf(config.overrides) ?? prefixOf(config.defaults);

@@ -5,6 +5,7 @@ import type { R2UploadedPart, SpillBucket } from "./ports/r2-bucket.ts";
 import { decodeRunPutOpen, decodeRunReadOpen, type RunPutPart } from "./ports/r2-spill-put.ts";
 import { wasmLastError, wasmMemoryU8 } from "./wasm.ts";
 import { createLimiter } from "../concurrency.ts";
+import { WcolError } from "../error-class.ts";
 
 export const SPILL_OP_RUN_PUT = 5;
 export const SPILL_OP_RUN_COMMIT = 6;
@@ -232,7 +233,7 @@ export function createRunUploads(
       }
       const run = open;
       if (!run || run.runKey !== plan.objectKey || run.parts.length + 1 !== plan.part) {
-        throw new Error(`spill run part ${plan.part} of ${key} arrived out of order`);
+        throw new WcolError("bug", `spill run part ${plan.part} of ${key} arrived out of order`);
       }
       const { done } = await inSlot(copy, async (body) => (await run.upload).uploadPart(plan.part, body));
       run.parts.push(track(done));
@@ -277,7 +278,7 @@ export function createPoolSpillDriver(
   hostBytes?: HostBytes,
 ): PoolSpillDriver {
   if (!host.spillR2Bucket) {
-    throw new Error("stream pool spill requires spillR2Bucket on the host");
+    throw new WcolError("bug", "stream pool spill requires spillR2Bucket on the host");
   }
   const bucket = host.spillR2Bucket;
 
@@ -287,11 +288,11 @@ export function createPoolSpillDriver(
       range: { offset, length },
     });
     if (!obj) {
-      throw new Error(`Missing spill run: ${objectKey}`);
+      throw new WcolError("retryable", `Missing spill run: ${objectKey}`);
     }
     const bytes = new Uint8Array(await obj.arrayBuffer());
     if (bytes.byteLength !== length) {
-      throw new Error(
+      throw new WcolError("retryable",
         `Short spill read: ${objectKey}, offset=${offset}, expected=${length}, actual=${bytes.byteLength}`,
       );
     }
@@ -327,7 +328,7 @@ export function createPoolSpillDriver(
         const wasmLen = wasm.wcs_sp_spill_run_upload_len(handle);
         if (wasmLen !== plan.byteLength) {
           completeSpill(wasm, handle, false);
-          throw new Error("sorted run part length mismatch");
+          throw new WcolError("bug", "sorted run part length mismatch");
         }
         const putStarted = Date.now();
         try {
@@ -371,7 +372,7 @@ export function createPoolSpillDriver(
         return;
       }
       completeSpill(wasm, handle, false);
-      throw new Error(`unsupported stream pool spill op ${op}`);
+      throw new WcolError("bug", `unsupported stream pool spill op ${op}`);
     },
   };
 }

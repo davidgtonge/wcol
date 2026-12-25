@@ -12,6 +12,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { fileLocation, icebergCatalog } from "../cloudflare/src/coordinator/iceberg.ts";
 import { inProcessCluster, installWorkerWasm, jobBucket } from "./helpers/in-process-cluster.ts";
+import { httpStatusOf, type ErrorClass } from "../src/runtime/error-class.ts";
 
 installWorkerWasm();
 
@@ -145,9 +146,9 @@ describe("a job over an Iceberg table", { skip: notBuilt }, () => {
   });
 
   it("says why it cannot find a table, and never the token", { timeout: 60_000 }, async () => {
-    const refused = async (jobId: string, message: RegExp, errorClass: string, table?: string, settings?: Record<string, unknown>) => {
+    const refused = async (jobId: string, message: RegExp, errorClass: ErrorClass, table?: string, settings?: Record<string, unknown>) => {
       const answer = await cluster(settings).submit(job(jobId, "SELECT COUNT(*) FROM t", table));
-      assert.equal(answer.status, 400);
+      assert.equal(answer.status, httpStatusOf(errorClass));
       assert.match(String(answer.body.error), message);
       assert.equal(answer.body.errorClass, errorClass);
       assert.ok(!JSON.stringify(answer.body).includes(TOKEN));
@@ -164,7 +165,7 @@ describe("a job over an Iceberg table", { skip: notBuilt }, () => {
     const bucket = lake();
     bucket.objects.set(tables.events!.replace("s3://warehouse/", ""), new Uint8Array(16 * 1024 * 1024 + 1));
     const answer = await cluster({ R2_LAKE: bucket }).submit(job("large", "SELECT COUNT(*) FROM t"));
-    assert.equal(answer.status, 400);
+    assert.equal(answer.status, 422);
     assert.match(String(answer.body.error), /more than 16 MiB; expiring old snapshots/);
     assert.equal(answer.body.errorClass, "refused");
   });

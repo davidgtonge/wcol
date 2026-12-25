@@ -34,6 +34,7 @@ import { startTaskExport, type Sink } from "../host/task-export.ts";
 import { createSharedBytePool } from "../host/shared-byte-pool.ts";
 import type { SourceReadAt } from "../host/stream-pool.ts";
 import type { PoolWasm } from "../host/wasm-stream.ts";
+import { WcolError } from "../error-class.ts";
 
 /** Bytes buffered in every task-to-task pipe of a graph together. */
 const TASK_PIPES_BUDGET_BYTES = 32 * 1024 * 1024;
@@ -211,7 +212,7 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
   const edgesTo = (task: RunnableTask, input: number, destinations: readonly EdgeDestination[], abort: AbortController): ScanEdges =>
     createScanEdges(`task-${task.taskId}`, abort, async (partition, stream) => {
       const destination = destinations.find((item) => item.partition === partition);
-      if (!destination) throw new Error(`task ${task.taskId} has no destination for partition ${partition}`);
+      if (!destination) throw new WcolError("bug", `task ${task.taskId} has no destination for partition ${partition}`);
       const consumer = await untilAborted(preparedTask(destination.taskId).promise, abort.signal);
       await consumer.accept(input, stream);
     });

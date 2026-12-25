@@ -37,6 +37,6 @@ describe("createLimiter", () => {
   });
 
   it("rejects a non-positive limit", () => {
-    assert.throws(() => createLimiter(0), RangeError);
+    assert.throws(() => createLimiter(0), { errorClass: "bug", message: "concurrency limit must be a positive integer (got 0)" });
   });
 });

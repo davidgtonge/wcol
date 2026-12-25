@@ -7,6 +7,7 @@
  */
 import type { R2OutputBucket } from "../r2.ts";
 import type { GraphJobContext } from "./record.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 
 /** Keys under `_jobs/<jobId>/` that no reader of the finished job needs. Pure. */
 export function objectsToSweep(jobId: string, keys: readonly string[], keep: ReadonlySet<string>): string[] {
@@ -22,7 +23,7 @@ const DELETE_BATCH = 1000;
 
 /** Delete `jobId`'s attempt outputs that `keep` does not name, and its spill runs. */
 export async function sweepJob(bucket: R2OutputBucket, jobId: string, keep: readonly string[]): Promise<number> {
-  if (!bucket.list || !bucket.delete) throw new Error("R2 binding cannot list or delete");
+  if (!bucket.list || !bucket.delete) throw new WcolError("bug", "R2 binding cannot list or delete");
   const keys: string[] = [];
   let cursor: string | undefined;
   do {

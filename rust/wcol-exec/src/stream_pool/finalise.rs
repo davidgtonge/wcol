@@ -8,7 +8,7 @@ use wcol_data::error::WcolError;
 use super::reduce;
 use crate::tasks::finalise::{FinaliseError, FinaliseTask, Input, Merge, Rows, Streamed, Tail};
 use crate::tasks::row_sink::RowSink;
-use crate::transport::ports::{InPort, OutPort};
+use crate::transport::ports::{InPort, OutPort, Wrote};
 
 /// A finaliser sends its queued rows to port 0 before it reads on, so it holds at most one
 /// batch of rows: a merge's whole output, or a stream's one frame. A merge reads by
@@ -91,25 +91,18 @@ pub(super) fn step_ports(
 /// Write the tail's queued bytes into port 0's slot: whether the tail moved on, bytes
 /// going or rows that print none, past a row cap, leaving.
 pub(super) fn write_tail(out: &mut OutPort, sink: &mut RowSink) -> Result<bool, FinaliseError> {
-    let written = out.len;
-    let Some(room) = out.room() else {
-        return Ok(false);
-    };
-    if room.is_empty() {
-        out.full = true;
-        return Ok(false);
+    let wrote = out
+        .write(|room| {
+            let n = sink.write(0, room)?;
+            // Nothing written with bytes still queued is a frame that does not fit the room.
+            Ok(Some(n).filter(|&n| n > 0 || sink.pending_port().is_none()))
+        })
+        .map_err(|err: WcolError| FinaliseError::tail(err))?;
+    match wrote {
+        Wrote::Moved => Ok(true),
+        Wrote::Blocked => Ok(false),
+        Wrote::TooLarge => Err(FinaliseError::tail("a row frame larger than its slot")),
     }
-    let n = sink.write(0, room).map_err(FinaliseError::tail)?;
-    if n == 0 && sink.pending_port().is_none() {
-        return Ok(true);
-    }
-    // A frame that does not fit what is left goes in the next slot.
-    if n == 0 && written == 0 {
-        return Err(FinaliseError::tail("a row frame larger than its slot"));
-    }
-    out.len += n;
-    out.full = n == 0 || out.len == out.cap();
-    Ok(n > 0)
 }
 
 /// A streaming finaliser's one port's bytes lent to its stream, or its end: whether there

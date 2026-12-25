@@ -2,7 +2,7 @@
 
 use wcol_data::error::{WcolError, WcolResult};
 
-use super::write::{write_port, Wrote};
+use super::write::write_port;
 use crate::tasks::join::{JoinAction, JoinTask};
 use crate::transport::ports::{InPort, OutPort, Ports};
 
@@ -30,7 +30,6 @@ pub(super) fn step_ports(
             Ok(JoinAction::Write { port }) => {
                 let task = &mut join.task;
                 write_port(outputs, touched, port, |out| task.write(port, out))
-                    .map(|wrote| wrote == Wrote::Moved)
             }
             Ok(JoinAction::Input) => feed(inputs, &mut join.task),
             Ok(JoinAction::Progress) => Ok(true),

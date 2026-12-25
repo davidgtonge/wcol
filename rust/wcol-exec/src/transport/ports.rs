@@ -206,15 +206,27 @@ impl InPort {
     }
 }
 
+/// What became of a task's write into an output port's slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wrote {
+    /// The task's bytes are in the slot, or it had none for it.
+    Moved,
+    /// No room yet: the port is published or holds no buffer, or the task's next frame did not
+    /// fit what the slot had left, so the slot is published and the frame goes in the next.
+    Blocked,
+    /// The task's next frame does not fit an empty slot, so it fits none.
+    TooLarge,
+}
+
 /// An output port: a buffer the task writes, then publishes for the host to read or take.
 pub(crate) struct OutPort {
     /// `None` while a native host holds the port's buffer.
-    pub(crate) buf: Option<Box<[u8]>>,
+    buf: Option<Box<[u8]>>,
     /// Bytes the task has written into `buf`.
-    pub(crate) len: usize,
+    len: usize,
     /// Published: the host reads or takes `buf[..len]`, and the task writes no more until the
     /// host releases it or gives the port another buffer.
-    pub(crate) full: bool,
+    full: bool,
 }
 
 impl OutPort {
@@ -226,22 +238,55 @@ impl OutPort {
         }
     }
 
-    /// Where the task writes next; `None` while the port is published or holds no buffer.
-    pub(crate) fn room(&mut self) -> Option<&mut [u8]> {
-        match &mut self.buf {
-            Some(buf) if !self.full => Some(&mut buf[self.len..]),
-            _ => None,
-        }
+    /// Give `write` what the slot has left: it says how many bytes of whole frames it put
+    /// there, or `None` when its next frame does not fit them. Every task's bytes reach a
+    /// port through here, so every slot holds whole frames.
+    pub(crate) fn write<E>(
+        &mut self,
+        write: impl FnOnce(&mut [u8]) -> Result<Option<usize>, E>,
+    ) -> Result<Wrote, E> {
+        let room = match &mut self.buf {
+            Some(buf) if !self.full && self.len < buf.len() => &mut buf[self.len..],
+            _ => {
+                self.publish();
+                return Ok(Wrote::Blocked);
+            }
+        };
+        Ok(match write(room)? {
+            Some(n) => {
+                self.len += n;
+                Wrote::Moved
+            }
+            None if self.len > 0 => {
+                self.full = true;
+                Wrote::Blocked
+            }
+            None => Wrote::TooLarge,
+        })
+    }
+
+    /// What the task has written, published or not.
+    #[cfg(test)]
+    pub(crate) fn written(&self) -> &[u8] {
+        self.buf.as_ref().map_or(&[], |buf| &buf[..self.len])
     }
 
     /// Bytes the port's buffer holds in all.
+    #[cfg(test)]
     pub(crate) fn cap(&self) -> usize {
         self.buf.as_ref().map_or(0, |buf| buf.len())
     }
 
-    /// Publish what the task has written, if anything.
-    pub(crate) fn publish(&mut self) {
+    /// Publish what the task has written, if anything: whether the port has news for its host,
+    /// bytes to read or take, or, natively, no buffer to write into.
+    pub(crate) fn publish(&mut self) -> bool {
         self.full |= self.len > 0;
+        self.full || self.buf.is_none()
+    }
+
+    /// Whether the host has published bytes still to read or take.
+    pub(crate) fn is_published(&self) -> bool {
+        self.full
     }
 
     /// What the published slot holds for the host: nothing while it is not published.

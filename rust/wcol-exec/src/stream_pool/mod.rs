@@ -214,7 +214,7 @@ impl StreamPoolSession {
         let Some(out) = self.outputs.get(port as usize) else {
             return 0;
         };
-        if out.full {
+        if out.is_published() {
             return 0;
         }
         u32::from(self.driver.is_finished())
@@ -305,8 +305,7 @@ impl StreamPoolSession {
             let Some(out) = self.outputs.get_mut(port) else {
                 continue;
             };
-            out.publish();
-            if out.full || out.buf.is_none() {
+            if out.publish() {
                 self.changed |= 1 << port;
             }
         }

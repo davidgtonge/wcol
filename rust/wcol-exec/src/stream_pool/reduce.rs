@@ -6,7 +6,7 @@ use wcol_data::error::{WcolError, WcolResult};
 
 use crate::tasks::reduce::{failure, ReduceTask};
 use crate::tasks::scan::timings::{since, tick};
-use crate::transport::ports::{InPort, OutPort};
+use crate::transport::ports::{InPort, OutPort, Wrote};
 use crate::transport::spill::GrowPlan;
 
 pub(super) fn step_ports(
@@ -17,27 +17,23 @@ pub(super) fn step_ports(
     max_work: usize,
 ) -> (u32, bool) {
     let out = &mut outputs[0];
+    // Each output is one frame, at most the slot (`Config::frame_bytes`), encoded straight
+    // into it.
     let to_port = |frame: &mut OutputFrame| {
-        let written = out.len;
-        let Some(room) = out.room() else {
-            return Ok(false);
-        };
-        // Each output is one frame, at most the slot (`Config::frame_bytes`), encoded
-        // straight into it: one that does not fit what is left starts the next slot, so
-        // every slot holds whole frames.
-        let Some(to) = room.get_mut(..frame.bytes()) else {
-            if written == 0 {
-                return Err(WcolError::from(
-                    "a reducer frame larger than its output slot",
-                ));
-            }
-            out.full = true;
-            return Ok(false);
-        };
-        frame.write(to);
-        out.len += frame.bytes();
-        out.full = out.len == out.cap();
-        Ok(true)
+        let wrote = out.write(|room| {
+            let to = room.get_mut(..frame.bytes());
+            Ok::<_, WcolError>(to.map(|to| {
+                frame.write(to);
+                to.len()
+            }))
+        })?;
+        match wrote {
+            Wrote::Moved => Ok(true),
+            Wrote::Blocked => Ok(false),
+            Wrote::TooLarge => Err(WcolError::from(
+                "a reducer frame larger than its output slot",
+            )),
+        }
     };
     // The reducer waits on the host, so the frames it has written go when the step ends.
     step_frames(inputs, error, task, max_work, to_port)

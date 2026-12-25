@@ -4,7 +4,7 @@
 use wcol_data::error::{WcolError, WcolResult};
 
 use super::driver::Driver;
-use super::write::{write_port, Wrote};
+use super::write::write_port;
 use super::StreamPoolSession;
 use crate::program::types::CLAIM_TICKETS;
 use crate::tasks::page_copy::PageCopy;
@@ -113,8 +113,8 @@ pub(super) fn step_ports<T: HostReader>(
             TaskAction::Write { port } => {
                 let task = &mut reading.task;
                 match write_port(outputs, touched, port, |out| task.write(port, out)) {
-                    Ok(Wrote::Moved) => work += 1,
-                    Ok(Wrote::Blocked) => break,
+                    Ok(true) => work += 1,
+                    Ok(false) => break,
                     Err(err) => {
                         *error = Some(err);
                         break;

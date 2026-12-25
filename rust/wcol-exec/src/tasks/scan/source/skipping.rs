@@ -60,7 +60,10 @@ impl Skipping {
         let Some(bound) = &self.bound else {
             return false;
         };
-        let at = g * self.columns + bound.column() as usize;
+        let Some(column) = bound.column() else {
+            return false;
+        };
+        let at = g * self.columns + column as usize;
         self.ranges
             .get(at)
             .copied()

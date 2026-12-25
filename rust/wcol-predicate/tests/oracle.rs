@@ -8,9 +8,9 @@ use wcol_data::{
 };
 use wcol_predicate::float::FloatPred;
 use wcol_predicate::integer::IntPred;
-use wcol_predicate::spec::{CmpOp, ColumnMeta, Literal, Predicate};
 use wcol_predicate::text::TextPred;
 use wcol_predicate::{compile, evaluate_conjunction, scratch_for};
+use wcol_predicate::{CmpOp, ColumnMeta, Literal, Predicate};
 
 fn int_meta() -> ColumnMeta {
     ColumnMeta {

@@ -8,7 +8,10 @@ use crate::spec::{ColumnMeta, Literal, Predicate};
 use crate::text::{compile_like, compile_text_compare, compile_text_in, TextPred};
 use wcol_data::catalog::ColumnKind;
 
-/// Compile plan filters. `None` means a filter shape these kernels do not run.
+/// Compile plan filters. `None` means a filter shape these kernels do not run: a column past
+/// `columns`; a text compared with a number, ordered against a text, or in a list with a
+/// number; a LIKE of a number; an OR or a regular expression, which their callers run. Every
+/// caller takes `None` as that one answer and evaluates the filter another way, or refuses it.
 pub fn compile<'a>(
     predicates: impl IntoIterator<Item = &'a Predicate>,
     columns: &[ColumnMeta],

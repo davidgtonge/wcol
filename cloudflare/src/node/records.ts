@@ -1,6 +1,7 @@
 /** The R2 records a node task leaves for the coordinator: errors, progress, timing, traces. */
 import { type R2Env } from "../r2.ts";
 import { type IsolateProgress, type RunTaskParams, type TaskTimingRecord } from "./types.ts";
+import { messageOf } from "../../../src/runtime/error-class.ts";
 
 export function traceObjectKey(jobId: string, taskId: number): string {
   return `_jobs/${jobId}/trace/${taskId}`;
@@ -28,7 +29,7 @@ export async function recordTaskError(
   error: unknown,
   admits?: unknown,
 ): Promise<void> {
-  const message = error instanceof Error ? error.message : String(error);
+  const message = messageOf(error);
   const stack = error instanceof Error ? error.stack : undefined;
   console.error(JSON.stringify({ event: "runTask_failed", jobId, attempt, taskId, slot, phase, message }));
   if (!env.OUTPUT) return;

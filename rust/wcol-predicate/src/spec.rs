@@ -142,16 +142,21 @@ pub enum Predicate {
 }
 
 impl Predicate {
-    /// The column a predicate tests: an OR's first, as [`Self::columns`] gives each one it
-    /// tests, and `u32::MAX`, past any catalog, for an OR of nothing, which nothing builds.
-    pub fn column(&self) -> u32 {
+    /// The one column it tests: `None` for an OR that tests more than one, or of nothing, which
+    /// nothing builds. [`Self::columns`] gives each column an OR tests.
+    pub fn column(&self) -> Option<u32> {
         match self {
             Self::Compare { column, .. }
             | Self::In { column, .. }
             | Self::Like { column, .. }
             | Self::IsNull { column, .. }
-            | Self::Regex { column, .. } => *column,
-            Self::Or(_) => self.columns().next().unwrap_or(u32::MAX),
+            | Self::Regex { column, .. } => Some(*column),
+            // Only an OR walks its branches: a planner asks this of every chunk it reads.
+            Self::Or(_) => {
+                let mut columns = self.columns();
+                let column = columns.next()?;
+                columns.all(|other| other == column).then_some(column)
+            }
         }
     }
 
@@ -162,22 +167,25 @@ impl Predicate {
         std::iter::from_fn(move || loop {
             match next.take().or_else(|| stack.pop())? {
                 Self::Or(branches) => stack.extend(branches.iter().flatten().rev()),
-                test => return Some(test.column()),
+                Self::Compare { column, .. }
+                | Self::In { column, .. }
+                | Self::Like { column, .. }
+                | Self::IsNull { column, .. }
+                | Self::Regex { column, .. } => return Some(*column),
             }
         })
     }
 
-    /// Remap the catalog column id to a planned (scan) index: an OR's every column.
-    pub fn set_column(&mut self, column: u32) {
+    /// Renumber each column it tests to `to` of it, as from a catalog's ids to a scan's planned
+    /// indexes: an OR's every column, each to its own.
+    pub fn map_columns(&mut self, to: &impl Fn(u32) -> u32) {
         match self {
-            Self::Compare { column: c, .. }
-            | Self::In { column: c, .. }
-            | Self::Like { column: c, .. }
-            | Self::IsNull { column: c, .. }
-            | Self::Regex { column: c, .. } => *c = column,
-            Self::Or(branches) => {
-                (branches.iter_mut().flatten()).for_each(|p| p.set_column(column))
-            }
+            Self::Compare { column, .. }
+            | Self::In { column, .. }
+            | Self::Like { column, .. }
+            | Self::IsNull { column, .. }
+            | Self::Regex { column, .. } => *column = to(*column),
+            Self::Or(branches) => (branches.iter_mut().flatten()).for_each(|p| p.map_columns(to)),
         }
     }
 
@@ -375,11 +383,29 @@ mod tests {
         let nested = Predicate::Or(vec![vec![on(1)], vec![on(4), on(1)]]);
         let mut or = Predicate::Or(vec![vec![on(3), nested], vec![on(5)]]);
         assert_eq!(or.columns().collect::<Vec<_>>(), [3, 1, 4, 1, 5]);
-        assert_eq!(
-            (or.column(), on(9).columns().collect::<Vec<_>>()),
-            (3, vec![9])
-        );
-        or.set_column(2);
-        assert!(or.columns().all(|column| column == 2));
+        assert_eq!(on(9).columns().collect::<Vec<_>>(), [9]);
+        or.map_columns(&|column| column + 10);
+        assert_eq!(or.columns().collect::<Vec<_>>(), [13, 11, 14, 11, 15]);
+    }
+
+    /// A predicate has a column only where every test in it is of that one: a caller that reads
+    /// it cannot take an OR over several columns for a test of its first.
+    #[test]
+    fn only_a_predicate_of_one_column_has_a_column() {
+        let on = |column| Predicate::IsNull {
+            column,
+            negated: false,
+        };
+        let or = |branches: &[&[u32]]| {
+            let branch = |columns: &&[u32]| columns.iter().map(|&column| on(column)).collect();
+            Predicate::Or(branches.iter().map(branch).collect())
+        };
+        assert_eq!(on(9).column(), Some(9));
+        assert_eq!(or(&[&[3, 3], &[3]]).column(), Some(3));
+        assert_eq!(or(&[&[3], &[5]]).column(), None);
+        assert_eq!(or(&[&[3, 5]]).column(), None);
+        assert_eq!(or(&[]).column(), None);
+        let nested = Predicate::Or(vec![vec![on(3), or(&[&[3], &[4]])]]);
+        assert_eq!(nested.column(), None);
     }
 }

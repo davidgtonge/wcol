@@ -1,6 +1,8 @@
+import { WcolError } from "./error-class.ts";
+
 /** Run at most `max` tasks at once; the rest wait in arrival order. The one limiter for host work. */
 export function createLimiter(max: number): <T>(run: () => Promise<T>) => Promise<T> {
-  if (!Number.isInteger(max) || max < 1) throw new RangeError(`concurrency limit must be a positive integer (got ${max})`);
+  if (!Number.isInteger(max) || max < 1) throw new WcolError("bug", `concurrency limit must be a positive integer (got ${max})`);
   let active = 0;
   const waiters: Array<() => void> = [];
   return async function limit<T>(run: () => Promise<T>): Promise<T> {
@@ -17,4 +19,19 @@ export function createLimiter(max: number): <T>(run: () => Promise<T>) => Promis
       else active -= 1;
     }
   };
+}
+
+/** A promise and the calls that settle it. */
+export type Deferred<T> = { readonly promise: Promise<T>; readonly resolve: (value: T) => void; readonly reject: (error: unknown) => void };
+
+/** A promise settled from outside, observed so an unawaited rejection is never unhandled. */
+export function deferred<T = void>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  promise.catch(() => undefined);
+  return { promise, resolve, reject };
 }

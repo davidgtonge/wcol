@@ -8,7 +8,6 @@ use wcol_exec::program::types::{AggExpr, AggKind};
 use wcol_exec::tasks::reduce::encode_program;
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_exec::transport::port_budget::Slots;
-use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 
 /// The INT32 column the reducer groups by.
 fn region() -> CatalogColumn {
@@ -293,6 +292,18 @@ fn a_second_start_is_refused() {
         &mut io::empty(),
     );
     assert_eq!(code(reply), 400);
+}
+
+#[test]
+fn a_program_past_its_length_is_refused_before_it_is_held() {
+    let state = Arc::new(State::new());
+    let mut endless = io::repeat(0);
+    let reply = call(&state, Method::Post, "/start?inputs=1", &mut endless);
+    let refused = format!(
+        "error {}: the reducer's program is longer than 16777216 bytes",
+        ErrorClass::Refused.code()
+    );
+    assert_eq!(said(reply), (413, refused));
 }
 
 /// What a short answer says: its code and its text.

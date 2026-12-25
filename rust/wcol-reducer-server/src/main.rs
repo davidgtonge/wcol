@@ -33,13 +33,14 @@ use std::thread;
 use http::{Reply, Request};
 use protocol::{
     edge_failure_code, route, status_line, take_port, PortState, Refused, Report, Route,
-    StartError, Status,
+    StartError, Status, MAX_PROGRAM_BYTES,
 };
 use wcol::run_native::{
     alone, outside, run_threads, Crossing, Event, Events, Here, Item, NativeError, NativeRun,
     Receiving, Ring, Sending, Threads,
 };
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 
 #[global_allocator]
 static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
@@ -52,6 +53,11 @@ const THREADS: Threads = Threads {
     io_places: 1,
     io_jitter: None,
 };
+
+/// The most connections served at once, each on a thread: one for each input port a reducer may
+/// have and one for its output, and as many again for the host's `/status` and `/progress`
+/// polls and for an edge sent again while its first connection is still closing.
+const MAX_CONNECTIONS: usize = 2 * (MAX_STREAM_INPUT_PORTS + 1);
 
 /// The reducer's task, alone in the process: the index the executor knows it by.
 const TASK: usize = 0;
@@ -151,9 +157,11 @@ impl State {
 fn main() {
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
     let state = Arc::new(State::new());
-    http::serve(&format!("0.0.0.0:{port}"), move |request| {
-        handle(&state, request)
-    })
+    http::serve(
+        &format!("0.0.0.0:{port}"),
+        MAX_CONNECTIONS,
+        move |request| handle(&state, request),
+    )
     .expect("serve reducer port");
 }
 
@@ -204,7 +212,11 @@ fn start(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<Reply, 
 /// and every growth is granted.
 fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), StartError> {
     let mut program = Vec::new();
-    body.read_to_end(&mut program).map_err(StartError::Body)?;
+    let mut within = body.take(MAX_PROGRAM_BYTES + 1);
+    within.read_to_end(&mut program).map_err(StartError::Body)?;
+    if program.len() as u64 > MAX_PROGRAM_BYTES {
+        return Err(StartError::TooLong);
+    }
     // One doorbell for each input port, by port, then the output's.
     let (rings, mut bells): (Vec<_>, Vec<_>) = (0..=inputs).map(|_| sync_channel(1)).unzip();
     let ring = |here: Here, port: u32| -> Ring {

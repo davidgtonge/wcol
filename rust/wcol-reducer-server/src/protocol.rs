@@ -129,11 +129,18 @@ pub fn take_port<T>(ports: &mut [Option<T>], port: usize) -> Result<T, Refused> 
         .ok_or(Refused::PortClaimed(port))
 }
 
+/// The most bytes of a reducer's program: `/start` holds its body whole. A program is its
+/// query's columns and aggregates, a few kilobytes; this is far past any, and far short of what
+/// a container has.
+pub const MAX_PROGRAM_BYTES: u64 = 16 << 20;
+
 /// Why `/start` claimed the process and then opened no reducer.
 #[derive(Debug)]
 pub enum StartError {
     /// The program's body did not arrive whole.
     Body(io::Error),
+    /// The program is longer than [`MAX_PROGRAM_BYTES`].
+    TooLong,
     /// The program is not one the reducer can run.
     Program(NativeError),
     /// The reducer's thread did not start.
@@ -141,10 +148,11 @@ pub enum StartError {
 }
 
 impl StartError {
-    /// The request's fault is 400, the host's 500.
+    /// The request's fault is 400, or 413 for its length, the host's 500.
     pub fn code(&self) -> u16 {
         match self {
             Self::Body(_) | Self::Program(_) => 400,
+            Self::TooLong => 413,
             Self::Thread(_) => 500,
         }
     }
@@ -153,11 +161,14 @@ impl StartError {
 impl From<StartError> for WcolError {
     fn from(error: StartError) -> Self {
         match error {
-            StartError::Body(e) => NativeError::Host(format!("program body: {e}")),
-            StartError::Program(e) => e,
-            StartError::Thread(e) => NativeError::Host(format!("starting the reducer: {e}")),
+            StartError::Body(e) => NativeError::Host(format!("program body: {e}")).into(),
+            StartError::TooLong => {
+                let why = format!("the reducer's program is longer than {MAX_PROGRAM_BYTES} bytes");
+                WcolError::new(ErrorClass::Refused, why)
+            }
+            StartError::Program(e) => e.into(),
+            StartError::Thread(e) => NativeError::Host(format!("starting the reducer: {e}")).into(),
         }
-        .into()
     }
 }
 
@@ -417,6 +428,14 @@ mod tests {
         let error = WcolError::from(program);
         assert_eq!(error.class(), ErrorClass::Bug);
         assert!(error.to_string().contains("no program"), "{error}");
+
+        assert_eq!(StartError::TooLong.code(), 413);
+        let error = WcolError::from(StartError::TooLong);
+        assert_eq!(error.class(), ErrorClass::Refused);
+        assert_eq!(
+            error.to_string(),
+            "the reducer's program is longer than 16777216 bytes"
+        );
 
         let thread = StartError::Thread(reset());
         assert_eq!(thread.code(), 500);

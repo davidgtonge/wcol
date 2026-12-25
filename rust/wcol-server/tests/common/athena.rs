@@ -28,6 +28,12 @@ pub struct Athena {
     pub lost: Mutex<u32>,
     /// Times yet to say of any query that it runs.
     pub running: Mutex<u32>,
+    /// Whether queries of any database are taken.
+    pub any_database: Mutex<bool>,
+    /// The queries told to stop.
+    pub stopped: Mutex<Vec<String>>,
+    /// The settings of its workgroup, if not to leave answers in `s3://results/`.
+    pub workgroup: Mutex<Option<Value>>,
 }
 
 /// Whether one was left of `count`, which it takes.
@@ -95,7 +101,8 @@ fn connection(athena: &Athena, mut to: TcpStream) -> io::Result<()> {
 fn answer(athena: &Athena, action: &str, request: &Value) -> (u16, Value) {
     let mut started = athena.started.lock().unwrap();
     if action == "StartQueryExecution" {
-        assert_eq!(request["QueryExecutionContext"]["Database"], "db");
+        let any = *athena.any_database.lock().unwrap();
+        assert!(any || request["QueryExecutionContext"]["Database"] == "db");
         let sql = request["QueryString"].as_str().unwrap();
         let token = request["ClientRequestToken"].as_str().unwrap();
         assert!((32..=128).contains(&token.len()));
@@ -106,11 +113,43 @@ fn answer(athena: &Athena, action: &str, request: &Value) -> (u16, Value) {
         });
         return (200, json!({ "QueryExecutionId": id.to_string() }));
     }
-    let id: usize = request["QueryExecutionId"]
+    if action == "GetWorkGroup" {
+        let own = json!({ "ResultConfiguration": { "OutputLocation": "s3://results/" } });
+        let settings = athena.workgroup.lock().unwrap().clone().unwrap_or(own);
+        let named = json!({ "Name": request["WorkGroup"], "Configuration": settings });
+        return (200, json!({ "WorkGroup": named }));
+    }
+    if action == "ListDatabases" {
+        return (200, json!({ "DatabaseList": [{ "Name": "db" }] }));
+    }
+    let unknown = |id: &Value| {
+        let why = format!("QueryExecution {id} was not found");
+        json!({ "__type": "InvalidRequestException", "Message": why })
+    };
+    if action == "BatchGetQueryExecution" {
+        return (
+            200,
+            json!({
+                "QueryExecutions": [],
+                "UnprocessedQueryExecutionIds": (request["QueryExecutionIds"].as_array().unwrap())
+                    .iter()
+                    .map(|id| json!({ "QueryExecutionId": id }))
+                    .collect::<Vec<_>>(),
+            }),
+        );
+    }
+    let id = &request["QueryExecutionId"];
+    let Some(id) = id
         .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
+        .and_then(|id| id.parse().ok())
+        .filter(|id: &usize| *id < started.len())
+    else {
+        return (400, unknown(id));
+    };
+    if action == "StopQueryExecution" {
+        athena.stopped.lock().unwrap().push(id.to_string());
+        return (200, json!({}));
+    }
     let answers = athena.answers.lock().unwrap();
     let said = answers.get(&started[id]);
     let answer = match (action, said) {
@@ -122,6 +161,7 @@ fn answer(athena: &Athena, action: &str, request: &Value) -> (u16, Value) {
                 None => json!({ "State": "FAILED", "StateChangeReason": "SYNTAX_ERROR" }),
             };
             json!({ "QueryExecution": {
+                "QueryExecutionId": id.to_string(),
                 "StatementType": "DML",
                 "Status": status,
                 "Statistics": { "DataScannedInBytes": 1000 },
@@ -135,7 +175,7 @@ fn answer(athena: &Athena, action: &str, request: &Value) -> (u16, Value) {
             let from = request["NextToken"]
                 .as_str()
                 .map_or(0, |next| next.parse().unwrap());
-            let most = request["MaxResults"].as_u64().unwrap() as usize;
+            let most = request["MaxResults"].as_u64().unwrap_or(1000) as usize;
             assert!(most <= 1000);
             let page = std::iter::once(&header).chain(rows).skip(from).take(most);
             let cell = |cell: &Option<String>| match cell {
@@ -155,6 +195,11 @@ fn answer(athena: &Athena, action: &str, request: &Value) -> (u16, Value) {
                 answer["NextToken"] = json!((from + most).to_string());
             }
             answer
+        }
+        ("GetQueryResults", _) => {
+            let why = "Query did not finish successfully. Final query state: FAILED";
+            let why = json!({ "__type": "InvalidRequestException", "Message": why });
+            return (400, why);
         }
         _ => panic!("{action} of {:?}", started[id]),
     };

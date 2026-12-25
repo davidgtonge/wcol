@@ -132,7 +132,7 @@ impl Athena {
     }
 
     /// `action`'s answer to `request`, asked again where Athena is busy or not heard.
-    fn ask(&self, action: &str, request: &Value) -> WcolResult<Value> {
+    pub fn ask(&self, action: &str, request: &Value) -> WcolResult<Value> {
         let mut pause = RETRY;
         for _ in 1..ATTEMPTS {
             match self.attempt(action, request) {
@@ -145,8 +145,18 @@ impl Athena {
         self.attempt(action, request)
     }
 
-    fn attempt(&self, action: &str, request: &Value) -> WcolResult<Value> {
-        let failed = |class, why: String| WcolError::new(class, format!("{action}: {why}"));
+    /// `action`'s answer to a client's own `request`, and its status, an error's too. It is asked
+    /// once, as a client asks again itself.
+    pub fn forward(&self, action: &str, request: &Value) -> (u16, Value) {
+        self.send(action, request).unwrap_or_else(|why| {
+            let why = json!({ "__type": "InternalServerException", "Message": why.as_str() });
+            (500, why)
+        })
+    }
+
+    fn send(&self, action: &str, request: &Value) -> WcolResult<(u16, Value)> {
+        let failed =
+            |why: String| WcolError::new(ErrorClass::Retryable, format!("{action}: {why}"));
         let sent = (self.agent.post(&format!("{}/", self.config.endpoint)))
             .set("content-type", "application/x-amz-json-1.1")
             .set("x-amz-target", &format!("AmazonAthena.{action}"))
@@ -154,15 +164,18 @@ impl Athena {
         let (status, response) = match sent {
             Ok(response) => (response.status(), response),
             Err(ureq::Error::Status(status, response)) => (status, response),
-            Err(ureq::Error::Transport(why)) => {
-                return Err(failed(ErrorClass::Retryable, why.kind().to_string()));
-            }
+            Err(ureq::Error::Transport(why)) => return Err(failed(why.kind().to_string())),
         };
-        let answer: Value = match serde_json::from_reader(response.into_reader()) {
-            Ok(answer) => answer,
-            Err(_) if status != 200 => Value::Null,
-            Err(why) => return Err(failed(ErrorClass::Retryable, why.to_string())),
-        };
+        match serde_json::from_reader(response.into_reader()) {
+            Ok(answer) => Ok((status, answer)),
+            Err(_) if status != 200 => Ok((status, Value::Null)),
+            Err(why) => Err(failed(why.to_string())),
+        }
+    }
+
+    fn attempt(&self, action: &str, request: &Value) -> WcolResult<Value> {
+        let failed = |class, why: String| WcolError::new(class, format!("{action}: {why}"));
+        let (status, answer) = self.send(action, request)?;
         if status == 200 {
             return Ok(answer);
         }
@@ -261,7 +274,7 @@ fn json_value(column_type: &str, value: &str) -> Option<Value> {
 }
 
 /// A name for one request that no other has.
-fn token() -> WcolResult<String> {
+pub fn token() -> WcolResult<String> {
     let mut bytes = [0; 32];
     (SystemRandom::new().fill(&mut bytes))
         .map_err(|_| WcolError::new(ErrorClass::Retryable, "no random bytes"))?;

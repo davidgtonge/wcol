@@ -5,7 +5,7 @@ use std::fmt;
 use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
-use crate::client::{has_user, Client, Headers, Patience, Refusal, Store};
+use crate::client::{has_user, Client, Headers, Method, Patience, Refusal, Store};
 
 /// Servers of the web, none of which is told who asks.
 pub struct Servers;
@@ -67,7 +67,7 @@ impl Store for Servers {
         Ok(address.0.clone())
     }
 
-    fn headers(&self, _: &Url, headers: Headers) -> Headers {
+    fn headers(&self, _: Method<'_>, _: &Url, headers: Headers) -> Headers {
         headers
     }
 

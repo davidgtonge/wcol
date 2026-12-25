@@ -148,6 +148,8 @@ fn writes_table(exec: &ExecutionPlan) -> bool {
 /// answer from the footer, its steps' before its last.
 pub struct JobRun {
     pub json: String,
+    /// The answer's columns.
+    pub columns: Vec<ResultColumn>,
     pub graphs: Vec<GraphRun>,
 }
 
@@ -364,7 +366,11 @@ pub fn run_job_on(
             json
         }
     };
-    Ok(JobRun { json, graphs })
+    Ok(JobRun {
+        json,
+        columns: columns.to_vec(),
+        graphs,
+    })
 }
 
 /// A JSON job's last graph, whose root gives the answer.

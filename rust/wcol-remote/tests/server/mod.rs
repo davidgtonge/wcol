@@ -17,6 +17,8 @@ pub struct Request {
     pub path: String,
     /// By their lowercase names.
     pub headers: BTreeMap<String, String>,
+    pub method: String,
+    pub body: Vec<u8>,
 }
 
 pub struct Reply {
@@ -92,13 +94,23 @@ fn request(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
     if reader.read_line(&mut line)? == 0 {
         return Ok(None);
     }
-    let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
-    let mut headers = BTreeMap::new();
+    let mut words = line.split(' ').map(str::to_owned);
+    let method = words.next().unwrap_or_default();
+    let path = words.next().unwrap_or_default();
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
     loop {
         line.clear();
         reader.read_line(&mut line)?;
         let Some((name, value)) = line.trim_end().split_once(": ") else {
-            return Ok(Some(Request { path, headers }));
+            let length = headers.get("content-length");
+            let mut body = vec![0; length.map_or(0, |length| length.parse().unwrap())];
+            reader.read_exact(&mut body)?;
+            return Ok(Some(Request {
+                path,
+                headers,
+                method,
+                body,
+            }));
         };
         headers.insert(name.to_ascii_lowercase(), value.to_owned());
     }

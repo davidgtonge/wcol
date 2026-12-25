@@ -8,15 +8,19 @@
 //!
 //! A [`Server`](server::Server) answers queries over HTTP: a bounded number at once ([`Turns`](wcol_remote::turns::Turns)),
 //! each over its tables as the catalog last named them ([`versions`]), the heavy ones in the
-//! background ([`background`]). What it does not answer it may hand to Athena ([`athena`]).
+//! background ([`background`]). What it does not answer it may hand to Athena ([`athena`]), whose own API
+//! it then answers too.
 
 pub mod athena;
 mod background;
 pub mod blocks;
 pub mod catalog;
+mod executions;
 mod kept;
 pub mod lake;
+mod output;
 mod prefetch;
+mod result_set;
 mod s3fifo;
 pub mod server;
 mod versions;

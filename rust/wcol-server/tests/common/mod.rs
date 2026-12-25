@@ -33,6 +33,10 @@ pub struct Lake {
     pub failures: Mutex<u32>,
     /// S3 requests answered: each path and its range.
     pub asked: Mutex<Vec<(String, Option<String>)>>,
+    /// What was written, by its path.
+    pub written: Mutex<BTreeMap<String, String>>,
+    /// Whether nothing may be written.
+    pub read_only: bool,
 }
 
 pub fn serve(lake: Arc<Lake>, on: &str) -> io::Result<SocketAddr> {
@@ -50,6 +54,7 @@ pub fn serve(lake: Arc<Lake>, on: &str) -> io::Result<SocketAddr> {
 }
 
 struct Request {
+    method: String,
     path: String,
     headers: BTreeMap<String, String>,
 }
@@ -58,6 +63,10 @@ fn connection(lake: &Lake, mut stream: TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let mut reader = BufReader::new(stream.try_clone()?);
     while let Some(request) = request(&mut reader)? {
+        if request.method == "PUT" {
+            write(lake, &request, &mut reader, &mut stream)?;
+            continue;
+        }
         match request.path.strip_prefix("/catalog/v1/") {
             Some(path) => catalog(lake, path, &request, &mut stream)?,
             None => object(lake, &request, &mut stream)?,
@@ -71,13 +80,19 @@ fn request(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
     if reader.read_line(&mut line)? == 0 {
         return Ok(None);
     }
-    let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+    let mut words = line.split(' ').map(str::to_owned);
+    let method = words.next().unwrap_or_default();
+    let path = words.next().unwrap_or_default();
     let mut headers = BTreeMap::new();
     loop {
         line.clear();
         reader.read_line(&mut line)?;
         let Some((name, value)) = line.trim_end().split_once(": ") else {
-            return Ok(Some(Request { path, headers }));
+            return Ok(Some(Request {
+                method,
+                path,
+                headers,
+            }));
         };
         headers.insert(name.to_ascii_lowercase(), value.to_owned());
     }
@@ -123,6 +138,25 @@ fn decoded(path: &str) -> String {
         bytes.extend(rest.as_bytes());
     }
     String::from_utf8(bytes).unwrap()
+}
+
+fn write(
+    lake: &Lake,
+    request: &Request,
+    from: &mut impl Read,
+    to: &mut TcpStream,
+) -> io::Result<()> {
+    let length: usize = request.headers["content-length"].parse().unwrap();
+    let mut body = vec![0; length];
+    from.read_exact(&mut body)?;
+    if lake.read_only {
+        return answer(to, 403, "", 0);
+    }
+    let path = format!("s3:/{}", decoded(&request.path));
+    let text = String::from_utf8(body).unwrap();
+    let mut written = lake.written.lock().unwrap();
+    written.insert(path, text);
+    answer(to, 200, "", 0)
 }
 
 fn object(lake: &Lake, request: &Request, to: &mut TcpStream) -> io::Result<()> {

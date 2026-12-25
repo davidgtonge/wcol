@@ -3,6 +3,7 @@
 //! - `POST /query`: the body is the SQL, the answer its JSON, and `server-timing` where its time
 //!   went. A failure is `{"error": why}`: 400 where the same query would fail again, 503 where it
 //!   may not, 500 for a fault of the engine.
+//! - `POST /`: Athena's API ([`athena_api`]), where there is an [`Athena`] beside it.
 //! - `GET /health`: `ok`, once queries are answered.
 //! - `GET /status`: how current each table is, and what was read.
 //!
@@ -19,7 +20,7 @@
 
 use std::io::Read;
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,8 +33,12 @@ use wcol_remote::turns::{Turn, Turns};
 
 use crate::athena::Athena;
 use crate::background;
+use crate::executions::Executions;
 use crate::lake::{Answer, Lake, Limits, Table};
+use crate::output::Workgroups;
 use crate::versions::Versions;
+
+mod athena_api;
 
 /// Each has a thread, and at most one query that runs or waits.
 const CONNECTIONS: Connections = Connections {
@@ -63,6 +68,9 @@ pub struct Settings {
     pub heavy: u64,
     /// How long a query waits for its turn.
     pub wait: Duration,
+    /// How long a request of Athena's API to start a query, or after one that runs, waits for its
+    /// end. Clients ask only every second or so, and hear at once of one that has ended by then.
+    pub hold: Duration,
     /// How often the catalog is asked for the tables' versions.
     pub refresh: Duration,
     /// How long after it last answered they still are read.
@@ -82,6 +90,9 @@ pub struct Server {
 /// Athena, and what has gone there.
 struct Beside {
     athena: Athena,
+    workgroups: Workgroups,
+    /// Started through its API.
+    executions: Executions,
     turns: Turns,
     /// Queries answered here.
     kept: AtomicU64,
@@ -94,6 +105,22 @@ enum Failed {
     /// No turn came in time.
     Crowded,
     Query(WcolError),
+}
+
+impl Failed {
+    fn reason(&self) -> &str {
+        match self {
+            Self::Crowded => "no turn was free",
+            Self::Query(why) => why.as_str(),
+        }
+    }
+
+    /// Print a fault of the engine, which Athena's answer would hide.
+    fn show_fault(&self) {
+        if matches!(self, Self::Query(why) if why.class() == ErrorClass::Bug) {
+            eprintln!("a fault of the engine: {}", self.reason());
+        }
+    }
 }
 
 impl From<WcolError> for Failed {
@@ -128,6 +155,8 @@ impl Server {
             settings,
             athena: athena.map(|athena| Beside {
                 athena,
+                workgroups: Workgroups::default(),
+                executions: Executions::default(),
                 turns: Turns::new(DELEGATED),
                 kept: AtomicU64::new(0),
                 delegated: AtomicU64::new(0),
@@ -157,25 +186,31 @@ impl Server {
         });
     }
 
-    fn handle(&self, request: Request<'_>) -> Reply {
+    fn handle(self: &Arc<Self>, request: Request<'_>) -> Reply {
         let path = request.target.split('?').next().unwrap_or_default();
+        if let (Method::Post, "/", Some(beside)) = (request.method, path, &self.athena) {
+            let target = request
+                .header("x-amz-target")
+                .unwrap_or_default()
+                .to_owned();
+            return match read(request.body) {
+                Ok(body) => self.athena_api(beside, &target, &body),
+                Err((status, why)) => failed(status, &why),
+            };
+        }
         match (request.method, path) {
-            (Method::Post, "/query") => self.query(request.body),
+            (Method::Post, "/query") => match read(request.body) {
+                Ok(sql) => self.query(&sql),
+                Err((status, why)) => failed(status, &why),
+            },
             (Method::Get, "/health") => Reply::Text(200, "ok".into()),
             (Method::Get, "/status") => self.status(),
             _ => failed(404, "POST /query, GET /health or GET /status"),
         }
     }
 
-    fn query(&self, body: &mut dyn Read) -> Reply {
-        let mut sql = String::new();
-        if let Err(why) = body.take(SQL_BYTES + 1).read_to_string(&mut sql) {
-            return failed(400, &format!("the query: {why}"));
-        }
-        if sql.len() as u64 > SQL_BYTES {
-            return failed(413, "the query is over 1 MiB");
-        }
-        let answered = self.answer(&sql);
+    fn query(&self, sql: &str) -> Reply {
+        let answered = self.answer(sql, &AtomicBool::new(false));
         match (answered, &self.athena) {
             (Ok((waited, answer)), beside) => {
                 let mut headers = vec![("server-timing", server_timing(waited, &answer))];
@@ -185,7 +220,7 @@ impl Server {
                 }
                 Reply::Json(200, headers, answer.json)
             }
-            (Err(why), Some(beside)) => self.delegate(beside, &sql, why),
+            (Err(why), Some(beside)) => self.delegate(beside, sql, why),
             (Err(Failed::Crowded), None) => crowded(Vec::new()),
             (Err(Failed::Query(why)), None) => failed(status_of(&why), why.as_str()),
         }
@@ -193,17 +228,10 @@ impl Server {
 
     /// Athena's answer to `sql`, which was not answered here, for `why`.
     fn delegate(&self, beside: &Beside, sql: &str, why: Failed) -> Reply {
-        let reason = match &why {
-            Failed::Crowded => "no turn was free",
-            Failed::Query(why) => why.as_str(),
-        };
-        if matches!(&why, Failed::Query(why) if why.class() == ErrorClass::Bug) {
-            // Athena's answer would hide it.
-            eprintln!("a fault of the engine: {reason}");
-        }
+        why.show_fault();
         let mut headers = vec![
             ("x-wcol-engine", "athena".into()),
-            ("x-wcol-reason", header_text(reason)),
+            ("x-wcol-reason", header_text(why.reason())),
         ];
         let Some(_turn) = beside.turns.wait_for(Duration::ZERO) else {
             return crowded(headers);
@@ -220,8 +248,8 @@ impl Server {
         }
     }
 
-    /// The answer to `sql`, and how long it waited for its turns.
-    fn answer(&self, sql: &str) -> Result<(Duration, Answer), Failed> {
+    /// The answer to `sql`, unless `stop` is set, and how long it waited for its turns.
+    fn answer(&self, sql: &str, stop: &AtomicBool) -> Result<(Duration, Answer), Failed> {
         let mut waited = Duration::ZERO;
         let turn = self.turn(&self.turns, &mut waited)?;
         // Its version is chosen now, not when it came.
@@ -233,13 +261,13 @@ impl Server {
         let planned = self.lake.plan(&versions, sql, self.settings.limits)?;
         let workers = self.settings.workers;
         if planned.scanned() <= self.settings.heavy {
-            return Ok((waited, planned.run(workers)?));
+            return Ok((waited, planned.run(workers, stop)?));
         }
         // Never hold a turn while waiting for a heavy one's: others could run in it.
         drop(turn);
         let _heavy = self.turn(&self.heavy, &mut waited)?;
         let _turn = self.turn(&self.turns, &mut waited)?;
-        let ran = background::run(|| planned.run(background::workers(workers)));
+        let ran = background::run(|| planned.run(background::workers(workers), stop));
         let answer = ran.map_err(|why| {
             let why = format!("run a heavy query at a low priority: {why}");
             WcolError::new(ErrorClass::Retryable, why)
@@ -279,6 +307,18 @@ impl Server {
             });
         }
         Reply::Json(200, Vec::new(), status.to_string())
+    }
+}
+
+/// A request's body, or the status and the reason that it is not read.
+fn read(body: &mut dyn Read) -> Result<String, (u16, String)> {
+    let mut text = String::new();
+    if let Err(why) = body.take(SQL_BYTES + 1).read_to_string(&mut text) {
+        return Err((400, format!("the query: {why}")));
+    }
+    match text.len() as u64 > SQL_BYTES {
+        true => Err((413, "the query is over 1 MiB".into())),
+        false => Ok(text),
     }
 }
 

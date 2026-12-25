@@ -10,6 +10,7 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use serde_json::{json, Value};
@@ -87,7 +88,7 @@ fn ask(lake: &Lake, sql: &str) -> Value {
     };
     let answer = (lake.locate(&hits))
         .and_then(|hits| lake.plan(&[hits], sql.into(), limits))
-        .and_then(|planned| planned.run(WORKERS))
+        .and_then(|planned| planned.run(WORKERS, &AtomicBool::new(false)))
         .expect(sql);
     let mut answer: Value = serde_json::from_str(&answer.json).expect("JSON");
     answer["rows"].take()

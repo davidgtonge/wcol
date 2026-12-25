@@ -11,7 +11,7 @@ use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::client::{Patience, Usage};
 use crate::s3::{Config, Object, S3};
-use crate::sign::{authorization, Credentials};
+use crate::sign::{authorization, body_hash, Asked, Credentials};
 use crate::web::{Address, Servers, Web};
 use crate::RemoteFile;
 
@@ -128,23 +128,59 @@ fn connections_are_opened_at_once() {
     assert_eq!(s3.usage(), once);
 }
 
-/// What arrives is what was signed: the server signs its headers again.
+/// That `request` is signed as it was sent, these headers of it among others: it is signed again.
+fn check_signed(request: &Request, wanted: &[&str]) {
+    assert_eq!(request.path, "/lake/day%3D1/a%20b.parquet");
+    let sent = request.header("authorization").unwrap();
+    let names = sent.split("SignedHeaders=").nth(1).unwrap();
+    let names = names.split(',').next().unwrap().split(';');
+    let headers: Vec<(&str, &str)> = names
+        .map(|name| (name, request.header(name).unwrap()))
+        .collect();
+    for name in ["host", "x-amz-date", "x-amz-security-token"]
+        .iter()
+        .chain(wanted)
+    {
+        assert!(headers.iter().any(|(signed, _)| signed == name), "{name}");
+    }
+    let time = request.header("x-amz-date").unwrap();
+    let asked = Asked {
+        method: &request.method,
+        path: &request.path,
+        body: &body_hash(&request.body),
+    };
+    let signed = authorization(&credentials(), "eu-west-1", time, &asked, &headers);
+    assert_eq!(sent, signed);
+}
+
+#[test]
+fn a_file_is_written_whole_and_again_where_that_may_help() {
+    let asked = AtomicU32::new(0);
+    let store = s3(true, move |request| {
+        check_signed(request, &["x-amz-acl", "x-amz-server-side-encryption"]);
+        assert_eq!((&*request.method, &*request.body), ("PUT", FILE));
+        Reply::status(match asked.fetch_add(1, Ordering::Relaxed) {
+            0 => 503,
+            _ => 200,
+        })
+    });
+    let headers = vec![
+        ("x-amz-server-side-encryption", "aws:kms".into()),
+        ("x-amz-acl", "bucket-owner-full-control".into()),
+    ];
+    store.put(&object(), FILE, headers).unwrap();
+
+    let store = s3(true, |_| Reply::status(403));
+    let (class, why) = failure(store.put(&object(), FILE, Vec::new()));
+    assert_eq!(class, ErrorClass::BadInput);
+    assert!(why.contains("access is denied"), "{why}");
+}
+
+/// What arrives is what was signed.
 #[test]
 fn a_request_is_signed_as_it_is_sent() {
     let s3 = s3(true, |request| {
-        assert_eq!(request.path, "/lake/day%3D1/a%20b.parquet");
-        let sent = request.header("authorization").unwrap();
-        let names = sent.split("SignedHeaders=").nth(1).unwrap();
-        let names = names.split(',').next().unwrap().split(';');
-        let headers: Vec<(&str, &str)> = names
-            .map(|name| (name, request.header(name).unwrap()))
-            .collect();
-        for name in ["host", "range", "x-amz-date", "x-amz-security-token"] {
-            assert!(headers.iter().any(|(signed, _)| *signed == name), "{name}");
-        }
-        let time = request.header("x-amz-date").unwrap();
-        let signed = authorization(&credentials(), "eu-west-1", time, &request.path, &headers);
-        assert_eq!(sent, signed);
+        check_signed(request, &["range"]);
         Reply::bytes(request, FILE, "\"1\"")
     });
     let (file, _) = RemoteFile::open(&s3, object(), 8).unwrap();
@@ -354,6 +390,8 @@ fn the_rest_of_an_answer_is_never_of_another_version() {
             _ => {
                 let mut heedless = Request {
                     path: request.path.clone(),
+                    method: request.method.clone(),
+                    body: Vec::new(),
                     headers: request.headers.clone(),
                 };
                 heedless.headers.remove("if-match");
@@ -457,6 +495,8 @@ fn a_file_that_changes_is_never_read_as_two_versions() {
         headers.remove("if-match");
         Request {
             path: request.path.clone(),
+            method: request.method.clone(),
+            body: Vec::new(),
             headers,
         }
     }

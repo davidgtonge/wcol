@@ -19,8 +19,8 @@ use wcol_plan::plan::job::{
     check_table_names, Dialect, IcebergName, Job, JobRequest, NamedObject, PlannerHints, Sql,
     TableLocation,
 };
-use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
-use wcol_plan::plan::{ExecutionPlan, TableFile};
+use wcol_plan::plan::job_plan::{answer_types, JobPlan, PlanRequest};
+use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 use wcol_remote::concurrent;
 use wcol_remote::s3::{Config, Object, S3};
 use wcol_remote::RemoteFile;
@@ -135,6 +135,8 @@ pub struct Times {
 pub struct Answer {
     /// As a job's caller gets it.
     pub json: String,
+    /// Its columns' types.
+    pub types: Vec<ResultType>,
     /// Data files that may hold rows the query keeps.
     pub files: usize,
     pub times: Times,
@@ -262,7 +264,8 @@ impl Lake {
     }
 
     /// Run `exec`, a graph over `files` and then `tables`, fetching ahead what its scans may read,
-    /// for a query that `started` then.
+    /// for a query that `started` then, until `stop` is set: at its time limit it is, here.
+    #[expect(clippy::too_many_arguments, reason = "all of them one query's")]
     fn run(
         &self,
         exec: &ExecutionPlan,
@@ -271,6 +274,7 @@ impl Lake {
         limits: Limits,
         workers: usize,
         started: Instant,
+        stop: &AtomicBool,
     ) -> WcolResult<GraphRun> {
         let sources: Vec<Source> = files.iter().map(|file| Source::Remote(file)).collect();
         let threads = Threads {
@@ -283,9 +287,13 @@ impl Lake {
             let blocks = request.blocks.clone();
             !self.blocks.has(&files[request.source].sized, blocks)
         });
-        let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let (next, done, late) = (
+            AtomicUsize::new(0),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+        );
         let prefetch = || {
-            while !stop.load(Ordering::Relaxed) {
+            while !done.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
                 let Some(request) = requests.get(next.fetch_add(1, Ordering::Relaxed)) else {
                     break;
                 };
@@ -302,19 +310,19 @@ impl Lake {
             }
             let (running, ended) = channel::<()>();
             if let Some(time) = limits.time {
-                let (stop, left) = (&stop, time.saturating_sub(started.elapsed()));
+                let (late, left) = (&late, time.saturating_sub(started.elapsed()));
                 scope.spawn(move || {
                     if ended.recv_timeout(left) == Err(RecvTimeoutError::Timeout) {
+                        late.store(true, Ordering::Relaxed);
                         stop.store(true, Ordering::Relaxed);
                     }
                 });
             }
-            let ran =
-                run_graph_until_stopped(&sources, exec, threads, limits.memory, tables, &stop);
+            let ran = run_graph_until_stopped(&sources, exec, threads, limits.memory, tables, stop);
             drop(running);
-            let stopped = stop.swap(true, Ordering::Relaxed);
+            done.store(true, Ordering::Relaxed);
             ran.map_err(|why| match limits.time {
-                Some(time) if stopped => {
+                Some(time) if late.load(Ordering::Relaxed) => {
                     let why = format!("stopped at its time limit of {} s", time.as_secs_f64());
                     WcolError::new(ErrorClass::Refused, why)
                 }
@@ -393,17 +401,26 @@ impl Planned<'_> {
         prefetch::scanned(exec, self.files.len())
     }
 
-    /// Run it on `workers`.
-    pub fn run(&self, workers: usize) -> WcolResult<Answer> {
+    /// Run it on `workers`, until `stop` is set.
+    pub fn run(&self, workers: usize, stop: &AtomicBool) -> WcolResult<Answer> {
         let started = Instant::now();
         let ran = run_job_on(&self.request, &self.job, |exec, tables| {
-            (self.lake).run(exec, &self.files, tables, self.limits, workers, started)
+            (self.lake).run(
+                exec,
+                &self.files,
+                tables,
+                self.limits,
+                workers,
+                started,
+                stop,
+            )
         })?;
         Ok(Answer {
             json: match self.request.job.dialect {
                 Dialect::DuckDb => ran.json,
                 Dialect::Trino => in_lower_case(&ran.json)?,
             },
+            types: answer_types(&self.request, &ran.columns)?,
             files: self.files.len(),
             times: Times {
                 metadata: self.metadata,

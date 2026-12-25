@@ -4,7 +4,7 @@
 mod common;
 mod warehouse;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,7 +26,9 @@ fn answer_on(lake: &Lake, tables: &[Table], sql: Sql, workers: usize) -> WcolRes
         time: None,
     };
     let tables = (tables.iter().map(|table| lake.locate(table))).collect::<WcolResult<Vec<_>>>()?;
-    let answer = lake.plan(&tables, sql, limits)?.run(workers)?;
+    let answer = lake
+        .plan(&tables, sql, limits)?
+        .run(workers, &AtomicBool::new(false))?;
     Ok(serde_json::from_str(&answer.json).unwrap())
 }
 

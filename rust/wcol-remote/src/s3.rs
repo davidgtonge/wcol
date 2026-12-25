@@ -6,10 +6,10 @@ use std::time::SystemTime;
 use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
-use crate::client::{Client, Headers, Patience, Refusal, Store};
-use crate::sign::{amz_time, authorization, EMPTY_SHA256};
+use crate::client::{Client, Method, Patience, Refusal, Store};
+use crate::sign::{amz_time, authorization, body_hash, Asked};
 
-pub use crate::client::Usage;
+pub use crate::client::{Headers, Usage};
 pub use crate::sign::Credentials;
 
 /// Where S3 is, and who asks. Without credentials requests are not signed, as public buckets
@@ -35,6 +35,11 @@ impl S3 {
     /// Asks for at most `at_once` things at a time, and keeps as many connections open.
     pub fn new(config: Config, at_once: usize) -> Self {
         Self::with(config, at_once, Patience::default())
+    }
+
+    /// Have `object` hold `bytes`, as `headers` say, such as how it is encrypted: lowercase names.
+    pub fn put(&self, object: &Object, bytes: &[u8], headers: Headers) -> WcolResult<()> {
+        self.write(object, bytes, headers)
     }
 }
 
@@ -87,19 +92,29 @@ impl Store for Config {
         })
     }
 
-    fn headers(&self, url: &Url, mut headers: Headers) -> Headers {
+    fn headers(&self, method: Method<'_>, url: &Url, mut headers: Headers) -> Headers {
         let Some(credentials) = &self.credentials else {
             return headers;
         };
         let time = amz_time(SystemTime::now());
         let token = credentials.session_token.clone();
-        headers.push(("x-amz-content-sha256", EMPTY_SHA256.into()));
+        let (method, body) = match method {
+            Method::Get => ("GET", body_hash(&[])),
+            Method::Put(bytes) => ("PUT", body_hash(bytes)),
+        };
+        headers.push(("x-amz-content-sha256", body.clone()));
         headers.push(("x-amz-date", time.clone()));
         headers.extend(token.map(|token| ("x-amz-security-token", token)));
+        headers.sort_by_key(|(name, _)| *name);
         let signed: Vec<(&str, &str)> = (headers.iter())
             .map(|(name, value)| (*name, value.as_str()))
             .collect();
-        let signed = authorization(credentials, &self.region, &time, url.path(), &signed);
+        let asked = Asked {
+            method,
+            path: url.path(),
+            body: &body,
+        };
+        let signed = authorization(credentials, &self.region, &time, &asked, &signed);
         headers.push(("authorization", signed));
         headers
     }

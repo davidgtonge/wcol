@@ -30,6 +30,7 @@ const SETTINGS: Settings = Settings {
     workers: 2,
     heavy: 1 << 30,
     wait: Duration::from_secs(20),
+    hold: Duration::from_secs(2),
     refresh: Duration::from_millis(20),
     stale: Duration::from_secs(20),
 };
@@ -418,6 +419,207 @@ fn reads_athenas_pages_up_to_the_row_cap() {
         assert_eq!(body["rows"], json!(numbers));
         assert_eq!(body["truncated"] == true, truncated, "{count}");
     }
+}
+
+/// Athena's `operation` of the server, as its clients ask: the status and the answer.
+fn call(address: &str, operation: &str, request: Value) -> (u16, Value) {
+    let sent = ureq::post(&format!("{address}/"))
+        .set("Content-Type", "application/x-amz-json-1.1")
+        .set("X-Amz-Target", &format!("AmazonAthena.{operation}"))
+        .send_string(&request.to_string());
+    let got = got(sent);
+    (got.status, got.body)
+}
+
+fn token(of: &str) -> String {
+    format!("{of:-<32}")
+}
+
+fn request(sql: &str, token_of: &str) -> Value {
+    json!({
+        "QueryString": sql,
+        "ClientRequestToken": token(token_of),
+        "QueryExecutionContext": { "Database": "db" },
+    })
+}
+
+/// The name of the query that `sql` starts, whose request has its own token.
+fn begin(address: &str, sql: &str, token_of: &str) -> String {
+    let (status, body) = call(address, "StartQueryExecution", request(sql, token_of));
+    assert_eq!(status, 200, "{body}");
+    body["QueryExecutionId"].as_str().unwrap().into()
+}
+
+fn named(id: &str) -> Value {
+    json!({ "QueryExecutionId": id })
+}
+
+/// Query `id` as it is described once it has ended.
+fn finished(address: &str, id: &str) -> Value {
+    let started = Instant::now();
+    loop {
+        let (status, body) = call(address, "GetQueryExecution", named(id));
+        assert_eq!(status, 200, "{body}");
+        let state = &body["QueryExecution"]["Status"]["State"];
+        if state != "RUNNING" && state != "QUEUED" {
+            return body["QueryExecution"].clone();
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "{body}");
+    }
+}
+
+fn cells(answer: &Value) -> Vec<Vec<Value>> {
+    let rows = answer["ResultSet"]["Rows"].as_array().unwrap();
+    let cell = |cell: &Value| cell["VarCharValue"].clone();
+    (rows.iter())
+        .map(|row| row["Data"].as_array().unwrap().iter().map(cell).collect())
+        .collect()
+}
+
+#[test]
+fn answers_athenas_clients() {
+    let served = Arc::new(warehouse());
+    let athena = Arc::new(common::athena::Athena::default());
+    let address = start_beside(&served, SETTINGS, Some(&athena));
+    let sql = "SELECT country, COUNT(*) AS n, AVG(id) AS mean FROM events
+               WHERE id IN (299, 300) GROUP BY 1 ORDER BY 1";
+    let id = begin(&address, sql, "a");
+    let described = finished(&address, &id);
+    let output = format!("s3://results/{id}.csv");
+    assert_eq!(described["Status"]["State"], "SUCCEEDED", "{described}");
+    assert_eq!(described["ResultConfiguration"]["OutputLocation"], output);
+    assert_eq!(described["Query"], sql);
+
+    let (status, answer) = call(&address, "GetQueryResults", named(&id));
+    assert_eq!(status, 200, "{answer}");
+    let columns = &answer["ResultSet"]["ResultSetMetadata"]["ColumnInfo"];
+    let types = columns.as_array().unwrap().iter();
+    let types: Vec<&Value> = types.map(|column| &column["Type"]).collect();
+    assert_eq!(types, ["varchar", "bigint", "double"]);
+    let rows = [
+        [json!("country"), json!("n"), json!("mean")],
+        [json!("GB"), json!("1"), json!("300.0")],
+        [Value::Null, json!("1"), json!("299.0")],
+    ];
+    assert_eq!(cells(&answer), rows);
+    let csv = "\"country\",\"n\",\"mean\"\n\"GB\",\"1\",\"300.0\"\n,\"1\",\"299.0\"\n";
+    assert_eq!(served.written.lock().unwrap()[&output], csv);
+
+    // Its client did not hear the first answer, and asks again.
+    assert_eq!(begin(&address, sql, "a"), id);
+    let ids = json!({ "QueryExecutionIds": [id, "nope"] });
+    let (_, batch) = call(&address, "BatchGetQueryExecution", ids);
+    assert_eq!(batch["QueryExecutions"][0]["QueryExecutionId"], id);
+    assert_eq!(
+        batch["UnprocessedQueryExecutionIds"],
+        json!([named("nope")])
+    );
+    assert_eq!(call(&address, "StopQueryExecution", named(&id)).0, 200);
+    assert_eq!(finished(&address, &id)["Status"]["State"], "SUCCEEDED");
+
+    // None of it was Athena's, and what is not about a query is.
+    assert!(athena.started.lock().unwrap().is_empty());
+    let (_, listed) = call(&address, "ListDatabases", json!({}));
+    assert_eq!(listed["DatabaseList"][0]["Name"], "db");
+    let (status, _) = call(&address, "GetQueryExecution", named("nope"));
+    assert_eq!(status, 400);
+}
+
+/// Its clients hear of a query in Athena by Athena's own name for it.
+#[test]
+fn athenas_clients_reach_athena_with_what_is_not_answered_here() {
+    let athena = Arc::new(common::athena::Athena::default());
+    let halves = "SELECT id / 2 AS half FROM events WHERE id = 105";
+    let says = || Says::Rows(vec![("half", "bigint")], vec![some(&["52"])]);
+    let mut answers = athena.answers.lock().unwrap();
+    answers.insert(halves.into(), says());
+    answers.insert(COUNT.into(), says());
+    drop(answers);
+    let address = start_beside(&Arc::new(warehouse()), SETTINGS, Some(&athena));
+    assert_eq!(begin(&address, halves, "a"), "0");
+    assert_eq!(finished(&address, "0")["Status"]["State"], "SUCCEEDED");
+    let (_, answer) = call(&address, "GetQueryResults", named("0"));
+    assert_eq!(cells(&answer), [["half"], ["52"]]);
+
+    // A query of ours, but for one thing each.
+    for (at, (key, value)) in [
+        ("ExecutionParameters", json!(["1"])),
+        ("QueryExecutionContext", json!({ "Database": "other" })),
+        (
+            "QueryExecutionContext",
+            json!({ "Database": "db", "Catalog": "theirs" }),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut request = request(COUNT, &format!("b{at}"));
+        request[key] = value;
+        *athena.any_database.lock().unwrap() = true;
+        let (_, body) = call(&address, "StartQueryExecution", request);
+        assert_eq!(body["QueryExecutionId"], (at + 1).to_string());
+    }
+}
+
+/// An answer that cannot be left in S3 is none: some clients read it there alone.
+#[test]
+fn athena_answers_where_nothing_may_be_written() {
+    let served = Arc::new(common::Lake {
+        read_only: true,
+        ..warehouse()
+    });
+    let athena = Arc::new(common::athena::Athena::default());
+    let says = Says::Rows(vec![("_col0", "bigint")], vec![some(&["299"])]);
+    athena.answers.lock().unwrap().insert(COUNT.into(), says);
+    let address = start_beside(&served, SETTINGS, Some(&athena));
+    assert_eq!(begin(&address, COUNT, "a"), "0");
+
+    // Where Athena keeps answers itself, nothing is written.
+    let managed = json!({ "ManagedQueryResultsConfiguration": { "Enabled": true } });
+    let athena = Arc::new(common::athena::Athena::default());
+    *athena.workgroup.lock().unwrap() = Some(managed);
+    let address = start_beside(&served, SETTINGS, Some(&athena));
+    let id = begin(&address, COUNT, "a");
+    let described = finished(&address, &id);
+    assert!(described["ResultConfiguration"].is_null(), "{described}");
+    assert!(athena.started.lock().unwrap().is_empty());
+}
+
+/// A query whose client has gone on to ask after it by our name, when it goes to Athena or stops.
+#[test]
+fn a_long_query_is_stopped_or_goes_on_in_athena() {
+    let served = || {
+        Arc::new(common::Lake {
+            latency: Duration::from_millis(400),
+            ..warehouse()
+        })
+    };
+    let athena = Arc::new(common::athena::Athena::default());
+    let says = Says::Rows(vec![("_col0", "bigint")], vec![some(&["1"])]);
+    athena.answers.lock().unwrap().insert(SUM.into(), says);
+    let mut settings = Settings {
+        hold: Duration::from_millis(50),
+        ..SETTINGS
+    };
+    settings.limits.time = Some(Duration::from_millis(200));
+    let address = start_beside(&served(), settings, Some(&athena));
+
+    let stopped = begin(&address, SUM, "a");
+    let (status, early) = call(&address, "GetQueryResults", named(&stopped));
+    assert_eq!(status, 400, "{early}");
+    assert_eq!(call(&address, "StopQueryExecution", named(&stopped)).0, 200);
+    assert_eq!(finished(&address, &stopped)["Status"]["State"], "CANCELLED");
+
+    // Another server, whose cache has nothing of the first query's.
+    let address = start_beside(&served(), settings, Some(&athena));
+    let id = begin(&address, SUM, "b");
+    assert!(id.len() == 36, "{id}");
+    let described = finished(&address, &id);
+    assert_eq!(described["QueryExecutionId"], id);
+    assert_eq!(described["Status"]["State"], "SUCCEEDED");
+    let (_, answer) = call(&address, "GetQueryResults", named(&id));
+    assert_eq!(cells(&answer), [["_col0"], ["1"]]);
+    assert_eq!(athena.started.lock().unwrap().len(), 1);
 }
 
 /// Of another dialect, or of a name that is another table in Athena, a query would have either's

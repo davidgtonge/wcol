@@ -28,6 +28,7 @@
 use std::env;
 use std::net::TcpListener;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 
@@ -56,6 +57,8 @@ const HEAVY: u64 = 128 << 20;
 const TIME_LIMIT: Duration = Duration::from_secs(30);
 /// Longer than a crowd of the queries this is for takes, and well under a client's patience.
 const WAIT: Duration = Duration::from_secs(5);
+/// Well under a client's patience with one request.
+const HOLD: Duration = Duration::from_secs(2);
 const REFRESH: Duration = Duration::from_secs(5);
 /// Rather an answer a minute old than none while a catalog restarts.
 const STALE: Duration = Duration::from_secs(60);
@@ -116,6 +119,7 @@ fn run() -> Result<(), String> {
                 workers: args.workers,
                 heavy,
                 wait: WAIT,
+                hold: HOLD,
                 refresh: REFRESH,
                 stale: STALE,
             };
@@ -144,7 +148,7 @@ fn one(
         .map_err(|why| why.to_string())?;
     let catalog = started.elapsed();
     let answer = (lake.plan(&tables, sql, limits))
-        .and_then(|planned| planned.run(workers))
+        .and_then(|planned| planned.run(workers, &AtomicBool::new(false)))
         .map_err(|why| why.to_string())?;
     println!("{}", answer.json);
     let ms = |time: Duration| time.as_secs_f64() * 1000.0;

@@ -32,7 +32,21 @@ pub struct Request<'a> {
     pub method: Method,
     /// Path and query, as sent.
     pub target: String,
+    /// Names, in the case they were sent in, and values.
+    pub headers: Vec<(String, String)>,
     pub body: &'a mut dyn Read,
+}
+
+impl Request<'_> {
+    /// The value of the header `name`, in any case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        find(&self.headers, name)
+    }
+}
+
+fn find<'h>(headers: &'h [(String, String)], name: &str) -> Option<&'h str> {
+    let mut named = (headers.iter()).filter(|(other, _)| other.eq_ignore_ascii_case(name));
+    named.next().map(|(_, value)| value.as_str())
 }
 
 pub enum Reply {
@@ -107,6 +121,7 @@ fn connection(
             let reply = handler(Request {
                 method: head.method,
                 target: head.target,
+                headers: head.headers,
                 body: &mut *body,
             });
             // The next request starts after this body, whatever the handler read.
@@ -125,6 +140,7 @@ fn connection(
 struct Head {
     method: Method,
     target: String,
+    headers: Vec<(String, String)>,
     length: u64,
     chunked: bool,
     close: bool,
@@ -139,13 +155,13 @@ impl Head {
             httparse::Status::Complete(_) => {}
             httparse::Status::Partial => return Err(invalid("incomplete request head")),
         }
-        let header = |name: &str| {
-            request
-                .headers
-                .iter()
-                .find(|h| h.name.eq_ignore_ascii_case(name))
-                .map(|h| String::from_utf8_lossy(h.value).trim().to_ascii_lowercase())
-        };
+        let headers: Vec<(String, String)> = (request.headers.iter())
+            .map(|header| {
+                let value = String::from_utf8_lossy(header.value);
+                (header.name.to_owned(), value.trim().to_owned())
+            })
+            .collect();
+        let header = |name: &str| find(&headers, name).map(str::to_ascii_lowercase);
         Ok(Self {
             method: match request.method {
                 Some("GET") => Method::Get,
@@ -163,6 +179,7 @@ impl Head {
             chunked: header("transfer-encoding").is_some_and(|v| v.contains("chunked")),
             close: header("connection").is_some_and(|v| v == "close"),
             expect_continue: header("expect").is_some_and(|v| v == "100-continue"),
+            headers,
         })
     }
 }

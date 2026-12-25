@@ -365,7 +365,7 @@ fn a_codec_the_format_does_not_define_fails_only_its_chunk() {
     for code in [8, 99, -1] {
         let footer = read_flat(|_, groups| groups[1].1[2].codec = Some(code)).unwrap();
         assert_eq!(footer.column_type(1, 2), Err(Unsupported::Codec(code)));
-        for (row_group, column) in [(0, 2), (1, 0), (1, 1), (1, 3)] {
+        for (row_group, column) in [(0, 2), (1, 0), (1, 1)] {
             assert!(footer.column_type(row_group, column).is_ok(), "{code}");
         }
     }

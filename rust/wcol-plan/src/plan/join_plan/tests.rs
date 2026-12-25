@@ -270,7 +270,11 @@ fn a_join_that_keeps_left_rows_builds_its_right_side() {
         let [build, probe] = &program.sides;
         assert!(build.iter().all(|column| column.to >= width), "{sql}");
         assert!(probe.iter().all(|column| column.to < width), "{sql}");
-        let residual: Vec<u32> = program.residual.iter().map(Predicate::column).collect();
+        let residual: Vec<u32> = program
+            .residual
+            .iter()
+            .filter_map(Predicate::column)
+            .collect();
         let left_alone = residual.contains(&3);
         assert_eq!(residual.len(), 1 + usize::from(left_alone), "{sql}");
         assert_eq!(left_alone, kind != JoinKind::Semi, "{sql}");
@@ -282,7 +286,7 @@ fn a_join_that_keeps_left_rows_builds_its_right_side() {
             .collect();
         assert!(filters
             .iter()
-            .any(|filter| filter.iter().any(|p| p.column() == 2)));
+            .any(|filter| filter.iter().any(|p| p.column() == Some(2))));
         // `id` holds no NULL, but on the right of a LEFT JOIN.
         let nullable = |id: u32| program.catalog[id as usize].may_be_null();
         assert!(!nullable(0), "{sql}");

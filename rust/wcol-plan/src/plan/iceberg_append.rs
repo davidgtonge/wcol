@@ -361,7 +361,7 @@ fn head_step(step: &Value, loaded: &Loaded) -> WcolResult<Value> {
     let target = target_of(step)?;
     unchanged(&target, loaded)?;
     let head = loaded.head().map_err(classed)?;
-    Ok(json!({ "committed": false, "manifestList": head.manifest_list, "state": head.state() }))
+    Ok(json!({ "committed": false, "manifestList": head.manifest_list(), "state": head.state() }))
 }
 
 fn commit_step(step: &Value, rest: &[&[u8]]) -> WcolResult<(Value, Vec<u8>)> {

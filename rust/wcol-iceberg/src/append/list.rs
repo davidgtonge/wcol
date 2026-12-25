@@ -206,7 +206,7 @@ pub fn manifest_list(
         key_metadata: None,
         first_row_id: None,
     }];
-    match (head.parent, base) {
+    match (&head.parent, base) {
         (None, None) => {}
         (Some(_), Some(base)) => for_each_record(base, &listed::ALL, &mut room, |record| {
             let entry = entry(record)?;
@@ -240,7 +240,7 @@ pub fn manifest_list(
         ("sequence-number", sequence_number.to_string()),
         ("format-version", target.format_version.to_string()),
     ];
-    if let Some(parent) = head.parent {
+    if let Some(parent) = head.parent_id() {
         metadata.push(("parent-snapshot-id", parent.to_string()));
     }
     if let Some(rows) = row_ids {

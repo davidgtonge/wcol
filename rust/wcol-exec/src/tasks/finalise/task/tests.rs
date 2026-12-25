@@ -7,7 +7,7 @@ use wcol_aggregate::frame::Origin;
 use wcol_aggregate::Reducer;
 
 use super::{config, task_bytes, Merge};
-use crate::stream_pool::StreamPoolSession;
+use crate::stream_pool::{StreamPoolSession, STEP_PROGRESS, STEP_SPILL_EXEC};
 use crate::tasks::finalise::tail::{Sees, Tail};
 use crate::tasks::finalise::values::{self, FinalValues, GroupOrder};
 use crate::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
@@ -16,9 +16,9 @@ use crate::tasks::reduce::{frames, schema};
 use crate::tasks::row_sink::SINK_BYTES;
 use crate::testutil::wcs_frames;
 use crate::testutil::{
-    agg, assert_golden, catalog, drive_pool_growing, open_pool, run_pool, scan, scans, stream_of,
-    Query, SpillHost, BATCH_ROWS, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES,
-    URL, USER,
+    agg, assert_golden, catalog, drive_pool_growing, drive_pool_watched, open_pool, run_pool, scan,
+    scans, stream_of, Query, SpillHost, BATCH_ROWS, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE,
+    REGION, SLOT_BYTES, URL, USER,
 };
 use crate::transport::port_budget::Slots;
 use wcol_aggregate::stream::{FrameKind, HEADER_BYTES};
@@ -825,6 +825,34 @@ fn past_the_table() -> (FinaliseProgram, Vec<Vec<u8>>) {
         p,
         (0..INPUTS).map(|i| scan(q, 100 * i, 20, 1 << 30)).collect(),
     )
+}
+
+/// What both hosts rely on: a merging finaliser's step tells its host of an operation exactly
+/// when one waits, also when the step ends on its work limit as the reducer asks for it.
+#[test]
+fn a_merging_finaliser_tells_its_host_of_a_spill_op_in_the_step_that_asks() {
+    let (p, inputs) = past_the_table();
+    let session = open_pool(
+        RunParts::Equal(RUN_PART_BYTES),
+        &encode_finalise_program(&p),
+        inputs.len(),
+    )
+    .unwrap();
+    let mut host = SpillHost::default();
+    // The steps that did work and asked: each ended on its limit.
+    let mut limits = 0;
+    let watch = |status: u32, s: &StreamPoolSession| {
+        let (told, op) = (status & STEP_SPILL_EXEC != 0, s.spill_op());
+        assert_eq!(told, op != 0, "a step tells its host of the operation {op}");
+        limits += usize::from(told && status & STEP_PROGRESS != 0);
+    };
+    // One unit of work a step, so every operation is asked for on a step's limit.
+    let (rows, _) =
+        drive_pool_watched(session, &inputs, |s| host.serve(s), |_| true, 1, watch).unwrap();
+    assert!(limits > 0 && host.reads > 0, "it spilled on a step's limit");
+    let mut host = SpillHost::default();
+    let whole = v2_rows_of(&p, &inputs, |s| host.serve(s)).unwrap();
+    assert_eq!(sorted_cells(&rows), sorted_cells(&whole));
 }
 
 #[test]

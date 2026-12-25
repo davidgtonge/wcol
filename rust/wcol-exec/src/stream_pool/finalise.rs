@@ -11,7 +11,7 @@ use crate::tasks::row_sink::RowSink;
 use crate::transport::ports::{End, InPort, OutPort, Wrote};
 
 /// Step the finaliser until it waits on the host: for input, room in port 0's slot, a growth
-/// or a spill operation. Returns the work done and whether it stopped for the last two.
+/// or a spill operation. Returns the work done and whether it waits for the last two.
 pub(super) fn step_ports(
     inputs: &mut [InPort],
     outputs: &mut [OutPort],
@@ -31,7 +31,7 @@ pub(super) fn step_ports(
         FinaliseAction::Finished => Ok(false),
     });
     // The rows written so far go when the step ends.
-    (work, spill)
+    (work, spill || f.reducer_waits())
 }
 
 /// The next bytes, or end, of an input port, as the finaliser's input reads them: whether

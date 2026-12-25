@@ -49,7 +49,16 @@ impl FinaliseTask {
                     None => Ok(true),
                 };
                 return Ok(match m.reduce.step(keep)? {
-                    ReduceAction::Progress | ReduceAction::Finished => FinaliseAction::Progress,
+                    ReduceAction::Progress => {
+                        // A frame's rows now wait in the tail. The reducer goes on to what it
+                        // needs next before they are written, so a run read it asks its host
+                        // for is under way while they go to port 0 ([`Self::reducer_waits`]).
+                        if self.tail.sink.pending_port().is_some() {
+                            m.reduce.step(refuse)?;
+                        }
+                        FinaliseAction::Progress
+                    }
+                    ReduceAction::Finished => FinaliseAction::Progress,
                     ReduceAction::Input => FinaliseAction::Input,
                     // The tail holds no rows here, so a frame is refused only while its values
                     // wait for room for the groups they hold: on the host, as a spill op is.
@@ -83,6 +92,12 @@ impl FinaliseTask {
         Ok(FinaliseAction::Progress)
     }
 
+    /// Whether a merge's reducer waits on an operation of its spill. It may have asked as a step
+    /// ended short of [`FinaliseAction::Host`]: on its work limit, or on room in port 0.
+    pub(crate) fn reducer_waits(&self) -> bool {
+        matches!(&self.input, Input::Merge(m) if m.reduce.spill.op_code() != 0)
+    }
+
     /// The host has answered the growth the task waited on, or run its spill's operation.
     pub(crate) fn complete(&mut self, ok: bool) -> WcolResult<()> {
         match &mut self.input {
@@ -92,4 +107,9 @@ impl FinaliseTask {
             Input::Stream(_) => Err(WcolError::from("spill on a session that does not spill")),
         }
     }
+}
+
+/// The tail holds rows, so the reducer's next frame waits: [`Merge::offer`] would refuse it.
+fn refuse(_: &mut OutputFrame) -> WcolResult<bool> {
+    Ok(false)
 }

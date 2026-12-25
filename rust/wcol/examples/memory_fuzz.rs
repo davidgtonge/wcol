@@ -127,11 +127,15 @@ fn stop_past_the_cap() {
 fn check(rng: &mut Rng, table: &Table, sql: &str) -> Result<Tally, String> {
     let file = table.parquet(rng)?;
     let footer = jobs::footer(&file);
-    let run = |nodes, batch_rows, executor, budget| {
-        answer(&file, &footer, sql, nodes, batch_rows, executor, budget)
-    };
+    let run = |set_up| answer(&file, &footer, sql, set_up);
     let mut tally = Tally::default();
-    let first = match run(1, 32_768, Executor::Single(Order::Tiers), None) {
+    let unbudgeted = SetUp {
+        nodes: 1,
+        batch_rows: 32_768,
+        executor: Executor::Single(Order::Tiers),
+        budget: None,
+    };
+    let first = match run(unbudgeted) {
         Ok(first) => first,
         // Past a limit of WCOL's, such as the longest key: refused whatever its memory.
         Err(err) if err.class() == ErrorClass::Refused => {
@@ -154,7 +158,13 @@ fn check(rng: &mut Rng, table: &Table, sql: &str) -> Result<Tally, String> {
         loop {
             let at =
                 format!("{budget} budget, {nodes} nodes, {batch_rows} batch rows, {executor:?}");
-            match run(nodes, batch_rows, executor, Some(budget)) {
+            let set_up = SetUp {
+                nodes,
+                batch_rows,
+                executor,
+                budget: Some(budget),
+            };
+            match run(set_up) {
                 Ok(ran) => {
                     ran.within(Some(budget)).map_err(|why| failed(&at, why))?;
                     if ran.json != first.json && !jobs::same_answer(&ran.json, &first.json, false) {
@@ -171,8 +181,11 @@ fn check(rng: &mut Rng, table: &Table, sql: &str) -> Result<Tally, String> {
                     // Refused without a budget too: a limit only this plan's tasks meet.
                     ErrorClass::Refused
                         if budget >= most
-                            && run(nodes, batch_rows, executor, None)
-                                .is_err_and(|err| err.class() == ErrorClass::Refused) =>
+                            && run(SetUp {
+                                budget: None,
+                                ..set_up
+                            })
+                            .is_err_and(|err| err.class() == ErrorClass::Refused) =>
                     {
                         tally.unsupported += 1;
                         break;
@@ -229,15 +242,22 @@ impl Ran {
     }
 }
 
-fn answer(
-    file: &[u8],
-    footer: &Arc<Plan>,
-    sql: &str,
+/// How a run is set up.
+#[derive(Clone, Copy)]
+struct SetUp {
     nodes: u32,
     batch_rows: u32,
     executor: Executor,
     budget: Option<u64>,
-) -> WcolResult<Ran> {
+}
+
+fn answer(file: &[u8], footer: &Arc<Plan>, sql: &str, set_up: SetUp) -> WcolResult<Ran> {
+    let SetUp {
+        nodes,
+        batch_rows,
+        executor,
+        budget,
+    } = set_up;
     let job = json_job(
         &[NativeTable::one("t")],
         sql,

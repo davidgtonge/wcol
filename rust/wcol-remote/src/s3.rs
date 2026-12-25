@@ -9,7 +9,6 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use crate::client::{Client, Headers, Patience, Refusal, Store};
 use crate::sign::{amz_time, authorization, EMPTY_SHA256};
 
-pub use crate::client::Usage;
 pub use crate::sign::Credentials;
 
 /// Where S3 is, and who asks. Without credentials requests are not signed, as public buckets
@@ -122,7 +121,7 @@ impl Store for Config {
 }
 
 /// `text` as the path of a signed request writes it: all but unreserved characters and `/`.
-pub fn encoded(text: &str) -> String {
+fn encoded(text: &str) -> String {
     let mut path = String::with_capacity(text.len());
     for byte in text.bytes() {
         match byte {

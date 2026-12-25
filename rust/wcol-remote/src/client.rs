@@ -15,7 +15,6 @@ use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::addresses::Addresses;
-use crate::concurrent;
 use crate::ticks::{is_tick, Ticks};
 use crate::traffic::{Next, Open, Progress, Traffic};
 use crate::turns::Turns;
@@ -84,7 +83,7 @@ impl Add for Usage {
 
 /// One version of a file: its size, and what its store calls it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Version {
+pub(crate) struct Version {
     pub size: u64,
     stamp: Option<Stamp>,
 }
@@ -134,20 +133,16 @@ impl Default for Patience {
 /// The part of a file to read.
 #[derive(Clone, Copy)]
 enum Part {
-    Whole,
     /// At least one byte, from `offset`.
-    Range {
-        offset: u64,
-        length: u64,
-    },
+    Range { offset: u64, length: u64 },
     /// Its last bytes, or all of it if it has fewer.
     Last(u64),
 }
 
 /// An answer that gives what was asked for.
 struct Answer<'a> {
-    /// Of the file, if the answer is a part of it.
-    version: Option<Version>,
+    /// Of the file.
+    version: Version,
     body: Body<'a>,
 }
 
@@ -219,32 +214,7 @@ impl<S: Store> Client<S> {
         self.traffic.usage()
     }
 
-    /// All of `file`, which may have at most `most` bytes.
-    pub fn whole(&self, file: &S::File, most: u64) -> WcolResult<Vec<u8>> {
-        let bytes = self.attempts(file, |_| {
-            let mut body = self.get(file, Part::Whole, None)?.body;
-            let (mut bytes, mut piece) = (Vec::new(), [0; RECEIVE_BYTES]);
-            while bytes.len() as u64 <= most {
-                match body.some(&mut piece)? {
-                    Some(0) => break,
-                    given => bytes.extend_from_slice(&piece[..given.unwrap_or(0)]),
-                }
-            }
-            Ok(bytes)
-        })?;
-        if bytes.len() as u64 > most {
-            let why = format!("{file} is over {most} bytes");
-            return Err(WcolError::new(ErrorClass::Refused, why));
-        }
-        Ok(bytes)
-    }
-
-    /// Fill `buf` with `file`'s bytes from `offset`.
-    pub fn range(&self, file: &S::File, offset: u64, buf: &mut [u8]) -> WcolResult<()> {
-        self.range_of(file, None, offset, buf)
-    }
-
-    /// As [`Self::range`], of `version` if one is given.
+    /// Fill `buf` with `file`'s bytes from `offset`, of `version` if one is given.
     pub(crate) fn range_of(
         &self,
         file: &S::File,
@@ -264,7 +234,7 @@ impl<S: Store> Client<S> {
             };
             let mut answer = self.get(file, part, version.or(seen.as_ref()))?;
             let got = answer.body.fill(buf, &mut arrived, repeats);
-            match answer.version.filter(Version::is_told) {
+            match Some(answer.version).filter(Version::is_told) {
                 Some(version) if arrived > 0 => seen = Some(version),
                 _ => arrived = 0,
             }
@@ -272,17 +242,11 @@ impl<S: Store> Client<S> {
         })
     }
 
-    /// Have `count` connections open, by as many requests at once for a byte of `file`: each takes
-    /// one that is open, or opens one.
-    pub fn connect(&self, file: &S::File, count: usize) -> WcolResult<()> {
-        concurrent::map(&vec![(); count], count, |()| self.range(file, 0, &mut [0])).map(drop)
-    }
-
     /// `file`'s version, and its last `length` bytes, or all of them if it has fewer.
-    pub fn last(&self, file: &S::File, length: u64) -> WcolResult<(Version, Vec<u8>)> {
+    pub(crate) fn last(&self, file: &S::File, length: u64) -> WcolResult<(Version, Vec<u8>)> {
         self.attempts(file, |repeats| {
             let mut answer = self.get(file, Part::Last(length), None)?;
-            let version = answer.version.ok_or_else(sizeless)?;
+            let version = answer.version;
             let mut bytes = vec![0; length.min(version.size) as usize];
             answer.body.fill(&mut bytes, &mut 0, repeats)?;
             Ok((version, bytes))
@@ -336,7 +300,7 @@ impl<S: Store> Client<S> {
             let mut headers = vec![("host", host(&url))];
             let etag = version.and_then(Version::strong_etag);
             headers.extend(etag.map(|etag| ("if-match", etag.to_owned())));
-            headers.extend(range.clone().map(|range| ("range", range)));
+            headers.push(("range", range.clone()));
             let headers = self.store.headers(&url, headers);
             let open = self.traffic.open(host(&url));
             let response = self.send(&url, &headers)?;
@@ -378,18 +342,17 @@ impl<S: Store> Client<S> {
         response: Response,
         part: Part,
         version: Option<&Version>,
-    ) -> Result<(Option<Version>, Response), Failed> {
+    ) -> Result<(Version, Response), Failed> {
         match (response.status().as_u16(), part) {
-            (200, Part::Whole) => Ok((None, response)),
-            (206, Part::Range { .. } | Part::Last(_)) => {
+            (206, _) => {
                 let now = Version::of(&response).ok_or_else(sizeless)?;
                 if version.is_some_and(|version| !version.is_still(&now)) {
                     return Err(changed());
                 }
                 part.check(&response, now.size)?;
-                Ok((Some(now), response))
+                Ok((now, response))
             }
-            (200, Part::Range { .. } | Part::Last(_)) => {
+            (200, _) => {
                 // Dropped with its body unread, which ends the connection.
                 let why = "its server sends the whole file when asked for a part of it, and WCOL \
                            reads files in parts";
@@ -457,13 +420,10 @@ impl Body<'_> {
 
 impl Part {
     /// The `Range` header that asks for it.
-    fn header(self) -> Option<String> {
+    fn header(self) -> String {
         match self {
-            Self::Whole => None,
-            Self::Range { offset, length } => {
-                Some(format!("bytes={offset}-{}", offset + length - 1))
-            }
-            Self::Last(length) => Some(format!("bytes=-{length}")),
+            Self::Range { offset, length } => format!("bytes={offset}-{}", offset + length - 1),
+            Self::Last(length) => format!("bytes=-{length}"),
         }
     }
 
@@ -484,7 +444,6 @@ impl Part {
     /// Fails if `response` does not give these bytes of a file of `size` and no others.
     fn check(self, response: &Response, size: u64) -> Result<(), Failed> {
         let asked = match self {
-            Self::Whole => 0..size,
             Self::Range { offset, length } => offset..offset + length,
             Self::Last(length) => size.saturating_sub(length)..size,
         };

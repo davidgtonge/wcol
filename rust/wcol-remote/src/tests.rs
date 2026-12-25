@@ -86,26 +86,21 @@ fn failure<T>(result: Result<T, WcolError>) -> (ErrorClass, String) {
 }
 
 #[test]
-fn a_file_is_read_whole_by_its_end_and_by_ranges() {
+fn a_file_is_read_by_its_end_and_by_ranges() {
     let s3 = s3(true, |request| Reply::bytes(request, FILE, "\"1\""));
-    assert_eq!(s3.whole(&object(), 20).unwrap(), FILE);
-    let (class, why) = failure(s3.whole(&object(), 19));
-    assert_eq!(class, ErrorClass::Refused);
-    assert!(why.contains("over 19 bytes"), "{why}");
-
     let (version, end) = s3.last(&object(), 3).unwrap();
     assert_eq!((version.size, &*end), (20, &b"hij"[..]));
     assert_eq!(s3.last(&object(), 50).unwrap().1, FILE);
 
     let mut part = [0; 4];
-    s3.range(&object(), 8, &mut part).unwrap();
+    s3.range_of(&object(), None, 8, &mut part).unwrap();
     assert_eq!(&part, b"89ab");
-    s3.range(&object(), 8, &mut []).unwrap();
-    let (class, _) = failure(s3.range(&object(), 18, &mut part));
+    s3.range_of(&object(), None, 8, &mut []).unwrap();
+    let (class, _) = failure(s3.range_of(&object(), None, 18, &mut part));
     assert_eq!(class, ErrorClass::BadInput);
     let usage = Usage {
-        requests: 6,
-        bytes: 20 + 20 + 3 + 20 + 4,
+        requests: 4,
+        bytes: 3 + 20 + 4,
         repeats: 0,
     };
     assert_eq!(s3.usage(), usage);
@@ -119,7 +114,7 @@ fn connections_are_opened_at_once() {
         all.wait();
         Reply::bytes(request, FILE, "\"1\"")
     });
-    s3.connect(&object(), 4).unwrap();
+    crate::concurrent::map(&[(); 4], 4, |()| s3.range_of(&object(), None, 0, &mut [0])).unwrap();
     let once = Usage {
         requests: 4,
         bytes: 4,
@@ -187,7 +182,7 @@ fn a_connection_that_drops_or_goes_quiet_is_asked_again() {
     });
     let (web, address) = (web(), at(dropped));
     let mut bytes = [0; 10];
-    web.range(&address, 5, &mut bytes).unwrap();
+    web.range_of(&address, None, 5, &mut bytes).unwrap();
     assert_eq!(bytes, FILE[5..15]);
     // Each asked for the rest of what came before.
     let usage = Usage {
@@ -274,13 +269,13 @@ fn among_others(web: &Web, address: &Address) -> Result<Vec<u8>, WcolError> {
             scope.spawn(|| {
                 let mut bytes = vec![0; 256 << 10];
                 while done.load(Ordering::SeqCst) == 0 {
-                    web.range(address, SLOW, &mut bytes).unwrap();
+                    web.range_of(address, None, SLOW, &mut bytes).unwrap();
                     thread::sleep(Duration::from_millis(10));
                 }
             });
         }
         let mut bytes = vec![0; SLOW as usize];
-        let got = web.range(address, 0, &mut bytes);
+        let got = web.range_of(address, None, 0, &mut bytes);
         done.store(1, Ordering::SeqCst);
         got.map(|()| bytes)
     })
@@ -335,7 +330,7 @@ fn answers_that_are_all_slow_are_left_to_come() {
     let web = eight_at_once();
     let got = crate::concurrent::map(&[(); 8], 8, |()| {
         let mut bytes = vec![0; SLOW as usize];
-        (web.range(&address, 0, &mut bytes)).map(|()| bytes)
+        (web.range_of(&address, None, 0, &mut bytes)).map(|()| bytes)
     });
     assert!((got.unwrap().iter()).all(|bytes| *bytes == large(0..SLOW)));
     assert_eq!((web.usage().repeats, asked.lock().unwrap().len()), (0, 8));

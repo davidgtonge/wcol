@@ -49,7 +49,7 @@ use super::io::{run_io, Completion, Io};
 use super::measure::{Ended, Waited};
 use super::memory::{Memory, Pool};
 use super::pick::{earliest_tier, SplitMix};
-use super::run::{finish, park, start, wake, BadTransition, Enqueue, Outstanding};
+use super::run::{finish, park, start, wake, Enqueue, Outstanding};
 use super::task::{ended, waiting, Host, Slot, Task, Unopened};
 use super::{NativeError, Run, Source};
 
@@ -462,16 +462,7 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
             std::mem::replace(&mut state.tasks[at], Slot::Running)
         });
         let mut slot = match held {
-            Ok(slot @ (Slot::Unopened(_) | Slot::Parked(_))) => slot,
-            Ok(other) => {
-                state.tasks[at] = other;
-                let bad = BadTransition {
-                    from: Run::Queued,
-                    to: "start, while another worker holds it or once ended",
-                };
-                shared.fail(&mut state, bad.into());
-                return;
-            }
+            Ok(slot) => slot,
             Err(bad) => {
                 shared.fail(&mut state, bad.into());
                 return;

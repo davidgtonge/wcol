@@ -247,19 +247,32 @@ fn held_end(
     }
 }
 
-/// Copy rows `rows` of `payload`, which [`open`] accepted as `header`: their key offsets into
-/// the frame's keys ([`Header::keys`]) to `key_offsets`, their keys' hashes to `hashes`, and
-/// their states to `out`: a Raw frame's rows as the states of groups of a row each
-/// ([`raw::decode`]).
+/// Where [`decode_rows`] copies `n` rows, each part with room for them at least: named, so
+/// that no caller passes its hashes for its states, both words.
+pub struct RowsOut<'a> {
+    /// The rows' key offsets into the frame's keys ([`Header::keys`]) and the last's end,
+    /// `n + 1`.
+    pub key_offsets: &'a mut [u32],
+    /// Their keys' hashes, `n`.
+    pub hashes: &'a mut [u64],
+    /// Their states, [`Schema::row_words`] each.
+    pub states: &'a mut [u64],
+}
+
+/// Copy rows `rows` of `payload`, which [`open`] accepted as `header`, to `out`: a Raw frame's
+/// rows as the states of groups of a row each ([`raw::decode`]).
 pub fn decode_rows(
     payload: &[u8],
     schema: &Schema,
     header: &Header,
     rows: Range<usize>,
-    key_offsets: &mut [u32],
-    hashes: &mut [u64],
-    out: &mut [u64],
+    out: RowsOut,
 ) {
+    let RowsOut {
+        key_offsets,
+        hashes,
+        states: out,
+    } = out;
     let rw = schema.row_words();
     let hash_bytes = &payload[header.hashes + 8 * rows.start..][..8 * rows.len()];
     for (h, b) in hashes.iter_mut().zip(hash_bytes.chunks_exact(8)) {

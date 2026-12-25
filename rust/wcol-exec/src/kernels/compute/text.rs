@@ -14,7 +14,7 @@ use regex_automata::nfa::thompson::{self, WhichCaptures, NFA};
 use regex_automata::util::primitives::NonMaxUsize;
 use regex_automata::util::syntax;
 use regex_automata::{Input, PatternID};
-use regex_syntax::hir::{Dot, Hir, HirKind, Look, Repetition};
+use regex_syntax::hir::{Dot, ErrorKind, Hir, HirKind, Look, Repetition};
 use wcol_aggregate::Fold;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::is_set;
@@ -76,7 +76,8 @@ impl Regex {
     /// `pattern` compiled with the groups `captures` names. A pattern `regex-automata` cannot
     /// compile is an error, as is one past [`PATTERN_BYTES`]. `\w`, `\d` and `\s` are ASCII's,
     /// as in RE2 ([`ascii_classes`]); built without Unicode's classes, the compiler refuses
-    /// `\b` and `\p`. `.` matches a codepoint and `(?i)` folds Unicode's simple
+    /// `\b`, and `\p`, which is a regular expression, is refused as a class this build leaves
+    /// out, not as one that does not parse. `.` matches a codepoint and `(?i)` folds Unicode's simple
     /// case, as in RE2. The caches are made here; their stacks and the backtracker's visited
     /// set grow, doubling, to what the longest value searched needs, within [`REGEX_BYTES`].
     fn compiled(pattern: &str, captures: WhichCaptures) -> Result<Self, String> {
@@ -87,7 +88,12 @@ impl Regex {
         if !parses(pattern) {
             return Err(unparsed());
         }
-        let hir = syntax::parse(&ascii_classes(pattern)).map_err(|_| unparsed())?;
+        let hir = syntax::parse(&ascii_classes(pattern)).map_err(|err| match err {
+            regex_syntax::Error::Translate(err) if lacks_unicode(err.kind()) => {
+                error(&"Unicode classes are not built in")
+            }
+            _ => unparsed(),
+        })?;
         let config = (thompson::Config::new())
             .nfa_size_limit(Some(PATTERN_BYTES))
             .which_captures(captures);
@@ -207,6 +213,17 @@ fn ascii_classes(pattern: &str) -> String {
         }
     }
     out
+}
+
+/// Whether a pattern that parses was not translated for a Unicode class, as `\pL` and
+/// `\p{Greek}`: `regex-syntax` is built without their tables.
+fn lacks_unicode(kind: &ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::UnicodePropertyNotFound
+            | ErrorKind::UnicodePropertyValueNotFound
+            | ErrorKind::UnicodePerlClassNotFound
+    )
 }
 
 /// Whether `pattern` is a regular expression: one that is not, DuckDB refuses too, where one

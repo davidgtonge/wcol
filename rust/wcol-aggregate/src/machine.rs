@@ -354,9 +354,11 @@ fn decode_slice(r: &mut Reducer, f: PendingFrame) {
         schema,
         &f.header,
         end..end + n,
-        &mut ws.key_offsets,
-        &mut ws.hashes,
-        &mut ws.rows,
+        frame::RowsOut {
+            key_offsets: &mut ws.key_offsets,
+            hashes: &mut ws.hashes,
+            states: &mut ws.rows,
+        },
     );
     r.frame = Some(PendingFrame {
         decoded: (end, end + n),

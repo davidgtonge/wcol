@@ -159,14 +159,14 @@ impl OwnedColumn {
 
     /// No rows yet of its column, kind and width, a dictionary's as [`Self::empty_resolved`]
     /// has them, with room for `rows` rows and, a string column, `strings` bytes.
-    fn empty_with(&self, rows: usize, strings: usize) -> WcolResult<Self> {
+    fn empty_with(&self, rows: usize, strings: u64) -> WcolResult<Self> {
         let data = match &self.data {
             OwnedData::I64(values) => OwnedData::I64(values.with_capacity(rows)),
             OwnedData::F64(values) => OwnedData::F64(values.with_capacity(rows)),
             OwnedData::Utf8 { .. } => {
                 // Its last offset is its largest: if that fits, every one does.
                 text_end(strings, "a batch of text past 4 GiB")?;
-                OwnedData::empty_utf8(rows, strings)
+                OwnedData::empty_utf8(rows, strings as usize)
             }
             OwnedData::DictId { .. } => {
                 return Self::empty_resolved(&self.view(), 0).empty_with(rows, strings)
@@ -205,16 +205,17 @@ impl OwnedColumn {
     fn plain_bytes(&self, rows: usize) -> usize {
         match self.text_bytes() {
             None => rows * (size_of::<i64>() + 1),
-            Some(text) => rows * (size_of::<u32>() + 1) + size_of::<u32>() + text,
+            Some(text) => rows * (size_of::<u32>() + 1) + size_of::<u32>() + text as usize,
         }
     }
 
     /// The bytes of its rows' strings, a dictionary's as often as its rows have them; `None` if
-    /// it holds numbers.
-    fn text_bytes(&self) -> Option<usize> {
+    /// it holds numbers. A `u64`: rows may share an entry, so where `usize` is 32 bits their
+    /// sum may pass it before it is refused ([`text_end`]).
+    fn text_bytes(&self) -> Option<u64> {
         match &self.data {
             OwnedData::I64(_) | OwnedData::F64(_) => None,
-            OwnedData::Utf8 { bytes, .. } => Some(bytes.len()),
+            OwnedData::Utf8 { bytes, .. } => Some(bytes.len() as u64),
             OwnedData::DictId { ids, dict } => {
                 let entries = dict.as_entries();
                 let Entries::Bytes(..) = entries else {
@@ -225,7 +226,7 @@ impl OwnedColumn {
                     .zip(&self.nulls)
                     .filter(|(_, &present)| present != 0);
                 let text = present.filter_map(|(&id, _)| entries.bytes(id as usize));
-                Some(text.map(<[u8]>::len).sum())
+                Some(text.map(|text| text.len() as u64).sum())
             }
         }
     }
@@ -665,12 +666,12 @@ impl OwnedWcolBatch {
     pub fn with_room(&self, rows: usize) -> WcolResult<Self> {
         let text = |at: usize| {
             let text = self.columns[at].text_bytes().unwrap_or(0);
-            text.saturating_mul(rows) / self.row_count.max(1)
+            text.saturating_mul(rows as u64) / self.row_count.max(1) as u64
         };
         self.empty_with(rows, text)
     }
 
-    fn empty_with(&self, rows: usize, text: impl Fn(usize) -> usize) -> WcolResult<Self> {
+    fn empty_with(&self, rows: usize, text: impl Fn(usize) -> u64) -> WcolResult<Self> {
         let columns = self.columns.iter().enumerate();
         Ok(Self {
             dict_scope: self.dict_scope,
@@ -853,12 +854,12 @@ impl OwnedWcolBatch {
                     },
                 ) => {
                     let span = |row| utf8_span(from, lengths, data, row);
-                    let len: usize = rows.iter().map(|&row| span(row).len()).sum();
+                    let len: u64 = rows.iter().map(|&row| span(row).len() as u64).sum();
                     // The last offset is the largest: if it fits, every one does.
-                    text_end(bytes.len() + len, "utf8 gather overflow")?;
+                    text_end(bytes.len() as u64 + len, "utf8 gather overflow")?;
                     // Exact: a refilled row's room is what its string needs, as a top-k counts
                     // it, not a doubling.
-                    bytes.reserve_exact(len);
+                    bytes.reserve_exact(len as usize);
                     offsets.reserve(rows.len());
                     for &row in rows {
                         bytes.extend_from_slice(span(row));
@@ -928,12 +929,12 @@ fn gather_resolved(
                 0 => Ok(&[][..]),
                 _ => entries.bytes(ids[row] as usize).ok_or_else(|| missing(row)),
             };
-            let mut len = 0usize;
+            let mut len = 0u64;
             for &row in rows {
-                len += span(row)?.len();
+                len += span(row)?.len() as u64;
             }
-            text_end(bytes.len() + len, "utf8 gather overflow")?;
-            bytes.reserve_exact(len);
+            text_end(bytes.len() as u64 + len, "utf8 gather overflow")?;
+            bytes.reserve_exact(len as usize);
             offsets.reserve(rows.len());
             for &row in rows {
                 bytes.extend_from_slice(span(row)?);

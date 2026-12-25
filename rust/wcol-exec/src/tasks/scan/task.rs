@@ -80,9 +80,16 @@ impl ScanTaskError {
     fn scan(error: impl Into<WcolError>) -> Self {
         Self::Scan(error.into())
     }
+
+    /// A floor past what `usize` counts, `what` says whose: its sizes are a valid plan's and
+    /// its files', as a footer's string budget or a LIMIT, so it is WCOL's limit, not a bug.
+    pub(crate) fn past_memory(what: &'static str) -> Self {
+        Self::Open(WcolError::new(ErrorClass::Refused, what))
+    }
 }
 
-/// A combine the planner let through is its bug, unless the allocator refused the combiner.
+/// A combine the planner let through is its bug, unless the allocator refused the combiner or
+/// its sizes pass what the machine counts ([`Unsupported::class`]).
 impl From<ScanTaskError> for WcolError {
     fn from(error: ScanTaskError) -> Self {
         let class = match &error {

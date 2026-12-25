@@ -6,6 +6,7 @@ use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use crate::tasks::scan::program::scanner::ScannerSettings;
 use crate::tasks::scan::program::{ScanInput, ScanOutput, ScanSource};
+use wcol_data::error::ErrorClass;
 use wcol_data::{DictEntries, Entries};
 use wcol_parquet::arena::TooLarge;
 use wcol_parquet::column::Problem;

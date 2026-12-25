@@ -1308,3 +1308,21 @@ fn nulls_sort_last_unless_said() {
     );
     assert!(parse_sql_v0("SELECT a FROM t ORDER BY a NULLS").is_err());
 }
+
+/// The lexer gives the parser a number's digits alone, so an integer that does not parse is
+/// past its 64 bits, and the refusal says so. A number with a point or an exponent is any
+/// digits: none is refused here.
+#[test]
+fn an_integer_past_64_bits_is_said_to_be() {
+    let said = |sql: &str| parse_sql_v0(sql).map(drop).map_err(|e| (e.msg, e.at));
+    assert_eq!(
+        said("SELECT 9223372036854775808 FROM t"),
+        Err(("an integer above 9223372036854775807", 7))
+    );
+    assert_eq!(
+        said("SELECT x FROM t LIMIT 18446744073709551616"),
+        Err(("an integer past 64 bits", 22))
+    );
+    let widest = "SELECT 9223372036854775807, 1e999, 0.5e-999 FROM t LIMIT 18446744073709551615";
+    assert_eq!(said(widest), Ok(()));
+}

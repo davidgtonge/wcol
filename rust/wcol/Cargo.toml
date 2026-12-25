@@ -110,10 +110,6 @@ name = "hand_parser_clickbench"
 path = "tests/plan/hand_parser_clickbench.rs"
 required-features = ["native"]
 
-[[example]]
-name = "scan_sizes"
-required-features = ["native"]
-
 [[bin]]
 name = "wcol"
 path = "src/main.rs"

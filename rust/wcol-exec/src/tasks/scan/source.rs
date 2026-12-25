@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::mem::size_of;
 use std::ops::Range;
 
-use wcol_parquet::column::{ColumnError, Problem};
+use wcol_parquet::column::ColumnError;
 use wcol_parquet::schedule::Op;
 use wcol_parquet::{footer_budgets, reservation, Action, Budgets, Error, Event, Scanner};
 
@@ -19,8 +19,10 @@ use super::scan_memory::ScanMemory;
 use crate::program::row_id::row_position;
 use crate::program::types::CLAIM_TICKETS;
 use crate::tasks::scan::program::absent::{self, ABSENT_SOURCE};
-use crate::tasks::scan::program::scanner::{scan_config, source_offset, Dictionaries, RowGroupAt};
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use crate::tasks::scan::program::scanner::{
+    error_class, scan_config, source_offset, Dictionaries, RowGroupAt,
+};
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{WcolBatch, WcolColumn};
 use wcol_predicate::Predicate;
 
@@ -531,31 +533,10 @@ fn rows_named(mut ids: Vec<i64>, row_groups: &[RowGroupAt]) -> Vec<Vec<u64>> {
     rows
 }
 
-/// A column chunk's problem's class: one past what the scan's buffers hold is WCOL's limit on a
-/// valid file; any other, the file is invalid.
-fn problem_class(problem: Problem) -> ErrorClass {
-    match problem {
-        Problem::PageTooLarge(_)
-        | Problem::DictionaryTooLarge { .. }
-        | Problem::HeaderTooLarge
-        | Problem::ValueTooLong => ErrorClass::Refused,
-        Problem::Malformed(_)
-        | Problem::UndeclaredIds
-        | Problem::Rows
-        | Problem::Bytes
-        | Problem::DictionaryOrder => ErrorClass::BadInput,
-    }
-}
-
 /// A scan error naming the column, by its catalog name, and the row group in the file; classed
 /// at the crate boundary.
 fn describe(error: Error, names: &[String], row_groups: &[RowGroupAt]) -> WcolError {
-    let class = match error {
-        Error::OutOfMemory | Error::Read(_) => ErrorClass::Retryable,
-        Error::Column(ColumnError { problem, .. }) => problem_class(problem),
-        Error::Unsupported { .. } => ErrorClass::Refused,
-        Error::Config(_) | Error::RowGroups => ErrorClass::Bug,
-    };
+    let class = error_class(error);
     let column = |k: usize| names.get(k).map_or("?", String::as_str);
     let row_group = |g: usize| row_groups.get(g).map_or(-1, |at| i64::from(at.row_group));
     let message = match error {

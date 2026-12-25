@@ -94,6 +94,7 @@ pub use shape::{HashKeys, Merge, Shape, Sink};
 pub(crate) use units::no_row_can_pass;
 pub(crate) use units::rows_read;
 use units::*;
+use wcol_data::catalog::PhysicalType;
 use wcol_exec::program::compute::Computed;
 
 /// A placed plan: the footer's answer, or scans and the [`Shape`] that runs after them.

@@ -227,7 +227,10 @@ pub(super) fn metadata_answer(
             (AggKind::CountStar, None, _) => rows,
             (kind @ (AggKind::Min | AggKind::Max), Some(column), 0)
                 if !deletes
-                    && matches!(metadata.leaf_physical.get(column as usize), Some(1 | 2)) =>
+                    && metadata
+                        .leaf_physical
+                        .get(column as usize)
+                        .is_some_and(integer) =>
             {
                 match (kind, table_int_range(table, column)) {
                     (_, None) => return Ok(None),
@@ -303,10 +306,12 @@ fn smallest_groups_first(
         .aggregates
         .iter()
         .any(|agg| agg.kind == AggKind::CountDistinct);
-    let first_int = aggregate
-        .group_by
-        .first()
-        .is_some_and(|&key| matches!(metadata.leaf_physical.get(key as usize), Some(1 | 2)));
+    let first_int = aggregate.group_by.first().is_some_and(|&key| {
+        metadata
+            .leaf_physical
+            .get(key as usize)
+            .is_some_and(integer)
+    });
     let having = aggregate.having.is_some() || aggregate.keep.is_some();
     if !fetched || distinct || having || !first_int {
         return Vec::new();
@@ -476,4 +481,9 @@ pub(super) fn plan_shape(
             },
         },
     )
+}
+
+/// Whether a leaf's physical type is known and an integer's.
+fn integer(physical: &Option<PhysicalType>) -> bool {
+    physical.is_some_and(PhysicalType::is_integer)
 }

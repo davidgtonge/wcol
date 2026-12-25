@@ -20,7 +20,7 @@ use wcol::export::{
 };
 use wcol::native_job::{footer, plan, table_file, NativeTable};
 use wcol::run_native::{Executor, Order, Source, Threads};
-use wcol_data::catalog::{Logical, TimeUnit};
+use wcol_data::catalog::{Logical, PhysicalType, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_parquet::footer::Leaf;
 use wcol_parquet::footer_plan::Chunk;
@@ -339,7 +339,7 @@ fn a_csv_file_converts_to_parquet() {
         let leaves = &footer(&File::open(&path).unwrap()).unwrap().leaves;
         let types: Vec<_> = leaves
             .iter()
-            .map(|leaf| (leaf.physical, leaf.logical))
+            .map(|leaf| (leaf.physical.code(), leaf.logical))
             .collect();
         let timestamp = Logical::Timestamp {
             unit: TimeUnit::Micros,
@@ -770,7 +770,7 @@ fn many_rows() -> Vec<u8> {
     let column = ParquetSinkColumn {
         name: "a".into(),
         optional: false,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
         field_id: None,
@@ -895,7 +895,7 @@ fn a_computed_column_is_exported_as_it_prints() {
                     let leaves = &footer(&File::open(written).unwrap()).unwrap().leaves;
                     let stored: Vec<_> = leaves
                         .iter()
-                        .map(|leaf| (leaf.physical, leaf.logical))
+                        .map(|leaf| (leaf.physical.code(), leaf.logical))
                         .collect();
                     assert_eq!(stored, *types, "{sql}");
                 }
@@ -912,7 +912,7 @@ fn a_computed_column_is_exported_as_it_prints() {
 /// The name and type of each column of the one file at `path`.
 fn file_columns(path: &Path) -> Vec<(String, i32, Logical)> {
     let leaves = &footer(&File::open(path).unwrap()).unwrap().leaves;
-    let column = |leaf: &Leaf| (leaf.name.clone(), leaf.physical, leaf.logical);
+    let column = |leaf: &Leaf| (leaf.name.clone(), leaf.physical.code(), leaf.logical);
     leaves.iter().map(column).collect()
 }
 
@@ -1042,7 +1042,7 @@ fn a_date_past_what_a_file_holds_is_refused() {
     let column = ParquetSinkColumn {
         name: "ts".into(),
         optional: false,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::Timestamp {
             unit: TimeUnit::Millis,

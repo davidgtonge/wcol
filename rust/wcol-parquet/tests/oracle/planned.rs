@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use wcol_data::catalog::PhysicalType;
 use wcol_parquet::codec::Codec;
 use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer::metadata_range;
@@ -45,14 +46,16 @@ impl File {
     pub fn column_type(&self, chunk: &Chunk) -> ColumnType {
         let leaf = &self.plan.leaves[chunk.leaf as usize];
         let physical = match leaf.physical {
-            0 => Physical::Boolean,
-            1 => Physical::Int32,
-            2 => Physical::Int64,
-            4 => Physical::Float,
-            5 => Physical::Double,
-            6 => Physical::ByteArray,
-            7 => Physical::FixedLenByteArray(leaf.type_length.expect("a width") as usize),
-            code => panic!("{}: physical type {code}", leaf.name),
+            PhysicalType::Boolean => Physical::Boolean,
+            PhysicalType::Int32 => Physical::Int32,
+            PhysicalType::Int64 => Physical::Int64,
+            PhysicalType::Float => Physical::Float,
+            PhysicalType::Double => Physical::Double,
+            PhysicalType::ByteArray => Physical::ByteArray,
+            PhysicalType::FixedLenByteArray => {
+                Physical::FixedLenByteArray(leaf.type_length.expect("a width") as usize)
+            }
+            PhysicalType::Int96 => panic!("{}: INT96", leaf.name),
         };
         ColumnType {
             physical,

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use jobs::{native, run_finaliser};
 use temp::TempPath;
 use wcol::run_native::Order;
-use wcol_data::catalog::Logical;
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::wcs::{WCS_HEADER_BYTES, WCS_MAGIC, WCS_MAX_PAYLOAD};
 use wcol_data::{utf8_span, DictEntries, DictionaryValues, Entry, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress};
@@ -364,7 +364,7 @@ fn sample_two_column_file() -> Vec<u8> {
             ParquetSinkColumn {
                 name: "a".into(),
                 optional: false,
-                physical: 2,
+                physical: PhysicalType::Int64,
                 type_length: 0,
                 logical: Logical::None,
                 field_id: None,
@@ -372,7 +372,7 @@ fn sample_two_column_file() -> Vec<u8> {
             ParquetSinkColumn {
                 name: "b".into(),
                 optional: false,
-                physical: 2,
+                physical: PhysicalType::Int64,
                 type_length: 0,
                 logical: Logical::None,
                 field_id: None,

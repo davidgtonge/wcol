@@ -320,7 +320,7 @@ mod tests {
     use crate::plan::physical_plan::{ChunkMeta, ParquetObject, TableMeta};
     use crate::plan::query_dispatch::row_id_catalog_column;
     use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column};
-    use wcol_parquet::physical_type::{BYTE_ARRAY, INT32};
+    use wcol_data::catalog::PhysicalType;
 
     /// `sql` over `ClientIP`, an INT32, and `URL`, as a fingerprint query.
     fn query(sql: &str) -> Option<FingerprintQuery> {
@@ -340,8 +340,8 @@ mod tests {
         fewest_rows: u64,
     ) -> Option<FingerprintQuery> {
         let columns = [
-            ("ClientIP", ColumnKind::Number, INT32),
-            ("URL", ColumnKind::Text, BYTE_ARRAY),
+            ("ClientIP", ColumnKind::Number, PhysicalType::Int32),
+            ("URL", ColumnKind::Text, PhysicalType::ByteArray),
         ];
         let table: Vec<Column> = (columns.iter())
             .map(|&(name, kind, _)| Column {
@@ -392,7 +392,7 @@ mod tests {
         };
         let metadata = ParquetMetadataCatalog {
             tables: vec![hits],
-            leaf_physical: columns.iter().map(|c| c.2).collect(),
+            leaf_physical: columns.iter().map(|c| Some(c.2)).collect(),
             leaf_min_i64: vec![None, None],
             leaf_max_i64: vec![None, None],
             leaf_dictionary_bytes: vec![None, dictionary],

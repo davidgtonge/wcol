@@ -25,6 +25,7 @@ use crate::plan::sql_parser::{
     NumberKind, OutputItem, PlanError, Query, SelectItem, TableShape, Written,
 };
 use crate::plan::table_files::TableFiles;
+use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::OwnedWcolBatch;
@@ -76,7 +77,7 @@ pub(crate) fn row_id_catalog_column() -> CatalogColumn {
     CatalogColumn {
         name: "__row_id".to_string(),
         kind: ColumnKind::Number,
-        physical: wcol_parquet::physical_type::INT64,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
         max_def: 0,
@@ -107,9 +108,9 @@ pub(crate) fn computed_catalog_column(
     let expr = &computed.expr;
     let int64 = row_id_catalog_column();
     let physical = match expr.ty() {
-        Type::Text => wcol_parquet::physical_type::BYTE_ARRAY,
+        Type::Text => PhysicalType::ByteArray,
         Type::Int => int64.physical,
-        Type::Float => wcol_parquet::physical_type::DOUBLE,
+        Type::Float => PhysicalType::Double,
     };
     let column = CatalogColumn {
         name: "__computed".to_string(),
@@ -314,14 +315,14 @@ pub(crate) fn leaf_columns<'a>(leaves: &'a [Leaf], numbers: &[NumberKind]) -> Ve
     (leaves.iter().enumerate())
         .map(|(at, leaf)| Column {
             name: leaf.name.as_str(),
-            kind: if wcol_parquet::physical_type::is_bytes(leaf.physical) {
+            kind: if PhysicalType::is_bytes(leaf.physical) {
                 ColumnKind::Text
             } else {
                 ColumnKind::Number
             },
-            integer: wcol_parquet::physical_type::is_integer(leaf.physical),
-            narrow: leaf.physical == wcol_parquet::physical_type::INT32,
-            float: wcol_parquet::physical_type::is_float(leaf.physical).then(|| number(at)),
+            integer: PhysicalType::is_integer(leaf.physical),
+            narrow: leaf.physical == PhysicalType::Int32,
+            float: PhysicalType::is_float(leaf.physical).then(|| number(at)),
             print: print(leaf.logical),
             side: None,
         })

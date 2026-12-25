@@ -352,10 +352,23 @@ fn unsupported_types_and_codecs_fail_only_their_columns() {
         groups[1].1[2].codec = Some(7);
     })
     .unwrap();
-    assert_eq!(footer.layout(0), Err(Unsupported::Physical(3)));
-    assert_eq!(footer.column_type(0, 0), Err(Unsupported::Physical(3)));
+    assert_eq!(footer.layout(0), Err(Unsupported::Int96));
+    assert_eq!(footer.column_type(0, 0), Err(Unsupported::Int96));
     assert_eq!(footer.column_type(1, 2), Err(Unsupported::Codec(7)));
     assert!(footer.column_type(0, 2).is_ok());
+}
+
+/// The format gains codecs: one it does not define yet, in a chunk of one column, leaves the
+/// footer read and every other chunk scanned. Only a scan of that chunk is refused.
+#[test]
+fn a_codec_the_format_does_not_define_fails_only_its_chunk() {
+    for code in [8, 99, -1] {
+        let footer = read_flat(|_, groups| groups[1].1[2].codec = Some(code)).unwrap();
+        assert_eq!(footer.column_type(1, 2), Err(Unsupported::Codec(code)));
+        for (row_group, column) in [(0, 2), (1, 0), (1, 1)] {
+            assert!(footer.column_type(row_group, column).is_ok(), "{code}");
+        }
+    }
 }
 
 #[test]
@@ -424,7 +437,7 @@ fn bad_footers_are_errors() {
 #[test]
 fn bad_schemas_are_errors() {
     let int = leaf("a", 1, 0);
-    let schemas: [&[El]; 9] = [
+    let schemas: [&[El]; 11] = [
         &[],
         &[group("schema", 0, 0)],
         &[group("schema", 0, 2), int],
@@ -437,6 +450,10 @@ fn bad_schemas_are_errors() {
             ("\u{ff}", Some(1), None, Some(0), None),
         ],
         &[int],
+        // Physical types the format does not define: one past FIXED_LEN_BYTE_ARRAY (7), and
+        // one below 0.
+        &[group("schema", 0, 1), leaf("a", 8, 0)],
+        &[group("schema", 0, 1), leaf("a", -1, 0)],
     ];
     for (i, schema) in schemas.into_iter().enumerate() {
         let mut bytes = metadata(schema, &[], Some(0));

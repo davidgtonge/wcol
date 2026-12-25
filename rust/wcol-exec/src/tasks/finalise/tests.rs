@@ -1,9 +1,9 @@
 use super::*;
 use crate::program::types::{AddMultiple, AggKind, Apply, GroupValue, Operand, ValueOp};
 use crate::tasks::reduce::program::{HashReducerProgram, SpillTarget};
-use wcol_data::catalog::{ColumnKind, Logical};
+use wcol_data::catalog::{ColumnKind, Logical, PhysicalType};
 
-fn column(name: &str, kind: ColumnKind, physical: i32) -> CatalogColumn {
+fn column(name: &str, kind: ColumnKind, physical: PhysicalType) -> CatalogColumn {
     CatalogColumn {
         name: name.into(),
         kind,
@@ -36,8 +36,8 @@ fn program() -> FinaliseProgram {
             having: None,
         },
         catalog: vec![
-            column("URL", ColumnKind::Text, 6),
-            column("UserID", ColumnKind::Number, 2),
+            column("URL", ColumnKind::Text, PhysicalType::ByteArray),
+            column("UserID", ColumnKind::Number, PhysicalType::Int64),
         ],
         group_by: vec![0],
         aggregates: vec![
@@ -85,7 +85,7 @@ fn program() -> FinaliseProgram {
                     ExportColumn {
                         name: "URL".into(),
                         optional: true,
-                        physical: 6,
+                        physical: PhysicalType::ByteArray,
                         type_length: 0,
                         logical: Logical::None,
                         field_id: None,
@@ -93,7 +93,7 @@ fn program() -> FinaliseProgram {
                     ExportColumn {
                         name: "EventDate".into(),
                         optional: false,
-                        physical: 1,
+                        physical: PhysicalType::Int32,
                         type_length: 0,
                         logical: Logical::Date,
                         field_id: None,

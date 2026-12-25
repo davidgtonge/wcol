@@ -1,4 +1,5 @@
-use wcol_data::catalog::{ColumnKind, Logical};
+use wcol_data::catalog::PhysicalType::{Double, Int32, Int64};
+use wcol_data::catalog::{ColumnKind, Logical, PhysicalType};
 use wcol_data::mask::is_set;
 
 use super::*;
@@ -11,8 +12,8 @@ enum Num {
     Float(f64),
 }
 
-fn catalog(physical: &[i32]) -> Vec<CatalogColumn> {
-    let column = |&physical: &i32| CatalogColumn {
+fn catalog(physical: &[PhysicalType]) -> Vec<CatalogColumn> {
+    let column = |&physical: &PhysicalType| CatalogColumn {
         name: String::new(),
         kind: ColumnKind::Number,
         physical,
@@ -30,7 +31,7 @@ fn catalog(physical: &[i32]) -> Vec<CatalogColumn> {
 fn computed(
     expr: ColumnExpr,
     (rows, columns): (usize, &[WcolColumn<'_>]),
-    physical: &[i32],
+    physical: &[PhysicalType],
     constants: &[(u32, i64)],
     selected: Option<&[u32]>,
 ) -> Result<Vec<Option<Num>>, String> {
@@ -108,7 +109,7 @@ fn numbers_compute_as_duckdb_does() {
             nulls: &all,
         },
     ];
-    let physical = [1, 2, 5, 2, 2];
+    let physical = [Int32, Int64, Double, Int64, Int64];
     let run = |expr, selected| computed(expr, (5, &columns), &physical, &[(3, 2)], selected);
     let ints = |values: [Option<i64>; 5]| Ok(values.map(|v| v.map(Num::Int)).to_vec());
     let floats = |values: [Option<f64>; 5]| Ok(values.map(|v| v.map(Num::Float)).to_vec());
@@ -311,7 +312,7 @@ fn integer_arithmetic_matches_exact_arithmetic() {
         let got = computed(
             expr,
             (rows, &columns),
-            &[1, 2, 2],
+            &[Int32, Int64, Int64],
             &[(2, constant)],
             selected,
         );
@@ -364,7 +365,13 @@ fn dates_and_times_give_their_fields_and_starts() {
     let seconds = Ticks::Of(TimeUnit::Seconds);
     let of = |column, ticks| {
         move |expr: fn(u32, Ticks) -> ColumnExpr| {
-            let rows = computed(expr(column, ticks), (2, &columns), &[2, 1, 2], &[], None);
+            let rows = computed(
+                expr(column, ticks),
+                (2, &columns),
+                &[Int64, Int32, Int64],
+                &[],
+                None,
+            );
             let ints = |row: Option<Num>| match row {
                 Some(Num::Int(value)) => value,
                 other => panic!("{other:?}"),

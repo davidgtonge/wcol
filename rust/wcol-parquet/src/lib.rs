@@ -26,7 +26,6 @@ pub mod footer;
 pub mod footer_plan;
 pub mod levels;
 pub mod page;
-pub mod physical_type;
 pub mod predicate;
 mod scanner;
 pub mod schedule;

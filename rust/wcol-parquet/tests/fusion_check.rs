@@ -1,6 +1,6 @@
 //! Fusion's pieces against known values: the kernel each page gets, and the predicates' kernels.
 
-use wcol_data::catalog::ColumnKind;
+use wcol_data::catalog::{ColumnKind, PhysicalType};
 use wcol_data::mask::for_each_set;
 use wcol_data::IntValues;
 use wcol_parquet::encoding::{Encoding, Physical};
@@ -10,12 +10,12 @@ use wcol_parquet::{ColumnPlan, ColumnRole, PageKernel};
 use wcol_predicate::integer::IntPred;
 use wcol_predicate::{CmpOp, ColumnMeta, Literal, Predicate};
 
-/// The plan of a column of `physical` type (its Thrift code), kept or not, filtered by `specs`.
-fn plan(physical: i32, materialize: bool, specs: &[Predicate]) -> ColumnPlan {
+/// The plan of a column of `physical` type, kept or not, filtered by `specs`.
+fn plan(physical: PhysicalType, materialize: bool, specs: &[Predicate]) -> ColumnPlan {
     let meta = ColumnMeta {
-        kind: match physical {
-            6 | 7 => ColumnKind::Text,
-            _ => ColumnKind::Number,
+        kind: match physical.is_bytes() {
+            true => ColumnKind::Text,
+            false => ColumnKind::Number,
         },
         physical,
     };
@@ -59,18 +59,19 @@ fn a_range_on_a_plain_page_is_fused_when_no_values_are_kept() {
         (vec![int(CmpOp::Gt, 5), int(CmpOp::NotEq, 8)], None),
     ];
     for (specs, range) in cases {
-        let select = |physical, code, materialize| {
-            PageKernel::select(physical, Encoding::Plain, &plan(code, materialize, &specs))
+        let select = |physical: Physical, materialize| {
+            let plan = plan(physical.into(), materialize, &specs);
+            PageKernel::select(physical, Encoding::Plain, &plan)
         };
         let int64 = range.map(|(lo, hi)| PageKernel::PlainInt64 { lo, hi });
         let int32 = range.map(|(lo, hi)| PageKernel::PlainInt32 {
             lo: lo.max(min) as i32,
             hi: hi.min(max) as i32,
         });
-        for (physical, code, fused) in [(Physical::Int32, 1, int32), (Physical::Int64, 2, int64)] {
+        for (physical, fused) in [(Physical::Int32, int32), (Physical::Int64, int64)] {
             let fused = fused.unwrap_or(PageKernel::Materialize);
-            assert_eq!(select(physical, code, false), fused, "{specs:?}");
-            assert_eq!(select(physical, code, true), PageKernel::Materialize);
+            assert_eq!(select(physical, false), fused, "{specs:?}");
+            assert_eq!(select(physical, true), PageKernel::Materialize);
         }
     }
 }
@@ -114,7 +115,11 @@ fn every_int_predicate_on_values_read_keeps_the_rows_it_passes() {
 
 #[test]
 fn a_dictionary_page_is_fused_and_other_encodings_are_read() {
-    let filter = plan(1, false, &[int(CmpOp::Gt, 5), int(CmpOp::Lt, 10)]);
+    let filter = plan(
+        PhysicalType::Int32,
+        false,
+        &[int(CmpOp::Gt, 5), int(CmpOp::Lt, 10)],
+    );
     for encoding in [
         Encoding::Dictionary,
         Encoding::Rle,
@@ -168,7 +173,7 @@ fn page_kernel_selects_plain_bytes_like() {
         negated: false,
     }];
     let select = |materialize| {
-        let plan = plan(6, materialize, &like);
+        let plan = plan(PhysicalType::ByteArray, materialize, &like);
         PageKernel::select(Physical::ByteArray, Encoding::Plain, &plan)
     };
     assert_eq!(select(false), PageKernel::PlainBytes);
@@ -206,15 +211,15 @@ fn plan_fusion_accepts_scanner_shapes_only() {
     let columns = [
         ColumnMeta {
             kind: ColumnKind::Number,
-            physical: 2,
+            physical: PhysicalType::Int64,
         },
         ColumnMeta {
             kind: ColumnKind::Number,
-            physical: 5,
+            physical: PhysicalType::Double,
         },
         ColumnMeta {
             kind: ColumnKind::Text,
-            physical: 6,
+            physical: PhysicalType::ByteArray,
         },
     ];
     let specs = [

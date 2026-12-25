@@ -6,23 +6,17 @@
 //! integer it is stored as, a UUID as its 16 bytes. What they mean matters only where values
 //! meet text, as literals are planned and results print ([`print`]).
 
+use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_parquet::footer_plan::{Leaf, Plan};
-use wcol_parquet::physical_type::{BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY, INT32, INT64};
 
 use crate::plan::physical_plan::int_range;
 use crate::plan::refusal::{Refusal, Unread};
 #[cfg(feature = "native")]
 use crate::plan::sql_parser::ResultType;
 use crate::plan::table_files::TableFiles;
-#[cfg(feature = "native")]
-use wcol_parquet::physical_type::{DOUBLE, FLOAT};
-
-/// Parquet's code of BOOLEAN, which the planner has no other use for.
-#[cfg(feature = "native")]
-const BOOLEAN: i32 = 0;
 
 /// Refuse a query reading `columns` of `files`, one table's, unless WCOL reads each as its
 /// files mean it. Columns past the leaves (row ids, computed columns) are WCOL's own.
@@ -68,13 +62,15 @@ fn unread(leaf: &Leaf, fits: impl FnOnce() -> bool) -> Option<Unread> {
     let physical = leaf.physical;
     // Its integer's width in bits, and the decimal digits that width always holds.
     let (width, digits) = match physical {
-        INT32 => (32, 9),
-        INT64 => (64, 18),
+        PhysicalType::Int32 => (32, 9),
+        PhysicalType::Int64 => (64, 18),
         _ => (0, 0),
     };
     match leaf.logical {
         Logical::None => None,
-        Logical::String | Logical::Enum | Logical::Json if physical == BYTE_ARRAY => None,
+        Logical::String | Logical::Enum | Logical::Json if physical == PhysicalType::ByteArray => {
+            None
+        }
         Logical::Date
         | Logical::Time {
             unit: TimeUnit::Millis,
@@ -94,7 +90,11 @@ fn unread(leaf: &Leaf, fits: impl FnOnce() -> bool) -> Option<Unread> {
         {
             None
         }
-        Logical::Uuid if physical == FIXED_LEN_BYTE_ARRAY && leaf.type_length == Some(16) => None,
+        Logical::Uuid
+            if physical == PhysicalType::FixedLenByteArray && leaf.type_length == Some(16) =>
+        {
+            None
+        }
         // As wide as its physical type, or narrower in an INT32. A narrower unsigned integer
         // never reaches the sign bit; a full-width one does from 2^(bits - 1).
         Logical::Integer { bits, signed }
@@ -156,11 +156,11 @@ pub(crate) fn stored_type(leaf: &Leaf) -> ResultType {
             },
             _,
         ) => ResultType::Int53,
-        (_, BOOLEAN) => ResultType::Boolean,
-        (_, INT32) => ResultType::Int32,
-        (_, INT64) => ResultType::Int64,
-        (_, FLOAT) => ResultType::Float32,
-        (_, DOUBLE) => ResultType::Float64,
+        (_, PhysicalType::Boolean) => ResultType::Boolean,
+        (_, PhysicalType::Int32) => ResultType::Int32,
+        (_, PhysicalType::Int64) => ResultType::Int64,
+        (_, PhysicalType::Float) => ResultType::Float32,
+        (_, PhysicalType::Double) => ResultType::Float64,
         (Logical::String | Logical::Enum | Logical::Json, _) => ResultType::Text,
         _ => ResultType::Bytes,
     }
@@ -168,11 +168,15 @@ pub(crate) fn stored_type(leaf: &Leaf) -> ResultType {
 
 /// The logical type of a column that prints as `print`, stored as `physical`: [`print`]'s own,
 /// a DECIMAL of as many digits as its integer always holds.
-pub(crate) fn logical(print: Print, physical: i32) -> Logical {
+pub(crate) fn logical(print: Print, physical: PhysicalType) -> Logical {
     match print {
         Print::Plain => Logical::None,
         Print::Decimal { scale } => Logical::Decimal {
-            precision: if physical == INT32 { 9 } else { 18 },
+            precision: if physical == PhysicalType::Int32 {
+                9
+            } else {
+                18
+            },
             scale,
         },
         Print::Date => Logical::Date,

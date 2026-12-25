@@ -10,7 +10,7 @@ use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::WcolResult;
 
 use super::ParquetSinkColumn;
-use crate::physical_type::{BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY};
+use wcol_data::catalog::PhysicalType;
 
 /// `Encoding`s: PLAIN, RLE of definition levels, and RLE_DICTIONARY.
 const PLAIN: i32 = 0;
@@ -111,14 +111,14 @@ impl FileFooter {
 
 /// A `SchemaElement`.
 fn write_leaf(w: &mut Writer<Bytes>, column: &ParquetSinkColumn) -> Result<(), Error> {
-    w.field_i32(1, column.physical)?;
-    if column.physical == FIXED_LEN_BYTE_ARRAY {
+    w.field_i32(1, column.physical.code())?;
+    if column.physical == PhysicalType::FixedLenByteArray {
         w.field_i32(2, column.type_length)?;
     }
     w.field_i32(3, i32::from(column.optional))?;
     w.field_binary(4, column.name.as_bytes())?;
     let converted = match column.logical {
-        _ if column.physical == BYTE_ARRAY => Some(UTF8),
+        _ if column.physical == PhysicalType::ByteArray => Some(UTF8),
         Logical::Date => Some(DATE),
         _ => None,
     };
@@ -163,7 +163,7 @@ fn write_chunk(
     ];
     w.field_i64(2, long(place.offset)?)?;
     w.field_struct(3, |w| {
-        w.field_i32(1, column.physical)?;
+        w.field_i32(1, column.physical.code())?;
         w.field_header(2, WireType::List)?;
         w.list_header(WireType::I32, encodings.iter().flatten().count() as u32)?;
         for &encoding in encodings.iter().flatten() {

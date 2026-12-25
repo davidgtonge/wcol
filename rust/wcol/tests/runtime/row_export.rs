@@ -9,7 +9,7 @@ use std::io::Write;
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 
 use temp::TempPath;
-use wcol_data::catalog::Logical;
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::WcolResult;
 use wcol_data::OwnedWcolBatch;
 use wcol_parquet::{open_plan, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
@@ -34,7 +34,7 @@ fn source_bytes() -> Vec<u8> {
         vec![ParquetSinkColumn {
             name: "a".into(),
             optional: false,
-            physical: 2,
+            physical: PhysicalType::Int64,
             type_length: 0,
             logical: Logical::None,
             field_id: None,

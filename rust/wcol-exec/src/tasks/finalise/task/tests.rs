@@ -22,7 +22,7 @@ use crate::testutil::{
 };
 use crate::transport::port_budget::Slots;
 use wcol_aggregate::stream::{FrameKind, HEADER_BYTES};
-use wcol_data::catalog::Logical;
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::kernels::sort::SORT_ROW_BYTES;
@@ -258,7 +258,11 @@ fn a_streamed_export_keeps_the_schema_types_of_columns_of_nulls() {
     };
     let parquet = CoordinatorStep::Parquet {
         format: ExportFormat::plain(64),
-        columns: vec![column("URL", 6), column("RegionID", 2), column("m", 5)],
+        columns: vec![
+            column("URL", PhysicalType::ByteArray),
+            column("RegionID", PhysicalType::Int64),
+            column("m", PhysicalType::Double),
+        ],
     };
     let p = FinaliseProgram {
         steps: vec![CoordinatorStep::Project(vec![0, 1, 3]), parquet],
@@ -733,7 +737,11 @@ fn parquet_query() -> (Query, CoordinatorStep) {
     };
     let parquet = CoordinatorStep::Parquet {
         format: ExportFormat::plain(2),
-        columns: vec![column("RegionID", 2), column("c", 2), column("s", 5)],
+        columns: vec![
+            column("RegionID", PhysicalType::Int64),
+            column("c", PhysicalType::Int64),
+            column("s", PhysicalType::Double),
+        ],
     };
     (q, parquet)
 }
@@ -769,7 +777,7 @@ fn a_streamed_shard_export_equals_its_golden() {
     let column = |name: &str| ExportColumn {
         name: name.into(),
         optional: true,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
         field_id: None,
@@ -1167,7 +1175,7 @@ fn row_parquet_bytes_equal_their_golden() {
     let column = |name: &str| ExportColumn {
         name: name.into(),
         optional: true,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
         field_id: None,
@@ -1625,7 +1633,7 @@ fn a_row_finaliser_of_no_producers_writes_its_empty_answer() {
         columns: vec![ExportColumn {
             name: "UserID".into(),
             optional: true,
-            physical: 2,
+            physical: PhysicalType::Int64,
             type_length: 0,
             logical: Logical::None,
             field_id: None,

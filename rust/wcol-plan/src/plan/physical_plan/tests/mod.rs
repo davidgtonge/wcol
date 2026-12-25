@@ -298,7 +298,7 @@ pub(super) fn million_row_keys() -> ParquetMetadataCatalog {
     let mut right = chunk(1, 0, 64, 64);
     right.rows = 1_000_000;
     let mut meta = catalog(vec![left, right]);
-    meta.leaf_physical = vec![1, 1];
+    meta.leaf_physical = vec![Some(PhysicalType::Int32), Some(PhysicalType::Int32)];
     meta
 }
 

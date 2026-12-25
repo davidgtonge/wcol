@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use wcol_data::catalog::PhysicalType;
 use wcol_predicate::integer::IntPred;
 use wcol_predicate::CompiledPredicate;
 use wcol_predicate::{CmpOp, ColumnMeta, Literal, Predicate};
@@ -133,14 +134,14 @@ pub(crate) fn evaluates(spec: &Predicate, columns: &[ColumnMeta]) -> bool {
         return false;
     };
     match meta.physical {
-        1 | 2 => matches!(
+        PhysicalType::Int32 | PhysicalType::Int64 => matches!(
             spec,
             Predicate::Compare {
                 value: Literal::Int(_),
                 ..
             } | Predicate::In { .. }
         ),
-        6 => matches!(
+        PhysicalType::ByteArray => matches!(
             spec,
             Predicate::Like { .. }
                 | Predicate::Compare {

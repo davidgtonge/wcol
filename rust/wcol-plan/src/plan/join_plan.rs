@@ -306,7 +306,7 @@ fn joined_metadata(tables: &[Table<'_>; 2], widths: [u32; 2]) -> ParquetMetadata
     let mut out = ParquetMetadataCatalog::default();
     for (table, width) in tables.iter().zip(widths) {
         let from = &table.metadata;
-        append(&mut out.leaf_physical, &from.leaf_physical, width, -1);
+        append(&mut out.leaf_physical, &from.leaf_physical, width, None);
         append(
             &mut out.leaf_distinct_upper,
             &from.leaf_distinct_upper,

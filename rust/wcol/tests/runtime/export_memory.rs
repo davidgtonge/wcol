@@ -14,6 +14,7 @@ use wcol::export::{parquet_job, run_export, Options, Progress, Target, Unfinishe
 use wcol::native_job::{plan, NativeTable};
 use wcol::run_native::{check_budget, run_native, Executor, Order, Source};
 use wcol_data::catalog::Logical;
+use wcol_data::catalog::PhysicalType;
 use wcol_data::error::WcolResult;
 use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
@@ -35,7 +36,11 @@ fn wide_file(logical: Logical, distinct: usize, group_rows: usize) -> Vec<u8> {
         .map(|column| ParquetSinkColumn {
             name: format!("c{column}"),
             optional: false,
-            physical: if texts { 6 } else { 2 },
+            physical: if texts {
+                PhysicalType::ByteArray
+            } else {
+                PhysicalType::Int64
+            },
             type_length: 0,
             logical,
             field_id: None,

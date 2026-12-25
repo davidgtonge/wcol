@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::footer;
 pub use crate::footer::Leaf;
 use compact_parquet_thrift::parquet::ColumnChunkInfo;
+use wcol_data::catalog::PhysicalType;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chunk {
@@ -104,6 +105,7 @@ fn stat_bytes<'a>(info: &ColumnChunkInfo<'a>) -> (Option<&'a [u8]>, Option<&'a [
 
 fn chunk(info: &ColumnChunkInfo<'_>, pages: footer::Chunk) -> Chunk {
     let (min, max) = stat_bytes(info);
+    let physical = info.physical_type.and_then(PhysicalType::from_code);
     Chunk {
         leaf: info.index,
         row_group: info.row_group,
@@ -111,8 +113,8 @@ fn chunk(info: &ColumnChunkInfo<'_>, pages: footer::Chunk) -> Chunk {
         has_page_index: info.offset_index_offset.is_some()
             || info.column_index_offset.is_some()
             || info.bloom_filter_offset.is_some(),
-        min_i64: int_stat(info.physical_type, min),
-        max_i64: int_stat(info.physical_type, max),
+        min_i64: int_stat(physical, min),
+        max_i64: int_stat(physical, max),
         distinct_count: info
             .distinct_count
             .and_then(|count| u64::try_from(count).ok()),
@@ -120,12 +122,14 @@ fn chunk(info: &ColumnChunkInfo<'_>, pages: footer::Chunk) -> Chunk {
     }
 }
 
-fn int_stat(physical: Option<i32>, bytes: Option<&[u8]>) -> Option<i64> {
+fn int_stat(physical: Option<PhysicalType>, bytes: Option<&[u8]>) -> Option<i64> {
     let bytes = bytes?;
     match physical? {
-        0 if bytes.len() == 1 => Some(i64::from(bytes[0])),
-        1 if bytes.len() == 4 => Some(i32::from_le_bytes(bytes.try_into().ok()?) as i64),
-        2 if bytes.len() == 8 => Some(i64::from_le_bytes(bytes.try_into().ok()?)),
+        PhysicalType::Boolean if bytes.len() == 1 => Some(i64::from(bytes[0])),
+        PhysicalType::Int32 if bytes.len() == 4 => {
+            Some(i32::from_le_bytes(bytes.try_into().ok()?) as i64)
+        }
+        PhysicalType::Int64 if bytes.len() == 8 => Some(i64::from_le_bytes(bytes.try_into().ok()?)),
         _ => None,
     }
 }
@@ -228,7 +232,7 @@ pub fn leaf_distinct_upper(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<Option<u64
                 return None;
             }
             let mut bound: Option<u64> = None;
-            if leaf.physical == 0 {
+            if leaf.physical == PhysicalType::Boolean {
                 bound = Some(2);
             }
             if chunks.iter().all(|chunk| chunk.distinct_count.is_some()) {
@@ -237,7 +241,7 @@ pub fn leaf_distinct_upper(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<Option<u64
                 });
                 bound = Some(bound.map_or(sum, |known| known.min(sum)));
             }
-            if matches!(leaf.physical, 1 | 2)
+            if matches!(leaf.physical, PhysicalType::Int32 | PhysicalType::Int64)
                 && chunks
                     .iter()
                     .all(|chunk| chunk.min_i64.is_some() && chunk.max_i64.is_some())
@@ -316,6 +320,15 @@ mod tests {
         assert_eq!(
             classed(FooterError::Trailer.into()),
             (ErrorClass::BadInput, "parquet footer Trailer".into())
+        );
+    }
+
+    /// As `footer::read` gives a physical type of a code the format does not define.
+    #[test]
+    fn a_physical_type_the_format_does_not_define_is_bad_input() {
+        assert_eq!(
+            classed(FooterError::Schema.into()),
+            (ErrorClass::BadInput, "parquet footer Schema".into())
         );
     }
 }

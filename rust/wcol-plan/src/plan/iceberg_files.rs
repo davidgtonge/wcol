@@ -6,14 +6,12 @@
 use crate::plan::refusal::bad_input;
 use std::collections::BTreeMap;
 
+use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_iceberg::{Column, ColumnType};
 use wcol_parquet::footer::{self, Leaf};
 use wcol_parquet::footer_plan::{Chunk, Plan};
-use wcol_parquet::physical_type::{
-    BOOLEAN, BYTE_ARRAY, DOUBLE, FIXED_LEN_BYTE_ARRAY, FLOAT, INT32, INT64,
-};
 
 /// `files`' footers, each with the leaves of a table of `columns`, in order: its own chunks
 /// where it has the column, by field id, and [`footer::Chunk::ABSENT`] where it was written
@@ -192,32 +190,36 @@ fn unwritten(column: &Column) -> Leaf {
     let time = |unit| Logical::Time { unit, utc: false };
     let timestamp = |unit, utc| Logical::Timestamp { unit, utc };
     let (physical, type_length, logical) = match column.column_type {
-        ColumnType::Boolean => (BOOLEAN, None, Logical::None),
-        ColumnType::Int => (INT32, None, Logical::None),
-        ColumnType::Long => (INT64, None, Logical::None),
-        ColumnType::Float => (FLOAT, None, Logical::None),
-        ColumnType::Double => (DOUBLE, None, Logical::None),
+        ColumnType::Boolean => (PhysicalType::Boolean, None, Logical::None),
+        ColumnType::Int => (PhysicalType::Int32, None, Logical::None),
+        ColumnType::Long => (PhysicalType::Int64, None, Logical::None),
+        ColumnType::Float => (PhysicalType::Float, None, Logical::None),
+        ColumnType::Double => (PhysicalType::Double, None, Logical::None),
         ColumnType::Decimal { precision, scale } => {
             let logical = Logical::Decimal { precision, scale };
             match precision {
-                0..=9 => (INT32, None, logical),
-                10..=18 => (INT64, None, logical),
-                _ => (FIXED_LEN_BYTE_ARRAY, Some(16), logical),
+                0..=9 => (PhysicalType::Int32, None, logical),
+                10..=18 => (PhysicalType::Int64, None, logical),
+                _ => (PhysicalType::FixedLenByteArray, Some(16), logical),
             }
         }
-        ColumnType::Date => (INT32, None, Logical::Date),
-        ColumnType::Time => (INT64, None, time(TimeUnit::Micros)),
-        ColumnType::Timestamp => (INT64, None, timestamp(TimeUnit::Micros, false)),
-        ColumnType::Timestamptz => (INT64, None, timestamp(TimeUnit::Micros, true)),
-        ColumnType::TimestampNs => (INT64, None, timestamp(TimeUnit::Nanos, false)),
-        ColumnType::TimestamptzNs => (INT64, None, timestamp(TimeUnit::Nanos, true)),
-        ColumnType::String => (BYTE_ARRAY, None, Logical::String),
-        ColumnType::Uuid => (FIXED_LEN_BYTE_ARRAY, Some(16), Logical::Uuid),
+        ColumnType::Date => (PhysicalType::Int32, None, Logical::Date),
+        ColumnType::Time => (PhysicalType::Int64, None, time(TimeUnit::Micros)),
+        ColumnType::Timestamp => (
+            PhysicalType::Int64,
+            None,
+            timestamp(TimeUnit::Micros, false),
+        ),
+        ColumnType::Timestamptz => (PhysicalType::Int64, None, timestamp(TimeUnit::Micros, true)),
+        ColumnType::TimestampNs => (PhysicalType::Int64, None, timestamp(TimeUnit::Nanos, false)),
+        ColumnType::TimestamptzNs => (PhysicalType::Int64, None, timestamp(TimeUnit::Nanos, true)),
+        ColumnType::String => (PhysicalType::ByteArray, None, Logical::String),
+        ColumnType::Uuid => (PhysicalType::FixedLenByteArray, Some(16), Logical::Uuid),
         ColumnType::Fixed(length) => {
             let length = i32::try_from(length).ok();
-            (FIXED_LEN_BYTE_ARRAY, length, Logical::None)
+            (PhysicalType::FixedLenByteArray, length, Logical::None)
         }
-        ColumnType::Binary => (BYTE_ARRAY, None, Logical::None),
+        ColumnType::Binary => (PhysicalType::ByteArray, None, Logical::None),
         ColumnType::Other => return nested(&column.name),
     };
     Leaf {
@@ -235,7 +237,7 @@ fn unwritten(column: &Column) -> Leaf {
 fn nested(name: &str) -> Leaf {
     Leaf {
         name: name.to_owned(),
-        physical: BYTE_ARRAY,
+        physical: PhysicalType::ByteArray,
         type_length: None,
         logical: Logical::None,
         max_def: 2,

@@ -8,7 +8,7 @@ use crate::plan::execution_graph::{build_join_graph, ExecutionPlan};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
     join_shape, join_task_count, row_id_column, ParquetMetadataCatalog, PhysicalPlannerConfig,
-    ScanPlan, WcolPhysicalPlan, MAX_SIDE_SCANS,
+    ScanPlan, Sink, WcolPhysicalPlan, MAX_SIDE_SCANS,
 };
 use crate::plan::query_dispatch::{
     computed_catalog_column, leaf_columns, lower_rows, node_programs, row_id_catalog_column,
@@ -229,7 +229,7 @@ impl PlannedJoin<'_> {
         let config = PhysicalPlannerConfig {
             max_nodes: config.max_nodes.min(MAX_SIDE_SCANS),
             scans_memory: config.scans_memory.map(|memory| memory / 2),
-            parquet: None,
+            sink: Sink::ROWS,
             partition_columns: Vec::new(),
             ..config.clone()
         };

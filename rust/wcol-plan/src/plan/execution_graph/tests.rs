@@ -2,7 +2,8 @@ use super::*;
 use crate::plan::refusal::Refusal;
 use crate::plan::table_files::TableFiles;
 use crate::plan::{
-    plan_query_graph, CrossSlot, Merge, PhysicalPlannerConfig, Shape, Tables, WcolPhysicalPlan,
+    plan_query_graph, CrossSlot, Merge, PhysicalPlannerConfig, Shape, Sink, Tables,
+    WcolPhysicalPlan,
 };
 use std::path::PathBuf;
 use wcol_aggregate::Cut;
@@ -198,7 +199,7 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
     let (_, footer) = open_plan(&path).unwrap();
     let config = PhysicalPlannerConfig {
         min_bytes_per_node: 1,
-        parquet: Some(ExportFormat::plain(4096)),
+        sink: Sink::Parquet(ExportFormat::plain(4096)),
         ..PhysicalPlannerConfig::for_coordinator(4)
     };
     let (exec, plan, _) = crate::plan::plan_query_job(
@@ -660,7 +661,7 @@ fn built(
 ) {
     let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(reducers);
-    config.parquet = export_rows.map(ExportFormat::plain);
+    config.sink = export_rows.map_or(Sink::ROWS, |rows| Sink::Parquet(ExportFormat::plain(rows)));
     let (exec, plan) = plan_query_graph(sql, "flat", &flat_footer(), 2, 8, &config).unwrap();
     let steps = crate::plan::result::finalize_steps(merge(&plan)).unwrap();
     (exec, steps)
@@ -960,7 +961,7 @@ fn a_having_of_no_one_count_is_written_in_shards_of_many_groups() {
     let planned = |sql: &str, memory: u64| {
         let mut config = PhysicalPlannerConfig {
             cross_slot: CrossSlot::Thread,
-            parquet: Some(ExportFormat::plain(4096)),
+            sink: Sink::Parquet(ExportFormat::plain(4096)),
             ..PhysicalPlannerConfig::for_coordinator(1)
         };
         config.within(memory);
@@ -1117,7 +1118,7 @@ fn a_native_export_of_complementary_families_is_a_shard_a_partition_of_many_grou
     let footer = open_plan(&path).unwrap().1;
     let mut config = PhysicalPlannerConfig {
         cross_slot: CrossSlot::Thread,
-        parquet: Some(ExportFormat::plain(4096)),
+        sink: Sink::Parquet(ExportFormat::plain(4096)),
         ..Default::default()
     };
     config.hash_aggregate.reducers = Some(2);

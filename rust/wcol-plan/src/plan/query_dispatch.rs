@@ -208,7 +208,7 @@ pub(crate) fn plan_logical_job(
     // The footer counts the rows of a client's one group, and does nothing else without a column.
     // Any other plan has a scan, whose scanner reads one.
     let one_group = logical.aggregate().is_some_and(|a| a.group_by.is_empty());
-    let counted = one_group && logical.computed.is_empty() && config.parquet.is_none();
+    let counted = one_group && logical.computed.is_empty() && config.sink.format().is_none();
     if logical.columns.is_empty() && !counted {
         logical.columns.extend(narrowest(&table.files));
     }
@@ -411,10 +411,10 @@ pub(crate) fn shape_graph(
             // An answer's reader finds each column by its id, so rows that hold just those it has
             // need no projection, and with no other step their frames pass on whole.
             let project = root_project(*sink, project, columns)
-                .filter(|project| *sink != Sink::Rows || !send_just(&programs, project));
+                .filter(|project| sink.format().is_some() || !send_just(&programs, project));
             let file = row_file(*sink, catalog(&programs), windows, columns)?;
             let steps = row_steps(windows, sort, *limit, project.as_deref(), file);
-            let root = row_root_program(programs.len() as u32, steps);
+            let root = row_root_program(programs.len() as u32, fetched(*sink, steps));
             build_row_graph(programs, root, config)
         }
         // Each window task computes the windows of the partitions it holds, then the root
@@ -431,6 +431,7 @@ pub(crate) fn shape_graph(
             let project = root_project(*sink, project, columns);
             let file = row_file(*sink, catalog(&programs), windows, columns)?;
             let root = row_steps(&[], sort, *limit, project.as_deref(), file);
+            let root = fetched(*sink, root);
             build_hash_window_graph(programs, config, window, root, partitioning.partitions)
         }
         Shape::Gather(merge) => {
@@ -475,7 +476,7 @@ pub(crate) fn root_project(
 ) -> Option<Vec<u32>> {
     match sink {
         Sink::Parquet { .. } => Some(columns.iter().map(|column| column.column).collect()),
-        Sink::Rows => project.clone(),
+        Sink::Rows { .. } => project.clone(),
     }
 }
 
@@ -494,9 +495,33 @@ fn merge_steps(
     catalog: &[CatalogColumn],
 ) -> WcolResult<Vec<CoordinatorStep>> {
     match merge.sink {
-        Sink::Rows => Ok(finalize_steps(merge)?),
+        Sink::Rows { .. } => Ok(fetched(merge.sink, finalize_steps(merge)?)),
         Sink::Parquet(format) => export_steps(merge, columns, catalog, format),
     }
+}
+
+/// `steps`, a root's, fetching no more rows than `sink` takes: one past a capped answer's cap,
+/// by which its printer sees that the cap hid rows. A smaller SQL limit stays: each limit
+/// fetches the lesser, after the query's own ORDER BY and OFFSET; steps without one gain one.
+fn fetched(sink: Sink, mut steps: Vec<CoordinatorStep>) -> Vec<CoordinatorStep> {
+    let Sink::Rows { cap: Some(cap) } = sink else {
+        return steps;
+    };
+    let want = u64::from(cap.get()) + 1;
+    let mut found = false;
+    for step in steps.iter_mut() {
+        if let CoordinatorStep::Limit { fetch, .. } = step {
+            found = true;
+            *fetch = Some(fetch.unwrap_or(want).min(want));
+        }
+    }
+    if !found {
+        steps.push(CoordinatorStep::Limit {
+            skip: 0,
+            fetch: Some(want),
+        });
+    }
+    steps
 }
 
 /// The footer's answer as `rows` rows, its one or none: aggregate `i`'s value is column `i`, then
@@ -564,5 +589,36 @@ mod tests {
             .expect("an overflow");
         assert_eq!(err.class(), ErrorClass::BadInput);
         assert_eq!(err.as_str(), "Overflow");
+    }
+
+    #[test]
+    fn a_capped_answers_root_caps_its_fetch() {
+        let capped = Sink::Rows {
+            cap: core::num::NonZeroU32::new(10),
+        };
+        let limit = |skip, fetch| CoordinatorStep::Limit {
+            skip,
+            fetch: Some(fetch),
+        };
+        assert_eq!(
+            fetched(capped, vec![limit(3, 100)]),
+            vec![limit(3, 11)],
+            "one row past the cap"
+        );
+        assert_eq!(
+            fetched(capped, vec![limit(3, 5)]),
+            vec![limit(3, 5)],
+            "a smaller SQL limit stays"
+        );
+        let project = CoordinatorStep::Project(vec![1, 0]);
+        assert_eq!(
+            fetched(capped, vec![project.clone()]),
+            vec![project.clone(), limit(0, 11)]
+        );
+        // An answer without a cap, and a file, take every row.
+        let format = wcol_exec::tasks::finalise::coordinator::ExportFormat::plain(8);
+        for sink in [Sink::ROWS, Sink::Parquet(format)] {
+            assert_eq!(fetched(sink, vec![project.clone()]), vec![project.clone()]);
+        }
     }
 }

@@ -17,7 +17,7 @@ use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::ExecutionPlan;
 use crate::plan::job_plan::take_footers;
 use crate::plan::join_plan::plan_join;
-use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan};
+use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, Sink, WcolPhysicalPlan};
 use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error, Table};
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
@@ -353,10 +353,12 @@ fn plan_nested(
                 2
             };
             query.limit = Some(query.limit.map_or(cap, |limit| limit.min(cap)));
+            // Every row of it, whatever cap the job's answer has.
+            config.sink = Sink::ROWS;
         }
         Nesting::Table | Nesting::Merged | Nesting::Operand { .. } => {
             let rows = ParquetOutputPolicy::default().target_row_group_rows;
-            config.parquet = Some(ExportFormat::plain(rows as u32));
+            config.sink = Sink::Parquet(ExportFormat::plain(rows as u32));
             config.share_files(match nesting {
                 Nesting::Operand { count, .. } => count,
                 _ => 1,

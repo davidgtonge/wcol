@@ -101,7 +101,7 @@ fn ordered_parquet_scan_plans_range_exchange() {
     let (_, footer) = open_plan(&path).unwrap();
     let config = PhysicalPlannerConfig {
         min_bytes_per_node: 1,
-        parquet: Some(ExportFormat::plain(4096)),
+        sink: wcol_plan::plan::Sink::Parquet(ExportFormat::plain(4096)),
         ..PhysicalPlannerConfig::for_coordinator(4)
     };
     let sql = "SELECT d, p FROM t ORDER BY d, p";

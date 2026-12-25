@@ -2,6 +2,7 @@
 //! the shape that runs after its scans.
 
 use super::*;
+use core::num::NonZeroU32;
 use wcol_exec::program::types::{check_aggregates, check_values, KeyOrder};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::scan::program::{Keep, TopK};
@@ -88,10 +89,24 @@ pub struct Merge {
 /// Where a graph's root sends the rows it finishes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sink {
-    /// Row frames, for a JSON answer.
-    Rows,
+    /// Row frames, for a JSON answer: of at most `cap` rows, where it has a cap. Its root then
+    /// fetches one row more, by which the answer shows that the cap hid some.
+    Rows { cap: Option<NonZeroU32> },
     /// One Parquet object.
     Parquet(ExportFormat),
+}
+
+impl Sink {
+    /// Row frames, however many.
+    pub const ROWS: Self = Self::Rows { cap: None };
+
+    /// The format of the Parquet it writes, if it writes any.
+    pub fn format(self) -> Option<ExportFormat> {
+        match self {
+            Self::Rows { .. } => None,
+            Self::Parquet(format) => Some(format),
+        }
+    }
 }
 
 /// Check `plan` before it is placed: an aggregate has keys or aggregates, each aggregate's
@@ -323,14 +338,6 @@ fn ordered(plan: &WcolLogicalPlan) -> bool {
     !plan.sort.is_empty() || plan.limit.is_some()
 }
 
-/// What takes a plan's rows.
-fn sink(config: &PhysicalPlannerConfig) -> Sink {
-    match config.parquet {
-        Some(format) => Sink::Parquet(format),
-        None => Sink::Rows,
-    }
-}
-
 /// Refuses a `partitionBy` of what is not a Parquet export of scanned, filtered or projected
 /// rows.
 fn check_partitioned(
@@ -340,7 +347,7 @@ fn check_partitioned(
     if config.partition_columns.is_empty() {
         return Ok(());
     }
-    if config.parquet.is_none() {
+    if config.sink.format().is_none() {
         return Err(PlaceError::Unsupported(
             "partitionBy requires a parquet sink",
         ));
@@ -386,7 +393,7 @@ fn aggregate_shape(
     let group_by = &aggregate.group_by;
     let whole = |by: Partitioning| by.partial_keys(group_by) == HashKeys::Groups;
     let many = |by: Partitioning| many_groups(group_by, by.partitions, metadata, rows.source);
-    let shards = config.parquet.is_some()
+    let shards = config.sink.format().is_some()
         && !ordered(plan)
         && match aggregate.keep {
             None => exchange(true)?.is_none_or(whole),
@@ -396,7 +403,7 @@ fn aggregate_shape(
         aggregate: aggregate.clone(),
         sort,
         limit,
-        sink: sink(config),
+        sink: config.sink,
         shards,
     };
     Ok(match exchange(shards)? {
@@ -427,7 +434,7 @@ pub(super) fn plan_shape(
         }
         Body::Rows { project, windows } => (project.clone(), windows.clone()),
     };
-    let sink = sink(config);
+    let sink = config.sink;
     let (sort, limit) = (plan.sort.clone(), plan.limit);
     let row_bytes = window_row_bytes(plan.columns.len(), &windows);
     if let Some(partitioning) =

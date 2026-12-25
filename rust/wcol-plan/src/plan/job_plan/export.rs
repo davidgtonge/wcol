@@ -74,7 +74,7 @@ pub(super) fn plan_export(
     };
     let mut config = PhysicalPlannerConfig {
         max_nodes: max_nodes.max(1),
-        parquet: Some(format),
+        sink: Sink::Parquet(format),
         ..config
     };
     let mut placed = planned.place(batch_rows, &config)?;

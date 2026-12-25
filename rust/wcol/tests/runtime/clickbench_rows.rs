@@ -174,7 +174,7 @@ fn execute(path: &Path, sql: &str, nodes: u32, order: Order) -> Ran {
             &plan,
             WcolPhysicalPlan::Scans(ScanPlan {
                 shape: Shape::Rows {
-                    sink: Sink::Rows,
+                    sink: Sink::ROWS,
                     ..
                 },
                 ..

@@ -112,7 +112,7 @@ fn root_output(steps: &[CoordinatorStep]) -> RootOutputKind {
 /// What a finaliser sends on to `sink`.
 pub(super) fn sink_output(sink: Sink) -> RootOutputKind {
     match sink {
-        Sink::Rows => RootOutputKind::Rows,
+        Sink::Rows { .. } => RootOutputKind::Rows,
         Sink::Parquet { .. } => RootOutputKind::Parquet,
     }
 }

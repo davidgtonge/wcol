@@ -1008,7 +1008,7 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
         &picked,
         32_768,
         &config,
-        wcol_plan::plan::Sink::Rows,
+        wcol_plan::plan::Sink::ROWS,
     )
     .unwrap()
     else {
@@ -1298,7 +1298,7 @@ fn full_hits_wide_topk_reads_rows_late() {
         &picked,
         1024,
         &config,
-        wcol_plan::plan::Sink::Rows,
+        wcol_plan::plan::Sink::ROWS,
     )
     .unwrap() else {
         panic!("Q23 reads its rows back in a graph");

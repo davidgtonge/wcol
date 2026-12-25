@@ -229,29 +229,23 @@ fn a_decimal_keeps_the_digits_of_its_scale() {
     assert_eq!(rows, [Some("-377".to_string())]);
 }
 
-/// Typed arrays hold a TIME as the integer it is, and `column` does not look at it: the query
-/// refuses a time outside the day before any batch of either form is made (`check` of
-/// `wcol::query`, which `a_time_outside_the_day_is_refused` of its tests holds to).
+/// `column` does not look at a TIME: the query refuses one outside the day before any batch of
+/// either form is made (`check` of `wcol::query`, which `a_time_outside_the_day_is_refused` of
+/// its tests holds to).
 #[test]
-fn a_time_outside_the_day_is_the_files_error_in_a_row() {
+fn a_time_is_text_in_a_row_up_to_the_days_end_and_its_integer_in_a_typed_array() {
     let ty = ResultType::Time {
         unit: MICROS,
         utc: false,
     };
-    let outside = refused(wide(&[-3_600_000_000], &[1]), ty, Form::Rows);
-    assert_eq!(outside.class(), ErrorClass::BadInput);
-    assert!(outside
-        .as_str()
-        .contains("TIME -3600000000 in MICROS is not a time of day"));
     // 24:00:00 is the day's end, and the last TIME there is.
     let day = 86_400_000_000;
-    assert!(column(wide(&[day + 1], &[1]), ty, Form::Rows).is_err());
     let last = parts(wide(&[day - 1, day], &[1, 1]), ty, Form::Rows);
     assert_eq!(
         last,
         ["23:59:59.999999", "24:00:00"].map(|time| Some(time.to_string()))
     );
-    // A row that is NULL holds no time to refuse.
+    // A row that is NULL holds no time.
     assert_eq!(parts(wide(&[-1], &[0]), ty, Form::Rows), [None]);
     let [_, values, _] = column(wide(&[day + 1], &[1]), ty, Form::Columns).unwrap();
     assert_eq!(values.numbers::<i64>(), [day + 1]);

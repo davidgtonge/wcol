@@ -123,7 +123,7 @@ fn partition_for_row(
     keys: &[&WcolColumn<'_>],
     row: usize,
     plan: &RangePartitionPlan,
-) -> Result<usize, String> {
+) -> Result<usize, &'static str> {
     for (index, split) in plan.splits.iter().enumerate() {
         if cmp_row_split(keys, row, &plan.keys, split)? == Ordering::Less {
             return Ok(index);
@@ -138,7 +138,7 @@ fn cmp_row_split(
     row: usize,
     keys: &[SortKey],
     split: &[Option<Literal>],
-) -> Result<Ordering, String> {
+) -> Result<Ordering, &'static str> {
     for ((column, key), bound) in columns.iter().zip(keys).zip(split) {
         let value = column.entry(row)?;
         let ordering =

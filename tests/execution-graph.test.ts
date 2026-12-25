@@ -110,7 +110,7 @@ describe("execution graph wire errors", () => {
 
   it("rejects the tags of earlier layouts", () => {
     for (const tag of [4, 5, 6]) {
-      assert.throws(() => decodeExecutionPlanWire(changed(0, tag)), new RegExp(`unsupported plan wire tag ${tag}`));
+      assert.throws(() => decodeExecutionPlanWire(changed(0, tag)), { errorClass: "bug", message: `unsupported plan wire tag ${tag}` });
     }
   });
 });

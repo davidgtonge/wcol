@@ -48,8 +48,6 @@ const IMPORT = /(?:\bfrom|\bimport)\s*\(?\s*["']([^"']+)["']/g;
 
 /** An error made with no class: `new Error(`, `new RangeError(` and the like, not `new WcolError(`. */
 const PLAIN_ERROR = /\bnew (?!WcolError\b)\w*Error\(/;
-/** Shipped TypeScript whose plain errors are still to class. */
-const UNCLASSED: readonly string[] = ["src/runtime/execution-graph.ts"];
 
 /** `wcol-exec`'s modules, lowest first. Its tests may use any of them. */
 const EXEC_MODULES = ["program", "kernels", "transport", "tasks", "stream_pool", "ffi"];
@@ -111,7 +109,6 @@ describe("architecture (docs/crate-layout.md)", () => {
     const shipped = [...sources(path.join(root, "src")), ...sources(path.join(root, "cloudflare/src"))];
     const plain = shipped.flatMap((file) => {
       const name = path.relative(root, file);
-      if (UNCLASSED.includes(name)) return [];
       const lines = fs.readFileSync(file, "utf8").split("\n");
       return lines.flatMap((line, at) => (PLAIN_ERROR.test(line) ? [`${name}:${at + 1}`] : []));
     });

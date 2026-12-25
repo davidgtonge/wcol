@@ -36,6 +36,24 @@ export function footerCache(maxBytes: number): (source: QuerySource) => Promise<
   };
 }
 
+/** `source`, counting its reads. */
+export function counted(source: QuerySource): QuerySource & { reads(): number; bytes(): number } {
+  let reads = 0;
+  let bytes = 0;
+  return {
+    size: source.size,
+    version: source.version,
+    read: async (offset, length) => {
+      const out = await source.read(offset, length);
+      reads += 1;
+      bytes += out.byteLength;
+      return out;
+    },
+    reads: () => reads,
+    bytes: () => bytes,
+  };
+}
+
 /** A dropped or picked file: each read slices it, so the file is never read whole. */
 export function blobSource(blob: Blob): QuerySource {
   return {

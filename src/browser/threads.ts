@@ -1,7 +1,7 @@
 /**
  * A query's threads: Web Workers that run every task the plan puts on a node's slot, slot `s` on
- * thread `s % count`. The query worker keeps the coordinator's tasks, the reads, the units the
- * scans claim and the memory budget.
+ * thread `s % count`. The query worker keeps the coordinator's tasks, the units the scans claim,
+ * the memory budget and the reads, but those of a file, which each thread reads itself.
  */
 
 import { COORDINATOR_SLOT } from "../runtime/execution-graph.ts";
@@ -35,11 +35,14 @@ function queryMethods(thread: number, host: () => ThreadHost) {
 export type ThreadWorker = Port & { terminate(): void };
 export type OpenThread = (failed: (error: Error) => void) => ThreadWorker;
 
+/** What a thread read of the query's file itself, and spilled. */
+export type ThreadIo = { reads: number; bytesRead: number; spilledBytes: number };
+
 export type QueryThreads = {
   /** The adapter of the query's next graph, for its tasks off the coordinator. */
   graph(host: ThreadHost, rowMemoryBytes: number): Promise<GraphRemote>;
-  /** Delete the threads' spill files, and stop them; resolves with the bytes they spilled. */
-  end(): Promise<number>;
+  /** Delete the threads' spill files, and stop them; resolves with what they did together. */
+  end(): Promise<ThreadIo>;
 };
 
 /** Whether `tasks` need threads: some run off the coordinator's slot. */
@@ -58,8 +61,8 @@ export function canRunThreads(): boolean {
   }
 }
 
-/** Start `count` threads, connected to each other. */
-export async function startThreads(count: number, module: WebAssembly.Module, open: OpenThread): Promise<QueryThreads> {
+/** Start `count` threads, connected to each other, which read the query's source themselves if it is `file`. */
+export async function startThreads(count: number, module: WebAssembly.Module, open: OpenThread, file?: Blob): Promise<QueryThreads> {
   let current: ThreadHost | undefined;
   const host = (): ThreadHost => {
     if (!current) throw new Error("a thread asked for work before its graph began");
@@ -119,7 +122,7 @@ export async function startThreads(count: number, module: WebAssembly.Module, op
     for (const { worker } of threads) worker.terminate();
   };
   try {
-    await Promise.all(threads.map(({ call, ports }) => call("connect", ports, ports.filter((port) => port !== null))));
+    await Promise.all(threads.map(({ call, ports }) => call("connect", { ports, file }, ports.filter((port) => port !== null))));
   } catch (error) {
     stop();
     throw error;
@@ -132,8 +135,9 @@ export async function startThreads(count: number, module: WebAssembly.Module, op
     },
     end: async () => {
       try {
-        const spilled = await Promise.all(threads.map(({ call }) => call("end", undefined)));
-        return spilled.reduce((sum, bytes) => sum + bytes, 0);
+        const each = await Promise.all(threads.map(({ call }) => call("end", undefined)));
+        const total = (of: (io: ThreadIo) => number) => each.reduce((sum, io) => sum + of(io), 0);
+        return { reads: total((io) => io.reads), bytesRead: total((io) => io.bytesRead), spilledBytes: total((io) => io.spilledBytes) };
       } finally {
         stop();
       }

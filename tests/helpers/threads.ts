@@ -17,6 +17,6 @@ const openNodeThread: OpenThread = (failed) => {
   };
 };
 
-export async function startNodeThreads(count: number, open = openNodeThread): Promise<QueryThreads> {
-  return startThreads(count, await WebAssembly.compile(fs.readFileSync(WASM)), open);
+export async function startNodeThreads(count: number, open = openNodeThread, file?: Blob): Promise<QueryThreads> {
+  return startThreads(count, await WebAssembly.compile(fs.readFileSync(WASM)), open, file);
 }

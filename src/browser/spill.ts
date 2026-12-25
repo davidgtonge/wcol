@@ -39,20 +39,21 @@ export function querySpill(open: () => Promise<SpillFile>): QuerySpill {
   };
   const read = async (extents: readonly Extent[], offset: number, length: number): Promise<Uint8Array<ArrayBuffer>> => {
     const file = await (opened ??= open());
-    const out = new Uint8Array(length);
+    const end = extents.reduce((sum, extent) => sum + extent.length, 0);
+    const out = new Uint8Array(Math.max(0, Math.min(length, end - offset)));
     let start = 0;
     let filled = 0;
     for (const extent of extents) {
       const from = offset + filled - start;
-      if (filled < length && from < extent.length) {
-        const wanted = Math.min(length - filled, extent.length - from);
+      if (filled < out.length && from < extent.length) {
+        const wanted = Math.min(out.length - filled, extent.length - from);
         const got = file.read(out.subarray(filled, filled + wanted), { at: extent.at + from });
         if (got !== wanted) throw new Error(`the spill file gave ${got} of ${wanted} bytes`);
         filled += wanted;
       }
       start += extent.length;
     }
-    return out.subarray(0, filled);
+    return out;
   };
   return {
     bucket: {
@@ -81,7 +82,7 @@ export function querySpill(open: () => Promise<SpillFile>): QuerySpill {
         const extents = runs.get(key);
         if (!extents) return null;
         const bytes = await read(extents, range.offset, range.length);
-        return { arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) };
+        return { arrayBuffer: async () => bytes.buffer };
       },
     },
     bytesWritten: () => end,

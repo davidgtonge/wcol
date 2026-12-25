@@ -77,6 +77,23 @@ test("threads give the answers one gives", async () => {
   }
 });
 
+test("threads read a file themselves, and count what they read", async () => {
+  // In memory: Node does not clone a blob of a file on disk.
+  const file = new Blob([fs.readFileSync(SAMPLE)]);
+  const sql = "SELECT RegionID, COUNT(*) FROM hits GROUP BY RegionID ORDER BY COUNT(*) DESC, RegionID LIMIT 10";
+  const one = await query(sql, blobSource(file));
+  let footerReads = 0;
+  const footerOnly: QuerySource = { ...blobSource(file), read: async (offset, length) => {
+    if (offset < file.size / 2) throw new Error("a scan read through the query worker");
+    footerReads += 1;
+    return blobSource(file).read(offset, length);
+  } };
+  const two = await queryOnThreads(2, sql, footerOnly, undefined, () => startNodeThreads(2, undefined, file));
+  assert.equal(two.text, one.text);
+  assert.ok(two.stats.reads > footerReads);
+  assert.equal(two.stats.bytesRead, one.stats.bytesRead);
+});
+
 test("threads spill within their budget, and answer as one that has room", async () => {
   const source = blobSource(await openAsBlob(SAMPLE));
   const sql = "SELECT WatchID, URL, COUNT(*) AS c FROM hits GROUP BY WatchID, URL ORDER BY c DESC, WatchID LIMIT 20";

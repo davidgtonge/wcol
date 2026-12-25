@@ -79,7 +79,7 @@ async function answer(message: QueryMessage): Promise<QueryAnswer> {
       post({ kind: "confirm", id: message.id, downloadBytes });
     });
   const request = { sql: message.sql, table: message.table, location };
-  const { text, stats } = await runBrowserQuery(wasm, profile, request, source, footers, yieldNow, openSpillFile, confirmDownload, () => startThreads(profile.threads, module, openThread));
+  const { text, stats } = await runBrowserQuery(wasm, profile, request, source, footers, yieldNow, openSpillFile, confirmDownload, () => startThreads(profile.threads, module, openThread, message.source.kind === "file" ? message.source.file : undefined));
   const parsed = JSON.parse(text) as { columns: string[]; rows: unknown[][]; truncated?: boolean };
   return { columns: parsed.columns, rows: parsed.rows, truncated: parsed.truncated === true, stats };
 }

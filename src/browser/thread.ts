@@ -1,7 +1,8 @@
 /**
  * One thread of a query: a Web Worker that runs the tasks of the plan's slots given to it, on the
- * in-process adapter. It reads the query's sources and claims its scans' units through the query
- * worker, sends edges to the other threads itself, and spills to a file of its own.
+ * in-process adapter. It claims its scans' units through the query worker, and reads the query's
+ * sources through it too, but a file itself: a browser gives several workers more of a file a
+ * second than one. It sends edges to the other threads itself, and spills to a file of its own.
  */
 
 import { bytesSink, createInProcessRemote, type InProcessRemote } from "../runtime/coordinator/in-process.ts";
@@ -9,14 +10,18 @@ import type { EdgeDestination, PreparedTask, RunnableTask, ScanOutput, TaskOutpu
 import { errorReceipt, receiptError, type ErrorReceipt } from "../runtime/error-class.ts";
 import { instantiateWasm } from "../runtime/host/wasm.ts";
 import { connect, moved, type Caller, type Port } from "./calls.ts";
+import { blobSource, counted } from "./source.ts";
 import { querySpill, type SpillFile } from "./spill.ts";
-import type { QueryMethods } from "./threads.ts";
+import type { QueryMethods, ThreadIo } from "./threads.ts";
 
 /** A prepared task's output, as it crosses to its thread: a stream comes back with the task. */
 export type ThreadOutput = Exclude<TaskOutput, { kind: "stream" }> | { kind: "stream" };
 
 type Edge = { taskId: number; input: number; stream: ReadableStream<Uint8Array> };
 type PeerMethods = { accept(edge: Edge): Promise<{ value: undefined; transfer: Transferable[] }> };
+
+/** The query's own source among its graphs' (`QueryHost`): the tables its steps wrote come after. */
+const QUERY_SOURCE = 0;
 
 const nothing = () => moved(undefined);
 
@@ -34,6 +39,7 @@ function threadMethods(query: Caller<QueryMethods>, openSpill: () => Promise<Spi
   const spill = querySpill(openSpill);
   /** The other threads, by index; none at this one's own. */
   let peers: (Caller<PeerMethods> | undefined)[] = [];
+  let file: ReturnType<typeof counted> | undefined;
   let graphs = 0;
   let current: Running | undefined;
   const running = (): Running => {
@@ -54,8 +60,9 @@ function threadMethods(query: Caller<QueryMethods>, openSpill: () => Promise<Spi
     await (peer ? peer("accept", { taskId, input, stream }, [stream]) : accept({ taskId, input, stream }));
   };
   return {
-    /** Port `i` leads to thread `i`, null at this one's own index. */
-    connect: async (ports: readonly (MessagePort | null)[]) => {
+    /** Port `i` leads to thread `i`, null at this one's own index; `blob` is the query's source, if a file. */
+    connect: async ({ ports, file: blob }: { ports: readonly (MessagePort | null)[]; file?: Blob }) => {
+      file = blob && counted(blobSource(blob));
       peers = ports.map((port) => (port ? connect<PeerMethods>(port, { accept }) : undefined));
       for (const port of ports) port?.start();
       return nothing();
@@ -73,7 +80,7 @@ function threadMethods(query: Caller<QueryMethods>, openSpill: () => Promise<Spi
           memories.push(instance.memory);
           return instance;
         },
-        readAt: (source, offset, length) => query("read", { source, offset, length }),
+        readAt: (source, offset, length) => (file && source === QUERY_SOURCE ? file.read(offset, length) : query("read", { source, offset, length })),
         nextUnit: (taskId) => query("nextUnit", taskId),
         openSink: () => bytesSink((bytes) => (sinkBytes += bytes)),
         spill: (task) => ({ bucket: spill.bucket, keyPrefix: `g${graphId}/t${task.taskId}/` }),
@@ -117,10 +124,10 @@ function threadMethods(query: Caller<QueryMethods>, openSpill: () => Promise<Spi
       await running().remote.abortTask?.(task, receiptError(reason));
       return nothing();
     },
-    /** Delete what the thread spilled; answers with the bytes it wrote. */
+    /** Delete what the thread spilled; answers with what it read and wrote. */
     end: async () => {
       await spill.end();
-      return moved(spill.bytesWritten());
+      return moved<ThreadIo>({ reads: file?.reads() ?? 0, bytesRead: file?.bytes() ?? 0, spilledBytes: spill.bytesWritten() });
     },
   };
 }

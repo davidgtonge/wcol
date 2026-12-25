@@ -12,6 +12,7 @@ import { bySlot, runGraph } from "../runtime/coordinator/run-graph.ts";
 import { localWork } from "../runtime/coordinator/unit-claims.ts";
 import type { WcolStreamWasm } from "../runtime/host/wasm-stream.ts";
 import { admit, planRequestFor, resultBytesFor, rowBytesFor, type BrowserProfile, type TableLocation } from "./profile.ts";
+import { counted } from "./source.ts";
 import { querySpill, type SpillFile } from "./spill.ts";
 import { needsThreads, type QueryThreads } from "./threads.ts";
 
@@ -38,24 +39,6 @@ export type QueryStats = {
   /** Bytes the query wrote to its spill file. */
   spilledBytes: number;
 };
-
-/** `source`, counting its reads. */
-function counted(source: QuerySource): QuerySource & { reads(): number; bytes(): number } {
-  let reads = 0;
-  let bytes = 0;
-  return {
-    size: source.size,
-    version: source.version,
-    read: async (offset, length) => {
-      const out = await source.read(offset, length);
-      reads += 1;
-      bytes += out.byteLength;
-      return out;
-    },
-    reads: () => reads,
-    bytes: () => bytes,
-  };
-}
 
 /**
  * Run `request` over `source`, its footer from `footer`; resolves with the answer's JSON text.
@@ -189,10 +172,10 @@ export async function runBrowserQuery(
     );
     if (ran.answer.kind !== "json") throw new Error("the browser answers in JSON rows");
     measure();
-    const spilledByThreads = (await threads?.end()) ?? 0;
+    const byThreads = (await threads?.end()) ?? { reads: 0, bytesRead: 0, spilledBytes: 0 };
     return {
       text: ran.answer.text,
-      stats: { planMs: ran.planMs, runMs: ran.runMs - waitedMs, reads: reader.reads(), bytesRead: reader.bytes(), fileBytes: source.size, peakMemoryBytes, spilledBytes: spill.bytesWritten() + spilledByThreads },
+      stats: { planMs: ran.planMs, runMs: ran.runMs - waitedMs, reads: reader.reads() + byThreads.reads, bytesRead: reader.bytes() + byThreads.bytesRead, fileBytes: source.size, peakMemoryBytes, spilledBytes: spill.bytesWritten() + byThreads.spilledBytes },
     };
   } catch (error) {
     // Its own failure is the news, not that of a thread it stops.

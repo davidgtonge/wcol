@@ -24,12 +24,14 @@ use crate::program::row_id::{row_id, RowPosition};
 mod case;
 mod compare;
 mod concat;
+mod fingerprint;
 mod ints;
 mod number;
 mod text;
 use case::Case;
 use compare::TextCompare;
 use concat::{Concat, DIGITS};
+use fingerprint::Fingerprints;
 use ints::{Held, Ints};
 use number::Number;
 pub use text::{parses, Growth, Regex, Replace, REGEX_BYTES};
@@ -129,6 +131,9 @@ enum Kind {
     Text(Box<Text>),
     Case(Box<Case>),
     Number(Box<Number>),
+    Fingerprint(Box<Fingerprints>),
+    /// The high halves the fingerprint column it reads holds: no rows of its own.
+    FingerprintHigh,
     TextCompare(Box<TextCompare>),
     Concat(Box<Concat>),
     /// The same text on every row: each row's id 0, of a dictionary of it alone, which takes
@@ -213,6 +218,16 @@ impl Computing {
                 ColumnExpr::Concat { parts } => {
                     Kind::Concat(Box::new(Concat::new(parts, batch_rows, bound.rows)))
                 }
+                ColumnExpr::Fingerprint { .. } => {
+                    Kind::Fingerprint(Box::new(Fingerprints::new(batch_rows)))
+                }
+                ColumnExpr::FingerprintHigh { low } => {
+                    let fingerprint = |at: usize| matches!(columns[at].kind, Kind::Fingerprint(_));
+                    if !before(*low).is_some_and(fingerprint) {
+                        return Err(format!("computed column {id} reads no fingerprint").into());
+                    }
+                    Kind::FingerprintHigh
+                }
                 // A constant's rows are written once, here.
                 ColumnExpr::Constant(Value::Int(value)) => {
                     Kind::Int(Ints::new(expr, *value, batch_rows))
@@ -276,6 +291,9 @@ impl Computing {
                 ColumnExpr::MinuteOfHour { .. }
                 | ColumnExpr::ByteLength { .. }
                 | ColumnExpr::CharLength { .. } => ints + 2 * dictionary_bytes + dictionary,
+                // Both halves of each row, and of each dictionary entry.
+                ColumnExpr::Fingerprint { .. } => 2 * ints + 4 * dictionary_bytes,
+                ColumnExpr::FingerprintHigh { .. } => 0,
                 ColumnExpr::RowId | ColumnExpr::Constant(Value::Int(_) | Value::Float(_)) => ints,
                 // Its rows, and each operand's widened, which is more than two texts' mask.
                 ColumnExpr::Arith { .. }
@@ -338,6 +356,13 @@ impl Computing {
             let (id, nulls) = (column.id, &mut column.nulls[..]);
             match (&mut column.kind, input) {
                 (Kind::Int(ints), input) => ints.compute(id, input, rows, nulls)?,
+                (Kind::Fingerprint(prints), Some(input)) => {
+                    prints.compute(id, input, rows, selected, nulls)?
+                }
+                (Kind::Fingerprint(_), None) => {
+                    return Err(format!("fingerprint column {id} has no input").into())
+                }
+                (Kind::FingerprintHigh, _) => {}
                 (Kind::Text(text), Some(input)) => {
                     text.compute(id, input, batch, selected, nulls)?
                 }
@@ -478,6 +503,26 @@ fn view<'a>(columns: &'a [Column], at: usize, batch: &WcolBatch<'a>) -> WcolResu
         },
         Kind::Case(case) => case.view(id, rows, nulls),
         Kind::Number(number) => number.view(id, rows, nulls),
+        Kind::Fingerprint(prints) => WcolColumn::I64 {
+            column: id,
+            values: IntValues::I64(&prints.low[..rows]),
+            nulls,
+        },
+        Kind::FingerprintHigh => match column.input {
+            Input::Computed(from) => match &columns[from] {
+                Column {
+                    kind: Kind::Fingerprint(prints),
+                    nulls,
+                    ..
+                } => WcolColumn::I64 {
+                    column: id,
+                    values: IntValues::I64(&prints.high[..rows]),
+                    nulls: &nulls[..rows],
+                },
+                _ => return Err(format!("computed column {id} reads no fingerprint").into()),
+            },
+            _ => return Err(format!("computed column {id} reads no fingerprint").into()),
+        },
         Kind::TextCompare(compare) => compare.view(id, rows, nulls),
         Kind::Concat(concat) => concat.view(id, rows, nulls),
         Kind::Word { ids, dictionary } => dict((&ids[..rows], nulls), dictionary),

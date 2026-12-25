@@ -4,19 +4,20 @@
  */
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
-import { COORDINATOR_SLOT, type ExecutionEdge } from "../src/runtime/execution-graph.ts";
+import { COORDINATOR_SLOT, type ExecutionEdge, type TaskKind } from "../src/runtime/execution-graph.ts";
 import type { GraphPlan } from "../src/runtime/coordinator/job-replay.ts";
 import { graphShape } from "../src/runtime/coordinator/run-graph.ts";
 
-const scan = new Uint8Array([0xff, 1, 0, 0, 0, 19]);
-const reducer = new Uint8Array([0xff, 1, 0, 0, 0, 18]);
-/** A finaliser whose input is `input`: 0 merges, 1 streams one reducer's groups (a shard export). */
-const finaliser = (input: number) => new Uint8Array([0xff, 1, 0, 0, 0, 20, 1, 0, 0, 0, input]);
+const scan = "scan";
+const reducer = "reducer";
+const finaliser = "finaliser";
+/** A finaliser that streams one reducer's groups. */
+const shardExport = "shard_export";
 
-function graph(slots: readonly [number, Uint8Array][], edges: readonly ExecutionEdge[], rootTaskId: number): GraphPlan {
+function graph(slots: readonly [number, TaskKind][], edges: readonly ExecutionEdge[], rootTaskId: number): GraphPlan {
   return {
     kind: "graph",
-    tasks: slots.map(([slot, program], id) => ({ id, slot, program, requestCount: 0, fetchedBytes: 0 })),
+    tasks: slots.map(([slot, kind], id) => ({ id, slot, kind, program: new Uint8Array(), requestCount: 0, fetchedBytes: 0 })),
     edges: [...edges],
     rootTaskId,
     rootOutput: "rows",
@@ -33,7 +34,7 @@ const hashEdges = [part(0, 2, 0), part(0, 3, 1), part(1, 2, 0), part(1, 3, 1)];
 
 describe("graphShape", () => {
   it("runs a gather's scans into its root, a consumer that writes out of the graph", () => {
-    const shape = graphShape(graph([[0, scan], [1, scan], [2, finaliser(0)]], [whole(0, 2), whole(1, 2)], 2));
+    const shape = graphShape(graph([[0, scan], [1, scan], [2, finaliser]], [whole(0, 2), whole(1, 2)], 2));
     assert.deepEqual(
       shape.scans.map((item) => item.output),
       [0, 1].map(() => ({ kind: "edges", destinations: [{ partition: 0, slot: 2, taskId: 2 }] })),
@@ -43,14 +44,14 @@ describe("graphShape", () => {
   });
 
   it("runs a colocated gather the same way, both tasks on the coordinator's slot", () => {
-    const shape = graphShape(graph([[COORDINATOR_SLOT, scan], [COORDINATOR_SLOT, finaliser(0)]], [{ ...whole(0, 1), transport: "colocated" }], 1));
+    const shape = graphShape(graph([[COORDINATOR_SLOT, scan], [COORDINATOR_SLOT, finaliser]], [{ ...whole(0, 1), transport: "colocated" }], 1));
     assert.equal(shape.scans.length, 1);
     assert.deepEqual(shape.tiers.flat().map((item) => item.output.kind), ["sink"]);
   });
 
   it("streams hash reducers into the finalizer, each on the port of its edge", () => {
     const plan = graph(
-      [[0, scan], [1, scan], [2, reducer], [3, reducer], [COORDINATOR_SLOT, finaliser(0)]],
+      [[0, scan], [1, scan], [2, reducer], [3, reducer], [COORDINATOR_SLOT, finaliser]],
       [...hashEdges, whole(3, 4), whole(2, 4)],
       4,
     );
@@ -74,7 +75,7 @@ describe("graphShape", () => {
 
   it("runs each shard export as its reducer's output, under the export's own task id", () => {
     const plan = graph(
-      [[0, scan], [1, scan], [2, reducer], [3, reducer], [2, finaliser(1)], [3, finaliser(1)]],
+      [[0, scan], [1, scan], [2, reducer], [3, reducer], [2, shardExport], [3, shardExport]],
       [...hashEdges, whole(2, 4), whole(3, 5)],
       4,
     );
@@ -90,13 +91,13 @@ describe("graphShape", () => {
   });
 
   it("runs range workers as consumers that write out of the graph", () => {
-    const shape = graphShape(graph([[0, scan], [1, scan], [2, finaliser(0)], [3, finaliser(0)]], hashEdges, 2));
+    const shape = graphShape(graph([[0, scan], [1, scan], [2, finaliser], [3, finaliser]], hashEdges, 2));
     assert.deepEqual(shape.tiers.flat().map((item) => item.output.kind), ["sink", "sink"]);
   });
 
   it("runs a join's tasks into the reducers they hash to, a second tier with an input for each", () => {
-    const join = new Uint8Array([0xff, 1, 0, 0, 0, 21]);
-    const tasks: [number, Uint8Array][] = [[0, scan], [1, scan], [2, join], [3, join], [4, reducer], [5, reducer], [COORDINATOR_SLOT, finaliser(0)]];
+    const join = "join";
+    const tasks: [number, TaskKind][] = [[0, scan], [1, scan], [2, join], [3, join], [4, reducer], [5, reducer], [COORDINATOR_SLOT, finaliser]];
     const edges = [...hashEdges, part(2, 4, 0), part(2, 5, 1), part(3, 4, 0), part(3, 5, 1), whole(4, 6), whole(5, 6)];
     const shape = graphShape(graph(tasks, edges, 6));
     const destinations = [
@@ -123,7 +124,7 @@ describe("graphShape", () => {
 
   it("runs tasks without edges, and a lone root, as scans into their sinks", () => {
     assert.deepEqual(graphShape(graph([[0, scan], [1, scan]], [], 0)).scans.map((item) => item.output.kind), ["sink", "sink"]);
-    const alone = graphShape(graph([[COORDINATOR_SLOT, finaliser(0)]], [], 0));
+    const alone = graphShape(graph([[COORDINATOR_SLOT, finaliser]], [], 0));
     assert.deepEqual([alone.scans.length, alone.tiers.flat().length, alone.finalizer], [1, 0, null]);
   });
 
@@ -132,7 +133,7 @@ describe("graphShape", () => {
     assert.throws(
       () =>
         graphShape(
-          graph([[0, scan], [1, scan], [2, reducer], [3, reducer], [4, finaliser(1)]], [...hashEdges, whole(2, 4), whole(3, 4)], 4),
+          graph([[0, scan], [1, scan], [2, reducer], [3, reducer], [4, shardExport]], [...hashEdges, whole(2, 4), whole(3, 4)], 4),
         ),
       /shard export 4 takes 2 producers/,
     );
@@ -141,7 +142,7 @@ describe("graphShape", () => {
       () =>
         graphShape(
           graph(
-            [[0, scan], [1, scan], [2, reducer], [3, reducer], [COORDINATOR_SLOT, finaliser(0)], [COORDINATOR_SLOT, finaliser(0)]],
+            [[0, scan], [1, scan], [2, reducer], [3, reducer], [COORDINATOR_SLOT, finaliser], [COORDINATOR_SLOT, finaliser]],
             [...hashEdges, whole(2, 4), whole(3, 5)],
             4,
           ),
@@ -150,12 +151,12 @@ describe("graphShape", () => {
     );
     // A task fed by a finalizer.
     assert.throws(
-      () => graphShape(graph([[0, scan], [1, finaliser(0)], [2, finaliser(0)], [3, finaliser(0)]], [whole(0, 1), whole(1, 2), whole(2, 3)], 3)),
+      () => graphShape(graph([[0, scan], [1, finaliser], [2, finaliser], [3, finaliser]], [whole(0, 1), whole(1, 2), whole(2, 3)], 3)),
       /deeper than/,
     );
     // A whole stream to two tasks.
-    assert.throws(() => graphShape(graph([[0, scan], [1, finaliser(0)], [2, finaliser(0)]], [whole(0, 1), whole(0, 2)], 1)), /streams to 2 tasks/);
+    assert.throws(() => graphShape(graph([[0, scan], [1, finaliser], [2, finaliser]], [whole(0, 1), whole(0, 2)], 1)), /streams to 2 tasks/);
     // A consumer missing a scan's edge.
-    assert.throws(() => graphShape(graph([[0, scan], [1, scan], [2, finaliser(0)]], [whole(0, 2)], 2)), /takes 1 edges from 2 tasks/);
+    assert.throws(() => graphShape(graph([[0, scan], [1, scan], [2, finaliser]], [whole(0, 2)], 2)), /takes 1 edges from 2 tasks/);
   });
 });

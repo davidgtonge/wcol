@@ -399,6 +399,87 @@ fn a_length_counts_characters_and_a_strlen_bytes() {
     assert_eq!(lengths(dictionary), expected([4, 3, 2, 1, 0]));
 }
 
+/// A text's fingerprint is its hash's two halves, the same however the scan holds the text,
+/// and NULL where the text is; the high half is read from the column that hashed it.
+#[test]
+fn a_fingerprint_is_its_texts_two_halves_in_any_layout() {
+    let texts = ["apple", "", "\u{c4}pfel", "apple"];
+    let present = [1, 1, 1, 1, 0];
+    let halves = |column: WcolColumn<'_>, selected: Option<&[u32]>| {
+        let exprs = [
+            computed(9, ColumnExpr::Fingerprint { text: 2 }),
+            computed(10, ColumnExpr::FingerprintHigh { low: 9 }),
+        ];
+        let mut computing = Computing::open(&exprs, &[], |id| id == 2, limits(5)).unwrap();
+        let columns = [column];
+        let batch = WcolBatch {
+            row_count: 5,
+            dict_scope: 0,
+            columns: &columns,
+        };
+        computing.fill(&batch, selected).unwrap();
+        let lent = computing.with(&batch, |lent| {
+            Ok([ints(&lent.columns[1]), ints(&lent.columns[2])])
+        });
+        lent.unwrap()
+    };
+    let of = |half: fn(u128) -> u64| {
+        let values =
+            texts.map(|text| Some(half(wcol_aggregate::fingerprint(text.as_bytes())) as i64));
+        values.into_iter().chain([None]).collect::<Vec<_>>()
+    };
+    let expected = [of(|print| print as u64), of(|print| (print >> 64) as u64)];
+    assert_eq!(expected[0][0], expected[0][3]);
+    assert_ne!(expected[0][0], expected[0][1]);
+
+    let bytes = texts.concat();
+    let mut ends = vec![0];
+    for text in texts {
+        ends.push(ends[ends.len() - 1] + text.len() as u32);
+    }
+    let starts: Vec<u32> = ends[..4].iter().copied().chain([99]).collect();
+    ends.push(120);
+    let packed = WcolColumn::Utf8 {
+        column: 2,
+        offsets: &ends,
+        lengths: None,
+        bytes: bytes.as_bytes(),
+        nulls: &present,
+    };
+    assert_eq!(halves(packed, None), expected);
+    // A row the selection drops is not hashed: its text may be long, and no group reads it.
+    let kept = halves(packed, Some(&[0b0101]));
+    let (first, third) = (expected[0][0], expected[0][2]);
+    assert_eq!(kept[0][..4], [first, Some(0), third, Some(0)]);
+    let sizes: Vec<u32> = (texts.iter().map(|text| text.len() as u32))
+        .chain([7])
+        .collect();
+    let lent = WcolColumn::Utf8 {
+        column: 2,
+        offsets: &starts,
+        lengths: Some(&sizes),
+        bytes: bytes.as_bytes(),
+        nulls: &present,
+    };
+    assert_eq!(halves(lent, None), expected);
+    let words = DictionaryValues {
+        scope: 0,
+        column: 2,
+        entries: DictEntries::byte_arrays(&["\u{c4}pfel", "apple", ""].map(str::as_bytes)),
+    };
+    let ids = [1, 2, 0, 1, 77];
+    let dictionary = WcolColumn::DictId {
+        column: 2,
+        ids: &ids,
+        nulls: &present,
+        dictionary: DictRef::Shared(&words),
+    };
+    assert_eq!(halves(dictionary, None), expected);
+    // The high half is only of a fingerprint column before it.
+    let alone = [computed(10, ColumnExpr::FingerprintHigh { low: 2 })];
+    assert!(Computing::open(&alone, &[], |id| id == 2, limits(5)).is_err());
+}
+
 /// A computed column's input is read, or computed before it, and its id is new.
 #[test]
 fn a_computed_column_reads_only_what_comes_before_it() {

@@ -184,7 +184,7 @@ pub enum EdgeStream {
     /// All of it.
     Whole,
     /// One hash partition of it.
-    Partition(u32),
+    Partition(u16),
 }
 
 impl EdgeStream {
@@ -192,7 +192,7 @@ impl EdgeStream {
     pub fn wire(self) -> u32 {
         match self {
             Self::Whole => u32::MAX,
-            Self::Partition(partition) => partition,
+            Self::Partition(partition) => u32::from(partition),
         }
     }
 }

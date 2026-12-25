@@ -75,7 +75,7 @@ pub(super) fn wire(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Result<W
         }
         let output = match edge.stream {
             EdgeStream::Whole => 0,
-            EdgeStream::Partition(partition) => partition,
+            EdgeStream::Partition(partition) => u32::from(partition),
         };
         wires.push(Wire {
             from,

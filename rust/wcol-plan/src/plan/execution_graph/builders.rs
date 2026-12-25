@@ -71,7 +71,7 @@ pub(super) fn partition_edges<'a>(
     let to_each = |scan| {
         let consumers = (0..).zip(consumers.clone());
         consumers
-            .map(move |(partition, to)| edge(scan, to, EdgeStream::Partition(partition), config))
+            .map(move |(partition, to)| edge(scan, to, EdgeStream::Partition(partition as u16), config))
     };
     scans.iter().flat_map(to_each).collect()
 }

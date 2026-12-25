@@ -2,7 +2,7 @@ use super::*;
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
     lower_to_physical, ChunkMeta, Fetch, Merge, ParquetMetadataCatalog, ParquetObject,
-    Partitioning, PhysicalPlannerConfig, ScanPlan, Sink, TableMeta, WcolPhysicalPlan,
+    Partitioning, PhysicalPlannerConfig, ScanPlan, Sink, TableMeta, WcolPhysicalPlan, Writers,
 };
 use wcol_data::catalog::{ColumnKind, Logical};
 use wcol_data::error::ErrorClass;
@@ -318,7 +318,7 @@ fn hashed(keys: HashKeys, group_by: Vec<u32>, aggregates: Vec<AggExpr>) -> Shape
             sort: Vec::new(),
             limit: None,
             sink: Sink::ROWS,
-            shards: false,
+            writers: Writers::One,
         },
     }
 }

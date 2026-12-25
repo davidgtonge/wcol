@@ -2,7 +2,7 @@
 //! reads, and which of its groups each reducer keeps.
 
 use super::*;
-use crate::plan::physical_plan::{reducer_target, HashKeys, Merge};
+use crate::plan::physical_plan::{reducer_target, HashKeys, Merge, Writers};
 use crate::plan::query_dispatch::computed_catalog_column;
 use crate::plan::refusal::Refusal;
 use core::ops::Range;
@@ -200,9 +200,9 @@ pub(crate) fn build_hash_graph(
         add_reducers(&mut tasks, &reducer, numbers, slot);
     }
     let edges = graph.reducer_edges(&tasks);
-    match merge.shards && layout.whole {
-        true => graph.sharded(tasks, edges, slot, steps),
-        false => graph.merged(tasks, edges, steps),
+    match (merge.writers, layout.whole) {
+        (Writers::EachPartition, true) => graph.sharded(tasks, edges, slot, steps),
+        (Writers::EachPartition, false) | (Writers::One, _) => graph.merged(tasks, edges, steps),
     }
 }
 

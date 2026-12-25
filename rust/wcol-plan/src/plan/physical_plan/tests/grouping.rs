@@ -150,11 +150,14 @@ fn a_distinct_is_written_as_shards_only_of_many_groups() {
         let Shape::Hash { merge, .. } = &plan.shape else {
             panic!("{plan:?}");
         };
-        (hash(&plan).unwrap(), merge.shards)
+        (hash(&plan).unwrap(), merge.writers)
     };
     let few = (HashKeys::GroupsAndValue(1), 4);
-    assert_eq!(written(&few_groups()), (few, false));
-    assert_eq!(written(&million_row_keys()), ((HashKeys::Groups, 4), true));
+    assert_eq!(written(&few_groups()), (few, Writers::One));
+    assert_eq!(
+        written(&million_row_keys()),
+        ((HashKeys::Groups, 4), Writers::EachPartition)
+    );
 }
 
 /// Memory that holds one writer has no room for reducers beside it, however few the groups: the

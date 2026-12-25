@@ -81,9 +81,16 @@ pub struct Merge {
     pub sort: Vec<SortKey>,
     pub limit: Option<Limit>,
     pub sink: Sink,
-    /// Whether the groups go out as a Parquet shard per hash partition, where each is whole on
-    /// one, rather than through one writer.
-    pub shards: bool,
+    pub writers: Writers,
+}
+
+/// Which tasks send an aggregate's groups to its sink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writers {
+    /// One finaliser, which merges every partition's.
+    One,
+    /// One for each hash partition, where each group is whole on one: a Parquet shard each.
+    EachPartition,
 }
 
 /// Where a graph's root sends the rows it finishes.
@@ -383,7 +390,7 @@ fn aggregate_shape(
         false => plan.sort.clone(),
     };
     let hash = &config.hash_aggregate;
-    let exchange = |shards| aggregate_exchange(plan, hash, rows, metadata, shards);
+    let exchange = |writers| aggregate_exchange(plan, hash, rows, metadata, writers);
     // An export without ORDER BY or LIMIT needs no one writer to see every group: each
     // partition writes its own as a shard. Not where partitions hold parts of groups: a
     // COUNT(DISTINCT) of few is spread by value too, and one finaliser merges it. Where
@@ -396,17 +403,21 @@ fn aggregate_shape(
     let shards = config.sink.format().is_some()
         && !ordered(plan)
         && match aggregate.keep {
-            None => exchange(true)?.is_none_or(whole),
-            Some(_) => hash.max_shards > 1 && exchange(false)?.is_some_and(many),
+            None => exchange(Writers::EachPartition)?.is_none_or(whole),
+            Some(_) => hash.max_shards > 1 && exchange(Writers::One)?.is_some_and(many),
         };
+    let writers = match shards {
+        true => Writers::EachPartition,
+        false => Writers::One,
+    };
     let merge = Merge {
         aggregate: aggregate.clone(),
         sort,
         limit,
         sink: config.sink,
-        shards,
+        writers,
     };
-    Ok(match exchange(shards)? {
+    Ok(match exchange(writers)? {
         Some(partitioning) => Shape::Hash {
             partitioning,
             merge,

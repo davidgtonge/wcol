@@ -6,12 +6,13 @@ use crate::plan::distributed::workers_for_target_file;
 use crate::plan::execution_graph::{attach_output_plan, ExecutionPlan, RootOutputKind};
 use crate::plan::iceberg_append::AppendTarget;
 use crate::plan::job::{ExportTo, JobRequest};
-use crate::plan::late_rows::LateOutput;
 use crate::plan::output_plan::{
     concat_finalizer_for_graph_tasks, default_layout_for_parquet_job, OutputFinalizer,
     OutputLayout, OutputPlan,
 };
-use crate::plan::physical_plan::{CrossSlot, GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan};
+use crate::plan::physical_plan::{
+    CrossSlot, GroupBytes, PhysicalPlannerConfig, Sink, WcolPhysicalPlan,
+};
 use crate::plan::refusal::refused;
 use crate::plan::result::check_exported;
 use wcol_data::error::WcolResult;
@@ -45,7 +46,7 @@ pub(super) fn plan_export(
     // A top-k a JSON answer reads late is exported from the same two graphs. A
     // partitioned export of a top-k is refused below, as one pass refuses it.
     let format = export_format(*target_row_group_rows, !partition_by.is_empty(), &config);
-    let late = (partition_by.is_empty()).then_some(LateOutput::Parquet(format));
+    let late = (partition_by.is_empty()).then_some(Sink::Parquet(format));
     let planned = match next_graph(&sql, &mut sources, steps, batch_rows, &config, late)? {
         Next::Subquery(exec, columns, group_bytes) => {
             return Ok(destination.step(exec, columns, group_bytes))

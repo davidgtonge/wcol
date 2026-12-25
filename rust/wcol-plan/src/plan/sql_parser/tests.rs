@@ -1326,3 +1326,34 @@ fn an_integer_past_64_bits_is_said_to_be() {
     let widest = "SELECT 9223372036854775807, 1e999, 0.5e-999 FROM t LIMIT 18446744073709551615";
     assert_eq!(said(widest), Ok(()));
 }
+
+/// The lowest integer's digits are one past the highest's, so they parse only with their sign,
+/// set apart or not. In brackets they are a number of their own, past 64 bits, as are any
+/// lower digits under a sign.
+#[test]
+fn the_lowest_integer_is_read_with_its_sign() {
+    fn first(sql: &str) -> Result<Expr<'_>, (&'static str, usize)> {
+        let parsed = parse_sql_v0(sql).map_err(|e| (e.msg, e.at));
+        parsed.map(|query| query.select[0].expr.clone())
+    }
+    let lowest = Ok(Expr::Int(i64::MIN));
+    assert_eq!(first("SELECT -9223372036854775808 FROM t"), lowest);
+    assert_eq!(first("SELECT - 9223372036854775808 FROM t"), lowest);
+    assert_eq!(first("SELECT -09223372036854775808 FROM t"), lowest);
+    let above = "an integer above 9223372036854775807";
+    assert_eq!(
+        first("SELECT -(9223372036854775808) FROM t"),
+        Err((above, 9))
+    );
+    let below = "an integer below -9223372036854775808";
+    assert_eq!(first("SELECT -9223372036854775809 FROM t"), Err((below, 7)));
+    assert_eq!(
+        first("SELECT -99999999999999999999 FROM t"),
+        Err((below, 7))
+    );
+    // Its sign binds as any other's: tighter than a product, looser than a cast.
+    let product = first("SELECT -9223372036854775808 * 1 FROM t").unwrap();
+    assert!(
+        matches!(product, Expr::Binary { op: BinOp::Mul, left, .. } if *left == Expr::Int(i64::MIN))
+    );
+}

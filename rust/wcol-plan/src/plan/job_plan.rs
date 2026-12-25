@@ -35,10 +35,10 @@ use crate::plan::job::{
     TableLocation,
 };
 use crate::plan::join_plan::{plan_join, PlannedJoin};
-use crate::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
+use crate::plan::late_rows::{plan_late_pick, plan_late_read};
 use crate::plan::physical_plan::{
-    CrossSlot, GroupBytes, PhysicalPlannerConfig, Tables, WcolPhysicalPlan, NATIVE_FETCH_DEPTH,
-    NATIVE_READS_AHEAD,
+    CrossSlot, GroupBytes, PhysicalPlannerConfig, Sink, Tables, WcolPhysicalPlan,
+    NATIVE_FETCH_DEPTH, NATIVE_READS_AHEAD,
 };
 #[cfg(feature = "native")]
 use crate::plan::query_dispatch::parse_arranged;
@@ -269,7 +269,7 @@ fn plan_json(
 ) -> WcolResult<JobPlan> {
     let batch_rows = host.batch_rows;
     let mut sources = job_tables(&host.job.request, &host.files, &host.iceberg)?;
-    let late = Some(LateOutput::Rows);
+    let late = Some(Sink::Rows);
     let step = |exec, columns, group_bytes| JobPlan::StepJson {
         exec,
         columns,
@@ -382,7 +382,7 @@ fn next_graph<'s>(
     steps: &[&[u8]],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-    late: Option<LateOutput>,
+    late: Option<Sink>,
 ) -> WcolResult<Next<'s>> {
     let names = Names::default();
     let written = parse_sql(sql, &sources.shapes(), &names)?;
@@ -417,7 +417,7 @@ fn next_graph<'s>(
             },
         )?;
     // Before the pick runs, not once its rows are to be written.
-    if let Some(LateOutput::Parquet(_)) = late {
+    if let Some(Sink::Parquet(_)) = late {
         check_exported(&planned.1)?;
     }
     // What planning reads of the table's files, and the query's one graph over that.
@@ -427,7 +427,7 @@ fn next_graph<'s>(
     // A few of a column's most counted groups, as far as the query says, are an aggregate's, so
     // no late read picks its rows. The table's statistics judge the rest, and are derived once:
     // the graph that runs next is planned over the same ones.
-    if let (Some(LateOutput::Rows), Some(_)) = (late, top_counts(&planned.0)) {
+    if let (Some(Sink::Rows), Some(_)) = (late, top_counts(&planned.0)) {
         let read = derive()?;
         let fewest_rows = config.fingerprint_rows;
         let query = fingerprint_query(&planned, &read.catalog, &read.metadata, fewest_rows)
@@ -463,10 +463,10 @@ fn next_graph<'s>(
             }
             None => Ok(whole(derive()?, planned)),
         },
-        (Some(output), [picked]) => {
+        (Some(sink), [picked]) => {
             let start = table.places().start;
             let (mut exec, columns) =
-                plan_late_read(&planned, objects, start, picked, batch_rows, config, output)?;
+                plan_late_read(&planned, objects, start, picked, batch_rows, config, sink)?;
             table.place(&mut exec)?;
             Ok(Next::ReadBack(exec, columns))
         }

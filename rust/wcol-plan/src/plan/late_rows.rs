@@ -18,18 +18,19 @@ use std::collections::BTreeSet;
 use crate::plan::column_types::{check_read, narrowest};
 use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionPlan, TaskWork};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
-use crate::plan::physical_plan::{PhysicalPlannerConfig, MAX_SCANS};
+use crate::plan::physical_plan::{PhysicalPlannerConfig, Sink, MAX_SCANS};
 use crate::plan::query_dispatch::{
-    lower_rows, node_programs, scan_graph, scans_whole, NodeProgram, PlannedQuery, Table,
+    lower_rows, node_programs, root_project, scan_graph, scans_whole, NodeProgram, PlannedQuery,
+    Table,
 };
-use crate::plan::result::{export_columns_of, i64_column_values, row_result_columns};
+use crate::plan::result::{i64_column_values, row_file, row_result_columns};
 use crate::plan::table_files::TableFiles;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS};
 use wcol_exec::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_exec::program::NodeId;
-use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportFormat};
+use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_parquet::Plan;
 use wcol_predicate::{Literal, Predicate};
 
@@ -275,21 +276,12 @@ pub fn plan_late_pick(
     Ok(Some((exec, plan, columns)))
 }
 
-/// Where a late read's root sends the rows it puts back together.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LateOutput {
-    /// Row frames, for a JSON answer.
-    Rows,
-    /// One Parquet file.
-    Parquet(ExportFormat),
-}
-
 /// The second graph of a late row query, under its result columns, `items`: scans that read
 /// the `SELECT` list back for the row ids in `picked` (the first graph's row frames), one per
 /// column group and row group holding a picked row, and a root that puts the rows back
-/// together in the pick's order and sends them to `output`. With no rows picked the root
-/// runs alone and sends an empty answer. The pick read `objects` as the job's sources from
-/// `start` on, which its row ids name.
+/// together in the pick's order and sends them to `sink`, a file of them as any row root's is
+/// ([`row_file`]). With no rows picked the root runs alone and sends an empty answer. The pick
+/// read `objects` as the job's sources from `start` on, which its row ids name.
 pub fn plan_late_read(
     (logical, items): &PlannedQuery,
     objects: &[(&str, &Plan)],
@@ -297,19 +289,17 @@ pub fn plan_late_read(
     picked: &[u8],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-    output: LateOutput,
+    sink: Sink,
 ) -> WcolResult<(ExecutionPlan, Vec<ResultColumn>)> {
     let (query, table) = late_query(logical, objects, batch_rows, config)?
         .ok_or("this query does not read its rows late")?;
     let columns = row_result_columns(items)?;
     let ids = i64_column_values(picked, query.row_id)?;
-    let mut then = vec![CoordinatorStep::Project(query.projection.clone())];
-    if let LateOutput::Parquet(format) = output {
-        then.push(CoordinatorStep::Parquet {
-            format,
-            columns: export_columns_of(&query.projection, &table.catalog)?,
-        });
-    }
+    let project = root_project(sink, &Some(query.projection.clone()), &columns);
+    let file = row_file(sink, &table.catalog, &[], &columns)?;
+    let then = (project.map(CoordinatorStep::Project).into_iter())
+        .chain(file)
+        .collect();
     let (sources, beside) = ((objects, start), Vec::new());
     let exec = read_back_graph(&query, sources, ids, beside, then, batch_rows, config)?;
     Ok((exec, columns))
@@ -423,7 +413,7 @@ fn read_back_scans(
             scans_memory: alone.map(|memory| memory.saturating_mul(plan.scans.len())),
             ..group_config.clone()
         };
-        node_programs(plan, &table, read_back_rows, &config)
+        node_programs(plan, &table, read_back_rows, &config, &[])
     });
     let mut nodes: Vec<NodeProgram> = Vec::new();
     for (index, programs) in planned.enumerate() {

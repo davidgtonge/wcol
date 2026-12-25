@@ -46,6 +46,7 @@ pub mod arena;
 mod budget;
 mod bypass;
 mod bytes;
+mod charge;
 mod checked;
 mod columns;
 pub mod combine;
@@ -75,7 +76,9 @@ use core::ops::Range;
 use agg::AggError;
 use arena::Arena;
 use budget::{bytes, dims, floor_held, growth_bytes, held_key, written_at};
-use checked::{add, filled, lengthen, mul, regrow, vec_with};
+use charge::Tick;
+pub(crate) use charge::{tick, Charge};
+use checked::{filled, lengthen, mul, regrow, vec_with};
 use columns::Widen;
 pub use columns::Widths;
 pub use combine::CombineStats;
@@ -245,34 +248,6 @@ pub enum Error {
 /// [`Error::OutOfMemory`] for an allocation `step` was refused, whatever refused it.
 fn oom<E>(_: E) -> Error {
     Error::OutOfMemory
-}
-
-/// Which exclusive bucket [`Reducer`] is charging. Host time between `step` calls is not a
-/// bucket.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Charge {
-    Apply,
-    Inspect,
-    Open,
-    Decode,
-    Upsert,
-    Grow,
-    Release,
-    Output,
-    Finalize,
-    Other,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-type Tick = std::time::Instant;
-#[cfg(target_arch = "wasm32")]
-type Tick = ();
-
-pub(crate) fn tick() -> Tick {
-    #[cfg(not(target_arch = "wasm32"))]
-    return std::time::Instant::now();
-    #[cfg(target_arch = "wasm32")]
-    ()
 }
 
 pub struct Reducer {
@@ -563,62 +538,6 @@ struct Workspace {
 }
 
 impl Reducer {
-    /// The most bytes a reducer of `config` holds, however many times it spills: its table grown
-    /// to the config's size, what it allocates to spill ([`Reducer::spill_bytes`]), the blocks
-    /// it keeps in memory or its table past that size ([`Config::block_memory`]), and the
-    /// old buffer a part holds while it
-    /// grows. A host whose buffers cut frames adds [`MAX_FRAME`] an input, a stream's carry for a
-    /// cut frame, which one that lends whole frames never allocates ([`stream`]). Fails exactly
-    /// as [`Reducer::new`] would before it allocates: a host can check a config against its
-    /// memory budget without allocating.
-    ///
-    /// [`MAX_FRAME`]: stream::MAX_FRAME
-    pub fn bytes_for(config: &Config) -> Result<usize, ConfigError> {
-        let d = dims(config)?;
-        let held = bytes(config, &d, d.most_held, growth_bytes(config)?)?;
-        add(held, config.block_memory)
-    }
-
-    /// What a reducer of `config` needs to make progress, spilling included: [`bytes_for`]'s
-    /// buffers, but its table at the size it opens with, every column of its states at its
-    /// widest so that it holds any row. Each growth past it is granted ([`Action::Grow`]), so a
-    /// host that grants every one holds at most [`bytes_for`].
-    ///
-    /// [`bytes_for`]: Reducer::bytes_for
-    pub fn floor_bytes(config: &Config) -> Result<usize, ConfigError> {
-        let d = dims(config)?;
-        bytes(config, &d, floor_held(config)?, 0)
-    }
-
-    /// The bytes a reducer of `config` allocates only once it spills, within
-    /// [`Reducer::floor_bytes`]: its spill block, its read buffer, its LZ4 buffers and the
-    /// encoder's table, and the list of the partitions its spills write, at its most.
-    pub fn spill_bytes(config: &Config) -> Result<usize, ConfigError> {
-        let partitions = spill::most_partitions(&config.schema);
-        let room = spill::room(config);
-        let lz4 = add(add(run::zip_bytes(room), room)?, run::LZ4_TABLE)?;
-        add(
-            add(mul(2, config.io_bytes)?, lz4)?,
-            mul(partitions, size_of::<spill::Partition>())?,
-        )
-    }
-
-    /// The old buffer a growth or a widening of `config`'s table holds beside its new one, at
-    /// its largest: within [`Reducer::bytes_for`], held only while the table moves.
-    pub fn growth_bytes(config: &Config) -> Result<usize, ConfigError> {
-        growth_bytes(config)
-    }
-
-    /// The bytes the rank of `config`'s LIMIT holds, within [`Reducer::bytes_for`] and
-    /// [`Reducer::floor_bytes`] alike: `keep` counts to cut the table's groups ([`rank`]). 0
-    /// without a cut.
-    pub fn rank_bytes(config: &Config) -> Result<usize, ConfigError> {
-        match dims(config)?.rank {
-            Some(cut) => mul(cut.keep, size_of::<u64>()),
-            None => Ok(0),
-        }
-    }
-
     pub fn new(config: Config) -> Result<Self, ConfigError> {
         let dims = dims(&config)?;
         // Every size below is part of this checked total, so none overflows.
@@ -707,67 +626,6 @@ impl Reducer {
         match self.pending {
             Some((_, Io::Write { len, .. })) => &self.ws.spill[..len],
             _ => &[],
-        }
-    }
-
-    fn begin_step(&mut self) {
-        let now = tick();
-        self.step_at = now;
-        self.clock = now;
-        self.bucket = Charge::Apply;
-    }
-
-    pub(crate) fn charge(&mut self, next: Charge) {
-        if self.bucket == next {
-            return;
-        }
-        self.flush_charge();
-        self.bucket = next;
-    }
-
-    fn flush_charge(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let now = std::time::Instant::now();
-            let ns = u64::try_from(now.saturating_duration_since(self.clock).as_nanos())
-                .unwrap_or(u64::MAX);
-            *self.stats.bucket_mut(self.bucket) += ns;
-            self.stats.clocks += 1;
-            self.clock = now;
-        }
-        #[cfg(target_arch = "wasm32")]
-        {}
-    }
-
-    fn end_step(&mut self) {
-        self.flush_charge();
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.stats.step_ns += u64::try_from(
-                self.clock
-                    .saturating_duration_since(self.step_at)
-                    .as_nanos(),
-            )
-            .unwrap_or(u64::MAX);
-        }
-    }
-}
-
-impl ReduceStats {
-    // Only the timed charge writes a bucket, and Wasm has no clock.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn bucket_mut(&mut self, charge: Charge) -> &mut u64 {
-        match charge {
-            Charge::Apply => &mut self.apply_ns,
-            Charge::Inspect => &mut self.inspect_ns,
-            Charge::Open => &mut self.open_ns,
-            Charge::Decode => &mut self.decode_ns,
-            Charge::Upsert => &mut self.upsert_ns,
-            Charge::Grow => &mut self.grow_ns,
-            Charge::Release => &mut self.release_ns,
-            Charge::Output => &mut self.output_ns,
-            Charge::Finalize => &mut self.finalize_ns,
-            Charge::Other => &mut self.other_ns,
         }
     }
 }

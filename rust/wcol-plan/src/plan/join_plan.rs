@@ -177,6 +177,7 @@ impl PlannedJoin<'_> {
             &joined.computed,
             &catalog,
             COMBINER_BYTES,
+            &result,
         )?;
         let producers = (0..tasks)
             .map(|task| producer(task, batch_rows, &catalog, joined, stage.clone()))
@@ -235,7 +236,7 @@ impl PlannedJoin<'_> {
         let scans = |at: usize| -> WcolResult<Vec<NodeProgram>> {
             let (side, table) = (&self.split.sides[at], &self.tables[at]);
             let planned = lower_rows(&side.plan, table, config.max_nodes, &config)?;
-            let mut programs = node_programs(&planned, table, batch_rows, &config)?;
+            let mut programs = node_programs(&planned, table, batch_rows, &config, &[])?;
             for program in &mut programs {
                 let sent = side
                     .plan

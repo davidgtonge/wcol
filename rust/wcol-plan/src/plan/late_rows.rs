@@ -27,7 +27,7 @@ use crate::plan::table_files::TableFiles;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS};
-use wcol_exec::program::types::{SortKey, SortTarget};
+use wcol_exec::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_exec::program::NodeId;
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportFormat};
 use wcol_parquet::Plan;
@@ -208,8 +208,7 @@ impl LateQuery {
         );
         let by_position = SortKey {
             target: SortTarget::Column(self.row_id),
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         };
         // Without keys any rows do, and its scans end once they have enough.
         let position = (!self.keys.is_empty()).then_some(by_position);
@@ -484,8 +483,7 @@ mod tests {
         let sorted = WcolLogicalPlan {
             sort: vec![SortKey {
                 target: SortTarget::Column(1),
-                descending: false,
-                nulls_first: false,
+                order: KeyOrder::ASCENDING,
             }],
             ..scan.clone()
         };

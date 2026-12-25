@@ -259,7 +259,7 @@ fn sort_columns(plan: &WcolLogicalPlan) -> Vec<(u32, bool)> {
     };
     plan.sort
         .iter()
-        .map(|key| (column(key), key.descending))
+        .map(|key| (column(key), key.order.descending))
         .collect()
 }
 
@@ -1107,8 +1107,10 @@ fn a_limit_breaks_ties_by_every_result_column_in_select_order() {
     };
     let key = |target, descending| SortKey {
         target,
-        descending,
-        nulls_first: false,
+        order: KeyOrder {
+            descending,
+            nulls_first: false,
+        },
     };
     // A result column that is already a key adds nothing.
     assert_eq!(
@@ -1381,7 +1383,7 @@ fn expressions_over_aggregates_are_values_of_each_group() {
     let targets: Vec<_> = logical
         .sort
         .iter()
-        .map(|k| (k.target, k.descending))
+        .map(|k| (k.target, k.order.descending))
         .collect();
     let values = |at: u32| SortTarget::Aggregate(5 + at);
     assert_eq!(targets, [(values(6), true), (values(0), false)]);

@@ -5,7 +5,9 @@
 //! predicate has one encoding.
 
 use super::stream_program::{encode_catalog, PlanCursor};
-use super::types::{AggExpr, AggKind, Frame, Pick, SortKey, SortTarget, Window, WindowFunction};
+use super::types::{
+    AggExpr, AggKind, Frame, KeyOrder, Pick, SortKey, SortTarget, Window, WindowFunction,
+};
 use wcol_aggregate::CountBound;
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
@@ -404,8 +406,8 @@ pub fn encode_sort_key(key: &SortKey, out: &mut Vec<u8>) {
             push_u32(out, index);
         }
     }
-    out.push(u8::from(key.descending));
-    out.push(u8::from(key.nulls_first));
+    out.push(u8::from(key.order.descending));
+    out.push(u8::from(key.order.nulls_first));
 }
 
 pub fn decode_sort_key(cur: &mut &[u8]) -> Result<SortKey, LogicalWireError> {
@@ -422,8 +424,10 @@ pub fn decode_sort_key(cur: &mut &[u8]) -> Result<SortKey, LogicalWireError> {
     *cur = &cur[1..];
     Ok(SortKey {
         target,
-        descending,
-        nulls_first,
+        order: KeyOrder {
+            descending,
+            nulls_first,
+        },
     })
 }
 

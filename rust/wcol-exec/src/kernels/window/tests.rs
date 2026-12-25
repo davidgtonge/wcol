@@ -1,5 +1,5 @@
 use super::*;
-use crate::program::types::{SortKey, SortTarget};
+use crate::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_data::{OwnedWcolBatch, SelectionMask, WcolColumn};
 
 /// A batch of integer columns `0..`, each a list of values, `None` a NULL.
@@ -39,8 +39,10 @@ fn cells(batch: &OwnedWcolBatch, column: u32) -> Vec<String> {
 fn key(column: u32, descending: bool) -> SortKey {
     SortKey {
         target: SortTarget::Column(column),
-        descending,
-        nulls_first: false,
+        order: KeyOrder {
+            descending,
+            nulls_first: false,
+        },
     }
 }
 

@@ -168,6 +168,7 @@ mod tests {
     use super::*;
     use crate::plan::sql_parser::{break_ties_at_limit, parse_sql_v0, plan_query, Column};
     use wcol_data::catalog::ColumnKind;
+    use wcol_exec::program::types::KeyOrder;
     use wcol_parquet::physical_type::{BYTE_ARRAY, INT32};
 
     /// `ClientIP` (an INT32 of `ip`'s range) and `URL`, planned as a query is.
@@ -280,8 +281,10 @@ mod tests {
     fn a_sort_stays_on_the_kept_keys() {
         let by = |column, descending| SortKey {
             target: SortTarget::Column(column),
-            descending,
-            nulls_first: false,
+            order: KeyOrder {
+                descending,
+                nulls_first: false,
+            },
         };
         let plus = GroupValue::KeyPlus { key: 0, delta: 1 };
         let keys = [

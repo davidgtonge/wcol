@@ -27,7 +27,7 @@ use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::kernels::sort::SORT_ROW_BYTES;
 use crate::program::types::{
-    AggExpr, AggKind, Apply, GroupValue, Operand, SortKey, SortTarget, ValueOp, Window,
+    AggExpr, AggKind, Apply, GroupValue, KeyOrder, Operand, SortKey, SortTarget, ValueOp, Window,
     WindowFunction,
 };
 use crate::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn, ExportFormat};
@@ -92,8 +92,10 @@ fn v2_rows(query: Query, inputs: &[Vec<u8>]) -> Result<Vec<u8>, WcolError> {
 fn in_key_order(query: Query) -> FinaliseProgram {
     let keys = (0..query.group_by.len() as u32).map(|column| SortKey {
         target: SortTarget::Column(column),
-        descending: false,
-        nulls_first: true,
+        order: KeyOrder {
+            descending: false,
+            nulls_first: true,
+        },
     });
     let keys: Vec<_> = keys.collect();
     let steps = match keys.is_empty() {
@@ -300,8 +302,10 @@ fn assert_tail(
 fn sort(column: u32, descending: bool) -> SortKey {
     SortKey {
         target: SortTarget::Column(column),
-        descending,
-        nulls_first: false,
+        order: KeyOrder {
+            descending,
+            nulls_first: false,
+        },
     }
 }
 
@@ -408,8 +412,10 @@ fn a_limit_over_many_groups_keeps_the_rows_a_sort_of_every_group_would() {
     let inputs = scans(GROUPS, 3, 20_000);
     let key = |column, descending, nulls_first| SortKey {
         target: SortTarget::Column(column),
-        descending,
-        nulls_first,
+        order: KeyOrder {
+            descending,
+            nulls_first,
+        },
     };
     let sorts = [
         vec![key(2, true, false)],

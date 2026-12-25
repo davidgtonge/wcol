@@ -1,6 +1,6 @@
 use super::*;
 use crate::program::stream_program::plan_operator;
-use crate::program::types::{AggKind, SortTarget};
+use crate::program::types::{AggKind, KeyOrder, SortTarget};
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use wcol_data::catalog::Logical;
 use wcol_predicate::{CmpOp, Literal};
@@ -78,8 +78,7 @@ fn count_by(column: u32, partitions: u32) -> ScanOutput {
 fn key(column: u32) -> SortKey {
     SortKey {
         target: SortTarget::Column(column),
-        descending: true,
-        nulls_first: false,
+        order: KeyOrder::DESCENDING,
     }
 }
 

@@ -107,8 +107,10 @@ fn integer_and_string_order_matches_a_reference_sort() {
                 &[batch],
                 &[RowSortKey {
                     column: 1,
-                    descending: desc,
-                    nulls_first,
+                    order: KeyOrder {
+                        descending: desc,
+                        nulls_first,
+                    },
                 }],
             )
             .unwrap();
@@ -139,8 +141,10 @@ fn integer_and_string_order_matches_a_reference_sort() {
                 &[batch],
                 &[RowSortKey {
                     column: 1,
-                    descending: desc,
-                    nulls_first,
+                    order: KeyOrder {
+                        descending: desc,
+                        nulls_first,
+                    },
                 }],
             )
             .unwrap();
@@ -197,8 +201,7 @@ fn dictionary_ids_sort_as_their_values_across_scopes() {
         &[left, right],
         &[RowSortKey {
             column: 1,
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }],
     )
     .unwrap();
@@ -217,8 +220,7 @@ fn float_nan_and_signed_zero_follow_float_key() {
         &[batch],
         &[RowSortKey {
             column: 1,
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }],
     )
     .unwrap();
@@ -236,8 +238,7 @@ fn topk_matches_sort_then_limit_for_every_n() {
         std::slice::from_ref(&batch),
         &[RowSortKey {
             column: 1,
-            descending: true,
-            nulls_first: false,
+            order: KeyOrder::DESCENDING,
         }],
     )
     .unwrap();
@@ -246,8 +247,7 @@ fn topk_matches_sort_then_limit_for_every_n() {
         let top = TopKOp::take(
             vec![RowSortKey {
                 column: 1,
-                descending: true,
-                nulls_first: false,
+                order: KeyOrder::DESCENDING,
             }],
             n,
             std::slice::from_ref(&batch),
@@ -270,8 +270,7 @@ fn topk_orders_strings_as_sort_does_across_batches() {
     ];
     let key = RowSortKey {
         column: 1,
-        descending: false,
-        nulls_first: false,
+        order: KeyOrder::ASCENDING,
     };
     let sorted = ids_of(&sort_rows(&batches, &[key]).unwrap());
     assert_eq!(sorted, vec![4, 2, 5, 0, 6, 3, 1]);
@@ -294,8 +293,7 @@ fn sums_past_i64_sort_as_integers_across_reducer_batches() {
     ];
     let key = RowSortKey {
         column: 1,
-        descending: false,
-        nulls_first: false,
+        order: KeyOrder::ASCENDING,
     };
     let sorted = sort_rows(&batches, &[key]).unwrap();
     assert_eq!(ids_of(&sorted), vec![4, 1, 0, 5, 2, 3]);
@@ -413,8 +411,7 @@ fn sorted_rows_leave_a_batch_at_a_time() {
     let mut rows = GatheredRows::gather(batches.to_vec()).unwrap();
     rows.sort(&[RowSortKey {
         column: 1,
-        descending: false,
-        nulls_first: false,
+        order: KeyOrder::ASCENDING,
     }])
     .unwrap();
     // A row takes 9 bytes of id and 17 of sum.

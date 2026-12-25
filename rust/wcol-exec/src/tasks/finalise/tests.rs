@@ -26,7 +26,7 @@ fn agg(kind: AggKind, column: Option<u32>) -> AggExpr {
 
 /// A finaliser with every kind of step.
 fn program() -> FinaliseProgram {
-    use crate::program::types::{SortKey, SortTarget};
+    use crate::program::types::{KeyOrder, SortKey, SortTarget};
     use crate::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
     FinaliseProgram {
         producer_count: 4,
@@ -67,8 +67,7 @@ fn program() -> FinaliseProgram {
             CoordinatorStep::Keep(7),
             CoordinatorStep::Sort(vec![SortKey {
                 target: SortTarget::Aggregate(1),
-                descending: true,
-                nulls_first: false,
+                order: KeyOrder::DESCENDING,
             }]),
             CoordinatorStep::Limit {
                 skip: 2,

@@ -9,7 +9,7 @@ use super::{Expr, OrderItem, Query, Reads, SelectItem};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use wcol_data::catalog::{ColumnKind, MAX_GROUP_KEYS};
 use wcol_exec::program::result_columns::Print;
-use wcol_exec::program::types::{self, Operand, SortKey, SortTarget};
+use wcol_exec::program::types::{self, KeyOrder, Operand, SortKey, SortTarget};
 use wcol_predicate::{CmpOp, Predicate};
 
 mod aggregate;
@@ -392,8 +392,10 @@ fn order_columns(
 fn sort_key(target: SortTarget, item: &OrderItem<'_>) -> SortKey {
     SortKey {
         target,
-        descending: item.desc,
-        nulls_first: item.nulls_first,
+        order: KeyOrder {
+            descending: item.desc,
+            nulls_first: item.nulls_first,
+        },
     }
 }
 
@@ -467,8 +469,7 @@ pub fn break_ties_at_limit(
         if plan.sort.iter().all(|key| key.target != target) {
             plan.sort.push(SortKey {
                 target,
-                descending: false,
-                nulls_first: false,
+                order: KeyOrder::ASCENDING,
             });
         }
     }

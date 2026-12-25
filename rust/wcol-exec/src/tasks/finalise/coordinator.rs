@@ -322,15 +322,14 @@ mod tests {
     /// default, a row of a frame, and a rank's limit.
     #[test]
     fn a_window_step_round_trips() {
-        use crate::program::types::{AggKind, Frame, Pick, SortTarget, WindowFunction};
+        use crate::program::types::{AggKind, Frame, KeyOrder, Pick, SortTarget, WindowFunction};
         let window = |column, function| Window {
             column,
             function,
             partition: vec![1],
             order: vec![SortKey {
                 target: SortTarget::Column(2),
-                descending: true,
-                nulls_first: false,
+                order: KeyOrder::DESCENDING,
             }],
             at_most: None,
         };

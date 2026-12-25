@@ -85,8 +85,7 @@ fn grouped_plan(nodes: &[NodeId]) -> ScanPlan {
         }),
         sort: vec![SortKey {
             target: SortTarget::Aggregate(0),
-            descending: true,
-            nulls_first: false,
+            order: KeyOrder::DESCENDING,
         }],
         limit: Some(Limit {
             skip: 1,
@@ -293,8 +292,7 @@ fn row_id() -> [Computed; 1] {
 fn key(column: u32) -> SortKey {
     SortKey {
         target: SortTarget::Column(column),
-        descending: false,
-        nulls_first: false,
+        order: KeyOrder::ASCENDING,
     }
 }
 
@@ -578,7 +576,7 @@ fn a_top_k_scan_carries_its_first_keys_bounds_and_claims_its_best_units_first() 
     best_units_first(&mut units, &ascending);
     assert_eq!(units, [3, 0, 1]);
     let mut descending = top_k_scan(vec![SortKey {
-        descending: true,
+        order: KeyOrder::DESCENDING,
         ..key(1)
     }]);
     top_k_ranges(&mut descending, &bounded_objects());
@@ -587,7 +585,10 @@ fn a_top_k_scan_carries_its_first_keys_bounds_and_claims_its_best_units_first() 
     assert_eq!(units, [0, 3, 1]);
     // NULLs first leave no bound to test them by.
     let mut nulls_first = top_k_scan(vec![SortKey {
-        nulls_first: true,
+        order: KeyOrder {
+            descending: false,
+            nulls_first: true,
+        },
         ..key(1)
     }]);
     top_k_ranges(&mut nulls_first, &bounded_objects());

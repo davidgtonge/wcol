@@ -49,7 +49,7 @@ use crate::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::OwnedWcolBatch;
 
-use crate::program::types::{AddMultiple, Apply, GroupValue, Num, Operand, ValueOp};
+use crate::program::types::{AddMultiple, Apply, GroupValue, KeyOrder, Num, Operand, ValueOp};
 use crate::tasks::reduce::frames;
 
 const SUM: u8 = 2;
@@ -203,8 +203,10 @@ impl FinalValues {
         let group_key = (0..schema.key_parts()).map(|part| {
             let key = RowSortKey {
                 column: part as u32,
-                descending: false,
-                nulls_first: true,
+                order: KeyOrder {
+                    descending: false,
+                    nulls_first: true,
+                },
             };
             (part, key)
         });

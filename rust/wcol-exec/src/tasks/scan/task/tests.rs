@@ -1,6 +1,6 @@
 use super::memory::fused_bytes;
 use super::*;
-use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
+use crate::program::types::{AggExpr, AggKind, KeyOrder, SortKey, SortTarget};
 use crate::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use crate::tasks::output::{Combines, Kept, RowOutput};
 use crate::tasks::reduce::Unsupported;
@@ -108,8 +108,7 @@ fn top_k(n: u64) -> ScanOutput {
         keep: Keep::Top(TopK {
             keys: vec![SortKey {
                 target: SortTarget::Column(0),
-                descending: false,
-                nulls_first: false,
+                order: KeyOrder::ASCENDING,
             }],
             n,
         }),
@@ -156,8 +155,7 @@ fn row_outputs_write_their_ports() {
     let ranges = RowSend::Ranges {
         keys: vec![SortKey {
             target: SortTarget::Column(0),
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }],
         splits: vec![vec![Literal::Int(10)], vec![Literal::Int(20)]],
     };

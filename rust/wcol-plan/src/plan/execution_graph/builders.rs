@@ -8,7 +8,7 @@ use core::ops::Range;
 use hash_layout::{HashLayout, HashShape, Join};
 use wcol_aggregate::{CountBound, Cut};
 use wcol_exec::program::compute::{ColumnExpr, Computed, Type};
-use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, SortKey, SortTarget};
+use wcol_exec::program::types::{AggExpr, AggKind, GroupValue, KeyOrder, SortKey, SortTarget};
 use wcol_exec::tasks::scan::program::{scan_computations, ScanOutput};
 
 /// `programs` as tasks `0..` in order, each on its node's slot, or all on the coordinator's
@@ -528,7 +528,7 @@ pub(super) fn rank_count_aggregate(keys: HashKeys, merge: &Merge) -> Option<(u32
     // A distinct count is final on a reducer only when the exchange kept each group whole.
     let groups_whole = keys == HashKeys::Groups;
     let (first, ties) = merge.sort.split_first()?;
-    if merge.limit?.fetch.is_none() || !first.descending {
+    if merge.limit?.fetch.is_none() || !first.order.descending {
         return None;
     }
     let ties = tie_parts(ties, group_by)?;
@@ -565,7 +565,7 @@ fn tie_parts(ties: &[SortKey], group_by: &[u32]) -> Option<Vec<u32>> {
             return None;
         };
         let part = group_by.iter().position(|&group| group == column)? as u32;
-        if key.descending || key.nulls_first {
+        if key.order != KeyOrder::ASCENDING {
             return None;
         }
         if !parts.contains(&part) {

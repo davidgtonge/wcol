@@ -166,7 +166,7 @@ fn text_quantile_from_ndv(column: usize, t: f64, metadata: &ParquetMetadataCatal
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wcol_exec::program::types::SortTarget;
+    use wcol_exec::program::types::{KeyOrder, SortTarget};
 
     fn catalog_int(min: i64, max: i64) -> ParquetMetadataCatalog {
         ParquetMetadataCatalog {
@@ -199,8 +199,7 @@ mod tests {
     fn approximate_splits_follow_sort_order() {
         let keys = vec![SortKey {
             target: SortTarget::Column(0),
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }];
         let samples = vec![
             vec![Literal::Int(10)],
@@ -216,8 +215,7 @@ mod tests {
     fn footer_int_samples_feed_boundaries_from_samples() {
         let keys = vec![SortKey {
             target: SortTarget::Column(0),
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }];
         let splits = boundaries_from_catalog(&keys, 3, &catalog_int(0, 100)).unwrap();
         assert_eq!(splits.len(), 2);
@@ -229,8 +227,7 @@ mod tests {
     fn a_column_spanning_all_of_i64_splits_evenly() {
         let keys = vec![SortKey {
             target: SortTarget::Column(0),
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }];
         let splits = boundaries_from_catalog(&keys, 4, &catalog_int(i64::MIN, i64::MAX)).unwrap();
         assert_eq!(splits.len(), 3);
@@ -250,8 +247,7 @@ mod tests {
     fn text_bounds_use_lexicographic_footer_bytes() {
         let keys = vec![SortKey {
             target: SortTarget::Column(0),
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }];
         let metadata = ParquetMetadataCatalog {
             row_id: None,

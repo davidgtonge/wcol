@@ -102,8 +102,7 @@ fn window_column(
         .map(|&column| {
             key(RowSortKey {
                 column,
-                descending: false,
-                nulls_first: false,
+                order: KeyOrder::ASCENDING,
             })
         })
         .collect::<WcolResult<Vec<_>>>()?;

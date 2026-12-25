@@ -10,7 +10,7 @@ use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 use super::{compare_composite, split_owned_batch, RangePartitionPlan};
 use crate::kernels::sort::sort_rows;
 use crate::kernels::sort::RowSortKey;
-use crate::program::types::{SortKey, SortTarget};
+use crate::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_data::catalog::Logical;
 use wcol_data::error::WcolResult;
 use wcol_data::{OwnedWcolBatch, WcolColumn};
@@ -162,16 +162,20 @@ fn cases() -> Vec<SortCase> {
 fn range_key(column: u32, descending: bool, nulls_first: bool) -> SortKey {
     SortKey {
         target: SortTarget::Column(column),
-        descending,
-        nulls_first,
+        order: KeyOrder {
+            descending,
+            nulls_first,
+        },
     }
 }
 
 fn row_key(column: u32, descending: bool, nulls_first: bool) -> RowSortKey {
     RowSortKey {
         column,
-        descending,
-        nulls_first,
+        order: KeyOrder {
+            descending,
+            nulls_first,
+        },
     }
 }
 

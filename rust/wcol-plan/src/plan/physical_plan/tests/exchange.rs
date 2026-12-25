@@ -1,13 +1,12 @@
 use super::*;
-use wcol_exec::program::types::WindowFunction;
+use wcol_exec::program::types::{KeyOrder, WindowFunction};
 use wcol_exec::tasks::scan::program::RowSend;
 
 #[test]
 fn sort_and_limit_run_after_the_final_aggregate() {
     let sort = vec![SortKey {
         target: SortTarget::Column(0),
-        descending: true,
-        nulls_first: false,
+        order: KeyOrder::DESCENDING,
     }];
     let limit = Some(Limit {
         skip: 5,
@@ -39,8 +38,7 @@ fn a_sorted_limited_row_scan_runs_on_every_node_then_one_root() {
     let logical = WcolLogicalPlan {
         sort: vec![SortKey {
             target: SortTarget::Column(0),
-            descending: true,
-            nulls_first: false,
+            order: KeyOrder::DESCENDING,
         }],
         limit: Some(Limit {
             skip: 2,
@@ -107,8 +105,7 @@ fn missing_dependencies_are_rejected() {
     let sorted_on = |plan: WcolLogicalPlan, target| WcolLogicalPlan {
         sort: vec![SortKey {
             target,
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }],
         ..plan
     };
@@ -143,8 +140,7 @@ fn row_number(column: u32, partition: Vec<u32>) -> Window {
         partition,
         order: vec![SortKey {
             target: SortTarget::Column(2),
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }],
         at_most: None,
     }

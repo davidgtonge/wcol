@@ -489,6 +489,8 @@ fn merge_steps(
     }
 }
 
+const OVERFLOWS: &str = "an integer computed from the aggregates does not fit in 128 bits";
+
 /// The footer's answer as `rows` rows, its one or none: aggregate `i`'s value is column `i`, then
 /// the values `computed` from them, as in a finaliser's result row.
 fn footer_rows(values: &[i64], computed: &[GroupValue], rows: usize) -> WcolResult<OwnedWcolBatch> {
@@ -502,9 +504,10 @@ fn footer_rows(values: &[i64], computed: &[GroupValue], rows: usize) -> WcolResu
         let number = match value {
             GroupValue::Constant(value) => Some(Num::Int((*value).into())),
             // Classed as a finaliser's is, which computes the same of a table that is scanned.
+            // An integer past 128 bits is all that fails it.
             GroupValue::Apply(apply) => apply
                 .eval(read)
-                .map_err(|err| WcolError::new(aggregate_class(&err), format!("{err:?}")))?,
+                .map_err(|err| WcolError::new(aggregate_class(&err), OVERFLOWS))?,
             _ => return Err(format!("a footer answer computes {value:?}").into()),
         };
         numbers.push(number);
@@ -553,6 +556,6 @@ mod tests {
             .err()
             .expect("an overflow");
         assert_eq!(err.class(), ErrorClass::BadInput);
-        assert_eq!(err.as_str(), "Overflow");
+        assert_eq!(err.as_str(), OVERFLOWS);
     }
 }

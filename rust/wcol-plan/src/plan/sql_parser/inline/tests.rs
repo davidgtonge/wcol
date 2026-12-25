@@ -1,9 +1,9 @@
 use super::*;
-use crate::plan::sql_parser::{parse_sql_v0, Reads};
+use crate::plan::sql_parser::{parse_query, Reads};
 
 fn inlined(sql: &str) -> Result<(Query<'_>, Vec<SelectItem<'_>>), PlanError> {
     inline(
-        &parse_sql_v0(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}")),
+        &parse_query(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}")),
         &[],
     )
 }
@@ -107,7 +107,7 @@ fn aliases_and_columns_take_their_clauses_precedence() {
 #[test]
 fn result_columns_keep_their_names() {
     let written = |sql| inlined(sql).unwrap().1;
-    let plain = |sql| parse_sql_v0(sql).unwrap().select;
+    let plain = |sql| parse_query(sql).unwrap().select;
     for (sql, names) in [
         (
             "SELECT * FROM (SELECT URL AS u, CounterID, a + 1 FROM hits)",
@@ -201,7 +201,7 @@ fn a_query_that_groups_or_limits_is_refused() {
         })
     };
     assert_eq!(query(&deep(16)), query("SELECT a FROM hits"));
-    assert!(parse_sql_v0(&deep(17)).is_err());
+    assert!(parse_query(&deep(17)).is_err());
 }
 
 /// Queries nested in a statement are numbered as they close, so one a query reads comes
@@ -211,7 +211,7 @@ fn a_query_that_groups_or_limits_is_refused() {
 /// so of plain rows it takes each value once.
 #[test]
 fn a_nested_query_is_a_query_of_one_table_where_it_stands() {
-    let written = parse_sql_v0(
+    let written = parse_query(
         "WITH t AS (SELECT * FROM hits WHERE a = 1), g (k, n) AS (SELECT a, COUNT(*) FROM t \
          GROUP BY a) SELECT COUNT(*) FROM hits WHERE b IN (SELECT b FROM t WHERE c > \
          (SELECT AVG(c) FROM hits) ORDER BY b) AND d = (SELECT MAX(n) FROM g)",
@@ -247,7 +247,7 @@ fn a_nested_query_is_a_query_of_one_table_where_it_stands() {
 #[test]
 fn a_left_join_reads_what_its_right_side_computes_from_a_step() {
     let nesting = |sql: &str| {
-        let written = parse_sql_v0(sql).unwrap();
+        let written = parse_query(sql).unwrap();
         subquery(&written, 0, &[]).unwrap().unwrap().nesting
     };
     let (plain, computed) = (
@@ -281,7 +281,7 @@ fn a_full_join_reads_a_filtered_side_from_a_step() {
             format!("SELECT l.k FROM ({side}) l FULL JOIN hits r ON l.k = r.k"),
             format!("SELECT l.k FROM hits l FULL JOIN ({side}) r ON l.k = r.k"),
         ] {
-            let written = parse_sql_v0(&sql).unwrap();
+            let written = parse_query(&sql).unwrap();
             let inlined = subquery(&written, 0, &[]).unwrap().unwrap();
             assert_eq!(inlined.nesting, step, "{sql}");
         }
@@ -299,11 +299,11 @@ fn a_subquery_reads_only_its_own_table() {
         "SELECT MAX(b) FROM hits",
     ] {
         let outer = format!("SELECT COUNT(*) FROM hits WHERE b IN ({sql})");
-        let written = parse_sql_v0(&outer).unwrap();
+        let written = parse_query(&outer).unwrap();
         let inlined = subquery(&written, 0, &[]).unwrap().unwrap();
         assert_eq!(inlined.query, query(sql), "{sql}");
     }
-    let correlated = parse_sql_v0(
+    let correlated = parse_query(
         "SELECT COUNT(*) FROM hits a WHERE x > (SELECT AVG(x) FROM hits b WHERE b.r = a.r)",
     )
     .unwrap();
@@ -313,7 +313,7 @@ fn a_subquery_reads_only_its_own_table() {
     ));
     let many = |count| {
         let terms = vec!["x IN (SELECT x FROM hits)"; count].join(" OR ");
-        parse_sql_v0(&format!("SELECT COUNT(*) FROM hits WHERE {terms}")).map(|_| ())
+        parse_query(&format!("SELECT COUNT(*) FROM hits WHERE {terms}")).map(|_| ())
     };
     assert!(many(16).is_ok());
     assert!(many(17).is_err());

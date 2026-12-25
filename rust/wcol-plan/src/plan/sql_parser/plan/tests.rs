@@ -1,6 +1,6 @@
 use super::*;
 use crate::plan::logical::Aggregate;
-use crate::plan::sql_parser::parse_sql_v0;
+use crate::plan::sql_parser::parse_query;
 use wcol_aggregate::CountBound;
 use wcol_exec::program::compute::{
     ArithOp, Branch, CastTo, ColumnExpr, Computed, TextMap, Type, Value,
@@ -41,7 +41,7 @@ fn columns() -> Vec<Column<'static>> {
 }
 
 fn plan(sql: &str) -> Result<WcolLogicalPlan, PlanError> {
-    let query = parse_sql_v0(sql).unwrap();
+    let query = parse_query(sql).unwrap();
     plan_query(&query, &columns()).map(|(logical, _)| logical)
 }
 
@@ -54,7 +54,7 @@ fn a_subquery_answer_holds_sql_null_rules() {
     use crate::plan::sql_parser::{inline, Answer, Value};
     let filter = |sql: &str, values: Vec<Value>| {
         let answers = [Answer::Values(values)];
-        let (query, written) = inline(&parse_sql_v0(sql).unwrap(), &answers).unwrap();
+        let (query, written) = inline(&parse_query(sql).unwrap(), &answers).unwrap();
         plan_lowered(query, &written, &columns()).unwrap().0.filter
     };
     let null = |negated| Predicate::IsNull { column: 1, negated };
@@ -202,7 +202,7 @@ fn the_largest_conjunction_plans_on_half_the_wasm_stack() {
 #[test]
 fn results_are_named_as_written() {
     let query =
-        parse_sql_v0("SELECT COUNT(1), h.url, SUM(h.Income) FROM hits h GROUP BY h.URL").unwrap();
+        parse_query("SELECT COUNT(1), h.url, SUM(h.Income) FROM hits h GROUP BY h.URL").unwrap();
     let (logical, output) = plan_query(&query, &columns()).unwrap();
     let names: Vec<_> = output.iter().map(|item| item.name.as_str()).collect();
     assert_eq!(names, ["count(1)", "URL", "sum(h.Income)"]);
@@ -222,7 +222,7 @@ fn a_column_is_named_in_any_case() {
         "select url, count(*) as c from hits where counterid = 1 group by Url order by C desc",
     );
     assert_eq!(exact, other);
-    let query = parse_sql_v0("SELECT url, income AS i FROM hits").unwrap();
+    let query = parse_query("SELECT url, income AS i FROM hits").unwrap();
     let (_, output) = plan_query(&query, &columns()).unwrap();
     let names: Vec<_> = output.iter().map(|item| item.name.as_str()).collect();
     assert_eq!(names, ["URL", "i"]);
@@ -242,7 +242,7 @@ fn a_column_is_named_in_any_case() {
         "SELECT a, COUNT(*) FROM t GROUP BY a",
         "SELECT SUM(a) FROM t",
     ] {
-        let query = parse_sql_v0(sql).unwrap();
+        let query = parse_query(sql).unwrap();
         let planned = plan_query(&query, &table).map(|_| ());
         assert_eq!(planned, Err(PlanError::AmbiguousColumn), "{sql}");
     }
@@ -633,7 +633,7 @@ fn a_tables_floats_compute_and_round() {
         narrow: false,
         side: None,
     });
-    let plan = |sql| parse_sql_v0(sql).map(|query| plan_query(&query, &table));
+    let plan = |sql| parse_query(sql).map(|query| plan_query(&query, &table));
     let (planned, _) = plan("SELECT ROUND(share * 10, 1), ROUND(Income), FLOOR(share) FROM hits")
         .unwrap()
         .unwrap();
@@ -1127,7 +1127,7 @@ fn a_grouped_order_by_names_aggregates_and_keys() {
 #[test]
 fn a_limit_breaks_ties_by_every_result_column_in_select_order() {
     let tied = |sql| {
-        let query = parse_sql_v0(sql).unwrap();
+        let query = parse_query(sql).unwrap();
         let (logical, output) = plan_query(&query, &columns()).unwrap();
         break_ties_at_limit(logical, &output).unwrap().sort
     };
@@ -1194,7 +1194,7 @@ fn limits_past_u32_are_rejected_not_clamped() {
 
 #[test]
 fn count_distinct_star_is_rejected() {
-    assert!(parse_sql_v0("SELECT COUNT(DISTINCT *) FROM hits").is_err());
+    assert!(parse_query("SELECT COUNT(DISTINCT *) FROM hits").is_err());
 }
 
 fn kinds(plan: &WcolLogicalPlan) -> Vec<AggKind> {
@@ -1260,7 +1260,7 @@ fn integer_sums_plus_a_constant_share_one_sum_and_count() {
     let sql = "SELECT SUM(Income + 1), SUM(Income), SUM(Income - 2), SUM(3 + Income), \
                SUM(Income + 127), SUM(Income + 1) AS again, SUM(Income + 0), \
                SUM(Income - 128) FROM hits";
-    let query = parse_sql_v0(sql).unwrap();
+    let query = parse_query(sql).unwrap();
     let (plan, output) = plan_query(&query, &columns()).unwrap();
     let aggregate = plan.aggregate().unwrap();
     let (sum, count) = (agg(AggKind::Sum, 1, 0), agg(AggKind::Count, 1, 0));
@@ -1333,7 +1333,7 @@ fn other_aggregates_keep_their_offsets() {
         columns()[1],
     ];
     let sql = "SELECT SUM(Price + 1), MIN(Income + 1), AVG(Income - 2), MAX(Price - 3) FROM t";
-    let (plan, _) = plan_query(&parse_sql_v0(sql).unwrap(), &table).unwrap();
+    let (plan, _) = plan_query(&parse_query(sql).unwrap(), &table).unwrap();
     let aggregate = plan.aggregate().unwrap();
     assert_eq!(
         aggregate.aggregates,
@@ -1371,7 +1371,7 @@ fn a_grouped_order_by_names_a_computed_sum() {
 /// BY of aggregates the SELECT list lacks.
 #[test]
 fn expressions_over_aggregates_are_values_of_each_group() {
-    let query = parse_sql_v0(
+    let query = parse_query(
         "SELECT CounterID, SUM(Income) / COUNT(*) AS m, round(AVG(Income), 2) FROM hits \
          GROUP BY CounterID HAVING m > 7 OR CounterID + 1 = 3 \
          ORDER BY MAX(Income) - MIN(Income) DESC, m LIMIT 3",

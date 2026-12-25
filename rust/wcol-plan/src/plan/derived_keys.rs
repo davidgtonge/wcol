@@ -166,7 +166,7 @@ fn sort_by_kept(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::sql_parser::{break_ties_at_limit, parse_sql_v0, plan_query, Column};
+    use crate::plan::sql_parser::{break_ties_at_limit, parse_query, plan_query, Column};
     use wcol_data::catalog::ColumnKind;
     use wcol_exec::program::types::KeyOrder;
     use wcol_parquet::physical_type::{BYTE_ARRAY, INT32};
@@ -194,7 +194,7 @@ mod tests {
             leaf_max_i64: vec![ip.map(|r| r.1), None],
             ..ParquetMetadataCatalog::default()
         };
-        let query = parse_sql_v0(sql).unwrap();
+        let query = parse_query(sql).unwrap();
         let (plan, output) = plan_query(&query, &table).unwrap();
         let plan = break_ties_at_limit(plan, &output).unwrap();
         derive_keys(plan, output, &metadata)

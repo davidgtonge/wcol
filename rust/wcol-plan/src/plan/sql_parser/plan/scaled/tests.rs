@@ -1,7 +1,7 @@
 use super::super::{plan_lowered, plan_query, Column, OutputItem, Predicate};
 use super::*;
 use crate::plan::logical::WcolLogicalPlan;
-use crate::plan::sql_parser::{self, inline, parse_sql_v0, Answer, NumberKind};
+use crate::plan::sql_parser::{self, inline, parse_query, Answer, NumberKind};
 use wcol_predicate::{CmpOp, Literal};
 
 /// A DECIMAL(15, 2), a DECIMAL(9, 1) of 32 bits, an integer and a DOUBLE; a row id follows.
@@ -24,7 +24,7 @@ fn columns() -> Vec<Column<'static>> {
 }
 
 fn plan(sql: &str) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
-    plan_query(&parse_sql_v0(sql).unwrap(), &columns())
+    plan_query(&parse_query(sql).unwrap(), &columns())
 }
 
 /// What `value` prints as, and the columns computing it.
@@ -187,7 +187,7 @@ fn a_groups_decimals_are_computed_by_their_digits() {
 /// How `sql`, whose one subquery gave `answer`, prints its first column, and as what number.
 fn answered(sql: &str, answer: sql_parser::Value) -> Result<(Print, NumberKind), PlanError> {
     let answers = [Answer::Values(vec![answer])];
-    let written = parse_sql_v0(sql).unwrap();
+    let written = parse_query(sql).unwrap();
     let (query, items) = inline(&written, &answers).unwrap();
     plan_lowered(query, &items, &columns()).map(|(_, output)| (output[0].print, output[0].number))
 }

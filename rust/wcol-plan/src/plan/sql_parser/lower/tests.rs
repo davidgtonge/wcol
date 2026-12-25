@@ -1,8 +1,8 @@
 use super::*;
-use crate::plan::sql_parser::{inline, parse_sql_v0};
+use crate::plan::sql_parser::{inline, parse_query};
 
 fn lowered(sql: &str) -> Result<Query<'_>, PlanError> {
-    inline(&parse_sql_v0(sql).unwrap(), &[]).map(|(query, _)| query)
+    inline(&parse_query(sql).unwrap(), &[]).map(|(query, _)| query)
 }
 
 /// A subquery answered is its literals: IN's its values, a value's its one row, and NULL
@@ -12,7 +12,7 @@ fn lowered(sql: &str) -> Result<Query<'_>, PlanError> {
 fn a_subquery_answered_is_its_literals() {
     use crate::plan::sql_parser::{Answer, Number, NumberKind, Value};
     let answers_of = |values: [Vec<Value>; 2]| values.map(Answer::Values);
-    let written = parse_sql_v0(
+    let written = parse_query(
         "SELECT COUNT(*) FROM hits WHERE x IN (SELECT x FROM hits WHERE y > 0) AND y > \
          (SELECT AVG(y) FROM hits)",
     )
@@ -177,7 +177,7 @@ fn a_count_of_a_constant_counts_rows() {
         "SELECT COUNT(a + 1) FROM t",
         "SELECT SUM(1) FROM t",
     ] {
-        let select = parse_sql_v0(sql).unwrap().select;
+        let select = parse_query(sql).unwrap().select;
         assert_eq!(lowered(sql).unwrap().select, select, "{sql}");
     }
 }

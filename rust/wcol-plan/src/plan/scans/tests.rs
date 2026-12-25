@@ -5,6 +5,7 @@ use crate::plan::physical_plan::{
     Partitioning, PhysicalPlannerConfig, ScanPlan, Sink, TableMeta, WcolPhysicalPlan,
 };
 use wcol_data::catalog::{ColumnKind, Logical};
+use wcol_data::error::ErrorClass;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{AggExpr, AggKind, SortTarget, WindowFunction};
 use wcol_exec::tasks::finalise::coordinator::{ExportColumn, ExportFormat};

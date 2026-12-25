@@ -1,10 +1,11 @@
 //! An Iceberg position-delete file: a Parquet file of data files' paths and the positions of
 //! their deleted rows.
 
+use crate::plan::refusal::{bad_input, refused};
 use std::collections::HashMap;
 
 use wcol_data::batch::WcolColumn;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_iceberg::Room;
 use wcol_parquet::footer::{metadata_range, Footer, FooterError};
 use wcol_parquet::footer_plan::{self, Plan};
@@ -33,7 +34,7 @@ pub fn position_rows(
         .ok_or_else(|| malformed("is cut short"))?;
     let at = metadata_range(bytes.len() as u64, tail).map_err(bad_footer)?;
     let metadata = &bytes[at.start as usize..at.end as usize];
-    let plan = plan_footer(metadata, bytes.len() as u64).map_err(WcolError::from)?;
+    let plan = plan_footer(metadata, bytes.len() as u64)?;
     if plan.rows != records {
         return Err(malformed("has other rows than its manifest counts"));
     }
@@ -146,17 +147,18 @@ fn bad_footer(error: FooterError) -> WcolError {
 
 fn unreadable(error: wcol_parquet::Error) -> WcolError {
     let message = format!("the scanner cannot read the file: {error:?}");
-    WcolError::new(ErrorClass::Refused, message)
+    refused(message)
 }
 
 fn malformed(what: &str) -> WcolError {
-    WcolError::new(ErrorClass::BadInput, format!("the file {what}"))
+    bad_input(format!("the file {what}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plan::iceberg_files::without_rows;
+    use wcol_data::error::ErrorClass;
     use wcol_iceberg::{Column, ColumnType};
 
     #[test]

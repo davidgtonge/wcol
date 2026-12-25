@@ -5,6 +5,7 @@
 //! or every task (or the root) writes a Parquet object. No SQL reaches a node. Some jobs run
 //! steps first, graphs whose root rows the host hands back to [`plan_next`] for the next.
 
+use crate::plan::refusal::{bad_input, refused};
 use std::sync::Arc;
 
 #[cfg(feature = "native")]
@@ -32,17 +33,19 @@ use crate::plan::physical_plan::{
     CrossSlot, GroupBytes, PhysicalPlannerConfig, Tables, WcolPhysicalPlan, NATIVE_FETCH_DEPTH,
     NATIVE_READS_AHEAD,
 };
+#[cfg(feature = "native")]
+use crate::plan::query_dispatch::parse_arranged;
 use crate::plan::query_dispatch::{
     parse_sql, plan_inlined, plan_logical_job, sql_error, PlannedQuery,
 };
 use crate::plan::result::check_exported;
-#[cfg(feature = "native")]
-use crate::plan::sql_parser::{arrange, parse_query, result_types, ResultType};
 use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads};
+#[cfg(feature = "native")]
+use crate::plan::sql_parser::{result_types, ResultType};
 use crate::plan::subquery::{answer_subqueries, one_row, Answered, SourceTable, Sources};
 use crate::plan::table_files::TableFile;
 use wcol_data::catalog::Logical;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::program::result_columns::{encode_result_columns, Print, ResultColumn};
 use wcol_exec::program::row_id::MAX_SOURCES;
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportFormat};
@@ -193,8 +196,7 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
         tables.push((table.as_str(), columns.collect()));
     }
     let names = Names::default();
-    let mut written = parse_query(sql).map_err(|err| WcolError::from(err.msg))?;
-    arrange(&mut written, &sources.shapes(), &names).map_err(sql_error)?;
+    let written = parse_arranged(sql, &sources.shapes(), &names)?;
     let types = result_types(&written, tables).map_err(sql_error)?;
     if types.len() != columns.len() {
         return Err(format!("{} types for {} columns", types.len(), columns.len()).into());
@@ -227,26 +229,21 @@ fn plan_graph(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
     } = host;
     let host_stream_cap = wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32;
     if max_nodes > host_stream_cap {
-        return Err(WcolError::new(
-            ErrorClass::BadInput,
-            format!(
+        return Err(bad_input(format!(
             "max_nodes {max_nodes} exceeds host limit of {host_stream_cap} input streams per node"
-        ),
-        ));
+        )));
     }
     if let Some(reducers) = hash_reducers {
         if reducers > host_stream_cap {
-            return Err(WcolError::new(
-                ErrorClass::BadInput,
-                format!("hashReducers {reducers} exceeds host limit of {host_stream_cap}"),
-            ));
+            return Err(bad_input(format!(
+                "hashReducers {reducers} exceeds host limit of {host_stream_cap}"
+            )));
         }
     }
     let config = job_config(max_nodes, min_bytes_per_node, hash_reducers, &job.hints)?;
     match &job.request {
         #[cfg(not(feature = "kmeans"))]
-        JobRequest::CreateModel { .. } => Err(WcolError::new(
-            ErrorClass::Refused,
+        JobRequest::CreateModel { .. } => Err(refused(
             "CREATE MODEL needs k-means, and this WCOL was built without the kmeans feature",
         )),
         #[cfg(feature = "kmeans")]
@@ -281,26 +278,19 @@ fn plan_model(
     let (mut exec, plan, columns) =
         plan_logical_job(planned, files, config.max_nodes, host.batch_rows, config)?;
     let WcolPhysicalPlan::Scans(plan) = &plan else {
-        return Err(WcolError::new(
-            ErrorClass::Refused,
-            "CREATE MODEL query must produce rows",
-        ));
+        return Err(refused("CREATE MODEL query must produce rows"));
     };
     // K-means reads each feature's stored integer as its value.
     if let Some(typed) = columns.iter().find(|column| column.print != Print::Plain) {
-        return Err(WcolError::new(
-            ErrorClass::Refused,
-            format!(
-                "CREATE MODEL takes plain numbers, and {} is a DATE, TIME, TIMESTAMP, DECIMAL or UUID",
-                typed.name
-            ),
-        ));
+        return Err(refused(format!(
+            "CREATE MODEL takes plain numbers, and {} is a DATE, TIME, TIMESTAMP, DECIMAL or UUID",
+            typed.name
+        )));
     }
     let unordered_rows = matches!(&plan.shape, Shape::Rows { windows, sort, limit: None, .. }
             if windows.is_empty() && sort.is_empty());
     if !unordered_rows {
-        return Err(WcolError::new(
-            ErrorClass::Refused,
+        return Err(refused(
             "CREATE MODEL requires an unordered, unaggregated row query without LIMIT",
         ));
     }
@@ -400,12 +390,7 @@ fn plan_export(
             destination.written_as(&mut exec)?;
             return Ok(destination.export(destination.late(exec)?, columns, GroupBytes::NONE));
         }
-        Next::OneRow(..) => {
-            return Err(WcolError::new(
-                ErrorClass::Refused,
-                "a SELECT without FROM has no Parquet export",
-            ))
-        }
+        Next::OneRow(..) => return Err(refused("a SELECT without FROM has no Parquet export")),
         Next::Query(planned) => planned,
     };
     check_exported(planned.output())?;
@@ -487,10 +472,11 @@ impl<'h> Destination<'h> {
         OutputPlan::parquet(self.bucket.clone(), self.prefix.clone(), layout)
     }
 
-    /// `exec` with the output plan of a late read's graph, which no task finalises.
+    /// `exec` with the output plan of a late read's graph, which no task finalises: its one
+    /// object laid out as the job asks, else as a single file, as an ordered export's is.
     fn late(&self, exec: ExecutionPlan) -> WcolResult<ExecutionPlan> {
-        let output = late_output_plan(&self.bucket, &self.prefix, &self.layout);
-        attach_output_plan(exec, output, OutputFinalizer::None)
+        let layout = self.layout.clone().unwrap_or(OutputLayout::SingleFile);
+        attach_output_plan(exec, self.output(layout), OutputFinalizer::None)
     }
 
     /// Make the files `exec` writes the table's, of an append.
@@ -543,9 +529,7 @@ fn partition_columns(request: &JobRequest, columns: &[ResultColumn]) -> WcolResu
         .filter_map(|&index| columns.get(index as usize))
         .find(|column| column.print != Print::Plain);
     if let Some(typed) = typed {
-        return Err(WcolError::new(
-            ErrorClass::Refused,
-            format!(
+        return Err(refused(format!(
                 "partitionBy {} is a DATE, TIME, TIMESTAMP, DECIMAL or UUID, which a path does not print",
                 typed.name
             ),
@@ -693,13 +677,6 @@ fn next_graph<'s>(
     }
 }
 
-/// Where a late export's one object goes: under `prefix`, laid out as the job asks, else as
-/// a single file, as an ordered export's is.
-fn late_output_plan(bucket: &str, prefix: &str, layout: &Option<OutputLayout>) -> OutputPlan {
-    let layout = layout.clone().unwrap_or(OutputLayout::SingleFile);
-    OutputPlan::parquet(bucket.to_string(), prefix.to_string(), layout)
-}
-
 /// Cut a model's graph down to its scans, each keeping its rows for k-means.
 #[cfg(feature = "kmeans")]
 fn keep_scans_resident(
@@ -757,10 +734,7 @@ fn job_config(
     apply_planner_hints(&mut config, hints);
     if let Some(bytes) = min_bytes_per_node {
         if bytes == 0 {
-            return Err(WcolError::new(
-                ErrorClass::BadInput,
-                "min_bytes_per_node must be at least 1",
-            ));
+            return Err(bad_input("min_bytes_per_node must be at least 1"));
         }
         config.min_bytes_per_node = bytes;
     }
@@ -828,10 +802,9 @@ fn job_tables(
                 let own = take(objects.len())?;
                 #[cfg(feature = "csv")]
                 if own.len() > 1 && own.iter().any(|file| matches!(file, TableFile::Csv(_))) {
-                    return Err(WcolError::new(
-                        ErrorClass::Refused,
-                        format!("table {table} has several files: a table of CSV has one"),
-                    ));
+                    return Err(refused(format!(
+                        "table {table} has several files: a table of CSV has one"
+                    )));
                 }
                 (own.iter().map(|file| typed_file(file, &source.types)))
                     .collect::<WcolResult<_>>()?
@@ -883,7 +856,7 @@ fn typed_footer(footer: &Arc<Plan>, types: &[(String, Logical)]) -> WcolResult<A
             || !matches!(leaf.logical, Logical::None | Logical::Integer { .. })
         {
             let message = format!("{name} is not a plain integer to read as {logical}");
-            return Err(WcolError::new(ErrorClass::BadInput, message));
+            return Err(bad_input(message));
         }
         leaf.logical = *logical;
     }
@@ -898,7 +871,7 @@ fn typed_csv(csv: &Arc<CsvFile>, types: &[(String, Logical)]) -> WcolResult<Arc<
         let leaf = leaf_to_type(&mut Arc::make_mut(&mut typed).leaves, name)?;
         if *logical != Logical::String {
             let message = format!("{name} of a CSV file can be typed VARCHAR alone");
-            return Err(WcolError::new(ErrorClass::Refused, message));
+            return Err(refused(message));
         }
         (leaf.physical, leaf.logical) = Kind::Text.types();
     }
@@ -907,7 +880,7 @@ fn typed_csv(csv: &Arc<CsvFile>, types: &[(String, Logical)]) -> WcolResult<Arc<
 
 /// The column of `leaves` that a source's `types` call `name`.
 fn leaf_to_type<'a>(leaves: &'a mut [Leaf], name: &str) -> WcolResult<&'a mut Leaf> {
-    let unknown = || WcolError::new(ErrorClass::BadInput, format!("no column {name} to type"));
+    let unknown = || bad_input(format!("no column {name} to type"));
     (leaves.iter_mut().find(|leaf| leaf.name == name)).ok_or_else(unknown)
 }
 
@@ -915,7 +888,7 @@ fn leaf_to_type<'a>(leaves: &'a mut [Leaf], name: &str) -> WcolResult<&'a mut Le
 fn one_table<'a>(query: &Query<'a>) -> WcolResult<&'a str> {
     match query.from {
         Reads::Table(table) => Ok(table.0),
-        Reads::Join(_) => Err(WcolError::new(ErrorClass::Refused, "a model of a JOIN")),
+        Reads::Join(_) => Err(refused("a model of a JOIN")),
     }
 }
 
@@ -1139,9 +1112,7 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
     let mut cur = input;
     let max_nodes = take_u32(&mut cur)?;
     let batch_rows = take_u32(&mut cur)?;
-    let body = std::str::from_utf8(take_bytes(&mut cur)?)
-        .map_err(|_| WcolError::new(ErrorClass::BadInput, "job is not UTF-8"))?;
-    let (job, _) = job_sources(body)?;
+    let job = take_job(&mut cur)?;
     let files = take_footers(&mut cur)?.into_iter().map(TableFile::Parquet);
     let files = files.collect();
     let iceberg = (take_byte_list(&mut cur)?.into_iter())
@@ -1167,12 +1138,7 @@ fn parse_plan_request(input: &[u8]) -> WcolResult<PlanRequest> {
     let min_bytes_per_node = match (min_raw, hash_raw) {
         (None, None) => None,
         (Some(0), Some(_)) => None,
-        (Some(0), None) => {
-            return Err(WcolError::new(
-                ErrorClass::BadInput,
-                "min_bytes_per_node must be at least 1",
-            ))
-        }
+        (Some(0), None) => return Err(bad_input("min_bytes_per_node must be at least 1")),
         (Some(bytes), _) => Some(u64::from(bytes)),
         (None, Some(_)) => None,
     };
@@ -1308,6 +1274,12 @@ pub(crate) fn take_u32(cur: &mut &[u8]) -> WcolResult<u32> {
     Ok(u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
 }
 
+/// A host request's job: the bytes of its JSON.
+pub(crate) fn take_job(cur: &mut &[u8]) -> WcolResult<Job> {
+    let body = std::str::from_utf8(take_bytes(cur)?).map_err(|_| bad_input("job is not UTF-8"))?;
+    Ok(job_sources(body)?.0)
+}
+
 pub(crate) fn take_bytes<'a>(cur: &mut &'a [u8]) -> WcolResult<&'a [u8]> {
     let len = take_u32(cur)? as usize;
     take(cur, len)
@@ -1317,6 +1289,7 @@ pub(crate) fn take_bytes<'a>(cur: &mut &'a [u8]) -> WcolResult<&'a [u8]> {
 mod tests {
     use super::*;
     use crate::plan::job::parse_hints;
+    use wcol_data::error::ErrorClass;
 
     /// A job's files go to its prefix as it lays them out; an append needs its table.
     #[test]
@@ -1458,6 +1431,38 @@ mod tests {
         let unbounded = PhysicalPlannerConfig::for_coordinator(4);
         assert_eq!(config(r#"{"sql":"SELECT 1"}"#), unbounded);
         assert_eq!(config(r#"{"memoryBytes":0}"#), unbounded);
+    }
+
+    /// SQL that does not parse is refused where it stops, whether the job is planned or its
+    /// answer typed.
+    #[cfg(feature = "native")]
+    #[test]
+    fn typing_an_answer_refuses_sql_that_does_not_parse_as_planning_does() {
+        let body = r#"{"sources":{"t":{"key":"http://x/t.parquet"}},"sql":"SELECT FROM t","output":{"format":"json"}}"#;
+        let footer = Plan {
+            rows: 0,
+            leaves: Vec::new(),
+            field_ids: Vec::new(),
+            row_groups: Vec::new(),
+            deleted: Vec::new(),
+            chunks: Vec::new(),
+            min_bytes: Vec::new(),
+            max_bytes: Vec::new(),
+        };
+        let host = PlanRequest {
+            max_nodes: 1,
+            batch_rows: 1024,
+            job: job_sources(body).unwrap().0,
+            files: vec![TableFile::Parquet(Arc::new(footer))],
+            iceberg: Vec::new(),
+            append: None,
+            min_bytes_per_node: None,
+            hash_reducers: None,
+        };
+        let typed = answer_types(&host, &[]).unwrap_err();
+        assert_eq!(typed.class(), ErrorClass::Refused);
+        assert!(typed.as_str().ends_with(" at 7"), "{typed}");
+        assert_eq!(Some(typed), plan_rows(&host, &[]).err());
     }
 
     #[test]

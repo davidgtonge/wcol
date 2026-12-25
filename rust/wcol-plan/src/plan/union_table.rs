@@ -3,9 +3,10 @@
 //! operand's plan, alike whichever of them runs next ([`union_columns`]).
 
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
+use crate::plan::refusal::{bad_input, refused};
 use crate::plan::sql_parser::{Expr, Ident, Query};
 use wcol_data::catalog::Logical;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn};
 use wcol_exec::tasks::join::JoinProgram;
@@ -22,8 +23,7 @@ pub(crate) fn union_columns(
     };
     rest.iter().try_fold(first.clone(), |table, operand| {
         if table.len() != operand.len() {
-            return Err(WcolError::new(
-                ErrorClass::BadInput,
+            return Err(bad_input(
                 "the queries of a set operation have different numbers of columns",
             ));
         }
@@ -46,10 +46,10 @@ fn union_column(
         true if both(is_integer) => INT64,
         true if *print == Print::Plain && both(number) => DOUBLE,
         _ => {
-            return Err(WcolError::new(
-                ErrorClass::Refused,
-                format!("a set operation of two types in column {}", table.name),
-            ))
+            return Err(refused(format!(
+                "a set operation of two types in column {}",
+                table.name
+            )))
         }
     };
     let column = ExportColumn {
@@ -80,8 +80,7 @@ pub(crate) fn cast_floats(
     }
     // Only its table says which column of a `*` is which.
     if query.select.iter().any(|item| item.expr.is_star()) {
-        return Err(WcolError::new(
-            ErrorClass::Refused,
+        return Err(refused(
             "a set operation of a * whose integers are floats in another of its queries",
         ));
     }
@@ -122,6 +121,7 @@ pub(crate) fn written_columns(exec: &mut ExecutionPlan) -> Vec<&mut Vec<ExportCo
 mod tests {
     use super::*;
     use wcol_data::catalog::TimeUnit;
+    use wcol_data::error::ErrorClass;
     use wcol_parquet::physical_type::{BYTE_ARRAY, INT32};
 
     fn column(name: &str, physical: i32, optional: bool) -> (ExportColumn, Print) {

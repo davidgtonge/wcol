@@ -3,6 +3,7 @@
 //! each file's footer becomes one of the table's schema, so that everything after plans files
 //! that agree, as a table of plain Parquet files does.
 
+use crate::plan::refusal::bad_input;
 use std::collections::BTreeMap;
 
 use wcol_data::catalog::{Logical, TimeUnit};
@@ -63,8 +64,7 @@ pub fn with_deleted(file: Plan, rows: &[u64]) -> WcolResult<Plan> {
         (rest, first) = (more, end);
     }
     if !rest.is_empty() {
-        return Err(WcolError::new(
-            ErrorClass::BadInput,
+        return Err(bad_input(
             "an Iceberg table deletes rows its data file does not have",
         ));
     }
@@ -128,10 +128,9 @@ fn table_leaf(
             )));
         }
         if column.required {
-            return Err(WcolError::new(
-                ErrorClass::BadInput,
-                format!("a data file lacks required column {name}"),
-            ));
+            return Err(bad_input(format!(
+                "a data file lacks required column {name}"
+            )));
         }
         if held.as_ref().is_some_and(|leaf| leaf.max_def == 0) {
             return Err(refused(format!(

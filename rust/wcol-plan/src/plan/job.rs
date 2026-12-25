@@ -4,11 +4,12 @@
 //! SQL still chooses the rows. This module checks the request and, once the caller
 //! has the query's output field names, binds `partitionBy` to those fields.
 
+use crate::plan::refusal::bad_input;
 use std::collections::BTreeSet;
 
 use serde_json::Value;
 use wcol_data::catalog::{Logical, TimeUnit};
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::WcolResult;
 
 use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::output_plan::OutputLayout;
@@ -170,11 +171,6 @@ impl JobRequest {
             }
         }
     }
-}
-
-/// A request that is not a job: whoever sent it must change it.
-fn bad_input(message: impl Into<std::borrow::Cow<'static, str>>) -> WcolError {
-    WcolError::new(ErrorClass::BadInput, message)
 }
 
 /// Parse a `POST /jobs` body.
@@ -672,6 +668,7 @@ fn optional_u64(value: Option<&Value>, name: &str) -> WcolResult<Option<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wcol_data::error::ErrorClass;
 
     /// The request of `body`, or why it is not one: always its sender's to change.
     fn parse_job_request(body: &str) -> Result<JobRequest, String> {

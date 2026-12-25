@@ -1,6 +1,7 @@
 //! An Iceberg table's columns, data files and deleted rows, found by reading its metadata a file
 //! at a time. What to read next is decided here; the host reads it.
 
+use crate::plan::refusal::refused;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -15,7 +16,7 @@ use wcol_predicate::Predicate;
 use crate::plan::iceberg_deletes::position_rows;
 use crate::plan::iceberg_files::{as_table, with_deleted, without_rows};
 use crate::plan::job::TableLocation;
-use crate::plan::job_plan::{job_sources, take_byte_list, take_bytes, take_u32};
+use crate::plan::job_plan::{take_byte_list, take_job, take_u32};
 use crate::plan::physical_plan::no_row_can_pass;
 use crate::plan::query_dispatch::{leaf_columns, parse_sql};
 use crate::plan::sql_parser::{
@@ -316,7 +317,8 @@ impl IcebergTable {
     /// `files`, its data files, each with the table's columns and without the rows it deletes.
     pub(crate) fn data_files(&self, files: &[TableFile]) -> WcolResult<Vec<TableFile>> {
         let footers: Option<Vec<_>> = files.iter().map(TableFile::footer).collect();
-        let footers = footers.ok_or("an Iceberg table's data file is not Parquet")?;
+        let footers =
+            footers.ok_or_else(|| refused("an Iceberg table's data file is not Parquet"))?;
         let deleted = self.deleted.iter().map(Vec::as_slice);
         as_table(&self.columns, &footers, &self.partitioned)?
             .into_iter()
@@ -330,8 +332,7 @@ impl IcebergTable {
 /// read as a `u32` count and each one's bytes. Output: [`table_read_json`].
 pub fn read_table_wire(input: &[u8]) -> WcolResult<String> {
     let mut cur = input;
-    let body = std::str::from_utf8(take_bytes(&mut cur)?).map_err(|_| "job is not UTF-8")?;
-    let (job, _) = job_sources(body)?;
+    let job = take_job(&mut cur)?;
     let at = take_u32(&mut cur)? as usize;
     let mut tables = (job.request.sources().iter())
         .filter(|source| matches!(source.location, TableLocation::Iceberg(_)));
@@ -367,4 +368,40 @@ pub(crate) fn classed(error: Error) -> WcolError {
         Error::Unsupported(_) => ErrorClass::Refused,
     };
     WcolError::new(class, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A job that is not text is its sender's, as planning says of the same bytes.
+    #[test]
+    fn a_job_that_is_not_utf8_is_bad_input() {
+        let error = read_table_wire(&[1, 0, 0, 0, 0xff]).unwrap_err();
+        assert_eq!(error.class(), ErrorClass::BadInput);
+        assert_eq!(error.as_str(), "job is not UTF-8");
+    }
+
+    /// WCOL reads the Parquet data files of an Iceberg table and no others.
+    #[cfg(feature = "csv")]
+    #[test]
+    fn a_data_file_that_is_not_parquet_is_refused() {
+        let text = b"a,b\n1,2\n";
+        let read = |at: u64, len: usize| Ok(text[at as usize..][..len].to_vec());
+        let csv = crate::plan::csv::CsvFile::open(text.len() as u64, read).unwrap();
+        let table = IcebergTable {
+            columns: Vec::new(),
+            files: 1,
+            deleted: Vec::new(),
+            partitioned: Vec::new(),
+        };
+        let error = table
+            .data_files(&[TableFile::Csv(Arc::new(csv))])
+            .unwrap_err();
+        assert_eq!(error.class(), ErrorClass::Refused);
+        assert_eq!(
+            error.as_str(),
+            "an Iceberg table's data file is not Parquet"
+        );
+    }
 }

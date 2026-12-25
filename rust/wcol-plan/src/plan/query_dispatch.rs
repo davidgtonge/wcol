@@ -15,6 +15,7 @@ use crate::plan::physical_plan::{
     lower_to_physical, row_id_column, rows_kept, Merge, ParquetMetadataCatalog,
     PhysicalPlannerConfig, ScanPlan, Shape, Sink, WcolPhysicalPlan, WINDOW_BUFFERS,
 };
+use crate::plan::refusal::refused;
 use crate::plan::refusal::Refusal;
 use crate::plan::result::{
     export_steps, finalize_steps, result_columns, row_export, row_file, row_frames, row_steps,
@@ -256,22 +257,26 @@ pub(crate) fn lower_rows(
 
 const UNSUPPORTED: &str = "sql is not supported by the planner";
 
-/// `sql`, of `tables`, parsed, its columns named and joins ordered ([`arrange`]), and its joins,
-/// set operations and EXISTS rewritten ([`unnest`]); the names the rewrites make up kept in
-/// `names`.
+/// [`parse_arranged`], its joins, set operations and EXISTS rewritten ([`unnest`]); the names
+/// the rewrites make up kept in `names`.
 pub(crate) fn parse_sql<'s>(
     sql: &'s str,
     tables: &[TableShape<'_>],
     names: &'s Names,
 ) -> WcolResult<Written<'s>> {
-    let mut written = parse_query(sql).map_err(|err| {
-        WcolError::new(
-            ErrorClass::Refused,
-            format!("{UNSUPPORTED}: {} at {}", err.msg, err.at),
-        )
-    })?;
+    unnest(parse_arranged(sql, tables, names)?, names).map_err(sql_error)
+}
+
+/// `sql`, of `tables`, parsed, its columns named and joins ordered ([`arrange`]).
+pub(crate) fn parse_arranged<'s>(
+    sql: &'s str,
+    tables: &[TableShape<'_>],
+    names: &'s Names,
+) -> WcolResult<Written<'s>> {
+    let mut written = parse_query(sql)
+        .map_err(|err| refused(format!("{UNSUPPORTED}: {} at {}", err.msg, err.at)))?;
     arrange(&mut written, tables, names).map_err(sql_error)?;
-    unnest(written, names).map_err(sql_error)
+    Ok(written)
 }
 
 /// A planning error as a job reports it: only what the planner does not run is unsupported; a

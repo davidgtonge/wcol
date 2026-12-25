@@ -14,9 +14,12 @@ mod bytes;
 pub mod clock;
 pub mod codec;
 pub mod column;
-pub mod counters;
+mod counters;
 pub mod decode;
 pub mod delta;
+// Public for the inliner, not for callers: private, its kernels are inlined into
+// `ChunkReader::fill` before their own loops are, and a PLAIN byte-array LIKE runs 8 more
+// instructions a row (Q20 and Q23, +1.3% and +0.3%).
 pub mod dispatch;
 pub mod encoding;
 pub mod footer;
@@ -28,7 +31,7 @@ pub mod predicate;
 mod scanner;
 pub mod schedule;
 pub mod selection;
-pub mod state;
+mod state;
 #[cfg(feature = "test-support")]
 mod test_support;
 #[cfg(test)]

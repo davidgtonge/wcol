@@ -3,6 +3,9 @@ use super::room::room_for;
 use super::*;
 use crate::program::row_id::{row_id, RowPosition};
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
+use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
+use crate::tasks::scan::program::scanner::ScannerSettings;
+use crate::tasks::scan::program::{ScanInput, ScanOutput, ScanSource};
 use wcol_data::{DictEntries, Entries};
 use wcol_parquet::arena::TooLarge;
 use wcol_parquet::column::Problem;
@@ -289,4 +292,47 @@ fn a_scan_asks_for_room_up_to_its_footers_bound() {
     }
     let near = budgets(150, 80);
     assert_eq!(room_for(page(30, 90), now, near), Some(budgets(150, 50)));
+}
+
+/// A scan whose groups are no footer fails to open as its cause says: a chunk too far into a
+/// valid file is refused, and a row group missing a column the others read is its planner's bug.
+#[test]
+fn a_scan_that_cannot_open_keeps_its_footers_class() {
+    let open = |groups: Vec<IngestGroup>| {
+        let parquet = RowGroups {
+            groups,
+            scan: ScannerSettings::default(),
+        };
+        let program = ScanProgram {
+            batch_rows: 512,
+            catalog: catalog(),
+            source: ScanSource {
+                input: ScanInput::Parquet(parquet.clone()),
+                claim_units: Vec::new(),
+            },
+            computed: Vec::new(),
+            filter: Vec::new(),
+            output: ScanOutput::Combine(Vec::new()),
+        };
+        ParquetScan::open(&program, &parquet, Dictionaries::Lent)
+            .err()
+            .unwrap()
+    };
+    let mut far = two_row_groups();
+    far[1].chunks[0].offset = 1 << 47;
+    let error = open(far);
+    assert_eq!(error.class(), ErrorClass::Refused);
+    assert_eq!(
+        error.as_str(),
+        "scanner: column 2 of row group 3 ends past 128 TiB of its file"
+    );
+
+    let mut missing = two_row_groups();
+    missing[1].chunks.retain(|chunk| chunk.column != 0);
+    let error = open(missing);
+    assert_eq!(error.class(), ErrorClass::Bug);
+    assert_eq!(
+        error.as_str(),
+        "scanner: row group 3 does not read column 0, which others do"
+    );
 }

@@ -138,7 +138,7 @@ impl ParquetScan {
     ) -> WcolResult<Self> {
         let (source, catalog) = (&program.source, &program.catalog);
         let batch_rows = program.batch_rows as usize;
-        let footer = program.footer().map_err(|err| err.to_string())?;
+        let footer = program.footer()?;
         let names: Vec<String> = footer
             .columns
             .iter()

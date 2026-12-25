@@ -12,6 +12,7 @@ use crate::program::codec::{push_var, read_var, read_var_u32, LogicalWireError};
 use crate::tasks::scan::program::absent;
 use crate::tasks::scan::program::ingest::IngestGroup;
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::{ErrorClass, WcolError};
 
 /// The most memory a scan may hold ([`scan_bytes`]): what a node can give a scan.
 pub const SCAN_BYTES_LIMIT: usize = 60 << 20;
@@ -174,6 +175,22 @@ impl fmt::Display for Unscannable {
 }
 
 impl std::error::Error for Unscannable {}
+
+/// What the scanner does not scan of a valid file is refused; groups that are no footer are
+/// their planner's bug, which checked the file's.
+impl From<Unscannable> for WcolError {
+    fn from(err: Unscannable) -> Self {
+        let class = match err {
+            Unscannable::Scanner(_) | Unscannable::TooLarge { .. } | Unscannable::TooFar { .. } => {
+                ErrorClass::Refused
+            }
+            Unscannable::MissingChunk { .. }
+            | Unscannable::UnknownColumn(_)
+            | Unscannable::Footer(_) => ErrorClass::Bug,
+        };
+        WcolError::new(class, err.to_string())
+    }
+}
 
 /// The columns `groups` read chunks of, ascending: a scan's footer columns.
 pub fn chunk_columns(groups: &[IngestGroup]) -> Vec<u32> {

@@ -392,7 +392,7 @@ mod tests {
         };
         let metadata = ParquetMetadataCatalog {
             tables: vec![hits],
-            leaf_physical: columns.iter().map(|c| c.2).collect(),
+            leaf_physical: columns.iter().map(|c| c.2.code()).collect(),
             leaf_min_i64: vec![None, None],
             leaf_max_i64: vec![None, None],
             leaf_dictionary_bytes: vec![None, dictionary],

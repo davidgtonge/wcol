@@ -130,6 +130,27 @@ fn output_slot_pool_matches_logical_ports() {
     assert!(passing_rows(1, 0).unwrap().outputs.is_empty());
 }
 
+/// An output slot of no bytes would park its task for ever, so the pool does not open.
+#[test]
+fn a_pool_whose_output_slots_hold_no_bytes_does_not_open() {
+    let no_bytes = PoolPorts {
+        slots: Slots {
+            input: SLOT as usize,
+            output: 0,
+        },
+        ..ports(1, 1)
+    };
+    let error = no_bytes.validate().unwrap_err();
+    assert_eq!(error.class(), wcol_data::error::ErrorClass::Bug);
+    assert_eq!(error.to_string(), "stream pool output slots hold no bytes");
+    // With no output ports there is no slot to size.
+    let no_outputs = PoolPorts {
+        outputs: 0,
+        ..no_bytes
+    };
+    assert!(no_outputs.validate().is_ok());
+}
+
 fn changed(s: &mut StreamPoolSession) -> Vec<u32> {
     std::iter::from_fn(|| s.changed_output()).collect()
 }

@@ -90,6 +90,10 @@ impl PoolPorts {
         if input_ports == 0 && output_ports == 0 {
             return Err(WcolError::from("stream pool needs at least one port"));
         }
+        // A task's frame never fits a slot of no bytes: it would wait for room for ever.
+        if output_ports > 0 && self.slots.output == 0 {
+            return Err(WcolError::from("stream pool output slots hold no bytes"));
+        }
         Ok(())
     }
 }

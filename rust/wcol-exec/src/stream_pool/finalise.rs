@@ -4,6 +4,7 @@
 use wcol_aggregate::stream::{self, StreamState};
 use wcol_data::error::{WcolError, WcolResult};
 
+use super::driver::step_until;
 use super::reduce;
 use crate::tasks::finalise::{FinaliseAction, FinaliseError, FinaliseTask, Input, Rows, Tail};
 use crate::tasks::row_sink::RowSink;
@@ -18,29 +19,17 @@ pub(super) fn step_ports(
     f: &mut FinaliseTask,
     max_work: u32,
 ) -> (u32, bool) {
-    let (mut work, mut spill) = (0, false);
-    while work < max_work {
-        let moved = f.step().and_then(|action| match action {
-            FinaliseAction::Write => {
-                write_tail(&mut outputs[0], &mut f.tail.sink).map_err(WcolError::from)
-            }
-            FinaliseAction::Progress => Ok(true),
-            FinaliseAction::Input => feed(inputs, f),
-            FinaliseAction::Host => {
-                spill = true;
-                Ok(false)
-            }
-            FinaliseAction::Finished => Ok(false),
-        });
-        match moved {
-            Ok(true) => work += 1,
-            Ok(false) => break,
-            Err(e) => {
-                *error = Some(e);
-                break;
-            }
+    let mut spill = false;
+    let work = step_until(max_work, error, || match f.step()? {
+        FinaliseAction::Write => Ok(write_tail(&mut outputs[0], &mut f.tail.sink)?),
+        FinaliseAction::Progress => Ok(true),
+        FinaliseAction::Input => feed(inputs, f),
+        FinaliseAction::Host => {
+            spill = true;
+            Ok(false)
         }
-    }
+        FinaliseAction::Finished => Ok(false),
+    });
     // The rows written so far go when the step ends.
     (work, spill)
 }

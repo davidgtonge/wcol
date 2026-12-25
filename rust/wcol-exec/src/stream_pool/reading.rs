@@ -3,7 +3,7 @@
 
 use wcol_data::error::{WcolError, WcolResult};
 
-use super::driver::Driver;
+use super::driver::{step_until, Driver};
 use super::write::write_port;
 use super::StreamPoolSession;
 use crate::program::types::CLAIM_TICKETS;
@@ -85,17 +85,12 @@ pub(super) fn step_ports<T: HostReader>(
     max_work: u32,
     touched: &mut Ports,
 ) -> u32 {
-    let mut work = 0;
-    // An offered read stays offered until the host takes it (`take_read_at`).
-    while work < max_work && !reading.finished && reading.read_at.is_none() {
-        let action = match reading.task.step() {
-            Ok(action) => action,
-            Err(err) => {
-                *error = Some(err);
-                break;
-            }
-        };
-        match action {
+    step_until(max_work, error, || {
+        // An offered read stays offered until the host takes it (`take_read_at`).
+        if reading.finished || reading.read_at.is_some() {
+            return Ok(false);
+        }
+        Ok(match reading.task.step()? {
             TaskAction::Read {
                 ticket,
                 source,
@@ -108,26 +103,21 @@ pub(super) fn step_ports<T: HostReader>(
                     offset,
                     len: length,
                 });
-                work += 1;
+                true
             }
             TaskAction::Write { port } => {
                 let task = &mut reading.task;
-                match write_port(outputs, touched, port, |out| task.write(port, out)) {
-                    Ok(true) => work += 1,
-                    Ok(false) => break,
-                    Err(err) => {
-                        *error = Some(err);
-                        break;
-                    }
-                }
+                write_port(outputs, touched, port, |out| task.write(port, out))?
             }
-            TaskAction::Progress => work += 1,
+            TaskAction::Progress => true,
             // A growth is the step's spill op (`step`).
-            TaskAction::Wait | TaskAction::Grow => break,
-            TaskAction::Finished => reading.finished = true,
-        }
-    }
-    work
+            TaskAction::Wait | TaskAction::Grow => false,
+            TaskAction::Finished => {
+                reading.finished = true;
+                false
+            }
+        })
+    })
 }
 
 impl StreamPoolSession {

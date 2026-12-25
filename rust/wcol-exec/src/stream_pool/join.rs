@@ -2,6 +2,7 @@
 
 use wcol_data::error::{WcolError, WcolResult};
 
+use super::driver::step_until;
 use super::write::write_port;
 use crate::tasks::join::{JoinAction, JoinTask};
 use crate::transport::ports::{InPort, OutPort, Ports};
@@ -24,29 +25,24 @@ pub(super) fn step_ports(
     max_work: u32,
     touched: &mut Ports,
 ) -> u32 {
-    let mut work = 0;
-    while work < max_work && !join.finished && error.is_none() {
-        let moved = match join.task.step() {
-            Ok(JoinAction::Write { port }) => {
+    step_until(max_work, error, || {
+        if join.finished {
+            return Ok(false);
+        }
+        match join.task.step()? {
+            JoinAction::Write { port } => {
                 let task = &mut join.task;
                 write_port(outputs, touched, port, |out| task.write(port, out))
             }
-            Ok(JoinAction::Input) => feed(inputs, &mut join.task),
-            Ok(JoinAction::Progress) => Ok(true),
-            Ok(JoinAction::Host) => Ok(false),
-            Ok(JoinAction::Finished) => {
+            JoinAction::Input => feed(inputs, &mut join.task),
+            JoinAction::Progress => Ok(true),
+            JoinAction::Host => Ok(false),
+            JoinAction::Finished => {
                 join.finished = true;
                 Ok(true)
             }
-            Err(err) => Err(err),
-        };
-        match moved {
-            Ok(true) => work += 1,
-            Ok(false) => break,
-            Err(err) => *error = Some(err),
         }
-    }
-    work
+    })
 }
 
 /// The next slot's bytes, or end, of a port the join task reads now: whether there was

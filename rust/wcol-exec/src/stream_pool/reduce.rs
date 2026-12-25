@@ -6,6 +6,7 @@ use wcol_data::error::{WcolError, WcolResult};
 
 use wcol_parquet::clock::{since, tick};
 
+use super::driver::step_until;
 use crate::tasks::reduce::{ReduceAction, ReduceTask};
 use crate::transport::ports::{End, InPort, OutPort, Wrote};
 
@@ -17,26 +18,17 @@ pub(super) fn step_ports(
     max_work: u32,
 ) -> u32 {
     let out = &mut outputs[0];
-    let mut work = 0;
-    while work < max_work && !task.finished {
-        let moved = task
-            .step(|frame| to_port(out, frame))
-            .and_then(|action| match action {
-                ReduceAction::Progress | ReduceAction::Finished => Ok(true),
-                ReduceAction::Input => feed(inputs, task),
-                ReduceAction::Output | ReduceAction::Host => Ok(false),
-            });
-        match moved {
-            Ok(true) => work += 1,
-            Ok(false) => break,
-            Err(e) => {
-                *error = Some(e);
-                break;
-            }
-        }
-    }
     // The reducer waits on the host, so the frames it has written go when the step ends.
-    work
+    step_until(max_work, error, || {
+        if task.finished {
+            return Ok(false);
+        }
+        match task.step(|frame| to_port(out, frame))? {
+            ReduceAction::Progress | ReduceAction::Finished => Ok(true),
+            ReduceAction::Input => feed(inputs, task),
+            ReduceAction::Output | ReduceAction::Host => Ok(false),
+        }
+    })
 }
 
 /// Encode `frame` into `out`'s slot: whether it went. Each output is one frame, at most the

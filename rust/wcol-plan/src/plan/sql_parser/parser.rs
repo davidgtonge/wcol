@@ -317,8 +317,9 @@ impl<'a> Parser<'a> {
         if self.cur.kind == TokKind::Int {
             let t = self.cur;
             self.bump()?;
+            // The lexer gives digits alone, which only fail to parse when they are too many.
             t.lex.parse::<u64>().map_err(|_| ParseError {
-                msg: "bad u64",
+                msg: "an integer past 64 bits",
                 at: t.start,
             })
         } else {

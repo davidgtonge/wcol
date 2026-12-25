@@ -139,6 +139,19 @@ fn a_regex_finds_a_match_in_short_and_long_values() {
     assert!(!parses("google(") && !parses("a{2,1}") && !parses("*"));
 }
 
+/// A Unicode class is a regular expression, which this build leaves out, and its refusal says
+/// so; only a pattern that is none is said not to parse.
+#[test]
+fn a_unicode_class_is_refused_as_left_out_not_as_unparsed() {
+    let why = |pattern: &str| Regex::new(pattern).err();
+    for pattern in [r"\pL+x", r"\PL", r"\p{Greek}", r"[\p{Lu}a]", r"\p{Nope}"] {
+        let left_out = format!("regular expression {pattern:?}: Unicode classes are not built in");
+        assert_eq!(why(pattern), Some(left_out));
+    }
+    let unparsed = r#"regular expression "a(": error parsing pattern"#;
+    assert_eq!(why("a("), Some(unparsed.to_string()));
+}
+
 /// `\d`, `\w` and `\s` are ASCII's, as RE2 reads them, alone, negated and in a bracketed class;
 /// an escaped backslash before the letter is no class, and a range to one is no expression.
 #[test]

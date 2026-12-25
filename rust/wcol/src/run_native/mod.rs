@@ -35,6 +35,7 @@
 mod claims;
 mod edge;
 mod error;
+mod events;
 mod floors;
 mod io;
 mod measure;
@@ -56,6 +57,7 @@ use wcol_plan::plan::execution_graph::{decode_task_program, ExecutionPlan, Execu
 use claims::Claims;
 pub use edge::{Item, Receiving, Ring, Sending};
 pub use error::{NativeError, Wait};
+pub use events::{outside, Event, Events, Outside};
 use floors::reserve;
 pub use io::{RangeRead, Source};
 use measure::{finish_run, Waited};
@@ -66,7 +68,6 @@ pub use run::{BadTransition, Run};
 pub use single::Order;
 use spill::Spill;
 use task::{Slot, Unopened};
-pub use threads::{outside, Event, Events, Outside};
 pub use threads::{Threads, IO_PLACES};
 use wiring::{slots, wire, TaskPorts, Wiring};
 

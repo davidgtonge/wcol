@@ -110,17 +110,6 @@ impl SelectionMask {
         }
     }
 
-    /// Wrap mask words built by a kernel. Extra words are dropped and tail bits cleared.
-    pub fn from_words(rows: usize, mut words: Vec<u32>) -> Self {
-        words.resize(words_for(rows), 0);
-        clear_tail(&mut words, rows);
-        Self {
-            rows,
-            all_selected: false,
-            words,
-        }
-    }
-
     pub fn rows(&self) -> usize {
         self.rows
     }
@@ -202,15 +191,6 @@ mod tests {
         assert_eq!((mask[0] >> 2) & 1, 0);
         assert_eq!((mask[0] >> 3) & 1, 1);
         assert_eq!(count(&mask), 7);
-    }
-
-    #[test]
-    fn from_words_clears_tail_bits() {
-        let mask = SelectionMask::from_words(33, vec![u32::MAX, u32::MAX, u32::MAX]);
-        assert_eq!(mask.words().unwrap().len(), 2);
-        assert_eq!(mask.selected_count(), 33);
-        assert!(mask.is_selected(32));
-        assert!(!mask.is_selected(33));
     }
 
     #[test]

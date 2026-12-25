@@ -40,12 +40,6 @@ pub fn key_to_f64(key: u64) -> f64 {
     canonical_f64(f64::from_bits(bits))
 }
 
-/// Greatest [`float_key`]. `MIN` starts here so a NaN does not replace a real value.
-#[inline]
-pub fn nan_key() -> u64 {
-    float_key(f64::NAN)
-}
-
 #[inline]
 /// The float a text literal names (`'NaN'`, `'inf'`, `'-Infinity'`), as DuckDB reads them.
 pub fn float_text_literal(text: &str) -> Option<f64> {
@@ -92,7 +86,7 @@ mod tests {
 
     #[test]
     fn min_skips_nan_and_max_keeps_it() {
-        let nan = nan_key();
+        let nan = float_key(f64::NAN);
         let one = float_key(1.0);
         let neg = float_key(-1.0);
         assert_eq!(nan.min(one).min(neg), neg);

@@ -601,3 +601,14 @@ fn dictionaries_past_4_gib_together_are_refused() {
     assert_eq!(refused.class(), wcol_data::error::ErrorClass::Refused);
     assert_eq!(refused.as_str(), "a CASE's dictionary past 4 GiB");
 }
+
+/// Rows' lengths that pass 4 GiB together are refused with their sum, whatever `usize` holds:
+/// one long value named by many rows is all it takes.
+#[test]
+fn lengths_past_4_gib_together_are_refused_with_their_sum() {
+    let mut offsets = [0, u32::MAX, u32::MAX, 2];
+    let mut bytes = Vec::new();
+    let refused = summed(&mut offsets, &mut bytes, usize::MAX);
+    assert_eq!(refused, Err(2 * u64::from(u32::MAX) + 2));
+    assert!(bytes.is_empty());
+}

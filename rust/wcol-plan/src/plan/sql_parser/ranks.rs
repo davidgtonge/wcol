@@ -3,12 +3,11 @@
 //! (PARTITION BY k ORDER BY x DESC)`. A pure rewrite, which [`super::unnest`] applies before a
 //! correlated subquery is joined.
 
+use super::exists::{correlate, outer_column, sided};
 use super::fuse::conjuncts;
 use super::inline::has_window;
 use super::scalar::{correlated, is_null, named};
-use super::unnest::{
-    column_of, correlate, derived, nests, outer_column, resolve, sided, source_name, Ctes,
-};
+use super::unnest::{column_of, derived, nests, resolve, source_name, Ctes};
 use super::walk::{visit_all, visit_mut};
 use super::{AggFn, BinOp, Expr, Ident, Names, OrderItem, SelectItem, Window, Written};
 use wcol_predicate::CmpOp;

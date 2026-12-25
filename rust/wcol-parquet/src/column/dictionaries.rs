@@ -2,9 +2,10 @@
 //! entry's acceptance by its column's predicates.
 
 use super::Problem;
+use crate::alloc::zeroed;
 use crate::encoding::{plain_bools, Physical};
 use crate::page::{self, Out};
-use crate::{zeroed, Error, Malformed};
+use crate::{Error, Malformed};
 use wcol_data::Entries;
 use wcol_predicate::integer::in_range;
 

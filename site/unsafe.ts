@@ -71,7 +71,7 @@ const USES: readonly Use[] = [
   {
     what: "Buffers that start as zeros",
     why: "Takes zeroed memory from the system, rather than writing the zeros",
-    files: ["wcol-parquet/src/lib.rs"],
+    files: ["wcol-parquet/src/alloc.rs"],
   },
   {
     what: "Hints to the processor",

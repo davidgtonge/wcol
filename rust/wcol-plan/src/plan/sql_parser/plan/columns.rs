@@ -2,8 +2,7 @@
 
 use super::case::null_if;
 use super::literal::expr_to_literal;
-use super::output::output_name;
-use super::{scaled, Column, NumberKind, PlanError, TYPED};
+use super::{scaled, Column, Miss, NumberKind, PlanError, TYPED};
 use crate::plan::sql_parser::lower::same_name;
 use crate::plan::sql_parser::{BinOp, Expr, Ident, Number};
 use wcol_data::catalog::{ColumnKind, TimeUnit};
@@ -51,7 +50,7 @@ impl<'q, 'a> Columns<'q, 'a> {
             return Ok(constant);
         }
         match expr {
-            Expr::Ident(_) | Expr::Qualified { .. } => column_id(expr, self.table),
+            Expr::Ident(_) | Expr::Qualified { .. } => Ok(column_id(expr, self.table)?),
             Expr::Str(text) => self.add(ColumnExpr::Constant(Value::Text(text.to_string()))),
             Expr::Binary { op, left, right } => match op {
                 BinOp::Add => self.arithmetic(ArithOp::Add, left, right),
@@ -277,42 +276,33 @@ fn column_kind(id: u32, columns: &[Column<'_>]) -> Option<ColumnKind> {
 /// The table column `name` names, as DuckDB names columns: in its own spelling or with any of
 /// its ASCII letters in the other case. A name more than one column answers to is the request's
 /// mistake, though one of them is spelt so: DuckDB renames the later one as it reads the file.
-pub(super) fn find_column(name: &str, columns: &[Column<'_>]) -> Result<u32, PlanError> {
+pub(super) fn find_column<'n>(name: &'n str, columns: &'n [Column<'n>]) -> Result<u32, Miss<'n>> {
     let mut named = (0..)
         .zip(columns)
         .filter(|(_, column)| same_name(Ident(column.name), Ident(name)));
-    let (first, second) = (named.next(), named.next());
-    match (first, second) {
+    match (named.next(), named.next()) {
         (Some((id, _)), None) => Ok(id),
-        (None, _) => Err(PlanError::UnknownColumn(name.into())),
-        (Some(first), Some(second)) => {
-            let spelt = |(_, column): (u32, &Column<'_>)| match column.side {
-                Some(side) => format!("{side}.{}", column.name),
-                None => column.name.to_string(),
-            };
-            let could_be: Vec<_> = [first, second]
-                .into_iter()
-                .chain(named)
-                .map(spelt)
-                .collect();
-            Err(PlanError::AmbiguousColumn {
-                name: name.into(),
-                could_be: could_be.join(" or ").into(),
-            })
-        }
+        (None, _) => Err(Miss::Column(name)),
+        (Some((_, first)), Some((_, second))) => Err(Miss::Ambiguous {
+            name,
+            could_be: [first, second].map(|column| (column.side, column.name)),
+        }),
     }
 }
 
 /// The table column `expr` names, in a join qualified with its side's name.
-pub(super) fn column_id(expr: &Expr<'_>, columns: &[Column<'_>]) -> Result<u32, PlanError> {
+pub(super) fn column_id<'n>(
+    expr: &'n Expr<'_>,
+    columns: &'n [Column<'n>],
+) -> Result<u32, Miss<'n>> {
     let (table, name) = match *expr {
         Expr::Ident(Ident(name)) => return find_column(name, columns),
         Expr::Qualified { table, column } => (table, column.0),
-        _ => return Err(PlanError::UnknownColumn(output_name(expr).into())),
+        _ => return Err(Miss::NotAName),
     };
     let of_side = |column: &Column<'_>| column.side.is_some_and(|own| same_name(Ident(own), table));
     let first = columns.iter().position(of_side);
-    let first = first.ok_or_else(|| PlanError::UnknownTable(table.0.into()))?;
+    let first = first.ok_or(Miss::Table(table.0))?;
     let count = columns[first..].iter().take_while(|c| of_side(c)).count();
     Ok(first as u32 + find_column(name, &columns[first..first + count])?)
 }

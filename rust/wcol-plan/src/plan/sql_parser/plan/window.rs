@@ -10,7 +10,7 @@ use super::super::{AggFn, Expr, FrameBound, Window, WindowFrame};
 use super::columns::column_id;
 use super::literal::{column_literal, expr_to_literal, ColumnLiteral};
 use super::output::output_name;
-use super::{sort_key, Columns, PlanError};
+use super::{sort_key, Columns, Miss, PlanError};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{CastTo, ColumnExpr, Type};
 use wcol_exec::program::result_columns::Print;
@@ -30,7 +30,7 @@ pub(super) fn plan_window(
         // DuckDB's QUALIFY reads the column.
         let absent = matches!(
             column_id(alias, cols.table),
-            Err(PlanError::UnknownColumn(_) | PlanError::UnknownTable(_))
+            Err(Miss::Column(_) | Miss::Table(_) | Miss::NotAName)
         );
         if !absent || !matches!(alias, Expr::Ident(_) | Expr::Qualified { .. }) {
             return Err(PlanError::Unsupported(

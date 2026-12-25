@@ -294,3 +294,17 @@ fn nested_arithmetic_plans_on_half_the_wasm_stack() {
         assert_eq!(planned.unwrap().join().unwrap(), Ok(()));
     }
 }
+
+/// An operand over groups that names no column is the planner's own mistake, not the query's.
+#[test]
+fn an_operand_without_a_column_is_the_planners_bug() {
+    use wcol_data::error::{ErrorClass, WcolError};
+    let table = columns();
+    let no_key = Groups::new().held(Operand::Key(0), &Columns::new(&table));
+    let error = WcolError::from(no_key.unwrap_err());
+    assert_eq!(error.class(), ErrorClass::Bug);
+    assert_eq!(
+        error.as_str(),
+        "the planner: a group's operand has no column"
+    );
+}

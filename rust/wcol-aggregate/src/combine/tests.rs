@@ -4,7 +4,7 @@ use std::ops::Range;
 use super::*;
 use crate::agg::{self, Agg, FloatRows, Input, IntRows, State};
 use crate::arena::Slot;
-use crate::frame::{decode_rows, open, Origin};
+use crate::frame::{decode_rows, open, Origin, RowsOut};
 use crate::pack::{CANONICAL, MAX_FIXED};
 use crate::schema::{canonical_key_hash, put_key, Part, APPROX_DISTINCT, COUNT_DISTINCT};
 use crate::sketch;
@@ -413,9 +413,11 @@ fn decoded(s: &Schema, sent: &[(u32, Vec<u8>)]) -> Vec<(u32, Groups, u64)> {
                 s,
                 &header,
                 0..n,
-                &mut offsets,
-                &mut hashes,
-                &mut words,
+                RowsOut {
+                    key_offsets: &mut offsets,
+                    hashes: &mut hashes,
+                    states: &mut words,
+                },
             );
             let mut g = Groups::of(s);
             let (keys, sketches) = (header.keys(payload), header.sketches(payload));

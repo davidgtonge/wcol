@@ -110,9 +110,11 @@ fn decoded(s: &Schema, payload: &[u8], slice: usize) -> (Header, Groups) {
             s,
             &header,
             start..end,
-            &mut offsets[start..],
-            &mut hashes[start..],
-            &mut rows[start * rw..],
+            RowsOut {
+                key_offsets: &mut offsets[start..],
+                hashes: &mut hashes[start..],
+                states: &mut rows[start * rw..],
+            },
         );
     }
     let mut g = Groups::of(s);
@@ -557,9 +559,11 @@ fn no_byte_changed_anywhere_makes_open_panic() {
                     &s,
                     &header,
                     0..n,
-                    &mut offsets,
-                    &mut hashes,
-                    &mut rows,
+                    RowsOut {
+                        key_offsets: &mut offsets,
+                        hashes: &mut hashes,
+                        states: &mut rows,
+                    },
                 );
             }
         }

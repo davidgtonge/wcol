@@ -248,7 +248,7 @@ mod open;
 
 pub(crate) use encode::{close_raw, put_keyed, put_raw_keys, raw_parts, raw_room, RawRows};
 pub use encode::{encode, fitting, Rows};
-pub use open::{decode_rows, has_sketches, open, Origin};
+pub use open::{decode_rows, has_sketches, open, Origin, RowsOut};
 
 #[cfg(test)]
 mod tests;

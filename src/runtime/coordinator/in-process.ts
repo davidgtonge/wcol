@@ -238,7 +238,7 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
       case "sink":
         return sinkOutput(openSink(task));
       case "export":
-        return sinkOutput(openSink({ taskId: output.taskId, slot: task.slot, program: output.program }), {
+        return sinkOutput(openSink({ taskId: output.taskId, slot: task.slot, kind: "shard_export", program: output.program }), {
           program: output.program,
           owner: `task-${task.taskId}-export`,
           wasm,

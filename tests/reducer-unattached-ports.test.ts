@@ -104,7 +104,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
     };
     const runnable = (id: number): RunnableTask => {
       const task = taskOf(id);
-      return { taskId: id, slot: task.slot, program: task.program };
+      return { taskId: id, slot: task.slot, kind: task.kind, program: task.program };
     };
     const destinations: EdgeDestination[] = reducers.map((reducer) => ({
       partition: reducer.partition,
@@ -334,7 +334,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
       const startProductive = (scanIndex: number) => {
         const task = taskOf(scanIds[scanIndex]!);
         const work = (async () => {
-          const ran = await scans.runScan({ taskId: task.id, slot: task.slot, program: task.program }, scanIndex, { kind: "edges", destinations });
+          const ran = await scans.runScan({ taskId: task.id, slot: task.slot, kind: task.kind, program: task.program }, scanIndex, { kind: "edges", destinations });
           scannerBytes[scanIndex] = ran.sentBytes;
           for (const [partition, reducer] of prepared.entries()) {
             if (!ran.openedPartitions.includes(partition)) reducer.inputLatch.complete(scanIndex);

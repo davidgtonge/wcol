@@ -1,14 +1,18 @@
 import { strict as assert } from "node:assert";
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import {
   COORDINATOR_SLOT,
   decodeExecutionPlanWire,
-  isHashReducer,
+  EDGE_TRANSPORTS,
+  TASK_KINDS,
   WHOLE_STREAM,
-  WIRE_TAG_EXECUTION_GRAPH_V1,
-  WIRE_TAG_EXECUTION_GRAPH_V2,
+  WIRE_TAG_EXECUTION_GRAPH,
   WIRE_TAG_FOOTER_ROWS,
 } from "../src/runtime/execution-graph.ts";
+
+/** A reducer's byte among Rust's task kinds. */
+const REDUCER = 1;
 
 describe("execution graph wire", () => {
   it("decodes footer rows tag 0", () => {
@@ -22,66 +26,58 @@ describe("execution graph wire", () => {
     assert.deepEqual(plan.rows, rows);
   });
 
-  it("decodes minimal graph tag 4", () => {
-    const program = new Uint8Array([0xff, 1, 0, 0, 0, 14, 1, 0, 0, 0]);
-    const parts: number[] = [WIRE_TAG_EXECUTION_GRAPH_V1];
-    const pushU32 = (n: number) => {
-      parts.push(n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >> 24) & 255);
-    };
-    pushU32(1);
-    pushU32(0);
-    pushU32(COORDINATOR_SLOT);
-    pushU32(0);
-    const view = new ArrayBuffer(8);
-    new DataView(view).setBigUint64(0, BigInt(0), true);
-    parts.push(...new Uint8Array(view));
-    pushU32(program.byteLength);
-    parts.push(...program);
-    pushU32(0xffff_ffff); // no run-time work
-    pushU32(0);
-    pushU32(0);
-    parts.push(0);
-    const wire = new Uint8Array(parts);
-    const plan = decodeExecutionPlanWire(wire);
+  it("decodes a graph: its task with its kind, its edge, and no output plan", () => {
+    const plan = decodeExecutionPlanWire(graphWire(3));
     assert.ok(plan.kind === "graph", plan.kind);
     assert.equal(plan.rootTaskId, 0);
-    assert.equal(plan.tasks[0]?.slot, COORDINATOR_SLOT);
-    assert.equal(plan.edges.length, 0);
+    assert.deepEqual(plan.tasks, [{ id: 0, slot: COORDINATOR_SLOT, kind: "reducer", requestCount: 0, fetchedBytes: 0, program: new Uint8Array([0]) }]);
+    assert.deepEqual(plan.edges, [{ from: 0, to: 0, transport: "do_rpc_wcs", partition: 3 }]);
+    assert.equal(plan.rootOutput, "parquet");
+    assert.equal(plan.output, undefined);
+    assert.deepEqual(plan.finalizer, { kind: "none" });
   });
 
-  it("decodes a partition id on tag 5 and leaves whole-stream and tag 4 edges unpartitioned", () => {
-    const wire = graphWire(WIRE_TAG_EXECUTION_GRAPH_V2, 3);
-    const plan = decodeExecutionPlanWire(wire);
+  it("leaves a whole-stream edge unpartitioned", () => {
+    const plan = decodeExecutionPlanWire(graphWire(WHOLE_STREAM));
     assert.ok(plan.kind === "graph", plan.kind);
-    assert.equal(plan.edges[0]?.partition, 3);
-    const whole = graphWire(WIRE_TAG_EXECUTION_GRAPH_V2, WHOLE_STREAM);
-    const decoded = decodeExecutionPlanWire(whole);
-    assert.ok(decoded.kind === "graph", decoded.kind);
-    assert.equal(decoded.edges[0]?.partition, undefined);
-    const v1 = decodeExecutionPlanWire(graphWire(WIRE_TAG_EXECUTION_GRAPH_V1, 3));
-    assert.ok(v1.kind === "graph", v1.kind);
-    assert.equal(v1.edges.length, 1);
-    assert.equal(v1.edges[0]?.partition, undefined);
+    assert.equal(plan.edges[0]?.partition, undefined);
   });
 
   it("gives a task a program that is sent without the rest of the graph", () => {
-    const plan = decodeExecutionPlanWire(graphWire(WIRE_TAG_EXECUTION_GRAPH_V2, 3));
+    const plan = decodeExecutionPlanWire(graphWire(3));
     assert.ok(plan.kind === "graph", plan.kind);
     // As a call to another object, or a message to another Worker, copies it.
     const sent = structuredClone(plan.tasks[0]!.program);
     assert.equal(sent.byteLength, 1);
     assert.equal(sent.buffer.byteLength, 1);
   });
+
+  it("names each tag, task kind and transport as Rust writes it", () => {
+    // Rust's `the_wire_bytes_are_those_the_typescript_decoder_is_held_to` holds its encoder to the same file.
+    const pinned = JSON.parse(readFileSync(new URL("./fixtures/graph-wire.json", import.meta.url), "utf8")) as {
+      footerTag: number;
+      graphTag: number;
+      taskKinds: string[];
+      edgeTransports: string[];
+    };
+    assert.equal(WIRE_TAG_FOOTER_ROWS, pinned.footerTag);
+    assert.equal(WIRE_TAG_EXECUTION_GRAPH, pinned.graphTag);
+    assert.deepEqual([...TASK_KINDS], pinned.taskKinds);
+    // The native host's threads come last: no Worker is sent a graph with one.
+    assert.deepEqual([...EDGE_TRANSPORTS, "thread"], pinned.edgeTransports);
+  });
 });
 
-function graphWire(tag: number, partition: number): Uint8Array {
-  const parts: number[] = [tag];
+/** One reducer on the coordinator's slot, an edge of `partition`, a Parquet root, and no output plan. */
+function graphWire(partition: number): Uint8Array {
+  const parts: number[] = [WIRE_TAG_EXECUTION_GRAPH];
   const pushU32 = (n: number) => {
     parts.push(n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >> 24) & 255);
   };
   pushU32(1);
   pushU32(0);
   pushU32(COORDINATOR_SLOT);
+  parts.push(REDUCER);
   pushU32(0);
   parts.push(...new Uint8Array(8));
   pushU32(1);
@@ -91,27 +87,30 @@ function graphWire(tag: number, partition: number): Uint8Array {
   pushU32(0);
   pushU32(0);
   parts.push(1);
-  if (tag === WIRE_TAG_EXECUTION_GRAPH_V2) pushU32(partition);
+  pushU32(partition);
   pushU32(0);
-  parts.push(1);
+  parts.push(1); // root output: parquet
+  parts.push(0, 0); // no output plan, no finalizer
   return new Uint8Array(parts);
 }
 
 describe("execution graph wire errors", () => {
+  const changed = (at: number, byte: number) => graphWire(3).map((was, index) => (index === at ? byte : was));
+
   it("rejects an unknown root output byte instead of defaulting it", () => {
-    const wire = graphWire(WIRE_TAG_EXECUTION_GRAPH_V2, 3);
-    wire[wire.length - 1] = 9;
-    assert.throws(() => decodeExecutionPlanWire(wire), /unknown root output 9/);
+    assert.throws(() => decodeExecutionPlanWire(changed(graphWire(3).length - 3, 9)), /unknown root output 9/);
   });
-});
 
-describe("hash reducer programs", () => {
-  /** A program with one operator, `opcode`. */
-  const program = (opcode: number) => new Uint8Array([0xff, 1, 0, 0, 0, opcode, 1, 0, 0, 0]);
+  it("rejects a task kind and a transport it does not know, the native host's threads among them", () => {
+    assert.throws(() => decodeExecutionPlanWire(changed(13, TASK_KINDS.length)), /unknown task kind 5/);
+    const transport = graphWire(3).length - 12;
+    assert.equal(graphWire(3)[transport], 1);
+    assert.throws(() => decodeExecutionPlanWire(changed(transport, EDGE_TRANSPORTS.length)), /unknown edge transport 3/);
+  });
 
-  it("knows a hash reducer by its opcode", () => {
-    // A hash reducer runs on the job's reducer objects; scans and finalisers do not.
-    assert.ok(isHashReducer(program(18)));
-    assert.ok(!isHashReducer(program(19)) && !isHashReducer(program(20)));
+  it("rejects the tags of earlier layouts", () => {
+    for (const tag of [4, 5, 6]) {
+      assert.throws(() => decodeExecutionPlanWire(changed(0, tag)), new RegExp(`unsupported plan wire tag ${tag}`));
+    }
   });
 });

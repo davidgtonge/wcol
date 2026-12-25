@@ -75,7 +75,7 @@ test("a gather root's inputs share the budget, checked before the root answers",
   const MiB = 1 << 20;
   const ran: number[] = [];
   let sealed = false;
-  const task = (id: number) => ({ id, slot: id, program: new Uint8Array(), requestCount: 0, fetchedBytes: 0 });
+  const task = (id: number) => ({ id, slot: id, kind: "scan" as const, program: new Uint8Array(), requestCount: 0, fetchedBytes: 0 });
   const plan: GraphPlan = {
     kind: "graph",
     tasks: [task(0), task(1), task(2)],

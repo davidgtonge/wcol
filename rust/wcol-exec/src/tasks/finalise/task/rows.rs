@@ -6,7 +6,7 @@ use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress, RowFrameForward};
 
 use super::FinaliseError;
 use crate::tasks::finalise::tail::Tail;
-use crate::tasks::row_spill::{needs, Needs, RowSpill, Step};
+use crate::tasks::row_spill::{Holding, Needs, RowSpill, Step};
 use crate::transport::spill::Room;
 
 /// A row finaliser: each producer's stream, the scope its rows leave in, and the room for what
@@ -156,12 +156,13 @@ impl Rows {
 
     fn needs(&self, tail: &Tail) -> Needs {
         let splits = self.spill.as_ref().is_some_and(RowSpill::splits);
-        needs(
-            self.held(tail),
-            self.held_besides(),
-            self.room.bytes(),
+        let holding = Holding {
+            held: self.held(tail),
+            besides: self.held_besides(),
+            room: self.room.bytes(),
             splits,
-        )
+        };
+        holding.needs()
     }
 
     /// What it holds past a slot's rows, decoded, that the next slot's must find room beside:

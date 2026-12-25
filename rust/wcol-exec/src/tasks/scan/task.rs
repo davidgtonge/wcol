@@ -17,7 +17,7 @@ use super::input::Input;
 use super::program::{ScanOutput, ScanProgram};
 use super::source::Next;
 use super::timings::{since, tick, Timings};
-use crate::tasks::output::{with_computed, OpenError, Output};
+use crate::tasks::output::{with_computed, OpenError, Output, Sizes};
 use crate::tasks::reduce::Unsupported;
 use crate::transport::port_budget::{port_bytes, OUTPUT_SLOTS};
 use wcol_parquet::Listed;
@@ -169,9 +169,11 @@ impl ScanTask {
         let output = Output::open(
             &program.output,
             catalog,
-            slot_bytes,
-            batch_rows,
-            program.source.input.budgets().string_bytes,
+            Sizes {
+                slot_bytes,
+                batch_rows,
+                string_bytes: program.source.input.budgets().string_bytes,
+            },
             bounded,
         )
         .map_err(|why| match why {

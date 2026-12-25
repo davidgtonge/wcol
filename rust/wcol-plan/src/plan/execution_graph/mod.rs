@@ -6,7 +6,7 @@ use crate::plan::output_plan::{OutputFinalizer, OutputPlan};
 use crate::plan::physical_plan::{CrossSlot, PhysicalPlannerConfig};
 use crate::plan::query_dispatch::NodeProgram;
 use crate::plan::refusal::refused;
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::rows_json;
@@ -358,6 +358,7 @@ pub fn parquet_export_shard_task_ids(tasks: &[ExecutionTask], edges: &[Execution
 }
 
 mod builders;
+mod hash_graph;
 mod hash_layout;
 #[cfg(test)]
 mod tests;
@@ -365,4 +366,5 @@ mod wire;
 
 pub use builders::row_root_program;
 pub(crate) use builders::*;
+pub(crate) use hash_graph::*;
 pub use wire::*;

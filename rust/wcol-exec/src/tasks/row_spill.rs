@@ -168,15 +168,34 @@ pub(crate) enum Needs {
     RoomOrSpill(usize),
 }
 
-/// What a task that holds `held` bytes needs, `besides` of them not its rows, with room for
-/// `room`. Where its rows may spill, as `splits` says, what cannot must have room first: a
-/// spill needs its blocks and leaves the dictionaries.
-pub(crate) fn needs(held: usize, besides: usize, room: usize, splits: bool) -> Needs {
-    match splits {
-        _ if held <= room => Needs::Nothing,
-        true if besides <= room => Needs::RoomOrSpill(held),
-        true => Needs::Room(besides),
-        false => Needs::Room(held),
+/// What a task that keeps rows holds, and the room it has.
+#[derive(Clone, Copy)]
+pub(crate) struct Holding {
+    /// Every byte it holds.
+    pub held: usize,
+    /// Those of them that are not its rows.
+    pub besides: usize,
+    pub room: usize,
+    /// Whether its rows may spill.
+    pub splits: bool,
+}
+
+impl Holding {
+    /// What the task needs. Where its rows may spill, what cannot must have room first: a
+    /// spill needs its blocks and leaves the dictionaries.
+    pub(crate) fn needs(self) -> Needs {
+        let Self {
+            held,
+            besides,
+            room,
+            splits,
+        } = self;
+        match splits {
+            _ if held <= room => Needs::Nothing,
+            true if besides <= room => Needs::RoomOrSpill(held),
+            true => Needs::Room(besides),
+            false => Needs::Room(held),
+        }
     }
 }
 

@@ -3,27 +3,25 @@ use wcol_exec::tasks::reduce::program::SpillTarget;
 
 #[test]
 fn estimated_requests_follow_coalescing() {
-    let config = PhysicalPlannerConfig::default();
     // Within the 128 KiB gap: one request.
     assert_eq!(
-        estimated_requests(&[read_at(0, 1000), read_at(64 * 1024, 1000)], &config),
+        estimated_requests(&[read_at(0, 1000), read_at(64 * 1024, 1000)]),
         1
     );
     // Far apart: two.
     assert_eq!(
-        estimated_requests(&[read_at(0, 1000), read_at(10 << 20, 1000)], &config),
+        estimated_requests(&[read_at(0, 1000), read_at(10 << 20, 1000)]),
         2
     );
     // 5 MiB chunk: split at the 2 MiB request cap.
-    assert_eq!(estimated_requests(&[read_at(0, 5 << 20)], &config), 3);
-    assert_eq!(estimated_requests(&[], &config), 0);
+    assert_eq!(estimated_requests(&[read_at(0, 5 << 20)]), 3);
+    assert_eq!(estimated_requests(&[]), 0);
 }
 
 #[test]
 fn tiny_chunks_cost_their_requests_not_just_their_bytes() {
-    let config = PhysicalPlannerConfig::default();
-    let tiny = unit_cost(&[read_at(0, 100)], &config);
-    let big = unit_cost(&[read_at(0, 2 << 20)], &config);
+    let tiny = unit_cost(&[read_at(0, 100)]);
+    let big = unit_cost(&[read_at(0, 2 << 20)]);
     // A 100-byte read still costs a request: within 2x of a full 2 MiB fetch.
     assert!(
         tiny >= REQUEST_COST_BYTES && big < 4 * tiny,
@@ -45,7 +43,7 @@ fn tiny_chunks_cost_their_requests_not_just_their_bytes() {
     let by_cost = requests_per_node(
         &sizes
             .iter()
-            .map(|&n| unit_cost(&[read_at(0, u32::try_from(n).unwrap())], &config))
+            .map(|&n| unit_cost(&[read_at(0, u32::try_from(n).unwrap())]))
             .collect::<Vec<_>>(),
     );
     assert!(
@@ -263,4 +261,53 @@ fn plans_of_one_table_share_its_files() {
             "{files}"
         );
     }
+}
+
+/// A setting its host left at 0, or reducers past a task's streams, is the host's bug, and the
+/// refusal names the setting.
+#[test]
+fn a_bad_setting_is_a_bug_that_names_it() {
+    use wcol_data::error::{ErrorClass, WcolError};
+    use wcol_exec::tasks::finalise::coordinator::ExportFormat;
+    use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
+    type Set = fn(&mut PhysicalPlannerConfig);
+    let zero_rows = ExportFormat::plain(0);
+    let positive: [(Set, &str); 7] = [
+        (|c| c.fetch_depth = 0, "fetch_depth"),
+        (|c| c.min_bytes_per_node = 0, "min_bytes_per_node"),
+        (|c| c.max_nodes = 0, "max_nodes"),
+        (
+            |c| c.hash_aggregate.max_reducers = 0,
+            "hash_aggregate.max_reducers",
+        ),
+        (
+            |c| c.hash_aggregate.max_shards = 0,
+            "hash_aggregate.max_shards",
+        ),
+        (
+            |c| c.hash_aggregate.target_group_bytes = 0,
+            "hash_aggregate.target_group_bytes",
+        ),
+        (|_| (), "parquet.row_group_rows"),
+    ];
+    let said = |config: &PhysicalPlannerConfig| {
+        let error = WcolError::from(config.validate().unwrap_err());
+        assert_eq!(error.class(), ErrorClass::Bug);
+        error.as_str().to_string()
+    };
+    for (set, setting) in positive {
+        let mut config = PhysicalPlannerConfig::default();
+        set(&mut config);
+        if setting == "parquet.row_group_rows" {
+            config.parquet = Some(zero_rows);
+        }
+        let expected = format!("planner config: {setting} must be positive");
+        assert_eq!(said(&config), expected);
+    }
+    let mut config = PhysicalPlannerConfig::default();
+    config.hash_aggregate.max_reducers = MAX_STREAM_INPUT_PORTS as u32 + 1;
+    let past =
+        "planner config: hash_aggregate.max_reducers exceeds the per-node input stream limit";
+    assert_eq!(said(&config), past);
+    assert_eq!(PhysicalPlannerConfig::default().validate(), Ok(()));
 }

@@ -26,7 +26,7 @@ fn partition_by_rejects_a_grouped_export() {
         &nodes(2),
         &export_config(true),
     );
-    assert!(matches!(err, Err(PlanError::Unsupported(_))));
+    assert!(matches!(err, Err(PlaceError::Unsupported(_))));
 }
 
 #[test]

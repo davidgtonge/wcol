@@ -83,7 +83,7 @@ Measured or read from the code (file references are under `rust/wcol-engine/src/
 | `page.rs` | kernel | Page header, levels, and dispatch to `encoding` for one page; V1 and V2. |
 | `column.rs` | state | One column chunk: dictionary, then data pages. Fills exactly `n` rows of values and nulls (or ids) into an output column, across page boundaries. |
 | `schedule.rs` | kernel | Which byte ranges to read next, for the planned columns and row groups, within the read window and memory budget. |
-| `lib.rs` | state | `Config`, `Scanner`, `bytes_for`, `step`, `Action`/`Event`; owns every buffer. |
+| `lib.rs`, `scanner.rs`, `budget.rs`, `alloc.rs` | state | `Config`, `Action`/`Event` and `Batch` (`lib.rs`); `Scanner` and `step`, which owns every buffer (`scanner.rs`); `bytes_for` and the budgets sized from the footer (`budget.rs`); the buffers' allocation (`alloc.rs`). |
 | `tests/sim.rs` | test | Simulated host: fragmented, reordered, stale and failed reads; differential checks. |
 
 **Output.** A batch is columns in scanner-owned buffers: values, null flags, and dictionary ids

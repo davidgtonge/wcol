@@ -1,8 +1,9 @@
 //! One column's rows in the batch being built: its values or dictionary ids, and which rows
 //! are NULL.
 
+use crate::alloc::zeroed;
 use crate::encoding::Physical;
-use crate::{zeroed, Error};
+use crate::Error;
 use wcol_data::{DictRef, Entries, FloatVec, IntVec, WcolColumn};
 
 /// One column's rows in the batch being built, from the front: its values or its dictionary

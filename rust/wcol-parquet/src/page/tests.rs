@@ -1,5 +1,6 @@
 use compact_parquet_thrift::parquet::DataPageV2;
 
+use super::data::spread;
 use super::*;
 use crate::testing::{bit_packed, Rng};
 

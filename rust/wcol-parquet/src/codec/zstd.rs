@@ -52,7 +52,7 @@ pub(super) enum Frame {
 impl Stream {
     /// A stream, its workspace allocated and libzstd's context laid out in it.
     pub(super) fn new() -> Result<Self, Error> {
-        let mut workspace = crate::zeroed::<u64>(ZSTD_STREAM_BYTES / 8)?.into_boxed_slice();
+        let mut workspace = crate::alloc::zeroed::<u64>(ZSTD_STREAM_BYTES / 8)?.into_boxed_slice();
         let at = workspace.as_mut_ptr().cast();
         // SAFETY: `at` is 8-byte aligned, as libzstd requires, and is the start of the
         // workspace's `ZSTD_STREAM_BYTES` bytes, which the stream owns, and so outlive libzstd's

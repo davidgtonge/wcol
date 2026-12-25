@@ -11,7 +11,8 @@
 
 use std::ops::Range;
 
-use crate::{filled, zeroed, Error};
+use crate::alloc::{filled, zeroed};
+use crate::Error;
 
 /// A page that does not fit even with every other page moved to the front.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

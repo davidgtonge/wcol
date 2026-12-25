@@ -1,5 +1,6 @@
 use super::*;
-use compact_parquet_thrift::{SliceSink, Writer};
+use compact_parquet_thrift::{SliceSink, WireType, Writer};
+use wcol_data::catalog::TimeUnit;
 
 /// A `SchemaElement`: name, physical type, type length, repetition and children.
 type El = (

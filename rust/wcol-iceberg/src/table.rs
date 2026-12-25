@@ -300,7 +300,7 @@ mod tests {
     /// A corrupt file may still inflate, and to JSON: its trailer tells.
     #[test]
     fn a_gzipped_table_is_read_only_if_its_checksum_and_length_are_its_own() {
-        // `{"format-version":4}`, as gzip writes it: 30 bytes, then the CRC-32 and the length.
+        // `{"format-version":4}`, as gzip writes it: 32 bytes, then the CRC-32 and the length.
         const FILE: [u8; 40] = [
             0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xab, 0x56, 0x4a, 0xcb,
             0x2f, 0xca, 0x4d, 0x2c, 0xd1, 0x2d, 0x4b, 0x2d, 0x2a, 0xce, 0xcc, 0xcf, 0x53, 0xb2,

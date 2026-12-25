@@ -6,7 +6,7 @@ use crate::plan::output_plan::{OutputFinalizer, OutputPlan};
 use crate::plan::physical_plan::{CrossSlot, PhysicalPlannerConfig};
 use crate::plan::query_dispatch::NodeProgram;
 use crate::plan::refusal::refused;
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::rows_json;

@@ -2,7 +2,7 @@
 //! reads, and which of its groups each reducer keeps.
 
 use super::*;
-use crate::plan::physical_plan::{HashKeys, Merge};
+use crate::plan::physical_plan::{reducer_target, HashKeys, Merge};
 use crate::plan::query_dispatch::computed_catalog_column;
 use crate::plan::refusal::Refusal;
 use core::ops::Range;
@@ -161,14 +161,13 @@ pub(crate) fn build_hash_graph(
     if partitions == 0 {
         return Err("hash graph has no scans or reducers".into());
     }
-    let scan_count = programs.len() as u32;
-    let catalog = first.program.catalog.clone();
+    let scans = programs.len() as u32;
     let aggregate = &merge.aggregate;
     // The computations each scan combines, one output port per partition each.
     let families = scan_computations(&aggregate.group_by, &aggregate.aggregates);
     let distinct = |agg: &AggExpr| agg.kind == AggKind::CountDistinct;
     let layout = HashLayout::of(HashShape {
-        scans: scan_count,
+        scans,
         families: families.len() as u32,
         partitions,
         keys,
@@ -176,115 +175,192 @@ pub(crate) fn build_hash_graph(
         cross_slot: config.cross_slot,
     });
     check_stream_pool_layout(0, layout.scan_ports(), "hash scan")?;
-    check_stream_pool_layout(scan_count, 1, "hash reducer")?;
+    check_stream_pool_layout(scans, 1, "hash reducer")?;
     check_stream_pool_layout(layout.scan_ports(), 1, "hash finalizer")?;
-    let (skip, fetch) = merge
-        .limit
-        .map_or((0, None), |limit| (limit.skip, limit.fetch));
+    let graph = HashGraph {
+        scans,
+        partitions,
+        keys,
+        layout,
+        catalog: first.program.catalog.clone(),
+        merge,
+        folded: Merge {
+            aggregate: aggregate.folded(),
+            ..merge.clone()
+        },
+        config,
+    };
     if layout.join == Join::FirstFamily {
         pad_partials(&mut programs, &aggregate.aggregates)?;
     }
-    let (whole, outputs) = (layout.whole, layout.outputs());
-    let target = crate::plan::physical_plan::reducer_target(&config.hash_aggregate);
-    let spill = config.hash_aggregate.group_spill_enabled;
-    let reducer = |producer_count, aggregates: &[AggExpr], kept: Kept, emit_aggregates| {
+    // The slot of the first reducer.
+    let slot = programs.iter().map(|node| node.node.0).max().unwrap_or(0) + 1;
+    let mut tasks = scan_tasks(programs, ScanSlots::Nodes);
+    for (reducer, numbers) in graph.reducers(&families)? {
+        add_reducers(&mut tasks, &reducer, numbers, slot);
+    }
+    let edges = graph.reducer_edges(&tasks);
+    match merge.shards && layout.whole {
+        true => graph.sharded(tasks, edges, slot, steps),
+        false => graph.merged(tasks, edges, steps),
+    }
+}
+
+/// What each step of building a hash graph reads.
+struct HashGraph<'a> {
+    scans: u32,
+    partitions: u32,
+    keys: HashKeys,
+    layout: HashLayout,
+    /// The scans' catalog before any padding, which every reducer and the finaliser read by.
+    catalog: Vec<wcol_data::catalog::CatalogColumn>,
+    merge: &'a Merge,
+    /// `merge` with the aggregates of the reducers' output, whose COUNT(DISTINCT)s are folded.
+    folded: Merge,
+    config: &'a PhysicalPlannerConfig,
+}
+
+impl HashGraph<'_> {
+    /// Each reducer program with the numbers of its tasks: the joining reducers' first, where
+    /// any join, then each family's that has reducers of its own.
+    fn reducers(
+        &self,
+        families: &[(Vec<u32>, Vec<AggExpr>)],
+    ) -> Result<Vec<(HashReducerProgram, Range<u32>)>, Refusal> {
+        let (keys, whole) = (self.keys, self.layout.whole);
+        let mut reducers = Vec::new();
+        if let Some(inputs) = self.layout.joining_inputs() {
+            let kept = Kept::of(keys, &self.folded, whole);
+            let joining = self.reducer(inputs, &self.folded.aggregate.aggregates, kept, None)?;
+            reducers.push((joining, 0..self.partitions));
+        }
+        for (family, (_, aggregates)) in (0..).zip(families) {
+            let Some(numbers) = self.layout.family(family) else {
+                continue;
+            };
+            let (kept, emitted) = match families.len() {
+                1 => (Kept::of(keys, self.merge, whole), None),
+                // Padded to every family's aggregates, its own folded.
+                _ => (Kept::ALL, Some(self.merge.aggregate.aggregates.clone())),
+            };
+            let program = self.reducer(self.scans, aggregates, kept, emitted)?;
+            reducers.push((program, numbers));
+        }
+        Ok(reducers)
+    }
+
+    /// The settings of a reducer that reads `producer_count` streams of `aggregates` and sends
+    /// on the groups `kept`.
+    fn reducer(
+        &self,
+        producer_count: u32,
+        aggregates: &[AggExpr],
+        kept: Kept,
+        emit_aggregates: Option<Vec<AggExpr>>,
+    ) -> Result<HashReducerProgram, Refusal> {
+        let hash = &self.config.hash_aggregate;
+        let limit = self.merge.limit;
+        let (skip, fetch) = limit.map_or((0, None), |limit| (limit.skip, limit.fetch));
+        // Each task's program takes its own partition ([`hash_reducer_program`]).
+        let unplaced = 0;
         hash_reducer(HashReducerProgram {
             producer_count,
-            catalog: catalog.clone(),
-            group_by: aggregate.group_by.clone(),
+            catalog: self.catalog.clone(),
+            group_by: self.merge.aggregate.group_by.clone(),
             aggregates: aggregates.to_vec(),
             skip,
             fetch,
             cut: kept.cut,
             ties: kept.ties,
             having: kept.having,
-            spill: spill.then_some((target, 0)),
+            spill: (hash.group_spill_enabled).then(|| (reducer_target(hash), unplaced)),
             emit_aggregates,
         })
-    };
-    // The aggregates of the reducers' output, whose COUNT(DISTINCT)s are folded.
-    let folded = Merge {
-        aggregate: aggregate.folded(),
-        ..merge.clone()
-    };
-    // The slot of the first reducer.
-    let slot = programs.iter().map(|node| node.node.0).max().unwrap_or(0) + 1;
-    let mut tasks = scan_tasks(programs, false);
-    if let Some(inputs) = layout.joining_inputs() {
-        let kept = Kept::of(keys, &folded, whole);
-        let joining = reducer(inputs, &folded.aggregate.aggregates, kept, None)?;
-        add_reducers(&mut tasks, &joining, 0..partitions, slot);
     }
-    for (family, (_, aggregates)) in (0..).zip(&families) {
-        let Some(numbers) = layout.family(family) else {
-            continue;
-        };
-        let program = match families.len() {
-            1 => reducer(scan_count, aggregates, Kept::of(keys, merge, whole), None)?,
-            // Padded to every family's aggregates, its own folded.
-            _ => {
-                let union = aggregate.aggregates.clone();
-                reducer(scan_count, aggregates, Kept::ALL, Some(union))?
-            }
-        };
-        add_reducers(&mut tasks, &program, numbers, slot);
+
+    /// The edges into the reducers of `tasks`, the scans then the reducers: each scan's partials
+    /// to the reducers that read scans, a partition each, and a family's reducers to the joining
+    /// one of their partition, where any joins.
+    fn reducer_edges(&self, tasks: &[ExecutionTask]) -> Vec<ExecutionEdge> {
+        let (scans, reducers) = tasks.split_at(self.scans as usize);
+        let fed = reducers[self.layout.first_fed() as usize..].iter();
+        let mut edges = partition_edges(scans, fed, self.config);
+        let (read, folding) = reducers.split_at(self.layout.outputs() as usize);
+        for (reducer, joining) in folding.iter().zip(read.iter().cycle()) {
+            edges.push(edge(reducer, joining, WHOLE_STREAM, self.config));
+        }
+        edges
     }
-    let root_output = sink_output(merge.sink);
-    let (scans, reducers) = tasks.split_at(scan_count as usize);
-    let mut edges = partition_edges(
-        scans,
-        reducers[layout.first_fed() as usize..].iter(),
-        config,
-    );
-    // A family's reducers feed the joining one of their partition, where any joins.
-    let (read, folding) = reducers.split_at(outputs as usize);
-    for (reducer, joining) in folding.iter().zip(read.iter().cycle()) {
-        edges.push(edge(reducer, joining, WHOLE_STREAM, config));
-    }
-    let v2_finaliser = |producer_count, input| {
+
+    /// The finaliser of `producer_count` streams of the reducers' output, read as `input`.
+    fn finaliser(
+        &self,
+        producer_count: u32,
+        input: FinaliseInput,
+        steps: Vec<CoordinatorStep>,
+    ) -> Result<TaskProgram, Refusal> {
+        let aggregate = &self.merge.aggregate;
         finaliser_program(
             producer_count,
             input,
-            catalog.clone(),
+            self.catalog.clone(),
             aggregate.group_by.clone(),
-            folded.aggregate.aggregates.clone(),
+            self.folded.aggregate.aggregates.clone(),
             aggregate.computed.clone(),
-            steps.clone(),
+            steps,
         )
         .map(TaskProgram::Finaliser)
-        .map_err(WcolError::from)
-    };
-    // A shard per partition, written from that partition alone on its reducer's slot, needs whole
-    // groups there. An ungrouped COUNT(DISTINCT)'s one count is spread over every partition: the
-    // one merging finaliser below adds them up.
-    if merge.shards && whole {
+    }
+
+    /// A shard per partition, written from that partition alone on its reducer's slot, `slot`
+    /// that of the first: it needs whole groups there. An ungrouped COUNT(DISTINCT)'s one count
+    /// is spread over every partition, and [`Self::merged`]'s one finaliser adds them up.
+    fn sharded(
+        &self,
+        mut tasks: Vec<ExecutionTask>,
+        mut edges: Vec<ExecutionEdge>,
+        slot: u32,
+        steps: Vec<CoordinatorStep>,
+    ) -> WcolResult<ExecutionPlan> {
         let export_base = tasks.len() as u32;
-        for partition in 0..outputs {
-            let program = v2_finaliser(1, FinaliseInput::Stream)?;
+        for partition in 0..self.layout.outputs() {
+            let program = self.finaliser(1, FinaliseInput::Stream, steps.clone())?;
             let (id, slot) = (export_base + partition, SlotId(slot + partition));
             tasks.push(ExecutionTask::fed_by_edges(id, slot, program));
             edges.push(ExecutionEdge {
-                from: scan_count + partition,
+                from: self.scans + partition,
                 to: id,
                 transport: EdgeTransport::Colocated,
                 partition: WHOLE_STREAM,
             });
         }
-        return Ok(execution_graph(tasks, edges, export_base, root_output));
+        let root_output = sink_output(self.merge.sink);
+        Ok(execution_graph(tasks, edges, export_base, root_output))
     }
-    // Its table is sized as a reducer's, and its spill runs follow the reducers' sessions.
-    let input = FinaliseInput::Merge {
-        spill_target: target,
-        partition: layout.reducers(),
-        having: aggregate.bound().filter(|_| !whole),
-    };
-    let program = v2_finaliser(outputs, input)?;
-    let root = ExecutionTask::fed_by_edges(tasks.len() as u32, COORDINATOR_SLOT, program);
-    let read = &tasks[scan_count as usize..][..outputs as usize];
-    edges.extend(whole_streams(read, &root, config));
-    let root_id = root.id;
-    tasks.push(root);
-    Ok(execution_graph(tasks, edges, root_id, root_output))
+
+    /// One finaliser on the coordinator's slot, which merges the reducers it reads.
+    fn merged(
+        &self,
+        mut tasks: Vec<ExecutionTask>,
+        mut edges: Vec<ExecutionEdge>,
+        steps: Vec<CoordinatorStep>,
+    ) -> WcolResult<ExecutionPlan> {
+        let outputs = self.layout.outputs();
+        // Its table is sized as a reducer's, and its spill runs follow the reducers' sessions.
+        let input = FinaliseInput::Merge {
+            spill_target: reducer_target(&self.config.hash_aggregate),
+            partition: self.layout.reducers(),
+            having: (self.merge.aggregate.bound()).filter(|_| !self.layout.whole),
+        };
+        let program = self.finaliser(outputs, input, steps)?;
+        let root = ExecutionTask::fed_by_edges(tasks.len() as u32, COORDINATOR_SLOT, program);
+        let read = &tasks[self.scans as usize..][..outputs as usize];
+        edges.extend(whole_streams(read, &root, self.config));
+        let root_id = root.id;
+        tasks.push(root);
+        let root_output = sink_output(self.merge.sink);
+        Ok(execution_graph(tasks, edges, root_id, root_output))
+    }
 }
 
 /// Whether the query takes any `skip + fetch` of its groups: a LIMIT, and after the final

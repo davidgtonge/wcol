@@ -9,18 +9,35 @@ use wcol_exec::program::types::{AggExpr, GroupValue};
 mod join;
 pub(crate) use join::build_join_graph;
 
-/// `programs` as tasks `0..` in order, each on its node's slot, or all on the coordinator's
-/// when `colocated`.
-pub(super) fn scan_tasks(programs: Vec<NodeProgram>, colocated: bool) -> Vec<ExecutionTask> {
+/// Where a graph's scans run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScanSlots {
+    /// Each on its node's slot.
+    Nodes,
+    /// All on the coordinator's slot.
+    Coordinator,
+}
+
+impl ScanSlots {
+    /// A lone scan shares the coordinator's slot.
+    fn of(scans: u32) -> Self {
+        match scans {
+            1 => Self::Coordinator,
+            _ => Self::Nodes,
+        }
+    }
+}
+
+/// `programs` as tasks `0..` in order, each on the slot `slots` gives it.
+pub(super) fn scan_tasks(programs: Vec<NodeProgram>, slots: ScanSlots) -> Vec<ExecutionTask> {
     programs
         .into_iter()
         .enumerate()
         .map(|(index, node)| ExecutionTask {
             id: index as u32,
-            slot: if colocated {
-                COORDINATOR_SLOT
-            } else {
-                worker_slot(node.node)
+            slot: match slots {
+                ScanSlots::Coordinator => COORDINATOR_SLOT,
+                ScanSlots::Nodes => worker_slot(node.node),
             },
             program: TaskProgram::Scan(node.program),
             request_count: node.request_count,
@@ -118,7 +135,7 @@ pub(crate) fn build_aggregate_graph(
     let aggregate = &merge.aggregate;
     let catalog = first.program.catalog.clone();
     let reduce_slot = root_slot(&programs);
-    let mut tasks = scan_tasks(programs, producer_count == 1);
+    let mut tasks = scan_tasks(programs, ScanSlots::of(producer_count));
     // Scans flush when their tables fill, so even one scan can send a group twice. Its table is
     // sized as a reducer's, spilling to the session a lone reducer's would use.
     let input = FinaliseInput::Merge {
@@ -199,7 +216,7 @@ pub(crate) fn build_row_graph(
     check_stream_pool_layout(producer_count, 1, "row coordinator")?;
     let root_output = root_output(&root.steps);
     let coord_slot = root_slot(&nodes);
-    let mut tasks = scan_tasks(nodes, producer_count == 1);
+    let mut tasks = scan_tasks(nodes, ScanSlots::of(producer_count));
     let program = TaskProgram::Finaliser(root);
     let root = ExecutionTask::fed_by_edges(tasks.len() as u32, coord_slot, program);
     let edges = edges_to_root(&tasks, &root, config);
@@ -212,9 +229,9 @@ pub(crate) fn build_parquet_parts(nodes: Vec<NodeProgram>) -> WcolResult<Executi
     if nodes.is_empty() {
         return Err("parquet export has no parts".into());
     }
-    let colocated = nodes.len() == 1;
+    let slots = ScanSlots::of(nodes.len() as u32);
     Ok(execution_graph(
-        scan_tasks(nodes, colocated),
+        scan_tasks(nodes, slots),
         Vec::new(),
         0,
         RootOutputKind::Parquet,
@@ -240,7 +257,7 @@ pub(crate) fn build_hash_window_graph(
     check_stream_pool_layout(partitions, 1, "window root")?;
     let last_scan = programs.iter().map(|node| node.node.0).max().unwrap_or(0);
     let root_output = root_output(&root);
-    let mut tasks = scan_tasks(programs, false);
+    let mut tasks = scan_tasks(programs, ScanSlots::Nodes);
     for partition in 0..partitions {
         tasks.push(ExecutionTask::fed_by_edges(
             scan_count + partition,
@@ -273,7 +290,7 @@ pub(crate) fn build_range_sort_graph(
     check_stream_pool_layout(0, partitions, "range scan")?;
     check_stream_pool_layout(scan_count, 1, "range worker")?;
     let last_scan = programs.iter().map(|node| node.node.0).max().unwrap_or(0);
-    let mut tasks = scan_tasks(programs, false);
+    let mut tasks = scan_tasks(programs, ScanSlots::Nodes);
     for partition in 0..partitions {
         tasks.push(ExecutionTask::fed_by_edges(
             scan_count + partition,

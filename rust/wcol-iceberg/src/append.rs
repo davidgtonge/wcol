@@ -311,11 +311,20 @@ fn summary(head: &Head, added: &Added, more: &[(&str, &str)]) -> Map<String, Jso
     summary
 }
 
+/// The rows a snapshot of a version 3 table gives ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowIds {
+    /// The first id given.
+    pub first: i64,
+    /// How many were.
+    pub added: i64,
+}
+
 /// What names a commit's snapshot.
 pub struct Snapshot<'a> {
     pub id: i64,
     pub manifest_list: &'a str,
-    pub row_ids: Option<(i64, i64)>,
+    pub row_ids: Option<RowIds>,
     pub now_ms: i64,
     /// Summary entries besides the standard ones.
     pub summary: &'a [(&'a str, &'a str)],
@@ -335,9 +344,9 @@ pub fn commit_request(target: &Target, head: &Head, added: &Added, snapshot: &Sn
     if let Some(parent) = head.parent {
         new["parent-snapshot-id"] = parent.into();
     }
-    if let Some((first, rows)) = snapshot.row_ids {
-        new["first-row-id"] = first.into();
-        new["added-rows"] = rows.into();
+    if let Some(rows) = snapshot.row_ids {
+        new["first-row-id"] = rows.first.into();
+        new["added-rows"] = rows.added.into();
     }
     let mut main = head.main.clone();
     main.insert("type".into(), "branch".into());

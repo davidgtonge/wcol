@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use super::{long, optional, required, sync_marker, Added, Head, Target};
+use super::{long, optional, required, sync_marker, Added, Head, RowIds, Target};
 use crate::avro::{for_each_record, Record as Read, Value};
 use crate::avro_write::{container, Record};
 use crate::room::Room;
@@ -179,8 +179,7 @@ fn write_entry(records: &mut Record, entry: &Entry, format_version: u8) {
 /// A manifest list, and, of a version 3 table, the rows its snapshot gives ids.
 pub struct ManifestList {
     pub file: Vec<u8>,
-    /// The first id given, and how many were.
-    pub row_ids: Option<(i64, i64)>,
+    pub row_ids: Option<RowIds>,
 }
 
 /// The manifest list of snapshot `snapshot_id` on `head`: the new manifest, then those of
@@ -227,7 +226,10 @@ pub fn manifest_list(
             entry.first_row_id = Some(next);
             next += entry.counts[3] + entry.counts[4];
         }
-        (head.next_row_id, next - head.next_row_id)
+        RowIds {
+            first: head.next_row_id,
+            added: next - head.next_row_id,
+        }
     });
     let mut records = Record::default();
     for entry in &entries {
@@ -241,8 +243,8 @@ pub fn manifest_list(
     if let Some(parent) = head.parent {
         metadata.push(("parent-snapshot-id", parent.to_string()));
     }
-    if let Some((first, _)) = row_ids {
-        metadata.push(("first-row-id", first.to_string()));
+    if let Some(rows) = row_ids {
+        metadata.push(("first-row-id", rows.first.to_string()));
     }
     let file = container(
         &list_schema(target.format_version),

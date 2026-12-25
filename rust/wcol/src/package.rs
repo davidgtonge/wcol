@@ -25,6 +25,10 @@ pub fn code(class: ErrorClass) -> &'static str {
     }
 }
 
+/// What a package's error calls a query asked of a connection that was closed. No query failed, so
+/// it is no [`ErrorClass`]: the package itself says it.
+pub const CLOSED: &str = "WCOL_CLOSED";
+
 /// What a package says of a query that panicked, in place of the query's own error.
 pub const PANICKED: &str = "a panic, whose message is on stderr";
 

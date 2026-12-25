@@ -4,6 +4,7 @@
  * The coordinator serves the snapshot; the page builds the view from it at any moment, so a
  * live job and a replay of a finished one are drawn by the same code.
  */
+import type { TaskKind } from "../../../src/runtime/execution-graph.ts";
 import type { OpenSpan, StageSpan } from "../../../src/runtime/coordinator/stage-timeline.ts";
 import { CONTAINER_SPECS, type ContainerInstance } from "../node/containers.ts";
 import type { ReducerPlacementFacts } from "../node/types.ts";
@@ -37,13 +38,13 @@ export type LiveGraph = {
  * root is the finalizer, drawn on its own, so it is not one of the tasks.
  */
 export function liveGraph(
-  plan: { tasks: readonly { id: number; slot: number; program: Uint8Array }[]; edges: readonly LiveGraph["edges"][number][]; rootTaskId: number },
-  isReducer: (program: Uint8Array) => boolean,
+  plan: { tasks: readonly { id: number; slot: number; kind: TaskKind }[]; edges: readonly LiveGraph["edges"][number][]; rootTaskId: number },
+  isReducer: (kind: TaskKind) => boolean,
 ): LiveGraph {
   return {
     tasks: plan.tasks
       .filter((task) => task.id !== plan.rootTaskId)
-      .map((task) => ({ id: task.id, slot: task.slot, role: isReducer(task.program) ? "reducer" : "scan" })),
+      .map((task) => ({ id: task.id, slot: task.slot, role: isReducer(task.kind) ? "reducer" : "scan" })),
     edges: plan.edges.map((edge) => ({ from: edge.from, to: edge.to, ...(edge.partition == null ? {} : { partition: edge.partition }) })),
     rootTaskId: plan.rootTaskId,
   };

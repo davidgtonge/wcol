@@ -1,5 +1,4 @@
 /** The attempt report and its `timing.json`: stage spans, reducer records and usage. */
-import { isHashReducer } from "../../../src/runtime/execution-graph.ts";
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import { type GraphTiming } from "../../../src/runtime/coordinator/run-graph.ts";
 import {
@@ -42,7 +41,6 @@ const RECORD_WAITS_MS = [250, 750, 2_000];
  */
 async function taskRecords(ctx: GraphJobContext, job: GraphJobRecord, attempt: number, graph: GraphPlan, failed: boolean): Promise<TaskRecordEntry[]> {
   const reducerIds = new Set(graph.edges.filter((edge) => edge.partition !== undefined).map((edge) => edge.to));
-  const inContainer = (program: Uint8Array) => job.reducerRuntime === "container" && isHashReducer(program);
   const waits = failed ? RECORD_WAITS_MS.slice(0, 1) : RECORD_WAITS_MS;
   const limit = createLimiter(16);
   const read = async (taskId: number): Promise<TaskRecordEntry | null> => {
@@ -52,7 +50,7 @@ async function taskRecords(ctx: GraphJobContext, job: GraphJobRecord, attempt: n
   };
   const records = await Promise.all(
     graph.tasks
-      .filter((task) => reducerIds.has(task.id) && !inContainer(task.program))
+      .filter((task) => reducerIds.has(task.id) && !(job.reducerRuntime === "container" && task.kind === "reducer"))
       .map(async (task) => {
         for (const wait of waits) {
           await new Promise((resolve) => setTimeout(resolve, wait));

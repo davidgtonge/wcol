@@ -63,8 +63,6 @@ pub const FINGERPRINT_ROWS: u64 = 8_000_000;
 pub enum CrossSlot {
     /// Workers RPC native WCS stream: the default.
     DoRpcWcs,
-    /// Workers HTTP `fetch` egress.
-    DoFetchWcs,
     /// The native host: the edge's buffers move between its tasks' threads.
     Thread,
 }

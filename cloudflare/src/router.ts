@@ -1,4 +1,5 @@
 import { messageOf } from "../../src/runtime/error-class.ts";
+
 type Handler = (request: Request, url: URL) => Response | Promise<Response>;
 
 /** Exact `METHOD /path` lookup. No parameters, middleware, or pattern matching. */

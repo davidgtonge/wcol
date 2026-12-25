@@ -23,22 +23,65 @@ function numberIn(file: string, pattern: RegExp): number {
 const rustConst = (file: string, name: string) => numberIn(file, new RegExp(`\\bconst ${name}: \\w+ = ([\\d_]+);`));
 const tsConst = (file: string, name: string) => numberIn(file, new RegExp(`\\bconst ${name} = ([\\d_]+);`));
 
-/** Each copy: the TypeScript file and name, and the Rust file and name it copies. */
-const MIRRORS: readonly (readonly [ts: string, tsName: string, rust: string, rustName: string])[] = [
-  ...["STEP_PROGRESS", "STEP_FINISHED", "STEP_FAILED", "STEP_SPILL_EXEC", "STEP_RESIDENT_READY"].map(
-    (name) => ["src/runtime/host/pool-step.ts", name, "rust/wcol-exec/src/stream_pool/mod.rs", name] as const,
-  ),
-  ["src/runtime/host/pool-step.ts", "SPILL_OP_GROW", "rust/wcol-exec/src/transport/spill.rs", "SPILL_OP_GROW"],
-  ...["SPILL_OP_RUN_PUT", "SPILL_OP_RUN_COMMIT", "SPILL_OP_RUN_READ"].map(
-    (name) => ["src/runtime/host/spill-r2-pool-driver.ts", name, "rust/wcol-exec/src/transport/spill.rs", name] as const,
-  ),
+/**
+ * Rust's numbered families a host reads by value, whole: every constant of a family is copied
+ * in the TypeScript file named for it, or is listed in `NOT_MIRRORED` with why no host reads it.
+ */
+const FAMILIES: readonly { readonly prefix: string; readonly rust: string; readonly ts: Readonly<Record<string, string>> }[] = [
+  {
+    prefix: "STEP_",
+    rust: "rust/wcol-exec/src/stream_pool/mod.rs",
+    ts: {
+      STEP_PROGRESS: "src/runtime/host/pool-step.ts",
+      STEP_FINISHED: "src/runtime/host/pool-step.ts",
+      STEP_FAILED: "src/runtime/host/pool-step.ts",
+      STEP_SPILL_EXEC: "src/runtime/host/pool-step.ts",
+      STEP_RESIDENT_READY: "src/runtime/host/pool-step.ts",
+    },
+  },
+  {
+    prefix: "SPILL_OP_",
+    rust: "rust/wcol-exec/src/transport/spill.rs",
+    ts: {
+      SPILL_OP_RUN_PUT: "src/runtime/host/spill-r2-pool-driver.ts",
+      SPILL_OP_RUN_COMMIT: "src/runtime/host/spill-r2-pool-driver.ts",
+      SPILL_OP_RUN_READ: "src/runtime/host/spill-r2-pool-driver.ts",
+      SPILL_OP_GROW: "src/runtime/host/pool-step.ts",
+    },
+  },
+];
+
+/** Rust constants of those families that no TypeScript host reads, and why. */
+const NOT_MIRRORED: Readonly<Record<string, string>> = {
+  STEP_RUNNABLE: "set whenever the session neither failed, parked nor finished: `stepAsk` reads those three bits and needs no fourth",
+};
+
+/** Single numbers copied under a name of TypeScript's own. */
+const SINGLES: readonly (readonly [ts: string, tsName: string, rust: string, rustName: string])[] = [
   ["src/runtime/host/stream-pool.ts", "MAX_INPUT_PORTS", "rust/wcol-exec/src/transport/ports.rs", "MAX_STREAM_INPUT_PORTS"],
   ["src/runtime/host/stream-pool.ts", "MAX_OUTPUT_PORTS", "rust/wcol-exec/src/transport/ports.rs", "MAX_STREAM_OUTPUT_PORTS"],
   ["src/runtime/coordinator/plan-dispatch.ts", "BATCH_ROWS", "rust/wcol/src/query.rs", "BATCH_ROWS"],
 ];
 
 describe("TypeScript's copies of Rust's numbers", () => {
-  for (const [ts, tsName, rust, rustName] of MIRRORS) {
+  for (const { prefix, rust, ts } of FAMILIES) {
+    it(`copies or sets aside every ${prefix} constant of ${rust}`, () => {
+      const defined = [...read(rust).matchAll(new RegExp(`\\bconst (${prefix}\\w+): \\w+ = ([\\d_]+);`, "g"))];
+      assert.ok(defined.length > 0, `${rust} defines no ${prefix} constant`);
+      for (const [, name = "", value = ""] of defined) {
+        const file = ts[name];
+        if (file === undefined) {
+          assert.ok(name in NOT_MIRRORED, `${name} in ${rust} has no TypeScript copy: copy it, or say in NOT_MIRRORED why no host reads it`);
+          continue;
+        }
+        assert.equal(tsConst(file, name), Number(value.replaceAll("_", "")), `${name} in ${file}`);
+      }
+      const gone = [...Object.keys(ts), ...Object.keys(NOT_MIRRORED).filter((name) => name.startsWith(prefix))].filter((name) => !defined.some(([, found]) => found === name));
+      assert.deepEqual(gone, [], `${rust} no longer defines these`);
+    });
+  }
+
+  for (const [ts, tsName, rust, rustName] of SINGLES) {
     it(`${tsName} in ${ts} is ${rustName} in ${rust}`, () => {
       assert.equal(tsConst(ts, tsName), rustConst(rust, rustName));
     });

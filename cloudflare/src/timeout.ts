@@ -1,4 +1,5 @@
 import { messageOf } from "../../src/runtime/error-class.ts";
+
 /** A call's outcome within `timeoutMs`. The call itself is not cancelled: an RPC cannot be. */
 export type Timed<T> = { kind: "ok"; value: T } | { kind: "timeout" } | { kind: "error"; error: string };
 

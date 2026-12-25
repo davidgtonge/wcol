@@ -115,10 +115,13 @@ async function catalogGet(url: string, token: string, what: string): Promise<Uin
   throw catalogError(response.status, what);
 }
 
-/** The JSON object the catalog answered `what` with. Anything else is its mistake, and the same again. */
+/**
+ * The JSON object the catalog answered `what` with. Anything else is retryable: a gateway before
+ * a failing catalog answers so, and an append asks at its commit, after its files are written.
+ */
 export function catalogObject(answer: Uint8Array, what: string): Record<string, unknown> {
   const object = jsonObject(new TextDecoder().decode(answer));
-  if (!object) throw new WcolError("bad_input", `the Iceberg catalog's answer for ${what} is not a JSON object`);
+  if (!object) throw new WcolError("retryable", `the Iceberg catalog's answer for ${what} is not a JSON object`);
   return object;
 }
 

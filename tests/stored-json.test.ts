@@ -7,11 +7,11 @@ import { committedObjects, manifestParts } from "../cloudflare/src/coordinator/r
 const bytes = (text: string) => new TextEncoder().encode(text);
 
 describe("JSON read at a boundary", () => {
-  it("takes a catalog's answer that is a JSON object, and calls any other bad input", () => {
+  it("takes a catalog's answer that is a JSON object, and calls any other retryable: a gateway's, not the catalog's", () => {
     assert.deepEqual(catalogObject(bytes('{"metadata-location":"s3://w/t.json"}'), "table db.t"), { "metadata-location": "s3://w/t.json" });
     for (const answer of ["<html>busy</html>", "[]", "null", '"moved"', ""]) {
       assert.throws(() => catalogObject(bytes(answer), "table db.t"), {
-        errorClass: "bad_input",
+        errorClass: "retryable",
         message: "the Iceberg catalog's answer for table db.t is not a JSON object",
       });
     }

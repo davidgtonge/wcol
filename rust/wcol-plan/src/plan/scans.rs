@@ -362,7 +362,6 @@ pub fn scan_output(
         Shape::Parts {
             format,
             partition_columns,
-            ..
         } => {
             let send = RowSend::Parquet {
                 format: *format,

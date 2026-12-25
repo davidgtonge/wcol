@@ -416,7 +416,6 @@ fn rows_go_where_the_plan_sends_them() {
     assert_eq!(any.keep, Keep::Any(3));
     assert_eq!(rows(at_root(vec![key(1)], limit(1, None))).keep, Keep::All);
     let written = rows(Shape::Parts {
-        project: Some(vec![1]),
         format: ExportFormat::plain(100),
         partition_columns: vec![1],
     });

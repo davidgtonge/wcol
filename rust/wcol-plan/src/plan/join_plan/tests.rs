@@ -10,6 +10,7 @@ use crate::plan::sql_parser::{inline, Names};
 use crate::plan::subquery::{answer_subqueries, Answered};
 use crate::plan::table_files::TableFile;
 use wcol_parquet::{open_plan, Plan};
+use wcol_predicate::Predicate;
 
 /// The feature matrix's `tiny.parquet`: eight rows, `n` repeated and NULL.
 fn tiny() -> Plan {

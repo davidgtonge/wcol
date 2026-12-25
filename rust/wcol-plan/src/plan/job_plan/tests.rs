@@ -194,7 +194,7 @@ fn a_row_cap_bounds_the_answers_root_and_no_subquerys() {
             r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json","rowCap":{cap}}}}}"#
         );
         let job = job_sources(&body).unwrap().0;
-        plan_job(&job, &[footer.clone()], 2, 1024, None, None).unwrap()
+        plan_job(&job, std::slice::from_ref(&footer), 2, 1024, None, None).unwrap()
     };
     assert_eq!(root_fetches(&plan("SELECT n FROM t", 2)), [Some(3)]);
     assert_eq!(root_fetches(&plan("SELECT n FROM t LIMIT 2", 5)), [Some(2)]);

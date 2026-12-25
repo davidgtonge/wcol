@@ -109,8 +109,9 @@ impl<'a> Parser<'a> {
             TokKind::Int => {
                 let t = self.cur;
                 self.bump()?;
+                // Digits alone, which only fail to parse past an i64.
                 let v = t.lex.parse::<i64>().map_err(|_| ParseError {
-                    msg: "bad int",
+                    msg: "an integer above 9223372036854775807",
                     at: t.start,
                 })?;
                 Ok(Expr::Int(v))
@@ -118,10 +119,6 @@ impl<'a> Parser<'a> {
             TokKind::Num => {
                 let t = self.cur;
                 self.bump()?;
-                t.lex.parse::<f64>().map_err(|_| ParseError {
-                    msg: "bad number",
-                    at: t.start,
-                })?;
                 Ok(Expr::Number(Number::Written(t.lex)))
             }
             TokKind::Str => {

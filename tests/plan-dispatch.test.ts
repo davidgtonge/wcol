@@ -64,10 +64,13 @@ async function runScanAlone(wasm: WcolStreamWasm, program: Uint8Array, readAt: R
   });
 }
 
-/** The planner's request for a JSON job over the hits subset, on at most `maxNodes` scan slots. */
+/**
+ * The planner's request for a JSON job over the hits subset, on at most `maxNodes` scan slots.
+ * The subset's 500,000 rows are enough for it to group a text key by fingerprint (`fingerprintRows`).
+ */
 function hitsRequest(sql: string, file: { size: number; footer: Uint8Array }, maxNodes: number): JobPlanRequest {
   return {
-    body: JSON.stringify({ sources: { hits: { key: "http://example.invalid/hits.parquet" } }, sql, output: { format: "json" } }),
+    body: JSON.stringify({ sources: { hits: { key: "http://example.invalid/hits.parquet" } }, sql, output: { format: "json" }, fingerprintRows: 1 }),
     footers: [{ fileSize: file.size, footer: file.footer }],
     maxNodes,
   };
@@ -104,7 +107,9 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
     try {
       const file = { size: reader.size, footer: await readParquetFooter(reader.read, reader.size) };
       // The job's first graph, which picks its groups: a second reads their text back.
-      const dispatch = planHits(coordinator, hitsRequest(QUERIES[4]!, file, 2)).graph;
+      const first = planHits(coordinator, hitsRequest(QUERIES[4]!, file, 2));
+      assert.ok(first.step, "its groups are picked by fingerprint");
+      const dispatch = first.graph;
       assert.equal(dispatch.kind, "graph");
       if (dispatch.kind !== "graph") return;
       for (const task of dispatch.tasks) assertNoSqlInProgram(task.program);

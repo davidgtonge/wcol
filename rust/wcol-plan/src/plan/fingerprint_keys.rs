@@ -19,11 +19,18 @@
 //! runs as its one graph after all ([`FingerprintQuery::read_back`] gives none). That costs
 //! the first graph for nothing, so only a query whose cut is unlikely to fall between tied
 //! groups runs so ([`top_counts`]).
+//!
+//! The second graph costs a few milliseconds whatever the table's size, which a query that
+//! reads few rows does not save in its first
+//! ([`FINGERPRINT_ROWS`](crate::plan::physical_plan::FINGERPRINT_ROWS)): it runs as its one
+//! graph.
 
 use crate::plan::derived_keys::derive_keys;
 use crate::plan::late_rows::{fits_row_ids, read_back_graph, LateQuery, LATE_MAX_ROWS};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
-use crate::plan::physical_plan::{few_valued_key, ParquetMetadataCatalog, PhysicalPlannerConfig};
+use crate::plan::physical_plan::{
+    few_valued_key, rows_read, ParquetMetadataCatalog, PhysicalPlannerConfig,
+};
 use crate::plan::query_dispatch::{PlannedQuery, Table};
 use crate::plan::result::{i64_column_values, row_frames};
 use crate::plan::sql_parser::{break_ties_at_limit, NumberKind, OutputItem, OutputSource};
@@ -97,13 +104,15 @@ pub(crate) fn top_counts(logical: &WcolLogicalPlan) -> Option<(u64, u64)> {
 
 /// `planned` over a table of `catalog`'s columns and `metadata` as a fingerprint query, or
 /// `None` where it is not one: an aggregate of counts grouped by one text column the table
-/// stores, which takes a few of its most counted groups ([`top_counts`]). A key of few values
-/// is not one either: scans group a small dictionary's rows by its ids, which costs less than
-/// their fingerprints (MobilePhoneModel of full hits took 338 ms so, from 193).
+/// stores, which takes a few of its most counted groups ([`top_counts`]) and reads at least
+/// `fewest_rows` rows. A key of few values is not one either: scans group a small
+/// dictionary's rows by its ids, which costs less than their fingerprints (MobilePhoneModel
+/// of full hits took 338 ms so, from 193).
 pub(crate) fn fingerprint_query(
     (logical, output): &PlannedQuery,
     catalog: &[CatalogColumn],
     metadata: &ParquetMetadataCatalog,
+    fewest_rows: u64,
 ) -> Option<FingerprintQuery> {
     let (skip, fetch) = top_counts(logical)?;
     let taken = skip + fetch;
@@ -146,6 +155,10 @@ pub(crate) fn fingerprint_query(
         })
         .collect();
     let carried = carried.filter(|_| sorts_counts)?;
+    // The one graph reads the same row groups, and fails as this would on a table it cannot.
+    if rows_read(logical, metadata).ok()? < fewest_rows {
+        return None;
+    }
 
     // The fingerprint's halves are numbered after the row id and what the scan computes already.
     let low = plan.computed.last().map_or(row_id, |column| column.id) + 1;
@@ -293,6 +306,7 @@ pub(crate) fn has_row_ids(table: &Table<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::physical_plan::{ChunkMeta, ParquetObject, TableMeta};
     use crate::plan::query_dispatch::row_id_catalog_column;
     use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column};
     use wcol_parquet::physical_type::{BYTE_ARRAY, INT32};
@@ -304,6 +318,16 @@ mod tests {
 
     /// As [`query`], where every chunk of `URL` has a dictionary of at most `dictionary` bytes.
     fn query_of(sql: &str, dictionary: Option<u64>) -> Option<FingerprintQuery> {
+        query_reading(sql, dictionary, 0)
+    }
+
+    /// As [`query_of`], where a fingerprint query reads at least `fewest_rows` rows. The table
+    /// has two row groups: 60 rows whose `ClientIP` is 1 to 5, and 40 whose is 10 to 20.
+    fn query_reading(
+        sql: &str,
+        dictionary: Option<u64>,
+        fewest_rows: u64,
+    ) -> Option<FingerprintQuery> {
         let columns = [
             ("ClientIP", ColumnKind::Number, INT32),
             ("URL", ColumnKind::Text, BYTE_ARRAY),
@@ -327,7 +351,36 @@ mod tests {
                 ..row_id_catalog_column()
             })
             .collect();
+        let chunk = |row_group, rows, column, int_range| ChunkMeta {
+            column,
+            row_group,
+            offset: 4,
+            length: 1,
+            rows,
+            dictionary_in_span: false,
+            codec: 0,
+            uncompressed: 1,
+            encodings: None,
+            dictionary_bytes: None,
+            int_range,
+        };
+        let row_groups = [(0, 60, (1, 5)), (1, 40, (10, 20))];
+        let chunks = row_groups.iter().flat_map(|&(row_group, rows, ips)| {
+            [
+                chunk(row_group, rows, 0, Some(ips)),
+                chunk(row_group, rows, 1, None),
+            ]
+        });
+        let hits = TableMeta {
+            table: "hits".to_string(),
+            objects: vec![ParquetObject {
+                object_id: "hits.parquet".to_string(),
+                chunks: chunks.collect(),
+                deleted: Vec::new(),
+            }],
+        };
         let metadata = ParquetMetadataCatalog {
+            tables: vec![hits],
             leaf_physical: columns.iter().map(|c| c.2).collect(),
             leaf_min_i64: vec![None, None],
             leaf_max_i64: vec![None, None],
@@ -335,7 +388,7 @@ mod tests {
             ..ParquetMetadataCatalog::default()
         };
         let planned = plan_query(&parse_sql_v0(sql).unwrap(), &table).unwrap();
-        fingerprint_query(&planned, &catalog, &metadata)
+        fingerprint_query(&planned, &catalog, &metadata, fewest_rows)
     }
 
     /// The pick groups by the two halves the scan computes of the text, after the row id,
@@ -417,6 +470,19 @@ mod tests {
         ] {
             assert_eq!(query(sql), None, "{sql}");
         }
+    }
+
+    /// A query that reads few rows runs as its one graph: the rows of the row groups its
+    /// filter does not rule out by their bounds, whatever it keeps of them.
+    #[test]
+    fn a_query_that_reads_few_rows_is_not_grouped_by_fingerprint() {
+        let top = "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC LIMIT 10";
+        assert!(query_reading(top, None, 100).is_some());
+        assert_eq!(query_reading(top, None, 101), None);
+        let of_one = "SELECT URL, COUNT(*) AS c FROM hits WHERE ClientIP = 12 GROUP BY URL \
+                      ORDER BY c DESC LIMIT 10";
+        assert!(query_reading(of_one, None, 40).is_some());
+        assert_eq!(query_reading(of_one, None, 41), None);
     }
 
     /// A key of few values, each chunk a small dictionary, is grouped by its ids; one of

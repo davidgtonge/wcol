@@ -1113,17 +1113,11 @@ fn picks(columns: &[ResultColumn], row_group: impl Fn(u32) -> u32) -> Vec<u8> {
     egress.drain_to_vec().unwrap()
 }
 
-/// Every ClickBench query plans within 256 MiB on four threads on the full hits footer: the
-/// host's budget in the job body (`memoryBytes`) sizes the reducers and scans, so every task's
-/// floor and the host's structures fit it at once. A step's next graph, Q23's read-back or a
-/// fingerprint query's, is planned from ten picks.
-#[test]
-#[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
-fn full_hits_plans_within_256_mib() {
-    use std::sync::Arc;
-    use wcol::native_job::{json_job as native_job, plan, NativeTable};
+/// Each ClickBench query, by its label, as the native host's request over the full hits
+/// footer on four threads, within `memory` bytes if any.
+fn full_hits_requests(memory: Option<u64>) -> Vec<(String, PlanRequest)> {
+    use wcol::native_job::{json_job as native_job, NativeTable};
     use wcol_plan::plan::job::PlannerHints;
-    const MEMORY: u64 = 256 << 20;
     let footer = Arc::new(full_hits_footer());
     let tsv = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/clickbench-queries.tsv"),
@@ -1133,33 +1127,43 @@ fn full_hits_plans_within_256_mib() {
         let number = label.strip_prefix('Q').and_then(|n| n.parse::<u32>().ok());
         number.is_some_and(|n| n < 43)
     };
-    let mut planned = 0;
-    for (label, sql) in tsv.lines().filter_map(|line| line.split_once('\t')) {
-        if !clickbench(label) {
-            continue;
-        }
+    let queries = tsv.lines().filter_map(|line| line.split_once('\t'));
+    let requests = queries.filter(|(label, _)| clickbench(label));
+    let requests = requests.map(|(label, sql)| {
         let sql = sql.trim().trim_end_matches(';');
-        let job = native_job(
-            &[NativeTable::one("hits")],
-            sql,
-            100_000,
-            PlannerHints::native(Some(MEMORY)),
-        );
+        let hints = PlannerHints::native(memory);
         let request = PlanRequest {
             max_nodes: 4,
             batch_rows: 32_768,
-            job,
+            job: native_job(&[NativeTable::one("hits")], sql, 100_000, hints),
             files: vec![TableFile::Parquet(Arc::clone(&footer))],
             iceberg: Vec::new(),
             append: None,
             min_bytes_per_node: None,
             hash_reducers: None,
         };
-        let graphs = match plan(&request).unwrap_or_else(|err| panic!("{label}: {err}")) {
+        (label.to_string(), request)
+    });
+    requests.collect()
+}
+
+/// Every ClickBench query plans within 256 MiB on four threads on the full hits footer: the
+/// host's budget in the job body (`memoryBytes`) sizes the reducers and scans, so every task's
+/// floor and the host's structures fit it at once. A step's next graph, Q23's read-back or a
+/// fingerprint query's, is planned from ten picks.
+#[test]
+#[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
+fn full_hits_plans_within_256_mib() {
+    use wcol::native_job::plan;
+    const MEMORY: u64 = 256 << 20;
+    let requests = full_hits_requests(Some(MEMORY));
+    assert_eq!(requests.len(), 43);
+    for (label, request) in &requests {
+        let graphs = match plan(request).unwrap_or_else(|err| panic!("{label}: {err}")) {
             JobPlan::Json { exec, .. } => vec![exec],
             JobPlan::StepJson { exec, columns, .. } => {
                 let picked = ten_picks(&columns);
-                let Ok(JobPlan::Json { exec: read, .. }) = plan_next(&request, &[&picked]) else {
+                let Ok(JobPlan::Json { exec: read, .. }) = plan_next(request, &[&picked]) else {
                     panic!("{label}: the read-back is not the job's last graph");
                 };
                 vec![exec, read]
@@ -1173,9 +1177,24 @@ fn full_hits_plans_within_256_mib() {
             check_budget(exec, Threads::new(4), MEMORY)
                 .unwrap_or_else(|err| panic!("{label}: {err}"));
         }
-        planned += 1;
     }
-    assert_eq!(planned, 43);
+}
+
+/// Of ClickBench's counts of a text key's most counted groups, those that read every row of
+/// full hits run in steps, by fingerprint: Q12, Q33 and Q34 (Q23's step reads its rows late).
+/// Q36 and Q37 read the 1.4 million rows of the row groups their filter leaves, too few to
+/// repay a second graph, which cost them 4 to 11 ms.
+#[test]
+#[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
+fn full_hits_groups_by_fingerprint_where_it_reads_many_rows() {
+    use wcol::native_job::plan;
+    let requests = full_hits_requests(None);
+    let steps = requests
+        .iter()
+        .filter(|(_, request)| matches!(plan(request), Ok(JobPlan::StepJson { .. })));
+    let mut steps: Vec<&str> = steps.map(|(label, _)| label.as_str()).collect();
+    steps.sort_unstable();
+    assert_eq!(steps, ["Q12", "Q23", "Q33", "Q34"]);
 }
 
 /// Q23's read-back plans each of its scans as if alone in the memory, as the host runs them in

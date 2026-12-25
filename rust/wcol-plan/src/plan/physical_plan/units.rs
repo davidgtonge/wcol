@@ -78,6 +78,21 @@ pub(super) fn resolve(
         .collect()
 }
 
+/// The rows of `units`, their deleted rows among them.
+pub(super) fn rows_of(units: &[Unit]) -> u64 {
+    let rows = units.iter().map(|unit| unit.rows);
+    rows.fold(0, u64::saturating_add)
+}
+
+/// The rows of the row groups `plan` reads: those its filter does not rule out by their
+/// footer bounds ([`resolve`]).
+pub(crate) fn rows_read(
+    plan: &WcolLogicalPlan,
+    metadata: &ParquetMetadataCatalog,
+) -> Result<u64, PlanError> {
+    resolve(plan, metadata).map(|units| rows_of(&units))
+}
+
 /// The first object of a table without a row group, read as one of no rows: its scan reads
 /// none of the file's bytes, and answers as one that keeps no row.
 fn no_rows(plan: &WcolLogicalPlan, metadata: &ParquetMetadataCatalog) -> Unit {

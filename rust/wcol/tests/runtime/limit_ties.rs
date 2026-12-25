@@ -89,9 +89,7 @@ const GROUPS: [(&str, &str); 3] = [
 
 /// GROUP BY top-k by a count, which every reducer ranks: it sends only its first groups in rank
 /// order, the count's ties going by the group keys in select order. Each query cuts through
-/// groups that canonical key bytes would order otherwise. A job that counts `v` alone first
-/// groups by its fingerprint ([`TOP`]): its cut falls between tied groups here, so this graph
-/// is its last.
+/// groups that canonical key bytes would order otherwise.
 const RANKED: [(&str, &str); 6] = [
     (
         "SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY c DESC LIMIT 3",
@@ -121,8 +119,9 @@ const RANKED: [(&str, &str); 6] = [
     ),
 ];
 
-/// A text key's most counted groups, which a job picks by the text's fingerprint: 'top' has
-/// five rows, 'x' four and the next `v` three, so the cut falls between no tied groups.
+/// A text key's most counted groups, which a job that reads enough rows picks by the text's
+/// fingerprint ([`BY_FINGERPRINT`]): 'top' has five rows, 'x' four and the next `v` three, so
+/// the cut falls between no tied groups.
 const TOP: [(&str, &str); 1] = [(
     "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY c DESC LIMIT 2",
     "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY c DESC, 1, 2 LIMIT 2",
@@ -130,6 +129,9 @@ const TOP: [(&str, &str); 1] = [(
 
 /// Two reducers whose group target is the least, so that each spills.
 const SPILLED: &str = r#","hashReducers":2,"groupSpill":true,"targetGroupBytes":2048"#;
+
+/// A job whose few rows are enough for it to group a text key by its fingerprint.
+const BY_FINGERPRINT: &str = r#","fingerprintRows":1"#;
 
 /// How many of `plan`'s tasks run `program`.
 fn tasks(plan: &JobPlan, program: fn(&TaskProgram) -> bool) -> usize {
@@ -211,8 +213,7 @@ fn a_ranked_count_keeps_the_same_tied_groups_resident_or_spilled() {
             ranks.collect::<Vec<_>>()
         };
         let ranked = vec![(Cut::Rank(0), ties.to_vec()); 2];
-        let last = last_json_job(&file, sql, 3, SPILLED, Order::Tiers);
-        assert_eq!(ranks(&last), ranked, "{sql}");
+        assert_eq!(ranks(&json_job(&file, sql, 3, SPILLED)), ranked, "{sql}");
     }
     let resident = r#","hashReducers":2"#;
     for (hints, spills) in [(resident, false), (SPILLED, true)] {
@@ -232,12 +233,17 @@ fn a_ranked_count_keeps_the_same_tied_groups_resident_or_spilled() {
 
 /// A text key's few most counted groups are picked by the text's fingerprint, resident or
 /// spilled, and their text is read back by row id, in a graph with no reducer. Where the cut
-/// falls between tied groups (`RANKED`'s second query), the job's last graph is its one graph
-/// instead, whose reducers rank by the text.
+/// falls between tied groups (`RANKED`'s counts of `v`), the job's last graph is its one graph
+/// instead, whose reducers rank by the text. A job that reads as few rows as these runs as
+/// its one graph unless it says otherwise.
 #[test]
 fn a_text_keys_most_counted_groups_are_picked_by_fingerprint() {
     let file = std::fs::read(fixture_path(TIES)).unwrap();
-    let resident = r#","hashReducers":2"#;
+    let one_graph = json_job(&file, TOP[0].0, 3, "");
+    assert!(matches!(one_graph, JobPlan::Json { .. }));
+    let resident = format!(r#","hashReducers":2{BY_FINGERPRINT}"#);
+    let spilled = format!("{SPILLED}{BY_FINGERPRINT}");
+    let (resident, spilled) = (resident.as_str(), spilled.as_str());
     let spills = |hints| {
         let JobPlan::StepJson { exec, .. } = json_job(&file, TOP[0].0, 3, hints) else {
             panic!("its groups are not picked by fingerprint");
@@ -248,20 +254,18 @@ fn a_text_keys_most_counted_groups_are_picked_by_fingerprint() {
         });
         run.unwrap().spilled_bytes > 0
     };
-    assert_eq!([spills(resident), spills(SPILLED)], [false, true]);
+    assert_eq!([spills(resident), spills(spilled)], [false, true]);
     let reducers = |sql| {
-        let first = json_job(&file, sql, 3, SPILLED);
+        let first = json_job(&file, sql, 3, spilled);
         assert!(matches!(first, JobPlan::StepJson { .. }), "{sql}");
-        let last = last_json_job(&file, sql, 3, SPILLED, Order::Tiers);
+        let last = last_json_job(&file, sql, 3, spilled, Order::Tiers);
         tasks(&last, |p| matches!(p, TaskProgram::Reducer(_)))
     };
     assert_eq!(reducers(TOP[0].0), 0);
     assert_eq!(reducers(RANKED[1].0), 2);
-    check(
-        "limit_ties_top",
-        &TOP,
-        &[(1, ""), (3, resident), (3, SPILLED)],
-    );
+    let plans = [(1, BY_FINGERPRINT), (3, resident), (3, spilled)];
+    check("limit_ties_top", &TOP, &plans);
+    check("limit_ties_ranked", &[RANKED[1], RANKED[5]], &plans[1..]);
 }
 
 /// A LIMIT with no ORDER BY may keep any of the groups: each reducer, holding its groups whole,

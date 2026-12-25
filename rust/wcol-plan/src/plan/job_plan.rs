@@ -422,9 +422,10 @@ fn next_graph<'s>(
     let by_fingerprint = match late {
         Some(LateOutput::Rows) if top_counts(&planned.0).is_some() => {
             let read = Table::new(&planned.0.table, table.files())?;
-            Some(read)
-                .filter(has_row_ids)
-                .and_then(|read| fingerprint_query(&planned, &read.catalog, &read.metadata))
+            Some(read).filter(has_row_ids).and_then(|read| {
+                let fewest_rows = config.fingerprint_rows;
+                fingerprint_query(&planned, &read.catalog, &read.metadata, fewest_rows)
+            })
         }
         _ => None,
     };
@@ -634,6 +635,9 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints)
     }
     if let Some(memory) = hints.memory_bytes {
         config.within(memory);
+    }
+    if let Some(rows) = hints.fingerprint_rows {
+        config.fingerprint_rows = rows;
     }
 }
 

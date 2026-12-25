@@ -418,7 +418,8 @@ fn next_graph<'s>(
     if let Some(LateOutput::Parquet(_)) = late {
         check_exported(&planned.1)?;
     }
-    // The cheap test first: the rest reads the table's catalog.
+    // What the query says of itself first: the rest reads the table's catalog and statistics,
+    // which the one graph's plan derives again.
     let by_fingerprint = match late {
         Some(LateOutput::Rows) if top_counts(&planned.0).is_some() => {
             let read = Table::new(&planned.0.table, table.files())?;

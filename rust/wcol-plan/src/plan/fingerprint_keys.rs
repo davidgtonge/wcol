@@ -86,9 +86,12 @@ const MOST_GROUPS: u64 = 100;
 // A read-back names each group it takes, and the one past them, by a row id.
 const _: () = assert!(MOST_GROUPS < LATE_MAX_ROWS);
 
-/// `logical`'s OFFSET and LIMIT, where it takes a few of its most counted groups: ordered by
-/// its aggregates alone, the first of them descending, as the least counted groups tie.
-pub(crate) fn top_counts(logical: &WcolLogicalPlan) -> Option<(u64, u64)> {
+/// `logical`'s OFFSET, LIMIT and group key, where it takes a few of one column's most counted
+/// groups, as far as the query says without its table: an aggregate of counts with no HAVING,
+/// ordered by its aggregates alone, the first of them descending, as the least counted groups
+/// tie. The key is its one group key that the scan does not compute: a key the other keys
+/// decide is one it computes ([`derive_keys`]), so that one stays.
+pub(crate) fn top_counts(logical: &WcolLogicalPlan) -> Option<(u64, u64, u32)> {
     let Some(Limit {
         skip,
         fetch: Some(fetch),
@@ -99,7 +102,18 @@ pub(crate) fn top_counts(logical: &WcolLogicalPlan) -> Option<(u64, u64)> {
     let by_counts = |key: &SortKey| matches!(key.target, SortTarget::Aggregate(_));
     let most_first = logical.sort.first().is_some_and(|key| key.order.descending);
     let few = skip.saturating_add(fetch) <= MOST_GROUPS;
-    (few && most_first && logical.sort.iter().all(by_counts)).then_some((skip, fetch))
+    let Body::Aggregate(agg) = &logical.body else {
+        return None;
+    };
+    let counts = (agg.aggregates.iter())
+        .all(|aggregate| matches!(aggregate.kind, AggKind::CountStar | AggKind::Count));
+    let computed = |key: u32| logical.computed.iter().any(|column| column.id == key);
+    let mut read = agg.group_by.iter().filter(|&&key| !computed(key));
+    let (Some(&key), None) = (read.next(), read.next()) else {
+        return None;
+    };
+    let ranked = few && most_first && logical.sort.iter().all(by_counts);
+    (ranked && counts && agg.having.is_none() && agg.keep.is_none()).then_some((skip, fetch, key))
 }
 
 /// `planned` over a table of `catalog`'s columns and `metadata` as a fingerprint query, or
@@ -114,7 +128,16 @@ pub(crate) fn fingerprint_query(
     metadata: &ParquetMetadataCatalog,
     fewest_rows: u64,
 ) -> Option<FingerprintQuery> {
-    let (skip, fetch) = top_counts(logical)?;
+    let (skip, fetch, text) = top_counts(logical)?;
+    // What the table's statistics settle comes before the plan is copied and its keys derived,
+    // which copies those statistics too: the key's kind, then its rows, a pass over row groups.
+    let stored_text = (catalog.get(text as usize)).is_some_and(|c| c.kind == ColumnKind::Text);
+    let many_valued = stored_text && !few_valued_key(text, metadata);
+    // The one graph reads the same row groups, and fails as this would on a table it cannot.
+    if !many_valued || rows_read(logical, metadata).ok()? < fewest_rows {
+        return None;
+    }
+
     let taken = skip + fetch;
     let own_keys = logical.sort.len();
     // Its ties are broken, and a constant key leaves the group key, as for the query's one graph.
@@ -124,14 +147,7 @@ pub(crate) fn fingerprint_query(
     let Body::Aggregate(agg) = &mut plan.body else {
         return None;
     };
-    let [text] = agg.group_by[..] else {
-        return None;
-    };
-    let stored_text = (catalog.get(text as usize)).is_some_and(|c| c.kind == ColumnKind::Text);
-    let many_valued = stored_text && !few_valued_key(text, metadata);
-    let counts = (agg.aggregates.iter())
-        .all(|aggregate| matches!(aggregate.kind, AggKind::CountStar | AggKind::Count));
-    if !many_valued || !counts || agg.having.is_some() || agg.keep.is_some() {
+    if agg.group_by != [text] {
         return None;
     }
     let aggregates = agg.aggregates.len() as u32;
@@ -155,10 +171,6 @@ pub(crate) fn fingerprint_query(
         })
         .collect();
     let carried = carried.filter(|_| sorts_counts)?;
-    // The one graph reads the same row groups, and fails as this would on a table it cannot.
-    if rows_read(logical, metadata).ok()? < fewest_rows {
-        return None;
-    }
 
     // The fingerprint's halves are numbered after the row id and what the scan computes already.
     let low = plan.computed.last().map_or(row_id, |column| column.id) + 1;
@@ -463,6 +475,8 @@ mod tests {
             "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL LIMIT 10",
             "SELECT ClientIP, COUNT(*) AS c FROM hits GROUP BY ClientIP ORDER BY c DESC LIMIT 10",
             "SELECT URL, ClientIP, COUNT(*) AS c FROM hits GROUP BY URL, ClientIP ORDER BY c DESC LIMIT 10",
+            "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL, ClientIP + 1 ORDER BY c DESC LIMIT 10",
+            "SELECT COUNT(*) AS c FROM hits GROUP BY ClientIP + 1 ORDER BY c DESC LIMIT 10",
             "SELECT URL, SUM(ClientIP) AS s FROM hits GROUP BY URL ORDER BY s DESC LIMIT 10",
             "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL HAVING COUNT(*) > 5 ORDER BY c DESC LIMIT 10",
             "SELECT URL FROM hits ORDER BY URL LIMIT 10",

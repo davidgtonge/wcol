@@ -242,6 +242,11 @@ pub enum Error {
     Internal(&'static str),
 }
 
+/// [`Error::OutOfMemory`] for an allocation `step` was refused, whatever refused it.
+fn oom<E>(_: E) -> Error {
+    Error::OutOfMemory
+}
+
 /// Which exclusive bucket [`Reducer`] is charging. Host time between `step` calls is not a
 /// bucket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

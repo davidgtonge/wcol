@@ -2,7 +2,7 @@
 //! taking one.
 
 use super::rebuild::{read_done, NO_REBUILD};
-use crate::{vec_with, Error, Reducer, Run};
+use crate::{oom, vec_with, Error, Reducer, Run};
 
 /// Spilled blocks kept in memory, in the order written, so by run and offset, each its own
 /// length; the bytes they hold, and those the host granted to keep them and their list, which
@@ -91,14 +91,13 @@ fn more_kept(capacity: usize) -> usize {
 /// of its length: a partition's last block of a spill is mostly short. `run` as the write
 /// leaves it.
 pub(super) fn keep(r: &mut Reducer, run: Run, len: usize) -> Result<Run, Error> {
-    let mut block = vec_with(len).map_err(|_| Error::OutOfMemory)?;
+    let mut block = vec_with(len).map_err(oom)?;
     block.extend_from_slice(&r.ws.spill[..len]);
     // The list grows as [`place`] counted it.
     let kept = &mut r.blocks.kept;
     if kept.len() == kept.capacity() {
         let more = more_kept(kept.capacity());
-        kept.try_reserve_exact(more)
-            .map_err(|_| Error::OutOfMemory)?;
+        kept.try_reserve_exact(more).map_err(oom)?;
     }
     kept.push(((run.id, run.bytes), block.into_boxed_slice()));
     r.blocks.held += len;

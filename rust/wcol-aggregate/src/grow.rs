@@ -8,7 +8,7 @@ use crate::columns::Widen;
 use crate::machine::{issue, resume};
 use crate::schema::Schema;
 use crate::table::{self, Part, TableSize};
-use crate::{pack, spill, Charge, Config, ConfigError, Error, Growth, Io, Reducer};
+use crate::{oom, pack, spill, Charge, Config, ConfigError, Error, Growth, Io, Reducer};
 
 /// What [`Reducer::new`]'s table holds: [`Config::start_groups`], and the same share of the
 /// config's key and sketch bytes, still holding a longest key and sketches, so that an empty
@@ -238,7 +238,6 @@ pub(crate) fn refit(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     r.charge(Charge::Release);
     match shrunk {
         Some(groups) => {
-            let oom = |_| Error::OutOfMemory;
             table::shrink_groups(&mut r.table, groups).map_err(oom)?;
             r.ws.order = Box::default();
             r.ws.order = filled(groups * spill::ORDER_WORDS, 0).map_err(oom)?;
@@ -279,7 +278,6 @@ pub(crate) fn give_back(r: &mut Reducer) -> Result<(), Error> {
 
 /// Release the empty table and open it again at `size`.
 fn reopen(r: &mut Reducer, size: TableSize) -> Result<(), Error> {
-    let oom = |_| Error::OutOfMemory;
     table::release(&mut r.table).map_err(oom)?;
     r.ws.order = Box::default();
     r.ws.order = filled(size.groups * spill::ORDER_WORDS, 0).map_err(oom)?;
@@ -310,7 +308,7 @@ fn largest(
 pub(super) fn widen(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     r.charge(Charge::Grow);
     let t0 = table::grow_tick();
-    table::widen(&mut r.table, w).map_err(|_| Error::OutOfMemory)?;
+    table::widen(&mut r.table, w).map_err(oom)?;
     r.stats.widenings += 1;
     r.stats.widen_ns += table::grow_elapsed(t0);
     Ok(())
@@ -338,7 +336,6 @@ pub(super) fn old_buffer(
 /// [`spill::ORDER_WORDS`] words a group.
 pub(super) fn grow(r: &mut Reducer, part: Part, to: usize) -> Result<(), Error> {
     r.charge(Charge::Grow);
-    let oom = |_| Error::OutOfMemory;
     // `order` first: longer than the table needs is harmless, so a refusal at either leaves
     // the reducer consistent.
     if part == Part::Groups {

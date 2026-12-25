@@ -87,7 +87,7 @@ fn missing_dependencies_are_rejected() {
             &nodes(1),
             &PhysicalPlannerConfig::default()
         ),
-        Err(PlanError::MissingColumn { column: 3, .. })
+        Err(PlaceError::MissingColumn { column: 3, .. })
     ));
     let dropped = WcolLogicalPlan {
         filter: vec![compare(1, CmpOp::Eq, 1)],
@@ -100,7 +100,7 @@ fn missing_dependencies_are_rejected() {
             &nodes(1),
             &PhysicalPlannerConfig::default()
         ),
-        Err(PlanError::Unsupported(_))
+        Err(PlaceError::Unsupported(_))
     ));
     let sorted_on = |plan: WcolLogicalPlan, target| WcolLogicalPlan {
         sort: vec![SortKey {
@@ -122,13 +122,13 @@ fn missing_dependencies_are_rejected() {
             &PhysicalPlannerConfig::default(),
         );
         assert!(
-            matches!(lowered, Err(PlanError::Unsupported(msg)) if msg.contains("sort key")),
+            matches!(lowered, Err(PlaceError::Unsupported(msg)) if msg.contains("sort key")),
             "{unsortable:?}"
         );
     }
     assert!(matches!(
         lower_to_physical(&example(), &meta, &[], &PhysicalPlannerConfig::default()),
-        Err(PlanError::EmptyNodes)
+        Err(PlaceError::EmptyNodes)
     ));
 }
 

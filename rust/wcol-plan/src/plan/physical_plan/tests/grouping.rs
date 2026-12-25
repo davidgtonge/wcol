@@ -264,7 +264,7 @@ fn distincts_of_two_columns_hash_however_few_their_groups() {
     assert_eq!(hash(&hashed).map(|(_, partitions)| partitions), Some(2));
     let mut one = PhysicalPlannerConfig::default();
     one.hash_aggregate.reducers = Some(1);
-    assert!(matches!(lower(one), Err(PlanError::Unsupported(_))));
+    assert!(matches!(lower(one), Err(PlaceError::Unsupported(_))));
 }
 
 #[test]

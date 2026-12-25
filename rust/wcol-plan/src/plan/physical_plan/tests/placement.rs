@@ -229,7 +229,7 @@ fn a_chunk_longer_than_a_scan_reads_is_refused() {
         &nodes(1),
         &PhysicalPlannerConfig::default(),
     );
-    assert_eq!(err, Err(PlanError::Overflow));
+    assert_eq!(err, Err(PlaceError::Overflow));
 }
 
 /// Row groups of one weight are dealt evenly, in the table's order, whichever file they are in,

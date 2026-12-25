@@ -3,14 +3,16 @@
 //!
 //! - `"columns"`, their names and types as JSON ([`values::describe`]): once, before any batch;
 //! - `"batch"`, its count of rows, then three arguments a column ([`values::column`]);
-//! - `"failed"`, a code and a message, or `"ended"`: last.
+//! - `"failed"`, a code and a message, or `"ended"`: last. A query that its reader stopped fails as
+//!   one cancelled, which nobody is left to read.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use serde::Deserialize;
 use wcol::package::{code, part_of_memory, Connection, PANICKED};
 use wcol::query::{Batch, Column};
-use wcol_data::error::WcolResult;
+use wcol::run_native::NativeError;
+use wcol_data::error::{WcolError, WcolResult};
 
 use crate::gate::Gate;
 use crate::napi::{Callback, Js};
@@ -66,13 +68,20 @@ fn answer(connection: &Connection, request: Request, gate: &Gate, to: &Callback)
         to.call(vec!["columns".into(), Js::Text(describe(&columns))]);
         Ok(move |batch: Batch| {
             if !gate.pass() {
-                return Err("stopped by its reader".into());
+                return Err(stopped());
             }
             let event = batch_event(batch, &columns, request.form)?;
             to.call(event);
             Ok(())
         })
     })
+}
+
+/// How a query ends once its reader has stopped it: as the run does when it sees that first
+/// ([`NativeError::Cancelled`]), so that one stop has one failure, whichever thread meets it. It
+/// is no fault of WCOL's, and the same query may be run again.
+fn stopped() -> WcolError {
+    NativeError::Cancelled.into()
 }
 
 /// A batch's event: its count of rows, then each of `columns`' values in `form`.
@@ -87,7 +96,7 @@ fn batch_event(batch: Batch, columns: &[Column], form: Form) -> WcolResult<Vec<J
 
 #[cfg(test)]
 mod tests {
-    use wcol_data::error::{ErrorClass, WcolError};
+    use wcol_data::error::ErrorClass;
     use wcol_data::{IntVec, OwnedColumn, OwnedData};
     use wcol_plan::plan::ResultType;
 
@@ -147,8 +156,11 @@ mod tests {
             assert_eq!(event, ["failed", code, "why"]);
         }
         // A failure that says no more than its message is WCOL's own.
-        let event: Vec<String> = texts(last(Err("stopped by its reader".into())));
-        assert_eq!(event, ["failed", "WCOL_BUG", "stopped by its reader"]);
+        let event: Vec<String> = texts(last(Err("why".into())));
+        assert_eq!(event, ["failed", "WCOL_BUG", "why"]);
+        // A reader that stops its query is no fault of WCOL's.
+        let event: Vec<String> = texts(last(Err(stopped())));
+        assert_eq!(event, ["failed", "WCOL_RETRYABLE", "cancelled"]);
     }
 
     fn integers(values: Vec<i64>) -> OwnedColumn {

@@ -21,6 +21,7 @@ use jobs::{
 use wcol::native_job::run_job;
 use wcol::run_native::{check_budget, run_native, Executor, NativeError, Order, Source, Threads};
 use wcol_data::error::ErrorClass;
+use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::stream_pool::{
     PoolPorts, ReadAt, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS,
 };
@@ -1078,14 +1079,16 @@ fn full_hits_distinct_exchange_keys() {
     ));
 }
 
-/// A pick graph's root frames of ten rows of `row_id_column`, one in each of ten row groups
-/// spread over the full hits file.
-fn ten_picks(row_id_column: u32) -> Vec<u8> {
-    picks(row_id_column, |index| index * 20)
+/// A step's root frames of ten rows, one in each of ten row groups spread over the full hits
+/// file ([`picks`]).
+fn ten_picks(columns: &[ResultColumn]) -> Vec<u8> {
+    picks(columns, |index| index * 20)
 }
 
-/// Ten picked rows, the `index`th in row group `row_group(index)`.
-fn picks(row_id_column: u32, row_group: impl Fn(u32) -> u32) -> Vec<u8> {
+/// Ten picked rows, the `index`th in row group `row_group(index)`: each of `columns`, the
+/// step's, holds the rows' ids. A late read's pick prints them alone; a fingerprint query's
+/// groups print their counts before them, which no two share here.
+fn picks(columns: &[ResultColumn], row_group: impl Fn(u32) -> u32) -> Vec<u8> {
     use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
     use wcol_exec::program::row_id::{row_id, RowPosition};
     let ids: Vec<i64> = (0..10u32)
@@ -1101,7 +1104,9 @@ fn picks(row_id_column: u32, row_group: impl Fn(u32) -> u32) -> Vec<u8> {
         })
         .collect();
     let mut batch = OwnedWcolBatch::empty();
-    batch.push_i64_column(row_id_column, ids.clone(), vec![1; ids.len()]);
+    for column in columns {
+        batch.push_i64_column(column.column, ids.clone(), vec![1; ids.len()]);
+    }
     batch.set_row_count(ids.len()).unwrap();
     let mut egress = RowBatchWcsEgress::new();
     egress.push_batch(batch).unwrap();
@@ -1109,16 +1114,11 @@ fn picks(row_id_column: u32, row_group: impl Fn(u32) -> u32) -> Vec<u8> {
     egress.drain_to_vec().unwrap()
 }
 
-/// Every ClickBench query plans within 256 MiB on four threads on the full hits footer: the
-/// host's budget in the job body (`memoryBytes`) sizes the reducers and scans, so every task's
-/// floor and the host's structures fit it at once. Q23's read-back is planned from ten picks.
-#[test]
-#[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
-fn full_hits_plans_within_256_mib() {
-    use std::sync::Arc;
-    use wcol::native_job::{json_job as native_job, plan, NativeTable};
+/// Each ClickBench query, by its label, as the native host's request over the full hits
+/// footer on four threads, within `memory` bytes if any.
+fn full_hits_requests(memory: Option<u64>) -> Vec<(String, PlanRequest)> {
+    use wcol::native_job::{json_job as native_job, NativeTable};
     use wcol_plan::plan::job::PlannerHints;
-    const MEMORY: u64 = 256 << 20;
     let footer = Arc::new(full_hits_footer());
     let tsv = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/clickbench-queries.tsv"),
@@ -1128,33 +1128,43 @@ fn full_hits_plans_within_256_mib() {
         let number = label.strip_prefix('Q').and_then(|n| n.parse::<u32>().ok());
         number.is_some_and(|n| n < 43)
     };
-    let mut planned = 0;
-    for (label, sql) in tsv.lines().filter_map(|line| line.split_once('\t')) {
-        if !clickbench(label) {
-            continue;
-        }
+    let queries = tsv.lines().filter_map(|line| line.split_once('\t'));
+    let requests = queries.filter(|(label, _)| clickbench(label));
+    let requests = requests.map(|(label, sql)| {
         let sql = sql.trim().trim_end_matches(';');
-        let job = native_job(
-            &[NativeTable::one("hits")],
-            sql,
-            100_000,
-            PlannerHints::native(Some(MEMORY)),
-        );
+        let hints = PlannerHints::native(memory);
         let request = PlanRequest {
             max_nodes: 4,
             batch_rows: 32_768,
-            job,
+            job: native_job(&[NativeTable::one("hits")], sql, 100_000, hints),
             files: vec![TableFile::Parquet(Arc::clone(&footer))],
             iceberg: Vec::new(),
             append: None,
             min_bytes_per_node: None,
             hash_reducers: None,
         };
-        let graphs = match plan(&request).unwrap_or_else(|err| panic!("{label}: {err}")) {
+        (label.to_string(), request)
+    });
+    requests.collect()
+}
+
+/// Every ClickBench query plans within 256 MiB on four threads on the full hits footer: the
+/// host's budget in the job body (`memoryBytes`) sizes the reducers and scans, so every task's
+/// floor and the host's structures fit it at once. A step's next graph, Q23's read-back or a
+/// fingerprint query's, is planned from ten picks.
+#[test]
+#[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
+fn full_hits_plans_within_256_mib() {
+    use wcol::native_job::plan;
+    const MEMORY: u64 = 256 << 20;
+    let requests = full_hits_requests(Some(MEMORY));
+    assert_eq!(requests.len(), 43);
+    for (label, request) in &requests {
+        let graphs = match plan(request).unwrap_or_else(|err| panic!("{label}: {err}")) {
             JobPlan::Json { exec, .. } => vec![exec],
             JobPlan::StepJson { exec, columns, .. } => {
-                let picked = ten_picks(columns[0].column);
-                let Ok(JobPlan::Json { exec: read, .. }) = plan_next(&request, &[&picked]) else {
+                let picked = ten_picks(&columns);
+                let Ok(JobPlan::Json { exec: read, .. }) = plan_next(request, &[&picked]) else {
                     panic!("{label}: the read-back is not the job's last graph");
                 };
                 vec![exec, read]
@@ -1168,9 +1178,24 @@ fn full_hits_plans_within_256_mib() {
             check_budget(exec, Threads::new(4), MEMORY)
                 .unwrap_or_else(|err| panic!("{label}: {err}"));
         }
-        planned += 1;
     }
-    assert_eq!(planned, 43);
+}
+
+/// Of ClickBench's counts of a text key's most counted groups, those that read every row of
+/// full hits run in steps, by fingerprint: Q12, Q33 and Q34 (Q23's step reads its rows late).
+/// Q36 and Q37 read the 1.4 million rows of the row groups their filter leaves, too few to
+/// repay a second graph, which cost them 4 to 11 ms.
+#[test]
+#[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
+fn full_hits_groups_by_fingerprint_where_it_reads_many_rows() {
+    use wcol::native_job::plan;
+    let requests = full_hits_requests(None);
+    let steps = requests
+        .iter()
+        .filter(|(_, request)| matches!(plan(request), Ok(JobPlan::StepJson { .. })));
+    let mut steps: Vec<&str> = steps.map(|(label, _)| label.as_str()).collect();
+    steps.sort_unstable();
+    assert_eq!(steps, ["Q12", "Q23", "Q33", "Q34"]);
 }
 
 /// Q23's read-back plans each of its scans as if alone in the memory, as the host runs them in
@@ -1245,7 +1270,7 @@ fn q23_read_back(
     let Ok(JobPlan::StepJson { columns, .. }) = plan(&request) else {
         panic!("Q23 reads its rows late");
     };
-    let picked = picks(columns[0].column, row_group);
+    let picked = picks(&columns, row_group);
     let Ok(JobPlan::Json { exec, .. }) = plan_next(&request, &[&picked]) else {
         panic!("Q23's read-back is the job's last graph");
     };
@@ -1290,7 +1315,7 @@ fn full_hits_wide_topk_reads_rows_late() {
         );
     }
     // Ten winners in the largest row groups: each read-back scan stays near its budget.
-    let picked = ten_picks(row_id_column);
+    let picked = ten_picks(&columns);
     let (ExecutionPlan::Graph { tasks, edges, .. }, columns) = plan_late_read(
         &planned,
         &objects,
@@ -1727,7 +1752,6 @@ fn ordered_exports_sort_before_they_project_or_skip() {
 /// the query's rows, DuckDB's, once each, and a pool short of a port does not open.
 #[test]
 fn range_scans_send_each_row_to_one_range() {
-    use wcol_exec::program::result_columns::ResultColumn;
     use wcol_exec::tasks::scan::program::{RowSend, ScanOutput};
     let file = fixture();
     // The last query's rows all sort before the split, so its upper range gets nothing.

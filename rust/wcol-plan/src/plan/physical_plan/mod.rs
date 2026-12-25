@@ -92,6 +92,7 @@ pub(crate) use shape::{rows_kept, smallest_groups};
 pub use shape::{HashKeys, Merge, Shape, Sink, Writers};
 #[cfg(feature = "iceberg")]
 pub(crate) use units::no_row_can_pass;
+pub(crate) use units::rows_read;
 use units::*;
 use wcol_exec::program::compute::Computed;
 
@@ -281,9 +282,7 @@ fn place_units(
     let nodes = placed.as_slice();
     place(&mut units, nodes);
 
-    let source_rows = units
-        .iter()
-        .fold(0u64, |sum, unit| sum.saturating_add(unit.rows));
+    let source_rows = rows_of(&units);
     let (shape, estimated_group_bytes) =
         shape_after(logical, nodes.len(), source_rows, config, metadata)?;
     Ok(ScanPlan {

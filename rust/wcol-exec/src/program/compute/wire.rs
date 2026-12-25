@@ -27,6 +27,8 @@ const CONCAT: u8 = 12;
 const ROUND: u8 = 13;
 const DATE_PART: u8 = 14;
 const DATE_TRUNC: u8 = 15;
+const FINGERPRINT: u8 = 16;
+const FINGERPRINT_HIGH: u8 = 17;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;
@@ -209,6 +211,14 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             out.push(CHAR_LENGTH);
             push_var(out, u64::from(text));
         }
+        &ColumnExpr::Fingerprint { text } => {
+            out.push(FINGERPRINT);
+            push_var(out, u64::from(text));
+        }
+        &ColumnExpr::FingerprintHigh { low } => {
+            out.push(FINGERPRINT_HIGH);
+            push_var(out, u64::from(low));
+        }
         ColumnExpr::MapText { text, map } => {
             out.push(MAP_TEXT);
             push_var(out, u64::from(*text));
@@ -331,6 +341,12 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
         },
         CHAR_LENGTH => ColumnExpr::CharLength {
             text: read_var_u32(cur)?,
+        },
+        FINGERPRINT => ColumnExpr::Fingerprint {
+            text: read_var_u32(cur)?,
+        },
+        FINGERPRINT_HIGH => ColumnExpr::FingerprintHigh {
+            low: read_var_u32(cur)?,
         },
         MAP_TEXT => ColumnExpr::MapText {
             text: read_var_u32(cur)?,

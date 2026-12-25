@@ -3,7 +3,6 @@
  * queries over the sample file, on the Wasm that the browser and Cloudflare run.
  */
 
-import { isHashReducer } from "../../src/runtime/execution-graph.ts";
 import type { GraphPlan } from "../../src/runtime/coordinator/job-replay.ts";
 import { type GroupBytes, type JobPlan, planJob, readParquetFooter, resultJson } from "../../src/runtime/coordinator/plan-dispatch.ts";
 import { type GraphResult, rootBytes, runGraph } from "../../src/runtime/coordinator/run-graph.ts";
@@ -148,7 +147,7 @@ async function taskPlan(table: Table, sql: string): Promise<TaskPlan> {
     sql,
     rowGroups: rowGroups.map(({ rows }, at) => ({ rows, read: read.has(at) })),
     scans: scans.map((scan) => scan.work?.ownUnits ?? [...read]),
-    reducers: graph.tasks.filter((task) => isHashReducer(task.program)).length,
+    reducers: graph.tasks.filter((task) => task.kind === "reducer").length,
     bytes: scans.reduce((sum, scan) => sum + scan.fetchedBytes, 0),
     groups: plan.groupBytes!,
   };
@@ -224,7 +223,7 @@ export type Trace = { readonly sql: string; readonly groupBytes: number; readonl
 
 /** "Scan 1", "Scan 2", "Reducer 1" and so on, in the graph's order. */
 function taskNames(graph: GraphPlan): readonly string[] {
-  const roles = graph.tasks.map((task) => (task.id === graph.rootTaskId ? "Finaliser" : isHashReducer(task.program) ? "Reducer" : "Scan"));
+  const roles = graph.tasks.map((task) => (task.id === graph.rootTaskId ? "Finaliser" : task.kind === "reducer" ? "Reducer" : "Scan"));
   return roles.map((role, at) => (role === "Finaliser" ? role : `${role} ${roles.slice(0, at + 1).filter((each) => each === role).length}`));
 }
 

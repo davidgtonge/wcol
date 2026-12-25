@@ -30,6 +30,7 @@ pub(crate) enum ReduceAction {
 impl ReduceTask {
     /// Make one step of the reducer. A frame it sends is offered to `output`, which says
     /// whether it took it, encoded where it goes or its groups read where they lie.
+    #[inline]
     pub(crate) fn step(
         &mut self,
         output: impl FnOnce(&mut OutputFrame) -> WcolResult<bool>,
@@ -86,22 +87,21 @@ impl ReduceTask {
                     or_spill_rows: false,
                 });
             }
-            Action::Finished => {
-                self.finished = true;
-                return Ok(ReduceAction::Finished);
-            }
+            Action::Finished => self.finished = true,
             Action::Failed(e) => return Err(failure(e)),
         }
         Ok(ReduceAction::Progress)
     }
 
     /// Input `port`'s lent buffer back, once the reducer has read every whole frame in it.
+    #[inline]
     pub(crate) fn reclaim(&mut self, port: usize) -> Option<Box<[u8]>> {
         input_reclaim(&mut self.reducer, port)
     }
 
     /// Lend input `port`'s stream its next `len` bytes, from `origin`, at the start of `buf`:
     /// the reducer reads their frames where they lie.
+    #[inline]
     pub(crate) fn lend(
         &mut self,
         port: usize,
@@ -113,11 +113,13 @@ impl ReduceTask {
     }
 
     /// Input `port`'s stream has ended.
+    #[inline]
     pub(crate) fn end(&mut self, port: usize) {
         self.next = Event::InputEnded { stream: port };
     }
 
     /// Input `port`'s producer never opened its stream: it sent this reducer nothing.
+    #[inline]
     pub(crate) fn absent(&mut self, port: usize) {
         self.next = Event::InputAbsent { stream: port };
     }

@@ -20,13 +20,10 @@ pub(super) fn step_ports(
     let out = &mut outputs[0];
     // The reducer waits on the host, so the frames it has written go when the step ends.
     step_until(max_work, error, || {
-        if task.finished {
-            return Ok(false);
-        }
         match task.step(|frame| to_port(out, frame))? {
-            ReduceAction::Progress | ReduceAction::Finished => Ok(true),
+            ReduceAction::Progress => Ok(true),
             ReduceAction::Input => feed(inputs, task),
-            ReduceAction::Output | ReduceAction::Host => Ok(false),
+            ReduceAction::Output | ReduceAction::Host | ReduceAction::Finished => Ok(false),
         }
     })
 }

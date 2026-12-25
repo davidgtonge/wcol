@@ -8,16 +8,15 @@ use super::StreamPoolSession;
 use crate::tasks::finalise::Input;
 use crate::tasks::reduce::ReduceTask;
 use crate::tasks::row_spill::RowSpill;
-use crate::transport::runs::Spill;
 use crate::transport::spill::{SPILL_OP_GROW, SPILL_OP_RUN_READ};
 
-/// What a task waits on its host for. A growth comes before a run operation, in every task
-/// that may wait on both.
-pub(super) enum Wait<'a> {
+/// Where what a task waits on its host for lies. A growth comes before a run operation, in
+/// every task that may wait on both.
+enum Wait<'a> {
     /// A growth, encoded: a scan's, a join's, a row finaliser's, or a merge's that sorts.
     Grow(&'a [u8]),
-    /// An operation of a reducer's spill, its own growth among them: a reducer's, or a merging
-    /// finaliser's.
+    /// A reducer, whose spill holds its operation, its own growth among them, or none (op 0):
+    /// a reducer's, or a merging finaliser's.
     Reducer(&'a ReduceTask),
     /// A run operation of the spill of a task that keeps rows: a row finaliser's or a join's.
     Rows(&'a RowSpill),
@@ -31,31 +30,20 @@ enum Reads<'a> {
 }
 
 impl<'a> Wait<'a> {
-    fn of_reducer(task: &'a ReduceTask) -> Option<Self> {
-        (task.spill.op_code() != 0).then_some(Wait::Reducer(task))
-    }
-
+    #[inline]
     fn of_rows(growth: Option<&'a [u8]>, spilling: Option<&'a RowSpill>) -> Option<Self> {
         growth.map(Wait::Grow).or(spilling.map(Wait::Rows))
-    }
-
-    /// The operation's host spill plan.
-    fn runs(&self) -> Option<&'a Spill> {
-        match *self {
-            Wait::Grow(_) => None,
-            Wait::Reducer(task) => Some(&task.spill),
-            Wait::Rows(rows) => Some(rows.host()),
-        }
     }
 }
 
 impl Driver {
-    /// What the task waits on its host for, if anything.
-    pub(super) fn wait(&self) -> Option<Wait<'_>> {
+    /// Where what the task waits on its host for lies, if it may wait.
+    #[inline]
+    fn wait(&self) -> Option<Wait<'_>> {
         match self {
-            Driver::Reduce(task) => Wait::of_reducer(task),
+            Driver::Reduce(task) => Some(Wait::Reducer(task)),
             Driver::Finalise(f) => match &f.input {
-                Input::Merge(m) => (m.growth().map(Wait::Grow)).or(Wait::of_reducer(&m.reduce)),
+                Input::Merge(m) => Some(m.growth().map_or(Wait::Reducer(&m.reduce), Wait::Grow)),
                 Input::Rows(rows) => Wait::of_rows(rows.growth(), rows.spilling()),
                 Input::Stream(_) => None,
             },
@@ -89,7 +77,8 @@ impl StreamPoolSession {
         match self.driver.wait() {
             None => 0,
             Some(Wait::Grow(_)) => SPILL_OP_GROW,
-            Some(wait) => wait.runs().map_or(0, Spill::op_code),
+            Some(Wait::Reducer(task)) => task.spill.op_code(),
+            Some(Wait::Rows(rows)) => rows.host().op_code(),
         }
     }
 
@@ -97,7 +86,8 @@ impl StreamPoolSession {
         match self.driver.wait() {
             None => &[],
             Some(Wait::Grow(plan)) => plan,
-            Some(wait) => wait.runs().map_or(&[], Spill::plan),
+            Some(Wait::Reducer(task)) => task.spill.plan(),
+            Some(Wait::Rows(rows)) => rows.host().plan(),
         }
     }
 

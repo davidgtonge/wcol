@@ -1,5 +1,7 @@
+use super::wire::SCAN_WIRE_VERSION;
 use super::*;
 use crate::program::stream_program::plan_operator;
+use crate::program::stream_program::OP_SCAN;
 use crate::program::types::{AggKind, KeyOrder, SortTarget};
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use wcol_data::catalog::Logical;

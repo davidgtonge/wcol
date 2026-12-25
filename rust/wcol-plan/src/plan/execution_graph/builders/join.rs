@@ -12,19 +12,19 @@ fn join_slots(joined: &mut [ExecutionTask], edges: &[ExecutionEdge], side_scans:
     let joins: Vec<u32> = (joined.iter().filter(|task| join(task)))
         .map(|task| task.id)
         .collect();
-    let whole = edges.iter().all(|edge| edge.partition == WHOLE_STREAM);
+    let whole = edges.iter().all(|edge| edge.stream == EdgeStream::Whole);
     if joins.len() == 1 && side_scans == 2 && whole {
-        (joined.iter_mut()).for_each(|task| task.slot = COORDINATOR_SLOT);
+        (joined.iter_mut()).for_each(|task| task.slot = SlotId::Coordinator);
         return true;
     }
     for task in joined {
         let gathers = |edge: &ExecutionEdge| {
-            edge.to == task.id && edge.partition == WHOLE_STREAM && joins.contains(&edge.from)
+            edge.to == task.id && edge.stream == EdgeStream::Whole && joins.contains(&edge.from)
         };
         if edges.iter().any(gathers) {
-            task.slot = COORDINATOR_SLOT;
-        } else if task.slot == COORDINATOR_SLOT && joins == [task.id] {
-            task.slot = SlotId(0);
+            task.slot = SlotId::Coordinator;
+        } else if task.slot == SlotId::Coordinator && joins == [task.id] {
+            task.slot = SlotId::Node(0);
         }
     }
     false
@@ -60,9 +60,11 @@ pub(crate) fn build_join_graph(
     check_stream_pool_layout(0, joins.clone().count() as u32, "join side scan")?;
     check_stream_pool_layout(scan_count, 1, "join task")?;
     // Each scan on a slot of its own, after the graph's, or beside the lone join they feed.
-    let used = (joined.iter().map(|task| task.slot))
-        .filter(|&slot| slot != COORDINATOR_SLOT)
-        .map(|slot| slot.0 + 1)
+    let used = (joined.iter())
+        .filter_map(|task| match task.slot {
+            SlotId::Node(node) => Some(node + 1),
+            SlotId::Coordinator => None,
+        })
         .max()
         .unwrap_or(0);
     let scan_slots = match colocated {
@@ -71,7 +73,7 @@ pub(crate) fn build_join_graph(
     };
     let mut tasks = scan_tasks(scans.into_iter().flatten().collect(), scan_slots);
     for (task, slot) in tasks.iter_mut().zip(used..).filter(|_| !colocated) {
-        task.slot = SlotId(slot);
+        task.slot = SlotId::Node(slot);
     }
     let mut edges = partition_edges(&tasks, joins, config);
     let slots: Vec<SlotId> = joined.iter().map(|task| task.slot).collect();

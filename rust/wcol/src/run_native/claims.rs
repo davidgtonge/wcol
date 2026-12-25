@@ -61,7 +61,7 @@ mod tests {
     fn scan(id: u32, source: u16, own_units: &[u32]) -> ExecutionTask {
         ExecutionTask {
             id,
-            slot: SlotId(id),
+            slot: SlotId::Node(id),
             program: TaskProgram::Finaliser(row_root_program(0, Vec::new())),
             request_count: 0,
             fetched_bytes: 0,

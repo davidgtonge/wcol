@@ -5,7 +5,7 @@ use std::sync::Arc;
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::finalise::FinaliseInput;
 use wcol_parquet::{open_plan, plan_footer, Plan};
-use wcol_plan::plan::execution_graph::{ExecutionPlan, RootOutputKind, WHOLE_STREAM};
+use wcol_plan::plan::execution_graph::{EdgeStream, ExecutionPlan, RootOutputKind};
 use wcol_plan::plan::job::{
     ExportTo, Job, JobRequest, NamedObject, ObjectLocation, PlannerHints, TableLocation,
 };
@@ -86,7 +86,7 @@ fn hash_parquet_without_order_by_emits_export_shards() {
     for reducer in &reducers {
         let exports: Vec<u32> = edges
             .iter()
-            .filter(|edge| edge.from == *reducer && edge.partition == WHOLE_STREAM)
+            .filter(|edge| edge.from == *reducer && edge.stream == EdgeStream::Whole)
             .map(|edge| edge.to)
             .collect();
         assert_eq!(exports.len(), 1, "reducer {reducer} feeds one shard export");

@@ -36,7 +36,7 @@ pub(super) fn scan_tasks(programs: Vec<NodeProgram>, slots: ScanSlots) -> Vec<Ex
         .map(|(index, node)| ExecutionTask {
             id: index as u32,
             slot: match slots {
-                ScanSlots::Coordinator => COORDINATOR_SLOT,
+                ScanSlots::Coordinator => SlotId::Coordinator,
                 ScanSlots::Nodes => worker_slot(node.node),
             },
             program: TaskProgram::Scan(node.program),
@@ -47,18 +47,18 @@ pub(super) fn scan_tasks(programs: Vec<NodeProgram>, slots: ScanSlots) -> Vec<Ex
         .collect()
 }
 
-/// The edge from `from` to `to` carrying `partition`, over what their slots say.
+/// The edge from `from` to `to` carrying `stream`, over what their slots say.
 pub(super) fn edge(
     from: &ExecutionTask,
     to: &ExecutionTask,
-    partition: u32,
+    stream: EdgeStream,
     config: &PhysicalPlannerConfig,
 ) -> ExecutionEdge {
     ExecutionEdge {
         from: from.id,
         to: to.id,
         transport: edge_transport(from.slot, to.slot, config),
-        partition,
+        stream,
     }
 }
 
@@ -70,7 +70,8 @@ pub(super) fn partition_edges<'a>(
 ) -> Vec<ExecutionEdge> {
     let to_each = |scan| {
         let consumers = (0..).zip(consumers.clone());
-        consumers.map(move |(partition, to)| edge(scan, to, partition, config))
+        consumers
+            .map(move |(partition, to)| edge(scan, to, EdgeStream::Partition(partition), config))
     };
     scans.iter().flat_map(to_each).collect()
 }
@@ -96,7 +97,7 @@ pub(super) fn whole_streams(
     config: &PhysicalPlannerConfig,
 ) -> Vec<ExecutionEdge> {
     (producers.iter())
-        .map(|task| edge(task, root, WHOLE_STREAM, config))
+        .map(|task| edge(task, root, EdgeStream::Whole, config))
         .collect()
 }
 
@@ -261,13 +262,13 @@ pub(crate) fn build_hash_window_graph(
     for partition in 0..partitions {
         tasks.push(ExecutionTask::fed_by_edges(
             scan_count + partition,
-            SlotId(last_scan + 1 + partition),
+            SlotId::Node(last_scan + 1 + partition),
             // One input port per scan: each scan's stream stays its own (AGENTS.md, 6).
             TaskProgram::Finaliser(row_root_program(scan_count, window.clone())),
         ));
     }
     let program = TaskProgram::Finaliser(row_root_program(partitions, root));
-    let root = ExecutionTask::fed_by_edges(scan_count + partitions, COORDINATOR_SLOT, program);
+    let root = ExecutionTask::fed_by_edges(scan_count + partitions, SlotId::Coordinator, program);
     let (scans, windows) = tasks.split_at(scan_count as usize);
     let mut edges = partition_edges(scans, windows.iter(), config);
     edges.extend(whole_streams(windows, &root, config));
@@ -294,7 +295,7 @@ pub(crate) fn build_range_sort_graph(
     for partition in 0..partitions {
         tasks.push(ExecutionTask::fed_by_edges(
             scan_count + partition,
-            SlotId(last_scan + 1 + partition),
+            SlotId::Node(last_scan + 1 + partition),
             // One input port per scan: each scan's stream stays its own (AGENTS.md, 6).
             TaskProgram::Finaliser(row_root_program(scan_count, steps.clone())),
         ));

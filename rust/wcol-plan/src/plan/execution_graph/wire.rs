@@ -42,7 +42,7 @@ pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
             output,
             finalizer,
         } => {
-            let partitioned = edges.iter().any(|edge| edge.partition != WHOLE_STREAM);
+            let partitioned = edges.iter().any(|edge| edge.stream != EdgeStream::Whole);
             let use_v3 = output.is_some() || !matches!(finalizer, OutputFinalizer::None);
             let mut out = Vec::new();
             out.push(if use_v3 {
@@ -55,7 +55,7 @@ pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
             out.extend_from_slice(&(tasks.len() as u32).to_le_bytes());
             for task in tasks {
                 out.extend_from_slice(&task.id.to_le_bytes());
-                out.extend_from_slice(&task.slot.0.to_le_bytes());
+                out.extend_from_slice(&task.slot.wire().to_le_bytes());
                 out.extend_from_slice(&task.request_count.to_le_bytes());
                 out.extend_from_slice(&task.fetched_bytes.to_le_bytes());
                 let program = task.program.encode();
@@ -79,7 +79,7 @@ pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
                 out.extend_from_slice(&edge.to.to_le_bytes());
                 out.push(edge.transport.wire_byte());
                 if partitioned || use_v3 {
-                    out.extend_from_slice(&edge.partition.to_le_bytes());
+                    out.extend_from_slice(&edge.stream.wire().to_le_bytes());
                 }
             }
             out.extend_from_slice(&root_task_id.to_le_bytes());

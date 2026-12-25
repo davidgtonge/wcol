@@ -127,7 +127,7 @@ fn aggregate_graph_ends_in_a_finalizer_on_coordinator_slot() {
     assert_eq!(root_output, RootOutputKind::Rows);
     assert_eq!(edges.len(), tasks.len() - 1);
     assert_eq!(root_task_id, tasks.len() as u32 - 1);
-    assert_eq!(tasks[root_task_id as usize].slot, COORDINATOR_SLOT);
+    assert_eq!(tasks[root_task_id as usize].slot, SlotId::Coordinator);
     let root = tasks[root_task_id as usize].program.encode();
     assert_eq!(root[..6], [PROGRAM_TAG, 1, 0, 0, 0, OP_FINALISE]);
     for edge in &edges {
@@ -137,7 +137,7 @@ fn aggregate_graph_ends_in_a_finalizer_on_coordinator_slot() {
     assert!(edges
         .iter()
         .all(|edge| edge.transport == EdgeTransport::Colocated));
-    assert!(tasks.iter().all(|task| task.slot == COORDINATOR_SLOT));
+    assert!(tasks.iter().all(|task| task.slot == SlotId::Coordinator));
 }
 
 #[test]
@@ -165,8 +165,8 @@ fn several_nodes_use_do_rpc() {
     assert!(edges
         .iter()
         .all(|edge| edge.transport == EdgeTransport::DoRpcWcs));
-    assert_eq!(tasks[0].slot.0, 0);
-    assert_eq!(tasks[1].slot.0, 1);
+    assert_eq!(tasks[0].slot, SlotId::Node(0));
+    assert_eq!(tasks[1].slot, SlotId::Node(1));
 }
 
 #[test]
@@ -186,7 +186,7 @@ fn one_node_aggregate_is_colocated_on_the_coordinator() {
         panic!("expected a scan graph");
     };
     assert!(tasks.len() >= 2);
-    assert!(tasks.iter().all(|task| task.slot == COORDINATOR_SLOT));
+    assert!(tasks.iter().all(|task| task.slot == SlotId::Coordinator));
     assert!(edges
         .iter()
         .all(|edge| edge.transport == EdgeTransport::Colocated));
@@ -232,7 +232,7 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
         from: sends_on,
         to: u32::MAX - 1,
         transport: EdgeTransport::Colocated,
-        partition: WHOLE_STREAM,
+        stream: EdgeStream::Whole,
     });
     assert_eq!(
         parquet_export_shard_task_ids(&tasks, &edges),
@@ -301,8 +301,11 @@ fn a_partitioned_window_runs_on_window_tasks_then_one_root() {
         .any(|step| matches!(step, CoordinatorStep::Window(_))));
     let (into_root, into_windows): (Vec<_>, Vec<_>) =
         edges.iter().partition(|edge| edge.to == root_task_id);
-    assert!(into_root.iter().all(|edge| edge.partition == WHOLE_STREAM));
-    assert!(into_windows.iter().all(|edge| edge.partition < 4));
+    assert!(into_root
+        .iter()
+        .all(|edge| edge.stream == EdgeStream::Whole));
+    let window = |edge: &&ExecutionEdge| matches!(edge.stream, EdgeStream::Partition(0..4));
+    assert!(into_windows.iter().all(window));
 }
 
 #[test]
@@ -314,8 +317,8 @@ fn host_stream_cap_is_128() {
 
 #[test]
 fn same_slot_uses_in_process_transport() {
-    let from = SlotId(1);
-    let to = SlotId(1);
+    let from = SlotId::Node(1);
+    let to = SlotId::Node(1);
     assert_eq!(
         edge_transport(from, to, &PhysicalPlannerConfig::default()),
         EdgeTransport::InProcess
@@ -336,9 +339,12 @@ fn cross_slot_edges_take_the_configs_transport() {
             cross_slot,
             ..PhysicalPlannerConfig::default()
         };
-        assert_eq!(edge_transport(SlotId(0), SlotId(1), &config), transport);
         assert_eq!(
-            edge_transport(SlotId(1), SlotId(1), &config),
+            edge_transport(SlotId::Node(0), SlotId::Node(1), &config),
+            transport
+        );
+        assert_eq!(
+            edge_transport(SlotId::Node(1), SlotId::Node(1), &config),
             EdgeTransport::InProcess
         );
         assert_eq!(transport.wire_byte(), byte);
@@ -585,7 +591,7 @@ fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
     assert_eq!(reducers, 4);
     let scan_to_reducer = edges
         .iter()
-        .filter(|edge| edge.partition != WHOLE_STREAM)
+        .filter(|edge| edge.stream != EdgeStream::Whole)
         .count();
     assert_eq!(scan_to_reducer, scans * 4);
     assert_eq!(finaliser.producer_count, 4);
@@ -1417,4 +1423,15 @@ fn a_work_group_packs_its_set_above_its_source() {
     assert_eq!(WorkGroup::of(3).packed(), 3);
     let group = WorkGroup { set: 2, source: 7 };
     assert_eq!(group.packed(), (2 << 16) | 7);
+}
+
+/// The wire keeps `u32::MAX` for the coordinator's slot and for a whole stream, and a slot
+/// orders as its wire number does.
+#[test]
+fn the_coordinators_slot_and_a_whole_stream_keep_their_wire_numbers() {
+    assert_eq!(SlotId::Coordinator.wire(), u32::MAX);
+    assert_eq!(SlotId::Node(3).wire(), 3);
+    assert!(SlotId::Node(u32::MAX - 1) < SlotId::Coordinator);
+    assert_eq!(EdgeStream::Whole.wire(), u32::MAX);
+    assert_eq!(EdgeStream::Partition(2).wire(), 2);
 }

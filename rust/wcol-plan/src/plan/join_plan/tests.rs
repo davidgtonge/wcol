@@ -3,7 +3,7 @@ use std::sync::Arc;
 use wcol_data::error::ErrorClass;
 
 use super::*;
-use crate::plan::execution_graph::{EdgeTransport, ExecutionTask, TaskProgram, COORDINATOR_SLOT};
+use crate::plan::execution_graph::{EdgeStream, EdgeTransport, ExecutionTask, SlotId, TaskProgram};
 use crate::plan::physical_plan::{CrossSlot, HashAggregateConfig, ROWS_PER_REDUCER};
 use crate::plan::query_dispatch::parse_sql;
 use crate::plan::sql_parser::{inline, Names};
@@ -91,7 +91,10 @@ fn each_side_scan_sends_each_join_task_its_partition() {
         assert_eq!(partitions as usize, joins.len());
         for (partition, (join, _)) in joins.iter().enumerate() {
             let edge = edges.iter().find(|e| e.from == scan.id && e.to == join.id);
-            assert_eq!(edge.map(|e| e.partition), Some(partition as u32));
+            assert_eq!(
+                edge.map(|e| e.stream),
+                Some(EdgeStream::Partition(partition as u32))
+            );
         }
     }
     // The sides' scans feed the join's tasks alone.
@@ -247,13 +250,13 @@ fn workers_run_a_join_on_the_coordinator_or_on_nodes_of_its_own() {
         for edge in edges {
             let same = slot_of(edge.from) == slot_of(edge.to);
             assert_eq!(edge.transport == EdgeTransport::InProcess, same);
-            let whole = edge.partition == u32::MAX;
-            assert!(whole || same || slot_of(edge.to) != COORDINATOR_SLOT);
+            let whole = edge.stream == EdgeStream::Whole;
+            assert!(whole || same || slot_of(edge.to) != SlotId::Coordinator);
         }
         tasks.iter().map(|task| task.slot).collect::<Vec<_>>()
     };
     let small = slots(&plan(SELF_JOIN, tiny(), CrossSlot::DoRpcWcs).unwrap());
-    assert!(small.iter().all(|&slot| slot == COORDINATOR_SLOT));
+    assert!(small.iter().all(|&slot| slot == SlotId::Coordinator));
 
     let sql = "SELECT a.n, COUNT(*) FROM hits a JOIN hits b ON a.n = b.n GROUP BY a.n";
     for (nodes, sql) in [(128, SELF_JOIN), (128, sql)] {
@@ -261,12 +264,12 @@ fn workers_run_a_join_on_the_coordinator_or_on_nodes_of_its_own() {
         assert!(joins(&exec).len() > 1);
         let mut slots = slots(&exec);
         let root = slots.pop();
-        assert_eq!(root, Some(COORDINATOR_SLOT));
+        assert_eq!(root, Some(SlotId::Coordinator));
         let tasks = slots.len();
-        slots.sort_unstable_by_key(|slot| slot.0);
+        slots.sort_unstable();
         slots.dedup();
         assert_eq!(slots.len(), tasks);
-        assert!(!slots.contains(&COORDINATOR_SLOT));
+        assert!(!slots.contains(&SlotId::Coordinator));
     }
 }
 

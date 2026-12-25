@@ -61,7 +61,7 @@ fn add_reducers(
     for partition in partitions {
         tasks.push(ExecutionTask::fed_by_edges(
             tasks.len() as u32,
-            SlotId(slot + partition),
+            SlotId::Node(slot + partition),
             hash_reducer_program(reducer, partition),
         ));
     }
@@ -287,7 +287,7 @@ impl HashGraph<'_> {
         let mut edges = partition_edges(scans, fed, self.config);
         let (read, folding) = reducers.split_at(self.layout.outputs() as usize);
         for (reducer, joining) in folding.iter().zip(read.iter().cycle()) {
-            edges.push(edge(reducer, joining, WHOLE_STREAM, self.config));
+            edges.push(edge(reducer, joining, EdgeStream::Whole, self.config));
         }
         edges
     }
@@ -325,13 +325,13 @@ impl HashGraph<'_> {
         let export_base = tasks.len() as u32;
         for partition in 0..self.layout.outputs() {
             let program = self.finaliser(1, FinaliseInput::Stream, steps.clone())?;
-            let (id, slot) = (export_base + partition, SlotId(slot + partition));
+            let (id, slot) = (export_base + partition, SlotId::Node(slot + partition));
             tasks.push(ExecutionTask::fed_by_edges(id, slot, program));
             edges.push(ExecutionEdge {
                 from: self.scans + partition,
                 to: id,
                 transport: EdgeTransport::Colocated,
-                partition: WHOLE_STREAM,
+                stream: EdgeStream::Whole,
             });
         }
         let root_output = sink_output(self.merge.sink);
@@ -353,7 +353,7 @@ impl HashGraph<'_> {
             having: (self.merge.aggregate.bound()).filter(|_| !self.layout.whole),
         };
         let program = self.finaliser(outputs, input, steps)?;
-        let root = ExecutionTask::fed_by_edges(tasks.len() as u32, COORDINATOR_SLOT, program);
+        let root = ExecutionTask::fed_by_edges(tasks.len() as u32, SlotId::Coordinator, program);
         let read = &tasks[self.scans as usize..][..outputs as usize];
         edges.extend(whole_streams(read, &root, self.config));
         let root_id = root.id;

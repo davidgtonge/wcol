@@ -276,7 +276,7 @@ pub fn alone(
     let graph = |error: String| NativeError::Graph(error);
     let task = ExecutionTask {
         id: 0,
-        slot: SlotId(0),
+        slot: SlotId::Node(0),
         program: decode_task_program(program).map_err(|err| graph(err.to_string()))?,
         request_count: 0,
         fetched_bytes: 0,

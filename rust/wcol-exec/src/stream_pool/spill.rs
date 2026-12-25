@@ -6,8 +6,9 @@ use wcol_data::error::{WcolError, WcolResult};
 use super::driver::Driver;
 use super::StreamPoolSession;
 use crate::tasks::finalise::Input;
-use crate::tasks::reduce::{ReduceTask, Spill};
+use crate::tasks::reduce::ReduceTask;
 use crate::tasks::row_spill::RowSpill;
+use crate::transport::runs::Spill;
 use crate::transport::spill::{SPILL_OP_GROW, SPILL_OP_RUN_READ};
 
 /// What a task waits on its host for. A growth comes before a run operation, in every task

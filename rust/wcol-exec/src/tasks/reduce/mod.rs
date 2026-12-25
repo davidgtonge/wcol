@@ -6,7 +6,6 @@
 mod config;
 pub mod frames;
 pub mod program;
-mod spill;
 mod step;
 
 pub use config::{
@@ -14,7 +13,6 @@ pub use config::{
     Unsupported,
 };
 pub(crate) use config::{sized_config, Output};
-pub(crate) use spill::{Next, Spill};
 pub(crate) use step::ReduceAction;
 /// The reducer's config, which [`config`] gives and [`share_target`] sizes, and why one is
 /// refused.
@@ -28,6 +26,7 @@ use crate::program::stream_program::{plan_header, PlanCursor, OP_HASH_REDUCER};
 use crate::tasks::reduce::program::{
     decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram, SpillTarget,
 };
+use crate::transport::runs::{Next, Spill};
 use crate::transport::spill::{reducer_spill_session, RunParts};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 

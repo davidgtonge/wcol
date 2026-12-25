@@ -27,7 +27,7 @@ use wcol_data::wcs_frame::WCS_MAX_FRAME;
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress};
 
 use crate::kernels::sort::GatheredRows;
-use crate::tasks::reduce::{Next, Spill};
+use crate::transport::runs::{Next, Spill};
 use crate::transport::spill::{RunParts, SPILL_OP_RUN_READ};
 
 /// The parts a spill makes: a digit of the hash each.

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use super::values::{FloatValues, IntValues};
+use crate::error::{ErrorClass, WcolError, WcolResult};
 
 /// A dictionary's entries as their Parquet page holds them, which dictionary ids index:
 /// numbers little-endian at their type's width, booleans a byte each (0 or 1), and byte
@@ -105,12 +106,10 @@ impl<'a> Entries<'a> {
     }
 
     /// The entries at `ids`, in that order, as an owned copy.
-    pub fn subset(&self, ids: &[u32]) -> Result<DictEntries, String> {
+    pub fn subset(&self, ids: &[u32]) -> WcolResult<DictEntries> {
         let count = self.len();
         if let Some(bad) = ids.iter().find(|id| **id as usize >= count) {
-            return Err(format!(
-                "dictionary id {bad} out of range ({count} entries)"
-            ));
+            return Err(format!("dictionary id {bad} out of range ({count} entries)").into());
         }
         let fixed = |e: &[u8], width: usize| -> Arc<Vec<u8>> {
             let mut out = Vec::with_capacity(ids.len() * width);
@@ -271,7 +270,7 @@ impl DictionaryValues {
     }
 
     /// The entries at `ids`, in that order, under the same scope and column.
-    pub fn subset(&self, ids: &[u32]) -> Result<Self, String> {
+    pub fn subset(&self, ids: &[u32]) -> WcolResult<Self> {
         Ok(Self {
             scope: self.scope,
             column: self.column,
@@ -372,6 +371,14 @@ pub enum WcolColumn<'a> {
 /// least byte, not a search for a 0: that runs a vector of rows at a time.
 pub fn holds_null(nulls: &[u8]) -> bool {
     nulls.iter().fold(u8::MAX, |least, &n| least.min(n)) == 0
+}
+
+/// `len` bytes of a column's text as its last offset, its largest: if it fits, every one does.
+/// Text past the 4 GiB a `u32` offset reaches is WCOL's limit on valid rows, refused as a
+/// reducer refuses a value too long for it (`AggError::TooLong`): no invariant broke.
+#[inline]
+pub fn text_end(len: usize, what: &'static str) -> WcolResult<u32> {
+    u32::try_from(len).map_err(|_| WcolError::new(ErrorClass::Refused, what))
 }
 
 /// Row `row`'s bytes in a [`WcolColumn::Utf8`] column.

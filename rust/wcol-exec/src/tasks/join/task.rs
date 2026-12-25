@@ -73,10 +73,8 @@ pub struct JoinTask {
     /// Each side's columns, no rows, build, probe: its table's rows if no build row arrives,
     /// and what a FULL join's build rows of no match have NULL.
     no_rows: [OwnedWcolBatch; 2],
-    /// Probe batches decoded and not yet joined: those of the last slot read.
-    probes: VecDeque<OwnedWcolBatch>,
-    probe: Option<Probe>,
-    /// The batch lent to the output, which it may stop in and go on in.
+    /// The batch lent to the output, which it may stop in and go on in, whatever the stage: the
+    /// output may hold a part's last batch while the next part's rows are read.
     joined: Option<Joined>,
     build_hashes: RowHashes,
     probe_hashes: RowHashes,
@@ -87,7 +85,6 @@ pub struct JoinTask {
     /// What the rows it holds, its table and its spill may take, which grows as its host grants
     /// it.
     room: Room,
-    ended: bool,
     /// Room for a joined batch's column views, kept across batches.
     views: Vec<WcolColumn<'static>>,
 }
@@ -104,8 +101,19 @@ enum Stage {
     /// Holds them, plain: build rows until their table is built or they spill, and probe rows
     /// whose build rows spilled until they do.
     Holding(Held),
-    /// Joins them: they are probe rows, and this is their build rows' table.
-    Probing(Box<BuildTable>),
+    /// Joins them: they are probe rows.
+    Probing(Box<Probing>),
+    /// Every row is joined or sent: only the output's bytes are left to take.
+    Ended,
+}
+
+struct Probing {
+    /// The build rows' table.
+    table: BuildTable,
+    /// Probe batches decoded and not yet joined: those of the last slot read.
+    probes: VecDeque<OwnedWcolBatch>,
+    /// The batch being joined.
+    probe: Option<Probe>,
 }
 
 #[derive(Default)]
@@ -200,15 +208,12 @@ impl JoinTask {
             stage: Stage::Holding(Held::default()),
             spill: RowSpill::new(vec![build_key, probe_key], run_parts),
             no_rows: program.sides.each_ref().map(|side| no_rows(side, catalog)),
-            probes: VecDeque::new(),
-            probe: None,
             joined: None,
             computing,
             residual,
             filter,
             output,
             room: Room::new(BUILD_FLOOR_BYTES + row_spill::FLOOR_BYTES),
-            ended: false,
             views: Vec::new(),
         })
     }
@@ -236,15 +241,18 @@ impl JoinTask {
         if self.output.holding() {
             return self.resume().map(|()| JoinAction::Progress);
         }
-        if self.ended {
-            return Ok(JoinAction::Finished);
-        }
-        if self.probe.is_some() {
-            return self.join_next().map(|()| JoinAction::Progress);
-        }
-        if let Some(batch) = self.probes.pop_front() {
-            self.probe = self.start_probe(batch)?;
-            return Ok(JoinAction::Progress);
+        match &mut self.stage {
+            Stage::Ended => return Ok(JoinAction::Finished),
+            Stage::Probing(probing) if probing.probe.is_some() => {
+                return self.join_next().map(|()| JoinAction::Progress);
+            }
+            Stage::Probing(probing) => {
+                if let Some(batch) = probing.probes.pop_front() {
+                    probing.probe = Probe::start(&self.key, &mut self.probe_hashes, batch)?;
+                    return Ok(JoinAction::Progress);
+                }
+            }
+            Stage::Holding(_) => {}
         }
         if !ended(&self.ports[self.input_ports()]) {
             return Ok(JoinAction::Input);
@@ -262,6 +270,7 @@ impl JoinTask {
             (Step::SpillRest, _) => self.next_rows()?,
             (Step::Send, Stage::Holding(_)) => self.build_table()?,
             (Step::Send, Stage::Probing(_)) => self.finish_probe()?,
+            (Step::Send, Stage::Ended) => return Err("a join's rows past its end".into()),
         }
         Ok(JoinAction::Progress)
     }
@@ -389,15 +398,16 @@ impl JoinTask {
         let mut views = Vec::new();
         let mut kept = OwnedWcolBatch::empty();
         match &mut self.stage {
-            Stage::Probing(_) => {
+            Stage::Probing(probing) => {
                 let key: Vec<u32> = self.key.iter().map(|pair| pair.probe).collect();
                 rows.expand_dicts(&key)?;
                 if selected.len() < rows.row_count() {
                     kept.refill_from(&rows.view_with(&mut views), &selected)?;
                     rows = kept;
                 }
-                self.probes.push_back(rows);
+                probing.probes.push_back(rows);
             }
+            Stage::Ended => return Err("a join's rows past its end".into()),
             Stage::Holding(_) if selected.is_empty() => {}
             Stage::Holding(held) => {
                 kept.refill_resolved(&rows.view_with(&mut views), &selected)?;
@@ -461,7 +471,11 @@ impl JoinTask {
         let rows = OwnedWcolBatch::concat(&chunks.iter().collect::<Vec<_>>())?;
         drop(chunks);
         let table = BuildTable::new(rows, &self.key, &mut self.build_hashes)?;
-        self.stage = Stage::Probing(Box::new(table));
+        self.stage = Stage::Probing(Box::new(Probing {
+            table,
+            probes: VecDeque::new(),
+            probe: None,
+        }));
         self.spill.next_part().map(|_| ())
     }
 
@@ -470,7 +484,7 @@ impl JoinTask {
     /// build rows were, held to spill or joined with their table.
     fn next_rows(&mut self) -> WcolResult<()> {
         if !self.spill.next_part()? {
-            self.ended = true;
+            self.stage = Stage::Ended;
             return self.output.end();
         }
         if self.spill.side() == BUILD {

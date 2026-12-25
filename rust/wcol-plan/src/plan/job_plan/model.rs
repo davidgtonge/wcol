@@ -4,7 +4,7 @@ use super::tables::job_tables;
 use super::{one_table, JobPlan, PlanRequest};
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::physical_plan::{PhysicalPlannerConfig, WcolPhysicalPlan};
-use crate::plan::query_dispatch::{parse_sql, plan_inlined, plan_logical_job, sql_error};
+use crate::plan::query_dispatch::{parse_sql, plan_inlined, plan_logical_job, sql_error, Table};
 use crate::plan::refusal::refused;
 use crate::plan::sql_parser::{inline, KMeansOptions, Names};
 use wcol_data::error::WcolResult;
@@ -27,8 +27,9 @@ pub(super) fn plan_model(
     let files = sources.table(one_table(&query)?)?.files();
     let planned =
         plan_inlined(query, &items, files.leaves()?, &[]).map_err(|err| err.context("sql"))?;
+    let table = Table::new(&planned.0.table, files)?;
     let (mut exec, plan, columns) =
-        plan_logical_job(planned, files, config.max_nodes, host.batch_rows, config)?;
+        plan_logical_job(planned, &table, config.max_nodes, host.batch_rows, config)?;
     let WcolPhysicalPlan::Scans(plan) = &plan else {
         return Err(refused("CREATE MODEL query must produce rows"));
     };

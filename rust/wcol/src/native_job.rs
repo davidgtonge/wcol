@@ -249,14 +249,18 @@ pub(crate) struct FooterCounts {
     pub bytes: u64,
 }
 
-/// What the footer of `file` counts, without its plan, which takes several times its bytes.
+/// What the footer of `file` counts, without its plan, which takes several times its bytes. For
+/// a file this process wrote: one that is not Parquet is then WCOL's fault, and no sender's.
 pub(crate) fn footer_counts(file: &File) -> WcolResult<FooterCounts> {
-    let (_, bytes) = footer_bytes(file)?;
-    let bad = |why| WcolError::new(ErrorClass::BadInput, why);
-    let footer = scan_footer(&bytes, |_| Ok(())).map_err(|err| bad(format!("footer: {err}")))?;
+    let ours = |why: WcolError| match why.class() {
+        ErrorClass::BadInput => WcolError::from(why.to_string()),
+        _ => why,
+    };
+    let (_, bytes) = footer_bytes(file).map_err(ours)?;
+    let footer = scan_footer(&bytes, |_| Ok(())).map_err(|err| format!("footer: {err}"))?;
     let rows = footer.num_rows.and_then(|rows| u64::try_from(rows).ok());
     Ok(FooterCounts {
-        rows: rows.ok_or_else(|| bad("a footer without its rows".into()))?,
+        rows: rows.ok_or("a footer without its rows")?,
         chunks: footer.columns,
         bytes: bytes.len() as u64,
     })
@@ -521,8 +525,9 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_is_not_parquet_is_bad_input() {
+    fn a_file_that_is_not_parquet_is_bad_input_and_a_bug_if_wcol_wrote_it() {
         let bad = (ErrorClass::BadInput, "not a Parquet file".to_string());
+        let ours = (ErrorClass::Bug, "not a Parquet file".to_string());
         let trailer = |len: u32, magic: &[u8; 4]| [len.to_le_bytes(), *magic].concat();
         let files = [
             file_ending(b""),
@@ -534,18 +539,18 @@ mod tests {
         ];
         for (at, file) in files.iter().enumerate() {
             assert_eq!(classed(table(file)), bad, "file {at}");
-            assert_eq!(classed(footer_counts(file)), bad, "file {at}");
+            assert_eq!(classed(footer_counts(file)), ours, "file {at}");
         }
     }
 
     #[test]
-    fn a_damaged_footer_is_bad_input() {
+    fn a_damaged_footer_is_bad_input_and_a_bug_if_wcol_wrote_it() {
         let file = file_of(&[0xff; 16]);
         let (class, why) = classed(table(&file));
         assert_eq!(class, ErrorClass::BadInput, "{why}");
         assert!(why.starts_with("Footer(Thrift("), "{why}");
         let (class, why) = classed(footer_counts(&file));
-        assert_eq!(class, ErrorClass::BadInput, "{why}");
+        assert_eq!(class, ErrorClass::Bug, "{why}");
         assert!(why.starts_with("footer: "), "{why}");
     }
 
@@ -555,14 +560,18 @@ mod tests {
         assert_eq!(classed(table(&file_of(&chunk_elsewhere()))), refused);
     }
 
-    /// A folder opens as a file on Unix, and no read of it succeeds.
-    #[cfg(unix)]
+    /// No read succeeds of a file that is open only to be written.
     #[test]
     fn a_read_that_fails_is_retryable() {
-        let folder = File::open(std::env::temp_dir()).unwrap();
-        let (class, why) = classed(table(&folder));
+        let name = format!("wcol-test-unread-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let mut unread = (File::options().write(true).create_new(true).open(&path)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        unread.write_all(&[0; 16]).unwrap();
+        let (class, why) = classed(table(&unread));
         assert_eq!(class, ErrorClass::Retryable, "{why}");
         assert!(why.starts_with("footer: "), "{why}");
+        assert_eq!(classed(footer_counts(&unread)).0, class);
     }
 
     #[test]

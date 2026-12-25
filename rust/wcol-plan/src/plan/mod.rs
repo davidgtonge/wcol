@@ -6,6 +6,7 @@ pub mod csv;
 mod derived_keys;
 mod distributed;
 pub mod execution_graph;
+mod fingerprint_keys;
 pub mod host_ffi;
 #[cfg_attr(not(feature = "iceberg"), path = "no_iceberg_append.rs")]
 pub mod iceberg_append;

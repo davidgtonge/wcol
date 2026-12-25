@@ -60,6 +60,7 @@ pub(super) fn plan_export(
             return Ok(destination.export(destination.late(exec)?, columns, GroupBytes::NONE));
         }
         Next::OneRow(..) => return Err(refused("a SELECT without FROM has no Parquet export")),
+        Next::Groups(..) => return Err("a fingerprint query's groups for an export".into()),
         Next::Query(planned) => planned,
     };
     check_exported(planned.output())?;

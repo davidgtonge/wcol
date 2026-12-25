@@ -248,7 +248,7 @@ fn finalizer_for_single_file_layout(
 fn export_format(rows: u32, partitioned: bool, config: &PhysicalPlannerConfig) -> ExportFormat {
     let plain = ExportFormat::plain(rows);
     match config.cross_slot {
-        CrossSlot::DoRpcWcs | CrossSlot::DoFetchWcs => plain,
+        CrossSlot::DoRpcWcs => plain,
         CrossSlot::Thread if partitioned => ExportFormat {
             codec: Codec::Snappy,
             ..plain

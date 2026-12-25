@@ -321,16 +321,14 @@ fn same_slot_uses_in_process_transport() {
     );
 }
 
-/// Edges between slots move as the planner config says, the native host's on threads, and
-/// each transport has its own wire byte.
+/// Edges between slots move as the planner config says, the native host's on threads.
 #[test]
 fn cross_slot_edges_take_the_configs_transport() {
     let cases = [
-        (CrossSlot::DoRpcWcs, EdgeTransport::DoRpcWcs, 1),
-        (CrossSlot::DoFetchWcs, EdgeTransport::DoFetchWcs, 2),
-        (CrossSlot::Thread, EdgeTransport::Thread, 4),
+        (CrossSlot::DoRpcWcs, EdgeTransport::DoRpcWcs),
+        (CrossSlot::Thread, EdgeTransport::Thread),
     ];
-    for (cross_slot, transport, byte) in cases {
+    for (cross_slot, transport) in cases {
         let config = PhysicalPlannerConfig {
             cross_slot,
             ..PhysicalPlannerConfig::default()
@@ -340,7 +338,6 @@ fn cross_slot_edges_take_the_configs_transport() {
             edge_transport(SlotId(1), SlotId(1), &config),
             EdgeTransport::InProcess
         );
-        assert_eq!(transport.wire_byte(), byte);
     }
 }
 
@@ -1348,20 +1345,119 @@ fn an_export_encodes_with_its_output_trailer() {
     };
     let mut trailer = Vec::new();
     encode_output_trailer(&mut trailer, Some(&output), &finalizer);
-    // Stored graphs hold these bytes: output, Parquet, single file, bucket, prefix, no object key,
-    // concat, its order.
-    let stored = [
-        &[1, 1, 0][..],
+    // An output, single file, its bucket and prefix, then concat and its order.
+    let written = [
+        &[1, 0][..],
         b"\x06\0\0\0bucket",
         b"\x07\0\0\0jobs/1/",
-        &[0, 1],
+        &[1],
         &[3, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0],
     ];
-    assert_eq!(trailer, stored.concat());
+    assert_eq!(trailer, written.concat());
     let export = attach_output_plan(exec, output, finalizer).unwrap();
     let wire = encode_execution_plan_wire(&export);
-    assert_eq!(wire[0], WIRE_TAG_EXECUTION_GRAPH_V3);
     assert!(wire.ends_with(&trailer));
+}
+
+/// The kind byte of each task on `exec`'s wire, in the tasks' order.
+fn wire_kinds(exec: &ExecutionPlan) -> Vec<u8> {
+    let wire = encode_execution_plan_wire(exec);
+    let u32_at = |at: usize| u32::from_le_bytes(wire[at..at + 4].try_into().unwrap()) as usize;
+    assert_eq!(wire[0], WIRE_TAG_EXECUTION_GRAPH);
+    let mut at = 5;
+    let mut kinds = Vec::new();
+    for _ in 0..u32_at(1) {
+        // Id and slot, the kind, then request count, fetched bytes and the program.
+        kinds.push(wire[at + 8]);
+        at += 21;
+        at += 4 + u32_at(at);
+        // No task of `flat.parquet` takes work at run time.
+        assert_eq!(u32_at(at), u32::MAX as usize);
+        at += 4;
+    }
+    kinds
+}
+
+/// Every graph has the one tag, and each task's kind beside its program: a host places a
+/// reducer and wires a shard export without reading either's bytes.
+#[test]
+fn the_wire_carries_each_tasks_kind() {
+    let kind = |kind: TaskKind| kind.wire_byte();
+    let (gather, _) = built("SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a", 1, None);
+    assert_eq!(
+        wire_kinds(&gather),
+        [TaskKind::Scan, TaskKind::Finaliser].map(kind)
+    );
+    let (export, _) = built("SELECT a, COUNT(*) FROM flat GROUP BY a", 2, Some(4096));
+    assert_eq!(
+        wire_kinds(&export),
+        [
+            TaskKind::Scan,
+            TaskKind::Reducer,
+            TaskKind::Reducer,
+            TaskKind::ShardExport,
+            TaskKind::ShardExport
+        ]
+        .map(kind)
+    );
+}
+
+/// The name TypeScript gives each of these, for `tests/fixtures/graph-wire.json`.
+fn task_kind_name(kind: TaskKind) -> &'static str {
+    match kind {
+        TaskKind::Scan => "scan",
+        TaskKind::Reducer => "reducer",
+        TaskKind::Join => "join",
+        TaskKind::Finaliser => "finaliser",
+        TaskKind::ShardExport => "shard_export",
+    }
+}
+
+fn transport_name(transport: EdgeTransport) -> &'static str {
+    match transport {
+        EdgeTransport::InProcess => "in_process",
+        EdgeTransport::DoRpcWcs => "do_rpc_wcs",
+        EdgeTransport::Colocated => "colocated",
+        EdgeTransport::Thread => "thread",
+    }
+}
+
+/// The tags and the bytes of each kind and transport are those `tests/fixtures/graph-wire.json`
+/// names, which `tests/execution-graph.test.ts` holds the TypeScript decoder to as well: neither
+/// side changes one alone.
+#[test]
+fn the_wire_bytes_are_those_the_typescript_decoder_is_held_to() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/graph-wire.json");
+    let text = std::fs::read_to_string(path).unwrap();
+    let pinned: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(pinned["footerTag"], WIRE_TAG_FOOTER_ROWS);
+    assert_eq!(pinned["graphTag"], WIRE_TAG_EXECUTION_GRAPH);
+    let kinds = [
+        TaskKind::Scan,
+        TaskKind::Reducer,
+        TaskKind::Join,
+        TaskKind::Finaliser,
+        TaskKind::ShardExport,
+    ];
+    assert_eq!(pinned["taskKinds"].as_array().unwrap().len(), kinds.len());
+    for kind in kinds {
+        let name = &pinned["taskKinds"][kind.wire_byte() as usize];
+        assert_eq!(name, task_kind_name(kind));
+    }
+    let transports = [
+        EdgeTransport::InProcess,
+        EdgeTransport::DoRpcWcs,
+        EdgeTransport::Colocated,
+        EdgeTransport::Thread,
+    ];
+    assert_eq!(
+        pinned["edgeTransports"].as_array().unwrap().len(),
+        transports.len()
+    );
+    for transport in transports {
+        let name = &pinned["edgeTransports"][transport.wire_byte() as usize];
+        assert_eq!(name, transport_name(transport));
+    }
 }
 
 #[test]

@@ -293,7 +293,7 @@ fn mismatch(schema: &ParquetSinkColumn) -> WcolError {
     format!(
         "column {} of physical type {} cannot hold its batch's values",
         schema.name,
-        schema.physical.code()
+        schema.physical.name()
     )
     .into()
 }

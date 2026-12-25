@@ -227,7 +227,7 @@ fn a_failure_says_whether_the_writer_the_rows_or_the_engine_is_at_fault() {
     );
     assert_eq!(
         failure(column("n", false, PhysicalType::Int96), default, &[]),
-        said(ErrorClass::Refused, "unsupported parquet physical type 3")
+        said(ErrorClass::Refused, "unsupported parquet physical type INT96")
     );
     assert_eq!(
         failure(

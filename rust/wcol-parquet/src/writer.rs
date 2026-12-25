@@ -148,10 +148,8 @@ impl ParquetEncode {
         }
         for column in &schema {
             if column.physical == PhysicalType::Int96 {
-                return Err(refused(format!(
-                    "unsupported parquet physical type {}",
-                    column.physical.code()
-                )));
+                let name = column.physical.name();
+                return Err(refused(format!("unsupported parquet physical type {name}")));
             }
             if column.physical == PhysicalType::FixedLenByteArray && column.type_length <= 0 {
                 return Err("FIXED_LEN_BYTE_ARRAY needs a positive type_length".into());

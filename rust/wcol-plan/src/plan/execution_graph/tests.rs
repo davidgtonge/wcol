@@ -1150,7 +1150,7 @@ fn rank(plan: &WcolPhysicalPlan) -> Option<(u32, Vec<u32>)> {
             merge,
         } => {
             let keys = partitioning.partial_keys(&merge.aggregate.group_by);
-            builders::rank_count_aggregate(keys, merge)
+            hash_graph::rank_count_aggregate(keys, merge)
         }
         other => panic!("{other:?}"),
     }

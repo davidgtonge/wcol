@@ -65,7 +65,11 @@ pub(crate) fn build_join_graph(
         .map(|slot| slot.0 + 1)
         .max()
         .unwrap_or(0);
-    let mut tasks = scan_tasks(scans.into_iter().flatten().collect(), colocated);
+    let scan_slots = match colocated {
+        true => ScanSlots::Coordinator,
+        false => ScanSlots::Nodes,
+    };
+    let mut tasks = scan_tasks(scans.into_iter().flatten().collect(), scan_slots);
     for (task, slot) in tasks.iter_mut().zip(used..).filter(|_| !colocated) {
         task.slot = SlotId(slot);
     }

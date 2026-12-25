@@ -19,7 +19,7 @@ use wcol_aggregate::schema::{put_key, read_key, Part, Schema, APPROX_DISTINCT, C
 use wcol_aggregate::sketch;
 use wcol_aggregate::stream::{HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 use wcol_aggregate::table::Batch;
-use wcol_predicate::float_key::{canonical_f64, float_key, key_to_f64};
+use wcol_data::float_key::{canonical_f64, float_key, key_to_f64};
 
 const KIND_COUNT_STAR: u8 = 0;
 const KIND_COUNT: u8 = 1;

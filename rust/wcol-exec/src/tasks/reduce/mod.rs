@@ -1,7 +1,8 @@
 //! Hash reducer programs with `OP_HASH_REDUCER`, run by the reducer (`wcol-aggregate`) on the
 //! stream pool (`wcol-aggregate/docs/hosting.md`). [`config`] sizes the reducer for a program;
-//! [`Spill`] turns the reducer's run operations into the host's R2 spill operations. The stream
-//! pool moves bytes between its ports and the reducer.
+//! [`Spill`] turns the reducer's run operations into the host's R2 spill operations;
+//! [`ReduceTask::step`] is the task's step. The stream pool moves bytes between its ports and
+//! the reducer.
 
 mod config;
 pub mod frames;

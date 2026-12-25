@@ -322,7 +322,9 @@ enum Next<'s> {
 
 /// A query of the tables a job reads, planned but for where it runs and what takes its rows.
 enum Planned<'s> {
-    Table(Box<PlannedQuery>, &'s SourceTable),
+    /// A query of one table, and what planning reads of that table's files, derived once: a
+    /// rule that judged the query by them hands them on, and each placing plans over them.
+    Table(Box<PlannedQuery>, Box<Table<'s>>, &'s SourceTable),
     Join(Box<PlannedJoin<'s>>),
 }
 
@@ -334,10 +336,10 @@ impl Planned<'_> {
         config: &PhysicalPlannerConfig,
     ) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
         match self {
-            Self::Table(planned, table) => {
-                let (planned, files) = (PlannedQuery::clone(planned), table.files());
+            Self::Table(planned, read, table) => {
+                let planned = PlannedQuery::clone(planned);
                 let (mut exec, plan, columns) =
-                    plan_logical_job(planned, files, config.max_nodes, batch_rows, config)?;
+                    plan_logical_job(planned, read, config.max_nodes, batch_rows, config)?;
                 table.place(&mut exec)?;
                 Ok((exec, plan, columns))
             }
@@ -350,7 +352,7 @@ impl Planned<'_> {
 
     fn output(&self) -> &[OutputItem] {
         match self {
-            Self::Table(planned, _) => &planned.1,
+            Self::Table(planned, ..) => &planned.1,
             Self::Join(join) => &join.output,
         }
     }
@@ -358,7 +360,7 @@ impl Planned<'_> {
     /// Its result's bytes, taken to be those of all it reads.
     fn estimated_bytes(&self) -> WcolResult<u64> {
         let read = match self {
-            Self::Table(_, table) => &[*table][..],
+            Self::Table(.., table) => &[*table][..],
             Self::Join(join) => &join.read[..],
         };
         read.iter().try_fold(0u64, |bytes, table| {
@@ -418,28 +420,27 @@ fn next_graph<'s>(
     if let Some(LateOutput::Parquet(_)) = late {
         check_exported(&planned.1)?;
     }
-    // What the query says of itself first: the rest reads the table's catalog and statistics,
-    // which the one graph's plan derives again.
-    let by_fingerprint = match late {
-        Some(LateOutput::Rows) if top_counts(&planned.0).is_some() => {
-            let read = Table::new(&planned.0.table, table.files())?;
-            Some(read).filter(has_row_ids).and_then(|read| {
-                let fewest_rows = config.fingerprint_rows;
-                fingerprint_query(&planned, &read.catalog, &read.metadata, fewest_rows)
-            })
-        }
-        _ => None,
-    };
-    if let Some(query) = by_fingerprint {
-        return match steps {
-            [] => {
-                let pick = query.pick.clone();
+    // What planning reads of the table's files, and the query's one graph over that.
+    let derive = || Table::new(&planned.0.table, table.files());
+    let whole =
+        |read, planned| Next::Query(Planned::Table(Box::new(planned), Box::new(read), table));
+    // A few of a column's most counted groups, as far as the query says, are an aggregate's, so
+    // no late read picks its rows. The table's statistics judge the rest, and are derived once:
+    // the graph that runs next is planned over the same ones.
+    if let (Some(LateOutput::Rows), Some(_)) = (late, top_counts(&planned.0)) {
+        let read = derive()?;
+        let fewest_rows = config.fingerprint_rows;
+        let query = fingerprint_query(&planned, &read.catalog, &read.metadata, fewest_rows)
+            .filter(|_| has_row_ids(&read));
+        return match (query, steps) {
+            (None, []) => Ok(whole(read, planned)),
+            (Some(query), []) => {
                 let (mut exec, plan, columns) =
-                    plan_logical_job(pick, table.files(), config.max_nodes, batch_rows, config)?;
+                    plan_logical_job(query.pick, &read, config.max_nodes, batch_rows, config)?;
                 table.place(&mut exec)?;
                 Ok(Next::Groups(exec, columns, plan.estimated_group_bytes()))
             }
-            [picked] => {
+            (Some(query), [picked]) => {
                 let start = table.places().start;
                 match query.read_back(objects, start, picked, batch_rows, config)? {
                     Some((mut exec, columns)) => {
@@ -447,7 +448,7 @@ fn next_graph<'s>(
                         Ok(Next::ReadBack(exec, columns))
                     }
                     // Groups tie at the cut: the query's one graph orders them by text.
-                    None => Ok(Next::Query(Planned::Table(Box::new(planned), table))),
+                    None => Ok(whole(read, planned)),
                 }
             }
             _ => Err("more step results than the job has steps".into()),
@@ -460,7 +461,7 @@ fn next_graph<'s>(
                 table.place(&mut exec)?;
                 Ok(Next::Pick(exec, columns, plan.estimated_group_bytes))
             }
-            None => Ok(Next::Query(Planned::Table(Box::new(planned), table))),
+            None => Ok(whole(derive()?, planned)),
         },
         (Some(output), [picked]) => {
             let start = table.places().start;
@@ -469,7 +470,7 @@ fn next_graph<'s>(
             table.place(&mut exec)?;
             Ok(Next::ReadBack(exec, columns))
         }
-        (None, []) => Ok(Next::Query(Planned::Table(Box::new(planned), table))),
+        (None, []) => Ok(whole(derive()?, planned)),
         _ => Err("more step results than the job has steps".into()),
     }
 }

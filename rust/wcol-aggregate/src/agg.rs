@@ -21,8 +21,6 @@
 use core::ops::Range;
 
 use crate::arena::{self, Arena, Kind, Slot};
-#[cfg(test)]
-use crate::bytes::copy_short;
 use crate::sketch;
 use crate::text::{self, Side};
 
@@ -211,20 +209,6 @@ pub fn merge_row(
         }
     }
     Ok(())
-}
-
-/// Merge `src` into the empty row `dst`, for aggregates without held states: each state copied,
-/// and those empty in `src` zeroed, as [`merge_row`] leaves an empty row. Merging into empty
-/// states cannot fail.
-#[cfg(test)]
-pub(crate) fn new_row(aggs: &[Agg], dst: &mut [u64], src: &[u64]) {
-    debug_assert!(aggs.iter().all(|agg| agg.held().is_none()));
-    copy_short(dst, src);
-    for (_, span) in spans(aggs) {
-        if src[span.start] == 0 {
-            dst[span].fill(0);
-        }
-    }
 }
 
 /// The state a held state's words `w` hold, in its holder's `bytes`: `kind`'s empty state when

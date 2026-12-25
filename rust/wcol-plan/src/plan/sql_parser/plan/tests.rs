@@ -530,6 +530,27 @@ fn a_float_literal_is_a_float_constant() {
     );
 }
 
+/// A number past DOUBLE's range is infinite, as DuckDB reads it. A column compares with it; as
+/// a value it is refused, valid SQL the scan does not compute.
+#[test]
+fn a_number_past_doubles_range_compares_as_infinity_and_is_no_value() {
+    use wcol_data::error::{ErrorClass, WcolError};
+    let filter = |predicate: &str| {
+        let sql = format!("SELECT URL FROM hits WHERE {predicate}");
+        plan(&sql).unwrap().filter
+    };
+    let (above, below) = (f64::INFINITY, f64::NEG_INFINITY);
+    let income = |op, value| vec![compare(1, op, Literal::float(value))];
+    assert_eq!(filter("Income < 1e999"), income(CmpOp::Lt, above));
+    assert_eq!(filter("Income > -1e999"), income(CmpOp::Gt, below));
+    for value in ["SELECT 1e999 FROM hits", "SELECT -1e999 FROM hits"] {
+        let refused = WcolError::from(plan(value).unwrap_err());
+        assert_eq!(refused.class(), ErrorClass::Refused, "{value}");
+        let text = "unsupported sql: a number past DOUBLE's range";
+        assert_eq!(refused.as_str(), text, "{value}");
+    }
+}
+
 /// Arithmetic, casts, FLOOR and comparisons of numbers are number columns the scan
 /// computes, a literal a constant column, a negated literal still one; `/` and a float
 /// operand make a float. A comparison of two expressions in a branch tests its column for

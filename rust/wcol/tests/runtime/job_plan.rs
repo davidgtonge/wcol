@@ -954,9 +954,7 @@ fn scans_are_sized_at_dispatch_or_refused() {
 fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
     use wcol_data::RowBatchWcsEgress;
     use wcol_exec::program::row_id::{row_id, RowPosition};
-    use wcol_plan::plan::late_rows::{
-        plan_late_pick, plan_late_read, LateOutput, READ_BACK_BATCH_ROWS,
-    };
+    use wcol_plan::plan::late_rows::{plan_late_pick, plan_late_read, READ_BACK_BATCH_ROWS};
     use wcol_plan::plan::{plan_sql, ExecutionPlan, PhysicalPlannerConfig};
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
@@ -1010,7 +1008,7 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
         &picked,
         32_768,
         &config,
-        LateOutput::Rows,
+        wcol_plan::plan::Sink::Rows,
     )
     .unwrap()
     else {
@@ -1260,7 +1258,7 @@ fn q23_read_back(
 #[test]
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_wide_topk_reads_rows_late() {
-    use wcol_plan::plan::late_rows::{plan_late_pick, plan_late_read, LateOutput};
+    use wcol_plan::plan::late_rows::{plan_late_pick, plan_late_read};
     use wcol_plan::plan::{plan_sql, PhysicalPlannerConfig};
     let footer = full_hits_footer();
     let objects = [("hits", &footer)];
@@ -1300,7 +1298,7 @@ fn full_hits_wide_topk_reads_rows_late() {
         &picked,
         1024,
         &config,
-        LateOutput::Rows,
+        wcol_plan::plan::Sink::Rows,
     )
     .unwrap() else {
         panic!("Q23 reads its rows back in a graph");

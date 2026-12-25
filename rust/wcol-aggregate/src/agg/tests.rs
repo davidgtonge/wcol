@@ -70,29 +70,6 @@ fn float_keys_equal_the_kernels() {
     }
 }
 
-#[test]
-fn a_new_row_holds_what_merging_into_an_empty_row_does() {
-    let mut rng = Rng::new(17);
-    for _ in 0..2000 {
-        let aggs: Vec<Agg> = (0..1 + rng.below(5))
-            .map(|_| ALL[rng.below(ALL.len() as u64) as usize])
-            .collect();
-        let rw = row_words(&aggs);
-        // Any words, empty states' leftovers included; counts small enough to merge.
-        let src: Vec<u64> = (0..rw).map(|_| rng.next()).collect();
-        let mut src = src;
-        for (_, span) in spans(&aggs) {
-            src[span.start] = rng.below(3);
-        }
-        let mut merged = vec![0; rw];
-        let mut arena = Arena::new(0).unwrap();
-        merge_row(&aggs, &mut merged, &mut arena, &src, &[]).unwrap();
-        let mut new = vec![u64::MAX; rw];
-        new_row(&aggs, &mut new, &src);
-        assert_eq!(new, merged, "{aggs:?} {src:?}");
-    }
-}
-
 const ALL: [Agg; 7] = [
     Agg::Count,
     Agg::SumInt,

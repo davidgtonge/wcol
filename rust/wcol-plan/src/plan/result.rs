@@ -398,14 +398,6 @@ fn floats(operand: Operand, merge: &Merge, catalog: &[CatalogColumn]) -> bool {
     }
 }
 
-/// The Parquet columns of catalog columns `ids`, in order, under their catalog names.
-pub(crate) fn export_columns_of(
-    ids: &[u32],
-    catalog: &[CatalogColumn],
-) -> WcolResult<Vec<ExportColumn>> {
-    ids.iter().map(|&id| export_column(id, catalog)).collect()
-}
-
 /// The Parquet column of catalog column `id`, under its catalog name.
 fn export_column(id: u32, catalog: &[CatalogColumn]) -> WcolResult<ExportColumn> {
     let column = catalog

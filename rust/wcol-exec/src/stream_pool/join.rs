@@ -59,7 +59,7 @@ fn feed(inputs: &mut [InPort], task: &mut JoinTask) -> WcolResult<bool> {
             input.release();
             return Ok(true);
         }
-        if input.take_end() {
+        if input.take_end().is_some() {
             task.end(port)?;
             return Ok(true);
         }

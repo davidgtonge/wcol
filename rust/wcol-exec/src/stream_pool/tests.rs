@@ -163,7 +163,6 @@ mod moved_buffers {
     use super::*;
     use crate::tasks::page_copy::program::{CopiedChunk, CopiedRowGroup, PageCopyProgram};
     use crate::tasks::page_copy::PageCopy;
-    use crate::transport::ports::Slot;
     use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
 
     /// The first `N` frames of a stream of rows, one value each: `0`, `1` and on.
@@ -180,7 +179,7 @@ mod moved_buffers {
 
     /// Write `bytes` into `port`'s free slot and commit them, as the Workers host does.
     fn commit(s: &mut StreamPoolSession, port: u32, bytes: &[u8]) {
-        let Slot::Free(buf) = &mut s.inputs[port as usize].slot else {
+        let Some(buf) = s.inputs[port as usize].free_mut() else {
             panic!("input port {port} is not free");
         };
         buf[..bytes.len()].copy_from_slice(bytes);

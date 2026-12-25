@@ -7,7 +7,7 @@ use wcol_data::error::{WcolError, WcolResult};
 use wcol_parquet::clock::{since, tick};
 
 use crate::tasks::reduce::{ReduceAction, ReduceTask};
-use crate::transport::ports::{InPort, OutPort, Wrote};
+use crate::transport::ports::{End, InPort, OutPort, Wrote};
 
 pub(super) fn step_ports(
     inputs: &mut [InPort],
@@ -81,10 +81,10 @@ fn next_input(inputs: &mut [InPort], task: &mut ReduceTask) -> WcolResult<bool> 
             task.lend(port, buf, len, origin)?;
             return Ok(true);
         }
-        if input.take_end() {
-            match input.absent {
-                true => task.absent(port),
-                false => task.end(port),
+        if let Some(end) = input.take_end() {
+            match end {
+                End::Absent => task.absent(port),
+                End::Sent => task.end(port),
             }
             return Ok(true);
         }

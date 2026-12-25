@@ -7,7 +7,7 @@ use wcol_data::error::{WcolError, WcolResult};
 use super::reduce;
 use crate::tasks::finalise::{FinaliseAction, FinaliseError, FinaliseTask, Input, Rows, Tail};
 use crate::tasks::row_sink::RowSink;
-use crate::transport::ports::{InPort, OutPort, Wrote};
+use crate::transport::ports::{End, InPort, OutPort, Wrote};
 
 /// Step the finaliser until it waits on the host: for input, room in port 0's slot, a growth
 /// or a spill operation. Returns the work done and whether it stopped for the last two.
@@ -84,10 +84,10 @@ fn feed_stream(inputs: &mut [InPort], stream: &mut StreamState) -> Result<bool, 
             .map(|()| true)
             .map_err(failed);
     }
-    if input.take_end() {
-        match input.absent {
-            true => stream::absent(stream).map_err(failed)?,
-            false => stream::end(stream),
+    if let Some(end) = input.take_end() {
+        match end {
+            End::Absent => stream::absent(stream).map_err(failed)?,
+            End::Sent => stream::end(stream),
         }
         return Ok(true);
     }
@@ -109,7 +109,10 @@ fn feed_rows(
         inputs[port].release();
         return Ok(true);
     }
-    let Some(port) = inputs.iter_mut().position(InPort::take_end) else {
+    let Some(port) = inputs
+        .iter_mut()
+        .position(|input| input.take_end().is_some())
+    else {
         return Ok(false);
     };
     rows.end(port)?;

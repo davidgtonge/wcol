@@ -22,6 +22,7 @@ fn text(out: &mut Vec<u8>, value: &str) {
 fn table() -> Table {
     Table {
         schema: json!({"fields": []}),
+        columns: Vec::new(),
         manifest_list: None,
         specs: Vec::new(),
     }

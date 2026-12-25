@@ -119,7 +119,7 @@ impl SourceTable {
                 scan.source.shift(start)?;
             }
             if let Some(work) = &mut task.work {
-                work.group += start as u32;
+                work.group.shift(start)?;
             }
         }
         Ok(())

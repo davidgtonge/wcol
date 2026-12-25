@@ -16,7 +16,9 @@ use crate::plan::refusal::refused;
 use std::collections::BTreeSet;
 
 use crate::plan::column_types::{check_read, narrowest};
-use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionPlan, TaskWork};
+use crate::plan::execution_graph::{
+    build_row_graph, row_root_program, ExecutionPlan, TaskWork, WorkGroup,
+};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{PhysicalPlannerConfig, Sink, MAX_SCANS};
 use crate::plan::query_dispatch::{
@@ -378,14 +380,14 @@ fn read_back_scans(
         node_programs(plan, &table, read_back_rows, &config, &[])
     });
     let mut nodes: Vec<NodeProgram> = Vec::new();
-    for (index, programs) in planned.enumerate() {
+    for (set, programs) in (0u16..).zip(planned) {
         // Every group plans nodes from 0: shift them so each scan has its own slot. Its scans
         // balance among themselves only: another group's units are not in their catalog.
         let base = nodes.len() as u32;
         nodes.extend(programs?.into_iter().map(|program| NodeProgram {
             node: NodeId(base + program.node.0),
             work: program.work.map(|work| TaskWork {
-                group: ((index as u32) << 16) | work.group,
+                group: WorkGroup { set, ..work.group },
                 ..work
             }),
             ..program

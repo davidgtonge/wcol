@@ -2,7 +2,7 @@
 //! gives a scan.
 
 use super::{computed_catalog_column, lower_rows, row_id_catalog_column, NodeProgram, Table};
-use crate::plan::execution_graph::TaskWork;
+use crate::plan::execution_graph::{TaskWork, WorkGroup};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
     row_id_column, rows_kept, PhysicalPlannerConfig, ScanPlan, Shape, MAX_GAP_BYTES,
@@ -318,7 +318,7 @@ pub(crate) fn node_programs(
             let work = source
                 .filter(|_| !own_units.is_empty())
                 .map(|source| TaskWork {
-                    group: u32::from(source),
+                    group: WorkGroup::of(source),
                     own_units,
                 });
             Ok(NodeProgram {

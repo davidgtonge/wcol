@@ -57,7 +57,7 @@ fn root_slot(nodes: &[NodeProgram]) -> SlotId {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EdgeTransport {
-    /// Same `SlotId`: bounded in-process pipe between two GraphHost sessions.
+    /// Same `SlotId`: a bounded in-process pipe between the two tasks.
     InProcess,
     /// Different slots; Workers RPC native WCS stream (default).
     DoRpcWcs,
@@ -128,12 +128,43 @@ impl ExecutionTask {
     }
 }
 
-/// One scan's run-time work: the units planned for it, and the group (the object's source
-/// index) whose scans may take each other's units.
+/// One scan's run-time work: the units planned for it, and the group whose scans may take each
+/// other's units.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskWork {
-    pub group: u32,
+    pub group: WorkGroup,
     pub own_units: Vec<u32>,
+}
+
+/// The scans that may take each other's units: those reading one object, `source` among the
+/// job's, of one `set` of scans planned together, which number their units alike. A table's
+/// scans are set 0; each side of a join and each column group of a late read is a set of its
+/// own, as two of them may read one object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkGroup {
+    pub set: u16,
+    pub source: u16,
+}
+
+impl WorkGroup {
+    /// The scans of a table that read `source`.
+    pub fn of(source: u16) -> Self {
+        Self { set: 0, source }
+    }
+
+    /// The group's number on the wire and in a host's queues: its set above its source.
+    pub fn packed(self) -> u32 {
+        u32::from(self.set) << 16 | u32::from(self.source)
+    }
+
+    /// The group of scans that read their object where it stands among a job's, their table's
+    /// first at `start`, as [`ScanSource::shift`](wcol_exec::tasks::scan::program::ScanSource::shift)
+    /// makes them.
+    pub(crate) fn shift(&mut self, start: usize) -> Result<(), &'static str> {
+        self.source = u16::try_from(usize::from(self.source).saturating_add(start))
+            .map_err(|_| "more than 65535 source objects")?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -243,7 +243,7 @@ impl PlannedJoin<'_> {
                     .project()
                     .ok_or("a join side's scan sends its columns")?;
                 let start = self.read[at].places().start;
-                sent_by_key(program, sent, &side.hashed, tasks, start, at)?;
+                sent_by_key(program, sent, &side.hashed, tasks, start, at as u16)?;
             }
             Ok(programs)
         };
@@ -366,7 +366,7 @@ fn sent_by_key(
     keys: &[u32],
     tasks: u32,
     start: usize,
-    side: usize,
+    side: u16,
 ) -> WcolResult<()> {
     let ScanOutput::Rows(rows) = &mut scan.program.output else {
         return Err("a join side's scan sends rows".into());
@@ -381,7 +381,8 @@ fn sent_by_key(
     };
     scan.program.source.shift(start)?;
     if let Some(work) = &mut scan.work {
-        work.group = ((side as u32) << 16) | (work.group + start as u32);
+        work.group.set = side;
+        work.group.shift(start)?;
     }
     Ok(())
 }

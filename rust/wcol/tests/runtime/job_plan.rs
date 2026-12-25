@@ -1309,7 +1309,7 @@ fn full_hits_wide_topk_reads_rows_late() {
     let slots: std::collections::BTreeSet<_> = tasks.iter().map(|task| task.slot).collect();
     assert_eq!(slots.len(), tasks.len(), "every task has its own slot");
     // Scans of one column group balance among themselves; each group's catalog is its own.
-    let groups: std::collections::BTreeSet<u32> = tasks
+    let groups: std::collections::BTreeSet<_> = tasks
         .iter()
         .filter_map(|task| task.work.as_ref().map(|work| work.group))
         .collect();

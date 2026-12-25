@@ -103,6 +103,40 @@ fn each_side_scan_sends_each_join_task_its_partition() {
     }
 }
 
+/// Both sides of a self join read one object, the job's second here: each side's scans read it
+/// there, and take units of their own side's alone.
+#[test]
+fn each_sides_scans_read_their_tables_objects_and_claim_apart() {
+    let names = Names::default();
+    let written = parse_sql(SELF_JOIN, &[], &names).unwrap();
+    let (query, written) = inline(&written, &[]).unwrap();
+    let file = |footer| TableFile::Parquet(Arc::new(footer));
+    let mut sources = Sources::default();
+    sources.add_own("first", vec![("first".into(), file(tiny()))]);
+    sources.add_own("hits", vec![("hits".into(), file(large()))]);
+    let config = PhysicalPlannerConfig {
+        cross_slot: CrossSlot::Thread,
+        max_nodes: 4,
+        ..PhysicalPlannerConfig::default()
+    };
+    let join = plan_join(query, &written, &sources).unwrap();
+    let (exec, _, _) = join.place(8192, &config).unwrap();
+    let ExecutionPlan::Graph { tasks, .. } = &exec else {
+        panic!("a join plans a graph");
+    };
+    let mut groups = Vec::new();
+    for task in tasks {
+        let TaskProgram::Scan(scan) = &task.program else {
+            continue;
+        };
+        assert_eq!(scan.source.input.source(), Some(1));
+        groups.extend(task.work.as_ref().map(|work| work.group.packed()));
+    }
+    groups.sort_unstable();
+    groups.dedup();
+    assert_eq!(groups, [1, (1 << 16) | 1]);
+}
+
 /// `tiny` as 256 row groups of a million rows, whose integers may all differ.
 fn large() -> Plan {
     const ROWS: u64 = 1_000_000;

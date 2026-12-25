@@ -65,7 +65,7 @@ pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
                 match &task.work {
                     None => out.extend_from_slice(&u32::MAX.to_le_bytes()),
                     Some(work) => {
-                        out.extend_from_slice(&work.group.to_le_bytes());
+                        out.extend_from_slice(&work.group.packed().to_le_bytes());
                         out.extend_from_slice(&(work.own_units.len() as u32).to_le_bytes());
                         for unit in &work.own_units {
                             out.extend_from_slice(&unit.to_le_bytes());

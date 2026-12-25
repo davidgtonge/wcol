@@ -7,15 +7,15 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_plan::plan::execution_graph::ExecutionTask;
+use wcol_plan::plan::execution_graph::{ExecutionTask, WorkGroup};
 
 /// Remaining units by group, then by task in task order.
-pub(super) struct Claims(BTreeMap<u32, Vec<(u32, VecDeque<u32>)>>);
+pub(super) struct Claims(BTreeMap<WorkGroup, Vec<(u32, VecDeque<u32>)>>);
 
 impl Claims {
     /// Every task's planned units. A task without work does not claim.
     pub(super) fn new<'a>(tasks: impl IntoIterator<Item = &'a ExecutionTask>) -> Self {
-        let mut groups: BTreeMap<u32, Vec<(u32, VecDeque<u32>)>> = BTreeMap::new();
+        let mut groups: BTreeMap<WorkGroup, Vec<(u32, VecDeque<u32>)>> = BTreeMap::new();
         for task in tasks {
             if let Some(work) = &task.work {
                 groups
@@ -58,7 +58,7 @@ mod tests {
     use wcol_plan::plan::execution_graph::{row_root_program, TaskProgram, TaskWork};
     use wcol_plan::plan::SlotId;
 
-    fn scan(id: u32, group: u32, own_units: &[u32]) -> ExecutionTask {
+    fn scan(id: u32, source: u16, own_units: &[u32]) -> ExecutionTask {
         ExecutionTask {
             id,
             slot: SlotId(id),
@@ -66,7 +66,7 @@ mod tests {
             request_count: 0,
             fetched_bytes: 0,
             work: Some(TaskWork {
-                group,
+                group: WorkGroup::of(source),
                 own_units: own_units.to_vec(),
             }),
         }

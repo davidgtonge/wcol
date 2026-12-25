@@ -46,7 +46,7 @@ fn small_domain_product_stays_on_gather() {
 #[test]
 fn boolean_key_is_a_known_small_domain() {
     let mut meta = million_row_keys();
-    meta.leaf_physical = vec![0, 1];
+    meta.leaf_physical = vec![Some(PhysicalType::Boolean), Some(PhysicalType::Int32)];
     meta.leaf_distinct_upper = vec![None, Some(4)];
     assert_eq!(estimated_distinct_groups(&[0, 1], &meta, 1_000_000), 8);
     let plan = placed(
@@ -228,7 +228,7 @@ fn small_mixed_distinct_stays_on_gather() {
 #[test]
 fn string_group_key_uses_hash_exchange() {
     let mut meta = million_row_keys();
-    meta.leaf_physical = vec![6, 1];
+    meta.leaf_physical = vec![Some(PhysicalType::ByteArray), Some(PhysicalType::Int32)];
     let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(2);
     let plan =

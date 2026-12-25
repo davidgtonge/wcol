@@ -1,6 +1,7 @@
 //! Merge bounded composite-key samples from scan nodes into range split points.
 
 use crate::plan::physical_plan::{ParquetMetadataCatalog, PlaceError};
+use wcol_data::catalog::PhysicalType;
 use wcol_exec::kernels::range::compare_composite;
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_predicate::Literal;
@@ -82,7 +83,7 @@ fn scalar_at_quantile(
         return Err(broken("range sort keys must be scan columns"));
     };
     let column = column as usize;
-    let physical = metadata.leaf_physical.get(column).copied().unwrap_or(-1);
+    let physical = metadata.leaf_physical.get(column).copied().flatten();
 
     if let (Some(min), Some(max)) = (
         metadata.leaf_min_i64.get(column).and_then(|v| *v),
@@ -97,21 +98,20 @@ fn scalar_at_quantile(
         }
     }
 
-    let known = wcol_parquet::physical_type::PhysicalType::from_code(physical);
-    if known.is_some_and(wcol_parquet::physical_type::is_float) {
+    if let Some(float @ (PhysicalType::Float | PhysicalType::Double)) = physical {
         if let (Some(min_b), Some(max_b)) = (
             metadata.leaf_min_bytes.get(column).and_then(|v| v.as_ref()),
             metadata.leaf_max_bytes.get(column).and_then(|v| v.as_ref()),
         ) {
-            let min_f = decode_float(physical, min_b)?;
-            let max_f = decode_float(physical, max_b)?;
+            let min_f = decode_float(float, min_b)?;
+            let max_f = decode_float(float, max_b)?;
             if max_f >= min_f {
                 return Ok(Literal::float(min_f + (max_f - min_f) * t));
             }
         }
     }
 
-    if known.is_some_and(wcol_parquet::physical_type::is_bytes) {
+    if physical.is_some_and(PhysicalType::is_bytes) {
         if let (Some(min_b), Some(max_b)) = (
             metadata.leaf_min_bytes.get(column).and_then(|v| v.as_ref()),
             metadata.leaf_max_bytes.get(column).and_then(|v| v.as_ref()),
@@ -122,16 +122,17 @@ fn scalar_at_quantile(
     }
 
     Err(failed(format!(
-        "footer has no usable statistics for sort column {column} (physical={physical})"
+        "footer has no usable statistics for sort column {column} (physical={})",
+        physical.map_or("unknown", PhysicalType::name)
     )))
 }
 
-fn decode_float(physical: i32, bytes: &[u8]) -> Result<f64, PlaceError> {
+fn decode_float(physical: PhysicalType, bytes: &[u8]) -> Result<f64, PlaceError> {
     let value = match physical {
-        4 => bytes
+        PhysicalType::Float => bytes
             .first_chunk()
             .map(|bytes| f32::from_le_bytes(*bytes) as f64),
-        5 => bytes.first_chunk().map(|bytes| f64::from_le_bytes(*bytes)),
+        PhysicalType::Double => bytes.first_chunk().map(|bytes| f64::from_le_bytes(*bytes)),
         _ => None,
     };
     value.ok_or_else(|| failed("float column stat has unexpected encoding"))
@@ -173,7 +174,7 @@ mod tests {
         ParquetMetadataCatalog {
             row_id: None,
             tables: Vec::new(),
-            leaf_physical: vec![2],
+            leaf_physical: vec![Some(PhysicalType::Int64)],
             leaf_distinct_upper: vec![None],
             leaf_dictionary_bytes: Vec::new(),
             leaf_min_i64: vec![Some(min)],
@@ -253,7 +254,7 @@ mod tests {
         let metadata = ParquetMetadataCatalog {
             row_id: None,
             tables: Vec::new(),
-            leaf_physical: vec![6],
+            leaf_physical: vec![Some(PhysicalType::ByteArray)],
             leaf_distinct_upper: vec![Some(100)],
             leaf_dictionary_bytes: Vec::new(),
             leaf_min_i64: vec![None],

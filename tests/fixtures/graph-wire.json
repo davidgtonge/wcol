@@ -1,0 +1,6 @@
+{
+  "footerTag": 0,
+  "graphTag": 7,
+  "taskKinds": ["scan", "reducer", "join", "finaliser", "shard_export"],
+  "edgeTransports": ["in_process", "do_rpc_wcs", "colocated", "thread"]
+}

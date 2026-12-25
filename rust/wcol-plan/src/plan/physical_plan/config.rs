@@ -42,7 +42,20 @@ pub struct PhysicalPlannerConfig {
     pub max_nodes: u32,
     /// When a grouped aggregate's estimated state exceeds one reducer, partition it.
     pub hash_aggregate: HashAggregateConfig,
+    /// The fewest rows a query reads, once its filter has ruled out row groups by their footer
+    /// bounds, for a text key to be grouped by its fingerprint
+    /// ([`crate::plan::fingerprint_keys`]).
+    pub fingerprint_rows: u64,
 }
+
+/// The fewest rows a fingerprint query reads, unless a job says
+/// ([`PhysicalPlannerConfig::fingerprint_rows`]). Its second graph costs 4 to 11 ms whatever
+/// it reads: on a 6-core Ryzen, 1.5 ms to plan it, 2.5 to open its scan and 1 to read the
+/// texts back. On full hits each row read repays 7 to 21 ns of that where every row's URL is
+/// grouped, and 1 to 3 ns where a filter drops most rows first (Q12), which so breaks even
+/// between 2 and 11 million rows. Q36 and Q37 of ClickBench read 1.4 million rows, and took
+/// 4 to 11 ms longer by fingerprint.
+pub const FINGERPRINT_ROWS: u64 = 8_000_000;
 
 /// How the planner's edges between different slots move: between Durable Objects on Workers,
 /// or between threads of the native host (`docs/native-host.md` decision 5).
@@ -50,8 +63,6 @@ pub struct PhysicalPlannerConfig {
 pub enum CrossSlot {
     /// Workers RPC native WCS stream: the default.
     DoRpcWcs,
-    /// Workers HTTP `fetch` egress.
-    DoFetchWcs,
     /// The native host: the edge's buffers move between its tasks' threads.
     Thread,
 }
@@ -99,6 +110,7 @@ impl Default for PhysicalPlannerConfig {
             // Each scan is one input stream on a reducer, so this is also the scan ceiling.
             max_nodes: wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32,
             hash_aggregate: HashAggregateConfig::default(),
+            fingerprint_rows: FINGERPRINT_ROWS,
         }
     }
 }

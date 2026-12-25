@@ -18,7 +18,7 @@ use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::job_plan::take_footers;
 use crate::plan::join_plan::plan_join;
 use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan};
-use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error};
+use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error, Table};
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
     excluded, one_value, set_joined, subquery, Answer, Expr, Inlined, Nesting, NumberKind,
@@ -382,8 +382,9 @@ fn plan_nested(
             let files = table.files();
             let planned = plan_inlined(query, &written, files.leaves()?, table.numbers())?;
             let output = planned.1.clone();
+            let read = Table::new(&planned.0.table, files)?;
             let (mut exec, plan, results) =
-                plan_logical_job(planned, files, config.max_nodes, batch_rows, &config)?;
+                plan_logical_job(planned, &read, config.max_nodes, batch_rows, &config)?;
             table.place(&mut exec)?;
             (exec, plan, StepColumns::new(results, &output))
         }

@@ -64,6 +64,8 @@ impl Ints {
                 | ColumnExpr::TruncMinute { .. }
                 | ColumnExpr::DatePart { .. }
                 | ColumnExpr::DateTrunc { .. }
+                | ColumnExpr::Fingerprint { .. }
+                | ColumnExpr::FingerprintHigh { .. }
                 | ColumnExpr::Concat { .. },
                 _,
             ) => Err(format!("computed column {id} is not an integer expression").into()),

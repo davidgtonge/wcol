@@ -16,7 +16,7 @@ pub(crate) use join::build_join_graph;
 
 /// `programs` as tasks `0..` in order, each on its node's slot, or all on the coordinator's
 /// when `colocated`.
-fn scan_tasks(programs: Vec<NodeProgram>, colocated: bool) -> Vec<ExecutionTask> {
+pub(super) fn scan_tasks(programs: Vec<NodeProgram>, colocated: bool) -> Vec<ExecutionTask> {
     programs
         .into_iter()
         .enumerate()
@@ -36,7 +36,7 @@ fn scan_tasks(programs: Vec<NodeProgram>, colocated: bool) -> Vec<ExecutionTask>
 }
 
 /// The edge from `from` to `to` carrying `partition`, over what their slots say.
-fn edge(
+pub(super) fn edge(
     from: &ExecutionTask,
     to: &ExecutionTask,
     partition: u32,
@@ -51,7 +51,7 @@ fn edge(
 }
 
 /// Edges from every one of `scans` to every one of `consumers`, a partition each in order.
-fn partition_edges<'a>(
+pub(super) fn partition_edges<'a>(
     scans: &[ExecutionTask],
     consumers: impl Iterator<Item = &'a ExecutionTask> + Clone,
     config: &PhysicalPlannerConfig,
@@ -78,7 +78,7 @@ fn edges_to_root(
 }
 
 /// Edges from every task of `producers` to `root`, whole streams, as the slots say.
-fn whole_streams(
+pub(super) fn whole_streams(
     producers: &[ExecutionTask],
     root: &ExecutionTask,
     config: &PhysicalPlannerConfig,
@@ -98,7 +98,7 @@ fn root_output(steps: &[CoordinatorStep]) -> RootOutputKind {
 }
 
 /// What a finaliser sends on to `sink`.
-fn sink_output(sink: Sink) -> RootOutputKind {
+pub(super) fn sink_output(sink: Sink) -> RootOutputKind {
     match sink {
         Sink::Rows => RootOutputKind::Rows,
         Sink::Parquet { .. } => RootOutputKind::Parquet,

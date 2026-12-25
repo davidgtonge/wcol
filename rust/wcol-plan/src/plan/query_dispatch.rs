@@ -17,7 +17,7 @@ use crate::plan::physical_plan::{
 };
 use crate::plan::refusal::refused;
 use crate::plan::result::{
-    export_steps, finalize_steps, result_columns, row_export, row_file, row_frames, row_steps,
+    export_steps, finalize_steps, result_columns, row_file, row_frames, row_steps,
     window_task_steps,
 };
 use crate::plan::sql_parser::{
@@ -33,7 +33,7 @@ use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::types::{GroupValue, NodeId, Num, Operand};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::reduce::aggregate_class;
-use wcol_exec::tasks::scan::program::{RowSend, ScanOutput, ScanProgram};
+use wcol_exec::tasks::scan::program::{ScanOutput, ScanProgram};
 use wcol_parquet::footer_plan::Leaf;
 use wcol_parquet::Plan;
 
@@ -364,7 +364,7 @@ pub(crate) fn scan_graph(
     config: &PhysicalPlannerConfig,
     columns: &[ResultColumn],
 ) -> WcolResult<ExecutionPlan> {
-    let programs = node_programs(plan, table, batch_rows, config)?;
+    let programs = node_programs(plan, table, batch_rows, config, columns)?;
     shape_graph(plan, programs, config, columns)
 }
 
@@ -372,17 +372,12 @@ pub(crate) fn scan_graph(
 /// join's tasks in scans' place ([`crate::plan::join_plan`]).
 pub(crate) fn shape_graph(
     plan: &ScanPlan,
-    mut programs: Vec<NodeProgram>,
+    programs: Vec<NodeProgram>,
     config: &PhysicalPlannerConfig,
     columns: &[ResultColumn],
 ) -> WcolResult<ExecutionPlan> {
     match &plan.shape {
-        Shape::Parts { .. } => {
-            for scan in &mut programs {
-                part_columns(&mut scan.program, columns)?;
-            }
-            build_parquet_parts(programs)
-        }
+        Shape::Parts { .. } => build_parquet_parts(programs),
         // Each range worker sorts the rows its range holds, projects them, then writes them.
         Shape::RangeSort {
             sort,
@@ -463,7 +458,7 @@ fn send_just(programs: &[NodeProgram], columns: &[u32]) -> bool {
 
 /// What a row query's root projects its rows to, in the order of `columns`: a file has every
 /// result column, though two be one column of the rows, which an answer holds once.
-fn root_project(
+pub(crate) fn root_project(
     sink: Sink,
     project: &Option<Vec<u32>>,
     columns: &[ResultColumn],
@@ -472,18 +467,6 @@ fn root_project(
         Sink::Parquet { .. } => Some(columns.iter().map(|column| column.column).collect()),
         Sink::Rows => project.clone(),
     }
-}
-
-/// `program`, a scan that writes its rows as Parquet, writing the result columns `columns`.
-fn part_columns(program: &mut ScanProgram, columns: &[ResultColumn]) -> WcolResult<()> {
-    let ScanOutput::Rows(rows) = &mut program.output else {
-        return Ok(());
-    };
-    if let RowSend::Parquet { columns: file, .. } = &mut rows.send {
-        rows.columns = columns.iter().map(|column| column.column).collect();
-        *file = row_export(&program.catalog, &[], columns)?;
-    }
-    Ok(())
 }
 
 /// The catalog the scans read, with their row id and computed columns.

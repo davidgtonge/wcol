@@ -313,6 +313,8 @@ pub(crate) fn node_programs(
                 table_objects.map_or(&[], |table| &table.objects),
             );
             best_units_first(&mut own_units, &program);
+            // Planned over its table's objects alone, it reads them where they stand in the job.
+            program.source.shift(table.first_source)?;
             // Units are of one object, whose scans share them.
             let source = program.source.input.source();
             let work = source

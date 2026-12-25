@@ -58,8 +58,8 @@ pub(crate) fn plan_join<'s>(
     let (kind, sides) = (join.kind, join.sides);
     let read = [sources.table(sides[0].0 .0)?, sources.table(sides[1].0 .0)?];
     let tables = [
-        Table::new(sides[0].0 .0, read[0].files())?,
-        Table::new(sides[1].0 .0, read[1].files())?,
+        read[0].planned(sides[0].0 .0)?,
+        read[1].planned(sides[1].0 .0)?,
     ];
     let leaves = [tables[0].files.leaves()?, tables[1].files.leaves()?];
     let columns: Vec<Column<'_>> = (sides.iter().zip(read).zip(leaves))
@@ -242,8 +242,7 @@ impl PlannedJoin<'_> {
                     .plan
                     .project()
                     .ok_or("a join side's scan sends its columns")?;
-                let start = self.read[at].places().start;
-                sent_by_key(program, sent, &side.hashed, tasks, start, at as u16)?;
+                sent_by_key(program, sent, &side.hashed, tasks, at as u16)?;
             }
             Ok(programs)
         };
@@ -358,14 +357,12 @@ fn producer(
 }
 
 /// `scan`, side `side`'s, sending `sent`, its key first, to `tasks` join tasks by the key's
-/// hash, reading its objects where they stand among the job's, from `start`. Its units are
-/// claimed apart from the other side's, which may read the same objects.
+/// hash. Its units are claimed apart from the other side's, which may read the same objects.
 fn sent_by_key(
     scan: &mut NodeProgram,
     sent: &[u32],
     keys: &[u32],
     tasks: u32,
-    start: usize,
     side: u16,
 ) -> WcolResult<()> {
     let ScanOutput::Rows(rows) = &mut scan.program.output else {
@@ -379,10 +376,8 @@ fn sent_by_key(
             partitions: tasks,
         },
     };
-    scan.program.source.shift(start)?;
     if let Some(work) = &mut scan.work {
         work.group.set = side;
-        work.group.shift(start)?;
     }
     Ok(())
 }

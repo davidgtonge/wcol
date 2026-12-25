@@ -156,15 +156,6 @@ impl WorkGroup {
     pub fn packed(self) -> u32 {
         u32::from(self.set) << 16 | u32::from(self.source)
     }
-
-    /// The group of scans that read their object where it stands among a job's, their table's
-    /// first at `start`, as [`ScanSource::shift`](wcol_exec::tasks::scan::program::ScanSource::shift)
-    /// makes them.
-    pub(crate) fn shift(&mut self, start: usize) -> Result<(), &'static str> {
-        self.source = u16::try_from(usize::from(self.source).saturating_add(start))
-            .map_err(|_| "more than 65535 source objects")?;
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

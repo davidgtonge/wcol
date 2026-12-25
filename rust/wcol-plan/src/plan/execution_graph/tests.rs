@@ -1413,11 +1413,7 @@ fn a_column_is_null_free_when_every_footer_counts_no_null() {
 
 #[test]
 fn a_work_group_packs_its_set_above_its_source() {
-    let mut group = WorkGroup::of(3);
-    assert_eq!(group.packed(), 3);
-    group.set = 2;
-    group.shift(4).unwrap();
-    assert_eq!(group, WorkGroup { set: 2, source: 7 });
+    assert_eq!(WorkGroup::of(3).packed(), 3);
+    let group = WorkGroup { set: 2, source: 7 };
     assert_eq!(group.packed(), (2 << 16) | 7);
-    assert_eq!(group.shift(65_529), Err("more than 65535 source objects"));
 }

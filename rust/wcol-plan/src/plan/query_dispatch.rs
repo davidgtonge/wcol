@@ -58,15 +58,25 @@ pub(crate) struct Table<'a> {
     pub files: TableFiles<'a>,
     pub metadata: ParquetMetadataCatalog,
     pub catalog: Vec<CatalogColumn>,
+    /// Where its first object stands among the sources of the job that reads it, which its
+    /// scans read it from: planning numbers its objects from 0.
+    pub first_source: usize,
 }
 
 impl<'a> Table<'a> {
-    /// Table `name`, backed by `files`, which share one schema.
+    /// Table `name`, backed by `files`, which share one schema: the job's only objects.
     pub fn new(name: &str, files: TableFiles<'a>) -> WcolResult<Self> {
+        Self::among(name, files, 0)
+    }
+
+    /// Table `name`, backed by `files`, which share one schema, the first of them
+    /// `first_source` among its job's sources.
+    pub fn among(name: &str, files: TableFiles<'a>, first_source: usize) -> WcolResult<Self> {
         Ok(Self {
             catalog: files.catalog()?,
             metadata: files.statistics(name),
             files,
+            first_source,
         })
     }
 }
@@ -180,13 +190,14 @@ pub fn plan_query_job(
 ) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
     let files = TableFiles::Parquet(objects.to_vec());
     let planned = plan_leaves(sql, files.leaves()?).map_err(|err| err.context("sql"))?;
-    plan_logical_job(planned, files, node_count, batch_rows, config)
+    let table = Table::new(&planned.0.table, files)?;
+    plan_logical_job(planned, &table, node_count, batch_rows, config)
 }
 
-/// [`plan_query_job`] of a query already planned.
+/// [`plan_query_job`] of a query already planned, over `table`, the one it names.
 pub(crate) fn plan_logical_job(
     (mut logical, output): PlannedQuery,
-    files: TableFiles<'_>,
+    table: &Table<'_>,
     node_count: u32,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
@@ -199,16 +210,15 @@ pub(crate) fn plan_logical_job(
     let one_group = logical.aggregate().is_some_and(|a| a.group_by.is_empty());
     let counted = one_group && logical.computed.is_empty() && config.parquet.is_none();
     if logical.columns.is_empty() && !counted {
-        logical.columns.extend(narrowest(&files));
+        logical.columns.extend(narrowest(&table.files));
     }
-    check_read(&logical.columns, &files)?;
+    check_read(&logical.columns, &table.files)?;
     let logical =
         break_ties_at_limit(logical, &output).map_err(|err| WcolError::from(err).context("sql"))?;
-    let table = Table::new(&logical.table, files)?;
     let (logical, output) = derive_keys(logical, output, &table.metadata);
-    let plan = lower(&logical, &table, node_count, config)?;
+    let plan = lower(&logical, table, node_count, config)?;
     let columns = result_columns(&plan, &output)?;
-    let exec = plan_graph(&plan, &table, batch_rows, config, &columns)?;
+    let exec = plan_graph(&plan, table, batch_rows, config, &columns)?;
     Ok((exec, plan, columns))
 }
 

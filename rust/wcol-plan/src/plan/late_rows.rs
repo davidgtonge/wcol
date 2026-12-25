@@ -153,11 +153,12 @@ fn group_bytes<'a>(
     groups.into_values()
 }
 
-/// The late query of `logical` and the table it reads, among `objects`, or `None` when one pass
-/// reads it.
+/// The late query of `logical` and the table it reads, `objects`, the job's sources from
+/// `start` on, or `None` when one pass reads it.
 fn late_query<'a>(
     logical: &WcolLogicalPlan,
     objects: &[(&'a str, &'a Plan)],
+    start: usize,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Option<(LateQuery, Table<'a>)>> {
@@ -167,7 +168,7 @@ fn late_query<'a>(
     let Some(mut query) = limited_rows(logical, row_id) else {
         return Ok(None);
     };
-    let table = Table::new(&logical.table, files)?;
+    let table = Table::among(&logical.table, files, start)?;
     if !worth_reading_late(&query, logical, &table, batch_rows, config)? {
         return Ok(None);
     }
@@ -239,14 +240,16 @@ impl LateQuery {
 }
 
 /// The first graph of a late row query: its winners' row ids, under one result column
-/// that names the row-id column. `None` when the query reads its rows in one pass.
+/// that names the row-id column. `None` when the query reads its rows in one pass. It reads
+/// `objects` as the job's sources from `start` on, which its row ids name.
 pub fn plan_late_pick(
     (logical, _): &PlannedQuery,
     objects: &[(&str, &Plan)],
+    start: usize,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Option<(ExecutionPlan, crate::plan::ScanPlan, Vec<ResultColumn>)>> {
-    let Some((query, table)) = late_query(logical, objects, batch_rows, config)? else {
+    let Some((query, table)) = late_query(logical, objects, start, batch_rows, config)? else {
         return Ok(None);
     };
     let plan = lower_rows(&query.pick(), &table, config.max_nodes, config)?;
@@ -274,7 +277,7 @@ pub fn plan_late_read(
     config: &PhysicalPlannerConfig,
     sink: Sink,
 ) -> WcolResult<(ExecutionPlan, Vec<ResultColumn>)> {
-    let (query, table) = late_query(logical, objects, batch_rows, config)?
+    let (query, table) = late_query(logical, objects, start, batch_rows, config)?
         .ok_or("this query does not read its rows late")?;
     let columns = row_result_columns(items)?;
     let ids = i64_column_values(picked, query.row_id)?;
@@ -342,9 +345,10 @@ fn read_back_scans(
             .unwrap_or(0)
     };
     let ids_of = objects.iter().map(|(id, _)| *id);
-    let table = Table::new(
+    let table = Table::among(
         &query.table,
         TableFiles::Parquet(ids_of.zip(&narrowed).collect()),
+        start,
     )?;
     let groups = column_groups(&query.projection, width, SCAN_GROUP_BYTES, |group| {
         let logical = query.read_back(group, ids);

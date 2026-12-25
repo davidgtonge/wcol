@@ -329,11 +329,9 @@ impl Planned<'_> {
     ) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
         match self {
             Self::Table(planned, table) => {
-                let (planned, files) = (PlannedQuery::clone(planned), table.files());
-                let (mut exec, plan, columns) =
-                    plan_logical_job(planned, files, config.max_nodes, batch_rows, config)?;
-                table.place(&mut exec)?;
-                Ok((exec, plan, columns))
+                let planned = PlannedQuery::clone(planned);
+                let table = table.planned(&planned.0.table)?;
+                plan_logical_job(planned, &table, config.max_nodes, batch_rows, config)
             }
             Self::Join(join) => {
                 let (exec, plan, columns) = join.place(batch_rows, config)?;
@@ -411,20 +409,18 @@ fn next_graph<'s>(
     if let Some(Sink::Parquet(_)) = late {
         check_exported(&planned.1)?;
     }
+    let start = table.places().start;
     // A step left after the nested queries' is the pick's: only a late read runs one.
     match (late, steps) {
-        (Some(_), []) => match plan_late_pick(&planned, objects, batch_rows, config)? {
-            Some((mut exec, plan, columns)) => {
-                table.place(&mut exec)?;
+        (Some(_), []) => match plan_late_pick(&planned, objects, start, batch_rows, config)? {
+            Some((exec, plan, columns)) => {
                 Ok(Next::Pick(exec, columns, plan.estimated_group_bytes))
             }
             None => Ok(Next::Query(Planned::Table(Box::new(planned), table))),
         },
         (Some(sink), [picked]) => {
-            let start = table.places().start;
-            let (mut exec, columns) =
+            let (exec, columns) =
                 plan_late_read(&planned, objects, start, picked, batch_rows, config, sink)?;
-            table.place(&mut exec)?;
             Ok(Next::ReadBack(exec, columns))
         }
         (None, []) => Ok(Next::Query(Planned::Table(Box::new(planned), table))),

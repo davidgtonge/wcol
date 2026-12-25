@@ -115,6 +115,8 @@ pub struct PlannerHints {
     pub hash_reducers: Option<u32>,
     /// The memory the host runs each graph within, every task's floor reserved at once.
     pub memory_bytes: Option<u64>,
+    /// The fewest rows a query reads for a text key to be grouped by its fingerprint.
+    pub fingerprint_rows: Option<u64>,
 }
 
 impl PlannerHints {
@@ -211,6 +213,7 @@ pub fn parse_hints(value: &Value) -> WcolResult<PlannerHints> {
             .transpose()
             .map_err(|_| bad_input("hashReducers does not fit"))?,
         memory_bytes: count("memoryBytes")?,
+        fingerprint_rows: count("fingerprintRows")?,
     })
 }
 

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use wcol::package::{self, part_of_memory, Named, PANICKED};
+use wcol::package::{self, part_of_memory, Named, CLOSED, PANICKED};
 
 use crate::answer::{Answer, Reading};
 use crate::failure::{Failure, WcolError};
@@ -47,7 +47,7 @@ impl Connection {
     fn ask(&self, py: Python<'_>, sql: String) -> PyResult<Reading> {
         if self.closed.load(Ordering::Relaxed) {
             let why = "The connection is closed.".into();
-            return Err(WcolError::with("WCOL_CLOSED", why));
+            return Err(WcolError::with(CLOSED, why));
         }
         if self.turns.is_mine() {
             return Err(PyRuntimeError::new_err(

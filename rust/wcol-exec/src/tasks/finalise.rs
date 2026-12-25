@@ -76,26 +76,52 @@ const KEY_PLUS: u8 = 1;
 const CONSTANT: u8 = 2;
 const APPLY: u8 = 3;
 
-/// The operations of an [`Apply`], tagged by place.
-const OPS: [ValueOp; 17] = [
-    ValueOp::Add,
-    ValueOp::Sub,
-    ValueOp::Mul,
-    ValueOp::Div,
-    ValueOp::Round,
-    ValueOp::And,
-    ValueOp::Or,
-    ValueOp::Compare(CmpOp::Eq),
-    ValueOp::Compare(CmpOp::NotEq),
-    ValueOp::Compare(CmpOp::Lt),
-    ValueOp::Compare(CmpOp::LtEq),
-    ValueOp::Compare(CmpOp::Gt),
-    ValueOp::Compare(CmpOp::GtEq),
-    ValueOp::NullIf,
-    ValueOp::Coalesce,
-    ValueOp::RootDiv,
-    ValueOp::AddWhole,
-];
+/// An [`Apply`]'s operation's tag. A match, so an operation without a tag does not compile.
+fn op_tag(op: ValueOp) -> u8 {
+    match op {
+        ValueOp::Add => 0,
+        ValueOp::Sub => 1,
+        ValueOp::Mul => 2,
+        ValueOp::Div => 3,
+        ValueOp::Round => 4,
+        ValueOp::And => 5,
+        ValueOp::Or => 6,
+        ValueOp::Compare(CmpOp::Eq) => 7,
+        ValueOp::Compare(CmpOp::NotEq) => 8,
+        ValueOp::Compare(CmpOp::Lt) => 9,
+        ValueOp::Compare(CmpOp::LtEq) => 10,
+        ValueOp::Compare(CmpOp::Gt) => 11,
+        ValueOp::Compare(CmpOp::GtEq) => 12,
+        ValueOp::NullIf => 13,
+        ValueOp::Coalesce => 14,
+        ValueOp::RootDiv => 15,
+        ValueOp::AddWhole => 16,
+    }
+}
+
+/// The operation `tag` is [`op_tag`] of.
+fn tag_op(tag: u8) -> Option<ValueOp> {
+    Some(match tag {
+        0 => ValueOp::Add,
+        1 => ValueOp::Sub,
+        2 => ValueOp::Mul,
+        3 => ValueOp::Div,
+        4 => ValueOp::Round,
+        5 => ValueOp::And,
+        6 => ValueOp::Or,
+        7 => ValueOp::Compare(CmpOp::Eq),
+        8 => ValueOp::Compare(CmpOp::NotEq),
+        9 => ValueOp::Compare(CmpOp::Lt),
+        10 => ValueOp::Compare(CmpOp::LtEq),
+        11 => ValueOp::Compare(CmpOp::Gt),
+        12 => ValueOp::Compare(CmpOp::GtEq),
+        13 => ValueOp::NullIf,
+        14 => ValueOp::Coalesce,
+        15 => ValueOp::RootDiv,
+        16 => ValueOp::AddWhole,
+        _ => return None,
+    })
+}
 
 fn encode_value(value: GroupValue, out: &mut Vec<u8>) {
     let (tag, a, b, c) = match value {
@@ -107,8 +133,7 @@ fn encode_value(value: GroupValue, out: &mut Vec<u8>) {
         GroupValue::KeyPlus { key, delta } => (KEY_PLUS, key, 0, delta),
         GroupValue::Constant(value) => (CONSTANT, 0, 0, value),
         GroupValue::Apply(Apply { op, left, right }) => {
-            let op = OPS.iter().position(|o| *o == op).unwrap_or(OPS.len());
-            out.extend([APPLY, op as u8]);
+            out.extend([APPLY, op_tag(op)]);
             for operand in [left, right] {
                 let (kind, value) = match operand {
                     Operand::Key(at) => (0, u64::from(at)),
@@ -132,9 +157,7 @@ fn encode_value(value: GroupValue, out: &mut Vec<u8>) {
 fn decode_value(cur: &mut PlanCursor<'_>) -> WcolResult<GroupValue> {
     let tag = cur.u8()?;
     if tag == APPLY {
-        let op = *OPS
-            .get(usize::from(cur.u8()?))
-            .ok_or_else(|| WcolError::from("computed value operation"))?;
+        let op = tag_op(cur.u8()?).ok_or_else(|| WcolError::from("computed value operation"))?;
         let mut operand = || {
             let (kind, value) = (cur.u8()?, cur.u64()?);
             let at = || u32::try_from(value).map_err(|_| WcolError::from("computed value operand"));

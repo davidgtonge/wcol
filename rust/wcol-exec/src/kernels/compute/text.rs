@@ -651,9 +651,10 @@ impl Text {
                 let len = sum((0..rows)
                     .filter(|&row| keep(row))
                     .map(|row| span(row).len()));
+                let past = "a batch's mapped text past memory";
                 let most = len
                     .and_then(|len| growth.most(len, rows))
-                    .ok_or("a batch's mapped text past memory")?;
+                    .ok_or(WcolError::new(ErrorClass::Refused, past))?;
                 let seen = &mut self.seen;
                 seen.fill(0);
                 write_rows(

@@ -354,6 +354,31 @@ fn residual_floor(filter: Vec<Predicate>, computed: Vec<Computed>) -> usize {
     task_bytes(&program, slots, 1).unwrap() - program.heap_bytes()
 }
 
+/// A scan the scanner does not scan is its limit on a valid file, so its floor is refused with
+/// the scanner's own message, as its planner refuses it: here a chunk past 128 TiB of its file.
+#[test]
+fn a_floor_of_a_scan_the_scanner_refuses_is_refused() {
+    let slots = Slots {
+        input: 0,
+        output: 32 << 10,
+    };
+    let mut program = program(Vec::new(), rows(RowSend::Coordinator));
+    let parquet = program.source.input.parquet_mut().unwrap();
+    parquet.groups[1].chunks[0].offset = 1 << 47;
+    let refused = task_bytes(&program, slots, 1).unwrap_err();
+    let far = "scanner: column 2 of row group 3 ends past 128 TiB of its file";
+    assert_eq!(
+        refused,
+        ScanTaskError::Open(WcolError::new(ErrorClass::Refused, far))
+    );
+    let refused = WcolError::from(refused);
+    assert_eq!(refused.class(), ErrorClass::Refused);
+    assert_eq!(
+        refused.as_str(),
+        format!("the scan task cannot open: {far}")
+    );
+}
+
 #[test]
 fn remaining_predicates_stay_on_the_batch_filter() {
     let like = Predicate::Like {

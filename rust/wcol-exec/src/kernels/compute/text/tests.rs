@@ -793,3 +793,26 @@ fn mapped_text_past_4_gib_is_refused() {
         );
     }
 }
+
+/// A batch's rows whose bound overflows is as much WCOL's limit on valid rows as one past
+/// 4 GiB, and refused as it is.
+#[test]
+fn a_batch_whose_mapped_text_bound_overflows_is_refused() {
+    let columns = [text_column(0, &[0, 2], b"ab", &[1])];
+    let batch = WcolBatch {
+        row_count: 1,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let mut text = Text::new(&TextMap::Lower, 1).unwrap();
+    text.growth = Growth {
+        times: usize::MAX,
+        per: 1,
+        text: 0,
+    };
+    let refused = text
+        .compute(1, columns[0], &batch, None, &mut [0])
+        .unwrap_err();
+    assert_eq!(refused.class(), ErrorClass::Refused);
+    assert_eq!(refused.as_str(), "a batch's mapped text past memory");
+}

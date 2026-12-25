@@ -19,7 +19,7 @@ use crate::tasks::scan::combine::{self, ROW_HASH_BYTES};
 #[cfg(feature = "csv")]
 use crate::tasks::scan::csv::CsvScan;
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
-use crate::tasks::scan::program::scanner::{scan_bytes, RowGroupAt, Unscannable};
+use crate::tasks::scan::program::scanner::{scan_bytes, RowGroupAt};
 use crate::tasks::scan::program::{
     predicates_bytes, RowGroups, RowSend, Rows, ScanInput, ScanOutput, ScanProgram,
 };
@@ -187,11 +187,11 @@ fn source_bytes(program: &ScanProgram) -> Result<usize, ScanTaskError> {
 /// for two; and their footer bounds, if a bound may skip row groups by them
 /// ([`skipping_bytes`]).
 fn parquet_bytes(program: &ScanProgram, parquet: &RowGroups) -> Result<usize, ScanTaskError> {
-    let unscannable = |err: Unscannable| ScanTaskError::open(err.to_string());
-    let footer = program.footer().map_err(unscannable)?;
+    let footer = program.footer().map_err(ScanTaskError::open)?;
     let RowGroups { groups, scan } = parquet;
     let (batch_rows, dictionaries) = (program.batch_rows as usize, program.output.dictionaries());
-    let scanner = scan_bytes(&footer, scan, batch_rows, dictionaries).map_err(unscannable)?;
+    let scanner =
+        scan_bytes(&footer, scan, batch_rows, dictionaries).map_err(ScanTaskError::open)?;
     let chunks: usize = groups.iter().map(|group| group.chunks.len()).sum();
     let planned = groups.len() * size_of::<IngestGroup>() + chunks * size_of::<IngestGroupChunk>();
     // A footer row group's rows and where it is, and its chunks.

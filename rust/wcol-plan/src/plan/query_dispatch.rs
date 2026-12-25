@@ -451,15 +451,7 @@ fn scan_program(
     let scan = scan.map_err(|err| {
         // The planner sized the scan from footers it checked: what is left is what the scanner
         // cannot scan.
-        let class = match err {
-            Unscannable::Scanner(_) | Unscannable::TooLarge { .. } | Unscannable::TooFar { .. } => {
-                ErrorClass::Refused
-            }
-            Unscannable::MissingChunk { .. }
-            | Unscannable::UnknownColumn(_)
-            | Unscannable::Footer(_) => ErrorClass::Bug,
-        };
-        WcolError::new(class, format!("node {}: {err}", node.0))
+        WcolError::from(err).context(format_args!("node {}", node.0))
     })?;
     if let Some(parquet) = program.source.input.parquet_mut() {
         parquet.scan = scan;

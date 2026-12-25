@@ -361,10 +361,13 @@ unsafe fn external(env: napi_env, held: Box<dyn Any + Send>) -> Result<napi_valu
         drop(unsafe { Box::from_raw(held.cast::<Box<dyn Any + Send>>()) });
     }
     let held = Box::into_raw(Box::new(held));
-    // SAFETY: the caller's.
-    given("a held value", |to| unsafe {
-        sys::napi_create_external(env, held.cast(), Some(free), null_mut(), to)
-    })
+    // SAFETY: the caller's; a value Node.js did not take is still this function's to free.
+    unsafe {
+        given("a held value", |to| {
+            sys::napi_create_external(env, held.cast(), Some(free), null_mut(), to)
+        })
+        .inspect_err(|_| drop(Box::from_raw(held)))
+    }
 }
 
 /// Every exported function's way in: `data` is the [`Function`].

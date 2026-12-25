@@ -37,6 +37,7 @@ import { type GraphRun, runPrepared } from "./run.ts";
 import {
   ALARM_MS,
   type CommittedObject,
+  committedObjects,
   decideRetry,
   readDurableRow,
   errorMessage,
@@ -145,7 +146,7 @@ async function durableOutputs(ctx: GraphJobContext, jobId: string, graph: GraphP
     let list = lists.get(row.outputsKey);
     if (!list) {
       const object = await bucket.get(row.outputsKey);
-      list = object?.body ? (JSON.parse(await object.text()) as CommittedObject[]) : [];
+      list = object?.body ? committedObjects(await object.text()) : [];
       lists.set(row.outputsKey, list);
     }
     const objects = list.filter((object) => object.taskId === task.id);

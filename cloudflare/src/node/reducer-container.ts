@@ -19,6 +19,7 @@ import { refuseScanEdge } from "./reducer.ts";
 import { exportReducerOutput } from "./reducer-export.ts";
 import type { PreparedOutput, ReducerPlacementFacts } from "./types.ts";
 import type { AcceptScanEdgeParams, GraphTaskEnv, HashAttemptParams, PrepareReducerHandle, PrepareReducerParams } from "./types.ts";
+import { deferred } from "../../../src/runtime/concurrency.ts";
 
 const REDUCER_PORT = 8080;
 /** The `images` entry in `wrangler.node.toml`. */
@@ -37,21 +38,15 @@ function reducerFailure(answer: string): WcolError | undefined {
   return code ? new WcolError(errorClassOfCode(Number(code)), `container reducer: ${why}`) : undefined;
 }
 
-/** Settles once this attempt's reducer has started; scans may reach it before that. */
-function gate(): { promise: Promise<void>; open: () => void; fail: (error: unknown) => void } {
-  let open!: () => void;
-  let fail!: (error: unknown) => void;
-  const promise = new Promise<void>((resolve, reject) => ((open = resolve), (fail = reject)));
-  // A failed prepare is reported by prepare itself; waiting scans see it when they await.
-  promise.catch(() => undefined);
-  return { promise, open, fail };
-}
-
 export class WcolReducer extends DurableObject<GraphTaskEnv> {
   /** Scan edges this reducer was given; a finished scan that sent none is marked absent. */
   private readonly opened = new Set<number>();
   private expectedScans = 0;
-  private started = gate();
+  /**
+   * Settles once this attempt's reducer has started; scans may reach it before that. A failed
+   * prepare is reported by prepare itself; waiting scans see it when they await.
+   */
+  private started = deferred();
   /** Set when this object stops its own container, whose SIGKILL (exit 137) is then expected. */
   private stopping = false;
   /** This attempt's first failure here, for the abort that follows it. */
@@ -75,7 +70,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
         body: params.program as Uint8Array<ArrayBuffer>,
       });
     } catch (error) {
-      this.started.fail(error);
+      this.started.reject(error);
       await this.shutDown();
       throw error;
     }
@@ -86,7 +81,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     // The output request is opened before scans are let in, so it is waiting when they send.
     const output = this.output();
     const body = params.output?.kind === "parquet" ? this.exported(output, params.taskId, params.output) : output;
-    this.started.open();
+    this.started.resolve();
     return { ready: true, invokedSlots: [params.slot], body };
   }
 
@@ -141,7 +136,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
   }
 
   async abortHashAttempt(params: HashAttemptParams & { error?: string }): Promise<ErrorReceipt | undefined> {
-    this.started.fail(new WcolError("retryable", `attempt aborted: ${params.error ?? "no reason"}`));
+    this.started.reject(new WcolError("retryable", `attempt aborted: ${params.error ?? "no reason"}`));
     // A scan the failed reducer cut off can bring the abort before the reducer's output ends.
     if (!this.failure && this.container().running) {
       const status = await raceTimeout(this.reducerCall("/status"), STATUS_TIMEOUT_MS);
@@ -165,7 +160,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     }
     const late = new WcolError("retryable", `container reducer passed its ${DEADLINE_MS} ms deadline`);
     this.noteFailure(late);
-    this.started.fail(late);
+    this.started.reject(late);
     await this.shutDown();
   }
 

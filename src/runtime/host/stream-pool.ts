@@ -11,6 +11,7 @@ import { wasmLastError, wasmMemoryU8 } from "./wasm.ts";
 import { stepAsk, type StepAsk } from "./pool-step.ts";
 import { pumpReadableToWriter } from "./pool-streams.ts";
 import { createPoolTiming, type PoolStats, type PoolTiming } from "./pool-timing.ts";
+import { deferred, type Deferred } from "../concurrency.ts";
 
 export type { PoolProfile, PoolStats } from "./pool-timing.ts";
 
@@ -84,7 +85,7 @@ type Phase =
   /** Loaded, with nothing asked of it. */
   | { readonly kind: "parked" }
   /** Running a request, which `answered` settles. */
-  | { readonly kind: "answering"; readonly answered: Settleable }
+  | { readonly kind: "answering"; readonly answered: Deferred<void> }
   /** Finished, or failed: `Pool.failure` says which. It steps no more; its outputs can still be read. */
   | { readonly kind: "ended" }
   /** Let go by its host: `freed` once its last run is over and the session is given back. */
@@ -105,8 +106,8 @@ type Pool = {
   runs: Promise<void>;
   /** Aborted by the first failure, or by a host that gives the pool up once it has finished. */
   readonly failure: AbortController;
-  readonly ready: Settleable;
-  readonly finished: Settleable;
+  readonly ready: Deferred<void>;
+  readonly finished: Deferred<void>;
   readonly inputs: Ports;
   readonly outputs: Ports;
   /** The input ports with a stream attached, or sealed. */
@@ -121,22 +122,8 @@ type Pool = {
 /** One side's ports. A port holds its stream's call until it `isReady`; a stream makes one call at a time. */
 type Ports = {
   readonly isReady: (pool: Pool, port: number) => boolean;
-  readonly held: (Pick<Settleable, "resolve" | "reject"> | undefined)[];
+  readonly held: (Pick<Deferred<void>, "resolve" | "reject"> | undefined)[];
 };
-
-type Settleable = ReturnType<typeof settleable>;
-
-/** A promise settled from outside, observed so an unawaited rejection is never unhandled. */
-function settleable() {
-  let resolve!: () => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<void>((done, failed) => {
-    resolve = done;
-    reject = failed;
-  });
-  promise.catch(() => undefined);
-  return { promise, resolve, reject };
-}
 
 export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
   const { inputs, outputs, wasm } = options;
@@ -155,8 +142,8 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
     loop: "resting",
     runs: Promise.resolve(),
     failure: new AbortController(),
-    ready: settleable(),
-    finished: settleable(),
+    ready: deferred(),
+    finished: deferred(),
     inputs: { isReady: inputFree, held: Array.from({ length: inputs }, () => undefined) },
     outputs: { isReady: outputReady, held: Array.from({ length: outputs }, () => undefined) },
     takenInputs: new Set(),
@@ -204,7 +191,7 @@ function park(pool: Pool): void {
 async function request(pool: Pool, kind: number, bytes: Uint8Array): Promise<Uint8Array> {
   if (pool.phase.kind !== "parked") throw new WcolError("retryable", "resident graph is unavailable or busy");
   sendCommand(pool.wasm, pool.handle, kind, bytes);
-  const answered = settleable();
+  const answered = deferred();
   pool.phase = { kind: "answering", answered };
   wake(pool);
   await answered.promise;

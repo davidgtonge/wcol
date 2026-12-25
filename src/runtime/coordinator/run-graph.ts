@@ -12,7 +12,7 @@ import { COORDINATOR_SLOT, type TaskKind } from "../execution-graph.ts";
 import type { ExportObject } from "../host/hive-upload-sink.ts";
 import type { GraphPlan } from "./job-replay.ts";
 import { finalizerInputBudget, finalizerInputGuard } from "./task-errors.ts";
-import { classOf, present, WcolError } from "../error-class.ts";
+import { classOf, messageOf, present, WcolError } from "../error-class.ts";
 import { createStageTimeline, type StageTimeline } from "./stage-timeline.ts";
 import { createLimiter } from "../concurrency.ts";
 
@@ -24,8 +24,9 @@ export const DEFAULT_LIMITS = { openingConcurrency: 6, maxActiveIngress: 8, maxA
 /** How long an abort may take before the job reports its failure anyway. */
 const ABORT_BOUND_MS = 5_000;
 
-function failureText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+/** Whether `message` is the platform's of an overloaded Durable Object: it says so in text alone. */
+export function saysOverloaded(message: string): boolean {
+  return message.includes("Durable Object is overloaded");
 }
 
 /**
@@ -37,8 +38,8 @@ export function preferHashFailure(current: unknown, next: unknown): unknown {
   if (!current) return next;
   const rank = (error: unknown) => {
     if (classOf(error) !== "retryable") return 0;
-    const message = failureText(error);
-    if (message.includes("Durable Object is overloaded")) return 0;
+    const message = messageOf(error);
+    if (saysOverloaded(message)) return 0;
     if (
       message.includes("transport EOF")
       || message.includes("disconnected prematurely")

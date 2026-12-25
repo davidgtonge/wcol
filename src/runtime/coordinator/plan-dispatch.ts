@@ -189,6 +189,9 @@ export type JobPlanRequest = {
   hashReducers?: number;
 };
 
+/** Rows a scan decodes at a time unless the request says: `BATCH_ROWS` in `rust/wcol/src/query.rs`. */
+export const BATCH_ROWS = 32_768;
+
 /**
  * The `wcol_plan_job` request bytes (Rust `plan_job_wire`): the root rows of the job's steps run
  * so far, then the request (`parse_plan_request`).
@@ -218,7 +221,7 @@ function encodeJobPlanRequest(options: JobPlanRequest, steps: readonly Uint8Arra
   u32(steps.length);
   for (const step of steps) bytes(step);
   u32(options.maxNodes);
-  u32(options.batchRows ?? 32_768);
+  u32(options.batchRows ?? BATCH_ROWS);
   bytes(body);
   u32(options.footers.length);
   for (const footer of options.footers) {
@@ -235,6 +238,13 @@ function encodeJobPlanRequest(options: JobPlanRequest, steps: readonly Uint8Arra
   if (options.hashReducers != null) u32(options.hashReducers);
   return input;
 }
+
+/** `encode_job_plan`'s kinds (`rust/wcol-plan/src/plan/job_plan/wire.rs`); a step's graph is not the job's last. */
+const PLAN_JSON = 0;
+const PLAN_PARQUET = 1;
+const PLAN_MODEL = 3;
+const PLAN_JSON_STEP = 4;
+const PLAN_PARQUET_STEP = 5;
 
 /** The job's next graph, after its steps run so far gave `steps`, their root rows in order. */
 export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest, steps: readonly Uint8Array[] = []): JobPlan {
@@ -257,21 +267,22 @@ export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest, steps: re
     kind: out[pos] === 0 ? "estimate" : "upper_bound",
     bytes: Number(outView.getBigUint64(pos + 1, true)),
   });
-  switch (out[0]) {
-    case 0:
-    case 4: {
+  const kind = out[0];
+  switch (kind) {
+    case PLAN_JSON:
+    case PLAN_JSON_STEP: {
       const rowCap = read32();
       const graphWire = readBytes().slice();
-      return { kind: "json", rowCap, graph: decodeExecutionPlanWire(graphWire), graphWire, step: out[0] === 4, groupBytes: groupBytes() };
+      return { kind: "json", rowCap, graph: decodeExecutionPlanWire(graphWire), graphWire, step: kind === PLAN_JSON_STEP, groupBytes: groupBytes() };
     }
-    case 1:
-    case 5: {
+    case PLAN_PARQUET:
+    case PLAN_PARQUET_STEP: {
       const bucket = text();
       const prefix = text();
       const graphWire = readBytes().slice();
-      return { kind: "parquet", bucket, prefix, graph: decodeExecutionPlanWire(graphWire), graphWire, step: out[0] === 5, groupBytes: groupBytes() };
+      return { kind: "parquet", bucket, prefix, graph: decodeExecutionPlanWire(graphWire), graphWire, step: kind === PLAN_PARQUET_STEP, groupBytes: groupBytes() };
     }
-    case 3: {
+    case PLAN_MODEL: {
       const name = text();
       const numClusters = read32();
       const maxIterations = read32();
@@ -287,7 +298,7 @@ export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest, steps: re
       };
     }
     default:
-      throw new WcolError("bug", `unknown job plan kind ${out[0]}`);
+      throw new WcolError("bug", `unknown job plan kind ${kind}`);
   }
 }
 

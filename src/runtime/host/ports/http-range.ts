@@ -4,7 +4,7 @@
  * Neither follows a redirect: the caller checked this URL's host, not where it might lead.
  */
 
-import { classOfStatus, WcolError } from "../../error-class.ts";
+import { classOfStatus, messageOf, WcolError } from "../../error-class.ts";
 import { concatBytes } from "../bytes.ts";
 
 type Headers = Record<string, string | string[] | undefined>;
@@ -151,7 +151,7 @@ async function withRetry(what: string, send: () => Promise<RangeResponse>): Prom
     }
     if (attempt + 1 < MAX_ATTEMPTS) await pause(retryDelay(headers, attempt));
   }
-  const reason = lastError instanceof Error ? lastError.message : String(lastError);
+  const reason = messageOf(lastError);
   throw new WcolError("retryable", `${what} failed after ${MAX_ATTEMPTS} attempts: ${reason}`, { cause: lastError });
 }
 

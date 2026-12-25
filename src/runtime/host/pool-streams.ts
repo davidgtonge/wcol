@@ -1,6 +1,7 @@
 /** Streams into and out of a stream pool's ports. */
 import type { StreamPool } from "./stream-pool.ts";
 import { WcolError } from "../error-class.ts";
+import { deferred } from "../concurrency.ts";
 
 /**
  * The inputs of one attempt of a task, which can arrive before its pool opens. Each port takes
@@ -90,18 +91,6 @@ export function createPoolInputLatch(ports: number): PoolInputLatch {
   };
 }
 
-/** A promise settled from outside, observed so an unawaited rejection is never unhandled. */
-function settleable(): { promise: Promise<void>; resolve: () => void; reject: (error: unknown) => void } {
-  let resolve!: () => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<void>((done, fail) => {
-    resolve = done;
-    reject = fail;
-  });
-  promise.catch(() => undefined);
-  return { promise, resolve, reject };
-}
-
 /**
  * Forward a pool output to a hash partition RPC once its first byte arrives; a partition
  * with no rows opens nothing. Resolves when the consumer has drained the source; rejects
@@ -120,7 +109,7 @@ export async function hashScanOutputStream(
       if (first.done) return;
       if (first.value.byteLength > 0) lead = first.value;
     }
-    const drained = settleable();
+    const drained = deferred();
     const body = new ReadableStream<Uint8Array>({
       async pull(controller) {
         if (lead) {

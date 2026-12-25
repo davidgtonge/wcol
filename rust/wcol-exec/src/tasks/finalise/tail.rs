@@ -23,7 +23,7 @@ use crate::program::types::Window;
 use crate::tasks::finalise::coordinator::export_sink_columns;
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_data::error::WcolResult;
-use wcol_data::OwnedWcolBatch;
+use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress};
 
 use super::task::FinaliseError;
 use crate::tasks::row_sink::RowSink;
@@ -163,11 +163,25 @@ impl Tail {
                 CoordinatorStep::RowsById { .. } if !tail.whole.is_empty() => {
                     return Err(FinaliseError::tail("a join after a sort or window"));
                 }
-                CoordinatorStep::RowsById { row_id, ids } => {
+                CoordinatorStep::RowsById {
+                    row_id,
+                    ids,
+                    beside,
+                } => {
                     tail.whole.push(WholeStep::RowsById {
                         row_id: *row_id,
                         ids: ids.clone(),
                     });
+                    // The column group its plan came with is held, and counted, as the rows
+                    // read back are.
+                    if !beside.is_empty() {
+                        let mut frames = RowBatchWcsIngress::new();
+                        let fed = frames.feed(beside).and_then(|()| frames.finish_feed());
+                        fed.map_err(FinaliseError::tail)?;
+                        for batch in frames.take_batches() {
+                            tail.push(batch)?;
+                        }
+                    }
                 }
                 CoordinatorStep::Limit { skip, fetch } => tail.steps.push(Step::Limit {
                     skip: *skip,

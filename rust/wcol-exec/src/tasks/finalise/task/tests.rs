@@ -1569,6 +1569,7 @@ fn a_late_reads_column_groups_join_in_the_picks_order() {
     let join = |ids: Vec<i64>| CoordinatorStep::RowsById {
         row_id: ROW_ID,
         ids,
+        beside: Vec::new(),
     };
     let picked = vec![4, 1, 6, 2, 5, 3];
     let steps = vec![
@@ -1589,12 +1590,34 @@ fn a_late_reads_column_groups_join_in_the_picks_order() {
     );
 }
 
+/// The join takes one more column group from its plan: values the planner holds of the picked
+/// rows, which no scan reads back.
+#[test]
+fn a_late_reads_join_takes_the_column_group_its_plan_holds() {
+    let inputs = vec![row_stream([group_batch(REGION, &[1, 2, 3], |id| id * 10)])];
+    let picked = vec![3, 1, 2];
+    let steps = vec![
+        CoordinatorStep::RowsById {
+            row_id: ROW_ID,
+            ids: picked.clone(),
+            beside: row_stream([group_batch(USER, &[2, 3, 1], |id| -id)]),
+        },
+        CoordinatorStep::Project(vec![REGION, USER]),
+    ];
+    let want: Vec<_> = picked
+        .iter()
+        .map(|&id| vec![Some(id * 10), Some(-id)])
+        .collect();
+    assert_eq!(rows_in_order(&row_tail(steps, &inputs)), want);
+}
+
 #[test]
 fn a_row_finaliser_of_no_producers_writes_its_empty_answer() {
     // A late read that picked no rows: its join names none.
     let join = || CoordinatorStep::RowsById {
         row_id: ROW_ID,
         ids: Vec::new(),
+        beside: Vec::new(),
     };
     assert_eq!(row_tail(vec![join()], &[]), row_stream([]));
     let parquet = CoordinatorStep::Parquet {

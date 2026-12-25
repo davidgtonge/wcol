@@ -7,6 +7,7 @@ use crate::plan::physical_plan::{
 use wcol_data::catalog::{ColumnKind, Logical};
 use wcol_data::error::ErrorClass;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
+use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{AggExpr, AggKind, SortTarget, WindowFunction};
 use wcol_exec::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
@@ -279,7 +280,13 @@ fn output(shape: &Shape) -> ScanOutput {
         null_free: true,
     });
     let lent = lent_columns(source().input.columns(), &row_id());
-    scan_output(shape, &lent, &row_id(), &catalog, 4096).unwrap()
+    // The plan's one result column: what a scan that writes its rows as Parquet writes.
+    let results = [ResultColumn {
+        name: "written".into(),
+        column: 1,
+        print: Print::Plain,
+    }];
+    scan_output(shape, &lent, &row_id(), &catalog, 4096, &results).unwrap()
 }
 
 fn row_id() -> [Computed; 1] {
@@ -409,7 +416,6 @@ fn rows_go_where_the_plan_sends_them() {
     assert_eq!(any.keep, Keep::Any(3));
     assert_eq!(rows(at_root(vec![key(1)], limit(1, None))).keep, Keep::All);
     let written = rows(Shape::Parts {
-        project: Some(vec![1]),
         format: ExportFormat::plain(100),
         partition_columns: vec![1],
     });
@@ -419,7 +425,7 @@ fn rows_go_where_the_plan_sends_them() {
         RowSend::Parquet {
             format: ExportFormat::plain(100),
             columns: vec![ExportColumn {
-                name: "c1".into(),
+                name: "written".into(),
                 optional: false,
                 physical: INT64,
                 type_length: 0,

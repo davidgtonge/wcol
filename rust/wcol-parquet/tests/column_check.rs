@@ -373,7 +373,7 @@ fn a_read_page_gives_its_room_back_at_once() {
             Place {
                 index: slot,
                 row_group: 0,
-                slot: slot,
+                slot,
             },
             column,
             chunk(start),

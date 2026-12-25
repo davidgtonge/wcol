@@ -261,7 +261,8 @@ pub fn leaf_distinct_upper(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<Option<u64
 /// Why a file has no footer plan.
 #[derive(Debug)]
 pub enum FooterPlanError {
-    Message(&'static str),
+    /// A footer whose length does not fit a `usize`.
+    TooLarge,
     Footer(crate::footer::FooterError),
     Io(std::io::Error),
     Thrift(compact_parquet_thrift::Error),
@@ -270,7 +271,7 @@ pub enum FooterPlanError {
 impl std::fmt::Display for FooterPlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Message(message) => f.write_str(message),
+            Self::TooLarge => f.write_str("footer larger than address space"),
             Self::Footer(err) => write!(f, "parquet footer {err:?}"),
             Self::Io(err) => write!(f, "{err}"),
             Self::Thrift(err) => write!(f, "thrift {err:?}"),
@@ -285,9 +286,10 @@ impl From<FooterPlanError> for wcol_data::error::WcolError {
         use wcol_data::error::ErrorClass;
         let class = match value {
             FooterPlanError::Io(_) => ErrorClass::Retryable,
-            FooterPlanError::Message(_)
-            | FooterPlanError::Footer(_)
-            | FooterPlanError::Thrift(_) => ErrorClass::BadInput,
+            // A valid file, which WCOL does not read.
+            FooterPlanError::TooLarge
+            | FooterPlanError::Footer(footer::FooterError::ExternalFile) => ErrorClass::Refused,
+            FooterPlanError::Footer(_) | FooterPlanError::Thrift(_) => ErrorClass::BadInput,
         };
         Self::new(class, value.to_string())
     }
@@ -325,11 +327,49 @@ pub fn open_plan(path: &std::path::Path) -> Result<(File, Plan), FooterPlanError
     file.seek(SeekFrom::End(-8))?;
     file.read_exact(&mut tail)?;
     let range = crate::footer::metadata_range(size, &tail)?;
-    let len = usize::try_from(range.end - range.start)
-        .map_err(|_| FooterPlanError::Message("footer larger than address space"))?;
+    let len = usize::try_from(range.end - range.start).map_err(|_| FooterPlanError::TooLarge)?;
     let mut metadata = vec![0u8; len];
     file.seek(SeekFrom::Start(range.start))?;
     file.read_exact(&mut metadata)?;
     let plan = plan_footer(&metadata, size)?;
     Ok((file, plan))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::footer::FooterError;
+    use wcol_data::error::{ErrorClass, WcolError};
+
+    fn classed(error: FooterPlanError) -> (ErrorClass, String) {
+        let error = WcolError::from(error);
+        (error.class(), error.to_string())
+    }
+
+    #[test]
+    fn chunks_in_another_file_are_refused() {
+        assert_eq!(
+            classed(FooterError::ExternalFile.into()),
+            (ErrorClass::Refused, "parquet footer ExternalFile".into())
+        );
+    }
+
+    #[test]
+    fn a_footer_larger_than_the_address_space_is_refused() {
+        assert_eq!(
+            classed(FooterPlanError::TooLarge),
+            (
+                ErrorClass::Refused,
+                "footer larger than address space".into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_damaged_footer_is_bad_input() {
+        assert_eq!(
+            classed(FooterError::Trailer.into()),
+            (ErrorClass::BadInput, "parquet footer Trailer".into())
+        );
+    }
 }

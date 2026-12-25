@@ -46,10 +46,13 @@ impl Object {
         };
         // The text is wrong, where a prefix is right and only not read.
         let no_object = || not_one(ErrorClass::BadInput, "does not name an object of S3");
-        let rest = ["s3://", "s3a://", "s3n://"]
-            .iter()
-            .find_map(|scheme| path.strip_prefix(scheme));
-        let Some(rest) = rest else {
+        // Whatever its case, as a URL's is.
+        let of_s3 = |scheme: &str| {
+            ["s3", "s3a", "s3n"]
+                .iter()
+                .any(|known| scheme.eq_ignore_ascii_case(known))
+        };
+        let Some((_, rest)) = path.split_once("://").filter(|(scheme, _)| of_s3(scheme)) else {
             return no_object();
         };
         let (bucket, key) = rest.split_once('/').unwrap_or((rest, ""));
@@ -152,6 +155,9 @@ mod tests {
             ("lake", "db/day=1/a b.parquet")
         );
         assert_eq!(encoded(&object.key), "db/day%3D1/a%20b.parquet");
+        // A scheme is read whatever its case, as what sends a path here reads it.
+        let shouted = Object::parse("S3A://Lake/Db/a.parquet").unwrap();
+        assert_eq!(shouted.to_string(), "s3://Lake/Db/a.parquet");
         for path in ["s3:///k", "file:///x", "s3://b/a/../x", "s3://./x"] {
             let why = Object::parse(path).unwrap_err();
             let says = format!("{path} does not name an object of S3, as s3://bucket/key does");

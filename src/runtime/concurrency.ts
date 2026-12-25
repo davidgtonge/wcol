@@ -1,4 +1,5 @@
 import { WcolError } from "./error-class.ts";
+
 /** Run at most `max` tasks at once; the rest wait in arrival order. The one limiter for host work. */
 export function createLimiter(max: number): <T>(run: () => Promise<T>) => Promise<T> {
   if (!Number.isInteger(max) || max < 1) throw new WcolError("bug", `concurrency limit must be a positive integer (got ${max})`);

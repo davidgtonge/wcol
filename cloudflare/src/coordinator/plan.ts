@@ -210,7 +210,9 @@ async function objectBytes(bucket: R2OutputBucket, key: string): Promise<Uint8Ar
 
 export async function loadDescriptor(ctx: GraphJobContext, jobId: string, digest: string): Promise<JobDescriptor> {
   const bytes = await objectBytes(outputBucket(ctx.env), descriptorKey(jobId, digest));
-  if (!bytes) throw new WcolError("retryable", "job descriptor missing");
+  // Written once, beside the first attempt, from a plan held in memory: no later attempt can
+  // write it again, so a job without it is lost, and trying again finds the same.
+  if (!bytes) throw new WcolError("bug", "job descriptor missing");
   return JSON.parse(new TextDecoder().decode(bytes)) as JobDescriptor;
 }
 
@@ -254,7 +256,8 @@ function storedPlan(descriptor: JobDescriptor, executable: ExecutionPlan, graphW
 /** A job as recovery runs it: its immutable graph, read back from R2 once. */
 export async function loadPrepared(ctx: GraphJobContext, jobId: string, descriptor: JobDescriptor, digest: string): Promise<Prepared> {
   const graphWire = await objectBytes(outputBucket(ctx.env), graphObjectKey(jobId, digest));
-  if (!graphWire) throw new WcolError("retryable", "job graph missing");
+  // As the descriptor: no attempt writes it again.
+  if (!graphWire) throw new WcolError("bug", "job graph missing");
   const decoded = decodeExecutionPlanWire(graphWire);
   return {
     plan: storedPlan(descriptor, decoded, graphWire),

@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { sourceBucket } from "../cloudflare/src/node/program.ts";
 import { browserProfile } from "../src/browser/profile.ts";
 import { readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { classOf, errorClassOfCode, errorReceipt, httpStatusOf, receiptError, WcolError, type ErrorClass } from "../src/runtime/error-class.ts";
+import { classOf, classOfStatus, errorClassOfCode, errorReceipt, httpStatusOf, receiptError, WcolError, type ErrorClass } from "../src/runtime/error-class.ts";
 import { HttpRangeSource } from "../src/runtime/host/ports/http-range.ts";
 import { R2MultipartWritePort } from "../src/runtime/host/ports/r2-write.ts";
 import { createPoolInputLatch } from "../src/runtime/host/pool-streams.ts";
@@ -54,6 +54,11 @@ describe("error classes", () => {
 
   it("answer each class with the status the reducer server gives it", () => {
     assert.deepEqual((["bad_input", "refused", "retryable", "bug"] as const).map(httpStatusOf), [400, 422, 503, 500]);
+  });
+
+  it("class a server's refusal by whether it may pass", () => {
+    assert.deepEqual([408, 425, 429, 500, 503].map(classOfStatus), Array(5).fill("retryable"));
+    assert.deepEqual([400, 401, 403, 404, 416].map(classOfStatus), Array(5).fill("bad_input"));
   });
 
   it("keep what caused a failure beside its class", () => {
@@ -110,6 +115,8 @@ describe("the errors WCOL makes", () => {
           return response.writeHead(206).end("12345678");
         case "/other":
           return response.writeHead(206, { "content-range": "bytes 0-3/100" }).end("12345678");
+        case "/slow":
+          return response.writeHead(408).end();
         case "/down":
           return response.writeHead(503, { "retry-after": "0" }).end();
         default:
@@ -122,6 +129,7 @@ describe("the errors WCOL makes", () => {
       await assert.rejects(size("/whole"), classed("refused", /range request was ignored \(status 200\)$/));
       await assert.rejects(size("/moved"), classed("refused", /redirected \(status 302\), and redirects are not followed$/));
       await assert.rejects(size("/none"), classed("bad_input", /failed with status 404$/));
+      await assert.rejects(size("/slow"), classed("retryable", /failed with status 408$/));
       await assert.rejects(size("/sizeless"), classed("refused", /^content-range is missing$/));
       await assert.rejects(size("/other"), classed("refused", /content-range does not match the body$/));
       await assert.rejects(size("/down"), classed("retryable", /failed after \d+ attempts: .* failed with status 503$/));

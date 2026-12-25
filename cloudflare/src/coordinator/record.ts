@@ -6,8 +6,7 @@ import type { GraphJobSource, GraphTaskEnv } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import type { ObjectWasm } from "../wasm.ts";
 import type { Liveness } from "./renewal.ts";
-import type { ErrorClass } from "../../../src/runtime/error-class.ts";
-import { WcolError } from "../../../src/runtime/error-class.ts";
+import { WcolError, type ErrorClass } from "../../../src/runtime/error-class.ts";
 
 /** Durable Object values stay small. Payloads move on the WCS stream, not in storage. */
 export const MAX_DO_VALUE_BYTES = 64 * 1024;

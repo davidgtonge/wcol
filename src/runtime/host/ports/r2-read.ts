@@ -35,7 +35,7 @@ export class R2RangeSource {
     if (obj.body == null) throw new WcolError("bad_input", `R2 object changed: ${this.key}`);
     const buf = new Uint8Array(await obj.arrayBuffer());
     if (buf.byteLength !== length) {
-      throw new WcolError("retryable", 
+      throw new WcolError("retryable",
         `R2 range length mismatch for ${this.key} @${offset}: got ${buf.byteLength}, expected ${length}`,
       );
     }

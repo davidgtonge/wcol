@@ -87,7 +87,7 @@ export async function runBrowserQuery(
   // or a top-k grow past its plan. Checked as the tasks yield, which they do every few steps.
   const guardedYield = async () => {
     if (measure() > profile.memoryBytes) {
-      throw new WcolError("refused", 
+      throw new WcolError("refused",
         `the query was stopped: it needs more than its ${mib(profile.memoryBytes)} memory budget. ` +
           "Raise the budget, or group or sort fewer rows",
       );

@@ -1,10 +1,11 @@
-import { WcolError } from "../../error-class.ts";
 /**
  * Bounded byte pipe for WCS1 transport.
  * Producer `write` blocks when local buffered bytes exceed the cap, or when a
  * shared {@link SharedBytePool} is full. Pool bytes are released when the
  * consumer dequeues, or on cancel/abort.
  */
+
+import { WcolError } from "../../error-class.ts";
 
 type SharedBytePool = {
   acquire(bytes: number): Promise<void>;

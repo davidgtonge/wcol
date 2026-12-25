@@ -208,6 +208,14 @@ describe("job submission", () => {
     });
   }
 
+  it("refuses a URL source where none is allowed, with the status of its class", async () => {
+    const body = JSON.stringify({ jobId: "url", sources: { t: { key: "https://example.com/flat.parquet" } }, sql: "SELECT COUNT(*) FROM t", output: { format: "json" } });
+    const response = await coordinator({}).fetch(new Request("http://coordinator/jobs", { method: "POST", body }));
+    const text = await response.text();
+    assert.equal(response.status, 422, text);
+    assert.deepEqual(JSON.parse(text), { error: "URL sources are disabled here (WCOL_URL_SOURCE_HOSTS is unset)", errorClass: "refused" });
+  });
+
   it("takes a field that is null, or a count of 0, as left out", async () => {
     const unset = { maxNodes: 0, hashReducers: 0, targetGroupBytes: null, groupSpill: null, reducers: null, reducerInstance: null };
     const response = await coordinator({}).fetch(countJob("unset", unset));

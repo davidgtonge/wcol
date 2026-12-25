@@ -1,8 +1,9 @@
-import { WcolError } from "../error-class.ts";
 /**
  * Shared byte budget: charge actual buffered chunks, not a pipe's lifetime cap.
  * Waiters are FIFO. A chunk larger than the pool is an error, not a stall.
  */
+
+import { WcolError } from "../error-class.ts";
 
 export type SharedBytePool = {
   readonly maxBytes: number;

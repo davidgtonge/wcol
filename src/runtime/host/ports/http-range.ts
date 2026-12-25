@@ -4,7 +4,7 @@
  * Neither follows a redirect: the caller checked this URL's host, not where it might lead.
  */
 
-import { WcolError } from "../../error-class.ts";
+import { classOfStatus, WcolError } from "../../error-class.ts";
 import { concatBytes } from "../bytes.ts";
 
 type Headers = Record<string, string | string[] | undefined>;
@@ -159,7 +159,7 @@ async function withRetry(what: string, send: () => Promise<RangeResponse>): Prom
 function rangeRefused(what: string, status: number): Error {
   if (status === 200) return new WcolError("refused", `${what}: range request was ignored (status 200)`);
   if (status >= 300 && status < 400) return new WcolError("refused", `${what}: redirected (status ${status}), and redirects are not followed`);
-  return new WcolError("bad_input", `${what} failed with status ${status}`);
+  return new WcolError(classOfStatus(status), `${what} failed with status ${status}`);
 }
 
 const CONTENT_RANGE = /^bytes (\d+)-(\d+)\/(\d+)$/;

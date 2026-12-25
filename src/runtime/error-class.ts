@@ -73,6 +73,14 @@ export function httpStatusOf(errorClass: ErrorClass): 400 | 422 | 503 | 500 {
   }
 }
 
+/**
+ * The class of a server's answer of `status` that is no success: one that says to wait, or that
+ * the server failed, another attempt may not meet; any other is the request's or the file's.
+ */
+export function classOfStatus(status: number): "retryable" | "bad_input" {
+  return status === 408 || status === 425 || status === 429 || status >= 500 ? "retryable" : "bad_input";
+}
+
 /** Whether `value`, read from storage or a receipt, names a class. */
 export function isErrorClass(value: unknown): value is ErrorClass {
   return CLASSES.has(value);

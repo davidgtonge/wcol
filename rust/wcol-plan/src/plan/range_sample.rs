@@ -1,6 +1,6 @@
 //! Merge bounded composite-key samples from scan nodes into range split points.
 
-use crate::plan::physical_plan::{ParquetMetadataCatalog, PlanError};
+use crate::plan::physical_plan::{ParquetMetadataCatalog, PlaceError};
 use wcol_exec::kernels::range::compare_composite;
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_predicate::Literal;
@@ -9,13 +9,13 @@ use wcol_predicate::Literal;
 const SAMPLE_SIZE: usize = 8192;
 
 /// Why a sort's boundaries were not planned: WCOL refuses the query.
-fn failed(why: impl Into<String>) -> PlanError {
-    PlanError::RangeSort(why.into())
+fn failed(why: impl Into<String>) -> PlaceError {
+    PlaceError::RangeSort(why.into())
 }
 
 /// A sort the planner asked boundaries of that it should not have: its bug.
-fn broken(why: &'static str) -> PlanError {
-    PlanError::RangeSortInvariant(why)
+fn broken(why: &'static str) -> PlaceError {
+    PlaceError::RangeSortInvariant(why)
 }
 
 /// Range split points from footer min/max samples: `partitions - 1` interior keys in sort
@@ -24,7 +24,7 @@ pub fn boundaries_from_catalog(
     keys: &[SortKey],
     partitions: u32,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Vec<Vec<Literal>>, PlanError> {
+) -> Result<Vec<Vec<Literal>>, PlaceError> {
     boundaries_from_samples(
         keys,
         partitions,
@@ -37,7 +37,7 @@ fn boundaries_from_samples(
     keys: &[SortKey],
     partitions: u32,
     mut samples: Vec<Vec<Literal>>,
-) -> Result<Vec<Vec<Literal>>, PlanError> {
+) -> Result<Vec<Vec<Literal>>, PlaceError> {
     if partitions < 2 {
         return Err(broken("range sort requires at least two partitions"));
     }
@@ -60,7 +60,7 @@ fn footer_composite_samples(
     keys: &[SortKey],
     metadata: &ParquetMetadataCatalog,
     sample_size: usize,
-) -> Result<Vec<Vec<Literal>>, PlanError> {
+) -> Result<Vec<Vec<Literal>>, PlaceError> {
     let mut rows = Vec::with_capacity(sample_size);
     for rank in 0..sample_size {
         let t = (rank + 1) as f64 / (sample_size as f64 + 1.0);
@@ -77,7 +77,7 @@ fn scalar_at_quantile(
     key: &SortKey,
     t: f64,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Literal, PlanError> {
+) -> Result<Literal, PlaceError> {
     let SortTarget::Column(column) = key.target else {
         return Err(broken("range sort keys must be scan columns"));
     };
@@ -125,7 +125,7 @@ fn scalar_at_quantile(
     )))
 }
 
-fn decode_float(physical: i32, bytes: &[u8]) -> Result<f64, PlanError> {
+fn decode_float(physical: i32, bytes: &[u8]) -> Result<f64, PlaceError> {
     let value = match physical {
         4 => bytes
             .first_chunk()

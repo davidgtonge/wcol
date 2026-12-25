@@ -56,7 +56,7 @@ pub(super) fn aggregate_exchange(
     rows: Rows,
     metadata: &ParquetMetadataCatalog,
     shards: bool,
-) -> Result<Option<Partitioning>, PlanError> {
+) -> Result<Option<Partitioning>, PlaceError> {
     let exchange = hash_exchange_for(plan, hash, rows, metadata, shards)?;
     let group_by = plan
         .aggregate()
@@ -73,7 +73,7 @@ pub(super) fn range_exchange_for(
     node_count: usize,
     estimated_sort_bytes: u64,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Option<Vec<Vec<Literal>>>, PlanError> {
+) -> Result<Option<Vec<Vec<Literal>>>, PlaceError> {
     if node_count < 2 || plan.limit.is_some() {
         return Ok(None);
     }
@@ -81,7 +81,7 @@ pub(super) fn range_exchange_for(
         estimated_sort_bytes,
         wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32,
     )
-    .ok_or(PlanError::Unsupported(
+    .ok_or(PlaceError::Unsupported(
         "sort working set exceeds partition memory budget",
     ))?;
     let splits =
@@ -101,7 +101,7 @@ pub(super) fn window_exchange_for(
     row_bytes: u64,
     config: &PhysicalPlannerConfig,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Option<Partitioning>, PlanError> {
+) -> Result<Option<Partitioning>, PlaceError> {
     let keys = wcol_exec::kernels::window::shared_partition(windows);
     // The scans hash source columns, as an aggregate's exchange does.
     let hashable = |key: &u32| metadata.leaf_physical.get(*key as usize).is_some();
@@ -111,7 +111,7 @@ pub(super) fn window_exchange_for(
     let hash = &config.hash_aggregate;
     let partitions = match hash.reducers {
         Some(fixed) if fixed > 1 && !fixed.is_power_of_two() => {
-            return Err(PlanError::Unsupported(
+            return Err(PlaceError::Unsupported(
                 "hash reducer override must be a power of two",
             ));
         }
@@ -234,7 +234,7 @@ pub(super) fn hash_exchange_for(
     rows: Rows,
     metadata: &ParquetMetadataCatalog,
     shards: bool,
-) -> Result<Option<(HashKeys, u32)>, PlanError> {
+) -> Result<Option<(HashKeys, u32)>, PlaceError> {
     let leaf_physical = metadata.leaf_physical.as_slice();
     let Some(agg) = plan.aggregate() else {
         return Ok(None);
@@ -243,7 +243,7 @@ pub(super) fn hash_exchange_for(
     // keeps apart: a gather scan has one port, so one computation.
     let several = distinct_columns(&agg.aggregates).len() > 1;
     let gather = || match several {
-        true => Err(PlanError::Unsupported(
+        true => Err(PlaceError::Unsupported(
             "COUNT(DISTINCT) of several columns without a hash exchange",
         )),
         false => Ok(None),
@@ -274,14 +274,14 @@ pub(super) fn hash_exchange_for(
         // the ceiling the planner keeps for its own choice.
         Some(fixed) => {
             if !fixed.is_power_of_two() {
-                return Err(PlanError::Unsupported(
+                return Err(PlaceError::Unsupported(
                     "hash reducer override must be a power of two",
                 ));
             }
             if fixed as usize > wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS
                 || fixed > port_cap
             {
-                return Err(PlanError::Unsupported(
+                return Err(PlaceError::Unsupported(
                     "hash reducer count exceeds the per-node output stream limit",
                 ));
             }

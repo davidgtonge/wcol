@@ -26,16 +26,16 @@ pub(super) struct Unit {
 pub(super) fn resolve(
     plan: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Vec<Unit>, PlanError> {
+) -> Result<Vec<Unit>, PlaceError> {
     let table = find_table(metadata, &plan.table)?;
     let objects = &table.objects;
     let mut ids = BTreeSet::new();
     if let Some(twice) = objects.iter().find(|object| !ids.insert(&object.object_id)) {
-        return Err(PlanError::DuplicateObject(twice.object_id.clone()));
+        return Err(PlaceError::DuplicateObject(twice.object_id.clone()));
     }
     // The last source is the claims' own.
     if objects.len() > usize::from(CLAIM_SOURCE) {
-        return Err(PlanError::Unsupported("more than 65535 source objects"));
+        return Err(PlaceError::Unsupported("more than 65535 source objects"));
     }
     let groups: Vec<(Object<'_>, u32, Vec<&ChunkMeta>)> = (0u16..)
         .zip(objects)
@@ -140,10 +140,10 @@ pub(super) fn row_group_unit(
     (source, object): Object<'_>,
     row_group: u32,
     chunks: &[&ChunkMeta],
-) -> Result<Unit, PlanError> {
+) -> Result<Unit, PlaceError> {
     let rows = chunks[0].rows;
     if chunks.iter().any(|chunk| chunk.rows != rows) {
-        return Err(PlanError::InconsistentRows {
+        return Err(PlaceError::InconsistentRows {
             object: object.object_id.clone(),
             row_group,
         });
@@ -158,7 +158,7 @@ pub(super) fn row_group_unit(
     for &column in read {
         let mut matches = chunks.iter().filter(|chunk| chunk.column == column);
         let Some(chunk) = matches.next() else {
-            return Err(PlanError::MissingColumn {
+            return Err(PlaceError::MissingColumn {
                 table: plan.table.clone(),
                 object: object.object_id.clone(),
                 row_group,
@@ -166,7 +166,7 @@ pub(super) fn row_group_unit(
             });
         };
         if matches.next().is_some() {
-            return Err(PlanError::DuplicateColumn {
+            return Err(PlaceError::DuplicateColumn {
                 object: object.object_id.clone(),
                 row_group,
                 column,
@@ -177,7 +177,7 @@ pub(super) fn row_group_unit(
             column,
             offset: chunk.offset,
             codec: chunk.codec,
-            length: u32::try_from(chunk.length).map_err(|_| PlanError::Overflow)?,
+            length: u32::try_from(chunk.length).map_err(|_| PlaceError::Overflow)?,
             dict_encoded: chunk.dictionary_in_span,
             uncompressed: chunk.uncompressed,
             encodings: chunk.encodings,
@@ -199,7 +199,7 @@ pub(super) fn row_group_unit(
     for read in &reads {
         bytes = bytes
             .checked_add(u64::from(read.length))
-            .ok_or(PlanError::Overflow)?;
+            .ok_or(PlaceError::Overflow)?;
     }
     Ok(Unit {
         node: NodeId(0),
@@ -216,21 +216,21 @@ pub(super) fn row_group_unit(
 pub(super) fn find_table<'a>(
     metadata: &'a ParquetMetadataCatalog,
     name: &str,
-) -> Result<&'a TableMeta, PlanError> {
+) -> Result<&'a TableMeta, PlaceError> {
     let mut found = None;
     for table in &metadata.tables {
         if table.table == name {
             if found.is_some() {
-                return Err(PlanError::DuplicateTable(name.to_string()));
+                return Err(PlaceError::DuplicateTable(name.to_string()));
             }
             found = Some(table);
         }
     }
-    found.ok_or_else(|| PlanError::UnknownTable(name.to_string()))
+    found.ok_or_else(|| PlaceError::UnknownTable(name.to_string()))
 }
 
-pub(super) fn range_end(offset: u64, length: u64) -> Result<u64, PlanError> {
-    offset.checked_add(length).ok_or(PlanError::Overflow)
+pub(super) fn range_end(offset: u64, length: u64) -> Result<u64, PlaceError> {
+    offset.checked_add(length).ok_or(PlaceError::Overflow)
 }
 
 /// What one host fetch costs in byte terms when sizing and balancing scan nodes.

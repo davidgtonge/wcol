@@ -193,7 +193,7 @@ impl PhysicalPlannerConfig {
         hash.max_shards = hash.max_shards.min(largest_reducer_count(files));
     }
 
-    pub fn validate(&self) -> Result<(), PlanError> {
+    pub fn validate(&self) -> Result<(), PlaceError> {
         let hash = &self.hash_aggregate;
         let row_group_rows = self.parquet.map(|format| format.row_group_rows);
         let zero = [
@@ -209,16 +209,16 @@ impl PhysicalPlannerConfig {
             ),
         ];
         if let Some(&(_, setting)) = zero.iter().find(|(is_zero, _)| *is_zero) {
-            return Err(PlanError::BadConfig(BadConfig::Zero(setting)));
+            return Err(PlaceError::BadConfig(BadConfig::Zero(setting)));
         }
         let host_cap = wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32;
         if self.max_nodes > host_cap {
-            return Err(PlanError::Unsupported(
+            return Err(PlaceError::Unsupported(
                 "max_nodes exceeds per-node input stream limit",
             ));
         }
         if hash.max_reducers > host_cap {
-            return Err(PlanError::BadConfig(BadConfig::ReducersPastStreams));
+            return Err(PlaceError::BadConfig(BadConfig::ReducersPastStreams));
         }
         Ok(())
     }
@@ -281,7 +281,7 @@ pub fn hash_reducer_count(
     bytes_per_group: u64,
     target_group_bytes: u64,
     max_reducers: u32,
-) -> Result<u32, PlanError> {
+) -> Result<u32, PlaceError> {
     if groups == 0 || bytes_per_group == 0 || target_group_bytes == 0 {
         return Ok(1);
     }
@@ -292,9 +292,9 @@ pub fn hash_reducer_count(
     let need = memory.div_ceil(target_group_bytes).max(2);
     let pow = need.next_power_of_two();
     let reducers = u32::try_from(pow)
-        .map_err(|_| PlanError::Unsupported("hash aggregate exceeds max reducers"))?;
+        .map_err(|_| PlaceError::Unsupported("hash aggregate exceeds max reducers"))?;
     if reducers > max_reducers {
-        return Err(PlanError::Unsupported(
+        return Err(PlaceError::Unsupported(
             "hash aggregate exceeds max reducers (host limit on input/output streams per node)",
         ));
     }
@@ -360,7 +360,7 @@ pub fn auto_reducer_count(
     source_rows: u64,
     bytes_per_group: u64,
     hash: &HashAggregateConfig,
-) -> Result<u32, PlanError> {
+) -> Result<u32, PlaceError> {
     let need = GroupBytes::of(groups, source_rows, bytes_per_group);
     // An upper bound tells nothing: it stays partitioned.
     if matches!(need, GroupBytes::Estimate(bytes) if bytes <= GATHER_GROUP_BYTES) {

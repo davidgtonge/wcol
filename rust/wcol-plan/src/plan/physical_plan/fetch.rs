@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use super::*;
 
 /// The scan of each node `units` are placed on, in node order.
-pub(super) fn scans_by_node(units: Vec<Unit>) -> Result<BTreeMap<NodeId, Scan>, PlanError> {
+pub(super) fn scans_by_node(units: Vec<Unit>) -> Result<BTreeMap<NodeId, Scan>, PlaceError> {
     let mut placed: BTreeMap<NodeId, Vec<Unit>> = BTreeMap::new();
     for unit in units {
         placed.entry(unit.node).or_default().push(unit);
@@ -18,7 +18,7 @@ pub(super) fn scans_by_node(units: Vec<Unit>) -> Result<BTreeMap<NodeId, Scan>, 
 }
 
 /// The scan of `units`, all placed on one node.
-fn scan_of(units: Vec<Unit>) -> Result<Scan, PlanError> {
+fn scan_of(units: Vec<Unit>) -> Result<Scan, PlaceError> {
     let fetches = coalesce(&units)?;
     let groups = units
         .into_iter()
@@ -39,7 +39,7 @@ type Span = (u64, u64, BTreeSet<u32>);
 /// `units`' reads cut into pieces of at most [`MAX_REQUEST_BYTES`], each object's merged in offset
 /// order while the gap to the next is at most [`MAX_GAP_BYTES`] and the fetch stays within
 /// [`MAX_REQUEST_BYTES`], or the next overlaps it.
-fn coalesce(units: &[Unit]) -> Result<Vec<Fetch>, PlanError> {
+fn coalesce(units: &[Unit]) -> Result<Vec<Fetch>, PlaceError> {
     // ((source, offset), (row group, read, offset in read), length): pieces at one offset go in
     // the order of their row group's reads.
     let mut pieces = Vec::new();
@@ -82,10 +82,10 @@ fn coalesce(units: &[Unit]) -> Result<Vec<Fetch>, PlanError> {
 
 /// The fetch of bytes `start..end`, which serves `row_groups`. Overlapping chunks can stretch
 /// one past [`MAX_REQUEST_BYTES`], which no host fetch may.
-fn fetch((start, end, row_groups): Span) -> Result<Fetch, PlanError> {
+fn fetch((start, end, row_groups): Span) -> Result<Fetch, PlaceError> {
     let length = end - start;
     if length > MAX_REQUEST_BYTES {
-        return Err(PlanError::OverlappingChunks);
+        return Err(PlaceError::OverlappingChunks);
     }
     Ok(Fetch {
         length,

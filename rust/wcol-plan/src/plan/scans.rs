@@ -78,7 +78,7 @@ pub fn node_scans(
                 .fetches
                 .iter()
                 .try_fold(0u64, |sum, fetch| sum.checked_add(fetch.length))
-                // Lengths a footer gives, as `PlanError::Overflow` is.
+                // Lengths a footer gives, as `PlaceError::Overflow` is.
                 .ok_or_else(|| {
                     let why = format!("node {}: fetched bytes overflow", node.0);
                     bad_input(why)

@@ -20,7 +20,7 @@ use wcol_predicate::{Literal, Predicate};
 
 /// Failure while building a [`WcolPhysicalPlan`].
 #[derive(Debug, Error, PartialEq, Eq)]
-pub enum PlanError {
+pub enum PlaceError {
     #[error("physical planning needs at least one node")]
     EmptyNodes,
     #[error("node ids must be unique")]
@@ -164,7 +164,7 @@ pub fn lower_to_physical(
     metadata: &ParquetMetadataCatalog,
     nodes: &[NodeId],
     config: &PhysicalPlannerConfig,
-) -> Result<WcolPhysicalPlan, PlanError> {
+) -> Result<WcolPhysicalPlan, PlaceError> {
     check_placed(logical, nodes, config)?;
     // A computed column is sized from its inputs' statistics, as its expression maps them.
     let with_computed;
@@ -206,7 +206,7 @@ pub fn lower_splits(
     metadata: &ParquetMetadataCatalog,
     nodes: &[NodeId],
     config: &PhysicalPlannerConfig,
-) -> Result<ScanPlan, PlanError> {
+) -> Result<ScanPlan, PlaceError> {
     check_placed(logical, nodes, config)?;
     let unit = |(split, (bytes, rows))| Unit {
         node: NodeId(0),
@@ -245,15 +245,15 @@ fn check_placed(
     logical: &WcolLogicalPlan,
     nodes: &[NodeId],
     config: &PhysicalPlannerConfig,
-) -> Result<(), PlanError> {
+) -> Result<(), PlaceError> {
     if nodes.is_empty() {
-        return Err(PlanError::EmptyNodes);
+        return Err(PlaceError::EmptyNodes);
     }
     config.validate()?;
     let mut seen = nodes.to_vec();
     seen.sort();
     if seen.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(PlanError::DuplicateNode);
+        return Err(PlaceError::DuplicateNode);
     }
     check(logical)
 }
@@ -266,7 +266,7 @@ fn place_units(
     metadata: &ParquetMetadataCatalog,
     nodes: &[NodeId],
     config: &PhysicalPlannerConfig,
-) -> Result<ScanPlan, PlanError> {
+) -> Result<ScanPlan, PlaceError> {
     let planned_bytes = units
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.weight));
@@ -304,7 +304,7 @@ pub(crate) fn join_shape(
     tasks: usize,
     source_rows: u64,
     config: &PhysicalPlannerConfig,
-) -> Result<(Shape, GroupBytes), PlanError> {
+) -> Result<(Shape, GroupBytes), PlaceError> {
     config.validate()?;
     check(logical)?;
     let metadata = metadata.with_computed(&logical.computed);
@@ -320,7 +320,7 @@ fn shape_after(
     source_rows: u64,
     config: &PhysicalPlannerConfig,
     metadata: &ParquetMetadataCatalog,
-) -> Result<(Shape, GroupBytes), PlanError> {
+) -> Result<(Shape, GroupBytes), PlaceError> {
     let estimated_groups = logical
         .aggregate()
         .map_or(0, |agg| estimated_keys(agg, metadata, source_rows));

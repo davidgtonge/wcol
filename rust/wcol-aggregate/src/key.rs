@@ -80,6 +80,13 @@ pub(crate) fn rehash(key: &[u8]) -> u64 {
     xxhash_rust::xxh3::xxh3_64_with_seed(key, !SEED)
 }
 
+/// A text value's 128-bit fingerprint: a fixed-width stand-in for the value as a group key.
+/// Two different values share one about once in `2^128` pairs.
+#[inline]
+pub fn fingerprint(value: &[u8]) -> u128 {
+    xxhash_rust::xxh3::xxh3_128_with_seed(value, SEED)
+}
+
 /// Where a schema's key parts lie in its canonical keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {

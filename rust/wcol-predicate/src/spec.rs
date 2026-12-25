@@ -145,9 +145,19 @@ impl Predicate {
     /// The one column it tests: `None` for an OR that tests more than one, or of nothing, which
     /// nothing builds. [`Self::columns`] gives each column an OR tests.
     pub fn column(&self) -> Option<u32> {
-        let mut columns = self.columns();
-        let column = columns.next()?;
-        columns.all(|other| other == column).then_some(column)
+        match self {
+            Self::Compare { column, .. }
+            | Self::In { column, .. }
+            | Self::Like { column, .. }
+            | Self::IsNull { column, .. }
+            | Self::Regex { column, .. } => Some(*column),
+            // Only an OR walks its branches: a planner asks this of every chunk it reads.
+            Self::Or(_) => {
+                let mut columns = self.columns();
+                let column = columns.next()?;
+                columns.all(|other| other == column).then_some(column)
+            }
+        }
     }
 
     /// Every column it tests, an OR's branch by branch: walked with a stack, not recursion, which

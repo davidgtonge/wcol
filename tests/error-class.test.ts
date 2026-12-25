@@ -100,15 +100,22 @@ describe("the errors WCOL makes", () => {
   });
 
   it("class what a URL's server answers as Rust's client does", async () => {
-    const answers = new Map<string, (response: http.ServerResponse) => void>(Object.entries({
-      "/whole": (response: http.ServerResponse) => response.writeHead(200).end("file"),
-      "/moved": (response: http.ServerResponse) => response.writeHead(302, { location: "/whole" }).end(),
-      "/none": (response: http.ServerResponse) => response.writeHead(404).end(),
-      "/sizeless": (response: http.ServerResponse) => response.writeHead(206).end("12345678"),
-      "/other": (response: http.ServerResponse) => response.writeHead(206, { "content-range": "bytes 0-3/100" }).end("12345678"),
-      "/down": (response: http.ServerResponse) => response.writeHead(503, { "retry-after": "0" }).end(),
-    }));
-    const server = http.createServer((request, response) => (answers.get(request.url ?? "") ?? ((none) => none.writeHead(404).end()))(response));
+    const server = http.createServer((request, response) => {
+      switch (request.url) {
+        case "/whole":
+          return response.writeHead(200).end("file");
+        case "/moved":
+          return response.writeHead(302, { location: "/whole" }).end();
+        case "/sizeless":
+          return response.writeHead(206).end("12345678");
+        case "/other":
+          return response.writeHead(206, { "content-range": "bytes 0-3/100" }).end("12345678");
+        case "/down":
+          return response.writeHead(503, { "retry-after": "0" }).end();
+        default:
+          return response.writeHead(404).end();
+      }
+    });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const size = (at: string) => new HttpRangeSource(`http://127.0.0.1:${(server.address() as AddressInfo).port}${at}`).contentLength();
     try {

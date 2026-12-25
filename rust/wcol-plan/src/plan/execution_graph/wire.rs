@@ -81,7 +81,7 @@ pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
             push_len(&mut out, tasks.len());
             for task in tasks {
                 out.extend_from_slice(&task.id.to_le_bytes());
-                out.extend_from_slice(&task.slot.0.to_le_bytes());
+                out.extend_from_slice(&task.slot.wire().to_le_bytes());
                 out.push(TaskKind::of(&task.program).wire_byte());
                 out.extend_from_slice(&task.request_count.to_le_bytes());
                 out.extend_from_slice(&task.fetched_bytes.to_le_bytes());
@@ -92,7 +92,7 @@ pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
                 match &task.work {
                     None => out.extend_from_slice(&u32::MAX.to_le_bytes()),
                     Some(work) => {
-                        out.extend_from_slice(&work.group.to_le_bytes());
+                        out.extend_from_slice(&work.group.packed().to_le_bytes());
                         push_len(&mut out, work.own_units.len());
                         for unit in &work.own_units {
                             out.extend_from_slice(&unit.to_le_bytes());
@@ -105,7 +105,7 @@ pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
                 out.extend_from_slice(&edge.from.to_le_bytes());
                 out.extend_from_slice(&edge.to.to_le_bytes());
                 out.push(edge.transport.wire_byte());
-                out.extend_from_slice(&edge.partition.to_le_bytes());
+                out.extend_from_slice(&edge.stream.wire().to_le_bytes());
             }
             out.extend_from_slice(&root_task_id.to_le_bytes());
             out.push(match root_output {

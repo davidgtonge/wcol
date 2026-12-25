@@ -141,7 +141,7 @@ fn a_small_dictionary_keeps_the_value_in_the_keys() {
 #[test]
 fn a_distinct_is_written_as_shards_only_of_many_groups() {
     let config = PhysicalPlannerConfig {
-        parquet: Some(ExportFormat::plain(4096)),
+        sink: Sink::Parquet(ExportFormat::plain(4096)),
         ..four_nodes_four_reducers()
     };
     let written = |meta: &ParquetMetadataCatalog| {
@@ -150,11 +150,14 @@ fn a_distinct_is_written_as_shards_only_of_many_groups() {
         let Shape::Hash { merge, .. } = &plan.shape else {
             panic!("{plan:?}");
         };
-        (hash(&plan).unwrap(), merge.shards)
+        (hash(&plan).unwrap(), merge.writers)
     };
     let few = (HashKeys::GroupsAndValue(1), 4);
-    assert_eq!(written(&few_groups()), (few, false));
-    assert_eq!(written(&million_row_keys()), ((HashKeys::Groups, 4), true));
+    assert_eq!(written(&few_groups()), (few, Writers::One));
+    assert_eq!(
+        written(&million_row_keys()),
+        ((HashKeys::Groups, 4), Writers::EachPartition)
+    );
 }
 
 /// Memory that holds one writer has no room for reducers beside it, however few the groups: the
@@ -163,7 +166,7 @@ fn a_distinct_is_written_as_shards_only_of_many_groups() {
 fn a_distinct_written_where_memory_holds_one_writer_is_gathered() {
     let gathered = |max_shards: u32| {
         let mut config = PhysicalPlannerConfig {
-            parquet: Some(ExportFormat::plain(4096)),
+            sink: Sink::Parquet(ExportFormat::plain(4096)),
             ..PhysicalPlannerConfig::for_coordinator(4)
         };
         config.hash_aggregate.max_shards = max_shards;

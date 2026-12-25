@@ -34,14 +34,26 @@ fn check_stream_pool_layout(inputs: u32, outputs: u32, role: &str) -> WcolResult
 
 /// One Wasm isolate / DO execution slot (not the same as a fused program).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SlotId(pub u32);
+pub enum SlotId {
+    /// A node's, by its number.
+    Node(u32),
+    /// The coordinator's own, for the tasks it hosts (final merge, row coordinator).
+    Coordinator,
+}
 
-/// Reserved slot for coordinator-hosted tasks (final merge, row coordinator).
-pub const COORDINATOR_SLOT: SlotId = SlotId(u32::MAX);
+impl SlotId {
+    /// Its number on the wire: a node's own, and `u32::MAX` for the coordinator's.
+    pub fn wire(self) -> u32 {
+        match self {
+            Self::Node(node) => node,
+            Self::Coordinator => u32::MAX,
+        }
+    }
+}
 
 /// Worker scan slots use `NodeId.0` today (one DO per planner node slot).
 pub fn worker_slot(node: wcol_exec::program::types::NodeId) -> SlotId {
-    SlotId(node.0)
+    SlotId::Node(node.0)
 }
 
 /// Where a graph's root (the finalizer) runs. A graph of at most one node stays colocated in
@@ -49,15 +61,15 @@ pub fn worker_slot(node: wcol_exec::program::types::NodeId) -> SlotId {
 /// never happens in the coordinator and the scan nodes keep their memory for scanning.
 fn root_slot(nodes: &[NodeProgram]) -> SlotId {
     if nodes.len() <= 1 {
-        return COORDINATOR_SLOT;
+        return SlotId::Coordinator;
     }
     let last = nodes.iter().map(|node| node.node.0).max().unwrap_or(0);
-    SlotId(last + 1)
+    SlotId::Node(last + 1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EdgeTransport {
-    /// Same `SlotId`: bounded in-process pipe between two GraphHost sessions.
+    /// Same `SlotId`: a bounded in-process pipe between the two tasks.
     InProcess,
     /// Different slots; Workers RPC native WCS stream (default).
     DoRpcWcs,
@@ -125,12 +137,34 @@ impl ExecutionTask {
     }
 }
 
-/// One scan's run-time work: the units planned for it, and the group (the object's source
-/// index) whose scans may take each other's units.
+/// One scan's run-time work: the units planned for it, and the group whose scans may take each
+/// other's units.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskWork {
-    pub group: u32,
+    pub group: WorkGroup,
     pub own_units: Vec<u32>,
+}
+
+/// The scans that may take each other's units: those reading one object, `source` among the
+/// job's, of one `set` of scans planned together, which number their units alike. A table's
+/// scans are set 0; each side of a join and each column group of a late read is a set of its
+/// own, as two of them may read one object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkGroup {
+    pub set: u16,
+    pub source: u16,
+}
+
+impl WorkGroup {
+    /// The scans of a table that read `source`.
+    pub fn of(source: u16) -> Self {
+        Self { set: 0, source }
+    }
+
+    /// The group's number on the wire and in a host's queues: its set above its source.
+    pub fn packed(self) -> u32 {
+        u32::from(self.set) << 16 | u32::from(self.source)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,12 +172,27 @@ pub struct ExecutionEdge {
     pub from: u32,
     pub to: u32,
     pub transport: EdgeTransport,
-    /// `u32::MAX` is the whole producer stream. Any other value is one hash partition.
-    pub partition: u32,
+    pub stream: EdgeStream,
 }
 
-/// The producer sends its whole stream. Hash edges name one partition.
-pub const WHOLE_STREAM: u32 = u32::MAX;
+/// What of its producer's output an edge carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeStream {
+    /// All of it.
+    Whole,
+    /// One hash partition of it.
+    Partition(u32),
+}
+
+impl EdgeStream {
+    /// Its number on the wire: the partition's, and `u32::MAX` for the whole stream.
+    pub fn wire(self) -> u32 {
+        match self {
+            Self::Whole => u32::MAX,
+            Self::Partition(partition) => partition,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootOutputKind {
@@ -236,7 +285,7 @@ pub fn write_json_at_root(
         .iter_mut()
         .find(|task| task.id == *root_task_id)
         .ok_or("json graph has no root task")?;
-    if root.slot != COORDINATOR_SLOT {
+    if root.slot != SlotId::Coordinator {
         return Ok(());
     }
     let TaskProgram::Finaliser(finaliser) = &mut root.program else {

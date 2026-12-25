@@ -17,6 +17,7 @@ pub use wire::{concat_program_wire, encode_graph_with_columns, encode_job_plan, 
 pub(crate) use wire::{take_byte_list, take_job, take_u32};
 
 use crate::plan::refusal::{bad_input, refused};
+use core::num::NonZeroU32;
 use export::plan_export;
 #[cfg(feature = "kmeans")]
 use model::plan_model;
@@ -26,7 +27,7 @@ use tables::job_tables;
 #[cfg(feature = "native")]
 use crate::plan::column_types::stored_type;
 use crate::plan::distributed::estimate_output_bytes;
-use crate::plan::execution_graph::{write_json_at_root, ExecutionPlan, TaskProgram};
+use crate::plan::execution_graph::{write_json_at_root, ExecutionPlan};
 use crate::plan::fingerprint_keys::{fingerprint_query, has_row_ids, top_counts};
 use crate::plan::iceberg_append::AppendTarget;
 use crate::plan::iceberg_table::IcebergTable;
@@ -54,7 +55,6 @@ use crate::plan::table_files::TableFile;
 use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::row_id::MAX_SOURCES;
-use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_parquet::Plan;
 
 pub enum JobPlan {
@@ -269,7 +269,13 @@ fn plan_json(
 ) -> WcolResult<JobPlan> {
     let batch_rows = host.batch_rows;
     let mut sources = job_tables(&host.job.request, &host.files, &host.iceberg)?;
-    let late = Some(Sink::Rows);
+    // Each graph that sends its root's rows on to the answer fetches no more than it takes.
+    let cap = NonZeroU32::new(row_cap);
+    let config = PhysicalPlannerConfig {
+        sink: Sink::Rows { cap },
+        ..config
+    };
+    let late = Some(config.sink);
     let step = |exec, columns, group_bytes| JobPlan::StepJson {
         exec,
         columns,
@@ -283,21 +289,14 @@ fn plan_json(
         group_bytes,
     };
     match next_graph(sql, &mut sources, steps, batch_rows, &config, late)? {
-        Next::Subquery(exec, columns, group_bytes) | Next::Groups(exec, columns, group_bytes) => {
-            Ok(step(exec, columns, group_bytes))
-        }
-        Next::Pick(mut exec, columns, group_bytes) => {
-            tighten_root_row_cap(&mut exec, row_cap)?;
-            Ok(step(exec, columns, group_bytes))
-        }
+        Next::Subquery(exec, columns, group_bytes)
+        | Next::Groups(exec, columns, group_bytes)
+        | Next::Pick(exec, columns, group_bytes) => Ok(step(exec, columns, group_bytes)),
         Next::ReadBack(exec, columns) | Next::OneRow(exec, columns) => {
             Ok(answer(exec, columns, GroupBytes::NONE))
         }
         Next::Query(planned) => {
-            let (mut exec, plan, columns) = planned.place(batch_rows, &config)?;
-            // One extra row lets the JSON formatter see that the cap hid more rows.
-            // A smaller SQL limit stays in place: the root fetch is min(limit, rowCap + 1).
-            tighten_root_row_cap(&mut exec, row_cap)?;
+            let (exec, plan, columns) = planned.place(batch_rows, &config)?;
             Ok(answer(exec, columns, plan.estimated_group_bytes()))
         }
     }
@@ -336,12 +335,9 @@ impl Planned<'_> {
         config: &PhysicalPlannerConfig,
     ) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, Vec<ResultColumn>)> {
         match self {
-            Self::Table(planned, read, table) => {
+            Self::Table(planned, read, _) => {
                 let planned = PlannedQuery::clone(planned);
-                let (mut exec, plan, columns) =
-                    plan_logical_job(planned, read, config.max_nodes, batch_rows, config)?;
-                table.place(&mut exec)?;
-                Ok((exec, plan, columns))
+                plan_logical_job(planned, read, config.max_nodes, batch_rows, config)
             }
             Self::Join(join) => {
                 let (exec, plan, columns) = join.place(batch_rows, config)?;
@@ -420,14 +416,15 @@ fn next_graph<'s>(
     if let Some(Sink::Parquet(_)) = late {
         check_exported(&planned.1)?;
     }
+    let start = table.places().start;
     // What planning reads of the table's files, and the query's one graph over that.
-    let derive = || Table::new(&planned.0.table, table.files());
+    let derive = || table.planned(&planned.0.table);
     let whole =
         |read, planned| Next::Query(Planned::Table(Box::new(planned), Box::new(read), table));
     // A few of a column's most counted groups, as far as the query says, are an aggregate's, so
     // no late read picks its rows. The table's statistics judge the rest, and are derived once:
     // the graph that runs next is planned over the same ones.
-    if let (Some(Sink::Rows), Some(_)) = (late, top_counts(&planned.0)) {
+    if let (Some(Sink::Rows { .. }), Some(_)) = (late, top_counts(&planned.0)) {
         let read = derive()?;
         let fewest_rows = config.fingerprint_rows;
         let query = fingerprint_query(&planned, &read.catalog, &read.metadata, fewest_rows)
@@ -435,18 +432,18 @@ fn next_graph<'s>(
         return match (query, steps) {
             (None, []) => Ok(whole(read, planned)),
             (Some(query), []) => {
-                let (mut exec, plan, columns) =
+                // Its groups come back whole: a row cap would hide a tie past it.
+                let config = &PhysicalPlannerConfig {
+                    sink: Sink::ROWS,
+                    ..config.clone()
+                };
+                let (exec, plan, columns) =
                     plan_logical_job(query.pick, &read, config.max_nodes, batch_rows, config)?;
-                table.place(&mut exec)?;
                 Ok(Next::Groups(exec, columns, plan.estimated_group_bytes()))
             }
             (Some(query), [picked]) => {
-                let start = table.places().start;
                 match query.read_back(objects, start, picked, batch_rows, config)? {
-                    Some((mut exec, columns)) => {
-                        table.place(&mut exec)?;
-                        Ok(Next::ReadBack(exec, columns))
-                    }
+                    Some((exec, columns)) => Ok(Next::ReadBack(exec, columns)),
                     // Groups tie at the cut: the query's one graph orders them by text.
                     None => Ok(whole(read, planned)),
                 }
@@ -456,18 +453,15 @@ fn next_graph<'s>(
     }
     // A step left after the nested queries' is the pick's: only a late read runs one.
     match (late, steps) {
-        (Some(_), []) => match plan_late_pick(&planned, objects, batch_rows, config)? {
-            Some((mut exec, plan, columns)) => {
-                table.place(&mut exec)?;
+        (Some(_), []) => match plan_late_pick(&planned, objects, start, batch_rows, config)? {
+            Some((exec, plan, columns)) => {
                 Ok(Next::Pick(exec, columns, plan.estimated_group_bytes))
             }
             None => Ok(whole(derive()?, planned)),
         },
         (Some(sink), [picked]) => {
-            let start = table.places().start;
-            let (mut exec, columns) =
+            let (exec, columns) =
                 plan_late_read(&planned, objects, start, picked, batch_rows, config, sink)?;
-            table.place(&mut exec)?;
             Ok(Next::ReadBack(exec, columns))
         }
         (None, []) => Ok(whole(derive()?, planned)),
@@ -553,49 +547,6 @@ pub fn job_sources_json(request: &JobRequest) -> String {
         value["idempotencyKey"] = serde_json::Value::from(key);
     }
     value.to_string()
-}
-
-/// After SQL `ORDER BY`, `LIMIT`, and offset, ask the root for `row_cap + 1` rows.
-/// `row_cap == 0` leaves the plan unchanged. A footer-only answer has no root program.
-fn tighten_root_row_cap(exec: &mut ExecutionPlan, row_cap: u32) -> WcolResult<()> {
-    if row_cap == 0 {
-        return Ok(());
-    }
-    let ExecutionPlan::Graph {
-        tasks,
-        root_task_id,
-        ..
-    } = exec
-    else {
-        return Ok(());
-    };
-    let want = u64::from(row_cap) + 1;
-    let root = tasks
-        .iter_mut()
-        .find(|task| task.id == *root_task_id)
-        .ok_or("json graph has no root task")?;
-    let TaskProgram::Finaliser(finaliser) = &mut root.program else {
-        return Err("json root is not a finaliser".into());
-    };
-    cap_steps(&mut finaliser.steps, want);
-    Ok(())
-}
-
-/// Fetch at most `want` rows: the steps' limit, or a new one.
-fn cap_steps(steps: &mut Vec<CoordinatorStep>, want: u64) {
-    let mut found = false;
-    for step in steps.iter_mut() {
-        if let CoordinatorStep::Limit { fetch, .. } = step {
-            found = true;
-            *fetch = Some(fetch.unwrap_or(want).min(want));
-        }
-    }
-    if !found {
-        steps.push(CoordinatorStep::Limit {
-            skip: 0,
-            fetch: Some(want),
-        });
-    }
 }
 
 /// A host planning request: the job, its files, and the host's planner overrides.

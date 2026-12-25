@@ -63,7 +63,7 @@ fn ordered_export_on_two_nodes_range_partitions_our_own_file() {
     let source = write_temp("src-range", &source_bytes());
     let (_, footer) = open_plan(&source).unwrap();
     let config = PhysicalPlannerConfig {
-        parquet: Some(ExportFormat::plain(8)),
+        sink: wcol_plan::plan::Sink::Parquet(ExportFormat::plain(8)),
         ..PhysicalPlannerConfig::default()
     };
     let (_, physical) = plan_query_graph(

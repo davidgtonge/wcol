@@ -89,7 +89,7 @@ pub use exchange::*;
 use fetch::*;
 use shape::*;
 pub(crate) use shape::{rows_kept, smallest_groups};
-pub use shape::{HashKeys, Merge, Shape, Sink};
+pub use shape::{HashKeys, Merge, Shape, Sink, Writers};
 #[cfg(feature = "iceberg")]
 pub(crate) use units::no_row_can_pass;
 pub(crate) use units::rows_read;
@@ -177,9 +177,9 @@ pub fn lower_to_physical(
         &with_computed
     };
     // An export writes files, which only tasks do.
-    let answer = match config.parquet {
-        None => metadata_answer(logical, metadata)?,
-        Some(_) => None,
+    let answer = match config.sink {
+        Sink::Rows { .. } => metadata_answer(logical, metadata)?,
+        Sink::Parquet(_) => None,
     };
     if let Some(values) = answer {
         let computed = logical.aggregate().map(|agg| agg.computed.clone());

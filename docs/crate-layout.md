@@ -376,8 +376,7 @@ with no new findings. The 12 tests are ported before the deletion, so every comm
     the `task_outputs.txt` golden file, `runStreamPool` (`run-stream-pool.ts`),
     `COORDINATOR_EXPORTS`. The native bench report names its runs `wcol`. Comments say the
     scanner, the reducer and the finaliser. The following keep their names because they are
-    format versions: Parquet's data page v2, the projection magics `pjv1`/`pjv2`, and the
-    graph wire tags V1 to V3.
+    format versions: Parquet's data page v2 and the projection magics `pjv1`/`pjv2`.
   - Docs:
     - Deleted: the migration's working records (`scanner-v2-integration.md`,
       `scanner-v2-lending.md`, `scan-task-tests/`, `loc-audit.md`, `wasm-size.md`).

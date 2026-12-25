@@ -3,7 +3,7 @@ use std::sync::Arc;
 use wcol_data::error::ErrorClass;
 
 use super::*;
-use crate::plan::execution_graph::{EdgeTransport, ExecutionTask, TaskProgram, COORDINATOR_SLOT};
+use crate::plan::execution_graph::{EdgeStream, EdgeTransport, ExecutionTask, SlotId, TaskProgram};
 use crate::plan::physical_plan::{CrossSlot, HashAggregateConfig, ROWS_PER_REDUCER};
 use crate::plan::query_dispatch::parse_sql;
 use crate::plan::sql_parser::{inline, Names};
@@ -91,7 +91,10 @@ fn each_side_scan_sends_each_join_task_its_partition() {
         assert_eq!(partitions as usize, joins.len());
         for (partition, (join, _)) in joins.iter().enumerate() {
             let edge = edges.iter().find(|e| e.from == scan.id && e.to == join.id);
-            assert_eq!(edge.map(|e| e.partition), Some(partition as u32));
+            assert_eq!(
+                edge.map(|e| e.stream),
+                Some(EdgeStream::Partition(partition as u32))
+            );
         }
     }
     // The sides' scans feed the join's tasks alone.
@@ -101,6 +104,40 @@ fn each_side_scan_sends_each_join_task_its_partition() {
     {
         assert!(joins.iter().any(|(join, _)| join.id == edge.to));
     }
+}
+
+/// Both sides of a self join read one object, the job's second here: each side's scans read it
+/// there, and take units of their own side's alone.
+#[test]
+fn each_sides_scans_read_their_tables_objects_and_claim_apart() {
+    let names = Names::default();
+    let written = parse_sql(SELF_JOIN, &[], &names).unwrap();
+    let (query, written) = inline(&written, &[]).unwrap();
+    let file = |footer| TableFile::Parquet(Arc::new(footer));
+    let mut sources = Sources::default();
+    sources.add_own("first", vec![("first".into(), file(tiny()))]);
+    sources.add_own("hits", vec![("hits".into(), file(large()))]);
+    let config = PhysicalPlannerConfig {
+        cross_slot: CrossSlot::Thread,
+        max_nodes: 4,
+        ..PhysicalPlannerConfig::default()
+    };
+    let join = plan_join(query, &written, &sources).unwrap();
+    let (exec, _, _) = join.place(8192, &config).unwrap();
+    let ExecutionPlan::Graph { tasks, .. } = &exec else {
+        panic!("a join plans a graph");
+    };
+    let mut groups = Vec::new();
+    for task in tasks {
+        let TaskProgram::Scan(scan) = &task.program else {
+            continue;
+        };
+        assert_eq!(scan.source.input.source(), Some(1));
+        groups.extend(task.work.as_ref().map(|work| work.group.packed()));
+    }
+    groups.sort_unstable();
+    groups.dedup();
+    assert_eq!(groups, [1, (1 << 16) | 1]);
 }
 
 /// `tiny` as 256 row groups of a million rows, whose integers may all differ.
@@ -213,13 +250,13 @@ fn workers_run_a_join_on_the_coordinator_or_on_nodes_of_its_own() {
         for edge in edges {
             let same = slot_of(edge.from) == slot_of(edge.to);
             assert_eq!(edge.transport == EdgeTransport::InProcess, same);
-            let whole = edge.partition == u32::MAX;
-            assert!(whole || same || slot_of(edge.to) != COORDINATOR_SLOT);
+            let whole = edge.stream == EdgeStream::Whole;
+            assert!(whole || same || slot_of(edge.to) != SlotId::Coordinator);
         }
         tasks.iter().map(|task| task.slot).collect::<Vec<_>>()
     };
     let small = slots(&plan(SELF_JOIN, tiny(), CrossSlot::DoRpcWcs).unwrap());
-    assert!(small.iter().all(|&slot| slot == COORDINATOR_SLOT));
+    assert!(small.iter().all(|&slot| slot == SlotId::Coordinator));
 
     let sql = "SELECT a.n, COUNT(*) FROM hits a JOIN hits b ON a.n = b.n GROUP BY a.n";
     for (nodes, sql) in [(128, SELF_JOIN), (128, sql)] {
@@ -227,12 +264,12 @@ fn workers_run_a_join_on_the_coordinator_or_on_nodes_of_its_own() {
         assert!(joins(&exec).len() > 1);
         let mut slots = slots(&exec);
         let root = slots.pop();
-        assert_eq!(root, Some(COORDINATOR_SLOT));
+        assert_eq!(root, Some(SlotId::Coordinator));
         let tasks = slots.len();
-        slots.sort_unstable_by_key(|slot| slot.0);
+        slots.sort_unstable();
         slots.dedup();
         assert_eq!(slots.len(), tasks);
-        assert!(!slots.contains(&COORDINATOR_SLOT));
+        assert!(!slots.contains(&SlotId::Coordinator));
     }
 }
 

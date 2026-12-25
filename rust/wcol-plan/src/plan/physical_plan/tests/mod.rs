@@ -277,7 +277,7 @@ pub(super) fn hash(plan: &ScanPlan) -> Option<(HashKeys, u32)> {
 
 pub(super) fn export_config(partitioned: bool) -> PhysicalPlannerConfig {
     PhysicalPlannerConfig {
-        parquet: Some(ExportFormat::plain(1024)),
+        sink: Sink::Parquet(ExportFormat::plain(1024)),
         partition_columns: if partitioned { vec![0] } else { Vec::new() },
         ..PhysicalPlannerConfig::default()
     }

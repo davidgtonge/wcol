@@ -354,13 +354,19 @@ fn check_partitioned(
     Ok(())
 }
 
+/// The rows a plan's scans read, and the bound on the groups its aggregate makes of them.
+#[derive(Clone, Copy)]
+pub(super) struct Rows {
+    pub source: u64,
+    pub groups: u64,
+}
+
 /// The shape of `plan`, which groups by `aggregate`: a hash exchange where one is worth its
 /// partitions, else a gather.
 fn aggregate_shape(
     plan: &WcolLogicalPlan,
     aggregate: &Aggregate,
-    estimated_groups: u64,
-    source_rows: u64,
+    rows: Rows,
     config: &PhysicalPlannerConfig,
     metadata: &ParquetMetadataCatalog,
 ) -> Result<Shape, PlanError> {
@@ -370,8 +376,7 @@ fn aggregate_shape(
         false => plan.sort.clone(),
     };
     let hash = &config.hash_aggregate;
-    let exchange =
-        |shards| aggregate_exchange(plan, hash, estimated_groups, source_rows, metadata, shards);
+    let exchange = |shards| aggregate_exchange(plan, hash, rows, metadata, shards);
     // An export without ORDER BY or LIMIT needs no one writer to see every group: each
     // partition writes its own as a shard. Not where partitions hold parts of groups: a
     // COUNT(DISTINCT) of few is spread by value too, and one finaliser merges it. Where
@@ -380,7 +385,7 @@ fn aggregate_shape(
     // one.
     let group_by = &aggregate.group_by;
     let whole = |by: Partitioning| by.partial_keys(group_by) == HashKeys::Groups;
-    let many = |by: Partitioning| many_groups(group_by, by.partitions, metadata, source_rows);
+    let many = |by: Partitioning| many_groups(group_by, by.partitions, metadata, rows.source);
     let shards = config.parquet.is_some()
         && !ordered(plan)
         && match aggregate.keep {
@@ -403,7 +408,7 @@ fn aggregate_shape(
     })
 }
 
-/// The shape `plan` runs as on `node_count` nodes, reading `source_rows` rows.
+/// The shape `plan` runs as on `node_count` nodes, reading `rows`.
 ///
 /// A Parquet export of scanned, filtered or projected rows is written by every scan; one with an
 /// aggregate, `ORDER BY` or `LIMIT` by one root, after that last step. `partitionBy` splits the
@@ -411,22 +416,14 @@ fn aggregate_shape(
 pub(super) fn plan_shape(
     plan: &WcolLogicalPlan,
     node_count: usize,
-    source_rows: u64,
-    estimated_groups: u64,
+    rows: Rows,
     config: &PhysicalPlannerConfig,
     metadata: &ParquetMetadataCatalog,
 ) -> Result<Shape, PlanError> {
     check_partitioned(plan, config)?;
     let (project, windows) = match &plan.body {
         Body::Aggregate(aggregate) => {
-            return aggregate_shape(
-                plan,
-                aggregate,
-                estimated_groups,
-                source_rows,
-                config,
-                metadata,
-            );
+            return aggregate_shape(plan, aggregate, rows, config, metadata);
         }
         Body::Rows { project, windows } => (project.clone(), windows.clone()),
     };
@@ -434,7 +431,7 @@ pub(super) fn plan_shape(
     let (sort, limit) = (plan.sort.clone(), plan.limit);
     let row_bytes = window_row_bytes(plan.columns.len(), &windows);
     if let Some(partitioning) =
-        window_exchange_for(&windows, source_rows, row_bytes, config, metadata)?
+        window_exchange_for(&windows, rows.source, row_bytes, config, metadata)?
     {
         return Ok(Shape::HashWindows {
             partitioning,
@@ -462,7 +459,7 @@ pub(super) fn plan_shape(
             partition_columns: config.partition_columns.clone(),
         });
     }
-    let bytes = source_rows.saturating_mul(16);
+    let bytes = rows.source.saturating_mul(16);
     Ok(
         match range_exchange_for(plan, node_count, bytes, metadata)? {
             Some(splits) => Shape::RangeSort {

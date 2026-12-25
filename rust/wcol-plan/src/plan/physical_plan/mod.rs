@@ -324,14 +324,11 @@ fn shape_after(
     let estimated_groups = logical
         .aggregate()
         .map_or(0, |agg| estimated_keys(agg, metadata, source_rows));
-    let shape = plan_shape(
-        logical,
-        producers,
-        source_rows,
-        estimated_groups,
-        config,
-        metadata,
-    )?;
+    let rows = Rows {
+        source: source_rows,
+        groups: estimated_groups,
+    };
+    let shape = plan_shape(logical, producers, rows, config, metadata)?;
     let bytes = match logical.aggregate() {
         Some(agg) => {
             let bytes_per_group = group_state_bytes(&agg.aggregates);

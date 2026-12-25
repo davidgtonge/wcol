@@ -53,12 +53,11 @@ impl Partitioning {
 pub(super) fn aggregate_exchange(
     plan: &WcolLogicalPlan,
     hash: &HashAggregateConfig,
-    estimated_groups: u64,
-    source_rows: u64,
+    rows: Rows,
     metadata: &ParquetMetadataCatalog,
     shards: bool,
 ) -> Result<Option<Partitioning>, PlanError> {
-    let exchange = hash_exchange_for(plan, hash, estimated_groups, source_rows, metadata, shards)?;
+    let exchange = hash_exchange_for(plan, hash, rows, metadata, shards)?;
     let group_by = plan
         .aggregate()
         .map_or(&[][..], |agg| agg.group_by.as_slice());
@@ -232,8 +231,7 @@ pub(super) fn many_groups(
 pub(super) fn hash_exchange_for(
     plan: &WcolLogicalPlan,
     hash: &HashAggregateConfig,
-    estimated_groups: u64,
-    source_rows: u64,
+    rows: Rows,
     metadata: &ParquetMetadataCatalog,
     shards: bool,
 ) -> Result<Option<(HashKeys, u32)>, PlanError> {
@@ -298,8 +296,8 @@ pub(super) fn hash_exchange_for(
                 .min(shards)
                 .clamp(1, port_cap);
             auto_reducer_count(
-                estimated_groups,
-                source_rows,
+                rows.groups,
+                rows.source,
                 group_state_bytes(&agg.aggregates),
                 &hash,
             )?
@@ -316,7 +314,7 @@ pub(super) fn hash_exchange_for(
     // alone would put each large model's users on one reducer.
     let group_only = keys.len() > agg.group_by.len()
         && !agg.group_by.is_empty()
-        && many_groups(&agg.group_by, reducers, metadata, source_rows);
+        && many_groups(&agg.group_by, reducers, metadata, rows.source);
     let keys = match keys.get(agg.group_by.len()) {
         Some(&value) if !group_only => HashKeys::GroupsAndValue(value),
         _ => HashKeys::Groups,

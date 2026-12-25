@@ -106,24 +106,30 @@ fn batch_kept(plan: &ScanPlan, most: u32) -> u32 {
     }
 }
 
+/// What sizes a scan: the rows a batch may hold, the planner's reads, and the memory its floor
+/// must fit, if its host has a budget.
+#[derive(Clone, Copy)]
+struct Sizing<'a> {
+    batch_rows: u32,
+    config: &'a PhysicalPlannerConfig,
+    memory: Option<usize>,
+}
+
 /// The scan task program for `source`, `node`'s scan of `plan`, or why the task cannot run it.
 /// A job it cannot run fails here, before its graph is built. A scanner is sized here
 /// ([`size_scanner`]): its output says how it holds its dictionaries, and the output reads the
 /// source's columns.
-#[allow(clippy::too_many_arguments)]
 fn scan_program(
     plan: &ScanPlan,
     node: NodeId,
     source: ScanSource,
     computed: &[Computed],
     catalog: &[CatalogColumn],
-    batch_rows: u32,
-    config: &PhysicalPlannerConfig,
-    memory: Option<usize>,
+    sizing: Sizing<'_>,
 ) -> WcolResult<ScanProgram> {
     let lent = lent_columns(source.input.columns(), computed);
     let output = scan_output(&plan.shape, &lent, computed, catalog, COMBINER_BYTES)?;
-    let batch_rows = batch_kept(plan, batch_rows);
+    let batch_rows = batch_kept(plan, sizing.batch_rows);
     let mut program = ScanProgram {
         batch_rows,
         catalog: catalog.to_vec(),
@@ -133,7 +139,7 @@ fn scan_program(
         output,
     };
     let scan = match &program.source.input {
-        ScanInput::Parquet(parquet) => size_scanner(&program, &parquet.groups, config, memory),
+        ScanInput::Parquet(parquet) => size_scanner(&program, &parquet.groups, sizing),
         #[cfg(feature = "csv")]
         ScanInput::Csv(input) => {
             program.batch_rows = csv::batch_rows(input.columns.len(), batch_rows);
@@ -158,10 +164,9 @@ fn scan_program(
 fn size_scanner(
     program: &ScanProgram,
     groups: &[IngestGroup],
-    config: &PhysicalPlannerConfig,
-    memory: Option<usize>,
+    sizing: Sizing<'_>,
 ) -> Result<ScannerSettings, Unscannable> {
-    let reads = scan_reads(config, groups);
+    let reads = scan_reads(sizing.config, groups);
     let size = |limit: usize| {
         // At most the window given, so it fits in a u32.
         let window = (reads.window as usize * limit / SCAN_BYTES_LIMIT).max(1) as u32;
@@ -175,7 +180,7 @@ fn size_scanner(
             limit,
         )
     };
-    let limit = memory.map_or(SCAN_BYTES_LIMIT, |memory| {
+    let limit = sizing.memory.map_or(SCAN_BYTES_LIMIT, |memory| {
         fit_scan(memory, |limit| {
             let mut sized = program.clone();
             sized.source.input.parquet_mut()?.scan = size(limit).ok()?;
@@ -284,9 +289,12 @@ pub(crate) fn node_programs(
                 },
                 claim_units: scan.claim_units,
             };
-            let mut program = scan_program(
-                plan, node, source, &computed, &catalog, batch_rows, config, memory,
-            )?;
+            let sizing = Sizing {
+                batch_rows,
+                config,
+                memory,
+            };
+            let mut program = scan_program(plan, node, source, &computed, &catalog, sizing)?;
             let table_objects = table.metadata.tables.first();
             top_k_ranges(
                 &mut program,

@@ -96,14 +96,16 @@ impl InPort {
         if self.ended {
             return Err(WcolError::from("input slot busy or closed"));
         }
-        let Slot::Free(buf) = std::mem::replace(&mut self.slot, Slot::Empty) else {
+        // A refusal leaves the slot as it was: a full or lent buffer is not the host's to lose.
+        let Slot::Free(buf) = &self.slot else {
             return Err(WcolError::from("input slot busy or closed"));
         };
         if length == 0 || length as usize > buf.len() {
-            self.slot = Slot::Free(buf);
             return Err(WcolError::from("invalid input commit length"));
         }
-        self.slot = Slot::Full(buf, length as usize, Origin::Outside);
+        if let Slot::Free(buf) = std::mem::replace(&mut self.slot, Slot::Empty) {
+            self.slot = Slot::Full(buf, length as usize, Origin::Outside);
+        }
         Ok(())
     }
 
@@ -196,9 +198,11 @@ impl InPort {
 
     /// The task has consumed the slot's bytes: the host may write or take it again.
     pub(crate) fn release(&mut self) {
-        if let Slot::Full(buf, ..) = std::mem::replace(&mut self.slot, Slot::Empty) {
-            self.slot = Slot::Free(buf);
-        }
+        self.slot = match std::mem::replace(&mut self.slot, Slot::Empty) {
+            Slot::Full(buf, ..) => Slot::Free(buf),
+            // Not the task's to release: it stays as it was.
+            slot => slot,
+        };
     }
 }
 
@@ -287,5 +291,39 @@ impl OutPort {
         }
         self.buf = Some(buf);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_commit_leaves_the_slot_as_it_was() {
+        let mut port = InPort::new(8);
+        port.commit(4).unwrap();
+        // Full: the task has not read it yet.
+        assert_eq!(
+            port.commit(4).unwrap_err().to_string(),
+            "input slot busy or closed"
+        );
+        assert_eq!(port.bytes().map(<[u8]>::len), Some(4));
+        // Lent: the task's stream holds the buffer, and gives it back.
+        let (buf, ..) = port.lend().unwrap();
+        assert!(port.commit(4).is_err());
+        assert!(port.reclaim(|| Some(buf)));
+        assert_eq!(port.free_len(), 8);
+    }
+
+    #[test]
+    fn releasing_a_slot_that_is_not_full_leaves_it_as_it_was() {
+        let mut port = InPort::new(8);
+        port.release();
+        assert_eq!(port.free_len(), 8);
+        port.commit(4).unwrap();
+        let (buf, ..) = port.lend().unwrap();
+        port.release();
+        assert!(port.reclaim(|| Some(buf)));
+        assert_eq!(port.free_len(), 8);
     }
 }

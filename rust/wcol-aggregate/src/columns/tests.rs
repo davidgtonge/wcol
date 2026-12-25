@@ -1,6 +1,49 @@
+use super::update::widest;
 use super::*;
-use crate::agg::{merge_row, row_words, write_at, IntRows, State};
+use crate::agg::{self, merge_row, row_words, write_at, AggError, Input, IntRows, State};
+use crate::arena::Arena;
 use crate::testutil::{runs_of, Rng, NO_GROUP};
+
+impl Columns {
+    /// Test-only: columns of `layout` at their widest holding `rows`, rows of `rw` words, as
+    /// they are: sketch slots point where the rows' do.
+    pub(crate) fn of_rows(layout: &Layout, rows: &[u64], rw: usize) -> Self {
+        let n = rows.len() / rw;
+        let mut c = Columns::new(layout, n, Widths::Widest).expect("room");
+        c.extend(n);
+        for (a, &place) in layout.places.iter().enumerate() {
+            for id in 0..n {
+                let s = &rows[id * rw + layout.at[a]..];
+                let (count, value) = match place {
+                    Place::Words(w) => {
+                        if let Store::Words(words) = &mut c.stores[w] {
+                            let op = layout.ops[w];
+                            words[op.at(id)].copy_from_slice(&s[..op.words()]);
+                        }
+                        continue;
+                    }
+                    Place::Count(count) => (count, None),
+                    Place::Int { count, value } => (count, Some(value)),
+                };
+                let (counts, values) = widest(&mut c.stores, count, value).expect("widest");
+                if layout.feeds_count(a) {
+                    counts[id] = s[0];
+                }
+                if let (Some(values), true) = (values, s[0] != 0) {
+                    values[id] = agg::int_at(s);
+                }
+            }
+        }
+        c
+    }
+
+    /// Test-only: every group's states as rows of `rw` words.
+    pub(crate) fn rows(&self, rows: &mut [u64], rw: usize) {
+        for (id, row) in rows.chunks_exact_mut(rw).enumerate() {
+            self.row(id, row);
+        }
+    }
+}
 
 /// COUNT(*), SUM, MIN and MAX of an integer column, and SUM, MAX and codeviation of a float one.
 const AGGS: [Agg; 7] = [

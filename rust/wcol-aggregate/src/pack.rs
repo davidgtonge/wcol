@@ -15,7 +15,7 @@
 //!   canonical ones do. A pair table sorted by packed keys holds each group's pairs together,
 //!   as one sorted by canonical keys does.
 //!
-//! A key whose field does not fit its packed width breaks a proof: [`Packing::pack`] refuses
+//! A key whose field does not fit its packed width breaks a proof: [`Fixed::pack`] refuses
 //! it rather than store another key.
 
 use crate::bytes::{be_u32, be_u64, copy_short};

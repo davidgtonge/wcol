@@ -4,7 +4,7 @@
 //! else 0, and its other aggregates as they are. Merging the contributions of a group's pairs
 //! with [`crate::agg::merge_row`] gives the group. A pair's COUNT(DISTINCT) state is never
 //! read: its key says all it counts, so a combiner whose every aggregate is a COUNT(DISTINCT)
-//! updates no state ([`crate::Combiner::update`]).
+//! updates no state ([`crate::combine::Combiner::update`]).
 //!
 //! A pair must be complete before it contributes: the same pair in two spill runs is one value,
 //! but its two records would contribute twice. So only a final pass folds.

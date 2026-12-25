@@ -90,8 +90,8 @@ impl<'a> Runs<'a> {
 
     /// Whether `rows` are all kept, so read in order without a bit a row: with no bits, or
     /// sixteen or more whose bits are all set. Fewer are walked by their bits unchecked, as
-    /// [`all_present`] leaves them: a filtered scan of many groups has runs of a row or two,
-    /// and counting each one's bits cost more than walking them.
+    /// `update::all_present` leaves them: a filtered scan of many groups has runs of a
+    /// row or two, and counting each one's bits cost more than walking them.
     pub(super) fn all_kept(&self, rows: Range<usize>) -> bool {
         self.kept.is_none()
             || rows.len() >= 16 && self.kept_count(rows.clone()) == rows.len() as u64

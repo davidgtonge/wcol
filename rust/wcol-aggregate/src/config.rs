@@ -49,7 +49,7 @@ pub struct Config {
     /// one the host fills. 0 writes every block to the host. A rebuild's table may take what
     /// the blocks leave of these bytes, past the config's size; before its first spill, a
     /// receiving table may take half of what they and the config's table add up to, when that
-    /// is more than the config's table ([`receiving_room`]).
+    /// is more than the config's table (`grow::receiving_room`).
     pub block_memory: usize,
     /// The query's LIMIT, from the reducer's spec.
     pub limit: Limit,

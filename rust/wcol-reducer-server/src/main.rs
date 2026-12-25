@@ -35,8 +35,8 @@ use protocol::{
     route, status_line, take_port, PortState, Refused, Report, Route, StartError, Status,
 };
 use wcol::run_native::{
-    alone, outside, run_threads, Event, Events, Here, Item, NativeError, NativeRun, Receiving,
-    Ring, Sending, Threads,
+    alone, outside, run_threads, Crossing, Event, Events, Here, Item, NativeError, NativeRun,
+    Receiving, Ring, Sending, Threads,
 };
 
 #[global_allocator]
@@ -216,8 +216,9 @@ fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), 
             let _ = bell.try_send(());
         })
     };
+    let crossing = Crossing { inputs, outputs: 1 };
     let reducer =
-        alone(&program, inputs, 1, u64::MAX, THREADS.into(), ring).map_err(StartError::Program)?;
+        alone(&program, crossing, u64::MAX, THREADS.into(), ring).map_err(StartError::Program)?;
     drop(rings);
     // Each crossing end may wake the reducer until it is released: its end sent or taken.
     let ends = inputs as usize + 1;

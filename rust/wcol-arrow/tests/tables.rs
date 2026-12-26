@@ -9,12 +9,12 @@ use arrow_array::builder::StringViewBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Decimal128Type, Int32Type, Int64Type, Int8Type};
 use arrow_array::{
-    make_array, new_null_array, Array, ArrayRef, BooleanArray, DictionaryArray, Int32Array,
-    Int64Array, Int8Array, PrimitiveArray, RecordBatch, RecordBatchIterator, RecordBatchReader,
-    StringArray, UInt32Array, UInt64Array,
+    make_array, new_null_array, Array, ArrayRef, BooleanArray, DictionaryArray,
+    FixedSizeBinaryArray, Int32Array, Int64Array, Int8Array, PrimitiveArray, RecordBatch,
+    RecordBatchIterator, RecordBatchReader, StringArray, UInt32Array, UInt64Array,
 };
 use arrow_cast::cast;
-use arrow_schema::{ArrowError, DataType, Field, Schema};
+use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
 use serde_json::Value;
 use wcol::query::{Limits, Query, Table, Tables};
 use wcol::{Executor, Threads};
@@ -346,6 +346,32 @@ fn a_dictionary_may_repeat_an_entry_and_hold_null() {
     assert_eq!(answer["rows"].to_string(), r#"[["a",2],["b",1],[null,2]]"#);
 }
 
+#[test]
+fn a_dictionary_may_be_of_bytes_of_one_width() {
+    let wide = |values: &[Option<[u8; 3]>]| {
+        FixedSizeBinaryArray::try_from_sparse_iter_with_size(values.iter().copied(), 3).unwrap()
+    };
+    let (a, b) = (Some(*b"aaa"), Some(*b"bbb"));
+    let keys = Int8Array::from(vec![Some(1), Some(0), None, Some(2), Some(1)]);
+    let keyed = DictionaryArray::new(keys, Arc::new(wide(&[a, b, None])));
+    let plain = wide(&[b, a, None, None, b]);
+    let of = |array: ArrayRef| one(vec![batch(vec![("s", array)]).slice(1, 4)]).unwrap();
+    let (keyed, plain) = (of(Arc::new(keyed)), of(Arc::new(plain)));
+    for sql in [
+        "SELECT s FROM t",
+        "SELECT s, COUNT(*) FROM t GROUP BY s",
+        "SELECT MAX(s) FROM t",
+    ] {
+        assert_eq!(
+            rows(&keyed, sql).unwrap()["rows"],
+            rows(&plain, sql).unwrap()["rows"],
+            "{sql}"
+        );
+    }
+    let some = rows(&keyed, "SELECT COUNT(s), COUNT(*) FROM t").unwrap();
+    assert_eq!(some["rows"].to_string(), "[[2,4]]");
+}
+
 /// Unsigned numbers are wider in WCOL, and one it cannot hold is refused, not wrapped.
 #[test]
 fn unsigned_numbers_keep_their_values() {
@@ -491,20 +517,31 @@ fn long_text_is_read_whole() {
 
 #[test]
 fn a_column_of_a_type_wcol_lacks_is_refused_only_if_read() {
-    let list = DataType::List(Arc::new(Field::new("item", DataType::Int32, true)));
-    let t = one(vec![batch(vec![
-        ("n", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef),
-        ("l", new_null_array(&list, 2)),
-    ])])
-    .unwrap();
-    assert_eq!(
-        rows(&t, "SELECT SUM(n), COUNT(*) FROM t").unwrap()["rows"].to_string(),
-        r#"[[3,2]]"#
-    );
-    let why = rows(&t, "SELECT l FROM t").unwrap_err();
-    assert_eq!(why.class(), ErrorClass::Refused);
-    println!("{why}");
-    assert!(why.as_str().contains("column l"), "{why}");
+    let item = Arc::new(Field::new("item", DataType::Int32, true));
+    let numbers = DataType::Dictionary(DataType::Int32.into(), DataType::Int64.into());
+    for (ty, named) in [
+        (DataType::List(item), "a list"),
+        (DataType::Null, "Null"),
+        (DataType::Date64, "Date64"),
+        (DataType::Time32(TimeUnit::Second), "Time32 in seconds"),
+        (DataType::Duration(TimeUnit::Millisecond), "Duration"),
+        (DataType::Decimal128(38, 0), "a decimal of more than 18"),
+        (numbers, "dictionary of other than text"),
+    ] {
+        let t = one(vec![batch(vec![
+            ("n", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef),
+            ("l", new_null_array(&ty, 2)),
+        ])])
+        .unwrap();
+        let sum = rows(&t, "SELECT SUM(n), COUNT(*) FROM t").unwrap();
+        assert_eq!(sum["rows"].to_string(), "[[3,2]]");
+        for sql in ["SELECT l FROM t", "SELECT COUNT(*) FROM t WHERE l IS NULL"] {
+            let why = rows(&t, sql).unwrap_err();
+            assert_eq!(why.class(), ErrorClass::Refused);
+            assert!(why.as_str().contains("column l is "), "{why}");
+            assert!(why.as_str().contains(named), "{why}");
+        }
+    }
 }
 
 /// A stream that fails says why, and a table of no rows, or of a name taken, is no surprise.
@@ -535,6 +572,31 @@ fn a_table_that_cannot_be_read_says_why() {
         vec![first],
     );
     assert_eq!(twice.err().unwrap().class(), ErrorClass::BadInput);
+}
+
+/// Offsets below 0 are refused, those that rise to the last of them too.
+#[test]
+fn offsets_below_zero_are_refused() {
+    /// `texts`, but where `offsets` says.
+    fn moved(texts: &dyn Array, offsets: &dyn Array) -> ArrayRef {
+        let (texts, offsets) = (texts.to_data(), offsets.to_data());
+        let buffers = vec![offsets.buffers()[0].clone(), texts.buffers()[1].clone()];
+        let moved = texts.into_builder().buffers(buffers);
+        // SAFETY: of a maker at fault, as this tests: nothing but WCOL's checks reads it.
+        make_array(unsafe { moved.build_unchecked() })
+    }
+    let texts = StringArray::from(vec!["0123", "456", "789"]);
+    let long = cast(&texts, &DataType::LargeUtf8).unwrap();
+    for offsets in [[-20, -15, -10, -5], [0, 5, 7, -1], [-5, 0, 5, 7]] {
+        let short = Int32Array::from(offsets.to_vec());
+        let wide = Int64Array::from(offsets.map(i64::from).to_vec());
+        for array in [moved(&texts, &short), moved(&long, &wide)] {
+            let why = one(vec![batch(vec![("a", array)])]).err().expect("refused");
+            assert_eq!(why.class(), ErrorClass::BadInput);
+            let said = "column a: an Arrow table with offsets out of order";
+            assert!(why.as_str().contains(said), "{offsets:?}: {why}");
+        }
+    }
 }
 
 /// Its arrays are let go once nothing reads the table, and not before.

@@ -38,30 +38,34 @@ worth having where speed matters.
 
 ## Ask a query
 
-```rust
+```rust,no_run
+use std::error::Error;
 use std::sync::{atomic::AtomicBool, Arc};
 
 use arrow_array::RecordBatchReader;
 use wcol::query::{Limits, Query, Table, Tables};
 use wcol::Threads;
 
-let table = Table {
-    name: "hits".into(),
-    files: vec!["hits.parquet".into()],
-    types: Vec::new(),
-    uncut: false,
-};
-let query = Query {
-    tables: Arc::new(Tables::open(vec![table])?),
-    sql: "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL".into(),
-    limits: Limits { scans: 8, memory: 4 << 30 },
-};
-let stop = Arc::new(AtomicBool::new(false));
+fn main() -> Result<(), Box<dyn Error>> {
+    let table = Table {
+        name: "hits".into(),
+        files: vec!["hits.parquet".into()],
+        types: Vec::new(),
+        uncut: false,
+    };
+    let query = Query {
+        tables: Arc::new(Tables::open(vec![table])?),
+        sql: "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL".into(),
+        limits: Limits { scans: 8, memory: 4 << 30 },
+    };
+    let stop = Arc::new(AtomicBool::new(false));
 
-let answer = wcol_arrow::record_batches(query, Threads::new(8), Arc::clone(&stop))?;
-println!("{}", answer.schema());
-for batch in answer {
-    println!("{} rows", batch?.num_rows());
+    let answer = wcol_arrow::record_batches(query, Threads::new(8), Arc::clone(&stop))?;
+    println!("{}", answer.schema());
+    for batch in answer {
+        println!("{} rows", batch?.num_rows());
+    }
+    Ok(())
 }
 ```
 
@@ -70,10 +74,19 @@ Two methods of the query do the same with `wcol` alone:
 - **`query.arrow_stream(threads, stop)`** gives the C stream. Any version of `arrow-array` with its
   feature `ffi` reads it, as do pyarrow, Polars and DuckDB:
 
-  ```rust
-  let mut stream = query.arrow_stream(Threads::new(8), stop)?;
-  // SAFETY: both are Arrow's C struct `ArrowArrayStream`, and this one is live.
-  let answer = unsafe { RecordBatchStreamReader::from_raw((&raw mut stream).cast()) }?;
+  ```rust,no_run
+  use std::sync::{atomic::AtomicBool, Arc};
+
+  use arrow_array::ffi_stream::RecordBatchStreamReader;
+  use wcol::{query::Query, Threads};
+
+  type Answer = Result<RecordBatchStreamReader, Box<dyn std::error::Error>>;
+
+  fn read(query: Query, stop: Arc<AtomicBool>) -> Answer {
+      let mut stream = query.arrow_stream(Threads::new(8), stop)?;
+      // SAFETY: both are Arrow's C struct `ArrowArrayStream`, and this one is live.
+      Ok(unsafe { RecordBatchStreamReader::from_raw((&raw mut stream).cast()) }?)
+  }
   ```
 
 - **`query.answer(threads, stop, make)`** gives each batch as `make` makes it of WCOL's own vectors
@@ -100,11 +113,15 @@ However you ask:
 - **An error has a class,** by which a program can choose what to do: `wcol::ErrorClass`.
 
   ```rust
-  match why.class() {
-      ErrorClass::BadInput => {}  // The SQL or the data is wrong.
-      ErrorClass::Refused => {}   // WCOL does not do this, or not within its limits.
-      ErrorClass::Retryable => {} // Another try may work, as after a failed read.
-      ErrorClass::Bug => {}       // WCOL's own mistake.
+  use wcol::{ErrorClass, WcolError};
+
+  fn is_worth_another_try(why: &WcolError) -> bool {
+      match why.class() {
+          ErrorClass::BadInput => false, // The SQL or the data is wrong.
+          ErrorClass::Refused => false,  // WCOL does not do this, or not within its limits.
+          ErrorClass::Retryable => true, // As after a failed read.
+          ErrorClass::Bug => false,      // WCOL's own mistake.
+      }
   }
   ```
 
@@ -115,9 +132,16 @@ Python has [a package](python.md) of its own, and a program that uses DataFusion
 
 ## Query your own record batches
 
-```rust
-let table = wcol_arrow::table(batches)?; // Any RecordBatchReader, read to its end.
-let tables = Tables::open(files)?.with_arrow("orders", table)?;
+```rust,no_run
+use arrow_array::RecordBatchReader;
+use wcol::query::{Table, Tables};
+use wcol::WcolResult;
+
+/// `files`, and `batches`, read to their end, as the table `orders`.
+fn tables(files: Vec<Table>, batches: impl RecordBatchReader) -> WcolResult<Tables> {
+    let orders = wcol_arrow::table(batches)?;
+    Tables::open(files)?.with_arrow("orders", orders)
+}
 ```
 
 `files` may be empty, and a query may join the two kinds. With `wcol` alone, give
@@ -138,7 +162,7 @@ let tables = Tables::open(files)?.with_arrow("orders", table)?;
 |---|---|
 | Boolean, Int8 to Int64, UInt8 to UInt64, Float32, Float64 | The same values. A UInt64 past 2^63 fails the query that reads it |
 | Utf8, LargeUtf8, Utf8View, and dictionaries of them | Text |
-| Binary, LargeBinary, BinaryView, FixedSizeBinary | Bytes, or a UUID if marked `arrow.uuid` |
+| Binary, LargeBinary, BinaryView, FixedSizeBinary, and dictionaries of them | Bytes, or a UUID if marked `arrow.uuid` |
 | Decimal128 of at most 18 digits | DECIMAL |
 | Date32, Time32 in ms, Time64, Timestamp | DATE, TIME, TIMESTAMP. A zone's instants are shown in UTC |
 

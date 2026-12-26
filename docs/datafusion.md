@@ -18,28 +18,30 @@ To a program that has DataFusion already it adds WCOL's own crates and three sma
 
 ## A WCOL query as a table
 
-```rust
-use wcol::query::{Limits, Table, Tables};
+```rust,no_run
+use std::sync::Arc;
+
+use datafusion::error::Result;
+use datafusion::prelude::{DataFrame, SessionContext};
+use wcol::query::{Limits, Tables};
 use wcol::Threads;
 use wcol_datafusion::WcolTable;
 
-let hits = Table {
-    name: "hits".into(),
-    files: vec!["hits.parquet".into()],
-    types: Vec::new(),
-    uncut: false,
-};
-let tables = Arc::new(Tables::open(vec![hits])?);
-let limits = Limits { scans: 8, memory: 4 << 30 };
-let by_url = "SELECT URL, RegionID, COUNT(*) AS c FROM hits GROUP BY URL, RegionID";
-let table = WcolTable::new(tables, by_url, limits, Threads::new(8))?;
+/// The URLs of one region, of `tables`' table `hits`.
+async fn of_a_region(context: &SessionContext, tables: Arc<Tables>) -> Result<DataFrame> {
+    let limits = Limits { scans: 8, memory: 4 << 30 };
+    let by_url = "SELECT URL, RegionID, COUNT(*) AS c FROM hits GROUP BY URL, RegionID";
+    let table = WcolTable::new(tables, by_url, limits, Threads::new(8))?;
 
-context.register_table("by_url", Arc::new(table))?;
-context.sql(r#"SELECT * FROM by_url WHERE "RegionID" = 229 ORDER BY c DESC LIMIT 10"#).await?;
+    context.register_table("by_url", Arc::new(table))?;
+    let sql = r#"SELECT * FROM by_url WHERE "RegionID" = 229 ORDER BY c DESC LIMIT 10"#;
+    context.sql(sql).await
+}
 ```
 
-`SELECT * FROM hits` makes a table of the file itself. DataFusion lowers the case of names it is
-given without quotes, and WCOL's columns keep theirs. Two columns may not have the same name.
+[Arrow in and out](arrow.md) says how to open `Tables`. `SELECT * FROM hits` makes a table of the
+file itself. DataFusion lowers the case of names it is given without quotes, and WCOL's columns keep
+theirs. Two columns may not have the same name.
 
 - **WCOL does what the SQL you gave it says.** The rest of a query is DataFusion's: over `SELECT *
   FROM hits`, a `GROUP BY` runs in DataFusion. Put the heavy part in WCOL's SQL.
@@ -66,9 +68,18 @@ given without quotes, and WCOL's columns keep theirs. Two columns may not have t
 
 ## What DataFusion gives as a table of WCOL's
 
-```rust
-let orders = context.table("orders").await?.execute_stream().await?;
-let tables = Tables::open(files)?.with_arrow("orders", arrow_table(orders).await?)?;
+```rust,no_run
+use std::error::Error;
+
+use datafusion::prelude::SessionContext;
+use wcol::query::Tables;
+use wcol_datafusion::arrow_table;
+
+/// `tables`, and DataFusion's table `orders`.
+async fn with_orders(context: &SessionContext, tables: Tables) -> Result<Tables, Box<dyn Error>> {
+    let orders = context.table("orders").await?.execute_stream().await?;
+    Ok(tables.with_arrow("orders", arrow_table(orders).await?)?)
+}
 ```
 
 The whole of it is held in memory, and every row is looked at once as the table is made, on the

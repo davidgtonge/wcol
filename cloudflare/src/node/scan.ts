@@ -50,7 +50,7 @@ export async function acceptHashPartition(
 /** One hash scan: Rust opens a pipe only for partitions that receive rows. */
 export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunTaskHandle> {
   const { env, params, durableObjectId, waitUntil, hooks, timing } = options;
-  const destinations = [...(params.hashDestinations ?? [])].sort((a, b) => a.partition - b.partition);
+  const destinations = [...params.hashDestinations].sort((a, b) => a.partition - b.partition);
   if (destinations.length === 0) {
     throw new WcolError("bug", "node runTask requires hash destinations");
   }
@@ -58,7 +58,6 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
   const colo = coloOnce();
   const admits: EdgeAdmit[] = [];
   let bytes = 0;
-  const owns = hooks?.ownsSession ?? (() => true);
   const scanAbort = new AbortController();
   hooks?.signal?.addEventListener("abort", () => scanAbort.abort(hooks.signal?.reason), { once: true });
   const sendPartition = (port: number, stream: ReadableStream<Uint8Array>): Promise<void> => {
@@ -72,11 +71,11 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
       executionAttempt: params.executionAttempt,
       step: params.step,
       scanTaskId: params.taskId,
-      scanIndex: params.hashScanIndex ?? 0,
+      scanIndex: params.hashScanIndex,
       dest,
       partition: port,
       stream,
-      reducerRuntime: params.reducerRuntime ?? "node",
+      reducerRuntime: params.reducerRuntime,
     }).then(admitted, (error: unknown) => {
       admitted();
       throw error;
@@ -103,7 +102,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
       hostBytes: edges.pool.used,
     }));
     const isolatePeak = createIsolatePeak();
-    const readers = params.sources.map((source, index) => sourceReader(env, source, params.etags?.[index]));
+    const readers = params.sources.map((source) => sourceReader(env, source));
     const claims = { asked: 0, granted: 0 };
     let pool: PoolStats | undefined;
     let poolDoneAt = 0;
@@ -148,7 +147,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
       event: "scan_profile",
       jobId: params.jobId,
       attempt: params.executionAttempt,
-      scanIndex: params.hashScanIndex ?? 0,
+      scanIndex: params.hashScanIndex,
       ...timing,
       rpcAt,
       wasmAt,
@@ -185,11 +184,19 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
     );
   };
   const body = streamed(
-    waitUntil,
-    { env, wasm: options.wasm, jobId: params.jobId, attempt: params.executionAttempt, taskId: params.taskId, slot: params.slot },
+    {
+      env,
+      wasm: options.wasm,
+      jobId: params.jobId,
+      attempt: params.executionAttempt,
+      taskId: params.taskId,
+      slot: params.slot,
+      waitUntil,
+      ownsSession: hooks?.ownsSession ?? (() => true),
+      // The coordinator waits on a scan's receipt, so its failure is one too.
+      onFailure: "receipt",
+    },
     runScan,
-    owns,
-    true,
   );
   return { invokedSlots: [params.slot], body };
 }

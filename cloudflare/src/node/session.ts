@@ -1,6 +1,6 @@
 import { createNodeWasm } from "../wasm.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
-import type { GraphDoLocationHint, GraphTaskEnv, GraphTaskNode, HashIngressHolder, RunTaskParams } from "./types.ts";
+import { emptyHashIngress, type GraphDoLocationHint, type GraphTaskEnv, type GraphTaskNode, type HashIngressHolder, type TaskParams } from "./types.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 
 const GRAPH_DO_LOCATION_HINTS = new Set<string>(["wnam", "enam", "sam", "weur", "eeur", "apac", "oc", "afr", "me"]);
@@ -192,7 +192,7 @@ export function claimNode(
     kind: "held",
     execution: { id: nextId, jobId: params.jobId, executionAttempt: params.executionAttempt, step: params.step, expiresAt: now + NODE_HASH_LEASE_MS },
     abort: new AbortController(),
-    ingress: { session: null },
+    ingress: emptyHashIngress(),
     before: lastEndOf(hold),
   };
 }
@@ -249,7 +249,7 @@ export function emptyNodeSessionLease(): NodeSessionLease {
 export function prepareNodeSession(
   lease: NodeSessionLease,
   env: GraphTaskEnv,
-  params: Pick<RunTaskParams, "jobId" | "executionAttempt">,
+  params: Pick<TaskParams, "jobId" | "executionAttempt">,
 ): void {
   const expectedBuild = env.WCOL_NODE_WASM_BUILD?.trim() || null;
   if (expectedBuild && lease.wasmBuild !== expectedBuild) {

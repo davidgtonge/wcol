@@ -5,16 +5,18 @@ import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
 import { runStreamPool } from "../../../src/runtime/host/run-stream-pool.ts";
 import { claimingReadAt } from "../../../src/runtime/host/claim-read.ts";
 import { isolateId } from "../colo.ts";
-import { createHostBytes } from "../../../src/runtime/host/host-bytes.ts";
+import { createHostBytes, type HostBytes } from "../../../src/runtime/host/host-bytes.ts";
 import { createIsolatePeak, isolateLoad, joinIsolate } from "./isolate-load.ts";
 import { type StreamPool } from "../../../src/runtime/host/stream-pool.ts";
 import { parseR2BindingName, validateObjectKey, type R2Env, type R2OutputBucket } from "../r2.ts";
 import { type NodeWasm } from "./session.ts";
 import {
-  type GraphJobSource,
   type GraphTaskEnv,
   type IsolateProgress,
   type RunProgramOptions,
+  type TaskParams,
+  type TaskSource,
+  type TaskTimingRecord,
 } from "./types.ts";
 import { recordTaskError, writeIsolateProgress, writeTaskTiming } from "./records.ts";
 
@@ -62,13 +64,10 @@ export function nextUnitFromCoordinator(env: GraphTaskEnv, jobId: string, attemp
   return coordinator.nextUnit({ jobId, attempt, taskId });
 }
 
-export function sourceReader(env: GraphTaskEnv, source: GraphJobSource, etag: string | undefined): SourceReader {
-  if ("url" in source) {
-    return new HttpRangeSource(source.url, { etag: etag || null });
-  }
+export function sourceReader(env: GraphTaskEnv, source: TaskSource): SourceReader {
+  if ("url" in source) return new HttpRangeSource(source.url, { etag: source.etag });
   if (!validateObjectKey(source.key)) throw new WcolError("bad_input", "object key rejected");
-  const bucket = sourceBucket(env, source.bucket);
-  return new R2RangeSource(bucket, source.key, etag || undefined);
+  return new R2RangeSource(sourceBucket(env, source.bucket), source.key, source.etag ?? undefined);
 }
 
 function byteStream(): TransformStream<Uint8Array, Uint8Array> {
@@ -79,12 +78,29 @@ function byteStream(): TransformStream<Uint8Array, Uint8Array> {
   );
 }
 
+/** The task whose output is streamed back, and what its body does when the task fails. */
+export type StreamedTask = {
+  env: R2Env;
+  wasm: NodeWasm;
+  jobId: string;
+  attempt: number;
+  taskId: number;
+  slot: number;
+  /** Holds the node until the task and its clean-up end. */
+  waitUntil: (promise: Promise<unknown>) => void;
+  /** False once a newer execution owns the node. Its Wasm stays with that owner. */
+  ownsSession: () => boolean;
+  /**
+   * `abort`: the body fails, which tells its reader nothing (`abortHashAttempt` does).
+   * `receipt`: the body ends with the failure as an `ErrorReceipt`, for a reader that waits on it.
+   */
+  onFailure: "abort" | "receipt";
+};
+
+/** Run `run` behind an RPC body: the bytes it writes, or its failure as `task.onFailure` says. */
 export function streamed(
-  waitUntil: (promise: Promise<unknown>) => void,
-  meta: { env: R2Env; wasm: NodeWasm; jobId: string; attempt: number; taskId: number; slot: number },
+  task: StreamedTask,
   run: (write: (chunk: Uint8Array) => Promise<void>, chunks: () => number) => Promise<void>,
-  ownsSession: () => boolean = () => true,
-  deliverError = false,
 ): ReadableStream<Uint8Array> {
   const rpc = byteStream();
   const writer = rpc.writable.getWriter();
@@ -98,72 +114,139 @@ export function streamed(
   )
     .then(() => writer.close())
     .catch(async (error) => {
-      const admits = (error as { admits?: unknown }).admits;
-      await recordTaskError(meta.env, meta.jobId, meta.attempt, meta.taskId, meta.slot, "stream", error, admits).catch(() => undefined);
-      if (deliverError) {
-        const body = new TextEncoder().encode(JSON.stringify({ ...errorReceipt(error), admits: admits ?? [] }));
-        await writer.write(body).catch(() => undefined);
-        await writer.close().catch(() => writer.abort(error));
-        return;
+      await recordTaskError(task.env, task.jobId, task.attempt, task.taskId, task.slot, "stream", error).catch(() => undefined);
+      switch (task.onFailure) {
+        case "abort":
+          await writer.abort(error).catch(() => {});
+          return;
+        case "receipt":
+          await writer.write(new TextEncoder().encode(JSON.stringify(errorReceipt(error)))).catch(() => undefined);
+          await writer.close().catch(() => writer.abort(error));
+          return;
       }
-      await writer.abort(error).catch(() => {});
     })
     .finally(() => {
       // A newer execution may already own this object. Do not reset its Wasm.
-      if (ownsSession()) meta.wasm.reset();
+      if (task.ownsSession()) task.wasm.reset();
     });
-  waitUntil(work);
+  task.waitUntil(work);
   return rpc.readable;
+}
+
+/** Progress is written to R2 at most this often: every write is billed. */
+const PROGRESS_WRITE_MS = 2000;
+
+/**
+ * A task's progress: the latest snapshot, and its record in R2 for the console, written at most
+ * every `PROGRESS_WRITE_MS` and never two at once. Every snapshot is activity (`onActivity`).
+ */
+function progressRecord(env: GraphTaskEnv, params: TaskParams, started: number, onActivity: (() => void) | undefined) {
+  let last: IsolateProgress | undefined;
+  let lastWriteAt = 0;
+  let writing = false;
+  return {
+    last: () => last,
+    publish(partial: Omit<IsolateProgress, "at" | "wallMs">): void {
+      onActivity?.();
+      const snapshot = { at: Date.now(), wallMs: performance.now() - started, ...partial };
+      last = snapshot;
+      const now = performance.now();
+      if (writing || (lastWriteAt > 0 && now - lastWriteAt < PROGRESS_WRITE_MS)) return;
+      lastWriteAt = now;
+      writing = true;
+      void writeIsolateProgress(env, params.jobId, params.executionAttempt, params.taskId, snapshot)
+        .catch(() => undefined)
+        .finally(() => {
+          writing = false;
+        });
+    },
+  };
+}
+
+/** What a run of a program measured, for its profile line and its timing record. */
+type TaskRun = {
+  outcome: "ok" | "failed";
+  /** When the node RPC arrived, the run began, and its pool was opened. Epoch ms. */
+  rpcAt: number;
+  runAt: number;
+  startedAt: number;
+  wasmLoadMs: number;
+  writeWaitMs: number;
+  yieldCount: number;
+  spillRuns: number;
+  wasmMemoryBytes: number;
+  pool: StreamPool | undefined;
+  spillIo: TaskTimingRecord["spillIo"];
+  hostBytes: HostBytes;
+  budgetShare: number;
+  isolatePeak: ReturnType<ReturnType<typeof createIsolatePeak>["peak"]>;
+};
+
+/**
+ * Report a run that ended, well or not: one profile line in the logs (no billed write), and the
+ * task's timing record, which the coordinator folds into the job's stage timeline. The task's
+ * output does not wait for the record.
+ */
+function reportRun(options: Pick<RunProgramOptions, "env" | "params" | "poolLayout" | "background">, run: TaskRun): void {
+  const { env, params, poolLayout, background } = options;
+  const poolStats = run.pool?.stats();
+  const inputsEndedAt = run.pool?.inputsEndedAt();
+  const endedAt = Date.now();
+  console.log(JSON.stringify({
+    event: "task_profile",
+    isolate: isolateId(),
+    jobId: params.jobId,
+    attempt: params.executionAttempt,
+    taskId: params.taskId,
+    inputs: poolLayout.inputs,
+    outcome: run.outcome,
+    rpcAt: run.rpcAt,
+    runAt: run.runAt,
+    wasmMs: Math.round(run.wasmLoadMs),
+    inputsEndedAt,
+    poolDoneAt: endedAt,
+    profile: poolStats?.profile,
+    steps: poolStats?.steps,
+    spillIo: run.spillIo,
+    wasmMemoryBytes: run.wasmMemoryBytes,
+    hostBytes: run.hostBytes.snapshot(),
+    budgetShare: run.budgetShare,
+    isolatePeak: run.isolatePeak,
+  }));
+  background(
+    writeTaskTiming(env, params, {
+      slots: [params.slot],
+      outcome: run.outcome,
+      startedAt: run.startedAt,
+      inputsEndedAt,
+      endedAt,
+      wasmLoadMs: run.wasmLoadMs,
+      writeWaitMs: run.writeWaitMs,
+      yieldCount: run.yieldCount,
+      spillRuns: run.spillRuns,
+      wasmMemoryBytes: run.wasmMemoryBytes,
+      sourceReads: poolStats?.profile.reads,
+      sourceReadBytes: poolStats?.profile.readBytes,
+      spillIo: run.spillIo,
+    }).catch(() => undefined),
+  );
 }
 
 /** Run one program. Attach producer bytes via `onPoolReady` or `inputLatch`. */
 export async function runProgram(options: RunProgramOptions): Promise<void> {
-  const {
-    env,
-    params,
-    poolLayout,
-    write,
-    chunks,
-    closePort,
-    onActivity,
-    background,
-    inputLatch,
-    onPoolReady,
-    onResidentReady,
-    rpcAt,
-  } = options;
+  const { env, params, poolLayout, write, chunks, closePort, inputLatch, onPoolReady, onResidentReady } = options;
   const runAt = Date.now();
   const wasmStarted = performance.now();
   const wasm = await options.wasm.load();
   const wasmLoadMs = performance.now() - wasmStarted;
-  const readers = params.sources.map((source, index) => sourceReader(env, source, params.etags?.[index]));
-  const started = performance.now();
+  const readers = params.sources.map((source) => sourceReader(env, source));
   const startedAt = Date.now();
+  const progress = progressRecord(env, params, performance.now(), options.onActivity);
   let pool: StreamPool | undefined;
-  let outcome: "ok" | "failed" = "failed";
+  let outcome: TaskRun["outcome"] = "failed";
+  let spillIo: TaskRun["spillIo"];
   let writeWaitMs = 0;
-  let lastProgressAt = 0;
-  let progressInFlight = false;
-  let lastProgress: IsolateProgress | undefined;
   let yieldCount = 0;
-  const publishProgress = (partial: Omit<IsolateProgress, "at" | "wallMs">) => {
-    onActivity?.();
-    lastProgress = {
-      at: Date.now(),
-      wallMs: performance.now() - started,
-      ...partial,
-    };
-    const now = performance.now();
-    if (progressInFlight || (lastProgressAt > 0 && now - lastProgressAt < 2000)) return;
-    lastProgressAt = now;
-    progressInFlight = true;
-    void writeIsolateProgress(env, params.jobId, params.executionAttempt, params.taskId, lastProgress)
-      .catch(() => undefined)
-      .finally(() => {
-        progressInFlight = false;
-      });
-  };
-  let spillDiag: Awaited<ReturnType<typeof runStreamPool>>["spillDiag"];
   const hostBytes = options.hostBytes ?? createHostBytes();
   const leaveIsolate = joinIsolate("reducer", params.taskId, () => ({
     wasmBytes: wasm.memory.buffer.byteLength,
@@ -186,13 +269,14 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
   const heartbeat = async (): Promise<void> => {
     yieldCount += 1;
     isolatePeak.observe();
-    publishProgress({
-      pollIterations: lastProgress?.pollIterations ?? 0,
-      inputBytes: lastProgress?.inputBytes ?? 0,
-      outputBytes: lastProgress?.outputBytes ?? 0,
+    const last = progress.last();
+    progress.publish({
+      pollIterations: last?.pollIterations ?? 0,
+      inputBytes: last?.inputBytes ?? 0,
+      outputBytes: last?.outputBytes ?? 0,
       wasmMemoryBytes: wasm.memory.buffer.byteLength,
       yieldCount,
-      spillRuns: lastProgress?.spillRuns,
+      spillRuns: last?.spillRuns,
     });
     await eventLoopYield();
   };
@@ -215,7 +299,7 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
       yieldToEventLoop: heartbeat,
       onFailure: options.onFailure,
       onProgress: (info) => {
-        publishProgress({
+        progress.publish({
           pollIterations: info.pollIterations,
           inputBytes: info.inputBytes,
           outputBytes: info.outputBytes,
@@ -244,55 +328,29 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
         yield: heartbeat,
       },
     });
-    spillDiag = stats.spillDiag;
+    spillIo = stats.spillDiag?.io;
     outcome = "ok";
   } catch (error) {
     await recordTaskError(env, params.jobId, params.executionAttempt, params.taskId, params.slot, "runProgram", error);
     throw error;
   } finally {
     leaveIsolate();
-    // PROFILE: one line per gather task or reducer. Logs only: no billed writes.
-    const poolStats = pool?.stats();
-    console.log(JSON.stringify({
-      event: "task_profile",
-      isolate: isolateId(),
-      jobId: params.jobId,
-      attempt: params.executionAttempt,
-      taskId: params.taskId,
-      inputs: poolLayout.inputs,
+    reportRun(options, {
       outcome,
-      rpcAt: rpcAt ?? runAt,
+      rpcAt: options.rpcAt ?? runAt,
       runAt,
-      wasmMs: Math.round(wasmLoadMs),
-      inputsEndedAt: pool?.inputsEndedAt(),
-      poolDoneAt: Date.now(),
-      profile: poolStats?.profile,
-      steps: poolStats?.steps,
-      spillIo: spillDiag?.io,
+      startedAt,
+      wasmLoadMs,
+      writeWaitMs,
+      yieldCount,
+      spillRuns: progress.last()?.spillRuns ?? 0,
       wasmMemoryBytes: wasm.memory.buffer.byteLength,
-      hostBytes: hostBytes.snapshot(),
+      pool,
+      spillIo,
+      hostBytes,
       budgetShare,
       isolatePeak: isolatePeak.peak(),
-    }));
-    // One record per task, success or failure: the coordinator folds the
-    // ingest/finish split into the job's stage timeline. The task's output does not wait for it.
-    background(
-      writeTaskTiming(env, params, {
-        slots: [params.slot],
-        outcome,
-        startedAt,
-        inputsEndedAt: pool?.inputsEndedAt(),
-        endedAt: Date.now(),
-        wasmLoadMs,
-        writeWaitMs,
-        yieldCount,
-        spillRuns: lastProgress?.spillRuns ?? 0,
-        wasmMemoryBytes: wasm.memory.buffer.byteLength,
-        sourceReads: poolStats?.profile.reads,
-        sourceReadBytes: poolStats?.profile.readBytes,
-        spillIo: spillDiag?.io,
-      }).catch(() => undefined),
-    );
+    });
   }
 }
 

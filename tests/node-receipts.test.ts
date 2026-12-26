@@ -1,6 +1,8 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import { readBytes } from "../cloudflare/src/coordinator/node-remote.ts";
+import { taskSources } from "../cloudflare/src/coordinator/record.ts";
+import { streamed, type StreamedTask } from "../cloudflare/src/node/program.ts";
 import { readScanReceipt, readUploadReceipt, type ScanReceipt } from "../cloudflare/src/node/receipts.ts";
 import { WcolError } from "../src/runtime/error-class.ts";
 
@@ -106,5 +108,76 @@ describe("reading a node's body", () => {
       },
     });
     assert.deepEqual([...(await readBytes(stream, new Promise<WcolError>(() => undefined)))], [1, 2, 3]);
+  });
+});
+
+describe("a task's streamed body", () => {
+  const never = new Promise<WcolError>(() => undefined);
+  const task = (onFailure: StreamedTask["onFailure"], owns = true) => {
+    const seen = { resets: 0, work: [] as Promise<unknown>[] };
+    const streamedTask: StreamedTask = {
+      env: {},
+      wasm: { load: () => Promise.reject(new Error("no Wasm in this test")), reset: () => void (seen.resets += 1) },
+      jobId: "job",
+      attempt: 1,
+      taskId: 4,
+      slot: 2,
+      waitUntil: (work) => void seen.work.push(work),
+      ownsSession: () => owns,
+      onFailure,
+    };
+    return { streamedTask, seen };
+  };
+
+  it("carries what the task writes, and drops the task's Wasm when it ends", async () => {
+    const { streamedTask, seen } = task("abort");
+    const out = streamed(streamedTask, async (write, chunks) => {
+      await write(new Uint8Array([1, 2]));
+      assert.equal(chunks(), 1);
+    });
+    assert.deepEqual([...(await readBytes(out, never))], [1, 2]);
+    await Promise.all(seen.work);
+    assert.equal(seen.resets, 1);
+  });
+
+  it("ends with the failure as a receipt for a reader that waits on one", async () => {
+    const { streamedTask } = task("receipt");
+    const out = streamed(streamedTask, async () => {
+      throw new WcolError("bad_input", "unknown column");
+    });
+    const read = await readBytes(out, never);
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(read)), { error: "unknown column", errorClass: "bad_input" });
+    const reported = thrownBy(() => readScanReceipt(read));
+    assert.deepEqual([reported.errorClass, reported.message], ["bad_input", "unknown column"]);
+  });
+
+  it("fails the body otherwise", async () => {
+    const { streamedTask } = task("abort");
+    const out = streamed(streamedTask, async () => {
+      throw new WcolError("retryable", "connection reset");
+    });
+    await assert.rejects(readBytes(out, never), /connection reset/);
+  });
+
+  it("leaves the Wasm of a node that a newer execution owns", async () => {
+    const { streamedTask, seen } = task("abort", false);
+    await readBytes(streamed(streamedTask, async () => undefined), never);
+    await Promise.all(seen.work);
+    assert.equal(seen.resets, 0);
+  });
+});
+
+describe("a job's sources as its tasks read them", () => {
+  it("carry each source's pin with it, and no pin for a source that has none", () => {
+    const sources = taskSources({
+      sources: [
+        { location: { bucket: "output", key: "a.parquet" }, etag: "v1", size: 10 },
+        { location: { url: "https://example.com/b.parquet" }, etag: "", size: 20 },
+      ],
+    });
+    assert.deepEqual(sources, [
+      { bucket: "output", key: "a.parquet", etag: "v1" },
+      { url: "https://example.com/b.parquet", etag: null },
+    ]);
   });
 });

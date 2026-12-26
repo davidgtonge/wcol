@@ -166,6 +166,7 @@ describe("container reducer exports", { skip: (!fs.existsSync(reducerBin) && "bu
           program: task.program,
           sources: [],
           expectedScans,
+          output: { kind: "body" },
         });
         const garbage = new Blob([new Uint8Array(4096).fill(7)]).stream() as ReadableStream<Uint8Array>;
         // The reducer may fail while the edge is still being sent, or after.

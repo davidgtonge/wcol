@@ -5,7 +5,7 @@
  */
 import { CONTAINER_INSTANCES, type ContainerInstance } from "../node/containers.ts";
 import type { IcebergName, JobSourceLocation } from "../../../src/runtime/coordinator/plan-dispatch.ts";
-import type { GraphJobSource } from "../node/node.ts";
+import type { TaskSource } from "../node/types.ts";
 import { parseJsonObject } from "../http.ts";
 import { isErrorClass, messageOf, WcolError, type ErrorClass } from "../../../src/runtime/error-class.ts";
 
@@ -316,8 +316,12 @@ export function errorMessage(error: unknown): string {
   return messageOf(error).slice(0, 500);
 }
 
-export function toTaskSource(location: JobSourceLocation): GraphJobSource {
-  return "url" in location ? { url: location.url } : { bucket: location.bucket, key: location.key };
+/** A job's sources as its tasks read them. An unpinned source (`etag` empty) is read as it is found. */
+export function taskSources(descriptor: Pick<JobDescriptor, "sources">): TaskSource[] {
+  return descriptor.sources.map(({ location, etag }) => {
+    const pin = etag === "" ? null : etag;
+    return "url" in location ? { url: location.url, etag: pin } : { bucket: location.bucket, key: location.key, etag: pin };
+  });
 }
 
 type TaskRowFacts = { taskId: number; slot?: number; executionAttempt: number; requestCount: number; fetchedBytes: number };

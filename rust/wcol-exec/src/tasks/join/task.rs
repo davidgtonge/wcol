@@ -19,7 +19,7 @@ use std::mem;
 use std::ops::Range;
 
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::WcolResult;
 use wcol_data::mask::words_for;
 use wcol_data::{emptied_views, OwnedWcolBatch, RowBatchWcsIngress, WcolColumn};
 use wcol_predicate::Predicate;
@@ -183,7 +183,7 @@ impl JoinTask {
             None,
         )
         .map_err(|why| match why {
-            OpenError::Combine(why) => WcolError::new(why.class(), format!("{why:?}")),
+            OpenError::Combine(why) => why.into(),
             OpenError::Rows(why) | OpenError::Floor(why) => why,
         })?;
         let filter = predicates(&program.filter, catalog, batch_rows)?;

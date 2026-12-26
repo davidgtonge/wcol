@@ -70,8 +70,16 @@ type Metadata = {
     readonly name: string;
     /** `kind` is null for what the crate itself is built on, not its tests or build script. */
     readonly dependencies: readonly { readonly name: string; readonly kind: string | null }[];
+    readonly targets: readonly { readonly kind: readonly string[]; readonly src_path: string }[];
   }[];
 };
+
+/** The crates of the workspace whose folder in `rust/` is `folder`, as Cargo sees them. */
+function cratesOf(folder: string): Metadata["packages"] {
+  const args = ["metadata", "--format-version", "1", "--no-deps", "--manifest-path", path.join(folder, "Cargo.toml")];
+  const { packages }: Metadata = JSON.parse(execFileSync("cargo", args, { cwd: rust, encoding: "utf8" }));
+  return packages;
+}
 
 describe("architecture (docs/crate-layout.md)", () => {
   it("embeds in a Rust program with no procedural macro and no C to compile", () => {
@@ -83,14 +91,23 @@ describe("architecture (docs/crate-layout.md)", () => {
   });
 
   it("builds each crate on the layers below it alone", () => {
-    const args = ["metadata", "--format-version", "1", "--no-deps"];
-    const { packages }: Metadata = JSON.parse(execFileSync("cargo", args, { cwd: rust, encoding: "utf8" }));
+    const packages = cratesOf(".");
     const crates = new Set(packages.map((crate) => crate.name));
     const layers = packages.map(({ name, dependencies }) => {
       const built = dependencies.filter((on) => on.kind === null && crates.has(on.name)).map((on) => on.name);
       return [name, [...new Set(built)].sort()];
     });
     assert.deepEqual(Object.fromEntries(layers), LAYERS);
+  });
+
+  // A lint table would ask it of tests and examples too, whose helpers may unwrap.
+  it("has each library and binary root ask clippy for unwrap_used", () => {
+    const notShipped = new Set(["test", "example", "bench", "custom-build"]);
+    const crates = [...cratesOf("."), ...cratesOf("wcol-datafusion")];
+    const shipped = crates.flatMap(({ targets }) => targets.filter(({ kind }) => !kind.some((of) => notShipped.has(of))));
+    assert.ok(shipped.length >= crates.length, "a crate has no library or binary");
+    const silent = shipped.filter(({ src_path }) => !/^#!\[warn\(clippy::unwrap_used\)\]$/m.test(fs.readFileSync(src_path, "utf8")));
+    assert.deepEqual(silent.map(({ src_path }) => path.relative(root, src_path)), [], "add #![warn(clippy::unwrap_used)]");
   });
 
   it("has each wcol-exec module use only those below it", () => {

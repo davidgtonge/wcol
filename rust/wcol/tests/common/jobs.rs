@@ -1,8 +1,10 @@
 //! Jobs as Workers run them: `plan_next` plans the request's graphs, and `run_native` runs
 //! every task of each.
 
-// Each test crate that includes this module uses part of it.
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    reason = "each test crate that includes this module uses part of it"
+)]
 
 use std::fs::File;
 use std::path::{Path, PathBuf};

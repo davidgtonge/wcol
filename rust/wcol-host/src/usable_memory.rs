@@ -1,6 +1,6 @@
 //! The memory this process may use, from which its host sets a query's budget.
 
-#![allow(unsafe_code, reason = "OS calls for the memory a process may use")]
+#![expect(unsafe_code, reason = "OS calls for the memory a process may use")]
 
 use std::path::{Path, PathBuf};
 

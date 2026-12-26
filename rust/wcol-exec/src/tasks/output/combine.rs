@@ -26,20 +26,21 @@
 use std::mem::size_of;
 use std::ops::Range;
 
-use wcol_aggregate::agg::{Agg, AggError};
+use wcol_aggregate::agg::Agg;
 use wcol_aggregate::combine::{CombineError, Combiner, CombinerConfig, Wrote};
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES};
-use wcol_aggregate::text::MAX_TEXT;
 
 use crate::program::aggregates::{distinct_column, hashes_text_distinct};
 use crate::program::types::check_aggregates;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{holds_null, WcolBatch, WcolColumn};
 
 use super::Written;
-use crate::tasks::reduce::{aggregate_class, combiner_config, frame_bytes, schema, Unsupported};
+use crate::tasks::reduce::{
+    aggregate_error, combiner_config, frame_bytes, key_too_long, schema, Unsupported,
+};
 use crate::tasks::scan::program::Combine;
 use crate::tasks::scan::timings::{since, tick, Timings};
 
@@ -370,7 +371,7 @@ impl CombineOutput {
                 .map_err(Failed::Combiner)
                 .and_then(|()| segment.update(combiner, &inputs.aggs, columns, row..end));
             timings.update += since(started);
-            match stopped.map_err(|failed| failed.describe(inputs))? {
+            match stopped.map_err(Failed::describe)? {
                 Some(at) => {
                     if at == row && combiner.is_empty() {
                         return Err("an empty combiner takes no row".into());
@@ -446,7 +447,7 @@ impl CombineOutput {
                     columns,
                     0..batch.row_count,
                 )
-                .map_err(|e| e.describe(&self.inputs))?;
+                .map_err(Failed::describe)?;
                 let next = self
                     .combiner
                     .next_frame_into(out, Some(&keyed.forwarded(&values)));
@@ -466,7 +467,7 @@ impl CombineOutput {
             )
             .into()),
             Ok(None) => Err(format!("no frame waits for port {port}").into()),
-            Err(e) => Err(combine_error(e, &self.inputs)),
+            Err(e) => Err(combine_error(e)),
         }
     }
 }
@@ -484,7 +485,7 @@ fn forward(
     timings: &mut Timings,
 ) -> WcolResult<Option<usize>> {
     let values = agg_inputs(&mut keyed.values, &inputs.aggs, columns, 0..rows.end)
-        .map_err(|e| e.describe(inputs))?;
+        .map_err(Failed::describe)?;
     keyed.start_each(rows.clone());
     let mut row = rows.start;
     let resume = loop {
@@ -497,7 +498,7 @@ fn forward(
         let started = tick();
         let stopped = combiner
             .forward(&keyed.forwarded(&values), keyed.forwarded_rows())
-            .map_err(|e| combine_error(e, inputs))?;
+            .map_err(combine_error)?;
         timings.lookup += since(started);
         row = stopped.map_or(end, |at| at as usize);
         if combiner.needs_rows() {
@@ -534,28 +535,12 @@ fn place(places: &mut Places, inputs: &Inputs, batch: &WcolBatch<'_>) -> WcolRes
     Ok(())
 }
 
-/// The combiner's failure, classed as the reducer's same failure is
+/// The combiner's failure, as the reducer's same failure is
 /// ([`crate::tasks::reduce::failure`]).
-fn combine_error(error: CombineError, inputs: &Inputs) -> WcolError {
+fn combine_error(error: CombineError) -> WcolError {
     match error {
-        // Longer than WCOL holds: its limit on a valid request.
-        CombineError::KeyTooLong => WcolError::new(
-            ErrorClass::Refused,
-            format!(
-                "a group key of columns {:?} is longer than a frame holds",
-                inputs.keys
-            ),
-        ),
-        CombineError::Agg(AggError::TooLong) => WcolError::new(
-            ErrorClass::Refused,
-            format!(
-                "a text MIN or MAX's value is longer than {MAX_TEXT} bytes: it is refused, never cut"
-            ),
-        ),
-        CombineError::Agg(why) => WcolError::new(
-            aggregate_class(&why),
-            format!("the combiner failed: {why:?}"),
-        ),
+        CombineError::KeyTooLong => key_too_long(),
+        CombineError::Agg(why) => aggregate_error(why),
         CombineError::Flushing | CombineError::Internal(_) => {
             format!("the combiner failed: {error:?}").into()
         }

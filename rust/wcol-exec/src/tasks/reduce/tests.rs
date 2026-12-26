@@ -375,7 +375,7 @@ fn a_failed_spill_operation_fails_the_pool() {
     };
     let inputs = scans(GROUPS, 2, 6000);
     let error = run_pool(&program(SPILLED), &inputs, &mut host).unwrap_err();
-    assert!(error.as_str().contains("Io("), "{error}");
+    assert!(error.as_str().contains("a spill file"), "{error}");
     assert_eq!(error.class(), ErrorClass::Retryable);
 }
 
@@ -555,10 +555,7 @@ fn an_input_the_reducer_refuses_is_a_reducer_failure() {
     task.lend(0, buf(), 0, origin).unwrap();
     let again = task.lend(0, buf(), 0, origin).unwrap_err();
     assert_eq!(again.class(), ErrorClass::Bug);
-    assert_eq!(
-        again.to_string(),
-        "the reducer failed: Stream { stream: 0, error: StillLent }"
-    );
+    assert_eq!(again.to_string(), "a task's rows: StillLent");
     let no_port = task.lend(INPUTS, buf(), 0, origin).unwrap_err();
     assert_eq!(no_port.class(), ErrorClass::Bug);
     assert_eq!(
@@ -579,6 +576,36 @@ fn a_config_s_failure_takes_its_class_from_what_refused_it() {
     assert_eq!(class(ConfigError::OutOfMemory), both(ErrorClass::Retryable));
     let invalid = ConfigError::Invalid(Invalid::KeyParts);
     assert_eq!(class(invalid), both(ErrorClass::Bug));
+}
+
+/// What a query's writer can act on is said in words; a bug keeps its name in the code.
+#[test]
+fn a_failure_says_what_its_reader_can_use() {
+    use crate::tasks::reduce::{failure, ConfigError, Unsupported};
+    use wcol_aggregate::{agg::AggError, stream::StreamError, Error, Invalid};
+    let config = |error| WcolError::from(Unsupported::Config(error));
+    let stream = |error| failure(Error::Stream { stream: 0, error });
+    let said = [
+        config(ConfigError::Invalid(Invalid::RowTooLarge)),
+        config(ConfigError::Invalid(Invalid::Ties)),
+        stream(StreamError::MissingEnd),
+        stream(StreamError::BadMagic),
+        failure(Error::OutOfMemory),
+        failure(Error::Aggregate(AggError::Overflow)),
+        failure(Error::Aggregate(AggError::Full)),
+    ];
+    assert_eq!(
+        said.each_ref().map(WcolError::as_str),
+        [
+            "it has more aggregates than a row of groups holds",
+            "Config(Invalid(Ties))",
+            "a task's rows ended early: the task that sends them was lost",
+            "a task's rows: BadMagic",
+            "the reducer failed: there is not enough memory for its groups",
+            "a SUM, or an integer computed from the aggregates, does not fit in 128 bits",
+            "an aggregate failed: Full",
+        ]
+    );
 }
 
 #[test]

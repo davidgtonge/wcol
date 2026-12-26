@@ -16,7 +16,7 @@ struct Tracking;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
-#[allow(
+#[expect(
     clippy::undocumented_unsafe_blocks,
     reason = "each call hands the caller's own arguments to `System`; the counters only observe it"
 )]

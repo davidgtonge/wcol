@@ -172,7 +172,7 @@ fn a_logical_plan_that_does_not_hold_together_is_the_planners_bug() {
         (grouped(vec![0], vec![], vec![]), "empty aggregate"),
         (
             grouped(vec![0], vec![0], vec![count(Some(0))]),
-            "CountStar takes no column",
+            "COUNT(*) takes no column",
         ),
         (
             WcolLogicalPlan {

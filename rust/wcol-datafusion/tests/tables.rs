@@ -1,9 +1,4 @@
 //! WCOL's answers as DataFusion's tables, and the other way round.
-#![allow(
-    clippy::allow_attributes,
-    clippy::unwrap_used,
-    reason = "a test fails by a panic"
-)]
 
 use std::path::PathBuf;
 use std::sync::Arc;

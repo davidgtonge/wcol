@@ -11,9 +11,10 @@ use wcol_aggregate::combine::CombineError;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{Entries, FloatValues, IntValues, WcolColumn};
 
-use super::{combine_error, AggInput, Columns, Inputs};
+use super::{combine_error, AggInput, Columns};
 
-/// Why taking rows stopped: the combiner failed, or a column is not one its aggregate reads.
+/// Why taking rows stopped: the combiner failed, or a column is not one its aggregate reads. Put
+/// in words outside the loop over rows, which inlining them there slows.
 #[derive(Debug, PartialEq)]
 pub(super) enum Failed {
     Combiner(CombineError),
@@ -27,9 +28,9 @@ impl From<CombineError> for Failed {
 }
 
 impl Failed {
-    pub(super) fn describe(self, inputs: &Inputs) -> WcolError {
+    pub(super) fn describe(self) -> WcolError {
         match self {
-            Failed::Combiner(error) => combine_error(error, inputs),
+            Failed::Combiner(error) => combine_error(error),
             Failed::Input(why) => why,
         }
     }
@@ -71,7 +72,7 @@ pub(super) fn input<'c>(
     let Some(column) = column else {
         return Ok(Input::Rows);
     };
-    let text = || Err(format!("a {agg:?} of column {} reads text", column.column()).into());
+    let text = || Err(format!("an aggregate of column {} reads text", column.column()).into());
     Ok(match *column {
         WcolColumn::I64 { nulls, .. }
         | WcolColumn::F64 { nulls, .. }
@@ -110,11 +111,13 @@ pub(super) fn input<'c>(
                 present: &nulls[rows],
             },
             _ => {
-                return Err(format!("a {agg:?} of column {} reads numbers", column.column()).into())
+                return Err(
+                    format!("an aggregate of column {} reads numbers", column.column()).into(),
+                )
             }
         },
         WcolColumn::I64 { .. } | WcolColumn::F64 { .. } if agg.held() == Some(Kind::Text) => {
-            return Err(format!("a {agg:?} of column {} reads numbers", column.column()).into())
+            return Err(format!("an aggregate of column {} reads numbers", column.column()).into())
         }
         WcolColumn::I64 { values, nulls, .. } => Input::Int {
             values: match values.slice(rows.clone()) {

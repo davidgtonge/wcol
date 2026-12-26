@@ -82,10 +82,10 @@ impl<'a> Parser<'a> {
         }
         match op {
             SetOpKind::Union | SetOpKind::UnionAll => Ok(Some(SetOpKind::UnionAll)),
-            SetOpKind::Intersect | SetOpKind::Except => Err(ParseError {
-                msg: "INTERSECT ALL and EXCEPT ALL are not supported",
+            SetOpKind::Intersect | SetOpKind::Except => Err(ParseError::unsupported(
+                "INTERSECT ALL and EXCEPT ALL are not supported",
                 at,
-            }),
+            )),
         }
     }
 
@@ -98,10 +98,10 @@ impl<'a> Parser<'a> {
     ) -> PResult<Written<'a>> {
         self.set_operations += 1;
         if self.set_operations >= MAX_OPERANDS {
-            return Err(ParseError {
-                msg: "set operations of more than 32 queries",
-                at: self.cur.start,
-            });
+            return Err(ParseError::unsupported(
+                "set operations of more than 32 queries",
+                self.cur.start,
+            ));
         }
         let mut operands = operands(op, left);
         operands.extend(self::operands(op, right));
@@ -126,10 +126,18 @@ impl<'a> Parser<'a> {
             None
         };
         let (mut group_by, mut sets) = (Vec::new(), Vec::new());
+        let mut grouped_all = None;
         if self.cur.kind == TokKind::KwGroup {
             self.bump()?;
             self.expect(TokKind::KwBy)?;
-            sets = self.parse_group_by(&mut group_by)?;
+            // `ALL` is a keyword here: a column of that name is written `"all"`.
+            let at = self.cur.start;
+            let quoted = self.lx.s[at..].starts_with('"');
+            if !quoted && self.eat_ident_word("all")? {
+                grouped_all = Some(at);
+            } else {
+                sets = self.parse_group_by(&mut group_by)?;
+            }
         }
         let having = if self.cur.kind == TokKind::KwHaving {
             self.bump()?;
@@ -141,6 +149,13 @@ impl<'a> Parser<'a> {
             true => Some(self.parse_or_predicate()?),
             false => None,
         };
+        let mut distinct = distinct;
+        if let Some(at) = grouped_all {
+            let all = group_all::keys(&select).map_err(|msg| ParseError::unsupported(msg, at))?;
+            // Groups are distinct rows already, and so is an aggregate's one.
+            distinct &= !all.grouped;
+            group_by = all.keys;
+        }
         Ok(Query {
             distinct,
             select,
@@ -189,10 +204,12 @@ impl<'a> Parser<'a> {
     }
 
     fn check_sets(&self, sets: usize) -> PResult<()> {
-        (sets <= MAX_OPERANDS).then_some(()).ok_or(ParseError {
-            msg: "GROUPING SETS, ROLLUPs and CUBEs of more than 32 sets",
-            at: self.cur.start,
-        })
+        (sets <= MAX_OPERANDS)
+            .then_some(())
+            .ok_or(ParseError::unsupported(
+                "GROUPING SETS, ROLLUPs and CUBEs of more than 32 sets",
+                self.cur.start,
+            ))
     }
 
     /// The sets of `ROLLUP (...)`, `CUBE (...)` or `GROUPING SETS (...)`, if one is next, their
@@ -314,10 +331,10 @@ impl<'a> Parser<'a> {
                 } else if self.eat_ident_word("on")? {
                     on = Some(self.parse_or_predicate()?);
                 } else {
-                    return Err(ParseError {
-                        msg: "a JOIN without ON or USING",
-                        at: self.cur.start,
-                    });
+                    return Err(ParseError::unsupported(
+                        "a JOIN without ON or USING",
+                        self.cur.start,
+                    ));
                 }
             }
             let mut left = Joined { source, alias };
@@ -371,7 +388,7 @@ impl<'a> Parser<'a> {
                 ("positional", "POSITIONAL JOIN is not supported"),
             ] {
                 if self.cur_is(word) {
-                    return Err(ParseError { msg, at });
+                    return Err(ParseError::unsupported(msg, at));
                 }
             }
             return Ok(None);
@@ -413,10 +430,10 @@ impl<'a> Parser<'a> {
             return Ok(with);
         }
         if self.cur.kind == TokKind::Ident && self.cur.lex.eq_ignore_ascii_case("recursive") {
-            return Err(ParseError {
-                msg: "WITH RECURSIVE is not supported",
-                at: self.cur.start,
-            });
+            return Err(ParseError::unsupported(
+                "WITH RECURSIVE is not supported",
+                self.cur.start,
+            ));
         }
         loop {
             let name = self.parse_ident()?;
@@ -463,10 +480,10 @@ impl<'a> Parser<'a> {
                 None
             };
             if alias.is_some() && matches!(expr, Expr::Star | Expr::StarOf(_)) {
-                return Err(ParseError {
-                    msg: "a name, EXCLUDE or REPLACE after a *",
-                    at: self.cur.start,
-                });
+                return Err(ParseError::unsupported(
+                    "a name, EXCLUDE or REPLACE after a *",
+                    self.cur.start,
+                ));
             }
             items.push(SelectItem { expr, alias });
             if !self.eat(TokKind::Comma)? {

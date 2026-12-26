@@ -1,6 +1,6 @@
 # Queries
 
-WCOL speaks DuckDB's SQL, and gives the answers that DuckDB gives. It does not run all of it. What it cannot run, it refuses with a message that says why.
+WCOL speaks DuckDB's SQL, and gives the answers that DuckDB gives. It does not run all of it. What it cannot run, it refuses with a message that says why. Text that is not SQL, such as a string that never ends, it calls invalid, as DuckDB does.
 
 This page is a tour of what runs, with an example of each kind. Each one runs on the sample file from the [install](install.md) page:
 
@@ -206,7 +206,6 @@ WCOL refuses the SQL on the left. The SQL on the right gives the same answer.
 | `COUNT(*) FROM hits WHERE RegionID = '229'` | `COUNT(*) FROM hits WHERE RegionID = 229` |
 | `COUNT(DISTINCT (OS, UserAgent)) FROM hits` | `COUNT(*) FROM (SELECT DISTINCT OS, UserAgent FROM hits) AS pairs` |
 | `MEDIAN(Age), STDDEV(Age) FROM hits` | `MEDIAN(Age), (SELECT STDDEV(Age) FROM hits) FROM hits` |
-| `RegionID, COUNT(*) FROM hits GROUP BY ALL` | `RegionID, COUNT(*) FROM hits GROUP BY RegionID` |
 
 Some things have no other way to write them yet: `STRING_AGG`, `INTERVAL`, `PIVOT` and recursive queries.
 

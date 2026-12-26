@@ -19,6 +19,7 @@ use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::transport::spill::Grant;
 
 use crate::file_at::{read_exact_at, storage_failed, temp_file, write_all_at};
 
@@ -53,11 +54,11 @@ impl SpillOp {
         matches!(self, Self::Out | Self::Asked)
     }
 
-    /// What it is at once its completion says `ok`: only a growth that was granted goes on.
-    pub fn completed(self, ok: bool) -> Self {
-        match (self, ok) {
-            (Self::Asked | Self::Granted, true) => Self::Granted,
-            _ => Self::None,
+    /// What it is once the pool has answered its growth: only a granted one goes on.
+    pub fn grown(grant: Grant) -> Self {
+        match grant {
+            Grant::Granted => Self::Granted,
+            Grant::Refused => Self::None,
         }
     }
 }

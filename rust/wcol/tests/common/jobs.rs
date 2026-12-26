@@ -11,14 +11,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use wcol::native_job::{self, run_job, NativeTable};
-use wcol::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::stream_pool::{
     PoolPorts, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_SPILL_EXEC,
 };
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::port_budget::Slots;
-use wcol_exec::transport::spill::{RunParts, SPILL_OP_GROW};
+use wcol_exec::transport::spill::{HostAnswer, RunParts, SPILL_OP_GROW};
+use wcol_host::run_native::{run_native, Executor, Order, Source, Threads};
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::job::{source_type, PlannerHints};
@@ -387,7 +387,8 @@ pub fn run_finaliser(program: &[u8], streams: &[Vec<u8>]) -> Result<Vec<u8>, Str
             return Err(pool.error().map_or("failed", WcolError::as_str).to_string());
         }
         if status & STEP_SPILL_EXEC != 0 && pool.spill_op() == SPILL_OP_GROW {
-            pool.complete_spill(true).map_err(|err| err.to_string())?;
+            pool.complete_spill(HostAnswer::growth(true))
+                .map_err(|err| err.to_string())?;
             continue;
         }
         let bytes = pool.output(0);

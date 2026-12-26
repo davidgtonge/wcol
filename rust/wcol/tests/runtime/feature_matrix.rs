@@ -35,8 +35,8 @@ use std::time::Duration;
 use jobs::{staged_tables_answer, Failed, FileRun};
 use serde::Deserialize;
 use serde_json::Value;
-use wcol::run_native::{Executor, Order, Threads};
 use wcol_data::error::ErrorClass;
+use wcol_host::run_native::{Executor, Order, Threads};
 use wcol_parquet::codec::Codec;
 
 /// Cases WCOL refuses today and should one day run, by what each needs.
@@ -75,7 +75,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "a NULL selected, or a constant without FROM",
         &["T12", "S19", "S255", "J30"],
     ),
-    ("GROUP BY ALL, and ROLLUP of a BOOLEAN", &["G06", "G49"]),
+    ("ROLLUP of a BOOLEAN", &["G49"]),
     ("DISTINCT ON", &["G26"]),
     (
         "a FULL JOIN's USING column named alone, or in a *",

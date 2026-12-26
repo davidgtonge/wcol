@@ -48,11 +48,11 @@ export type AfterFailure = NextStep | { kind: "superseded" };
  * failed stays as it is.
  */
 export async function recordFailure(ctx: GraphJobContext, jobId: string, attempt: number, error: unknown): Promise<AfterFailure> {
-  const decided: { step?: NextStep; publishing?: number } = {};
+  const decided: { step?: NextStep; publishing?: boolean } = {};
   await updateAttempt(ctx, jobId, attempt, (record) => {
     const failed = failedAttempt(record, classOf(error), errorMessage(error));
     decided.step = failed.step;
-    decided.publishing = record.publishing;
+    decided.publishing = record.publishing !== undefined;
     return failed.record;
   });
   const { step, publishing } = decided;
@@ -62,7 +62,7 @@ export async function recordFailure(ctx: GraphJobContext, jobId: string, attempt
   }
   // Sweep only on the transition: a completed job's outputs are its result. A publication's
   // pointer may have landed, naming what its staged manifest names: those stay.
-  if (endsJob(step)) await jobEnded(ctx, jobId, async () => (publishing === undefined ? [] : stagedOutputs(ctx, jobId, publishing)));
+  if (endsJob(step)) await jobEnded(ctx, jobId, async () => (publishing ? stagedOutputs(ctx, jobId, attempt) : []));
   return step;
 }
 

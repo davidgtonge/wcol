@@ -45,6 +45,13 @@
 //!
 //! `scripts/native-bench.ts` checks the answers against DuckDB and times it.
 
+// Until the workspace's lint table asks for these of every crate.
+#![warn(
+    clippy::unwrap_used,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason
+)]
+
 #[path = "native_bench/timing.rs"]
 mod timing;
 
@@ -55,11 +62,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-use wcol::alloc_track;
 use wcol::native_job::{footer, json_job, plan, run_job, NativeTable, Out};
-use wcol::run_native::{Executor, NativeRun, Order, Source, Threads};
-use wcol::usage::usage;
 use wcol_data::error::ErrorClass;
+use wcol_host::alloc_track;
+use wcol_host::run_native::{Executor, NativeRun, Order, Source, Threads};
+use wcol_host::usage::usage;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::{parse_hints, Host, Job, PlannerHints};
 use wcol_plan::plan::job_plan::PlanRequest;
@@ -176,7 +183,7 @@ fn main() {
         eprintln!("{why}");
         std::process::exit(2);
     });
-    alloc_track::fit_pages_to_budget(args.budget);
+    alloc_track::fit_pages(args.budget);
     let file = File::open(&args.path).unwrap_or_else(|err| {
         eprintln!("{}: {err}", args.path);
         std::process::exit(2);
@@ -493,12 +500,14 @@ impl Paging {
 #[cfg(target_os = "macos")]
 fn paging() -> Option<Paging> {
     // SAFETY: `host_statistics64` writes at most `count` words of the struct it is given, and
-    // zeroes are a valid one. The host port is this task's own; `mach_host_self` is
-    // deprecated in libc for the mach2 crate, which this crate does not use.
+    // zeroes are a valid one. The host port is this task's own.
     let s = unsafe {
         let mut s: libc::vm_statistics64 = std::mem::zeroed();
         let mut count = libc::HOST_VM_INFO64_COUNT;
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "deprecated in libc for the mach2 crate, which this crate does not use"
+        )]
         let host = libc::mach_host_self();
         let out = (&mut s as *mut libc::vm_statistics64).cast();
         let read = libc::host_statistics64(host, libc::HOST_VM_INFO64, out, &mut count);

@@ -1,6 +1,7 @@
 //! Recursive-descent parser from tokens to the syntax tree.
 
 mod expr;
+mod group_all;
 mod predicate;
 mod query;
 
@@ -33,10 +34,10 @@ pub(super) struct Parser<'a> {
 impl<'a> Parser<'a> {
     pub(super) fn new(input: &'a str) -> PResult<Self> {
         if input.len() > MAX_SQL_BYTES {
-            return Err(ParseError {
-                msg: "sql is longer than 64 KiB",
-                at: MAX_SQL_BYTES,
-            });
+            return Err(ParseError::unsupported(
+                "sql is longer than 64 KiB",
+                MAX_SQL_BYTES,
+            ));
         }
         let mut lx = Lexer::new(input);
         let cur = lx.next()?;
@@ -54,10 +55,10 @@ impl<'a> Parser<'a> {
     fn grow(&mut self) -> PResult<()> {
         self.nodes += 1;
         if self.nodes > MAX_EXPR_NODES {
-            return Err(ParseError {
-                msg: "expression is too large",
-                at: self.cur.start,
-            });
+            return Err(ParseError::unsupported(
+                "expression is too large",
+                self.cur.start,
+            ));
         }
         Ok(())
     }
@@ -65,10 +66,10 @@ impl<'a> Parser<'a> {
     /// `parse`, one level deeper, refused past [`MAX_EXPR_DEPTH`] levels.
     fn deeper<T>(&mut self, parse: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
         if self.depth >= MAX_EXPR_DEPTH {
-            return Err(ParseError {
-                msg: "expression is nested too deeply",
-                at: self.cur.start,
-            });
+            return Err(ParseError::unsupported(
+                "expression is nested too deeply",
+                self.cur.start,
+            ));
         }
         self.depth += 1;
         let parsed = parse(self);
@@ -79,10 +80,10 @@ impl<'a> Parser<'a> {
     /// The number of the nested query just closed.
     fn close(&mut self) -> PResult<usize> {
         if self.subqueries == MAX_NESTED {
-            return Err(ParseError {
-                msg: "more than 16 nested queries",
-                at: self.cur.start,
-            });
+            return Err(ParseError::unsupported(
+                "more than 16 nested queries",
+                self.cur.start,
+            ));
         }
         self.subqueries += 1;
         Ok(self.subqueries - 1)
@@ -99,10 +100,7 @@ impl<'a> Parser<'a> {
             self.bump()?;
             Ok(t)
         } else {
-            Err(ParseError {
-                msg: "unexpected token",
-                at: self.cur.start,
-            })
+            Err(ParseError::unsupported("unexpected token", self.cur.start))
         }
     }
 
@@ -148,10 +146,10 @@ impl<'a> Parser<'a> {
             let key = self.parse_ident()?.0;
             let normalized = key.to_ascii_lowercase();
             if seen.iter().any(|previous| previous == &normalized) {
-                return Err(ParseError {
-                    msg: "duplicate model option",
-                    at: self.cur.start,
-                });
+                return Err(ParseError::unsupported(
+                    "duplicate model option",
+                    self.cur.start,
+                ));
             }
             seen.push(normalized.clone());
             self.expect(TokKind::Eq)?;
@@ -160,10 +158,10 @@ impl<'a> Parser<'a> {
                     let value = self.expect(TokKind::Str)?;
                     saw_model_type = true;
                     if !string_value(value.lex).eq_ignore_ascii_case("kmeans") {
-                        return Err(ParseError {
-                            msg: "only model_type 'kmeans' is supported",
-                            at: value.start,
-                        });
+                        return Err(ParseError::unsupported(
+                            "only model_type 'kmeans' is supported",
+                            value.start,
+                        ));
                     }
                 }
                 "num_clusters" => options.clusters = self.parse_u32_value()?,
@@ -171,10 +169,10 @@ impl<'a> Parser<'a> {
                 "seed" => options.seed = self.parse_u64()?,
                 "tolerance" => options.tolerance = self.parse_f64_value()?,
                 _ => {
-                    return Err(ParseError {
-                        msg: "unknown model option",
-                        at: self.cur.start,
-                    })
+                    return Err(ParseError::unsupported(
+                        "unknown model option",
+                        self.cur.start,
+                    ))
                 }
             }
             if self.eat(TokKind::Comma)? {
@@ -184,20 +182,20 @@ impl<'a> Parser<'a> {
         }
         self.expect(TokKind::RParen)?;
         if !saw_model_type {
-            return Err(ParseError {
-                msg: "model_type option is required",
-                at: self.cur.start,
-            });
+            return Err(ParseError::unsupported(
+                "model_type option is required",
+                self.cur.start,
+            ));
         }
         if options.clusters == 0
             || options.max_iterations == 0
             || !options.tolerance.is_finite()
             || options.tolerance < 0.0
         {
-            return Err(ParseError {
-                msg: "invalid kmeans options",
-                at: self.cur.start,
-            });
+            return Err(ParseError::unsupported(
+                "invalid kmeans options",
+                self.cur.start,
+            ));
         }
         self.expect(TokKind::KwAs)?;
         let query_start = self.cur.start;
@@ -218,10 +216,7 @@ impl<'a> Parser<'a> {
         if self.eat_ident_word(word)? {
             Ok(())
         } else {
-            Err(ParseError {
-                msg: "unexpected token",
-                at: self.cur.start,
-            })
+            Err(ParseError::unsupported("unexpected token", self.cur.start))
         }
     }
 
@@ -237,10 +232,7 @@ impl<'a> Parser<'a> {
     fn parse_u32_value(&mut self) -> PResult<u32> {
         let at = self.cur.start;
         let value = self.parse_u64()?;
-        u32::try_from(value).map_err(|_| ParseError {
-            msg: "integer option out of range",
-            at,
-        })
+        u32::try_from(value).map_err(|_| ParseError::unsupported("integer option out of range", at))
     }
 
     fn parse_f64_value(&mut self) -> PResult<f64> {
@@ -252,15 +244,15 @@ impl<'a> Parser<'a> {
                 .parse::<f64>()
                 .ok()
                 .filter(|value| value.is_finite())
-                .ok_or(ParseError {
-                    msg: "invalid numeric option",
-                    at: token.start,
-                })
+                .ok_or(ParseError::unsupported(
+                    "invalid numeric option",
+                    token.start,
+                ))
         } else {
-            Err(ParseError {
-                msg: "expected numeric option",
-                at: self.cur.start,
-            })
+            Err(ParseError::unsupported(
+                "expected numeric option",
+                self.cur.start,
+            ))
         }
     }
 
@@ -306,10 +298,10 @@ impl<'a> Parser<'a> {
             self.bump()?;
             Ok(Ident(t.lex))
         } else {
-            Err(ParseError {
-                msg: "expected identifier",
-                at: self.cur.start,
-            })
+            Err(ParseError::unsupported(
+                "expected identifier",
+                self.cur.start,
+            ))
         }
     }
 
@@ -318,15 +310,11 @@ impl<'a> Parser<'a> {
             let t = self.cur;
             self.bump()?;
             // The lexer gives digits alone, which only fail to parse when they are too many.
-            t.lex.parse::<u64>().map_err(|_| ParseError {
-                msg: "an integer past 64 bits",
-                at: t.start,
-            })
+            t.lex
+                .parse::<u64>()
+                .map_err(|_| ParseError::unsupported("an integer past 64 bits", t.start))
         } else {
-            Err(ParseError {
-                msg: "expected integer",
-                at: self.cur.start,
-            })
+            Err(ParseError::unsupported("expected integer", self.cur.start))
         }
     }
 }

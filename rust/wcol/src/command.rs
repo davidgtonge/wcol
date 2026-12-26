@@ -61,12 +61,12 @@ use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
-use crate::alloc_track;
 use crate::export::{Options, Progress, Target, Unfinished};
-use crate::file_at::storage_failed;
 use crate::query::{is_elsewhere, Limits, Query, Table, Tables};
-use crate::run_native::{Executor, Order};
-use crate::usable_memory::{budget_of, usable_memory};
+use wcol_host::alloc_track;
+use wcol_host::file_at::storage_failed;
+use wcol_host::run_native::{Executor, Order};
+use wcol_host::usable_memory::{budget_of, usable_memory};
 
 /// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.
 const ROW_CAP: u32 = 100_000;
@@ -406,7 +406,10 @@ fn begin(target: &Target, export: &Progress) -> WcolResult<Unfinished> {
 /// that is unfinished; the system deletes a run's temporary files however it ends. A thread of
 /// its own does it, rather than the run being cancelled, so that the limit also holds while a
 /// file is opened, its footer read or the query planned, and in a step that never returns.
-#[allow(unsafe_code, reason = "the OS call that ends the process")]
+#[cfg_attr(
+    unix,
+    expect(unsafe_code, reason = "the OS call that ends the process")
+)]
 fn end_after(limit: Duration, export: Progress) -> WcolResult<()> {
     let end = move || {
         std::thread::sleep(limit);
@@ -426,7 +429,10 @@ fn end_after(limit: Duration, export: Progress) -> WcolResult<()> {
     };
     (std::thread::Builder::new().spawn(end))
         .map(drop)
-        .map_err(|why| storage_failed("start a thread", why))
+        .map_err(|why| {
+            let why = format!("the thread that keeps --timeout did not start: {why}");
+            WcolError::new(ErrorClass::Retryable, why)
+        })
 }
 
 /// Have the process be ending, and remove the folder of an `export` that is unfinished, whose
@@ -467,7 +473,7 @@ fn retried(tries: usize, pause: Duration, mut done: impl FnMut() -> bool) -> boo
 static TOLD: AtomicI32 = AtomicI32::new(-1);
 
 /// Handle a signal by writing its number to a pipe, which a handler may do.
-#[allow(unsafe_code, reason = "a signal handler writes one byte to a pipe")]
+#[expect(unsafe_code, reason = "a signal handler writes one byte to a pipe")]
 #[cfg(unix)]
 extern "C" fn tell(signal: libc::c_int) {
     let number = signal as u8;
@@ -481,7 +487,7 @@ extern "C" fn tell(signal: libc::c_int) {
 ///
 /// They have a handler and are not blocked for `sigwait`, because under Node.js they may come to
 /// threads that this one did not start.
-#[allow(unsafe_code, reason = "the OS calls that set signal handlers")]
+#[expect(unsafe_code, reason = "the OS calls that set signal handlers")]
 #[cfg(unix)]
 fn hold_signals() -> std::io::Result<PipeReader> {
     let (stopped, told) = std::io::pipe()?;
@@ -499,7 +505,7 @@ fn hold_signals() -> std::io::Result<PipeReader> {
 
 /// Have the first signal that `stopped` tells of remove the folder of `export`, if unfinished, and
 /// then stop the process as it would have.
-#[allow(
+#[expect(
     unsafe_code,
     reason = "the OS calls that restore a signal and raise it"
 )]
@@ -525,7 +531,8 @@ fn remove_if_stopped(mut stopped: PipeReader, export: Progress) {
 /// The exit code of a command that failed with an error of `class` (`docs/command.md`, "Errors"),
 /// so that a script can tell a failure worth another try from one that fails again. What the
 /// user gave is 1, as any failure was before the classes had codes. A signal's is the shell's
-/// ([`remove_if_stopped`]).
+/// ([`remove_if_stopped`]), and a panic's is Rust's, 101, unless it is in a task on the pool of
+/// threads, which is caught and is a [`ErrorClass::Bug`].
 fn exit_code(class: ErrorClass) -> u8 {
     match class {
         ErrorClass::BadInput => 1,
@@ -540,25 +547,11 @@ fn exit_code(class: ErrorClass) -> u8 {
 /// error it writes to.
 pub fn run(args: impl Iterator<Item = String>) -> u8 {
     let args: Vec<_> = args.collect();
-    if let Some(told) = about(&args) {
-        println!("{told}");
-        return 0;
-    }
     let export = Progress::default();
-    // Arguments that do not parse are the user's to put right.
-    let parsed = parse_args(args.into_iter());
-    let parsed = parsed.map_err(|why| WcolError::new(ErrorClass::BadInput, why));
-    let ran = parsed.and_then(|args| {
-        if let Some(limit) = args.timeout {
-            end_after(limit, export.clone())?;
-        }
-        let takes = takes(&args)?;
-        alloc_track::fit_pages_to_budget(Some(takes.budget));
-        if args.output.is_some() {
-            alloc_track::free_at_once(takes.budget);
-        }
-        answer(&args, &takes, &mut std::io::stdout().lock(), &export)
-    });
+    let ran = match about(&args) {
+        Some(told) => say(&mut std::io::stdout().lock(), &told),
+        None => query(args, &export),
+    };
     match ran {
         Ok(()) => 0,
         Err(why) => {
@@ -567,6 +560,28 @@ pub fn run(args: impl Iterator<Item = String>) -> u8 {
             exit_code(why.class())
         }
     }
+}
+
+/// Print what the command says of itself. A pipe that is closed fails it as it fails an answer,
+/// where `println!` would panic.
+fn say(out: &mut impl Write, told: &str) -> WcolResult<()> {
+    writeln!(out, "{told}").map_err(|err| storage_failed("writing to standard output", err))
+}
+
+/// Parse `args` and print the query's answer, or write its export, whose progress is `export`'s.
+fn query(args: Vec<String>, export: &Progress) -> WcolResult<()> {
+    // Arguments that do not parse are the user's to put right.
+    let parsed = parse_args(args.into_iter());
+    let args = parsed.map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
+    if let Some(limit) = args.timeout {
+        end_after(limit, export.clone())?;
+    }
+    let takes = takes(&args)?;
+    alloc_track::fit_pages(Some(takes.budget));
+    if args.output.is_some() {
+        alloc_track::free_at_once(takes.budget);
+    }
+    answer(&args, &takes, &mut std::io::stdout().lock(), export)
 }
 
 #[cfg(test)]
@@ -599,6 +614,18 @@ mod tests {
         for (class, code) in codes {
             assert_eq!(exit_code(class), code, "{class:?}");
         }
+    }
+
+    /// `wcol --help | head -0`, which panicked and so exited with 101.
+    #[test]
+    fn help_into_a_closed_pipe_fails_as_an_answer_does() {
+        let why = say(&mut Closed, USAGE).unwrap_err();
+        assert_eq!(why.class(), ErrorClass::Retryable);
+        assert_eq!(exit_code(why.class()), 3);
+        assert_eq!(why.as_str(), "writing to standard output: closed");
+        let mut printed = Vec::new();
+        say(&mut printed, "wcol 1").unwrap();
+        assert_eq!(printed, b"wcol 1\n");
     }
 
     #[test]

@@ -15,6 +15,7 @@ export async function liveSnapshot(ctx: GraphJobContext, jobId: string, now: num
   const record = requireJobRecord(stored);
   const live = ctx.live.get(jobId);
   const ended = jobHasEnded(record);
+  const result = await readResult(ctx, record);
   return {
     jobId,
     state: record.state,
@@ -31,6 +32,6 @@ export async function liveSnapshot(ctx: GraphJobContext, jobId: string, now: num
     coordinatorColo: live?.coordinatorColo ?? null,
     sourceBytes: live?.sourceBytes ?? 0,
     error: record.state === "completed" ? null : (record.error ?? null),
-    result: (await readResult(ctx, record)) ?? null,
+    result: result.kind === "kept" ? result.result : null,
   };
 }

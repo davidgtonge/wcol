@@ -29,14 +29,14 @@ unchanged.
 
 | Decision | Status | Code and tests |
 | --- | --- | --- |
-| 1. Schedule tasks, not operators | Implemented, tested | `Task::run_until_blocked` steps one `StreamPoolSession` (`wcol/src/run_native/task.rs`); every job test runs whole tasks |
+| 1. Schedule tasks, not operators | Implemented, tested | `Task::run_until_blocked` steps one `StreamPoolSession` (`wcol-host/src/run_native/task.rs`); every job test runs whole tasks |
 | 2. One runner, two executors | Implemented, tested | `run_native(exec, sources, Executor, budget, sink)`: `Executor::Single(Order)` (`single.rs`) and `Executor::Threads(Threads)` (`threads.rs`) drive the same `Task::run_until_blocked` through the `Host` trait; `executors()` in `wcol/tests/common/jobs.rs` |
 | 3. Run until blocked, one mutex | Implemented, tested | `threads.rs`: one `Mutex<State>`, a worker takes `Box<Task>` out of `State::tasks`; the park rule in `run_until_blocked`; `NativeError::Stalled` (`tests.rs`, `a_stalled_graph_fails_with_each_tasks_wait`). Fairness measured as idle and lock wait (stage 4); no reservation, affinity or slices |
 | 4. Edges move two buffers | Implemented, tested | `edge.rs` (`edge`, `Out::moves`, `In::moves`, `Item`); pool calls `output_take`, `output_give`, `input_give`, `input_take` (`wcol-exec/src/stream_pool/mod.rs`); `edge/tests.rs` |
 | 5. A transport of its own | Implemented, tested | `EdgeTransport::Thread`, `CrossSlot::Thread` from a job's `"host": "native"` (`wcol-plan/src/plan/job_plan.rs`, `apply_planner_hints`); `wiring::wire` refuses Durable Object transports; `cross_slot_edges_take_the_configs_transport`, `a_native_plan_moves_edges_between_slots_on_threads`, `graphs_the_ports_cannot_carry_are_refused` |
 | 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::reserve`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_threaded_run_fails_with_reads_in_flight` |
 | 7. Floors at open, each byte once | Implemented, tested | `run_native::check_budget`, `NativeError::OverBudget`; `run_native/memory.rs` reserves every floor before any task opens, but for scans of rows that take turns, and grants the rest (`floors_over_the_budget_open_nothing`, `a_growth_is_granted_whole_or_refused`); a reducer's floor is its opening table, its spill block and two merge blocks. Outstanding: process memory is not checked against the budget |
-| 8. Placement | Implemented | `wcol/src/run_native/` behind `wcol`'s `native` feature; the pool calls behind `wcol-exec`'s, so not in the node Wasm; `wcol::native_job` and the `wcol` command (`wcol/src/command.rs`) |
+| 8. Placement | Implemented | `wcol-host/src/run_native/`, a crate of its own since 2026-12-26; the pool calls behind `wcol-exec`'s, so not in the node Wasm; `wcol::native_job` and the `wcol` command (`wcol/src/command.rs`) |
 | 9. `Send` without `unsafe` | Implemented, checked at compile time | `assert_send` on `StreamPoolSession`, `ReduceTask`, `ScanTask` and `FinaliseTask` |
 | 10. Copies before scheduler tuning | Implemented | stage 5's copies are out (but Workers' scan reads); no scheduler tuning was made |
 
@@ -223,7 +223,7 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
   is empty, and no I/O or completion is outstanding, nothing can wake anything. The host fails
   the job with a typed `Stalled` error naming each task's wait reason. Both executors check this.
 - **`STEP_WORK` starts at Workers' 100** (`run_native/task.rs`, `STEP_WORK`).
-- **Built** in `Task::run_until_blocked` (`wcol/src/run_native/task.rs`) for both executors:
+- **Built** in `Task::run_until_blocked` (`wcol-host/src/run_native/task.rs`) for both executors:
   the wait reasons are `Wait`, and the stall check is `NativeError::Stalled`, tested by
   `a_stalled_graph_fails_with_each_tasks_wait` and `run_native_fails_a_graph_missing_a_producer`.
 - **Fairness is measured, not assumed.** Bounded ports give backpressure, not fairness. A scan
@@ -257,7 +257,7 @@ fn park(run: Run) -> Result<Run, BadTransition>
 fn finish(run: Run) -> Result<Run, BadTransition>    //   Running, Notified → Finished
 ```
 
-**Built** as `wcol/src/run_native/run.rs`. There is no `Failed` state: a failed task ends the
+**Built** as `wcol-host/src/run_native/run.rs`. There is no `Failed` state: a failed task ends the
 whole run. The threaded executor records the first error (`State::failed`), sets
 `Shared::cancelled` so a running task stops at its next pass, and joins every thread, with the
 I/O in flight, before any task or lent buffer drops. A task that fails, opening or running,
@@ -334,7 +334,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   before it sees the end.
 - **The queues:** two per edge, as `sync_channel`s as in proposal §7. They are used only with
   `try_send` and `try_recv`, so a worker never blocks on one. Both executors use the same edges
-  (`wcol/src/run_native/edge.rs`: `edge`, `Out::moves`, `In::moves`, `Item::{Published, End,
+  (`wcol-host/src/run_native/edge.rs`: `edge`, `Out::moves`, `In::moves`, `Item::{Published, End,
   Absent}`), tested in `edge/tests.rs`: a stream round both buffers, `End` never passing a
   published buffer, an empty stream ending `Absent`, a returned buffer waking the producer.
   - **Full queue: capacity 3.** Both data buffers can be published with `End` behind them.
@@ -720,7 +720,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - on full hits within 4 GiB, by 14–54% on Q4, Q8, Q9, Q13 and Q16: Q4 from 1.16 to
     1.78 GiB, Q16 from 2.44 to 3.06 GiB, against engine peaks of 1.33 and 2.55 GiB.
 - **Under a budget below 4 GiB the process takes no huge pages** (2026-12-20,
-  `alloc_track::fit_pages_to_budget`, once a native binary has read its arguments), so that
+  `alloc_track::fit_pages`, once a native binary has read its arguments), so that
   what the OS charges it is its budget and a small fixed overhead. On Linux mimalloc's arenas
   take transparent huge pages: a span touched anywhere in a 2 MiB page faults in all of it,
   and memory freed inside one stays resident until the kernel splits it. No reservation counts
@@ -744,6 +744,45 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   (`purge_delay` 0) saved another 10 to 20 MiB but cost 1.41x over those nine queries, 1.6 to
   1.8x on the short ones, which fault their pages in again every run; CI's bench, with both,
   went from 0.63 to 0.80 of DuckDB's time on arm64.
+- **On a machine where stopping to make huge pages is wasted the process takes none, at any
+  budget** (2026-12-26, `alloc_track::fit_pages`, which holds the rule above too). mimalloc asks
+  the kernel for huge pages, and under the kernel's default `defrag` setting a fault in memory
+  that asked takes a free huge page or, with none free, stops to make one: the kernel scans
+  for pages to move aside (compaction). What that costs, and what the huge pages are worth,
+  differ a hundredfold between two machines measured:
+  - **The bench box**, bare metal, 56 days up. Since boot its faults had scanned 1.27 million
+    pages for each huge page they made: 35 thousand a try, 97% of tries failing. On a bad
+    hour, twelve threads and a 24 GiB budget, Q18 spent 43 s of CPU in the kernel against 24 s
+    in the engine, 91% of the kernel's in page faults and 65% compacting, for 0.5 GiB of huge
+    pages in the 6.3 GiB it held; with huge pages off the kernel took 7 s. On a good hour,
+    with 4 to 6 GiB free in blocks the size of a huge page, going without them costs a little:
+    on six threads nine queries took 6% longer from start to exit on three cores, and 13% on
+    six. On twelve threads the difference was within the noise of three runs. The cost is
+    mostly after the answer. A group-by without huge pages takes 0.1 to 0.5 s longer to exit,
+    the kernel freeing its memory by the small page, and the time `wcol` prints leaves that
+    out.
+  - **CI's runners**, fresh virtual machines with 16 GB, 12 of it file cache. Early in a
+    bench run eight to twenty-five tries failed for each that succeeded, but each after a few
+    hundred scanned pages, and 96 in 100 huge-page faults were served all the same, the
+    kernel dropping file cache to do it. Over a whole run their faults scanned 10 thousand
+    pages a huge page made at most. And huge pages are worth far more there: without them
+    Q16, Q18 and Q32 took 15 to 40% longer. (That is known because this rule first counted
+    failed tries, eight a success, and so fired on these runners part-way through a run.)
+
+  So a native binary that keeps huge pages by its budget reads the kernel's counts once
+  (`/proc/vmstat`, 60 µs) and gives them up where faults have scanned more than 131,072 pages,
+  512 MiB, for each huge page they made, which stands about ten times from either machine. A
+  machine with no such record keeps them: on a fresh c7a.4xlarge they were worth 10 to 19% on
+  five queries even with the page cache full, compaction costing 0.3 to 0.6 s a query (PR
+  106's run).
+
+  Four limits. The threshold rests on two machines. The counts are since boot, so a machine
+  that fragmented once goes without huge pages until it restarts, and pays the cost above on
+  its good hours to be spared the bad ones. A process that answers one query and exits pays
+  the longer exit each time; one that stays up does not. And where the kernel hands out huge
+  pages unasked (THP `always`), the process gives up those too, which it would have had
+  without a stall while they lasted; keeping them means telling mimalloc not to ask rather
+  than turning them off, and un-asking for the first GiB it reserved before `main`.
 - **An export under a budget below 256 MiB gives freed pages back at once** (2026-12-23,
   `alloc_track::free_at_once`). It frees batches and encoded pages all the time, so mimalloc's
   second of kept pages holds 50 to 130 MB of them however small the budget. Converting 105
@@ -1105,8 +1144,8 @@ implemented and tested (6 without local files); 7 is the floor check without gra
    asks for more before it spills (`Grow`, with extra and temporary bytes, stage 6). The
    first policy grants whatever the pool holds, and a refusal spills.
 8. **Placement:**
-   - The core and executors go beside `run_native`, in the `wcol` crate
-     (`rust/wcol/src/run_native/`), behind its `native` feature.
+   - The core and executors go beside `run_native`, in the `wcol-host` crate
+     (`rust/wcol-host/src/run_native/`), behind its `native` feature.
    - The four pool calls go in `wcol-exec`, behind its `native` feature, which the Wasm builds
      leave off.
    - The CLI (`rust/wcol`) gets a command to run a job on it.

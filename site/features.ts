@@ -31,7 +31,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
   {
     group: "Queries",
     rows: [
-      ["<code>WHERE</code>, <code>GROUP BY</code>, <code>HAVING</code>, <code>ORDER BY</code> with <code>NULLS FIRST</code> or <code>LAST</code>, <code>LIMIT</code>, <code>DISTINCT</code>", EVERYWHERE],
+      ["<code>WHERE</code>, <code>GROUP BY</code>, <code>GROUP BY ALL</code>, <code>HAVING</code>, <code>ORDER BY</code> with <code>NULLS FIRST</code> or <code>LAST</code>, <code>LIMIT</code>, <code>DISTINCT</code>", EVERYWHERE],
       ["<code>WITH</code>, queries in <code>FROM</code>, <code>UNION</code>, <code>INTERSECT</code>, <code>EXCEPT</code>, <code>IN (SELECT …)</code>, and subqueries of one value", EVERYWHERE],
       ["<code>EXISTS</code>, and subqueries that refer to the outer row", EVERYWHERE],
       ["<code>SELECT *</code> and <code>SELECT t.*</code>, of a join too", EVERYWHERE],
@@ -68,10 +68,10 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
   {
     group: "Window functions",
     rows: [
-      ["<code>ROW_NUMBER</code>, <code>RANK</code>, <code>DENSE_RANK</code>, and <code>COUNT</code>, <code>SUM</code>, <code>AVG</code> with <code>ROWS</code> frames", EVERYWHERE],
+      ["<code>ROW_NUMBER</code>, <code>RANK</code>, <code>DENSE_RANK</code>, <code>PERCENT_RANK</code>, <code>CUME_DIST</code>, <code>NTILE</code>, and <code>COUNT</code>, <code>SUM</code>, <code>AVG</code> with <code>ROWS</code> frames", EVERYWHERE],
       ["<code>QUALIFY</code>", EVERYWHERE],
       ["<code>LAG</code>, <code>LEAD</code>, <code>FIRST_VALUE</code>, <code>LAST_VALUE</code>, <code>MIN</code>, <code>MAX</code>", EVERYWHERE, "Not of text."],
-      ["<code>NTILE</code>, <code>PERCENT_RANK</code>, and <code>RANGE</code> frames by a distance", NOWHERE],
+      ["<code>RANGE</code> frames by a distance", NOWHERE],
     ],
   },
   {

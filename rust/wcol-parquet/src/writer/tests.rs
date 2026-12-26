@@ -294,6 +294,46 @@ fn a_failure_says_whether_the_writer_the_rows_or_the_engine_is_at_fault() {
         ),
         said(ErrorClass::Bug, "boolean value 2 is not 0 or 1")
     );
+    // A SUM that outgrew BIGINT comes as its exact text: the rows' own, and past what an
+    // INT64 column holds. Any other text for one is the planner's or a kernel's mistake.
+    // The batch's sums that fit come as text beside it, and are no failure.
+    let text = |text: &str| {
+        let (fits, ends) = ("-8000000000000000000", vec![0, 20, 20 + text.len() as u32]);
+        let mut batch = OwnedWcolBatch::empty();
+        batch.push_utf8_column(0, ends, [fits, text].concat().into(), vec![1, 1]);
+        batch.set_row_count(2).unwrap();
+        [batch]
+    };
+    for past in ["16000000000000000000", "-9223372036854775809"] {
+        let held = "a Parquet file, and a nested query, hold an integer SUM as BIGINT";
+        assert_eq!(
+            failure(column("s", true, PhysicalType::Int64), default, &text(past)),
+            said(
+                ErrorClass::Refused,
+                &format!("column s holds {past}, past BIGINT: {held}")
+            )
+        );
+    }
+    for other in ["", "-", "1.5", "sixteen"] {
+        assert_eq!(
+            failure(
+                column("s", true, PhysicalType::Int64),
+                default,
+                &text(other)
+            ),
+            said(
+                ErrorClass::Bug,
+                "column s of physical type INT64 cannot hold its batch's values"
+            )
+        );
+    }
+    assert_eq!(
+        failure(column("s", true, PhysicalType::Int32), default, &text("16")),
+        said(
+            ErrorClass::Bug,
+            "column s of physical type INT32 cannot hold its batch's values"
+        )
+    );
 }
 
 /// A shard export opens its sink when the reducer starts, long before its first row:

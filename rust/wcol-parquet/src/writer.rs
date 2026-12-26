@@ -61,6 +61,17 @@ impl ParquetSinkColumn {
         };
         WcolError::new(class, format!("value {value} does not fit INT32"))
     }
+
+    /// `integer`, in decimal and past the column's INT64: a SUM that outgrew it, which a
+    /// finaliser sends as exact text. The rows' own and valid, as an answer prints it, and
+    /// past what the column holds, so refused: a file's column, and a nested query's table,
+    /// hold an integer SUM as BIGINT.
+    fn past_int64(&self, integer: &[u8]) -> WcolError {
+        let (name, integer) = (&self.name, String::from_utf8_lossy(integer));
+        let held = "a Parquet file, and a nested query, hold an integer SUM as BIGINT";
+        let why = format!("column {name} holds {integer}, past BIGINT: {held}");
+        WcolError::new(ErrorClass::Refused, why)
+    }
 }
 
 /// Value bytes the rows held may have before they are encoded, whatever their count.

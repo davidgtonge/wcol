@@ -342,7 +342,7 @@ mod tests {
     use super::*;
     use crate::plan::physical_plan::{ChunkMeta, LeafStats, ParquetObject, TableMeta};
     use crate::plan::query_dispatch::row_id_catalog_column;
-    use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column, Numbers};
+    use crate::plan::sql_parser::{parse_query, plan_query, Column, Numbers};
     use wcol_data::catalog::PhysicalType;
     use wcol_data::error::ErrorClass;
 
@@ -432,7 +432,7 @@ mod tests {
                 .collect(),
             ..ParquetMetadataCatalog::default()
         };
-        let planned = plan_query(&parse_sql_v0(sql).unwrap(), &table).unwrap();
+        let planned = plan_query(&parse_query(sql).unwrap(), &table).unwrap();
         fingerprint_query(&planned, &catalog, &metadata, fewest_rows)
     }
 

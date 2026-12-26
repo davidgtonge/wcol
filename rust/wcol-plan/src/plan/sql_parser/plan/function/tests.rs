@@ -1,6 +1,6 @@
 use super::super::{plan_query, Column, NumberKind, Numbers, PlanError};
 use crate::plan::logical::WcolLogicalPlan;
-use crate::plan::sql_parser::parse_sql_v0;
+use crate::plan::sql_parser::parse_query;
 use wcol_data::catalog::{ColumnKind, TimeUnit};
 use wcol_exec::program::result_columns::Print;
 
@@ -31,7 +31,7 @@ fn plan(expr: &str) -> Result<WcolLogicalPlan, PlanError> {
         column("ts", number, false, time),
     ];
     let sql = format!("SELECT {expr} FROM t");
-    plan_query(&parse_sql_v0(&sql).unwrap(), &columns).map(|(plan, _)| plan)
+    plan_query(&parse_query(&sql).unwrap(), &columns).map(|(plan, _)| plan)
 }
 
 /// A function that is another expression by name plans as that expression, NULLs and all.

@@ -116,7 +116,7 @@ describe("R2 multipart write port", () => {
   it("aborts the upload when a part keeps failing and does not complete", async () => {
     const r2 = new FakeR2();
     r2.failPartTimes = 5;
-    const port = new R2MultipartWritePort(r2, "object.parquet", 2);
+    const port = new R2MultipartWritePort(r2, "object.parquet", { maxAttempts: 2 });
     await assert.rejects(port.write(new Uint8Array(R2_PART_SIZE)));
     assert.equal(r2.completed.length, 0);
     assert.deepEqual(r2.aborted, ["upload-1"]);

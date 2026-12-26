@@ -15,7 +15,7 @@ import type { WcolStreamWasm } from "../host/wasm-stream.ts";
 export type QueryPlan = Extract<JobPlan, { kind: "json" | "parquet" }>;
 
 /** A Parquet export's answer names the graph that wrote its objects, its last. */
-export type JobAnswer = { kind: "json"; text: string } | { kind: "parquet"; outputs: ObjectPart[]; graph: GraphPlan };
+type JobAnswer = { kind: "json"; text: string } | { kind: "parquet"; outputs: ObjectPart[]; graph: GraphPlan };
 
 /**
  * What a host does for a job: run one of its graphs, the step of index `step` if one; keep the
@@ -23,7 +23,7 @@ export type JobAnswer = { kind: "json"; text: string } | { kind: "parquet"; outp
  * (`encodeFooters`); and plan its next graph from `steps`, what its steps gave so far, in order
  * (`planJob`).
  */
-export type JobGraphs = {
+type JobGraphs = {
   run(graph: GraphPlan, step?: number): Promise<GraphResult>;
   keep(table: GraphResult): Promise<Uint8Array>;
   planNext(steps: readonly Uint8Array[]): QueryPlan | Promise<QueryPlan>;

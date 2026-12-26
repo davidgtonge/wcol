@@ -182,7 +182,7 @@ impl JoinTask {
         )
         .map_err(|why| match why {
             OpenError::Combine(why) => WcolError::new(why.class(), format!("{why:?}")),
-            OpenError::Rows(why) => why,
+            OpenError::Rows(why) | OpenError::Floor(why) => why,
         })?;
         let filter = predicates(&program.filter, catalog, batch_rows)?;
         let residual = predicates(&program.residual, catalog, batch_rows)?;

@@ -29,7 +29,7 @@ function completeSpill(wasm: PoolWasm, handle: number, ok: boolean): void {
 }
 
 /** Spill run key in the bucket: the Rust run name under the task's prefix. */
-export function spillObjectKey(prefix: string | undefined, runKey: string): string {
+function spillObjectKey(prefix: string | undefined, runKey: string): string {
   return prefix ? `${prefix}${runKey}` : runKey;
 }
 
@@ -88,7 +88,7 @@ export function emptySpillIo(): SpillIo {
 }
 
 /** Exactly `length` bytes of `key` from `offset`, or an error. */
-export type RunRangeRead = (key: string, offset: number, length: number) => Promise<Uint8Array>;
+type RunRangeRead = (key: string, offset: number, length: number) => Promise<Uint8Array>;
 
 /**
  * Reads a segment's next chunk while the reducer works through the current one. The reducer
@@ -144,7 +144,7 @@ export function createRunPrefetch(read: RunRangeRead, hostBytes?: HostBytes) {
  * two reducers can share an isolate: at 2, Q33 reducers began exceeding the isolate's
  * memory limit. One still lets Wasm encode the next part while the last uploads.
  */
-export const MAX_PART_UPLOADS = 1;
+const MAX_PART_UPLOADS = 1;
 
 /**
  * Uploads sorted runs in the background. Wasm used to wait for each part to land in R2,

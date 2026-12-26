@@ -8,21 +8,6 @@ use crate::columns::Widen;
 use crate::pack::Packing;
 use crate::{regrow, ConfigError};
 
-/// Keep only the groups `keep` accepts, in id order, and rebuild the index over them. Sketches
-/// stay where they are: their slots move with their rows.
-#[cfg(test)]
-pub(crate) fn retain(t: &mut GroupTable, keep: impl Fn(&[u8], &[u64]) -> bool) {
-    let mut row = vec![0; t.states.row_words()];
-    let mut ids: Vec<u32> = Vec::new();
-    for id in 0..t.len {
-        t.row(id, &mut row);
-        if keep(t.key(id), &row) {
-            ids.push(id as u32);
-        }
-    }
-    retain_ids(t, &mut ids);
-}
-
 /// Keep the groups whose count in row word `word` is within `counts`. `ids` holds at least the
 /// table's groups.
 pub(crate) fn retain_counts(

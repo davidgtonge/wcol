@@ -108,6 +108,15 @@ describe("execution graph wire errors", () => {
     assert.throws(() => decodeExecutionPlanWire(changed(transport, EDGE_TRANSPORTS.length)), /unknown edge transport 3/);
   });
 
+  it("classes a wire cut short anywhere as a bug: the plan is WCOL's own, and no attempt reads it whole", () => {
+    const whole = graphWire(3);
+    for (let length = 0; length < whole.length; length++) {
+      assert.throws(() => decodeExecutionPlanWire(whole.subarray(0, length)), { errorClass: "bug" }, `cut to ${length} bytes`);
+    }
+    const footer = new Uint8Array([WIRE_TAG_FOOTER_ROWS, 3, 0, 0, 0, 1, 2]);
+    assert.throws(() => decodeExecutionPlanWire(footer), { errorClass: "bug", message: "plan wire of 7 bytes ends inside the field at byte 5" });
+  });
+
   it("rejects the tags of earlier layouts", () => {
     for (const tag of [4, 5, 6]) {
       assert.throws(() => decodeExecutionPlanWire(changed(0, tag)), { errorClass: "bug", message: `unsupported plan wire tag ${tag}` });

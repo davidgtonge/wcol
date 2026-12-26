@@ -3,11 +3,22 @@ import { WcolError } from './error.js';
 import { PLATFORMS, packageOf } from './platforms.js';
 
 /**
+ * One of the three arguments a batch has for each column (`column` of
+ * `rust/wcol-nodejs/src/values.rs`): its NULLs, its values, and where each value of a text ends.
+ * @typedef {ArrayBuffer | string | undefined} Part
+ *
+ * What a query says of its answer (`rust/wcol-nodejs/src/run.rs`): its columns as JSON, once and
+ * before any batch, and each batch's count of rows with its columns' parts.
+ * @typedef {['columns', described: string] | ['batch', rows: number, ...parts: Part[]]} Answered
+ *
+ * Each call of the function a query is started with: the last says that it ended, or why not.
+ * @typedef {Answered | ['ended'] | ['failed', code: WcolError['code'], message: string]} Event
+ *
  * The add-on (`rust/wcol-nodejs`): its queries are for `events.js`, its command for `cli.js`.
  * @typedef {object} Addon
  * @property {(tables: string) => object} connect
  * @property {(connection: object) => void} close
- * @property {(connection: object, request: string, on: (...event: any[]) => void) => object} start
+ * @property {(connection: object, request: string, on: (...event: Event) => void) => object} start
  * @property {(query: object) => void} grant
  * @property {(query: object) => void} stop
  * @property {(on: () => void) => void} giveBack
@@ -19,18 +30,21 @@ const unsupported = (/** @type {string} */ why, /** @type {unknown} */ cause) =>
 
 /** Whether the C library is glibc, by Node.js's report on this process. */
 function hasGlibc() {
-  const report = /** @type {any} */ (process.report);
+  // Node.js has had `excludeNetwork` since 22.12, and its types do not.
+  const report = /** @type {NodeJS.ProcessReport & { excludeNetwork: boolean }} */ (process.report);
   // It would look up the name of every open socket's address, waiting for each.
   const { excludeNetwork } = report;
   report.excludeNetwork = true;
+  /** @type {{ header?: { glibcVersionRuntime?: string } }} */
   const { header } = report.getReport();
   report.excludeNetwork = excludeNetwork;
-  return header.glibcVersionRuntime !== undefined;
+  return header?.glibcVersionRuntime !== undefined;
 }
 
 /** Why the add-on for `platform` did not load, from `cause`, what `require` threw. */
-function whyNot(/** @type {string} */ platform, /** @type {any} */ cause) {
-  if (cause.code === 'MODULE_NOT_FOUND') {
+function whyNot(/** @type {string} */ platform, /** @type {unknown} */ cause) {
+  if (!(cause instanceof Error)) return unsupported(`WCOL did not load: ${cause}`, cause);
+  if ('code' in cause && cause.code === 'MODULE_NOT_FOUND') {
     const why =
       `${packageOf(platform)} is not installed. npm installs it beside @wcol/node, as an ` +
       'optional dependency: install again on this machine, without --omit=optional.';
@@ -53,14 +67,16 @@ function load() {
       'A Debian image such as node:24-slim has it.';
     throw unsupported(why, undefined);
   }
-  let addon;
+  /** @type {unknown} */
+  let loaded;
   try {
-    addon = createRequire(import.meta.url)(packageOf(platform));
+    loaded = createRequire(import.meta.url)(packageOf(platform));
   } catch (cause) {
     throw whyNot(platform, cause);
   }
   // It looks at the CPU before it runs anything, and exports nothing where it cannot run.
-  if (!addon.start) {
+  const addon = /** @type {Addon | {}} */ (loaded);
+  if (!('start' in addon)) {
     const why = 'WCOL needs a CPU with AVX2, BMI2 and FMA: Intel since 2013, AMD since 2015.';
     throw unsupported(why, undefined);
   }

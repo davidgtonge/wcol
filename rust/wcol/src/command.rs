@@ -439,13 +439,27 @@ fn remove_unfinished(export: &Progress) {
     let mut ending = folder.clone().into_os_string();
     ending.push(".ending");
     // Windows renames no folder that has a file open: there it is removed where it is, which
-    // may take more than one try.
+    // may take more than one try, each after a pause in which a task may close its file. The
+    // process ends within a second of them all.
     const TRIES: usize = 100;
+    const PAUSE: Duration = Duration::from_millis(10);
     let folder = match std::fs::rename(&folder, &ending) {
         Ok(()) => PathBuf::from(ending),
         Err(_) => folder,
     };
-    let _ = (0..TRIES).any(|_| std::fs::remove_dir_all(&folder).is_ok() || !folder.exists());
+    let removed = || std::fs::remove_dir_all(&folder).is_ok() || !folder.exists();
+    let _ = retried(TRIES, PAUSE, removed);
+}
+
+/// Whether `done` says so within `tries` tries, `pause` apart: without one a try that fails as
+/// the last did only spins.
+fn retried(tries: usize, pause: Duration, mut done: impl FnMut() -> bool) -> bool {
+    (0..tries).any(|tried| {
+        if tried > 0 {
+            std::thread::sleep(pause);
+        }
+        done()
+    })
 }
 
 /// The pipe that [`tell`] writes to.
@@ -623,6 +637,28 @@ mod tests {
         assert!(said.uncut());
         // No process shares with fewer than itself.
         assert_eq!(parse(&["--share", "0"]).share, 1);
+    }
+
+    #[test]
+    fn a_try_that_fails_is_made_again_after_a_pause_and_not_past_the_last() {
+        let pause = Duration::from_millis(5);
+        let mut tries = 0;
+        let started = Instant::now();
+        let done = retried(9, pause, || {
+            tries += 1;
+            tries == 3
+        });
+        assert!(done);
+        assert_eq!(tries, 3);
+        assert!(started.elapsed() >= 2 * pause, "{:?}", started.elapsed());
+
+        let mut tries = 0;
+        let never = retried(4, Duration::ZERO, || {
+            tries += 1;
+            false
+        });
+        assert!(!never);
+        assert_eq!(tries, 4);
     }
 
     #[test]

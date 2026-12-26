@@ -27,7 +27,7 @@
 
 /// A task's place in an executor's table, and the one record of where it is in its life. `U`
 /// is a task not opened yet, `T` one open, and `E` one's end.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Life<U, T, E> {
     /// Not run yet: on the ready queue, or waiting its turn to open. Its session opens where
     /// it first runs.
@@ -49,7 +49,23 @@ pub type State = Life<(), (), ()>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BadTransition {
     pub from: State,
-    pub to: &'static str,
+    pub asked: Asked,
+}
+
+/// What an executor asked of a task's state, in a [`BadTransition`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    Start,
+    /// To end a pass blocked, or finished.
+    Block,
+    Finish,
+    Park,
+    Fail,
+    End,
+    /// To take a completion that landed.
+    Land,
+    /// To have ended, as the run has.
+    HaveEnded,
 }
 
 /// Whether a wake put the task on the ready queue.
@@ -88,10 +104,10 @@ impl<U, T, E> Life<U, T, E> {
         }
     }
 
-    /// The scheduler bug of asking this state for `to`.
-    pub(super) fn bad(&self, to: &'static str) -> BadTransition {
+    /// The scheduler bug of asking this of the state.
+    pub(super) fn bad(&self, asked: Asked) -> BadTransition {
         let from = self.state();
-        BadTransition { from, to }
+        BadTransition { from, asked }
     }
 
     /// An event for the task: an edge moved, an input ended, or I/O completed. Spurious wakes
@@ -125,7 +141,7 @@ impl<U, T, E> Life<U, T, E> {
             | Life::Ending
             | Life::Ended(_)) => {
                 *self = other;
-                Err(self.bad("start"))
+                Err(self.bad(Asked::Start))
             }
         }
     }
@@ -144,7 +160,11 @@ impl<U, T, E> Life<U, T, E> {
             }
             (Life::Running { woken: false }, false) => Ok(Passed::Park),
             (Life::Unopened(_) | Life::Parked { .. } | Life::Ending | Life::Ended(_), _) => {
-                Err(self.bad(if finished { "finish" } else { "block" }))
+                Err(self.bad(if finished {
+                    Asked::Finish
+                } else {
+                    Asked::Block
+                }))
             }
         }
     }
@@ -161,7 +181,7 @@ impl<U, T, E> Life<U, T, E> {
             | Life::Unopened(_)
             | Life::Parked { .. }
             | Life::Ending
-            | Life::Ended(_) => Err(self.bad("park")),
+            | Life::Ended(_) => Err(self.bad(Asked::Park)),
         }
     }
 
@@ -178,7 +198,7 @@ impl<U, T, E> Life<U, T, E> {
                 Ok(())
             }
             Life::Unopened(_) | Life::Parked { .. } | Life::Ending | Life::Ended(_) => {
-                Err(self.bad("fail"))
+                Err(self.bad(Asked::Fail))
             }
         }
     }
@@ -191,7 +211,7 @@ impl<U, T, E> Life<U, T, E> {
                 Ok(())
             }
             Life::Unopened(_) | Life::Parked { .. } | Life::Running { .. } | Life::Ended(_) => {
-                Err(self.bad("end"))
+                Err(self.bad(Asked::End))
             }
         }
     }
@@ -209,7 +229,7 @@ pub(super) struct Outstanding {
 }
 
 /// What a worker does when no task is ready.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Idle {
     /// Every task has ended.
     Done,

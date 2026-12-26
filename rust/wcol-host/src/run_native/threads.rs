@@ -40,14 +40,14 @@ use std::thread::{Builder, Scope};
 use std::time::{Duration, Instant};
 
 use wcol_data::error::WcolResult;
-use wcol_exec::transport::spill::{Grant, GrowPlan};
+use wcol_exec::transport::spill::GrowPlan;
 
 use crate::alloc_track;
 
 use super::claims::Claims;
 use super::error::task_error;
 use super::events::{Event, Message, Outside};
-use super::io::{run_io, Completion, Io};
+use super::io::{grown, run_io, Completion, Io};
 use super::measure::{Ended, Waited};
 use super::memory::{Memory, Pool};
 use super::pick::{earliest_tier, SplitMix};
@@ -604,7 +604,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
         false
     }
 
-    fn submit(&mut self, at: usize, job: Io) -> Result<(), BadTransition> {
+    fn submit(&mut self, at: usize, job: Io) -> Option<Completion> {
         let mut state = self.shared.lock();
         state.submitted.push_back((at, job));
         if !state
@@ -612,7 +612,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
             .grows(state.submitted.len(), self.shared.threads.io)
         {
             self.shared.io.notify_one();
-            return Ok(());
+            return None;
         }
         let thread = state.io.started;
         state.io.started += 1;
@@ -620,24 +620,11 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
         if let Err(why) = start_io(self.scope, self.shared, thread) {
             self.shared.fail(&mut self.shared.lock(), refused(&why));
         }
-        Ok(())
+        None
     }
 
-    /// The op needs no I/O, so it is done: its task, running, applies the completion at its
-    /// next pass, which the op's progress guarantees.
-    fn spilled(&mut self, at: usize) -> Result<(), BadTransition> {
-        let waited = Duration::ZERO;
-        let done = Completion::Spilled { waited };
-        self.shared.lock().table.answer(at, done)
-    }
-
-    fn grow(&mut self, at: usize, plan: GrowPlan) -> Result<(), BadTransition> {
-        let table = &mut self.shared.lock().table;
-        match table.pool.grow(at, plan) {
-            Some(ok) => table.answer(at, Completion::Grown(Grant::of(ok))),
-            // It waits for room, and is answered from the pool.
-            None => Ok(()),
-        }
+    fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion> {
+        self.shared.lock().table.pool.grow(at, plan).map(grown)
     }
 
     fn grown(&mut self, at: usize) -> Result<(), BadTransition> {

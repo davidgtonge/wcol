@@ -1,16 +1,17 @@
 //! Every sequence of events an executor can send a table of two or three tasks that share a
-//! pool, however long: every state they reach is checked once, found by the fewest events that
-//! lead there. In each: no task is queued twice or ready when its slot does not say so, no wake
+//! pool, however long: a task asks to grow any number of times and has one read out at a time,
+//! so the states they reach are finite, and each is checked once, found by the fewest events
+//! that lead there. In each: no task is queued twice or ready when its slot does not say so, no wake
 //! or completion is left with a task that nothing will run, a finished task holds nothing and
 //! never starts, the floors and grants held stay within the budget, no growth waits that there
 //! is room for, each growth asked has one answer, and the run can still end with every task
 //! ended.
 
-use std::collections::{HashSet, VecDeque};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use wcol_exec::transport::spill::GrowPlan;
 
+use super::super::memory::tests::{PoolKey, Turn};
 use super::super::memory::{Floor, ScanFloor, Turns};
 use super::super::run::{idle, Idle, Outstanding, State};
 use super::*;
@@ -57,12 +58,10 @@ struct Shape {
     others: usize,
     turns: Turns,
     budget: u64,
-    /// The most a task asks of each: growths, and reads.
-    asks: u32,
 }
 
 /// How far a task is with its growth.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum Growth {
     #[default]
     None,
@@ -71,13 +70,11 @@ enum Growth {
 }
 
 /// What the task has asked of its executor, beside the table.
-#[derive(Clone, Copy, Debug, Default)]
-struct Asked {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct Task {
     growth: Growth,
-    growths: u32,
-    reads: u32,
     read_out: bool,
-    /// An event came since its last pass began.
+    /// An event came since its last pass began, and it is not queued to see it.
     unseen: bool,
     /// It found no room to open, and no task has ended since.
     waits_its_turn: bool,
@@ -85,11 +82,22 @@ struct Asked {
     grown: u64,
 }
 
+/// [`Model::key`].
+#[derive(PartialEq, Eq, Hash)]
+struct Key {
+    slots: Vec<State>,
+    ready: Vec<usize>,
+    completions: Vec<Vec<u8>>,
+    pool: PoolKey,
+    tasks: Vec<Task>,
+    over: Option<Idle>,
+}
+
 #[derive(Clone)]
 struct Model {
     shape: Shape,
     table: Table<(), (), ()>,
-    tasks: Vec<Asked>,
+    tasks: Vec<Task>,
     /// How the run ended.
     over: Option<Idle>,
     trace: Vec<Event>,
@@ -131,22 +139,34 @@ impl Model {
                 Claims::new(&[]),
                 pool,
             ),
-            tasks: vec![Asked::default(); shape.tasks],
+            tasks: vec![Task::default(); shape.tasks],
             over: None,
             trace: Vec::new(),
         }
     }
 
-    /// What tells the state from others: all of it but the way here and the ready queue's order,
-    /// as any ready task may start.
-    fn key(&self) -> u64 {
+    /// What tells the state from others: all that a later event depends on, so not the way here,
+    /// nor the ready queue's order, as any ready task may start.
+    fn key(&self) -> Key {
         let table = &self.table;
         let mut ready = table.ready.clone();
         ready.sort_unstable();
-        let state = (&table.slots, ready, &table.completions, &table.pool);
-        let mut hasher = DefaultHasher::new();
-        format!("{state:?}{:?}{:?}", self.tasks, self.over).hash(&mut hasher);
-        hasher.finish()
+        let kind = |come: &Completion| match come {
+            Completion::Read { .. } => 0,
+            Completion::Grown(Grant::Granted) => 1,
+            Completion::Grown(Grant::Refused) => 2,
+            Completion::Spilled { .. } | Completion::Failed(_) => unreachable!("not in the model"),
+        };
+        Key {
+            slots: table.slots.clone(),
+            ready,
+            completions: (table.completions.iter())
+                .map(|come| come.iter().map(kind).collect())
+                .collect(),
+            pool: table.pool.key(),
+            tasks: self.tasks.clone(),
+            over: self.over,
+        }
     }
 
     fn life(&self, at: usize) -> State {
@@ -155,6 +175,11 @@ impl Model {
 
     fn runs(&self, at: usize) -> bool {
         matches!(self.life(at), Life::Running { .. })
+    }
+
+    /// Whether an event may come unseen by the task: one queued sees it when it starts.
+    fn may_miss(&self, at: usize) -> bool {
+        self.runs(at) || self.life(at) == BLOCKED
     }
 
     fn finished(&self, at: usize) -> bool {
@@ -169,37 +194,42 @@ impl Model {
             && match event {
                 Event::Start(index) => index < self.table.ready.len(),
                 Event::Wake(_) => true,
-                Event::Grow(at) => done(at) && self.tasks[at].growths < self.shape.asks,
+                Event::Grow(at) | Event::Finished(at) => done(at),
                 Event::Grown(at) => self.runs(at) && self.tasks[at].growth == Growth::Granted,
+                // Applied before the next, so that they do not pile up.
                 Event::Read(at) => {
-                    let Asked {
-                        read_out, reads, ..
-                    } = self.tasks[at];
-                    self.runs(at) && !read_out && reads < self.shape.asks
+                    self.runs(at)
+                        && !self.tasks[at].read_out
+                        && self.table.completions[at].is_empty()
                 }
                 Event::Land(at) => self.tasks[at].read_out,
                 Event::Blocked(at) => self.runs(at) && self.tasks[at].growth != Growth::Granted,
-                Event::Finished(at) => done(at),
                 Event::Freed(at) => self.life(at) == Life::Ending,
                 Event::Idle => self.table.ready.is_empty() && quiet(),
             }
     }
 
-    /// The task begins a pass: it applies what has come for it.
+    /// The pool's answer reaches the task.
+    fn answer(&mut self, at: usize, grant: Grant) {
+        let task = &mut self.tasks[at];
+        assert_eq!(task.growth, Growth::Asked, "{at} was answered twice");
+        match grant {
+            Grant::Granted => {
+                task.growth = Growth::Granted;
+                task.grown += GROWTH.bytes();
+            }
+            Grant::Refused => task.growth = Growth::None,
+        }
+    }
+
+    /// The task begins a pass, and applies what has come for it.
     fn pass(&mut self, at: usize) {
         self.tasks[at].unseen = false;
         for completion in self.table.completions(at) {
-            if let Completion::Grown(grant) = completion {
-                let asked = &mut self.tasks[at];
-                assert_eq!(asked.growth, Growth::Asked, "{at} was answered twice");
-                asked.growth = match grant {
-                    Grant::Granted => Growth::Granted,
-                    Grant::Refused => Growth::None,
-                };
-                asked.grown += match grant {
-                    Grant::Granted => GROWTH.bytes(),
-                    Grant::Refused => 0,
-                };
+            match completion {
+                Completion::Grown(grant) => self.answer(at, grant),
+                Completion::Read { .. } => {}
+                Completion::Spilled { .. } | Completion::Failed(_) => panic!("not in the model"),
             }
         }
     }
@@ -220,16 +250,12 @@ impl Model {
             }
             Event::Wake(at) => {
                 table.wake(at);
-                self.tasks[at].unseen = !self.finished(at);
+                self.tasks[at].unseen = self.may_miss(at);
             }
             Event::Grow(at) => {
                 self.tasks[at].growth = Growth::Asked;
-                self.tasks[at].growths += 1;
                 if let Some(ok) = table.pool.grow(at, GROWTH) {
-                    let answer = Completion::Grown(Grant::of(ok));
-                    table.answer(at, answer).unwrap();
-                    // The pass goes on, and applies it.
-                    self.pass(at);
+                    self.answer(at, Grant::of(ok));
                 }
             }
             Event::Grown(at) => {
@@ -238,14 +264,11 @@ impl Model {
                 table.pool.grown(at);
                 table.grant_growths().unwrap();
             }
-            Event::Read(at) => {
-                self.tasks[at].read_out = true;
-                self.tasks[at].reads += 1;
-            }
+            Event::Read(at) => self.tasks[at].read_out = true,
             Event::Land(at) => {
                 self.tasks[at].read_out = false;
                 match table.landed(at, read()).unwrap() {
-                    Landed::Waits(_) => self.tasks[at].unseen = true,
+                    Landed::Waits(_) => self.tasks[at].unseen = self.may_miss(at),
                     Landed::Late(_) => assert!(self.finished(at), "dropped"),
                 }
             }
@@ -279,6 +302,16 @@ impl Model {
         }
     }
 
+    fn place(&self, at: usize) -> Place {
+        let table = &self.table;
+        Place {
+            life: self.life(at),
+            ready: table.ready.contains(&at),
+            come: !table.completions[at].is_empty(),
+            pending: table.pending[at].load(Ordering::Relaxed),
+        }
+    }
+
     fn check(&self) {
         let (table, trace) = (&self.table, &self.trace);
         let mut held = 0;
@@ -286,26 +319,16 @@ impl Model {
         let waiting = waiting.refuse_waiting();
         for (at, asked) in self.tasks.iter().enumerate() {
             let life = self.life(at);
+            let place = self.place(at);
+            assert!(place.legal(), "{at} is at {place:?}: {trace:?}");
             let ready = table.ready.iter().filter(|&&ready| ready == at).count();
-            let says_ready = match life {
-                Life::Unopened(()) => !asked.waits_its_turn,
-                Life::Parked { queued, .. } => queued,
-                Life::Running { .. } | Life::Ending | Life::Ended(()) => false,
-            };
-            assert_eq!(
-                ready,
-                usize::from(says_ready),
-                "{at} in the queue: {trace:?}"
-            );
+            assert!(ready <= 1, "{at} is queued twice: {trace:?}");
+            let turned_away = life == Life::Unopened(()) && ready == 0;
+            assert_eq!(turned_away, asked.waits_its_turn, "{at}'s turn: {trace:?}");
+            let lost = life == BLOCKED && asked.unseen;
+            assert!(!lost, "{at} lost a wake: {trace:?}");
 
             let come = &table.completions[at];
-            let pending = table.pending[at].load(Ordering::Relaxed);
-            assert_eq!(pending, !come.is_empty(), "{at}'s flag: {trace:?}");
-            let lost = life == BLOCKED && (asked.unseen || !come.is_empty());
-            assert!(!lost, "{at} lost a wake: {trace:?}");
-            let kept = self.finished(at) && !come.is_empty();
-            assert!(!kept, "{at} ended holding: {trace:?}");
-
             let answers = (come.iter()).filter(|come| matches!(come, Completion::Grown(_)));
             let waits = waiting.iter().filter(|&&waiting| waiting == at);
             assert_eq!(
@@ -337,35 +360,23 @@ impl Model {
         assert_eq!(table.unfinished(), unfinished, "{trace:?}");
     }
 
-    fn each(&self, event: fn(usize) -> Event) -> impl Iterator<Item = Event> {
-        (0..self.tasks.len()).map(event)
-    }
-
-    /// From here the run ends, unless it has stalled, every task blocked with nothing out:
-    /// every read lands, every task is woken and finishes at its next pass unless a growth of
-    /// its own is out, and the idle decision refuses what waits.
-    fn ends(mut self) {
-        if self.over == Some(Idle::Stalled) {
-            return;
-        }
-        let tasks = 0..self.tasks.len();
-        tasks.clone().for_each(|at| self.apply(Event::Wake(at)));
-        let events: Vec<Event> = (self.each(Event::Land))
-            .chain(self.each(Event::Freed))
-            .chain(self.each(Event::Grown))
-            .chain(self.each(Event::Finished))
-            .chain(self.each(Event::Blocked))
-            .chain([Event::Start(0), Event::Idle])
-            .collect();
-        for step in 0.. {
-            assert!(step < 64 * self.tasks.len(), "never ends: {:?}", self.trace);
-            match events.iter().find(|&&event| self.enabled(event)) {
-                Some(&event) => self.apply(event),
-                None => break,
-            }
-        }
-        assert_eq!(self.over, Some(Idle::Done), "{:?}", self.trace);
-        self.check();
+    /// Each event an executor can send now.
+    fn events(&self) -> impl Iterator<Item = Event> + '_ {
+        let of_a_task = [
+            Event::Start,
+            Event::Wake,
+            Event::Grow,
+            Event::Grown,
+            Event::Read,
+            Event::Land,
+            Event::Blocked,
+            Event::Finished,
+            Event::Freed,
+        ];
+        (of_a_task.into_iter())
+            .flat_map(|event| (0..self.tasks.len()).map(event))
+            .chain([Event::Idle])
+            .filter(|&event| self.enabled(event))
     }
 }
 
@@ -378,63 +389,135 @@ fn read() -> Completion {
     }
 }
 
-/// Check every state the model reaches: how many there are, and the most events one is from the
-/// start.
-fn explore(shape: Shape) -> (usize, usize) {
-    let mut seen = HashSet::new();
-    let mut furthest = 0;
-    let mut next = VecDeque::from([Model::new(shape)]);
-    while let Some(model) = next.pop_front() {
-        furthest = model.trace.len();
-        model.check();
-        model.clone().ends();
-        let events = (model.each(Event::Start))
-            .chain(model.each(Event::Wake))
-            .chain(model.each(Event::Grow))
-            .chain(model.each(Event::Grown))
-            .chain(model.each(Event::Read))
-            .chain(model.each(Event::Land))
-            .chain(model.each(Event::Blocked))
-            .chain(model.each(Event::Finished))
-            .chain(model.each(Event::Freed))
-            .chain([Event::Idle]);
-        for event in events.filter(|&event| model.enabled(event)) {
-            let mut then = model.clone();
-            then.apply(event);
-            if seen.insert(then.key()) {
-                next.push_back(then);
-            }
-        }
-    }
-    (seen.len(), furthest)
+/// Where one task is, as the table has it: its slot, and whether it is on the ready queue,
+/// completions wait for it, and its flag says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Place {
+    life: State,
+    ready: bool,
+    come: bool,
+    pending: bool,
 }
 
-/// Two tasks that each grow and read twice, and three that do once: scans whose growths wait
+impl Place {
+    /// Whether the table may hold a task there.
+    fn legal(self) -> bool {
+        let Place {
+            life,
+            ready,
+            come,
+            pending,
+        } = self;
+        let there = match life {
+            // One not ready waits its turn to open, and none has asked for anything.
+            Life::Unopened(()) => !come,
+            Life::Parked { queued, .. } => ready == queued && (queued || !come),
+            // What comes as it runs wakes it.
+            Life::Running { woken } => !ready && (woken || !come),
+            Life::Ending | Life::Ended(()) => !ready && !come,
+        };
+        there && pending == come
+    }
+
+    fn all() -> impl Iterator<Item = Place> {
+        let flags = [false, true];
+        lives().into_iter().flat_map(move |life| {
+            (0..8).map(move |bits: usize| Place {
+                life,
+                ready: flags[bits & 1],
+                come: flags[bits >> 1 & 1],
+                pending: flags[bits >> 2],
+            })
+        })
+    }
+}
+
+/// Every state of a task's slot.
+fn lives() -> [State; 7] {
+    let parked = |queued| Life::Parked { task: (), queued };
+    [
+        Life::Unopened(()),
+        parked(true),
+        parked(false),
+        Life::Running { woken: false },
+        Life::Running { woken: true },
+        Life::Ending,
+        Life::Ended(()),
+    ]
+}
+
+/// Check every state the model reaches, and that from each the run can still end, unless it
+/// has stalled, every task blocked with nothing out. Gives where each task was to `places`,
+/// and to `turns` what the pool held for it, and how many states there are.
+fn explore(shape: Shape, places: &mut HashSet<Place>, turns: &mut HashSet<Turn>) -> usize {
+    let first = Model::new(shape);
+    let mut seen = HashMap::from([(first.key(), 0)]);
+    // Each state's way there, and the states one event before it.
+    let mut ways = vec![Vec::new()];
+    let mut before = vec![Vec::new()];
+    let mut ends = Vec::new();
+    let mut next = VecDeque::from([first]);
+    let mut from = 0;
+    while let Some(model) = next.pop_front() {
+        model.check();
+        places.extend((0..shape.tasks).map(|at| model.place(at)));
+        turns.extend((0..shape.tasks).map(|at| model.table.pool.turn(at)));
+        if model.over == Some(Idle::Done) {
+            ends.push(from);
+        }
+        for event in model.events() {
+            let mut then = model.clone();
+            then.apply(event);
+            let to = *seen.entry(then.key()).or_insert_with(|| {
+                ways.push(then.trace.clone());
+                before.push(Vec::new());
+                next.push_back(then);
+                ways.len() - 1
+            });
+            before[to].push(from);
+        }
+        from += 1;
+    }
+    let mut can_end = vec![false; ways.len()];
+    while let Some(state) = ends.pop() {
+        if !std::mem::replace(&mut can_end[state], true) {
+            ends.extend(&before[state]);
+        }
+    }
+    let states = seen.into_iter().map(|(key, state)| (key.over, state));
+    for (over, state) in states {
+        let ends = can_end[state] || over == Some(Idle::Stalled);
+        assert!(ends, "never ends: {:?}", ways[state]);
+    }
+    ways.len()
+}
+
+/// Two tasks and three: scans whose growths wait
 /// for room beside a task whose growth is refused where it does not fit, the budget with room
 /// for one growth, and scans that take turns, the budget with room for one at a time.
 #[test]
 fn no_sequence_of_events_breaks_the_table_of_two_tasks_or_three() {
-    let shape = |tasks, others, turns, budget, asks| Shape {
+    let shape = |tasks, others, turns, budget| Shape {
         tasks,
         others,
         turns,
         budget,
-        asks,
     };
     let shapes = [
-        shape(2, 1, Turns::Never, 34, 2),
-        shape(2, 0, Turns::Allowed, 18, 2),
-        shape(3, 1, Turns::Never, 44, 1),
-        shape(3, 1, Turns::Allowed, 28, 1),
+        shape(2, 1, Turns::Never, 34),
+        shape(2, 0, Turns::Allowed, 18),
+        shape(3, 1, Turns::Never, 44),
+        shape(3, 1, Turns::Allowed, 28),
     ];
-    for shape in shapes {
-        let began = std::time::Instant::now();
-        let (states, furthest) = explore(shape);
-        println!(
-            "{shape:?}: {states} states, {furthest} events, {:?}",
-            began.elapsed()
-        );
-    }
+    let (mut places, mut turns) = (HashSet::new(), HashSet::new());
+    let states = shapes.map(|shape| explore(shape, &mut places, &mut turns));
+    println!("{states:?} {turns:?}");
+    let legal: HashSet<Place> = Place::all().filter(|place| place.legal()).collect();
+    assert_eq!((Place::all().count(), legal.len()), (56, 10));
+    assert_eq!(
+        places, legal,
+        "a task was where it may not be, or never where it may"
+    );
 }
 
 /// A completion that lands waits for a task that will apply it, and wakes it, so that none is
@@ -443,38 +526,23 @@ fn no_sequence_of_events_breaks_the_table_of_two_tasks_or_three() {
 /// scheduler bug and is not kept.
 #[test]
 fn a_completion_waits_only_for_a_task_that_will_apply_it() {
-    let parked = |queued| Life::Parked { task: (), queued };
-    let states = [
-        Life::Unopened(()),
-        parked(true),
-        parked(false),
-        Life::Running { woken: false },
-        Life::Running { woken: true },
-        Life::Ending,
-        Life::Ended(()),
-    ];
+    let states = lives();
     let pool = Pool::new(u64::MAX, 0, vec![Floor::default(); states.len()]).unwrap();
     let mut table = Table::new(states.into(), Claims::new(&[]), pool);
     for (at, from) in states.into_iter().enumerate() {
         let asks = matches!(from, Life::Parked { .. } | Life::Running { .. });
         let finished = matches!(from, Life::Ending | Life::Ended(()));
-        let bad = |to| BadTransition { from, to };
+        let bad = |asked| BadTransition { from, asked };
         let refusal = || Completion::Grown(Grant::Refused);
-        match table.answer(at, refusal()) {
-            Ok(()) => assert!(matches!(from, Life::Running { .. }), "{from:?}"),
-            Err(error) => assert_eq!(error, bad("take an answer")),
-        }
-        assert_eq!(table.slots()[at], from, "an answer wakes nothing");
-        table.completions(at);
         match table.landed(at, read()) {
             Ok(Landed::Waits(Enqueue::Yes)) => assert_eq!(from, BLOCKED),
             Ok(Landed::Waits(Enqueue::No)) => assert!(asks && from != BLOCKED, "{from:?}"),
             Ok(Landed::Late(_)) => assert!(finished, "{from:?}"),
-            Err(error) => assert_eq!((error, asks || finished), (bad("take a completion"), false)),
+            Err(error) => assert_eq!((error, asks || finished), (bad(Asked::Land), false)),
         }
         match table.landed(at, refusal()) {
             Ok(landed) => assert!(asks && matches!(landed, Landed::Waits(Enqueue::No))),
-            Err(error) => assert_eq!((error, asks), (bad("take a completion"), false)),
+            Err(error) => assert_eq!((error, asks), (bad(Asked::Land), false)),
         }
         assert_ne!(table.slots()[at], BLOCKED);
         assert_eq!(

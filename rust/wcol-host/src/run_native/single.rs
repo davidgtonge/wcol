@@ -5,12 +5,11 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
-use std::time::Duration;
 
-use wcol_exec::transport::spill::{Grant, GrowPlan};
+use wcol_exec::transport::spill::GrowPlan;
 
 use super::claims::Claims;
-use super::io::{run_io, Completion, Io};
+use super::io::{grown, run_io, Completion, Io};
 use super::measure::Ended;
 use super::memory::{Memory, Pool};
 use super::pick::{earliest_tier, SplitMix};
@@ -136,21 +135,21 @@ impl<W> Sched<'_, W> {
         }
     }
 
-    /// Queue `completion` for task `at`, which runs: now, or after a seeded delay.
-    fn complete(&mut self, at: usize, completion: Completion) -> Result<(), BadTransition> {
+    /// Give `completion` back to task `at`, which runs, or have it land after a seeded delay.
+    fn complete(&mut self, at: usize, completion: Completion) -> Option<Completion> {
         let delay = match &mut self.pick {
             None => 0,
             Some(rng) => rng.below(MAX_IO_DELAY + 1),
         };
         if delay == 0 {
-            return self.table.answer(at, completion);
+            return Some(completion);
         }
         self.pending.push(Pending {
             due: self.clock + delay,
             task: at,
             completion,
         });
-        Ok(())
+        None
     }
 
     fn deliver_due(&mut self) -> Result<(), BadTransition> {
@@ -190,22 +189,14 @@ impl<W> Host for Sched<'_, W> {
         true
     }
 
-    fn submit(&mut self, at: usize, job: Io) -> Result<(), BadTransition> {
+    fn submit(&mut self, at: usize, job: Io) -> Option<Completion> {
         let completion = run_io(self.sources, job);
         self.complete(at, completion)
     }
 
-    fn spilled(&mut self, at: usize) -> Result<(), BadTransition> {
-        let waited = Duration::ZERO;
-        self.complete(at, Completion::Spilled { waited })
-    }
-
-    fn grow(&mut self, at: usize, plan: GrowPlan) -> Result<(), BadTransition> {
-        match self.table.pool.grow(at, plan) {
-            Some(ok) => self.complete(at, Completion::Grown(Grant::of(ok))),
-            // It waits for room, and is answered from the pool.
-            None => Ok(()),
-        }
+    fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion> {
+        let granted = self.table.pool.grow(at, plan)?;
+        self.complete(at, grown(granted))
     }
 
     fn grown(&mut self, at: usize) -> Result<(), BadTransition> {

@@ -65,7 +65,7 @@ use measure::{finish_run, Waited};
 pub use measure::{NativeRun, SinkOutput};
 pub use memory::Memory;
 use memory::Pool;
-pub use run::{BadTransition, Life, State};
+pub use run::{Asked, BadTransition, Life, State};
 pub use single::Order;
 use spill::Spill;
 use task::{Slot, Unopened};

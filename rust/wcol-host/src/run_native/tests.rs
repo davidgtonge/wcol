@@ -270,7 +270,7 @@ fn a_completion_for_a_finished_task_comes_back_to_drop() {
     let is_late = |landed| matches!(landed, Ok(table::Landed::Late(_)));
     assert!(!is_late(table.landed(0, read(1))));
     assert_eq!(table.completions(0).len(), 1);
-    table.answer(0, read(2)).unwrap();
+    assert!(!is_late(table.landed(0, read(2))));
     let (passed, late) = table.passed(0, true).unwrap();
     assert_eq!((passed, late.len()), (run::Passed::End, 1));
     assert!(is_late(table.landed(0, read(3))), "kept while it ends");

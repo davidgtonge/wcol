@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::stream_pool::{
@@ -23,7 +23,7 @@ use wcol_data::error::{WcolError, WcolResult};
 use super::error::task_error;
 use super::io::{Completion, Io, Read};
 use super::measure::{Ended, Measured};
-use super::run::{BadTransition, Life};
+use super::run::{Asked, BadTransition, Life};
 use super::spill::{Lent, Spill, SpillOp};
 use super::wiring::TaskPorts;
 use super::{NativeError, Wait, BUDGET_SHARE, RUN_PARTS};
@@ -89,14 +89,11 @@ pub(super) type Table<W> = super::table::Table<Unopened<W>, Task<W>, Ended<W>>;
 pub(super) fn ended<W>(slots: Vec<Slot<W>>) -> Result<Vec<Ended<W>>, NativeError> {
     slots
         .into_iter()
-        .map(|slot| {
-            let to = match slot {
-                Slot::Ended(end) => return Ok(end),
-                Slot::Unopened(_) => "the run's end, never run",
-                Slot::Parked { .. } => "the run's end, unfinished",
-                Slot::Running { .. } | Slot::Ending => "the run's end, while a worker holds it",
-            };
-            Err(NativeError::Scheduler(slot.bad(to)))
+        .map(|slot| match slot {
+            Slot::Ended(end) => Ok(end),
+            Slot::Unopened(_) | Slot::Parked { .. } | Slot::Running { .. } | Slot::Ending => {
+                Err(NativeError::Scheduler(slot.bad(Asked::HaveEnded)))
+            }
         })
         .collect()
 }
@@ -129,13 +126,12 @@ pub(super) trait Host {
     /// A place in the I/O submission queue for I/O of task `at`, a read or a spill op, taken
     /// before the op is (§5): `false` when none is free, and the task then waits for room.
     fn reserve(&mut self, at: usize) -> bool;
-    /// Submit I/O of task `at` into the place [`Host::reserve`] gave it.
-    fn submit(&mut self, at: usize, io: Io) -> Result<(), BadTransition>;
-    /// Task `at`'s spill op needs no I/O: complete it.
-    fn spilled(&mut self, at: usize) -> Result<(), BadTransition>;
-    /// Grant task `at` its growth from the pool, or refuse it, and complete the op with the
-    /// answer: now, or once memory comes back.
-    fn grow(&mut self, at: usize, plan: GrowPlan) -> Result<(), BadTransition>;
+    /// Submit I/O of task `at` into the place [`Host::reserve`] gave it: what it came to if it
+    /// is done at once, else that lands for the task later.
+    fn submit(&mut self, at: usize, io: Io) -> Option<Completion>;
+    /// Ask the pool for task `at`'s growth: its answer, granted or refused, or `None` for one
+    /// that waits until memory comes back, and lands for the task then.
+    fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion>;
     /// Task `at` has grown: its growth's temporary bytes go back to the pool.
     fn grown(&mut self, at: usize) -> Result<(), BadTransition>;
     /// Another task failed, and the run stops.
@@ -284,9 +280,8 @@ impl<W: Write> Task<W> {
                 host.grown(at)?;
             }
             progress |= self.take_read(at, host)?;
-            if status & STEP_SPILL_EXEC != 0 {
-                progress |= self.take_spill(at, host)?;
-            }
+            let spills = status & STEP_SPILL_EXEC != 0 && self.take_spill(at, host)?;
+            progress |= spills;
             progress |= self.move_edges(&mut wakes)?;
             if !wakes.is_empty() {
                 host.wake(&wakes);
@@ -295,8 +290,9 @@ impl<W: Write> Task<W> {
             if progress {
                 host.progressed();
             }
-            // A task with a spill op out holds its session until the op completes.
-            if status & STEP_FINISHED != 0 && !self.spill.op.pending() && self.outputs_done() {
+            // A task holds its session until its spill op completes, and it has stepped since.
+            let holds = spills || self.spill.op.pending();
+            if status & STEP_FINISHED != 0 && !holds && self.outputs_done() {
                 return Ok(true);
             }
             if !progress || host.cancelled() {
@@ -305,30 +301,43 @@ impl<W: Write> Task<W> {
         }
     }
 
+    /// Apply what has come for the task since its last pass: whether anything had.
     fn apply(&mut self, completions: VecDeque<Completion>) -> Result<bool, NativeError> {
         let applied = !completions.is_empty();
         for completion in completions {
-            let session = &mut self.session;
-            let done = match completion {
-                Completion::Read { ticket, buf, len } => self
-                    .measured
-                    .heap(|| session.read_give_back(ticket, buf, len)),
-                Completion::Spilled { waited } => {
-                    self.spill.op = SpillOp::None;
-                    self.measured.spill_wait += waited;
-                    let done = HostAnswer::Run(RunOutcome::Done);
-                    self.measured.heap(|| session.complete_spill(done))
-                }
-                Completion::Grown(grant) => {
-                    self.spill.op = SpillOp::grown(grant);
-                    let answer = HostAnswer::Growth(grant);
-                    self.measured.heap(|| session.complete_spill(answer))
-                }
-                Completion::Failed(error) => return Err(task_error(self.id, error)),
-            };
-            done.map_err(|err| task_error(self.id, err))?;
+            self.complete(completion)?;
         }
         Ok(applied)
+    }
+
+    /// An op of the task was taken, which is progress: apply what it came to, if it is `done`.
+    fn took(&mut self, done: Option<Completion>) -> Result<bool, NativeError> {
+        if let Some(completion) = done {
+            self.complete(completion)?;
+        }
+        Ok(true)
+    }
+
+    fn complete(&mut self, completion: Completion) -> Result<(), NativeError> {
+        let session = &mut self.session;
+        let done = match completion {
+            Completion::Read { ticket, buf, len } => self
+                .measured
+                .heap(|| session.read_give_back(ticket, buf, len)),
+            Completion::Spilled { waited } => {
+                self.spill.op = SpillOp::None;
+                self.measured.spill_wait += waited;
+                let done = HostAnswer::Run(RunOutcome::Done);
+                self.measured.heap(|| session.complete_spill(done))
+            }
+            Completion::Grown(grant) => {
+                self.spill.op = SpillOp::grown(grant);
+                let answer = HostAnswer::Growth(grant);
+                self.measured.heap(|| session.complete_spill(answer))
+            }
+            Completion::Failed(error) => return Err(task_error(self.id, error)),
+        };
+        done.map_err(|err| task_error(self.id, err))
     }
 
     /// Move buffers on the task's edge ends, noting each other end that has something new in
@@ -425,8 +434,7 @@ impl<W: Write> Task<W> {
             len: read.len as usize,
             into,
         };
-        host.submit(at, Io::Read(read))?;
-        Ok(true)
+        self.took(host.submit(at, Io::Read(read)))
     }
 
     /// Take the spill op the task offers: a growth is answered from the pool and a commit at
@@ -447,15 +455,13 @@ impl<W: Write> Task<W> {
                     let plan = decode_grow(session.spill_append_bytes())
                         .map_err(|err| task_error(id, err))?;
                     spill.op = SpillOp::Asked;
-                    host.grow(at, plan)?;
-                    return Ok(true);
+                    return self.took(host.grow(at, plan));
                 }
                 // Each part is written once its put completes, and nothing syncs a run that lives
                 // only as long as its task.
                 SpillStep::Commit => {
-                    spill.op = SpillOp::Out;
-                    host.spilled(at)?;
-                    return Ok(true);
+                    let waited = Duration::ZERO;
+                    return self.took(Some(Completion::Spilled { waited }));
                 }
                 SpillStep::Run(run) => run,
             };
@@ -497,8 +503,7 @@ impl<W: Write> Task<W> {
         };
         spill.op = SpillOp::Out;
         let submitted = Instant::now();
-        host.submit(at, Io::Spill { io, submitted })?;
-        Ok(true)
+        self.took(host.submit(at, Io::Spill { io, submitted }))
     }
 
     /// Every stream's end sent, and a sink's output written: an edge's end is sent only once

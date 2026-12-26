@@ -8,8 +8,9 @@
 //!   its turn, or parked and queued.
 //! - **A completion waits only for a task that will apply it:** one that lands wakes its task in
 //!   the same call, and a read that lands for a task finished already comes back to the caller
-//!   to drop. A task finishes with no other op out, and is answered only while it runs: any
-//!   other is a scheduler bug, as [`super::run`]'s transitions have theirs.
+//!   to drop. A task finishes with no other op out, so any other completion for one is a
+//!   scheduler bug, as [`super::run`]'s transitions have theirs. What is done as it is asked
+//!   for never comes here: the task's host gives it back at once ([`super::task::Host`]).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +21,7 @@ use wcol_exec::transport::spill::Grant;
 use super::claims::Claims;
 use super::io::Completion;
 use super::memory::Pool;
-use super::run::{BadTransition, Enqueue, Life, Passed, Taken};
+use super::run::{Asked, BadTransition, Enqueue, Life, Passed, Taken};
 
 /// The table of tasks not opened yet `U`, open `T` and ended `E`.
 pub(super) struct Table<U, T, E> {
@@ -141,43 +142,28 @@ impl<U, T, E> Table<U, T, E> {
 
     /// The completions that wait for task `at`, oldest first.
     pub fn completions(&mut self, at: usize) -> VecDeque<Completion> {
+        if self.completions[at].is_empty() {
+            return VecDeque::new();
+        }
         self.pending[at].store(false, Ordering::Relaxed);
         std::mem::take(&mut self.completions[at])
     }
 
-    fn keep(&mut self, at: usize, completion: Completion) {
-        self.completions[at].push_back(completion);
-        self.pending[at].store(true, Ordering::Release);
-    }
-
-    /// A completion for task `at` from outside its pass, as I/O that landed: it waits for the
-    /// task, which is woken to apply it, unless the task has finished.
+    /// A completion for task `at`, of I/O or of a growth that waited: it waits for the task,
+    /// which is woken to apply it, unless the task has finished.
     pub fn landed(&mut self, at: usize, completion: Completion) -> Result<Landed, BadTransition> {
         match (&self.slots[at], &completion) {
-            (Life::Unopened(_), _) => Err(self.slots[at].bad("take a completion")),
+            (Life::Unopened(_), _) => Err(self.slots[at].bad(Asked::Land)),
             (Life::Parked { .. } | Life::Running { .. }, _) => {
-                self.keep(at, completion);
+                self.completions[at].push_back(completion);
+                self.pending[at].store(true, Ordering::Release);
                 Ok(Landed::Waits(self.wake(at)))
             }
             (Life::Ending | Life::Ended(_), Completion::Read { .. } | Completion::Failed(_)) => {
                 Ok(Landed::Late(completion))
             }
             (Life::Ending | Life::Ended(_), Completion::Spilled { .. } | Completion::Grown(_)) => {
-                Err(self.slots[at].bad("take a completion"))
-            }
-        }
-    }
-
-    /// The answer to what task `at` asked in the pass it is running, which goes on to apply
-    /// it: no wake.
-    pub fn answer(&mut self, at: usize, completion: Completion) -> Result<(), BadTransition> {
-        match &self.slots[at] {
-            Life::Running { .. } => {
-                self.keep(at, completion);
-                Ok(())
-            }
-            other @ (Life::Unopened(_) | Life::Parked { .. } | Life::Ending | Life::Ended(_)) => {
-                Err(other.bad("take an answer"))
+                Err(self.slots[at].bad(Asked::Land))
             }
         }
     }

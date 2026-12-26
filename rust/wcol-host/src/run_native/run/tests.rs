@@ -161,19 +161,19 @@ fn no_sequence_of_events_queues_twice_loses_a_wakeup_or_runs_a_finished_task() {
 /// empty is a scheduler bug, named by the state it found, which it leaves as it was.
 #[test]
 fn every_state_takes_the_events_the_table_allows_and_refuses_the_rest() {
-    type Event = (&'static str, fn(&mut State) -> Result<(), BadTransition>);
+    type Event = (Option<Asked>, fn(&mut State) -> Result<(), BadTransition>);
     let events: [Event; 8] = [
-        ("wake", |life| {
+        (None, |life| {
             life.wake();
             Ok(())
         }),
-        ("start", |life| life.start().map(drop)),
-        ("block", |life| life.passed(false).map(drop)),
-        ("finish", |life| life.passed(true).map(drop)),
-        ("park", |life| life.park(())),
-        ("fail", |life| life.failed(Taken::Unopened(()))),
-        ("fail", |life| life.failed(Taken::Open(()))),
-        ("end", |life| life.ended(|| ())),
+        (Some(Asked::Start), |life| life.start().map(drop)),
+        (Some(Asked::Block), |life| life.passed(false).map(drop)),
+        (Some(Asked::Finish), |life| life.passed(true).map(drop)),
+        (Some(Asked::Park), |life| life.park(())),
+        (Some(Asked::Fail), |life| life.failed(Taken::Unopened(()))),
+        (Some(Asked::Fail), |life| life.failed(Taken::Open(()))),
+        (Some(Asked::End), |life| life.ended(|| ())),
     ];
     let [unopened, queued, blocked, running, woken, ending, ended] = all();
     let no = None;
@@ -218,14 +218,17 @@ fn every_state_takes_the_events_the_table_allows_and_refuses_the_rest() {
         (ended, [Some(ended), no, no, no, no, no, no, no]),
     ];
     for (from, row) in table {
-        for ((to, event), next) in events.into_iter().zip(row) {
+        for ((asked, event), next) in events.into_iter().zip(row) {
             let mut life = from;
             let done = event(&mut life);
             let expected = match next {
                 Some(next) => (Ok(()), next),
-                None => (Err(BadTransition { from, to }), from),
+                None => {
+                    let asked = asked.expect("a wake is always taken");
+                    (Err(BadTransition { from, asked }), from)
+                }
             };
-            assert_eq!((done, life), expected, "{from:?}: {to}");
+            assert_eq!((done, life), expected, "{from:?}: {asked:?}");
         }
     }
 }

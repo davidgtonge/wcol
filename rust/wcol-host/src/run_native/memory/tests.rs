@@ -273,6 +273,49 @@ fn temporary_bytes_go_back_once_grown_and_extra_ones_when_the_task_ends() {
     assert_eq!(pool.memory().peak, 100);
 }
 
+/// What the pool holds for a task between its calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in super::super) struct Turn {
+    /// Its floor is not reserved yet, and it has found no room.
+    waits: bool,
+    refused: bool,
+    /// Its growth waits for room, or is granted and its temporary bytes held.
+    growth: bool,
+    temporary: bool,
+}
+
+/// All of a pool that its answers depend on.
+#[derive(PartialEq, Eq, Hash)]
+pub(in super::super) struct PoolKey {
+    /// `free`, `turns`, `lent` and `scan_asked`.
+    bytes: [u64; 4],
+    refused: Vec<usize>,
+    growths: Vec<usize>,
+    tasks: Vec<(bool, u64, u64)>,
+}
+
+impl Pool {
+    pub(in super::super) fn key(&self) -> PoolKey {
+        PoolKey {
+            bytes: [self.free, self.turns, self.lent, self.scan_asked],
+            refused: self.refused.clone(),
+            growths: self.growths.iter().map(|&(at, _)| at).collect(),
+            tasks: (self.tasks.iter())
+                .map(|held| (held.waits, held.extra, held.temporary))
+                .collect(),
+        }
+    }
+
+    pub(in super::super) fn turn(&self, at: usize) -> Turn {
+        Turn {
+            waits: self.tasks[at].waits,
+            refused: self.refused.contains(&at),
+            growth: self.growths.iter().any(|&(of, _)| of == at),
+            temporary: self.tasks[at].temporary > 0,
+        }
+    }
+}
+
 /// A reducer of COUNT(*) and SUM(Price) by `group_by`, of ClickBench's column types: a text
 /// URL, an INT32 region, an INT64 user and a DOUBLE price.
 fn reducer(group_by: u32, target: SpillTarget) -> HashReducerProgram {

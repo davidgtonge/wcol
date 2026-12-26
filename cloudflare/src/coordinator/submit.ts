@@ -628,8 +628,8 @@ export async function graphJobStatus(
   ctx: GraphJobContext,
   jobId: string,
 ): Promise<GraphJobRecord & AttemptTiming & { result?: unknown; idempotent?: boolean }> {
-  const record = readJobRecord(await ctx.store.get(jobKey(jobId)));
-  if (!record) throw new WcolError("bad_input", "unknown job");
+  // The caller has seen that the job is there: a record that cannot be read is a mistake of ours, not no job.
+  const record = requireJobRecord(await ctx.store.get(jobKey(jobId)));
   const alarmAt = await ctx.getAlarm();
   if (shouldArmAlarm(record, alarmAt, Date.now())) await arm(ctx);
   const timing = await readAttemptTiming(ctx, jobId);

@@ -6,11 +6,13 @@
 import { readResult } from "./finish.ts";
 import type { LiveSnapshot } from "./live.ts";
 import type { GraphJobContext } from "./context.ts";
-import { jobHasEnded, jobKey, readJobRecord } from "./record.ts";
+import { jobHasEnded, jobKey, requireJobRecord } from "./record.ts";
 
 export async function liveSnapshot(ctx: GraphJobContext, jobId: string, now: number): Promise<LiveSnapshot | null> {
-  const record = readJobRecord(await ctx.store.get(jobKey(jobId)));
-  if (!record) return null;
+  const stored = await ctx.store.get(jobKey(jobId));
+  if (stored == null) return null;
+  // As `GET /jobs`: a record that is there and cannot be read is a mistake of ours, not no job.
+  const record = requireJobRecord(stored);
   const live = ctx.live.get(jobId);
   const ended = jobHasEnded(record);
   return {

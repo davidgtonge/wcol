@@ -255,19 +255,28 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
   }
 
   /**
-   * The deadline: a container found running stops now, and the attempt of a reducer that starts
-   * or runs here ends. Between an attempt's graphs there is no reducer to be late: the next
+   * The deadline: a container found running stops now, and the attempt of a reducer that is
+   * late ends. Between an attempt's graphs (`done`) there is no reducer to be late: the next
    * graph's is prepared as if the alarm had not fired.
    */
   async alarm(): Promise<void> {
     if (this.ctx.container?.running) {
       console.warn(JSON.stringify({ event: "container_reducer_deadline", slot: this.slot, ms: DEADLINE_MS }));
     }
-    const { kind } = this.reducer;
-    if (kind === "starting" || kind === "running") {
-      const late = new WcolError("retryable", `container reducer passed its ${DEADLINE_MS} ms deadline`);
-      this.noteFailure(late);
-      this.end(late);
+    switch (this.reducer.kind) {
+      // Only a prepare sets the alarm: one that finds nothing prepared is an earlier instance's
+      // of this object, whose reducer went with it. The edges that wait here wait for nothing.
+      case "idle":
+      case "starting":
+      case "running": {
+        const late = new WcolError("retryable", `container reducer passed its ${DEADLINE_MS} ms deadline`);
+        this.noteFailure(late);
+        this.end(late);
+        break;
+      }
+      case "done":
+      case "ended":
+        break;
     }
     await this.stopContainer();
   }

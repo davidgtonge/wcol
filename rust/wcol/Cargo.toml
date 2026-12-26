@@ -2,7 +2,7 @@
 name = "wcol"
 version = "0.1.0"
 edition = "2021"
-description = "Native entry points: run_native, the bench and CLI binaries, the allocator probe and the end-to-end tests"
+description = "Native entry points on wcol-host: the CLI and bench binaries, queries over files, and the end-to-end tests"
 license = "MIT"
 default-run = "wcol"
 
@@ -14,13 +14,13 @@ wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec", features = ["coordinator", "native"] }
 wcol-plan = { path = "../wcol-plan", features = ["native"] }
+wcol-host = { path = "../wcol-host" }
 compact-parquet-thrift = "0.4.0"
 serde_json = "1"
-# The process's CPU time and resident peak (`getrusage`), and the machine's memory.
+# The command's signals and the bench's counts of the process.
 libc = "0.2"
-# The native binaries' allocator (`alloc_track`), C built by `cc` as libzstd is.
+# The `wcol` command's allocator, C built by `cc` as libzstd is.
 mimalloc = { version = "0.1.52", optional = true }
-libmimalloc-sys = { version = "0.1.49", features = ["extended"], optional = true }
 # An answer as Arrow record batches (`docs/arrow.md`).
 arrow-array = { version = "60.2", features = ["ffi"], default-features = false, optional = true }
 arrow-buffer = { version = "60.2", optional = true }
@@ -45,16 +45,16 @@ wcol = { path = ".", default-features = false, features = ["test-support"] }
 [features]
 # So that `cargo install` gives the `wcol` command with no flags.
 default = ["native", "remote"]
-alloc-track-native = ["dep:mimalloc"]
+alloc-track-native = ["dep:mimalloc", "wcol-host/alloc-track-native"]
 gzip = ["wcol-exec/gzip"]
 # Parquet ZSTD pages, libzstd's C. On in every native build, which has a C compiler at hand; the
 # reducer server, built for musl without the default features, leaves it off, as it does mimalloc.
 zstd = ["wcol-exec/zstd"]
 # Tables of CSV files (`docs/csv.md`).
 csv = ["wcol-exec/csv", "wcol-plan/csv"]
-native = ["csv", "zstd", "dep:mimalloc", "dep:libmimalloc-sys"]
+native = ["csv", "zstd", "dep:mimalloc", "wcol-host/native"]
 # The `wcol` command's files in S3 and at URLs, with an HTTP client and TLS.
-remote = ["native", "dep:wcol-remote"]
+remote = ["native", "dep:wcol-remote", "wcol-host/remote"]
 # `Query::record_batches`. Off by default, so that the `wcol` command builds without Arrow.
 arrow = [
     "native",
@@ -70,7 +70,7 @@ kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]
 iceberg = ["wcol-plan/iceberg"]
 # What tests run a graph with and no program does: a source held in memory (`Source::Memory`) and
 # I/O that answers late (`Threads::io_jitter`).
-test-support = []
+test-support = ["wcol-host/test-support"]
 
 [[test]]
 name = "clickbench_exec_group"

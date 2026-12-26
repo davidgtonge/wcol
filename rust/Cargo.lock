@@ -1160,7 +1160,6 @@ dependencies = [
  "arrow-schema",
  "compact-parquet-thrift",
  "libc",
- "libmimalloc-sys",
  "mimalloc",
  "serde",
  "serde_json",
@@ -1169,6 +1168,7 @@ dependencies = [
  "wcol-aggregate",
  "wcol-data",
  "wcol-exec",
+ "wcol-host",
  "wcol-parquet",
  "wcol-plan",
  "wcol-remote",
@@ -1214,6 +1214,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "wcol-host"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libmimalloc-sys",
+ "mimalloc",
+ "wcol-aggregate",
+ "wcol-data",
+ "wcol-exec",
+ "wcol-host",
+ "wcol-plan",
+ "wcol-remote",
+]
+
+[[package]]
 name = "wcol-iceberg"
 version = "0.1.0"
 dependencies = [
@@ -1242,6 +1257,7 @@ dependencies = [
  "wcol",
  "wcol-data",
  "wcol-exec",
+ "wcol-host",
  "wcol-plan",
 ]
 
@@ -1298,6 +1314,7 @@ dependencies = [
  "pyo3",
  "wcol",
  "wcol-data",
+ "wcol-host",
 ]
 
 [[package]]
@@ -1306,10 +1323,10 @@ version = "0.1.0"
 dependencies = [
  "dlmalloc",
  "httparse",
- "wcol",
  "wcol-aggregate",
  "wcol-data",
  "wcol-exec",
+ "wcol-host",
 ]
 
 [[package]]

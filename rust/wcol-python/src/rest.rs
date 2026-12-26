@@ -5,7 +5,7 @@ use std::sync::{Mutex, PoisonError};
 use std::thread::{sleep, Builder};
 use std::time::{Duration, Instant};
 
-use wcol::alloc_track;
+use wcol_host::alloc_track;
 
 /// How long after the last query its memory goes back.
 const REST: Duration = Duration::from_secs(1);

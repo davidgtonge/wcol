@@ -23,10 +23,10 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{holds_null, FloatVec, IntVec, OwnedColumn, OwnedData};
 use wcol_plan::plan::ResultType;
 
-use crate::alloc_track;
 use crate::package::PANICKED;
 use crate::query::{Batch, Column, Query};
-use crate::run_native::Threads;
+use wcol_host::alloc_track;
+use wcol_host::run_native::Threads;
 
 impl Query {
     /// Run it on `threads` as its answer is read, and one more that hands the batches over. The

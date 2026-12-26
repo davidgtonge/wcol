@@ -23,10 +23,10 @@ use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::output_plan::OutputLayout;
 use wcol_plan::plan::ExecutionPlan;
 
-use crate::file_at::{storage_failed, write_next};
 use crate::native_job::{footer_counts, run_graph, run_steps, sinks, NativeTable};
-use crate::run_native::{run_native, Executor, Source};
 use split::SplitFiles;
+use wcol_host::file_at::{storage_failed, write_next};
+use wcol_host::run_native::{run_native, Executor, Source};
 
 /// Rows of a scan's batches, a quarter of a JSON job's: a scan that writes Parquet holds five
 /// batches' room from the start (`parquet_sink_bytes`), so they decide how little memory a wide

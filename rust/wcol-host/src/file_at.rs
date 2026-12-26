@@ -18,7 +18,7 @@ use crate::usable_memory::limiting_cgroup;
 /// last handle, however the process ends: on Unix it has no name once it is open, and Windows
 /// deletes it when it is closed. So no run cleans up after itself, and one that is killed leaves
 /// nothing.
-pub(crate) fn temp_file() -> io::Result<File> {
+pub fn temp_file() -> io::Result<File> {
     // Files are made at once by several threads and runs: a count is the one shared state that
     // names them apart.
     static FILES: AtomicU64 = AtomicU64::new(0);
@@ -84,32 +84,32 @@ fn unwritten(stat: &[u8]) -> u64 {
 }
 
 /// Write all of `bytes` at `file`'s cursor.
-pub(crate) fn write_next(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+pub fn write_next(file: &mut File, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     keep_pace(file)
 }
 
 /// `what` failed with `err`: the system's failure, not the engine's, so another attempt may
 /// succeed.
-pub(crate) fn storage_failed(what: impl Display, err: io::Error) -> WcolError {
+pub fn storage_failed(what: impl Display, err: io::Error) -> WcolError {
     WcolError::new(ErrorClass::Retryable, format!("{what}: {err}"))
 }
 
 /// Fill `buf` with `file`'s bytes from `offset`; past its end is `UnexpectedEof`.
 #[cfg(unix)]
-pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
 }
 
 /// Write all of `bytes` to `file` at `offset`.
 #[cfg(unix)]
-pub(crate) fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+pub fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
     std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)?;
     keep_pace(file)
 }
 
 #[cfg(windows)]
-pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
     let mut done = 0;
     while done < buf.len() {
@@ -122,7 +122,7 @@ pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Res
 }
 
 #[cfg(windows)]
-pub(crate) fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+pub fn write_all_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
     let mut done = 0;
     while done < bytes.len() {

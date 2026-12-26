@@ -17,7 +17,6 @@ use wcol_remote::RemoteFile;
 
 use crate::native_job::{footer_range, is_csv, not_parquet, plan_failed};
 use crate::query::{elsewhere, Elsewhere, OpenFile, Place, Table, Tables, ToOpen, REMOTE_READS};
-use crate::run_native::RangeRead;
 
 /// How much of a file's end is read to open it: most footers, in the first request.
 const TAIL_BYTES: u64 = 64 << 10;
@@ -133,10 +132,4 @@ fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8]) -> WcolResult<Plan> {
         }
     };
     plan_footer(&footer, size).map_err(|err| named(plan_failed(err)))
-}
-
-impl<S: Store> RangeRead for RemoteFile<S> {
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
-        RemoteFile::read_exact_at(self, buf, offset)
-    }
 }

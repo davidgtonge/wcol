@@ -21,9 +21,10 @@ use std::sync::Arc;
 use gate::{Gate, Reader};
 use napi::{Call, Js};
 use serde::de::DeserializeOwned;
+use wcol::command;
 use wcol::package::Connection;
-use wcol::{alloc_track, command};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_host::alloc_track;
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;

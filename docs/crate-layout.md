@@ -1,6 +1,6 @@
 # Crate map
 
-The Rust workspace is `rust/`, with fourteen crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, and the programs people run at the top.
+The Rust workspace is `rust/`, with fifteen crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
 
 How the crates came to be laid out this way is in the [record of the migration](diary/records/crate-layout-migration.md).
 
@@ -17,12 +17,13 @@ wcol-predicate        wcol-data
 wcol-parquet          wcol-data, wcol-predicate
 wcol-exec             wcol-data, wcol-predicate, wcol-parquet, wcol-aggregate
 wcol-plan             wcol-exec, wcol-parquet, wcol-aggregate, wcol-predicate, wcol-data, wcol-iceberg
-wcol                  wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote
+wcol-host             wcol-plan, wcol-exec, wcol-data, wcol-remote (a remote file as a source, a feature)
+wcol                  wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote
 wcol-node-wasm        wcol-exec
 wcol-coordinator-wasm wcol-exec, wcol-plan
-wcol-reducer-server   wcol, wcol-exec, wcol-data
-wcol-nodejs           wcol, wcol-plan, wcol-exec, wcol-data
-wcol-python           wcol, wcol-data
+wcol-reducer-server   wcol-host, wcol-exec, wcol-data
+wcol-nodejs           wcol, wcol-host, wcol-plan, wcol-exec, wcol-data
+wcol-python           wcol, wcol-host, wcol-data
 ```
 
 `wcol-exec` does not depend on `wcol-plan`: the planner writes the programs that tasks run, and the tasks know nothing of SQL.
@@ -61,13 +62,17 @@ wcol-exec/src/
 
 **`wcol-plan`** turns SQL into a job: parsing (`src/plan/sql_parser/`), the logical and physical plans, and the execution graph of tasks and edges. It also plans CSV reads, Iceberg tables and joins. It says what output a query wants, not how to encode it.
 
+### Native host
+
+**`wcol-host`** runs one planned graph in this process: every task on one thread or a pool of them (`src/run_native/`), within a memory budget, reading its sources by byte ranges and writing each sink to a writer its caller gives. It also holds reads and writes at an offset of a file (`src/file_at.rs`), the memory a process may use (`src/usable_memory.rs`), and what a run is measured with (`src/alloc_track.rs`, `src/usage.rs`). It plans nothing, and knows no SQL, no Parquet footer and no job of several graphs: those are `wcol`'s. What it owns and must not do is in `rust/wcol-host/AGENTS.md`, and its design in [native-host.md](native-host.md).
+
 ### Programs
 
-**`wcol`** is the native entry point: the `wcol` command (`src/command.rs`, `src/main.rs`), the native multi-threaded host (`src/run_native/`), a query over files as typed rows (`src/query.rs`) or, with the `arrow` feature, as Arrow record batches ([arrow.md](arrow.md)), Parquet export, and the `native_bench` binary that the speed gate and the benchmarks run. Most end-to-end tests are in `rust/wcol/tests/`.
+**`wcol`** is what people run natively, on `wcol-host`: the `wcol` command (`src/command.rs`, `src/main.rs`), a job of several graphs and its answer as JSON (`src/native_job.rs`), a query over files as typed rows (`src/query.rs`) or, with the `arrow` feature, as Arrow record batches ([arrow.md](arrow.md)), Parquet export, and the `native_bench` binary that the speed gate and the benchmarks run. Most end-to-end tests are in `rust/wcol/tests/`.
 
 **`wcol-node-wasm`** and **`wcol-coordinator-wasm`** are the two Wasm builds. Each only chooses which of `wcol-exec`'s exports to keep; the coordinator's adds the planner. The TypeScript hosts in `src/` and `cloudflare/` load them.
 
-**`wcol-reducer-server`** serves one reducer over HTTP, for a Cloudflare Container. It runs the reducer on `wcol`'s native host and has no reduction, scheduling or spill logic of its own.
+**`wcol-reducer-server`** serves one reducer over HTTP, for a Cloudflare Container. It runs the reducer on `wcol-host` and has no reduction, scheduling or spill logic of its own.
 
 **`wcol-nodejs`** is the native add-on of the `@wcol/node` npm package (`nodejs/`). All of its `unsafe` is in `src/napi.rs`.
 
@@ -79,5 +84,6 @@ wcol-exec/src/
 - To change how values are computed, start in `rust/wcol-exec/src/kernels/`.
 - To change how Parquet is read or written, start in `rust/wcol-parquet/src/`.
 - To change grouping, aggregates or spill, start in `rust/wcol-aggregate/src/`, and read its `AGENTS.md` first.
+- To change how a graph is run natively (threads, memory, I/O), start in `rust/wcol-host/src/run_native/`, and read its `AGENTS.md` first.
 - To change the command, start in `rust/wcol/src/command.rs`.
 - To see a whole query run, read a test in `rust/wcol/tests/` and follow it down.

@@ -24,12 +24,13 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-parquet": ["wcol-data", "wcol-predicate"],
   "wcol-exec": ["wcol-aggregate", "wcol-data", "wcol-parquet", "wcol-predicate"],
   "wcol-plan": ["wcol-aggregate", "wcol-data", "wcol-exec", "wcol-iceberg", "wcol-parquet", "wcol-predicate"],
-  "wcol": ["wcol-data", "wcol-exec", "wcol-parquet", "wcol-plan", "wcol-remote"],
+  "wcol-host": ["wcol-data", "wcol-exec", "wcol-plan", "wcol-remote"],
+  "wcol": ["wcol-data", "wcol-exec", "wcol-host", "wcol-parquet", "wcol-plan", "wcol-remote"],
   "wcol-node-wasm": ["wcol-exec"],
   "wcol-coordinator-wasm": ["wcol-exec", "wcol-plan"],
-  "wcol-nodejs": ["wcol", "wcol-data", "wcol-exec", "wcol-plan"],
-  "wcol-python": ["wcol", "wcol-data"],
-  "wcol-reducer-server": ["wcol", "wcol-data", "wcol-exec"],
+  "wcol-nodejs": ["wcol", "wcol-data", "wcol-exec", "wcol-host", "wcol-plan"],
+  "wcol-python": ["wcol", "wcol-data", "wcol-host"],
+  "wcol-reducer-server": ["wcol-data", "wcol-exec", "wcol-host"],
 };
 
 /**

@@ -11,7 +11,7 @@ workspace = true
 
 [dependencies]
 # The native host: the reducer runs on its executor as a task alone.
-wcol = { path = "../wcol", default-features = false }
+wcol-host = { path = "../wcol-host" }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec" }
 httparse = "1"

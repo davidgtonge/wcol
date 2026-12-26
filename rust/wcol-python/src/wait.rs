@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use pyo3::prelude::*;
-use wcol::alloc_track;
+use wcol_host::alloc_track;
 
 /// How long a thread waits before it looks for a signal again.
 const LOOK: Duration = Duration::from_millis(50);

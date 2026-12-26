@@ -234,22 +234,24 @@ pub fn snapshot() -> MemorySnapshot {
     }
 }
 
-/// Give up transparent huge pages under a small budget, so that the budget bounds what the OS
-/// charges the process (`docs/native-host.md` section 6). Called once a binary has read its
-/// arguments, before it starts a thread; processes it starts keep the setting.
+/// Give up transparent huge pages where they cost more than they give: under a small budget,
+/// and on a machine that cannot supply them. Called once a binary has read its arguments,
+/// before it starts a thread; processes it starts keep the setting.
 ///
 /// On Linux mimalloc's arenas take huge pages (under THP `always`, or `madvise`, which it asks
 /// for): a span touched anywhere in a 2 MiB page faults in all of it, and memory freed inside
-/// one stays resident until the kernel splits it. No reservation counts those bytes. On full
-/// hits with four workers they were 100 to 200 MiB past the live heap, and under a cgroup's
-/// 256 MiB limit at a 192 MiB budget the cgroup stopped fifteen queries. Without huge pages a
-/// query's anonymous memory stays within 25 MiB of what the host reserved. They are worth 3 to
-/// 8% on the hash-heavy queries, though, so with no budget or one of [`HUGE_PAGES_FROM`] or
-/// more, of which those bytes are a twentieth at most, the process keeps them.
+/// one stays resident until the kernel splits it. No reservation counts those bytes
+/// (`docs/native-host.md` section 6). On full hits with four workers they were 100 to 200 MiB
+/// past the live heap, and under a cgroup's 256 MiB limit at a 192 MiB budget the cgroup
+/// stopped fifteen queries. Without huge pages a query's anonymous memory stays within 25 MiB
+/// of what the host reserved. They are worth 3 to 8% on the hash-heavy queries, though, so
+/// with no budget or one of [`HUGE_PAGES_FROM`] or more, of which those bytes are a twentieth
+/// at most, the process keeps them, unless its faults would stall for them
+/// (`compaction_fails`).
 #[cfg(feature = "native")]
-pub fn fit_pages_to_budget(budget: Option<u64>) {
+pub fn fit_pages(budget: Option<u64>) {
     #[cfg(target_os = "linux")]
-    if budget.is_some_and(|budget| budget < HUGE_PAGES_FROM) {
+    if budget.is_some_and(|budget| budget < HUGE_PAGES_FROM) || huge_pages_stall() {
         // SAFETY: `PR_SET_THP_DISABLE` only sets a flag on this process's memory.
         unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
     }
@@ -257,8 +259,34 @@ pub fn fit_pages_to_budget(budget: Option<u64>) {
     let _ = budget; // Only Linux has transparent huge pages.
 }
 
+/// Whether the kernel's counts say this machine cannot make huge pages. A machine that does
+/// not publish them keeps its huge pages.
+#[cfg(all(feature = "native", target_os = "linux"))]
+fn huge_pages_stall() -> bool {
+    std::fs::read_to_string("/proc/vmstat").is_ok_and(|counts| compaction_fails(&counts))
+}
+
+/// Whether, by `/proc/vmstat`'s counts since boot, nearly every fault that stopped to make a
+/// huge page failed: more than [`FAILS_A_SUCCESS`] failures a success, and more than a
+/// thousand in all.
+///
+/// A fault in memory that asked for huge pages takes a free one, and with none free stops to
+/// make one, moving other pages aside (compaction). On a fresh machine that is quick and
+/// succeeds. Where memory is fragmented it fails, each try costing milliseconds, and the fault
+/// gets a small page after all. The bench box, 55 days up, had failed 7.58 million of 7.79
+/// million tries: Q18 on twelve threads spent 43 s of CPU in the kernel against 24 s in the
+/// engine for 0.5 GiB of huge pages in 6.3, and 7 s without them.
+#[cfg(all(feature = "native", any(test, target_os = "linux")))]
+fn compaction_fails(vmstat: &str) -> bool {
+    let count = |name: &str| {
+        let value = |line: &str| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok();
+        vmstat.lines().find_map(value).unwrap_or(0_u64)
+    };
+    count("compact_fail") > FAILS_A_SUCCESS * count("compact_success").max(128)
+}
+
 /// Have mimalloc give the OS back pages as they are freed, under a small budget, for an export.
-/// Called where [`fit_pages_to_budget`] is.
+/// Called where [`fit_pages`] is.
 ///
 /// mimalloc keeps freed pages a second for its next allocations. An export frees batches and
 /// pages all the time, so however small its budget it holds 50 to 130 MB of them: converting 105
@@ -302,6 +330,11 @@ pub fn init_thread() {
 #[cfg(feature = "native")]
 pub const HUGE_PAGES_FROM: u64 = 4 << 30;
 
+/// Failed tries at making a huge page for each one that succeeded, past which a machine is
+/// taken not to supply them.
+#[cfg(all(feature = "native", any(test, target_os = "linux")))]
+const FAILS_A_SUCCESS: u64 = 8;
+
 /// The smallest budget at which an export lets mimalloc keep freed pages.
 #[cfg(feature = "native")]
 const KEEP_FREED_FROM: u64 = 256 << 20;
@@ -317,5 +350,24 @@ mod tests {
         // SAFETY: any thread may read an option.
         let delay = unsafe { libmimalloc_sys::mi_option_get(super::PURGE_DELAY) };
         assert_eq!(delay, 1000);
+    }
+
+    #[test]
+    fn huge_pages_go_only_where_nearly_every_try_at_making_one_failed() {
+        let counts = |fail: u64, success: u64| {
+            let stall = fail + success;
+            format!("compact_stall {stall}\ncompact_fail {fail}\ncompact_success {success}\n")
+        };
+        // The bench box, 55 days up.
+        assert!(super::compaction_fails(&counts(7_579_360, 212_827)));
+        // A fresh machine has tried nothing, and a healthy one makes most of what it tries.
+        assert!(!super::compaction_fails(&counts(0, 0)));
+        assert!(!super::compaction_fails(&counts(2_000, 1_000)));
+        assert!(!super::compaction_fails(&counts(8_000, 1_000)));
+        // A thousand failures are too few to judge a machine by.
+        assert!(!super::compaction_fails(&counts(1_024, 0)));
+        assert!(super::compaction_fails(&counts(1_025, 0)));
+        // A kernel built without compaction counts nothing.
+        assert!(!super::compaction_fails("compact_failures 9000\n"));
     }
 }

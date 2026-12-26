@@ -720,7 +720,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - on full hits within 4 GiB, by 14–54% on Q4, Q8, Q9, Q13 and Q16: Q4 from 1.16 to
     1.78 GiB, Q16 from 2.44 to 3.06 GiB, against engine peaks of 1.33 and 2.55 GiB.
 - **Under a budget below 4 GiB the process takes no huge pages** (2026-12-20,
-  `alloc_track::fit_pages_to_budget`, once a native binary has read its arguments), so that
+  `alloc_track::fit_pages`, once a native binary has read its arguments), so that
   what the OS charges it is its budget and a small fixed overhead. On Linux mimalloc's arenas
   take transparent huge pages: a span touched anywhere in a 2 MiB page faults in all of it,
   and memory freed inside one stays resident until the kernel splits it. No reservation counts
@@ -744,6 +744,34 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   (`purge_delay` 0) saved another 10 to 20 MiB but cost 1.41x over those nine queries, 1.6 to
   1.8x on the short ones, which fault their pages in again every run; CI's bench, with both,
   went from 0.63 to 0.80 of DuckDB's time on arm64.
+- **On a machine that cannot make huge pages the process takes none, at any budget**
+  (2026-12-26, `alloc_track::fit_pages`, which holds the rule above too). mimalloc asks the
+  kernel for huge pages, and under the kernel's default `defrag` setting a fault in memory that
+  asked takes a free huge page or, with none free, stops to make one by moving other pages
+  aside (compaction). On a fresh machine that is quick. Where memory is fragmented it fails
+  after milliseconds of scanning, and the fault gets a small page after all. The bench box, 55
+  days up, had failed 7.58 million of its 7.79 million tries since boot, and of 20 GiB free had
+  12 MiB in blocks the size of a huge page. On it, with a 24 GiB budget and twelve threads:
+  - Q18 spent 43 s of CPU in the kernel against 24 s in the engine, 91% of the kernel's in
+    page faults and 65% compacting, for 0.5 GiB of huge pages in the 6.3 GiB it held. With
+    huge pages off the kernel took 7 s. (One sampled run each on a busy box; the proportions
+    are what count.)
+  - Three interleaved rounds, also on a busy box, at a moment with about 3 GiB in such
+    blocks: Q18 from 12.4 to 8.9 s and Q32 from 11.6 to 8.9 s, their kernel CPU from 26 and
+    24 s to 6; Q13 and Q16 0.79 and 0.87 of their time; Q4, Q8, Q20 and Q33 within the
+    noise, the huge pages they would have had free costing them 0.4 to 1.0 s more kernel CPU.
+
+  So a native binary that keeps huge pages by its budget reads the kernel's counts once
+  (`/proc/vmstat`, 60 µs) and gives them up where failed tries outnumber successes eight to
+  one, over a thousand at least. A machine with no such record keeps them, and they are worth
+  it there: on a fresh c7a.4xlarge they were worth 10 to 19% on five queries even with the
+  page cache full, compaction costing 0.3 to 0.6 s a query (PR 106's run).
+
+  Two limits. The counts are since boot, so a machine that fragmented once goes without huge
+  pages until it restarts. And where the kernel hands out huge pages unasked (THP `always`),
+  the process gives up those too, which it would have had without a stall while they lasted;
+  keeping them means telling mimalloc not to ask rather than turning them off, and un-asking
+  for the first GiB it reserved before `main`.
 - **An export under a budget below 256 MiB gives freed pages back at once** (2026-12-23,
   `alloc_track::free_at_once`). It frees batches and encoded pages all the time, so mimalloc's
   second of kept pages holds 50 to 130 MB of them however small the budget. Converting 105

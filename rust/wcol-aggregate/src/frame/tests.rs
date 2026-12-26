@@ -282,6 +282,27 @@ fn every_truncation_and_extension_is_a_length_error() {
     assert_eq!(open(&longer, &s, Origin::Outside), Err(DecodeError::Length));
 }
 
+/// A count the payload has no room for is a wrong length whatever it is: also one that would
+/// overflow a length summed from it where `usize` is 32 bits, as the Wasm unit tests run this.
+#[test]
+fn a_count_past_the_payload_is_a_length_error() {
+    let s = schema();
+    let payload = encoded(&s, groups(6).all());
+    for (at, flags) in [32, 36, 40].into_iter().flat_map(|at| [(at, 0), (at, RAW)]) {
+        for count in [u32::MAX, 1 << 31, 1 << 29, payload.len() as u32 + 1] {
+            let p = edited(&payload, |p| {
+                p[5] = flags;
+                p[at..at + 4].copy_from_slice(&count.to_le_bytes());
+            });
+            assert_eq!(
+                open(&p, &s, Origin::Outside),
+                Err(DecodeError::Length),
+                "count {count} at {at}, flags {flags}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_frame_of_another_schema_is_rejected() {
     let s = schema();

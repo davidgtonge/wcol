@@ -324,7 +324,8 @@ mod tests {
             classed(FooterError::Trailer.into()),
             (
                 ErrorClass::BadInput,
-                "Parquet footer: the file does not end in a footer's length and PAR1".into()
+                "Parquet footer: the file does not end in PAR1 after a footer length that fits the file"
+                    .into()
             )
         );
     }
@@ -340,15 +341,16 @@ mod tests {
             ),
             (
                 FooterError::RowGroup(2),
-                "row group 2 lacks its row count, or one chunk for each column",
+                "row group 2 lacks a row count of zero or more, or exactly one chunk for each \
+                 column in the schema's order",
             ),
             (
                 FooterError::Chunk {
                     row_group: 1,
                     column: 3,
                 },
-                "the chunk of column 3 in row group 1 lies outside the file's data, lacks a \
-                 codec or a data page, or is not of its column's type",
+                "the chunk of column 3 in row group 1 has an offset, size, codec or type that is \
+                 missing or wrong, or lies outside the file's data",
             ),
             (
                 FooterError::Rows,

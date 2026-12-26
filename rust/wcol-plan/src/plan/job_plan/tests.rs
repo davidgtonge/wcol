@@ -224,3 +224,21 @@ fn a_row_cap_bounds_the_answers_root_and_no_subquerys() {
     let fetches = root_fetches(&listed);
     assert!(!fetches.is_empty() && fetches.iter().all(|&fetch| fetch > Some(3)));
 }
+
+/// One footer of 16 bytes that are no Thrift, as a host lists footers: their count, then each
+/// one's file size and bytes.
+#[test]
+fn a_damaged_footer_is_named_once() {
+    let mut request = 1u32.to_le_bytes().to_vec();
+    request.extend(1024u64.to_le_bytes());
+    request.extend(16u32.to_le_bytes());
+    request.extend([0xff; 16]);
+    let listed = take_footers(&mut &request[..]).unwrap_err();
+    let concat = concat_program_wire(&request).unwrap_err();
+    for why in [listed, concat] {
+        assert_eq!(why.class(), ErrorClass::BadInput);
+        let why = why.to_string();
+        assert!(why.starts_with("Parquet footer: its Thrift"), "{why}");
+        assert_eq!(why.matches("ooter: ").count(), 1, "{why}");
+    }
+}

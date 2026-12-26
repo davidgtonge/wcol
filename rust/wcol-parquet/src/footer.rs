@@ -35,11 +35,12 @@ pub enum FooterError {
     /// length, a name is not UTF-8, a logical type is no
     /// member of its union, or the leaves' paths outgrow the metadata ([`path_budget`]).
     Schema,
-    /// A row group without exactly one chunk per column, in schema order, or without a row
-    /// count.
+    /// A row group without exactly one chunk per column, in schema order (too few, too many or
+    /// out of order), or whose row count is missing or negative.
     RowGroup(usize),
-    /// A column chunk outside the file's data, without a codec or data page, or whose physical
-    /// type differs from its column's.
+    /// A column chunk outside the file's data; whose data page offset, compressed size or
+    /// uncompressed size is missing or negative; without a codec; whose dictionary page leaves no
+    /// room for a data page; or whose physical type is missing or differs from its column's.
     Chunk { row_group: usize, column: usize },
     /// The file's rows differ from the sum of its row groups' rows.
     Rows,
@@ -51,17 +52,20 @@ pub enum FooterError {
 impl std::fmt::Display for FooterError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Trailer => f.write_str("the file does not end in a footer's length and PAR1"),
+            Self::Trailer => {
+                f.write_str("the file does not end in PAR1 after a footer length that fits the file")
+            }
             Self::Thrift(err) => write!(f, "its Thrift is not well-formed: {err}"),
             Self::Schema => f.write_str("the schema is missing or not one WCOL can read"),
             Self::RowGroup(row_group) => write!(
                 f,
-                "row group {row_group} lacks its row count, or one chunk for each column"
+                "row group {row_group} lacks a row count of zero or more, or exactly one chunk for \
+                 each column in the schema's order"
             ),
             Self::Chunk { row_group, column } => write!(
                 f,
-                "the chunk of column {column} in row group {row_group} lies outside the file's \
-                 data, lacks a codec or a data page, or is not of its column's type"
+                "the chunk of column {column} in row group {row_group} has an offset, size, codec \
+                 or type that is missing or wrong, or lies outside the file's data"
             ),
             Self::Rows => f.write_str("the file's rows are not the sum of its row groups' rows"),
             Self::ExternalFile => f.write_str("column chunks are stored in another file"),

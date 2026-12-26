@@ -3,6 +3,8 @@
 
 pub mod wire;
 
+use crate::program::codec::take;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct KMeansConfig {
     pub clusters: usize,
@@ -272,10 +274,7 @@ impl KMeansKernel {
         if count != self.config.clusters * self.config.dimensions || bytes.len() != 9 + count * 8 {
             return Err(KMeansError::InvalidWire);
         }
-        let centroids = bytes[9..]
-            .chunks_exact(8)
-            .map(|chunk| f64::from_le_bytes(chunk.try_into().unwrap()))
-            .collect();
+        let centroids = floats(&bytes[9..]);
         self.initial_state(centroids)
     }
 
@@ -294,35 +293,25 @@ impl KMeansKernel {
     }
 
     pub fn decode_partial(&self, bytes: &[u8]) -> Result<KMeansPartial, KMeansError> {
-        if bytes.len() < 20 || &bytes[..4] != b"WIT1" || bytes[4] != 2 {
+        let mut body = bytes;
+        let Some((sums, counts, inertia)) = partial_header(&mut body) else {
             return Err(KMeansError::InvalidWire);
-        }
-        let sums = u32::from_le_bytes(bytes[5..9].try_into().unwrap()) as usize;
-        let counts = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
+        };
         if sums != self.config.clusters * self.config.dimensions
             || counts != self.config.clusters
-            || bytes.len() != 21 + sums * 8 + counts * 8
+            || body.len() != sums * 8 + counts * 8
         {
             return Err(KMeansError::InvalidWire);
         }
-        let inertia = f64::from_le_bytes(bytes[13..21].try_into().unwrap());
-        let mut at = 21;
-        let read_f64s = |at: &mut usize, n: usize| {
-            let values = bytes[*at..*at + n * 8]
-                .chunks_exact(8)
-                .map(|chunk| f64::from_le_bytes(chunk.try_into().unwrap()))
-                .collect::<Vec<_>>();
-            *at += n * 8;
-            values
-        };
-        let sum_values = read_f64s(&mut at, sums);
-        let count_values = bytes[at..]
-            .chunks_exact(8)
-            .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
-            .collect();
+        let (sum_values, count_values) = body.split_at(sums * 8);
+        let (count_values, _) = count_values.as_chunks();
         let partial = KMeansPartial {
-            sums: sum_values,
-            counts: count_values,
+            sums: floats(sum_values),
+            counts: count_values
+                .iter()
+                .copied()
+                .map(u64::from_le_bytes)
+                .collect(),
             inertia,
         };
         self.validate_partial(&partial)?;
@@ -439,6 +428,23 @@ fn wire_header(kind: u8, count: usize) -> Result<Vec<u8>, KMeansError> {
     Ok(out)
 }
 
+/// A partial's header, which `body` moves past: how many sums and counts follow it, and the
+/// inertia.
+fn partial_header(body: &mut &[u8]) -> Option<(usize, usize, f64)> {
+    *body = body.strip_prefix(b"WIT1\x02")?;
+    Some((
+        u32::from_le_bytes(take(body)?) as usize,
+        u32::from_le_bytes(take(body)?) as usize,
+        f64::from_le_bytes(take(body)?),
+    ))
+}
+
+/// The little-endian `f64`s that `bytes` holds.
+fn floats(bytes: &[u8]) -> Vec<f64> {
+    let (words, _) = bytes.as_chunks();
+    words.iter().copied().map(f64::from_le_bytes).collect()
+}
+
 fn read_wire_header(bytes: &[u8], kind: u8) -> Result<usize, KMeansError> {
     if bytes.len() < 9 || &bytes[..4] != b"WIT1" || bytes[4] != kind {
         return Err(KMeansError::InvalidWire);
@@ -516,6 +522,17 @@ mod tests {
             Err(KMeansError::InvalidMatrix)
         );
         assert_eq!(kernel.decode_state(b"bad"), Err(KMeansError::InvalidWire));
+        let partial = KMeansPartial {
+            sums: vec![1.0; 4],
+            counts: vec![1; 2],
+            inertia: 0.0,
+        };
+        let wire = kernel.encode_partial(&partial).unwrap();
+        assert_eq!(kernel.decode_partial(&wire), Ok(partial));
+        let cut_or_long = (0..wire.len()).map(|end| wire[..end].to_vec());
+        for wire in cut_or_long.chain([[&wire[..], &[0]].concat()]) {
+            assert_eq!(kernel.decode_partial(&wire), Err(KMeansError::InvalidWire));
+        }
     }
 
     #[test]

@@ -8,8 +8,10 @@
 //! handle pointer is null or live (not yet closed), and the host is single-threaded and never
 //! calls in re-entrantly.
 
-// The shared contract above covers each `unsafe extern "C"` export.
-#![allow(clippy::missing_safety_doc)]
+#![expect(
+    clippy::missing_safety_doc,
+    reason = "the shared contract above covers each `unsafe extern \"C\"` export"
+)]
 
 use super::memory::{bytes_at, clear_last_error, fail, FfiSymbol};
 use std::cell::RefCell;

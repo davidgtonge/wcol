@@ -1,6 +1,6 @@
 # Crate map
 
-The Rust workspace is `rust/`, with fifteen crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
+The Rust workspace is `rust/`, with sixteen crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
 
 How the crates came to be laid out this way is in the [record of the migration](diary/records/crate-layout-migration.md).
 

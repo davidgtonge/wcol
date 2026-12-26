@@ -218,11 +218,9 @@ pub fn aggregate_error(error: AggError) -> WcolError {
             ErrorClass::BadInput,
             "a SUM, or an integer computed from the aggregates, does not fit in 128 bits".into(),
         ),
-        AggError::Unproven => (
-            ErrorClass::BadInput,
-            "a value it groups by is NULL, or wider, where the file says no value is".into(),
-        ),
-        AggError::Mismatch | AggError::Full => {
+        // `Unproven`: a REQUIRED column's aggregate that does not count every row. Such a column
+        // has no way to say NULL in its file, so the plan or the engine is wrong.
+        AggError::Unproven | AggError::Mismatch | AggError::Full => {
             (ErrorClass::Bug, format!("an aggregate failed: {error:?}"))
         }
     };

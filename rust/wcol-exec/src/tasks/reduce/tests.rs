@@ -543,6 +543,8 @@ fn a_reducer_failure_takes_its_class_from_where_it_started() {
         class(Error::Aggregate(AggError::Overflow)),
         ErrorClass::BadInput
     );
+    // A column that is REQUIRED has no NULL in any file, so one that lacks a value is WCOL's.
+    assert_eq!(class(Error::Aggregate(AggError::Unproven)), ErrorClass::Bug);
     assert_eq!(class(Error::Internal("broken")), ErrorClass::Bug);
 }
 

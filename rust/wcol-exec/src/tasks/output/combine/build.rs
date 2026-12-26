@@ -14,7 +14,7 @@ use wcol_aggregate::agg::{canonical, KeptRows};
 use wcol_aggregate::pack::{Fixed, Packing};
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::Fold;
-use wcol_data::error::WcolError;
+use wcol_data::error::{ErrorClass, WcolError};
 use wcol_data::{utf8_span, Entry, EntryKind, FloatValues, IntValues, WcolColumn};
 
 use super::{words, Columns};
@@ -23,19 +23,26 @@ use crate::program::aggregates::text_hash;
 /// Why a segment's new keys were not written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Fault {
-    /// A value past its part's proven width, or NULL where the plan proved none: a broken
-    /// proof.
-    Unproven,
+    /// A NULL in a part whose column the plan took to have none.
+    Null,
+    /// A value past its part's proven width, its column's type's.
+    Wide,
     /// Key part `p`'s column holds values of another type than the part.
     Type(usize),
 }
 
+/// The plan takes a column to have no NULL from its file's statistics, so one is the file's fault
+/// unless the plan is wrong of a column it made, which looks the same from here: the text says
+/// both. No file's value is wider than its type, as it is read.
 impl From<Fault> for WcolError {
     fn from(fault: Fault) -> Self {
         match fault {
-            Fault::Unproven => "a value in a key breaks what the plan proved of its column: it is \
-                                NULL, or wider than any the file says it has"
-                .into(),
+            Fault::Null => WcolError::new(
+                ErrorClass::BadInput,
+                "a column it groups by holds a NULL, and its file's statistics count none: they \
+                 are wrong, or WCOL's plan is",
+            ),
+            Fault::Wide => "a value in a key is wider than its column's type".into(),
             Fault::Type(p) => {
                 format!("key part {p}'s column holds values of another type than the plan's").into()
             }
@@ -299,14 +306,14 @@ fn write_packed(
     keys: &mut [u8],
 ) -> Result<(), Fault> {
     let keys = &mut keys[..s.heads.len() * fixed.key_len()];
-    let mut fits = true;
+    let (mut nulls_fit, mut fits) = (true, true);
     for (segment, (_, parts)) in schema.segments().into_iter().enumerate() {
         if parts.is_empty() {
             continue;
         }
         mask_words(columns, parts.clone(), s.heads, s.words);
         fold_words(s.folds, s.words);
-        fits &= fixed.put_column(fixed.mask_field(segment), s.words, keys);
+        nulls_fit &= fixed.put_column(fixed.mask_field(segment), s.words, keys);
         for (i, p) in parts.enumerate() {
             let float = schema.float_keys() >> p & 1 == 1;
             gather(columns.key(p), p, float, text, s.heads, s.words)?;
@@ -314,9 +321,10 @@ fn write_packed(
             fits &= fixed.put_column(fixed.part_field(segment, i), s.words, keys);
         }
     }
-    match fits {
-        true => Ok(()),
-        false => Err(Fault::Unproven),
+    match (nulls_fit, fits) {
+        (true, true) => Ok(()),
+        (false, _) => Err(Fault::Null),
+        (true, false) => Err(Fault::Wide),
     }
 }
 

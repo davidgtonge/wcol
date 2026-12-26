@@ -16,7 +16,7 @@ import { movedSink, runThread, type ThreadMethods } from "../src/browser/thread.
 import { canRunThreads, type OpenThread } from "../src/browser/threads.ts";
 import { classOf, isSecondary, WcolError } from "../src/runtime/error-class.ts";
 import { createBoundedBytePipe } from "../src/runtime/host/ports/rpc.ts";
-import { querySpill } from "../src/browser/spill.ts";
+import { hasPrivateStorage, openSpillFile, querySpill } from "../src/browser/spill.ts";
 import { blobSource, footerCache, urlSource } from "../src/browser/source.ts";
 import type { QuerySource } from "../src/runtime/coordinator/job-flow.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
@@ -445,6 +445,37 @@ test("a query that cannot open a spill file fails with why, of groups and of a j
     const run = (openSpill: (() => Promise<never>) | null) => runBrowserQuery({ ...HOST, limits: { memoryBytes }, request, source, openSpill });
     await assert.rejects(run(broken), /the disk is full/, sql);
     await assert.rejects(run(null), (error) => /needs more than its memory, and this page has no private storage/.test(String(error)) && classOf(error) === "refused", sql);
+  }
+});
+
+test("private storage is what a spill file opens in", async (t) => {
+  const files = new Set<string>();
+  const directory = (createSyncAccessHandle: () => Promise<object>) => ({
+    getDirectoryHandle: async () => directory(createSyncAccessHandle),
+    getFileHandle: async (name: string) => {
+      files.add(name);
+      return { createSyncAccessHandle };
+    },
+    removeEntry: async (name: string) => void files.delete(name),
+  });
+  const refuses = async () => {
+    throw new Error("no access handle here");
+  };
+  const pages: [what: string, storage: object, has: boolean][] = [
+    ["no storage", {}, false],
+    ["a directory refused", { getDirectory: refuses }, false],
+    ["a directory whose files do not open", { getDirectory: async () => directory(refuses) }, false],
+    ["one whose files open", { getDirectory: async () => directory(async () => ({ close() {} })) }, true],
+  ];
+  const own = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  t.after(() => own && Object.defineProperty(globalThis, "navigator", own));
+  for (const [what, storage, has] of pages) {
+    const locks = { request: async (_name: string, held: () => Promise<unknown>) => held() };
+    Object.defineProperty(globalThis, "navigator", { value: { storage, locks }, configurable: true });
+    assert.equal(await hasPrivateStorage(), has, what);
+    assert.equal(files.size, 0, `${what} is left a file`);
+    // A thread opens its own, and is told why it cannot.
+    if (!has) await assert.rejects(openSpillFile(), (error) => /no private storage/.test(String(error)) && classOf(error) === "refused", what);
   }
 });
 

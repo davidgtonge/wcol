@@ -210,7 +210,8 @@ fn error_class(error: Error) -> ErrorClass {
             Problem::PageTooLarge(_)
             | Problem::DictionaryTooLarge { .. }
             | Problem::HeaderTooLarge
-            | Problem::ValueTooLong => ErrorClass::Refused,
+            | Problem::ValueTooLong
+            | Problem::Malformed(wcol_parquet::Malformed::Encoding(_)) => ErrorClass::Refused,
             Problem::Malformed(_)
             | Problem::UndeclaredIds
             | Problem::Rows

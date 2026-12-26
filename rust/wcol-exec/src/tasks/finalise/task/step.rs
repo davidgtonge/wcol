@@ -41,7 +41,7 @@ impl FinaliseTask {
             // Room for the groups its values hold comes first: the reducer's frame waits
             // until it is granted.
             Input::Merge(m) if m.growth().is_some() => return Ok(FinaliseAction::Host),
-            Input::Merge(m) if !m.reduce.finished => {
+            Input::Merge(m) if !m.reduce.finished() => {
                 // The finaliser reads each frame's groups where the reducer staged them.
                 let (values, room) = (&mut m.values, &mut m.room);
                 let keep = |frame: &mut OutputFrame| match frame.groups() {

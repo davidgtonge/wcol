@@ -8,7 +8,7 @@ use super::StreamPoolSession;
 use crate::tasks::finalise::Input;
 use crate::tasks::reduce::ReduceTask;
 use crate::tasks::row_spill::RowSpill;
-use crate::transport::spill::{SPILL_OP_GROW, SPILL_OP_RUN_READ};
+use crate::transport::spill::SPILL_OP_GROW;
 
 /// Where what a task waits on its host for lies. A growth comes before a run operation, in
 /// every task that may wait on both.
@@ -95,7 +95,7 @@ impl StreamPoolSession {
     /// of any size, the pending write where it lies in the reducer's or the rows' own block.
     pub fn spill_run_upload_body(&self) -> &[u8] {
         match self.driver.wait() {
-            Some(Wait::Reducer(task)) => task.spill.part(task.reducer.pending_write()),
+            Some(Wait::Reducer(task)) => task.upload(),
             Some(Wait::Rows(rows)) => rows.upload(),
             Some(Wait::Grow(_)) | None => &[],
         }
@@ -104,24 +104,15 @@ impl StreamPoolSession {
     /// Where the host writes the pending run read. That is the rows' own block, or the reducer's
     /// merge block, which its pending read action names again when polled.
     pub fn spill_run_read_slot(&mut self, len: usize) -> WcolResult<*mut u8> {
-        let task = match self.driver.reads() {
+        let into = match self.driver.reads() {
             Some(Reads::Rows(into)) => {
                 let into = into.filter(|into| into.len() == len);
-                let none = "run read slot does not match a pending read";
-                return Ok(into.ok_or_else(|| WcolError::from(none))?.as_mut_ptr());
+                into.ok_or_else(|| WcolError::from("run read slot does not match a pending read"))?
             }
-            Some(Reads::Reducer(task)) => task,
+            Some(Reads::Reducer(task)) => task.read_into(len)?,
             None => return Err(WcolError::from("spill on a session that does not spill")),
         };
-        if task.spill.op_code() != SPILL_OP_RUN_READ {
-            return Err(WcolError::from("run read slot with no pending run read"));
-        }
-        match wcol_aggregate::step(&mut task.reducer, wcol_aggregate::Event::Poll) {
-            wcol_aggregate::Action::Read { buf, .. } if buf.len() == len => Ok(buf.as_mut_ptr()),
-            _ => Err(WcolError::from(
-                "run read slot does not match the pending read",
-            )),
-        }
+        Ok(into.as_mut_ptr())
     }
 
     /// The host ran the waiting op: a reducer's spill op or growth, or those of a task that

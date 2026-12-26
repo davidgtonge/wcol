@@ -156,7 +156,7 @@ impl Driver {
     pub(super) fn is_finished(&self) -> bool {
         match self {
             // The reducer finishes only once its last output is in the slot.
-            Driver::Reduce(task) => task.finished,
+            Driver::Reduce(task) => task.finished(),
             Driver::Finalise(f) => f.finished(),
             Driver::Scan(scan) => scan.finished,
             Driver::PageCopy(copy) => copy.finished,

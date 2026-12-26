@@ -21,14 +21,14 @@ pub use wcol_aggregate::{Config, ConfigError};
 
 use wcol_aggregate::agg::AggError;
 use wcol_aggregate::stream::StreamError;
-use wcol_aggregate::{Event, Op, Reducer};
+use wcol_aggregate::{Action, Event, Op, Reducer};
 
 use crate::program::stream_program::{plan_header, PlanCursor, OP_HASH_REDUCER};
 use crate::tasks::reduce::program::{
     decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram, SpillTarget,
 };
 use crate::transport::runs::{Next, Spill};
-use crate::transport::spill::{reducer_spill_session, RunParts};
+use crate::transport::spill::{reducer_spill_session, RunParts, SPILL_OP_RUN_READ};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 /// The reducer's program: `OP_HASH_REDUCER` and its [`HashReducerProgram`].
@@ -50,7 +50,7 @@ pub(crate) struct ReduceTask {
     waiting: Option<Op>,
     /// Bytes of the pending `Write` already moved.
     moved: usize,
-    pub(crate) finished: bool,
+    finished: bool,
     /// `NeedInput` polls that found no full slot: the reducer was scheduled without work.
     pub(crate) wait_polls: u64,
     /// Nanoseconds of those empty polls.
@@ -69,6 +69,32 @@ const _: () = {
 };
 
 impl ReduceTask {
+    /// Whether its last frame has gone ([`ReduceAction::Finished`]).
+    #[inline]
+    pub(crate) fn finished(&self) -> bool {
+        self.finished
+    }
+
+    /// The part its spill's waiting put uploads ([`Spill::part`]): the pending write where it
+    /// lies in the reducer's block, on a host that takes parts of any size.
+    pub(crate) fn upload(&self) -> &[u8] {
+        self.spill.part(self.reducer.pending_write())
+    }
+
+    /// Where its host writes the `len` bytes of the run read its spill waits on: the
+    /// reducer's merge block, which its pending read names again when polled.
+    pub(crate) fn read_into(&mut self, len: usize) -> WcolResult<&mut [u8]> {
+        if self.spill.op_code() != SPILL_OP_RUN_READ {
+            return Err(WcolError::from("run read slot with no pending run read"));
+        }
+        match wcol_aggregate::step(&mut self.reducer, Event::Poll) {
+            Action::Read { buf, .. } if buf.len() == len => Ok(buf),
+            _ => Err(WcolError::from(
+                "run read slot does not match the pending read",
+            )),
+        }
+    }
+
     /// The host has run the spill's operation: answer the reducer operation waiting on it.
     pub(crate) fn complete_spill(&mut self, ok: bool) -> WcolResult<()> {
         let next = self.spill.complete(ok)?;

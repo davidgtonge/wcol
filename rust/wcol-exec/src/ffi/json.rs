@@ -5,8 +5,10 @@
 //! Each `(ptr, len)` pair names `len` valid bytes in Wasm memory, and the host is
 //! single-threaded and never calls in re-entrantly.
 
-// The shared contract above covers each `unsafe extern "C"` export.
-#![allow(clippy::missing_safety_doc)]
+#![expect(
+    clippy::missing_safety_doc,
+    reason = "the shared contract above covers each `unsafe extern \"C\"` export"
+)]
 
 use std::cell::RefCell;
 

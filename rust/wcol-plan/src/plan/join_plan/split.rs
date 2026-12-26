@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use crate::plan::logical::{Body, WcolLogicalPlan};
 use crate::plan::refusal::refused;
-use crate::plan::sql_parser::{JoinKind as Kind, JoinOn};
+use crate::plan::sql_parser::{JoinKind as Kind, JoinOn, UNEQUATED};
 use wcol_data::error::WcolResult;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::types::{SortTarget, Window};
@@ -157,10 +157,7 @@ pub(super) fn split(
     };
     let keys = keys(&joining, logical, on, kind);
     if keys.is_empty() {
-        return Err(refused(
-            "a JOIN but on an equality of a column of each side, or a CROSS JOIN but with one, or \
-             with a query of one row",
-        ));
+        return Err(refused(UNEQUATED));
     }
     let Placed {
         sides: [left, right],

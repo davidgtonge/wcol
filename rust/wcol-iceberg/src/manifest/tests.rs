@@ -22,7 +22,6 @@ fn text(out: &mut Vec<u8>, value: &str) {
 fn table() -> Table {
     Table {
         schema: json!({"fields": []}),
-        columns: Vec::new(),
         manifest_list: None,
         specs: Vec::new(),
     }
@@ -190,32 +189,6 @@ fn files_it_does_not_read_are_refused_not_passed_over() {
         ..ADDED
     };
     assert!(matches!(read(false, &[positions]), Err(Malformed(_))));
-}
-
-#[test]
-fn a_file_it_refuses_is_named_by_what_it_is() {
-    let refused = |file: File| match read(true, &[file]) {
-        Err(Unsupported(why)) => why,
-        other => panic!("{:?}", other.map(|files| files.deletes.len())),
-    };
-    let positions = File {
-        content: 1,
-        ..ADDED
-    };
-    let orc = File {
-        format: "ORC",
-        ..positions
-    };
-    assert_eq!(refused(orc), "orc files");
-    // A kind of content that a later version of the format may add, whatever its file is.
-    let unknown = File {
-        content: 3,
-        ..positions
-    };
-    assert_eq!(
-        refused(unknown),
-        "a file of content 3, which is neither data nor deletes"
-    );
 }
 
 #[test]

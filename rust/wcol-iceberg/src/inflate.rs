@@ -4,16 +4,7 @@ use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
 use miniz_oxide::inflate::TINFLStatus;
 
 use crate::room::Room;
-use crate::vector::crc32;
 use crate::Error::{self, Malformed};
-
-/// What inflating gave: so many bytes at the start of `out`, from so many of those deflated.
-struct Inflated {
-    written: usize,
-    read: usize,
-    /// What `out` leaves of the room.
-    left: Room,
-}
 
 /// `deflated` inflated into `out`, whose bytes later calls use again, and what `out` leaves of
 /// `room`.
@@ -22,39 +13,6 @@ pub(crate) fn inflate<'a>(
     out: &'a mut Vec<u8>,
     room: Room,
 ) -> Result<(&'a [u8], Room), Error> {
-    let Inflated { written, left, .. } = inflate_into(deflated, out, room)?;
-    Ok((&out[..written], left))
-}
-
-/// As [`inflate`], of a gzipped file's `deflated` bytes ([`gzipped`]) and the trailer after
-/// them: the CRC-32 and the length of what was gzipped. A corrupt file may inflate all the same,
-/// so what does not match them is refused.
-pub(crate) fn gunzip<'a>(
-    deflated: &[u8],
-    out: &'a mut Vec<u8>,
-    room: Room,
-) -> Result<(&'a [u8], Room), Error> {
-    let Inflated {
-        written,
-        read,
-        left,
-    } = inflate_into(deflated, out, room)?;
-    let inflated = &out[..written];
-    let trailer = deflated[read..]
-        .first_chunk::<4>()
-        .zip(deflated[read..].get(4..).and_then(<[u8]>::first_chunk::<4>));
-    let (checksum, length) = trailer.ok_or(Malformed("a gzipped file is cut short"))?;
-    let (checksum, length) = (u32::from_le_bytes(*checksum), u32::from_le_bytes(*length));
-    // The length is modulo 2^32, which no file that fits the room reaches.
-    if checksum != crc32(inflated) || usize::try_from(length) != Ok(written) {
-        return Err(Malformed(
-            "a gzipped file does not inflate to what was gzipped",
-        ));
-    }
-    Ok((inflated, left))
-}
-
-fn inflate_into(deflated: &[u8], out: &mut Vec<u8>, room: Room) -> Result<Inflated, Error> {
     let flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
     let mut state = Box::<DecompressorOxide>::default();
     let (mut read, mut written) = (0, 0);
@@ -69,11 +27,7 @@ fn inflate_into(deflated: &[u8], out: &mut Vec<u8>, room: Room) -> Result<Inflat
         match status {
             TINFLStatus::Done => {
                 let left = room.less(out.len() as u64)?;
-                return Ok(Inflated {
-                    written,
-                    read,
-                    left,
-                });
+                return Ok((&out[..written], left));
             }
             TINFLStatus::HasMoreOutput => {}
             _ => return Err(Malformed("deflated bytes that do not inflate")),

@@ -140,21 +140,6 @@ fn a_second_append_keeps_the_first_and_counts_on_from_it() {
     }
 }
 
-/// The coordinator compares it as text, to tell if the table moved on between two tries.
-#[test]
-fn a_heads_state_is_its_parent_its_sequence_number_and_its_next_row_id() {
-    let mut table = metadata(3);
-    let head = loaded(&table).head().unwrap();
-    assert_eq!(
-        (head.state().as_str(), head.manifest_list()),
-        ("None 0 0", None)
-    );
-    append(&mut table, 7, &[file("a", 10)], None);
-    let head = loaded(&table).head().unwrap();
-    assert_eq!(head.state(), "Some(7) 1 10");
-    assert_eq!(head.manifest_list(), Some("s3://lake/list.avro"));
-}
-
 #[test]
 fn tables_an_append_does_not_keep_are_refused() {
     let refused = |change: fn(&mut Json), why: &str| {

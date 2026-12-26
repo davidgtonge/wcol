@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use serde_json::Value;
-use wcol_iceberg::{manifests, Bounds, Room, Table, TableFiles};
+use wcol_iceberg::{columns, manifests, Bounds, Room, Table, TableFiles};
 
 fn read(name: &str) -> Vec<u8> {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/iceberg");
@@ -20,7 +20,7 @@ fn a_table_gives_the_columns_and_live_files_pyiceberg_does() {
     let table = Table::parse(&read("metadata.json"), &mut room).unwrap();
     let gzipped = Table::parse(&read("metadata.json.gz"), &mut room).unwrap();
     assert_eq!(gzipped, table);
-    let columns = &table.columns;
+    let columns = columns(&table.schema).unwrap();
     let names: Vec<_> = (columns.iter())
         .map(|column| (column.id, column.name.as_str()))
         .collect();
@@ -64,7 +64,7 @@ fn partitions_bound_the_columns_of_manifests_and_files() {
     let at = |path: &str| read(expected["names"][path].as_str().unwrap());
     let mut room = Room::WHOLE;
     let table = Table::parse(&read("partitioned/metadata.json"), &mut room).unwrap();
-    let columns = &table.columns;
+    let columns = columns(&table.schema).unwrap();
     let ranged: Vec<_> = columns.iter().collect();
     let list = at(table.manifest_list.as_ref().unwrap());
     let day = |day: i64| {

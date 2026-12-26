@@ -247,7 +247,7 @@ pub fn snapshot() -> MemorySnapshot {
 /// of what the host reserved. They are worth 3 to 8% on the hash-heavy queries, though, so
 /// with no budget or one of [`HUGE_PAGES_FROM`] or more, of which those bytes are a twentieth
 /// at most, the process keeps them, unless its faults would stall for them
-/// (`compaction_fails`).
+/// (`scans_in_vain`).
 #[cfg(feature = "native")]
 pub fn fit_pages(budget: Option<u64>) {
     #[cfg(target_os = "linux")]
@@ -259,30 +259,38 @@ pub fn fit_pages(budget: Option<u64>) {
     let _ = budget; // Only Linux has transparent huge pages.
 }
 
-/// Whether the kernel's counts say this machine cannot make huge pages. A machine that does
-/// not publish them keeps its huge pages.
+/// Whether the kernel's counts say that stopping to make huge pages is wasted on this machine.
+/// A machine that does not publish them keeps its huge pages.
 #[cfg(all(feature = "native", target_os = "linux"))]
 fn huge_pages_stall() -> bool {
-    std::fs::read_to_string("/proc/vmstat").is_ok_and(|counts| compaction_fails(&counts))
+    std::fs::read_to_string("/proc/vmstat").is_ok_and(|counts| scans_in_vain(&counts))
 }
 
-/// Whether, by `/proc/vmstat`'s counts since boot, nearly every fault that stopped to make a
-/// huge page failed: more than [`FAILS_A_SUCCESS`] failures a success, and more than a
-/// thousand in all.
+/// Whether, by `/proc/vmstat`'s counts since boot, this machine's faults have scanned more than
+/// [`SCANNED_A_HUGE_PAGE`] pages for each huge page they made, counting 128 made at least, so
+/// that a machine's first tries do not decide.
 ///
 /// A fault in memory that asked for huge pages takes a free one, and with none free stops to
-/// make one, moving other pages aside (compaction). On a fresh machine that is quick and
-/// succeeds. Where memory is fragmented it fails, each try costing milliseconds, and the fault
-/// gets a small page after all. The bench box, 55 days up, had failed 7.58 million of 7.79
-/// million tries: Q18 on twelve threads spent 43 s of CPU in the kernel against 24 s in the
-/// engine for 0.5 GiB of huge pages in 6.3, and 7 s without them.
+/// make one: the kernel scans for pages to move aside (compaction). How often that fails says
+/// little. On a fresh machine full of file cache eight to twenty-five tries fail for each that
+/// succeeds, each after a few hundred pages, and the fault gets its huge page all the same
+/// once the kernel has dropped cache: CI's runners scanned 10 thousand pages a huge page made
+/// at most, and without huge pages their largest group-bys were 15 to 40% slower. Where memory
+/// is fragmented a try scans tens of thousands of pages and still fails. The bench box, 56
+/// days up, had scanned 1.27 million a huge page made: Q18 on twelve threads spent 43 s of CPU
+/// in the kernel against 24 s in the engine, and 7 s without huge pages.
 #[cfg(all(feature = "native", any(test, target_os = "linux")))]
-fn compaction_fails(vmstat: &str) -> bool {
+fn scans_in_vain(vmstat: &str) -> bool {
     let count = |name: &str| {
         let value = |line: &str| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok();
         vmstat.lines().find_map(value).unwrap_or(0_u64)
     };
-    count("compact_fail") > FAILS_A_SUCCESS * count("compact_success").max(128)
+    let scanned = count("compact_migrate_scanned") + count("compact_free_scanned");
+    // The totals count the kernel's background compaction too, which no fault waits for.
+    let in_background =
+        count("compact_daemon_migrate_scanned") + count("compact_daemon_free_scanned");
+    let made = count("compact_success").max(128);
+    scanned.saturating_sub(in_background) > SCANNED_A_HUGE_PAGE * made
 }
 
 /// Have mimalloc give the OS back pages as they are freed, under a small budget, for an export.
@@ -330,10 +338,11 @@ pub fn init_thread() {
 #[cfg(feature = "native")]
 pub const HUGE_PAGES_FROM: u64 = 4 << 30;
 
-/// Failed tries at making a huge page for each one that succeeded, past which a machine is
-/// taken not to supply them.
+/// Pages a machine's faults may scan for each huge page they make, past which it is taken to
+/// stop for nothing: 512 MiB of small pages for 2 MiB. CI's runners and the bench box are each
+/// about ten times to one side of it.
 #[cfg(all(feature = "native", any(test, target_os = "linux")))]
-const FAILS_A_SUCCESS: u64 = 8;
+const SCANNED_A_HUGE_PAGE: u64 = 1 << 17;
 
 /// The smallest budget at which an export lets mimalloc keep freed pages.
 #[cfg(feature = "native")]
@@ -353,21 +362,41 @@ mod tests {
     }
 
     #[test]
-    fn huge_pages_go_only_where_nearly_every_try_at_making_one_failed() {
-        let counts = |fail: u64, success: u64| {
-            let stall = fail + success;
-            format!("compact_stall {stall}\ncompact_fail {fail}\ncompact_success {success}\n")
+    fn huge_pages_go_only_where_faults_scan_far_more_than_they_make() {
+        // Pages scanned in all and in the background, each as (migrate, free), and huge pages
+        // made.
+        let counts = |scanned: (u64, u64), background: (u64, u64), made: u64| {
+            format!(
+                "compact_migrate_scanned {}\ncompact_free_scanned {}\ncompact_fail 9000\n\
+                 compact_success {made}\ncompact_daemon_migrate_scanned {}\n\
+                 compact_daemon_free_scanned {}\n",
+                scanned.0, scanned.1, background.0, background.1
+            )
         };
-        // The bench box, 55 days up.
-        assert!(super::compaction_fails(&counts(7_579_360, 212_827)));
-        // A fresh machine has tried nothing, and a healthy one makes most of what it tries.
-        assert!(!super::compaction_fails(&counts(0, 0)));
-        assert!(!super::compaction_fails(&counts(2_000, 1_000)));
-        assert!(!super::compaction_fails(&counts(8_000, 1_000)));
-        // A thousand failures are too few to judge a machine by.
-        assert!(!super::compaction_fails(&counts(1_024, 0)));
-        assert!(super::compaction_fails(&counts(1_025, 0)));
+        let stalls =
+            |scanned, background, made| super::scans_in_vain(&counts(scanned, background, made));
+        // The bench box, 56 days up: 1.27 million pages scanned in faults a huge page made.
+        let bench_box = (622_790_366_281, 753_157_085_826);
+        assert!(stalls(
+            bench_box,
+            (479_033_826_607, 615_025_631_893),
+            221_905
+        ));
+        // A CI runner after a full bench, at 9 thousand, and early in one, when 1,164 tries
+        // had failed for 141 huge pages made.
+        assert!(!stalls(
+            (21_454_664, 43_282_802),
+            (10_944_609, 21_253_457),
+            3_554
+        ));
+        assert!(!stalls((1_321_612, 2_867_375), (1_207_328, 2_763_517), 141));
+        // A fresh machine has scanned nothing, and no fault waits for a background scan.
+        assert!(!stalls((0, 0), (0, 0), 0));
+        assert!(!stalls((1 << 40, 1 << 40), (1 << 40, 1 << 40), 0));
+        // A machine's first scans are too few to judge it by.
+        assert!(!stalls((128 << 17, 0), (0, 0), 0));
+        assert!(stalls((128 << 17, 1), (0, 0), 0));
         // A kernel built without compaction counts nothing.
-        assert!(!super::compaction_fails("compact_failures 9000\n"));
+        assert!(!super::scans_in_vain("nr_free_pages 9000\n"));
     }
 }

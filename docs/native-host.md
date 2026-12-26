@@ -744,34 +744,41 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   (`purge_delay` 0) saved another 10 to 20 MiB but cost 1.41x over those nine queries, 1.6 to
   1.8x on the short ones, which fault their pages in again every run; CI's bench, with both,
   went from 0.63 to 0.80 of DuckDB's time on arm64.
-- **On a machine that cannot make huge pages the process takes none, at any budget**
-  (2026-12-26, `alloc_track::fit_pages`, which holds the rule above too). mimalloc asks the
-  kernel for huge pages, and under the kernel's default `defrag` setting a fault in memory that
-  asked takes a free huge page or, with none free, stops to make one by moving other pages
-  aside (compaction). On a fresh machine that is quick. Where memory is fragmented it fails
-  after milliseconds of scanning, and the fault gets a small page after all. The bench box, 55
-  days up, had failed 7.58 million of its 7.79 million tries since boot, and of 20 GiB free had
-  12 MiB in blocks the size of a huge page. On it, with a 24 GiB budget and twelve threads:
-  - Q18 spent 43 s of CPU in the kernel against 24 s in the engine, 91% of the kernel's in
-    page faults and 65% compacting, for 0.5 GiB of huge pages in the 6.3 GiB it held. With
-    huge pages off the kernel took 7 s. (One sampled run each on a busy box; the proportions
-    are what count.)
-  - Three interleaved rounds, also on a busy box, at a moment with about 3 GiB in such
-    blocks: Q18 from 12.4 to 8.9 s and Q32 from 11.6 to 8.9 s, their kernel CPU from 26 and
-    24 s to 6; Q13 and Q16 0.79 and 0.87 of their time; Q4, Q8, Q20 and Q33 within the
-    noise, the huge pages they would have had free costing them 0.4 to 1.0 s more kernel CPU.
+- **On a machine where stopping to make huge pages is wasted the process takes none, at any
+  budget** (2026-12-26, `alloc_track::fit_pages`, which holds the rule above too). mimalloc asks
+  the kernel for huge pages, and under the kernel's default `defrag` setting a fault in memory
+  that asked takes a free huge page or, with none free, stops to make one: the kernel scans
+  for pages to move aside (compaction). What that costs, and what the huge pages are worth,
+  differ a hundredfold between two machines measured:
+  - **The bench box**, bare metal, 56 days up. Since boot its faults had scanned 1.27 million
+    pages for each huge page they made: 35 thousand a try, 97% of tries failing. On a bad
+    hour, twelve threads and a 24 GiB budget, Q18 spent 43 s of CPU in the kernel against 24 s
+    in the engine, 91% of the kernel's in page faults and 65% compacting, for 0.5 GiB of huge
+    pages in the 6.3 GiB it held; with huge pages off the kernel took 7 s. On a good hour,
+    with 4 to 6 GiB free in blocks the size of a huge page, Q18 and Q32 still took 13 and 15%
+    less time without huge pages. The seven other queries timed were handed theirs without a
+    stall and were no faster for it: 0.88 to 1.02 of their time without, at twelve threads.
+    On this machine huge pages are worth little even when they are free.
+  - **CI's runners**, fresh virtual machines with 16 GB, 12 of it file cache. Early in a
+    bench run eight to twenty-five tries failed for each that succeeded, but each after a few
+    hundred scanned pages, and 96 in 100 huge-page faults were served all the same, the
+    kernel dropping file cache to do it. Over a whole run their faults scanned 10 thousand
+    pages a huge page made at most. And huge pages are worth far more there: without them
+    Q16, Q18 and Q32 took 15 to 40% longer. (That is known because this rule first counted
+    failed tries, eight a success, and so fired on these runners part-way through a run.)
 
   So a native binary that keeps huge pages by its budget reads the kernel's counts once
-  (`/proc/vmstat`, 60 µs) and gives them up where failed tries outnumber successes eight to
-  one, over a thousand at least. A machine with no such record keeps them, and they are worth
-  it there: on a fresh c7a.4xlarge they were worth 10 to 19% on five queries even with the
-  page cache full, compaction costing 0.3 to 0.6 s a query (PR 106's run).
+  (`/proc/vmstat`, 60 µs) and gives them up where faults have scanned more than 131,072 pages,
+  512 MiB, for each huge page they made, which stands about ten times from either machine. A
+  machine with no such record keeps them: on a fresh c7a.4xlarge they were worth 10 to 19% on
+  five queries even with the page cache full, compaction costing 0.3 to 0.6 s a query (PR
+  106's run).
 
-  Two limits. The counts are since boot, so a machine that fragmented once goes without huge
-  pages until it restarts. And where the kernel hands out huge pages unasked (THP `always`),
-  the process gives up those too, which it would have had without a stall while they lasted;
-  keeping them means telling mimalloc not to ask rather than turning them off, and un-asking
-  for the first GiB it reserved before `main`.
+  Three limits. The threshold rests on two machines. The counts are since boot, so a machine
+  that fragmented once goes without huge pages until it restarts. And where the kernel hands
+  out huge pages unasked (THP `always`), the process gives up those too, which it would have
+  had without a stall while they lasted; keeping them means telling mimalloc not to ask rather
+  than turning them off, and un-asking for the first GiB it reserved before `main`.
 - **An export under a budget below 256 MiB gives freed pages back at once** (2026-12-23,
   `alloc_track::free_at_once`). It frees batches and encoded pages all the time, so mimalloc's
   second of kept pages holds 50 to 130 MB of them however small the budget. Converting 105

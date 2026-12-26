@@ -26,7 +26,7 @@ pub(crate) use memory::{output_bytes, rows_bytes, views_bytes};
 pub(crate) mod combine;
 mod memory;
 
-/// What [`ScanTask::write`] put in a port's slot.
+/// What a task's write put in a port's slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Written {
     /// Bytes that go with the slot: none when what waits for the port might not fit what is
@@ -291,6 +291,8 @@ impl Output {
 pub(crate) enum OpenError {
     Combine(Unsupported),
     Rows(WcolError),
+    /// What it would hold is past what memory counts, rows or combines.
+    Floor(WcolError),
 }
 
 #[cfg(feature = "kmeans")]

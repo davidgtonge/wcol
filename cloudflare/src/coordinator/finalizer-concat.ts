@@ -8,7 +8,7 @@ import type { ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
 import { planConcatProgram } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import { finalizerObjectKeyJobs } from "../../../src/runtime/host/parquet-attempt-key.ts";
 import { FOOTER_READS, outputBucket, writtenFooter } from "./plan.ts";
-import type { GraphJobContext } from "./record.ts";
+import type { GraphJobContext } from "./context.ts";
 import { graphNodeStub } from "../node/session.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 

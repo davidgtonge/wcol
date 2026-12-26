@@ -14,7 +14,8 @@ import {
   updateResidentKMeans,
 } from "../../../src/runtime/host/iterative-wasm.ts";
 import { updateAttempt } from "./ledger.ts";
-import type { GraphJobContext, GraphJobRecord } from "./record.ts";
+import type { GraphJobContext } from "./context.ts";
+import type { GraphJobRecord } from "./record.ts";
 import type { GraphRun } from "./run.ts";
 import type { AttemptReport } from "./attempt-timing.ts";
 import { rememberSlots } from "./slots.ts";
@@ -181,7 +182,10 @@ export async function runKMeansModel(
           inertia,
           converged: committedConverged,
         };
-        const held = await updateAttempt(ctx, job.jobId, committingAttempt, (_record, txn) => txn.put(checkpointKey, committed));
+        const held = await updateAttempt(ctx, job.jobId, committingAttempt, async (record, txn) => {
+          await txn.put(checkpointKey, committed);
+          return record;
+        });
         if (!held) throw new WcolError("retryable", "model barrier attempt was superseded");
       },
     },

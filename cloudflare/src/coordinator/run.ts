@@ -21,7 +21,8 @@ import { createInProcessRemote, type TaskSink } from "../../../src/runtime/coord
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { sinkTarget } from "./iceberg-append.ts";
 import { r2BindingSession } from "../r2.ts";
-import { type GraphJobContext, type GraphJobRecord, type LiveAttempt, toTaskSource } from "./record.ts";
+import type { GraphJobContext, LiveAttempt } from "./context.ts";
+import { type GraphJobRecord, toTaskSource } from "./record.ts";
 import { liveGraph } from "./live.ts";
 import { takesEdges } from "../../../src/runtime/execution-graph.ts";
 import { type AttemptReport, writeAttemptTiming } from "./attempt-timing.ts";

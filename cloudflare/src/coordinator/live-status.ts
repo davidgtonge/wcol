@@ -5,13 +5,16 @@
  */
 import { readResult } from "./finish.ts";
 import type { LiveSnapshot } from "./live.ts";
-import { jobKey, readJobRecord, type GraphJobContext } from "./record.ts";
+import type { GraphJobContext } from "./context.ts";
+import { jobHasEnded, jobKey, requireJobRecord } from "./record.ts";
 
 export async function liveSnapshot(ctx: GraphJobContext, jobId: string, now: number): Promise<LiveSnapshot | null> {
-  const record = readJobRecord(await ctx.store.get(jobKey(jobId)));
-  if (!record) return null;
+  const stored = await ctx.store.get(jobKey(jobId));
+  if (stored == null) return null;
+  // As `GET /jobs`: a record that is there and cannot be read is a mistake of ours, not no job.
+  const record = requireJobRecord(stored);
   const live = ctx.live.get(jobId);
-  const ended = record.state === "completed" || record.state === "failed";
+  const ended = jobHasEnded(record);
   return {
     jobId,
     state: record.state,
@@ -24,10 +27,10 @@ export async function liveSnapshot(ctx: GraphJobContext, jobId: string, now: num
     open: live?.timeline.open() ?? [],
     facts: live ? [...live.facts] : [],
     reducers: record.reducerRuntime === "container" ? { runtime: "container", instance: record.reducerInstance } : { runtime: "node" },
-    reducerReason: record.reducerReason ?? null,
+    reducerReason: record.reducerReason,
     coordinatorColo: live?.coordinatorColo ?? null,
     sourceBytes: live?.sourceBytes ?? 0,
-    error: record.error ?? null,
+    error: record.state === "completed" ? null : (record.error ?? null),
     result: (await readResult(ctx, record)) ?? null,
   };
 }

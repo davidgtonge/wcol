@@ -35,6 +35,7 @@ import { type Committed, finishPrepared, readResult, SUPERSEDED } from "./finish
 import { recordFailure, updateAttempt } from "./ledger.ts";
 import { startRenewal } from "./renewal.ts";
 import { type GraphRun, runPrepared } from "./run.ts";
+import type { GraphJobContext } from "./context.ts";
 import {
   ALARM_MS,
   type CommittedObject,
@@ -42,9 +43,9 @@ import {
   decideRetry,
   readDurableRow,
   errorMessage,
-  type GraphJobContext,
   type GraphJobRecord,
   idempotencyKey,
+  type OpenJob,
   jobHasEnded,
   jobKey,
   LEASE_MS,
@@ -74,13 +75,10 @@ function jsonText(body: string, status = 200): Response {
 async function claimAttempt(ctx: GraphJobContext, jobId: string, attempt: number): Promise<boolean> {
   return ctx.transaction(async (txn) => {
     const current = requireJobRecord(await txn.get(jobKey(jobId)));
-    if (current.executionAttempt !== attempt - 1 || jobHasEnded(current) || current.publishing !== undefined) return false;
-    current.executionAttempt = attempt;
-    current.state = "running";
-    current.leaseUntil = Date.now() + LEASE_MS;
-    current.updatedAt = Date.now();
-    await txn.put(jobKey(jobId), current);
-    await txn.setAlarm?.(Date.now() + ALARM_MS);
+    if (jobHasEnded(current) || current.executionAttempt !== attempt - 1 || current.publishing !== undefined) return false;
+    const now = Date.now();
+    await txn.put(jobKey(jobId), { ...current, executionAttempt: attempt, state: "running", leaseUntil: now + LEASE_MS, updatedAt: now } satisfies OpenJob);
+    await txn.setAlarm?.(now + ALARM_MS);
     return true;
   });
 }
@@ -105,10 +103,7 @@ async function runClaimedAttempt(
 ): Promise<Committed> {
   const renewal = startRenewal(ctx, jobId, attempt);
   try {
-    const latest = await updateAttempt(ctx, jobId, attempt, (record) => {
-      record.state = "running";
-      record.leaseUntil = Date.now() + LEASE_MS;
-    });
+    const latest = await updateAttempt(ctx, jobId, attempt, (record) => ({ ...record, state: "running" as const, leaseUntil: Date.now() + LEASE_MS }));
     if (!latest) return SUPERSEDED;
     const ran =
       (await survivingRun(ctx, jobId, prepared)) ??
@@ -196,13 +191,12 @@ export async function recoverGraphJob(ctx: GraphJobContext): Promise<void> {
     await ctx.deleteAlarm().catch(() => {});
     return;
   }
-  if ((record.leaseUntil ?? 0) > Date.now()) {
+  if (record.leaseUntil > Date.now()) {
     await arm(ctx, record.leaseUntil);
     return;
   }
   const lost = record.executionAttempt;
   try {
-    if (!record.graphDigest) throw new WcolError("bug", "job record has no graph digest");
     const descriptor = await loadDescriptor(ctx, record.jobId, record.graphDigest);
     const next = decideRetry(record, "retryable");
     switch (next.kind) {
@@ -369,11 +363,11 @@ async function planSubmission(
 }
 
 /** A new job's record, holding its first attempt. Pure. */
-function newJobRecord(request: JobRequest, prepared: Prepared, reducers: ReducerChoice, fingerprint: string, digest: string, now: number): GraphJobRecord {
-  return {
+function newJobRecord(request: JobRequest, prepared: Prepared, reducers: ReducerChoice, fingerprint: string, digest: string, now: number): OpenJob {
+  const record = {
     jobId: request.jobId,
     kind: prepared.plan.kind,
-    state: "accepted",
+    state: "accepted" as const,
     executionAttempt: 1,
     failedAttempts: 0,
     nodeCount: 0,
@@ -384,9 +378,9 @@ function newJobRecord(request: JobRequest, prepared: Prepared, reducers: Reducer
     requestFingerprint: fingerprint,
     graphDigest: digest,
     ...(request.maxActiveIngress != null ? { maxActiveIngress: request.maxActiveIngress } : {}),
-    ...(reducers.runtime === "container" ? { reducerRuntime: "container", reducerInstance: reducers.instance } : {}),
     reducerReason: reducers.reason,
   };
+  return reducers.runtime === "container" ? { ...record, reducerRuntime: "container", reducerInstance: reducers.instance } : record;
 }
 
 /**
@@ -642,8 +636,8 @@ export async function graphJobStatus(
   ctx: GraphJobContext,
   jobId: string,
 ): Promise<GraphJobRecord & AttemptTiming & { result?: unknown; idempotent?: boolean }> {
-  const record = readJobRecord(await ctx.store.get(jobKey(jobId)));
-  if (!record) throw new WcolError("bad_input", "unknown job");
+  // The caller has seen that the job is there: a record that cannot be read is a mistake of ours, not no job.
+  const record = requireJobRecord(await ctx.store.get(jobKey(jobId)));
   const alarmAt = await ctx.getAlarm();
   if (shouldArmAlarm(record, alarmAt, Date.now())) await arm(ctx);
   const timing = await readAttemptTiming(ctx, jobId);

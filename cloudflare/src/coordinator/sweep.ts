@@ -6,7 +6,7 @@
  * manifest, task progress) stay.
  */
 import type { R2OutputBucket } from "../r2.ts";
-import type { GraphJobContext } from "./record.ts";
+import type { GraphJobContext } from "./context.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 
 /** Keys under `_jobs/<jobId>/` that no reader of the finished job needs. Pure. */

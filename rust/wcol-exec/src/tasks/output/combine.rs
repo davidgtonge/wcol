@@ -44,7 +44,7 @@ use crate::tasks::reduce::{
 use crate::tasks::scan::program::Combine;
 use crate::tasks::scan::timings::{since, tick, Timings};
 
-use agg_inputs::{agg_inputs, emptied};
+use agg_inputs::{agg_inputs, emptied, Failed};
 pub(crate) use hash::{route, RowHashes, ROW_HASH_BYTES};
 use keyed::Keyed;
 pub use least::least_bytes;
@@ -368,10 +368,10 @@ impl CombineOutput {
             timings.lookup += since(started);
             let started = tick();
             let stopped = looked_up
-                .map_err(combine_error)
+                .map_err(Failed::Combiner)
                 .and_then(|()| segment.update(combiner, &inputs.aggs, columns, row..end));
             timings.update += since(started);
-            match stopped? {
+            match stopped.map_err(Failed::describe)? {
                 Some(at) => {
                     if at == row && combiner.is_empty() {
                         return Err("an empty combiner takes no row".into());
@@ -446,7 +446,8 @@ impl CombineOutput {
                     &self.inputs.aggs,
                     columns,
                     0..batch.row_count,
-                )?;
+                )
+                .map_err(Failed::describe)?;
                 let next = self
                     .combiner
                     .next_frame_into(out, Some(&keyed.forwarded(&values)));
@@ -483,7 +484,8 @@ fn forward(
     rows: Range<usize>,
     timings: &mut Timings,
 ) -> WcolResult<Option<usize>> {
-    let values = agg_inputs(&mut keyed.values, &inputs.aggs, columns, 0..rows.end)?;
+    let values = agg_inputs(&mut keyed.values, &inputs.aggs, columns, 0..rows.end)
+        .map_err(Failed::describe)?;
     keyed.start_each(rows.clone());
     let mut row = rows.start;
     let resume = loop {
@@ -534,8 +536,7 @@ fn place(places: &mut Places, inputs: &Inputs, batch: &WcolBatch<'_>) -> WcolRes
 }
 
 /// The combiner's failure, as the reducer's same failure is
-/// ([`crate::tasks::reduce::failure`]). Cold, or its words are inlined into the loop over rows.
-#[cold]
+/// ([`crate::tasks::reduce::failure`]).
 fn combine_error(error: CombineError) -> WcolError {
     match error {
         CombineError::KeyTooLong => key_too_long(),

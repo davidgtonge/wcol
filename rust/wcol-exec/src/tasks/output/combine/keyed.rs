@@ -11,7 +11,7 @@ use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_aggregate::{key_hash, Fold};
 use wcol_data::error::WcolResult;
 
-use super::agg_inputs::{agg_inputs, emptied};
+use super::agg_inputs::{agg_inputs, emptied, Failed};
 use super::{
     build, combine_error, words, AggInput, Columns, Inputs, KeyingStats, NO_KEY, STRING_KEY_BYTES,
 };
@@ -306,7 +306,7 @@ impl Keyed {
         aggs: &[AggInput],
         columns: Columns<'_, '_>,
         rows: Range<usize>,
-    ) -> WcolResult<Option<usize>> {
+    ) -> Result<Option<usize>, Failed> {
         let stop = match self.given < self.n_keys {
             true => self.heads[self.given] as usize,
             false => rows.end,
@@ -323,7 +323,7 @@ impl Keyed {
                 };
                 let taken = combiner.update(runs, &values);
                 self.values = emptied(values);
-                taken.map_err(combine_error)?
+                taken?
             }
             false => 0,
         };

@@ -7,10 +7,34 @@ use wcol_aggregate::agg::{
     Agg, FloatEntries, FloatRows, Input, IntEntries, IntRows, TextEntries, TextRows,
 };
 use wcol_aggregate::arena::Kind;
-use wcol_data::error::WcolResult;
+use wcol_aggregate::combine::CombineError;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{Entries, FloatValues, IntValues, WcolColumn};
 
-use super::{AggInput, Columns};
+use super::{combine_error, AggInput, Columns};
+
+/// Why taking rows stopped: the combiner failed, or a column is not one its aggregate reads. Put
+/// in words outside the loop over rows, which inlining them there slows.
+#[derive(Debug, PartialEq)]
+pub(super) enum Failed {
+    Combiner(CombineError),
+    Input(WcolError),
+}
+
+impl From<CombineError> for Failed {
+    fn from(error: CombineError) -> Self {
+        Failed::Combiner(error)
+    }
+}
+
+impl Failed {
+    pub(super) fn describe(self) -> WcolError {
+        match self {
+            Failed::Combiner(error) => combine_error(error),
+            Failed::Input(why) => why,
+        }
+    }
+}
 
 /// Each aggregate's input from `rows` of `columns`, with its offset, in the schema's order, in
 /// `room`'s allocation: exactly one each, as [`Keyed::bytes`] counts them. Give the room back
@@ -20,10 +44,10 @@ pub(super) fn agg_inputs<'c>(
     aggs: &[AggInput],
     columns: Columns<'_, 'c>,
     rows: Range<usize>,
-) -> WcolResult<Vec<(Input<'c>, i8)>> {
+) -> Result<Vec<(Input<'c>, i8)>, Failed> {
     let mut values = emptied(mem::take(room));
     for (a, agg) in aggs.iter().enumerate() {
-        let input = input(agg.agg, columns.agg(a), rows.clone())?;
+        let input = input(agg.agg, columns.agg(a), rows.clone()).map_err(Failed::Input)?;
         values.push((input, agg.offset));
     }
     Ok(values)

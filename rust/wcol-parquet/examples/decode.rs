@@ -8,7 +8,6 @@
 //! cargo run --release --example decode [-- file.parquet]
 //! ```
 
-#[allow(dead_code)]
 #[path = "../tests/oracle/planned.rs"]
 mod planned;
 

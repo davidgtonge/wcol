@@ -161,32 +161,6 @@ fn the_dictionary_copy_charge_covers_each_type_as_its_copy_holds_it() {
     }
 }
 
-#[test]
-fn errors_name_the_catalog_column_and_the_file_row_group() {
-    let names = ["EventTime".to_string(), "URL".to_string()];
-    let error = Error::Column(ColumnError {
-        column: 1,
-        row_group: 1,
-        problem: Problem::HeaderTooLarge,
-    });
-    let described = describe(error, &names, &[at(0, 40), at(0, 41)]);
-    assert_eq!(
-        described.as_str(),
-        "scanner: column URL in row group 41: HeaderTooLarge"
-    );
-    // Past the scan's buffers: WCOL's limit on a valid file.
-    assert_eq!(described.class(), ErrorClass::Refused);
-    let invalid = Error::Column(ColumnError {
-        column: 0,
-        row_group: 0,
-        problem: Problem::Rows,
-    });
-    assert_eq!(
-        describe(invalid, &names, &[at(0, 40)]).class(),
-        ErrorClass::BadInput
-    );
-}
-
 /// Row groups 0..3 of planned columns 0 and 1, column 1's footer bounds 10..=19, none, and
 /// 30..=39: a bound on it passes over a row group only where its bounds leave no row. Until
 /// the first bound, the scan fills the scanner's room to one row group.

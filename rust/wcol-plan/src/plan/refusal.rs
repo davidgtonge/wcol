@@ -67,10 +67,7 @@ impl core::fmt::Display for Refusal {
                 }
             },
             Self::ScanTask(why) => write!(f, "{why}"),
-            Self::Reducer(why) => write!(f, "the reducer cannot run its aggregate ({why:?})"),
-            Self::Finaliser(why) => {
-                write!(f, "the finaliser cannot read its partials ({why:?})")
-            }
+            Self::Reducer(why) | Self::Finaliser(why) => write!(f, "{why}"),
         }
     }
 }

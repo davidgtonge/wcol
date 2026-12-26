@@ -48,6 +48,8 @@ use wcol_predicate::integer::in_range;
 pub struct ColumnError {
     pub column: usize,
     pub row_group: usize,
+    /// Where the page the problem is in starts in the file, or would start past the chunk's last.
+    pub page: u64,
     pub problem: Problem,
 }
 
@@ -77,6 +79,37 @@ pub enum Problem {
     Bytes,
     /// A dictionary page other than the chunk's first.
     DictionaryOrder,
+}
+
+/// What is wrong with the column at the page, "it", for whoever has the file.
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Malformed(malformed) => return malformed.fmt(f),
+            Self::PageTooLarge(TooLarge { page, held, arena }) => {
+                return write!(
+                    f,
+                    "it needs {page} bytes, and the scan has {arena} for pages, {held} of \
+                     them in use"
+                )
+            }
+            Self::DictionaryTooLarge { needs, free } => {
+                return write!(
+                    f,
+                    "the dictionary needs {needs} bytes, and the scan has {free} left for \
+                     dictionaries"
+                )
+            }
+            Self::HeaderTooLarge => "its header is longer than the scan has room for",
+            Self::ValueTooLong => "a single value is longer than the scan has room for",
+            Self::UndeclaredIds => {
+                "it uses a dictionary, and the file's footer says that none does"
+            }
+            Self::Rows => "the column's pages hold more or fewer rows than the row group",
+            Self::Bytes => "there is more data after the column's last row",
+            Self::DictionaryOrder => "it is a dictionary page after other pages, not the first",
+        })
+    }
 }
 
 impl From<Malformed> for Problem {
@@ -139,6 +172,8 @@ pub struct ChunkReader {
     chunk: footer::Chunk,
     /// How far into the chunk its bytes have been taken.
     next: u64,
+    /// Where in the chunk the page being loaded or read starts, for errors.
+    page: u64,
     /// The row group's rows, and those its pages so far hold.
     rows: u64,
     paged: u64,
@@ -215,6 +250,7 @@ impl ChunkReader {
             column,
             chunk,
             next: 0,
+            page: 0,
             rows,
             paged: 0,
             unread: Unread::Skip(0),
@@ -255,10 +291,11 @@ impl ChunkReader {
         arena.page(self.slot)
     }
 
-    fn error(&self, problem: Problem) -> ColumnError {
+    pub(crate) fn error(&self, problem: Problem) -> ColumnError {
         ColumnError {
             column: self.index,
             row_group: self.row_group,
+            page: self.chunk.start + self.page,
             problem,
         }
     }

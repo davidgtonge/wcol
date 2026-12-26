@@ -3,11 +3,11 @@
 //! arena and dictionary budgets. Columns decoded together by the batch rule, through the
 //! scanner, are in `sim.rs`.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod oracle;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod rows;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod support;
 
 use oracle::first_difference;

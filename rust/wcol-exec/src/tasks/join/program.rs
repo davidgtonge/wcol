@@ -4,9 +4,10 @@
 //! ([`ScanOutput`]).
 
 use crate::program::codec::{
-    decode_predicate, encode_predicate, push_u32, read_list, read_u32, read_u8, LogicalWireError,
+    decode_predicate, encode_predicate, push_u32, read_list, read_tag, read_u32, read_u8,
 };
 use crate::program::compute::{decode_computed, encode_computed, Computed};
+use crate::program::error::{Malformed, ProgramKind, WireError};
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_JOIN};
 use crate::tasks::scan::program::{decode_output, encode_output, ScanOutput};
 use wcol_data::catalog::PhysicalType::{Boolean, Int32, Int64};
@@ -164,44 +165,44 @@ pub fn encode_join_program(program: &JoinProgram) -> Vec<u8> {
 }
 
 /// The body of a join program, after its opcode.
-pub fn decode_join_program(cur: &mut PlanCursor<'_>) -> WcolResult<JoinProgram> {
+pub fn decode_join_program(cur: &mut PlanCursor<'_>) -> Result<JoinProgram, WireError> {
+    read_program(cur).map_err(|why| ProgramKind::Join.malformed(why))
+}
+
+fn read_program(cur: &mut PlanCursor<'_>) -> Result<JoinProgram, Malformed> {
     let batch_rows = cur.u32()?;
     let catalog = cur.catalog()?;
     let len = cur.u32()? as usize;
     let mut body = cur.bytes(len)?;
-    if !cur.exhausted() {
-        return Err(WcolError::from("trailing bytes after join program"));
+    cur.end()?;
+    let version = read_u8(&mut body)?;
+    if version != JOIN_WIRE_VERSION {
+        return Err(Malformed::Version(version));
     }
-    let wire = |err: LogicalWireError| WcolError::from(format!("join program: {err:?}"));
-    if read_u8(&mut body).map_err(wire)? != JOIN_WIRE_VERSION {
-        return Err(wire(LogicalWireError::BadVersion));
-    }
-    let kind = KINDS.get(read_u8(&mut body).map_err(wire)? as usize);
-    let kind = *kind.ok_or(wire(LogicalWireError::UnknownTag))?;
-    let build_ports = read_u32(&mut body).map_err(wire)?;
-    let probe_ports = read_u32(&mut body).map_err(wire)?;
+    let kind = read_tag(&mut body, &KINDS, "kind of join")?;
+    let build_ports = read_u32(&mut body)?;
+    let probe_ports = read_u32(&mut body)?;
     let renamed = |cur: &mut &[u8]| {
         Ok(Renamed {
             from: read_u32(cur)?,
             to: read_u32(cur)?,
         })
     };
-    let build = read_list(&mut body, renamed).map_err(wire)?;
-    let probe = read_list(&mut body, renamed).map_err(wire)?;
+    let build = read_list(&mut body, renamed)?;
+    let probe = read_list(&mut body, renamed)?;
     let keys = read_list(&mut body, |cur| {
         Ok(KeyPair {
             build: read_u32(cur)?,
             probe: read_u32(cur)?,
             null_safe: read_u8(cur)? != 0,
         })
-    })
-    .map_err(wire)?;
-    let residual = read_list(&mut body, decode_predicate).map_err(wire)?;
-    let computed = read_list(&mut body, decode_computed).map_err(wire)?;
-    let filter = read_list(&mut body, decode_predicate).map_err(wire)?;
-    let output = decode_output(&mut body).map_err(wire)?;
+    })?;
+    let residual = read_list(&mut body, decode_predicate)?;
+    let computed = read_list(&mut body, decode_computed)?;
+    let filter = read_list(&mut body, decode_predicate)?;
+    let output = decode_output(&mut body)?;
     if !body.is_empty() {
-        return Err(wire(LogicalWireError::TrailingBytes));
+        return Err(Malformed::TrailingBytes);
     }
     Ok(JoinProgram {
         kind,

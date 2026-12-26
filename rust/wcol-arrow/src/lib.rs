@@ -2,6 +2,7 @@
 //! (`docs/arrow.md`), for a program that has those crates already. Both go through
 //! [`wcol::arrow_c`], without a copy.
 
+#![warn(clippy::unwrap_used)]
 #![deny(unsafe_code)] // Allowed where Arrow's C structs change hands.
 
 use std::sync::atomic::AtomicBool;

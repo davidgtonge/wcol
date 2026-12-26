@@ -1078,6 +1078,11 @@ exchanges as for any column. Scan wire version 3.
   before its day, which print as a DATE. A minute of plain integers is still `TruncMinute` and
   `MinuteOfHour`, so ClickBench's plans are unchanged; `TruncMinute` shares `DateTrunc`'s
   loop. `MOD(a, b)` is `a % b`.
+- A DATE or TIMESTAMP moved by a constant INTERVAL (`ColumnExpr::AddInterval`) is one more
+  such loop: months by the civil calendar, then a count of microseconds or nanoseconds, by
+  `wcol_data::date::shift`, which also folds a literal one as it is planned. `STRFTIME`
+  (`ColumnExpr::Strftime`, `kernels/compute/strftime.rs`) reads its one format once and writes
+  each row's text after the one before it, in a buffer of the format's widest per row.
 - A `GROUP BY` may name a `SELECT` alias that no column has (Q18's `m`).
 - `strlen(text)` counts bytes and `length(text)` characters, as DuckDB's do: Unicode code
   points, the bytes that do not continue one, counted in a loop over the bytes without

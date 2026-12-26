@@ -167,7 +167,7 @@ test("a task's output its thread cut reaches the finalizer as a failure that onl
   const planned = await planTasks(t, { columns: "i::BIGINT AS k", scans: 2, scanRows: 2048, sql: "SELECT k FROM t" });
   const threads = await startNodeThreads(1);
   try {
-    const { remote } = await threads.graph({ read: async () => ({ bytes: new Uint8Array(), fresh: true }), nextUnit: () => null, memory: () => undefined }, MIB);
+    const { remote } = await threads.graph({ read: async () => ({ bytes: new Uint8Array(), fresh: true }), nextUnit: () => null, memory: () => undefined }, { rowMemoryBytes: MIB, budgetShare: 1 });
     const { id: taskId, slot, kind, program } = planned.root;
     let body: ReadableStream<Uint8Array> | undefined;
     const task = await remote.prepareTask({ taskId, slot, kind, program }, 2, { kind: "stream", attach: (stream) => (body = stream) });

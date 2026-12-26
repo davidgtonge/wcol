@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 import { pinnedFooters, readFooter } from "../cloudflare/src/coordinator/plan.ts";
-import type { GraphJobEnv } from "../cloudflare/src/coordinator/record.ts";
+import type { GraphJobEnv } from "../cloudflare/src/coordinator/env.ts";
 import { type QueryPlan, runJob } from "../src/runtime/coordinator/job-flow.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
 import type { GraphResult } from "../src/runtime/coordinator/run-graph.ts";

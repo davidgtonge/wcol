@@ -65,6 +65,7 @@ fn program() -> FinaliseProgram {
         ],
         steps: vec![
             CoordinatorStep::Keep(7),
+            CoordinatorStep::IntegerSums(vec![1, 4]),
             CoordinatorStep::Sort(vec![SortKey {
                 target: SortTarget::Aggregate(1),
                 order: KeyOrder::DESCENDING,

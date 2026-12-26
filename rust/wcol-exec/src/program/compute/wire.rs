@@ -89,6 +89,7 @@ const SUBSTRING: u8 = 5;
 const AFFIX: u8 = 6;
 const TRIM_START: u8 = 7;
 const TRIM_END: u8 = 8;
+const SPLIT_PART: u8 = 9;
 
 fn read_type(cur: &mut &[u8]) -> Result<Type, LogicalWireError> {
     match read_u8(cur)? {
@@ -255,6 +256,11 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
                     push_var(out, u64::from(start));
                     push_option(out, length);
                 }
+                TextMap::SplitPart { separator, part } => {
+                    out.push(SPLIT_PART);
+                    push_str(out, separator);
+                    push_var_signed(out, *part);
+                }
                 TextMap::Affix { before, after } => {
                     out.push(AFFIX);
                     push_str(out, before);
@@ -377,6 +383,10 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
                 SUBSTRING => TextMap::Substring {
                     start: read_var_u32(cur)?,
                     length: read_option(cur)?,
+                },
+                SPLIT_PART => TextMap::SplitPart {
+                    separator: read_str(cur)?,
+                    part: read_var_signed(cur)?,
                 },
                 AFFIX => TextMap::Affix {
                     before: read_str(cur)?,

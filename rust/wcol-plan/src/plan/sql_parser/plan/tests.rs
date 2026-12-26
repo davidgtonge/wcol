@@ -914,7 +914,7 @@ fn other_text_functions_are_refused() {
         "length_grapheme(URL)",
         "octet_length(URL)",
         "ltrim(URL, 'a')",
-        "split_part(URL, '/', 3)",
+        "split_part(URL, Title, 1)",
         "regexp_extract(URL, '.', 0)",
         "concat_ws(Title, URL, 'a')",
     ] {

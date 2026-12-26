@@ -325,7 +325,7 @@ impl<'a> Scope<'_, 'a> {
         let first = || args.first().map_or(Ok(None), |value| self.of(value));
         Ok(Some(match name {
             "lower" | "lcase" | "upper" | "ucase" | "trim" | "ltrim" | "rtrim" | "replace"
-            | "regexp_replace" | "substring" | "substr" | "right" => Text,
+            | "regexp_replace" | "substring" | "substr" | "right" | "split_part" => Text,
             "length" | "char_length" | "character_length" | "strlen" | "date_diff" | "datediff"
             | "row_number" | "rank" | "dense_rank" | "grouping" | "grouping_id" => Int53,
             "extract" => match args {

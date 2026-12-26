@@ -121,6 +121,13 @@ fn expressions_round_trip() {
                 after: String::new(),
             },
         },
+        ColumnExpr::MapText {
+            text: 2,
+            map: TextMap::SplitPart {
+                separator: "/".into(),
+                part: -2,
+            },
+        },
         ColumnExpr::Concat {
             parts: vec![2, 300, 2],
         },

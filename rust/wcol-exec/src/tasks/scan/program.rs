@@ -249,6 +249,7 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
                 before: a,
                 after: b,
             } => a.len() + b.len(),
+            TextMap::SplitPart { separator, .. } => separator.len(),
             TextMap::Lower
             | TextMap::Upper
             | TextMap::Trim

@@ -118,6 +118,13 @@ pub enum TextMap {
         start: u32,
         length: Option<u32>,
     },
+    /// The `part`th, the first 1, of the pieces between each `separator`, left to right, or
+    /// between code points where it is empty: a negative `part` counts from the last, and a
+    /// part there is none of, 0 among them, is empty. DuckDB's `split_part`.
+    SplitPart {
+        separator: String,
+        part: i64,
+    },
     /// `before`, the value, then `after`: `||` of one text column and constants.
     Affix {
         before: String,

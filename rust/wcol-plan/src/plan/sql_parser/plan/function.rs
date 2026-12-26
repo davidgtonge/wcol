@@ -94,6 +94,13 @@ impl Columns<'_, '_> {
                 let (from, to) = (from.to_string(), to.to_string());
                 self.map_text(text, TextMap::Replace { from, to })?
             }
+            ("split_part", [text, Expr::Str(separator), part]) => {
+                let Some(Literal::Int(part)) = expr_to_literal(part) else {
+                    return Err(PlanError::Unsupported("SPLIT_PART of a part but a number"));
+                };
+                let separator = separator.to_string();
+                self.map_text(text, TextMap::SplitPart { separator, part })?
+            }
             ("substring" | "substr", [text, Expr::Int(start), length @ ..]) => {
                 self.substring(text, *start, length)?
             }

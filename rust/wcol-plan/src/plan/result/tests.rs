@@ -1,6 +1,7 @@
 use super::*;
 use wcol_data::catalog::ColumnKind;
 use wcol_data::catalog::PhysicalType;
+use wcol_data::error::ErrorClass;
 
 fn held(physical: PhysicalType, logical: Logical) -> CatalogColumn {
     CatalogColumn {
@@ -113,7 +114,10 @@ fn a_window_root_that_sorts_is_told_its_integer_sums() {
         target: SortTarget::Column(7),
         order: KeyOrder::ASCENDING,
     }];
-    let steps = window_root_steps(&windows, &catalog, &sort, None, None, None);
+    let root = |windows: &[Window], sort: &[SortKey]| {
+        window_root_steps(windows, &catalog, sort, None, None, None)
+    };
+    let steps = root(&windows, &sort).unwrap();
     assert_eq!(
         steps,
         [
@@ -122,8 +126,12 @@ fn a_window_root_that_sorts_is_told_its_integer_sums() {
         ]
     );
     assert_eq!(
-        window_root_steps(&windows[1..], &catalog, &sort, None, None, None),
+        root(&windows[1..], &sort).unwrap(),
         [CoordinatorStep::Sort(sort.to_vec())]
     );
-    assert!(window_root_steps(&windows, &catalog, &[], None, None, None).is_empty());
+    assert!(root(&windows, &[]).unwrap().is_empty());
+    // A sum of a column the catalog lacks is no float: the planner mistook its own columns.
+    let error = root(&[window(7, aggregate(AggKind::Sum, 2))], &sort).unwrap_err();
+    let said = "window column 2 is not in the catalog";
+    assert_eq!((error.class(), error.as_str()), (ErrorClass::Bug, said));
 }

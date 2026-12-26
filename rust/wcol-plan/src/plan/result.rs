@@ -109,15 +109,17 @@ pub fn window_root_steps(
     limit: Option<Limit>,
     project: Option<&[u32]>,
     file: Option<CoordinatorStep>,
-) -> Vec<CoordinatorStep> {
-    let sums = windows
-        .iter()
-        .filter(|window| sums_integers(window, catalog));
-    let sums: Vec<u32> = sums.map(|window| window.column).collect();
+) -> WcolResult<Vec<CoordinatorStep>> {
+    let mut sums = Vec::new();
+    for window in windows {
+        if sums_integers(window, catalog)? {
+            sums.push(window.column);
+        }
+    }
     let told = (!sort.is_empty() && !sums.is_empty()).then_some(CoordinatorStep::IntegerSums(sums));
     let mut steps: Vec<_> = told.into_iter().collect();
     steps.extend(row_steps(&[], sort, limit, project, file));
-    steps
+    Ok(steps)
 }
 
 /// A window task's steps, before a root runs [`window_root_steps`] over every
@@ -229,7 +231,7 @@ fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<Expor
         });
     }
     let (physical, optional) = match window.function {
-        _ if sums_integers(window, catalog) => (PhysicalType::Int64, true),
+        _ if sums_integers(window, catalog)? => (PhysicalType::Int64, true),
         WindowFunction::Aggregate {
             kind: AggKind::Sum | AggKind::Avg,
             ..
@@ -246,19 +248,22 @@ fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<Expor
     })
 }
 
-/// Whether `window` is a SUM of integers or booleans, which may outgrow `i64`.
-fn sums_integers(window: &Window, catalog: &[CatalogColumn]) -> bool {
-    let float = |column: u32| {
-        (catalog.get(column as usize)).is_none_or(|c| PhysicalType::is_float(c.physical))
+/// Whether `window` is a SUM of integers or booleans, which may outgrow `i64`. The scans'
+/// catalog holds every column a window reads, their computed columns too: one it lacks is the
+/// planner's mistake, not a float.
+fn sums_integers(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<bool> {
+    let WindowFunction::Aggregate {
+        kind: AggKind::Sum,
+        column: Some(column),
+        ..
+    } = window.function
+    else {
+        return Ok(false);
     };
-    matches!(
-        window.function,
-        WindowFunction::Aggregate {
-            kind: AggKind::Sum,
-            column: Some(column),
-            ..
-        } if !float(column)
-    )
+    let summed = catalog
+        .get(column as usize)
+        .ok_or_else(|| format!("window column {column} is not in the catalog"))?;
+    Ok(!PhysicalType::is_float(summed.physical))
 }
 
 /// The finalizer's steps for an aggregate: the truth HAVING keeps its groups by, when a count

@@ -433,7 +433,7 @@ pub(crate) fn shape_graph(
             let project = root_project(*sink, project, columns);
             let file = row_file(*sink, catalog(&programs), windows, columns)?;
             let project = project.as_deref();
-            let root = window_root_steps(windows, catalog(&programs), sort, *limit, project, file);
+            let root = window_root_steps(windows, catalog(&programs), sort, *limit, project, file)?;
             let root = fetched(*sink, root);
             build_hash_window_graph(programs, config, window, root, partitioning.partitions)
         }

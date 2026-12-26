@@ -56,19 +56,18 @@ pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
             columns,
             row_cap,
             group_bytes,
-        } => {
-            out.push(0);
-            out.extend_from_slice(&row_cap.to_le_bytes());
-            push_bytes(&mut out, &encode_graph_with_columns(exec, columns));
-            push_group_bytes(&mut out, *group_bytes);
         }
-        JobPlan::StepJson {
+        | JobPlan::StepJson {
             exec,
             columns,
             row_cap,
             group_bytes,
         } => {
-            out.push(4);
+            out.push(if matches!(plan, JobPlan::Json { .. }) {
+                0
+            } else {
+                4
+            });
             out.extend_from_slice(&row_cap.to_le_bytes());
             push_bytes(&mut out, &encode_graph_with_columns(exec, columns));
             push_group_bytes(&mut out, *group_bytes);

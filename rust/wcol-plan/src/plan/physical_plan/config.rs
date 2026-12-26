@@ -425,7 +425,7 @@ pub fn auto_reducer_count(
     Ok(memory.max(input).min(largest))
 }
 
-/// How many tasks a hash join runs (`docs/hash-join-plan.md`): enough that each holds at most
+/// How many tasks a hash join runs: enough that each holds at most
 /// `target_group_bytes` of the build side's `build_bytes`, and joins at most
 /// [`ROWS_PER_REDUCER`] of the probe side's `probe_rows`, as a power of two the host fans out
 /// to, at most `max_reducers`: a task's build rows past its memory fail it.

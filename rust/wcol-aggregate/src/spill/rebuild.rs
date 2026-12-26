@@ -2,20 +2,27 @@
 //! an input frame's are.
 
 use super::blocks::{take_block, Blocks};
-use super::output::output_table;
-use super::{rebuild_split, room, start_spill, Open, Rebuild, SpillStats, Target, READ};
+use super::{room, Open, Rebuild, READ};
 use crate::agg;
-use crate::machine::{upserted, Filled};
+use crate::machine::{short, upserted};
 use crate::run::{self, Next, Shape};
 use crate::schema::Schema;
 use crate::table::{upsert, Batch, Consumed, GroupTable};
-use crate::{
-    filled, oom, Charge, Error, Meter, Phase, ReduceStats, Reducer, Setup, Source, Then, Workspace,
-};
+use crate::{filled, oom, Charge, Error, Meter, ReduceStats, Setup, Short, Source, Workspace};
 
-/// One move of the rebuild of `b`: apply the decoded groups of the block at hand, decode its next
-/// ones, or find the next block, reading the segment's next bytes as it needs and taking the
-/// segment its header links once it is exhausted.
+/// Why a rebuild stopped taking its partition's rows.
+pub(crate) enum Rebuilt {
+    /// The table has no room for the next.
+    Short(Short),
+    /// The next are the host's to read.
+    Read(Read),
+    /// There are no more.
+    Ended,
+}
+
+/// Take the rows of `b`'s partition: apply the decoded groups of the block at hand, decode its next
+/// ones, and find the next block, reading the segment's next bytes as it needs and taking the
+/// segment its header links once it is exhausted, until the table stops.
 pub(crate) fn rebuild(
     setup: &Setup,
     b: &mut Rebuild,
@@ -23,49 +30,60 @@ pub(crate) fn rebuild(
     table: &mut GroupTable,
     ws: &mut Workspace,
     meter: &mut Meter,
-) -> Result<Filled, Error> {
-    let (block, decoded) = (b.cursor.block, b.decoded.1);
-    if b.next == decoded && decoded == block.n && block.n > 0 {
-        b.cursor.pos += block.len;
-        (b.cursor.block, b.decoded, b.next) = (run::Block::default(), (0, 0), 0);
-        return Ok(Filled::Moved(Consumed::All));
-    }
-    let io_bytes = setup.config.io_bytes;
-    if b.cursor.fetched == 0 {
-        return read_segment(io_bytes, b, blocks, &mut ws.read, &mut meter.stats.spill);
-    }
-    let shape = match &b.open {
-        Some(open) => open.shape,
-        None => open_segment(&setup.config.schema, b, ws)?,
-    };
-    if b.next < decoded {
-        meter.charge(Charge::Upsert);
-        return apply_block(shape, b, table, ws, &mut meter.stats).map(Filled::Moved);
-    }
-    if decoded < block.n {
-        meter.charge(Charge::Decode);
-        let groups = decode_block(setup, shape, b, ws);
-        meter.stats.spill.read.records += groups as u64;
-        return Ok(Filled::Moved(Consumed::All));
-    }
-    let unread = &ws.read[b.cursor.pos..b.cursor.end];
-    let (place, more) = (run::place(b.cursor), b.cursor.fetched < b.segment.bytes);
+) -> Result<Rebuilt, Error> {
+    let (schema, io_bytes) = (&setup.config.schema, setup.config.io_bytes);
     let room = room(&setup.config);
-    match run::next(unread, place, more, shape, room, &mut ws.decoded) {
-        Next::Block(block) => b.cursor.block = block,
-        Next::Refill => {
-            return read_segment(io_bytes, b, blocks, &mut ws.read, &mut meter.stats.spill)
+    loop {
+        if b.cursor.fetched == 0 {
+            if let Some(read) = read_segment(io_bytes, b, blocks, ws, meter)? {
+                return Ok(Rebuilt::Read(read));
+            }
         }
-        Next::Exhausted => {
-            meter.stats.spill.read.runs += 1;
-            let Some(previous) = b.open.take().and_then(|open| open.previous) else {
-                return Ok(Filled::Ended);
-            };
-            (b.segment, b.cursor) = (previous, run::Cursor::default());
+        let shape = match &b.open {
+            Some(open) => open.shape,
+            None => {
+                b.open = Some(open_segment(schema, b, ws)?);
+                continue;
+            }
+        };
+        let (block, decoded) = (b.cursor.block, b.decoded.1);
+        if b.next < decoded {
+            meter.charge(Charge::Upsert);
+            let consumed = apply_block(shape, b, table, ws, &mut meter.stats)?;
+            if let Some(short) = short(consumed) {
+                return Ok(Rebuilt::Short(short));
+            }
+            continue;
         }
-        Next::Corrupt => return Err(Error::CorruptRun(b.segment.run)),
+        if decoded < block.n {
+            meter.charge(Charge::Decode);
+            let groups = decode_block(setup, shape, b, ws);
+            meter.stats.spill.read.records += groups as u64;
+            continue;
+        }
+        if block.n > 0 {
+            b.cursor.pos += block.len;
+            (b.cursor.block, b.decoded, b.next) = (run::Block::default(), (0, 0), 0);
+        }
+        let unread = &ws.read[b.cursor.pos..b.cursor.end];
+        let (place, more) = (run::place(b.cursor), b.cursor.fetched < b.segment.bytes);
+        match run::next(unread, place, more, shape, room, &mut ws.decoded) {
+            Next::Block(block) => b.cursor.block = block,
+            Next::Refill => {
+                if let Some(read) = read_segment(io_bytes, b, blocks, ws, meter)? {
+                    return Ok(Rebuilt::Read(read));
+                }
+            }
+            Next::Exhausted => {
+                meter.stats.spill.read.runs += 1;
+                let Some(previous) = b.open.take().and_then(|open| open.previous) else {
+                    return Ok(Rebuilt::Ended);
+                };
+                (b.segment, b.cursor) = (previous, run::Cursor::default());
+            }
+            Next::Corrupt => return Err(Error::CorruptRun(b.segment.run)),
+        }
     }
-    Ok(Filled::Moved(Consumed::All))
 }
 
 /// Bytes of spill run `run` to read into the read buffer, `len` of them after the `keep` left
@@ -79,8 +97,8 @@ pub(crate) struct Read {
     pub len: usize,
 }
 
-/// `b`'s reader once its next `len` bytes fill the read buffer after the `keep` left unread.
-pub(super) fn read_done(b: &mut Rebuild, keep: usize, len: usize) {
+/// `b`'s reader now that its next `len` bytes fill the read buffer after the `keep` left unread.
+pub(crate) fn read_done(b: &mut Rebuild, keep: usize, len: usize) {
     b.cursor = run::after_read(b.cursor, keep, len);
     b.read += len as u64;
 }
@@ -88,41 +106,32 @@ pub(super) fn read_done(b: &mut Rebuild, keep: usize, len: usize) {
 /// The bytes a table holding `held` now would hold with every group of `source`, when it is a
 /// partition, were the rest of its segments to fill it as fast as those read so far did: more
 /// than it needs when later segments repeat earlier keys. `held` for the streams.
-pub(crate) fn projected(source: &Source, held: usize) -> usize {
+pub(crate) fn projected(source: Source, held: usize) -> usize {
     match source {
-        Source::Partition(b) if b.read > 0 => {
-            let at = held as u128 * u128::from(b.bytes.max(b.read)) / u128::from(b.read);
+        Source::Partition { bytes, read } if read > 0 => {
+            let at = held as u128 * u128::from(bytes.max(read)) / u128::from(read);
             usize::try_from(at).unwrap_or(usize::MAX)
         }
-        _ => held,
+        Source::Partition { .. } | Source::Streams { .. } => held,
     }
 }
 
-/// The table has taken every row of the source: output its groups, or, when spills to `target`
-/// split them, spill the rest of them there too.
-pub(crate) fn end_fill(r: &mut Reducer, target: Option<Target>) -> Result<Phase, Error> {
-    match target {
-        None => Ok(output_table(r)),
-        Some(target) if r.resident.table.is_empty() => Ok(rebuild_split(r, target)),
-        Some(_) => start_spill(r, target, Then::Finish, None),
-    }
-}
-
-/// Read the segment's next bytes into the read buffer `read`, after those still unread: take the
-/// block kept in memory there, or have the host fill the buffer, which nothing reads before it
-/// has. The first read from the host allocates the buffer, as the first spill the spill block.
+/// Read the segment's next bytes into the read buffer, after those still unread: take the block
+/// kept in memory there, or have the host fill the buffer, which nothing reads before it has. The
+/// first read from the host allocates the buffer, as the first spill the spill block.
 fn read_segment(
     io_bytes: usize,
     b: &mut Rebuild,
     blocks: &mut Blocks,
-    read: &mut Box<[u8]>,
-    stats: &mut SpillStats,
-) -> Result<Filled, Error> {
+    ws: &mut Workspace,
+    meter: &mut Meter,
+) -> Result<Option<Read>, Error> {
+    let (read, stats) = (&mut ws.read, &mut meter.stats.spill);
     let segment = b.segment;
     let at = segment.offset + b.cursor.fetched;
     if at < segment.memory {
         stats.read.bytes += take_block(blocks, b, read, at)? as u64;
-        return Ok(Filled::Moved(Consumed::All));
+        return Ok(None);
     }
     // A kept block taken as the buffer holds its own length: the host fills a whole one.
     if read.len() < io_bytes {
@@ -131,8 +140,7 @@ fn read_segment(
     }
     let (keep, len) = run::refill(read, b.cursor, segment.bytes);
     stats.read.bytes += len as u64;
-    read_done(b, keep, len);
-    Ok(Filled::Read(Read {
+    Ok(Some(Read {
         run: segment.run,
         offset: at - segment.memory,
         until: segment.offset + segment.bytes - segment.memory,
@@ -144,7 +152,7 @@ fn read_segment(
 /// The first read of `b`'s segment is in `ws.read`: take its widths and the segment before it
 /// from its header, and its blocks from after it. A header that does not describe `s`'s
 /// columns at widths they take is a corrupt run.
-fn open_segment(s: &Schema, b: &mut Rebuild, ws: &mut Workspace) -> Result<Shape, Error> {
+fn open_segment(s: &Schema, b: &mut Rebuild, ws: &mut Workspace) -> Result<Open, Error> {
     let corrupt = Error::CorruptRun(b.segment.run);
     let columns = s.columns().columns();
     let bytes = &ws.read[b.cursor.pos..b.cursor.end];
@@ -155,8 +163,7 @@ fn open_segment(s: &Schema, b: &mut Rebuild, ws: &mut Workspace) -> Result<Shape
     }
     let shape = s.run_shape(widths);
     b.cursor.pos += run::header_len(columns);
-    b.open = Some(Open { shape, previous });
-    Ok(shape)
+    Ok(Open { shape, previous })
 }
 
 /// Decode the next groups of the block `b` is at, laid out as `shape`, into the workspace, as

@@ -62,17 +62,14 @@
 //! a block) fails the job before any of its groups is used.
 
 use crate::agg::{self, Agg};
-use crate::bypass;
 use crate::columns::Widen;
-use crate::grow::{give_back, refit};
 use crate::key;
 use crate::pack::MAX_FIXED;
 use crate::run::{self, Segment, Shape};
 use crate::schema::{group_hash, Keys, Schema};
-use crate::table::{clear, upsert, Batch, Consumed, Find, GroupTable, Part};
+use crate::table::{clear, upsert, Batch, Consumed, GroupTable, Part};
 use crate::{
-    filled, oom, Charge, Config, Error, Meter, Phase, Reducer, Resident, Run, Setup, Source, Spill,
-    SpillIo, Then, Work, Workspace,
+    filled, oom, Charge, Common, Config, Error, Resident, Run, Spill, SpillWait, Workspace,
 };
 
 mod blocks;
@@ -83,8 +80,8 @@ mod stats;
 pub(crate) use blocks::{block_budget, blocks_bytes, unused_grant, Blocks};
 use blocks::{keep, place, Place};
 use output::hold;
-pub(crate) use output::{fold, output_done, send};
-pub(crate) use rebuild::{end_fill, projected, rebuild, Read};
+pub(crate) use output::{cut_groups, fold, output_done, send, Folded};
+pub(crate) use rebuild::{projected, read_done, rebuild, Read, Rebuilt};
 pub use stats::{SpillStats, Volume};
 
 /// Partitions a spill splits groups into: one a value of a digit.
@@ -121,6 +118,22 @@ pub(crate) enum Fold {
     Continues,
 }
 
+/// How a source's pairs fold: into the group a partition before left in [`Common::folded`], its
+/// key `carried` bytes, or none; and how their last group `ends`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Folds {
+    pub ends: Fold,
+    pub carried: Option<usize>,
+}
+
+impl Folds {
+    /// A source that holds every pair of its groups, as the streams do.
+    pub(crate) const WHOLE: Folds = Folds {
+        ends: Fold::Ends,
+        carried: None,
+    };
+}
+
 /// The group the pairs of a segment that split by their group share: none yet, one (the hash
 /// of its group part), or more than one; or `Many` for any other segment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -151,24 +164,15 @@ impl Shared {
     }
 }
 
-/// The table has no room in `part` for the next row of `work`, and gets none: spill it. One group
-/// out of sketch room drops its dead sketch bytes instead: spilled, its contributions would meet
+/// The table has no room in `part`, and gets none: whether it made some without a spill. One
+/// group out of sketch room drops its dead sketch bytes: spilled, its contributions would meet
 /// again in one partition, which no split parts. `sketch_bytes` holds a row's longest sketches
 /// twice, so the group then takes any row.
-pub(crate) fn no_room(r: &mut Reducer, work: Work, part: Part) -> Result<Phase, Error> {
+pub(crate) fn repacked(r: &mut Common, part: Part) -> Result<bool, Error> {
     let (table, aggs) = (&mut r.resident.table, r.setup.config.schema.aggs());
     match (part, table.len()) {
-        (Part::Sketches, 1) if repack(table, &mut r.ws, aggs)? => Ok(work.phase(None)),
-        _ => spill_for(r, work, None),
-    }
-}
-
-/// Spill for want of room for `work`: a fold's pairs all go to the partitions it writes, each of
-/// which folds fewer.
-pub(crate) fn spill_for(r: &mut Reducer, work: Work, widen: Option<Widen>) -> Result<Phase, Error> {
-    match work {
-        Work::Fill { target } => start_spill(r, target, Then::Fill, widen),
-        Work::Fold => start_spill(r, None, Then::Finish, widen),
+        (Part::Sketches, 1) => repack(table, &mut r.ws, aggs),
+        _ => Ok(false),
     }
 }
 
@@ -242,25 +246,31 @@ pub(crate) struct Partition {
     fold: Fold,
 }
 
+/// Where a source's spills put its groups: in partitions its first creates, parting them by the
+/// split, and the rest write too.
+#[derive(Clone, Copy)]
+pub(crate) enum Parts {
+    Unwritten(Split),
+    Written(Target),
+}
+
 /// The 16 partitions the spills of the receiving reducer, or of a partition's rebuild, write:
 /// from `first` in [`Spills::partitions`], by digit, split by `split`.
 #[derive(Clone, Copy)]
 pub(crate) struct Target {
-    first: usize,
+    pub first: usize,
     split: Split,
 }
 
-/// The partition being rebuilt: what its segments' pairs share, how its spills split it, how its
-/// folded group ends, and the place of its reader: in `segment`, `open` once its header is read.
-/// Of the block the cursor is at, groups `decoded` are in the workspace, from `next` not yet
-/// applied.
+/// The partition being rebuilt: how its pairs fold, and the place of its reader: in `segment`,
+/// `open` once its header is read. Of the block the cursor is at, groups `decoded` are in the
+/// workspace, from `next` not yet applied.
+#[derive(Clone, Copy)]
 pub(crate) struct Rebuild {
-    shared: Shared,
-    split: Split,
-    fold: Fold,
+    pub folds: Folds,
     /// Bytes of the partition's segments, and those read so far.
-    bytes: u64,
-    read: u64,
+    pub bytes: u64,
+    pub read: u64,
     segment: Segment,
     open: Option<Open>,
     cursor: run::Cursor,
@@ -275,18 +285,9 @@ struct Open {
     previous: Option<Segment>,
 }
 
-/// How the folded group of the table being output ends: a table that never spilled holds every
-/// pair of its groups.
-fn ends(source: &Source) -> Fold {
-    match source {
-        Source::Streams(_) => Fold::Ends,
-        Source::Partition(b) => b.fold,
-    }
-}
-
 /// The split of a receiving reducer's spills: pairs by their group, unless they have no group
 /// parts.
-fn receiving(s: &Schema) -> Split {
+pub(crate) fn receiving(s: &Schema) -> Split {
     let by = match s.keys() {
         Keys::Pairs { .. } if s.group_layout().fixed() > 0 => By::Group,
         _ => By::Key,
@@ -294,15 +295,9 @@ fn receiving(s: &Schema) -> Split {
     Split { by, level: 1 }
 }
 
-/// Start a spill of the resident groups to the partitions of `target`, which then goes on as
-/// `then`, once the emptied table widens the column `widen`, when the spill is for it. The first
-/// spill of the source creates the partitions it writes.
-fn start_spill(
-    r: &mut Reducer,
-    target: Option<Target>,
-    then: Then,
-    widen: Option<Widen>,
-) -> Result<Phase, Error> {
+/// Start a spill of the resident groups, creating the partitions it writes when it is its
+/// source's first, for the column `widen` when one is too narrow.
+pub(crate) fn start(r: &mut Common, parts: Parts, widen: Option<Widen>) -> Result<Spill, Error> {
     // The first spill allocates the spill block, the LZ4 buffers and the list of partitions:
     // a reducer that never spills never holds them.
     if r.ws.spill.is_empty() {
@@ -315,11 +310,12 @@ fn start_spill(
     }
     r.meter.charge(Charge::Finalize);
     let schema = &r.setup.config.schema;
-    let target = match target {
-        Some(target) => target,
-        None => {
-            r.meter.stats.spill.split += u64::from(matches!(r.source, Source::Partition(_)));
-            open_partitions(schema, &r.source, &mut r.spills.partitions)?
+    let target = match parts {
+        Parts::Written(target) => target,
+        Parts::Unwritten(split) => {
+            // Every source but the streams, which spill first, is a partition split again.
+            r.meter.stats.spill.split += u64::from(r.spills.runs > 0);
+            open_partitions(schema, split, &mut r.spills.partitions)?
         }
     };
     r.spills.writing = order_by_partition(&mut r.resident, schema, target.split);
@@ -327,38 +323,20 @@ fn start_spill(
     let widths = &mut r.ws.widths[WRITE * columns..][..columns];
     r.resident.table.states().widths(widths);
     r.meter.stats.spill.spilled.runs += 1;
-    let spill = Spill {
+    Ok(Spill {
         run: new_run(&mut r.spills),
         written: 0,
         target,
-        then,
         widen,
-    };
-    Ok(Phase::Spilling { spill, io: None })
+    })
 }
 
-/// Create the 16 partitions the spills of `source` write, after those still to rebuild: they
-/// split as the streams' do, or as the partition being rebuilt says, which for one group's pairs
-/// is by their own hash. The one of digit 0, rebuilt last, ends as the partition being rebuilt
-/// does.
+/// Create the 16 partitions of a source's groups by `split`, after those still to rebuild.
 fn open_partitions(
     schema: &Schema,
-    source: &Source,
+    split: Split,
     partitions: &mut Vec<Partition>,
 ) -> Result<Target, Error> {
-    // Pairs all of one group, which no hash of their group splits. Groups are told apart by
-    // their hashes: two sharing 64 bits in one partition would fold as one, which the output
-    // refuses ([`fold`]).
-    let split = match source {
-        Source::Streams(_) => receiving(schema),
-        Source::Partition(b) if b.split.by == By::Group && matches!(b.shared, Shared::One(_)) => {
-            Split {
-                by: By::Key,
-                level: 1,
-            }
-        }
-        Source::Partition(b) => b.split,
-    };
     if split.level > MAX_LEVEL {
         return Err(Error::Internal(
             "more groups than the table holds share 64 bits of hash",
@@ -463,45 +441,34 @@ fn partition_at(bounds: &[usize; FAN + 1], written: usize) -> usize {
 /// Keep blocks of `spill` in memory until its next step is the host's, and say what: to write a
 /// block, to grant room to keep one, or to seal the run once all are written. None when the host
 /// holds nothing of the run, so has nothing to seal.
-pub(crate) fn spill(
-    setup: &Setup,
-    resident: &Resident,
-    spills: &mut Spills,
-    spill: &mut Spill,
-    ws: &mut Workspace,
-    meter: &mut Meter,
-) -> Result<Option<SpillIo>, Error> {
-    while spill.written < resident.table.len() {
-        let goes = place(setup, resident.held, &spills.blocks, spill.run);
+pub(crate) fn spill(r: &mut Common, spill: &mut Spill) -> Result<Option<SpillWait>, Error> {
+    r.meter.charge(Charge::Other);
+    while spill.written < r.resident.table.len() {
+        let goes = place(&r.setup, r.resident.held, &r.spills.blocks, spill.run);
         if let Place::Ask(extra) = goes {
-            return Ok(Some(SpillIo::KeepBlocks { extra }));
+            return Ok(Some(SpillWait::KeepBlocks { extra }));
         }
-        let (len, groups) = put_block(setup, resident, spills, spill, ws)?;
-        let spilled = &mut meter.stats.spill;
+        let (len, groups) = put_block(r, spill)?;
+        let spilled = &mut r.meter.stats.spill;
         spilled.spilled.records += groups as u64;
         spilled.spilled.bytes += len as u64;
         if let Place::Host = goes {
-            return Ok(Some(SpillIo::Write { len, groups }));
+            return Ok(Some(SpillWait::Write { len, groups }));
         }
-        spill.run = keep(&mut spills.blocks, spill.run, &ws.spill[..len])?;
+        spill.run = keep(&mut r.spills.blocks, spill.run, &r.ws.spill[..len])?;
         spill.written += groups;
         spilled.in_memory += len as u64;
     }
-    Ok((spill.run.memory < spill.run.bytes).then_some(SpillIo::Seal))
+    Ok((spill.run.memory < spill.run.bytes).then_some(SpillWait::Seal))
 }
 
 /// Put the next block of resident groups, by partition, each partition's first block after its
 /// segment's header, in the spill buffer: its bytes, and its groups.
 // Out of the step machine, as [`run::next`] is.
 #[inline(never)]
-fn put_block(
-    setup: &Setup,
-    resident: &Resident,
-    spills: &mut Spills,
-    spill: &Spill,
-    ws: &mut Workspace,
-) -> Result<(usize, usize), Error> {
-    let (s, table) = (&setup.config.schema, &resident.table);
+fn put_block(r: &mut Common, spill: &Spill) -> Result<(usize, usize), Error> {
+    let (s, table) = (&r.setup.config.schema, &r.resident.table);
+    let (spills, ws) = (&mut r.spills, &mut r.ws);
     let Spill { run, written, .. } = *spill;
     let p = partition_at(&spills.writing.bounds, written);
     let at = match written == spills.writing.bounds[p] {
@@ -511,10 +478,10 @@ fn put_block(
         }
         false => 0,
     };
-    let (room, columns) = (room(&setup.config), s.columns().columns());
+    let (room, columns) = (room(&r.setup.config), s.columns().columns());
     let widths = &ws.widths[WRITE * columns..][..columns];
     let shape = s.run_shape(widths);
-    let ids = &resident.order[written..spills.writing.bounds[p + 1]];
+    let ids = &r.resident.order[written..spills.writing.bounds[p + 1]];
     let (groups, key_bytes) = fitting(table, s, shape, room, ids, &mut ws.record);
     // A block holds a longest group, so every write takes at least one.
     if groups == 0 {
@@ -541,16 +508,16 @@ fn put_block(
     Ok((len, groups))
 }
 
-/// `spill`'s run is sealed: make each partition's segment of it the partition's newest, release
-/// the groups it holds, and go on.
-pub(crate) fn sealed(r: &mut Reducer, spill: Spill) -> Result<Phase, Error> {
-    let Spill { run, target, .. } = spill;
+/// `spill`'s run is sealed: make each partition's segment of it the partition's newest, and
+/// release the groups it holds.
+pub(crate) fn commit(r: &mut Common, spill: &Spill) {
+    let run = spill.run;
     r.meter.stats.spill.peak_run_bytes += run.bytes - run.memory;
     let writing = &r.spills.writing;
     let (bounds, mut end) = (&writing.bounds, run.bytes);
     for p in (0..FAN).rev().filter(|&p| bounds[p] < bounds[p + 1]) {
         let offset = writing.starts[p];
-        let partition = &mut r.spills.partitions[target.first + p];
+        let partition = &mut r.spills.partitions[spill.target.first + p];
         partition.newest = Some(Segment {
             run: run.id,
             offset,
@@ -562,51 +529,38 @@ pub(crate) fn sealed(r: &mut Reducer, spill: Spill) -> Result<Phase, Error> {
         end = offset;
     }
     clear(&mut r.resident.table);
-    // Only the receiving reducer's first spill gives anything back: from it on, a receiving
-    // table grows no further than `most_held` (`receiving_room`).
-    if let (Source::Streams(_), Then::Fill) = (&r.source, spill.then) {
-        give_back(&r.setup, &mut r.resident, &mut r.spills.blocks)?;
-    }
-    if let Some(w) = spill.widen {
-        refit(&r.setup, &mut r.resident, &mut r.meter, w)?;
-    }
-    let find = match (&mut r.source, spill.then) {
-        (Source::Streams(from), Then::Fill) => {
-            from.intake = bypass::next(from.intake, bypass::RECEIVING);
-            from.intake.find()
-        }
-        _ => Find::ByKey,
-    };
-    r.resident.table.set_find(find);
-    Ok(match spill.then {
-        Then::Fill => Phase::Filling {
-            target: Some(target),
-            io: None,
-        },
-        Then::Finish => rebuild_split(r, target),
-    })
 }
 
-/// The source's groups are all in the partitions of `target`: rebuild them.
-fn rebuild_split(r: &mut Reducer, target: Target) -> Phase {
-    let written = &mut r.spills.partitions[target.first..][..FAN];
-    settle_folds(written, ends(&r.source));
-    next_partition(r)
+/// The source's groups are all in the partitions of `target`: the last of them rebuilt ends its
+/// fold as `ends`.
+pub(crate) fn split_ends(spills: &mut Spills, target: Target, ends: Fold) {
+    settle_folds(&mut spills.partitions[target.first..][..FAN], ends);
 }
 
-/// Rebuild the next partition that holds segments, the last created first, so that a split
-/// partition's children come before the partitions after it, from its newest segment; once
-/// none is left, close.
-fn next_partition(r: &mut Reducer) -> Phase {
+/// The next partition to rebuild that holds segments, from its newest, folding into the group
+/// `carried` when one is, and where its own spills go. The last created comes first, so that a
+/// split partition's children come before the partitions after it.
+pub(crate) fn next_partition(r: &mut Common, carried: Option<usize>) -> Option<(Rebuild, Parts)> {
     while let Some(p) = r.spills.partitions.pop() {
         let Some(segment) = p.newest else {
             continue;
         };
         r.meter.stats.spill.rebuilt += 1;
-        r.source = Source::Partition(Rebuild {
-            shared: p.shared,
-            split: p.split,
-            fold: p.fold,
+        // Pairs all of one group, which no hash of their group splits. Groups are told apart by
+        // their hashes: two sharing 64 bits in one partition would fold as one, which the output
+        // refuses ([`fold`]).
+        let split = match (p.split.by, p.shared) {
+            (By::Group, Shared::One(_)) => Split {
+                by: By::Key,
+                level: 1,
+            },
+            _ => p.split,
+        };
+        let rebuild = Rebuild {
+            folds: Folds {
+                ends: p.fold,
+                carried,
+            },
             bytes: p.bytes,
             read: 0,
             segment,
@@ -614,13 +568,10 @@ fn next_partition(r: &mut Reducer) -> Phase {
             cursor: run::Cursor::default(),
             decoded: (0, 0),
             next: 0,
-        });
-        return Phase::Filling {
-            target: None,
-            io: None,
         };
+        return Some((rebuild, Parts::Unwritten(split)));
     }
-    Phase::Closing(None)
+    None
 }
 
 /// The partitions `parts` a spill split pairs into by their own hash, all written, fold one

@@ -1,8 +1,33 @@
 //! The step machine: applies the host's event, drives the reducer to its next operation and
 //! returns it as an action.
+//!
+//! [`advance`] alone moves the reducer from phase to phase, and only this module's functions
+//! say which comes next; what they call gets [`Common`], which has no phase in it. A step returns
+//! only once the phase waits for the host, or is final:
+//!
+//! | [`Phase`] | Waits for | Goes on to |
+//! |---|---|---|
+//! | `Receiving` | input, a growth | `Spilling` when a row finds no room; at the end, below |
+//! | `Rebuilding` | a read, a growth | the same |
+//! | `Spilling` | a write, a seal, room for blocks | what it was in, or the next partition ([`Then`]) |
+//! | `Folding` | a growth | `Sending`; refused, `Spilling` |
+//! | `Sending` | an output | the next partition |
+//! | `Closing` | the empty partial, the End frame | `Finished` |
+//! | `Finished`, `Failed` | nothing | none |
+//!
+//! A source's end ([`end_fill`]) goes on to `Spilling` when it spilled before and the table still
+//! holds groups; when it holds none, to the next partition; and when it never spilled, to
+//! `Folding` if its pairs need room to fold, else to `Sending`. The next partition
+//! ([`next_partition`]) is `Rebuilding`, or `Closing` once none is left. A phase that would have
+//! nothing to wait for, as `Sending` no groups, is passed over. Any goes to `Failed`.
+//!
+//! Each event in each phase is in [`advance`], [`run`] and [`answer_phase`], and tried by
+//! `tests/events.rs`; what holds whenever a step returns, by `check.rs`.
 
 use core::ops::Range;
 
+#[cfg(debug_assertions)]
+use crate::check;
 use crate::grow::{answered, ask, give_back, refit};
 use crate::spill::{Folded, Folds, Parts, Rebuild, Rebuilt, Target};
 use crate::stream::{self, Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES};
@@ -62,11 +87,15 @@ const SENT_EARLY: Error = Error::Internal("a frame was sent before the streams e
 
 /// Apply `event`, run until the reducer needs something from the host, and say what.
 pub fn step(r: &mut Reducer, event: Event) -> Action<'_> {
+    #[cfg(debug_assertions)]
+    let before = check::before(r, event);
     r.common.meter.begin_step();
     if let Err(error) = advance(r, event) {
         r.phase = Phase::Failed(error);
     }
     r.common.meter.end_step();
+    #[cfg(debug_assertions)]
+    check::after(r, before);
     action(r)
 }
 
@@ -271,9 +300,6 @@ fn receiving(
     parts: Parts,
     mut room: Room,
 ) -> Result<Option<Phase>, Error> {
-    let source = Source::Streams {
-        spilled: matches!(parts, Parts::Written(_)),
-    };
     loop {
         match (room, &from.at) {
             (Room::Made, _) => {}
@@ -292,9 +318,11 @@ fn receiving(
         }
         let (table, ws, meter) = (&mut c.resident.table, &mut c.ws, &mut c.meter);
         room = match receive(&c.setup, &mut c.input, from, table, ws, meter) {
-            Ok(Received::Short(short)) => ask(c, source, short)?,
+            Ok(Received::Short(short)) => ask(c, Source::Streams, short)?,
             Ok(Received::Starved) => return Ok(None),
-            Ok(Received::Ended) => return end_fill(c, source, parts, Folds::WHOLE).map(Some),
+            Ok(Received::Ended) => {
+                return end_fill(c, Source::Streams, parts, Folds::WHOLE).map(Some)
+            }
             Err(error) => return Err(error),
         };
     }

@@ -88,7 +88,18 @@ fn the_exit_code_says_whose_the_failure_is() {
     let why = String::from_utf8_lossy(&no_room.stderr);
     assert!(why.ends_with("over the host's budget of 1\n"), "{why}");
 
-    for failed in [unknown, no_room] {
+    // Text no SQL is is the query's fault; SQL that WCOL may only not read is WCOL's limit.
+    let no_sql = wcol(&[BILLIONS_OF_ROWS, "SELECT v FROM hits WHERE v = 'x"]);
+    assert_eq!(no_sql.status.code(), Some(1));
+    let why = String::from_utf8_lossy(&no_sql.stderr);
+    assert_eq!(why, "invalid sql: unterminated string literal at 29\n");
+    let unread = wcol(&[BILLIONS_OF_ROWS, "SELECT [v] FROM hits"]);
+    assert_eq!(unread.status.code(), Some(2));
+    let why = String::from_utf8_lossy(&unread.stderr);
+    let unsupported = "sql is not supported by the planner: unexpected character at 7\n";
+    assert_eq!(why, unsupported);
+
+    for failed in [unknown, no_room, no_sql, unread] {
         assert!(failed.stdout.is_empty());
     }
 }

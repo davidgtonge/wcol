@@ -25,6 +25,7 @@ async function nodeOverTable() {
     onSetAlarm: async (): Promise<void> => undefined,
     onRead: async (): Promise<void> => undefined,
     onWrite: async (): Promise<void> => undefined,
+    onDeleteAll: async (): Promise<void> => undefined,
     reads: 0,
     alarm: null as number | null,
   };
@@ -54,6 +55,7 @@ async function nodeOverTable() {
     getAlarm: async () => io.alarm,
     // It deletes the object's alarm with its rows.
     async deleteAll() {
+      await io.onDeleteAll();
       await turn();
       io.alarm = null;
     },
@@ -96,7 +98,7 @@ const shard = (held: Awaited<ReturnType<typeof nodeOverTable>>) => ({
 });
 
 /** `call` once, inside the node's next await of `what`. */
-function during(io: Awaited<ReturnType<typeof nodeOverTable>>["io"], what: "onSetAlarm" | "onRead" | "onWrite", call: () => Promise<unknown>): void {
+function during(io: Awaited<ReturnType<typeof nodeOverTable>>["io"], what: "onSetAlarm" | "onRead" | "onWrite" | "onDeleteAll", call: () => Promise<unknown>): void {
   io[what] = async () => {
     io[what] = async () => undefined;
     await call();
@@ -167,6 +169,44 @@ describe("a concat task on a node", () => {
     during(held.io, "onRead", () => held.node.abortAttempt({ ...attempt, error: "superseded" }));
     await assert.rejects(held.node.runConcatTask(join), /node execution released: abortAttempt/);
     assert.equal(held.bucket.objects.has("out/all.parquet"), false);
+  });
+
+  it("stops, and writes no object, when its attempt is aborted while it uploads the file's last part", async () => {
+    const held = await nodeOverTable();
+    const join = await shardsToJoin(held);
+    const resume = held.bucket.resumeMultipartUpload.bind(held.bucket);
+    held.bucket.resumeMultipartUpload = (key, uploadId) => {
+      const upload = resume(key, uploadId);
+      const uploadPart = upload.uploadPart.bind(upload);
+      upload.uploadPart = async (...part) => {
+        await held.node.abortAttempt({ ...attempt, error: "superseded" });
+        return uploadPart(...part);
+      };
+      return upload;
+    };
+    await assert.rejects(held.node.runConcatTask(join), /node execution released: abortAttempt/);
+    assert.equal(held.bucket.objects.has("out/all.parquet"), false);
+  });
+});
+
+describe("a node whose storage is purged while a K-means load holds it", () => {
+  it("keeps no session of a load that finished as the purge came to delete the storage: it would have no alarm to end it", async () => {
+    const held = await nodeOverTable();
+    const [reading, deleting] = [deferred(), deferred()];
+    during(held.io, "onRead", async () => {
+      reading.resolve();
+      await deleting.promise;
+    });
+    const load = held.node.loadResidentKMeans(residentLoad(held));
+    await reading.promise;
+    during(held.io, "onDeleteAll", async () => {
+      deleting.resolve();
+      await load;
+    });
+    await held.node.purgeStorage();
+    const session = { ...attempt, sessionId: "session", normalization: new Uint8Array() };
+    await assert.rejects(held.node.normalizeResidentKMeans(session), /resident K-means session is missing or fenced/);
+    assert.equal(held.io.alarm, null);
   });
 });
 

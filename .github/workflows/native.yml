@@ -32,8 +32,6 @@ permissions:
   contents: read
 
 jobs:
-  # native_bench's work counters and instruction counts on the 500k sample, against
-  # scripts/speed-gate-baseline.json (docs/speed-gate.md). Its own job, beside `check`.
   speed-gate:
     runs-on: ubuntu-24.04
     steps:
@@ -60,3 +58,6 @@ jobs:
           path: |
             data/speed-gate.json
             data/speed-gate-cachegrind
+
+  # Every ClickBench answer natively on the 500k sample, against DuckDB under the ladder's
+  # oracle rules, on x86-64 and arm64: one thread, four, and four spilling (docs/ci.md).

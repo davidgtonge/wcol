@@ -11,19 +11,20 @@
 //! - `input`: the streams, lent. A stream's read cursor is its only progress; a frame
 //!   stays in its stream, and a lent buffer holding it stays lent, until every row of it has
 //!   been applied.
-//! - `source`: whose rows the table takes. The streams': the one frame being applied, and
-//!   `next`, the first row of it not yet applied. Nothing else tracks input progress. The frame
-//!   is checked whole when it is taken, then copied a slice of rows at a time into
-//!   `ws.key_offsets`/`ws.rows`, whose keys and sketches stay in the frame; which slice is held
-//!   there is a cache, re-derivable from the frame.
 //! - `resident`: the table of groups, and the bytes it may take. `spills`: the groups spilled
 //!   and not yet output, by partition, each its newest segment, whose header links the one
 //!   before ([`spill`]).
 //! - `phase`: what the reducer is doing, and the one operation it waits for, with all that only
-//!   that phase knows. `carry`: what the output of one partition leaves for the next's.
-//! - `setup`: what is fixed at open. `ws`: buffers a step fills before it reads them, but for
-//!   what a pending operation reads or writes, and the decoded slice. `meter`: what is counted
-//!   and timed.
+//!   that phase knows; [`machine`] has the moves between them. While receiving, that is the one
+//!   frame being applied, and `next`, the first row of it not yet applied: nothing else tracks
+//!   input progress. The frame is checked whole when it is taken, then copied a slice of rows at
+//!   a time into `ws.key_offsets`/`ws.rows`, whose keys and sketches stay in the frame. While
+//!   rebuilding, it is the partition's reader ([`spill::Rebuild`]).
+//! - `owed` and `folded`: what the output of one partition leaves for the next's.
+//! - `setup`: what is fixed at open. `meter`: what is counted and timed.
+//! - `ws`: buffers. Most are scratch, filled by the step that reads them, but some outlive one:
+//!   the decoded rows, and the read block they came from with its `widths`, until every row is
+//!   applied; the spill block and its `widths`, until its run is written.
 //!
 //! [`Reducer::bytes_for`] is the most a reducer holds, but for a carry of [`MAX_FRAME`] a stream
 //! allocates the first time a lent buffer cuts a frame. What it spilled is in it: a partition is
@@ -58,6 +59,8 @@ mod budget;
 mod bypass;
 mod bytes;
 mod charge;
+#[cfg(debug_assertions)]
+mod check;
 mod checked;
 mod columns;
 pub mod combine;
@@ -353,9 +356,7 @@ struct Rank {
 /// Whose rows the table took, which bounds the bytes it may hold (`grow::table_room`).
 #[derive(Clone, Copy)]
 enum Source {
-    Streams {
-        spilled: bool,
-    },
+    Streams,
     /// A partition's: `read` of the `bytes` of its segments.
     Partition {
         bytes: u64,

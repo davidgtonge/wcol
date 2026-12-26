@@ -97,6 +97,14 @@ pub(crate) struct Read {
     pub len: usize,
 }
 
+impl Rebuild {
+    /// Whether decoded groups wait to be applied.
+    #[cfg(debug_assertions)]
+    pub(crate) fn has_rows(&self) -> bool {
+        self.next < self.decoded.1
+    }
+}
+
 /// `b`'s reader now that its next `len` bytes fill the read buffer after the `keep` left unread.
 pub(crate) fn read_done(b: &mut Rebuild, keep: usize, len: usize) {
     b.cursor = run::after_read(b.cursor, keep, len);
@@ -112,7 +120,7 @@ pub(crate) fn projected(source: Source, held: usize) -> usize {
             let at = held as u128 * u128::from(bytes.max(read)) / u128::from(read);
             usize::try_from(at).unwrap_or(usize::MAX)
         }
-        Source::Partition { .. } | Source::Streams { .. } => held,
+        Source::Partition { .. } | Source::Streams => held,
     }
 }
 

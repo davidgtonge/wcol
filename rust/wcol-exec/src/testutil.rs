@@ -21,8 +21,8 @@ use crate::tasks::output::combine::testing::scan_stream;
 use crate::tasks::reduce::frames::decode;
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::{
-    decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, RunParts, RUN_PART_BYTES,
-    SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
+    decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, HostAnswer, RunParts,
+    RUN_PART_BYTES, SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
 };
 use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
 use wcol_data::OwnedWcolBatch;
@@ -266,7 +266,7 @@ pub(crate) fn drive_pool_watched(
             // the rest.
             if s.spill_op() == SPILL_OP_GROW {
                 let plan = decode_grow(s.spill_append_bytes()).unwrap();
-                s.complete_spill(grant(plan))?;
+                s.complete_spill(HostAnswer::growth(grant(plan)))?;
             } else {
                 serve(&mut s);
             }
@@ -318,7 +318,7 @@ impl SpillHost {
                 if self.fail_put == Some(self.puts.len()) {
                     self.puts
                         .push((plan.object_key, plan.part, plan.last, body.len()));
-                    return s.complete_spill(false).unwrap();
+                    return s.complete_spill(HostAnswer::run(false)).unwrap();
                 }
                 let run = self.runs.entry(plan.object_key.clone()).or_default();
                 if plan.part == 1 {
@@ -349,7 +349,7 @@ impl SpillHost {
             }
             op => panic!("unsupported spill op {op}"),
         }
-        s.complete_spill(true).unwrap();
+        s.complete_spill(HostAnswer::run(true)).unwrap();
     }
 }
 

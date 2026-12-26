@@ -103,9 +103,7 @@ pub(crate) fn growth(r: &Common, source: Source, part: Part) -> Result<Option<Gr
     let past = have >= most
         && match source {
             Source::Partition { .. } => true,
-            Source::Streams { spilled } => {
-                receiving_room(&r.setup, spilled) > r.setup.dims.most_held
-            }
+            Source::Streams => receiving_room(r) > r.setup.dims.most_held,
         };
     let to = match past {
         true => have.saturating_mul(2),
@@ -148,7 +146,7 @@ fn table_room(r: &Common, source: Source, temporary: usize) -> Result<usize, Err
             let blocks = spill::blocks_bytes(&r.spills.blocks);
             r.setup.dims.most_held + spill::block_budget(config, blocks)
         }
-        Source::Streams { spilled } => receiving_room(&r.setup, spilled),
+        Source::Streams => receiving_room(r),
     };
     let growth = growth_bytes(config).map_err(|_| Error::Internal("a growth's size"))?;
     Ok(room.saturating_sub(temporary.saturating_sub(growth)))
@@ -160,11 +158,11 @@ fn table_room(r: &Common, source: Source, temporary: usize) -> Result<usize, Err
 /// never spills, and one whose groups do not still keeps its first spill in memory, as a spill
 /// writes fewer bytes than the table holds; that spill gives back what the table held past
 /// that size ([`give_back`]).
-fn receiving_room(setup: &Setup, spilled: bool) -> usize {
-    let most = setup.dims.most_held;
-    match spilled {
+fn receiving_room(r: &Common) -> usize {
+    let most = r.setup.dims.most_held;
+    match r.spills.spilled() {
         true => most,
-        false => most.max(most.saturating_add(setup.config.block_memory) / 2),
+        false => most.max(most.saturating_add(r.setup.config.block_memory) / 2),
     }
 }
 
@@ -176,7 +174,7 @@ fn funded(r: &Common, source: Source, of: Grown, need: usize, temporary: usize) 
     let more = need.saturating_sub(r.resident.held);
     let unused = match source {
         Source::Partition { .. } => spill::unused_grant(&r.spills.blocks),
-        Source::Streams { .. } => 0,
+        Source::Streams => 0,
     };
     let from_blocks = more.min(unused);
     Growth {

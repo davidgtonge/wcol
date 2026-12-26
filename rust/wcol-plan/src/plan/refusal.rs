@@ -84,6 +84,23 @@ pub(crate) fn bad_input(message: impl Into<Cow<'static, str>>) -> WcolError {
     WcolError::new(ErrorClass::BadInput, message)
 }
 
+/// What a job says before why the planner does not run its SQL.
+pub(crate) const UNSUPPORTED: &str = "sql is not supported by the planner";
+
+/// SQL the parser stops at is refused where it may be SQL outside what the parser reads, and
+/// the request's where no SQL reads so: the one place a parse error gets its class and words.
+impl From<sql_parser::ParseError> for WcolError {
+    fn from(error: sql_parser::ParseError) -> Self {
+        let sql_parser::ParseError { kind, msg, at } = error;
+        match kind {
+            sql_parser::ParseErrorKind::Unsupported => {
+                refused(format!("{UNSUPPORTED}: {msg} at {at}"))
+            }
+            sql_parser::ParseErrorKind::Invalid => bad_input(format!("invalid sql: {msg} at {at}")),
+        }
+    }
+}
+
 /// SQL the planner cannot read, or asks for what it does not run, is refused; SQL that names
 /// what the table lacks, or compares across types, is the request's.
 impl From<sql_parser::PlanError> for WcolError {
@@ -149,5 +166,130 @@ mod tests {
             (wrong.class(), wrong.as_str()),
             (ErrorClass::Bug, "empty aggregate")
         );
+    }
+
+    /// What a parse error of `sql` is to a job: its class and words.
+    fn said(sql: &str) -> (ErrorClass, String) {
+        let error = sql_parser::parse_query(sql).map(drop).unwrap_err();
+        let error = WcolError::from(error);
+        (error.class(), error.as_str().to_owned())
+    }
+
+    /// Text DuckDB's parser refuses too is the request's to change, and says it is invalid.
+    #[test]
+    fn sql_that_no_sql_is_is_bad_input() {
+        let cases = [
+            (
+                "SELECT a FROM t WHERE b = 'x",
+                "unterminated string literal at 26",
+            ),
+            ("SELECT \"a FROM t", "unterminated quoted identifier at 7"),
+            ("SELECT a FROM t /* why", "unterminated comment at 16"),
+            ("SELECT \"\" FROM t", "empty quoted identifier at 7"),
+            ("SELECT a AS \"\" FROM t", "empty quoted identifier at 12"),
+            ("SELECT a \\ b FROM t", "unexpected character at 9"),
+            ("SELECT CASE a END FROM t", "CASE needs a WHEN at 14"),
+            ("SELECT CASE a ELSE 1 END FROM t", "CASE needs a WHEN at 14"),
+            ("SELECT CASE END FROM t", "CASE needs a WHEN at 12"),
+            ("SELECT CASE ELSE 1 END FROM t", "CASE needs a WHEN at 12"),
+        ];
+        for (sql, why) in cases {
+            let invalid = (ErrorClass::BadInput, format!("invalid sql: {why}"));
+            assert_eq!(said(sql), invalid, "{sql:?}");
+        }
+    }
+
+    /// Text that may be SQL the parser does not read stays refused, in the words it had: what
+    /// DuckDB reads, and what it may read otherwise than the lexer does.
+    #[test]
+    fn sql_the_parser_does_not_read_stays_refused() {
+        let cases = [
+            // DuckDB has integers past 64 bits, and a quote in a quoted name.
+            (
+                "SELECT 9223372036854775808 FROM t",
+                "an integer above 9223372036854775807 at 7",
+            ),
+            (
+                "SELECT -9223372036854775809 FROM t",
+                "an integer below -9223372036854775808 at 7",
+            ),
+            (
+                "SELECT a FROM t LIMIT 18446744073709551616",
+                "an integer past 64 bits at 22",
+            ),
+            (
+                "SELECT \"a\"\"b\" FROM t",
+                "quotes inside quoted identifiers are not supported at 7",
+            ),
+            // Characters DuckDB's SQL has: operators, parameters, lists, structs, a column by its
+            // place, a backtick around a name, letters past ASCII, a form feed as white space.
+            ("SELECT {'a': 1} FROM t", "unexpected character at 7"),
+            ("SELECT [a] FROM t", "unexpected character at 7"),
+            ("SELECT a] FROM t", "unexpected character at 8"),
+            ("SELECT a} FROM t", "unexpected character at 8"),
+            ("SELECT ? FROM t", "unexpected character at 7"),
+            ("SELECT $1 FROM t", "unexpected character at 7"),
+            ("SELECT #1 FROM t", "unexpected character at 7"),
+            ("SELECT @ a FROM t", "unexpected character at 7"),
+            ("SELECT a ^ 2 FROM t", "unexpected character at 9"),
+            ("SELECT a ! FROM t", "unexpected character at 9"),
+            ("SELECT a & 1 FROM t", "unexpected character at 9"),
+            ("SELECT a | 1 FROM t", "unexpected character at 9"),
+            ("SELECT a ` b FROM t", "unexpected character at 9"),
+            ("SELECT a[1:2] FROM t", "unexpected character at 8"),
+            ("SELECT caf\u{e9} FROM t", "unexpected character at 10"),
+            ("SELECT a\u{c}FROM t", "unexpected character at 8"),
+            // Control characters: DuckDB reads one as part of a name, a vertical tab as white
+            // space, and a NUL ends the text its command line reads.
+            ("SELECT a\u{1} FROM t", "unexpected character at 8"),
+            ("SELECT a \u{8}FROM t", "unexpected character at 9"),
+            ("SELECT a\u{b}FROM t", "unexpected character at 8"),
+            ("SELECT a \u{e}FROM t", "unexpected character at 9"),
+            ("SELECT a FROM t\u{1f}", "unexpected character at 15"),
+            ("\u{7f}SELECT a FROM t", "unexpected character at 0"),
+            ("SELECT a FROM t\0 nothing", "unexpected character at 15"),
+            ("SELECT ~a FROM t", "expected expression at 7"),
+            // Where the parser stops, not knowing whether the text is SQL.
+            ("SELEKT a FROM t", "unexpected token at 0"),
+            ("SELECT FROM t", "expected expression at 7"),
+            ("SELECT a FROM", "expected identifier at 13"),
+            ("SELECT a FROM t WHERE", "expected expression at 21"),
+            (
+                "SELECT * AS x FROM t",
+                "a name, EXCLUDE or REPLACE after a * at 14",
+            ),
+            ("SELECT * FROM t JOIN u", "a JOIN without ON or USING at 22"),
+            (
+                "SELECT CASE a COLLATE nocase WHEN 'x' THEN 1 END FROM t",
+                "CASE needs a WHEN at 14",
+            ),
+            // After a backslash or a `/*`, DuckDB may read on where the lexer stops: an escaped
+            // quote in an `E'...'` literal, a comment inside a comment.
+            (
+                "SELECT /* /* */ ' */ 'x' FROM t",
+                "unterminated string literal at 23",
+            ),
+            (
+                "SELECT a /* /* */ \\ */ FROM t",
+                "unexpected character at 18",
+            ),
+            (
+                "SELECT a FROM t WHERE b = E'a\\''",
+                "unterminated string literal at 27",
+            ),
+            (
+                "SELECT a FROM t WHERE b = '\\' OR c = 'x",
+                "unterminated string literal at 37",
+            ),
+            (
+                "SELECT a /* b */ FROM t WHERE c = \"",
+                "unterminated quoted identifier at 34",
+            ),
+            ("SELECT '\\', CASE a END FROM t", "CASE needs a WHEN at 19"),
+        ];
+        for (sql, why) in cases {
+            let words = format!("sql is not supported by the planner: {why}");
+            assert_eq!(said(sql), (ErrorClass::Refused, words), "{sql:?}");
+        }
     }
 }

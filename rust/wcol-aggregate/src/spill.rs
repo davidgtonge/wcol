@@ -11,7 +11,7 @@
 //! Once the streams end, the resident groups spill too, and each partition is rebuilt in the
 //! emptied table, one at a time: its segments read back a block at a time through one buffer,
 //! their groups upserted as an input frame's are, with the hashes they carry, and the table
-//! output as one that never spilled is ([`output::output_table`]). Every group of a partition is
+//! output as one that never spilled is ([`crate::machine`]). Every group of a partition is
 //! complete, its every spill being in that partition, so each group is output once. A table
 //! that appended rows ([`crate::bypass`]) holds a key in several groups, which spill to the
 //! same partition and so combine in its rebuild, which always finds groups by key.
@@ -224,6 +224,13 @@ pub(crate) struct Spills {
     writing: Segments,
 }
 
+impl Spills {
+    /// Whether any run was begun: whether the streams' groups have spilled.
+    pub(crate) fn spilled(&self) -> bool {
+        self.runs > 0
+    }
+}
+
 /// The segments of the run being written, one a partition: where each partition's groups start
 /// in the resident groups' order, where its segment starts in the run, and the group its pairs
 /// share. Filled as a spill starts, and read until its run is sealed.
@@ -314,7 +321,7 @@ pub(crate) fn start(r: &mut Common, parts: Parts, widen: Option<Widen>) -> Resul
         Parts::Written(target) => target,
         Parts::Unwritten(split) => {
             // Every source but the streams, which spill first, is a partition split again.
-            r.meter.stats.spill.split += u64::from(r.spills.runs > 0);
+            r.meter.stats.spill.split += u64::from(r.spills.spilled());
             open_partitions(schema, split, &mut r.spills.partitions)?
         }
     };
@@ -656,3 +663,34 @@ fn new_run(spills: &mut Spills) -> Run {
 /// Words of the resident groups' order a group: while spilling, its id and its partition; while
 /// folding pairs, a pair's group and a group's pairs.
 pub(crate) const ORDER_WORDS: usize = 2;
+
+/// Whether a partition's groups are still to rebuild.
+#[cfg(debug_assertions)]
+pub(crate) fn unread(spills: &Spills) -> bool {
+    spills.partitions.iter().any(|p| p.newest.is_some())
+}
+
+/// The partitions a source's spills write are the last created, and there are none before its
+/// first.
+#[cfg(debug_assertions)]
+pub(crate) fn check_parts(spills: &Spills, parts: Parts) {
+    if let Parts::Written(target) = parts {
+        assert_eq!(target.first + FAN, spills.partitions.len(), "not the last");
+    }
+}
+
+/// Each partition's segments are in runs begun, and add up to no less than its newest; the kept
+/// blocks add up to what is counted, within what was granted for them.
+#[cfg(debug_assertions)]
+pub(crate) fn check(spills: &Spills) {
+    for p in &spills.partitions {
+        assert_eq!(p.newest.is_some(), p.bytes > 0, "bytes of no segment");
+        if let Some(s) = p.newest {
+            assert!(
+                s.run < spills.runs && s.bytes <= p.bytes,
+                "a segment of no run"
+            );
+        }
+    }
+    blocks::check(&spills.blocks);
+}

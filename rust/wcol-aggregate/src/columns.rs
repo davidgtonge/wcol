@@ -110,7 +110,7 @@ impl Columns {
     }
 
     /// Bytes a group of column `c` takes now.
-    fn width(&self, c: usize) -> usize {
+    pub(crate) fn width(&self, c: usize) -> usize {
         self.stores[c].width(self.layout.ops[c])
     }
 

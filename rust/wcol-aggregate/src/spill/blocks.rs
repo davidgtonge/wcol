@@ -130,3 +130,16 @@ pub(super) fn take_block(
     read_done(b, 0, len);
     Ok(len)
 }
+
+/// The kept blocks are in the order written, hold the bytes counted, and with their list no more
+/// than was granted.
+#[cfg(debug_assertions)]
+pub(super) fn check(b: &Blocks) {
+    let lens = b.kept.iter().map(|(_, block)| block.len());
+    assert_eq!(b.held, lens.sum::<usize>(), "kept bytes miscounted");
+    assert!(b.kept.is_sorted_by_key(|k| k.0), "kept blocks out of order");
+    assert!(
+        b.held == 0 || blocks_bytes(b) <= b.granted,
+        "kept past the grant"
+    );
+}

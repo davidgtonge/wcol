@@ -296,13 +296,22 @@ describe("a container reducer's deadline alarm", () => {
   it("ends nothing when it fires between an attempt's graphs: the next one's reducer is prepared", async () => {
     const held = containerReducer();
     const { reducer, runs } = held;
-    await reducer.alarm();
     await endStepZero(held);
     await reducer.alarm();
     await reducer.prepareTask(prepare(1));
     await reducer.acceptEdge(edge(1, 0));
     assert.deepEqual(asked(runs[1], "/input"), ["PUT /input/0"]);
     assert.equal(await reducer.abortAttempt(attempt), undefined, "the alarm was no failure of the attempt");
+  });
+
+  it("fails an edge that waits on an object that restarted: its reducer went with the instance that prepared it", async () => {
+    const { reducer } = containerReducer();
+    // An earlier instance set the alarm as it prepared the reducer; this one has prepared none.
+    const waiting = reducer.acceptEdge(edge(0, 0)).then(() => "accepted", String);
+    await reducer.alarm();
+    const ended = await Promise.race([waiting, new Promise<string>((resolve) => setTimeout(resolve, 500, "still waiting"))]);
+    assert.match(ended, /container reducer passed its \d+ ms deadline/);
+    await assert.rejects(reducer.prepareTask(prepare(0)), /container reducer passed its \d+ ms deadline/);
   });
 
   it("stops a container it finds running for no reducer of this object's", async () => {

@@ -7,7 +7,7 @@ use super::inline::has_window;
 use super::walk::{visit_all, visit_mut};
 use super::{Expr, OrderItem, Query, Reads, SelectItem};
 use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
-use wcol_data::catalog::{ColumnKind, MAX_GROUP_KEYS};
+use wcol_data::catalog::{ColumnKind, PhysicalType, MAX_GROUP_KEYS};
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{self, KeyOrder, Operand, SortKey, SortTarget};
 use wcol_predicate::{CmpOp, Predicate};
@@ -50,17 +50,40 @@ pub(super) use scaled::literal as decimal_literal;
 #[cfg(feature = "native")]
 pub(super) use {function::expression, scaled::result_scale};
 
+/// The numbers a column holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Numbers {
+    /// Integers of 32 bits, in which two of them are computed.
+    Int32,
+    /// Integers, whose sums are exact.
+    Int64,
+    /// Floats, and what DuckDB computes them as, which arithmetic reads as they are: a file's
+    /// as a DOUBLE, a step's as what it wrote them of.
+    Float(NumberKind),
+}
+
+impl Numbers {
+    /// A column of `physical` type's, whose floats DuckDB computes as `float`.
+    pub fn of(physical: PhysicalType, float: NumberKind) -> Option<Self> {
+        match physical {
+            PhysicalType::Int32 => Some(Self::Int32),
+            PhysicalType::Int64 => Some(Self::Int64),
+            _ => PhysicalType::is_float(physical).then_some(Self::Float(float)),
+        }
+    }
+
+    pub fn is_integer(self) -> bool {
+        matches!(self, Self::Int32 | Self::Int64)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Column<'a> {
     pub name: &'a str,
     pub kind: ColumnKind,
-    /// Whether it holds integers, whose sums are exact.
-    pub integer: bool,
-    /// Whether those integers are of 32 bits, in which two of them are computed.
-    pub narrow: bool,
-    /// What DuckDB computes the floats it holds as, which arithmetic reads as they are: a
-    /// file's as a DOUBLE, a step's as what it wrote them of. `None` of other than floats.
-    pub float: Option<NumberKind>,
+    /// The numbers it holds; `None` of text, and of numbers that are neither integers nor
+    /// floats, such as truths.
+    pub numbers: Option<Numbers>,
     /// How its values print, which says too what a literal compared with them means. Any
     /// other than plain is a type that no function, and no aggregate but a count, MIN or
     /// MAX, takes; but a DECIMAL is a number ([`scaled`]).

@@ -7,17 +7,31 @@ use std::slice::from_raw_parts;
 
 use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_exec::tasks::scan::held::{viewed, Bits, HeldColumn, HeldTable, HeldValues, TextBuffers};
+use wcol_exec::tasks::scan::held::{
+    Bits, HeldColumn, HeldTable, HeldValues, Ints, TextBuffers, Texts,
+};
 use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer_plan::Leaf;
-use wcol_plan::plan::held::{HeldFile, HeldValues as Known};
+use wcol_plan::plan::held::{Facts, HeldFile, HeldFileColumn};
 
 use super::{ArrowArray, ArrowArrayStream, ArrowSchema, NULLABLE};
 
 /// An Arrow stream's batches, held as a table ([`Tables::with_arrow`](crate::query::Tables)).
 pub struct ArrowTable {
-    pub(crate) file: HeldFile,
-    pub(crate) held: Held,
+    columns: Vec<Column>,
+    chunks: Vec<ArrowArray>,
+}
+
+/// A column of a table.
+enum Column {
+    Read {
+        leaf: Leaf,
+        layout: Layout,
+        /// Of the chunks held so far.
+        facts: Facts,
+    },
+    /// Of a type WCOL does not read.
+    Unread { name: String, ty: String },
 }
 
 /// The arrays of a table, whose columns lie as `layouts` say: `None` of a type WCOL does not read.
@@ -41,10 +55,24 @@ impl std::fmt::Debug for Held {
 // nothing holds the table; until then its threads only read them.
 unsafe impl Sync for Held {}
 
-/// How a column's values lie, by its format.
+/// How a column lies, as [`HeldValues`] has it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Kind {
+enum Layout {
     Bool,
+    Int(IntKind),
+    I128,
+    F32,
+    F64,
+    Text(TextKind),
+    /// A dictionary's keys and the texts they name.
+    Keyed {
+        keys: IntKind,
+        entries: TextKind,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum IntKind {
     I8,
     U8,
     I16,
@@ -53,21 +81,18 @@ enum Kind {
     U32,
     I64,
     U64,
-    F32,
-    F64,
-    I128,
-    Text,
-    LongText,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TextKind {
+    Short,
+    Long,
     View,
     Fixed(usize),
 }
 
-/// How a column lies: its values, or a dictionary's keys and the text they name.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Layout {
-    values: Kind,
-    entries: Option<Kind>,
-}
+/// A layout, and what planning calls the type of what lies so.
+type Typed<T> = (T, Physical, Logical);
 
 impl ArrowTable {
     /// Read `stream` to its end. A column of a type WCOL has none for is refused once a query
@@ -99,19 +124,10 @@ impl ArrowTable {
         if schema.text(schema.format) != "+s" {
             return Err(bad("a stream of no record batches"));
         }
-        let fields = schema.children()?;
-        let (leaves, layouts): (Vec<Leaf>, Vec<_>) =
-            fields.iter().map(|field| column(field)).unzip();
+        let columns = schema.children()?.into_iter().map(column).collect();
         Ok(Self {
-            file: HeldFile {
-                columns: vec![Known::default(); leaves.len()],
-                leaves,
-                chunks: Vec::new(),
-            },
-            held: Held {
-                layouts,
-                chunks: Vec::new(),
-            },
+            columns,
+            chunks: Vec::new(),
         })
     }
 
@@ -119,41 +135,64 @@ impl ArrowTable {
     fn add(&mut self, chunk: ArrowArray) -> WcolResult<()> {
         let rows = u32::try_from(chunk.length)
             .map_err(|_| bad("a batch of more than 4,294,967,295 rows"))?;
-        if chunk.n_children != self.held.layouts.len() as i64 {
+        if chunk.n_children != self.columns.len() as i64 {
             return Err(bad("a batch without a column for each field"));
         }
         let whole = chunk.valid(chunk.offset, rows as usize)?;
         if whole.is_some_and(|valid| !(0..rows as usize).all(|row| valid.get(row))) {
             return Err(bad("a batch that is NULL in some rows as a whole"));
         }
-        let HeldFile {
-            leaves, columns, ..
-        } = &mut self.file;
-        let columns = leaves.iter().zip(columns).zip(&self.held.layouts);
-        for (at, ((leaf, all), layout)) in columns.enumerate() {
-            let Some(layout) = layout else { continue };
-            let known =
-                (chunk.column(at, *layout)).and_then(|column| known(&column, rows as usize));
+        for (at, column) in self.columns.iter_mut().enumerate() {
+            let Column::Read {
+                leaf,
+                layout,
+                facts,
+            } = column
+            else {
+                continue;
+            };
+            let known = chunk
+                .column(at, *layout)
+                .and_then(|column| facts_of(&column, rows as usize));
             // Planning proves from the schema that a column has no NULL, and what runs relies on it.
             let known = known.and_then(|known| match known.nulls && leaf.max_def == 0 {
                 true => Err(bad("NULLs in a column that its schema says has none")),
                 false => Ok(known),
             });
             let known = known.map_err(|why| why.context(format!("column {}", leaf.name)))?;
-            all.nulls |= known.nulls;
-            all.bytes = all.bytes.saturating_add(known.bytes);
-            all.longest = all.longest.max(known.longest);
-            all.copied |= known.copied;
+            *facts = Facts {
+                nulls: facts.nulls | known.nulls,
+                bytes: facts.bytes.saturating_add(known.bytes),
+                longest: facts.longest.max(known.longest),
+                copied: facts.copied | known.copied,
+            };
         }
         if rows > 0 {
-            self.file.chunks.push(rows);
-            self.held.chunks.push(chunk);
+            self.chunks.push(chunk);
         }
         Ok(())
     }
 
     pub fn rows(&self) -> u64 {
-        self.file.rows()
+        self.chunks.iter().map(|chunk| chunk.length as u64).sum()
+    }
+
+    /// What planning reads of it, and what its scans do.
+    pub(crate) fn into_parts(self) -> (HeldFile, Held) {
+        let columns = self.columns.into_iter().map(|column| match column {
+            Column::Read {
+                leaf,
+                layout,
+                facts,
+            } => (HeldFileColumn::Read { leaf, facts }, Some(layout)),
+            Column::Unread { name, ty } => (HeldFileColumn::Unread { name, ty }, None),
+        });
+        let (columns, layouts) = columns.unzip();
+        // Seen to fit as each was added.
+        let rows = self.chunks.iter().map(|chunk| chunk.length as u32);
+        let file = HeldFile::new(columns, rows.collect());
+        let chunks = self.chunks;
+        (file, Held { layouts, chunks })
     }
 }
 
@@ -174,61 +213,124 @@ fn bad(why: &str) -> WcolError {
     WcolError::new(ErrorClass::BadInput, format!("an Arrow table with {why}"))
 }
 
-/// What `field` is as a column, and how it lies, if WCOL reads it.
-fn column(field: &ArrowSchema) -> (Leaf, Option<Layout>) {
+/// What `field` is as a column.
+fn column(field: &ArrowSchema) -> Column {
+    let name = field.text(field.name);
     let format = field.text(field.format);
     let read = match field.dictionary() {
-        None => plain(format).map(|(values, physical, logical)| {
-            let uuid = values == Kind::Fixed(16) && field.is_uuid();
-            let logical = if uuid { Logical::Uuid } else { logical };
-            let entries = None;
-            (Layout { values, entries }, physical, logical)
+        None => plain(field),
+        Some(entries) => ints(format).zip(texts(entries)).map(|(keys, entries)| {
+            let (entries, physical, logical) = entries;
+            let keys = keys.0;
+            (Layout::Keyed { keys, entries }, physical, logical)
         }),
-        Some(entries) => keyed(format, entries.text(entries.format)),
     };
-    let (layout, physical, logical) = match read {
-        Some((layout, physical, logical)) => (Some(layout), physical, logical),
-        // Refused as a Parquet column of a type WCOL does not know is, if a query reads it.
-        None => (None, Physical::ByteArray, Logical::Other(0)),
+    let Some((layout, physical, logical)) = read else {
+        let ty = type_name(field);
+        return Column::Unread {
+            name: name.into(),
+            ty,
+        };
     };
     let nullable = field.flags & NULLABLE != 0;
     let leaf = Leaf {
         logical,
-        ..Leaf::flat(field.text(field.name), physical, nullable)
+        ..Leaf::flat(name, physical, nullable)
     };
-    (leaf, layout)
+    Column::Read {
+        leaf,
+        layout,
+        facts: Facts::default(),
+    }
 }
 
-/// A column of `format` that is no dictionary's.
-fn plain(format: &str) -> Option<(Kind, Physical, Logical)> {
-    use Physical::{Boolean, ByteArray, Double, Float, Int32, Int64};
+/// What people call the type of `field`, which WCOL does not read.
+fn type_name(field: &ArrowSchema) -> String {
+    let format = field.text(field.format);
+    if field.dictionary().is_some() {
+        return "an Arrow dictionary of other than text".into();
+    }
+    let (of, _) = format.split_once(':').unwrap_or((format, ""));
+    let name = match of {
+        "n" => "Null",
+        "e" => "Float16",
+        "d" => "a decimal of more than 18 digits, of a scale outside them or not of 128 bits",
+        "tdm" => "Date64",
+        "tts" => "Time32 in seconds",
+        "tDs" | "tDm" | "tDu" | "tDn" => "Duration",
+        "tiM" | "tiD" | "tin" => "Interval",
+        "+l" | "+L" | "+vl" | "+vL" | "+w" => "a list",
+        "+s" => "a struct",
+        "+m" => "a map",
+        "+ud" | "+us" => "a union",
+        "+r" => "run-end encoded",
+        _ => return format!("of Arrow's format {format:?}"),
+    };
+    format!("{name} in Arrow")
+}
+
+/// An integer that is only that.
+fn ints(format: &str) -> Option<Typed<IntKind>> {
+    use Physical::{Int32, Int64};
     let int = |bits, signed| Logical::Integer { bits, signed };
     Some(match format {
-        "b" => (Kind::Bool, Boolean, Logical::None),
-        "c" => (Kind::I8, Int32, int(8, true)),
-        "C" => (Kind::U8, Int32, int(8, false)),
-        "s" => (Kind::I16, Int32, int(16, true)),
-        "S" => (Kind::U16, Int32, int(16, false)),
-        "i" => (Kind::I32, Int32, Logical::None),
+        "c" => (IntKind::I8, Int32, int(8, true)),
+        "C" => (IntKind::U8, Int32, int(8, false)),
+        "s" => (IntKind::I16, Int32, int(16, true)),
+        "S" => (IntKind::U16, Int32, int(16, false)),
+        "i" => (IntKind::I32, Int32, Logical::None),
         // Widened, as WCOL has no unsigned numbers.
-        "I" => (Kind::U32, Int64, Logical::None),
-        "l" => (Kind::I64, Int64, Logical::None),
-        "L" => (Kind::U64, Int64, Logical::None),
-        "f" => (Kind::F32, Float, Logical::None),
-        "g" => (Kind::F64, Double, Logical::None),
-        "u" => (Kind::Text, ByteArray, Logical::String),
-        "U" => (Kind::LongText, ByteArray, Logical::String),
-        "vu" => (Kind::View, ByteArray, Logical::String),
-        "vz" => (Kind::View, ByteArray, Logical::None),
-        "z" => (Kind::Text, ByteArray, Logical::None),
-        "Z" => (Kind::LongText, ByteArray, Logical::None),
-        "tdD" => (Kind::I32, Int32, Logical::Date),
+        "I" => (IntKind::U32, Int64, Logical::None),
+        "l" => (IntKind::I64, Int64, Logical::None),
+        "L" => (IntKind::U64, Int64, Logical::None),
+        _ => return None,
+    })
+}
+
+/// Text or bytes.
+fn texts(field: &ArrowSchema) -> Option<Typed<TextKind>> {
+    use Physical::{ByteArray, FixedLenByteArray};
+    let format = field.text(field.format);
+    Some(match format {
+        "u" => (TextKind::Short, ByteArray, Logical::String),
+        "U" => (TextKind::Long, ByteArray, Logical::String),
+        "vu" => (TextKind::View, ByteArray, Logical::String),
+        "z" => (TextKind::Short, ByteArray, Logical::None),
+        "Z" => (TextKind::Long, ByteArray, Logical::None),
+        "vz" => (TextKind::View, ByteArray, Logical::None),
+        _ => {
+            let width: usize = format.strip_prefix("w:")?.parse().ok()?;
+            let logical = match width {
+                16 if field.is_uuid() => Logical::Uuid,
+                1..=0x10_0000 => Logical::None,
+                _ => return None,
+            };
+            (TextKind::Fixed(width), FixedLenByteArray(width), logical)
+        }
+    })
+}
+
+/// A column of `field`, which is no dictionary.
+fn plain(field: &ArrowSchema) -> Option<Typed<Layout>> {
+    use Physical::{Boolean, Double, Float, Int32};
+    let format = field.text(field.format);
+    if let Some((kind, physical, logical)) = ints(format) {
+        return Some((Layout::Int(kind), physical, logical));
+    }
+    if let Some((kind, physical, logical)) = texts(field) {
+        return Some((Layout::Text(kind), physical, logical));
+    }
+    Some(match format {
+        "b" => (Layout::Bool, Boolean, Logical::None),
+        "f" => (Layout::F32, Float, Logical::None),
+        "g" => (Layout::F64, Double, Logical::None),
+        "tdD" => (Layout::Int(IntKind::I32), Int32, Logical::Date),
         _ => return parameterised(format),
     })
 }
 
-fn parameterised(format: &str) -> Option<(Kind, Physical, Logical)> {
-    use Physical::{FixedLenByteArray, Int32, Int64};
+fn parameterised(format: &str) -> Option<Typed<Layout>> {
+    use Physical::{Int32, Int64};
     let (of, parameters) = format.split_once(':').unwrap_or((format, ""));
     let unit = |of: &str| {
         Some(match of.as_bytes().last()? {
@@ -239,26 +341,20 @@ fn parameterised(format: &str) -> Option<(Kind, Physical, Logical)> {
             _ => return None,
         })
     };
+    let (narrow, wide) = (Layout::Int(IntKind::I32), Layout::Int(IntKind::I64));
     Some(match of {
         "ttm" | "ttu" | "ttn" => {
             let (unit, utc) = (unit(of)?, false);
-            let (kind, physical) = match unit {
-                TimeUnit::Seconds | TimeUnit::Millis => (Kind::I32, Int32),
-                TimeUnit::Micros | TimeUnit::Nanos => (Kind::I64, Int64),
+            let (layout, physical) = match unit {
+                TimeUnit::Seconds | TimeUnit::Millis => (narrow, Int32),
+                TimeUnit::Micros | TimeUnit::Nanos => (wide, Int64),
             };
-            (kind, physical, Logical::Time { unit, utc })
+            (layout, physical, Logical::Time { unit, utc })
         }
         // A zone says how to show an instant, which its value counts from UTC.
         "tss" | "tsm" | "tsu" | "tsn" => {
             let (unit, utc) = (unit(of)?, !parameters.is_empty());
-            (Kind::I64, Int64, Logical::Timestamp { unit, utc })
-        }
-        "w" => {
-            let width: usize = parameters
-                .parse()
-                .ok()
-                .filter(|width| (1..=1 << 20).contains(width))?;
-            (Kind::Fixed(width), FixedLenByteArray(width), Logical::None)
+            (wide, Int64, Logical::Timestamp { unit, utc })
         }
         "d" => {
             let mut parameters = parameters.split(',');
@@ -269,119 +365,81 @@ fn parameterised(format: &str) -> Option<(Kind, Physical, Logical)> {
             if next().unwrap_or(128) != 128 {
                 return None;
             }
-            (Kind::I128, Int64, Logical::Decimal { precision, scale })
+            (Layout::I128, Int64, Logical::Decimal { precision, scale })
         }
         _ => return None,
     })
 }
 
-/// A column of keys of `format`, each an entry of a dictionary of `entries`.
-fn keyed(format: &str, entries: &str) -> Option<(Layout, Physical, Logical)> {
-    use Kind::{LongText, Text, View, I16, I32, I64, I8, U16, U32, U64, U8};
-    let (values, _, Logical::None | Logical::Integer { .. }) = plain(format)? else {
-        return None;
+/// Refuse `texts` unless what scans rely on holds: offsets that never fall, and views within their
+/// buffers where `valid` says there is a value.
+fn check_texts(texts: Texts<'_>, valid: Option<Bits<'_>>) -> WcolResult<()> {
+    let (sound, why) = match texts {
+        Texts::Short { offsets, bytes } => {
+            let end = offsets.last().map_or(0, |end| *end as usize);
+            (
+                offsets.is_sorted() && end <= bytes.len(),
+                "offsets out of order",
+            )
+        }
+        Texts::Long { offsets, bytes } => {
+            let end = offsets.last().copied().unwrap_or(0);
+            (
+                offsets.is_sorted() && end <= bytes.len() as u64,
+                "offsets out of order",
+            )
+        }
+        Texts::Views { views, .. } => {
+            let mut held = (0..views.len()).filter(|&at| valid.is_none_or(|valid| valid.get(at)));
+            (
+                held.all(|at| texts.text(at).is_some()),
+                "views past their buffers",
+            )
+        }
+        Texts::Fixed { .. } => return Ok(()),
     };
-    let (kind, physical, logical) = plain(entries)?;
-    let read = matches!(values, I8 | U8 | I16 | U16 | I32 | U32 | I64 | U64)
-        && matches!(kind, Text | LongText | View);
-    let layout = Layout {
-        values,
-        entries: Some(kind),
-    };
-    read.then_some((layout, physical, logical))
+    sound.then_some(()).ok_or_else(|| bad(why))
 }
 
-/// What planning is told of `column`'s `rows` rows, once what its scans rely on is seen to hold:
-/// offsets that never fall, views within their buffers, and keys within their dictionary.
-fn known(column: &HeldColumn<'_>, rows: usize) -> WcolResult<Known> {
-    let within = |column: &HeldColumn<'_>| match &column.values {
-        HeldValues::Text { offsets, bytes } => {
-            offsets.is_sorted()
-                && offsets
-                    .last()
-                    .is_none_or(|end| *end as usize <= bytes.len())
-        }
-        HeldValues::LongText { offsets, bytes } => {
-            offsets.is_sorted() && offsets.last().is_none_or(|end| *end <= bytes.len() as u64)
-        }
-        HeldValues::Views { views, buffers } => (0..views.len())
-            .filter(|&row| column.is_valid(row))
-            .all(|row| viewed(&views[row], *buffers).is_some()),
-        HeldValues::Bools(_)
-        | HeldValues::I8(_)
-        | HeldValues::U8(_)
-        | HeldValues::I16(_)
-        | HeldValues::U16(_)
-        | HeldValues::I32(_)
-        | HeldValues::U32(_)
-        | HeldValues::I64(_)
-        | HeldValues::U64(_)
-        | HeldValues::I128(_)
-        | HeldValues::F32(_)
-        | HeldValues::F64(_)
-        | HeldValues::Fixed { .. }
-        | HeldValues::Keyed { .. } => true,
-    };
+/// What planning is told of `column`'s `rows` rows, once what its scans rely on is seen to hold.
+fn facts_of(column: &HeldColumn<'_>, rows: usize) -> WcolResult<Facts> {
     let mut nulls = column
         .valid
         .is_some_and(|valid| !(0..rows).all(|row| valid.get(row)));
-    let width = match &column.values {
-        HeldValues::Keyed { keys, entries } => {
-            let len = match &entries.values {
-                HeldValues::Text { offsets, .. } => offsets.len() - 1,
-                HeldValues::LongText { offsets, .. } => offsets.len() - 1,
-                HeldValues::Views { views, .. } => views.len(),
-                HeldValues::Bools(_)
-                | HeldValues::I8(_)
-                | HeldValues::U8(_)
-                | HeldValues::I16(_)
-                | HeldValues::U16(_)
-                | HeldValues::I32(_)
-                | HeldValues::U32(_)
-                | HeldValues::I64(_)
-                | HeldValues::U64(_)
-                | HeldValues::I128(_)
-                | HeldValues::F32(_)
-                | HeldValues::F64(_)
-                | HeldValues::Fixed { .. }
-                | HeldValues::Keyed { .. } => 0,
-            };
-            let mut known = within(entries);
-            for row in (0..rows).filter(|&row| column.is_valid(row)) {
-                match keys.key(row).filter(|&key| key < len) {
-                    Some(key) => nulls |= !entries.is_valid(key),
-                    None => known = false,
-                }
-            }
-            if !known {
-                return Err(bad("keys past their dictionary"));
-            }
-            4
-        }
-        HeldValues::Text { .. } | HeldValues::LongText { .. } => {
-            if !within(column) {
-                return Err(bad("offsets out of order"));
-            }
-            4
-        }
-        HeldValues::Views { .. } => {
-            if !within(column) {
-                return Err(bad("views past their buffers"));
-            }
-            16
-        }
-        HeldValues::Fixed { .. } => 0,
-        HeldValues::Bools(_) | HeldValues::I8(_) | HeldValues::U8(_) => 1,
-        HeldValues::I16(_) | HeldValues::U16(_) => 2,
-        HeldValues::I32(_) | HeldValues::U32(_) | HeldValues::F32(_) => 4,
-        HeldValues::I64(_) | HeldValues::U64(_) | HeldValues::F64(_) => 8,
+    let width = match column.values {
+        HeldValues::Bools(_) | HeldValues::Ints(Ints::I8(_) | Ints::U8(_)) => 1,
+        HeldValues::Ints(Ints::I16(_) | Ints::U16(_)) => 2,
+        HeldValues::Ints(Ints::I32(_) | Ints::U32(_)) | HeldValues::F32(_) => 4,
+        HeldValues::Ints(Ints::I64(_) | Ints::U64(_)) | HeldValues::F64(_) => 8,
         HeldValues::I128(_) => 16,
+        HeldValues::Texts(texts) => {
+            check_texts(texts, column.valid)?;
+            match texts {
+                Texts::Short { .. } | Texts::Long { .. } => 4,
+                Texts::Views { .. } => 16,
+                Texts::Fixed { .. } => 0,
+            }
+        }
+        HeldValues::Keyed {
+            keys,
+            entries,
+            valid,
+        } => {
+            check_texts(entries, valid)?;
+            let count = entries.count();
+            for row in (0..rows).filter(|&row| column.is_valid(row)) {
+                let key = keys.key(row).filter(|&key| key < count);
+                let key = key.ok_or_else(|| bad("keys past their dictionary"))?;
+                nulls |= valid.is_some_and(|valid| !valid.get(key));
+            }
+            4
+        }
     };
     let lengths = (0..rows).map(|row| column.text(row).len() as u64);
     let (bytes, longest) = lengths.fold((0, 0), |(sum, longest): (u64, u64), length| {
         (sum + length, longest.max(length))
     });
-    Ok(Known {
+    Ok(Facts {
         nulls,
         bytes: bytes + (rows * width) as u64,
         longest,
@@ -518,81 +576,88 @@ impl ArrowArray {
         if first < 0 || rows < 0 || child.offset < 0 || child.length < first.saturating_add(rows) {
             return Err(bad("a column shorter than its batch"));
         }
-        let keys = child.values(first as usize, rows as usize, layout.values)?;
-        let Some(kind) = layout.entries else {
-            return Ok(keys);
+        let (first, rows) = ((first + child.offset) as usize, rows as usize);
+        let values = match layout {
+            Layout::Bool => HeldValues::Bools(Bits {
+                bytes: child.buffer(1, 0, (first + rows).div_ceil(8))?,
+                offset: first,
+            }),
+            Layout::Int(kind) => HeldValues::Ints(child.ints(first, rows, kind)?),
+            Layout::I128 => HeldValues::I128(child.buffer(1, first, rows)?),
+            Layout::F32 => HeldValues::F32(child.buffer(1, first, rows)?),
+            Layout::F64 => HeldValues::F64(child.buffer(1, first, rows)?),
+            Layout::Text(kind) => HeldValues::Texts(child.texts(first, rows, kind)?),
+            Layout::Keyed { keys, entries } => {
+                // SAFETY: null, or an array that lives as long as this one.
+                let dictionary = unsafe { child.dictionary.as_ref() };
+                let dictionary = dictionary.ok_or_else(|| bad("keys without their dictionary"))?;
+                let (start, count) = (dictionary.offset, dictionary.length);
+                if start < 0 || count < 0 {
+                    return Err(bad("a dictionary of fewer than no entries"));
+                }
+                HeldValues::Keyed {
+                    keys: child.ints(first, rows, keys)?,
+                    entries: dictionary.texts(start as usize, count as usize, entries)?,
+                    valid: dictionary.valid(start, count as usize)?,
+                }
+            }
         };
-        // SAFETY: null, or an array that lives as long as this one.
-        let entries = unsafe { child.dictionary.as_ref() };
-        let entries = entries.ok_or_else(|| bad("keys without their dictionary"))?;
-        if entries.offset < 0 || entries.length < 0 {
-            return Err(bad("a dictionary of fewer than no entries"));
-        }
-        Ok(HeldColumn {
-            values: HeldValues::Keyed {
-                keys: Box::new(keys.values),
-                entries: Box::new(entries.values(0, entries.length as usize, kind)?),
-            },
-            valid: keys.valid,
+        let valid = child.valid(first as i64, rows)?;
+        Ok(HeldColumn { values, valid })
+    }
+
+    /// `rows` integers from place `first` of its buffer.
+    fn ints(&self, first: usize, rows: usize, kind: IntKind) -> WcolResult<Ints<'_>> {
+        Ok(match kind {
+            IntKind::I8 => Ints::I8(self.buffer(1, first, rows)?),
+            IntKind::U8 => Ints::U8(self.buffer(1, first, rows)?),
+            IntKind::I16 => Ints::I16(self.buffer(1, first, rows)?),
+            IntKind::U16 => Ints::U16(self.buffer(1, first, rows)?),
+            IntKind::I32 => Ints::I32(self.buffer(1, first, rows)?),
+            IntKind::U32 => Ints::U32(self.buffer(1, first, rows)?),
+            IntKind::I64 => Ints::I64(self.buffer(1, first, rows)?),
+            IntKind::U64 => Ints::U64(self.buffer(1, first, rows)?),
         })
     }
 
-    /// Its `rows` rows from `first`, of `kind`.
-    fn values(&self, first: usize, rows: usize, kind: Kind) -> WcolResult<HeldColumn<'_>> {
-        let first = first + self.offset as usize;
-        let values = match kind {
-            Kind::Bool => HeldValues::Bools(Bits {
-                bytes: self.buffer(1, 0, (first + rows).div_ceil(8))?,
-                offset: first,
-            }),
-            Kind::I8 => HeldValues::I8(self.buffer(1, first, rows)?),
-            Kind::U8 => HeldValues::U8(self.buffer(1, first, rows)?),
-            Kind::I16 => HeldValues::I16(self.buffer(1, first, rows)?),
-            Kind::U16 => HeldValues::U16(self.buffer(1, first, rows)?),
-            Kind::I32 => HeldValues::I32(self.buffer(1, first, rows)?),
-            Kind::U32 => HeldValues::U32(self.buffer(1, first, rows)?),
-            Kind::I64 => HeldValues::I64(self.buffer(1, first, rows)?),
-            Kind::U64 => HeldValues::U64(self.buffer(1, first, rows)?),
-            Kind::F32 => HeldValues::F32(self.buffer(1, first, rows)?),
-            Kind::F64 => HeldValues::F64(self.buffer(1, first, rows)?),
-            Kind::I128 => HeldValues::I128(self.buffer(1, first, rows)?),
-            Kind::View => HeldValues::Views {
+    /// `rows` texts from place `first` of its buffers.
+    fn texts(&self, first: usize, rows: usize, kind: TextKind) -> WcolResult<Texts<'_>> {
+        Ok(match kind {
+            TextKind::View => Texts::Views {
                 views: self.buffer(1, first, rows)?,
                 buffers: self,
             },
-            Kind::Fixed(width) => HeldValues::Fixed {
+            TextKind::Fixed(width) => Texts::Fixed {
                 width,
                 bytes: self.buffer(1, first * width, rows * width)?,
             },
             // An array of no rows may have no offsets.
-            Kind::Text if rows == 0 => HeldValues::Text {
+            TextKind::Short if rows == 0 => Texts::Short {
                 offsets: &[0],
                 bytes: &[],
             },
-            Kind::LongText if rows == 0 => HeldValues::LongText {
+            TextKind::Long if rows == 0 => Texts::Long {
                 offsets: &[0],
                 bytes: &[],
             },
-            Kind::Text => {
+            TextKind::Short => {
                 // Signed, and never below 0: below 0, they are out of order as unsigned.
                 let offsets: &[u32] = self.buffer(1, first, rows + 1)?;
                 let end = offsets[rows] as usize;
-                HeldValues::Text {
+                Texts::Short {
                     offsets,
                     bytes: self.buffer(2, 0, end)?,
                 }
             }
-            Kind::LongText => {
+            TextKind::Long => {
                 let offsets: &[u64] = self.buffer(1, first, rows + 1)?;
                 let end = usize::try_from(offsets[rows]).map_err(|_| bad("offsets too large"))?;
-                HeldValues::LongText {
+                Texts::Long {
                     offsets,
                     bytes: self.buffer(2, 0, end)?,
                 }
             }
-        };
-        let valid = self.valid(first as i64, rows)?;
-        Ok(HeldColumn { values, valid })
+        })
     }
 
     /// Which of `rows` rows from place `first` of its buffers have a value: `None` if all do, and

@@ -26,7 +26,10 @@ pub(crate) fn check_read(columns: &[u32], files: &TableFiles<'_>) -> WcolResult<
         let Some(leaf) = leaves.get(column as usize) else {
             continue;
         };
-        if let Some(why) = unread(leaf, || below_sign_bit(files.objects(), column)) {
+        let why = files
+            .unread(column)
+            .or_else(|| unread(leaf, || below_sign_bit(files.objects(), column)));
+        if let Some(why) = why {
             let name = leaf.name.clone();
             return Err(Refusal::Column { name, why }.into());
         }

@@ -9,12 +9,12 @@ use arrow_array::builder::StringViewBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Decimal128Type, Int32Type, Int64Type, Int8Type};
 use arrow_array::{
-    make_array, new_null_array, Array, ArrayRef, BooleanArray, DictionaryArray, Int32Array,
-    Int64Array, Int8Array, PrimitiveArray, RecordBatch, RecordBatchIterator, RecordBatchReader,
-    StringArray, UInt32Array, UInt64Array,
+    make_array, new_null_array, Array, ArrayRef, BooleanArray, DictionaryArray,
+    FixedSizeBinaryArray, Int32Array, Int64Array, Int8Array, PrimitiveArray, RecordBatch,
+    RecordBatchIterator, RecordBatchReader, StringArray, UInt32Array, UInt64Array,
 };
 use arrow_cast::cast;
-use arrow_schema::{ArrowError, DataType, Field, Schema};
+use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
 use serde_json::Value;
 use wcol::query::{Limits, Query, Table, Tables};
 use wcol::{Executor, Threads};
@@ -348,6 +348,32 @@ fn a_dictionary_may_repeat_an_entry_and_hold_null() {
 
 /// Unsigned numbers are wider in WCOL, and one it cannot hold is refused, not wrapped.
 #[test]
+fn a_dictionary_may_be_of_bytes_of_one_width() {
+    let wide = |values: &[Option<[u8; 3]>]| {
+        FixedSizeBinaryArray::try_from_sparse_iter_with_size(values.iter().copied(), 3).unwrap()
+    };
+    let (a, b) = (Some(*b"aaa"), Some(*b"bbb"));
+    let keys = Int8Array::from(vec![Some(1), Some(0), None, Some(2), Some(1)]);
+    let keyed = DictionaryArray::new(keys, Arc::new(wide(&[a, b, None])));
+    let plain = wide(&[b, a, None, None, b]);
+    let of = |array: ArrayRef| one(vec![batch(vec![("s", array)]).slice(1, 4)]).unwrap();
+    let (keyed, plain) = (of(Arc::new(keyed)), of(Arc::new(plain)));
+    for sql in [
+        "SELECT s FROM t",
+        "SELECT s, COUNT(*) FROM t GROUP BY s",
+        "SELECT MAX(s) FROM t",
+    ] {
+        assert_eq!(
+            rows(&keyed, sql).unwrap()["rows"],
+            rows(&plain, sql).unwrap()["rows"],
+            "{sql}"
+        );
+    }
+    let some = rows(&keyed, "SELECT COUNT(s), COUNT(*) FROM t").unwrap();
+    assert_eq!(some["rows"].to_string(), "[[2,4]]");
+}
+
+#[test]
 fn unsigned_numbers_keep_their_values() {
     let t = one(vec![batch(vec![
         (
@@ -491,20 +517,31 @@ fn long_text_is_read_whole() {
 
 #[test]
 fn a_column_of_a_type_wcol_lacks_is_refused_only_if_read() {
-    let list = DataType::List(Arc::new(Field::new("item", DataType::Int32, true)));
-    let t = one(vec![batch(vec![
-        ("n", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef),
-        ("l", new_null_array(&list, 2)),
-    ])])
-    .unwrap();
-    assert_eq!(
-        rows(&t, "SELECT SUM(n), COUNT(*) FROM t").unwrap()["rows"].to_string(),
-        r#"[[3,2]]"#
-    );
-    let why = rows(&t, "SELECT l FROM t").unwrap_err();
-    assert_eq!(why.class(), ErrorClass::Refused);
-    println!("{why}");
-    assert!(why.as_str().contains("column l"), "{why}");
+    let item = Arc::new(Field::new("item", DataType::Int32, true));
+    let numbers = DataType::Dictionary(DataType::Int32.into(), DataType::Int64.into());
+    for (ty, named) in [
+        (DataType::List(item), "a list"),
+        (DataType::Null, "Null"),
+        (DataType::Date64, "Date64"),
+        (DataType::Time32(TimeUnit::Second), "Time32 in seconds"),
+        (DataType::Duration(TimeUnit::Millisecond), "Duration"),
+        (DataType::Decimal128(38, 0), "a decimal of more than 18"),
+        (numbers, "dictionary of other than text"),
+    ] {
+        let t = one(vec![batch(vec![
+            ("n", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef),
+            ("l", new_null_array(&ty, 2)),
+        ])])
+        .unwrap();
+        let sum = rows(&t, "SELECT SUM(n), COUNT(*) FROM t").unwrap();
+        assert_eq!(sum["rows"].to_string(), "[[3,2]]");
+        for sql in ["SELECT l FROM t", "SELECT COUNT(*) FROM t WHERE l IS NULL"] {
+            let why = rows(&t, sql).unwrap_err();
+            assert_eq!(why.class(), ErrorClass::Refused);
+            assert!(why.as_str().contains("column l is "), "{why}");
+            assert!(why.as_str().contains(named), "{why}");
+        }
+    }
 }
 
 /// A stream that fails says why, and a table of no rows, or of a name taken, is no surprise.

@@ -11,9 +11,18 @@ pub(super) struct Selected<'a> {
 }
 
 impl<'a> Selected<'a> {
-    /// Every row `mask` keeps of a batch of `rows` rows.
+    /// Every row `mask` keeps of a batch of `rows` rows. A mask of more rows than the batch
+    /// keeps none past it, and one of fewer none past its own: counted here, once, so the
+    /// walk never reads a bit it was not told of.
     pub(super) fn of(mask: Option<&'a [u32]>, rows: usize) -> Self {
-        let left = mask.map_or(rows, |mask| wcol_data::mask::count(mask) as usize);
+        let kept = |mask: &[u32]| {
+            let whole = mask.iter().take(rows / 32);
+            let last = mask
+                .get(rows / 32)
+                .map_or(0, |word| word & !(u32::MAX << (rows % 32)));
+            whole.map(|word| word.count_ones()).sum::<u32>() as usize + last.count_ones() as usize
+        };
+        let left = mask.map_or(rows, kept);
         Self {
             mask,
             next: 0,
@@ -77,6 +86,25 @@ mod tests {
         assert_eq!(rest.nth(2), Some(100));
         assert_eq!(rest.collect::<Vec<_>>(), kept[3..]);
         assert_eq!(Selected::of(Some(&[0, 0]), 40).next(), None);
+    }
+
+    /// A mask is its batch's size by a check that release builds leave out
+    /// (`OwnedWcolBatch::set_selection_mask`): bits past the batch's rows select nothing,
+    /// in its last word or in words after it, and a mask of fewer words selects none past them.
+    #[test]
+    fn a_mask_selects_no_row_past_its_batch() {
+        let mask = [1 << 31 | 1, 0b110, 1];
+        assert_eq!(Selected::of(Some(&mask), 31).collect::<Vec<_>>(), [0]);
+        assert_eq!(Selected::of(Some(&mask), 32).collect::<Vec<_>>(), [0, 31]);
+        assert_eq!(
+            Selected::of(Some(&mask), 34).collect::<Vec<_>>(),
+            [0, 31, 33]
+        );
+        assert_eq!(
+            Selected::of(Some(&mask), 200).collect::<Vec<_>>(),
+            [0, 31, 33, 34, 64]
+        );
+        assert_eq!(Selected::of(Some(&mask), 0).len(), 0);
     }
 
     #[test]

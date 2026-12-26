@@ -1,8 +1,9 @@
 /**
  * How a browser plans and admits a query: plan data and pure decisions, no I/O, so Node runs
- * the same rules (`scripts/clickbench-browser.ts`). A query runs in one Web Worker, planned on
- * one node: one scan beside its root, its groups held in memory (a late read's read-back puts
- * each scan of the rows it picked on a slot of its own). Groups and rows past their share
+ * the same rules (`scripts/clickbench-browser.ts`). A query on one thread runs in one Web
+ * Worker, planned on one node: one scan beside its root, its groups held in memory (a late read's
+ * read-back puts each scan of the rows it picked on a slot of its own). With more it is planned on
+ * a node for each, and each runs in a worker of its own (`threads.ts`). Groups and rows past their share
  * of the budget spill to the browser's private storage (`spill.ts`); a query that outgrows its
  * budget all the same is stopped as it does (`runBrowserQuery`).
  */
@@ -21,11 +22,20 @@ const MIN_MEMORY_BYTES = 64 * MIB;
 /** A Wasm32 instance's address space. */
 const MAX_MEMORY_BYTES = 4 * GIB;
 
+/** The most threads a query may ask for. */
+const MAX_THREADS = 8;
+/** The most it gets unasked: on full hits eight ran some queries faster than four, and some slower. */
+const DEFAULT_MAX_THREADS = 4;
+/** What a thread holds at the group share below: about 70 MiB of a scan, and a reducer's groups. */
+const THREAD_MEMORY_BYTES = 256 * MIB;
+
 export type BrowserProfile = {
   /** The Wasm memory a query's execution may use. */
   memoryBytes: number;
   /** Rows a JSON answer prints. */
   rowCap: number;
+  /** Web Workers the query's scans and reducers share; at one, the query worker runs it all. */
+  threads: number;
 };
 
 export function browserProfile(options: Partial<BrowserProfile> = {}): BrowserProfile {
@@ -35,20 +45,36 @@ export function browserProfile(options: Partial<BrowserProfile> = {}): BrowserPr
   }
   const rowCap = options.rowCap ?? 10_000;
   if (!Number.isInteger(rowCap) || rowCap < 1) throw new WcolError("bad_input", `row cap must be a positive integer, not ${rowCap}`);
-  return { memoryBytes: Math.floor(memoryBytes), rowCap };
+  const threads = options.threads ?? 1;
+  if (!Number.isInteger(threads) || threads < 1 || threads > MAX_THREADS) throw new WcolError("bad_input", `threads must be 1 to ${MAX_THREADS}, not ${threads}`);
+  return { memoryBytes: Math.floor(memoryBytes), rowCap, threads };
+}
+
+/** The threads a query gets unasked, on a machine of `cores`: a power of two, as its reducers are. */
+export function defaultThreads(cores: number | undefined, memoryBytes = DEFAULT_MEMORY_BYTES): number {
+  const most = Math.min(cores ?? 1, memoryBytes / THREAD_MEMORY_BYTES, DEFAULT_MAX_THREADS);
+  return most < 2 ? 1 : 2 ** Math.floor(Math.log2(most));
+}
+
+/** One reducer a thread, or the next power of two, as the planner takes them. */
+function reducersFor({ threads }: BrowserProfile): number {
+  return 2 ** Math.ceil(Math.log2(threads));
 }
 
 /**
- * The group state the root may hold: half the budget. The scan beside it keeps a table of its
- * own, and its reads and the frames between them need the rest.
+ * The group state a reducer may hold: half the budget between them all, as the scan beside each
+ * keeps a table of its own, and its reads and the frames between them need the rest. With threads
+ * a quarter: each has a scan's fixed memory, and a reducer that rebuilds the groups it spilled
+ * doubles its table past its share (96 MiB grew to 215 on Q33, 64 to 95).
  */
 function groupBytesFor(profile: BrowserProfile): number {
-  return Math.floor(profile.memoryBytes / 2);
+  const share = profile.threads === 1 ? 2 : 4;
+  return Math.floor(profile.memoryBytes / share / reducersFor(profile));
 }
 
 /** The rows a task that joins, or computes a window, holds before it spills them. */
 export function rowBytesFor(profile: BrowserProfile): number {
-  return Math.floor(profile.memoryBytes / 4);
+  return Math.floor(profile.memoryBytes / 4 / reducersFor(profile));
 }
 
 /** Bytes a JSON answer may take: a quarter of the budget, as it is built in Wasm memory. */
@@ -60,8 +86,8 @@ export function resultBytesFor(profile: BrowserProfile): number {
 export type TableLocation = { kind: "file"; name: string } | { kind: "url"; url: string };
 
 /**
- * The planner request for `sql` over `table`: one scan node and one hash reducer, which is the
- * gather plan, its scan beside its root on the coordinator's slot.
+ * The planner request for `sql` over `table`: a scan node and a hash reducer for each thread. On
+ * one, that is the gather plan, its scan beside its root on the coordinator's slot.
  */
 export function planRequestFor(profile: BrowserProfile, sql: string, table: string, location: TableLocation): Omit<JobPlanRequest, "footers"> {
   // The planner reads only the footer handed to it; a file's "bucket" names nothing it opens.
@@ -73,8 +99,8 @@ export function planRequestFor(profile: BrowserProfile, sql: string, table: stri
       output: { format: "json", rowCap: profile.rowCap },
       targetGroupBytes: groupBytesFor(profile),
     }),
-    maxNodes: 1,
-    hashReducers: 1,
+    maxNodes: profile.threads,
+    hashReducers: reducersFor(profile),
   };
 }
 

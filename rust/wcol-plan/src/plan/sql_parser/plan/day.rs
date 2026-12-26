@@ -3,6 +3,7 @@
 use super::{fold, interval, Columns, Interval, PlanError};
 use crate::plan::sql_parser::Expr;
 use wcol_data::catalog::TimeUnit;
+use wcol_exec::kernels::compute::Format;
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Ticks, Type, Value};
 use wcol_exec::program::result_columns::Print;
 
@@ -138,6 +139,37 @@ impl Columns<'_, '_> {
                 field,
                 ticks,
             },
+        })
+    }
+
+    /// DuckDB's `STRFTIME(time, format)` of a DATE or TIMESTAMP, and a format that is one
+    /// text for every row.
+    pub(super) fn strftime(
+        &mut self,
+        time: &Expr<'_>,
+        format: &Expr<'_>,
+    ) -> Result<ColumnExpr, PlanError> {
+        let format = self.constant_text(format).ok_or(PlanError::Unsupported(
+            "STRFTIME of other than one format for every row",
+        ))?;
+        Format::new(&format).map_err(|why| {
+            PlanError::UnsupportedFor("a STRFTIME format WCOL does not write", why.into())
+        })?;
+        let column = self.resolve(time)?;
+        let ticks = match self.print(column) {
+            Print::Date => Ticks::Days,
+            // An instant's is written in UTC, as its fields are read.
+            Print::Timestamp { unit, .. } => Ticks::Of(unit),
+            _ => {
+                return Err(PlanError::Unsupported(
+                    "STRFTIME of other than a DATE or TIMESTAMP",
+                ))
+            }
+        };
+        Ok(ColumnExpr::Strftime {
+            column,
+            ticks,
+            format,
         })
     }
 

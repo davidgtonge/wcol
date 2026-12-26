@@ -562,3 +562,39 @@ fn a_column_an_interval_moves_is_a_timestamp() {
         assert!(plan(&format!("SELECT {value} FROM t")).is_err(), "{value}");
     }
 }
+
+/// STRFTIME of a DATE or TIMESTAMP, an instant in UTC, is a text column of one constant format.
+#[test]
+fn strftime_is_a_text_of_a_date_or_time() {
+    for (value, column, ticks) in [
+        ("strftime(d, '%Y-%m')", D, Ticks::Days),
+        (
+            "STRFTIME(ts, '%Y' || '-%m')",
+            TS,
+            Ticks::Of(TimeUnit::Micros),
+        ),
+        ("strftime(tz, '%Y-%m')", TZ, Ticks::Of(TimeUnit::Millis)),
+    ] {
+        let (plan, items) =
+            plan(&format!("SELECT {value} AS v, COUNT(*) FROM t GROUP BY v")).unwrap();
+        let expected = ColumnExpr::Strftime {
+            column,
+            ticks,
+            format: "%Y-%m".into(),
+        };
+        assert!(plan.computed.iter().any(|c| c.expr == expected), "{value}");
+        assert_eq!(items[0].print, Print::Plain, "{value}");
+    }
+    for value in [
+        "strftime(t, '%H')",
+        "strftime(n, '%Y')",
+        "strftime(d, '%f')",
+        "strftime(d, '')",
+        "strftime(d, NULL)",
+        "strftime(d, u)",
+        "strftime(d)",
+        "strftime('%Y', d)",
+    ] {
+        assert!(plan(&format!("SELECT {value} FROM t")).is_err(), "{value}");
+    }
+}

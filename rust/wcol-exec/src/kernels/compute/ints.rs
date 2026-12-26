@@ -65,6 +65,7 @@ impl Ints {
                 | ColumnExpr::DatePart { .. }
                 | ColumnExpr::DateTrunc { .. }
                 | ColumnExpr::AddInterval { .. }
+                | ColumnExpr::Strftime { .. }
                 | ColumnExpr::Fingerprint { .. }
                 | ColumnExpr::FingerprintHigh { .. }
                 | ColumnExpr::Concat { .. },

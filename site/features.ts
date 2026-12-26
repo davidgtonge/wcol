@@ -79,8 +79,8 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     rows: [
       ["Arithmetic, <code>CASE WHEN</code>, <code>CASE x WHEN</code>, <code>COALESCE</code>, <code>ROUND</code>, casts of numbers", EVERYWHERE],
       ["<code>LIKE</code>, regular expressions and common text functions", EVERYWHERE, "Without <code>\\b</code> and <code>\\p</code>."],
-      ["<code>EXTRACT</code>, <code>DATE_TRUNC</code>, <code>DATE_DIFF</code>, adding an <code>INTERVAL</code>, and comparing dates", EVERYWHERE],
-      ["<code>TRY_CAST</code>, <code>SQRT</code>, <code>SPLIT_PART</code>, <code>STRFTIME</code>", NOWHERE],
+      ["<code>EXTRACT</code>, <code>DATE_TRUNC</code>, <code>DATE_DIFF</code>, <code>STRFTIME</code>, adding an <code>INTERVAL</code>, and comparing dates", EVERYWHERE],
+      ["<code>TRY_CAST</code>, <code>SQRT</code>, <code>SPLIT_PART</code>", NOWHERE],
     ],
   },
   {

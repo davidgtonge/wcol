@@ -178,6 +178,13 @@ pub enum ColumnExpr {
         months: i32,
         add: i64,
     },
+    /// A date or time written out by one format: DuckDB's `STRFTIME`
+    /// ([`crate::kernels::compute::Format`]).
+    Strftime {
+        column: u32,
+        ticks: Ticks,
+        format: String,
+    },
     /// The bytes of a text column: DuckDB's `strlen`.
     ByteLength { text: u32 },
     /// The characters (Unicode code points) of a text column: DuckDB's `length`.
@@ -227,7 +234,8 @@ impl ColumnExpr {
             Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
             Self::DatePart { column, .. }
             | Self::DateTrunc { column, .. }
-            | Self::AddInterval { column, .. } => Some(column),
+            | Self::AddInterval { column, .. }
+            | Self::Strftime { column, .. } => Some(column),
             Self::ByteLength { text }
             | Self::CharLength { text }
             | Self::Fingerprint { text }
@@ -251,6 +259,7 @@ impl ColumnExpr {
             | Self::DatePart { column, .. }
             | Self::DateTrunc { column, .. }
             | Self::AddInterval { column, .. }
+            | Self::Strftime { column, .. }
             | Self::TruncMinute { seconds: column }
             | Self::MinuteOfHour { seconds: column }
             | Self::ByteLength { text: column }
@@ -311,9 +320,10 @@ impl ColumnExpr {
 
     pub fn ty(&self) -> Type {
         match self {
-            Self::Constant(Value::Text(_)) | Self::MapText { .. } | Self::Concat { .. } => {
-                Type::Text
-            }
+            Self::Constant(Value::Text(_))
+            | Self::MapText { .. }
+            | Self::Strftime { .. }
+            | Self::Concat { .. } => Type::Text,
             Self::Case { of, .. } | Self::Arith { of, .. } => *of,
             Self::Constant(Value::Float(_))
             | Self::Floor { .. }

@@ -264,6 +264,7 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
         }
         ColumnExpr::Constant(Value::Text(text)) => text.len(),
         ColumnExpr::Concat { parts } => vec_bytes(parts),
+        ColumnExpr::Strftime { format, .. } => format.len(),
         ColumnExpr::RowId
         | ColumnExpr::Constant(Value::Int(_) | Value::Float(_))
         | ColumnExpr::Arith { .. }

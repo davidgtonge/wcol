@@ -59,6 +59,11 @@ fn a_column_keeps_its_type_and_a_star_gives_them_all() {
     assert_eq!(types("SELECT a.price FROM t AS a"), [PRICE]);
 }
 
+#[test]
+fn a_written_time_is_a_text() {
+    assert_eq!(of("strftime(day, '%Y')"), Text);
+}
+
 /// The type of a time an INTERVAL moves is the TIMESTAMP its print makes it.
 #[test]
 fn a_moved_date_is_a_timestamp() {

@@ -27,6 +27,7 @@ mod concat;
 mod fingerprint;
 mod ints;
 mod number;
+mod strftime;
 mod text;
 use case::Case;
 use compare::TextCompare;
@@ -34,6 +35,8 @@ use concat::{Concat, DIGITS};
 use fingerprint::Fingerprints;
 use ints::{Held, Ints};
 use number::Number;
+pub use strftime::Format;
+use strftime::Strftime;
 pub use text::{parses, Growth, Regex, Replace, REGEX_BYTES};
 use text::{seen_bytes, Text, TextView};
 
@@ -44,6 +47,11 @@ pub struct Limits {
     pub batch_rows: usize,
     pub dictionary_bytes: usize,
     pub text_bytes: usize,
+}
+
+/// Column `id`'s format, read.
+fn format_of(id: u32, format: &str) -> WcolResult<Format> {
+    Format::new(format).map_err(|why| format!("STRFTIME column {id}'s format: {why}").into())
 }
 
 /// An `Arc<Vec<u8>>`'s block: its counts and the vector.
@@ -108,6 +116,12 @@ fn bounds(computed: &[Computed], limits: Limits) -> Vec<Bound> {
                     .fold(0, usize::saturating_add),
                 dictionary: 0,
             },
+            // A format no scan takes is refused as the column opens.
+            ColumnExpr::Strftime { format, .. } => Bound {
+                rows: Format::new(format)
+                    .map_or(0, |format| limits.batch_rows.saturating_mul(format.width())),
+                dictionary: 0,
+            },
             _ => Bound::default(),
         };
         bounds.push(bound);
@@ -136,6 +150,7 @@ enum Kind {
     FingerprintHigh,
     TextCompare(Box<TextCompare>),
     Concat(Box<Concat>),
+    Strftime(Box<Strftime>),
     /// The same text on every row: each row's id 0, of a dictionary of it alone, which takes
     /// each batch's scope.
     Word {
@@ -218,6 +233,10 @@ impl Computing {
                 }
                 ColumnExpr::Concat { parts } => {
                     Kind::Concat(Box::new(Concat::new(parts, batch_rows, bound.rows)))
+                }
+                ColumnExpr::Strftime { ticks, format, .. } => {
+                    let format = format_of(*id, format)?;
+                    Kind::Strftime(Box::new(Strftime::new(format, ticks.per_day(), batch_rows)))
                 }
                 ColumnExpr::Fingerprint { .. } => {
                     Kind::Fingerprint(Box::new(Fingerprints::new(batch_rows)))
@@ -323,8 +342,9 @@ impl Computing {
                     of: Type::Int | Type::Float,
                     ..
                 } => ints.saturating_add(tests(branches)),
-                ColumnExpr::Concat { .. } => (texts + words_for(batch_rows) * size_of::<u32>())
-                    .saturating_add(bound.rows.max(1)),
+                ColumnExpr::Concat { .. } | ColumnExpr::Strftime { .. } => (texts
+                    + words_for(batch_rows) * size_of::<u32>())
+                .saturating_add(bound.rows.max(1)),
                 ColumnExpr::Case {
                     branches,
                     of: Type::Text,
@@ -358,6 +378,12 @@ impl Computing {
             let (id, nulls) = (column.id, &mut column.nulls[..]);
             match (&mut column.kind, input) {
                 (Kind::Int(ints), input) => ints.compute(id, input, rows, nulls)?,
+                (Kind::Strftime(written), Some(input)) => {
+                    written.compute(id, input, rows, selected, nulls)?
+                }
+                (Kind::Strftime(_), None) => {
+                    return Err(format!("STRFTIME column {id} has no input").into())
+                }
                 (Kind::Fingerprint(prints), Some(input)) => {
                     prints.compute(id, input, rows, selected, nulls)?
                 }
@@ -505,6 +531,7 @@ fn view<'a>(columns: &'a [Column], at: usize, batch: &WcolBatch<'a>) -> WcolResu
         },
         Kind::Case(case) => case.view(id, rows, nulls),
         Kind::Number(number) => number.view(id, rows, nulls),
+        Kind::Strftime(written) => written.view(id, rows, nulls),
         Kind::Fingerprint(prints) => WcolColumn::I64 {
             column: id,
             values: IntValues::I64(&prints.low[..rows]),

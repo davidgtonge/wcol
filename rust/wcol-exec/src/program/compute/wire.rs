@@ -30,6 +30,7 @@ const DATE_TRUNC: u8 = 15;
 const FINGERPRINT: u8 = 16;
 const FINGERPRINT_HIGH: u8 = 17;
 const ADD_INTERVAL: u8 = 18;
+const STRFTIME: u8 = 19;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;
@@ -225,6 +226,16 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             push_var_signed(out, i64::from(months));
             push_var_signed(out, add);
         }
+        ColumnExpr::Strftime {
+            column,
+            ticks,
+            format,
+        } => {
+            out.push(STRFTIME);
+            push_var(out, u64::from(*column));
+            push_tag(out, &TICKS, *ticks);
+            push_str(out, format);
+        }
         &ColumnExpr::ByteLength { text } => {
             out.push(BYTE_LENGTH);
             push_var(out, u64::from(text));
@@ -365,6 +376,11 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
             months: i32::try_from(read_var_signed(cur)?)
                 .map_err(|_| LogicalWireError::UnknownTag)?,
             add: read_var_signed(cur)?,
+        },
+        STRFTIME => ColumnExpr::Strftime {
+            column: read_var_u32(cur)?,
+            ticks: read_tag(cur, &TICKS)?,
+            format: read_str(cur)?,
         },
         BYTE_LENGTH => ColumnExpr::ByteLength {
             text: read_var_u32(cur)?,

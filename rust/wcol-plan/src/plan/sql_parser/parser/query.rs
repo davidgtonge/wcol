@@ -427,11 +427,7 @@ impl<'a> Parser<'a> {
                 columns: Vec::new(),
             }
         } else {
-            let (mut within, mut table) = (Vec::new(), self.parse_part()?);
-            while self.eat(TokKind::Dot)? {
-                within.push(std::mem::replace(&mut table, self.parse_part()?));
-            }
-            Source::Named(self.table_in(&within, table))
+            Source::Named(self.parse_ident()?)
         };
         let alias = match self.eat(TokKind::KwAs)? || self.alias_follows() {
             true => Some(self.parse_ident()?),
@@ -468,7 +464,6 @@ impl<'a> Parser<'a> {
             self.expect(TokKind::LParen)?;
             let query = self.deeper(Self::parse_select)?;
             self.expect(TokKind::RParen)?;
-            self.with.push(name);
             with.push(Cte {
                 id: self.close()?,
                 name,

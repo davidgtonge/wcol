@@ -86,7 +86,6 @@ impl<'a> Parser<'a> {
                 self.parse_over(aggregate)
             }
             TokKind::Ident => {
-                let start = self.cur.start;
                 let id = self.parse_ident()?;
                 if id.0.eq_ignore_ascii_case("interval")
                     && matches!(self.cur.kind, TokKind::Str | TokKind::Int)
@@ -126,18 +125,9 @@ impl<'a> Parser<'a> {
                     if self.eat(TokKind::Star)? {
                         return Ok(Expr::StarOf(id));
                     }
-                    let (mut within, mut table) = (Vec::new(), (start, id));
-                    let mut column = self.parse_part()?;
-                    while self.eat(TokKind::Dot)? {
-                        let next = self.parse_part()?;
-                        within.push(std::mem::replace(
-                            &mut table,
-                            std::mem::replace(&mut column, next),
-                        ));
-                    }
                     Ok(Expr::Qualified {
-                        table: self.table_in(&within, table),
-                        column: column.1,
+                        table: id,
+                        column: self.parse_ident()?,
                     })
                 } else {
                     Ok(Expr::Ident(id))

@@ -1,8 +1,6 @@
 //! The syntax tree's parts: the expressions an expression holds, and, to change in place, the
 //! queries a query nests, in the order the parser numbers them.
 
-#[cfg(feature = "iceberg")]
-use super::Ident;
 use super::{Expr, Join, Query, Source, Subquery, Written};
 
 /// Calls `visit` on `expr` and, where it returns true, on each expression in it, its nested
@@ -252,26 +250,8 @@ pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, '
     found
 }
 
-/// The names each FROM in `query` reads, as parsed, and in every query nested in it: tables, and
-/// the queries of a WITH.
-#[cfg(feature = "iceberg")]
-pub(super) fn sources_named<'a>(query: &mut Written<'a>) -> Vec<Ident<'a>> {
-    let mut found = Vec::new();
-    visit_queries(query, &mut |query| {
-        let mut sources = vec![&query.from.source];
-        while let Some(source) = sources.pop() {
-            match source {
-                Source::Named(name) => found.push(*name),
-                Source::Join(join) => sources.extend([&join.left.source, &join.right.source]),
-                Source::Nested { .. } | Source::SetOp(_) | Source::OneRow => {}
-            }
-        }
-    });
-    found
-}
-
 /// Calls `visit` on `query`, as parsed, and on every query nested in it, at any depth.
-#[cfg(any(feature = "iceberg", feature = "trino"))]
+#[cfg(feature = "trino")]
 pub(super) fn visit_queries<'a>(query: &mut Written<'a>, visit: &mut impl FnMut(&mut Written<'a>)) {
     visit(query);
     let mut nested = Vec::new();

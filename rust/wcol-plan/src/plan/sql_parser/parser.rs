@@ -7,7 +7,6 @@ mod query;
 
 use super::*;
 use std::borrow::Cow;
-use std::ops::Range;
 
 /// SQL arrives over HTTP, and the parser and planner recurse over the tree, so input size,
 /// nesting and the number of composite nodes are all bounded to keep the Wasm stack safe.
@@ -30,23 +29,6 @@ pub(super) struct Parser<'a> {
     /// Nested queries closed so far, each [`Subquery::id`] the count before it.
     subqueries: usize,
     set_operations: usize,
-    /// The names of tables written with what they are in.
-    pub(super) within: Vec<Within<'a>>,
-    /// The names of all WITH queries.
-    pub(super) with: Vec<Ident<'a>>,
-}
-
-/// `"sales"."orders"`: a table by its database, or by its catalog and database.
-#[cfg_attr(
-    not(feature = "iceberg"),
-    expect(dead_code, reason = "only where it is, for its refusal")
-)]
-pub(super) struct Within<'a> {
-    /// The text before the table's own name.
-    pub(super) at: Range<usize>,
-    /// The database, and the catalog before it.
-    pub(super) path: Vec<Ident<'a>>,
-    pub(super) table: Ident<'a>,
 }
 
 impl<'a> Parser<'a> {
@@ -66,8 +48,6 @@ impl<'a> Parser<'a> {
             nodes: 0,
             subqueries: 0,
             set_operations: 0,
-            within: Vec::new(),
-            with: Vec::new(),
         })
     }
 
@@ -133,44 +113,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// The statement, all of it.
-    pub(super) fn parse_whole(&mut self) -> PResult<Written<'a>> {
+    pub(super) fn parse_query(mut self) -> PResult<Written<'a>> {
         let query = self.parse_select()?;
         let _ = self.eat(TokKind::Semi)?;
         self.expect(TokKind::Eof)?;
         Ok(query)
-    }
-
-    pub(super) fn parse_query(mut self) -> PResult<Written<'a>> {
-        let query = self.parse_whole()?;
-        match self.within.first() {
-            Some(within) => Err(ParseError::unsupported(
-                "a table's name with its database's is not supported",
-                within.at.start,
-            )),
-            None => Ok(query),
-        }
-    }
-
-    /// A name with where it starts.
-    fn parse_part(&mut self) -> PResult<(usize, Ident<'a>)> {
-        Ok((self.cur.start, self.parse_ident()?))
-    }
-
-    /// `table`, as `within` a database or that of a catalog, which is noted.
-    fn table_in(
-        &mut self,
-        within: &[(usize, Ident<'a>)],
-        (at, table): (usize, Ident<'a>),
-    ) -> Ident<'a> {
-        if let Some((start, _)) = within.first() {
-            self.within.push(Within {
-                at: *start..at,
-                path: within.iter().map(|(_, name)| *name).collect(),
-                table,
-            });
-        }
-        table
     }
 
     /// Whether the token is a name that may alias what precedes it: not a word that goes on

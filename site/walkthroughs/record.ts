@@ -68,7 +68,7 @@ function run(table: Table, graph: GraphPlan, { nextUnit = localWork(graph.tasks)
     instance: async (slot) => watch(slot, await slotWasm(slot)),
     readAt: (_, offset, length) => table.bytes.subarray(offset, offset + length),
     nextUnit,
-    spill: spill && (() => ({ bucket: spill })),
+    spill: spill && ((task) => ({ bucket: spill, keyPrefix: `t${task.taskId}/` })),
   });
   return runGraph({ plan: graph, remote });
 }

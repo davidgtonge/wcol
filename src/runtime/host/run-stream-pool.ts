@@ -44,7 +44,8 @@ function wirePoolOutputs(pool: StreamPool, host: WcolHost, outputs: number): Pro
 /** Run one task program that does not scan on the stream pool. */
 export async function runStreamPool(options: RunStreamPoolOptions): Promise<StreamRunStats> {
   const { host, wasm } = options;
-  const spillIo = host.spillR2Bucket ? emptySpillIo() : undefined;
+  const { spill } = host;
+  const spillIo = spill ? emptySpillIo() : undefined;
   let spillDriver: PoolSpillDriver | undefined;
   let pollIterations = 0;
 
@@ -56,11 +57,11 @@ export async function runStreamPool(options: RunStreamPoolOptions): Promise<Stre
     graph: { program: options.plan, budgetShare: options.budgetShare },
     hostBytes: options.hostBytes,
     readAt: options.readAt,
-    rowMemoryBytes: host.spillR2Bucket ? (options.rowMemoryBytes ?? ROW_MEMORY_BYTES) / (options.budgetShare ?? 1) : undefined,
+    rowMemoryBytes: spill ? (options.rowMemoryBytes ?? ROW_MEMORY_BYTES) / (options.budgetShare ?? 1) : undefined,
     yieldToEventLoop: () => host.yield(),
-    onSpillExec: host.spillR2Bucket
+    onSpillExec: spill
       ? async (handle) => {
-          spillDriver ??= createPoolSpillDriver(wasm, handle, host, spillIo, options.hostBytes);
+          spillDriver ??= createPoolSpillDriver(wasm, handle, spill, spillIo, options.hostBytes);
           await spillDriver.advance();
           pollIterations += 1;
           const { profile } = pool.stats();
@@ -111,12 +112,12 @@ export async function runStreamPool(options: RunStreamPoolOptions): Promise<Stre
     signal?.removeEventListener("abort", onAbort);
     if (!retained) await pool.close();
     // Only a task that spilled has runs to delete: the others skip the R2 LIST.
-    if (spillDriver && host.spillR2Bucket && host.spillKeyPrefix) {
+    if (spillDriver && spill) {
       // Uploads run in the background: let them land before listing what to delete.
       await spillDriver.settle();
       // Scratch cleanup must not replace the task's own outcome.
-      await deleteSpillRuns(host.spillR2Bucket, host.spillKeyPrefix).catch((error: unknown) => {
-        console.warn(JSON.stringify({ event: "spill_cleanup_failed", prefix: host.spillKeyPrefix, error: String(error) }));
+      await deleteSpillRuns(spill.bucket, spill.keyPrefix).catch((error: unknown) => {
+        console.warn(JSON.stringify({ event: "spill_cleanup_failed", prefix: spill.keyPrefix, error: String(error) }));
       });
     }
   }

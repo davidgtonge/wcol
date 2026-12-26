@@ -58,7 +58,9 @@ export function createSharedBytePool(maxBytes: number): SharedBytePool {
     },
     release(bytes: number) {
       if (bytes <= 0) return;
-      used = Math.max(0, used - bytes);
+      // A pipe gives back what it queued, once: more than is held was given back twice.
+      if (bytes > used) throw new WcolError("bug", `byte pool given back ${bytes} bytes of the ${used} it holds`);
+      used -= bytes;
       wake();
     },
     abort(reason?: unknown) {

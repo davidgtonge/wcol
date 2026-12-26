@@ -21,7 +21,7 @@ import { portCount } from "../execution-graph.ts";
 import { concatBytes } from "../host/bytes.ts";
 import { createPoolInputLatch } from "../host/pool-streams.ts";
 import { createBoundedBytePipe } from "../host/ports/rpc.ts";
-import type { SpillBucket } from "../host/ports/r2-bucket.ts";
+import type { SpillStore } from "../host/host-types.ts";
 import { runScanStreamPool } from "../host/run-scan-stream-pool.ts";
 import { runStreamPool } from "../host/run-stream-pool.ts";
 import { createScanEdges, type ScanEdges } from "../host/scan-edges.ts";
@@ -76,7 +76,7 @@ export type InProcessOptions = {
   /** Where a task whose output leaves the graph writes; in memory unless set. */
   openSink?: (task: RunnableTask) => TaskSink;
   /** Where a task that merges groups spills. Without it this host does not spill: a task that must, fails. */
-  spill?: (task: RunnableTask) => { bucket: SpillBucket; keyPrefix?: string };
+  spill?: (task: RunnableTask) => SpillStore;
   /** The rows a task holds before it spills them (`runStreamPool`'s own bound unless set). */
   rowMemoryBytes?: number;
   /** One task-to-task pipe's bytes (`TASK_PIPE_BYTES` unless set). */
@@ -137,10 +137,6 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
   const pipeBytes = options.taskPipeBytes ?? TASK_PIPE_BYTES;
   const yieldNow = options.yieldToEventLoop ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
   const openSink = options.openSink ?? (() => bytesSink());
-  const spillHost = (task: RunnableTask) => {
-    const spill = options.spill?.(task);
-    return spill ? { spillR2Bucket: spill.bucket, spillKeyPrefix: spill.keyPrefix } : {};
-  };
 
   const pipeTo = (owner: string) => {
     const pipe = createBoundedBytePipe({ maxBufferedBytes: pipeBytes, pool: taskPipes, owner });
@@ -250,7 +246,7 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
         inputLatch: latch,
         readAt: options.readAt,
         rowMemoryBytes: options.rowMemoryBytes,
-        host: { writePort: out.write, closePort: out.closePort, yield: yieldNow, ...spillHost(task) },
+        host: { writePort: out.write, closePort: out.closePort, yield: yieldNow, spill: options.spill?.(task) },
         onProgress: (info) => report(task, wasm, info),
       }).then(
         (stats) => {
@@ -297,7 +293,7 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
         plan: task.program,
         layout: { inputs: 0, outputs: 1 },
         readAt,
-        host: { writePort: sink.writePort, yield: yieldNow, ...spillHost(task) },
+        host: { writePort: sink.writePort, yield: yieldNow, spill: options.spill?.(task) },
       });
       report(task, wasm, stats, scanIndex);
       return { kind: "sink", output: await sink.finish(), invokedSlots: [task.slot] };

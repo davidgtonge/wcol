@@ -151,7 +151,7 @@ impl<'a> Parser<'a> {
         };
         let mut distinct = distinct;
         if let Some(at) = grouped_all {
-            let all = group_all::keys(&select).map_err(|msg| ParseError { msg, at })?;
+            let all = group_all::keys(&select).map_err(|msg| ParseError::unsupported(msg, at))?;
             // Groups are distinct rows already, and so is an aggregate's one.
             distinct &= !all.grouped;
             group_by = all.keys;

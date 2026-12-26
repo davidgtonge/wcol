@@ -47,7 +47,7 @@ fn help_and_version_are_answers_and_not_errors() {
 fn a_query_past_its_time_limit_ends_with_an_error() {
     let started = Instant::now();
     let ran = timed("SELECT SUM(v) FROM hits WHERE v + 1 > 0", "1");
-    assert_eq!(ran.status.code(), Some(1));
+    assert_eq!(ran.status.code(), Some(2));
     assert!(ran.stdout.is_empty());
     assert_eq!(
         String::from_utf8_lossy(&ran.stderr),
@@ -71,5 +71,24 @@ fn a_time_limit_is_a_positive_number_of_seconds() {
         let ran = timed("SELECT COUNT(*) FROM hits", wrong);
         assert_eq!(ran.status.code(), Some(1), "{wrong}");
         assert!(ran.stdout.is_empty(), "{wrong}");
+    }
+}
+
+/// A script tells the classes of failure apart by the exit code (`docs/command.md`, "Errors").
+#[test]
+fn the_exit_code_says_whose_the_failure_is() {
+    let unknown = wcol(&[BILLIONS_OF_ROWS, "SELECT nope FROM hits"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    let why = String::from_utf8_lossy(&unknown.stderr);
+    assert_eq!(why, "unknown column \"nope\"\n");
+
+    let sql = "SELECT SUM(v) FROM hits WHERE v + 1 > 0";
+    let no_room = wcol(&[BILLIONS_OF_ROWS, sql, "--threads", "2", "--memory", "1"]);
+    assert_eq!(no_room.status.code(), Some(2));
+    let why = String::from_utf8_lossy(&no_room.stderr);
+    assert!(why.ends_with("over the host's budget of 1\n"), "{why}");
+
+    for failed in [unknown, no_room] {
+        assert!(failed.stdout.is_empty());
     }
 }

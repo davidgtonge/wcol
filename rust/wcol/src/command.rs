@@ -58,12 +58,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wcol_data::catalog::Logical;
-use wcol_data::error::WcolResult;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
 use crate::alloc_track;
 use crate::export::{Options, Progress, Target, Unfinished};
-#[cfg(unix)]
 use crate::file_at::storage_failed;
 use crate::query::{is_elsewhere, Limits, Query, Table, Tables};
 use crate::run_native::{Executor, Order};
@@ -280,7 +279,7 @@ fn default_budget(share: u64) -> Result<u64, String> {
 
 /// Run the query and write its answer to `out`, or as Parquet where `--output` says, then its
 /// time to stderr. `export` is told of an export's folder once it is there.
-fn answer(args: &Args, out: &mut impl Write, export: &Progress) -> Result<(), String> {
+fn answer(args: &Args, out: &mut impl Write, export: &Progress) -> WcolResult<()> {
     let started = Instant::now();
     let table = |(name, files): (&String, &Vec<String>)| Table {
         name: name.clone(),
@@ -291,8 +290,7 @@ fn answer(args: &Args, out: &mut impl Write, export: &Progress) -> Result<(), St
         },
         uncut: args.uncut,
     };
-    let opened = open(args.tables.iter().map(table).collect());
-    let (tables, asked) = opened.map_err(|why| why.to_string())?;
+    let (tables, asked) = open(args.tables.iter().map(table).collect())?;
     let scans = || tables.scans(args.threads, args.budget);
     let limits = Limits {
         scans: args.nodes.unwrap_or_else(scans),
@@ -309,17 +307,15 @@ fn answer(args: &Args, out: &mut impl Write, export: &Progress) -> Result<(), St
     };
     let (tasks, wrote) = match &args.output {
         None => {
-            let ran = query.json(args.row_cap, executor);
-            let ran = ran.map_err(|why| why.to_string())?;
+            let ran = query.json(args.row_cap, executor)?;
             writeln!(out, "{}", ran.json)
                 .and_then(|()| out.flush())
-                .map_err(|err| format!("writing the answer: {err}"))?;
+                .map_err(|err| storage_failed("writing the answer", err))?;
             let tasks = ran.graphs.iter().map(|graph| graph.kinds.len()).sum();
             (tasks, String::new())
         }
         Some((target, options)) => {
-            let ran = query.export(target, options, executor, || begin(target, export));
-            let ran = ran.map_err(|why| why.to_string())?;
+            let ran = query.export(target, options, executor, || begin(target, export))?;
             let wrote = ran.written;
             let s = if wrote.files == 1 { "" } else { "s" };
             let wrote = format!(
@@ -388,23 +384,26 @@ fn begin(target: &Target, export: &Progress) -> WcolResult<Unfinished> {
 /// its own does it, rather than the run being cancelled, so that the limit also holds while a
 /// file is opened, its footer read or the query planned, and in a step that never returns.
 #[allow(unsafe_code, reason = "the OS call that ends the process")]
-fn end_after(limit: Duration, export: Progress) -> Result<(), String> {
+fn end_after(limit: Duration, export: Progress) -> WcolResult<()> {
     let end = move || {
         std::thread::sleep(limit);
         remove_unfinished(&export);
         eprintln!("the query took longer than --timeout {}", limit.as_secs());
+        // The limit is one that a query within it would not meet: refused, as one over its
+        // memory is.
+        let code = exit_code(ErrorClass::Refused).into();
         // At once: `exit` has Node.js close down what its other threads still use.
         // SAFETY: it only ends the process.
         #[cfg(unix)]
         unsafe {
-            libc::_exit(1)
+            libc::_exit(code)
         };
         #[cfg(not(unix))]
-        std::process::exit(1);
+        std::process::exit(code);
     };
     (std::thread::Builder::new().spawn(end))
         .map(drop)
-        .map_err(|why| format!("start a thread: {why}"))
+        .map_err(|why| storage_failed("start a thread", why))
 }
 
 /// Have the process be ending, and remove the folder of an `export` that is unfinished, whose
@@ -486,8 +485,22 @@ fn remove_if_stopped(mut stopped: PipeReader, export: Progress) {
     });
 }
 
-/// Run the command with `args`, what follows its name: the process's exit code. It has the
-/// process to itself, whose standard output and error it writes to.
+/// The exit code of a command that failed with an error of `class` (`docs/command.md`, "Errors"),
+/// so that a script can tell a failure worth another try from one that fails again. What the
+/// user gave is 1, as any failure was before the classes had codes. A signal's is the shell's
+/// ([`remove_if_stopped`]).
+fn exit_code(class: ErrorClass) -> u8 {
+    match class {
+        ErrorClass::BadInput => 1,
+        ErrorClass::Refused => 2,
+        ErrorClass::Retryable => 3,
+        ErrorClass::Bug => 4,
+    }
+}
+
+/// Run the command with `args`, what follows its name: the process's exit code, 0 for an answer
+/// or else its failure's ([`exit_code`]). It has the process to itself, whose standard output and
+/// error it writes to.
 pub fn run(args: impl Iterator<Item = String>) -> u8 {
     let args: Vec<_> = args.collect();
     if let Some(told) = about(&args) {
@@ -495,7 +508,10 @@ pub fn run(args: impl Iterator<Item = String>) -> u8 {
         return 0;
     }
     let export = Progress::default();
-    let ran = parse_args(args.into_iter()).and_then(|args| {
+    // Arguments that do not parse are the user's to put right.
+    let parsed = parse_args(args.into_iter());
+    let parsed = parsed.map_err(|why| WcolError::new(ErrorClass::BadInput, why));
+    let ran = parsed.and_then(|args| {
         if let Some(limit) = args.timeout {
             end_after(limit, export.clone())?;
         }
@@ -510,14 +526,55 @@ pub fn run(args: impl Iterator<Item = String>) -> u8 {
         Err(why) => {
             unless_ending(&export);
             eprintln!("{why}");
-            1
+            exit_code(why.class())
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_args, parse_source, parse_types, source_type};
+    use std::io;
+
+    use super::*;
+
+    /// A place to print that takes nothing, as a pipe whose reader has gone.
+    struct Closed;
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn each_class_of_failure_has_its_own_exit_code_and_none_is_an_answers() {
+        let codes = [
+            (ErrorClass::BadInput, 1),
+            (ErrorClass::Refused, 2),
+            (ErrorClass::Retryable, 3),
+            (ErrorClass::Bug, 4),
+        ];
+        for (class, code) in codes {
+            assert_eq!(exit_code(class), code, "{class:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_printed_may_be_tried_again() {
+        let rows = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/rows/billions_of_rows.parquet"
+        );
+        let args = [rows, "SELECT COUNT(*) FROM hits", "--memory", "268435456"];
+        let args = parse_args(args.map(String::from).into_iter()).unwrap();
+        let why = answer(&args, &mut Closed, &Progress::default()).unwrap_err();
+        assert_eq!(why.class(), ErrorClass::Retryable);
+        assert_eq!(why.as_str(), "writing the answer: closed");
+    }
 
     #[test]
     fn a_count_past_32_bits_is_refused() {

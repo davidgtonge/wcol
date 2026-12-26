@@ -52,6 +52,12 @@ pub enum PlaceError {
     Overflow,
     #[error("{0}")]
     Unsupported(&'static str),
+    /// A logical plan that does not hold together (`check`): only the SQL planner
+    /// builds one, so the planner's own mistake.
+    #[error("{0}")]
+    Invariant(&'static str),
+    /// An aggregate with a column it does not take, or without the one it needs: the SQL
+    /// planner's mistake too.
     #[error("{0}")]
     Aggregates(String),
     #[error("range sort boundary planning failed: {0}")]

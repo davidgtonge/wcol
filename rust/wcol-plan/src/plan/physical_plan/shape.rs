@@ -116,20 +116,21 @@ impl Sink {
     }
 }
 
-/// Check `plan` before it is placed: an aggregate has keys or aggregates, each aggregate's
+/// Check `plan` before it is placed, as only the SQL planner builds one and a wrong one is its
+/// mistake ([`PlaceError::Invariant`]): an aggregate has keys or aggregates, each aggregate's
 /// column suits it, each computed value reads aggregates or a key, the scan's columns are
 /// ascending, every column the filter, keys, aggregates or projection read is scanned, and each
 /// sort key names a column, aggregate or computed value of the body's rows.
 pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
     if plan.columns.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err(PlaceError::Unsupported("scan columns are not ascending"));
+        return Err(PlaceError::Invariant("scan columns are not ascending"));
     }
     // A computed column reads a scanned column or one computed before it.
     let mut available = plan.columns.clone();
     for column in &plan.computed {
         let mut inputs = column.expr.inputs();
         if available.contains(&column.id) || inputs.any(|id| !available.contains(&id)) {
-            return Err(PlaceError::Unsupported(
+            return Err(PlaceError::Invariant(
                 "a computed column reads a column not before it",
             ));
         }
@@ -138,7 +139,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
     let scanned = |column: &u32| available.contains(column);
     let mut tested = plan.filter.iter().flat_map(Predicate::columns);
     if !tested.all(|column| scanned(&column)) {
-        return Err(PlaceError::Unsupported(
+        return Err(PlaceError::Invariant(
             "a filter on a column the scan does not read",
         ));
     }
@@ -152,7 +153,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
     for window in windows {
         let fresh = !scanned(&window.column) && !added.contains(&window.column);
         if !fresh || !window.inputs().all(|column| scanned(&column)) {
-            return Err(PlaceError::Unsupported(
+            return Err(PlaceError::Invariant(
                 "a window reads a column the scan does not read, or adds one it has",
             ));
         }
@@ -164,13 +165,13 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
             .collect(),
         Body::Aggregate(agg) => {
             if agg.group_by.is_empty() && agg.aggregates.is_empty() {
-                return Err(PlaceError::Unsupported("empty aggregate"));
+                return Err(PlaceError::Invariant("empty aggregate"));
             }
             check_aggregates(&agg.aggregates).map_err(PlaceError::Aggregates)?;
             let (keys, aggregates) = (agg.group_by.len(), agg.aggregates.len());
             let kept = agg.keep.is_none_or(|at| (at as usize) < agg.computed.len());
             if !check_values(&agg.computed, keys, aggregates) || !kept {
-                return Err(PlaceError::Unsupported(
+                return Err(PlaceError::Invariant(
                     "a computed value reads no aggregate or key",
                 ));
             }
@@ -182,7 +183,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
         }
     };
     if !read.iter().all(scanned) {
-        return Err(PlaceError::Unsupported(
+        return Err(PlaceError::Invariant(
             "a key, aggregate or projected column is not scanned",
         ));
     }
@@ -195,7 +196,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
         }
     };
     if !plan.sort.iter().all(sortable) {
-        return Err(PlaceError::Unsupported(
+        return Err(PlaceError::Invariant(
             "sort key is neither a column nor an aggregate of the rows",
         ));
     }

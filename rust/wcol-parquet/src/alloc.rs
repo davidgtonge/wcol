@@ -37,7 +37,10 @@ impl Zeroable for f64 {}
 /// then comes as pages the OS has not touched, and a scan faults in only the pages it writes:
 /// writing zeros over its whole budget at open cost 24 ms a scan on 16 threads of Linux (Q3 on
 /// full hits). `vec![0; len]` asks for zeroed memory too, but aborts if the allocator refuses.
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "no safe call asks for zeroed memory and fails when refused"
+)]
 pub(crate) fn zeroed<T: Zeroable>(len: usize) -> Result<Vec<T>, Error> {
     let layout = Layout::array::<T>(len).map_err(|_| Error::OutOfMemory)?;
     if layout.size() == 0 {

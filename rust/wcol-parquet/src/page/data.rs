@@ -59,7 +59,13 @@ enum Definitions {
 /// A page's value decoder.
 // Held by value, so that starting a page allocates nothing: 472 bytes for DELTA_BYTE_ARRAY's
 // two length buffers, once per column.
-#[allow(clippy::large_enum_variant)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::large_enum_variant,
+        reason = "boxing the large variant would allocate as a page starts"
+    )
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Values {
     /// PLAIN fixed-width values or byte arrays, from `at` to `end`.

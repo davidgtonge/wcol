@@ -9,7 +9,8 @@ use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer::{Chunk, Footer, FooterError, Leaf};
 use wcol_parquet::{bytes_for, fit_reads, footer_budgets, Budgets, Config, Error, HEADER_BYTES};
 
-use crate::program::codec::{push_var, read_var, read_var_u32, LogicalWireError};
+use crate::program::codec::{push_var, read_var, read_var_u32};
+use crate::program::error::Malformed;
 use crate::tasks::scan::program::absent;
 use crate::tasks::scan::program::ingest::IngestGroup;
 use wcol_data::catalog::CatalogColumn;
@@ -44,7 +45,7 @@ pub fn encode_scanner_settings(settings: &ScannerSettings, out: &mut Vec<u8>) {
     push_var(out, u64::from(settings.reads));
 }
 
-pub fn decode_scanner_settings(cur: &mut &[u8]) -> Result<ScannerSettings, LogicalWireError> {
+pub fn decode_scanner_settings(cur: &mut &[u8]) -> Result<ScannerSettings, Malformed> {
     Ok(ScannerSettings {
         page_bytes: read_var(cur)?,
         dictionary_bytes: read_var(cur)?,

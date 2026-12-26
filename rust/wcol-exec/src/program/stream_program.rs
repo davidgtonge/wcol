@@ -1,9 +1,9 @@
 //! Task programs: opcodes, cursor, catalog encoding.
 
 use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType, TimeUnit};
-use wcol_data::error::{WcolError, WcolResult};
 
-use super::codec::{read_u32, read_u64, read_u8, LogicalWireError};
+use super::codec::{exact, read_u32, read_u64, read_u8};
+use super::error::{unknown, Malformed, ProgramKind, WireError};
 
 /// The first byte of every task program.
 pub const PROGRAM_TAG: u8 = 0xFF;
@@ -23,14 +23,9 @@ pub const OP_SCAN: u8 = 19;
 pub const OP_JOIN: u8 = 21;
 
 /// A program's envelope, read front to back: its bytes are read by [`codec`](super::codec)'s
-/// readers, as a program's body is, and what is left is the body's. A read past the end is a
-/// truncated plan.
+/// readers, as a program's body is, and what is left is the body's.
 pub struct PlanCursor<'a> {
     rest: &'a [u8],
-}
-
-fn truncated() -> WcolError {
-    WcolError::from("truncated plan")
 }
 
 impl<'a> PlanCursor<'a> {
@@ -38,39 +33,39 @@ impl<'a> PlanCursor<'a> {
         Self { rest: bytes }
     }
 
-    pub fn u8(&mut self) -> WcolResult<u8> {
-        read_u8(&mut self.rest).map_err(|_| truncated())
+    pub fn u8(&mut self) -> Result<u8, Malformed> {
+        read_u8(&mut self.rest)
     }
 
-    pub fn u32(&mut self) -> WcolResult<u32> {
-        read_u32(&mut self.rest).map_err(|_| truncated())
+    pub fn u32(&mut self) -> Result<u32, Malformed> {
+        read_u32(&mut self.rest)
     }
 
-    pub fn u64(&mut self) -> WcolResult<u64> {
-        read_u64(&mut self.rest).map_err(|_| truncated())
+    pub fn u64(&mut self) -> Result<u64, Malformed> {
+        read_u64(&mut self.rest)
     }
 
-    pub fn i64(&mut self) -> WcolResult<i64> {
+    pub fn i64(&mut self) -> Result<i64, Malformed> {
         Ok(i64::from_le_bytes(self.array()?))
     }
 
-    pub fn u16(&mut self) -> WcolResult<u16> {
+    pub fn u16(&mut self) -> Result<u16, Malformed> {
         Ok(u16::from_le_bytes(self.array()?))
     }
 
-    pub fn array<const N: usize>(&mut self) -> WcolResult<[u8; N]> {
+    pub fn array<const N: usize>(&mut self) -> Result<[u8; N], Malformed> {
         let mut out = [0u8; N];
         out.copy_from_slice(self.bytes(N)?);
         Ok(out)
     }
 
-    pub fn bytes(&mut self, len: usize) -> WcolResult<&'a [u8]> {
-        let (bytes, rest) = self.rest.split_at_checked(len).ok_or_else(truncated)?;
+    pub fn bytes(&mut self, len: usize) -> Result<&'a [u8], Malformed> {
+        let (bytes, rest) = (self.rest.split_at_checked(len)).ok_or(Malformed::CutShort)?;
         self.rest = rest;
         Ok(bytes)
     }
 
-    pub fn optional_u8(&mut self) -> WcolResult<Option<u8>> {
+    pub fn optional_u8(&mut self) -> Result<Option<u8>, Malformed> {
         if self.exhausted() {
             return Ok(None);
         }
@@ -81,51 +76,55 @@ impl<'a> PlanCursor<'a> {
         self.rest.is_empty()
     }
 
+    /// The program ends here: its bytes do too.
+    pub fn end(&self) -> Result<(), Malformed> {
+        match self.exhausted() {
+            true => Ok(()),
+            false => Err(Malformed::TrailingBytes),
+        }
+    }
+
     /// A `u32` count, then that many items. Every item is at least one byte, so a count
     /// beyond the remaining input is a corrupt plan, rejected before allocating for it.
     pub fn list<T>(
         &mut self,
-        mut item: impl FnMut(&mut Self) -> WcolResult<T>,
-    ) -> WcolResult<Vec<T>> {
+        mut item: impl FnMut(&mut Self) -> Result<T, Malformed>,
+    ) -> Result<Vec<T>, Malformed> {
         let count = self.u32()? as usize;
         if count > self.rest.len() {
-            return Err(truncated());
+            return Err(Malformed::CutShort);
         }
-        crate::program::codec::exact(count, || item(self))
+        exact(count, || item(self))
     }
 
     /// A logical type as [`encode_logical`] writes it.
-    pub fn logical(&mut self) -> WcolResult<Logical> {
-        read_logical(&mut self.rest).map_err(|err| match err {
-            LogicalWireError::Invalid(why) => why.into(),
-            // It reads bytes and checks them, so its only other failure is their end.
-            _ => truncated(),
-        })
+    pub fn logical(&mut self) -> Result<Logical, Malformed> {
+        read_logical(&mut self.rest)
     }
 
-    pub fn catalog(&mut self) -> WcolResult<Vec<CatalogColumn>> {
+    pub fn catalog(&mut self) -> Result<Vec<CatalogColumn>, Malformed> {
         use wcol_data::catalog::ColumnKind;
         self.list(|cur| {
             let kind = match cur.u8()? {
                 0 => ColumnKind::Number,
                 1 => ColumnKind::Text,
-                _ => return Err(WcolError::from("column kind is invalid")),
+                tag => return unknown("column kind", tag),
             };
             let physical = PhysicalType::from_code(i32::from_le_bytes(cur.array()?))
-                .ok_or_else(|| WcolError::from("column physical type is invalid"))?;
+                .ok_or(Malformed::Invalid("column physical type is invalid"))?;
             let type_length = i32::from_le_bytes(cur.array()?);
             let max_def = cur.u8()?;
             let max_rep = cur.u8()?;
             let null_free = match cur.u8()? {
                 0 => false,
                 1 => true,
-                _ => return Err(WcolError::from("column null proof is invalid")),
+                tag => return unknown("column null proof", tag),
             };
             let logical = cur.logical()?;
             let name_len = cur.u32()? as usize;
             let name_bytes = cur.bytes(name_len)?;
             let name = std::str::from_utf8(name_bytes)
-                .map_err(|_| WcolError::from("column name is not utf-8"))?
+                .map_err(|_| Malformed::Invalid("column name is not utf-8"))?
                 .to_string();
             Ok(CatalogColumn {
                 name,
@@ -174,18 +173,18 @@ pub fn encode_logical(out: &mut Vec<u8>, logical: Logical) {
 }
 
 /// A logical type as [`encode_logical`] writes it, off the front of `cur`.
-pub fn read_logical(cur: &mut &[u8]) -> Result<Logical, LogicalWireError> {
+pub fn read_logical(cur: &mut &[u8]) -> Result<Logical, Malformed> {
     let flag = |byte: u8| match byte {
         0 => Ok(false),
         1 => Ok(true),
-        _ => Err(LogicalWireError::Invalid("logical type flag is invalid")),
+        tag => unknown("logical type's flag", tag),
     };
     let unit = |byte: u8| match byte {
         0 => Ok(TimeUnit::Millis),
         1 => Ok(TimeUnit::Micros),
         2 => Ok(TimeUnit::Nanos),
         3 => Ok(TimeUnit::Seconds),
-        _ => Err(LogicalWireError::Invalid("time unit is invalid")),
+        tag => unknown("time unit", tag),
     };
     Ok(match read_u8(cur)? {
         0 => Logical::None,
@@ -215,7 +214,7 @@ pub fn read_logical(cur: &mut &[u8]) -> Result<Logical, LogicalWireError> {
             utc: flag(read_u8(cur)?)?,
         },
         14 => Logical::Other(i16::from_le_bytes([read_u8(cur)?, read_u8(cur)?])),
-        _ => return Err(LogicalWireError::Invalid("logical type is invalid")),
+        tag => return unknown("logical type", tag),
     })
 }
 
@@ -240,16 +239,20 @@ pub fn encode_catalog(out: &mut Vec<u8>, catalog: &[CatalogColumn]) {
 }
 
 /// A `PROGRAM_TAG` program's one operator: its opcode, and a cursor at its body.
-pub fn plan_operator(program: &[u8]) -> WcolResult<(u8, PlanCursor<'_>)> {
-    if program.first() != Some(&PROGRAM_TAG) {
-        return Err(WcolError::from("a program must start with PROGRAM_TAG"));
-    }
-    let mut cur = PlanCursor::new(&program[1..]);
-    if cur.u32()? != 1 {
-        return Err(WcolError::from("a program has exactly one operator"));
-    }
-    let op = cur.u8()?;
+pub fn plan_operator(program: &[u8]) -> Result<(u8, PlanCursor<'_>), WireError> {
+    let mut cur = PlanCursor::new(program);
+    let op = read_header(&mut cur).map_err(|why| ProgramKind::Header.malformed(why))?;
     Ok((op, cur))
+}
+
+fn read_header(cur: &mut PlanCursor<'_>) -> Result<u8, Malformed> {
+    if cur.u8()? != PROGRAM_TAG {
+        return Err(Malformed::Invalid("a program must start with PROGRAM_TAG"));
+    }
+    if cur.u32()? != 1 {
+        return Err(Malformed::Invalid("a program has exactly one operator"));
+    }
+    cur.u8()
 }
 
 /// The header of a single-operator program, as `plan_operator` reads it; the operator's body

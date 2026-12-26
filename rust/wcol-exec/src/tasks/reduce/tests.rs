@@ -13,6 +13,7 @@ use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_aggregate::Cut;
 use wcol_data::error::{ErrorClass, WcolError};
 
+use crate::program::error::tests::assert_refuses_damage;
 use crate::program::stream_program::plan_operator;
 use crate::program::types::AggKind;
 use crate::stream_pool::{PoolPorts, StreamPoolSession, STEP_FAILED};
@@ -73,6 +74,20 @@ fn a_cut_decodes_as_it_was_planned_at_one_length() {
         assert_eq!(program.len(), planned.len(), "{cut:?}");
         let (_, mut body) = plan_operator(&program).unwrap();
         assert_eq!(decode_hash_reducer_program(&mut body).unwrap().cut, cut);
+    }
+}
+
+#[test]
+fn a_damaged_reducer_program_is_refused() {
+    let decode = |bytes: &[u8]| Ok(decode_hash_reducer_program(&mut plan_operator(bytes)?.1)?);
+    let bytes = program(SPILLED);
+    assert_refuses_damage("reducer program", &bytes, decode);
+    // The aggregates sent, where they are not its own, end the program: without them it is whole.
+    let mut sending = decode(&bytes).unwrap();
+    sending.emit_aggregates = Some(sending.aggregates.clone());
+    let sending = super::encode_program(&sending);
+    for len in bytes.len() + 1..sending.len() {
+        assert!(decode(&sending[..len]).is_err(), "cut at {len}");
     }
 }
 

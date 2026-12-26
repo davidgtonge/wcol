@@ -22,6 +22,7 @@ pub use values::ValuesError;
 use crate::program::codec::{
     decode_count_bound, decode_schema_inputs, encode_count_bound, encode_schema_inputs,
 };
+use crate::program::error::{unknown, Malformed, ProgramKind, WireError};
 use crate::program::stream_program::PlanCursor;
 use crate::program::stream_program::{plan_header, plan_operator, OP_FINALISE};
 use crate::program::types::{
@@ -31,7 +32,6 @@ use crate::tasks::reduce::program::{decode_target, encode_target, SpillTarget};
 use coordinator::{decode_coordinator_steps, encode_coordinator_steps, CoordinatorStep};
 use wcol_aggregate::CountBound;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::error::{WcolError, WcolResult};
 use wcol_predicate::CmpOp;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -154,20 +154,23 @@ fn encode_value(value: GroupValue, out: &mut Vec<u8>) {
     out.extend_from_slice(&c.to_le_bytes());
 }
 
-fn decode_value(cur: &mut PlanCursor<'_>) -> WcolResult<GroupValue> {
+fn decode_value(cur: &mut PlanCursor<'_>) -> Result<GroupValue, Malformed> {
     let tag = cur.u8()?;
     if tag == APPLY {
-        let op = tag_op(cur.u8()?).ok_or_else(|| WcolError::from("computed value operation"))?;
+        let tag = cur.u8()?;
+        let what = "operation of a computed value";
+        let op = tag_op(tag).ok_or(Malformed::UnknownTag { what, tag })?;
         let mut operand = || {
             let (kind, value) = (cur.u8()?, cur.u64()?);
-            let at = || u32::try_from(value).map_err(|_| WcolError::from("computed value operand"));
-            Ok::<_, WcolError>(match kind {
+            let past = Malformed::Invalid("a computed value's operand past 32 bits");
+            let at = || u32::try_from(value).map_err(|_| past);
+            Ok(match kind {
                 0 => Operand::Key(at()?),
                 1 => Operand::Aggregate(at()?),
                 2 => Operand::Computed(at()?),
                 3 => Operand::Int(value as i64),
                 4 => Operand::Float(value),
-                kind => return Err(WcolError::from(format!("computed value operand {kind}"))),
+                kind => return unknown("operand of a computed value", kind),
             })
         };
         let (left, right) = (operand()?, operand()?);
@@ -182,7 +185,7 @@ fn decode_value(cur: &mut PlanCursor<'_>) -> WcolResult<GroupValue> {
         })),
         KEY_PLUS => Ok(GroupValue::KeyPlus { key: a, delta: c }),
         CONSTANT => Ok(GroupValue::Constant(c)),
-        tag => Err(WcolError::from(format!("computed value {tag}"))),
+        tag => unknown("computed value", tag),
     }
 }
 
@@ -211,45 +214,50 @@ pub fn encode_finalise_program(program: &FinaliseProgram) -> Vec<u8> {
 }
 
 /// The finaliser program `program` holds; an error for any other program, or a damaged one.
-pub fn decode_finalise_program(program: &[u8]) -> WcolResult<FinaliseProgram> {
+pub fn decode_finalise_program(program: &[u8]) -> Result<FinaliseProgram, WireError> {
     let (op, mut cur) = plan_operator(program)?;
+    read_program(op, &mut cur).map_err(|why| ProgramKind::Finalise.malformed(why))
+}
+
+fn read_program(op: u8, cur: &mut PlanCursor<'_>) -> Result<FinaliseProgram, Malformed> {
     if op != OP_FINALISE {
-        return Err(WcolError::from("not a finaliser program"));
+        return Err(Malformed::Invalid("not a finaliser program"));
     }
     let producer_count = cur.u32()?;
     let input = match cur.u8()? {
         MERGE => FinaliseInput::Merge {
-            spill_target: decode_target(&mut cur)?,
+            spill_target: decode_target(cur)?,
             partition: cur.u32()?,
-            having: decode_count_bound(&mut cur)?,
+            having: decode_count_bound(cur)?,
         },
         STREAM if producer_count == 1 => FinaliseInput::Stream,
-        STREAM => return Err(WcolError::from("a streaming finaliser reads one producer")),
+        STREAM => {
+            return Err(Malformed::Invalid(
+                "a streaming finaliser reads one producer",
+            ))
+        }
         ROWS => FinaliseInput::Rows,
-        tag => return Err(WcolError::from(format!("finaliser input {tag}"))),
+        tag => return unknown("finaliser input", tag),
     };
     if producer_count == 0 && input != FinaliseInput::Rows {
-        return Err(WcolError::from("finaliser has no producers"));
+        return Err(Malformed::Invalid("no producers"));
     }
-    let (catalog, group_by, aggregates) = decode_schema_inputs(&mut cur)?;
+    let (catalog, group_by, aggregates) = decode_schema_inputs(cur)?;
     let computed = (0..cur.u32()?)
-        .map(|_| decode_value(&mut cur))
-        .collect::<WcolResult<Vec<_>>>()?;
+        .map(|_| decode_value(cur))
+        .collect::<Result<Vec<_>, _>>()?;
     if !check_values(&computed, group_by.len(), aggregates.len()) {
-        return Err(WcolError::from(
+        return Err(Malformed::Invalid(
             "a computed value reads no aggregate or key",
         ));
     }
     let grouped = !(catalog.is_empty() && group_by.is_empty() && aggregates.is_empty());
     if input == FinaliseInput::Rows && grouped {
-        return Err(WcolError::from("a row finaliser has no groups"));
+        return Err(Malformed::Invalid("a row finaliser has no groups"));
     }
     let steps_bytes = cur.u32()? as usize;
-    let steps = decode_coordinator_steps(cur.bytes(steps_bytes)?)
-        .map_err(|err| WcolError::from(format!("finaliser steps: {err:?}")))?;
-    if !cur.exhausted() {
-        return Err(WcolError::from("trailing bytes after finaliser"));
-    }
+    let steps = decode_coordinator_steps(cur.bytes(steps_bytes)?)?;
+    cur.end()?;
     Ok(FinaliseProgram {
         producer_count,
         input,

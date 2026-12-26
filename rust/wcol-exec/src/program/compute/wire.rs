@@ -3,7 +3,8 @@
 use wcol_data::catalog::TimeUnit;
 
 use super::{
-    ArithOp, Branch, CastTo, ColumnExpr, Computed, DateField, MathFn, TextMap, Ticks, Type, Value,
+    ArithOp, Branch, CastTo, ColumnExpr, Computed, DateField, Ends, Matches, MathFn, TextMap,
+    Ticks, Type, Value,
 };
 use crate::program::codec::LogicalWireError;
 use crate::program::codec::{
@@ -32,6 +33,7 @@ const FINGERPRINT_HIGH: u8 = 17;
 const ADD_INTERVAL: u8 = 18;
 const STRFTIME: u8 = 19;
 const MATH: u8 = 20;
+const DATE_SUB: u8 = 21;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;
@@ -63,7 +65,7 @@ const CASTS: [CastTo; 9] = [
     CastTo::TryInt32,
     CastTo::TryInt64,
 ];
-const FIELDS: [DateField; 11] = [
+const FIELDS: [DateField; 12] = [
     DateField::Year,
     DateField::Month,
     DateField::Day,
@@ -75,7 +77,10 @@ const FIELDS: [DateField; 11] = [
     DateField::DayOfWeek,
     DateField::IsoDayOfWeek,
     DateField::DayOfYear,
+    DateField::Millisecond,
 ];
+const MATCHES: [Matches; 2] = [Matches::First, Matches::All];
+const ENDS: [Ends; 3] = [Ends::Both, Ends::Start, Ends::End];
 /// A [`Ticks`] by its place: days, then each [`TimeUnit`].
 const TICKS: [Ticks; 5] = [
     Ticks::Days,
@@ -99,8 +104,6 @@ const TRIM: u8 = 3;
 const REPLACE: u8 = 4;
 const SUBSTRING: u8 = 5;
 const AFFIX: u8 = 6;
-const TRIM_START: u8 = 7;
-const TRIM_END: u8 = 8;
 const SPLIT_PART: u8 = 9;
 
 fn read_type(cur: &mut &[u8]) -> Result<Type, LogicalWireError> {
@@ -225,6 +228,20 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             out.push(field as u8);
             push_tag(out, &TICKS, ticks);
         }
+        &ColumnExpr::DateSub {
+            field,
+            from,
+            to,
+            ticks,
+        } => {
+            out.push(DATE_SUB);
+            out.push(field as u8);
+            push_var(out, u64::from(from));
+            push_var(out, u64::from(to));
+            for ticks in ticks {
+                push_tag(out, &TICKS, ticks);
+            }
+        }
         &ColumnExpr::AddInterval {
             column,
             ticks,
@@ -272,16 +289,20 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
                 TextMap::RegexpReplace {
                     pattern,
                     replacement,
+                    matches,
                 } => {
                     out.push(REGEXP_REPLACE);
+                    out.push(*matches as u8);
                     push_str(out, pattern);
                     push_str(out, replacement);
                 }
                 TextMap::Lower => out.push(LOWER),
                 TextMap::Upper => out.push(UPPER),
-                TextMap::Trim => out.push(TRIM),
-                TextMap::TrimStart => out.push(TRIM_START),
-                TextMap::TrimEnd => out.push(TRIM_END),
+                TextMap::Trim { ends, of } => {
+                    out.push(TRIM);
+                    out.push(*ends as u8);
+                    push_str(out, of);
+                }
                 TextMap::Replace { from, to } => {
                     out.push(REPLACE);
                     push_str(out, from);
@@ -388,6 +409,12 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
                 },
             }
         }
+        DATE_SUB => ColumnExpr::DateSub {
+            field: read_tag(cur, &FIELDS)?,
+            from: read_var_u32(cur)?,
+            to: read_var_u32(cur)?,
+            ticks: [read_tag(cur, &TICKS)?, read_tag(cur, &TICKS)?],
+        },
         ADD_INTERVAL => ColumnExpr::AddInterval {
             column: read_var_u32(cur)?,
             ticks: read_tag(cur, &TICKS)?,
@@ -417,14 +444,16 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
             text: read_var_u32(cur)?,
             map: match read_u8(cur)? {
                 REGEXP_REPLACE => TextMap::RegexpReplace {
+                    matches: read_tag(cur, &MATCHES)?,
                     pattern: read_str(cur)?,
                     replacement: read_str(cur)?,
                 },
                 LOWER => TextMap::Lower,
                 UPPER => TextMap::Upper,
-                TRIM => TextMap::Trim,
-                TRIM_START => TextMap::TrimStart,
-                TRIM_END => TextMap::TrimEnd,
+                TRIM => TextMap::Trim {
+                    ends: read_tag(cur, &ENDS)?,
+                    of: read_str(cur)?,
+                },
                 REPLACE => TextMap::Replace {
                     from: read_str(cur)?,
                     to: read_str(cur)?,

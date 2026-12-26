@@ -22,9 +22,11 @@ use crate::plan::result::{
     export_steps, finalize_steps, result_columns, row_file, row_frames, row_steps,
     window_root_steps, window_task_steps,
 };
+#[cfg(feature = "trino")]
+use crate::plan::sql_parser::from_trino;
 use crate::plan::sql_parser::{
-    arrange, break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Names,
-    NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem, TableShape, Written,
+    arrange, break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Dialect,
+    Names, NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem, Sql, TableShape, Written,
 };
 use crate::plan::table_files::TableFiles;
 use wcol_aggregate::agg::AggError;
@@ -150,9 +152,13 @@ pub(crate) fn computed_catalog_column(
         | ColumnExpr::Arith {
             of: Type::Float, ..
         } => true,
-        ColumnExpr::Arith { left, right, .. } | ColumnExpr::Compare { left, right, .. } => {
-            read(left)?.may_be_null() || read(right)?.may_be_null()
-        }
+        ColumnExpr::Arith { left, right, .. }
+        | ColumnExpr::Compare { left, right, .. }
+        | ColumnExpr::DateSub {
+            from: left,
+            to: right,
+            ..
+        } => read(left)?.may_be_null() || read(right)?.may_be_null(),
         ColumnExpr::Concat { ref parts } => (parts.iter()).try_fold(false, |any, &part| {
             Ok::<_, WcolError>(any || read(part)?.may_be_null())
         })?,
@@ -276,20 +282,27 @@ pub(crate) fn lower_rows(
 /// [`parse_arranged`], its joins, set operations and EXISTS rewritten ([`unnest`]); the names
 /// the rewrites make up kept in `names`.
 pub(crate) fn parse_sql<'s>(
-    sql: &'s str,
+    sql: Sql<'s>,
     tables: &[TableShape<'_>],
     names: &'s Names,
 ) -> WcolResult<Written<'s>> {
     unnest(parse_arranged(sql, tables, names)?, tables, names).map_err(sql_error)
 }
 
-/// `sql`, of `tables`, parsed, its columns named and joins ordered ([`arrange`]).
+/// `sql`, of `tables`, parsed, of either dialect one tree, its columns named and joins ordered
+/// ([`arrange`]).
 pub(crate) fn parse_arranged<'s>(
-    sql: &'s str,
+    sql: Sql<'s>,
     tables: &[TableShape<'_>],
     names: &'s Names,
 ) -> WcolResult<Written<'s>> {
-    let mut written = parse_query(sql)?;
+    let mut written = parse_query(sql.text)?;
+    match sql.dialect {
+        Dialect::DuckDb => {}
+        #[cfg(feature = "trino")]
+        Dialect::Trino => from_trino(&mut written, sql.text, tables, names)
+            .map_err(|err| sql_error(err).context("Trino's SQL may mean another thing here"))?,
+    }
     arrange(&mut written, tables, names).map_err(sql_error)?;
     Ok(written)
 }
@@ -314,7 +327,7 @@ pub fn plan_sql(sql: &str, footer: &Plan) -> WcolResult<PlannedQuery> {
 
 fn plan_leaves(sql: &str, leaves: &[Leaf]) -> WcolResult<PlannedQuery> {
     let names = Names::default();
-    let (query, written) = inline(&parse_sql(sql, &[], &names)?, &[]).map_err(sql_error)?;
+    let (query, written) = inline(&parse_sql(sql.into(), &[], &names)?, &[]).map_err(sql_error)?;
     plan_inlined(query, &written, leaves, &[])
 }
 

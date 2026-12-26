@@ -242,7 +242,7 @@ pub(super) fn find_table<'a>(
 ) -> Result<&'a TableMeta, PlaceError> {
     let mut found = None;
     for table in &metadata.tables {
-        if table.table == name {
+        if table.table.eq_ignore_ascii_case(name) {
             if found.is_some() {
                 return Err(PlaceError::DuplicateTable(name.to_string()));
             }

@@ -335,7 +335,8 @@ impl<'a> Scope<'_, 'a> {
                 Text
             }
             "length" | "char_length" | "character_length" | "strlen" | "date_diff" | "datediff"
-            | "row_number" | "rank" | "dense_rank" | "ntile" | "grouping" | "grouping_id" => Int53,
+            | "date_sub" | "datesub" | "row_number" | "rank" | "dense_rank" | "ntile"
+            | "grouping" | "grouping_id" => Int53,
             "extract" => match args {
                 [Expr::Str(field), _] if field.eq_ignore_ascii_case("epoch") => Float64,
                 _ => Int53,

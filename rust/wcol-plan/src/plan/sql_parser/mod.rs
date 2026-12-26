@@ -38,6 +38,8 @@ mod scalar;
 mod split;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "trino")]
+mod trino;
 mod union;
 mod unnest;
 mod walk;
@@ -51,7 +53,33 @@ pub(crate) use nest_join::UNEQUATED;
 use parser::*;
 #[cfg(feature = "native")]
 pub use result_types::{result_types, ResultType};
+#[cfg(feature = "trino")]
+pub use trino::{from_trino, Alike};
 pub use unnest::unnest;
+
+/// Whose SQL a query is written in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Dialect {
+    #[default]
+    DuckDb,
+    /// And so Athena's: [`from_trino`] reads it, all that knows of it.
+    #[cfg(feature = "trino")]
+    Trino,
+}
+
+/// A query's text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sql<'a> {
+    pub text: &'a str,
+    pub dialect: Dialect,
+}
+
+impl<'a> From<&'a str> for Sql<'a> {
+    fn from(text: &'a str) -> Self {
+        let dialect = Dialect::default();
+        Self { text, dialect }
+    }
+}
 
 /// What a query's rewrites know of a table before it is planned: its columns' names, its rows,
 /// and, by a column's place, whether a join takes it as a key ([`joins_on`]) and a bound on how
@@ -61,6 +89,9 @@ pub use unnest::unnest;
 pub struct TableShape<'t> {
     pub name: &'t str,
     pub columns: Vec<&'t str>,
+    /// How Trino differs in each column's type.
+    #[cfg(feature = "trino")]
+    pub alike: Vec<Alike>,
     pub joins_on: Vec<bool>,
     pub rows: u64,
     /// Asked of a join's keys alone, as it reads the statistics of every row group.

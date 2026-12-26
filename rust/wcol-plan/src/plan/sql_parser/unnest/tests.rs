@@ -12,6 +12,8 @@ pub fn unnested(sql: &str) -> Result<Written<'_>, PlanError> {
     let table = TableShape {
         name: "t",
         columns: vec!["k", "f"],
+        #[cfg(feature = "trino")]
+        alike: Vec::new(),
         joins_on: vec![true, false],
         rows: 1,
         values: Box::new(|_| None),

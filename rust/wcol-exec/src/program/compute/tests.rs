@@ -22,6 +22,12 @@ fn expressions_round_trip() {
             field: DateField::Month,
             ticks: Ticks::Days,
         },
+        ColumnExpr::DateSub {
+            field: DateField::Millisecond,
+            from: 3,
+            to: 300,
+            ticks: [Ticks::Days, Ticks::Of(TimeUnit::Micros)],
+        },
         ColumnExpr::Round {
             column: 3,
             places: -2,
@@ -43,6 +49,7 @@ fn expressions_round_trip() {
             map: TextMap::RegexpReplace {
                 pattern: r"^https?://([^/]+)/.*$".into(),
                 replacement: r"\1".into(),
+                matches: Matches::All,
             },
         },
         ColumnExpr::MapText {
@@ -69,6 +76,13 @@ fn expressions_round_trip() {
         ColumnExpr::MapText {
             text: 9,
             map: TextMap::Upper,
+        },
+        ColumnExpr::MapText {
+            text: 9,
+            map: TextMap::Trim {
+                ends: Ends::End,
+                of: "\t é".into(),
+            },
         },
         ColumnExpr::Case {
             branches: vec![

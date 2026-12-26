@@ -11,7 +11,7 @@ pub(in crate::kernels::compute::text) fn replaced_text(
 ) -> String {
     let mut replace = Replace::new(pattern, replacement).unwrap();
     let mut out = Vec::new();
-    replace.replace_into(value.as_bytes(), &mut out);
+    replace.replace_first(value.as_bytes(), &mut out);
     String::from_utf8(out).unwrap()
 }
 
@@ -50,6 +50,27 @@ fn a_rewrite_names_groups_the_pattern_has() {
     assert!(Replace::new("(", "").is_err());
     assert!(Replace::new(r"\pL", "").is_err());
     assert!(Replace::new("(?s)a", "").is_ok());
+}
+
+/// DuckDB's answers with option `g`, checked by running it.
+#[test]
+fn a_replacement_rewrites_every_match_as_re2_does() {
+    for (pattern, replacement, value, want) in [
+        ("[0-9]", "X", "a1b2", "aXbX"),
+        ("b*", "-", "abc", "-a-c-"),
+        ("a*?", "-", "baac", "-b-a-a-c-"),
+        ("", "-", "éa", "-é-a-"),
+        ("^a", "-", "aaa", "-aa"),
+        ("(a)(b)?", r"<\2\1>", "abaca", "<ba><a>c<a>"),
+        ("a.*$", "-", "bab a", "b-"),
+        ("a.*$", "-", "ab\nab", "ab\n-"),
+        ("x", "-", "", ""),
+    ] {
+        let mut replace = Replace::new(pattern, replacement).unwrap();
+        let mut out = Vec::new();
+        replace.replace_all(value.as_bytes(), &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), want, "{pattern} {value}");
+    }
 }
 
 /// RE2 reads `\b` as ASCII's, where `regex-automata` with Unicode's classes would read it as
@@ -94,7 +115,7 @@ fn a_long_value_matches_as_a_short_one_does() {
         let value = format!("https://www.example.com/{}", "a".repeat(len - 24));
         assert_eq!(value.len(), len);
         let mut out = Vec::new();
-        replace.replace_into(value.as_bytes(), &mut out);
+        replace.replace_first(value.as_bytes(), &mut out);
         assert_eq!(out, b"example.com", "{len}");
     }
 }
@@ -246,8 +267,8 @@ fn a_trailing_dot_star_end_matches_as_stepping_through_it_does() {
             (Regex::new(pattern).unwrap(), Regex::new(&stepping).unwrap());
         for value in values {
             let (mut a, mut b) = (Vec::new(), Vec::new());
-            trimmed.replace_into(value.as_bytes(), &mut a);
-            stepped.replace_into(value.as_bytes(), &mut b);
+            trimmed.replace_first(value.as_bytes(), &mut a);
+            stepped.replace_first(value.as_bytes(), &mut b);
             assert_eq!(a, b, "{pattern} on {value:?}");
             let matched = found.is_match(value.as_bytes());
             assert_eq!(
@@ -300,7 +321,7 @@ fn a_pattern_holds_within_its_bound() {
         let longest = replace.regex.backtracker.max_haystack_len();
         assert_eq!(longest, 8 * VISITED_BYTES / backtracked - 1, "{pattern}");
         for len in [longest, 4 * longest] {
-            assert_eq!(replace.find("a".repeat(len).as_bytes()), None);
+            assert_eq!(replace.find(&Input::new(&"a".repeat(len))), None);
             // With no match the stack is empty: the visited set alone.
             assert!(replace.regex.backtracker_cache.memory_usage() <= VISITED_BYTES);
             assert!(replace.regex.pikevm_cache.memory_usage() <= 512 * states);

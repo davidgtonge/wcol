@@ -261,19 +261,16 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
             TextMap::RegexpReplace {
                 pattern: a,
                 replacement: b,
+                ..
             }
             | TextMap::Replace { from: a, to: b }
             | TextMap::Affix {
                 before: a,
                 after: b,
             } => a.len() + b.len(),
+            TextMap::Trim { of, .. } => of.len(),
             TextMap::SplitPart { separator, .. } => separator.len(),
-            TextMap::Lower
-            | TextMap::Upper
-            | TextMap::Trim
-            | TextMap::TrimStart
-            | TextMap::TrimEnd
-            | TextMap::Substring { .. } => 0,
+            TextMap::Lower | TextMap::Upper | TextMap::Substring { .. } => 0,
         },
         ColumnExpr::Case { branches, .. } => {
             let branch = |branch: &Branch| {
@@ -295,6 +292,7 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
         | ColumnExpr::MinuteOfHour { .. }
         | ColumnExpr::DatePart { .. }
         | ColumnExpr::DateTrunc { .. }
+        | ColumnExpr::DateSub { .. }
         | ColumnExpr::AddInterval { .. }
         | ColumnExpr::ByteLength { .. }
         | ColumnExpr::CharLength { .. }

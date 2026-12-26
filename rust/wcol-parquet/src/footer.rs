@@ -52,9 +52,9 @@ pub enum FooterError {
 impl std::fmt::Display for FooterError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Trailer => {
-                f.write_str("the file does not end in PAR1 after a footer length that fits the file")
-            }
+            Self::Trailer => f.write_str(
+                "the file does not end in PAR1 after a footer length that fits the file",
+            ),
             Self::Thrift(err) => write!(f, "its Thrift is not well-formed: {err}"),
             Self::Schema => f.write_str("the schema is missing or not one WCOL can read"),
             Self::RowGroup(row_group) => write!(

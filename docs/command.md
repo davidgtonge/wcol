@@ -194,8 +194,8 @@ A file of a few hundred bytes can claim billions of rows, which take minutes to 
 | 1 | The command, the query or a file is wrong: an option is misspelled, a column is unknown, a file is not Parquet, `--output` names something that is there | Not until you have fixed it |
 | 2 | WCOL does not do this: SQL it does not run, a query that needs more than `--memory` or `--timeout` allow | Not as it is. Change the query or the limits |
 | 3 | Something outside WCOL failed: a server is away, the disk is full, the answer could not be printed, as when the pipe it goes to is closed (`wcol ... \| head`) | Yes, later |
-| 4 | WCOL is at fault, a panic in one of a query's tasks included (`panicked: ...`). Please [report it](https://github.com/davidgtonge/wcol/issues) | No |
-| 101 | WCOL panicked anywhere else, which is also its fault: standard error has the panic's message. Please report it | No |
+| 4 | WCOL is at fault. That includes a panic in a task or a read on the query's worker threads, which is caught and reported as `panicked: ...`. Please [report it](https://github.com/davidgtonge/wcol/issues) | No |
+| 101 | WCOL panicked where no worker thread catches it: outside the query's tasks, or in a task under `--threads 0`, which runs them on the command's own thread. Also its fault: standard error has the panic's message. Please report it | No |
 
 A command that a signal stops, as Ctrl-C does, ends as the signal ends it.
 

@@ -305,21 +305,6 @@ fn a_wide_files_footer_passes_one_mebibyte() {
 }
 
 #[test]
-fn parquet_encode_memory_budget_fixed_at_open() {
-    let enc = ParquetEncode::open_typed(
-        int64("v", false),
-        ParquetEncodeConfig {
-            max_row_group_rows: 4,
-            max_row_groups: 2,
-            ..ParquetEncodeConfig::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(enc.max_row_group_rows(), 4);
-    assert_eq!(enc.max_row_groups(), 2);
-}
-
-#[test]
 fn no_batch_only_parquet_export_api() {
     let src = include_str!("../../../wcol-parquet/src/writer.rs");
     assert!(

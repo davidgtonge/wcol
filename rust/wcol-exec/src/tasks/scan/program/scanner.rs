@@ -165,7 +165,7 @@ impl fmt::Display for Unscannable {
                 f,
                 "scanner: column {column} of row group {row_group} ends past 128 TiB of its file"
             ),
-            Self::Footer(err) => write!(f, "scanner: the scan's footer: {err:?}"),
+            Self::Footer(err) => write!(f, "scanner: the scan's footer: {err}"),
             Self::Scanner(err) => write!(f, "the scanner cannot scan its row groups: {err:?}"),
             Self::TooLarge { bytes, limit } => write!(
                 f,
@@ -178,13 +178,14 @@ impl fmt::Display for Unscannable {
 
 impl std::error::Error for Unscannable {}
 
-/// A scanner's error's class, as it sizes a scan or runs one: memory and reads are
-/// infrastructure's; a column or chunk it does not decode, and one past what the scan's
+/// A scanner's error's class, as it sizes a scan or runs one: memory is infrastructure's (a
+/// read that fails never reaches the scanner: its host ends the task with the read's own
+/// error); a column or chunk it does not decode, and one past what the scan's
 /// buffers hold, are WCOL's limits on a valid file; any other column's problem, the file is
 /// invalid; and settings or row groups it refuses are the task's own, a bug.
 pub(crate) fn error_class(error: Error) -> ErrorClass {
     match error {
-        Error::OutOfMemory | Error::Read(_) => ErrorClass::Retryable,
+        Error::OutOfMemory => ErrorClass::Retryable,
         Error::Unsupported { .. } => ErrorClass::Refused,
         Error::Column(ColumnError { problem, .. }) => match problem {
             Problem::PageTooLarge(_)

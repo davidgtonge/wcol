@@ -70,22 +70,22 @@ pub fn read_u8(cur: &mut &[u8]) -> Result<u8, LogicalWireError> {
     Ok(byte)
 }
 
+/// The next `N` bytes of `cur`, which moves past them; `None`, and `cur` as it was, if it holds
+/// fewer.
+pub fn take<const N: usize>(cur: &mut &[u8]) -> Option<[u8; N]> {
+    let (bytes, rest) = cur.split_first_chunk()?;
+    *cur = rest;
+    Some(*bytes)
+}
+
 pub fn read_u32(cur: &mut &[u8]) -> Result<u32, LogicalWireError> {
-    if cur.len() < 4 {
-        return Err(LogicalWireError::UnexpectedEnd);
-    }
-    let value = u32::from_le_bytes(cur[..4].try_into().unwrap());
-    *cur = &cur[4..];
-    Ok(value)
+    let bytes = take(cur).ok_or(LogicalWireError::UnexpectedEnd)?;
+    Ok(u32::from_le_bytes(bytes))
 }
 
 pub fn read_u64(cur: &mut &[u8]) -> Result<u64, LogicalWireError> {
-    if cur.len() < 8 {
-        return Err(LogicalWireError::UnexpectedEnd);
-    }
-    let value = u64::from_le_bytes(cur[..8].try_into().unwrap());
-    *cur = &cur[8..];
-    Ok(value)
+    let bytes = take(cur).ok_or(LogicalWireError::UnexpectedEnd)?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 /// LEB128: small values (ids, counts, lengths) take one or two bytes.
@@ -176,21 +176,10 @@ pub fn decode_literal(cur: &mut &[u8]) -> Result<Literal, LogicalWireError> {
     *cur = &cur[1..];
     Ok(match tag {
         1 => {
-            if cur.len() < 8 {
-                return Err(LogicalWireError::UnexpectedEnd);
-            }
-            let value = i64::from_le_bytes(cur[..8].try_into().unwrap());
-            *cur = &cur[8..];
-            Literal::Int(value)
+            let bytes = take(cur).ok_or(LogicalWireError::UnexpectedEnd)?;
+            Literal::Int(i64::from_le_bytes(bytes))
         }
-        2 => {
-            if cur.len() < 8 {
-                return Err(LogicalWireError::UnexpectedEnd);
-            }
-            let value = u64::from_le_bytes(cur[..8].try_into().unwrap());
-            *cur = &cur[8..];
-            Literal::Float(value)
-        }
+        2 => Literal::Float(read_u64(cur)?),
         3 => Literal::Text(read_str(cur)?),
         _ => return Err(LogicalWireError::UnknownTag),
     })

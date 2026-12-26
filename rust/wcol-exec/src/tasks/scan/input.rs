@@ -13,8 +13,10 @@ use super::scan_memory::ScanMemory;
 use super::source::{Lent, Next, ParquetScan};
 use crate::transport::spill::Grant;
 
-// One a task, and moved once.
-#[cfg_attr(feature = "csv", allow(clippy::large_enum_variant))]
+#[cfg_attr(
+    feature = "csv",
+    expect(clippy::large_enum_variant, reason = "one a task, and moved once")
+)]
 pub enum Input {
     Parquet(ParquetScan),
     #[cfg(feature = "csv")]

@@ -271,8 +271,13 @@ impl Names {
         Ident(self.name.get_or_init(|| name.into()))
     }
 
-    /// How many there are.
-    pub(super) fn len(&self) -> usize {
+    /// A name no other here is: `stem` and how many names there are. No name [`Self::add`]ed is
+    /// such a stem and a number, so a table or column named so is told from any other.
+    pub(super) fn fresh(&self, stem: &str) -> Ident<'_> {
+        self.add(format!("{stem}{}", self.len()))
+    }
+
+    fn len(&self) -> usize {
         let rest = self.rest.get().map_or(0, |rest| rest.len());
         usize::from(self.name.get().is_some()) + rest
     }

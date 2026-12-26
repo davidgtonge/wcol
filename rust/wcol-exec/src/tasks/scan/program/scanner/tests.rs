@@ -105,6 +105,22 @@ fn groups_without_a_footer_are_errors() {
     );
 }
 
+/// Groups that make no footer are their planner's bug, said in the footer's own words.
+#[test]
+fn groups_that_are_no_footer_say_why_in_words() {
+    let chunk = FooterError::Chunk {
+        row_group: 1,
+        column: 2,
+    };
+    let failed = WcolError::from(Unscannable::Footer(chunk));
+    assert_eq!(failed.class(), ErrorClass::Bug);
+    assert_eq!(
+        failed.as_str(),
+        "scanner: the scan's footer: the chunk of column 2 in row group 1 has an offset, size, \
+         codec or type that is missing or wrong, or lies outside the file's data"
+    );
+}
+
 #[test]
 fn a_sized_scan_is_the_footers_budgets_and_the_reads_its_chunks_need() {
     // The limit leaves this small scan room for everything the footer bounds.

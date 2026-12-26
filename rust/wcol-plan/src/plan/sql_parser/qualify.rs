@@ -412,7 +412,7 @@ fn sides<'a: 't, 't>(
             let (left, right) = (&mut join.left, &mut join.right);
             for side in [&mut *left, &mut *right] {
                 if side.alias.is_none() && matches!(side.source, Source::Nested { .. }) {
-                    side.alias = Some(names.add(format!("#u{}", names.len())));
+                    side.alias = Some(names.fresh("#u"));
                 }
             }
             let mut both = sides(&mut left.source, left.alias, known, outer, names)?;

@@ -108,7 +108,7 @@ describe("runGraph", () => {
     assert.deepEqual(seen.events.filter((event) => event.startsWith("seal")), ["seal 3", "seal 4", "seal 5"]);
     assert.deepEqual(result.sinks, [{ taskId: 5, output: { kind: "bytes", bytes: new Uint8Array([5]) } }]);
     assert.deepEqual(rootBytes(hashJob, result), new Uint8Array([5]));
-    assert.deepEqual(result.invokedSlots.sort(), [0, 1, 2, 3, 4, 5]);
+    assert.deepEqual(result.invokedSlots.sort((left, right) => left - right), [0, 1, 2, 3, 4, 5]);
     assert.equal(result.timing.openedEdges, 5);
     assert.equal(result.timing.finalizerInputBytes, 2);
   });
@@ -174,7 +174,7 @@ describe("runGraph", () => {
       held.resolve();
     };
     await assert.rejects(runGraph({ plan: hashJob, remote }), (error: unknown) => error === refused);
-    assert.deepEqual([...seen.aborted.keys()].sort(), [0, 1, 2, 3, 4, 5]);
+    assert.deepEqual([...seen.aborted.keys()].sort((left, right) => left - right), [0, 1, 2, 3, 4, 5]);
     assert.ok([...seen.aborted.values()].every((error) => error === lost), "each is aborted with the failure known then");
     assert.ok(!seen.events.some((event) => event.startsWith("seal")));
   });

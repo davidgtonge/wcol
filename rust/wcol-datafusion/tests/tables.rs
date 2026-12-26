@@ -183,24 +183,46 @@ async fn a_scan_asks_wcol_for_no_more_than_it_needs() {
             + &format!("{:?} }}", table.schema().project(&[1]).unwrap())
     );
 
+    let plan = table.scan(&state, None, &[], None).await.unwrap();
+    let plan = plan.downcast_ref::<datafusion::physical_plan::streaming::StreamingTableExec>();
+    let asked = format!("{:?}", plan.unwrap().partitions()[0]);
+    assert!(
+        asked.starts_with("Scan { asked: WCOL(SELECT RegionID, COUNT(*)"),
+        "{asked}"
+    );
+
     context.register_table("regions", Arc::new(table)).unwrap();
     let most = answer(&context, "SELECT SUM(c), COUNT(*) FROM regions").await;
     assert!(most[0].starts_with("500000|"), "{most:?}");
 }
 
-/// DataFusion's tables have no two columns of one name.
+/// A part of an answer has the columns that the whole of it has, of the same types.
 #[tokio::test(flavor = "multi_thread")]
-async fn columns_of_one_name_are_told_apart() {
-    let sql = "SELECT RegionID, CounterID AS \"RegionID\" FROM hits ORDER BY WatchID LIMIT 9";
+async fn a_part_of_an_answer_is_as_in_the_whole() {
     let context = SessionContext::new();
-    let table = wcol_table(&hits(), sql).unwrap();
-    context.register_table("t", Arc::new(table)).unwrap();
-    let sums = r#"SELECT SUM("RegionID_1"), SUM("RegionID") FROM t"#;
-    let sql = sql.replace(" AS \"RegionID\"", "");
-    let table = wcol_table(&hits(), &sql).unwrap();
-    context.register_table("plain", Arc::new(table)).unwrap();
-    let plain = r#"SELECT SUM("CounterID"), SUM("RegionID") FROM plain"#;
-    assert_eq!(answer(&context, sums).await, answer(&context, plain).await);
+    for sql in [
+        "SELECT RegionID, SUM(ResolutionWidth) AS a, AVG(UserID) AS b FROM hits GROUP BY RegionID",
+        "SELECT CounterID AS a, COUNT(*) AS b, MIN(URL) AS c FROM hits GROUP BY CounterID",
+        "SELECT SUM(ResolutionWidth) * 2 AS a, COUNT(DISTINCT UserID) AS b FROM hits",
+        "SELECT WatchID AS a, URL AS b FROM hits ORDER BY WatchID, URL LIMIT 1000",
+        "SELECT a, COUNT(*) AS b FROM (SELECT SUM(Age) AS a FROM hits GROUP BY UserID) GROUP BY a",
+    ] {
+        let table = wcol_table(&hits(), sql).unwrap();
+        context.deregister_table("t").unwrap();
+        context.register_table("t", Arc::new(table)).unwrap();
+        let whole = context.table("t").await.unwrap().collect().await.unwrap();
+        assert!(!whole.is_empty());
+        let itself = MemTable::try_new(whole[0].schema(), vec![whole]).unwrap();
+        context.deregister_table("whole").unwrap();
+        context.register_table("whole", Arc::new(itself)).unwrap();
+        for part in ["SELECT b, a FROM", "SELECT a FROM", "SELECT COUNT(*) FROM"] {
+            assert_eq!(
+                answer(&context, &format!("{part} t")).await,
+                answer(&context, &format!("{part} whole")).await,
+                "{part} {sql}"
+            );
+        }
+    }
 }
 
 /// Text as DataFusion likes to hold it, joined to a file by WCOL.
@@ -240,6 +262,11 @@ async fn a_query_that_fails_says_why() {
     };
     let why = wcol_table(&hits(), "SELECT nothing FROM hits").unwrap_err();
     assert_eq!(class(&why), Some(ErrorClass::BadInput), "{why}");
+
+    for twice in ["URL, Title AS \"URL\"", "URL, Title AS url"] {
+        let why = wcol_table(&hits(), &format!("SELECT {twice} FROM hits")).unwrap_err();
+        assert!(why.to_string().contains("two columns called"), "{why}");
+    }
 
     let past = RecordBatch::try_from_iter([(
         "u",

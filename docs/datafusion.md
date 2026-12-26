@@ -39,7 +39,7 @@ context.sql(r#"SELECT * FROM by_url WHERE "RegionID" = 229 ORDER BY c DESC LIMIT
 ```
 
 `SELECT * FROM hits` makes a table of the file itself. DataFusion lowers the case of names it is
-given without quotes, and WCOL's columns keep theirs.
+given without quotes, and WCOL's columns keep theirs. Two columns may not have the same name.
 
 - **WCOL does what the SQL you gave it says.** The rest of a query is DataFusion's: over `SELECT *
   FROM hits`, a `GROUP BY` runs in DataFusion. Put the heavy part in WCOL's SQL.
@@ -48,6 +48,8 @@ given without quotes, and WCOL's columns keep theirs.
   column of `INTEGER`, `BIGINT`, text or `DATE` and constants, `LIKE` with no backslash in it,
   `IS NULL`, and `AND`, `OR` and `NOT` of them. DataFusion applies the others, such as those on
   floats, decimals and timestamps, to what WCOL gives.
+- **A part of an answer may cost more than all of it.** WCOL runs a grouped or sorted query whole
+  before it filters its rows or leaves columns out. So put a filter in your SQL where you can.
 - **Each scan runs the query again.** A table that is read twice in a query is worked out twice.
 - **Rows come in no order,** even from SQL with an `ORDER BY`, as far as DataFusion knows. Give its
   query one if you need it.

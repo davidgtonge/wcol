@@ -4,15 +4,17 @@
 
 mod filter;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchOptions};
+use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchOptions, RecordBatchReader};
+use arrow_cast::cast;
 use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion_catalog::{Session, TableProvider};
-use datafusion_common::{DataFusionError, Result};
+use datafusion_common::{plan_err, DataFusionError, Result};
 use datafusion_execution::{SendableRecordBatchStream, TaskContext};
 use datafusion_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion_physical_plan::stream::{RecordBatchReceiverStream, RecordBatchStreamAdapter};
@@ -57,7 +59,8 @@ impl fmt::Debug for WcolTable {
 impl WcolTable {
     /// The answer of `sql`, a `SELECT`, over `tables`, each scan of it run on `threads` within
     /// `limits`. This plans the query to learn its columns, and runs a subquery that it has to
-    /// run first, so it may block: from async code call it as such.
+    /// run first, so it may block: from async code call it as such. Two columns of one name are
+    /// refused, as upper and lower case are to WCOL.
     pub fn new(
         tables: Arc<Tables>,
         sql: impl Into<String>,
@@ -70,16 +73,23 @@ impl WcolTable {
             limits,
             threads,
         };
-        // An answer's columns are known before its rows are made, and dropped it makes none.
-        let answer = asked.of("*", &[], None).answer(Arc::default())?;
-        let schema = arrow_array::RecordBatchReader::schema(&answer);
+        // An answer's columns are known before its rows are made, and dropped it makes no more.
+        let schema = RecordBatchReader::schema(&asked.answer(Arc::default())?);
+        let mut names = HashSet::new();
+        for field in schema.fields() {
+            if !names.insert(field.name().to_lowercase()) {
+                let name = field.name();
+                return plan_err!("a WCOL query has two columns called {name}: rename one with AS");
+            }
+        }
         Ok(Self { asked, schema })
     }
 }
 
 impl Asked {
-    /// `columns` of its answer's rows, those that `filters` keep and at most `limit` of them.
-    fn of(&self, columns: &str, filters: &[String], limit: Option<usize>) -> Self {
+    /// `columns` of its answer's rows, those that `filters` keep and at most `limit` of them. WCOL
+    /// may have to run a query whole before one around it, so for all of an answer ask itself.
+    fn part(&self, columns: &str, filters: &[String], limit: Option<usize>) -> Self {
         let mut sql = format!("SELECT {columns} FROM ({}) AS t", self.sql);
         if !filters.is_empty() {
             sql += &format!(" WHERE {}", filters.join(" AND "));
@@ -141,11 +151,15 @@ impl TableProvider for WcolTable {
             Some(columns) => Arc::new(self.schema.project(columns)?),
             None => Arc::clone(&self.schema),
         };
+        let whole = schema == self.schema && filters.is_empty() && limit.is_none();
         let filters: Vec<String> = (filters.iter())
             .filter_map(|filter| filter::sql(filter, &self.schema))
             .collect();
         let scan = Scan {
-            asked: self.asked.of(&columns(&schema), &filters, limit),
+            asked: match whole {
+                true => self.asked.clone(),
+                false => self.asked.part(&columns(&schema), &filters, limit),
+            },
             schema: Arc::clone(&schema),
         };
         let plan =
@@ -211,17 +225,18 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// `batch` with the columns of `schema`: an error if they are of other types.
+/// `batch` with the columns of `schema`. A `SUM` of integers that WCOL took from a query within
+/// another is a `BIGINT`, and otherwise a wider decimal.
 fn as_table(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     if schema.fields().is_empty() {
         let rows = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
         let none = RecordBatch::try_new_with_options(Arc::clone(schema), Vec::new(), &rows);
         return Ok(none?);
     }
-    Ok(RecordBatch::try_new(
-        Arc::clone(schema),
-        batch.columns().to_vec(),
-    )?)
+    let columns = batch.columns().iter().zip(schema.fields());
+    let columns = columns.map(|(column, field)| cast(column, field.data_type()));
+    let columns = columns.collect::<Result<_, _>>()?;
+    Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
 
 /// All that `stream` gives, such as a `DataFrame`'s `execute_stream`, as a table for

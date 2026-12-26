@@ -1,4 +1,8 @@
-//! What a scan task reads: Parquet row groups or CSV splits, either of which lends batches.
+//! What a scan task reads: Parquet row groups, CSV splits or the parts of a table in memory, any
+//! of which lends batches.
+
+#[cfg(feature = "native")]
+use std::sync::Arc;
 
 use wcol_data::error::WcolResult;
 use wcol_data::WcolColumn;
@@ -7,6 +11,8 @@ use wcol_predicate::Predicate;
 
 #[cfg(feature = "csv")]
 use super::csv::CsvScan;
+#[cfg(feature = "native")]
+use super::held::{HeldScan, HeldTable};
 use super::program::scanner::Dictionaries;
 use super::program::{ScanInput, ScanProgram};
 use super::scan_memory::ScanMemory;
@@ -14,22 +20,26 @@ use super::source::{Lent, Next, ParquetScan};
 use crate::transport::spill::Grant;
 
 #[cfg_attr(
-    feature = "csv",
+    any(feature = "csv", feature = "native"),
     expect(clippy::large_enum_variant, reason = "one a task, and moved once")
 )]
 pub enum Input {
     Parquet(ParquetScan),
     #[cfg(feature = "csv")]
     Csv(CsvScan),
+    #[cfg(feature = "native")]
+    Held(HeldScan),
 }
 
 /// `$call` of whichever scan `$input` is.
-macro_rules! either {
+macro_rules! of_each {
     ($input:expr, $scan:ident => $call:expr) => {
         match $input {
             Input::Parquet($scan) => $call,
             #[cfg(feature = "csv")]
             Input::Csv($scan) => $call,
+            #[cfg(feature = "native")]
+            Input::Held($scan) => $call,
         }
     };
 }
@@ -42,7 +52,18 @@ impl Input {
             }
             #[cfg(feature = "csv")]
             ScanInput::Csv(csv) => Self::Csv(CsvScan::open(program, csv)?),
+            #[cfg(feature = "native")]
+            ScanInput::Held(_) => return Err("a table in memory that its host did not give".into()),
         })
+    }
+
+    /// A scan of `table`, which `program` reads.
+    #[cfg(feature = "native")]
+    pub fn held(program: &ScanProgram, table: Arc<dyn HeldTable>) -> WcolResult<Self> {
+        match &program.source.input {
+            ScanInput::Held(held) => Ok(Self::Held(HeldScan::open(program, held, table)?)),
+            _ => Err("a table in memory for a scan of files".into()),
+        }
     }
 
     /// The scanner of a Parquet file, which filters, skips row groups, asks for growth and
@@ -52,6 +73,8 @@ impl Input {
             Self::Parquet(scan) => Some(scan),
             #[cfg(feature = "csv")]
             Self::Csv(_) => None,
+            #[cfg(feature = "native")]
+            Self::Held(_) => None,
         }
     }
 
@@ -60,6 +83,8 @@ impl Input {
             Self::Parquet(scan) => Some(scan),
             #[cfg(feature = "csv")]
             Self::Csv(_) => None,
+            #[cfg(feature = "native")]
+            Self::Held(_) => None,
         }
     }
 
@@ -97,33 +122,33 @@ impl Input {
     }
 
     pub fn next<'s, 'v>(&'s mut self, views: &'v mut Vec<WcolColumn<'s>>) -> WcolResult<Next<'v>> {
-        either!(self, scan => scan.next(views))
+        of_each!(self, scan => scan.next(views))
     }
 
     pub fn lent<'s, 'v>(
         &'s self,
         views: &'v mut Vec<WcolColumn<'s>>,
     ) -> WcolResult<Option<Lent<'v>>> {
-        either!(self, scan => scan.lent(views))
+        of_each!(self, scan => scan.lent(views))
     }
 
     pub fn answer_claim(&mut self, ticket: u32, bytes: &[u8]) -> WcolResult<()> {
-        either!(self, scan => scan.answer_claim(ticket, bytes))
+        of_each!(self, scan => scan.answer_claim(ticket, bytes))
     }
 
     pub fn room(&mut self, ticket: u32) -> WcolResult<&mut [u8]> {
-        either!(self, scan => scan.room(ticket))
+        of_each!(self, scan => scan.room(ticket))
     }
 
     pub fn landed(&mut self, ticket: u32, len: usize) -> WcolResult<()> {
-        either!(self, scan => scan.landed(ticket, len))
+        of_each!(self, scan => scan.landed(ticket, len))
     }
 
     pub fn lend(&mut self, ticket: u32) -> WcolResult<Box<[u8]>> {
-        either!(self, scan => scan.lend(ticket))
+        of_each!(self, scan => scan.lend(ticket))
     }
 
     pub fn give_back(&mut self, ticket: u32, buf: Box<[u8]>, len: usize) -> WcolResult<()> {
-        either!(self, scan => scan.give_back(ticket, buf, len))
+        of_each!(self, scan => scan.give_back(ticket, buf, len))
     }
 }

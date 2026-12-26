@@ -83,6 +83,10 @@ fn typed_file(file: &TableFile, types: &[(String, Logical)]) -> WcolResult<Table
         TableFile::Parquet(footer) => TableFile::Parquet(typed_footer(footer, types)?),
         #[cfg(feature = "csv")]
         TableFile::Csv(csv) => TableFile::Csv(typed_csv(csv, types)?),
+        #[cfg(feature = "native")]
+        TableFile::Held(held) if types.is_empty() => TableFile::Held(Arc::clone(held)),
+        #[cfg(feature = "native")]
+        TableFile::Held(_) => return Err(bad_input("a table in memory has its own types")),
     })
 }
 

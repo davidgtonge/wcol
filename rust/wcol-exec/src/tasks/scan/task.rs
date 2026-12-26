@@ -13,6 +13,8 @@ use wcol_data::error::{ErrorClass, WcolError};
 use wcol_data::{emptied_views, WcolBatch, WcolColumn};
 use wcol_predicate::Predicate;
 
+#[cfg(feature = "native")]
+use super::held::HeldTable;
 use super::input::Input;
 use super::program::{ScanOutput, ScanProgram};
 use super::source::Next;
@@ -234,10 +236,28 @@ impl ScanTask {
     /// Open `program`, its output ports' slots `slot_bytes` each: its frames are at most a
     /// slot.
     pub fn open(program: &ScanProgram, slot_bytes: usize) -> Result<Self, ScanTaskError> {
+        let source = Input::open(program, program.output.dictionaries());
+        Self::over(source.map_err(ScanTaskError::open)?, program, slot_bytes)
+    }
+
+    /// [`Self::open`] of a program that reads `table`, a table in memory.
+    #[cfg(feature = "native")]
+    pub fn open_held(
+        program: &ScanProgram,
+        slot_bytes: usize,
+        table: std::sync::Arc<dyn HeldTable>,
+    ) -> Result<Self, ScanTaskError> {
+        let source = Input::held(program, table).map_err(ScanTaskError::open)?;
+        Self::over(source, program, slot_bytes)
+    }
+
+    fn over(
+        mut source: Input,
+        program: &ScanProgram,
+        slot_bytes: usize,
+    ) -> Result<Self, ScanTaskError> {
         let catalog = &program.catalog;
         let batch_rows = program.batch_rows as usize;
-        let dictionaries = program.output.dictionaries();
-        let mut source = Input::open(program, dictionaries).map_err(ScanTaskError::open)?;
         let planned = &program.source.input.scanned_columns();
         let output = Output::open(
             &program.output,

@@ -451,7 +451,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     no buffer of its own, and none runs as a native task (an export joins its files itself,
     below): a read with no buffer lent fails the run.
   - The bins open the file and read its footer once, from its tail. Nothing reads the whole
-    file. `Source::Memory`, bytes already in memory, is a test fake.
+    file. `Source::Memory`, bytes already in memory, is a test fake, behind the feature `test-support`.
   - An I/O thread that panics fails the run as a failed read: its place comes back and its
     task wakes (`threads.rs`, `io`).
 - **Files elsewhere** (2026-12-24): a file in S3 or at a URL is a `Source::Remote`, whose bytes a
@@ -1285,7 +1285,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
    - Tests, all in place (`thread_counts()` and `executors()` in `wcol/tests/common/jobs.rs`):
      - every query equal to the single-thread executor at 1, 2, 4 and N workers: the fixture
        jobs that loop over `executors()`, at 1, 2, 4 and 8 workers;
-     - random I/O delays: `io_jitter`;
+     - random I/O delays: `io_jitter` (feature `test-support`);
      - a full submission queue: one place, one I/O thread;
      - a job that spills: `run_native_runs_a_hash_job_to_its_gathers_rows`, on every
        executor;

@@ -3,7 +3,7 @@
  * heap statistics, so these are the buffers this host allocates and frees itself: what the
  * isolate's memory limit sees beyond Wasm, less the runtime's own RPC and stream buffers.
  */
-export type HostByteOwner =
+type HostByteOwner =
   /** Scan edge bytes received over RPC and not yet copied into Wasm. */
   | "edges"
   /** Copies of spill run parts while they upload to R2. */
@@ -13,7 +13,7 @@ export type HostByteOwner =
 
 const OWNERS: readonly HostByteOwner[] = ["edges", "spillUploads", "spillPrefetch"];
 
-export type HostBytesSnapshot = {
+type HostBytesSnapshot = {
   readonly current: Readonly<Record<HostByteOwner, number>>;
   readonly peak: Readonly<Record<HostByteOwner, number>>;
   /** Peak of the sum, which can be below the sum of the per-owner peaks. */

@@ -38,7 +38,7 @@ export function sinksToReplay(plan: GraphPlan, durableTaskIds: ReadonlySet<numbe
   return sinkTaskIds(plan).filter((taskId) => !durableTaskIds.has(taskId));
 }
 
-export type LeaseView = {
+type LeaseView = {
   state: string;
   leaseUntil?: number;
 };

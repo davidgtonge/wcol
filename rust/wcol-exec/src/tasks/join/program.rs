@@ -10,7 +10,7 @@ use crate::program::compute::{decode_computed, encode_computed, Computed};
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_JOIN};
 use crate::tasks::scan::program::{decode_output, encode_output, ScanOutput};
 use wcol_data::catalog::PhysicalType::{Boolean, Int32, Int64};
-use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, MAX_GROUP_KEYS};
+use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType, MAX_GROUP_KEYS};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_predicate::Predicate;
 
@@ -95,9 +95,7 @@ impl JoinProgram {
             let column = self.catalog.get(column as usize)?;
             match (column.kind, column.logical) {
                 (ColumnKind::Text, _) => Some((ColumnKind::Text, Logical::None)),
-                (ColumnKind::Number, _) if !matches!(column.physical, Boolean | Int32 | Int64) => {
-                    None
-                }
+                (ColumnKind::Number, _) if !joins_on(column.physical) => None,
                 // Plain integers of any width are one type: each is its stored value.
                 (ColumnKind::Number, Logical::Integer { .. }) => {
                     Some((ColumnKind::Number, Logical::None))
@@ -114,6 +112,11 @@ impl JoinProgram {
         }
         Ok(&self.keys)
     }
+}
+
+/// Whether a join takes a column stored as `physical` as a key: an integer or text, not a float.
+pub fn joins_on(physical: PhysicalType) -> bool {
+    matches!(physical, Boolean | Int32 | Int64) || physical.is_bytes()
 }
 
 pub fn encode_join_program(program: &JoinProgram) -> Vec<u8> {

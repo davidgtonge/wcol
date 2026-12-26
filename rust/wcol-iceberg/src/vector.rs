@@ -15,7 +15,9 @@ const LISTED_ROWS: usize = 4096;
 const BITS_BYTES: usize = 8192;
 const CUT_SHORT: Error = Malformed("a deletion vector is cut short");
 
-/// The `records` positions `blob` holds, ascending.
+/// The `records` positions `blob` holds, ascending. They take no [`Room`](crate::Room) here:
+/// what a table's deleted rows take is taken of its room from its manifests' counts, before any
+/// delete file is read, and no more than `records` are made of `blob`, whatever its runs say.
 pub fn vector_rows(blob: &[u8], records: u64) -> Result<Vec<u64>, Error> {
     let mut cur = blob;
     let length = u32::from_be_bytes(take(&mut cur)?) as usize;

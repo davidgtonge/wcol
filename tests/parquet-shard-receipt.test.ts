@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
-import { finishParquetShard, ParquetUploadSink } from "../src/runtime/host/parquet-upload-sink.ts";
+import { ParquetUploadSink } from "../src/runtime/host/parquet-upload-sink.ts";
 import type { R2MultipartSession, R2UploadedPart } from "../src/runtime/host/ports/r2-write.ts";
 
 class RecordingR2 implements R2MultipartSession {
@@ -32,32 +32,27 @@ class RecordingR2 implements R2MultipartSession {
 }
 
 describe("parquet shard receipts", () => {
-  it("returns the receipt only after the multipart upload completes", async () => {
+  it("gives its byte count only after the multipart upload completes", async () => {
     const r2 = new RecordingR2();
     const sink = new ParquetUploadSink(r2, "jobs/7/shard.parquet");
     await sink.writePort(0, new Uint8Array([1, 2, 3, 4]));
     assert.equal(r2.completed.length, 0);
-    const part = await finishParquetShard(sink, "jobs/7/shard.parquet", 7);
+    const bytes = await sink.finish();
     assert.equal(r2.events.at(-1), "complete:upload-1");
     assert.equal(r2.completed.length, 1);
-    assert.deepEqual(part, {
-      objectKey: "jobs/7/shard.parquet",
-      bytes: 4,
-      taskId: 7,
-      parts: 1,
-      partitionValues: [],
-    });
+    assert.equal(bytes, 4);
+    assert.equal(r2.completed[0]?.length, 1);
   });
 
-  it("produces no receipt when the upload fails to complete", async () => {
+  it("gives no byte count when the upload fails to complete", async () => {
     const r2 = new RecordingR2();
     r2.failComplete = true;
     const sink = new ParquetUploadSink(r2, "jobs/7/shard.parquet");
     await sink.writePort(0, new Uint8Array([9]));
     let receipt: unknown;
     await assert.rejects(
-      finishParquetShard(sink, "jobs/7/shard.parquet", 7).then((part) => {
-        receipt = part;
+      sink.finish().then((bytes) => {
+        receipt = bytes;
       }),
       /complete failed/,
     );

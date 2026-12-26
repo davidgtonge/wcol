@@ -107,10 +107,11 @@ fn port_of(path: &str) -> Option<usize> {
     path.rsplit('/').next().and_then(|n| n.parse().ok())
 }
 
-/// The status code of a request whose edge the reducer's side cut short, by what the failure
-/// means for the job: the sender's bytes were wrong (400), the reducer does not take them
-/// (422), it stopped or its end is gone (503), or the host broke a rule of its own (500).
-pub fn edge_failure_code(class: ErrorClass) -> u16 {
+/// The status code of a request the reducer's side failed, an edge it cut short or a program
+/// it did not start, by what the failure means for the job: the sender's bytes were wrong (400),
+/// the reducer does not take them (422), it stopped or its end is gone (503), or the host broke
+/// a rule of its own (500).
+pub fn failure_code(class: ErrorClass) -> u16 {
     match class {
         ErrorClass::BadInput => 400,
         ErrorClass::Refused => 422,
@@ -148,11 +149,14 @@ pub enum StartError {
 }
 
 impl StartError {
-    /// The request's fault is 400, or 413 for its length, the host's 500.
+    /// A body that did not arrive is the request's fault, 400, or 413 for its length; a thread
+    /// that did not start the host's, 500; a program's failure is whatever its class says, as an
+    /// edge's is ([`failure_code`]).
     pub fn code(&self) -> u16 {
         match self {
-            Self::Body(_) | Self::Program(_) => 400,
+            Self::Body(_) => 400,
             Self::TooLong => 413,
+            Self::Program(error) => failure_code(error.class()),
             Self::Thread(_) => 500,
         }
     }
@@ -424,10 +428,36 @@ mod tests {
         );
 
         let program = StartError::Program(NativeError::Graph("no program".into()));
-        assert_eq!(program.code(), 400);
+        assert_eq!(program.code(), 500);
         let error = WcolError::from(program);
         assert_eq!(error.class(), ErrorClass::Bug);
-        assert!(error.to_string().contains("no program"), "{error}");
+        assert_eq!(error.to_string(), "graph: no program");
+        // A program's failure is answered by its class, whichever part of starting met it.
+        let of_class = |class| NativeError::Open {
+            task: 0,
+            error: WcolError::new(class, "why"),
+        };
+        let over = NativeError::OverBudget {
+            floors: 2,
+            budget: 1,
+        };
+        let programs = [
+            (of_class(ErrorClass::BadInput), ErrorClass::BadInput, 400),
+            (over, ErrorClass::Refused, 422),
+            (
+                NativeError::Host("no disk".into()),
+                ErrorClass::Retryable,
+                503,
+            ),
+            (of_class(ErrorClass::Bug), ErrorClass::Bug, 500),
+        ];
+        for (program, class, code) in programs {
+            let text = program.to_string();
+            let program = StartError::Program(program);
+            assert_eq!(program.code(), code, "{text}");
+            let error = WcolError::from(program);
+            assert_eq!((error.class(), error.to_string()), (class, text));
+        }
 
         assert_eq!(StartError::TooLong.code(), 413);
         let error = WcolError::from(StartError::TooLong);

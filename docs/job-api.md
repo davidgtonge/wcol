@@ -235,9 +235,11 @@ An error is a JSON object with an `error` in words and an `errorClass`:
 | `errorClass` | Meaning |
 |---|---|
 | `refused` | WCOL does not run this query, or the data is outside its limits |
-| `bad_input` | The request or the data is wrong, such as an unknown column or a missing file |
+| `bad_input` | The request or the data is wrong, such as an unknown column, a missing file, or text that is not SQL |
 | `retryable` | Something in Cloudflare failed. Sending the job again may work |
 | `bug` | A mistake in WCOL. Please [report it](https://github.com/davidgtonge/wcol/issues) |
+
+WCOL reads a part of SQL, so most SQL it stops at is `refused`: it may be valid SQL that WCOL does not run. Text that DuckDB's parser refuses too is `bad_input`, and its `error` starts `invalid sql:`. That covers a string, a quoted name or a `/*` comment that never ends, an empty quoted name `""`, a backslash outside a string, and a `CASE` with no `WHEN`.
 
 The status follows the class, whether the job failed before it started or after. An error from a job that started has its `jobId` too. Five statuses say more than the class: `401`, `403`, `404` and `409` are `bad_input`, and `413` is `refused`.
 

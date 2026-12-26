@@ -313,3 +313,21 @@ fn a_partitioned_export_splits_by_the_output_columns_it_names() {
         "partitionBy g is not an output column (n, part)"
     );
 }
+
+/// One footer of 16 bytes that are no Thrift, as a host lists footers: their count, then each
+/// one's file size and bytes.
+#[test]
+fn a_damaged_footer_is_named_once() {
+    let mut request = 1u32.to_le_bytes().to_vec();
+    request.extend(1024u64.to_le_bytes());
+    request.extend(16u32.to_le_bytes());
+    request.extend([0xff; 16]);
+    let listed = take_footers(&mut &request[..]).unwrap_err();
+    let concat = concat_program_wire(&request).unwrap_err();
+    for why in [listed, concat] {
+        assert_eq!(why.class(), ErrorClass::BadInput);
+        let why = why.to_string();
+        assert!(why.starts_with("Parquet footer: its Thrift"), "{why}");
+        assert_eq!(why.matches("ooter: ").count(), 1, "{why}");
+    }
+}

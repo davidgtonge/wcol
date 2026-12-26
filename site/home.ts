@@ -41,7 +41,7 @@ export function home({ x86, arm }: { readonly x86: BenchRun; readonly arm: Bench
   return `<h1>A high-performance query engine written in safe, readable Rust</h1>
 <p class="lead">WCOL runs SQL on Parquet files, CSV and Iceberg tables, in very little memory. The same engine runs on your machine, in your browser and on Cloudflare. <a href="/docs/#features">See what works where</a>.</p>
 <p class="actions"><a class="primary" href="/playground/">Try it in your browser</a><a href="${GITHUB}">Source on GitHub</a></p>
-<p class="downloads" id="download"><span>Download (2 MB) for</span>${DOWNLOADS.map(([file, label]) => `<a href="${LATEST}/${file}">${label}</a>`).join("")}</p>
+<p class="downloads" id="download"><span>Download (3 MB) for</span>${DOWNLOADS.map(([file, label]) => `<a href="${LATEST}/${file}">${label}</a>`).join("")}</p>
 
 <ul class="points">
 ${[

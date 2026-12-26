@@ -3100,7 +3100,9 @@ fn assert_a_panic_fails_the_run(sink: PanicsAt, message: &str) {
     for threads in thread_counts() {
         match run_native(&exec, &[Source::Memory(&file)], threads, u64::MAX, |_| sink) {
             Err(NativeError::Task { error, .. }) => {
-                assert_eq!(error.as_str(), message, "{threads:?}")
+                assert_eq!(error.as_str(), message, "{threads:?}");
+                // WCOL's fault, for which the command exits with 4.
+                assert_eq!(error.class(), ErrorClass::Bug, "{threads:?}");
             }
             other => panic!("{threads:?}: {other:?}"),
         }

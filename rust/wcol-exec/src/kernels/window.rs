@@ -80,7 +80,7 @@ pub fn add_windows(rows: &mut GatheredRows, windows: &[Window]) -> WcolResult<()
 /// without its column. Before any rows to come, it ranks them as it would beside those dropped:
 /// rows tied on every key stay in the order they came.
 pub fn cut(batches: Vec<OwnedWcolBatch>, window: &Window) -> WcolResult<OwnedWcolBatch> {
-    let mut rows = GatheredRows::gather_scanned(batches)?;
+    let mut rows = GatheredRows::gather(batches, &[])?;
     add_windows(&mut rows, std::slice::from_ref(window))?;
     rows.columns.retain(|column| column.id != window.column);
     rows.into_batch()

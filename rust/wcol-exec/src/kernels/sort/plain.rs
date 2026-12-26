@@ -15,7 +15,7 @@ pub(crate) enum ColData {
         offsets: Vec<u32>,
         bytes: Vec<u8>,
     },
-    /// An integer column that outgrew `i64` somewhere (see [`column_kinds`]).
+    /// An integer column that outgrew `i64` somewhere: a sum.
     Wide(Vec<i128>),
 }
 
@@ -253,8 +253,9 @@ pub(crate) fn push_decimal_text(
 }
 
 /// An integer column that may outgrow `i64`: `i64` when every value fits, else exact
-/// decimal text (DuckDB's HUGEINT for a SUM), never a rounded float. The coordinator sort
-/// reads such text back as integers (`ops::sort`), so ORDER BY stays numeric.
+/// decimal text (DuckDB's HUGEINT for a SUM), never a rounded float. A sort over rows reads
+/// such text back as integers where its plan names the column
+/// ([`GatheredRows::gather`](super::GatheredRows::gather)), so ORDER BY stays numeric.
 pub fn push_wide_integer_column(
     batch: &mut OwnedWcolBatch,
     column: u32,

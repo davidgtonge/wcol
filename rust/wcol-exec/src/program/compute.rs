@@ -21,6 +21,19 @@ pub enum ArithOp {
     Mul,
     Div,
     Rem,
+    /// `left` to the power `right`, of floats only: DuckDB's `pow`.
+    Pow,
+}
+
+/// What a [`ColumnExpr::Math`] takes of a number, a float, as DuckDB's function of its name does:
+/// outside its domain a NaN or an infinity, as IEEE 754 has it and DuckDB 2 gives them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MathFn {
+    Floor,
+    Sqrt,
+    Ln,
+    Log10,
+    Exp,
 }
 
 /// A field of a date or time, as DuckDB's `EXTRACT` and `DATE_TRUNC` name it. A week is ISO
@@ -143,8 +156,8 @@ pub enum ColumnExpr {
     /// A number as type `to`: a float rounded half to even, as DuckDB casts one; past `to`'s
     /// range the scan fails. Or the day a TIMESTAMP is in.
     Cast { column: u32, to: CastTo },
-    /// A number rounded down, a float: DuckDB's `floor`.
-    Floor { column: u32 },
+    /// `f` of a number, a float.
+    Math { column: u32, f: MathFn },
     /// A float rounded to `places` decimal places, as DuckDB's `round`
     /// ([`crate::program::types::round`]).
     Round { column: u32, places: i32 },
@@ -211,7 +224,7 @@ impl ColumnExpr {
             | Self::Arith { .. }
             | Self::Compare { .. }
             | Self::Concat { .. } => None,
-            Self::Cast { column, .. } | Self::Floor { column } | Self::Round { column, .. } => {
+            Self::Cast { column, .. } | Self::Math { column, .. } | Self::Round { column, .. } => {
                 Some(column)
             }
             Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
@@ -234,7 +247,7 @@ impl ColumnExpr {
                 (*left, *right) = (to(*left), to(*right));
             }
             Self::Cast { column, .. }
-            | Self::Floor { column }
+            | Self::Math { column, .. }
             | Self::Round { column, .. }
             | Self::DatePart { column, .. }
             | Self::DateTrunc { column, .. }
@@ -303,7 +316,7 @@ impl ColumnExpr {
             }
             Self::Case { of, .. } | Self::Arith { of, .. } => *of,
             Self::Constant(Value::Float(_))
-            | Self::Floor { .. }
+            | Self::Math { .. }
             | Self::Round { .. }
             | Self::Cast {
                 to: CastTo::Float, ..

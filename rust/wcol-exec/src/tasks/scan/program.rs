@@ -268,7 +268,7 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
         | ColumnExpr::Constant(Value::Int(_) | Value::Float(_))
         | ColumnExpr::Arith { .. }
         | ColumnExpr::Cast { .. }
-        | ColumnExpr::Floor { .. }
+        | ColumnExpr::Math { .. }
         | ColumnExpr::Round { .. }
         | ColumnExpr::Compare { .. }
         | ColumnExpr::TruncMinute { .. }

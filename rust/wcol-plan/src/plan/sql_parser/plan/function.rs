@@ -7,7 +7,7 @@ use super::{day, scaled, Columns, PlanError};
 use crate::plan::sql_parser::{BinOp, Expr, Ident};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::Replace;
-use wcol_exec::program::compute::{ArithOp, Branch, ColumnExpr, TextMap, Type, Value};
+use wcol_exec::program::compute::{ArithOp, Branch, ColumnExpr, MathFn, TextMap, Type, Value};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 /// DuckDB's function `name`, in lower case, of `args` as the expression it is, where it is one
@@ -36,6 +36,12 @@ pub(in crate::plan::sql_parser) fn expression<'a>(
             call("substring", [text.clone(), Expr::Int(1), length.clone()])
         }
         ("strpos" | "instr", [text, Expr::Str(found)]) => position(text, found),
+        // DuckDB's `LOG` is of base 10, and of two numbers the second's in the first.
+        ("log", [value]) => call("log10", [value.clone()]),
+        ("log", [base, value]) => {
+            let log = |of: &Expr<'a>| call("log10", [of.clone()]);
+            binary(BinOp::Div, log(value), log(base))
+        }
         _ => return None,
     })
 }
@@ -57,10 +63,21 @@ impl Columns<'_, '_> {
             },
             ("floor", [value]) => {
                 self.jumping([value])?;
-                ColumnExpr::Floor {
+                ColumnExpr::Math {
                     column: self.number(value)?,
+                    f: MathFn::Floor,
                 }
             }
+            ("sqrt", [value]) => self.math(value, MathFn::Sqrt)?,
+            ("ln", [value]) => self.math(value, MathFn::Ln)?,
+            ("log10", [value]) => self.math(value, MathFn::Log10)?,
+            ("exp", [value]) => self.math(value, MathFn::Exp)?,
+            ("power" | "pow", [base, exponent]) => ColumnExpr::Arith {
+                op: ArithOp::Pow,
+                left: self.double(base)?,
+                right: self.double(exponent)?,
+                of: Type::Float,
+            },
             ("round", args) => return self.round(args),
             ("nullif", [value, other]) => return self.resolve(&null_if(value, other)),
             ("coalesce", [values @ .., last]) => return self.resolve(&coalesce(values, last)),
@@ -83,6 +100,21 @@ impl Columns<'_, '_> {
             _ => return self.composed(name, args),
         };
         self.add(computed)
+    }
+
+    /// `f` of number `value` as a DOUBLE.
+    fn math(&mut self, value: &Expr<'_>, f: MathFn) -> Result<ColumnExpr, PlanError> {
+        let column = self.double(value)?;
+        Ok(ColumnExpr::Math { column, f })
+    }
+
+    /// The column of number `value`, a DECIMAL as the double it casts to.
+    fn double(&mut self, value: &Expr<'_>) -> Result<u32, PlanError> {
+        let column = self.operand(value)?;
+        match self.scale(column) {
+            None => Ok(column),
+            scale => self.float(column, scale),
+        }
     }
 
     /// `ROUND(value, places)`, of `args`: DuckDB's of an integer is the integer.
@@ -240,7 +272,8 @@ impl Columns<'_, '_> {
             return Ok(value);
         }
         let column = self.opposite(value)?;
-        let floor = self.add(ColumnExpr::Floor { column })?;
+        let f = MathFn::Floor;
+        let floor = self.add(ColumnExpr::Math { column, f })?;
         self.opposite(floor)
     }
 

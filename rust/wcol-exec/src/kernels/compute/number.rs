@@ -17,7 +17,7 @@ use wcol_data::{Entries, EntryKind, FloatValues, IntValues, WcolBatch, WcolColum
 use wcol_predicate::CmpOp;
 
 use super::read_column;
-use crate::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Ticks, Type};
+use crate::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, MathFn, Ticks, Type};
 use crate::program::types::round;
 
 /// The integers an integer column holds, at its physical width.
@@ -34,7 +34,7 @@ const TWO_63: f64 = 9_223_372_036_854_775_808.0;
 enum Op {
     Arith(ArithOp),
     Cast(CastTo),
-    Floor,
+    Math(MathFn),
     Round(i32),
     Compare(CmpOp),
     /// A date's or time's field, or its start, of values counting this many a day.
@@ -80,7 +80,7 @@ impl Number {
                 op, left, right, ..
             } => (Op::Arith(op), [Some(left), Some(right)]),
             ColumnExpr::Cast { column, to } => (Op::Cast(to), [Some(column), None]),
-            ColumnExpr::Floor { column } => (Op::Floor, [Some(column), None]),
+            ColumnExpr::Math { column, f } => (Op::Math(f), [Some(column), None]),
             ColumnExpr::Round { column, places } => (Op::Round(places), [Some(column), None]),
             ColumnExpr::TruncMinute { seconds } => {
                 (Op::Trunc(DateField::Minute, 86_400), [Some(seconds), None])
@@ -104,7 +104,7 @@ impl Number {
         };
         let floats = match (op, expr.ty()) {
             (Op::Arith(_), of) => of == Type::Float,
-            (Op::Floor | Op::Round(_) | Op::Cast(CastTo::Float), _) => true,
+            (Op::Math(_) | Op::Round(_) | Op::Cast(CastTo::Float), _) => true,
             (Op::Cast(_) | Op::Compare(_), _) => operands.iter().flatten().any(float),
             (Op::Part(..) | Op::Trunc(..), _) => false,
         };
@@ -180,7 +180,7 @@ impl Number {
                                     .for_each(|(n, &y)| *n &= u8::from(y != 0));
                                 failure
                             }
-                            ArithOp::Div => return Err(needs()),
+                            ArithOp::Div | ArithOp::Pow => return Err(needs()),
                         }
                     }
                     (Op::Compare(op), Some(second)) => {
@@ -254,10 +254,17 @@ impl Number {
                             ArithOp::Mul => float_rows(both, out, nulls, |x, y| x * y),
                             ArithOp::Div => float_rows(both, out, nulls, |x, y| x / y),
                             ArithOp::Rem => float_rows(both, out, nulls, |x, y| x % y),
+                            ArithOp::Pow => float_rows(both, out, nulls, f64::powf),
                         }
                     }
                     (Op::Cast(CastTo::Float), None) => float_rows(one, out, nulls, |x, _| x),
-                    (Op::Floor, None) => float_rows(one, out, nulls, |x, _| x.floor()),
+                    (Op::Math(f), None) => match f {
+                        MathFn::Floor => float_rows(one, out, nulls, |x, _| x.floor()),
+                        MathFn::Sqrt => float_rows(one, out, nulls, |x, _| x.sqrt()),
+                        MathFn::Ln => float_rows(one, out, nulls, |x, _| x.ln()),
+                        MathFn::Log10 => float_rows(one, out, nulls, |x, _| x.log10()),
+                        MathFn::Exp => float_rows(one, out, nulls, |x, _| x.exp()),
+                    },
                     (Op::Round(places), None) => {
                         float_rows(one, out, nulls, |x, _| round(x, f64::from(places)))
                     }

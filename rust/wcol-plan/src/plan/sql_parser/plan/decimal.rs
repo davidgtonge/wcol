@@ -175,6 +175,7 @@ impl Columns<'_, '_> {
                     Decimal => Nearest,
                     kind => kind,
                 },
+                ("sqrt" | "ln" | "log10" | "exp" | "power" | "pow", _) => Double,
                 ("extract", [Expr::Str(field), _]) if field.eq_ignore_ascii_case("epoch") => Double,
                 (name, args) => match function::expression(name, args) {
                     Some(expr) => self.number_kind(&expr),

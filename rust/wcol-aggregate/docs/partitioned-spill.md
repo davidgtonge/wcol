@@ -10,8 +10,7 @@ decisions, the invariants the tests hold, and what is left.
   hash, counting them into 16 partitions; it never sorts by key. Each partition's groups are one
   segment of the run: a header, then blocks. Each block carries its groups' 8-byte hashes, so a
   rebuild never hashes a key again.
-- Each partition keeps its segments, `(run, offset, bytes)`, and what pairs they hold
-  (`Shared`: none, one group's, or many groups').
+- Each partition keeps its segments, `(run, offset, bytes)`.
 - Once the streams end, the resident groups spill too. Each partition is then rebuilt in the
   emptied table, one at a time. Its segments are read a block at a time through one read
   buffer, and their groups are upserted with the hashes they carry. The table is then output as
@@ -46,16 +45,23 @@ Group-hash partitioning separates independent groups. Pair-hash partitioning sep
 group's values, whose states must come back together before the group is output. So pair-hash
 partitioning never changes which partition outputs a group.
 
-- `(group, value)` pairs partition by their group's hash (`By::Group`). A partition holds every
+- `(group, value)` pairs partition by their group's hash (`Split::Groups`). A partition holds every
   pair of its groups and outputs those groups.
-- A partition splits by the pairs' own hash (`By::Key`) only when every one of its segments
-  records pairs of one and the same group. That is known from the whole partition's segments,
-  as they were written. What the table holds when it fills says nothing about segments not yet
-  read.
-- Each partition records how it was split (`Split.by`) and whether its folded group ends in it
-  or continues into a later one (`Fold`). Its children carry one folded group between them. The
-  last child rebuilt that holds any segment ends it (`settle_folds`); every other child
-  continues it. An empty child is never rebuilt, so it cannot end the group.
+- When a rebuild splits its partition, one group is the exception: the heaviest
+  (`heavy` in `Target::Groups`). Its pairs go to 16 partitions of their own, by the pairs' own hash
+  (`Split::Keys`), beside the 16 of the others. A receiving reducer's spills have no exception.
+- Which group that is, is settled when the split's partitions are created, from the table then
+  (`heaviest`), and holds for every spill that writes them. So a group's pairs all go one way,
+  and a poor choice costs only time: what the table holds says nothing about pairs still to
+  come, and nothing relies on it.
+- `heaviest` takes one pass: each digit's majority vote, and the largest lead of any, if it is a
+  sixteenth of the pairs, what an even partition holds. The bound hardly matters: with the
+  first spill parting one too, the records spilled were within 7% from 1/64 to 1/8.
+- A partition of one group's pairs alone always has it as its heaviest, so its pairs part.
+- Each partition records how a spill splits it (`Holds`) and, if by key, whether its folded group
+  ends in it or continues into a later one (`Fold`). Its children carry one folded group between
+  them. The last child rebuilt that holds any segment ends it (`settle_folds`); every other
+  child continues it. An empty child is never rebuilt, so it cannot end the group.
 - Under a rank, a partition is output in two passes: one over its table, which folds and
   counts, and one over the groups the rank kept. Only the table's pass hands the carried group
   on. A partition that carries a group holds that group alone, which a rank keeps in one round,
@@ -80,8 +86,39 @@ partitioning never changes which partition outputs a group.
   Each test fails with the earlier bugs put back: a pair split chosen from the table, the fold
   ended by the first child, and a rank's kept pass dropping the carried group.
 - Groups are compared across segments by their 64-bit hash. Two groups whose hashes collide in
-  one partition's segments would split by pair. The check above then fails the reducer; it
-  gives no wrong answer.
+  one partition, the heaviest of it, would split by pair. The check above then fails the
+  reducer; it gives no wrong answer.
+
+### Why the heaviest group is parted early (2026-12-26)
+
+Until then a partition split by pair only once one group was alone in it. The pairs of a large
+group were so written again at every split that parted others from them.
+
+ClickBench's first 2 million rows, two reducers of 4 MiB, distinct `WatchID`s:
+
+| | Records spilled, before | after | Segments read, before | after |
+| --- | ---: | ---: | ---: | ---: |
+| by `RegionID` | 5.6M | 3.4M | 2,017 | 2,130 |
+| by `SearchPhrase` | 12.8M | 5.6M | 5,475 | 7,630 |
+
+All 100 million rows, 32 reducers of 16 MiB, which is what a Durable Object has:
+
+| | Records spilled, before | after | Segments read, before | after |
+| --- | ---: | ---: | ---: | ---: |
+| `WatchID` by `RegionID` | 209M | 159M | 21,614 | 25,088 |
+| `WatchID` by `SearchPhrase` | 708M | 361M | 69,557 | 96,839 |
+| Q9, no partition of which splits | 20.6M | 20.6M | 2,560 | 2,560 |
+
+- The same rows in 1 GiB on four threads, `WatchID`, `URL` and `Title` each counted distinct by
+  `RegionID`: 132 s before, 78 s after, on a busy machine.
+- A rebuild's spill writes up to 32 segments, not 16, so more and smaller reads.
+- Rejected: parting it from the receiving reducer's first spill. It spilled 2.8M and 3.8M records
+  above, but read 5,120 segments rather than 2,560 for Q9 on 32 reducers of 16 MiB, for nothing:
+  no partition of it splits. Each segment on R2 is a request at least.
+- Rejected: splitting by pair from the first spill where the exchange already spreads each group
+  over the reducers, whose finaliser adds up their parts. It needs the plan to say so, gives the
+  finaliser each group once a partition, and cannot serve whole groups, as by `SearchPhrase`.
+- `a_heavy_groups_pairs_are_not_spilled_again_with_the_groups_beside_it` holds it.
 
 ## Corruption
 
@@ -198,14 +235,15 @@ workspace, merge passes and their ordering (`order_pass`), merge blocks by grant
   about 100 KB).
 - A segment's header now links the partition's previous segment: its run, offset, length, and
   the run's bytes kept in memory (32 bytes; all 0 for none), under the header's check. A
-  partition is one descriptor: its newest segment, what its pairs share, its split and its
-  fold. Blocks in memory and on the host are linked alike, by run and offset.
+  partition is one descriptor: its newest segment, its split and its fold. Blocks in memory and
+  on the host are linked alike, by run and offset.
 - A rebuild starts at the newest segment and follows the links, so it reads a partition's
   segments newest first and never holds their list. Groups fold the same in any order, and a
   rank's ties go in key order, so the output is unchanged.
-- The list of descriptors is allocated whole at the first spill, at its most: 16, and 15 more
-  for each split down to the deepest level a hash parts (241 descriptors; 481 for pairs split
-  by their group, which may split again by their own hash). A split comes while the table is
+- The list of descriptors is allocated whole at the first spill, at its most: 16, and for each
+  split down to the deepest level a hash parts 15 more, or 31 with a heaviest group's (241
+  descriptors; 706 for pairs split by their group, the last heaviest group's split again by
+  their own hash). A split comes while the table is
   full, so it must not allocate. `Reducer::spill_bytes` counts it with the spill block and the
   read buffer, and the floor counts those.
 - The list of kept blocks counts within the blocks' grants (above).

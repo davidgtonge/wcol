@@ -150,17 +150,21 @@ fn read_header(payload: &[u8], schema: &Schema) -> Result<Header, DecodeError> {
     }
     let count = |at| le_u32(payload, at) as usize;
     let (rows, key_bytes, tail_bytes) = (count(32), count(36), count(40));
-    // Each count is below a payload's length, unless the length check below fails anyway: a
-    // payload is far shorter than `usize::MAX / 8` of anything.
+    // Counts first, each against what the payload has room for, a row taking at least its
+    // hash and, with states, their words: the length they add up to is then a few payloads'
+    // at most. Summed unchecked, a count near `u32::MAX` overflows a 32-bit `usize`.
+    let row = match kind {
+        Kind::States => 8 * (schema.row_words() + 1),
+        Kind::Raw => 8,
+    };
+    if rows > payload.len() / row || key_bytes.max(tail_bytes) > payload.len() {
+        return Err(DecodeError::Length);
+    }
     let length = match kind {
         Kind::States => bytes(schema, rows, key_bytes, tail_bytes),
         Kind::Raw => raw_bytes(schema, rows, key_bytes, tail_bytes),
     };
-    if [rows, key_bytes, tail_bytes]
-        .iter()
-        .any(|&c| c > payload.len())
-        || length != payload.len()
-    {
+    if length != payload.len() {
         return Err(DecodeError::Length);
     }
     let hashes = match kind {

@@ -80,8 +80,8 @@ pub fn read_table(name: &str, sql: Option<Sql<'_>>, read: &[&[u8]]) -> WcolResul
     let Some((named, read)) = read.split_first() else {
         return Ok(TableRead::Next(vec![all_of(list.clone())]));
     };
-    let columns = wcol_iceberg::columns(&table.schema).map_err(classed)?;
-    let reads = sql.map_or_else(Vec::new, |sql| table_filters(name, sql, &columns));
+    let columns = &table.columns;
+    let reads = sql.map_or_else(Vec::new, |sql| table_filters(name, sql, columns));
     let mut tested = Vec::new();
     (reads.iter()).for_each(|filter| columns_tested(filter, &mut tested));
     let tested: Vec<&Column> = (tested.iter())

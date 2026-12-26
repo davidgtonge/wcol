@@ -10,7 +10,8 @@ const rust = path.join(root, "rust");
 
 function sources(dir: string): string[] {
   const files = fs.readdirSync(dir, { recursive: true, encoding: "utf8" });
-  return files.filter((file) => file.endsWith(".ts")).map((file) => path.join(dir, file));
+  const own = files.filter((file) => /\.(?:ts|js)$/.test(file) && !file.split(path.sep).includes("node_modules"));
+  return own.map((file) => path.join(dir, file));
 }
 
 /** The WCOL crates each crate may build on, as docs/crate-layout.md lays them out. */
@@ -36,19 +37,28 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
 /**
  * The TypeScript runtime, lowest first: what the graph is, a host that runs one task of it,
  * and a coordinator that runs the graph. A Cloudflare node is a host, so it knows no coordinator.
+ * The runtime knows none of what embeds it: the browser page, the Cloudflare Workers with their
+ * console, and the Node.js package, which is published alone and imports nothing of the others.
  */
 const TS_LAYERS: readonly { readonly folder: string; readonly above: readonly string[] }[] = [
-  { folder: "src/runtime/concurrency.ts", above: ["src/runtime/host", "src/runtime/coordinator", "cloudflare"] },
-  { folder: "src/runtime/error-class.ts", above: ["src/runtime/host", "src/runtime/coordinator", "cloudflare"] },
-  { folder: "src/runtime/execution-graph.ts", above: ["src/runtime/host", "src/runtime/coordinator", "cloudflare"] },
-  { folder: "src/runtime/host", above: ["src/runtime/coordinator", "cloudflare"] },
-  { folder: "src/runtime/coordinator", above: ["cloudflare"] },
+  { folder: "src/runtime/concurrency.ts", above: ["src/runtime/host", "src/runtime/coordinator"] },
+  { folder: "src/runtime/error-class.ts", above: ["src/runtime/host", "src/runtime/coordinator"] },
+  { folder: "src/runtime/execution-graph.ts", above: ["src/runtime/host", "src/runtime/coordinator"] },
+  { folder: "src/runtime/host", above: ["src/runtime/coordinator"] },
+  { folder: "src/runtime", above: ["src/browser", "cloudflare", "nodejs"] },
+  { folder: "src/browser", above: ["cloudflare", "nodejs"] },
   { folder: "cloudflare/src/node", above: ["src/runtime/coordinator", "cloudflare/src/coordinator"] },
+  { folder: "cloudflare/src", above: ["src/browser", "cloudflare/console", "nodejs"] },
+  { folder: "cloudflare/console", above: ["src/browser", "nodejs"] },
+  { folder: "nodejs", above: ["src", "cloudflare"] },
 ];
 /** A static or dynamic import's, or a re-export's, module. */
 const IMPORT = /(?:\bfrom|\bimport)\s*\(?\s*["']([^"']+)["']/g;
 
-/** An error made with no class: `new Error(`, `new RangeError(` and the like, not `new WcolError(`. */
+/**
+ * An error made with no class: `new Error(`, `new TypeError(`, `new RangeError(` and the like,
+ * not `new WcolError(`.
+ */
 const PLAIN_ERROR = /\bnew (?!WcolError\b)\w*Error\(/;
 
 /** `wcol-exec`'s modules, lowest first. Its tests may use any of them. */
@@ -108,6 +118,12 @@ describe("architecture (docs/crate-layout.md)", () => {
   });
 
   it("classes every error the shipped TypeScript makes (src/runtime/error-class.ts)", () => {
+    for (const made of ["new Error(", "new TypeError(", "new RangeError(", "new SyntaxError(", "new DOMException("]) {
+      assert.equal(PLAIN_ERROR.test(`throw ${made}"why");`), made !== "new DOMException(", made);
+    }
+    assert.equal(PLAIN_ERROR.test(`throw new WcolError("bug", "why");`), false);
+    // Not `cloudflare/console`, a page that shows a job and runs none, nor `nodejs`, whose own
+    // `WcolError` has a `code` (`nodejs/error.js`) and whose misuse is a `TypeError`.
     const shipped = [...sources(path.join(root, "src")), ...sources(path.join(root, "cloudflare/src"))];
     const plain = shipped.flatMap((file) => {
       const name = path.relative(root, file);

@@ -156,7 +156,7 @@ Checked in `wcol-phase6`:
      scanner v2 test checks it.
    - The removed tests (`scanner_v2_source.rs` and the v2 cases in `finalize_job.rs` and
      `plan_execution_equivalence.rs`, and the export test in `job_plan.rs`) were kept to be
-     rebuilt on the scan task: step 2 of [crate-layout.md](crate-layout.md) ported them.
+     rebuilt on the scan task: step 2 of [the crate migration](diary/records/crate-layout-migration.md) ported them.
 
 ## Steps
 

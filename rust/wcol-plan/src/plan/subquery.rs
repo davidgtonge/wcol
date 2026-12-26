@@ -525,13 +525,13 @@ pub fn one_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::sql_parser::parse_sql_v0;
+    use crate::plan::sql_parser::parse_query;
     use wcol_data::error::ErrorClass;
 
     /// More than one row for a value is the request's mistake without FROM, as it is with one.
     #[test]
     fn a_value_of_more_than_one_row_is_bad_input() {
-        let written = parse_sql_v0("SELECT (SELECT a FROM t) AS a").unwrap();
+        let written = parse_query("SELECT (SELECT a FROM t) AS a").unwrap();
         let row = |values| one_row(&written, &[Answer::Values(values)]);
         assert!(matches!(row(vec![Value::Int(1)]), Ok(Some(_))));
         let error = row(vec![Value::Int(1), Value::Int(2)]).unwrap_err();

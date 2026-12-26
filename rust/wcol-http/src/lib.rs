@@ -256,14 +256,14 @@ impl<R: BufRead> Read for Chunked<R> {
         }
         if self.left == 0 {
             let mut line = String::new();
-            self.inner.read_line(&mut line)?;
+            read_line(&mut self.inner, &mut line)?;
             let size = line.split(';').next().unwrap_or("").trim();
             self.left = u64::from_str_radix(size, 16).map_err(|_| invalid("bad chunk size"))?;
             if self.left == 0 {
                 // Trailers, if any, end with a blank line.
                 loop {
                     line.clear();
-                    if self.inner.read_line(&mut line)? == 0 || line.trim().is_empty() {
+                    if read_line(&mut self.inner, &mut line)? == 0 || line.trim().is_empty() {
                         break;
                     }
                 }
@@ -285,6 +285,21 @@ impl<R: BufRead> Read for Chunked<R> {
         }
         Ok(n)
     }
+}
+
+/// The most bytes of a chunk's size line or of a trailer: either is a few.
+const MAX_CHUNK_LINE_BYTES: usize = 4096;
+
+/// Read a line of a chunked body into `line`. Bounded before reading, as the head is: a line
+/// with no newline must not grow `line` without limit.
+fn read_line(reader: &mut impl BufRead, line: &mut String) -> io::Result<usize> {
+    let read = reader
+        .take(MAX_CHUNK_LINE_BYTES as u64 + 1)
+        .read_line(line)?;
+    if read > MAX_CHUNK_LINE_BYTES {
+        return Err(invalid("chunk line too large"));
+    }
+    Ok(read)
 }
 
 fn write_reply(writer: &mut impl Write, reply: Reply) -> io::Result<()> {
@@ -356,6 +371,26 @@ mod tests {
         let mut reader = BufReader::new(&bytes[..]);
         let err = read_head(&mut reader).unwrap_err();
         assert_eq!(err.to_string(), "request head too large");
+    }
+
+    #[test]
+    fn a_chunk_line_without_newlines_stops_at_the_limit() {
+        let chunked = |bytes| Chunked {
+            inner: BufReader::new(bytes),
+            left: 0,
+            done: false,
+        };
+        let size = vec![b'1'; MAX_CHUNK_LINE_BYTES * 4];
+        let mut trailer = b"0\r\n".to_vec();
+        trailer.extend_from_slice(&vec![b'x'; MAX_CHUNK_LINE_BYTES * 4]);
+        for endless in [&size, &trailer] {
+            let err = chunked(&endless[..]).read(&mut [0; 8]).unwrap_err();
+            assert_eq!(err.to_string(), "chunk line too large");
+        }
+        let mut body = Vec::new();
+        let whole = &b"3;ext=1\r\nabc\r\n0\r\ntrailer: 1\r\n\r\n"[..];
+        chunked(whole).read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"abc");
     }
 
     /// One request on a connection of its own to `addr`, and its reply's first line.

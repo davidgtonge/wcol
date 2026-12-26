@@ -7,7 +7,7 @@ const STEP_FAILED = 8;
 const STEP_SPILL_EXEC = 16;
 const STEP_RESIDENT_READY = 32;
 /** A reducer asks to grow its table (`docs/native-host.md` section 6): a memory op, not a spill. */
-const SPILL_OP_GROW = 8;
+export const SPILL_OP_GROW = 8;
 
 export type StepAsk =
   /** The session broke: its error says why. */

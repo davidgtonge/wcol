@@ -4,6 +4,7 @@
 
 use super::fold::{cast, condition, is_number, joined, operand};
 use super::fuse::names_key;
+use super::plan::Miss;
 use super::walk::visit_mut;
 use super::{
     AggFn, Answer, BinOp, Expr, Ident, JoinKind, JoinReads, OrderItem, PlanError, Query, Reads,
@@ -97,7 +98,7 @@ impl<'a> Names<'_, 'a> {
         };
         match (self.aliases, &alias) {
             (Aliases::First(_, keys), Some(alias)) if !is_key(keys) => Ok(alias.clone()),
-            _ => column(alias),
+            _ => Ok(column(alias)?),
         }
     }
 
@@ -110,15 +111,17 @@ impl<'a> Names<'_, 'a> {
         qualifier: Option<Ident<'a>>,
         name: Ident<'a>,
         alias: Option<Expr<'a>>,
-    ) -> Result<Expr<'a>, PlanError> {
+    ) -> Result<Expr<'a>, Miss<'a>> {
         let column_or = |otherwise| column_or(Expr::Ident(name), otherwise);
         let (own, nested) = match self.read {
             Read::Table { name, .. } => (Some(*name), None),
             Read::Nested { name, nested } => (*name, Some(nested)),
             Read::Join { sides, .. } => return self.joined(sides, qualifier, name, alias),
         };
-        if qualifier.is_some_and(|qualifier| !own.is_some_and(|own| same_name(own, qualifier))) {
-            return Err(PlanError::UnknownTable);
+        if let Some(qualifier) = qualifier {
+            if !own.is_some_and(|own| same_name(own, qualifier)) {
+                return Err(Miss::Table(qualifier.0));
+            }
         }
         let Some(nested) = nested else {
             return Ok(column_or(alias));
@@ -128,7 +131,7 @@ impl<'a> Names<'_, 'a> {
             (Some(at), Some(star)) if star < at => Ok(column_or(Some(selected(at)))),
             (Some(at), _) => Ok(selected(at)),
             (None, Some(_)) => Ok(column_or(alias)),
-            (None, None) => alias.ok_or(PlanError::UnknownColumn),
+            (None, None) => alias.ok_or(Miss::Column(name.0)),
         }
     }
 
@@ -141,7 +144,7 @@ impl<'a> Names<'_, 'a> {
         qualifier: Option<Ident<'a>>,
         name: Ident<'a>,
         alias: Option<Expr<'a>>,
-    ) -> Result<Expr<'a>, PlanError> {
+    ) -> Result<Expr<'a>, Miss<'a>> {
         let of_side = |at: usize| {
             let (own, read) = &sides[at];
             let names = Names { read, ..self };
@@ -149,7 +152,7 @@ impl<'a> Names<'_, 'a> {
         };
         if let Some(qualifier) = qualifier {
             let at = (sides.iter()).position(|(own, _)| same_name(*own, qualifier));
-            return of_side(at.ok_or(PlanError::UnknownTable)?);
+            return of_side(at.ok_or(Miss::Table(qualifier.0))?);
         }
         let selects = |nested: &Nested<'a>| nested.column(name).is_some();
         let which = |has: &dyn Fn(&Read<'_, 'a>) -> bool| -> Vec<usize> {
@@ -164,9 +167,12 @@ impl<'a> Names<'_, 'a> {
         match (&sure[..], &may[..]) {
             ([at], _) => of_side(*at),
             ([], [at]) => Ok(column_or(of_side(*at)?, alias)),
-            ([], []) => alias.ok_or(PlanError::UnknownColumn),
+            ([], []) => alias.ok_or(Miss::Column(name.0)),
             ([], _) => Ok(column_or(Expr::Ident(name), alias)),
-            _ => alias.ok_or(PlanError::AmbiguousColumn),
+            _ => alias.ok_or(Miss::Ambiguous {
+                name: name.0,
+                could_be: [0, 1].map(|at| (Some(sides[at].0 .0), name.0)),
+            }),
         }
     }
 }

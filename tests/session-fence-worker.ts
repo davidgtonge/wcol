@@ -44,7 +44,7 @@ export class SessionFence extends DurableObject<FenceEnv> {
       await macrotask();
       return release(oldId, "stream settled");
     })();
-    release(oldId, "abortHashAttempt");
+    release(oldId, "abortAttempt");
     const second = claimNode(current, 2, { jobId: "j", executionAttempt: 2 });
     current = second;
     const lateReleased = await late;

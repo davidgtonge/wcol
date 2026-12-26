@@ -2,7 +2,7 @@
  * The graph runner's adapter for node objects: each task's RPCs to the Durable Object of its
  * slot. A scan runs with `runTask`, which pushes its edges straight to the objects that take
  * them, or, when it sends nothing on, with `runParquetShardTask`; a task that takes edges is
- * prepared with `prepareReducer`, its output streamed back, or uploaded as Parquet.
+ * prepared with `prepareTask`, its output streamed back, or uploaded as Parquet.
  */
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { COORDINATOR_SLOT, type TaskKind } from "../../../src/runtime/execution-graph.ts";
@@ -67,7 +67,7 @@ export async function abortAttempt(env: GraphTaskEnv, job: GraphJobRecord, graph
   const outcomes = await Promise.all(
     tasks.map((task) =>
       limit(() =>
-        raceTimeout(taskStub(env, job, attempt, task).abortHashAttempt({ jobId: job.jobId, executionAttempt: attempt, error: reason }), ABORT_TIMEOUT_MS),
+        raceTimeout(taskStub(env, job, attempt, task).abortAttempt({ jobId: job.jobId, executionAttempt: attempt, error: reason }), ABORT_TIMEOUT_MS),
       ),
     ),
   );
@@ -76,11 +76,10 @@ export async function abortAttempt(env: GraphTaskEnv, job: GraphJobRecord, graph
 }
 
 type RpcTarget = { taskId: number; slot: number };
-type RpcCaller = { taskId: number | null; scanIndex: number | null };
-type CallRpc = <T>(method: string, caller: RpcCaller, target: RpcTarget, started: number, work: () => Promise<T>) => Promise<T>;
+/** `scanIndex`: the scan the call is made for, or null when it is made for a task that takes edges. */
+type CallRpc = <T>(method: string, scanIndex: number | null, target: RpcTarget, started: number, work: () => Promise<T>) => Promise<T>;
 type FirstRpcFailure = {
   method: string;
-  callerTaskId: number | null;
   scanIndex: number | null;
   targetTaskId: number;
   targetSlot: number;
@@ -197,14 +196,13 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
         return parquetOutput(output.taskId, output.program);
     }
   };
-  const callRpc: CallRpc = async (method, caller, target, started, work) => {
+  const callRpc: CallRpc = async (method, scanIndex, target, started, work) => {
     try {
       return await work();
     } catch (error) {
       await recordFirstRpc({
         method,
-        callerTaskId: caller.taskId,
-        scanIndex: caller.scanIndex,
+        scanIndex,
         targetTaskId: target.taskId,
         targetSlot: target.slot,
         started,
@@ -218,8 +216,8 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
     const stub = taskStub(ctx.env, job, attempt, task);
     const target = { taskId: task.taskId, slot: task.slot };
     const nodeOutput = preparedOutput(task, output);
-    const handle = await callRpc("prepareReducer", { taskId: null, scanIndex: null }, target, Date.now(), () =>
-      stub.prepareReducer({
+    const handle = await callRpc("prepareTask", null, target, Date.now(), () =>
+      stub.prepareTask({
         jobId: job.jobId,
         executionAttempt: attempt,
         step,
@@ -229,7 +227,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
         slot: task.slot,
         program: task.program,
         sources,
-        expectedScans: inputs,
+        inputs,
         ...(job.reducerInstance ? { containerInstance: job.reducerInstance } : {}),
         failTaskId: attempt === 1 ? failTaskId : undefined,
         trace,
@@ -242,24 +240,24 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
       () => undefined,
     );
     const rpc = <T>(method: string, work: () => Promise<T>) =>
-      callRpc(method, { taskId: null, scanIndex: null }, target, Date.now(), work);
+      callRpc(method, null, target, Date.now(), work);
     const graphParams = { jobId: job.jobId, executionAttempt: attempt, step };
     const calls = {
       invokedSlots: handle.invokedSlots,
       accept: async (input: number, stream: ReadableStream<Uint8Array>) => {
-        await rpc("acceptScanEdge", () =>
-          stub.acceptScanEdge({ ...graphParams, scanTaskId: task.taskId, scanIndex: input, partition: 0, stream }),
+        await rpc("acceptEdge", () =>
+          stub.acceptEdge({ ...graphParams, scanTaskId: task.taskId, scanIndex: input, partition: 0, stream }),
         );
       },
       completeInput: async (input: number) => {
         await rpc("completeScan", () => stub.completeScan({ ...graphParams, scanIndex: input }));
       },
       abort: async (error: unknown) => {
-        const failed = await rpc("abortHashAttempt", () => stub.abortHashAttempt({ ...graphParams, error: messageOf(error) }));
+        const failed = await rpc("abortAttempt", () => stub.abortAttempt({ ...graphParams, error: messageOf(error) }));
         return failed && receiptError(failed);
       },
     };
-    const seal = () => rpc("sealReducer", () => stub.sealReducer(graphParams));
+    const seal = () => rpc("sealInputs", () => stub.sealInputs(graphParams));
     if (output.kind === "stream") {
       // A failed task fails its body, and with it the task that body streams into.
       output.attach(handle.body);
@@ -304,8 +302,8 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
   return {
     prepareTask,
     abortTask: async (task, error) => {
-      await callRpc("abortHashAttempt", { taskId: null, scanIndex: null }, { taskId: task.taskId, slot: task.slot }, Date.now(), () =>
-        taskStub(ctx.env, job, attempt, task).abortHashAttempt({
+      await callRpc("abortAttempt", null, { taskId: task.taskId, slot: task.slot }, Date.now(), () =>
+        taskStub(ctx.env, job, attempt, task).abortAttempt({
           jobId: job.jobId,
           executionAttempt: attempt,
           error: messageOf(error),
@@ -335,17 +333,17 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
           throw new WcolError("bug", `scan ${task.taskId} on slot ${task.slot} sends its rows nowhere: a node streams rows to the task it feeds`);
         }
         const objectKey = target.key(task.taskId);
-        const uploaded = await callRpc("runParquetShardTask", { taskId: null, scanIndex }, called, started, () =>
+        const uploaded = await callRpc("runParquetShardTask", scanIndex, called, started, () =>
           node.runParquetShardTask({ ...params, objectKey, outputBucket, layout }),
         );
         return { kind: "sink", output: { kind: "objects", objects: uploaded.objects }, invokedSlots: [task.slot] };
       }
-      const handle = await callRpc("runTask", { taskId: null, scanIndex }, called, started, () =>
+      const handle = await callRpc("runTask", scanIndex, called, started, () =>
         node.runTask({
           ...params,
           reducerRuntime: runtimeOf(output.destinations),
-          hashDestinations: [...output.destinations],
-          hashScanIndex: scanIndex,
+          destinations: [...output.destinations],
+          scanIndex,
         }),
       );
       try {
@@ -360,7 +358,6 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
       } catch (error) {
         await recordFirstRpc({
           method: "runTask.body",
-          callerTaskId: null,
           scanIndex,
           targetTaskId: task.taskId,
           targetSlot: task.slot,

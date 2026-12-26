@@ -68,11 +68,11 @@ async function exportWithContainers(sql: string, output: MemoryR2SpillBucket, co
   const graph = await exportGraph(sql);
   const scans = createEdgeScans({ wasm: await instantiateNodeWasm(), readAt, nextUnit: localWork(graph.tasks) });
   const remote: GraphRemote = {
-    prepareTask: async (task, expectedScans, out) => {
+    prepareTask: async (task, inputs, out) => {
       if (out.kind !== "export") throw new Error("every reducer of a Parquet export exports");
       const reducer = containerReducer(containers.container(), output);
       const attempt = { jobId: "job", executionAttempt: 1, step: undefined };
-      const handle = await reducer.prepareReducer({
+      const handle = await reducer.prepareTask({
         ...attempt,
         deployId: "",
         heartbeatMs: 60_000,
@@ -80,7 +80,7 @@ async function exportWithContainers(sql: string, output: MemoryR2SpillBucket, co
         slot: task.slot,
         program: task.program,
         sources: [],
-        expectedScans,
+        inputs,
         output: {
           kind: "parquet",
           objectKey: `_jobs/job/a1/t${out.taskId}.parquet`,
@@ -94,14 +94,14 @@ async function exportWithContainers(sql: string, output: MemoryR2SpillBucket, co
       const prepared: PreparedTask = {
         invokedSlots: handle.invokedSlots,
         accept: async (scanIndex, stream) => {
-          await reducer.acceptScanEdge({ ...attempt, scanTaskId: -1, scanIndex, partition: 0, stream });
+          await reducer.acceptEdge({ ...attempt, scanTaskId: -1, scanIndex, partition: 0, stream });
         },
         completeInput: (scanIndex) => reducer.completeScan({ ...attempt, scanIndex }),
         seal: async () => {
-          await reducer.sealReducer(attempt);
+          await reducer.sealInputs(attempt);
           return { kind: "objects", objects: await receipt };
         },
-        abort: (error) => reducer.abortHashAttempt({ ...attempt, error: String(error) }),
+        abort: (error) => reducer.abortAttempt({ ...attempt, error: String(error) }),
         // A failed container fails its receipt, which the seal awaits.
         failure: Promise.resolve(null),
       };
@@ -152,12 +152,12 @@ describe("container reducer exports", { skip: (!fs.existsSync(reducerBin) && "bu
       const graph = await exportGraph("SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID");
       const reducers = new Set(graph.edges.filter((edge) => edge.partition !== undefined).map((edge) => edge.to));
       const task = graph.tasks.find((one) => reducers.has(one.id))!;
-      const expectedScans = graph.edges.filter((edge) => edge.to === task.id).length;
+      const inputs = graph.edges.filter((edge) => edge.to === task.id).length;
       const attempt = { jobId: "job", executionAttempt: 1, step: undefined };
       for (const readFirst of [false, true]) {
         const container = containers.container();
         const reducer = containerReducer(container, createMemoryR2SpillBucket());
-        const handle = await reducer.prepareReducer({
+        const handle = await reducer.prepareTask({
           ...attempt,
           deployId: "",
           heartbeatMs: 60_000,
@@ -165,16 +165,16 @@ describe("container reducer exports", { skip: (!fs.existsSync(reducerBin) && "bu
           slot: task.slot,
           program: task.program,
           sources: [],
-          expectedScans,
+          inputs,
           output: { kind: "body" },
         });
         const garbage = new Blob([new Uint8Array(4096).fill(7)]).stream() as ReadableStream<Uint8Array>;
         // The reducer may fail while the edge is still being sent, or after.
-        await reducer.acceptScanEdge({ ...attempt, scanTaskId: -1, scanIndex: 0, partition: 0, stream: garbage }).catch(() => undefined);
+        await reducer.acceptEdge({ ...attempt, scanTaskId: -1, scanIndex: 0, partition: 0, stream: garbage }).catch(() => undefined);
         const running = async () => (await (await container.getTcpPort().fetch("http://reducer/status")).text()).startsWith("running");
         while (await running()) await new Promise((resolve) => setTimeout(resolve, 10));
         if (readFirst) await assert.rejects(new Response(handle.body).arrayBuffer(), /container reducer: /);
-        const failure = await reducer.abortHashAttempt({ ...attempt, error: "a scan's edge broke" });
+        const failure = await reducer.abortAttempt({ ...attempt, error: "a scan's edge broke" });
         assert.match(failure?.error ?? "", /^container reducer: task 0: /);
         assert.equal(failure?.errorClass, "bug");
       }

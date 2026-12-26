@@ -36,7 +36,7 @@ export async function acceptHashPartition(
   },
 ): Promise<void> {
   const stub = reducerStub(env, params.jobId, params.executionAttempt, params.dest.slot, params.reducerRuntime);
-  await stub.acceptScanEdge({
+  await stub.acceptEdge({
     jobId: params.jobId,
     executionAttempt: params.executionAttempt,
     step: params.step,
@@ -50,7 +50,7 @@ export async function acceptHashPartition(
 /** One hash scan: Rust opens a pipe only for partitions that receive rows. */
 export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunTaskHandle> {
   const { env, params, durableObjectId, waitUntil, hooks, timing } = options;
-  const destinations = [...params.hashDestinations].sort((a, b) => a.partition - b.partition);
+  const destinations = [...params.destinations].sort((a, b) => a.partition - b.partition);
   if (destinations.length === 0) {
     throw new WcolError("bug", "node runTask requires hash destinations");
   }
@@ -71,7 +71,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
       executionAttempt: params.executionAttempt,
       step: params.step,
       scanTaskId: params.taskId,
-      scanIndex: params.hashScanIndex,
+      scanIndex: params.scanIndex,
       dest,
       partition: port,
       stream,
@@ -147,7 +147,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
       event: "scan_profile",
       jobId: params.jobId,
       attempt: params.executionAttempt,
-      scanIndex: params.hashScanIndex,
+      scanIndex: params.scanIndex,
       ...timing,
       rpcAt,
       wasmAt,

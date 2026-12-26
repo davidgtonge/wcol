@@ -33,9 +33,9 @@ test("prepareNodeSession resets wasm build tracking", () => {
 
 test("a late cleanup cannot release a newer session", () => {
   const first = claimNode({ kind: "unclaimed" }, 1, { jobId: "j", executionAttempt: 1 });
-  const ended = releaseNode(first, first.execution.id, "abortHashAttempt");
+  const ended = releaseNode(first, first.execution.id, "abortAttempt");
   assert.equal(ended.released, first);
-  assert.equal(lastEndOf(ended.hold)?.reason, "abortHashAttempt");
+  assert.equal(lastEndOf(ended.hold)?.reason, "abortAttempt");
   const second = claimNode(ended.hold, 2, { jobId: "j", executionAttempt: 2 });
   const stale = releaseNode(second, first.execution.id, "stream settled");
   assert.equal(stale.released, null);

@@ -241,14 +241,9 @@ async function recoveryFailed(ctx: GraphJobContext, jobId: string, attempt: numb
 
 // --- submission --------------------------------------------------------------------------------
 
-export type HashScheduleSummary = {
-  coordinatorShuffleBytes?: number;
-  openedEdges?: number;
-};
-
 /** The latest attempt's `timing.json`: schedule counters and per-stage summary. */
 type AttemptTiming = {
-  schedule?: HashScheduleSummary;
+  schedule?: { openedEdges?: number };
   stages?: StageSummary[];
   usage?: AttemptUsage;
 };
@@ -262,10 +257,7 @@ async function readAttemptTiming(ctx: GraphJobContext, jobId: string): Promise<A
     return {
       ...(timing.schedule
         ? {
-            schedule: {
-              coordinatorShuffleBytes: timing.schedule.coordinatorShuffleBytes,
-              openedEdges: timing.schedule.openedEdges,
-            },
+            schedule: { openedEdges: timing.schedule.openedEdges },
           }
         : {}),
       ...(timing.stages ? { stages: timing.stages } : {}),

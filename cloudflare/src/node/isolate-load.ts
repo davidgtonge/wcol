@@ -7,7 +7,8 @@
  * sees every task in the isolate. Tasks join when they start and leave in `finally`.
  */
 
-export type TaskRole = "scan" | "reducer";
+/** `scan`: a hash scan (`scan.ts`). `other`: any task `runProgram` runs: a reducer, a join, an export, a resident load. */
+export type TaskRole = "scan" | "other";
 
 /** One task's memory right now. */
 export type TaskMemory = {
@@ -22,7 +23,7 @@ const tenants = new Set<Tenant>();
 
 export type IsolateLoad = {
   readonly tasks: number;
-  readonly reducers: number;
+  readonly others: number;
   readonly scans: number;
   readonly wasmBytes: number;
   readonly hostBytes: number;
@@ -38,16 +39,16 @@ export function joinIsolate(role: TaskRole, taskId: number, memory: () => TaskMe
 }
 
 export function isolateLoad(): IsolateLoad {
-  let reducers = 0;
+  let scans = 0;
   let wasmBytes = 0;
   let hostBytes = 0;
   for (const tenant of tenants) {
-    if (tenant.role === "reducer") reducers += 1;
+    if (tenant.role === "scan") scans += 1;
     const memory = tenant.memory();
     wasmBytes += memory.wasmBytes;
     hostBytes += memory.hostBytes;
   }
-  return { tasks: tenants.size, reducers, scans: tenants.size - reducers, wasmBytes, hostBytes };
+  return { tasks: tenants.size, others: tenants.size - scans, scans, wasmBytes, hostBytes };
 }
 
 /** The most tasks, and the most memory, this isolate held while one task ran. */

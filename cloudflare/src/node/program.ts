@@ -91,7 +91,7 @@ export type StreamedTask = {
   /** False once a newer execution owns the node. Its Wasm stays with that owner. */
   ownsSession: () => boolean;
   /**
-   * `abort`: the body fails, which tells its reader nothing (`abortHashAttempt` does).
+   * `abort`: the body fails, which tells its reader nothing (`abortAttempt` does).
    * `receipt`: the body ends with the failure as an `ErrorReceipt`, for a reader that waits on it.
    */
   onFailure: "abort" | "receipt";
@@ -248,7 +248,7 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
   let writeWaitMs = 0;
   let yieldCount = 0;
   const hostBytes = options.hostBytes ?? createHostBytes();
-  const leaveIsolate = joinIsolate("reducer", params.taskId, () => ({
+  const leaveIsolate = joinIsolate("other", params.taskId, () => ({
     wasmBytes: wasm.memory.buffer.byteLength,
     hostBytes: hostBytes.total(),
   }));

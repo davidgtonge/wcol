@@ -195,8 +195,8 @@ function taskState(name: string, alarms: Alarms, waitUntil: WaitUntil, container
 }
 
 /**
- * Node objects by name. A stub's calls reach the object's current instance, a `prepareReducer`
- * after `prepareMs`. When `replaced` says so of an object whose `prepareReducer` has returned, a
+ * Node objects by name. A stub's calls reach the object's current instance, a `prepareTask`
+ * after `prepareMs`. When `replaced` says so of an object whose `prepareTask` has returned, a
  * new instance on the same storage takes its later calls, and the one that was prepared runs
  * on: nothing tells its caller.
  */
@@ -207,9 +207,9 @@ function nodeNamespace(make: (name: string) => WcolNode, replaced: (name: string
     instances.set(name, instance);
     return instance;
   };
-  const prepareReducer = async (name: string, params: Parameters<WcolNode["prepareReducer"]>[0]) => {
+  const prepareTask = async (name: string, params: Parameters<WcolNode["prepareTask"]>[0]) => {
     if (prepareMs > 0) await sleep(prepareMs);
-    const handle = await current(name).prepareReducer(params);
+    const handle = await current(name).prepareTask(params);
     if (replaced(name)) instances.delete(name);
     return handle;
   };
@@ -218,7 +218,7 @@ function nodeNamespace(make: (name: string) => WcolNode, replaced: (name: string
     get: (name: string) =>
       new Proxy({} as WcolNode, {
         get(_, method) {
-          if (method === "prepareReducer") return (params: Parameters<WcolNode["prepareReducer"]>[0]) => prepareReducer(name, params);
+          if (method === "prepareTask") return (params: Parameters<WcolNode["prepareTask"]>[0]) => prepareTask(name, params);
           const instance = current(name);
           const call: unknown = Reflect.get(instance, method);
           return typeof call === "function" ? call.bind(instance) : call;
@@ -238,7 +238,7 @@ export function inProcessCluster(
     Coordinator?: CoordinatorClass;
     /** Which node objects lose their instance once prepared (see `nodeNamespace`); none unless set. */
     replaced?: (name: string) => boolean;
-    /** How long each node's `prepareReducer` is on its way; edges can overtake it. */
+    /** How long each node's `prepareTask` is on its way; edges can overtake it. */
     prepareMs?: number;
   } = {},
 ) {

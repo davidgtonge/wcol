@@ -23,11 +23,11 @@ export type ShutdownEnv = R2Env & {
 type AbortParams = { jobId: string; executionAttempt: number; error?: string };
 
 type NodeStub = {
-  abortHashAttempt(params: AbortParams): Promise<unknown>;
+  abortAttempt(params: AbortParams): Promise<unknown>;
   purgeStorage(): Promise<{ ok: true; tablesBefore: number }>;
 };
 
-type ReducerStub = { abortHashAttempt(params: AbortParams): Promise<unknown> };
+type ReducerStub = { abortAttempt(params: AbortParams): Promise<unknown> };
 
 type CoordinatorStub = { purgeStorage(): Promise<{ ok: true }> };
 
@@ -123,7 +123,7 @@ function outcome<T>(timed: Timed<T>): { state: "ok" | "timeout" | "error"; error
 
 async function shutdownNode(env: ShutdownEnv, name: string, params: AbortParams, timeoutMs: number): Promise<ShutdownTargetResult> {
   const stub = env.WCOL_NODE.get(env.WCOL_NODE.idFromName(name)) as unknown as NodeStub;
-  const aborted = outcome(await raceTimeout(stub.abortHashAttempt(params), timeoutMs));
+  const aborted = outcome(await raceTimeout(stub.abortAttempt(params), timeoutMs));
   const purgedTimed = await raceTimeout(stub.purgeStorage(), timeoutMs);
   const purged = outcome(purgedTimed);
   const error = [aborted.error, purged.error].filter(Boolean).join("; ");
@@ -139,7 +139,7 @@ async function shutdownNode(env: ShutdownEnv, name: string, params: AbortParams,
 
 async function shutdownReducer(namespace: DurableObjectNamespace, name: string, params: AbortParams, timeoutMs: number): Promise<ShutdownTargetResult> {
   const stub = namespace.get(namespace.idFromName(name)) as unknown as ReducerStub;
-  const aborted = outcome(await raceTimeout(stub.abortHashAttempt(params), timeoutMs));
+  const aborted = outcome(await raceTimeout(stub.abortAttempt(params), timeoutMs));
   return { name, kind: "reducer", abort: aborted.state, ...(aborted.error ? { error: aborted.error } : {}) };
 }
 

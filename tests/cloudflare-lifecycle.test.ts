@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import { loadPrepared } from "../cloudflare/src/coordinator/plan.ts";
 import { publishModel, publishParquet, publishedPointerMatches } from "../cloudflare/src/coordinator/publish.ts";
 import { graphObjectKey, type GraphJobRecord, type JobDescriptor } from "../cloudflare/src/coordinator/record.ts";
-import { abortHashAttemptOnNode, acceptScanEdgeOnNode, completeScanOnNode, refuseScanEdge, sealReducerOnNode } from "../cloudflare/src/node/reducer.ts";
+import { abortAttemptOnNode, acceptEdgeOnNode, completeScanOnNode, refuseScanEdge, sealInputsOnNode } from "../cloudflare/src/node/reducer.ts";
 import { WcolNode } from "../cloudflare/src/node/node.ts";
 import { WcolReducer } from "../cloudflare/src/node/reducer-container.ts";
 import { destinationForPort } from "../cloudflare/src/node/scan.ts";
@@ -57,7 +57,7 @@ describe("node execution lease", () => {
         },
       },
     } as unknown as HashIngressHolder;
-    abortHashAttemptOnNode(holder, { jobId: "old", executionAttempt: 1, error: "stale" });
+    abortAttemptOnNode(holder, { jobId: "old", executionAttempt: 1, error: "stale" });
     assert.equal(aborted, false);
     assert.equal(holder.session?.jobId, "live");
   });
@@ -99,8 +99,8 @@ async function endingNode() {
   const storage = { setAlarm: async () => undefined, deleteAlarm: async () => undefined };
   const node = new WcolNode({ id: "node", storage, waitUntil } as unknown as DurableObjectState, {} as never);
   // A task with no program ends as soon as it is prepared.
-  const empty = { taskId: 1, slot: 1, program: new Uint8Array(), sources: [], expectedScans: 1, output: { kind: "body" as const } };
-  const { body } = await node.prepareReducer({ jobId: "job", executionAttempt: 1, step: 0, deployId: "", heartbeatMs: 1_000, ...empty });
+  const empty = { taskId: 1, slot: 1, program: new Uint8Array(), sources: [], inputs: 1, output: { kind: "body" as const } };
+  const { body } = await node.prepareTask({ jobId: "job", executionAttempt: 1, step: 0, deployId: "", heartbeatMs: 1_000, ...empty });
   return { node, output: new Response(body).arrayBuffer(), ended: Promise.all(work) };
 }
 
@@ -110,7 +110,7 @@ describe("a reducer that ends", () => {
       const { node, output } = await endingNode();
       await output;
       for (let tick = 0; tick < ticks; tick++) await Promise.resolve();
-      await node.sealReducer({ jobId: "job", executionAttempt: 1, step: 0 });
+      await node.sealInputs({ jobId: "job", executionAttempt: 1, step: 0 });
     }
   });
 });
@@ -128,19 +128,19 @@ describe("refused scan edges", () => {
     const holder = heldIngress(2);
     const stale = { jobId: "job", executionAttempt: 1, step: undefined, scanTaskId: 0, scanIndex: 0, partition: 0 };
     const { stream, seen } = edgeStream(1);
-    await assert.rejects(acceptScanEdgeOnNode(holder, { ...stale, stream }), /stale hash attempt job@1; have job@2/);
+    await assert.rejects(acceptEdgeOnNode(holder, { ...stale, stream }), /stale hash attempt job@1; have job@2/);
     assert.deepEqual([stream.locked, seen.cancelled], [false, false]);
     assert.throws(() => completeScanOnNode(holder, stale), /stale hash attempt/);
-    assert.throws(() => sealReducerOnNode(holder, stale), /stale hash attempt/);
+    assert.throws(() => sealInputsOnNode(holder, stale), /stale hash attempt/);
   });
 
   it("a duplicate edge fails with its stream left whole for the refusal", async () => {
     const holder = heldIngress(1);
     const params = { jobId: "job", executionAttempt: 1, step: undefined, scanTaskId: 0, scanIndex: 0, partition: 0 };
     const first = edgeStream(1);
-    void acceptScanEdgeOnNode(holder, { ...params, stream: first.stream });
+    void acceptEdgeOnNode(holder, { ...params, stream: first.stream });
     const second = edgeStream(2);
-    await assert.rejects(acceptScanEdgeOnNode(holder, { ...params, stream: second.stream }), /duplicate acceptScanEdge/);
+    await assert.rejects(acceptEdgeOnNode(holder, { ...params, stream: second.stream }), /duplicate acceptScanEdge/);
     assert.equal(second.seen.cancelled, false);
     assert.equal(second.stream.locked, false);
     refuseScanEdge(second.stream);
@@ -154,8 +154,8 @@ describe("refused scan edges", () => {
     const reducer = new WcolReducer(state as unknown as DurableObjectState, {} as never);
     const attempt = { jobId: "job", executionAttempt: 1 };
     const { stream, seen } = edgeStream(3);
-    const accepted = reducer.acceptScanEdge({ ...attempt, step: undefined, scanTaskId: 0, scanIndex: 0, partition: 0, stream });
-    await reducer.abortHashAttempt({ ...attempt, error: "another scan failed" });
+    const accepted = reducer.acceptEdge({ ...attempt, step: undefined, scanTaskId: 0, scanIndex: 0, partition: 0, stream });
+    await reducer.abortAttempt({ ...attempt, error: "another scan failed" });
     await assert.rejects(accepted, /attempt aborted: another scan failed/);
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.deepEqual(seen, { pulled: 3, cancelled: false });
@@ -167,12 +167,12 @@ describe("refused scan edges", () => {
     await ended;
     const attempt = { jobId: "job", executionAttempt: 1 };
     const sendEdge = (step: number) =>
-      node.acceptScanEdge({ ...attempt, step, scanTaskId: 0, scanIndex: 0, partition: 0, stream: edgeStream(1).stream });
+      node.acceptEdge({ ...attempt, step, scanTaskId: 0, scanIndex: 0, partition: 0, stream: edgeStream(1).stream });
     await assert.rejects(sendEdge(0), /not the active node session/);
     const early = sendEdge(1);
     const settled = early.then(() => "accepted", () => "refused");
     assert.equal(await Promise.race([settled, new Promise((resolve) => setTimeout(resolve, 20, "waiting"))]), "waiting");
-    await node.abortHashAttempt(attempt);
+    await node.abortAttempt(attempt);
     await assert.rejects(early, /aborted or superseded/);
   });
 });

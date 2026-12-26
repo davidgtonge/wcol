@@ -32,12 +32,12 @@ export type TaskParams = AttemptGraph & {
   trace?: boolean;
 };
 
-/** A hash scan: its edges go to `hashDestinations`, as input `hashScanIndex` of each. */
+/** A hash scan: its edges go to `destinations`, as input `scanIndex` of each. */
 export type RunTaskParams = TaskParams & {
   /** Where the tasks its edges reach run. */
   reducerRuntime: ReducerRuntime;
-  hashDestinations: HashScanDestination[];
-  hashScanIndex: number;
+  destinations: HashScanDestination[];
+  scanIndex: number;
 };
 
 export type ResidentKMeansLoadParams = TaskParams & {
@@ -87,8 +87,8 @@ export type RunConcatTaskParams = {
   outputBucket: string;
 };
 
-export type PrepareReducerParams = TaskParams & {
-  expectedScans: number;
+export type PrepareTaskParams = TaskParams & {
+  inputs: number;
   /** Container reducers start on this instance type; node reducers ignore it. */
   containerInstance?: ContainerInstance;
   /** Where the task's output goes. */
@@ -99,7 +99,7 @@ export type PrepareReducerParams = TaskParams & {
  * A prepared task's output: its RPC body, edges it sends as input `input` of the tasks they
  * reach, as a scan does (the body then only ends once they are taken), or Parquet objects it uploads (through the shard
  * export the plan puts after it, `exportProgram`, when set); the body then carries only the
- * receipt, `{ objects }`. A body that fails tells its reader nothing: `abortHashAttempt` does.
+ * receipt, `{ objects }`. A body that fails tells its reader nothing: `abortAttempt` does.
  */
 export type PreparedOutput =
   | { kind: "body" }
@@ -113,7 +113,7 @@ export type PreparedOutput =
       exportProgram?: Uint8Array;
     };
 
-export type AcceptScanEdgeParams = AttemptGraph & {
+export type AcceptEdgeParams = AttemptGraph & {
   scanTaskId: number;
   scanIndex: number;
   partition: number;
@@ -134,7 +134,7 @@ export type RunTaskHandle = {
   body: ReadableStream<Uint8Array>;
 };
 
-export type PrepareReducerHandle = {
+export type PrepareTaskHandle = {
   ready: true;
   invokedSlots: number[];
   body: ReadableStream<Uint8Array>;
@@ -153,13 +153,13 @@ export type GraphTaskNode = {
   releaseResidentKMeans(params: ResidentKMeansReleaseParams): Promise<void>;
   runParquetShardTask(params: RunParquetShardParams): Promise<{ objects: ExportObject[] }>;
   runConcatTask(params: RunConcatTaskParams): Promise<{ bytes: number }>;
-  prepareReducer(params: PrepareReducerParams): Promise<PrepareReducerHandle>;
-  acceptScanEdge(params: AcceptScanEdgeParams): Promise<{ accepted: true }>;
+  prepareTask(params: PrepareTaskParams): Promise<PrepareTaskHandle>;
+  acceptEdge(params: AcceptEdgeParams): Promise<{ accepted: true }>;
   completeScan(params: HashSessionParams): Promise<void>;
-  sealReducer(params: HashSessionParams): Promise<void>;
+  sealInputs(params: HashSessionParams): Promise<void>;
   /** Stop the attempt here. Answers with the first failure its tasks had here before this. */
-  abortHashAttempt(params: HashAttemptParams & { error?: string }): Promise<ErrorReceipt | undefined>;
-  /** Asked after `prepareReducer`, off the job's critical path. */
+  abortAttempt(params: HashAttemptParams & { error?: string }): Promise<ErrorReceipt | undefined>;
+  /** Asked after `prepareTask`, off the job's critical path. */
   placement(): Promise<ReducerPlacementFacts>;
 };
 
@@ -191,7 +191,7 @@ export type RunProgramOptions = {
   onFailure?: (error: unknown) => void;
   /**
    * Keep the object in memory until a diagnostic write lands. The task does not wait for it,
-   * and it does not hold the node (`PrepareReducerOnNodeOptions.waitUntil` does).
+   * and it does not hold the node (`PrepareTaskOnNodeOptions.waitUntil` does).
    */
   background: (write: Promise<unknown>) => void;
   inputLatch?: PoolInputLatch;
@@ -214,10 +214,10 @@ export type RunTaskOnNodeOptions = {
   hooks?: NodeRunHooks;
 };
 
-export type PrepareReducerOnNodeOptions = {
+export type PrepareTaskOnNodeOptions = {
   env: GraphTaskEnv;
   wasm: NodeWasm;
-  params: PrepareReducerParams;
+  params: PrepareTaskParams;
   holder: HashIngressHolder;
   durableObjectId: string;
   waitUntil: (promise: Promise<unknown>) => void;

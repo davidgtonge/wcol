@@ -10,14 +10,14 @@ import { createPoolInputLatch } from "../../../src/runtime/host/pool-streams.ts"
 import { EDGE_READ_AHEAD, portBytes } from "../../../src/runtime/host/port-budget.ts";
 import {
   releaseHashIngress,
-  type AcceptScanEdgeParams,
+  type AcceptEdgeParams,
   type HashAttemptParams,
   type HashIngressHolder,
   type HashSession,
   type PreparedOutput,
-  type PrepareReducerParams,
-  type PrepareReducerHandle,
-  type PrepareReducerOnNodeOptions,
+  type PrepareTaskParams,
+  type PrepareTaskHandle,
+  type PrepareTaskOnNodeOptions,
   type GraphTaskEnv,
   type RunProgramOptions,
 } from "./types.ts";
@@ -44,7 +44,7 @@ type OutputPorts = Pick<RunProgramOptions, "write" | "closePort" | "chunks">;
 /** Run a task whose output ports are edges, until the tasks they reach have taken all of them. */
 async function runIntoEdges(
   env: GraphTaskEnv,
-  params: PrepareReducerParams,
+  params: PrepareTaskParams,
   holder: HashIngressHolder,
   output: Extract<PreparedOutput, { kind: "edges" }>,
   run: (ports: OutputPorts, outputs: number) => Promise<unknown>,
@@ -81,10 +81,10 @@ async function runIntoEdges(
   }
 }
 
-export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions): Promise<PrepareReducerHandle> {
+export async function prepareTaskOnNode(options: PrepareTaskOnNodeOptions): Promise<PrepareTaskHandle> {
   const { env, params, holder, durableObjectId, waitUntil, background, hooks } = options;
   if (holder.session) requireSession(holder, params);
-  const latch = createPoolInputLatch(params.expectedScans);
+  const latch = createPoolInputLatch(params.inputs);
   const hostBytes = createHostBytes();
   holder.session = { jobId: params.jobId, executionAttempt: params.executionAttempt, latch, hostBytes };
   const task: StreamedTask = {
@@ -153,9 +153,9 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
  * the runtime then routes later accepts to a fresh instance, which has no
  * session and rejects them, while the original keeps running.
  */
-export async function acceptScanEdgeOnNode(
+export async function acceptEdgeOnNode(
   holder: HashIngressHolder,
-  params: AcceptScanEdgeParams,
+  params: AcceptEdgeParams,
 ): Promise<{ accepted: true }> {
   const { latch, hostBytes } = requireSession(holder, params);
   const relay = new TransformStream<Uint8Array, Uint8Array>(
@@ -205,11 +205,11 @@ export function completeScanOnNode(holder: HashIngressHolder, params: HashAttemp
   requireSession(holder, params).latch.complete(params.scanIndex);
 }
 
-export function sealReducerOnNode(holder: HashIngressHolder, params: HashAttemptParams): void {
+export function sealInputsOnNode(holder: HashIngressHolder, params: HashAttemptParams): void {
   requireSession(holder, params).latch.seal();
 }
 
-export function abortHashAttemptOnNode(holder: HashIngressHolder, params: HashAttemptParams & { error?: string }): void {
+export function abortAttemptOnNode(holder: HashIngressHolder, params: HashAttemptParams & { error?: string }): void {
   const session = holder.session;
   if (session && (session.jobId !== params.jobId || session.executionAttempt !== params.executionAttempt)) return;
   releaseHashIngress(holder, new WcolError("retryable", params.error ?? "hash attempt aborted"));

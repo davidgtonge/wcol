@@ -7,12 +7,12 @@ import { DurableObject } from "cloudflare:workers";
 import { coloOnce } from "../colo.ts";
 import { errorReceipt, WcolError, type ErrorReceipt } from "../../../src/runtime/error-class.ts";
 import {
-  abortHashAttemptOnNode,
-  acceptScanEdgeOnNode,
+  abortAttemptOnNode,
+  acceptEdgeOnNode,
   refuseScanEdge,
   completeScanOnNode,
-  prepareReducerOnNode,
-  sealReducerOnNode,
+  prepareTaskOnNode,
+  sealInputsOnNode,
 } from "./reducer.ts";
 import {
   endResidentSession,
@@ -51,12 +51,12 @@ import {
 } from "./session.ts";
 import {
   releaseHashIngress,
-  type AcceptScanEdgeParams,
+  type AcceptEdgeParams,
   type GraphTaskEnv,
   type HashAttemptParams,
   type HashIngressHolder,
   type HashSessionParams,
-  type PrepareReducerParams,
+  type PrepareTaskParams,
   type ReducerPlacementFacts,
   type RunConcatTaskParams,
   type RunParquetShardParams,
@@ -411,12 +411,12 @@ export class WcolNode extends DurableObject {
     }
   }
 
-  async prepareReducer(params: PrepareReducerParams) {
+  async prepareTask(params: PrepareTaskParams) {
     const { execution, ingress } = await this.claim(params);
     try {
       prepareNodeSession(this.sessionLease, this.nodeEnv, params);
       await this.arm(execution);
-      const handle = await prepareReducerOnNode({
+      const handle = await prepareTaskOnNode({
         env: this.nodeEnv,
         wasm: this.wasm,
         params,
@@ -434,14 +434,14 @@ export class WcolNode extends DurableObject {
       this.stateChanged();
       return handle;
     } catch (error) {
-      this.releaseOwned(execution.id, "prepareReducer failed");
+      this.releaseOwned(execution.id, "prepareTask failed");
       throw error;
     }
   }
 
-  async acceptScanEdge(params: AcceptScanEdgeParams) {
+  async acceptEdge(params: AcceptEdgeParams) {
     try {
-      return await this.withSession(params, (ingress) => acceptScanEdgeOnNode(ingress, params));
+      return await this.withSession(params, (ingress) => acceptEdgeOnNode(ingress, params));
     } catch (error) {
       refuseScanEdge(params.stream);
       throw error;
@@ -452,28 +452,28 @@ export class WcolNode extends DurableObject {
     return this.withSession(params, (ingress) => completeScanOnNode(ingress, params));
   }
 
-  async sealReducer(params: HashSessionParams) {
+  async sealInputs(params: HashSessionParams) {
     // Once every port has reached EOF the reducer finishes and releases before
     // the coordinator's seal arrives. Its result or failure is on the body
     // stream, so a late seal for that same graph has nothing left to do.
     const { hold } = this;
     if (hold.kind === "released" && hold.end.reason === "stream settled" && sameAttemptGraph(hold.end, params)) return;
-    sealReducerOnNode(this.requireActive(params).ingress, params);
+    sealInputsOnNode(this.requireActive(params).ingress, params);
   }
 
   async placement(): Promise<ReducerPlacementFacts> {
     return { colo: await coloOnce(), runtime: "node" };
   }
 
-  async abortHashAttempt(params: HashAttemptParams & { error?: string }): Promise<ErrorReceipt | undefined> {
+  async abortAttempt(params: HashAttemptParams & { error?: string }): Promise<ErrorReceipt | undefined> {
     noteAborted(this.aborted, params.jobId, params.executionAttempt);
     // Edges and claims waiting for this attempt fail now instead of at their timeout.
     this.stateChanged();
     const { hold } = this;
     if (hold.kind === "held") {
       if (!sameNodeAttempt(hold.execution, params)) return undefined;
-      abortHashAttemptOnNode(hold.ingress, params);
-      this.releaseOwned(hold.execution.id, "abortHashAttempt");
+      abortAttemptOnNode(hold.ingress, params);
+      this.releaseOwned(hold.execution.id, "abortAttempt");
     } else if (this.residentKMeans) await this.nodeState.storage.setAlarm(this.residentKMeans.expiresAt).catch(() => undefined);
     else await this.disarm();
     if (this.residentKMeans && residentOfAttempt(this.residentKMeans, params)) {
@@ -499,7 +499,7 @@ export class WcolNode extends DurableObject {
       await this.nodeState.storage.setAlarm(execution.expiresAt);
       return;
     }
-    abortHashAttemptOnNode(hold.ingress, {
+    abortAttemptOnNode(hold.ingress, {
       jobId: execution.jobId,
       executionAttempt: execution.executionAttempt,
       error: "hash attempt lease expired",

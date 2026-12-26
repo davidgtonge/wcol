@@ -117,7 +117,7 @@ pub fn subquery<'a>(
         return Ok(None);
     };
     let (mut query, written) = inline_in(found, &scope, answers).map_err(|err| match err {
-        PlanError::UnknownTable => PlanError::Unsupported(
+        PlanError::UnknownTable(_) => PlanError::Unsupported(
             "a subquery that names a table it does not read, as a correlated subquery does",
         ),
         err => err,

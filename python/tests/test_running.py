@@ -32,7 +32,7 @@ def fails(sql, code, message, table=TINY, **options):
 
 
 def test_a_failure_says_what_kind_it_is():
-    fails("SELECT nope FROM t", "WCOL_BAD_INPUT", "unknown column")
+    fails("SELECT nope FROM t", "WCOL_BAD_INPUT", 'unknown column "nope"')
     fails("SELECT FROM WHERE", "WCOL_REFUSED", ".")
     fails(COUNT, "WCOL_BAD_INPUT", r"^none\.parquet: ", table="none.parquet")
     fails(COUNT, "WCOL_BAD_INPUT", "not a Parquet file", table=ROOT / "README.md")

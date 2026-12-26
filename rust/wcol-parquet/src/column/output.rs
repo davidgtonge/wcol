@@ -49,12 +49,20 @@ pub(super) enum Values {
         /// Packed: row `r` is `strings[offsets[r]..offsets[r + 1]]`.
         /// Lent: `offsets[r]` is the start in the pinned page and `lengths[r]` is the size.
         offsets: Vec<u32>,
-        /// Bytes of the packed region in use. Unused when `lent`.
-        used: usize,
+        /// Lent rows' sizes: not read of packed rows.
         lengths: Vec<u32>,
-        /// Values are slices of the current page, not the packed string buffer.
-        lent: bool,
+        layout: Layout,
     },
+}
+
+/// Where a batch's byte arrays are. One room of offsets and lengths serves both, allocated
+/// when the scanner is built: a batch changes its layout without allocating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Layout {
+    /// In the column's string region, of which `used` bytes are taken.
+    Packed { used: usize },
+    /// In the current page, where the page holds them: nothing is copied.
+    Lent,
 }
 
 impl Output {
@@ -70,9 +78,8 @@ impl Output {
             Physical::Double => Values::Floats(FloatVec::F64(zeroed(rows)?)),
             Physical::ByteArray | Physical::FixedLenByteArray(_) => Values::Bytes {
                 offsets: zeroed(rows.saturating_add(1))?,
-                used: 0,
                 lengths: zeroed(rows)?,
-                lent: false,
+                layout: Layout::Packed { used: 0 },
             },
         };
         Ok(Self {
@@ -106,7 +113,8 @@ impl Output {
     pub fn packed_bytes(&self) -> usize {
         match self.values {
             Values::Bytes {
-                used, lent: false, ..
+                layout: Layout::Packed { used },
+                ..
             } => used,
             _ => 0,
         }
@@ -158,28 +166,24 @@ impl Output {
                 Values::Bytes {
                     offsets,
                     lengths,
-                    lent,
-                    ..
+                    layout,
                 },
-            ) => {
-                if *lent {
-                    WcolColumn::Utf8 {
-                        column,
-                        offsets: &offsets[..rows],
-                        lengths: Some(&lengths[..rows]),
-                        bytes: page.unwrap_or(&[]),
-                        nulls,
-                    }
-                } else {
-                    WcolColumn::Utf8 {
-                        column,
-                        offsets: &offsets[..=rows],
-                        lengths: None,
-                        bytes: &strings[..offsets[rows] as usize],
-                        nulls,
-                    }
-                }
-            }
+            ) => match layout {
+                Layout::Lent => WcolColumn::Utf8 {
+                    column,
+                    offsets: &offsets[..rows],
+                    lengths: Some(&lengths[..rows]),
+                    bytes: page.unwrap_or(&[]),
+                    nulls,
+                },
+                Layout::Packed { .. } => WcolColumn::Utf8 {
+                    column,
+                    offsets: &offsets[..=rows],
+                    lengths: None,
+                    bytes: &strings[..offsets[rows] as usize],
+                    nulls,
+                },
+            },
         }
     }
 
@@ -192,7 +196,13 @@ impl Output {
     pub(super) fn is_lent_bytes(&self) -> bool {
         matches!(
             (&self.mode, &self.values),
-            (Mode::Values, Values::Bytes { lent: true, .. })
+            (
+                Mode::Values,
+                Values::Bytes {
+                    layout: Layout::Lent,
+                    ..
+                }
+            )
         )
     }
 
@@ -217,8 +227,7 @@ impl Output {
         self.present[from..to].fill(0);
         if let Values::Bytes {
             offsets,
-            used,
-            lent: false,
+            layout: Layout::Packed { used },
             ..
         } = &mut self.values
         {
@@ -254,11 +263,10 @@ impl Output {
             Values::Bytes {
                 offsets,
                 lengths,
-                lent,
-                ..
+                layout,
             } => {
                 lengths[rows.clone()].fill(u32::MAX);
-                if *lent {
+                if *layout == Layout::Lent {
                     offsets[rows].fill(u32::MAX);
                 }
             }
@@ -289,23 +297,22 @@ impl Output {
                 Mode::Values,
                 Values::Bytes {
                     offsets,
-                    used,
                     lengths,
-                    lent,
+                    layout,
                 },
-            ) => {
-                if *lent {
+            ) => match layout {
+                Layout::Lent => {
                     // Every lent row is on the current page, which stays pinned until the
                     // output is empty: rows past the batch keep their starts in that page.
                     offsets.copy_within(row..rows, 0);
                     lengths.copy_within(row..rows, 0);
-                    *lent = kept > 0;
-                    *used = 0;
-                    if !*lent {
+                    if kept == 0 {
                         // Packed offsets start at 0; a lent start would be read as one.
+                        *layout = Layout::Packed { used: 0 };
                         offsets[0] = 0;
                     }
-                } else {
+                }
+                Layout::Packed { used } => {
                     let base = offsets[row];
                     for offset in &mut offsets[row..=rows] {
                         *offset -= base;
@@ -315,7 +322,7 @@ impl Output {
                     strings.copy_within(base as usize..*used, 0);
                     *used -= base as usize;
                 }
-            }
+            },
         }
         self.rows = kept;
     }
@@ -345,20 +352,18 @@ pub(super) fn value_bytes(values: &Values, filled: usize, read: usize) -> u64 {
         Values::Bytes {
             offsets,
             lengths,
-            lent,
-            ..
-        } => {
-            if *lent {
-                lengths
-                    .get(filled..filled + read)
-                    .map(|w| w.iter().map(|&n| u64::from(n)).sum())
-                    .unwrap_or(0)
-            } else {
+            layout,
+        } => match layout {
+            Layout::Lent => lengths
+                .get(filled..filled + read)
+                .map(|w| w.iter().map(|&n| u64::from(n)).sum())
+                .unwrap_or(0),
+            Layout::Packed { .. } => {
                 let start = u64::from(offsets.get(filled).copied().unwrap_or(0));
                 let end = u64::from(offsets.get(filled + read).copied().unwrap_or(0)).max(start);
                 end - start
             }
-        }
+        },
     }
 }
 

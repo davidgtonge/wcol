@@ -43,6 +43,11 @@ pub enum PlaceError {
     },
     Overflow,
     Unsupported(&'static str),
+    /// A logical plan that does not hold together (`check`): only the SQL planner
+    /// builds one, so the planner's own mistake.
+    Invariant(&'static str),
+    /// An aggregate with a column it does not take, or without the one it needs: the SQL
+    /// planner's mistake too.
     Aggregates(String),
     RangeSort(String),
     /// A range sort planned for what it does not take: the planner's own mistake.
@@ -82,6 +87,7 @@ impl fmt::Display for PlaceError {
             ),
             Self::Overflow => f.write_str("byte range overflows"),
             Self::Unsupported(what) => write!(f, "{what}"),
+            Self::Invariant(what) => write!(f, "{what}"),
             Self::Aggregates(what) => write!(f, "{what}"),
             Self::RangeSort(what) => write!(f, "range sort boundary planning failed: {what}"),
             Self::RangeSortInvariant(what) => {
@@ -101,6 +107,7 @@ impl std::error::Error for PlaceError {}
 pub enum BadConfig {
     /// The setting named is 0.
     Zero(&'static str),
+    NodesPastStreams,
     ReducersPastStreams,
 }
 
@@ -108,6 +115,7 @@ impl fmt::Display for BadConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Zero(what) => write!(f, "{what} must be positive"),
+            Self::NodesPastStreams => f.write_str("max_nodes exceeds per-node input stream limit"),
             Self::ReducersPastStreams => {
                 f.write_str("hash_aggregate.max_reducers exceeds the per-node input stream limit")
             }
@@ -213,13 +221,7 @@ pub fn lower_to_physical(
 ) -> Result<WcolPhysicalPlan, PlaceError> {
     check_placed(logical, nodes, config)?;
     // A computed column is sized from its inputs' statistics, as its expression maps them.
-    let with_computed;
-    let metadata = if logical.computed.is_empty() {
-        metadata
-    } else {
-        with_computed = metadata.with_computed(&logical.computed);
-        &with_computed
-    };
+    let metadata = &*metadata.with_computed(&logical.computed);
     // An export writes files, which only tasks do.
     let answer = match config.sink {
         Sink::Rows { .. } => metadata_answer(logical, metadata)?,

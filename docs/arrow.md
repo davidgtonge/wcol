@@ -1,7 +1,8 @@
 # WCOL in a Rust program, with Arrow in and out
 
 The `wcol` crate answers SQL inside your program, over Parquet and CSV files and over
-[Arrow](https://arrow.apache.org) tables you hold in memory, and hands the answers over as Arrow. It is native only, and new: its names may still change.
+[Arrow](https://arrow.apache.org) tables you hold in memory, and hands the answers over as Arrow. It
+is native only, and new: its names may still change.
 
 It is not on crates.io. The crate called `wcol` there is another project. Depend on the repository,
 at a commit of your choice, and leave its default features out: they are for the `wcol` command.
@@ -24,11 +25,12 @@ wcol = { git = "https://github.com/davidgtonge/wcol", rev = "...", default-featu
 **You do not need `wcol-arrow` to use Arrow.** `wcol` alone gives an answer as an
 `ArrowArrayStream`, the
 [C struct](https://arrow.apache.org/docs/format/CStreamInterface.html) that every version of every
-Arrow library reads. Add `wcol-arrow`, from the same repository and commit, if your program has version 60 of those crates already, or if you
-would rather write no `unsafe`. Neither way copies more than the other.
+Arrow library reads. Add `wcol-arrow`, from the same repository and commit, if your program has
+version 60 of those crates already, or if you would rather write no `unsafe`. Neither way copies
+more than the other.
 
-`wcol` with no feature has no procedural macro in it, nor C to compile, which is much of what makes Rust slow to
-build. `tests/architecture.test.ts` keeps it so.
+`wcol` with no feature has no procedural macro in it, nor C to compile, which is much of what makes
+Rust slow to build. `tests/architecture.test.ts` keeps it so.
 
 Your build settings apply, not the repository's. WCOL's own programs are built with
 `lto = "fat"` and `codegen-units = 1`, and on x86-64 with `-C target-cpu=x86-64-v3`, which are

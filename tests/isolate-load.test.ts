@@ -17,10 +17,10 @@ test("the host-byte ledger keeps per-owner and total peaks", () => {
 });
 
 test("tasks sharing an isolate are counted and summed until they leave", () => {
-  const leaveReducer = joinIsolate("reducer", 40, () => ({ wasmBytes: 30, hostBytes: 5 }));
+  const leaveReducer = joinIsolate("other", 40, () => ({ wasmBytes: 30, hostBytes: 5 }));
   const peak = createIsolatePeak();
   const leaveScan = joinIsolate("scan", 3, () => ({ wasmBytes: 70, hostBytes: 2 }));
-  assert.deepEqual(isolateLoad(), { tasks: 2, reducers: 1, scans: 1, wasmBytes: 100, hostBytes: 7 });
+  assert.deepEqual(isolateLoad(), { tasks: 2, others: 1, scans: 1, wasmBytes: 100, hostBytes: 7 });
   peak.observe();
   leaveScan();
   peak.observe();

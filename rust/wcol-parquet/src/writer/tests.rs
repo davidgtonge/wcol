@@ -294,6 +294,46 @@ fn a_failure_says_whether_the_writer_the_rows_or_the_engine_is_at_fault() {
         ),
         said(ErrorClass::Bug, "boolean value 2 is not 0 or 1")
     );
+    // A SUM that outgrew BIGINT comes as its exact text: the rows' own, and past what an
+    // INT64 column holds. Any other text for one is the planner's or a kernel's mistake.
+    // The batch's sums that fit come as text beside it, and are no failure.
+    let text = |text: &str| {
+        let (fits, ends) = ("-8000000000000000000", vec![0, 20, 20 + text.len() as u32]);
+        let mut batch = OwnedWcolBatch::empty();
+        batch.push_utf8_column(0, ends, [fits, text].concat().into(), vec![1, 1]);
+        batch.set_row_count(2).unwrap();
+        [batch]
+    };
+    for past in ["16000000000000000000", "-9223372036854775809"] {
+        let held = "a Parquet file, and a nested query, hold an integer SUM as BIGINT";
+        assert_eq!(
+            failure(column("s", true, PhysicalType::Int64), default, &text(past)),
+            said(
+                ErrorClass::Refused,
+                &format!("column s holds {past}, past BIGINT: {held}")
+            )
+        );
+    }
+    for other in ["", "-", "1.5", "sixteen"] {
+        assert_eq!(
+            failure(
+                column("s", true, PhysicalType::Int64),
+                default,
+                &text(other)
+            ),
+            said(
+                ErrorClass::Bug,
+                "column s of physical type INT64 cannot hold its batch's values"
+            )
+        );
+    }
+    assert_eq!(
+        failure(column("s", true, PhysicalType::Int32), default, &text("16")),
+        said(
+            ErrorClass::Bug,
+            "column s of physical type INT32 cannot hold its batch's values"
+        )
+    );
 }
 
 /// A shard export opens its sink when the reducer starts, long before its first row:
@@ -376,6 +416,26 @@ fn pages_at_their_largest_fit_the_room_made_for_them() {
             assert!(stored > least, "{stored} bytes of {least}");
         }
     }
+}
+
+/// A file ends once: ending it again writes nothing, and rows given after its footer, which
+/// would follow it in the file, are an error, the fault of whoever holds the sink.
+#[test]
+fn a_file_that_has_its_footer_takes_no_more_rows() {
+    let schema = vec![column("n", false, PhysicalType::Int64)];
+    let mut sink = ParquetEncode::open_typed(schema, ParquetEncodeConfig::default()).unwrap();
+    sink.push_rows(&ints(&[1], &[1])).unwrap();
+    sink.finish_file().unwrap();
+    let mut file = Vec::new();
+    sink.take_output(&mut file);
+    sink.finish_file().unwrap();
+    assert!(sink.take_pieces().is_empty());
+    let error = sink.push_rows(&ints(&[2], &[1])).unwrap_err();
+    assert_eq!(
+        (error.class(), error.as_str()),
+        (ErrorClass::Bug, "rows after the parquet file's footer")
+    );
+    assert!(sink.take_pieces().is_empty());
 }
 
 /// A deterministic generator for [`golden_batches`].

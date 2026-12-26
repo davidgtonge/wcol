@@ -58,7 +58,7 @@ pub fn dictionary_chunk(
         None => {
             let (mut end, mut bytes) = (from, DICT_HEADER);
             while end < total {
-                let entry = 4 + entries.bytes(end).unwrap_or_default().len();
+                let entry = 4 + entries.held_bytes(end)?.len();
                 if bytes + entry > max_payload {
                     break;
                 }
@@ -104,7 +104,7 @@ pub(crate) fn write_dictionary_chunk(
             out[DICT_TAG_AT] = DICT_PAYLOAD_BYTES;
             let mut at = DICT_HEADER;
             for index in entries {
-                let value = all.bytes(index).unwrap_or_default();
+                let value = all.held_bytes(index)?;
                 out[at..at + 4].copy_from_slice(&(value.len() as u32).to_le_bytes());
                 out[at + 4..at + 4 + value.len()].copy_from_slice(value);
                 at += 4 + value.len();
@@ -242,21 +242,19 @@ fn decode_byte_entries(payload: &[u8], count: usize) -> WcolResult<DictEntries> 
     }
     let mut ends = Vec::with_capacity(count);
     let mut bytes = Vec::new();
-    let mut at = 0usize;
+    let mut rest = payload;
     for _ in 0..count {
-        if payload.len() - at < 4 {
+        let entry = rest
+            .split_first_chunk()
+            .and_then(|(len, after)| after.split_at_checked(u32::from_le_bytes(*len) as usize));
+        let Some((entry, after)) = entry else {
             return Err(WcolError::from("truncated dictionary string"));
-        }
-        let len = u32::from_le_bytes(payload[at..at + 4].try_into().unwrap()) as usize;
-        at += 4;
-        if payload.len() - at < len {
-            return Err(WcolError::from("truncated dictionary string"));
-        }
-        bytes.extend_from_slice(&payload[at..at + len]);
-        at += len;
+        };
+        bytes.extend_from_slice(entry);
+        rest = after;
         ends.push(u32::try_from(bytes.len()).map_err(|_| "dictionary too large")?);
     }
-    if at != payload.len() {
+    if !rest.is_empty() {
         return Err(WcolError::from("dictionary payload has trailing bytes"));
     }
     Ok(DictEntries::Bytes {
@@ -416,5 +414,20 @@ mod dictionary_frame_tests {
             "{}",
             err
         );
+    }
+
+    #[test]
+    fn a_chunk_of_entries_whose_ends_pass_their_bytes_is_an_error() {
+        let dict = DictionaryValues {
+            scope: 0,
+            column: 0,
+            entries: DictEntries::Bytes {
+                ends: std::sync::Arc::new(vec![9]),
+                bytes: std::sync::Arc::new(b"abc".to_vec()),
+            },
+        };
+        let error = dictionary_chunk(&dict, 0, crate::wcs::WCS_MAX_PAYLOAD).unwrap_err();
+        assert_eq!(error.class(), ErrorClass::Bug);
+        assert_eq!(error.as_str(), "dictionary entry 0 lies outside its bytes");
     }
 }

@@ -279,7 +279,7 @@ struct Common {
     /// sent; else no bound.
     owed: usize,
     /// The group the partitions of one group's pairs fold into, one after another
-    /// ([`spill::Folds::carried`]). Empty unless rows are pairs.
+    /// ([`spill::Folds`]). Empty unless rows are pairs.
     folded: Group,
     ws: Workspace,
     meter: Meter,
@@ -397,10 +397,7 @@ struct PendingFrame {
 /// to do: the operation [`Reducer::op`], or input. [`machine`] has the moves between them.
 enum Phase {
     /// Taking the streams' rows into the table.
-    Receiving {
-        from: Receiving,
-        parts: spill::Parts,
-    },
+    Receiving(Receiving),
     /// Taking a partition's rows, spilled before, into the table. It waits whenever a step
     /// returns.
     Rebuilding {
@@ -535,9 +532,8 @@ enum Then {
     /// Rebuild the next partition: the source's pairs, all taken, found no room to fold in, and
     /// each partition of them folds fewer.
     Refold { widen: Option<Widen> },
-    /// Rebuild the next partition: the spill took the last of the source's groups, whose pairs
-    /// fold so.
-    Finish(spill::Folds),
+    /// Rebuild the next partition: the spill took the last of the source's groups.
+    Finish,
 }
 
 impl Then {
@@ -546,7 +542,7 @@ impl Then {
             Then::Receive { widen, .. } | Then::Rebuild { widen, .. } | Then::Refold { widen } => {
                 widen
             }
-            Then::Finish(_) => None,
+            Then::Finish => None,
         }
     }
 }
@@ -660,7 +656,6 @@ impl Reducer {
             written: filled(config.written().row_words(), 0)?,
             top: filled(dims.rank.map_or(0, |rank| rank.keep), 0)?,
         };
-        let parts = spill::Parts::Unwritten(spill::receiving(s));
         let common = Common {
             input: Input {
                 streams: streams.into_boxed_slice(),
@@ -681,13 +676,10 @@ impl Reducer {
         };
         Ok(Self {
             common,
-            phase: Phase::Receiving {
-                from: Receiving {
-                    at: At::Between,
-                    intake: bypass::Intake::FIRST,
-                },
-                parts,
-            },
+            phase: Phase::Receiving(Receiving {
+                at: At::Between,
+                intake: bypass::Intake::FIRST,
+            }),
             op: Op(1),
         })
     }

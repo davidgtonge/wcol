@@ -68,7 +68,7 @@ fn rest(r: &Reducer) -> Rest {
         Grown::Widen(_) => Wait::Width,
     };
     match &r.phase {
-        Phase::Receiving { from, .. } => Rest::Receiving(match &from.at {
+        Phase::Receiving(from) => Rest::Receiving(match &from.at {
             At::Between => Wait::Input,
             At::Growing(_, growth) => of(growth),
             At::Applying(_) => panic!("stopped between two rows"),
@@ -88,7 +88,7 @@ fn rest(r: &Reducer) -> Rest {
                 Then::Receive { .. } => Rest::ToReceive(wait),
                 Then::Rebuild { .. } => Rest::ToRebuild(wait),
                 Then::Refold { .. } => Rest::ToRefold(wait),
-                Then::Finish(_) => Rest::ToFinish(wait),
+                Then::Finish => Rest::ToFinish(wait),
             }
         }
         Phase::Folding { growth, .. } => Rest::Folding(of(growth)),

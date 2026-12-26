@@ -4,12 +4,20 @@
 
 use super::fuse::{conjunction, conjuncts};
 use super::lower::same_name;
-use super::unnest::{derived, keep_names, source_name};
-use super::walk::{children, exprs, exprs_mut, visit_mut};
-use super::{Expr, Ident, Join, Joined, Names, PlanError, Query, SelectItem, Source, Written};
+use super::unnest::{derived, keep_names, reads, source_name};
+use super::walk::{children, exprs, exprs_mut, nested, visit_mut};
+use super::{
+    Expr, Ident, Join, JoinKind, Joined, Names, PlanError, Query, SelectItem, Source, Written,
+};
+use wcol_predicate::CmpOp;
 
-/// `query`'s FROM, where it is a JOIN of a JOIN, with that side a nested query `#j`, its columns
-/// `#j0`, `#j1`... in `names`: each column of its tables that `query` reads. A conjunct of the
+/// Why a JOIN is refused that no hash join runs.
+pub(crate) const UNEQUATED: &str =
+    "a JOIN but on an equality of a column of each side, or a CROSS JOIN \
+                                    but with one, or with a query of one row";
+
+/// `query`'s FROM, where it is a JOIN of a JOIN, or of two, with each such side a nested query, of
+/// each column of its tables that `query` reads, all named by `names`, as `#j0`. A conjunct of the
 /// WHERE that reads those tables alone goes into it, unless the outer JOIN keeps rows with that
 /// side's columns NULL.
 ///
@@ -54,7 +62,7 @@ pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result
         .partition(|conjunct| !kind.pads()[at] && reads_only(conjunct, &inner));
     *where_ = conjunction(rest);
 
-    let nested = names.add("#j".into());
+    let nested = names.fresh("#j");
     let aliases: Vec<_> = select.iter().filter_map(|item| item.alias).collect();
     let aliased = |expr: &Expr<'a>| matches!(expr, Expr::Ident(name) if named(*name, &aliases));
     keep_names(select, names);
@@ -75,7 +83,46 @@ pub(super) fn nest_join<'a>(query: &mut Written<'a>, names: &'a Names) -> Result
     (apart.select, apart.where_) = (columns, conjunction(own));
     nest_join(&mut apart, names)?;
     (side.source, side.alias) = (derived(apart), Some(nested));
-    Ok(())
+    // The other side may be a JOIN too.
+    nest_join(query, names)
+}
+
+/// Refuses a JOIN of a JOIN's rows, in `query` or a query in it, on no equality of its two sides:
+/// no hash join runs it, which planning it finds once steps wrote those rows. A name without a
+/// table may be of either side, and a `<>` negated is an equality.
+pub(super) fn check_equated<'a>(query: &Written<'a>) -> Result<(), PlanError> {
+    if let Source::Join(join) = &query.from.source {
+        let sides = [&join.left, &join.right];
+        let joins = |side: &Joined<'a>| match &side.source {
+            Source::Nested { query, .. } => matches!(query.from.source, Source::Join(_)),
+            _ => false,
+        };
+        let equality = |expr: &Expr<'a>| {
+            let equates = matches!(
+                expr,
+                Expr::NotDistinct { .. }
+                    | Expr::In { .. }
+                    | Expr::Compare {
+                        op: CmpOp::Eq | CmpOp::NotEq,
+                        ..
+                    }
+            );
+            let of = |side: &Joined<'a>| {
+                reads(expr, &|expr| match expr {
+                    Expr::Ident(_) => true,
+                    Expr::Qualified { table, .. } => named(*table, &tables(side)),
+                    _ => false,
+                })
+            };
+            equates && sides.into_iter().all(of)
+        };
+        let wheres = (query.where_.iter()).filter(|_| join.kind == JoinKind::Inner);
+        let mut on = join.on.iter().chain(wheres);
+        if sides.into_iter().any(joins) && !on.any(|on| reads(on, &equality)) {
+            return Err(PlanError::Unsupported(UNEQUATED));
+        }
+    }
+    nested(query).into_iter().try_for_each(check_equated)
 }
 
 /// `query`, where it reads a JOIN and a subquery in it reads the JOIN's tables, or is an EXISTS,
@@ -101,7 +148,7 @@ pub(super) fn rows_apart<'a>(query: &mut Written<'a>, names: &'a Names) -> Resul
     let source = std::mem::replace(&mut query.from.source, Source::OneRow);
 
     // A query in this one may nest its own rows so, and read these.
-    let nested = names.add(format!("#a{}", names.len()));
+    let nested = names.fresh("#a");
     let aliases: Vec<_> = query.select.iter().filter_map(|item| item.alias).collect();
     let aliased = |expr: &Expr<'a>| matches!(expr, Expr::Ident(name) if named(*name, &aliases));
     keep_names(&mut query.select, names);
@@ -143,7 +190,7 @@ fn names_one(expr: &Expr<'_>, tables: &[Ident<'_>]) -> bool {
 }
 
 /// The columns of `tables` that `exprs` read, and the subqueries in them, each read as a column
-/// `#j0`, `#j1`... in `names` of a query `nested` instead: the items it selects.
+/// that `names` names, as `#j0`, of a query `nested` instead: the items it selects.
 fn read_of<'e, 'a: 'e>(
     exprs: impl Iterator<Item = &'e mut Expr<'a>>,
     tables: &[Ident<'a>],
@@ -215,7 +262,7 @@ impl<'a> Read<'a> {
     fn column(&mut self, expr: &Expr<'a>) -> Ident<'a> {
         let read = self.columns.iter().find(|item| item.expr == *expr);
         read.and_then(|item| item.alias).unwrap_or_else(|| {
-            let name = self.names.add(format!("#j{}", self.columns.len()));
+            let name = self.names.fresh("#j");
             self.columns.push(SelectItem {
                 expr: expr.clone(),
                 alias: Some(name),

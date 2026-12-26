@@ -73,6 +73,8 @@ wcol-exec/src/
 
 **`wcol-arrow`** takes record batches of the `arrow` crates as tables and gives answers as them ([arrow.md](arrow.md)), over that interface. It is a crate of its own so that `wcol` depends on none of Arrow's, whose major versions come often.
 
+**`wcol-datafusion`** makes a WCOL query a table of DataFusion's ([datafusion.md](datafusion.md)), over `wcol-arrow`. It is a workspace of its own, `rust/wcol-datafusion/`, with its own lock file and toolchain: DataFusion needs a newer Rust than the rest is built with, and its many crates would slow every build here.
+
 **`wcol-node-wasm`** and **`wcol-coordinator-wasm`** are the two Wasm builds. Each only chooses which of `wcol-exec`'s exports to keep; the coordinator's adds the planner. The TypeScript hosts in `src/` and `cloudflare/` load them.
 
 **`wcol-reducer-server`** serves one reducer over HTTP, for a Cloudflare Container. It runs the reducer on `wcol-host` and has no reduction, scheduling or spill logic of its own.

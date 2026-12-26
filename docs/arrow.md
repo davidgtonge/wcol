@@ -110,7 +110,8 @@ However you ask:
 
   Of an `ArrowError::ExternalError(why)`, `why.downcast_ref::<wcol::WcolError>()` is the error.
 
-Python has [a package](python.md) of its own.
+Python has [a package](python.md) of its own, and a program that uses DataFusion
+[a crate](datafusion.md).
 
 ## Query your own record batches
 

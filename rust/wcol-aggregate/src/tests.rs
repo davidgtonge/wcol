@@ -1,6 +1,6 @@
 use super::*;
 use crate::agg::Agg;
-use crate::grow::{ask_to_grow, give_back, most, next_size, old_buffer, refused};
+use crate::grow::{give_back, growth, most, next_size, old_buffer, refused};
 use crate::stream::MAX_FRAME;
 use crate::table::TableSize;
 use crate::testutil::spec;
@@ -121,13 +121,10 @@ fn a_key_arena_that_cannot_double_grows_to_the_largest_it_can() {
         block_memory: 8 * key_bytes,
         limit: Limit::default(),
     };
-    let mut r = Reducer::new(config).unwrap();
+    let r = Reducer::new(config).unwrap();
     assert_eq!(r.resident.table.capacity(Part::Keys), key_bytes);
-    ask_to_grow(&mut r, Part::Keys).unwrap();
-    let Some((_, Io::Grow { growth, .. })) = r.pending else {
-        panic!("no growth");
-    };
-    let Growth::Table { part, to } = growth else {
+    let grown = growth(&r, Work::Fill { target: None }, Part::Keys).unwrap();
+    let Some(Grown::Table { part, to }) = grown.map(|growth| growth.of) else {
         panic!("not the table's growth");
     };
     assert!(matches!(part, Part::Keys));

@@ -262,6 +262,8 @@ pub enum Next {
 /// What `unread`, `place` bytes into its segment, starts with: `more` when the segment has bytes
 /// not yet read, `room` the most bytes a block takes. An LZ4 block is decoded into `decoded`,
 /// `room` bytes.
+// Out of the step machine, whose moves it would leave short of registers.
+#[inline(never)]
 pub fn next(
     unread: &[u8],
     place: u64,

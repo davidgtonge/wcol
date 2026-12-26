@@ -13,8 +13,6 @@ pub(crate) struct Blocks {
     kept: Vec<Kept>,
     held: usize,
     pub(crate) granted: usize,
-    /// The host refused bytes for the run being written: the rest of it goes to the host.
-    pub(crate) refused: bool,
 }
 
 /// A block kept in memory, and where it lies in its run.
@@ -39,20 +37,20 @@ pub(crate) fn block_budget(config: &Config, taken: usize) -> usize {
     config.block_memory.saturating_sub(taken)
 }
 
-/// Where a run's next block goes, beside a table that may hold `held`: memory, while the bytes
+/// Where `run`'s next block goes, beside a table that may hold `held`: memory, while the bytes
 /// granted hold a spill block more and the list's room for it ([`list_bytes`]); short of them,
 /// ask the host for twice what it granted, as the table grows, up to what [`block_budget`]
 /// leaves past the table; past that, or refused, the host. Nothing a spill does frees a kept
 /// block, and a refusal holds for the rest of the run, so once a block goes to the host the rest
 /// of its run does: the host holds a suffix of each run.
-pub(super) fn place(setup: &Setup, held: usize, b: &Blocks) -> Place {
+pub(super) fn place(setup: &Setup, held: usize, b: &Blocks, run: Run) -> Place {
     let most = block_budget(&setup.config, held.saturating_sub(setup.dims.most_held));
     let io = setup.config.io_bytes;
     let need = b
         .held
         .saturating_add(io)
         .saturating_add(list_bytes(&b.kept));
-    if b.refused || need > most {
+    if run.refused || need > most {
         return Place::Host;
     }
     match need <= b.granted {

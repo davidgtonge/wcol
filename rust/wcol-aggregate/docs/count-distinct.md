@@ -158,7 +158,7 @@ the final sinks.
    groups do: HAVING, the owed cut and `rank::cut_table`, then frames read where they lie. A
    pair spilled into two runs still counts once: the fold happens only once a partition's
    rebuild has met every copy of a key, as before. One group's pairs split by key over several
-   partitions (`Fold::Continues`) fold into `ws.folded` and go back into the table at the last.
+   partitions (`Fold::Continues`) fold into `Reducer::folded` and go back into the table at the last.
 
    What this needs is known before folding: a count or sum column as wide as all its pairs'
    values add up to, a COUNT(DISTINCT)'s count as wide as the pairs, and arena room for the

@@ -5,12 +5,12 @@ use crate::agg::AggError;
 use crate::budget::{growth_bytes, held};
 use crate::checked::{filled, lengthen, mul};
 use crate::columns::Widen;
-use crate::machine::{issue, resume};
 use crate::schema::Schema;
 use crate::spill::Blocks;
 use crate::table::{self, GroupTable, Part, TableSize};
 use crate::{
-    pack, spill, Charge, Config, ConfigError, Error, Growth, Io, Meter, Reducer, Resident, Setup,
+    pack, spill, Charge, Config, ConfigError, Error, Grown, Growth, Meter, Phase, Reducer,
+    Resident, Setup, Source, Work,
 };
 
 /// What [`Reducer::new`]'s table holds: [`Config::start_groups`], and the same share of the
@@ -78,25 +78,35 @@ pub(super) fn next_size(part: Part, have: usize, most: usize) -> usize {
 /// A part past the config's size counts the others at least at theirs: it grows into room past
 /// the whole table at the config's size, never into room the others have yet to take, so a
 /// table that grew and one opened at full size grow alike.
-pub(crate) fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
-    let (have, most) = (r.resident.table.capacity(part), most(&r.setup.config, part));
+pub(crate) fn ask_to_grow(r: &mut Reducer, work: Work, part: Part) -> Result<Phase, Error> {
+    match growth(r, work, part)? {
+        growth @ Some(_) => Ok(work.phase(growth)),
+        None => {
+            *r.meter.stats.spill.at_size.of(part) += 1;
+            spill::no_room(r, work, part)
+        }
+    }
+}
+
+/// What to ask the host for to grow the table's `part`; none when it cannot grow
+/// ([`ask_to_grow`]).
+pub(crate) fn growth(r: &Reducer, work: Work, part: Part) -> Result<Option<Growth>, Error> {
+    const SIZE: Error = Error::Internal("a growth's size");
+    let (config, table) = (&r.setup.config, &r.resident.table);
+    let (have, most) = (table.capacity(part), most(config, part));
     let past = have >= most
-        && match r.rebuild {
-            Some(_) => true,
-            None => receiving_room(r) > r.setup.dims.most_held,
+        && match r.source {
+            Source::Partition(_) => true,
+            Source::Streams(_) => receiving_room(&r.setup, work) > r.setup.dims.most_held,
         };
     let to = match past {
         true => have.saturating_mul(2),
         false => next_size(part, have, most),
     };
-    let (t, packing) = (&r.resident.table, r.setup.config.schema.packing());
-    let temporary = old_buffer(part, have, t.states().largest(), packing)
-        .map_err(|_| Error::Internal("a growth's size"))?;
-    let room = table_room(r, temporary)?;
-    let size = |to| {
-        held_at(&r.setup.config, &r.resident.table, part, to, past)
-            .map_err(|_| Error::Internal("a growth's size"))
-    };
+    let column = table.states().largest();
+    let temporary = old_buffer(part, have, column, config.schema.packing()).map_err(|_| SIZE)?;
+    let room = table_room(r, work, temporary)?;
+    let size = |to| held_at(config, table, part, to, past).map_err(|_| SIZE);
     // A size the table cannot represent, past the most groups or arena bytes it indexes, does
     // not fit: the table spills there rather than fail.
     let fits = |to| Ok::<_, Error>(size(to).is_ok_and(|held| held <= room));
@@ -105,18 +115,20 @@ pub(crate) fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
         // rate its groups have filled the table: a growth that holds less only takes what kept
         // blocks free, which the split then writes to the host instead. A receiving table has
         // no partition to project: this holds its size against its room.
-        (true, _) if spill::projected(r.rebuild.as_ref(), size(have)?) > room => have,
+        (true, _) if spill::projected(&r.source, size(have)?) > room => have,
         (_, true) => to,
         // The table at `have` fits.
         (_, false) => largest(have, to, fits)?,
     };
     if to <= have {
-        *r.meter.stats.spill.at_size.of(part) += 1;
-        return spill::no_room(r, part, resume(r.phase));
+        return Ok(None);
     }
-    let need = size(to)?;
-    ask_for_table(r, Growth::Table { part, to }, need, temporary);
-    Ok(())
+    Ok(Some(funded(
+        r,
+        Grown::Table { part, to },
+        size(to)?,
+        temporary,
+    )))
 }
 
 /// The most bytes the table and its order may hold while a growth holds `temporary` bytes of
@@ -125,15 +137,16 @@ pub(crate) fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
 /// in memory leave ([`spill::block_budget`]): the blocks it reads free theirs. A growth's old
 /// buffer past [`growth_bytes`] comes out of that room too, so the table, its move and the
 /// blocks stay within [`Reducer::bytes_for`]; a split is left for when they do not fit.
-fn table_room(r: &Reducer, temporary: usize) -> Result<usize, Error> {
-    let room = match r.rebuild {
-        Some(_) => {
-            r.setup.dims.most_held
-                + spill::block_budget(&r.setup.config, spill::blocks_bytes(&r.spills.blocks))
+fn table_room(r: &Reducer, work: Work, temporary: usize) -> Result<usize, Error> {
+    let config = &r.setup.config;
+    let room = match r.source {
+        Source::Partition(_) => {
+            let blocks = spill::blocks_bytes(&r.spills.blocks);
+            r.setup.dims.most_held + spill::block_budget(config, blocks)
         }
-        None => receiving_room(r),
+        Source::Streams(_) => receiving_room(&r.setup, work),
     };
-    let growth = growth_bytes(&r.setup.config).map_err(|_| Error::Internal("a growth's size"))?;
+    let growth = growth_bytes(config).map_err(|_| Error::Internal("a growth's size"))?;
     Ok(room.saturating_sub(temporary.saturating_sub(growth)))
 }
 
@@ -143,34 +156,34 @@ fn table_room(r: &Reducer, temporary: usize) -> Result<usize, Error> {
 /// never spills, and one whose groups do not still keeps its first spill in memory, as a spill
 /// writes fewer bytes than the table holds; that spill gives back what the table held past
 /// that size ([`give_back`]).
-fn receiving_room(r: &Reducer) -> usize {
-    let most = r.setup.dims.most_held;
-    match r.target {
-        None => most.max(most.saturating_add(r.setup.config.block_memory) / 2),
-        Some(_) => most,
+fn receiving_room(setup: &Setup, work: Work) -> usize {
+    let most = setup.dims.most_held;
+    match work {
+        Work::Fill { target: Some(_) } => most,
+        // Only a table that never spilled folds: one that did outputs its partitions.
+        Work::Fill { target: None } | Work::Fold => {
+            most.max(most.saturating_add(setup.config.block_memory) / 2)
+        }
     }
 }
 
-/// Ask for the bytes the table needs to hold `need` for `growth`, while it holds `temporary`
-/// bytes of old buffer: in a rebuild, first those the host granted for blocks and they no
-/// longer hold, and the rest from the host. Taking the blocks' unused bytes keeps what the
-/// host granted within [`Reducer::bytes_for`], however often a rebuild grows.
-fn ask_for_table(r: &mut Reducer, growth: Growth, need: usize, temporary: usize) {
+/// The growth `of` the table, to hold `need` and meanwhile `temporary` bytes of old buffer, and
+/// where its bytes come from: in a rebuild, first those the host granted for blocks and
+/// they no longer hold, and the rest from the host. Taking the blocks' unused bytes keeps what
+/// the host granted within [`Reducer::bytes_for`], however often a rebuild grows.
+fn funded(r: &Reducer, of: Grown, need: usize, temporary: usize) -> Growth {
     let more = need.saturating_sub(r.resident.held);
-    let unused = match r.rebuild {
-        Some(_) => spill::unused_grant(&r.spills.blocks),
-        None => 0,
+    let unused = match r.source {
+        Source::Partition(_) => spill::unused_grant(&r.spills.blocks),
+        Source::Streams(_) => 0,
     };
     let from_blocks = more.min(unused);
-    issue(
-        r,
-        Io::Grow {
-            growth,
-            extra: more - from_blocks,
-            from_blocks,
-            temporary,
-        },
-    );
+    Growth {
+        of,
+        extra: more - from_blocks,
+        from_blocks,
+        temporary,
+    }
 }
 
 /// The bytes `table` and its order hold with the table's `part` at `to`, the rest as it is,
@@ -204,23 +217,19 @@ fn held_at(
 /// until its hash ran out.
 ///
 /// [`Consumed::Narrow`]: crate::table::Consumed::Narrow
-pub(crate) fn ask_to_widen(r: &mut Reducer, w: Widen) -> Result<(), Error> {
-    if r.resident.table.is_empty() {
-        return refit(&r.setup, &mut r.resident, &mut r.meter, w);
+pub(crate) fn ask_to_widen(r: &mut Reducer, work: Work, w: Widen) -> Result<Phase, Error> {
+    let table = &r.resident.table;
+    if table.is_empty() {
+        refit(&r.setup, &mut r.resident, &mut r.meter, w)?;
+        return Ok(work.phase(None));
     }
-    let need = widened_held(
-        &r.setup.config,
-        &r.resident.table,
-        w,
-        r.resident.table.capacity(Part::Groups),
-    )?;
-    let temporary = r.resident.table.states().column_bytes(w.column);
-    if need > table_room(r, temporary)? {
+    let need = widened_held(&r.setup.config, table, w, table.capacity(Part::Groups))?;
+    let temporary = table.states().column_bytes(w.column);
+    if need > table_room(r, work, temporary)? {
         r.meter.stats.spill.at_size.widen += 1;
-        return spill::start_spill(r, resume(r.phase), Some(w));
+        return spill::spill_for(r, work, Some(w));
     }
-    ask_for_table(r, Growth::Widen(w), need, temporary);
-    Ok(())
+    Ok(work.phase(Some(funded(r, Grown::Widen(w), need, temporary))))
 }
 
 /// The bytes the table `t` and its order hold once `w` widens its column, with room for
@@ -351,8 +360,23 @@ fn largest(
     Ok(fit)
 }
 
+/// The host granted `growth`: grow the table.
+pub(crate) fn grown(
+    resident: &mut Resident,
+    blocks: &mut Blocks,
+    meter: &mut Meter,
+    growth: Growth,
+) -> Result<(), Error> {
+    blocks.granted -= growth.from_blocks;
+    resident.held += growth.extra + growth.from_blocks;
+    match growth.of {
+        Grown::Table { part, to } => grow(resident, meter, part, to),
+        Grown::Widen(w) => widen(&mut resident.table, meter, w),
+    }
+}
+
 /// Widen a column of the table's states, as the host granted or an empty table refits.
-pub(super) fn widen(table: &mut GroupTable, meter: &mut Meter, w: Widen) -> Result<(), Error> {
+fn widen(table: &mut GroupTable, meter: &mut Meter, w: Widen) -> Result<(), Error> {
     meter.charge(Charge::Grow);
     let t0 = table::grow_tick();
     table::widen(table, w).map_err(refused)?;
@@ -381,12 +405,7 @@ pub(super) fn old_buffer(
 
 /// Grow the table's `part` to `to`, as the host granted, with its order, which holds
 /// [`spill::ORDER_WORDS`] words a group.
-pub(super) fn grow(
-    resident: &mut Resident,
-    meter: &mut Meter,
-    part: Part,
-    to: usize,
-) -> Result<(), Error> {
+fn grow(resident: &mut Resident, meter: &mut Meter, part: Part, to: usize) -> Result<(), Error> {
     meter.charge(Charge::Grow);
     let stats = &mut meter.stats;
     // `order` first: longer than the table needs is harmless, so a refusal at either leaves

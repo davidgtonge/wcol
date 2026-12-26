@@ -8,11 +8,11 @@ These apply to `rust/wcol-aggregate` on top of the repository's `AGENTS.md`.
 - **Centralize ownership, decentralize computation.** State has one clear owner (`Reducer`). Functions operate on narrowly borrowed portions of that state.
 - **Separate state from behaviour.** Prefer plain structs, enums and functions over stateful objects.
 - **Make state explicit.** Keep configuration (`Config`), authoritative state, derived state (`Dims`, the table index) and workspace (`Workspace`) apart. Avoid hidden mutable state.
-- **Make invalid states unrepresentable.** Use enums for mutually exclusive lifecycle phases (`Phase`, `Sink`, `AfterSeal`) rather than combinations of flags and optional fields.
+- **Make invalid states unrepresentable.** Use enums for mutually exclusive lifecycle phases (`Phase`, `Source`, `Carry`) rather than combinations of flags and optional fields.
 - **Write allocation-free kernels.** Accept borrowed inputs and caller-provided output and scratch buffers. Allocate only at provisioning boundaries (`Reducer::new`, growing a full part of the table, the first spill), never in a kernel or a hot loop.
 - **Reuse memory.** Prefer bounded, contiguous buffers. Make capacity, valid lengths and data lifetimes explicit.
 - **Use Sans-I/O.** Keep computation independent of networking, storage, clocks and async runtimes. External effects are `Action`s; their results come back as `Event`s.
-- **Make progress explicit.** Long-running work must suspend and resume without losing or duplicating work. Exactly one operation is pending at a time; stale and duplicate completions are ignored.
+- **Make progress explicit.** Long-running work must suspend and resume without losing or duplicating work. Exactly one operation is pending at a time, held by the phase that waits for it, and only `machine::advance` moves to another phase; stale and duplicate completions are ignored.
 - **Separate orchestration from computation.** State machines (`machine.rs`, `spill.rs`) coordinate; kernels (`agg`, `table`, `frame`, `stream`) compute. Use ordinary function calls for internal operations.
 - **Keep concurrency local.** Prefer parallel kernels on disjoint memory over shared mutable state.
 - **Avoid speculative abstractions.** Introduce traits, generics and wrappers only when they solve a concrete problem.

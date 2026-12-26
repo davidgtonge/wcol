@@ -10,6 +10,7 @@ use regex_automata::{Input, PatternID};
 use regex_syntax::hir::{Dot, ErrorKind, Hir, HirKind, Look, Repetition};
 
 use super::plan::{plan_bytes, Plan};
+use wcol_data::error::WcolError;
 
 /// The most a pattern compiles to, as `regex-automata` counts it while it builds the NFA: its
 /// states, each at least 16 bytes on any target, and their transitions. So a pattern has at
@@ -36,6 +37,54 @@ pub const REGEX_BYTES: usize = 2 * PATTERN_BYTES
     + 3 * (VISITED_BYTES + 8 * VISITED_BYTES * 16)
     + plan_bytes(PATTERN_BYTES / 16);
 
+/// Why a pattern, or a rewrite of its match, is not one a scan runs. The planner refuses a query
+/// by it, so a task that meets one was sent a plan that should not exist: the planner's bug.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegexError {
+    /// Not a regular expression, which DuckDB refuses too ([`parses`]).
+    NotARegex { pattern: Box<str> },
+    /// A regular expression this build does not run as RE2 does, and why in its compiler's
+    /// words: it uses a class the build leaves out, or is past [`PATTERN_BYTES`].
+    NotRun { pattern: Box<str>, why: Box<str> },
+    /// A pattern with more groups than a rewrite can name ([`MAX_GROUPS`]).
+    TooManyGroups,
+    /// A rewrite that names `group` of a pattern whose last group is `last`.
+    NoSuchGroup { group: usize, last: usize },
+    /// A backslash in a rewrite before anything but a digit or a backslash.
+    StrayBackslash,
+}
+
+impl std::fmt::Display for RegexError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // Worded as the NFA compiler words it: formatting the syntax error itself links
+            // its notation, about 17 KB of each Wasm.
+            Self::NotARegex { pattern } => {
+                write!(f, "regular expression {pattern:?}: error parsing pattern")
+            }
+            Self::NotRun { pattern, why } => write!(f, "regular expression {pattern:?}: {why}"),
+            Self::TooManyGroups => write!(
+                f,
+                "REGEXP_REPLACE pattern with more than {} groups",
+                MAX_GROUPS - 1
+            ),
+            Self::NoSuchGroup { group, last } => write!(
+                f,
+                "REGEXP_REPLACE rewrite names group {group} of a pattern with {last}"
+            ),
+            Self::StrayBackslash => f.write_str(
+                "a backslash in a REGEXP_REPLACE rewrite comes before a digit or a backslash",
+            ),
+        }
+    }
+}
+
+impl From<RegexError> for WcolError {
+    fn from(err: RegexError) -> Self {
+        Self::from(err.to_string())
+    }
+}
+
 /// A pattern compiled once for a task: its byte plan where it has one ([`Plan`]), and its NFA,
 /// which the bounded backtracker runs on a value its visited set holds and the PikeVM on a
 /// longer one, each with its cache.
@@ -54,7 +103,7 @@ pub struct Regex {
 
 impl Regex {
     /// `pattern` compiled to find whether a value has a match, not where its groups are.
-    pub fn new(pattern: &str) -> Result<Self, String> {
+    pub fn new(pattern: &str) -> Result<Self, RegexError> {
         Self::compiled(pattern, WhichCaptures::Implicit)
     }
 
@@ -65,11 +114,14 @@ impl Regex {
     /// out, not as one that does not parse. `.` matches a codepoint and `(?i)` folds Unicode's simple
     /// case, as in RE2. The caches are made here; their stacks and the backtracker's visited
     /// set grow, doubling, to what the longest value searched needs, within [`REGEX_BYTES`].
-    fn compiled(pattern: &str, captures: WhichCaptures) -> Result<Self, String> {
-        let error = |err: &dyn std::fmt::Display| format!("regular expression {pattern:?}: {err}");
-        // Worded as the NFA compiler words it: formatting the syntax error itself links its
-        // notation, about 17 KB of each Wasm.
-        let unparsed = || error(&"error parsing pattern");
+    fn compiled(pattern: &str, captures: WhichCaptures) -> Result<Self, RegexError> {
+        let error = |err: &dyn std::fmt::Display| RegexError::NotRun {
+            pattern: pattern.into(),
+            why: err.to_string().into(),
+        };
+        let unparsed = || RegexError::NotARegex {
+            pattern: pattern.into(),
+        };
         if !parses(pattern) {
             return Err(unparsed());
         }
@@ -240,15 +292,12 @@ impl Replace {
     /// pattern does not have, or a backslash before anything but a digit or a backslash:
     /// DuckDB then leaves every value as it is, and a replacement that does nothing is refused
     /// rather than run.
-    pub fn new(pattern: &str, replacement: &str) -> Result<Self, String> {
+    pub fn new(pattern: &str, replacement: &str) -> Result<Self, RegexError> {
         let regex = Regex::compiled(pattern, WhichCaptures::All)?;
         let info = regex.pikevm.get_nfa().group_info();
         let (groups, slots) = (info.group_len(PatternID::ZERO), info.slot_len());
         if groups > MAX_GROUPS {
-            return Err(format!(
-                "REGEXP_REPLACE pattern with more than {} groups",
-                MAX_GROUPS - 1
-            ));
+            return Err(RegexError::TooManyGroups);
         }
         Ok(Self {
             regex,
@@ -295,7 +344,7 @@ impl Replace {
 
 /// `replacement` as RE2 reads a rewrite: `\0` to `\9` name the match and its groups, of which
 /// the pattern has `groups` (the match included), and `\\` is a backslash.
-fn rewrite(replacement: &str, groups: usize) -> Result<Vec<Part>, String> {
+fn rewrite(replacement: &str, groups: usize) -> Result<Vec<Part>, RegexError> {
     let mut parts = Vec::new();
     let mut text = Vec::new();
     let mut bytes = replacement.bytes();
@@ -309,22 +358,15 @@ fn rewrite(replacement: &str, groups: usize) -> Result<Vec<Part>, String> {
             Some(digit @ b'0'..=b'9') => {
                 let group = usize::from(digit - b'0');
                 if group >= groups {
-                    return Err(format!(
-                        "REGEXP_REPLACE rewrite names group {group} of a pattern with {}",
-                        groups - 1
-                    ));
+                    let last = groups - 1;
+                    return Err(RegexError::NoSuchGroup { group, last });
                 }
                 if !text.is_empty() {
                     parts.push(Part::Text(std::mem::take(&mut text).into()));
                 }
                 parts.push(Part::Group(group));
             }
-            _ => {
-                return Err(
-                    "a backslash in a REGEXP_REPLACE rewrite comes before a digit or a backslash"
-                        .into(),
-                )
-            }
+            _ => return Err(RegexError::StrayBackslash),
         }
     }
     if !text.is_empty() {

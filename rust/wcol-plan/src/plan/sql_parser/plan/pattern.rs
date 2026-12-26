@@ -114,7 +114,7 @@ pub(super) fn matching(
     };
     Regex::new(&pattern).map_err(|why| {
         let refused = "a regular expression the scan cannot run as RE2 does";
-        PlanError::UnsupportedFor(refused, why.into())
+        PlanError::UnsupportedFor(refused, why.to_string().into())
     })?;
     Ok(Predicate::Regex {
         column,

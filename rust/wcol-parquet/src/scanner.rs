@@ -136,7 +136,7 @@ impl Scanner {
             next_op: 0,
             drops: 0,
             failed: None,
-            plans: vec![state::ColumnPlan::keep(); n],
+            plans: filled(n, state::ColumnPlan::keep())?,
             specs: Vec::new(),
             bound: None,
             rows: state::Listed::All,
@@ -176,7 +176,8 @@ impl Scanner {
     ///
     /// The bound is compiled with the fused predicates when the next row group begins, so a
     /// host may give one after every batch: only the last before a row group compiles. One
-    /// the scanner cannot evaluate fails the scan then ([`Setting::Fusion`]).
+    /// the scanner cannot evaluate fails the scan then ([`Setting::Fusion`]). Compiling
+    /// allocates the predicates: the one place a step allocates, once a row group at most.
     pub fn bound(&mut self, bound: Predicate) {
         if let Some(Bound::Compiled(given) | Bound::Pending(given)) = &self.bound {
             if *given == bound {
@@ -343,7 +344,8 @@ impl Scanner {
         self.drops
     }
 
-    /// Take the host's `event`, and say what the scan needs next. Allocates nothing.
+    /// Take the host's `event`, and say what the scan needs next. Allocates nothing, but in a
+    /// step that begins a row group after a new [`Self::bound`], which compiles it.
     pub fn step(&mut self, event: Event<'_>) -> Action<'_> {
         if let Some(error) = self.failed {
             return Action::Failed(error);
@@ -621,8 +623,8 @@ impl Scanner {
                 strings: &mut [],
                 plan: &self.plans[k],
                 selection: None,
-                counters: Some(&mut self.counters),
-                source_ns: Some(&mut self.source_ns),
+                counters: &mut self.counters,
+                source_ns: &mut self.source_ns,
             };
             took = true;
             let load = self.columns[k].load(input, input_at, &mut cx)?;
@@ -659,8 +661,8 @@ impl Scanner {
                 strings: &mut self.strings[self.regions[k].clone()],
                 plan: &self.plans[k],
                 selection: Some(&mut self.selection),
-                counters: Some(&mut self.counters),
-                source_ns: Some(&mut self.source_ns),
+                counters: &mut self.counters,
+                source_ns: &mut self.source_ns,
             };
             let out = &mut self.outputs[k];
             match self.columns[k].fill(rows, out, &mut cx)? {

@@ -31,7 +31,7 @@ From `dist/browser`, copy these three to one folder of your site: `wcol.js`, `wo
 </script>
 ```
 
-The file is not uploaded. WCOL reads it from the disk, in a background worker, so the page stays responsive.
+The file is not uploaded. WCOL reads it from the disk, in background workers, so the page stays responsive.
 
 ## The call
 
@@ -41,6 +41,7 @@ The file is not uploaded. WCOL reads it from the disk, in a background worker, s
 |---|---|---|
 | `table` | `"hits"` | What the query calls the file |
 | `memoryBytes` | 1 GiB | The memory the query may use, from 64 MiB to 4 GiB |
+| `threads` | up to 4 | The workers to share the query between, from 1 to 8. Without it, WCOL uses at most one for each core and each 256 MiB of memory. Fewer threads hold less memory |
 | `rowCap` | 10,000 | The most rows to return. If there were more, `truncated` is true |
 | `confirmDownload` | does not ask | A function that gets the number of bytes a query may read from its URL, and returns whether to go on |
 
@@ -54,5 +55,5 @@ WCOL reads only the parts of the file that the query needs. For that, the server
 
 - A query whose groups do not fit in memory, or the rows of its join or window function, writes them to the browser's private storage for your site, and deletes them when it ends. Your page must be served over HTTPS (or from `localhost`), and the browser limits how much it may store. If the page has no such storage, or it is full, the query stops with an error.
 - A query can still need more than its memory, for example with `ORDER BY` and a very large `LIMIT` or `OFFSET`. It then stops with an error too.
-- It runs on one thread.
+- It runs on at most four threads unless you ask for more, and on one where the browser cannot pass streams between workers.
 - Some SQL runs only on your machine or on Cloudflare. [What is supported](https://wcol.dev/docs/#features) shows which.

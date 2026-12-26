@@ -23,6 +23,7 @@ use napi::{Call, Js};
 use serde::de::DeserializeOwned;
 use wcol::package::Connection;
 use wcol::{alloc_track, command};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -40,13 +41,13 @@ const FUNCTIONS: &[(&str, napi::Function)] = &[
 
 /// `connect(tables)`: tables for `start` to query, JSON ([`Named`](wcol::package::Named), an array
 /// of each). It opens nothing yet.
-fn connect(call: &Call) -> Result<Js, String> {
+fn connect(call: &Call) -> WcolResult<Js> {
     let connection = Arc::new(Connection::new(json(call, 0)?));
     Ok(Js::Held(Box::new(connection)))
 }
 
 /// `close(connection)`: close its files, once the queries that read them have ended.
-fn close(call: &Call) -> Result<Js, String> {
+fn close(call: &Call) -> WcolResult<Js> {
     call.held::<Arc<Connection>>(0)?.close();
     Ok(Js::Undefined)
 }
@@ -54,45 +55,67 @@ fn close(call: &Call) -> Result<Js, String> {
 /// `start(connection, request, on)`: run the query of `request`, JSON, and call `on` with each of
 /// its events ([`run`]). What it returns is for `grant` and `stop`, and stops the query once it is
 /// garbage.
-fn start(call: &Call) -> Result<Js, String> {
+fn start(call: &Call) -> WcolResult<Js> {
     let connection = Arc::clone(call.held::<Arc<Connection>>(0)?);
     let request = json(call, 1)?;
     let gate = Arc::new(Gate::new());
     let own = Arc::clone(&gate);
-    call.spawn(2, &gate, move |to| {
+    call.spawn(2, Some(&gate), move |to| {
         run::run(&connection, request, &own, &to);
     })?;
     Ok(Js::Held(Box::new(Reader(gate))))
 }
 
 /// `grant(query)`: a batch was taken, so there is room for another.
-fn grant(call: &Call) -> Result<Js, String> {
+fn grant(call: &Call) -> WcolResult<Js> {
     call.held::<Reader>(0)?.0.grant();
     Ok(Js::Undefined)
 }
 
 /// `stop(query)`: nobody reads on.
-fn stop(call: &Call) -> Result<Js, String> {
+fn stop(call: &Call) -> WcolResult<Js> {
     call.held::<Reader>(0)?.0.stop();
     Ok(Js::Undefined)
 }
 
 /// `giveBack(on)`: return to the system the memory that queries have freed. It takes some 30 ms a
 /// GiB, so on a thread as a query's is, which has nothing to tell `on`.
-fn give_back(call: &Call) -> Result<Js, String> {
-    let gate = Arc::new(Gate::new());
-    call.spawn(0, &gate, |_| alloc_track::give_back_freed())?;
+fn give_back(call: &Call) -> WcolResult<Js> {
+    call.spawn(0, None, |_| alloc_track::give_back_freed())?;
     Ok(Js::Undefined)
 }
 
 /// `command(args)`: run the `wcol` command with `args`, a JSON array, and give its exit code. For
 /// `cli.js` alone: it takes the process, and its JavaScript thread until the answer is out.
-fn run_command(call: &Call) -> Result<Js, String> {
+fn run_command(call: &Call) -> WcolResult<Js> {
     let args: Vec<String> = json(call, 0)?;
     Ok(Js::Number(command::run(args.into_iter()).into()))
 }
 
 /// Argument `at` of `call`, JSON.
-fn json<T: DeserializeOwned>(call: &Call, at: usize) -> Result<T, String> {
-    serde_json::from_str(&call.text(at)?).map_err(|err| format!("a request: {err}"))
+fn json<T: DeserializeOwned>(call: &Call, at: usize) -> WcolResult<T> {
+    request(&call.text(at)?)
+}
+
+/// What `text`, JSON, asks for. JSON that says something else is the caller's: `index.js` passes
+/// on the tables and options it was given.
+fn request<T: DeserializeOwned>(text: &str) -> WcolResult<T> {
+    let wrong = |err| WcolError::new(ErrorClass::BadInput, format!("a request: {err}"));
+    serde_json::from_str(text).map_err(wrong)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_that_is_not_what_was_asked_for_is_bad_input() {
+        let error = request::<Vec<String>>("[1]").unwrap_err();
+        assert_eq!(error.class(), ErrorClass::BadInput);
+        assert_eq!(
+            error.as_str(),
+            "a request: invalid type: integer `1`, expected a string at line 1 column 2"
+        );
+        assert_eq!(request::<Vec<String>>(r#"["a"]"#).unwrap(), ["a"]);
+    }
 }

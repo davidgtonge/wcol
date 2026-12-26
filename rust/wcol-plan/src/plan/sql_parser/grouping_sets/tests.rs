@@ -2,7 +2,7 @@ use super::super::{parse_query, unnest, PlanError, Written};
 
 fn rewritten(sql: &str) -> Result<Written<'_>, PlanError> {
     let query = parse_query(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-    unnest(query, Box::leak(Box::default()))
+    unnest(query, &[], Box::leak(Box::default()))
 }
 
 const NULL_A: &str = "MIN(CASE WHEN 0 = 1 THEN a END)";

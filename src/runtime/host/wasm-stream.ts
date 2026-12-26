@@ -68,7 +68,7 @@ export interface PoolWasm {
 }
 
 /** Planning, result and model exports. Only the coordinator module has them. */
-export interface PlannerExports {
+interface PlannerExports {
   wcol_plan_output_ptr(): number;
   /** `POST /jobs` body → its kind and sources (JSON at `wcol_plan_output_ptr`). */
   wcol_job_sources(ptr: number, len: number): number;

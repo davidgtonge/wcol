@@ -2,7 +2,7 @@ import { wasmLastError, wasmMemoryU8 } from "./wasm.ts";
 import { plannerWasm, type WcolStreamWasm } from "./wasm-stream.ts";
 import { WcolError } from "../error-class.ts";
 
-export type KMeansWireConfig = {
+type KMeansWireConfig = {
   dimensions: number;
   clusters: number;
   maxIterations: number;

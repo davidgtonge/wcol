@@ -9,6 +9,7 @@ import {
   type PoolSpillDriver,
 } from "./spill-r2-pool-driver.ts";
 import { present, WcolError } from "../error-class.ts";
+import { untilAborted } from "../concurrency.ts";
 
 export type { RunStreamPoolOptions, WcolHost } from "./host-types.ts";
 
@@ -74,16 +75,18 @@ export async function runStreamPool(options: RunStreamPoolOptions): Promise<Stre
       : undefined,
   });
 
+  const { signal } = options;
+  const onAbort = () => pool.abort(signal?.reason);
+  if (signal?.aborted) onAbort();
+  signal?.addEventListener("abort", onAbort, { once: true });
   let retained = false;
   try {
     options.inputLatch?.bind(pool);
     options.onPoolReady?.(pool);
     const owner = options.onResidentReady;
     if (pool.resident && !owner) throw new WcolError("bug", "resident plan requires a graph owner");
-    await Promise.all([
-      pool.resident ? pool.ready : pool.finished,
-      ...wirePoolOutputs(pool, host, options.layout.outputs),
-    ]);
+    // A pool that has finished may still be writing its output: a stopped task does not wait for that.
+    await untilAborted(Promise.all([pool.resident ? pool.ready : pool.finished, ...wirePoolOutputs(pool, host, options.layout.outputs)]), signal);
     if (pool.resident && owner) {
       owner({
         metadata: pool.response(),
@@ -105,6 +108,7 @@ export async function runStreamPool(options: RunStreamPoolOptions): Promise<Stre
     options.onFailure?.(error);
     throw error;
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     if (!retained) await pool.close();
     // Only a task that spilled has runs to delete: the others skip the R2 LIST.
     if (spillDriver && host.spillR2Bucket && host.spillKeyPrefix) {

@@ -24,8 +24,18 @@ class FakeR2 implements R2MultipartSession {
     });
   }
 
+  releaseCreate: (() => void) | null = null;
+  private createGate: Promise<void> | null = null;
+
+  holdCreate(): void {
+    this.createGate = new Promise((resolve) => {
+      this.releaseCreate = resolve;
+    });
+  }
+
   async create(key: string): Promise<string> {
     this.created.push(key);
+    await this.createGate;
     return "upload-1";
   }
 
@@ -57,6 +67,8 @@ class FakeR2 implements R2MultipartSession {
     this.aborted.push(uploadId);
   }
 }
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
 
 describe("R2 multipart write port", () => {
   it("splits an 8 MiB boundary and publishes the short tail only on finish", async () => {
@@ -100,6 +112,45 @@ describe("R2 multipart write port", () => {
     await finished.write(new Uint8Array(1));
     await finished.finish();
     await assert.rejects(finished.write(new Uint8Array(1)), { errorClass: "bug", message: "multipart upload is closed" });
+  });
+
+  it("fails a finish whose last part was aborted under it as retryable, and completes nothing", async () => {
+    const r2 = new FakeR2();
+    r2.holdNextPart();
+    const port = new R2MultipartWritePort(r2, "object.parquet");
+    await port.write(new Uint8Array(1));
+    const finishing = port.finish();
+    await tick();
+    await port.abort();
+    r2.releasePart?.();
+    await assert.rejects(finishing, { errorClass: "retryable", message: "multipart upload is closed" });
+    assert.deepEqual([r2.completed.length, r2.aborted], [0, ["upload-1"]]);
+  });
+
+  it("aborts an upload the bucket was still creating when the abort came, and sends it no part", async () => {
+    const r2 = new FakeR2();
+    r2.holdCreate();
+    const port = new R2MultipartWritePort(r2, "object.parquet");
+    const writing = port.write(new Uint8Array(R2_PART_SIZE));
+    await tick();
+    const aborting = port.abort();
+    r2.releaseCreate?.();
+    await aborting;
+    await assert.rejects(writing, { errorClass: "retryable", message: "multipart upload is closed" });
+    assert.deepEqual([r2.aborted, r2.uploaded], [["upload-1"], []]);
+  });
+
+  it("does not send a part again, or start another upload, once its upload is aborted", async () => {
+    const r2 = new FakeR2();
+    r2.holdNextPart();
+    r2.failPartTimes = 1;
+    const port = new R2MultipartWritePort(r2, "object.parquet");
+    const writing = port.write(new Uint8Array(R2_PART_SIZE + 1));
+    await tick();
+    await port.abort();
+    r2.releasePart?.();
+    await assert.rejects(writing, { errorClass: "retryable", message: "multipart upload is closed" });
+    assert.deepEqual([r2.created.length, r2.uploaded, r2.aborted], [1, [], ["upload-1"]]);
   });
 
   it("retries a failed part without asking for the bytes again", async () => {

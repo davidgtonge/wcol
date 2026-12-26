@@ -28,20 +28,34 @@ export interface R2MultipartSession {
 }
 
 /**
+ * Where a port's upload is. Only `open` has anything in the bucket to abort.
+ *
+ *     empty ──> open ──> done
+ *       └────────┴──> aborted
+ */
+type Upload =
+  /** No part sent yet: the bucket is asked for an upload with the first. */
+  | { readonly kind: "empty" }
+  /** `id` is pending while the bucket creates the upload: an abort then waits for it, and aborts it. */
+  | Open
+  /** Completed: its object is published. */
+  | { readonly kind: "done" }
+  /** Aborted by its caller, or by a part that kept failing. */
+  | { readonly kind: "aborted" };
+type Open = { readonly kind: "open"; readonly id: Promise<string>; readonly parts: R2UploadedPart[] };
+
+/**
  * One staging buffer (8 MiB unless the caller picks another part size) and one part upload
  * at a time. `write` resolves only after those bytes fit in the buffer, so a caller that
- * awaits it stops producing while a part is uploading.
+ * awaits it stops producing while a part is uploading. An `abort` may come while a `write` or
+ * the `finish` awaits the bucket: that call then fails, and sends the bucket nothing more.
  */
 export class R2MultipartWritePort {
   private readonly buffer: Uint8Array;
   private readonly maxAttempts: number;
   private readonly partBytes: number;
   private filled = 0;
-  private partNumber = 1;
-  private readonly parts: R2UploadedPart[] = [];
-  private uploadId: string | null = null;
-  private closed = false;
-  private failed = false;
+  private upload: Upload = { kind: "empty" };
   private inFlightBytes = 0;
   private peakAccountedBytes = 0;
 
@@ -83,24 +97,32 @@ export class R2MultipartWritePort {
       this.filled = 0;
       await this.putPart(body);
     }
-    if (!this.uploadId || this.parts.length === 0) {
+    const upload = this.upload;
+    if (upload.kind !== "open" || upload.parts.length === 0) {
       // A bug, not a cut stream: see `HiveUploadSink.finish`.
       throw new WcolError("bug", "multipart upload received no bytes");
     }
-    const uploadId = this.uploadId;
     try {
-      await this.session.complete(uploadId, this.parts.slice());
+      await this.session.complete(await upload.id, upload.parts.slice());
     } catch (error) {
-      await this.safeAbort();
+      await this.abort();
       throw error;
     }
-    this.uploadId = null;
-    this.closed = true;
+    this.held(upload);
+    this.upload = { kind: "done" };
   }
 
+  /** Abort the upload, also one the bucket is still creating. A finished upload stays. */
   async abort(): Promise<void> {
-    this.failed = true;
-    await this.safeAbort();
+    const upload = this.upload;
+    if (upload.kind === "done" || upload.kind === "aborted") return;
+    this.upload = { kind: "aborted" };
+    if (upload.kind === "empty") return;
+    try {
+      await this.session.abort(await upload.id);
+    } catch {
+      // The original failure remains the caller's error.
+    }
   }
 
   /** Writes wait for this, so the staging buffer is not refilled while its part uploads. */
@@ -110,53 +132,68 @@ export class R2MultipartWritePort {
   }
 
   private async putPart(body: Uint8Array): Promise<void> {
-    if (this.partNumber > R2_MAX_PARTS) {
-      this.failed = true;
-      await this.safeAbort();
+    const upload = this.opened();
+    if (upload.parts.length >= R2_MAX_PARTS) {
+      await this.abort();
       throw new WcolError("refused", `multipart upload exceeded ${R2_MAX_PARTS} parts`);
     }
-    if (!this.uploadId) this.uploadId = await this.session.create(this.key);
-    const number = this.partNumber;
+    const partNumber = upload.parts.length + 1;
     this.inFlightBytes = body.byteLength;
     this.noteAccounted();
+    try {
+      const etag = await this.sendPart(upload, partNumber, body);
+      upload.parts.push({ partNumber, etag });
+    } finally {
+      this.inFlightBytes = 0;
+    }
+  }
+
+  /** Send a part, again if the bucket fails it; a part that keeps failing aborts the upload. */
+  private async sendPart(upload: Open, partNumber: number, body: Uint8Array): Promise<string> {
+    const id = await upload.id.catch((error: unknown) => {
+      // No upload was made: the next part asks for one again.
+      if (this.upload === upload) this.upload = { kind: "empty" };
+      throw error;
+    });
     let lastError: unknown;
     for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
       if (attempt > 1) await new Promise((resolve) => setTimeout(resolve, PART_RETRY_MS * 2 ** (attempt - 2)));
-      try {
-        const etag = await this.session.uploadPart(this.uploadId, number, body);
-        this.parts.push({ partNumber: number, etag });
-        this.partNumber += 1;
-        this.inFlightBytes = 0;
-        this.noteAccounted();
-        return;
-      } catch (error) {
-        lastError = error;
-        // A TypeError or RangeError is a bad call, not a transient R2 failure.
-        if (error instanceof TypeError || error instanceof RangeError) break;
-      }
+      this.held(upload);
+      const sent = await this.session.uploadPart(id, partNumber, body).then(
+        (etag) => ({ etag }),
+        (error: unknown) => ({ error }),
+      );
+      this.held(upload);
+      if ("etag" in sent) return sent.etag;
+      lastError = sent.error;
+      // A TypeError or RangeError is a bad call, not a transient R2 failure.
+      if (lastError instanceof TypeError || lastError instanceof RangeError) break;
     }
-    this.inFlightBytes = 0;
-    this.failed = true;
-    await this.safeAbort();
+    await this.abort();
     throw lastError instanceof Error ? lastError : new WcolError("retryable", "multipart part upload failed");
   }
 
-  private async safeAbort(): Promise<void> {
-    const uploadId = this.uploadId;
-    this.uploadId = null;
-    if (!uploadId) return;
-    try {
-      await this.session.abort(uploadId);
-    } catch {
-      // The original failure remains the caller's error.
-    }
+  /** The upload a part goes to, asked of the bucket with the first. */
+  private opened(): Open {
+    this.assertOpen();
+    if (this.upload.kind === "open") return this.upload;
+    const id = this.session.create(this.key);
+    // Whoever awaits it next has the failure: a part, or an abort.
+    id.catch(() => undefined);
+    const upload: Open = { kind: "open", id, parts: [] };
+    this.upload = upload;
+    return upload;
+  }
+
+  /** Throws unless `upload` is still this port's: it was aborted while a call awaited the bucket. */
+  private held(upload: Open): void {
+    if (this.upload !== upload) throw closed();
   }
 
   private assertOpen(): void {
-    // After a failed or aborted upload this follows that failure, whose class decides. After a
-    // finished one, nothing may write: the caller broke the order.
-    if (this.failed) throw new WcolError("retryable", "multipart upload is closed");
-    if (this.closed) throw new WcolError("bug", "multipart upload is closed");
+    if (this.upload.kind === "aborted") throw closed();
+    // After a finished one, nothing may write: the caller broke the order.
+    if (this.upload.kind === "done") throw new WcolError("bug", "multipart upload is closed");
   }
 
   private noteAccounted(): void {
@@ -164,3 +201,6 @@ export class R2MultipartWritePort {
     if (accounted > this.peakAccountedBytes) this.peakAccountedBytes = accounted;
   }
 }
+
+/** A call on an aborted upload follows the failure that aborted it, whose class decides. */
+const closed = () => new WcolError("retryable", "multipart upload is closed", { secondary: true });

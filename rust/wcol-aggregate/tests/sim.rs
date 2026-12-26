@@ -4434,8 +4434,10 @@ fn any_one_growth_refused_changes_no_group() {
         (c.block_memory, c.limit) = (blocks * c.io_bytes, limit.clone());
         let run = |nth: usize| {
             let (c, inputs) = (c.clone(), vec![stream.clone()]);
+            // Another seed a run: other stale answers, and other cuts of the input.
+            let seed = nth as u64;
             let (store, grants) = ((NEVER, INTACT, AS_ASKED), Grants::AllBut(nth));
-            let ran = on_host_thread(move || host_run(c, inputs, 1, 2_000, store, grants));
+            let ran = on_host_thread(move || host_run(c, inputs, seed, 2_000, store, grants));
             let (out, stats) = ran.unwrap();
             let case = format!("case {i}, growth {nth} refused: {stats:?}");
             assert_same(&read_output(&schema, &out).0, &expect, &case);

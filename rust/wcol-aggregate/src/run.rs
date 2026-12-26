@@ -309,6 +309,9 @@ pub fn next(
 
 /// Decode the LZ4 `payload` into `out` after a head's bytes: the block's length as laid out,
 /// head included, when the payload decodes to the length it starts with, at most `room`.
+// A function of its own, for its registers: compiled into the rebuild's loop, it took more
+// instructions whenever that loop changed (Q8 +0.22%, Q9 +0.15%, Q32 +0.12% on x86-64).
+#[inline(never)]
 fn decode(payload: &[u8], room: usize, out: &mut [u8]) -> Option<usize> {
     let len = HEAD.checked_add(le_u32(payload.get(..4)?, 0) as usize)?;
     let laid = out.get_mut(HEAD..len).filter(|_| len <= room)?;

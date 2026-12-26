@@ -3,7 +3,7 @@
 //! which groups the spills hold.
 
 use crate::columns::Widen;
-use crate::spill::{self, Fold, Folds, Parts};
+use crate::spill::{self, Folds, Parts};
 use crate::{At, Common, Event, Grown, Growth, Phase, RebuildWait, Reducer, SpillWait, Then};
 
 /// What a step may leave no less than: read before it.
@@ -76,7 +76,7 @@ fn counted(c: &Common) -> usize {
 /// The growth of the table that `phase` waits for.
 fn growth(phase: &Phase) -> Option<Growth> {
     match phase {
-        Phase::Receiving { from, .. } => match from.at {
+        Phase::Receiving(from) => match from.at {
             At::Growing(_, growth) => Some(growth),
             At::Between | At::Applying(_) => None,
         },
@@ -99,10 +99,9 @@ fn phase(r: &Reducer) {
     let (groups, unsent) = (c.resident.table.len(), c.input.passed_rows.is_some());
     let pairs = c.setup.config.schema.pairs();
     match &r.phase {
-        Phase::Receiving { from, parts } => {
+        Phase::Receiving(from) => {
             assert!(unsent, "output before the streams ended");
-            spill::check_parts(&c.spills, *parts);
-            assert_eq!(matches!(parts, Parts::Written(_)), c.spills.spilled());
+            spill::check_parts(&c.spills, spill::of_streams(c));
             match &from.at {
                 At::Between => {}
                 At::Growing(frame, _) => {
@@ -113,7 +112,7 @@ fn phase(r: &Reducer) {
         }
         Phase::Rebuilding { of, parts, wait } => {
             spill::check_parts(&c.spills, *parts);
-            check_folds(of.folds, pairs);
+            spill::check_folds(*parts, pairs);
             let rows = match wait {
                 Some(RebuildWait::Read(read)) => {
                     assert!(
@@ -132,7 +131,9 @@ fn phase(r: &Reducer) {
             );
         }
         Phase::Spilling { spill, then, wait } => {
-            spill::check_parts(&c.spills, Parts::Written(spill.target));
+            let parts = Parts::Written(spill.target);
+            spill::check_parts(&c.spills, parts);
+            spill::check_folds(parts, pairs);
             let run = spill.run;
             match *wait {
                 SpillWait::Write { len, groups: some } => {
@@ -157,17 +158,23 @@ fn phase(r: &Reducer) {
             match then {
                 Then::Receive { frame, .. } => {
                     assert!(unsent, "output before the streams ended");
+                    assert!(parts == spill::of_streams(c), "not the streams' partitions");
                     assert!(frame.next < frame.decoded.1, "no row to spill for");
                 }
                 Then::Rebuild { of, .. } => {
-                    check_folds(of.folds, pairs);
                     assert!(of.has_rows(), "no row to spill for");
                 }
-                Then::Refold { .. } => assert!(pairs, "nothing to fold"),
-                Then::Finish(folds) => check_folds(*folds, pairs),
+                Then::Refold { .. } => assert!(
+                    pairs && spill.target.folds() == Folds::WHOLE,
+                    "no fold that found no room"
+                ),
+                Then::Finish => {}
             }
         }
-        Phase::Folding { .. } => assert!(pairs && groups > 0, "nothing to fold"),
+        Phase::Folding { split, .. } => assert!(
+            pairs && groups > 0 && split.folds() == Folds::WHOLE,
+            "no fold that finds no room"
+        ),
         Phase::Sending { next, sent } => {
             assert!(
                 sent.groups > 0 && next + sent.groups <= groups,
@@ -185,10 +192,4 @@ fn phase(r: &Reducer) {
         }
         Phase::Failed(_) => {}
     }
-}
-
-/// Only pairs fold, so only theirs go on from one partition to the next.
-fn check_folds(folds: Folds, pairs: bool) {
-    let parted = folds.ends == Fold::Continues || folds.carried.is_some();
-    assert!(pairs || !parted, "groups that fold on");
 }

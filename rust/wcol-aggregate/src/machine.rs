@@ -30,7 +30,7 @@ use core::ops::Range;
 #[cfg(debug_assertions)]
 use crate::check;
 use crate::grow::{answered, ask, give_back, refit};
-use crate::spill::{Folded, Folds, Parts, Rebuild, Rebuilt, Target};
+use crate::spill::{Folded, Parts, Rebuild, Rebuilt, Target};
 use crate::stream::{self, Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES};
 use crate::table::{upsert, Batch, Consumed, Find, GroupTable, TableRows};
 use crate::{
@@ -143,8 +143,8 @@ fn advance(r: &mut Reducer, event: Event) -> Result<(), Error> {
 fn run(r: &mut Reducer) -> Result<Option<Phase>, Error> {
     let c = &mut r.common;
     match &mut r.phase {
-        Phase::Receiving { from, parts } => match from.at {
-            At::Between | At::Applying(_) => receiving(c, from, *parts, Room::Made),
+        Phase::Receiving(from) => match from.at {
+            At::Between | At::Applying(_) => receiving(c, from, Room::Made),
             At::Growing(..) => Ok(None),
         },
         Phase::Rebuilding { of, parts, wait } => match wait {
@@ -166,11 +166,11 @@ fn answer_phase(r: &mut Reducer, answer: Answer) -> Result<Option<Phase>, Error>
     let (op, c) = (r.op, &mut r.common);
     r.op = Op(op.0 + 1);
     match (&mut r.phase, answer) {
-        (Phase::Receiving { from, parts }, answer) => match from.at {
+        (Phase::Receiving(from), answer) => match from.at {
             At::Growing(frame, growth) => {
                 from.at = At::Applying(frame);
                 let room = answered(c, growth, answer)?;
-                receiving(c, from, *parts, room)
+                receiving(c, from, room)
             }
             At::Between | At::Applying(_) => Err(UNASKED),
         },
@@ -216,7 +216,7 @@ fn answer_phase(r: &mut Reducer, answer: Answer) -> Result<Option<Phase>, Error>
             answer,
         ) => {
             let room = answered(c, growth, answer)?;
-            fold(c, source, split, Folds::WHOLE, room).map(Some)
+            fold(c, source, split, room).map(Some)
         }
         (Phase::Sending { next, sent }, Answer::Done) => {
             c.input.passed_rows = None;
@@ -234,7 +234,7 @@ fn answer_phase(r: &mut Reducer, answer: Answer) -> Result<Option<Phase>, Error>
 fn action(r: &mut Reducer) -> Action<'_> {
     let (op, c) = (r.op, &mut r.common);
     let (bytes, partial) = match &r.phase {
-        Phase::Receiving { from, .. } => match &from.at {
+        Phase::Receiving(from) => match &from.at {
             At::Between => return Action::NeedInput,
             At::Growing(_, growth) => return grow(op, growth),
             At::Applying(_) => return Action::Failed(NOT_WAITING),
@@ -295,12 +295,7 @@ fn grow(op: Op, growth: &crate::Growth) -> Action<'static> {
 /// Take the streams' rows, once the table got `room` for the next, until the host must grow the
 /// table or bring input, or the phase ends. An empty table takes any row, so a spill lets the
 /// rows advance.
-fn receiving(
-    c: &mut Common,
-    from: &mut Receiving,
-    parts: Parts,
-    mut room: Room,
-) -> Result<Option<Phase>, Error> {
+fn receiving(c: &mut Common, from: &mut Receiving, mut room: Room) -> Result<Option<Phase>, Error> {
     loop {
         match (room, &from.at) {
             (Room::Made, _) => {}
@@ -315,7 +310,7 @@ fn receiving(
                     intake,
                     widen,
                 };
-                return start_spill(c, parts, then).map(Some);
+                return start_spill(c, spill::of_streams(c), then).map(Some);
             }
             (Room::Grow(_) | Room::Spill(_), At::Between | At::Growing(..)) => {
                 return Err(Error::Internal("room asked for with no row to take it"))
@@ -326,7 +321,7 @@ fn receiving(
             Ok(Received::Short(short)) => ask(c, Source::Streams, short)?,
             Ok(Received::Starved) => return Ok(None),
             Ok(Received::Ended) => {
-                return end_fill(c, Source::Streams, parts, Folds::WHOLE).map(Some)
+                return end_fill(c, Source::Streams, spill::of_streams(c)).map(Some)
             }
             Err(error) => return Err(error),
         };
@@ -364,7 +359,7 @@ fn rebuilding(
                 *wait = Some(RebuildWait::Read(read));
                 return Ok(None);
             }
-            Ok(Rebuilt::Ended) => return end_fill(c, source, parts, of.folds).map(Some),
+            Ok(Rebuilt::Ended) => return end_fill(c, source, parts).map(Some),
             Err(error) => return Err(error),
         };
     }
@@ -372,14 +367,14 @@ fn rebuilding(
 
 /// The table has taken every row of `source`: output its groups, folding pairs into theirs, or,
 /// when spills split them, spill the rest of them too.
-fn end_fill(c: &mut Common, source: Source, parts: Parts, folds: Folds) -> Result<Phase, Error> {
+fn end_fill(c: &mut Common, source: Source, parts: Parts) -> Result<Phase, Error> {
     match parts {
         Parts::Unwritten(split) if c.setup.config.schema.pairs() => {
-            fold(c, source, split, folds, Room::Made)
+            fold(c, source, split, Room::Made)
         }
         Parts::Unwritten(_) => output(c),
-        Parts::Written(target) if c.resident.table.is_empty() => Ok(split(c, target, folds)),
-        Parts::Written(_) => start_spill(c, parts, Then::Finish(folds)),
+        Parts::Written(target) if c.resident.table.is_empty() => split(c, target),
+        Parts::Written(_) => start_spill(c, parts, Then::Finish),
     }
 }
 
@@ -409,41 +404,36 @@ fn sealed(c: &mut Common, spill: &Spill, then: &Then) -> Result<Phase, Error> {
         Then::Receive { frame, intake, .. } => {
             let (at, intake) = (At::Applying(frame), bypass::next(intake, bypass::RECEIVING));
             table.set_find(intake.find());
-            let from = Receiving { at, intake };
-            Ok(Phase::Receiving { from, parts })
+            Ok(Phase::Receiving(Receiving { at, intake }))
         }
         Then::Rebuild { of, .. } => Ok(Phase::Rebuilding {
             of,
             parts,
             wait: None,
         }),
-        Then::Refold { .. } => {
+        Then::Refold { .. } | Then::Finish => {
             table.set_find(Find::ByKey);
-            Ok(split(c, target, Folds::WHOLE))
-        }
-        Then::Finish(folds) => {
-            table.set_find(Find::ByKey);
-            Ok(split(c, target, folds))
+            split(c, target)
         }
     }
 }
 
 /// The source's groups are all in the partitions of `target`: rebuild them.
-fn split(c: &mut Common, target: Target, folds: Folds) -> Phase {
-    spill::split_ends(&mut c.spills, target, folds.ends);
-    next_partition(c, folds.carried)
+fn split(c: &mut Common, target: Target) -> Result<Phase, Error> {
+    spill::split_ends(&mut c.spills, target);
+    next_partition(c, target.folds().carried)
 }
 
 /// Rebuild the next partition, folding into the group `carried`, or close once none is left.
-fn next_partition(c: &mut Common, carried: Option<usize>) -> Phase {
-    match spill::next_partition(c, carried) {
+fn next_partition(c: &mut Common, carried: Option<usize>) -> Result<Phase, Error> {
+    Ok(match spill::next_partition(c, carried)? {
         Some((of, parts)) => Phase::Rebuilding {
             of,
             parts,
             wait: None,
         },
         None => close(c),
-    }
+    })
 }
 
 /// Fold the pairs of `source` in the table, once it got `room` for what they add up to, and
@@ -452,7 +442,6 @@ fn fold(
     c: &mut Common,
     source: Source,
     split: spill::Split,
-    folds: Folds,
     mut room: Room,
 ) -> Result<Phase, Error> {
     loop {
@@ -469,11 +458,11 @@ fn fold(
                 return start_spill(c, Parts::Unwritten(split), Then::Refold { widen })
             }
         }
-        room = match spill::fold(c, folds)? {
+        room = match spill::fold(c, split.folds())? {
             Folded::Whole => return output(c),
             Folded::Part(key) => {
                 spill::output_done(c);
-                return Ok(next_partition(c, Some(key)));
+                return next_partition(c, Some(key));
             }
             Folded::Short(short) => ask(c, source, short)?,
         };
@@ -494,10 +483,10 @@ fn send(c: &mut Common, next: usize) -> Result<Phase, Error> {
         return Ok(Phase::Sending { next, sent });
     }
     spill::output_done(c);
-    Ok(match c.owed {
-        0 => close(c),
+    match c.owed {
+        0 => Ok(close(c)),
         _ => next_partition(c, None),
-    })
+    }
 }
 
 /// Send the End frame, or the empty partial before it.

@@ -4,10 +4,32 @@
  */
 import type { GraphPlan } from "../../src/runtime/coordinator/job-replay.ts";
 import type { ReadAt } from "../../src/runtime/coordinator/plan-dispatch.ts";
-import { rootBytes } from "../../src/runtime/coordinator/run-graph.ts";
-import { runInProcess, type InProcessRun } from "../../src/runtime/coordinator/in-process.ts";
+import { rootBytes, runGraph, type GraphResult, type GraphRunOptions } from "../../src/runtime/coordinator/run-graph.ts";
+import { createInProcessRemote, type InProcessOptions } from "../../src/runtime/coordinator/in-process.ts";
+import { localWork } from "../../src/runtime/coordinator/unit-claims.ts";
 import { slotWasm } from "../../src/runtime/host/wasm-node.ts";
 import { createMemoryR2SpillBucket } from "./memory-r2-spill-bucket.ts";
+
+export type InProcessRun = Omit<InProcessOptions, "nextUnit"> &
+  Pick<GraphRunOptions, "openingConcurrency" | "maxActiveIngress" | "maxActiveScans" | "finalizerInputBytes" | "signal">;
+
+/**
+ * Run `graph` in this thread: the one runner on a fresh in-process adapter, its scans
+ * balancing their units here.
+ */
+export async function runInProcess(graph: GraphPlan, options: InProcessRun): Promise<GraphResult & { peakPipeBytes: number }> {
+  const remote = createInProcessRemote({ ...options, nextUnit: localWork(graph.tasks) });
+  const result = await runGraph({
+    plan: graph,
+    remote,
+    openingConcurrency: options.openingConcurrency,
+    maxActiveIngress: options.maxActiveIngress,
+    maxActiveScans: options.maxActiveScans,
+    finalizerInputBytes: options.finalizerInputBytes,
+    signal: options.signal,
+  });
+  return { ...result, peakPipeBytes: remote.peakPipeBytes() };
+}
 
 /** Run `graph` here; `bytes` is what its root wrote. */
 export async function runLocalGraph(graph: GraphPlan, readAt: ReadAt, options: Partial<InProcessRun> = {}) {

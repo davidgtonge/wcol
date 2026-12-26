@@ -1,0 +1,65 @@
+name: Bug
+description: A wrong answer, a crash, an error that should not be one, or a query that is much slower than expected
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `wcol --version` prints, or the version of `@wcol/node`, or the commit you built.
+      placeholder: v0.2.1
+    validations:
+      required: true
+  - type: dropdown
+    id: how
+    attributes:
+      label: How you ran it
+      options:
+        - The wcol command (a release download)
+        - The wcol command (built from source)
+        - Node.js (@wcol/node)
+        - Python
+        - In the browser
+        - On Cloudflare
+        - As a Rust library
+    validations:
+      required: true
+  - type: input
+    id: machine
+    attributes:
+      label: Machine
+      description: Operating system and CPU, and the memory limit if the process runs under one.
+      placeholder: Ubuntu 24.04, x86-64, 2 GiB container
+  - type: textarea
+    id: query
+    attributes:
+      label: Query and command
+      description: The SQL, and the whole command line with its options if you used the command.
+      render: sql
+    validations:
+      required: true
+  - type: textarea
+    id: file
+    attributes:
+      label: File shape
+      description: >-
+        Parquet, CSV or Iceberg; rows and size; the types of the columns the query names; and where the file is (local
+        disk, S3, a URL). Say what wrote the file if you know. A small file that shows the problem helps most. Do not
+        attach private data.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+      description: What you expected, and from where (DuckDB's answer on the same file, for example).
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual
+      description: What happened instead. Paste the whole error message or the wrong rows.
+      render: text
+    validations:
+      required: true

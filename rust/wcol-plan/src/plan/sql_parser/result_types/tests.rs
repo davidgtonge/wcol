@@ -1,7 +1,7 @@
 use super::ResultType::*;
 use super::*;
 use crate::plan::sql_parser::{
-    inline, parse_sql_v0, plan_lowered, plan_query, Answer, Column, NumberKind, Value,
+    inline, parse_query, plan_lowered, plan_query, Answer, Column, NumberKind, Value,
 };
 use wcol_data::catalog::ColumnKind;
 
@@ -38,7 +38,7 @@ fn columns() -> Vec<(&'static str, ResultType)> {
 
 /// The types of the result columns of `sql` over `t`, of those [`columns`], and `u`.
 fn types(sql: &str) -> Vec<ResultType> {
-    let query = parse_sql_v0(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    let query = parse_query(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
     let tables = vec![
         ("t", columns()),
         ("u", vec![("key", Int64), ("rate", RATE)]),
@@ -301,7 +301,7 @@ fn a_decimals_scale_is_its_plans() {
         "MAX(DATE_TRUNC('month', day))",
     ] {
         let query = format!("SELECT {value} AS v FROM t");
-        let query = parse_sql_v0(&query).unwrap();
+        let query = parse_query(&query).unwrap();
         let Ok((_, output)) = plan_query(&query, &columns) else {
             panic!("{value} has no plan");
         };
@@ -328,7 +328,7 @@ fn a_subquerys_decimal_is_typed_as_it_is_planned() {
         ("price / (SELECT MAX(price) FROM t)", Print::Plain),
     ] {
         let query = format!("SELECT {value} AS v FROM t");
-        let query = parse_sql_v0(&query).unwrap();
+        let query = parse_query(&query).unwrap();
         let (query, written) = inline(&query, &answers).unwrap();
         let (_, output) = plan_lowered(query, &written, &planned()).unwrap();
         assert_eq!(

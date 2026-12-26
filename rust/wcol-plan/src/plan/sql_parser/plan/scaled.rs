@@ -404,7 +404,8 @@ impl Groups {
     /// is no number: either is refused.
     pub fn held(&self, operand: Operand, cols: &Columns<'_, '_>) -> Result<Held, PlanError> {
         let column = |id: Option<u32>| {
-            let id = id.ok_or(PlanError::UnknownColumn)?;
+            // Only COUNT(*) has no column, and a key is one of the keys.
+            let id = id.ok_or(PlanError::Bug("a group's operand has no column"))?;
             match (cols.kind(id), cols.print(id), cols.ty(id)) {
                 (_, Print::Decimal { scale }, _) => Ok(Held::Decimal(scale)),
                 (Some(ColumnKind::Text), Print::Plain, _) => Err(PlanError::Unsupported(

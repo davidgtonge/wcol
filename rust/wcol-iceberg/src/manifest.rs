@@ -271,7 +271,12 @@ impl TableFiles {
                 deletes: positions(file, &format)?,
             }),
             (2, _) => return Err(Unsupported("equality deletes".into())),
-            _ => return Err(Unsupported(format!("{format} files"))),
+            (0 | 1, _) => return Err(Unsupported(format!("{format} files"))),
+            _ => {
+                return Err(Unsupported(format!(
+                    "a file of content {content}, which is neither data nor deletes"
+                )))
+            }
         }
         Ok(bytes)
     }

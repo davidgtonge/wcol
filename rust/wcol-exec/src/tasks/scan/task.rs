@@ -103,7 +103,7 @@ impl From<ScanTaskError> for WcolError {
 impl fmt::Display for ScanTaskError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Combine(why) => write!(f, "the scan task cannot combine: {why:?}"),
+            Self::Combine(why) => write!(f, "the scan task cannot combine: {why}"),
             Self::Open(why) => write!(f, "the scan task cannot open: {why}"),
             Self::Scan(why) => write!(f, "the scan task failed: {why}"),
         }

@@ -452,8 +452,7 @@ every column at once, so it picks rows from `URL` and `EventTime`, then reads th
     `for_v2::query`.
   - **A build** takes the kept rows from a row on until its rows or key bytes are full
     (`batch_rows` rows, and string bytes of the longest key a frame holds plus 64 KiB). A key
-    longer than a frame holds is an error naming the key's columns, as the combiner's
-    `KeyTooLong` would be.
+    longer than a frame holds is an error, as the combiner's `KeyTooLong` would be.
 - **A full combiner mid-batch (the user's choice 1, the batch lent again).** `group_ids` or
   `update` taking fewer than the batch's rows records the batch row to go on from, and flushes.
   Once its frames have gone, the task takes the same batch again with

@@ -11,7 +11,7 @@ use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_aggregate::{key_hash, Fold};
 use wcol_data::error::WcolResult;
 
-use super::agg_inputs::{agg_inputs, emptied, Failed};
+use super::agg_inputs::{agg_inputs, emptied};
 use super::{
     build, combine_error, words, AggInput, Columns, Inputs, KeyingStats, NO_KEY, STRING_KEY_BYTES,
 };
@@ -179,7 +179,7 @@ impl Keyed {
         self.starts[first >> 5] |= 1 << (first & 31);
         let end = self
             .heads(schema, columns, rows.clone())
-            .map_err(|e| combine_error(e, inputs))?;
+            .map_err(combine_error)?;
         self.point_at_runs(rows.start..end);
         let n = self.n_keys;
         let scratch = build::Scratch {
@@ -197,18 +197,7 @@ impl Keyed {
                 keys: &mut self.keys,
                 hashes: &mut self.hashes[..n],
             },
-        )
-        .map_err(|fault| match fault {
-            build::Fault::Unproven => format!(
-                "a key of columns {:?} breaks what the plan proved of it: a value wider \
-                     than proven, or NULL",
-                inputs.keys
-            ),
-            build::Fault::Type(p) => format!(
-                "a key the combiner cannot hold: key part {p}'s column holds values of \
-                 another type"
-            ),
-        })?;
+        )?;
         self.stats.keys_built += n as u64;
         self.stats.key_bytes_constructed += u64::from(self.key_offsets[n]);
         Ok(end)
@@ -317,7 +306,7 @@ impl Keyed {
         aggs: &[AggInput],
         columns: Columns<'_, '_>,
         rows: Range<usize>,
-    ) -> Result<Option<usize>, Failed> {
+    ) -> WcolResult<Option<usize>> {
         let stop = match self.given < self.n_keys {
             true => self.heads[self.given] as usize,
             false => rows.end,
@@ -334,7 +323,7 @@ impl Keyed {
                 };
                 let taken = combiner.update(runs, &values);
                 self.values = emptied(values);
-                taken?
+                taken.map_err(combine_error)?
             }
             false => 0,
         };

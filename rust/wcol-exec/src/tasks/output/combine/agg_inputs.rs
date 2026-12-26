@@ -7,33 +7,10 @@ use wcol_aggregate::agg::{
     Agg, FloatEntries, FloatRows, Input, IntEntries, IntRows, TextEntries, TextRows,
 };
 use wcol_aggregate::arena::Kind;
-use wcol_aggregate::combine::CombineError;
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::WcolResult;
 use wcol_data::{Entries, FloatValues, IntValues, WcolColumn};
 
-use super::{combine_error, AggInput, Columns, Inputs};
-
-/// Why taking rows stopped: the combiner failed, or a column is not one its aggregate reads.
-#[derive(Debug, PartialEq)]
-pub(super) enum Failed {
-    Combiner(CombineError),
-    Input(WcolError),
-}
-
-impl From<CombineError> for Failed {
-    fn from(error: CombineError) -> Self {
-        Failed::Combiner(error)
-    }
-}
-
-impl Failed {
-    pub(super) fn describe(self, inputs: &Inputs) -> WcolError {
-        match self {
-            Failed::Combiner(error) => combine_error(error, inputs),
-            Failed::Input(why) => why,
-        }
-    }
-}
+use super::{AggInput, Columns};
 
 /// Each aggregate's input from `rows` of `columns`, with its offset, in the schema's order, in
 /// `room`'s allocation: exactly one each, as [`Keyed::bytes`] counts them. Give the room back
@@ -43,10 +20,10 @@ pub(super) fn agg_inputs<'c>(
     aggs: &[AggInput],
     columns: Columns<'_, 'c>,
     rows: Range<usize>,
-) -> Result<Vec<(Input<'c>, i8)>, Failed> {
+) -> WcolResult<Vec<(Input<'c>, i8)>> {
     let mut values = emptied(mem::take(room));
     for (a, agg) in aggs.iter().enumerate() {
-        let input = input(agg.agg, columns.agg(a), rows.clone()).map_err(Failed::Input)?;
+        let input = input(agg.agg, columns.agg(a), rows.clone())?;
         values.push((input, agg.offset));
     }
     Ok(values)
@@ -71,7 +48,7 @@ pub(super) fn input<'c>(
     let Some(column) = column else {
         return Ok(Input::Rows);
     };
-    let text = || Err(format!("a {agg:?} of column {} reads text", column.column()).into());
+    let text = || Err(format!("an aggregate of column {} reads text", column.column()).into());
     Ok(match *column {
         WcolColumn::I64 { nulls, .. }
         | WcolColumn::F64 { nulls, .. }
@@ -110,11 +87,13 @@ pub(super) fn input<'c>(
                 present: &nulls[rows],
             },
             _ => {
-                return Err(format!("a {agg:?} of column {} reads numbers", column.column()).into())
+                return Err(
+                    format!("an aggregate of column {} reads numbers", column.column()).into(),
+                )
             }
         },
         WcolColumn::I64 { .. } | WcolColumn::F64 { .. } if agg.held() == Some(Kind::Text) => {
-            return Err(format!("a {agg:?} of column {} reads numbers", column.column()).into())
+            return Err(format!("an aggregate of column {} reads numbers", column.column()).into())
         }
         WcolColumn::I64 { values, nulls, .. } => Input::Int {
             values: match values.slice(rows.clone()) {

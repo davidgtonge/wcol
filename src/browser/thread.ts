@@ -11,6 +11,7 @@ import type { EdgeDestination, PreparedTask, RunnableTask, ScanOutput, ScanResul
 import { errorReceipt, receiptError, WcolError, type ErrorReceipt } from "../runtime/error-class.ts";
 import { instantiateWasm } from "../runtime/host/wasm.ts";
 import { connect, givenBytes, moved, type Caller, type Moved, type Port } from "./calls.ts";
+import type { TaskMemory } from "./profile.ts";
 import { blobSource, counted } from "./source.ts";
 import { querySpill, type SpillFile } from "./spill.ts";
 import { threadOf, type QueryMethods, type ThreadIo } from "./threads.ts";
@@ -79,7 +80,7 @@ function threadMethods(query: Caller<QueryMethods>, openSpill: () => Promise<Spi
       return nothing();
     },
     /** Take up the query's next graph, on fresh instances of `module`. */
-    begin: async ({ module, rowMemoryBytes }: { module: WebAssembly.Module; rowMemoryBytes: number }) => {
+    begin: async ({ module, memory }: { module: WebAssembly.Module; memory: TaskMemory }) => {
       const graphId = graphs++;
       const memories: WebAssembly.Memory[] = [];
       /** What the graph's sinks here wrote, held until the query worker takes it. */
@@ -95,7 +96,7 @@ function threadMethods(query: Caller<QueryMethods>, openSpill: () => Promise<Spi
         nextUnit: (taskId) => query("nextUnit", taskId),
         openSink: () => bytesSink((bytes) => (sinkBytes += bytes)),
         spill: (task) => ({ bucket: spill.bucket, keyPrefix: `g${graphId}/t${task.taskId}/` }),
-        rowMemoryBytes,
+        ...memory,
         yieldToEventLoop: async () => {
           const held = memories.reduce((sum, { buffer }) => sum + buffer.byteLength, sinkBytes);
           if (held !== reported) await query("memory", (reported = held));

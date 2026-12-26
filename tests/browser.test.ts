@@ -113,7 +113,7 @@ test("a thread lets go of a graph that has run, and its failures keep their clas
   port1.start();
   port2.start();
   try {
-    await thread("begin", { module: await coordinatorModule(), rowMemoryBytes: MIB });
+    await thread("begin", { module: await coordinatorModule(), memory: { rowMemoryBytes: MIB, budgetShare: 1 } });
     const noTask = (error: unknown) => error instanceof Error && error.message === "the thread has no task 7" && classOf(error) === "bug";
     await assert.rejects(thread("seal", 7), noTask);
     await thread("release", undefined);
@@ -152,6 +152,7 @@ test("threads give the answers one gives", async () => {
     "SELECT COUNT(*) FROM hits",
     "SELECT SUM(ResolutionWidth), MIN(URL) FROM hits WHERE AdvEngineID <> 0",
     "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY RegionID ORDER BY u DESC, RegionID LIMIT 10",
+    "SELECT RegionID, COUNT(*) AS c, SUM(Age), COUNT(DISTINCT UserID), COUNT(DISTINCT URL) FROM hits GROUP BY RegionID ORDER BY c DESC, RegionID LIMIT 10",
     "SELECT URL, COUNT(*) AS c FROM hits WHERE RegionID = -1 GROUP BY URL",
     "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime, WatchID LIMIT 10",
     "SELECT COUNT(*), SUM(LENGTH(a.Title)), MAX(b.URL) FROM hits a JOIN hits b ON a.WatchID = b.WatchID",
@@ -281,6 +282,14 @@ test("a query whose groups outgrow their memory spills them, and answers as one 
     assert.equal(roomy.stats.spilledBytes, 0, keys);
     if (keys === "WatchID, URL") assert.ok(tight.stats.spilledBytes > 1 * MIB, `spilled ${tight.stats.spilledBytes} bytes`);
   }
+});
+
+test("distinct counts of several columns share the memory of one", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const sql = "SELECT URL, COUNT(DISTINCT WatchID) AS w, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY URL ORDER BY w DESC, URL LIMIT 10";
+  const [tight, roomy] = [await query(sql, source, 128 * MIB), await query(sql, source)];
+  assert.equal(tight.text, roomy.text);
+  assert.ok(tight.stats.peakMemoryBytes <= 128 * MIB, `held ${tight.stats.peakMemoryBytes} bytes`);
 });
 
 test("a join whose rows outgrow their memory spills them, and answers as one that has room", async () => {

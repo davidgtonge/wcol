@@ -85,7 +85,8 @@ pub struct HashAggregateConfig {
     /// The most partitions the planner picks on its own for an aggregate written as one
     /// Parquet shard a partition, each shard's sink beside its reducers. At least 1.
     pub max_shards: u32,
-    /// Force this power-of-two count. `None` uses the memory estimate. `Some(1)` stays on gather.
+    /// Force this power-of-two count. `None` uses the memory estimate. `Some(1)` stays on gather,
+    /// but for `COUNT(DISTINCT)`s of several columns, which need two.
     pub reducers: Option<u32>,
     /// Spill overflow groups to R2 instead of hard-failing the group budget. On by
     /// default so a skewed reducer degrades to runs rather than failing the job.

@@ -8,8 +8,10 @@
  * budget all the same is stopped as it does (`runBrowserQuery`).
  */
 
+import type { InProcessOptions } from "../runtime/coordinator/in-process.ts";
 import type { QueryPlan } from "../runtime/coordinator/job-flow.ts";
 import type { JobPlan, JobPlanRequest } from "../runtime/coordinator/plan-dispatch.ts";
+import type { TaskKind } from "../runtime/execution-graph.ts";
 import { WcolError } from "../runtime/error-class.ts";
 
 const MIB = 1024 * 1024;
@@ -72,9 +74,20 @@ function groupBytesFor(profile: BrowserProfile): number {
   return Math.floor(profile.memoryBytes / share / reducersFor(profile));
 }
 
-/** The rows a task that joins, or computes a window, holds before it spills them. */
-export function rowBytesFor(profile: BrowserProfile): number {
-  return Math.floor(profile.memoryBytes / 4 / reducersFor(profile));
+/** What the tasks of a graph may each hold, on every thread alike. */
+export type TaskMemory = Required<Pick<InProcessOptions, "rowMemoryBytes" | "budgetShare">>;
+
+/**
+ * The rows a task that joins, or computes a window, holds before it spills them, and how many
+ * tasks share what `groupBytesFor` gives one: `COUNT(DISTINCT)`s of several columns have reducers
+ * each, all in the query's one budget.
+ */
+export function taskMemoryFor(profile: BrowserProfile, tasks: readonly { kind: TaskKind }[]): TaskMemory {
+  const reducers = tasks.filter(({ kind }) => kind === "reducer").length;
+  return {
+    rowMemoryBytes: Math.floor(profile.memoryBytes / 4 / reducersFor(profile)),
+    budgetShare: Math.max(1, Math.ceil(reducers / reducersFor(profile))),
+  };
 }
 
 /** Bytes a JSON answer may take: a quarter of the budget, as it is built in Wasm memory. */

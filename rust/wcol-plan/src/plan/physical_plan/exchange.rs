@@ -269,7 +269,7 @@ pub(super) fn hash_exchange_for(
         }
     }
     let reducers = match hash.reducers {
-        Some(fixed) if fixed <= 1 => return gather(),
+        Some(fixed) if fixed <= 1 && !several => return Ok(None),
         // An explicit count is the caller's choice: only the stream limit bounds it, not
         // the ceiling the planner keeps for its own choice.
         Some(fixed) => {

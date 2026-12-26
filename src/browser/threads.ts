@@ -8,6 +8,7 @@ import { COORDINATOR_SLOT } from "../runtime/execution-graph.ts";
 import type { GraphRemote } from "../runtime/coordinator/run-graph.ts";
 import { errorReceipt, receiptError, WcolError } from "../runtime/error-class.ts";
 import { connect, copiedBytes, givenBytes, moved, type Caller, type Port } from "./calls.ts";
+import type { TaskMemory } from "./profile.ts";
 import type { ThreadMethods } from "./thread.ts";
 
 /** What a graph's threads ask of the query worker. */
@@ -52,7 +53,7 @@ export type ThreadsGraph = {
 
 export type QueryThreads = {
   /** Take up the query's next graph. */
-  graph(host: ThreadHost, rowMemoryBytes: number): Promise<ThreadsGraph>;
+  graph(host: ThreadHost, memory: TaskMemory): Promise<ThreadsGraph>;
   /** Delete the threads' spill files, and stop them; resolves with what they did together. */
   end(): Promise<ThreadIo>;
   /**
@@ -157,9 +158,9 @@ export async function startThreads(count: number, module: WebAssembly.Module, op
     throw error;
   }
   return {
-    graph: async (next, rowMemoryBytes) => {
+    graph: async (next, memory) => {
       current = next;
-      await Promise.all(threads.map(({ call }) => call("begin", { module, rowMemoryBytes })));
+      await Promise.all(threads.map(({ call }) => call("begin", { module, memory })));
       return {
         remote,
         release: async () => {

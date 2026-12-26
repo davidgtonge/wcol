@@ -35,7 +35,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
       ["<code>WITH</code>, queries in <code>FROM</code>, <code>UNION</code>, <code>INTERSECT</code>, <code>EXCEPT</code>, <code>IN (SELECT …)</code>, and subqueries of one value", EVERYWHERE],
       ["<code>EXISTS</code>, and subqueries that refer to the outer row", EVERYWHERE],
       ["<code>SELECT *</code> and <code>SELECT t.*</code>, of a join too", EVERYWHERE],
-      ["More groups than fit in memory", ["yes", "no", "yes"], "They go to disk, or to R2 on Cloudflare."],
+      ["More groups than fit in memory", EVERYWHERE, "They go to disk: in the browser to its private storage, on Cloudflare to R2."],
       ["<code>ROLLUP</code>, <code>CUBE</code>, <code>GROUPING SETS</code>", EVERYWHERE, "Not by a boolean."],
       ["<code>WITH RECURSIVE</code>, <code>PIVOT</code>", NOWHERE],
     ],
@@ -55,7 +55,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     group: "Aggregates",
     rows: [
       ["<code>COUNT</code>, <code>SUM</code>, <code>AVG</code>, <code>MIN</code>, <code>MAX</code>, and <code>FILTER (WHERE …)</code>", EVERYWHERE],
-      ["<code>COUNT(DISTINCT x)</code> and, of numbers, <code>APPROX_COUNT_DISTINCT</code>", EVERYWHERE, "In the browser, <code>COUNT(DISTINCT x)</code> of one column a query."],
+      ["<code>COUNT(DISTINCT x)</code> and, of numbers, <code>APPROX_COUNT_DISTINCT</code>", EVERYWHERE],
       ["<code>STDDEV</code>, <code>VARIANCE</code>, <code>COVAR</code> and <code>CORR</code>, of a sample or a population", EVERYWHERE],
       [
         "<code>MEDIAN</code>, <code>QUANTILE_CONT</code>, <code>QUANTILE_DISC</code>, and <code>PERCENTILE_CONT</code> and <code>PERCENTILE_DISC</code> <code>WITHIN GROUP</code>",

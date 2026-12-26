@@ -11,7 +11,7 @@ import { bytesSink, createInProcessRemote, type InProcessOptions } from "../runt
 import { bySlot, runGraph } from "../runtime/coordinator/run-graph.ts";
 import { localWork } from "../runtime/coordinator/unit-claims.ts";
 import type { WcolStreamWasm } from "../runtime/host/wasm-stream.ts";
-import { admit, browserProfile, planRequestFor, resultBytesFor, rowBytesFor, type BrowserProfile, type TableLocation } from "./profile.ts";
+import { admit, browserProfile, planRequestFor, resultBytesFor, taskMemoryFor, type BrowserProfile, type TableLocation } from "./profile.ts";
 import { counted } from "./source.ts";
 import { querySpill, type SpillFile } from "./spill.ts";
 import { needsThreads, type QueryThreads } from "./threads.ts";
@@ -111,6 +111,7 @@ export async function runBrowserQuery(query: BrowserQuery): Promise<{ text: stri
       const graphId = graphs++;
       let confirmed: Promise<void> | undefined;
       const nextUnit = localWork(graph.tasks);
+      const memory = taskMemoryFor(profile, graph.tasks);
       // The coordinator slot's tasks run on the instance that planned the query, and every other
       // slot's on one of its own, for each graph.
       const options: InProcessOptions = {
@@ -130,7 +131,7 @@ export async function runBrowserQuery(query: BrowserQuery): Promise<{ text: stri
         },
         openSink: () => bytesSink((bytes) => (heldBytes += bytes)),
         spill: (task) => ({ bucket: spill.bucket, keyPrefix: `g${graphId}/t${task.taskId}/` }),
-        rowMemoryBytes: rowBytesFor(profile),
+        ...memory,
         yieldToEventLoop: guardedYield,
       };
       const here = createInProcessRemote(options);
@@ -156,7 +157,7 @@ export async function runBrowserQuery(query: BrowserQuery): Promise<{ text: stri
             }
           },
         },
-        rowBytesFor(profile),
+        memory,
       );
       const ran = await runGraph({ ...plan, remote: bySlot(here, nodes.remote), signal: stopped.signal });
       // Before the next graph, which may run here alone: nothing the threads held is left uncounted.

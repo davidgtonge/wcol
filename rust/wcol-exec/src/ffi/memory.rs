@@ -8,8 +8,10 @@
 //! handle is null or live (not yet closed), and the host is single-threaded and never
 //! calls in re-entrantly.
 
-// The shared contract above covers each `unsafe extern "C"` export.
-#![allow(clippy::missing_safety_doc)]
+#![expect(
+    clippy::missing_safety_doc,
+    reason = "the shared contract above covers each `unsafe extern \"C\"` export"
+)]
 
 use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 
@@ -24,7 +26,9 @@ pub extern "C" fn wcs_alloc(len: u32) -> *mut u8 {
     if len == 0 {
         return ptr::null_mut();
     }
-    let layout = Layout::from_size_align(len as usize, 1).unwrap();
+    // More than `isize::MAX` bytes, which only wasm32's `u32` can ask for, is no layout: it
+    // traps, as out of memory does below.
+    let layout = Layout::from_size_align(len as usize, 1).expect("at most isize::MAX bytes");
     // Hosts write through the pointer without checking it: out of memory must trap here,
     // not hand back null.
     // SAFETY: `len` is not 0.
@@ -40,7 +44,7 @@ pub unsafe extern "C" fn wcs_dealloc(p: *mut u8, len: u32) {
     if p.is_null() || len == 0 {
         return;
     }
-    let layout = Layout::from_size_align(len as usize, 1).unwrap();
+    let layout = Layout::from_size_align(len as usize, 1).expect("the layout `wcs_alloc` made");
     // SAFETY: `p` came from `wcs_alloc(len)`, which allocates with this layout.
     unsafe { dealloc(p, layout) };
 }
@@ -138,7 +142,7 @@ pub fn last_error_bytes() -> Option<(*const u8, u32)> {
 
 /// Function address kept alive by the cdylib. `*const ()` is not `Sync`.
 /// The pointer is intentionally unread; the relocation is the point.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the pointer is never read")]
 #[derive(Clone, Copy)]
 pub struct FfiSymbol(*const ());
 

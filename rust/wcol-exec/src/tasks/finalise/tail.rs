@@ -413,3 +413,6 @@ fn limit(
     out.refill_from(&batch.view_with(&mut columns), &rows)?;
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests;

@@ -498,3 +498,16 @@ fn text_past_4_gib_is_refused() {
     let bug = push_bytes(&mut numbers, b"a", 1).unwrap_err();
     assert_eq!(bug.class(), ErrorClass::Bug);
 }
+
+/// A table's text is text whatever it spells: digits order as bytes, as DuckDB orders a
+/// VARCHAR, though one of them is past `i64`.
+#[test]
+fn text_that_spells_integers_sorts_as_bytes() {
+    let ids: &[Option<&[u8]>] = &[Some(b"9"), Some(b"10"), Some(b"99999999999999999999")];
+    let key = RowSortKey {
+        column: 1,
+        order: KeyOrder::ASCENDING,
+    };
+    let sorted = sort_rows(&[utf8_batch(&[0, 1, 2], ids)], &[key]).unwrap();
+    assert_eq!(ids_of(&sorted), vec![1, 0, 2]);
+}

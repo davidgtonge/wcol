@@ -6,11 +6,10 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { WcolError } from "../src/runtime/error-class.ts";
+import { SPILL_OP_GROW } from "../src/runtime/host/pool-step.ts";
+import { SPILL_OP_RUN_PUT } from "../src/runtime/host/spill-r2-pool-driver.ts";
 import { createStreamPool, type CreateStreamPoolOptions, type StreamPool } from "../src/runtime/host/stream-pool.ts";
 import { FINISHED, PARKED, PROGRESS, RUNNABLE, SPILL, scriptedPool, type ScriptedPool } from "./helpers/scripted-pool.ts";
-
-const SPILL_OP_RUN_PUT = 5;
-const SPILL_OP_GROW = 8;
 
 /** Until every microtask, and every yield already asked for, has run. */
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve));

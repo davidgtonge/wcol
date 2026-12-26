@@ -55,7 +55,7 @@ pub(crate) fn after(r: &Reducer, before: Before) {
     }
     if let Some(w) = before.refused {
         let spilling = match &r.phase {
-            Phase::Spilling { spill, .. } => spill.widen.is_some_and(|now| now.column == w.column),
+            Phase::Spilling { then, .. } => then.widen().is_some_and(|now| now.column == w.column),
             _ => false,
         };
         let wide = c.resident.table.states().width(w.column) >= w.to;
@@ -159,15 +159,12 @@ fn phase(r: &Reducer) {
                     assert!(unsent, "output before the streams ended");
                     assert!(frame.next < frame.decoded.1, "no row to spill for");
                 }
-                Then::Rebuild(of) => {
+                Then::Rebuild { of, .. } => {
                     check_folds(of.folds, pairs);
                     assert!(of.has_rows(), "no row to spill for");
                 }
-                Then::Finish(folds) => {
-                    check_folds(*folds, pairs);
-                    let folding = pairs && *folds == Folds::WHOLE;
-                    assert!(spill.widen.is_none() || folding, "no fold to widen for");
-                }
+                Then::Refold { .. } => assert!(pairs, "nothing to fold"),
+                Then::Finish(folds) => check_folds(*folds, pairs),
             }
         }
         Phase::Folding { .. } => assert!(pairs && groups > 0, "nothing to fold"),

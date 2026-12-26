@@ -500,13 +500,11 @@ enum Room {
 }
 
 /// A spill of the resident groups, by partition in their order, as `run`; `written` of them are
-/// committed. Once the run is sealed the groups are released, and the column the spill was for,
-/// if any, widens in the emptied table.
+/// committed. Once the run is sealed the groups are released.
 struct Spill {
     run: Run,
     written: usize,
     target: spill::Target,
-    widen: Option<Widen>,
 }
 
 /// A spill run and the bytes written to it.
@@ -520,18 +518,37 @@ struct Run {
     refused: bool,
 }
 
-/// What a reducer does once a spill is done.
+/// What a reducer does once a spill is done. `widen` is the column the spill was for, if any,
+/// which the emptied table widens first.
 enum Then {
     /// Apply the rest of the pending frame, whose next row found no room.
     Receive {
         frame: PendingFrame,
         intake: bypass::Intake,
+        widen: Option<Widen>,
     },
     /// Take the rest of the partition's rows.
-    Rebuild(spill::Rebuild),
+    Rebuild {
+        of: spill::Rebuild,
+        widen: Option<Widen>,
+    },
+    /// Rebuild the next partition: the source's pairs, all taken, found no room to fold in, and
+    /// each partition of them folds fewer.
+    Refold { widen: Option<Widen> },
     /// Rebuild the next partition: the spill took the last of the source's groups, whose pairs
     /// fold so.
     Finish(spill::Folds),
+}
+
+impl Then {
+    fn widen(&self) -> Option<Widen> {
+        match *self {
+            Then::Receive { widen, .. } | Then::Rebuild { widen, .. } | Then::Refold { widen } => {
+                widen
+            }
+            Then::Finish(_) => None,
+        }
+    }
 }
 
 /// A group held out of the table: its key and the key's hash, its row, and its sketches. When

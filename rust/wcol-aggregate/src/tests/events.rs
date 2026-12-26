@@ -17,6 +17,7 @@ enum Rest {
     Rebuilding(Wait),
     ToReceive(Wait),
     ToRebuild(Wait),
+    ToRefold(Wait),
     ToFinish(Wait),
     Folding(Wait),
     Sending,
@@ -40,7 +41,7 @@ enum Wait {
 /// Every one a run rests at.
 fn every_rest() -> Vec<Rest> {
     use {Rest::*, Wait::*};
-    let spills = [ToReceive as fn(Wait) -> Rest, ToRebuild, ToFinish];
+    let spills = [ToReceive as fn(Wait) -> Rest, ToRebuild, ToRefold, ToFinish];
     let spills = spills.iter().flat_map(|to| [Write, Seal, Keep].map(to));
     let mut every = vec![
         Receiving(Input),
@@ -85,7 +86,8 @@ fn rest(r: &Reducer) -> Rest {
             };
             match then {
                 Then::Receive { .. } => Rest::ToReceive(wait),
-                Then::Rebuild(_) => Rest::ToRebuild(wait),
+                Then::Rebuild { .. } => Rest::ToRebuild(wait),
+                Then::Refold { .. } => Rest::ToRefold(wait),
                 Then::Finish(_) => Rest::ToFinish(wait),
             }
         }
@@ -191,6 +193,7 @@ fn expected(rest: Rest, kind: Kind, op: Op) -> Comes {
             | Rest::Rebuilding(wait)
             | Rest::ToReceive(wait)
             | Rest::ToRebuild(wait)
+            | Rest::ToRefold(wait)
             | Rest::ToFinish(wait)
             | Rest::Folding(wait),
         ) => match wait {
@@ -282,7 +285,11 @@ fn after(case: &Case, steps: usize) -> (Reducer, Host) {
 
 /// Run `r` on to the end: the groups it output.
 fn finish(case: &Case, r: &mut Reducer, host: &mut Host) -> u64 {
-    while rest(r) != Rest::Finished {
+    for steps in 0.. {
+        if rest(r) == Rest::Finished {
+            break;
+        }
+        assert!(steps < 10_000, "asked for the same again and again");
         let event = answer(case, host, r);
         if let Action::Failed(error) = step(r, event) {
             panic!("{error:?}");

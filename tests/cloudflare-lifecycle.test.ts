@@ -10,9 +10,9 @@ import { destinationForPort } from "../cloudflare/src/node/scan.ts";
 import { createPoolInputLatch } from "../src/runtime/host/pool-streams.ts";
 import {
   NODE_HASH_LEASE_MS,
-  beginNodeExecution,
+  claimNode,
   nodeLeaseExpired,
-  ownsExecution,
+  releaseNode,
   touchNodeLease,
 } from "../cloudflare/src/node/session.ts";
 import type { HashIngressHolder } from "../cloudflare/src/node/types.ts";
@@ -23,25 +23,20 @@ import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 describe("node execution lease", () => {
   it("rejects a second execution and ignores a stale release", () => {
     const now = 1_000;
-    const first = beginNodeExecution(null, 1, { jobId: "job", executionAttempt: 1 }, now);
-    assert.throws(() => beginNodeExecution(first, 2, { jobId: "other", executionAttempt: 1 }), /node is executing job attempt 1/);
-    let current: typeof first | null = first;
-    const release = (id: number) => {
-      if (!ownsExecution(current, id)) return false;
-      current = null;
-      return true;
-    };
-    const second = beginNodeExecution(null, 2, { jobId: "job", executionAttempt: 2 }, now);
-    current = second;
-    assert.equal(release(first.id), false);
-    assert.equal(current?.id, second.id);
-    assert.equal(release(second.id), true);
-    assert.equal(current, null);
+    const first = claimNode({ kind: "unclaimed" }, 1, { jobId: "job", executionAttempt: 1 }, now);
+    assert.throws(() => claimNode(first, 2, { jobId: "other", executionAttempt: 1 }), /node is executing job attempt 1/);
+    const second = claimNode(releaseNode(first, 1, "done", now).hold, 2, { jobId: "job", executionAttempt: 2 }, now);
+    const stale = releaseNode(second, first.execution.id, "late", now);
+    assert.equal(stale.released, null);
+    assert.equal(stale.hold, second);
+    const ended = releaseNode(second, second.execution.id, "done", now);
+    assert.equal(ended.released, second);
+    assert.equal(ended.hold.kind, "released");
   });
 
   it("keeps a progressing reducer past the original alarm", () => {
     const now = 5_000;
-    const execution = beginNodeExecution(null, 1, { jobId: "job", executionAttempt: 1 }, now);
+    const { execution } = claimNode({ kind: "unclaimed" }, 1, { jobId: "job", executionAttempt: 1 }, now);
     const alarmAt = now + NODE_HASH_LEASE_MS;
     touchNodeLease(execution, alarmAt - 1);
     assert.equal(nodeLeaseExpired(execution, alarmAt), false);
@@ -64,6 +59,18 @@ describe("node execution lease", () => {
     abortHashAttemptOnNode(holder, { jobId: "old", executionAttempt: 1, error: "stale" });
     assert.equal(aborted, false);
     assert.equal(holder.session?.jobId, "live");
+  });
+});
+
+describe("a task prepared on a node", () => {
+  it("is refused when its attempt was aborted while the node's alarm was being set", async () => {
+    const state = { abort: async (): Promise<unknown> => undefined };
+    const storage = { setAlarm: () => state.abort(), deleteAlarm: async () => undefined };
+    const node = new WcolNode({ id: "node", storage, waitUntil: () => undefined } as unknown as DurableObjectState, {} as never);
+    const attempt = { jobId: "job", executionAttempt: 1, step: 0 };
+    state.abort = () => node.abortHashAttempt({ ...attempt, error: "superseded" });
+    const params = { ...attempt, deployId: "", heartbeatMs: 1_000, taskId: 1, slot: 1, program: new Uint8Array(), sources: [], expectedScans: 1 };
+    await assert.rejects(node.prepareReducer(params), /attempt 1 of job was released on this node before its task was prepared/);
   });
 });
 

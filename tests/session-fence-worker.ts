@@ -5,7 +5,7 @@
  */
 
 import { DurableObject } from "cloudflare:workers";
-import { beginNodeExecution, releaseIfOwner, type NodeExecution, type SessionEnd } from "../cloudflare/src/node/session.ts";
+import { claimNode, lastEndOf, releaseNode, type NodeHold } from "../cloudflare/src/node/session.ts";
 
 type FenceEnv = {
   FENCE: {
@@ -32,28 +32,26 @@ function macrotask(): Promise<void> {
 
 export class SessionFence extends DurableObject<FenceEnv> {
   async exercise(): Promise<FenceResult> {
-    let current: NodeExecution | null = beginNodeExecution(null, 1, { jobId: "j", executionAttempt: 1 });
-    const oldId = current.id;
-    // Assigned inside a callback, so the annotation keeps TypeScript from narrowing it to null.
-    let lastEnd = null as SessionEnd | null;
+    const first = claimNode({ kind: "unclaimed" }, 1, { jobId: "j", executionAttempt: 1 });
+    let current: NodeHold = first;
+    const oldId = first.execution.id;
     const release = (executionId: number, reason: string): boolean => {
-      const released = releaseIfOwner(current, executionId, reason);
-      if (!released.ended) return false;
-      lastEnd = released.ended;
-      current = released.current;
-      return true;
+      const { hold, released } = releaseNode(current, executionId, reason);
+      current = hold;
+      return released !== null;
     };
     const late = (async () => {
       await macrotask();
       return release(oldId, "stream settled");
     })();
     release(oldId, "abortHashAttempt");
-    current = beginNodeExecution(current, 2, { jobId: "j", executionAttempt: 2 });
+    const second = claimNode(current, 2, { jobId: "j", executionAttempt: 2 });
+    current = second;
     const lateReleased = await late;
     return {
       lateReleased,
-      currentId: current?.id ?? null,
-      lastReason: lastEnd?.reason ?? null,
+      currentId: current === second ? second.execution.id : null,
+      lastReason: lastEndOf(current)?.reason ?? null,
     };
   }
 }

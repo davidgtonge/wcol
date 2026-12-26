@@ -5,6 +5,10 @@
 //! operation id ([`Scanner::read_buffer`]), and reports each completion by that id. Pure kernels
 //! decode bytes into caller-provided buffers; [`Scanner::step`] drives them. See `docs/scanner.md`,
 //! and the plan and its phases in `docs/plan.md`.
+//!
+//! The crate also writes Parquet ([`ParquetEncode`]): sans-I/O too, its bytes taken by the host,
+//! but with memory bounded by its config as rows arrive, not sized at open. `writer.rs` says how
+//! its rules differ from the scanner's.
 #![deny(unsafe_code)]
 
 mod alloc;

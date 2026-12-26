@@ -378,6 +378,26 @@ fn pages_at_their_largest_fit_the_room_made_for_them() {
     }
 }
 
+/// A file ends once: ending it again writes nothing, and rows given after its footer, which
+/// would follow it in the file, are an error, the fault of whoever holds the sink.
+#[test]
+fn a_file_that_has_its_footer_takes_no_more_rows() {
+    let schema = vec![column("n", false, PhysicalType::Int64)];
+    let mut sink = ParquetEncode::open_typed(schema, ParquetEncodeConfig::default()).unwrap();
+    sink.push_rows(&ints(&[1], &[1])).unwrap();
+    sink.finish_file().unwrap();
+    let mut file = Vec::new();
+    sink.take_output(&mut file);
+    sink.finish_file().unwrap();
+    assert!(sink.take_pieces().is_empty());
+    let error = sink.push_rows(&ints(&[2], &[1])).unwrap_err();
+    assert_eq!(
+        (error.class(), error.as_str()),
+        (ErrorClass::Bug, "rows after the parquet file's footer")
+    );
+    assert!(sink.take_pieces().is_empty());
+}
+
 /// A deterministic generator for [`golden_batches`].
 struct Lcg(u64);
 

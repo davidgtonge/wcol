@@ -1,6 +1,6 @@
 use super::super::{plan_query, Body, Column, Numbers, OutputSource, WcolLogicalPlan};
 use super::*;
-use crate::plan::sql_parser::{parse_sql_v0, unnest, FrameBound, OutputItem};
+use crate::plan::sql_parser::{parse_query, unnest, FrameBound, OutputItem};
 use wcol_exec::program::compute::Value;
 use wcol_exec::program::types::{KeyOrder, SortKey};
 
@@ -22,7 +22,7 @@ fn columns() -> Vec<Column<'static>> {
 }
 
 fn plan(sql: &str) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
-    let query = unnest(parse_sql_v0(sql).unwrap(), Box::leak(Box::default()))?;
+    let query = unnest(parse_query(sql).unwrap(), Box::leak(Box::default()))?;
     plan_query(&query, &columns())
 }
 
@@ -54,7 +54,7 @@ fn key(column: u32, descending: bool) -> SortKey {
 fn over_parses_partition_order_and_frame() {
     let sql = "SELECT sum(b) OVER (PARTITION BY a, t ORDER BY b DESC ROWS BETWEEN 6 PRECEDING \
                AND UNBOUNDED FOLLOWING) w, row_number() OVER () FROM x";
-    let query = parse_sql_v0(sql).unwrap();
+    let query = parse_query(sql).unwrap();
     let Expr::Window(window) = &query.select[0].expr else {
         panic!("not a window");
     };
@@ -75,7 +75,7 @@ fn over_parses_partition_order_and_frame() {
     );
     assert_eq!(query.select[0].alias.unwrap().0, "w");
     assert!(matches!(&query.select[1].expr, Expr::Window(w) if w.frame.is_none()));
-    let short = parse_sql_v0("SELECT count(*) OVER (ORDER BY a RANGE UNBOUNDED PRECEDING) FROM x");
+    let short = parse_query("SELECT count(*) OVER (ORDER BY a RANGE UNBOUNDED PRECEDING) FROM x");
     let Expr::Window(window) = &short.unwrap().select[0].expr else {
         panic!("not a window");
     };
@@ -88,7 +88,7 @@ fn over_parses_partition_order_and_frame() {
             FrameBound::CurrentRow
         )
     );
-    assert!(parse_sql_v0("SELECT rank() OVER (ROWS 3 FOLLOWING AND) FROM x").is_err());
+    assert!(parse_query("SELECT rank() OVER (ROWS 3 FOLLOWING AND) FROM x").is_err());
 }
 
 /// Each window adds a column after the table's and its row id's, which the projection keeps

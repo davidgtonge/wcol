@@ -214,7 +214,7 @@ fn held(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column};
+    use crate::plan::sql_parser::{parse_query, plan_query, Column};
     use wcol_data::catalog::ColumnKind;
     use wcol_exec::program::result_columns::Print;
 
@@ -236,7 +236,7 @@ mod tests {
             step("near", Near),
         ];
         let sql = format!("SELECT {value} AS v FROM t");
-        plan_query(&parse_sql_v0(&sql).unwrap(), &table).err()
+        plan_query(&parse_query(&sql).unwrap(), &table).err()
     }
 
     /// The [`refusal`] of `round` over the rows and, each column under a SUM, over groups.

@@ -246,11 +246,7 @@ fn however_the_host_answers_the_rows_are_the_same() {
     for scan in scans {
         let expected = task_rows(&file, &scan, PLAIN).unwrap();
         for (part, slot) in [(1000, 64 << 10), (7, 256)] {
-            let host = Host {
-                part,
-                slot,
-                ..PLAIN
-            };
+            let host = Host { part, slot };
             assert_eq!(task_rows(&file, &scan, host).unwrap(), expected);
         }
     }

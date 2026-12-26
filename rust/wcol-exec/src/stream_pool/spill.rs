@@ -115,16 +115,19 @@ impl StreamPoolSession {
         Ok(into.as_mut_ptr())
     }
 
-    /// The host ran the waiting op: a reducer's spill op or growth, or those of a task that
-    /// keeps rows.
-    pub fn complete_spill(&mut self, ok: bool) -> WcolResult<()> {
-        let answer = HostAnswer::of(ok);
-        match &mut self.driver {
-            Driver::Reduce(task) => task.complete_spill(answer),
-            Driver::Scan(scan) => scan.task.grown(answer).map_err(WcolError::from),
-            Driver::Finalise(f) => f.complete(answer),
-            Driver::Join(join) => join.task.complete(answer),
-            Driver::PageCopy(_) => Err(WcolError::from("spill on a session that does not spill")),
+    /// The host's answer to the waiting op ([`Self::spill_op`]): a reducer's spill op or growth,
+    /// or those of a task that keeps rows.
+    pub fn complete_spill(&mut self, answer: HostAnswer) -> WcolResult<()> {
+        match (&mut self.driver, answer) {
+            (Driver::Reduce(task), _) => task.complete_spill(answer),
+            (Driver::Scan(scan), HostAnswer::Growth(grant)) => {
+                scan.task.grown(grant).map_err(WcolError::from)
+            }
+            (Driver::Finalise(f), _) => f.complete(answer),
+            (Driver::Join(join), _) => join.task.complete(answer),
+            (Driver::Scan(_), HostAnswer::Run(_)) | (Driver::PageCopy(_), _) => {
+                Err(WcolError::from("spill on a session that does not spill"))
+            }
         }
     }
 }

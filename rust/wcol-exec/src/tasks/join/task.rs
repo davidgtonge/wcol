@@ -38,7 +38,7 @@ use crate::tasks::output::{
 use crate::tasks::row_spill::{self, Holding, Needs, RowSpill, Step};
 use crate::tasks::scan::task::ScanTaskError;
 use crate::transport::port_budget::Slots;
-use crate::transport::spill::{HostAnswer, Room, RunParts};
+use crate::transport::spill::{Grant, HostAnswer, Room, RunParts};
 use probe::Probe;
 
 mod probe;
@@ -343,10 +343,10 @@ impl JoinTask {
 
     /// The host granted the growth asked for, or refused it: then the rows it holds spill, or, if
     /// that would not part them, the task fails.
-    fn grown(&mut self, answer: HostAnswer) -> WcolResult<()> {
+    fn grown(&mut self, grant: Grant) -> WcolResult<()> {
         match self.room.asking() {
-            None => self.output.grown(answer),
-            Some(_) => match (self.room.answer(answer), &mut self.stage) {
+            None => self.output.grown(grant),
+            Some(_) => match (self.room.answer(grant), &mut self.stage) {
                 (Ok(()), Stage::Holding(held)) if !held.asked => {
                     self.ask_to_hold();
                     Ok(())
@@ -371,9 +371,9 @@ impl JoinTask {
 
     /// The host has answered the growth it waited on, or run the run operation.
     pub(crate) fn complete(&mut self, answer: HostAnswer) -> WcolResult<()> {
-        match self.growth() {
-            Some(_) => self.grown(answer),
-            None => self.spill.complete(answer),
+        match answer {
+            HostAnswer::Growth(grant) => self.grown(grant),
+            HostAnswer::Run(ran) => self.spill.complete(ran),
         }
     }
 

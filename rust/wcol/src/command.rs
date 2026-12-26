@@ -574,7 +574,7 @@ fn query(args: Vec<String>, export: &Progress) -> WcolResult<()> {
         end_after(limit, export.clone())?;
     }
     let takes = takes(&args)?;
-    alloc_track::fit_pages_to_budget(Some(takes.budget));
+    alloc_track::fit_pages(Some(takes.budget));
     if args.output.is_some() {
         alloc_track::free_at_once(takes.budget);
     }

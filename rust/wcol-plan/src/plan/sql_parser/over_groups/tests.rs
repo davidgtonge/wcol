@@ -3,7 +3,7 @@ use super::super::{parse_query, unnest};
 /// Whether `sql` rewrites to what `expected` parses to, its nested queries numbered alike.
 fn rewrites(sql: &str, expected: &str) {
     let names = Box::leak(Box::default());
-    let rewritten = unnest(parse_query(sql).expect("parses"), names).expect("rewrites");
+    let rewritten = unnest(parse_query(sql).expect("parses"), &[], names).expect("rewrites");
     let expected = parse_query(expected).expect("expected parses");
     assert_eq!(rewritten, expected, "{sql}");
 }

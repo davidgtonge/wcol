@@ -172,7 +172,7 @@ fn source_reads<'a>(
     let columns = match source {
         Source::Named(name) => {
             let table = tables.iter().rfind(|table| same_name(table.name, *name));
-            let table = table.ok_or(PlanError::UnknownTable)?;
+            let table = table.ok_or_else(|| PlanError::UnknownTable(name.0.into()))?;
             let name = alias.unwrap_or(*name);
             let columns = table.columns.clone();
             return Ok(vec![Named { name, columns }]);
@@ -281,7 +281,7 @@ impl<'a> Scope<'_, 'a> {
             .flat_map(|read| &read.columns)
             .find(|(own, _)| same_name(Ident(own), name))
             .map(|(_, ty)| *ty)
-            .ok_or(PlanError::UnknownColumn)
+            .ok_or_else(|| PlanError::UnknownColumn(name.0.into()))
     }
 
     /// The type that holds every one of `values`.

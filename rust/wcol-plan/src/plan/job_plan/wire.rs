@@ -9,7 +9,7 @@ use crate::plan::physical_plan::GroupBytes;
 use crate::plan::refusal::bad_input;
 use crate::plan::table_files::TableFile;
 use std::sync::Arc;
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::{encode_result_columns, ResultColumn};
 use wcol_parquet::Plan;
 
@@ -185,8 +185,7 @@ pub fn concat_program_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
     for _ in 0..count {
         let file_size = take_u64(&mut cur)?;
         let footer_bytes = take_bytes(&mut cur)?;
-        let plan = wcol_parquet::plan_footer(footer_bytes, file_size)
-            .map_err(|err| WcolError::from(err).context("footer"))?;
+        let plan = wcol_parquet::plan_footer(footer_bytes, file_size)?;
         footers.push(plan);
     }
     crate::plan::parquet_concat::concat_program_from_footers(&footers)
@@ -220,8 +219,7 @@ pub(crate) fn take_footers(cur: &mut &[u8]) -> WcolResult<Vec<Arc<Plan>>> {
     for _ in 0..count {
         let file_size = take_u64(cur)?;
         let footer = take_bytes(cur)?;
-        let plan = wcol_parquet::plan_footer(footer, file_size)
-            .map_err(|err| WcolError::from(err).context("parquet footer"))?;
+        let plan = wcol_parquet::plan_footer(footer, file_size)?;
         footers.push(Arc::new(plan));
     }
     Ok(footers)

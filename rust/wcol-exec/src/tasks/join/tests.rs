@@ -216,19 +216,19 @@ fn run_within(
                 }
             }
             JoinAction::Host => {
-                let ok = match task.growth() {
+                let answer = match task.growth() {
                     Some(plan) => {
                         let plan = decode_grow(plan).unwrap();
                         let ok = plan.bytes() <= room;
                         room -= if ok { plan.extra_bytes } else { 0 };
-                        ok
+                        HostAnswer::growth(ok)
                     }
                     None => {
                         serve_run(task, &mut runs);
-                        true
+                        HostAnswer::run(true)
                     }
                 };
-                task.complete(HostAnswer::of(ok))?;
+                task.complete(answer)?;
             }
             JoinAction::Progress => {}
             JoinAction::Finished => {

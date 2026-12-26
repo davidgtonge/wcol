@@ -17,7 +17,7 @@ use crate::plan::physical_plan::{
     lower_to_physical, Merge, ParquetMetadataCatalog, PhysicalPlannerConfig, ScanPlan, Shape, Sink,
     WcolPhysicalPlan,
 };
-use crate::plan::refusal::refused;
+use crate::plan::refusal::UNSUPPORTED;
 use crate::plan::result::{
     export_steps, finalize_steps, result_columns, row_file, row_frames, row_steps,
     window_root_steps, window_task_steps,
@@ -269,8 +269,6 @@ pub(crate) fn lower_rows(
     }
 }
 
-const UNSUPPORTED: &str = "sql is not supported by the planner";
-
 /// [`parse_arranged`], its joins, set operations and EXISTS rewritten ([`unnest`]); the names
 /// the rewrites make up kept in `names`.
 pub(crate) fn parse_sql<'s>(
@@ -287,8 +285,7 @@ pub(crate) fn parse_arranged<'s>(
     tables: &[TableShape<'_>],
     names: &'s Names,
 ) -> WcolResult<Written<'s>> {
-    let mut written = parse_query(sql)
-        .map_err(|err| refused(format!("{UNSUPPORTED}: {} at {}", err.msg, err.at)))?;
+    let mut written = parse_query(sql)?;
     arrange(&mut written, tables, names).map_err(sql_error)?;
     Ok(written)
 }

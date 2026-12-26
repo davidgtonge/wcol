@@ -47,17 +47,15 @@ fn runs_read_back_from_their_extents() {
     assert_eq!((err.class(), err.to_string()), (ErrorClass::Bug, why));
 }
 
-/// A growth holds its temporary bytes from its grant until the step that grows; any other op,
-/// and a growth refused, is over at its completion.
+/// A growth holds its temporary bytes from its grant until the step that grows; a growth
+/// refused is over at its answer.
 #[test]
-fn only_a_granted_growth_outlives_its_completion() {
+fn only_a_granted_growth_outlives_its_answer() {
     use SpillOp::{Asked, Granted, None, Out};
     assert!(Out.pending() && Asked.pending());
     assert!(!None.pending() && !Granted.pending());
-    assert_eq!(Asked.completed(true), Granted);
-    assert_eq!(Asked.completed(false), None);
-    assert_eq!(Out.completed(true), None);
-    assert_eq!(Out.completed(false), None);
+    assert_eq!(SpillOp::grown(Grant::Granted), Granted);
+    assert_eq!(SpillOp::grown(Grant::Refused), None);
 }
 
 /// Ops are placed when they are taken and may run later, in any order, on any thread: a put

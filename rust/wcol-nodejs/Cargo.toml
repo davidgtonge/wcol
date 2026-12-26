@@ -8,8 +8,10 @@ license = "MIT"
 [lints]
 workspace = true
 
+# Only the add-on: with an `rlib` beside it, Cargo builds this crate and all it depends on without
+# the release profile's LTO, which a library that may be linked again cannot have.
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib"]
 
 [dependencies]
 wcol = { path = "../wcol", features = ["native"] }

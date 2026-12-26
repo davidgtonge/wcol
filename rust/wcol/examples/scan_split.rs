@@ -16,7 +16,7 @@ use wcol_exec::tasks::scan::program::{ScanOutput, ScanProgram};
 use wcol_exec::tasks::scan::task::{Action, ScanTask, Written};
 use wcol_exec::tasks::scan::timings::Timings;
 use wcol_exec::transport::port_budget::{port_bytes, OUTPUT_SLOTS};
-use wcol_exec::transport::spill::HostAnswer;
+use wcol_exec::transport::spill::Grant;
 use wcol_parquet::Counters;
 use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan};
 use wcol_plan::plan::{ExecutionPlan, TaskProgram};
@@ -183,7 +183,7 @@ fn run(file: &[u8], scan: &ScanProgram, units: &[u32]) -> (u64, Timings, Counter
             }
             Action::Progress => {}
             Action::Wait => panic!("the scan waits, but every read was answered"),
-            Action::Grow => task.grown(HostAnswer::Done).unwrap(),
+            Action::Grow => task.grown(Grant::Granted).unwrap(),
             Action::Finished => break,
         }
     }

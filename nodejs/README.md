@@ -146,7 +146,7 @@ query(tables, sql, {
 A query that fails throws a `WcolError` with a `code`:
 
 - `WCOL_REFUSED`: WCOL does not support this SQL, or cannot run it in this much memory.
-- `WCOL_BAD_INPUT`: a file or column that is not there, or a file that is not valid Parquet or CSV.
+- `WCOL_BAD_INPUT`: a file or column that is not there, a file that is not valid Parquet or CSV, or text that is not SQL, such as a string that never ends.
 - `WCOL_RETRYABLE`: the machine failed, such as a full disk, or a file was written to meanwhile.
 - `WCOL_CLOSED`: the connection was closed before the query was read.
 - `WCOL_BUG`: a fault in WCOL. Please [report it](https://github.com/davidgtonge/wcol/issues).

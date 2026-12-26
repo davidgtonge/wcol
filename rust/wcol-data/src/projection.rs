@@ -1,4 +1,5 @@
-//! `WCOLpjv1` columnar projection blobs (WCOL wire / batch columns).
+//! `WCOLpjv1` columnar projection blobs (WCOL wire / batch columns): one body format, whatever
+//! the kinds of its columns.
 
 use std::mem;
 use std::ops::Range;
@@ -7,10 +8,7 @@ use crate::batch::{holds_null, FloatValues, IntValues, WcolBatch, WcolColumn};
 use crate::error::{WcolError, WcolResult};
 use crate::{DictionaryValues, OwnedWcolBatch};
 
-/// Version 1 projection bodies (`WCOLpjv1`): i64 and dictionary ids. Still decoded.
 pub const PROJ_MAGIC: &[u8; 8] = b"WCOLpjv1";
-/// Version 2 bodies add f64 and utf8. The last magic byte is the body version.
-pub const PROJ_MAGIC_V2: &[u8; 8] = b"WCOLpjv2";
 pub const PROJ_KIND_DICT_ID: u8 = 1;
 pub const PROJ_KIND_I64: u8 = 3;
 pub const PROJ_KIND_F64: u8 = 4;
@@ -470,11 +468,8 @@ pub fn write_projection(
     let columns = batch.columns;
     let short = || WcolError::from("projection encode buffer too small");
     let header = header_len(columns.len());
-    let v2 = columns
-        .iter()
-        .any(|column| matches!(column, WcolColumn::F64 { .. } | WcolColumn::Utf8 { .. }));
     let head = out.get_mut(..header).ok_or_else(short)?;
-    head[..8].copy_from_slice(if v2 { PROJ_MAGIC_V2 } else { PROJ_MAGIC });
+    head[..8].copy_from_slice(PROJ_MAGIC);
     head[8..12].copy_from_slice(&word(rows.len())?);
     head[12..16].copy_from_slice(&word(columns.len())?);
     let mut at = header;
@@ -545,26 +540,30 @@ pub fn decode_projection(
     body: &[u8],
     mut dictionary: impl FnMut(u32) -> WcolResult<DictionaryValues>,
 ) -> WcolResult<OwnedWcolBatch> {
-    if body.len() < 16 || (&body[..8] != PROJ_MAGIC && &body[..8] != PROJ_MAGIC_V2) {
+    let header = body.strip_prefix(PROJ_MAGIC).and_then(|rest| {
+        let (rows, rest) = take_word(rest)?;
+        let (col_count, entries) = take_word(rest)?;
+        Some((
+            rows as usize,
+            col_count as usize,
+            entries.as_chunks::<16>().0,
+        ))
+    });
+    let Some((rows, col_count, entries)) = header else {
         return Err(WcolError::from("invalid projection magic"));
-    }
+    };
     // Bodies arrive from other workers: every length is checked without overflow (wasm32
     // `usize` is 32 bits) and before any allocation sized from the header.
-    let rows = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
-    let col_count = u32::from_le_bytes(body[12..16].try_into().unwrap()) as usize;
-    if col_count > (body.len() - 16) / 16 {
+    let Some(entries) = entries.get(..col_count) else {
         return Err(WcolError::from("truncated projection header"));
-    }
+    };
     let mut out = OwnedWcolBatch::with_columns(col_count);
-    for index in 0..col_count {
-        let cursor = 16 + index * 16;
-        let col_id = u32::from_le_bytes(body[cursor..cursor + 4].try_into().unwrap());
-        let kind = body[cursor + 4];
-        let value_width = body[cursor + 5];
-        let null_encoding = body[cursor + 6];
-        let offset = u32::from_le_bytes(body[cursor + 8..cursor + 12].try_into().unwrap()) as usize;
-        let section_len =
-            u32::from_le_bytes(body[cursor + 12..cursor + 16].try_into().unwrap()) as usize;
+    for &[c0, c1, c2, c3, kind, value_width, null_encoding, _, o0, o1, o2, o3, l0, l1, l2, l3] in
+        entries
+    {
+        let col_id = u32::from_le_bytes([c0, c1, c2, c3]);
+        let offset = u32::from_le_bytes([o0, o1, o2, o3]) as usize;
+        let section_len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
         if offset
             .checked_add(section_len)
             .is_none_or(|end| end > body.len())
@@ -619,6 +618,12 @@ pub fn decode_projection(
     Ok(out)
 }
 
+/// The little-endian word that starts `bytes`, and what follows it.
+fn take_word(bytes: &[u8]) -> Option<(u32, &[u8])> {
+    let (word, rest) = bytes.split_first_chunk()?;
+    Some((u32::from_le_bytes(*word), rest))
+}
+
 /// A text section's offsets, bytes and nulls.
 fn decode_utf8_column(
     body: &[u8],
@@ -637,7 +642,10 @@ fn decode_utf8_column(
     if section_len < header {
         return Err(WcolError::from("utf8 section too small"));
     }
-    let byte_len = u32::from_le_bytes(body[offset..offset + 4].try_into().unwrap()) as usize;
+    let Some((byte_len, _)) = take_word(&body[offset..]) else {
+        return Err(WcolError::from("utf8 section too small"));
+    };
+    let byte_len = byte_len as usize;
     let values_bytes = header
         .checked_add(byte_len)
         .ok_or("utf8 section overflow")?;

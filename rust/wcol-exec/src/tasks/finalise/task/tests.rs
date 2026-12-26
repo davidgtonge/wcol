@@ -31,7 +31,9 @@ use crate::program::types::{
     WindowFunction,
 };
 use crate::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn, ExportFormat};
-use crate::transport::spill::{GrowPlan, Room, RunParts, RUN_PART_BYTES, SPILL_OP_RUN_READ};
+use crate::transport::spill::{
+    GrowPlan, HostAnswer, Room, RunParts, RUN_PART_BYTES, SPILL_OP_RUN_READ,
+};
 use wcol_data::wcs::{encode_frame, FRAME_END};
 use wcol_data::{utf8_span, DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
@@ -398,9 +400,20 @@ fn cell(column: &WcolColumn<'_>, r: usize) -> String {
 
 /// A merge's rows for `query` over `inputs`, then `steps`, are those every group in group-key
 /// order then the same steps give: what a merge gave when its tail sorted and limited them.
-fn assert_steps_as_over_every_group(query: Query, inputs: &[Vec<u8>], steps: Vec<CoordinatorStep>) {
+/// `sums` are its columns of integer sums, which a tail over rows takes its plan's word for.
+fn assert_steps_as_over_every_group(
+    query: Query,
+    inputs: &[Vec<u8>],
+    steps: Vec<CoordinatorStep>,
+    sums: &[u32],
+) {
     let every = v2_rows_of(&in_key_order(query), inputs, no_spill).unwrap();
-    let expected = cells(&row_tail(steps.clone(), &[every]));
+    let over_rows = [
+        vec![CoordinatorStep::IntegerSums(sums.to_vec())],
+        steps.clone(),
+    ]
+    .concat();
+    let expected = cells(&row_tail(over_rows, &[every]));
     let p = FinaliseProgram {
         steps: steps.clone(),
         ..program(query)
@@ -437,7 +450,7 @@ fn a_limit_over_many_groups_keeps_the_rows_a_sort_of_every_group_would() {
         for (skip, fetch) in limits {
             let limit = CoordinatorStep::Limit { skip, fetch };
             let steps = vec![CoordinatorStep::Sort(sort.clone()), limit];
-            assert_steps_as_over_every_group(GROUPS, &inputs, steps);
+            assert_steps_as_over_every_group(GROUPS, &inputs, steps, &[]);
         }
     }
     let project = CoordinatorStep::Project(vec![4, 0, 2]);
@@ -448,11 +461,20 @@ fn a_limit_over_many_groups_keeps_the_rows_a_sort_of_every_group_would() {
             fetch: Some(12),
         },
     );
+    let steps = vec![project.clone(), sort.clone(), limit.clone()];
+    assert_steps_as_over_every_group(GROUPS, &inputs, steps, &[]);
+    // A sort the merge does not take would reach the tail, which reads a sum past i64 as text.
     for steps in [
-        vec![project.clone(), sort.clone(), limit.clone()],
-        vec![sort.clone(), sort.clone(), limit],
+        vec![sort.clone(), sort.clone(), limit.clone()],
+        vec![limit, sort],
     ] {
-        assert_steps_as_over_every_group(GROUPS, &inputs, steps);
+        let p = FinaliseProgram {
+            steps,
+            ..program(GROUPS)
+        };
+        let error = v2_rows_of(&p, &inputs, no_spill).err().unwrap();
+        let said = "finaliser: a merge sorts once, before any limit";
+        assert_eq!((error.class(), error.as_str()), (ErrorClass::Bug, said));
     }
     for (skip, fetch) in [
         (2, Some(12)),
@@ -463,7 +485,7 @@ fn a_limit_over_many_groups_keeps_the_rows_a_sort_of_every_group_would() {
     ] {
         assert_limit_keeps_any_groups(GROUPS, &inputs, skip, fetch, Vec::new());
     }
-    assert_limit_keeps_any_groups(GROUPS, &inputs, 2, Some(12), vec![sort, project]);
+    assert_limit_keeps_any_groups(GROUPS, &inputs, 2, Some(12), vec![project]);
 }
 
 /// A limit with no sort before it streams: its rows are `fetch` of the groups past `skip`,
@@ -535,7 +557,7 @@ fn a_dropped_group_still_types_the_columns() {
     assert_eq!(rows.len(), 1);
     assert!(rows[0][1].starts_with("1 text"), "{rows:?}");
     assert!(rows[0][2].starts_with("2 f64 NULL"), "{rows:?}");
-    assert_steps_as_over_every_group(q, &inputs, steps);
+    assert_steps_as_over_every_group(q, &inputs, steps, &[1]);
 }
 
 #[test]
@@ -1324,14 +1346,14 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
         assert_eq!(held, batches.iter().map(hold).sum::<usize>());
         match granted {
             true => {
-                rows.grown(true, &mut tail).unwrap();
+                rows.grown(HostAnswer::Done, &mut tail).unwrap();
                 assert_eq!(rows.growth(), None);
                 rows.feed(0, rest, &mut tail).unwrap();
                 rows.end(0).unwrap();
                 assert!(rows.ports_ended());
             }
             false => {
-                let error = rows.grown(false, &mut tail).unwrap_err();
+                let error = rows.grown(HostAnswer::NotDone, &mut tail).unwrap_err();
                 assert!(
                     matches!(&error, FinaliseError::Tail(why) if why.as_str().contains("refused"))
                 );

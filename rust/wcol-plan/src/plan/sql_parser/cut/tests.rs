@@ -14,7 +14,7 @@ fn limits(sql: &str) -> Vec<Option<u64>> {
     let names = Box::leak(Box::default());
     let query = parse_query(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
     let mut found = Vec::new();
-    collect(&mut unnest(query, names).expect(sql), &mut found);
+    collect(&mut unnest(query, &[], names).expect(sql), &mut found);
     found
 }
 

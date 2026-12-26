@@ -75,7 +75,7 @@ jobs:
             n=$((n + 1))
           done < clickbench/wcol/queries.sql > "$NAME.answers"
           [ "$n" -eq 43 ] && ! grep ' failed$' "$NAME.answers"
-      # ci.yml runs these on every PR for Linux and Windows, and leaves macOS to the release.
+      # native.yml runs these on PRs for Linux and Windows, and leaves macOS to the release.
       - name: Native host tests
         if: runner.os == 'macOS'
         working-directory: rust

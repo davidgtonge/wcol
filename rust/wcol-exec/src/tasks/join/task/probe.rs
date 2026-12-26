@@ -12,8 +12,8 @@ use super::{JoinTask, Joined, Probing, Stage};
 use crate::kernels::filter::BatchFilter;
 use crate::tasks::join::program::{JoinKind, KeyPair};
 use crate::tasks::join::table::{fitting, BuildTable, Keys};
+use crate::tasks::output::combine::RowHashes;
 use crate::tasks::output::with_computed;
-use crate::tasks::scan::combine::RowHashes;
 
 /// A probe batch being joined: each row's key and hash, which rows a pair has matched, and
 /// where the join of it stands.

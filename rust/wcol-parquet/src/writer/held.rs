@@ -5,7 +5,7 @@ use wcol_data::catalog::PhysicalType;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{DictEntries, Entry, WcolColumn};
 
-use super::{has_value, ParquetSinkColumn, BYTE_ARRAY_OVERHEAD};
+use super::{has_value, ParquetSinkColumn, Selected, BYTE_ARRAY_OVERHEAD};
 
 /// A column's rows of the next row group not yet encoded.
 pub(super) struct Held {
@@ -46,20 +46,20 @@ impl Held {
         &mut self,
         schema: &ParquetSinkColumn,
         column: &WcolColumn<'_>,
-        rows: &[usize],
+        rows: Selected<'_>,
     ) -> WcolResult<usize> {
         let at = self.rows;
         self.rows += rows.len();
         let nulls = column.nulls();
         if schema.optional {
-            self.present.resize((at + rows.len()).div_ceil(8), 0);
-            for (at, &row) in (at..).zip(rows) {
+            self.present.resize(self.rows.div_ceil(8), 0);
+            for (at, row) in (at..).zip(rows) {
                 self.present[at / 8] |= u8::from(has_value(nulls, row)) << (at % 8);
             }
-        } else if !rows.iter().all(|&row| has_value(nulls, row)) {
+        } else if rows.into_iter().any(|row| !has_value(nulls, row)) {
             return Err(schema.null_in_required());
         }
-        let rows = rows.iter().copied().filter(|&row| has_value(nulls, row));
+        let rows = rows.filter(|&row| has_value(nulls, row));
         let values = &mut self.values;
         match column {
             WcolColumn::I64 { values: from, .. } => {
@@ -108,10 +108,16 @@ impl Held {
 }
 
 impl Chunk {
-    /// About the bytes it takes encoded.
-    pub(super) fn encoded_bytes(&self) -> usize {
-        let ids = self.ids.as_ref().map_or(0, Vec::len);
-        (self.values.encoded_bytes() + ids * size_of::<u32>()).max(64)
+    /// The most bytes the body of its dictionary page takes, none without one, and the values
+    /// of its data page.
+    pub(super) fn page_bytes(&self) -> (usize, usize) {
+        let plain = self.values.encoded_bytes();
+        match &self.ids {
+            // Ids are written eight at a time, as a run or packed at 32 bits an id at most:
+            // 32 bytes and a header either way, after a byte for their width.
+            Some(ids) => (plain, (ids.len() / 8 + 1) * 33 + 1),
+            None => (0, plain),
+        }
     }
 }
 
@@ -276,7 +282,7 @@ impl Values {
         }
     }
 
-    /// About the bytes the values take encoded plain.
+    /// The bytes the values take encoded plain, or a few more.
     pub(super) fn encoded_bytes(&self) -> usize {
         match self {
             Self::Bool(values) => values.len().div_ceil(8) + 16,

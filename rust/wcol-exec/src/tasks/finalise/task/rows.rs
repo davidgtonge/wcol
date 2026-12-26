@@ -7,7 +7,7 @@ use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress, RowFrameForward};
 use super::FinaliseError;
 use crate::tasks::finalise::tail::Tail;
 use crate::tasks::row_spill::{Holding, Needs, RowSpill, Step};
-use crate::transport::spill::Room;
+use crate::transport::spill::{HostAnswer, Room};
 
 /// A row finaliser: each producer's stream, the scope its rows leave in, and the room for what
 /// it holds past a slot's rows, which its host grants as they arrive: it reads no more, and
@@ -69,7 +69,7 @@ impl Rows {
 
     /// Its spill, once it waits on its host for a run operation.
     pub(crate) fn spilling(&self) -> Option<&RowSpill> {
-        (self.spill.as_ref()).filter(|spill| spill.host().op_code() != 0)
+        (self.spill.as_ref()).filter(|spill| spill.host().waits())
     }
 
     /// Where the bytes of the run read it waits on go.
@@ -78,17 +78,21 @@ impl Rows {
     }
 
     /// The host has answered the growth it waited on, or run the run operation.
-    pub(crate) fn complete(&mut self, ok: bool, tail: &mut Tail) -> WcolResult<()> {
+    pub(crate) fn complete(&mut self, answer: HostAnswer, tail: &mut Tail) -> WcolResult<()> {
         match (&mut self.spill, self.room.asking()) {
-            (Some(spill), None) => spill.complete(ok),
-            _ => self.grown(ok, tail).map_err(WcolError::from),
+            (Some(spill), None) => spill.complete(answer),
+            _ => self.grown(answer, tail).map_err(WcolError::from),
         }
     }
 
     /// The host granted the growth asked for, or refused it: then the rows `tail` holds spill,
     /// if it asked for room it can do without, or the task fails.
-    pub(crate) fn grown(&mut self, ok: bool, tail: &mut Tail) -> Result<(), FinaliseError> {
-        let Err(refused) = self.room.answer(ok) else {
+    pub(crate) fn grown(
+        &mut self,
+        answer: HostAnswer,
+        tail: &mut Tail,
+    ) -> Result<(), FinaliseError> {
+        let Err(refused) = self.room.answer(answer) else {
             self.ask(tail);
             return Ok(());
         };

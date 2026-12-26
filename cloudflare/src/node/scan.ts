@@ -8,6 +8,7 @@ import { createScanEdges } from "../../../src/runtime/host/scan-edges.ts";
 import { type PoolStats } from "../../../src/runtime/host/stream-pool.ts";
 import { reducerStub, type ReducerRuntime } from "./session.ts";
 import { type GraphTaskEnv, type RunTaskHandle, type RunTaskOnNodeOptions } from "./types.ts";
+import type { EdgeAdmit, ScanReceipt } from "./receipts.ts";
 import { traceObjectKey } from "./records.ts";
 import { eventLoopYield, nextUnitFromCoordinator, sourceReader, streamed } from "./program.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
@@ -35,7 +36,7 @@ export async function acceptHashPartition(
   },
 ): Promise<void> {
   const stub = reducerStub(env, params.jobId, params.executionAttempt, params.dest.slot, params.reducerRuntime);
-  await stub.acceptScanEdge({
+  await stub.acceptEdge({
     jobId: params.jobId,
     executionAttempt: params.executionAttempt,
     step: params.step,
@@ -49,15 +50,14 @@ export async function acceptHashPartition(
 /** One hash scan: Rust opens a pipe only for partitions that receive rows. */
 export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunTaskHandle> {
   const { env, params, durableObjectId, waitUntil, hooks, timing } = options;
-  const destinations = [...(params.hashDestinations ?? [])].sort((a, b) => a.partition - b.partition);
+  const destinations = [...params.destinations].sort((a, b) => a.partition - b.partition);
   if (destinations.length === 0) {
     throw new WcolError("bug", "node runTask requires hash destinations");
   }
   // Asked now so the answer is in hand when the scan reports; one fetch per isolate.
   const colo = coloOnce();
-  const admits: { partition: number; waitMs: number; sentAt: number }[] = [];
+  const admits: EdgeAdmit[] = [];
   let bytes = 0;
-  const owns = hooks?.ownsSession ?? (() => true);
   const scanAbort = new AbortController();
   hooks?.signal?.addEventListener("abort", () => scanAbort.abort(hooks.signal?.reason), { once: true });
   const sendPartition = (port: number, stream: ReadableStream<Uint8Array>): Promise<void> => {
@@ -71,11 +71,11 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
       executionAttempt: params.executionAttempt,
       step: params.step,
       scanTaskId: params.taskId,
-      scanIndex: params.hashScanIndex ?? 0,
+      scanIndex: params.scanIndex,
       dest,
       partition: port,
       stream,
-      reducerRuntime: params.reducerRuntime ?? "node",
+      reducerRuntime: params.reducerRuntime,
     }).then(admitted, (error: unknown) => {
       admitted();
       throw error;
@@ -102,7 +102,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
       hostBytes: edges.pool.used,
     }));
     const isolatePeak = createIsolatePeak();
-    const readers = params.sources.map((source, index) => sourceReader(env, source, params.etags?.[index]));
+    const readers = params.sources.map((source) => sourceReader(env, source));
     const claims = { asked: 0, granted: 0 };
     let pool: PoolStats | undefined;
     let poolDoneAt = 0;
@@ -147,7 +147,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
       event: "scan_profile",
       jobId: params.jobId,
       attempt: params.executionAttempt,
-      scanIndex: params.hashScanIndex ?? 0,
+      scanIndex: params.scanIndex,
       ...timing,
       rpcAt,
       wasmAt,
@@ -155,10 +155,10 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
       endAt: Date.now(),
       partitions: edges.opened().length,
       claims,
-      profile: pool?.profile,
-      steps: pool?.steps,
-      maxStepMs: pool?.maxStepMs,
-      maxSyncMs: pool?.maxSyncMs,
+      profile: pool.profile,
+      steps: pool.steps,
+      maxStepMs: pool.maxStepMs,
+      maxSyncMs: pool.maxSyncMs,
       // Linear memory never shrinks, so this is the scan's peak.
       wasmMemoryBytes: wasm.memory.buffer.byteLength,
       // Edge bytes buffered in this scan's pipes: its host bytes outside Wasm.
@@ -177,18 +177,26 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
           colo: await colo,
           invokedSlots: [params.slot],
           admits,
-          sourceReads: pool?.profile.reads,
-          sourceReadBytes: pool?.profile.readBytes,
-        }),
+          sourceReads: pool.profile.reads,
+          sourceReadBytes: pool.profile.readBytes,
+        } satisfies ScanReceipt),
       ),
     );
   };
   const body = streamed(
-    waitUntil,
-    { env, wasm: options.wasm, jobId: params.jobId, attempt: params.executionAttempt, taskId: params.taskId, slot: params.slot },
+    {
+      env,
+      wasm: options.wasm,
+      jobId: params.jobId,
+      attempt: params.executionAttempt,
+      taskId: params.taskId,
+      slot: params.slot,
+      waitUntil,
+      ownsSession: hooks?.ownsSession ?? (() => true),
+      // The coordinator waits on a scan's receipt, so its failure is one too.
+      onFailure: "receipt",
+    },
     runScan,
-    owns,
-    true,
   );
   return { invokedSlots: [params.slot], body };
 }

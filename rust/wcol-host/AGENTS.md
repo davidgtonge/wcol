@@ -15,7 +15,8 @@ The native host is the imperative shell that runs one planned graph in this proc
 
 - No planning: it reads tasks and edges from the graph and re-derives nothing. A graph it cannot run is an error, never a different graph.
 - No SQL, no Parquet footers, no jobs of several graphs, no answer formats. Those are `wcol`'s, which calls this crate once for each graph.
-- No network client. A remote file is a `RangeRead`; `wcol-remote`'s is one with the `remote` feature.
+- Of `wcol-plan`, only the graph: the types in `wcol_plan::plan::execution_graph`, and the constant `physical_plan::ROW_SCAN_EIGHTHS`. Cargo does not enforce this. The graph's types live in the planner's crate, so the whole of `wcol-plan`, its SQL parser included, is a dependency and is built. A rule keeps the rest out, and `tests/architecture.test.ts` fails on any other `wcol_plan` path here.
+- No network client and no dependency on one. A remote file is a `RangeRead` that the caller implements, as `wcol` does for `wcol-remote`'s files (`rust/wcol/src/remote.rs`).
 - No dependency on `wcol`, the bindings or the server: they depend on this crate.
 - No new public item without a user outside the crate. A test's fake goes behind `test-support`.
 - No global state beyond what is there and documented where it is: the allocator's counters, the count that names temporary files, and the cgroup's open file.

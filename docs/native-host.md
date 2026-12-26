@@ -1105,8 +1105,8 @@ implemented and tested (6 without local files); 7 is the floor check without gra
    asks for more before it spills (`Grow`, with extra and temporary bytes, stage 6). The
    first policy grants whatever the pool holds, and a refusal spills.
 8. **Placement:**
-   - The core and executors go beside `run_native`, in the `wcol` crate
-     (`rust/wcol/src/run_native/`), behind its `native` feature.
+   - The core and executors go beside `run_native`, in the `wcol-host` crate
+     (`rust/wcol-host/src/run_native/`), behind its `native` feature.
    - The four pool calls go in `wcol-exec`, behind its `native` feature, which the Wasm builds
      leave off.
    - The CLI (`rust/wcol`) gets a command to run a job on it.

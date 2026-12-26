@@ -2,7 +2,7 @@
  * The graph runner's adapter for node objects: each task's RPCs to the Durable Object of its
  * slot. A scan runs with `runTask`, which pushes its edges straight to the objects that take
  * them, or, when it sends nothing on, with `runParquetShardTask`; a task that takes edges is
- * prepared with `prepareReducer`, its output streamed back, or uploaded as Parquet.
+ * prepared with `prepareTask`, its output streamed back, or uploaded as Parquet.
  */
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { COORDINATOR_SLOT, type TaskKind } from "../../../src/runtime/execution-graph.ts";
@@ -17,16 +17,17 @@ import {
 } from "../../../src/runtime/coordinator/run-graph.ts";
 import { messageOf, receiptError, WcolError } from "../../../src/runtime/error-class.ts";
 import { concatBytes } from "../../../src/runtime/host/bytes.ts";
-import type { ExportObject } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { sinkTarget } from "./iceberg-append.ts";
 import { graphNodeStub, type GraphTaskEnv } from "../node/node.ts";
 import { reducerStub, type ReducerRuntime } from "../node/session.ts";
+import { readScanReceipt, readUploadReceipt, type ScanReceipt } from "../node/receipts.ts";
 import type { PreparedOutput } from "../node/types.ts";
 import { raceTimeout } from "../timeout.ts";
 import type { AttemptReport } from "./attempt-timing.ts";
 import type { TaskFacts } from "./live.ts";
 import type { Prepared } from "./plan.ts";
-import type { GraphJobContext, GraphJobRecord } from "./record.ts";
+import type { GraphJobContext } from "./context.ts";
+import { taskSources, type GraphJobRecord } from "./record.ts";
 import { heartbeatMs } from "./renewal.ts";
 
 type NodeRemoteContext = {
@@ -66,7 +67,7 @@ export async function abortAttempt(env: GraphTaskEnv, job: GraphJobRecord, graph
   const outcomes = await Promise.all(
     tasks.map((task) =>
       limit(() =>
-        raceTimeout(taskStub(env, job, attempt, task).abortHashAttempt({ jobId: job.jobId, executionAttempt: attempt, error: reason }), ABORT_TIMEOUT_MS),
+        raceTimeout(taskStub(env, job, attempt, task).abortAttempt({ jobId: job.jobId, executionAttempt: attempt, error: reason }), ABORT_TIMEOUT_MS),
       ),
     ),
   );
@@ -75,11 +76,10 @@ export async function abortAttempt(env: GraphTaskEnv, job: GraphJobRecord, graph
 }
 
 type RpcTarget = { taskId: number; slot: number };
-type RpcCaller = { taskId: number | null; scanIndex: number | null };
-type CallRpc = <T>(method: string, caller: RpcCaller, target: RpcTarget, started: number, work: () => Promise<T>) => Promise<T>;
+/** `scanIndex`: the scan the call is made for, or null when it is made for a task that takes edges. */
+type CallRpc = <T>(method: string, scanIndex: number | null, target: RpcTarget, started: number, work: () => Promise<T>) => Promise<T>;
 type FirstRpcFailure = {
   method: string;
-  callerTaskId: number | null;
   scanIndex: number | null;
   targetTaskId: number;
   targetSlot: number;
@@ -91,7 +91,9 @@ type FirstRpcFailure = {
 export async function readBytes(stream: ReadableStream<Uint8Array>, stalled?: Promise<WcolError>): Promise<Uint8Array> {
   const parts: Uint8Array[] = [];
   const reader = stream.getReader();
+  let cancelledFor: WcolError | undefined;
   const cancelOnStall = stalled?.then((stall) => {
+    cancelledFor = stall;
     void reader.cancel(stall).catch(() => undefined);
     return stall;
   });
@@ -105,6 +107,8 @@ export async function readBytes(stream: ReadableStream<Uint8Array>, stalled?: Pr
           ])
         : { kind: "read" as const, result: await pending };
       if (read.kind === "stall") throw read.stall;
+      // A cancelled read ends as a finished one does, and can do so before the stall is seen.
+      if (cancelledFor) throw cancelledFor;
       if (read.result.done) break;
       if (read.result.value) parts.push(read.result.value);
     }
@@ -138,48 +142,24 @@ function firstRpcRecorder(ctx: GraphJobContext, jobId: string, attempt: number):
   };
 }
 
-/** A node's upload receipt: the objects it wrote. */
-function parseReceipt(bytes: Uint8Array): ExportObject[] {
-  const receipt = JSON.parse(new TextDecoder().decode(bytes)) as { objects?: ExportObject[] };
-  if (!receipt.objects) throw new WcolError("bug", "parquet upload produced no receipt");
-  return receipt.objects;
-}
-
-/** What a scan's node says of its run, once every edge has taken what it sent. */
-type ScanReceipt = {
-  openedPartitions?: number[];
-  bytes?: number;
-  invokedSlots?: number[];
-  error?: string;
-  errorClass?: unknown;
-  sourceReads?: number;
-  sourceReadBytes?: number;
-  partitionBytes?: Record<string, number>;
-  colo?: string;
-  /** Each edge's send, and how long its reducer took to accept all of it. */
-  admits?: { partition: number; waitMs: number; sentAt: number }[];
-};
-
 /** A scan's receipt as the attempt reports it. */
 function scanFacts(receipt: ScanReceipt, reportedAt: number): TaskFacts {
   return {
     kind: "scan",
     reportedAt,
-    colo: receipt.colo ?? "unknown",
-    sourceReads: receipt.sourceReads ?? 0,
-    sourceReadBytes: receipt.sourceReadBytes ?? 0,
-    partitionBytes: receipt.partitionBytes ?? {},
-    edgeTimes: Object.fromEntries(
-      (receipt.admits ?? []).map((admit) => [admit.partition, [admit.sentAt, admit.sentAt + admit.waitMs] as const]),
-    ),
-    outputBytes: receipt.bytes ?? 0,
+    colo: receipt.colo,
+    sourceReads: receipt.sourceReads,
+    sourceReadBytes: receipt.sourceReadBytes,
+    partitionBytes: receipt.partitionBytes,
+    edgeTimes: Object.fromEntries(receipt.admits.map((admit) => [admit.partition, [admit.sentAt, admit.sentAt + admit.waitMs] as const])),
+    outputBytes: receipt.bytes,
   };
 }
 
 export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
   const { ctx, job, prepared, graph, attempt, step, failTaskId, stalled, report } = context;
   const trace = ctx.env.WCOL_DISPATCH_TRACE === "1";
-  const etags = () => prepared.descriptor.sources.map((source) => source.etag);
+  const sources = taskSources(prepared.descriptor);
   const recordFirstRpc = firstRpcRecorder(ctx, job.jobId, attempt);
   const beatMs = heartbeatMs(ctx.settings.stallMs);
   const target = sinkTarget(ctx.env, prepared.descriptor, job.jobId, attempt, step);
@@ -216,14 +196,13 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
         return parquetOutput(output.taskId, output.program);
     }
   };
-  const callRpc: CallRpc = async (method, caller, target, started, work) => {
+  const callRpc: CallRpc = async (method, scanIndex, target, started, work) => {
     try {
       return await work();
     } catch (error) {
       await recordFirstRpc({
         method,
-        callerTaskId: caller.taskId,
-        scanIndex: caller.scanIndex,
+        scanIndex,
         targetTaskId: target.taskId,
         targetSlot: target.slot,
         started,
@@ -237,8 +216,8 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
     const stub = taskStub(ctx.env, job, attempt, task);
     const target = { taskId: task.taskId, slot: task.slot };
     const nodeOutput = preparedOutput(task, output);
-    const handle = await callRpc("prepareReducer", { taskId: null, scanIndex: null }, target, Date.now(), () =>
-      stub.prepareReducer({
+    const handle = await callRpc("prepareTask", null, target, Date.now(), () =>
+      stub.prepareTask({
         jobId: job.jobId,
         executionAttempt: attempt,
         step,
@@ -247,12 +226,11 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
         taskId: task.taskId,
         slot: task.slot,
         program: task.program,
-        sources: prepared.sources,
-        expectedScans: inputs,
+        sources,
+        inputs,
         ...(job.reducerInstance ? { containerInstance: job.reducerInstance } : {}),
         failTaskId: attempt === 1 ? failTaskId : undefined,
         trace,
-        etags: etags(),
         output: nodeOutput,
       }),
     );
@@ -262,24 +240,24 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
       () => undefined,
     );
     const rpc = <T>(method: string, work: () => Promise<T>) =>
-      callRpc(method, { taskId: null, scanIndex: null }, target, Date.now(), work);
+      callRpc(method, null, target, Date.now(), work);
     const graphParams = { jobId: job.jobId, executionAttempt: attempt, step };
     const calls = {
       invokedSlots: handle.invokedSlots,
       accept: async (input: number, stream: ReadableStream<Uint8Array>) => {
-        await rpc("acceptScanEdge", () =>
-          stub.acceptScanEdge({ ...graphParams, scanTaskId: task.taskId, scanIndex: input, partition: 0, stream }),
+        await rpc("acceptEdge", () =>
+          stub.acceptEdge({ ...graphParams, scanTaskId: task.taskId, scanIndex: input, partition: 0, stream }),
         );
       },
       completeInput: async (input: number) => {
         await rpc("completeScan", () => stub.completeScan({ ...graphParams, scanIndex: input }));
       },
       abort: async (error: unknown) => {
-        const failed = await rpc("abortHashAttempt", () => stub.abortHashAttempt({ ...graphParams, error: messageOf(error) }));
+        const failed = await rpc("abortAttempt", () => stub.abortAttempt({ ...graphParams, error: messageOf(error) }));
         return failed && receiptError(failed);
       },
     };
-    const seal = () => rpc("sealReducer", () => stub.sealReducer(graphParams));
+    const seal = () => rpc("sealInputs", () => stub.sealInputs(graphParams));
     if (output.kind === "stream") {
       // A failed task fails its body, and with it the task that body streams into.
       output.attach(handle.body);
@@ -309,7 +287,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
     const written = body.then((bytes) =>
       nodeOutput.kind === "body"
         ? { kind: "bytes" as const, bytes }
-        : { kind: "objects" as const, objects: parseReceipt(bytes) },
+        : { kind: "objects" as const, objects: readUploadReceipt(bytes) },
     );
     return {
       ...calls,
@@ -324,8 +302,8 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
   return {
     prepareTask,
     abortTask: async (task, error) => {
-      await callRpc("abortHashAttempt", { taskId: null, scanIndex: null }, { taskId: task.taskId, slot: task.slot }, Date.now(), () =>
-        taskStub(ctx.env, job, attempt, task).abortHashAttempt({
+      await callRpc("abortAttempt", null, { taskId: task.taskId, slot: task.slot }, Date.now(), () =>
+        taskStub(ctx.env, job, attempt, task).abortAttempt({
           jobId: job.jobId,
           executionAttempt: attempt,
           error: messageOf(error),
@@ -346,44 +324,40 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
         taskId: task.taskId,
         slot: task.slot,
         program: task.program,
-        sources: prepared.sources,
+        sources,
         failTaskId: attempt === 1 ? failTaskId : undefined,
         trace,
-        etags: etags(),
       };
       if (output.kind === "sink") {
         if (graph.rootOutput !== "parquet") {
           throw new WcolError("bug", `scan ${task.taskId} on slot ${task.slot} sends its rows nowhere: a node streams rows to the task it feeds`);
         }
         const objectKey = target.key(task.taskId);
-        const uploaded = await callRpc("runParquetShardTask", { taskId: null, scanIndex }, called, started, () =>
+        const uploaded = await callRpc("runParquetShardTask", scanIndex, called, started, () =>
           node.runParquetShardTask({ ...params, objectKey, outputBucket, layout }),
         );
         return { kind: "sink", output: { kind: "objects", objects: uploaded.objects }, invokedSlots: [task.slot] };
       }
-      const handle = await callRpc("runTask", { taskId: null, scanIndex }, called, started, () =>
+      const handle = await callRpc("runTask", scanIndex, called, started, () =>
         node.runTask({
           ...params,
           reducerRuntime: runtimeOf(output.destinations),
-          hashDestinations: [...output.destinations],
-          hashScanIndex: scanIndex,
+          destinations: [...output.destinations],
+          scanIndex,
         }),
       );
       try {
-        const receipt = JSON.parse(new TextDecoder().decode(await readBytes(handle.body, stalled))) as ScanReceipt;
-        const failed = receiptError(receipt);
-        if (failed) throw failed;
+        const receipt = readScanReceipt(await readBytes(handle.body, stalled));
         report.facts.set(task.taskId, scanFacts(receipt, Date.now()));
         return {
           kind: "edges",
-          openedPartitions: receipt.openedPartitions ?? [],
-          sentBytes: receipt.bytes ?? 0,
-          invokedSlots: [...handle.invokedSlots, ...(receipt.invokedSlots ?? [])],
+          openedPartitions: receipt.openedPartitions,
+          sentBytes: receipt.bytes,
+          invokedSlots: [...handle.invokedSlots, ...receipt.invokedSlots],
         };
       } catch (error) {
         await recordFirstRpc({
           method: "runTask.body",
-          callerTaskId: null,
           scanIndex,
           targetTaskId: task.taskId,
           targetSlot: task.slot,

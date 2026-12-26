@@ -3,12 +3,12 @@ import fs from "node:fs";
 import { describe, it } from "node:test";
 import { recordFailure } from "../cloudflare/src/coordinator/ledger.ts";
 import { finishPublication, publishModel, publishParquet } from "../cloudflare/src/coordinator/publish.ts";
+import type { GraphJobContext } from "../cloudflare/src/coordinator/context.ts";
 import {
   decideRetry,
   descriptorKey,
   graphObjectKey,
-  type GraphJobContext,
-  type GraphJobRecord,
+  type OpenJob,
   type JobDescriptor,
   jobKey,
   MAX_ATTEMPTS,
@@ -29,20 +29,9 @@ import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import type { GraphPlan } from "../src/runtime/coordinator/job-replay.ts";
 import { runGraph, type GraphRemote } from "../src/runtime/coordinator/run-graph.ts";
 import { WcolError } from "../src/runtime/error-class.ts";
+import { openJob, type StoredJob } from "./helpers/job-record.ts";
 
-function record(change: Partial<GraphJobRecord> = {}): GraphJobRecord {
-  return {
-    jobId: "job",
-    kind: "parquet",
-    state: "running",
-    executionAttempt: 1,
-    failedAttempts: 0,
-    nodeCount: 1,
-    createdAt: 1,
-    updatedAt: 1,
-    ...change,
-  };
-}
+const record = openJob;
 
 describe("decideRetry", () => {
   it("fails at once on a failure that another attempt would meet again", () => {
@@ -75,7 +64,7 @@ describe("decideRetry", () => {
  * A coordinator over storage in memory, with one R2 bucket, `output`, whose `put` may be made
  * to fail. `pending` holds what it was asked to keep running.
  */
-function coordinator(initial: GraphJobRecord) {
+function coordinator(initial: OpenJob) {
   const rows = new Map<string, unknown>([[jobKey(initial.jobId), structuredClone(initial)]]);
   const objects = new Map<string, string | Uint8Array>();
   const pending: Promise<unknown>[] = [];
@@ -155,7 +144,7 @@ function coordinator(initial: GraphJobRecord) {
     work: new Map(),
     settings: jobSettings({}),
   } as unknown as GraphJobContext;
-  const job = () => rows.get(jobKey(initial.jobId)) as GraphJobRecord;
+  const job = () => rows.get(jobKey(initial.jobId)) as StoredJob;
   return { ctx, job, objects, io, rows, pending };
 }
 

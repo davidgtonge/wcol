@@ -12,13 +12,17 @@ import type { ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 import { r2Bucket } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
-import { commitAppend, type IcebergAppend, stageAppend } from "./iceberg-append.ts";
+import { commitAppend, stageAppend } from "./iceberg-append.ts";
 import { updateAttempt } from "./ledger.ts";
 import { outputBucket } from "./plan.ts";
 import { jobEnded } from "./sweep.ts";
+import type { GraphJobContext } from "./context.ts";
 import {
-  type GraphJobContext,
+  completedJob,
   type GraphJobRecord,
+  type IcebergAppend,
+  type JobResult,
+  type OpenJob,
   type JobDescriptor,
   manifestKey,
   manifestParts,
@@ -120,9 +124,7 @@ export async function publishModel(
 
 /** Mark the job publishing `attempt`'s staged body, then publish it. Whether the job completed. */
 async function publish(ctx: GraphJobContext, jobId: string, attempt: number, publication: Publication, staged: string): Promise<boolean> {
-  const marked = await updateAttempt(ctx, jobId, attempt, (record) => {
-    record.publishing = attempt;
-  });
+  const marked = await updateAttempt(ctx, jobId, attempt, (record) => ({ ...record, publishing: attempt }));
   return marked !== undefined && (await finishPublication(ctx, marked, publication, staged));
 }
 
@@ -133,7 +135,7 @@ async function publish(ctx: GraphJobContext, jobId: string, attempt: number, pub
  */
 export async function finishPublication(
   ctx: GraphJobContext,
-  record: GraphJobRecord,
+  record: Pick<OpenJob, "jobId" | "publishing">,
   publication: Publication,
   staged?: string,
 ): Promise<boolean> {
@@ -161,11 +163,12 @@ async function finishAppend(
     ctx,
     jobId,
     attempt,
-    (record) => {
-      record.snapshotId = appended.snapshotId;
-      record.outputRows = appended.rows;
-      record.outputObjects = appended.files;
-      record.outputBytes = appended.bytes;
+    {
+      kind: "parquet",
+      outputRows: appended.rows,
+      ...(appended.snapshotId === undefined ? {} : { snapshotId: appended.snapshotId }),
+      outputObjects: appended.files,
+      outputBytes: appended.bytes,
     },
     [],
   );
@@ -195,11 +198,7 @@ async function finishParquet(
     ctx,
     jobId,
     attempt,
-    (record) => {
-      record.manifestKey = key;
-      record.outputObjects = parts.length;
-      record.outputBytes = parts.reduce((n, part) => n + part.bytes, 0);
-    },
+    { kind: "parquet", manifestKey: key, outputObjects: parts.length, outputBytes: parts.reduce((n, part) => n + part.bytes, 0) },
     parts.map((part) => part.objectKey),
   );
 }
@@ -225,35 +224,12 @@ async function finishModel(
     if (!existing || !ours(existing)) throw new WcolError("bad_input", `model ${name} already exists`);
   }
   const { training } = JSON.parse(body) as { training: ModelTrainingSummary };
-  return complete(
-    ctx,
-    jobId,
-    attempt,
-    (record) => {
-      record.modelName = name;
-      record.modelKey = key;
-      record.modelSummary = training;
-    },
-    [],
-  );
+  return complete(ctx, jobId, attempt, { kind: "model", modelName: name, modelKey: key, modelSummary: training }, []);
 }
 
-/** Complete the job as `attempt`, which holds it, and end it keeping `outputs`. Whether it did. */
-async function complete(
-  ctx: GraphJobContext,
-  jobId: string,
-  attempt: number,
-  result: (record: GraphJobRecord) => void,
-  outputs: string[],
-): Promise<boolean> {
-  const completed = await updateAttempt(ctx, jobId, attempt, (record) => {
-    result(record);
-    record.state = "completed";
-    record.leaseUntil = 0;
-    delete record.publishing;
-    delete record.error;
-    delete record.errorClass;
-  });
+/** Complete the job with `result` as `attempt`, which holds it, and end it keeping `outputs`. Whether it did. */
+async function complete(ctx: GraphJobContext, jobId: string, attempt: number, result: JobResult, outputs: string[]): Promise<boolean> {
+  const completed = await updateAttempt(ctx, jobId, attempt, (record) => completedJob(record, result));
   if (completed) await jobEnded(ctx, jobId, async () => outputs);
   return completed !== undefined;
 }

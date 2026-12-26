@@ -17,6 +17,7 @@ use wcol_remote::RemoteFile;
 
 use crate::native_job::{footer_range, is_csv, not_parquet};
 use crate::query::{elsewhere, Elsewhere, OpenFile, Place, Table, Tables, ToOpen, REMOTE_READS};
+use wcol_host::run_native::RangeRead;
 
 /// How much of a file's end is read to open it: most footers, in the first request.
 const TAIL_BYTES: u64 = 64 << 10;
@@ -109,7 +110,7 @@ fn parquet<S: Store + 'static>(client: &Arc<Client<S>>, file: S::File) -> WcolRe
     let footer = footer(&file, &tail)?;
     Ok(OpenFile {
         read: TableFile::Parquet(Arc::new(footer)),
-        from: Place::Elsewhere(Box::new(file)),
+        from: Place::Elsewhere(Box::new(Ranges(file))),
     })
 }
 
@@ -132,4 +133,20 @@ fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8]) -> WcolResult<Plan> {
         }
     };
     plan_footer(&footer, size).map_err(|err| named(err.into()))
+}
+
+/// A `wcol-remote` file as a source the host reads by ranges. The trait is the host's and the
+/// file `wcol-remote`'s, so the type that joins them is here; a read through it is the file's own.
+struct Ranges<S: Store>(RemoteFile<S>);
+
+impl<S: Store> std::fmt::Debug for Ranges<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl<S: Store> RangeRead for Ranges<S> {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
+        self.0.read_exact_at(buf, offset)
+    }
 }

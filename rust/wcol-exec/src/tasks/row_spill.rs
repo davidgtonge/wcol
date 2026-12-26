@@ -28,7 +28,7 @@ use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress};
 
 use crate::kernels::sort::GatheredRows;
 use crate::transport::runs::{Next, Spill};
-use crate::transport::spill::{RunParts, SPILL_OP_RUN_READ};
+use crate::transport::spill::{HostAnswer, RunParts, SPILL_OP_RUN_READ};
 
 /// The parts a spill makes: a digit of the hash each.
 const PARTS: usize = 1 << DIGIT_BITS;
@@ -373,7 +373,7 @@ impl RowSpill {
     pub(crate) fn start(&mut self, held: Vec<OwnedWcolBatch>) -> WcolResult<()> {
         let (source, split) = mem::take(&mut self.state).into_source()?;
         let digit = source.digit();
-        let mut rows = GatheredRows::gather_scanned(held)?;
+        let mut rows = GatheredRows::gather(held, &[])?;
         let ByPart {
             order,
             ends,
@@ -470,8 +470,8 @@ impl RowSpill {
     }
 
     /// The host has run the waiting operation.
-    pub(crate) fn complete(&mut self, ok: bool) -> WcolResult<()> {
-        match self.host.complete(ok)? {
+    pub(crate) fn complete(&mut self, answer: HostAnswer) -> WcolResult<()> {
+        match self.host.complete(answer)? {
             Next::Continue | Next::Host => Ok(()),
             Next::Done => self.ran(),
             Next::Failed | Next::Refused => Err(WcolError::new(

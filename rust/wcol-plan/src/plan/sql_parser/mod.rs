@@ -78,9 +78,6 @@ pub fn parse_query(input: &str) -> PResult<Written<'_>> {
     Parser::new(input)?.parse_query()
 }
 
-#[cfg(test)]
-pub use parse_query as parse_sql_v0;
-
 pub fn parse_statement(input: &str) -> PResult<Statement<'_>> {
     let mut parser = Parser::new(input)?;
     if parser.cur.kind == TokKind::Ident && parser.cur.lex.eq_ignore_ascii_case("CREATE") {

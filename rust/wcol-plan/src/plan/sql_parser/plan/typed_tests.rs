@@ -2,7 +2,7 @@
 //! as they are, and what no function or sum takes.
 
 use super::*;
-use crate::plan::sql_parser::parse_sql_v0;
+use crate::plan::sql_parser::parse_query;
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::program::compute::{
     ArithOp, Branch, CastTo, ColumnExpr, DateField, Ticks, Type, Value,
@@ -58,7 +58,7 @@ fn columns() -> Vec<Column<'static>> {
 }
 
 fn plan(sql: &str) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
-    plan_query(&parse_sql_v0(sql).unwrap(), &columns())
+    plan_query(&parse_query(sql).unwrap(), &columns())
 }
 
 /// The one comparison `filter` plans to.

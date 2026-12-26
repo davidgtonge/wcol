@@ -56,8 +56,8 @@ async function runScanAlone(wasm: WcolStreamWasm, program: Uint8Array, readAt: R
     wasm,
     plan: program,
     layout: { inputs: 0, outputs: 1 },
+    readAt: claimingReadAt((_source, offset, length) => readAt(offset, length), () => units.shift() ?? null),
     host: {
-      readAt: claimingReadAt((_source, offset, length) => readAt(offset, length), () => units.shift() ?? null),
       writePort: async () => {},
       yield: () => new Promise((resolve) => setTimeout(resolve, 0)),
     },

@@ -77,8 +77,8 @@ async function exportPartitioned(
       wasm: node,
       plan: task.program,
       layout: { inputs: 0, outputs: 1 },
+      readAt: async (_source, offset, length) => readAt(offset, length),
       host: {
-        readAt: async (_source, offset, length) => readAt(offset, length),
         writePort: (port, chunk) => sink.writePort(port, chunk),
         yield: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
       },

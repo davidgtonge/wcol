@@ -37,10 +37,30 @@ export function footerCache(maxBytes: number): (source: QuerySource) => Promise<
   };
 }
 
+/** `source`, counting its reads. */
+export function counted(source: QuerySource): QuerySource & { reads(): number; bytes(): number } {
+  let reads = 0;
+  let bytes = 0;
+  return {
+    size: source.size,
+    version: source.version,
+    fresh: source.fresh,
+    read: async (offset, length) => {
+      const out = await source.read(offset, length);
+      reads += 1;
+      bytes += out.byteLength;
+      return out;
+    },
+    reads: () => reads,
+    bytes: () => bytes,
+  };
+}
+
 /** A dropped or picked file: each read slices it, so the file is never read whole. */
 export function blobSource(blob: Blob): QuerySource {
   return {
     size: blob.size,
+    fresh: true,
     read: async (offset, length) => new Uint8Array(await blob.slice(offset, offset + length).arrayBuffer()),
   };
 }
@@ -56,6 +76,7 @@ export async function urlSource(url: string): Promise<QuerySource> {
   return {
     size,
     version: etag === undefined ? undefined : `${size} ${etag} ${url}`,
+    fresh: true,
     read: async (offset, length) => {
       const response = await rangeFetch(url, offset, offset + length - 1);
       const bytes = new Uint8Array(await response.arrayBuffer());

@@ -23,7 +23,8 @@ use wcol_aggregate::agg::AggError;
 use wcol_aggregate::stream::StreamError;
 use wcol_aggregate::{Action, Event, Op, Reducer};
 
-use crate::program::stream_program::{plan_header, PlanCursor, OP_HASH_REDUCER};
+use crate::program::cursor::Cursor;
+use crate::program::stream_program::{plan_header, OP_HASH_REDUCER};
 use crate::tasks::reduce::program::{
     decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram, SpillTarget,
 };
@@ -115,7 +116,7 @@ impl ReduceTask {
     /// Open the hash reducer program whose body `cur` is at, one input port per scan, its output
     /// slot `slot_bytes`, its runs' parts as the host takes them.
     pub(crate) fn open(
-        cur: &mut PlanCursor<'_>,
+        cur: &mut Cursor<'_>,
         input_ports: u32,
         budget_share: u32,
         slot_bytes: usize,

@@ -13,7 +13,7 @@ use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_aggregate::Cut;
 use wcol_data::error::{ErrorClass, WcolError};
 
-use crate::program::error::tests::assert_refuses_damage;
+use crate::program::error::tests::{assert_refuses_damage, changed};
 use crate::program::stream_program::plan_operator;
 use crate::program::types::AggKind;
 use crate::stream_pool::{PoolPorts, StreamPoolSession, STEP_FAILED};
@@ -85,9 +85,17 @@ fn a_damaged_reducer_program_is_refused() {
     // The aggregates sent, where they are not its own, end the program: without them it is whole.
     let mut sending = decode(&bytes).unwrap();
     sending.emit_aggregates = Some(sending.aggregates.clone());
-    let sending = super::encode_program(&sending);
-    for len in bytes.len() + 1..sending.len() {
-        assert!(decode(&sending[..len]).is_err(), "cut at {len}");
+    let sent = super::encode_program(&sending);
+    for len in bytes.len() + 1..sent.len() {
+        assert!(decode(&sent[..len]).is_err(), "cut at {len}");
+    }
+    // Damaged, they are refused or read as others: never as none, nor as the rest of it changed.
+    for damaged in changed(&sent, bytes.len()) {
+        if let Ok(mut read) = decode(&damaged) {
+            assert!(read.emit_aggregates.is_some());
+            read.emit_aggregates.clone_from(&sending.emit_aggregates);
+            assert_eq!(read, sending);
+        }
     }
 }
 

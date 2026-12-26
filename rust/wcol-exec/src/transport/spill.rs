@@ -28,6 +28,16 @@ pub enum Grant {
     Granted,
 }
 
+impl Grant {
+    /// A host's `ok` to a growth.
+    pub fn of(ok: bool) -> Self {
+        match ok {
+            true => Self::Granted,
+            false => Self::Refused,
+        }
+    }
+}
+
 /// The answer to a run's put, commit or read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunOutcome {
@@ -38,10 +48,7 @@ pub enum RunOutcome {
 impl HostAnswer {
     /// A host's `ok` to a growth.
     pub fn growth(ok: bool) -> Self {
-        Self::Growth(match ok {
-            true => Grant::Granted,
-            false => Grant::Refused,
-        })
+        Self::Growth(Grant::of(ok))
     }
 
     /// A host's `ok` to a run's operation.

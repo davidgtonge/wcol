@@ -43,6 +43,8 @@ fn push_group_bytes(out: &mut Vec<u8>, groups: GroupBytes) {
 /// - `4` json step: `u32` row cap, bytes graph (a step, [`JobPlan::StepJson`]);
 /// - `5` parquet step: as `1`, its graph a step.
 ///
+/// No kind is `2`: the kinds keep their numbers, which hosts match on.
+///
 /// Kinds `0`, `1`, `4` and `5` end with the group state's bytes ([`GroupBytes`]), a `u8`, `0` an
 /// estimate or `1` an upper bound, then the `u64`: the host uses them to pick where reducers
 /// run, and to refuse a query that would not fit.
@@ -54,19 +56,18 @@ pub fn encode_job_plan(plan: &JobPlan) -> Vec<u8> {
             columns,
             row_cap,
             group_bytes,
-        } => {
-            out.push(0);
-            out.extend_from_slice(&row_cap.to_le_bytes());
-            push_bytes(&mut out, &encode_graph_with_columns(exec, columns));
-            push_group_bytes(&mut out, *group_bytes);
         }
-        JobPlan::StepJson {
+        | JobPlan::StepJson {
             exec,
             columns,
             row_cap,
             group_bytes,
         } => {
-            out.push(4);
+            out.push(if matches!(plan, JobPlan::Json { .. }) {
+                0
+            } else {
+                4
+            });
             out.extend_from_slice(&row_cap.to_le_bytes());
             push_bytes(&mut out, &encode_graph_with_columns(exec, columns));
             push_group_bytes(&mut out, *group_bytes);
@@ -180,7 +181,7 @@ pub fn plan_job_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
 pub fn concat_program_wire(input: &[u8]) -> WcolResult<Vec<u8>> {
     let mut cur = input;
     let count = take_u32(&mut cur)? as usize;
-    let mut footers = Vec::with_capacity(count);
+    let mut footers = Vec::with_capacity(count.min(FOOTERS_AHEAD));
     for _ in 0..count {
         let file_size = take_u64(&mut cur)?;
         let footer_bytes = take_bytes(&mut cur)?;
@@ -208,10 +209,14 @@ pub(crate) fn take_byte_list<'a>(cur: &mut &'a [u8]) -> WcolResult<Vec<&'a [u8]>
     (0..count).map(|_| take_bytes(cur)).collect()
 }
 
+/// The most footers room is made for before any is read: a request's count is its host's word,
+/// and one cut short, or wrong, must not size the planner's memory.
+const FOOTERS_AHEAD: usize = 1024;
+
 /// Objects' footers as a host lists them: their count, then each one's size and footer bytes.
 pub(crate) fn take_footers(cur: &mut &[u8]) -> WcolResult<Vec<Arc<Plan>>> {
     let count = take_u32(cur)? as usize;
-    let mut footers = Vec::with_capacity(count.min(1024));
+    let mut footers = Vec::with_capacity(count.min(FOOTERS_AHEAD));
     for _ in 0..count {
         let file_size = take_u64(cur)?;
         let footer = take_bytes(cur)?;

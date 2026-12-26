@@ -27,7 +27,8 @@ fn unknown_cardinality_uses_source_rows() {
 #[test]
 fn small_domain_product_stays_on_gather() {
     let mut meta = million_row_keys();
-    meta.leaf_distinct_upper = vec![Some(20), Some(50)];
+    meta.leaves[0].distinct_upper = Some(20);
+    meta.leaves[1].distinct_upper = Some(50);
     assert_eq!(estimated_distinct_groups(&[0, 1], &meta, 1_000_000), 1_000);
     let plan = placed(
         lower_to_physical(
@@ -46,8 +47,8 @@ fn small_domain_product_stays_on_gather() {
 #[test]
 fn boolean_key_is_a_known_small_domain() {
     let mut meta = million_row_keys();
-    meta.leaf_physical = vec![Some(PhysicalType::Boolean), Some(PhysicalType::Int32)];
-    meta.leaf_distinct_upper = vec![None, Some(4)];
+    meta.leaves[0].physical = Some(PhysicalType::Boolean);
+    meta.leaves[1].distinct_upper = Some(4);
     assert_eq!(estimated_distinct_groups(&[0, 1], &meta, 1_000_000), 8);
     let plan = placed(
         lower_to_physical(
@@ -124,7 +125,9 @@ fn a_small_dictionary_keeps_the_value_in_the_keys() {
     let config = four_nodes_four_reducers();
     let keys_for = |dictionary: u64| {
         let mut meta = million_row_keys();
-        meta.leaf_dictionary_bytes = vec![Some(dictionary), Some(dictionary)];
+        for leaf in &mut meta.leaves {
+            leaf.dictionary_bytes = Some(dictionary);
+        }
         let plan = placed(
             lower_to_physical(&grouped_distinct(vec![0], false), &meta, &nodes(1), &config)
                 .unwrap(),
@@ -217,7 +220,8 @@ fn mixed_distinct_partitions_when_the_value_has_no_bound() {
 #[test]
 fn small_mixed_distinct_stays_on_gather() {
     let mut meta = million_row_keys();
-    meta.leaf_distinct_upper = vec![Some(100), Some(100)];
+    meta.leaves[0].distinct_upper = Some(100);
+    meta.leaves[1].distinct_upper = Some(100);
     let config = PhysicalPlannerConfig {
         max_nodes: 4,
         ..Default::default()
@@ -231,9 +235,9 @@ fn small_mixed_distinct_stays_on_gather() {
 #[test]
 fn string_group_key_uses_hash_exchange() {
     let mut meta = million_row_keys();
-    meta.leaf_physical = vec![Some(PhysicalType::ByteArray), Some(PhysicalType::Int32)];
+    meta.leaves[0].physical = Some(PhysicalType::ByteArray);
     let mut config = PhysicalPlannerConfig::default();
-    config.hash_aggregate.reducers = Some(2);
+    config.hash_aggregate.reducers = Some(FixedReducers::new(2).unwrap());
     let plan =
         placed(lower_to_physical(&grouped_count(vec![0]), &meta, &nodes(1), &config).unwrap());
     assert_eq!(hash(&plan).map(|(_, partitions)| partitions), Some(2));
@@ -244,7 +248,7 @@ fn four_nodes_four_reducers() -> PhysicalPlannerConfig {
         max_nodes: 4,
         ..Default::default()
     };
-    config.hash_aggregate.reducers = Some(4);
+    config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
     config
 }
 
@@ -260,20 +264,21 @@ fn distinct(column: u32) -> AggExpr {
 fn distincts_of_two_columns_hash_however_few_their_groups() {
     // Few groups would gather, whose scans keep one computation; two distinct columns are two.
     let mut meta = million_row_keys();
-    meta.leaf_distinct_upper = vec![Some(20), Some(50)];
+    meta.leaves[0].distinct_upper = Some(20);
+    meta.leaves[1].distinct_upper = Some(50);
     let plan = grouped(vec![0, 1], vec![], vec![distinct(0), distinct(1)]);
     let lower = |config| lower_to_physical(&plan, &meta, &nodes(1), &config);
     let hashed = placed(lower(PhysicalPlannerConfig::default()).unwrap());
     assert_eq!(hash(&hashed).map(|(_, partitions)| partitions), Some(2));
     let mut one = PhysicalPlannerConfig::default();
-    one.hash_aggregate.reducers = Some(1);
+    one.hash_aggregate.reducers = Some(FixedReducers::new(1).unwrap());
     assert!(matches!(lower(one), Err(PlaceError::Unsupported(_))));
 }
 
 #[test]
 fn distincts_of_two_columns_are_sized_by_the_one_with_most_values() {
     let mut meta = million_row_keys();
-    meta.leaf_distinct_upper = vec![Some(20), None];
+    meta.leaves[0].distinct_upper = Some(20);
     let sized = |aggregates| {
         let plan = grouped(vec![0, 1], vec![], aggregates);
         let config = PhysicalPlannerConfig::default();

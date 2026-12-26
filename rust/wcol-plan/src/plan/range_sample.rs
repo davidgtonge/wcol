@@ -1,6 +1,6 @@
 //! Merge bounded composite-key samples from scan nodes into range split points.
 
-use crate::plan::physical_plan::{ParquetMetadataCatalog, PlaceError};
+use crate::plan::physical_plan::{LeafStats, ParquetMetadataCatalog, PlaceError};
 use wcol_data::catalog::PhysicalType;
 use wcol_exec::kernels::range::compare_composite;
 use wcol_exec::program::types::{SortKey, SortTarget};
@@ -82,13 +82,11 @@ fn scalar_at_quantile(
     let SortTarget::Column(column) = key.target else {
         return Err(broken("range sort keys must be scan columns"));
     };
-    let column = column as usize;
-    let physical = metadata.leaf_physical.get(column).copied().flatten();
+    let unknown = LeafStats::default();
+    let leaf = metadata.leaf(column).unwrap_or(&unknown);
+    let physical = leaf.physical;
 
-    if let (Some(min), Some(max)) = (
-        metadata.leaf_min_i64.get(column).and_then(|v| *v),
-        metadata.leaf_max_i64.get(column).and_then(|v| *v),
-    ) {
+    if let (Some(min), Some(max)) = (leaf.min_i64, leaf.max_i64) {
         if max >= min {
             // The span of a column covering all of i64 needs u64; with t < 1 the offset stays
             // within it, so the sample lands in min..=max.
@@ -99,10 +97,7 @@ fn scalar_at_quantile(
     }
 
     if let Some(float @ (PhysicalType::Float | PhysicalType::Double)) = physical {
-        if let (Some(min_b), Some(max_b)) = (
-            metadata.leaf_min_bytes.get(column).and_then(|v| v.as_ref()),
-            metadata.leaf_max_bytes.get(column).and_then(|v| v.as_ref()),
-        ) {
+        if let (Some(min_b), Some(max_b)) = (&leaf.min_bytes, &leaf.max_bytes) {
             let min_f = decode_float(float, min_b)?;
             let max_f = decode_float(float, max_b)?;
             if max_f >= min_f {
@@ -112,13 +107,10 @@ fn scalar_at_quantile(
     }
 
     if physical.is_some_and(PhysicalType::is_bytes) {
-        if let (Some(min_b), Some(max_b)) = (
-            metadata.leaf_min_bytes.get(column).and_then(|v| v.as_ref()),
-            metadata.leaf_max_bytes.get(column).and_then(|v| v.as_ref()),
-        ) {
+        if let (Some(min_b), Some(max_b)) = (&leaf.min_bytes, &leaf.max_bytes) {
             return Ok(Literal::Text(interpolate_bytes(min_b, max_b, t)));
         }
-        return Ok(Literal::Text(text_quantile_from_ndv(column, t, metadata)));
+        return Ok(Literal::Text(text_quantile_from_ndv(leaf, t)));
     }
 
     Err(failed(format!(
@@ -154,13 +146,8 @@ fn interpolate_bytes(min: &[u8], max: &[u8], t: f64) -> String {
 }
 
 /// Deterministic lexicographic placeholders when the footer has no byte min/max.
-fn text_quantile_from_ndv(column: usize, t: f64, metadata: &ParquetMetadataCatalog) -> String {
-    let ndv = metadata
-        .leaf_distinct_upper
-        .get(column)
-        .and_then(|v| *v)
-        .unwrap_or(256)
-        .max(2);
+fn text_quantile_from_ndv(leaf: &LeafStats, t: f64) -> String {
+    let ndv = leaf.distinct_upper.unwrap_or(256).max(2);
     let rank = ((t * ndv as f64).floor() as u64).min(ndv - 1);
     format!("wcol/q/{rank:016x}")
 }
@@ -174,13 +161,11 @@ mod tests {
         ParquetMetadataCatalog {
             row_id: None,
             tables: Vec::new(),
-            leaf_physical: vec![Some(PhysicalType::Int64)],
-            leaf_distinct_upper: vec![None],
-            leaf_dictionary_bytes: Vec::new(),
-            leaf_min_i64: vec![Some(min)],
-            leaf_max_i64: vec![Some(max)],
-            leaf_min_bytes: vec![None],
-            leaf_max_bytes: vec![None],
+            leaves: vec![LeafStats {
+                min_i64: Some(min),
+                max_i64: Some(max),
+                ..LeafStats::of(PhysicalType::Int64)
+            }],
         }
     }
 
@@ -254,13 +239,12 @@ mod tests {
         let metadata = ParquetMetadataCatalog {
             row_id: None,
             tables: Vec::new(),
-            leaf_physical: vec![Some(PhysicalType::ByteArray)],
-            leaf_distinct_upper: vec![Some(100)],
-            leaf_dictionary_bytes: Vec::new(),
-            leaf_min_i64: vec![None],
-            leaf_max_i64: vec![None],
-            leaf_min_bytes: vec![Some(b"a".to_vec())],
-            leaf_max_bytes: vec![Some(b"z".to_vec())],
+            leaves: vec![LeafStats {
+                distinct_upper: Some(100),
+                min_bytes: Some(b"a".to_vec()),
+                max_bytes: Some(b"z".to_vec()),
+                ..LeafStats::of(PhysicalType::ByteArray)
+            }],
         };
         let samples = footer_composite_samples(&keys, &metadata, 3).unwrap();
         assert_eq!(samples.len(), 3);

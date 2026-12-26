@@ -1,5 +1,6 @@
 //! Cached Parquet footer metadata the planner reads instead of files.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use wcol_data::catalog::PhysicalType;
 use wcol_exec::program::compute::{
@@ -59,27 +60,48 @@ pub struct TableMeta {
     pub objects: Vec<ParquetObject>,
 }
 
+/// What the footers say of one column's values over a whole table. Each is `None` where they
+/// do not say, or the planner should not trust what they say.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct LeafStats {
+    /// Its Parquet physical type; `None` for a column between the leaves and a computed one.
+    pub physical: Option<PhysicalType>,
+    /// An upper bound on its distinct values.
+    pub distinct_upper: Option<u64>,
+    /// Its largest dictionary page, `None` when some chunk has none. See [`few_valued_key`].
+    pub dictionary_bytes: Option<u64>,
+    /// Its least integer.
+    pub min_i64: Option<i64>,
+    /// Its greatest integer.
+    pub max_i64: Option<i64>,
+    /// Its lexicographic least value.
+    pub min_bytes: Option<Vec<u8>>,
+    /// Its lexicographic greatest value.
+    pub max_bytes: Option<Vec<u8>>,
+}
+
+impl LeafStats {
+    /// A column of `physical` type whose files say nothing of its values.
+    pub fn of(physical: PhysicalType) -> Self {
+        Self {
+            physical: Some(physical),
+            ..Self::default()
+        }
+    }
+
+    /// Its integer bounds, where the footers give both.
+    fn int_range(&self) -> Option<IntRange> {
+        self.min_i64.zip(self.max_i64)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct ParquetMetadataCatalog {
     pub tables: Vec<TableMeta>,
-    /// Parquet physical type per leaf, parallel to the footer; `None` where a column between
-    /// the leaves and a computed one has none. Empty means unknown: a hash exchange is not
-    /// chosen, because a text group key must not be routed by guess.
-    pub leaf_physical: Vec<Option<PhysicalType>>,
-    /// Per-leaf distinct-count upper bound from footer statistics. Missing slots
-    /// or `None` mean that leaf has no bound the planner should trust.
-    pub leaf_distinct_upper: Vec<Option<u64>>,
-    /// Largest dictionary page per leaf, `None` when some chunk has none. See
-    /// [`few_valued_key`].
-    pub leaf_dictionary_bytes: Vec<Option<u64>>,
-    /// Footer chunk statistics: integer min per leaf when available.
-    pub leaf_min_i64: Vec<Option<i64>>,
-    /// Footer chunk statistics: integer max per leaf when available.
-    pub leaf_max_i64: Vec<Option<i64>>,
-    /// Footer chunk statistics: lexicographic min per leaf when available.
-    pub leaf_min_bytes: Vec<Option<Vec<u8>>>,
-    /// Footer chunk statistics: lexicographic max per leaf when available.
-    pub leaf_max_bytes: Vec<Option<Vec<u8>>>,
+    /// Each column's statistics, parallel to the footer's leaves, then the row id's and the
+    /// computed columns' ([`Self::with_computed`]). Empty means unknown: a hash exchange is
+    /// not chosen, because a text group key must not be routed by guess.
+    pub leaves: Vec<LeafStats>,
     /// The column after the leaves, which a scan may fill with row ids ([`row_id_column`]).
     /// Computed columns follow it ([`Self::with_computed`]).
     pub row_id: Option<u32>,
@@ -204,22 +226,24 @@ pub fn row_id_column(leaves: usize) -> Option<u32> {
 impl ParquetMetadataCatalog {
     /// These statistics and `computed`'s, each bounded from its input's as its expression
     /// maps them, so the planner sizes a computed column as any other.
-    pub fn with_computed(&self, computed: &[Computed]) -> Self {
+    /// Without any, these are lent as they are: a catalog holds every chunk of its table, and
+    /// a copy for each query planned over it was most of what planning a small one took.
+    pub fn with_computed(&self, computed: &[Computed]) -> Cow<'_, Self> {
+        if computed.is_empty() {
+            return Cow::Borrowed(self);
+        }
         let mut out = self.clone();
         for column in computed {
             let (physical, distinct, range) = out.computed_statistics(&column.expr, computed);
             let at = column.id as usize;
-            let set = |at: usize| at + 1;
-            out.leaf_physical.resize(set(at), None);
-            out.leaf_physical[at] = Some(physical);
-            out.leaf_distinct_upper.resize(set(at), None);
-            out.leaf_distinct_upper[at] = distinct;
-            out.leaf_min_i64.resize(set(at), None);
-            out.leaf_min_i64[at] = range.map(|(min, _)| min);
-            out.leaf_max_i64.resize(set(at), None);
-            out.leaf_max_i64[at] = range.map(|(_, max)| max);
+            out.leaves.resize(at + 1, LeafStats::default());
+            let leaf = &mut out.leaves[at];
+            leaf.physical = Some(physical);
+            leaf.distinct_upper = distinct;
+            leaf.min_i64 = range.map(|(min, _)| min);
+            leaf.max_i64 = range.map(|(_, max)| max);
         }
-        out
+        Cow::Owned(out)
     }
 
     /// A computed column's physical type (BYTE_ARRAY for text, DOUBLE for floats, else
@@ -231,8 +255,8 @@ impl ParquetMetadataCatalog {
         expr: &ColumnExpr,
         computed: &[Computed],
     ) -> (PhysicalType, Option<u64>, Option<IntRange>) {
-        let distinct = |id: u32| self.leaf_distinct_upper.get(id as usize).copied().flatten();
-        let range = |id: u32| self.leaf_int_range(id);
+        let distinct = |id: u32| self.leaf(id)?.distinct_upper;
+        let range = |id: u32| self.leaf(id)?.int_range();
         let (distinct, range) = match *expr {
             ColumnExpr::Case {
                 ref branches,
@@ -301,12 +325,14 @@ impl ParquetMetadataCatalog {
         (physical, distinct, range)
     }
 
-    /// Leaf `id`'s integer bounds, where the footers give both.
-    fn leaf_int_range(&self, id: u32) -> Option<IntRange> {
-        let at = id as usize;
-        let min = self.leaf_min_i64.get(at).copied().flatten();
-        let max = self.leaf_max_i64.get(at).copied().flatten();
-        min.zip(max)
+    /// Column `id`'s statistics, if it is among the columns known.
+    pub fn leaf(&self, id: u32) -> Option<&LeafStats> {
+        self.leaves.get(id as usize)
+    }
+
+    /// Column `id`'s physical type, where known.
+    pub fn physical(&self, id: u32) -> Option<PhysicalType> {
+        self.leaf(id)?.physical
     }
 
     /// The integers the scan computes `left` and `right`'s arithmetic in: INT32 when both
@@ -317,7 +343,7 @@ impl ParquetMetadataCatalog {
                 expr: ColumnExpr::Constant(Value::Int(value)),
                 ..
             }) => i32::try_from(*value).is_ok(),
-            _ => self.leaf_physical.get(id as usize) == Some(&Some(PhysicalType::Int32)),
+            _ => self.physical(id) == Some(PhysicalType::Int32),
         };
         match narrow(left) && narrow(right) {
             true => IntWidth::Int32,
@@ -329,7 +355,7 @@ impl ParquetMetadataCatalog {
     #[cfg(feature = "csv")]
     pub fn without_statistics(leaves: &[wcol_parquet::footer_plan::Leaf]) -> Self {
         Self {
-            leaf_physical: leaves.iter().map(|leaf| Some(leaf.physical)).collect(),
+            leaves: (leaves.iter().map(|leaf| LeafStats::of(leaf.physical))).collect(),
             row_id: row_id_column(leaves.len()),
             ..Self::default()
         }
@@ -349,9 +375,24 @@ impl ParquetMetadataCatalog {
             .iter()
             .flat_map(|(_, footer)| &footer.chunks)
             .collect();
-        let (leaf_min_i64, leaf_max_i64) = leaf_int_bounds(leaves, &chunks);
+        let (min_i64, max_i64) = leaf_int_bounds(leaves, &chunks);
         let plans: Vec<&wcol_parquet::Plan> = objects.iter().map(|(_, footer)| *footer).collect();
-        let (leaf_min_bytes, leaf_max_bytes) = leaf_byte_bounds(leaves.len(), &plans);
+        let (mut min_bytes, mut max_bytes) = leaf_byte_bounds(leaves.len(), &plans);
+        let distinct_upper = leaf_distinct_upper(leaves, &chunks);
+        let dictionary_bytes = leaf_dictionary_bytes(leaves, &chunks);
+        // Each of these is as long as `leaves`. By index, which a plan of a hundred columns
+        // builds in a fifth of the instructions a zip of the five vectors took.
+        let stats = (leaves.iter().enumerate())
+            .map(|(at, leaf)| LeafStats {
+                physical: Some(leaf.physical),
+                distinct_upper: distinct_upper[at],
+                dictionary_bytes: dictionary_bytes[at],
+                min_i64: min_i64[at],
+                max_i64: max_i64[at],
+                min_bytes: min_bytes[at].take(),
+                max_bytes: max_bytes[at].take(),
+            })
+            .collect();
         Self {
             tables: vec![TableMeta {
                 table: table.to_string(),
@@ -380,13 +421,7 @@ impl ParquetMetadataCatalog {
                     })
                     .collect(),
             }],
-            leaf_physical: leaves.iter().map(|leaf| Some(leaf.physical)).collect(),
-            leaf_distinct_upper: leaf_distinct_upper(leaves, &chunks),
-            leaf_dictionary_bytes: leaf_dictionary_bytes(leaves, &chunks),
-            leaf_min_i64,
-            leaf_max_i64,
-            leaf_min_bytes,
-            leaf_max_bytes,
+            leaves: stats,
             row_id: row_id_column(leaves.len()),
         }
     }
@@ -401,9 +436,18 @@ mod tests {
     #[test]
     fn a_computed_range_is_none_where_it_would_overflow() {
         let catalog = ParquetMetadataCatalog {
-            leaf_physical: vec![Some(PhysicalType::Int32), Some(PhysicalType::Int64)],
-            leaf_min_i64: vec![Some(0), Some(i64::MIN)],
-            leaf_max_i64: vec![Some(i64::from(i32::MAX)), Some(119)],
+            leaves: vec![
+                LeafStats {
+                    min_i64: Some(0),
+                    max_i64: Some(i64::from(i32::MAX)),
+                    ..LeafStats::of(PhysicalType::Int32)
+                },
+                LeafStats {
+                    min_i64: Some(i64::MIN),
+                    max_i64: Some(119),
+                    ..LeafStats::of(PhysicalType::Int64)
+                },
+            ],
             ..ParquetMetadataCatalog::default()
         };
         let constant = |id, value| Computed {

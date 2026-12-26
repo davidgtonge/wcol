@@ -5,8 +5,7 @@ use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 
 pub(super) fn hint(config: &mut PhysicalPlannerConfig, body: &str) -> WcolResult<()> {
     let hints = parse_hints(&serde_json::from_str(body).unwrap())?;
-    apply_planner_hints(config, &hints);
-    Ok(())
+    apply_planner_hints(config, &hints)
 }
 
 fn hinted(body: &str) -> WcolResult<crate::plan::physical_plan::HashAggregateConfig> {
@@ -87,6 +86,36 @@ fn a_mistyped_hint_is_refused_by_name() {
     }
     let unset = r#"{"groupSpill":null,"targetGroupBytes":null,"hashReducers":0}"#;
     assert_eq!(hinted(unset), hinted("{}"));
+}
+
+/// A job's reducer count is checked once, where it comes in, whether its request or its host
+/// gives it, and whatever the query: no exchange refuses it later, or cuts it down.
+#[test]
+fn a_reducer_count_no_exchange_takes_is_bad_input_from_the_request_or_the_host() {
+    let odd = "hash reducer override must be a power of two";
+    let past = "hashReducers 256 exceeds host limit of 128";
+    for (count, text) in [(3, odd), (96, odd), (256, past)] {
+        let hinted = hinted(&format!(r#"{{"hashReducers":{count}}}"#)).unwrap_err();
+        let hints = PlannerHints::default();
+        let host = job_config(1, None, Some(count), &hints).unwrap_err();
+        for error in [hinted, host] {
+            assert_eq!(
+                (error.class(), error.as_str()),
+                (ErrorClass::BadInput, text)
+            );
+        }
+    }
+    for count in [1, 2, 128] {
+        let fixed = hinted(&format!(r#"{{"hashReducers":{count}}}"#)).unwrap();
+        assert_eq!(fixed.reducers.map(FixedReducers::get), Some(count));
+    }
+    // The host's count is the job's, where both give one.
+    let hints = parse_hints(&serde_json::from_str(r#"{"hashReducers":2}"#).unwrap()).unwrap();
+    let config = job_config(1, None, Some(8), &hints).unwrap();
+    assert_eq!(
+        config.hash_aggregate.reducers.map(FixedReducers::get),
+        Some(8)
+    );
 }
 
 #[test]
@@ -223,4 +252,64 @@ fn a_row_cap_bounds_the_answers_root_and_no_subquerys() {
     assert!(matches!(listed, JobPlan::StepJson { .. }));
     let fetches = root_fetches(&listed);
     assert!(!fetches.is_empty() && fetches.iter().all(|&fetch| fetch > Some(3)));
+}
+
+/// A partitioned export splits its files by the output columns its `partitionBy` names, by
+/// alias where one has one, and its scans are told which as they are placed.
+#[test]
+fn a_partitioned_export_splits_by_the_output_columns_it_names() {
+    use crate::plan::execution_graph::TaskProgram;
+    use wcol_exec::tasks::scan::program::{RowSend, ScanOutput};
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/features/tiny.parquet");
+    let footer = Arc::new(wcol_parquet::open_plan(&path).unwrap().1);
+    let plan = |by: &str| {
+        let body = format!(
+            r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":"SELECT n, g AS part FROM t WHERE n > 0","output":{{"format":"parquet","bucket":"out","prefix":"p/","partitionBy":["{by}"]}}}}"#
+        );
+        let host = PlanRequest {
+            max_nodes: 2,
+            batch_rows: 1024,
+            job: job_sources(&body).unwrap().0,
+            files: vec![TableFile::Parquet(footer.clone())],
+            iceberg: Vec::new(),
+            append: None,
+            min_bytes_per_node: None,
+            hash_reducers: None,
+        };
+        plan_next(&host, &[])
+    };
+    let Ok(JobPlan::Parquet {
+        exec: ExecutionPlan::Graph { tasks, .. },
+        ..
+    }) = plan("part")
+    else {
+        panic!("no export's graph");
+    };
+    let split: Vec<&[u32]> = (tasks.iter())
+        .filter_map(|task| match &task.program {
+            TaskProgram::Scan(scan) => Some(&scan.output),
+            _ => None,
+        })
+        .map(|output| match output {
+            ScanOutput::Rows(rows) => match &rows.send {
+                RowSend::Parquet {
+                    partition_columns, ..
+                } => partition_columns.as_slice(),
+                other => panic!("{other:?}"),
+            },
+            ScanOutput::Combine(_) => panic!("a scan that combines"),
+        })
+        .collect();
+    assert!(
+        !split.is_empty() && split.iter().all(|by| *by == [1]),
+        "{split:?}"
+    );
+    // The table's name for the column is not the output's.
+    let unnamed = plan("g").err().expect("no output column g");
+    assert_eq!(unnamed.class(), ErrorClass::BadInput);
+    assert_eq!(
+        unnamed.as_str(),
+        "partitionBy g is not an output column (n, part)"
+    );
 }

@@ -22,7 +22,7 @@ use crate::plan::result::{
 };
 use crate::plan::sql_parser::{
     arrange, break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Names,
-    NumberKind, OutputItem, PlanError, Query, SelectItem, TableShape, Written,
+    NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem, TableShape, Written,
 };
 use crate::plan::table_files::TableFiles;
 use wcol_aggregate::agg::AggError;
@@ -331,9 +331,7 @@ pub(crate) fn leaf_columns<'a>(leaves: &'a [Leaf], numbers: &[NumberKind]) -> Ve
             } else {
                 ColumnKind::Number
             },
-            integer: PhysicalType::is_integer(leaf.physical),
-            narrow: leaf.physical == PhysicalType::Int32,
-            float: PhysicalType::is_float(leaf.physical).then(|| number(at)),
+            numbers: Numbers::of(leaf.physical, number(at)),
             print: print(leaf.logical),
             side: None,
         })
@@ -441,19 +439,12 @@ pub(crate) fn shape_graph(
             build_aggregate_graph(programs, merge, config, steps)
         }
         Shape::Hash {
-            partitioning,
+            keys,
+            partitions,
             merge,
         } => {
             let steps = merge_steps(merge, columns, catalog(&programs))?;
-            let keys = partitioning.partial_keys(&merge.aggregate.group_by);
-            build_hash_graph(
-                programs,
-                keys,
-                partitioning.partitions,
-                merge,
-                config,
-                steps,
-            )
+            build_hash_graph(programs, *keys, *partitions, merge, config, steps)
         }
     }
 }

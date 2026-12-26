@@ -7,7 +7,7 @@
 //! Who frees what is the interface's rule: a struct whose `release` is set is live, and whoever
 //! holds it calls that once. Dropping one of these does.
 
-#![allow(
+#![expect(
     unsafe_code,
     reason = "structs that another library reads and frees through pointers"
 )]
@@ -76,8 +76,8 @@ pub struct ArrowArrayStream {
     private_data: *mut c_void,
 }
 
-// SAFETY: what each points to is its own, made by this module of vectors and an `Answer`, which
-// may all move between threads.
+// SAFETY: what each points to is its own: made by this module of vectors and an `Answer`, which may
+// all move between threads, or taken over by `from_raw`, whose caller says as much of it.
 unsafe impl Send for ArrowSchema {}
 // SAFETY: as above.
 unsafe impl Send for ArrowArray {}
@@ -100,6 +100,34 @@ macro_rules! released_once {
 released_once!(ArrowSchema);
 released_once!(ArrowArray);
 released_once!(ArrowArrayStream);
+
+/// Take `$struct` over from any library's of the same name.
+macro_rules! taken_over {
+    ($struct:ty) => {
+        impl $struct {
+            /// Take over what `from`, any library's struct of this name, holds: it is left as one
+            /// that was released.
+            ///
+            /// # Safety
+            /// `from` points to one that is live, or released, and that keeps to Arrow's C
+            /// interface, as does all it gives; it may be used and released on another thread;
+            /// and nothing else uses it.
+            pub unsafe fn from_raw(from: *mut c_void) -> Self {
+                // SAFETY: the caller's. The interface lets a struct move if its old place is
+                // marked released, as this does.
+                let taken = unsafe { from.cast::<Self>().replace(Self::NONE) };
+                match taken.release {
+                    Some(_) => taken,
+                    // What else a released one holds may be anything.
+                    None => Self::NONE,
+                }
+            }
+        }
+    };
+}
+taken_over!(ArrowSchema);
+taken_over!(ArrowArray);
+taken_over!(ArrowArrayStream);
 
 impl Query {
     /// Its answer as an Arrow stream, otherwise as [`Query::answer`]'s.
@@ -126,24 +154,14 @@ impl Query {
 }
 
 impl ArrowArrayStream {
-    /// Take over the stream that `from`, any library's `ArrowArrayStream`, holds: it is left as
-    /// one that was released.
-    ///
-    /// # Safety
-    /// `from` points to an `ArrowArrayStream` that is live, or released, and that keeps to
-    /// Arrow's C interface, as do its arrays; and nothing else uses it.
-    pub unsafe fn from_raw(from: *mut c_void) -> Self {
-        let released = Self {
-            get_schema: None,
-            get_next: None,
-            get_last_error: None,
-            release: None,
-            private_data: null_mut(),
-        };
-        // SAFETY: the caller's. The interface lets a struct move if its old place is marked
-        // released, as this does.
-        unsafe { from.cast::<Self>().replace(released) }
-    }
+    /// One that is not live.
+    const NONE: Self = Self {
+        get_schema: None,
+        get_next: None,
+        get_last_error: None,
+        release: None,
+        private_data: null_mut(),
+    };
 }
 
 /// What a stream's `private_data` is.
@@ -416,7 +434,15 @@ impl ArrowArray {
                 ResultType::IntegerSum | ResultType::Decimal { .. } => {
                     vec![sums(&offsets, &bytes)?]
                 }
-                _ => return Err(format!("text in a column of {ty:?}").into()),
+                ResultType::Boolean
+                | ResultType::Int32
+                | ResultType::Int53
+                | ResultType::Int64
+                | ResultType::Float32
+                | ResultType::Float64
+                | ResultType::Date
+                | ResultType::Time { .. }
+                | ResultType::Timestamp { .. } => return Err(odd("text", ty)),
             },
             OwnedData::DictId { .. } => return Err("a dictionary's ids".into()),
         };
@@ -482,8 +508,15 @@ fn zeros(ty: ResultType, rows: usize) -> Vec<Values> {
         ResultType::IntegerSum | ResultType::Decimal { .. } => Values::I128(vec![0; rows]),
         ResultType::Float32 => Values::F32(vec![0.0; rows]),
         ResultType::Float64 => Values::F64(vec![0.0; rows]),
-        _ if narrow(ty) => Values::I32(vec![0; rows]),
-        _ => Values::I64(vec![0; rows]),
+        ResultType::Int32
+        | ResultType::Int53
+        | ResultType::Int64
+        | ResultType::Date
+        | ResultType::Time { .. }
+        | ResultType::Timestamp { .. } => match narrow(ty) {
+            true => Values::I32(vec![0; rows]),
+            false => Values::I64(vec![0; rows]),
+        },
     };
     vec![values]
 }
@@ -493,7 +526,17 @@ fn narrow(ty: ResultType) -> bool {
     match ty {
         ResultType::Int32 | ResultType::Date => true,
         ResultType::Time { unit, .. } => matches!(unit, TimeUnit::Seconds | TimeUnit::Millis),
-        _ => false,
+        ResultType::Boolean
+        | ResultType::Int53
+        | ResultType::Int64
+        | ResultType::IntegerSum
+        | ResultType::Float32
+        | ResultType::Float64
+        | ResultType::Decimal { .. }
+        | ResultType::Text
+        | ResultType::Bytes
+        | ResultType::Uuid
+        | ResultType::Timestamp { .. } => false,
     }
 }
 
@@ -523,8 +566,12 @@ fn integers(values: IntVec, nulls: &[u8], ty: ResultType) -> WcolResult<Values> 
             }
             Values::I32(narrow)
         }
-        ResultType::Time { .. } => Values::I64(values),
-        _ => return Err(odd("integers", ty)),
+        ResultType::Int32 | ResultType::Date | ResultType::Time { .. } => Values::I64(values),
+        ResultType::Float32
+        | ResultType::Float64
+        | ResultType::Text
+        | ResultType::Bytes
+        | ResultType::Uuid => return Err(odd("integers", ty)),
     })
 }
 
@@ -537,7 +584,18 @@ fn floats(values: FloatVec, ty: ResultType) -> WcolResult<Values> {
     Ok(match ty {
         ResultType::Float32 => Values::F32(values.into_iter().map(|value| value as f32).collect()),
         ResultType::Float64 => Values::F64(values),
-        _ => return Err(odd("floats", ty)),
+        ResultType::Boolean
+        | ResultType::Int32
+        | ResultType::Int53
+        | ResultType::Int64
+        | ResultType::IntegerSum
+        | ResultType::Decimal { .. }
+        | ResultType::Text
+        | ResultType::Bytes
+        | ResultType::Uuid
+        | ResultType::Date
+        | ResultType::Time { .. }
+        | ResultType::Timestamp { .. } => return Err(odd("floats", ty)),
     })
 }
 
@@ -566,10 +624,13 @@ fn uuids(offsets: &[u32], bytes: &[u8]) -> Values {
 
 /// Sums that came as their digits, as one of them is past 64 bits. A NULL one has none.
 fn sums(offsets: &[u32], bytes: &[u8]) -> WcolResult<Values> {
-    let sum = |digits| match std::str::from_utf8(digits).map(str::parse::<i128>) {
-        Ok(Ok(sum)) => Ok(sum),
-        _ if digits.is_empty() => Ok(0),
-        _ => Err(WcolError::from("a sum that is no integer")),
+    let sum = |digits: &[u8]| {
+        if digits.is_empty() {
+            return Ok(0);
+        }
+        let digits = std::str::from_utf8(digits).ok();
+        let sum = digits.and_then(|digits| digits.parse::<i128>().ok());
+        sum.ok_or_else(|| WcolError::from("a sum that is no integer"))
     };
     let sums = spans(offsets, bytes).map(sum);
     sums.collect::<WcolResult<_>>().map(Values::I128)

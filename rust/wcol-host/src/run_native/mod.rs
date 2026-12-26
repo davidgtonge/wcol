@@ -52,7 +52,7 @@ use std::io::Write;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use wcol_exec::tasks::scan::held::HeldTable;
+use wcol_exec::tasks::scan::program::ScanInput;
 use wcol_exec::transport::spill::RunParts;
 use wcol_plan::plan::execution_graph::{
     decode_task_program, ExecutionPlan, ExecutionTask, SlotId, TaskProgram,
@@ -71,7 +71,7 @@ use memory::Pool;
 pub use run::{BadTransition, Run};
 pub use single::Order;
 use spill::Spill;
-use task::{Slot, Unopened};
+use task::{Opening, Slot, Unopened};
 pub use threads::{Threads, IO_PLACES};
 use wiring::{slots, wire, TaskPorts, Wiring};
 
@@ -222,18 +222,20 @@ fn prepare<W: Write>(
         .zip(wiring.tasks)
         .zip(wiring.slots)
         .zip(programs)
-        .map(|(((task, ports), slots), program)| Unopened {
-            id: task.id,
-            program,
-            slots,
-            outs: Vec::new(),
-            ins: Vec::new(),
-            spill: Spill::default(),
-            sink: ports.sink.then(|| sink(task.id)),
-            ports,
-            held: held_table(&task.program, sources),
+        .map(|(((task, ports), slots), program)| {
+            Ok(Unopened {
+                id: task.id,
+                program,
+                slots,
+                outs: Vec::new(),
+                ins: Vec::new(),
+                spill: Spill::default(),
+                sink: ports.sink.then(|| sink(task.id)),
+                ports,
+                opening: opening(task, sources)?,
+            })
         })
-        .collect();
+        .collect::<Result<_, NativeError>>()?;
     for wire in &wiring.wires {
         let (out, into) = edge::edge(wire.from, wire.output, wire.to, wire.input);
         unopened[wire.to].ins.push(into);
@@ -246,14 +248,22 @@ fn prepare<W: Write>(
     })
 }
 
-/// The table in memory that `program` scans, if it scans one.
-fn held_table(program: &TaskProgram, sources: &[Source<'_>]) -> Option<Arc<dyn HeldTable>> {
-    let TaskProgram::Scan(scan) = program else {
-        return None;
+/// What `task` opens with: the table in memory it scans, if its program is of one.
+fn opening(task: &ExecutionTask, sources: &[Source<'_>]) -> Result<Opening, NativeError> {
+    let TaskProgram::Scan(scan) = &task.program else {
+        return Ok(Opening::Program);
     };
-    match sources.get(usize::from(scan.source.input.source()?)) {
-        Some(&Source::Held(table)) => Some(Arc::clone(table)),
-        _ => None,
+    let input = &scan.source.input;
+    let ScanInput::Held(_) = input else {
+        return Ok(Opening::Program);
+    };
+    let source = input.source().and_then(|at| sources.get(usize::from(at)));
+    match source {
+        Some(Source::Held(table)) => Ok(Opening::HeldScan(Arc::clone(table))),
+        _ => Err(NativeError::Graph(format!(
+            "task {} scans a table in memory that the run lacks",
+            task.id
+        ))),
     }
 }
 
@@ -333,7 +343,7 @@ pub fn alone(
         ins,
         spill: Spill::default(),
         sink: None,
-        held: None,
+        opening: Opening::Program,
     };
     let prepared = Prepared {
         tasks: vec![Slot::Unopened(unopened)],

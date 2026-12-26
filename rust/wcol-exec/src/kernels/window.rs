@@ -14,6 +14,7 @@
 use super::sort::{cmp_cell, cmp_rows, ColData, GatheredRows, PlainCol, RowSortKey};
 use crate::program::types::{AggKind, Frame, KeyOrder, Pick, Window, WindowFunction};
 use std::collections::VecDeque;
+use std::num::NonZeroU64;
 use std::ops::Range;
 use wcol_data::error::WcolResult;
 use wcol_data::OwnedWcolBatch;
@@ -29,6 +30,9 @@ pub fn window_row_bytes(window: &Window) -> usize {
         WindowFunction::RowNumber
         | WindowFunction::Rank
         | WindowFunction::DenseRank
+        | WindowFunction::PercentRank
+        | WindowFunction::CumeDist
+        | WindowFunction::Ntile { .. }
         | WindowFunction::Aggregate {
             kind: AggKind::CountStar | AggKind::Count,
             ..
@@ -167,9 +171,12 @@ impl<'a> Reads<'a> {
                 column, default, ..
             } => (read(Some(column))?, read(default)?),
             WindowFunction::Pick { column, .. } => (read(Some(column))?, None),
-            WindowFunction::RowNumber | WindowFunction::Rank | WindowFunction::DenseRank => {
-                (None, None)
-            }
+            WindowFunction::RowNumber
+            | WindowFunction::Rank
+            | WindowFunction::DenseRank
+            | WindowFunction::PercentRank
+            | WindowFunction::CumeDist
+            | WindowFunction::Ntile { .. } => (None, None),
         };
         Ok(Self {
             columns,
@@ -213,6 +220,16 @@ impl<'a> Reads<'a> {
                 WindowFunction::RowNumber => values.set_int(at, k - start + 1),
                 WindowFunction::Rank => values.set_int(at, peer_start - start + 1),
                 WindowFunction::DenseRank => values.set_int(at, peers),
+                WindowFunction::Ntile { buckets } => {
+                    values.set_int(at, bucket(k - start, end - start, buckets))
+                }
+                WindowFunction::PercentRank => {
+                    let others = (end - start - 1).max(1);
+                    values.set_float(at, (peer_start - start) as f64 / others as f64);
+                }
+                WindowFunction::CumeDist => {
+                    values.set_float(at, (peer_end - start) as f64 / (end - start) as f64)
+                }
                 WindowFunction::Aggregate {
                     kind,
                     frame: bounds,
@@ -259,6 +276,19 @@ impl<'a> Reads<'a> {
             }
         }
         Ok(())
+    }
+}
+
+/// The NTILE of the row `at` places into a partition of `rows`, from 1. Of more buckets than
+/// rows, each row is its own.
+fn bucket(at: usize, rows: usize, buckets: NonZeroU64) -> usize {
+    let buckets = usize::try_from(buckets.get()).map_or(rows, |buckets| buckets.min(rows));
+    let (size, larger) = (rows / buckets, rows % buckets);
+    let in_larger = larger * (size + 1);
+    1 + if at < in_larger {
+        at / (size + 1)
+    } else {
+        larger + (at - in_larger) / size
     }
 }
 
@@ -429,8 +459,12 @@ impl Values {
                 }
                 kind
             }
-            WindowFunction::RowNumber | WindowFunction::Rank | WindowFunction::DenseRank => {
-                AggKind::CountStar
+            WindowFunction::RowNumber
+            | WindowFunction::Rank
+            | WindowFunction::DenseRank
+            | WindowFunction::Ntile { .. } => AggKind::CountStar,
+            WindowFunction::PercentRank | WindowFunction::CumeDist => {
+                return Ok(Self::Float(vec![0.0; rows], vec![0; rows]))
             }
         };
         Ok(match (kind, data) {
@@ -452,6 +486,12 @@ impl Values {
     fn set_int(&mut self, at: usize, value: usize) {
         if let Self::Int(values) = self {
             values[at] = value as i64;
+        }
+    }
+
+    fn set_float(&mut self, at: usize, value: f64) {
+        if let Self::Float(values, present) = self {
+            (values[at], present[at]) = (value, 1);
         }
     }
 

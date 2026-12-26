@@ -184,6 +184,11 @@ pub fn failure(error: wcol_aggregate::Error) -> WcolError {
     WcolError::new(class, format!("the reducer failed: {error:?}"))
 }
 
+/// What a value computed from a group's aggregates says when it overflows, wherever it is
+/// computed: by the finaliser, or by the planner of an answer the footers give.
+pub const COMPUTED_OVERFLOWS: &str =
+    "an integer computed from the aggregates does not fit in 128 bits";
+
 /// An aggregate's failure's class, wherever it is folded: a scan's combiner, a reducer or the
 /// finaliser's computed values.
 pub fn aggregate_class(error: &AggError) -> ErrorClass {

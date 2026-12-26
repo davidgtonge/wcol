@@ -355,8 +355,11 @@ impl ParquetEncode {
         Ok(())
     }
 
-    /// Write the last row group and the footer.
+    /// Write the last row group and the footer, once.
     pub fn finish_file(&mut self) -> WcolResult<()> {
+        if self.out.written == Written::Footer {
+            return Ok(());
+        }
         self.out.begin()?;
         self.end_row_group(&mut PageEncoder::new(self.config.codec))?;
         self.out.finish(&self.schema)
@@ -592,14 +595,18 @@ enum Written {
 }
 
 impl FileOut {
-    /// Write the magic, once.
+    /// Write the magic, once. A file that has its footer takes no more rows: its sink's
+    /// owner ended it, so giving it more is that owner's fault.
     fn begin(&mut self) -> WcolResult<()> {
-        if self.written != Written::Nothing {
-            return Ok(());
+        match self.written {
+            Written::Nothing => {
+                self.written = Written::RowGroups;
+                self.pending.push(b"PAR1".to_vec());
+                self.advance(MAGIC_LEN as u64)
+            }
+            Written::RowGroups => Ok(()),
+            Written::Footer => Err("rows after the parquet file's footer".into()),
         }
-        self.written = Written::RowGroups;
-        self.pending.push(b"PAR1".to_vec());
-        self.advance(MAGIC_LEN as u64)
     }
 
     fn advance(&mut self, len: u64) -> WcolResult<()> {
@@ -632,11 +639,8 @@ impl FileOut {
         self.footer.push(schema, codec.code(), rows, &places)
     }
 
-    /// Write the footer, once.
+    /// Write the footer.
     fn finish(&mut self, schema: &[ParquetSinkColumn]) -> WcolResult<()> {
-        if self.written == Written::Footer {
-            return Ok(());
-        }
         for piece in std::mem::take(&mut self.footer).finish(schema)? {
             self.advance(piece.len() as u64)?;
             self.pending.push(piece);

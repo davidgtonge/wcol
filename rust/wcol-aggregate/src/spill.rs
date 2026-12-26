@@ -75,7 +75,7 @@ use crate::{
     filled, oom, Charge, Common, Config, Error, Resident, Run, Spill, SpillWait, Workspace,
 };
 
-mod blocks;
+pub(crate) mod blocks;
 mod output;
 mod rebuild;
 mod stats;
@@ -83,7 +83,7 @@ mod stats;
 pub(crate) use blocks::{block_budget, blocks_bytes, unused_grant, Blocks};
 use blocks::{keep, place, Place};
 use output::hold;
-pub(crate) use output::{cut_groups, fold, output_done, send, Folded};
+pub(crate) use output::{cut_groups, fold, fold_one, output_done, send};
 pub(crate) use rebuild::{projected, read_done, rebuild, Read, Rebuilt};
 pub use stats::{SpillStats, Volume};
 
@@ -113,13 +113,6 @@ impl Split {
     fn level(self) -> u8 {
         match self {
             Split::Groups { level } | Split::Keys { level, .. } => level,
-        }
-    }
-
-    pub(crate) fn folds(self) -> Folds {
-        match self {
-            Split::Groups { .. } => Folds::WHOLE,
-            Split::Keys { folds, .. } => folds,
         }
     }
 }
@@ -281,6 +274,22 @@ pub(crate) enum Target {
 }
 
 impl Target {
+    /// The partitions from `first` that `split` parts groups by, `heavy` beside them.
+    fn of(split: Split, first: usize, heavy: impl FnOnce(u8) -> Option<u64>) -> Self {
+        match split {
+            Split::Groups { level } => Target::Groups {
+                first,
+                level,
+                heavy: heavy(level),
+            },
+            Split::Keys { level, folds } => Target::Keys {
+                first,
+                level,
+                folds,
+            },
+        }
+    }
+
     fn first(self) -> usize {
         match self {
             Target::Groups { first, .. } | Target::Keys { first, .. } => first,
@@ -348,18 +357,9 @@ fn receiving(s: &Schema) -> Split {
 /// Where the streams' groups spill: in the first partitions there are, once any did.
 pub(crate) fn of_streams(r: &Common) -> Parts {
     let split = receiving(&r.setup.config.schema);
-    match (r.spills.spilled(), split) {
-        (false, _) => Parts::Unwritten(split),
-        (true, Split::Groups { level }) => Parts::Written(Target::Groups {
-            first: 0,
-            level,
-            heavy: None,
-        }),
-        (true, Split::Keys { level, folds }) => Parts::Written(Target::Keys {
-            first: 0,
-            level,
-            folds,
-        }),
+    match r.spills.spilled() {
+        false => Parts::Unwritten(split),
+        true => Parts::Written(Target::of(split, 0, |_| None)),
     }
 }
 
@@ -407,21 +407,10 @@ fn open_partitions(
     spills: &mut Spills,
 ) -> Result<Target, Error> {
     let first = spills.partitions.len();
-    let target = match split {
-        Split::Keys { level, folds } => Target::Keys {
-            first,
-            level,
-            folds,
-        },
-        Split::Groups { level } => Target::Groups {
-            first,
-            level,
-            heavy: match spills.spilled() {
-                true => heaviest(t, s, level),
-                false => None,
-            },
-        },
-    };
+    let target = Target::of(split, first, |level| match spills.spilled() {
+        true => heaviest(t, s, level),
+        false => None,
+    });
     // The pairs of one group, which no hash of their group splits, are the heavy group's.
     if split.level() > MAX_LEVEL && target.partitions() == FAN {
         return Err(Error::Internal(
@@ -656,11 +645,17 @@ pub(crate) fn commit(r: &mut Common, spill: &Spill) {
     clear(&mut r.resident.table);
 }
 
-/// The source's groups are all in the partitions of `target`: the last of them rebuilt ends its
-/// fold as the source's does.
-pub(crate) fn split_ends(spills: &mut Spills, target: Target) {
-    let parts = &mut spills.partitions[target.first()..];
-    settle_folds(&mut parts[target.of_one_group()], target.folds().ends);
+/// The source's groups are all in the partitions of `target`. Those that part one group's pairs
+/// by their own hash fold one group: the last of them rebuilt, the first that holds any segment,
+/// ends it as the source does. An empty one is never rebuilt, so it cannot.
+pub(crate) fn settle_folds(spills: &mut Spills, target: Target) {
+    let parts = &mut spills.partitions[target.first()..][target.of_one_group()];
+    let last = parts.iter_mut().find(|p| p.newest.is_some());
+    if let Some(Holds::Keys { fold, .. }) = last.map(|p| &mut p.holds) {
+        if *fold == Fold::Continues {
+            *fold = target.folds().ends;
+        }
+    }
 }
 
 /// The next partition to rebuild that holds segments, from its newest, folding into the group
@@ -697,18 +692,6 @@ pub(crate) fn next_partition(
         return Ok(Some((rebuild, Parts::Unwritten(split))));
     }
     Ok(None)
-}
-
-/// The partitions `parts` a spill split pairs into by their own hash, all written, fold one
-/// group: the last of them rebuilt, the first that holds any segment, ends it as the partition
-/// they split would have, as `ends` says. An empty one is never rebuilt, so it cannot.
-fn settle_folds(parts: &mut [Partition], ends: Fold) {
-    let last = parts.iter_mut().find(|p| p.newest.is_some());
-    if let Some(Holds::Keys { fold, .. }) = last.map(|p| &mut p.holds) {
-        if *fold == Fold::Continues {
-            *fold = ends;
-        }
-    }
 }
 
 /// Where `ws.widths` holds the widths of the segment being read, and of the run being written:
@@ -798,31 +781,4 @@ pub(crate) fn check_parts(spills: &Spills, parts: Parts) {
         let end = target.first() + target.partitions();
         assert_eq!(end, spills.partitions.len(), "not the last");
     }
-}
-
-/// Only pairs split by group, and only pairs fold on from one partition into the next.
-#[cfg(debug_assertions)]
-pub(crate) fn check_folds(parts: Parts, pairs: bool) {
-    let (by_group, folds) = match parts {
-        Parts::Unwritten(split) => (matches!(split, Split::Groups { .. }), split.folds()),
-        Parts::Written(to) => (matches!(to, Target::Groups { .. }), to.folds()),
-    };
-    assert!(pairs || (!by_group && folds == Folds::WHOLE), "not pairs");
-}
-
-/// The segments of each partition a step may have changed, the last two spills' at most, are in
-/// runs begun, and add up to no less than its newest; the kept blocks add up to what is counted,
-/// within what was granted for them.
-#[cfg(debug_assertions)]
-pub(crate) fn check(spills: &Spills) {
-    for p in spills.partitions.iter().rev().take(2 * PARTS) {
-        assert_eq!(p.newest.is_some(), p.bytes > 0, "bytes of no segment");
-        if let Some(s) = p.newest {
-            assert!(
-                s.run < spills.runs && s.bytes <= p.bytes,
-                "a segment of no run"
-            );
-        }
-    }
-    blocks::check(&spills.blocks);
 }

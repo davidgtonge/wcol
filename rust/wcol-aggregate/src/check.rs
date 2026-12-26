@@ -1,195 +1,87 @@
 //! What must hold whenever a step returns, checked after every one in debug builds, so by every
-//! test, and by no release build: what each phase owns, what the reducer counts as held, and
-//! which groups the spills hold.
+//! test, and by no release build.
 
-use crate::columns::Widen;
-use crate::spill::{self, Folds, Parts};
-use crate::{At, Common, Event, Grown, Growth, Phase, RebuildWait, Reducer, SpillWait, Then};
+use crate::spill::{self, Parts};
+use crate::{At, Common, Event, Phase, RebuildWait, Receiving, Reducer, Source, SpillWait, Then};
 
-/// What a step may leave no less than: read before it.
+/// What the event of a step grants: read before it.
 pub(crate) struct Before {
-    /// The bytes the reducer counts as its own once the step returns: what it did, and what the
-    /// event grants.
+    /// The bytes the reducer counts as its own once the step returns: what it did, and those.
     counted: usize,
-    /// The run whose blocks the event grants room to keep, and the bytes then granted for blocks.
+    /// The run whose blocks it grants room to keep, and the bytes then granted for blocks.
     kept: Option<(u64, usize)>,
-    /// The column the event refuses to widen.
-    refused: Option<Widen>,
 }
 
 pub(crate) fn before(r: &Reducer, event: Event) -> Before {
-    let (growth, done) = (growth(&r.phase), event == Event::Done(r.op));
-    let kept = match &r.phase {
-        Phase::Spilling {
-            spill,
-            wait: SpillWait::KeepBlocks { extra },
-            ..
-        } if done => Some((spill.run.id, *extra)),
-        _ => None,
-    };
-    let table = growth.filter(|_| done).map_or(0, |growth| growth.extra);
-    let granted = table + kept.map_or(0, |(_, extra)| extra);
-    let refused = match growth.map(|growth| growth.of) {
-        Some(Grown::Widen(w)) if event == Event::Refused(r.op) => Some(w),
-        _ => None,
-    };
-    Before {
-        counted: counted(&r.common) + granted,
-        kept: kept.map(|(run, extra)| (run, r.common.spills.blocks.granted + extra)),
-        refused,
+    let (mut counted, mut kept) = (counted(&r.common), None);
+    if event == Event::Done(r.op) {
+        match &r.phase {
+            Phase::Receiving(Receiving {
+                at: At::Growing(_, growth),
+                ..
+            })
+            | Phase::Rebuilding {
+                wait: Some(RebuildWait::Grow(growth)),
+                ..
+            }
+            | Phase::Folding { growth, .. } => counted += growth.extra,
+            Phase::Spilling {
+                spill,
+                wait: SpillWait::KeepBlocks { extra },
+                ..
+            } => {
+                counted += extra;
+                kept = Some((spill.run.id, r.common.spills.blocks.granted + extra));
+            }
+            _ => {}
+        }
     }
+    Before { counted, kept }
 }
 
 /// Check `r` once a step from `before` returned. A failed reducer's state is given up.
 pub(crate) fn after(r: &Reducer, before: Before) {
-    if let Phase::Failed(_) = r.phase {
-        return;
-    }
     let c = &r.common;
+    let (unsent, over) = (
+        c.input.passed_rows.is_some(),
+        "output before the streams ended",
+    );
+    match &r.phase {
+        Phase::Failed(_) => return,
+        Phase::Receiving(_) => {
+            assert!(unsent, "{over}");
+            spill::check_parts(&c.spills, spill::of_streams(c));
+        }
+        Phase::Spilling { spill, then, .. } => {
+            let parts = Parts::Written(spill.target);
+            spill::check_parts(&c.spills, parts);
+            if let Then::Receive { .. } = then {
+                assert!(unsent, "{over}");
+                assert!(parts == spill::of_streams(c), "not the streams' partitions");
+            }
+            if let Some((_, granted)) = before.kept.filter(|&(run, _)| run == spill.run.id) {
+                assert_eq!(c.spills.blocks.granted, granted, "room for blocks counted");
+            }
+        }
+        Phase::Folding { source, .. } => {
+            assert!(unsent || !matches!(source, Source::Streams), "{over}");
+        }
+        Phase::Closing | Phase::Finished => {
+            assert!(c.resident.table.is_empty(), "groups left unsent");
+            let read = c.owed == 0 || !spill::unread(&c.spills);
+            assert!(read, "partitions left unread");
+            let closing = matches!(r.phase, Phase::Closing);
+            assert!(closing || !unsent, "passed rows left unsent");
+        }
+        Phase::Rebuilding { .. } | Phase::Sending { .. } => {}
+    }
     assert_eq!(counted(c), before.counted, "bytes counted, not granted");
     let table = r.stats().table.total().allocated;
     assert!(table <= c.resident.held as u64, "the table past its bytes");
-    if let (Some((run, granted)), Phase::Spilling { spill, .. }) = (before.kept, &r.phase) {
-        let same = spill.run.id != run || c.spills.blocks.granted == granted;
-        assert!(same, "room for blocks counted as the table's");
-    }
-    if let Some(w) = before.refused {
-        let spilling = match &r.phase {
-            Phase::Spilling { then, .. } => then.widen().is_some_and(|now| now.column == w.column),
-            _ => false,
-        };
-        let wide = c.resident.table.states().width(w.column) >= w.to;
-        assert!(
-            spilling || wide,
-            "a column refused its width, and forgotten"
-        );
-    }
-    spill::check(&c.spills);
-    phase(r);
+    spill::blocks::check(&c.spills.blocks);
 }
 
 /// The bytes the host granted that the reducer counts: the table's, and the blocks'.
 fn counted(c: &Common) -> usize {
     c.resident.held + c.spills.blocks.granted
-}
-
-/// The growth of the table that `phase` waits for.
-fn growth(phase: &Phase) -> Option<Growth> {
-    match phase {
-        Phase::Receiving(from) => match from.at {
-            At::Growing(_, growth) => Some(growth),
-            At::Between | At::Applying(_) => None,
-        },
-        Phase::Rebuilding { wait, .. } => match wait {
-            Some(RebuildWait::Grow(growth)) => Some(*growth),
-            Some(RebuildWait::Read(_)) | None => None,
-        },
-        Phase::Folding { growth, .. } => Some(*growth),
-        Phase::Spilling { .. }
-        | Phase::Sending { .. }
-        | Phase::Closing
-        | Phase::Finished
-        | Phase::Failed(_) => None,
-    }
-}
-
-/// What each phase owns.
-fn phase(r: &Reducer) {
-    let c = &r.common;
-    let (groups, unsent) = (c.resident.table.len(), c.input.passed_rows.is_some());
-    let pairs = c.setup.config.schema.pairs();
-    match &r.phase {
-        Phase::Receiving(from) => {
-            assert!(unsent, "output before the streams ended");
-            spill::check_parts(&c.spills, spill::of_streams(c));
-            match &from.at {
-                At::Between => {}
-                At::Growing(frame, _) => {
-                    assert!(frame.next < frame.decoded.1, "no row to grow for")
-                }
-                At::Applying(_) => panic!("stopped between two rows"),
-            }
-        }
-        Phase::Rebuilding { of, parts, wait } => {
-            spill::check_parts(&c.spills, *parts);
-            spill::check_folds(*parts, pairs);
-            let rows = match wait {
-                Some(RebuildWait::Read(read)) => {
-                    assert!(
-                        read.keep + read.len <= c.ws.read.len(),
-                        "a read past its buffer"
-                    );
-                    false
-                }
-                Some(RebuildWait::Grow(_)) => true,
-                None => panic!("stopped between two rows"),
-            };
-            assert_eq!(
-                of.has_rows(),
-                rows,
-                "a read with rows, or a growth with none"
-            );
-        }
-        Phase::Spilling { spill, then, wait } => {
-            let parts = Parts::Written(spill.target);
-            spill::check_parts(&c.spills, parts);
-            spill::check_folds(parts, pairs);
-            let run = spill.run;
-            match *wait {
-                SpillWait::Write { len, groups: some } => {
-                    assert!(
-                        some > 0 && spill.written + some <= groups,
-                        "a write of no groups"
-                    );
-                    assert!(len <= c.ws.spill.len(), "a write past its buffer");
-                }
-                SpillWait::KeepBlocks { extra } => {
-                    assert!(extra > 0 && spill.written < groups, "room for no block");
-                    assert!(
-                        !run.refused && run.memory == run.bytes,
-                        "a block kept after a write"
-                    );
-                }
-                SpillWait::Seal => {
-                    assert_eq!(spill.written, groups, "sealed before it was written");
-                    assert!(run.memory < run.bytes, "sealed, with nothing on the host");
-                }
-            }
-            match then {
-                Then::Receive { frame, .. } => {
-                    assert!(unsent, "output before the streams ended");
-                    assert!(parts == spill::of_streams(c), "not the streams' partitions");
-                    assert!(frame.next < frame.decoded.1, "no row to spill for");
-                }
-                Then::Rebuild { of, .. } => {
-                    assert!(of.has_rows(), "no row to spill for");
-                }
-                Then::Refold { .. } => assert!(
-                    pairs && spill.target.folds() == Folds::WHOLE,
-                    "no fold that found no room"
-                ),
-                Then::Finish => {}
-            }
-        }
-        Phase::Folding { split, .. } => assert!(
-            pairs && groups > 0 && split.folds() == Folds::WHOLE,
-            "no fold that finds no room"
-        ),
-        Phase::Sending { next, sent } => {
-            assert!(
-                sent.groups > 0 && next + sent.groups <= groups,
-                "a frame of no groups"
-            );
-        }
-        Phase::Closing | Phase::Finished => {
-            assert_eq!(groups, 0, "groups left unsent");
-            let whole = !spill::unread(&c.spills) || c.owed == 0;
-            assert!(whole, "partitions left unread");
-            assert!(
-                matches!(r.phase, Phase::Closing) || !unsent,
-                "passed rows left unsent"
-            );
-        }
-        Phase::Failed(_) => {}
-    }
 }

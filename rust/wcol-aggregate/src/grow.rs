@@ -7,10 +7,10 @@ use crate::columns::Widen;
 use crate::machine::Answer;
 use crate::schema::Schema;
 use crate::spill::Blocks;
-use crate::table::{self, GroupTable, Part, TableSize};
+use crate::table::{self, GroupTable, Part, Short, TableSize};
 use crate::{
     pack, spill, Charge, Common, Config, ConfigError, Error, Grown, Growth, Meter, Resident, Room,
-    Setup, Short, Source,
+    Setup, Source,
 };
 
 /// What [`Reducer::new`]'s table holds: [`Config::start_groups`], and the same share of the
@@ -109,6 +109,11 @@ pub(crate) fn growth(r: &Common, source: Source, part: Part) -> Result<Option<Gr
         true => have.saturating_mul(2),
         false => next_size(part, have, most),
     };
+    // Past its first spill a table may still hold more groups than the config plans, in no more
+    // bytes ([`give_back`]). It grows no further.
+    if to <= have {
+        return Ok(None);
+    }
     let column = table.states().largest();
     let temporary = old_buffer(part, have, column, config.schema.packing()).map_err(|_| SIZE)?;
     let room = table_room(r, source, temporary)?;
@@ -208,14 +213,12 @@ fn held_at(
 }
 
 /// Ask the host for the bytes to widen a column of the table's states to hold the row a merge
-/// stopped at ([`Consumed::Narrow`]), the old column held beside the new while it is copied;
+/// stopped at ([`Short::Wide`]), the old column held beside the new while it is copied;
 /// spill when the wider table would hold more than [`table_room`]. An empty table [`refit`]s
 /// instead, and so does the table a spill, at the most or refused, empties: the column is wide
 /// before the row applies again. Were it left narrow, a group whose parts each fit it but whose
 /// sum does not would spill each time they meet, and a rebuild would split their partition
 /// until its hash ran out.
-///
-/// [`Consumed::Narrow`]: crate::table::Consumed::Narrow
 fn ask_to_widen(r: &mut Common, source: Source, w: Widen) -> Result<Room, Error> {
     let table = &r.resident.table;
     if table.is_empty() {

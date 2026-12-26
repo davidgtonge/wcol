@@ -13,8 +13,9 @@ use crate::schema::{group_hash, Schema};
 use crate::stream::HEADER_BYTES;
 use crate::table::{
     self, clear, retain_counts, retain_ids, upsert, Batch, Consumed, FoldError, GroupTable, Part,
+    Short,
 };
-use crate::{Charge, Common, Error, Group, Resident, Sent, Short};
+use crate::{Charge, Common, Error, Group, Resident, Sent};
 
 /// Cut the table's groups, which are whole, to those the output keeps: those a HAVING drops gone,
 /// then a cut to any's first still owed, or a rank's, which sorts no more than it must. They go
@@ -42,52 +43,29 @@ pub(crate) fn cut_groups(r: &mut Common) {
     }
 }
 
-/// What folding the table's pairs came to.
-pub(crate) enum Folded {
-    /// The table holds their groups, whole.
-    Whole,
-    /// They are part of one group's: [`Common::folded`] holds it so far, its key this long.
-    Part(usize),
-    /// Nothing yet: the table is short of room for what they add up to.
-    Short(Short),
-}
-
-/// Fold the table's pairs into their groups, in place. Pairs of one group fold into
-/// [`Common::folded`] instead, which holds any count or sum at its widest: a partition whose
-/// pairs are one group's, split by their own hash ([`Fold`]), leaves the group there for the
-/// next one's to fold into, and the last outputs it from the emptied table. Each pair is a
-/// group's once: a pair spilled twice met itself in this partition's rebuild, whose table holds
-/// each key once.
+/// Fold the table's pairs, every pair of their groups, into them, in place: what the table is
+/// short of for that, if it is, and nothing folded yet. Pairs of one group alone fold as
+/// [`fold_one`] folds them. Each pair is a group's once: a pair spilled twice met itself in this
+/// partition's rebuild, whose table holds each key once.
 ///
 /// When the table has too narrow a column ([`table::fold_widen`]), or too little arena
 /// ([`table::fold_room`]), for what folding its pairs adds up to, it asks to grow first, as a
 /// merge that stops would, and folds once the host grants it; refused, it spills the pairs,
-/// splitting them, and each partition folds fewer. A partition of one group's pairs, which
-/// fold into [`Common::folded`], widens nothing.
-pub(crate) fn fold(r: &mut Common, folds: Folds) -> Result<Folded, Error> {
+/// splitting them, and each partition folds fewer.
+pub(crate) fn fold(r: &mut Common) -> Result<Option<Short>, Error> {
     r.meter.charge(Charge::Finalize);
-    let whole = folds == Folds::WHOLE;
-    if whole && r.setup.config.schema.output().grouped() {
-        if let Some(w) = table::fold_widen(&r.resident.table, &r.setup.config.schema) {
-            return Ok(Folded::Short(Short::Wide(w)));
-        }
+    if let Some(w) = table::fold_widen(&r.resident.table, &r.setup.config.schema) {
+        return Ok(Some(Short::Wide(w)));
     }
     let (t, order) = (&mut r.resident.table, &mut r.resident.order);
     let (s, ws) = (&r.setup.config.schema, &mut r.ws);
     let groups = table::group_pairs(t, s, order);
     if groups == 1 {
-        let len = fold_one(s, t, folds.carried, &mut r.folded, &mut ws.record)?;
-        return match folds.ends {
-            Fold::Continues => Ok(Folded::Part(len)),
-            Fold::Ends => unfold(r, len).map(|()| Folded::Whole),
-        };
-    }
-    if !whole {
-        return Err(Error::Internal("pairs split by their hash hold two groups"));
+        return fold_alone(r, Folds::WHOLE).map(|_| None);
     }
     if table::fold_room(t, s, order, groups, &mut ws.record).is_some() {
         table::reindex(t);
-        return Ok(Folded::Short(Short::Of(Part::Sketches)));
+        return Ok(Some(Short::Of(Part::Sketches)));
     }
     let staging = (&mut ws.rows[..], &mut ws.ids[..], &mut ws.sink);
     let order = (&mut order[..], groups);
@@ -95,7 +73,29 @@ pub(crate) fn fold(r: &mut Common, folds: Folds) -> Result<Folded, Error> {
         FoldError::Aggregate(error) => Error::Aggregate(error),
         FoldError::NoRoom => Error::Internal("a fold stopped short of the room it checked"),
     })?;
-    Ok(Folded::Whole)
+    Ok(None)
+}
+
+/// Fold the table's pairs, every one of one group, into [`Common::folded`], which holds any
+/// count or sum at its widest, so they never want for room: the key's length of a group that
+/// goes on in the next partition's pairs ([`Fold`]), or none once the emptied table holds it.
+pub(crate) fn fold_one(r: &mut Common, folds: Folds) -> Result<Option<usize>, Error> {
+    r.meter.charge(Charge::Finalize);
+    let (t, order) = (&mut r.resident.table, &mut r.resident.order);
+    if table::group_pairs(t, &r.setup.config.schema, order) != 1 {
+        return Err(Error::Internal("pairs split by their hash hold two groups"));
+    }
+    fold_alone(r, folds)
+}
+
+/// [`fold_one`], the pairs known to be of one group.
+fn fold_alone(r: &mut Common, folds: Folds) -> Result<Option<usize>, Error> {
+    let (t, s) = (&r.resident.table, &r.setup.config.schema);
+    let len = fold_into(s, t, folds.carried, &mut r.folded, &mut r.ws.record)?;
+    match folds.ends {
+        Fold::Continues => Ok(Some(len)),
+        Fold::Ends => unfold(r, len).map(|()| None),
+    }
 }
 
 /// Fold the table's pairs, every one of one group, into `g`, which holds the group a partition
@@ -103,7 +103,7 @@ pub(crate) fn fold(r: &mut Common, folds: Folds) -> Result<Folded, Error> {
 /// [`crate::schema::Schema::output`] stores it ([`crate::schema::Schema::pair_group`]): its
 /// key's length. A pair's contribution merges into it ([`fold::contribute`]); when every
 /// aggregate is a COUNT(DISTINCT), that is counting the present values, reading no state.
-fn fold_one(
+fn fold_into(
     s: &Schema,
     t: &GroupTable,
     carried: Option<usize>,
@@ -170,7 +170,7 @@ fn unfold(r: &mut Common, len: usize) -> Result<(), Error> {
         );
         match upsert(&mut r.resident.table, batch, &mut r.ws.ids) {
             Ok(Consumed::All) => return Ok(()),
-            Ok(Consumed::Narrow(0, w)) => {
+            Ok(Consumed::Stopped(0, Short::Wide(w))) => {
                 table::store_as(&mut r.resident.table, r.setup.config.schema.packing());
                 refit(&r.setup, &mut r.resident, &mut r.meter, w)?;
             }

@@ -133,6 +133,30 @@ fn a_key_arena_that_cannot_double_grows_to_the_largest_it_can() {
     assert_eq!(to, u32::MAX as usize);
 }
 
+/// A table that holds more groups than its config plans, as one does past its first spill when
+/// its columns are narrow, grows no further: the size it would step to is below its own.
+#[test]
+fn a_table_past_its_planned_groups_grows_no_further() {
+    let schema = Schema::new(1, 0, 0, vec![spec(2, Agg::SumInt)]).unwrap();
+    let config = Config {
+        schema: schema.clone(),
+        inputs: 1,
+        frame_bytes: MAX_FRAME,
+        emit: None,
+        groups: 2,
+        start_groups: 2,
+        key_bytes: 2 * schema.max_key_bytes(),
+        sketch_bytes: 0,
+        io_bytes: Config::min_io_bytes(&schema),
+        block_memory: 0,
+        limit: Limit::default(),
+    };
+    let mut r = Reducer::new(config).unwrap().common;
+    table::grow(&mut r.resident.table, Part::Groups, 1_000).unwrap();
+    let growth = grow::growth(&r, Source::Streams, Part::Groups).unwrap();
+    assert!(growth.is_none());
+}
+
 /// The receiving reducer's first spill finds its table past the config's size, every column
 /// at its widest: the config's arenas at those widths leave too little for even the opening
 /// groups, so the table reopens at its opening size, which the floor holds at any widths.

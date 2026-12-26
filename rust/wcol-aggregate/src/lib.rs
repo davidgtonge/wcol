@@ -245,6 +245,8 @@ pub enum Error {
     /// The inputs' filter-passed rows add up to more than `u64::MAX`.
     PassedRowsOverflow,
     Io(Op),
+    /// The host answered an operation it had not been given: a fault of the host's.
+    NotAsked(Op),
     /// The allocator refused to grow a buffer within [`Reducer::bytes_for`].
     OutOfMemory,
     /// A group's key is longer than an output frame of [`Config::frame_bytes`] holds: a string
@@ -412,10 +414,11 @@ enum Phase {
         wait: SpillWait,
     },
     /// Folding the table's pairs into their groups, in place, once the table grows to hold what
-    /// the fold adds up to ([`spill::fold`]). Refused, its spill parts the pairs by `split`.
+    /// the fold adds up to ([`spill::fold`]). Refused, its spill parts the pairs by group, at
+    /// `level`.
     Folding {
         source: Source,
-        split: spill::Split,
+        level: u8,
         growth: Growth,
     },
     /// Sending the table's groups in id order, a frame at a time read where they lie: `sent`,
@@ -475,15 +478,6 @@ enum Grown {
     Table { part: Part, to: usize },
     /// A column of the table's states, to hold what a row needs.
     Widen(Widen),
-}
-
-/// What a table lacks for the next row.
-#[derive(Clone, Copy)]
-enum Short {
-    /// Room in this part.
-    Of(Part),
-    /// Width in a column.
-    Wide(Widen),
 }
 
 /// How a table out of room gets some.

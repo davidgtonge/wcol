@@ -103,7 +103,7 @@ fn rest(r: &Reducer) -> Rest {
 }
 
 /// What an event is to the reducer: news of a stream, or an answer to the operation it waits
-/// for, to one before it, or, when it waits for none, to one no host was given.
+/// for, or will next, to the one before it, or to one two ahead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Poll,
@@ -115,9 +115,12 @@ enum Kind {
     OldDone,
     OldRefused,
     OldIoFailed,
+    AheadDone,
+    AheadRefused,
+    AheadIoFailed,
 }
 
-const KINDS: [Kind; 9] = [
+const KINDS: [Kind; 12] = [
     Kind::Poll,
     Kind::Ended,
     Kind::Absent,
@@ -127,13 +130,16 @@ const KINDS: [Kind; 9] = [
     Kind::OldDone,
     Kind::OldRefused,
     Kind::OldIoFailed,
+    Kind::AheadDone,
+    Kind::AheadRefused,
+    Kind::AheadIoFailed,
 ];
 
 /// Of two streams, the second is never opened.
 const UNOPENED: usize = 1;
 
 fn event(kind: Kind, op: Op) -> Event {
-    let old = Op(op.0 - 1);
+    let (old, ahead) = (Op(op.0 - 1), Op(op.0 + 2));
     match kind {
         Kind::Poll => Event::Poll,
         Kind::Ended => Event::InputEnded { stream: UNOPENED },
@@ -144,6 +150,9 @@ fn event(kind: Kind, op: Op) -> Event {
         Kind::OldDone => Event::Done(old),
         Kind::OldRefused => Event::Refused(old),
         Kind::OldIoFailed => Event::IoFailed(old),
+        Kind::AheadDone => Event::Done(ahead),
+        Kind::AheadRefused => Event::Refused(ahead),
+        Kind::AheadIoFailed => Event::IoFailed(ahead),
     }
 }
 
@@ -161,12 +170,7 @@ enum Comes {
 /// What each event comes to at each rest.
 fn expected(rest: Rest, kind: Kind, op: Op) -> Comes {
     use Wait::{Input, Keep, Read, Room, Seal, Width, Write};
-    let (io, unasked) = (
-        Comes::Fails(Error::Io(op)),
-        Comes::Fails(Error::Internal(
-            "an answer to an operation no phase asked for",
-        )),
-    );
+    let io = Comes::Fails(Error::Io(op));
     match (kind, rest) {
         // Both are final.
         (_, Rest::Finished | Rest::Failed) => Comes::Same,
@@ -183,8 +187,14 @@ fn expected(rest: Rest, kind: Kind, op: Op) -> Comes {
             error: StreamError::MissingEnd,
         }),
         (Kind::Ended, _) => Comes::Same,
+        // No host was given these yet.
+        (Kind::AheadDone | Kind::AheadRefused | Kind::AheadIoFailed, _) => {
+            Comes::Fails(Error::NotAsked(Op(op.0 + 2)))
+        }
+        (Kind::Done | Kind::Refused | Kind::IoFailed, Rest::Receiving(Input)) => {
+            Comes::Fails(Error::NotAsked(op))
+        }
         (Kind::IoFailed, _) => io,
-        (Kind::Done | Kind::Refused, Rest::Receiving(Input)) => unasked,
         (Kind::Done, _) => Comes::On,
         // Only bytes to hold may be refused.
         (
@@ -212,13 +222,11 @@ struct Case {
     refuse_from: usize,
 }
 
-/// The host: what it lent, granted and stored.
+/// The host: what it lent and stored, and the growths it was asked for.
 #[derive(Default)]
 struct Host {
     lent: usize,
     growths: usize,
-    /// The bytes granted that the reducer keeps.
-    granted: usize,
     runs: HashMap<u64, Vec<u8>>,
     /// The groups output.
     groups: u64,
@@ -249,14 +257,11 @@ fn answer(case: &Case, host: &mut Host, r: &mut Reducer) -> Event {
             return Event::Done(op);
         }
         Action::Seal { op, .. } => return Event::Done(op),
-        Action::Grow {
-            op, extra_bytes, ..
-        } => {
+        Action::Grow { op, .. } => {
             host.growths += 1;
             if host.growths > case.refuse_from {
                 return Event::Refused(op);
             }
-            host.granted += extra_bytes;
             return Event::Done(op);
         }
         action @ (Action::Finished | Action::Failed(_)) => panic!("nothing to do at {action:?}"),
@@ -294,9 +299,6 @@ fn finish(case: &Case, r: &mut Reducer, host: &mut Host) -> u64 {
         if let Action::Failed(error) = step(r, event) {
             panic!("{error:?}");
         }
-        let floor = budget::floor_held(&case.config).unwrap();
-        let counted = r.common.resident.held + r.common.spills.blocks.granted;
-        assert_eq!(counted, floor + host.granted, "bytes counted, not granted");
     }
     host.groups
 }

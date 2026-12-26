@@ -10,7 +10,7 @@
 //! | `Receiving` | input, a growth | `Spilling`, when a row finds no room; at the streams' end, *E* |
 //! | `Rebuilding` | a read, a growth | `Spilling`, when a row finds no room; at the partition's end, *E* |
 //! | `Spilling` | a write, a seal, room for blocks | as its [`Then`] says: `Receiving`, `Rebuilding` or *N* |
-//! | `Folding` | a growth | `Sending`; `Spilling`, when it is refused |
+//! | `Folding` | a growth | `Folding`, for what else it is short of; `Sending`; `Spilling`, when it is refused |
 //! | `Sending` | an output | `Sending`, the next frame; *N* after the last |
 //! | `Closing` | an output: the empty partial, or the End frame | `Closing`, `Finished` |
 //! | `Finished`, `Failed` | nothing | nothing |
@@ -30,13 +30,13 @@ use core::ops::Range;
 #[cfg(debug_assertions)]
 use crate::check;
 use crate::grow::{answered, ask, give_back, refit};
-use crate::spill::{Folded, Parts, Rebuild, Rebuilt, Target};
+use crate::spill::{Parts, Rebuild, Rebuilt, Split, Target};
 use crate::stream::{self, Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES};
-use crate::table::{upsert, Batch, Consumed, Find, GroupTable, TableRows};
+use crate::table::{upsert, Batch, Consumed, Find, GroupTable, Short, TableRows};
 use crate::{
     bypass, frame, pack, schema, spill, Action, At, Charge, Common, Error, Event, Input, Meter, Op,
     OutputFrame, Partial, PendingFrame, Phase, RebuildWait, Receiving, ReduceStats, Reducer, Room,
-    Setup, Short, Source, Spill, SpillWait, Then, Workspace,
+    Setup, Source, Spill, SpillWait, Then, Workspace,
 };
 
 /// Lend `stream` the host's next `len` bytes, from `origin`, at the start of `buf`, then step
@@ -79,8 +79,6 @@ pub(crate) enum Answer {
     Refused,
 }
 
-/// An answer where a phase waits for none: [`Reducer::op`] is then one no host has seen.
-const UNASKED: Error = Error::Internal("an answer to an operation no phase asked for");
 /// A step returned between two rows: [`receiving`] and [`rebuilding`] return only with a wait.
 const NOT_WAITING: Error = Error::Internal("a phase stopped with nothing to wait for");
 /// A frame came after an output frame carried the passed rows of them all.
@@ -106,6 +104,19 @@ fn advance(r: &mut Reducer, event: Event) -> Result<(), Error> {
     if let Phase::Finished | Phase::Failed(_) = r.phase {
         return Ok(());
     }
+    if let Event::Done(op) | Event::Refused(op) | Event::IoFailed(op) = event {
+        // While only input is asked for, `r.op` is the next operation's, which no host has seen.
+        let between = matches!(
+            r.phase,
+            Phase::Receiving(Receiving {
+                at: At::Between,
+                ..
+            })
+        );
+        if op.0 > r.op.0 || (op == r.op && between) {
+            return Err(Error::NotAsked(op));
+        }
+    }
     let answer = match event {
         Event::Done(op) if op == r.op => Some(Answer::Done),
         Event::Refused(op) if op == r.op => Some(Answer::Refused),
@@ -119,7 +130,7 @@ fn advance(r: &mut Reducer, event: Event) -> Result<(), Error> {
                 .map_err(|error| Error::Stream { stream, error })?;
             None
         }
-        // A stale or duplicate answer says nothing: what the phase waits for is asked again.
+        // A stale or repeated answer says nothing: what the phase waits for is asked again.
         Event::Poll | Event::Done(_) | Event::Refused(_) | Event::IoFailed(_) => None,
     };
     let mut next = match answer {
@@ -172,7 +183,7 @@ fn answer_phase(r: &mut Reducer, answer: Answer) -> Result<Option<Phase>, Error>
                 let room = answered(c, growth, answer)?;
                 receiving(c, from, room)
             }
-            At::Between | At::Applying(_) => Err(UNASKED),
+            At::Between | At::Applying(_) => Err(NOT_WAITING),
         },
         (Phase::Rebuilding { of, parts, wait }, answer) => match (wait.take(), answer) {
             (Some(RebuildWait::Read(read)), Answer::Done) => {
@@ -184,7 +195,7 @@ fn answer_phase(r: &mut Reducer, answer: Answer) -> Result<Option<Phase>, Error>
                 let room = answered(c, growth, answer)?;
                 rebuilding(c, of, *parts, wait, room)
             }
-            (None, _) => Err(UNASKED),
+            (None, _) => Err(NOT_WAITING),
         },
         (Phase::Spilling { spill, then, wait }, answer) => {
             match (*wait, answer) {
@@ -210,13 +221,13 @@ fn answer_phase(r: &mut Reducer, answer: Answer) -> Result<Option<Phase>, Error>
         (
             &mut Phase::Folding {
                 source,
-                split,
+                level,
                 growth,
             },
             answer,
         ) => {
             let room = answered(c, growth, answer)?;
-            fold(c, source, split, room).map(Some)
+            fold(c, source, level, room).map(Some)
         }
         (Phase::Sending { next, sent }, Answer::Done) => {
             c.input.passed_rows = None;
@@ -359,7 +370,10 @@ fn rebuilding(
                 *wait = Some(RebuildWait::Read(read));
                 return Ok(None);
             }
-            Ok(Rebuilt::Ended) => return end_fill(c, source, parts).map(Some),
+            Ok(Rebuilt::Ended) => {
+                debug_assert_eq!(of.read, of.bytes, "a partition's bytes, not all read");
+                return end_fill(c, source, parts).map(Some);
+            }
             Err(error) => return Err(error),
         };
     }
@@ -369,9 +383,16 @@ fn rebuilding(
 /// when spills split them, spill the rest of them too.
 fn end_fill(c: &mut Common, source: Source, parts: Parts) -> Result<Phase, Error> {
     match parts {
-        Parts::Unwritten(split) if c.setup.config.schema.pairs() => {
-            fold(c, source, split, Room::Made)
-        }
+        Parts::Unwritten(split) if c.setup.config.schema.pairs() => match split {
+            Split::Groups { level } => fold(c, source, level, Room::Made),
+            Split::Keys { folds, .. } => match spill::fold_one(c, folds)? {
+                None => output(c),
+                carried => {
+                    spill::output_done(c);
+                    next_partition(c, carried)
+                }
+            },
+        },
         Parts::Unwritten(_) => output(c),
         Parts::Written(target) if c.resident.table.is_empty() => split(c, target),
         Parts::Written(_) => start_spill(c, parts, Then::Finish),
@@ -420,7 +441,7 @@ fn sealed(c: &mut Common, spill: &Spill, then: &Then) -> Result<Phase, Error> {
 
 /// The source's groups are all in the partitions of `target`: rebuild them.
 fn split(c: &mut Common, target: Target) -> Result<Phase, Error> {
-    spill::split_ends(&mut c.spills, target);
+    spill::settle_folds(&mut c.spills, target);
     next_partition(c, target.folds().carried)
 }
 
@@ -437,34 +458,27 @@ fn next_partition(c: &mut Common, carried: Option<usize>) -> Result<Phase, Error
 }
 
 /// Fold the pairs of `source` in the table, once it got `room` for what they add up to, and
-/// output their groups; or spill them, parted by `split`, so that each partition folds fewer.
-fn fold(
-    c: &mut Common,
-    source: Source,
-    split: spill::Split,
-    mut room: Room,
-) -> Result<Phase, Error> {
+/// output their groups; or spill them, parted by group at `level`, so that each partition folds
+/// fewer.
+fn fold(c: &mut Common, source: Source, level: u8, mut room: Room) -> Result<Phase, Error> {
     loop {
         match room {
             Room::Made => {}
             Room::Grow(growth) => {
                 return Ok(Phase::Folding {
                     source,
-                    split,
+                    level,
                     growth,
                 })
             }
             Room::Spill(widen) => {
-                return start_spill(c, Parts::Unwritten(split), Then::Refold { widen })
+                let parts = Parts::Unwritten(Split::Groups { level });
+                return start_spill(c, parts, Then::Refold { widen });
             }
         }
-        room = match spill::fold(c, split.folds())? {
-            Folded::Whole => return output(c),
-            Folded::Part(key) => {
-                spill::output_done(c);
-                return next_partition(c, Some(key));
-            }
-            Folded::Short(short) => ask(c, source, short)?,
+        room = match spill::fold(c)? {
+            None => return output(c),
+            Some(short) => ask(c, source, short)?,
         };
     }
 }
@@ -495,15 +509,6 @@ fn close(c: &mut Common) -> Phase {
     Phase::Closing
 }
 
-/// What the table lacks for the next row, if it does, once an upsert `consumed` rows.
-pub(crate) fn short(consumed: Consumed) -> Option<Short> {
-    match consumed {
-        Consumed::All => None,
-        Consumed::Full(_, part) => Some(Short::Of(part)),
-        Consumed::Narrow(_, w) => Some(Short::Wide(w)),
-    }
-}
-
 /// Why receiving stopped taking the streams' rows.
 enum Received {
     /// The table has no room for the next.
@@ -527,9 +532,9 @@ fn receive(
     loop {
         let At::Applying(f) = &mut from.at else {
             match take_frame(setup, input, from, meter)? {
-                Taken::Frame => continue,
-                Taken::Starved => return Ok(Received::Starved),
-                Taken::Ended => {}
+                None => continue,
+                Some(Received::Ended) => {}
+                Some(stopped) => return Ok(stopped),
             }
             meter.charge(Charge::Other);
             if !setup.config.schema.grouped() && table.is_empty() {
@@ -555,9 +560,8 @@ fn receive(
             (false, _) => {
                 meter.charge(Charge::Upsert);
                 let payload = stream::payload(stream, f.frame);
-                let consumed =
-                    apply_slice(payload, f, &mut from.intake, table, ws, &mut meter.stats)?;
-                if let Some(short) = short(consumed) {
+                let short = apply_slice(payload, f, &mut from.intake, table, ws, &mut meter.stats)?;
+                if let Some(short) = short {
                     return Ok(Received::Short(short));
                 }
             }
@@ -565,25 +569,16 @@ fn receive(
     }
 }
 
-/// What looking for the next frame found.
-enum Taken {
-    /// One, now pending, or an End frame, now passed.
-    Frame,
-    /// Every open stream needs bytes.
-    Starved,
-    /// Every stream has ended.
-    Ended,
-}
-
-/// Look for a frame, from the stream after the last one's, and take it.
+/// Look for a frame, from the stream after the last one's, and take it, or pass it if it is an
+/// End frame: why there is none, if so.
 fn take_frame(
     setup: &Setup,
     input: &mut Input,
     from: &mut Receiving,
     meter: &mut Meter,
-) -> Result<Taken, Error> {
+) -> Result<Option<Received>, Error> {
     meter.charge(Charge::Inspect);
-    let mut found = Taken::Ended;
+    let mut found = Received::Ended;
     let n = input.streams.len();
     for stream in (input.next..n).chain(0..input.next) {
         let s = &mut input.streams[stream];
@@ -599,15 +594,15 @@ fn take_frame(
                     }
                     kind => return Err(Error::UnexpectedFrame { stream, kind }),
                 }
-                return Ok(Taken::Frame);
+                return Ok(None);
             }
-            StreamStatus::NeedBytes => found = Taken::Starved,
+            StreamStatus::NeedBytes => found = Received::Starved,
             StreamStatus::Ended => {}
             StreamStatus::Invalid(StreamError::OutOfMemory) => return Err(Error::OutOfMemory),
             StreamStatus::Invalid(error) => return Err(Error::Stream { stream, error }),
         }
     }
-    Ok(found)
+    Ok(Some(found))
 }
 
 /// Check `frame`, ready at the cursor of stream `stream`, `s`, whole.
@@ -657,7 +652,7 @@ fn apply_slice(
     table: &mut GroupTable,
     ws: &mut Workspace,
     stats: &mut ReduceStats,
-) -> Result<Consumed, Error> {
+) -> Result<Option<Short>, Error> {
     // `record` holds one row.
     let ((start, end), rw) = (f.decoded, ws.record.len());
     let (from, to) = (f.next - start, end - start);
@@ -670,7 +665,7 @@ fn apply_slice(
     };
     let before = table.len();
     let consumed = upsert(table, batch, &mut ws.ids).map_err(Error::Aggregate)?;
-    let applied = upserted(table, stats, consumed, before, to - from)?;
+    let (applied, short) = upserted(table, stats, consumed, before, to - from)?;
     match intake {
         bypass::Intake::ByKey { brought, saved } => {
             let ends = &ws.key_offsets[from..=from + applied];
@@ -680,31 +675,31 @@ fn apply_slice(
         bypass::Intake::Append { .. } => stats.appended += applied as u64,
     }
     f.next += applied;
-    Ok(consumed)
+    Ok(short)
 }
 
 /// The rows of `rows` an upsert applied to `table`, which held `before` groups, counted in
-/// `stats`.
+/// `stats`; and what the table lacks for the next, if it does.
 pub(crate) fn upserted(
     table: &GroupTable,
     stats: &mut ReduceStats,
     consumed: Consumed,
     before: usize,
     rows: usize,
-) -> Result<usize, Error> {
-    let applied = match consumed {
-        Consumed::All => rows,
+) -> Result<(usize, Option<Short>), Error> {
+    let (applied, short) = match consumed {
+        Consumed::All => (rows, None),
         // `key_bytes` holds a longest key and `sketch_bytes` longest sketches, so an empty
         // table takes any row. One whose columns are too narrow refits ([`ask_to_widen`]).
-        Consumed::Full(0, _) if table.is_empty() => {
+        Consumed::Stopped(0, Short::Of(_)) if table.is_empty() => {
             return Err(Error::Internal("an empty table took no row"))
         }
-        Consumed::Full(n, _) | Consumed::Narrow(n, _) => n,
+        Consumed::Stopped(n, short) => (n, Some(short)),
     };
     let new = table.len().saturating_sub(before);
     stats.new_groups += new as u64;
     stats.old_groups += applied.saturating_sub(new) as u64;
-    Ok(applied)
+    Ok((applied, short))
 }
 
 /// An ungrouped aggregate over no rows is still one row: counts 0, the rest NULL. As a pair, its

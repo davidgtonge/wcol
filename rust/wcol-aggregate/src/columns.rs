@@ -363,7 +363,8 @@ impl Columns {
         self.layout.row_words()
     }
 
-    /// Widen column `w.column` to `w.to`, with room for `groups`. A MIN or MAX's empty states, those whose count is 0, take the new identity.
+    /// Widen column `w.column` to `w.to`, with room for `groups`. A MIN or MAX's empty states,
+    /// those whose count is 0, take the new identity.
     /// The old values are held beside the new while they are copied; a column of no groups
     /// frees its old room first.
     pub(crate) fn widen(&mut self, w: Widen, groups: usize) -> Result<(), ConfigError> {

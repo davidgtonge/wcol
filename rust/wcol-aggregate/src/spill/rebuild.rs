@@ -4,11 +4,11 @@
 use super::blocks::{take_block, Blocks};
 use super::{room, Open, Rebuild, READ};
 use crate::agg;
-use crate::machine::{short, upserted};
+use crate::machine::upserted;
 use crate::run::{self, Next, Shape};
 use crate::schema::Schema;
-use crate::table::{upsert, Batch, Consumed, GroupTable};
-use crate::{filled, oom, Charge, Error, Meter, ReduceStats, Setup, Short, Source, Workspace};
+use crate::table::{upsert, Batch, GroupTable, Short};
+use crate::{filled, oom, Charge, Error, Meter, ReduceStats, Setup, Source, Workspace};
 
 /// Why a rebuild stopped taking its partition's rows.
 pub(crate) enum Rebuilt {
@@ -49,8 +49,7 @@ pub(crate) fn rebuild(
         let (block, decoded) = (b.cursor.block, b.decoded.1);
         if b.next < decoded {
             meter.charge(Charge::Upsert);
-            let consumed = apply_block(shape, b, table, ws, &mut meter.stats)?;
-            if let Some(short) = short(consumed) {
+            if let Some(short) = apply_block(shape, b, table, ws, &mut meter.stats)? {
                 return Ok(Rebuilt::Short(short));
             }
             continue;
@@ -95,14 +94,6 @@ pub(crate) struct Read {
     pub until: u64,
     pub keep: usize,
     pub len: usize,
-}
-
-impl Rebuild {
-    /// Whether decoded groups wait to be applied.
-    #[cfg(debug_assertions)]
-    pub(crate) fn has_rows(&self) -> bool {
-        self.next < self.decoded.1
-    }
 }
 
 /// `b`'s reader now that its next `len` bytes fill the read buffer after the `keep` left unread.
@@ -215,7 +206,7 @@ fn apply_block(
     table: &mut GroupTable,
     ws: &mut Workspace,
     stats: &mut ReduceStats,
-) -> Result<Consumed, Error> {
+) -> Result<Option<Short>, Error> {
     // `record` holds one row.
     let rw = ws.record.len();
     let (cursor, (start, end)) = (b.cursor, b.decoded);
@@ -230,8 +221,9 @@ fn apply_block(
     };
     let before = table.len();
     let consumed = upsert(table, batch, &mut ws.ids).map_err(Error::Aggregate)?;
-    b.next += upserted(table, stats, consumed, before, to - from)?;
-    Ok(consumed)
+    let (applied, short) = upserted(table, stats, consumed, before, to - from)?;
+    b.next += applied;
+    Ok(short)
 }
 
 /// The block at `cursor`, as laid out: where it lies in the read buffer `read`, or, for an LZ4

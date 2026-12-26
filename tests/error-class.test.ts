@@ -6,7 +6,9 @@ import type { AddressInfo } from "node:net";
 import { sourceBucket } from "../cloudflare/src/node/program.ts";
 import { browserProfile } from "../src/browser/profile.ts";
 import { readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
-import { classOf, classOfStatus, errorClassOfCode, errorReceipt, httpStatusOf, receiptError, WcolError, type ErrorClass } from "../src/runtime/error-class.ts";
+import { finalizerInputGuard } from "../src/runtime/coordinator/task-errors.ts";
+import { classOf, classOfStatus, errorClassOfCode, errorReceipt, httpStatusOf, isSecondary, receiptError, WcolError, type ErrorClass } from "../src/runtime/error-class.ts";
+import { createBoundedBytePipe } from "../src/runtime/host/ports/rpc.ts";
 import { HttpRangeSource } from "../src/runtime/host/ports/http-range.ts";
 import { R2MultipartWritePort } from "../src/runtime/host/ports/r2-write.ts";
 import { createPoolInputLatch } from "../src/runtime/host/pool-streams.ts";
@@ -33,6 +35,14 @@ describe("error classes", () => {
     assert.equal(classOf("reset"), "retryable");
   });
 
+  it("class JavaScript's own error types as the platform's too: it throws them as WCOL's code can", async () => {
+    const unreachable = await fetch("http://127.0.0.1:1/").then(() => undefined, (error: unknown) => error);
+    assert.ok(unreachable instanceof TypeError, String(unreachable));
+    assert.equal(classOf(unreachable), "retryable");
+    assert.equal(classOf(new RangeError("Array buffer allocation failed")), "retryable");
+    assert.equal(classOf(new SyntaxError("Unexpected end of JSON input")), "retryable");
+  });
+
   it("carry a class across a receipt, where an RPC keeps only the message", () => {
     const sent = errorReceipt(new WcolError("refused", "wcs: unsupported encoding"));
     const received = receiptError(JSON.parse(JSON.stringify(sent)));
@@ -45,11 +55,49 @@ describe("error classes", () => {
 
   it("keep the failure that caused an abort over the cancels the abort caused", () => {
     const cause = new WcolError("refused", "wcs: dictionary_entry_too_large (scope=1 column=2 index=0 max=65523)");
-    const cancel = new Error("transport EOF before FRAME_END");
+    const cancel = new Error("ReadableStream received over RPC disconnected prematurely.");
     const overload = new Error("Durable Object is overloaded");
     assert.equal(preferHashFailure(cancel, cause), cause);
     assert.equal(preferHashFailure(cause, cancel), cause);
     assert.equal(preferHashFailure(cancel, overload), overload);
+  });
+
+  /** What a scan's write meets once its edge was closed under it. */
+  async function closedPipeFailure(): Promise<unknown> {
+    const pipe = createBoundedBytePipe({ maxBufferedBytes: 8, owner: "scan-3-p1" });
+    await pipe.readable.cancel(new Error("reducer 44 went away"));
+    return pipe.writable.getWriter().write(new Uint8Array(1)).then(() => undefined, (error: unknown) => error);
+  }
+
+  it("mark a write to a closed edge as secondary, and report it only when no cause is known", async () => {
+    const closed = await closedPipeFailure();
+    assert.ok(closed instanceof WcolError && closed.errorClass === "retryable", String(closed));
+    assert.equal(closed.message, "write to closed bounded pipe (cancel: reducer 44 went away) [scan-3-p1]");
+    assert.ok(isSecondary(closed));
+    const cause = new Error("Network connection lost.");
+    assert.equal(preferHashFailure(closed, cause), cause);
+    assert.equal(preferHashFailure(cause, closed), cause);
+    assert.equal(preferHashFailure(null, closed), closed);
+    // By the mark, not by what the message says.
+    const worded = new Error(closed.message);
+    assert.ok(!isSecondary(worded) && !isSecondary(cause) && !("secondary" in new WcolError("retryable", "lost")));
+    assert.equal(preferHashFailure(worded, cause), worded);
+  });
+
+  it("carry the mark where the failure travels: a receipt, an RPC's plain error, the finalizer's prefix", async () => {
+    const closed = await closedPipeFailure();
+    const cause = new Error("Network connection lost.");
+    const received = receiptError(JSON.parse(JSON.stringify(errorReceipt(closed))));
+    assert.ok(isSecondary(received));
+    assert.equal(preferHashFailure(received, cause), cause);
+    assert.deepEqual(errorReceipt(cause), { error: "Network connection lost.", errorClass: "retryable" });
+    assert.ok(!isSecondary(receiptError({ error: "lost", errorClass: "retryable" })));
+    // As a Durable Object RPC rethrows it: a plain `Error` with the same properties.
+    assert.ok(isSecondary(Object.assign(new Error("lost"), { errorClass: "retryable", secondary: true })));
+    const guarded = finalizerInputGuard(1024).wrap(new ReadableStream({ pull: () => Promise.reject(closed) }), "task 7");
+    const prefixed = await guarded.getReader().read().then(() => undefined, (error: unknown) => error);
+    assert.ok(prefixed instanceof WcolError && prefixed.message.startsWith("task 7: write to closed bounded pipe"), String(prefixed));
+    assert.ok(isSecondary(prefixed));
   });
 
   it("answer each class with the status the reducer server gives it", () => {

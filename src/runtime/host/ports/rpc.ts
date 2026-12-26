@@ -76,7 +76,8 @@ export function createBoundedBytePipe(
 
   const closedError = (): Error => {
     const detail = closeReason ? ` (${closeReason.action}: ${closeReason.message})` : "";
-    return new WcolError("retryable", `write to closed bounded pipe${detail} [${owner}]`);
+    // Whatever closed the pipe is the failure; this write only met it.
+    return new WcolError("retryable", `write to closed bounded pipe${detail} [${owner}]`, { secondary: true });
   };
 
   const notifyRead = () => {

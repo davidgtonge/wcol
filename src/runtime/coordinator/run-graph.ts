@@ -12,7 +12,7 @@ import { COORDINATOR_SLOT, type TaskKind } from "../execution-graph.ts";
 import type { ExportObject } from "../host/hive-upload-sink.ts";
 import type { GraphPlan } from "./job-replay.ts";
 import { finalizerInputBudget, finalizerInputGuard } from "./task-errors.ts";
-import { classOf, messageOf, present, WcolError } from "../error-class.ts";
+import { classOf, isSecondary, messageOf, present, WcolError } from "../error-class.ts";
 import { createStageTimeline, type StageTimeline } from "./stage-timeline.ts";
 import { createLimiter } from "../concurrency.ts";
 
@@ -29,25 +29,23 @@ export function saysOverloaded(message: string): boolean {
   return message.includes("Durable Object is overloaded");
 }
 
+/** Whether `message` is the platform's of a stream over RPC whose sender went away: it says so in text alone. */
+function saysDisconnected(message: string): boolean {
+  return message.includes("disconnected prematurely");
+}
+
 /**
  * The failure that caused the others: one WCOL classed as not retryable (a stall among them),
- * or an overload. Transport EOF and RPC cancel are what the abort does afterwards. The
- * platform's own messages are matched as text: they carry nothing else.
+ * or an overload, before any other, and last what the abort does afterwards: a failure WCOL
+ * marked secondary, or a stream the platform cut. Only the platform's own messages are matched
+ * as text: they carry nothing else.
  */
 export function preferHashFailure(current: unknown, next: unknown): unknown {
   if (!current) return next;
   const rank = (error: unknown) => {
-    if (classOf(error) !== "retryable") return 0;
     const message = messageOf(error);
-    if (saysOverloaded(message)) return 0;
-    if (
-      message.includes("transport EOF")
-      || message.includes("disconnected prematurely")
-      || message.includes("closed bounded pipe")
-    ) {
-      return 2;
-    }
-    return 1;
+    if (classOf(error) !== "retryable" || saysOverloaded(message)) return 0;
+    return isSecondary(error) || saysDisconnected(message) ? 2 : 1;
   };
   return rank(next) < rank(current) ? next : current;
 }

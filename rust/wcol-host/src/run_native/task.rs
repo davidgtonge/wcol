@@ -238,8 +238,8 @@ impl<W: Write> Task<W> {
     /// End the finished task: keep what it measured and its sink's writer, flushed, and free
     /// the rest now. Its spill ops are completed and the ends of its edges sent, but reads may
     /// still be out: a scan that has the rows its limit takes ends with those it made ahead in
-    /// flight. Each one's buffer is freed where it lands, not here, so until then the run holds
-    /// more than the pool says, by at most the scan's window of reads.
+    /// flight. Each one's buffer is freed where it lands, not here, and no budget counts it: the
+    /// run holds each ended scan's read window, at most sixty-four reads in all, until they land.
     pub(super) fn end(self) -> Result<Ended<W>, NativeError> {
         let Task {
             id,
@@ -294,8 +294,7 @@ impl<W: Write> Task<W> {
                 host.grown(at)?;
             }
             progress |= self.take_read(at, host)?;
-            let spills = status & STEP_SPILL_EXEC != 0 && self.take_spill(at, host)?;
-            progress |= spills;
+            progress |= status & STEP_SPILL_EXEC != 0 && self.take_spill(at, host)?;
             progress |= self.move_edges(&mut wakes)?;
             if !wakes.is_empty() {
                 host.wake(&wakes);
@@ -304,8 +303,8 @@ impl<W: Write> Task<W> {
             if progress {
                 host.progressed();
             }
-            // A task holds its session until its spill op completes, and it has stepped since.
-            let holds = spills || self.spill.op.pending();
+            // A task holds its session until its spill op completes.
+            let holds = self.spill.op.pending();
             if status & STEP_FINISHED != 0 && !holds && self.outputs_done() {
                 return Ok(true);
             }

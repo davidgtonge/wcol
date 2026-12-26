@@ -84,7 +84,7 @@ pub(super) fn feed_last(session: &mut StreamPoolSession, bytes: &[u8]) {
 }
 
 /// A task that passes its rows on.
-fn passing(id: u32, sink: bool) -> Task<Vec<u8>> {
+pub(super) fn passing(id: u32, sink: bool) -> Task<Vec<u8>> {
     let ports = TaskPorts {
         inputs: 1,
         outputs: 1,
@@ -125,7 +125,7 @@ fn chain(mut producer: Task<Vec<u8>>, mut consumer: Task<Vec<u8>>) -> Vec<Slot<V
 }
 
 /// An open task in its slot, as an executor starts with it: queued.
-fn parked(task: Task<Vec<u8>>) -> Slot<Vec<u8>> {
+pub(super) fn parked(task: Task<Vec<u8>>) -> Slot<Vec<u8>> {
     Slot::Parked { task, queued: true }
 }
 
@@ -156,7 +156,7 @@ fn executors() -> [(&'static str, Executes); 2] {
 }
 
 /// A pool for `tasks` tasks that grants every growth.
-fn unbounded(tasks: usize) -> Pool {
+pub(super) fn unbounded(tasks: usize) -> Pool {
     Pool::new(u64::MAX, 0, vec![Floor::default(); tasks]).unwrap()
 }
 
@@ -188,7 +188,7 @@ fn a_stalled_graph_fails_with_each_tasks_wait() {
 }
 
 /// Task 0, whose program does not decode, feeding task 1 on one edge.
-fn unopenable() -> Vec<Slot<Vec<u8>>> {
+pub(super) fn unopenable() -> Vec<Slot<Vec<u8>>> {
     let (out, into) = edge::edge(0, 0, 1, 0);
     let mut consumer = passing(1, true);
     consumer.ins.push(into);
@@ -272,8 +272,10 @@ fn a_completion_for_a_finished_task_comes_back_to_drop() {
     assert!(!is_late(table.landed(0, read(1))));
     assert_eq!(table.completions(0).len(), 1);
     assert!(!is_late(table.landed(0, read(2))));
-    let (passed, late) = table.passed(0, true).unwrap();
-    assert_eq!((passed, late.len()), (run::Passed::End, 1));
+    let Ok((run::Passed::End(task), late)) = table.passed(0, task, true) else {
+        panic!("a finished task is its worker's to end");
+    };
+    assert_eq!(late.len(), 1);
     assert!(is_late(table.landed(0, read(3))), "kept while it ends");
     let end = task.end().unwrap();
     assert!(table.ended(0, |_| end).is_ok());

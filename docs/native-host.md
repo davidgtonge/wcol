@@ -250,19 +250,12 @@ enum Life<U, T, E> {
 }
 ```
 
-The transitions are pure functions on a slot. Any pair left empty in this table is a
-`BadTransition`, a scheduler bug reported as `NativeError::Scheduler`, which fails the run and
-leaves the slot as it was:
-
-| state | `wake` | `start` | `passed`, blocked | `passed`, finished | `park` | `failed` | `ended` |
-|---|---|---|---|---|---|---|---|
-| `Unopened` | stays | `Running` | | | | | |
-| `Parked`, queued | stays | `Running` | | | | | |
-| `Parked`, blocked | queued | | | | | | |
-| `Running` | woken | | stays, to park | `Ending` | `Parked`, blocked | put back | |
-| `Running`, woken | stays | | `Running`, again | `Ending` | | put back | |
-| `Ending` | stays | | | | | | `Ended` |
-| `Ended` | stays | | | | | | |
+The transitions are pure functions on a slot: `wake`, `start`, `passed`, `failed` and `ended`.
+What each makes of each state is one table, at the top of `wcol-host/src/run_native/run.rs`,
+which `every_state_takes_the_events_the_table_allows_and_refuses_the_rest` checks whole. A pair
+it leaves empty is a `BadTransition`, a scheduler bug reported as `NativeError::Scheduler`,
+which fails the run and leaves the slot as it was. A task that its slot then does not take back
+is kept until every thread has stopped, as a spill op of its own may still use its memory.
 
 **Built** as `wcol-host/src/run_native/run.rs`, with the table both executors own in
 `table.rs`: the slots, the ready queue, each task's completions, the claim queues and the pool,
@@ -271,15 +264,17 @@ answer to the growths that waited). What is done as a task asks for it, a commit
 pool answers at once, goes straight back to its pass (`Host`) and never waits in the table. Any
 other completion waits there for its task, and wakes it. A read that lands, or fails, for a task
 that has finished is a case of its own: the table gives it back to its caller, which drops it
-with no lock held. Any other completion for one is a `BadTransition` too. A scan that has the
-rows its limit takes ends with the reads it made ahead still out, so until each lands the run
-holds more than the pool says, by at most the scan's window of reads
+with no lock held, and one worker is told, as that read may be the last thing it waited for
+(`a_read_that_lands_for_an_ended_task_lets_the_run_go_on`). Any other completion for one is a
+`BadTransition` too. A scan that has the rows its limit takes ends with the reads it made ahead
+still out, and no budget counts them: a run holds each ended scan's read window, at most 64
+reads in all (`IO_PLACES`, about 128 MiB of 2 MiB reads), until they land
 (`a_scan_with_its_rows_ends_while_reads_it_made_ahead_are_out`).
 
-What a run does when no task is ready is one decision for both executors
-(`run.rs`, `idle`): done when no task is left; wait while a task runs or I/O is out; with
-neither, refuse the growths that wait, as no memory comes back for them; and with none of
-those, stalled, unless a crossing end is held that may still wake a task.
+What a run does when no task is ready is one decision for both executors (`Table::idle`, which
+counts the tasks that run from their slots): done when no task is left; wait while a task runs
+or I/O is out; with neither, refuse the growths that wait, as no memory comes back for them;
+and with none of those, stalled, unless a crossing end is held that may still wake a task.
 
 There is no `Failed` state: a failed task ends the whole run. The threaded executor records the
 first error (`State::failed`), sets `Shared::cancelled` so a running task stops at its next

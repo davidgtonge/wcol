@@ -13,7 +13,7 @@ use super::io::{grown, run_io, Completion, Io};
 use super::measure::Ended;
 use super::memory::{Memory, Pool};
 use super::pick::{earliest_tier, SplitMix};
-use super::run::{idle, BadTransition, Idle, Outstanding, Passed, Taken};
+use super::run::{BadTransition, Idle, Passed, Taken};
 use super::task::{ended, waiting, Host, Slot, Table};
 use wcol_data::error::WcolResult;
 
@@ -53,13 +53,8 @@ pub(super) fn run<W: Write>(
     loop {
         sched.deliver_due()?;
         let Some(index) = sched.next_ready() else {
-            let out = Outstanding {
-                running: 0,
-                io: sched.pending.len(),
-                held: 0,
-            };
             let table = &mut sched.table;
-            match idle(table.unfinished(), table.pool.growths_wait(), out) {
+            match table.idle(sched.pending.len(), 0) {
                 Idle::Done => {
                     let (slots, pool) = sched.table.into_slots();
                     return Ok((ended(slots)?, pool.memory()));
@@ -92,15 +87,15 @@ pub(super) fn run<W: Write>(
         };
         loop {
             let finished = task.run_until_blocked(at, &mut sched)?;
-            match sched.table.passed(at, finished)?.0 {
-                Passed::Again => continue,
-                Passed::Park => sched.table.park(at, task)?,
-                Passed::End => {
+            match sched.table.passed(at, task, finished)?.0 {
+                Passed::Again(again) => task = again,
+                Passed::Parked => break,
+                Passed::End(task) => {
                     let end = task.end()?;
                     sched.table.ended(at, |held| Ended { held, ..end })?;
+                    break;
                 }
             }
-            break;
         }
     }
 }
@@ -181,10 +176,10 @@ impl<W> Host for Sched<'_, W> {
         self.table.claims.next(task)
     }
 
-    /// One thread has no submission queue to fill.
     // Nothing outside a run on one thread reads how far it has got.
     fn progressed(&mut self) {}
 
+    /// One thread has no submission queue to fill.
     fn reserve(&mut self, _at: usize) -> bool {
         true
     }
@@ -206,5 +201,42 @@ impl<W> Host for Sched<'_, W> {
 
     fn cancelled(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::memory::{Floor, ScanFloor};
+    use super::super::tests::{parked, passing};
+    use super::*;
+
+    /// The memory a task gives back once it has grown is granted to a growth that waits for it,
+    /// before the task ends.
+    #[test]
+    fn a_growth_that_waits_has_what_another_gives_back() {
+        let plan = |extra_bytes, temporary_bytes| GrowPlan {
+            extra_bytes,
+            temporary_bytes,
+            or_spill_rows: false,
+        };
+        let scan = Floor {
+            scan: Some(ScanFloor::default()),
+            ..Floor::default()
+        };
+        let pool = Pool::new(10, 0, vec![scan; 2]).unwrap();
+        let tasks = vec![parked(passing(1, true)), parked(passing(2, true))];
+        let mut sched = Sched {
+            tiers: vec![0; 2],
+            table: Table::new(tasks, Claims::new(&[]), pool),
+            sources: &[],
+            pending: Vec::new(),
+            clock: 0,
+            pick: None,
+        };
+        assert!(sched.grow(0, plan(2, 8)).is_some());
+        assert!(sched.grow(1, plan(8, 0)).is_none(), "it waits");
+        assert!(sched.completions(1).is_empty());
+        sched.grown(0).unwrap();
+        assert_eq!(sched.completions(1).len(), 1);
     }
 }

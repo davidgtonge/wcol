@@ -21,11 +21,14 @@ use wcol_exec::transport::spill::Grant;
 use super::claims::Claims;
 use super::io::Completion;
 use super::memory::Pool;
-use super::run::{Asked, BadTransition, Enqueue, Life, Passed, Taken};
+use super::run::{idle, Asked, BadTransition, Enqueue, Idle, Life, Outstanding, Passed, Taken};
 
 /// The table of tasks not opened yet `U`, open `T` and ended `E`.
 pub(super) struct Table<U, T, E> {
     slots: Vec<Life<U, T, E>>,
+    /// Tasks whose slots refused them back, a scheduler bug. Kept, not dropped: a spill op of
+    /// theirs may be out, and use their memory until the run's I/O threads have stopped.
+    refused: Vec<Taken<U, T>>,
     ready: Vec<usize>,
     completions: Vec<VecDeque<Completion>>,
     /// Whether any of a task's `completions` wait, set and cleared with them.
@@ -57,6 +60,7 @@ impl<U, T, E> Table<U, T, E> {
             pending: slots.iter().map(|_| AtomicBool::new(false)).collect(),
             unfinished: slots.len(),
             slots,
+            refused: Vec::new(),
             claims,
             pool,
         }
@@ -106,29 +110,41 @@ impl<U, T, E> Table<U, T, E> {
         Ok(Some((at, self.slots[at].start()?)))
     }
 
-    /// A pass of task `at` is over, `finished` or blocked: what its worker does next, and, of a
-    /// finished task, the completions that waited for it, for the caller to drop.
+    /// A pass of `task`, task `at`, is over, `finished` or blocked: what became of it, and, of a
+    /// finished one, the completions that waited for it, for the caller to drop.
     pub fn passed(
         &mut self,
         at: usize,
+        task: T,
         finished: bool,
-    ) -> Result<(Passed, VecDeque<Completion>), BadTransition> {
-        let passed = self.slots[at].passed(finished)?;
+    ) -> Result<(Passed<T>, VecDeque<Completion>), BadTransition> {
+        let passed = self.slots[at].passed(task, finished);
+        let passed = passed.map_err(|(bad, task)| self.keep(bad, Taken::Open(task)))?;
         let late = match passed {
-            Passed::End => self.completions(at),
-            Passed::Again | Passed::Park => VecDeque::new(),
+            Passed::End(_) => self.completions(at),
+            Passed::Again(_) | Passed::Parked => VecDeque::new(),
         };
         Ok((passed, late))
     }
 
-    /// Put the blocked task `at` back.
-    pub fn park(&mut self, at: usize, task: T) -> Result<(), BadTransition> {
-        self.slots[at].park(task)
-    }
-
     /// Task `at` failed to open, or to run: it is kept until the run it failed has stopped.
     pub fn failed(&mut self, at: usize, task: Taken<U, T>) -> Result<(), BadTransition> {
-        self.slots[at].failed(task)
+        let failed = self.slots[at].failed(task);
+        failed.map_err(|(bad, task)| self.keep(bad, task))
+    }
+
+    fn keep(&mut self, bad: BadTransition, task: Taken<U, T>) -> BadTransition {
+        self.refused.push(task);
+        bad
+    }
+
+    /// What the run does with no task ready, `io` reads and spill ops out, and `held` crossing
+    /// ends held.
+    pub fn idle(&self, io: usize, held: usize) -> Idle {
+        let runs = |life: &&Life<U, T, E>| matches!(life, Life::Running { .. } | Life::Ending);
+        let running = self.slots.iter().filter(runs).count();
+        let out = Outstanding { running, io, held };
+        idle(self.unfinished, self.pool.growths_wait(), out)
     }
 
     /// Task `at` is freed, its memory credited now, and its `end` made of the most it held of

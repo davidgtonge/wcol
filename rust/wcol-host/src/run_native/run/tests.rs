@@ -77,14 +77,14 @@ impl Model {
                 next.life.start().unwrap();
                 next.unseen = false;
             }
-            Event::Blocked if running => match next.life.passed(false).unwrap() {
+            Event::Blocked if running => match next.life.passed((), false).unwrap() {
                 // It runs again, and sees what woke it.
-                Passed::Again => next.unseen = false,
-                Passed::Park => next.life.park(()).unwrap(),
-                Passed::End => panic!("a blocked task ended"),
+                Passed::Again(()) => next.unseen = false,
+                Passed::Parked => {}
+                Passed::End(()) => panic!("a blocked task ended"),
             },
             Event::Finished if running => {
-                assert_eq!(next.life.passed(true), Ok(Passed::End));
+                assert_eq!(next.life.passed((), true), Ok(Passed::End(())));
                 next.unseen = false;
             }
             Event::Failed(task) if running => {
@@ -157,22 +157,32 @@ fn no_sequence_of_events_queues_twice_loses_a_wakeup_or_runs_a_finished_task() {
     assert_eq!(seen.len(), all().len(), "states reached: {seen:?}");
 }
 
-/// What each state makes of every event, all 56 pairs: a pair the table in [`super`] leaves
+/// What each state makes of every event, all 49 pairs: a pair the table in [`super`] leaves
 /// empty is a scheduler bug, named by the state it found, which it leaves as it was.
 #[test]
 fn every_state_takes_the_events_the_table_allows_and_refuses_the_rest() {
     type Event = (Option<Asked>, fn(&mut State) -> Result<(), BadTransition>);
-    let events: [Event; 8] = [
+    // A refusal gives the task back.
+    fn pass(life: &mut State, finished: bool) -> Result<(), BadTransition> {
+        let passed = life.passed((), finished);
+        passed.map(drop).map_err(|(bad, ())| bad)
+    }
+    fn fail(life: &mut State, task: Taken<(), ()>) -> Result<(), BadTransition> {
+        life.failed(task).map_err(|(bad, back)| {
+            assert_eq!(back, task);
+            bad
+        })
+    }
+    let events: [Event; 7] = [
         (None, |life| {
             life.wake();
             Ok(())
         }),
         (Some(Asked::Start), |life| life.start().map(drop)),
-        (Some(Asked::Block), |life| life.passed(false).map(drop)),
-        (Some(Asked::Finish), |life| life.passed(true).map(drop)),
-        (Some(Asked::Park), |life| life.park(())),
-        (Some(Asked::Fail), |life| life.failed(Taken::Unopened(()))),
-        (Some(Asked::Fail), |life| life.failed(Taken::Open(()))),
+        (Some(Asked::Pass), |life| pass(life, false)),
+        (Some(Asked::Pass), |life| pass(life, true)),
+        (Some(Asked::Fail), |life| fail(life, Taken::Unopened(()))),
+        (Some(Asked::Fail), |life| fail(life, Taken::Open(()))),
         (Some(Asked::End), |life| life.ended(|| ())),
     ];
     let [unopened, queued, blocked, running, woken, ending, ended] = all();
@@ -181,21 +191,17 @@ fn every_state_takes_the_events_the_table_allows_and_refuses_the_rest() {
     let table = [
         (
             unopened,
-            [Some(unopened), Some(running), no, no, no, no, no, no],
+            [Some(unopened), Some(running), no, no, no, no, no],
         ),
-        (
-            queued,
-            [Some(queued), Some(running), no, no, no, no, no, no],
-        ),
-        (blocked, [Some(queued), no, no, no, no, no, no, no]),
+        (queued, [Some(queued), Some(running), no, no, no, no, no]),
+        (blocked, [Some(queued), no, no, no, no, no, no]),
         (
             running,
             [
                 Some(woken),
                 no,
-                Some(running),
-                Some(ending),
                 Some(blocked),
+                Some(ending),
                 Some(unopened),
                 Some(blocked),
                 no,
@@ -208,14 +214,13 @@ fn every_state_takes_the_events_the_table_allows_and_refuses_the_rest() {
                 no,
                 Some(running),
                 Some(ending),
-                no,
                 Some(unopened),
                 Some(blocked),
                 no,
             ],
         ),
-        (ending, [Some(ending), no, no, no, no, no, no, Some(ended)]),
-        (ended, [Some(ended), no, no, no, no, no, no, no]),
+        (ending, [Some(ending), no, no, no, no, no, Some(ended)]),
+        (ended, [Some(ended), no, no, no, no, no, no]),
     ];
     for (from, row) in table {
         for ((asked, event), next) in events.into_iter().zip(row) {
@@ -243,12 +248,12 @@ fn a_wake_enqueues_only_a_blocked_task_and_one_woken_as_it_runs_runs_again() {
     }
     let passed = |woken, finished| {
         let mut life: State = Life::Running { woken };
-        life.passed(finished).unwrap()
+        life.passed((), finished).unwrap()
     };
-    assert_eq!(passed(false, false), Passed::Park);
-    assert_eq!(passed(true, false), Passed::Again);
-    assert_eq!(passed(false, true), Passed::End);
-    assert_eq!(passed(true, true), Passed::End);
+    assert_eq!(passed(false, false), Passed::Parked);
+    assert_eq!(passed(true, false), Passed::Again(()));
+    assert_eq!(passed(false, true), Passed::End(()));
+    assert_eq!(passed(true, true), Passed::End(()));
 }
 
 /// A run with no ready task is done once no task is left. It waits while a task runs or I/O is

@@ -10,15 +10,15 @@
 //! Each state, and what each event makes of it. Any pair left empty is a scheduler bug, a
 //! [`BadTransition`] that fails the run and leaves the state as it was:
 //!
-//! | state             | `wake` | `start`   | `passed`, blocked | `passed`, finished | `park`            | `failed` | `ended` |
-//! |-------------------|--------|-----------|-------------------|--------------------|-------------------|----------|---------|
-//! | `Unopened`        | stays  | `Running` |                   |                    |                   |          |         |
-//! | `Parked`, queued  | stays  | `Running` |                   |                    |                   |          |         |
-//! | `Parked`, blocked | queued |           |                   |                    |                   |          |         |
-//! | `Running`         | woken  |           | stays, to park    | `Ending`           | `Parked`, blocked | put back |         |
-//! | `Running`, woken  | stays  |           | `Running`, again  | `Ending`           |                   | put back |         |
-//! | `Ending`          | stays  |           |                   |                    |                   |          | `Ended` |
-//! | `Ended`           | stays  |           |                   |                    |                   |          |         |
+//! | state             | `wake` | `start`   | `passed`, blocked | `passed`, finished | `failed` | `ended` |
+//! |-------------------|--------|-----------|-------------------|--------------------|----------|---------|
+//! | `Unopened`        | stays  | `Running` |                   |                    |          |         |
+//! | `Parked`, queued  | stays  | `Running` |                   |                    |          |         |
+//! | `Parked`, blocked | queued |           |                   |                    |          |         |
+//! | `Running`         | woken  |           | `Parked`, blocked | `Ending`           | put back |         |
+//! | `Running`, woken  | stays  |           | `Running`, again  | `Ending`           | put back |         |
+//! | `Ending`          | stays  |           |                   |                    |          | `Ended` |
+//! | `Ended`           | stays  |           |                   |                    |          |         |
 //!
 //! There is no failed state, as a failed task ends the whole run: one that fails to open or to
 //! run is put back as it was taken, `Unopened` or `Parked`, and kept until the run has stopped,
@@ -56,10 +56,8 @@ pub struct BadTransition {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asked {
     Start,
-    /// To end a pass blocked, or finished.
-    Block,
-    Finish,
-    Park,
+    /// To end a pass.
+    Pass,
     Fail,
     End,
     /// To take a completion that landed.
@@ -82,15 +80,18 @@ pub(super) enum Taken<U, T> {
     Open(T),
 }
 
-/// What the worker that holds a task does once a pass of it is over.
+/// A transition refused to a worker, and the task it holds, which the slot did not take back.
+pub(super) type Refused<T> = (BadTransition, T);
+
+/// What became of a task once a pass of it is over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Passed {
+pub(super) enum Passed<T> {
     /// An event came while it ran: run it again.
-    Again,
-    /// It is blocked: [`Life::park`] it.
-    Park,
+    Again(T),
+    /// It is blocked, and back in its slot.
+    Parked,
     /// It finished: free it, then say it [`Life::ended`].
-    End,
+    End(T),
 }
 
 impl<U, T, E> Life<U, T, E> {
@@ -146,48 +147,32 @@ impl<U, T, E> Life<U, T, E> {
         }
     }
 
-    /// A pass of the task is over: `finished`, its session done and every output it holds
-    /// taken, or blocked.
-    pub(super) fn passed(&mut self, finished: bool) -> Result<Passed, BadTransition> {
+    /// A pass of `task` is over: `finished`, its session done and every output it holds taken, or
+    /// blocked, and then back in its slot unless an event came while it ran.
+    pub(super) fn passed(&mut self, task: T, finished: bool) -> Result<Passed<T>, Refused<T>> {
         match (&*self, finished) {
             (Life::Running { .. }, true) => {
                 *self = Life::Ending;
-                Ok(Passed::End)
+                Ok(Passed::End(task))
             }
             (Life::Running { woken: true }, false) => {
                 *self = Life::Running { woken: false };
-                Ok(Passed::Again)
+                Ok(Passed::Again(task))
             }
-            (Life::Running { woken: false }, false) => Ok(Passed::Park),
-            (Life::Unopened(_) | Life::Parked { .. } | Life::Ending | Life::Ended(_), _) => {
-                Err(self.bad(if finished {
-                    Asked::Finish
-                } else {
-                    Asked::Block
-                }))
-            }
-        }
-    }
-
-    /// Put the blocked `task` back in its slot.
-    pub(super) fn park(&mut self, task: T) -> Result<(), BadTransition> {
-        match self {
-            Life::Running { woken: false } => {
+            (Life::Running { woken: false }, false) => {
                 let queued = false;
                 *self = Life::Parked { task, queued };
-                Ok(())
+                Ok(Passed::Parked)
             }
-            Life::Running { woken: true }
-            | Life::Unopened(_)
-            | Life::Parked { .. }
-            | Life::Ending
-            | Life::Ended(_) => Err(self.bad(Asked::Park)),
+            (Life::Unopened(_) | Life::Parked { .. } | Life::Ending | Life::Ended(_), _) => {
+                Err((self.bad(Asked::Pass), task))
+            }
         }
     }
 
     /// The task failed to open, or to run: put it back with its edge ends until the run it
     /// failed has stopped, so that no neighbour fails first at an end gone.
-    pub(super) fn failed(&mut self, task: Taken<U, T>) -> Result<(), BadTransition> {
+    pub(super) fn failed(&mut self, task: Taken<U, T>) -> Result<(), Refused<Taken<U, T>>> {
         match self {
             Life::Running { .. } => {
                 let queued = false;
@@ -198,7 +183,7 @@ impl<U, T, E> Life<U, T, E> {
                 Ok(())
             }
             Life::Unopened(_) | Life::Parked { .. } | Life::Ending | Life::Ended(_) => {
-                Err(self.bad(Asked::Fail))
+                Err((self.bad(Asked::Fail), task))
             }
         }
     }

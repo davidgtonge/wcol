@@ -12,7 +12,7 @@ use wcol_exec::transport::spill::GrowPlan;
 
 use super::super::memory::tests::{PoolKey, Turn};
 use super::super::memory::{Floor, ScanFloor, Turns};
-use super::super::run::{idle, Idle, Outstanding, State};
+use super::super::run::{Idle, State};
 use super::*;
 
 const FLOOR: u64 = 10;
@@ -49,7 +49,7 @@ enum Event {
     Finished(usize),
     /// Its worker has freed the finished task.
     Freed(usize),
-    /// No task is ready and none runs: the executor's idle decision.
+    /// No task is ready: the decision of a worker with nothing to run, others running or not.
     Idle,
 }
 
@@ -119,6 +119,7 @@ impl Clone for Table<(), (), ()> {
         let flag = |flag: &AtomicBool| AtomicBool::new(flag.load(Ordering::Relaxed));
         Self {
             slots: self.slots.clone(),
+            refused: self.refused.clone(),
             ready: self.ready.clone(),
             completions: self.completions.clone(),
             pending: self.pending.iter().map(flag).collect(),
@@ -198,8 +199,6 @@ impl Model {
     }
 
     fn enabled(&self, event: Event) -> bool {
-        let quiet =
-            || (0..self.tasks.len()).all(|at| !self.runs(at) && self.life(at) != Life::Ending);
         let done = |at: usize| self.runs(at) && self.tasks[at].growth == Growth::None;
         self.over.is_none()
             && match event {
@@ -217,7 +216,7 @@ impl Model {
                 Event::Land(at) => self.tasks[at].read_out,
                 Event::Blocked(at) => self.runs(at) && self.tasks[at].growth != Growth::Granted,
                 Event::Freed(at) => self.life(at) == Life::Ending,
-                Event::Idle => self.table.ready.is_empty() && quiet(),
+                Event::Idle => self.table.ready.is_empty(),
             }
     }
 
@@ -248,6 +247,7 @@ impl Model {
 
     fn apply(&mut self, event: Event) {
         self.trace.push(event);
+        let busy = (0..self.tasks.len()).any(|at| self.runs(at) || self.life(at) == Life::Ending);
         let table = &mut self.table;
         match event {
             Event::Start(index) => {
@@ -288,13 +288,13 @@ impl Model {
                     Landed::Late(_) => assert!(self.finished(at), "dropped"),
                 }
             }
-            Event::Blocked(at) => match table.passed(at, false).unwrap().0 {
-                Passed::Again => self.pass(at),
-                Passed::Park => table.park(at, ()).unwrap(),
-                Passed::End => panic!("a blocked task ended"),
+            Event::Blocked(at) => match table.passed(at, (), false).unwrap().0 {
+                Passed::Again(()) => self.pass(at),
+                Passed::Parked => {}
+                Passed::End(()) => panic!("a blocked task ended"),
             },
             Event::Finished(at) => {
-                assert_eq!(table.passed(at, true).unwrap().0, Passed::End);
+                assert_eq!(table.passed(at, (), true).unwrap().0, Passed::End(()));
             }
             Event::Freed(at) => {
                 table.ended(at, drop).unwrap();
@@ -302,12 +302,10 @@ impl Model {
                 (self.tasks.iter_mut()).for_each(|asked| asked.waits_its_turn = false);
             }
             Event::Idle => {
-                let out = Outstanding {
-                    running: 0,
-                    io: self.tasks.iter().filter(|asked| asked.read_out).count(),
-                    held: 0,
-                };
-                match idle(table.unfinished(), table.pool.growths_wait(), out) {
+                let io = self.tasks.iter().filter(|asked| asked.read_out).count();
+                let idle = table.idle(io, 0);
+                assert!(!busy || idle == Idle::Wait, "{idle:?}: {:?}", self.trace);
+                match idle {
                     Idle::Wait => {}
                     Idle::RefuseGrowths => {
                         assert!(table.refuse_growths().unwrap() > 0);
@@ -549,7 +547,7 @@ fn no_sequence_of_events_breaks_the_table_of_two_tasks_or_three() {
 }
 
 /// A completion that lands waits for a task that will apply it, and wakes it, so that none is
-/// blocked with one waiting. A read that lands for a finished task comes back; any other
+/// blocked with one waiting. A read that lands, or fails, for a finished task comes back; any other
 /// completion for one, or one for a task not opened yet, which has asked for nothing, is a
 /// scheduler bug and is not kept.
 #[test]
@@ -568,6 +566,12 @@ fn a_completion_waits_only_for_a_task_that_will_apply_it() {
             Ok(Landed::Late(_)) => assert!(finished, "{from:?}"),
             Err(error) => assert_eq!((error, asks || finished), (bad(Asked::Land), false)),
         }
+        // Late, a failure is no more than a read is.
+        let failed = Completion::Failed("gone".into());
+        assert_eq!(
+            matches!(table.landed(at, failed), Ok(Landed::Late(_))),
+            finished
+        );
         match table.landed(at, refusal()) {
             Ok(landed) => assert!(asks && matches!(landed, Landed::Waits(Enqueue::No))),
             Err(error) => assert_eq!((error, asks), (bad(Asked::Land), false)),
@@ -575,8 +579,23 @@ fn a_completion_waits_only_for_a_task_that_will_apply_it() {
         assert_ne!(table.slots()[at], BLOCKED);
         assert_eq!(
             table.completions(at).len(),
-            2 * usize::from(asks),
+            3 * usize::from(asks),
             "{from:?}"
         );
     }
+}
+
+/// A task whose slot does not take it back, a scheduler bug, is kept with the table: I/O may
+/// still use its memory.
+#[test]
+fn a_task_its_slot_refuses_is_kept() {
+    let pool = Pool::new(u64::MAX, 0, vec![Floor::default()]).unwrap();
+    let ended: Life<Arc<()>, Arc<()>, ()> = Life::Ended(());
+    let mut table = Table::new(vec![ended], Claims::new(&[]), pool);
+    let task = Arc::new(());
+    assert!(table.passed(0, Arc::clone(&task), false).is_err());
+    assert!(table.passed(0, Arc::clone(&task), true).is_err());
+    assert!(table.failed(0, Taken::Open(Arc::clone(&task))).is_err());
+    assert!(table.failed(0, Taken::Unopened(Arc::clone(&task))).is_err());
+    assert_eq!(Arc::strong_count(&task), 5);
 }

@@ -2,14 +2,14 @@ use super::*;
 use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::stream_program::{plan_operator, OP_JOIN};
 use crate::stream_pool::{PoolPorts, StreamPoolSession};
-use crate::tasks::scan::combine::{route, RowHashes};
+use crate::tasks::output::combine::{route, RowHashes};
+use crate::tasks::output::Written;
 use crate::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput};
-use crate::tasks::scan::task::Written;
 use crate::testutil::{drive_pool_growing, SLOT_BYTES};
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::{
-    decode_grow, decode_run_put_open, decode_run_read_open, RunParts, SPILL_OP_RUN_COMMIT,
-    SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
+    decode_grow, decode_run_put_open, decode_run_read_open, HostAnswer, RunParts,
+    SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -228,7 +228,7 @@ fn run_within(
                         true
                     }
                 };
-                task.complete(ok)?;
+                task.complete(HostAnswer::of(ok))?;
             }
             JoinAction::Progress => {}
             JoinAction::Finished => {
@@ -838,5 +838,18 @@ fn a_join_s_floor_past_memory_is_refused() {
     assert_eq!(
         refused.as_str(),
         "the scan task cannot open: the join's floor is larger than memory"
+    );
+}
+
+/// More build rows than a table numbers are valid data past WCOL's limit: refused, not a bug.
+#[test]
+fn build_rows_past_a_table_s_count_are_refused() {
+    let most = u32::MAX as usize;
+    assert!(super::table::check_rows(most - 1).is_ok());
+    let refused = super::table::check_rows(most).unwrap_err();
+    assert_eq!(refused.class(), ErrorClass::Refused);
+    assert_eq!(
+        refused.as_str(),
+        "a join task's build rows past a u32's count"
     );
 }

@@ -263,6 +263,48 @@ fn an_export_has_duckdbs_rows() {
     }
 }
 
+/// The rows of four window tasks, in no order, have several writers: a file each in a folder, or
+/// one file between them. They are the rows one task gives.
+#[test]
+fn window_rows_have_several_writers() {
+    let folder = Folder::new("windows");
+    let source = fixture_path(RANGES);
+    let file = File::open(&source).unwrap();
+    let sql = "SELECT n, s, ROW_NUMBER() OVER (PARTITION BY s ORDER BY n) AS r FROM t";
+    let written = |target: Target, path: &Path, tasks: u32| {
+        let options = Options::default();
+        let request = PlanRequest {
+            hash_reducers: Some(tasks),
+            ..export_request(&source, &file, sql, &target, &options, BUDGET).unwrap()
+        };
+        let job = plan(&request).unwrap();
+        let to = Unfinished::begin(target, &Progress::default()).unwrap();
+        run_export(
+            &[Source::File(&file)],
+            &request,
+            &job,
+            threads(),
+            Some(BUDGET),
+            to,
+        )
+        .unwrap();
+        let mut rows = read_back(path, "SELECT * FROM t");
+        rows.sort_unstable();
+        (rows, files(path).len())
+    };
+    let (one, many) = (folder.join("one.parquet"), folder.join("many"));
+    let alone = folder.join("alone.parquet");
+    let (rows, _) = written(Target::File(alone.clone()), &alone, 1);
+    assert_eq!(rows.len(), 6144);
+    assert_eq!(
+        written(Target::File(one.clone()), &one, 4),
+        (rows.clone(), 1)
+    );
+    let (split, in_folder) = written(Target::Folder(many.clone()), &many, 4);
+    assert_eq!(split, rows);
+    assert!((2..=4).contains(&in_folder), "{in_folder} files");
+}
+
 /// One file written by three scans keeps what their footers say of its row groups, so a reader
 /// skips those it does not need.
 #[test]

@@ -191,19 +191,13 @@ impl ChunkReader {
         self.next += piece.len() as u64;
         let fed = fed + piece.len();
         if fed < header.stored {
-            if let Some(ns) = cx.source_ns.as_mut() {
-                ns.decompress += crate::clock::since(started);
-            }
+            cx.source_ns.decompress += crate::clock::since(started);
             self.phase = Phase::Body { header, fed };
             return Ok(());
         }
         header.finish(fed, page, cx.decompressor)?;
-        if let Some(ns) = cx.source_ns.as_mut() {
-            ns.decompress += crate::clock::since(started);
-        }
-        if let Some(c) = cx.counters.as_mut() {
-            c.decompressed_bytes += header.size as u64;
-        }
+        cx.source_ns.decompress += crate::clock::since(started);
+        cx.counters.decompressed_bytes += header.size as u64;
         match header.kind {
             Kind::Dictionary { entries } => {
                 let added = cx.dictionaries.add(page, self.column.physical, entries);

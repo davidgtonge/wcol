@@ -11,7 +11,7 @@ use super::case::{each_float, each_int, each_text, kept_rows, summed};
 use super::{is_float, is_text, read_column};
 
 /// The most bytes an integer's digits take: `-9223372036854775808`.
-pub const DIGITS: usize = 20;
+pub(crate) const DIGITS: usize = 20;
 
 pub struct Concat {
     parts: Vec<u32>,

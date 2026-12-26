@@ -8,7 +8,8 @@ import { ROOT } from "../../scripts/harness.ts";
 const WASM = path.join(ROOT, "rust/target/wasm32-unknown-unknown/release/wcol_coordinator.wasm");
 
 const openNodeThread: OpenThread = (failed) => {
-  const worker = new Worker(new URL("./thread-worker.ts", import.meta.url));
+  // Node strips the types of a worker's script itself, and `WcolError` has a parameter property.
+  const worker = new Worker(new URL("./thread-worker.ts", import.meta.url), { execArgv: [...process.execArgv, "--experimental-transform-types"] });
   worker.on("error", (error) => failed(error instanceof Error ? error : new Error(String(error))));
   return {
     postMessage: (message, transfer) => worker.postMessage(message, transfer as unknown as Transferable[]),

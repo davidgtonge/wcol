@@ -252,6 +252,24 @@ describe("job submission", () => {
     assert.deepEqual(JSON.parse(text), { error: "URL sources are disabled here (WCOL_URL_SOURCE_HOSTS is unset)", errorClass: "refused" });
   });
 
+  it("answers text that no SQL is with 400, and SQL it may only not read with 422", async () => {
+    const post = async (sql: string) => {
+      const body = JSON.stringify({ jobId: "sql", sources: { t: { bucket: "output", key: "flat.parquet" } }, sql, output: { format: "json" } });
+      const response = await coordinator({}).fetch(new Request("http://coordinator/jobs", { method: "POST", body }));
+      return { status: response.status, ...((await response.json()) as { error: string; errorClass: string }) };
+    };
+    assert.deepEqual(await post("SELECT COUNT(*) FROM t WHERE a = 'x"), {
+      status: 400,
+      error: "plan job: invalid sql: unterminated string literal at 33",
+      errorClass: "bad_input",
+    });
+    assert.deepEqual(await post("SELECT [a] FROM t"), {
+      status: 422,
+      error: "plan job: sql is not supported by the planner: unexpected character at 7",
+      errorClass: "refused",
+    });
+  });
+
   it("takes a field that is null, or a count of 0, as left out", async () => {
     const unset = { maxNodes: 0, hashReducers: 0, targetGroupBytes: null, groupSpill: null, reducers: null, reducerInstance: null };
     const response = await coordinator({}).fetch(countJob("unset", unset));

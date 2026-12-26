@@ -191,7 +191,7 @@ A file of a few hundred bytes can claim billions of rows, which take minutes to 
 
 | Exit code | What went wrong | Try again? |
 |---|---|---|
-| 1 | The command, the query or a file is wrong: an option is misspelled, a column is unknown, a file is not Parquet, `--output` names something that is there | Not until you have fixed it |
+| 1 | The command, the query or a file is wrong: an option is misspelled, a column is unknown, a string in the query never ends, a file is not Parquet, `--output` names something that is there | Not until you have fixed it |
 | 2 | WCOL does not do this: SQL it does not run, a query that needs more than `--memory` or `--timeout` allow | Not as it is. Change the query or the limits |
 | 3 | Something outside WCOL failed: a server is away, the disk is full, the answer could not be printed, as when the pipe it goes to is closed (`wcol ... \| head`) | Yes, later |
 | 4 | WCOL is at fault. That includes a panic in a task or a read on the query's worker threads, which is caught and reported as `panicked: ...`. Please [report it](https://github.com/davidgtonge/wcol/issues) | No |
@@ -219,5 +219,6 @@ unknown column "Region"
 | `unknown column "…"` | Check the name. Case does not matter |
 | `FROM … is not a table in sources` | Call the table `hits`, or name it with `--table` or `--source` |
 | `sql is not supported by the planner: …` | WCOL [does not run this SQL](queries.md#write-this-instead). The rest of the message says which part |
+| `invalid sql: … at 29` | The query is not SQL: a quote or a `/*` comment that never ends, for example. The number is the byte of the query where it goes wrong, counted from 0 |
 | `the query took longer than --timeout …` | Raise `--timeout`, or ask for less |
 | `… over the host's budget of …` | Raise `--memory`, or lower `--threads` |

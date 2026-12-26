@@ -187,6 +187,7 @@ test('a failure says what kind it is', async () => {
   const cases = [
     [{ hits }, 'SELECT nope FROM hits', {}, 'WCOL_BAD_INPUT', /unknown column/],
     [{ hits }, 'SELECT FROM WHERE', {}, 'WCOL_REFUSED', /./],
+    [{ hits }, "SELECT COUNT(*) FROM hits WHERE URL = 'x", {}, 'WCOL_BAD_INPUT', /invalid sql: unterminated string literal at 38/],
     [{ t: 'none.parquet' }, 'SELECT 1 FROM t', {}, 'WCOL_BAD_INPUT', /^none\.parquet: /],
     [{ t: bad }, 'SELECT 1 FROM t', {}, 'WCOL_BAD_INPUT', /not a Parquet file/],
     [{ hits }, LONG, { memory: 1 * MIB }, 'WCOL_REFUSED', /limit is 1048576/],

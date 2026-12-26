@@ -93,6 +93,27 @@ it adds runner minutes, not waiting.
     and RDSEED from the host. So GitHub's AMD and Intel runners should count alike; the first CI
     runs confirm it.
 
+## When a total moves and the work has not
+
+What a change allocates can move a query's instruction total by up to about 0.4% on x86-64 while
+the engine does the same work. Measured on 2026-12-26 at main 420cca53: one unused allocation of
+12,600 bytes, held from the start of `native_bench`, moved Q4 by -0.46%, Q31 by +0.43%, Q8 by
++0.18%, Q9 by +0.13% and Q32 by +0.09%, and no other query by more than 0.06%. The difference
+was in glibc's `memset`, in steps of about 512 KiB, with at most tens of thousands of
+instructions in mimalloc. A planner change that allocated less moved Q4, Q8, Q9 and Q32 as far
+(PR 500).
+
+Inferred, not shown: the steps are tables asked for zeroed. mimalloc clears one again when it
+lands on memory the process used before, and not when the memory is fresh from the OS; an
+earlier allocation changes which it is. Also inferred: `Spill::put`, which moved by up to
+30,000 instructions in the same runs, moves with the random seed of its map's hash.
+
+To tell this from work, compare the two runs by function. Each run's `speed-gate` artifact
+holds `speed-gate-cachegrind/<query>.out`; run `cg_annotate --threshold=0 --auto=no` on the
+same query's file from both runs and compare the totals of each function. A difference that
+sits in `memset` and the `mi_` functions, with the engine's own functions unchanged, is the
+heap. A difference in a function of the engine is work.
+
 ## What it catches
 
 - **Spill:** more bytes or runs spilled, merged or read back.

@@ -3,9 +3,8 @@
 
 use wcol_parquet::Budgets;
 
-use crate::program::codec::{
-    push_var, read_u8, read_var, read_var_list, read_var_u32, LogicalWireError,
-};
+use crate::program::codec::{push_var, read_u8, read_var, read_var_list, read_var_u32};
+use crate::program::error::Malformed;
 
 /// How a CSV file's rows are written. A field may be in double quotes, a quote inside it doubled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +74,7 @@ impl CsvInput {
         }
     }
 
-    pub(super) fn decode(cur: &mut &[u8]) -> Result<Self, LogicalWireError> {
+    pub(super) fn decode(cur: &mut &[u8]) -> Result<Self, Malformed> {
         Ok(Self {
             source: super::read_source(cur)?,
             dialect: Dialect {

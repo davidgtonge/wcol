@@ -6,26 +6,14 @@
 
 use std::num::NonZeroU64;
 
+use super::error::{unknown, Malformed};
 use super::stream_program::{encode_catalog, PlanCursor};
 use super::types::{
     AggExpr, AggKind, Frame, KeyOrder, Pick, SortKey, SortTarget, Window, WindowFunction,
 };
 use wcol_aggregate::CountBound;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::error::{WcolError, WcolResult};
 use wcol_predicate::{CmpOp, Literal, Predicate};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogicalWireError {
-    BadVersion,
-    TrailingBytes,
-    UnexpectedEnd,
-    UnknownTag,
-    /// A value of a logical type that is none of its kind's, and which.
-    Invalid(&'static str),
-    /// ORs nested deeper than a program's may be.
-    TooDeep,
-}
 
 /// How deep a program's ORs may nest: an OR in a branch of one in a branch of another, and so
 /// on. The parser nests an expression's parentheses at most 64 deep, and an OR needs one more
@@ -44,11 +32,11 @@ pub fn push_u64(out: &mut Vec<u8>, value: u64) {
 /// the input is corrupt: it is rejected before anything is allocated for it.
 pub fn read_list<T>(
     cur: &mut &[u8],
-    mut item: impl FnMut(&mut &[u8]) -> Result<T, LogicalWireError>,
-) -> Result<Vec<T>, LogicalWireError> {
+    mut item: impl FnMut(&mut &[u8]) -> Result<T, Malformed>,
+) -> Result<Vec<T>, Malformed> {
     let count = read_u32(cur)? as usize;
     if count > cur.len() {
-        return Err(LogicalWireError::UnexpectedEnd);
+        return Err(Malformed::CutShort);
     }
     exact(count, || item(cur))
 }
@@ -64,10 +52,20 @@ pub fn exact<T, E>(count: usize, mut item: impl FnMut() -> Result<T, E>) -> Resu
     Ok(items)
 }
 
-pub fn read_u8(cur: &mut &[u8]) -> Result<u8, LogicalWireError> {
-    let (&byte, rest) = cur.split_first().ok_or(LogicalWireError::UnexpectedEnd)?;
+pub fn read_u8(cur: &mut &[u8]) -> Result<u8, Malformed> {
+    let (&byte, rest) = cur.split_first().ok_or(Malformed::CutShort)?;
     *cur = rest;
     Ok(byte)
+}
+
+/// The member of `all` at the place the next byte gives: its discriminant, in order. `what`
+/// names what they are.
+pub fn read_tag<T: Copy>(cur: &mut &[u8], all: &[T], what: &'static str) -> Result<T, Malformed> {
+    let tag = read_u8(cur)?;
+    match all.get(tag as usize) {
+        Some(&member) => Ok(member),
+        None => unknown(what, tag),
+    }
 }
 
 /// The next `N` bytes of `cur`, which moves past them; `None`, and `cur` as it was, if it holds
@@ -78,13 +76,13 @@ pub fn take<const N: usize>(cur: &mut &[u8]) -> Option<[u8; N]> {
     Some(*bytes)
 }
 
-pub fn read_u32(cur: &mut &[u8]) -> Result<u32, LogicalWireError> {
-    let bytes = take(cur).ok_or(LogicalWireError::UnexpectedEnd)?;
+pub fn read_u32(cur: &mut &[u8]) -> Result<u32, Malformed> {
+    let bytes = take(cur).ok_or(Malformed::CutShort)?;
     Ok(u32::from_le_bytes(bytes))
 }
 
-pub fn read_u64(cur: &mut &[u8]) -> Result<u64, LogicalWireError> {
-    let bytes = take(cur).ok_or(LogicalWireError::UnexpectedEnd)?;
+pub fn read_u64(cur: &mut &[u8]) -> Result<u64, Malformed> {
+    let bytes = take(cur).ok_or(Malformed::CutShort)?;
     Ok(u64::from_le_bytes(bytes))
 }
 
@@ -97,32 +95,32 @@ pub fn push_var(out: &mut Vec<u8>, mut value: u64) {
     out.push(value as u8);
 }
 
-pub fn read_var(cur: &mut &[u8]) -> Result<u64, LogicalWireError> {
+pub fn read_var(cur: &mut &[u8]) -> Result<u64, Malformed> {
     let mut value = 0u64;
     for shift in (0..64).step_by(7) {
-        let (&byte, rest) = cur.split_first().ok_or(LogicalWireError::UnexpectedEnd)?;
+        let (&byte, rest) = cur.split_first().ok_or(Malformed::CutShort)?;
         *cur = rest;
         value |= u64::from(byte & 0x7f) << shift;
         if byte < 0x80 {
             return Ok(value);
         }
     }
-    Err(LogicalWireError::UnknownTag)
+    Err(Malformed::Invalid("a number past 64 bits"))
 }
 
-pub fn read_var_u32(cur: &mut &[u8]) -> Result<u32, LogicalWireError> {
-    u32::try_from(read_var(cur)?).map_err(|_| LogicalWireError::UnknownTag)
+pub fn read_var_u32(cur: &mut &[u8]) -> Result<u32, Malformed> {
+    u32::try_from(read_var(cur)?).map_err(|_| Malformed::Invalid("a number past 32 bits"))
 }
 
 /// A varint count, then that many items.
 pub fn read_var_list<T>(
     cur: &mut &[u8],
-    mut item: impl FnMut(&mut &[u8]) -> Result<T, LogicalWireError>,
-) -> Result<Vec<T>, LogicalWireError> {
-    let count = usize::try_from(read_var(cur)?).map_err(|_| LogicalWireError::UnexpectedEnd)?;
+    mut item: impl FnMut(&mut &[u8]) -> Result<T, Malformed>,
+) -> Result<Vec<T>, Malformed> {
+    let count = usize::try_from(read_var(cur)?).map_err(|_| Malformed::CutShort)?;
     // Every item is at least one byte, so a count beyond the input is corrupt.
     if count > cur.len() {
-        return Err(LogicalWireError::UnexpectedEnd);
+        return Err(Malformed::CutShort);
     }
     exact(count, || item(cur))
 }
@@ -132,7 +130,7 @@ pub fn push_var_signed(out: &mut Vec<u8>, value: i64) {
     push_var(out, ((value << 1) ^ (value >> 63)) as u64);
 }
 
-pub fn read_var_signed(cur: &mut &[u8]) -> Result<i64, LogicalWireError> {
+pub fn read_var_signed(cur: &mut &[u8]) -> Result<i64, Malformed> {
     let raw = read_var(cur)?;
     Ok((raw >> 1) as i64 ^ -((raw & 1) as i64))
 }
@@ -142,13 +140,13 @@ pub fn push_str(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(text.as_bytes());
 }
 
-pub fn read_str(cur: &mut &[u8]) -> Result<String, LogicalWireError> {
+pub fn read_str(cur: &mut &[u8]) -> Result<String, Malformed> {
     let len = read_u32(cur)? as usize;
     if cur.len() < len {
-        return Err(LogicalWireError::UnexpectedEnd);
+        return Err(Malformed::CutShort);
     }
     let text = std::str::from_utf8(&cur[..len])
-        .map_err(|_| LogicalWireError::UnexpectedEnd)?
+        .map_err(|_| Malformed::Invalid("text that is not UTF-8"))?
         .to_string();
     *cur = &cur[len..];
     Ok(text)
@@ -171,17 +169,15 @@ pub fn encode_literal(literal: &Literal, out: &mut Vec<u8>) {
     }
 }
 
-pub fn decode_literal(cur: &mut &[u8]) -> Result<Literal, LogicalWireError> {
-    let tag = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)?;
-    *cur = &cur[1..];
-    Ok(match tag {
+pub fn decode_literal(cur: &mut &[u8]) -> Result<Literal, Malformed> {
+    Ok(match read_u8(cur)? {
         1 => {
-            let bytes = take(cur).ok_or(LogicalWireError::UnexpectedEnd)?;
+            let bytes = take(cur).ok_or(Malformed::CutShort)?;
             Literal::Int(i64::from_le_bytes(bytes))
         }
         2 => Literal::Float(read_u64(cur)?),
         3 => Literal::Text(read_str(cur)?),
-        _ => return Err(LogicalWireError::UnknownTag),
+        tag => return unknown("literal", tag),
     })
 }
 
@@ -196,17 +192,15 @@ pub fn encode_cmp(op: CmpOp, out: &mut Vec<u8>) {
     });
 }
 
-pub fn decode_cmp(cur: &mut &[u8]) -> Result<CmpOp, LogicalWireError> {
-    let tag = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)?;
-    *cur = &cur[1..];
-    Ok(match tag {
+pub fn decode_cmp(cur: &mut &[u8]) -> Result<CmpOp, Malformed> {
+    Ok(match read_u8(cur)? {
         1 => CmpOp::Eq,
         2 => CmpOp::NotEq,
         3 => CmpOp::Lt,
         4 => CmpOp::LtEq,
         5 => CmpOp::Gt,
         6 => CmpOp::GtEq,
-        _ => return Err(LogicalWireError::UnknownTag),
+        tag => return unknown("comparison", tag),
     })
 }
 
@@ -267,14 +261,13 @@ pub fn encode_predicate(predicate: &Predicate, out: &mut Vec<u8>) {
     }
 }
 
-pub fn decode_predicate(cur: &mut &[u8]) -> Result<Predicate, LogicalWireError> {
+pub fn decode_predicate(cur: &mut &[u8]) -> Result<Predicate, Malformed> {
     decode_nested(cur, MAX_OR_DEPTH)
 }
 
 /// A predicate whose ORs nest at most `depth` deep.
-fn decode_nested(cur: &mut &[u8], depth: usize) -> Result<Predicate, LogicalWireError> {
-    let tag = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)?;
-    *cur = &cur[1..];
+fn decode_nested(cur: &mut &[u8], depth: usize) -> Result<Predicate, Malformed> {
+    let tag = read_u8(cur)?;
     Ok(match tag {
         1 => Predicate::Compare {
             column: read_u32(cur)?,
@@ -285,8 +278,7 @@ fn decode_nested(cur: &mut &[u8], depth: usize) -> Result<Predicate, LogicalWire
         4 | 8 => {
             let column = read_u32(cur)?;
             let pattern = read_str(cur)?;
-            let negated = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)? != 0;
-            *cur = &cur[1..];
+            let negated = read_u8(cur)? != 0;
             match tag {
                 4 => Predicate::Like {
                     column,
@@ -302,8 +294,7 @@ fn decode_nested(cur: &mut &[u8], depth: usize) -> Result<Predicate, LogicalWire
         }
         5 => {
             let column = read_u32(cur)?;
-            let negated = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)? != 0;
-            *cur = &cur[1..];
+            let negated = read_u8(cur)? != 0;
             let values = read_list(cur, decode_literal)?;
             Predicate::In {
                 column,
@@ -313,16 +304,15 @@ fn decode_nested(cur: &mut &[u8], depth: usize) -> Result<Predicate, LogicalWire
         }
         6 => {
             let column = read_u32(cur)?;
-            let negated = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)? != 0;
-            *cur = &cur[1..];
+            let negated = read_u8(cur)? != 0;
             Predicate::IsNull { column, negated }
         }
         7 => {
-            let depth = depth.checked_sub(1).ok_or(LogicalWireError::TooDeep)?;
+            let depth = depth.checked_sub(1).ok_or(Malformed::TooDeep)?;
             let branch = |cur: &mut &[u8]| read_list(cur, |cur| decode_nested(cur, depth));
             Predicate::Or(read_list(cur, branch)?)
         }
-        _ => return Err(LogicalWireError::UnknownTag),
+        tag => return unknown("predicate", tag),
     })
 }
 
@@ -341,10 +331,8 @@ pub fn encode_agg_kind(kind: AggKind, out: &mut Vec<u8>) {
     });
 }
 
-pub fn decode_agg_kind(cur: &mut &[u8]) -> Result<AggKind, LogicalWireError> {
-    let tag = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)?;
-    *cur = &cur[1..];
-    Ok(match tag {
+pub fn decode_agg_kind(cur: &mut &[u8]) -> Result<AggKind, Malformed> {
+    Ok(match read_u8(cur)? {
         1 => AggKind::CountStar,
         2 => AggKind::Count,
         3 => AggKind::Sum,
@@ -355,7 +343,7 @@ pub fn decode_agg_kind(cur: &mut &[u8]) -> Result<AggKind, LogicalWireError> {
         8 => AggKind::ApproxDistinct,
         9 => AggKind::VarPop,
         10 => AggKind::VarSamp,
-        _ => return Err(LogicalWireError::UnknownTag),
+        tag => return unknown("aggregate", tag),
     })
 }
 
@@ -368,17 +356,15 @@ pub fn encode_agg(agg: &AggExpr, out: &mut Vec<u8>) {
     out.push(agg.offset as u8);
 }
 
-pub fn decode_agg(cur: &mut &[u8]) -> Result<AggExpr, LogicalWireError> {
+pub fn decode_agg(cur: &mut &[u8]) -> Result<AggExpr, Malformed> {
     let kind = decode_agg_kind(cur)?;
-    let has_column = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)? != 0;
-    *cur = &cur[1..];
+    let has_column = read_u8(cur)? != 0;
     let column = if has_column {
         Some(read_u32(cur)?)
     } else {
         None
     };
-    let offset = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)? as i8;
-    *cur = &cur[1..];
+    let offset = read_u8(cur)? as i8;
     Ok(AggExpr {
         kind,
         column,
@@ -401,18 +387,14 @@ pub fn encode_sort_key(key: &SortKey, out: &mut Vec<u8>) {
     out.push(u8::from(key.order.nulls_first));
 }
 
-pub fn decode_sort_key(cur: &mut &[u8]) -> Result<SortKey, LogicalWireError> {
-    let tag = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)?;
-    *cur = &cur[1..];
-    let target = match tag {
+pub fn decode_sort_key(cur: &mut &[u8]) -> Result<SortKey, Malformed> {
+    let target = match read_u8(cur)? {
         1 => SortTarget::Column(read_u32(cur)?),
         2 => SortTarget::Aggregate(read_u32(cur)?),
-        _ => return Err(LogicalWireError::UnknownTag),
+        tag => return unknown("sort key", tag),
     };
-    let descending = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)? != 0;
-    *cur = &cur[1..];
-    let nulls_first = *cur.first().ok_or(LogicalWireError::UnexpectedEnd)? != 0;
-    *cur = &cur[1..];
+    let descending = read_u8(cur)? != 0;
+    let nulls_first = read_u8(cur)? != 0;
     Ok(SortKey {
         target,
         order: KeyOrder {
@@ -493,11 +475,11 @@ fn encode_frame(frame: Frame, out: &mut Vec<u8>) {
     }
 }
 
-fn decode_frame(cur: &mut &[u8]) -> Result<Frame, LogicalWireError> {
+fn decode_frame(cur: &mut &[u8]) -> Result<Frame, Malformed> {
     match read_u8(cur)? {
         2 => Ok(Frame::Peers),
         4 => {
-            let mut bound = || -> Result<_, LogicalWireError> {
+            let mut bound = || -> Result<_, Malformed> {
                 let bounded = read_u8(cur)? != 0;
                 Ok(Some(read_u64(cur)? as i64).filter(|_| bounded))
             };
@@ -506,11 +488,11 @@ fn decode_frame(cur: &mut &[u8]) -> Result<Frame, LogicalWireError> {
                 end: bound()?,
             })
         }
-        _ => Err(LogicalWireError::UnknownTag),
+        tag => unknown("window frame", tag),
     }
 }
 
-pub fn decode_window(cur: &mut &[u8]) -> Result<Window, LogicalWireError> {
+pub fn decode_window(cur: &mut &[u8]) -> Result<Window, Malformed> {
     let column = read_u32(cur)?;
     let function = match read_u8(cur)? {
         1 => WindowFunction::RowNumber,
@@ -519,7 +501,8 @@ pub fn decode_window(cur: &mut &[u8]) -> Result<Window, LogicalWireError> {
         7 => WindowFunction::PercentRank,
         8 => WindowFunction::CumeDist,
         9 => WindowFunction::Ntile {
-            buckets: NonZeroU64::new(read_u64(cur)?).ok_or(LogicalWireError::UnknownTag)?,
+            buckets: NonZeroU64::new(read_u64(cur)?)
+                .ok_or(Malformed::Invalid("NTILE of no buckets"))?,
         },
         4 => {
             let kind = decode_agg_kind(cur)?;
@@ -546,11 +529,11 @@ pub fn decode_window(cur: &mut &[u8]) -> Result<Window, LogicalWireError> {
                 2 => Pick::Last,
                 3 => Pick::Least,
                 4 => Pick::Greatest,
-                _ => return Err(LogicalWireError::UnknownTag),
+                tag => return unknown("row of a window's frame", tag),
             },
             frame: decode_frame(cur)?,
         },
-        _ => return Err(LogicalWireError::UnknownTag),
+        tag => return unknown("window function", tag),
     };
     Ok(Window {
         column,
@@ -571,7 +554,7 @@ pub fn encode_literal_list(values: &[Literal], out: &mut Vec<u8>) {
     }
 }
 
-pub fn decode_literal_list(cur: &mut &[u8]) -> Result<Vec<Literal>, LogicalWireError> {
+pub fn decode_literal_list(cur: &mut &[u8]) -> Result<Vec<Literal>, Malformed> {
     read_list(cur, decode_literal)
 }
 
@@ -597,20 +580,26 @@ pub fn encode_schema_inputs(
     out.extend_from_slice(&encoded_aggs);
 }
 
+/// A catalog, the columns grouped by and the aggregates.
+pub type SchemaInputs = (Vec<CatalogColumn>, Vec<u32>, Vec<AggExpr>);
+
 /// The schema inputs [`encode_schema_inputs`] wrote.
-pub fn decode_schema_inputs(
-    cur: &mut PlanCursor<'_>,
-) -> WcolResult<(Vec<CatalogColumn>, Vec<u32>, Vec<AggExpr>)> {
+pub fn decode_schema_inputs(cur: &mut PlanCursor<'_>) -> Result<SchemaInputs, Malformed> {
     let catalog = cur.catalog()?;
     let group_by = cur.list(PlanCursor::u32)?;
-    let agg_bytes = cur.u32()? as usize;
-    let mut agg_cur = cur.bytes(agg_bytes)?;
-    let aggregates = read_list(&mut agg_cur, decode_agg)
-        .map_err(|err| WcolError::from(format!("aggregate: {err:?}")))?;
-    if !agg_cur.is_empty() {
-        return Err(WcolError::from("trailing bytes in aggregates"));
-    }
+    let aggregates = decode_aggregates(cur)?;
     Ok((catalog, group_by, aggregates))
+}
+
+/// Aggregates led by the bytes they take.
+pub fn decode_aggregates(cur: &mut PlanCursor<'_>) -> Result<Vec<AggExpr>, Malformed> {
+    let len = cur.u32()? as usize;
+    let mut cur = cur.bytes(len)?;
+    let aggregates = read_list(&mut cur, decode_agg)?;
+    if !cur.is_empty() {
+        return Err(Malformed::Invalid("trailing bytes in aggregates"));
+    }
+    Ok(aggregates)
 }
 
 /// A HAVING's count bound, or none: a reducer's and a merging finaliser's.
@@ -631,7 +620,7 @@ pub fn encode_count_bound(out: &mut Vec<u8>, having: Option<CountBound>) {
 }
 
 /// The count bound [`encode_count_bound`] wrote.
-pub fn decode_count_bound(cur: &mut PlanCursor<'_>) -> WcolResult<Option<CountBound>> {
+pub fn decode_count_bound(cur: &mut PlanCursor<'_>) -> Result<Option<CountBound>, Malformed> {
     Ok(match cur.u8()? {
         0 => None,
         1 => Some(CountBound {
@@ -639,7 +628,7 @@ pub fn decode_count_bound(cur: &mut PlanCursor<'_>) -> WcolResult<Option<CountBo
             min: cur.u64()?,
             max: cur.u64()?,
         }),
-        tag => return Err(WcolError::from(format!("count bound tag {tag}"))),
+        tag => return unknown("count bound", tag),
     })
 }
 

@@ -2,6 +2,7 @@
 //! from which input, in output order. The planner encodes it; the page-copy task
 //! (`crate::tasks::page_copy`) decodes and runs it.
 
+use crate::program::error::{Malformed, ProgramKind};
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_PAGE_COMPACT};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
@@ -63,9 +64,16 @@ pub fn encode_page_copy(program: &PageCopyProgram) -> WcolResult<Vec<u8>> {
 
 /// The program after its opcode, checked as [`encode_page_copy`] checks it.
 pub fn decode_page_copy(cur: &mut PlanCursor<'_>) -> WcolResult<PageCopyProgram> {
+    let program = read_program(cur).map_err(|why| ProgramKind::PageCopy.malformed(why))?;
+    check(&program)?;
+    Ok(program)
+}
+
+fn read_program(cur: &mut PlanCursor<'_>) -> Result<PageCopyProgram, Malformed> {
     let inputs = cur.u32()? as usize;
     let columns = cur.catalog()?;
-    let codec = (Codec::from_code(cur.u32()? as i32)).ok_or("a page copy's codec is unknown")?;
+    let codec =
+        Codec::from_code(cur.u32()? as i32).ok_or(Malformed::Invalid("codec is unknown"))?;
     let row_groups = cur.list(|cur| {
         let input = cur.u16()?;
         let rows = cur.i64()?;
@@ -78,24 +86,20 @@ pub fn decode_page_copy(cur: &mut PlanCursor<'_>) -> WcolResult<PageCopyProgram>
                     uncompressed: cur.u64()?,
                 })
             })
-            .collect::<WcolResult<_>>()?;
+            .collect::<Result<_, _>>()?;
         Ok(CopiedRowGroup {
             input,
             rows,
             chunks,
         })
     })?;
-    if !cur.exhausted() {
-        return Err(WcolError::from("trailing bytes after the page copy"));
-    }
-    let program = PageCopyProgram {
+    cur.end()?;
+    Ok(PageCopyProgram {
         inputs,
         columns,
         codec,
         row_groups,
-    };
-    check(&program)?;
-    Ok(program)
+    })
 }
 
 /// What the copy relies on: inputs the host can open, a schema, and row groups that each name
@@ -131,7 +135,8 @@ fn check(program: &PageCopyProgram) -> WcolResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::stream_program::PROGRAM_TAG;
+    use crate::program::error::tests::assert_refuses_damage;
+    use crate::program::stream_program::{plan_operator, PROGRAM_TAG};
     use wcol_data::catalog::ColumnKind;
 
     fn program(inputs: usize, input: u16) -> PageCopyProgram {
@@ -168,6 +173,9 @@ mod tests {
         assert_eq!(&wire[..6], &[PROGRAM_TAG, 1, 0, 0, 0, OP_PAGE_COMPACT]);
         let decoded = decode_page_copy(&mut PlanCursor::new(&wire[6..])).unwrap();
         assert_eq!(decoded, program);
+        assert_refuses_damage("page copy", &wire, |bytes| {
+            decode_page_copy(&mut plan_operator(bytes)?.1)
+        });
     }
 
     #[test]

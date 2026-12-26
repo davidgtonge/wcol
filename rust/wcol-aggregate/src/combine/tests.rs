@@ -608,7 +608,7 @@ fn every_combiner_sends_a_group_to_the_same_partition() {
 }
 
 /// A caller's mistake in a batch is an error, never a panic: ids for fewer keys than it
-/// gives, or key offsets that go backwards.
+/// gives, key offsets that go backwards, or ones that end past the keys' bytes.
 #[test]
 fn a_batch_with_too_few_ids_or_offsets_out_of_order_is_refused() {
     let input = rows(5, 10, 10);
@@ -624,6 +624,12 @@ fn a_batch_with_too_few_ids_or_offsets_out_of_order_is_refused() {
     assert_eq!(
         c.group_ids(&backwards, batch.keys, batch.hashes, &mut [0; 10]),
         Err(CombineError::Internal("key offsets out of order"))
+    );
+    // Each key as long as it was, so only the bytes they end past tell them from keys.
+    let past: Vec<u32> = batch.key_offsets.iter().map(|at| at + 1).collect();
+    assert_eq!(
+        c.group_ids(&past, batch.keys, batch.hashes, &mut [0; 10]),
+        Err(CombineError::Internal("key offsets past the keys' bytes"))
     );
     assert!(c.is_empty());
     assert_eq!(add(&mut c, &input, 0..10), Ok(10));

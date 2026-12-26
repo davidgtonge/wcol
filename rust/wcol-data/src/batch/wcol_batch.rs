@@ -355,6 +355,11 @@ pub enum WcolColumn<'a> {
         values: FloatValues<'a>,
         nulls: &'a [u8],
     },
+    /// Row `r`, where present, is entry `ids[r]` of `dictionary`: a present row's id is below
+    /// the dictionary's length, and a NULL row's means nothing. Whoever makes one keeps that: a
+    /// Parquet scan checks every id it decodes against the chunk's one dictionary, and fails
+    /// with the file's error before it lends a batch; a column derived from one has an entry
+    /// for each of its input's. So a reader that finds no entry has found a bug, not bad input.
     DictId {
         column: u32,
         ids: &'a [u32],

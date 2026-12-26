@@ -346,6 +346,11 @@ impl Combiner {
     /// groups are inserted with every state empty. Returns how many leading keys have
     /// ids: fewer than all when the table is full, and the caller then updates those rows, flushes
     /// and asks again for the rest. Ids stay a group's until the next flush.
+    ///
+    /// Offsets that are no keys' are `Internal` or `KeyTooLong`, never a panic: ones that go
+    /// backwards, give a key another length than the schema packs or holds, or end past `keys`.
+    /// Offsets that pass those checks and are still not the keys' cannot be told from keys: they
+    /// group other bytes, a wrong answer.
     pub fn group_ids(
         &mut self,
         key_offsets: &[u32],
@@ -357,6 +362,13 @@ impl Combiner {
             return Err(CombineError::Flushing);
         }
         self.check_keys(key_offsets)?;
+        // The offsets do not go backwards, so the last bounds them all.
+        if key_offsets
+            .last()
+            .is_some_and(|&end| end as usize > keys.len())
+        {
+            return Err(CombineError::Internal("key offsets past the keys' bytes"));
+        }
         let n = key_offsets.len().saturating_sub(1);
         if hashes.len() < n {
             return Err(CombineError::Internal("a hash for each key"));

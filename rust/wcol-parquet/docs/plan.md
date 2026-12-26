@@ -52,7 +52,8 @@ Measured or read from the code (file references are under `rust/wcol-engine/src/
    expresses I/O as actions.
 2. **Sans-I/O.** `step(&mut Scanner, Event) -> Action<'_>`. The host performs reads into
    buffers the scanner lends it and reports completions by operation id. Stale and duplicate
-   completions are ignored, and a failed read is terminal.
+   completions are ignored. A read that fails is the host's to report: it ends the task with
+   the read's own error, and the scanner is told nothing.
 3. **Bounded, exactly sized memory.**
    - One budget for the whole scan, not one per column.
    - `Scanner::bytes_for(&Config)` equals what `new` allocates, and allocation is fallible.
@@ -84,7 +85,7 @@ Measured or read from the code (file references are under `rust/wcol-engine/src/
 | `column.rs` | state | One column chunk: dictionary, then data pages. Fills exactly `n` rows of values and nulls (or ids) into an output column, across page boundaries. |
 | `schedule.rs` | kernel | Which byte ranges to read next, for the planned columns and row groups, within the read window and memory budget. |
 | `lib.rs`, `scanner.rs`, `budget.rs`, `alloc.rs` | state | `Config`, `Action`/`Event` and `Batch` (`lib.rs`); `Scanner` and `step`, which owns every buffer (`scanner.rs`); `bytes_for` and the budgets sized from the footer (`budget.rs`); the buffers' allocation (`alloc.rs`). |
-| `tests/sim.rs` | test | Simulated host: fragmented, reordered, stale and failed reads; differential checks. |
+| `tests/sim.rs` | test | Simulated host: fragmented, reordered and stale reads; differential checks. |
 
 **Output.** A batch is columns in scanner-owned buffers: values, null flags, and dictionary ids
 with a borrowed dictionary. They are lent to the caller until the next `step`. Every column

@@ -387,7 +387,7 @@ fn corrupt_statistics() {
     let name = "parquet-testing/corrupt_stats.parquet";
     let groups = "SELECT A, COUNT(*) FROM t GROUP BY A";
     let group = json!([["2021-01-01 12:00:00", 5]]);
-    let refusals = ["NotBuilt(Zstd)", "DictionaryTooLarge"];
+    let refusals = ["compressed with ZSTD", "the dictionary needs"];
     assert_rows_or_refused(name, groups, group, &refusals);
 }
 
@@ -533,13 +533,13 @@ fn rle_booleans() {
         ["abc", 5, 2, 1]
     ]);
     assert_rows(name, sql, &[1, 1024], expected);
-    // GZIP (codec 2) is a WCOL feature that a build may leave out (`NotBuilt(Gzip)`); with it,
-    // WCOL refuses this file's one page as malformed today.
+    // GZIP (codec 2) is a WCOL feature that a build may leave out; with it, WCOL
+    // refuses this file's one page as malformed today.
     let name = "parquet-testing/rle_boolean_encoding.parquet";
     let sql = "SELECT datatype_boolean, COUNT(*) FROM t GROUP BY datatype_boolean \
                ORDER BY datatype_boolean";
     let expected = json!([[0, 26], [1, 36], [null, 6]]);
-    let refusals = ["NotBuilt(Gzip)", "Malformed(Header)"];
+    let refusals = ["compressed with gzip", "its header is damaged"];
     assert_rows_or_refused(name, sql, expected, &refusals);
 }
 

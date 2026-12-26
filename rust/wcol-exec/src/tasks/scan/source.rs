@@ -9,9 +9,8 @@ use std::collections::VecDeque;
 use std::mem::size_of;
 use std::ops::Range;
 
-use wcol_parquet::column::ColumnError;
 use wcol_parquet::schedule::Op;
-use wcol_parquet::{footer_budgets, reservation, Action, Budgets, Error, Event, Scanner};
+use wcol_parquet::{footer_budgets, reservation, Action, Budgets, Event, Scanner};
 
 use super::claims::{more, Claims, More};
 use super::scan_memory::ScanMemory;
@@ -19,10 +18,10 @@ use super::scan_memory::ScanMemory;
 use crate::program::row_id::row_position;
 use crate::tasks::scan::program::absent::{self, ABSENT_SOURCE};
 use crate::tasks::scan::program::scanner::{
-    error_class, scan_config, source_offset, Dictionaries, RowGroupAt,
+    describe, scan_config, source_offset, Dictionaries, RowGroupAt,
 };
 use crate::transport::spill::Grant;
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::WcolResult;
 use wcol_data::{WcolBatch, WcolColumn};
 use wcol_predicate::Predicate;
 
@@ -137,14 +136,9 @@ impl ParquetScan {
         RowGroups { groups, scan }: &RowGroups,
         dictionaries: Dictionaries,
     ) -> WcolResult<Self> {
-        let (source, catalog) = (&program.source, &program.catalog);
+        let source = &program.source;
         let batch_rows = program.batch_rows as usize;
         let footer = program.footer()?;
-        let names: Vec<String> = footer
-            .columns
-            .iter()
-            .map(|&id| catalog[id as usize].name.clone())
-            .collect();
         let config = scan_config(scan, footer.columns.len(), batch_rows);
         let (ready, claims) = if source.claim_units.is_empty() {
             ((0..footer.row_groups.len()).collect(), None)
@@ -159,7 +153,7 @@ impl ParquetScan {
         });
         let reserved = ScanMemory {
             reserved: reservation(&footer.footer, &config)
-                .map_err(|error| describe(error, &names, &footer.row_groups))?,
+                .map_err(|error| footer.describe(error))?,
             dictionary_copy_reserved: dictionaries
                 .copy_bytes(&footer.footer, config.dictionary_bytes),
             row_ids_reserved: row_ids.as_ref().map_or(0, |ids| {
@@ -169,8 +163,7 @@ impl ParquetScan {
         };
         let skipping = Skipping::new(groups, &footer.columns, config.queued_row_groups);
         let all: Vec<usize> = (0..footer.columns.len()).collect();
-        let bound = footer_budgets(&footer.footer, &all)
-            .map_err(|error| describe(error, &names, &footer.row_groups))?;
+        let bound = footer_budgets(&footer.footer, &all).map_err(|error| footer.describe(error))?;
         let copy =
             dictionaries.copy_bytes(&footer.footer, 1) - dictionaries.copy_bytes(&footer.footer, 0);
         let now = Budgets {
@@ -179,6 +172,7 @@ impl ParquetScan {
             string_bytes: config.string_bytes,
         };
         let room = ScannerRoom::new(now, bound, copy);
+        let names = footer.names();
         let scanner = Scanner::new(footer.footer, config)
             .map_err(|error| describe(error, &names, &footer.row_groups))?;
         Ok(Self {
@@ -514,41 +508,6 @@ fn rows_named(mut ids: Vec<i64>, row_groups: &[RowGroupAt]) -> Vec<Vec<u64>> {
         }
     }
     rows
-}
-
-/// A scan error naming the column, by its catalog name, and the row group in the file; classed
-/// at the crate boundary.
-fn describe(error: Error, names: &[String], row_groups: &[RowGroupAt]) -> WcolError {
-    let class = error_class(error);
-    let column = |k: usize| names.get(k).map_or("?", String::as_str);
-    let row_group = |g: usize| row_groups.get(g).map_or(-1, |at| i64::from(at.row_group));
-    let message = match error {
-        Error::Column(ColumnError {
-            column: k,
-            row_group: g,
-            problem,
-        }) => format!(
-            "scanner: column {} in row group {}: {problem:?}",
-            column(k),
-            row_group(g)
-        ),
-        Error::Unsupported {
-            column: k,
-            row_group: Some(g),
-            why,
-        } => format!(
-            "the scanner cannot scan column {} in row group {}: {why:?}",
-            column(k),
-            row_group(g)
-        ),
-        Error::Unsupported {
-            column: k,
-            row_group: None,
-            why,
-        } => format!("the scanner cannot scan column {}: {why:?}", column(k)),
-        other => format!("scanner: {other:?}"),
-    };
-    WcolError::new(class, message)
 }
 
 mod lending;

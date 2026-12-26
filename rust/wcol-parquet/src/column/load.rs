@@ -55,13 +55,14 @@ impl ChunkReader {
         left: usize,
         cx: &mut Context<'_>,
     ) -> Result<(), Problem> {
+        let start = self.next - held as u64;
+        self.page = start;
         let room = &mut cx.header[held..];
         let n = bytes.len().min(room.len());
         room[..n].copy_from_slice(&bytes[..n]);
         let gathered = held + n;
         match page::header(&cx.header[..gathered], self.column)? {
             Some((header, len)) => {
-                let start = self.next - held as u64;
                 if let (Kind::Dictionary { entries }, 0) = (header.kind, start) {
                     cx.dictionaries.room_for(entries, header.size)?;
                 }

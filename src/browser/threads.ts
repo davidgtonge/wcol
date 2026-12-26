@@ -7,7 +7,7 @@
 import { COORDINATOR_SLOT } from "../runtime/execution-graph.ts";
 import type { GraphRemote } from "../runtime/coordinator/run-graph.ts";
 import { errorReceipt, receiptError, WcolError } from "../runtime/error-class.ts";
-import { connect, copiedBytes, givenBytes, moved, type Caller, type Port } from "./calls.ts";
+import { connect, copiedBytes, fromThread, givenBytes, moved, type Caller, type Port } from "./calls.ts";
 import type { ThreadMethods } from "./thread.ts";
 
 /** What a graph's threads ask of the query worker. */
@@ -122,7 +122,7 @@ export async function startThreads(count: number, module: WebAssembly.Module, op
       if (output.kind === "stream") {
         // Without it the finalizer would wait for ever.
         if (!body) throw new WcolError("bug", `task ${taskId} came from its thread without the stream it writes`);
-        output.attach(body);
+        output.attach(fromThread(body));
       }
       return {
         accept: async () => {

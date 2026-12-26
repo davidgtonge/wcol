@@ -18,6 +18,30 @@ enum Command {
     Memory,
 }
 
+/// What a host asks of a resident graph, as it numbers them (`wcs_sp_command`'s `kind`):
+/// TypeScript's `RESIDENT_COMMAND`, which `tests/ffi-mirrors.test.ts` holds to these.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    /// The most it may hold, set before any row loads.
+    MemoryLimit = 0,
+    Normalize = 1,
+    Round = 2,
+    Memory = 3,
+}
+
+impl Ask {
+    fn of(kind: u32) -> Option<Self> {
+        [
+            Self::MemoryLimit,
+            Self::Normalize,
+            Self::Round,
+            Self::Memory,
+        ]
+        .into_iter()
+        .find(|ask| *ask as u32 == kind)
+    }
+}
+
 pub struct ResidentExec {
     kernel: KMeansKernel,
     data: Data,
@@ -152,32 +176,38 @@ impl ResidentExec {
 
     /// Commands are queued by RPC; the existing graph pump executes them on its next step.
     pub fn command(&mut self, kind: u32, bytes: &[u8]) -> WcolResult<()> {
-        if kind == 0 {
-            if !self.loading() || self.load_peak != 0 || bytes.len() != 8 {
-                return Err("resident memory limit must be configured before loading".into());
-            }
-            let limit = u64::from_le_bytes(bytes.try_into().unwrap());
-            let limit = usize::try_from(limit).map_err(|_| "resident memory limit out of range")?;
-            if limit == 0 {
-                return Err(WcolError::new(
-                    ErrorClass::BadInput,
-                    "resident memory limit must be positive",
-                ));
-            }
-            self.memory_limit = limit;
-            return Ok(());
+        let ask = Ask::of(kind);
+        if ask == Some(Ask::MemoryLimit) {
+            return self.limit_memory(bytes);
         }
         if !self.ready() {
             return Err("resident graph is not ready for a command".into());
         }
-        let command = match (kind, &self.data) {
-            (1, Data::Loaded(_)) => Command::Normalize(bytes.to_vec()),
-            (2, Data::Normalized(_)) => Command::Round(bytes.to_vec()),
-            (3, _) if bytes.is_empty() => Command::Memory,
+        let command = match (ask, &self.data) {
+            (Some(Ask::Normalize), Data::Loaded(_)) => Command::Normalize(bytes.to_vec()),
+            (Some(Ask::Round), Data::Normalized(_)) => Command::Round(bytes.to_vec()),
+            (Some(Ask::Memory), _) if bytes.is_empty() => Command::Memory,
             _ => return Err("invalid resident command or phase".into()),
         };
         self.response.clear();
         self.pending = Some(command);
+        Ok(())
+    }
+
+    /// Hold at most the `u64` of `bytes`: asked before any row loads.
+    fn limit_memory(&mut self, bytes: &[u8]) -> WcolResult<()> {
+        if !self.loading() || self.load_peak != 0 || bytes.len() != 8 {
+            return Err("resident memory limit must be configured before loading".into());
+        }
+        let limit = u64::from_le_bytes(bytes.try_into().unwrap());
+        let limit = usize::try_from(limit).map_err(|_| "resident memory limit out of range")?;
+        if limit == 0 {
+            return Err(WcolError::new(
+                ErrorClass::BadInput,
+                "resident memory limit must be positive",
+            ));
+        }
+        self.memory_limit = limit;
         Ok(())
     }
 
@@ -357,6 +387,12 @@ mod tests {
         exec.command(0, &1024u64.to_le_bytes()).unwrap();
         exec.finish_load().unwrap();
         assert!(exec.command(0, &2048u64.to_le_bytes()).is_err());
+        let unknown = exec.command(9, &[]).unwrap_err();
+        let invalid = "invalid resident command or phase";
+        assert_eq!(
+            (unknown.class(), unknown.as_str()),
+            (ErrorClass::Bug, invalid)
+        );
         exec.command(3, &[]).unwrap();
         exec.poll_command().unwrap();
         assert_eq!(&exec.response()[..4], b"WRM1");

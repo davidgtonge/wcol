@@ -140,7 +140,7 @@ test("an edge its sender's thread cut fails its task with a failure that only fo
   for (const port of [port1, port2, between.port2]) port.start();
   try {
     await thread("connect", { ports: [null, between.port1] }, [between.port1]);
-    await thread("begin", { module: await coordinatorModule(), rowMemoryBytes: MIB });
+    await thread("begin", { module: await coordinatorModule(), memory: { rowMemoryBytes: MIB, budgetShare: 1 } });
     const { id: taskId, slot, kind, program } = planned.root;
     await thread("prepare", { task: { taskId, slot, kind, program }, inputs: 2, output: { kind: "sink" } });
     // As a scan here whose write met a pipe its consumer had closed: `createScanEdges` then cuts

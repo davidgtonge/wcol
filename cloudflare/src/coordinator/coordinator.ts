@@ -1,23 +1,16 @@
 import { DurableObject } from "cloudflare:workers";
 import type { R2Env } from "../r2.ts";
+import { badRequest, json } from "../http.ts";
 import { createRouter } from "../router.ts";
 import { liveSnapshot } from "./live-status.ts";
 import { graphJobStatus, isGraphJob, recoverGraphJob, submitGraphJob } from "./submit.ts";
-import { boundStorage, type GraphJobEnv, type JobStore, type LiveAttempt } from "./record.ts";
+import { boundStorage, type JobStore, type LiveAttempt, type Liveness } from "./context.ts";
+import type { GraphJobEnv } from "./env.ts";
 import { jobLimits, parseJobRequest } from "./job-request.ts";
 import { jobSettings } from "./settings.ts";
-import { type Liveness, noteBeat } from "./renewal.ts";
+import { noteBeat } from "./renewal.ts";
 import { createCoordinatorWasm, objectWasm } from "../wasm.ts";
 import { attemptKey, nextUnit, type WorkQueues } from "../../../src/runtime/coordinator/unit-claims.ts";
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
-}
-
-export { readJobRecord } from "./record.ts";
 
 export type ShardCoordinatorEnv = R2Env &
   GraphJobEnv & {
@@ -48,21 +41,21 @@ export class WcolCoordinator extends DurableObject<ShardCoordinatorEnv> {
     const ctx = this.router;
     ctx.post("/jobs", async (request) => {
       const parsed = parseJobRequest(await request.text(), jobLimits(this.env));
-      if (parsed.kind === "invalid") return json({ error: parsed.error, errorClass: "bad_input" }, 400);
+      if (parsed.kind === "invalid") return badRequest(parsed.error);
       return submitGraphJob(this.context(), parsed.request);
     });
     ctx.get("/jobs", async (_request, url) => {
       const jobId = url.searchParams.get("jobId");
-      if (!jobId) return json({ error: "jobId required" }, 400);
+      if (!jobId) return badRequest("jobId required");
       const jobCtx = this.context();
-      if (!(await isGraphJob(jobCtx, jobId))) return json({ error: "unknown job" }, 404);
+      if (!(await isGraphJob(jobCtx, jobId))) return badRequest("unknown job", 404);
       return json(await graphJobStatus(jobCtx, jobId));
     });
     ctx.get("/jobs/live", async (_request, url) => {
       const jobId = url.searchParams.get("jobId");
-      if (!jobId) return json({ error: "jobId required" }, 400);
+      if (!jobId) return badRequest("jobId required");
       const status = await liveSnapshot(this.context(), jobId, Date.now());
-      return status ? json(status) : json({ error: "unknown job" }, 404);
+      return status ? json(status) : badRequest("unknown job", 404);
     });
   }
 

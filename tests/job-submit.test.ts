@@ -5,7 +5,8 @@ import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 import { WcolCoordinator } from "../cloudflare/src/coordinator/coordinator.ts";
 import { jobLimits, parseJobRequest } from "../cloudflare/src/coordinator/job-request.ts";
-import { jobKey, type GraphJobContext, type GraphJobRecord } from "../cloudflare/src/coordinator/record.ts";
+import type { GraphJobContext } from "../cloudflare/src/coordinator/context.ts";
+import { jobKey, type GraphJobRecord } from "../cloudflare/src/coordinator/record.ts";
 import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
 import { submitGraphJob } from "../cloudflare/src/coordinator/submit.ts";
 import { createCoordinatorWasm, installCoordinatorWasm, objectWasm } from "../cloudflare/src/wasm.ts";
@@ -52,11 +53,25 @@ function bucket(failPut: (key: string) => boolean | Promise<boolean> = () => fal
   };
 }
 
-/**
- * A coordinator whose alarm claims attempt 2 as soon as the job is accepted, so the request's
- * own first attempt has been superseded before it runs.
- */
-function supersededContext(): GraphJobContext {
+/** A coordinator Wasm holder that says whether it holds an instance. */
+function trackedWasm() {
+  const inner = objectWasm(createCoordinatorWasm);
+  let held = false;
+  return {
+    held: () => held,
+    load: () => {
+      held = true;
+      return inner.load();
+    },
+    reset: () => {
+      held = false;
+      inner.reset();
+    },
+  };
+}
+
+/** A job context over in-memory storage; `afterTransaction` sees the rows once each transaction ends. */
+function memoryContext(wasm = objectWasm(createCoordinatorWasm), afterTransaction: (rows: Map<string, unknown>) => void = () => undefined): GraphJobContext {
   const rows = new Map<string, unknown>();
   const store = {
     async get(key: string) {
@@ -70,20 +85,12 @@ function supersededContext(): GraphJobContext {
     },
     async setAlarm() {},
   };
-  const claimByAlarm = () => {
-    for (const [key, value] of rows) {
-      const record = value as GraphJobRecord;
-      if (key === jobKey(record.jobId) && record.executionAttempt === 1) {
-        rows.set(key, { ...record, executionAttempt: 2, state: "running" });
-      }
-    }
-  };
   return {
     env: { OUTPUT: bucket() },
     store,
     async transaction<T>(run: (txn: typeof store) => Promise<T>) {
       const out = await run(store);
-      claimByAlarm();
+      afterTransaction(rows);
       return out;
     },
     async setAlarm() {},
@@ -99,9 +106,24 @@ function supersededContext(): GraphJobContext {
     live: new Map(),
     storing: new Map(),
     liveness: new Map(),
-    wasm: objectWasm(createCoordinatorWasm),
+    wasm,
     settings: jobSettings({}),
   } as unknown as GraphJobContext;
+}
+
+/**
+ * A coordinator whose alarm claims attempt 2 as soon as the job is accepted, so the request's
+ * own first attempt has been superseded before it runs.
+ */
+function supersededContext(): GraphJobContext {
+  return memoryContext(undefined, (rows) => {
+    for (const [key, value] of rows) {
+      const record = value as GraphJobRecord;
+      if (key === jobKey(record.jobId) && record.executionAttempt === 1) {
+        rows.set(key, { ...record, executionAttempt: 2, state: "running" });
+      }
+    }
+  });
 }
 
 /**
@@ -179,6 +201,7 @@ describe("coordinator settings", () => {
       const text = await response.text();
       assert.equal(response.status, 500, `${name}=${value}: ${text}`);
       assert.match(JSON.parse(text).error, new RegExp(name), text);
+      assert.equal(JSON.parse(text).errorClass, "bug", text);
     }
   });
 });
@@ -197,6 +220,19 @@ describe("job submission", () => {
     ["reducerInstance", "standard1"],
     ["failFirstAttemptTaskId", 2],
   ];
+  it("refuses a request to fail a task unless the deployment allows fault injection", async () => {
+    const refused = await coordinator({}).fetch(countJob("injected", { failFirstAttemptTaskId: "n2" }));
+    assert.equal(refused.status, 400);
+    assert.deepEqual(await refused.json(), {
+      error: "failFirstAttemptTaskId is for tests: this deployment does not set WCOL_FAULT_INJECTION",
+      errorClass: "bad_input",
+    });
+    const limits = (env: { WCOL_FAULT_INJECTION?: string }) => parseJobRequest(JSON.stringify({ jobId: "j", failFirstAttemptTaskId: "n2" }), jobLimits(env));
+    assert.equal(limits({ WCOL_FAULT_INJECTION: "0" }).kind, "invalid");
+    const allowed = limits({ WCOL_FAULT_INJECTION: "1" });
+    assert.equal(allowed.kind === "ok" ? allowed.request.failTaskId : undefined, 2);
+  });
+
   for (const [field, value] of mistyped) {
     it(`refuses ${field}: ${JSON.stringify(value)} as bad input, naming the field`, async () => {
       const response = await coordinator({}).fetch(countJob("mistyped", { [field]: value }));
@@ -229,8 +265,9 @@ describe("job submission", () => {
     };
     const response = await coordinator({}, { store }).fetch(countJob("commit-failure"));
     const text = await response.text();
-    assert.equal(response.status, 500, text);
-    assert.equal(JSON.parse(text).error, "the commit was lost", text);
+    // Storage's own failure, which WCOL did not class: another request may not meet it.
+    assert.equal(response.status, 503, text);
+    assert.deepEqual(JSON.parse(text), { jobId: "commit-failure", error: "the commit was lost", errorClass: "retryable" });
   });
 
   it("answers a repeated request with the first one's rows, which that one did not wait to store", async () => {
@@ -272,7 +309,47 @@ describe("job submission", () => {
     const response = await jobs.fetch(countJob("taken", { idempotencyKey: "new-key" }));
     const text = await response.text();
     assert.equal(response.status, 409, text);
-    assert.equal(JSON.parse(text).error, "job id was used with a different request");
+    assert.deepEqual(JSON.parse(text), { error: "job id was used with a different request", errorClass: "bad_input" });
+  });
+
+  it("answers an idempotency key used before with another request with 409", async () => {
+    const jobs = coordinator({});
+    assert.equal((await jobs.fetch(countJob("first", { idempotencyKey: "key" }))).status, 200);
+    const response = await jobs.fetch(countJob("second", { idempotencyKey: "key" }));
+    const text = await response.text();
+    assert.equal(response.status, 409, text);
+    assert.deepEqual(JSON.parse(text), { error: "idempotency key was used with a different request", errorClass: "bad_input" });
+  });
+
+  it("answers a job it does not hold with 404", async () => {
+    for (const path of ["/jobs?jobId=none", "/jobs/live?jobId=none"]) {
+      const response = await coordinator({}).fetch(new Request(`http://coordinator${path}`));
+      assert.equal(response.status, 404);
+      assert.deepEqual(await response.json(), { error: "unknown job", errorClass: "bad_input" });
+    }
+  });
+
+  it("drops the instance it planned on when the request starts no job", async () => {
+    const wasm = trackedWasm();
+    const ctx = memoryContext(wasm);
+    const count = { jobId: "held", sources: { t: { bucket: "output", key: "flat.parquet" } }, sql: "SELECT COUNT(*) FROM t", output: { format: "json" } };
+    const submit = async (body: Record<string, unknown>) => {
+      const parsed = parseJobRequest(JSON.stringify(body), jobLimits({}));
+      assert.equal(parsed.kind, "ok");
+      return parsed.kind === "ok" ? (await submitGraphJob(ctx, parsed.request)).status : 0;
+    };
+    assert.equal(await submit(count), 200);
+    for (const [body, status] of [
+      // The same request again, which its job answers.
+      [count, 200],
+      // The job's id with another request.
+      [{ ...count, maxNodes: 1 }, 409],
+      // A URL source, which this deployment does not read.
+      [{ ...count, sources: { t: { key: "https://example.com/flat.parquet" } } }, 422],
+    ] as const) {
+      assert.equal(await submit(body), status);
+      assert.equal(wasm.held(), false, `after ${status}`);
+    }
   });
 
   it("answers a superseded request with where its job stands", async () => {

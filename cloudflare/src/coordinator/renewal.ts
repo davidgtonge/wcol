@@ -8,13 +8,8 @@ import { attemptKey } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 import { eventLoopYield } from "../node/program.ts";
 import { updateAttempt } from "./ledger.ts";
-import { ALARM_MS, errorMessage, type GraphJobContext, LEASE_MS, RENEW_MS } from "./record.ts";
-
-/**
- * When each running attempt of this job last heard from one of its tasks, by `attemptKey`.
- * In memory, as the scan work queues are: an attempt ends if this object restarts.
- */
-export type Liveness = Map<string, number>;
+import type { GraphJobContext, Liveness } from "./context.ts";
+import { ALARM_MS, errorMessage, LEASE_MS, RENEW_MS } from "./record.ts";
 
 /** Beats a working task sends per stall window: a lost or late one must not stall it. */
 const BEATS_PER_STALL = 4;
@@ -90,9 +85,9 @@ export function startRenewal(ctx: GraphJobContext, jobId: string, attempt: numbe
     if (stopped) return;
     const renewed = updateAttempt(ctx, jobId, attempt, async (record, txn) => {
       // Stopped meanwhile: the attempt's failure may have released the lease for recovery.
-      if (stopped) return;
-      record.leaseUntil = Date.now() + LEASE_MS;
+      if (stopped) return record;
       await txn.setAlarm?.(Date.now() + ALARM_MS);
+      return { ...record, leaseUntil: Date.now() + LEASE_MS };
     });
     // A missed renewal is retried on the next tick; the lease outlasts several of them.
     renewed.catch((error: unknown) => {

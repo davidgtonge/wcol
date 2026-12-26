@@ -28,7 +28,7 @@ const DATE_PART: u8 = 14;
 const DATE_TRUNC: u8 = 15;
 const FINGERPRINT: u8 = 16;
 const FINGERPRINT_HIGH: u8 = 17;
-const MATH: u8 = 18;
+const MATH: u8 = 20;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;

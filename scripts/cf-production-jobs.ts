@@ -231,6 +231,7 @@ const hitsSource = hitsParts
   ? { bucket: "output", keys: Array.from({ length: hitsParts }, (_, i) => `hits-parts/${hitsParts}/part-${String(i).padStart(4, "0")}.parquet`) }
   : { bucket: "output", key: hitsKey };
 /** Fail this task's first attempt mid-stream (`FAIL_TASK=40`): exercises abort and retry. */
+// Only a deployment with `WCOL_FAULT_INJECTION=1` takes it; any other answers 400.
 const failTask = process.env.FAIL_TASK;
 /** Scan count override (the coordinator defaults to WCOL_MAX_NODES). */
 const maxNodes = process.env.MAX_NODES ? Number(process.env.MAX_NODES) : undefined;

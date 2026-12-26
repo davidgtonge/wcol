@@ -30,23 +30,63 @@ type ShardExport = {
 /** A started export: the task writes into it, then ends it, or fails it. */
 type TaskExport<T> = {
   write(port: number, chunk: Uint8Array): Promise<void>;
-  /** The task finished: the export takes the rest, and the sink finishes. */
+  /** The task finished: the export takes the rest, and the sink finishes. Fails as the export did, if it has. */
   end(): Promise<T>;
-  /** Stop the export and abort the sink; resolves once both have stopped. A finished sink stays. */
+  /**
+   * Stop the export and abort the sink; resolves once both have stopped. A sink that is
+   * finishing is waited for, and a finished sink stays.
+   */
   fail(error: unknown): Promise<void>;
 };
 
+/**
+ * Where an export's sink is. A sink is told to finish or to abort, never both at once: only a
+ * finish that failed is followed by an abort.
+ *
+ *     writing ──> ended
+ *        └──────────┴──> aborted
+ */
+type SinkState<T> =
+  | { readonly kind: "writing" }
+  /** Finishing, or finished: `result` is what the sink wrote. */
+  | { readonly kind: "ended"; readonly result: Promise<T> }
+  /** Aborted with `error`; `stopped` settles once the sink has let go. */
+  | { readonly kind: "aborted"; readonly error: unknown; readonly stopped: Promise<void> };
+
 export function startTaskExport<T>(sink: Sink<T>, through?: ShardExport): TaskExport<T> {
-  let settled = false;
-  const abortSink = async (error: unknown) => {
-    if (settled) return;
-    settled = true;
-    await sink.abort(error).catch(() => undefined);
+  let state: SinkState<T> = { kind: "writing" };
+  const abort = (error: unknown): Promise<void> => {
+    const stopped = sink.abort(error).catch(() => undefined);
+    state = { kind: "aborted", error, stopped };
+    return stopped;
   };
-  const finish = async () => {
-    const written = await sink.finish();
-    settled = true;
-    return written;
+  const abortSink = async (error: unknown): Promise<void> => {
+    switch (state.kind) {
+      case "writing":
+        return abort(error);
+      case "ended":
+        // Its finish aborts it, if it fails.
+        await state.result.catch(() => undefined);
+        return;
+      case "aborted":
+        return state.stopped;
+    }
+  };
+  const finish = (): Promise<T> => {
+    switch (state.kind) {
+      case "writing": {
+        const result = (async () => sink.finish())().catch(async (error: unknown) => {
+          await abort(error);
+          throw error;
+        });
+        state = { kind: "ended", result };
+        return result;
+      }
+      case "ended":
+        return state.result;
+      case "aborted":
+        return Promise.reject(state.error);
+    }
   };
   if (!through) return { write: (port, chunk) => sink.writePort(port, chunk), end: finish, fail: abortSink };
   const pipe = createBoundedBytePipe(through.pipe);

@@ -40,6 +40,8 @@ export type RunStreamPoolOptions = {
   onResidentReady?: (graph: ResidentGraph) => void;
   /** The task's source reads, if its program makes any. */
   readAt?: SourceReadAt;
+  /** Stops the task: its pool fails with the signal's reason. */
+  signal?: AbortSignal;
   /** Told of a failure as it happens: the call rejects only once its spill runs are cleaned up. */
   onFailure?: (error: unknown) => void;
   onProgress?: (info: {

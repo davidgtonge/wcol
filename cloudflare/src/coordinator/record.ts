@@ -215,6 +215,13 @@ export function jobHasEnded(record: GraphJobRecord): record is Exclude<GraphJobR
   return record.state === "completed" || record.state === "failed";
 }
 
+/** What a job's status shows of `record`: all but what only recovery reads. Pure. */
+export function shownRecord(record: GraphJobRecord): GraphJobRecord {
+  if (jobHasEnded(record)) return record;
+  const { publishing: _publishing, durableOutputs: _outputs, ...shown } = record;
+  return shown;
+}
+
 /**
  * `job` as a try to publish its attempt's staged result begins: the first marks it publishing.
  * Written before the try is made, so that the tries a job is given (`decideRetry`) run out

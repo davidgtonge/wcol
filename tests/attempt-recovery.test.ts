@@ -61,8 +61,8 @@ describe("decideRetry", () => {
 });
 
 /**
- * A coordinator over storage in memory, with one R2 bucket, `output`, whose `put` may be made
- * to fail, or to take the object with it (`gone`). `pending` holds what it was asked to keep running.
+ * A coordinator over storage in memory, with one R2 bucket, `output`, whose `put` and `get` may
+ * be made to fail, or to take the object with it (`gone`). `pending` holds what it was asked to keep running.
  */
 function coordinator(initial: OpenJob) {
   const rows = new Map<string, unknown>([[jobKey(initial.jobId), structuredClone(initial)]]);
@@ -81,6 +81,7 @@ function coordinator(initial: OpenJob) {
   const io = {
     failPut: (_key: string): boolean => false,
     refusePut: (_key: string): boolean => false,
+    refuseGet: (_key: string): boolean => false,
     /** The object died: it records nothing more until it is started again. */
     gone: false,
     alarms: 0,
@@ -97,6 +98,7 @@ function coordinator(initial: OpenJob) {
       return { etag: key };
     },
     async get(key: string) {
+      if (io.refuseGet(key)) throw new Error(`R2 refused to read ${key}`);
       const body = objects.get(key);
       if (body === undefined) return null;
       const bytes = typeof body === "string" ? new TextEncoder().encode(body) : body;
@@ -463,6 +465,12 @@ describe("a job's status", () => {
     assert.deepEqual([status.executionAttempt, status.timingAttempt, status.stages], [2, 1, stages]);
   });
 
+  it("leaves out what only recovery reads: a publication's tries, and which attempt's outputs are written", async () => {
+    const { ctx } = coordinator(record({ publishing: { tries: 2 }, durableOutputs: { attempt: 1 } }));
+    const status = await graphJobStatus(ctx, "job");
+    assert.deepEqual([status.state, "publishing" in status, "durableOutputs" in status], ["running", false, false]);
+  });
+
   it("is read by the runners with the timing of the attempt it ended on", async () => {
     const answers = [
       { state: "completed", executionAttempt: 2 },
@@ -530,6 +538,75 @@ describe("alarm recovery", () => {
     await Promise.all(pending);
     assert.equal(job().state, "failed");
     assert.equal(job().error, `publishing failed ${MAX_ATTEMPTS} times: attempt 1 was lost`);
+  });
+
+  /**
+   * A publication at `published` that used all its tries: the first two writes there took the
+   * object with them, and the last landed before the object went, so the job was never completed.
+   * Each try after `first`, the attempt's own, is an alarm's. Then the object is back.
+   */
+  async function lostOnItsLastTry({ ctx, job, objects, io }: ReturnType<typeof coordinator>, published: string, first: () => Promise<unknown>): Promise<void> {
+    let writes = 0;
+    io.refusePut = (key) => key === published && (writes += 1) < MAX_ATTEMPTS && (io.gone = true);
+    io.failPut = (key) => key === published && (io.gone = true);
+    await first().catch(() => undefined);
+    for (let alarm = 1; alarm < MAX_ATTEMPTS; alarm++) {
+      io.gone = false;
+      await recoverGraphJob(ctx).catch(() => undefined);
+    }
+    assert.deepEqual([job().state, job().publishing, objects.has(published)], ["running", { tries: MAX_ATTEMPTS }, true]);
+    io.gone = false;
+    io.refusePut = io.failPut = () => false;
+  }
+
+  it("completes an export whose last try wrote the pointer and was lost before it completed the job", async () => {
+    const held = coordinator(record({ graphDigest: "d", leaseUntil: 0 }));
+    const { ctx, job, objects, pending } = held;
+    objects.set(descriptorKey("job", "d"), JSON.stringify(descriptor));
+    await lostOnItsLastTry(held, "out/_manifest.json", () => publishParquet(ctx, job(), output, [part], 1));
+    await recoverGraphJob(ctx);
+    await Promise.all(pending);
+    assert.deepEqual([job().state, job().manifestKey, job().outputObjects, job().error], ["completed", "_jobs/job/a1/manifest.json", 1, undefined]);
+  });
+
+  it("completes a model whose last try wrote it and was lost before it completed the job", async () => {
+    const held = coordinator(record({ kind: "model", graphDigest: "d", leaseUntil: 0 }));
+    const { ctx, job, objects, pending } = held;
+    objects.set(descriptorKey("job", "d"), JSON.stringify({ ...descriptor, kind: "model", modelName: "segments" }));
+    const summary = { iterations: 2, converged: true, inertia: 0.5 };
+    const artifact = { centroids: [0.5], features: ["x"], means: [1], scales: [1], options: { numClusters: 1 } };
+    await lostOnItsLastTry(held, "_models/segments/model.json", () => publishModel(ctx, job(), 1, { kind: "model", name: "segments" }, artifact, summary));
+    await recoverGraphJob(ctx);
+    await Promise.all(pending);
+    assert.deepEqual([job().state, job().modelKey, job().modelSummary], ["completed", "_models/segments/model.json", summary]);
+  });
+
+  it("says that the result may be published when it fails a publication it cannot look for", async () => {
+    const held = coordinator(record({ graphDigest: "d", leaseUntil: 0 }));
+    const { ctx, job, objects, io, pending } = held;
+    objects.set(descriptorKey("job", "d"), JSON.stringify(descriptor));
+    await lostOnItsLastTry(held, "out/_manifest.json", () => publishParquet(ctx, job(), output, [part], 1));
+    io.refuseGet = (key) => key === "out/_manifest.json";
+    await recoverGraphJob(ctx);
+    await Promise.all(pending);
+    assert.equal(job().state, "failed");
+    assert.equal(job().error, `publishing failed ${MAX_ATTEMPTS} times: R2 refused to read out/_manifest.json; the job's result may be published all the same`);
+    assert.ok(objects.has("_jobs/job/a1/manifest.json"));
+  });
+
+  it("fails a publication whose recovery cannot read the job's descriptor, once its tries run out", async () => {
+    const { ctx, job, objects, io, pending } = coordinator(record({ graphDigest: "d", leaseUntil: 0 }));
+    objects.set(descriptorKey("job", "d"), JSON.stringify(descriptor));
+    io.refusePut = (key) => key === "out/_manifest.json";
+    const failed = await publishParquet(ctx, job(), output, [part], 1).catch((error: unknown) => error);
+    assert.deepEqual(await recordFailure(ctx, "job", 1, failed), { kind: "publish" });
+    io.refuseGet = (key) => key === descriptorKey("job", "d");
+    let alarms = 0;
+    for (; alarms < 50 && job().state === "running"; alarms++) await recoverGraphJob(ctx);
+    await Promise.all(pending);
+    // The attempt's own try was the first.
+    assert.deepEqual([job().state, job().publishing, alarms], ["failed", { tries: MAX_ATTEMPTS }, MAX_ATTEMPTS - 1]);
+    assert.match(String(job().error), /^publishing failed 3 times: R2 refused to read _jobs\/job\//);
   });
 
   /** A coordinator holding an export of `flat.parquet` on its first attempt, as stored for recovery, and the export's sink tasks. */

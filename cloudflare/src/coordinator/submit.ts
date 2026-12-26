@@ -10,7 +10,7 @@ import { jobSources, type JobSources } from "../../../src/runtime/coordinator/pl
 import type { StageSpan, StageSummary } from "../../../src/runtime/coordinator/stage-timeline.ts";
 import type { AttemptUsage } from "../../../src/runtime/coordinator/attempt-usage.ts";
 import { shouldArmAlarm, sinkTaskIds, sinksToReplay } from "../../../src/runtime/coordinator/job-replay.ts";
-import { classOf, WcolError } from "../../../src/runtime/error-class.ts";
+import { classOf, messageOf, WcolError } from "../../../src/runtime/error-class.ts";
 import { sha256Hex } from "../digest.ts";
 import { badRequest, errorJson, failureOf, json } from "../http.ts";
 import type { R2OutputBucket } from "../r2.ts";
@@ -30,7 +30,7 @@ import {
 } from "./plan.ts";
 import { withIcebergFiles } from "./iceberg.ts";
 import { planAppend, sinkTarget } from "./iceberg-append.ts";
-import { finishPublication, publicationOf } from "./publish.ts";
+import { beginPublication, completeIfPublished, finishPublication, publicationOf } from "./publish.ts";
 import { type Committed, finishPrepared, readResult, resultFields, SUPERSEDED } from "./finish.ts";
 import { recordFailure, updateAttempt } from "./ledger.ts";
 import { startRenewal } from "./renewal.ts";
@@ -52,6 +52,7 @@ import {
   outputsKey,
   readJobRecord,
   requireJobRecord,
+  shownRecord,
 } from "./record.ts";
 
 export async function arm(ctx: GraphJobContext, when = Date.now() + ALARM_MS): Promise<void> {
@@ -173,6 +174,20 @@ async function survivingRun(ctx: GraphJobContext, job: OpenJob, prepared: Prepar
 }
 
 /**
+ * Whether a job whose publication used its tries completed after all: the last try may have
+ * published and been lost before it completed the job. A look that cannot be made fails, saying
+ * that it may have.
+ */
+async function completeLostPublication(ctx: GraphJobContext, record: OpenJob): Promise<boolean> {
+  try {
+    const descriptor = await loadDescriptor(ctx, record.jobId, record.graphDigest);
+    return await completeIfPublished(ctx, record.jobId, record.executionAttempt, publicationOf(descriptor));
+  } catch (error) {
+    throw new WcolError(classOf(error), `${messageOf(error)}; the job's result may be published all the same`);
+  }
+}
+
+/**
  * Alarm entry: continue a job whose attempt was lost, as `decideRetry` decides for a lost
  * attempt: finish the publication it began, fail the job, or claim the next attempt, which
  * commits what survived or runs the graph again.
@@ -189,20 +204,23 @@ export async function recoverGraphJob(ctx: GraphJobContext): Promise<void> {
   }
   const lost = record.executionAttempt;
   try {
-    const descriptor = await loadDescriptor(ctx, record.jobId, record.graphDigest);
     const next = decideRetry(record, "retryable");
     switch (next.kind) {
       case "publish":
         // Before the sources are checked: publishing reads none, and its result may be out.
-        await finishPublication(ctx, record.jobId, lost, publicationOf(descriptor));
+        // The try is counted before the descriptor is read: one that cannot read it is a try.
+        if (!(await beginPublication(ctx, record.jobId, lost))) return;
+        await finishPublication(ctx, record.jobId, lost, publicationOf(await loadDescriptor(ctx, record.jobId, record.graphDigest)));
         return;
       case "fail":
       case "exhausted":
+        if (next.kind === "exhausted" && next.of === "publication" && (await completeLostPublication(ctx, record))) return;
         await recordFailure(ctx, record.jobId, lost, new WcolError("retryable", `attempt ${lost} was lost`));
         return;
       case "attempt":
         break;
     }
+    const descriptor = await loadDescriptor(ctx, record.jobId, record.graphDigest);
     if (!(await pinsMatch(ctx, descriptor))) {
       throw new WcolError("bad_input", "source object changed since the job was planned");
     }
@@ -225,6 +243,8 @@ export async function recoverGraphJob(ctx: GraphJobContext): Promise<void> {
  * Record a failed recovery, and re-arm the alarm unless the job failed. A failure before an
  * attempt is claimed (a missing descriptor, an unreachable source) counts against the lost
  * attempt: it never advances `executionAttempt`, so the attempt limit alone would re-arm forever.
+ * A publishing job's recovery is a try to publish, counted before it reads anything
+ * (`beginPublication`): its tries run out whatever fails.
  */
 async function recoveryFailed(ctx: GraphJobContext, jobId: string, attempt: number, error: unknown): Promise<void> {
   const next = await recordFailure(ctx, jobId, attempt, error);
@@ -621,7 +641,7 @@ export async function graphJobStatus(
   const alarmAt = await ctx.getAlarm();
   if (shouldArmAlarm(record, alarmAt, Date.now())) await arm(ctx);
   const timing = await readAttemptTiming(ctx, jobId);
-  return { ...record, ...resultFields(await readResult(ctx, record)), ...timing };
+  return { ...shownRecord(record), ...resultFields(await readResult(ctx, record)), ...timing };
 }
 
 export async function isGraphJob(ctx: GraphJobContext, jobId: string): Promise<boolean> {

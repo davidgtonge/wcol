@@ -174,9 +174,10 @@ impl Tables {
             types: Vec::new(),
         });
         check_table_names(self.tables.iter().map(|table| table.name.as_str()))?;
+        let (file, held) = table.into_parts();
         self.files.push(OpenFile {
-            read: TableFile::Held(Arc::new(table.file)),
-            from: Place::Memory(Arc::new(table.held)),
+            read: TableFile::Held(Arc::new(file)),
+            from: Place::Memory(Arc::new(held)),
         });
         Ok(self)
     }

@@ -168,7 +168,10 @@ impl ParquetEncode {
             return Err("row group limits must be positive".into());
         }
         if !matches!(config.codec, Codec::Uncompressed | Codec::Snappy) {
-            return Err(refused(format!("the writer has no {:?}", config.codec)));
+            return Err(refused(format!(
+                "WCOL does not write files compressed with {}",
+                config.codec
+            )));
         }
         for column in &schema {
             if column.physical == PhysicalType::Int96 {

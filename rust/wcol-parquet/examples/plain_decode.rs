@@ -7,7 +7,6 @@
 //! cargo run --release -p wcol-parquet --example plain_decode -- [file.parquet]
 //! ```
 
-#[allow(dead_code)]
 #[path = "../tests/oracle/planned.rs"]
 mod planned;
 

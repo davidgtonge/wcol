@@ -33,6 +33,22 @@ pub struct HeldColumn<'a> {
 #[derive(Clone, Debug)]
 pub enum HeldValues<'a> {
     Bools(Bits<'a>),
+    Ints(Ints<'a>),
+    /// A DECIMAL's units, each a little-endian 128-bit integer.
+    I128(&'a [[u8; 16]]),
+    F32(&'a [f32]),
+    F64(&'a [f64]),
+    Texts(Texts<'a>),
+    /// Row `r` is the entry its key names, which `valid` says the value of: NULL if it has none.
+    Keyed {
+        keys: Ints<'a>,
+        entries: Texts<'a>,
+        valid: Option<Bits<'a>>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Ints<'a> {
     I8(&'a [i8]),
     U8(&'a [u8]),
     I16(&'a [i16]),
@@ -41,33 +57,29 @@ pub enum HeldValues<'a> {
     U32(&'a [u32]),
     I64(&'a [i64]),
     U64(&'a [u64]),
-    /// A DECIMAL's units, each a little-endian 128-bit integer.
-    I128(&'a [[u8; 16]]),
-    F32(&'a [f32]),
-    F64(&'a [f64]),
-    /// Row `r` is `bytes[offsets[r]..offsets[r + 1]]`; the offsets never fall.
-    Text {
+}
+
+/// Texts, or values of bytes.
+#[derive(Clone, Copy, Debug)]
+pub enum Texts<'a> {
+    /// Text `at` is `bytes[offsets[at]..offsets[at + 1]]`; the offsets never fall.
+    Short {
         offsets: &'a [u32],
         bytes: &'a [u8],
     },
-    LongText {
+    Long {
         offsets: &'a [u64],
         bytes: &'a [u8],
     },
-    /// Each row's text is in its view if it is short, and in one of `buffers` if not ([`viewed`]).
+    /// Each text is in its view if it is short, and in one of `buffers` if not.
     Views {
         views: &'a [[u8; 16]],
         buffers: &'a dyn TextBuffers,
     },
-    /// `width` bytes a row.
+    /// `width` bytes each.
     Fixed {
         width: usize,
         bytes: &'a [u8],
-    },
-    /// Row `r` is the entry its key, an integer, names: text, or NULL if the entry is.
-    Keyed {
-        keys: Box<HeldValues<'a>>,
-        entries: Box<HeldColumn<'a>>,
     },
 }
 
@@ -92,104 +104,65 @@ pub trait TextBuffers: std::fmt::Debug {
 
 /// The text of `view`, one of Arrow's: its length; then, of at most 12 bytes, the text, and of more
 /// its first 4 bytes, the buffer it is in and where there. `None` if that is past `buffers`.
-pub fn viewed<'a>(view: &'a [u8; 16], buffers: &'a dyn TextBuffers) -> Option<&'a [u8]> {
-    let field = |at: usize| {
-        let bytes = view[at..at + 4].try_into().ok()?;
-        usize::try_from(i32::from_le_bytes(bytes)).ok()
-    };
-    let len = field(0)?;
+#[inline]
+fn viewed<'a>(view: &'a [u8; 16], buffers: &'a dyn TextBuffers) -> Option<&'a [u8]> {
+    let len = view_field(view, 0)?;
     if len <= 12 {
         return Some(&view[4..4 + len]);
     }
-    let start = field(12)?;
-    (buffers.buffer(field(8)?)?).get(start..start.checked_add(len)?)
+    let start = view_field(view, 12)?;
+    let buffer = buffers.buffer(view_field(view, 8)?)?;
+    buffer.get(start..start.checked_add(len)?)
+}
+
+/// The number at byte `at` of `view`: `None` if it is below 0.
+#[inline]
+fn view_field(view: &[u8; 16], at: usize) -> Option<usize> {
+    let bytes = view[at..at + 4].try_into().ok()?;
+    usize::try_from(i32::from_le_bytes(bytes)).ok()
 }
 
 impl<'a> HeldColumn<'a> {
+    #[inline]
     pub fn is_valid(&self, row: usize) -> bool {
         self.valid.is_none_or(|valid| valid.get(row))
     }
 
-    /// Row `row`'s text: none if it is NULL, or not text.
-    pub fn text(&self, row: usize) -> &'a [u8] {
-        match &self.values {
-            HeldValues::Text { bytes, .. }
-            | HeldValues::LongText { bytes, .. }
-            | HeldValues::Fixed { bytes, .. } => &bytes[self.place(row)],
-            HeldValues::Views { views, buffers } if self.is_valid(row) => {
-                viewed(&views[row], *buffers).unwrap_or(&[])
-            }
-            HeldValues::Keyed { keys, entries } if self.is_valid(row) => {
-                keys.key(row).map_or(&[], |key| entries.text(key))
-            }
-            HeldValues::Bools(_)
-            | HeldValues::I8(_)
-            | HeldValues::U8(_)
-            | HeldValues::I16(_)
-            | HeldValues::U16(_)
-            | HeldValues::I32(_)
-            | HeldValues::U32(_)
-            | HeldValues::I64(_)
-            | HeldValues::U64(_)
-            | HeldValues::I128(_)
-            | HeldValues::F32(_)
-            | HeldValues::F64(_)
-            | HeldValues::Views { .. }
-            | HeldValues::Keyed { .. } => &[],
+    /// Which of [`Self::texts`] row `row` is: `None` if it is NULL.
+    #[inline]
+    pub fn text_of(&self, row: usize) -> Option<usize> {
+        if !self.is_valid(row) {
+            return None;
         }
+        let HeldValues::Keyed { keys, valid, .. } = &self.values else {
+            return Some(row);
+        };
+        let has_value = |entry: &usize| valid.is_none_or(|valid| valid.get(*entry));
+        keys.key(row).filter(has_value)
     }
 
-    /// Where row `row`'s text is in the bytes its column has: nowhere if it is NULL, or its column
-    /// has no such bytes.
-    fn place(&self, row: usize) -> Range<usize> {
-        let valid = self.is_valid(row);
-        let place = valid.then(|| match &self.values {
-            HeldValues::Text { offsets, .. } => offsets[row] as usize..offsets[row + 1] as usize,
-            HeldValues::LongText { offsets, .. } => {
-                offsets[row] as usize..offsets[row + 1] as usize
-            }
-            HeldValues::Fixed { width, .. } => row * width..(row + 1) * width,
-            HeldValues::Keyed { keys, entries } => {
-                keys.key(row).map_or(0..0, |key| entries.place(key))
-            }
+    /// The texts its rows, or its dictionary's entries, are.
+    pub fn texts(&self) -> Option<Texts<'a>> {
+        match self.values {
+            HeldValues::Texts(texts) | HeldValues::Keyed { entries: texts, .. } => Some(texts),
             HeldValues::Bools(_)
-            | HeldValues::I8(_)
-            | HeldValues::U8(_)
-            | HeldValues::I16(_)
-            | HeldValues::U16(_)
-            | HeldValues::I32(_)
-            | HeldValues::U32(_)
-            | HeldValues::I64(_)
-            | HeldValues::U64(_)
+            | HeldValues::Ints(_)
             | HeldValues::I128(_)
             | HeldValues::F32(_)
-            | HeldValues::F64(_)
-            | HeldValues::Views { .. } => 0..0,
-        });
-        place.unwrap_or(0..0)
-    }
-
-    fn has_text(&self) -> bool {
-        use HeldValues::{Fixed, Keyed, LongText, Text, Views};
-        matches!(
-            self.values,
-            Text { .. } | LongText { .. } | Views { .. } | Fixed { .. } | Keyed { .. }
-        )
+            | HeldValues::F64(_) => None,
+        }
     }
 
     /// Whether scans copy its text, as it does not lie in one place.
     pub fn is_copied(&self) -> bool {
-        match &self.values {
-            HeldValues::Views { .. } => true,
-            HeldValues::Keyed { entries, .. } => entries.is_copied(),
-            _ => false,
-        }
+        self.texts().is_some_and(|texts| texts.bytes().is_none())
     }
 }
 
-impl HeldValues<'_> {
-    /// The integer of row `row` as a dictionary's key: `None` of one below 0, or of no integer.
-    pub fn key(&self, row: usize) -> Option<usize> {
+impl Ints<'_> {
+    /// The integer of row `row` as a dictionary's key: `None` of one below 0.
+    #[inline]
+    pub fn key(self, row: usize) -> Option<usize> {
         match self {
             Self::I8(keys) => keys[row].try_into().ok(),
             Self::U8(keys) => Some(keys[row].into()),
@@ -199,15 +172,61 @@ impl HeldValues<'_> {
             Self::U32(keys) => keys[row].try_into().ok(),
             Self::I64(keys) => keys[row].try_into().ok(),
             Self::U64(keys) => keys[row].try_into().ok(),
-            Self::Bools(_)
-            | Self::I128(_)
-            | Self::F32(_)
-            | Self::F64(_)
-            | Self::Text { .. }
-            | Self::LongText { .. }
-            | Self::Fixed { .. }
-            | Self::Views { .. }
-            | Self::Keyed { .. } => None,
+        }
+    }
+}
+
+impl<'a> Texts<'a> {
+    /// How many there are.
+    pub fn count(self) -> usize {
+        match self {
+            Self::Short { offsets, .. } => offsets.len() - 1,
+            Self::Long { offsets, .. } => offsets.len() - 1,
+            Self::Views { views, .. } => views.len(),
+            Self::Fixed { width, bytes } => bytes.len() / width,
+        }
+    }
+
+    /// Text `at`: `None` if its view is past the buffers.
+    #[inline]
+    pub fn text(self, at: usize) -> Option<&'a [u8]> {
+        match self {
+            Self::Views { views, buffers } => viewed(&views[at], buffers),
+            Self::Short { bytes, .. } | Self::Long { bytes, .. } | Self::Fixed { bytes, .. } => {
+                bytes.get(self.place(at)?)
+            }
+        }
+    }
+
+    /// How long text `at` is, without reading it.
+    #[inline]
+    pub fn len_of(self, at: usize) -> usize {
+        match self {
+            Self::Views { views, .. } => view_field(&views[at], 0).unwrap_or(0),
+            Self::Short { .. } | Self::Long { .. } | Self::Fixed { .. } => {
+                self.place(at).map_or(0, |place| place.len())
+            }
+        }
+    }
+
+    /// The bytes that hold every text: `None` of views, whose texts lie in many places.
+    fn bytes(self) -> Option<&'a [u8]> {
+        match self {
+            Self::Short { bytes, .. } | Self::Long { bytes, .. } | Self::Fixed { bytes, .. } => {
+                Some(bytes)
+            }
+            Self::Views { .. } => None,
+        }
+    }
+
+    /// Where text `at` is in [`Self::bytes`].
+    #[inline]
+    fn place(self, at: usize) -> Option<Range<usize>> {
+        match self {
+            Self::Short { offsets, .. } => Some(offsets[at] as usize..offsets[at + 1] as usize),
+            Self::Long { offsets, .. } => Some(offsets[at] as usize..offsets[at + 1] as usize),
+            Self::Fixed { width, .. } => Some(at * width..(at + 1) * width),
+            Self::Views { .. } => None,
         }
     }
 }
@@ -319,11 +338,11 @@ impl HeldScan {
         let first = part.start as usize + start;
         let mut rows = self.batch_rows.min(part.rows as usize - start);
         let columns = || (self.input.columns.iter()).map(|&id| self.table.column(part.chunk, id));
-        for column in columns().filter(HeldColumn::has_text) {
+        for column in columns() {
             rows = fitting(&column, first, rows, self.input.text_bytes as usize);
         }
         for ((column, room), name) in columns().zip(&mut self.room).zip(&self.names) {
-            room.fill(&column, first..first + rows)
+            room.fill(&column, first..first + rows, self.input.text_bytes as usize)
                 .map_err(|why| why.context(format!("column {name}")))?;
         }
         Ok(rows)
@@ -343,7 +362,7 @@ impl HeldScan {
         for (&id, room) in self.input.columns.iter().zip(&self.room) {
             let column = self.table.column(part.chunk, id);
             let rows = first + rows.start..first + rows.end;
-            views.push(room.view(id, column, rows, &self.all_valid)?);
+            views.push(room.view(id, column, rows, &self.all_valid));
         }
         let batch = WcolBatch {
             row_count: rows.len(),
@@ -382,22 +401,31 @@ fn unread(ticket: u32) -> WcolError {
 
 /// How many of `rows` rows of `column` from `first` have at most `most` bytes of text, or 1.
 fn fitting(column: &HeldColumn<'_>, first: usize, rows: usize, most: usize) -> usize {
+    let Some(texts) = column.texts() else {
+        return rows;
+    };
+    // Texts that follow one another have no more bytes than lie between the ends of them all.
+    if let HeldValues::Texts(texts) = column.values {
+        let ends = texts.place(first).zip(texts.place(first + rows - 1));
+        if ends.is_some_and(|(first, last)| last.end - first.start <= most) {
+            return rows;
+        }
+    }
     let mut total = 0;
     let fits = (first..first + rows).take_while(|&row| {
-        total += column.text(row).len();
+        total += column.text_of(row).map_or(0, |at| texts.len_of(at));
         total <= most
     });
     fits.count().max(1)
 }
 
 impl Room {
-    fn fill(&mut self, column: &HeldColumn<'_>, rows: Range<usize>) -> WcolResult<()> {
+    /// Make what is not lent as it lies of `rows` of `column`, which have at most `most` bytes of
+    /// text ([`fitting`]).
+    fn fill(&mut self, column: &HeldColumn<'_>, rows: Range<usize>, most: usize) -> WcolResult<()> {
         self.valid.clear();
-        if let HeldValues::Keyed { keys, entries } = &column.values {
-            let valid = |row| {
-                let entry = column.is_valid(row).then(|| keys.key(row)).flatten();
-                u8::from(entry.is_some_and(|entry| entries.is_valid(entry)))
-            };
+        if let HeldValues::Keyed { .. } = column.values {
+            let valid = |row| u8::from(column.text_of(row).is_some());
             refill(&mut self.valid, rows.clone().map(valid));
         } else if let Some(valid) = column.valid {
             refill(
@@ -405,31 +433,30 @@ impl Room {
                 rows.clone().map(|row| u8::from(valid.get(row))),
             );
         }
-        match &column.values {
+        match column.values {
             HeldValues::Bools(bits) => {
                 refill(&mut self.bools, rows.map(|row| u8::from(bits.get(row))));
             }
-            HeldValues::I8(values) => widen(&mut self.narrow, &values[rows]),
-            HeldValues::U8(values) => widen(&mut self.narrow, &values[rows]),
-            HeldValues::I16(values) => widen(&mut self.narrow, &values[rows]),
-            HeldValues::U16(values) => widen(&mut self.narrow, &values[rows]),
-            HeldValues::U32(values) => widen(&mut self.wide, &values[rows]),
-            HeldValues::U64(values) => {
-                self.checked(&values[rows], |value| value.try_into().ok())?
-            }
+            HeldValues::Ints(ints) => match ints {
+                Ints::I8(values) => widen(&mut self.narrow, &values[rows]),
+                Ints::U8(values) => widen(&mut self.narrow, &values[rows]),
+                Ints::I16(values) => widen(&mut self.narrow, &values[rows]),
+                Ints::U16(values) => widen(&mut self.narrow, &values[rows]),
+                Ints::U32(values) => widen(&mut self.wide, &values[rows]),
+                Ints::U64(values) => self.checked(&values[rows], |value| value.try_into().ok())?,
+                // Lent as they lie, as are those below.
+                Ints::I32(_) | Ints::I64(_) => {}
+            },
             HeldValues::I128(values) => self.checked(&values[rows], |value| {
                 i128::from_le_bytes(value).try_into().ok()
             })?,
-            _ if column.is_copied() => self.copy(column, rows),
-            HeldValues::LongText { .. } | HeldValues::Fixed { .. } | HeldValues::Keyed { .. } => {
-                self.places(column, rows)?;
+            HeldValues::F32(_) | HeldValues::F64(_) | HeldValues::Texts(Texts::Short { .. }) => {}
+            HeldValues::Texts(texts) | HeldValues::Keyed { entries: texts, .. } => {
+                match texts.bytes() {
+                    Some(_) => self.places(column, texts, rows)?,
+                    None => self.copy(column, texts, rows, most),
+                }
             }
-            HeldValues::I32(_)
-            | HeldValues::I64(_)
-            | HeldValues::F32(_)
-            | HeldValues::F64(_)
-            | HeldValues::Text { .. }
-            | HeldValues::Views { .. } => {}
         }
         Ok(())
     }
@@ -452,38 +479,52 @@ impl Room {
         Ok(())
     }
 
-    /// The texts of `rows`, one after another.
-    fn copy(&mut self, column: &HeldColumn<'_>, rows: Range<usize>) {
-        let texts = || rows.clone().map(|row| column.text(row));
-        refill(&mut self.lengths, texts().map(|text| text.len() as u32));
-        let mut end = 0;
-        let starts = self.lengths.iter().map(|len| {
-            let start = end;
-            end += len;
-            start
-        });
-        refill(&mut self.starts, starts);
+    /// The texts of `rows`, of at most `most` bytes, one after another.
+    fn copy(&mut self, column: &HeldColumn<'_>, texts: Texts<'_>, rows: Range<usize>, most: usize) {
+        self.starts.clear();
+        self.starts.reserve_exact(rows.len());
+        self.lengths.clear();
+        self.lengths.reserve_exact(rows.len());
         self.text.clear();
-        self.text.reserve_exact(end as usize);
-        texts().for_each(|text| self.text.extend_from_slice(text));
+        self.text.reserve_exact(most);
+        for row in rows {
+            let text = column.text_of(row).and_then(|at| texts.text(at));
+            let text = text.unwrap_or(&[]);
+            self.starts.push(self.text.len() as u32);
+            self.lengths.push(text.len() as u32);
+            self.text.extend_from_slice(text);
+        }
     }
 
     /// Where each text of `rows` is, from the first byte that one of them is at.
-    fn places(&mut self, column: &HeldColumn<'_>, rows: Range<usize>) -> WcolResult<()> {
-        let texts = || rows.clone().map(|row| column.place(row));
-        let filled = texts().filter(|text| !text.is_empty());
-        self.base = filled.map(|text| text.start).min().unwrap_or(0);
-        let last = texts().map(|text| text.end).max().unwrap_or(0);
-        if u32::try_from(last.saturating_sub(self.base)).is_err() {
+    fn places(
+        &mut self,
+        column: &HeldColumn<'_>,
+        texts: Texts<'_>,
+        rows: Range<usize>,
+    ) -> WcolResult<()> {
+        let place = |row| column.text_of(row).and_then(|at| texts.place(at));
+        let places = || rows.clone().map(|row| place(row).unwrap_or(0..0));
+        let (first, last) = places().fold((usize::MAX, 0), |(first, last), text| {
+            match text.is_empty() {
+                true => (first, last),
+                false => (first.min(text.start), last.max(text.end)),
+            }
+        });
+        self.base = first.min(last);
+        if u32::try_from(last - self.base).is_err() {
             let why = "a batch's text lies more than 4 GiB apart";
             return Err(WcolError::new(ErrorClass::Refused, why));
         }
-        let base = self.base;
-        refill(
-            &mut self.starts,
-            texts().map(|text| text.start.saturating_sub(base) as u32),
-        );
-        refill(&mut self.lengths, texts().map(|text| text.len() as u32));
+        self.starts.clear();
+        self.starts.reserve_exact(rows.len());
+        self.lengths.clear();
+        self.lengths.reserve_exact(rows.len());
+        for text in places() {
+            self.starts
+                .push(text.start.saturating_sub(self.base) as u32);
+            self.lengths.push(text.len() as u32);
+        }
         Ok(())
     }
 
@@ -494,7 +535,7 @@ impl Room {
         column: HeldColumn<'a>,
         rows: Range<usize>,
         all_valid: &'a [u8],
-    ) -> WcolResult<WcolColumn<'a>> {
+    ) -> WcolColumn<'a> {
         let nulls = match self.valid.is_empty() {
             true => &all_valid[..rows.len()],
             false => &self.valid,
@@ -509,49 +550,30 @@ impl Room {
             values,
             nulls,
         };
-        Ok(match column.values {
+        match column.values {
             HeldValues::Bools(_) => ints(IntValues::Bools(&self.bools)),
-            HeldValues::I8(_) | HeldValues::U8(_) | HeldValues::I16(_) | HeldValues::U16(_) => {
-                ints(IntValues::I32(&self.narrow))
-            }
-            HeldValues::U32(_) | HeldValues::U64(_) | HeldValues::I128(_) => {
-                ints(IntValues::I64(&self.wide))
-            }
-            HeldValues::I32(values) => ints(IntValues::I32(&values[rows])),
-            HeldValues::I64(values) => ints(IntValues::I64(&values[rows])),
+            HeldValues::Ints(values) => ints(match values {
+                Ints::I8(_) | Ints::U8(_) | Ints::I16(_) | Ints::U16(_) => {
+                    IntValues::I32(&self.narrow)
+                }
+                Ints::U32(_) | Ints::U64(_) => IntValues::I64(&self.wide),
+                Ints::I32(values) => IntValues::I32(&values[rows]),
+                Ints::I64(values) => IntValues::I64(&values[rows]),
+            }),
+            HeldValues::I128(_) => ints(IntValues::I64(&self.wide)),
             HeldValues::F32(values) => floats(FloatValues::F32(&values[rows])),
             HeldValues::F64(values) => floats(FloatValues::F64(&values[rows])),
-            HeldValues::Text { offsets, bytes } => WcolColumn::Utf8 {
+            HeldValues::Texts(Texts::Short { offsets, bytes }) => WcolColumn::Utf8 {
                 column: id,
                 offsets: &offsets[rows.start..rows.end + 1],
                 lengths: None,
                 bytes,
                 nulls,
             },
-            HeldValues::LongText { bytes, .. } | HeldValues::Fixed { bytes, .. } => {
-                self.placed(id, bytes, nulls)
+            HeldValues::Texts(texts) | HeldValues::Keyed { entries: texts, .. } => {
+                self.placed(id, texts.bytes().unwrap_or(&self.text), nulls)
             }
-            HeldValues::Views { .. } => self.placed(id, &self.text, nulls),
-            HeldValues::Keyed { entries, .. } => match entries.values {
-                HeldValues::Views { .. } => self.placed(id, &self.text, nulls),
-                HeldValues::Text { bytes, .. }
-                | HeldValues::LongText { bytes, .. }
-                | HeldValues::Fixed { bytes, .. } => self.placed(id, bytes, nulls),
-                HeldValues::Bools(_)
-                | HeldValues::I8(_)
-                | HeldValues::U8(_)
-                | HeldValues::I16(_)
-                | HeldValues::U16(_)
-                | HeldValues::I32(_)
-                | HeldValues::U32(_)
-                | HeldValues::I64(_)
-                | HeldValues::U64(_)
-                | HeldValues::I128(_)
-                | HeldValues::F32(_)
-                | HeldValues::F64(_)
-                | HeldValues::Keyed { .. } => return Err("a dictionary of no text".into()),
-            },
-        })
+        }
     }
 
     fn placed<'a>(&'a self, column: u32, bytes: &'a [u8], nulls: &'a [u8]) -> WcolColumn<'a> {

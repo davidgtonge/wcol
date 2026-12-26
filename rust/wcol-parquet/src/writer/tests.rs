@@ -226,7 +226,10 @@ fn a_failure_says_whether_the_writer_the_rows_or_the_engine_is_at_fault() {
 
     assert_eq!(
         failure(column("n", false, PhysicalType::Int64), gzip, &[]),
-        said(ErrorClass::Refused, "the writer has no Gzip")
+        said(
+            ErrorClass::Refused,
+            "WCOL does not write files compressed with gzip"
+        )
     );
     assert_eq!(
         failure(column("n", false, PhysicalType::Int96), default, &[]),

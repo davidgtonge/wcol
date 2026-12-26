@@ -39,6 +39,9 @@ pub enum Unread {
     /// An unsigned integer of its physical type's full width, whose statistics do not prove
     /// every value below the sign bit, from which WCOL's signed integers would read it wrong.
     Unsigned { bits: u8 },
+    /// Of a table in memory, of a type that WCOL has none for.
+    #[cfg(feature = "native")]
+    Held { ty: String },
 }
 
 impl core::fmt::Display for Refusal {
@@ -58,12 +61,13 @@ impl core::fmt::Display for Refusal {
                      every value below 2^{}",
                     bits - 1
                 ),
+                #[cfg(feature = "native")]
+                Unread::Held { ty } => {
+                    write!(f, "column {name} is {ty}, which WCOL does not read")
+                }
             },
             Self::ScanTask(why) => write!(f, "{why}"),
-            Self::Reducer(why) => write!(f, "the reducer cannot run its aggregate ({why:?})"),
-            Self::Finaliser(why) => {
-                write!(f, "the finaliser cannot read its partials ({why:?})")
-            }
+            Self::Reducer(why) | Self::Finaliser(why) => write!(f, "{why}"),
         }
     }
 }

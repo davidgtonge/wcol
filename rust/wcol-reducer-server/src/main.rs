@@ -20,6 +20,7 @@
 //! - `GET /health`: liveness.
 
 #![forbid(unsafe_code)]
+#![warn(clippy::unwrap_used)]
 
 mod protocol;
 

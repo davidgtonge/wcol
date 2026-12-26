@@ -15,8 +15,8 @@ use std::sync::Arc;
 use duckdb::duckdb_answers;
 use jobs::{
     any_rows_at_limit, capped_json_body, executors, fixture_path, footer, footer_bytes, for_native,
-    hits_subset_path, job, json_body, json_job, json_rows, native, native_answer, query,
-    same_answer, table_answer, thread_counts, FileRun,
+    hits_subset_path, job, json_body, json_job, json_rows, native, native_answer, native_orders,
+    query, same_answer, table_answer, thread_counts, FileRun,
 };
 use wcol::native_job::run_job;
 use wcol_data::error::ErrorClass;
@@ -30,7 +30,7 @@ use wcol_exec::tasks::scan::program::ScanProgram;
 use wcol_exec::transport::port_budget::{Slots, EDGE_BYTES};
 use wcol_exec::transport::spill::RunParts;
 use wcol_host::run_native::{
-    check_budget, run_native, Executor, NativeError, Order, Source, Threads,
+    check_budget, run_native, Executor, Memory, NativeError, Order, Source, Threads,
 };
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
@@ -2691,7 +2691,7 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
                     let why = error.as_str();
                     assert_eq!(error.class(), ErrorClass::Refused, "{mib} MiB: {why}");
                     assert!(
-                        why.contains("memory budget refused") && why.contains("TooLarge"),
+                        why.contains("memory budget refused") && why.contains("page at byte"),
                         "{mib} MiB: {why}"
                     );
                     refused += 1;
@@ -2703,6 +2703,129 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
             grew > 0 && refused > 0,
             "{nodes} scans from {least} MiB: {grew} grew, {refused} refused"
         );
+    }
+}
+
+/// A source elsewhere whose first read is out for a while, and then ends the run: it sets
+/// `stop`, or, `fails`, the read fails.
+#[derive(Debug)]
+struct EndsAtAPage<'a> {
+    file: &'a [u8],
+    stop: &'a std::sync::atomic::AtomicBool,
+    fails: bool,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl wcol_host::run_native::RangeRead for EndsAtAPage<'_> {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> wcol_data::error::WcolResult<()> {
+        use std::sync::atomic::Ordering;
+        use wcol_data::error::WcolError;
+        let from = offset as usize;
+        let read = (self.file.get(from..from + buf.len()))
+            .ok_or_else(|| WcolError::new(ErrorClass::BadInput, "out of range"))?;
+        buf.copy_from_slice(read);
+        if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if self.fails {
+                return Err(WcolError::new(
+                    ErrorClass::Retryable,
+                    "the source went away",
+                ));
+            }
+            self.stop.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+/// Eight scans that each grow for pages of 8 MiB, in the least budget their graph opens in,
+/// which has room for no growth. While one scan's first read is out, the other seven ask to
+/// grow and wait: no task runs, and none is refused, as the read that is out may free memory.
+/// A stop then ends the run as cancelled once the read lands, and a read that fails then fails
+/// it with the read's error. With neither, each growth is refused once nothing is out, on
+/// either executor, where the scans run side by side.
+#[test]
+fn a_stop_or_a_failed_read_ends_a_run_whose_scans_wait_to_grow() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use wcol::native_job::{json_job as native_job, NativeTable};
+    use wcol_host::run_native::run_until_stopped;
+    use wcol_plan::plan::job::PlannerHints;
+    const SCANS: u32 = 8;
+    let file = many_groups_fixture(SCANS as usize, 1 << 20);
+    let plan_within = |mib: u64| {
+        let hints = PlannerHints::native(Some(mib << 20));
+        let job = native_job(
+            &[NativeTable::one("t")],
+            "SELECT SUM(d), SUM(p) FROM t",
+            100,
+            hints,
+        );
+        wcol::native_job::plan(&PlanRequest {
+            max_nodes: SCANS,
+            batch_rows: 32_768,
+            job,
+            files: vec![TableFile::Parquet(footer(&file))],
+            iceberg: Vec::new(),
+            append: None,
+            min_bytes_per_node: Some(1),
+            hash_reducers: None,
+        })
+        .ok()
+    };
+    let threads = Threads::new(SCANS as usize);
+    let run = |planned: &JobPlan, mib: u64, fails: Option<bool>| {
+        let JobPlan::Json { exec, .. } = planned else {
+            panic!("expected json");
+        };
+        let stop = AtomicBool::new(false);
+        let source = EndsAtAPage {
+            file: &file,
+            stop: &stop,
+            fails: fails == Some(true),
+            reads: AtomicUsize::new(usize::from(fails.is_none())),
+        };
+        let sources = [Source::Remote(&source)];
+        run_until_stopped(exec, &sources, threads, mib << 20, &stop, |_| Vec::new())
+            .map(|ran| ran.memory)
+    };
+    let refused = |ran: Result<Memory, NativeError>| match ran {
+        Err(NativeError::Task { error, .. }) => error.class() == ErrorClass::Refused,
+        _ => false,
+    };
+    let (mib, planned) = (4..=512)
+        .step_by(4)
+        .filter_map(|mib| Some((mib, plan_within(mib)?)))
+        .find(|(mib, plan)| !matches!(run(plan, *mib, None), Err(NativeError::OverBudget { .. })))
+        .expect("a plan that opens");
+    assert!(
+        refused(run(&planned, mib, None)),
+        "{mib} MiB has room to grow"
+    );
+    let JobPlan::Json { exec, .. } = &planned else {
+        panic!("expected json");
+    };
+    for order in native_orders() {
+        let sources = [Source::Memory(&file)];
+        let ran = run_native(exec, &sources, order, mib << 20, |_| Vec::new());
+        let ran = ran.map(|ran| ran.memory);
+        match order {
+            // One scan claims every page before another opens, so its growths find room.
+            Order::Tiers => assert!(matches!(ran, Ok(memory) if memory.refusals == 0)),
+            Order::Seeded(_) => assert!(refused(ran), "{order:?}"),
+        }
+    }
+    for _ in 0..4 {
+        match run(&planned, mib, Some(false)) {
+            Err(NativeError::Cancelled) => {}
+            other => panic!("stopped at {mib} MiB: {other:?}"),
+        }
+        match run(&planned, mib, Some(true)) {
+            Err(NativeError::Task { error, .. }) => {
+                assert!(error.as_str().contains("the source went away"), "{error}");
+                assert_eq!(error.class(), ErrorClass::Retryable, "{mib} MiB");
+            }
+            other => panic!("a failed read at {mib} MiB: {other:?}"),
+        }
     }
 }
 
@@ -2994,29 +3117,80 @@ fn a_graph_over_the_budget_is_refused_with_its_floors() {
     ));
 }
 
-/// A threaded run whose reads fail while others are in flight fails with the read's error,
-/// rather than hanging, and drops no buffer an I/O thread still fills: the scope joins every
+/// A run whose reads fail while others are in flight fails with the read's error, rather than
+/// hanging, and drops no buffer an I/O thread still fills: a threaded run's scope joins every
 /// thread before a task goes. Here the source is cut short, so reads past its end fail.
 #[test]
-fn a_threaded_run_fails_with_reads_in_flight() {
+fn a_run_fails_with_reads_in_flight() {
     let file = fixture();
     let sql = "SELECT d, COUNT(*) AS c, SUM(p) AS s FROM t GROUP BY d";
     let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, r#","hashReducers":2"#) else {
         panic!("expected json");
     };
     let cut = &file[..file.len() / 2];
-    for threads in thread_counts() {
-        match run_native(&exec, &[Source::Memory(cut)], threads, u64::MAX, |_| {
+    for executor in executors() {
+        match run_native(&exec, &[Source::Memory(cut)], executor, u64::MAX, |_| {
             Vec::new()
         }) {
             Err(NativeError::Task { error, .. }) => {
                 assert!(
                     error.as_str().contains("out of range"),
-                    "{threads:?}: {error}"
+                    "{executor:?}: {error}"
                 );
-                assert_eq!(error.class(), ErrorClass::BadInput, "{threads:?}: {error}");
+                assert_eq!(error.class(), ErrorClass::BadInput, "{executor:?}: {error}");
             }
-            other => panic!("{threads:?}: {other:?}"),
+            other => panic!("{executor:?}: {other:?}"),
+        }
+    }
+}
+
+/// A sink whose caller stops the run as a step writes to it, or as its task ends and flushes it.
+struct StopsAt<'a> {
+    flush: bool,
+    stop: &'a std::sync::atomic::AtomicBool,
+}
+
+impl std::io::Write for StopsAt<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if !self.flush {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A stop before any task has run, or while one runs, cancels the run. One that comes as the
+/// last task is freed finds nothing left to stop, and the answer stands. The sink's task is the
+/// last to be freed on one worker; on more, one that fed it may still be ending its last pass,
+/// and the stop then cancels the run.
+#[test]
+fn a_stop_cancels_a_run_until_its_last_task_has_finished() {
+    use std::sync::atomic::AtomicBool;
+    use wcol_host::run_native::run_until_stopped;
+    let file = fixture();
+    let sql = "SELECT d, COUNT(*) AS c, SUM(p) AS s FROM t GROUP BY d";
+    let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, r#","hashReducers":2"#) else {
+        panic!("expected json");
+    };
+    let sources = [Source::Memory(&file)];
+    for threads in thread_counts() {
+        for (stopped, flush, cancels, answers) in [
+            (true, true, true, false),
+            (false, false, true, false),
+            (false, true, threads.workers > 1, true),
+        ] {
+            let stop = AtomicBool::new(stopped);
+            let sink = |_| StopsAt { flush, stop: &stop };
+            let ran = run_until_stopped(&exec, &sources, threads, u64::MAX, &stop, sink);
+            let case = format!("{threads:?}, stopped: {stopped}, at the flush: {flush}");
+            match ran.map(drop) {
+                Err(NativeError::Cancelled) => assert!(cancels, "{case}"),
+                other => assert!(answers && other.is_ok(), "{case}: {other:?}"),
+            }
         }
     }
 }
@@ -3582,7 +3756,7 @@ fn a_dictionary_past_its_likely_room_grows_by_a_grant() {
             match run(floors) {
                 Err(NativeError::Task { error, .. }) => assert!(
                     error.class() == ErrorClass::Refused
-                        && error.as_str().contains("DictionaryTooLarge"),
+                        && error.as_str().contains("the dictionary needs"),
                     "{sql} {executor:?}: {error}"
                 ),
                 other => panic!("{sql} {executor:?}: {:?}", other.map(|run| run.memory)),

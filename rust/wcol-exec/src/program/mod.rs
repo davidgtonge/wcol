@@ -5,6 +5,7 @@
 pub mod aggregates;
 pub mod codec;
 pub mod compute;
+pub mod error;
 pub mod result_columns;
 pub mod row_id;
 pub mod stream_program;

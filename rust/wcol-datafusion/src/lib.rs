@@ -2,6 +2,8 @@
 //! DataFusion's ([`WcolTable`]), and what a DataFusion query gives as a table of WCOL's
 //! ([`arrow_table`]). Batches change hands as Arrow, without a copy.
 
+#![warn(clippy::unwrap_used)]
+
 mod filter;
 
 use std::collections::HashSet;
@@ -262,3 +264,8 @@ pub async fn arrow_table(stream: SendableRecordBatchStream) -> Result<ArrowTable
 fn failed(why: WcolError) -> DataFusionError {
     DataFusionError::External(Box::new(why))
 }
+
+/// The examples of its document, compiled as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/datafusion.md")]
+struct Examples;

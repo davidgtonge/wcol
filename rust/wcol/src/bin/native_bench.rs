@@ -45,12 +45,7 @@
 //!
 //! `scripts/native-bench.ts` checks the answers against DuckDB and times it.
 
-// Until the workspace's lint table asks for these of every crate.
-#![warn(
-    clippy::unwrap_used,
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason
-)]
+#![warn(clippy::unwrap_used)]
 
 #[path = "native_bench/timing.rs"]
 mod timing;

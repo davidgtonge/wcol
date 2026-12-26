@@ -22,11 +22,14 @@ members = [
 resolver = "2"
 
 # Every crate takes these (`[lints] workspace = true`). CI denies warnings. Which crates may hold
-# `unsafe` is said at each crate's root.
+# `unsafe` is said at each crate's root, and so is `clippy::unwrap_used`: this table would ask it
+# of tests and examples too (`tests/architecture.test.ts` checks that no root forgets it).
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
 
 [workspace.lints.clippy]
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
 dbg_macro = "warn"
 todo = "warn"
 undocumented_unsafe_blocks = "warn"

@@ -135,7 +135,7 @@ pub(super) struct Lent {
     len: usize,
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "a task's buffer, lent to one I/O thread for one read or write"
 )]
@@ -167,7 +167,7 @@ pub(super) enum SpillIo {
 
 impl SpillIo {
     /// Write or read the file, on whichever thread runs it.
-    #[allow(
+    #[expect(
         unsafe_code,
         reason = "a task's buffer, lent to one I/O thread for one read or write"
     )]

@@ -11,9 +11,10 @@ use crate::program::codec::{
     decode_agg, decode_literal_list, decode_predicate, decode_sort_key, encode_agg,
     encode_literal_list, encode_predicate, encode_sort_key, push_u32, push_u64, push_var,
     push_var_signed, read_list, read_u32, read_u64, read_u8, read_var, read_var_list,
-    read_var_signed, read_var_u32, LogicalWireError,
+    read_var_signed, read_var_u32,
 };
 use crate::program::compute::{decode_computed, encode_computed};
+use crate::program::error::{unknown, Malformed, ProgramKind, WireError};
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_SCAN};
 use crate::program::types::{ClaimUnit, SortKey};
 use crate::tasks::finalise::coordinator::{
@@ -22,7 +23,6 @@ use crate::tasks::finalise::coordinator::{
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::tasks::scan::program::scanner::{decode_scanner_settings, encode_scanner_settings};
 use wcol_aggregate::combine::Route;
-use wcol_data::error::{WcolError, WcolResult};
 
 pub(super) const SCAN_WIRE_VERSION: u8 = 12;
 
@@ -47,24 +47,26 @@ pub fn encode_scan_program(program: &ScanProgram) -> Vec<u8> {
 }
 
 /// The body of a scan program, after its opcode.
-pub fn decode_scan_program(cur: &mut PlanCursor<'_>) -> WcolResult<ScanProgram> {
+pub fn decode_scan_program(cur: &mut PlanCursor<'_>) -> Result<ScanProgram, WireError> {
+    read_program(cur).map_err(|why| ProgramKind::Scan.malformed(why))
+}
+
+fn read_program(cur: &mut PlanCursor<'_>) -> Result<ScanProgram, Malformed> {
     let batch_rows = cur.u32()?;
     let catalog = cur.catalog()?;
     let len = cur.u32()? as usize;
     let mut body = cur.bytes(len)?;
-    if !cur.exhausted() {
-        return Err(WcolError::from("trailing bytes after scan program"));
+    cur.end()?;
+    let version = read_u8(&mut body)?;
+    if version != SCAN_WIRE_VERSION {
+        return Err(Malformed::Version(version));
     }
-    let wire = |err: LogicalWireError| WcolError::from(format!("scan program: {err:?}"));
-    if read_u8(&mut body).map_err(wire)? != SCAN_WIRE_VERSION {
-        return Err(wire(LogicalWireError::BadVersion));
-    }
-    let source = decode_source(&mut body).map_err(wire)?;
-    let computed = read_list(&mut body, decode_computed).map_err(wire)?;
-    let filter = read_list(&mut body, decode_predicate).map_err(wire)?;
-    let output = decode_output(&mut body).map_err(wire)?;
+    let source = decode_source(&mut body)?;
+    let computed = read_list(&mut body, decode_computed)?;
+    let filter = read_list(&mut body, decode_predicate)?;
+    let output = decode_output(&mut body)?;
     if !body.is_empty() {
-        return Err(wire(LogicalWireError::TrailingBytes));
+        return Err(Malformed::TrailingBytes);
     }
     Ok(ScanProgram {
         batch_rows,
@@ -100,7 +102,7 @@ fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
     }
 }
 
-fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
+fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, Malformed> {
     let claim_units = read_var_list(cur, |cur| {
         Ok(ClaimUnit {
             id: read_var_u32(cur)?,
@@ -113,13 +115,13 @@ fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
         1 => ScanInput::Csv(csv::CsvInput::decode(cur)?),
         #[cfg(feature = "native")]
         2 => ScanInput::Held(held::HeldInput::decode(cur)?),
-        _ => return Err(LogicalWireError::UnknownTag),
+        tag => return unknown("scan input", tag),
     };
     Ok(ScanSource { input, claim_units })
 }
 
-pub(super) fn read_source(cur: &mut &[u8]) -> Result<u16, LogicalWireError> {
-    u16::try_from(read_var(cur)?).map_err(|_| LogicalWireError::UnknownTag)
+pub(super) fn read_source(cur: &mut &[u8]) -> Result<u16, Malformed> {
+    u16::try_from(read_var(cur)?).map_err(|_| Malformed::Invalid("a source past 16 bits"))
 }
 
 fn encode_row_groups(RowGroups { groups, scan }: &RowGroups, out: &mut Vec<u8>) {
@@ -157,7 +159,7 @@ fn encode_row_groups(RowGroups { groups, scan }: &RowGroups, out: &mut Vec<u8>) 
     }
 }
 
-fn decode_row_groups(cur: &mut &[u8]) -> Result<RowGroups, LogicalWireError> {
+fn decode_row_groups(cur: &mut &[u8]) -> Result<RowGroups, Malformed> {
     let scan = decode_scanner_settings(cur)?;
     let groups = read_var_list(cur, |cur| {
         Ok(IngestGroup {
@@ -169,7 +171,7 @@ fn decode_row_groups(cur: &mut &[u8]) -> Result<RowGroups, LogicalWireError> {
                     column: read_var_u32(cur)?,
                     offset: read_var(cur)?,
                     codec: i32::try_from(read_var_signed(cur)?)
-                        .map_err(|_| LogicalWireError::UnknownTag)?,
+                        .map_err(|_| Malformed::Invalid("a codec past 32 bits"))?,
                     length: read_var_u32(cur)?,
                     dict_encoded: read_bool(cur)?,
                     uncompressed: read_var(cur)?,
@@ -178,16 +180,17 @@ fn decode_row_groups(cur: &mut &[u8]) -> Result<RowGroups, LogicalWireError> {
                     int_range: match read_u8(cur)? {
                         0 => None,
                         1 => Some((read_var_signed(cur)?, read_var_signed(cur)?)),
-                        _ => return Err(LogicalWireError::UnknownTag),
+                        tag => return unknown("integer range's flag", tag),
                     },
                 })
             })?,
             deleted: {
                 let mut next = Some(0u32);
                 read_var_list(cur, |cur| {
-                    let row = next.and_then(|next| next.checked_add(read_var_u32(cur).ok()?));
+                    let kept = read_var_u32(cur)?;
+                    let row = next.and_then(|next| next.checked_add(kept));
                     next = row.and_then(|row| row.checked_add(1));
-                    row.ok_or(LogicalWireError::UnknownTag)
+                    row.ok_or(Malformed::Invalid("a deleted row past 32 bits"))
                 })?
                 .into()
             },
@@ -211,17 +214,17 @@ fn encode_combine(combine: &Combine, out: &mut Vec<u8>) {
     push_u64(out, combine.smallest.unwrap_or(0));
 }
 
-fn decode_combine(cur: &mut &[u8]) -> Result<Combine, LogicalWireError> {
+fn decode_combine(cur: &mut &[u8]) -> Result<Combine, Malformed> {
     let group_by = read_list(cur, read_u32)?;
     let aggregates = read_list(cur, decode_agg)?;
     let partitions = read_u32(cur)?;
     if partitions == 0 {
-        return Err(LogicalWireError::UnknownTag);
+        return Err(Malformed::Invalid("a combine into no partitions"));
     }
     let route = match read_u8(cur)? {
         0 => Route::Key,
         1 => Route::Group,
-        _ => return Err(LogicalWireError::UnknownTag),
+        tag => return unknown("route of a combine", tag),
     };
     Ok(Combine {
         group_by,
@@ -299,17 +302,13 @@ pub(crate) fn encode_output(output: &ScanOutput, out: &mut Vec<u8>) {
     }
 }
 
-pub(crate) fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, LogicalWireError> {
+pub(crate) fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, Malformed> {
     Ok(match read_u8(cur)? {
         0 => ScanOutput::Combine(vec![decode_combine(cur)?]),
         2 => {
-            let n = read_u32(cur)? as usize;
-            if n < 2 {
-                return Err(LogicalWireError::UnknownTag);
-            }
-            let mut combines = Vec::with_capacity(n);
-            for _ in 0..n {
-                combines.push(decode_combine(cur)?);
+            let combines = read_list(cur, decode_combine)?;
+            if combines.len() < 2 {
+                return Err(Malformed::Invalid("a list of fewer than two combines"));
             }
             ScanOutput::Combine(combines)
         }
@@ -322,7 +321,7 @@ pub(crate) fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, LogicalWireEr
                     keys: read_list(cur, decode_sort_key)?,
                 }),
                 2 => Keep::Any(read_u64(cur)?),
-                _ => return Err(LogicalWireError::UnknownTag),
+                tag => return unknown("choice of the rows to keep", tag),
             };
             let send = match read_u8(cur)? {
                 0 => RowSend::Coordinator,
@@ -346,7 +345,7 @@ pub(crate) fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, LogicalWireEr
                     max_iterations: read_u32(cur)?,
                     tolerance: f64::from_bits(read_u64(cur)?),
                 }),
-                _ => return Err(LogicalWireError::UnknownTag),
+                tag => return unknown("way to send rows", tag),
             };
             ScanOutput::Rows(Rows {
                 columns,
@@ -354,7 +353,7 @@ pub(crate) fn decode_output(cur: &mut &[u8]) -> Result<ScanOutput, LogicalWireEr
                 send,
             })
         }
-        _ => return Err(LogicalWireError::UnknownTag),
+        tag => return unknown("scan output", tag),
     })
 }
 
@@ -389,18 +388,18 @@ fn push_option(out: &mut Vec<u8>, value: Option<u64>) {
     }
 }
 
-fn read_option(cur: &mut &[u8]) -> Result<Option<u64>, LogicalWireError> {
+fn read_option(cur: &mut &[u8]) -> Result<Option<u64>, Malformed> {
     match read_u8(cur)? {
         0 => Ok(None),
         1 => Ok(Some(read_var(cur)?)),
-        _ => Err(LogicalWireError::UnknownTag),
+        tag => unknown("option's flag", tag),
     }
 }
 
-fn read_bool(cur: &mut &[u8]) -> Result<bool, LogicalWireError> {
+fn read_bool(cur: &mut &[u8]) -> Result<bool, Malformed> {
     match read_u8(cur)? {
         0 => Ok(false),
         1 => Ok(true),
-        _ => Err(LogicalWireError::UnknownTag),
+        tag => unknown("flag", tag),
     }
 }

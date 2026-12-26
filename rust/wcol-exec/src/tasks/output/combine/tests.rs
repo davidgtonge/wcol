@@ -14,6 +14,7 @@ use wcol_aggregate::pack::{Packing, CANONICAL, MAX_FIXED};
 use wcol_aggregate::schema::{put_key, read_key, Part};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_data::catalog::{ColumnKind, PhysicalType};
+use wcol_data::error::ErrorClass;
 use wcol_data::{DictEntries, DictRef, DictionaryValues};
 
 use crate::tasks::reduce::frames::decode;

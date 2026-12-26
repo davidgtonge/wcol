@@ -918,8 +918,8 @@ fn a_host_that_refuses_spill_fails_the_merge() {
         s.complete_spill(HostAnswer::run(false)).unwrap()
     });
     let error = error.unwrap_err();
-    // The reducer's typed I/O error: the spill's first operation, refused.
-    assert!(error.as_str().contains("Io(Op("), "{error}");
+    // The reducer's own I/O error: the spill's first operation, refused.
+    assert!(error.as_str().contains("a spill file"), "{error}");
 }
 
 /// A streaming finaliser: one producer, a reducer's final groups.

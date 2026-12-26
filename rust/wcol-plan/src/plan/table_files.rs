@@ -1,7 +1,7 @@
 //! The files of a job's tables, as planning reads them: Parquet footers, what samples say of a
 //! CSV file, or what a table in memory is in place of a file.
 
-use crate::plan::refusal::bad_input;
+use crate::plan::refusal::{bad_input, Unread};
 use std::sync::Arc;
 use wcol_data::catalog::PhysicalType;
 
@@ -44,7 +44,7 @@ impl TableFile {
             #[cfg(feature = "csv")]
             Self::Csv(csv) => &csv.leaves,
             #[cfg(feature = "native")]
-            Self::Held(held) => &held.leaves,
+            Self::Held(held) => held.leaves(),
         }
     }
 
@@ -109,6 +109,22 @@ impl<'a> TableFiles<'a> {
         }
     }
 
+    /// Why no query reads `column` whatever its leaf says, if none does: of a table in memory, whose
+    /// types may be none of a file's.
+    #[cfg_attr(
+        not(feature = "native"),
+        expect(unused_variables, reason = "only a table in memory has such columns")
+    )]
+    pub fn unread(&self, column: u32) -> Option<Unread> {
+        match self {
+            Self::Parquet(_) => None,
+            #[cfg(feature = "csv")]
+            Self::Csv(_) => None,
+            #[cfg(feature = "native")]
+            Self::Held(held) => held.unread(column).map(|ty| Unread::Held { ty: ty.into() }),
+        }
+    }
+
     /// The columns its files share: the first's, once each other's match them.
     pub fn leaves(&self) -> WcolResult<&'a [Leaf]> {
         let objects = match self {
@@ -116,7 +132,7 @@ impl<'a> TableFiles<'a> {
             #[cfg(feature = "csv")]
             Self::Csv(csv) => return Ok(&csv.leaves),
             #[cfg(feature = "native")]
-            Self::Held(held) => return Ok(&held.leaves),
+            Self::Held(held) => return Ok(held.leaves()),
         };
         let [(_, first), rest @ ..] = objects.as_slice() else {
             return Err(bad_input("a table needs at least one object"));
@@ -146,7 +162,7 @@ impl<'a> TableFiles<'a> {
             #[cfg(feature = "csv")]
             Self::Csv(_) => vec![false; leaves.len()],
             #[cfg(feature = "native")]
-            Self::Held(held) => held.columns.iter().map(|column| !column.nulls).collect(),
+            Self::Held(held) => held.null_free().collect(),
         };
         let column = |(leaf, null_free): (&Leaf, bool)| CatalogColumn {
             name: leaf.name.clone(),
@@ -201,7 +217,7 @@ impl<'a> TableFiles<'a> {
             #[cfg(feature = "csv")]
             Self::Csv(csv) => ParquetMetadataCatalog::without_statistics(&csv.leaves),
             #[cfg(feature = "native")]
-            Self::Held(held) => ParquetMetadataCatalog::without_statistics(&held.leaves),
+            Self::Held(held) => ParquetMetadataCatalog::without_statistics(held.leaves()),
         }
     }
 }

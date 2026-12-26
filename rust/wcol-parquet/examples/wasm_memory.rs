@@ -12,7 +12,7 @@
 //! cargo run --release --example wasm_memory
 //! ```
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod support;
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -27,7 +27,7 @@ struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
-#[allow(
+#[expect(
     clippy::undocumented_unsafe_blocks,
     reason = "each call hands the caller's own arguments to `System`; the counters only observe it"
 )]

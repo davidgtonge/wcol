@@ -3,7 +3,8 @@
 
 use wcol_parquet::Budgets;
 
-use crate::program::codec::{push_var, read_var_list, read_var_u32, LogicalWireError};
+use crate::program::codec::{push_var, read_var_list, read_var_u32};
+use crate::program::error::Malformed;
 
 /// Rows `start..start + rows` of chunk `chunk` of the table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +51,7 @@ impl HeldInput {
         }
     }
 
-    pub(super) fn decode(cur: &mut &[u8]) -> Result<Self, LogicalWireError> {
+    pub(super) fn decode(cur: &mut &[u8]) -> Result<Self, Malformed> {
         Ok(Self {
             source: super::read_source(cur)?,
             columns: read_var_list(cur, read_var_u32)?,

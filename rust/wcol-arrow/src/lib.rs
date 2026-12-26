@@ -2,6 +2,7 @@
 //! (`docs/arrow.md`), for a program that has those crates already. Both go through
 //! [`wcol::arrow_c`], without a copy.
 
+#![warn(clippy::unwrap_used)]
 #![deny(unsafe_code)] // Allowed where Arrow's C structs change hands.
 
 use std::sync::atomic::AtomicBool;
@@ -143,3 +144,8 @@ fn taken(mut batch: ArrowArray, schema: &SchemaRef) -> Result<RecordBatch, Arrow
     };
     RecordBatch::try_new(Arc::clone(schema), columns.into_parts().1)
 }
+
+/// The examples of its document, compiled as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/arrow.md")]
+struct Examples;

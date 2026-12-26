@@ -10,12 +10,7 @@
 //! but with memory bounded by its config as rows arrive, not sized at open. `writer.rs` says how
 //! its rules differ from the scanner's.
 #![deny(unsafe_code)]
-// Until the workspace's lint table asks for these of every crate.
-#![warn(
-    clippy::unwrap_used,
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason
-)]
+#![warn(clippy::unwrap_used)]
 
 mod alloc;
 pub mod arena;
@@ -240,7 +235,7 @@ impl<'a> Batch<'a> {
 }
 
 /// Why bytes in a page cannot be decoded. Kernels say what is wrong; the scanner adds where
-/// (the column and row group).
+/// ([`ColumnError`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Malformed {
     /// Data ends before what it declares.
@@ -280,4 +275,43 @@ pub enum Malformed {
     NoDictionary,
     /// A V2 page whose definition levels hold a different number of NULLs from its header.
     NullCount,
+}
+
+/// What is wrong with the page, "it", for whoever has the file.
+impl std::fmt::Display for Malformed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Truncated => "its data ends before all the values it says it holds",
+            Self::Varint => "a number in it is longer than its type allows",
+            Self::BitWidth(width) => {
+                return write!(
+                    f,
+                    "it gives each number {width} bits, more than Parquet allows"
+                )
+            }
+            Self::LevelOverflow => "a repeated number in it does not fit the bits it is given",
+            Self::DictionaryId(id) => {
+                return write!(f, "it uses entry {id} of a dictionary that has fewer")
+            }
+            Self::DeltaHeader => "it is delta-encoded in blocks of a size Parquet does not allow",
+            Self::Length => "a value's length is negative or past 4 GiB",
+            Self::Prefix => "a value repeats more of the value before it than there is",
+            Self::ValueTooLong => "a value is longer than the page can hold",
+            Self::Snappy => "its Snappy data is damaged",
+            Self::PageSize => "its data is not of the size its header gives",
+            Self::Gzip => "its gzip data is damaged",
+            Self::Zstd => "its ZSTD data is damaged",
+            Self::Checksum => "its data does not match its checksum",
+            Self::Header => "its header is damaged, or does not fit the column",
+            Self::Encoding(9) => "it is encoded as BYTE_STREAM_SPLIT, which WCOL does not read",
+            Self::Encoding(code) => {
+                return write!(
+                    f,
+                    "it has encoding {code}, which WCOL does not read for this column's type"
+                )
+            }
+            Self::NoDictionary => "it uses a dictionary, and the column has none here",
+            Self::NullCount => "it holds a different number of NULLs than its header says",
+        })
+    }
 }

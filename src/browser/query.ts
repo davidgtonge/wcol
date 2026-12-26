@@ -58,7 +58,7 @@ export async function runBrowserQuery(
   openSpill: () => Promise<SpillFile>,
   confirmDownload: (bytes: number) => Promise<boolean> = async () => true,
   startThreads: () => Promise<QueryThreads> = async () => {
-    throw new Error("this host starts no threads");
+    throw new WcolError("bug", "this host starts no threads");
   },
 ): Promise<{ text: string; stats: QueryStats }> {
   const reader = counted(source);

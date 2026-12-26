@@ -3,7 +3,7 @@
  * which keeps its class (a posted `Error` loses it).
  */
 
-import { errorReceipt, receiptError, type ErrorReceipt } from "../runtime/error-class.ts";
+import { errorReceipt, receiptError, WcolError, type ErrorReceipt } from "../runtime/error-class.ts";
 
 /** A message port, or a worker as one. */
 export type Port = {
@@ -36,7 +36,7 @@ export function connect<Theirs extends Methods>(port: Port, methods: Methods): C
   const answer = async ({ call, method, args }: Call): Promise<void> => {
     try {
       const run = methods[method];
-      if (!run) throw new Error(`no method ${method}`);
+      if (!run) throw new WcolError("bug", `no method ${method}`);
       const { value, transfer } = await run(args as never);
       port.postMessage({ reply: call, value }, transfer);
     } catch (error) {
@@ -50,7 +50,7 @@ export function connect<Theirs extends Methods>(port: Port, methods: Methods): C
     }
     const waiter = waiting.get(data.reply);
     waiting.delete(data.reply);
-    if ("failed" in data) waiter?.reject(receiptError(data.failed) ?? new Error("a call failed without a message"));
+    if ("failed" in data) waiter?.reject(receiptError(data.failed) ?? new WcolError("bug", "a call failed without a message"));
     else waiter?.resolve(data.value);
   });
   return (method, args, transfer = []) =>

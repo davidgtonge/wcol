@@ -53,13 +53,13 @@ const queryPort: Port = {
 
 const openThread: OpenThread = (failed) => {
   const worker = new Worker(import.meta.url, { type: "module", name: THREAD });
-  worker.addEventListener("error", (event) => failed(new Error(`a query thread failed: ${event.message || "it did not load"}`)));
+  worker.addEventListener("error", (event) => failed(new WcolError("retryable", `a query thread failed: ${event.message || "it did not load"}`)));
   return worker;
 };
 
 function threadsOf({ threads, memoryBytes }: QueryMessage): number {
   if (canRunThreads()) return threads ?? defaultThreads(navigator.hardwareConcurrency, memoryBytes);
-  if (threads !== undefined && threads > 1) throw new Error("this browser cannot run a query on threads: it does not pass streams between workers");
+  if (threads !== undefined && threads > 1) throw new WcolError("refused", "this browser cannot run a query on threads: it does not pass streams between workers");
   return 1;
 }
 

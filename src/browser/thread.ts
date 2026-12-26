@@ -7,7 +7,7 @@
 
 import { bytesSink, createInProcessRemote, type InProcessRemote } from "../runtime/coordinator/in-process.ts";
 import type { EdgeDestination, PreparedTask, RunnableTask, ScanOutput, TaskOutput } from "../runtime/coordinator/run-graph.ts";
-import { errorReceipt, receiptError, type ErrorReceipt } from "../runtime/error-class.ts";
+import { errorReceipt, receiptError, WcolError, type ErrorReceipt } from "../runtime/error-class.ts";
 import { instantiateWasm } from "../runtime/host/wasm.ts";
 import { connect, moved, type Caller, type Port } from "./calls.ts";
 import { blobSource, counted } from "./source.ts";
@@ -43,12 +43,12 @@ function threadMethods(query: Caller<QueryMethods>, openSpill: () => Promise<Spi
   let graphs = 0;
   let current: Running | undefined;
   const running = (): Running => {
-    if (!current) throw new Error("the thread has no graph");
+    if (!current) throw new WcolError("bug", "the thread has no graph");
     return current;
   };
   const taskOf = (taskId: number): PreparedTask => {
     const task = running().prepared.get(taskId);
-    if (!task) throw new Error(`the thread has no task ${taskId}`);
+    if (!task) throw new WcolError("bug", `the thread has no task ${taskId}`);
     return task;
   };
   const accept = async ({ taskId, input, stream }: Edge) => {

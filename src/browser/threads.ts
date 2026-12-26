@@ -6,7 +6,7 @@
 
 import { COORDINATOR_SLOT } from "../runtime/execution-graph.ts";
 import type { GraphRemote } from "../runtime/coordinator/run-graph.ts";
-import { errorReceipt, receiptError } from "../runtime/error-class.ts";
+import { errorReceipt, receiptError, WcolError } from "../runtime/error-class.ts";
 import { connect, moved, movedBytes, type Caller, type Port } from "./calls.ts";
 import type { ThreadMethods } from "./thread.ts";
 
@@ -65,7 +65,7 @@ export function canRunThreads(): boolean {
 export async function startThreads(count: number, module: WebAssembly.Module, open: OpenThread, file?: Blob): Promise<QueryThreads> {
   let current: ThreadHost | undefined;
   const host = (): ThreadHost => {
-    if (!current) throw new Error("a thread asked for work before its graph began");
+    if (!current) throw new WcolError("bug", "a thread asked for work before its graph began");
     return current;
   };
   let failed: (error: Error) => void = () => undefined;
@@ -88,7 +88,7 @@ export async function startThreads(count: number, module: WebAssembly.Module, op
   }
   const of = ({ slot }: { slot: number }): Caller<ThreadMethods> => {
     const thread = threads[slot % count];
-    if (!thread) throw new Error(`slot ${slot} has no thread`);
+    if (!thread) throw new WcolError("bug", `slot ${slot} has no thread`);
     return thread.call;
   };
   const remote: GraphRemote = {
@@ -99,7 +99,7 @@ export async function startThreads(count: number, module: WebAssembly.Module, op
       if (output.kind === "stream" && body) output.attach(body);
       return {
         accept: async () => {
-          throw new Error(`task ${taskId} takes its edges on its thread, from the threads that send them`);
+          throw new WcolError("bug", `task ${taskId} takes its edges on its thread, from the threads that send them`);
         },
         completeInput: async (input) => call("completeInput", { taskId, input }),
         seal: () => call("seal", taskId),

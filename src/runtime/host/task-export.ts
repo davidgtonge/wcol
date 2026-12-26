@@ -103,14 +103,16 @@ export function startTaskExport<T>(sink: Sink<T>, through?: ShardExport): TaskEx
   });
   // A failed export reads no more: the task's next write fails with it rather than waiting.
   exporting.catch((error: unknown) => pipe.abort(error));
+  // A write or a close that fails met a pipe the export's failure cut: that failure is the one to tell.
+  const intoExport = (sent: Promise<void>): Promise<void> =>
+    sent.catch(async (met: unknown) => {
+      await exporting;
+      throw met;
+    });
   return {
-    write: (_port, chunk) => writer.write(chunk),
+    write: (_port, chunk) => intoExport(writer.write(chunk)),
     end: async () => {
-      // A close that fails met a pipe the export's failure cut: that failure is the one to tell.
-      await writer.close().catch(async (met: unknown) => {
-        await exporting;
-        throw met;
-      });
+      await intoExport(writer.close());
       await exporting;
       return finish();
     },

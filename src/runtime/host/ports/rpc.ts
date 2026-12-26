@@ -6,11 +6,7 @@
  */
 
 import { WcolError } from "../../error-class.ts";
-
-type SharedBytePool = {
-  acquire(bytes: number): Promise<void>;
-  release(bytes: number): void;
-};
+import type { SharedBytePool } from "../shared-byte-pool.ts";
 
 /**
  * How a pipe ended. A cut drops what was queued, so only the first is told; a pipe its writer
@@ -97,7 +93,7 @@ export function createBoundedBytePipe(options: BoundedBytePipeOptions): BoundedB
     if (!chunk) return undefined;
     buffered -= chunk.byteLength;
     bytesRead += chunk.byteLength;
-    if (chunk.byteLength > 0) shared?.release(chunk.byteLength);
+    shared?.release(chunk.byteLength);
     notifyWrite();
     return chunk;
   };
@@ -106,7 +102,7 @@ export function createBoundedBytePipe(options: BoundedBytePipeOptions): BoundedB
   const cut = (action: "abort" | "cancel", reason: unknown): boolean => {
     if (end.kind === "cut" || (end.kind === "closed" && queue.length === 0)) return false;
     end = { kind: "cut", action, reason };
-    if (buffered > 0) shared?.release(buffered);
+    shared?.release(buffered);
     buffered = 0;
     queue.length = 0;
     // The reader is told by its stream, which errors or is cancelled; a writer waiting for room, here.

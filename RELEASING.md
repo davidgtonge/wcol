@@ -26,7 +26,11 @@ A release is a git tag `vMAJOR.MINOR.PATCH`, such as `v0.2.1`. The tag is the on
    - `codeql.yml` scans the code. It blocks nothing: read what it found before publishing.
 4. Write the draft release's notes on GitHub and publish it. The notes are the change log: there is no `CHANGELOG` file, and past releases are at [github.com/davidgtonge/wcol/releases](https://github.com/davidgtonge/wcol/releases).
 5. Approve the `npm` environment on the `npm packages` run.
-6. The site is published by hand: run the `Pages` workflow from `main` if the docs changed.
+6. The site is published by hand, as it is in the release. `main`'s docs may already describe what the release does not have:
+
+   ```bash
+   gh workflow run pages.yml -f tag=v0.2.2
+   ```
 
 To build and test the packages of a tag again (`npm.yml` publishes only from a pushed tag; `pypi.yml` would publish if `PYPI_PUBLISH` were `on`):
 

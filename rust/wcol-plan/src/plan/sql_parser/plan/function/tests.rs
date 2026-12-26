@@ -43,6 +43,11 @@ fn a_function_plans_as_the_expression_it_is() {
         ("DATE_PART('dow', d)", "EXTRACT(DAYOFWEEK FROM d)"),
         ("DATETRUNC('quarter', d)", "DATE_TRUNC('quarter', d)"),
         ("IFNULL(n, 0)", "COALESCE(n, 0)"),
+        ("TRY_CAST(n AS DOUBLE)", "CAST(n AS DOUBLE)"),
+        ("TRY_CAST(n AS VARCHAR)", "CAST(n AS VARCHAR)"),
+        ("POW(n, f)", "POWER(n, f)"),
+        ("LOG(n)", "LOG10(n)"),
+        ("LOG(2, n)", "LOG10(n) / LOG10(2)"),
         ("ABS(n)", "CASE WHEN n < 0 THEN 0 - n ELSE n END"),
         ("CEIL(n)", "n"),
         ("GREATEST(n, NULL, n)", "GREATEST(n)"),
@@ -88,7 +93,10 @@ fn a_function_of_what_it_does_not_take_is_refused() {
         "YEAR(n)",
         "DATE_DIFF('week', d, d)",
         "DATE_DIFF('day', n, d)",
-        "SQRT(n)",
+        "SQRT(a)",
+        "POWER(n, d)",
+        "LOG(a)",
+        "TRY_CAST(a AS INTEGER)",
     ] {
         let refused = plan(expr);
         assert!(
@@ -96,4 +104,33 @@ fn a_function_of_what_it_does_not_take_is_refused() {
             "{expr}: {refused:?}"
         );
     }
+}
+
+/// Each level of a nested expression is planned once: twice each would be 2^30 steps here.
+#[test]
+fn a_nested_expression_plans_in_a_step_a_level() {
+    for (open, close) in [
+        ("CAST(", " AS BIGINT)"),
+        ("CAST(", " AS DOUBLE)"),
+        ("TRY_CAST(", " AS INTEGER)"),
+        ("SQRT(", ")"),
+        ("LOG(", ")"),
+        ("LOG(2, ", ")"),
+        ("LOG(", ", 2)"),
+        ("ROUND(", ")"),
+        ("ABS(", ")"),
+        ("GREATEST(", ", 1)"),
+        ("CASE WHEN n > 1 THEN ", " END"),
+        ("(", " + 1)"),
+        ("(-", ")"),
+    ] {
+        let nested = format!("{}f{}", open.repeat(30), close.repeat(30));
+        assert!(plan(&nested).is_ok(), "{open}{close}");
+    }
+    let lengths = format!(
+        "{}n{}",
+        "LENGTH(CAST(".repeat(20),
+        " AS VARCHAR))".repeat(20)
+    );
+    assert!(plan(&lengths).is_ok());
 }

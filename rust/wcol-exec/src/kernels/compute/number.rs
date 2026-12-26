@@ -17,7 +17,7 @@ use wcol_data::{Entries, EntryKind, FloatValues, IntValues, WcolBatch, WcolColum
 use wcol_predicate::CmpOp;
 
 use super::read_column;
-use crate::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Ticks, Type};
+use crate::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, MathFn, Ticks, Type};
 use crate::program::types::round;
 
 /// The integers an integer column holds, at its physical width.
@@ -79,6 +79,8 @@ enum IntOp {
     /// The day of a time that counts this many a day.
     Day(i64),
     Cast(Fit),
+    /// A `TRY_CAST`: a value past them is NULL.
+    TryCast(Fit),
     /// A date's or time's field, or its start, of values counting this many a day.
     Part(DateField, i64),
     Trunc(DateField, i64),
@@ -105,6 +107,27 @@ enum Fit {
 enum FloatToInt {
     Compare(CmpOp, u32),
     Cast(Fit),
+    TryCast(Fit),
+}
+
+impl Fit {
+    fn keeps(self, value: i64) -> Option<i64> {
+        let width = match self {
+            Fit::Int32 => INT32,
+            Fit::Int64 => INT64,
+        };
+        Some(value).filter(|value| width.contains(value))
+    }
+
+    /// `x` as DuckDB casts a DOUBLE, half to even: none past the range, or of no number.
+    fn rounded(self, x: f64) -> Option<i64> {
+        let x = x.round_ties_even();
+        let fits = match self {
+            Fit::Int32 => (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&x),
+            Fit::Int64 => (-TWO_63..TWO_63).contains(&x),
+        };
+        fits.then_some(x as i64)
+    }
 }
 
 /// Floats of floats.
@@ -113,7 +136,7 @@ enum FloatOp {
     Arith(ArithOp, u32),
     /// A cast to a float: the operand as a float reads it.
     Cast,
-    Floor,
+    Math(MathFn),
     Round(i32),
 }
 
@@ -151,6 +174,9 @@ impl Number {
                             ArithOp::Div => {
                                 return Err("not a number expression: an integer quotient".into())
                             }
+                            ArithOp::Pow => {
+                                return Err("not a number expression: an integer power".into())
+                            }
                         };
                         Kernel::Ints(IntOp::Arith(op, right), Buffers::two(batch_rows))
                     }
@@ -169,21 +195,29 @@ impl Number {
             }
             ColumnExpr::Cast { column, to } => {
                 let fit = match to {
-                    CastTo::Int32 => Fit::Int32,
-                    CastTo::Int64 | CastTo::Float | CastTo::Date(_) => Fit::Int64,
+                    CastTo::Int32 | CastTo::TryInt32 => Fit::Int32,
+                    CastTo::Int64 | CastTo::TryInt64 | CastTo::Float | CastTo::Date(_) => {
+                        Fit::Int64
+                    }
                 };
+                let tried = matches!(to, CastTo::TryInt32 | CastTo::TryInt64);
                 let kernel = match to {
                     CastTo::Float => Kernel::Floats(FloatOp::Cast, Buffers::one(batch_rows)),
                     _ if float(column) => {
-                        Kernel::FloatsToInts(FloatToInt::Cast(fit), Buffers::one(batch_rows))
+                        let op = match tried {
+                            true => FloatToInt::TryCast(fit),
+                            false => FloatToInt::Cast(fit),
+                        };
+                        Kernel::FloatsToInts(op, Buffers::one(batch_rows))
                     }
                     CastTo::Date(unit) => part(IntOp::Day(Ticks::Of(unit).per_day())),
                     CastTo::Int32 | CastTo::Int64 => part(IntOp::Cast(fit)),
+                    CastTo::TryInt32 | CastTo::TryInt64 => part(IntOp::TryCast(fit)),
                 };
                 (column, None, kernel)
             }
-            ColumnExpr::Floor { column } => {
-                let kernel = Kernel::Floats(FloatOp::Floor, Buffers::one(batch_rows));
+            ColumnExpr::Math { column, f } => {
+                let kernel = Kernel::Floats(FloatOp::Math(f), Buffers::one(batch_rows));
                 (column, None, kernel)
             }
             ColumnExpr::Round { column, places } => {
@@ -285,15 +319,8 @@ impl Number {
                     IntOp::Day(per_day) => {
                         checked(one, out, nulls, kept, |x, _| Some(x.div_euclid(per_day)))
                     }
-                    IntOp::Cast(fit) => {
-                        let at = match fit {
-                            Fit::Int32 => INT32,
-                            Fit::Int64 => INT64,
-                        };
-                        checked(one, out, nulls, kept, |x, _| {
-                            Some(x).filter(|x| at.contains(x))
-                        })
-                    }
+                    IntOp::Cast(fit) => checked(one, out, nulls, kept, |x, _| fit.keeps(x)),
+                    IntOp::TryCast(fit) => tried(a, present, out, nulls, |x| fit.keeps(x)),
                     IntOp::Part(field, per_day) => date_part(one, out, nulls, kept, field, per_day),
                     IntOp::Trunc(field, per_day) => {
                         date_trunc(one, out, nulls, kept, field, per_day)
@@ -315,18 +342,12 @@ impl Number {
                             Some(i64::from(op.holds(float_order(x, y))))
                         })
                     }
-                    // Half to even, as DuckDB casts a DOUBLE; past the type's range, or not a
-                    // number, it fails.
+                    // Past the type's range, or not a number, it fails.
                     FloatToInt::Cast(fit) => {
-                        let fits = |x: f64| match fit {
-                            Fit::Int32 => (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&x),
-                            Fit::Int64 => (-TWO_63..TWO_63).contains(&x),
-                        };
-                        checked((a, present, a, present), out, nulls, kept, |x, _| {
-                            let x = x.round_ties_even();
-                            fits(x).then_some(x as i64)
-                        })
+                        let one = (a, present, a, present);
+                        checked(one, out, nulls, kept, |x, _| fit.rounded(x))
                     }
+                    FloatToInt::TryCast(fit) => tried(a, present, out, nulls, |x| fit.rounded(x)),
                 }
             }
             Kernel::Floats(op, buffers) => {
@@ -349,10 +370,17 @@ impl Number {
                             ArithOp::Mul => float_rows(both, out, nulls, |x, y| x * y),
                             ArithOp::Div => float_rows(both, out, nulls, |x, y| x / y),
                             ArithOp::Rem => float_rows(both, out, nulls, |x, y| x % y),
+                            ArithOp::Pow => float_rows(both, out, nulls, f64::powf),
                         }
                     }
                     FloatOp::Cast => float_rows(one, out, nulls, |x, _| x),
-                    FloatOp::Floor => float_rows(one, out, nulls, |x, _| x.floor()),
+                    FloatOp::Math(f) => match f {
+                        MathFn::Floor => float_rows(one, out, nulls, |x, _| x.floor()),
+                        MathFn::Sqrt => float_rows(one, out, nulls, |x, _| x.sqrt()),
+                        MathFn::Ln => float_rows(one, out, nulls, |x, _| x.ln()),
+                        MathFn::Log10 => float_rows(one, out, nulls, |x, _| x.log10()),
+                        MathFn::Exp => float_rows(one, out, nulls, |x, _| x.exp()),
+                    },
                     FloatOp::Round(places) => {
                         float_rows(one, out, nulls, |x, _| round(x, f64::from(places)))
                     }
@@ -423,6 +451,23 @@ fn checked<T: Copy>(
         });
     }
     failure
+}
+
+/// [`checked`] of one operand for a `TRY_CAST`: a row `f` has none for is NULL, and none fails.
+fn tried<T: Copy>(
+    values: &[T],
+    present: &[u8],
+    out: &mut [i64],
+    nulls: &mut [u8],
+    f: impl Fn(T) -> Option<i64>,
+) -> Option<usize> {
+    let read = values.iter().zip(present);
+    for ((out, null), (&x, &present)) in out.iter_mut().zip(nulls).zip(read) {
+        let value = f(x);
+        *out = value.unwrap_or(0);
+        *null = present & u8::from(value.is_some());
+    }
+    None
 }
 
 /// Each row's `f` of its operands into `out`, and its presence, both operands', into `nulls`.

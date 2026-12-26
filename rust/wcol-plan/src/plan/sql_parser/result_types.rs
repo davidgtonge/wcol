@@ -325,7 +325,7 @@ impl<'a> Scope<'_, 'a> {
         let first = || args.first().map_or(Ok(None), |value| self.of(value));
         Ok(Some(match name {
             "lower" | "lcase" | "upper" | "ucase" | "trim" | "ltrim" | "rtrim" | "replace"
-            | "regexp_replace" | "substring" | "substr" | "right" => Text,
+            | "regexp_replace" | "substring" | "substr" | "right" | "split_part" => Text,
             "length" | "char_length" | "character_length" | "strlen" | "date_diff" | "datediff"
             | "row_number" | "rank" | "dense_rank" | "ntile" | "grouping" | "grouping_id" => Int53,
             "extract" => match args {
@@ -342,7 +342,9 @@ impl<'a> Scope<'_, 'a> {
                 Some(Int32) => Int53,
                 time => return Ok(time),
             },
-            "floor" | "percent_rank" | "cume_dist" => Float64,
+            "try_cast" => return first(),
+            "floor" | "sqrt" | "ln" | "log10" | "exp" | "power" | "pow" | "percent_rank"
+            | "cume_dist" => Float64,
             "ceil" | "ceiling" | "round" => match first()? {
                 Some(Float32) => Float64,
                 other => return Ok(other),

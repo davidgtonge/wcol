@@ -127,6 +127,10 @@ pub(in crate::plan::sql_parser) fn output_name(expr: &Expr<'_>) -> String {
             };
             format!("({} {op} {})", output_name(left), output_name(right))
         }
+        // Unnamed, as a CAST is.
+        Expr::Call { name, .. } if name.0.eq_ignore_ascii_case("try_cast") => {
+            "?column?".to_string()
+        }
         Expr::Call { name, args } => {
             let args: Vec<String> = args.iter().map(output_name).collect();
             let name = match is_grouping(*name) {

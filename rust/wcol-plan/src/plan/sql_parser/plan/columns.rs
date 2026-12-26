@@ -66,7 +66,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 let (op, (left, right)) = (*op, self.comparands(left, right)?);
                 self.add(ColumnExpr::Compare { op, left, right })
             }
-            Expr::Cast { expr: value, to } => self.cast(expr, value, *to),
+            Expr::Cast { expr: value, to } => self.cast(expr, value, *to, std::convert::identity),
             Expr::Call { name, args } => self.call(&name.0.to_ascii_lowercase(), args),
             Expr::Case {
                 branches,
@@ -109,15 +109,25 @@ impl<'q, 'a> Columns<'q, 'a> {
         self.arithmetic(ArithOp::Rem, left, right)
     }
 
-    /// `cast`, `CAST(value AS to)`.
-    fn cast(&mut self, cast: &Expr<'_>, value: &Expr<'_>, to: Ident<'_>) -> Result<u32, PlanError> {
+    /// `cast`, `CAST(value AS to)`, its number's cast as `failing` has it: `TRY_CAST`'s is
+    /// [`CastTo::or_null`].
+    pub(super) fn cast(
+        &mut self,
+        cast: &Expr<'_>,
+        value: &Expr<'_>,
+        to: Ident<'_>,
+        failing: fn(CastTo) -> CastTo,
+    ) -> Result<u32, PlanError> {
         // DuckDB writes an integer's digits, and text is itself.
         if casts_to_text(to) {
             let id = self.resolve(value)?;
-            if self.ty(id) == Some(Type::Text) {
-                return Ok(id);
-            }
-            return self.concat(cast);
+            return match self.ty(id) {
+                Some(Type::Text) => Ok(id),
+                Some(Type::Int) => self.add(ColumnExpr::Concat { parts: vec![id] }),
+                _ => Err(PlanError::Unsupported(
+                    "a cast of a float, truth or date to text",
+                )),
+            };
         }
         if to.0.eq_ignore_ascii_case("date") {
             return self.day(cast, value);
@@ -125,9 +135,13 @@ impl<'q, 'a> Columns<'q, 'a> {
         let to = cast_to(to).ok_or(PlanError::Unsupported(
             "a cast but of a number to INTEGER, BIGINT or DOUBLE",
         ))?;
+        let resolved = self.resolve(value)?;
+        if self.ty(resolved) == Some(Type::Text) {
+            return Err(PlanError::Unsupported("a cast of text to a number"));
+        }
         let mut column = match to {
-            CastTo::Float => self.operand(value)?,
-            _ => self.number(value)?,
+            CastTo::Float => self.as_operand(resolved)?,
+            _ => self.as_number(resolved)?,
         };
         if let scale @ Some(_) = self.scale(column) {
             return self.float(column, scale);
@@ -136,6 +150,7 @@ impl<'q, 'a> Columns<'q, 'a> {
         if to != CastTo::Float && self.jumping([value])? == NumberKind::Decimal {
             column = self.add(ColumnExpr::Round { column, places: 0 })?;
         }
+        let to = failing(to);
         self.add(ColumnExpr::Cast { column, to })
     }
 
@@ -177,6 +192,11 @@ impl<'q, 'a> Columns<'q, 'a> {
         kind: ColumnKind,
     ) -> Result<u32, PlanError> {
         let id = self.resolve(expr)?;
+        self.of_kind(id, kind)
+    }
+
+    /// Column `id`, if it is of `kind` and prints as its values are.
+    fn of_kind(&self, id: u32, kind: ColumnKind) -> Result<u32, PlanError> {
         if self.kind(id) != Some(kind) {
             Err(PlanError::Unsupported("an argument of the wrong type"))
         } else if self.print(id) != Print::Plain {
@@ -188,7 +208,13 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// [`Self::resolve`] of a number arithmetic reads: an integer or a float, not a truth.
     pub(super) fn number(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
-        let id = self.resolve_kind(expr, ColumnKind::Number)?;
+        let id = self.resolve(expr)?;
+        self.as_number(id)
+    }
+
+    /// Column `id`, if it is a number arithmetic reads.
+    pub(super) fn as_number(&self, id: u32) -> Result<u32, PlanError> {
+        let id = self.of_kind(id, ColumnKind::Number)?;
         match self.ty(id) {
             Some(Type::Int | Type::Float) => Ok(id),
             _ => Err(PlanError::Unsupported(

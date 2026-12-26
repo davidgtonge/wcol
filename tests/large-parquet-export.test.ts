@@ -12,7 +12,7 @@ import { describe, it } from "node:test";
 import { DuckDBInstance } from "@duckdb/node-api";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { runLocalGraph } from "./helpers/in-process.ts";
-import { finishParquetShard, ParquetUploadSink } from "../src/runtime/host/parquet-upload-sink.ts";
+import { ParquetUploadSink } from "../src/runtime/host/parquet-upload-sink.ts";
 import { R2_PART_SIZE, type R2MultipartSession, type R2UploadedPart } from "../src/runtime/host/ports/r2-write.ts";
 import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 
@@ -159,10 +159,10 @@ describe("large parquet export", () => {
     assert.equal(held.bodies.length, 1);
     held.release();
     await writing;
-    const receipt = await finishParquetShard(heldSink, "out/large.parquet", 1);
-    assert.equal(receipt.bytes, bytes.byteLength);
-    assert.ok(receipt.parts >= 24, `receipt parts ${receipt.parts}`);
+    assert.equal(await heldSink.finish(), bytes.byteLength);
     assert.ok(held.completed.length === 1);
+    const parts = held.completed[0]?.length ?? 0;
+    assert.ok(parts >= 24, `completed parts ${parts}`);
     assert.ok(held.bodies.length >= 3);
     const uploaded = held.bodies.reduce((n, part) => n + part.byteLength, 0);
     assert.equal(uploaded, bytes.byteLength);
@@ -173,16 +173,15 @@ describe("large parquet export", () => {
     await assert.rejects(writeInChunks(failedSink, bytes), /injected part failure/);
     assert.deepEqual(failed.aborted, ["upload:out/large.parquet"]);
     assert.equal(failed.completed.length, 0);
-    await assert.rejects(finishParquetShard(failedSink, "out/large.parquet", 1));
+    await assert.rejects(failedSink.finish());
 
     const retried = new RecordingR2();
     const retriedSink = new ParquetUploadSink(retried, "out/large.parquet");
     await writeInChunks(retriedSink, bytes);
-    const retriedReceipt = await finishParquetShard(retriedSink, "out/large.parquet", 1);
+    assert.equal(await retriedSink.finish(), bytes.byteLength);
     assert.equal(retried.aborted.length, 0);
-    assert.equal(retriedReceipt.bytes, bytes.byteLength);
-    assert.equal(retriedReceipt.parts, receipt.parts);
     assert.equal(retried.completed.length, 1);
+    assert.equal(retried.completed[0]?.length, parts);
     assert.ok((retried.completed[0]?.length ?? 0) >= 3);
   });
 });

@@ -15,7 +15,7 @@ import type { WcolStreamWasm } from "../host/wasm-stream.ts";
 export type QueryPlan = Extract<JobPlan, { kind: "json" | "parquet" }>;
 
 /** A Parquet export's answer names the graph that wrote its objects, its last. */
-export type JobAnswer = { kind: "json"; text: string } | { kind: "parquet"; outputs: ObjectPart[]; graph: GraphPlan };
+type JobAnswer = { kind: "json"; text: string } | { kind: "parquet"; outputs: ObjectPart[]; graph: GraphPlan };
 
 /**
  * What a host does for a job: run one of its graphs, the step of index `step` if one; keep the
@@ -23,7 +23,7 @@ export type JobAnswer = { kind: "json"; text: string } | { kind: "parquet"; outp
  * (`encodeFooters`); and plan its next graph from `steps`, what its steps gave so far, in order
  * (`planJob`).
  */
-export type JobGraphs = {
+type JobGraphs = {
   run(graph: GraphPlan, step?: number): Promise<GraphResult>;
   keep(table: GraphResult): Promise<Uint8Array>;
   planNext(steps: readonly Uint8Array[]): QueryPlan | Promise<QueryPlan>;
@@ -74,7 +74,16 @@ export async function runJob(wasm: WcolStreamWasm, first: QueryPlan, graphs: Job
  * One object a query reads where it runs: its size, its range reads, and the version of its
  * bytes where the host can name one: two sources of one version read the same bytes.
  */
-export type QuerySource = { size: number; read: (offset: number, length: number) => Promise<Uint8Array>; version?: string };
+export type QuerySource = {
+  size: number;
+  read: (offset: number, length: number) => Promise<Uint8Array>;
+  version?: string;
+  /** Set where each read gives bytes nothing else holds, which a host may then give away. */
+  fresh?: true;
+};
+
+/** A one-source query's own source among those its graphs read (`QueryHost.run`). */
+export const QUERY_SOURCE = 0;
 
 /**
  * A host that plans where it runs (a browser, Node): it admits a plan, then runs its graphs

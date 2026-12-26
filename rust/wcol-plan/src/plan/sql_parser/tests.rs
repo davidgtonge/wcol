@@ -325,7 +325,7 @@ fn readme_queries_are_planned_as_written() {
     let names = Box::leak(Box::<Names>::default());
     for sql in README_QUERIES {
         let written = parse_query(sql).unwrap();
-        assert_eq!(unnest(written.clone(), names), Ok(written), "{sql}");
+        assert_eq!(unnest(written.clone(), &[], names), Ok(written), "{sql}");
     }
 }
 
@@ -885,7 +885,7 @@ fn parse_with_and_nested_queries() {
 
 /// `sql` parsed and rewritten.
 fn rewritten(sql: &str) -> Written<'_> {
-    unnest(parse_query(sql).unwrap(), Box::leak(Box::default())).unwrap()
+    unnest(parse_query(sql).unwrap(), &[], Box::leak(Box::default())).unwrap()
 }
 
 /// A grouped query's windows read its groups from the grouped query nested in it, each value a

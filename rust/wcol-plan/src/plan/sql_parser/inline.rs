@@ -157,6 +157,17 @@ pub fn subquery<'a>(
     }))
 }
 
+/// The rows of `table`, a set a step wrote, as a subquery `IN` reads.
+pub fn listed(table: &str) -> Result<Inlined<'_>, PlanError> {
+    let rows = Written::plain(vec![Expr::Star], Source::Named(Ident(table)));
+    let (query, written) = inline(&rows, &[])?;
+    Ok(Inlined {
+        query,
+        written,
+        nesting: Nesting::Listed,
+    })
+}
+
 /// What a nested query is where it stands: a subquery in an expression, a CTE or derived table
 /// with names for its columns, or one of a UNION ALL's operands.
 #[derive(Clone, Copy)]

@@ -362,7 +362,7 @@ export function readDurableRow(row: unknown): DurableTaskRow | null {
   return durable?.state === "durable" && typeof durable.outputsKey === "string" ? (durable as DurableTaskRow) : null;
 }
 
-export function taskRows(jobId: string, graph: { tasks: { id: number; slot: number; requestCount: number; fetchedBytes: number }[] } | null, attempt: number) {
+export function taskRows(jobId: string, graph: { tasks: readonly { id: number; slot: number; requestCount: number; fetchedBytes: number }[] } | null, attempt: number) {
   if (!graph) return [];
   return graph.tasks.map((task) => ({
     key: taskKey(jobId, task.id),

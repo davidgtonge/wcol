@@ -190,7 +190,7 @@ export type JobPlanRequest = {
 };
 
 /** Rows a scan decodes at a time unless the request says: `BATCH_ROWS` in `rust/wcol/src/query.rs`. */
-export const BATCH_ROWS = 32_768;
+const BATCH_ROWS = 32_768;
 
 /**
  * The `wcol_plan_job` request bytes (Rust `plan_job_wire`): the root rows of the job's steps run

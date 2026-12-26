@@ -61,7 +61,7 @@
 //! match, key or sketch bytes not framed as a segment's, or a segment that ends partway through
 //! a block) fails the job before any of its groups is used.
 
-use crate::agg;
+use crate::agg::{self, Agg};
 use crate::bypass;
 use crate::columns::Widen;
 use crate::grow::{give_back, refit};
@@ -71,7 +71,7 @@ use crate::pack::MAX_FIXED;
 use crate::run::{self, Segment, Shape};
 use crate::schema::{group_hash, Keys, Schema};
 use crate::table::{clear, upsert, Batch, Consumed, Find, GroupTable, Part};
-use crate::{filled, oom, Charge, Config, Error, Growth, Io, Phase, Reducer, Run, Then};
+use crate::{filled, oom, Charge, Config, Error, Growth, Io, Phase, Reducer, Run, Then, Workspace};
 
 mod blocks;
 mod output;
@@ -154,15 +154,14 @@ impl Shared {
 /// a row's longest sketches twice, so the group then takes any row.
 pub(crate) fn no_room(r: &mut Reducer, part: Part, then: Then) -> Result<(), Error> {
     match (part, r.table.len()) {
-        (Part::Sketches, 1) if repack(r)? => Ok(()),
+        (Part::Sketches, 1) if repack(&mut r.table, &mut r.ws, r.config.schema.aggs())? => Ok(()),
         _ => start_spill(r, then, None),
     }
 }
 
-/// Put the table's one group in again, its sketches end to end from the arena's start: whether
-/// that freed any bytes.
-fn repack(r: &mut Reducer) -> Result<bool, Error> {
-    let (ws, table, aggs) = (&mut r.ws, &mut r.table, r.config.schema.aggs());
+/// Put `table`'s one group, of `aggs`, in again, its sketches end to end from the arena's
+/// start: whether that freed any bytes.
+fn repack(table: &mut GroupTable, ws: &mut Workspace, aggs: &[Agg]) -> Result<bool, Error> {
     let (used, key, hash) = (table.sketches().len(), table.key(0), table.hash(0));
     let len = key.len();
     ws.held.key[..len].copy_from_slice(key);
@@ -262,7 +261,7 @@ pub(crate) fn start_spill(r: &mut Reducer, then: Then, widen: Option<Widen>) -> 
         Some(target) => target.split,
         None => open_partitions(r)?,
     };
-    order_by_partition(r, split);
+    order_by_partition(&r.table, &r.config.schema, &mut r.ws, split);
     let (columns, ws) = (r.config.schema.columns().columns(), &mut r.ws);
     r.table
         .states()
@@ -335,8 +334,7 @@ fn group_of<'a>(s: &Schema, stored: &'a [u8], out: &'a mut [u8; MAX_FIXED]) -> &
 /// Put the resident group ids in `ws.order` by partition, each partition's in table order, and
 /// where each partition's start in `ws.bounds`, and what its pairs share in `ws.shared`; each
 /// id's digit is held after them meanwhile.
-fn order_by_partition(r: &mut Reducer, split: Split) {
-    let (t, s, ws) = (&r.table, &r.config.schema, &mut r.ws);
+fn order_by_partition(t: &GroupTable, s: &Schema, ws: &mut Workspace, split: Split) {
     let n = t.len();
     let (ids, digits) = ws.order[..2 * n].split_at_mut(n);
     let (mut bounds, mut shared) = ([0; FAN + 1], [Shared::Empty; FAN]);
@@ -431,7 +429,8 @@ pub(crate) fn spill(
         true => {
             r.ws.starts[p] = run.bytes;
             let target = r.target.ok_or(NO_TARGET)?;
-            put_header(r, r.partitions[target.first + p].newest)
+            let previous = r.partitions[target.first + p].newest;
+            put_header(&r.config.schema, &mut r.ws, previous)
         }
         false => 0,
     };
@@ -545,7 +544,7 @@ pub(crate) fn sealed(
 /// none is left, close.
 fn next_partition(r: &mut Reducer) {
     if let Some(target) = r.target.take() {
-        settle_folds(r, target);
+        settle_folds(&mut r.partitions[target.first..][..FAN], r.fold);
     }
     r.rebuild = None;
     while let Some(p) = r.partitions.pop() {
@@ -572,14 +571,13 @@ fn next_partition(r: &mut Reducer) {
     r.phase = Phase::Closing;
 }
 
-/// The partitions a spill split pairs into by their own hash, all written, fold one group: the
-/// last of them rebuilt, the first that holds any segment, ends it as the partition they split
-/// would have. An empty one is never rebuilt, so it cannot.
-fn settle_folds(r: &mut Reducer, target: Target) {
-    let parts = &mut r.partitions[target.first..][..FAN];
+/// The partitions `parts` a spill split pairs into by their own hash, all written, fold one
+/// group: the last of them rebuilt, the first that holds any segment, ends it as the partition
+/// they split would have, with `fold`. An empty one is never rebuilt, so it cannot.
+fn settle_folds(parts: &mut [Partition], fold: Fold) {
     let last = parts.iter_mut().find(|p| p.newest.is_some());
     if let Some(p) = last.filter(|p| p.fold == Fold::Continues) {
-        p.fold = r.fold;
+        p.fold = fold;
     }
 }
 
@@ -590,9 +588,8 @@ pub(crate) const WRITE: usize = 1;
 
 /// Write a segment's header, linking its partition's `previous` segment, at the widths of the
 /// run being written, at the start of the spill block; its length.
-fn put_header(r: &mut Reducer, previous: Option<Segment>) -> usize {
-    let (s, columns) = (&r.config.schema, r.config.schema.columns().columns());
-    let ws = &mut r.ws;
+fn put_header(s: &Schema, ws: &mut Workspace, previous: Option<Segment>) -> usize {
+    let columns = s.columns().columns();
     let widths = &ws.widths[WRITE * columns..][..columns];
     // `state` holds a row's words, and a column takes at least one.
     let description = &mut ws.state[..2 * columns];

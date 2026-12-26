@@ -7,12 +7,7 @@
 //!
 //! Windows has what `wcol` needs.
 
-// Until the workspace's lint table asks for these of every crate.
-#![warn(
-    clippy::unwrap_used,
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason
-)]
+#![warn(clippy::unwrap_used)]
 #![deny(unused, dead_code)]
 // `unsafe` is for the OS, the CPU's account of itself and Arrow, each use allowed where it is;
 // tests may use it.

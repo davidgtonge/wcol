@@ -6,7 +6,7 @@
 //! reading different physical types still agree. Small sketches stay sparse (a sorted list of
 //! `(register, rank)`) and turn dense once that list would outgrow the registers.
 
-#![allow(
+#![expect(
     dead_code,
     reason = "each test crate that includes this file uses part of it"
 )]

@@ -12,11 +12,11 @@
 //! - A failed read ends the scan in `Failed`; settings that cannot work, unsupported columns,
 //!   and row groups given wrongly are errors.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod oracle;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod rows;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod support;
 
 use std::path::{Path, PathBuf};
@@ -76,7 +76,7 @@ enum Next {
 /// Scan `bytes`, the file `footer` describes, through a simulated host that gives row groups
 /// `order` in random units. Each batch goes to `to`. With `fail`, the host may fail a read at
 /// random, and the scan must then end in that failure.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each is one thing a test varies")]
 fn scan(
     bytes: &[u8],
     footer: Footer,
@@ -92,7 +92,7 @@ fn scan(
 }
 
 /// [`scan`], the scanner evaluating `fusion`'s predicates: what it counted.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each is one thing a test varies")]
 fn scan_fused(
     bytes: &[u8],
     footer: Footer,
@@ -112,7 +112,7 @@ fn scan_fused(
 }
 
 /// [`scan_fused`], each batch's `to` giving the scanner a bound ([`Scanner::bound`]) or not.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each is one thing a test varies")]
 fn scan_bounded(
     bytes: &[u8],
     footer: Footer,

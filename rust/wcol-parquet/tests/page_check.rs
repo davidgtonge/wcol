@@ -7,9 +7,9 @@
 //! booleans. So the fixtures are also decoded with their pages rewritten into those forms,
 //! holding the same rows, and must still match the originals' goldens.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod oracle;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod support;
 
 use std::borrow::Cow;
@@ -67,7 +67,7 @@ fn push_null(values: &mut Values) {
 /// Up to `rows` values from `page` (a data page, or with `dictionary` set, a dictionary page)
 /// of `physical` type, appended to `values`; `present` gets their flags. Returns the rows
 /// read. Byte arrays go through a `cap`-byte buffer.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each is one thing a test varies")]
 fn read(
     reader: Option<&mut DataPage>,
     page: &[u8],
@@ -142,7 +142,7 @@ fn read(
 
 /// Up to `rows` rows of data page `reader`, appended as [`read`] appends them; with `ids`, the
 /// dictionary its ids index, resolved.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each is one thing a test varies")]
 fn read_rows(
     reader: &mut DataPage,
     page: &[u8],

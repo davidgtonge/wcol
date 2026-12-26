@@ -3,12 +3,7 @@
 
 #![deny(unused, dead_code)]
 #![forbid(unsafe_code)]
-// Until the workspace's lint table asks for these of every crate.
-#![warn(
-    clippy::unwrap_used,
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason
-)]
+#![warn(clippy::unwrap_used)]
 
 /// dlmalloc grows a block in place on `realloc`, so a growing buffer never holds two copies
 /// at once (about 96 KB of Wasm, which the size budget allows for).

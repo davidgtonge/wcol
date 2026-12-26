@@ -42,12 +42,7 @@
 //! [`MAX_FRAME`]: stream::MAX_FRAME
 // Denied, not forbidden, for one exception: the prefetch hint `table::index::prefetch`.
 #![deny(unsafe_code)]
-// Until the workspace's lint table asks for these of every crate.
-#![warn(
-    clippy::unwrap_used,
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason
-)]
+#![warn(clippy::unwrap_used)]
 
 pub mod agg;
 pub mod arena;

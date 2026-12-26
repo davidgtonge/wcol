@@ -4,7 +4,7 @@
 //! the values decoded from them (`page_check`).
 
 // Only the file loader is used here; the rest serves the oracle tests.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 #[path = "oracle/planned.rs"]
 mod planned;
 

@@ -12,10 +12,11 @@
 //! - **A task's memory is credited only once it is freed:** its floor and grants when it ends,
 //!   but for its output slots, which its consumers may still hold and free only later. Those
 //!   stay counted until the run ends.
-//! - **Scans of a graph of rows alone may take turns:** where their floors pass
-//!   [`ROW_SCAN_EIGHTHS`] of the budget, each is reserved when its scan opens ([`Pool::open`]),
-//!   and a scan there is no room for waits until another ends. Rows have nowhere to spill
-//!   but a window's, so the rest of the budget is kept for what the graph's root asks to hold.
+//! - **Scans of a graph of rows alone may take turns:** where their floors would leave less than
+//!   an eighth of the budget to grow in ([`ROW_SCAN_EIGHTHS`]), each is reserved when its scan
+//!   opens ([`Pool::open`]), and a scan there is no room for waits until another ends. Rows have
+//!   nowhere to spill but a window's, and a window's dictionaries nowhere at all, so that eighth
+//!   is kept for what the tasks past the scans ask to hold, whatever their floors take.
 //! - **A scan's growth waits where it does not fit** ([`Pool::grow`]), in any graph: refused, it
 //!   would fail the run, for memory that another scan holds only until it ends or has moved a
 //!   buffer. It is refused once no task runs that could give any back. Where scans take turns
@@ -226,7 +227,7 @@ impl Pool {
         let largest = scans.iter().map(|floor| floor.bytes - floor.outputs).max();
         let least = sum(&mut scans.iter().map(|floor| floor.outputs).chain(largest));
         let left = budget.saturating_sub(others.saturating_add(host));
-        let most = left.min(budget / 8 * ROW_SCAN_EIGHTHS);
+        let most = left.saturating_sub(budget / 8 * (8 - ROW_SCAN_EIGHTHS));
         let take_turns = all > most;
         let turns = if take_turns { most.max(least) } else { all };
         let floor_bytes = others.saturating_add(turns);

@@ -655,11 +655,11 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   no plan can promise a page fits: the footer gives no page sizes.
 - **Scans of rows take turns when they do not fit together** (`Pool::open`). A graph of scans
   and a finaliser of rows has no table: nothing in it spills, and its scans need not run at
-  once. Where their floors pass seven eighths of the budget (`ROW_SCAN_EIGHTHS`), or what its
-  root and the host's structures leave, the host reserves the room and not the floors: a scan's
-  floor is reserved when a worker first runs it, and a scan there is no room for is queued
-  again when a task ends. The rest of the budget holds the rows the root asks for. Such a graph
-  is refused only if its largest scan does not fit beside its root and every other scan's
+  once. Where their floors would leave less than an eighth of the budget free beside those of its
+  other tasks and the host's structures (`ROW_SCAN_EIGHTHS`), the host reserves the room and not
+  the floors: a scan's floor is reserved when a worker first runs it, and a scan there is no
+  room for is queued again when a task ends. The eighth holds the rows the root asks for. Such a
+  graph is refused only if its largest scan does not fit beside its root and every other scan's
   output slots. A row top-k's read-back is this graph, a scan or more for each of its column
   groups, so each is planned as if alone in the seven eighths (`row_scan_memory`), as is a scan that
   writes its own Parquet file. Sharing them

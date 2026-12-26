@@ -11,7 +11,7 @@ use super::program::scanner::Dictionaries;
 use super::program::{ScanInput, ScanProgram};
 use super::scan_memory::ScanMemory;
 use super::source::{Lent, Next, ParquetScan};
-use crate::transport::spill::HostAnswer;
+use crate::transport::spill::Grant;
 
 // One a task, and moved once.
 #[cfg_attr(feature = "csv", allow(clippy::large_enum_variant))]
@@ -65,11 +65,11 @@ impl Input {
         self.parquet().and_then(ParquetScan::growth)
     }
 
-    pub fn grown(&mut self, answer: HostAnswer) -> WcolResult<()> {
+    pub fn grown(&mut self, grant: Grant) -> WcolResult<()> {
         let scanner = self.parquet_mut();
         scanner
             .ok_or("a growth answered with none asked for")?
-            .grown(answer)
+            .grown(grant)
     }
 
     pub fn bound(&mut self, bound: Predicate) {

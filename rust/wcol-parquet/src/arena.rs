@@ -31,8 +31,9 @@ pub struct Arena {
     end: usize,
     /// High-water of [`Self::end`] after a place, including pages pinned for a lent batch.
     peak: usize,
-    /// Room to sort the live slots by position when compacting, so that it allocates nothing.
-    order: Vec<usize>,
+    /// Room to sort the live slots by position when compacting, so that it allocates nothing:
+    /// each page's start, and its slot.
+    order: Vec<(usize, usize)>,
 }
 
 impl Arena {
@@ -61,7 +62,7 @@ impl Arena {
 
     /// What [`Self::new`] allocates.
     pub fn bytes_for(bytes: usize, slots: usize) -> usize {
-        let slot = size_of::<Option<Range<usize>>>() + size_of::<usize>();
+        let slot = size_of::<Option<Range<usize>>>() + size_of::<(usize, usize)>();
         bytes.saturating_add(slots.saturating_mul(slot))
     }
 
@@ -119,12 +120,12 @@ impl Arena {
     fn compact(&mut self) {
         let pages = &mut self.pages;
         self.order.clear();
+        let live = pages.iter().enumerate();
         self.order
-            .extend((0..pages.len()).filter(|&slot| pages[slot].is_some()));
-        self.order
-            .sort_unstable_by_key(|&slot| pages[slot].as_ref().map(|range| range.start));
+            .extend(live.filter_map(|(slot, page)| Some((page.as_ref()?.start, slot))));
+        self.order.sort_unstable();
         let mut to = 0;
-        for &slot in &self.order {
+        for &(_, slot) in &self.order {
             if let Some(range) = &mut pages[slot] {
                 let len = range.len();
                 self.bytes.copy_within(range.clone(), to);

@@ -18,8 +18,9 @@ enum Command {
     Memory,
 }
 
-/// What a host asks of a resident graph, as it numbers them (`wcs_sp_command`'s `kind`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a host asks of a resident graph, as it numbers them (`wcs_sp_command`'s `kind`):
+/// TypeScript's `RESIDENT_COMMAND`, which `tests/ffi-mirrors.test.ts` holds to these.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Ask {
     /// The most it may hold, set before any row loads.
     MemoryLimit = 0,
@@ -350,15 +351,6 @@ mod tests {
     }
 
     /// What a sender got wrong, or valid rows k-means cannot take, is not a bug of WCOL's.
-    /// The numbers the TypeScript hosts send (`stream-pool.ts`, the Cloudflare node), which
-    /// have no names there: each stays the ask it was.
-    #[test]
-    fn a_host_numbers_its_asks_0_to_3() {
-        let asks = [Ask::MemoryLimit, Ask::Normalize, Ask::Round, Ask::Memory];
-        assert_eq!([0, 1, 2, 3].map(Ask::of), asks.map(Some));
-        assert_eq!(Ask::of(4), None);
-    }
-
     #[test]
     fn input_faults_keep_their_class() {
         let failed = |why: WcolError| (why.class(), why.as_str().to_string());

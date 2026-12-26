@@ -1,5 +1,6 @@
 //! Query planning against a column list. No file format, dictionaries, or execution state.
 
+use std::fmt;
 use std::ops::Range;
 
 use super::fold;
@@ -22,6 +23,7 @@ mod decimal;
 mod exact;
 mod filter;
 mod function;
+mod interval;
 mod literal;
 mod output;
 mod pattern;
@@ -42,6 +44,7 @@ pub(super) use aggregate::has_aggregate;
 pub(super) use columns::{cast_to, casts_to_text};
 pub use decimal::NumberKind;
 pub(super) use exact::{exact_number, timestamp, Exact};
+pub(super) use interval::{moved, unit as interval_unit, Interval, DAY as MICROS_PER_DAY};
 pub(super) use literal::expr_to_literal;
 pub(super) use output::output_name;
 #[cfg(feature = "iceberg")]
@@ -113,36 +116,50 @@ pub enum OutputSource {
     Column(u32),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanError {
-    #[error("unsupported sql: {0}")]
     Unsupported(&'static str),
     /// As [`Self::Unsupported`], with why this query's own text is: what its pattern has that the
     /// scan does not run.
-    #[error("unsupported sql: {0}: {1}")]
     UnsupportedFor(&'static str, Box<str>),
     /// A name no column of what the query reads has.
-    #[error("unknown column \"{0}\"")]
     UnknownColumn(Box<str>),
-    #[error("a text literal is compared with a numeric column")]
     TextForNumber,
-    #[error("a number literal is compared with a text column")]
     NumberForText,
-    #[error("a literal is not of its column's type: {0}")]
     LiteralType(&'static str),
     /// A table's name that nothing the query reads has, as a column is qualified with.
-    #[error("the query reads no table named \"{0}\"")]
     UnknownTable(Box<str>),
     /// A name more than one column answers to, and the columns that do.
-    #[error("column \"{name}\" is ambiguous: it could be {could_be}")]
-    AmbiguousColumn { name: Box<str>, could_be: Box<str> },
+    AmbiguousColumn {
+        name: Box<str>,
+        could_be: Box<str>,
+    },
     /// SQL DuckDB refuses too, such as a regular expression that does not parse.
-    #[error("invalid sql: {0}")]
     Invalid(&'static str),
     /// What the planner's own steps never give one another: its bug, not the query's.
-    #[error("the planner: {0}")]
     Bug(&'static str),
 }
+
+impl fmt::Display for PlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(what) => write!(f, "unsupported sql: {what}"),
+            Self::UnsupportedFor(what, why) => write!(f, "unsupported sql: {what}: {why}"),
+            Self::UnknownColumn(what) => write!(f, "unknown column \"{what}\""),
+            Self::TextForNumber => f.write_str("a text literal is compared with a numeric column"),
+            Self::NumberForText => f.write_str("a number literal is compared with a text column"),
+            Self::LiteralType(what) => write!(f, "a literal is not of its column's type: {what}"),
+            Self::UnknownTable(what) => write!(f, "the query reads no table named \"{what}\""),
+            Self::AmbiguousColumn { name, could_be } => {
+                write!(f, "column \"{name}\" is ambiguous: it could be {could_be}")
+            }
+            Self::Invalid(what) => write!(f, "invalid sql: {what}"),
+            Self::Bug(what) => write!(f, "the planner: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}
 
 /// Why a name is no one column, borrowed from who asked. Most who ask only want to know whether
 /// it is one, so a miss allocates nothing; it is a [`PlanError`] only where it is reported.

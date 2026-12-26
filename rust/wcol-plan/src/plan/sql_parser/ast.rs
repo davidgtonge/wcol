@@ -271,8 +271,13 @@ impl Names {
         Ident(self.name.get_or_init(|| name.into()))
     }
 
-    /// How many there are.
-    pub(super) fn len(&self) -> usize {
+    /// A name no other here is: `stem` and how many names there are. No name [`Self::add`]ed is
+    /// such a stem and a number, so a table or column named so is told from any other.
+    pub(super) fn fresh(&self, stem: &str) -> Ident<'_> {
+        self.add(format!("{stem}{}", self.len()))
+    }
+
+    fn len(&self) -> usize {
         let rest = self.rest.get().map_or(0, |rest| rest.len());
         usize::from(self.name.get().is_some()) + rest
     }
@@ -387,7 +392,8 @@ pub enum Expr<'a> {
         right: Box<Expr<'a>>,
     },
 
-    /// `left [NOT] BETWEEN low AND high`, which planning lowers to comparisons.
+    /// `left [NOT] BETWEEN low AND high`, which lowering makes comparisons where it is a
+    /// term of a clause's condition, and the planner elsewhere.
     Between {
         left: Box<Expr<'a>>,
         low: Box<Expr<'a>>,
@@ -430,6 +436,12 @@ pub enum Expr<'a> {
     /// NULL, as written, or as a subquery answers it: its value without a row, or a value among
     /// its rows.
     Null,
+    /// A value planning has resolved: the column it is, and what it is as a number. Only planning
+    /// writes one, of an operand it reads more than once.
+    Resolved {
+        column: u32,
+        kind: NumberKind,
+    },
     /// A name that only the table's columns settle: `column`, an [`Expr::Ident`] or
     /// [`Expr::Qualified`], where there is one, else `otherwise`, what the query itself names
     /// so. Lowering gives it ([`super::lower`]), and planning, which knows the columns, settles

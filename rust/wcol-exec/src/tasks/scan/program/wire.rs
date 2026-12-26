@@ -2,6 +2,8 @@
 
 #[cfg(feature = "csv")]
 use super::csv;
+#[cfg(feature = "native")]
+use super::held;
 use super::{
     Combine, Keep, RowGroups, RowSend, Rows, ScanInput, ScanOutput, ScanProgram, ScanSource, TopK,
 };
@@ -22,7 +24,7 @@ use crate::tasks::scan::program::scanner::{decode_scanner_settings, encode_scann
 use wcol_aggregate::combine::Route;
 use wcol_data::error::{WcolError, WcolResult};
 
-pub(super) const SCAN_WIRE_VERSION: u8 = 11;
+pub(super) const SCAN_WIRE_VERSION: u8 = 12;
 
 pub fn encode_scan_program(program: &ScanProgram) -> Vec<u8> {
     let mut body = vec![SCAN_WIRE_VERSION];
@@ -90,6 +92,11 @@ fn encode_source(source: &ScanSource, out: &mut Vec<u8>) {
             out.push(1);
             csv.encode(out);
         }
+        #[cfg(feature = "native")]
+        ScanInput::Held(held) => {
+            out.push(2);
+            held.encode(out);
+        }
     }
 }
 
@@ -104,6 +111,8 @@ fn decode_source(cur: &mut &[u8]) -> Result<ScanSource, LogicalWireError> {
         0 => ScanInput::Parquet(decode_row_groups(cur)?),
         #[cfg(feature = "csv")]
         1 => ScanInput::Csv(csv::CsvInput::decode(cur)?),
+        #[cfg(feature = "native")]
+        2 => ScanInput::Held(held::HeldInput::decode(cur)?),
         _ => return Err(LogicalWireError::UnknownTag),
     };
     Ok(ScanSource { input, claim_units })

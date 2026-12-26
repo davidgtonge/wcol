@@ -1,5 +1,5 @@
 use super::*;
-use crate::program::compute::ArithOp;
+use crate::program::compute::{ArithOp, MathFn};
 use wcol_data::error::ErrorClass;
 use wcol_data::{utf8_span, DictionaryValues, Entry};
 
@@ -484,7 +484,13 @@ fn a_fingerprint_is_its_texts_two_halves_in_any_layout() {
 #[test]
 fn a_computed_column_reads_only_what_comes_before_it() {
     let later = [
-        computed(5, ColumnExpr::Floor { column: 6 }),
+        computed(
+            5,
+            ColumnExpr::Math {
+                column: 6,
+                f: MathFn::Floor,
+            },
+        ),
         computed(6, ColumnExpr::Constant(Value::Int(0))),
     ];
     assert!(Computing::open(&later, &[], |id| id == 0, limits(8)).is_err());

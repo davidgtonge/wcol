@@ -1,5 +1,5 @@
 use super::super::{parse_query, Names};
-use super::{read, Alike, SPACES};
+use super::{groups_by_all, read, Alike, SPACES};
 
 const COLUMNS: [(&str, Alike); 6] = [
     ("id", Alike::Yes),
@@ -16,6 +16,17 @@ fn means(sql: &str, expected: &str) {
     let mut query = parse_query(sql).unwrap();
     assert_eq!(read(&mut query, &COLUMNS, &made_up), Ok(()), "{sql}");
     assert_eq!(query, parse_query(expected).unwrap(), "{sql}");
+}
+
+#[test]
+fn a_group_by_all_is_told_from_a_column_in_quotes() {
+    assert!(groups_by_all("SELECT id FROM t GROUP BY All"));
+    for sql in [
+        r#"SELECT "all" FROM t GROUP BY "all""#,
+        "SELECT id FROM t GROUP BY id UNION ALL SELECT 'group by all'",
+    ] {
+        assert!(!groups_by_all(sql), "{sql}");
+    }
 }
 
 fn refused(sql: &str, columns: &[(&str, Alike)]) -> Result<(), &'static str> {
@@ -58,8 +69,8 @@ fn reads_trinos_names() {
         ("date_trunc('hour', at)", "date_trunc('hour', at)"),
         ("trim(url, 'x')", "trim(url, 'x')"),
         (
-            "regexp_replace(url, '\\d', '<$0>')",
-            "regexp_replace(url, '\\d', '<\\0>', 'g')",
+            "regexp_replace(url, '[0-9]', '<$0>')",
+            "regexp_replace(url, '[0-9]', '<\\0>', 'g')",
         ),
         (
             "regexp_replace(url, 'a')",

@@ -6,7 +6,6 @@ use crate::ReduceStats;
 pub(crate) struct Meter {
     pub stats: ReduceStats,
     clock: Tick,
-    step_at: Tick,
     bucket: Charge,
 }
 
@@ -43,14 +42,12 @@ impl Meter {
         Self {
             stats: ReduceStats::default(),
             clock: tick(),
-            step_at: tick(),
             bucket: Charge::Apply,
         }
     }
 
     pub(crate) fn begin_step(&mut self) {
-        self.step_at = tick();
-        self.clock = self.step_at;
+        self.clock = tick();
         self.bucket = Charge::Apply;
     }
 
@@ -78,15 +75,6 @@ impl Meter {
 
     pub(crate) fn end_step(&mut self) {
         self.flush_charge();
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.stats.step_ns += u64::try_from(
-                self.clock
-                    .saturating_duration_since(self.step_at)
-                    .as_nanos(),
-            )
-            .unwrap_or(u64::MAX);
-        }
     }
 }
 

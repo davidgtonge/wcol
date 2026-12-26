@@ -1,6 +1,10 @@
 [target.wasm32-unknown-unknown]
 rustflags = ["-C", "panic=abort"]
 
+# Unit tests as 32-bit Wasm, run in the crate's own directory.
+[target.wasm32-wasip1]
+runner = ["node", "--no-warnings", "../../scripts/run-wasi.mjs"]
+
 # Every native x86-64 Linux build (tests, native_bench, wcol, the container reducer) needs
 # x86-64-v3: AVX2, BMI2, FMA and MOVBE, Haswell (2013) and later. On full hits it cut CI's x86
 # geomean time 4%, and Q1's 20%, with no code change; x86-64-v2 gained 0.5% (PR #61).

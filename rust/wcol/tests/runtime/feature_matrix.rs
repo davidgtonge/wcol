@@ -41,10 +41,7 @@ use wcol_parquet::codec::Codec;
 
 /// Cases WCOL refuses today and should one day run, by what each needs.
 const KNOWN_GAPS: &[(&str, &[&str])] = &[
-    (
-        "text functions: regexp_extract and split_part",
-        &["E17", "E18"],
-    ),
+    ("text functions: regexp_extract", &["E17"]),
     (
         "date and time functions and literals",
         &["E29", "E30", "E31", "E32", "F59", "F60", "F61", "F62"],
@@ -74,7 +71,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "a NULL selected, or a constant without FROM",
         &["T12", "S19", "S255", "J30"],
     ),
-    ("GROUP BY ALL, and ROLLUP of a BOOLEAN", &["G06", "G49"]),
+    ("ROLLUP of a BOOLEAN", &["G49"]),
     ("DISTINCT ON", &["G26"]),
     (
         "a FULL JOIN's USING column named alone, or in a *",
@@ -86,7 +83,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     (
         "joins, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
-        &["S07", "S14", "S23", "S35", "S314", "S318", "S528"],
+        &[
+            "S07", "S14", "S23", "S35", "S314", "S318", "S528", "MT142", "MT143",
+        ],
     ),
     (
         "USING SAMPLE, * EXCLUDE, * REPLACE and read_parquet",
@@ -131,6 +130,10 @@ const REFUSED: &[(&str, &[&str])] = &[
         "a join on an equality that only some branches of an OR have, which compares every pair of \
          rows",
         &["MT56"],
+    ),
+    (
+        "a join on no equality, which compares every pair of rows",
+        &["MT141"],
     ),
     (
         "a GROUP BY of an alias in a query joined to several correlated subqueries: only the \

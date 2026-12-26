@@ -3,19 +3,21 @@
 //! it does.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::Deserialize;
 use serde_json::Value;
+use wcol::native_job::footer;
 use wcol::query::{Batch, Column, Limits, Query, Table, Tables};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{holds_null, Entry, FloatVec, OwnedColumn, OwnedData};
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::tasks::finalise::json::write_value;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
-use wcol_host::run_native::{Executor, Threads};
+use wcol_host::run_native::{Executor, Order, Threads};
 use wcol_plan::plan::ResultType;
 
 /// One, so that of rows that tie, a query's two runs keep the same.
@@ -26,6 +28,8 @@ const LIMITS: Limits = Limits {
 };
 const HITS: &str = "data/hits_subset_500k.parquet";
 const DECIMALS: &str = "tests/fixtures/features/decimals.parquet";
+/// Two hundred rows of hits, every column in dictionary ids, no page compressed.
+const UNCOMPRESSED: &str = "tests/fixtures/features/codec_uncompressed.parquet";
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -394,6 +398,43 @@ fn a_scan_that_fails_ends_the_ones_that_wait() {
     });
     std::fs::remove_file(damaged).unwrap();
     assert_eq!(ran.unwrap_err().class(), ErrorClass::BadInput);
+}
+
+/// A dictionary id past its dictionary's entries is the file's fault, and the scan finds it as
+/// it decodes the page: the query ends with an error naming the column, on one thread and on
+/// four, before a batch with such an id reaches a group's key. DuckDB ends a chunk's ids with
+/// zeros, so the last byte that is not zero holds the last ids' high bits, and no dictionary
+/// here has as many entries as its ids' width counts.
+#[test]
+fn a_dictionary_id_past_its_dictionary_ends_the_query_naming_the_column() {
+    let whole = std::fs::read(root().join(UNCOMPRESSED)).unwrap();
+    let plan = footer(&File::open(root().join(UNCOMPRESSED)).unwrap()).unwrap();
+    let name = format!("wcol-dictionary-id-{}.parquet", std::process::id());
+    let damaged = std::env::temp_dir().join(name);
+    for column in ["URL", "UserID", "ResolutionWidth"] {
+        let leaf = plan.leaves.iter().position(|leaf| leaf.name == column);
+        let pages = plan.chunks[leaf.unwrap()].pages;
+        let chunk = pages.start as usize..(pages.start + pages.len) as usize;
+        let last = whole[chunk.clone()].iter().rposition(|&byte| byte != 0);
+        let mut bytes = whole.clone();
+        bytes[chunk.start + last.unwrap()] = 0xff;
+        std::fs::write(&damaged, bytes).unwrap();
+        let mut hits = table("hits", &[]);
+        hits.files.push(damaged.clone());
+        let sql = format!("SELECT {column}, COUNT(*) FROM hits GROUP BY {column}");
+        let query = query(vec![hits], &sql).unwrap();
+        let executors = [Executor::Single(Order::Tiers), Threads::new(4).into()];
+        for executor in executors {
+            let error = query.json(0, executor).map(|ran| ran.json).unwrap_err();
+            let said = format!(
+                "the scan task failed: scanner: column {column} in row group 0: \
+                 Malformed(DictionaryId("
+            );
+            assert_eq!(error.class(), ErrorClass::BadInput, "{error}");
+            assert!(error.as_str().contains(&said), "{error}");
+        }
+    }
+    std::fs::remove_file(damaged).unwrap();
 }
 
 /// A TIME outside the day ends the query as it ends the JSON, whoever reads the rows.

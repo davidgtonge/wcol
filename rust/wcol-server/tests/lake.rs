@@ -318,7 +318,7 @@ fn answers_trinos_sql_as_trino_does() {
         (
             "events",
             "SELECT regexp_replace(user_name, '[a-z]', '<$0>') AS a, regexp_replace(user_name, 's|r') AS b,
-             regexp_extract(user_name, '([a-z]+)(\\d)', 2) AS c, regexp_extract(user_name, 'x') AS d,
+             regexp_extract(user_name, '([a-z]+)([0-9])', 2) AS c, regexp_extract(user_name, 'x') AS d,
              regexp_count(user_name, '[a-z]') AS e, regexp_extract(country, '.') AS f
              FROM t WHERE id IN (299, 300) ORDER BY id",
             json!(["a", "b", "c", "d", "e", "f"]),

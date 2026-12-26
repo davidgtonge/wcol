@@ -16,7 +16,8 @@ crate-type = ["cdylib"]
 doctest = false
 
 [dependencies]
-wcol = { path = "../wcol", features = ["arrow"] }
+wcol = { path = "../wcol", features = ["native"] }
+wcol-arrow = { path = "../wcol-arrow" }
 wcol-host = { path = "../wcol-host" }
 wcol-data = { path = "../wcol-data" }
 arrow-array = { version = "60.2", features = ["ffi"], default-features = false }

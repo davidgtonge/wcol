@@ -29,8 +29,7 @@ pub fn code(class: ErrorClass) -> &'static str {
 /// it is no [`ErrorClass`]: the package itself says it.
 pub const CLOSED: &str = "WCOL_CLOSED";
 
-/// What a package says of a query that panicked, in place of the query's own error.
-pub const PANICKED: &str = "a panic, whose message is on stderr";
+pub use crate::answer::PANICKED;
 
 /// A query's threads: `asked` of them, or one for each core.
 pub fn threads(asked: Option<usize>) -> Threads {
@@ -130,7 +129,7 @@ fn table((name, files, types): &Named) -> WcolResult<Table> {
 /// Whether the CPU and the OS run x86-64-v3, which the packages are built for: a package asks
 /// before anything else of its own runs. `is_x86_feature_detected` would say yes unasked: the
 /// build assumes the features it asks about.
-#[allow(unsafe_code, reason = "CPUID")]
+#[expect(unsafe_code, reason = "CPUID")]
 #[cfg(target_arch = "x86_64")]
 pub fn cpu_runs_this() -> bool {
     use std::arch::x86_64::__cpuid_count;

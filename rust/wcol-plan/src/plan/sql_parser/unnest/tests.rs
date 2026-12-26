@@ -626,24 +626,96 @@ fn nests_a_join_of_a_join() {
         "SELECT a.x, b.y AS z, COUNT(*) FROM t a JOIN u b ON a.k = b.k LEFT JOIN v c ON c.x = \
          a.x AND b.k > 1 WHERE a.w = 1 AND b.w IN (1, 2) AND c.w = a.w AND a.w < 5 GROUP BY a.x, \
          b.y ORDER BY z, a.x",
-        "SELECT \"#j\".\"#j0\" AS x, \"#j\".\"#j1\" AS z, COUNT(*) AS \"count_star()\" FROM (SELECT a.x AS \"#j0\", \
-         b.y AS \"#j1\", b.k AS \"#j2\", a.w AS \"#j3\" FROM t a JOIN u b ON a.k = b.k WHERE \
-         a.w = 1 AND b.w IN (1, 2) AND a.w < 5) \"#j\" LEFT JOIN v c ON c.x = \"#j\".\"#j0\" AND \
-         \"#j\".\"#j2\" > 1 WHERE c.w = \"#j\".\"#j3\" GROUP BY \"#j\".\"#j0\", \"#j\".\"#j1\" \
-         ORDER BY z, \"#j\".\"#j0\"",
+        "SELECT \"#j0\".\"#j2\" AS x, \"#j0\".\"#j3\" AS z, COUNT(*) AS \"count_star()\" FROM (SELECT a.x AS \"#j2\", \
+         b.y AS \"#j3\", b.k AS \"#j4\", a.w AS \"#j5\" FROM t a JOIN u b ON a.k = b.k WHERE \
+         a.w = 1 AND b.w IN (1, 2) AND a.w < 5) \"#j0\" LEFT JOIN v c ON c.x = \"#j0\".\"#j2\" AND \
+         \"#j0\".\"#j4\" > 1 WHERE c.w = \"#j0\".\"#j5\" GROUP BY \"#j0\".\"#j2\", \"#j0\".\"#j3\" \
+         ORDER BY z, \"#j0\".\"#j2\"",
     );
     rewrites(
         "SELECT d.x + a.i FROM t a JOIN u b ON a.k = b.k JOIN v c ON c.k = b.j JOIN w d ON d.k = \
          a.i",
-        "SELECT d.x + \"#j\".\"#j0\" AS \"(d.x + a.i)\" FROM (SELECT \"#j\".\"#j0\" AS \"#j0\" FROM (SELECT a.i AS \"#j0\", b.j \
-         AS \"#j1\" FROM t a JOIN u b ON a.k = b.k) \"#j\" JOIN v c ON c.k = \"#j\".\"#j1\") \
-         \"#j\" JOIN w d ON d.k = \"#j\".\"#j0\"",
+        "SELECT d.x + \"#j0\".\"#j2\" AS \"(d.x + a.i)\" FROM (SELECT \"#j3\".\"#j4\" AS \"#j2\" FROM (SELECT a.i AS \"#j4\", b.j \
+         AS \"#j5\" FROM t a JOIN u b ON a.k = b.k) \"#j3\" JOIN v c ON c.k = \"#j3\".\"#j5\") \
+         \"#j0\" JOIN w d ON d.k = \"#j0\".\"#j2\"",
     );
     rewrites(
         "SELECT a.x FROM t a JOIN u b ON a.k = b.k RIGHT JOIN v c ON c.x = a.x WHERE a.w = 1",
-        "SELECT \"#j\".\"#j0\" AS x FROM (SELECT a.x AS \"#j0\", a.w AS \"#j1\" FROM t a JOIN u b \
-         ON a.k = b.k) \"#j\" RIGHT JOIN v c ON c.x = \"#j\".\"#j0\" WHERE \"#j\".\"#j1\" = 1",
+        "SELECT \"#j0\".\"#j1\" AS x FROM (SELECT a.x AS \"#j1\", a.w AS \"#j2\" FROM t a JOIN u b \
+         ON a.k = b.k) \"#j0\" RIGHT JOIN v c ON c.x = \"#j0\".\"#j1\" WHERE \"#j0\".\"#j2\" = 1",
     );
+}
+
+/// Where both sides of a JOIN are JOINs, each is nested, the WHERE's conjuncts of its tables with it.
+#[test]
+fn nests_both_sides_of_a_join_of_two_joins() {
+    rewrites(
+        "SELECT a.x, d.w FROM t a LEFT JOIN u b ON a.k = b.k, v c LEFT JOIN w d ON c.j = d.j WHERE \
+         a.i = c.i AND a.x > 1 AND c.y = 2",
+        "SELECT \"#j0\".\"#j1\" AS x, \"#j3\".\"#j4\" AS w FROM (SELECT a.x AS \"#j1\", a.i AS \"#j2\" \
+         FROM t a LEFT JOIN u b ON a.k = b.k WHERE a.x > 1) \"#j0\", (SELECT d.w AS \"#j4\", c.i AS \
+         \"#j5\" FROM v c LEFT JOIN w d ON c.j = d.j WHERE c.y = 2) \"#j3\" WHERE \"#j0\".\"#j2\" = \
+         \"#j3\".\"#j5\"",
+    );
+}
+
+/// No two JOINs nested apart have one name, nor two of their columns: neither the two sides of a
+/// JOIN, nor a query's and that of a subquery in it, which would read its own for its reader's.
+#[test]
+fn names_each_nested_join_and_its_columns_once() {
+    fn made<'a>(query: &Written<'a>) -> Vec<&'a str> {
+        let sides = match &query.from.source {
+            Source::Join(join) => vec![join.left.alias, join.right.alias],
+            _ => vec![query.alias],
+        };
+        let columns = query.select.iter().map(|item| item.alias);
+        let own = (sides.into_iter().chain(columns).flatten()).map(|name| name.0);
+        let inner = nested(query).into_iter().flat_map(made);
+        own.chain(inner)
+            .filter(|name| name.starts_with('#'))
+            .collect()
+    }
+    let joins = "t a LEFT JOIN u b ON a.k = b.k, v c LEFT JOIN w d ON c.j = d.j";
+    let in_two =
+        "SELECT e.x FROM t e WHERE e.k IN (SELECT f.k FROM t f JOIN u g ON f.k = g.k JOIN \
+                  v h ON h.k = g.k WHERE f.w = a.w)";
+    for sql in [
+        format!("SELECT a.x, e.y FROM {joins}, p e WHERE a.i = c.i AND e.i = c.i"),
+        format!("SELECT a.x, c.y FROM {joins} WHERE a.i = c.i AND a.x IN ({in_two})"),
+    ] {
+        let query = unnested(sql.leak()).expect("rewrites");
+        let mut names = made(&query);
+        let all = names.len();
+        assert!(all > 6, "three JOINs, and a column of each: {names:?}");
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), all, "{names:?}");
+    }
+}
+
+/// A JOIN of a JOIN on no equality of its sides is refused here, before a step has run. One with a
+/// side of one row is no JOIN by then.
+#[test]
+fn refuses_a_join_of_a_join_on_no_equality() {
+    let joins =
+        "SELECT a.x, c.y FROM t a LEFT JOIN u b ON a.k = b.k, v c LEFT JOIN w d ON c.j = d.j";
+    for rest in ["", " WHERE a.i > c.i", " WHERE a.i = b.i AND c.i = 2"] {
+        refuses(format!("{joins}{rest}").leak(), "on an equality");
+    }
+    let one = "SELECT a.x, r.m FROM t a LEFT JOIN u b ON a.k = b.k CROSS JOIN (SELECT MAX(z) AS m \
+               FROM v) r LEFT JOIN w d ON d.k = a.k";
+    let equated = [
+        " WHERE NOT a.i <> c.i",
+        " WHERE a.i IS NOT DISTINCT FROM c.i",
+    ];
+    for sql in equated
+        .map(|rest| format!("{joins}{rest}"))
+        .iter()
+        .map(String::as_str)
+        .chain([one])
+    {
+        assert!(unnested(sql.to_string().leak()).is_ok(), "{sql}");
+    }
 }
 
 #[test]
@@ -668,13 +740,13 @@ fn refuses_a_join_of_a_join_it_cannot_name_the_columns_of() {
 #[test]
 fn nests_a_join_whose_rows_a_subquery_reads() {
     let joined =
-        "(SELECT a.x AS \"#j0\", a.k AS \"#j1\" FROM t a JOIN u b ON a.k = b.k WHERE b.w = 1) \
+        "(SELECT a.x AS \"#j1\", a.k AS \"#j2\" FROM t a JOIN u b ON a.k = b.k WHERE b.w = 1) \
                   \"#a0\"";
     rewrites(
         "SELECT a.x FROM t a JOIN u b ON a.k = b.k WHERE b.w = 1 AND EXISTS (SELECT 1 FROM v c \
          WHERE c.k = a.k)",
         &format!(
-            "SELECT \"#a0\".\"#j0\" AS x FROM {joined} WHERE \"#a0\".\"#j1\" IN (SELECT c.k FROM v c \
+            "SELECT \"#a0\".\"#j1\" AS x FROM {joined} WHERE \"#a0\".\"#j2\" IN (SELECT c.k FROM v c \
              WHERE c.k IS NOT NULL GROUP BY c.k)"
         ),
     );

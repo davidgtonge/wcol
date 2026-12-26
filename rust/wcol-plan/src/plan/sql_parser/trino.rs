@@ -5,6 +5,7 @@
 //!
 //! Sums and averages of doubles may differ in their last digits, as they do from run to run.
 
+use super::lexer::{Lexer, TokKind};
 use super::walk::{children, children_mut, exprs_mut, size, visit_queries};
 use super::{
     AggFn, BinOp, Expr, Ident, Join, JoinKind, Names as MadeUp, PlanError, Query, SelectItem,
@@ -30,13 +31,17 @@ pub enum Alike {
 /// one within another would double at each level.
 const REPEATED: usize = 64;
 
-/// Make `query`, as parsed from Trino's SQL over `tables`, one that gives Trino's answer here, its
-/// columns named as Trino names them; refused if it may give another.
+/// Make `query`, as parsed from `text`, Trino's SQL over `tables`, one that gives Trino's answer
+/// here, its columns named as Trino names them; refused if it may give another.
 pub fn from_trino<'a>(
     query: &mut Written<'a>,
+    text: &str,
     tables: &[TableShape<'_>],
     made_up: &'a MadeUp,
 ) -> Result<(), PlanError> {
+    if groups_by_all(text) {
+        return Err(PlanError::Unsupported("GROUP BY ALL, there a column"));
+    }
     let columns: Vec<(&str, Alike)> = (tables.iter())
         .flat_map(|table| {
             table
@@ -47,6 +52,27 @@ pub fn from_trino<'a>(
         })
         .collect();
     read(query, &columns, made_up).map_err(PlanError::Unsupported)
+}
+
+/// Whether `text`, which parses, has a `GROUP BY ALL`: in Trino a column `all`, or the opposite of
+/// `GROUP BY DISTINCT`, and here every column.
+fn groups_by_all(text: &str) -> bool {
+    let mut tokens = Lexer::new(text);
+    let mut before = [TokKind::Eof; 2];
+    while let Ok(token) = tokens.next() {
+        if token.kind == TokKind::Eof {
+            break;
+        }
+        let quoted = text[token.start..].starts_with('"');
+        if before == [TokKind::KwGroup, TokKind::KwBy]
+            && !quoted
+            && token.lex.eq_ignore_ascii_case("all")
+        {
+            return true;
+        }
+        before = [before[1], token.kind];
+    }
+    false
 }
 
 type Check = Result<(), &'static str>;
@@ -297,7 +323,9 @@ impl<'c, 'a> Names<'c, 'a> {
                 return self.read_compared(args.iter_mut().collect());
             }
             // No query as written has one.
-            Expr::StarBut(_) | Expr::ColumnOr { .. } => return Err("a rewritten query"),
+            Expr::StarBut(_) | Expr::ColumnOr { .. } | Expr::Resolved { .. } => {
+                return Err("a rewritten query")
+            }
             Expr::StarOf(_) => return Err("a * of one table"),
             Expr::Int(_)
             | Expr::Number(_)

@@ -1,6 +1,8 @@
 //! Plan values: the planner fills these in, programs carry them on the wire, and the tasks'
 //! kernels run them. They are not SQL.
 
+use std::num::NonZeroU64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u32);
 
@@ -336,9 +338,12 @@ impl Window {
                 column, default, ..
             } => (Some(column), default),
             WindowFunction::Pick { column, .. } => (Some(column), None),
-            WindowFunction::RowNumber | WindowFunction::Rank | WindowFunction::DenseRank => {
-                (None, None)
-            }
+            WindowFunction::RowNumber
+            | WindowFunction::Rank
+            | WindowFunction::DenseRank
+            | WindowFunction::PercentRank
+            | WindowFunction::CumeDist
+            | WindowFunction::Ntile { .. } => (None, None),
         };
         self.partition
             .iter()
@@ -354,6 +359,15 @@ pub enum WindowFunction {
     RowNumber,
     Rank,
     DenseRank,
+    /// `(rank - 1) / (rows - 1)` of the row's partition, 0 where it has one row.
+    PercentRank,
+    /// How much of the row's partition is at or before its last peer.
+    CumeDist,
+    /// `NTILE(buckets)`: the row's place among `buckets` runs of its partition, in order, whose
+    /// sizes differ by at most one row, the larger first.
+    Ntile {
+        buckets: NonZeroU64,
+    },
     /// `COUNT(*)`, without a column, or `COUNT`, `SUM` or `AVG` of `column`, over each row's
     /// frame.
     Aggregate {

@@ -1,6 +1,6 @@
 # Crate map
 
-The Rust workspace is `rust/`, with seventeen crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
+The Rust workspace is `rust/`, with eighteen crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
 
 How the crates came to be laid out this way is in the [record of the migration](diary/records/crate-layout-migration.md).
 
@@ -24,8 +24,9 @@ wcol-node-wasm        wcol-exec
 wcol-coordinator-wasm wcol-exec, wcol-plan
 wcol-reducer-server   wcol-host, wcol-exec, wcol-data, wcol-http
 wcol-server           wcol, wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote, wcol-http
+wcol-arrow            wcol, wcol-data
 wcol-nodejs           wcol, wcol-host, wcol-plan, wcol-exec, wcol-data
-wcol-python           wcol, wcol-host, wcol-data
+wcol-python           wcol, wcol-arrow, wcol-host, wcol-data
 ```
 
 `wcol-exec` does not depend on `wcol-plan`: the planner writes the programs that tasks run, and the tasks know nothing of SQL.
@@ -72,7 +73,11 @@ wcol-exec/src/
 
 ### Programs
 
-**`wcol`** is what people run natively, on `wcol-host`: the `wcol` command (`src/command.rs`, `src/main.rs`), a job of several graphs and its answer as JSON (`src/native_job.rs`), a query over files as typed rows (`src/query.rs`) or, with the `arrow` feature, as Arrow record batches ([arrow.md](arrow.md)), Parquet export, and the `native_bench` binary that the speed gate and the benchmarks run. Most end-to-end tests are in `rust/wcol/tests/`.
+**`wcol`** is what people run natively, on `wcol-host`: the `wcol` command (`src/command.rs`, `src/main.rs`), a job of several graphs and its answer as JSON (`src/native_job.rs`), a query over files as typed rows (`src/query.rs`) or through Arrow's C interface (`src/arrow_c.rs`), which tables in memory come by too, Parquet export, and the `native_bench` binary that the speed gate and the benchmarks run. Most end-to-end tests are in `rust/wcol/tests/`.
+
+**`wcol-arrow`** takes record batches of the `arrow` crates as tables and gives answers as them ([arrow.md](arrow.md)), over that interface. It is a crate of its own so that `wcol` depends on none of Arrow's, whose major versions come often.
+
+**`wcol-datafusion`** makes a WCOL query a table of DataFusion's ([datafusion.md](datafusion.md)), over `wcol-arrow`. It is a workspace of its own, `rust/wcol-datafusion/`, with its own lock file and toolchain: DataFusion needs a newer Rust than the rest is built with, and its many crates would slow every build here.
 
 **`wcol-node-wasm`** and **`wcol-coordinator-wasm`** are the two Wasm builds. Each only chooses which of `wcol-exec`'s exports to keep; the coordinator's adds the planner. The TypeScript hosts in `src/` and `cloudflare/` load them.
 

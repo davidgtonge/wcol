@@ -4,6 +4,8 @@
 //! Logical-plan framing stays in the planner. Fragment codecs call these functions so a
 //! predicate has one encoding.
 
+use std::num::NonZeroU64;
+
 use super::stream_program::{encode_catalog, PlanCursor};
 use super::types::{
     AggExpr, AggKind, Frame, KeyOrder, Pick, SortKey, SortTarget, Window, WindowFunction,
@@ -68,22 +70,22 @@ pub fn read_u8(cur: &mut &[u8]) -> Result<u8, LogicalWireError> {
     Ok(byte)
 }
 
+/// The next `N` bytes of `cur`, which moves past them; `None`, and `cur` as it was, if it holds
+/// fewer.
+pub fn take<const N: usize>(cur: &mut &[u8]) -> Option<[u8; N]> {
+    let (bytes, rest) = cur.split_first_chunk()?;
+    *cur = rest;
+    Some(*bytes)
+}
+
 pub fn read_u32(cur: &mut &[u8]) -> Result<u32, LogicalWireError> {
-    if cur.len() < 4 {
-        return Err(LogicalWireError::UnexpectedEnd);
-    }
-    let value = u32::from_le_bytes(cur[..4].try_into().unwrap());
-    *cur = &cur[4..];
-    Ok(value)
+    let bytes = take(cur).ok_or(LogicalWireError::UnexpectedEnd)?;
+    Ok(u32::from_le_bytes(bytes))
 }
 
 pub fn read_u64(cur: &mut &[u8]) -> Result<u64, LogicalWireError> {
-    if cur.len() < 8 {
-        return Err(LogicalWireError::UnexpectedEnd);
-    }
-    let value = u64::from_le_bytes(cur[..8].try_into().unwrap());
-    *cur = &cur[8..];
-    Ok(value)
+    let bytes = take(cur).ok_or(LogicalWireError::UnexpectedEnd)?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 /// LEB128: small values (ids, counts, lengths) take one or two bytes.
@@ -174,21 +176,10 @@ pub fn decode_literal(cur: &mut &[u8]) -> Result<Literal, LogicalWireError> {
     *cur = &cur[1..];
     Ok(match tag {
         1 => {
-            if cur.len() < 8 {
-                return Err(LogicalWireError::UnexpectedEnd);
-            }
-            let value = i64::from_le_bytes(cur[..8].try_into().unwrap());
-            *cur = &cur[8..];
-            Literal::Int(value)
+            let bytes = take(cur).ok_or(LogicalWireError::UnexpectedEnd)?;
+            Literal::Int(i64::from_le_bytes(bytes))
         }
-        2 => {
-            if cur.len() < 8 {
-                return Err(LogicalWireError::UnexpectedEnd);
-            }
-            let value = u64::from_le_bytes(cur[..8].try_into().unwrap());
-            *cur = &cur[8..];
-            Literal::Float(value)
-        }
+        2 => Literal::Float(read_u64(cur)?),
         3 => Literal::Text(read_str(cur)?),
         _ => return Err(LogicalWireError::UnknownTag),
     })
@@ -437,6 +428,12 @@ pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
         WindowFunction::RowNumber => out.push(1),
         WindowFunction::Rank => out.push(2),
         WindowFunction::DenseRank => out.push(3),
+        WindowFunction::PercentRank => out.push(7),
+        WindowFunction::CumeDist => out.push(8),
+        WindowFunction::Ntile { buckets } => {
+            out.push(9);
+            push_u64(out, buckets.get());
+        }
         WindowFunction::Aggregate {
             kind,
             column,
@@ -519,6 +516,11 @@ pub fn decode_window(cur: &mut &[u8]) -> Result<Window, LogicalWireError> {
         1 => WindowFunction::RowNumber,
         2 => WindowFunction::Rank,
         3 => WindowFunction::DenseRank,
+        7 => WindowFunction::PercentRank,
+        8 => WindowFunction::CumeDist,
+        9 => WindowFunction::Ntile {
+            buckets: NonZeroU64::new(read_u64(cur)?).ok_or(LogicalWireError::UnknownTag)?,
+        },
         4 => {
             let kind = decode_agg_kind(cur)?;
             let present = read_u8(cur)? != 0;

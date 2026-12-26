@@ -1,0 +1,39 @@
+[package]
+name = "wcol-datafusion"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "WCOL's queries as tables of DataFusion, and DataFusion's as WCOL's"
+license = "MIT"
+
+# Its own workspace, toolchain and lock file: DataFusion needs a newer Rust than WCOL is built with,
+# and brings some 170 crates that nothing else here should wait for.
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+allow_attributes = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
+
+[dependencies]
+wcol = { path = "../wcol", default-features = false }
+wcol-arrow = { path = "../wcol-arrow" }
+wcol-data = { path = "../wcol-data" }
+arrow-array = { version = "60.1", default-features = false }
+arrow-cast = { version = "60.1", default-features = false }
+arrow-schema = { version = "60.1", default-features = false }
+async-trait = "0.1"
+futures = { version = "0.3", default-features = false }
+datafusion-catalog = { version = "56", default-features = false }
+datafusion-common = { version = "56", default-features = false }
+datafusion-execution = { version = "56", default-features = false }
+datafusion-expr = { version = "56", default-features = false }
+datafusion-physical-plan = { version = "56", default-features = false }
+
+[dev-dependencies]
+datafusion = { version = "56", default-features = false, features = ["sql"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

@@ -19,6 +19,19 @@ impl Exact {
         }
     }
 
+    /// `micros` microseconds, in seconds.
+    pub(in crate::plan::sql_parser) fn of_micros(micros: i64) -> Self {
+        Self {
+            digits: micros.into(),
+            frac: 6,
+        }
+    }
+
+    /// These seconds in microseconds, where they are whole ones that fit 64 bits.
+    pub(in crate::plan::sql_parser) fn micros(self) -> Option<i64> {
+        self.at(6).value()
+    }
+
     /// In units of 10^-`scale`. Past `i128` it saturates, far past any column's values.
     pub(super) fn at(self, scale: u8) -> Scaled {
         let power = |n: i64| u32::try_from(n).ok().and_then(|n| 10i128.checked_pow(n));
@@ -97,7 +110,7 @@ pub(super) struct Scaled {
 
 impl Scaled {
     /// The column value equal to it, if one can be.
-    pub(super) fn value(self) -> Option<i64> {
+    pub(in crate::plan::sql_parser) fn value(self) -> Option<i64> {
         self.exact.then(|| i64::try_from(self.floor).ok()).flatten()
     }
 }

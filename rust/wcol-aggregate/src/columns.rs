@@ -36,11 +36,12 @@ use layout::{width, width_of, Op, Place};
 pub(crate) use merge::{Merged, Stop};
 use values::{each, Store, Value, Values};
 
-/// A column that must widen to hold `need` before the row a batch stopped at can apply.
+/// A column that must widen to `to` bytes a group before the row a batch stopped at can apply:
+/// the narrowest width that holds what it adds up to there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Widen {
     pub column: usize,
-    pub need: i128,
+    pub to: usize,
 }
 
 /// Where [`Columns::put_rows`] puts states: rows of words, or a frame's bytes, which hold each
@@ -109,7 +110,7 @@ impl Columns {
     }
 
     /// Bytes a group of column `c` takes now.
-    fn width(&self, c: usize) -> usize {
+    pub(crate) fn width(&self, c: usize) -> usize {
         self.stores[c].width(self.layout.ops[c])
     }
 
@@ -143,10 +144,9 @@ impl Columns {
         self.stores[c].allocated()
     }
 
-    /// Bytes a group takes once `w` widens its column; `None` when no width holds its need.
-    pub(crate) fn widened_bytes(&self, w: Widen) -> Option<usize> {
-        let to = width_of(self.layout.ops[w.column], w.need)?;
-        Some(self.group_bytes() - self.width(w.column) + to)
+    /// Bytes a group takes once `w` widens its column.
+    pub(crate) fn widened_bytes(&self, w: Widen) -> usize {
+        self.group_bytes() - self.width(w.column) + w.to
     }
 
     /// Give the groups up to `len` empty states: each integer column its identity, words zero.
@@ -198,8 +198,8 @@ impl Columns {
                 Op::Count => need.min(i128::from(MAX_COUNT)),
                 _ => need,
             };
-            if width_of(op, need).is_some_and(|to| to > v.width()) {
-                return Some(Widen { column: c, need });
+            if let Some(to) = width_of(op, need).filter(|&to| to > v.width()) {
+                return Some(Widen { column: c, to });
             }
         }
         None
@@ -363,13 +363,12 @@ impl Columns {
         self.layout.row_words()
     }
 
-    /// Widen column `w.column` to the narrowest width that holds `w.need`, with room for
-    /// `groups`. A MIN or MAX's empty states, those whose count is 0, take the new identity.
+    /// Widen column `w.column` to `w.to`, with room for `groups`. A MIN or MAX's empty states,
+    /// those whose count is 0, take the new identity.
     /// The old values are held beside the new while they are copied; a column of no groups
     /// frees its old room first.
     pub(crate) fn widen(&mut self, w: Widen, groups: usize) -> Result<(), ConfigError> {
         let (c, op) = (w.column, self.layout.ops[w.column]);
-        let to = width_of(op, w.need).ok_or(ConfigError::TooLarge)?;
         if let Store::Values(old) = &mut self.stores[c] {
             if each!(&*old, v => v.is_empty()) {
                 *old = old.emptied();
@@ -383,7 +382,7 @@ impl Columns {
             return Err(ConfigError::TooLarge);
         };
         let empty = |i| count.is_some_and(|n| self.stores[n].int(i) == 0);
-        let wider = old.widened(op, to, groups, empty)?;
+        let wider = old.widened(op, w.to, groups, empty)?;
         self.stores[c] = Store::Values(wider);
         Ok(())
     }

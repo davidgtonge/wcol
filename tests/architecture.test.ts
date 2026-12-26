@@ -27,10 +27,11 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-plan": ["wcol-aggregate", "wcol-data", "wcol-exec", "wcol-iceberg", "wcol-parquet", "wcol-predicate"],
   "wcol-host": ["wcol-data", "wcol-exec", "wcol-plan"],
   "wcol": ["wcol-data", "wcol-exec", "wcol-host", "wcol-parquet", "wcol-plan", "wcol-remote"],
+  "wcol-arrow": ["wcol", "wcol-data"],
   "wcol-node-wasm": ["wcol-exec"],
   "wcol-coordinator-wasm": ["wcol-exec", "wcol-plan"],
   "wcol-nodejs": ["wcol", "wcol-data", "wcol-exec", "wcol-host", "wcol-plan"],
-  "wcol-python": ["wcol", "wcol-data", "wcol-host"],
+  "wcol-python": ["wcol", "wcol-arrow", "wcol-data", "wcol-host"],
   "wcol-reducer-server": ["wcol-data", "wcol-exec", "wcol-host", "wcol-http"],
   "wcol-server": ["wcol", "wcol-data", "wcol-exec", "wcol-host", "wcol-http", "wcol-parquet", "wcol-plan", "wcol-remote"],
 };
@@ -75,6 +76,14 @@ type Metadata = {
 };
 
 describe("architecture (docs/crate-layout.md)", () => {
+  it("embeds in a Rust program with no procedural macro and no C to compile", () => {
+    const args = ["tree", "-p", "wcol", "--no-default-features", "--edges", "normal,build", "--prefix", "none", "--format", "{p}", "--locked"];
+    const tree = execFileSync("cargo", args, { cwd: rust, encoding: "utf8" });
+    const crates = new Set(tree.split("\n").filter(Boolean).map((line) => line.split(" ")[0]!));
+    assert.ok(crates.has("wcol-plan"), "read the tree");
+    assert.deepEqual(["syn", "quote", "proc-macro2", "cc"].filter((slow) => crates.has(slow)), []);
+  });
+
   it("builds each crate on the layers below it alone", () => {
     const args = ["metadata", "--format-version", "1", "--no-deps"];
     const { packages }: Metadata = JSON.parse(execFileSync("cargo", args, { cwd: rust, encoding: "utf8" }));

@@ -1,7 +1,7 @@
 //! The units a claiming scan asks its coordinator for: a Parquet scan's row groups, or a CSV
 //! scan's splits.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use wcol_data::error::WcolResult;
 
@@ -11,7 +11,7 @@ use crate::program::types::{ClaimUnit, CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
 /// The units a claiming scan may be given.
 pub(super) struct Claims {
     /// Each unit's row groups, by footer index.
-    units: BTreeMap<u32, Vec<usize>>,
+    units: HashMap<u32, Vec<usize>>,
     asking: Option<u32>,
     next_ticket: u32,
     /// The coordinator said no unit is left.
@@ -38,7 +38,7 @@ pub(super) fn more(claims: Option<&Claims>) -> More {
 impl Claims {
     /// `units` by the place in `members` of each row group or split they name.
     pub(super) fn new(units: &[ClaimUnit], members: &[u32]) -> WcolResult<Self> {
-        let index: BTreeMap<u32, usize> = members
+        let index: HashMap<u32, usize> = members
             .iter()
             .enumerate()
             .map(|(at, &member)| (member, at))

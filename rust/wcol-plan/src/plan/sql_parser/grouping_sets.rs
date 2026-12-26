@@ -97,7 +97,7 @@ fn share_source<'a>(query: &mut Written<'a>, groups: &mut Written<'a>, names: &'
     if !matches!(groups.from.source, Source::Nested { .. }) {
         return;
     }
-    let name = names.add(format!("#s{}", names.len()));
+    let name = names.fresh("#t");
     let source = std::mem::replace(&mut groups.from.source, Source::Named(name));
     if let Source::Nested {
         id,

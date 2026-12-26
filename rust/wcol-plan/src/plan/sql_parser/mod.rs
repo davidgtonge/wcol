@@ -52,6 +52,7 @@ pub use beside::{excluded, set_joined};
 pub use inline::{inline, listed, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
 pub use lower::one_value;
+pub(crate) use nest_join::UNEQUATED;
 use parser::*;
 #[cfg(feature = "native")]
 pub use result_types::{result_types, ResultType};
@@ -119,7 +120,9 @@ pub fn parse_query(input: &str) -> PResult<Written<'_>> {
 /// The names `sql` reads rows by: its tables', and those its WITH gives its own queries.
 #[cfg(feature = "iceberg")]
 pub fn names_read(sql: &str) -> PResult<Vec<Ident<'_>>> {
-    Ok(walk::sources_named(&mut parse_query(sql)?))
+    let mut names = Vec::new();
+    unnest::names_read(&mut parse_query(sql)?, &mut names);
+    Ok(names)
 }
 
 /// `sql` with each table named alone that it names `within` a catalog and database, or the last of

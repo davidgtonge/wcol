@@ -68,8 +68,10 @@ rust/
   wcol-reducer-server/  the container reducer: a reducer alone on run_native, its edges over HTTP
   wcol-server/     SQL over files and Iceberg tables in S3, answered over HTTP on the native host
   wcol-http/       the HTTP/1.1 server of those two
+  wcol-arrow/      wcol's answers as the arrow crates' record batches
+  wcol-datafusion/ a WCOL query as a table of DataFusion's: a workspace of its own
   wcol-nodejs/     the Node.js add-on: wcol::query's typed rows as JavaScript values, and wcol::command
-  wcol-python/     the Python extension module: wcol::arrow's record batches as a C stream, or as Python's values
+  wcol-python/     the Python extension module: wcol-arrow's record batches as a C stream, or as Python's values
 nodejs/            the `@wcol/node` npm package: the add-on's JavaScript, types, tests and packing
 python/            the `wcol` Python package: the module's Python, types and tests
 src/runtime/

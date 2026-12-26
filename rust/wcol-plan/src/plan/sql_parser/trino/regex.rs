@@ -3,11 +3,14 @@
 
 use regex_syntax::ast::parse::Parser;
 use regex_syntax::ast::{
-    AssertionKind, Ast, ClassPerl, ClassPerlKind, ClassSet, ClassSetItem, GroupKind,
-    HexLiteralKind, Literal, LiteralKind, Repetition, RepetitionKind, RepetitionRange, Span,
+    AssertionKind, Ast, ClassSet, ClassSetItem, GroupKind, HexLiteralKind, Literal, LiteralKind,
+    Repetition, RepetitionKind, RepetitionRange, Span,
 };
 
 const DIFFERS: &str = "a regular expression that may differ";
+/// Joni's hold more than ASCII's, by its source.
+const NAMED: &str =
+    r"\d, \w or \s, which may hold more in Trino: write [0-9], [A-Za-z0-9_] or [\t-\r ]";
 
 /// A pattern of Trino's, read.
 pub struct Pattern {
@@ -32,7 +35,6 @@ impl Pattern {
             body,
             folds: !flag.is_empty(),
             groups: Vec::new(),
-            spaces: Vec::new(),
             ends: Vec::new(),
         };
         let may_be_empty = reader.read(
@@ -42,13 +44,9 @@ impl Pattern {
                 always: true,
             },
         )?;
-        let text = replaced(body, &reader.spaces);
-        let mut edits = reader.spaces;
-        edits.extend(reader.ends.iter().map(|&end| (end, r"(?:\n?\z)")));
-        edits.sort_by_key(|(span, _)| span.start.offset);
         Ok(Self {
-            text: format!("{flag}{text}"),
-            finds: format!("{flag}{}", replaced(body, &edits)),
+            text: pattern.into(),
+            finds: format!("{flag}{}", ending(body, &reader.ends)),
             groups: reader.groups,
             may_be_empty,
         })
@@ -137,9 +135,7 @@ struct Reader<'p> {
     body: &'p str,
     folds: bool,
     groups: Vec<bool>,
-    /// The `\s` and `\S`, of which Trino's space is one more.
-    spaces: Vec<(Span, &'static str)>,
-    /// The `$`.
+    /// The `$`, in order.
     ends: Vec<Span>,
 }
 
@@ -150,7 +146,7 @@ impl Reader<'_> {
             Ast::Empty(_) => Ok(true),
             Ast::Literal(literal) => is_alike(literal).then_some(false).ok_or(DIFFERS),
             Ast::Dot(_) => Ok(false),
-            Ast::ClassPerl(class) => self.read_perl(class).map(|()| false),
+            Ast::ClassPerl(_) => Err(NAMED),
             Ast::ClassBracketed(class) => {
                 // Which of the letters that fold to one a negated set leaves out is not known.
                 if self.folds && class.negated {
@@ -250,23 +246,13 @@ impl Reader<'_> {
             ClassSetItem::Empty(_) => true,
             ClassSetItem::Literal(literal) => itself(literal),
             ClassSetItem::Range(range) => itself(&range.start) && itself(&range.end),
-            ClassSetItem::Perl(class) => return self.read_perl(class),
+            ClassSetItem::Perl(_) => return Err(NAMED),
             ClassSetItem::Union(union) => {
                 return union.items.iter().try_for_each(|item| self.read_item(item))
             }
             ClassSetItem::Ascii(_) | ClassSetItem::Unicode(_) | ClassSetItem::Bracketed(_) => false,
         };
         alike.then_some(()).ok_or(DIFFERS)
-    }
-
-    fn read_perl(&mut self, class: &ClassPerl) -> Result<(), &'static str> {
-        match (&class.kind, class.negated) {
-            (ClassPerlKind::Word, true) if self.folds => return Err(DIFFERS),
-            (ClassPerlKind::Space, false) => self.spaces.push((class.span, r"[\t-\r ]")),
-            (ClassPerlKind::Space, true) => self.spaces.push((class.span, r"[^\t-\r ]")),
-            (ClassPerlKind::Digit | ClassPerlKind::Word, _) => {}
-        }
-        Ok(())
     }
 }
 
@@ -282,16 +268,16 @@ fn is_alike(literal: &Literal) -> bool {
     }
 }
 
-/// `text` with each span of `edits`, in order, as the text beside it.
-fn replaced(text: &str, edits: &[(Span, &str)]) -> String {
-    let mut out = String::with_capacity(text.len());
+/// `pattern` with each of its `ends`, in order, also before a line break that ends the text.
+fn ending(pattern: &str, ends: &[Span]) -> String {
+    let mut out = String::with_capacity(pattern.len());
     let mut done = 0;
-    for (span, edit) in edits {
-        out += &text[done..span.start.offset];
-        out += edit;
+    for span in ends {
+        out += &pattern[done..span.start.offset];
+        out += r"(?:\n?\z)";
         done = span.end.offset;
     }
-    out + &text[done..]
+    out + &pattern[done..]
 }
 
 #[cfg(test)]

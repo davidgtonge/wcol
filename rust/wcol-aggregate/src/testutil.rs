@@ -6,7 +6,7 @@ use core::ops::Range;
 #[path = "../tests/common/hll.rs"]
 pub mod hll;
 
-use crate::agg::{self, Agg, AggError};
+use crate::agg::{self, Agg, AggError, State};
 use crate::arena::Slot;
 use crate::columns::{Layout, Widths};
 use crate::pack::{Packing, CANONICAL};
@@ -186,6 +186,22 @@ pub fn spec(kind: u8, agg: Agg) -> AggSpec {
         column: 1,
         agg,
     }
+}
+
+/// Aggregate `index`'s state in `row`.
+pub fn read_at(aggs: &[Agg], row: &[u64], index: usize) -> State {
+    let (agg, span) = agg::spans(aggs)
+        .nth(index)
+        .expect("an aggregate of the row");
+    agg::read(agg, &row[span])
+}
+
+/// Set aggregate `index`'s state in `row`.
+pub fn write_at(aggs: &[Agg], row: &mut [u64], index: usize, state: State) -> Result<(), AggError> {
+    let (agg, span) = agg::spans(aggs)
+        .nth(index)
+        .expect("an aggregate of the row");
+    agg::write(agg, &mut row[span], state)
 }
 
 /// A dropped row's group in a test's group array ([`runs_of`]).

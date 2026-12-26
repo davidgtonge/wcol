@@ -108,48 +108,10 @@ fn group_bytes(key: Option<usize>, schema: &Schema) -> Result<usize, ConfigError
     add(add(key, mul(words, 8)?)?, mul(sketches, 2)?)
 }
 
-/// The config's checks and the sizes derived from it.
+/// The sizes derived from the config, once it passes its checks ([`check`]).
 pub(super) fn dims(config: &Config) -> Result<Dims, ConfigError> {
-    let invalid = ConfigError::Invalid;
-    // No `groups` is refused as `Groups`, by the table's own check.
-    if config.groups > 0 && !(1..=config.groups).contains(&config.start_groups) {
-        return Err(invalid(Invalid::StartGroups));
-    }
-    let (s, out) = (&config.schema, config.schema.output());
-    let (row_words, max_key) = (s.row_words(), s.max_stored_key_bytes());
-    if config.key_bytes < s.max_key_bytes() {
-        return Err(invalid(Invalid::KeyBytes));
-    }
-    if config.io_bytes < Config::min_io_bytes(s) {
-        return Err(invalid(Invalid::IoBytes));
-    }
-    if config.sketch_bytes < Config::min_sketch_bytes(s) {
-        return Err(invalid(Invalid::SketchBytes));
-    }
-    let limit = &config.limit;
-    let cuts = match limit.cut {
-        Cut::None => true,
-        Cut::Any | Cut::Least => out.grouped() && !s.pairs(),
-        Cut::Rank(rank) => out.grouped() && out.aggs().get(rank) == Some(&agg::Agg::Count),
-    };
-    if !cuts {
-        return Err(invalid(Invalid::Cut));
-    }
-    if limit.ties.iter().any(|&part| part >= out.key_parts()) {
-        return Err(invalid(Invalid::Ties));
-    }
-    if let Some(having) = limit.having {
-        let count = out.aggs().get(having.aggregate) == Some(&agg::Agg::Count);
-        if !out.grouped() || s.pairs() || !count {
-            return Err(invalid(Invalid::Having));
-        }
-    }
-    if config.emit.as_ref().is_some_and(|emit| !pads(out, emit)) {
-        return Err(invalid(Invalid::Emit));
-    }
-    if !(config.least_frame_bytes()..=MAX_FRAME).contains(&config.frame_bytes) {
-        return Err(invalid(Invalid::FrameBytes));
-    }
+    check(config).map_err(ConfigError::Invalid)?;
+    let (s, limit) = (&config.schema, &config.limit);
     let payload = config.frame_bytes - HEADER_BYTES;
     // Counts past `u32` saturate.
     let label = frame::Label {
@@ -193,9 +155,9 @@ pub(super) fn dims(config: &Config) -> Result<Dims, ConfigError> {
         }
     };
     Ok(Dims {
-        row_words,
+        row_words: s.row_words(),
         most_held: most_held(config)?,
-        max_key,
+        max_key: s.max_stored_key_bytes(),
         frame_rows: frame::max_rows(s, MAX_PAYLOAD),
         payload,
         label,
@@ -208,6 +170,49 @@ pub(super) fn dims(config: &Config) -> Result<Dims, ConfigError> {
         rank,
         any,
     })
+}
+
+/// The first thing that makes `config` one no reducer runs, if any does.
+fn check(config: &Config) -> Result<(), Invalid> {
+    // No `groups` is refused as `Groups`, by the table's own check.
+    if config.groups > 0 && !(1..=config.groups).contains(&config.start_groups) {
+        return Err(Invalid::StartGroups);
+    }
+    let (s, out) = (&config.schema, config.schema.output());
+    if config.key_bytes < s.max_key_bytes() {
+        return Err(Invalid::KeyBytes);
+    }
+    if config.io_bytes < Config::min_io_bytes(s) {
+        return Err(Invalid::IoBytes);
+    }
+    if config.sketch_bytes < Config::min_sketch_bytes(s) {
+        return Err(Invalid::SketchBytes);
+    }
+    let limit = &config.limit;
+    let cuts = match limit.cut {
+        Cut::None => true,
+        Cut::Any | Cut::Least => out.grouped() && !s.pairs(),
+        Cut::Rank(rank) => out.grouped() && out.aggs().get(rank) == Some(&agg::Agg::Count),
+    };
+    if !cuts {
+        return Err(Invalid::Cut);
+    }
+    if limit.ties.iter().any(|&part| part >= out.key_parts()) {
+        return Err(Invalid::Ties);
+    }
+    if let Some(having) = limit.having {
+        let count = out.aggs().get(having.aggregate) == Some(&agg::Agg::Count);
+        if !out.grouped() || s.pairs() || !count {
+            return Err(Invalid::Having);
+        }
+    }
+    if config.emit.as_ref().is_some_and(|emit| !pads(out, emit)) {
+        return Err(Invalid::Emit);
+    }
+    if !(config.least_frame_bytes()..=MAX_FRAME).contains(&config.frame_bytes) {
+        return Err(Invalid::FrameBytes);
+    }
+    Ok(())
 }
 
 /// Whether `emit` pads `out` ([`Config::emit`]): groups of the same key parts, stored alike so

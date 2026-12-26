@@ -6,7 +6,7 @@ export class ParquetUploadSink {
   private bytes = 0;
 
   constructor(session: R2MultipartSession, objectKey: string, partBytes?: number) {
-    this.port = new R2MultipartWritePort(session, objectKey, undefined, undefined, partBytes);
+    this.port = new R2MultipartWritePort(session, objectKey, { partBytes });
   }
 
   writePort = async (_port: number, chunk: Uint8Array): Promise<void> => {

@@ -177,13 +177,7 @@ pub fn lower_to_physical(
 ) -> Result<WcolPhysicalPlan, PlaceError> {
     check_placed(logical, nodes, config)?;
     // A computed column is sized from its inputs' statistics, as its expression maps them.
-    let with_computed;
-    let metadata = if logical.computed.is_empty() {
-        metadata
-    } else {
-        with_computed = metadata.with_computed(&logical.computed);
-        &with_computed
-    };
+    let metadata = &*metadata.with_computed(&logical.computed);
     // An export writes files, which only tasks do.
     let answer = match config.sink {
         Sink::Rows { .. } => metadata_answer(logical, metadata)?,

@@ -14,18 +14,36 @@ import { createWcol, type Wcol } from "../src/browser/client.ts";
 import { ROOT } from "../scripts/harness.ts";
 import { rangeServer } from "../scripts/serve-browser.ts";
 
-/** What the query worker uses of a Web Worker's global scope, over its thread's port. */
-const SELF = `const { parentPort } = require("node:worker_threads");
+/**
+ * What the query worker uses of a Web Worker's global scope, over its thread's port, and the
+ * workers it starts, which run its own script.
+ */
+const SELF = `const { parentPort, workerData, Worker: Thread } = require("node:worker_threads");
+globalThis.Worker = class {
+  constructor(_url, { name }) {
+    this.thread = new Thread(workerData.script, { eval: true, workerData: { ...workerData, name } });
+  }
+  addEventListener(type, listener) {
+    this.thread.on(type, (data) => listener(type === "message" ? { data } : { message: String(data) }));
+  }
+  postMessage(message, transfer) {
+    this.thread.postMessage(message, transfer);
+  }
+  terminate() {
+    void this.thread.terminate();
+  }
+};
 globalThis.self = {
+  name: workerData.name,
   addEventListener: (type, listener) => parentPort.on(type, (data) => listener({ data })),
-  postMessage: (message) => parentPort.postMessage(message),
+  postMessage: (message, options) => parentPort.postMessage(message, options?.transfer),
 };`;
 
 /** What the client uses of a Web Worker, over a thread that runs the script it is given. */
 class ThreadWorker {
   readonly #thread: Thread;
   constructor(script: string) {
-    this.#thread = new Thread(script, { eval: true });
+    this.#thread = new Thread(script, { eval: true, workerData: { script, name: "" } });
   }
   addEventListener(type: "message" | "error", listener: (event: { data?: unknown; message?: string }) => void): void {
     if (type === "message") this.#thread.on("message", (data: unknown) => listener({ data }));
@@ -95,6 +113,15 @@ test("a query waits for its download to be confirmed, and ends if it is not", as
   const file = new Blob([fs.readFileSync(path.join(ROOT, "data/hits_subset_500k.parquet"))]);
   const local = () => assert.fail("a file here downloads nothing");
   assert.deepEqual((await wcol.query(COUNT, file, { confirmDownload: local })).rows, rows);
+});
+
+test("a query on the worker's threads answers as one on none", async (t) => {
+  const wcol = clientFor(t);
+  const sql = "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY RegionID ORDER BY u DESC, RegionID LIMIT 10";
+  const [none, two] = [await wcol.query(sql, hits, { threads: 1 }), await wcol.query(sql, hits, { threads: 2 })];
+  assert.deepEqual(two.rows, none.rows);
+  assert.ok(two.stats.peakMemoryBytes > none.stats.peakMemoryBytes, "each thread holds a scan");
+  await assert.rejects(wcol.query(sql, hits, { threads: 9 }), /threads must be 1 to 8/);
 });
 
 test("a stopped worker's query fails at once, while it waits or runs, and another worker answers the next", async (t) => {

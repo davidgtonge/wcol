@@ -1,5 +1,7 @@
 # WCOL: get through ClickBench's randomized benchmark (Challenger)
 
+> A record: the working brief for the randomized ClickBench check, kept as it was written. It is not a guide to the code as it is now.
+
 Written 2026-12-21. A brief for one agent. Steps 1 to 4 are yours. Step 5 needs the user's go and is listed only so you know where this leads.
 
 ## Goal

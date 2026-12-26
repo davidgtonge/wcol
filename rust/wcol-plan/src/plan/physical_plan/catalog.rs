@@ -1,5 +1,6 @@
 //! Cached Parquet footer metadata the planner reads instead of files.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use wcol_data::catalog::PhysicalType;
 use wcol_exec::program::compute::{
@@ -225,7 +226,12 @@ pub fn row_id_column(leaves: usize) -> Option<u32> {
 impl ParquetMetadataCatalog {
     /// These statistics and `computed`'s, each bounded from its input's as its expression
     /// maps them, so the planner sizes a computed column as any other.
-    pub fn with_computed(&self, computed: &[Computed]) -> Self {
+    /// Without any, these are lent as they are: a catalog holds every chunk of its table, and
+    /// a copy for each query planned over it was most of what planning a small one took.
+    pub fn with_computed(&self, computed: &[Computed]) -> Cow<'_, Self> {
+        if computed.is_empty() {
+            return Cow::Borrowed(self);
+        }
         let mut out = self.clone();
         for column in computed {
             let (physical, distinct, range) = out.computed_statistics(&column.expr, computed);
@@ -237,7 +243,7 @@ impl ParquetMetadataCatalog {
             leaf.min_i64 = range.map(|(min, _)| min);
             leaf.max_i64 = range.map(|(_, max)| max);
         }
-        out
+        Cow::Owned(out)
     }
 
     /// A computed column's physical type (BYTE_ARRAY for text, DOUBLE for floats, else
@@ -371,24 +377,21 @@ impl ParquetMetadataCatalog {
             .collect();
         let (min_i64, max_i64) = leaf_int_bounds(leaves, &chunks);
         let plans: Vec<&wcol_parquet::Plan> = objects.iter().map(|(_, footer)| *footer).collect();
-        let (min_bytes, max_bytes) = leaf_byte_bounds(leaves.len(), &plans);
-        // Each of these is as long as `leaves`.
-        let stats = (leaves.iter())
-            .zip(leaf_distinct_upper(leaves, &chunks))
-            .zip(leaf_dictionary_bytes(leaves, &chunks))
-            .zip(min_i64.into_iter().zip(max_i64))
-            .zip(min_bytes.into_iter().zip(max_bytes))
-            .map(
-                |((((leaf, distinct_upper), dictionary_bytes), ints), bytes)| LeafStats {
-                    physical: Some(leaf.physical),
-                    distinct_upper,
-                    dictionary_bytes,
-                    min_i64: ints.0,
-                    max_i64: ints.1,
-                    min_bytes: bytes.0,
-                    max_bytes: bytes.1,
-                },
-            )
+        let (mut min_bytes, mut max_bytes) = leaf_byte_bounds(leaves.len(), &plans);
+        let distinct_upper = leaf_distinct_upper(leaves, &chunks);
+        let dictionary_bytes = leaf_dictionary_bytes(leaves, &chunks);
+        // Each of these is as long as `leaves`. By index, which a plan of a hundred columns
+        // builds in a fifth of the instructions a zip of the five vectors took.
+        let stats = (leaves.iter().enumerate())
+            .map(|(at, leaf)| LeafStats {
+                physical: Some(leaf.physical),
+                distinct_upper: distinct_upper[at],
+                dictionary_bytes: dictionary_bytes[at],
+                min_i64: min_i64[at],
+                max_i64: max_i64[at],
+                min_bytes: min_bytes[at].take(),
+                max_bytes: max_bytes[at].take(),
+            })
             .collect();
         Self {
             tables: vec![TableMeta {

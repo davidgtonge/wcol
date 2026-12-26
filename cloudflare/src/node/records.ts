@@ -1,6 +1,6 @@
 /** The R2 records a node task leaves for the coordinator: errors, progress, timing, traces. */
 import { type R2Env } from "../r2.ts";
-import { type IsolateProgress, type RunTaskParams, type TaskTimingRecord } from "./types.ts";
+import { type IsolateProgress, type TaskParams, type TaskTimingRecord } from "./types.ts";
 import { messageOf } from "../../../src/runtime/error-class.ts";
 
 export function traceObjectKey(jobId: string, taskId: number): string {
@@ -27,7 +27,6 @@ export async function recordTaskError(
   slot: number,
   phase: string,
   error: unknown,
-  admits?: unknown,
 ): Promise<void> {
   const message = messageOf(error);
   const stack = error instanceof Error ? error.stack : undefined;
@@ -35,7 +34,7 @@ export async function recordTaskError(
   if (!env.OUTPUT) return;
   await env.OUTPUT.put(
     taskErrorObjectKey(jobId, attempt, taskId),
-    JSON.stringify({ taskId, slot, phase, message, stack, at: Date.now(), admits }),
+    JSON.stringify({ taskId, slot, phase, message, stack, at: Date.now() }),
   );
 }
 
@@ -50,7 +49,7 @@ export async function writeIsolateProgress(
   await env.OUTPUT.put(progressObjectKey(jobId, attempt, taskId), JSON.stringify(snapshot));
 }
 
-export async function writeTaskTiming(env: R2Env, params: RunTaskParams, record: TaskTimingRecord): Promise<void> {
+export async function writeTaskTiming(env: R2Env, params: TaskParams, record: TaskTimingRecord): Promise<void> {
   if (!env.OUTPUT) return;
   await env.OUTPUT.put(slotsObjectKey(params.jobId, params.executionAttempt, params.taskId), JSON.stringify(record));
 }

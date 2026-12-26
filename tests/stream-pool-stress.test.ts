@@ -105,7 +105,7 @@ describe("stream pool local stress", { concurrency: 1 }, () => {
     let runs = 0;
     const heapBefore = heapMb();
     const { bytes: rows } = await runLocalGraph(planned.graph, readAt, {
-      spill: () => ({ bucket: spillR2 }),
+      spill: (task) => ({ bucket: spillR2, keyPrefix: `t${task.taskId}/` }),
       taskPipeBytes: 1024 * 1024,
       onProgress: (info) => {
         runs = Math.max(runs, info.spillRuns);

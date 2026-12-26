@@ -98,12 +98,10 @@ describe("TypeScript's copies of Rust's numbers", () => {
     assert.equal(NO_UNIT, limitOf("NO_UNIT"));
   });
 
-  it("numbers a resident graph's commands as Rust's ResidentKMeans::command reads them", () => {
-    const rust = read("rust/wcol-exec/src/tasks/iterative.rs");
-    const queued = [...rust.matchAll(/\((\d+), .*=> Command::(\w+)/g)].map(([, kind, name]) => [name, Number(kind)]);
-    const atOnce = [...rust.matchAll(/\bif kind == (\d+) \{/g)].map(([, kind]) => ["MemoryLimit", Number(kind)]);
+  it("numbers a resident graph's commands as Rust's Ask numbers what a host asks", () => {
+    const asks = /\benum Ask \{([^}]*)\}/.exec(read("rust/wcol-exec/src/tasks/iterative.rs"))?.[1] ?? "";
     assert.deepEqual(
-      Object.fromEntries([...atOnce, ...queued]),
+      Object.fromEntries([...asks.matchAll(/\b(\w+) = (\d+),/g)].map(([, name, kind]) => [name, Number(kind)])),
       { MemoryLimit: RESIDENT_COMMAND.memoryLimit, Normalize: RESIDENT_COMMAND.normalize, Round: RESIDENT_COMMAND.round, Memory: RESIDENT_COMMAND.memory },
     );
   });

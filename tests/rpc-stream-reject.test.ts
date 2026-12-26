@@ -11,7 +11,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 /**
  * The Workers RPC behaviour behind the silent scan hang: on deployed Workers, an RPC that is
  * given a streaming ReadableStream and throws without reading it never settled for the
- * caller, so `acceptScanEdge` returns a typed refusal instead. Miniflare settles the thrown
+ * caller, so `acceptEdge` returns a typed refusal instead. Miniflare settles the thrown
  * case too, so only the refusal the code relies on is pinned here. And an error thrown over RPC
  * keeps its class, which decides whether the job is retried.
  */

@@ -143,6 +143,7 @@ These are at the end of `cloudflare/wrangler.toml`. Deploy again after a change.
 | `WCOL_MAX_CONTAINER_INSTANCE` | `standard-3` | The largest container a query may ask for |
 | `WCOL_JOB_SYNC_MS` | not set: `10000` | How long a request waits for its answer before it returns `202` |
 | `WCOL_JSON_MAX_BYTES` | not set: `1048576` | The largest JSON answer |
+| `WCOL_FAULT_INJECTION` | not set | Leave it unset. Set to `1` on a test deployment, it lets a request make one of its own tasks fail once (`failFirstAttemptTaskId`), to test retries |
 
 A value that WCOL cannot read makes every query fail with a message that names the setting.
 

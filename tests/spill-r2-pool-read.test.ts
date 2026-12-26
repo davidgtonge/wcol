@@ -61,7 +61,7 @@ test("RUN_READ uses each request key and range independently", async () => {
       return base.get(key, options);
     },
   };
-  const host = { spillR2Bucket: bucket };
+  const host = { bucket, keyPrefix: "" };
 
   await createPoolSpillDriver(
     makeWasm({
@@ -105,7 +105,7 @@ test("RUN_READ fails spill complete on short read", async () => {
       };
     },
   };
-  const host = { spillR2Bucket: bucket };
+  const host = { bucket, keyPrefix: "" };
   let completeOk = 1;
   const wasm = makeWasm({
     op: SPILL_OP_RUN_READ,
@@ -131,7 +131,7 @@ test("a spill the engine cannot complete fails with the reason and class it reco
     wcs_last_error_len: () => reason.byteLength,
     wcs_last_error_class: () => 4,
   });
-  const error = await createPoolSpillDriver(wasm, 1, { spillR2Bucket: bucket }).advance().catch((failure: unknown) => failure);
+  const error = await createPoolSpillDriver(wasm, 1, { bucket, keyPrefix: "" }).advance().catch((failure: unknown) => failure);
   assert.ok(error instanceof WcolError);
   assert.equal(error.errorClass, "bug");
   assert.equal(error.message, "spill run is out of order");
@@ -147,7 +147,7 @@ test("RUN_READ scopes the Rust run name by the host spill key prefix", async () 
   const scans: number[][] = [];
   const readFor = async (prefix: string) => {
     const wasm = makeWasm({ op: SPILL_OP_RUN_READ, append: encodeRunReadOpen(runKey, 2, 0, 2) });
-    await createPoolSpillDriver(wasm, 1, { spillR2Bucket: bucket, spillKeyPrefix: prefix }).advance();
+    await createPoolSpillDriver(wasm, 1, { bucket, keyPrefix: prefix }).advance();
     // Reads land in the pool's read slot, not the completion payload.
     scans.push([...new Uint8Array(wasm.memory.buffer, READ_SLOT, 2)]);
   };

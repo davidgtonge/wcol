@@ -14,19 +14,12 @@ import { present, WcolError } from "../../../src/runtime/error-class.ts";
 import { HttpRangeSource } from "../../../src/runtime/host/ports/http-range.ts";
 import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
 import { sha256Hex } from "../digest.ts";
-import { sourceBucket, type GraphJobSource } from "../node/node.ts";
+import { sourceBucket } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import { jobLimits, parseJobRequest, type JobRequest } from "./job-request.ts";
-import type { IcebergAppend } from "./iceberg-append.ts";
-import {
-  descriptorKey,
-  type GraphJobContext,
-  type GraphJobEnv,
-  graphObjectKey,
-  type JobDescriptor,
-  type PinnedSource,
-  toTaskSource,
-} from "./record.ts";
+import type { GraphJobContext } from "./context.ts";
+import type { GraphJobEnv } from "./env.ts";
+import { descriptorKey, graphObjectKey, type IcebergAppend, type JobDescriptor, type PinnedSource } from "./record.ts";
 import type { JobSettings } from "./settings.ts";
 
 /**
@@ -42,7 +35,6 @@ export type Prepared = {
   graph: GraphPlan | null;
   graphWire: Uint8Array;
   descriptor: JobDescriptor;
-  sources: GraphJobSource[];
 };
 
 export function outputBucket(env: GraphJobEnv): R2OutputBucket {
@@ -150,7 +142,7 @@ export async function planPinned(
     modelOptions: plan.kind === "model" ? plan.options : undefined,
     stepBody: plan.kind !== "model" && plan.step ? request.body : undefined,
   };
-  return { plan, graph, graphWire: plan.graphWire, descriptor, sources: objects.map((item) => toTaskSource(item.location)) };
+  return { plan, graph, graphWire: plan.graphWire, descriptor };
 }
 
 export function unpinned(descriptor: JobDescriptor): boolean {
@@ -264,7 +256,6 @@ export async function loadPrepared(ctx: GraphJobContext, jobId: string, descript
     graph: decoded.kind === "graph" ? decoded : null,
     graphWire,
     descriptor,
-    sources: descriptor.sources.map((source) => toTaskSource(source.location)),
   };
 }
 

@@ -1,7 +1,7 @@
-# WCOL in a Rust program, with Arrow out
+# WCOL in a Rust program, with Arrow in and out
 
-The `wcol` crate answers SQL over Parquet and CSV files inside your program, and hands the answers
-over as [Arrow](https://arrow.apache.org). It is native only, and new: its names may still change.
+The `wcol` crate answers SQL inside your program, over Parquet and CSV files and over
+[Arrow](https://arrow.apache.org) tables you hold in memory, and hands the answers over as Arrow. It is native only, and new: its names may still change.
 
 It is not on crates.io. The crate called `wcol` there is another project. Depend on the repository,
 at a commit of your choice, and leave its default features out: they are for the `wcol` command.
@@ -19,7 +19,7 @@ wcol = { git = "https://github.com/davidgtonge/wcol", rev = "...", default-featu
 | `zstd` | Parquet's ZSTD pages. Needs a C compiler | +6 |
 | `gzip` | Parquet's GZIP pages | +4 |
 | `csv` | CSV files | 0 |
-| the crate `wcol-arrow` | Answers as the `arrow` crates' `RecordBatch` | +28 |
+| the crate `wcol-arrow` | Tables and answers as the `arrow` crates' `RecordBatch` | +28 |
 
 **You do not need `wcol-arrow` to use Arrow.** `wcol` alone gives an answer as an
 `ArrowArrayStream`, the
@@ -98,7 +98,38 @@ However you ask:
 
 Python has [a package](python.md) of its own.
 
-## Types
+## Query your own record batches
+
+```rust
+let table = wcol_arrow::table(batches)?; // Any RecordBatchReader, read to its end.
+let tables = Tables::open(files)?.with_arrow("orders", table)?;
+```
+
+`files` may be empty, and a query may join the two kinds. With `wcol` alone, give
+`ArrowTable::read` a C stream, taken over from any Arrow library by `ArrowArrayStream::from_raw`.
+
+- **Nothing is copied as the table is made.** WCOL holds your arrays, and lets them go when the last
+  `Tables` or query that has them does. They are not part of a query's `memory`.
+- **Scans read 32-bit signed and 64-bit numbers, floats, dates, times and text where they lie.** The
+  rest is converted a batch at a time and not kept: NULLs, which Arrow has as bits, booleans,
+  integers of other widths, decimals, and where each text of a dictionary is.
+- **It has no statistics,** so a filter reads every row of its columns, where in a Parquet file it
+  may skip some.
+
+| Arrow | WCOL |
+|---|---|
+| Boolean, Int8 to Int64, UInt8 to UInt64, Float32, Float64 | The same values. A UInt64 past 2^63 fails the query that reads it |
+| Utf8, LargeUtf8, and dictionaries of them | Text |
+| Binary, LargeBinary, FixedSizeBinary | Bytes, or a UUID if marked `arrow.uuid` |
+| Decimal128 of at most 18 digits | DECIMAL |
+| Date32, Time32 in ms, Time64, Timestamp | DATE, TIME, TIMESTAMP. A zone's instants are shown in UTC |
+
+A column of any other type, such as Utf8View, a list, a struct or a wider decimal, is refused when a
+query reads it, and the table's other columns are not affected. So the sum of integers that one
+query answers, a Decimal128(38, 0), is not yet a column another can read: cast it first. A value may
+be at most 256 MiB, and a row of an answer 64 KiB, as from any table.
+
+## Types of an answer
 
 A column's type follows from the query, how WCOL computes it, and the file's schema, never from the
 values. Any column may hold NULL.
@@ -142,5 +173,5 @@ These were measured before `record_batches` took its batches from the C interfac
 
 ## Next
 
-- **Arrow in:** record batches as a table that a query reads where they are, in Rust and in Python.
-  It follows the CSV source, as one more kind of scan input.
+- **Arrow in for Python**, over the same C stream.
+- **Utf8View and wide decimals** as columns that a query reads.

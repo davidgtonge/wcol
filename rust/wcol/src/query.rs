@@ -1,4 +1,4 @@
-//! One SQL query over tables of Parquet or CSV files, for the `wcol` command and for a program that
+//! One SQL query over tables of Parquet or CSV files, or of Arrow's in memory, for the `wcol` command and for a program that
 //! has WCOL inside it. The files are on this machine's disk, or, for the command, in S3 or at URLs
 //! (`remote`). Its answer is the JSON a caller gets ([`Query::json`]), Parquet files
 //! ([`Query::export`]), or its rows as they are made, a batch of typed columns at a time
@@ -15,10 +15,12 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedData, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::json::check_time_of_day;
+use wcol_exec::tasks::scan::held::HeldTable;
 use wcol_plan::plan::job::{check_table_names, Job, PlannerHints};
 use wcol_plan::plan::job_plan::{answer_types, plan_rows, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 
+use crate::arrow_c::ArrowTable;
 use crate::export::{self, parquet_job, run_export, Exported, Options, Target, Unfinished};
 use crate::file_version::FileVersion;
 use crate::native_job::{
@@ -64,7 +66,8 @@ pub struct Limits {
     pub memory: u64,
 }
 
-/// Tables of files, open and what planning needs of them read, for any number of queries.
+/// Tables of files, open and what planning needs of them read, and tables in memory, for any
+/// number of queries.
 pub struct Tables {
     tables: Vec<Table>,
     /// The tables' files, table by table.
@@ -96,6 +99,8 @@ pub(crate) enum Place {
     /// A read of it fails if it is no longer the version that was opened.
     #[cfg_attr(not(feature = "remote"), allow(dead_code))]
     Elsewhere(Box<dyn RangeRead>),
+    /// In memory, which nothing writes to while it is held.
+    Memory(Arc<dyn HeldTable>),
 }
 
 /// A query. It may run more than once.
@@ -141,6 +146,23 @@ impl Tables {
         Ok(Self { files, tables })
     }
 
+    /// These and `table`, as `name`: an Arrow table, whose columns queries read where they lie.
+    /// What it holds is not of a query's memory.
+    pub fn with_arrow(mut self, name: impl Into<String>, table: ArrowTable) -> WcolResult<Self> {
+        self.tables.push(Table {
+            name: name.into(),
+            files: vec![PathBuf::new()],
+            types: Vec::new(),
+            uncut: false,
+        });
+        check_table_names(self.tables.iter().map(|table| table.name.as_str()))?;
+        self.files.push(OpenFile {
+            read: TableFile::Held(Arc::new(table.file)),
+            from: Place::Memory(Arc::new(table.held)),
+        });
+        Ok(self)
+    }
+
     /// Whether each file is still the one its path names, with nothing written to it. Of one that
     /// is elsewhere only its server knows, so that is no.
     pub fn current(&self) -> bool {
@@ -150,6 +172,7 @@ impl Tables {
                 now.is_ok_and(|now| now == *version)
             }
             Place::Elsewhere(_) => false,
+            Place::Memory(_) => true,
         })
     }
 
@@ -169,7 +192,7 @@ impl Tables {
                 let why = "it was written to while a query read it";
                 Err(WcolError::new(ErrorClass::Retryable, why).context(path.display()))
             }
-            Place::Elsewhere(_) => Ok(()),
+            Place::Elsewhere(_) | Place::Memory(_) => Ok(()),
         })
     }
 
@@ -237,6 +260,7 @@ impl Query {
         self.tables.files.iter().map(|open| match &open.from {
             Place::Here { file, .. } => Source::File(file),
             Place::Elsewhere(file) => Source::Remote(&**file),
+            Place::Memory(table) => Source::Held(table),
         })
     }
 

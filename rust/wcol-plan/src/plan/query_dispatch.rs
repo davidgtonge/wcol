@@ -9,8 +9,10 @@ use crate::plan::execution_graph::{
     build_range_sort_graph, build_row_graph, row_root_program, ExecutionPlan, TaskWork,
 };
 use crate::plan::logical::WcolLogicalPlan;
-#[cfg(feature = "csv")]
+#[cfg(any(feature = "csv", feature = "native"))]
 use crate::plan::physical_plan::lower_splits;
+#[cfg(feature = "csv")]
+use crate::plan::physical_plan::split_nodes;
 use crate::plan::physical_plan::{
     lower_to_physical, Merge, ParquetMetadataCatalog, PhysicalPlannerConfig, ScanPlan, Shape, Sink,
     WcolPhysicalPlan,
@@ -239,6 +241,14 @@ pub(crate) fn lower(
         TableFiles::Csv(csv) => WcolPhysicalPlan::Scans(lower_splits(
             logical,
             csv.splits(),
+            metadata,
+            split_nodes(logical, &nodes),
+            config,
+        )?),
+        #[cfg(feature = "native")]
+        TableFiles::Held(held) => WcolPhysicalPlan::Scans(lower_splits(
+            logical,
+            held.splits(),
             metadata,
             &nodes,
             config,

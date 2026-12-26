@@ -204,6 +204,7 @@ fn unopenable() -> Vec<Slot<Vec<u8>>> {
         ins: Vec::new(),
         spill: Spill::default(),
         sink: None,
+        held: None,
     };
     vec![Slot::Unopened(producer), Slot::Parked(consumer)]
 }

@@ -50,9 +50,13 @@ mod wiring;
 
 use std::io::Write;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
+use wcol_exec::tasks::scan::held::HeldTable;
 use wcol_exec::transport::spill::RunParts;
-use wcol_plan::plan::execution_graph::{decode_task_program, ExecutionPlan, ExecutionTask, SlotId};
+use wcol_plan::plan::execution_graph::{
+    decode_task_program, ExecutionPlan, ExecutionTask, SlotId, TaskProgram,
+};
 
 use claims::Claims;
 pub use edge::{Item, Receiving, Ring, Sending};
@@ -108,7 +112,7 @@ pub fn run_native<W: Write + Send>(
     sink: impl FnMut(u32) -> W,
 ) -> Result<NativeRun<W>, NativeError> {
     let executor = executor.into();
-    let prepared = prepare(exec, budget, executor, sink)?;
+    let prepared = prepare(exec, sources, budget, executor, sink)?;
     match executor {
         Executor::Single(order) => {
             let Prepared {
@@ -133,7 +137,7 @@ pub fn run_until_stopped<W: Write + Send>(
     stop: &AtomicBool,
     sink: impl FnMut(u32) -> W,
 ) -> Result<NativeRun<W>, NativeError> {
-    let prepared = prepare(exec, budget, Executor::Threads(threads), sink)?;
+    let prepared = prepare(exec, sources, budget, Executor::Threads(threads), sink)?;
     run_prepared(prepared, sources, threads, None, stop)
 }
 
@@ -203,6 +207,7 @@ pub enum Here {
 /// tasks. A task opens on the thread that first runs it ([`Slot::take_task`]).
 fn prepare<W: Write>(
     exec: &ExecutionPlan,
+    sources: &[Source<'_>],
     budget: u64,
     executor: Executor,
     mut sink: impl FnMut(u32) -> W,
@@ -226,6 +231,7 @@ fn prepare<W: Write>(
             spill: Spill::default(),
             sink: ports.sink.then(|| sink(task.id)),
             ports,
+            held: held_table(&task.program, sources),
         })
         .collect();
     for wire in &wiring.wires {
@@ -238,6 +244,17 @@ fn prepare<W: Write>(
         claims: Claims::new(tasks),
         pool,
     })
+}
+
+/// The table in memory that `program` scans, if it scans one.
+fn held_table(program: &TaskProgram, sources: &[Source<'_>]) -> Option<Arc<dyn HeldTable>> {
+    let TaskProgram::Scan(scan) = program else {
+        return None;
+    };
+    match sources.get(usize::from(scan.source.input.source()?)) {
+        Some(&Source::Held(table)) => Some(Arc::clone(table)),
+        _ => None,
+    }
 }
 
 /// A task alone in this process, each of its edges crossing to another: the container reducer
@@ -316,6 +333,7 @@ pub fn alone(
         ins,
         spill: Spill::default(),
         sink: None,
+        held: None,
     };
     let prepared = Prepared {
         tasks: vec![Slot::Unopened(unopened)],

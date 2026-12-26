@@ -19,6 +19,8 @@ arrow-schema = { version = "60.2", features = ["ffi"], default-features = false 
 wcol = { path = "../wcol", default-features = false, features = ["native"] }
 wcol-exec = { path = "../wcol-exec" }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# Gives a column the other layouts Arrow has for its values.
+arrow-cast = { version = "60.2", default-features = false }
 
 [features]
 # For the test of memory alone: it counts the process's.

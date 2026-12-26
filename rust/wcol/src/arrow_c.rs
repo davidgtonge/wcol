@@ -1,4 +1,4 @@
-//! An answer through [Arrow's C interface](https://arrow.apache.org/docs/format/CDataInterface.html),
+//! An answer, or a table a query reads ([`ArrowTable`]), through [Arrow's C interface](https://arrow.apache.org/docs/format/CDataInterface.html),
 //! which every version of every Arrow library reads (`docs/arrow.md`). It is five structs of plain
 //! fields, so it takes no Arrow crate. The types follow from the columns' ([`ResultType`]), never
 //! from the rows. Vectors that are already as Arrow has them are lent as they are: 64-bit numbers,
@@ -25,6 +25,10 @@ use wcol_plan::plan::ResultType;
 use crate::answer::Answer;
 use crate::query::{Batch, Column, Query};
 use crate::run_native::Threads;
+
+mod table;
+
+pub use table::ArrowTable;
 
 /// `ARROW_FLAG_NULLABLE`.
 const NULLABLE: i64 = 2;
@@ -118,6 +122,27 @@ impl Query {
             release: Some(release_stream),
             private_data: Box::into_raw(Box::new(owner)).cast(),
         })
+    }
+}
+
+impl ArrowArrayStream {
+    /// Take over the stream that `from`, any library's `ArrowArrayStream`, holds: it is left as
+    /// one that was released.
+    ///
+    /// # Safety
+    /// `from` points to an `ArrowArrayStream` that is live, or released, and that keeps to
+    /// Arrow's C interface, as do its arrays; and nothing else uses it.
+    pub unsafe fn from_raw(from: *mut c_void) -> Self {
+        let released = Self {
+            get_schema: None,
+            get_next: None,
+            get_last_error: None,
+            release: None,
+            private_data: null_mut(),
+        };
+        // SAFETY: the caller's. The interface lets a struct move if its old place is marked
+        // released, as this does.
+        unsafe { from.cast::<Self>().replace(released) }
     }
 }
 

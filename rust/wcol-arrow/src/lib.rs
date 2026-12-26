@@ -1,5 +1,6 @@
-//! An answer as record batches of the `arrow` crates (`docs/arrow.md`), for a program that has
-//! them already: what [`wcol::arrow_c`] makes, taken over without a copy.
+//! Record batches of the `arrow` crates as tables, and answers as record batches
+//! (`docs/arrow.md`), for a program that has those crates already. Both go through
+//! [`wcol::arrow_c`], without a copy.
 
 #![deny(unsafe_code)] // Allowed where Arrow's C structs change hands.
 
@@ -9,13 +10,14 @@ use std::task::Poll;
 use std::time::Duration;
 
 use arrow_array::ffi::{from_ffi_and_data_type, FFI_ArrowArray};
+use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::{RecordBatch, RecordBatchReader, StructArray};
 use arrow_schema::ffi::FFI_ArrowSchema;
 use arrow_schema::{ArrowError, DataType, Schema, SchemaRef};
 use wcol_data::error::{WcolError, WcolResult};
 
 use wcol::answer::Answer;
-use wcol::arrow_c::{ArrowArray, ArrowSchema};
+use wcol::arrow_c::{ArrowArray, ArrowArrayStream, ArrowSchema, ArrowTable};
 use wcol::query::{Column, Query};
 use wcol::run_native::Threads;
 
@@ -30,6 +32,19 @@ pub fn record_batches(
         schema: Arc::new(schema(answer.columns())?),
         answer,
     })
+}
+
+/// `batches` as a table that queries read where it lies
+/// ([`Tables::with_arrow`](wcol::query::Tables::with_arrow)).
+pub fn table(batches: impl RecordBatchReader + Send + 'static) -> WcolResult<ArrowTable> {
+    let mut stream = FFI_ArrowArrayStream::new(Box::new(batches));
+    ArrowTable::read(taken_stream(&mut stream))
+}
+
+#[allow(unsafe_code, reason = "as for `schema`")]
+fn taken_stream(stream: &mut FFI_ArrowArrayStream) -> ArrowArrayStream {
+    // SAFETY: both are the interface's `ArrowArrayStream`, and this one is live and keeps to it.
+    unsafe { ArrowArrayStream::from_raw((&raw mut *stream).cast()) }
 }
 
 /// A query's answer, as an [`Answer`] is one. An error has the [`WcolError`] as its source.

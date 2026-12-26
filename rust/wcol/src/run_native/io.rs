@@ -5,9 +5,11 @@
 
 use std::fs::File;
 use std::io::ErrorKind;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::tasks::scan::held::HeldTable;
 
 use super::spill::SpillIo;
 use crate::file_at::{read_exact_at, storage_failed};
@@ -31,6 +33,8 @@ pub enum Source<'a> {
     /// Bytes already in memory: a test fake for fixtures. Production callers read files.
     #[cfg(feature = "test-support")]
     Memory(&'a [u8]),
+    /// A table in memory, whose scans read its columns where they lie: nothing reads its bytes.
+    Held(&'a Arc<dyn HeldTable>),
 }
 
 impl Source<'_> {
@@ -51,6 +55,7 @@ impl Source<'_> {
                 }
             }),
             Source::Remote(file) => file.read_exact_at(buf, offset),
+            Source::Held(_) => Err("a read of a table in memory".into()),
             #[cfg(feature = "test-support")]
             Source::Memory(bytes) => {
                 let bytes = usize::try_from(offset)

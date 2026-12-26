@@ -243,9 +243,9 @@ pub fn lower_to_physical(
     Ok(WcolPhysicalPlan::Scans(plan))
 }
 
-/// `logical` over a CSV file of `splits`, each one's bytes and about its rows: a split is placed
+/// `logical` over a CSV file or a table in memory of `splits`, each one's bytes and about its rows: a split is placed
 /// as a row group is, and none is left out, as nothing says what it holds.
-#[cfg(feature = "csv")]
+#[cfg(any(feature = "csv", feature = "native"))]
 pub fn lower_splits(
     logical: &WcolLogicalPlan,
     splits: impl Iterator<Item = (u64, u64)>,
@@ -265,12 +265,17 @@ pub fn lower_splits(
         weight: bytes,
     };
     let units = (0..).zip(splits).map(unit).collect();
-    let nodes = match ends_early(logical) {
-        true => &nodes[..1],
-        false => nodes,
-    };
     let metadata = metadata.with_computed(&logical.computed);
     place_units(logical, units, &metadata, nodes, config)
+}
+
+/// The nodes of `nodes` that may read a CSV file's splits for `logical`: one if it [`ends_early`].
+#[cfg(feature = "csv")]
+pub fn split_nodes<'a>(logical: &WcolLogicalPlan, nodes: &'a [NodeId]) -> &'a [NodeId] {
+    match (ends_early(logical), nodes) {
+        (true, [first, ..]) => std::slice::from_ref(first),
+        _ => nodes,
+    }
 }
 
 /// Whether a scan of `logical` ends once it has the rows of a LIMIT, whatever it has not read.

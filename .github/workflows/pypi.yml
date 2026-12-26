@@ -17,6 +17,7 @@ on:
       - rust/wcol-python/**
       - rust/wcol/src/answer.rs
       - rust/wcol/src/arrow_c.rs
+      - rust/wcol/src/arrow_c/**
       - rust/wcol/src/package.rs
       - rust/wcol/src/query.rs
       - scripts/third-party-licences.sh

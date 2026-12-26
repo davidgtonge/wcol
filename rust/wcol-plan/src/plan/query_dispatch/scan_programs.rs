@@ -154,6 +154,8 @@ fn scan_program(
             program.batch_rows = csv::batch_rows(input.columns.len(), batch_rows);
             Ok(ScannerSettings::default())
         }
+        #[cfg(feature = "native")]
+        ScanInput::Held(_) => Ok(ScannerSettings::default()),
     };
     let scan = scan.map_err(|err| {
         // The planner sized the scan from footers it checked: what is left is what the scanner
@@ -297,6 +299,8 @@ pub(crate) fn node_programs(
                     }),
                     #[cfg(feature = "csv")]
                     TableFiles::Csv(csv) => ScanInput::Csv(csv.input(&plan.columns)),
+                    #[cfg(feature = "native")]
+                    TableFiles::Held(held) => ScanInput::Held(held.input(&plan.columns)?),
                 },
                 claim_units: scan.claim_units,
             };

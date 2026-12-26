@@ -154,6 +154,8 @@ const COMPUTED_LIMITS: fn(usize) -> Limits = |batch_rows| Limits {
 
 /// The build rows and table a join holds before it asks its host for more: a floor's.
 const BUILD_FLOOR_BYTES: usize = 256 << 10;
+/// What it needs past its floor for a run of the rows it may spill.
+pub const RUN_BYTES: usize = row_spill::RUN_BYTES;
 
 // A worker thread of the native host may run the task next (`docs/native-host.md`).
 const _: fn() = || {

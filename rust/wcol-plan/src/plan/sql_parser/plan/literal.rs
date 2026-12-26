@@ -1,7 +1,7 @@
 //! A literal as the scan compares it with a column.
 
 use super::exact::{exact_number, time_of_day, timestamp, Exact, Scaled};
-use super::{fold, Columns, PlanError, TYPED};
+use super::{fold, moved, Columns, PlanError, TYPED};
 use crate::plan::sql_parser::{BinOp, Expr, Number};
 use wcol_data::catalog::ColumnKind;
 use wcol_data::date::days_from_text;
@@ -90,8 +90,12 @@ pub(super) fn column_literal(
         Print::Timestamp { unit, utc } => {
             const EXPECTED: &str =
                 "a TIMESTAMP takes 'YYYY-MM-DD HH:MM:SS', any fraction of a second, and an offset from UTC only if adjusted to UTC";
+            let naive =
+                date.is_some() || (moved(value).is_some() && fold::time(value, false).is_some());
             let time = match (date, fold::time(value, utc)) {
-                (Some(_), _) if utc => return Err(PlanError::Unsupported(TYPED)),
+                (_, None) | (Some(_), _) if utc && naive => {
+                    return Err(PlanError::Unsupported(TYPED))
+                }
                 (Some(days), _) => Some(Exact::integer(days * 86_400)),
                 (None, Some(time)) => Some(time),
                 (None, None) => timestamp(text(EXPECTED)?, utc).map(|time| time.read_in(unit)),

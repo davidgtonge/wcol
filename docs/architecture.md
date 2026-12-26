@@ -67,6 +67,7 @@ rust/
   wcol-node-wasm, wcol-coordinator-wasm   the two cdylibs
   wcol-reducer-server/  the container reducer: a reducer alone on run_native, its edges over HTTP
   wcol-arrow/      wcol's answers as the arrow crates' record batches
+  wcol-datafusion/ a WCOL query as a table of DataFusion's: a workspace of its own
   wcol-nodejs/     the Node.js add-on: wcol::query's typed rows as JavaScript values, and wcol::command
   wcol-python/     the Python extension module: wcol-arrow's record batches as a C stream, or as Python's values
 nodejs/            the `@wcol/node` npm package: the add-on's JavaScript, types, tests and packing

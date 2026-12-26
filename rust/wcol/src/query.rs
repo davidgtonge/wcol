@@ -1,6 +1,6 @@
-//! One SQL query over tables of Parquet or CSV files, or of Arrow's in memory, for the `wcol` command and for a program that
-//! has WCOL inside it. The files are on this machine's disk, or, for the command, in S3 or at URLs
-//! (`remote`). Its answer is the JSON a caller gets ([`Query::json`]), Parquet files
+//! One SQL query over tables of Parquet or CSV files, or of Arrow's in memory, for the `wcol`
+//! command and for a program that has WCOL inside it. The files are on this machine's disk, or, for
+//! the command, in S3 or at URLs (`remote`). Its answer is the JSON a caller gets ([`Query::json`]), Parquet files
 //! ([`Query::export`]), or its rows as they are made, a batch of typed columns at a time
 //! ([`Query::rows`]).
 

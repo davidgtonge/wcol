@@ -466,3 +466,133 @@ fn a_timestamp_casts_to_its_day() {
         assert!(matches!(refused, Err(PlanError::Unsupported(_))), "{value}");
     }
 }
+
+/// A time or a DATE an INTERVAL moves is a TIMESTAMP literal: months first, the day clamped to
+/// a shorter month's end, as DuckDB adds them. A day of an instant is a time zone's.
+#[test]
+fn a_constant_an_interval_moves_compares_as_its_time() {
+    use CmpOp::{Eq, GtEq, Lt, LtEq};
+    let int = Literal::Int;
+    const DAY: i64 = 86_400_000_000;
+    for (filter, expected) in [
+        (
+            "ts >= DATE '1970-01-31' + INTERVAL 1 MONTH",
+            (TS, GtEq, int(58 * DAY)),
+        ),
+        (
+            "ts = INTERVAL '1 month 1 day' + TIMESTAMP '1970-01-30'",
+            (TS, Eq, int(59 * DAY)),
+        ),
+        (
+            "d < DATE '1970-01-02' - INTERVAL '1' DAY + INTERVAL 1 HOUR",
+            (D, LtEq, int(0)),
+        ),
+        (
+            "d >= CAST('1971-01-01' AS DATE) - CAST('1 year' AS INTERVAL)",
+            (D, GtEq, int(0)),
+        ),
+        (
+            "tz < TIMESTAMPTZ '1970-01-01' + '36 hours'::INTERVAL",
+            (TZ, Lt, int(129_600_000)),
+        ),
+    ] {
+        assert_eq!(compare(filter), Ok(expected), "{filter}");
+    }
+    for filter in [
+        "tz < TIMESTAMPTZ '1970-01-01' + INTERVAL 1 DAY",
+        "tz < DATE '1970-01-01' + INTERVAL 1 HOUR",
+        "ts < '1970-01-01' + INTERVAL 1 DAY",
+        "n < 1 + INTERVAL 1 DAY",
+        "ts < DATE '1970-01-01' + INTERVAL '1 fortnight'",
+        "ts < DATE '1970-01-01' - INTERVAL '01:00:00'",
+    ] {
+        assert!(compare(filter).is_err(), "{filter}");
+    }
+}
+
+/// A DATE or TIMESTAMP column an INTERVAL moves is a TIMESTAMP in microseconds, of an instant
+/// an instant's; a day or more moves no instant.
+#[test]
+fn a_column_an_interval_moves_is_a_timestamp() {
+    const HOUR: i64 = 3_600_000_000;
+    let moved = |column, ticks, months, add| ColumnExpr::AddInterval {
+        column,
+        ticks,
+        unit: TimeUnit::Micros,
+        months,
+        add,
+    };
+    let millis = Ticks::Of(TimeUnit::Millis);
+    for (value, expected, utc) in [
+        ("d + INTERVAL 1 MONTH", moved(D, Ticks::Days, 1, 0), false),
+        (
+            "INTERVAL 2 DAY + d",
+            moved(D, Ticks::Days, 0, 48 * HOUR),
+            false,
+        ),
+        (
+            "ts - INTERVAL '1 year 1 hour'",
+            moved(TS, Ticks::Of(TimeUnit::Micros), -12, -HOUR),
+            false,
+        ),
+        ("tz + INTERVAL 1 HOUR", moved(TZ, millis, 0, HOUR), true),
+    ] {
+        let (plan, items) =
+            plan(&format!("SELECT {value} AS v, COUNT(*) FROM t GROUP BY v")).unwrap();
+        let [computed] = &plan.computed[..] else {
+            panic!("{value}: {:?}", plan.computed);
+        };
+        assert_eq!(computed.expr, expected, "{value}");
+        let unit = TimeUnit::Micros;
+        assert_eq!(items[0].print, Print::Timestamp { unit, utc }, "{value}");
+    }
+    for value in [
+        "tz + INTERVAL 1 DAY",
+        "tz - INTERVAL 1 MONTH",
+        "TIMESTAMPTZ '2020-01-01' + INTERVAL 1 DAY",
+        "TIMESTAMP '2020-01-01' + INTERVAL 1 DAY",
+        "t + INTERVAL 1 HOUR",
+        "n + INTERVAL 1 DAY",
+        "d + INTERVAL 1 DAY + INTERVAL 1 DAY * 2",
+        "INTERVAL 1 DAY - d",
+        "INTERVAL 1 DAY",
+    ] {
+        assert!(plan(&format!("SELECT {value} FROM t")).is_err(), "{value}");
+    }
+}
+
+/// STRFTIME of a DATE or TIMESTAMP, an instant in UTC, is a text column of one constant format.
+#[test]
+fn strftime_is_a_text_of_a_date_or_time() {
+    for (value, column, ticks) in [
+        ("strftime(d, '%Y-%m')", D, Ticks::Days),
+        (
+            "STRFTIME(ts, '%Y' || '-%m')",
+            TS,
+            Ticks::Of(TimeUnit::Micros),
+        ),
+        ("strftime(tz, '%Y-%m')", TZ, Ticks::Of(TimeUnit::Millis)),
+    ] {
+        let (plan, items) =
+            plan(&format!("SELECT {value} AS v, COUNT(*) FROM t GROUP BY v")).unwrap();
+        let expected = ColumnExpr::Strftime {
+            column,
+            ticks,
+            format: "%Y-%m".into(),
+        };
+        assert!(plan.computed.iter().any(|c| c.expr == expected), "{value}");
+        assert_eq!(items[0].print, Print::Plain, "{value}");
+    }
+    for value in [
+        "strftime(t, '%H')",
+        "strftime(n, '%Y')",
+        "strftime(d, '%f')",
+        "strftime(d, '')",
+        "strftime(d, NULL)",
+        "strftime(d, u)",
+        "strftime(d)",
+        "strftime('%Y', d)",
+    ] {
+        assert!(plan(&format!("SELECT {value} FROM t")).is_err(), "{value}");
+    }
+}

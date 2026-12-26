@@ -202,6 +202,23 @@ pub enum ColumnExpr {
         field: DateField,
         ticks: Ticks,
     },
+    /// A date or time moved by an INTERVAL, a TIMESTAMP counting `unit`, no coarser than
+    /// `ticks`: `months` on, the day of the month clamped to a shorter month's end, and then
+    /// `add` of `unit` ([`wcol_data::date::shift`]). Past `i64` the scan fails, as DuckDB does.
+    AddInterval {
+        column: u32,
+        ticks: Ticks,
+        unit: TimeUnit,
+        months: i32,
+        add: i64,
+    },
+    /// A date or time written out by one format: DuckDB's `STRFTIME`
+    /// ([`crate::kernels::compute::Format`]).
+    Strftime {
+        column: u32,
+        ticks: Ticks,
+        format: String,
+    },
     /// The bytes of a text column: DuckDB's `strlen`.
     ByteLength { text: u32 },
     /// The characters (Unicode code points) of a text column: DuckDB's `length`.
@@ -249,7 +266,10 @@ impl ColumnExpr {
                 Some(column)
             }
             Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
-            Self::DatePart { column, .. } | Self::DateTrunc { column, .. } => Some(column),
+            Self::DatePart { column, .. }
+            | Self::DateTrunc { column, .. }
+            | Self::AddInterval { column, .. }
+            | Self::Strftime { column, .. } => Some(column),
             Self::ByteLength { text }
             | Self::CharLength { text }
             | Self::Fingerprint { text }
@@ -272,6 +292,8 @@ impl ColumnExpr {
             | Self::Round { column, .. }
             | Self::DatePart { column, .. }
             | Self::DateTrunc { column, .. }
+            | Self::AddInterval { column, .. }
+            | Self::Strftime { column, .. }
             | Self::TruncMinute { seconds: column }
             | Self::MinuteOfHour { seconds: column }
             | Self::ByteLength { text: column }
@@ -332,9 +354,10 @@ impl ColumnExpr {
 
     pub fn ty(&self) -> Type {
         match self {
-            Self::Constant(Value::Text(_)) | Self::MapText { .. } | Self::Concat { .. } => {
-                Type::Text
-            }
+            Self::Constant(Value::Text(_))
+            | Self::MapText { .. }
+            | Self::Strftime { .. }
+            | Self::Concat { .. } => Type::Text,
             Self::Case { of, .. } | Self::Arith { of, .. } => *of,
             Self::Constant(Value::Float(_))
             | Self::Math { .. }
@@ -350,6 +373,7 @@ impl ColumnExpr {
             | Self::MinuteOfHour { .. }
             | Self::DatePart { .. }
             | Self::DateTrunc { .. }
+            | Self::AddInterval { .. }
             | Self::ByteLength { .. }
             | Self::CharLength { .. }
             | Self::Fingerprint { .. }

@@ -118,7 +118,7 @@ fn each_part(
 }
 
 /// `value`'s decimal digits, as DuckDB writes an integer, at the end of `buffer`.
-fn decimal(value: i64, buffer: &mut [u8; DIGITS]) -> &[u8] {
+pub(super) fn decimal(value: i64, buffer: &mut [u8; DIGITS]) -> &[u8] {
     let (mut at, mut rest) = (DIGITS, value.unsigned_abs());
     loop {
         at -= 1;

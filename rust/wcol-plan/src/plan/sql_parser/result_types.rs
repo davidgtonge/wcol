@@ -259,6 +259,8 @@ impl<'a> Scope<'_, 'a> {
                 let values = branches.iter().map(|(_, value)| value);
                 return self.common(values.chain(otherwise.as_deref()));
             }
+            // An INTERVAL adds no type to the time it moves, whose TIMESTAMP the plan prints.
+            Expr::Cast { to, .. } if to.0.eq_ignore_ascii_case("interval") => return Ok(None),
             Expr::Cast { to, .. } => cast(*to)?,
             Expr::Subquery(subquery) => {
                 let columns = query_columns(&subquery.query, self.tables, self.reads)?;
@@ -325,7 +327,9 @@ impl<'a> Scope<'_, 'a> {
         let first = || args.first().map_or(Ok(None), |value| self.of(value));
         Ok(Some(match name {
             "lower" | "lcase" | "upper" | "ucase" | "trim" | "ltrim" | "rtrim" | "replace"
-            | "regexp_replace" | "substring" | "substr" | "right" | "split_part" => Text,
+            | "regexp_replace" | "substring" | "substr" | "right" | "split_part" | "strftime" => {
+                Text
+            }
             "length" | "char_length" | "character_length" | "strlen" | "date_diff" | "datediff"
             | "row_number" | "rank" | "dense_rank" | "ntile" | "grouping" | "grouping_id" => Int53,
             "extract" => match args {

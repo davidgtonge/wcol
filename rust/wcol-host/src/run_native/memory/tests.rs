@@ -10,6 +10,7 @@ fn floor(bytes: u64, outputs: u64) -> Floor {
     Floor {
         bytes,
         outputs,
+        run: 0,
         scan: None,
     }
 }
@@ -60,27 +61,27 @@ fn rows_graph() -> Vec<Floor> {
 
 #[test]
 fn scans_of_rows_that_do_not_fit_together_take_turns() {
-    // Seven eighths of the budget, 700, for the scans' 1,100 bytes, and 40 left to grow in.
-    let mut pool = Pool::new(800, 0, rows_graph()).unwrap();
-    assert_eq!(pool.memory().floors, 760);
+    // An eighth of the budget, 110, is left to grow in, and 710 for the scans' 1,100 bytes.
+    let mut pool = Pool::new(880, 0, rows_graph()).unwrap();
+    assert_eq!(pool.memory().floors, 770);
     assert!(pool.open(0) && pool.open(1));
     assert!(!pool.open(2));
     // The third's floor would fit, with no room for either to grow.
     assert!(!pool.open(3));
-    assert!(!pool.grant(0, plan(41, 0)));
+    assert!(!pool.grant(0, plan(111, 0)));
     // What a scan frees goes to those waiting, the second once both others end.
     pool.ended(1);
     assert_eq!(pool.woken(), [2, 3]);
     assert!(pool.open(3));
     assert!(!pool.open(2));
-    assert!(!pool.grant(0, plan(41, 0)));
+    assert!(!pool.grant(0, plan(111, 0)));
     pool.ended(3);
     assert_eq!(pool.woken(), [2]);
     assert!(pool.open(2));
-    // None waits now, so the room left over is for growths: 40 and 200.
-    assert!(!pool.grant(0, plan(241, 0)));
-    assert!(pool.grant(0, plan(240, 0)));
-    assert_eq!(pool.memory().peak, 800);
+    // None waits now, so the room left over is for growths: 110 and 210.
+    assert!(!pool.grant(0, plan(321, 0)));
+    assert!(pool.grant(0, plan(320, 0)));
+    assert_eq!(pool.memory().peak, 880);
 }
 
 #[test]
@@ -89,6 +90,18 @@ fn scans_of_rows_that_fit_together_are_all_reserved() {
     assert_eq!(pool.memory().floors, 1_160);
     assert!((0..4).all(|at| pool.open(at)));
     assert!(pool.grant(0, plan(240, 0)));
+}
+
+/// The eighth to grow in is free whatever the tasks past the scans reserve, as where many roots
+/// write a file each: scans that would fit beside them, and leave nothing, take turns.
+#[test]
+fn room_to_grow_is_kept_beside_large_roots() {
+    let graph = [vec![floor(500, 0)], rows_graph().split_off(1)].concat();
+    let mut pool = Pool::new(1_600, 0, graph).unwrap();
+    assert!(pool.open(1) && pool.open(2));
+    assert!(!pool.open(3));
+    assert!(!pool.grant(0, plan(201, 0)));
+    assert!(pool.grant(0, plan(200, 0)));
 }
 
 #[test]
@@ -119,9 +132,9 @@ fn a_scan_opens_beside_another_where_one_could_still_grow() {
 /// task runs. Any other task is refused at once.
 #[test]
 fn a_growth_of_a_scan_of_rows_waits_for_room() {
-    // The least that holds every scan at once, and 104 to grow in.
-    let mut pool = Pool::new(1_264, 0, rows_graph()).unwrap();
-    assert_eq!(pool.grow(1, plan(30, 50)), Some(true));
+    // The least that holds every scan at once, and 166 to grow in.
+    let mut pool = Pool::new(1_326, 0, rows_graph()).unwrap();
+    assert_eq!(pool.grow(1, plan(92, 50)), Some(true));
     assert_eq!(pool.grow(2, plan(40, 20)), None);
     assert_eq!(pool.grow(3, plan(90, 0)), None);
     assert_eq!(pool.grow(0, plan(40, 0)), Some(false));
@@ -172,11 +185,11 @@ fn a_growth_of_a_scan_beside_a_join_waits_for_another_scan_to_end() {
 /// may not, and no scan opens while a growth waits.
 #[test]
 fn a_scan_grows_into_the_room_no_other_opened_in() {
-    let mut pool = Pool::new(800, 0, rows_graph()).unwrap();
+    let mut pool = Pool::new(880, 0, rows_graph()).unwrap();
     assert!(pool.open(1));
-    assert_eq!(pool.grow(0, plan(41, 0)), Some(false));
-    // 40 are free, and of the 300 left for turns it has 60.
-    assert_eq!(pool.grow(1, plan(50, 50)), Some(true));
+    assert_eq!(pool.grow(0, plan(111, 0)), Some(false));
+    // 110 are free, and of the 310 left for turns it has 60.
+    assert_eq!(pool.grow(1, plan(50, 120)), Some(true));
     assert!(!pool.open(3));
     pool.grown(1);
     pool.ended(1);
@@ -185,9 +198,9 @@ fn a_scan_grows_into_the_room_no_other_opened_in() {
     assert_eq!(pool.grow(3, plan(390, 0)), Some(true));
     assert_eq!(pool.ended(3), 690);
     assert!(pool.open(2));
-    assert_eq!(pool.memory().peak, 800);
+    assert_eq!(pool.memory().peak, 880);
 
-    // 559 left for turns once the first opens, and 81 free.
+    // 503 left for turns once the first opens, and 137 free.
     let mut pool = Pool::new(1_100, 0, rows_graph()).unwrap();
     assert!(pool.open(1));
     assert_eq!(pool.grow(1, plan(641, 0)), None);
@@ -224,6 +237,39 @@ fn rows_that_would_spill_leave_room_for_the_scans() {
     let mut pool = Pool::new(200, 0, vec![floor(20, 0), scan(90), scan(90)]).unwrap();
     assert!(!pool.grant(0, rows(51)));
     assert!(pool.grant(0, rows(50)));
+}
+
+/// Two tasks that spill have asked for all there is before the third asks at all: a run's room
+/// is left for it, which it may use for its rows or for what cannot spill, and no more.
+#[test]
+fn a_task_that_spills_has_room_for_a_run_whatever_its_neighbours_took() {
+    let spilling = Floor {
+        run: 10,
+        ..floor(20, 0)
+    };
+    let rows = |extra| GrowPlan {
+        or_spill_rows: true,
+        ..plan(extra, 0)
+    };
+    let mut pool = Pool::new(180, 0, vec![spilling; 3]).unwrap();
+    assert!(pool.grant(0, rows(50)));
+    // 70 are free, 10 of them for each of the others' runs, and then for the last's.
+    assert!(!pool.grant(0, rows(51)));
+    assert!(!pool.grant(1, rows(61)));
+    assert!(pool.grant(1, rows(60)));
+    assert!(!pool.grant(0, rows(1)));
+    assert!(pool.grant(2, rows(6)));
+    assert!(pool.grant(2, plan(4, 0)));
+    // One that ends needs no run, and frees what it had.
+    pool.ended(2);
+    assert!(pool.grant(0, rows(30)));
+
+    // Of little room, a quarter is kept for the runs: 4 for each of three.
+    let mut pool = Pool::new(108, 0, vec![spilling; 3]).unwrap();
+    assert!(!pool.grant(0, rows(41)));
+    assert!(pool.grant(0, rows(40)));
+    assert!(pool.grant(1, rows(4)));
+    assert!(pool.grant(2, rows(4)));
 }
 
 /// The least a graph of rows runs in: its largest scan beside its root and the output slots

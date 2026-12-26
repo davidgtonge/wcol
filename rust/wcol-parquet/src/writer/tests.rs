@@ -44,10 +44,13 @@ fn presence_goes_on_from_one_batch_to_the_next() {
         values: wcol_data::IntValues::I64(&[0, 1, 2, 3, 4, 5, 6]),
         nulls: &[1, 0, 1, 1, 0, 1, 1],
     };
-    held.extend(&schema, &batch, &[0, 1, 2, 3, 4]).unwrap();
-    held.extend(&schema, &batch, &[5, 1, 6, 0, 4]).unwrap();
-    assert_eq!(held.present, [0b1010_1101, 0b01]);
-    assert!(matches!(held.values, Values::I64(values) if values == [0, 2, 3, 5, 6, 0]));
+    held.extend(&schema, &batch, Selected::of(None, 7).first(5))
+        .unwrap();
+    // Rows 0, 1, 4, 5 and 6.
+    held.extend(&schema, &batch, Selected::of(Some(&[0b111_0011]), 7))
+        .unwrap();
+    assert_eq!(held.present, [0b0010_1101, 0b11]);
+    assert!(matches!(held.values, Values::I64(values) if values == [0, 2, 3, 0, 5, 6]));
 }
 
 /// The footer says what a DATE and a TIMESTAMP of each of Parquet's units mean, and the
@@ -315,6 +318,62 @@ fn opening_a_sink_reserves_no_row_group() {
             }
             Values::I64(values) => assert_eq!(values.capacity(), 0),
             _ => panic!("the columns are text and INT64"),
+        }
+    }
+}
+
+/// A page is encoded once, into room for the most it can take, so its worst cases fit: text
+/// that Snappy cannot shrink, which it stores longer than it was by a tag for every 60 bytes
+/// (room for the text alone is too little), and dictionary ids none of which repeats the one
+/// before, which pack at their full width.
+#[test]
+fn pages_at_their_largest_fit_the_room_made_for_them() {
+    // A generator of bytes with no repeats for Snappy to find.
+    let mut state = 1u64;
+    let mut random = move || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (state >> 33) as u32
+    };
+    const TEXTS: usize = 40;
+    const IDS: usize = 60_000;
+    let text: Vec<u8> = (0..TEXTS * 20_000).map(|_| random() as u8).collect();
+    let ends = (0..=TEXTS).map(|row| (row * 20_000) as u32).collect();
+    let mut texts = OwnedWcolBatch::empty();
+    texts.push_utf8_column(0, ends, text.clone(), vec![1; TEXTS]);
+    texts.set_row_count(TEXTS).unwrap();
+    let entries: Vec<String> = (0..IDS).map(|entry| format!("{entry:x}")).collect();
+    let dictionary = wcol_data::DictionaryValues {
+        scope: 0,
+        column: 0,
+        entries: DictEntries::byte_arrays(&entries),
+    };
+    let ids = (0..IDS).map(|_| random() % IDS as u32).collect();
+    let present = (0..IDS).map(|row| (row % 3 != 0).into()).collect();
+    let mut coded = OwnedWcolBatch::empty();
+    coded.push_dict_id_column(0, ids, present, dictionary);
+    coded.set_row_count(IDS).unwrap();
+    for codec in [Codec::Uncompressed, Codec::Snappy] {
+        let config = ParquetEncodeConfig {
+            codec,
+            ..ParquetEncodeConfig::FULL_FILE
+        };
+        for (batch, optional) in [(&texts, false), (&coded, true)] {
+            let schema = vec![column("s", optional, PhysicalType::ByteArray)];
+            let mut sink = ParquetEncode::open_typed(schema, config).unwrap();
+            sink.push_rows(batch).unwrap();
+            sink.finish_file().unwrap();
+            let mut file = Vec::new();
+            sink.take_output(&mut file);
+            let plan = crate::plan_footer(footer_of(&file), file.len() as u64).unwrap();
+            assert_eq!(plan.chunks.len(), 1);
+            let stored = plan.chunks[0].pages.len as usize;
+            // Neither shrinks: the text is stored whole, and the ids at their 16 bits.
+            let least = if optional {
+                IDS * 2 / 3 * 2
+            } else {
+                text.len()
+            };
+            assert!(stored > least, "{stored} bytes of {least}");
         }
     }
 }

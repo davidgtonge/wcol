@@ -11,8 +11,10 @@ use crate::Error::{self, Malformed, Unsupported};
 /// this.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Table {
-    /// The current schema, as the file holds it: [`columns`] reads it.
+    /// The current schema, as the file holds it, for what reads the table elsewhere.
     pub schema: Value,
+    /// The schema's columns, in order.
+    pub columns: Vec<Column>,
     /// The current snapshot's manifest list; none for a table without a snapshot, which has no
     /// rows.
     pub manifest_list: Option<String>,
@@ -104,15 +106,16 @@ impl Table {
             None => return Err(Malformed("no format version")),
         }
         let schema = current_schema(&json)?;
-        columns(schema)?;
+        let columns = columns(schema)?;
         // Kept beside the whole file at first, whose snapshots and other schemas are let go of here.
         let kept = [schema, &json["partition-specs"], &json["partition-spec"]]
             .map(|kept| json_bytes(kept.to_string().as_bytes()));
-        let kept = kept.iter().sum();
+        let kept = kept.iter().sum::<u64>() + column_bytes(&columns);
         parsing.less(kept)?;
         *room = room.less(kept)?;
         Ok(Self {
             schema: schema.clone(),
+            columns,
             manifest_list: manifest_list(&json)?,
             specs: specs(&json),
         })
@@ -141,6 +144,16 @@ pub fn columns(schema: &Value) -> Result<Vec<Column>, Error> {
         .as_array()
         .ok_or(Malformed("a schema without fields"))?;
     fields.iter().map(column).collect()
+}
+
+/// What `columns` take, beside the schema they are read from.
+fn column_bytes(columns: &Vec<Column>) -> u64 {
+    let texts = columns.iter().map(|column| {
+        let default = column.initial_default.as_ref();
+        column.name.len() as u64
+            + default.map_or(0, |value| json_bytes(value.to_string().as_bytes()))
+    });
+    (columns.capacity() * size_of::<Column>()) as u64 + texts.sum::<u64>()
 }
 
 fn column(field: &Value) -> Result<Column, Error> {
@@ -259,7 +272,7 @@ mod tests {
             ],
         }))
         .unwrap();
-        let columns = columns(&table.schema).unwrap();
+        let columns = &table.columns;
         let types: Vec<_> = columns.iter().map(|c| (c.id, c.column_type)).collect();
         let price = ColumnType::Decimal {
             precision: 9,
@@ -289,10 +302,7 @@ mod tests {
         };
         for none in [Value::Null, json!(-1)] {
             let table = table(none).unwrap();
-            assert_eq!(
-                (columns(&table.schema).unwrap().len(), table.manifest_list),
-                (1, None)
-            );
+            assert_eq!((table.columns.len(), table.manifest_list), (1, None));
         }
         assert!(matches!(table(json!(5)), Err(Malformed(_))));
     }

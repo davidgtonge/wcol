@@ -387,7 +387,7 @@ impl FinalValues {
                 ColData::I64(_) | ColData::F64(_) | ColData::Wide(_) => 0,
             })
             .sum();
-        let row = size_of::<usize>() + row_width(&self.kinds, true);
+        let row = size_of::<usize>() + row_width(&self.kinds, Lies::InBatch);
         vectors + self.rows * row + text
     }
 
@@ -567,18 +567,27 @@ pub(crate) fn sort_room(schema: &Schema, computed: usize, order: &GroupOrder) ->
 fn row_bytes(schema: &Schema, computed: usize) -> usize {
     let mut kinds = kinds(schema);
     kinds.extend(std::iter::repeat_n((Resolved::Wide, false), computed));
-    2 * row_width(&kinds, false) + size_of::<usize>() + row_width(&kinds, true)
+    2 * row_width(&kinds, Lies::OnColumns) + size_of::<usize>() + row_width(&kinds, Lies::InBatch)
+}
+
+/// Where a row of final values lies.
+#[derive(Clone, Copy)]
+enum Lies {
+    /// On the columns the values are held in.
+    OnColumns,
+    /// In the batch a take writes, where a wide SUM may be decimal text written through a
+    /// vector that grows by doubling.
+    InBatch,
 }
 
 /// The most a row of columns of `kinds` takes but for its text, a byte for its NULL and its
-/// value: on the columns, or (`out`) in the batch a take writes, where a wide SUM may be
-/// decimal text written through a vector that grows by doubling.
-fn row_width(kinds: &[(Resolved, bool)], out: bool) -> usize {
-    let cell = |kind: Resolved| match (kind, out) {
+/// value, where it `lies`.
+fn row_width(kinds: &[(Resolved, bool)], lies: Lies) -> usize {
+    let cell = |kind: Resolved| match (kind, lies) {
         (Resolved::I64 | Resolved::F64, _) => 8,
         (Resolved::Bytes, _) => size_of::<u32>(),
-        (Resolved::Wide, false) => size_of::<i128>(),
-        (Resolved::Wide, true) => size_of::<i128>() + size_of::<u32>() + 2 * DECIMAL_TEXT,
+        (Resolved::Wide, Lies::OnColumns) => size_of::<i128>(),
+        (Resolved::Wide, Lies::InBatch) => size_of::<i128>() + size_of::<u32>() + 2 * DECIMAL_TEXT,
     };
     kinds.iter().map(|&(kind, _)| 1 + cell(kind)).sum()
 }

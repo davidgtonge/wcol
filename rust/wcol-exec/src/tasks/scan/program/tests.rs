@@ -4,7 +4,7 @@ use crate::program::stream_program::plan_operator;
 use crate::program::stream_program::OP_SCAN;
 use crate::program::types::{AggKind, KeyOrder, SortTarget};
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
-use wcol_data::catalog::Logical;
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_predicate::{CmpOp, Literal};
 
 const SIZED: ScannerSettings = ScannerSettings {
@@ -96,7 +96,7 @@ fn int64(column: u32) -> ExportColumn {
     ExportColumn {
         name: format!("c{column}"),
         optional: column == 0,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
         field_id: None,

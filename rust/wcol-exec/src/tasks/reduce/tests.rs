@@ -523,6 +523,27 @@ fn a_reducer_failure_takes_its_class_from_where_it_started() {
     assert_eq!(class(Error::Internal("broken")), ErrorClass::Bug);
 }
 
+/// An input the reducer refuses fails as any reducer failure does, with its class.
+#[test]
+fn an_input_the_reducer_refuses_is_a_reducer_failure() {
+    let mut task = super::ReduceTask::new(reducer_config(SPILLED.query), 2, RunParts::Any).unwrap();
+    let buf = || vec![0u8; 64].into_boxed_slice();
+    let origin = wcol_aggregate::frame::Origin::Outside;
+    task.lend(0, buf(), 0, origin).unwrap();
+    let again = task.lend(0, buf(), 0, origin).unwrap_err();
+    assert_eq!(again.class(), ErrorClass::Bug);
+    assert_eq!(
+        again.to_string(),
+        "the reducer failed: Stream { stream: 0, error: StillLent }"
+    );
+    let no_port = task.lend(INPUTS, buf(), 0, origin).unwrap_err();
+    assert_eq!(no_port.class(), ErrorClass::Bug);
+    assert_eq!(
+        no_port.to_string(),
+        format!("the reducer failed: NoSuchStream({INPUTS})")
+    );
+}
+
 /// A table past what `usize` counts is WCOL's limit on a valid plan's sizes, and one the
 /// allocator refuses may fit another time; any other config the planner should not have made.
 #[test]

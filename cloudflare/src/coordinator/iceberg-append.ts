@@ -12,7 +12,7 @@
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { type IcebergName, icebergAppendStep } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import type { ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
-import { classOf, present, WcolError } from "../../../src/runtime/error-class.ts";
+import { classOf, messageOf, present, WcolError } from "../../../src/runtime/error-class.ts";
 import { attemptObjectKeyJobs, taskIdHex } from "../../../src/runtime/host/parquet-attempt-key.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { r2Bucket, sourceBucket } from "../node/node.ts";
@@ -166,7 +166,7 @@ async function postCommit(table: CatalogTable, body: string): Promise<Sent> {
   try {
     response = await table.update(body);
   } catch (error) {
-    return { kind: "unanswered", why: error instanceof Error ? error.message : String(error) };
+    return { kind: "unanswered", why: messageOf(error) };
   }
   await response.body?.cancel().catch(() => undefined);
   if (response.ok) return { kind: "committed" };
@@ -223,7 +223,7 @@ export async function commitAppend(
       last?.kind === "unanswered" ? `a commit went unanswered (${last.why}), the last of ${COMMIT_TRIES}` : `other writers committed first ${COMMIT_TRIES} times`,
     );
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = messageOf(error);
     // Whatever failed, a commit sent before it may have applied, or yet apply.
     throw new WcolError(classOf(error), `appending snapshot ${append.snapshotId}: ${message}; if the table has that snapshot, it has the job's rows`);
   }

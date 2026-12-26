@@ -16,6 +16,7 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { inProcessCluster, installWorkerWasm, jobBucket, nativeContainers, parquetOf, reducerBin } from "./helpers/in-process-cluster.ts";
+import { httpStatusOf } from "../src/runtime/error-class.ts";
 
 installWorkerWasm();
 
@@ -332,7 +333,7 @@ describe("a job that appends to an Iceberg table", { skip: notBuilt }, () => {
     catalog.create("huge", (metadata) => (metadata.properties.note = "x".repeat(17 << 20)));
     const { jobs } = cluster(lake, uri);
     const answer = await jobs.submit(append("huge", "SELECT id FROM t", "huge"));
-    assert.equal(answer.status, 400, JSON.stringify(answer.body));
+    assert.equal(answer.status, 422, JSON.stringify(answer.body));
     assert.match(String(answer.body.error), /more than 16 MiB/);
   });
 
@@ -529,7 +530,10 @@ describe("a job that appends to an Iceberg table", { skip: notBuilt }, () => {
       const table = `refused-${at}`;
       catalog.create(table, change);
       const answer = await jobs.submit({ ...append(`refusal-${at++}`, `SELECT ${COLUMNS} FROM t`, table), ...request } as never);
-      assert.equal(answer.status, 400, JSON.stringify(answer.body));
+      // The planner refuses some (422) and the request is wrong in others (400): the class says which.
+      const { errorClass } = answer.body;
+      assert.ok(errorClass === "refused" || errorClass === "bad_input", JSON.stringify(answer.body));
+      assert.equal(answer.status, httpStatusOf(errorClass), JSON.stringify(answer.body));
       assert.match(String(answer.body.error), why);
       assert.equal(snapshots(table), 0);
       assert.ok(!JSON.stringify(answer.body).includes(TOKEN));

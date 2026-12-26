@@ -1,4 +1,5 @@
 import { COORDINATOR_SLOT, type ExecutionPlan } from "../execution-graph.ts";
+import { WcolError } from "../error-class.ts";
 
 export type GraphPlan = Extract<ExecutionPlan, { kind: "graph" }>;
 
@@ -12,7 +13,7 @@ export function assertNoStreamFanOut(plan: GraphPlan): void {
   }
   for (const [taskId, count] of outgoing) {
     if (count > 1) {
-      throw new Error(`task ${taskId} streams to ${count} consumers; fan-out is not supported`);
+      throw new WcolError("bug", `task ${taskId} streams to ${count} consumers; fan-out is not supported`);
     }
   }
 }

@@ -1,4 +1,4 @@
-import { classOf, WcolError } from "../error-class.ts";
+import { classOf, messageOf, WcolError } from "../error-class.ts";
 
 /**
  * Partial-state bytes the coordinator's finalizer accepts from each reducer, counted over all of
@@ -51,7 +51,7 @@ export function finalizerInputGuard(maxBytes: number): {
         try {
           next = await reader.read();
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
+          const message = messageOf(error);
           throw new WcolError(classOf(error), `${source}: ${message}`);
         }
         if (next.done) {

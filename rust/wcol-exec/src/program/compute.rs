@@ -172,6 +172,11 @@ pub enum ColumnExpr {
     ByteLength { text: u32 },
     /// The characters (Unicode code points) of a text column: DuckDB's `length`.
     CharLength { text: u32 },
+    /// The low half of a text column's 128-bit fingerprint ([`wcol_aggregate::fingerprint`]):
+    /// with [`Self::FingerprintHigh`], a fixed-width stand-in for the text as a group key.
+    Fingerprint { text: u32 },
+    /// The high half of the fingerprint whose low half computed column `low` holds.
+    FingerprintHigh { low: u32 },
     /// Each value of a text column mapped by `map`.
     MapText { text: u32, map: TextMap },
     /// Its parts' text back to back, NULL where any part is: DuckDB's `||`. A part is text, or
@@ -211,14 +216,16 @@ impl ColumnExpr {
             }
             Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
             Self::DatePart { column, .. } | Self::DateTrunc { column, .. } => Some(column),
-            Self::ByteLength { text } | Self::CharLength { text } | Self::MapText { text, .. } => {
-                Some(text)
-            }
+            Self::ByteLength { text }
+            | Self::CharLength { text }
+            | Self::Fingerprint { text }
+            | Self::FingerprintHigh { low: text }
+            | Self::MapText { text, .. } => Some(text),
         }
     }
 
     /// It, each column it reads numbered `to`: `None` where a CASE's predicate tests more than
-    /// one column, which [`Predicate::set_column`] does not renumber.
+    /// one column.
     pub fn renumbered(&self, to: impl Fn(u32) -> u32) -> Option<Self> {
         let mut expr = self.clone();
         match &mut expr {
@@ -235,6 +242,8 @@ impl ColumnExpr {
             | Self::MinuteOfHour { seconds: column }
             | Self::ByteLength { text: column }
             | Self::CharLength { text: column }
+            | Self::Fingerprint { text: column }
+            | Self::FingerprintHigh { low: column }
             | Self::MapText { text: column, .. } => *column = to(*column),
             Self::Concat { parts } => parts.iter_mut().for_each(|part| *part = to(*part)),
             Self::Case {
@@ -245,11 +254,8 @@ impl ColumnExpr {
                 for branch in branches {
                     branch.then = to(branch.then);
                     for test in &mut branch.when {
-                        let column = test.column();
-                        if test.columns().any(|other| other != column) {
-                            return None;
-                        }
-                        test.set_column(to(column));
+                        test.column()?;
+                        test.map_columns(&to);
                     }
                 }
                 *otherwise = otherwise.map(&to);
@@ -311,7 +317,9 @@ impl ColumnExpr {
             | Self::DatePart { .. }
             | Self::DateTrunc { .. }
             | Self::ByteLength { .. }
-            | Self::CharLength { .. } => Type::Int,
+            | Self::CharLength { .. }
+            | Self::Fingerprint { .. }
+            | Self::FingerprintHigh { .. } => Type::Int,
         }
     }
 

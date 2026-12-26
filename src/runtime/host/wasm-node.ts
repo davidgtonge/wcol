@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { COORDINATOR_SLOT } from "../execution-graph.ts";
 import { instantiateWasm } from "./wasm.ts";
 import type { WcolStreamWasm } from "./wasm-stream.ts";
+import { WcolError } from "../error-class.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 // Only compiled modules are cached, never an instance: an instance's linear memory never
@@ -20,7 +21,7 @@ function releaseModule(fileName: "wcol_node.wasm" | "wcol_coordinator.wasm"): Pr
   if (cached) return cached;
   const override = fileName === "wcol_node.wasm" ? process.env.WCOL_NODE_WASM_FILE : undefined;
   const file = override ?? path.join(ROOT, "rust/target/wasm32-unknown-unknown/release", fileName);
-  if (!fs.existsSync(file)) throw new Error(`missing ${override ? `WCOL_NODE_WASM_FILE ${file}` : file}`);
+  if (!fs.existsSync(file)) throw new WcolError("bug", `missing ${override ? `WCOL_NODE_WASM_FILE ${file}` : file}`);
   const compiled = WebAssembly.compile(fs.readFileSync(file));
   modules.set(fileName, compiled);
   return compiled;

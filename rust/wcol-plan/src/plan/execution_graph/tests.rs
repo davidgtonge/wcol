@@ -2,7 +2,8 @@ use super::*;
 use crate::plan::refusal::Refusal;
 use crate::plan::table_files::TableFiles;
 use crate::plan::{
-    plan_query_graph, CrossSlot, Merge, PhysicalPlannerConfig, Shape, Tables, WcolPhysicalPlan,
+    plan_query_graph, CrossSlot, Merge, PhysicalPlannerConfig, Shape, Sink, Tables,
+    WcolPhysicalPlan,
 };
 use std::path::PathBuf;
 use wcol_aggregate::Cut;
@@ -126,7 +127,7 @@ fn aggregate_graph_ends_in_a_finalizer_on_coordinator_slot() {
     assert_eq!(root_output, RootOutputKind::Rows);
     assert_eq!(edges.len(), tasks.len() - 1);
     assert_eq!(root_task_id, tasks.len() as u32 - 1);
-    assert_eq!(tasks[root_task_id as usize].slot, COORDINATOR_SLOT);
+    assert_eq!(tasks[root_task_id as usize].slot, SlotId::Coordinator);
     let root = tasks[root_task_id as usize].program.encode();
     assert_eq!(root[..6], [PROGRAM_TAG, 1, 0, 0, 0, OP_FINALISE]);
     for edge in &edges {
@@ -136,7 +137,7 @@ fn aggregate_graph_ends_in_a_finalizer_on_coordinator_slot() {
     assert!(edges
         .iter()
         .all(|edge| edge.transport == EdgeTransport::Colocated));
-    assert!(tasks.iter().all(|task| task.slot == COORDINATOR_SLOT));
+    assert!(tasks.iter().all(|task| task.slot == SlotId::Coordinator));
 }
 
 #[test]
@@ -164,8 +165,8 @@ fn several_nodes_use_do_rpc() {
     assert!(edges
         .iter()
         .all(|edge| edge.transport == EdgeTransport::DoRpcWcs));
-    assert_eq!(tasks[0].slot.0, 0);
-    assert_eq!(tasks[1].slot.0, 1);
+    assert_eq!(tasks[0].slot, SlotId::Node(0));
+    assert_eq!(tasks[1].slot, SlotId::Node(1));
 }
 
 #[test]
@@ -185,7 +186,7 @@ fn one_node_aggregate_is_colocated_on_the_coordinator() {
         panic!("expected a scan graph");
     };
     assert!(tasks.len() >= 2);
-    assert!(tasks.iter().all(|task| task.slot == COORDINATOR_SLOT));
+    assert!(tasks.iter().all(|task| task.slot == SlotId::Coordinator));
     assert!(edges
         .iter()
         .all(|edge| edge.transport == EdgeTransport::Colocated));
@@ -198,7 +199,7 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
     let (_, footer) = open_plan(&path).unwrap();
     let config = PhysicalPlannerConfig {
         min_bytes_per_node: 1,
-        parquet: Some(ExportFormat::plain(4096)),
+        sink: Sink::Parquet(ExportFormat::plain(4096)),
         ..PhysicalPlannerConfig::for_coordinator(4)
     };
     let (exec, plan, _) = crate::plan::plan_query_job(
@@ -231,7 +232,7 @@ fn ordered_parquet_range_graph_has_one_writer_per_partition() {
         from: sends_on,
         to: u32::MAX - 1,
         transport: EdgeTransport::Colocated,
-        partition: WHOLE_STREAM,
+        stream: EdgeStream::Whole,
     });
     assert_eq!(
         parquet_export_shard_task_ids(&tasks, &edges),
@@ -300,8 +301,11 @@ fn a_partitioned_window_runs_on_window_tasks_then_one_root() {
         .any(|step| matches!(step, CoordinatorStep::Window(_))));
     let (into_root, into_windows): (Vec<_>, Vec<_>) =
         edges.iter().partition(|edge| edge.to == root_task_id);
-    assert!(into_root.iter().all(|edge| edge.partition == WHOLE_STREAM));
-    assert!(into_windows.iter().all(|edge| edge.partition < 4));
+    assert!(into_root
+        .iter()
+        .all(|edge| edge.stream == EdgeStream::Whole));
+    let window = |edge: &&ExecutionEdge| matches!(edge.stream, EdgeStream::Partition(0..4));
+    assert!(into_windows.iter().all(window));
 }
 
 #[test]
@@ -313,34 +317,34 @@ fn host_stream_cap_is_128() {
 
 #[test]
 fn same_slot_uses_in_process_transport() {
-    let from = SlotId(1);
-    let to = SlotId(1);
+    let from = SlotId::Node(1);
+    let to = SlotId::Node(1);
     assert_eq!(
         edge_transport(from, to, &PhysicalPlannerConfig::default()),
         EdgeTransport::InProcess
     );
 }
 
-/// Edges between slots move as the planner config says, the native host's on threads, and
-/// each transport has its own wire byte.
+/// Edges between slots move as the planner config says, the native host's on threads.
 #[test]
 fn cross_slot_edges_take_the_configs_transport() {
     let cases = [
-        (CrossSlot::DoRpcWcs, EdgeTransport::DoRpcWcs, 1),
-        (CrossSlot::DoFetchWcs, EdgeTransport::DoFetchWcs, 2),
-        (CrossSlot::Thread, EdgeTransport::Thread, 4),
+        (CrossSlot::DoRpcWcs, EdgeTransport::DoRpcWcs),
+        (CrossSlot::Thread, EdgeTransport::Thread),
     ];
-    for (cross_slot, transport, byte) in cases {
+    for (cross_slot, transport) in cases {
         let config = PhysicalPlannerConfig {
             cross_slot,
             ..PhysicalPlannerConfig::default()
         };
-        assert_eq!(edge_transport(SlotId(0), SlotId(1), &config), transport);
         assert_eq!(
-            edge_transport(SlotId(1), SlotId(1), &config),
+            edge_transport(SlotId::Node(0), SlotId::Node(1), &config),
+            transport
+        );
+        assert_eq!(
+            edge_transport(SlotId::Node(1), SlotId::Node(1), &config),
             EdgeTransport::InProcess
         );
-        assert_eq!(transport.wire_byte(), byte);
     }
 }
 
@@ -584,7 +588,7 @@ fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
     assert_eq!(reducers, 4);
     let scan_to_reducer = edges
         .iter()
-        .filter(|edge| edge.partition != WHOLE_STREAM)
+        .filter(|edge| edge.stream != EdgeStream::Whole)
         .count();
     assert_eq!(scan_to_reducer, scans * 4);
     assert_eq!(finaliser.producer_count, 4);
@@ -660,7 +664,7 @@ fn built(
 ) {
     let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(reducers);
-    config.parquet = export_rows.map(ExportFormat::plain);
+    config.sink = export_rows.map_or(Sink::ROWS, |rows| Sink::Parquet(ExportFormat::plain(rows)));
     let (exec, plan) = plan_query_graph(sql, "flat", &flat_footer(), 2, 8, &config).unwrap();
     let steps = crate::plan::result::finalize_steps(merge(&plan)).unwrap();
     (exec, steps)
@@ -960,7 +964,7 @@ fn a_having_of_no_one_count_is_written_in_shards_of_many_groups() {
     let planned = |sql: &str, memory: u64| {
         let mut config = PhysicalPlannerConfig {
             cross_slot: CrossSlot::Thread,
-            parquet: Some(ExportFormat::plain(4096)),
+            sink: Sink::Parquet(ExportFormat::plain(4096)),
             ..PhysicalPlannerConfig::for_coordinator(1)
         };
         config.within(memory);
@@ -1117,7 +1121,7 @@ fn a_native_export_of_complementary_families_is_a_shard_a_partition_of_many_grou
     let footer = open_plan(&path).unwrap().1;
     let mut config = PhysicalPlannerConfig {
         cross_slot: CrossSlot::Thread,
-        parquet: Some(ExportFormat::plain(4096)),
+        sink: Sink::Parquet(ExportFormat::plain(4096)),
         ..Default::default()
     };
     config.hash_aggregate.reducers = Some(2);
@@ -1348,20 +1352,120 @@ fn an_export_encodes_with_its_output_trailer() {
     };
     let mut trailer = Vec::new();
     encode_output_trailer(&mut trailer, Some(&output), &finalizer);
-    // Stored graphs hold these bytes: output, Parquet, single file, bucket, prefix, no object key,
-    // concat, its order.
-    let stored = [
-        &[1, 1, 0][..],
+    // An output, single file, its bucket and prefix, then concat and its order.
+    let written = [
+        &[1, 0][..],
         b"\x06\0\0\0bucket",
         b"\x07\0\0\0jobs/1/",
-        &[0, 1],
+        &[1],
         &[3, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0],
     ];
-    assert_eq!(trailer, stored.concat());
+    assert_eq!(trailer, written.concat());
     let export = attach_output_plan(exec, output, finalizer).unwrap();
     let wire = encode_execution_plan_wire(&export);
-    assert_eq!(wire[0], WIRE_TAG_EXECUTION_GRAPH_V3);
     assert!(wire.ends_with(&trailer));
+}
+
+/// The kind byte of each task on `exec`'s wire, in the tasks' order.
+fn wire_kinds(exec: &ExecutionPlan) -> Vec<u8> {
+    let wire = encode_execution_plan_wire(exec);
+    let u32_at = |at: usize| u32::from_le_bytes(wire[at..at + 4].try_into().unwrap()) as usize;
+    assert_eq!(wire[0], WIRE_TAG_EXECUTION_GRAPH);
+    let mut at = 5;
+    let mut kinds = Vec::new();
+    for _ in 0..u32_at(1) {
+        // Id and slot, the kind, then request count, fetched bytes and the program.
+        kinds.push(wire[at + 8]);
+        at += 21;
+        at += 4 + u32_at(at);
+        // No task of `flat.parquet` takes work at run time.
+        assert_eq!(u32_at(at), u32::MAX as usize);
+        at += 4;
+    }
+    kinds
+}
+
+/// Every graph has the one tag, and each task's kind beside its program: a host places a
+/// reducer and wires a shard export without reading either's bytes.
+#[test]
+fn the_wire_carries_each_tasks_kind() {
+    let kind = |kind: TaskKind| kind.wire_byte();
+    let (gather, _) = built("SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a", 1, None);
+    assert_eq!(
+        wire_kinds(&gather),
+        [TaskKind::Scan, TaskKind::Finaliser].map(kind)
+    );
+    let (export, _) = built("SELECT a, COUNT(*) FROM flat GROUP BY a", 2, Some(4096));
+    assert_eq!(
+        wire_kinds(&export),
+        [
+            TaskKind::Scan,
+            TaskKind::Reducer,
+            TaskKind::Reducer,
+            TaskKind::ShardExport,
+            TaskKind::ShardExport
+        ]
+        .map(kind)
+    );
+}
+
+/// The name TypeScript gives each of these, for `tests/fixtures/graph-wire.json`.
+fn task_kind_name(kind: TaskKind) -> &'static str {
+    match kind {
+        TaskKind::Scan => "scan",
+        TaskKind::Reducer => "reducer",
+        TaskKind::Join => "join",
+        TaskKind::Finaliser => "finaliser",
+        TaskKind::ShardExport => "shard_export",
+    }
+}
+
+fn transport_name(transport: EdgeTransport) -> &'static str {
+    match transport {
+        EdgeTransport::InProcess => "in_process",
+        EdgeTransport::DoRpcWcs => "do_rpc_wcs",
+        EdgeTransport::Colocated => "colocated",
+        EdgeTransport::Thread => "thread",
+    }
+}
+
+/// The tags and the bytes of each kind and transport are those `tests/fixtures/graph-wire.json`
+/// names, which `tests/execution-graph.test.ts` holds the TypeScript decoder to as well: neither
+/// side changes one alone.
+#[test]
+fn the_wire_bytes_are_those_the_typescript_decoder_is_held_to() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/graph-wire.json");
+    let text = std::fs::read_to_string(path).unwrap();
+    let pinned: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(pinned["footerTag"], WIRE_TAG_FOOTER_ROWS);
+    assert_eq!(pinned["graphTag"], WIRE_TAG_EXECUTION_GRAPH);
+    let kinds = [
+        TaskKind::Scan,
+        TaskKind::Reducer,
+        TaskKind::Join,
+        TaskKind::Finaliser,
+        TaskKind::ShardExport,
+    ];
+    assert_eq!(pinned["taskKinds"].as_array().unwrap().len(), kinds.len());
+    for kind in kinds {
+        let name = &pinned["taskKinds"][kind.wire_byte() as usize];
+        assert_eq!(name, task_kind_name(kind));
+    }
+    let transports = [
+        EdgeTransport::InProcess,
+        EdgeTransport::DoRpcWcs,
+        EdgeTransport::Colocated,
+        EdgeTransport::Thread,
+    ];
+    assert_eq!(
+        pinned["edgeTransports"].as_array().unwrap().len(),
+        transports.len()
+    );
+    for transport in transports {
+        let name = &pinned["edgeTransports"][transport.wire_byte() as usize];
+        assert_eq!(name, transport_name(transport));
+    }
 }
 
 #[test]
@@ -1409,4 +1513,22 @@ fn a_column_is_null_free_when_every_footer_counts_no_null() {
         assert!(!both[free].null_free, "a chunk counting {count:?}");
         assert_eq!(frees(&both), frees(&one) - 1, "a chunk counting {count:?}");
     }
+}
+
+#[test]
+fn a_work_group_packs_its_set_above_its_source() {
+    assert_eq!(WorkGroup::of(3).packed(), 3);
+    let group = WorkGroup { set: 2, source: 7 };
+    assert_eq!(group.packed(), (2 << 16) | 7);
+}
+
+/// The wire keeps `u32::MAX` for the coordinator's slot and for a whole stream, and a slot
+/// orders as its wire number does.
+#[test]
+fn the_coordinators_slot_and_a_whole_stream_keep_their_wire_numbers() {
+    assert_eq!(SlotId::Coordinator.wire(), u32::MAX);
+    assert_eq!(SlotId::Node(3).wire(), 3);
+    assert!(SlotId::Node(u32::MAX - 1) < SlotId::Coordinator);
+    assert_eq!(EdgeStream::Whole.wire(), u32::MAX);
+    assert_eq!(EdgeStream::Partition(2).wire(), 2);
 }

@@ -24,6 +24,7 @@ function plan(partial: Pick<GraphPlan, "tasks" | "edges"> & { rootTaskId?: numbe
 const task = (id: number, slot = COORDINATOR_SLOT) => ({
   id,
   slot,
+  kind: "scan" as const,
   program: new Uint8Array([id]),
   requestCount: 1,
   fetchedBytes: 2,

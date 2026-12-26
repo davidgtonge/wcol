@@ -3,7 +3,7 @@ use super::reading::{self, HostReader, Reading};
 use super::*;
 use crate::tasks::finalise::{FinaliseInput, FinaliseProgram, FinaliseTask};
 use crate::tasks::scan::task::{Action as TaskAction, Written};
-use crate::transport::ports::OutPort;
+use crate::transport::ports::{OutPort, Wrote};
 
 /// Every slot in these tests: a row frame of one value fits, two do not.
 const SLOT: u32 = 128;
@@ -63,15 +63,15 @@ fn a_tail_left_with_rows_past_its_cap_writes_nothing_and_goes_on() {
         let wrote = write_tail(&mut out, &mut sink);
         assert!(matches!(wrote, Ok(true)));
     }
-    let rows = std::str::from_utf8(&out.buf.as_ref().unwrap()[..out.len]).unwrap();
+    let rows = std::str::from_utf8(out.written()).unwrap();
     assert!(rows.ends_with("[2]"), "{rows}");
     sink.push(batch(vec![3])).unwrap();
     let mut out = OutPort::new(1024);
     assert!(matches!(write_tail(&mut out, &mut sink), Ok(true)));
-    assert_eq!((out.len, sink.pending_port()), (0, None));
+    assert_eq!((out.written().len(), sink.pending_port()), (0, None));
     sink.end().unwrap();
     assert!(matches!(write_tail(&mut out, &mut sink), Ok(true)));
-    let close = std::str::from_utf8(&out.buf.as_ref().unwrap()[..out.len]).unwrap();
+    let close = std::str::from_utf8(out.written()).unwrap();
     assert!(close.ends_with(",\"truncated\":true}"), "{close}");
 }
 
@@ -103,10 +103,18 @@ fn a_slot_holding_an_open_frame_is_not_published() {
     let (mut error, mut touched) = (None, 0);
     let mut reading = Reading::new(Writes(vec![Written::Bytes(10), Written::Held]));
     let work = reading::step_ports(&mut outputs, &mut error, &mut reading, 100, &mut touched);
-    assert_eq!((work, touched, outputs[0].len), (2, 0, 10), "held");
+    assert_eq!(
+        (work, touched, outputs[0].written().len()),
+        (2, 0, 10),
+        "held"
+    );
     reading.task.0.push(Written::Bytes(20));
     reading::step_ports(&mut outputs, &mut error, &mut reading, 100, &mut touched);
-    assert_eq!((touched, outputs[0].len), (1, 30), "closed, so published");
+    assert_eq!(
+        (touched, outputs[0].written().len()),
+        (1, 30),
+        "closed, so published"
+    );
     assert!(error.is_none());
 }
 
@@ -122,6 +130,27 @@ fn output_slot_pool_matches_logical_ports() {
     assert!(passing_rows(1, 0).unwrap().outputs.is_empty());
 }
 
+/// An output slot of no bytes would park its task for ever, so the pool does not open.
+#[test]
+fn a_pool_whose_output_slots_hold_no_bytes_does_not_open() {
+    let no_bytes = PoolPorts {
+        slots: Slots {
+            input: SLOT as usize,
+            output: 0,
+        },
+        ..ports(1, 1)
+    };
+    let error = no_bytes.validate().unwrap_err();
+    assert_eq!(error.class(), wcol_data::error::ErrorClass::Bug);
+    assert_eq!(error.to_string(), "stream pool output slots hold no bytes");
+    // With no output ports there is no slot to size.
+    let no_outputs = PoolPorts {
+        outputs: 0,
+        ..no_bytes
+    };
+    assert!(no_outputs.validate().is_ok());
+}
+
 fn changed(s: &mut StreamPoolSession) -> Vec<u32> {
     std::iter::from_fn(|| s.changed_output()).collect()
 }
@@ -134,7 +163,8 @@ fn a_host_is_told_only_the_ports_with_news() {
     s.step(10);
     assert_eq!(changed(&mut s), [], "nothing written");
     // As a scan's step leaves its ports: two it would write, and bytes in one.
-    s.outputs[2].len = 1;
+    let wrote = s.outputs[2].write(|_| Ok::<_, WcolError>(Some(1)));
+    assert_eq!(wrote.unwrap(), Wrote::Moved);
     s.publish(0b0110);
     assert_eq!(changed(&mut s), [2]);
     assert_eq!(changed(&mut s), [], "told once");
@@ -154,7 +184,6 @@ mod moved_buffers {
     use super::*;
     use crate::tasks::page_copy::program::{CopiedChunk, CopiedRowGroup, PageCopyProgram};
     use crate::tasks::page_copy::PageCopy;
-    use crate::transport::ports::Slot;
     use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
 
     /// The first `N` frames of a stream of rows, one value each: `0`, `1` and on.
@@ -171,7 +200,7 @@ mod moved_buffers {
 
     /// Write `bytes` into `port`'s free slot and commit them, as the Workers host does.
     fn commit(s: &mut StreamPoolSession, port: u32, bytes: &[u8]) {
-        let Slot::Free(buf) = &mut s.inputs[port as usize].slot else {
+        let Some(buf) = s.inputs[port as usize].free_mut() else {
             panic!("input port {port} is not free");
         };
         buf[..bytes.len()].copy_from_slice(bytes);

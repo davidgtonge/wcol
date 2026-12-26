@@ -12,6 +12,7 @@ import {
   type RunConcatTaskParams,
 } from "./types.ts";
 import { outputBucketFor, runProgram } from "./program.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 
 export type { NodeRunHooks } from "./types.ts";
 
@@ -21,12 +22,12 @@ export async function runResidentTaskOnNode(options: RunResidentTaskOnNodeOption
   try {
     await runProgram({
       ...options,
-      write: () => { throw new Error("resident plan emitted a byte stream"); },
+      write: () => { throw new WcolError("bug", "resident plan emitted a byte stream"); },
       chunks: () => 0,
       poolLayout: { inputs: 0, outputs: 1 },
       onResidentReady: (graph) => { resident = graph; },
     });
-    if (!resident) throw new Error("task plan is not resident");
+    if (!resident) throw new WcolError("bug", "task plan is not resident");
     return resident;
   } catch (error) {
     await resident?.release();

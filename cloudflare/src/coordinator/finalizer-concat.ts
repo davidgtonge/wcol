@@ -10,6 +10,7 @@ import { finalizerObjectKeyJobs } from "../../../src/runtime/host/parquet-attemp
 import { FOOTER_READS, outputBucket, writtenFooter } from "./plan.ts";
 import type { GraphJobContext } from "./record.ts";
 import { graphNodeStub } from "../node/session.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 
 async function runConcatOnNode(
   ctx: GraphJobContext,
@@ -38,7 +39,7 @@ export async function runQueryConcatFinalizer(
 ): Promise<ObjectPart> {
   const ordered = partitionOrder.map((taskId) => {
     const part = shardParts.find((item) => item.taskId === taskId);
-    if (!part) throw new Error(`missing durable shard for task ${taskId}`);
+    if (!part) throw new WcolError("bug", `missing durable shard for task ${taskId}`);
     return part;
   });
   const wasm = await ctx.wasm.load();

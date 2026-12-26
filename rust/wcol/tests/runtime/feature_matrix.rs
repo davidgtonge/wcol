@@ -75,7 +75,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "a NULL selected, or a constant without FROM",
         &["T12", "S19", "S255", "J30"],
     ),
-    ("GROUP BY ALL, and ROLLUP of a BOOLEAN", &["G06", "G49"]),
+    ("ROLLUP of a BOOLEAN", &["G49"]),
     ("DISTINCT ON", &["G26"]),
     (
         "a FULL JOIN's USING column named alone, or in a *",

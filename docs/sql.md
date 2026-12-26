@@ -92,6 +92,7 @@ Runs:
 - `MEDIAN(x)` and `QUANTILE_CONT(x, 0.9)` of numbers, and `QUANTILE_DISC(x, 0.9)` of any type but `BOOLEAN`. `PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY x)` and `PERCENTILE_DISC` are the same.
 - Each of these with a `FILTER (WHERE …)`.
 - `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions.
+- `GROUP BY ALL`: the keys are the `SELECT` items that hold no aggregate and read a column, as DuckDB takes them. A constant is no key, so `SELECT 'k' FROM t GROUP BY ALL` keeps every row. A column that `HAVING` or `ORDER BY` reads outside an aggregate must be one of the items; DuckDB groups by one `HAVING` reads too.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` of at most 32 sets, and `GROUPING(k)`. WCOL reads the table once for each set.
 - `HAVING`, with or without `GROUP BY`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`.
 
@@ -106,7 +107,8 @@ Refused:
 - `MEDIAN` and `QUANTILE_CONT` of a date, a time or a text, for which `QUANTILE_DISC(x, 0.5)` gives the middle value.
 - A median or quantile of a `BOOLEAN` or a constant, several fractions in one call, `QUANTILE_DISC` of a fraction with more than 9 digits after its point, and one beside a `GROUP BY` of a whole number that is a constant.
 - A median or quantile beside `STDDEV`, `VARIANCE`, `COVAR` or `CORR`, in one `SELECT`.
-- `GROUP BY ALL` and `DISTINCT ON`.
+- `DISTINCT ON`.
+- `GROUP BY ALL` of a `*`; of a `SELECT` item with both an aggregate and a column outside one, such as `a + COUNT(*)`; of a window over columns without an aggregate, such as `RANK() OVER (ORDER BY g)`; and of subqueries and constants alone.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` by a `BOOLEAN`, or by a column that `SELECT` writes in another case.
 - `ORDER BY ALL`.
 

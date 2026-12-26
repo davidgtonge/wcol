@@ -126,10 +126,18 @@ impl<'a> Parser<'a> {
             None
         };
         let (mut group_by, mut sets) = (Vec::new(), Vec::new());
+        let mut grouped_all = None;
         if self.cur.kind == TokKind::KwGroup {
             self.bump()?;
             self.expect(TokKind::KwBy)?;
-            sets = self.parse_group_by(&mut group_by)?;
+            // `ALL` is a keyword here: a column of that name is written `"all"`.
+            let at = self.cur.start;
+            let quoted = self.lx.s[at..].starts_with('"');
+            if !quoted && self.eat_ident_word("all")? {
+                grouped_all = Some(at);
+            } else {
+                sets = self.parse_group_by(&mut group_by)?;
+            }
         }
         let having = if self.cur.kind == TokKind::KwHaving {
             self.bump()?;
@@ -141,6 +149,13 @@ impl<'a> Parser<'a> {
             true => Some(self.parse_or_predicate()?),
             false => None,
         };
+        let mut distinct = distinct;
+        if let Some(at) = grouped_all {
+            let all = group_all::keys(&select).map_err(|msg| ParseError { msg, at })?;
+            // Groups are distinct rows already, and so is an aggregate's one.
+            distinct &= !all.grouped;
+            group_by = all.keys;
+        }
         Ok(Query {
             distinct,
             select,

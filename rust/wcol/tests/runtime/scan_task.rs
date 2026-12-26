@@ -17,6 +17,7 @@ use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::scan::program::{ScanOutput, ScanProgram};
 use wcol_exec::tasks::scan::task::{Action, ScanTask, Written};
+use wcol_exec::transport::spill::HostAnswer;
 use wcol_parquet::open_plan;
 use wcol_plan::plan::{plan_query_job, ExecutionPlan, PhysicalPlannerConfig, TaskProgram};
 
@@ -163,7 +164,7 @@ fn run_task(file: &[u8], scan: &Scan, host: Host) -> Result<Sent, String> {
                 }
             }
             // Granted, as Workers' stream pool grants every growth.
-            Action::Grow => task.grown(true).map_err(|err| err.to_string())?,
+            Action::Grow => task.grown(HostAnswer::Done).map_err(|err| err.to_string())?,
             Action::Finished => break,
         }
     }

@@ -12,6 +12,7 @@ pub mod lines;
 pub mod values;
 
 use std::collections::VecDeque;
+use std::mem;
 
 use memchr::memchr;
 use wcol_data::catalog::CatalogColumn;
@@ -27,6 +28,9 @@ use values::{Kind, Mistyped, Values};
 
 /// The windows a scan holds: the one it parses, and the next.
 const WINDOWS: usize = 2;
+
+/// A window's buffer, with room after its bytes for the rest of the row it ends in.
+const BUFFER_BYTES: usize = WINDOW_BYTES + ROW_BYTES;
 
 /// The first of a scan's read tickets, apart from claim tickets, and how many there are: more
 /// than its windows, so no two in flight share one.
@@ -69,7 +73,7 @@ struct Column {
     kind: Kind,
 }
 
-/// A read of part of a split, and how far it is parsed.
+/// A read of part of a split.
 struct Window {
     ticket: u32,
     split: usize,
@@ -79,11 +83,23 @@ struct Window {
     last: bool,
     /// Whether its split is the only one.
     alone: bool,
-    /// Its bytes, with room after them for the rest of the row it ends in; `None` while lent to
-    /// the host.
-    buffer: Option<Box<[u8]>>,
+    /// Its bytes: those to read, then what is added to end its last row.
     len: usize,
-    landed: usize,
+    bytes: Bytes,
+}
+
+/// Where a window's bytes are.
+enum Bytes {
+    /// Being read into the buffer lent to the host.
+    Lent,
+    /// Being read: the host has given the first `filled`.
+    Filling { buf: Box<[u8]>, filled: usize },
+    /// All read.
+    Landed(Landed),
+}
+
+struct Landed {
+    buf: Box<[u8]>,
     parsed: usize,
     /// No whole row is left past `parsed`.
     spent: bool,
@@ -134,7 +150,7 @@ impl CsvScan {
             reading: None,
             windows: VecDeque::with_capacity(WINDOWS),
             free: (0..WINDOWS)
-                .map(|_| vec![0; WINDOW_BYTES + ROW_BYTES].into_boxed_slice())
+                .map(|_| vec![0; BUFFER_BYTES].into_boxed_slice())
                 .collect(),
             next_ticket: 0,
             batch: BatchRoom {
@@ -156,7 +172,7 @@ impl CsvScan {
     pub fn bytes_for(input: &CsvInput, batch_rows: usize) -> usize {
         /// A split, its place among those at hand, and its entry in the claims' map.
         const SPLIT_BYTES: usize = 128;
-        WINDOWS * (WINDOW_BYTES + ROW_BYTES)
+        WINDOWS * BUFFER_BYTES
             + batch_bytes(input.columns.len(), batch_rows)
             + input.splits.len() * SPLIT_BYTES
     }
@@ -168,12 +184,12 @@ impl CsvScan {
         if let Some(next) = self.read_ahead() {
             return Ok(next);
         }
-        match self.windows.front() {
+        match self.windows.front().map(|front| &front.bytes) {
             None if more(self.claims.as_ref()) == More::Claiming => return Ok(Next::Claiming),
             None => return Ok(Next::Done),
+            Some(Bytes::Landed(Landed { spent: false, .. })) => {}
             // Spent, it waits for the next, which its last row goes on in.
-            Some(front) if front.spent || !front.has_landed() => return Ok(Next::Reading),
-            Some(_) => {}
+            Some(_) => return Ok(Next::Reading),
         }
         self.parse()?;
         Ok(match self.lent(views)? {
@@ -191,7 +207,7 @@ impl CsvScan {
         let (Some(window), rows @ 1..) = (self.windows.front(), batch.rows) else {
             return Ok(None);
         };
-        let buffer = window.bytes()?;
+        let buffer = &window.landed()?.buf;
         views.reserve_exact(self.columns.len());
         for (k, column) in self.columns.iter().enumerate() {
             let (column, nulls) = (column.id, &batch.present[k][..rows]);
@@ -248,11 +264,11 @@ impl CsvScan {
             start,
             last,
             alone: self.splits.len() == 1,
-            buffer: self.free.pop(),
             len: len as usize,
-            landed: 0,
-            parsed: 0,
-            spent: false,
+            bytes: Bytes::Filling {
+                buf: self.free.pop()?,
+                filled: 0,
+            },
         });
         Some(Next::Read {
             ticket,
@@ -265,12 +281,15 @@ impl CsvScan {
     /// Free the first window's buffer once it is spent, or finish the row it ends in with the
     /// start of the next, once that has landed.
     fn leave_spent(&mut self) -> WcolResult<()> {
-        let Some(front) = self.windows.front_mut().filter(|front| front.spent) else {
+        let Some(front) = self.windows.front_mut() else {
             return Ok(());
         };
-        if front.parsed == front.len {
-            let left = self.windows.pop_front();
-            self.free.extend(left.and_then(|window| window.buffer));
+        let Bytes::Landed(landed @ Landed { spent: true, .. }) = &mut front.bytes else {
+            return Ok(());
+        };
+        if landed.parsed == front.len {
+            self.free.push(mem::take(&mut landed.buf));
+            self.windows.pop_front();
             return Ok(());
         }
         if front.last {
@@ -318,10 +337,11 @@ impl CsvScan {
                     window.mistyped(column, starts[row] as usize, lengths[row] as usize)
                 })?;
         }
-        batch.base = window.parsed;
+        let landed = window.landed_mut()?;
+        batch.base = landed.parsed;
         batch.rows = found.rows;
-        window.parsed += found.bytes;
-        window.spent = found.rows < batch.most;
+        landed.parsed += found.bytes;
+        landed.spent = found.rows < batch.most;
         Ok(())
     }
 
@@ -333,32 +353,63 @@ impl CsvScan {
 
     pub fn room(&mut self, ticket: u32) -> WcolResult<&mut [u8]> {
         let window = self.window(ticket)?;
-        let room = window.landed..window.len;
-        let buffer = window.buffer.as_mut().ok_or("CSV: a lent buffer")?;
-        Ok(&mut buffer[room])
+        let Bytes::Filling { buf, filled } = &mut window.bytes else {
+            return Err("CSV: a lent buffer".into());
+        };
+        Ok(&mut buf[*filled..window.len])
     }
 
+    /// Lend a whole read's buffer: what the host reads goes to its start.
     pub fn lend(&mut self, ticket: u32) -> WcolResult<Box<[u8]>> {
-        let buffer = self.window(ticket)?.buffer.take();
-        Ok(buffer.ok_or("CSV: a buffer lent already")?)
+        let window = self.window(ticket)?;
+        match &mut window.bytes {
+            Bytes::Filling { buf, filled: 0 } => {
+                let buf = mem::take(buf);
+                window.bytes = Bytes::Lent;
+                Ok(buf)
+            }
+            Bytes::Filling { filled, .. } => Err(format!(
+                "read ticket {ticket} is {filled} bytes filled: only a whole read is lent"
+            )
+            .into()),
+            Bytes::Lent | Bytes::Landed(_) => Err("CSV: a buffer lent already".into()),
+        }
     }
 
     pub fn give_back(&mut self, ticket: u32, buf: Box<[u8]>, len: usize) -> WcolResult<()> {
-        self.window(ticket)?.buffer = Some(buf);
+        let window = self.window(ticket)?;
+        if !matches!(window.bytes, Bytes::Lent) || buf.len() != BUFFER_BYTES {
+            return Err(format!("read ticket {ticket} lent no buffer of that size").into());
+        }
+        window.bytes = Bytes::Filling { buf, filled: 0 };
         self.landed(ticket, len)
     }
 
     /// The host read the next `len` bytes of `ticket`. The file's last row may lack its newline.
     pub fn landed(&mut self, ticket: u32, len: usize) -> WcolResult<()> {
         let window = self.window(ticket)?;
-        window.landed += len;
-        if window.last && window.landed == window.len {
-            let buffer = window.buffer.as_mut().ok_or("CSV: a lent buffer")?;
-            if buffer[..window.len].last() != Some(&b'\n') {
-                buffer[window.len] = b'\n';
+        let Bytes::Filling { buf, filled } = &mut window.bytes else {
+            return Err("CSV: a lent buffer".into());
+        };
+        if len > window.len - *filled {
+            return Err(format!(
+                "read ticket {ticket} gave {len} bytes past {filled} of a {}-byte read",
+                window.len
+            )
+            .into());
+        }
+        *filled += len;
+        if *filled == window.len {
+            let mut buf = mem::take(buf);
+            if window.last && buf[..window.len].last() != Some(&b'\n') {
+                buf[window.len] = b'\n';
                 window.len += 1;
-                window.landed += 1;
             }
+            window.bytes = Bytes::Landed(Landed {
+                buf,
+                parsed: 0,
+                spent: false,
+            });
         }
         Ok(())
     }
@@ -372,40 +423,51 @@ impl CsvScan {
 
 impl Window {
     fn has_landed(&self) -> bool {
-        self.landed == self.len
+        matches!(self.bytes, Bytes::Landed(_))
     }
 
-    fn bytes(&self) -> WcolResult<&[u8]> {
-        Ok(self.buffer.as_deref().ok_or("CSV: a lent buffer")?)
+    fn landed(&self) -> WcolResult<&Landed> {
+        match &self.bytes {
+            Bytes::Landed(landed) => Ok(landed),
+            Bytes::Lent | Bytes::Filling { .. } => Err("CSV: a window not read yet".into()),
+        }
+    }
+
+    fn landed_mut(&mut self) -> WcolResult<&mut Landed> {
+        match &mut self.bytes {
+            Bytes::Landed(landed) => Ok(landed),
+            Bytes::Lent | Bytes::Filling { .. } => Err("CSV: a window not read yet".into()),
+        }
     }
 
     fn unparsed(&self) -> WcolResult<&[u8]> {
-        Ok(&self.bytes()?[self.parsed..self.len])
+        let landed = self.landed()?;
+        Ok(&landed.buf[landed.parsed..self.len])
     }
 
     fn unparsed_mut(&mut self) -> WcolResult<&mut [u8]> {
-        let buffer = self.buffer.as_mut().ok_or("CSV: a lent buffer")?;
-        Ok(&mut buffer[self.parsed..self.len])
+        let len = self.len;
+        let landed = self.landed_mut()?;
+        Ok(&mut landed.buf[landed.parsed..len])
     }
 
     /// Take the rest of the row this window ends in from the start of `next`.
     fn finish_row(&mut self, next: &mut Window, dialect: &Dialect) -> WcolResult<()> {
-        let (len, begun) = (self.len, self.len - self.parsed);
+        let (len, begun) = (self.len, self.unparsed()?.len());
         let most = next.len.min(ROW_BYTES);
         let mut copied = 0;
         while copied < most {
             let more = copied..(copied.max(FINISH_BYTES / 2) * 2).min(most);
-            let buffer = self.buffer.as_mut().ok_or("CSV: a lent buffer")?;
-            buffer[len + more.start..len + more.end].copy_from_slice(&next.bytes()?[more.clone()]);
+            self.landed_mut()?.buf[len + more.start..len + more.end]
+                .copy_from_slice(&next.landed()?.buf[more.clone()]);
             copied = more.end;
             self.len = len + copied;
             let row = find_rows(self.unparsed()?, dialect, &[], &mut Spans::new(0, 0), 1)
                 .map_err(|why| self.malformed(why, dialect))?;
             if row.bytes > begun {
-                self.len = self.parsed + row.bytes;
-                self.landed = self.len;
-                self.spent = false;
-                next.parsed = row.bytes - begun;
+                self.len = len - begun + row.bytes;
+                self.landed_mut()?.spent = false;
+                next.landed_mut()?.parsed = row.bytes - begun;
                 return Ok(());
             }
         }
@@ -418,7 +480,8 @@ impl Window {
 
     /// An error at byte `at` of the unparsed bytes.
     fn bad(&self, at: usize, what: impl std::fmt::Display) -> WcolError {
-        let place = self.start + (self.parsed + at) as u64;
+        let parsed = self.landed().map_or(0, |landed| landed.parsed);
+        let place = self.start + (parsed + at) as u64;
         let help = if self.alone { "" } else { ONE_SPLIT };
         let message = format!("CSV: byte {place} of the file: {what}{help}");
         WcolError::new(ErrorClass::BadInput, message)

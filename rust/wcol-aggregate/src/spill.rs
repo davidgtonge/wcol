@@ -750,6 +750,26 @@ pub(crate) fn check_parts(spills: &Spills, parts: Parts) {
     }
 }
 
+/// Only pairs split by group, and only those of one group, split by their own hash, fold on from
+/// one partition into the next.
+#[cfg(debug_assertions)]
+pub(crate) fn check_folds(parts: Parts, folds: Folds, pairs: bool) {
+    let by_key = match parts {
+        Parts::Unwritten(split) => matches!(split, Split::Keys { .. }),
+        Parts::Written(target) => matches!(target, Target::Keys { .. }),
+    };
+    assert!(by_key || pairs, "groups split as pairs");
+    let whole = folds == Folds::WHOLE;
+    assert!(whole || (by_key && pairs), "whole groups that fold on");
+}
+
+/// Whether `parts` has partitions of a heavy group's pairs.
+#[cfg(debug_assertions)]
+pub(crate) fn parts_heavy(parts: Parts) -> bool {
+    let heavy = |target| matches!(target, Target::Groups { heavy: Some(_), .. });
+    matches!(parts, Parts::Written(target) if heavy(target))
+}
+
 /// The segments of each partition a step may have changed, the last two spills' at most, are in
 /// runs begun, and add up to no less than its newest; the kept blocks add up to what is counted,
 /// within what was granted for them.

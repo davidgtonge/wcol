@@ -338,12 +338,12 @@ mod tests {
     /// Shards of no rows have no row groups, and neither has the file they make.
     #[test]
     fn inputs_of_no_rows_make_a_file_of_none() {
-        use crate::program::PlanCursor;
+        use crate::program::Cursor;
         use crate::tasks::page_copy::program::{decode_page_copy, encode_page_copy};
         let mut program = program();
         program.row_groups.clear();
         let wire = encode_page_copy(&program).unwrap();
-        let decoded = decode_page_copy(&mut PlanCursor::new(&wire[6..])).unwrap();
+        let decoded = decode_page_copy(&mut Cursor::new(&wire[6..])).unwrap();
         let (file, asked) = run(&mut PageCopy::open(&decoded).unwrap(), |_| 0);
         assert!(asked.is_empty());
         let footer = &file[4..file.len() - 8];

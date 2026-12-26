@@ -602,23 +602,18 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
 /// `condition`, each BETWEEN that is a term of it as its two comparisons, which a join may test
 /// on either side. One in a value stays whole: its value copied for each comparison would double
 /// at each level of nesting, so the planner resolves it once.
-fn compared(mut condition: Expr<'_>) -> Expr<'_> {
-    visit_mut(&mut condition, &mut |term| {
-        *term = match std::mem::replace(term, Expr::Null) {
-            Expr::Between {
-                left,
-                low,
-                high,
-                negated,
-            } => {
-                *term = between(*left, *low, *high, negated);
-                return false;
-            }
-            other => other,
-        };
-        matches!(term, Expr::And(..) | Expr::Or(..))
-    });
-    condition
+fn compared(condition: Expr<'_>) -> Expr<'_> {
+    match condition {
+        Expr::And(left, right) => Expr::And(Box::new(compared(*left)), Box::new(compared(*right))),
+        Expr::Or(left, right) => Expr::Or(Box::new(compared(*left)), Box::new(compared(*right))),
+        Expr::Between {
+            left,
+            low,
+            high,
+            negated,
+        } => between(*left, *low, *high, negated),
+        other => other,
+    }
 }
 
 /// `left BETWEEN low AND high`, its two bounds, negated by [`negate`] for `NOT BETWEEN`.

@@ -93,41 +93,10 @@ fn window_column(
     sorted: &mut [usize],
     window: &Window,
 ) -> WcolResult<Values> {
-    let slot = |column: u32| {
-        (columns.iter().position(|col| col.id == column))
-            .ok_or_else(|| format!("window column {column} was not decoded"))
-    };
-    let key = |key: RowSortKey| Ok((slot(key.column)?, key));
-    let partition = (window.partition.iter())
-        .map(|&column| {
-            key(RowSortKey {
-                column,
-                order: KeyOrder::ASCENDING,
-            })
-        })
-        .collect::<WcolResult<Vec<_>>>()?;
-    let order = (window.order.iter())
-        .map(|order| key(RowSortKey::of(order)?))
-        .collect::<WcolResult<Vec<_>>>()?;
-    let read = |column: Option<u32>| match column {
-        Some(column) => Ok(Some(&columns[slot(column)?])),
-        None => WcolResult::Ok(None),
-    };
-    let (arg, default) = match window.function {
-        WindowFunction::Aggregate { column, .. } => (read(column)?, None),
-        WindowFunction::Shift {
-            column, default, ..
-        } => (read(Some(column))?, read(default)?),
-        WindowFunction::Pick { column, .. } => (read(Some(column))?, None),
-        WindowFunction::RowNumber | WindowFunction::Rank | WindowFunction::DenseRank => {
-            (None, None)
-        }
-    };
-    let mut values = Values::of(window.function, arg, sorted.len())?;
-    let keys = [&partition[..], &order[..]].concat();
+    let reads = Reads::of(columns, window)?;
+    let mut values = Values::of(window.function, reads.arg, sorted.len())?;
+    let keys = [&reads.partition[..], &reads.order[..]].concat();
     sorted.sort_by(|&a, &b| cmp_rows(columns, &keys, a, b));
-    let tied =
-        |keys: &[(usize, RowSortKey)], a: usize, b: usize| cmp_rows(columns, keys, a, b).is_eq();
     // Room for every row at once, where the sort's was: it never grows past it.
     let mut extremes = Extremes {
         places: VecDeque::with_capacity(match window.function {
@@ -144,24 +113,103 @@ fn window_column(
         let first = sorted[start];
         let end = start
             + (sorted[start..].iter())
-                .take_while(|&&at| tied(&partition, first, at))
+                .take_while(|&&at| reads.tied(&reads.partition, first, at))
                 .count();
+        extremes.clear(start);
+        reads.fill_partition(
+            window.function,
+            sorted,
+            start..end,
+            &mut extremes,
+            &mut values,
+        )?;
+        start = end;
+    }
+    Ok(values)
+}
+
+/// What a window reads of the rows' columns: its keys, each with its column's place, and its
+/// function's operands.
+struct Reads<'a> {
+    columns: &'a [PlainCol],
+    partition: Vec<(usize, RowSortKey)>,
+    order: Vec<(usize, RowSortKey)>,
+    arg: Option<&'a PlainCol>,
+    /// What a shift gives a row with none to read.
+    default: Option<&'a PlainCol>,
+}
+
+impl<'a> Reads<'a> {
+    fn of(columns: &'a [PlainCol], window: &Window) -> WcolResult<Self> {
+        let slot = |column: u32| {
+            (columns.iter().position(|col| col.id == column))
+                .ok_or_else(|| format!("window column {column} was not decoded"))
+        };
+        let key = |key: RowSortKey| Ok((slot(key.column)?, key));
+        let partition = (window.partition.iter())
+            .map(|&column| {
+                key(RowSortKey {
+                    column,
+                    order: KeyOrder::ASCENDING,
+                })
+            })
+            .collect::<WcolResult<Vec<_>>>()?;
+        let order = (window.order.iter())
+            .map(|order| key(RowSortKey::of(order)?))
+            .collect::<WcolResult<Vec<_>>>()?;
+        let read = |column: Option<u32>| match column {
+            Some(column) => Ok(Some(&columns[slot(column)?])),
+            None => WcolResult::Ok(None),
+        };
+        let (arg, default) = match window.function {
+            WindowFunction::Aggregate { column, .. } => (read(column)?, None),
+            WindowFunction::Shift {
+                column, default, ..
+            } => (read(Some(column))?, read(default)?),
+            WindowFunction::Pick { column, .. } => (read(Some(column))?, None),
+            WindowFunction::RowNumber | WindowFunction::Rank | WindowFunction::DenseRank => {
+                (None, None)
+            }
+        };
+        Ok(Self {
+            columns,
+            partition,
+            order,
+            arg,
+            default,
+        })
+    }
+
+    fn tied(&self, keys: &[(usize, RowSortKey)], a: usize, b: usize) -> bool {
+        cmp_rows(self.columns, keys, a, b).is_eq()
+    }
+
+    /// `function`'s value into `values` at each row of one partition: those at the places
+    /// `start..end` of `sorted`, the rows in the window's order.
+    fn fill_partition(
+        &self,
+        function: WindowFunction,
+        sorted: &[usize],
+        Range { start, end }: Range<usize>,
+        extremes: &mut Extremes,
+        values: &mut Values,
+    ) -> WcolResult<()> {
+        let (arg, default) = (self.arg, self.default);
         // The current row's peers are `peer_start..peer_end`, the `peers`th of them; the frame
         // holds the rows `taken`.
         let (mut peer_start, mut peer_end, mut peers) = (start, start, 0);
         let (mut taken, mut frame) = (start..start, Sum::default());
-        extremes.clear(start);
         for k in start..end {
             if k == peer_end {
                 (peer_start, peers) = (k, peers + 1);
                 peer_end = k
                     + 1
                     + (sorted[k + 1..end].iter())
-                        .take_while(|&&at| tied(&order, sorted[k], at))
+                        .take_while(|&&at| self.tied(&self.order, sorted[k], at))
                         .count();
             }
             let at = sorted[k];
-            match window.function {
+            match function {
                 WindowFunction::RowNumber => values.set_int(at, k - start + 1),
                 WindowFunction::Rank => values.set_int(at, peer_start - start + 1),
                 WindowFunction::DenseRank => values.set_int(at, peers),
@@ -210,9 +258,8 @@ fn window_column(
                 }
             }
         }
-        start = end;
+        Ok(())
     }
-    Ok(values)
 }
 
 /// The places in the window's order of the rows in the frame of the row at `k`, whose

@@ -90,6 +90,10 @@ impl PoolPorts {
         if input_ports == 0 && output_ports == 0 {
             return Err(WcolError::from("stream pool needs at least one port"));
         }
+        // A task's frame never fits a slot of no bytes: it would wait for room for ever.
+        if output_ports > 0 && self.slots.output == 0 {
+            return Err(WcolError::from("stream pool output slots hold no bytes"));
+        }
         Ok(())
     }
 }
@@ -214,7 +218,7 @@ impl StreamPoolSession {
         let Some(out) = self.outputs.get(port as usize) else {
             return 0;
         };
-        if out.full {
+        if out.is_published() {
             return 0;
         }
         u32::from(self.driver.is_finished())
@@ -305,8 +309,7 @@ impl StreamPoolSession {
             let Some(out) = self.outputs.get_mut(port) else {
                 continue;
             };
-            out.publish();
-            if out.full || out.buf.is_none() {
+            if out.publish() {
                 self.changed |= 1 << port;
             }
         }

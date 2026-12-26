@@ -1,5 +1,5 @@
 /** Run one node program on the stream-pool engine, and stream its bytes back over RPC. */
-import { errorReceipt } from "../../../src/runtime/error-class.ts";
+import { errorReceipt, WcolError } from "../../../src/runtime/error-class.ts";
 import { HttpRangeSource } from "../../../src/runtime/host/ports/http-range.ts";
 import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
 import { runStreamPool } from "../../../src/runtime/host/run-stream-pool.ts";
@@ -31,8 +31,8 @@ export function eventLoopYield(): Promise<void> {
 
 export function r2Bucket(env: R2Env, name: string) {
   const binding = parseR2BindingName(name);
-  if (!binding) throw new Error(`unknown bucket ${name}`);
-  if (!env.OUTPUT) throw new Error(`R2 binding ${binding} is missing`);
+  if (!binding) throw new WcolError("bad_input", `unknown bucket ${name}`);
+  if (!env.OUTPUT) throw new WcolError("bug", `R2 binding ${binding} is missing`);
   return env.OUTPUT;
 }
 
@@ -44,7 +44,7 @@ export function sourceBucket(env: R2Env, name: string): R2OutputBucket {
   if (parseR2BindingName(name)) return r2Bucket(env, name);
   const binding = `R2_${name.toUpperCase()}`;
   const bucket = (env as Readonly<Record<string, unknown>>)[binding];
-  if (!/^[a-z0-9_]+$/.test(name) || !bucket) throw new Error(`unknown bucket ${name}`);
+  if (!/^[a-z0-9_]+$/.test(name) || !bucket) throw new WcolError("bad_input", `unknown bucket ${name}`);
   return bucket as R2OutputBucket;
 }
 
@@ -55,7 +55,7 @@ type SourceReader = {
 /** Ask the job's coordinator for a scan's next unit of work. */
 export function nextUnitFromCoordinator(env: GraphTaskEnv, jobId: string, attempt: number, taskId: number): Promise<number | null> {
   const coordinators = env.WCOL_COORDINATOR;
-  if (!coordinators) throw new Error("scan work queues need the WCOL_COORDINATOR binding");
+  if (!coordinators) throw new WcolError("bug", "scan work queues need the WCOL_COORDINATOR binding");
   const coordinator = coordinators.get(coordinators.idFromName(jobId)) as unknown as {
     nextUnit(params: { jobId: string; attempt: number; taskId: number }): Promise<number | null>;
   };
@@ -66,7 +66,7 @@ export function sourceReader(env: GraphTaskEnv, source: GraphJobSource, etag: st
   if ("url" in source) {
     return new HttpRangeSource(source.url, { etag: etag || null });
   }
-  if (!validateObjectKey(source.key)) throw new Error("object key rejected");
+  if (!validateObjectKey(source.key)) throw new WcolError("bad_input", "object key rejected");
   const bucket = sourceBucket(env, source.bucket);
   return new R2RangeSource(bucket, source.key, etag || undefined);
 }
@@ -176,7 +176,7 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
   const readSource = claimingReadAt(
     async (source, offset, length) => {
       const reader = readers[source];
-      if (!reader) throw new Error(`ReadAt source ${source} out of range (${readers.length} sources)`);
+      if (!reader) throw new WcolError("bug", `ReadAt source ${source} out of range (${readers.length} sources)`);
       return reader.read(Number(offset), length);
     },
     () => nextUnitFromCoordinator(env, params.jobId, params.executionAttempt, params.taskId),
@@ -232,7 +232,7 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
           const done = (): void => {
             writeWaitMs += performance.now() - wait;
             if (params.failTaskId === params.taskId && chunks() >= 1) {
-              throw new Error("injected mid-stream task failure");
+              throw new WcolError("retryable", "injected mid-stream task failure");
             }
           };
           if (wrote && typeof wrote.then === "function") return wrote.then(done);
@@ -299,6 +299,6 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
 export function outputBucketFor(env: GraphTaskEnv, bindingName: string): R2OutputBucket {
   // The coordinator names it (`sinkTarget`): `output`, or the bucket of a table appended to.
   if (bindingName) return sourceBucket(env, bindingName);
-  if (!env.OUTPUT) throw new Error("R2 output binding is missing");
+  if (!env.OUTPUT) throw new WcolError("bug", "R2 output binding is missing");
   return env.OUTPUT;
 }

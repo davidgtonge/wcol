@@ -1,5 +1,5 @@
 use super::*;
-use wcol_data::catalog::Logical;
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_parquet::ParquetSinkColumn;
 
 /// A sink holding one Parquet file of ten rows in row groups of four.
@@ -7,7 +7,7 @@ fn ended_file() -> RowSink {
     let column = ParquetSinkColumn {
         name: "v".into(),
         optional: false,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
         field_id: None,
@@ -70,7 +70,7 @@ fn a_row_no_frame_holds_keeps_its_class() {
 
 #[test]
 fn a_partition_column_wcol_cannot_split_on_is_refused() {
-    let column = |name: &str, physical: i32| ParquetSinkColumn {
+    let column = |name: &str, physical: PhysicalType| ParquetSinkColumn {
         name: name.into(),
         optional: false,
         physical,
@@ -79,7 +79,10 @@ fn a_partition_column_wcol_cannot_split_on_is_refused() {
         field_id: None,
     };
     // `p` is a DOUBLE, `v` an INT64.
-    let columns = vec![column("p", 5), column("v", 2)];
+    let columns = vec![
+        column("p", PhysicalType::Double),
+        column("v", PhysicalType::Int64),
+    ];
     let file =
         PartitionedParquetEncode::open(columns, &[0, 1], &[0], config(ExportFormat::plain(4)))
             .unwrap();
@@ -113,7 +116,7 @@ fn a_parquet_sink_keeps_the_writers_class() {
         columns: vec![ExportColumn {
             name: "n".into(),
             optional: false,
-            physical: 2,
+            physical: PhysicalType::Int64,
             type_length: 0,
             logical: Logical::None,
             field_id: Some(1),
@@ -148,7 +151,7 @@ fn a_hash_split_sends_each_key_to_one_partition() {
     let catalog = vec![CatalogColumn {
         name: "k".into(),
         kind: ColumnKind::Number,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
         max_def: 1,

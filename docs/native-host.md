@@ -151,7 +151,7 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
   (`wcol-aggregate/src/combine.rs`).
 - **The execution graph** (`wcol-plan/src/plan/execution_graph`):
   - tasks carry a `SlotId`;
-  - edges carry a transport (`InProcess`, `DoRpcWcs`, `DoFetchWcs`, `Colocated`, and
+  - edges carry a transport (`InProcess`, `DoRpcWcs`, `Colocated`, and
     `Thread` since stage 3) and a partition;
   - claiming scans carry `TaskWork { group, own_units }`.
   - In a hash graph, scans sit on worker slots, each reducer partition has its own slot, and
@@ -405,7 +405,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   | Single-threaded (`Order`) | its two buffers, whose ownership moves between the ports and the edge's queues | Implemented, tested |
   | Threaded (`Threads`) | the same, through two bounded queues (`sync_channel`, `try_send` and `try_recv` only) | Implemented, tested |
   | Reducer server (`alone`) | each process keeps one of the two buffers; a scan's stream arrives over HTTP into the buffer the reducer's input port gave back | Implemented, tested |
-  | Durable Objects | a bounded stream, over RPC (`DoRpcWcs`) or fetch (`DoFetchWcs`), from the producer's output slot into the consumer's input slot | Implemented (Workers) |
+  | Durable Objects | a bounded stream over RPC (`DoRpcWcs`), from the producer's output slot into the consumer's input slot | Implemented (Workers) |
 
   The reducer server runs its one task on the threaded executor, which takes its edges' events
   on one more thread and counts the ends that may still wake the task.
@@ -1091,7 +1091,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
      and `End`.
    - One size per edge, from the port budgets.
 5. **A transport of its own.** When planning for the native host, the planner gives cross-slot
-   edges `EdgeTransport::Thread`, chosen by planner config as `DoFetchWcs` is. So "every edge uses
+   edges `EdgeTransport::Thread`, chosen by planner config. So "every edge uses
    its declared transport" stays checkable. Same-slot edges stay `InProcess`.
 6. **I/O on a small pool of I/O threads.**
    - A place is reserved before a request is taken. A full submission queue parks the task;

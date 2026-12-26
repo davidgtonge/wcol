@@ -10,11 +10,12 @@ import { reducerStub, type ReducerRuntime } from "./session.ts";
 import { type GraphTaskEnv, type RunTaskHandle, type RunTaskOnNodeOptions } from "./types.ts";
 import { traceObjectKey } from "./records.ts";
 import { eventLoopYield, nextUnitFromCoordinator, sourceReader, streamed } from "./program.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 
 /** Partition id is the port. An array index is never a fallback. */
 export function destinationForPort<T extends { partition: number }>(destinations: readonly T[], port: number): T {
   const dest = destinations.find((item) => item.partition === port);
-  if (!dest) throw new Error(`hash scan missing destination ${port}`);
+  if (!dest) throw new WcolError("bug", `hash scan missing destination ${port}`);
   return dest;
 }
 
@@ -50,7 +51,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
   const { env, params, durableObjectId, waitUntil, hooks, timing } = options;
   const destinations = [...(params.hashDestinations ?? [])].sort((a, b) => a.partition - b.partition);
   if (destinations.length === 0) {
-    throw new Error("node runTask requires hash destinations");
+    throw new WcolError("bug", "node runTask requires hash destinations");
   }
   // Asked now so the answer is in hand when the scan reports; one fetch per isolate.
   const colo = coloOnce();
@@ -83,7 +84,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
   const runScan = async (write: (chunk: Uint8Array) => Promise<void>): Promise<void> => {
     const rpcAt = Date.now();
     if (params.trace) {
-      if (!env.OUTPUT) throw new Error("R2 output binding is missing for a dispatch trace");
+      if (!env.OUTPUT) throw new WcolError("bug", "R2 output binding is missing for a dispatch trace");
       const programSha256 = await sha256Hex(params.program);
       await env.OUTPUT.put(
         traceObjectKey(params.jobId, params.taskId),
@@ -114,7 +115,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
         readAt: claimingReadAt(
           async (source, offset, length) => {
             const reader = readers[source];
-            if (!reader) throw new Error(`ReadAt source ${source} out of range`);
+            if (!reader) throw new WcolError("bug", `ReadAt source ${source} out of range`);
             return reader.read(Number(offset), length);
           },
           async () => {

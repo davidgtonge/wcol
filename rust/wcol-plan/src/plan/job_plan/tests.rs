@@ -1,6 +1,7 @@
 use super::*;
 use crate::plan::job::parse_hints;
 use wcol_data::error::ErrorClass;
+use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 
 pub(super) fn hint(config: &mut PhysicalPlannerConfig, body: &str) -> WcolResult<()> {
     let hints = parse_hints(&serde_json::from_str(body).unwrap())?;
@@ -78,6 +79,7 @@ fn a_mistyped_hint_is_refused_by_name() {
         ("hashReducers", r#""8""#),
         ("hashReducers", "4294967304"),
         ("memoryBytes", "-1"),
+        ("fingerprintRows", r#""all""#),
     ] {
         let error = hinted(&format!(r#"{{"{field}":{value}}}"#)).unwrap_err();
         assert_eq!(error.class(), ErrorClass::BadInput, "{field}: {value}");
@@ -125,6 +127,19 @@ fn a_hosts_memory_sizes_the_plan_to_it() {
     assert_eq!(config(r#"{"memoryBytes":0}"#), unbounded);
 }
 
+#[test]
+fn a_job_says_how_few_rows_a_fingerprint_query_may_read() {
+    use crate::plan::physical_plan::FINGERPRINT_ROWS;
+    let fewest = |body: &str| {
+        let mut config = PhysicalPlannerConfig::default();
+        hint(&mut config, body).unwrap();
+        config.fingerprint_rows
+    };
+    assert_eq!(fewest(r#"{"sql":"SELECT 1"}"#), FINGERPRINT_ROWS);
+    assert_eq!(fewest(r#"{"fingerprintRows":0}"#), FINGERPRINT_ROWS);
+    assert_eq!(fewest(r#"{"fingerprintRows":1}"#), 1);
+}
+
 /// SQL that does not parse is refused where it stops, whether the job is planned or its
 /// answer typed.
 #[cfg(feature = "native")]
@@ -157,32 +172,55 @@ fn typing_an_answer_refuses_sql_that_does_not_parse_as_planning_does() {
     assert_eq!(Some(typed), plan_rows(&host, &[]).err());
 }
 
-#[test]
-fn a_json_root_caps_its_fetch() {
-    let capped = |mut steps: Vec<CoordinatorStep>| {
-        cap_steps(&mut steps, 11);
-        steps
+/// The fetches of the limits `plan`'s root runs.
+fn root_fetches(plan: &JobPlan) -> Vec<Option<u64>> {
+    let (JobPlan::Json { exec, .. } | JobPlan::StepJson { exec, .. }) = plan else {
+        panic!("not a JSON job's graph");
     };
-    let limited = capped(vec![CoordinatorStep::Limit {
-        skip: 3,
-        fetch: Some(100),
-    }]);
-    assert_eq!(
-        limited,
-        vec![CoordinatorStep::Limit {
-            skip: 3,
-            fetch: Some(11)
-        }]
+    let ExecutionPlan::Graph {
+        tasks,
+        root_task_id,
+        ..
+    } = exec
+    else {
+        panic!("a footer answer");
+    };
+    let root = tasks.iter().find(|task| task.id == *root_task_id).unwrap();
+    let crate::plan::execution_graph::TaskProgram::Finaliser(root) = &root.program else {
+        panic!("the root is no finaliser");
+    };
+    let fetch = |step: &CoordinatorStep| match step {
+        CoordinatorStep::Limit { fetch, .. } => Some(*fetch),
+        _ => None,
+    };
+    root.steps.iter().filter_map(fetch).collect()
+}
+
+/// A capped answer's root fetches one row past the cap; a subquery's step, whose rows are not
+/// the answer's, fetches every value its list may hold.
+#[test]
+fn a_row_cap_bounds_the_answers_root_and_no_subquerys() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/features/tiny.parquet");
+    let footer = Arc::new(wcol_parquet::open_plan(&path).unwrap().1);
+    let plan = |sql: &str, cap: u32| {
+        let body = format!(
+            r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":{sql:?},"output":{{"format":"json","rowCap":{cap}}}}}"#
+        );
+        let job = job_sources(&body).unwrap().0;
+        plan_job(&job, std::slice::from_ref(&footer), 2, 1024, None, None).unwrap()
+    };
+    assert_eq!(root_fetches(&plan("SELECT n FROM t", 2)), [Some(3)]);
+    assert_eq!(root_fetches(&plan("SELECT n FROM t LIMIT 2", 5)), [Some(2)]);
+    assert_eq!(root_fetches(&plan("SELECT n FROM t LIMIT 9", 5)), [Some(6)]);
+    assert_eq!(root_fetches(&plan("SELECT n FROM t", 0)), []);
+    let grouped = "SELECT g, COUNT(*) FROM t GROUP BY g";
+    assert_eq!(root_fetches(&plan(grouped, 1)), [Some(2)]);
+    let listed = plan(
+        "SELECT n FROM t WHERE n IN (SELECT n FROM t WHERE n > 0)",
+        2,
     );
-    let unlimited = capped(vec![CoordinatorStep::Project(vec![1, 0])]);
-    assert_eq!(
-        unlimited,
-        vec![
-            CoordinatorStep::Project(vec![1, 0]),
-            CoordinatorStep::Limit {
-                skip: 0,
-                fetch: Some(11)
-            }
-        ]
-    );
+    assert!(matches!(listed, JobPlan::StepJson { .. }));
+    let fetches = root_fetches(&listed);
+    assert!(!fetches.is_empty() && fetches.iter().all(|&fetch| fetch > Some(3)));
 }

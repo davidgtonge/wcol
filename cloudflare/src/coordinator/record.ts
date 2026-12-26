@@ -6,7 +6,7 @@ import type { GraphJobSource, GraphTaskEnv } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import type { ObjectWasm } from "../wasm.ts";
 import type { Liveness } from "./renewal.ts";
-import type { ErrorClass } from "../../../src/runtime/error-class.ts";
+import { messageOf, WcolError, type ErrorClass } from "../../../src/runtime/error-class.ts";
 
 /** Durable Object values stay small. Payloads move on the WCS stream, not in storage. */
 export const MAX_DO_VALUE_BYTES = 64 * 1024;
@@ -25,7 +25,7 @@ export function encodedValueBytes(value: unknown): number {
 export function assertDoValue(key: string, value: unknown): void {
   const bytes = encodedValueBytes(value);
   if (bytes > MAX_DO_VALUE_BYTES) {
-    throw new Error(`durable object value ${key} is ${bytes} bytes; limit is ${MAX_DO_VALUE_BYTES}`);
+    throw new WcolError("bug", `durable object value ${key} is ${bytes} bytes; limit is ${MAX_DO_VALUE_BYTES}`);
   }
 }
 
@@ -225,7 +225,7 @@ export function readJobRecord(value: unknown): GraphJobRecord | undefined {
 
 export function requireJobRecord(value: unknown): GraphJobRecord {
   const record = readJobRecord(value);
-  if (!record) throw new Error("job ledger row is missing or invalid");
+  if (!record) throw new WcolError("bug", "job ledger row is missing or invalid");
   return record;
 }
 
@@ -286,8 +286,27 @@ export const modelKey = (name: string) => `_models/${name}/model.json`;
 /** A Parquet manifest's parts: the objects its pointer names, once published. */
 export type ManifestPart = { objectKey: string; bytes: number };
 
+/** `text` as a JSON object, or undefined where it is anything else. */
+export function jsonObject(text: string): Record<string, unknown> | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+}
+
+const isManifestPart = (part: unknown): part is ManifestPart => {
+  const { objectKey, bytes } = (part ?? {}) as Partial<ManifestPart>;
+  return typeof objectKey === "string" && typeof bytes === "number";
+};
+
+/** Storage boundary: the parts of a manifest WCOL staged. One that names them otherwise is not what it wrote. */
 export function manifestParts(manifest: string): ManifestPart[] {
-  return (JSON.parse(manifest) as { parts: ManifestPart[] }).parts;
+  const parts = jsonObject(manifest)?.parts;
+  if (!Array.isArray(parts) || !parts.every(isManifestPart)) throw new WcolError("bug", "a staged manifest does not name its parts");
+  return parts;
 }
 
 export function pointerKey(prefix: string): string {
@@ -295,7 +314,7 @@ export function pointerKey(prefix: string): string {
 }
 
 export function errorMessage(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error)).slice(0, 500);
+  return messageOf(error).slice(0, 500);
 }
 
 export function toTaskSource(location: JobSourceLocation): GraphJobSource {
@@ -321,6 +340,22 @@ export type DurableTaskRow = {
 export type CommittedObject = { taskId: number; objectKey: string; bytes: number; rows?: number; partitionValues: string[] };
 
 export const outputsKey = (jobId: string, attempt: number) => `_jobs/${jobId}/a${attempt}/outputs.json`;
+
+/** Storage boundary: the list an attempt wrote at `outputsKey`. Optional fields stay as stored. */
+export function committedObjects(list: string): CommittedObject[] {
+  let objects: unknown;
+  try {
+    objects = JSON.parse(list);
+  } catch {
+    objects = undefined;
+  }
+  const isCommitted = (object: unknown): object is CommittedObject => {
+    const { taskId, objectKey, bytes, partitionValues } = (object ?? {}) as Partial<CommittedObject>;
+    return typeof taskId === "number" && typeof objectKey === "string" && typeof bytes === "number" && Array.isArray(partitionValues);
+  };
+  if (!Array.isArray(objects) || !objects.every(isCommitted)) throw new WcolError("bug", "an attempt's list of outputs does not name its objects");
+  return objects;
+}
 
 export function readDurableRow(row: unknown): DurableTaskRow | null {
   const durable = row as Partial<DurableTaskRow> | undefined;

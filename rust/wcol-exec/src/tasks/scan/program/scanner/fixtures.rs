@@ -2,7 +2,7 @@
 //! columns, two row groups read in the order 5, 3.
 
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
-use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
 
 const SNAPPY: i32 = 1;
 
@@ -18,9 +18,9 @@ pub fn catalog() -> Vec<CatalogColumn> {
         null_free: false,
     };
     vec![
-        column("id", ColumnKind::Number, 2, 0),
-        column("score", ColumnKind::Number, 5, 1),
-        column("url", ColumnKind::Text, 6, 1),
+        column("id", ColumnKind::Number, PhysicalType::Int64, 0),
+        column("score", ColumnKind::Number, PhysicalType::Double, 1),
+        column("url", ColumnKind::Text, PhysicalType::ByteArray, 1),
     ]
 }
 

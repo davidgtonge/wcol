@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createLimiter } from "../src/runtime/concurrency.ts";
+import { createLimiter, deferred } from "../src/runtime/concurrency.ts";
 
 describe("createLimiter", () => {
   it("never runs more than max at once and starts waiters in arrival order", async () => {
@@ -37,6 +37,19 @@ describe("createLimiter", () => {
   });
 
   it("rejects a non-positive limit", () => {
-    assert.throws(() => createLimiter(0), RangeError);
+    assert.throws(() => createLimiter(0), { errorClass: "bug", message: "concurrency limit must be a positive integer (got 0)" });
+  });
+});
+
+describe("deferred", () => {
+  it("settles from outside, and a rejection nobody awaits is not unhandled", async () => {
+    const answer = deferred<number>();
+    answer.resolve(7);
+    assert.equal(await answer.promise, 7);
+    const failed = deferred();
+    failed.reject(new Error("lost"));
+    // An unhandled rejection would fail this test's process once the loop turns.
+    await new Promise((resolve) => setImmediate(resolve));
+    await assert.rejects(failed.promise, /lost/);
   });
 });

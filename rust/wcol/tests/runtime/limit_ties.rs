@@ -28,7 +28,7 @@ mod jobs;
 use duckdb::duckdb_answers;
 use jobs::{
     capped_json_body, executors, fixture_path, hits_subset_path, job, json_job, json_rows,
-    native_answer,
+    last_json_job, native_answer,
 };
 use wcol::run_native::{run_native, Executor, Order, Source};
 use wcol_aggregate::Cut;
@@ -119,8 +119,19 @@ const RANKED: [(&str, &str); 6] = [
     ),
 ];
 
+/// A text key's most counted groups, which a job that reads enough rows picks by the text's
+/// fingerprint ([`BY_FINGERPRINT`]): 'top' has five rows, 'x' four and the next `v` three, so
+/// the cut falls between no tied groups.
+const TOP: [(&str, &str); 1] = [(
+    "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY c DESC LIMIT 2",
+    "SELECT v, COUNT(*) AS c FROM t GROUP BY v ORDER BY c DESC, 1, 2 LIMIT 2",
+)];
+
 /// Two reducers whose group target is the least, so that each spills.
 const SPILLED: &str = r#","hashReducers":2,"groupSpill":true,"targetGroupBytes":2048"#;
+
+/// A job whose few rows are enough for it to group a text key by its fingerprint.
+const BY_FINGERPRINT: &str = r#","fingerprintRows":1"#;
 
 /// How many of `plan`'s tasks run `program`.
 fn tasks(plan: &JobPlan, program: fn(&TaskProgram) -> bool) -> usize {
@@ -144,8 +155,8 @@ fn check(golden: &str, queries: &[(&str, &str)], plans: &[(u32, &str)]) {
     for ((sql, _), expected) in queries.iter().zip(&answers) {
         let expected = json_rows(expected, false);
         for &(nodes, hints) in plans {
-            let plan = json_job(&file, sql, nodes, hints);
             for executor in executors() {
+                let plan = last_json_job(&file, sql, nodes, hints, executor);
                 let rows = json_rows(&native_answer(&file, &plan, executor), false);
                 assert_eq!(rows, expected, "{sql} on {nodes}{hints}, {executor:?}");
             }
@@ -218,6 +229,43 @@ fn a_ranked_count_keeps_the_same_tied_groups_resident_or_spilled() {
         }
     }
     check("limit_ties_ranked", &RANKED, &[(3, resident), (3, SPILLED)]);
+}
+
+/// A text key's few most counted groups are picked by the text's fingerprint, resident or
+/// spilled, and their text is read back by row id, in a graph with no reducer. Where the cut
+/// falls between tied groups (`RANKED`'s counts of `v`), the job's last graph is its one graph
+/// instead, whose reducers rank by the text. A job that reads as few rows as these runs as
+/// its one graph unless it says otherwise.
+#[test]
+fn a_text_keys_most_counted_groups_are_picked_by_fingerprint() {
+    let file = std::fs::read(fixture_path(TIES)).unwrap();
+    let one_graph = json_job(&file, TOP[0].0, 3, "");
+    assert!(matches!(one_graph, JobPlan::Json { .. }));
+    let resident = format!(r#","hashReducers":2{BY_FINGERPRINT}"#);
+    let spilled = format!("{SPILLED}{BY_FINGERPRINT}");
+    let (resident, spilled) = (resident.as_str(), spilled.as_str());
+    let spills = |hints| {
+        let JobPlan::StepJson { exec, .. } = json_job(&file, TOP[0].0, 3, hints) else {
+            panic!("its groups are not picked by fingerprint");
+        };
+        let tiers = Executor::from(Order::Tiers);
+        let run = run_native(&exec, &[Source::Memory(&file)], tiers, u64::MAX, |_| {
+            Vec::new()
+        });
+        run.unwrap().spilled_bytes > 0
+    };
+    assert_eq!([spills(resident), spills(spilled)], [false, true]);
+    let reducers = |sql| {
+        let first = json_job(&file, sql, 3, spilled);
+        assert!(matches!(first, JobPlan::StepJson { .. }), "{sql}");
+        let last = last_json_job(&file, sql, 3, spilled, Order::Tiers);
+        tasks(&last, |p| matches!(p, TaskProgram::Reducer(_)))
+    };
+    assert_eq!(reducers(TOP[0].0), 0);
+    assert_eq!(reducers(RANKED[1].0), 2);
+    let plans = [(1, BY_FINGERPRINT), (3, resident), (3, spilled)];
+    check("limit_ties_top", &TOP, &plans);
+    check("limit_ties_ranked", &[RANKED[1], RANKED[5]], &plans[1..]);
 }
 
 /// A LIMIT with no ORDER BY may keep any of the groups: each reducer, holding its groups whole,
@@ -354,10 +402,15 @@ fn a_late_read_picks_by_the_querys_own_keys_then_row_id() {
     let objects = [("hits", &footer)];
     let config = PhysicalPlannerConfig::for_coordinator(32);
     let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
-    let (_, plan, columns) =
-        plan_late_pick(&plan_sql(q23, &footer).unwrap(), &objects, 32_768, &config)
-            .unwrap()
-            .expect("Q23 is read late");
+    let (_, plan, columns) = plan_late_pick(
+        &plan_sql(q23, &footer).unwrap(),
+        &objects,
+        0,
+        32_768,
+        &config,
+    )
+    .unwrap()
+    .expect("Q23 is read late");
     let column = |name: &str| {
         footer
             .leaves

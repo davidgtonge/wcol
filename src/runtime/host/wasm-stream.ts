@@ -4,6 +4,7 @@
  */
 
 import type { SpillIo } from "./spill-r2-pool-driver.ts";
+import { WcolError } from "../error-class.ts";
 
 /** Exports of every WCOL module: memory, allocator, last error and the stream pool. */
 export interface PoolWasm {
@@ -156,12 +157,12 @@ function missingFunctions(exports: WebAssembly.Exports, names: readonly string[]
  */
 export function streamWasmExports(instance: WebAssembly.Instance): WcolStreamWasm {
   const exports = instance.exports;
-  if (!(exports.memory instanceof WebAssembly.Memory)) throw new Error("stream wasm missing memory export");
+  if (!(exports.memory instanceof WebAssembly.Memory)) throw new WcolError("bug", "stream wasm missing memory export");
   const missingPool = missingFunctions(exports, POOL_EXPORTS);
-  if (missingPool.length > 0) throw new Error(`stream wasm missing exports: ${missingPool.join(", ")}`);
+  if (missingPool.length > 0) throw new WcolError("bug", `stream wasm missing exports: ${missingPool.join(", ")}`);
   const missingCoordinator = missingFunctions(exports, COORDINATOR_EXPORTS);
   if (missingCoordinator.length > 0 && missingCoordinator.length < COORDINATOR_EXPORTS.length) {
-    throw new Error(`coordinator wasm missing exports: ${missingCoordinator.join(", ")}`);
+    throw new WcolError("bug", `coordinator wasm missing exports: ${missingCoordinator.join(", ")}`);
   }
   return exports as unknown as WcolStreamWasm;
 }
@@ -169,7 +170,7 @@ export function streamWasmExports(instance: WebAssembly.Instance): WcolStreamWas
 /** The coordinator module, or an error naming `what` needed it. */
 export function plannerWasm(wasm: WcolStreamWasm, what: string): PlannerWasm {
   // `streamWasmExports` checked the planner exports are all present or all absent.
-  if (typeof wasm.wcol_plan_job !== "function") throw new Error(`${what} needs the coordinator Wasm`);
+  if (typeof wasm.wcol_plan_job !== "function") throw new WcolError("bug", `${what} needs the coordinator Wasm`);
   return wasm as PlannerWasm;
 }
 

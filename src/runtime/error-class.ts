@@ -6,13 +6,18 @@
  */
 export type ErrorClass = "refused" | "bad_input" | "retryable" | "bug";
 
-/** A failure WCOL classed where it started. */
+/**
+ * A failure WCOL classed where it started. Every error WCOL itself throws is one
+ * (`tests/architecture.test.ts` keeps a plain `Error` out of shipped code), so a failure with
+ * no class is never WCOL's own: see `classOf`.
+ */
 export class WcolError extends Error {
   constructor(
     readonly errorClass: ErrorClass,
     message: string,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
   }
 }
 
@@ -40,10 +45,12 @@ export function errorClassOfCode(code: number): ErrorClass {
 }
 
 /**
- * A failure's class. One WCOL did not class came from the platform (an RPC, storage, an
- * isolate that went away), which another attempt may not meet. Read as a property: a Durable
- * Object RPC that throws a `WcolError` hands its caller a plain `Error` with the same
- * properties (the Workers' `enhanced_error_serialization` flag; without it, the message alone).
+ * A failure's class. WCOL classes every error it throws, so one with no class came from the
+ * platform (an RPC, storage, an isolate that went away), which another attempt may not meet:
+ * unlike Rust's bare message, which only WCOL's own code can make and so is a bug. Read as a
+ * property: a Durable Object RPC that throws a `WcolError` hands its caller a plain `Error` with
+ * the same properties (the Workers' `enhanced_error_serialization` flag; without it, the message
+ * alone).
  */
 export function classOf(error: unknown): ErrorClass {
   const errorClass = error instanceof Error && "errorClass" in error ? error.errorClass : undefined;
@@ -52,9 +59,36 @@ export function classOf(error: unknown): ErrorClass {
 
 const CLASSES: ReadonlySet<unknown> = new Set<ErrorClass>(["refused", "bad_input", "retryable", "bug"]);
 
+/** The HTTP status that answers a failure of `errorClass`, as the reducer server's `edge_failure_code` does. */
+export function httpStatusOf(errorClass: ErrorClass): 400 | 422 | 503 | 500 {
+  switch (errorClass) {
+    case "bad_input":
+      return 400;
+    case "refused":
+      return 422;
+    case "retryable":
+      return 503;
+    case "bug":
+      return 500;
+  }
+}
+
+/**
+ * The class of a server's answer of `status` that is no success: one that says to wait, or that
+ * the server failed, another attempt may not meet; any other is the request's or the file's.
+ */
+export function classOfStatus(status: number): "retryable" | "bad_input" {
+  return status === 408 || status === 425 || status === 429 || status >= 500 ? "retryable" : "bad_input";
+}
+
 /** Whether `value`, read from storage or a receipt, names a class. */
 export function isErrorClass(value: unknown): value is ErrorClass {
   return CLASSES.has(value);
+}
+
+/** What a thrown value says: an error's message, or the value as text. */
+export function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /**
@@ -64,7 +98,7 @@ export function isErrorClass(value: unknown): value is ErrorClass {
 export type ErrorReceipt = { error: string; errorClass: ErrorClass };
 
 export function errorReceipt(error: unknown): ErrorReceipt {
-  return { error: error instanceof Error ? error.message : String(error), errorClass: classOf(error) };
+  return { error: messageOf(error), errorClass: classOf(error) };
 }
 
 /** The failure a receipt reports, if it reports one. */

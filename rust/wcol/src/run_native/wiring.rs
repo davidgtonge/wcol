@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 
 use wcol_exec::transport::port_budget::{port_bytes, Slots, EDGE_BYTES, OUTPUT_SLOTS};
-use wcol_plan::plan::execution_graph::{EdgeTransport, ExecutionEdge, ExecutionTask, WHOLE_STREAM};
+use wcol_plan::plan::execution_graph::{EdgeStream, EdgeTransport, ExecutionEdge, ExecutionTask};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TaskPorts {
@@ -66,17 +66,16 @@ pub(super) fn wire(tasks: &[ExecutionTask], edges: &[ExecutionEdge]) -> Result<W
         }
         match edge.transport {
             EdgeTransport::Thread | EdgeTransport::InProcess | EdgeTransport::Colocated => {}
-            EdgeTransport::DoRpcWcs | EdgeTransport::DoFetchWcs => {
+            EdgeTransport::DoRpcWcs => {
                 return Err(format!(
                     "edge {} to {} is planned for Workers ({:?}): plan the job for the native host",
                     edge.from, edge.to, edge.transport
                 ))
             }
         }
-        let output = if edge.partition == WHOLE_STREAM {
-            0
-        } else {
-            edge.partition
+        let output = match edge.stream {
+            EdgeStream::Whole => 0,
+            EdgeStream::Partition(partition) => partition,
         };
         wires.push(Wire {
             from,
@@ -130,7 +129,7 @@ fn output_ports(
         let kinds: Vec<bool> = edges
             .iter()
             .filter(|edge| edge.from == task.id)
-            .map(|edge| edge.partition == WHOLE_STREAM)
+            .map(|edge| edge.stream == EdgeStream::Whole)
             .collect();
         if kinds.iter().any(|whole| *whole) && kinds.iter().any(|whole| !*whole) {
             return Err(format!(

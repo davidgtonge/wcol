@@ -11,11 +11,11 @@ use crate::plan::subquery::Sources;
 use crate::plan::table_files::TableFile;
 use std::sync::Arc;
 use wcol_data::catalog::Logical;
+use wcol_data::catalog::PhysicalType;
 use wcol_data::error::WcolResult;
 #[cfg(feature = "csv")]
 use wcol_exec::tasks::scan::csv::values::Kind;
 use wcol_parquet::footer_plan::Leaf;
-use wcol_parquet::physical_type::{INT32, INT64};
 use wcol_parquet::Plan;
 
 /// Planner ids of a table's `objects`, in its order. One object keeps the table's name.
@@ -96,8 +96,8 @@ fn typed_footer(footer: &Arc<Plan>, types: &[(String, Logical)]) -> WcolResult<A
     for (name, logical) in types {
         let leaf = leaf_to_type(&mut typed.leaves, name)?;
         let physical = match logical {
-            Logical::Date => Some(INT32),
-            Logical::Timestamp { .. } => Some(INT64),
+            Logical::Date => Some(PhysicalType::Int32),
+            Logical::Timestamp { .. } => Some(PhysicalType::Int64),
             _ => None,
         };
         if Some(leaf.physical) != physical

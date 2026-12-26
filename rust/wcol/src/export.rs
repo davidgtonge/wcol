@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::job::{ExportTo, Job, JobRequest, PlannerHints};
@@ -85,16 +86,62 @@ pub fn parquet_job(
     }
 }
 
+/// How far an export is, shared with a thread that may end the process before the export is
+/// whole. One lock is held both as the export gets its target's name and as it is said to be
+/// ending, so a folder that such a thread removes is never one that gets the name meanwhile:
+/// Windows renames no folder that has a file open, and there the thread removes it in place.
+#[derive(Clone, Default)]
+pub struct Progress(Arc<Mutex<Stage>>);
+
+#[derive(Default)]
+enum Stage {
+    #[default]
+    NotBegun,
+    /// Its hidden folder is there.
+    Unfinished(PathBuf),
+    /// A thread is ending the process: no export begins, and none gets its name.
+    Ending,
+}
+
+impl Progress {
+    fn stage(&self) -> MutexGuard<'_, Stage> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Have it be ending: the hidden folder of an export that is unfinished, for the caller to
+    /// remove.
+    pub fn end(&self) -> Option<PathBuf> {
+        match std::mem::replace(&mut *self.stage(), Stage::Ending) {
+            Stage::Unfinished(folder) => Some(folder),
+            Stage::NotBegun | Stage::Ending => None,
+        }
+    }
+
+    pub fn is_ending(&self) -> bool {
+        matches!(*self.stage(), Stage::Ending)
+    }
+}
+
+fn ending() -> WcolError {
+    WcolError::new(ErrorClass::Retryable, "the process is ending")
+}
+
 /// An export that is not whole yet: its files, in a hidden folder beside its target. Dropped, the
 /// folder is removed with what is left in it.
 pub struct Unfinished {
     folder: PathBuf,
     target: Target,
+    progress: Progress,
 }
 
 impl Unfinished {
-    /// Begin the export to `target`: refused if anything has its name, or its folder is not there.
-    pub fn begin(target: Target) -> WcolResult<Self> {
+    /// Begin the export to `target`: refused if anything has its name, or its folder is not
+    /// there. `progress` has its hidden folder from when that is there.
+    pub fn begin(target: Target, progress: &Progress) -> WcolResult<Self> {
+        let mut stage = progress.stage();
+        if matches!(*stage, Stage::Ending) {
+            return Err(ending());
+        }
         let (Target::File(to) | Target::Folder(to)) = &target;
         let bad = |why: &str| {
             let message = format!("{}: {why}", to.display());
@@ -111,12 +158,13 @@ impl Unfinished {
             ErrorKind::NotFound => bad("the folder it goes in does not exist"),
             _ => storage_failed(folder.display(), err),
         })?;
-        Ok(Self { folder, target })
-    }
-
-    /// The hidden folder.
-    pub fn folder(&self) -> &Path {
-        &self.folder
+        *stage = Stage::Unfinished(folder.clone());
+        drop(stage);
+        Ok(Self {
+            folder,
+            target,
+            progress: progress.clone(),
+        })
     }
 
     /// Where the `at`th of the tasks that write writes, as `layout` says.
@@ -134,9 +182,14 @@ impl Unfinished {
         self.folder.join(format!("part-{at:05}.parquet"))
     }
 
-    /// Give it its target's name, unless something took that while it was written: the folder,
-    /// or its first file.
+    /// Give it its target's name, unless something took that while it was written, or the
+    /// process is ending: the folder, or its first file.
     fn finish(self) -> WcolResult<()> {
+        // Held until it has the name: what ends the process then finds no folder to remove.
+        let stage = self.progress.stage();
+        if matches!(*stage, Stage::Ending) {
+            return Err(ending());
+        }
         let named = match &self.target {
             // A link fails on a name taken, where a rename would replace the file that has it.
             Target::File(to) => fs::hard_link(self.file(0), to).or_else(|err| {

@@ -1,5 +1,6 @@
 /** A resident graph: loaded once into a stream pool, then driven by host commands. */
 import type { PoolWasm } from "./wasm-stream.ts";
+import { WcolError } from "../error-class.ts";
 
 export type ResidentMemoryStats = {
   readonly limitBytes: number;
@@ -19,7 +20,7 @@ export async function readResidentMemory(
     bytes.length !== 44 ||
     new TextDecoder().decode(bytes.subarray(0, 4)) !== "WRM1"
   ) {
-    throw new Error("invalid resident memory report");
+    throw new WcolError("bug", "invalid resident memory report");
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const value = (index: number) => Number(view.getBigUint64(4 + index * 8, true));

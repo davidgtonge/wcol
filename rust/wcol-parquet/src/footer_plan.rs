@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::footer;
 pub use crate::footer::Leaf;
 use compact_parquet_thrift::parquet::ColumnChunkInfo;
+use wcol_data::catalog::PhysicalType;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chunk {
@@ -104,6 +105,7 @@ fn stat_bytes<'a>(info: &ColumnChunkInfo<'a>) -> (Option<&'a [u8]>, Option<&'a [
 
 fn chunk(info: &ColumnChunkInfo<'_>, pages: footer::Chunk) -> Chunk {
     let (min, max) = stat_bytes(info);
+    let physical = info.physical_type.and_then(PhysicalType::from_code);
     Chunk {
         leaf: info.index,
         row_group: info.row_group,
@@ -111,8 +113,8 @@ fn chunk(info: &ColumnChunkInfo<'_>, pages: footer::Chunk) -> Chunk {
         has_page_index: info.offset_index_offset.is_some()
             || info.column_index_offset.is_some()
             || info.bloom_filter_offset.is_some(),
-        min_i64: int_stat(info.physical_type, min),
-        max_i64: int_stat(info.physical_type, max),
+        min_i64: int_stat(physical, min),
+        max_i64: int_stat(physical, max),
         distinct_count: info
             .distinct_count
             .and_then(|count| u64::try_from(count).ok()),
@@ -120,12 +122,14 @@ fn chunk(info: &ColumnChunkInfo<'_>, pages: footer::Chunk) -> Chunk {
     }
 }
 
-fn int_stat(physical: Option<i32>, bytes: Option<&[u8]>) -> Option<i64> {
+fn int_stat(physical: Option<PhysicalType>, bytes: Option<&[u8]>) -> Option<i64> {
     let bytes = bytes?;
     match physical? {
-        0 if bytes.len() == 1 => Some(i64::from(bytes[0])),
-        1 if bytes.len() == 4 => Some(i32::from_le_bytes(bytes.try_into().ok()?) as i64),
-        2 if bytes.len() == 8 => Some(i64::from_le_bytes(bytes.try_into().ok()?)),
+        PhysicalType::Boolean if bytes.len() == 1 => Some(i64::from(bytes[0])),
+        PhysicalType::Int32 if bytes.len() == 4 => {
+            Some(i32::from_le_bytes(bytes.try_into().ok()?) as i64)
+        }
+        PhysicalType::Int64 if bytes.len() == 8 => Some(i64::from_le_bytes(bytes.try_into().ok()?)),
         _ => None,
     }
 }
@@ -228,7 +232,7 @@ pub fn leaf_distinct_upper(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<Option<u64
                 return None;
             }
             let mut bound: Option<u64> = None;
-            if leaf.physical == 0 {
+            if leaf.physical == PhysicalType::Boolean {
                 bound = Some(2);
             }
             if chunks.iter().all(|chunk| chunk.distinct_count.is_some()) {
@@ -237,7 +241,7 @@ pub fn leaf_distinct_upper(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<Option<u64
                 });
                 bound = Some(bound.map_or(sum, |known| known.min(sum)));
             }
-            if matches!(leaf.physical, 1 | 2)
+            if matches!(leaf.physical, PhysicalType::Int32 | PhysicalType::Int64)
                 && chunks
                     .iter()
                     .all(|chunk| chunk.min_i64.is_some() && chunk.max_i64.is_some())
@@ -261,20 +265,13 @@ pub fn leaf_distinct_upper(leaves: &[Leaf], chunks: &[&Chunk]) -> Vec<Option<u64
 /// Why a file has no footer plan.
 #[derive(Debug)]
 pub enum FooterPlanError {
-    /// A footer whose length does not fit a `usize`.
-    TooLarge,
     Footer(crate::footer::FooterError),
-    Io(std::io::Error),
-    Thrift(compact_parquet_thrift::Error),
 }
 
 impl std::fmt::Display for FooterPlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TooLarge => f.write_str("footer larger than address space"),
             Self::Footer(err) => write!(f, "parquet footer {err:?}"),
-            Self::Io(err) => write!(f, "{err}"),
-            Self::Thrift(err) => write!(f, "thrift {err:?}"),
         }
     }
 }
@@ -285,19 +282,11 @@ impl From<FooterPlanError> for wcol_data::error::WcolError {
     fn from(value: FooterPlanError) -> Self {
         use wcol_data::error::ErrorClass;
         let class = match value {
-            FooterPlanError::Io(_) => ErrorClass::Retryable,
             // A valid file, which WCOL does not read.
-            FooterPlanError::TooLarge
-            | FooterPlanError::Footer(footer::FooterError::ExternalFile) => ErrorClass::Refused,
-            FooterPlanError::Footer(_) | FooterPlanError::Thrift(_) => ErrorClass::BadInput,
+            FooterPlanError::Footer(footer::FooterError::ExternalFile) => ErrorClass::Refused,
+            FooterPlanError::Footer(_) => ErrorClass::BadInput,
         };
         Self::new(class, value.to_string())
-    }
-}
-
-impl From<compact_parquet_thrift::Error> for FooterPlanError {
-    fn from(err: compact_parquet_thrift::Error) -> Self {
-        Self::Thrift(err)
     }
 }
 
@@ -305,34 +294,6 @@ impl From<crate::footer::FooterError> for FooterPlanError {
     fn from(err: crate::footer::FooterError) -> Self {
         Self::Footer(err)
     }
-}
-
-impl From<std::io::Error> for FooterPlanError {
-    fn from(err: std::io::Error) -> Self {
-        Self::Io(err)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-use std::fs::File;
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::{Read, Seek, SeekFrom};
-
-/// A file's footer plan, and the file.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn open_plan(path: &std::path::Path) -> Result<(File, Plan), FooterPlanError> {
-    let mut file = File::open(path)?;
-    let size = file.metadata()?.len();
-    let mut tail = [0u8; 8];
-    file.seek(SeekFrom::End(-8))?;
-    file.read_exact(&mut tail)?;
-    let range = crate::footer::metadata_range(size, &tail)?;
-    let len = usize::try_from(range.end - range.start).map_err(|_| FooterPlanError::TooLarge)?;
-    let mut metadata = vec![0u8; len];
-    file.seek(SeekFrom::Start(range.start))?;
-    file.read_exact(&mut metadata)?;
-    let plan = plan_footer(&metadata, size)?;
-    Ok((file, plan))
 }
 
 #[cfg(test)]
@@ -355,21 +316,19 @@ mod tests {
     }
 
     #[test]
-    fn a_footer_larger_than_the_address_space_is_refused() {
-        assert_eq!(
-            classed(FooterPlanError::TooLarge),
-            (
-                ErrorClass::Refused,
-                "footer larger than address space".into()
-            )
-        );
-    }
-
-    #[test]
     fn a_damaged_footer_is_bad_input() {
         assert_eq!(
             classed(FooterError::Trailer.into()),
             (ErrorClass::BadInput, "parquet footer Trailer".into())
+        );
+    }
+
+    /// As `footer::read` gives a physical type of a code the format does not define.
+    #[test]
+    fn a_physical_type_the_format_does_not_define_is_bad_input() {
+        assert_eq!(
+            classed(FooterError::Schema.into()),
+            (ErrorClass::BadInput, "parquet footer Schema".into())
         );
     }
 }

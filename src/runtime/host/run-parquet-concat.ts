@@ -3,6 +3,7 @@ import { R2RangeSource, type R2RangeBucket } from "./ports/r2-read.ts";
 import { ParquetUploadSink } from "./parquet-upload-sink.ts";
 import type { R2MultipartSession } from "./ports/r2-write.ts";
 import type { PoolWasm } from "./wasm-stream.ts";
+import { WcolError } from "../error-class.ts";
 
 /** Run an opcode-11 concat program: ReadAt sources are committed shard keys in order. */
 export async function runConcatProgram(options: {
@@ -26,7 +27,7 @@ export async function runConcatProgram(options: {
       host: {
         readAt: (source, offset, length) => {
           const read = readers[source];
-          if (!read) throw new Error(`concat ReadAt source ${source} out of range (${readers.length} shards)`);
+          if (!read) throw new WcolError("bug", `concat ReadAt source ${source} out of range (${readers.length} shards)`);
           return read(offset, length);
         },
         writePort: sink.writePort,

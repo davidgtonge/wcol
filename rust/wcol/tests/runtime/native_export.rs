@@ -15,11 +15,13 @@ use jobs::{
     fixture_path, hits_subset_path, json_rows, same_answer, staged_answer, table_answer,
     thread_counts, FileRun,
 };
-use wcol::export::{parquet_job, run_export, Exported, Options, Target, Unfinished, Written};
+use wcol::export::{
+    parquet_job, run_export, Exported, Options, Progress, Target, Unfinished, Written,
+};
 use wcol::native_job::{footer, plan, table_file, NativeTable};
 use wcol::run_native::{Executor, Order, Source, Threads};
-use wcol_data::catalog::{Logical, TimeUnit};
-use wcol_data::error::{ErrorClass, WcolResult};
+use wcol_data::catalog::{Logical, PhysicalType, TimeUnit};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_parquet::footer::Leaf;
 use wcol_parquet::footer_plan::Chunk;
 use wcol_parquet::Plan;
@@ -112,7 +114,7 @@ fn export(
     let file = File::open(source).unwrap();
     let request = export_request(source, &file, sql, &target, options, budget)?;
     let job = plan(&request)?;
-    let to = Unfinished::begin(target)?;
+    let to = Unfinished::begin(target, &Progress::default())?;
     let sources = [Source::File(&file)];
     run_export(&sources, &request, &job, executor, Some(budget), to)
 }
@@ -337,7 +339,7 @@ fn a_csv_file_converts_to_parquet() {
         let leaves = &footer(&File::open(&path).unwrap()).unwrap().leaves;
         let types: Vec<_> = leaves
             .iter()
-            .map(|leaf| (leaf.physical, leaf.logical))
+            .map(|leaf| (leaf.physical.code(), leaf.logical))
             .collect();
         let timestamp = Logical::Timestamp {
             unit: TimeUnit::Micros,
@@ -490,10 +492,10 @@ fn a_name_taken_is_refused() {
     assert_eq!(folder.names(), ["empty", "source.parquet"]);
 }
 
-/// A name taken while the export runs keeps what took it.
-#[test]
-fn a_name_taken_meanwhile_is_kept() {
-    let folder = Folder::new("raced");
+/// Export to `out.parquet` in a new folder `name`, `meanwhile` done once the export has begun:
+/// the folder, and why the export failed.
+fn export_after(name: &str, meanwhile: impl FnOnce(&Path, &Progress)) -> (Folder, WcolError) {
+    let folder = Folder::new(name);
     let path = folder.join("out.parquet");
     let source = File::open(fixture_path(RANGES)).unwrap();
     let target = Target::File(path.clone());
@@ -512,12 +514,41 @@ fn a_name_taken_meanwhile_is_kept() {
         hash_reducers: None,
     };
     let job = plan(&request).unwrap();
-    let to = Unfinished::begin(target).unwrap();
-    fs::write(&path, "another's").unwrap();
+    let progress = Progress::default();
+    let to = Unfinished::begin(target, &progress).unwrap();
+    meanwhile(&path, &progress);
     let sources = [Source::File(&source)];
-    run_export(&sources, &request, &job, threads(), None, to).unwrap_err();
-    assert_eq!(fs::read(&path).unwrap(), b"another's");
+    let why = run_export(&sources, &request, &job, threads(), None, to).unwrap_err();
+    (folder, why)
+}
+
+/// A name taken while the export runs keeps what took it.
+#[test]
+fn a_name_taken_meanwhile_is_kept() {
+    let taken = |path: &Path, _: &Progress| fs::write(path, "another's").unwrap();
+    let (folder, _) = export_after("raced", taken);
+    assert_eq!(fs::read(folder.join("out.parquet")).unwrap(), b"another's");
     assert_eq!(folder.names(), ["out.parquet"]);
+}
+
+/// A thread that ends the process removes an unfinished export's folder, which on Windows takes
+/// a while: the export gets no name meanwhile, and no other begins.
+#[test]
+fn an_export_gets_no_name_once_the_process_is_ending() {
+    let ending = WcolError::new(ErrorClass::Retryable, "the process is ending");
+    let hidden = |_: &Path, progress: &Progress| {
+        let folder = progress.end().expect("the hidden folder");
+        assert!(folder.is_dir());
+    };
+    let (folder, why) = export_after("ending", hidden);
+    assert_eq!(why, ending);
+    assert!(folder.names().is_empty());
+
+    let progress = Progress::default();
+    assert_eq!(progress.end(), None);
+    let begun = Unfinished::begin(Target::File(folder.join("out.parquet")), &progress);
+    assert_eq!(begun.err(), Some(ending));
+    assert!(folder.names().is_empty());
 }
 
 /// An export that fails as it runs leaves nothing: here, pages of the source are not what they
@@ -739,7 +770,7 @@ fn many_rows() -> Vec<u8> {
     let column = ParquetSinkColumn {
         name: "a".into(),
         optional: false,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
         field_id: None,
@@ -864,7 +895,7 @@ fn a_computed_column_is_exported_as_it_prints() {
                     let leaves = &footer(&File::open(written).unwrap()).unwrap().leaves;
                     let stored: Vec<_> = leaves
                         .iter()
-                        .map(|leaf| (leaf.physical, leaf.logical))
+                        .map(|leaf| (leaf.physical.code(), leaf.logical))
                         .collect();
                     assert_eq!(stored, *types, "{sql}");
                 }
@@ -881,7 +912,7 @@ fn a_computed_column_is_exported_as_it_prints() {
 /// The name and type of each column of the one file at `path`.
 fn file_columns(path: &Path) -> Vec<(String, i32, Logical)> {
     let leaves = &footer(&File::open(path).unwrap()).unwrap().leaves;
-    let column = |leaf: &Leaf| (leaf.name.clone(), leaf.physical, leaf.logical);
+    let column = |leaf: &Leaf| (leaf.name.clone(), leaf.physical.code(), leaf.logical);
     leaves.iter().map(column).collect()
 }
 
@@ -1011,7 +1042,7 @@ fn a_date_past_what_a_file_holds_is_refused() {
     let column = ParquetSinkColumn {
         name: "ts".into(),
         optional: false,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::Timestamp {
             unit: TimeUnit::Millis,

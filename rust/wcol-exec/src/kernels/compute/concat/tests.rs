@@ -1,4 +1,4 @@
-use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
+use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType};
 use wcol_data::{DictEntries, DictRef, DictionaryValues, FloatValues, IntValues};
 
 use super::*;
@@ -19,10 +19,10 @@ fn catalog() -> Vec<CatalogColumn> {
         null_free: false,
     };
     vec![
-        column(ColumnKind::Text, 6),
-        column(ColumnKind::Number, 1),
-        column(ColumnKind::Text, 6),
-        column(ColumnKind::Number, 2),
+        column(ColumnKind::Text, PhysicalType::ByteArray),
+        column(ColumnKind::Number, PhysicalType::Int32),
+        column(ColumnKind::Text, PhysicalType::ByteArray),
+        column(ColumnKind::Number, PhysicalType::Int64),
     ]
 }
 

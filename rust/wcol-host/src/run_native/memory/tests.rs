@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::*;
 use wcol_aggregate::Reducer;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
@@ -317,6 +319,77 @@ fn temporary_bytes_go_back_once_grown_and_extra_ones_when_the_task_ends() {
     assert_eq!(pool.ended(0), 100);
     assert!(pool.grant(0, plan(90, 0)));
     assert_eq!(pool.memory().peak, 100);
+}
+
+/// What the pool holds for a task between its calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in super::super) struct Turn {
+    /// Its floor is not reserved yet, and it has found no room.
+    waits: bool,
+    refused: bool,
+    /// Its growth waits for room, or is granted and its temporary bytes held.
+    growth: bool,
+    temporary: bool,
+    /// It has grown, or is granted a growth: its extra bytes held.
+    extra: bool,
+}
+
+impl Turn {
+    /// Every one the pool may hold for a task, of the 32 that can be written: one that has no
+    /// floor cannot grow, only one waiting to open is refused, and a growth waits or is granted,
+    /// its temporary bytes with its extra ones.
+    pub(in super::super) fn legal() -> HashSet<Turn> {
+        let of = |[waits, refused, growth, temporary, extra]: [bool; 5]| Turn {
+            waits,
+            refused,
+            growth,
+            temporary,
+            extra,
+        };
+        let (no, yes) = (false, true);
+        HashSet::from([
+            of([no, no, no, no, no]),
+            of([yes, no, no, no, no]),
+            of([yes, yes, no, no, no]),
+            of([no, no, yes, no, no]),
+            of([no, no, no, yes, yes]),
+            of([no, no, no, no, yes]),
+            of([no, no, yes, no, yes]),
+        ])
+    }
+}
+
+/// All of a pool that its answers depend on.
+#[derive(PartialEq, Eq, Hash)]
+pub(in super::super) struct PoolKey {
+    /// `free`, `turns`, `lent` and `scan_asked`.
+    bytes: [u64; 4],
+    refused: Vec<usize>,
+    growths: Vec<usize>,
+    tasks: Vec<(bool, u64, u64)>,
+}
+
+impl Pool {
+    pub(in super::super) fn key(&self) -> PoolKey {
+        PoolKey {
+            bytes: [self.free, self.turns, self.lent, self.scan_asked],
+            refused: self.refused.clone(),
+            growths: self.growths.iter().map(|&(at, _)| at).collect(),
+            tasks: (self.tasks.iter())
+                .map(|held| (held.waits, held.extra, held.temporary))
+                .collect(),
+        }
+    }
+
+    pub(in super::super) fn turn(&self, at: usize) -> Turn {
+        Turn {
+            waits: self.tasks[at].waits,
+            refused: self.refused.contains(&at),
+            growth: self.growths.iter().any(|&(of, _)| of == at),
+            temporary: self.tasks[at].temporary > 0,
+            extra: self.tasks[at].extra > 0,
+        }
+    }
 }
 
 /// A reducer of COUNT(*) and SUM(Price) by `group_by`, of ClickBench's column types: a text

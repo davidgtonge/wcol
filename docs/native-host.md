@@ -34,7 +34,7 @@ unchanged.
 | 3. Run until blocked, one mutex | Implemented, tested | `threads.rs`: one `Mutex<State>`, a worker takes `Box<Task>` out of `State::tasks`; the park rule in `run_until_blocked`; `NativeError::Stalled` (`tests.rs`, `a_stalled_graph_fails_with_each_tasks_wait`). Fairness measured as idle and lock wait (stage 4); no reservation, affinity or slices |
 | 4. Edges move two buffers | Implemented, tested | `edge.rs` (`edge`, `Out::moves`, `In::moves`, `Item`); pool calls `output_take`, `output_give`, `input_give`, `input_take` (`wcol-exec/src/stream_pool/mod.rs`); `edge/tests.rs` |
 | 5. A transport of its own | Implemented, tested | `EdgeTransport::Thread`, `CrossSlot::Thread` from a job's `"host": "native"` (`wcol-plan/src/plan/job_plan.rs`, `apply_planner_hints`); `wiring::wire` refuses Durable Object transports; `cross_slot_edges_take_the_configs_transport`, `a_native_plan_moves_edges_between_slots_on_threads`, `graphs_the_ports_cannot_carry_are_refused` |
-| 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::reserve`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_threaded_run_fails_with_reads_in_flight` |
+| 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::reserve`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_run_fails_with_reads_in_flight` |
 | 7. Floors at open, each byte once | Implemented, tested | `run_native::check_budget`, `NativeError::OverBudget`; `run_native/memory.rs` reserves every floor before any task opens, but for scans of rows that take turns, and grants the rest (`floors_over_the_budget_open_nothing`, `a_growth_is_granted_whole_or_refused`); a reducer's floor is its opening table, its spill block and two merge blocks. Outstanding: process memory is not checked against the budget |
 | 8. Placement | Implemented | `wcol-host/src/run_native/`, a crate of its own since 2026-12-26; the pool calls behind `wcol-exec`'s, so not in the node Wasm; `wcol::native_job` and the `wcol` command (`wcol/src/command.rs`) |
 | 9. `Send` without `unsafe` | Implemented, checked at compile time | `assert_send` on `StreamPoolSession`, `ReduceTask`, `ScanTask` and `FinaliseTask` |
@@ -42,9 +42,9 @@ unchanged.
 
 | Section | Status |
 | --- | --- |
-| 1. One process, threads as CPUs | Implemented: every task of the plan opens in one process, on the thread that first runs it (`Unopened::open`) |
+| 1. One process, threads as CPUs | Implemented: every task of the plan opens in one process, on the thread that first runs it (`Unopened::session`) |
 | 2. Run until blocked | Implemented, tested; each task's time in the ready queue is not measured yet |
-| 3. Run states | Implemented, tested exhaustively (`run.rs`, `run/tests.rs`); no `Failed` state: a failure ends the run |
+| 3. Run states | Implemented, tested exhaustively: one task's slot (`run.rs`, `run/tests.rs`), and two and three tasks that share a pool (`table.rs`, `table/tests.rs`); no `Failed` state: a failure ends the run |
 | 4. Edges | Implemented, tested, each buffer 64 KiB (`EDGE_BYTES`) |
 | 5. I/O ownership | Implemented, tested: reads `pread` the file, spill goes to temporary files, sinks write to the caller's writer |
 | 6. Memory | Implemented, tested: floors reserved at open, growths granted or spilled for (`run_native_grows_reducers_from_the_pool_and_spills_where_refused`), every aggregate finishing within its floor (`clickbench_aggregates_finish_within_their_floors`) |
@@ -168,7 +168,7 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
                         ┌──────────── one process ───────────────────────────────┐
  execution plan ──────► │  tasks: one StreamPoolSession each (scan, reduce, final) │
  (same as Workers)      │                                                          │
-                        │  [mutex: run states + ready queue]                       │
+                        │  [mutex: task slots + ready queue]                       │
                         │      │                                                   │
                         │      ▼                                                   │
                         │  worker 1..N: run a task until blocked                   │
@@ -237,42 +237,59 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
 
 ### 3. Task states and wakeups: a pure core behind one mutex
 
-Each task has a run state, separate from its session:
+Each task has one record of where it is in its life, its slot in the executor's table, separate
+from its session. Each case holds what only it knows:
 
 ```rust
-enum Run { Idle, Queued, Running, Notified, Finished }
-
-/// An event for the task: put it on the ready queue if it is idle.
-fn wake(run: Run) -> (Run, Enqueue)
-//   Idle → Queued, enqueue          Running → Notified
-//   Queued, Notified, Finished → unchanged
-
-/// A worker took the task from the ready queue.
-fn start(run: Run) -> Result<Run, BadTransition>     //   Queued → Running
-
-/// A worker found the task blocked: park it, unless an event came while it ran.
-fn park(run: Run) -> Result<Run, BadTransition>
-//   Running → Idle                  Notified → Running (run it again)
-
-fn finish(run: Run) -> Result<Run, BadTransition>    //   Running, Notified → Finished
+enum Life<U, T, E> {
+    Unopened(U),                     // not run yet: queued, or a scan that waits its turn
+    Parked { task: T, queued: bool }, // no thread runs it: blocked, or on the ready queue once
+    Running { woken: bool },         // a worker holds it; woken, it runs again before it parks
+    Ending,                          // finished: its worker frees it
+    Ended(E),                        // freed: what is kept of it
+}
 ```
 
-**Built** as `wcol-host/src/run_native/run.rs`. There is no `Failed` state: a failed task ends the
-whole run. The threaded executor records the first error (`State::failed`), sets
-`Shared::cancelled` so a running task stops at its next pass, and joins every thread, with the
-I/O in flight, before any task or lent buffer drops. A task that fails, opening or running,
-keeps its edge ends in its slot until then, so the first error is its own: a neighbour cannot
-fail first at an end gone (`Slot::take_task`,
-`a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours`). Any other transition is a
-`BadTransition`, a scheduler bug, reported as `NativeError::Scheduler`.
+The transitions are pure functions on a slot: `wake`, `start`, `passed`, `failed` and `ended`.
+What each makes of each state is one table, at the top of `wcol-host/src/run_native/run.rs`,
+which `every_state_takes_the_events_the_table_allows_and_refuses_the_rest` checks whole. A pair
+it leaves empty is a `BadTransition`, a scheduler bug reported as `NativeError::Scheduler`,
+which fails the run and leaves the slot as it was. A task that its slot then does not take back
+is kept until every thread has stopped, as a spill op of its own may still use its memory.
+
+**Built** as `wcol-host/src/run_native/run.rs`, with the table both executors own in
+`table.rs`: the slots, the ready queue, each task's completions, the claim queues and the pool,
+and what every executor does to them together (a wake, a start, a pass's end, a task's end, an
+answer to the growths that waited). What is done as a task asks for it, a commit or a growth the
+pool answers at once, goes straight back to its pass (`Host`) and never waits in the table. Any
+other completion waits there for its task, and wakes it. A read that lands, or fails, for a task
+that has finished is a case of its own: the table gives it back to its caller, which drops it
+with no lock held, and one worker is told, as that read may be the last thing it waited for
+(`a_read_that_lands_for_an_ended_task_lets_the_run_go_on`). Any other completion for one is a
+`BadTransition` too. A scan that has the rows its limit takes ends with the reads it made ahead
+still out, and no budget counts them: a run holds each ended scan's read window, at most 64
+reads in all (`IO_PLACES`, about 128 MiB of 2 MiB reads), until they land
+(`a_scan_with_its_rows_ends_while_reads_it_made_ahead_are_out`).
+
+What a run does when no task is ready is one decision for both executors (`Table::idle`, which
+counts the tasks that run from their slots): done when no task is left; wait while a task runs
+or I/O is out; with neither, refuse the growths that wait, as no memory comes back for them;
+and with none of those, stalled, unless a crossing end is held that may still wake a task.
+
+There is no `Failed` state: a failed task ends the whole run. The threaded executor records the
+first error (`State::failed`), sets `Shared::cancelled` so a running task stops at its next
+pass, and joins every thread, with the I/O in flight, before any task or lent buffer drops. A
+task that fails, opening or running, goes back in its slot with its edge ends until then
+(`failed`), so the first error is its own: a neighbour cannot fail first at an end gone
+(`a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours`).
 
 A panic in a task, as it opens, steps or ends (its sink's flush included), is that task's error
 (`threads.rs`, `caught`), and a thread the OS refuses, as a container's process limit does, is
 `NativeError::Host` (`start_threads`, `start_io`). Either way the run fails and its other threads leave.
 
-- **`wake` and `park` are pure,** and stay so whatever synchronises them.
+- **The transitions are pure,** and stay so whatever synchronises them.
 - **One mutex guards all scheduling state together,** with a `Condvar` for idle workers:
-  - every task's run state;
+  - every task's slot;
   - the ready queue;
   - the per-task completion queues;
   - the I/O submission queue's reservations, and the tasks waiting for room in it (section 5).
@@ -281,9 +298,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   apart. The lock is held only for these transitions, never while a task computes. Atomic run
   states, or a lock-free queue, come only if stage 4 measures contention on it.
 - **A worker owns the session it runs.** Each task, its session and its edge ends, sits in the
-  scheduler's table as `Option<Box<Task>>` (`threads.rs`, `State::tasks`).
-  - Dispatch takes it out under the lock (Queued becomes Running).
-  - Parking puts it back (Running becomes Idle).
+  scheduler's table, in its slot (`table.rs`).
+  - Dispatch takes it out under the lock (`start`: the slot is `Running`).
+  - Parking puts it back (`park`: the slot is `Parked`).
   - While it is out, no other thread can reach it, so no lock guards a session during a step.
 - **Invariants**, from proposal §5:
   - a task never runs on two workers;
@@ -291,9 +308,11 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - a wakeup is never lost;
   - a finished task never runs again.
 
-  These are properties of `wake` and `park`, tested exhaustively on small state spaces:
-  `no_sequence_of_events_queues_twice_loses_a_wakeup_or_runs_a_finished_task` in
-  `run/tests.rs` checks every sequence of up to ten wakes, starts, parks and finishes.
+  These are properties of the transitions and of the table, tested exhaustively on small state
+  spaces: `run/tests.rs` checks every state against every event, and every sequence of up to ten
+  events for one task; `table/tests.rs`
+  (`no_sequence_of_events_breaks_the_table_of_two_tasks_or_three`) checks every state that two
+  or three tasks sharing a pool can reach, with their growths, reads and turns to open.
 - **Spurious wakeups are allowed:** the task steps, makes no progress, and parks. So an event
   need not check whether the task can use it.
 - **Wake sources:**
@@ -1125,7 +1144,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
 2. **One runner:** a pure core with a single-thread executor and a threaded one. `run_native`
    becomes the single-thread executor. *(Approved for `run_native`, 2026-12-06.)*
 3. **Run until blocked, with Workers' loop.**
-   - One mutex guards the run states, the ready queue, completions and I/O reservations.
+   - One mutex guards the task slots, the ready queue, completions and I/O reservations.
    - A worker owns the session it steps; no lock guards a session.
    - A task parks only by Workers' idle rule. A stalled graph fails with `Stalled`.
    - Fairness is measured, not assumed.
@@ -1335,7 +1354,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
      - a full submission queue: one place, one I/O thread;
      - a job that spills: `run_native_runs_a_hash_job_to_its_gathers_rows`, on every
        executor;
-     - a job that fails with reads in flight: `a_threaded_run_fails_with_reads_in_flight`.
+     - a job that fails with reads in flight: `a_run_fails_with_reads_in_flight`.
 3. **Planning for the native host.** **Built 2026-12-10.** A job body's `"host": "native"` sets
    the planner's `CrossSlot::Thread`; `run_native` refuses an edge planned to cross Durable
    Objects; `wcol::native_job` and the `wcol` command run a JSON job.

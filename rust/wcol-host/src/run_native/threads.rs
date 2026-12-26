@@ -4,7 +4,7 @@
 //! - **It starts the threads its work needs:** a worker a task at most, the calling thread one
 //!   of them, and an I/O thread when an op finds none idle ([`IoThreads`]). A query over a small
 //!   file is done in less time than twenty threads take to start.
-//! - **One mutex guards the scheduling state:** the run states, the ready queue, each task's
+//! - **One mutex guards the scheduling state:** the tasks' slots, the ready queue, each task's
 //!   completions, the claim queues, and the I/O submission queue with its places. A state
 //!   change and its queue insertion happen under it together. It is never held while a task
 //!   steps or a read runs.
@@ -40,20 +40,21 @@ use std::thread::{Builder, Scope};
 use std::time::{Duration, Instant};
 
 use wcol_data::error::WcolResult;
-use wcol_exec::transport::spill::{Grant, GrowPlan};
+use wcol_exec::transport::spill::GrowPlan;
 
 use crate::alloc_track;
 
 use super::claims::Claims;
 use super::error::task_error;
 use super::events::{Event, Message, Outside};
-use super::io::{run_io, Completion, Io};
+use super::io::{grown, run_io, Completion, Io};
 use super::measure::{Ended, Waited};
 use super::memory::{Memory, Pool};
 use super::pick::{earliest_tier, SplitMix};
-use super::run::{finish, park, start, wake, Enqueue, Outstanding};
-use super::task::{ended, waiting, Host, Slot, Task, Unopened};
-use super::{NativeError, Run, Source};
+use super::run::{BadTransition, Enqueue, Idle, Passed, Taken};
+use super::table::Landed;
+use super::task::{ended, waiting, Host, Slot, Table, Task};
+use super::{NativeError, Source};
 
 /// Places in the I/O submission queue by default: sixty-four reads in flight, eight scans'
 /// widest read windows (`WINDOW_BUFFERS`).
@@ -122,7 +123,6 @@ pub(super) fn run<W: Write + Send>(
     stop: &AtomicBool,
 ) -> Result<(Vec<Ended<W>>, Waited, Memory), NativeError> {
     let count = tasks.len();
-    let places = threads.io_places.max(1);
     let (events, own, held, passes) = match outside {
         Some(Outside {
             events,
@@ -132,37 +132,11 @@ pub(super) fn run<W: Write + Send>(
         }) => (Some(events), Some(own), held, passes),
         None => (None, None, 0, Arc::default()),
     };
+    let table = Table::new(tasks, claims, pool);
     let shared = Shared {
-        tiers: tasks.iter().map(Slot::tier).collect(),
-        state: Mutex::new(State {
-            run: vec![Run::Queued; count],
-            tasks,
-            ready: (0..count).collect(),
-            completions: (0..count).map(|_| VecDeque::new()).collect(),
-            claims,
-            pool,
-            submitted: VecDeque::with_capacity(places),
-            free_places: places,
-            waiting_for_room: Vec::new(),
-            io: IoThreads::default(),
-            running: 0,
-            unfinished: count,
-            held,
-            over: count == 0,
-            failed: None,
-            idle: Duration::ZERO,
-        }),
-        workers: Condvar::new(),
-        io: Condvar::new(),
-        pending: (0..count).map(|_| AtomicBool::new(false)).collect(),
-        cancelled: AtomicBool::new(false),
-        stop,
-        lock_wait: AtomicU64::new(0),
         passes,
         own,
-        places,
-        threads,
-        sources,
+        ..Shared::new(table, held, sources, threads, stop)
     };
     std::thread::scope(|scope| {
         // A run with no task is over before it starts, so nothing would stop a thread that
@@ -187,7 +161,8 @@ pub(super) fn run<W: Write + Send>(
         idle: state.idle,
         lock: Duration::from_nanos(shared.lock_wait.into_inner()),
     };
-    Ok((ended(state.tasks)?, waited, state.pool.memory()))
+    let (slots, pool) = state.table.into_slots();
+    Ok((ended(slots)?, waited, pool.memory()))
 }
 
 /// Start the threads a run of `tasks` tasks begins with in `scope`: the one that applies
@@ -240,10 +215,8 @@ struct Shared<'a, W> {
     workers: Condvar,
     /// Idle I/O threads wait here for I/O.
     io: Condvar,
-    /// A completion waits for the task: read without the lock, so a step need not take it to
-    /// find none; set and cleared under it. A completion also wakes its task, so one missed
-    /// here is seen when the task runs again.
-    pending: Vec<AtomicBool>,
+    /// [`Table::pending`], read without the lock.
+    pending: Arc<[AtomicBool]>,
     /// The run is over: a running task stops at its next pass.
     cancelled: AtomicBool,
     /// Its caller wants no answer: the next task to stop fails the run with
@@ -278,12 +251,7 @@ impl IoThreads {
 
 /// Everything the mutex guards.
 struct State<W> {
-    run: Vec<Run>,
-    tasks: Vec<Slot<W>>,
-    ready: Vec<usize>,
-    completions: Vec<VecDeque<Completion>>,
-    claims: Claims,
-    pool: Pool,
+    table: Table<W>,
     /// I/O submitted, which no I/O thread has taken yet: at most a place each, so allocated once.
     submitted: VecDeque<(usize, Io)>,
     /// Free places in the submission queue: I/O reserved, queued or in flight holds the rest.
@@ -291,8 +259,6 @@ struct State<W> {
     /// Tasks that found no place: a freed place wakes them all.
     waiting_for_room: Vec<usize>,
     io: IoThreads,
-    running: usize,
-    unfinished: usize,
     /// Crossing ends that may still wake a task: the run is not stalled while any is held.
     held: usize,
     /// Every task finished, or the run failed: each thread leaves.
@@ -302,7 +268,44 @@ struct State<W> {
     idle: Duration,
 }
 
-impl<W> Shared<'_, W> {
+impl<'a, W> Shared<'a, W> {
+    /// A run of the tasks in `table`, none of them started, with nothing to tell a thread that
+    /// reads events.
+    fn new(
+        table: Table<W>,
+        held: usize,
+        sources: &'a [Source<'a>],
+        threads: Threads,
+        stop: &'a AtomicBool,
+    ) -> Self {
+        let places = threads.io_places.max(1);
+        Self {
+            tiers: table.slots().iter().map(Slot::tier).collect(),
+            pending: table.pending(),
+            state: Mutex::new(State {
+                submitted: VecDeque::with_capacity(places),
+                free_places: places,
+                waiting_for_room: Vec::new(),
+                io: IoThreads::default(),
+                held,
+                over: table.unfinished() == 0,
+                failed: None,
+                idle: Duration::ZERO,
+                table,
+            }),
+            workers: Condvar::new(),
+            io: Condvar::new(),
+            cancelled: AtomicBool::new(false),
+            stop,
+            lock_wait: AtomicU64::new(0),
+            passes: Arc::default(),
+            own: None,
+            places,
+            threads,
+            sources,
+        }
+    }
+
     /// Lock the scheduling state, timing the wait only when another thread holds it.
     fn lock(&self) -> MutexGuard<'_, State<W>> {
         match self.state.try_lock() {
@@ -319,32 +322,14 @@ impl<W> Shared<'_, W> {
     }
 
     fn wake(&self, state: &mut State<W>, at: usize) {
-        let (run, enqueue) = wake(state.run[at]);
-        state.run[at] = run;
-        if enqueue == Enqueue::Yes {
-            state.ready.push(at);
+        if state.table.wake(at) == Enqueue::Yes {
             self.workers.notify_one();
         }
     }
 
-    /// Complete task `at`'s growth with the pool's answer, or its spill op that needs no I/O.
-    fn answer(&self, state: &mut State<W>, at: usize, completion: Completion) {
-        state.completions[at].push_back(completion);
-        self.pending[at].store(true, Ordering::Release);
-    }
-
-    /// Answer the growths of `tasks`, which waited.
-    fn answer_waiting(&self, state: &mut State<W>, tasks: Vec<usize>, grant: Grant) {
-        for at in tasks {
-            self.answer(state, at, Completion::Grown(grant));
-            self.wake(state, at);
-        }
-    }
-
-    /// Grant the waiting growths that memory given back has room for.
-    fn grant_waiting(&self, state: &mut State<W>) {
-        let granted = state.pool.granted();
-        self.answer_waiting(state, granted, Grant::Granted);
+    /// `queued` tasks were put on the ready queue: a worker for each.
+    fn notify(&self, queued: usize) {
+        (0..queued).for_each(|_| self.workers.notify_one());
     }
 
     /// Fail the run with `error`, unless it failed already, and stop every thread.
@@ -373,108 +358,69 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
         if state.over {
             return;
         }
-        let Some(index) = earliest_tier(&state.ready, &shared.tiers) else {
-            let outstanding = Outstanding {
-                running: state.running,
-                io: shared.places - state.free_places,
-                held: state.held,
-            };
-            if outstanding.frees_no_memory() {
-                let refused = state.pool.refuse_waiting();
-                if !refused.is_empty() {
-                    shared.answer_waiting(&mut state, refused, Grant::Refused);
-                    continue;
+        let Some(index) = earliest_tier(state.table.ready(), &shared.tiers) else {
+            let out = shared.places - state.free_places;
+            match state.table.idle(out, state.held) {
+                // The worker that ended the last task has stopped the run.
+                Idle::Done => return,
+                Idle::RefuseGrowths => match state.table.refuse_growths() {
+                    Ok(queued) => shared.notify(queued),
+                    Err(bad) => shared.fail(&mut state, bad.into()),
+                },
+                // Some task is parked, or waits its turn for room that no scan holds any more:
+                // a pool bug.
+                Idle::Stalled => {
+                    let waiting = waiting(state.table.slots());
+                    shared.fail(&mut state, NativeError::Stalled { waiting });
+                    return;
+                }
+                Idle::Wait => {
+                    let waited = Instant::now();
+                    state = shared
+                        .workers
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state.idle += waited.elapsed();
                 }
             }
-            if outstanding.wakes_no_task() {
-                // Some task is parked: the run is over once none is unfinished, a failed open
-                // fails it, and the pool opens a scan that waits its turn once no other holds
-                // the room ([`Pool::open`]). Were none parked, a pool bug, the run still fails
-                // here, with nothing waiting, where the single-thread executor fails at its
-                // end with a task never run ([`ended`]).
-                let waiting = waiting(&state.tasks);
-                shared.fail(&mut state, NativeError::Stalled { waiting });
-                return;
-            }
-            let waited = Instant::now();
-            state = shared
-                .workers
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
-            state.idle += waited.elapsed();
             continue;
         };
-        let at = state.ready.swap_remove(index);
-        if !state.pool.open(at) {
-            // Queued again once a task ends.
-            continue;
-        }
-        let held = start(state.run[at]).map(|run| {
-            state.run[at] = run;
-            std::mem::replace(&mut state.tasks[at], Slot::Running)
-        });
-        let mut slot = match held {
-            Ok(slot) => slot,
+        let (at, task) = match state.table.start(index) {
+            Ok(Some(taken)) => taken,
+            Ok(None) => continue,
             Err(bad) => {
                 shared.fail(&mut state, bad.into());
                 return;
             }
         };
-        state.running += 1;
         drop(state);
-        let mut task = match take_task(&mut slot) {
-            Ok(task) => task,
-            Err(error) => {
-                state = shared.lock();
-                shared.fail(&mut state, error);
-                // Its edge ends drop with the run, now that it has failed.
-                state.tasks[at] = slot;
-                state.running -= 1;
-                continue;
-            }
-        };
-        state = run_task(scope, shared, at, &mut task);
-        if state.run[at] == Run::Finished {
-            drop(state);
-            let end = caught(task.id, || task.end());
-            state = shared.lock();
-            match end {
-                Ok(mut end) => {
-                    end.held = state.pool.ended(at);
-                    state.tasks[at] = Slot::Ended(end);
-                    let woken = state.pool.woken();
-                    state.ready.extend(&woken);
-                    woken.iter().for_each(|_| shared.workers.notify_one());
-                    shared.grant_waiting(&mut state);
+        // Opened here if it never ran, outside the lock.
+        let task = match task {
+            Taken::Open(task) => task,
+            Taken::Unopened(unopened) => match caught(unopened.id, || unopened.session()) {
+                Ok(session) => unopened.opened(session),
+                Err(error) => {
+                    state = shared.lock();
+                    shared.fail(&mut state, error);
+                    if let Err(bad) = state.table.failed(at, Taken::Unopened(unopened)) {
+                        shared.fail(&mut state, bad.into());
+                    }
+                    continue;
                 }
-                Err(error) => shared.fail(&mut state, error),
-            }
-            state.unfinished -= 1;
-            if state.unfinished == 0 {
-                shared.end(&mut state);
-            }
-        } else {
-            state.tasks[at] = Slot::Parked(task);
-        }
-        state.running -= 1;
+            },
+        };
+        state = run_task(scope, shared, at, task);
     }
 }
 
-/// Take the task in `slot` to run, opened here if it never ran.
-fn take_task<W>(slot: &mut Slot<W>) -> Result<Task<W>, NativeError> {
-    match *slot {
-        Slot::Unopened(Unopened { id, .. }) => caught(id, || slot.take_task()),
-        Slot::Parked(_) | Slot::Running | Slot::Ended(_) => slot.take_task(),
-    }
-}
-
-/// Run task `at` until it is blocked, again while an event came as it ran, and set its run
-/// state: the scheduling state, locked. A finished task is the caller's to end.
+/// Run task `at` until it is blocked, again while an event came as it ran, then park it, or
+/// end it if it finished, outside the lock: its memory is freed before it counts as ended. The
+/// scheduling state, locked.
 fn run_task<'scope, W: Write + Send>(
     scope: &'scope Scope<'scope, '_>,
     shared: &'scope Shared<W>,
     at: usize,
-    task: &mut Task<W>,
+    mut task: Task<W>,
 ) -> MutexGuard<'scope, State<W>> {
     loop {
         let ran = caught(task.id, || {
@@ -485,19 +431,42 @@ fn run_task<'scope, W: Write + Send>(
             false => ran,
         };
         let mut state = shared.lock();
-        let run = state.run[at];
-        let next = ran.and_then(|finished| Ok(if finished { finish(run)? } else { park(run)? }));
-        match next {
-            Ok(next) => {
-                state.run[at] = next;
-                if next == Run::Running {
-                    // Woken while it ran: run it again, with the lock released.
-                    continue;
+        let finished = match ran {
+            Ok(finished) => finished,
+            Err(error) => {
+                shared.fail(&mut state, error);
+                if let Err(bad) = state.table.failed(at, Taken::Open(task)) {
+                    shared.fail(&mut state, bad.into());
                 }
+                return state;
             }
-            Err(error) => shared.fail(&mut state, error),
+        };
+        match state.table.passed(at, task, finished) {
+            // Woken while it ran: run it again, with the lock released.
+            Ok((Passed::Again(again), _)) => task = again,
+            Ok((Passed::Parked, _)) => return state,
+            Ok((Passed::End(task), late)) => {
+                drop(state);
+                // The reads that landed for it since its last pass.
+                drop(late);
+                let end = caught(task.id, || task.end());
+                state = shared.lock();
+                let ended =
+                    end.and_then(|end| Ok(state.table.ended(at, |held| Ended { held, ..end })?));
+                match ended {
+                    Ok(queued) => shared.notify(queued),
+                    Err(error) => shared.fail(&mut state, error),
+                }
+                if state.table.unfinished() == 0 {
+                    shared.end(&mut state);
+                }
+                return state;
+            }
+            Err(bad) => {
+                shared.fail(&mut state, bad.into());
+                return state;
+            }
         }
-        return state;
     }
 }
 
@@ -544,12 +513,30 @@ fn io<W>(shared: &Shared<W>, mut jitter: Option<(SplitMix, Duration)>) {
                 Completion::Failed(format!("I/O {}", panicked(&*panic)).into())
             });
         state = shared.lock();
-        state.completions[at].push_back(completion);
-        shared.pending[at].store(true, Ordering::Release);
+        let late = match state.table.landed(at, completion) {
+            Ok(Landed::Waits(enqueue)) => {
+                shared.notify(usize::from(enqueue == Enqueue::Yes));
+                None
+            }
+            Ok(Landed::Late(late)) => {
+                // It wakes no task, but may be the last a worker waited for to refuse growths.
+                shared.notify(1);
+                Some(late)
+            }
+            Err(bad) => {
+                shared.fail(&mut state, bad.into());
+                None
+            }
+        };
         state.free_places += 1;
-        shared.wake(&mut state, at);
         for waiting in std::mem::take(&mut state.waiting_for_room) {
             shared.wake(&mut state, waiting);
+        }
+        if late.is_some() {
+            // Its task has ended: its buffer is freed here, with the lock released.
+            drop(state);
+            drop(late);
+            state = shared.lock();
         }
     }
 }
@@ -566,7 +553,7 @@ fn from_outside<W>(shared: &Shared<W>, events: Receiver<Message>) {
             return;
         }
         match event {
-            Event::Wake(at) if at < state.run.len() => shared.wake(&mut state, at),
+            Event::Wake(at) if at < state.table.slots().len() => shared.wake(&mut state, at),
             Event::Wake(at) => {
                 let error = NativeError::Graph(format!("a wake for task {at}, which is not here"));
                 shared.fail(&mut state, error);
@@ -601,9 +588,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
         if !self.shared.pending[at].load(Ordering::Acquire) {
             return VecDeque::new();
         }
-        let mut state = self.shared.lock();
-        self.shared.pending[at].store(false, Ordering::Relaxed);
-        std::mem::take(&mut state.completions[at])
+        self.shared.lock().table.completions(at)
     }
 
     fn wake(&mut self, tasks: &[usize]) {
@@ -614,7 +599,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
     }
 
     fn claim(&mut self, task: u32) -> WcolResult<Option<u32>> {
-        self.shared.lock().claims.next(task)
+        self.shared.lock().table.claims.next(task)
     }
 
     fn progressed(&mut self) {
@@ -633,7 +618,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
         false
     }
 
-    fn submit(&mut self, at: usize, job: Io) {
+    fn submit(&mut self, at: usize, job: Io) -> Option<Completion> {
         let mut state = self.shared.lock();
         state.submitted.push_back((at, job));
         if !state
@@ -641,7 +626,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
             .grows(state.submitted.len(), self.shared.threads.io)
         {
             self.shared.io.notify_one();
-            return;
+            return None;
         }
         let thread = state.io.started;
         state.io.started += 1;
@@ -649,29 +634,18 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
         if let Err(why) = start_io(self.scope, self.shared, thread) {
             self.shared.fail(&mut self.shared.lock(), refused(&why));
         }
+        None
     }
 
-    /// The op needs no I/O, so it is done: its task, running, applies the completion at its
-    /// next pass, which the op's progress guarantees.
-    fn spilled(&mut self, at: usize) {
-        let waited = Duration::ZERO;
-        let mut state = self.shared.lock();
-        self.shared
-            .answer(&mut state, at, Completion::Spilled { waited });
+    fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion> {
+        self.shared.lock().table.pool.grow(at, plan).map(grown)
     }
 
-    fn grow(&mut self, at: usize, plan: GrowPlan) {
-        let mut state = self.shared.lock();
-        if let Some(ok) = state.pool.grow(at, plan) {
-            let grown = Completion::Grown(Grant::of(ok));
-            self.shared.answer(&mut state, at, grown);
-        }
-    }
-
-    fn grown(&mut self, at: usize) {
-        let mut state = self.shared.lock();
-        state.pool.grown(at);
-        self.shared.grant_waiting(&mut state);
+    fn grown(&mut self, at: usize) -> Result<(), BadTransition> {
+        let table = &mut self.shared.lock().table;
+        table.pool.grown(at);
+        self.shared.notify(table.grant_growths()?);
+        Ok(())
     }
 
     fn cancelled(&self) -> bool {
@@ -679,43 +653,5 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
     }
 }
 
-#[cfg(all(test, feature = "native"))]
-mod tests {
-    use std::alloc::{GlobalAlloc, Layout};
-    use std::sync::atomic::{AtomicPtr, Ordering};
-
-    use mimalloc::MiMalloc;
-
-    use super::{start_thread, IoThreads};
-
-    /// Without [`crate::alloc_track::init_thread`] this crashes on macOS and Windows, each time.
-    #[test]
-    fn a_threads_first_allocator_call_may_be_a_realloc_that_fits() {
-        let [layout, fitted] =
-            [4096, 4000].map(|size| Layout::from_size_align(size, 1).expect("a small layout"));
-        // SAFETY: the layout is not empty.
-        let block = AtomicPtr::new(unsafe { MiMalloc.alloc(layout) });
-        std::thread::scope(|scope| {
-            let refit = || {
-                let old = block.load(Ordering::Relaxed);
-                // SAFETY: `old` is `layout`'s, and no other thread uses it until this one ends.
-                let new = unsafe { MiMalloc.realloc(old, layout, fitted.size()) };
-                block.store(new, Ordering::Relaxed);
-            };
-            start_thread(scope, refit).expect("a thread");
-        });
-        // SAFETY: the block is `fitted`'s since the thread ended.
-        unsafe { MiMalloc.dealloc(block.into_inner(), fitted) };
-    }
-
-    #[test]
-    fn an_io_thread_starts_only_for_an_op_no_idle_one_takes() {
-        let pool = |started, idle| IoThreads { started, idle };
-        assert!(pool(0, 0).grows(1, 16));
-        assert!(!pool(1, 1).grows(1, 16));
-        // The idle one takes the first op, and has yet to wake.
-        assert!(pool(1, 1).grows(2, 16));
-        assert!(!pool(16, 0).grows(1, 16));
-        assert!(pool(0, 0).grows(1, 0), "a pool of none runs its ops on one");
-    }
-}
+#[cfg(test)]
+mod tests;

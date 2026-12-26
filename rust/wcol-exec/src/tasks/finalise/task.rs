@@ -181,6 +181,15 @@ fn rows_held_bytes(slots: Slots) -> Option<usize> {
         .checked_add(SINK_BYTES)
 }
 
+/// What a finaliser of `program` needs past its floor for a run of the rows it may spill, or
+/// nothing if it spills none.
+pub fn run_bytes(program: &FinaliseProgram) -> usize {
+    match program.input {
+        FinaliseInput::Rows if !split_keys(&program.steps).is_empty() => row_spill::RUN_BYTES,
+        FinaliseInput::Rows | FinaliseInput::Stream | FinaliseInput::Merge { .. } => 0,
+    }
+}
+
 /// What the floor of a task whose rows `keys` part holds for spilling them.
 fn spill_floor(keys: &[u32]) -> usize {
     match keys {

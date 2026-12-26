@@ -12,4 +12,4 @@ mod tests;
 pub use program::{
     decode_join_program, encode_join_program, joins_on, JoinKind, JoinProgram, KeyPair, Renamed,
 };
-pub use task::{task_bytes, JoinAction, JoinTask};
+pub use task::{task_bytes, JoinAction, JoinTask, RUN_BYTES};

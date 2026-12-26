@@ -110,7 +110,10 @@ fn parquet<S: Store + 'static>(client: &Arc<Client<S>>, file: S::File) -> WcolRe
     let footer = footer(&file, &tail)?;
     Ok(OpenFile {
         read: TableFile::Parquet(Arc::new(footer)),
-        from: Place::Elsewhere(Box::new(Ranges(file))),
+        from: Place::Elsewhere {
+            name: file.to_string(),
+            file: Box::new(Ranges(file)),
+        },
     })
 }
 

@@ -216,6 +216,7 @@ fn a_file_that_changes_under_a_query_fails_it() {
         "{}",
         ran.err
     );
+    assert_eq!(ran.err.matches(&server).count(), 1, "{}", ran.err);
 }
 
 #[test]

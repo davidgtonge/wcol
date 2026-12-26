@@ -80,3 +80,50 @@ fn a_row_export_types_a_column_as_it_prints() {
         assert_eq!((column.name.as_str(), column.optional), ("x", true));
     }
 }
+
+/// A root that orders its window tasks' rows is told which columns are integer sums, which a
+/// task sends as text where one outgrew `i64`: not a float's sum, a count, or a column's own
+/// values, and not where it orders nothing.
+#[test]
+fn a_window_root_that_sorts_is_told_its_integer_sums() {
+    use wcol_exec::program::types::{Frame, KeyOrder};
+    let catalog = [
+        held(PhysicalType::Int64, Logical::None),
+        held(PhysicalType::Double, Logical::None),
+    ];
+    let window = |column: u32, function: WindowFunction| Window {
+        column,
+        function,
+        partition: vec![0],
+        order: Vec::new(),
+        at_most: None,
+    };
+    let aggregate = |kind: AggKind, column: u32| WindowFunction::Aggregate {
+        kind,
+        column: Some(column),
+        frame: Frame::PARTITION,
+    };
+    let windows = [
+        window(7, aggregate(AggKind::Sum, 0)),
+        window(8, aggregate(AggKind::Sum, 1)),
+        window(9, aggregate(AggKind::Count, 0)),
+        window(10, WindowFunction::RowNumber),
+    ];
+    let sort = [SortKey {
+        target: SortTarget::Column(7),
+        order: KeyOrder::ASCENDING,
+    }];
+    let steps = window_root_steps(&windows, &catalog, &sort, None, None, None);
+    assert_eq!(
+        steps,
+        [
+            CoordinatorStep::IntegerSums(vec![7]),
+            CoordinatorStep::Sort(sort.to_vec())
+        ]
+    );
+    assert_eq!(
+        window_root_steps(&windows[1..], &catalog, &sort, None, None, None),
+        [CoordinatorStep::Sort(sort.to_vec())]
+    );
+    assert!(window_root_steps(&windows, &catalog, &[], None, None, None).is_empty());
+}

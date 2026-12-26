@@ -1,16 +1,35 @@
-//! The reducer's host wire: the op codes a task asks its host for, the run-open payloads of a
-//! run's put and read, and a growth's bytes. The runs themselves are the reducer's
-//! (`wcol-aggregate/src/spill.rs`).
+//! What a task asks of its host besides its ports: the op codes of a spill run's put, commit
+//! and read and of a growth, the run-open payloads of a put and a read, and a growth's bytes.
+//! A reducer's runs are its own (`wcol-aggregate/src/spill.rs`); a task that keeps rows writes
+//! its runs with `tasks::row_spill`.
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 pub const SPILL_OP_RUN_PUT: u8 = 5;
 pub const SPILL_OP_RUN_COMMIT: u8 = 6;
 pub const SPILL_OP_RUN_READ: u8 = 7;
-/// Memory for the reducer's table to grow past its floor (`docs/native-host.md` section 6),
-/// [`GrowPlan`]'s bytes: completed `ok`, it is granted and the table grows; not `ok`, it is
-/// refused and the reducer spills instead.
+/// Memory for a task to grow past its floor (`docs/native-host.md` section 6), [`GrowPlan`]'s
+/// bytes: completed `ok`, it is granted and the task grows; not `ok`, it is refused, and the
+/// task spills instead if it can ([`Room`]).
 pub const SPILL_OP_GROW: u8 = 8;
+
+/// A host's answer to what a task waited on it for, a growth or a run's operation: it did it,
+/// or it did not. A growth not done is refused; a run's operation not done has failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostAnswer {
+    Done,
+    NotDone,
+}
+
+impl HostAnswer {
+    /// A host's `ok`, as a session's caller gives it.
+    pub fn of(ok: bool) -> Self {
+        match ok {
+            true => Self::Done,
+            false => Self::NotDone,
+        }
+    }
+}
 
 /// What a growth asks for: `extra_bytes` kept by the task until it ends, and
 /// `temporary_bytes` held only while the growth runs.
@@ -36,10 +55,11 @@ const ROOM_STEP: u64 = 64 << 10;
 
 /// What a task may keep past its step that its host grants as it grows ([`SPILL_OP_GROW`]),
 /// as a reducer's table grows: a top-k's kept rows, a rows output's batch of text, or the rows
-/// a row finaliser's sort or join holds and the dictionaries its ports keep. A window's rows and
-/// a join task's spill when a growth is refused
-/// ([`RowSpill`](crate::tasks::row_spill::RowSpill)). Others have nowhere to, so it fails the task: memory stays bounded and counted, but a run may be refused
-/// while it runs, not only before it opens.
+/// a row finaliser's sort or join holds and the dictionaries its ports keep. When a growth is
+/// refused, a window's rows and a join task's spill
+/// ([`RowSpill`](crate::tasks::row_spill::RowSpill)). The others have nowhere to spill, so a
+/// refusal fails the task: memory stays bounded and counted, but a run may be refused while
+/// it runs, not only before it opens.
 #[derive(Debug)]
 pub(crate) struct Room {
     /// What the task may keep: its floor's part, and each growth granted.
@@ -99,12 +119,12 @@ impl Room {
 
     /// The host granted the growth asked for, or refused it: an error, for a task whose rows
     /// have nowhere to go.
-    pub(crate) fn answer(&mut self, ok: bool) -> WcolResult<()> {
+    pub(crate) fn answer(&mut self, answer: HostAnswer) -> WcolResult<()> {
         let (extra, _) = self
             .asking
             .take()
             .ok_or("a growth answered with none asked for")?;
-        if !ok {
+        if answer == HostAnswer::NotDone {
             return Err(WcolError::new(
                 ErrorClass::Refused,
                 format!(

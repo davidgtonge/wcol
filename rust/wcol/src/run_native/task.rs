@@ -231,9 +231,13 @@ impl<W> Slot<W> {
             (Slot::Unopened(unopened), Some(opened)) => Ok(unopened.opened(opened)),
             (Slot::Parked(task), None) => Ok(task),
             (taken, _) => {
+                let from = match taken {
+                    Slot::Ended(_) => Run::Finished,
+                    Slot::Unopened(_) | Slot::Parked(_) | Slot::Running => Run::Running,
+                };
                 *self = taken;
                 Err(NativeError::Scheduler(BadTransition {
-                    from: Run::Finished,
+                    from,
                     to: "start, while another thread holds it or once ended",
                 }))
             }
@@ -561,6 +565,17 @@ mod tests {
         );
         assert_eq!(spill_step(0), None);
         assert_eq!(spill_step(u8::MAX), None);
+    }
+
+    /// A slot that a worker holds says that its task runs, not that it ended.
+    #[test]
+    fn a_task_taken_while_it_runs_is_said_to_run() {
+        let mut slot: Slot<Vec<u8>> = Slot::Running;
+        let Err(NativeError::Scheduler(bad)) = slot.take_task() else {
+            panic!("a running task was taken again");
+        };
+        assert_eq!(bad.from, Run::Running);
+        assert!(matches!(slot, Slot::Running));
     }
 
     /// Only the claim source is answered by the host itself: every other is a source to read.

@@ -335,7 +335,7 @@ From 2 to 16 cores, WCOL's total fell 5.8 times and DuckDB's 6.7 times (run B). 
 
 All 43 of ClickBench's queries (Q0 to Q42) run on `main`. They are listed in `scripts/clickbench-queries.tsv`, beside some probes of WCOL's own. Their answers are checked against DuckDB's:
 
-- on the 500,000-row sample, on every pull request: as Wasm on Miniflare (`npm run clickbench:local`, on x86-64), and natively on one thread, on four, and on four within a budget small enough to spill, on x86-64 and arm64 ([docs/ci.md](ci.md));
+- on the 500,000-row sample, as Wasm on Miniflare on every pull request that changes code (`npm run clickbench:local`, on x86-64), and natively on every one that can reach the native engine: on one thread, on four, and on four within a budget small enough to spill, on x86-64 and arm64 ([docs/ci.md](ci.md));
 - on full hits, natively, in CI's bench. In run 50579494962, at `f185ecd`, 42 of 43 matched DuckDB's answers, cached in `data/oracle-cache`, on both runners.
 
 `npm run clickbench:browser` checks them on the sample as the browser plans and runs them, in Node; it is not part of CI.

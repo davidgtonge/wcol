@@ -34,7 +34,8 @@ pub enum Shape {
     /// a hash exchange) to the window task of its partition, each computing the windows
     /// over the whole partitions it holds and, under a LIMIT, keeping its first `skip + fetch`
     /// rows; one root then sorts, limits, projects and sends them to `sink`, as
-    /// [`Shape::Rows`]'s does. Native only.
+    /// [`Shape::Rows`]'s does. Rows written as Parquet in no order go to `writers` such roots,
+    /// a file each. Native only.
     HashWindows {
         partitioning: Partitioning,
         windows: Vec<Window>,
@@ -42,6 +43,7 @@ pub enum Shape {
         limit: Option<Limit>,
         project: Option<Vec<u32>>,
         sink: Sink,
+        writers: u32,
     },
     /// A sorted export without LIMIT or OFFSET on two or more nodes: the scans split their rows
     /// by `sort` at `splits`, and each of `splits.len() + 1` range workers sorts its range,
@@ -454,7 +456,12 @@ pub(super) fn plan_shape(
     if let Some(partitioning) =
         window_exchange_for(&windows, rows.source, row_bytes, config, metadata)?
     {
+        let writers = match sink.format().is_some() && !ordered(plan) {
+            true => largest_reducer_count(config.hash_aggregate.max_shards),
+            false => 1,
+        };
         return Ok(Shape::HashWindows {
+            writers: writers.min(partitioning.partitions),
             partitioning,
             windows,
             sort,

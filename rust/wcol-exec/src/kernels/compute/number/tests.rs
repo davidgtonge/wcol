@@ -197,14 +197,11 @@ fn numbers_compute_as_duckdb_does() {
         floor[..4],
         [2.0, -3.0, 3.0, 1e308].map(|x| Some(Num::Float(x)))
     );
-    // TRY_CAST is NULL where CAST fails.
-    for (column, to, want) in [
-        (1, CastTo::TryInt32, Some(7)),
-        (0, CastTo::TryInt64, Some(7)),
-    ] {
-        let tried = run(ColumnExpr::Cast { column, to }, None).unwrap();
-        assert_eq!(tried[0], want.map(Num::Int));
-    }
+    // TRY_CAST is NULL where CAST fails: an integer past INT32, a float that is no number.
+    let tried = |column, to| run(ColumnExpr::Cast { column, to }, None).unwrap();
+    assert_eq!(tried(4, CastTo::TryInt32)[0], None);
+    assert_eq!(tried(0, CastTo::TryInt64)[0], Some(Num::Int(7)));
+    assert_eq!(tried(2, CastTo::TryInt32)[2..4], [Some(Num::Int(4)), None]);
     // Outside a domain, IEEE 754's NaN and infinities, as DuckDB gives them.
     let math = |f| run(ColumnExpr::Math { column: 2, f }, None).unwrap();
     let float = |x: f64| Some(Num::Float(x));
@@ -468,4 +465,16 @@ fn dates_and_times_give_their_fields_and_starts() {
     assert_eq!(micros(trunc!(Second)), [1_373_864_767_000_000, -1_000_000]);
     assert_eq!(time(day), [15_901, -1]);
     assert_eq!(micros(day), [15_901, -1]);
+}
+
+/// A quotient is a float's: a plan that asks for an integer one is refused when its scan opens,
+/// before any batch, as its planner's bug.
+#[test]
+fn an_integer_quotient_does_not_open() {
+    let expr = arith(ArithOp::Div, 0, 1, Type::Int);
+    let Err(error) = Number::new(&expr, &catalog(&[Int64, Int64]), |_| None, 4) else {
+        panic!("an integer quotient opened");
+    };
+    let said = "not a number expression: an integer quotient";
+    assert_eq!((error.class(), error.as_str()), (ErrorClass::Bug, said));
 }

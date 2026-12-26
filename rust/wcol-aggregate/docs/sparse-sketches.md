@@ -108,7 +108,7 @@ factor for this scheme: a factor `f` gives `f² / (f - 1)`. No free lists, no co
 The holders:
 
 - **The table.** `Config` gains `sketch_bytes`, the table's arena. A row that needs more
-  arena than is left is `Consumed::Full`, exactly as for keys: the reducer spills and the
+  arena than is left is `Consumed::Stopped`, exactly as for keys: the reducer spills and the
   emptied table takes the row. An empty table must take any row, so `sketch_bytes` is at
   least `sketches × 16,388`, as `key_bytes` is at least one longest key. `retain` (the rank
   cut) moves no sketch: it runs only before output, when nothing grows.
@@ -259,7 +259,7 @@ group and the sink, so rows could not carry slots without those holders owning a
   bytes. `FRAME_ROW_BYTES` is gone: a frame holds as many rows as fit its payload at 5 bytes a
   sketch, 1,086 rows of one 29-byte sketch where stage 4 of approx distinct allowed 63.
 - **The table** (`table.rs`) owns `Config.sketch_bytes`, at least one row's longest sketches
-  (`Invalid::SketchBytes`). A row whose sketches do not fit is `Consumed::Full`, as a key is;
+  (`Invalid::SketchBytes`). A row whose sketches do not fit is `Consumed::Stopped`, as a key is;
   a new group's key is committed only after its row merged.
 - **Run records** (`run.rs`) carry their sketches' encodings after the row words. `next`
   frames a record from the sketches' heads (`framed_len`), so a head that frames no valid

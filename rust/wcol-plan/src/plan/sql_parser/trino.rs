@@ -323,7 +323,9 @@ impl<'c, 'a> Names<'c, 'a> {
                 return self.read_compared(args.iter_mut().collect());
             }
             // No query as written has one.
-            Expr::StarBut(_) | Expr::ColumnOr { .. } => return Err("a rewritten query"),
+            Expr::StarBut(_) | Expr::ColumnOr { .. } | Expr::Resolved { .. } => {
+                return Err("a rewritten query")
+            }
             Expr::StarOf(_) => return Err("a * of one table"),
             Expr::Int(_)
             | Expr::Number(_)

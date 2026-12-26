@@ -128,7 +128,8 @@ pub(super) fn children<'e, 'a>(expr: &'e Expr<'a>) -> Vec<&'e Expr<'a>> {
         | Expr::Str(_)
         | Expr::Subquery(_)
         | Expr::Exists { .. }
-        | Expr::Null => Vec::new(),
+        | Expr::Null
+        | Expr::Resolved { .. } => Vec::new(),
     }
 }
 
@@ -184,7 +185,8 @@ pub(super) fn children_mut<'e, 'a>(expr: &'e mut Expr<'a>) -> Vec<&'e mut Expr<'
         | Expr::Str(_)
         | Expr::Subquery(_)
         | Expr::Exists { .. }
-        | Expr::Null => Vec::new(),
+        | Expr::Null
+        | Expr::Resolved { .. } => Vec::new(),
     }
 }
 

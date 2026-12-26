@@ -268,7 +268,11 @@ impl<'a> Scope<'_, 'a> {
                 return Ok(first.and_then(|(_, ty)| ty));
             }
             Expr::Call { name, args } => return self.call(&name.0.to_ascii_lowercase(), args),
-            Expr::Star | Expr::StarBut(_) | Expr::StarOf(_) | Expr::ColumnOr { .. } => {
+            Expr::Star
+            | Expr::StarBut(_)
+            | Expr::StarOf(_)
+            | Expr::Resolved { .. }
+            | Expr::ColumnOr { .. } => {
                 return Err(PlanError::Unsupported(
                     "the type of a * or an unsettled name",
                 ))

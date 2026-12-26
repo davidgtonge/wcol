@@ -392,7 +392,8 @@ pub enum Expr<'a> {
         right: Box<Expr<'a>>,
     },
 
-    /// `left [NOT] BETWEEN low AND high`, which planning lowers to comparisons.
+    /// `left [NOT] BETWEEN low AND high`, which lowering makes comparisons where it is a
+    /// term of a clause's condition, and the planner elsewhere.
     Between {
         left: Box<Expr<'a>>,
         low: Box<Expr<'a>>,
@@ -435,6 +436,12 @@ pub enum Expr<'a> {
     /// NULL, as written, or as a subquery answers it: its value without a row, or a value among
     /// its rows.
     Null,
+    /// A value planning has resolved: the column it is, and what it is as a number. Only planning
+    /// writes one, of an operand it reads more than once.
+    Resolved {
+        column: u32,
+        kind: NumberKind,
+    },
     /// A name that only the table's columns settle: `column`, an [`Expr::Ident`] or
     /// [`Expr::Qualified`], where there is one, else `otherwise`, what the query itself names
     /// so. Lowering gives it ([`super::lower`]), and planning, which knows the columns, settles

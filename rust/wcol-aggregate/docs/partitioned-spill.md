@@ -45,11 +45,11 @@ Group-hash partitioning separates independent groups. Pair-hash partitioning sep
 group's values, whose states must come back together before the group is output. So pair-hash
 partitioning never changes which partition outputs a group.
 
-- `(group, value)` pairs partition by their group's hash (`By::Group`). A partition holds every
+- `(group, value)` pairs partition by their group's hash (`Split::Groups`). A partition holds every
   pair of its groups and outputs those groups.
 - When a rebuild splits its partition, one group is the exception: the heaviest
-  (`Target::heavy`). Its pairs go to 16 partitions of their own, by the pairs' own hash
-  (`By::Key`), beside the 16 of the others. A receiving reducer's spills have no exception.
+  (`heavy` in `Target::Groups`). Its pairs go to 16 partitions of their own, by the pairs' own hash
+  (`Split::Keys`), beside the 16 of the others. A receiving reducer's spills have no exception.
 - Which group that is, is settled when the split's partitions are created, from the table then
   (`heaviest`), and holds for every spill that writes them. So a group's pairs all go one way,
   and a poor choice costs only time: what the table holds says nothing about pairs still to
@@ -58,10 +58,10 @@ partitioning never changes which partition outputs a group.
   sixteenth of the pairs, what an even partition holds. The bound hardly matters: with the
   first spill parting one too, the records spilled were within 7% from 1/64 to 1/8.
 - A partition of one group's pairs alone always has it as its heaviest, so its pairs part.
-- Each partition records how it was split (`Split.by`) and whether its folded group ends in it
-  or continues into a later one (`Fold`). Its children carry one folded group between them. The
-  last child rebuilt that holds any segment ends it (`settle_folds`); every other child
-  continues it. An empty child is never rebuilt, so it cannot end the group.
+- Each partition records how a spill splits it (`Holds`) and, if by key, whether its folded group
+  ends in it or continues into a later one (`Fold`). Its children carry one folded group between
+  them. The last child rebuilt that holds any segment ends it (`settle_folds`); every other
+  child continues it. An empty child is never rebuilt, so it cannot end the group.
 - Under a rank, a partition is output in two passes: one over its table, which folds and
   counts, and one over the groups the rank kept. Only the table's pass hands the carried group
   on. A partition that carries a group holds that group alone, which a rank keeps in one round,

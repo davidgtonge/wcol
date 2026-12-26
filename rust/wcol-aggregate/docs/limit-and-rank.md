@@ -163,7 +163,7 @@ ones, shorter strings first, and a NULL in the first key part before a NULL in t
 
 `Limit::cut` is `None`, `Any`, `Least` or `Rank(aggregate)`. A query with a LIMIT and no ORDER
 BY may return any `skip + fetch` groups. A reducer whose groups are whole outputs
-the first `skip + fetch` it reaches and no more (`spill::output_table`): `Reducer::owed` counts
+the first `skip + fetch` it reaches and no more (`spill::cut_groups`): `Common::owed` counts
 down across partitions, and once it is 0 the reducer closes, leaving its other spilled partitions
 unread. Without it, Q17 sent the finaliser every group: 1.48 GB on full hits, which it spilled
 again. `Any` is refused for pairs, which fold only as they are output, and for an ungrouped

@@ -147,7 +147,8 @@ impl Columns {
                 continue;
             }
             if let Some((i, need)) = each!(v, v => first_unfit(v, p.rows(0..end), w)) {
-                (end, stop) = (i, Some(Stop::Widen(Widen { column: c, need })));
+                let to = width_of(op, need).ok_or(AggError::Overflow)?;
+                (end, stop) = (i, Some(Stop::Widen(Widen { column: c, to })));
             }
         }
         // Counts and sums add up: each column takes what it can, and the columns before it
@@ -163,9 +164,9 @@ impl Columns {
             let (applying, fresh) = (&ids[..end], fresh.min(end));
             if let Err(Halt(i, total)) = each!(v, v => add_rows(v, applying, fresh, p, w)) {
                 take_back(layout, &mut stores[..c], ids, p, i..end);
-                let widen = total.filter(|&need| width_of(op, need).is_some());
-                overflow = widen.is_none();
-                stop = widen.map(|need| Stop::Widen(Widen { column: c, need }));
+                let to = total.and_then(|need| width_of(op, need));
+                overflow = to.is_none();
+                stop = to.map(|to| Stop::Widen(Widen { column: c, to }));
                 end = i;
             }
         }

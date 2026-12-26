@@ -18,7 +18,7 @@ use crate::plan::physical_plan::{
 use crate::plan::refusal::refused;
 use crate::plan::result::{
     export_steps, finalize_steps, result_columns, row_file, row_frames, row_steps,
-    window_task_steps,
+    window_root_steps, window_task_steps,
 };
 use crate::plan::sql_parser::{
     arrange, break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Names,
@@ -433,7 +433,8 @@ pub(crate) fn shape_graph(
             let window = window_task_steps(windows, sort, *limit, project.as_deref());
             let project = root_project(*sink, project, columns);
             let file = row_file(*sink, catalog(&programs), windows, columns)?;
-            let root = row_steps(&[], sort, *limit, project.as_deref(), file);
+            let project = project.as_deref();
+            let root = window_root_steps(windows, catalog(&programs), sort, *limit, project, file)?;
             let root = fetched(*sink, root);
             let tasks = (partitioning.partitions, *writers);
             build_hash_window_graph(programs, config, window, root, tasks)

@@ -9,7 +9,7 @@ use crate::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_aggregate::Fold;
 use wcol_data::error::WcolResult;
 pub(crate) use wcol_data::text_end;
-use wcol_data::{utf8_span, Entry, EntryKind, OwnedWcolBatch, WcolColumn};
+use wcol_data::{Entry, EntryKind, OwnedWcolBatch, WcolColumn};
 
 mod plain;
 pub use plain::push_wide_integer_column;
@@ -66,27 +66,14 @@ pub struct GatheredRows {
 impl GatheredRows {
     /// The selected rows of `batches`, which share their columns, in the order they came. A
     /// column is copied at a time, and each batch lets its own go once it is.
-    pub fn gather(batches: Vec<OwnedWcolBatch>) -> WcolResult<Self> {
-        let kinds = column_kinds(&batches)?;
-        Self::gather_as(batches, kinds)
-    }
-
-    /// [`Self::gather`] for rows a scan sent, whose text is a table's and never a SUM's: it is
-    /// text whatever it spells, so some of the rows order as they do among all.
-    pub fn gather_scanned(batches: Vec<OwnedWcolBatch>) -> WcolResult<Self> {
-        let mut kinds = column_kinds(&batches)?;
-        for (_, kind) in &mut kinds {
-            if *kind == Resolved::Wide {
-                *kind = Resolved::Bytes;
-            }
-        }
-        Self::gather_as(batches, kinds)
-    }
-
-    fn gather_as(
-        mut batches: Vec<OwnedWcolBatch>,
-        kinds: Vec<(u32, Resolved)>,
-    ) -> WcolResult<Self> {
+    ///
+    /// A column is of the type its batches hold, the same in each: a table's text is text
+    /// whatever it spells. Those of `sums` are the plan's integer sums, which
+    /// [`push_wide_integer_column`] wrote: `i64`, or exact decimal text in a batch where one
+    /// outgrew it. They order as integers, not as bytes ("9" after "10"), and where every one
+    /// fits `i64` after all they are `i64`.
+    pub fn gather(mut batches: Vec<OwnedWcolBatch>, sums: &[u32]) -> WcolResult<Self> {
+        let kinds = column_kinds(&batches, sums)?;
         let rows = batches.iter().map(|batch| selected(batch).count()).sum();
         // From the last column, which a batch lets go without moving its others.
         let mut columns = Vec::with_capacity(kinds.len());
@@ -102,6 +89,11 @@ impl GatheredRows {
                     push_rows(&mut gathered, &col, selected(batch))?;
                 }
                 batch.drop_last_column();
+            }
+            if let ColData::Wide(values) = &gathered.data {
+                if let Ok(narrow) = values.iter().map(|&value| i64::try_from(value)).collect() {
+                    gathered.data = ColData::I64(narrow);
+                }
             }
             columns.push(gathered);
         }
@@ -134,7 +126,7 @@ impl GatheredRows {
         }
         let mut columns = Vec::new();
         for (index, (_, group)) in groups.into_iter().enumerate() {
-            let read = Self::gather(group)?.columns;
+            let read = Self::gather(group, &[])?.columns;
             let order = places(&read, row_id, ids)?;
             // Every group holds the row id: it goes once, with the first.
             for col in read {
@@ -303,102 +295,32 @@ fn places(columns: &[PlainCol], row_id: u32, ids: &[i64]) -> WcolResult<Vec<usiz
         .collect()
 }
 
-/// What the batches say about one column so far.
-struct ColumnEvidence {
-    id: u32,
-    kind: Resolved,
-    saw_i64: bool,
-    /// Every text value seen is a canonical integer.
-    integer_text: bool,
-    /// Some text value is an integer outside `i64`.
-    past_i64: bool,
-}
-
-/// Each column's id and sort type across `batches`. A finalized integer `SUM` is `i64`, or
-/// exact decimal text in a batch where it outgrew `i64` ([`push_wide_integer_column`]): a
-/// column whose text is all canonical integers, and that is `i64` in another batch or holds
-/// a value past `i64`, sorts as one wide integer column. Otherwise ORDER BY would compare
-/// such sums as bytes ("9" after "10"), and a column `i64` in one reducer's rows and text
-/// in another's could not be sorted at all.
-fn column_kinds<'a>(
-    batches: impl IntoIterator<Item = &'a OwnedWcolBatch>,
-) -> WcolResult<Vec<(u32, Resolved)>> {
-    let mut evidence: Vec<ColumnEvidence> = Vec::new();
+/// Each column's id and sort type across `batches`: what every batch holds it as, or a wide
+/// integer where `sums` names it ([`GatheredRows::gather`]).
+fn column_kinds(batches: &[OwnedWcolBatch], sums: &[u32]) -> WcolResult<Vec<(u32, Resolved)>> {
+    let mut kinds: Option<Vec<(u32, Resolved)>> = None;
     let mut view_buf = Vec::new();
     for batch in batches {
-        let view = batch.view_with(&mut view_buf);
-        if evidence.is_empty() {
-            evidence = view
-                .columns
-                .iter()
-                .map(|col| ColumnEvidence {
-                    id: col.column(),
-                    kind: resolved_data(col),
-                    saw_i64: false,
-                    integer_text: true,
-                    past_i64: false,
-                })
-                .collect();
-        }
-        if view.columns.len() != evidence.len() {
-            return Err("sort batches have different columns".into());
-        }
-        for (seen, col) in evidence.iter_mut().zip(view.columns) {
-            if col.column() != seen.id {
+        let columns = batch.view_with(&mut view_buf).columns;
+        let of_batch = columns.iter().map(|col| {
+            let kind = match sums.contains(&col.column()) {
+                true => Resolved::Wide,
+                false => resolved_data(col),
+            };
+            (col.column(), kind)
+        });
+        let of_batch: Vec<_> = of_batch.collect();
+        let ids = |kinds: &[(u32, Resolved)]| kinds.iter().map(|kind| kind.0).collect::<Vec<_>>();
+        match &kinds {
+            None => kinds = Some(of_batch),
+            Some(seen) if ids(seen) != ids(&of_batch) => {
                 return Err("sort batches have different columns".into());
             }
-            match col {
-                WcolColumn::I64 { .. } => seen.saw_i64 = true,
-                WcolColumn::Utf8 {
-                    offsets,
-                    lengths,
-                    bytes,
-                    nulls,
-                    ..
-                } if seen.integer_text => {
-                    for row in 0..view.row_count {
-                        if nulls[row] == 0 {
-                            continue;
-                        }
-                        let text = utf8_span(offsets, *lengths, bytes, row);
-                        match canonical_integer(text) {
-                            Some(value) => seen.past_i64 |= i64::try_from(value).is_err(),
-                            None => {
-                                seen.integer_text = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-                WcolColumn::DictId { .. } => seen.integer_text = false,
-                _ => {}
-            }
-            let kind = resolved_data(col);
-            if kind != seen.kind && seen.kind != Resolved::Wide {
-                let integer = matches!(
-                    (seen.kind, kind),
-                    (Resolved::I64, Resolved::Bytes) | (Resolved::Bytes, Resolved::I64)
-                );
-                if !integer {
-                    return Err("sort column changed type".into());
-                }
-                seen.kind = Resolved::Wide;
-            }
+            Some(seen) if *seen != of_batch => return Err("sort column changed type".into()),
+            Some(_) => {}
         }
     }
-    evidence
-        .into_iter()
-        .map(|seen| {
-            let kind = match seen.kind {
-                Resolved::Wide if !seen.integer_text => {
-                    return Err("sort column changed type".into());
-                }
-                Resolved::Bytes if seen.integer_text && seen.past_i64 => Resolved::Wide,
-                kind => kind,
-            };
-            Ok((seen.id, kind))
-        })
-        .collect()
+    Ok(kinds.unwrap_or_default())
 }
 
 /// `text` as an integer if it is one in canonical form (no sign on zero, no leading zeros):
@@ -429,7 +351,7 @@ fn resolved_data(col: &WcolColumn<'_>) -> Resolved {
     }
 }
 
-/// Append `src`'s `rows` to `col`, whose type [`column_kinds`] found for them.
+/// Append `src`'s `rows` to `col`, of the type [`column_kinds`] gave them.
 fn push_rows(
     col: &mut PlainCol,
     src: &WcolColumn<'_>,
@@ -511,7 +433,7 @@ pub(crate) fn sort_rows(
     batches: &[OwnedWcolBatch],
     keys: &[RowSortKey],
 ) -> WcolResult<OwnedWcolBatch> {
-    let mut rows = GatheredRows::gather(batches.to_vec())?;
+    let mut rows = GatheredRows::gather(batches.to_vec(), &[])?;
     rows.sort(keys)?;
     Ok(rows.next_batch(usize::MAX)?.unwrap_or_default())
 }

@@ -66,7 +66,7 @@ fn aggregate(kind: AggKind, column: Option<u32>, frame: Frame) -> WindowFunction
 
 /// `batches`' rows, each with a column for each of `windows`, as one batch.
 fn window_rows(batches: &[OwnedWcolBatch], windows: &[Window]) -> WcolResult<OwnedWcolBatch> {
-    let mut rows = GatheredRows::gather(batches.to_vec())?;
+    let mut rows = GatheredRows::gather(batches.to_vec(), &[])?;
     add_windows(&mut rows, windows)?;
     Ok(rows.next_batch(usize::MAX)?.unwrap_or_default())
 }
@@ -295,7 +295,7 @@ fn a_cut_keeps_its_rows_whole_and_text_as_text() {
         ..window(WindowFunction::Rank, &[0], &[key(1, true)])
     };
     let rows = cut(vec![rows], &limited).unwrap();
-    let mut rows = GatheredRows::gather_scanned(vec![rows]).unwrap();
+    let mut rows = GatheredRows::gather(vec![rows], &[]).unwrap();
     add_windows(&mut rows, &[rank, limited]).unwrap();
     let out = rows.next_batch(usize::MAX).unwrap().unwrap();
     assert_eq!(cells(&out, 1), strings(&[past, "9", "8"]));

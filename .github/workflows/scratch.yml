@@ -1,0 +1,63 @@
+name: Scratch, not to merge
+
+# Which part of Node crashes on wcol-aggregate's unit tests as Wasm (PR #548).
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  wasm:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "0 as CI ran it", node: 22.23.5 }
+          - { name: "1 baseline compiler only", node: 22.23.5, flags: --no-wasm-tier-up }
+          - { name: "2 optimising compiler only", node: 22.23.5, flags: --no-liftoff }
+          - { name: "3 larger stack", node: 22.23.5, flags: --stack-size=60000, stack: unlimited }
+          - { name: "4a Node 24", node: 24 }
+          - { name: "4b Node 26", node: 26 }
+          - { name: "5a one test", node: 22.23.5, test: clustered_runs_stay_local_under_adaptive }
+          - { name: "5b one test, a tenth of its rows", node: 22.23.5, test: clustered_runs_stay_local_under_adaptive, cut: true }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Rust toolchain
+        working-directory: rust
+        run: |
+          rustup show active-toolchain
+          rustup target add wasm32-wasip1
+      - name: A tenth of the rows
+        if: matrix.cut
+        run: |
+          sed -i '/fn clustered_runs_stay_local_under_adaptive/,/^}/s/0\.\.2000/0..200/' rust/wcol-aggregate/src/combine/tests.rs
+          git diff --exit-code && exit 1 || true
+      - name: Build
+        run: cd rust && cargo test --locked -p wcol-aggregate --lib --target wasm32-wasip1 --no-run
+      - name: Run
+        working-directory: rust/wcol-aggregate
+        env:
+          FLAGS: ${{ matrix.flags }}
+          TEST: ${{ matrix.test }}
+          STACK: ${{ matrix.stack }}
+        run: |
+          [ -z "$STACK" ] || ulimit -s "$STACK"
+          node --version; node -p 'process.versions.v8'; uname -m; echo "stack limit: $(ulimit -s)"
+          file=$(ls ../target/wasm32-wasip1/debug/deps/wcol_aggregate-*.wasm)
+          sha256sum "$file"
+          for round in 1 2; do
+            start=$(date +%s)
+            code=0
+            node --no-warnings $FLAGS ../../scripts/run-wasi.mjs "$file" --no-capture $TEST > out.txt 2>&1 || code=$?
+            echo "round $round: exit code $code after $(($(date +%s) - start)) s"
+            tail -4 out.txt | cut -c1-300
+            [ "$code" = 0 ] || failed=1
+          done
+          [ -z "$failed" ]

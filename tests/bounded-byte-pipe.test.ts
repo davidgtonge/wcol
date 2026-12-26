@@ -6,7 +6,7 @@ import { pumpSyntheticBytes } from "./helpers/streams.ts";
 
 describe("bounded byte pipe", () => {
   it("transfers all bytes", async () => {
-    const pipe = createBoundedBytePipe(64 * 1024);
+    const pipe = createBoundedBytePipe({ maxBufferedBytes: 64 * 1024 });
     const pump = pumpSyntheticBytes(pipe.writable, 500_000, 17_000);
     const drained = drainReadable(pipe.readable);
     await pump;
@@ -18,7 +18,7 @@ describe("bounded byte pipe", () => {
 
   it("limits buffered bytes when the consumer is slow", async () => {
     const cap = 128 * 1024;
-    const pipe = createBoundedBytePipe(cap);
+    const pipe = createBoundedBytePipe({ maxBufferedBytes: cap });
     const total = 4 * 1024 * 1024;
     const pump = pumpSyntheticBytes(pipe.writable, total, 64 * 1024);
     const drained = drainReadable(pipe.readable, { delayMs: 5 });

@@ -1,8 +1,9 @@
 //! Spilled blocks kept in memory ([`Blocks`]): where a run's next block goes, and keeping and
 //! taking one.
 
-use super::rebuild::{read_done, NO_REBUILD};
-use crate::{oom, vec_with, Error, Reducer, Run};
+use super::rebuild::read_done;
+use super::Rebuild;
+use crate::{oom, vec_with, Config, Error, Reducer, Run};
 
 /// Spilled blocks kept in memory, in the order written, so by run and offset, each its own
 /// length; the bytes they hold, and those the host granted to keep them and their list, which
@@ -34,8 +35,8 @@ pub(super) enum Place {
 /// other holds `taken`.
 ///
 /// [`Config::block_memory`]: crate::Config::block_memory
-pub(crate) fn block_budget(r: &Reducer, taken: usize) -> usize {
-    r.config.block_memory.saturating_sub(taken)
+pub(crate) fn block_budget(config: &Config, taken: usize) -> usize {
+    config.block_memory.saturating_sub(taken)
 }
 
 /// Where a run's next block goes: memory, while the bytes granted hold a spill block more and
@@ -45,7 +46,7 @@ pub(crate) fn block_budget(r: &Reducer, taken: usize) -> usize {
 /// holds for the rest of the run, so once a block goes to the host the rest of its run does:
 /// the host holds a suffix of each run.
 pub(super) fn place(r: &Reducer) -> Place {
-    let most = block_budget(r, r.held.saturating_sub(r.dims.most_held));
+    let most = block_budget(&r.config, r.held.saturating_sub(r.dims.most_held));
     let (io, b) = (r.config.io_bytes, &r.blocks);
     let need = b
         .held
@@ -110,22 +111,26 @@ pub(super) fn keep(r: &mut Reducer, run: Run, len: usize) -> Result<Run, Error> 
     })
 }
 
-/// Read the block kept in memory at `at` of `run`: it becomes the read buffer, as a read the
-/// host fills, and is freed with the buffer it replaces. A block is whole, so nothing is left
-/// unread of the one before.
-pub(super) fn take_block(r: &mut Reducer, run: u64, at: u64) -> Result<(), Error> {
-    let kept = &mut r.blocks.kept;
+/// Read the block kept in memory at `at` of the run of the segment `b` is in: it becomes the
+/// read buffer `read`, as a read the host fills, and is freed with the buffer it replaces. A
+/// block is whole, so nothing is left unread of the one before. Its length.
+pub(super) fn take_block(
+    blocks: &mut Blocks,
+    b: &mut Rebuild,
+    read: &mut Box<[u8]>,
+    at: u64,
+) -> Result<usize, Error> {
     let missing = Error::Internal("a block kept in memory is missing");
-    let i = kept.binary_search_by_key(&(run, at), |k| k.0);
-    let (_, block) = kept.remove(i.map_err(|_| missing)?);
+    let i = blocks
+        .kept
+        .binary_search_by_key(&(b.segment.run, at), |k| k.0);
+    let (_, block) = blocks.kept.remove(i.map_err(|_| missing)?);
     let len = block.len();
-    r.blocks.held -= len;
-    let b = r.rebuild.as_mut().ok_or(NO_REBUILD)?;
+    blocks.held -= len;
     if b.cursor.pos != b.cursor.end {
         return Err(Error::Internal("a block in memory follows part of another"));
     }
-    r.ws.read = block;
+    *read = block;
     read_done(b, 0, len);
-    r.stats.spill.read.bytes += len as u64;
-    Ok(())
+    Ok(len)
 }

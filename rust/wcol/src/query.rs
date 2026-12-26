@@ -22,7 +22,7 @@ use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 use crate::export::{self, parquet_job, run_export, Exported, Options, Target, Unfinished};
 use crate::file_version::FileVersion;
 use crate::native_job::{
-    default_scans, graph_run, json_job, last_graph, plan, remote_scans, run_job, run_steps,
+    self, default_scans, graph_run, json_job, last_graph, plan, remote_scans, run_job, run_steps,
     table_file, JobRun, NativeTable,
 };
 use crate::run_native::{run_until_stopped, Executor, RangeRead, Source, Threads, IO_PLACES};
@@ -71,6 +71,14 @@ pub struct Tables {
     files: Vec<OpenFile>,
 }
 
+/// A file to open.
+#[derive(Clone, Copy)]
+pub(crate) struct ToOpen<'a> {
+    pub path: &'a Path,
+    /// Whether, if it is CSV, it is read as one split ([`Table::uncut`]).
+    pub uncut: bool,
+}
+
 pub(crate) struct OpenFile {
     /// What planning reads of it.
     pub read: TableFile,
@@ -117,23 +125,18 @@ impl Tables {
     /// may be given names by those it answers, whom it would let send requests from its network
     /// and with its credentials.
     pub fn open(tables: Vec<Table>) -> WcolResult<Self> {
-        Self::open_with(tables, |files| {
-            files
-                .map(|(path, uncut)| OpenFile::here(path, uncut))
-                .collect()
-        })
+        Self::open_with(tables, |files| files.map(OpenFile::here).collect())
     }
 
-    /// Open `tables`, their files by `open`, which is given each one's path and whether it is read
-    /// as one split.
+    /// Open `tables`, their files by `open`, which is given each one in the tables' order.
     pub(crate) fn open_with(
         tables: Vec<Table>,
-        open: impl FnOnce(&mut dyn Iterator<Item = (&Path, bool)>) -> WcolResult<Vec<OpenFile>>,
+        open: impl FnOnce(&mut dyn Iterator<Item = ToOpen<'_>>) -> WcolResult<Vec<OpenFile>>,
     ) -> WcolResult<Self> {
         check_table_names(tables.iter().map(|table| table.name.as_str()))?;
         let files = open(&mut tables.iter().flat_map(|table| {
-            let paths = table.files.iter();
-            paths.map(move |path| (path.as_path(), table.uncut))
+            let uncut = table.uncut;
+            (table.files.iter()).map(move |path| ToOpen { path, uncut })
         }))?;
         Ok(Self { files, tables })
     }
@@ -344,7 +347,7 @@ impl Query {
 }
 
 impl OpenFile {
-    pub fn here(path: &Path, uncut: bool) -> WcolResult<Self> {
+    pub fn here(ToOpen { path, uncut }: ToOpen<'_>) -> WcolResult<Self> {
         if is_elsewhere(path) {
             // Without its name, as a URL's query may be a signature.
             let why = "only the `wcol` command reads files in S3 and at URLs";
@@ -369,14 +372,30 @@ impl OpenFile {
     }
 }
 
+/// The name of a file that is not on this machine, by what its scheme says reads it.
+#[cfg_attr(not(feature = "remote"), allow(dead_code))]
+pub(crate) enum Elsewhere<'a> {
+    S3(&'a str),
+    Web(&'a str),
+}
+
+/// `path` as the name of a file in S3 or at a URL, if it is one, and not of one on this machine.
+pub(crate) fn elsewhere(path: &Path) -> Option<Elsewhere<'_>> {
+    let name = path.to_str()?;
+    let (scheme, _) = name.split_once("://")?;
+    let is_any = |of: &[&str]| of.iter().any(|known| scheme.eq_ignore_ascii_case(known));
+    if is_any(&["s3", "s3a", "s3n"]) {
+        Some(Elsewhere::S3(name))
+    } else if is_any(&["https", "http"]) {
+        Some(Elsewhere::Web(name))
+    } else {
+        None
+    }
+}
+
 /// Whether `path` names a file in S3 or at a URL, and not one on this machine.
 pub(crate) fn is_elsewhere(path: &Path) -> bool {
-    let scheme = path.to_str().and_then(|path| path.split_once("://"));
-    scheme.is_some_and(|(scheme, _)| {
-        ["s3", "s3a", "s3n", "https", "http"]
-            .iter()
-            .any(|known| scheme.eq_ignore_ascii_case(known))
-    })
+    elsewhere(path).is_some()
 }
 
 /// `columns`, each with its type.
@@ -392,10 +411,7 @@ fn named(columns: &[ResultColumn], types: &[ResultType]) -> Vec<Column> {
 fn sinks(exec: &ExecutionPlan) -> u64 {
     match exec {
         ExecutionPlan::Footer(_) => 1,
-        ExecutionPlan::Graph { tasks, edges, .. } => {
-            let unread = |id| edges.iter().all(|edge| edge.from != id);
-            tasks.iter().filter(|task| unread(task.id)).count() as u64
-        }
+        ExecutionPlan::Graph { tasks, edges, .. } => native_job::sinks(tasks, edges).count() as u64,
     }
 }
 
@@ -553,4 +569,31 @@ fn in_order(batch: OwnedWcolBatch, ids: &[u32]) -> WcolResult<Batch> {
         rows,
         columns: columns.collect::<WcolResult<_>>()?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scheme_says_what_reads_a_file_that_is_elsewhere() {
+        let s3 = ["s3://b/k.parquet", "S3A://b/k.parquet", "s3n://b/k.parquet"];
+        for name in s3 {
+            let found = elsewhere(Path::new(name));
+            assert!(matches!(found, Some(Elsewhere::S3(found)) if found == name));
+        }
+        for name in ["https://h/k.parquet", "HTTP://h/k.parquet"] {
+            let found = elsewhere(Path::new(name));
+            assert!(matches!(found, Some(Elsewhere::Web(found)) if found == name));
+        }
+        // A scheme that nothing reads, and a name that only starts as one does, are files here.
+        for name in [
+            "ftp://h/k.parquet",
+            "http/k.parquet",
+            "s3.parquet",
+            "/a/b.parquet",
+        ] {
+            assert!(!is_elsewhere(Path::new(name)), "{name}");
+        }
+    }
 }

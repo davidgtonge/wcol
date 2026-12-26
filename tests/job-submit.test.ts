@@ -266,6 +266,15 @@ describe("job submission", () => {
     }
   });
 
+  it("answers a job id used before, sent again with an idempotency key, with 409", async () => {
+    const jobs = coordinator({});
+    assert.equal((await jobs.fetch(countJob("taken"))).status, 200);
+    const response = await jobs.fetch(countJob("taken", { idempotencyKey: "new-key" }));
+    const text = await response.text();
+    assert.equal(response.status, 409, text);
+    assert.equal(JSON.parse(text).error, "job id was used with a different request");
+  });
+
   it("answers a superseded request with where its job stands", async () => {
     const body = JSON.stringify({
       jobId: "job",

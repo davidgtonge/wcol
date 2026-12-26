@@ -188,7 +188,16 @@ A file of a few hundred bytes can claim billions of rows, which take minutes to 
 
 ## Errors
 
-`wcol` exits with 0 when it has printed or written the answer. For any problem it exits with 1, prints nothing to standard output, and says what is wrong on standard error:
+`wcol` exits with 0 when it has printed or written the answer. For any problem it prints nothing to standard output, says what is wrong on standard error, and exits with a code that says whose problem it is:
+
+| Exit code | What went wrong | Try again? |
+|---|---|---|
+| 1 | The command, the query or a file is wrong: an option is misspelled, a column is unknown, a file is not Parquet, `--output` names something that is there | Not until you have fixed it |
+| 2 | WCOL does not do this: SQL it does not run, a query that needs more than `--memory` or `--timeout` allow | Not as it is. Change the query or the limits |
+| 3 | Something outside WCOL failed: a server is away, the disk is full, the answer could not be printed | Yes, later |
+| 4 | WCOL is at fault. Please [report it](https://github.com/davidgtonge/wcol/issues) | No |
+
+A command that a signal stops, as Ctrl-C does, ends as the signal ends it.
 
 ```sh
 wcol hits_subset_500k.parquet "SELECT Region FROM hits"

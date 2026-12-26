@@ -122,7 +122,7 @@ export type PreparedTask = {
 };
 
 /** Bounds tasks being opened. A scan opens inside it and runs outside it. */
-export type OpenLimit = <T>(open: () => Promise<T>) => Promise<T>;
+type OpenLimit = <T>(open: () => Promise<T>) => Promise<T>;
 
 /** Where a host runs a graph's tasks: one adapter, whatever the graph's shape. */
 export type GraphRemote = {

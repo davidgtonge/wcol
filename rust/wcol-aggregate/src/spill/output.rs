@@ -9,12 +9,12 @@ use crate::grow::{ask_to_grow, ask_to_widen, refit};
 use crate::machine::{issue, table_rows};
 use crate::pack::{Packing, CANONICAL, MAX_FIXED};
 use crate::rank;
-use crate::schema::group_hash;
+use crate::schema::{group_hash, Schema};
 use crate::stream::HEADER_BYTES;
 use crate::table::{
-    self, clear, retain_counts, retain_ids, upsert, Batch, Consumed, FoldError, Part,
+    self, clear, retain_counts, retain_ids, upsert, Batch, Consumed, FoldError, GroupTable, Part,
 };
-use crate::{Charge, Error, Group, Io, Phase, Reducer};
+use crate::{Charge, Error, Group, Io, Phase, Reducer, Workspace};
 
 /// Output the table's groups, which are whole: those that never spilled, or a rebuilt
 /// partition's. Pairs fold into their groups first ([`fold`]). Groups go in table order,
@@ -82,7 +82,7 @@ pub(crate) fn fold(r: &mut Reducer) -> Result<(), Error> {
     let (s, t, ws) = (&r.config.schema, &mut r.table, &mut r.ws);
     let groups = table::group_pairs(t, s, &mut ws.order);
     if groups == 1 {
-        fold_one(r)?;
+        fold_one(s, t, ws, &mut r.carried)?;
         match r.fold {
             Fold::Continues => output_done(r),
             Fold::Ends => {
@@ -114,8 +114,12 @@ pub(crate) fn fold(r: &mut Reducer) -> Result<(), Error> {
 /// ([`crate::schema::Schema::pair_group`]). A pair's contribution merges into it
 /// ([`fold::contribute`]); when every aggregate is a COUNT(DISTINCT), that is counting the
 /// present values, reading no state.
-fn fold_one(r: &mut Reducer) -> Result<(), Error> {
-    let (s, t, ws) = (&r.config.schema, &r.table, &mut r.ws);
+fn fold_one(
+    s: &Schema,
+    t: &GroupTable,
+    ws: &mut Workspace,
+    carried: &mut Option<usize>,
+) -> Result<(), Error> {
     let (pair, g) = (t.key(0), &mut ws.folded);
     let at = s.pair_group(pair).map_or(0, |(at, _)| at);
     let out = s.output().packing();
@@ -129,14 +133,14 @@ fn fold_one(r: &mut Reducer) -> Result<(), Error> {
         }
         _ => &pair[..at],
     };
-    match r.carried {
+    match *carried {
         Some(len) if g.key[..len] != *group => {
             return Err(Error::Internal("pairs split by their hash hold two groups"))
         }
         Some(_) => {}
         None => {
             g.key[..group.len()].copy_from_slice(group);
-            (g.hash, r.carried) = (group_hash(s, pair), Some(group.len()));
+            (g.hash, *carried) = (group_hash(s, pair), Some(group.len()));
             g.row.fill(0);
             g.sketches.clear();
         }

@@ -94,7 +94,7 @@ describe("the errors WCOL makes", () => {
     latch.seal();
     assert.throws(() => latch.accept(0, new ReadableStream()), classed("bug", /^acceptScanEdge after seal$/));
     assert.throws(() => createSharedBytePool(0), classed("bug", /^byte pool must be positive$/));
-    assert.throws(() => new R2MultipartWritePort({} as never, "key", 3, undefined, 1), classed("bug", /^multipart parts must be at least \d+ bytes$/));
+    assert.throws(() => new R2MultipartWritePort({} as never, "key", { partBytes: 1 }), classed("bug", /^multipart parts must be at least \d+ bytes$/));
     assert.throws(() => createSharedBytePool(8).tryAcquire(9), classed("bug", /^chunk is 9 bytes and the byte pool is 8$/));
   });
 

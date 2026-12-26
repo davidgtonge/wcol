@@ -19,7 +19,6 @@ use jobs::{
     same_answer, table_answer, thread_counts, FileRun,
 };
 use wcol::native_job::run_job;
-use wcol::run_native::{check_budget, run_native, Executor, NativeError, Order, Source, Threads};
 use wcol_data::error::ErrorClass;
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::stream_pool::{
@@ -30,6 +29,9 @@ use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::scan::program::ScanProgram;
 use wcol_exec::transport::port_budget::{Slots, EDGE_BYTES};
 use wcol_exec::transport::spill::RunParts;
+use wcol_host::run_native::{
+    check_budget, run_native, Executor, NativeError, Order, Source, Threads,
+};
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
 use wcol_plan::plan::job_plan::{

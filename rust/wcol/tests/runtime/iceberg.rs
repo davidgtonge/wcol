@@ -10,7 +10,7 @@ use compact_parquet_thrift::encode::{
 use jobs::{footer, hits_subset_path};
 use serde_json::{json, Value};
 use wcol::native_job::run_job;
-use wcol::run_native::{Order, Source};
+use wcol_host::run_native::{Order, Source};
 use wcol_plan::plan::iceberg_table::IcebergTable;
 use wcol_plan::plan::job::parse_job;
 use wcol_plan::plan::job_plan::{plan_next, PlanRequest};

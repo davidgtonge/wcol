@@ -25,8 +25,6 @@ pub mod query;
 #[cfg(feature = "remote")]
 mod remote;
 
-// The host's runtime is `wcol-host`'s. These are the paths it had when it was here, kept for
-// programs outside this repository; code here names `wcol_host`.
-#[cfg(unix)]
-pub use wcol_host::usage;
-pub use wcol_host::{alloc_track, run_native, usable_memory};
+// The host's types that this crate's own functions take and give, so that their caller can name
+// them. Everything else of the host's is `wcol_host`'s to name.
+pub use wcol_host::run_native::{Executor, NativeRun, Order, Source, Threads};

@@ -19,9 +19,9 @@ use wcol::export::{
     parquet_job, run_export, Exported, Options, Progress, Target, Unfinished, Written,
 };
 use wcol::native_job::{footer, plan, table_file, NativeTable};
-use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_data::catalog::{Logical, PhysicalType, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_host::run_native::{Executor, Order, Source, Threads};
 use wcol_parquet::footer::Leaf;
 use wcol_parquet::footer_plan::Chunk;
 use wcol_parquet::Plan;

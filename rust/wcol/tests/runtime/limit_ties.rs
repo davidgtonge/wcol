@@ -30,9 +30,9 @@ use jobs::{
     capped_json_body, executors, fixture_path, hits_subset_path, job, json_job, json_rows,
     last_json_job, native_answer,
 };
-use wcol::run_native::{run_native, Executor, Order, Source};
 use wcol_aggregate::Cut;
 use wcol_exec::program::types::{KeyOrder, SortKey, SortTarget};
+use wcol_host::run_native::{run_native, Executor, Order, Source};
 use wcol_plan::plan::job_plan::JobPlan;
 use wcol_plan::plan::late_rows::plan_late_pick;
 use wcol_plan::plan::{plan_sql, ExecutionPlan, PhysicalPlannerConfig, Shape, TaskProgram};

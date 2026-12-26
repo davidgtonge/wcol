@@ -105,6 +105,28 @@ fn ranks_number_peers_alike_in_each_partition_nulls_last() {
 }
 
 #[test]
+fn percent_ranks_and_cumulative_shares_follow_peers_in_each_partition() {
+    let rows = [batch(&[P, O])];
+    let by = |function, order: &[SortKey]| run(&rows, window(function, &[0], order)).1;
+    let ordered = [key(1, true)];
+    assert_eq!(
+        by(WindowFunction::PercentRank, &ordered),
+        strings(&["1", "0", "0", "1", "0", "1", "0"])
+    );
+    let third = "0.6666666666666666";
+    assert_eq!(
+        by(WindowFunction::CumeDist, &ordered),
+        strings(&["1", "0.5", third, "1", third, "1", "0.5"])
+    );
+    // Without ORDER BY every row is a peer; a partition of one row has no other to rank by.
+    assert_eq!(by(WindowFunction::PercentRank, &[]), strings(&["0"; 7]));
+    assert_eq!(by(WindowFunction::CumeDist, &[]), strings(&["1"; 7]));
+    let one = [batch(&[&[Some(1)]])];
+    let rank = window(WindowFunction::PercentRank, &[], &[key(0, false)]);
+    assert_eq!(run(&one, rank).1, strings(&["0"]));
+}
+
+#[test]
 fn rows_go_on_in_the_order_they_came() {
     let rows = [batch(&[P, O])];
     let out = window_rows(&rows, &[window(WindowFunction::RowNumber, &[0], &[])]).unwrap();

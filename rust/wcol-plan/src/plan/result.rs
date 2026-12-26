@@ -188,10 +188,10 @@ fn printed(print: Print, physical: PhysicalType) -> (PhysicalType, Logical) {
     (physical, logical(print, physical))
 }
 
-/// The Parquet column of `window`, which [`row_export`] names: a rank or count is INT64, a
-/// SUM of integers or booleans too, other SUMs and AVG are DOUBLE, and a SUM or AVG of no value
-/// is NULL. One that takes a column's values is typed as it, a plain number's as its SUM is,
-/// and NULL where it takes none.
+/// The Parquet column of `window`, which [`row_export`] names: a rank or count is INT64,
+/// PERCENT_RANK and CUME_DIST are DOUBLE, a SUM of integers or booleans is INT64, other SUMs and
+/// AVG are DOUBLE, and a SUM or AVG of no value is NULL. One that takes a column's values is typed
+/// as it, a plain number's as its SUM is, and NULL where it takes none.
 fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<ExportColumn> {
     if let Some(column) = window.function.picks() {
         let column = export_column(column, catalog)?;
@@ -219,6 +219,7 @@ fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<Expor
             kind: AggKind::Sum | AggKind::Avg,
             ..
         } => (PhysicalType::Double, true),
+        WindowFunction::PercentRank | WindowFunction::CumeDist => (PhysicalType::Double, false),
         _ => (PhysicalType::Int64, false),
     };
     Ok(ExportColumn {

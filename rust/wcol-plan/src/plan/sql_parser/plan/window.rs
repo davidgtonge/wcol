@@ -17,8 +17,8 @@ use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{self, AggKind, Frame, Pick, SortTarget, WindowFunction};
 use wcol_predicate::Literal;
 
-const FUNCTIONS: &str = "a window function other than ROW_NUMBER(), RANK(), DENSE_RANK(), LAG, \
-     LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN and MAX";
+const FUNCTIONS: &str = "a window function other than ROW_NUMBER(), RANK(), DENSE_RANK(), \
+     PERCENT_RANK(), CUME_DIST(), LAG, LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN and MAX";
 
 /// `window`, in a row query of `cols`, as a column its rows gain: the caller numbers it, after
 /// every column the query computes.
@@ -44,6 +44,8 @@ pub(super) fn plan_window(
             ("row_number", []) => WindowFunction::RowNumber,
             ("rank", []) => WindowFunction::Rank,
             ("dense_rank", []) => WindowFunction::DenseRank,
+            ("percent_rank", []) => WindowFunction::PercentRank,
+            ("cume_dist", []) => WindowFunction::CumeDist,
             ("lag", [arg, rest @ ..]) => shift(arg, -1, rest, cols)?,
             ("lead", [arg, rest @ ..]) => shift(arg, 1, rest, cols)?,
             ("first_value", [arg]) => pick(arg, Pick::First, window, cols)?,

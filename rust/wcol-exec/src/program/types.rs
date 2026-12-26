@@ -336,9 +336,11 @@ impl Window {
                 column, default, ..
             } => (Some(column), default),
             WindowFunction::Pick { column, .. } => (Some(column), None),
-            WindowFunction::RowNumber | WindowFunction::Rank | WindowFunction::DenseRank => {
-                (None, None)
-            }
+            WindowFunction::RowNumber
+            | WindowFunction::Rank
+            | WindowFunction::DenseRank
+            | WindowFunction::PercentRank
+            | WindowFunction::CumeDist => (None, None),
         };
         self.partition
             .iter()
@@ -354,6 +356,10 @@ pub enum WindowFunction {
     RowNumber,
     Rank,
     DenseRank,
+    /// `(rank - 1) / (rows - 1)` of the row's partition, 0 where it has one row.
+    PercentRank,
+    /// How much of the row's partition is at or before its last peer.
+    CumeDist,
     /// `COUNT(*)`, without a column, or `COUNT`, `SUM` or `AVG` of `column`, over each row's
     /// frame.
     Aggregate {

@@ -29,6 +29,8 @@ pub fn window_row_bytes(window: &Window) -> usize {
         WindowFunction::RowNumber
         | WindowFunction::Rank
         | WindowFunction::DenseRank
+        | WindowFunction::PercentRank
+        | WindowFunction::CumeDist
         | WindowFunction::Aggregate {
             kind: AggKind::CountStar | AggKind::Count,
             ..
@@ -119,9 +121,11 @@ fn window_column(
             column, default, ..
         } => (read(Some(column))?, read(default)?),
         WindowFunction::Pick { column, .. } => (read(Some(column))?, None),
-        WindowFunction::RowNumber | WindowFunction::Rank | WindowFunction::DenseRank => {
-            (None, None)
-        }
+        WindowFunction::RowNumber
+        | WindowFunction::Rank
+        | WindowFunction::DenseRank
+        | WindowFunction::PercentRank
+        | WindowFunction::CumeDist => (None, None),
     };
     let mut values = Values::of(window.function, arg, sorted.len())?;
     let keys = [&partition[..], &order[..]].concat();
@@ -165,6 +169,13 @@ fn window_column(
                 WindowFunction::RowNumber => values.set_int(at, k - start + 1),
                 WindowFunction::Rank => values.set_int(at, peer_start - start + 1),
                 WindowFunction::DenseRank => values.set_int(at, peers),
+                WindowFunction::PercentRank => {
+                    let others = (end - start - 1).max(1);
+                    values.set_float(at, (peer_start - start) as f64 / others as f64);
+                }
+                WindowFunction::CumeDist => {
+                    values.set_float(at, (peer_end - start) as f64 / (end - start) as f64)
+                }
                 WindowFunction::Aggregate {
                     kind,
                     frame: bounds,
@@ -385,6 +396,9 @@ impl Values {
             WindowFunction::RowNumber | WindowFunction::Rank | WindowFunction::DenseRank => {
                 AggKind::CountStar
             }
+            WindowFunction::PercentRank | WindowFunction::CumeDist => {
+                return Ok(Self::Float(vec![0.0; rows], vec![0; rows]))
+            }
         };
         Ok(match (kind, data) {
             (AggKind::CountStar | AggKind::Count, _) => Self::Int(vec![0; rows]),
@@ -405,6 +419,12 @@ impl Values {
     fn set_int(&mut self, at: usize, value: usize) {
         if let Self::Int(values) = self {
             values[at] = value as i64;
+        }
+    }
+
+    fn set_float(&mut self, at: usize, value: f64) {
+        if let Self::Float(values, present) = self {
+            (values[at], present[at]) = (value, 1);
         }
     }
 

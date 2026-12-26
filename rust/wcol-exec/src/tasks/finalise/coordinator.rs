@@ -387,6 +387,8 @@ mod tests {
                     },
                 },
             ),
+            window(11, WindowFunction::PercentRank),
+            window(12, WindowFunction::CumeDist),
         ])];
         assert_eq!(
             decode_coordinator_steps(&encode_coordinator_steps(&steps)).unwrap(),

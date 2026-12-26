@@ -437,6 +437,8 @@ pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
         WindowFunction::RowNumber => out.push(1),
         WindowFunction::Rank => out.push(2),
         WindowFunction::DenseRank => out.push(3),
+        WindowFunction::PercentRank => out.push(7),
+        WindowFunction::CumeDist => out.push(8),
         WindowFunction::Aggregate {
             kind,
             column,
@@ -519,6 +521,8 @@ pub fn decode_window(cur: &mut &[u8]) -> Result<Window, LogicalWireError> {
         1 => WindowFunction::RowNumber,
         2 => WindowFunction::Rank,
         3 => WindowFunction::DenseRank,
+        7 => WindowFunction::PercentRank,
+        8 => WindowFunction::CumeDist,
         4 => {
             let kind = decode_agg_kind(cur)?;
             let present = read_u8(cur)? != 0;

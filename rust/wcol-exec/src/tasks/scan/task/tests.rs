@@ -382,7 +382,7 @@ fn a_floor_past_memory_is_refused() {
         most,
     );
     assert_eq!(
-        said(output.unwrap_err()),
+        said(ScanTaskError::output(output.unwrap_err())),
         (
             ErrorClass::Refused,
             "the scan task cannot open: the output's floor is larger than memory".to_string()

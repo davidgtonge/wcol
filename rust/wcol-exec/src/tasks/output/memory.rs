@@ -2,15 +2,15 @@
 
 use wcol_aggregate::combine::Combiner;
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::{ErrorClass, WcolError};
 use wcol_data::WcolColumn;
 
 use super::combine::{self, ROW_HASH_BYTES};
-use super::top_k_room;
+use super::{top_k_room, OpenError};
 use crate::kernels::topk::TopKOp;
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::{parquet_sink_bytes, SINK_BYTES};
 use crate::tasks::scan::program::{RowSend, Rows, ScanOutput};
-use crate::tasks::scan::task::ScanTaskError;
 use crate::transport::port_budget::Slots;
 
 /// What a scan's or a join's output stage holds, `string_bytes` of room for a rows output's
@@ -23,8 +23,13 @@ pub(crate) fn output_bytes(
     batch_rows: usize,
     string_bytes: usize,
     slots: Slots,
-) -> Result<usize, ScanTaskError> {
-    let too_large = || ScanTaskError::past_memory("the output's floor is larger than memory");
+) -> Result<usize, OpenError> {
+    // Its sizes are a valid plan's and its files', so past what `usize` counts is WCOL's
+    // limit, not a bug.
+    let too_large = || {
+        let what = "the output's floor is larger than memory";
+        OpenError::Rows(WcolError::new(ErrorClass::Refused, what))
+    };
     let rows = match output {
         ScanOutput::Rows(rows) => {
             row_output_bytes(rows, batch_rows, string_bytes).ok_or_else(too_large)?
@@ -32,10 +37,9 @@ pub(crate) fn output_bytes(
         ScanOutput::Combine(_) => 0,
     };
     output.combines().iter().try_fold(rows, |sum, combine| {
-        let config =
-            combine::config(combine, catalog, slots.output).map_err(ScanTaskError::Combine)?;
+        let config = combine::config(combine, catalog, slots.output).map_err(OpenError::Combine)?;
         let table = Combiner::bytes_for(&config)
-            .map_err(|err| ScanTaskError::Combine(Unsupported::Config(err)))?;
+            .map_err(|err| OpenError::Combine(Unsupported::Config(err)))?;
         let keying = combine::keying_bytes(&config, batch_rows);
         let least = combine.smallest.map_or(0, combine::least_bytes);
         sum.checked_add(table)
@@ -60,8 +64,8 @@ pub(crate) fn rows_bytes(batches: usize, rows: usize, columns: usize) -> Option<
     values.checked_add(headers)?.checked_mul(columns)
 }
 
-/// What a room for column views holds once it has held `columns` views ([`ScanTask`]'s
-/// and [`RowOutput`]'s): kept across batches, so counted in the floor.
+/// What a room for column views holds once it has held `columns` views (a task's and
+/// a rows output's): kept across batches, so counted in the floor.
 pub(crate) fn views_bytes(columns: usize) -> usize {
     columns * size_of::<WcolColumn<'static>>()
 }

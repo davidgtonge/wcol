@@ -572,7 +572,8 @@ pub fn task_bytes(
         batch_rows,
         limits.text_bytes,
         slots,
-    )?;
+    )
+    .map_err(ScanTaskError::output)?;
     let filter = |predicates: &[Predicate]| match predicates.is_empty() {
         true => 0,
         false => BatchFilter::bytes_for(predicates, batch_rows, limits.dictionary_bytes / 4),

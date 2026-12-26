@@ -65,6 +65,14 @@ impl ScanTaskError {
         Self::Open(error.into())
     }
 
+    /// An output stage that cannot open, or whose floor is past memory.
+    pub(crate) fn output(error: OpenError) -> Self {
+        match error {
+            OpenError::Combine(why) => Self::Combine(why),
+            OpenError::Rows(why) => Self::Open(why),
+        }
+    }
+
     fn scan(error: impl Into<WcolError>) -> Self {
         Self::Scan(error.into())
     }
@@ -164,10 +172,7 @@ impl ScanTask {
             },
             bounded,
         )
-        .map_err(|why| match why {
-            OpenError::Combine(why) => ScanTaskError::Combine(why),
-            OpenError::Rows(why) => ScanTaskError::Open(why),
-        })?;
+        .map_err(ScanTaskError::output)?;
         let after = computed_after_filter(program);
         let computing = if after.is_empty() {
             None

@@ -20,10 +20,8 @@ use crate::transport::port_budget::Slots;
 /// Everything a scan of `program` holds, the floor a host reserves, with its pool's `outputs`
 /// slots: its source ([`source_bytes`]) and its room for a batch's column views
 /// ([`views_bytes`]); its predicates', fused and residual
-/// ([`filters_bytes`]); each combine's table ([`Combiner::bytes_for`]), keying
-/// ([`combine::keying_bytes`]) and least first key parts ([`combine::least_bytes`]); or a rows
-/// output's rows ([`row_output_bytes`]); and the decoded program itself, held while the task
-/// opens ([`ScanProgram::heap_bytes`]).
+/// ([`filters_bytes`]); its output stage's ([`output_bytes`]); and the decoded program itself,
+/// held while the task opens ([`ScanProgram::heap_bytes`]).
 pub fn task_bytes(
     program: &ScanProgram,
     slots: Slots,
@@ -48,7 +46,8 @@ pub fn task_bytes(
         batch_rows,
         program.source.input.budgets().string_bytes,
         slots,
-    )?;
+    )
+    .map_err(ScanTaskError::output)?;
     slots
         .output
         .checked_mul(outputs)

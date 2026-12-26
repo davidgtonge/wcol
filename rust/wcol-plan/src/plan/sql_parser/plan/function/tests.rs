@@ -105,3 +105,32 @@ fn a_function_of_what_it_does_not_take_is_refused() {
         );
     }
 }
+
+/// Each level of a nested expression is planned once: twice each would be 2^30 steps here.
+#[test]
+fn a_nested_expression_plans_in_a_step_a_level() {
+    for (open, close) in [
+        ("CAST(", " AS BIGINT)"),
+        ("CAST(", " AS DOUBLE)"),
+        ("TRY_CAST(", " AS INTEGER)"),
+        ("SQRT(", ")"),
+        ("LOG(", ")"),
+        ("LOG(2, ", ")"),
+        ("LOG(", ", 2)"),
+        ("ROUND(", ")"),
+        ("ABS(", ")"),
+        ("GREATEST(", ", 1)"),
+        ("CASE WHEN n > 1 THEN ", " END"),
+        ("(", " + 1)"),
+        ("(-", ")"),
+    ] {
+        let nested = format!("{}f{}", open.repeat(30), close.repeat(30));
+        assert!(plan(&nested).is_ok(), "{open}{close}");
+    }
+    let lengths = format!(
+        "{}n{}",
+        "LENGTH(CAST(".repeat(20),
+        " AS VARCHAR))".repeat(20)
+    );
+    assert!(plan(&lengths).is_ok());
+}

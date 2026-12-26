@@ -121,10 +121,13 @@ impl<'q, 'a> Columns<'q, 'a> {
         // DuckDB writes an integer's digits, and text is itself.
         if casts_to_text(to) {
             let id = self.resolve(value)?;
-            if self.ty(id) == Some(Type::Text) {
-                return Ok(id);
-            }
-            return self.concat(cast);
+            return match self.ty(id) {
+                Some(Type::Text) => Ok(id),
+                Some(Type::Int) => self.add(ColumnExpr::Concat { parts: vec![id] }),
+                _ => Err(PlanError::Unsupported(
+                    "a cast of a float, truth or date to text",
+                )),
+            };
         }
         if to.0.eq_ignore_ascii_case("date") {
             return self.day(cast, value);
@@ -137,8 +140,8 @@ impl<'q, 'a> Columns<'q, 'a> {
             return Err(PlanError::Unsupported("a cast of text to a number"));
         }
         let mut column = match to {
-            CastTo::Float => self.operand(value)?,
-            _ => self.number(value)?,
+            CastTo::Float => self.as_operand(resolved)?,
+            _ => self.as_number(resolved)?,
         };
         if let scale @ Some(_) = self.scale(column) {
             return self.float(column, scale);
@@ -189,6 +192,11 @@ impl<'q, 'a> Columns<'q, 'a> {
         kind: ColumnKind,
     ) -> Result<u32, PlanError> {
         let id = self.resolve(expr)?;
+        self.of_kind(id, kind)
+    }
+
+    /// Column `id`, if it is of `kind` and prints as its values are.
+    fn of_kind(&self, id: u32, kind: ColumnKind) -> Result<u32, PlanError> {
         if self.kind(id) != Some(kind) {
             Err(PlanError::Unsupported("an argument of the wrong type"))
         } else if self.print(id) != Print::Plain {
@@ -200,7 +208,13 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// [`Self::resolve`] of a number arithmetic reads: an integer or a float, not a truth.
     pub(super) fn number(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
-        let id = self.resolve_kind(expr, ColumnKind::Number)?;
+        let id = self.resolve(expr)?;
+        self.as_number(id)
+    }
+
+    /// Column `id`, if it is a number arithmetic reads.
+    pub(super) fn as_number(&self, id: u32) -> Result<u32, PlanError> {
+        let id = self.of_kind(id, ColumnKind::Number)?;
         match self.ty(id) {
             Some(Type::Int | Type::Float) => Ok(id),
             _ => Err(PlanError::Unsupported(

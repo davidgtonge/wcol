@@ -7,7 +7,7 @@ use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress, RowFrameForward};
 use super::FinaliseError;
 use crate::tasks::finalise::tail::Tail;
 use crate::tasks::row_spill::{Holding, Needs, RowSpill, Step};
-use crate::transport::spill::{HostAnswer, Room};
+use crate::transport::spill::{Grant, HostAnswer, Room};
 
 /// A row finaliser: each producer's stream, the scope its rows leave in, and the room for what
 /// it holds past a slot's rows, which its host grants as they arrive: it reads no more, and
@@ -79,20 +79,17 @@ impl Rows {
 
     /// The host has answered the growth it waited on, or run the run operation.
     pub(crate) fn complete(&mut self, answer: HostAnswer, tail: &mut Tail) -> WcolResult<()> {
-        match (&mut self.spill, self.room.asking()) {
-            (Some(spill), None) => spill.complete(answer),
-            _ => self.grown(answer, tail).map_err(WcolError::from),
+        match (answer, &mut self.spill) {
+            (HostAnswer::Growth(grant), _) => self.grown(grant, tail).map_err(WcolError::from),
+            (HostAnswer::Run(ran), Some(spill)) => spill.complete(ran),
+            (HostAnswer::Run(_), None) => Err("a run operation no spill asked for".into()),
         }
     }
 
     /// The host granted the growth asked for, or refused it: then the rows `tail` holds spill,
     /// if it asked for room it can do without, or the task fails.
-    pub(crate) fn grown(
-        &mut self,
-        answer: HostAnswer,
-        tail: &mut Tail,
-    ) -> Result<(), FinaliseError> {
-        let Err(refused) = self.room.answer(answer) else {
+    pub(crate) fn grown(&mut self, grant: Grant, tail: &mut Tail) -> Result<(), FinaliseError> {
+        let Err(refused) = self.room.answer(grant) else {
             self.ask(tail);
             return Ok(());
         };

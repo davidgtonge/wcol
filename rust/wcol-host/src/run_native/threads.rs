@@ -40,7 +40,7 @@ use std::thread::{Builder, Scope};
 use std::time::{Duration, Instant};
 
 use wcol_data::error::WcolResult;
-use wcol_exec::transport::spill::GrowPlan;
+use wcol_exec::transport::spill::{Grant, GrowPlan};
 
 use crate::alloc_track;
 
@@ -328,15 +328,15 @@ impl<W> Shared<'_, W> {
     }
 
     /// Complete task `at`'s growth with the pool's answer, or its spill op that needs no I/O.
-    fn answer(&self, state: &mut State<W>, at: usize, ok: bool) {
-        state.completions[at].push_back(Completion::answered(ok));
+    fn answer(&self, state: &mut State<W>, at: usize, completion: Completion) {
+        state.completions[at].push_back(completion);
         self.pending[at].store(true, Ordering::Release);
     }
 
     /// Answer the growths of `tasks`, which waited.
-    fn answer_waiting(&self, state: &mut State<W>, tasks: Vec<usize>, ok: bool) {
+    fn answer_waiting(&self, state: &mut State<W>, tasks: Vec<usize>, grant: Grant) {
         for at in tasks {
-            self.answer(state, at, ok);
+            self.answer(state, at, Completion::Grown(grant));
             self.wake(state, at);
         }
     }
@@ -344,7 +344,7 @@ impl<W> Shared<'_, W> {
     /// Grant the waiting growths that memory given back has room for.
     fn grant_waiting(&self, state: &mut State<W>) {
         let granted = state.pool.granted();
-        self.answer_waiting(state, granted, true);
+        self.answer_waiting(state, granted, Grant::Granted);
     }
 
     /// Fail the run with `error`, unless it failed already, and stop every thread.
@@ -382,7 +382,7 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
             if outstanding.frees_no_memory() {
                 let refused = state.pool.refuse_waiting();
                 if !refused.is_empty() {
-                    shared.answer_waiting(&mut state, refused, false);
+                    shared.answer_waiting(&mut state, refused, Grant::Refused);
                     continue;
                 }
             }
@@ -654,13 +654,17 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
     /// The op needs no I/O, so it is done: its task, running, applies the completion at its
     /// next pass, which the op's progress guarantees.
     fn spilled(&mut self, at: usize) {
-        self.shared.answer(&mut self.shared.lock(), at, true);
+        let waited = Duration::ZERO;
+        let mut state = self.shared.lock();
+        self.shared
+            .answer(&mut state, at, Completion::Spilled { waited });
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) {
         let mut state = self.shared.lock();
         if let Some(ok) = state.pool.grow(at, plan) {
-            self.shared.answer(&mut state, at, ok);
+            let grown = Completion::Grown(Grant::of(ok));
+            self.shared.answer(&mut state, at, grown);
         }
     }
 

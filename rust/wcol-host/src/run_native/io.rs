@@ -8,6 +8,7 @@ use std::io::ErrorKind;
 use std::time::{Duration, Instant};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::transport::spill::Grant;
 
 use super::spill::SpillIo;
 use crate::file_at::{read_exact_at, storage_failed};
@@ -91,21 +92,12 @@ pub(super) enum Completion {
         buf: Box<[u8]>,
         len: usize,
     },
-    /// The task's spill op is served, `waited` after it was submitted, or its growth granted
-    /// (`ok`) or refused.
-    Spill { ok: bool, waited: Duration },
+    /// The task's put, read or commit is done, `waited` after it was submitted.
+    Spilled { waited: Duration },
+    /// The pool's answer to the task's growth.
+    Grown(Grant),
     /// The I/O operation failed.
     Failed(WcolError),
-}
-
-impl Completion {
-    /// A spill op that took no I/O is done, or a growth is answered (`ok`): nothing waited.
-    pub(super) fn answered(ok: bool) -> Self {
-        Self::Spill {
-            ok,
-            waited: Duration::ZERO,
-        }
-    }
 }
 
 /// Run `io`, reading `sources`: the I/O itself, on whichever thread runs it.
@@ -113,8 +105,7 @@ pub(super) fn run_io(sources: &[Source], io: Io) -> Completion {
     match io {
         Io::Read(job) => read(sources, job),
         Io::Spill { io, submitted } => match io.run() {
-            Ok(()) => Completion::Spill {
-                ok: true,
+            Ok(()) => Completion::Spilled {
                 waited: submitted.elapsed(),
             },
             Err(why) => Completion::Failed(why),

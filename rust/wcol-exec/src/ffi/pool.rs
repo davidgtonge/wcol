@@ -20,7 +20,7 @@ use wcol_data::error::WcolError;
 
 use crate::stream_pool::{PoolPorts, StreamPoolSession};
 use crate::transport::port_budget::Slots;
-use crate::transport::spill::{RunParts, RUN_PART_BYTES};
+use crate::transport::spill::{HostAnswer, RunParts, RUN_PART_BYTES, SPILL_OP_GROW};
 
 #[cfg(feature = "kmeans")]
 pub mod resident;
@@ -356,7 +356,11 @@ pub extern "C" fn wcs_sp_spill_complete(p: Option<&mut StreamPoolHandle>, ok: u3
     let Some(p) = p else {
         return misused("wcs_sp_spill_complete", -1);
     };
-    recorded(p.0.complete_spill(ok != 0)).map_or(-2, |()| 0)
+    let answer = match p.0.spill_op() {
+        SPILL_OP_GROW => HostAnswer::growth(ok != 0),
+        _ => HostAnswer::run(ok != 0),
+    };
+    recorded(p.0.complete_spill(answer)).map_or(-2, |()| 0)
 }
 
 /// Length of [`STREAM_POOL_FFI`]; crates that keep the symbols alive size their copy by it.

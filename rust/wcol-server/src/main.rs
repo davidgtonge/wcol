@@ -191,7 +191,7 @@ fn run() -> Result<(), String> {
     }
     // The last of a flag counts.
     let args = parse_args(from_environment().chain(given))?;
-    alloc_track::fit_pages_to_budget(Some(args.limits.memory * args.run.at_once() as u64));
+    alloc_track::fit_pages(Some(args.limits.memory * args.run.at_once() as u64));
     match args.run {
         Run::One { sql, tables } => {
             let engine = engine(&tables, &args.cache)?;

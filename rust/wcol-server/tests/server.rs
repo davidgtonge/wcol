@@ -778,3 +778,16 @@ fn the_command_learns_athenas_tables_with_a_containers_role() {
     let why = status["tables"]["salaries"]["error"].as_str().unwrap();
     assert!(why.contains("Lake Formation"), "{why}");
 }
+
+/// Its connections are opened once at the start, not again at the first refresh.
+#[test]
+fn opens_its_connections_once() {
+    let served = Arc::new(warehouse());
+    let address = start(&served, SETTINGS);
+    served.asked.lock().unwrap().clear();
+    // Many refreshes.
+    thread::sleep(SETTINGS.refresh * 20);
+    assert_eq!(ask(&address, COUNT).status, 200);
+    let asked = served.asked.lock().unwrap().len();
+    assert_eq!(asked, 0, "requests to S3 after the start");
+}

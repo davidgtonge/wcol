@@ -80,6 +80,8 @@ pub enum Tables {
 pub struct Server {
     engine: Engine,
     versions: Versions,
+    /// When the store's connections were opened, if they were at the start.
+    connected: Option<Instant>,
     turns: Turns,
     /// The heavy queries' own, each taken before one of `turns`.
     heavy: Turns,
@@ -135,9 +137,7 @@ impl Server {
                 return Err(WcolError::new(ErrorClass::BadInput, why));
             }
         };
-        if let Some(remote) = &engine.remote {
-            versions.connect(remote);
-        }
+        let connected = connect(&engine, &versions);
         let beside = |athena| {
             let s3 = Arc::clone(&engine.lake()?.s3);
             Ok::<_, WcolError>(Arc::new(Beside::new(athena, s3, settings.hold)))
@@ -146,6 +146,7 @@ impl Server {
             athena: athena.map(beside).transpose()?,
             versions,
             engine,
+            connected,
             turns: Turns::new(settings.at_once),
             heavy: Turns::new(settings.at_once.div_ceil(2)),
             settings,
@@ -157,18 +158,13 @@ impl Server {
         let server = Arc::new(self);
         let refreshing = Arc::clone(&server);
         thread::spawn(move || {
-            let mut connected = None::<Instant>;
+            let mut connected = refreshing.connected;
             loop {
                 thread::sleep(refreshing.settings.refresh);
                 // Each table keeps its own failure, for its queries and `/status`.
                 let _ = refreshing.versions.refresh(&refreshing.engine);
-                let Some(remote) = &refreshing.engine.remote else {
-                    continue;
-                };
-                if connected.is_none_or(|at| at.elapsed() >= RECONNECT)
-                    && refreshing.versions.connect(remote)
-                {
-                    connected = Some(Instant::now());
+                if connected.is_none_or(|at| at.elapsed() >= RECONNECT) {
+                    connected = connect(&refreshing.engine, &refreshing.versions);
                 }
             }
         });
@@ -318,6 +314,13 @@ fn check_names(tables: &[Table], database: &str) -> WcolResult<()> {
         }
     }
     Ok(())
+}
+
+/// Open the connections to the store ahead of the queries, and say when, if there is one and it is
+/// known where to.
+fn connect(engine: &Engine, versions: &Versions) -> Option<Instant> {
+    let remote = engine.remote.as_ref()?;
+    versions.connect(remote).then(Instant::now)
 }
 
 /// A request's body, or the status and the reason that it is not read.

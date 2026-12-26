@@ -1370,7 +1370,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
      `npm run bench:scaling`, 5 runs, at 1, 2, 4, 8 and 10 threads. Ten is every core of this
      Apple M4: four performance cores and six efficiency cores. DuckDB runs under a 4 GB
      `memory_limit`. Each file started once the one-minute load was under 3, since other
-     agents were building; a first pass at load 4 to 17 was discarded. All 33 queries matched
+     builds were running on the machine; a first pass at load 4 to 17 was discarded. All 33 queries matched
      at every T on every file. Totals over the 33 queries, wall ms (speedup over T=1):
 
      | T | 500k WCOL | 500k DuckDB | 2M WCOL | 2M DuckDB | 2M, 62 groups, WCOL | 2M, 62 groups, DuckDB | 6M WCOL | 6M DuckDB |
@@ -1402,7 +1402,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
        cent for WCOL (8,390 to 13,944 ms) and 43 per cent for DuckDB (5,582 to 7,963). Clamped
        to the efficiency cores (`taskpolicy -c background`), Q9, Q20, Q23, Q32 and Q33 take
        4.2 times as long at T=1. The clamp also lowers the clock, so this overstates the gap.
-       Other agents' load of 2 to 3 also holds performance cores, which likely explains why
+       Other work on the machine, a load of 2 to 3, also holds performance cores, which likely explains why
        T=2 already costs 27 to 29 per cent more CPU than T=1 for both engines.
      - *Serial open.* Sessions open one after another before the workers start, and each scan
        opens with its buffers: 26 MiB on average, 46 MiB for Q20, about 2 ms each. Open time

@@ -79,19 +79,34 @@ pub struct Threads {
     /// Places in the I/O submission queue: reads and spill ops reserved, queued or in flight.
     pub io_places: usize,
     /// Delay each op by a random time under the duration, from the seed: storage that answers
-    /// late and out of order, as the single-thread executor's seeded order does.
+    /// late and out of order, as the single-thread executor's seeded order does. A test's.
+    #[cfg(feature = "test-support")]
     pub io_jitter: Option<(u64, Duration)>,
 }
 
 impl Threads {
     /// `workers` workers, with I/O on at most [`IO_THREADS`] threads and [`IO_PLACES`] places.
-    pub fn new(workers: usize) -> Self {
+    pub const fn new(workers: usize) -> Self {
         Self {
             workers,
             io: IO_THREADS,
             io_places: IO_PLACES,
+            #[cfg(feature = "test-support")]
             io_jitter: None,
         }
+    }
+
+    /// What delays the ops of I/O thread `thread`, if a test asks for it: each thread's from its
+    /// own seed.
+    #[cfg(feature = "test-support")]
+    fn jitter(&self, thread: usize) -> Option<(SplitMix, Duration)> {
+        self.io_jitter
+            .map(|(seed, most)| (SplitMix(seed.wrapping_add(thread as u64)), most))
+    }
+
+    #[cfg(not(feature = "test-support"))]
+    fn jitter(&self, _thread: usize) -> Option<(SplitMix, Duration)> {
+        None
     }
 }
 
@@ -199,10 +214,7 @@ fn start_io<'scope, W: Send>(
     shared: &'scope Shared<W>,
     thread: usize,
 ) -> io::Result<()> {
-    let jitter = shared
-        .threads
-        .io_jitter
-        .map(|(seed, most)| (SplitMix(seed.wrapping_add(thread as u64)), most));
+    let jitter = shared.threads.jitter(thread);
     start_thread(scope, move || io(shared, jitter))
 }
 

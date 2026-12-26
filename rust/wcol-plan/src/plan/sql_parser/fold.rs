@@ -2,12 +2,14 @@
 //! into, the day or time a text is as a DATE or TIMESTAMP, the number a BOOLEAN is, and whether
 //! a comparison of two holds.
 
-use super::plan::{casts_to_text, exact_number, expr_to_literal, timestamp, Exact};
+use super::plan::{
+    casts_to_text, exact_number, expr_to_literal, moved, timestamp, Exact, Interval, MICROS_PER_DAY,
+};
 use super::{Expr, Ident, PlanError};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use wcol_data::catalog::TimeUnit;
-use wcol_data::date::days_from_text;
+use wcol_data::date::{days_from_text, shift};
 use wcol_predicate::{CmpOp, Literal};
 
 /// `left || right` of two texts, or NULL beside one or another NULL.
@@ -45,8 +47,11 @@ pub(super) fn date(expr: &Expr<'_>) -> Option<i64> {
 }
 
 /// The seconds from 1970-01-01 that `expr` is: a text cast to a TIMESTAMPTZ if `utc`, and to a
-/// TIMESTAMP if not.
+/// TIMESTAMP if not; or such a time, or a DATE, moved by an INTERVAL.
 pub(super) fn time(expr: &Expr<'_>, utc: bool) -> Option<Exact> {
+    if let Some((from, by)) = moved(expr) {
+        return later(from, by, utc);
+    }
     let ty = if utc { "timestamptz" } else { "timestamp" };
     match expr {
         Expr::Cast { expr, to } if to.0.eq_ignore_ascii_case(ty) => match expr.as_ref() {
@@ -55,6 +60,19 @@ pub(super) fn time(expr: &Expr<'_>, utc: bool) -> Option<Exact> {
         },
         _ => None,
     }
+}
+
+/// `from` moved `by`. A DATE's midnight makes a TIMESTAMP without a time zone, as does none
+/// with one: the days and months an instant moves by are a time zone's.
+fn later(from: &Expr<'_>, by: Interval, utc: bool) -> Option<Exact> {
+    if utc && (by.months != 0 || by.days != 0) {
+        return None;
+    }
+    let micros = match date(from) {
+        Some(days) if !utc => days.checked_mul(MICROS_PER_DAY)?,
+        _ => time(from, utc)?.micros()?,
+    };
+    shift(micros, MICROS_PER_DAY, by.months, by.fixed()?).map(Exact::of_micros)
 }
 
 /// Whether `expr` is one value for every row, and none that is NULL.

@@ -26,6 +26,18 @@ fn expressions_round_trip() {
             column: 3,
             places: -2,
         },
+        ColumnExpr::Strftime {
+            column: 3,
+            ticks: Ticks::Of(TimeUnit::Millis),
+            format: "%Y é".into(),
+        },
+        ColumnExpr::AddInterval {
+            column: 3,
+            ticks: Ticks::Days,
+            unit: TimeUnit::Micros,
+            months: -14,
+            add: i64::MIN,
+        },
         ColumnExpr::MapText {
             text: 3,
             map: TextMap::RegexpReplace {

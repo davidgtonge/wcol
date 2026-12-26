@@ -33,14 +33,35 @@ pub fn days_from_text(text: &[u8]) -> Option<i64> {
         return None;
     };
     let (year, month, day) = (digits(&[a, b, c, d])?, digits(&[e, f])?, digits(&[g, h])?);
+    let date = (1..=12).contains(&month) && (1..=month_length(year, month)).contains(&day);
+    date.then(|| days_from_civil(year, month, day))
+}
+
+/// The days of `month` (1 to 12) in `year`.
+fn month_length(year: i64, month: i64) -> i64 {
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let last = match month {
+    match month {
         2 => 28 + i64::from(leap),
         4 | 6 | 9 | 11 => 30,
-        1..=12 => 31,
-        _ => return None,
-    };
-    ((1..=last).contains(&day)).then(|| days_from_civil(year, month, day))
+        _ => 31,
+    }
+}
+
+/// `time`, counted `per_day` a day from 1970-01-01, moved `months` months and then `add`, as
+/// DuckDB adds an INTERVAL: the time of day is kept, and the day of the month, or the new
+/// month's last where it is shorter. `None` past `i64`.
+#[inline]
+pub fn shift(time: i64, per_day: i64, months: i32, add: i64) -> Option<i64> {
+    if months == 0 {
+        return time.checked_add(add);
+    }
+    let (year, month, day) = civil_from_days(time.div_euclid(per_day));
+    let count = year * 12 + month - 1 + i64::from(months);
+    let (year, month) = (count.div_euclid(12), count.rem_euclid(12) + 1);
+    let days = days_from_civil(year, month, day.min(month_length(year, month)));
+    days.checked_mul(per_day)?
+        .checked_add(time.rem_euclid(per_day))?
+        .checked_add(add)
 }
 
 /// The number that `text`'s digits write, at most 18 of them, if they are all digits.
@@ -77,6 +98,31 @@ mod tests {
         ] {
             assert_eq!(days_from_text(text.as_bytes()), days, "{text}");
         }
+    }
+
+    /// DuckDB's answers: a month's end clamps to a shorter month's, and the time is kept.
+    #[test]
+    fn months_clamp_to_a_shorter_month() {
+        let day = |text: &str| days_from_text(text.as_bytes()).unwrap();
+        for (from, months, to) in [
+            ("2020-01-31", 1, "2020-02-29"),
+            ("2020-03-31", -1, "2020-02-29"),
+            ("2020-02-29", 12, "2021-02-28"),
+            ("2019-12-15", 1, "2020-01-15"),
+            ("0001-01-01", -1, "0000-12-01"),
+        ] {
+            assert_eq!(
+                shift(day(from), 1, months, 0),
+                Some(day(to)),
+                "{from} {months}"
+            );
+        }
+        // A second before February ends the last day of January.
+        let time = day("2020-02-01") * 86_400 - 1;
+        let moved = day("2020-02-29") * 86_400 + 86_399;
+        assert_eq!(shift(time, 86_400, 1, 0), Some(moved));
+        assert_eq!(shift(i64::MAX, 86_400, 0, 1), None);
+        assert_eq!(shift(i64::MAX, 86_400, 1, 0), None);
     }
 
     /// Each day from 2000 BC to AD 3000 names the date that names it, one after the other.

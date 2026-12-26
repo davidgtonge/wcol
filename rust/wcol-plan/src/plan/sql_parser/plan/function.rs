@@ -63,6 +63,7 @@ impl Columns<'_, '_> {
             ("todatetime", [seconds]) => return self.resolve_kind(seconds, ColumnKind::Number),
             ("extract", [Expr::Str(field), value]) => self.date(field, value, false)?,
             ("date_trunc", [Expr::Str(field), value]) => self.date(field, value, true)?,
+            ("strftime", [time, format]) => self.strftime(time, format)?,
             // DuckDB's `length` counts characters; its `strlen`, bytes.
             ("length" | "char_length" | "character_length", [text]) => ColumnExpr::CharLength {
                 text: self.resolve_kind(text, ColumnKind::Text)?,

@@ -1,9 +1,10 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import { createRouter } from "../cloudflare/src/router.ts";
+import { type ErrorClass, WcolError } from "../src/runtime/error-class.ts";
 
 describe("exact router", () => {
-  it("matches method and path, and turns a thrown handler into a 500", async () => {
+  it("matches method and path, and answers a thrown handler with its class", async () => {
     const router = createRouter();
     router.get("/jobs", (_request, url) => Response.json({ jobId: url.searchParams.get("jobId") }));
     router.post("/jobs", async (request) => {
@@ -23,7 +24,7 @@ describe("exact router", () => {
 
     const missing = await router.fetch(new Request("http://do/jobs/other"));
     assert.equal(missing.status, 404);
-    assert.deepEqual(await missing.json(), { error: "not found" });
+    assert.deepEqual(await missing.json(), { error: "not found", errorClass: "bad_input" });
 
     const wrongMethod = await router.fetch(new Request("http://do/jobs", { method: "PUT" }));
     assert.equal(wrongMethod.status, 404);
@@ -31,9 +32,24 @@ describe("exact router", () => {
     const failed = await router.fetch(
       new Request("http://do/jobs", { method: "POST", body: JSON.stringify({ ok: false }) }),
     );
-    assert.equal(failed.status, 500);
-    const error = ((await failed.json()) as { error: string }).error;
-    assert.equal(error.length, 500);
-    assert.ok(error.startsWith("bad "));
+    // A failure WCOL did not class is the platform's, which another request may not meet.
+    assert.equal(failed.status, 503);
+    const answer = (await failed.json()) as { error: string; errorClass: string };
+    assert.equal(answer.error.length, 500);
+    assert.ok(answer.error.startsWith("bad "));
+    assert.equal(answer.errorClass, "retryable");
+  });
+
+  it("answers each class of failure with that class and its status", async () => {
+    const statuses: readonly [ErrorClass, number][] = [["bad_input", 400], ["refused", 422], ["retryable", 503], ["bug", 500]];
+    for (const [errorClass, status] of statuses) {
+      const router = createRouter();
+      router.get("/jobs", () => {
+        throw new WcolError(errorClass, "the cause");
+      });
+      const failed = await router.fetch(new Request("http://do/jobs"));
+      assert.equal(failed.status, status);
+      assert.deepEqual(await failed.json(), { error: "the cause", errorClass });
+    }
   });
 });

@@ -7,7 +7,8 @@
 import { CONTAINER_INSTANCES, type ContainerInstance } from "../node/containers.ts";
 import type { JobSource } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import { containerPlanKnobs, parseReducerRequest, type ReducerRequest } from "./reducer-choice.ts";
-import type { GraphJobEnv } from "./record.ts";
+import type { GraphJobEnv } from "./env.ts";
+import { parseJsonObject } from "../http.ts";
 import { wholeSetting } from "./settings.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 
@@ -16,7 +17,10 @@ export type JobRequest = {
   readonly body: string;
   readonly fields: Readonly<Record<string, unknown>>;
   readonly jobId: string;
-  /** Fault injection for retry tests (`"failFirstAttemptTaskId": "n<id>"`): that task's first attempt fails mid-stream. */
+  /**
+   * Fault injection for retry tests (`"failFirstAttemptTaskId": "n<id>"`): that task's first attempt
+   * fails mid-stream. Only a deployment that sets `WCOL_FAULT_INJECTION` takes it.
+   */
   readonly failTaskId?: number;
   /** Scans to plan, at most `WCOL_MAX_NODES`. */
   readonly maxNodes: number;
@@ -35,13 +39,15 @@ export type JobLimits = {
   readonly maxContainerInstance: ContainerInstance;
   /** Hostnames URL sources may name. Empty: URL sources are refused. */
   readonly urlSourceHosts: ReadonlySet<string>;
+  /** Whether a request may ask for a task to fail (`WCOL_FAULT_INJECTION=1`): tests only. */
+  readonly faultInjection: boolean;
 };
 
 export type ParsedJobRequest = { kind: "ok"; request: JobRequest } | { kind: "invalid"; error: string };
 
 /** This deployment's limits. A setting it cannot read fails the request, naming it, rather than lift a limit. */
 export function jobLimits(
-  env: Pick<GraphJobEnv, "WCOL_MAX_NODES" | "WCOL_MAX_REDUCERS" | "WCOL_MAX_CONTAINER_INSTANCE" | "WCOL_URL_SOURCE_HOSTS">,
+  env: Pick<GraphJobEnv, "WCOL_MAX_NODES" | "WCOL_MAX_REDUCERS" | "WCOL_MAX_CONTAINER_INSTANCE" | "WCOL_URL_SOURCE_HOSTS" | "WCOL_FAULT_INJECTION">,
 ): JobLimits {
   // `standard-4` (4 vCPU, 12 GiB) only where a deployment says so.
   const largest = env.WCOL_MAX_CONTAINER_INSTANCE?.trim() || "standard-3";
@@ -59,18 +65,14 @@ export function jobLimits(
         .map((host) => host.trim().toLowerCase())
         .filter((host) => host.length > 0),
     ),
+    faultInjection: env.WCOL_FAULT_INJECTION === "1",
   };
 }
 
 export function parseJobRequest(body: string, limits: JobLimits): ParsedJobRequest {
-  let value: unknown;
-  try {
-    value = JSON.parse(body);
-  } catch {
-    return { kind: "invalid", error: "body is not valid JSON" };
-  }
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return { kind: "invalid", error: "body must be a JSON object" };
-  const fields = value as Record<string, unknown>;
+  const parsed = parseJsonObject(body);
+  if (parsed.kind === "invalid") return parsed;
+  const fields = parsed.value;
   if (typeof fields.jobId !== "string" || fields.jobId.length === 0) return { kind: "invalid", error: "jobId required" };
   const most = {
     maxNodes: Number.MAX_SAFE_INTEGER,
@@ -96,6 +98,9 @@ export function parseJobRequest(body: string, limits: JobLimits): ParsedJobReque
   const fail = fields.failFirstAttemptTaskId ?? undefined;
   if (fail !== undefined && !(typeof fail === "string" && /^n\d+$/.test(fail))) {
     return { kind: "invalid", error: 'failFirstAttemptTaskId must be "n" and a task id' };
+  }
+  if (fail !== undefined && !limits.faultInjection) {
+    return { kind: "invalid", error: "failFirstAttemptTaskId is for tests: this deployment does not set WCOL_FAULT_INJECTION" };
   }
   return {
     kind: "ok",

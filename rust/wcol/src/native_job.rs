@@ -30,8 +30,8 @@ use wcol_plan::plan::job::{
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TableFile, TaskProgram};
 
-use crate::file_at::{read_exact_at, storage_failed, temp_file, write_next};
-use crate::run_native::{run_native, Executor, NativeRun, SinkOutput, Source};
+use wcol_host::file_at::{read_exact_at, storage_failed, temp_file, write_next};
+use wcol_host::run_native::{run_native, Executor, NativeRun, SinkOutput, Source};
 
 /// One graph's run: each task's kind, in plan order, beside what `run_native` measured. A JSON
 /// job's root writes into memory, as its answer is decoded whole; a table step's tasks write
@@ -322,7 +322,7 @@ pub fn plan(request: &PlanRequest) -> WcolResult<JobPlan> {
 
 /// Run `job`, which `request` planned, over `sources` on `executor`, each graph within `budget`
 /// (none: no limit), and refused before it opens if its tasks' floors exceed it. A failure
-/// keeps its class ([`crate::run_native::NativeError::class`]).
+/// keeps its class ([`wcol_host::run_native::NativeError::class`]).
 pub fn run_job(
     sources: &[Source],
     request: &PlanRequest,

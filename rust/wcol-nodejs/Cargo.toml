@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 wcol = { path = "../wcol", features = ["native"] }
+wcol-host = { path = "../wcol-host" }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec" }
 wcol-plan = { path = "../wcol-plan", features = ["native"] }

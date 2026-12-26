@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use jobs::{capped_json_body, executors, fixture_path, job, native_answer};
 use serde_json::Value;
-use wcol::run_native::{run_native, Executor, Order, Source};
+use wcol_host::run_native::{run_native, Executor, Order, Source};
 use wcol_plan::plan::job_plan::JobPlan;
 
 const TIES: &str = "ties/duckdb_ties.parquet";

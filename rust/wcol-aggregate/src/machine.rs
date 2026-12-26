@@ -4,7 +4,7 @@
 use core::ops::Range;
 
 use crate::grow::{ask_to_grow, ask_to_widen, grow, widen};
-use crate::stream::{self, Frame, FrameKind, StreamError, StreamStatus, HEADER_BYTES};
+use crate::stream::{self, Frame, FrameKind, StreamError, StreamState, StreamStatus, HEADER_BYTES};
 use crate::table::{upsert, Batch, Consumed, GroupTable, TableRows};
 use crate::{
     bypass, frame, pack, schema, spill, Action, Charge, Error, Event, Growth, Io, Op, OutputFrame,
@@ -21,35 +21,37 @@ pub fn input_lend(
     len: usize,
     origin: frame::Origin,
 ) -> Result<(), Error> {
-    let s = r
-        .streams
-        .get_mut(stream)
-        .ok_or(Error::NoSuchStream(stream))?;
+    let s = input_stream(r, stream)?;
     stream::lend(s, buf, len, origin).map_err(|error| Error::Stream { stream, error })
+}
+
+fn input_stream(r: &mut Reducer, stream: usize) -> Result<&mut StreamState, Error> {
+    let s = r.input.streams.get_mut(stream);
+    s.ok_or(Error::NoSuchStream(stream))
 }
 
 /// `stream`'s lent buffer back, once the reducer has read every whole frame in it. The
 /// reducer asks for input only then, so a host reclaims each stream's buffer on
 /// [`Action::NeedInput`].
 pub fn input_reclaim(r: &mut Reducer, stream: usize) -> Option<Box<[u8]>> {
-    r.streams.get_mut(stream).and_then(stream::reclaim)
+    r.input.streams.get_mut(stream).and_then(stream::reclaim)
 }
 
 /// Bytes the reducer copied from lent buffers: frames their ends cut.
 pub fn input_carried(r: &Reducer) -> u64 {
-    r.streams.iter().map(stream::carried).sum()
+    r.input.streams.iter().map(stream::carried).sum()
 }
 
 /// Apply `event`, run until the reducer needs something from the host, and say what.
 pub fn step(r: &mut Reducer, event: Event) -> Action<'_> {
-    r.begin_step();
+    r.meter.begin_step();
     if !matches!(r.phase, Phase::Finished | Phase::Failed(_)) {
         if let Err(error) = apply(r, event).and_then(|()| drive(r)) {
             r.phase = Phase::Failed(error);
             r.pending = None;
         }
     }
-    r.end_step();
+    r.meter.end_step();
     action(r)
 }
 
@@ -57,17 +59,10 @@ fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
     match event {
         Event::Poll => {}
         Event::InputEnded { stream } => {
-            stream::end(
-                r.streams
-                    .get_mut(stream)
-                    .ok_or(Error::NoSuchStream(stream))?,
-            );
+            stream::end(input_stream(r, stream)?);
         }
         Event::InputAbsent { stream } => {
-            let s = r
-                .streams
-                .get_mut(stream)
-                .ok_or(Error::NoSuchStream(stream))?;
+            let s = input_stream(r, stream)?;
             stream::absent(s).map_err(|error| Error::Stream { stream, error })?;
         }
         Event::Done(op) => {
@@ -92,14 +87,14 @@ fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
             };
             match growth {
                 Growth::Table { part, .. } => {
-                    *r.stats.spill.refused.of(part) += 1;
+                    *r.meter.stats.spill.refused.of(part) += 1;
                     spill::no_room(r, part, resume(r.phase))?;
                 }
                 Growth::Widen(w) => {
-                    r.stats.spill.refused.widen += 1;
+                    r.meter.stats.spill.refused.widen += 1;
                     spill::start_spill(r, resume(r.phase), Some(w))?;
                 }
-                Growth::Blocks => r.blocks.refused = true,
+                Growth::Blocks => r.spills.blocks.refused = true,
             }
         }
     }
@@ -145,7 +140,7 @@ fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
                 extra,
                 ..
             },
-        ) => r.blocks.granted += extra,
+        ) => r.spills.blocks.granted += extra,
         (
             Phase::Receiving | Phase::Rebuilding | Phase::Folding,
             Io::Grow {
@@ -155,11 +150,11 @@ fn complete(r: &mut Reducer, io: Io) -> Result<(), Error> {
                 ..
             },
         ) => {
-            r.blocks.granted -= from_blocks;
-            r.held += extra + from_blocks;
+            r.spills.blocks.granted -= from_blocks;
+            r.resident.held += extra + from_blocks;
             match growth {
-                Growth::Table { part, to } => grow(r, part, to)?,
-                Growth::Widen(w) => widen(r, w)?,
+                Growth::Table { part, to } => grow(&mut r.resident, &mut r.meter, part, to)?,
+                Growth::Widen(w) => widen(&mut r.resident.table, &mut r.meter, w)?,
                 Growth::Blocks => return Err(Error::Internal("blocks granted twice")),
             }
         }
@@ -185,21 +180,21 @@ fn drive(r: &mut Reducer) -> Result<(), Error> {
                 then,
                 widen,
             } => {
-                r.charge(Charge::Other);
+                r.meter.charge(Charge::Other);
                 spill::spill(r, run, written, then, widen)?;
             }
             Phase::Rebuilding => spill::rebuild(r)?,
             Phase::Folding => spill::fold(r)?,
             Phase::Sending { next } => {
-                r.charge(Charge::Finalize);
+                r.meter.charge(Charge::Finalize);
                 spill::send(r, next)?;
             }
             Phase::Sealing { run, .. } => {
-                r.charge(Charge::Other);
+                r.meter.charge(Charge::Other);
                 issue(r, Io::Seal { run: run.id });
             }
             Phase::Closing => {
-                r.charge(Charge::Output);
+                r.meter.charge(Charge::Output);
                 close(r);
             }
             Phase::Finished | Phase::Failed(_) => return Ok(()),
@@ -283,12 +278,12 @@ fn receive(r: &mut Reducer) -> Result<bool, Error> {
         apply_frame(r, f)?;
         return Ok(true);
     }
-    r.charge(Charge::Inspect);
+    r.meter.charge(Charge::Inspect);
     let mut waiting = false;
     let mut ready = None;
-    let n = r.streams.len();
-    for stream in (r.next_stream..n).chain(0..r.next_stream) {
-        match stream::inspect(&r.streams[stream]) {
+    let n = r.input.streams.len();
+    for stream in (r.input.next..n).chain(0..r.input.next) {
+        match stream::inspect(&r.input.streams[stream]) {
             StreamStatus::FrameReady(frame) => {
                 ready = Some((stream, frame));
                 break;
@@ -301,7 +296,7 @@ fn receive(r: &mut Reducer) -> Result<bool, Error> {
     }
     match ready {
         Some((stream, frame)) => {
-            r.next_stream = (stream + 1) % n;
+            r.input.next = (stream + 1) % n;
             take_frame(r, stream, frame)?;
         }
         None if waiting => return Ok(false),
@@ -316,16 +311,16 @@ fn apply_frame(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
     let (_, end) = f.decoded;
     match (f.next == end, end == f.header.rows) {
         (true, true) => {
-            r.charge(Charge::Release);
+            r.meter.charge(Charge::Release);
             release_frame(r, f)
         }
         (true, false) => {
-            r.charge(Charge::Decode);
+            r.meter.charge(Charge::Decode);
             decode_slice(r, f);
             Ok(())
         }
         (false, _) => {
-            r.charge(Charge::Upsert);
+            r.meter.charge(Charge::Upsert);
             apply_slice(r, f)
         }
     }
@@ -333,8 +328,9 @@ fn apply_frame(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
 
 /// Every row of `f` is applied: count its passed rows and let its stream move on.
 fn release_frame(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
-    stream::consume(&mut r.streams[f.stream], f.frame);
-    r.passed_rows = r
+    stream::consume(&mut r.input.streams[f.stream], f.frame);
+    r.input.passed_rows = r
+        .input
         .passed_rows
         .checked_add(f.header.passed_rows)
         .ok_or(Error::PassedRowsOverflow)?;
@@ -345,10 +341,10 @@ fn release_frame(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
 /// Copy `f`'s next slice of rows into the workspace.
 fn decode_slice(r: &mut Reducer, f: PendingFrame) {
     let end = f.decoded.1;
-    let n = (f.header.rows - end).min(r.dims.frame_rows);
-    let payload = stream::payload(&r.streams[f.stream], f.frame);
+    let n = (f.header.rows - end).min(r.setup.dims.frame_rows);
+    let payload = stream::payload(&r.input.streams[f.stream], f.frame);
     let ws = &mut r.ws;
-    let schema = &r.config.schema;
+    let schema = &r.setup.config.schema;
     frame::decode_rows(
         payload,
         schema,
@@ -368,9 +364,9 @@ fn decode_slice(r: &mut Reducer, f: PendingFrame) {
 
 /// Apply `f`'s decoded rows not yet applied, growing the table or spilling when it fills.
 fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
-    let ((start, end), rw) = (f.decoded, r.dims.row_words);
+    let ((start, end), rw) = (f.decoded, r.setup.dims.row_words);
     let (from, to) = (f.next - start, end - start);
-    let payload = stream::payload(&r.streams[f.stream], f.frame);
+    let payload = stream::payload(&r.input.streams[f.stream], f.frame);
     let batch = Batch {
         key_offsets: &r.ws.key_offsets[from..=to],
         keys: f.header.keys(payload),
@@ -378,9 +374,15 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
         rows: &r.ws.rows[from * rw..to * rw],
         sketches: f.header.sketches(payload),
     };
-    let before = r.table.len();
-    let consumed = upsert(&mut r.table, batch, &mut r.ws.ids).map_err(Error::Aggregate)?;
-    let applied = upserted(&r.table, &mut r.stats, consumed, before, to - from)?;
+    let before = r.resident.table.len();
+    let consumed = upsert(&mut r.resident.table, batch, &mut r.ws.ids).map_err(Error::Aggregate)?;
+    let applied = upserted(
+        &r.resident.table,
+        &mut r.meter.stats,
+        consumed,
+        before,
+        to - from,
+    )?;
     match &mut r.intake {
         bypass::Intake::ByKey { brought, saved } => {
             let ends = &r.ws.key_offsets[from..=from + applied];
@@ -388,7 +390,7 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
             let (b, s) = bypass::took(ends, &r.ws.ids[..applied], before, fixed);
             (*brought, *saved) = (*brought + b, *saved + s);
         }
-        bypass::Intake::Append { .. } => r.stats.appended += applied as u64,
+        bypass::Intake::Append { .. } => r.meter.stats.appended += applied as u64,
     }
     r.frame = Some(PendingFrame {
         next: f.next + applied,
@@ -433,14 +435,14 @@ pub(crate) fn make_room(r: &mut Reducer, consumed: Consumed) -> Result<(), Error
 
 fn take_frame(r: &mut Reducer, stream: usize, frame: Frame) -> Result<(), Error> {
     match frame.kind {
-        FrameKind::End => stream::consume(&mut r.streams[stream], frame),
+        FrameKind::End => stream::consume(&mut r.input.streams[stream], frame),
         FrameKind::Partial => {
-            r.charge(Charge::Open);
-            let s = &r.streams[stream];
+            r.meter.charge(Charge::Open);
+            let s = &r.input.streams[stream];
             let payload = stream::payload(s, frame);
-            let header = frame::open(payload, &r.config.schema, stream::origin(s))
+            let header = frame::open(payload, &r.setup.config.schema, stream::origin(s))
                 .map_err(|error| Error::Decode { stream, error })?;
-            r.stats.taken.note(payload.len(), header.rows);
+            r.meter.stats.taken.note(payload.len(), header.rows);
             r.frame = Some(PendingFrame {
                 stream,
                 frame,
@@ -457,9 +459,9 @@ fn take_frame(r: &mut Reducer, stream: usize, frame: Frame) -> Result<(), Error>
 /// Every stream has ended: output the resident groups, or, once groups spilled, spill them too
 /// and rebuild each partition.
 fn finish(r: &mut Reducer) -> Result<(), Error> {
-    r.charge(Charge::Other);
-    let schema = &r.config.schema;
-    if !schema.grouped() && r.table.is_empty() {
+    r.meter.charge(Charge::Other);
+    let schema = &r.setup.config.schema;
+    if !schema.grouped() && r.resident.table.is_empty() {
         // An ungrouped aggregate over no rows is still one row: counts 0, the rest NULL. As a
         // pair, its value is NULL, which a COUNT(DISTINCT) does not count.
         let ws = &mut r.ws;
@@ -468,7 +470,7 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
         let packing = schema.packing();
         let stored = packing.stored_len(&pack::CANONICAL, &null[..len]);
         packing.store(&pack::CANONICAL, &null[..len], &mut key);
-        let zeros = &mut ws.rows[..r.dims.row_words];
+        let zeros = &mut ws.rows[..r.setup.dims.row_words];
         zeros.fill(0);
         let one = Batch {
             key_offsets: &[0, stored as u32],
@@ -478,7 +480,7 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
             sketches: &[],
         };
         // Empty states fit any widths.
-        upsert(&mut r.table, one, &mut ws.ids).map_err(Error::Aggregate)?;
+        upsert(&mut r.resident.table, one, &mut ws.ids).map_err(Error::Aggregate)?;
     }
     spill::end_intake(r)
 }
@@ -489,7 +491,7 @@ fn close(r: &mut Reducer) {
     if r.frame_sent {
         issue(r, Io::End);
     } else {
-        let empty = frame::bytes(r.config.written(), 0, 0, 0);
+        let empty = frame::bytes(r.setup.config.written(), 0, 0, 0);
         issue(
             r,
             Io::Output {
@@ -504,10 +506,10 @@ fn close(r: &mut Reducer) {
 /// sent carries every input's passed rows; later frames carry none.
 fn sent(r: &mut Reducer, ids: Range<usize>) -> Partial<'_> {
     Partial {
-        schema: r.config.written(),
-        label: r.dims.label,
-        passed: if r.frame_sent { 0 } else { r.passed_rows },
-        groups: table_rows(&r.table, &r.written_at, &mut r.ws, ids),
+        schema: r.setup.config.written(),
+        label: r.setup.dims.label,
+        passed: if r.frame_sent { 0 } else { r.input.passed_rows },
+        groups: table_rows(&r.resident.table, &r.setup.written_at, &mut r.ws, ids),
     }
 }
 

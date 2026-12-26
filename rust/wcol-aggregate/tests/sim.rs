@@ -605,6 +605,26 @@ struct Stats {
     in_memory: u64,
     /// Rows the receiving table appended unlooked-up.
     appended: u64,
+    /// Once every stream had ended, the growths of the table the host answered.
+    late: Late,
+}
+
+/// Growths of the table, asked for as partitions are rebuilt or pairs folded.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct Late {
+    refused: usize,
+    granted: usize,
+    /// Those granted that widened a column.
+    widened: usize,
+}
+
+/// Which growths the host grants.
+#[derive(Clone, Copy)]
+enum Grants {
+    /// Those a pool of so many bytes past the reducer's floor holds.
+    Pool(isize),
+    /// Every one but this, counted from 0.
+    AllBut(usize),
 }
 
 /// What an I/O action asks for, owned so that a re-issued action can be compared with it.
@@ -825,7 +845,7 @@ fn run_tampered(
             seed,
             max_chunk,
             (fail, tamper, read_at),
-            isize::MAX,
+            Grants::Pool(isize::MAX),
         )
     })
 }
@@ -839,8 +859,8 @@ fn run_granting(
     max_chunk: usize,
     pool: isize,
 ) -> (Vec<u8>, Stats) {
-    let store = (NEVER, INTACT, AS_ASKED);
-    on_host_thread(move || host_run(c, inputs, seed, max_chunk, store, pool)).unwrap()
+    let (store, grants) = ((NEVER, INTACT, AS_ASKED), Grants::Pool(pool));
+    on_host_thread(move || host_run(c, inputs, seed, max_chunk, store, grants)).unwrap()
 }
 
 /// Run `host` on its own thread with a deadline: a reducer that loops inside one `step` never
@@ -885,6 +905,7 @@ fn run_grown(c: Config, inputs: Vec<Vec<u8>>, seed: u64, max_chunk: usize) -> (V
             refused: 0,
             granted: 0,
             table: Bytes::default(),
+            late: Late::default(),
             ..*stats
         };
         (out.clone(), spills)
@@ -935,7 +956,7 @@ fn check_step(s: StepBytes, most: isize) {
 }
 
 /// Asserts, beside what [`run`] says, that the reducer holds at most its floor, the growths
-/// granted from `pool`, and a carry an input when the host cuts frames; and, within the step a
+/// granted by `grants`, and a carry an input when the host cuts frames; and, within the step a
 /// growth is granted to, its temporary bytes too, which are free again once that step returns.
 fn host_run(
     c: Config,
@@ -943,7 +964,7 @@ fn host_run(
     seed: u64,
     max_chunk: usize,
     (fail, tamper, read_at): Store,
-    pool: isize,
+    grants: Grants,
 ) -> Result<(Vec<u8>, Stats), Error> {
     let cut = seed & 2 != 0;
     let carries = if cut { c.inputs * MAX_FRAME } else { 0 } as isize;
@@ -975,6 +996,9 @@ fn host_run(
     let (mut grow_rng, mut grows) = (Rng(seed.rotate_left(32) | 1), Vec::new());
     let mut event = Event::Poll;
     let mut unchecked = None;
+    // Whether the last step and this one grow the table, granted once every stream had ended,
+    // and the columns widened before the last one.
+    let (mut grew, mut grows_now, mut widenings) = (false, false, 0);
     let check = |unchecked: &mut Option<StepBytes>| {
         if let Some(s) = unchecked.take() {
             check_step(s, most);
@@ -982,6 +1006,9 @@ fn host_run(
     };
     for _ in 0..MAX_STEPS {
         check(&mut unchecked);
+        let widened = r.stats().widenings;
+        stats.late.widened += usize::from(grew && widened > widenings);
+        (grew, widenings) = (std::mem::take(&mut grows_now), widened);
         held += std::mem::take(&mut host.carries);
         let before = live_bytes();
         reset_peak();
@@ -1063,7 +1090,17 @@ fn host_run(
             }
             let (extra, temporary) = (extra_bytes as isize, temporary_bytes as isize);
             grows.push(op);
-            event = if extra + temporary <= pool - granted {
+            let grant = match grants {
+                Grants::Pool(pool) => extra + temporary <= pool - granted,
+                Grants::AllBut(nth) => stats.grows + stats.refused != nth,
+            };
+            // Only the table's growths hold an old buffer: the blocks' have none.
+            if temporary > 0 && host.ended.iter().all(|&ended| ended) {
+                stats.late.granted += usize::from(grant);
+                stats.late.refused += usize::from(!grant);
+                grows_now = grant;
+            }
+            event = if grant {
                 (granted, lent) = (granted + extra, temporary);
                 stats.grows += 1;
                 stats.granted = granted;
@@ -4379,6 +4416,87 @@ fn a_group_whose_parts_sum_past_their_width_is_rebuilt() {
         assert_eq!(passed, expect_passed, "{case}");
         assert!(stats.widenings > 0 && stats.spills > 8, "{case}");
     }
+}
+
+/// Every growth refused alone, the rest granted: a reducer asks as it receives, spills, rebuilds
+/// and folds pairs, for its table, a wider column and its blocks, and whichever the host
+/// refuses, it outputs the oracle's groups. A count of 200 in each of the later partials fits a
+/// byte until a rebuild adds two of them up, so a column widens there too.
+#[test]
+fn any_one_growth_refused_changes_no_group() {
+    let whole = Limit::default();
+    let any = Limit {
+        fetch: Some(1 << 20),
+        cut: Cut::Any,
+        ..whole.clone()
+    };
+    let (alone, pairs) = (Some(Pairs::Ungrouped), Some(Pairs::Numeric));
+    // What is grouped, and cut; the groups a table holds, and the spill blocks kept in memory.
+    let cases = [
+        (None, &whole, 40, 400),
+        (None, &any, 40, 200),
+        (None, &any, 8, 15),
+        (alone, &whole, 8, 20),
+        (pairs, &whole, 8, 200),
+        (pairs, &whole, 4, 30),
+        (pairs, &whole, 100_000, 0),
+    ];
+    for (i, (pairs, limit, groups, blocks)) in cases.into_iter().enumerate() {
+        let mut rng = Rng(83 + i as u64);
+        let schema = pairs.map_or(grouped_schema(), Pairs::schema);
+        let snaps = (0..8).map(|partial| match pairs {
+            None => heavy_snapshot(&mut rng, partial),
+            Some(pairs) => {
+                // Each partial shares half its values with the next.
+                let values = 40 * partial..40 * partial + 80;
+                let of_three: Vec<_> = (0..3).flat_map(|a| pairs_of(a, values.clone())).collect();
+                let mut snap = Distinct::Exact(pairs).partial(&of_three);
+                let later = snap.groups.iter_mut().filter(|_| partial >= 4);
+                later.for_each(|pair| pair.stats[1] = int_stat(200, 1));
+                snap
+            }
+        });
+        let (stream, payloads) = stream_of(&schema, snaps.collect());
+        let expect = match pairs {
+            None => oracle(&grouped_aggs(), &payloads).0,
+            Some(_) => distinct_oracle(&payloads).0,
+        };
+        let mut c = config(schema.clone(), 1, groups, 64);
+        (c.block_memory, c.limit) = (blocks * c.io_bytes, limit.clone());
+        let run = |nth: usize| {
+            let (c, inputs) = (c.clone(), vec![stream.clone()]);
+            let (store, grants) = ((NEVER, INTACT, AS_ASKED), Grants::AllBut(nth));
+            let ran = on_host_thread(move || host_run(c, inputs, 1, 2_000, store, grants));
+            let (out, stats) = ran.unwrap();
+            let case = format!("case {i}, growth {nth} refused: {stats:?}");
+            assert_same(&read_output(&schema, &out).0, &expect, &case);
+            stats
+        };
+        let all = run(usize::MAX);
+        let refused: usize = (0..all.grows).map(|nth| run(nth).late.refused).sum();
+        let case = format!("case {i}, {refused} refused late: {all:?}");
+        assert!(refused > 0 && all.late.widened > 0, "{case}");
+        assert!(all.grows > all.late.granted, "{case}");
+        assert_eq!(all.spills > 0, groups < 100_000, "{case}");
+    }
+}
+
+/// The `nth` partial of groups each its own, but for one of 200 rows in each from the fifth on,
+/// every other of them short, so that a filling of the table may hold two.
+fn heavy_snapshot(rng: &mut Rng, nth: usize) -> PartialSnapshot {
+    let mut snap = snapshot(rng, Keys::Numeric, 150, 1 << 30);
+    if nth >= 4 {
+        let stats = KINDS.iter().map(|&(_, _, agg)| match agg {
+            Agg::SumFloat | Agg::MinFloat | Agg::MaxFloat => float_stat(200, 7.0),
+            _ => int_stat(200, 7),
+        });
+        let (key, stats) = (Keys::Numeric.key(&mut Rng(5), 5), stats.collect());
+        snap.groups.retain(|g| g.key != key);
+        snap.groups
+            .truncate(if nth.is_multiple_of(2) { 3 } else { 150 });
+        snap.groups.push(PartialGroup { key, stats });
+    }
+    snap
 }
 
 /// Blocks kept in memory and blocks on the host are one format, rebuilt alike: any share of a

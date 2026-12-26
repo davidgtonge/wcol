@@ -101,7 +101,17 @@ ClickBench's first 2 million rows, two reducers of 4 MiB, distinct `WatchID`s:
 | by `RegionID` | 5.6M | 3.4M | 2,017 | 2,130 |
 | by `SearchPhrase` | 12.8M | 5.6M | 5,475 | 7,630 |
 
-FULL
+All 100 million rows, 32 reducers of 16 MiB, which is what a Durable Object has:
+
+| | Records spilled, before | after | Segments read, before | after |
+| --- | ---: | ---: | ---: | ---: |
+| `WatchID` by `RegionID` | 209M | 159M | 21,614 | 25,088 |
+| `WatchID` by `SearchPhrase` | 708M | 361M | 69,557 | 96,839 |
+| Q9, no partition of which splits | 20.6M | 20.6M | 2,560 | 2,560 |
+
+- The same rows in 1 GiB on four threads, `WatchID`, `URL` and `Title` each counted distinct by
+  `RegionID`: 132 s before, 78 s after, on a busy machine.
+- A rebuild's spill writes up to 32 segments, not 16, so more and smaller reads.
 - Rejected: parting it from the receiving reducer's first spill. It spilled 2.8M and 3.8M records
   above, but read 5,120 segments rather than 2,560 for Q9 on 32 reducers of 16 MiB, for nothing:
   no partition of it splits. Each segment on R2 is a request at least.
@@ -225,7 +235,8 @@ workspace, merge passes and their ordering (`order_pass`), merge blocks by grant
   about 100 KB).
 - A segment's header now links the partition's previous segment: its run, offset, length, and
   the run's bytes kept in memory (32 bytes; all 0 for none), under the header's check. A
-  partition is one descriptor: its newest segment, its split and its fold. Blocks in memory and on the host are linked alike, by run and offset.
+  partition is one descriptor: its newest segment, its split and its fold. Blocks in memory and
+  on the host are linked alike, by run and offset.
 - A rebuild starts at the newest segment and follows the links, so it reads a partition's
   segments newest first and never holds their list. Groups fold the same in any order, and a
   rank's ties go in key order, so the output is unchanged.

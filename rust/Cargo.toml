@@ -3,6 +3,7 @@ members = [
   "wcol",
   "wcol-data",
   "wcol-cache",
+  "wcol-lake",
   "wcol-exec",
   "wcol-plan",
   "wcol-node-wasm",

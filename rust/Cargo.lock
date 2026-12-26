@@ -1238,6 +1238,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wcol-lake"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "url",
+ "wcol-cache",
+ "wcol-data",
+ "wcol-plan",
+ "wcol-remote",
+]
+
+[[package]]
 name = "wcol-node-wasm"
 version = "0.1.0"
 dependencies = [
@@ -1350,12 +1362,12 @@ dependencies = [
  "ring",
  "serde_json",
  "ureq",
- "url",
  "wcol",
  "wcol-cache",
  "wcol-data",
  "wcol-exec",
  "wcol-http",
+ "wcol-lake",
  "wcol-parquet",
  "wcol-plan",
  "wcol-remote",

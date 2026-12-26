@@ -15,6 +15,7 @@ wcol-cache = { path = "../wcol-cache" }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec" }
 wcol-http = { path = "../wcol-http" }
+wcol-lake = { path = "../wcol-lake" }
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-remote = { path = "../wcol-remote" }
 wcol-plan = { path = "../wcol-plan", features = ["trino", "iceberg"] }
@@ -22,7 +23,6 @@ mimalloc = "0.1.52"
 # Random numbers: rustls has it built already.
 ring = "0.17"
 serde_json = { version = "1", features = ["raw_value"] }
-url = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

@@ -11,17 +11,27 @@ use wcol::query::RemoteVersion;
 use wcol::remote::Stores;
 use wcol::run_native::RangeRead;
 use wcol_cache::Blocks;
-use wcol_data::error::WcolResult;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_lake::{Lake, Snapshot};
 use wcol_remote::client::Usage;
 
-use crate::lake::Lake;
+use crate::footers::Footers;
 
+/// Requests in flight at once for one query. Each holds a thread that mostly waits.
+pub const REQUESTS: usize = 64;
+/// Requests in flight at once ahead of a query's scans, beside the scans' own.
+pub const PREFETCHES: usize = 32;
+/// Data files whose footers are read before a query asks: of a table with more, the first ones,
+/// as all of theirs might not fit in what is kept.
+const WARM_FILES: usize = 1000;
 /// The requests of all queries in flight at once, of each store: what one alone may use, and room
 /// beside it.
 pub const STORE_REQUESTS: usize = 256;
 
 pub struct Remote {
-    pub lake: Option<Lake>,
+    lake: Option<Lake>,
+    /// Of the lake's tables.
+    pub footers: Footers,
     /// Of the files that are tables themselves.
     pub stores: Stores,
     pub blocks: Blocks,
@@ -33,10 +43,35 @@ impl Remote {
     pub fn new(lake: Option<Lake>, blocks: Blocks) -> Self {
         Self {
             lake,
+            footers: Footers::default(),
             stores: Stores::new(STORE_REQUESTS),
             blocks,
             queries: AtomicU32::new(0),
         }
+    }
+
+    pub fn lake(&self) -> WcolResult<&Lake> {
+        let none = || {
+            WcolError::new(
+                ErrorClass::BadInput,
+                "there is no catalog of Iceberg tables",
+            )
+        };
+        self.lake.as_ref().ok_or_else(none)
+    }
+
+    /// Read what planning a query over `version` needs, to be kept for the queries to come.
+    pub fn warm(&self, version: &Snapshot) -> WcolResult<()> {
+        let lake = self.lake()?;
+        let mut files = lake.find(version, None)?.files;
+        files.truncate(WARM_FILES);
+        self.footers.of(&lake.s3, &[files]).map(drop)
+    }
+
+    /// Have as many connections open as a query may use, by way of a file of `version`. One opened
+    /// while a query's blocks fill the line may lose its first packet, and then waits 1 s.
+    pub fn connect(&self, version: &Snapshot) -> WcolResult<()> {
+        self.lake()?.connect(version, REQUESTS + PREFETCHES)
     }
 
     /// A number for a query, by which the cache tells its reads from others'.

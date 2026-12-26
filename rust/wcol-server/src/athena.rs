@@ -11,9 +11,9 @@ use std::time::Duration;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Number, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_remote::aws::Api;
+use wcol_remote::s3::Config;
 use wcol_remote::sign::hex;
-
-use crate::aws::Api;
 
 mod api;
 pub(crate) mod beside;
@@ -33,7 +33,7 @@ const SAFE_INTEGER: u64 = (1 << 53) - 1;
 pub const CATALOG: &str = "AwsDataCatalog";
 
 pub struct Athena {
-    pub api: Api,
+    api: Api,
     /// What a query's table names are in.
     pub database: String,
 }
@@ -49,6 +49,21 @@ pub struct Delegated {
 }
 
 impl Athena {
+    /// The Athena of `config`, asked of `database`.
+    pub fn new(config: Config, database: String) -> WcolResult<Self> {
+        let api = Api::new(config, "AmazonAthena")?;
+        Ok(Self { api, database })
+    }
+
+    /// `action`'s answer to a client's own `request`, and its status, an error's too. It is asked
+    /// once, as a client asks again itself.
+    fn forward(&self, action: &str, request: &Value) -> (u16, Value) {
+        self.api.send(action, request).unwrap_or_else(|why| {
+            let why = json!({ "__type": "InternalServerException", "Message": why.as_str() });
+            (500, why)
+        })
+    }
+
     /// Run `sql`, for as long as Athena lets it, and read at most `row_cap` rows (0: all).
     pub fn run(&self, sql: &str, row_cap: u32) -> WcolResult<Delegated> {
         let start = json!({

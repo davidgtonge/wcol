@@ -14,16 +14,17 @@ use wcol::native_job::{
 use wcol::query::{self, Opened};
 use wcol::run_native::{Source, Threads};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_lake::{Lake, Snapshot};
 use wcol_plan::plan::job::{
     check_table_names, Dialect, Job, JobRequest, NamedObject, PlannerHints, Sql, TableLocation,
 };
 use wcol_plan::plan::job_plan::{answer_types, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 
-use crate::lake::{DataFile, Lake, PREFETCHES, REQUESTS};
+use crate::footers::DataFile;
 use crate::prefetch;
-use crate::remote::{CachedFile, Remote};
-use crate::tables::{Snapshot, Table, Version};
+use crate::remote::{CachedFile, Remote, PREFETCHES, REQUESTS};
+use crate::tables::{Table, Version};
 
 /// Rows of a scan's batches, as `wcol::query` has them.
 const BATCH_ROWS: u32 = 32_768;
@@ -133,16 +134,7 @@ impl Engine {
     }
 
     pub fn lake(&self) -> WcolResult<&Lake> {
-        let none = || {
-            WcolError::new(
-                ErrorClass::BadInput,
-                "there is no catalog of Iceberg tables",
-            )
-        };
-        let remote = self.remote.as_ref();
-        remote
-            .and_then(|remote| remote.lake.as_ref())
-            .ok_or_else(none)
+        self.remote()?.lake()
     }
 
     fn is_current(&self, files: &query::Tables) -> WcolResult<bool> {
@@ -179,7 +171,7 @@ impl Engine {
         let version = self.locate(table, held)?;
         if let Version::Snapshot(now) = &version {
             if !matches!(held, Some(Version::Snapshot(held)) if held == now) {
-                self.lake()?.warm(now)?;
+                self.remote()?.warm(now)?;
             }
         }
         Ok(version)
@@ -211,7 +203,10 @@ impl Engine {
             .unzip();
         let mut lakes = match objects.is_empty() {
             true => Vec::new(),
-            false => self.lake()?.data_files(&objects)?,
+            false => {
+                let remote = self.remote()?;
+                remote.footers.of(&remote.lake()?.s3, &objects)?
+            }
         }
         .into_iter();
         let footers = clock.lap();

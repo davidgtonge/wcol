@@ -143,8 +143,8 @@ impl Server {
                 return Err(WcolError::new(ErrorClass::BadInput, why));
             }
         };
-        if let Ok(lake) = engine.lake() {
-            versions.connect(lake);
+        if let Some(remote) = &engine.remote {
+            versions.connect(remote);
         }
         let beside = |athena| {
             let s3 = Arc::clone(&engine.lake()?.s3);
@@ -170,11 +170,11 @@ impl Server {
                 thread::sleep(refreshing.settings.refresh);
                 // Each table keeps its own failure, for its queries and `/status`.
                 let _ = refreshing.versions.refresh(&refreshing.engine);
-                let Ok(lake) = refreshing.engine.lake() else {
+                let Some(remote) = &refreshing.engine.remote else {
                     continue;
                 };
                 if connected.is_none_or(|at| at.elapsed() >= RECONNECT)
-                    && refreshing.versions.connect(lake)
+                    && refreshing.versions.connect(remote)
                 {
                     connected = Some(Instant::now());
                 }

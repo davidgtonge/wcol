@@ -18,6 +18,7 @@
 )]
 
 mod addresses;
+pub mod aws;
 pub mod client;
 pub mod concurrent;
 mod file;

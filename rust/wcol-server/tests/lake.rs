@@ -1,16 +1,15 @@
 //! Queries over PyIceberg's tables (`tests/fixtures/iceberg/make.py`), from a catalog and an S3 in
 //! this process. The answers are those `tests/iceberg-job.test.ts` has of the Cloudflare host.
 
-mod common;
 mod warehouse;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::TOKEN;
 use serde_json::{json, Value};
 use warehouse::{client, expected, table, warehouse};
+use warehouse::{Served, TOKEN};
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_plan::plan::job::{Dialect, Sql};
 use wcol_server::engine::{Engine, Limits};
@@ -135,7 +134,7 @@ fn reads_only_files_the_filter_may_pass() {
 /// Once connected, a query on data that nobody has read opens no connection.
 #[test]
 fn a_query_finds_its_connections_open() {
-    let served = Arc::new(common::Lake {
+    let served = Arc::new(Served {
         // Longer than it takes to ask on all of them, so that none is used twice.
         latency: Duration::from_millis(100),
         ..warehouse()
@@ -145,8 +144,7 @@ fn a_query_finds_its_connections_open() {
     let Version::Snapshot(snapshot) = engine.locate(&events, None).unwrap() else {
         panic!("an Iceberg table of files");
     };
-    let lake = engine.lake().unwrap();
-    lake.connect(&snapshot).unwrap();
+    engine.remote.as_ref().unwrap().connect(&snapshot).unwrap();
     let open = served.connections.load(Ordering::Relaxed);
     assert!(open > 64, "{open}");
     rows_on(&engine, &[events], "SELECT * FROM t", 4).unwrap();
@@ -183,7 +181,7 @@ fn a_second_query_asks_s3_for_nothing() {
 
 #[test]
 fn asks_again_where_s3_was_busy() {
-    let served = Arc::new(common::Lake {
+    let served = Arc::new(Served {
         failures: Mutex::new(3),
         ..warehouse()
     });

@@ -53,7 +53,6 @@ use std::sync::atomic::AtomicBool;
 use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 
-use serde_json::json;
 use wcol::alloc_track;
 use wcol::command::{parse_source, parse_types};
 use wcol::file_at::temp_file_in;
@@ -61,14 +60,14 @@ use wcol::query::{self, is_elsewhere};
 use wcol::usable_memory::{budget_of, usable_memory};
 use wcol_cache::Blocks;
 use wcol_data::error::WcolError;
+use wcol_lake::catalog::{self, Catalog, Glue, Rest};
+use wcol_lake::{Lake, KEPT_BYTES};
 use wcol_plan::plan::job::{Dialect, IcebergName, Sql};
 use wcol_remote::s3::{Config, S3};
 use wcol_remote::service::Services;
 use wcol_server::athena::Athena;
-use wcol_server::aws::Api;
-use wcol_server::catalog::{self, Catalog, Rest};
 use wcol_server::engine::{Engine, Limits};
-use wcol_server::lake::{Lake, KEPT_BYTES};
+use wcol_server::footers::FOOTER_BYTES;
 use wcol_server::remote::{CacheFile, Remote, STORE_REQUESTS};
 use wcol_server::server::{Server, Settings, Tables};
 use wcol_server::tables::Table;
@@ -367,7 +366,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             ..
         } if !any_iceberg(tables) => 0,
         // A lake's metadata and footers.
-        Run::One { .. } | Run::Serve { .. } => 2 * KEPT_BYTES,
+        Run::One { .. } | Run::Serve { .. } => KEPT_BYTES + FOOTER_BYTES,
     };
     let memory = match memory {
         Some(memory) => memory / share,
@@ -485,14 +484,11 @@ fn lake() -> Result<Lake, String> {
 fn in_front_of(database: String) -> Result<(Lake, Athena), String> {
     let connect = || {
         let [s3, athena, glue] = Config::of_services(["s3", "athena", "glue"])?;
-        let (athena, glue) = (Api::athena(athena)?, Api::glue(glue)?);
-        // So that a wrong role, region or database shows now.
-        glue.ask("GetDatabase", &json!({ "Name": database }))?;
-        Ok::<_, WcolError>((s3, athena, glue))
+        let glue = Glue::with(glue, &database)?;
+        eprintln!("database {database} in {}", s3.region);
+        Ok::<_, WcolError>((s3, Athena::new(athena, database)?, glue))
     };
-    let (s3, api, glue) = connect().map_err(|why| why.to_string())?;
-    eprintln!("database {database} in {}", s3.region);
-    let athena = Athena { api, database };
+    let (s3, athena, glue) = connect().map_err(|why| why.to_string())?;
     let lake = Lake::new(Catalog::Glue(glue), S3::new(s3, STORE_REQUESTS));
     Ok((lake, athena))
 }

@@ -7,11 +7,12 @@ use serde_json::{json, Value};
 use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::job::IcebergName;
+use wcol_remote::aws::Api;
+use wcol_remote::s3;
 use wcol_remote::service::Services;
 
-use crate::aws::Api;
-use crate::versions::AT_ONCE;
-
+/// Connections kept open between requests: for as many tables asked after at once.
+pub const CONNECTIONS: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct Config {
@@ -24,7 +25,7 @@ pub struct Config {
 pub enum Catalog {
     Rest(Rest),
     /// Whose tables Athena reads.
-    Glue(Api),
+    Glue(Glue),
 }
 
 impl Catalog {
@@ -32,16 +33,31 @@ impl Catalog {
     pub fn metadata_location(&self, table: &IcebergName) -> WcolResult<String> {
         match self {
             Self::Rest(rest) => rest.metadata_location(table),
-            Self::Glue(glue) => {
-                let (database, name) = (table.namespace.join("."), &table.table);
-                let asked = json!({ "DatabaseName": database, "Name": name });
-                let answer = glue.ask("GetTable", &asked)?;
-                glue_location(&answer["Table"]).map_err(|why| {
-                    let why = format!("table {database}.{name} {why}");
-                    WcolError::new(ErrorClass::Refused, why)
-                })
-            }
+            Self::Glue(glue) => glue.metadata_location(table),
         }
+    }
+}
+
+/// AWS Glue.
+pub struct Glue(Api);
+
+impl Glue {
+    /// The Glue of `config`. An error if it has no `database`, so that a wrong role, region or name
+    /// shows before a query comes.
+    pub fn with(config: s3::Config, database: &str) -> WcolResult<Self> {
+        let api = Api::new(config, "AWSGlue")?;
+        api.ask("GetDatabase", &json!({ "Name": database }))?;
+        Ok(Self(api))
+    }
+
+    fn metadata_location(&self, table: &IcebergName) -> WcolResult<String> {
+        let (database, name) = (table.namespace.join("."), &table.table);
+        let asked = json!({ "DatabaseName": database, "Name": name });
+        let answer = self.0.ask("GetTable", &asked)?;
+        glue_location(&answer["Table"]).map_err(|why| {
+            let why = format!("table {database}.{name} {why}");
+            WcolError::new(ErrorClass::Refused, why)
+        })
     }
 }
 
@@ -74,7 +90,7 @@ impl Rest {
     pub fn new(mut config: Config) -> Self {
         config.uri.truncate(config.uri.trim_end_matches('/').len());
         Self {
-            services: Services::new(TIMEOUT, AT_ONCE),
+            services: Services::new(TIMEOUT, CONNECTIONS),
             config,
             prefix: OnceLock::new(),
         }
@@ -140,7 +156,7 @@ impl Rest {
 
 /// `text` as one part of a path.
 fn encoded(text: &str) -> String {
-    wcol_remote::s3::encoded(text).replace('/', "%2F")
+    s3::encoded(text).replace('/', "%2F")
 }
 
 #[cfg(test)]

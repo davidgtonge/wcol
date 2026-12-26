@@ -6,20 +6,17 @@
 //! ([`versions`]), the heavy ones in the background ([`background`]). An [`Engine`](engine::Engine)
 //! plans and runs each.
 //!
-//! A [`Lake`](lake::Lake), where there is one, reads the Iceberg tables: a REST catalog, or AWS
-//! Glue, says where a table's metadata is ([`catalog`]); the planner reads the metadata and names
-//! the data files. Between queries it keeps metadata and footers in memory. All files elsewhere are
+//! Of a catalog's Iceberg tables, a [`Lake`](wcol_lake::Lake) says which files they are of. Their
+//! footers are kept in memory between queries ([`footers`]). All files elsewhere are
 //! read by byte ranges (`wcol-remote`) through one cache of blocks on local disk (`wcol-cache`,
 //! [`remote`]).
 //!
 //! It can stand in front of Amazon Athena, which then answers what it does not ([`athena`]).
 
 pub mod athena;
-pub mod aws;
 mod background;
-pub mod catalog;
 pub mod engine;
-pub mod lake;
+pub mod footers;
 mod prefetch;
 pub mod remote;
 pub mod server;

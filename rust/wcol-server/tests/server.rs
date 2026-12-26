@@ -1,6 +1,6 @@
 //! Queries over HTTP, from a server in this process over `warehouse`'s tables.
 
-mod common;
+mod fake_athena;
 mod warehouse;
 
 use std::io::{BufRead, BufReader};
@@ -11,14 +11,13 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::athena::Says;
-use common::TOKEN;
+use fake_athena::Says;
 use serde_json::{json, Value};
 use warehouse::{client, table, warehouse};
+use warehouse::{Served, TOKEN};
 use wcol_plan::plan::job::Dialect;
 use wcol_remote::s3::{Config, Credentials};
 use wcol_server::athena::Athena;
-use wcol_server::aws::Api;
 use wcol_server::engine::Limits;
 use wcol_server::server::{Server, Settings, Tables};
 
@@ -55,22 +54,19 @@ fn beside(endpoint: &str) -> Athena {
         region: "eu-west-1".into(),
         identity: Some(key.into()),
     };
-    Athena {
-        api: Api::athena(config).unwrap(),
-        database: "db".into(),
-    }
+    Athena::new(config, "db".into()).unwrap()
 }
 
 /// The address of a server of `events` and `trimmed`.
-fn start(served: &Arc<common::Lake>, settings: Settings) -> String {
+fn start(served: &Arc<Served>, settings: Settings) -> String {
     start_beside(served, settings, None)
 }
 
 /// The address of one that hands `athena`, if there is one, what it does not answer.
 fn start_beside(
-    served: &Arc<common::Lake>,
+    served: &Arc<Served>,
     settings: Settings,
-    athena: Option<&Arc<common::athena::Athena>>,
+    athena: Option<&Arc<fake_athena::Athena>>,
 ) -> String {
     let dialect = match athena {
         Some(_) => Dialect::Trino,
@@ -83,7 +79,7 @@ fn start_beside(
     let athena = athena.map(|athena| {
         beside(&format!(
             "http://{}",
-            common::athena::serve(Arc::clone(athena))
+            fake_athena::serve(Arc::clone(athena))
         ))
     });
     let tables = Tables::Named(vec![table("events", "events"), table("trimmed", "trimmed")]);
@@ -231,7 +227,7 @@ fn follows_a_table_beside_its_queries() {
 #[test]
 fn turns_a_crowd_away_and_stops_what_takes_too_long() {
     let slow = || {
-        Arc::new(common::Lake {
+        Arc::new(Served {
             latency: Duration::from_millis(400),
             ..warehouse()
         })
@@ -269,7 +265,7 @@ fn turns_a_crowd_away_and_stops_what_takes_too_long() {
 /// Of heavy queries half as many run at once, so others are not turned away with them.
 #[test]
 fn heavy_queries_leave_turns_for_others() {
-    let served = Arc::new(common::Lake {
+    let served = Arc::new(Served {
         latency: Duration::from_millis(400),
         ..warehouse()
     });
@@ -313,7 +309,7 @@ fn by(got: Got, engine: &str, why: &str) -> Value {
 fn athena_answers_what_is_not_answered_here() {
     let halves = "SELECT id / 2 AS half FROM events WHERE id = 105";
     let shown = "SHOW TABLES";
-    let athena = Arc::new(common::athena::Athena::default());
+    let athena = Arc::new(fake_athena::Athena::default());
     athena.answers.lock().unwrap().extend([
         (
             halves.to_owned(),
@@ -370,7 +366,7 @@ fn athena_answers_what_is_not_answered_here() {
 #[test]
 fn a_query_runs_once_in_athena() {
     let sql = "INSERT INTO events SELECT * FROM events";
-    let athena = Arc::new(common::athena::Athena::default());
+    let athena = Arc::new(fake_athena::Athena::default());
     let says = Says::Rows(vec![("rows", "bigint")], Vec::new());
     athena.answers.lock().unwrap().insert(sql.into(), says);
     *athena.lost.lock().unwrap() = 1;
@@ -389,13 +385,13 @@ fn a_query_runs_once_in_athena() {
 #[test]
 fn athena_takes_a_crowd_and_what_takes_too_long() {
     let served = || {
-        Arc::new(common::Lake {
+        Arc::new(Served {
             latency: Duration::from_millis(400),
             ..warehouse()
         })
     };
     let ids = (100..400).filter(|id| *id != 150).sum::<i64>();
-    let athena = Arc::new(common::athena::Athena::default());
+    let athena = Arc::new(fake_athena::Athena::default());
     let says = Says::Rows(vec![("_col0", "bigint")], vec![some(&[&ids.to_string()])]);
     athena.answers.lock().unwrap().insert(SUM.into(), says);
     let one = Settings {
@@ -428,7 +424,7 @@ fn athena_takes_a_crowd_and_what_takes_too_long() {
 fn reads_athenas_pages_up_to_the_row_cap() {
     let sql = "SELECT id / 1 AS n FROM events";
     let rows = |count: usize| (0..count).map(|n| some(&[&n.to_string()])).collect();
-    let athena = Arc::new(common::athena::Athena::default());
+    let athena = Arc::new(fake_athena::Athena::default());
     let answer = |count| {
         let says = Says::Rows(vec![("n", "bigint")], rows(count));
         athena.answers.lock().unwrap().insert(sql.into(), says);
@@ -508,7 +504,7 @@ fn cells(answer: &Value) -> Vec<Vec<Value>> {
 #[test]
 fn answers_athenas_clients() {
     let served = Arc::new(warehouse());
-    let athena = Arc::new(common::athena::Athena::default());
+    let athena = Arc::new(fake_athena::Athena::default());
     let address = start_beside(&served, SETTINGS, Some(&athena));
     let sql = "SELECT country, COUNT(*) AS n, AVG(id) AS mean FROM events
                WHERE id IN (299, 300) GROUP BY 1 ORDER BY 1";
@@ -557,7 +553,7 @@ fn answers_athenas_clients() {
 /// Its clients hear of a query in Athena by Athena's own name for it.
 #[test]
 fn athenas_clients_reach_athena_with_what_is_not_answered_here() {
-    let athena = Arc::new(common::athena::Athena::default());
+    let athena = Arc::new(fake_athena::Athena::default());
     let halves = "SELECT id / 2 AS half FROM events WHERE id = 105";
     let says = || Says::Rows(vec![("half", "bigint")], vec![some(&["52"])]);
     let mut answers = athena.answers.lock().unwrap();
@@ -593,11 +589,11 @@ fn athenas_clients_reach_athena_with_what_is_not_answered_here() {
 /// An answer that cannot be left in S3 is none: some clients read it there alone.
 #[test]
 fn athena_answers_where_nothing_may_be_written() {
-    let served = Arc::new(common::Lake {
+    let served = Arc::new(Served {
         read_only: true,
         ..warehouse()
     });
-    let athena = Arc::new(common::athena::Athena::default());
+    let athena = Arc::new(fake_athena::Athena::default());
     let says = Says::Rows(vec![("_col0", "bigint")], vec![some(&["299"])]);
     athena.answers.lock().unwrap().insert(COUNT.into(), says);
     let address = start_beside(&served, SETTINGS, Some(&athena));
@@ -605,7 +601,7 @@ fn athena_answers_where_nothing_may_be_written() {
 
     // Where Athena keeps answers itself, nothing is written.
     let managed = json!({ "ManagedQueryResultsConfiguration": { "Enabled": true } });
-    let athena = Arc::new(common::athena::Athena::default());
+    let athena = Arc::new(fake_athena::Athena::default());
     *athena.workgroup.lock().unwrap() = Some(managed);
     let address = start_beside(&served, SETTINGS, Some(&athena));
     let id = begin(&address, COUNT, "a");
@@ -618,12 +614,12 @@ fn athena_answers_where_nothing_may_be_written() {
 #[test]
 fn a_long_query_is_stopped_or_goes_on_in_athena() {
     let served = || {
-        Arc::new(common::Lake {
+        Arc::new(Served {
             latency: Duration::from_millis(400),
             ..warehouse()
         })
     };
-    let athena = Arc::new(common::athena::Athena::default());
+    let athena = Arc::new(fake_athena::Athena::default());
     let says = Says::Rows(vec![("_col0", "bigint")], vec![some(&["1"])]);
     athena.answers.lock().unwrap().insert(SUM.into(), says);
     let mut settings = Settings {
@@ -688,11 +684,11 @@ impl Drop for Command {
 
 /// `wcol-server --athena db` as a container on EKS has it, but that AWS is this process: the
 /// command, and its address.
-fn command(served: &Arc<common::Lake>, athena: &Arc<common::athena::Athena>) -> (Command, String) {
-    let s3 = common::serve(Arc::clone(served), "127.0.0.1:0").unwrap();
-    let aws = format!("http://{}", common::athena::serve(Arc::clone(athena)));
+fn command(served: &Arc<Served>, athena: &Arc<fake_athena::Athena>) -> (Command, String) {
+    let s3 = warehouse::serve(Arc::clone(served), "127.0.0.1:0").unwrap();
+    let aws = format!("http://{}", fake_athena::serve(Arc::clone(athena)));
     let token = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pod-token");
-    std::fs::write(&token, common::athena::POD_TOKEN).unwrap();
+    std::fs::write(&token, fake_athena::POD_TOKEN).unwrap();
     let child = std::process::Command::new(env!("CARGO_BIN_EXE_wcol-server"))
         .args(["--listen", "127.0.0.1:0"])
         .env_clear()
@@ -736,7 +732,7 @@ fn the_command_learns_athenas_tables_with_a_containers_role() {
             "Parameters": { "table_type": "ICEBERG", "metadata_location": location },
         })
     };
-    let athena = Arc::new(common::athena::Athena::default());
+    let athena = Arc::new(fake_athena::Athena::default());
     athena.tables.lock().unwrap().extend([
         ("events".to_owned(), described(false)),
         ("salaries".to_owned(), described(true)),

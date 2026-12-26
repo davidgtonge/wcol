@@ -3,12 +3,13 @@
 use std::thread;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::Value;
 use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_remote::client::host;
-use wcol_remote::s3::Config;
-use wcol_remote::service::Services;
+
+use crate::client::host;
+use crate::s3::Config;
+use crate::service::Services;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const ATTEMPTS: u32 = 4;
@@ -27,15 +28,8 @@ pub struct Api {
 }
 
 impl Api {
-    pub fn athena(config: Config) -> WcolResult<Self> {
-        Self::new(config, "AmazonAthena")
-    }
-
-    pub fn glue(config: Config) -> WcolResult<Self> {
-        Self::new(config, "AWSGlue")
-    }
-
-    fn new(config: Config, target: &'static str) -> WcolResult<Self> {
+    /// The service of `config`, whose operations' names start with `target`.
+    pub fn new(config: Config, target: &'static str) -> WcolResult<Self> {
         let url = Url::parse(&config.endpoint).map_err(|err| {
             let why = format!("the endpoint {} is not a URL: {err}", config.endpoint);
             WcolError::new(ErrorClass::BadInput, why)
@@ -48,7 +42,7 @@ impl Api {
         })
     }
 
-    /// `action`'s answer to `request`, asked again where Athena is busy or not heard.
+    /// `action`'s answer to `request`, asked again where the service is busy or not heard.
     pub fn ask(&self, action: &str, request: &Value) -> WcolResult<Value> {
         let mut pause = RETRY;
         for _ in 1..ATTEMPTS {
@@ -62,16 +56,9 @@ impl Api {
         self.attempt(action, request)
     }
 
-    /// `action`'s answer to a client's own `request`, and its status, an error's too. It is asked
-    /// once, as a client asks again itself.
-    pub fn forward(&self, action: &str, request: &Value) -> (u16, Value) {
-        self.send(action, request).unwrap_or_else(|why| {
-            let why = json!({ "__type": "InternalServerException", "Message": why.as_str() });
-            (500, why)
-        })
-    }
-
-    fn send(&self, action: &str, request: &Value) -> WcolResult<(u16, Value)> {
+    /// The status of `action`'s answer to `request` and the answer, an error's too. It is asked
+    /// once.
+    pub fn send(&self, action: &str, request: &Value) -> WcolResult<(u16, Value)> {
         let failed =
             |why: String| WcolError::new(ErrorClass::Retryable, format!("{action}: {why}"));
         let request = request.to_string();

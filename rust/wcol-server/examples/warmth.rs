@@ -16,11 +16,11 @@ use std::time::Instant;
 use serde_json::{json, Value};
 use wcol::file_at::temp_file;
 use wcol_cache::Blocks;
+use wcol_lake::catalog::{self, Catalog, Rest};
+use wcol_lake::Lake;
 use wcol_plan::plan::job::IcebergName;
 use wcol_remote::s3::{Config, Credentials, S3};
-use wcol_server::catalog::{self, Catalog, Rest};
 use wcol_server::engine::{Engine, Limits};
-use wcol_server::lake::Lake;
 use wcol_server::remote::{CacheFile, Remote, STORE_REQUESTS};
 use wcol_server::tables::Table;
 

@@ -1,6 +1,5 @@
 //! Queries over files on this machine: alone, with no catalog or store, and beside Iceberg tables.
 
-mod common;
 #[path = "../../wcol-remote/tests/server/mod.rs"]
 mod server;
 mod warehouse;
@@ -12,9 +11,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use common::TOKEN;
 use serde_json::{json, Value};
 use server::Reply;
+use warehouse::TOKEN;
 use wcol::query;
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_server::engine::{Engine, Limits};
@@ -134,8 +133,7 @@ struct Site {
 
 impl Site {
     fn put(&self, path: &str, version: &str, file: &str) {
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/iceberg");
-        let bytes = std::fs::read(fixtures.join(file)).unwrap();
+        let bytes = std::fs::read(warehouse::fixtures().join(file)).unwrap();
         let file = (version.to_owned(), bytes);
         self.files.lock().unwrap().insert(path.into(), file);
     }

@@ -10,8 +10,10 @@
 //! A handle's address is an `Option` of a reference or a box, whose C ABI is a pointer, null for
 //! `None`: Rust can call those exports safely, and only the host can break their contract.
 
-// The shared contract above covers each `unsafe extern "C"` export.
-#![allow(clippy::missing_safety_doc)]
+#![expect(
+    clippy::missing_safety_doc,
+    reason = "the shared contract above covers each `unsafe extern \"C\"` export"
+)]
 
 use std::ptr;
 

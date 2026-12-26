@@ -1,7 +1,7 @@
 //! The scanner, driven by a simulated host. The host completes reads late and out of order,
-//! repeats completions and sends stale ones, fails reads at random, and gives row groups in
-//! random units, sometimes late. Reads are small, so pages and headers straddle them; every
-//! bound is checked at every step.
+//! repeats completions and sends stale ones, and gives row groups in random units, sometimes
+//! late. Reads are small, so pages and headers straddle them; every bound is checked at every
+//! step.
 //!
 //! - Synthetic files of several row groups, given in any order, some columns planned and some
 //!   not: every planned column of every row group matches the values it was written from.
@@ -9,8 +9,7 @@
 //!   and recorded digests).
 //! - Every test file cut short, its footer intact and the bytes past the cut read as zeros,
 //!   ends in rows or an error, never a panic or a hang.
-//! - A failed read ends the scan in `Failed`; settings that cannot work, unsupported columns,
-//!   and row groups given wrongly are errors.
+//! - Settings that cannot work, unsupported columns, and row groups given wrongly are errors.
 
 #[allow(dead_code)]
 mod oracle;
@@ -68,15 +67,12 @@ struct Seen {
 enum Next {
     Poll,
     Done(Op),
-    Failed(Op),
     Give,
     End,
 }
 
 /// Scan `bytes`, the file `footer` describes, through a simulated host that gives row groups
-/// `order` in random units. Each batch goes to `to`. With `fail`, the host may fail a read at
-/// random, and the scan must then end in that failure.
-#[allow(clippy::too_many_arguments)]
+/// `order` in random units. Each batch goes to `to`.
 fn scan(
     bytes: &[u8],
     footer: Footer,
@@ -84,11 +80,10 @@ fn scan(
     order: &[usize],
     rng: &mut Rng,
     seen: &mut Seen,
-    fail: bool,
     to: impl FnMut(&Batch),
 ) -> Result<(), Error> {
     let fusion = Fusion::default();
-    scan_fused(bytes, footer, config, fusion, order, rng, seen, fail, to).map(drop)
+    scan_fused(bytes, footer, config, fusion, order, rng, seen, to).map(drop)
 }
 
 /// [`scan`], the scanner evaluating `fusion`'s predicates: what it counted.
@@ -101,14 +96,13 @@ fn scan_fused(
     order: &[usize],
     rng: &mut Rng,
     seen: &mut Seen,
-    fail: bool,
     mut to: impl FnMut(&Batch),
 ) -> Result<Counters, Error> {
     let to = |batch: &Batch| {
         to(batch);
         None
     };
-    scan_bounded(bytes, footer, config, fusion, order, rng, seen, fail, to)
+    scan_bounded(bytes, footer, config, fusion, order, rng, seen, to)
 }
 
 /// [`scan_fused`], each batch's `to` giving the scanner a bound ([`Scanner::bound`]) or not.
@@ -121,7 +115,6 @@ fn scan_bounded(
     order: &[usize],
     rng: &mut Rng,
     seen: &mut Seen,
-    fail: bool,
     mut to: impl FnMut(&Batch) -> Option<Predicate>,
 ) -> Result<Counters, Error> {
     let (window, batch_rows, columns) = (config.window, config.batch_rows, config.columns.len());
@@ -131,14 +124,12 @@ fn scan_bounded(
     let (mut in_flight, mut finished) = (Vec::new(), Vec::new());
     let (mut asked, mut given, mut answer) = (None, 0, Vec::new());
     let mut batched = vec![0u64; rows_of.len()];
-    let mut failing = None;
     let mut next = Next::Poll;
     seen.scans += 1;
     loop {
         let event = match next {
             Next::Poll => Event::Poll,
             Next::Done(op) => Event::Done(op),
-            Next::Failed(op) => Event::Failed(op),
             Next::Give => Event::RowGroups(&answer),
             Next::End => Event::NoMoreRowGroups,
         };
@@ -182,7 +173,7 @@ fn scan_bounded(
             Action::Wait => {}
             Action::Done => {
                 assert_eq!(given, order.len(), "done before every row group was given");
-                assert!(in_flight.is_empty() && failing.is_none());
+                assert!(in_flight.is_empty());
                 for &g in order {
                     assert_eq!(batched[g], rows_of[g], "row group {g}");
                 }
@@ -190,9 +181,6 @@ fn scan_bounded(
                 return Ok(scanner.counters());
             }
             Action::Failed(error) => {
-                if let Some(op) = failing {
-                    assert_eq!(error, Error::Read(op));
-                }
                 assert!(scanner.lent().is_none(), "a failed scan lends a batch");
                 let again = scanner.step(Event::Poll);
                 assert!(
@@ -245,28 +233,17 @@ fn scan_bounded(
             }
         } else if !in_flight.is_empty() && (wait || rng.one_in(2)) {
             let (op, read) = in_flight.swap_remove(rng.below(in_flight.len() as u64) as usize);
-            match fail && rng.one_in(30) {
-                true => {
-                    failing = Some(op);
-                    Next::Failed(op)
-                }
-                false => {
-                    let buf = scanner
-                        .read_buffer(op)
-                        .expect("a read in flight has its buffer");
-                    buf.copy_from_slice(read);
-                    finished.push(op);
-                    Next::Done(op)
-                }
-            }
+            let buf = scanner
+                .read_buffer(op)
+                .expect("a read in flight has its buffer");
+            buf.copy_from_slice(read);
+            finished.push(op);
+            Next::Done(op)
         } else if !finished.is_empty() && rng.one_in(6) {
             seen.stale += 1;
             let op = finished[rng.below(finished.len() as u64) as usize];
             assert!(scanner.read_buffer(op).is_none(), "a done read's buffer");
-            match rng.one_in(2) {
-                true => Next::Done(op),
-                false => Next::Failed(op),
-            }
+            Next::Done(op)
         } else {
             assert!(!wait, "the scan waits on nothing");
             Next::Poll
@@ -359,7 +336,6 @@ fn synthetic_files_decode_to_what_was_written() {
             &order,
             &mut rng,
             &mut seen,
-            false,
             |batch| append_batch(&mut results, batch),
         )
         .unwrap();
@@ -408,18 +384,9 @@ fn check_file(path: &Path, rng: &mut Rng, seen: &mut Seen) {
         };
         let mut ours = rows::empty(footer.layout(leaf).unwrap().physical);
         ours.name.clone_from(&footer.leaves()[leaf].name);
-        scan(
-            &bytes,
-            footer.clone(),
-            config,
-            &order,
-            rng,
-            seen,
-            false,
-            |batch| {
-                rows::append(&mut ours, batch.column(0, 0, 0));
-            },
-        )
+        scan(&bytes, footer.clone(), config, &order, rng, seen, |batch| {
+            rows::append(&mut ours, batch.column(0, 0, 0));
+        })
         .unwrap();
         goldens.check(leaf, &ours);
     }
@@ -525,7 +492,6 @@ fn truncated_files_end_in_rows_or_an_error() {
                 &order,
                 &mut rng,
                 &mut seen,
-                false,
                 |_| {},
             );
             cut_file[cut..].copy_from_slice(&file[cut..]);
@@ -538,33 +504,6 @@ fn truncated_files_end_in_rows_or_an_error() {
         scans > 5000 && errors * 10 > scans * 9,
         "{scans} scans, {errors} errors"
     );
-}
-
-/// A failed read ends the scan in `Failed`, and every later step says so again.
-#[test]
-fn a_failed_read_fails_the_scan() {
-    let _watchdog = watchdog();
-    let mut rng = Rng(34);
-    let (mut seen, mut failed) = (Seen::default(), 0);
-    for _ in 0..200 {
-        let (file, config, order) = synthetic(&mut rng);
-        let scanned = scan(
-            &file.bytes,
-            file.footer,
-            config,
-            &order,
-            &mut rng,
-            &mut seen,
-            true,
-            |_| {},
-        );
-        match scanned {
-            Ok(()) => {}
-            Err(Error::Read(_)) => failed += 1,
-            Err(error) => panic!("{error:?}"),
-        }
-    }
-    assert!(failed > 50, "{failed}");
 }
 
 /// A footer whose row group has a row more or fewer than its pages hold, as a writer can give
@@ -604,7 +543,6 @@ fn rows_the_pages_do_not_hold_are_errors() {
             &order,
             &mut rng,
             &mut seen,
-            false,
             |_| {},
         );
         match scanned {
@@ -651,7 +589,6 @@ fn a_page_past_the_rows_after_lent_values_is_an_error() {
         &[0],
         &mut rng,
         &mut seen,
-        false,
         |_| {},
     );
     let bytes = Error::Column(ColumnError {
@@ -696,7 +633,6 @@ fn scan_pages(
         &[0],
         &mut rng,
         &mut Seen::default(),
-        false,
         |batch| rows::append(&mut got, batch.column(0, 0, 0)),
     );
     (scanned, got, truth)
@@ -812,7 +748,6 @@ fn a_footer_listing_no_ids_leaves_ids_no_room() {
             &order,
             &mut rng,
             &mut seen,
-            false,
             |_| {},
         );
         let undeclared = ColumnError {
@@ -1036,7 +971,6 @@ fn row_groups_are_asked_for_as_soon_as_there_is_room() {
                 Next::Done(op) => Event::Done(op),
                 Next::Give => Event::RowGroups(&answer),
                 Next::End => Event::NoMoreRowGroups,
-                Next::Failed(_) => unreachable!(),
             };
             next = match scanner.step(event) {
                 Action::Read { op, offset, len } => {
@@ -1362,7 +1296,6 @@ fn fused_predicates_keep_the_rows_that_pass_all_of_them() {
             &[0],
             &mut rng,
             &mut Seen::default(),
-            false,
             |batch| {
                 let words = batch.selection().expect("a fused scan selects");
                 kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
@@ -1489,7 +1422,6 @@ fn columns_after_the_filters_read_only_the_rows_they_keep() {
                 &order,
                 rng,
                 &mut seen,
-                false,
                 to,
             )
             .unwrap_or_else(|error| panic!("seed {seed}: {error:?}"))
@@ -1689,7 +1621,6 @@ fn pages_failing_every_row_drop_their_rows_after_those_passed_over() {
             &order,
             &mut rng,
             &mut Seen::default(),
-            false,
             |batch| {
                 let words = batch.selection().expect("a fused scan selects");
                 kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
@@ -1820,7 +1751,6 @@ fn a_scan_keeps_only_the_rows_it_is_given() {
             &order,
             &mut rng,
             &mut Seen::default(),
-            false,
             |batch| {
                 let words = batch.selection().expect("a scan keeping some rows selects");
                 kept.extend((0..batch.rows).map(|r| words[r / 32] >> (r % 32) & 1 == 1));
@@ -1970,7 +1900,6 @@ fn a_bound_filters_the_row_groups_begun_after_it() {
             &order,
             &mut rng,
             &mut Seen::default(),
-            false,
             |batch| {
                 if group != Some(batch.row_group) {
                     group = Some(batch.row_group);
@@ -2168,7 +2097,6 @@ fn footer_budgets_hold_a_short_column_beside_a_long_one() {
             &[0],
             &mut rng,
             &mut seen,
-            false,
             |batch| rows += batch.rows,
         )
         .unwrap_or_else(|error| panic!("seed {seed}: {error:?}"));

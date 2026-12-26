@@ -82,12 +82,12 @@ fn a_query_joined_twice_reads_the_first_join_as_a_query() {
              = 1 AND {exists} ORDER BY b, d"
         ),
         &format!(
-            "SELECT \"#j\".\"#j0\" AS id, \"#j\".\"#j1\" + 1 AS b, \"#j\".\"#j2\" AS m FROM (SELECT \
-             o.id AS \"#j0\", o.a AS \"#j1\", \"#s\".\"#s0.0\" AS \"#j2\", o.k AS \"#j3\", o.j AS \
-             \"#j4\", o.d AS \"#j5\" FROM t o LEFT JOIN (SELECT j.k AS \"#k0\", MAX(v) AS \"#s0.0\" \
-             FROM t j GROUP BY j.k) \"#s\" ON o.k = \"#s\".\"#k0\" WHERE o.c = 1) \"#j\" SEMI JOIN \
-             {pairs} \"#s1\" ON \"#j\".\"#j3\" = \"#s1\".\"#k0\" AND \"#j\".\"#j4\" = \
-             \"#s1\".\"#k1\" ORDER BY b, \"#j\".\"#j5\""
+            "SELECT \"#j5\".\"#j6\" AS id, \"#j5\".\"#j7\" + 1 AS b, \"#j5\".\"#j8\" AS m FROM (SELECT \
+             o.id AS \"#j6\", o.a AS \"#j7\", \"#s\".\"#s0.0\" AS \"#j8\", o.k AS \"#j9\", o.j AS \
+             \"#j10\", o.d AS \"#j11\" FROM t o LEFT JOIN (SELECT j.k AS \"#k0\", MAX(v) AS \"#s0.0\" \
+             FROM t j GROUP BY j.k) \"#s\" ON o.k = \"#s\".\"#k0\" WHERE o.c = 1) \"#j5\" SEMI JOIN \
+             {pairs} \"#s1\" ON \"#j5\".\"#j9\" = \"#s1\".\"#k0\" AND \"#j5\".\"#j10\" = \
+             \"#s1\".\"#k1\" ORDER BY b, \"#j5\".\"#j11\""
         ),
     );
     refuses(

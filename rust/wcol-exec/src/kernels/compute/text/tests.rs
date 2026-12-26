@@ -348,7 +348,31 @@ fn maps_give_what_duckdb_does() {
         ends,
         of: of.into(),
     };
+    let split = |separator: &str, part| TextMap::SplitPart {
+        separator: separator.into(),
+        part,
+    };
     for (map, value, want) in [
+        (split("/", 1), "a/b/c", "a"),
+        (split("/", -1), "a/b/c", "c"),
+        (split("/", -3), "a/b/c", "a"),
+        (split("/", -4), "a/b/c", ""),
+        (split("/", 4), "a/b/c", ""),
+        (split("/", 0), "a/b/c", ""),
+        (split("/", -1), "abc", "abc"),
+        (split("/", 2), "abc", ""),
+        (split("/", 1), "", ""),
+        (split("aa", 2), "aaa", "a"),
+        (split("aa", -1), "aaa", "a"),
+        (split("aa", -2), "aaa", ""),
+        (split("é", 2), "aébéc", "b"),
+        (split("", 2), "äöü", "ö"),
+        (split("", -1), "äöü", "ü"),
+        (split("", 1), "e\u{301}x", "e"),
+        (split("", 1), "", ""),
+        (split("", 0), "abc", ""),
+        (split("/", i64::MIN), "a/b", ""),
+        (split("", i64::MAX), "ab", ""),
         (
             TextMap::Lower,
             "HeLLo, ΩΜΈΓΑ İ Ⱥ ẞ \u{212A}",

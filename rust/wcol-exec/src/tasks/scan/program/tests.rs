@@ -1,5 +1,6 @@
 use super::wire::SCAN_WIRE_VERSION;
 use super::*;
+use crate::program::compute::MathFn;
 use crate::program::stream_program::plan_operator;
 use crate::program::stream_program::OP_SCAN;
 use crate::program::types::{AggKind, KeyOrder, SortTarget};
@@ -42,7 +43,10 @@ fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
             },
             Computed {
                 id: 4,
-                expr: ColumnExpr::Floor { column: 2 },
+                expr: ColumnExpr::Math {
+                    column: 2,
+                    f: MathFn::Floor,
+                },
             },
         ],
         filter,

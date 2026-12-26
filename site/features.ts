@@ -31,11 +31,11 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
   {
     group: "Queries",
     rows: [
-      ["<code>WHERE</code>, <code>GROUP BY</code>, <code>HAVING</code>, <code>ORDER BY</code> with <code>NULLS FIRST</code> or <code>LAST</code>, <code>LIMIT</code>, <code>DISTINCT</code>", EVERYWHERE],
+      ["<code>WHERE</code>, <code>GROUP BY</code>, <code>GROUP BY ALL</code>, <code>HAVING</code>, <code>ORDER BY</code> with <code>NULLS FIRST</code> or <code>LAST</code>, <code>LIMIT</code>, <code>DISTINCT</code>", EVERYWHERE],
       ["<code>WITH</code>, queries in <code>FROM</code>, <code>UNION</code>, <code>INTERSECT</code>, <code>EXCEPT</code>, <code>IN (SELECT …)</code>, and subqueries of one value", EVERYWHERE],
       ["<code>EXISTS</code>, and subqueries that refer to the outer row", EVERYWHERE],
       ["<code>SELECT *</code> and <code>SELECT t.*</code>, of a join too", EVERYWHERE],
-      ["More groups than fit in memory", ["yes", "no", "yes"], "They go to disk, or to R2 on Cloudflare."],
+      ["More groups than fit in memory", EVERYWHERE, "They go to disk: in the browser to its private storage, on Cloudflare to R2."],
       ["<code>ROLLUP</code>, <code>CUBE</code>, <code>GROUPING SETS</code>", EVERYWHERE, "Not by a boolean."],
       ["<code>WITH RECURSIVE</code>, <code>PIVOT</code>", NOWHERE],
     ],
@@ -55,7 +55,7 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
     group: "Aggregates",
     rows: [
       ["<code>COUNT</code>, <code>SUM</code>, <code>AVG</code>, <code>MIN</code>, <code>MAX</code>, and <code>FILTER (WHERE …)</code>", EVERYWHERE],
-      ["<code>COUNT(DISTINCT x)</code> and, of numbers, <code>APPROX_COUNT_DISTINCT</code>", EVERYWHERE, "In the browser, <code>COUNT(DISTINCT x)</code> of one column a query."],
+      ["<code>COUNT(DISTINCT x)</code> and, of numbers, <code>APPROX_COUNT_DISTINCT</code>", EVERYWHERE],
       ["<code>STDDEV</code>, <code>VARIANCE</code>, <code>COVAR</code> and <code>CORR</code>, of a sample or a population", EVERYWHERE],
       [
         "<code>MEDIAN</code>, <code>QUANTILE_CONT</code>, <code>QUANTILE_DISC</code>, and <code>PERCENTILE_CONT</code> and <code>PERCENTILE_DISC</code> <code>WITHIN GROUP</code>",
@@ -68,19 +68,19 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
   {
     group: "Window functions",
     rows: [
-      ["<code>ROW_NUMBER</code>, <code>RANK</code>, <code>DENSE_RANK</code>, and <code>COUNT</code>, <code>SUM</code>, <code>AVG</code> with <code>ROWS</code> frames", EVERYWHERE],
+      ["<code>ROW_NUMBER</code>, <code>RANK</code>, <code>DENSE_RANK</code>, <code>PERCENT_RANK</code>, <code>CUME_DIST</code>, <code>NTILE</code>, and <code>COUNT</code>, <code>SUM</code>, <code>AVG</code> with <code>ROWS</code> frames", EVERYWHERE],
       ["<code>QUALIFY</code>", EVERYWHERE],
       ["<code>LAG</code>, <code>LEAD</code>, <code>FIRST_VALUE</code>, <code>LAST_VALUE</code>, <code>MIN</code>, <code>MAX</code>", EVERYWHERE, "Not of text."],
-      ["<code>NTILE</code>, <code>PERCENT_RANK</code>, and <code>RANGE</code> frames by a distance", NOWHERE],
+      ["<code>RANGE</code> frames by a distance", NOWHERE],
     ],
   },
   {
     group: "Expressions",
     rows: [
-      ["Arithmetic, <code>CASE WHEN</code>, <code>CASE x WHEN</code>, <code>COALESCE</code>, <code>ROUND</code>, casts of numbers", EVERYWHERE],
+      ["Arithmetic, <code>CASE WHEN</code>, <code>CASE x WHEN</code>, <code>COALESCE</code>, <code>ROUND</code>, casts of numbers, <code>TRY_CAST</code> of them", EVERYWHERE],
+      ["<code>SQRT</code>, <code>LN</code>, <code>LOG</code>, <code>EXP</code>, <code>POWER</code>", EVERYWHERE],
       ["<code>LIKE</code>, regular expressions and common text functions", EVERYWHERE, "Without <code>\\b</code> and <code>\\p</code>."],
-      ["<code>EXTRACT</code>, <code>DATE_TRUNC</code>, <code>DATE_DIFF</code>, and comparing dates", EVERYWHERE],
-      ["<code>INTERVAL</code>, <code>TRY_CAST</code>, <code>SQRT</code>, <code>SPLIT_PART</code>, <code>STRFTIME</code>", NOWHERE],
+      ["<code>EXTRACT</code>, <code>DATE_TRUNC</code>, <code>DATE_DIFF</code>, <code>STRFTIME</code>, adding an <code>INTERVAL</code>, and comparing dates", EVERYWHERE],
     ],
   },
   {

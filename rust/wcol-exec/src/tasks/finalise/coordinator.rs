@@ -399,6 +399,14 @@ mod tests {
                     },
                 },
             ),
+            window(11, WindowFunction::PercentRank),
+            window(12, WindowFunction::CumeDist),
+            window(
+                13,
+                WindowFunction::Ntile {
+                    buckets: std::num::NonZeroU64::MAX,
+                },
+            ),
         ])];
         assert_eq!(
             decode_coordinator_steps(&encode_coordinator_steps(&steps)).unwrap(),

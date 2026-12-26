@@ -116,8 +116,6 @@ pub enum Error {
     /// The scan's memory could not be allocated.
     OutOfMemory,
     Column(ColumnError),
-    /// The host failed this read.
-    Read(Op),
     /// Row groups given that the file does not have, none, more than the room asked for, or
     /// after there were to be no more.
     RowGroups,
@@ -159,8 +157,6 @@ pub enum Event<'a> {
     Poll,
     /// The read's buffer is filled.
     Done(Op),
-    /// The read could not be done. The scan fails.
-    Failed(Op),
     /// Row groups to scan, at least one and at most the room asked for, in any later step.
     RowGroups(&'a [usize]),
     /// No more row groups will be given.

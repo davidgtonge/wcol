@@ -3,6 +3,7 @@ use crate::plan::logical::Aggregate;
 use crate::plan::sql_parser::parse_query;
 use wcol_aggregate::CountBound;
 use wcol_data::error::{ErrorClass, WcolError};
+use wcol_exec::program::compute::MathFn;
 use wcol_exec::program::compute::{
     ArithOp, Branch, CastTo, ColumnExpr, Computed, Ends, Matches, TextMap, Type, Value,
 };
@@ -604,7 +605,10 @@ fn arithmetic_and_casts_become_number_columns() {
             cast(4, CastTo::Float),
             int(50),
             arith(ArithOp::Div, 5, 6, Type::Float),
-            ColumnExpr::Floor { column: 7 },
+            ColumnExpr::Math {
+                column: 7,
+                f: MathFn::Floor,
+            },
             cast(8, CastTo::Int32),
             arith(ArithOp::Mul, 9, 6, Type::Int),
             int(-1),
@@ -676,7 +680,10 @@ fn a_tables_floats_compute_and_round() {
                 column: 6,
                 places: 1
             },
-            ColumnExpr::Floor { column: 3 },
+            ColumnExpr::Math {
+                column: 3,
+                f: MathFn::Floor,
+            },
         ]
     );
     assert_eq!(planned.project(), Some(&[7, 1, 8][..]));
@@ -904,7 +911,7 @@ fn other_text_functions_are_refused() {
         "length_grapheme(URL)",
         "octet_length(URL)",
         "ltrim(URL, Title)",
-        "split_part(URL, '/', 3)",
+        "split_part(URL, Title, 1)",
         "regexp_extract(URL, '.', 0)",
         "concat_ws(Title, URL, 'a')",
     ] {

@@ -1,8 +1,10 @@
 //! The resident k-means's stream-pool exports (`kmeans` feature): whether a graph keeps its
 //! rows, the host's commands to it, and its answers.
 
-// The shared contract in `super` covers each `unsafe extern "C"` export.
-#![allow(clippy::missing_safety_doc)]
+#![expect(
+    clippy::missing_safety_doc,
+    reason = "the shared contract in `super` covers each `unsafe extern \"C\"` export"
+)]
 
 use std::ptr;
 

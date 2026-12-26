@@ -111,6 +111,17 @@ impl StreamPoolSession {
         Self::open(ports, driver)
     }
 
+    /// Open the scan `program` runs of `table`, a table in memory, which its bytes cannot hold.
+    #[cfg(feature = "native")]
+    pub fn open_held_scan(
+        program: &[u8],
+        ports: PoolPorts,
+        table: std::sync::Arc<dyn crate::tasks::scan::held::HeldTable>,
+    ) -> WcolResult<Self> {
+        ports.validate()?;
+        Self::open(ports, Driver::open_held(program, ports, table)?)
+    }
+
     fn open(ports: PoolPorts, driver: Driver) -> WcolResult<Self> {
         ports.validate()?;
         let in_cap = ports.slots.input;

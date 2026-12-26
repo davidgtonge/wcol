@@ -1420,3 +1420,66 @@ fn the_lowest_integer_is_read_with_its_sign() {
         matches!(product, Expr::Binary { op: BinOp::Mul, left, .. } if *left == Expr::Int(i64::MIN))
     );
 }
+
+/// A quoted name after `INTERVAL '1'` is the column's, as in DuckDB, and not a unit.
+#[test]
+fn a_quoted_alias_is_no_unit_of_an_interval() {
+    let interval = |sql| {
+        let query = parse_query(sql).unwrap();
+        let item = query.select[0].clone();
+        let Expr::Cast { expr, .. } = item.expr else {
+            panic!("{sql}: {:?}", item.expr)
+        };
+        (*expr, item.alias.map(|Ident(name)| name.to_string()))
+    };
+    let text = |text: &str| Expr::Str(text.to_string().into());
+    assert_eq!(
+        interval(r#"SELECT INTERVAL '1' "day" FROM t"#),
+        (text("1"), Some("day".into()))
+    );
+    assert_eq!(
+        interval("SELECT INTERVAL '1' day FROM t"),
+        (text("1 day"), None)
+    );
+}
+
+#[test]
+fn group_by_all_is_the_items_that_read_a_column_and_hold_no_aggregate() {
+    let by_all = |select: &str| {
+        let sql = format!("SELECT {select} FROM t GROUP BY ALL").leak();
+        parse_query(sql)
+            .map(|query| (query.group_by.clone(), query.distinct))
+            .map_err(|err| err.msg)
+    };
+    let listed = |select: &str, keys: &str| {
+        let sql = format!("SELECT {select} FROM t GROUP BY {keys}").leak();
+        parse_query(sql).unwrap().group_by
+    };
+    let items = "a, b + 1, 'x', COUNT(*), SUM(c) / 2, row_number() OVER () + 1";
+    assert_eq!(by_all(items).unwrap().0, listed(items, "a, b + 1"));
+    // A window of an aggregate is no key, and reads the groups.
+    let ranked = "a, RANK() OVER (ORDER BY SUM(b))";
+    assert_eq!(by_all(ranked).unwrap().0, listed(ranked, "a"));
+    // A nested query is named by its item's place, not copied.
+    assert_eq!(by_all("a + (SELECT 1 FROM u)").unwrap().0, [Expr::Int(1)]);
+    for select in ["COUNT(*)", "1, COUNT(*)", "'k', 2"] {
+        assert_eq!(by_all(select).unwrap().0, [], "{select}");
+    }
+    // DISTINCT of groups adds nothing, and of every row it still does.
+    assert!(!by_all("DISTINCT a").unwrap().1);
+    assert!(by_all("DISTINCT 1").unwrap().1);
+    for select in [
+        "*",
+        "t.*, COUNT(*)",
+        "a + COUNT(*)",
+        "a, RANK() OVER (PARTITION BY a ORDER BY SUM(b))",
+        "RANK() OVER (ORDER BY a)",
+        "(SELECT b FROM u)",
+    ] {
+        assert!(by_all(select).is_err(), "{select}");
+    }
+    // Quoted, `all` is a column.
+    let quoted = parse_query(r#"SELECT COUNT(*) FROM t GROUP BY "all""#).unwrap();
+    assert_eq!(quoted.group_by, [Expr::Ident(Ident("all"))]);
+    assert!(parse_query("SELECT a FROM t GROUP BY ALL, a").is_err());
+}

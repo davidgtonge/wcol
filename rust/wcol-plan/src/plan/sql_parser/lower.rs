@@ -61,12 +61,24 @@ enum Aliases<'s, 'a> {
     First(&'s [SelectItem<'a>], &'s [Expr<'a>]),
 }
 
-/// How one clause's names resolve, and what its subqueries answered.
+/// Where a BETWEEN is lowered.
+#[derive(Clone, Copy)]
+enum Place {
+    /// In no other's value: to its two comparisons ([`between`]), which a join may test on
+    /// either side.
+    Outer,
+    /// In another's value, which that one's comparisons copy: it stays whole, for copies of
+    /// copies would double at each level, and the planner compares its value resolved once.
+    Value,
+}
+
+/// How one clause's names resolve, what its subqueries answered, and where it is lowered.
 #[derive(Clone, Copy)]
 struct Names<'s, 'a> {
     read: &'s Read<'s, 'a>,
     aliases: Aliases<'s, 'a>,
     answers: &'a [Answer],
+    place: Place,
 }
 
 impl<'a> Names<'_, 'a> {
@@ -227,6 +239,7 @@ pub(super) fn lower<'a, From>(
         read,
         aliases,
         answers,
+        place: Place::Outer,
     };
     if query.qualify.is_some() {
         return Err(PlanError::Unsupported("QUALIFY outside a query job"));
@@ -470,6 +483,7 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
         | Expr::Number(_)
         | Expr::Str(_)
         | Expr::Null
+        | Expr::Resolved { .. }
         | Expr::ColumnOr { .. } => expr.clone(),
         Expr::StarOf(_) => return Err(PlanError::Unsupported("a t.* but as a SELECT item")),
         // A subquery not yet answered stays, for the planner to refuse.
@@ -545,7 +559,20 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
             low,
             high,
             negated,
-        } => between(lower(left)?, lower(low)?, lower(high)?, *negated),
+        } => {
+            let place = Place::Value;
+            let left = lower_expr(left, Names { place, ..names })?;
+            let (low, high) = (lower(low)?, lower(high)?);
+            match names.place {
+                Place::Outer => between(left, low, high, *negated),
+                Place::Value => Expr::Between {
+                    left: Box::new(left),
+                    low: Box::new(low),
+                    high: Box::new(high),
+                    negated: *negated,
+                },
+            }
+        }
         Expr::Not(negated) => negate(lower(negated)?),
         Expr::Call { name, args } => Expr::Call {
             name: *name,
@@ -594,7 +621,12 @@ fn lower_term<'a>(expr: &Expr<'a>, names: Names<'_, 'a>) -> Result<Expr<'a>, Pla
 }
 
 /// `left BETWEEN low AND high`, its two bounds, negated by [`negate`] for `NOT BETWEEN`.
-fn between<'a>(left: Expr<'a>, low: Expr<'a>, high: Expr<'a>, negated: bool) -> Expr<'a> {
+pub(super) fn between<'a>(
+    left: Expr<'a>,
+    low: Expr<'a>,
+    high: Expr<'a>,
+    negated: bool,
+) -> Expr<'a> {
     let bound = |op, right| Expr::Compare {
         op,
         left: Box::new(left.clone()),
@@ -643,6 +675,17 @@ fn negate<'a>(predicate: Expr<'a>) -> Expr<'a> {
         },
         Expr::IsNull { left, negated } => Expr::IsNull {
             left,
+            negated: !negated,
+        },
+        Expr::Between {
+            left,
+            low,
+            high,
+            negated,
+        } => Expr::Between {
+            left,
+            low,
+            high,
             negated: !negated,
         },
         Expr::And(left, right) => Expr::Or(not(left), not(right)),

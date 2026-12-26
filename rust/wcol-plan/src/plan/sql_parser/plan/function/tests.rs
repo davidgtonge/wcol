@@ -134,3 +134,59 @@ fn a_nested_expression_plans_in_a_step_a_level() {
     );
     assert!(plan(&lengths).is_ok());
 }
+
+/// So is an operand read more than once: thrice each would be 3^30 steps here.
+#[test]
+fn an_operand_read_twice_is_planned_once() {
+    for (levels, open, close) in [
+        (30, "COALESCE(", ", 1)"),
+        (30, "COALESCE(f, ", ", 1)"),
+        (30, "IFNULL(", ", 1)"),
+        (30, "NULLIF(", ", 1)"),
+        (30, "NULLIF(n, ", ")"),
+        (20, "LENGTH(CONCAT(", ", 'x'))"),
+        (20, "LENGTH(CONCAT_WS('-', 'x', ", "))"),
+        (20, "STRPOS(CONCAT('x', ", "), 'x')"),
+        (30, "(0.5 * n % ", ")"),
+        (20, "CASE WHEN ", " > n THEN 1 END"),
+        (30, "CASE WHEN ", " BETWEEN 1 AND 2 THEN 1 END"),
+        (30, "CASE WHEN NOT ", " NOT BETWEEN n AND 2 THEN 1 END"),
+        (20, "CASE WHEN 1 + 1.5 < ", " THEN 1 END"),
+        (20, "LENGTH(CASE WHEN CONCAT(", ", '') > 'a' THEN 'b' END)"),
+    ] {
+        let nested = format!("{}n{}", open.repeat(levels), close.repeat(levels));
+        let planned = plan(&nested);
+        assert!(planned.is_ok(), "{open}{close}: {planned:?}");
+    }
+}
+
+/// A BETWEEN in another's value, which lowering leaves whole, plans as its comparisons do.
+#[test]
+fn a_nested_between_is_its_two_comparisons() {
+    let nested = |inner: &str| {
+        plan(&format!(
+            "CASE WHEN CASE WHEN {inner} THEN 1 END BETWEEN 1 AND 1 THEN 2 END"
+        ))
+    };
+    let compared = |inner: &str| {
+        plan(&format!(
+            "CASE WHEN CASE WHEN {inner} THEN 1 END >= 1 \
+             AND CASE WHEN {inner} THEN 1 END <= 1 THEN 2 END"
+        ))
+    };
+    for (between, comparisons) in [
+        ("f * 2 BETWEEN n AND 3", "f * 2 >= n AND f * 2 <= 3"),
+        ("a NOT BETWEEN 'a' AND b", "a < 'a' OR a > b"),
+        ("NOT n BETWEEN 1 AND 2", "n < 1 OR n > 2"),
+        ("NOT n NOT BETWEEN 1 AND 2", "n >= 1 AND n <= 2"),
+        (
+            "d BETWEEN DATE '2020-01-01' AND ts",
+            "d >= DATE '2020-01-01' AND d <= ts",
+        ),
+        ("1 BETWEEN n AND 2", "1 >= n AND 1 <= 2"),
+    ] {
+        let planned = nested(between);
+        assert!(planned.is_ok(), "{between}: {planned:?}");
+        assert_eq!(planned, compared(comparisons), "{between}");
+    }
+}

@@ -183,6 +183,7 @@ impl Columns<'_, '_> {
                     None => Integer,
                 },
             },
+            Expr::Resolved { kind, .. } => *kind,
             Expr::ColumnOr { column, otherwise } => self.greatest_kind([&**column, &**otherwise]),
             Expr::Ident(_) | Expr::Qualified { .. } => {
                 column_id(expr, self.table).map_or(Integer, |id| self.held_as(id))

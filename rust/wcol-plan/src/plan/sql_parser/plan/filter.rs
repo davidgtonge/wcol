@@ -3,6 +3,7 @@
 use super::literal::{column_literal, ColumnLiteral};
 use super::pattern::{like, matching};
 use super::{Columns, PlanError};
+use crate::plan::sql_parser::lower::between;
 use crate::plan::sql_parser::Expr;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -58,6 +59,15 @@ pub(super) fn collect_filter(
         }
         Expr::Compare { left, right, .. } if matches!(**left, Expr::Null) => {
             out.extend(no_row(cols.resolve(right)?))
+        }
+        Expr::Between {
+            left,
+            low,
+            high,
+            negated,
+        } => {
+            let (low, high) = ((**low).clone(), (**high).clone());
+            collect_filter(&between(cols.once(left)?, low, high, *negated), cols, out)?
         }
         Expr::Compare { op, left, right } => out.extend(cols.comparison(*op, left, right)?),
         Expr::In {

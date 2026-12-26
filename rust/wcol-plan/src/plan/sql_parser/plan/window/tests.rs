@@ -1,4 +1,4 @@
-use super::super::{plan_query, Body, Column, OutputSource, WcolLogicalPlan};
+use super::super::{plan_query, Body, Column, Numbers, OutputSource, WcolLogicalPlan};
 use super::*;
 use crate::plan::sql_parser::{parse_query, unnest, FrameBound, OutputItem};
 use wcol_exec::program::compute::Value;
@@ -9,10 +9,8 @@ fn columns() -> Vec<Column<'static>> {
     let column = |name, kind, print| Column {
         name,
         kind,
-        integer: kind == ColumnKind::Number,
-        float: None,
+        numbers: (kind == ColumnKind::Number).then_some(Numbers::Int64),
         print,
-        narrow: false,
         side: None,
     };
     vec![

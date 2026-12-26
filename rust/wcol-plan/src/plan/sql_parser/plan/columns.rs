@@ -2,7 +2,7 @@
 
 use super::case::null_if;
 use super::literal::expr_to_literal;
-use super::{scaled, Column, Miss, NumberKind, PlanError, TYPED};
+use super::{scaled, Column, Miss, NumberKind, Numbers, PlanError, TYPED};
 use crate::plan::sql_parser::lower::same_name;
 use crate::plan::sql_parser::{BinOp, Expr, Ident, Number};
 use wcol_data::catalog::{ColumnKind, TimeUnit};
@@ -205,8 +205,10 @@ impl<'q, 'a> Columns<'q, 'a> {
         }
         match self.table.get(id as usize) {
             Some(column) if column.kind == ColumnKind::Text => Some(Type::Text),
-            Some(column) if column.float.is_some() => Some(Type::Float),
-            Some(column) => column.integer.then_some(Type::Int),
+            Some(column) => column.numbers.map(|numbers| match numbers {
+                Numbers::Float(_) => Type::Float,
+                Numbers::Int32 | Numbers::Int64 => Type::Int,
+            }),
             None => self.expr(id).map(ColumnExpr::ty),
         }
     }

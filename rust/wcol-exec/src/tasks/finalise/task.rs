@@ -77,7 +77,15 @@ impl From<FinaliseError> for WcolError {
             | FinaliseError::UnexpectedFrame(_)
             | FinaliseError::Values(ValuesError::Frame(_)) => ErrorClass::Bug,
         };
-        WcolError::new(class, format!("finaliser: {e:?}"))
+        let message = match e {
+            FinaliseError::Values(ValuesError::Aggregate(
+                wcol_aggregate::agg::AggError::Overflow,
+            )) => {
+                format!("finaliser: {}", reduce::COMPUTED_OVERFLOWS)
+            }
+            _ => format!("finaliser: {e:?}"),
+        };
+        WcolError::new(class, message)
     }
 }
 

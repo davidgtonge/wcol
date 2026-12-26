@@ -755,10 +755,12 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     hour, twelve threads and a 24 GiB budget, Q18 spent 43 s of CPU in the kernel against 24 s
     in the engine, 91% of the kernel's in page faults and 65% compacting, for 0.5 GiB of huge
     pages in the 6.3 GiB it held; with huge pages off the kernel took 7 s. On a good hour,
-    with 4 to 6 GiB free in blocks the size of a huge page, Q18 and Q32 still took 13 and 15%
-    less time without huge pages. The seven other queries timed were handed theirs without a
-    stall and were no faster for it: 0.88 to 1.02 of their time without, at twelve threads.
-    On this machine huge pages are worth little even when they are free.
+    with 4 to 6 GiB free in blocks the size of a huge page, going without them costs a little:
+    on six threads nine queries took 6% longer from start to exit on three cores, and 13% on
+    six. On twelve threads the difference was within the noise of three runs. The cost is
+    mostly after the answer. A group-by without huge pages takes 0.1 to 0.5 s longer to exit,
+    the kernel freeing its memory by the small page, and the time `wcol` prints leaves that
+    out.
   - **CI's runners**, fresh virtual machines with 16 GB, 12 of it file cache. Early in a
     bench run eight to twenty-five tries failed for each that succeeded, but each after a few
     hundred scanned pages, and 96 in 100 huge-page faults were served all the same, the
@@ -774,10 +776,12 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   five queries even with the page cache full, compaction costing 0.3 to 0.6 s a query (PR
   106's run).
 
-  Three limits. The threshold rests on two machines. The counts are since boot, so a machine
-  that fragmented once goes without huge pages until it restarts. And where the kernel hands
-  out huge pages unasked (THP `always`), the process gives up those too, which it would have
-  had without a stall while they lasted; keeping them means telling mimalloc not to ask rather
+  Four limits. The threshold rests on two machines. The counts are since boot, so a machine
+  that fragmented once goes without huge pages until it restarts, and pays the cost above on
+  its good hours to be spared the bad ones. A process that answers one query and exits pays
+  the longer exit each time; one that stays up does not. And where the kernel hands out huge
+  pages unasked (THP `always`), the process gives up those too, which it would have had
+  without a stall while they lasted; keeping them means telling mimalloc not to ask rather
   than turning them off, and un-asking for the first GiB it reserved before `main`.
 - **An export under a budget below 256 MiB gives freed pages back at once** (2026-12-23,
   `alloc_track::free_at_once`). It frees batches and encoded pages all the time, so mimalloc's

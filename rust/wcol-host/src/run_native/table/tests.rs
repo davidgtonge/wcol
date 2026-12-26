@@ -501,9 +501,10 @@ fn explore(shape: Shape, places: &mut HashSet<Place>, turns: &mut HashSet<Turn>)
     }
 }
 
-/// Two tasks that read, then three, one of which reads where they take turns. Scans whose growths wait for room, beside a task
-/// whose growth is refused where it does not fit, the budget with room for one growth; and scans
-/// that take turns, the budget with room for one at a time.
+/// Two tasks that read, then three, one of which reads where they take turns. Scans whose
+/// growths wait for room, beside a task whose growth is refused where it does not fit, the
+/// budget with room for one growth; and scans that take turns, the budget with room for one at
+/// a time.
 #[test]
 fn no_sequence_of_events_breaks_the_table_of_two_tasks_or_three() {
     let shape = |tasks, readers, others, turns, budget| Shape {

@@ -11,6 +11,7 @@ use super::columns::column_id;
 use super::literal::{column_literal, expr_to_literal, ColumnLiteral};
 use super::output::output_name;
 use super::{sort_key, Columns, Miss, PlanError};
+use std::num::NonZeroU64;
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{CastTo, ColumnExpr, Type};
 use wcol_exec::program::result_columns::Print;
@@ -18,7 +19,9 @@ use wcol_exec::program::types::{self, AggKind, Frame, Pick, SortTarget, WindowFu
 use wcol_predicate::Literal;
 
 const FUNCTIONS: &str = "a window function other than ROW_NUMBER(), RANK(), DENSE_RANK(), \
-     PERCENT_RANK(), CUME_DIST(), LAG, LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN and MAX";
+     PERCENT_RANK(), CUME_DIST(), NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, COUNT, SUM, AVG, MIN and MAX";
+
+const BUCKETS: &str = "an NTILE of other than a whole number of at least 1";
 
 /// `window`, in a row query of `cols`, as a column its rows gain: the caller numbers it, after
 /// every column the query computes.
@@ -46,6 +49,11 @@ pub(super) fn plan_window(
             ("dense_rank", []) => WindowFunction::DenseRank,
             ("percent_rank", []) => WindowFunction::PercentRank,
             ("cume_dist", []) => WindowFunction::CumeDist,
+            ("ntile", [buckets]) => WindowFunction::Ntile {
+                buckets: (whole(buckets))
+                    .and_then(|buckets| NonZeroU64::new(u64::try_from(buckets).ok()?))
+                    .ok_or(PlanError::Unsupported(BUCKETS))?,
+            },
             ("lag", [arg, rest @ ..]) => shift(arg, -1, rest, cols)?,
             ("lead", [arg, rest @ ..]) => shift(arg, 1, rest, cols)?,
             ("first_value", [arg]) => pick(arg, Pick::First, window, cols)?,

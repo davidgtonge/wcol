@@ -201,9 +201,13 @@ fn a_frame_ends_at_the_peers_by_default_and_as_written() {
 fn windows_it_does_not_compute_are_refused() {
     for sql in [
         "SELECT count(DISTINCT a) OVER () FROM x",
-        "SELECT ntile(4) OVER (ORDER BY a) FROM x",
+        "SELECT nth_value(a, 2) OVER (ORDER BY a) FROM x",
     ] {
         assert_eq!(refusal(sql), FUNCTIONS, "{sql}");
+    }
+    for buckets in ["0", "-1", "NULL", "2.5", "a"] {
+        let sql = format!("SELECT ntile({buckets}) OVER (ORDER BY a) FROM x");
+        assert_eq!(refusal(&sql), BUCKETS, "{buckets}");
     }
     let not_a_number = "a window SUM or AVG of a column that is not a plain number";
     assert_eq!(refusal("SELECT sum(t) OVER () FROM x"), not_a_number);

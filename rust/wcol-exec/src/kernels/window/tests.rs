@@ -1,5 +1,6 @@
 use super::*;
 use crate::program::types::{KeyOrder, SortKey, SortTarget};
+use std::num::NonZeroU64;
 use wcol_data::{OwnedWcolBatch, SelectionMask, WcolColumn};
 
 /// A batch of integer columns `0..`, each a list of values, `None` a NULL.
@@ -124,6 +125,24 @@ fn percent_ranks_and_cumulative_shares_follow_peers_in_each_partition() {
     let one = [batch(&[&[Some(1)]])];
     let rank = window(WindowFunction::PercentRank, &[], &[key(0, false)]);
     assert_eq!(run(&one, rank).1, strings(&["0"]));
+}
+
+#[test]
+fn ntile_cuts_each_partition_into_runs_the_larger_first() {
+    let values: Vec<_> = (1..=7).map(Some).collect();
+    let rows = [batch(&[&values])];
+    let by = |buckets| {
+        let buckets = NonZeroU64::new(buckets).unwrap();
+        let ntile = window(WindowFunction::Ntile { buckets }, &[], &[key(0, false)]);
+        run(&rows, ntile).1
+    };
+    assert_eq!(by(1), strings(&["1"; 7]));
+    assert_eq!(by(3), strings(&["1", "1", "1", "2", "2", "3", "3"]));
+    assert_eq!(by(5), strings(&["1", "1", "2", "2", "3", "4", "5"]));
+    // Of as many buckets as rows or more, each row is its own.
+    let each = strings(&["1", "2", "3", "4", "5", "6", "7"]);
+    assert_eq!(by(7), each);
+    assert_eq!(by(u64::MAX), each);
 }
 
 #[test]

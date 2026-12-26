@@ -68,10 +68,10 @@ const FEATURES: readonly { readonly group: string; readonly rows: readonly Featu
   {
     group: "Window functions",
     rows: [
-      ["<code>ROW_NUMBER</code>, <code>RANK</code>, <code>DENSE_RANK</code>, <code>PERCENT_RANK</code>, <code>CUME_DIST</code>, and <code>COUNT</code>, <code>SUM</code>, <code>AVG</code> with <code>ROWS</code> frames", EVERYWHERE],
+      ["<code>ROW_NUMBER</code>, <code>RANK</code>, <code>DENSE_RANK</code>, <code>PERCENT_RANK</code>, <code>CUME_DIST</code>, <code>NTILE</code>, and <code>COUNT</code>, <code>SUM</code>, <code>AVG</code> with <code>ROWS</code> frames", EVERYWHERE],
       ["<code>QUALIFY</code>", EVERYWHERE],
       ["<code>LAG</code>, <code>LEAD</code>, <code>FIRST_VALUE</code>, <code>LAST_VALUE</code>, <code>MIN</code>, <code>MAX</code>", EVERYWHERE, "Not of text."],
-      ["<code>NTILE</code>, and <code>RANGE</code> frames by a distance", NOWHERE],
+      ["<code>RANGE</code> frames by a distance", NOWHERE],
     ],
   },
   {

@@ -69,15 +69,16 @@ Refused:
 
 Runs:
 
-- `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`.
+- `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`, `NTILE`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `COUNT`, `SUM`, `AVG`, `MIN` and `MAX`.
 - All of these within an expression, and over aggregates: `RANK() OVER (ORDER BY COUNT(*) DESC)`.
 - Any `ROWS` frame, and a `RANGE` frame from the partition's start to the current row or the partition's end.
 - `QUALIFY`.
 
 Refused:
 
-- `NTILE` and `NTH_VALUE`, and `STDDEV`, `VARIANCE`, `COVAR`, `CORR`, `MEDIAN` and the quantiles over a window.
+- `NTH_VALUE`, and `STDDEV`, `VARIANCE`, `COVAR`, `CORR`, `MEDIAN` and the quantiles over a window.
 - `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `MIN` and `MAX` of a text; `SUM` and `AVG` of a `DECIMAL`.
+- `NTILE` of anything but a whole number written in the query, at least 1. DuckDB also takes a column, and gives NULL for a NULL; it refuses 0 and less only where there are rows.
 - `DISTINCT`, `IGNORE NULLS`, `GROUPS`, other `RANGE` frames and the `WINDOW` clause.
 - A window in `WHERE`: write `QUALIFY`.
 - `QUALIFY` by the alias of anything but a window or a group's value, or by an alias that is a column's name too, which DuckDB reads as the column.

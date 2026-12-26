@@ -111,6 +111,10 @@ impl<'a> TableFiles<'a> {
 
     /// Why no query reads `column` whatever its leaf says, if none does: of a table in memory, whose
     /// types may be none of a file's.
+    #[cfg_attr(
+        not(feature = "native"),
+        expect(unused_variables, reason = "only a table in memory has such columns")
+    )]
     pub fn unread(&self, column: u32) -> Option<Unread> {
         match self {
             Self::Parquet(_) => None,

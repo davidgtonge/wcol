@@ -435,7 +435,7 @@ fn facts_of(column: &HeldColumn<'_>, rows: usize) -> WcolResult<Facts> {
             4
         }
     };
-    let lengths = (0..rows).map(|row| column.text(row).len() as u64);
+    let lengths = (0..rows).map(|row| column.text_len(row) as u64);
     let (bytes, longest) = lengths.fold((0, 0), |(sum, longest): (u64, u64), length| {
         (sum + length, longest.max(length))
     });

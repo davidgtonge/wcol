@@ -118,46 +118,28 @@ pub fn viewed<'a>(view: &'a [u8; 16], buffers: &'a dyn TextBuffers) -> Option<&'
 }
 
 impl<'a> HeldColumn<'a> {
+    #[inline]
     pub fn is_valid(&self, row: usize) -> bool {
         self.valid.is_none_or(|valid| valid.get(row))
     }
 
-    /// The texts its rows are of, and which of them row `row` is: `None` if it is NULL, or its
-    /// column has no text.
-    fn text_at(&self, row: usize) -> Option<(Texts<'a>, usize)> {
+    /// Which of [`Self::texts`] row `row` is: `None` if it is NULL.
+    #[inline]
+    fn text_of(&self, row: usize) -> Option<usize> {
         if !self.is_valid(row) {
             return None;
         }
-        match self.values {
-            HeldValues::Texts(texts) => Some((texts, row)),
-            HeldValues::Keyed {
-                keys,
-                entries,
-                valid,
-            } => {
-                let entry = keys.key(row)?;
-                let valid = valid.is_none_or(|valid| valid.get(entry));
-                valid.then_some((entries, entry))
-            }
-            HeldValues::Bools(_)
-            | HeldValues::Ints(_)
-            | HeldValues::I128(_)
-            | HeldValues::F32(_)
-            | HeldValues::F64(_) => None,
-        }
+        let HeldValues::Keyed { keys, valid, .. } = &self.values else {
+            return Some(row);
+        };
+        let has_value = |entry: &usize| valid.is_none_or(|valid| valid.get(*entry));
+        keys.key(row).filter(has_value)
     }
 
-    /// Row `row`'s text: none if it is NULL, or not text.
-    pub fn text(&self, row: usize) -> &'a [u8] {
-        self.text_at(row)
-            .map_or(&[], |(texts, at)| texts.text(at).unwrap_or(&[]))
-    }
-
-    /// Where row `row`'s text is in [`Texts::bytes`]: nowhere if it is NULL.
-    fn place(&self, row: usize) -> Range<usize> {
-        self.text_at(row)
-            .and_then(|(texts, at)| texts.place(at))
-            .unwrap_or(0..0)
+    /// How long row `row`'s text is: 0 if it is NULL, or not text.
+    pub fn text_len(&self, row: usize) -> usize {
+        let text = |texts: Texts<'a>| texts.text(self.text_of(row)?);
+        self.texts().and_then(text).map_or(0, <[u8]>::len)
     }
 
     /// The texts its rows, or its dictionary's entries, are.
@@ -180,6 +162,7 @@ impl<'a> HeldColumn<'a> {
 
 impl Ints<'_> {
     /// The integer of row `row` as a dictionary's key: `None` of one below 0.
+    #[inline]
     pub fn key(self, row: usize) -> Option<usize> {
         match self {
             Self::I8(keys) => keys[row].try_into().ok(),
@@ -206,6 +189,7 @@ impl<'a> Texts<'a> {
     }
 
     /// Text `at`: `None` if its view is past the buffers.
+    #[inline]
     pub fn text(self, at: usize) -> Option<&'a [u8]> {
         match self {
             Self::Views { views, buffers } => viewed(&views[at], buffers),
@@ -226,6 +210,7 @@ impl<'a> Texts<'a> {
     }
 
     /// Where text `at` is in [`Self::bytes`].
+    #[inline]
     fn place(self, at: usize) -> Option<Range<usize>> {
         match self {
             Self::Short { offsets, .. } => Some(offsets[at] as usize..offsets[at + 1] as usize),
@@ -343,7 +328,7 @@ impl HeldScan {
         let first = part.start as usize + start;
         let mut rows = self.batch_rows.min(part.rows as usize - start);
         let columns = || (self.input.columns.iter()).map(|&id| self.table.column(part.chunk, id));
-        for column in columns().filter(|column| column.texts().is_some()) {
+        for column in columns() {
             rows = fitting(&column, first, rows, self.input.text_bytes as usize);
         }
         for ((column, room), name) in columns().zip(&mut self.room).zip(&self.names) {
@@ -406,9 +391,13 @@ fn unread(ticket: u32) -> WcolError {
 
 /// How many of `rows` rows of `column` from `first` have at most `most` bytes of text, or 1.
 fn fitting(column: &HeldColumn<'_>, first: usize, rows: usize, most: usize) -> usize {
+    let Some(texts) = column.texts() else {
+        return rows;
+    };
     let mut total = 0;
     let fits = (first..first + rows).take_while(|&row| {
-        total += column.text(row).len();
+        let text = column.text_of(row).and_then(|at| texts.text(at));
+        total += text.map_or(0, <[u8]>::len);
         total <= most
     });
     fits.count().max(1)
@@ -418,7 +407,7 @@ impl Room {
     fn fill(&mut self, column: &HeldColumn<'_>, rows: Range<usize>) -> WcolResult<()> {
         self.valid.clear();
         if let HeldValues::Keyed { .. } = column.values {
-            let valid = |row| u8::from(column.text_at(row).is_some());
+            let valid = |row| u8::from(column.text_of(row).is_some());
             refill(&mut self.valid, rows.clone().map(valid));
         } else if let Some(valid) = column.valid {
             refill(
@@ -446,8 +435,8 @@ impl Room {
             HeldValues::F32(_) | HeldValues::F64(_) | HeldValues::Texts(Texts::Short { .. }) => {}
             HeldValues::Texts(texts) | HeldValues::Keyed { entries: texts, .. } => {
                 match texts.bytes() {
-                    Some(_) => self.places(column, rows)?,
-                    None => self.copy(column, rows),
+                    Some(_) => self.places(column, texts, rows)?,
+                    None => self.copy(column, texts, rows),
                 }
             }
         }
@@ -473,8 +462,9 @@ impl Room {
     }
 
     /// The texts of `rows`, one after another.
-    fn copy(&mut self, column: &HeldColumn<'_>, rows: Range<usize>) {
-        let texts = || rows.clone().map(|row| column.text(row));
+    fn copy(&mut self, column: &HeldColumn<'_>, texts: Texts<'_>, rows: Range<usize>) {
+        let text = |row| column.text_of(row).and_then(|at| texts.text(at));
+        let texts = || rows.clone().map(|row| text(row).unwrap_or(&[]));
         refill(&mut self.lengths, texts().map(|text| text.len() as u32));
         let mut end = 0;
         let starts = self.lengths.iter().map(|len| {
@@ -489,21 +479,34 @@ impl Room {
     }
 
     /// Where each text of `rows` is, from the first byte that one of them is at.
-    fn places(&mut self, column: &HeldColumn<'_>, rows: Range<usize>) -> WcolResult<()> {
-        let texts = || rows.clone().map(|row| column.place(row));
-        let filled = texts().filter(|text| !text.is_empty());
-        self.base = filled.map(|text| text.start).min().unwrap_or(0);
-        let last = texts().map(|text| text.end).max().unwrap_or(0);
-        if u32::try_from(last.saturating_sub(self.base)).is_err() {
+    fn places(
+        &mut self,
+        column: &HeldColumn<'_>,
+        texts: Texts<'_>,
+        rows: Range<usize>,
+    ) -> WcolResult<()> {
+        let place = |row| column.text_of(row).and_then(|at| texts.place(at));
+        let places = || rows.clone().map(|row| place(row).unwrap_or(0..0));
+        let (first, last) = places().fold((usize::MAX, 0), |(first, last), text| {
+            match text.is_empty() {
+                true => (first, last),
+                false => (first.min(text.start), last.max(text.end)),
+            }
+        });
+        self.base = first.min(last);
+        if u32::try_from(last - self.base).is_err() {
             let why = "a batch's text lies more than 4 GiB apart";
             return Err(WcolError::new(ErrorClass::Refused, why));
         }
-        let base = self.base;
-        refill(
-            &mut self.starts,
-            texts().map(|text| text.start.saturating_sub(base) as u32),
-        );
-        refill(&mut self.lengths, texts().map(|text| text.len() as u32));
+        self.starts.clear();
+        self.starts.reserve_exact(rows.len());
+        self.lengths.clear();
+        self.lengths.reserve_exact(rows.len());
+        for text in places() {
+            self.starts
+                .push(text.start.saturating_sub(self.base) as u32);
+            self.lengths.push(text.len() as u32);
+        }
         Ok(())
     }
 

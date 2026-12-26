@@ -29,6 +29,7 @@ pub enum Source<'a> {
     /// A file its host reads from elsewhere, as from S3.
     Remote(&'a dyn RangeRead),
     /// Bytes already in memory: a test fake for fixtures. Production callers read files.
+    #[cfg(feature = "test-support")]
     Memory(&'a [u8]),
 }
 
@@ -50,6 +51,7 @@ impl Source<'_> {
                 }
             }),
             Source::Remote(file) => file.read_exact_at(buf, offset),
+            #[cfg(feature = "test-support")]
             Source::Memory(bytes) => {
                 let bytes = usize::try_from(offset)
                     .ok()

@@ -21,7 +21,7 @@ const FRAME_CLOSE = 3;
 export type ExportObject = { objectKey: string; bytes: number; rows?: number; partitionValues: string[] };
 
 /** What an export task writes through: one Parquet object, or Hive files. */
-export type ExportSink = {
+type ExportSink = {
   writePort(port: number, chunk: Uint8Array): Promise<void>;
   finish(): Promise<ExportObject[]>;
   abort(error: unknown): Promise<void>;

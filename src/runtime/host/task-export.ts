@@ -20,7 +20,7 @@ export type Sink<T> = {
 };
 
 /** The shard export a task's rows go through when the task does not write its sink's format. */
-export type ShardExport = {
+type ShardExport = {
   wasm: PoolWasm;
   program: Uint8Array;
   pipe: BoundedBytePipeOptions;
@@ -28,7 +28,7 @@ export type ShardExport = {
 };
 
 /** A started export: the task writes into it, then ends it, or fails it. */
-export type TaskExport<T> = {
+type TaskExport<T> = {
   write(port: number, chunk: Uint8Array): Promise<void>;
   /** The task finished: the export takes the rest, and the sink finishes. */
   end(): Promise<T>;

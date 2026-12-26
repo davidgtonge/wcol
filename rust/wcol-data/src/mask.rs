@@ -89,24 +89,19 @@ pub fn for_each_set<F: FnMut(usize)>(mask: &[u32], mut f: F) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectionMask {
     rows: usize,
-    all_selected: bool,
-    words: Vec<u32>,
+    /// `None` when every row is selected: a full mask holds no words.
+    words: Option<Vec<u32>>,
 }
 
 impl SelectionMask {
     pub fn all(rows: usize) -> Self {
-        Self {
-            rows,
-            all_selected: true,
-            words: Vec::new(),
-        }
+        Self { rows, words: None }
     }
 
     pub fn with_rows(rows: usize) -> Self {
         Self {
             rows,
-            all_selected: false,
-            words: vec![0u32; words_for(rows)],
+            words: Some(vec![0u32; words_for(rows)]),
         }
     }
 
@@ -115,48 +110,39 @@ impl SelectionMask {
     }
 
     pub fn all_selected(&self) -> bool {
-        self.all_selected
+        self.words.is_none()
     }
 
     /// Packed words, or `None` when every row is selected.
     pub fn words(&self) -> Option<&[u32]> {
-        if self.all_selected {
-            None
-        } else {
-            Some(&self.words)
-        }
+        self.words.as_deref()
     }
 
     pub fn set_selected(&mut self, row: usize, selected: bool) {
         assert!(row < self.rows);
-        if self.all_selected {
-            // A full mask holds no words: selecting is a no-op, clearing gives it its words.
-            if selected {
-                return;
-            }
-            self.words = full_mask(self.rows);
-            self.all_selected = false;
-        }
+        let words = match &mut self.words {
+            Some(words) => words,
+            // Selecting in a full mask is a no-op; clearing gives it its words.
+            None if selected => return,
+            None => self.words.insert(full_mask(self.rows)),
+        };
         let word = row >> 5;
         let bit = row & 31;
         if selected {
-            self.words[word] |= 1 << bit;
+            words[word] |= 1 << bit;
         } else {
-            self.words[word] &= !(1 << bit);
+            words[word] &= !(1 << bit);
         }
     }
 
     pub fn is_selected(&self, row: usize) -> bool {
-        if row >= self.rows {
-            return false;
-        }
-        self.all_selected || is_set(&self.words, row)
+        row < self.rows && self.words().is_none_or(|words| is_set(words, row))
     }
 
     pub fn selected_count(&self) -> u64 {
-        match self.all_selected {
-            true => self.rows as u64,
-            false => count(&self.words),
+        match self.words() {
+            None => self.rows as u64,
+            Some(words) => count(words),
         }
     }
 }

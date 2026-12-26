@@ -599,9 +599,14 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   build rows first. One that is granted its room spills nothing. Its blocks are in the task's
   floor, so it can spill whatever it is refused. As it spills only once refused, it would leave none of the pool
   to the scans that feed it, whose text has nowhere to spill: a growth for rows that may spill
-  leaves them a quarter of their floors, or half the pool if that is less (`Pool::grant`). A
-  sort's rows, a window's with no such columns, and a part whose rows (a join's build rows) all
-  have one hash have nowhere to spill, so there a refused grant fails the task (`spill::Room`).
+  leaves them a quarter of their floors, or half the pool if that is less (`Pool::grant`). It
+  leaves each other task that spills room for a run too, 4 MiB or an even part of a quarter of
+  the pool (`Floor::run`). Before, most of 16 windows over a billion rows took 600 MiB each and
+  one that asked late had 128 KiB: it spilled a slot's rows at a time until the list of its runs
+  outgrew its floor, and failed the run
+  (`a_task_that_spills_has_room_for_a_run_whatever_its_neighbours_took`). A sort's rows, a
+  window's with no such columns, and a part whose rows (a join's build rows) all have one hash
+  have nowhere to spill, so there a refused grant fails the task (`spill::Room`).
 - **Edges are not counted again.** An edge's two buffers are its producer's output slot and its
   consumer's input slot, already in those tasks' sums. A host's spill part buffers, where it
   has them, are already in `task_bytes`.
@@ -655,12 +660,14 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   no plan can promise a page fits: the footer gives no page sizes.
 - **Scans of rows take turns when they do not fit together** (`Pool::open`). A graph of scans
   and a finaliser of rows has no table: nothing in it spills, and its scans need not run at
-  once. Where their floors pass seven eighths of the budget (`ROW_SCAN_EIGHTHS`), or what its
-  root and the host's structures leave, the host reserves the room and not the floors: a scan's
-  floor is reserved when a worker first runs it, and a scan there is no room for is queued
-  again when a task ends. The rest of the budget holds the rows the root asks for. Such a graph
-  is refused only if its largest scan does not fit beside its root and every other scan's
-  output slots. A row top-k's read-back is this graph, a scan or more for each of its column
+  once. Where their floors would leave less than an eighth of the budget free beside those of its
+  other tasks and the host's structures (`ROW_SCAN_EIGHTHS`), the host reserves the room and not
+  the floors: a scan's floor is reserved when a worker first runs it, and a scan there is no
+  room for is queued again when a task ends. The eighth holds the rows the root asks for. The
+  other tasks' floors once came out of it: at 256 MiB two window queries over full hits, with
+  100 and 117 MiB of those, had nothing free and failed at their first growth
+  (`room_to_grow_is_kept_beside_large_roots`). Such a graph is refused only if its largest scan
+  does not fit beside its root and every other scan's output slots. A row top-k's read-back is this graph, a scan or more for each of its column
   groups, so each is planned as if alone in the seven eighths (`row_scan_memory`), as is a scan that
   writes its own Parquet file. Sharing them
   out instead gave each scan less than its pages: Q23's nine groups on ten row groups of hits

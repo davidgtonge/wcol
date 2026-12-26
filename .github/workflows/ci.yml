@@ -18,8 +18,38 @@ permissions:
   contents: read
 
 jobs:
+  # Whether a change can reach the native jobs. One that touches only the TypeScript hosts, their
+  # tests or the dbt adapter cannot: nothing in the Rust workspace or in the scripts those jobs run
+  # reads them, but for tests/fixtures. `check` runs for every change.
+  changes:
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    outputs:
+      native: ${{ steps.native.outputs.native }}
+    steps:
+      - id: native
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          native=true
+          if [ -n "$PR" ]; then
+            # A renamed file counts where it was as well as where it is.
+            files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate \
+              --jq '.[] | .filename, (.previous_filename // empty)')
+            typescript_only='^(src|cloudflare|nodejs|dbt|tests)/'
+            if [ -n "$files" ] && ! grep -qvE "$typescript_only" <<<"$files" \
+              && ! grep -q '^tests/fixtures/' <<<"$files"; then
+              native=false
+            fi
+          fi
+          echo "native=$native" >> "$GITHUB_OUTPUT"
+
   # The Rust workspace's own lint and tests: the longest part, so a job of its own beside `check`.
   rust:
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -113,6 +143,8 @@ jobs:
   # release (release.yml): GitHub has too few of its runners for every PR to wait for one.
   host:
     name: native host (windows-2022)
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
     runs-on: windows-2022
     timeout-minutes: 20
     steps:
@@ -126,6 +158,8 @@ jobs:
   # native_bench's work counters and instruction counts on the 500k sample, against
   # scripts/speed-gate-baseline.json (docs/speed-gate.md). Its own job, beside `check`.
   speed-gate:
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -153,6 +187,8 @@ jobs:
   # oracle rules, on x86-64 and arm64: one thread, four, and four spilling (docs/ci.md).
   answers:
     name: answers (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -206,6 +242,8 @@ jobs:
   # runs: that alone can save it (docs/ci.md).
   low-memory:
     name: low memory (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
     strategy:
       fail-fast: false
       matrix:

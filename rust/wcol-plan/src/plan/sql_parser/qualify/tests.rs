@@ -271,8 +271,8 @@ fn an_order_by_names_the_selected_column() {
 #[test]
 fn a_star_that_names_no_one_column_each_is_refused() {
     for (sql, why) in [
-        ("SELECT b.* FROM a", "a table the query does not read"),
-        ("SELECT a.* FROM a t", "a table the query does not read"),
+        ("SELECT b.* FROM a", "reads no table named \"b\""),
+        ("SELECT a.* FROM a t", "reads no table named \"a\""),
         (
             "SELECT * FROM a JOIN a ON a.ak = a.x",
             "two tables of one name",

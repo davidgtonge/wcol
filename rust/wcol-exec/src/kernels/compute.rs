@@ -174,8 +174,8 @@ enum Input {
 /// neither.
 fn input_of(
     column: &Computed,
-    read: impl Fn(u32) -> bool,
-    before: impl Fn(u32) -> Option<usize>,
+    read: &dyn Fn(u32) -> bool,
+    before: &dyn Fn(u32) -> Option<usize>,
 ) -> WcolResult<Input> {
     let Computed { id, expr } = column;
     if *expr == ColumnExpr::RowId {
@@ -291,7 +291,7 @@ impl Computing {
         let mut columns: Vec<Column> = Vec::with_capacity(computed.len());
         for (column, bound) in computed.iter().zip(bounds) {
             let before = |from: u32| columns.iter().position(|column| column.id == from);
-            let input = input_of(column, &read, before)?;
+            let input = input_of(column, &read, &before)?;
             let fingerprint = |low: u32| {
                 before(low).is_some_and(|at| matches!(columns[at].kind, Kind::Fingerprint(_)))
             };

@@ -13,6 +13,8 @@ use wcol_exec::program::compute::{
 };
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
+const NOT_COMPUTED: PlanError = PlanError::Unsupported("a function WCOL does not compute");
+
 /// DuckDB's function `name`, in lower case, of `args` as the expression it is, where it is one
 /// whatever its arguments' types.
 pub(in crate::plan::sql_parser) fn expression<'a>(
@@ -92,8 +94,14 @@ impl Columns<'_, '_> {
                 of: Type::Float,
             },
             ("round", args) => return self.round(args),
-            ("nullif", [value, other]) => return self.resolve(&null_if(value, other)),
-            ("coalesce", [values @ .., last]) => return self.resolve(&coalesce(values, last)),
+            ("nullif", [value, other]) => {
+                let value = null_if(&self.once(value)?, &self.once(other)?);
+                return self.resolve(&value);
+            }
+            ("coalesce", [values @ .., last]) => {
+                let values = self.each_once(values)?;
+                return self.resolve(&coalesce(&values, last));
+            }
             ("mod", [left, right]) => {
                 return self.resolve(&binary(BinOp::Rem, left.clone(), right.clone()))
             }
@@ -193,8 +201,12 @@ impl Columns<'_, '_> {
 
     /// [`Self::call`] of a function that is other expressions the scan computes.
     fn composed(&mut self, name: &str, args: &[Expr<'_>]) -> Result<u32, PlanError> {
-        if let Some(expr) = expression(name, args) {
-            return self.resolve(&expr);
+        if expression(name, args).is_some() {
+            let args = self.each_once(args)?;
+            return match expression(name, &args) {
+                Some(expr) => self.resolve(&expr),
+                None => Err(NOT_COMPUTED),
+            };
         }
         match (name, args) {
             ("abs", [value]) => self.absolute(value),
@@ -213,8 +225,12 @@ impl Columns<'_, '_> {
             },
             ("ltrim", [text]) => self.mapped(text, TextMap::TrimStart),
             ("rtrim", [text]) => self.mapped(text, TextMap::TrimEnd),
-            _ => Err(PlanError::Unsupported("a function WCOL does not compute")),
+            _ => Err(NOT_COMPUTED),
         }
+    }
+
+    fn each_once<'e>(&mut self, args: &[Expr<'e>]) -> Result<Vec<Expr<'e>>, PlanError> {
+        args.iter().map(|arg| self.once(arg)).collect()
     }
 
     /// Each value of text `expr` mapped by `map`.
@@ -383,8 +399,8 @@ impl Columns<'_, '_> {
                 ))
             }
         };
-        let to = counted(field, per_year, to);
-        let from = counted(field, per_year, from);
+        let to = counted(field, per_year, &self.once(to)?);
+        let from = counted(field, per_year, &self.once(from)?);
         self.resolve(&binary(BinOp::Sub, to, from))
     }
 }

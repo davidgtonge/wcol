@@ -18,7 +18,7 @@ Bug reports, questions and pull requests are welcome.
 | A C compiler | any | libzstd and mimalloc, which the native build compiles |
 | Node.js | 22.18 or newer (`.nvmrc`) | The TypeScript hosts, tests and scripts. Older 22 releases cannot run `scripts/speed-gate.ts` |
 | The Wasm target | `rustup target add wasm32-unknown-unknown`, in `rust/` | The browser and Cloudflare builds |
-| `wasm-opt` (Binaryen) and a clang that compiles to Wasm | `apt-get install binaryen clang llvm` on Ubuntu, `brew install binaryen llvm` on a Mac | The same. Apple's own clang has no Wasm backend, so the build uses Homebrew's |
+| Binaryen (`wasm-opt`, `wasm-metadce`) and a clang that compiles to Wasm | `apt-get install binaryen clang llvm` on Ubuntu, `brew install binaryen llvm` on a Mac | The same. Apple's own clang has no Wasm backend, so the build uses Homebrew's |
 | Python | 3.10 or newer | Only the Python package (`npm run test:python`), the dbt adapter's tests and `wcol-python`'s unit tests |
 | valgrind | Linux on x86-64 | Only the speed gate's instruction counts, which CI measures for you |
 | Docker | Linux | Only `scripts/remote-answers.sh` and `scripts/low-memory-answers.sh`, which CI runs |

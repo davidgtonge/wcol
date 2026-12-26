@@ -1,6 +1,6 @@
 import { createNodeWasm } from "../wasm.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
-import type { GraphDoLocationHint, GraphTaskEnv, GraphTaskNode, RunTaskParams } from "./types.ts";
+import { emptyHashIngress, type GraphDoLocationHint, type GraphTaskEnv, type GraphTaskNode, type HashIngressHolder, type TaskParams } from "./types.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 
 const GRAPH_DO_LOCATION_HINTS = new Set<string>(["wnam", "enam", "sam", "weur", "eeur", "apac", "oc", "afr", "me"]);
@@ -148,22 +148,69 @@ export type NodeExecution = AttemptGraph & {
   expiresAt: number;
 };
 
-export function beginNodeExecution(
-  current: NodeExecution | null,
+/** What holds a node while one execution runs on it. */
+export type HeldNode = {
+  readonly kind: "held";
+  readonly execution: NodeExecution;
+  /** Aborted when the node releases the execution: work still running for it must stop. */
+  readonly abort: AbortController;
+  /** The execution's hash session, if it is a reducer's: the edges it takes, and its latch. */
+  readonly ingress: HashIngressHolder;
+  /** The execution that held the node before this one, if any. */
+  readonly before: SessionEnd | null;
+};
+
+/**
+ * Who holds a node object. `unclaimed`: nothing has run on this instance yet. `held`: one
+ * execution runs, and a second claim is refused until it releases. `released`: the last one ended.
+ */
+export type NodeHold = { readonly kind: "unclaimed" } | HeldNode | { readonly kind: "released"; readonly end: SessionEnd };
+
+/** The last execution to end on the node, if one has. */
+export function lastEndOf(hold: NodeHold): SessionEnd | null {
+  switch (hold.kind) {
+    case "unclaimed":
+      return null;
+    case "held":
+      return hold.before;
+    case "released":
+      return hold.end;
+  }
+}
+
+/** The hold of a new execution, `nextId`, for `params`. A held node refuses it. */
+export function claimNode(
+  hold: NodeHold,
   nextId: number,
   params: { jobId: string; executionAttempt: number; step?: number },
   now = Date.now(),
-): NodeExecution {
-  if (current) {
-    throw new WcolError("retryable", `node is executing ${current.jobId} attempt ${current.executionAttempt}`);
+): HeldNode {
+  if (hold.kind === "held") {
+    throw new WcolError("retryable", `node is executing ${hold.execution.jobId} attempt ${hold.execution.executionAttempt}`);
   }
   return {
-    id: nextId,
-    jobId: params.jobId,
-    executionAttempt: params.executionAttempt,
-    step: params.step,
-    expiresAt: now + NODE_HASH_LEASE_MS,
+    kind: "held",
+    execution: { id: nextId, jobId: params.jobId, executionAttempt: params.executionAttempt, step: params.step, expiresAt: now + NODE_HASH_LEASE_MS },
+    abort: new AbortController(),
+    ingress: emptyHashIngress(),
+    before: lastEndOf(hold),
   };
+}
+
+/**
+ * Release only the execution this cleanup still owns: the node after execution `executionId`
+ * ended for `reason`, and the hold it gave up. A late `finally` from an older task gets the
+ * hold unchanged, and `released: null`.
+ */
+export function releaseNode(
+  hold: NodeHold,
+  executionId: number,
+  reason: string,
+  now = Date.now(),
+): { hold: NodeHold; released: HeldNode | null } {
+  if (hold.kind !== "held" || hold.execution.id !== executionId) return { hold, released: null };
+  const { id, jobId, executionAttempt, step } = hold.execution;
+  return { hold: { kind: "released", end: { id, jobId, executionAttempt, step, reason, at: now } }, released: hold };
 }
 
 export function touchNodeLease(execution: NodeExecution, now = Date.now()): void {
@@ -174,41 +221,11 @@ export function nodeLeaseExpired(execution: NodeExecution, now = Date.now()): bo
   return now >= execution.expiresAt;
 }
 
-export function ownsExecution(current: { id: number } | null, executionId: number): boolean {
-  return current?.id === executionId;
-}
-
 export type SessionEnd = AttemptGraph & {
   id: number;
   reason: string;
   at: number;
 };
-
-/**
- * Release only the execution this cleanup still owns.
- * A late `finally` from an older task returns the current execution unchanged.
- */
-export function releaseIfOwner(
-  current: NodeExecution | null,
-  executionId: number,
-  reason: string,
-  now = Date.now(),
-): { current: NodeExecution | null; ended: SessionEnd | null } {
-  if (!current || !ownsExecution(current, executionId)) {
-    return { current, ended: null };
-  }
-  return {
-    current: null,
-    ended: {
-      id: current.id,
-      jobId: current.jobId,
-      executionAttempt: current.executionAttempt,
-      step: current.step,
-      reason,
-      at: now,
-    },
-  };
-}
 
 export function sameNodeAttempt(
   execution: { jobId: string; executionAttempt: number },
@@ -232,7 +249,7 @@ export function emptyNodeSessionLease(): NodeSessionLease {
 export function prepareNodeSession(
   lease: NodeSessionLease,
   env: GraphTaskEnv,
-  params: Pick<RunTaskParams, "jobId" | "executionAttempt">,
+  params: Pick<TaskParams, "jobId" | "executionAttempt">,
 ): void {
   const expectedBuild = env.WCOL_NODE_WASM_BUILD?.trim() || null;
   if (expectedBuild && lease.wasmBuild !== expectedBuild) {

@@ -24,12 +24,12 @@ export async function runConcatProgram(options: {
       wasm: options.wasm,
       plan: options.program,
       layout: { inputs: 0, outputs: 1 },
+      readAt: (source, offset, length) => {
+        const read = readers[source];
+        if (!read) throw new WcolError("bug", `concat ReadAt source ${source} out of range (${readers.length} shards)`);
+        return read(offset, length);
+      },
       host: {
-        readAt: (source, offset, length) => {
-          const read = readers[source];
-          if (!read) throw new WcolError("bug", `concat ReadAt source ${source} out of range (${readers.length} shards)`);
-          return read(offset, length);
-        },
         writePort: sink.writePort,
         yield: () => new Promise((resolve) => setTimeout(resolve, 0)),
       },

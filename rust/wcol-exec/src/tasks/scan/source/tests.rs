@@ -2,6 +2,7 @@ use super::lending::lent_slot;
 use super::room::room_for;
 use super::*;
 use crate::program::row_id::{row_id, RowPosition};
+use crate::program::types::CLAIM_TICKETS;
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use crate::tasks::scan::program::scanner::ScannerSettings;

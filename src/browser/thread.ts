@@ -8,7 +8,7 @@
 import { bytesSink, createInProcessRemote, type InProcessRemote } from "../runtime/coordinator/in-process.ts";
 import { QUERY_SOURCE } from "../runtime/coordinator/job-flow.ts";
 import type { EdgeDestination, PreparedTask, RunnableTask, ScanOutput, ScanResult, SinkOutput, TaskOutput } from "../runtime/coordinator/run-graph.ts";
-import { errorReceipt, receiptError, WcolError, type ErrorReceipt } from "../runtime/error-class.ts";
+import { errorReceipt, messageOf, receiptError, WcolError, type ErrorReceipt } from "../runtime/error-class.ts";
 import { instantiateWasm } from "../runtime/host/wasm.ts";
 import { connect, givenBytes, moved, type Caller, type Moved, type Port } from "./calls.ts";
 import { blobSource, counted } from "./source.ts";
@@ -22,6 +22,29 @@ type Edge = { taskId: number; input: number; stream: ReadableStream<Uint8Array> 
 type PeerMethods = { accept(edge: Edge): Promise<{ value: undefined; transfer: Transferable[] }> };
 
 const nothing = () => moved(undefined);
+
+/**
+ * An edge as another thread sent it. A failure crosses with a stream as a copy, without its
+ * class or mark, and whatever cut the edge is its sender's failure, which the sender's thread
+ * reports itself, class and all: to the task that reads the edge here it only follows that one.
+ */
+function fromPeer(stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  const reader = stream.getReader();
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        const next = await reader.read().catch((error: unknown) => {
+          throw new WcolError("retryable", messageOf(error), { cause: error, secondary: true });
+        });
+        if (next.done) controller.close();
+        else controller.enqueue(next.value);
+      },
+      cancel: (reason) => reader.cancel(reason),
+    },
+    // Read only what the task asks for: the sender's pipe bounds what waits.
+    { highWaterMark: 0 },
+  );
+}
 
 /** What a sink here wrote, given to the query worker, which holds it from then on: no copy stays here. */
 export function movedSink(output: SinkOutput): Moved<SinkOutput> {
@@ -74,7 +97,7 @@ function threadMethods(query: Caller<QueryMethods>, openSpill: () => Promise<Spi
     /** Port `i` leads to thread `i`, null at this one's own index; `blob` is the query's source, if a file. */
     connect: async ({ ports, file: blob }: { ports: readonly (MessagePort | null)[]; file?: Blob }) => {
       file = blob && counted(blobSource(blob));
-      peers = ports.map((port) => (port ? connect<PeerMethods>(port, { accept }) : undefined));
+      peers = ports.map((port) => (port ? connect<PeerMethods>(port, { accept: (edge: Edge) => accept({ ...edge, stream: fromPeer(edge.stream) }) }) : undefined));
       for (const port of ports) port?.start();
       return nothing();
     },

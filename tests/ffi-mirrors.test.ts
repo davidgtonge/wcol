@@ -9,6 +9,9 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { errorClassOfCode } from "../src/runtime/error-class.ts";
+import { COORDINATOR_SLOT, OUTPUT_FINALIZERS, OUTPUT_LAYOUTS, ROOT_OUTPUTS, WHOLE_STREAM } from "../src/runtime/execution-graph.ts";
+import { CLAIM_SOURCE, NO_UNIT } from "../src/runtime/host/claim-read.ts";
+import { RESIDENT_COMMAND } from "../src/runtime/host/resident-graph.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (file: string) => fs.readFileSync(path.join(root, file), "utf8");
@@ -86,6 +89,48 @@ describe("TypeScript's copies of Rust's numbers", () => {
       assert.equal(tsConst(ts, tsName), rustConst(rust, rustName));
     });
   }
+
+  it("asks a scan's next unit as the read Rust's scan makes, and reads its answer of none", () => {
+    const limits: Readonly<Record<string, number>> = { "u16::MAX": 0xffff, "u32::MAX": 0xffff_ffff };
+    const rust = read("rust/wcol-exec/src/program/types.rs");
+    const limitOf = (name: string) => limits[new RegExp(`\\bconst ${name}: \\w+ = (\\w+::MAX);`).exec(rust)?.[1] ?? ""];
+    assert.equal(CLAIM_SOURCE, limitOf("CLAIM_SOURCE"));
+    assert.equal(NO_UNIT, limitOf("NO_UNIT"));
+  });
+
+  it("numbers a resident graph's commands as Rust's ResidentKMeans::command reads them", () => {
+    const rust = read("rust/wcol-exec/src/tasks/iterative.rs");
+    const queued = [...rust.matchAll(/\((\d+), .*=> Command::(\w+)/g)].map(([, kind, name]) => [name, Number(kind)]);
+    const atOnce = [...rust.matchAll(/\bif kind == (\d+) \{/g)].map(([, kind]) => ["MemoryLimit", Number(kind)]);
+    assert.deepEqual(
+      Object.fromEntries([...atOnce, ...queued]),
+      { MemoryLimit: RESIDENT_COMMAND.memoryLimit, Normalize: RESIDENT_COMMAND.normalize, Round: RESIDENT_COMMAND.round, Memory: RESIDENT_COMMAND.memory },
+    );
+  });
+
+  // `tests/fixtures/graph-wire.json` holds both sides to the wire's tags, task kinds and transports.
+  it("names a plan wire's root outputs, layouts and finalizers by the bytes Rust writes", () => {
+    const rust = read("rust/wcol-plan/src/plan/execution_graph/wire.rs");
+    const snake = (name: string) => name.replace(/(?!^)[A-Z]/g, (upper) => `_${upper}`).toLowerCase();
+    /** The names of `family`'s cases in the order of the bytes Rust gives them. */
+    const byByte = (family: string, pattern: RegExp): string[] => {
+      const named: string[] = [];
+      for (const [, name = "", byte] of rust.matchAll(pattern)) named[Number(byte)] = snake(name);
+      assert.ok(named.length > 0, `wire.rs writes no ${family}`);
+      return named;
+    };
+    assert.deepEqual(byByte("RootOutputKind", /RootOutputKind::(\w+) => (\d+),/g), [...ROOT_OUTPUTS]);
+    assert.deepEqual(byByte("OutputLayout", /OutputLayout::(\w+) => (\d+),/g), [...OUTPUT_LAYOUTS]);
+    assert.deepEqual(byByte("OutputFinalizer", /OutputFinalizer::(\w+)(?: \{[^}]*\})? => (?:\{\s*)?out\.push\((\d+)\)/g), [...OUTPUT_FINALIZERS]);
+  });
+
+  it("reads the coordinator's slot and a whole stream as Rust's u32::MAX", () => {
+    const rust = read("rust/wcol-plan/src/plan/execution_graph/mod.rs");
+    for (const [name, value] of [["Coordinator", COORDINATOR_SLOT], ["Whole", WHOLE_STREAM]] as const) {
+      assert.match(rust, new RegExp(`Self::${name} => u32::MAX,`), name);
+      assert.equal(value, 0xffff_ffff, name);
+    }
+  });
 
   it("reads a class code as the class Rust's ErrorClass::code gives it", () => {
     const names = { Refused: "refused", BadInput: "bad_input", Retryable: "retryable", Bug: "bug" } as const;

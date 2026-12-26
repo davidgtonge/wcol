@@ -31,12 +31,14 @@ use crate::kernels::filter::BatchFilter;
 use crate::kernels::sort::SORT_ROW_BYTES;
 use crate::program::compute::Computed;
 use crate::tasks::finalise::Scopes;
-use crate::tasks::output::{with_computed, OpenError, Output, Sizes};
+use crate::tasks::output::combine::{self, RowHashes};
+use crate::tasks::output::{
+    output_bytes, rows_bytes, with_computed, OpenError, Output, Sizes, Written,
+};
 use crate::tasks::row_spill::{self, Holding, Needs, RowSpill, Step};
-use crate::tasks::scan::combine::{self, RowHashes};
-use crate::tasks::scan::task::{output_bytes, rows_bytes, ScanTaskError, Written};
+use crate::tasks::scan::task::ScanTaskError;
 use crate::transport::port_budget::Slots;
-use crate::transport::spill::{Room, RunParts};
+use crate::transport::spill::{HostAnswer, Room, RunParts};
 use probe::Probe;
 
 mod probe;
@@ -180,7 +182,7 @@ impl JoinTask {
         )
         .map_err(|why| match why {
             OpenError::Combine(why) => WcolError::new(why.class(), format!("{why:?}")),
-            OpenError::Rows(why) => why,
+            OpenError::Rows(why) | OpenError::Floor(why) => why,
         })?;
         let filter = predicates(&program.filter, catalog, batch_rows)?;
         let residual = predicates(&program.residual, catalog, batch_rows)?;
@@ -341,10 +343,10 @@ impl JoinTask {
 
     /// The host granted the growth asked for, or refused it: then the rows it holds spill, or, if
     /// that would not part them, the task fails.
-    fn grown(&mut self, ok: bool) -> WcolResult<()> {
+    fn grown(&mut self, answer: HostAnswer) -> WcolResult<()> {
         match self.room.asking() {
-            None => self.output.grown(ok),
-            Some(_) => match (self.room.answer(ok), &mut self.stage) {
+            None => self.output.grown(answer),
+            Some(_) => match (self.room.answer(answer), &mut self.stage) {
                 (Ok(()), Stage::Holding(held)) if !held.asked => {
                     self.ask_to_hold();
                     Ok(())
@@ -359,7 +361,7 @@ impl JoinTask {
 
     /// Its spill, once it waits on its host for a run operation.
     pub(crate) fn spilling(&self) -> Option<&RowSpill> {
-        Some(&self.spill).filter(|spill| spill.host().op_code() != 0)
+        Some(&self.spill).filter(|spill| spill.host().waits())
     }
 
     /// Where the bytes of the run read it waits on go.
@@ -368,10 +370,10 @@ impl JoinTask {
     }
 
     /// The host has answered the growth it waited on, or run the run operation.
-    pub(crate) fn complete(&mut self, ok: bool) -> WcolResult<()> {
+    pub(crate) fn complete(&mut self, answer: HostAnswer) -> WcolResult<()> {
         match self.growth() {
-            Some(_) => self.grown(ok),
-            None => self.spill.complete(ok),
+            Some(_) => self.grown(answer),
+            None => self.spill.complete(answer),
         }
     }
 
@@ -570,7 +572,8 @@ pub fn task_bytes(
         batch_rows,
         limits.text_bytes,
         slots,
-    )?;
+    )
+    .map_err(ScanTaskError::output)?;
     let filter = |predicates: &[Predicate]| match predicates.is_empty() {
         true => 0,
         false => BatchFilter::bytes_for(predicates, batch_rows, limits.dictionary_bytes / 4),

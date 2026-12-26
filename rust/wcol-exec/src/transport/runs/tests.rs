@@ -1,5 +1,7 @@
 use super::*;
-use crate::transport::spill::{decode_run_put_open, decode_run_read_open, RUN_PART_BYTES};
+use crate::transport::spill::{
+    decode_run_put_open, decode_run_read_open, HostAnswer, RUN_PART_BYTES,
+};
 
 const PART: usize = RUN_PART_BYTES;
 const R2: RunParts = RunParts::Equal(PART);
@@ -31,7 +33,7 @@ fn take_put(spill: &mut Spill, run: u64, written: &[u8]) -> (Put, Next) {
         last: plan.last,
         body: spill.part(written).to_vec(),
     };
-    (put, spill.complete(true).unwrap())
+    (put, spill.complete(HostAnswer::Done).unwrap())
 }
 
 /// Write `data` to `run` in `chunk`-byte writes, as the reducer does, then seal it: the puts the
@@ -54,7 +56,7 @@ fn write_run(spill: &mut Spill, run: u64, data: &[u8], chunk: usize) -> Vec<Put>
     assert_eq!(next, Next::Host);
     puts.push(put);
     assert_eq!(spill.op_code(), SPILL_OP_RUN_COMMIT);
-    assert_eq!(spill.complete(true).unwrap(), Next::Done);
+    assert_eq!(spill.complete(HostAnswer::Done).unwrap(), Next::Done);
     assert_eq!(spill.op_code(), 0);
     puts
 }
@@ -109,7 +111,7 @@ fn a_read_names_its_segments_end() {
     assert_eq!(plan.object_key, run_object_key(SESSION, 4));
     assert_eq!((plan.until, plan.offset, plan.length), (9000, 4096, 1000));
     assert!(spill.part(&[]).is_empty());
-    assert_eq!(spill.complete(true).unwrap(), Next::Done);
+    assert_eq!(spill.complete(HostAnswer::Done).unwrap(), Next::Done);
     spill.read(5, 0, 10, 10).unwrap();
 }
 
@@ -118,9 +120,9 @@ fn a_failed_host_operation_fails_the_waiting_one() {
     let mut spill = Spill::new(SESSION, R2);
     spill.write(1, &bytes(10)).unwrap();
     spill.seal(1).unwrap();
-    assert_eq!(spill.complete(false).unwrap(), Next::Failed);
+    assert_eq!(spill.complete(HostAnswer::NotDone).unwrap(), Next::Failed);
     assert_eq!(spill.op_code(), 0);
-    assert!(spill.complete(true).is_err());
+    assert!(spill.complete(HostAnswer::Done).is_err());
 }
 
 #[test]
@@ -152,7 +154,7 @@ fn on_a_host_that_takes_parts_of_any_size_each_write_is_a_part_from_the_reducers
     // The seal only commits: every byte is already put.
     spill.seal(9).unwrap();
     assert_eq!(spill.op_code(), SPILL_OP_RUN_COMMIT);
-    assert_eq!(spill.complete(true).unwrap(), Next::Done);
+    assert_eq!(spill.complete(HostAnswer::Done).unwrap(), Next::Done);
     spill.read(9, 0, 10, data.len() as u64).unwrap();
     let plan = decode_run_read_open(spill.plan()).unwrap();
     assert_eq!(plan.until, data.len() as u64);

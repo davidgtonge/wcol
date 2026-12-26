@@ -2,16 +2,13 @@
 //! hash reducer task does, and read back the groups it sends.
 
 use std::collections::HashMap;
-use std::time::Instant;
 
 use wcol_aggregate::frame::Origin;
 use wcol_aggregate::pack::MAX_FIXED;
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream;
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
-use wcol_aggregate::{
-    input_lend, input_reclaim, step, Action, Cut, Emit, Event, Limit, ReduceStats, Reducer,
-};
+use wcol_aggregate::{input_lend, input_reclaim, step, Action, Cut, Emit, Event, Limit, Reducer};
 use wcol_data::error::WcolResult;
 
 use crate::tasks::reduce;
@@ -19,8 +16,6 @@ use crate::tasks::reduce;
 /// Reducer output of one concatenated scan stream.
 pub struct Reduced {
     pub bytes: Vec<u8>,
-    pub stats: ReduceStats,
-    pub ns: u64,
 }
 
 /// Reduce `streams` of the same schema with production table sizing, writing whole frames
@@ -59,7 +54,6 @@ pub fn reduce(
     let mut next = 0;
     let mut out = Vec::new();
     let mut event = Event::Poll;
-    let started = Instant::now();
     loop {
         event = match step(&mut r, event) {
             Action::NeedInput => {
@@ -107,11 +101,7 @@ pub fn reduce(
                 Event::Done(op)
             }
             Action::Finished => {
-                return Ok(Reduced {
-                    bytes: out,
-                    stats: r.stats(),
-                    ns: started.elapsed().as_nanos() as u64,
-                });
+                return Ok(Reduced { bytes: out });
             }
             Action::Failed(error) => return Err(format!("reducer: {error:?}").into()),
         };

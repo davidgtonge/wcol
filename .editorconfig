@@ -1,0 +1,21 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+indent_style = space
+indent_size = 2
+
+# rustfmt's defaults.
+[*.rs]
+indent_size = 4
+max_line_length = 100
+
+[*.py]
+indent_size = 4
+
+# Expected answers and data: as they were written.
+[{tests/fixtures/**,data/**,docs/results/**,cloudflare/console/recordings/**}]
+insert_final_newline = unset
+indent_size = unset

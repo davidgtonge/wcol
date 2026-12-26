@@ -61,12 +61,23 @@ if (which === "coordinator") cargo.push("--config", 'profile.release.package.wco
  * decodes those too.
  */
 const ZSTD_CFLAGS = "-DZSTD_FORCE_DECOMPRESS_SEQUENCES_SHORT=1";
+/** Where Homebrew keeps LLVM: as `brew` says, or else its folder on Apple silicon and then on Intel. */
+function homebrewLlvm() {
+  const places = ["/opt/homebrew/opt/llvm", "/usr/local/opt/llvm"];
+  try {
+    places.unshift(execFileSync("brew", ["--prefix", "llvm"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim());
+  } catch {
+    // No `brew` on the path: LLVM may still be in one of its usual folders.
+  }
+  return places.map((place) => path.join(place, "bin")).find((bin) => fs.existsSync(path.join(bin, "clang")));
+}
+
 /** The C toolchain for libzstd: the environment's, or on macOS Homebrew's LLVM. */
 function wasmC() {
   if (process.env.CC_wasm32_unknown_unknown) return {};
   if (process.platform !== "darwin") return {};
-  const llvm = "/opt/homebrew/opt/llvm/bin";
-  if (!fs.existsSync(path.join(llvm, "clang"))) {
+  const llvm = homebrewLlvm();
+  if (!llvm) {
     console.error(
       "ZSTD's C needs a clang with the WebAssembly backend: `brew install llvm`, or set " +
         "CC_wasm32_unknown_unknown and AR_wasm32_unknown_unknown",

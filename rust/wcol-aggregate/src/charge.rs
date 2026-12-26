@@ -32,9 +32,8 @@ pub(crate) fn tick() -> Tick {
 
 impl Reducer {
     pub(crate) fn begin_step(&mut self) {
-        let now = tick();
-        self.step_at = now;
-        self.clock = now;
+        self.step_at = tick();
+        self.clock = self.step_at;
         self.bucket = Charge::Apply;
     }
 

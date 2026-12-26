@@ -17,10 +17,10 @@ import {
 } from "../../../src/runtime/coordinator/run-graph.ts";
 import { messageOf, receiptError, WcolError } from "../../../src/runtime/error-class.ts";
 import { concatBytes } from "../../../src/runtime/host/bytes.ts";
-import type { ExportObject } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { sinkTarget } from "./iceberg-append.ts";
 import { graphNodeStub, type GraphTaskEnv } from "../node/node.ts";
 import { reducerStub, type ReducerRuntime } from "../node/session.ts";
+import { readScanReceipt, readUploadReceipt, type ScanReceipt } from "../node/receipts.ts";
 import type { PreparedOutput } from "../node/types.ts";
 import { raceTimeout } from "../timeout.ts";
 import type { AttemptReport } from "./attempt-timing.ts";
@@ -91,7 +91,9 @@ type FirstRpcFailure = {
 export async function readBytes(stream: ReadableStream<Uint8Array>, stalled?: Promise<WcolError>): Promise<Uint8Array> {
   const parts: Uint8Array[] = [];
   const reader = stream.getReader();
+  let cancelledFor: WcolError | undefined;
   const cancelOnStall = stalled?.then((stall) => {
+    cancelledFor = stall;
     void reader.cancel(stall).catch(() => undefined);
     return stall;
   });
@@ -105,6 +107,8 @@ export async function readBytes(stream: ReadableStream<Uint8Array>, stalled?: Pr
           ])
         : { kind: "read" as const, result: await pending };
       if (read.kind === "stall") throw read.stall;
+      // A cancelled read ends as a finished one does, and can do so before the stall is seen.
+      if (cancelledFor) throw cancelledFor;
       if (read.result.done) break;
       if (read.result.value) parts.push(read.result.value);
     }
@@ -138,41 +142,17 @@ function firstRpcRecorder(ctx: GraphJobContext, jobId: string, attempt: number):
   };
 }
 
-/** A node's upload receipt: the objects it wrote. */
-function parseReceipt(bytes: Uint8Array): ExportObject[] {
-  const receipt = JSON.parse(new TextDecoder().decode(bytes)) as { objects?: ExportObject[] };
-  if (!receipt.objects) throw new WcolError("bug", "parquet upload produced no receipt");
-  return receipt.objects;
-}
-
-/** What a scan's node says of its run, once every edge has taken what it sent. */
-type ScanReceipt = {
-  openedPartitions?: number[];
-  bytes?: number;
-  invokedSlots?: number[];
-  error?: string;
-  errorClass?: unknown;
-  sourceReads?: number;
-  sourceReadBytes?: number;
-  partitionBytes?: Record<string, number>;
-  colo?: string;
-  /** Each edge's send, and how long its reducer took to accept all of it. */
-  admits?: { partition: number; waitMs: number; sentAt: number }[];
-};
-
 /** A scan's receipt as the attempt reports it. */
 function scanFacts(receipt: ScanReceipt, reportedAt: number): TaskFacts {
   return {
     kind: "scan",
     reportedAt,
-    colo: receipt.colo ?? "unknown",
-    sourceReads: receipt.sourceReads ?? 0,
-    sourceReadBytes: receipt.sourceReadBytes ?? 0,
-    partitionBytes: receipt.partitionBytes ?? {},
-    edgeTimes: Object.fromEntries(
-      (receipt.admits ?? []).map((admit) => [admit.partition, [admit.sentAt, admit.sentAt + admit.waitMs] as const]),
-    ),
-    outputBytes: receipt.bytes ?? 0,
+    colo: receipt.colo,
+    sourceReads: receipt.sourceReads,
+    sourceReadBytes: receipt.sourceReadBytes,
+    partitionBytes: receipt.partitionBytes,
+    edgeTimes: Object.fromEntries(receipt.admits.map((admit) => [admit.partition, [admit.sentAt, admit.sentAt + admit.waitMs] as const])),
+    outputBytes: receipt.bytes,
   };
 }
 
@@ -309,7 +289,7 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
     const written = body.then((bytes) =>
       nodeOutput.kind === "body"
         ? { kind: "bytes" as const, bytes }
-        : { kind: "objects" as const, objects: parseReceipt(bytes) },
+        : { kind: "objects" as const, objects: readUploadReceipt(bytes) },
     );
     return {
       ...calls,
@@ -370,15 +350,13 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
         }),
       );
       try {
-        const receipt = JSON.parse(new TextDecoder().decode(await readBytes(handle.body, stalled))) as ScanReceipt;
-        const failed = receiptError(receipt);
-        if (failed) throw failed;
+        const receipt = readScanReceipt(await readBytes(handle.body, stalled));
         report.facts.set(task.taskId, scanFacts(receipt, Date.now()));
         return {
           kind: "edges",
-          openedPartitions: receipt.openedPartitions ?? [],
-          sentBytes: receipt.bytes ?? 0,
-          invokedSlots: [...handle.invokedSlots, ...(receipt.invokedSlots ?? [])],
+          openedPartitions: receipt.openedPartitions,
+          sentBytes: receipt.bytes,
+          invokedSlots: [...handle.invokedSlots, ...receipt.invokedSlots],
         };
       } catch (error) {
         await recordFirstRpc({

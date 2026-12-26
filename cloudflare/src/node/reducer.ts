@@ -21,6 +21,7 @@ import {
   type RunProgramOptions,
   type RunTaskParams,
 } from "./types.ts";
+import type { UploadReceipt } from "./receipts.ts";
 import { traceObjectKey } from "./records.ts";
 import { runProgram, streamed } from "./program.ts";
 import { exportReducerOutput } from "./reducer-export.ts";
@@ -147,7 +148,7 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
           return;
         }
         const objects = await exportReducerOutput(env, () => options.wasm.load(), params.taskId, output, runReducer);
-        await write(new TextEncoder().encode(JSON.stringify({ objects })));
+        await write(new TextEncoder().encode(JSON.stringify({ objects } satisfies UploadReceipt)));
       } catch (error) {
         hooks?.onFailure?.(error);
         throw error;

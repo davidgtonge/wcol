@@ -90,7 +90,7 @@ impl CastTo {
         match self {
             Self::Int32 => Self::TryInt32,
             Self::Int64 => Self::TryInt64,
-            never_fails => never_fails,
+            Self::Float | Self::Date(_) | Self::TryInt32 | Self::TryInt64 => self,
         }
     }
 }

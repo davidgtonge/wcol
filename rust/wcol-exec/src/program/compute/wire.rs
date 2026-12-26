@@ -21,6 +21,7 @@ const CASE: u8 = 6;
 const MAP_TEXT: u8 = 7;
 const CHAR_LENGTH: u8 = 8;
 const CAST: u8 = 9;
+// 10 was FLOOR's own, and stays unused: programs written with it may remain.
 const COMPARE: u8 = 11;
 const CONCAT: u8 = 12;
 const ROUND: u8 = 13;

@@ -11,8 +11,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use serde::Deserialize;
 use wcol::package::{code, part_of_memory, Connection, PANICKED};
 use wcol::query::{Batch, Column};
-use wcol::run_native::NativeError;
 use wcol_data::error::{WcolError, WcolResult};
+use wcol_host::run_native::NativeError;
 
 use crate::gate::Gate;
 use crate::napi::{Callback, Js};

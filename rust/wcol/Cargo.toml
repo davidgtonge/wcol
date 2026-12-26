@@ -2,7 +2,7 @@
 name = "wcol"
 version = "0.1.0"
 edition = "2021"
-description = "Native entry points: run_native, the bench and CLI binaries, the allocator probe and the end-to-end tests"
+description = "Native entry points on wcol-host: the CLI and bench binaries, queries over files, and the end-to-end tests"
 license = "MIT"
 default-run = "wcol"
 

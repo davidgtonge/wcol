@@ -25,7 +25,7 @@ use crate::native_job::{
     self, default_scans, graph_run, json_job, last_graph, plan, remote_scans, run_job, run_steps,
     table_file, JobRun, NativeTable,
 };
-use crate::run_native::{run_until_stopped, Executor, RangeRead, Source, Threads, IO_PLACES};
+use wcol_host::run_native::{run_until_stopped, Executor, RangeRead, Source, Threads, IO_PLACES};
 
 /// Rows of a scan's batches (`plan-dispatch.ts`), but for an export's ([`export::BATCH_ROWS`]).
 const BATCH_ROWS: u32 = 32_768;

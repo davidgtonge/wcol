@@ -11,7 +11,7 @@ use wcol_data::error::WcolResult;
 use wcol_exec::tasks::row_sink::partitioned::{FRAME_CLOSE, FRAME_DATA, FRAME_OPEN};
 
 use super::{new_file, Written};
-use crate::file_at::write_next;
+use wcol_host::file_at::write_next;
 
 /// Where the stream is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

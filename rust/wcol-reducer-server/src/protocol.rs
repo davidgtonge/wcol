@@ -4,9 +4,9 @@
 use std::fmt::{self, Write as _};
 use std::io;
 
-use wcol::run_native::NativeError;
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
+use wcol_host::run_native::NativeError;
 
 use crate::http::Method;
 

@@ -29,14 +29,14 @@ unchanged.
 
 | Decision | Status | Code and tests |
 | --- | --- | --- |
-| 1. Schedule tasks, not operators | Implemented, tested | `Task::run_until_blocked` steps one `StreamPoolSession` (`wcol/src/run_native/task.rs`); every job test runs whole tasks |
+| 1. Schedule tasks, not operators | Implemented, tested | `Task::run_until_blocked` steps one `StreamPoolSession` (`wcol-host/src/run_native/task.rs`); every job test runs whole tasks |
 | 2. One runner, two executors | Implemented, tested | `run_native(exec, sources, Executor, budget, sink)`: `Executor::Single(Order)` (`single.rs`) and `Executor::Threads(Threads)` (`threads.rs`) drive the same `Task::run_until_blocked` through the `Host` trait; `executors()` in `wcol/tests/common/jobs.rs` |
 | 3. Run until blocked, one mutex | Implemented, tested | `threads.rs`: one `Mutex<State>`, a worker takes `Box<Task>` out of `State::tasks`; the park rule in `run_until_blocked`; `NativeError::Stalled` (`tests.rs`, `a_stalled_graph_fails_with_each_tasks_wait`). Fairness measured as idle and lock wait (stage 4); no reservation, affinity or slices |
 | 4. Edges move two buffers | Implemented, tested | `edge.rs` (`edge`, `Out::moves`, `In::moves`, `Item`); pool calls `output_take`, `output_give`, `input_give`, `input_take` (`wcol-exec/src/stream_pool/mod.rs`); `edge/tests.rs` |
 | 5. A transport of its own | Implemented, tested | `EdgeTransport::Thread`, `CrossSlot::Thread` from a job's `"host": "native"` (`wcol-plan/src/plan/job_plan.rs`, `apply_planner_hints`); `wiring::wire` refuses Durable Object transports; `cross_slot_edges_take_the_configs_transport`, `a_native_plan_moves_edges_between_slots_on_threads`, `graphs_the_ports_cannot_carry_are_refused` |
 | 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::reserve`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_threaded_run_fails_with_reads_in_flight` |
 | 7. Floors at open, each byte once | Implemented, tested | `run_native::check_budget`, `NativeError::OverBudget`; `run_native/memory.rs` reserves every floor before any task opens, but for scans of rows that take turns, and grants the rest (`floors_over_the_budget_open_nothing`, `a_growth_is_granted_whole_or_refused`); a reducer's floor is its opening table, its spill block and two merge blocks. Outstanding: process memory is not checked against the budget |
-| 8. Placement | Implemented | `wcol/src/run_native/` behind `wcol`'s `native` feature; the pool calls behind `wcol-exec`'s, so not in the node Wasm; `wcol::native_job` and the `wcol` command (`wcol/src/command.rs`) |
+| 8. Placement | Implemented | `wcol-host/src/run_native/`, a crate of its own since 2026-12-26; the pool calls behind `wcol-exec`'s, so not in the node Wasm; `wcol::native_job` and the `wcol` command (`wcol/src/command.rs`) |
 | 9. `Send` without `unsafe` | Implemented, checked at compile time | `assert_send` on `StreamPoolSession`, `ReduceTask`, `ScanTask` and `FinaliseTask` |
 | 10. Copies before scheduler tuning | Implemented | stage 5's copies are out (but Workers' scan reads); no scheduler tuning was made |
 
@@ -223,7 +223,7 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
   is empty, and no I/O or completion is outstanding, nothing can wake anything. The host fails
   the job with a typed `Stalled` error naming each task's wait reason. Both executors check this.
 - **`STEP_WORK` starts at Workers' 100** (`run_native/task.rs`, `STEP_WORK`).
-- **Built** in `Task::run_until_blocked` (`wcol/src/run_native/task.rs`) for both executors:
+- **Built** in `Task::run_until_blocked` (`wcol-host/src/run_native/task.rs`) for both executors:
   the wait reasons are `Wait`, and the stall check is `NativeError::Stalled`, tested by
   `a_stalled_graph_fails_with_each_tasks_wait` and `run_native_fails_a_graph_missing_a_producer`.
 - **Fairness is measured, not assumed.** Bounded ports give backpressure, not fairness. A scan
@@ -257,7 +257,7 @@ fn park(run: Run) -> Result<Run, BadTransition>
 fn finish(run: Run) -> Result<Run, BadTransition>    //   Running, Notified → Finished
 ```
 
-**Built** as `wcol/src/run_native/run.rs`. There is no `Failed` state: a failed task ends the
+**Built** as `wcol-host/src/run_native/run.rs`. There is no `Failed` state: a failed task ends the
 whole run. The threaded executor records the first error (`State::failed`), sets
 `Shared::cancelled` so a running task stops at its next pass, and joins every thread, with the
 I/O in flight, before any task or lent buffer drops. A task that fails, opening or running,
@@ -334,7 +334,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   before it sees the end.
 - **The queues:** two per edge, as `sync_channel`s as in proposal §7. They are used only with
   `try_send` and `try_recv`, so a worker never blocks on one. Both executors use the same edges
-  (`wcol/src/run_native/edge.rs`: `edge`, `Out::moves`, `In::moves`, `Item::{Published, End,
+  (`wcol-host/src/run_native/edge.rs`: `edge`, `Out::moves`, `In::moves`, `Item::{Published, End,
   Absent}`), tested in `edge/tests.rs`: a stream round both buffers, `End` never passing a
   published buffer, an empty stream ending `Absent`, a returned buffer waking the producer.
   - **Full queue: capacity 3.** Both data buffers can be published with `End` behind them.

@@ -1,6 +1,6 @@
 //! A hash reducer served over HTTP: one reducer per process (one per container). The reducer
 //! runs as the native host runs any task, on its threaded executor, alone
-//! ([`wcol::run_native::alone`]): its scans and its finaliser run elsewhere, so each of its
+//! ([`wcol_host::run_native::alone`]): its scans and its finaliser run elsewhere, so each of its
 //! edges crosses to another process, and this server is their transport.
 //!
 //! - `POST /start?inputs=N`: body is the reducer program; opens the reducer.
@@ -35,12 +35,12 @@ use protocol::{
     failure_code, route, status_line, take_port, PortState, Refused, Report, Route, StartError,
     Status, MAX_PROGRAM_BYTES,
 };
-use wcol::run_native::{
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
+use wcol_host::run_native::{
     alone, outside, run_threads, Crossing, Event, Events, Here, Item, NativeError, NativeRun,
     Receiving, Ring, Sending, Threads,
 };
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 
 #[global_allocator]
 static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
@@ -266,7 +266,7 @@ fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), 
 
 /// What the run and the process used, for `/status`.
 fn report(run: &NativeRun<io::Sink>) -> Report {
-    let usage = wcol::usage::usage();
+    let usage = wcol_host::usage::usage();
     Report {
         spilled_bytes: run.spilled_bytes,
         input_bytes: run.task_input_bytes.iter().sum(),

@@ -1257,6 +1257,7 @@ dependencies = [
  "wcol",
  "wcol-data",
  "wcol-exec",
+ "wcol-host",
  "wcol-plan",
 ]
 
@@ -1313,6 +1314,7 @@ dependencies = [
  "pyo3",
  "wcol",
  "wcol-data",
+ "wcol-host",
 ]
 
 [[package]]
@@ -1321,10 +1323,10 @@ version = "0.1.0"
 dependencies = [
  "dlmalloc",
  "httparse",
- "wcol",
  "wcol-aggregate",
  "wcol-data",
  "wcol-exec",
+ "wcol-host",
 ]
 
 [[package]]

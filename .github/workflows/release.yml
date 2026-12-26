@@ -79,7 +79,7 @@ jobs:
       - name: Native host tests
         if: runner.os == 'macOS'
         working-directory: rust
-        run: cargo test --locked -p wcol --lib --bin wcol
+        run: cargo test --locked -p wcol -p wcol-host --lib --bin wcol
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.NAME }}

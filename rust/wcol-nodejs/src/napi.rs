@@ -19,8 +19,8 @@ use std::sync::{Arc, Once};
 use std::thread::{Builder, JoinHandle};
 
 use napi_sys::{self as sys, napi_callback_info, napi_env, napi_value};
-use wcol::alloc_track;
 use wcol::package::{cpu_runs_this, PANICKED};
+use wcol_host::alloc_track;
 
 use crate::gate::Gate;
 

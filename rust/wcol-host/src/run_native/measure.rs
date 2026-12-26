@@ -115,7 +115,8 @@ impl Measured {
 pub(super) struct Ended<W> {
     pub(super) id: u32,
     pub(super) measured: Measured,
-    /// The most it held of the budget, as the pool gives it once the task ended.
+    /// The most it held of the budget, as the pool said when the task ended: set at the run's
+    /// end, from its slot.
     pub(super) held: u64,
     pub(super) pipeline: PipelineStats,
     pub(super) spilled_bytes: u64,

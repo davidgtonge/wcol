@@ -121,7 +121,12 @@ fn chain(mut producer: Task<Vec<u8>>, mut consumer: Task<Vec<u8>>) -> Vec<Slot<V
     let (out, into) = edge::edge(0, 0, 1, 0);
     producer.outs.push(out);
     consumer.ins.push(into);
-    vec![Slot::Parked(producer), Slot::Parked(consumer)]
+    vec![parked(producer), parked(consumer)]
+}
+
+/// An open task in its slot, as an executor starts with it: queued.
+fn parked(task: Task<Vec<u8>>) -> Slot<Vec<u8>> {
+    Slot::Parked { task, queued: true }
 }
 
 /// An executor running a graph of tasks with no sources and no claims.
@@ -205,19 +210,19 @@ fn unopenable() -> Vec<Slot<Vec<u8>>> {
         spill: Spill::default(),
         sink: None,
     };
-    vec![Slot::Unopened(producer), Slot::Parked(consumer)]
+    vec![Slot::Unopened(producer), parked(consumer)]
 }
 
 /// A task that fails to open stays in its slot with its edge ends until the run has failed,
 /// so the run fails with its open, never with its consumer finding the end gone first.
 #[test]
 fn a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours() {
-    let mut slots = unopenable();
-    assert!(matches!(
-        slots[0].take_task(),
-        Err(NativeError::Open { task: 0, .. })
-    ));
-    assert!(matches!(slots[0], Slot::Unopened(_)));
+    let Some(Slot::Unopened(producer)) = unopenable().into_iter().next() else {
+        panic!("the producer is not open yet");
+    };
+    // Its open fails and takes nothing of it: an executor puts it back.
+    let open = producer.session().map(drop);
+    assert!(matches!(open, Err(NativeError::Open { task: 0, .. })));
     for (name, run) in executors() {
         // The consumer races the failed open on threads: run it often.
         for _ in 0..50 {
@@ -239,9 +244,43 @@ fn only_parked_tasks_are_what_a_stall_waits_on() {
         task::waiting(&slots),
         [(1, Wait::Nothing), (2, Wait::Input)]
     );
-    slots[0] = Slot::Running;
+    slots[0] = Slot::Running { woken: false };
     assert_eq!(task::waiting(&slots), [(2, Wait::Input)]);
     assert_eq!(task::waiting::<Vec<u8>>(&[]), []);
+}
+
+/// A read that lands for a task that has finished waits for nothing: the table gives it back to
+/// drop, with those that landed since the task's last pass, and keeps none. Until its pass
+/// finishes it, a completion waits for the task.
+#[test]
+fn a_completion_for_a_finished_task_comes_back_to_drop() {
+    let read = |ticket| io::Completion::Read {
+        ticket,
+        buf: vec![0u8; 8].into_boxed_slice(),
+        len: 8,
+    };
+    let mut table = task::Table::new(
+        vec![parked(passing(1, true))],
+        Claims::new(&[]),
+        unbounded(1),
+    );
+    let Ok(Some(table::Taken { at: 0, task })) = table.start(0) else {
+        panic!("the one ready task starts");
+    };
+    let run::Started::Parked(task) = task else {
+        panic!("it was open");
+    };
+    let is_late = |landed| matches!(landed, table::Landed::Late(_));
+    assert!(!is_late(table.landed(0, read(1))));
+    assert_eq!(table.completions(0).len(), 1);
+    assert!(!is_late(table.answer(0, read(2))));
+    let (passed, late) = table.passed(0, true).unwrap();
+    assert_eq!((passed, late.len()), (run::Passed::End, 1));
+    assert!(is_late(table.landed(0, read(3))), "kept while it ends");
+    assert!(table.ended(0, task.end().unwrap()).is_ok());
+    assert!(is_late(table.answer(0, read(4))), "kept once ended");
+    assert!(table.completions(0).is_empty());
+    assert_eq!((table.unfinished(), table.wake(0)), (0, run::Enqueue::No));
 }
 
 /// A file and the same bytes in memory read alike, into a buffer of the read's length, and a
@@ -286,7 +325,7 @@ fn crossing(
     let (receiving, into) = edge::receiving(0, ring(bell.clone()));
     producer.outs.push(out);
     consumer.ins.push(into);
-    let tasks = vec![Slot::Parked(producer), Slot::Parked(consumer)];
+    let tasks = vec![parked(producer), parked(consumer)];
     (tasks, sending, receiving)
 }
 

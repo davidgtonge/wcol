@@ -185,6 +185,7 @@ fn at_share(
 }
 
 /// The pool, and what each task holds of the budget.
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Pool {
     free: u64,
     /// Room for the floors of the scans that take turns, while any waits.
@@ -315,6 +316,11 @@ impl Pool {
         }
         self.memory.refusals += u64::from(!granted);
         Some(granted)
+    }
+
+    /// Whether any growth waits for room.
+    pub fn growths_wait(&self) -> bool {
+        !self.growths.is_empty()
     }
 
     /// The tasks whose growths waited and have room now, each granted.

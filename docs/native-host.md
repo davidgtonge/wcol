@@ -44,7 +44,7 @@ unchanged.
 | --- | --- |
 | 1. One process, threads as CPUs | Implemented: every task of the plan opens in one process, on the thread that first runs it (`Unopened::open`) |
 | 2. Run until blocked | Implemented, tested; each task's time in the ready queue is not measured yet |
-| 3. Run states | Implemented, tested exhaustively (`run.rs`, `run/tests.rs`); no `Failed` state: a failure ends the run |
+| 3. Run states | Implemented, tested exhaustively: one task's slot (`run.rs`, `run/tests.rs`), and two and three tasks that share a pool (`table.rs`, `table/tests.rs`); no `Failed` state: a failure ends the run |
 | 4. Edges | Implemented, tested, each buffer 64 KiB (`EDGE_BYTES`) |
 | 5. I/O ownership | Implemented, tested: reads `pread` the file, spill goes to temporary files, sinks write to the caller's writer |
 | 6. Memory | Implemented, tested: floors reserved at open, growths granted or spilled for (`run_native_grows_reducers_from_the_pool_and_spills_where_refused`), every aggregate finishing within its floor (`clickbench_aggregates_finish_within_their_floors`) |
@@ -237,42 +237,61 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
 
 ### 3. Task states and wakeups: a pure core behind one mutex
 
-Each task has a run state, separate from its session:
+Each task has one record of where it is in its life, its slot in the executor's table, separate
+from its session. Each case holds what only it knows:
 
 ```rust
-enum Run { Idle, Queued, Running, Notified, Finished }
-
-/// An event for the task: put it on the ready queue if it is idle.
-fn wake(run: Run) -> (Run, Enqueue)
-//   Idle → Queued, enqueue          Running → Notified
-//   Queued, Notified, Finished → unchanged
-
-/// A worker took the task from the ready queue.
-fn start(run: Run) -> Result<Run, BadTransition>     //   Queued → Running
-
-/// A worker found the task blocked: park it, unless an event came while it ran.
-fn park(run: Run) -> Result<Run, BadTransition>
-//   Running → Idle                  Notified → Running (run it again)
-
-fn finish(run: Run) -> Result<Run, BadTransition>    //   Running, Notified → Finished
+enum Life<U, T, E> {
+    Unopened(U),                     // not run yet: queued, or a scan that waits its turn
+    Parked { task: T, queued: bool }, // no thread runs it: blocked, or on the ready queue once
+    Running { woken: bool },         // a worker holds it; woken, it runs again before it parks
+    Ending,                          // finished: its worker frees it
+    Ended { end: E, held: u64 },     // freed: what is kept of it, and what it held of the budget
+}
 ```
 
-**Built** as `wcol-host/src/run_native/run.rs`. There is no `Failed` state: a failed task ends the
-whole run. The threaded executor records the first error (`State::failed`), sets
-`Shared::cancelled` so a running task stops at its next pass, and joins every thread, with the
-I/O in flight, before any task or lent buffer drops. A task that fails, opening or running,
-keeps its edge ends in its slot until then, so the first error is its own: a neighbour cannot
-fail first at an end gone (`Slot::take_task`,
-`a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours`). Any other transition is a
-`BadTransition`, a scheduler bug, reported as `NativeError::Scheduler`.
+The transitions are pure functions on a slot (`wake`, `start`, `passed`, `park`, `unopen`,
+`ended`). Any pair not in this table is a `BadTransition`, a scheduler bug reported as
+`NativeError::Scheduler`, which fails the run and changes nothing:
+
+| state | `wake` | `start` | `passed`, blocked | `passed`, finished | other |
+|---|---|---|---|---|---|
+| `Unopened` | stays | `Running` | | | |
+| `Parked`, queued | stays | `Running` | | | |
+| `Parked`, blocked | queued | | | | |
+| `Running` | woken | | `park`: `Parked`, blocked | `Ending` | `unopen`: `Unopened` |
+| `Running`, woken | stays | | `Running`, again | `Ending` | `unopen`: `Unopened` |
+| `Ending` | stays | | | | `ended`: `Ended` |
+| `Ended` | stays | | | | |
+
+**Built** as `wcol-host/src/run_native/run.rs`, with the table both executors own in
+`table.rs`: the slots, the ready queue, each task's completions, the claim queues and the pool,
+and what every executor does to them together (a wake, a start, a pass's end, a task's end, an
+answer to the growths that waited). A completion for a task that has finished is a case of its
+own: the table gives it back to its caller, which drops it with no lock held. A scan that has
+the rows its limit takes ends with the reads it made ahead still out, so until each lands the
+run holds more than the pool says, by at most the scan's window of reads
+(`a_scan_with_its_rows_ends_while_reads_it_made_ahead_are_out`).
+
+What a run does when no task is ready is one decision for both executors
+(`run.rs`, `idle`): done when no task is left; wait while a task runs or I/O is out; with
+neither, refuse the growths that wait, as no memory comes back for them; and with none of
+those, stalled, unless a crossing end is held that may still wake a task.
+
+There is no `Failed` state: a failed task ends the whole run. The threaded executor records the
+first error (`State::failed`), sets `Shared::cancelled` so a running task stops at its next
+pass, and joins every thread, with the I/O in flight, before any task or lent buffer drops. A
+task that fails, opening or running, goes back in its slot with its edge ends until then
+(`unopen`, `park`), so the first error is its own: a neighbour cannot fail first at an end gone
+(`a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours`).
 
 A panic in a task, as it opens, steps or ends (its sink's flush included), is that task's error
 (`threads.rs`, `caught`), and a thread the OS refuses, as a container's process limit does, is
 `NativeError::Host` (`start_threads`, `start_io`). Either way the run fails and its other threads leave.
 
-- **`wake` and `park` are pure,** and stay so whatever synchronises them.
+- **The transitions are pure,** and stay so whatever synchronises them.
 - **One mutex guards all scheduling state together,** with a `Condvar` for idle workers:
-  - every task's run state;
+  - every task's slot;
   - the ready queue;
   - the per-task completion queues;
   - the I/O submission queue's reservations, and the tasks waiting for room in it (section 5).
@@ -281,9 +300,9 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   apart. The lock is held only for these transitions, never while a task computes. Atomic run
   states, or a lock-free queue, come only if stage 4 measures contention on it.
 - **A worker owns the session it runs.** Each task, its session and its edge ends, sits in the
-  scheduler's table as `Option<Box<Task>>` (`threads.rs`, `State::tasks`).
-  - Dispatch takes it out under the lock (Queued becomes Running).
-  - Parking puts it back (Running becomes Idle).
+  scheduler's table, in its slot (`table.rs`).
+  - Dispatch takes it out under the lock (`start`: the slot is `Running`).
+  - Parking puts it back (`park`: the slot is `Parked`).
   - While it is out, no other thread can reach it, so no lock guards a session during a step.
 - **Invariants**, from proposal §5:
   - a task never runs on two workers;

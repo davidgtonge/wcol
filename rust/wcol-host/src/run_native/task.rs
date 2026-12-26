@@ -23,7 +23,7 @@ use wcol_data::error::{WcolError, WcolResult};
 use super::error::task_error;
 use super::io::{Completion, Io, Read};
 use super::measure::{Ended, Measured};
-use super::run::{BadTransition, Run};
+use super::run::Life;
 use super::spill::{Lent, Spill, SpillOp};
 use super::wiring::TaskPorts;
 use super::{NativeError, Wait, BUDGET_SHARE, RUN_PARTS};
@@ -80,30 +80,23 @@ const STEP_WORK: u32 = 100;
 /// A task in an executor's table. The table is allocated once and its slots are replaced in
 /// place, so a slot as large as its largest variant costs nothing per move, where boxing one
 /// would allocate per task.
-#[allow(clippy::large_enum_variant)]
-pub(super) enum Slot<W> {
-    /// Not run yet: its session opens where it first runs.
-    Unopened(Unopened<W>),
-    /// Unfinished, and no thread runs it.
-    Parked(Task<W>),
-    /// A worker runs it.
-    Running,
-    Ended(Ended<W>),
-}
+pub(super) type Slot<W> = Life<Unopened<W>, Task<W>, Ended<W>>;
+
+/// An executor's table of them.
+pub(super) type Table<W> = super::table::Table<Unopened<W>, Task<W>, Ended<W>>;
 
 /// Every task's end, in plan order: the run's end, when no task is left unfinished.
 pub(super) fn ended<W>(slots: Vec<Slot<W>>) -> Result<Vec<Ended<W>>, NativeError> {
-    let unfinished = |from, to| NativeError::Scheduler(BadTransition { from, to });
     slots
         .into_iter()
-        .map(|slot| match slot {
-            Slot::Ended(ended) => Ok(ended),
-            Slot::Unopened(_) => Err(unfinished(Run::Queued, "the run's end, never run")),
-            Slot::Parked(_) => Err(unfinished(Run::Idle, "the run's end, unfinished")),
-            Slot::Running => Err(unfinished(
-                Run::Running,
-                "the run's end, while a worker holds it",
-            )),
+        .map(|slot| {
+            let to = match slot {
+                Slot::Ended { end, held } => return Ok(Ended { held, ..end }),
+                Slot::Unopened(_) => "the run's end, never run",
+                Slot::Parked { .. } => "the run's end, unfinished",
+                Slot::Running { .. } | Slot::Ending => "the run's end, while a worker holds it",
+            };
+            Err(NativeError::Scheduler(slot.bad(to)))
         })
         .collect()
 }
@@ -165,8 +158,10 @@ pub(super) struct Unopened<W> {
 impl<W> Unopened<W> {
     /// Open the task's session, on the thread that first runs it, and what opening measured:
     /// tasks open in parallel, and a worker starts on its first task as soon as that one is
-    /// open. Every floor was reserved before any task opened ([`prepare`](super::prepare)).
-    fn session(&self) -> Result<(StreamPoolSession, Measured), NativeError> {
+    /// open. Every floor was reserved before any task opened ([`prepare`](super::prepare)). A
+    /// task that fails to open is put back in its slot with its edge ends, as one that fails
+    /// running is: the run fails before they drop, so no neighbour fails first at an end gone.
+    pub(super) fn session(&self) -> Result<(StreamPoolSession, Measured), NativeError> {
         let opening = Instant::now();
         let mut measured = Measured::default();
         let session = measured
@@ -193,7 +188,7 @@ impl<W> Unopened<W> {
 
     /// The task, with its session open, and its edges' producer ends in port order: each port
     /// has one ([`wiring`](super::wiring)).
-    fn opened(mut self, (session, measured): (StreamPoolSession, Measured)) -> Task<W> {
+    pub(super) fn opened(mut self, (session, measured): (StreamPoolSession, Measured)) -> Task<W> {
         self.outs.sort_unstable_by_key(|out| out.port);
         Task {
             id: self.id,
@@ -213,34 +208,8 @@ impl<W> Slot<W> {
     pub(super) fn tier(&self) -> u32 {
         match self {
             Slot::Unopened(unopened) => unopened.ports.tier,
-            Slot::Parked(task) => task.ports.tier,
-            Slot::Running | Slot::Ended(_) => u32::MAX,
-        }
-    }
-
-    /// Take the task in a slot an executor runs, opened here if it never ran, and leave the
-    /// slot `Running`. A task that fails to open stays in its slot with its edge ends, as one
-    /// that fails running stays parked with its: the run fails before they drop, so no
-    /// neighbour fails first at an end gone.
-    pub(super) fn take_task(&mut self) -> Result<Task<W>, NativeError> {
-        let opened = match self {
-            Slot::Unopened(unopened) => Some(unopened.session()?),
-            Slot::Parked(_) | Slot::Running | Slot::Ended(_) => None,
-        };
-        match (std::mem::replace(self, Slot::Running), opened) {
-            (Slot::Unopened(unopened), Some(opened)) => Ok(unopened.opened(opened)),
-            (Slot::Parked(task), None) => Ok(task),
-            (taken, _) => {
-                let from = match taken {
-                    Slot::Ended(_) => Run::Finished,
-                    Slot::Unopened(_) | Slot::Parked(_) | Slot::Running => Run::Running,
-                };
-                *self = taken;
-                Err(NativeError::Scheduler(BadTransition {
-                    from,
-                    to: "start, while another thread holds it or once ended",
-                }))
-            }
+            Slot::Parked { task, .. } => task.ports.tier,
+            Slot::Running { .. } | Slot::Ending | Slot::Ended { .. } => u32::MAX,
         }
     }
 }
@@ -250,17 +219,19 @@ pub(super) fn waiting<W: Write>(slots: &[Slot<W>]) -> Vec<(u32, Wait)> {
     slots
         .iter()
         .filter_map(|slot| match slot {
-            Slot::Parked(task) => Some((task.id, task.wait())),
+            Slot::Parked { task, .. } => Some((task.id, task.wait())),
             // Queued until it first runs, so never what a stall waits on.
-            Slot::Unopened(_) | Slot::Running | Slot::Ended(_) => None,
+            Slot::Unopened(_) | Slot::Running { .. } | Slot::Ending | Slot::Ended { .. } => None,
         })
         .collect()
 }
 
 impl<W: Write> Task<W> {
     /// End the finished task: keep what it measured and its sink's writer, flushed, and free
-    /// the rest now. Nothing is in flight once a task finishes: its reads are applied, its
-    /// spill ops completed, and the ends of its edges sent.
+    /// the rest now. Its spill ops are completed and the ends of its edges sent, but reads may
+    /// still be out: a scan that has the rows its limit takes ends with those it made ahead in
+    /// flight. Each one's buffer is freed where it lands, not here, so until then the run holds
+    /// more than the pool says, by at most the scan's window of reads.
     pub(super) fn end(self) -> Result<Ended<W>, NativeError> {
         let Task {
             id,
@@ -571,17 +542,6 @@ mod tests {
         );
         assert_eq!(spill_step(0), None);
         assert_eq!(spill_step(u8::MAX), None);
-    }
-
-    /// A slot that a worker holds says that its task runs, not that it ended.
-    #[test]
-    fn a_task_taken_while_it_runs_is_said_to_run() {
-        let mut slot: Slot<Vec<u8>> = Slot::Running;
-        let Err(NativeError::Scheduler(bad)) = slot.take_task() else {
-            panic!("a running task was taken again");
-        };
-        assert_eq!(bad.from, Run::Running);
-        assert!(matches!(slot, Slot::Running));
     }
 
     /// Only the claim source is answered by the host itself: every other is a source to read.

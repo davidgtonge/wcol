@@ -1,7 +1,7 @@
 use super::ResultType::*;
 use super::*;
 use crate::plan::sql_parser::{
-    inline, parse_sql_v0, plan_lowered, plan_query, Answer, Column, NumberKind, Value,
+    inline, parse_sql_v0, plan_lowered, plan_query, Answer, Column, NumberKind, Numbers, Value,
 };
 use wcol_data::catalog::ColumnKind;
 
@@ -247,9 +247,12 @@ fn planned() -> Vec<Column<'static>> {
             Text | Bytes | Uuid => ColumnKind::Text,
             _ => ColumnKind::Number,
         },
-        integer: !matches!(ty, Text | Bytes | Uuid | Float32 | Float64),
-        narrow: matches!(ty, Int32),
-        float: matches!(ty, Float32 | Float64).then_some(NumberKind::Double),
+        numbers: match ty {
+            Text | Bytes | Uuid => None,
+            Float32 | Float64 => Some(Numbers::Float(NumberKind::Double)),
+            Int32 => Some(Numbers::Int32),
+            _ => Some(Numbers::Int64),
+        },
         print: ty.print(),
         side: None,
     };

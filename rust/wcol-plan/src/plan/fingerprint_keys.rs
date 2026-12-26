@@ -342,7 +342,7 @@ mod tests {
     use super::*;
     use crate::plan::physical_plan::{ChunkMeta, LeafStats, ParquetObject, TableMeta};
     use crate::plan::query_dispatch::row_id_catalog_column;
-    use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column};
+    use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column, Numbers};
     use wcol_data::catalog::PhysicalType;
     use wcol_data::error::ErrorClass;
 
@@ -380,10 +380,8 @@ mod tests {
             .map(|&(name, kind, _)| Column {
                 name,
                 kind,
-                integer: kind == ColumnKind::Number,
-                float: None,
+                numbers: (kind == ColumnKind::Number).then_some(Numbers::Int64),
                 print: Print::Plain,
-                narrow: false,
                 side: None,
             })
             .collect();

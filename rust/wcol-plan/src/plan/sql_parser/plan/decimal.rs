@@ -33,6 +33,7 @@ pub enum NumberKind {
     /// value nor the nearest to it.
     Near,
 }
+use super::Numbers;
 use NumberKind::{Decimal, Double, Integer, Near, Nearest, Scaled};
 
 impl NumberKind {
@@ -193,7 +194,10 @@ impl Columns<'_, '_> {
     pub(super) fn held_as(&self, id: u32) -> NumberKind {
         match self.table.get(id as usize) {
             Some(column) if matches!(column.print, Print::Decimal { .. }) => Scaled,
-            column => column.and_then(|column| column.float).unwrap_or(Integer),
+            column => match column.and_then(|column| column.numbers) {
+                Some(Numbers::Float(kind)) => kind,
+                Some(Numbers::Int32 | Numbers::Int64) | None => Integer,
+            },
         }
     }
 }
@@ -220,10 +224,8 @@ mod tests {
         let column = |name, float: Option<NumberKind>| Column {
             name,
             kind: ColumnKind::Number,
-            integer: float.is_none(),
-            float,
+            numbers: Some(float.map_or(Numbers::Int64, Numbers::Float)),
             print: Print::Plain,
-            narrow: false,
             side: None,
         };
         let step = |name, kind| column(name, Some(kind));

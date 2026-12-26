@@ -13,28 +13,22 @@ fn columns() -> Vec<Column<'static>> {
         Column {
             name: "CounterID",
             kind: ColumnKind::Number,
-            integer: true,
-            float: None,
+            numbers: Some(Numbers::Int64),
             print: Print::Plain,
-            narrow: false,
             side: None,
         },
         Column {
             name: "Income",
             kind: ColumnKind::Number,
-            integer: true,
-            float: None,
+            numbers: Some(Numbers::Int64),
             print: Print::Plain,
-            narrow: false,
             side: None,
         },
         Column {
             name: "URL",
             kind: ColumnKind::Text,
-            integer: false,
-            float: None,
+            numbers: None,
             print: Print::Plain,
-            narrow: false,
             side: None,
         },
     ]
@@ -230,10 +224,8 @@ fn a_column_is_named_in_any_case() {
     let table = ["a", "A"].map(|name| Column {
         name,
         kind: ColumnKind::Number,
-        integer: true,
-        float: None,
+        numbers: Some(Numbers::Int64),
         print: Print::Plain,
-        narrow: false,
         side: None,
     });
     for sql in [
@@ -627,10 +619,8 @@ fn a_tables_floats_compute_and_round() {
     table.push(Column {
         name: "share",
         kind: ColumnKind::Number,
-        integer: false,
-        float: Some(NumberKind::Double),
+        numbers: Some(Numbers::Float(NumberKind::Double)),
         print: Print::Plain,
-        narrow: false,
         side: None,
     });
     let plan = |sql| parse_sql_v0(sql).map(|query| plan_query(&query, &table));
@@ -1324,10 +1314,8 @@ fn other_aggregates_keep_their_offsets() {
         Column {
             name: "Price",
             kind: ColumnKind::Number,
-            integer: false,
-            float: None,
+            numbers: None,
             print: Print::Plain,
-            narrow: false,
             side: None,
         },
         columns()[1],

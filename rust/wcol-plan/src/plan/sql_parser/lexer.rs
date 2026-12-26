@@ -293,12 +293,8 @@ impl<'a> Lexer<'a> {
                     TokKind::Int
                 }
             }
-            // No SQL has a backslash outside a literal, or these control characters. The rest may
-            // be DuckDB's: an operator, a parameter, a list or a struct, a letter past ASCII,
-            // white space (a form feed), or the end of what it reads (a NUL).
-            b'\\' | 0x01..=0x08 | 0x0E..=0x1F | 0x7F => {
-                return Err(self.not_sql("unexpected character", start, start));
-            }
+            // No SQL has a backslash outside a literal. Any other character may be DuckDB's.
+            b'\\' => return Err(self.not_sql("unexpected character", start, start)),
             _ => return Err(ParseError::unsupported("unexpected character", start)),
         };
 

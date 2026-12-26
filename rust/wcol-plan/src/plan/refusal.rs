@@ -188,11 +188,6 @@ mod tests {
             ("SELECT \"\" FROM t", "empty quoted identifier at 7"),
             ("SELECT a AS \"\" FROM t", "empty quoted identifier at 12"),
             ("SELECT a \\ b FROM t", "unexpected character at 9"),
-            ("SELECT a\u{1} FROM t", "unexpected character at 8"),
-            ("SELECT a \u{8}FROM t", "unexpected character at 9"),
-            ("SELECT a \u{e}FROM t", "unexpected character at 9"),
-            ("SELECT a FROM t\u{1f}", "unexpected character at 15"),
-            ("\u{7f}SELECT a FROM t", "unexpected character at 0"),
             ("SELECT CASE a END FROM t", "CASE needs a WHEN at 14"),
             ("SELECT CASE a ELSE 1 END FROM t", "CASE needs a WHEN at 14"),
             ("SELECT CASE END FROM t", "CASE needs a WHEN at 12"),
@@ -227,7 +222,7 @@ mod tests {
                 "quotes inside quoted identifiers are not supported at 7",
             ),
             // Characters DuckDB's SQL has: operators, parameters, lists, structs, a column by its
-            // place, letters past ASCII, a form feed as white space.
+            // place, a backtick around a name, letters past ASCII, a form feed as white space.
             ("SELECT {'a': 1} FROM t", "unexpected character at 7"),
             ("SELECT [a] FROM t", "unexpected character at 7"),
             ("SELECT a] FROM t", "unexpected character at 8"),
@@ -244,8 +239,14 @@ mod tests {
             ("SELECT a[1:2] FROM t", "unexpected character at 8"),
             ("SELECT caf\u{e9} FROM t", "unexpected character at 10"),
             ("SELECT a\u{c}FROM t", "unexpected character at 8"),
-            // A vertical tab its command line trims, and a NUL ends the text it reads.
+            // Control characters: DuckDB reads one as part of a name, a vertical tab as white
+            // space, and a NUL ends the text its command line reads.
+            ("SELECT a\u{1} FROM t", "unexpected character at 8"),
+            ("SELECT a \u{8}FROM t", "unexpected character at 9"),
             ("SELECT a\u{b}FROM t", "unexpected character at 8"),
+            ("SELECT a \u{e}FROM t", "unexpected character at 9"),
+            ("SELECT a FROM t\u{1f}", "unexpected character at 15"),
+            ("\u{7f}SELECT a FROM t", "unexpected character at 0"),
             ("SELECT a FROM t\0 nothing", "unexpected character at 15"),
             ("SELECT ~a FROM t", "expected expression at 7"),
             // Where the parser stops, not knowing whether the text is SQL.

@@ -459,11 +459,20 @@ fn a_limit_over_many_groups_keeps_the_rows_a_sort_of_every_group_would() {
             fetch: Some(12),
         },
     );
+    let steps = vec![project.clone(), sort.clone(), limit.clone()];
+    assert_steps_as_over_every_group(GROUPS, &inputs, steps, &[]);
+    // A sort the merge does not take would reach the tail, which reads a sum past i64 as text.
     for steps in [
-        vec![project.clone(), sort.clone(), limit.clone()],
-        vec![sort.clone(), sort.clone(), limit],
+        vec![sort.clone(), sort.clone(), limit.clone()],
+        vec![limit, sort],
     ] {
-        assert_steps_as_over_every_group(GROUPS, &inputs, steps, &[]);
+        let p = FinaliseProgram {
+            steps,
+            ..program(GROUPS)
+        };
+        let error = v2_rows_of(&p, &inputs, no_spill).err().unwrap();
+        let said = "finaliser: a merge sorts once, before any limit";
+        assert_eq!((error.class(), error.as_str()), (ErrorClass::Bug, said));
     }
     for (skip, fetch) in [
         (2, Some(12)),
@@ -474,7 +483,7 @@ fn a_limit_over_many_groups_keeps_the_rows_a_sort_of_every_group_would() {
     ] {
         assert_limit_keeps_any_groups(GROUPS, &inputs, skip, fetch, Vec::new());
     }
-    assert_limit_keeps_any_groups(GROUPS, &inputs, 2, Some(12), vec![sort, project]);
+    assert_limit_keeps_any_groups(GROUPS, &inputs, 2, Some(12), vec![project]);
 }
 
 /// A limit with no sort before it streams: its rows are `fetch` of the groups past `skip`,

@@ -2,7 +2,7 @@
 
 ## Build and test
 
-For the browser or Cloudflare builds, install Node 22.12 or newer, `wasm-opt` from Binaryen,
+For the browser or Cloudflare builds, install Node 22.18 or newer, `wasm-opt` from Binaryen,
 and a clang that compiles to Wasm: `apt-get install binaryen clang llvm` on Ubuntu, or
 `brew install binaryen llvm` on a Mac.
 
@@ -12,6 +12,14 @@ npm ci
 npm run build
 npm test
 npm run test:rust
+```
+
+Before sending a change, run the checks CI runs, with one command:
+
+```bash
+npm run check:fast   # format and lints only: Rust and TypeScript
+npm run check:rust   # format, lints and every Rust test
+npm run check        # everything above, the builds, the TypeScript tests, ClickBench on local Workers and the speed gate
 ```
 
 Run `npm run build:browser && npm run serve:browser` after the build to open the local browser

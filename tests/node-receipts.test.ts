@@ -4,7 +4,7 @@ import { readBytes } from "../cloudflare/src/coordinator/node-remote.ts";
 import { taskSources } from "../cloudflare/src/coordinator/record.ts";
 import { streamed, type StreamedTask } from "../cloudflare/src/node/program.ts";
 import { readScanReceipt, readUploadReceipt, type ScanReceipt } from "../cloudflare/src/node/receipts.ts";
-import { WcolError } from "../src/runtime/error-class.ts";
+import { isSecondary, WcolError } from "../src/runtime/error-class.ts";
 
 const body = (value: unknown) => new TextEncoder().encode(typeof value === "string" ? value : JSON.stringify(value));
 
@@ -158,6 +158,16 @@ describe("a task's streamed body", () => {
     assert.deepEqual(JSON.parse(new TextDecoder().decode(read)), { error: "unknown column", errorClass: "bad_input" });
     const reported = thrownBy(() => readScanReceipt(read));
     assert.deepEqual([reported.errorClass, reported.message], ["bad_input", "unknown column"]);
+  });
+
+  it("keeps the mark of a failure that only follows another, from the node to the coordinator", async () => {
+    const { streamedTask } = task("receipt");
+    const out = streamed(streamedTask, async () => {
+      throw new WcolError("retryable", "edge closed", { secondary: true });
+    });
+    const read = await readBytes(out, never);
+    const followed = thrownBy(() => readScanReceipt(read));
+    assert.deepEqual([followed.message, isSecondary(followed)], ["edge closed", true]);
   });
 
   it("fails the body otherwise", async () => {

@@ -25,6 +25,15 @@ was built to, its phases and its decisions are in `docs/plan.md`.
 - **Measure performance.** Benchmark throughput, allocations and peak memory before optimizing, and compare before and after under the same conditions.
 - **Test invariants.** Verify correctness across batch sizes, page and read boundaries, read order, buffer reuse, capacity limits and malformed input.
 
+## The writer
+
+`src/writer.rs` and `src/writer/` write Parquet from row batches. The principles above hold for it with two differences, which its module comment gives the reasons for:
+
+- **Memory is bounded by its config, not sized at open.** It holds rows in vectors that grow, up to `held_bytes` and 2 MiB of byte arrays a flush, and an idle sink holds nothing: a partitioned export has a sink a file. It allocates as rows arrive and pages are encoded; it does not list a batch's rows or copy its selection.
+- **Errors are `WcolError`s, classed where they start** (`wcol_data::error`): refused for what Parquet allows and the writer does not write, bad input for rows a table cannot take, and a bug for anything else, which the planner or a kernel made. A bare message is a bug.
+
+A page is encoded once, in room sized to the most it can take (`PageEncoder::encode`).
+
 ## Invariants the tests enforce
 
 - Every column of every test file decodes to its goldens (`tests/oracle`): DuckDB's cached answers for it, and a digest of every row recorded when this scanner matched the old engine's row by row, before that one was deleted. `WCOL_UPDATE_GOLDEN=1` records the digests again.
@@ -45,6 +54,7 @@ was built to, its phases and its decisions are in `docs/plan.md`.
 - Reads are scheduled by pure rules (`schedule.rs` unit tests): reads run on into adjacent unread chunks within the gap allowed and the read size; reads other than for the queue's head leave at most `ahead` buffers holding nothing it needs; a buffer is freed once its read bytes are taken; stale and duplicate completions change nothing; a head that would wait forever drops the latest read, moving back only the cursors of chunks it held. Model scans over random layouts, windows and completion orders always finish, with every byte from where a column has taken its chunk to its cursor held in a buffer at every step.
 - Every data page of every test file uses an encoding its chunk's footer lists (`tests/footer_check.rs`). Damaged footers are errors, or footers that still keep every promise `footer::read` makes; never panics.
 - Malformed input is an error, never a panic: truncation at every byte, corrupt headers, runs, lengths and checksums (the kernels' unit tests).
+- The writer (`src/writer/tests.rs`): a row group keeps only the dictionary entries its rows use; presence goes on from one batch to the next, through a selection; a DATE and a TIMESTAMP are annotated; each row group says where it starts and what it takes; a failure has the class of whose fault it is, with its text; a sink opened holds no row group; and a page Snappy cannot shrink, or of ids that never repeat, fits the room made for it. A batch's kept rows are walked in order, words of none passed whole (`src/writer/selected.rs`).
 
 ## Working on this crate
 

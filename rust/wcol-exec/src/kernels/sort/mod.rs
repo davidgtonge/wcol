@@ -12,7 +12,6 @@ pub(crate) use wcol_data::text_end;
 use wcol_data::{Entry, EntryKind, OwnedWcolBatch, WcolColumn};
 
 mod plain;
-pub use plain::push_wide_integer_column;
 pub(crate) use plain::{
     cmp_cell, cmp_rows, cmp_sort_presence, plain_col, push_bytes, push_decimal_text, push_ordered,
     push_resolved_null, ColData, PlainCol, Resolved,
@@ -24,14 +23,14 @@ pub const DEFAULT_SORT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 /// A sort key on a row column: a plan [`SortKey`] whose target is a column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RowSortKey {
-    pub column: u32,
-    pub order: KeyOrder,
+pub(crate) struct RowSortKey {
+    pub(crate) column: u32,
+    pub(crate) order: KeyOrder,
 }
 
 impl RowSortKey {
     /// `key` on rows. An aggregate ordinal is not a row column.
-    pub fn of(key: &SortKey) -> WcolResult<Self> {
+    pub(crate) fn of(key: &SortKey) -> WcolResult<Self> {
         let SortTarget::Column(column) = key.target else {
             return Err("row sort key is not a column".into());
         };
@@ -49,12 +48,12 @@ pub const SORT_ROW_BYTES: usize = 2 * size_of::<usize>();
 /// What putting rows back together by id holds for each besides its columns: its place in the
 /// order, and in a map of ids, which has at most 16 places for 7 rows, each an id, a row and a
 /// byte.
-pub const BY_ID_ROW_BYTES: usize = 3 * size_of::<(i64, usize)>();
+pub(crate) const BY_ID_ROW_BYTES: usize = 3 * size_of::<(i64, usize)>();
 
 /// Rows gathered from batches into plain columns, dictionary ids resolved. Sorts and windows
 /// work on them where they lie, and they leave a batch at a time, so a row is copied as it is
 /// gathered and as it leaves, and held once between ([`OwnedWcolBatch::gather_bytes`]).
-pub struct GatheredRows {
+pub(crate) struct GatheredRows {
     pub(crate) columns: Vec<PlainCol>,
     rows: usize,
     /// The rows in the order they leave, once sorted: until then, as they came.
@@ -69,10 +68,10 @@ impl GatheredRows {
     ///
     /// A column is of the type its batches hold, the same in each: a table's text is text
     /// whatever it spells. Those of `sums` are the plan's integer sums, which
-    /// [`push_wide_integer_column`] wrote: `i64`, or exact decimal text in a batch where one
+    /// [`plain::push_wide_integer_column`] wrote: `i64`, or exact decimal text in a batch where one
     /// outgrew it. They order as integers, not as bytes ("9" after "10"), and where every one
     /// fits `i64` after all they are `i64`.
-    pub fn gather(mut batches: Vec<OwnedWcolBatch>, sums: &[u32]) -> WcolResult<Self> {
+    pub(crate) fn gather(mut batches: Vec<OwnedWcolBatch>, sums: &[u32]) -> WcolResult<Self> {
         let kinds = column_kinds(&batches, sums)?;
         let rows = batches.iter().map(|batch| selected(batch).count()).sum();
         // From the last column, which a batch lets go without moving its others.
@@ -110,7 +109,11 @@ impl GatheredRows {
     /// holds the row-id column `row_id` and one column group's columns, and a group's rows may
     /// span several batches. Each id must be selected in every group exactly once; other rows
     /// are dropped.
-    pub fn by_id(batches: Vec<OwnedWcolBatch>, row_id: u32, ids: &[i64]) -> WcolResult<Self> {
+    pub(crate) fn by_id(
+        batches: Vec<OwnedWcolBatch>,
+        row_id: u32,
+        ids: &[i64],
+    ) -> WcolResult<Self> {
         let mut groups: Vec<(Vec<u32>, Vec<OwnedWcolBatch>)> = Vec::new();
         for batch in batches {
             let mut views = Vec::new();
@@ -143,7 +146,7 @@ impl GatheredRows {
         })
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.rows == 0
     }
 
@@ -172,7 +175,7 @@ impl GatheredRows {
     }
 
     /// Order the rows by `keys`, those equal on every key as they were.
-    pub fn sort(&mut self, keys: &[RowSortKey]) -> WcolResult<()> {
+    pub(crate) fn sort(&mut self, keys: &[RowSortKey]) -> WcolResult<()> {
         if keys.is_empty() {
             return Err("sort needs a key".into());
         }
@@ -196,7 +199,7 @@ impl GatheredRows {
     }
 
     /// The next rows to leave: as many as `bytes` hold, and at least one. `None` once all have.
-    pub fn next_batch(&mut self, bytes: usize) -> WcolResult<Option<OwnedWcolBatch>> {
+    pub(crate) fn next_batch(&mut self, bytes: usize) -> WcolResult<Option<OwnedWcolBatch>> {
         self.next_batch_to(self.rows, bytes)
     }
 
@@ -324,7 +327,7 @@ fn column_kinds(batches: &[OwnedWcolBatch], sums: &[u32]) -> WcolResult<Vec<(u32
 }
 
 /// `text` as an integer if it is one in canonical form (no sign on zero, no leading zeros):
-/// the form [`push_wide_integer_column`] writes.
+/// the form [`plain::push_wide_integer_column`] writes.
 fn canonical_integer(text: &[u8]) -> Option<i128> {
     let digits = text.strip_prefix(b"-").unwrap_or(text);
     let canonical = match digits {

@@ -382,6 +382,23 @@ fn narrow_columns_encode_as_their_widened_values() {
 }
 
 #[test]
+fn every_body_carries_the_one_magic_and_no_other_decodes() {
+    let nulls = [1u8];
+    let mut body = encode_projection_columns(&[WcolColumn::F64 {
+        column: 0,
+        values: FloatValues::F64(&[1.5]),
+        nulls: &nulls,
+    }])
+    .unwrap();
+    assert_eq!(&body[..8], PROJ_MAGIC);
+    body[7] = b'2';
+    let Err(error) = decode_projection(&body, |_| Err("no dictionary".into())) else {
+        panic!("a body under another magic decoded");
+    };
+    assert_eq!(error.as_str(), "invalid projection magic");
+}
+
+#[test]
 fn i64_width_roundtrip() {
     let cases: &[(i64, u8)] = &[
         (42, 1),

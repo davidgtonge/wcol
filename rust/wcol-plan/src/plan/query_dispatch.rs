@@ -419,8 +419,8 @@ pub(crate) fn shape_graph(
             let root = row_root_program(programs.len() as u32, fetched(*sink, steps));
             build_row_graph(programs, root, config)
         }
-        // Each window task computes the windows of the partitions it holds, then the root
-        // orders, limits, projects and sinks their rows.
+        // Each window task computes the windows of the partitions it holds, then a root orders,
+        // limits, projects and sinks their rows.
         Shape::HashWindows {
             partitioning,
             windows,
@@ -428,6 +428,7 @@ pub(crate) fn shape_graph(
             limit,
             project,
             sink,
+            writers,
         } => {
             let window = window_task_steps(windows, sort, *limit, project.as_deref());
             let project = root_project(*sink, project, columns);
@@ -435,7 +436,8 @@ pub(crate) fn shape_graph(
             let project = project.as_deref();
             let root = window_root_steps(windows, catalog(&programs), sort, *limit, project, file)?;
             let root = fetched(*sink, root);
-            build_hash_window_graph(programs, config, window, root, partitioning.partitions)
+            let tasks = (partitioning.partitions, *writers);
+            build_hash_window_graph(programs, config, window, root, tasks)
         }
         Shape::Gather(merge) => {
             let steps = merge_steps(merge, columns, catalog(&programs))?;

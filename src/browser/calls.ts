@@ -3,7 +3,7 @@
  * which keeps its class (a posted `Error` loses it).
  */
 
-import { errorReceipt, receiptError, WcolError, type ErrorReceipt } from "../runtime/error-class.ts";
+import { errorReceipt, messageOf, receiptError, WcolError, type ErrorReceipt } from "../runtime/error-class.ts";
 
 /** A message port, or a worker as one. */
 export type Port = {
@@ -25,6 +25,30 @@ export function givenBytes(bytes: Uint8Array): Moved<Uint8Array> {
 export function copiedBytes(bytes: Uint8Array): Moved<Uint8Array> {
   const copy = bytes.slice();
   return moved(copy, copy.buffer);
+}
+
+/**
+ * A stream as a thread sent it: an edge to another thread, or a task's output to the query
+ * worker's finalizer. A failure crosses with a stream as a copy, without its class or mark, and
+ * whatever cut the stream is its sender's failure, which the sender's thread reports itself
+ * through its call, class and all: to what reads the stream here it only follows that one.
+ */
+export function fromThread(stream: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  const reader = stream.getReader();
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        const next = await reader.read().catch((error: unknown) => {
+          throw new WcolError("retryable", messageOf(error), { cause: error, secondary: true });
+        });
+        if (next.done) controller.close();
+        else controller.enqueue(next.value);
+      },
+      cancel: (reason) => reader.cancel(reason),
+    },
+    // Read only what the reader asks for: the sender's pipe bounds what waits.
+    { highWaterMark: 0 },
+  );
 }
 
 /** The methods one side answers. */

@@ -28,7 +28,7 @@ use std::ops::Range;
 
 pub use self::dictionaries::Dictionaries;
 use self::dictionaries::Dictionary;
-use self::output::{number_bytes, resolve, value_bytes, Mode, Values};
+use self::output::{number_bytes, resolve, value_bytes, Layout, Mode, Values};
 pub use self::output::{IdRoom, Output};
 
 use crate::arena::{Arena, TooLarge};
@@ -456,42 +456,53 @@ impl ChunkReader {
                 Mode::Values,
                 Values::Bytes {
                     offsets,
-                    used,
                     lengths,
-                    lent,
+                    layout,
                 },
             ) => {
-                if page.reader.lends_bytes() && (*lent || fresh) {
-                    *lent = true;
-                    let page_ptr = bytes.as_ptr() as usize;
-                    page.reader
-                        .consume_plain_bytes(bytes, present, |row, slice| match slice {
-                            Some(value) => {
-                                offsets[filled + row] = (value.as_ptr() as usize - page_ptr) as u32;
-                                lengths[filled + row] = value.len() as u32;
-                            }
-                            None => {
-                                offsets[filled + row] = 0;
-                                lengths[filled + row] = 0;
-                            }
-                        })
-                } else {
-                    *lent = false;
-                    let before = *used;
-                    let read = page.reader.read(
-                        bytes,
-                        present,
-                        Out::Bytes {
-                            ends: &mut offsets[filled + 1..],
-                            data: &mut *cx.strings,
-                            used,
-                            previous,
-                        },
-                    );
-                    if read.is_ok() {
-                        cx.counters.materialized_bytes += (*used - before) as u64;
+                // A page that lends gives a batch its first rows, or more rows lent; any
+                // other packs. Lent rows hold none of the string region, so packing after
+                // them begins at its start.
+                *layout = match *layout {
+                    _ if page.reader.lends_bytes() && (*layout == Layout::Lent || fresh) => {
+                        Layout::Lent
                     }
-                    read
+                    Layout::Lent => Layout::Packed { used: 0 },
+                    packed @ Layout::Packed { .. } => packed,
+                };
+                match layout {
+                    Layout::Lent => {
+                        let page_ptr = bytes.as_ptr() as usize;
+                        page.reader
+                            .consume_plain_bytes(bytes, present, |row, slice| match slice {
+                                Some(value) => {
+                                    offsets[filled + row] =
+                                        (value.as_ptr() as usize - page_ptr) as u32;
+                                    lengths[filled + row] = value.len() as u32;
+                                }
+                                None => {
+                                    offsets[filled + row] = 0;
+                                    lengths[filled + row] = 0;
+                                }
+                            })
+                    }
+                    Layout::Packed { used } => {
+                        let before = *used;
+                        let read = page.reader.read(
+                            bytes,
+                            present,
+                            Out::Bytes {
+                                ends: &mut offsets[filled + 1..],
+                                data: &mut *cx.strings,
+                                used,
+                                previous,
+                            },
+                        );
+                        if read.is_ok() {
+                            cx.counters.materialized_bytes += (*used - before) as u64;
+                        }
+                        read
+                    }
                 }
             }
             (Mode::Values, Values::Ints(v)) => {
@@ -614,14 +625,16 @@ impl ChunkReader {
                 // get empty values, so that every row has its offsets for packing, filtering
                 // and keeping to go on from.
                 if let Values::Bytes {
-                    offsets,
-                    used,
-                    lent,
-                    ..
+                    offsets, layout, ..
                 } = values
                 {
-                    debug_assert!(!*lent, "a column only filtered is never lent");
-                    offsets[filled + 1..=filled + read].fill(*used as u32);
+                    debug_assert!(
+                        *layout != Layout::Lent,
+                        "a column only filtered is never lent"
+                    );
+                    if let Layout::Packed { used } = *layout {
+                        offsets[filled + 1..=filled + read].fill(used as u32);
+                    }
                 }
                 read
             }
@@ -656,18 +669,17 @@ impl ChunkReader {
                 Values::Bytes {
                     offsets,
                     lengths,
-                    lent,
-                    ..
+                    layout,
                 } => {
                     // Lent values are where the page holds them; packed ones in the column's
                     // string region.
-                    let values = match *lent {
-                        true => ByteValues {
+                    let values = match layout {
+                        Layout::Lent => ByteValues {
                             offsets,
                             lengths: Some(lengths),
                             bytes: self.page(cx.arena).expect("a column's page is in its slot"),
                         },
-                        false => ByteValues {
+                        Layout::Packed { .. } => ByteValues {
                             offsets,
                             lengths: None,
                             bytes: cx.strings,

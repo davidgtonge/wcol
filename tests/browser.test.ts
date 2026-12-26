@@ -9,12 +9,12 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { connect, copiedBytes, givenBytes, type Port } from "../src/browser/calls.ts";
+import { connect, copiedBytes, fromThread, givenBytes, type Port } from "../src/browser/calls.ts";
 import { admit, browserProfile, defaultThreads, planRequestFor } from "../src/browser/profile.ts";
 import { runBrowserQuery } from "../src/browser/query.ts";
 import { movedSink, runThread, type ThreadMethods } from "../src/browser/thread.ts";
 import { canRunThreads, type OpenThread } from "../src/browser/threads.ts";
-import { classOf, isSecondary } from "../src/runtime/error-class.ts";
+import { classOf, isSecondary, WcolError } from "../src/runtime/error-class.ts";
 import { createBoundedBytePipe } from "../src/runtime/host/ports/rpc.ts";
 import { querySpill } from "../src/browser/spill.ts";
 import { blobSource, footerCache, urlSource } from "../src/browser/source.ts";
@@ -161,6 +161,53 @@ test("an edge its sender's thread cut fails its task with a failure that only fo
   } finally {
     for (const port of [port1, port2, between.port2]) port.close();
   }
+});
+
+test("a task's output its thread cut reaches the finalizer as a failure that only follows another", async (t) => {
+  const planned = await planTasks(t, { columns: "i::BIGINT AS k", scans: 2, scanRows: 2048, sql: "SELECT k FROM t" });
+  const threads = await startNodeThreads(1);
+  try {
+    const { remote } = await threads.graph({ read: async () => ({ bytes: new Uint8Array(), fresh: true }), nextUnit: () => null, memory: () => undefined }, MIB);
+    const { id: taskId, slot, kind, program } = planned.root;
+    let body: ReadableStream<Uint8Array> | undefined;
+    const task = await remote.prepareTask({ taskId, slot, kind, program }, 2, { kind: "stream", attach: (stream) => (body = stream) });
+    // As the runner stops a reducer whose scan met a closed pipe: the thread cuts the task's
+    // output with that failure, and the finalizer reads it here.
+    const met = createBoundedBytePipe({ maxBufferedBytes: 8, owner: "task-0-p0" });
+    await met.readable.cancel(new Error("its reducer went away"));
+    const closed = await met.writable.getWriter().write(new Uint8Array(1)).then(() => undefined, (error: unknown) => error);
+    await task.abort(closed);
+    assert.ok(body);
+    await assert.rejects(body.getReader().read(), (error: unknown) => {
+      assert.match(String(error), /write to closed bounded pipe/);
+      assert.equal(classOf(error), "retryable");
+      assert.ok(isSecondary(error), "the copy that crossed with the stream has no mark");
+      return true;
+    });
+  } finally {
+    threads.stop();
+  }
+});
+
+test("a query on threads reports its sender's failure with its class, not the one its edges carry", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  let reads = 0;
+  const unreadable: QuerySource = {
+    ...source,
+    read: async (offset, length) => {
+      if ((reads += 1) > 6) throw new WcolError("bad_input", "the file is not Parquet after all");
+      return source.read(offset, length);
+    },
+  };
+  // What reads an edge its sender cut with that failure: one that only follows it.
+  const edge = new ReadableStream<Uint8Array>({ start: (controller) => controller.error(new WcolError("bad_input", "the file is not Parquet after all")) });
+  await assert.rejects(fromThread(edge).getReader().read(), (error: unknown) => isSecondary(error) && classOf(error) === "retryable");
+  const grouped = "SELECT WatchID, URL, Title, COUNT(*) AS c FROM hits GROUP BY WatchID, URL, Title ORDER BY c DESC LIMIT 1";
+  await assert.rejects(queryOnThreads(2, grouped, unreadable), (error: unknown) => {
+    assert.match(String(error), /the file is not Parquet after all/);
+    assert.equal(classOf(error), "bad_input");
+    return true;
+  });
 });
 
 test("threads hold nothing of a step's graph once it has run", async () => {

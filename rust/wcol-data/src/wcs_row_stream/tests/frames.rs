@@ -109,7 +109,7 @@ fn direct_feed_includes_end() {
     let mut ingress = RowBatchWcsIngress::new();
     ingress.feed(&wire).unwrap();
     ingress.finish_feed().unwrap();
-    assert_eq!(ingress.rows_received, 1);
+    assert_eq!(ingress.take_batches()[0].row_count(), 1);
     assert_eq!(ingress.copied(), 0, "whole frames are read where they lie");
 }
 
@@ -145,6 +145,6 @@ fn fragmented_chunks_round_trip_one_batch() {
         width = (width % 13) + 1;
     }
     ingress.finish_feed().unwrap();
-    assert_eq!(ingress.rows_received, 3);
+    assert_eq!(ingress.take_batches()[0].row_count(), 3);
     assert!(ingress.stream_complete());
 }

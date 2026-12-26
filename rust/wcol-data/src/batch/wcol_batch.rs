@@ -105,6 +105,13 @@ impl<'a> Entries<'a> {
         bytes.get(start..end)
     }
 
+    /// Byte entry `id`, where a caller has checked there is one: its `ends` not bounding it
+    /// within the bytes is a broken dictionary, not an empty text.
+    pub(crate) fn held_bytes(&self, id: usize) -> WcolResult<&'a [u8]> {
+        self.bytes(id)
+            .ok_or_else(|| format!("dictionary entry {id} lies outside its bytes").into())
+    }
+
     /// The entries at `ids`, in that order, as an owned copy.
     pub fn subset(&self, ids: &[u32]) -> WcolResult<DictEntries> {
         let count = self.len();
@@ -128,7 +135,7 @@ impl<'a> Entries<'a> {
                 let mut ends = Vec::with_capacity(ids.len());
                 let mut bytes = Vec::new();
                 for &id in ids {
-                    bytes.extend_from_slice(self.bytes(id as usize).unwrap_or_default());
+                    bytes.extend_from_slice(self.held_bytes(id as usize)?);
                     ends.push(u32::try_from(bytes.len()).map_err(|_| "dictionary too large")?);
                 }
                 DictEntries::Bytes {
@@ -582,5 +589,16 @@ mod tests {
         assert_eq!(column.entry(1), Err("dictionary id out of range"));
         // A NULL row's id may be any the scanner left.
         assert_eq!(column.entry(2), Ok(None));
+    }
+
+    #[test]
+    fn entries_whose_ends_pass_their_bytes_are_an_error_not_empty_text() {
+        let broken = DictEntries::Bytes {
+            ends: Arc::new(vec![1, 9]),
+            bytes: Arc::new(b"abc".to_vec()),
+        };
+        let error = broken.as_entries().subset(&[0, 1]).unwrap_err();
+        assert_eq!(error.class(), crate::error::ErrorClass::Bug);
+        assert_eq!(error.as_str(), "dictionary entry 1 lies outside its bytes");
     }
 }

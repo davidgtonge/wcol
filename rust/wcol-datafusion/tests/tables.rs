@@ -1,0 +1,284 @@
+//! WCOL's answers as DataFusion's tables, and the other way round.
+#![allow(
+    clippy::allow_attributes,
+    clippy::unwrap_used,
+    reason = "a test fails by a panic"
+)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use arrow_array::types::Int64Type;
+use arrow_array::{
+    cast::AsArray, ArrayRef, Date32Array, Float64Array, Int32Array, Int64Array, RecordBatch,
+    StringArray, StringViewArray,
+};
+use datafusion::datasource::MemTable;
+use datafusion::prelude::SessionContext;
+use datafusion_catalog::TableProvider;
+use datafusion_common::DataFusionError;
+use datafusion_expr::{col, lit};
+use futures::StreamExt;
+use wcol::query::{Limits, Table, Tables};
+use wcol::run_native::Threads;
+use wcol_data::error::{ErrorClass, WcolError};
+use wcol_datafusion::{arrow_table, WcolTable};
+
+const LIMITS: Limits = Limits {
+    scans: 2,
+    memory: 1 << 30,
+};
+
+fn wcol_table(tables: &Arc<Tables>, sql: &str) -> datafusion_common::Result<WcolTable> {
+    WcolTable::new(Arc::clone(tables), sql, LIMITS, Threads::new(2))
+}
+
+fn hits() -> Arc<Tables> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let hits = Table {
+        name: "hits".into(),
+        files: vec![root.join("data/hits_subset_500k.parquet")],
+        types: Vec::new(),
+        uncut: false,
+    };
+    Arc::new(Tables::open(vec![hits]).unwrap())
+}
+
+/// 1,000 rows of each type, every seventh value of a column NULL.
+fn rows() -> RecordBatch {
+    let every = |step: i64| (0..1_000).map(move |row| (row % 7 != step).then_some(row));
+    let texts = ["it's", "a%b", "", "né", "A", "a", "\"q\""];
+    let text = every(1).map(|row| row.map(|row| texts[row as usize % texts.len()]));
+    let int: Int32Array = every(2)
+        .map(|row| row.map(|row| row as i32 % 50 - 25))
+        .collect();
+    let long: Int64Array = every(3).map(|row| row.map(|row| row << 40)).collect();
+    let day: Date32Array = every(4)
+        .map(|row| row.map(|row| row as i32 * 40 - 9_000))
+        .collect();
+    let real: Float64Array = every(5)
+        .map(|row| row.map(|row| row as f64 / 8.0))
+        .collect();
+    RecordBatch::try_from_iter_with_nullable([
+        ("n", Arc::new(int) as ArrayRef, true),
+        ("Long", Arc::new(long), true),
+        ("s", Arc::new(text.collect::<StringArray>()), true),
+        ("day", Arc::new(day), true),
+        ("x", Arc::new(real), true),
+    ])
+    .unwrap()
+}
+
+/// `sql`'s rows as text, sorted.
+async fn answer(context: &SessionContext, sql: &str) -> Vec<String> {
+    let batches = context.sql(sql).await.unwrap().collect().await.unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        for row in 0..batch.num_rows() {
+            let row = batch.columns().iter().map(|column| {
+                let one = column.slice(row, 1);
+                datafusion_common::ScalarValue::try_from_array(&one, 0)
+                    .unwrap()
+                    .to_string()
+            });
+            rows.push(row.collect::<Vec<_>>().join("|"));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// What DataFusion asks of WCOL gives the rows it would find itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_answers_as_over_the_rows_themselves() {
+    let rows = rows();
+    let alone = SessionContext::new();
+    let itself = MemTable::try_new(rows.schema(), vec![vec![rows]]).unwrap();
+    alone.register_table("t", Arc::new(itself)).unwrap();
+
+    let given = alone
+        .table("t")
+        .await
+        .unwrap()
+        .execute_stream()
+        .await
+        .unwrap();
+    let tables = Tables::open(Vec::new()).unwrap();
+    let tables = tables
+        .with_arrow("mine", arrow_table(given).await.unwrap())
+        .unwrap();
+    let beside = SessionContext::new();
+    let table = wcol_table(&Arc::new(tables), "SELECT * FROM mine").unwrap();
+    beside.register_table("t", Arc::new(table)).unwrap();
+
+    let filters = [
+        "n > 3",
+        "3 >= n",
+        "n <> -25 AND s = 'it''s'",
+        "s <> 'a'",
+        "s > 'A' OR n IS NULL",
+        "s = ''",
+        "s LIKE 'a%'",
+        r"s LIKE 'a\%b'",
+        "s NOT LIKE '%''%'",
+        "s ILIKE 'a'",
+        "s IN ('né', '\"q\"') AND NOT n BETWEEN -5 AND 5",
+        "s NOT IN ('a', NULL)",
+        "\"Long\" >= 10995116277760",
+        "day < DATE '1970-01-01'",
+        "day BETWEEN DATE '1960-01-01' AND DATE '2000-02-29' AND x > 20",
+        "x IS NOT NULL AND NOT (n < 0 OR s IS NULL)",
+        "n + 1 = 5",
+        "n > 1000",
+    ];
+    let mut found = 0;
+    for filter in filters {
+        for sql in [
+            format!("SELECT * FROM t WHERE {filter}"),
+            format!("SELECT COUNT(*) FROM t WHERE {filter}"),
+            format!("SELECT s, SUM(x), MAX(\"Long\") FROM t WHERE {filter} GROUP BY s"),
+        ] {
+            let expected = answer(&alone, &sql).await;
+            found += expected.len();
+            assert_eq!(answer(&beside, &sql).await, expected, "{sql}");
+        }
+    }
+    assert!(found > 1_000, "{found}");
+    for sql in [
+        "SELECT COUNT(*) FROM t",
+        "SELECT x, n FROM t",
+        "SELECT a.n, b.s FROM t a JOIN t b ON a.\"Long\" = b.\"Long\" WHERE a.n = 7",
+        "SELECT COUNT(*) FROM (SELECT * FROM t LIMIT 13)",
+        "SELECT * FROM t ORDER BY \"Long\" DESC LIMIT 5",
+    ] {
+        assert_eq!(
+            answer(&beside, sql).await,
+            answer(&alone, sql).await,
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_asks_wcol_for_no_more_than_it_needs() {
+    let table = wcol_table(
+        &hits(),
+        "SELECT RegionID, COUNT(*) AS c FROM hits GROUP BY RegionID",
+    );
+    let table = table.unwrap();
+    let context = SessionContext::new();
+    let state = context.state();
+    let filters = [col("c").gt(lit(9_000_i64))];
+    let plan = table
+        .scan(&state, Some(&[1]), &filters, Some(3))
+        .await
+        .unwrap();
+    let plan = plan.downcast_ref::<datafusion::physical_plan::streaming::StreamingTableExec>();
+    assert_eq!(
+        format!("{:?}", plan.unwrap().partitions()[0]),
+        "Scan { asked: WCOL(SELECT \"c\" FROM (SELECT RegionID, COUNT(*) AS c FROM hits \
+         GROUP BY RegionID) AS t WHERE (\"c\" > 9000) LIMIT 3), schema: "
+            .to_string()
+            + &format!("{:?} }}", table.schema().project(&[1]).unwrap())
+    );
+
+    context.register_table("regions", Arc::new(table)).unwrap();
+    let most = answer(&context, "SELECT SUM(c), COUNT(*) FROM regions").await;
+    assert!(most[0].starts_with("500000|"), "{most:?}");
+}
+
+/// DataFusion's tables have no two columns of one name.
+#[tokio::test(flavor = "multi_thread")]
+async fn columns_of_one_name_are_told_apart() {
+    let sql = "SELECT RegionID, CounterID AS \"RegionID\" FROM hits ORDER BY WatchID LIMIT 9";
+    let context = SessionContext::new();
+    let table = wcol_table(&hits(), sql).unwrap();
+    context.register_table("t", Arc::new(table)).unwrap();
+    let sums = r#"SELECT SUM("RegionID_1"), SUM("RegionID") FROM t"#;
+    let sql = sql.replace(" AS \"RegionID\"", "");
+    let table = wcol_table(&hits(), &sql).unwrap();
+    context.register_table("plain", Arc::new(table)).unwrap();
+    let plain = r#"SELECT SUM("CounterID"), SUM("RegionID") FROM plain"#;
+    assert_eq!(answer(&context, sums).await, answer(&context, plain).await);
+}
+
+/// Text as DataFusion likes to hold it, joined to a file by WCOL.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_datafusion_gives_is_a_table_of_wcols() {
+    let context = SessionContext::new();
+    let names = StringViewArray::from(vec!["a region of some longer name", "other"]);
+    let regions = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![229, 2])) as ArrayRef),
+        ("name", Arc::new(names)),
+    ]);
+    context.register_batch("regions", regions.unwrap()).unwrap();
+    let given = context.sql("SELECT name, id FROM regions").await.unwrap();
+    let given = arrow_table(given.execute_stream().await.unwrap())
+        .await
+        .unwrap();
+    let tables = Arc::into_inner(hits())
+        .unwrap()
+        .with_arrow("regions", given)
+        .unwrap();
+    let sql = "SELECT name, COUNT(*) AS c FROM hits JOIN regions ON RegionID = id GROUP BY name";
+    let joined = wcol_table(&Arc::new(tables), sql).unwrap();
+    context.register_table("joined", Arc::new(joined)).unwrap();
+    let counted = answer(&context, "SELECT * FROM joined").await;
+    let alone = wcol_table(&hits(), "SELECT RegionID FROM hits").unwrap();
+    context.register_table("hits", Arc::new(alone)).unwrap();
+    let itself = r#"SELECT name, COUNT(*) FROM hits JOIN regions ON "RegionID" = id GROUP BY name"#;
+    assert_eq!(counted, answer(&context, itself).await);
+    assert_eq!(counted.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_that_fails_says_why() {
+    let class = |why: &DataFusionError| match why.find_root() {
+        DataFusionError::External(why) => why.downcast_ref::<WcolError>().map(WcolError::class),
+        _ => None,
+    };
+    let why = wcol_table(&hits(), "SELECT nothing FROM hits").unwrap_err();
+    assert_eq!(class(&why), Some(ErrorClass::BadInput), "{why}");
+
+    let past = RecordBatch::try_from_iter([(
+        "u",
+        Arc::new(arrow_array::UInt64Array::from(vec![1, u64::MAX])) as ArrayRef,
+    )]);
+    let context = SessionContext::new();
+    let given = context.read_batch(past.unwrap()).unwrap();
+    let given = arrow_table(given.execute_stream().await.unwrap())
+        .await
+        .unwrap();
+    let tables = Tables::open(Vec::new())
+        .unwrap()
+        .with_arrow("mine", given)
+        .unwrap();
+    let table = wcol_table(&Arc::new(tables), "SELECT u FROM mine").unwrap();
+    let failed = context.read_table(Arc::new(table)).unwrap().collect().await;
+    let why = failed.unwrap_err().to_string();
+    assert!(why.contains("past 64 signed bits"), "{why}");
+}
+
+/// A stream dropped early ends its query, which would else run for long.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_stream_stops_its_query() {
+    let tables = hits();
+    let table = wcol_table(&tables, "SELECT WatchID, URL, Title FROM hits").unwrap();
+    let context = SessionContext::new();
+    let read = context.read_table(Arc::new(table)).unwrap();
+    let mut stream = read.execute_stream().await.unwrap();
+    let first = stream.next().await.unwrap().unwrap();
+    assert!(first.column(0).as_primitive::<Int64Type>().len() < 500_000);
+    drop(stream);
+    drop(context);
+    // The query holds the tables until it has ended.
+    let since = Instant::now();
+    while Arc::strong_count(&tables) > 1 {
+        assert!(
+            since.elapsed() < Duration::from_secs(20),
+            "the query still runs"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}

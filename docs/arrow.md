@@ -98,7 +98,8 @@ However you ask:
 - **An error** is the answer's last item. `wcol-arrow` gives an `ArrowError::ExternalError` that
   holds WCOL's own `WcolError`, and the C stream its message.
 
-Python has [a package](python.md) of its own.
+Python has [a package](python.md) of its own, and a program that uses DataFusion
+[a crate](datafusion.md).
 
 ## Query your own record batches
 

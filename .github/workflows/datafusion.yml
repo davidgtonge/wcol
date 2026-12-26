@@ -1,0 +1,37 @@
+name: DataFusion
+
+# `rust/wcol-datafusion`, a workspace of its own that takes minutes to build: only for a change to it
+# or to what it is built on.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - .github/workflows/datafusion.yml
+      - rust/wcol-datafusion/**
+      - rust/wcol-arrow/**
+      - rust/wcol/src/answer.rs
+      - rust/wcol/src/arrow_c.rs
+      - rust/wcol/src/arrow_c/**
+      - rust/wcol/src/query.rs
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: datafusion-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  datafusion:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust/wcol-datafusion
+      # Its rust-toolchain.toml pins the version; rustup installs it on first use.
+      - name: Lint and tests
+        run: npm run test:datafusion

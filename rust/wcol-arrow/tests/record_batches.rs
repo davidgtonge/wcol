@@ -1,8 +1,8 @@
-//! [`Query::record_batches`]: an answer's record batches are its JSON, value for value, over the
+//! [`record_batches`]: an answer's record batches are its JSON, value for value, over the
 //! feature matrix's queries, those over DuckDB's files, and some over a CSV file; and how an answer
 //! ends early.
 
-#[path = "../common/temp.rs"]
+#[path = "../../wcol/tests/common/temp.rs"]
 mod temp;
 
 use std::path::{Path, PathBuf};
@@ -18,14 +18,14 @@ use arrow_array::{Array, RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, DataType, SchemaRef, TimeUnit as ArrowUnit};
 use serde_json::{json, Value};
 use temp::TempPath;
-use wcol::arrow::RecordBatches;
 use wcol::query::{Limits, Query, Table, Tables};
+use wcol::{Executor, Threads};
+use wcol_arrow::{record_batches, RecordBatches};
 use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::Entry;
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::tasks::finalise::json::write_value;
-use wcol_host::run_native::{Executor, Threads};
 
 const HITS: &str = "data/hits_subset_500k.parquet";
 const DUCKDB: &str = "tests/fixtures/duckdb";
@@ -66,7 +66,7 @@ fn root() -> PathBuf {
 }
 
 fn batches(query: Query) -> WcolResult<RecordBatches> {
-    query.record_batches(Threads::new(1), Arc::default())
+    record_batches(query, Threads::new(1), Arc::default())
 }
 
 /// The failure an answer's last item has.
@@ -381,19 +381,71 @@ fn text_that_is_not_utf8_is_refused_by_its_columns_name() {
     );
 }
 
-/// Arrow's C stream interface gives the same schema and rows.
+/// `query`'s answer through [`Query::arrow_stream`], read by Arrow's own reader of C streams.
+fn streamed(query: Query) -> RecordBatchStreamReader {
+    let mut stream = query.arrow_stream(Threads::new(1), Arc::default()).unwrap();
+    // SAFETY: both are the interface's `ArrowArrayStream`, and this one is live.
+    unsafe { RecordBatchStreamReader::from_raw((&raw mut stream).cast()) }.unwrap()
+}
+
+/// Arrow's C stream interface gives the same schema and rows, whether WCOL makes the stream or
+/// the `arrow` crates do of its record batches.
 #[test]
 fn an_answer_goes_through_the_c_stream_interface() {
-    let (file, sql) = (
-        "tests/fixtures/features/types.parquet",
-        "SELECT id, ts, dec, uu FROM hits",
+    let blob = format!("{DUCKDB}/parquet-testing/blob.parquet");
+    for (file, sql) in [
+        (
+            "tests/fixtures/features/types.parquet",
+            "SELECT id, ts, dec, uu FROM hits",
+        ),
+        (
+            "tests/fixtures/types/duckdb_types.parquet",
+            "SELECT i, bo, ts, ts_ms, CAST(ts AS DATE) AS day, i / 2 AS half FROM t",
+        ),
+        (&blob, "SELECT * FROM t"),
+        (
+            HITS,
+            "SELECT URL, EventTime, RegionID FROM hits WHERE URL <> ''",
+        ),
+    ] {
+        let (schema, batches) = answer(open(file, sql).unwrap()).unwrap();
+        let theirs = self::batches(open(file, sql).unwrap()).unwrap();
+        let theirs = FFI_ArrowArrayStream::new(Box::new(theirs));
+        let theirs = RecordBatchStreamReader::try_new(theirs).unwrap();
+        for read in [streamed(open(file, sql).unwrap()), theirs] {
+            assert_eq!(read.schema(), schema, "{sql}");
+            assert_eq!(
+                read.collect::<Result<Vec<_>, _>>().unwrap(),
+                batches,
+                "{sql}"
+            );
+        }
+    }
+}
+
+/// A stream's reader is told why the query failed, and one that stops early leaves nothing.
+#[test]
+fn a_c_stream_ends_with_its_querys_error_or_early() {
+    let file = format!("{DUCKDB}/parquet-testing/invalid_utf8_dba.parquet");
+    let mut read = streamed(open(file, "SELECT * FROM t").unwrap());
+    let why = read.find_map(Result::err).unwrap().to_string();
+    assert!(
+        why.contains("column X1: it holds text that is not UTF-8"),
+        "{why}"
     );
-    let answered = batches(open(file, sql).unwrap()).unwrap();
-    let stream = FFI_ArrowArrayStream::new(Box::new(answered));
-    let read = RecordBatchStreamReader::try_new(stream).unwrap();
-    let (schema, batches) = answer(open(file, sql).unwrap()).unwrap();
-    assert_eq!(read.schema(), schema);
-    assert_eq!(read.collect::<Result<Vec<_>, _>>().unwrap(), batches);
+
+    let mut read = streamed(open(HITS, "SELECT URL FROM hits").unwrap());
+    let first = read.next().unwrap().unwrap();
+    drop(read);
+    // A batch outlives its stream.
+    assert!(first.num_rows() > 0 && first.column(0).to_data().validate_full().is_ok());
+
+    let unread = open(HITS, "SELECT URL FROM hits").unwrap();
+    drop(
+        unread
+            .arrow_stream(Threads::new(2), Arc::default())
+            .unwrap(),
+    );
 }
 
 #[test]
@@ -458,9 +510,7 @@ fn a_timed_wait_gives_what_an_untimed_one_does() {
 fn a_cancelled_query_ends_with_an_error() {
     let query = open(HITS, "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL").unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    let mut answer = query
-        .record_batches(Threads::new(2), Arc::clone(&stop))
-        .unwrap();
+    let mut answer = record_batches(query, Threads::new(2), Arc::clone(&stop)).unwrap();
     std::thread::spawn(move || stop.store(true, Ordering::Relaxed))
         .join()
         .unwrap();

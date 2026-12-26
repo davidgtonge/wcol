@@ -5,12 +5,14 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::stream_pool::{
     PoolPorts, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
+use wcol_exec::tasks::scan::held::HeldTable;
 use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{
     decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, HostAnswer, RunOutcome,
@@ -149,6 +151,15 @@ pub(super) struct Unopened<W> {
     pub(super) ins: Vec<In>,
     pub(super) spill: Spill,
     pub(super) sink: Option<W>,
+    pub(super) opening: Opening,
+}
+
+/// What a task's session opens with.
+pub(super) enum Opening {
+    /// Its program alone.
+    Program,
+    /// Its program, a scan of this table in memory.
+    HeldScan(Arc<dyn HeldTable>),
 }
 
 impl<W> Unopened<W> {
@@ -160,16 +171,19 @@ impl<W> Unopened<W> {
         let mut measured = Measured::default();
         let session = measured
             .heap(|| {
-                StreamPoolSession::open_graph(
-                    &self.program,
-                    PoolPorts {
-                        inputs: self.ports.inputs,
-                        outputs: self.ports.outputs,
-                        slots: self.slots,
-                    },
-                    BUDGET_SHARE,
-                    RUN_PARTS,
-                )
+                let ports = PoolPorts {
+                    inputs: self.ports.inputs,
+                    outputs: self.ports.outputs,
+                    slots: self.slots,
+                };
+                match &self.opening {
+                    Opening::HeldScan(table) => {
+                        StreamPoolSession::open_held_scan(&self.program, ports, Arc::clone(table))
+                    }
+                    Opening::Program => {
+                        StreamPoolSession::open_graph(&self.program, ports, BUDGET_SHARE, RUN_PARTS)
+                    }
+                }
             })
             .map_err(|error| NativeError::Open {
                 task: self.id,

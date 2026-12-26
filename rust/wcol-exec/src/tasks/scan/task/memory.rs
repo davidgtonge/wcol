@@ -11,6 +11,8 @@ use crate::program::types::ClaimUnit;
 use crate::tasks::output::{output_bytes, views_bytes};
 #[cfg(feature = "csv")]
 use crate::tasks::scan::csv::CsvScan;
+#[cfg(feature = "native")]
+use crate::tasks::scan::held::HeldScan;
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::tasks::scan::program::scanner::{scan_bytes, RowGroupAt};
 use crate::tasks::scan::program::{predicates_bytes, RowGroups, ScanInput, ScanProgram};
@@ -113,6 +115,8 @@ fn source_bytes(program: &ScanProgram) -> Result<usize, ScanTaskError> {
         ScanInput::Parquet(parquet) => parquet_bytes(program, parquet)?,
         #[cfg(feature = "csv")]
         ScanInput::Csv(csv) => CsvScan::bytes_for(csv, program.batch_rows as usize),
+        #[cfg(feature = "native")]
+        ScanInput::Held(held) => HeldScan::bytes_for(held, program.batch_rows as usize),
     };
     Ok(claims.saturating_add(read))
 }

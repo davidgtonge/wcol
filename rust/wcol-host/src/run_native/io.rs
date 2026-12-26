@@ -5,24 +5,53 @@
 
 use std::fs::File;
 use std::io::ErrorKind;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::tasks::scan::held::HeldTable;
 use wcol_exec::transport::spill::Grant;
 
 use super::spill::SpillIo;
 use crate::file_at::{read_exact_at, storage_failed};
 
-/// A file elsewhere than on this machine, which any thread reads by ranges. An I/O thread waits in
-/// the call.
+/// Bytes that any thread reads by ranges, such as a file elsewhere than on this machine. An I/O
+/// thread waits in the call.
 pub trait RangeRead: Send + Sync + std::fmt::Debug {
-    /// Fill `buf` with the file's bytes from `offset`; a range past its end is
-    /// [`ErrorClass::BadInput`].
+    /// Fill `buf` with the bytes from `offset`. A range past their end is
+    /// [`ErrorClass::BadInput`]: the input's footer names bytes it does not have.
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()>;
 }
 
-/// Where a source's reads come from. Each read is a byte range, read into the scan's own
-/// buffer, so no source is ever held whole.
+fn out_of_range(len: usize, offset: u64) -> WcolError {
+    let message = format!("read at {offset}+{len} is out of range");
+    WcolError::new(ErrorClass::BadInput, message)
+}
+
+impl RangeRead for File {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
+        let len = buf.len();
+        read_exact_at(self, buf, offset).map_err(|err| match err.kind() {
+            ErrorKind::UnexpectedEof => out_of_range(len, offset),
+            _ => storage_failed(format_args!("read at {offset}+{len}"), err),
+        })
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl RangeRead for &[u8] {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
+        let bytes = usize::try_from(offset)
+            .ok()
+            .and_then(|start| self.get(start..start.checked_add(buf.len())?))
+            .ok_or_else(|| out_of_range(buf.len(), offset))?;
+        buf.copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+/// What a scan reads. A read is a byte range, read into the scan's own buffer, so no source is
+/// ever held whole.
 #[derive(Clone, Copy, Debug)]
 pub enum Source<'a> {
     /// A file, read in place by any thread ([`file_at`](crate::file_at)).
@@ -32,35 +61,19 @@ pub enum Source<'a> {
     /// Bytes already in memory: a test fake for fixtures. Production callers read files.
     #[cfg(feature = "test-support")]
     Memory(&'a [u8]),
+    /// A table in memory, whose scans read its columns where they lie.
+    Held(&'a Arc<dyn HeldTable>),
 }
 
 impl Source<'_> {
-    /// Fill `buf` with the source's bytes from `offset`. A read past its end is the input's
-    /// fault: its footer names bytes it does not have.
-    pub(super) fn read_exact_at(self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
-        let len = buf.len();
-        let out_of_range = || {
-            let message = format!("read at {offset}+{len} is out of range");
-            WcolError::new(ErrorClass::BadInput, message)
-        };
+    /// Its bytes: `None` of a table in memory, which has none to read.
+    pub(super) fn bytes(&self) -> Option<&dyn RangeRead> {
         match self {
-            Source::File(file) => read_exact_at(file, buf, offset).map_err(|err| {
-                if err.kind() == ErrorKind::UnexpectedEof {
-                    out_of_range()
-                } else {
-                    storage_failed(format_args!("read at {offset}+{len}"), err)
-                }
-            }),
-            Source::Remote(file) => file.read_exact_at(buf, offset),
+            Self::File(file) => Some(*file),
+            Self::Remote(file) => Some(*file),
             #[cfg(feature = "test-support")]
-            Source::Memory(bytes) => {
-                let bytes = usize::try_from(offset)
-                    .ok()
-                    .and_then(|start| bytes.get(start..start.checked_add(len)?))
-                    .ok_or_else(out_of_range)?;
-                buf.copy_from_slice(bytes);
-                Ok(())
-            }
+            Self::Memory(bytes) => Some(bytes),
+            Self::Held(_) => None,
         }
     }
 }
@@ -128,8 +141,9 @@ fn read(sources: &[Source], read: Read) -> Completion {
         len,
         into,
     } = read;
-    let Some(&from) = sources.get(source) else {
-        return Completion::Failed(format!("read of source {source}, which the run lacks").into());
+    let Some(from) = sources.get(source).and_then(Source::bytes) else {
+        let why = format!("read of source {source}, of which the run has no bytes");
+        return Completion::Failed(why.into());
     };
     let mut buf = into;
     let read = match buf.get_mut(..len) {

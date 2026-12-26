@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use wcol::arrow::RecordBatches;
 use wcol::query::{Limits, Query, Table, Tables};
+use wcol::Threads;
+use wcol_arrow::{record_batches, RecordBatches};
 use wcol_host::alloc_track::{reset_peak, snapshot};
-use wcol_host::run_native::Threads;
 
 const MIB: usize = 1 << 20;
 const MEMORY: usize = 192 * MIB;
@@ -35,9 +35,7 @@ fn query(sql: &str, stop: &Arc<AtomicBool>) -> RecordBatches {
         sql: sql.into(),
         limits,
     };
-    query
-        .record_batches(Threads::new(4), Arc::clone(stop))
-        .unwrap()
+    record_batches(query, Threads::new(4), Arc::clone(stop)).unwrap()
 }
 
 /// This process's open files, and on Linux its threads.

@@ -52,9 +52,13 @@ mod wiring;
 
 use std::io::Write;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
+use wcol_exec::tasks::scan::program::ScanInput;
 use wcol_exec::transport::spill::RunParts;
-use wcol_plan::plan::execution_graph::{decode_task_program, ExecutionPlan, ExecutionTask, SlotId};
+use wcol_plan::plan::execution_graph::{
+    decode_task_program, ExecutionPlan, ExecutionTask, SlotId, TaskProgram,
+};
 
 use claims::Claims;
 pub use edge::{Item, Receiving, Ring, Sending};
@@ -69,7 +73,7 @@ use memory::Pool;
 pub use run::{Asked, BadTransition, Life, State};
 pub use single::Order;
 use spill::Spill;
-use task::{Slot, Unopened};
+use task::{Opening, Slot, Unopened};
 pub use threads::{Threads, IO_PLACES};
 use wiring::{slots, wire, TaskPorts, Wiring};
 
@@ -110,7 +114,7 @@ pub fn run_native<W: Write + Send>(
     sink: impl FnMut(u32) -> W,
 ) -> Result<NativeRun<W>, NativeError> {
     let executor = executor.into();
-    let prepared = prepare(exec, budget, executor, sink)?;
+    let prepared = prepare(exec, sources, budget, executor, sink)?;
     match executor {
         Executor::Single(order) => {
             let Prepared {
@@ -135,7 +139,7 @@ pub fn run_until_stopped<W: Write + Send>(
     stop: &AtomicBool,
     sink: impl FnMut(u32) -> W,
 ) -> Result<NativeRun<W>, NativeError> {
-    let prepared = prepare(exec, budget, Executor::Threads(threads), sink)?;
+    let prepared = prepare(exec, sources, budget, Executor::Threads(threads), sink)?;
     run_prepared(prepared, sources, threads, None, stop)
 }
 
@@ -205,6 +209,7 @@ pub enum Here {
 /// tasks. A task opens on the thread that first runs it ([`task::Unopened::session`]).
 fn prepare<W: Write>(
     exec: &ExecutionPlan,
+    sources: &[Source<'_>],
     budget: u64,
     executor: Executor,
     mut sink: impl FnMut(u32) -> W,
@@ -219,17 +224,20 @@ fn prepare<W: Write>(
         .zip(wiring.tasks)
         .zip(wiring.slots)
         .zip(programs)
-        .map(|(((task, ports), slots), program)| Unopened {
-            id: task.id,
-            program,
-            slots,
-            outs: Vec::new(),
-            ins: Vec::new(),
-            spill: Spill::default(),
-            sink: ports.sink.then(|| sink(task.id)),
-            ports,
+        .map(|(((task, ports), slots), program)| {
+            Ok(Unopened {
+                id: task.id,
+                program,
+                slots,
+                outs: Vec::new(),
+                ins: Vec::new(),
+                spill: Spill::default(),
+                sink: ports.sink.then(|| sink(task.id)),
+                ports,
+                opening: opening(task, sources)?,
+            })
         })
-        .collect();
+        .collect::<Result<_, NativeError>>()?;
     for wire in &wiring.wires {
         let (out, into) = edge::edge(wire.from, wire.output, wire.to, wire.input);
         unopened[wire.to].ins.push(into);
@@ -240,6 +248,25 @@ fn prepare<W: Write>(
         claims: Claims::new(tasks),
         pool,
     })
+}
+
+/// What `task` opens with: the table in memory it scans, if its program is of one.
+fn opening(task: &ExecutionTask, sources: &[Source<'_>]) -> Result<Opening, NativeError> {
+    let TaskProgram::Scan(scan) = &task.program else {
+        return Ok(Opening::Program);
+    };
+    let input = &scan.source.input;
+    let ScanInput::Held(_) = input else {
+        return Ok(Opening::Program);
+    };
+    let source = input.source().and_then(|at| sources.get(usize::from(at)));
+    match source {
+        Some(Source::Held(table)) => Ok(Opening::HeldScan(Arc::clone(table))),
+        _ => Err(NativeError::Graph(format!(
+            "task {} scans a table in memory that the run lacks",
+            task.id
+        ))),
+    }
 }
 
 /// A task alone in this process, each of its edges crossing to another: the container reducer
@@ -318,6 +345,7 @@ pub fn alone(
         ins,
         spill: Spill::default(),
         sink: None,
+        opening: Opening::Program,
     };
     let prepared = Prepared {
         tasks: vec![Slot::Unopened(unopened)],

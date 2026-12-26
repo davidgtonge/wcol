@@ -209,6 +209,7 @@ fn unopenable() -> Vec<Slot<Vec<u8>>> {
         ins: Vec::new(),
         spill: Spill::default(),
         sink: None,
+        opening: Opening::Program,
     };
     vec![Slot::Unopened(producer), parked(consumer)]
 }
@@ -294,15 +295,14 @@ fn a_file_reads_as_its_bytes_in_memory() {
     std::fs::remove_file(&path).unwrap();
     for source in [Source::File(&file), Source::Memory(&bytes)] {
         let mut buf = [0u8; 300];
-        source.read_exact_at(&mut buf, 9_000).unwrap();
+        let read = source.bytes().unwrap();
+        read.read_exact_at(&mut buf, 9_000).unwrap();
         assert_eq!(buf, bytes[9_000..9_300], "{source:?}");
-        let past = source.read_exact_at(&mut buf, 9_800).unwrap_err();
+        let past = read.read_exact_at(&mut buf, 9_800).unwrap_err();
         assert!(past.as_str().contains("out of range"), "{source:?}: {past}");
         assert_eq!(past.class(), ErrorClass::BadInput);
     }
-    let failed = Source::File(&unreadable)
-        .read_exact_at(&mut [0], 0)
-        .unwrap_err();
+    let failed = unreadable.read_exact_at(&mut [0], 0).unwrap_err();
     assert_eq!(failed.class(), ErrorClass::Retryable, "{failed}");
 }
 

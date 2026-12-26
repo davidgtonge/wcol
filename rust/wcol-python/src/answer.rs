@@ -8,7 +8,7 @@ use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, SchemaRef};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyList};
-use wcol::arrow::RecordBatches;
+use wcol_arrow::RecordBatches;
 
 use crate::connection::Turn;
 use crate::failure::Failure;

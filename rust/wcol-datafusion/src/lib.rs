@@ -73,13 +73,14 @@ impl WcolTable {
             limits,
             threads,
         };
+        // Ended by a semicolon, SQL that has one already, before a comment, is refused: no query
+        // can be put around it.
+        let ended = Asked {
+            sql: format!("{}\n;", asked.sql),
+            ..asked.clone()
+        };
         // An answer's columns are known before its rows are made, and dropped it makes no more.
-        let schema = RecordBatchReader::schema(&asked.answer(Arc::default())?);
-        if asked.sql.contains(';') {
-            // In a constant, or before a comment, around which no query can be put.
-            let part = asked.part("1 AS n", &[], Some(0)).answer(Arc::default());
-            part.map_err(|why| why.context("a WCOL query with something after its `;`"))?;
-        }
+        let schema = RecordBatchReader::schema(&ended.answer(Arc::default())?);
         let mut names = HashSet::new();
         for field in schema.fields() {
             if !names.insert(field.name().to_lowercase()) {
@@ -159,9 +160,10 @@ impl TableProvider for WcolTable {
             None => Arc::clone(&self.schema),
         };
         let whole = schema == self.schema && filters.is_empty() && limit.is_none();
+        // DataFusion filters again, and may drop more than WCOL does: the first rows here need not
+        // be the first there.
+        let limit = limit.filter(|_| filters.is_empty());
         let filters = filter::each(filters, &self.schema);
-        // The first rows of all are not the first of those that a filter keeps.
-        let limit = limit.filter(|_| filters.iter().all(Option::is_some));
         let filters: Vec<String> = filters.into_iter().flatten().collect();
         let scan = Scan {
             asked: match whole {

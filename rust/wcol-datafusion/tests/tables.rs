@@ -169,19 +169,21 @@ async fn a_scan_asks_wcol_for_no_more_than_it_needs() {
     let table = table.unwrap();
     let context = SessionContext::new();
     let state = context.state();
-    let filters = [col("c").gt(lit(9_000_i64))];
-    let plan = table
-        .scan(&state, Some(&[1]), &filters, Some(3))
-        .await
-        .unwrap();
-    let plan = plan.downcast_ref::<datafusion::physical_plan::streaming::StreamingTableExec>();
-    assert_eq!(
-        format!("{:?}", plan.unwrap().partitions()[0]),
-        "Scan { asked: WCOL(SELECT \"c\" FROM (SELECT RegionID, COUNT(*) AS c FROM hits \
-         GROUP BY RegionID\n) AS t WHERE (\"c\" > 9000) LIMIT 3), schema: "
-            .to_string()
-            + &format!("{:?} }}", table.schema().project(&[1]).unwrap())
-    );
+    let filter = [col("c").gt(lit(9_000_i64))];
+    // DataFusion filters again, so the first rows are its to choose if there is a filter.
+    for (filters, rest) in [(&filter[..], " WHERE (\"c\" > 9000)"), (&[], " LIMIT 3")] {
+        let plan = table.scan(&state, Some(&[1]), filters, Some(3));
+        let plan = plan.await.unwrap();
+        let plan = plan.downcast_ref::<datafusion::physical_plan::streaming::StreamingTableExec>();
+        assert_eq!(
+            format!("{:?}", plan.unwrap().partitions()[0]),
+            format!(
+                "Scan {{ asked: WCOL(SELECT \"c\" FROM (SELECT RegionID, COUNT(*) AS c FROM hits \
+                 GROUP BY RegionID\n) AS t{rest}), schema: {:?} }}",
+                table.schema().project(&[1]).unwrap()
+            )
+        );
+    }
 
     let plan = table.scan(&state, None, &[], None).await.unwrap();
     let plan = plan.downcast_ref::<datafusion::physical_plan::streaming::StreamingTableExec>();
@@ -331,8 +333,20 @@ async fn sql_may_end_in_a_semicolon_or_a_comment() {
     for (at, one) in answers.iter().enumerate() {
         assert_eq!(one, &answers[at % 3], "{at}");
     }
-    let why = wcol_table(&hits(), &format!("{sql}; -- all")).unwrap_err();
-    assert!(why.to_string().contains("after its `;`"), "{why}");
+    let within = "SELECT COUNT(*) AS n FROM hits WHERE URL <> ';' -- a; b";
+    let context = SessionContext::new();
+    let table = wcol_table(&hits(), within).unwrap();
+    context.register_table("t", Arc::new(table)).unwrap();
+    assert_eq!(
+        answer(&context, "SELECT n FROM t WHERE n > 5").await,
+        ["500000"]
+    );
+    for after in ["; -- all", "; /* all */", "; SELECT 1 AS a"] {
+        assert!(
+            wcol_table(&hits(), &format!("{sql}{after}")).is_err(),
+            "{after}"
+        );
+    }
 }
 
 /// Filters that WCOL's parser would refuse are DataFusion's to apply.

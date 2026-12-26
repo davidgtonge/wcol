@@ -10,10 +10,13 @@ on:
       - rust/wcol-datafusion/**
       - rust/wcol-arrow/**
       - rust/wcol/**
+      - rust/wcol-aggregate/**
       - rust/wcol-data/**
       - rust/wcol-exec/**
       - rust/wcol-host/**
+      - rust/wcol-parquet/**
       - rust/wcol-plan/**
+      - rust/wcol-predicate/**
       - rust/Cargo.toml
   pull_request:
     paths: *paths

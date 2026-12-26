@@ -1,8 +1,50 @@
 use super::update::widest;
 use super::*;
-use crate::agg::{self, merge_row, row_words, write_at, AggError, Input, IntRows, State};
+use crate::agg::{self, merge_row, row_words, AggError, Input, IntRows, State};
 use crate::arena::Arena;
-use crate::testutil::{runs_of, Rng, NO_GROUP};
+use crate::testutil::{runs_of, write_at, Rng, NO_GROUP};
+
+impl Layout {
+    /// `row`'s states at `widths`, in the first [`Layout::state_len`] bytes of `out`; false
+    /// when a value does not fit its column's width. What [`Columns::gather`] writes of a
+    /// group, a column at a time.
+    pub(crate) fn put_state(&self, widths: &[u8], row: &[u64], out: &mut [u8]) -> bool {
+        let mut at = 0;
+        for ((&op, &w), &word) in self.ops.iter().zip(widths).zip(&self.feeds) {
+            let w = usize::from(w);
+            let into = &mut out[at..at + w];
+            at += w;
+            let value = match op {
+                Op::Words(_) => {
+                    for (into, word) in into.chunks_exact_mut(8).zip(&row[word..]) {
+                        into.copy_from_slice(&word.to_le_bytes());
+                    }
+                    continue;
+                }
+                Op::Count => i128::from(row[word]),
+                // A value column's word is its aggregate's count's: none counted, none seen.
+                _ if row[word] == 0 => 0,
+                _ => agg::int_at(&row[word..]),
+            };
+            if width_of(op, value).is_none_or(|need| need > w) {
+                return false;
+            }
+            into.copy_from_slice(&value.to_le_bytes()[..w]);
+        }
+        true
+    }
+
+    /// The states `bytes` holds at `widths`, into `row` as a row holds them: one group's
+    /// columns, each read as [`Layout::get_column`] reads a block's.
+    pub(crate) fn get_state(&self, widths: &[u8], bytes: &[u8], row: &mut [u64]) {
+        let mut at = 0;
+        for (c, &w) in widths.iter().enumerate() {
+            let w = usize::from(w);
+            self.get_column(c, w, &bytes[at..at + w], row, row.len());
+            at += w;
+        }
+    }
+}
 
 impl Columns {
     /// Test-only: columns of `layout` at their widest holding `rows`, rows of `rw` words, as

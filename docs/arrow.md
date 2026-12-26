@@ -24,7 +24,7 @@ use std::sync::{atomic::AtomicBool, Arc};
 
 use arrow_array::RecordBatchReader;
 use wcol::query::{Limits, Query, Table, Tables};
-use wcol::run_native::Threads;
+use wcol_host::run_native::Threads;
 
 let table = Table {
     name: "hits".into(),

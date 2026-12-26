@@ -33,6 +33,8 @@ export type GraphJobEnv = GraphTaskEnv & {
   WCOL_MAX_ACTIVE_SCANS?: string;
   WCOL_JSON_MAX_BYTES?: string;
   WCOL_DISPATCH_TRACE?: string;
+  /** `1` lets a request fail a task of its own first attempt (`failFirstAttemptTaskId`). Tests only: never set in production. */
+  WCOL_FAULT_INJECTION?: string;
   /** An attempt no task has beaten for this long is stalled (`renewal.ts`). Default 90s. */
   WCOL_STALL_MS?: string;
 };

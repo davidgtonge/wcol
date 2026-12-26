@@ -220,6 +220,19 @@ describe("job submission", () => {
     ["reducerInstance", "standard1"],
     ["failFirstAttemptTaskId", 2],
   ];
+  it("refuses a request to fail a task unless the deployment allows fault injection", async () => {
+    const refused = await coordinator({}).fetch(countJob("injected", { failFirstAttemptTaskId: "n2" }));
+    assert.equal(refused.status, 400);
+    assert.deepEqual(await refused.json(), {
+      error: "failFirstAttemptTaskId is for tests: this deployment does not set WCOL_FAULT_INJECTION",
+      errorClass: "bad_input",
+    });
+    const limits = (env: { WCOL_FAULT_INJECTION?: string }) => parseJobRequest(JSON.stringify({ jobId: "j", failFirstAttemptTaskId: "n2" }), jobLimits(env));
+    assert.equal(limits({ WCOL_FAULT_INJECTION: "0" }).kind, "invalid");
+    const allowed = limits({ WCOL_FAULT_INJECTION: "1" });
+    assert.equal(allowed.kind === "ok" ? allowed.request.failTaskId : undefined, 2);
+  });
+
   for (const [field, value] of mistyped) {
     it(`refuses ${field}: ${JSON.stringify(value)} as bad input, naming the field`, async () => {
       const response = await coordinator({}).fetch(countJob("mistyped", { [field]: value }));

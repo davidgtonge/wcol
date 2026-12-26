@@ -2,8 +2,7 @@ name: CodeQL
 
 # GitHub's code scanning, over each language in the repository, for a release's tag:
 #   gh workflow run codeql.yml
-# Not for every pull request: it took a third of the runners, and what it finds does not change
-# from one commit to the next the way a test's answer does. Its findings are under the
+# Not for every pull request: it took a third of the runners. Its findings are under the
 # repository's Security tab.
 on:
   push:

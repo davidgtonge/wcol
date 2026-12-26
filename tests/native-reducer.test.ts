@@ -99,10 +99,10 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
     let port = 20_000 + Math.floor(Math.random() * 20_000);
 
     const reducers: GraphRemote = {
-      prepareTask: async (task, expectedScans, output) => {
+      prepareTask: async (task, inputs, output) => {
         const { base, child } = await startReducer(port++, path.join(spillRoot, String(task.taskId)));
         children.push(child);
-        const started = await fetch(`${base}/start?inputs=${expectedScans}`, { method: "POST", body: task.program as Uint8Array<ArrayBuffer> });
+        const started = await fetch(`${base}/start?inputs=${inputs}`, { method: "POST", body: task.program as Uint8Array<ArrayBuffer> });
         assert.equal(started.status, 200, await started.text());
         if (output.kind !== "stream") throw new Error("a native reducer streams to the finalizer");
         output.attach(checkedOutput(base, statuses));
@@ -121,7 +121,7 @@ describe("native hash reducers", { skip: (!fs.existsSync(reducerBin) && "build w
           },
           completeInput: absent,
           seal: async () => {
-            for (let scan = 0; scan < expectedScans; scan++) await absent(scan);
+            for (let scan = 0; scan < inputs; scan++) await absent(scan);
             return null;
           },
           abort: async () => {

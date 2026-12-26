@@ -3,7 +3,7 @@
 use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType, TimeUnit};
 use wcol_data::error::{WcolError, WcolResult};
 
-use super::codec::{read_u8, LogicalWireError};
+use super::codec::{read_u32, read_u64, read_u8, LogicalWireError};
 
 /// The first byte of every task program.
 pub const PROGRAM_TAG: u8 = 0xFF;
@@ -21,31 +21,32 @@ pub const OP_SCAN: u8 = 19;
 /// through a scan's output stage out.
 pub const OP_JOIN: u8 = 21;
 
+/// A program's envelope, read front to back: its bytes are read by [`codec`](super::codec)'s
+/// readers, as a program's body is, and what is left is the body's. A read past the end is a
+/// truncated plan.
 pub struct PlanCursor<'a> {
-    bytes: &'a [u8],
-    at: usize,
+    rest: &'a [u8],
+}
+
+fn truncated() -> WcolError {
+    WcolError::from("truncated plan")
 }
 
 impl<'a> PlanCursor<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, at: 0 }
+        Self { rest: bytes }
     }
 
     pub fn u8(&mut self) -> WcolResult<u8> {
-        let b = *self
-            .bytes
-            .get(self.at)
-            .ok_or_else(|| WcolError::from("truncated plan"))?;
-        self.at += 1;
-        Ok(b)
+        read_u8(&mut self.rest).map_err(|_| truncated())
     }
 
     pub fn u32(&mut self) -> WcolResult<u32> {
-        Ok(u32::from_le_bytes(self.array()?))
+        read_u32(&mut self.rest).map_err(|_| truncated())
     }
 
     pub fn u64(&mut self) -> WcolResult<u64> {
-        Ok(u64::from_le_bytes(self.array()?))
+        read_u64(&mut self.rest).map_err(|_| truncated())
     }
 
     pub fn i64(&mut self) -> WcolResult<i64> {
@@ -57,52 +58,26 @@ impl<'a> PlanCursor<'a> {
     }
 
     pub fn array<const N: usize>(&mut self) -> WcolResult<[u8; N]> {
-        let end = self
-            .at
-            .checked_add(N)
-            .ok_or_else(|| WcolError::from("truncated plan"))?;
-        let slice = self
-            .bytes
-            .get(self.at..end)
-            .ok_or_else(|| WcolError::from("truncated plan"))?;
         let mut out = [0u8; N];
-        out.copy_from_slice(slice);
-        self.at = end;
+        out.copy_from_slice(self.bytes(N)?);
         Ok(out)
     }
 
     pub fn bytes(&mut self, len: usize) -> WcolResult<&'a [u8]> {
-        let end = self
-            .at
-            .checked_add(len)
-            .ok_or_else(|| WcolError::from("truncated plan"))?;
-        let slice = self
-            .bytes
-            .get(self.at..end)
-            .ok_or_else(|| WcolError::from("truncated plan"))?;
-        self.at = end;
-        Ok(slice)
-    }
-
-    pub fn str(&mut self) -> WcolResult<&'a str> {
-        let len = self.u32()? as usize;
-        std::str::from_utf8(self.bytes(len)?).map_err(|_| WcolError::from("sql is not utf-8"))
+        let (bytes, rest) = self.rest.split_at_checked(len).ok_or_else(truncated)?;
+        self.rest = rest;
+        Ok(bytes)
     }
 
     pub fn optional_u8(&mut self) -> WcolResult<Option<u8>> {
-        if self.at >= self.bytes.len() {
+        if self.exhausted() {
             return Ok(None);
         }
         Ok(Some(self.u8()?))
     }
 
-    /// The bytes not yet read.
-    pub fn rest(&self) -> &'a [u8] {
-        &self.bytes[self.at..]
-    }
-
     pub fn exhausted(&self) -> bool {
-        self.at >= self.bytes.len()
+        self.rest.is_empty()
     }
 
     /// A `u32` count, then that many items. Every item is at least one byte, so a count
@@ -112,21 +87,18 @@ impl<'a> PlanCursor<'a> {
         mut item: impl FnMut(&mut Self) -> WcolResult<T>,
     ) -> WcolResult<Vec<T>> {
         let count = self.u32()? as usize;
-        if count > self.bytes.len().saturating_sub(self.at) {
-            return Err(WcolError::from("truncated plan"));
+        if count > self.rest.len() {
+            return Err(truncated());
         }
         crate::program::codec::exact(count, || item(self))
     }
 
     /// A logical type as [`encode_logical`] writes it.
     pub fn logical(&mut self) -> WcolResult<Logical> {
-        let mut rest = self.rest();
-        let logical = read_logical(&mut rest);
-        self.at = self.bytes.len() - rest.len();
-        logical.map_err(|err| match err {
+        read_logical(&mut self.rest).map_err(|err| match err {
             LogicalWireError::Invalid(why) => why.into(),
             // It reads bytes and checks them, so its only other failure is their end.
-            _ => "truncated plan".into(),
+            _ => truncated(),
         })
     }
 

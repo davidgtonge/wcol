@@ -12,10 +12,12 @@ const rest = () => {
 /** @type {NodeJS.Timeout | undefined} */
 let resting;
 
+/** @import { Answered, Event } from './native.js' */
+
 /**
  * What a query has said and its reader has not read yet, how to wake a reader that waits, and
  * what to call once the query has said its last.
- * @typedef {{ events: any[][], wake?: () => void, end: () => void }} Inbox
+ * @typedef {{ events: Event[], wake?: () => void, end: () => void }} Inbox
  */
 
 /**
@@ -23,7 +25,7 @@ let resting;
  * the add-on holds it, and one that could reach the query would keep a forgotten one alive.
  * @param {Inbox} inbox
  */
-const into = (inbox) => (/** @type {any[]} */ ...event) => {
+const into = (inbox) => (/** @type {Event} */ ...event) => {
   inbox.events.push(event);
   inbox.wake?.();
   inbox.wake = undefined;
@@ -69,6 +71,7 @@ export class Connection {
    * most two batches ahead, and stops when its reader does.
    * @param {object} request
    * @param {AbortSignal | undefined} signal
+   * @returns {AsyncGenerator<Answered, void, void>}
    */
   async *events(request, signal) {
     signal?.throwIfAborted();
@@ -97,7 +100,8 @@ export class Connection {
             inbox.wake = wake;
           });
         }
-        const event = /** @type {any[]} */ (inbox.events.shift());
+        const event = inbox.events.shift();
+        if (event === undefined) throw new WcolError('WCOL_BUG', 'a reader woke for no event');
         switch (event[0]) {
           case 'ended':
             return;
@@ -111,7 +115,8 @@ export class Connection {
             yield event;
             break;
           default:
-            throw new WcolError('WCOL_BUG', event[0]);
+            // The one place that asks what the add-on said: past it an event is what its type says.
+            throw new WcolError('WCOL_BUG', String(/** @type {unknown[]} */ (event)[0]));
         }
       }
     } finally {

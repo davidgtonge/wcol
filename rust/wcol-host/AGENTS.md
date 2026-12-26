@@ -22,7 +22,7 @@ The native host is the imperative shell that runs one planned graph in this proc
 
 ## Speed
 
-The task loop (`run_native/task.rs`), the edges (`edge.rs`) and the I/O path (`io.rs`, `spill.rs`, `file_at.rs`) run for every frame and every read. The host copies no frame byte: buffers move. Add no allocation, lock or dynamic dispatch there, and put the `bench` label on any change to them so that the speed gate runs.
+The task loop (`run_native/task.rs`), the edges (`edge.rs`) and the I/O path (`io.rs`, `spill.rs`, `file_at.rs`) run for every frame and every read. The host copies no frame byte: buffers move. Add no allocation, lock or dynamic dispatch there. CI's speed gate counts instructions on every pull request that touches native code, and a change here must leave it flat.
 
 `unsafe` is for the OS and the allocator, each use allowed where it is, with its reason.
 

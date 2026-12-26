@@ -310,6 +310,17 @@ async function planReducers(
   return { prepared: reducers.runtime === "container" ? await planFor(reducers) : nodePlan, reducers };
 }
 
+/** What an idempotency key holds: the job it started, and the request that started it. */
+type IdempotencyRow = { jobId: string; fingerprint: string };
+
+/** Storage boundary: a key's row, or undefined where the key is free. */
+function readIdempotencyRow(value: unknown): IdempotencyRow | undefined {
+  if (value == null) return undefined;
+  const { jobId, fingerprint } = value as Partial<IdempotencyRow>;
+  if (typeof jobId !== "string" || typeof fingerprint !== "string") throw new WcolError("bug", "idempotency row is invalid");
+  return { jobId, fingerprint };
+}
+
 /** `POST /jobs`: validate, plan, persist a recoverable job, run it, and answer HTTP. */
 export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest): Promise<Response> {
   const { jobId } = request;
@@ -324,7 +335,7 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
   if (refused) return json({ error: refused, errorClass: "refused" }, httpStatusOf("refused"));
   const fingerprint = await sha256Hex(new TextEncoder().encode(request.body));
   if (sources.idempotencyKey) {
-    const existing = (await ctx.store.get(idempotencyKey(sources.idempotencyKey))) as { jobId: string; fingerprint: string } | undefined;
+    const existing = readIdempotencyRow(await ctx.store.get(idempotencyKey(sources.idempotencyKey)));
     if (existing) {
       if (existing.fingerprint !== fingerprint) return json({ error: "idempotency key was used with a different request" }, 409);
       const status = await graphJobStatus(ctx, existing.jobId);
@@ -371,22 +382,23 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     reducerReason: reducers.reason,
   };
   const key = sources.idempotencyKey;
-  const inserted = await ctx.transaction(async (txn) => {
-    if (key && (await txn.get(idempotencyKey(key)))) return false;
-    if (await txn.get(jobKey(jobId))) return false;
+  // The job that already holds this request's key or id, if one does: then nothing is written.
+  const heldBy = await ctx.transaction(async (txn): Promise<string | undefined> => {
+    const keyed = key ? readIdempotencyRow(await txn.get(idempotencyKey(key))) : undefined;
+    if (keyed) return keyed.jobId;
+    if (await txn.get(jobKey(jobId))) return jobId;
     await txn.put(jobKey(jobId), record);
-    if (key) await txn.put(idempotencyKey(key), { jobId, fingerprint });
+    if (key) await txn.put(idempotencyKey(key), { jobId, fingerprint } satisfies IdempotencyRow);
     for (const row of taskRows(jobId, prepared.graph, 1)) await txn.put(row.key, row.value);
     await txn.setAlarm?.(now + ALARM_MS);
-    return true;
+    return undefined;
   });
-  if (!inserted) {
-    const existingId = key ? ((await ctx.store.get(idempotencyKey(key))) as { jobId: string }).jobId : jobId;
-    const existing = readJobRecord(await ctx.store.get(jobKey(existingId)));
+  if (heldBy !== undefined) {
+    const existing = readJobRecord(await ctx.store.get(jobKey(heldBy)));
     if (existing?.requestFingerprint && existing.requestFingerprint !== fingerprint) {
       return json({ error: "job id was used with a different request" }, 409);
     }
-    const status = await graphJobStatus(ctx, existingId);
+    const status = await graphJobStatus(ctx, heldBy);
     return json({ ...status, idempotent: true });
   }
   // Descriptor + graph in R2 exist only for recovery. Write them beside the first attempt

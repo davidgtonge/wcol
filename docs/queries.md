@@ -206,7 +206,6 @@ WCOL refuses the SQL on the left. The SQL on the right gives the same answer.
 | `COUNT(*) FROM hits WHERE RegionID = '229'` | `COUNT(*) FROM hits WHERE RegionID = 229` |
 | `COUNT(DISTINCT (OS, UserAgent)) FROM hits` | `COUNT(*) FROM (SELECT DISTINCT OS, UserAgent FROM hits) AS pairs` |
 | `MEDIAN(Age), STDDEV(Age) FROM hits` | `MEDIAN(Age), (SELECT STDDEV(Age) FROM hits) FROM hits` |
-| `RegionID, COUNT(*) FROM hits GROUP BY ALL` | `RegionID, COUNT(*) FROM hits GROUP BY RegionID` |
 
 Some things have no other way to write them yet: `STRING_AGG`, `INTERVAL`, `PIVOT` and recursive queries.
 

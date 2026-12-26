@@ -30,7 +30,7 @@ Refused:
 - After a `FULL JOIN … USING (k)`, `k` alone and `SELECT *`. Write `COALESCE(a.k, b.k)`.
 - `NATURAL`, `ASOF`, `POSITIONAL` and `LATERAL` joins.
 - `t.*` under a name, as `t.* AS x`, in an expression or in an aggregate.
-- `VALUES`, `UNNEST`, `PIVOT`, `USING SAMPLE`, table functions, and a table's name in another case.
+- `VALUES`, `UNNEST`, `PIVOT`, `USING SAMPLE` and table functions.
 
 ## Set operations, `WITH` and nested queries
 
@@ -88,14 +88,14 @@ Refused:
 
 Runs:
 
-- Any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `COUNT(DISTINCT x)`, and, of numbers, `APPROX_COUNT_DISTINCT`. In the browser, `COUNT(DISTINCT x)` of one column a query.
+- Any number of `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` and `COUNT(DISTINCT x)`, and, of numbers, `APPROX_COUNT_DISTINCT`.
 - `STDDEV`, `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE`, `VAR_SAMP`, `VAR_POP`, `COVAR_SAMP`, `COVAR_POP` and `CORR` of numbers, computed in `DOUBLE`.
 - `MEDIAN(x)` and `QUANTILE_CONT(x, 0.9)` of numbers, and `QUANTILE_DISC(x, 0.9)` of any type but `BOOLEAN`. `PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY x)` and `PERCENTILE_DISC` are the same.
 - Each of these with a `FILTER (WHERE …)`.
 - `GROUP BY` and `ORDER BY` of columns, expressions, aliases and positions.
 - `GROUP BY ALL`: the keys are the `SELECT` items that hold no aggregate and read a column, as DuckDB takes them. A constant is no key, so `SELECT 'k' FROM t GROUP BY ALL` keeps every row. A column that `HAVING` or `ORDER BY` reads outside an aggregate must be one of the items; DuckDB groups by one `HAVING` reads too.
 - `ROLLUP`, `CUBE` and `GROUPING SETS` of at most 32 sets, and `GROUPING(k)`. WCOL reads the table once for each set.
-- `HAVING`, with or without `GROUP BY`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`.
+- `HAVING`, with or without `GROUP BY`, `SELECT DISTINCT`, `LIMIT` and `OFFSET`, or `OFFSET 10 ROWS FETCH FIRST 5 ROWS ONLY`.
 
 NULLs sort last, with `DESC` too, unless `NULLS FIRST` says otherwise. Rows that `ORDER BY` leaves tied come in any order.
 
@@ -122,9 +122,12 @@ A quantile counts each different value of a group. The groups go to disk where t
 Runs:
 
 - `+`, `-`, `*`, `/`, `%`, `ABS`, `SIGN`, `ROUND`, `FLOOR`, `CEIL`, `GREATEST`, `LEAST`.
-- `CASE WHEN`, `CASE x WHEN`, `IF`, `COALESCE`, `IFNULL`, `NULLIF`; casts of numbers to `INTEGER`, `BIGINT` and `DOUBLE`, and of integers to `VARCHAR`.
-- `LENGTH`, `LOWER`, `UPPER`, `TRIM`, `LTRIM`, `RTRIM`, `LEFT`, `RIGHT`, `SUBSTRING`, `REPLACE`, `REGEXP_REPLACE`, `STRPOS`, `CONCAT`, `CONCAT_WS`, `||`.
-- `EXTRACT`, `DATE_TRUNC`, `EPOCH`, `YEAR`, `MONTH` and the like, and `DATE_DIFF` in days, months, quarters or years ([Column types](#column-types)).
+- `SQRT`, `LN`, `LOG10`, `LOG`, `EXP`, `POWER` and `POW` of numbers, in `DOUBLE`. `LOG(x)` is of base 10 and `LOG(b, x)` of base `b`. Outside a function's domain the answer is NaN or an infinity, as DuckDB 2 gives it: `SQRT(-1)` is NaN, `LN(0)` is -infinity. The last digit of `LN`, `LOG10`, `LOG`, `EXP` and `POWER` follows the host's maths library, so in the browser and on Cloudflare it may differ from a native host's.
+- `CASE WHEN`, `CASE x WHEN`, `IF`, `COALESCE`, `IFNULL`, `NULLIF`; casts of numbers to `INTEGER`, `BIGINT` and `DOUBLE`, and of integers to `VARCHAR`; `TRY_CAST` of the same, NULL where `CAST` would fail for the range of its type.
+- `LENGTH`, `LOWER`, `UPPER`, `LEFT`, `RIGHT`, `SUBSTRING`, `REPLACE`, `REGEXP_REPLACE`, `STRPOS`, `SPLIT_PART`, `CONCAT`, `CONCAT_WS`, `||`. `SPLIT_PART`'s separator and part are written in the query.
+- `REGEXP_REPLACE(x, pattern, new, 'g')` replaces every match, and without `g` the first. Its other options are DuckDB's: `i`, `c`, `s`, `l` and the like.
+- `TRIM`, `LTRIM` and `RTRIM`, of spaces or of the characters named: `TRIM(x, '/.')` or `TRIM(LEADING '/' FROM x)`.
+- `EXTRACT`, `DATE_TRUNC`, `EPOCH`, `YEAR`, `MONTH` and the like, `DATE_DIFF` in days, months, quarters or years, and `DATE_SUB` ([Column types](#column-types)).
 - In conditions: comparisons, `BETWEEN`, `IN`, `IS NULL`, `AND`, `OR`, `NOT`, `LIKE`, `ILIKE`, `CONTAINS`, `STARTS_WITH`, `ENDS_WITH`, `REGEXP_MATCHES`, `~` and `SIMILAR TO`.
 
 Refused:
@@ -132,11 +135,11 @@ Refused:
 - `ROUND`, `FLOOR`, `CEIL`, `SIGN`, `%` and casts to an integer of a number such as `x * 0.35`, which DuckDB computes in decimal digits and WCOL in a double: the two may fall on either side of a tie. Write `CAST(x AS DOUBLE) * 0.35`.
 - `FLOOR`, `CEIL`, a cast to an integer or a text, and `ROUND` to fewer digits than it has, of a `DECIMAL` or its `SUM`. Cast it to `DOUBLE` first.
 - A text compared with a number, even in quotes: `id = '1'`.
-- Casts of a text to a number or of a float to a text, casts to `DECIMAL`, and `TRY_CAST`.
+- Casts of a text to a number or of a float to a text, and casts to `DECIMAL`, by `CAST` or `TRY_CAST`.
 - `CASE x WHEN` where `x` holds a subquery.
 - A comparison, `LIKE`, `TRUE` or `NULL` as a column of the answer: write `CASE WHEN a > b THEN 1 ELSE 0 END`.
-- `\b` and `\p` in a regular expression; the flags of `REGEXP_REPLACE`; `LIKE` of a column's pattern.
-- `IS DISTINCT FROM`, `* EXCLUDE`, `* REPLACE`, `COLUMNS`, `INTERVAL` and every other function, such as `SQRT`, `POWER`, `SPLIT_PART`, `REGEXP_EXTRACT`, `STRFTIME` and `HASH`.
+- `\b` and `\p` in a regular expression; `LIKE` of a column's pattern.
+- `IS DISTINCT FROM`, `* EXCLUDE`, `* REPLACE`, `COLUMNS`, an `INTERVAL` but [added to or taken from a date or time](#computing), and every other function, such as `REGEXP_EXTRACT` and `HASH`.
 
 ## Column types
 
@@ -160,6 +163,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - For a `TIMESTAMP` in UTC, the text may end in an offset (`Z`, `+01` or `-05:30`). Without one, it means UTC.
 - `DATE '2020-01-02'` and `CAST('2020-01-02' AS DATE)` are a `DATE`. A time in the text is left out.
 - `TIMESTAMP '2020-01-02 03:04:05'` and `CAST('…' AS TIMESTAMP)` compare with a `DATE`, or with a `TIMESTAMP` that is not in UTC. `TIMESTAMPTZ '…'` compares with one in UTC. None of them can be a column of the answer.
+- A `DATE` or `TIMESTAMP` moved by an [`INTERVAL`](#computing) compares as the `TIMESTAMP` it is: `d < DATE '2013-07-20' + INTERVAL 1 MONTH`.
 - Digits past a microsecond are dropped, as in DuckDB, except next to a column of nanoseconds.
 - A column of plain whole numbers next to `'2020-01-02'` is read as days since 1970.
 - A `DECIMAL` compares exactly: `dec = 1.155` on a `DECIMAL(4, 2)` matches no row, and `dec > 1.155` matches the rows above 1.15.
@@ -172,10 +176,15 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - `SUM` and `AVG` take numbers and `DECIMAL`. The `AVG` of a `DECIMAL` is a float.
 - Arithmetic of a `DECIMAL` is exact. `+`, `-` and `%` keep as many digits after the point as the side with more, and `*` as many as both together. Next to a float, or divided, it becomes a float. `ABS`, `SIGN`, `GREATEST`, `LEAST`, `CASE`, `COALESCE` and `NULLIF` take one too. The `DECIMAL` a subquery gives, as `(SELECT MAX(price) FROM t)`, is exact as well.
 - A `DECIMAL` computed for a row has at most 18 digits after its point and must fit in 64 bits, or the query fails. DuckDB has 38 digits and 128 bits. A `SUM` may be larger.
-- `EXTRACT` takes the `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, `DOW`, `ISODOW`, `DOY`, `HOUR`, `MINUTE` or `SECOND` of a `DATE` or `TIMESTAMP`, as a whole number. Weeks are those of ISO 8601. `EPOCH` is a float, in seconds.
-- `DATE_TRUNC` of a `DATE` or `TIMESTAMP`, from `'year'` to `'second'`, is a `TIMESTAMP`.
+- `EXTRACT` takes the `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, `DOW`, `ISODOW`, `DOY`, `HOUR`, `MINUTE`, `SECOND` or `MILLISECOND` of a `DATE` or `TIMESTAMP`, as a whole number. Weeks are those of ISO 8601. `EPOCH` is a float, in seconds.
+- `DATE_TRUNC` of a `DATE` or `TIMESTAMP`, from `'year'` to `'millisecond'`, is a `TIMESTAMP`.
+- `DATE_DIFF` counts the boundaries crossed, and `DATE_SUB` the whole units, from `'year'` to `'millisecond'`: from 23:00 to 01:00 is a day by the first and none by the second. Between two `TIMESTAMP`s in UTC with microseconds `DATE_SUB` is exact, and DuckDB's may differ.
 - `CAST(x AS DATE)` of a `TIMESTAMP` that is not in UTC is its day. A text column cannot be cast to a `DATE`.
-- Arithmetic, `LIKE` and other functions of a date, time or `UUID` are errors.
+- `INTERVAL '1 year'`, `INTERVAL '3' MONTH`, `INTERVAL 5 DAY` and `'1 day'::INTERVAL` can be added to or taken from a `DATE` or `TIMESTAMP`, a literal or a column, which gives a `TIMESTAMP`, as in DuckDB: in microseconds, or in nanoseconds of a `TIMESTAMP` in nanoseconds. An interval is one constant: whole numbers of `microsecond`, `millisecond`, `second`, `minute`, `hour`, `day`, `week`, `month`, `quarter`, `year`, `decade`, `century` or `millennium`, singular or plural. Months are added first, and a day past the end of the new month becomes its last day: `DATE '2020-01-31' + INTERVAL 1 MONTH` is `2020-02-29 00:00:00`. A result past the range of a `TIMESTAMP` fails the query.
+- Infinite dates and times are not supported: `TIMESTAMP 'infinity' - INTERVAL 1 DAY` gives a finite time, where DuckDB gives `infinity`.
+- A `TIMESTAMP` in UTC takes hours and shorter units only: DuckDB moves one by days and months in its time zone. A column, a result or a sum of intervals cannot itself be an `INTERVAL`.
+- `STRFTIME(x, format)` of a `DATE` or `TIMESTAMP` is DuckDB's text, of one format for every row: `%Y`, `%y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%b`, `%B`, `%a`, `%A`, `%j` and `%%`, and any other text as it stands. Other codes, an empty format and one that writes more than 256 bytes are refused. A fraction of a second is dropped. A `TIMESTAMP` in UTC is written in UTC, as `EXTRACT` reads it, which is DuckDB's answer with its `TimeZone` set to `UTC`.
+- Other arithmetic, `LIKE` and other functions of a date, time or `UUID` are errors.
 - A query in `FROM` or `WITH` may hold every type.
 - [Written to Parquet](transform.md), a `DATE` stays a `DATE` and a `TIMESTAMP` a `TIMESTAMP`, unless it was declared `TIMESTAMP_S`. `TIME`, `DECIMAL` and `UUID` cannot be written yet, and a [model](job-api.md#create-model) cannot be trained on them.
 
@@ -187,3 +196,51 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - Unsigned integers of 32 or 64 bits, unless the file's statistics show that all values are below 2³¹ or 2⁶³.
 
 A query that reads one fails before it starts, and names the column and its type. A column that the query does not read may be of any type.
+
+## Trino's and Athena's SQL
+
+A build with the Cargo feature `wcol-plan/trino` can read queries as Trino's SQL, which is Athena's too. It gives Trino's answer, or refuses. The `wcol` command, the packages and jobs are built without it and read DuckDB's.
+
+It is a part of what the lists above run. These mean what they do in Trino:
+
+| Trino | Here |
+|---|---|
+| `day_of_week`, `dow` | 1 to 7, Sunday 7 |
+| `day_of_month`, `day_of_year`, `doy`, `week_of_year` | the same, also in `EXTRACT` |
+| `to_unixtime(t)`, `date(t)`, `mod(a, b)`, `approx_distinct(x)` | the same |
+| `date_trunc` of a `DATE` | a `DATE` |
+| `date_diff` | whole units, as `DATE_SUB` counts, from `'millisecond'` to `'year'` |
+| `trim`, `ltrim`, `rtrim` | line breaks and tabs are stripped too |
+| `regexp_like(x, p)`, `regexp_count(x, p)` | the same |
+| `regexp_replace(x, p, '$1')` | every match, its groups named by `$` |
+| `regexp_extract(x, p, 1)` | the group, or NULL without a match |
+| `concat`, `greatest`, `least` with a NULL | NULL |
+| `CAST(2.5 AS BIGINT)` of a `DOUBLE` | 3: a tie goes away from zero |
+| a column without a name | `_col0`, by its place; every name in lower case |
+
+Refused, as the answer would differ or might:
+
+- `/` that may be of two integers, or by 0; `%` that may be by 0.
+- A comparison, `MIN`, `MAX`, `GREATEST` or `LEAST` of a `DOUBLE` column, for its `NaN`.
+- Arithmetic of a number with a point, such as `x * 0.35`, which Trino does in decimal digits. Write `x * 35e-2`.
+- `DECIMAL`, `REAL`, `BOOLEAN`, `TIME` and `UUID` columns, and a `TIMESTAMP` in UTC or of nanoseconds.
+- `CAST(x AS TIMESTAMP)`, which rounds to milliseconds there, but of a text of at most three digits after the second.
+- A regular expression but of characters, `.`, `^`, a `$` at the end, sets such as `[a-z0-9]`, groups, `|`, repeats, and `(?i)` at the start. So `\d`, `\w` and `\s`, which by its source take digits, letters and spaces past ASCII in Trino, `\b`, `\p`, `(?s)`, lookaheads, `\1` and `a*+` are refused, and a repeat of what may be empty, as `(a*)+`.
+- `regexp_replace` and `regexp_count` of a pattern that may match nothing, as `x*`, and `regexp_extract` of a group that a match may leave out, as in `(a)?b`.
+- `regexp_split`, `regexp_extract_all` and `regexp_position`.
+- `GROUP BY ALL`, medians, quantiles, `STDDEV` and its kin, `ROLLUP`, `CUBE`, `GROUPING SETS`, `JOIN … USING` and `t.*`.
+- An alias that is also another column's name, or another alias.
+
+The answer still differs from Trino's in these:
+
+- `upper('ß')` is `ẞ`. In Trino it stays `ß`.
+- `approx_distinct` estimates in another way: close to the true count, but not Trino's number.
+- In `regexp_replace`, `regexp_extract` and `regexp_count`, `$` is the end of the text alone. In Trino it is also before a line break that ends the text, as `regexp_like` has it here too.
+- `(?i)` matches letter by letter. In Trino, `ss` may also match `ß`.
+- `SUM` and `AVG` of a `DOUBLE` may differ in their last digits, as they do in Trino from run to run.
+- `to_unixtime` takes a `TIMESTAMP` to be in UTC, where Trino takes the session's time zone. Of microseconds, its last digit may differ.
+- A `SUM` of integers past 64 bits is exact. Trino stops the query with an error.
+- A `TIMESTAMP` is read to its microsecond. Trino reads one of a Hive table to the millisecond, unless told otherwise.
+- What Trino turns away, WCOL may answer: a `DATE` compared with a text, `GROUP BY` of an alias, `concat` of numbers.
+
+These come from Trino's documentation and source. No Trino or Athena has been run beside WCOL to check them.

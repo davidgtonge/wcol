@@ -15,6 +15,8 @@ use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::output_plan::OutputLayout;
 use crate::plan::sql_parser::{inline, parse_statement, unnest, KMeansOptions, Names, Statement};
 
+pub use crate::plan::sql_parser::{Dialect, Sql};
+
 /// One object. A prefix, a glob, and a list are not a source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObjectLocation {
@@ -93,6 +95,8 @@ pub enum JobRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Job {
     pub request: JobRequest,
+    /// Its SQL's.
+    pub dialect: Dialect,
     pub hints: PlannerHints,
 }
 
@@ -127,6 +131,14 @@ impl PlannerHints {
             memory_bytes: memory.filter(|&bytes| bytes > 0),
             ..Self::default()
         }
+    }
+}
+
+impl Job {
+    /// `text`, SQL of its request.
+    pub fn written<'a>(&self, text: &'a str) -> Sql<'a> {
+        let dialect = self.dialect;
+        Sql { text, dialect }
     }
 }
 
@@ -181,6 +193,7 @@ pub fn parse_job(body: &str) -> WcolResult<Job> {
         serde_json::from_str(body).map_err(|err| bad_input(format!("job json: {err}")))?;
     Ok(Job {
         request: parse_request(&value)?,
+        dialect: Dialect::default(),
         hints: parse_hints(&value)?,
     })
 }
@@ -250,7 +263,9 @@ fn parse_request(value: &Value) -> WcolResult<JobRequest> {
             if let Ok((query, _)) =
                 unnest(*query, &[], &names).and_then(|query| inline(&query, &[]))
             {
-                if let Some(table) = query.from.table().filter(|table| table.0 != source.table) {
+                if let Some(table) = (query.from.table())
+                    .filter(|table| !table.0.eq_ignore_ascii_case(&source.table))
+                {
                     return Err(bad_input(format!(
                         "FROM {} is not a table in sources",
                         table.0

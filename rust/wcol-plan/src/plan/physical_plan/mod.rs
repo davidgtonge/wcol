@@ -9,8 +9,7 @@
 //! assignment, and only up to the configured gap and request size.
 
 use std::collections::BTreeMap;
-
-use thiserror::Error;
+use std::fmt;
 
 use wcol_exec::program::types::{
     AggExpr, AggKind, GroupValue, NodeId, SortKey, SortTarget, Window,
@@ -19,67 +18,112 @@ use wcol_exec::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use wcol_predicate::{Literal, Predicate};
 
 /// Failure while building a [`WcolPhysicalPlan`].
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum PlaceError {
-    #[error("physical planning needs at least one node")]
     EmptyNodes,
-    #[error("node ids must be unique")]
     DuplicateNode,
-    #[error("planner config: {0}")]
     BadConfig(BadConfig),
-    #[error("unknown table {0}")]
     UnknownTable(String),
-    #[error("duplicate table {0}")]
     DuplicateTable(String),
-    #[error("duplicate object id {0}")]
     DuplicateObject(String),
-    #[error("table {table} is missing column {column} of row group {row_group} in {object}")]
     MissingColumn {
         table: String,
         object: String,
         row_group: u32,
         column: u32,
     },
-    #[error("duplicate column {column} in row group {row_group} of {object}")]
     DuplicateColumn {
         object: String,
         row_group: u32,
         column: u32,
     },
-    #[error("row group {row_group} in {object} has conflicting row counts")]
-    InconsistentRows { object: String, row_group: u32 },
-    #[error("byte range overflows")]
+    InconsistentRows {
+        object: String,
+        row_group: u32,
+    },
     Overflow,
-    #[error("{0}")]
     Unsupported(&'static str),
     /// A logical plan that does not hold together (`check`): only the SQL planner
     /// builds one, so the planner's own mistake.
-    #[error("{0}")]
     Invariant(&'static str),
     /// An aggregate with a column it does not take, or without the one it needs: the SQL
     /// planner's mistake too.
-    #[error("{0}")]
     Aggregates(String),
-    #[error("range sort boundary planning failed: {0}")]
     RangeSort(String),
     /// A range sort planned for what it does not take: the planner's own mistake.
-    #[error("range sort boundary planning failed: {0}")]
     RangeSortInvariant(&'static str),
-    #[error("overlapping column chunks need a fetch over max_request_bytes")]
     OverlappingChunks,
 }
 
+impl fmt::Display for PlaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyNodes => f.write_str("physical planning needs at least one node"),
+            Self::DuplicateNode => f.write_str("node ids must be unique"),
+            Self::BadConfig(what) => write!(f, "planner config: {what}"),
+            Self::UnknownTable(what) => write!(f, "unknown table {what}"),
+            Self::DuplicateTable(what) => write!(f, "duplicate table {what}"),
+            Self::DuplicateObject(what) => write!(f, "duplicate object id {what}"),
+            Self::MissingColumn {
+                table,
+                object,
+                row_group,
+                column,
+            } => write!(
+                f,
+                "table {table} is missing column {column} of row group {row_group} in {object}"
+            ),
+            Self::DuplicateColumn {
+                object,
+                row_group,
+                column,
+            } => write!(
+                f,
+                "duplicate column {column} in row group {row_group} of {object}"
+            ),
+            Self::InconsistentRows { object, row_group } => write!(
+                f,
+                "row group {row_group} in {object} has conflicting row counts"
+            ),
+            Self::Overflow => f.write_str("byte range overflows"),
+            Self::Unsupported(what) => write!(f, "{what}"),
+            Self::Invariant(what) => write!(f, "{what}"),
+            Self::Aggregates(what) => write!(f, "{what}"),
+            Self::RangeSort(what) => write!(f, "range sort boundary planning failed: {what}"),
+            Self::RangeSortInvariant(what) => {
+                write!(f, "range sort boundary planning failed: {what}")
+            }
+            Self::OverlappingChunks => {
+                f.write_str("overlapping column chunks need a fetch over max_request_bytes")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PlaceError {}
+
 /// What a [`PhysicalPlannerConfig`] its host made may not hold.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum BadConfig {
     /// The setting named is 0.
-    #[error("{0} must be positive")]
     Zero(&'static str),
-    #[error("max_nodes exceeds per-node input stream limit")]
     NodesPastStreams,
-    #[error("hash_aggregate.max_reducers exceeds the per-node input stream limit")]
     ReducersPastStreams,
 }
+
+impl fmt::Display for BadConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Zero(what) => write!(f, "{what} must be positive"),
+            Self::NodesPastStreams => f.write_str("max_nodes exceeds per-node input stream limit"),
+            Self::ReducersPastStreams => {
+                f.write_str("hash_aggregate.max_reducers exceeds the per-node input stream limit")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BadConfig {}
 
 mod catalog;
 mod config;
@@ -207,9 +251,9 @@ pub fn lower_to_physical(
     Ok(WcolPhysicalPlan::Scans(plan))
 }
 
-/// `logical` over a CSV file of `splits`, each one's bytes and about its rows: a split is placed
+/// `logical` over a CSV file or a table in memory of `splits`, each one's bytes and about its rows: a split is placed
 /// as a row group is, and none is left out, as nothing says what it holds.
-#[cfg(feature = "csv")]
+#[cfg(any(feature = "csv", feature = "native"))]
 pub fn lower_splits(
     logical: &WcolLogicalPlan,
     splits: impl Iterator<Item = (u64, u64)>,
@@ -229,12 +273,17 @@ pub fn lower_splits(
         weight: bytes,
     };
     let units = (0..).zip(splits).map(unit).collect();
-    let nodes = match ends_early(logical) {
-        true => &nodes[..1],
-        false => nodes,
-    };
     let metadata = metadata.with_computed(&logical.computed);
     place_units(logical, units, &metadata, nodes, config)
+}
+
+/// The nodes of `nodes` that may read a CSV file's splits for `logical`: one if it [`ends_early`].
+#[cfg(feature = "csv")]
+pub fn split_nodes<'a>(logical: &WcolLogicalPlan, nodes: &'a [NodeId]) -> &'a [NodeId] {
+    match (ends_early(logical), nodes) {
+        (true, [first, ..]) => std::slice::from_ref(first),
+        _ => nodes,
+    }
 }
 
 /// Whether a scan of `logical` ends once it has the rows of a LIMIT, whatever it has not read.

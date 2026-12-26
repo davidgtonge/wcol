@@ -1,5 +1,8 @@
 //! The task a session runs: which kind a program opens, and how each is stepped.
 
+#[cfg(feature = "native")]
+use std::sync::Arc;
+
 use wcol_data::error::{WcolError, WcolResult};
 
 use super::join::Joining;
@@ -13,6 +16,8 @@ use crate::tasks::join::{decode_join_program, JoinTask};
 use crate::tasks::page_copy::program::decode_page_copy;
 use crate::tasks::page_copy::PageCopy;
 use crate::tasks::reduce::ReduceTask;
+#[cfg(feature = "native")]
+use crate::tasks::scan::held::HeldTable;
 use crate::tasks::scan::program::decode_scan_program;
 use crate::tasks::scan::task::ScanTask;
 use crate::transport::ports::{InPort, OutPort, Ports};
@@ -69,14 +74,7 @@ impl Driver {
             }
             OP_SCAN => {
                 let program = decode_scan_program(&mut body)?;
-                let task = ScanTask::open(&program, output_bytes)?;
-                if task.ports() > output_ports {
-                    return Err(WcolError::from(format!(
-                        "the scan writes {} ports but the pool has {output_ports} output ports",
-                        task.ports()
-                    )));
-                }
-                Driver::Scan(Reading::new(task))
+                Self::scan(ScanTask::open(&program, output_bytes)?, output_ports)?
             }
             OP_JOIN => {
                 let program = decode_join_program(&mut body)?;
@@ -110,6 +108,29 @@ impl Driver {
                 )))
             }
         })
+    }
+
+    /// The scan `program` runs of `table`, a table in memory.
+    #[cfg(feature = "native")]
+    pub(super) fn open_held(
+        program: &[u8],
+        ports: PoolPorts,
+        table: Arc<dyn HeldTable>,
+    ) -> WcolResult<Self> {
+        let (_, mut body) = plan_operator(program)?;
+        let program = decode_scan_program(&mut body)?;
+        let task = ScanTask::open_held(&program, ports.slots.output, table)?;
+        Self::scan(task, ports.outputs)
+    }
+
+    fn scan(task: ScanTask, output_ports: u32) -> WcolResult<Self> {
+        if task.ports() > output_ports {
+            return Err(WcolError::from(format!(
+                "the scan writes {} ports but the pool has {output_ports} output ports",
+                task.ports()
+            )));
+        }
+        Ok(Driver::Scan(Reading::new(task)))
     }
 
     /// Step the task until it waits on its host or has done `max_work`: the work done, and

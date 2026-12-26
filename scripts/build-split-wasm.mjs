@@ -26,7 +26,8 @@ import { gzipSync } from "node:zlib";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { NODE_ENTRY_EXPORT, PLANNER_EXPORTS, wasmExportNames } from "./node-wasm-exports.mjs";
+import { COORDINATOR_EXPORTS, POOL_EXPORTS } from "../src/runtime/host/wasm-exports.ts";
+import { PLANNER_EXPORTS, wasmExportNames } from "./node-wasm-exports.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const rustDir = path.join(root, "rust");
@@ -90,9 +91,36 @@ function wasmC() {
   };
 }
 
-// wasm-opt rewrites the release artifact in place.
+/** The C library `zstd-sys` brings for Wasm, by the prefix of its functions. */
+const ZSTD_LIBC = "rust_zstd_wasm_shim_";
+const WASM_FEATURES = [
+  "--enable-simd",
+  "--enable-bulk-memory",
+  "--enable-multivalue",
+  "--enable-nontrapping-float-to-int",
+  "--enable-sign-ext",
+];
+
+/**
+ * Take `zstd-sys`'s C library out of the module's exports, and with it what nothing calls: its
+ * `qsort`, about 35 KB, is for building dictionaries. rustc exports all of it, as each function
+ * is `#[no_mangle]`, but no host reads one. libzstd's own calls keep the rest.
+ */
+function dropZstdExports(from, to) {
+  const kept = wasmExportNames(fs.readFileSync(from)).filter((name) => !name.startsWith(ZSTD_LIBC));
+  const graph = `${to}.exports.json`;
+  fs.writeFileSync(graph, JSON.stringify([
+    { name: "host", root: true, reaches: kept },
+    ...kept.map((name) => ({ name, export: name })),
+  ]));
+  // It lists all it takes out on stdout.
+  execFileSync("wasm-metadce", [...WASM_FEATURES, from, "--graph-file", graph, "-o", to], {
+    stdio: ["ignore", "ignore", "inherit"],
+  });
+  fs.rmSync(graph);
+}
+
 const built = path.join(rustDir, "target/wasm32-unknown-unknown/release", artifact);
-const optOut = built;
 execFileSync("cargo", cargo, {
   cwd: rustDir,
   stdio: "inherit",
@@ -103,27 +131,17 @@ execFileSync("cargo", cargo, {
     RUSTFLAGS: '-C panic=abort -C target-feature=+simd128',
   },
 });
-const optTemp = `${optOut}.opt`;
+// The result takes the place of cargo's own.
+const optTemp = `${built}.opt`;
+dropZstdExports(built, optTemp);
 execFileSync(
   "wasm-opt",
-  [
-    "-O3",
-    "--strip-debug",
-    "--strip-producers",
-    "--enable-simd",
-    "--enable-bulk-memory",
-    "--enable-multivalue",
-    "--enable-nontrapping-float-to-int",
-    "--enable-sign-ext",
-    built,
-    "-o",
-    optTemp,
-  ],
+  ["-O3", "--strip-debug", "--strip-producers", ...WASM_FEATURES, optTemp, "-o", optTemp],
   { stdio: "inherit" },
 );
-fs.renameSync(optTemp, optOut);
+fs.renameSync(optTemp, built);
 
-const bytes = fs.readFileSync(optOut);
+const bytes = fs.readFileSync(built);
 const gzipped = gzipSync(bytes).byteLength;
 const exports = wasmExportNames(bytes);
 console.log(
@@ -134,63 +152,27 @@ console.log(
   }),
 );
 
+const required = which === "node" ? POOL_EXPORTS : [...POOL_EXPORTS, ...COORDINATOR_EXPORTS];
+const missing = required.filter((name) => !exports.includes(name));
+if (missing.length) {
+  console.error(`${which} wasm is missing exports its hosts call: ${missing.join(", ")}`);
+  process.exit(1);
+}
+
 if (which === "node") {
-  // Raised from 1,000,000 with run-time scan claims and the compact fragment wire, then
-  // from 1,100,000 for sparse partition dictionaries, the compact spill codec and
-  // reducer-side distinct ranking, then from 1,120,000 for the scan-side combiner (compact
-  // partial columns, reducers merging partial states), then from 1,160,000 for the
-  // partitioned Parquet sink (`partitionBy`), then from 1,190,000 for dlmalloc's in-place
-  // realloc (about 96 KB), which keeps a growing buffer from holding two copies at once.
-  // Resident K-means load/round exports add a small amount of node runtime code; raised
-  // from 416,000 with the combiner and from 432,000 with the partitioned sink.
+  // The user approves each raise. The last was on 2026-12-23, when CI measured 1,909,028 /
+  // 717,073 with ZSTD in every build. The gzip build, which CI does not make, has as much more
+  // as its decoder took then.
   //
-  // Every ceiling was then raised by 110,000-120,000 / 40,000-47,000 for the reducer and its
-  // stream pool driver (`tasks/reduce`), which runs `OP_HASH_REDUCER` programs: about
-  // 118,000 / 43,000 in each build.
-  //
-  // Optional page codecs keep their own ceilings so the default Snappy build stays at
-  // 1,360,000 / 495,000 (measured 1,332,292 / 483,466). Its byte ceiling was then raised to
-  // 1,365,000 for the reducer's approx distinct and sparse sketches (galloping sparse merges,
-  // sketch arenas, sketches in spill runs): measured 1,362,356 / 494,852.
-  //
-  // Then the default and gzip ceilings were raised for the scanner's fragment fields (its scan
-  // settings and chunk fields on the wire) with the reducer's sketches merged: the default to
-  // 1,380,000 / 501,000 (measured 1,374,696 / 498,981), gzip to 1,425,000 / 531,000 (measured
-  // 1,419,750 / 528,258).
-  // gzip (miniz_oxide): 1,377,343 / 512,339.
-  // The old engine's own page decoder, with its flate2 and ruzstd codecs, has since been deleted:
-  // gzip pages decode with the scanner's decoder only, and zstd pages, since, with libzstd.
-  //
-  // Then raised with the user's approval on 2026-12-17 for `REGEXP_REPLACE` on regex's engines
-  // in place of regex-lite (regex-automata's NFA, bounded backtracker and PikeVM, with
-  // Unicode's simple case folding, 48,044 / 22,625 of it): measured 1,428,181 / 547,344, gzip
-  // 1,465,178 / 572,600. Each keeps the margin the ceilings before it had over main's build
-  // then (1,104,769 / 424,273, gzip 1,141,705 / 450,067): 24.9% / 18.1%, gzip 24.8% / 18.0%.
-  //
-  // ZSTD pages (libzstd's decoder, C compiled for wasm32) were added on 2026-12-19 with ceilings
-  // of their own: the default's and gzip's, plus ZSTD's measured cost with a fifth more room.
-  // Measured then: default 1,520,239 / 568,852, zstd 1,624,326 / 604,299 (+104,087 / +35,447),
-  // gzip 1,555,397 / 592,706, gzip,zstd 1,659,660 / 629,504.
-  //
-  // The default's gzip ceiling was raised to 655,000 with the user's approval on 2026-12-23, for
-  // scans that stop at a LIMIT and grow their page room: main measured 646,400 on CI before.
-  //
-  // Every node build has ZSTD since 2026-12-23, so with the user's approval the default and gzip
-  // builds took the ceilings that ZSTD's builds had: 1,912,000 / 690,000 and 1,958,000 / 719,000.
-  // The default's gzipped ceiling is the 717,000 the user approved the same day for ZSTD with the
-  // join task on Workers.
-  //
-  // Raised again that day with the user's approval, as main had 228 gzipped bytes left: measured
-  // 1,909,028 / 717,073 on CI. The gzip build, which CI does not make, was past its ceiling, and
-  // keeps the room it had over the default's.
+  // CI's figure decides, from Binaryen 108 on Linux. A Mac with a newer one makes the module some
+  // 11,000 bytes smaller. For a figure within 300 bytes of CI's, run this file's cargo,
+  // `wasm-metadce` and `wasm-opt` commands in a Debian 12 container with the pinned Rust
+  // (`apt-get install binaryen clang llvm`). Measure a change by the whole module: inlining moves
+  // code between functions, so their own sizes do not add up to it.
   const [budget, gzipBudget] = option === "gzip" ? [2_006_000, 769_000] : [1_960_000, 740_000];
   const banned = exports.filter((name) => PLANNER_EXPORTS.includes(name));
   if (banned.length) {
     console.error(`node wasm exports planner symbols: ${banned.join(", ")}`);
-    process.exit(1);
-  }
-  if (!exports.includes(NODE_ENTRY_EXPORT)) {
-    console.error(`node wasm is missing ${NODE_ENTRY_EXPORT}`);
     process.exit(1);
   }
   if (bytes.byteLength > budget || gzipped > gzipBudget) {

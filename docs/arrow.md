@@ -1,17 +1,36 @@
-# WCOL in a Rust program, with Arrow out
+# WCOL in a Rust program, with Arrow in and out
 
-The `wcol` crate answers SQL over Parquet and CSV files as [Arrow](https://arrow.apache.org)
-record batches, inside your program. It is behind the cargo feature `arrow`, which is off by
-default. It is native only, and new: its names may still change.
+The `wcol` crate answers SQL inside your program, over Parquet and CSV files and over
+[Arrow](https://arrow.apache.org) tables you hold in memory, and hands the answers over as Arrow. It
+is native only, and new: its names may still change.
 
 It is not on crates.io. The crate called `wcol` there is another project. Depend on the repository,
-at a commit of your choice:
+at a commit of your choice, and leave its default features out: they are for the `wcol` command.
 
 ```toml
 [dependencies]
-wcol = { git = "https://github.com/davidgtonge/wcol", rev = "...", features = ["arrow"] }
-arrow-array = "60.2"
+wcol = { git = "https://github.com/davidgtonge/wcol", rev = "...", default-features = false, features = ["zstd"] }
 ```
+
+## Choose what you compile
+
+| Feature | What it adds | Crates |
+|---|---|--:|
+| none | SQL over Parquet files with Snappy pages or none, and Arrow's C interface | 21 |
+| `zstd` | Parquet's ZSTD pages. Needs a C compiler | +6 |
+| `gzip` | Parquet's GZIP pages | +4 |
+| `csv` | CSV files | 0 |
+| the crate `wcol-arrow` | Tables and answers as the `arrow` crates' `RecordBatch` | +28 |
+
+**You do not need `wcol-arrow` to use Arrow.** `wcol` alone gives an answer as an
+`ArrowArrayStream`, the
+[C struct](https://arrow.apache.org/docs/format/CStreamInterface.html) that every version of every
+Arrow library reads. Add `wcol-arrow`, from the same repository and commit, if your program has
+version 60 of those crates already, or if you would rather write no `unsafe`. Neither way copies
+more than the other.
+
+`wcol` with no feature has no procedural macro in it, nor C to compile, which is much of what makes
+Rust slow to build. `tests/architecture.test.ts` keeps it so.
 
 Your build settings apply, not the repository's. WCOL's own programs are built with
 `lto = "fat"` and `codegen-units = 1`, and on x86-64 with `-C target-cpu=x86-64-v3`, which are
@@ -19,32 +38,61 @@ worth having where speed matters.
 
 ## Ask a query
 
-```rust
+```rust,no_run
+use std::error::Error;
 use std::sync::{atomic::AtomicBool, Arc};
 
 use arrow_array::RecordBatchReader;
 use wcol::query::{Limits, Query, Table, Tables};
-use wcol_host::run_native::Threads;
+use wcol::Threads;
 
-let table = Table {
-    name: "hits".into(),
-    files: vec!["hits.parquet".into()],
-    types: Vec::new(),
-    uncut: false,
-};
-let query = Query {
-    tables: Arc::new(Tables::open(vec![table])?),
-    sql: "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL".into(),
-    limits: Limits { scans: 8, memory: 4 << 30 },
-};
-let stop = Arc::new(AtomicBool::new(false));
+fn main() -> Result<(), Box<dyn Error>> {
+    let table = Table {
+        name: "hits".into(),
+        files: vec!["hits.parquet".into()],
+        types: Vec::new(),
+        uncut: false,
+    };
+    let query = Query {
+        tables: Arc::new(Tables::open(vec![table])?),
+        sql: "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL".into(),
+        limits: Limits { scans: 8, memory: 4 << 30 },
+    };
+    let stop = Arc::new(AtomicBool::new(false));
 
-let answer = query.record_batches(Threads::new(8), Arc::clone(&stop))?;
-println!("{}", answer.schema());
-for batch in answer {
-    println!("{} rows", batch?.num_rows());
+    let answer = wcol_arrow::record_batches(query, Threads::new(8), Arc::clone(&stop))?;
+    println!("{}", answer.schema());
+    for batch in answer {
+        println!("{} rows", batch?.num_rows());
+    }
+    Ok(())
 }
 ```
+
+Two methods of the query do the same with `wcol` alone:
+
+- **`query.arrow_stream(threads, stop)`** gives the C stream. Any version of `arrow-array` with its
+  feature `ffi` reads it, as do pyarrow, Polars and DuckDB:
+
+  ```rust,no_run
+  use std::sync::{atomic::AtomicBool, Arc};
+
+  use arrow_array::ffi_stream::RecordBatchStreamReader;
+  use wcol::{query::Query, Threads};
+
+  type Answer = Result<RecordBatchStreamReader, Box<dyn std::error::Error>>;
+
+  fn read(query: Query, stop: Arc<AtomicBool>) -> Answer {
+      let mut stream = query.arrow_stream(Threads::new(8), stop)?;
+      // SAFETY: both are Arrow's C struct `ArrowArrayStream`, and this one is live.
+      Ok(unsafe { RecordBatchStreamReader::from_raw((&raw mut stream).cast()) }?)
+  }
+  ```
+
+- **`query.answer(threads, stop, make)`** gives each batch as `make` makes it of WCOL's own vectors
+  (`wcol::query::Batch`), with no Arrow at all.
+
+However you ask:
 
 - **A query may join tables.** Give `Tables::open` each of them, and each all its files. Later
   queries can share the same `Tables`, which keeps the files open and their footers read.
@@ -54,24 +102,76 @@ for batch in answer {
   The ones you keep are on top.
 - **Rows have an order only if the query gives them one.** Without an `ORDER BY`, several threads
   hand over batches as they finish them.
-- **`record_batches` returns once the columns are known.** A query with a subquery runs that
+- **Each of them returns once the columns are known.** A query with a subquery runs that
   first.
 - **To cancel**, set `stop` from any thread. The answer gives the batches already made, then an
   error. Give each query a flag of its own.
 - **To stop early**, drop the answer. Its threads and temporary files are gone when the drop
   returns.
-- **An error** is the answer's last item, an `ArrowError::ExternalError` that holds WCOL's own
-  `WcolError`.
+- **An error** is the answer's last item. `wcol-arrow` gives an `ArrowError::ExternalError` that
+  holds WCOL's own `WcolError`, and the C stream its message.
+- **An error has a class,** by which a program can choose what to do: `wcol::ErrorClass`.
 
-Python has [a package](python.md) of its own. For C, or another version of the `arrow`
-crates, pass the answer on through Arrow's
-[C stream interface](https://arrow.apache.org/docs/format/CStreamInterface.html):
+  ```rust
+  use wcol::{ErrorClass, WcolError};
 
-```rust
-let stream = arrow_array::ffi_stream::FFI_ArrowArrayStream::new(Box::new(answer));
+  fn is_worth_another_try(why: &WcolError) -> bool {
+      match why.class() {
+          ErrorClass::BadInput => false, // The SQL or the data is wrong.
+          ErrorClass::Refused => false,  // WCOL does not do this, or not within its limits.
+          ErrorClass::Retryable => true, // As after a failed read.
+          ErrorClass::Bug => false,      // WCOL's own mistake.
+      }
+  }
+  ```
+
+  Of an `ArrowError::ExternalError(why)`, `why.downcast_ref::<wcol::WcolError>()` is the error.
+
+Python has [a package](python.md) of its own, and a program that uses DataFusion
+[a crate](datafusion.md).
+
+## Query your own record batches
+
+```rust,no_run
+use arrow_array::RecordBatchReader;
+use wcol::query::{Table, Tables};
+use wcol::WcolResult;
+
+/// `files`, and `batches`, read to their end, as the table `orders`.
+fn tables(files: Vec<Table>, batches: impl RecordBatchReader) -> WcolResult<Tables> {
+    let orders = wcol_arrow::table(batches)?;
+    Tables::open(files)?.with_arrow("orders", orders)
+}
 ```
 
-## Types
+`files` may be empty, and a query may join the two kinds. With `wcol` alone, give
+`ArrowTable::read` a C stream, taken over from any Arrow library by `ArrowArrayStream::from_raw`.
+
+- **Nothing is copied as the table is made.** WCOL holds your arrays, and lets them go when the last
+  `Tables` or query that has them does. They are not part of a query's `memory`.
+- **Scans read 32-bit signed and 64-bit numbers, floats, dates, times and text where they lie.** The
+  rest is converted a batch at a time and not kept: NULLs, which Arrow has as bits, booleans,
+  integers of other widths, decimals, where each text of a dictionary is, and the text of views.
+- **Each batch must have the columns the reader's schema says.** One that does not is refused, as
+  is a NULL where that schema says there is none. An error of the reader's own is what `table`
+  returns.
+- **It has no statistics,** so a filter reads every row of its columns, where in a Parquet file it
+  may skip some.
+
+| Arrow | WCOL |
+|---|---|
+| Boolean, Int8 to Int64, UInt8 to UInt64, Float32, Float64 | The same values. A UInt64 past 2^63 fails the query that reads it |
+| Utf8, LargeUtf8, Utf8View, and dictionaries of them | Text |
+| Binary, LargeBinary, BinaryView, FixedSizeBinary, and dictionaries of them | Bytes, or a UUID if marked `arrow.uuid` |
+| Decimal128 of at most 18 digits | DECIMAL |
+| Date32, Time32 in ms, Time64, Timestamp | DATE, TIME, TIMESTAMP. A zone's instants are shown in UTC |
+
+A column of any other type, such as a list, a struct or a wider decimal, is refused when a query
+reads it, and the table's other columns are not affected. So the sum of integers that one
+query answers, a Decimal128(38, 0), is not yet a column another can read: cast it first. A value may
+be at most 256 MiB, and a row of an answer 64 KiB, as from any table.
+
+## Types of an answer
 
 A column's type follows from the query, how WCOL computes it, and the file's schema, never from the
 values. Any column may hold NULL.
@@ -111,9 +211,9 @@ hits (cachegrind, arm64):
 64-bit numbers and text are handed over without a copy. Most of what Arrow adds is the check that
 text is UTF-8.
 
-The feature adds 25 crates to the build. Without it there are none.
+These were measured before `record_batches` took its batches from the C interface.
 
 ## Next
 
-- **Arrow in:** record batches as a table that a query reads where they are, in Rust and in Python.
-  It follows the CSV source, as one more kind of scan input.
+- **Arrow in for Python**, over the same C stream.
+- **Wide decimals** as columns that a query reads.

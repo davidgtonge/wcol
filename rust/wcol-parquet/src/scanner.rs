@@ -432,12 +432,6 @@ impl Scanner {
             Event::Done(op) => {
                 schedule::complete(&mut self.buffers, op);
             }
-            Event::Failed(op) => {
-                let in_flight = |b: &Buffer| matches!(b, Buffer::Reading(read) if read.op == op);
-                if self.buffers.iter().any(in_flight) {
-                    return Err(Error::Read(op));
-                }
-            }
             Event::RowGroups(given) => self.admit(given)?,
             Event::NoMoreRowGroups => self.supply = Supply::Ended,
         }

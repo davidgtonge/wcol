@@ -21,6 +21,19 @@ pub enum ArithOp {
     Mul,
     Div,
     Rem,
+    /// `left` to the power `right`, of floats only: DuckDB's `pow`.
+    Pow,
+}
+
+/// What a [`ColumnExpr::Math`] takes of a number, a float, as DuckDB's function of its name does:
+/// outside its domain a NaN or an infinity, as IEEE 754 has it and DuckDB 2 gives them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MathFn {
+    Floor,
+    Sqrt,
+    Ln,
+    Log10,
+    Exp,
 }
 
 /// A field of a date or time, as DuckDB's `EXTRACT` and `DATE_TRUNC` name it. A week is ISO
@@ -39,6 +52,8 @@ pub enum DateField {
     DayOfWeek,
     IsoDayOfWeek,
     DayOfYear,
+    /// Of a minute, its seconds' among them.
+    Millisecond,
 }
 
 /// What a date or time column counts since 1970-01-01: a DATE's days, or a TIMESTAMP's unit.
@@ -66,6 +81,20 @@ pub enum CastTo {
     Int64,
     Float,
     Date(TimeUnit),
+    /// [`Self::Int32`] or [`Self::Int64`], NULL past the type's range: DuckDB's `TRY_CAST`.
+    TryInt32,
+    TryInt64,
+}
+
+impl CastTo {
+    /// It, NULL where it would fail.
+    pub fn or_null(self) -> Self {
+        match self {
+            Self::Int32 => Self::TryInt32,
+            Self::Int64 => Self::TryInt64,
+            Self::Float | Self::Date(_) | Self::TryInt32 | Self::TryInt64 => self,
+        }
+    }
 }
 
 /// A literal, which a constant column holds on every row: a float by its bits, as
@@ -80,21 +109,22 @@ pub enum Value {
 /// How a [`ColumnExpr::MapText`] maps each value, as DuckDB's function of its name does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextMap {
-    /// The first match of `pattern` replaced by `replacement`, as DuckDB's `REGEXP_REPLACE`
+    /// Those `matches` of `pattern` replaced by `replacement`, as DuckDB's `REGEXP_REPLACE`
     /// (RE2) does: `\0` to `\9` in it are the match and its groups, `\\` a backslash. A value
     /// with no match is itself.
     RegexpReplace {
         pattern: String,
         replacement: String,
+        matches: Matches,
     },
     /// Each code point in lower case, or upper: one code point for one, as DuckDB maps them.
     Lower,
     Upper,
-    /// Without the spaces (Unicode's space separators) it starts or ends with.
-    Trim,
-    /// Without those it starts with alone, or ends with.
-    TrimStart,
-    TrimEnd,
+    /// Without the code points at its `ends` that are among `of`.
+    Trim {
+        ends: Ends,
+        of: String,
+    },
     /// Each `from`, left to right, replaced by `to`; an empty `from` replaces nothing.
     Replace {
         from: String,
@@ -105,11 +135,33 @@ pub enum TextMap {
         start: u32,
         length: Option<u32>,
     },
+    /// The `part`th, the first 1, of the pieces between each `separator`, left to right, or
+    /// between code points where it is empty: a negative `part` counts from the last, and a
+    /// part there is none of, 0 among them, is empty. DuckDB's `split_part`.
+    SplitPart {
+        separator: String,
+        part: i64,
+    },
     /// `before`, the value, then `after`: `||` of one text column and constants.
     Affix {
         before: String,
         after: String,
     },
+}
+
+/// Which matches a [`TextMap::RegexpReplace`] replaces: DuckDB's option `g` is all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Matches {
+    First,
+    All,
+}
+
+/// Which ends of a text a [`TextMap::Trim`] strips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ends {
+    Both,
+    Start,
+    End,
 }
 
 /// `WHEN when THEN then` of a [`ColumnExpr::Case`]: the column whose value a row takes when
@@ -143,8 +195,8 @@ pub enum ColumnExpr {
     /// A number as type `to`: a float rounded half to even, as DuckDB casts one; past `to`'s
     /// range the scan fails. Or the day a TIMESTAMP is in.
     Cast { column: u32, to: CastTo },
-    /// A number rounded down, a float: DuckDB's `floor`.
-    Floor { column: u32 },
+    /// `f` of a number, a float.
+    Math { column: u32, f: MathFn },
     /// A float rounded to `places` decimal places, as DuckDB's `round`
     /// ([`crate::program::types::round`]).
     Round { column: u32, places: i32 },
@@ -167,6 +219,32 @@ pub enum ColumnExpr {
         column: u32,
         field: DateField,
         ticks: Ticks,
+    },
+    /// How many whole `field`s lie from one date or time to another, below 0 where `to` is the
+    /// earlier: DuckDB's `DATE_SUB`. From a day that the last month does not have, months are
+    /// whole on its last day. `ticks` are what `from` and `to` count.
+    DateSub {
+        field: DateField,
+        from: u32,
+        to: u32,
+        ticks: [Ticks; 2],
+    },
+    /// A date or time moved by an INTERVAL, a TIMESTAMP counting `unit`, no coarser than
+    /// `ticks`: `months` on, the day of the month clamped to a shorter month's end, and then
+    /// `add` of `unit` ([`wcol_data::date::shift`]). Past `i64` the scan fails, as DuckDB does.
+    AddInterval {
+        column: u32,
+        ticks: Ticks,
+        unit: TimeUnit,
+        months: i32,
+        add: i64,
+    },
+    /// A date or time written out by one format: DuckDB's `STRFTIME`
+    /// ([`crate::kernels::compute::Format`]).
+    Strftime {
+        column: u32,
+        ticks: Ticks,
+        format: String,
     },
     /// The bytes of a text column: DuckDB's `strlen`.
     ByteLength { text: u32 },
@@ -210,12 +288,16 @@ impl ColumnExpr {
             | Self::Case { .. }
             | Self::Arith { .. }
             | Self::Compare { .. }
+            | Self::DateSub { .. }
             | Self::Concat { .. } => None,
-            Self::Cast { column, .. } | Self::Floor { column } | Self::Round { column, .. } => {
+            Self::Cast { column, .. } | Self::Math { column, .. } | Self::Round { column, .. } => {
                 Some(column)
             }
             Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
-            Self::DatePart { column, .. } | Self::DateTrunc { column, .. } => Some(column),
+            Self::DatePart { column, .. }
+            | Self::DateTrunc { column, .. }
+            | Self::AddInterval { column, .. }
+            | Self::Strftime { column, .. } => Some(column),
             Self::ByteLength { text }
             | Self::CharLength { text }
             | Self::Fingerprint { text }
@@ -230,14 +312,22 @@ impl ColumnExpr {
         let mut expr = self.clone();
         match &mut expr {
             Self::RowId | Self::Constant(_) => {}
-            Self::Arith { left, right, .. } | Self::Compare { left, right, .. } => {
+            Self::Arith { left, right, .. }
+            | Self::Compare { left, right, .. }
+            | Self::DateSub {
+                from: left,
+                to: right,
+                ..
+            } => {
                 (*left, *right) = (to(*left), to(*right));
             }
             Self::Cast { column, .. }
-            | Self::Floor { column }
+            | Self::Math { column, .. }
             | Self::Round { column, .. }
             | Self::DatePart { column, .. }
             | Self::DateTrunc { column, .. }
+            | Self::AddInterval { column, .. }
+            | Self::Strftime { column, .. }
             | Self::TruncMinute { seconds: column }
             | Self::MinuteOfHour { seconds: column }
             | Self::ByteLength { text: column }
@@ -275,9 +365,13 @@ impl ColumnExpr {
             _ => (&[][..], None),
         };
         let operands = match *self {
-            Self::Arith { left, right, .. } | Self::Compare { left, right, .. } => {
-                [Some(left), Some(right)]
-            }
+            Self::Arith { left, right, .. }
+            | Self::Compare { left, right, .. }
+            | Self::DateSub {
+                from: left,
+                to: right,
+                ..
+            } => [Some(left), Some(right)],
             _ => [None, None],
         };
         let parts = match self {
@@ -298,12 +392,13 @@ impl ColumnExpr {
 
     pub fn ty(&self) -> Type {
         match self {
-            Self::Constant(Value::Text(_)) | Self::MapText { .. } | Self::Concat { .. } => {
-                Type::Text
-            }
+            Self::Constant(Value::Text(_))
+            | Self::MapText { .. }
+            | Self::Strftime { .. }
+            | Self::Concat { .. } => Type::Text,
             Self::Case { of, .. } | Self::Arith { of, .. } => *of,
             Self::Constant(Value::Float(_))
-            | Self::Floor { .. }
+            | Self::Math { .. }
             | Self::Round { .. }
             | Self::Cast {
                 to: CastTo::Float, ..
@@ -316,6 +411,8 @@ impl ColumnExpr {
             | Self::MinuteOfHour { .. }
             | Self::DatePart { .. }
             | Self::DateTrunc { .. }
+            | Self::DateSub { .. }
+            | Self::AddInterval { .. }
             | Self::ByteLength { .. }
             | Self::CharLength { .. }
             | Self::Fingerprint { .. }

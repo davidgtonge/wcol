@@ -167,7 +167,7 @@ impl Columns<'_, '_> {
             Expr::Call { name, args } => match (&*name.0.to_ascii_lowercase(), &args[..]) {
                 ("coalesce" | "greatest" | "least", args) => self.greatest_kind(args),
                 ("mod", args) => self.greatest_kind(args).computed(),
-                ("abs" | "floor" | "ceil" | "ceiling" | "nullif", [value, ..]) => {
+                ("abs" | "floor" | "ceil" | "ceiling" | "nullif" | "try_cast", [value, ..]) => {
                     self.number_kind(value)
                 }
                 (BETWEEN, [value, ..]) => self.number_kind(value).between(),
@@ -176,12 +176,14 @@ impl Columns<'_, '_> {
                     Decimal => Nearest,
                     kind => kind,
                 },
+                ("sqrt" | "ln" | "log10" | "exp" | "power" | "pow", _) => Double,
                 ("extract", [Expr::Str(field), _]) if field.eq_ignore_ascii_case("epoch") => Double,
                 (name, args) => match function::expression(name, args) {
                     Some(expr) => self.number_kind(&expr),
                     None => Integer,
                 },
             },
+            Expr::Resolved { kind, .. } => *kind,
             Expr::ColumnOr { column, otherwise } => self.greatest_kind([&**column, &**otherwise]),
             Expr::Ident(_) | Expr::Qualified { .. } => {
                 column_id(expr, self.table).map_or(Integer, |id| self.held_as(id))

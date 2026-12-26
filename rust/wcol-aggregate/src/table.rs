@@ -60,7 +60,7 @@ mod resize;
 mod rows;
 
 pub use batch::Batch;
-pub(crate) use batch::{Consumed, KeyBatch, Part};
+pub(crate) use batch::{Consumed, KeyBatch, Part, Short};
 #[cfg(test)]
 pub(crate) use index::tag_of;
 pub(crate) use index::{index_full, slot_count, Find};
@@ -411,9 +411,10 @@ fn forget_from(t: &mut GroupTable, from: usize) {
 }
 
 /// Merge each row of `batch`, its keys as the table stores them, into its key's group,
-/// inserting groups while the groups and the key arena have room, `ids` holding each row's group. The batch's states merge a column at a
-/// time ([`Columns::merge`]) up to the first row a column cannot take at its width
-/// ([`Consumed::Narrow`]) or whose sketches do not fit the arena: every column then holds
+/// inserting groups while the groups and the key arena have room, `ids` holding each row's
+/// group. The batch's states merge a column at a time ([`Columns::merge`]) up to the first row a
+/// column cannot take at its width
+/// ([`Short::Wide`]) or whose sketches do not fit the arena: every column then holds
 /// exactly the rows before it, and the groups those rows did not reach are taken back, so the
 /// caller resumes at that row.
 ///
@@ -434,7 +435,7 @@ pub(crate) fn upsert(
     let (fresh, states) = (if t.len - before == m { m } else { 0 }, &mut t.states);
     match states.merge(ids, fresh, rows, &mut t.sketches, batch.sketches)? {
         Merged::All => Ok(match full {
-            Some(part) => Consumed::Full(m, part),
+            Some(part) => Consumed::Stopped(m, Short::Of(part)),
             None => Consumed::All,
         }),
         Merged::Stopped(k, stop) => {
@@ -446,8 +447,8 @@ pub(crate) fn upsert(
                 .filter(|&end| end > before);
             forget_from(t, made.max().unwrap_or(before));
             Ok(match stop {
-                Stop::Sketches => Consumed::Full(k, Part::Sketches),
-                Stop::Widen(widen) => Consumed::Narrow(k, widen),
+                Stop::Sketches => Consumed::Stopped(k, Short::Of(Part::Sketches)),
+                Stop::Widen(widen) => Consumed::Stopped(k, Short::Wide(widen)),
             })
         }
     }

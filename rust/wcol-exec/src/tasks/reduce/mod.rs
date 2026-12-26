@@ -179,6 +179,7 @@ pub fn failure(error: wcol_aggregate::Error) -> WcolError {
         | Error::Decode { .. }
         | Error::UnexpectedFrame { .. }
         | Error::NoSuchStream(_)
+        | Error::NotAsked(_)
         | Error::Internal(_) => ErrorClass::Bug,
     };
     WcolError::new(class, format!("the reducer failed: {error:?}"))

@@ -650,6 +650,19 @@ const EVERY: [Agg; 8] = [
     Agg::Sketch,
 ];
 
+/// Make every NaN among `rows`' float sums the one NaN: which NaN an addition gives, its sign
+/// bit included, neither Rust nor Wasm fixes, and on x86-64 as Wasm the two ways differ.
+fn with_one_nan(aggs: &[Agg], rows: &mut [u64]) {
+    for row in rows.chunks_exact_mut(row_words(aggs)) {
+        for (_, span) in spans(aggs).filter(|&(agg, _)| agg == Agg::SumFloat) {
+            let sum = &mut row[span.start + 1];
+            if f64::from_bits(*sum).is_nan() {
+                *sum = f64::NAN.to_bits();
+            }
+        }
+    }
+}
+
 #[test]
 fn updating_with_raw_values_holds_what_merging_one_value_partials_does() {
     // Rows of random aggregates over a few groups, some rows filtered out or all of them,
@@ -738,6 +751,8 @@ fn updating_with_raw_values_holds_what_merging_one_value_partials_does() {
         assert_eq!(applied, Ok(n), "case {case}");
         c.update(grouped.runs(), &inputs).unwrap();
         c.rows(&mut updated, rw);
+        with_one_nan(&aggs, &mut updated);
+        with_one_nan(&aggs, &mut merged);
         assert_eq!(updated, merged, "case {case}: {aggs:?}");
         assert_eq!(
             updated_arena.bytes(),

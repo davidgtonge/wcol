@@ -17,8 +17,8 @@ wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec", features = ["coordinator"] }
 # Field-level thrift for rewriting a source footer in a row-group split.
 compact-parquet-thrift = "0.4.0"
-thiserror = "2"
 serde_json = "1"
+regex-syntax = { version = "0.8.11", default-features = false, optional = true }
 
 [dev-dependencies]
 # `open_plan`, by which tests read a file's footer plan.
@@ -26,7 +26,10 @@ wcol-parquet = { path = "../wcol-parquet", default-features = false, features = 
 
 [features]
 default = []
+# What only native hosts do: a JSON job's rows handed on typed.
 native = []
+# Trino's SQL, and so Athena's, whose regular expressions it reads: `wcol-server`'s alone.
+trino = ["native", "dep:regex-syntax"]
 # Tables of CSV files (`docs/csv.md`), which only the native host opens.
 csv = ["wcol-exec/csv"]
 # `CREATE MODEL`: plans its k-means. Without it the planner refuses the job.

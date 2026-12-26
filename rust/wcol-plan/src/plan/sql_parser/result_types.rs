@@ -259,6 +259,8 @@ impl<'a> Scope<'_, 'a> {
                 let values = branches.iter().map(|(_, value)| value);
                 return self.common(values.chain(otherwise.as_deref()));
             }
+            // An INTERVAL adds no type to the time it moves, whose TIMESTAMP the plan prints.
+            Expr::Cast { to, .. } if to.0.eq_ignore_ascii_case("interval") => return Ok(None),
             Expr::Cast { to, .. } => cast(*to)?,
             Expr::Subquery(subquery) => {
                 let columns = query_columns(&subquery.query, self.tables, self.reads)?;
@@ -266,7 +268,11 @@ impl<'a> Scope<'_, 'a> {
                 return Ok(first.and_then(|(_, ty)| ty));
             }
             Expr::Call { name, args } => return self.call(&name.0.to_ascii_lowercase(), args),
-            Expr::Star | Expr::StarBut(_) | Expr::StarOf(_) | Expr::ColumnOr { .. } => {
+            Expr::Star
+            | Expr::StarBut(_)
+            | Expr::StarOf(_)
+            | Expr::Resolved { .. }
+            | Expr::ColumnOr { .. } => {
                 return Err(PlanError::Unsupported(
                     "the type of a * or an unsettled name",
                 ))
@@ -325,9 +331,12 @@ impl<'a> Scope<'_, 'a> {
         let first = || args.first().map_or(Ok(None), |value| self.of(value));
         Ok(Some(match name {
             "lower" | "lcase" | "upper" | "ucase" | "trim" | "ltrim" | "rtrim" | "replace"
-            | "regexp_replace" | "substring" | "substr" | "right" => Text,
+            | "regexp_replace" | "substring" | "substr" | "right" | "split_part" | "strftime" => {
+                Text
+            }
             "length" | "char_length" | "character_length" | "strlen" | "date_diff" | "datediff"
-            | "row_number" | "rank" | "dense_rank" | "ntile" | "grouping" | "grouping_id" => Int53,
+            | "date_sub" | "datesub" | "row_number" | "rank" | "dense_rank" | "ntile"
+            | "grouping" | "grouping_id" => Int53,
             "extract" => match args {
                 [Expr::Str(field), _] if field.eq_ignore_ascii_case("epoch") => Float64,
                 _ => Int53,
@@ -342,7 +351,9 @@ impl<'a> Scope<'_, 'a> {
                 Some(Int32) => Int53,
                 time => return Ok(time),
             },
-            "floor" | "percent_rank" | "cume_dist" => Float64,
+            "try_cast" => return first(),
+            "floor" | "sqrt" | "ln" | "log10" | "exp" | "power" | "pow" | "percent_rank"
+            | "cume_dist" => Float64,
             "ceil" | "ceiling" | "round" => match first()? {
                 Some(Float32) => Float64,
                 other => return Ok(other),

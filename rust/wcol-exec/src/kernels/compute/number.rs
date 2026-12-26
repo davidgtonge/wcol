@@ -10,14 +10,14 @@ use std::cmp::Ordering;
 
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::catalog::PhysicalType;
-use wcol_data::date::{civil_from_days, days_from_civil};
+use wcol_data::date::{civil_from_days, days_from_civil, shift};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::is_set;
 use wcol_data::{Entries, EntryKind, FloatValues, IntValues, WcolBatch, WcolColumn};
 use wcol_predicate::CmpOp;
 
 use super::read_column;
-use crate::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Ticks, Type};
+use crate::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, MathFn, Ticks, Type};
 use crate::program::types::round;
 
 /// The integers an integer column holds, at its physical width.
@@ -79,9 +79,22 @@ enum IntOp {
     /// The day of a time that counts this many a day.
     Day(i64),
     Cast(Fit),
+    /// A `TRY_CAST`: a value past them is NULL.
+    TryCast(Fit),
     /// A date's or time's field, or its start, of values counting this many a day.
     Part(DateField, i64),
     Trunc(DateField, i64),
+    /// How many whole fields lie from one date or time to another, of values each counting so
+    /// many a day.
+    Since(DateField, [i64; 2], u32),
+    /// An INTERVAL added: its operand scaled to the result's unit, of which `per_day` make a
+    /// day, then moved.
+    Later {
+        scale: i64,
+        per_day: i64,
+        months: i32,
+        add: i64,
+    },
 }
 
 /// The arithmetic integers have: a quotient is a float's.
@@ -105,6 +118,27 @@ enum Fit {
 enum FloatToInt {
     Compare(CmpOp, u32),
     Cast(Fit),
+    TryCast(Fit),
+}
+
+impl Fit {
+    fn keeps(self, value: i64) -> Option<i64> {
+        let width = match self {
+            Fit::Int32 => INT32,
+            Fit::Int64 => INT64,
+        };
+        Some(value).filter(|value| width.contains(value))
+    }
+
+    /// `x` as DuckDB casts a DOUBLE, half to even: none past the range, or of no number.
+    fn rounded(self, x: f64) -> Option<i64> {
+        let x = x.round_ties_even();
+        let fits = match self {
+            Fit::Int32 => (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&x),
+            Fit::Int64 => (-TWO_63..TWO_63).contains(&x),
+        };
+        fits.then_some(x as i64)
+    }
 }
 
 /// Floats of floats.
@@ -113,7 +147,7 @@ enum FloatOp {
     Arith(ArithOp, u32),
     /// A cast to a float: the operand as a float reads it.
     Cast,
-    Floor,
+    Math(MathFn),
     Round(i32),
 }
 
@@ -151,6 +185,9 @@ impl Number {
                             ArithOp::Div => {
                                 return Err("not a number expression: an integer quotient".into())
                             }
+                            ArithOp::Pow => {
+                                return Err("not a number expression: an integer power".into())
+                            }
                         };
                         Kernel::Ints(IntOp::Arith(op, right), Buffers::two(batch_rows))
                     }
@@ -169,21 +206,29 @@ impl Number {
             }
             ColumnExpr::Cast { column, to } => {
                 let fit = match to {
-                    CastTo::Int32 => Fit::Int32,
-                    CastTo::Int64 | CastTo::Float | CastTo::Date(_) => Fit::Int64,
+                    CastTo::Int32 | CastTo::TryInt32 => Fit::Int32,
+                    CastTo::Int64 | CastTo::TryInt64 | CastTo::Float | CastTo::Date(_) => {
+                        Fit::Int64
+                    }
                 };
+                let tried = matches!(to, CastTo::TryInt32 | CastTo::TryInt64);
                 let kernel = match to {
                     CastTo::Float => Kernel::Floats(FloatOp::Cast, Buffers::one(batch_rows)),
                     _ if float(column) => {
-                        Kernel::FloatsToInts(FloatToInt::Cast(fit), Buffers::one(batch_rows))
+                        let op = match tried {
+                            true => FloatToInt::TryCast(fit),
+                            false => FloatToInt::Cast(fit),
+                        };
+                        Kernel::FloatsToInts(op, Buffers::one(batch_rows))
                     }
                     CastTo::Date(unit) => part(IntOp::Day(Ticks::Of(unit).per_day())),
                     CastTo::Int32 | CastTo::Int64 => part(IntOp::Cast(fit)),
+                    CastTo::TryInt32 | CastTo::TryInt64 => part(IntOp::TryCast(fit)),
                 };
                 (column, None, kernel)
             }
-            ColumnExpr::Floor { column } => {
-                let kernel = Kernel::Floats(FloatOp::Floor, Buffers::one(batch_rows));
+            ColumnExpr::Math { column, f } => {
+                let kernel = Kernel::Floats(FloatOp::Math(f), Buffers::one(batch_rows));
                 (column, None, kernel)
             }
             ColumnExpr::Round { column, places } => {
@@ -203,6 +248,32 @@ impl Number {
                 field,
                 ticks,
             } => (column, None, part(IntOp::Trunc(field, ticks.per_day()))),
+            ColumnExpr::DateSub {
+                field,
+                from,
+                to,
+                ticks,
+            } => {
+                let op = IntOp::Since(field, ticks.map(Ticks::per_day), to);
+                (from, Some(to), Kernel::Ints(op, Buffers::two(batch_rows)))
+            }
+            ColumnExpr::AddInterval {
+                column,
+                ticks,
+                unit,
+                months,
+                add,
+            } => {
+                let per_day = Ticks::Of(unit).per_day();
+                let scale = per_day / ticks.per_day();
+                let later = IntOp::Later {
+                    scale,
+                    per_day,
+                    months,
+                    add,
+                };
+                (column, None, part(later))
+            }
             _ => return Err("not a number expression".into()),
         };
         Ok(Self {
@@ -282,22 +353,30 @@ impl Number {
                             Some(i64::from(op.holds(x.cmp(&y))))
                         })
                     }
+                    IntOp::Since(field, [from_day, to_day], second) => {
+                        let second = read_column(batch, second)?;
+                        let (b, b_present, _) = ints(second, rows, b).ok_or_else(needs)?;
+                        checked((a, present, b, b_present), out, nulls, kept, |x, y| {
+                            whole_fields(field, day_and_time(x, from_day), day_and_time(y, to_day))
+                        })
+                    }
                     IntOp::Day(per_day) => {
                         checked(one, out, nulls, kept, |x, _| Some(x.div_euclid(per_day)))
                     }
-                    IntOp::Cast(fit) => {
-                        let at = match fit {
-                            Fit::Int32 => INT32,
-                            Fit::Int64 => INT64,
-                        };
-                        checked(one, out, nulls, kept, |x, _| {
-                            Some(x).filter(|x| at.contains(x))
-                        })
-                    }
+                    IntOp::Cast(fit) => checked(one, out, nulls, kept, |x, _| fit.keeps(x)),
+                    IntOp::TryCast(fit) => tried(a, present, out, nulls, |x| fit.keeps(x)),
                     IntOp::Part(field, per_day) => date_part(one, out, nulls, kept, field, per_day),
                     IntOp::Trunc(field, per_day) => {
                         date_trunc(one, out, nulls, kept, field, per_day)
                     }
+                    IntOp::Later {
+                        scale,
+                        per_day,
+                        months,
+                        add,
+                    } => checked(one, out, nulls, kept, |x, _| {
+                        shift(x.checked_mul(scale)?, per_day, months, add)
+                    }),
                 }
             }
             Kernel::FloatsToInts(op, buffers) => {
@@ -315,18 +394,12 @@ impl Number {
                             Some(i64::from(op.holds(float_order(x, y))))
                         })
                     }
-                    // Half to even, as DuckDB casts a DOUBLE; past the type's range, or not a
-                    // number, it fails.
+                    // Past the type's range, or not a number, it fails.
                     FloatToInt::Cast(fit) => {
-                        let fits = |x: f64| match fit {
-                            Fit::Int32 => (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&x),
-                            Fit::Int64 => (-TWO_63..TWO_63).contains(&x),
-                        };
-                        checked((a, present, a, present), out, nulls, kept, |x, _| {
-                            let x = x.round_ties_even();
-                            fits(x).then_some(x as i64)
-                        })
+                        let one = (a, present, a, present);
+                        checked(one, out, nulls, kept, |x, _| fit.rounded(x))
                     }
+                    FloatToInt::TryCast(fit) => tried(a, present, out, nulls, |x| fit.rounded(x)),
                 }
             }
             Kernel::Floats(op, buffers) => {
@@ -349,10 +422,17 @@ impl Number {
                             ArithOp::Mul => float_rows(both, out, nulls, |x, y| x * y),
                             ArithOp::Div => float_rows(both, out, nulls, |x, y| x / y),
                             ArithOp::Rem => float_rows(both, out, nulls, |x, y| x % y),
+                            ArithOp::Pow => float_rows(both, out, nulls, f64::powf),
                         }
                     }
                     FloatOp::Cast => float_rows(one, out, nulls, |x, _| x),
-                    FloatOp::Floor => float_rows(one, out, nulls, |x, _| x.floor()),
+                    FloatOp::Math(f) => match f {
+                        MathFn::Floor => float_rows(one, out, nulls, |x, _| x.floor()),
+                        MathFn::Sqrt => float_rows(one, out, nulls, |x, _| x.sqrt()),
+                        MathFn::Ln => float_rows(one, out, nulls, |x, _| x.ln()),
+                        MathFn::Log10 => float_rows(one, out, nulls, |x, _| x.log10()),
+                        MathFn::Exp => float_rows(one, out, nulls, |x, _| x.exp()),
+                    },
                     FloatOp::Round(places) => {
                         float_rows(one, out, nulls, |x, _| round(x, f64::from(places)))
                     }
@@ -425,6 +505,23 @@ fn checked<T: Copy>(
     failure
 }
 
+/// [`checked`] of one operand for a `TRY_CAST`: a row `f` has none for is NULL, and none fails.
+fn tried<T: Copy>(
+    values: &[T],
+    present: &[u8],
+    out: &mut [i64],
+    nulls: &mut [u8],
+    f: impl Fn(T) -> Option<i64>,
+) -> Option<usize> {
+    let read = values.iter().zip(present);
+    for ((out, null), (&x, &present)) in out.iter_mut().zip(nulls).zip(read) {
+        let value = f(x);
+        *out = value.unwrap_or(0);
+        *null = present & u8::from(value.is_some());
+    }
+    None
+}
+
 /// Each row's `f` of its operands into `out`, and its presence, both operands', into `nulls`.
 fn float_rows(both: Both<'_, f64>, out: &mut [f64], nulls: &mut [u8], f: impl Fn(f64, f64) -> f64) {
     let rows = out.len();
@@ -447,6 +544,11 @@ fn date_part(
 ) -> Option<usize> {
     let per_second = per_day / 86_400;
     let (unit, of) = match field {
+        DateField::Millisecond => {
+            return checked(one, out, nulls, kept, |x, _| {
+                Some(day_and_time(x, per_day).1 / 1_000_000 % 60_000)
+            })
+        }
         DateField::Hour => (3600, 24),
         DateField::Minute => (60, 60),
         DateField::Second => (1, 60),
@@ -498,9 +600,11 @@ fn date_trunc(
     let per_second = per_day / 86_400;
     let scale = if per_day == 1 { 86_400 } else { 1 };
     let step = match field {
-        DateField::Hour => 3600,
-        DateField::Minute => 60,
-        DateField::Second => 1,
+        DateField::Hour => 3600 * per_second,
+        DateField::Minute => 60 * per_second,
+        DateField::Second => per_second,
+        // Coarser ticks have none within one.
+        DateField::Millisecond => (per_second / 1000).max(1),
         _ => {
             return checked(one, out, nulls, kept, |x, _| {
                 first_day(field, x.div_euclid(per_day))
@@ -513,10 +617,59 @@ fn date_trunc(
     if per_second == 0 {
         return checked(one, out, nulls, kept, |x, _| x.checked_mul(scale));
     }
-    let step = step * per_second;
     checked(one, out, nulls, kept, |x, _| {
         x.div_euclid(step).checked_mul(step)
     })
+}
+
+const NANOS_A_DAY: i64 = 86_400_000_000_000;
+
+/// A date or time counting `per_day` a day: its day from 1970-01-01, and the nanoseconds since
+/// that began.
+fn day_and_time(value: i64, per_day: i64) -> (i64, i64) {
+    let time = value.rem_euclid(per_day) * (NANOS_A_DAY / per_day);
+    (value.div_euclid(per_day), time)
+}
+
+/// How many whole `field`s lie from `from` to `to`, each a day and its nanoseconds, as DuckDB's
+/// `DATE_SUB` counts them; a day's number in its week or year counts days. `None` past an `i64`.
+fn whole_fields(field: DateField, from: (i64, i64), to: (i64, i64)) -> Option<i64> {
+    if from > to {
+        return whole_fields(field, to, from).map(|fields| -fields);
+    }
+    let borrowed = i64::from(from.1 > to.1);
+    let days = (to.0.checked_sub(from.0)?).checked_sub(borrowed)?;
+    let time = to.1 - from.1 + borrowed * NANOS_A_DAY;
+    let of_a_day =
+        |per_day: i64| (days.checked_mul(per_day)?).checked_add(time / (NANOS_A_DAY / per_day));
+    match field {
+        DateField::Year => Some(whole_months(from, to) / 12),
+        DateField::Quarter => Some(whole_months(from, to) / 3),
+        DateField::Month => Some(whole_months(from, to)),
+        DateField::Week => Some(days / 7),
+        DateField::Hour => of_a_day(24),
+        DateField::Minute => of_a_day(1440),
+        DateField::Second => of_a_day(86_400),
+        DateField::Millisecond => of_a_day(86_400_000),
+        DateField::Day | DateField::DayOfWeek | DateField::IsoDayOfWeek | DateField::DayOfYear => {
+            Some(days)
+        }
+    }
+}
+
+/// How many whole months lie from `from` to `to`, not before it. From a day that the month of
+/// `to` does not have, they are whole on its last day.
+fn whole_months(from: (i64, i64), to: (i64, i64)) -> i64 {
+    let (from_year, from_month, from_day) = civil_from_days(from.0);
+    let (year, month, day) = civil_from_days(to.0);
+    let is_last = || civil_from_days(to.0 + 1).2 == 1;
+    let starts_on = if from_day > day && is_last() {
+        day
+    } else {
+        from_day
+    };
+    let months = (year - from_year) * 12 + month - from_month;
+    months - i64::from((starts_on, from.1) > (day, to.1))
 }
 
 /// The day, counted from 1970-01-01, on which the `field` that `day` is in starts. A day's number

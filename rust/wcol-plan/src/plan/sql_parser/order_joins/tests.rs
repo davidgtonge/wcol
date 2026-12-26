@@ -8,6 +8,8 @@ fn tables() -> Vec<TableShape<'static>> {
         TableShape {
             name,
             columns: columns.iter().map(|(name, _)| *name).collect(),
+            #[cfg(feature = "trino")]
+            alike: Vec::new(),
             joins_on: vec![true; columns.len()],
             rows,
             values: Box::new(move |at| Some(values[at])),

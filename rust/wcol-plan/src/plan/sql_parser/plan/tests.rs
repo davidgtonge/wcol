@@ -3,8 +3,9 @@ use crate::plan::logical::Aggregate;
 use crate::plan::sql_parser::parse_query;
 use wcol_aggregate::CountBound;
 use wcol_data::error::{ErrorClass, WcolError};
+use wcol_exec::program::compute::MathFn;
 use wcol_exec::program::compute::{
-    ArithOp, Branch, CastTo, ColumnExpr, Computed, TextMap, Type, Value,
+    ArithOp, Branch, CastTo, ColumnExpr, Computed, Ends, Matches, TextMap, Type, Value,
 };
 use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind, Apply, GroupValue, ValueOp};
 use wcol_predicate::Literal;
@@ -604,7 +605,10 @@ fn arithmetic_and_casts_become_number_columns() {
             cast(4, CastTo::Float),
             int(50),
             arith(ArithOp::Div, 5, 6, Type::Float),
-            ColumnExpr::Floor { column: 7 },
+            ColumnExpr::Math {
+                column: 7,
+                f: MathFn::Floor,
+            },
             cast(8, CastTo::Int32),
             arith(ArithOp::Mul, 9, 6, Type::Int),
             int(-1),
@@ -676,7 +680,10 @@ fn a_tables_floats_compute_and_round() {
                 column: 6,
                 places: 1
             },
-            ColumnExpr::Floor { column: 3 },
+            ColumnExpr::Math {
+                column: 3,
+                f: MathFn::Floor,
+            },
         ]
     );
     assert_eq!(planned.project(), Some(&[7, 1, 8][..]));
@@ -735,12 +742,13 @@ fn a_text_function_becomes_a_text_column() {
         map: TextMap::RegexpReplace {
             pattern: "^https?://([^/]+)/.*$".into(),
             replacement: "\\1".into(),
+            matches: Matches::First,
         },
     };
     assert_eq!(texts.computed[0], Computed { id: 4, expr: host });
     assert_eq!(texts.aggregate().unwrap().group_by, vec![4]);
     let chained = plan(
-        "SELECT LOWER(TRIM(URL)) AS k, SUBSTRING(UPPER(URL), 2, 3), SUBSTR(URL, 2), \
+        "SELECT LOWER(TRIM(URL, ' ')) AS k, SUBSTRING(UPPER(URL), 2, 3), SUBSTR(URL, 2), \
          REPLACE(URL, 'a', 'bc') FROM hits GROUP BY 1, 2, 3, 4",
     )
     .unwrap();
@@ -750,7 +758,13 @@ fn a_text_function_becomes_a_text_column() {
     assert_eq!(
         exprs,
         [
-            map(2, TextMap::Trim),
+            map(
+                2,
+                TextMap::Trim {
+                    ends: Ends::Both,
+                    of: " ".into()
+                }
+            ),
             map(4, TextMap::Lower),
             map(2, TextMap::Upper),
             map(
@@ -896,8 +910,8 @@ fn other_text_functions_are_refused() {
         "rpad(URL, 8, '*')",
         "length_grapheme(URL)",
         "octet_length(URL)",
-        "ltrim(URL, 'a')",
-        "split_part(URL, '/', 3)",
+        "ltrim(URL, Title)",
+        "split_part(URL, Title, 1)",
         "regexp_extract(URL, '.', 0)",
         "concat_ws(Title, URL, 'a')",
     ] {

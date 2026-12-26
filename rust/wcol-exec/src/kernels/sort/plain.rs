@@ -154,6 +154,11 @@ pub(crate) fn push_bytes(col: &mut PlainCol, value: &[u8], present: u8) -> WcolR
     Ok(())
 }
 
+/// Put the rows `order` names in the order of `keys`, those tied on every key as they were.
+pub(crate) fn order_rows(order: &mut [usize], columns: &[PlainCol], keys: &[(usize, RowSortKey)]) {
+    order.sort_by(|&a, &b| cmp_rows(columns, keys, a, b));
+}
+
 pub(crate) fn cmp_rows(
     columns: &[PlainCol],
     keys: &[(usize, RowSortKey)],

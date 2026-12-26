@@ -16,7 +16,7 @@ use wcol_data::{
     WcolColumn,
 };
 
-use crate::program::compute::TextMap;
+use crate::program::compute::{Ends, Matches, TextMap};
 pub(crate) use regex::REGEX_BYTES;
 pub use regex::{parses, Regex, RegexError, Replace};
 
@@ -33,7 +33,8 @@ impl Growth {
     /// The bound of `map`. A replacement writes the value's bytes outside the match, each
     /// group the rewrite names, at most the match, and the rewrite's own bytes: so with `n`
     /// groups named, at most `max(1, n)` times the value besides the rewrite. It counts each
-    /// backslash as a group, so it holds whether or not the rewrite parses. A code point's
+    /// backslash as a group, so it holds whether or not the rewrite parses. Of all matches, there
+    /// is at most one for each byte and one more, each writing the rewrite's bytes. A code point's
     /// other case is at most half again as long, two bytes for three, `REPLACE` writes at most
     /// `to` for each `from` of a value, and an affix its own bytes once a value.
     pub fn of(map: &TextMap) -> Self {
@@ -43,22 +44,29 @@ impl Growth {
             text: 0,
         };
         match map {
-            TextMap::RegexpReplace { replacement, .. } => {
+            TextMap::RegexpReplace {
+                replacement,
+                matches,
+                ..
+            } => {
                 let groups = replacement.bytes().filter(|&b| b == b'\\').count();
+                let each = match matches {
+                    Matches::First => 0,
+                    Matches::All => replacement.len(),
+                };
                 Self {
                     text: replacement.len(),
-                    ..times(groups.max(1), 1)
+                    ..times(groups.max(1) + each, 1)
                 }
             }
             TextMap::Lower | TextMap::Upper => times(3, 2),
             TextMap::Replace { from, to } if to.len() > from.len() && !from.is_empty() => {
                 times(to.len(), from.len())
             }
-            TextMap::Trim
-            | TextMap::TrimStart
-            | TextMap::TrimEnd
+            TextMap::Trim { .. }
             | TextMap::Replace { .. }
-            | TextMap::Substring { .. } => times(1, 1),
+            | TextMap::Substring { .. }
+            | TextMap::SplitPart { .. } => times(1, 1),
             TextMap::Affix { before, after } => Self {
                 text: before.len() + after.len(),
                 ..times(1, 1)
@@ -87,13 +95,16 @@ pub struct Text {
 
 /// A [`TextMap`], its pattern compiled.
 enum Map {
-    /// Boxed: its two engines and their caches are large.
-    Regexp(Box<Replace>),
+    /// The first match. Boxed: its two engines and their caches are large.
+    ReplaceFirst(Box<Replace>),
+    /// Each match.
+    ReplaceAll(Box<Replace>),
     Lower,
     Upper,
-    Trim,
-    TrimStart,
-    TrimEnd,
+    Trim {
+        ends: Ends,
+        of: CharSet,
+    },
     Replace {
         from: String,
         to: String,
@@ -101,6 +112,10 @@ enum Map {
     Substring {
         skip: usize,
         length: Option<usize>,
+    },
+    SplitPart {
+        separator: String,
+        part: i64,
     },
     Affix {
         before: String,
@@ -114,12 +129,20 @@ impl Map {
             TextMap::RegexpReplace {
                 pattern,
                 replacement,
-            } => Self::Regexp(Box::new(Replace::new(pattern, replacement)?)),
+                matches,
+            } => {
+                let replace = Box::new(Replace::new(pattern, replacement)?);
+                match matches {
+                    Matches::First => Self::ReplaceFirst(replace),
+                    Matches::All => Self::ReplaceAll(replace),
+                }
+            }
             TextMap::Lower => Self::Lower,
             TextMap::Upper => Self::Upper,
-            TextMap::Trim => Self::Trim,
-            TextMap::TrimStart => Self::TrimStart,
-            TextMap::TrimEnd => Self::TrimEnd,
+            TextMap::Trim { ends, of } => Self::Trim {
+                ends: *ends,
+                of: CharSet::new(of),
+            },
             TextMap::Replace { from, to } => Self::Replace {
                 from: from.clone(),
                 to: to.clone(),
@@ -128,6 +151,10 @@ impl Map {
                 skip: (start.checked_sub(1)).ok_or("SUBSTRING from before the first code point")?
                     as usize,
                 length: length.map(|length| length as usize),
+            },
+            TextMap::SplitPart { separator, part } => Self::SplitPart {
+                separator: separator.clone(),
+                part: *part,
             },
             TextMap::Affix { before, after } => Self::Affix {
                 before: before.clone(),
@@ -140,22 +167,26 @@ impl Map {
     /// ([`first_seen`]): only for a replacement the automata run, about five times the cost
     /// of a planned one.
     fn repeats_cost(&self) -> bool {
-        matches!(self, Self::Regexp(replace) if !replace.regex.planned())
+        matches!(self, Self::ReplaceFirst(replace) | Self::ReplaceAll(replace)
+            if !replace.regex.planned())
     }
 
     /// `value` mapped, onto `out`: the map is matched once a value, and its loop over the
     /// value's bytes is its own. A replacement takes any bytes; the others need UTF-8.
     fn map_into(&mut self, value: &[u8], out: &mut Vec<u8>) -> WcolResult<()> {
         match self {
-            Self::Regexp(replace) => replace.replace_into(value, out),
+            Self::ReplaceFirst(replace) => replace.replace_first(value, out),
+            Self::ReplaceAll(replace) => replace.replace_all(value, out),
             Self::Lower => cased_into(utf8(value)?, out, u8::to_ascii_lowercase, lower),
             Self::Upper => cased_into(utf8(value)?, out, u8::to_ascii_uppercase, upper),
-            Self::Trim => out.extend_from_slice(utf8(value)?.trim_matches(is_space).as_bytes()),
-            Self::TrimStart => {
-                out.extend_from_slice(utf8(value)?.trim_start_matches(is_space).as_bytes())
-            }
-            Self::TrimEnd => {
-                out.extend_from_slice(utf8(value)?.trim_end_matches(is_space).as_bytes())
+            Self::Trim { ends, of } => {
+                let (value, stripped) = (utf8(value)?, |c| of.contains(c));
+                let kept = match ends {
+                    Ends::Both => value.trim_matches(stripped),
+                    Ends::Start => value.trim_start_matches(stripped),
+                    Ends::End => value.trim_end_matches(stripped),
+                };
+                out.extend_from_slice(kept.as_bytes());
             }
             Self::Replace { from, to } => replaced_into(utf8(value)?, from, to, out),
             &mut Self::Substring { skip, length } => {
@@ -163,6 +194,10 @@ impl Map {
                 let rest = &value[char_start(value, skip)..];
                 let end = length.map_or(rest.len(), |length| char_start(rest, length));
                 out.extend_from_slice(&rest.as_bytes()[..end]);
+            }
+            Self::SplitPart { separator, part } => {
+                let piece = split_part(utf8(value)?, separator, *part);
+                out.extend_from_slice(piece.as_bytes());
             }
             Self::Affix { before, after } => {
                 out.extend_from_slice(before.as_bytes());
@@ -215,13 +250,26 @@ fn lower(c: char) -> char {
     lower.next().unwrap_or(c)
 }
 
-/// Whether DuckDB's `TRIM` takes `c` for a space: one of Unicode's space separators.
-fn is_space(c: char) -> bool {
-    matches!(
-        c,
-        ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
-    )
+/// The code points a TRIM strips. An ASCII one is a bit to test; the others are searched as
+/// `char`s, a tenth of what decoding them from a text costs a value.
+struct CharSet {
+    ascii: u128,
+    others: Vec<char>,
+}
+
+impl CharSet {
+    fn new(of: &str) -> Self {
+        let (ascii, others): (Vec<char>, _) = of.chars().partition(char::is_ascii);
+        let ascii = (ascii.into_iter()).fold(0, |bits, c| bits | 1u128 << c as u32);
+        Self { ascii, others }
+    }
+
+    fn contains(&self, c: char) -> bool {
+        match c.is_ascii() {
+            true => self.ascii >> c as u32 & 1 != 0,
+            false => self.others.contains(&c),
+        }
+    }
 }
 
 /// `value` with each `from`, left to right, replaced by `to`, onto `out`: an empty `from`
@@ -236,6 +284,30 @@ fn replaced_into(value: &str, from: &str, to: &str, out: &mut Vec<u8>) {
         }
     }
     out.extend_from_slice(&value.as_bytes()[done..]);
+}
+
+/// The piece of `value` that [`TextMap::SplitPart`] of `separator` and `part` gives.
+fn split_part<'a>(value: &'a str, separator: &str, part: i64) -> &'a str {
+    // Past `usize`, past every value's pieces.
+    let nth = usize::try_from(part.unsigned_abs()).unwrap_or(usize::MAX);
+    let Some(skip) = nth.checked_sub(1) else {
+        return "";
+    };
+    if separator.is_empty() {
+        let mut chars = value.char_indices();
+        let found = match part > 0 {
+            true => chars.nth(skip),
+            false => chars.nth_back(skip),
+        };
+        return found.map_or("", |(at, c)| &value[at..at + c.len_utf8()]);
+    }
+    // Counted from the first, as `rsplit` would pair overlapping separators from the end.
+    let skip = match part > 0 {
+        true => Some(skip),
+        false => value.split(separator).count().checked_sub(nth),
+    };
+    let piece = skip.and_then(|skip| value.split(separator).nth(skip));
+    piece.unwrap_or("")
 }
 
 /// Where `value`'s code point after the first `skip` starts: its end if it has no more.

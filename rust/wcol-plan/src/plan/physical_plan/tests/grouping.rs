@@ -314,11 +314,13 @@ fn distincts_of_two_columns_hash_however_few_their_groups() {
     meta.leaves[1].distinct_upper = Some(50);
     let plan = grouped(vec![0, 1], vec![], vec![distinct(0), distinct(1)]);
     let lower = |config| lower_to_physical(&plan, &meta, &nodes(1), &config);
-    let hashed = placed(lower(PhysicalPlannerConfig::default()).unwrap());
-    assert_eq!(hash(&hashed).map(|(_, partitions)| partitions), Some(2));
+    // A host of one reducer, as a browser's one thread is, gets the two they need.
     let mut one = PhysicalPlannerConfig::default();
     one.hash_aggregate.reducers = Some(FixedReducers::new(1).unwrap());
-    assert!(matches!(lower(one), Err(PlaceError::Unsupported(_))));
+    for config in [PhysicalPlannerConfig::default(), one] {
+        let hashed = placed(lower(config).unwrap());
+        assert_eq!(hash(&hashed).map(|(_, partitions)| partitions), Some(2));
+    }
 }
 
 #[test]

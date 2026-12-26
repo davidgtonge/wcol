@@ -1,6 +1,6 @@
 //! Expressions: operators by precedence, literals, aggregates, windows, CASE and calls.
 
-use super::super::plan::decimal_literal;
+use super::super::plan::{decimal_literal, interval_unit};
 use super::super::walk::size;
 use super::*;
 use wcol_predicate::CmpOp;
@@ -87,6 +87,11 @@ impl<'a> Parser<'a> {
             }
             TokKind::Ident => {
                 let id = self.parse_ident()?;
+                if id.0.eq_ignore_ascii_case("interval")
+                    && matches!(self.cur.kind, TokKind::Str | TokKind::Int)
+                {
+                    return self.parse_interval();
+                }
                 // `DATE '2020-01-02'` is its string cast to a DATE, and so of a TIMESTAMP.
                 let typed = ["date", "timestamp", "timestamptz"];
                 if self.cur.kind == TokKind::Str
@@ -101,6 +106,15 @@ impl<'a> Parser<'a> {
                     let to = self.parse_type()?;
                     self.expect(TokKind::RParen)?;
                     return Ok(Expr::Cast { expr, to });
+                }
+                // `TRY_CAST(x AS t)` is a call of the cast.
+                if id.0.eq_ignore_ascii_case("try_cast") && self.eat(TokKind::LParen)? {
+                    let expr = Box::new(self.parse_expr_bp(0)?);
+                    self.expect(TokKind::KwAs)?;
+                    let to = self.parse_type()?;
+                    self.expect(TokKind::RParen)?;
+                    let args = vec![Expr::Cast { expr, to }];
+                    return Ok(Expr::Call { name: id, args });
                 }
                 if self.cur.kind == TokKind::LParen {
                     self.bump()?;
@@ -185,6 +199,36 @@ impl<'a> Parser<'a> {
                 self.cur.start,
             )),
         }
+    }
+
+    /// What follows `INTERVAL`, `'1 year'`, `5 DAY` or `'3' MONTH`, as that text cast to an
+    /// INTERVAL, which planning reads.
+    fn parse_interval(&mut self) -> PResult<Expr<'a>> {
+        let count = self.cur;
+        self.bump()?;
+        let mut text = match count.kind {
+            TokKind::Str => string_value(count.lex),
+            _ => count.lex.into(),
+        };
+        // `INTERVAL '1' "day"` is of no unit, and named day.
+        if self.cur.kind == TokKind::Ident
+            && !self.is_quoted()
+            && interval_unit(self.cur.lex).is_some()
+        {
+            // Before a unit, one number alone: `'1 year 2' MONTH` is no interval of DuckDB's.
+            if text.trim().parse::<i64>().is_err() {
+                return Err(ParseError::unsupported(
+                    "INTERVAL 'n' before a unit takes a whole number",
+                    count.start,
+                ));
+            }
+            text = format!("{text} {}", self.cur.lex).into();
+            self.bump()?;
+        }
+        Ok(Expr::Cast {
+            expr: Box::new(Expr::Str(text)),
+            to: Ident("INTERVAL"),
+        })
     }
 
     pub(super) fn parse_aggregate(&mut self) -> PResult<Expr<'a>> {
@@ -501,8 +545,8 @@ impl<'a> Parser<'a> {
 
     /// What follows `name(`, up to its `)`: `extract(unit FROM expr)` as `extract('unit', expr)`,
     /// `position(found IN text)` as `strpos(text, found)`, `substring(text FROM start FOR length)`
-    /// as with commas, `ifnull(a, b)` as `coalesce(a, b)`, and `if(predicate, then, otherwise)` as
-    /// the `CASE` it is.
+    /// as with commas, `trim(LEADING found FROM text)` as `ltrim(text, found)`, `ifnull(a, b)` as
+    /// `coalesce(a, b)`, and `if(predicate, then, otherwise)` as the `CASE` it is.
     fn parse_call(&mut self, name: Ident<'a>) -> PResult<Expr<'a>> {
         let is = |function: &str| name.0.eq_ignore_ascii_case(function);
         if is("if") {
@@ -520,6 +564,9 @@ impl<'a> Parser<'a> {
             self.expect(TokKind::KwFrom)?;
             let args = vec![unit, self.parse_expr_bp(0)?];
             return Ok(Expr::Call { name, args });
+        }
+        if is("trim") {
+            return self.parse_trim(name);
         }
         let mut args = match self.cur.kind {
             TokKind::RParen => Vec::new(),

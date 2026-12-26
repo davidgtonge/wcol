@@ -4,6 +4,7 @@
 //! host reads it to decide anything.
 
 use std::borrow::Cow;
+use std::fmt;
 
 pub type WcolResult<T> = Result<T, WcolError>;
 
@@ -37,12 +38,19 @@ impl ErrorClass {
 /// A failure and its [`ErrorClass`]. A bare message converts to [`ErrorClass::Bug`]: an
 /// error nobody classed is a broken invariant, such as a host breaking its contract or a
 /// program that does not decode. Failures of any other class say so with [`Self::new`].
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{message}")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WcolError {
     class: ErrorClass,
     message: Cow<'static, str>,
 }
+
+impl fmt::Display for WcolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for WcolError {}
 
 impl WcolError {
     pub fn new(class: ErrorClass, message: impl Into<Cow<'static, str>>) -> Self {
@@ -61,7 +69,7 @@ impl WcolError {
     }
 
     /// The same failure, its message led by `what`.
-    pub fn context(self, what: impl core::fmt::Display) -> Self {
+    pub fn context(self, what: impl fmt::Display) -> Self {
         Self::new(self.class, format!("{what}: {}", self.message))
     }
 }

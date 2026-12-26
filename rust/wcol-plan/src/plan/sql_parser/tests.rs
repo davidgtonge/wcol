@@ -86,11 +86,29 @@ fn limit_and_offset_in_either_order() {
     for sql in [
         "SELECT COUNT(*) FROM hits LIMIT 10 OFFSET 100",
         "SELECT COUNT(*) FROM hits OFFSET 100 LIMIT 10",
+        "SELECT COUNT(*) FROM hits OFFSET 100 ROWS FETCH FIRST 10 ROWS ONLY",
     ] {
         let query = parse_query(sql).unwrap();
         assert_eq!((query.limit, query.offset), (Some(10), Some(100)), "{sql}");
     }
     assert!(parse_query("SELECT COUNT(*) FROM hits LIMIT 1 LIMIT 2").is_err());
+    let query = parse_query("SELECT a FROM hits FETCH FIRST 3 ROWS ONLY").unwrap();
+    assert_eq!((query.limit, query.alias), (Some(3), None));
+}
+
+/// A word that goes on with a query, or in a TRIM, is a name in quotes.
+#[test]
+fn a_quoted_word_is_a_name() {
+    let query = parse_query(r#"SELECT a FROM hits "fetch" LIMIT 1"#).unwrap();
+    assert_eq!(query.alias, Some(Ident("fetch")));
+    for word in ["both", "leading", "trailing"] {
+        let sql = format!(r#"SELECT TRIM("{word}") FROM hits"#);
+        let trimmed = Expr::Call {
+            name: Ident("TRIM"),
+            args: vec![Expr::Ident(Ident(word))],
+        };
+        assert_eq!(parse_query(&sql).unwrap().select[0].expr, trimmed);
+    }
 }
 
 #[test]
@@ -1354,6 +1372,28 @@ fn the_lowest_integer_is_read_with_its_sign() {
     let product = first("SELECT -9223372036854775808 * 1 FROM t").unwrap();
     assert!(
         matches!(product, Expr::Binary { op: BinOp::Mul, left, .. } if *left == Expr::Int(i64::MIN))
+    );
+}
+
+/// A quoted name after `INTERVAL '1'` is the column's, as in DuckDB, and not a unit.
+#[test]
+fn a_quoted_alias_is_no_unit_of_an_interval() {
+    let interval = |sql| {
+        let query = parse_query(sql).unwrap();
+        let item = query.select[0].clone();
+        let Expr::Cast { expr, .. } = item.expr else {
+            panic!("{sql}: {:?}", item.expr)
+        };
+        (*expr, item.alias.map(|Ident(name)| name.to_string()))
+    };
+    let text = |text: &str| Expr::Str(text.to_string().into());
+    assert_eq!(
+        interval(r#"SELECT INTERVAL '1' "day" FROM t"#),
+        (text("1"), Some("day".into()))
+    );
+    assert_eq!(
+        interval("SELECT INTERVAL '1' day FROM t"),
+        (text("1 day"), None)
     );
 }
 

@@ -9,8 +9,10 @@ use crate::plan::execution_graph::{
     build_range_sort_graph, build_row_graph, row_root_program, ExecutionPlan, TaskWork,
 };
 use crate::plan::logical::WcolLogicalPlan;
-#[cfg(feature = "csv")]
+#[cfg(any(feature = "csv", feature = "native"))]
 use crate::plan::physical_plan::lower_splits;
+#[cfg(feature = "csv")]
+use crate::plan::physical_plan::split_nodes;
 use crate::plan::physical_plan::{
     lower_to_physical, Merge, ParquetMetadataCatalog, PhysicalPlannerConfig, ScanPlan, Shape, Sink,
     WcolPhysicalPlan,
@@ -20,9 +22,11 @@ use crate::plan::result::{
     export_steps, finalize_steps, result_columns, row_file, row_frames, row_steps,
     window_root_steps, window_task_steps,
 };
+#[cfg(feature = "trino")]
+use crate::plan::sql_parser::from_trino;
 use crate::plan::sql_parser::{
-    arrange, break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Names,
-    NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem, TableShape, Written,
+    arrange, break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Dialect,
+    Names, NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem, Sql, TableShape, Written,
 };
 use crate::plan::table_files::TableFiles;
 use wcol_aggregate::agg::AggError;
@@ -30,7 +34,7 @@ use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::OwnedWcolBatch;
-use wcol_exec::program::compute::{ArithOp, ColumnExpr, Computed, Type};
+use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::types::{GroupValue, NodeId, Num, Operand};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
@@ -101,7 +105,7 @@ pub(crate) fn row_id_catalog_column() -> CatalogColumn {
 /// the rest INT64 ([`ColumnExpr::ty`]), NULL where its input is, so the reducer proves nothing
 /// of it that its input's entry does not prove. Two numbers' arithmetic or comparison is NULL
 /// where either may be; a `CASE`, a remainder (by zero) and a float's arithmetic (past f64)
-/// may be NULL anywhere. It has no logical type: what its integer means is for its result
+/// may be NULL anywhere, as a `TRY_CAST` to an integer may. It has no logical type: what its integer means is for its result
 /// column's print to say, as an answer and an export read it
 /// ([`row_export`](super::result::row_export)).
 pub(crate) fn computed_catalog_column(
@@ -138,15 +142,23 @@ pub(crate) fn computed_catalog_column(
     };
     let may_be_null = match *expr {
         ColumnExpr::Case { .. }
+        | ColumnExpr::Cast {
+            to: CastTo::TryInt32 | CastTo::TryInt64,
+            ..
+        }
         | ColumnExpr::Arith {
             op: ArithOp::Rem, ..
         }
         | ColumnExpr::Arith {
             of: Type::Float, ..
         } => true,
-        ColumnExpr::Arith { left, right, .. } | ColumnExpr::Compare { left, right, .. } => {
-            read(left)?.may_be_null() || read(right)?.may_be_null()
-        }
+        ColumnExpr::Arith { left, right, .. }
+        | ColumnExpr::Compare { left, right, .. }
+        | ColumnExpr::DateSub {
+            from: left,
+            to: right,
+            ..
+        } => read(left)?.may_be_null() || read(right)?.may_be_null(),
         ColumnExpr::Concat { ref parts } => (parts.iter()).try_fold(false, |any, &part| {
             Ok::<_, WcolError>(any || read(part)?.may_be_null())
         })?,
@@ -240,6 +252,14 @@ pub(crate) fn lower(
             logical,
             csv.splits(),
             metadata,
+            split_nodes(logical, &nodes),
+            config,
+        )?),
+        #[cfg(feature = "native")]
+        TableFiles::Held(held) => WcolPhysicalPlan::Scans(lower_splits(
+            logical,
+            held.splits(),
+            metadata,
             &nodes,
             config,
         )?),
@@ -262,20 +282,27 @@ pub(crate) fn lower_rows(
 /// [`parse_arranged`], its joins, set operations and EXISTS rewritten ([`unnest`]); the names
 /// the rewrites make up kept in `names`.
 pub(crate) fn parse_sql<'s>(
-    sql: &'s str,
+    sql: Sql<'s>,
     tables: &[TableShape<'_>],
     names: &'s Names,
 ) -> WcolResult<Written<'s>> {
     unnest(parse_arranged(sql, tables, names)?, tables, names).map_err(sql_error)
 }
 
-/// `sql`, of `tables`, parsed, its columns named and joins ordered ([`arrange`]).
+/// `sql`, of `tables`, parsed, of either dialect one tree, its columns named and joins ordered
+/// ([`arrange`]).
 pub(crate) fn parse_arranged<'s>(
-    sql: &'s str,
+    sql: Sql<'s>,
     tables: &[TableShape<'_>],
     names: &'s Names,
 ) -> WcolResult<Written<'s>> {
-    let mut written = parse_query(sql)?;
+    let mut written = parse_query(sql.text)?;
+    match sql.dialect {
+        Dialect::DuckDb => {}
+        #[cfg(feature = "trino")]
+        Dialect::Trino => from_trino(&mut written, sql.text, tables, names)
+            .map_err(|err| sql_error(err).context("Trino's SQL may mean another thing here"))?,
+    }
     arrange(&mut written, tables, names).map_err(sql_error)?;
     Ok(written)
 }
@@ -300,7 +327,7 @@ pub fn plan_sql(sql: &str, footer: &Plan) -> WcolResult<PlannedQuery> {
 
 fn plan_leaves(sql: &str, leaves: &[Leaf]) -> WcolResult<PlannedQuery> {
     let names = Names::default();
-    let (query, written) = inline(&parse_sql(sql, &[], &names)?, &[]).map_err(sql_error)?;
+    let (query, written) = inline(&parse_sql(sql.into(), &[], &names)?, &[]).map_err(sql_error)?;
     plan_inlined(query, &written, leaves, &[])
 }
 

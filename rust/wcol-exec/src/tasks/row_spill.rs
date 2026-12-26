@@ -47,6 +47,9 @@ const BLOCKS: usize = 2 * BLOCK_BYTES + WCS_MAX_FRAME;
 /// What a task that may spill has in its floor for it, so that refused any growth it still can:
 /// its blocks, and where the parts of some hundred runs lie.
 pub(crate) const FLOOR_BYTES: usize = BLOCKS + (64 << 10);
+/// What a run worth its writes and reads takes: a block of rows for each part. A task with room
+/// for less spills so often that the list of where its parts lie outgrows its floor.
+pub(crate) const RUN_BYTES: usize = PARTS * BLOCK_BYTES;
 /// The bytes of rows encoded at a time, and of a block decoded at a time.
 const STEP_BYTES: usize = 64 << 10;
 

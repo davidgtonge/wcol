@@ -1,14 +1,23 @@
 //! DuckDB's functions by name: each one the scan computes, or other expressions it does.
 
 use super::case::{coalesce, is_null, null_if};
+use super::columns::cast_to;
 use super::literal::expr_to_literal;
-use super::pattern::escaped;
+use super::pattern::{escaped, regex_options};
 use super::{day, scaled, Columns, PlanError};
 use crate::plan::sql_parser::{BinOp, Expr, Ident};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::Replace;
-use wcol_exec::program::compute::{ArithOp, Branch, ColumnExpr, TextMap, Type, Value};
+use wcol_exec::program::compute::{
+    ArithOp, Branch, CastTo, ColumnExpr, Ends, Matches, MathFn, TextMap, Type, Value,
+};
 use wcol_predicate::{CmpOp, Literal, Predicate};
+
+/// What DuckDB's TRIM strips of a text unless told: Unicode's space separators.
+const SPACES: &str = " \u{A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\
+                      \u{2007}\u{2008}\u{2009}\u{200A}\u{202F}\u{205F}\u{3000}";
+
+const NOT_COMPUTED: PlanError = PlanError::Unsupported("a function WCOL does not compute");
 
 /// DuckDB's function `name`, in lower case, of `args` as the expression it is, where it is one
 /// whatever its arguments' types.
@@ -19,6 +28,12 @@ pub(in crate::plan::sql_parser) fn expression<'a>(
     Some(match (name, args) {
         ("date_part" | "datepart", [field, value]) => {
             call("extract", [field.clone(), value.clone()])
+        }
+        // A cast that never fails is its own TRY_CAST.
+        ("try_cast", [cast @ Expr::Cast { to, .. }])
+            if !matches!(cast_to(*to), Some(CastTo::Int32 | CastTo::Int64)) =>
+        {
+            cast.clone()
         }
         ("datetrunc", [field, value]) => call("date_trunc", [field.clone(), value.clone()]),
         // `YEAR(x)` is EXTRACT(YEAR FROM x), and so for each field.
@@ -36,6 +51,12 @@ pub(in crate::plan::sql_parser) fn expression<'a>(
             call("substring", [text.clone(), Expr::Int(1), length.clone()])
         }
         ("strpos" | "instr", [text, Expr::Str(found)]) => position(text, found),
+        // DuckDB's `LOG` is of base 10, and of two numbers the second's in the first.
+        ("log", [value]) => call("log10", [value.clone()]),
+        ("log", [base, value]) => {
+            let log = |of: &Expr<'a>| call("log10", [of.clone()]);
+            binary(BinOp::Div, log(value), log(base))
+        }
         _ => return None,
     })
 }
@@ -48,6 +69,7 @@ impl Columns<'_, '_> {
             ("todatetime", [seconds]) => return self.resolve_kind(seconds, ColumnKind::Number),
             ("extract", [Expr::Str(field), value]) => self.date(field, value, false)?,
             ("date_trunc", [Expr::Str(field), value]) => self.date(field, value, true)?,
+            ("strftime", [time, format]) => self.strftime(time, format)?,
             // DuckDB's `length` counts characters; its `strlen`, bytes.
             ("length" | "char_length" | "character_length", [text]) => ColumnExpr::CharLength {
                 text: self.resolve_kind(text, ColumnKind::Text)?,
@@ -55,27 +77,63 @@ impl Columns<'_, '_> {
             ("strlen", [text]) => ColumnExpr::ByteLength {
                 text: self.resolve_kind(text, ColumnKind::Text)?,
             },
+            ("try_cast", [cast @ Expr::Cast { expr, to }]) => {
+                return self.cast(cast, expr, *to, CastTo::or_null)
+            }
             ("floor", [value]) => {
                 self.jumping([value])?;
-                ColumnExpr::Floor {
+                ColumnExpr::Math {
                     column: self.number(value)?,
+                    f: MathFn::Floor,
                 }
             }
+            ("sqrt", [value]) => self.math(value, MathFn::Sqrt)?,
+            ("ln", [value]) => self.math(value, MathFn::Ln)?,
+            ("log10", [value]) => self.math(value, MathFn::Log10)?,
+            ("exp", [value]) => self.math(value, MathFn::Exp)?,
+            ("power" | "pow", [base, exponent]) => ColumnExpr::Arith {
+                op: ArithOp::Pow,
+                left: self.double(base)?,
+                right: self.double(exponent)?,
+                of: Type::Float,
+            },
             ("round", args) => return self.round(args),
-            ("nullif", [value, other]) => return self.resolve(&null_if(value, other)),
-            ("coalesce", [values @ .., last]) => return self.resolve(&coalesce(values, last)),
+            ("nullif", [value, other]) => {
+                let value = null_if(&self.once(value)?, &self.once(other)?);
+                return self.resolve(&value);
+            }
+            ("coalesce", [values @ .., last]) => {
+                let values = self.each_once(values)?;
+                return self.resolve(&coalesce(&values, last));
+            }
             ("mod", [left, right]) => {
                 return self.resolve(&binary(BinOp::Rem, left.clone(), right.clone()))
             }
             ("regexp_replace", [text, Expr::Str(pattern), Expr::Str(replacement)]) => {
-                self.regexp_replace(text, pattern, replacement)?
+                self.regexp_replace(text, pattern, replacement, "")?
             }
+            (
+                "regexp_replace",
+                [text, Expr::Str(pattern), Expr::Str(replacement), Expr::Str(options)],
+            ) => self.regexp_replace(text, pattern, replacement, options)?,
             ("lower" | "lcase", [text]) => self.map_text(text, TextMap::Lower)?,
             ("upper" | "ucase", [text]) => self.map_text(text, TextMap::Upper)?,
-            ("trim", [text]) => self.map_text(text, TextMap::Trim)?,
+            ("trim", args) => self.trim(Ends::Both, args)?,
+            ("ltrim", args) => self.trim(Ends::Start, args)?,
+            ("rtrim", args) => self.trim(Ends::End, args)?,
+            ("date_sub" | "datesub", [Expr::Str(field), from, to]) => {
+                self.date_sub(field, from, to)?
+            }
             ("replace", [text, Expr::Str(from), Expr::Str(to)]) => {
                 let (from, to) = (from.to_string(), to.to_string());
                 self.map_text(text, TextMap::Replace { from, to })?
+            }
+            ("split_part", [text, Expr::Str(separator), part]) => {
+                let Some(Literal::Int(part)) = expr_to_literal(part) else {
+                    return Err(PlanError::Unsupported("SPLIT_PART of a part but a number"));
+                };
+                let separator = separator.to_string();
+                self.map_text(text, TextMap::SplitPart { separator, part })?
             }
             ("substring" | "substr", [text, Expr::Int(start), length @ ..]) => {
                 self.substring(text, *start, length)?
@@ -83,6 +141,21 @@ impl Columns<'_, '_> {
             _ => return self.composed(name, args),
         };
         self.add(computed)
+    }
+
+    /// `f` of number `value` as a DOUBLE.
+    fn math(&mut self, value: &Expr<'_>, f: MathFn) -> Result<ColumnExpr, PlanError> {
+        let column = self.double(value)?;
+        Ok(ColumnExpr::Math { column, f })
+    }
+
+    /// The column of number `value`, a DECIMAL as the double it casts to.
+    fn double(&mut self, value: &Expr<'_>) -> Result<u32, PlanError> {
+        let column = self.operand(value)?;
+        match self.scale(column) {
+            None => Ok(column),
+            scale => self.float(column, scale),
+        }
     }
 
     /// `ROUND(value, places)`, of `args`: DuckDB's of an integer is the integer.
@@ -102,17 +175,25 @@ impl Columns<'_, '_> {
         text: &Expr<'_>,
         pattern: &str,
         replacement: &str,
+        options: &str,
     ) -> Result<ColumnExpr, PlanError> {
-        Replace::new(pattern, replacement).map_err(|why| {
+        let matches = match options.contains('g') {
+            true => Matches::All,
+            false => Matches::First,
+        };
+        let (pattern, flags) = regex_options(pattern, &options.replace('g', ""))?;
+        let pattern = format!("{flags}{pattern}");
+        Replace::new(&pattern, replacement).map_err(|why| {
             let refused = "a REGEXP_REPLACE pattern or rewrite the scan cannot run as RE2 does";
             PlanError::UnsupportedFor(refused, why.to_string().into())
         })?;
-        let (pattern, replacement) = (pattern.to_string(), replacement.to_string());
+        let replacement = replacement.to_string();
         self.map_text(
             text,
             TextMap::RegexpReplace {
                 pattern,
                 replacement,
+                matches,
             },
         )
     }
@@ -141,8 +222,12 @@ impl Columns<'_, '_> {
 
     /// [`Self::call`] of a function that is other expressions the scan computes.
     fn composed(&mut self, name: &str, args: &[Expr<'_>]) -> Result<u32, PlanError> {
-        if let Some(expr) = expression(name, args) {
-            return self.resolve(&expr);
+        if expression(name, args).is_some() {
+            let args = self.each_once(args)?;
+            return match expression(name, &args) {
+                Some(expr) => self.resolve(&expr),
+                None => Err(NOT_COMPUTED),
+            };
         }
         match (name, args) {
             ("abs", [value]) => self.absolute(value),
@@ -159,10 +244,12 @@ impl Columns<'_, '_> {
                 Some(Literal::Int(start @ ..0)) => self.last(text, start.saturating_neg()),
                 _ => Err(PlanError::Unsupported("SUBSTRING from other than a number")),
             },
-            ("ltrim", [text]) => self.mapped(text, TextMap::TrimStart),
-            ("rtrim", [text]) => self.mapped(text, TextMap::TrimEnd),
-            _ => Err(PlanError::Unsupported("a function WCOL does not compute")),
+            _ => Err(NOT_COMPUTED),
         }
+    }
+
+    fn each_once<'e>(&mut self, args: &[Expr<'e>]) -> Result<Vec<Expr<'e>>, PlanError> {
+        args.iter().map(|arg| self.once(arg)).collect()
     }
 
     /// Each value of text `expr` mapped by `map`.
@@ -171,9 +258,19 @@ impl Columns<'_, '_> {
         Ok(ColumnExpr::MapText { text, map })
     }
 
-    fn mapped(&mut self, text: &Expr<'_>, map: TextMap) -> Result<u32, PlanError> {
-        let mapped = self.map_text(text, map)?;
-        self.add(mapped)
+    /// `args`, a text and perhaps the characters to strip, without those at its `ends`.
+    fn trim(&mut self, ends: Ends, args: &[Expr<'_>]) -> Result<ColumnExpr, PlanError> {
+        let (text, of) = match args {
+            [text] => (text, SPACES),
+            [text, Expr::Str(of)] => (text, of.as_ref()),
+            _ => {
+                return Err(PlanError::Unsupported(
+                    "TRIM but of a text and of characters in quotes",
+                ))
+            }
+        };
+        let of = of.to_string();
+        self.map_text(text, TextMap::Trim { ends, of })
     }
 
     /// `0 - value`.
@@ -240,7 +337,8 @@ impl Columns<'_, '_> {
             return Ok(value);
         }
         let column = self.opposite(value)?;
-        let floor = self.add(ColumnExpr::Floor { column })?;
+        let f = MathFn::Floor;
+        let floor = self.add(ColumnExpr::Math { column, f })?;
         self.opposite(floor)
     }
 
@@ -330,8 +428,8 @@ impl Columns<'_, '_> {
                 ))
             }
         };
-        let to = counted(field, per_year, to);
-        let from = counted(field, per_year, from);
+        let to = counted(field, per_year, &self.once(to)?);
+        let from = counted(field, per_year, &self.once(from)?);
         self.resolve(&binary(BinOp::Sub, to, from))
     }
 }

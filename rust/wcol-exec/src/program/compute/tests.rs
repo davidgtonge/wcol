@@ -22,15 +22,34 @@ fn expressions_round_trip() {
             field: DateField::Month,
             ticks: Ticks::Days,
         },
+        ColumnExpr::DateSub {
+            field: DateField::Millisecond,
+            from: 3,
+            to: 300,
+            ticks: [Ticks::Days, Ticks::Of(TimeUnit::Micros)],
+        },
         ColumnExpr::Round {
             column: 3,
             places: -2,
+        },
+        ColumnExpr::Strftime {
+            column: 3,
+            ticks: Ticks::Of(TimeUnit::Millis),
+            format: "%Y é".into(),
+        },
+        ColumnExpr::AddInterval {
+            column: 3,
+            ticks: Ticks::Days,
+            unit: TimeUnit::Micros,
+            months: -14,
+            add: i64::MIN,
         },
         ColumnExpr::MapText {
             text: 3,
             map: TextMap::RegexpReplace {
                 pattern: r"^https?://([^/]+)/.*$".into(),
                 replacement: r"\1".into(),
+                matches: Matches::All,
             },
         },
         ColumnExpr::MapText {
@@ -57,6 +76,13 @@ fn expressions_round_trip() {
         ColumnExpr::MapText {
             text: 9,
             map: TextMap::Upper,
+        },
+        ColumnExpr::MapText {
+            text: 9,
+            map: TextMap::Trim {
+                ends: Ends::End,
+                of: "\t é".into(),
+            },
         },
         ColumnExpr::Case {
             branches: vec![
@@ -95,7 +121,20 @@ fn expressions_round_trip() {
             column: 4,
             to: CastTo::Date(TimeUnit::Micros),
         },
-        ColumnExpr::Floor { column: 5 },
+        ColumnExpr::Math {
+            column: 5,
+            f: MathFn::Floor,
+        },
+        ColumnExpr::Math {
+            column: 5,
+            f: MathFn::Exp,
+        },
+        ColumnExpr::Arith {
+            op: ArithOp::Pow,
+            left: 5,
+            right: 6,
+            of: Type::Float,
+        },
         ColumnExpr::Compare {
             op: CmpOp::GtEq,
             left: 5,
@@ -106,6 +145,13 @@ fn expressions_round_trip() {
             map: TextMap::Affix {
                 before: "a:".into(),
                 after: String::new(),
+            },
+        },
+        ColumnExpr::MapText {
+            text: 2,
+            map: TextMap::SplitPart {
+                separator: "/".into(),
+                part: -2,
             },
         },
         ColumnExpr::Concat {

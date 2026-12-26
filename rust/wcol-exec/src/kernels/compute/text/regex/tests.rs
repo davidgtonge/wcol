@@ -337,7 +337,7 @@ fn a_pattern_holds_within_its_bound() {
         let longest = replace.regex.backtracker.max_haystack_len();
         assert_eq!(longest, 8 * VISITED_BYTES / backtracked - 1, "{pattern}");
         for len in [longest, 4 * longest] {
-            assert_eq!(replace.find("a".repeat(len).as_bytes(), 0), None);
+            assert_eq!(replace.find(&Input::new(&"a".repeat(len))), None);
             // With no match the stack is empty: the visited set alone.
             assert!(replace.regex.backtracker_cache.memory_usage() <= VISITED_BYTES);
             assert!(replace.regex.pikevm_cache.memory_usage() <= 512 * states);

@@ -32,8 +32,8 @@ use std::thread;
 
 use http::{Reply, Request};
 use protocol::{
-    edge_failure_code, route, status_line, take_port, PortState, Refused, Report, Route,
-    StartError, Status, MAX_PROGRAM_BYTES,
+    failure_code, route, status_line, take_port, PortState, Refused, Report, Route, StartError,
+    Status, MAX_PROGRAM_BYTES,
 };
 use wcol::run_native::{
     alone, outside, run_threads, Crossing, Event, Events, Here, Item, NativeError, NativeRun,
@@ -451,7 +451,7 @@ fn sent(result: WcolResult<()>) -> Reply {
 
 /// The answer to a request that the reducer's side of its edge cut short.
 fn failed(error: &WcolError) -> Reply {
-    text(edge_failure_code(error.class()), &error.to_string())
+    text(failure_code(error.class()), &error.to_string())
 }
 
 fn status_text(state: &State) -> String {

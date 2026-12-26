@@ -443,7 +443,7 @@ describe("a job that appends to an Iceberg table", { skip: notBuilt }, () => {
       const pending = await run(jobs, append(`pending-${table}`, `SELECT ${COLUMNS} FROM t`, table));
       if (table === "stubborn") {
         assert.equal(pending.state, "running", JSON.stringify(pending));
-        assert.equal(pending.publishing, 1);
+        assert.deepEqual(pending.publishing, { tries: 1 });
       }
       assert.equal(snapshots(table), applied);
       catalog.down = false;

@@ -202,7 +202,7 @@ export async function recoverGraphJob(ctx: GraphJobContext): Promise<void> {
     switch (next.kind) {
       case "publish":
         // Before the sources are checked: publishing reads none, and its result may be out.
-        await finishPublication(ctx, record, publicationOf(descriptor));
+        await finishPublication(ctx, record.jobId, lost, publicationOf(descriptor));
         return;
       case "fail":
       case "exhausted":

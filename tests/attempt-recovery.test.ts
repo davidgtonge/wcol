@@ -48,21 +48,21 @@ describe("decideRetry", () => {
   });
 
   it("tries to finish a publication as many times as an attempt, then fails", () => {
-    const publishing = (publishFailures: number) => record({ publishing: 1, publishFailures });
+    const publishing = (tries: number) => record({ publishing: { tries } });
     assert.deepEqual(decideRetry(publishing(MAX_ATTEMPTS - 1), "retryable"), { kind: "publish" });
     assert.deepEqual(decideRetry(publishing(MAX_ATTEMPTS), "retryable"), { kind: "exhausted", of: "publication" });
   });
 
   it("finishes a publication that began, whatever the attempts used, rather than running another", () => {
     // The last attempt's failure, counted: publishing runs no task and is idempotent.
-    const counted = record({ executionAttempt: MAX_ATTEMPTS, failedAttempts: MAX_ATTEMPTS, publishing: MAX_ATTEMPTS });
+    const counted = record({ executionAttempt: MAX_ATTEMPTS, failedAttempts: MAX_ATTEMPTS, publishing: { tries: 1 } });
     assert.deepEqual(decideRetry(counted, "retryable"), { kind: "publish" });
   });
 });
 
 /**
  * A coordinator over storage in memory, with one R2 bucket, `output`, whose `put` may be made
- * to fail. `pending` holds what it was asked to keep running.
+ * to fail, or to take the object with it (`gone`). `pending` holds what it was asked to keep running.
  */
 function coordinator(initial: OpenJob) {
   const rows = new Map<string, unknown>([[jobKey(initial.jobId), structuredClone(initial)]]);
@@ -73,11 +73,19 @@ function coordinator(initial: OpenJob) {
       return structuredClone(rows.get(key));
     },
     async put(key: string, value: unknown) {
+      if (io.gone) throw new Error("this object is gone");
       rows.set(key, structuredClone(value));
     },
   };
   const metadata = new Map<string, Record<string, string>>();
-  const io = { failPut: (_key: string): boolean => false, refusePut: (_key: string): boolean => false, alarms: 0, alarmsDropped: 0 };
+  const io = {
+    failPut: (_key: string): boolean => false,
+    refusePut: (_key: string): boolean => false,
+    /** The object died: it records nothing more until it is started again. */
+    gone: false,
+    alarms: 0,
+    alarmsDropped: 0,
+  };
   const bucket = {
     async put(key: string, body: string | Uint8Array, options?: { onlyIf?: { etagDoesNotMatch?: string }; customMetadata?: Record<string, string> }) {
       if (options?.onlyIf && objects.has(key)) return null;
@@ -229,12 +237,12 @@ describe("Parquet publication", () => {
     const lost = await publishParquet(ctx, job(), output, [part], MAX_ATTEMPTS).catch((error: unknown) => error);
     assert.ok(lost instanceof Error);
     assert.equal(job().state, "running");
-    assert.equal(job().publishing, MAX_ATTEMPTS);
+    assert.deepEqual(job().publishing, { tries: 1 });
     assert.ok(objects.has("out/_manifest.json"));
 
     assert.deepEqual(await recordFailure(ctx, "job", MAX_ATTEMPTS, lost), { kind: "publish" });
     io.failPut = () => false;
-    await finishPublication(ctx, job(), output);
+    await finishPublication(ctx, "job", MAX_ATTEMPTS, output);
     assert.equal(job().state, "completed");
     assert.equal(job().manifestKey, `_jobs/job/a${MAX_ATTEMPTS}/manifest.json`);
     assert.equal(job().outputObjects, 1);
@@ -250,7 +258,7 @@ describe("Parquet publication", () => {
     assert.ok(lost instanceof Error);
     assert.ok(objects.has("out/_manifest.json"));
     io.failPut = () => false;
-    assert.equal(await finishPublication(ctx, job(), output), true);
+    assert.equal(await finishPublication(ctx, "job", 1, output), true);
     assert.equal(job().state, "completed");
     assert.equal(job().outputObjects, 0);
   });
@@ -269,7 +277,7 @@ describe("Parquet publication", () => {
     await publishParquet(ctx, job(), output, [part], 1).catch(() => undefined);
     objects.delete("_jobs/job/a1/manifest.json");
     io.failPut = () => false;
-    assert.equal(await finishPublication(ctx, job(), output), true);
+    assert.equal(await finishPublication(ctx, "job", 1, output), true);
     assert.equal(job().state, "completed");
     assert.ok(objects.has("_jobs/job/a1/manifest.json"), "staged again from the pointer");
   });
@@ -280,7 +288,7 @@ describe("Parquet publication", () => {
     await publishParquet(ctx, job(), output, [part], 1).catch(() => undefined);
     objects.delete("_jobs/job/a1/manifest.json");
     objects.delete("out/_manifest.json");
-    const error = await finishPublication(ctx, job(), output).catch((failure: unknown) => failure);
+    const error = await finishPublication(ctx, "job", 1, output).catch((failure: unknown) => failure);
     assert.ok(error instanceof WcolError);
     assert.equal(error.errorClass, "bug");
   });
@@ -308,7 +316,7 @@ describe("model publication", () => {
     assert.ok(objects.has("_models/segments/model.json"));
     assert.deepEqual(await recordFailure(ctx, "job", 1, lost), { kind: "publish" });
     io.failPut = () => false;
-    assert.equal(await finishPublication(ctx, job(), model), true);
+    assert.equal(await finishPublication(ctx, "job", 1, model), true);
     assert.equal(job().state, "completed");
     assert.equal(job().modelKey, "_models/segments/model.json");
     assert.deepEqual(job().modelSummary, summary);
@@ -486,6 +494,21 @@ describe("alarm recovery", () => {
     assert.equal(job().error, `publishing failed ${MAX_ATTEMPTS} times: R2 refused out/_manifest.json`);
     assert.ok(objects.has(named.objectKey), "its pointer may name it");
     assert.ok(!objects.has(stray));
+  });
+
+  it("fails a publication whose every try takes its object with it, once its tries run out", async () => {
+    const { ctx, job, objects, io, pending } = coordinator(record({ graphDigest: "d", leaseUntil: 0 }));
+    objects.set(descriptorKey("job", "d"), JSON.stringify(descriptor));
+    // The pointer's write kills the object: the try's failure is never recorded.
+    io.refusePut = (key) => key === "out/_manifest.json" && (io.gone = true);
+    await publishParquet(ctx, job(), output, [part], 1).catch(() => undefined);
+    for (let alarm = 0; alarm < 4 * MAX_ATTEMPTS && job().state === "running"; alarm++) {
+      io.gone = false;
+      await recoverGraphJob(ctx).catch(() => undefined);
+    }
+    await Promise.all(pending);
+    assert.equal(job().state, "failed");
+    assert.equal(job().error, `publishing failed ${MAX_ATTEMPTS} times: attempt 1 was lost`);
   });
 
   it("commits outputs that survived a lost attempt as the next attempt, which it claims", async () => {

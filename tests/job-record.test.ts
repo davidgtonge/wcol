@@ -2,7 +2,9 @@ import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import {
   completedJob,
+  decideRetry,
   failedAttempt,
+  publicationTry,
   type JobResult,
   MAX_ATTEMPTS,
   readJobRecord,
@@ -31,13 +33,22 @@ const without = (record: object, field: string): Record<string, unknown> => {
 describe("reading a stored job record", () => {
   it("reads a job of each state and kind as it was written", () => {
     const open = openJob({ state: "accepted", kind: "json" });
-    const retrying = openJob({ error: "connection reset", errorClass: "retryable", publishing: 1, publishFailures: 1 });
+    const retrying = openJob({ error: "connection reset", errorClass: "retryable", publishing: { tries: 2 } });
     const failed = { ...openJob(), state: "failed", error: "unknown column", errorClass: "bad_input" };
     const container = openJob({ reducerRuntime: "container", reducerInstance: "basic" });
     const completed = results.map((result) => completedJob(openJob({ kind: result.kind }), result));
     for (const record of [open, retrying, failed, container, ...completed]) {
       assert.deepEqual(readJobRecord(structuredClone(record)), record);
     }
+  });
+
+  it("reads a publication stored as its attempt beside its failed tries, as records once held it", () => {
+    const stored = { ...openJob({ executionAttempt: 2 }), publishing: 2, publishFailures: 1 };
+    assert.deepEqual(readJobRecord(stored), openJob({ executionAttempt: 2, publishing: { tries: 1 } }));
+    assert.deepEqual(readJobRecord({ ...openJob(), publishing: 1 }), openJob({ publishing: { tries: 0 } }));
+    const completed = completedJob(openJob(), results[1]!);
+    assert.deepEqual(readJobRecord({ ...completed, publishFailures: 2 }), completed);
+    assert.equal(readJobRecord({ ...openJob(), publishing: { tries: "1" } }), undefined);
   });
 
   it("refuses a value that is no record", () => {
@@ -88,8 +99,8 @@ describe("every record the coordinator writes", () => {
       openJob(),
       openJob({ failedAttempts: 1, error: "", errorClass: "retryable" }),
       openJob({ executionAttempt: MAX_ATTEMPTS, failedAttempts: MAX_ATTEMPTS - 1 }),
-      openJob({ publishing: 1 }),
-      openJob({ publishing: 1, publishFailures: MAX_ATTEMPTS - 1 }),
+      openJob({ publishing: { tries: 1 } }),
+      openJob({ publishing: { tries: MAX_ATTEMPTS } }),
       openJob({ reducerRuntime: "container", reducerInstance: "standard-1", maxActiveIngress: 4 }),
     ];
     const written = [
@@ -123,7 +134,7 @@ describe("a stored record that cannot be read", () => {
 
 describe("a job's transitions", () => {
   it("completes with its kind's result, and keeps nothing of the attempts that failed before", () => {
-    const job = openJob({ publishing: 2, publishFailures: 1, error: "connection reset", errorClass: "retryable", leaseUntil: 99, failedAttempts: 1 });
+    const job = openJob({ publishing: { tries: 2 }, error: "connection reset", errorClass: "retryable", leaseUntil: 99, failedAttempts: 1 });
     const completed = completedJob(job, results[1]!);
     assert.deepEqual(completed, {
       jobId: "job",
@@ -131,7 +142,6 @@ describe("a job's transitions", () => {
       state: "completed",
       executionAttempt: 1,
       failedAttempts: 1,
-      publishFailures: 1,
       nodeCount: 1,
       createdAt: 1,
       updatedAt: 1,
@@ -174,16 +184,18 @@ describe("a job's transitions", () => {
     assert.match(record.state === "failed" ? record.error : "", /^failed after 3 attempts: x/);
   });
 
-  it("counts a failure while publishing against the publication, and lets recovery take the job at once", () => {
-    const { record, step } = failedAttempt(openJob({ publishing: 1, leaseUntil: 99 }), "retryable", "R2 unavailable");
+  it("lets recovery take a job whose publication failed at once, its try counted when it began", () => {
+    const publishing = { tries: 1 };
+    const { record, step } = failedAttempt(openJob({ publishing, leaseUntil: 99 }), "retryable", "R2 unavailable");
     assert.deepEqual(step, { kind: "publish" });
-    assert.deepEqual(record, {
-      ...openJob({ publishing: 1 }),
-      failedAttempts: 1,
-      publishFailures: 1,
-      error: "R2 unavailable",
-      errorClass: "retryable",
-      leaseUntil: 0,
-    });
+    assert.deepEqual(record, { ...openJob({ publishing }), failedAttempts: 1, error: "R2 unavailable", errorClass: "retryable", leaseUntil: 0 });
+  });
+
+  it("counts each try to publish before it is made, and fails the job once they run out, however the last ended", () => {
+    const tries = Array.from({ length: MAX_ATTEMPTS }).reduce<ReturnType<typeof publicationTry>>((job) => publicationTry(job), openJob());
+    assert.deepEqual(tries.publishing, { tries: MAX_ATTEMPTS });
+    assert.deepEqual(decideRetry(publicationTry(openJob()), "retryable"), { kind: "publish" });
+    assert.deepEqual(decideRetry(tries, "retryable"), { kind: "exhausted", of: "publication" });
+    assert.deepEqual(failedAttempt(tries, "retryable", "R2 unavailable").step, { kind: "exhausted", of: "publication" });
   });
 });

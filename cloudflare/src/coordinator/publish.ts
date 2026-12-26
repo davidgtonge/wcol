@@ -2,8 +2,8 @@
  * Publishing an attempt's result, the job's commit, as a recoverable state transition. The
  * attempt stages its result under its own key, marks the job `publishing` it, then writes the
  * published object create-once and completes the job. From the mark on, the job's result is
- * that staged body: a retry or recovery finishes publishing it (`finishPublication`) rather
- * than running another attempt, whose result could never match what may already be published.
+ * that staged body: recovery finishes publishing it (`finishPublication`) rather than running
+ * another attempt, whose result could never match what may already be published.
  * An append to an Iceberg table publishes by a commit to its catalog instead
  * (`iceberg-append.ts`).
  */
@@ -22,13 +22,13 @@ import {
   type GraphJobRecord,
   type IcebergAppend,
   type JobResult,
-  type OpenJob,
   type JobDescriptor,
   manifestKey,
   manifestParts,
   modelKey,
   type ModelTrainingSummary,
   pointerKey,
+  publicationTry,
 } from "./record.ts";
 
 /** Where a job publishes its result: from its descriptor, so recovery publishes to the same place. */
@@ -89,7 +89,7 @@ export async function publishParquet(
   };
   const bucket = r2Bucket(ctx.env, publication.bucket);
   const staged = await putOnce(bucket, manifestKey(job.jobId, attempt), JSON.stringify(manifest));
-  return publish(ctx, job.jobId, attempt, publication, staged);
+  return finishPublication(ctx, job.jobId, attempt, publication, staged);
 }
 
 /** Whether `attempt` completed the job by appending `outputs` to its Iceberg table. */
@@ -101,7 +101,7 @@ export async function publishAppend(
   attempt: number,
 ): Promise<boolean> {
   const staged = await stageAppend(ctx, job.jobId, publication.append, outputs, attempt);
-  return publish(ctx, job.jobId, attempt, publication, staged);
+  return finishPublication(ctx, job.jobId, attempt, publication, staged);
 }
 
 /** Whether `attempt` completed the job by publishing its model. */
@@ -119,35 +119,25 @@ export async function publishModel(
   }
   const body = JSON.stringify({ formatVersion: 1, ...artifact, training: summary, jobId: job.jobId });
   const staged = await putOnce(outputBucket(ctx.env), stagedModelKey(job.jobId, attempt), body);
-  return publish(ctx, job.jobId, attempt, publication, staged);
-}
-
-/** Mark the job publishing `attempt`'s staged body, then publish it. Whether the job completed. */
-async function publish(ctx: GraphJobContext, jobId: string, attempt: number, publication: Publication, staged: string): Promise<boolean> {
-  const marked = await updateAttempt(ctx, jobId, attempt, (record) => ({ ...record, publishing: attempt }));
-  return marked !== undefined && (await finishPublication(ctx, marked, publication, staged));
+  return finishPublication(ctx, job.jobId, attempt, publication, staged);
 }
 
 /**
- * Publish the body the job's `publishing` attempt staged, then complete the job. Idempotent:
- * the published object is create-once and must already be this attempt's, and the completion
- * is fenced on the attempt. Whether the job completed.
+ * A try to publish the body `attempt` staged, and so complete the job: the attempt's own, which
+ * has `staged` in hand, or recovery's after a try that failed or was lost. The try is counted
+ * on the record first (`publicationTry`), which marks the job publishing. Idempotent: the
+ * published object is create-once and must already be this attempt's, and the completion is
+ * fenced on the attempt. Whether the job completed.
  */
-export async function finishPublication(
-  ctx: GraphJobContext,
-  record: Pick<OpenJob, "jobId" | "publishing">,
-  publication: Publication,
-  staged?: string,
-): Promise<boolean> {
-  const attempt = record.publishing;
-  if (attempt === undefined) throw new WcolError("bug", `job ${record.jobId} is not publishing`);
+export async function finishPublication(ctx: GraphJobContext, jobId: string, attempt: number, publication: Publication, staged?: string): Promise<boolean> {
+  if (!(await updateAttempt(ctx, jobId, attempt, publicationTry))) return false;
   switch (publication.kind) {
     case "parquet":
-      return finishParquet(ctx, record.jobId, attempt, publication, staged);
+      return finishParquet(ctx, jobId, attempt, publication, staged);
     case "model":
-      return finishModel(ctx, record.jobId, attempt, publication, staged);
+      return finishModel(ctx, jobId, attempt, publication, staged);
     case "iceberg":
-      return finishAppend(ctx, record.jobId, attempt, publication, staged);
+      return finishAppend(ctx, jobId, attempt, publication, staged);
   }
 }
 

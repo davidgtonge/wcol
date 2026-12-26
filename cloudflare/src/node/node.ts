@@ -6,7 +6,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { coloOnce } from "../colo.ts";
 import { errorReceipt, WcolError, type ErrorReceipt } from "../../../src/runtime/error-class.ts";
-import type { ResidentGraph, ResidentMemoryStats } from "../../../src/runtime/host/resident-graph.ts";
 import {
   abortHashAttemptOnNode,
   acceptScanEdgeOnNode,
@@ -15,7 +14,17 @@ import {
   prepareReducerOnNode,
   sealReducerOnNode,
 } from "./reducer.ts";
-import { runResidentTaskOnNode, runConcatTaskOnNode, runParquetShardTaskOnNode } from "./run.ts";
+import {
+  endResidentSession,
+  isResidentSession,
+  loadResidentSession,
+  normalizeResident,
+  requireResidentSession,
+  residentOfAttempt,
+  runResidentRound,
+  type ResidentKMeansSession,
+} from "./resident-kmeans.ts";
+import { runConcatTaskOnNode, runParquetShardTaskOnNode } from "./run.ts";
 import { runTaskOnNode } from "./scan.ts";
 import { coordinatorHeartbeat } from "./heartbeat.ts";
 import {
@@ -77,32 +86,6 @@ export type {
  * how long an edge that arrives before its reducer is prepared waits for that reducer's session.
  */
 const NODE_CLAIM_WAIT_MS = 120 * 1000;
-const RESIDENT_SESSION_TTL_MS = 10 * 60 * 1000;
-
-type ResidentMemorySample = ResidentMemoryStats & { wallMs: number };
-
-async function measureResident(
-  graph: ResidentGraph,
-  started: number,
-): Promise<ResidentMemorySample> {
-  const memory = await graph.memory();
-  return { ...memory, wallMs: performance.now() - started };
-}
-
-type ResidentKMeansSession = {
-  jobId: string;
-  attempt: number;
-  sessionId: string;
-  graph: ResidentGraph;
-  taskId: number;
-  memory: {
-    load: ResidentMemorySample;
-    normalization?: ResidentMemorySample;
-    rounds?: ResidentMemorySample & { count: number };
-  };
-  nextIteration: number;
-  expiresAt: number;
-};
 
 /** Graph task execution on a node Durable Object. */
 export class WcolNode extends DurableObject {
@@ -182,9 +165,7 @@ export class WcolNode extends DurableObject {
     this.refuseSuperseded(params);
     await this.whenReady(() => this.execution === null || attemptSuperseded(this.aborted, this.execution, params), NODE_CLAIM_WAIT_MS);
     this.refuseSuperseded(params);
-    if (this.residentKMeans && (this.residentKMeans.jobId !== params.jobId || this.residentKMeans.attempt !== params.executionAttempt)) {
-      await this.dropResidentKMeans();
-    }
+    if (this.residentKMeans && !residentOfAttempt(this.residentKMeans, params)) await this.dropResidentKMeans();
     // Throws "node is executing" if the bound passed with the node still busy.
     const execution = beginNodeExecution(this.execution, this.nextExecutionId, params);
     this.nextExecutionId += 1;
@@ -342,8 +323,7 @@ export class WcolNode extends DurableObject {
       await this.dropResidentKMeans();
       prepareNodeSession(this.sessionLease, this.nodeEnv, params);
       await this.arm(execution);
-      const started = performance.now();
-      const graph = await runResidentTaskOnNode({
+      this.residentKMeans = await loadResidentSession({
         env: this.nodeEnv,
         wasm: this.wasm,
         params,
@@ -351,24 +331,7 @@ export class WcolNode extends DurableObject {
         background: this.background,
         onActivity: this.progress(execution, params.heartbeatMs),
       });
-      let loadMemory: ResidentMemorySample;
-      try {
-        loadMemory = await measureResident(graph, started);
-      } catch (error) {
-        await graph.release();
-        throw error;
-      }
-      this.residentKMeans = {
-        jobId: params.jobId,
-        attempt: params.executionAttempt,
-        sessionId: params.sessionId,
-        graph,
-        taskId: params.taskId,
-        memory: { load: loadMemory },
-        nextIteration: params.startIteration,
-        expiresAt: Date.now() + RESIDENT_SESSION_TTL_MS,
-      };
-      return { moments: graph.metadata };
+      return { moments: this.residentKMeans.graph.metadata };
     } finally {
       this.releaseOwned(execution.id, "resident graph load finished");
     }
@@ -377,11 +340,7 @@ export class WcolNode extends DurableObject {
   async normalizeResidentKMeans(params: ResidentKMeansNormalizeParams) {
     const execution = await this.claim(params);
     try {
-      const session = this.requireResidentKMeans(params);
-      const started = performance.now();
-      await session.graph.request(1, params.normalization);
-      session.memory.normalization = await measureResident(session.graph, started);
-      session.expiresAt = Date.now() + RESIDENT_SESSION_TTL_MS;
+      await normalizeResident(requireResidentSession(this.residentKMeans, params), params);
       return { ready: true as const };
     } finally {
       this.releaseOwned(execution.id, "resident K-means normalized");
@@ -391,27 +350,14 @@ export class WcolNode extends DurableObject {
   async runResidentKMeansRound(params: ResidentKMeansRoundParams) {
     const execution = await this.claim(params);
     try {
-      const session = this.requireResidentKMeans(params);
-      if (params.iteration !== session.nextIteration) throw new WcolError("retryable", "resident K-means iteration is stale or out of order");
-      const started = performance.now();
-      const partial = await session.graph.request(2, params.globalState);
-      const memory = await measureResident(session.graph, started);
-      session.memory.rounds = {
-        ...memory,
-        wallMs: (session.memory.rounds?.wallMs ?? 0) + memory.wallMs,
-        count: (session.memory.rounds?.count ?? 0) + 1,
-      };
-      session.nextIteration += 1;
-      session.expiresAt = Date.now() + RESIDENT_SESSION_TTL_MS;
-      return partial;
+      return await runResidentRound(requireResidentSession(this.residentKMeans, params), params);
     } finally {
       this.releaseOwned(execution.id, "resident K-means round finished");
     }
   }
 
   async releaseResidentKMeans(params: ResidentKMeansReleaseParams) {
-    const session = this.residentKMeans;
-    if (!session || session.jobId !== params.jobId || session.attempt !== params.executionAttempt || session.sessionId !== params.sessionId) return;
+    if (!isResidentSession(this.residentKMeans, params)) return;
     await this.dropResidentKMeans();
     if (!this.execution && !this.residentKMeans) await this.disarm();
   }
@@ -419,26 +365,10 @@ export class WcolNode extends DurableObject {
   private async dropResidentKMeans(): Promise<void> {
     const session = this.residentKMeans;
     this.residentKMeans = null;
-    if (session) {
-      // Detach this Wasm before awaiting cleanup, so a later claim cannot reuse it.
-      releaseNodeSession(this.sessionLease);
-      await session.graph.release();
-      await this.nodeEnv.OUTPUT?.put(
-        `_jobs/${session.jobId}/a${session.attempt}/t${session.taskId}-resident-memory.json`,
-        JSON.stringify(session.memory),
-      ).catch((error: unknown) => {
-        console.warn(JSON.stringify({ event: "resident_memory_report_failed", error: String(error) }));
-      });
-    }
-  }
-
-  private requireResidentKMeans(params: { jobId: string; executionAttempt: number; sessionId: string }): ResidentKMeansSession {
-    const session = this.residentKMeans;
-    if (!session || session.jobId !== params.jobId || session.attempt !== params.executionAttempt || session.sessionId !== params.sessionId) {
-      throw new WcolError("retryable", "resident K-means session is missing or fenced");
-    }
-    if (Date.now() >= session.expiresAt) throw new WcolError("retryable", "resident K-means session expired");
-    return session;
+    if (!session) return;
+    // Detach this Wasm before awaiting cleanup, so a later claim cannot reuse it.
+    releaseNodeSession(this.sessionLease);
+    await endResidentSession(session, this.nodeEnv.OUTPUT);
   }
 
   async runParquetShardTask(params: import("./types.ts").RunParquetShardParams) {
@@ -537,7 +467,7 @@ export class WcolNode extends DurableObject {
     }
     else if (this.residentKMeans) await this.nodeState.storage.setAlarm(this.residentKMeans.expiresAt).catch(() => undefined);
     else await this.disarm();
-    if (this.residentKMeans?.jobId === params.jobId && this.residentKMeans.attempt === params.executionAttempt) {
+    if (this.residentKMeans && residentOfAttempt(this.residentKMeans, params)) {
       await this.dropResidentKMeans();
       if (!this.execution && !this.residentKMeans) await this.disarm();
     }
@@ -565,7 +495,7 @@ export class WcolNode extends DurableObject {
       error: "hash attempt lease expired",
     });
     this.releaseOwned(execution.id, "lease expired");
-    if (this.residentKMeans?.jobId === execution.jobId && this.residentKMeans.attempt === execution.executionAttempt) {
+    if (this.residentKMeans && residentOfAttempt(this.residentKMeans, execution)) {
       await this.dropResidentKMeans();
       if (!this.execution && !this.residentKMeans) await this.disarm();
     }

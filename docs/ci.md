@@ -222,7 +222,7 @@ RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 MIN_FREE_GIB=5 \
 ## `native host`
 
 The native host's own tests and those of files at URLs and in S3 (`cargo test -p wcol -p
-wcol-remote`, with the targets that `native.yml` names), on Windows, which leaves out what `wcol` does
+wcol-host -p wcol-remote`, with the targets that `native.yml` names), on Windows, which leaves out what `wcol` does
 not use (`rust/wcol/src/lib.rs`). `rust` runs them on Linux
 with the rest. macOS runs them only as a release is built (below), as GitHub is often short of
 macOS runners.

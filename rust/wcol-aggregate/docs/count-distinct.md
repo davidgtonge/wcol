@@ -98,7 +98,7 @@ the final sinks.
      allocates, so `step` still does not allocate. When every aggregate is a distinct count
      (`counts_only`), the fold counts the run's present values instead, reading no state.
 4. **One output path for pairs.** Complete pairs come from the table, resident or a partition
-   rebuilt from its spill, each group's adjacent, walked in `ws.order` as `sort_pairs` sorts it
+   rebuilt from its spill, each group's adjacent, walked in the groups' order as `sort_pairs` sorts it
    by the groups' hashes. Each step
    `fold_run` folds the run of one group's pairs and feeds the existing `Sink::Counts` and
    `Sink::Frames`.
@@ -108,7 +108,7 @@ the final sinks.
    first by `rank::cut_table` when ranked: `spill::output_table` matches on the schema's keys
    to choose.
 5. **Ranking** (Q13) reuses the rank: over the final runs it offers folded groups and outputs
-   the records it keeps; over `ws.order`, `rank::cut_table` cuts them first. The rank aggregate is checked against
+   the records it keeps; over their order, `rank::cut_table` cuts them first. The rank aggregate is checked against
    the output schema. Ties at the cutoff are cut by the group's canonical key, as for every
    ranked query.
 6. **The output header** is the engine's folded partial: the output schema, no limit, offset 0

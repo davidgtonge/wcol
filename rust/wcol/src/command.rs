@@ -61,12 +61,12 @@ use wcol_data::catalog::Logical;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
-use crate::alloc_track;
 use crate::export::{Options, Progress, Target, Unfinished};
-use crate::file_at::storage_failed;
 use crate::query::{is_elsewhere, Limits, Query, Table, Tables};
-use crate::run_native::{Executor, Order};
-use crate::usable_memory::{budget_of, usable_memory};
+use wcol_host::alloc_track;
+use wcol_host::file_at::storage_failed;
+use wcol_host::run_native::{Executor, Order};
+use wcol_host::usable_memory::{budget_of, usable_memory};
 
 /// Rows an answer may hold before it is cut short and marked truncated, unless `--row-cap` says.
 const ROW_CAP: u32 = 100_000;

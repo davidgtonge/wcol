@@ -24,7 +24,7 @@ use wcol_plan::plan::ResultType;
 
 use crate::answer::Answer;
 use crate::query::{Batch, Column, Query};
-use crate::run_native::Threads;
+use wcol_host::run_native::Threads;
 
 mod table;
 

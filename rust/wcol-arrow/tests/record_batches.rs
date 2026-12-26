@@ -19,7 +19,7 @@ use arrow_schema::{ArrowError, DataType, SchemaRef, TimeUnit as ArrowUnit};
 use serde_json::{json, Value};
 use temp::TempPath;
 use wcol::query::{Limits, Query, Table, Tables};
-use wcol::run_native::{Executor, Threads};
+use wcol::{Executor, Threads};
 use wcol_arrow::{record_batches, RecordBatches};
 use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};

@@ -16,7 +16,7 @@ wcol = { git = "https://github.com/davidgtonge/wcol", rev = "...", default-featu
 
 | Feature | What it adds | Crates |
 |---|---|--:|
-| none | SQL over Parquet files with Snappy pages or none, and Arrow's C interface | 20 |
+| none | SQL over Parquet files with Snappy pages or none, and Arrow's C interface | 21 |
 | `zstd` | Parquet's ZSTD pages. Needs a C compiler | +6 |
 | `gzip` | Parquet's GZIP pages | +4 |
 | `csv` | CSV files | 0 |
@@ -43,7 +43,7 @@ use std::sync::{atomic::AtomicBool, Arc};
 
 use arrow_array::RecordBatchReader;
 use wcol::query::{Limits, Query, Table, Tables};
-use wcol::run_native::Threads;
+use wcol::Threads;
 
 let table = Table {
     name: "hits".into(),

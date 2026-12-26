@@ -50,9 +50,9 @@ jobs:
         run: cd rust && cargo build -p wcol-reducer-server && cargo build -p wcol --bin wcol
 
       # The Workers' aggregation, whose sizes and offsets are 32-bit there: native.yml runs the
-      # same tests in 64 bits.
+      # same tests in 64 bits. Uncaptured, as a failed test traps before its message is printed.
       - name: Aggregation's unit tests as Wasm
-        run: cd rust && cargo test --locked -p wcol-aggregate --lib --target wasm32-wasip1
+        run: cd rust && cargo test --locked -p wcol-aggregate --lib --target wasm32-wasip1 -- --no-capture
 
       - name: Build Wasm and Workers
         run: |

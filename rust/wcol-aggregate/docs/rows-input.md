@@ -33,7 +33,7 @@ found the opposite: most of the cost is building and encoding the partial format
 The engine's row path (`RowBatchWcsEgress`, `exec/operators/wcs_row_stream`) sends three
 nested layers. No `docs/` file describes them.
 
-- **DATA_BATCH frames**: a 13-byte prefix, then a projection body (`WCOLpjv1`/`pjv2`).
+- **DATA_BATCH frames**: a 13-byte prefix, then a projection body (`WCOLpjv1`).
   - Columns: i64 at the narrowest width that fits, f64, utf8 with offsets, or dictionary ids.
   - NULLs: a validity bitmap.
   - The scan projects to `reducer_columns`: the GROUP BY columns, then each aggregate's

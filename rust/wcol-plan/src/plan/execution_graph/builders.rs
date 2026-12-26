@@ -240,22 +240,26 @@ pub(crate) fn build_parquet_parts(nodes: Vec<NodeProgram>) -> WcolResult<Executi
 }
 
 /// Scans send their rows by their partition keys' hash to `partitions` window tasks, each
-/// running `window` over the rows of its partitions; one root runs `root` over every window
-/// task's rows. The root shares the coordinator's slot, as an aggregate's finaliser does.
+/// running `window` over the rows of its partitions; `roots` roots each run `root` over the rows
+/// of their share of the window tasks, both powers of two. The first shares the coordinator's slot,
+/// as an aggregate's finaliser does.
 pub(crate) fn build_hash_window_graph(
     programs: Vec<NodeProgram>,
     config: &PhysicalPlannerConfig,
     window: Vec<CoordinatorStep>,
     root: Vec<CoordinatorStep>,
-    partitions: u32,
+    (partitions, roots): (u32, u32),
 ) -> WcolResult<ExecutionPlan> {
-    if programs.is_empty() || partitions < 2 {
-        return Err("a window exchange needs scans and at least two window tasks".into());
+    if programs.is_empty() || partitions < 2 || roots == 0 || partitions % roots != 0 {
+        return Err(
+            "a window exchange needs scans, window tasks, and as many for each root".into(),
+        );
     }
+    let share = partitions / roots;
     let scan_count = programs.len() as u32;
     check_stream_pool_layout(0, partitions, "window scan")?;
     check_stream_pool_layout(scan_count, 1, "window task")?;
-    check_stream_pool_layout(partitions, 1, "window root")?;
+    check_stream_pool_layout(share, 1, "window root")?;
     let last_scan = programs.iter().map(|node| node.node.0).max().unwrap_or(0);
     let root_output = root_output(&root);
     let mut tasks = scan_tasks(programs, ScanSlots::Nodes);
@@ -267,14 +271,22 @@ pub(crate) fn build_hash_window_graph(
             TaskProgram::Finaliser(row_root_program(scan_count, window.clone())),
         ));
     }
-    let program = TaskProgram::Finaliser(row_root_program(partitions, root));
-    let root = ExecutionTask::fed_by_edges(scan_count + partitions, SlotId::Coordinator, program);
     let (scans, windows) = tasks.split_at(scan_count as usize);
     let mut edges = partition_edges(scans, windows.iter(), config);
-    edges.extend(whole_streams(windows, &root, config));
-    let root_id = root.id;
-    tasks.push(root);
-    Ok(execution_graph(tasks, edges, root_id, root_output))
+    let first_root = scan_count + partitions;
+    let mut writers = Vec::new();
+    for (at, windows) in (0..).zip(windows.chunks(share as usize)) {
+        let slot = match at {
+            0 => SlotId::Coordinator,
+            _ => SlotId::Node(last_scan + partitions + at),
+        };
+        let program = TaskProgram::Finaliser(row_root_program(share, root.clone()));
+        let root = ExecutionTask::fed_by_edges(first_root + at, slot, program);
+        edges.extend(whole_streams(windows, &root, config));
+        writers.push(root);
+    }
+    tasks.extend(writers);
+    Ok(execution_graph(tasks, edges, first_root, root_output))
 }
 
 /// Range-partitioned global sort export (scan → range tasks, each running `steps`).

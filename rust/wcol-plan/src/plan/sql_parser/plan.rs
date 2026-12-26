@@ -98,21 +98,60 @@ pub enum PlanError {
     /// scan does not run.
     #[error("unsupported sql: {0}: {1}")]
     UnsupportedFor(&'static str, Box<str>),
-    #[error("unknown column")]
-    UnknownColumn,
+    /// A name no column of what the query reads has.
+    #[error("unknown column \"{0}\"")]
+    UnknownColumn(Box<str>),
     #[error("a text literal is compared with a numeric column")]
     TextForNumber,
     #[error("a number literal is compared with a text column")]
     NumberForText,
     #[error("a literal is not of its column's type: {0}")]
     LiteralType(&'static str),
-    #[error("a column is named with a table the query does not read")]
-    UnknownTable,
-    #[error("more than one column has this name in some case")]
-    AmbiguousColumn,
+    /// A table's name that nothing the query reads has, as a column is qualified with.
+    #[error("the query reads no table named \"{0}\"")]
+    UnknownTable(Box<str>),
+    /// A name more than one column answers to, and the columns that do.
+    #[error("column \"{name}\" is ambiguous: it could be {could_be}")]
+    AmbiguousColumn { name: Box<str>, could_be: Box<str> },
     /// SQL DuckDB refuses too, such as a regular expression that does not parse.
     #[error("invalid sql: {0}")]
     Invalid(&'static str),
+    /// What the planner's own steps never give one another: its bug, not the query's.
+    #[error("the planner: {0}")]
+    Bug(&'static str),
+}
+
+/// Why a name is no one column, borrowed from who asked. Most who ask only want to know whether
+/// it is one, so a miss allocates nothing; it is a [`PlanError`] only where it is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Miss<'n> {
+    Column(&'n str),
+    Table(&'n str),
+    /// The first two columns the name could be, each with its side in a join.
+    Ambiguous {
+        name: &'n str,
+        could_be: [(Option<&'n str>, &'n str); 2],
+    },
+    /// An expression that is no name.
+    NotAName,
+}
+
+impl From<Miss<'_>> for PlanError {
+    fn from(miss: Miss<'_>) -> Self {
+        let spelt = |(side, column): (Option<&str>, &str)| match side {
+            Some(side) => format!("{side}.{column}"),
+            None => column.to_string(),
+        };
+        match miss {
+            Miss::Column(name) => Self::UnknownColumn(name.into()),
+            Miss::Table(name) => Self::UnknownTable(name.into()),
+            Miss::Ambiguous { name, could_be } => Self::AmbiguousColumn {
+                name: name.into(),
+                could_be: could_be.map(spelt).join(" or ").into(),
+            },
+            Miss::NotAName => Self::Unsupported("an expression where a column is named"),
+        }
+    }
 }
 
 /// What a column of a logical type WCOL prints its own way does not take.
@@ -136,8 +175,8 @@ fn settled<'a>(mut query: Query<'a>, columns: &[Column<'_>]) -> Query<'a> {
     let mut settle = |expr: &mut Expr<'a>| {
         while let Expr::ColumnOr { column, otherwise } = expr {
             let settled = match column_id(column, columns) {
-                Err(PlanError::UnknownColumn | PlanError::UnknownTable) => otherwise,
-                _ => column,
+                Err(Miss::Column(_) | Miss::Table(_) | Miss::NotAName) => otherwise,
+                Ok(_) | Err(Miss::Ambiguous { .. }) => column,
             };
             *expr = std::mem::replace(&mut **settled, Expr::Null);
         }

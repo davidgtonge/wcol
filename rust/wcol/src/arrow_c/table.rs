@@ -12,7 +12,7 @@ use wcol_exec::tasks::scan::held::{
 };
 use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer_plan::Leaf;
-use wcol_plan::plan::held::{Facts, HeldFile, HeldFileColumn};
+use wcol_plan::plan::held::{Facts, HeldFile, Known};
 
 use super::{ArrowArray, ArrowArrayStream, ArrowSchema, NULLABLE};
 
@@ -184,8 +184,11 @@ impl ArrowTable {
                 leaf,
                 layout,
                 facts,
-            } => (HeldFileColumn::Read { leaf, facts }, Some(layout)),
-            Column::Unread { name, ty } => (HeldFileColumn::Unread { name, ty }, None),
+            } => ((leaf, Known::Read(facts)), Some(layout)),
+            Column::Unread { name, ty } => {
+                let leaf = Leaf::flat(&name, Physical::ByteArray, true);
+                ((leaf, Known::Unread(ty)), None)
+            }
         });
         let (columns, layouts) = columns.unzip();
         // Seen to fit as each was added.
@@ -248,7 +251,7 @@ fn column(field: &ArrowSchema) -> Column {
 fn type_name(field: &ArrowSchema) -> String {
     let format = field.text(field.format);
     if field.dictionary().is_some() {
-        return "an Arrow dictionary of other than text".into();
+        return "an Arrow dictionary of other than text or bytes".into();
     }
     let (of, _) = format.split_once(':').unwrap_or((format, ""));
     let name = match of {
@@ -371,24 +374,15 @@ fn parameterised(format: &str) -> Option<Typed<Layout>> {
     })
 }
 
+const OFFSETS: &str = "offsets out of order";
+
 /// Refuse `texts` unless what scans rely on holds: offsets that never fall, and views within their
 /// buffers where `valid` says there is a value.
 fn check_texts(texts: Texts<'_>, valid: Option<Bits<'_>>) -> WcolResult<()> {
     let (sound, why) = match texts {
-        Texts::Short { offsets, bytes } => {
-            let end = offsets.last().map_or(0, |end| *end as usize);
-            (
-                offsets.is_sorted() && end <= bytes.len(),
-                "offsets out of order",
-            )
-        }
-        Texts::Long { offsets, bytes } => {
-            let end = offsets.last().copied().unwrap_or(0);
-            (
-                offsets.is_sorted() && end <= bytes.len() as u64,
-                "offsets out of order",
-            )
-        }
+        // The last is the end of `bytes`.
+        Texts::Short { offsets, .. } => (offsets.is_sorted(), OFFSETS),
+        Texts::Long { offsets, .. } => (offsets.is_sorted(), OFFSETS),
         Texts::Views { views, .. } => {
             let mut held = (0..views.len()).filter(|&at| valid.is_none_or(|valid| valid.get(at)));
             (
@@ -435,10 +429,14 @@ fn facts_of(column: &HeldColumn<'_>, rows: usize) -> WcolResult<Facts> {
             4
         }
     };
-    let lengths = (0..rows).map(|row| column.text_len(row) as u64);
-    let (bytes, longest) = lengths.fold((0, 0), |(sum, longest): (u64, u64), length| {
-        (sum + length, longest.max(length))
-    });
+    let (mut bytes, mut longest) = (0, 0);
+    if let Some(texts) = column.texts() {
+        for text in (0..rows).filter_map(|row| column.text_of(row)) {
+            let length = texts.len_of(text) as u64;
+            bytes += length;
+            longest = longest.max(length);
+        }
+    }
     Ok(Facts {
         nulls,
         bytes: bytes + (rows * width) as u64,
@@ -641,9 +639,9 @@ impl ArrowArray {
                 bytes: &[],
             },
             TextKind::Short => {
-                // Signed, and never below 0: below 0, they are out of order as unsigned.
+                // Signed: if the last is not below 0, one that is is out of order as unsigned.
                 let offsets: &[u32] = self.buffer(1, first, rows + 1)?;
-                let end = offsets[rows] as usize;
+                let end = i32::try_from(offsets[rows]).map_err(|_| bad(OFFSETS))? as usize;
                 Texts::Short {
                     offsets,
                     bytes: self.buffer(2, 0, end)?,
@@ -651,7 +649,7 @@ impl ArrowArray {
             }
             TextKind::Long => {
                 let offsets: &[u64] = self.buffer(1, first, rows + 1)?;
-                let end = usize::try_from(offsets[rows]).map_err(|_| bad("offsets too large"))?;
+                let end = i64::try_from(offsets[rows]).map_err(|_| bad(OFFSETS))? as usize;
                 Texts::Long {
                     offsets,
                     bytes: self.buffer(2, 0, end)?,

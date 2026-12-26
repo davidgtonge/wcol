@@ -71,7 +71,7 @@ pub enum Texts<'a> {
         offsets: &'a [u64],
         bytes: &'a [u8],
     },
-    /// Each text is in its view if it is short, and in one of `buffers` if not ([`viewed`]).
+    /// Each text is in its view if it is short, and in one of `buffers` if not.
     Views {
         views: &'a [[u8; 16]],
         buffers: &'a dyn TextBuffers,
@@ -104,17 +104,22 @@ pub trait TextBuffers: std::fmt::Debug {
 
 /// The text of `view`, one of Arrow's: its length; then, of at most 12 bytes, the text, and of more
 /// its first 4 bytes, the buffer it is in and where there. `None` if that is past `buffers`.
-pub fn viewed<'a>(view: &'a [u8; 16], buffers: &'a dyn TextBuffers) -> Option<&'a [u8]> {
-    let field = |at: usize| {
-        let bytes = view[at..at + 4].try_into().ok()?;
-        usize::try_from(i32::from_le_bytes(bytes)).ok()
-    };
-    let len = field(0)?;
+#[inline]
+fn viewed<'a>(view: &'a [u8; 16], buffers: &'a dyn TextBuffers) -> Option<&'a [u8]> {
+    let len = view_field(view, 0)?;
     if len <= 12 {
         return Some(&view[4..4 + len]);
     }
-    let start = field(12)?;
-    (buffers.buffer(field(8)?)?).get(start..start.checked_add(len)?)
+    let start = view_field(view, 12)?;
+    let buffer = buffers.buffer(view_field(view, 8)?)?;
+    buffer.get(start..start.checked_add(len)?)
+}
+
+/// The number at byte `at` of `view`: `None` if it is below 0.
+#[inline]
+fn view_field(view: &[u8; 16], at: usize) -> Option<usize> {
+    let bytes = view[at..at + 4].try_into().ok()?;
+    usize::try_from(i32::from_le_bytes(bytes)).ok()
 }
 
 impl<'a> HeldColumn<'a> {
@@ -125,7 +130,7 @@ impl<'a> HeldColumn<'a> {
 
     /// Which of [`Self::texts`] row `row` is: `None` if it is NULL.
     #[inline]
-    fn text_of(&self, row: usize) -> Option<usize> {
+    pub fn text_of(&self, row: usize) -> Option<usize> {
         if !self.is_valid(row) {
             return None;
         }
@@ -136,14 +141,8 @@ impl<'a> HeldColumn<'a> {
         keys.key(row).filter(has_value)
     }
 
-    /// How long row `row`'s text is: 0 if it is NULL, or not text.
-    pub fn text_len(&self, row: usize) -> usize {
-        let text = |texts: Texts<'a>| texts.text(self.text_of(row)?);
-        self.texts().and_then(text).map_or(0, <[u8]>::len)
-    }
-
     /// The texts its rows, or its dictionary's entries, are.
-    fn texts(&self) -> Option<Texts<'a>> {
+    pub fn texts(&self) -> Option<Texts<'a>> {
         match self.values {
             HeldValues::Texts(texts) | HeldValues::Keyed { entries: texts, .. } => Some(texts),
             HeldValues::Bools(_)
@@ -195,6 +194,17 @@ impl<'a> Texts<'a> {
             Self::Views { views, buffers } => viewed(&views[at], buffers),
             Self::Short { bytes, .. } | Self::Long { bytes, .. } | Self::Fixed { bytes, .. } => {
                 bytes.get(self.place(at)?)
+            }
+        }
+    }
+
+    /// How long text `at` is, without reading it.
+    #[inline]
+    pub fn len_of(self, at: usize) -> usize {
+        match self {
+            Self::Views { views, .. } => view_field(&views[at], 0).unwrap_or(0),
+            Self::Short { .. } | Self::Long { .. } | Self::Fixed { .. } => {
+                self.place(at).map_or(0, |place| place.len())
             }
         }
     }
@@ -332,7 +342,7 @@ impl HeldScan {
             rows = fitting(&column, first, rows, self.input.text_bytes as usize);
         }
         for ((column, room), name) in columns().zip(&mut self.room).zip(&self.names) {
-            room.fill(&column, first..first + rows)
+            room.fill(&column, first..first + rows, self.input.text_bytes as usize)
                 .map_err(|why| why.context(format!("column {name}")))?;
         }
         Ok(rows)
@@ -394,17 +404,25 @@ fn fitting(column: &HeldColumn<'_>, first: usize, rows: usize, most: usize) -> u
     let Some(texts) = column.texts() else {
         return rows;
     };
+    // Texts that follow one another have no more bytes than lie between the ends of them all.
+    if let HeldValues::Texts(texts) = column.values {
+        let ends = texts.place(first).zip(texts.place(first + rows - 1));
+        if ends.is_some_and(|(first, last)| last.end - first.start <= most) {
+            return rows;
+        }
+    }
     let mut total = 0;
     let fits = (first..first + rows).take_while(|&row| {
-        let text = column.text_of(row).and_then(|at| texts.text(at));
-        total += text.map_or(0, <[u8]>::len);
+        total += column.text_of(row).map_or(0, |at| texts.len_of(at));
         total <= most
     });
     fits.count().max(1)
 }
 
 impl Room {
-    fn fill(&mut self, column: &HeldColumn<'_>, rows: Range<usize>) -> WcolResult<()> {
+    /// Make what is not lent as it lies of `rows` of `column`, which have at most `most` bytes of
+    /// text ([`fitting`]).
+    fn fill(&mut self, column: &HeldColumn<'_>, rows: Range<usize>, most: usize) -> WcolResult<()> {
         self.valid.clear();
         if let HeldValues::Keyed { .. } = column.values {
             let valid = |row| u8::from(column.text_of(row).is_some());
@@ -436,7 +454,7 @@ impl Room {
             HeldValues::Texts(texts) | HeldValues::Keyed { entries: texts, .. } => {
                 match texts.bytes() {
                     Some(_) => self.places(column, texts, rows)?,
-                    None => self.copy(column, texts, rows),
+                    None => self.copy(column, texts, rows, most),
                 }
             }
         }
@@ -461,21 +479,21 @@ impl Room {
         Ok(())
     }
 
-    /// The texts of `rows`, one after another.
-    fn copy(&mut self, column: &HeldColumn<'_>, texts: Texts<'_>, rows: Range<usize>) {
-        let text = |row| column.text_of(row).and_then(|at| texts.text(at));
-        let texts = || rows.clone().map(|row| text(row).unwrap_or(&[]));
-        refill(&mut self.lengths, texts().map(|text| text.len() as u32));
-        let mut end = 0;
-        let starts = self.lengths.iter().map(|len| {
-            let start = end;
-            end += len;
-            start
-        });
-        refill(&mut self.starts, starts);
+    /// The texts of `rows`, of at most `most` bytes, one after another.
+    fn copy(&mut self, column: &HeldColumn<'_>, texts: Texts<'_>, rows: Range<usize>, most: usize) {
+        self.starts.clear();
+        self.starts.reserve_exact(rows.len());
+        self.lengths.clear();
+        self.lengths.reserve_exact(rows.len());
         self.text.clear();
-        self.text.reserve_exact(end as usize);
-        texts().for_each(|text| self.text.extend_from_slice(text));
+        self.text.reserve_exact(most);
+        for row in rows {
+            let text = column.text_of(row).and_then(|at| texts.text(at));
+            let text = text.unwrap_or(&[]);
+            self.starts.push(self.text.len() as u32);
+            self.lengths.push(text.len() as u32);
+            self.text.extend_from_slice(text);
+        }
     }
 
     /// Where each text of `rows` is, from the first byte that one of them is at.

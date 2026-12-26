@@ -3,7 +3,6 @@
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::scan::program::held::{HeldInput, Part};
-use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer_plan::Leaf;
 
 /// The most rows of a part, a unit of work for a scan: a chunk is cut without copying it.
@@ -25,23 +24,11 @@ pub struct HeldFile {
     chunks: Vec<u32>,
 }
 
-/// A column of a table in memory.
+/// What is known of a column.
 #[derive(Clone, Debug, PartialEq)]
-pub enum HeldFileColumn {
-    Read {
-        leaf: Leaf,
-        facts: Facts,
-    },
-    /// Of a type WCOL has none for, by the name its maker knows it by.
-    Unread {
-        name: String,
-        ty: String,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum Known {
+pub enum Known {
     Read(Facts),
+    /// Of a type WCOL has none for, by the name its maker knows it by.
     Unread(String),
 }
 
@@ -58,15 +45,8 @@ pub struct Facts {
 
 impl HeldFile {
     /// A table of `columns`, in chunks of so many rows as `chunks` says.
-    pub fn new(columns: Vec<HeldFileColumn>, chunks: Vec<u32>) -> Self {
-        let columns = columns.into_iter().map(|column| match column {
-            HeldFileColumn::Read { leaf, facts } => (leaf, Known::Read(facts)),
-            HeldFileColumn::Unread { name, ty } => {
-                let leaf = Leaf::flat(&name, Physical::ByteArray, true);
-                (leaf, Known::Unread(ty))
-            }
-        });
-        let (leaves, columns) = columns.unzip();
+    pub fn new(columns: Vec<(Leaf, Known)>, chunks: Vec<u32>) -> Self {
+        let (leaves, columns) = columns.into_iter().unzip();
         Self {
             leaves,
             columns,

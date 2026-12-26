@@ -346,7 +346,6 @@ fn a_dictionary_may_repeat_an_entry_and_hold_null() {
     assert_eq!(answer["rows"].to_string(), r#"[["a",2],["b",1],[null,2]]"#);
 }
 
-/// Unsigned numbers are wider in WCOL, and one it cannot hold is refused, not wrapped.
 #[test]
 fn a_dictionary_may_be_of_bytes_of_one_width() {
     let wide = |values: &[Option<[u8; 3]>]| {
@@ -373,6 +372,7 @@ fn a_dictionary_may_be_of_bytes_of_one_width() {
     assert_eq!(some["rows"].to_string(), "[[2,4]]");
 }
 
+/// Unsigned numbers are wider in WCOL, and one it cannot hold is refused, not wrapped.
 #[test]
 fn unsigned_numbers_keep_their_values() {
     let t = one(vec![batch(vec![
@@ -572,6 +572,31 @@ fn a_table_that_cannot_be_read_says_why() {
         vec![first],
     );
     assert_eq!(twice.err().unwrap().class(), ErrorClass::BadInput);
+}
+
+/// Offsets below 0 are refused, those that rise to the last of them too.
+#[test]
+fn offsets_below_zero_are_refused() {
+    /// `texts`, but where `offsets` says.
+    fn moved(texts: &dyn Array, offsets: &dyn Array) -> ArrayRef {
+        let (texts, offsets) = (texts.to_data(), offsets.to_data());
+        let buffers = vec![offsets.buffers()[0].clone(), texts.buffers()[1].clone()];
+        let moved = texts.into_builder().buffers(buffers);
+        // SAFETY: of a maker at fault, as this tests: nothing but WCOL's checks reads it.
+        make_array(unsafe { moved.build_unchecked() })
+    }
+    let texts = StringArray::from(vec!["0123", "456", "789"]);
+    let long = cast(&texts, &DataType::LargeUtf8).unwrap();
+    for offsets in [[-20, -15, -10, -5], [0, 5, 7, -1], [-5, 0, 5, 7]] {
+        let short = Int32Array::from(offsets.to_vec());
+        let wide = Int64Array::from(offsets.map(i64::from).to_vec());
+        for array in [moved(&texts, &short), moved(&long, &wide)] {
+            let why = one(vec![batch(vec![("a", array)])]).err().expect("refused");
+            assert_eq!(why.class(), ErrorClass::BadInput);
+            let said = "column a: an Arrow table with offsets out of order";
+            assert!(why.as_str().contains(said), "{offsets:?}: {why}");
+        }
+    }
 }
 
 /// Its arrays are let go once nothing reads the table, and not before.

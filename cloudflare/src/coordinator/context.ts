@@ -38,7 +38,7 @@ type PutStorage = {
 /** Rejects `put` of a JSON value larger than 64 KiB. Other methods pass through. */
 export function boundStorage<T extends PutStorage>(storage: T): T {
   return new Proxy(storage, {
-    get(target, prop, receiver) {
+    get(target, prop, receiver): unknown {
       if (prop === "put") {
         return (key: string, value: unknown) => {
           assertDoValue(key, value);

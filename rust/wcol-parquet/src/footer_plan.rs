@@ -341,8 +341,7 @@ mod tests {
             ),
             (
                 FooterError::RowGroup(2),
-                "row group 2 lacks a row count of zero or more, or exactly one chunk for each \
-                 column in the schema's order",
+                "row group 2 has a missing or negative row count, or not one chunk for each column",
             ),
             (
                 FooterError::Chunk {

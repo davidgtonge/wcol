@@ -35,8 +35,8 @@ pub enum FooterError {
     /// length, a name is not UTF-8, a logical type is no
     /// member of its union, or the leaves' paths outgrow the metadata ([`path_budget`]).
     Schema,
-    /// A row group without exactly one chunk per column, in schema order (too few, too many or
-    /// out of order), or whose row count is missing or negative.
+    /// A row group with fewer or more chunks than the schema has columns, or whose row count is
+    /// missing or negative.
     RowGroup(usize),
     /// A column chunk outside the file's data; whose data page offset, compressed size or
     /// uncompressed size is missing or negative; without a codec; whose dictionary page leaves no
@@ -59,8 +59,8 @@ impl std::fmt::Display for FooterError {
             Self::Schema => f.write_str("the schema is missing or not one WCOL can read"),
             Self::RowGroup(row_group) => write!(
                 f,
-                "row group {row_group} lacks a row count of zero or more, or exactly one chunk for \
-                 each column in the schema's order"
+                "row group {row_group} has a missing or negative row count, or not one chunk for \
+                 each column"
             ),
             Self::Chunk { row_group, column } => write!(
                 f,

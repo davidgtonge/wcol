@@ -24,7 +24,7 @@ pub(crate) fn first_ports(n: usize) -> Ports {
 /// What an input port holds. On Workers a port keeps the buffer it opened with, which the host
 /// writes and commits; a native host moves edge buffers in and out of it instead
 /// (`docs/native-host.md` §4).
-pub(crate) enum Slot {
+enum Slot {
     /// No buffer: a native host took the last one, and gives the next it publishes.
     Empty,
     /// A buffer holding nothing for the task: the host writes it, or takes it.
@@ -38,20 +38,35 @@ pub(crate) enum Slot {
     Lent,
 }
 
+/// How an input port's stream ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum End {
+    /// Its producer sent its last bytes.
+    Sent,
+    /// Its producer never opened it.
+    Absent,
+}
+
+/// Where an input port's stream is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Life {
+    Open,
+    /// Ended, and its task is yet to be told.
+    Ending(End),
+    /// Ended, and its task has been told.
+    Ended(End),
+}
+
 pub(crate) struct InPort {
-    pub(crate) slot: Slot,
-    pub(crate) ended: bool,
-    pub(crate) absent: bool,
-    pub(crate) end_notified: bool,
+    slot: Slot,
+    life: Life,
 }
 
 impl InPort {
     pub(crate) fn new(cap: usize) -> Self {
         Self {
             slot: Slot::Free(vec![0; cap].into_boxed_slice()),
-            ended: false,
-            absent: false,
-            end_notified: false,
+            life: Life::Open,
         }
     }
 
@@ -71,6 +86,15 @@ impl InPort {
         }
     }
 
+    /// The free slot's bytes, for a test to write as a host does.
+    #[cfg(all(test, feature = "native"))]
+    pub(crate) fn free_mut(&mut self) -> Option<&mut [u8]> {
+        match &mut self.slot {
+            Slot::Free(buf) => Some(buf),
+            _ => None,
+        }
+    }
+
     /// Where the host writes the free slot: null while it is not free.
     pub(crate) fn free_ptr(&mut self) -> *mut u8 {
         match &mut self.slot {
@@ -84,8 +108,7 @@ impl InPort {
         match self {
             InPort {
                 slot: Slot::Free(buf),
-                ended: false,
-                ..
+                life: Life::Open,
             } => buf.len() as u32,
             _ => 0,
         }
@@ -93,47 +116,53 @@ impl InPort {
 
     /// The host wrote `length` bytes into the free slot.
     pub(crate) fn commit(&mut self, length: u32) -> WcolResult<()> {
-        if self.ended {
+        if self.life != Life::Open {
             return Err(WcolError::from("input slot busy or closed"));
         }
-        let Slot::Free(buf) = std::mem::replace(&mut self.slot, Slot::Empty) else {
+        // A refusal leaves the slot as it was: a full or lent buffer is not the host's to lose.
+        let Slot::Free(buf) = &self.slot else {
             return Err(WcolError::from("input slot busy or closed"));
         };
         if length == 0 || length as usize > buf.len() {
-            self.slot = Slot::Free(buf);
             return Err(WcolError::from("invalid input commit length"));
         }
-        self.slot = Slot::Full(buf, length as usize, Origin::Outside);
+        if let Slot::Free(buf) = std::mem::replace(&mut self.slot, Slot::Empty) {
+            self.slot = Slot::Full(buf, length as usize, Origin::Outside);
+        }
         Ok(())
     }
 
     /// The port's producer has sent its last bytes.
     pub(crate) fn end(&mut self) -> WcolResult<()> {
-        if self.full() || self.ended {
+        if self.full() || self.life != Life::Open {
             return Err(WcolError::from("input slot busy or closed"));
         }
-        self.ended = true;
+        self.life = Life::Ending(End::Sent);
         Ok(())
     }
 
     /// The port's producer never opened its stream, so it has ended too. Said twice is said once.
     pub(crate) fn end_absent(&mut self) -> WcolResult<()> {
-        if self.absent {
+        if matches!(
+            self.life,
+            Life::Ending(End::Absent) | Life::Ended(End::Absent)
+        ) {
             return Ok(());
         }
-        if self.full() || self.ended {
+        if self.full() || self.life != Life::Open {
             return Err(WcolError::from("input slot busy"));
         }
-        self.absent = true;
-        self.ended = true;
+        self.life = Life::Ending(End::Absent);
         Ok(())
     }
 
-    /// Whether the port has ended and its task is yet to be told: it is told now.
-    pub(crate) fn take_end(&mut self) -> bool {
-        let news = self.ended && !self.end_notified;
-        self.end_notified |= news;
-        news
+    /// How the port ended, if it has and its task is yet to be told: it is told now.
+    pub(crate) fn take_end(&mut self) -> Option<End> {
+        let Life::Ending(end) = self.life else {
+            return None;
+        };
+        self.life = Life::Ended(end);
+        Some(end)
     }
 
     /// A full slot's bytes, for a task that reads them where they lie and then [`Self::release`]s.
@@ -168,7 +197,7 @@ impl InPort {
         origin: Origin,
         size: usize,
     ) -> WcolResult<()> {
-        if !matches!(self.slot, Slot::Empty) || self.ended {
+        if !matches!(self.slot, Slot::Empty) || self.life != Life::Open {
             return Err(WcolError::from("input port holds a buffer or has ended"));
         }
         if buf.len() != size || len == 0 || len > size {
@@ -196,21 +225,37 @@ impl InPort {
 
     /// The task has consumed the slot's bytes: the host may write or take it again.
     pub(crate) fn release(&mut self) {
-        if let Slot::Full(buf, ..) = std::mem::replace(&mut self.slot, Slot::Empty) {
-            self.slot = Slot::Free(buf);
-        }
+        self.slot = match std::mem::replace(&mut self.slot, Slot::Empty) {
+            Slot::Full(buf, ..) => Slot::Free(buf),
+            // Not the task's to release: it stays as it was.
+            slot => slot,
+        };
     }
 }
 
+/// What became of a task's write into an output port's slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wrote {
+    /// The task's bytes are in the slot, or it had none for it.
+    Moved,
+    /// No room yet: the port is published or holds no buffer, or the task's next frame did not
+    /// fit what the slot had left, so the slot is published and the frame goes in the next.
+    Blocked,
+    /// The task's next frame does not fit an empty slot, so it fits none.
+    TooLarge,
+}
+
 /// An output port: a buffer the task writes, then publishes for the host to read or take.
+/// Its buffer and whether it is published are two plain fields, read on every step: one enum
+/// of the three states moved the buffer through each publish, release and take.
 pub(crate) struct OutPort {
-    /// `None` while a native host holds the port's buffer.
-    pub(crate) buf: Option<Box<[u8]>>,
-    /// Bytes the task has written into `buf`.
-    pub(crate) len: usize,
-    /// Published: the host reads or takes `buf[..len]`, and the task writes no more until the
-    /// host releases it or gives the port another buffer.
-    pub(crate) full: bool,
+    /// `None` once a native host took the buffer, until it gives the port another.
+    buf: Option<Box<[u8]>>,
+    /// Bytes the task has written into the buffer.
+    len: usize,
+    /// Published: the host reads or takes the buffer, and the task writes no more until the
+    /// host releases it or gives the port another. Never set without a buffer.
+    full: bool,
 }
 
 impl OutPort {
@@ -222,32 +267,61 @@ impl OutPort {
         }
     }
 
-    /// Where the task writes next; `None` while the port is published or holds no buffer.
-    pub(crate) fn room(&mut self) -> Option<&mut [u8]> {
-        match &mut self.buf {
-            Some(buf) if !self.full => Some(&mut buf[self.len..]),
-            _ => None,
-        }
+    /// Give `write` what the slot has left: it says how many bytes of whole frames it put
+    /// there, or `None` when its next frame does not fit them. Every task's bytes reach a
+    /// port through here, so every slot holds whole frames.
+    pub(crate) fn write<E>(
+        &mut self,
+        write: impl FnOnce(&mut [u8]) -> Result<Option<usize>, E>,
+    ) -> Result<Wrote, E> {
+        let room = match &mut self.buf {
+            Some(buf) if !self.full && self.len < buf.len() => &mut buf[self.len..],
+            _ => {
+                self.publish();
+                return Ok(Wrote::Blocked);
+            }
+        };
+        Ok(match write(room)? {
+            Some(n) => {
+                self.len += n;
+                Wrote::Moved
+            }
+            None if self.len > 0 => {
+                self.full = true;
+                Wrote::Blocked
+            }
+            None => Wrote::TooLarge,
+        })
+    }
+
+    /// What the task has written, published or not.
+    #[cfg(test)]
+    pub(crate) fn written(&self) -> &[u8] {
+        self.buf.as_deref().map_or(&[], |buf| &buf[..self.len])
     }
 
     /// Bytes the port's buffer holds in all.
+    #[cfg(test)]
     pub(crate) fn cap(&self) -> usize {
-        self.buf.as_ref().map_or(0, |buf| buf.len())
+        self.buf.as_deref().map_or(0, <[u8]>::len)
     }
 
-    /// Publish what the task has written, if anything.
-    pub(crate) fn publish(&mut self) {
+    /// Publish what the task has written, if anything: whether the port has news for its host,
+    /// bytes to read or take, or, natively, no buffer to write into.
+    pub(crate) fn publish(&mut self) -> bool {
         self.full |= self.len > 0;
+        self.full || self.buf.is_none()
+    }
+
+    /// Whether the host has published bytes still to read or take.
+    pub(crate) fn is_published(&self) -> bool {
+        self.full
     }
 
     /// What the published slot holds for the host: nothing while it is not published.
     pub(crate) fn published(&self) -> &[u8] {
-        match self {
-            OutPort {
-                buf: Some(buf),
-                len,
-                full: true,
-            } => &buf[..*len],
+        match &self.buf {
+            Some(buf) if self.full => &buf[..self.len],
             _ => &[],
         }
     }
@@ -257,8 +331,8 @@ impl OutPort {
         if !self.full {
             return Err(WcolError::from("output slot empty"));
         }
-        self.full = false;
         self.len = 0;
+        self.full = false;
         Ok(())
     }
 
@@ -268,9 +342,8 @@ impl OutPort {
         if !self.full {
             return None;
         }
-        let len = std::mem::take(&mut self.len);
         self.full = false;
-        self.buf.take().map(|buf| (buf, len))
+        Some((self.buf.take()?, std::mem::take(&mut self.len)))
     }
 
     /// Give the port, which holds no buffer, a free one of `size` bytes.
@@ -287,5 +360,39 @@ impl OutPort {
         }
         self.buf = Some(buf);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_commit_leaves_the_slot_as_it_was() {
+        let mut port = InPort::new(8);
+        port.commit(4).unwrap();
+        // Full: the task has not read it yet.
+        assert_eq!(
+            port.commit(4).unwrap_err().to_string(),
+            "input slot busy or closed"
+        );
+        assert_eq!(port.bytes().map(<[u8]>::len), Some(4));
+        // Lent: the task's stream holds the buffer, and gives it back.
+        let (buf, ..) = port.lend().unwrap();
+        assert!(port.commit(4).is_err());
+        assert!(port.reclaim(|| Some(buf)));
+        assert_eq!(port.free_len(), 8);
+    }
+
+    #[test]
+    fn releasing_a_slot_that_is_not_full_leaves_it_as_it_was() {
+        let mut port = InPort::new(8);
+        port.release();
+        assert_eq!(port.free_len(), 8);
+        port.commit(4).unwrap();
+        let (buf, ..) = port.lend().unwrap();
+        port.release();
+        assert!(port.reclaim(|| Some(buf)));
+        assert_eq!(port.free_len(), 8);
     }
 }

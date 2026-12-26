@@ -225,7 +225,7 @@ impl ColumnExpr {
     }
 
     /// It, each column it reads numbered `to`: `None` where a CASE's predicate tests more than
-    /// one column, which [`Predicate::set_column`] does not renumber.
+    /// one column.
     pub fn renumbered(&self, to: impl Fn(u32) -> u32) -> Option<Self> {
         let mut expr = self.clone();
         match &mut expr {
@@ -254,11 +254,8 @@ impl ColumnExpr {
                 for branch in branches {
                     branch.then = to(branch.then);
                     for test in &mut branch.when {
-                        let column = test.column();
-                        if test.columns().any(|other| other != column) {
-                            return None;
-                        }
-                        test.set_column(to(column));
+                        test.column()?;
+                        test.map_columns(&to);
                     }
                 }
                 *otherwise = otherwise.map(&to);

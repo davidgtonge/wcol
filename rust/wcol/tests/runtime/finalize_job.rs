@@ -62,7 +62,7 @@ fn job_json(sql: &str, nodes: u32) -> String {
         .unwrap()
         .slot;
     if producers > 1 {
-        assert_ne!(root_slot, wcol_plan::plan::COORDINATOR_SLOT, "{sql}");
+        assert_ne!(root_slot, wcol_plan::plan::SlotId::Coordinator, "{sql}");
         assert!(tasks
             .iter()
             .filter(|t| t.id != root_task_id)

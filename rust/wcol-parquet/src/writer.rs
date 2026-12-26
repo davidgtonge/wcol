@@ -12,7 +12,7 @@ use compact_parquet_thrift::encode::{
     ValueRange, MAGIC_LEN,
 };
 
-use wcol_data::catalog::Logical;
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{DictEntries, OwnedWcolBatch, WcolColumn};
 
@@ -22,15 +22,14 @@ use dictionary::Dictionary;
 pub use footer::FileFooter;
 use held::{Chunk, Held, Values};
 
-/// One output column of a typed Parquet sink. `physical` is the Parquet physical type
-/// (0 BOOLEAN, 1 INT32, 2 INT64, 4 FLOAT, 5 DOUBLE, 6 BYTE_ARRAY, 7 FIXED_LEN_BYTE_ARRAY). The
-/// file annotates a DATE of INT32 and a TIMESTAMP of INT64 (of seconds, which Parquet has no
+/// One output column of a typed Parquet sink, of any physical type but INT96. The file
+/// annotates a DATE of INT32 and a TIMESTAMP of INT64 (of seconds, which Parquet has no
 /// unit for, as a plain integer), and calls byte arrays UTF-8.
 #[derive(Clone, Debug)]
 pub struct ParquetSinkColumn {
     pub name: String,
     pub optional: bool,
-    pub physical: i32,
+    pub physical: PhysicalType,
     pub type_length: i32,
     pub logical: Logical,
     /// Its `field_id`, by which a table format names it: an Iceberg table's column. A byte
@@ -148,18 +147,16 @@ impl ParquetEncode {
             return Err(refused(format!("the writer has no {:?}", config.codec)));
         }
         for column in &schema {
-            if !matches!(column.physical, 0 | 1 | 2 | 4 | 5 | 6 | 7) {
-                return Err(refused(format!(
-                    "unsupported parquet physical type {}",
-                    column.physical
-                )));
+            if column.physical == PhysicalType::Int96 {
+                let name = column.physical.name();
+                return Err(refused(format!("unsupported parquet physical type {name}")));
             }
-            if column.physical == 7 && column.type_length <= 0 {
+            if column.physical == PhysicalType::FixedLenByteArray && column.type_length <= 0 {
                 return Err("FIXED_LEN_BYTE_ARRAY needs a positive type_length".into());
             }
             let stored = match column.logical {
-                Logical::Date => 1,
-                Logical::Timestamp { .. } => 2,
+                Logical::Date => PhysicalType::Int32,
+                Logical::Timestamp { .. } => PhysicalType::Int64,
                 _ => column.physical,
             };
             if column.physical != stored {

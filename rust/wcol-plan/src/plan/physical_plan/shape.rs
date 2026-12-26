@@ -2,6 +2,7 @@
 //! the shape that runs after its scans.
 
 use super::*;
+use core::num::NonZeroU32;
 use wcol_exec::program::types::{check_aggregates, check_values, KeyOrder};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::scan::program::{Keep, TopK};
@@ -80,18 +81,39 @@ pub struct Merge {
     pub sort: Vec<SortKey>,
     pub limit: Option<Limit>,
     pub sink: Sink,
-    /// Whether the groups go out as a Parquet shard per hash partition, where each is whole on
-    /// one, rather than through one writer.
-    pub shards: bool,
+    pub writers: Writers,
+}
+
+/// Which tasks send an aggregate's groups to its sink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writers {
+    /// One finaliser, which merges every partition's.
+    One,
+    /// One for each hash partition, where each group is whole on one: a Parquet shard each.
+    EachPartition,
 }
 
 /// Where a graph's root sends the rows it finishes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sink {
-    /// Row frames, for a JSON answer.
-    Rows,
+    /// Row frames, for a JSON answer: of at most `cap` rows, where it has a cap. Its root then
+    /// fetches one row more, by which the answer shows that the cap hid some.
+    Rows { cap: Option<NonZeroU32> },
     /// One Parquet object.
     Parquet(ExportFormat),
+}
+
+impl Sink {
+    /// Row frames, however many.
+    pub const ROWS: Self = Self::Rows { cap: None };
+
+    /// The format of the Parquet it writes, if it writes any.
+    pub fn format(self) -> Option<ExportFormat> {
+        match self {
+            Self::Rows { .. } => None,
+            Self::Parquet(format) => Some(format),
+        }
+    }
 }
 
 /// Check `plan` before it is placed: an aggregate has keys or aggregates, each aggregate's
@@ -227,7 +249,10 @@ pub(super) fn metadata_answer(
             (AggKind::CountStar, None, _) => rows,
             (kind @ (AggKind::Min | AggKind::Max), Some(column), 0)
                 if !deletes
-                    && matches!(metadata.leaf_physical.get(column as usize), Some(1 | 2)) =>
+                    && metadata
+                        .leaf_physical
+                        .get(column as usize)
+                        .is_some_and(integer) =>
             {
                 match (kind, table_int_range(table, column)) {
                     (_, None) => return Ok(None),
@@ -303,10 +328,12 @@ fn smallest_groups_first(
         .aggregates
         .iter()
         .any(|agg| agg.kind == AggKind::CountDistinct);
-    let first_int = aggregate
-        .group_by
-        .first()
-        .is_some_and(|&key| matches!(metadata.leaf_physical.get(key as usize), Some(1 | 2)));
+    let first_int = aggregate.group_by.first().is_some_and(|&key| {
+        metadata
+            .leaf_physical
+            .get(key as usize)
+            .is_some_and(integer)
+    });
     let having = aggregate.having.is_some() || aggregate.keep.is_some();
     if !fetched || distinct || having || !first_int {
         return Vec::new();
@@ -323,14 +350,6 @@ fn ordered(plan: &WcolLogicalPlan) -> bool {
     !plan.sort.is_empty() || plan.limit.is_some()
 }
 
-/// What takes a plan's rows.
-fn sink(config: &PhysicalPlannerConfig) -> Sink {
-    match config.parquet {
-        Some(format) => Sink::Parquet(format),
-        None => Sink::Rows,
-    }
-}
-
 /// Refuses a `partitionBy` of what is not a Parquet export of scanned, filtered or projected
 /// rows.
 fn check_partitioned(
@@ -340,7 +359,7 @@ fn check_partitioned(
     if config.partition_columns.is_empty() {
         return Ok(());
     }
-    if config.parquet.is_none() {
+    if config.sink.format().is_none() {
         return Err(PlaceError::Unsupported(
             "partitionBy requires a parquet sink",
         ));
@@ -376,7 +395,7 @@ fn aggregate_shape(
         false => plan.sort.clone(),
     };
     let hash = &config.hash_aggregate;
-    let exchange = |shards| aggregate_exchange(plan, hash, rows, metadata, shards);
+    let exchange = |writers| aggregate_exchange(plan, hash, rows, metadata, writers);
     // An export without ORDER BY or LIMIT needs no one writer to see every group: each
     // partition writes its own as a shard. Not where partitions hold parts of groups: a
     // COUNT(DISTINCT) of few is spread by value too, and one finaliser merges it. Where
@@ -386,20 +405,22 @@ fn aggregate_shape(
     let group_by = &aggregate.group_by;
     let whole = |by: Partitioning| by.partial_keys(group_by) == HashKeys::Groups;
     let many = |by: Partitioning| many_groups(group_by, by.partitions, metadata, rows.source);
-    let shards = config.parquet.is_some()
-        && !ordered(plan)
-        && match aggregate.keep {
-            None => exchange(true)?.is_none_or(whole),
-            Some(_) => hash.max_shards > 1 && exchange(false)?.is_some_and(many),
-        };
+    let writers = match aggregate.keep {
+        _ if config.sink.format().is_none() || ordered(plan) => Writers::One,
+        None if exchange(Writers::EachPartition)?.is_none_or(whole) => Writers::EachPartition,
+        Some(_) if hash.max_shards > 1 && exchange(Writers::One)?.is_some_and(many) => {
+            Writers::EachPartition
+        }
+        _ => Writers::One,
+    };
     let merge = Merge {
         aggregate: aggregate.clone(),
         sort,
         limit,
-        sink: sink(config),
-        shards,
+        sink: config.sink,
+        writers,
     };
-    Ok(match exchange(shards)? {
+    Ok(match exchange(writers)? {
         Some(partitioning) => Shape::Hash {
             partitioning,
             merge,
@@ -427,7 +448,7 @@ pub(super) fn plan_shape(
         }
         Body::Rows { project, windows } => (project.clone(), windows.clone()),
     };
-    let sink = sink(config);
+    let sink = config.sink;
     let (sort, limit) = (plan.sort.clone(), plan.limit);
     let row_bytes = window_row_bytes(plan.columns.len(), &windows);
     if let Some(partitioning) =
@@ -476,4 +497,9 @@ pub(super) fn plan_shape(
             },
         },
     )
+}
+
+/// Whether a leaf's physical type is known and an integer's.
+fn integer(physical: &Option<PhysicalType>) -> bool {
+    physical.is_some_and(PhysicalType::is_integer)
 }

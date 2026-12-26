@@ -6,7 +6,7 @@ use compact_parquet_thrift::pages::{
 };
 use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 use compact_parquet_thrift::values::DeltaByteParts;
-use wcol_data::catalog::Logical;
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::WcolResult;
 use wcol_data::OwnedWcolBatch;
 use wcol_data::SelectionMask;
@@ -108,7 +108,7 @@ fn int64(name: &str, optional: bool) -> Vec<ParquetSinkColumn> {
     vec![ParquetSinkColumn {
         name: name.to_string(),
         optional,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
         field_id: None,

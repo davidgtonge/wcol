@@ -1,4 +1,4 @@
-use wcol_data::catalog::{ColumnKind, Logical};
+use wcol_data::catalog::{ColumnKind, Logical, PhysicalType};
 use wcol_data::mask::is_set;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -19,10 +19,10 @@ fn catalog() -> Vec<CatalogColumn> {
         null_free: false,
     };
     vec![
-        column(ColumnKind::Number, 1),
-        column(ColumnKind::Number, 2),
-        column(ColumnKind::Text, 6),
-        column(ColumnKind::Number, 5),
+        column(ColumnKind::Number, PhysicalType::Int32),
+        column(ColumnKind::Number, PhysicalType::Int64),
+        column(ColumnKind::Text, PhysicalType::ByteArray),
+        column(ColumnKind::Number, PhysicalType::Double),
     ]
 }
 

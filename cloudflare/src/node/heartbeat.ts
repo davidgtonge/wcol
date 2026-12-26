@@ -3,6 +3,7 @@
  * attempt's stall watchdog (`coordinator/renewal.ts`). Liveness only: a beat carries no result.
  */
 import type { GraphTaskEnv } from "./types.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 
 type CoordinatorHeartbeat = { heartbeat(params: { jobId: string; attempt: number }): Promise<void> };
 
@@ -19,7 +20,7 @@ export function coordinatorHeartbeat(
   const { jobId, executionAttempt } = attempt;
   return throttled(everyMs, async () => {
     const coordinators = env.WCOL_COORDINATOR;
-    if (!coordinators) throw new Error("heartbeats need the WCOL_COORDINATOR binding");
+    if (!coordinators) throw new WcolError("bug", "heartbeats need the WCOL_COORDINATOR binding");
     const coordinator = coordinators.get(coordinators.idFromName(jobId)) as unknown as CoordinatorHeartbeat;
     await coordinator.heartbeat({ jobId, attempt: executionAttempt });
   });

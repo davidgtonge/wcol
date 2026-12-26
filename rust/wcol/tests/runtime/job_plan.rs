@@ -964,7 +964,7 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
     let config = PhysicalPlannerConfig::for_coordinator(32);
     let late = |sql| {
         let planned = plan_sql(sql, &footer).unwrap();
-        plan_late_pick(&planned, &objects, 32_768, &config).unwrap()
+        plan_late_pick(&planned, &objects, 0, 32_768, &config).unwrap()
     };
     let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
     let narrow = "SELECT WatchID, EventTime FROM hits ORDER BY EventTime LIMIT 10";
@@ -1009,7 +1009,7 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
         &picked,
         32_768,
         &config,
-        wcol_plan::plan::Sink::Rows,
+        wcol_plan::plan::Sink::ROWS,
     )
     .unwrap()
     else {
@@ -1290,7 +1290,7 @@ fn full_hits_wide_topk_reads_rows_late() {
     let config = PhysicalPlannerConfig::for_coordinator(32);
     let q24 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
     let planned = plan_sql(q24, &footer).unwrap();
-    let (_, plan, columns) = plan_late_pick(&planned, &objects, 1024, &config)
+    let (_, plan, columns) = plan_late_pick(&planned, &objects, 0, 1024, &config)
         .unwrap()
         .expect("Q23 reads its rows late");
     let row_id_column = columns[0].column;
@@ -1308,7 +1308,7 @@ fn full_hits_wide_topk_reads_rows_late() {
           ORDER BY EventTime, SearchPhrase LIMIT 10",
     ] {
         assert!(
-            plan_late_pick(&plan_sql(sql, &footer).unwrap(), &objects, 1024, &config)
+            plan_late_pick(&plan_sql(sql, &footer).unwrap(), &objects, 0, 1024, &config)
                 .unwrap()
                 .is_none(),
             "{sql}"
@@ -1323,7 +1323,7 @@ fn full_hits_wide_topk_reads_rows_late() {
         &picked,
         1024,
         &config,
-        wcol_plan::plan::Sink::Rows,
+        wcol_plan::plan::Sink::ROWS,
     )
     .unwrap() else {
         panic!("Q23 reads its rows back in a graph");
@@ -1334,7 +1334,7 @@ fn full_hits_wide_topk_reads_rows_late() {
     let slots: std::collections::BTreeSet<_> = tasks.iter().map(|task| task.slot).collect();
     assert_eq!(slots.len(), tasks.len(), "every task has its own slot");
     // Scans of one column group balance among themselves; each group's catalog is its own.
-    let groups: std::collections::BTreeSet<u32> = tasks
+    let groups: std::collections::BTreeSet<_> = tasks
         .iter()
         .filter_map(|task| task.work.as_ref().map(|work| work.group))
         .collect();

@@ -402,10 +402,15 @@ fn a_late_read_picks_by_the_querys_own_keys_then_row_id() {
     let objects = [("hits", &footer)];
     let config = PhysicalPlannerConfig::for_coordinator(32);
     let q23 = "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10";
-    let (_, plan, columns) =
-        plan_late_pick(&plan_sql(q23, &footer).unwrap(), &objects, 32_768, &config)
-            .unwrap()
-            .expect("Q23 is read late");
+    let (_, plan, columns) = plan_late_pick(
+        &plan_sql(q23, &footer).unwrap(),
+        &objects,
+        0,
+        32_768,
+        &config,
+    )
+    .unwrap()
+    .expect("Q23 is read late");
     let column = |name: &str| {
         footer
             .leaves

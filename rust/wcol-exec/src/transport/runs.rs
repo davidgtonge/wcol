@@ -1,16 +1,16 @@
-//! The reducer's spill runs as the host's R2 run operations (`SPILL_OP_RUN_*`), one at a time,
-//! and its growths as the host's grants (`SPILL_OP_GROW`). Spilled rows' runs are written and
-//! read through it too ([`RowSpill`](crate::tasks::row_spill::RowSpill)).
+//! A task's spill runs as the host's R2 run operations (`SPILL_OP_RUN_*`), one at a time, and
+//! its growths as the host's grants (`SPILL_OP_GROW`): a reducer's, and the runs of the rows
+//! a finaliser or a join spills.
 //!
-//! The reducer writes a run in pieces of its `io_bytes`, and the host says how it takes a run's
-//! parts ([`RunParts`]). R2 takes a run as one put, or as multipart parts that are all equal and
-//! at least [`RUN_PART_BYTES`](crate::transport::spill::RUN_PART_BYTES) but the last. So writes
-//! collect in one part buffer, and a full part goes to the host only once more bytes follow: the
-//! last part, sent when the reducer seals the run, is never empty. A file takes parts of any
-//! size, so each write is a part the host writes from the reducer's own block, which the
-//! reducer's pending write names ([`Reducer::pending_write`]), and the seal only commits. A read
-//! names its segment's end, up to which the host may read ahead. Runs are never deleted: the
-//! host sweeps the task's runs when it ends (hosting decision 3), so nothing here lists them.
+//! A task writes a run in pieces, and the host says how it takes a run's parts ([`RunParts`]).
+//! R2 takes a run as one put, or as multipart parts that are all equal and at least
+//! [`RUN_PART_BYTES`](crate::transport::spill::RUN_PART_BYTES) but the last. So writes collect
+//! in one part buffer, and a full part goes to the host only once more bytes follow: the last
+//! part, sent when the task seals the run, is never empty. A file takes parts of any size, so
+//! each write is a part the host writes from the task's own block, where its pending write
+//! lies (a reducer's is [`Reducer::pending_write`]), and the seal only commits. A read names
+//! its segment's end, up to which the host may read ahead. Runs are never deleted: the host
+//! sweeps the task's runs when it ends (hosting decision 3), so nothing here lists them.
 //!
 //! [`Reducer::pending_write`]: wcol_aggregate::Reducer::pending_write
 
@@ -46,16 +46,16 @@ struct Exposed {
     then: Then,
 }
 
-/// What a host operation's completion means for the reducer.
+/// What a host operation's completion means for the task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Next {
-    /// The host operation failed: so does the reducer's.
+    /// The host operation failed: so does the task's.
     Failed,
-    /// The reducer's write continues with its remaining bytes.
+    /// The task's write continues with its remaining bytes.
     Continue,
-    /// The reducer's operation is done.
+    /// The task's operation is done.
     Done,
-    /// The host refused the reducer's growth: it spills instead.
+    /// The host refused the task's growth: it spills instead.
     Refused,
     /// Another host operation follows.
     Host,
@@ -64,17 +64,17 @@ pub(crate) enum Next {
 /// What follows a host operation that succeeded.
 #[derive(Clone, Copy, Debug)]
 enum Then {
-    /// A full part is sent: the reducer's write continues.
+    /// A full part is sent: the task's write continues.
     Write,
-    /// The reducer's write is put from its block: the write is done.
+    /// The task's write is put from its block: the write is done.
     Put,
     /// The last part is sent: the host commits the run.
     Commit,
-    /// The run is committed: the reducer's seal is done.
+    /// The run is committed: the task's seal is done.
     Sealed,
-    /// The read is filled: the reducer's read is done.
+    /// The read is filled: the task's read is done.
     Filled,
-    /// The growth is granted: the reducer grows.
+    /// The growth is granted: the task grows.
     Grown,
 }
 
@@ -99,7 +99,7 @@ impl Spill {
         self.exposed.as_ref().map_or(&[], |e| &e.plan)
     }
 
-    /// The part a waiting put uploads: the part buffer, or `written`, the reducer's pending
+    /// The part a waiting put uploads: the part buffer, or `written`, the task's pending
     /// write where it lies, when every write is a part.
     pub(crate) fn part<'a>(&'a self, written: &'a [u8]) -> &'a [u8] {
         match (self.op_code(), self.parts) {
@@ -109,9 +109,9 @@ impl Spill {
         }
     }
 
-    /// Take what fits the part of `bytes`, the rest of a reducer write to `run`, and say how much
+    /// Take what fits the part of `bytes`, the rest of a task's write to `run`, and say how much
     /// that was. Nothing fits a full part: it goes to the host first. When every write is a part,
-    /// `bytes` is put where it lies and nothing is taken: the reducer's write is done once the
+    /// `bytes` is put where it lies and nothing is taken: the task's write is done once the
     /// put is.
     pub(crate) fn write(&mut self, run: u64, bytes: &[u8]) -> WcolResult<usize> {
         let writing = match self.writing {
@@ -174,7 +174,7 @@ impl Spill {
         }
     }
 
-    /// Read `len` bytes of `run` from `offset`, the reducer reading on up to `until`. The host
+    /// Read `len` bytes of `run` from `offset`, the task reading on up to `until`. The host
     /// bounds a read by the run's object.
     pub(crate) fn read(&mut self, run: u64, offset: u64, len: usize, until: u64) -> WcolResult<()> {
         if self.writing.is_some_and(|w| w.run == run) {
@@ -192,7 +192,7 @@ impl Spill {
         Ok(())
     }
 
-    /// Ask the host for `plan`'s bytes, for the reducer's table to grow.
+    /// Ask the host for `plan`'s bytes, for the task's table to grow.
     pub(crate) fn grow(&mut self, plan: GrowPlan) {
         self.expose(SPILL_OP_GROW, encode_grow(plan), Then::Grown);
     }
@@ -248,7 +248,7 @@ impl Spill {
             part: w.parts_sent + 1,
             last: matches!(then, Then::Commit),
             byte_length: len as u64,
-            // Only R2 metadata, and the reducer does not count a run's records.
+            // Only R2 metadata, and the task does not count a run's records.
             record_count: 0,
         })?;
         self.expose(SPILL_OP_RUN_PUT, plan, then);

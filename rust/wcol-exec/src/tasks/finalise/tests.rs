@@ -1,9 +1,9 @@
 use super::*;
 use crate::program::types::{AddMultiple, AggKind, Apply, GroupValue, Operand, ValueOp};
 use crate::tasks::reduce::program::{HashReducerProgram, SpillTarget};
-use wcol_data::catalog::{ColumnKind, Logical};
+use wcol_data::catalog::{ColumnKind, Logical, PhysicalType};
 
-fn column(name: &str, kind: ColumnKind, physical: i32) -> CatalogColumn {
+fn column(name: &str, kind: ColumnKind, physical: PhysicalType) -> CatalogColumn {
     CatalogColumn {
         name: name.into(),
         kind,
@@ -36,8 +36,8 @@ fn program() -> FinaliseProgram {
             having: None,
         },
         catalog: vec![
-            column("URL", ColumnKind::Text, 6),
-            column("UserID", ColumnKind::Number, 2),
+            column("URL", ColumnKind::Text, PhysicalType::ByteArray),
+            column("UserID", ColumnKind::Number, PhysicalType::Int64),
         ],
         group_by: vec![0],
         aggregates: vec![
@@ -85,7 +85,7 @@ fn program() -> FinaliseProgram {
                     ExportColumn {
                         name: "URL".into(),
                         optional: true,
-                        physical: 6,
+                        physical: PhysicalType::ByteArray,
                         type_length: 0,
                         logical: Logical::None,
                         field_id: None,
@@ -93,7 +93,7 @@ fn program() -> FinaliseProgram {
                     ExportColumn {
                         name: "EventDate".into(),
                         optional: false,
-                        physical: 1,
+                        physical: PhysicalType::Int32,
                         type_length: 0,
                         logical: Logical::Date,
                         field_id: None,
@@ -129,9 +129,15 @@ fn a_finaliser_program_round_trips() {
     assert_eq!(format!("{decoded:?}"), format!("{stream:?}"));
 }
 
+/// Every operation's tag decodes to it, and the tags run from 0 with no gap, as they are on
+/// the wire.
 #[test]
 fn every_operation_of_a_value_round_trips() {
-    for op in OPS {
+    let ops: Vec<ValueOp> = (0..=u8::MAX).map_while(tag_op).collect();
+    assert_eq!(ops.len(), 17);
+    assert!((17..=u8::MAX).all(|tag| tag_op(tag).is_none()));
+    for (tag, op) in ops.into_iter().enumerate() {
+        assert_eq!(usize::from(op_tag(op)), tag);
         let apply = FinaliseProgram {
             computed: vec![GroupValue::Apply(Apply {
                 op,

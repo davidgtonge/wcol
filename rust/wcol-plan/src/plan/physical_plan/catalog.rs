@@ -1,10 +1,10 @@
 //! Cached Parquet footer metadata the planner reads instead of files.
 
 use std::sync::Arc;
+use wcol_data::catalog::PhysicalType;
 use wcol_exec::program::compute::{
     ArithOp, CastTo, ColumnExpr, Computed, DateField, Ticks, Type, Value,
 };
-use wcol_parquet::physical_type;
 
 /// One column chunk from cached footer metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,9 +62,10 @@ pub struct TableMeta {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct ParquetMetadataCatalog {
     pub tables: Vec<TableMeta>,
-    /// Parquet physical type per leaf, parallel to the footer. Empty means unknown:
-    /// a hash exchange is not chosen, because a text group key must not be routed by guess.
-    pub leaf_physical: Vec<i32>,
+    /// Parquet physical type per leaf, parallel to the footer; `None` where a column between
+    /// the leaves and a computed one has none. Empty means unknown: a hash exchange is not
+    /// chosen, because a text group key must not be routed by guess.
+    pub leaf_physical: Vec<Option<PhysicalType>>,
     /// Per-leaf distinct-count upper bound from footer statistics. Missing slots
     /// or `None` mean that leaf has no bound the planner should trust.
     pub leaf_distinct_upper: Vec<Option<u64>>,
@@ -209,8 +210,8 @@ impl ParquetMetadataCatalog {
             let (physical, distinct, range) = out.computed_statistics(&column.expr, computed);
             let at = column.id as usize;
             let set = |at: usize| at + 1;
-            out.leaf_physical.resize(set(at), -1);
-            out.leaf_physical[at] = physical;
+            out.leaf_physical.resize(set(at), None);
+            out.leaf_physical[at] = Some(physical);
             out.leaf_distinct_upper.resize(set(at), None);
             out.leaf_distinct_upper[at] = distinct;
             out.leaf_min_i64.resize(set(at), None);
@@ -229,7 +230,7 @@ impl ParquetMetadataCatalog {
         &self,
         expr: &ColumnExpr,
         computed: &[Computed],
-    ) -> (i32, Option<u64>, Option<IntRange>) {
+    ) -> (PhysicalType, Option<u64>, Option<IntRange>) {
         let distinct = |id: u32| self.leaf_distinct_upper.get(id as usize).copied().flatten();
         let range = |id: u32| self.leaf_int_range(id);
         let (distinct, range) = match *expr {
@@ -293,9 +294,9 @@ impl ParquetMetadataCatalog {
             }
         };
         let physical = match expr.ty() {
-            Type::Text => physical_type::BYTE_ARRAY,
-            Type::Int => physical_type::INT64,
-            Type::Float => physical_type::DOUBLE,
+            Type::Text => PhysicalType::ByteArray,
+            Type::Int => PhysicalType::Int64,
+            Type::Float => PhysicalType::Double,
         };
         (physical, distinct, range)
     }
@@ -316,7 +317,7 @@ impl ParquetMetadataCatalog {
                 expr: ColumnExpr::Constant(Value::Int(value)),
                 ..
             }) => i32::try_from(*value).is_ok(),
-            _ => self.leaf_physical.get(id as usize) == Some(&physical_type::INT32),
+            _ => self.leaf_physical.get(id as usize) == Some(&Some(PhysicalType::Int32)),
         };
         match narrow(left) && narrow(right) {
             true => IntWidth::Int32,
@@ -328,7 +329,7 @@ impl ParquetMetadataCatalog {
     #[cfg(feature = "csv")]
     pub fn without_statistics(leaves: &[wcol_parquet::footer_plan::Leaf]) -> Self {
         Self {
-            leaf_physical: leaves.iter().map(|leaf| leaf.physical).collect(),
+            leaf_physical: leaves.iter().map(|leaf| Some(leaf.physical)).collect(),
             row_id: row_id_column(leaves.len()),
             ..Self::default()
         }
@@ -379,7 +380,7 @@ impl ParquetMetadataCatalog {
                     })
                     .collect(),
             }],
-            leaf_physical: leaves.iter().map(|leaf| leaf.physical).collect(),
+            leaf_physical: leaves.iter().map(|leaf| Some(leaf.physical)).collect(),
             leaf_distinct_upper: leaf_distinct_upper(leaves, &chunks),
             leaf_dictionary_bytes: leaf_dictionary_bytes(leaves, &chunks),
             leaf_min_i64,
@@ -400,7 +401,7 @@ mod tests {
     #[test]
     fn a_computed_range_is_none_where_it_would_overflow() {
         let catalog = ParquetMetadataCatalog {
-            leaf_physical: vec![physical_type::INT32, physical_type::INT64],
+            leaf_physical: vec![Some(PhysicalType::Int32), Some(PhysicalType::Int64)],
             leaf_min_i64: vec![Some(0), Some(i64::MIN)],
             leaf_max_i64: vec![Some(i64::from(i32::MAX)), Some(119)],
             ..ParquetMetadataCatalog::default()

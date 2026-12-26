@@ -1,6 +1,7 @@
 use wcol_aggregate::frame::{open, Origin};
 use wcol_aggregate::stream::MAX_FRAME;
 use wcol_aggregate::{Cut, Invalid};
+use wcol_data::catalog::PhysicalType;
 
 use super::*;
 use crate::program::types::{AggExpr, AggKind as Kind};
@@ -16,7 +17,7 @@ const USER: u32 = 2;
 const PRICE: u32 = 3;
 const ROWS: usize = 300;
 
-fn column(name: &str, kind: ColumnKind, physical: i32) -> CatalogColumn {
+fn column(name: &str, kind: ColumnKind, physical: PhysicalType) -> CatalogColumn {
     CatalogColumn {
         name: name.into(),
         kind,
@@ -32,10 +33,10 @@ fn column(name: &str, kind: ColumnKind, physical: i32) -> CatalogColumn {
 /// ClickBench's column types: a text URL, an INT32 region, an INT64 user, and a DOUBLE.
 fn catalog() -> Vec<CatalogColumn> {
     vec![
-        column("URL", ColumnKind::Text, 6),
-        column("RegionID", ColumnKind::Number, 1),
-        column("UserID", ColumnKind::Number, 2),
-        column("Price", ColumnKind::Number, 5),
+        column("URL", ColumnKind::Text, PhysicalType::ByteArray),
+        column("RegionID", ColumnKind::Number, PhysicalType::Int32),
+        column("UserID", ColumnKind::Number, PhysicalType::Int64),
+        column("Price", ColumnKind::Number, PhysicalType::Double),
     ]
 }
 

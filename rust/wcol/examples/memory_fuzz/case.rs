@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::io::Write as _;
+use wcol_data::catalog::PhysicalType;
 
 use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
@@ -120,13 +121,13 @@ impl Table {
             field_id: None,
         };
         let schema = vec![
-            column("id", 2),
-            column("k", 2),
-            column("j", 1),
-            column("v", 2),
-            column("f", 5),
-            column("s", 6),
-            column("d", 6),
+            column("id", PhysicalType::Int64),
+            column("k", PhysicalType::Int64),
+            column("j", PhysicalType::Int32),
+            column("v", PhysicalType::Int64),
+            column("f", PhysicalType::Double),
+            column("s", PhysicalType::ByteArray),
+            column("d", PhysicalType::ByteArray),
         ];
         let config = ParquetEncodeConfig {
             max_row_group_rows: self.group_rows,

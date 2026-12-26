@@ -1,6 +1,7 @@
 import { createNodeWasm } from "../wasm.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import type { GraphDoLocationHint, GraphTaskEnv, GraphTaskNode, RunTaskParams } from "./types.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 
 const GRAPH_DO_LOCATION_HINTS = new Set<string>(["wnam", "enam", "sam", "weur", "eeur", "apac", "oc", "afr", "me"]);
 
@@ -12,7 +13,7 @@ const GRAPH_DO_LOCATION_HINTS = new Set<string>(["wnam", "enam", "sam", "weur", 
 export function doLocation(env: { WCOL_DO_LOCATION_HINT?: string }): { locationHint: GraphDoLocationHint } | undefined {
   const raw = env.WCOL_DO_LOCATION_HINT?.trim();
   if (!raw) return undefined;
-  if (!GRAPH_DO_LOCATION_HINTS.has(raw)) throw new Error(`invalid WCOL_DO_LOCATION_HINT: ${raw}`);
+  if (!GRAPH_DO_LOCATION_HINTS.has(raw)) throw new WcolError("bug", `invalid WCOL_DO_LOCATION_HINT: ${raw}`);
   return { locationHint: raw as GraphDoLocationHint };
 }
 
@@ -101,7 +102,7 @@ export function reducerStub(
       return graphNodeStub(env, jobId, attempt, slot);
     case "container": {
       const containers = env.WCOL_REDUCER_CONTAINER;
-      if (!containers) throw new Error("container reducers need the WCOL_REDUCER_CONTAINER binding");
+      if (!containers) throw new WcolError("bug", "container reducers need the WCOL_REDUCER_CONTAINER binding");
       const id = containers.idFromName(graphSlotObjectName(jobId, attempt, slot));
       return containers.get(id, doLocation(env)) as unknown as GraphTaskNode;
     }
@@ -154,7 +155,7 @@ export function beginNodeExecution(
   now = Date.now(),
 ): NodeExecution {
   if (current) {
-    throw new Error(`node is executing ${current.jobId} attempt ${current.executionAttempt}`);
+    throw new WcolError("retryable", `node is executing ${current.jobId} attempt ${current.executionAttempt}`);
   }
   return {
     id: nextId,

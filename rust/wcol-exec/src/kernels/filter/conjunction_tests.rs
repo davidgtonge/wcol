@@ -1,5 +1,5 @@
 use super::*;
-use wcol_data::catalog::ColumnKind;
+use wcol_data::catalog::{ColumnKind, PhysicalType};
 use wcol_data::{IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -13,7 +13,7 @@ fn text_col(name: &str) -> CatalogColumn {
     CatalogColumn {
         name: name.into(),
         kind: ColumnKind::Text,
-        physical: 6,
+        physical: PhysicalType::ByteArray,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
         max_def: 1,
@@ -120,7 +120,7 @@ fn each_row_groups_dictionary_is_tested_afresh() {
     let number = CatalogColumn {
         name: "d".into(),
         kind: ColumnKind::Number,
-        physical: 1,
+        physical: PhysicalType::Int32,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
         max_def: 1,
@@ -168,7 +168,7 @@ fn number_filters_keep_the_same_rows_at_every_width() {
     let catalog = [CatalogColumn {
         name: "n".into(),
         kind: ColumnKind::Number,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
         max_def: 1,
@@ -228,7 +228,7 @@ fn number_filters_keep_the_same_rows_at_every_width() {
 fn number_col(name: &str) -> CatalogColumn {
     CatalogColumn {
         kind: ColumnKind::Number,
-        physical: 2,
+        physical: PhysicalType::Int64,
         ..text_col(name)
     }
 }

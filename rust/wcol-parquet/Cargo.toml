@@ -16,6 +16,9 @@ workspace = true
 default = ["gzip", "zstd"]
 gzip = ["dep:miniz_oxide", "dep:crc32fast"]
 zstd = ["dep:zstd-sys"]
+# `open_plan`, which reads a file's footer plan from disk, for the tests of the crates that plan
+# and scan. Never in a shipped build: the crate is sans-I/O.
+test-support = []
 
 [dependencies]
 # gzip pages: the core inflate only, which writes into the caller's buffer. Without its default

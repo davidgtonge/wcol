@@ -181,6 +181,7 @@ export type GraphTaskEnv = R2Env & {
 
 import type { PoolInputLatch } from "../../../src/runtime/host/pool-streams.ts";
 import type { StreamPool } from "../../../src/runtime/host/stream-pool.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 
 export type RunProgramOptions = {
   env: GraphTaskEnv;
@@ -262,7 +263,7 @@ export type HashIngressHolder = {
 
 /** Drop streams, ports and open edge pipes so the isolate can hibernate. */
 export function releaseHashIngress(holder: HashIngressHolder, error?: unknown): void {
-  const reason = error ?? new Error("hash ingress released");
+  const reason = error ?? new WcolError("retryable", "hash ingress released");
   for (const edge of holder.edges ?? []) edge.abort(reason);
   holder.edges?.clear();
   holder.session?.latch.abort(reason);

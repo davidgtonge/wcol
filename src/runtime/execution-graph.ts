@@ -1,5 +1,6 @@
 /** Immutable execution graph from Rust `encode_execution_plan_wire`. */
 
+import { WcolError } from "./error-class.ts";
 
 /** A footer-only answer: its one row, as the row frames a root task sends. */
 export const WIRE_TAG_FOOTER_ROWS = 0;
@@ -102,7 +103,7 @@ const ROOT_OUTPUTS: readonly RootOutputKind[] = ["rows", "parquet", "json"];
 /** `table[byte]`, or an error naming the field: an unknown wire byte is a broken plan. */
 function wireEnum<T>(table: readonly T[], byte: number | undefined, what: string): T {
   const value = byte === undefined ? undefined : table[byte];
-  if (value === undefined) throw new Error(`unknown ${what} ${byte} in execution graph wire`);
+  if (value === undefined) throw new WcolError("bug", `unknown ${what} ${byte} in execution graph wire`);
   return value;
 }
 
@@ -115,14 +116,14 @@ function wireFlag(byte: number | undefined, what: string): boolean {
 function resultColumnsAt(out: Uint8Array, view: DataView, at: number): Uint8Array {
   if (at === out.byteLength) return new Uint8Array();
   const len = view.getUint32(at, true);
-  if (at + 4 + len !== out.byteLength) throw new Error("trailing bytes after execution graph");
+  if (at + 4 + len !== out.byteLength) throw new WcolError("bug", "trailing bytes after execution graph");
   return out.subarray(at + 4, at + 4 + len);
 }
 
 /** Decode an execution graph wire: a job plan's graph, or a late read-back. */
 export function decodeExecutionPlanWire(out: Uint8Array): ExecutionPlan {
   const [tag] = out;
-  if (tag === undefined) throw new Error("empty plan wire");
+  if (tag === undefined) throw new WcolError("bug", "empty plan wire");
   const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
   if (tag === WIRE_TAG_FOOTER_ROWS) {
     const len = view.getUint32(1, true);
@@ -133,7 +134,7 @@ export function decodeExecutionPlanWire(out: Uint8Array): ExecutionPlan {
       resultColumns: resultColumnsAt(out, view, at + len),
     };
   }
-  if (tag !== WIRE_TAG_EXECUTION_GRAPH) throw new Error(`unsupported plan wire tag ${tag}`);
+  if (tag !== WIRE_TAG_EXECUTION_GRAPH) throw new WcolError("bug", `unsupported plan wire tag ${tag}`);
   let at = 1;
   const u32 = () => {
     const value = view.getUint32(at, true);

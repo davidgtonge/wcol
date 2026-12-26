@@ -4,7 +4,7 @@ use super::tables::job_tables;
 use super::{one_table, JobPlan, PlanRequest};
 use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
 use crate::plan::physical_plan::{PhysicalPlannerConfig, WcolPhysicalPlan};
-use crate::plan::query_dispatch::{parse_sql, plan_inlined, plan_logical_job, sql_error, Table};
+use crate::plan::query_dispatch::{parse_sql, plan_inlined, plan_logical_job, sql_error};
 use crate::plan::refusal::refused;
 use crate::plan::sql_parser::{inline, KMeansOptions, Names};
 use wcol_data::error::WcolResult;
@@ -24,10 +24,10 @@ pub(super) fn plan_model(
     let names = Names::default();
     let written = parse_sql(query_sql, &sources.shapes(), &names)?;
     let (query, items) = inline(&written, &[]).map_err(sql_error)?;
-    let files = sources.table(one_table(&query)?)?.files();
-    let planned =
-        plan_inlined(query, &items, files.leaves()?, &[]).map_err(|err| err.context("sql"))?;
-    let table = Table::new(&planned.0.table, files)?;
+    let table = sources.table(one_table(&query)?)?;
+    let leaves = table.files().leaves()?;
+    let planned = plan_inlined(query, &items, leaves, &[]).map_err(|err| err.context("sql"))?;
+    let table = table.planned(&planned.0.table)?;
     let (mut exec, plan, columns) =
         plan_logical_job(planned, &table, config.max_nodes, host.batch_rows, config)?;
     let WcolPhysicalPlan::Scans(plan) = &plan else {

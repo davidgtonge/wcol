@@ -498,6 +498,80 @@ mod tests {
         }
     }
 
+    /// Each predicate is tested twice, by design: [`test_bytes`] of one value, and
+    /// [`retain_slices`] over a mask with the predicate matched once outside its loop. Every
+    /// case of [`TextPred`] and of [`LikeMatcher`], negated and not, keeps by the mask exactly
+    /// the rows the test of one value passes, and no NULL.
+    #[test]
+    fn a_mask_keeps_the_rows_the_test_of_one_value_passes() {
+        let texts = [
+            "",
+            "a",
+            "ab",
+            "abc",
+            "b",
+            "ba",
+            "bab",
+            "xaby",
+            "еда",
+            "ведь это",
+            "c",
+        ];
+        // More than eight texts, which an IN hashes.
+        let many = ["", "a", "ab", "b", "c", "d", "e", "f", "g", "еда"];
+        let mut preds = vec![TextPred::Never];
+        for text in ["", "ab", "q"] {
+            preds.extend(
+                [CmpOp::Eq, CmpOp::NotEq].map(|op| compile_text_compare(op, text).unwrap()),
+            );
+        }
+        for negated in [false, true] {
+            for list in [&[][..], &["ab", "", "q"], &many] {
+                preds.push(compile_text_in(list, negated));
+            }
+            for pattern in [
+                "%", "", "ab", "ab%", "%ab", "%ab%", "a_", "%a%b%", "_да", "a%c",
+            ] {
+                preds.push(compile_like(pattern, negated));
+            }
+        }
+        let rows = texts.len() + 2;
+        // A NULL first and last, the texts between.
+        let slice_of = |row: usize| texts.get(row.wrapping_sub(1)).map(|text| text.as_bytes());
+        for pred in &preds {
+            let mut mask = wcol_data::mask::full_mask(rows);
+            retain_slices(pred, &mut mask, slice_of);
+            for row in 0..rows {
+                let passes = slice_of(row).is_some_and(|text| test_bytes(pred, text));
+                let kept = wcol_data::mask::is_set(&mask, row);
+                assert_eq!(kept, passes, "{pred:?} on row {row}");
+            }
+        }
+        // Every case is among them: a new one fails to compile here until it is added.
+        let case = |pred: &TextPred| match pred {
+            TextPred::Never => 0,
+            TextPred::Eq(_) => 1,
+            TextPred::Ne(_) => 2,
+            TextPred::Empty(_) => 3,
+            TextPred::In { list, .. } => match list {
+                TextList::Small(_) => 4,
+                TextList::Set(_) => 5,
+            },
+            TextPred::Like { matcher, .. } => match matcher {
+                LikeMatcher::Any => 6,
+                LikeMatcher::Exact(_) => 7,
+                LikeMatcher::Prefix(_) => 8,
+                LikeMatcher::Suffix(_) => 9,
+                LikeMatcher::Contains(_) => 10,
+                LikeMatcher::Segments { .. } => 11,
+            },
+        };
+        let mut cases: Vec<usize> = preds.iter().map(case).collect();
+        cases.sort_unstable();
+        cases.dedup();
+        assert_eq!(cases, (0..12).collect::<Vec<_>>());
+    }
+
     #[test]
     fn many_wildcards_stay_linear() {
         let text = "a".repeat(20_000);

@@ -22,6 +22,7 @@ use std::hint::black_box;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+use wcol_data::catalog::PhysicalType;
 
 use support::{mib, Sizing, READ_BYTES, WINDOW};
 use wcol_parquet::{bytes_for, Config, Scanner};
@@ -96,7 +97,7 @@ fn time_scan(
     best
 }
 
-fn kind(physical: i32, dictionary: bool) -> String {
+fn kind(physical: PhysicalType, dictionary: bool) -> String {
     let name = [
         "boolean",
         "int32",
@@ -108,7 +109,7 @@ fn kind(physical: i32, dictionary: bool) -> String {
         "fixed_len",
     ];
     let encoding = if dictionary { "dictionary" } else { "plain" };
-    format!("{} {encoding}", name[physical as usize])
+    format!("{} {encoding}", name[physical.code() as usize])
 }
 
 #[derive(Default)]

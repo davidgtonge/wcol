@@ -13,7 +13,7 @@ use crate::transport::spill::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
+use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{
     DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, RowBatchWcsEgress,
@@ -29,7 +29,7 @@ fn catalog() -> Vec<CatalogColumn> {
     let column = |name: &str| CatalogColumn {
         name: name.into(),
         kind: ColumnKind::Number,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
         max_def: 1,
@@ -463,12 +463,12 @@ fn a_join_program_round_trips_and_refuses_keys_it_cannot_join() {
     assert_eq!(decode_join_program(&mut body).unwrap(), program);
     let mut text = program.clone();
     text.catalog[2].kind = ColumnKind::Text;
-    text.catalog[2].physical = 6;
+    text.catalog[2].physical = PhysicalType::ByteArray;
     let mut types = program.clone();
     types.catalog[2].logical = Logical::Date;
     let mut float = program.clone();
-    float.catalog[0].physical = 5;
-    float.catalog[2].physical = 5;
+    float.catalog[0].physical = PhysicalType::Double;
+    float.catalog[2].physical = PhysicalType::Double;
     for refused in [text, types, float] {
         let Err(error) = JoinTask::open(&refused, SLOT, RunParts::Any) else {
             panic!("opened a join on {:?}", refused.keys);
@@ -610,7 +610,8 @@ fn composite_text_and_null_safe_keys_match_a_nested_loop() {
     let mut catalog = catalog();
     for name in ["ps", "pt", "bs", "bt"] {
         let mut column = catalog[0].clone();
-        (column.name, column.kind, column.physical) = (name.into(), ColumnKind::Text, 6);
+        (column.name, column.kind, column.physical) =
+            (name.into(), ColumnKind::Text, PhysicalType::ByteArray);
         catalog.push(column);
     }
     for null_safe in [[false; 3], [false, true, false], [true; 3]] {
@@ -774,7 +775,8 @@ fn a_long_text_joined_to_many_rows_needs_no_more_room() {
     let mut catalog = catalog();
     for name in ["ps", "pt", "bs", "bt"] {
         let mut column = catalog[0].clone();
-        (column.name, column.kind, column.physical) = (name.into(), ColumnKind::Text, 6);
+        (column.name, column.kind, column.physical) =
+            (name.into(), ColumnKind::Text, PhysicalType::ByteArray);
         catalog.push(column);
     }
     let matched: &[JoinKind] = &[JoinKind::Inner, JoinKind::Left, JoinKind::Full];

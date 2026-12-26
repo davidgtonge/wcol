@@ -5,7 +5,10 @@ import type { R2MultipartSession } from "./ports/r2-write.ts";
 import type { PoolWasm } from "./wasm-stream.ts";
 import { WcolError } from "../error-class.ts";
 
-/** Run an opcode-11 concat program: ReadAt sources are committed shard keys in order. */
+/**
+ * Run an opcode-11 concat program: ReadAt sources are committed shard keys in order. Aborting
+ * `signal` stops it with the signal's reason, and the object it was writing is dropped.
+ */
 export async function runConcatProgram(options: {
   wasm: PoolWasm;
   program: Uint8Array;
@@ -13,6 +16,7 @@ export async function runConcatProgram(options: {
   sourceKeys: string[];
   outputKey: string;
   writeSession: R2MultipartSession;
+  signal?: AbortSignal;
 }): Promise<number> {
   const readers = options.sourceKeys.map((key) => {
     const range = new R2RangeSource(options.bucket, key);
@@ -24,6 +28,7 @@ export async function runConcatProgram(options: {
       wasm: options.wasm,
       plan: options.program,
       layout: { inputs: 0, outputs: 1 },
+      signal: options.signal,
       readAt: (source, offset, length) => {
         const read = readers[source];
         if (!read) throw new WcolError("bug", `concat ReadAt source ${source} out of range (${readers.length} shards)`);

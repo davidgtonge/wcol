@@ -7,7 +7,7 @@ import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { describe, it } from "node:test";
 import { WcolNode } from "../cloudflare/src/node/node.ts";
-import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
+import { planConcatProgram, planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { deferred } from "../src/runtime/concurrency.ts";
 import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
 import { installNodeWasm } from "../cloudflare/src/wasm.ts";
@@ -21,7 +21,13 @@ async function nodeOverTable() {
   const file = new Uint8Array(await readFile(new URL("./fixtures/duckdb_nulls.parquet", import.meta.url)));
   const bucket = createMemoryR2SpillBucket();
   await bucket.put(source.key, file);
-  const io = { onSetAlarm: async (): Promise<void> => undefined, onRead: async (): Promise<void> => undefined, onWrite: async (): Promise<void> => undefined, reads: 0 };
+  const io = {
+    onSetAlarm: async (): Promise<void> => undefined,
+    onRead: async (): Promise<void> => undefined,
+    onWrite: async (): Promise<void> => undefined,
+    reads: 0,
+    alarm: null as number | null,
+  };
   const put = bucket.put.bind(bucket);
   bucket.put = async (...args: Parameters<typeof put>) => {
     await io.onWrite();
@@ -33,11 +39,24 @@ async function nodeOverTable() {
     await io.onRead();
     return get(...args);
   };
+  // Each write takes a turn, as storage does, and they land in the order they were asked for.
+  const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
   const storage = {
-    setAlarm: () => io.onSetAlarm(),
-    deleteAlarm: async () => undefined,
-    getAlarm: async () => null,
-    deleteAll: async () => undefined,
+    async setAlarm(at: number) {
+      await io.onSetAlarm();
+      await turn();
+      io.alarm = at;
+    },
+    async deleteAlarm() {
+      await turn();
+      io.alarm = null;
+    },
+    getAlarm: async () => io.alarm,
+    // It deletes the object's alarm with its rows.
+    async deleteAll() {
+      await turn();
+      io.alarm = null;
+    },
     sql: { exec: () => [] },
   };
   const node = new WcolNode({ id: "node", storage, waitUntil: () => undefined } as unknown as DurableObjectState, { OUTPUT: bucket } as never);
@@ -122,6 +141,35 @@ describe("a Parquet shard task on a node", () => {
   });
 });
 
+describe("a concat task on a node", () => {
+  /** Two shards, written by the node, and the task that joins them into one file. */
+  async function shardsToJoin(held: Awaited<ReturnType<typeof nodeOverTable>>) {
+    const sourceKeys = ["out/part-0.parquet", "out/part-1.parquet"];
+    for (const objectKey of sourceKeys) await held.node.runParquetShardTask({ ...shard(held), objectKey });
+    const footers = await Promise.all(
+      sourceKeys.map(async (key) => {
+        const bytes = held.bucket.objects.get(key) ?? new Uint8Array();
+        return { fileSize: bytes.byteLength, footer: await readParquetFooter(async (offset, length) => bytes.slice(offset, offset + length), bytes.byteLength) };
+      }),
+    );
+    return { ...attempt, deployId: "", slot: 0, program: planConcatProgram(coordinator, footers), sourceKeys, outputKey: "out/all.parquet", outputBucket: "output" };
+  }
+
+  it("joins its shards into one object", async () => {
+    const held = await nodeOverTable();
+    const { bytes } = await held.node.runConcatTask(await shardsToJoin(held));
+    assert.equal(held.bucket.objects.get("out/all.parquet")?.byteLength, bytes);
+  });
+
+  it("stops, and writes no object, when its attempt is aborted while it reads a shard", async () => {
+    const held = await nodeOverTable();
+    const join = await shardsToJoin(held);
+    during(held.io, "onRead", () => held.node.abortAttempt({ ...attempt, error: "superseded" }));
+    await assert.rejects(held.node.runConcatTask(join), /node execution released: abortAttempt/);
+    assert.equal(held.bucket.objects.has("out/all.parquet"), false);
+  });
+});
+
 describe("a node's Wasm", () => {
   it("is not made for a task whose attempt was aborted while the node's alarm was being set", async () => {
     const held = await nodeOverTable();
@@ -156,11 +204,18 @@ describe("a node whose storage is purged", () => {
     await reading.promise;
     // Another job's task waits for the node.
     const next = held.node.runParquetShardTask({ ...shard(held), jobId: "next", objectKey: "out/next.parquet" });
+    // Its first read waits until the purge's own writes have landed.
+    const armed: boolean[] = [];
+    during(held.io, "onRead", async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      armed.push(held.io.alarm !== null);
+    });
     await held.node.purgeStorage();
     const waited = await Promise.race([next.then(() => "ran"), new Promise((resolve) => setTimeout(resolve, 2_000, "still waiting"))]);
     purged.resolve();
     assert.match(await first, /node execution released: storage purged/);
     assert.equal(waited, "ran");
+    assert.deepEqual(armed, [true], "the task let in runs under its own lease alarm");
     assert.deepEqual([...held.bucket.objects.keys()].filter((key) => key.startsWith("out/")), ["out/next.parquet"]);
   });
 });

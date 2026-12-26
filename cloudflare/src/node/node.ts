@@ -433,11 +433,11 @@ export class WcolNode extends DurableObject {
   }
 
   async runConcatTask(params: RunConcatTaskParams) {
-    const { execution } = await this.claim(params);
+    const { execution, abort } = await this.claim(params);
     try {
       prepareNodeSession(this.sessionLease, this.nodeEnv, params);
       await this.arm(execution);
-      return await runConcatTaskOnNode({ env: this.nodeEnv, wasm: this.wasmOf(execution), params });
+      return await runConcatTaskOnNode({ env: this.nodeEnv, wasm: this.wasmOf(execution), params, signal: abort.signal });
     } finally {
       this.releaseOwned(execution.id, "concat finished");
     }
@@ -551,11 +551,12 @@ export class WcolNode extends DurableObject {
     } catch {
       tablesBefore = -2;
     }
-    // The task that holds the node stops, and what waits for the node is let in.
-    if (this.hold.kind === "held") this.releaseOwned(this.hold.execution.id, "storage purged");
     await this.dropResidentKMeans();
     await this.disarm();
     await this.nodeState.storage.deleteAll();
+    // The task that holds the node stops, and what waits for the node is let in: only now, as
+    // the delete takes the object's alarm, and a claim let in before it would lose its own.
+    if (this.hold.kind === "held") this.releaseOwned(this.hold.execution.id, "storage purged");
     return { ok: true, tablesBefore };
   }
 }

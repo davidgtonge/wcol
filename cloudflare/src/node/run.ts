@@ -74,6 +74,7 @@ export async function runConcatTaskOnNode(options: {
   env: GraphTaskEnv;
   wasm: NodeWasm;
   params: RunConcatTaskParams;
+  signal?: AbortSignal;
 }): Promise<{ bytes: number }> {
   const bucket = outputBucketFor(options.env, options.params.outputBucket);
   const wasm = await options.wasm.load();
@@ -84,6 +85,7 @@ export async function runConcatTaskOnNode(options: {
     sourceKeys: options.params.sourceKeys,
     outputKey: options.params.outputKey,
     writeSession: r2BindingSession(bucket, options.params.outputKey),
+    signal: options.signal,
   });
   return { bytes };
 }

@@ -256,6 +256,22 @@ describe("a container reducer whose attempt is aborted", () => {
     assert.deepEqual([container.running, io.alarm], [false, null]);
   });
 
+  it("fails a prepare it finds starting the reducer with the abort, not with the stopped container's error", async () => {
+    const { reducer, container, io } = containerReducer();
+    const [reached, start] = [deferred(), deferred()];
+    io.hold = (what) => {
+      if (what !== "/start") return undefined;
+      reached.resolve();
+      return start.promise;
+    };
+    const preparing = reducer.prepareTask(prepare(undefined)).then(() => "prepared", String);
+    await reached.promise;
+    await reducer.abortAttempt({ ...attempt, error: "a scan failed" });
+    start.resolve();
+    assert.match(await preparing, /attempt aborted: a scan failed/);
+    assert.deepEqual([container.running, io.alarm], [false, null]);
+  });
+
   it("fails the edges that wait and every call after, and prepares nothing more", async () => {
     const { reducer, runs } = containerReducer();
     const waiting = reducer.acceptEdge(edge(0, 0));
@@ -264,5 +280,36 @@ describe("a container reducer whose attempt is aborted", () => {
     await assert.rejects(reducer.completeScan({ ...attempt, step: 0, scanIndex: 0 }), /attempt aborted: superseded/);
     await assert.rejects(reducer.prepareTask(prepare(0)), /attempt aborted: superseded/);
     assert.equal(runs.length, 0);
+  });
+});
+
+describe("a container reducer's deadline alarm", () => {
+  it("ends the attempt when it finds a reducer starting or running here", async () => {
+    const { reducer, container } = containerReducer();
+    await reducer.prepareTask(prepare(0));
+    await reducer.alarm();
+    assert.equal(container.running, false);
+    await assert.rejects(reducer.acceptEdge(edge(0, 0)), /container reducer passed its \d+ ms deadline/);
+    await assert.rejects(reducer.prepareTask(prepare(1)), /container reducer passed its \d+ ms deadline/);
+  });
+
+  it("ends nothing when it fires between an attempt's graphs: the next one's reducer is prepared", async () => {
+    const held = containerReducer();
+    const { reducer, runs } = held;
+    await reducer.alarm();
+    await endStepZero(held);
+    await reducer.alarm();
+    await reducer.prepareTask(prepare(1));
+    await reducer.acceptEdge(edge(1, 0));
+    assert.deepEqual(asked(runs[1], "/input"), ["PUT /input/0"]);
+    assert.equal(await reducer.abortAttempt(attempt), undefined, "the alarm was no failure of the attempt");
+  });
+
+  it("stops a container it finds running for no reducer of this object's", async () => {
+    const { reducer, container } = containerReducer();
+    // An earlier instance of the object started it, and is gone.
+    container.running = true;
+    await reducer.alarm();
+    assert.equal(container.running, false);
   });
 });

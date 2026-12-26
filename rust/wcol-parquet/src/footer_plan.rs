@@ -271,7 +271,7 @@ pub enum FooterPlanError {
 impl std::fmt::Display for FooterPlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Footer(err) => write!(f, "parquet footer {err:?}"),
+            Self::Footer(err) => write!(f, "Parquet footer: {err}"),
         }
     }
 }
@@ -311,7 +311,10 @@ mod tests {
     fn chunks_in_another_file_are_refused() {
         assert_eq!(
             classed(FooterError::ExternalFile.into()),
-            (ErrorClass::Refused, "parquet footer ExternalFile".into())
+            (
+                ErrorClass::Refused,
+                "Parquet footer: column chunks are stored in another file".into()
+            )
         );
     }
 
@@ -319,8 +322,43 @@ mod tests {
     fn a_damaged_footer_is_bad_input() {
         assert_eq!(
             classed(FooterError::Trailer.into()),
-            (ErrorClass::BadInput, "parquet footer Trailer".into())
+            (
+                ErrorClass::BadInput,
+                "Parquet footer: the file does not end in a footer's length and PAR1".into()
+            )
         );
+    }
+
+    /// The words are for the file's sender: none is a Rust name of ours, as `Footer(Thrift(..))`.
+    #[test]
+    fn every_failure_says_what_is_wrong_in_words() {
+        let thrift = compact_parquet_thrift::Error::EndOfInput;
+        let told = [
+            (
+                FooterError::Thrift(thrift),
+                "its Thrift is not well-formed: unexpected end of Thrift input",
+            ),
+            (
+                FooterError::RowGroup(2),
+                "row group 2 lacks its row count, or one chunk for each column",
+            ),
+            (
+                FooterError::Chunk {
+                    row_group: 1,
+                    column: 3,
+                },
+                "the chunk of column 3 in row group 1 lies outside the file's data, lacks a \
+                 codec or a data page, or is not of its column's type",
+            ),
+            (
+                FooterError::Rows,
+                "the file's rows are not the sum of its row groups' rows",
+            ),
+        ];
+        for (error, words) in told {
+            let told = (ErrorClass::BadInput, format!("Parquet footer: {words}"));
+            assert_eq!(classed(error.into()), told);
+        }
     }
 
     /// As `footer::read` gives a physical type of a code the format does not define.
@@ -328,7 +366,10 @@ mod tests {
     fn a_physical_type_the_format_does_not_define_is_bad_input() {
         assert_eq!(
             classed(FooterError::Schema.into()),
-            (ErrorClass::BadInput, "parquet footer Schema".into())
+            (
+                ErrorClass::BadInput,
+                "Parquet footer: the schema is missing or not one WCOL can read".into()
+            )
         );
     }
 }

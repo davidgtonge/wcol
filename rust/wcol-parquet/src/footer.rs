@@ -47,6 +47,28 @@ pub enum FooterError {
     ExternalFile,
 }
 
+/// What is wrong with the footer, for whoever sent the file.
+impl std::fmt::Display for FooterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Trailer => f.write_str("the file does not end in a footer's length and PAR1"),
+            Self::Thrift(err) => write!(f, "its Thrift is not well-formed: {err}"),
+            Self::Schema => f.write_str("the schema is missing or not one WCOL can read"),
+            Self::RowGroup(row_group) => write!(
+                f,
+                "row group {row_group} lacks its row count, or one chunk for each column"
+            ),
+            Self::Chunk { row_group, column } => write!(
+                f,
+                "the chunk of column {column} in row group {row_group} lies outside the file's \
+                 data, lacks a codec or a data page, or is not of its column's type"
+            ),
+            Self::Rows => f.write_str("the file's rows are not the sum of its row groups' rows"),
+            Self::ExternalFile => f.write_str("column chunks are stored in another file"),
+        }
+    }
+}
+
 impl From<Thrift> for FooterError {
     fn from(error: Thrift) -> Self {
         Self::Thrift(error)

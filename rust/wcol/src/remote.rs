@@ -15,7 +15,7 @@ use wcol_remote::s3::{Config, Object, S3};
 use wcol_remote::web::{Address, Web};
 use wcol_remote::RemoteFile;
 
-use crate::native_job::{footer_range, is_csv, not_parquet, plan_failed};
+use crate::native_job::{footer_range, is_csv, not_parquet};
 use crate::query::{elsewhere, Elsewhere, OpenFile, Place, Table, Tables, ToOpen, REMOTE_READS};
 
 /// How much of a file's end is read to open it: most footers, in the first request.
@@ -131,5 +131,5 @@ fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8]) -> WcolResult<Plan> {
             Cow::Owned(bytes)
         }
     };
-    plan_footer(&footer, size).map_err(|err| named(plan_failed(err)))
+    plan_footer(&footer, size).map_err(|err| named(err.into()))
 }

@@ -177,6 +177,9 @@ fn main() {
         std::process::exit(2);
     });
     alloc_track::fit_pages_to_budget(args.budget);
+    // SCRATCH, not for merging: one allocation that nothing reads, held to the end, to see how
+    // far the speed gate's instruction counts move with the heap's layout alone.
+    let _held = std::hint::black_box(vec![0u8; 12_600]);
     let file = File::open(&args.path).unwrap_or_else(|err| {
         eprintln!("{}: {err}", args.path);
         std::process::exit(2);

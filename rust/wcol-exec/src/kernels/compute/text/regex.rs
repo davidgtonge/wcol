@@ -1,5 +1,5 @@
 //! Regular expressions over a value's bytes: a pattern compiled once for a task ([`Regex`]), and
-//! `REGEXP_REPLACE`'s rewrite of its first match ([`Replace`]).
+//! `REGEXP_REPLACE`'s rewrite of its matches ([`Replace`]).
 
 use regex_automata::nfa::thompson::backtrack::{self, BoundedBacktracker};
 use regex_automata::nfa::thompson::pikevm::{self, PikeVM};
@@ -10,6 +10,7 @@ use regex_automata::{Input, PatternID};
 use regex_syntax::hir::{Dot, ErrorKind, Hir, HirKind, Look, Repetition};
 
 use super::plan::{plan_bytes, Plan};
+use crate::program::compute::Matches;
 use wcol_data::error::WcolError;
 
 /// The most a pattern compiles to, as `regex-automata` counts it while it builds the NFA: its
@@ -173,7 +174,7 @@ impl Regex {
 
     /// The first match in `input`'s value, if any; `slots` then hold its groups. The plan, or
     /// the backtracker on a value its visited set holds, matches the pattern without its `.*$`;
-    /// the PikeVM the whole pattern.
+    /// the PikeVM the whole pattern. A plan matches from the value's start, wherever `input` does.
     pub(super) fn search(
         &mut self,
         input: &Input<'_>,
@@ -271,12 +272,13 @@ pub fn parses(pattern: &str) -> bool {
         .is_ok()
 }
 
-/// `REGEXP_REPLACE(text, pattern, replacement)`: the first match replaced, as RE2 rewrites it.
+/// `REGEXP_REPLACE(text, pattern, replacement)`: matches replaced, as RE2 rewrites them.
 pub struct Replace {
     pub(super) regex: Regex,
     /// The match's and its groups' starts and ends, two slots a group.
     slots: Box<[Option<NonMaxUsize>]>,
     rewrite: Vec<Part>,
+    matches: Matches,
 }
 
 /// A piece of a rewrite: text as written, or a group of the match (0 is the whole match).
@@ -292,7 +294,7 @@ impl Replace {
     /// pattern does not have, or a backslash before anything but a digit or a backslash:
     /// DuckDB then leaves every value as it is, and a replacement that does nothing is refused
     /// rather than run.
-    pub fn new(pattern: &str, replacement: &str) -> Result<Self, RegexError> {
+    pub fn new(pattern: &str, replacement: &str, matches: Matches) -> Result<Self, RegexError> {
         let regex = Regex::compiled(pattern, WhichCaptures::All)?;
         let info = regex.pikevm.get_nfa().group_info();
         let (groups, slots) = (info.group_len(PatternID::ZERO), info.slot_len());
@@ -303,12 +305,14 @@ impl Replace {
             regex,
             slots: vec![None; slots].into(),
             rewrite: rewrite(replacement, groups)?,
+            matches,
         })
     }
 
-    /// Where the first match in `value` lies, if any; `slots` then hold its groups.
-    fn find(&mut self, value: &[u8]) -> Option<(usize, usize)> {
-        let found = self.regex.search(&Input::new(value), &mut self.slots);
+    /// Where the first match in `input`'s value lies, if any; `slots` then hold its groups.
+    #[inline(always)]
+    fn find(&mut self, input: &Input<'_>) -> Option<(usize, usize)> {
+        let found = self.regex.search(input, &mut self.slots);
         found.and_then(|_| self.group(0))
     }
 
@@ -320,13 +324,55 @@ impl Replace {
         Some((start.get(), end.get()))
     }
 
-    /// `value` with its first match replaced, onto `out`; `value` itself when none matches.
+    /// `bytes` with its matches replaced, onto `out`; `bytes` itself when none matches.
     pub(super) fn replace_into(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
-        let Some((start, end)) = self.find(bytes) else {
+        match self.matches {
+            Matches::First => self.replace_first(bytes, out),
+            Matches::All => self.replace_all(bytes, out),
+        }
+    }
+
+    /// Kept in one piece, apart from [`Self::replace_all`]: as calls that the two share, its steps are
+    /// 2% more instructions a value (Q28).
+    #[inline(always)]
+    fn replace_first(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        let Some((start, end)) = self.find(&Input::new(bytes)) else {
             out.extend_from_slice(bytes);
             return;
         };
         out.extend_from_slice(&bytes[..start]);
+        self.rewrite_into(bytes, out);
+        out.extend_from_slice(&bytes[end..]);
+    }
+
+    /// As in RE2, no match is an empty one where the last ended: the search goes on a code point
+    /// later.
+    #[inline(never)]
+    fn replace_all(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        if self.regex.planned() {
+            // A plan starts with `^`: past the value's start it has no match.
+            return self.replace_first(bytes, out);
+        }
+        let (mut done, mut last_end) = (0, None);
+        while let Some((start, end)) = self.find(&Input::new(bytes).range(done..)) {
+            out.extend_from_slice(&bytes[done..start]);
+            if start == end && last_end == Some(end) {
+                done = code_point_end(bytes, end);
+                out.extend_from_slice(&bytes[end..done]);
+                if done == end {
+                    break;
+                }
+                continue;
+            }
+            self.rewrite_into(bytes, out);
+            (done, last_end) = (end, Some(end));
+        }
+        out.extend_from_slice(&bytes[done..]);
+    }
+
+    /// The rewrite of the last match in `bytes`, onto `out`.
+    #[inline(always)]
+    fn rewrite_into(&self, bytes: &[u8], out: &mut Vec<u8>) {
         for part in &self.rewrite {
             match *part {
                 Part::Text(ref text) => out.extend_from_slice(text),
@@ -338,8 +384,13 @@ impl Replace {
                 }
             }
         }
-        out.extend_from_slice(&bytes[end..]);
     }
+}
+
+/// Where the code point that starts at `at` ends: at `bytes`' end there is none.
+fn code_point_end(bytes: &[u8], at: usize) -> usize {
+    let mut after = (at + 1..bytes.len()).filter(|&next| bytes[next] & 0xC0 != 0x80);
+    after.next().unwrap_or(bytes.len())
 }
 
 /// `replacement` as RE2 reads a rewrite: `\0` to `\9` name the match and its groups, of which

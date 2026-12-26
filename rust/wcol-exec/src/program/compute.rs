@@ -39,6 +39,8 @@ pub enum DateField {
     DayOfWeek,
     IsoDayOfWeek,
     DayOfYear,
+    /// Of a minute, its seconds' among them.
+    Millisecond,
 }
 
 /// What a date or time column counts since 1970-01-01: a DATE's days, or a TIMESTAMP's unit.
@@ -80,21 +82,22 @@ pub enum Value {
 /// How a [`ColumnExpr::MapText`] maps each value, as DuckDB's function of its name does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextMap {
-    /// The first match of `pattern` replaced by `replacement`, as DuckDB's `REGEXP_REPLACE`
+    /// Those `matches` of `pattern` replaced by `replacement`, as DuckDB's `REGEXP_REPLACE`
     /// (RE2) does: `\0` to `\9` in it are the match and its groups, `\\` a backslash. A value
     /// with no match is itself.
     RegexpReplace {
         pattern: String,
         replacement: String,
+        matches: Matches,
     },
     /// Each code point in lower case, or upper: one code point for one, as DuckDB maps them.
     Lower,
     Upper,
-    /// Without the spaces (Unicode's space separators) it starts or ends with.
-    Trim,
-    /// Without those it starts with alone, or ends with.
-    TrimStart,
-    TrimEnd,
+    /// Without the code points at its `ends` that are among `of`.
+    Trim {
+        ends: Ends,
+        of: String,
+    },
     /// Each `from`, left to right, replaced by `to`; an empty `from` replaces nothing.
     Replace {
         from: String,
@@ -110,6 +113,21 @@ pub enum TextMap {
         before: String,
         after: String,
     },
+}
+
+/// Which matches a [`TextMap::RegexpReplace`] replaces: DuckDB's option `g` is all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Matches {
+    First,
+    All,
+}
+
+/// Which ends of a text a [`TextMap::Trim`] strips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ends {
+    Both,
+    Start,
+    End,
 }
 
 /// `WHEN when THEN then` of a [`ColumnExpr::Case`]: the column whose value a row takes when
@@ -168,6 +186,15 @@ pub enum ColumnExpr {
         field: DateField,
         ticks: Ticks,
     },
+    /// How many whole `field`s lie from one date or time to another, below 0 where `to` is the
+    /// earlier: DuckDB's `DATE_SUB`. From a day that the last month does not have, months are
+    /// whole on its last day. `ticks` are what `from` and `to` count.
+    DateSub {
+        field: DateField,
+        from: u32,
+        to: u32,
+        ticks: [Ticks; 2],
+    },
     /// The bytes of a text column: DuckDB's `strlen`.
     ByteLength { text: u32 },
     /// The characters (Unicode code points) of a text column: DuckDB's `length`.
@@ -210,6 +237,7 @@ impl ColumnExpr {
             | Self::Case { .. }
             | Self::Arith { .. }
             | Self::Compare { .. }
+            | Self::DateSub { .. }
             | Self::Concat { .. } => None,
             Self::Cast { column, .. } | Self::Floor { column } | Self::Round { column, .. } => {
                 Some(column)
@@ -230,7 +258,13 @@ impl ColumnExpr {
         let mut expr = self.clone();
         match &mut expr {
             Self::RowId | Self::Constant(_) => {}
-            Self::Arith { left, right, .. } | Self::Compare { left, right, .. } => {
+            Self::Arith { left, right, .. }
+            | Self::Compare { left, right, .. }
+            | Self::DateSub {
+                from: left,
+                to: right,
+                ..
+            } => {
                 (*left, *right) = (to(*left), to(*right));
             }
             Self::Cast { column, .. }
@@ -275,9 +309,13 @@ impl ColumnExpr {
             _ => (&[][..], None),
         };
         let operands = match *self {
-            Self::Arith { left, right, .. } | Self::Compare { left, right, .. } => {
-                [Some(left), Some(right)]
-            }
+            Self::Arith { left, right, .. }
+            | Self::Compare { left, right, .. }
+            | Self::DateSub {
+                from: left,
+                to: right,
+                ..
+            } => [Some(left), Some(right)],
             _ => [None, None],
         };
         let parts = match self {
@@ -316,6 +354,7 @@ impl ColumnExpr {
             | Self::MinuteOfHour { .. }
             | Self::DatePart { .. }
             | Self::DateTrunc { .. }
+            | Self::DateSub { .. }
             | Self::ByteLength { .. }
             | Self::CharLength { .. }
             | Self::Fingerprint { .. }

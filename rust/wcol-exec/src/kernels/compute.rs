@@ -216,7 +216,8 @@ impl Kind {
             | ColumnExpr::Compare { .. }
             | ColumnExpr::TruncMinute { .. }
             | ColumnExpr::DatePart { .. }
-            | ColumnExpr::DateTrunc { .. } => {
+            | ColumnExpr::DateTrunc { .. }
+            | ColumnExpr::DateSub { .. } => {
                 let constant = |id: u32| match computed.iter().find(|c| c.id == id)?.expr {
                     ColumnExpr::Constant(Value::Int(value)) => Some(value),
                     _ => None,
@@ -340,7 +341,8 @@ impl Computing {
                 | ColumnExpr::Compare { .. }
                 | ColumnExpr::TruncMinute { .. }
                 | ColumnExpr::DatePart { .. }
-                | ColumnExpr::DateTrunc { .. } => {
+                | ColumnExpr::DateTrunc { .. }
+                | ColumnExpr::DateSub { .. } => {
                     ints + column.expr.inputs().count() * batch_rows * size_of::<i64>()
                 }
                 ColumnExpr::Constant(Value::Text(_)) => ids + bound.dictionary + dictionary,

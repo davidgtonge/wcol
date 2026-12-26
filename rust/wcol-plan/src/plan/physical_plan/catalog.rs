@@ -216,6 +216,7 @@ fn date_part_range(field: DateField) -> Option<IntRange> {
         DateField::DayOfYear => Some((1, 366)),
         DateField::Hour => Some((0, 23)),
         DateField::Minute | DateField::Second => Some((0, 59)),
+        DateField::Millisecond => Some((0, 59_999)),
     }
 }
 
@@ -333,6 +334,10 @@ impl ParquetMetadataCatalog {
                 (min_known(distinct(id), values), range)
             }
             ColumnExpr::DateTrunc { column: id, .. } => (distinct(id), None),
+            ColumnExpr::DateSub { from, to, .. } => {
+                let pairs = distinct(from).zip(distinct(to));
+                (pairs.and_then(|(from, to)| from.checked_mul(to)), None)
+            }
             ColumnExpr::ByteLength { text }
             | ColumnExpr::CharLength { text }
             | ColumnExpr::Fingerprint { text } => (distinct(text), None),

@@ -501,8 +501,8 @@ impl<'a> Parser<'a> {
 
     /// What follows `name(`, up to its `)`: `extract(unit FROM expr)` as `extract('unit', expr)`,
     /// `position(found IN text)` as `strpos(text, found)`, `substring(text FROM start FOR length)`
-    /// as with commas, `ifnull(a, b)` as `coalesce(a, b)`, and `if(predicate, then, otherwise)` as
-    /// the `CASE` it is.
+    /// as with commas, `trim(LEADING found FROM text)` as `ltrim(text, found)`, `ifnull(a, b)` as
+    /// `coalesce(a, b)`, and `if(predicate, then, otherwise)` as the `CASE` it is.
     fn parse_call(&mut self, name: Ident<'a>) -> PResult<Expr<'a>> {
         let is = |function: &str| name.0.eq_ignore_ascii_case(function);
         if is("if") {
@@ -520,6 +520,9 @@ impl<'a> Parser<'a> {
             self.expect(TokKind::KwFrom)?;
             let args = vec![unit, self.parse_expr_bp(0)?];
             return Ok(Expr::Call { name, args });
+        }
+        if is("trim") {
+            return self.parse_trim(name);
         }
         let mut args = match self.cur.kind {
             TokKind::RParen => Vec::new(),

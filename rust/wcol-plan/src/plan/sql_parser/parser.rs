@@ -255,6 +255,27 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// What follows `trim(`, up to its `)`: `[BOTH | LEADING | TRAILING] [[found] FROM] text`, or
+    /// `text, found`.
+    fn parse_trim(&mut self, both: Ident<'a>) -> PResult<Expr<'a>> {
+        let name = if self.eat_ident_word("leading")? {
+            Ident("ltrim")
+        } else if self.eat_ident_word("trailing")? {
+            Ident("rtrim")
+        } else {
+            self.eat_ident_word("both")?;
+            both
+        };
+        let mut args = match self.cur.kind {
+            TokKind::KwFrom => Vec::new(),
+            _ => self.parse_expr_list()?,
+        };
+        if args.len() < 2 && self.eat(TokKind::KwFrom)? {
+            args.insert(0, self.parse_expr_bp(0)?);
+        }
+        Ok(Expr::Call { name, args })
+    }
+
     /// Whether a `(` follows the token, which calls the aggregate it names.
     fn calls(&self) -> bool {
         (self.peek()).is_some_and(|next| next.kind == TokKind::LParen)

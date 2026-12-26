@@ -2743,7 +2743,7 @@ impl wcol_host::run_native::RangeRead for EndsAtAPage<'_> {
 /// grow and wait: no task runs, and none is refused, as the read that is out may free memory.
 /// A stop then ends the run as cancelled once the read lands, and a read that fails then fails
 /// it with the read's error. With neither, each growth is refused once nothing is out, on
-/// either executor.
+/// either executor, where the scans run side by side.
 #[test]
 fn a_stop_or_a_failed_read_ends_a_run_whose_scans_wait_to_grow() {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -2807,7 +2807,12 @@ fn a_stop_or_a_failed_read_ends_a_run_whose_scans_wait_to_grow() {
     for order in native_orders() {
         let sources = [Source::Memory(&file)];
         let ran = run_native(exec, &sources, order, mib << 20, |_| Vec::new());
-        assert!(refused(ran.map(|ran| ran.memory)), "{order:?}");
+        let ran = ran.map(|ran| ran.memory);
+        match order {
+            // One scan claims every page before another opens, so its growths find room.
+            Order::Tiers => assert!(matches!(ran, Ok(memory) if memory.refusals == 0)),
+            Order::Seeded(_) => assert!(refused(ran), "{order:?}"),
+        }
     }
     for _ in 0..4 {
         match run(&planned, mib, Some(false)) {

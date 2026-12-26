@@ -27,7 +27,7 @@ import type { AttemptReport } from "./attempt-timing.ts";
 import type { TaskFacts } from "./live.ts";
 import type { Prepared } from "./plan.ts";
 import type { GraphJobContext } from "./context.ts";
-import type { GraphJobRecord } from "./record.ts";
+import { taskSources, type GraphJobRecord } from "./record.ts";
 import { heartbeatMs } from "./renewal.ts";
 
 type NodeRemoteContext = {
@@ -160,7 +160,7 @@ function scanFacts(receipt: ScanReceipt, reportedAt: number): TaskFacts {
 export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
   const { ctx, job, prepared, graph, attempt, step, failTaskId, stalled, report } = context;
   const trace = ctx.env.WCOL_DISPATCH_TRACE === "1";
-  const etags = () => prepared.descriptor.sources.map((source) => source.etag);
+  const sources = taskSources(prepared.descriptor);
   const recordFirstRpc = firstRpcRecorder(ctx, job.jobId, attempt);
   const beatMs = heartbeatMs(ctx.settings.stallMs);
   const target = sinkTarget(ctx.env, prepared.descriptor, job.jobId, attempt, step);
@@ -228,12 +228,11 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
         taskId: task.taskId,
         slot: task.slot,
         program: task.program,
-        sources: prepared.sources,
+        sources,
         expectedScans: inputs,
         ...(job.reducerInstance ? { containerInstance: job.reducerInstance } : {}),
         failTaskId: attempt === 1 ? failTaskId : undefined,
         trace,
-        etags: etags(),
         output: nodeOutput,
       }),
     );
@@ -327,10 +326,9 @@ export function createNodeRemote(context: NodeRemoteContext): GraphRemote {
         taskId: task.taskId,
         slot: task.slot,
         program: task.program,
-        sources: prepared.sources,
+        sources,
         failTaskId: attempt === 1 ? failTaskId : undefined,
         trace,
-        etags: etags(),
       };
       if (output.kind === "sink") {
         if (graph.rootOutput !== "parquet") {

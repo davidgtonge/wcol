@@ -80,7 +80,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     this.stopBeating = this.beatWhileRunning(params);
     // The output request is opened before scans are let in, so it is waiting when they send.
     const output = this.output();
-    const body = params.output?.kind === "parquet" ? this.exported(output, params.taskId, params.output) : output;
+    const body = params.output.kind === "parquet" ? this.exported(output, params.taskId, params.output) : output;
     this.started.resolve();
     return { ready: true, invokedSlots: [params.slot], body };
   }

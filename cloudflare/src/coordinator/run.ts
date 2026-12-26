@@ -22,7 +22,7 @@ import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { sinkTarget } from "./iceberg-append.ts";
 import { r2BindingSession } from "../r2.ts";
 import type { GraphJobContext, LiveAttempt } from "./context.ts";
-import { type GraphJobRecord, toTaskSource } from "./record.ts";
+import { type GraphJobRecord } from "./record.ts";
 import { liveGraph } from "./live.ts";
 import { takesEdges } from "../../../src/runtime/execution-graph.ts";
 import { type AttemptReport, writeAttemptTiming } from "./attempt-timing.ts";
@@ -170,7 +170,6 @@ async function keptTable(
     prepared: {
       ...prepared,
       descriptor: { ...prepared.descriptor, sources: [...prepared.descriptor.sources, ...sources] },
-      sources: [...prepared.sources, ...sources.map((source) => toTaskSource(source.location))],
     },
     footers: encodeFooters(objects.map((object) => object.footer)),
   };

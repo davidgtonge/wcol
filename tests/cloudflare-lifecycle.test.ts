@@ -15,7 +15,8 @@ import {
   releaseNode,
   touchNodeLease,
 } from "../cloudflare/src/node/session.ts";
-import type { HashIngressHolder } from "../cloudflare/src/node/types.ts";
+import { emptyHashIngress, type HashIngressHolder } from "../cloudflare/src/node/types.ts";
+import { createHostBytes } from "../src/runtime/host/host-bytes.ts";
 import { WIRE_TAG_FOOTER_ROWS } from "../src/runtime/execution-graph.ts";
 import { openJob, type StoredJob } from "./helpers/job-record.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
@@ -69,7 +70,7 @@ describe("a task prepared on a node", () => {
     const node = new WcolNode({ id: "node", storage, waitUntil: () => undefined } as unknown as DurableObjectState, {} as never);
     const attempt = { jobId: "job", executionAttempt: 1, step: 0 };
     state.abort = () => node.abortHashAttempt({ ...attempt, error: "superseded" });
-    const params = { ...attempt, deployId: "", heartbeatMs: 1_000, taskId: 1, slot: 1, program: new Uint8Array(), sources: [], expectedScans: 1 };
+    const params = { ...attempt, deployId: "", heartbeatMs: 1_000, taskId: 1, slot: 1, program: new Uint8Array(), sources: [], expectedScans: 1, output: { kind: "body" as const } };
     await assert.rejects(node.prepareReducer(params), /attempt 1 of job was released on this node before its task was prepared/);
   });
 });
@@ -98,6 +99,11 @@ function edgeStream(chunks: number) {
   return { stream, seen };
 }
 
+/** The hash session of `job`'s attempt `executionAttempt`, with one input. */
+function heldIngress(executionAttempt: number): HashIngressHolder {
+  return { ...emptyHashIngress(), session: { jobId: "job", executionAttempt, latch: createPoolInputLatch(1), hostBytes: createHostBytes() } };
+}
+
 /** A node on which a task of a job's step 0 is about to end: its output, and the work that ends it there. */
 async function endingNode() {
   const work: Promise<unknown>[] = [];
@@ -105,7 +111,7 @@ async function endingNode() {
   const storage = { setAlarm: async () => undefined, deleteAlarm: async () => undefined };
   const node = new WcolNode({ id: "node", storage, waitUntil } as unknown as DurableObjectState, {} as never);
   // A task with no program ends as soon as it is prepared.
-  const empty = { taskId: 1, slot: 1, program: new Uint8Array(), sources: [], expectedScans: 1 };
+  const empty = { taskId: 1, slot: 1, program: new Uint8Array(), sources: [], expectedScans: 1, output: { kind: "body" as const } };
   const { body } = await node.prepareReducer({ jobId: "job", executionAttempt: 1, step: 0, deployId: "", heartbeatMs: 1_000, ...empty });
   return { node, output: new Response(body).arrayBuffer(), ended: Promise.all(work) };
 }
@@ -131,7 +137,7 @@ describe("refused scan edges", () => {
   });
 
   it("a stale attempt's edge, completion and seal are refused, its stream left whole for the refusal", async () => {
-    const holder: HashIngressHolder = { session: { jobId: "job", executionAttempt: 2, latch: createPoolInputLatch(1) } };
+    const holder = heldIngress(2);
     const stale = { jobId: "job", executionAttempt: 1, step: undefined, scanTaskId: 0, scanIndex: 0, partition: 0 };
     const { stream, seen } = edgeStream(1);
     await assert.rejects(acceptScanEdgeOnNode(holder, { ...stale, stream }), /stale hash attempt job@1; have job@2/);
@@ -141,7 +147,7 @@ describe("refused scan edges", () => {
   });
 
   it("a duplicate edge fails with its stream left whole for the refusal", async () => {
-    const holder: HashIngressHolder = { session: { jobId: "job", executionAttempt: 1, latch: createPoolInputLatch(1) } };
+    const holder = heldIngress(1);
     const params = { jobId: "job", executionAttempt: 1, step: undefined, scanTaskId: 0, scanIndex: 0, partition: 0 };
     const first = edgeStream(1);
     void acceptScanEdgeOnNode(holder, { ...params, stream: first.stream });

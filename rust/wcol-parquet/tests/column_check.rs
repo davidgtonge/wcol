@@ -21,7 +21,7 @@ use wcol_parquet::column::{
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer::Chunk;
 use wcol_parquet::page::ColumnType;
-use wcol_parquet::ColumnPlan;
+use wcol_parquet::{ColumnPlan, Counters, SourceNs};
 
 /// A column's dictionary, lent as the scanner lends it.
 fn lent(entries: Option<Entries<'_>>) -> Option<DictRef<'_>> {
@@ -220,8 +220,8 @@ fn read_chunk(
         strings: &mut strings,
         plan: &ColumnPlan::keep(),
         selection: None,
-        counters: None,
-        source_ns: None,
+        counters: &mut Counters::default(),
+        source_ns: &mut SourceNs::default(),
     };
     let mut reader = ChunkReader::new(
         Place {
@@ -365,8 +365,8 @@ fn a_read_page_gives_its_room_back_at_once() {
         strings: &mut strings,
         plan: &ColumnPlan::keep(),
         selection: None,
-        counters: None,
-        source_ns: None,
+        counters: &mut Counters::default(),
+        source_ns: &mut SourceNs::default(),
     };
     for (slot, start) in [(0, 4), (1, 4 + page.len() as u64)] {
         let mut reader = ChunkReader::new(
@@ -501,8 +501,8 @@ fn numbers_switch_from_ids_to_values_within_a_batch() {
             strings: &mut [],
             plan: &ColumnPlan::keep(),
             selection: None,
-            counters: None,
-            source_ns: None,
+            counters: &mut Counters::default(),
+            source_ns: &mut SourceNs::default(),
         };
         let mut reader = ChunkReader::new(
             Place {
@@ -574,8 +574,8 @@ fn ids_without_room_are_an_error() {
         strings: &mut [],
         plan: &ColumnPlan::keep(),
         selection: None,
-        counters: None,
-        source_ns: None,
+        counters: &mut Counters::default(),
+        source_ns: &mut SourceNs::default(),
     };
     let mut reader = ChunkReader::new(
         Place {
@@ -631,8 +631,8 @@ fn any_bytes_may_be_given_at_any_time() {
             strings: &mut strings,
             plan: &ColumnPlan::keep(),
             selection: None,
-            counters: None,
-            source_ns: None,
+            counters: &mut Counters::default(),
+            source_ns: &mut SourceNs::default(),
         };
         while reader.fill(MOST, &mut out, &mut cx) == Ok(Fill::NeedPage) {
             let Ok(Load::Need { at }) = reader.load(&[], 0, &mut cx) else {
@@ -680,8 +680,8 @@ fn a_row_group_of_no_rows_is_not_read() {
         strings: &mut strings,
         plan: &ColumnPlan::keep(),
         selection: None,
-        counters: None,
-        source_ns: None,
+        counters: &mut Counters::default(),
+        source_ns: &mut SourceNs::default(),
     };
     let mut reader = ChunkReader::new(
         Place {

@@ -30,10 +30,6 @@ impl ColumnRole {
     pub fn materialize(self) -> bool {
         matches!(self, Self::Materialize | Self::Both)
     }
-
-    pub fn filter(self) -> bool {
-        matches!(self, Self::FilterMask | Self::Both)
-    }
 }
 
 /// Filter fusion settings. Empty specs mean no fused filter (materialize only).

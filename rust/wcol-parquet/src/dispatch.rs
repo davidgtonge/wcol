@@ -27,7 +27,7 @@ pub fn consume_plain_ints<const W: usize>(
     present: &mut [u8],
     mask: Mask<'_>,
     pass: impl Fn([u8; W]) -> bool,
-    counters: Option<&mut Counters>,
+    counters: &mut Counters,
 ) -> Result<usize, Malformed> {
     let (mut selection, row_base) = (mask.selection, mask.row_base);
     let read = page.consume_plain_ints(bytes, present, pass, |row, passed, rows| {
@@ -35,9 +35,7 @@ pub fn consume_plain_ints<const W: usize>(
             mask::and_bits(&mut selection.words, row_base + row, passed, rows);
         }
     })?;
-    if let Some(c) = counters {
-        c.plain_simd_rows += read as u64;
-    }
+    counters.plain_simd_rows += read as u64;
     Ok(read)
 }
 
@@ -49,7 +47,7 @@ pub fn consume_dict(
     mask: Mask<'_>,
     mut ids: Option<&mut [u32]>,
     accept: &[u8],
-    mut counters: Option<&mut Counters>,
+    counters: &mut Counters,
 ) -> Result<usize, Malformed> {
     let (mut selection, row_base) = (mask.selection, mask.row_base);
     let mut scratch = [0u32; 32];
@@ -62,9 +60,7 @@ pub fn consume_dict(
             if let Some(out) = ids.as_mut() {
                 out[row..row + count as usize].fill(id);
             }
-            if let Some(c) = counters.as_mut() {
-                c.rle_run_rows += u64::from(count);
-            }
+            counters.rle_run_rows += u64::from(count);
         }
         crate::page::DictEmit::Block { row, ids: block } => {
             if let Some(selection) = selection.as_mut() {
@@ -73,9 +69,7 @@ pub fn consume_dict(
             if let Some(out) = ids.as_mut() {
                 out[row..row + block.len()].copy_from_slice(block);
             }
-            if let Some(c) = counters.as_mut() {
-                c.dict_id_rows += block.len() as u64;
-            }
+            counters.dict_id_rows += block.len() as u64;
         }
         crate::page::DictEmit::Null { row } => {
             if let Some(selection) = selection.as_mut() {
@@ -92,14 +86,14 @@ pub fn consume_plain_bytes(
     present: &mut [u8],
     mask: Mask<'_>,
     preds: &[wcol_predicate::CompiledPredicate],
-    mut counters: Option<&mut Counters>,
+    counters: &mut Counters,
 ) -> Result<usize, Malformed> {
     let (mut selection, row_base) = (mask.selection, mask.row_base);
     use wcol_predicate::text::{LikeMatcher, TextPred};
     use wcol_predicate::CompiledPredicate;
     let mut searched = |slice: Option<&[u8]>| {
-        if let (Some(c), Some(s)) = (counters.as_mut(), slice) {
-            c.string_predicate_bytes += s.len() as u64;
+        if let Some(s) = slice {
+            counters.string_predicate_bytes += s.len() as u64;
         }
     };
     match preds {
@@ -167,7 +161,7 @@ mod tests {
                     row_base: start,
                 },
                 |v| (30..=64).contains(&i32::from_le_bytes(v)),
-                Some(&mut counters),
+                &mut counters,
             )
             .unwrap();
         }

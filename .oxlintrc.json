@@ -48,7 +48,7 @@
     },
     {
       // Not yet: these trees cast what they parse (JSON, a Durable Object's storage, a Wasm
-      // module's exports) in 61 places. It comes on for each tree once that tree is clean.
+      // module's exports) in some 60 places. It comes on for each tree once that tree is clean.
       "files": ["src/runtime/**", "src/browser/**", "cloudflare/src/**", "cloudflare/console/**"],
       "rules": { "typescript/no-unsafe-type-assertion": "off" }
     }

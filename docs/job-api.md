@@ -247,7 +247,9 @@ The status follows the class, whether the job failed before it started or after.
 | `413` | The request is larger than 256 KiB |
 | `422` | WCOL does not run this query, or the data is outside its limits (`refused`) |
 | `500` | A mistake of WCOL's (`bug`), or a setting that it cannot read |
-| `503` | Something in Cloudflare failed (`retryable`): send the job again |
+| `503` | Something in Cloudflare failed (`retryable`). See below before you send the job again |
+
+After a `503`, look for a `jobId` in the answer. With one, the job was stored and has failed: the same `jobId` returns that failed job, so send the request with a new `jobId`. Without one, you cannot tell whether a job started: send the request with an [`idempotencyKey`](#send-a-request-again), so that a repeat cannot start a second job. A job that appends to a table may have added its rows before it failed, and another job appends again: [look in the table first](#append-to-a-table).
 
 A query that WCOL does not run:
 

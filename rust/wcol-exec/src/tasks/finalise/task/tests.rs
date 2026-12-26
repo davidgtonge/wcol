@@ -32,7 +32,7 @@ use crate::program::types::{
 };
 use crate::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn, ExportFormat};
 use crate::transport::spill::{
-    GrowPlan, HostAnswer, Room, RunParts, RUN_PART_BYTES, SPILL_OP_RUN_READ,
+    Grant, GrowPlan, HostAnswer, Room, RunParts, RUN_PART_BYTES, SPILL_OP_RUN_READ,
 };
 use wcol_data::wcs::{encode_frame, FRAME_END};
 use wcol_data::{utf8_span, DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, WcolColumn};
@@ -914,7 +914,9 @@ fn a_merge_past_its_table_spills_natively_and_matches_its_golden() {
 #[test]
 fn a_host_that_refuses_spill_fails_the_merge() {
     let (p, inputs) = past_the_table();
-    let error = v2_rows_of(&p, &inputs, |s| s.complete_spill(false).unwrap());
+    let error = v2_rows_of(&p, &inputs, |s| {
+        s.complete_spill(HostAnswer::run(false)).unwrap()
+    });
     let error = error.unwrap_err();
     // The reducer's typed I/O error: the spill's first operation, refused.
     assert!(error.as_str().contains("Io(Op("), "{error}");
@@ -1344,16 +1346,20 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
                 + batch.row_count() * SORT_ROW_BYTES
         };
         assert_eq!(held, batches.iter().map(hold).sum::<usize>());
+        // A run operation done is no growth granted.
+        let error = rows.complete(HostAnswer::run(true), &mut tail).unwrap_err();
+        assert_eq!(error.class(), ErrorClass::Bug, "{error}");
+        assert!(rows.growth().is_some());
         match granted {
             true => {
-                rows.grown(HostAnswer::Done, &mut tail).unwrap();
+                rows.grown(Grant::Granted, &mut tail).unwrap();
                 assert_eq!(rows.growth(), None);
                 rows.feed(0, rest, &mut tail).unwrap();
                 rows.end(0).unwrap();
                 assert!(rows.ports_ended());
             }
             false => {
-                let error = rows.grown(HostAnswer::NotDone, &mut tail).unwrap_err();
+                let error = rows.grown(Grant::Refused, &mut tail).unwrap_err();
                 assert!(
                     matches!(&error, FinaliseError::Tail(why) if why.as_str().contains("refused"))
                 );

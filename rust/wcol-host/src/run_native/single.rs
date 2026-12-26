@@ -5,8 +5,9 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
+use std::time::Duration;
 
-use wcol_exec::transport::spill::GrowPlan;
+use wcol_exec::transport::spill::{Grant, GrowPlan};
 
 use super::claims::Claims;
 use super::io::{run_io, Completion, Io};
@@ -64,7 +65,7 @@ pub(super) fn run<W: Write>(
             }
             let refused = sched.pool.refuse_waiting();
             if !refused.is_empty() {
-                sched.answer_waiting(refused, false);
+                sched.answer_waiting(refused, Grant::Refused);
                 continue;
             }
             let waiting = waiting(&slots);
@@ -153,9 +154,9 @@ impl Sched<'_> {
     }
 
     /// Answer the growths of `tasks`, which waited.
-    fn answer_waiting(&mut self, tasks: Vec<usize>, ok: bool) {
+    fn answer_waiting(&mut self, tasks: Vec<usize>, grant: Grant) {
         for &at in &tasks {
-            self.completions[at].push_back(Completion::answered(ok));
+            self.completions[at].push_back(Completion::Grown(grant));
         }
         self.wake(&tasks);
     }
@@ -163,7 +164,7 @@ impl Sched<'_> {
     /// Grant the waiting growths that memory given back has room for.
     fn grant_waiting(&mut self) {
         let granted = self.pool.granted();
-        self.answer_waiting(granted, true);
+        self.answer_waiting(granted, Grant::Granted);
     }
 
     fn deliver_due(&mut self) {
@@ -212,12 +213,13 @@ impl Host for Sched<'_> {
     }
 
     fn spilled(&mut self, at: usize) {
-        self.complete(at, Completion::answered(true));
+        let waited = Duration::ZERO;
+        self.complete(at, Completion::Spilled { waited });
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) {
         if let Some(ok) = self.pool.grow(at, plan) {
-            self.complete(at, Completion::answered(ok));
+            self.complete(at, Completion::Grown(Grant::of(ok)));
         }
     }
 

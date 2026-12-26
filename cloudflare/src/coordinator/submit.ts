@@ -1,16 +1,16 @@
 /**
  * `POST /jobs` on the coordinator, and alarm recovery. Both claim an attempt and run it
  * through `runClaimedAttempt`; the physical graph is executed by `runPrepared`, so this file
- * does not schedule tasks. Storage holds job and task status only; the immutable graph and
- * its programs live in R2.
+ * does not schedule tasks. Storage holds the job's record only; the immutable graph and its
+ * programs live in R2.
  */
 import { chooseReducers, type ReducerChoice } from "./reducer-choice.ts";
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { jobSources, type JobSources } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import type { StageSpan, StageSummary } from "../../../src/runtime/coordinator/stage-timeline.ts";
 import type { AttemptUsage } from "../../../src/runtime/coordinator/attempt-usage.ts";
-import { shouldArmAlarm, sinkTaskIds, sinksToReplay, type GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
-import { classOf, WcolError } from "../../../src/runtime/error-class.ts";
+import { shouldArmAlarm, sinkTaskIds, sinksToReplay } from "../../../src/runtime/coordinator/job-replay.ts";
+import { classOf, messageOf, WcolError } from "../../../src/runtime/error-class.ts";
 import { sha256Hex } from "../digest.ts";
 import { badRequest, errorJson, failureOf, json } from "../http.ts";
 import type { R2OutputBucket } from "../r2.ts";
@@ -30,8 +30,8 @@ import {
 } from "./plan.ts";
 import { withIcebergFiles } from "./iceberg.ts";
 import { planAppend, sinkTarget } from "./iceberg-append.ts";
-import { finishPublication, publicationOf } from "./publish.ts";
-import { type Committed, finishPrepared, readResult, SUPERSEDED } from "./finish.ts";
+import { beginPublication, completeIfPublished, finishPublication, publicationOf } from "./publish.ts";
+import { type Committed, finishPrepared, readResult, resultFields, SUPERSEDED } from "./finish.ts";
 import { recordFailure, updateAttempt } from "./ledger.ts";
 import { startRenewal } from "./renewal.ts";
 import { type GraphRun, runPrepared } from "./run.ts";
@@ -41,7 +41,6 @@ import {
   type CommittedObject,
   committedObjects,
   decideRetry,
-  readDurableRow,
   errorMessage,
   type GraphJobRecord,
   idempotencyKey,
@@ -50,10 +49,10 @@ import {
   jobKey,
   LEASE_MS,
   modelKey,
+  outputsKey,
   readJobRecord,
   requireJobRecord,
-  taskKey,
-  taskRows,
+  shownRecord,
 } from "./record.ts";
 
 export async function arm(ctx: GraphJobContext, when = Date.now() + ALARM_MS): Promise<void> {
@@ -106,7 +105,7 @@ async function runClaimedAttempt(
     const latest = await updateAttempt(ctx, jobId, attempt, (record) => ({ ...record, state: "running" as const, leaseUntil: Date.now() + LEASE_MS }));
     if (!latest) return SUPERSEDED;
     const ran =
-      (await survivingRun(ctx, jobId, prepared)) ??
+      (await survivingRun(ctx, latest, prepared)) ??
       (await runPrepared(ctx, latest, prepared, attempt, options.failTaskId, options.planSpan));
     await options.beforeCommit?.();
     return await finishPrepared(ctx, latest, prepared, ran, attempt, options.deliverInline());
@@ -128,21 +127,15 @@ async function storedJob(ctx: GraphJobContext): Promise<GraphJobRecord | undefin
   return undefined;
 }
 
-/** Each durable task's committed objects, read from the attempt lists its rows name. */
-async function durableOutputs(ctx: GraphJobContext, jobId: string, graph: GraphPlan, bucket: R2OutputBucket): Promise<Map<number, CommittedObject[]>> {
-  const lists = new Map<string, CommittedObject[]>();
+/** The objects the job's earlier attempt recorded as written (`durableOutputs`), by the task that wrote them. */
+async function durableOutputs(ctx: GraphJobContext, job: OpenJob): Promise<Map<number, CommittedObject[]>> {
   const byTask = new Map<number, CommittedObject[]>();
-  for (const task of graph.tasks) {
-    const row = readDurableRow(await ctx.store.get(taskKey(jobId, task.id)));
-    if (!row) continue;
-    let list = lists.get(row.outputsKey);
-    if (!list) {
-      const object = await bucket.get(row.outputsKey);
-      list = object?.body ? committedObjects(await object.text()) : [];
-      lists.set(row.outputsKey, list);
-    }
-    const objects = list.filter((object) => object.taskId === task.id);
-    if (objects.length > 0) byTask.set(task.id, objects);
+  if (!job.durableOutputs) return byTask;
+  const list = await outputBucket(ctx.env).get(outputsKey(job.jobId, job.durableOutputs.attempt));
+  for (const object of list?.body ? committedObjects(await list.text()) : []) {
+    const objects = byTask.get(object.taskId);
+    if (objects) objects.push(object);
+    else byTask.set(object.taskId, [object]);
   }
   return byTask;
 }
@@ -168,16 +161,30 @@ async function verifiedOutputs(bucket: R2OutputBucket, outputs: ReadonlyMap<numb
  * and are still in R2 at their recorded size: the attempt commits them, through the same
  * finish, rather than running the graph again. A job of steps always runs again.
  */
-async function survivingRun(ctx: GraphJobContext, jobId: string, prepared: Prepared): Promise<GraphRun | undefined> {
+async function survivingRun(ctx: GraphJobContext, job: OpenJob, prepared: Prepared): Promise<GraphRun | undefined> {
   const { graph, plan } = prepared;
   if (!graph || plan.kind !== "parquet") return undefined;
   // `graph` is a job of steps' first, and its outputs are its last graph's, numbered as that
   // one's tasks: the first's sinks among them do not say that every file is there.
   if (plan.step) return undefined;
-  const { store } = sinkTarget(ctx.env, prepared.descriptor, jobId, 0, undefined);
-  const survivors = await verifiedOutputs(store, await durableOutputs(ctx, jobId, graph, outputBucket(ctx.env)));
+  const { store } = sinkTarget(ctx.env, prepared.descriptor, job.jobId, 0, undefined);
+  const survivors = await verifiedOutputs(store, await durableOutputs(ctx, job));
   if (sinksToReplay(graph, new Set(survivors.keys())).length > 0) return undefined;
   return { outputs: sinkTaskIds(graph).flatMap((taskId) => (survivors.get(taskId) ?? []).map((object) => ({ ...object, parts: 1 }))) };
+}
+
+/**
+ * Whether a job whose publication used its tries completed after all: the last try may have
+ * published and been lost before it completed the job. A look that cannot be made fails, saying
+ * that it may have.
+ */
+async function completeLostPublication(ctx: GraphJobContext, record: OpenJob): Promise<boolean> {
+  try {
+    const descriptor = await loadDescriptor(ctx, record.jobId, record.graphDigest);
+    return await completeIfPublished(ctx, record.jobId, record.executionAttempt, publicationOf(descriptor));
+  } catch (error) {
+    throw new WcolError(classOf(error), `${messageOf(error)}; the job's result may be published all the same`);
+  }
 }
 
 /**
@@ -197,20 +204,23 @@ export async function recoverGraphJob(ctx: GraphJobContext): Promise<void> {
   }
   const lost = record.executionAttempt;
   try {
-    const descriptor = await loadDescriptor(ctx, record.jobId, record.graphDigest);
     const next = decideRetry(record, "retryable");
     switch (next.kind) {
       case "publish":
         // Before the sources are checked: publishing reads none, and its result may be out.
-        await finishPublication(ctx, record, publicationOf(descriptor));
+        // The try is counted before the descriptor is read: one that cannot read it is a try.
+        if (!(await beginPublication(ctx, record.jobId, lost))) return;
+        await finishPublication(ctx, record.jobId, lost, publicationOf(await loadDescriptor(ctx, record.jobId, record.graphDigest)));
         return;
       case "fail":
       case "exhausted":
+        if (next.kind === "exhausted" && next.of === "publication" && (await completeLostPublication(ctx, record))) return;
         await recordFailure(ctx, record.jobId, lost, new WcolError("retryable", `attempt ${lost} was lost`));
         return;
       case "attempt":
         break;
     }
+    const descriptor = await loadDescriptor(ctx, record.jobId, record.graphDigest);
     if (!(await pinsMatch(ctx, descriptor))) {
       throw new WcolError("bad_input", "source object changed since the job was planned");
     }
@@ -233,6 +243,8 @@ export async function recoverGraphJob(ctx: GraphJobContext): Promise<void> {
  * Record a failed recovery, and re-arm the alarm unless the job failed. A failure before an
  * attempt is claimed (a missing descriptor, an unreachable source) counts against the lost
  * attempt: it never advances `executionAttempt`, so the attempt limit alone would re-arm forever.
+ * A publishing job's recovery is a try to publish, counted before it reads anything
+ * (`beginPublication`): its tries run out whatever fails.
  */
 async function recoveryFailed(ctx: GraphJobContext, jobId: string, attempt: number, error: unknown): Promise<void> {
   const next = await recordFailure(ctx, jobId, attempt, error);
@@ -241,30 +253,32 @@ async function recoveryFailed(ctx: GraphJobContext, jobId: string, attempt: numb
 
 // --- submission --------------------------------------------------------------------------------
 
-/** The latest attempt's `timing.json`: schedule counters and per-stage summary. */
+/**
+ * What a job's status reports of `timing.json`: schedule counters and a per-stage summary, of
+ * the attempt that wrote the file last. Each attempt writes it after it ends, so `timingAttempt`
+ * is an earlier attempt than the job's until that one's lands: a failed one's, after a retry.
+ */
 type AttemptTiming = {
+  timingAttempt: number;
   schedule?: { openedEdges?: number };
   stages?: StageSummary[];
   usage?: AttemptUsage;
 };
 
-async function readAttemptTiming(ctx: GraphJobContext, jobId: string): Promise<AttemptTiming> {
-  if (!ctx.env.OUTPUT) return {};
-  const object = await ctx.env.OUTPUT.get(`_jobs/${jobId}/timing.json`);
-  if (!object || object.body === null) return {};
+async function readAttemptTiming(ctx: GraphJobContext, jobId: string): Promise<AttemptTiming | undefined> {
+  const object = await ctx.env.OUTPUT?.get(`_jobs/${jobId}/timing.json`);
+  if (!object || object.body === null) return undefined;
   try {
-    const timing = JSON.parse(await object.text()) as AttemptTiming;
+    const { attempt, schedule, stages, usage } = JSON.parse(await object.text()) as Omit<AttemptTiming, "timingAttempt"> & { attempt?: unknown };
+    if (typeof attempt !== "number") return undefined;
     return {
-      ...(timing.schedule
-        ? {
-            schedule: { openedEdges: timing.schedule.openedEdges },
-          }
-        : {}),
-      ...(timing.stages ? { stages: timing.stages } : {}),
-      ...(timing.usage ? { usage: timing.usage } : {}),
+      timingAttempt: attempt,
+      ...(schedule ? { schedule: { openedEdges: schedule.openedEdges } } : {}),
+      ...(stages ? { stages } : {}),
+      ...(usage ? { usage } : {}),
     };
   } catch {
-    return {};
+    return undefined;
   }
 }
 
@@ -376,15 +390,10 @@ function newJobRecord(request: JobRequest, prepared: Prepared, reducers: Reducer
 }
 
 /**
- * Store the job, its key and its task rows, and arm its alarm, in one transaction: unless a job
- * already holds its key or its id. Then nothing is written, and that holder is the answer.
+ * Store the job and its key, and arm its alarm, in one transaction: unless a job already holds
+ * its key or its id. Then nothing is written, and that holder is the answer.
  */
-async function insertJob(
-  ctx: GraphJobContext,
-  record: GraphJobRecord,
-  prepared: Prepared,
-  claim: { key: string | undefined; fingerprint: string },
-): Promise<Holder | undefined> {
+async function insertJob(ctx: GraphJobContext, record: GraphJobRecord, claim: { key: string | undefined; fingerprint: string }): Promise<Holder | undefined> {
   const { jobId } = record;
   const { key, fingerprint } = claim;
   return ctx.transaction(async (txn) => {
@@ -394,7 +403,6 @@ async function insertJob(
     if (named != null) return { by: "job id", jobId, fingerprint: requireJobRecord(named).requestFingerprint };
     await txn.put(jobKey(jobId), record);
     if (key) await txn.put(idempotencyKey(key), { jobId, fingerprint } satisfies IdempotencyRow);
-    for (const row of taskRows(jobId, prepared.graph, 1)) await txn.put(row.key, row.value);
     await txn.setAlarm?.(record.createdAt + ALARM_MS);
     return undefined;
   });
@@ -423,7 +431,7 @@ async function admitJob(ctx: GraphJobContext, request: JobRequest): Promise<Admi
     }
     const digest = await sha256Hex(prepared.graphWire);
     const record = newJobRecord(request, prepared, reducers, fingerprint, digest, Date.now());
-    const holder = await insertJob(ctx, record, prepared, { key, fingerprint });
+    const holder = await insertJob(ctx, record, { key, fingerprint });
     if (holder) return repeatOf(holder, fingerprint);
     accepted = true;
     return { kind: "accepted", job: { record, prepared, digest, planSpan, failTaskId: request.failTaskId } };
@@ -627,14 +635,13 @@ function settleBackground(jobId: string, error: unknown): void {
 export async function graphJobStatus(
   ctx: GraphJobContext,
   jobId: string,
-): Promise<GraphJobRecord & AttemptTiming & { result?: unknown; idempotent?: boolean }> {
+): Promise<GraphJobRecord & Partial<AttemptTiming> & ReturnType<typeof resultFields> & { idempotent?: boolean }> {
   // The caller has seen that the job is there: a record that cannot be read is a mistake of ours, not no job.
   const record = requireJobRecord(await ctx.store.get(jobKey(jobId)));
   const alarmAt = await ctx.getAlarm();
   if (shouldArmAlarm(record, alarmAt, Date.now())) await arm(ctx);
   const timing = await readAttemptTiming(ctx, jobId);
-  const result = await readResult(ctx, record);
-  return { ...record, ...(result === undefined ? {} : { result }), ...timing };
+  return { ...shownRecord(record), ...resultFields(await readResult(ctx, record)), ...timing };
 }
 
 export async function isGraphJob(ctx: GraphJobContext, jobId: string): Promise<boolean> {

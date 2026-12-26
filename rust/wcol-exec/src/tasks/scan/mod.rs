@@ -2,7 +2,6 @@
 //! the task that runs them.
 
 mod claims;
-pub mod combine;
 #[cfg(feature = "csv")]
 pub mod csv;
 pub mod input;
@@ -14,5 +13,4 @@ pub mod split_combine;
 pub mod task;
 pub mod timings;
 
-pub use combine::KeyingStats;
 pub use scan_memory::ScanMemory;

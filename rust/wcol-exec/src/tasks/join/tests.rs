@@ -2,9 +2,9 @@ use super::*;
 use crate::program::compute::{ColumnExpr, Computed};
 use crate::program::stream_program::{plan_operator, OP_JOIN};
 use crate::stream_pool::{PoolPorts, StreamPoolSession};
-use crate::tasks::scan::combine::{route, RowHashes};
+use crate::tasks::output::combine::{route, RowHashes};
+use crate::tasks::output::Written;
 use crate::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput};
-use crate::tasks::scan::task::Written;
 use crate::testutil::{drive_pool_growing, SLOT_BYTES};
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::{

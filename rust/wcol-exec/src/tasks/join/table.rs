@@ -12,7 +12,7 @@ use wcol_data::error::WcolResult;
 use wcol_data::{OwnedWcolBatch, WcolBatch, WcolColumn};
 
 use super::program::{KeyPair, Renamed};
-use crate::tasks::scan::combine::RowHashes;
+use crate::tasks::output::combine::RowHashes;
 
 /// The end of a chain.
 const NONE: u32 = u32::MAX;

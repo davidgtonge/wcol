@@ -374,7 +374,13 @@ fn a_floor_past_memory_is_refused() {
             "the scan task cannot open: the scan's floor is larger than memory".to_string()
         )
     );
-    let output = memory::output_bytes(&program.output, &program.catalog, 1024, usize::MAX, most);
+    let output = crate::tasks::output::output_bytes(
+        &program.output,
+        &program.catalog,
+        1024,
+        usize::MAX,
+        most,
+    );
     assert_eq!(
         said(output.unwrap_err()),
         (

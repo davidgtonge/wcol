@@ -31,10 +31,12 @@ use crate::kernels::filter::BatchFilter;
 use crate::kernels::sort::SORT_ROW_BYTES;
 use crate::program::compute::Computed;
 use crate::tasks::finalise::Scopes;
-use crate::tasks::output::{with_computed, OpenError, Output, Sizes};
+use crate::tasks::output::combine::{self, RowHashes};
+use crate::tasks::output::{
+    output_bytes, rows_bytes, with_computed, OpenError, Output, Sizes, Written,
+};
 use crate::tasks::row_spill::{self, Holding, Needs, RowSpill, Step};
-use crate::tasks::scan::combine::{self, RowHashes};
-use crate::tasks::scan::task::{output_bytes, rows_bytes, ScanTaskError, Written};
+use crate::tasks::scan::task::ScanTaskError;
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::{Room, RunParts};
 use probe::Probe;

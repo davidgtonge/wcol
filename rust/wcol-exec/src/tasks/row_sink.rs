@@ -18,7 +18,7 @@ use wcol_data::OwnedWcolBatch;
 use wcol_data::RowBatchWcsEgress;
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
-use crate::tasks::scan::combine::{route, RowHashes};
+use crate::tasks::output::combine::{route, RowHashes};
 use crate::tasks::scan::program::RowSend;
 
 /// What a sink, and the task writing rows through it, keep besides the rows: the egress's

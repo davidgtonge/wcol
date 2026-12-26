@@ -12,19 +12,18 @@ use wcol_data::error::{ErrorClass, WcolError};
 use wcol_data::{emptied_views, WcolBatch, WcolColumn};
 use wcol_predicate::Predicate;
 
-use super::combine;
 use super::input::Input;
 use super::program::{ScanOutput, ScanProgram};
 use super::source::Next;
 use super::timings::{since, tick, Timings};
-use crate::tasks::output::{with_computed, OpenError, Output, Sizes};
+pub use crate::tasks::output::Written;
+use crate::tasks::output::{combine, with_computed, OpenError, Output, Sizes};
 use crate::tasks::reduce::Unsupported;
 use crate::transport::port_budget::{port_bytes, OUTPUT_SLOTS};
 use wcol_parquet::Listed;
 
 use fusion::{bound_column, bound_slot, split_fusion};
 pub use memory::task_bytes;
-pub(crate) use memory::{output_bytes, rows_bytes};
 
 /// What the task needs of its host. The Parquet concat's page copy asks the same of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,17 +48,6 @@ pub enum Action {
     Grow,
     /// Every byte the task sends has been taken.
     Finished,
-}
-
-/// What [`ScanTask::write`] put in a port's slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Written {
-    /// Bytes that go with the slot: none when what waits for the port might not fit what is
-    /// left of it, which then goes as it is.
-    Bytes(usize),
-    /// Rows joined a frame left open in the slot: the slot goes nowhere, and is lent to the
-    /// port again, until the frame closes ([`wcol_aggregate::combine::Wrote::Held`]).
-    Held,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -449,7 +437,7 @@ impl ScanTask {
     }
 
     /// The scan's keying: empty when the scan sends rows rather than frames.
-    pub fn keying_stats(&self) -> super::KeyingStats {
+    pub fn keying_stats(&self) -> combine::KeyingStats {
         self.output.keying_stats()
     }
 

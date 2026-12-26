@@ -416,7 +416,7 @@ pub struct Combine {
     pub table_bytes: u64,
     /// Only the `n` smallest groups by key are wanted (an ORDER BY of the group keys, or a LIMIT
     /// with no ORDER BY, under a LIMIT of `n`): the scan keeps only rows whose first key part is
-    /// at most the `n`-th least value of it that it has kept ([`super::combine::Least`]).
+    /// at most the `n`-th least value of it that it has kept ([`crate::tasks::output::combine::Least`]).
     pub smallest: Option<u64>,
 }
 

@@ -8,6 +8,7 @@ fn floor(bytes: u64, outputs: u64) -> Floor {
     Floor {
         bytes,
         outputs,
+        run: 0,
         scan: None,
     }
 }
@@ -234,6 +235,39 @@ fn rows_that_would_spill_leave_room_for_the_scans() {
     let mut pool = Pool::new(200, 0, vec![floor(20, 0), scan(90), scan(90)]).unwrap();
     assert!(!pool.grant(0, rows(51)));
     assert!(pool.grant(0, rows(50)));
+}
+
+/// Two tasks that spill have asked for all there is before the third asks at all: a run's room
+/// is left for it, which it may use for its rows or for what cannot spill, and no more.
+#[test]
+fn a_task_that_spills_has_room_for_a_run_whatever_its_neighbours_took() {
+    let spilling = Floor {
+        run: 10,
+        ..floor(20, 0)
+    };
+    let rows = |extra| GrowPlan {
+        or_spill_rows: true,
+        ..plan(extra, 0)
+    };
+    let mut pool = Pool::new(180, 0, vec![spilling; 3]).unwrap();
+    assert!(pool.grant(0, rows(50)));
+    // 70 are free, 10 of them for each of the others' runs, and then for the last's.
+    assert!(!pool.grant(0, rows(51)));
+    assert!(!pool.grant(1, rows(61)));
+    assert!(pool.grant(1, rows(60)));
+    assert!(!pool.grant(0, rows(1)));
+    assert!(pool.grant(2, rows(6)));
+    assert!(pool.grant(2, plan(4, 0)));
+    // One that ends needs no run, and frees what it had.
+    pool.ended(2);
+    assert!(pool.grant(0, rows(30)));
+
+    // Of little room, a quarter is kept for the runs: 4 for each of three.
+    let mut pool = Pool::new(108, 0, vec![spilling; 3]).unwrap();
+    assert!(!pool.grant(0, rows(41)));
+    assert!(pool.grant(0, rows(40)));
+    assert!(pool.grant(1, rows(4)));
+    assert!(pool.grant(2, rows(4)));
 }
 
 /// The least a graph of rows runs in: its largest scan beside its root and the output slots

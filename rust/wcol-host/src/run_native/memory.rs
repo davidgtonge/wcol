@@ -7,6 +7,9 @@
 //! - **Room is kept for the growths a refusal fails** from those it only makes spill rows
 //!   ([`GrowPlan::or_spill_rows`]): a window would take all there is, and the scans that feed it
 //!   ask for their rows' text and have nowhere to spill.
+//! - **Each task that spills rows is sure of room for a run** ([`Floor::run`]): its neighbours
+//!   would take all there is, and it would spill a slot's rows at a time until the list of its
+//!   runs, which cannot spill, outgrew its floor.
 //! - **A growth's temporary bytes go back once the step that grew returns;** its extra bytes
 //!   stay with the task until it ends.
 //! - **A task's memory is credited only once it is freed:** its floor and grants when it ends,
@@ -41,6 +44,8 @@ use crate::alloc_track;
 pub(super) struct Floor {
     pub bytes: u64,
     pub outputs: u64,
+    /// What a run of the rows the task may spill takes past it, or 0 where it spills none.
+    pub run: u64,
     /// What a scan's has more.
     pub scan: Option<ScanFloor>,
 }
@@ -236,10 +241,16 @@ impl Pool {
             floors: total,
             budget,
         })?;
+        // A quarter of what is free at most, in even parts, is kept for runs.
+        let spilling = floors.iter().filter(|floor| floor.run > 0).count() as u64;
+        let run = free / 4 / spilling.max(1);
         let tasks: Vec<Held> = floors
             .into_iter()
             .map(|floor| Held {
-                floor,
+                floor: Floor {
+                    run: floor.run.min(run),
+                    ..floor
+                },
                 waits: take_turns && floor.takes_turns(),
                 ..Held::default()
             })
@@ -340,7 +351,7 @@ impl Pool {
     fn grant(&mut self, at: usize, plan: GrowPlan) -> bool {
         let request = plan.bytes();
         let kept = match plan.or_spill_rows {
-            true => self.kept_for_scans(),
+            true => self.kept_for_scans() + self.kept_for_runs(at),
             false => 0,
         };
         let lacks = request.saturating_add(kept).saturating_sub(self.free);
@@ -375,6 +386,14 @@ impl Pool {
             ..
         } = self.memory;
         asks.min((budget - floors - host) / 2)
+    }
+
+    /// What task `at`'s rows leave for the runs of the others that spill: what each lacks for one.
+    fn kept_for_runs(&self, at: usize) -> u64 {
+        (self.tasks.iter().enumerate())
+            .filter(|&(other, _)| other != at)
+            .map(|(_, held)| held.floor.run.saturating_sub(held.extra))
+            .sum()
     }
 
     /// Take back `bytes` that a growth held: what is owed to the room for turns first.

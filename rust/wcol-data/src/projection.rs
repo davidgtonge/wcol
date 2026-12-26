@@ -1,4 +1,5 @@
-//! `WCOLpjv1` columnar projection blobs (WCOL wire / batch columns).
+//! `WCOLpjv1` columnar projection blobs (WCOL wire / batch columns): one body format, whatever
+//! the kinds of its columns.
 
 use std::mem;
 use std::ops::Range;
@@ -7,10 +8,7 @@ use crate::batch::{holds_null, FloatValues, IntValues, WcolBatch, WcolColumn};
 use crate::error::{WcolError, WcolResult};
 use crate::{DictionaryValues, OwnedWcolBatch};
 
-/// Version 1 projection bodies (`WCOLpjv1`): i64 and dictionary ids. Still decoded.
 pub const PROJ_MAGIC: &[u8; 8] = b"WCOLpjv1";
-/// Version 2 bodies add f64 and utf8. The last magic byte is the body version.
-pub const PROJ_MAGIC_V2: &[u8; 8] = b"WCOLpjv2";
 pub const PROJ_KIND_DICT_ID: u8 = 1;
 pub const PROJ_KIND_I64: u8 = 3;
 pub const PROJ_KIND_F64: u8 = 4;
@@ -470,11 +468,8 @@ pub fn write_projection(
     let columns = batch.columns;
     let short = || WcolError::from("projection encode buffer too small");
     let header = header_len(columns.len());
-    let v2 = columns
-        .iter()
-        .any(|column| matches!(column, WcolColumn::F64 { .. } | WcolColumn::Utf8 { .. }));
     let head = out.get_mut(..header).ok_or_else(short)?;
-    head[..8].copy_from_slice(if v2 { PROJ_MAGIC_V2 } else { PROJ_MAGIC });
+    head[..8].copy_from_slice(PROJ_MAGIC);
     head[8..12].copy_from_slice(&word(rows.len())?);
     head[12..16].copy_from_slice(&word(columns.len())?);
     let mut at = header;
@@ -545,7 +540,7 @@ pub fn decode_projection(
     body: &[u8],
     mut dictionary: impl FnMut(u32) -> WcolResult<DictionaryValues>,
 ) -> WcolResult<OwnedWcolBatch> {
-    if body.len() < 16 || (&body[..8] != PROJ_MAGIC && &body[..8] != PROJ_MAGIC_V2) {
+    if body.len() < 16 || &body[..8] != PROJ_MAGIC {
         return Err(WcolError::from("invalid projection magic"));
     }
     // Bodies arrive from other workers: every length is checked without overflow (wasm32

@@ -13,13 +13,11 @@
 // `unsafe` is for the OS and the allocator, each use allowed where it is; tests may use it.
 #![cfg_attr(not(test), deny(unsafe_code))]
 
-pub mod alloc_track;
 #[cfg(feature = "arrow")]
 pub mod arrow;
 #[cfg(feature = "native")]
 pub mod command;
 pub mod export;
-mod file_at;
 mod file_version;
 pub mod native_job;
 #[cfg(feature = "native")]
@@ -27,7 +25,9 @@ pub mod package;
 pub mod query;
 #[cfg(feature = "remote")]
 mod remote;
-pub mod run_native;
-pub mod usable_memory;
+
+// The host's runtime (`wcol-host`), by the paths it had when it was here.
+use wcol_host::file_at;
 #[cfg(unix)]
-pub mod usage;
+pub use wcol_host::usage;
+pub use wcol_host::{alloc_track, run_native, usable_memory};

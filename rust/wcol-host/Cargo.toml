@@ -1,0 +1,39 @@
+[package]
+name = "wcol-host"
+version = "0.1.0"
+edition = "2021"
+description = "The native host: runs one planned graph's tasks in this process, with its file I/O, memory budget and measurements"
+license = "MIT"
+
+[lints]
+workspace = true
+
+[dependencies]
+wcol-data = { path = "../wcol-data" }
+wcol-exec = { path = "../wcol-exec", features = ["native"] }
+wcol-plan = { path = "../wcol-plan" }
+# The process's CPU time and resident peak (`getrusage`), and the machine's memory.
+libc = "0.2"
+# The native binaries' allocator (`alloc_track`), C built by `cc` as libzstd is.
+mimalloc = { version = "0.1.52", optional = true }
+libmimalloc-sys = { version = "0.1.49", features = ["extended"], optional = true }
+# A file in S3 or at a URL is a source (`RangeRead`).
+wcol-remote = { path = "../wcol-remote", optional = true }
+
+[dev-dependencies]
+# The floors' tests build a reducer.
+wcol-aggregate = { path = "../wcol-aggregate" }
+# The crate's own tests, with the fakes they use (`test-support`).
+wcol-host = { path = ".", features = ["test-support"] }
+
+[features]
+# mimalloc is the process's allocator: its options and each thread's heap are set through it
+# (`alloc_track`). The reducer server, built for musl, leaves it off.
+native = ["dep:mimalloc", "dep:libmimalloc-sys"]
+# The counting allocator, which wraps mimalloc, is the process's global one (`alloc_track`).
+alloc-track-native = ["dep:mimalloc"]
+# A `wcol-remote` file is a source, read by ranges.
+remote = ["dep:wcol-remote"]
+# What tests run a graph with and no program does: a source held in memory (`Source::Memory`) and
+# I/O that answers late (`Threads::io_jitter`).
+test-support = []

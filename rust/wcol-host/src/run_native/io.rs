@@ -20,6 +20,13 @@ pub trait RangeRead: Send + Sync + std::fmt::Debug {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()>;
 }
 
+#[cfg(feature = "remote")]
+impl<S: wcol_remote::client::Store> RangeRead for wcol_remote::RemoteFile<S> {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
+        wcol_remote::RemoteFile::read_exact_at(self, buf, offset)
+    }
+}
+
 /// Where a source's reads come from. Each read is a byte range, read into the scan's own
 /// buffer, so no source is ever held whole.
 #[derive(Clone, Copy, Debug)]

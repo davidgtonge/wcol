@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "wcol",
+  "wcol-host",
   "wcol-data",
   "wcol-exec",
   "wcol-plan",

@@ -1160,7 +1160,6 @@ dependencies = [
  "arrow-schema",
  "compact-parquet-thrift",
  "libc",
- "libmimalloc-sys",
  "mimalloc",
  "serde",
  "serde_json",
@@ -1169,6 +1168,7 @@ dependencies = [
  "wcol-aggregate",
  "wcol-data",
  "wcol-exec",
+ "wcol-host",
  "wcol-parquet",
  "wcol-plan",
  "wcol-remote",
@@ -1211,6 +1211,21 @@ dependencies = [
  "wcol-data",
  "wcol-parquet",
  "wcol-predicate",
+]
+
+[[package]]
+name = "wcol-host"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libmimalloc-sys",
+ "mimalloc",
+ "wcol-aggregate",
+ "wcol-data",
+ "wcol-exec",
+ "wcol-host",
+ "wcol-plan",
+ "wcol-remote",
 ]
 
 [[package]]

@@ -35,7 +35,7 @@ describe("session ownership fence", () => {
       const body = JSON.parse(text) as { lateReleased: boolean; currentId: number | null; lastReason: string | null };
       assert.equal(body.lateReleased, false);
       assert.equal(body.currentId, 2);
-      assert.equal(body.lastReason, "abortHashAttempt");
+      assert.equal(body.lastReason, "abortAttempt");
     } finally {
       await mf.dispose();
     }

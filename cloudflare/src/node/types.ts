@@ -1,18 +1,25 @@
 import type { ContainerInstance } from "./containers.ts";
-import type { AttemptGraph, ReducerRuntime } from "./session.ts";
-import type { ErrorReceipt } from "../../../src/runtime/error-class.ts";
+import type { AttemptGraph, NodeWasm, ReducerRuntime } from "./session.ts";
+import { WcolError, type ErrorReceipt } from "../../../src/runtime/error-class.ts";
+import type { OutputLayout } from "../../../src/runtime/execution-graph.ts";
 import type { HostBytes } from "../../../src/runtime/host/host-bytes.ts";
+import type { PoolInputLatch } from "../../../src/runtime/host/pool-streams.ts";
+import type { ResidentGraph } from "../../../src/runtime/host/resident-graph.ts";
+import type { SpillIo } from "../../../src/runtime/host/spill-r2-pool-driver.ts";
+import type { StreamPool } from "../../../src/runtime/host/stream-pool.ts";
 import type { R2Env } from "../r2.ts";
 import type { ExportObject } from "../../../src/runtime/host/hive-upload-sink.ts";
 
-/** One object a task reads: an R2 binding name and key, or an http(s) URL. */
+/** One object a job names: an R2 binding name and key, or an http(s) URL. */
 export type GraphJobSource = { url: string } | { bucket: string; key: string };
+
+/** A source as a task reads it: only the version `etag` names, or whatever is there when it is null. */
+export type TaskSource = GraphJobSource & { etag: string | null };
 
 export type HashScanDestination = { partition: number; slot: number; taskId?: number };
 
-export type RunTaskParams = AttemptGraph & {
-  /** Where this job's hash reducers run; scans send their edges there. Default `node`. */
-  reducerRuntime?: ReducerRuntime;
+/** What a node is given to run any task's program. */
+export type TaskParams = AttemptGraph & {
   /** The coordinator's deploy; a node instance from another deploy resets itself. */
   deployId: string;
   /** How often, at most, the task's progress beats on its coordinator (`coordinator/renewal.ts`). */
@@ -20,16 +27,20 @@ export type RunTaskParams = AttemptGraph & {
   taskId: number;
   slot: number;
   program: Uint8Array;
-  sources: GraphJobSource[];
-  hashDestinations?: HashScanDestination[];
-  hashScanIndex?: number;
+  sources: TaskSource[];
   failTaskId?: number;
   trace?: boolean;
-  /** Etag parallel to `sources`. Empty string means the source is not pinned. */
-  etags?: string[];
 };
 
-export type ResidentKMeansLoadParams = RunTaskParams & {
+/** A hash scan: its edges go to `destinations`, as input `scanIndex` of each. */
+export type RunTaskParams = TaskParams & {
+  /** Where the tasks its edges reach run. */
+  reducerRuntime: ReducerRuntime;
+  destinations: HashScanDestination[];
+  scanIndex: number;
+};
+
+export type ResidentKMeansLoadParams = TaskParams & {
   sessionId: string;
   /** First global barrier the resident is expected to execute after reload. */
   startIteration: number;
@@ -56,12 +67,12 @@ export type ResidentKMeansReleaseParams = {
   sessionId: string;
 };
 
-export type RunParquetShardParams = RunTaskParams & {
+export type RunParquetShardParams = TaskParams & {
   objectKey: string;
   /** R2 binding name for the output bucket; empty uses `OUTPUT`. */
   outputBucket: string;
   /** The plan's output layout: `hive` splits the task's rows by `partitionBy` values. */
-  layout: import("../../../src/runtime/execution-graph.ts").OutputLayout;
+  layout: OutputLayout;
 };
 
 export type RunConcatTaskParams = {
@@ -76,30 +87,19 @@ export type RunConcatTaskParams = {
   outputBucket: string;
 };
 
-export type PrepareReducerParams = AttemptGraph & {
-  /** The coordinator's deploy; a node instance from another deploy resets itself. */
-  deployId: string;
-  /** How often, at most, the reducer's progress beats on its coordinator (`coordinator/renewal.ts`). */
-  heartbeatMs: number;
-  taskId: number;
-  slot: number;
-  program: Uint8Array;
-  sources: GraphJobSource[];
-  expectedScans: number;
+export type PrepareTaskParams = TaskParams & {
+  inputs: number;
   /** Container reducers start on this instance type; node reducers ignore it. */
   containerInstance?: ContainerInstance;
-  failTaskId?: number;
-  trace?: boolean;
-  etags?: string[];
-  /** Where the task's output goes; its RPC body unless set. */
-  output?: PreparedOutput;
+  /** Where the task's output goes. */
+  output: PreparedOutput;
 };
 
 /**
  * A prepared task's output: its RPC body, edges it sends as input `input` of the tasks they
  * reach, as a scan does (the body then only ends once they are taken), or Parquet objects it uploads (through the shard
  * export the plan puts after it, `exportProgram`, when set); the body then carries only the
- * receipt, `{ objects }`. A body that fails tells its reader nothing: `abortHashAttempt` does.
+ * receipt, `{ objects }`. A body that fails tells its reader nothing: `abortAttempt` does.
  */
 export type PreparedOutput =
   | { kind: "body" }
@@ -109,11 +109,11 @@ export type PreparedOutput =
       objectKey: string;
       /** R2 binding name for the output bucket; empty uses `OUTPUT`. */
       outputBucket: string;
-      layout: import("../../../src/runtime/execution-graph.ts").OutputLayout;
+      layout: OutputLayout;
       exportProgram?: Uint8Array;
     };
 
-export type AcceptScanEdgeParams = AttemptGraph & {
+export type AcceptEdgeParams = AttemptGraph & {
   scanTaskId: number;
   scanIndex: number;
   partition: number;
@@ -134,7 +134,7 @@ export type RunTaskHandle = {
   body: ReadableStream<Uint8Array>;
 };
 
-export type PrepareReducerHandle = {
+export type PrepareTaskHandle = {
   ready: true;
   invokedSlots: number[];
   body: ReadableStream<Uint8Array>;
@@ -153,13 +153,13 @@ export type GraphTaskNode = {
   releaseResidentKMeans(params: ResidentKMeansReleaseParams): Promise<void>;
   runParquetShardTask(params: RunParquetShardParams): Promise<{ objects: ExportObject[] }>;
   runConcatTask(params: RunConcatTaskParams): Promise<{ bytes: number }>;
-  prepareReducer(params: PrepareReducerParams): Promise<PrepareReducerHandle>;
-  acceptScanEdge(params: AcceptScanEdgeParams): Promise<{ accepted: true }>;
+  prepareTask(params: PrepareTaskParams): Promise<PrepareTaskHandle>;
+  acceptEdge(params: AcceptEdgeParams): Promise<{ accepted: true }>;
   completeScan(params: HashSessionParams): Promise<void>;
-  sealReducer(params: HashSessionParams): Promise<void>;
+  sealInputs(params: HashSessionParams): Promise<void>;
   /** Stop the attempt here. Answers with the first failure its tasks had here before this. */
-  abortHashAttempt(params: HashAttemptParams & { error?: string }): Promise<ErrorReceipt | undefined>;
-  /** Asked after `prepareReducer`, off the job's critical path. */
+  abortAttempt(params: HashAttemptParams & { error?: string }): Promise<ErrorReceipt | undefined>;
+  /** Asked after `prepareTask`, off the job's critical path. */
   placement(): Promise<ReducerPlacementFacts>;
 };
 
@@ -179,14 +179,10 @@ export type GraphTaskEnv = R2Env & {
   WCOL_DO_LOCATION_HINT?: string;
 };
 
-import type { PoolInputLatch } from "../../../src/runtime/host/pool-streams.ts";
-import type { StreamPool } from "../../../src/runtime/host/stream-pool.ts";
-import { WcolError } from "../../../src/runtime/error-class.ts";
-
 export type RunProgramOptions = {
   env: GraphTaskEnv;
-  wasm: import("./session.ts").NodeWasm;
-  params: RunTaskParams;
+  wasm: NodeWasm;
+  params: TaskParams;
   poolLayout: { inputs: number; outputs: number };
   write: (port: number, chunk: Uint8Array) => void | Promise<void>;
   chunks: () => number;
@@ -195,12 +191,12 @@ export type RunProgramOptions = {
   onFailure?: (error: unknown) => void;
   /**
    * Keep the object in memory until a diagnostic write lands. The task does not wait for it,
-   * and it does not hold the node (`PrepareReducerOnNodeOptions.waitUntil` does).
+   * and it does not hold the node (`PrepareTaskOnNodeOptions.waitUntil` does).
    */
   background: (write: Promise<unknown>) => void;
   inputLatch?: PoolInputLatch;
   onPoolReady?: (pool: StreamPool) => void;
-  onResidentReady?: (graph: import("../../../src/runtime/host/resident-graph.ts").ResidentGraph) => void;
+  onResidentReady?: (graph: ResidentGraph) => void;
   /** When the node RPC arrived (before claiming the node), for the task profile. */
   rpcAt?: number;
   /** The task's host-byte ledger; a reducer's edges count into it before the run starts. */
@@ -211,17 +207,17 @@ export type RunTaskOnNodeOptions = {
   /** When the RPC entered the node, the node was claimed, and its lease alarm was set. */
   timing?: { enteredAt: number; claimedAt: number; armedAt: number };
   env: GraphTaskEnv;
-  wasm: import("./session.ts").NodeWasm;
+  wasm: NodeWasm;
   params: RunTaskParams;
   durableObjectId: string;
   waitUntil: (promise: Promise<unknown>) => void;
   hooks?: NodeRunHooks;
 };
 
-export type PrepareReducerOnNodeOptions = {
+export type PrepareTaskOnNodeOptions = {
   env: GraphTaskEnv;
-  wasm: import("./session.ts").NodeWasm;
-  params: PrepareReducerParams;
+  wasm: NodeWasm;
+  params: PrepareTaskParams;
   holder: HashIngressHolder;
   durableObjectId: string;
   waitUntil: (promise: Promise<unknown>) => void;
@@ -231,8 +227,8 @@ export type PrepareReducerOnNodeOptions = {
 
 export type RunResidentTaskOnNodeOptions = {
   env: GraphTaskEnv;
-  wasm: import("./session.ts").NodeWasm;
-  params: RunTaskParams;
+  wasm: NodeWasm;
+  params: TaskParams;
   background: RunProgramOptions["background"];
   onActivity?: () => void;
   rpcAt?: number;
@@ -248,27 +244,36 @@ export type NodeRunHooks = {
   signal?: AbortSignal;
 };
 
+/** The attempt prepared on a node, and what its task's inputs take. */
+export type HashSession = {
+  readonly jobId: string;
+  readonly executionAttempt: number;
+  readonly latch: PoolInputLatch;
+  /** The task's host-byte ledger: each accepted edge counts the bytes it relays. */
+  readonly hostBytes: HostBytes;
+};
+
 export type HashIngressHolder = {
-  /** The attempt prepared here, and what its task's inputs took. */
-  session: { readonly jobId: string; readonly executionAttempt: number; readonly latch: PoolInputLatch } | null;
-  /** The reducer's host-byte ledger: each accepted edge counts the bytes it relays. */
-  hostBytes?: HostBytes;
+  session: HashSession | null;
   /**
-   * One per accepted scan edge still piping in. An accept RPC stays open until its stream
+   * One per edge still piping in or out. An accept RPC stays open until its stream
    * is consumed, so releasing the reducer must end these pipes; otherwise the scan's
    * accept (and the scan) stays open, and the instance is never evicted.
    */
-  edges?: Set<AbortController>;
+  readonly edges: Set<AbortController>;
 };
+
+export function emptyHashIngress(): HashIngressHolder {
+  return { session: null, edges: new Set() };
+}
 
 /** Drop streams, ports and open edge pipes so the isolate can hibernate. */
 export function releaseHashIngress(holder: HashIngressHolder, error?: unknown): void {
   const reason = error ?? new WcolError("retryable", "hash ingress released");
-  for (const edge of holder.edges ?? []) edge.abort(reason);
-  holder.edges?.clear();
+  for (const edge of holder.edges) edge.abort(reason);
+  holder.edges.clear();
   holder.session?.latch.abort(reason);
   holder.session = null;
-  holder.hostBytes = undefined;
 }
 
 export type IsolateProgress = {
@@ -300,7 +305,7 @@ export type TaskTimingRecord = {
   sourceReads?: number;
   sourceReadBytes?: number;
   /** A reducer's spill run uploads and reads (R2 PUTs and GETs). */
-  spillIo?: import("../../../src/runtime/host/spill-r2-pool-driver.ts").SpillIo;
+  spillIo?: SpillIo;
 };
 
 export type GraphDoLocationHint = "wnam" | "enam" | "sam" | "weur" | "eeur" | "apac" | "oc" | "afr" | "me";

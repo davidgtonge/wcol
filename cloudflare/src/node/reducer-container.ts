@@ -4,7 +4,7 @@
  *
  * The container app uses the `durable_object` scheduling policy, so nothing is provisioned
  * until this object starts its container. One container per reducer per attempt: it starts on
- * `prepareReducer` and is destroyed as soon as its output has been read or the attempt aborts.
+ * `prepareTask` and is destroyed as soon as its output has been read or the attempt aborts.
  * The inactivity timeout is a backstop for a coordinator that disappears mid-job, and the
  * deadline alarm one for a container kept busy (and billed) by an attempt nobody ends.
  */
@@ -18,7 +18,7 @@ import { coordinatorHeartbeat } from "./heartbeat.ts";
 import { refuseScanEdge } from "./reducer.ts";
 import { exportReducerOutput } from "./reducer-export.ts";
 import type { PreparedOutput, ReducerPlacementFacts } from "./types.ts";
-import type { AcceptScanEdgeParams, GraphTaskEnv, HashAttemptParams, PrepareReducerHandle, PrepareReducerParams } from "./types.ts";
+import type { AcceptEdgeParams, GraphTaskEnv, HashAttemptParams, PrepareTaskHandle, PrepareTaskParams } from "./types.ts";
 import { deferred } from "../../../src/runtime/concurrency.ts";
 
 const REDUCER_PORT = 8080;
@@ -41,7 +41,7 @@ function reducerFailure(answer: string): WcolError | undefined {
 export class WcolReducer extends DurableObject<GraphTaskEnv> {
   /** Scan edges this reducer was given; a finished scan that sent none is marked absent. */
   private readonly opened = new Set<number>();
-  private expectedScans = 0;
+  private inputs = 0;
   /**
    * Settles once this attempt's reducer has started; scans may reach it before that. A failed
    * prepare is reported by prepare itself; waiting scans see it when they await.
@@ -58,13 +58,13 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
   /** Stops this attempt's heartbeat (`beatWhileRunning`). */
   private stopBeating: () => void = () => undefined;
 
-  async prepareReducer(params: PrepareReducerParams): Promise<PrepareReducerHandle> {
+  async prepareTask(params: PrepareTaskParams): Promise<PrepareTaskHandle> {
     this.slot = params.slot;
     this.failure = undefined;
     try {
       await this.ctx.storage.setAlarm(Date.now() + DEADLINE_MS);
       await this.startContainer(params.containerInstance ?? DEFAULT_CONTAINER_INSTANCE);
-      await this.reducerCall(`/start?inputs=${params.expectedScans}`, {
+      await this.reducerCall(`/start?inputs=${params.inputs}`, {
         method: "POST",
         // The program arrived over RPC, so it owns its buffer.
         body: params.program as Uint8Array<ArrayBuffer>,
@@ -74,13 +74,13 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
       await this.shutDown();
       throw error;
     }
-    this.expectedScans = params.expectedScans;
+    this.inputs = params.inputs;
     this.opened.clear();
     this.stopBeating();
     this.stopBeating = this.beatWhileRunning(params);
     // The output request is opened before scans are let in, so it is waiting when they send.
     const output = this.output();
-    const body = params.output?.kind === "parquet" ? this.exported(output, params.taskId, params.output) : output;
+    const body = params.output.kind === "parquet" ? this.exported(output, params.taskId, params.output) : output;
     this.started.resolve();
     return { ready: true, invokedSlots: [params.slot], body };
   }
@@ -112,7 +112,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     return { colo: await coloOnce(), runtime: "container", instance: this.instance, readyMs: this.readyMs };
   }
 
-  async acceptScanEdge(params: AcceptScanEdgeParams): Promise<{ accepted: true }> {
+  async acceptEdge(params: AcceptEdgeParams): Promise<{ accepted: true }> {
     try {
       await this.started.promise;
       this.opened.add(params.scanIndex);
@@ -130,12 +130,12 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     await this.markAbsent(params.scanIndex);
   }
 
-  async sealReducer(_params: HashAttemptParams): Promise<void> {
+  async sealInputs(_params: HashAttemptParams): Promise<void> {
     await this.started.promise;
-    for (let scan = 0; scan < this.expectedScans; scan++) await this.markAbsent(scan);
+    for (let scan = 0; scan < this.inputs; scan++) await this.markAbsent(scan);
   }
 
-  async abortHashAttempt(params: HashAttemptParams & { error?: string }): Promise<ErrorReceipt | undefined> {
+  async abortAttempt(params: HashAttemptParams & { error?: string }): Promise<ErrorReceipt | undefined> {
     this.started.reject(new WcolError("retryable", `attempt aborted: ${params.error ?? "no reason"}`));
     // A scan the failed reducer cut off can bring the abort before the reducer's output ends.
     if (!this.failure && this.container().running) {
@@ -219,7 +219,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
    * the container cannot reach the coordinator, and a reducer merging spilled runs sends
    * nothing else for minutes. Looks twice per interval, one look at a time.
    */
-  private beatWhileRunning({ jobId, executionAttempt, heartbeatMs }: PrepareReducerParams): () => void {
+  private beatWhileRunning({ jobId, executionAttempt, heartbeatMs }: PrepareTaskParams): () => void {
     // Not `params` below: the closure outlives the attempt, and would hold its program.
     const beat = coordinatorHeartbeat(this.env, { jobId, executionAttempt }, heartbeatMs);
     let seen = 0;

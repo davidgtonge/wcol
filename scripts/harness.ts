@@ -12,7 +12,7 @@ export function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
 
-export type HashSchedule = { coordinatorShuffleBytes?: number; openedEdges?: number };
+export type HashSchedule = { openedEdges?: number };
 
 /** One stage of a job's timeline (`timing.json`), in ms from the job's first span. */
 export type StageSummary = { stage: string; count: number; failed: number; fromMs: number; toMs: number; totalMs: number; maxMs: number };

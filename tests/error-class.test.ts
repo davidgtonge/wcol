@@ -166,6 +166,7 @@ describe("the errors WCOL makes", () => {
           return response.writeHead(408).end();
         case "/down":
           return response.writeHead(503, { "retry-after": "0" }).end();
+        case undefined:
         default:
           return response.writeHead(404).end();
       }

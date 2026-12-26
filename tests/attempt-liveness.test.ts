@@ -184,6 +184,7 @@ describe("attempt liveness", () => {
     const elapsed = Date.now() - started;
     assert.equal(answer.status, 500, JSON.stringify(answer.body).slice(0, 500));
     assert.match(String(answer.body.error), /stalled: no task progress for 1000ms/);
+    assert.equal(answer.body.errorClass, "bug");
     // A stall window, then the attempt's bounded abort (5 s), then the answer.
     assert.ok(elapsed < 10 * STALL_MS, `the stall took ${elapsed} ms to end the job`);
   });

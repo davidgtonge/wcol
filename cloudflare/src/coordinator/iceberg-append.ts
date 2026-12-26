@@ -19,16 +19,9 @@ import { r2Bucket, sourceBucket } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import { type CatalogTable, catalogError, catalogTable, fileLocation, icebergCatalog, metadataReader } from "./iceberg.ts";
 import { FOOTER_READS, outputBucket, writtenFooter } from "./plan.ts";
-import type { GraphJobContext, GraphJobEnv, JobDescriptor } from "./record.ts";
-
-/** The append a job makes, fixed when it is submitted: in its descriptor. */
-export type IcebergAppend = {
-  readonly name: IcebergName;
-  /** The table as it was planned for, as the planner's own text. */
-  readonly target: string;
-  /** The id of the snapshot the job adds, a decimal string: more than a JSON number holds. */
-  readonly snapshotId: string;
-};
+import type { GraphJobContext } from "./context.ts";
+import type { GraphJobEnv } from "./env.ts";
+import type { IcebergAppend, JobDescriptor } from "./record.ts";
 
 /**
  * Where the target's text says its files go. Only the planner reads the rest: parsed and written

@@ -10,8 +10,9 @@ import { jobSources, type JobSources } from "../../../src/runtime/coordinator/pl
 import type { StageSpan, StageSummary } from "../../../src/runtime/coordinator/stage-timeline.ts";
 import type { AttemptUsage } from "../../../src/runtime/coordinator/attempt-usage.ts";
 import { shouldArmAlarm, sinkTaskIds, sinksToReplay, type GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
-import { classOf, httpStatusOf, WcolError } from "../../../src/runtime/error-class.ts";
+import { classOf, WcolError } from "../../../src/runtime/error-class.ts";
 import { sha256Hex } from "../digest.ts";
+import { badRequest, errorJson, failureOf, json } from "../http.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import { jobLimits, refuseUrlSources, withContainerReducers, type JobRequest } from "./job-request.ts";
 import {
@@ -34,6 +35,7 @@ import { type Committed, finishPrepared, readResult, SUPERSEDED } from "./finish
 import { recordFailure, updateAttempt } from "./ledger.ts";
 import { startRenewal } from "./renewal.ts";
 import { type GraphRun, runPrepared } from "./run.ts";
+import type { GraphJobContext } from "./context.ts";
 import {
   ALARM_MS,
   type CommittedObject,
@@ -41,9 +43,9 @@ import {
   decideRetry,
   readDurableRow,
   errorMessage,
-  type GraphJobContext,
   type GraphJobRecord,
   idempotencyKey,
+  type OpenJob,
   jobHasEnded,
   jobKey,
   LEASE_MS,
@@ -56,10 +58,6 @@ import {
 
 export async function arm(ctx: GraphJobContext, when = Date.now() + ALARM_MS): Promise<void> {
   await ctx.setAlarm(when);
-}
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
 function jsonText(body: string, status = 200): Response {
@@ -77,13 +75,10 @@ function jsonText(body: string, status = 200): Response {
 async function claimAttempt(ctx: GraphJobContext, jobId: string, attempt: number): Promise<boolean> {
   return ctx.transaction(async (txn) => {
     const current = requireJobRecord(await txn.get(jobKey(jobId)));
-    if (current.executionAttempt !== attempt - 1 || jobHasEnded(current) || current.publishing !== undefined) return false;
-    current.executionAttempt = attempt;
-    current.state = "running";
-    current.leaseUntil = Date.now() + LEASE_MS;
-    current.updatedAt = Date.now();
-    await txn.put(jobKey(jobId), current);
-    await txn.setAlarm?.(Date.now() + ALARM_MS);
+    if (jobHasEnded(current) || current.executionAttempt !== attempt - 1 || current.publishing !== undefined) return false;
+    const now = Date.now();
+    await txn.put(jobKey(jobId), { ...current, executionAttempt: attempt, state: "running", leaseUntil: now + LEASE_MS, updatedAt: now } satisfies OpenJob);
+    await txn.setAlarm?.(now + ALARM_MS);
     return true;
   });
 }
@@ -108,10 +103,7 @@ async function runClaimedAttempt(
 ): Promise<Committed> {
   const renewal = startRenewal(ctx, jobId, attempt);
   try {
-    const latest = await updateAttempt(ctx, jobId, attempt, (record) => {
-      record.state = "running";
-      record.leaseUntil = Date.now() + LEASE_MS;
-    });
+    const latest = await updateAttempt(ctx, jobId, attempt, (record) => ({ ...record, state: "running" as const, leaseUntil: Date.now() + LEASE_MS }));
     if (!latest) return SUPERSEDED;
     const ran =
       (await survivingRun(ctx, jobId, prepared)) ??
@@ -199,13 +191,12 @@ export async function recoverGraphJob(ctx: GraphJobContext): Promise<void> {
     await ctx.deleteAlarm().catch(() => {});
     return;
   }
-  if ((record.leaseUntil ?? 0) > Date.now()) {
+  if (record.leaseUntil > Date.now()) {
     await arm(ctx, record.leaseUntil);
     return;
   }
   const lost = record.executionAttempt;
   try {
-    if (!record.graphDigest) throw new WcolError("bug", "job record has no graph digest");
     const descriptor = await loadDescriptor(ctx, record.jobId, record.graphDigest);
     const next = decideRetry(record, "retryable");
     switch (next.kind) {
@@ -250,14 +241,9 @@ async function recoveryFailed(ctx: GraphJobContext, jobId: string, attempt: numb
 
 // --- submission --------------------------------------------------------------------------------
 
-export type HashScheduleSummary = {
-  coordinatorShuffleBytes?: number;
-  openedEdges?: number;
-};
-
 /** The latest attempt's `timing.json`: schedule counters and per-stage summary. */
 type AttemptTiming = {
-  schedule?: HashScheduleSummary;
+  schedule?: { openedEdges?: number };
   stages?: StageSummary[];
   usage?: AttemptUsage;
 };
@@ -271,10 +257,7 @@ async function readAttemptTiming(ctx: GraphJobContext, jobId: string): Promise<A
     return {
       ...(timing.schedule
         ? {
-            schedule: {
-              coordinatorShuffleBytes: timing.schedule.coordinatorShuffleBytes,
-              openedEdges: timing.schedule.openedEdges,
-            },
+            schedule: { openedEdges: timing.schedule.openedEdges },
           }
         : {}),
       ...(timing.stages ? { stages: timing.stages } : {}),
@@ -321,53 +304,62 @@ function readIdempotencyRow(value: unknown): IdempotencyRow | undefined {
   return { jobId, fingerprint };
 }
 
-/** `POST /jobs`: validate, plan, persist a recoverable job, run it, and answer HTTP. */
-export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest): Promise<Response> {
-  const { jobId } = request;
-  let sources: JobSources;
-  try {
-    sources = jobSources(await ctx.wasm.load(), request.body);
-  } catch (error) {
-    ctx.wasm.reset();
-    return json({ error: errorMessage(error), errorClass: classOf(error) }, httpStatusOf(classOf(error)));
-  }
+/** The job that holds a request's idempotency key or job id, and the request that job was started with, where it is recorded. */
+type Holder = { by: "idempotency key" | "job id"; jobId: string; fingerprint: string | undefined };
+
+/** A job this request started: what its attempts run, and what its answer reads. */
+type AcceptedJob = {
+  record: GraphJobRecord;
+  prepared: Prepared;
+  /** SHA-256 of the graph bytes: names the recovery artefacts. */
+  digest: string;
+  planSpan: StageSpan;
+  failTaskId: number | undefined;
+};
+
+/**
+ * What a `POST /jobs` comes to before anything runs. `repeat`: its key or id names a job this
+ * same request started, which answers it. `conflict`: what it names is another request's.
+ */
+type Admission = { kind: "accepted"; job: AcceptedJob } | { kind: "repeat"; jobId: string } | { kind: "conflict"; error: string };
+
+/** A request whose key or id `holder` already has: that job again, or a conflict where another request started it. Pure. */
+function repeatOf(holder: Holder, fingerprint: string): Admission {
+  return holder.fingerprint !== undefined && holder.fingerprint !== fingerprint
+    ? { kind: "conflict", error: `${holder.by} was used with a different request` }
+    : { kind: "repeat", jobId: holder.jobId };
+}
+
+/** The request's sources, as the planner reads them from its body; a URL source this deployment does not allow is refused. */
+async function readSources(ctx: GraphJobContext, request: JobRequest): Promise<JobSources> {
+  const sources = jobSources(await ctx.wasm.load(), request.body);
   const refused = refuseUrlSources(sources.sources, jobLimits(ctx.env));
-  if (refused) return json({ error: refused, errorClass: "refused" }, httpStatusOf("refused"));
-  const fingerprint = await sha256Hex(new TextEncoder().encode(request.body));
-  if (sources.idempotencyKey) {
-    const existing = readIdempotencyRow(await ctx.store.get(idempotencyKey(sources.idempotencyKey)));
-    if (existing) {
-      if (existing.fingerprint !== fingerprint) return json({ error: "idempotency key was used with a different request" }, 409);
-      const status = await graphJobStatus(ctx, existing.jobId);
-      return json({ ...status, idempotent: true });
-    }
-  }
-  let prepared: Prepared;
-  let reducers: ReducerChoice;
-  const planStartMs = Date.now();
-  try {
-    const found = await withIcebergFiles(ctx.env, await ctx.wasm.load(), request.body, sources.sources);
-    const append = sources.appendTo ? await planAppend(ctx.env, await ctx.wasm.load(), sources.appendTo) : undefined;
-    const pinned = { objects: await pinSources(ctx.env, found.sources), icebergTables: found.tables, append };
-    ({ prepared, reducers } = await planReducers(ctx, request, pinned, fingerprint));
-  } catch (error) {
-    ctx.wasm.reset();
-    return json({ error: errorMessage(error), errorClass: classOf(error) }, httpStatusOf(classOf(error)));
-  }
-  if (prepared.plan.kind === "model") {
-    const existing = await ctx.env.OUTPUT?.get(modelKey(prepared.plan.name));
-    if (existing) return json({ error: `model ${prepared.plan.name} already exists` }, 409);
-  }
-  const planSpan: StageSpan = { stage: "plan", startMs: planStartMs, endMs: Date.now(), outcome: "ok" };
-  if (unpinned(prepared.descriptor) && !allowUnpinned(prepared.plan, ctx.settings)) {
-    return json({ error: "source has no etag; a recoverable job needs a pinned object" }, 400);
-  }
-  const digest = await sha256Hex(prepared.graphWire);
-  const now = Date.now();
-  const record: GraphJobRecord = {
-    jobId,
+  if (refused) throw new WcolError("refused", refused);
+  return sources;
+}
+
+/** Pin the request's sources and plan it, timed as the first attempt's `plan` stage. */
+async function planSubmission(
+  ctx: GraphJobContext,
+  request: JobRequest,
+  sources: JobSources,
+  fingerprint: string,
+): Promise<{ prepared: Prepared; reducers: ReducerChoice; planSpan: StageSpan }> {
+  const startMs = Date.now();
+  const wasm = await ctx.wasm.load();
+  const found = await withIcebergFiles(ctx.env, wasm, request.body, sources.sources);
+  const append = sources.appendTo ? await planAppend(ctx.env, wasm, sources.appendTo) : undefined;
+  const pinned = { objects: await pinSources(ctx.env, found.sources), icebergTables: found.tables, append };
+  const planned = await planReducers(ctx, request, pinned, fingerprint);
+  return { ...planned, planSpan: { stage: "plan", startMs, endMs: Date.now(), outcome: "ok" } };
+}
+
+/** A new job's record, holding its first attempt. Pure. */
+function newJobRecord(request: JobRequest, prepared: Prepared, reducers: ReducerChoice, fingerprint: string, digest: string, now: number): OpenJob {
+  const record = {
+    jobId: request.jobId,
     kind: prepared.plan.kind,
-    state: "accepted",
+    state: "accepted" as const,
     executionAttempt: 1,
     failedAttempts: 0,
     nodeCount: 0,
@@ -378,33 +370,76 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     requestFingerprint: fingerprint,
     graphDigest: digest,
     ...(request.maxActiveIngress != null ? { maxActiveIngress: request.maxActiveIngress } : {}),
-    ...(reducers.runtime === "container" ? { reducerRuntime: "container", reducerInstance: reducers.instance } : {}),
     reducerReason: reducers.reason,
   };
-  const key = sources.idempotencyKey;
-  // The job that already holds this request's key or id, if one does: then nothing is written.
-  const heldBy = await ctx.transaction(async (txn): Promise<string | undefined> => {
+  return reducers.runtime === "container" ? { ...record, reducerRuntime: "container", reducerInstance: reducers.instance } : record;
+}
+
+/**
+ * Store the job, its key and its task rows, and arm its alarm, in one transaction: unless a job
+ * already holds its key or its id. Then nothing is written, and that holder is the answer.
+ */
+async function insertJob(
+  ctx: GraphJobContext,
+  record: GraphJobRecord,
+  prepared: Prepared,
+  claim: { key: string | undefined; fingerprint: string },
+): Promise<Holder | undefined> {
+  const { jobId } = record;
+  const { key, fingerprint } = claim;
+  return ctx.transaction(async (txn) => {
     const keyed = key ? readIdempotencyRow(await txn.get(idempotencyKey(key))) : undefined;
-    if (keyed) return keyed.jobId;
-    if (await txn.get(jobKey(jobId))) return jobId;
+    if (keyed) return { by: "idempotency key", ...keyed };
+    const named = await txn.get(jobKey(jobId));
+    if (named != null) return { by: "job id", jobId, fingerprint: requireJobRecord(named).requestFingerprint };
     await txn.put(jobKey(jobId), record);
     if (key) await txn.put(idempotencyKey(key), { jobId, fingerprint } satisfies IdempotencyRow);
     for (const row of taskRows(jobId, prepared.graph, 1)) await txn.put(row.key, row.value);
-    await txn.setAlarm?.(now + ALARM_MS);
+    await txn.setAlarm?.(record.createdAt + ALARM_MS);
     return undefined;
   });
-  if (heldBy !== undefined) {
-    const existing = readJobRecord(await ctx.store.get(jobKey(heldBy)));
-    if (existing?.requestFingerprint && existing.requestFingerprint !== fingerprint) {
-      return json({ error: "job id was used with a different request" }, 409);
+}
+
+/**
+ * Read, plan and store the request as a job, or find the job that already answers it. Planning's
+ * Wasm instance is dropped here unless a job was accepted: its attempts go on with that
+ * instance, and each drops it as it ends (`runClaimedAttempt`).
+ */
+async function admitJob(ctx: GraphJobContext, request: JobRequest): Promise<Admission> {
+  let accepted = false;
+  try {
+    const sources = await readSources(ctx, request);
+    const fingerprint = await sha256Hex(new TextEncoder().encode(request.body));
+    const key = sources.idempotencyKey;
+    // Before planning: a request sent again is answered without reading its sources.
+    const keyed = key ? readIdempotencyRow(await ctx.store.get(idempotencyKey(key))) : undefined;
+    if (keyed) return repeatOf({ by: "idempotency key", ...keyed }, fingerprint);
+    const { prepared, reducers, planSpan } = await planSubmission(ctx, request, sources, fingerprint);
+    if (prepared.plan.kind === "model" && (await ctx.env.OUTPUT?.get(modelKey(prepared.plan.name)))) {
+      return { kind: "conflict", error: `model ${prepared.plan.name} already exists` };
     }
-    const status = await graphJobStatus(ctx, heldBy);
-    return json({ ...status, idempotent: true });
+    if (unpinned(prepared.descriptor) && !allowUnpinned(prepared.plan, ctx.settings)) {
+      throw new WcolError("bad_input", "source has no etag; a recoverable job needs a pinned object");
+    }
+    const digest = await sha256Hex(prepared.graphWire);
+    const record = newJobRecord(request, prepared, reducers, fingerprint, digest, Date.now());
+    const holder = await insertJob(ctx, record, prepared, { key, fingerprint });
+    if (holder) return repeatOf(holder, fingerprint);
+    accepted = true;
+    return { kind: "accepted", job: { record, prepared, digest, planSpan, failTaskId: request.failTaskId } };
+  } finally {
+    if (!accepted) ctx.wasm.reset();
   }
-  // Descriptor + graph in R2 exist only for recovery. Write them beside the first attempt
-  // rather than before it, and again (they are create-once) before a retry when that failed.
+}
+
+/**
+ * The job's recovery artefacts: its descriptor and graph in R2, which exist only for recovery.
+ * They are written beside the first attempt rather than before it, and again (they are
+ * create-once) before a retry when that failed.
+ */
+function recoveryArtefacts(ctx: GraphJobContext, { record: { jobId }, prepared, digest }: AcceptedJob) {
   // Resolves to the failure, so a write no attempt waits for is not an unhandled rejection.
-  const writeArtefacts = (): Promise<Error | undefined> =>
+  const write = (): Promise<Error | undefined> =>
     writeImmutable(ctx.env, jobId, prepared, digest).then(
       () => undefined,
       (error: unknown) => {
@@ -413,66 +448,107 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
         return failure;
       },
     );
-  let artefacts = writeArtefacts();
-  const recoverable = async (): Promise<void> => {
-    const failure = await artefacts;
-    if (failure) throw failure;
+  let written = write();
+  return {
+    /** Rejects unless the latest write landed. */
+    written: async (): Promise<void> => {
+      const failure = await written;
+      if (failure) throw failure;
+    },
+    writeAgainIfFailed: (): void => {
+      written = written.then((failure) => failure && write());
+    },
   };
-  const delivery = inlineDelivery(prepared.plan.kind === "json" ? ctx.settings.jobSyncMs : 0);
+}
 
-  const finished = (async (): Promise<Committed> => {
-    for (let attempt = 1; ; attempt++) {
-      try {
-        // The alarm may have claimed a later attempt, or ended the job, meanwhile.
-        if (attempt > 1 && !(await claimAttempt(ctx, jobId, attempt))) return SUPERSEDED;
-        return await runClaimedAttempt(ctx, jobId, prepared, attempt, {
-          failTaskId: request.failTaskId,
-          planSpan: attempt === 1 ? planSpan : undefined,
-          // Recovery finishes a publication that began, and reads what it publishes from the
-          // descriptor. A JSON job commits in one write to its record, which ends recovery.
-          beforeCommit: prepared.plan.kind === "json" ? undefined : recoverable,
-          deliverInline: delivery.answerInline,
-        });
-      } catch (error) {
-        delivery.attemptFailed();
-        // Unrecorded, the job keeps its lease and alarm recovery takes it; the answer is the cause.
-        const next = await recordFailure(ctx, jobId, attempt, error).catch((unrecorded: unknown) => {
-          console.warn(JSON.stringify({ event: "failure_not_recorded", jobId, attempt, error: errorMessage(unrecorded) }));
+/**
+ * Run the job's attempts on its request, from the first, until one commits, another holder
+ * takes the job, or a failure ends it (`recordFailure` decides which): then it rejects with
+ * that failure.
+ */
+async function runAttempts(ctx: GraphJobContext, job: AcceptedJob, delivery: ReturnType<typeof inlineDelivery>): Promise<Committed> {
+  const { prepared, planSpan, failTaskId } = job;
+  const { jobId } = job.record;
+  const artefacts = recoveryArtefacts(ctx, job);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      // The alarm may have claimed a later attempt, or ended the job, meanwhile.
+      if (attempt > 1 && !(await claimAttempt(ctx, jobId, attempt))) return SUPERSEDED;
+      return await runClaimedAttempt(ctx, jobId, prepared, attempt, {
+        failTaskId,
+        planSpan: attempt === 1 ? planSpan : undefined,
+        // Recovery finishes a publication that began, and reads what it publishes from the
+        // descriptor. A JSON job commits in one write to its record, which ends recovery.
+        beforeCommit: prepared.plan.kind === "json" ? undefined : artefacts.written,
+        deliverInline: delivery.answerInline,
+      });
+    } catch (error) {
+      delivery.attemptFailed();
+      // Unrecorded, the job keeps its lease and alarm recovery takes it; the answer is the cause.
+      const next = await recordFailure(ctx, jobId, attempt, error).catch((unrecorded: unknown) => {
+        console.warn(JSON.stringify({ event: "failure_not_recorded", jobId, attempt, error: errorMessage(unrecorded) }));
+        throw error;
+      });
+      switch (next.kind) {
+        case "attempt":
+          artefacts.writeAgainIfFailed();
+          continue;
+        case "publish":
+          // Recovery finishes the publication the attempt began.
+          await arm(ctx, Date.now());
+          return SUPERSEDED;
+        case "superseded":
+          return SUPERSEDED;
+        case "fail":
+        case "exhausted":
           throw error;
-        });
-        switch (next.kind) {
-          case "attempt":
-            artefacts = artefacts.then((failure) => failure && writeArtefacts());
-            continue;
-          case "publish":
-            // Recovery finishes the publication the attempt began.
-            await arm(ctx, Date.now());
-            return SUPERSEDED;
-          case "superseded":
-            return SUPERSEDED;
-          case "fail":
-          case "exhausted":
-            throw error;
-        }
       }
     }
-  })();
+  }
+}
 
-  if (prepared.plan.kind !== "json") {
-    ctx.waitUntil(finished.catch((error) => settleBackground(jobId, error)));
-    return json({ jobId, kind: prepared.plan.kind, state: "accepted" }, 202);
+/**
+ * Start an accepted job's attempts and answer its request: `202` at once for an export or a
+ * model, and for a JSON job its rows, if its attempts end within the request's time.
+ */
+async function answerAccepted(ctx: GraphJobContext, job: AcceptedJob): Promise<Response> {
+  const { jobId, kind, syncOnly } = job.record;
+  const delivery = inlineDelivery(kind === "json" ? ctx.settings.jobSyncMs : 0);
+  const finished = runAttempts(ctx, job, delivery);
+  const inBackground = () => ctx.waitUntil(finished.catch((error) => settleBackground(jobId, error)));
+  if (kind !== "json") {
+    inBackground();
+    return json({ jobId, kind, state: "accepted" }, 202);
   }
   try {
     const outcome = await Promise.race([delivery.timedOut, finished]);
     if (outcome !== "timeout") return jsonAnswer(requireJobRecord(await ctx.store.get(jobKey(jobId))), outcome);
   } catch (error) {
-    return json({ jobId, error: errorMessage(error), errorClass: classOf(error) }, 500);
+    return errorJson({ jobId, ...failureOf(error) });
   } finally {
     delivery.stop();
   }
-  ctx.waitUntil(finished.catch((error) => settleBackground(jobId, error)));
-  if (record.syncOnly) return json({ jobId, error: "unpinned source cannot be recovered" }, 500);
+  inBackground();
+  if (syncOnly) return errorJson({ jobId, error: "unpinned source cannot be recovered", errorClass: "refused" });
   return json({ jobId, kind: "json", state: "running" }, 202);
+}
+
+/** `POST /jobs`: admit the request as a job, or find the one it repeats, and answer HTTP. */
+export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest): Promise<Response> {
+  let admission: Admission;
+  try {
+    admission = await admitJob(ctx, request);
+  } catch (error) {
+    return errorJson(failureOf(error));
+  }
+  switch (admission.kind) {
+    case "conflict":
+      return badRequest(admission.error, 409);
+    case "repeat":
+      return json({ ...(await graphJobStatus(ctx, admission.jobId)), idempotent: true });
+    case "accepted":
+      return answerAccepted(ctx, admission.job);
+  }
 }
 
 /**
@@ -552,8 +628,8 @@ export async function graphJobStatus(
   ctx: GraphJobContext,
   jobId: string,
 ): Promise<GraphJobRecord & AttemptTiming & { result?: unknown; idempotent?: boolean }> {
-  const record = readJobRecord(await ctx.store.get(jobKey(jobId)));
-  if (!record) throw new WcolError("bad_input", "unknown job");
+  // The caller has seen that the job is there: a record that cannot be read is a mistake of ours, not no job.
+  const record = requireJobRecord(await ctx.store.get(jobKey(jobId)));
   const alarmAt = await ctx.getAlarm();
   if (shouldArmAlarm(record, alarmAt, Date.now())) await arm(ctx);
   const timing = await readAttemptTiming(ctx, jobId);

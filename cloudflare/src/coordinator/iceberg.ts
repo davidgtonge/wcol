@@ -11,7 +11,8 @@ import { concatBytes } from "../../../src/runtime/host/bytes.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { sourceBucket } from "../node/node.ts";
 import { validateObjectKey } from "../r2.ts";
-import { jsonObject, type GraphJobEnv } from "./record.ts";
+import type { GraphJobEnv } from "./env.ts";
+import { jsonObject } from "./record.ts";
 
 /** A catalog of the Iceberg REST protocol, as `WCOL_ICEBERG_CATALOGS` gives it by name. */
 export type IcebergCatalog = {

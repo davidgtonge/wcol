@@ -7,7 +7,7 @@ import {
   releaseNodeSession,
   type GraphTaskEnv,
 } from "../cloudflare/src/node/node.ts";
-import { attemptSuperseded, beginNodeExecution, checkDeploy, noteAborted, releaseIfOwner, type AbortedAttempts } from "../cloudflare/src/node/session.ts";
+import { attemptSuperseded, checkDeploy, claimNode, lastEndOf, noteAborted, releaseNode, type AbortedAttempts } from "../cloudflare/src/node/session.ts";
 
 function nodeEnv(overrides: Partial<GraphTaskEnv> = {}): GraphTaskEnv {
   return { WCOL_NODE: {} as DurableObjectNamespace, ...overrides };
@@ -32,14 +32,29 @@ test("prepareNodeSession resets wasm build tracking", () => {
 });
 
 test("a late cleanup cannot release a newer session", () => {
-  const first = beginNodeExecution(null, 1, { jobId: "j", executionAttempt: 1 });
-  const ended = releaseIfOwner(first, first.id, "abortHashAttempt");
-  assert.equal(ended.ended?.reason, "abortHashAttempt");
-  const second = beginNodeExecution(ended.current, 2, { jobId: "j", executionAttempt: 2 });
-  const stale = releaseIfOwner(second, first.id, "stream settled");
-  assert.equal(stale.ended, null);
-  assert.equal(stale.current?.id, second.id);
-  assert.equal(stale.current?.executionAttempt, 2);
+  const first = claimNode({ kind: "unclaimed" }, 1, { jobId: "j", executionAttempt: 1 });
+  const ended = releaseNode(first, first.execution.id, "abortAttempt");
+  assert.equal(ended.released, first);
+  assert.equal(lastEndOf(ended.hold)?.reason, "abortAttempt");
+  const second = claimNode(ended.hold, 2, { jobId: "j", executionAttempt: 2 });
+  const stale = releaseNode(second, first.execution.id, "stream settled");
+  assert.equal(stale.released, null);
+  assert.equal(stale.hold, second);
+  assert.equal(second.execution.executionAttempt, 2);
+});
+
+test("a node's hold remembers the execution that ended before the one it has", () => {
+  assert.equal(lastEndOf({ kind: "unclaimed" }), null);
+  const first = claimNode({ kind: "unclaimed" }, 1, { jobId: "j", executionAttempt: 1, step: 0 }, 10);
+  assert.equal(first.before, null);
+  assert.equal(first.ingress.session, null);
+  const { hold } = releaseNode(first, 1, "stream settled", 20);
+  assert.deepEqual(hold, { kind: "released", end: { id: 1, jobId: "j", executionAttempt: 1, step: 0, reason: "stream settled", at: 20 } });
+  const second = claimNode(hold, 2, { jobId: "j", executionAttempt: 1 }, 30);
+  assert.deepEqual(lastEndOf(second), lastEndOf(hold));
+  // Each execution has its own hash session and its own abort.
+  assert.notEqual(second.ingress, first.ingress);
+  assert.notEqual(second.abort, first.abort);
 });
 
 test("releaseNodeSession clears the job lease", () => {

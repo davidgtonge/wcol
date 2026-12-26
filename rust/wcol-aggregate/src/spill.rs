@@ -71,7 +71,9 @@ use crate::pack::MAX_FIXED;
 use crate::run::{self, Segment, Shape};
 use crate::schema::{group_hash, Keys, Schema};
 use crate::table::{clear, upsert, Batch, Consumed, Find, GroupTable, Part};
-use crate::{filled, oom, Charge, Config, Error, Growth, Io, Phase, Reducer, Run, Then, Workspace};
+use crate::{
+    filled, oom, Charge, Config, Error, Growth, Io, Phase, Reducer, Resident, Run, Then, Workspace,
+};
 
 mod blocks;
 mod output;
@@ -121,8 +123,9 @@ pub(crate) enum Fold {
 
 /// The group the pairs of a segment that split by their group share: none yet, one (the hash
 /// of its group part), or more than one; or `Many` for any other segment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Shared {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Shared {
+    #[default]
     Empty,
     One(u64),
     Many,
@@ -153,8 +156,9 @@ impl Shared {
 /// contributions would meet again in one partition, which no split parts. `sketch_bytes` holds
 /// a row's longest sketches twice, so the group then takes any row.
 pub(crate) fn no_room(r: &mut Reducer, part: Part, then: Then) -> Result<(), Error> {
-    match (part, r.table.len()) {
-        (Part::Sketches, 1) if repack(&mut r.table, &mut r.ws, r.config.schema.aggs())? => Ok(()),
+    let (table, aggs) = (&mut r.resident.table, r.setup.config.schema.aggs());
+    match (part, table.len()) {
+        (Part::Sketches, 1) if repack(table, &mut r.ws, aggs)? => Ok(()),
         _ => start_spill(r, then, None),
     }
 }
@@ -192,6 +196,29 @@ pub(crate) fn most_partitions(s: &Schema) -> usize {
         By::Key => MAX_LEVEL,
     };
     FAN + (FAN - 1) * usize::from(levels - 1)
+}
+
+/// What a reducer has spilled and not yet read back.
+#[derive(Default)]
+pub(crate) struct Spills {
+    /// Spilled blocks kept in memory.
+    pub blocks: Blocks,
+    /// Partitions spilled and not yet output, the next to rebuild last: allocated at its most
+    /// at the first spill ([`most_partitions`]).
+    partitions: Vec<Partition>,
+    /// Runs begun, the next one's id.
+    runs: u64,
+    writing: Segments,
+}
+
+/// The segments of the run being written, one a partition: where each partition's groups start
+/// in the resident groups' order, where its segment starts in the run, and the group its pairs
+/// share. Filled as a spill starts, and read until its run is sealed.
+#[derive(Default)]
+struct Segments {
+    bounds: [usize; FAN + 1],
+    starts: [u64; FAN],
+    shared: [Shared; FAN],
 }
 
 /// Groups spilled and not yet output, all of one partition: its newest segment, whose header
@@ -249,26 +276,26 @@ pub(crate) fn start_spill(r: &mut Reducer, then: Then, widen: Option<Widen>) -> 
     // The first spill allocates the spill block, the LZ4 buffers and the list of partitions:
     // a reducer that never spills never holds them.
     if r.ws.spill.is_empty() {
-        let room = room(&r.config);
-        r.ws.spill = filled(r.config.io_bytes, 0).map_err(oom)?;
+        let room = room(&r.setup.config);
+        r.ws.spill = filled(r.setup.config.io_bytes, 0).map_err(oom)?;
         r.ws.encoded = filled(run::zip_bytes(room), 0).map_err(oom)?;
         r.ws.decoded = filled(room, 0).map_err(oom)?;
-        let most = most_partitions(&r.config.schema);
-        r.partitions.try_reserve_exact(most).map_err(oom)?;
+        let most = most_partitions(&r.setup.config.schema);
+        r.spills.partitions.try_reserve_exact(most).map_err(oom)?;
     }
-    r.charge(Charge::Finalize);
+    r.meter.charge(Charge::Finalize);
     let split = match r.target {
         Some(target) => target.split,
         None => open_partitions(r)?,
     };
-    order_by_partition(&r.table, &r.config.schema, &mut r.ws, split);
-    let (columns, ws) = (r.config.schema.columns().columns(), &mut r.ws);
-    r.table
-        .states()
-        .widths(&mut ws.widths[WRITE * columns..][..columns]);
-    r.stats.spill.spilled.runs += 1;
+    let schema = &r.setup.config.schema;
+    r.spills.writing = order_by_partition(&mut r.resident, schema, split);
+    let columns = schema.columns().columns();
+    let widths = &mut r.ws.widths[WRITE * columns..][..columns];
+    r.resident.table.states().widths(widths);
+    r.meter.stats.spill.spilled.runs += 1;
     r.phase = Phase::Spilling {
-        run: new_run(r),
+        run: new_run(&mut r.spills),
         written: 0,
         then,
         widen,
@@ -285,7 +312,7 @@ fn open_partitions(r: &mut Reducer) -> Result<Split, Error> {
     // their hashes: two sharing 64 bits in one partition would fold as one, which the output
     // refuses ([`fold`]).
     let split = match &r.rebuild {
-        None => receiving(&r.config.schema),
+        None => receiving(&r.setup.config.schema),
         Some(b) if b.split.by == By::Group && matches!(b.shared, Shared::One(_)) => Split {
             by: By::Key,
             level: 1,
@@ -297,20 +324,20 @@ fn open_partitions(r: &mut Reducer) -> Result<Split, Error> {
             "more groups than the table holds share 64 bits of hash",
         ));
     }
-    r.stats.spill.split += u64::from(r.rebuild.is_some());
+    r.meter.stats.spill.split += u64::from(r.rebuild.is_some());
     // Pairs split by their own hash leave one group's pairs in several partitions: which of
     // them ends its fold is settled once they are written ([`settle_folds`]).
-    let fold = match r.config.schema.pairs() && split.by == By::Key {
+    let fold = match r.setup.config.schema.pairs() && split.by == By::Key {
         true => Fold::Continues,
         false => Fold::Ends,
     };
-    let first = r.partitions.len();
+    let first = r.spills.partitions.len();
     // Allocated at its most: a push past it would grow it while the table is full.
-    if first + FAN > r.partitions.capacity() {
+    if first + FAN > r.spills.partitions.capacity() {
         return Err(Error::Internal("more partitions than a hash parts"));
     }
     for _ in 0..FAN {
-        r.partitions.push(Partition {
+        r.spills.partitions.push(Partition {
             newest: None,
             bytes: 0,
             shared: Shared::Empty,
@@ -331,19 +358,18 @@ fn group_of<'a>(s: &Schema, stored: &'a [u8], out: &'a mut [u8; MAX_FIXED]) -> &
     &pair[..s.group_layout().len_of(pair)]
 }
 
-/// Put the resident group ids in `ws.order` by partition, each partition's in table order, and
-/// where each partition's start in `ws.bounds`, and what its pairs share in `ws.shared`; each
-/// id's digit is held after them meanwhile.
-fn order_by_partition(t: &GroupTable, s: &Schema, ws: &mut Workspace, split: Split) {
-    let n = t.len();
-    let (ids, digits) = ws.order[..2 * n].split_at_mut(n);
+/// Put the resident group ids in their order by partition, each partition's in table order: where
+/// each partition's start in it, and what its pairs share. Each id's digit is held after them
+/// meanwhile.
+fn order_by_partition(resident: &mut Resident, s: &Schema, split: Split) -> Segments {
+    let (t, n) = (&resident.table, resident.table.len());
+    let (ids, digits) = resident.order[..2 * n].split_at_mut(n);
     let (mut bounds, mut shared) = ([0; FAN + 1], [Shared::Empty; FAN]);
     for (id, digit) in digits.iter_mut().enumerate() {
         let (d, group) = partition_of(t, s, id, split);
         (*digit, bounds[d + 1]) = (d as u32, bounds[d + 1] + 1);
         shared[d] = shared[d].with(group);
     }
-    ws.shared = shared;
     for p in 0..FAN {
         bounds[p + 1] += bounds[p];
     }
@@ -352,7 +378,11 @@ fn order_by_partition(t: &GroupTable, s: &Schema, ws: &mut Workspace, split: Spl
         ids[at[digit as usize]] = id as u32;
         at[digit as usize] += 1;
     }
-    ws.bounds = bounds;
+    Segments {
+        bounds,
+        starts: [0; FAN],
+        shared,
+    }
 }
 
 /// Group `id`'s digit at `split`, and when it splits by group, the hash of its group part: from
@@ -387,7 +417,7 @@ fn rehashed(s: &Schema, stored: &[u8], by: By) -> (u64, Option<u64>) {
     }
 }
 
-/// The partition of the group at `written` in `ws.order`.
+/// The partition of the group at `written` in the resident groups' order.
 fn partition_at(bounds: &[usize; FAN + 1], written: usize) -> usize {
     bounds.partition_point(|&start| start <= written) - 1
 }
@@ -401,7 +431,7 @@ pub(crate) fn spill(
     then: Then,
     widen: Option<Widen>,
 ) -> Result<(), Error> {
-    let len = r.table.len();
+    let len = r.resident.table.len();
     if written == len {
         // A run the host holds nothing of has nothing to seal.
         match run.memory == run.bytes {
@@ -410,7 +440,7 @@ pub(crate) fn spill(
         }
         return Ok(());
     }
-    let goes = place(r);
+    let goes = place(&r.setup, r.resident.held, &r.spills.blocks);
     if let Place::Ask(extra) = goes {
         let growth = Growth::Blocks;
         issue(
@@ -424,21 +454,24 @@ pub(crate) fn spill(
         );
         return Ok(());
     }
-    let p = partition_at(&r.ws.bounds, written);
-    let at = match written == r.ws.bounds[p] {
+    let p = partition_at(&r.spills.writing.bounds, written);
+    let at = match written == r.spills.writing.bounds[p] {
         true => {
-            r.ws.starts[p] = run.bytes;
+            r.spills.writing.starts[p] = run.bytes;
             let target = r.target.ok_or(NO_TARGET)?;
-            let previous = r.partitions[target.first + p].newest;
-            put_header(&r.config.schema, &mut r.ws, previous)
+            let previous = r.spills.partitions[target.first + p].newest;
+            put_header(&r.setup.config.schema, &mut r.ws, previous)
         }
         false => 0,
     };
-    let (room, columns) = (room(&r.config), r.config.schema.columns().columns());
-    let (s, ws, table) = (&r.config.schema, &mut r.ws, &r.table);
+    let (room, columns) = (
+        room(&r.setup.config),
+        r.setup.config.schema.columns().columns(),
+    );
+    let (s, ws, table) = (&r.setup.config.schema, &mut r.ws, &r.resident.table);
     let widths = &ws.widths[WRITE * columns..][..columns];
     let shape = s.run_shape(widths);
-    let ids = &ws.order[written..ws.bounds[p + 1]];
+    let ids = &r.resident.order[written..r.spills.writing.bounds[p + 1]];
     let (groups, key_bytes) = fitting(table, s, shape, room, ids, &mut ws.record);
     // A block holds a longest group, so every write takes at least one.
     if groups == 0 {
@@ -460,15 +493,16 @@ pub(crate) fn spill(
         let region = run::column_mut(block, shape, widths, groups, c);
         table.states().gather(c, ids, region);
     }
-    let place = run.bytes + at as u64 - ws.starts[p];
+    let place = run.bytes + at as u64 - r.spills.writing.starts[p];
     let filled = at + run::finish(block, place, shape, fill, &mut ws.encoded);
-    let spilled = &mut r.stats.spill.spilled;
+    let spilled = &mut r.meter.stats.spill.spilled;
     spilled.records += groups as u64;
     spilled.bytes += filled as u64;
     match goes {
         Place::Memory => {
             let written = written + groups;
-            let run = keep(r, run, filled)?;
+            let run = keep(&mut r.spills.blocks, run, &r.ws.spill[..filled])?;
+            r.meter.stats.spill.in_memory += filled as u64;
             r.phase = Phase::Spilling {
                 run,
                 written,
@@ -498,12 +532,13 @@ pub(crate) fn sealed(
     then: Then,
     widen: Option<Widen>,
 ) -> Result<(), Error> {
-    r.stats.spill.peak_run_bytes += run.bytes - run.memory;
+    r.meter.stats.spill.peak_run_bytes += run.bytes - run.memory;
     let target = r.target.ok_or(NO_TARGET)?;
-    let (bounds, mut end) = (r.ws.bounds, run.bytes);
+    let writing = &r.spills.writing;
+    let (bounds, mut end) = (&writing.bounds, run.bytes);
     for p in (0..FAN).rev().filter(|&p| bounds[p] < bounds[p + 1]) {
-        let offset = r.ws.starts[p];
-        let partition = &mut r.partitions[target.first + p];
+        let offset = writing.starts[p];
+        let partition = &mut r.spills.partitions[target.first + p];
         partition.newest = Some(Segment {
             run: run.id,
             offset,
@@ -511,17 +546,17 @@ pub(crate) fn sealed(
             memory: run.memory,
         });
         partition.bytes += end - offset;
-        partition.shared = partition.shared.and(r.ws.shared[p]);
+        partition.shared = partition.shared.and(writing.shared[p]);
         end = offset;
     }
-    clear(&mut r.table);
+    clear(&mut r.resident.table);
     // Only the receiving reducer's first spill gives anything back: from it on, a receiving
     // table grows no further than `most_held` (`receiving_room`).
     if let Then::Receive = then {
-        give_back(r)?;
+        give_back(&r.setup, &mut r.resident, &mut r.spills.blocks)?;
     }
     if let Some(w) = widen {
-        refit(r, w)?;
+        refit(&r.setup, &mut r.resident, &mut r.meter, w)?;
     }
     let find = match then {
         Then::Receive => {
@@ -530,7 +565,7 @@ pub(crate) fn sealed(
         }
         Then::Rebuild | Then::Finish => Find::ByKey,
     };
-    r.table.set_find(find);
+    r.resident.table.set_find(find);
     match then {
         Then::Receive => r.phase = Phase::Receiving,
         Then::Rebuild => r.phase = Phase::Rebuilding,
@@ -544,14 +579,14 @@ pub(crate) fn sealed(
 /// none is left, close.
 fn next_partition(r: &mut Reducer) {
     if let Some(target) = r.target.take() {
-        settle_folds(&mut r.partitions[target.first..][..FAN], r.fold);
+        settle_folds(&mut r.spills.partitions[target.first..][..FAN], r.fold);
     }
     r.rebuild = None;
-    while let Some(p) = r.partitions.pop() {
+    while let Some(p) = r.spills.partitions.pop() {
         let Some(segment) = p.newest else {
             continue;
         };
-        r.stats.spill.rebuilt += 1;
+        r.meter.stats.spill.rebuilt += 1;
         r.fold = p.fold;
         r.rebuild = Some(Rebuild {
             shared: p.shared,
@@ -639,10 +674,10 @@ fn fitting(
     (ids.len(), key_bytes)
 }
 
-fn new_run(r: &mut Reducer) -> Run {
-    let id = r.next_run;
-    r.next_run += 1;
-    r.blocks.refused = false;
+fn new_run(spills: &mut Spills) -> Run {
+    let id = spills.runs;
+    spills.runs += 1;
+    spills.blocks.refused = false;
     Run {
         id,
         bytes: 0,
@@ -650,6 +685,6 @@ fn new_run(r: &mut Reducer) -> Run {
     }
 }
 
-/// Words of `ws.order` a group: while spilling, its id and its partition; while folding pairs,
-/// a pair's group and a group's pairs.
+/// Words of the resident groups' order a group: while spilling, its id and its partition; while
+/// folding pairs, a pair's group and a group's pairs.
 pub(crate) const ORDER_WORDS: usize = 2;

@@ -14,7 +14,7 @@
 //!
 //! The crate's `unsafe` is otherwise confined to `zeroed`; here it is libzstd's interface, each
 //! call's conditions stated where it is made.
-#![allow(unsafe_code)]
+#![expect(unsafe_code, reason = "libzstd is C")]
 
 use zstd_sys as sys;
 

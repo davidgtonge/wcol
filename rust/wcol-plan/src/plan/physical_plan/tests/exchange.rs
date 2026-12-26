@@ -1,6 +1,5 @@
 use super::*;
 use wcol_exec::program::types::{KeyOrder, WindowFunction};
-use wcol_exec::tasks::scan::program::RowSend;
 
 #[test]
 fn sort_and_limit_run_after_the_final_aggregate() {
@@ -89,19 +88,6 @@ fn missing_dependencies_are_rejected() {
         ),
         Err(PlaceError::MissingColumn { column: 3, .. })
     ));
-    let dropped = WcolLogicalPlan {
-        filter: vec![compare(1, CmpOp::Eq, 1)],
-        ..scan(vec![0])
-    };
-    assert!(matches!(
-        lower_to_physical(
-            &dropped,
-            &meta,
-            &nodes(1),
-            &PhysicalPlannerConfig::default()
-        ),
-        Err(PlaceError::Unsupported(_))
-    ));
     let sorted_on = |plan: WcolLogicalPlan, target| WcolLogicalPlan {
         sort: vec![SortKey {
             target,
@@ -122,7 +108,7 @@ fn missing_dependencies_are_rejected() {
             &PhysicalPlannerConfig::default(),
         );
         assert!(
-            matches!(lowered, Err(PlaceError::Unsupported(msg)) if msg.contains("sort key")),
+            matches!(lowered, Err(PlaceError::Invariant(msg)) if msg.contains("sort key")),
             "{unsortable:?}"
         );
     }
@@ -130,6 +116,97 @@ fn missing_dependencies_are_rejected() {
         lower_to_physical(&example(), &meta, &[], &PhysicalPlannerConfig::default()),
         Err(PlaceError::EmptyNodes)
     ));
+}
+
+/// Only the SQL planner builds a logical plan, so one that does not hold together is its bug,
+/// not a query WCOL refuses.
+#[test]
+fn a_logical_plan_that_does_not_hold_together_is_the_planners_bug() {
+    use wcol_data::error::{ErrorClass, WcolError};
+    use wcol_exec::program::compute::ColumnExpr;
+    let count = |column| AggExpr {
+        kind: AggKind::CountStar,
+        column,
+        offset: 0,
+    };
+    let kept = |keep| match grouped(vec![0], vec![0], vec![count(None)]) {
+        WcolLogicalPlan {
+            body: Body::Aggregate(aggregate),
+            ..
+        } => Body::Aggregate(Aggregate { keep, ..aggregate }),
+        plan => plan.body,
+    };
+    let rows = |project, windows| Body::Rows { project, windows };
+    let sorted = vec![SortKey {
+        target: SortTarget::Column(1),
+        order: KeyOrder::ASCENDING,
+    }];
+    let computed = vec![Computed {
+        id: 1,
+        expr: ColumnExpr::ByteLength { text: 2 },
+    }];
+    let filter = vec![compare(1, CmpOp::Eq, 1)];
+    let wrong = [
+        (scan(vec![1, 0]), "scan columns are not ascending"),
+        (
+            WcolLogicalPlan {
+                computed,
+                ..scan(vec![0])
+            },
+            "a computed column reads a column not before it",
+        ),
+        (
+            WcolLogicalPlan {
+                filter,
+                ..scan(vec![0])
+            },
+            "a filter on a column the scan does not read",
+        ),
+        (
+            WcolLogicalPlan {
+                body: rows(None, vec![row_number(0, vec![0])]),
+                ..scan(vec![0])
+            },
+            "a window reads a column the scan does not read, or adds one it has",
+        ),
+        (grouped(vec![0], vec![], vec![]), "empty aggregate"),
+        (
+            grouped(vec![0], vec![0], vec![count(Some(0))]),
+            "CountStar takes no column",
+        ),
+        (
+            WcolLogicalPlan {
+                body: kept(Some(0)),
+                ..scan(vec![0])
+            },
+            "a computed value reads no aggregate or key",
+        ),
+        (
+            WcolLogicalPlan {
+                body: rows(Some(vec![1]), Vec::new()),
+                ..scan(vec![0])
+            },
+            "a key, aggregate or projected column is not scanned",
+        ),
+        (
+            WcolLogicalPlan {
+                sort: sorted,
+                ..scan(vec![0])
+            },
+            "sort key is neither a column nor an aggregate of the rows",
+        ),
+    ];
+    let meta = catalog(vec![chunk(0, 0, 0, 10)]);
+    for (plan, text) in wrong {
+        let config = PhysicalPlannerConfig::default();
+        let error = lower_to_physical(&plan, &meta, &nodes(1), &config).unwrap_err();
+        let error = WcolError::from(error);
+        assert_eq!(
+            (error.class(), error.as_str()),
+            (ErrorClass::Bug, text),
+            "{plan:?}"
+        );
+    }
 }
 
 /// A ROW_NUMBER over `partition`, ordered by column 2, as column `column`.
@@ -156,11 +233,7 @@ fn windowed(windows: Vec<Window>, config: &PhysicalPlannerConfig) -> Shape {
         ..scan(vec![0, 1, 2])
     };
     let mut meta = catalog(nearby_groups());
-    meta.leaf_physical = vec![
-        Some(PhysicalType::Int64),
-        Some(PhysicalType::Int64),
-        Some(PhysicalType::Int64),
-    ];
+    meta.leaves = vec![LeafStats::of(PhysicalType::Int64); 3];
     placed(lower_to_physical(&logical, &meta, &nodes(2), config).unwrap()).shape
 }
 
@@ -170,7 +243,7 @@ fn native_fixed() -> PhysicalPlannerConfig {
         cross_slot: CrossSlot::Thread,
         ..PhysicalPlannerConfig::default()
     };
-    config.hash_aggregate.reducers = Some(4);
+    config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
     config
 }
 
@@ -198,7 +271,7 @@ fn windows_with_partition_keys_in_common_exchange_on_them() {
     workers.cross_slot = CrossSlot::DoRpcWcs;
     assert!(gathered(shared.clone(), &workers));
     let mut one = native_fixed();
-    one.hash_aggregate.reducers = Some(1);
+    one.hash_aggregate.reducers = Some(FixedReducers::new(1).unwrap());
     assert!(gathered(shared, &one));
 }
 
@@ -224,29 +297,4 @@ fn window_tasks_scale_with_rows_and_bytes() {
     };
     assert_eq!(window_task_count(16_000_000, 100, &shared), 2);
     assert_eq!(window_task_count(100_000_000, 100, &shared), 16);
-}
-
-/// An aggregate's partitioning keys its partials as `hash_exchange_for` said, and sends rows
-/// by those same columns: its group's, then a COUNT(DISTINCT)'s value.
-#[test]
-fn an_aggregate_s_partitioning_keeps_how_it_routes() {
-    for keys in [HashKeys::Groups, HashKeys::GroupsAndValue(5)] {
-        let partitioning = Partitioning::of_partials(&[2, 0], keys, 4);
-        assert_eq!(partitioning.partial_keys(&[2, 0]), keys);
-        let columns = match keys {
-            HashKeys::Groups => vec![2, 0],
-            HashKeys::GroupsAndValue(value) => vec![2, 0, value],
-        };
-        assert_eq!(
-            partitioning.row_send(),
-            RowSend::Hash {
-                keys: columns,
-                partitions: 4
-            }
-        );
-    }
-    // An ungrouped COUNT(DISTINCT) partitions by its value alone.
-    let value = Partitioning::of_partials(&[], HashKeys::GroupsAndValue(5), 4);
-    assert_eq!(value.keys, vec![5]);
-    assert_eq!(value.partial_keys(&[]), HashKeys::GroupsAndValue(5));
 }

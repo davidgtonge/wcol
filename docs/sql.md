@@ -2,7 +2,7 @@
 
 What WCOL runs and what it refuses. For a gentler start, read [Queries](queries.md) first.
 
-WCOL runs DuckDB's SQL and gives the answer that DuckDB 2.0.1 gives, but for four [differences](queries.md#differences-from-duckdb). It refuses what it cannot run or cannot prove right, with a message that says why. What no list here names is refused too.
+WCOL runs DuckDB's SQL and gives the answer that DuckDB 2.0.1 gives, but for four [differences](queries.md#differences-from-duckdb). It refuses what it cannot run or cannot prove right, with a message that says why. What no list here names is refused too. Text that no SQL is, which DuckDB's parser refuses too, is not refused but invalid (`invalid sql: …`, the [`bad_input` class](job-api.md#errors)): a string, a quoted name or a `/*` comment that never ends, an empty quoted name `""`, a backslash outside a string, and a `CASE` with no `WHEN`.
 
 ## `FROM` and joins
 

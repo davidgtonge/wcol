@@ -14,7 +14,7 @@ use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
 use crate::tasks::scan::program::{Combine, Keep, Rows, ScanOutput};
 use crate::tasks::scan::timings::Timings;
-use crate::transport::spill::{HostAnswer, Room};
+use crate::transport::spill::{Grant, Room};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{emptied_views, mask, OwnedWcolBatch, WcolBatch, WcolColumn};
@@ -157,9 +157,9 @@ impl Output {
     }
 
     /// The host granted the growth it asked for, or refused it, which fails its task.
-    pub(crate) fn grown(&mut self, answer: HostAnswer) -> WcolResult<()> {
+    pub(crate) fn grown(&mut self, grant: Grant) -> WcolResult<()> {
         match self {
-            Output::Rows(rows) => rows.room.answer(answer),
+            Output::Rows(rows) => rows.room.answer(grant),
             Output::Combine(_) => Err("a growth answered with none asked for".into()),
         }
     }

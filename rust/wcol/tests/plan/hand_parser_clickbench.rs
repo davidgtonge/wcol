@@ -76,6 +76,21 @@ fn a_column_the_table_lacks_is_the_requests_and_only_what_wcol_cannot_run_is_uns
             "{unsupported}"
         );
     }
+    // Text no SQL is, as DuckDB's parser says too, is the request's as well.
+    for (sql, why) in [
+        (
+            "SELECT COUNT(*) FROM hits WHERE URL = 'x",
+            "invalid sql: unterminated string literal at 38",
+        ),
+        (
+            "SELECT URL \\ 2 FROM hits",
+            "invalid sql: unexpected character at 11",
+        ),
+    ] {
+        let invalid = plan_sql(sql, &footer).unwrap_err();
+        assert_eq!(invalid.class(), ErrorClass::BadInput, "{sql}");
+        assert_eq!(invalid.as_str(), why, "{sql}");
+    }
 }
 
 /// A pattern or rewrite the scan cannot run as RE2 does is refused with why: its size, a class

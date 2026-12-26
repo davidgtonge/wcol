@@ -390,8 +390,8 @@ fn read_back_scans(
     )?;
     let groups = column_groups(&query.projection, width, SCAN_GROUP_BYTES, |group| {
         let logical = query.read_back(group, ids);
-        scans_whole(&logical, &table, read_back_rows, config).unwrap_or(false)
-    });
+        scans_whole(&logical, &table, read_back_rows, config)
+    })?;
     // The job's scan budget, shared by the column groups: each group spreads its winning row
     // groups over its share, so no scan decodes every row group holding a pick. A scan reads one
     // object, so a group takes at least one for each that holds a pick.
@@ -457,29 +457,31 @@ fn column_groups(
     columns: &[u32],
     width: impl Fn(u32) -> u64,
     budget: u64,
-    mut fits: impl FnMut(&[u32]) -> bool,
-) -> Vec<Vec<u32>> {
+    mut fits: impl FnMut(&[u32]) -> WcolResult<bool>,
+) -> WcolResult<Vec<Vec<u32>>> {
     let mut groups: Vec<Vec<u32>> = Vec::new();
     let mut used = 0u64;
     for &column in columns {
         let bytes = width(column);
-        let join = groups.last().is_some_and(|group| {
-            if used.saturating_add(bytes) > budget {
-                return false;
+        let joined = match groups.last_mut() {
+            Some(group) if used.saturating_add(bytes) <= budget => {
+                group.push(column);
+                let fit = fits(group)?;
+                if !fit {
+                    group.pop();
+                }
+                fit
             }
-            let mut trial = group.clone();
-            trial.push(column);
-            fits(&trial)
-        });
-        if join {
-            groups.last_mut().expect("join").push(column);
+            _ => false,
+        };
+        if joined {
             used += bytes;
         } else {
             groups.push(vec![column]);
             used = bytes;
         }
     }
-    groups
+    Ok(groups)
 }
 
 #[cfg(test)]
@@ -491,13 +493,16 @@ mod tests {
     fn column_groups_fill_the_budget_in_order() {
         let width = |column: u32| [10, 20, 5, 50, 1][column as usize];
         assert_eq!(
-            column_groups(&[0, 1, 2, 3, 4], width, 35, |_| true),
-            vec![vec![0, 1, 2], vec![3], vec![4]]
+            column_groups(&[0, 1, 2, 3, 4], width, 35, |_| Ok(true)),
+            Ok(vec![vec![0, 1, 2], vec![3], vec![4]])
         );
         assert_eq!(
-            column_groups(&[0, 1, 2], width, 35, |group| group.len() < 2),
-            vec![vec![0], vec![1], vec![2]]
+            column_groups(&[0, 1, 2], width, 35, |group| Ok(group.len() < 2)),
+            Ok(vec![vec![0], vec![1], vec![2]])
         );
+        // A group the scanner cannot be sized for fails the read-back, and is no group apart.
+        let failed = column_groups(&[0, 1], width, 35, |_| Err("no such column".into()));
+        assert_eq!(failed.unwrap_err().as_str(), "no such column");
     }
 
     #[test]

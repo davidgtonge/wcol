@@ -34,10 +34,10 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use wcol::alloc_track;
 use wcol::native_job::{json_job, plan, run_job, NativeTable, Out};
-use wcol::run_native::{Executor, Order, Source, Threads};
 use wcol_data::error::{ErrorClass, WcolResult};
+use wcol_host::alloc_track;
+use wcol_host::run_native::{Executor, Order, Source, Threads};
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::PlannerHints;
 use wcol_plan::plan::job_plan::PlanRequest;

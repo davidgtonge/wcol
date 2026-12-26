@@ -14,46 +14,41 @@ use crate::stream::HEADER_BYTES;
 use crate::table::{
     self, clear, retain_counts, retain_ids, upsert, Batch, Consumed, FoldError, GroupTable, Part,
 };
-use crate::{Charge, Error, Group, Io, Phase, Reducer, Workspace};
+use crate::{Charge, Error, Group, Io, Phase, Reducer, Resident, Workspace};
 
 /// Output the table's groups, which are whole: those that never spilled, or a rebuilt
 /// partition's. Pairs fold into their groups first ([`fold`]). Groups go in table order,
 /// straight from the table, those a HAVING drops gone and a rank having cut them first without
 /// sorting them all, or a cut to any to the first it still owes.
 pub(super) fn output_table(r: &mut Reducer) {
-    match r.config.schema.pairs() {
+    match r.setup.config.schema.pairs() {
         true => r.phase = Phase::Folding,
         false => output_groups(r),
     }
 }
 
 fn output_groups(r: &mut Reducer) {
-    r.charge(Charge::Finalize);
-    let ws = &mut r.ws;
-    if let Some(having) = r.config.limit.having {
-        let word = agg::row_words(&r.config.schema.aggs()[..having.aggregate]);
-        retain_counts(&mut r.table, word, having.min..=having.max, &mut ws.order);
+    r.meter.charge(Charge::Finalize);
+    let (config, ws) = (&r.setup.config, &mut r.ws);
+    let Resident { table, order, .. } = &mut r.resident;
+    if let Some(having) = config.limit.having {
+        let word = agg::row_words(&config.schema.aggs()[..having.aggregate]);
+        retain_counts(table, word, having.min..=having.max, order);
     }
     if let Some(owed) = r.owed {
-        let kept = r.table.len().min(owed);
-        if kept < r.table.len() {
-            let first = &mut ws.order[..kept];
+        let kept = table.len().min(owed);
+        if kept < table.len() {
+            let first = &mut order[..kept];
             for (id, slot) in first.iter_mut().enumerate() {
                 *slot = id as u32;
             }
-            retain_ids(&mut r.table, first);
+            retain_ids(table, first);
         }
         r.owed = Some(owed - kept);
     }
-    if let Some(rank) = r.dims.rank {
-        rank::cut_table(
-            &mut r.table,
-            rank.word,
-            r.config.ties(),
-            &mut ws.top,
-            &mut ws.order,
-            &mut ws.held.key,
-        );
+    if let Some(rank) = r.setup.dims.rank {
+        let key = &mut ws.held.key;
+        rank::cut_table(table, rank.word, config.ties(), &mut ws.top, order, key);
     }
     r.phase = Phase::Sending { next: 0 };
 }
@@ -71,16 +66,17 @@ fn output_groups(r: &mut Reducer) {
 /// splitting them, and each partition folds fewer. A partition of one group's pairs, which
 /// fold into `ws.folded`, widens nothing.
 pub(crate) fn fold(r: &mut Reducer) -> Result<(), Error> {
-    r.charge(Charge::Finalize);
-    let grouped = r.config.schema.output().grouped();
+    r.meter.charge(Charge::Finalize);
+    let grouped = r.setup.config.schema.output().grouped();
     let one_group = !grouped || r.fold == Fold::Continues || r.carried.is_some();
     if !one_group {
-        if let Some(w) = table::fold_widen(&r.table, &r.config.schema) {
+        if let Some(w) = table::fold_widen(&r.resident.table, &r.setup.config.schema) {
             return ask_to_widen(r, w);
         }
     }
-    let (s, t, ws) = (&r.config.schema, &mut r.table, &mut r.ws);
-    let groups = table::group_pairs(t, s, &mut ws.order);
+    let (t, order) = (&mut r.resident.table, &mut r.resident.order);
+    let (s, ws) = (&r.setup.config.schema, &mut r.ws);
+    let groups = table::group_pairs(t, s, order);
     if groups == 1 {
         fold_one(s, t, ws, &mut r.carried)?;
         match r.fold {
@@ -95,12 +91,12 @@ pub(crate) fn fold(r: &mut Reducer) -> Result<(), Error> {
     if r.fold == Fold::Continues || r.carried.is_some() {
         return Err(Error::Internal("pairs split by their hash hold two groups"));
     }
-    if table::fold_room(t, s, &mut ws.order, groups, &mut ws.record).is_some() {
+    if table::fold_room(t, s, order, groups, &mut ws.record).is_some() {
         table::reindex(t);
         return ask_to_grow(r, Part::Sketches);
     }
     let staging = (&mut ws.rows[..], &mut ws.ids[..], &mut ws.sink);
-    let order = (&mut ws.order[..], groups);
+    let order = (&mut order[..], groups);
     table::fold_pairs(t, s, order, s.output().packing(), staging).map_err(|error| match error {
         FoldError::Aggregate(error) => Error::Aggregate(error),
         FoldError::NoRoom => Error::Internal("a fold stopped short of the room it checked"),
@@ -168,7 +164,7 @@ fn unfold_carried(r: &mut Reducer) -> Result<(), Error> {
         .carried
         .take()
         .ok_or(Error::Internal("no carried group"))?;
-    clear(&mut r.table);
+    clear(&mut r.resident.table);
     loop {
         let g = &r.ws.folded;
         let batch = Batch {
@@ -178,12 +174,15 @@ fn unfold_carried(r: &mut Reducer) -> Result<(), Error> {
             rows: &g.row,
             sketches: g.sketches.bytes(),
         };
-        table::store_as(&mut r.table, r.config.schema.output().packing());
-        match upsert(&mut r.table, batch, &mut r.ws.ids) {
+        table::store_as(
+            &mut r.resident.table,
+            r.setup.config.schema.output().packing(),
+        );
+        match upsert(&mut r.resident.table, batch, &mut r.ws.ids) {
             Ok(Consumed::All) => return Ok(()),
             Ok(Consumed::Narrow(0, w)) => {
-                table::store_as(&mut r.table, r.config.schema.packing());
-                refit(r, w)?;
+                table::store_as(&mut r.resident.table, r.setup.config.schema.packing());
+                refit(&r.setup, &mut r.resident, &mut r.meter, w)?;
             }
             _ => return Err(Error::Internal("a group does not fit its own table again")),
         }
@@ -193,19 +192,19 @@ fn unfold_carried(r: &mut Reducer) -> Result<(), Error> {
 /// Send the table's groups from `next` as one frame, as many as fit it, read where they lie;
 /// or, every group sent, empty the table for the next partition.
 pub(crate) fn send(r: &mut Reducer, next: usize) -> Result<(), Error> {
-    let end = r.table.len();
+    let end = r.resident.table.len();
     if next == end {
         output_done(r);
         return Ok(());
     }
-    let mut rows = table_rows(&r.table, &r.written_at, &mut r.ws, next..end);
-    let (groups, bytes) = frame::fitting(r.config.written(), r.dims.payload, &mut rows);
+    let mut rows = table_rows(&r.resident.table, &r.setup.written_at, &mut r.ws, next..end);
+    let (groups, bytes) = frame::fitting(r.setup.config.written(), r.setup.dims.payload, &mut rows);
     // An empty frame takes a group's row and sketches at their largest: only a key longer than a
     // frame holds does not fit it.
     if groups == 0 {
         return Err(Error::KeyTooLong);
     }
-    r.charge(Charge::Output);
+    r.meter.charge(Charge::Output);
     issue(
         r,
         Io::Output {
@@ -219,8 +218,8 @@ pub(crate) fn send(r: &mut Reducer, next: usize) -> Result<(), Error> {
 /// The table's groups are output, or carried: empty it, storing keys as the schema does again
 /// where its pairs folded ([`table::store_as`]), for the next partition.
 fn output_done(r: &mut Reducer) {
-    clear(&mut r.table);
-    table::store_as(&mut r.table, r.config.schema.packing());
+    clear(&mut r.resident.table);
+    table::store_as(&mut r.resident.table, r.setup.config.schema.packing());
     match r.owed {
         // A cut to any has output every group it keeps: the partitions left go unread.
         Some(0) => r.phase = Phase::Closing,

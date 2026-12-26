@@ -1,7 +1,9 @@
 use super::*;
 use wcol_data::error::ErrorClass;
 
-/// The request of `body`, or why it is not one: always its sender's to change.
+/// The request of `body`, or why it is not one: its sender's to change, but for a statement the
+/// SQL parser does not read
+/// ([`a_statement_the_parser_does_not_read_is_refused_and_one_no_sql_reads_is_bad_input`]).
 fn parse_job_request(body: &str) -> Result<JobRequest, String> {
     let job = parse_job(body).map_err(|err| {
         assert_eq!(err.class(), ErrorClass::BadInput, "{err}");
@@ -102,6 +104,29 @@ fn a_job_may_name_several_tables() {
     let model = r#""sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT x FROM a""#;
     let err = body(&["a", "b"], model).unwrap_err();
     assert!(err.contains("one source table"), "{err}");
+}
+
+/// One class and wording for SQL the parser stops at, in a job's request as in its planning:
+/// refused where it may be SQL, and the request's where no SQL reads so.
+#[test]
+fn a_statement_the_parser_does_not_read_is_refused_and_one_no_sql_reads_is_bad_input() {
+    let said = |sql: &str| {
+        let body = format!(
+            r#"{{"sources": {{"a": {{"bucket": "in", "key": "a.parquet"}}}}, "sql": "{sql}"}}"#
+        );
+        let error = parse_job(&body).map(|job| job.request).unwrap_err();
+        (error.class(), error.as_str().to_owned())
+    };
+    let refused = "sql is not supported by the planner: unexpected token at 7";
+    assert_eq!(
+        said("CREATE TABLE t AS SELECT x FROM a"),
+        (ErrorClass::Refused, refused.to_owned())
+    );
+    let invalid = "invalid sql: unterminated string literal at 37";
+    assert_eq!(
+        said("CREATE MODEL m OPTIONS (model_type = 'kmeans) AS SELECT x FROM a"),
+        (ErrorClass::BadInput, invalid.to_owned())
+    );
 }
 
 #[test]

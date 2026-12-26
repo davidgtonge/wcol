@@ -21,8 +21,9 @@ pub(super) struct ScannerRoom {
     ///
     /// [`dictionary_copy_bytes`]: crate::tasks::scan::program::scanner::dictionary_copy_bytes
     copy: usize,
-    /// The room asked of the host, and the failure a refusal fails the scan with.
-    pub(super) asked: Option<(Budgets, Error)>,
+    /// The room to grow to once `held` is granted it, and the failure a refusal fails the scan
+    /// with. Whether the host is asked is `held`'s to say.
+    pub(super) wanted: Option<(Budgets, Error)>,
 }
 
 impl ScannerRoom {
@@ -32,7 +33,7 @@ impl ScannerRoom {
             bound,
             held: Room::new(0),
             copy,
-            asked: None,
+            wanted: None,
         };
         room.held = Room::new(room.charge(now));
         room
@@ -62,7 +63,7 @@ impl ScannerRoom {
             false => 0,
         };
         self.held.ask_to_move(self.charge(wanted), moved);
-        self.asked = Some((wanted, error));
+        self.wanted = Some((wanted, error));
         true
     }
 }

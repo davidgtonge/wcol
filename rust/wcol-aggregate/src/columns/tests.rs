@@ -229,7 +229,7 @@ fn a_merge_stops_where_a_column_must_widen_and_resumes_there_once() {
                     let case = format!("seed {seed}, stopped at {}", from + k);
                     let prefix = oracle(groups, &rows[..from + k]);
                     assert_eq!(rows_of(&c, groups), prefix, "{case}");
-                    assert!(c.widened_bytes(w).unwrap() > c.group_bytes(), "{case}");
+                    assert!(c.widened_bytes(w) > c.group_bytes(), "{case}");
                     c.widen(w, groups).unwrap();
                     (from, widened) = (from + k, widened + 1);
                 }

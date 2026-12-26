@@ -1,3 +1,5 @@
+mod events;
+
 use super::*;
 use crate::agg::Agg;
 use crate::grow::{give_back, growth, most, next_size, old_buffer, refused};
@@ -121,9 +123,9 @@ fn a_key_arena_that_cannot_double_grows_to_the_largest_it_can() {
         block_memory: 8 * key_bytes,
         limit: Limit::default(),
     };
-    let r = Reducer::new(config).unwrap();
+    let r = Reducer::new(config).unwrap().common;
     assert_eq!(r.resident.table.capacity(Part::Keys), key_bytes);
-    let grown = growth(&r, Work::Fill { target: None }, Part::Keys).unwrap();
+    let grown = growth(&r, Source::Streams, Part::Keys).unwrap();
     let Some(Grown::Table { part, to }) = grown.map(|growth| growth.of) else {
         panic!("not the table's growth");
     };
@@ -151,7 +153,7 @@ fn a_first_spill_at_the_widest_widths_reopens_the_table_at_its_opening_size() {
         block_memory: 1 << 20,
         limit: Limit::default(),
     };
-    let mut r = Reducer::new(config).unwrap();
+    let mut r = Reducer::new(config).unwrap().common;
     let TableSize {
         groups,
         key_bytes: keys,

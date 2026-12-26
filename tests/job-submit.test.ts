@@ -52,11 +52,25 @@ function bucket(failPut: (key: string) => boolean | Promise<boolean> = () => fal
   };
 }
 
-/**
- * A coordinator whose alarm claims attempt 2 as soon as the job is accepted, so the request's
- * own first attempt has been superseded before it runs.
- */
-function supersededContext(): GraphJobContext {
+/** A coordinator Wasm holder that says whether it holds an instance. */
+function trackedWasm() {
+  const inner = objectWasm(createCoordinatorWasm);
+  let held = false;
+  return {
+    held: () => held,
+    load: () => {
+      held = true;
+      return inner.load();
+    },
+    reset: () => {
+      held = false;
+      inner.reset();
+    },
+  };
+}
+
+/** A job context over in-memory storage; `afterTransaction` sees the rows once each transaction ends. */
+function memoryContext(wasm = objectWasm(createCoordinatorWasm), afterTransaction: (rows: Map<string, unknown>) => void = () => undefined): GraphJobContext {
   const rows = new Map<string, unknown>();
   const store = {
     async get(key: string) {
@@ -70,20 +84,12 @@ function supersededContext(): GraphJobContext {
     },
     async setAlarm() {},
   };
-  const claimByAlarm = () => {
-    for (const [key, value] of rows) {
-      const record = value as GraphJobRecord;
-      if (key === jobKey(record.jobId) && record.executionAttempt === 1) {
-        rows.set(key, { ...record, executionAttempt: 2, state: "running" });
-      }
-    }
-  };
   return {
     env: { OUTPUT: bucket() },
     store,
     async transaction<T>(run: (txn: typeof store) => Promise<T>) {
       const out = await run(store);
-      claimByAlarm();
+      afterTransaction(rows);
       return out;
     },
     async setAlarm() {},
@@ -99,9 +105,24 @@ function supersededContext(): GraphJobContext {
     live: new Map(),
     storing: new Map(),
     liveness: new Map(),
-    wasm: objectWasm(createCoordinatorWasm),
+    wasm,
     settings: jobSettings({}),
   } as unknown as GraphJobContext;
+}
+
+/**
+ * A coordinator whose alarm claims attempt 2 as soon as the job is accepted, so the request's
+ * own first attempt has been superseded before it runs.
+ */
+function supersededContext(): GraphJobContext {
+  return memoryContext(undefined, (rows) => {
+    for (const [key, value] of rows) {
+      const record = value as GraphJobRecord;
+      if (key === jobKey(record.jobId) && record.executionAttempt === 1) {
+        rows.set(key, { ...record, executionAttempt: 2, state: "running" });
+      }
+    }
+  });
 }
 
 /**
@@ -291,6 +312,29 @@ describe("job submission", () => {
       const response = await coordinator({}).fetch(new Request(`http://coordinator${path}`));
       assert.equal(response.status, 404);
       assert.deepEqual(await response.json(), { error: "unknown job", errorClass: "bad_input" });
+    }
+  });
+
+  it("drops the instance it planned on when the request starts no job", async () => {
+    const wasm = trackedWasm();
+    const ctx = memoryContext(wasm);
+    const count = { jobId: "held", sources: { t: { bucket: "output", key: "flat.parquet" } }, sql: "SELECT COUNT(*) FROM t", output: { format: "json" } };
+    const submit = async (body: Record<string, unknown>) => {
+      const parsed = parseJobRequest(JSON.stringify(body), jobLimits({}));
+      assert.equal(parsed.kind, "ok");
+      return parsed.kind === "ok" ? (await submitGraphJob(ctx, parsed.request)).status : 0;
+    };
+    assert.equal(await submit(count), 200);
+    for (const [body, status] of [
+      // The same request again, which its job answers.
+      [count, 200],
+      // The job's id with another request.
+      [{ ...count, maxNodes: 1 }, 409],
+      // A URL source, which this deployment does not read.
+      [{ ...count, sources: { t: { key: "https://example.com/flat.parquet" } } }, 422],
+    ] as const) {
+      assert.equal(await submit(body), status);
+      assert.equal(wasm.held(), false, `after ${status}`);
     }
   });
 

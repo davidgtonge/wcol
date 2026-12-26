@@ -32,7 +32,7 @@ const VISITED_BYTES: usize = 4 * 1024;
 /// the set's bits: a frame holds a union's other branch, itself a state, or a group's old slot,
 /// each pushed at most once a position. A buffer that grows doubles and holds its old one while
 /// it copies, so the backtracker's are counted three times. And its byte plan, if it has one.
-pub const REGEX_BYTES: usize = 2 * PATTERN_BYTES
+pub(crate) const REGEX_BYTES: usize = 2 * PATTERN_BYTES
     + 512 * (PATTERN_BYTES / 16)
     + 3 * (VISITED_BYTES + 8 * VISITED_BYTES * 16)
     + plan_bytes(PATTERN_BYTES / 16);
@@ -161,7 +161,7 @@ impl Regex {
     }
 
     /// Whether `value` has a match: the search stops at the first.
-    pub fn is_match(&mut self, value: &[u8]) -> bool {
+    pub(crate) fn is_match(&mut self, value: &[u8]) -> bool {
         self.search(&Input::new(value).earliest(true), &mut [])
             .is_some()
     }

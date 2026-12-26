@@ -53,7 +53,7 @@ pub fn shared_partition(windows: &[Window]) -> Vec<u32> {
 
 /// Give `rows` a column for each of `windows`, its values over all of them. Under a limit only
 /// the rows it keeps go on, in its window's order.
-pub fn add_windows(rows: &mut GatheredRows, windows: &[Window]) -> WcolResult<()> {
+pub(crate) fn add_windows(rows: &mut GatheredRows, windows: &[Window]) -> WcolResult<()> {
     if rows.is_empty() {
         return Ok(());
     }

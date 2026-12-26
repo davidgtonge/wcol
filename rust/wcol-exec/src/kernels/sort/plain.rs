@@ -256,7 +256,7 @@ pub(crate) fn push_decimal_text(
 /// decimal text (DuckDB's HUGEINT for a SUM), never a rounded float. A sort over rows reads
 /// such text back as integers where its plan names the column
 /// ([`GatheredRows::gather`](super::GatheredRows::gather)), so ORDER BY stays numeric.
-pub fn push_wide_integer_column(
+pub(super) fn push_wide_integer_column(
     batch: &mut OwnedWcolBatch,
     column: u32,
     values: &[i128],

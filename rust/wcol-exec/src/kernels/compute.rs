@@ -34,7 +34,8 @@ use concat::{Concat, DIGITS};
 use fingerprint::Fingerprints;
 use ints::{Held, Ints};
 use number::Number;
-pub use text::{parses, Growth, Regex, RegexError, Replace, REGEX_BYTES};
+pub(crate) use text::REGEX_BYTES;
+pub use text::{parses, Growth, Regex, RegexError, Replace};
 use text::{seen_bytes, Text, TextView};
 
 /// What a scan gives its computed columns: batches of up to `batch_rows` rows, dictionaries
@@ -50,7 +51,7 @@ pub struct Limits {
 const ARC_BYTES: usize = 2 * size_of::<usize>() + size_of::<Vec<u8>>();
 
 /// A scan's computed columns, in the order each may read the ones before it.
-pub struct Computing {
+pub(crate) struct Computing {
     columns: Vec<Column>,
     /// Room for a batch's views with the computed ones, kept across batches.
     room: Vec<WcolColumn<'static>>,
@@ -258,7 +259,7 @@ impl Computing {
     /// Open `computed` over a scan of `catalog` that reads the columns `read` says, in
     /// `limits`: each column it reads must be a read column or a computed column before it,
     /// and each id new.
-    pub fn open(
+    pub(crate) fn open(
         computed: &[Computed],
         catalog: &[CatalogColumn],
         read: impl Fn(u32) -> bool,
@@ -303,7 +304,7 @@ impl Computing {
     /// rows left. A mapped text column holds the most its map writes of its input's rows or
     /// dictionary; a replacement's pattern takes at most [`REGEX_BYTES`] and its table of a
     /// batch's values [`seen_bytes`]. A `||` holds its parts' rows back to back, and a mask.
-    pub fn bytes_for(computed: &[Computed], limits: Limits) -> usize {
+    pub(crate) fn bytes_for(computed: &[Computed], limits: Limits) -> usize {
         let Limits {
             batch_rows,
             dictionary_bytes,
@@ -376,7 +377,11 @@ impl Computing {
     /// Compute every column for `batch`'s rows that `selected` keeps (mask words; all
     /// without). An expression that can fail is checked on those rows alone: others may hold
     /// whatever the scanner left in them.
-    pub fn fill(&mut self, batch: &WcolBatch<'_>, selected: Option<&[u32]>) -> WcolResult<()> {
+    pub(crate) fn fill(
+        &mut self,
+        batch: &WcolBatch<'_>,
+        selected: Option<&[u32]>,
+    ) -> WcolResult<()> {
         let rows = batch.row_count;
         for at in 0..self.columns.len() {
             let (done, rest) = self.columns.split_at_mut(at);
@@ -428,7 +433,7 @@ impl Computing {
     }
 
     /// `f` of `batch` with the computed columns [`Self::fill`] last wrote for it after its own.
-    pub fn with<T>(
+    pub(crate) fn with<T>(
         &mut self,
         batch: &WcolBatch<'_>,
         f: impl FnOnce(&WcolBatch<'_>) -> WcolResult<T>,

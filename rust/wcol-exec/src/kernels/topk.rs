@@ -11,9 +11,7 @@ use std::collections::BinaryHeap;
 
 use wcol_data::error::WcolResult;
 use wcol_data::mask::is_set;
-use wcol_data::{
-    emptied_views, Entry, EntryKind, OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn,
-};
+use wcol_data::{emptied_views, Entry, EntryKind, OwnedWcolBatch, WcolBatch, WcolColumn};
 use wcol_predicate::float_key::float_key;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -40,7 +38,7 @@ pub struct TopKOp {
 
 /// How far offering a batch got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Offered {
+pub(crate) enum Offered {
     /// Every row was offered.
     All,
     /// Row `row` needs `bytes` of room to keep, past what was given: offer the same batch again
@@ -49,7 +47,7 @@ pub enum Offered {
 }
 
 impl TopKOp {
-    pub fn new(keys: Vec<RowSortKey>, n: usize) -> Self {
+    pub(crate) fn new(keys: Vec<RowSortKey>, n: usize) -> Self {
         Self {
             keys,
             n,
@@ -64,7 +62,8 @@ impl TopKOp {
 
     /// The best `n` rows of `batches`, in sort order, with no bound on their room. `n == 0`
     /// is an empty batch with the input schema once any batch has been seen.
-    pub fn take(
+    #[cfg(test)]
+    pub(crate) fn take(
         keys: Vec<RowSortKey>,
         n: usize,
         batches: &[OwnedWcolBatch],
@@ -72,7 +71,7 @@ impl TopKOp {
         let mut op = Self::new(keys, n);
         for batch in batches {
             let mut col_view = Vec::new();
-            let selected = batch.selection_mask().and_then(SelectionMask::words);
+            let selected = batch.selection_mask().and_then(|mask| mask.words());
             op.push_batch(&batch.view_with(&mut col_view), selected, usize::MAX, 0)?;
         }
         op.finish()?
@@ -84,7 +83,7 @@ impl TopKOp {
     /// Offer the rows `selected` selects, mask words of `view`'s rows, or all of them without,
     /// from row `from` on; the rows kept are copied, one at a time, while what they need at
     /// once, the rows and their sorted copy at the end, fits `room` bytes.
-    pub fn push_batch(
+    pub(crate) fn push_batch(
         &mut self,
         view: &WcolBatch<'_>,
         selected: Option<&[u32]>,

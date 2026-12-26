@@ -3164,7 +3164,9 @@ impl std::io::Write for StopsAt<'_> {
 }
 
 /// A stop before any task has run, or while one runs, cancels the run. One that comes as the
-/// last task is freed finds nothing left to stop, and the answer stands.
+/// last task is freed finds nothing left to stop, and the answer stands. The sink's task is the
+/// last to be freed on one worker; on more, one that fed it may still be ending its last pass,
+/// and the stop then cancels the run.
 #[test]
 fn a_stop_cancels_a_run_until_its_last_task_has_finished() {
     use std::sync::atomic::AtomicBool;
@@ -3176,18 +3178,18 @@ fn a_stop_cancels_a_run_until_its_last_task_has_finished() {
     };
     let sources = [Source::Memory(&file)];
     for threads in thread_counts() {
-        for (stopped, flush, cancelled) in [
-            (true, true, true),
-            (false, false, true),
-            (false, true, false),
+        for (stopped, flush, cancels, answers) in [
+            (true, true, true, false),
+            (false, false, true, false),
+            (false, true, threads.workers > 1, true),
         ] {
             let stop = AtomicBool::new(stopped);
             let sink = |_| StopsAt { flush, stop: &stop };
             let ran = run_until_stopped(&exec, &sources, threads, u64::MAX, &stop, sink);
             let case = format!("{threads:?}, stopped: {stopped}, at the flush: {flush}");
             match ran.map(drop) {
-                Err(NativeError::Cancelled) => assert!(cancelled, "{case}"),
-                other => assert!(!cancelled && other.is_ok(), "{case}: {other:?}"),
+                Err(NativeError::Cancelled) => assert!(cancels, "{case}"),
+                other => assert!(answers && other.is_ok(), "{case}: {other:?}"),
             }
         }
     }

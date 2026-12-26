@@ -110,11 +110,12 @@ pub(super) enum Nulls {
 pub(super) type Selects<'a> = Vec<Vec<SelectItem<'a>>>;
 
 /// `parts` fused, the first the one whose groups are read (a join's left side, the outer query),
-/// each kept as its [`Keep`] says: one grouped query of their source, its WHERE what they share,
-/// what those kept where present ask of the keys, and any of their own filters, its HAVING the combination's, and its SELECT list and ORDER BY
-/// the first part's; and each part's SELECT list over its own rows. `None` where they do not
-/// fuse: their sources or keys differ, one has a quantile and one a STDDEV or its like, a part kept where absent has a HAVING that may be NULL or
-/// keeps every group, or a part kept either way has a HAVING.
+/// each kept as its [`Keep`] says: one grouped query of their source, and each part's SELECT list
+/// over its own rows. Its WHERE is what they share, what those kept where present ask of the keys,
+/// and any of their own filters; its HAVING is the combination's, and its SELECT list and ORDER BY
+/// the first part's. `None` where they do not fuse: their sources or keys differ, one has a
+/// quantile and one a STDDEV or its like, a part kept where absent has a HAVING that may be NULL
+/// or keeps every group, or a part kept either way has a HAVING.
 pub(super) fn fuse<'a>(
     parts: Vec<(Branch<'a>, Keep)>,
     nulls: Nulls,

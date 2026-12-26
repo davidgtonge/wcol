@@ -3,9 +3,10 @@
 //! planned. A subquery in an expression, `x [NOT] IN (SELECT ...)` or `(SELECT ...)`, prints
 //! its rows for the host to hand back, and its values then stand in its place as literals
 //! ([`inline`]); one the footer answers runs no graph. A set that may be too large to list is
-//! written as a table, which its reader is joined to if it is, and listed from if not. A CTE or derived table that groups or
-//! cuts its rows writes them as Parquet, which the host keeps for the job's later graphs and
-//! whose footers it hands back; its readers read that table, as they read the job's own.
+//! written as a table, which its reader is joined to if it is, and listed from if not. A CTE or
+//! derived table that groups or cuts its rows writes them as Parquet, which the host keeps for the
+//! job's later graphs and whose footers it hands back; its readers read that table, as they read
+//! the job's own.
 //!
 //! [`inline`]: crate::plan::sql_parser::inline
 

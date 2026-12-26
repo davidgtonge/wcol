@@ -79,6 +79,8 @@ export type InProcessOptions = {
   spill?: (task: RunnableTask) => SpillStore;
   /** The rows a task holds before it spills them (`runStreamPool`'s own bound unless set). */
   rowMemoryBytes?: number;
+  /** How many tasks share the memory each was planned (`runStreamPool`'s `budgetShare`); one unless set. */
+  budgetShare?: number;
   /** One task-to-task pipe's bytes (`TASK_PIPE_BYTES` unless set). */
   taskPipeBytes?: number;
   yieldToEventLoop?: () => Promise<void>;
@@ -246,6 +248,7 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
         inputLatch: latch,
         readAt: options.readAt,
         rowMemoryBytes: options.rowMemoryBytes,
+        budgetShare: options.budgetShare,
         host: { writePort: out.write, closePort: out.closePort, yield: yieldNow, spill: options.spill?.(task) },
         onProgress: (info) => report(task, wasm, info),
       }).then(

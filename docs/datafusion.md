@@ -20,7 +20,7 @@ To a program that has DataFusion already it adds WCOL's own crates and three sma
 
 ```rust
 use wcol::query::{Limits, Table, Tables};
-use wcol::run_native::Threads;
+use wcol::Threads;
 use wcol_datafusion::WcolTable;
 
 let hits = Table {

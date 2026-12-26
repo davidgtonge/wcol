@@ -21,7 +21,7 @@ use datafusion_physical_plan::ExecutionPlan;
 use futures::{StreamExt, TryStreamExt};
 use wcol::arrow_c::ArrowTable;
 use wcol::query::{Limits, Query, Tables};
-use wcol::run_native::Threads;
+use wcol::Threads;
 use wcol_data::error::WcolError;
 
 /// The answer of a WCOL query as a table. It is worked out anew by each scan, which asks WCOL for

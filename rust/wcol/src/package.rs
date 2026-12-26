@@ -12,8 +12,8 @@ use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
 use crate::native_job::default_scans;
 use crate::query::{Limits, Query, Table, Tables};
-use crate::run_native::Threads;
-use crate::usable_memory::usable_memory;
+use wcol_host::run_native::Threads;
+use wcol_host::usable_memory::usable_memory;
 
 /// What a package's error calls `class`.
 pub fn code(class: ErrorClass) -> &'static str {

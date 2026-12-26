@@ -2467,6 +2467,7 @@ dependencies = [
  "simdutf8",
  "wcol-data",
  "wcol-exec",
+ "wcol-host",
  "wcol-parquet",
  "wcol-plan",
 ]
@@ -2526,6 +2527,16 @@ dependencies = [
  "wcol-data",
  "wcol-parquet",
  "wcol-predicate",
+]
+
+[[package]]
+name = "wcol-host"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "wcol-data",
+ "wcol-exec",
+ "wcol-plan",
 ]
 
 [[package]]

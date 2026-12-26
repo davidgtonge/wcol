@@ -8,17 +8,19 @@
 //! or duplicate completion is ignored.
 //!
 //! Every piece of state has one owner, [`Reducer`]:
-//! - `streams`: input, lent. A stream's read cursor is its only progress; a frame
+//! - `input`: the streams, lent. A stream's read cursor is its only progress; a frame
 //!   stays in its stream, and a lent buffer holding it stays lent, until every row of it has
 //!   been applied.
 //! - `frame`: the one frame being applied, and `next`, the first row of it not yet applied.
 //!   Nothing else tracks input progress. The frame is checked whole when it is taken, then
 //!   copied a slice of rows at a time into `ws.key_offsets`/`ws.rows`, whose keys and sketches
 //!   stay in the frame; which slice is held there is a cache, re-derivable from the frame.
-//! - `table`: resident groups. `partitions`: the groups spilled and not yet output, by
-//!   partition, each its newest segment, whose header links the one before ([`spill`]).
-//!   `rebuild`: the partition being read back, and where.
+//! - `resident`: the table of groups, and the bytes it may take. `spills`: the groups spilled
+//!   and not yet output, by partition, each its newest segment, whose header links the one
+//!   before ([`spill`]). `rebuild`: the partition being read back, and where.
 //! - `phase`: what the reducer is doing. `pending`: the one operation it waits for.
+//! - `setup`: what is fixed at open. `ws`: buffers a step fills before it reads them, but for
+//!   what a pending operation or a fold's `ws.folded` holds. `meter`: what is counted and timed.
 //!
 //! [`Reducer::bytes_for`] is the most a reducer holds, but for a carry of [`MAX_FRAME`] a stream
 //! allocates the first time a lent buffer cuts a frame. What it spilled is in it: a partition is
@@ -82,8 +84,8 @@ use core::ops::Range;
 use agg::AggError;
 use arena::Arena;
 use budget::{bytes, dims, floor_held, growth_bytes, held_key, written_at};
-use charge::Tick;
-pub(crate) use charge::{tick, Charge};
+pub(crate) use charge::Charge;
+use charge::Meter;
 use checked::{filled, lengthen, mul, regrow, vec_with};
 use columns::Widen;
 pub use columns::Widths;
@@ -256,32 +258,16 @@ fn oom<E>(_: E) -> Error {
     Error::OutOfMemory
 }
 
+/// Everything a reducer holds between steps, a field for each owner.
 pub struct Reducer {
-    config: Config,
-    dims: Dims,
-    streams: Box<[StreamState]>,
-    /// The stream whose frames are looked for first, so every stream gets a turn.
-    next_stream: usize,
+    setup: Setup,
+    input: Input,
     frame: Option<PendingFrame>,
-    /// Filter-passed rows of every fully applied frame. Sent in the first output frame.
-    passed_rows: u64,
-    table: GroupTable,
-    /// Bytes the table and `ws.order` may hold: the floor's, the table at its opening size with
-    /// every column at its widest, and the extra bytes of every growth, granted by the host or,
-    /// in a rebuild, moved from the blocks' grant; less what the first spill gave the blocks
-    /// ([`give_back`]).
-    ///
-    /// [`give_back`]: grow::give_back
-    held: usize,
-    /// Spilled blocks kept in memory.
-    blocks: spill::Blocks,
     /// How the receiving table's filling takes rows: by key, or appended once fillings combine
     /// almost nothing ([`bypass`]).
     intake: bypass::Intake,
-    next_run: u64,
-    /// Partitions spilled and not yet output, the next to rebuild last: allocated at its most at
-    /// the first spill ([`spill::most_partitions`]).
-    partitions: Vec<spill::Partition>,
+    resident: Resident,
+    spills: spill::Spills,
     /// The partitions the spills of the receiving reducer, or of the partition being rebuilt,
     /// write, once the first of them created them.
     target: Option<spill::Target>,
@@ -298,19 +284,47 @@ pub struct Reducer {
     pending: Option<(Op, Io)>,
     next_op: u64,
     ws: Workspace,
+    meter: Meter,
+}
+
+/// What is fixed once a reducer opens.
+struct Setup {
+    config: Config,
+    dims: Dims,
     /// Each of the output's aggregates' first word in a row of [`Config::written`].
     written_at: Box<[usize]>,
-    stats: ReduceStats,
-    clock: Tick,
-    step_at: Tick,
-    bucket: Charge,
+}
+
+/// The input streams, which the host lends buffers to whatever the reducer is doing.
+struct Input {
+    streams: Box<[StreamState]>,
+    /// The stream whose frames are looked for first, so every stream gets a turn.
+    next: usize,
+    /// Filter-passed rows of every fully applied frame. Sent in the first output frame.
+    passed_rows: u64,
+}
+
+/// The resident groups, and the bytes they may take.
+struct Resident {
+    table: GroupTable,
+    /// Resident group ids, [`spill::ORDER_WORDS`] words a group the table has room for: by
+    /// partition while spilling, and each pair's group, then each group's sizes, while pairs
+    /// fold ([`table::group_pairs`]).
+    order: Box<[u32]>,
+    /// Bytes the table and `order` may hold: the floor's, the table at its opening size with
+    /// every column at its widest, and the extra bytes of every growth, granted by the host or,
+    /// in a rebuild, moved from the blocks' grant; less what the first spill gave the blocks
+    /// ([`give_back`]).
+    ///
+    /// [`give_back`]: grow::give_back
+    held: usize,
 }
 
 /// Sizes derived once from the config.
 #[derive(Clone, Copy)]
 struct Dims {
     row_words: usize,
-    /// The most bytes the table and `ws.order` hold (`budget::most_held`).
+    /// The most bytes the table and its order hold (`budget::most_held`).
     most_held: usize,
     /// The longest key.
     max_key: usize,
@@ -364,7 +378,7 @@ struct Run {
 #[derive(Clone, Copy)]
 enum Phase {
     Receiving,
-    /// Writing the resident groups, by partition in `ws.order`, as `run`; `written` are
+    /// Writing the resident groups, by partition in their order, as `run`; `written` are
     /// committed.
     Spilling {
         run: Run,
@@ -505,15 +519,6 @@ struct Workspace {
     /// [`upsert`]: table::upsert
     ids: Box<[u32]>,
     sink: Arena,
-    /// Resident group ids, [`spill::ORDER_WORDS`] words a group: by partition while spilling,
-    /// and each pair's group, then each group's sizes, while pairs fold
-    /// ([`table::group_pairs`]).
-    order: Box<[u32]>,
-    /// Where each partition's groups start in `order` while spilling, its segment in the run
-    /// being written, and the group its pairs share.
-    bounds: [usize; spill::FAN + 1],
-    starts: [u64; spill::FAN],
-    shared: [spill::Shared; spill::FAN],
     /// One spill write: a block, after its segment's header for a segment's first. Empty until
     /// the first spill.
     spill: Box<[u8]>,
@@ -556,17 +561,17 @@ impl Reducer {
         }
         let states = (s.columns(), Widths::Narrowest);
         let opening = opening(&config, s);
-        let table = GroupTable::new(opening, states, s.packing())?;
+        let resident = Resident {
+            table: GroupTable::new(opening, states, s.packing())?,
+            order: filled(mul(opening.groups, spill::ORDER_WORDS)?, 0)?,
+            held: floor_held(&config)?,
+        };
         let ws = Workspace {
             key_offsets: filled(dims.frame_rows + 1, 0)?,
             hashes: filled(dims.frame_rows, 0)?,
             rows: filled(mul(dims.frame_rows, rw)?, 0)?,
             ids: filled(dims.frame_rows, 0)?,
             sink: Arena::new(dims.sink_sketches)?,
-            order: filled(mul(opening.groups, spill::ORDER_WORDS)?, 0)?,
-            bounds: [0; spill::FAN + 1],
-            starts: [0; spill::FAN],
-            shared: [spill::Shared::Empty; spill::FAN],
             spill: Box::default(),
             encoded: Box::default(),
             decoded: Box::default(),
@@ -580,17 +585,15 @@ impl Reducer {
             top: filled(dims.rank.map_or(0, |rank| rank.keep), 0)?,
         };
         Ok(Self {
-            dims,
-            streams: streams.into_boxed_slice(),
-            next_stream: 0,
+            input: Input {
+                streams: streams.into_boxed_slice(),
+                next: 0,
+                passed_rows: 0,
+            },
             frame: None,
-            passed_rows: 0,
-            table,
-            held: floor_held(&config)?,
-            blocks: spill::Blocks::default(),
             intake: bypass::Intake::FIRST,
-            next_run: 0,
-            partitions: Vec::new(),
+            resident,
+            spills: spill::Spills::default(),
             target: None,
             rebuild: None,
             fold: spill::Fold::Ends,
@@ -601,29 +604,29 @@ impl Reducer {
             pending: None,
             next_op: 0,
             ws,
-            written_at: written_at(&config)?,
-            stats: ReduceStats::default(),
-            clock: tick(),
-            step_at: tick(),
-            bucket: Charge::Apply,
-            config,
+            meter: Meter::new(),
+            setup: Setup {
+                dims,
+                written_at: written_at(&config)?,
+                config,
+            },
         })
     }
 
     pub fn stats(&self) -> ReduceStats {
         let mut table = self.table_memory();
         table.order = table::Bytes {
-            allocated: 4 * self.ws.order.len() as u64,
+            allocated: 4 * self.resident.order.len() as u64,
             live: 4 * spill::ORDER_WORDS as u64 * table.groups,
         };
         ReduceStats {
             table,
-            ..self.stats
+            ..self.meter.stats
         }
     }
 
     fn table_memory(&self) -> table::TableMemory {
-        table::memory(&self.table, self.config.schema.key_fixed())
+        table::memory(&self.resident.table, self.setup.config.schema.key_fixed())
     }
 
     /// The bytes of the pending [`Action::Write`], where they lie in the spill block, or none:

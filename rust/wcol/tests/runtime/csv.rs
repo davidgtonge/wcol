@@ -10,7 +10,7 @@ use std::process::Command;
 
 use jobs::{fixture_path, staged_tables_answer, table_answer, FileRun, FILE_BUDGET};
 use temp::TempPath;
-use wcol::run_native::Threads;
+use wcol_host::run_native::Threads;
 
 /// The answer to `sql` over a file `t.csv` of `text`, or why there is none: by three scans that
 /// share its splits.

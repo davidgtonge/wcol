@@ -55,8 +55,7 @@ impl Claims {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wcol_plan::plan::execution_graph::{row_root_program, TaskProgram, TaskWork};
-    use wcol_plan::plan::SlotId;
+    use wcol_plan::plan::execution_graph::{row_root_program, SlotId, TaskProgram, TaskWork};
 
     fn scan(id: u32, source: u16, own_units: &[u32]) -> ExecutionTask {
         ExecutionTask {

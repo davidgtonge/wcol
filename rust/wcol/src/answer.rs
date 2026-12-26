@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
-use crate::alloc_track;
 use crate::query::{Batch, Column, Query};
-use crate::run_native::Threads;
+use wcol_host::alloc_track;
+use wcol_host::run_native::Threads;
 
 /// What is said of a query that panicked, in place of the query's own error.
 pub const PANICKED: &str = "a panic, whose message is on stderr";

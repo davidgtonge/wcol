@@ -21,7 +21,7 @@ use datafusion_common::DataFusionError;
 use datafusion_expr::{col, lit};
 use futures::StreamExt;
 use wcol::query::{Limits, Table, Tables};
-use wcol::run_native::Threads;
+use wcol::Threads;
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_datafusion::{arrow_table, WcolTable};
 

@@ -170,6 +170,29 @@ async function postCommit(table: CatalogTable, body: string): Promise<Sent> {
   throw error;
 }
 
+/** What the append of `added` under `append`'s snapshot id added to the table. */
+const appendedBy = (append: IcebergAppend, added: NonNullable<Staged["added"]>): Appended => ({
+  snapshotId: append.snapshotId,
+  files: added.files,
+  rows: added.records,
+  bytes: added.bytes,
+});
+
+const NOTHING: Appended = { files: 0, rows: 0, bytes: 0 };
+
+/**
+ * What `attempt`'s append added, if it is made: the table has the job's snapshot, or the result
+ * had no rows to commit. Reads only.
+ */
+export async function committedAppend(ctx: GraphJobContext, jobId: string, attempt: number, append: IcebergAppend): Promise<Appended | undefined> {
+  const { added } = JSON.parse(await readStaged(ctx, jobId, attempt)) as Staged;
+  if (!added) return NOTHING;
+  const table = await catalogTable(ctx.env, append.name);
+  const step = { op: "head", target: append.target, snapshotId: append.snapshotId };
+  const { answer: head } = icebergAppendStep<{ committed: boolean }>(await ctx.wasm.load(), step, [await table.load()]);
+  return head.committed ? appendedBy(append, added) : undefined;
+}
+
 /**
  * Commit what `attempt` staged, unless the table already has the job's snapshot. Idempotent.
  * A retryable failure may leave the snapshot in the table: trying again finds it there.
@@ -182,8 +205,8 @@ export async function commitAppend(
   staged = undefined as string | undefined,
 ): Promise<Appended> {
   const { added } = JSON.parse(staged ?? (await readStaged(ctx, jobId, attempt))) as Staged;
-  if (!added) return { files: 0, rows: 0, bytes: 0 };
-  const appended = { snapshotId: append.snapshotId, files: added.files, rows: added.records, bytes: added.bytes };
+  if (!added) return NOTHING;
+  const appended = appendedBy(append, added);
   const step = { target: append.target, snapshotId: append.snapshotId };
   try {
     const table = await catalogTable(ctx.env, append.name);

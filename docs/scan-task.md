@@ -156,7 +156,7 @@ Checked in `wcol-phase6`:
      scanner v2 test checks it.
    - The removed tests (`scanner_v2_source.rs` and the v2 cases in `finalize_job.rs` and
      `plan_execution_equivalence.rs`, and the export test in `job_plan.rs`) were kept to be
-     rebuilt on the scan task: step 2 of [crate-layout.md](crate-layout.md) ported them.
+     rebuilt on the scan task: step 2 of [the crate migration](diary/records/crate-layout-migration.md) ported them.
 
 ## Steps
 
@@ -225,7 +225,7 @@ Each step ends with fmt, clippy, tests, deliberate breaks, and a review against 
   - `open(program)` refuses outputs of later steps with `ScanTaskError::NotBuilt`.
   - `step() -> Action`, where `Action` is `Read`, `Write { port }`, `Progress`, `Wait` or
     `Finished`.
-  - `complete_read`, `cancel_read` and `write(port, slot)`.
+  - `complete_read` and `write(port, slot)`.
   - A compile-time check that the task is `Send`.
 - **Changed from decision 1:**
   - No `Event` enum: a read's bytes go in through `complete_read`, between steps, as the
@@ -1186,8 +1186,8 @@ sum overflows.
 ## Open questions
 
 - **Read cancellation:** the stream pool has no cancel export. A claim or read the host gives
-  up on cannot reach the task, as is true for `Driver::Graph` today. `ReadFailed` is there for
-  when it can.
+  up on cannot reach the task, as is true for `Driver::Graph` today, and the task has no
+  cancel call: such a host fails the job.
 - **Carried over from step 4:** the node Wasm is over its ceiling until cut-over, and S9 fails
   at run time on the 500k subset with one node. Measured 2026-12-06 (default build):
   1,373,734 / 494,683 gzipped before step 5, then 1,540,638 / 557,152 once `8d14f02` linked

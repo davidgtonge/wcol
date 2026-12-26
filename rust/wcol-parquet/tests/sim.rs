@@ -11,11 +11,11 @@
 //!   ends in rows or an error, never a panic or a hang.
 //! - Settings that cannot work, unsupported columns, and row groups given wrongly are errors.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod oracle;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod rows;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod support;
 
 use std::path::{Path, PathBuf};
@@ -87,7 +87,7 @@ fn scan(
 }
 
 /// [`scan`], the scanner evaluating `fusion`'s predicates: what it counted.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each is one thing a test varies")]
 fn scan_fused(
     bytes: &[u8],
     footer: Footer,
@@ -106,7 +106,7 @@ fn scan_fused(
 }
 
 /// [`scan_fused`], each batch's `to` giving the scanner a bound ([`Scanner::bound`]) or not.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each is one thing a test varies")]
 fn scan_bounded(
     bytes: &[u8],
     footer: Footer,

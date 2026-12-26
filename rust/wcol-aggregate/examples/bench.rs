@@ -12,7 +12,7 @@
 
 #[path = "common/host.rs"]
 mod host;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 #[path = "../tests/common/partials.rs"]
 mod partials;
 

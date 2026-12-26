@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![warn(clippy::unwrap_used)]
 //! Typed predicates, packed selection masks, and batch filter evaluation.
 //!
 //! The planner writes [`Predicate`]s and task programs carry them; callers describe their

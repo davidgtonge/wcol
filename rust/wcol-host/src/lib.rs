@@ -3,8 +3,9 @@
 //! (`usable_memory`), and what a run is measured with: the allocator probe (`alloc_track`) and
 //! the OS's count of the process's use (`usage`, Unix only).
 
+#![warn(clippy::unwrap_used)]
 #![deny(unused, dead_code)]
-// `unsafe` is for the OS and the allocator, each use allowed where it is; tests may use it.
+// `unsafe` is for the OS and the allocator, each use expected where it is; tests may use it.
 #![cfg_attr(not(test), deny(unsafe_code))]
 
 pub mod alloc_track;

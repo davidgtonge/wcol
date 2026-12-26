@@ -7,12 +7,7 @@
 #![deny(unused, dead_code)]
 // Only `ffi` holds `unsafe`; tests also fill and read a session's slots as a host does.
 #![cfg_attr(not(test), deny(unsafe_code))]
-// Until the workspace's lint table asks for these of every crate.
-#![warn(
-    clippy::unwrap_used,
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason
-)]
+#![warn(clippy::unwrap_used)]
 
 pub mod ffi;
 pub mod kernels;

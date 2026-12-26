@@ -82,7 +82,7 @@ const STEP_WORK: u32 = 100;
 /// A task in an executor's table. The table is allocated once and its slots are replaced in
 /// place, so a slot as large as its largest variant costs nothing per move, where boxing one
 /// would allocate per task.
-#[allow(clippy::large_enum_variant)]
+#[expect(clippy::large_enum_variant, reason = "boxing would allocate per task")]
 pub(super) enum Slot<W> {
     /// Not run yet: its session opens where it first runs.
     Unopened(Unopened<W>),

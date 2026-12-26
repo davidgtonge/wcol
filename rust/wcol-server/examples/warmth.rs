@@ -15,12 +15,13 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 use wcol::file_at::temp_file;
-use wcol::native_job::remote_scans;
 use wcol_plan::plan::job::IcebergName;
 use wcol_remote::s3::{Config, Credentials, S3};
 use wcol_server::blocks::Blocks;
 use wcol_server::catalog::{self, Catalog, Rest};
-use wcol_server::lake::{Lake, Limits, Table, S3_REQUESTS};
+use wcol_server::engine::{Engine, Limits};
+use wcol_server::lake::{Lake, S3_REQUESTS};
+use wcol_server::tables::Table;
 
 const WORKERS: usize = 4;
 const MEMORY: u64 = 4 << 30;
@@ -38,22 +39,23 @@ fn main() {
         let mut answers = Vec::new();
         let (mut resident, mut cold_mib) = (0, 0.0);
         for _ in 0..runs {
-            let (lake, _) = open(address);
-            let mut run = |lake: &Lake, at: usize| {
+            let (engine, _) = open(address);
+            let mut run = |engine: &Engine, at: usize| {
                 let started = Instant::now();
-                answers.push(ask(lake, sql));
+                answers.push(ask(engine, sql));
                 times[at].push(started.elapsed().as_secs_f64() * 1000.0);
             };
-            run(&lake, 0);
-            cold_mib = lake.s3.usage().bytes as f64 / f64::from(1 << 20);
+            run(&engine, 0);
+            cold_mib = engine.lake.as_ref().expect("its lake").s3.usage().bytes as f64
+                / f64::from(1 << 20);
 
-            let (lake, file) = open(address);
+            let (engine, file) = open(address);
             // What it reads is in the metadata and footers.
-            ask(&lake, "SELECT COUNT(*) FROM hits");
-            run(&lake, 1);
+            ask(&engine, "SELECT COUNT(*) FROM hits");
+            run(&engine, 1);
             resident += evict(&file).expect("evict the cache's file");
-            run(&lake, 2);
-            run(&lake, 3);
+            run(&engine, 2);
+            run(&engine, 3);
         }
         let same = answers.iter().all(|answer| *answer == answers[0]);
         let [cold, new, ssd, ram] = times.map(median);
@@ -70,24 +72,24 @@ fn median(mut times: Vec<f64>) -> f64 {
     times[times.len() / 2]
 }
 
-fn ask(lake: &Lake, sql: &str) -> Value {
-    let hits = Table {
+fn ask(engine: &Engine, sql: &str) -> Value {
+    let hits = Table::Iceberg {
         name: "hits".into(),
-        iceberg: IcebergName {
+        of: IcebergName {
             catalog: String::new(),
             namespace: vec!["db".into()],
             table: "hits".into(),
         },
     };
     let limits = Limits {
-        scans: remote_scans(WORKERS, MEMORY),
+        workers: WORKERS,
         memory: MEMORY,
         row_cap: 0,
         ahead: CACHE / 2,
         time: None,
     };
-    let answer = (lake.locate(&hits))
-        .and_then(|hits| lake.plan(&[hits], sql.into(), limits))
+    let answer = (engine.locate(&hits, None))
+        .and_then(|hits| engine.plan(&[hits], sql.into(), limits))
         .and_then(|planned| planned.run(WORKERS, &AtomicBool::new(false)))
         .expect(sql);
     let mut answer: Value = serde_json::from_str(&answer.json).expect("JSON");
@@ -95,7 +97,7 @@ fn ask(lake: &Lake, sql: &str) -> Value {
 }
 
 /// A lake that has kept nothing, and the file of its blocks.
-fn open(address: &str) -> (Lake, File) {
+fn open(address: &str) -> (Engine, File) {
     let file = temp_file().expect("a file for the cache");
     let blocks = Blocks::new(file.try_clone().expect("its handle"), CACHE).expect("a cache");
     let catalog = Catalog::Rest(Rest::new(catalog::Config {
@@ -116,10 +118,8 @@ fn open(address: &str) -> (Lake, File) {
             .into(),
         ),
     };
-    (
-        Lake::new(catalog, S3::new(config, S3_REQUESTS), blocks),
-        file,
-    )
+    let lake = Lake::new(catalog, S3::new(config, S3_REQUESTS), blocks);
+    (Engine { lake: Some(lake) }, file)
 }
 
 /// Write `file` to disk and drop it from the page cache; the pages still there.

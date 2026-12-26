@@ -15,7 +15,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedData, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::json::check_time_of_day;
-use wcol_plan::plan::job::{check_table_names, Job, PlannerHints};
+use wcol_plan::plan::job::{check_table_names, Job, NamedObject, PlannerHints};
 use wcol_plan::plan::job_plan::{answer_types, plan_rows, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 
@@ -152,7 +152,7 @@ impl Tables {
 
     /// Refuse what was read of files that were written to while they were open. Each read of one
     /// that is elsewhere has said so itself.
-    fn check_unwritten(&self) -> WcolResult<()> {
+    pub fn check_unwritten(&self) -> WcolResult<()> {
         self.files.iter().try_for_each(|open| match &open.from {
             Place::Here {
                 path,
@@ -194,6 +194,24 @@ impl Tables {
         }
     }
 
+    /// What planning reads of each file, table by table.
+    pub fn files(&self) -> impl Iterator<Item = &TableFile> {
+        self.files.iter().map(|open| &open.read)
+    }
+
+    /// The files as a run's sources, table by table.
+    pub fn sources(&self) -> impl Iterator<Item = Source<'_>> {
+        self.files.iter().map(|open| match &open.from {
+            Place::Here { file, .. } => Source::File(file),
+            Place::Elsewhere(file) => Source::Remote(&**file),
+        })
+    }
+
+    /// The tables as a job names them.
+    pub fn named_objects(&self) -> impl Iterator<Item = NamedObject> + '_ {
+        self.named().into_iter().map(|table| table.source())
+    }
+
     fn named(&self) -> Vec<NativeTable<'_>> {
         let tables = self.tables.iter().map(|table| NativeTable {
             name: &table.name,
@@ -220,9 +238,7 @@ impl Query {
             max_nodes: self.limits.scans,
             batch_rows,
             job,
-            files: (self.tables.files.iter())
-                .map(|open| open.read.clone())
-                .collect(),
+            files: self.tables.files().cloned().collect(),
             iceberg: Vec::new(),
             append: None,
             min_bytes_per_node: None,
@@ -231,10 +247,7 @@ impl Query {
     }
 
     fn sources(&self) -> impl Iterator<Item = Source<'_>> {
-        self.tables.files.iter().map(|open| match &open.from {
-            Place::Here { file, .. } => Source::File(file),
-            Place::Elsewhere(file) => Source::Remote(&**file),
-        })
+        self.tables.sources()
     }
 
     /// Run it on `executor`: the answer as JSON, of at most `row_cap` rows (0: all of them).

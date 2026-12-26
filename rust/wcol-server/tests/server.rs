@@ -19,20 +19,19 @@ use wcol_plan::plan::job::Dialect;
 use wcol_remote::s3::{Config, Credentials};
 use wcol_server::athena::Athena;
 use wcol_server::aws::Api;
-use wcol_server::lake::Limits;
+use wcol_server::engine::Limits;
 use wcol_server::server::{Server, Settings, Tables};
 
 const SETTINGS: Settings = Settings {
     dialect: Dialect::DuckDb,
     at_once: 2,
     limits: Limits {
-        scans: 2,
+        workers: 2,
         memory: 1 << 30,
         row_cap: 0,
         ahead: 32 << 20,
         time: Some(Duration::from_secs(20)),
     },
-    workers: 2,
     heavy: 1 << 30,
     wait: Duration::from_secs(20),
     hold: Duration::from_secs(2),

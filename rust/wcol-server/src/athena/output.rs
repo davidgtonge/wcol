@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_remote::s3::{Headers, Object};
 
-use crate::athena::Athena;
+use super::Athena;
 
 /// How long a workgroup's settings are used before they are asked for again.
 const FRESH: Duration = Duration::from_secs(60);

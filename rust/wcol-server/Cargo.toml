@@ -3,7 +3,7 @@ name = "wcol-server"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "SQL over Iceberg tables in S3, on the native host"
+description = "SQL over HTTP, of files and of Iceberg tables in S3, on the native host"
 publish = false
 
 [lints]

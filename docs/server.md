@@ -1,0 +1,88 @@
+# The query server
+
+`wcol-server` answers SQL over HTTP. It reads Parquet and CSV files on its own machine, and Iceberg tables in S3 or storage that speaks its protocol. A query may join both.
+
+The [`wcol` command](command.md) opens its files anew for each query. The server keeps them open, with what it has read of their footers. On ClickBench's 100M rows on a laptop, five short queries took 8 to 15 ms less each than the command took.
+
+It is new, and in no release yet. Build it from the repository:
+
+```sh
+cd rust && cargo build --release -p wcol-server
+```
+
+## Files
+
+```sh
+wcol-server --source hits=hits.parquet --source names=names.csv
+curl localhost:8080/query -d 'SELECT COUNT(*) FROM hits'
+```
+
+`--source NAME=FILE,...` names a table and its files, as the command's does: Parquet files of one schema, or one CSV file. `--types COLUMN=TYPE,...` after it types that table's columns. Files at a URL or in S3 are refused here for now: the command reads those.
+
+The server looks at each file every 5 s. One that was replaced is opened anew, and queries that are running finish on the old one. Replace a file by a rename. If it is written over in place, queries of it fail with status 503 until the server has looked again.
+
+## Iceberg tables
+
+```sh
+WCOL_CATALOG_URI=https://catalog.example WCOL_CATALOG_TOKEN=... wcol-server --table orders=sales.orders
+```
+
+`--table NAME=NAMESPACE.TABLE` names a table of an Iceberg REST catalog. `WCOL_CATALOG_WAREHOUSE` gives its warehouse, if it needs one. S3 and its credentials are found [as the AWS tools find them](athena.md#its-role).
+
+The catalog is asked every 5 s for each table's current version. The server keeps the tables' metadata and footers in memory, and blocks of their files on local disk. It keeps no answers.
+
+## Asking
+
+| Request | |
+|---|---|
+| `POST /query` | The body is the SQL. The answer is the JSON that the command prints |
+| `GET /health` | `ok` once queries are answered |
+| `GET /status` | How long ago each table was looked at, and how many queries wait |
+
+Status 503 means to ask again: the server is full, or a table could not be read just then. `server-timing` in an answer's headers says where its time went.
+
+**There is no authentication**, and anyone who can reach the server can read its tables. It listens to its own machine alone unless `--listen` says otherwise.
+
+With a query as its last argument, the server answers that one and ends.
+
+## Settings
+
+Each can be a flag, or be set in the environment. A flag goes first.
+
+| Flag | Variable | If not given | |
+|---|---|---|---|
+| `--listen` | `WCOL_LISTEN` | `127.0.0.1:8080` | The address |
+| `--dialect` | `WCOL_DIALECT` | `duckdb` | Whose SQL the queries are: `duckdb` or [`trino`](sql.md) |
+| `--at-once` | `WCOL_AT_ONCE` | 4 | Queries that run at once, which share the memory equally |
+| `--threads` | `WCOL_THREADS` | the machine's cores | Each query's threads |
+| `--memory` | `WCOL_MEMORY` | most of the machine's, or the container's limit | Bytes for all queries that run at once |
+| `--heavy` | `WCOL_HEAVY` | 128 MiB | Bytes a query scans to be a heavy one |
+| `--time-limit` | `WCOL_TIME_LIMIT` | 30 | Seconds a query may run |
+| `--row-cap` | `WCOL_ROW_CAP` | 100,000 | The most rows of an answer |
+| `--cache` | `WCOL_CACHE` | 1 GiB | Bytes of disk for blocks of Iceberg tables' files. More saves reads from S3 |
+
+Heavy queries run in the background on half the cores, half as many at once, so that short ones stay fast beside them. If one person asks one query at a time, set `--at-once 1` and a large `--heavy`: each then has all the memory and cores.
+
+## In a container
+
+Build the image from the root of the repository. It is not published anywhere yet:
+
+```sh
+docker build -f rust/wcol-server/Dockerfile -t wcol-server rust
+```
+
+```sh
+docker run -p 8080:8080 -v /data:/data:ro wcol-server --source hits=/data/hits.parquet
+```
+
+An image built on an ARM machine runs on ARM only (Graviton), and one built on x86-64 on that. On x86-64 it needs a processor of 2013 or later.
+
+- **Disk**: the cache and what queries spill are under `/tmp`. If the container's own disk is read-only, mount a volume there. Do not mount memory, as it would count towards the limit. The cache is empty after a restart.
+- **Health**: ECS and Kubernetes ignore the image's own health check, so give `GET /health` on port 8080 to the load balancer or the pod's probes. For a check that is a command, there is `/usr/local/bin/wcol-server --health`.
+- **No shell**: the image has none, nor a package manager. `kubectl debug` can bring one beside it.
+- **User**: it runs as user 10001, needs no privileges, and takes a read-only disk. Files it reads must be readable by that user.
+- **Restarts**: it stops at once when told to, and the queries running then are lost.
+
+## In front of Athena
+
+With `--athena` the server also answers Amazon Athena's own API, and sends Athena what it does not answer itself: see [athena.md](athena.md).

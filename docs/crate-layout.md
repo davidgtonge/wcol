@@ -73,7 +73,7 @@ wcol-exec/src/
 
 **`wcol-reducer-server`** serves one reducer over HTTP, for a Cloudflare Container. It runs the reducer on `wcol`'s native host and has no reduction, scheduling or spill logic of its own.
 
-**`wcol-server`** answers SQL over Iceberg tables in S3 over HTTP, and with an Athena beside it, Athena's own API ([athena.md](athena.md)). Queries run on `wcol`'s native host, a bounded number at once. Between them it keeps tables' metadata and footers in memory, and blocks of data files on local disk under S3-FIFO. It is optional: nothing depends on it, and it alone turns on `wcol-plan`'s `trino` feature.
+**`wcol-server`** answers SQL over HTTP, of files on its machine and of Iceberg tables in S3 ([server.md](server.md)). Queries run on `wcol`'s native host, a bounded number at once. Between them it keeps files open with their footers, and of Iceberg tables their metadata too, and blocks of data files on local disk under S3-FIFO. Its `athena` module, used only with `--athena`, answers Athena's own API and sends Athena the rest ([athena.md](athena.md)). It is optional: nothing depends on it, and it alone turns on `wcol-plan`'s `trino` feature.
 
 **`wcol-nodejs`** is the native add-on of the `@wcol/node` npm package (`nodejs/`). All of its `unsafe` is in `src/napi.rs`.
 

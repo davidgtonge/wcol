@@ -11,7 +11,9 @@ use wcol_plan::plan::job::IcebergName;
 use wcol_remote::s3::{Config, Credentials, S3};
 use wcol_server::blocks::Blocks;
 use wcol_server::catalog::{self, Catalog, Rest};
-use wcol_server::lake::{Lake, Table, S3_REQUESTS};
+use wcol_server::engine::Engine;
+use wcol_server::lake::{Lake, S3_REQUESTS};
+use wcol_server::tables::Table;
 
 use crate::common::{self, serve};
 
@@ -53,14 +55,14 @@ pub fn warehouse() -> common::Lake {
     }
 }
 
-pub fn client(served: &Arc<common::Lake>, token: &str) -> Lake {
+pub fn client(served: &Arc<common::Lake>, token: &str) -> Engine {
     let address = serve(Arc::clone(served), "127.0.0.1:0").unwrap();
     let credentials = Credentials {
         access_key_id: "test".into(),
         secret_access_key: "test".into(),
         session_token: None,
     };
-    Lake::new(
+    let lake = Lake::new(
         Catalog::Rest(Rest::new(catalog::Config {
             uri: format!("http://{address}/catalog/"),
             warehouse: Some("w".into()),
@@ -76,13 +78,14 @@ pub fn client(served: &Arc<common::Lake>, token: &str) -> Lake {
             S3_REQUESTS,
         ),
         Blocks::new(temp_file().unwrap(), 64 << 20).unwrap(),
-    )
+    );
+    Engine { lake: Some(lake) }
 }
 
 pub fn table(name: &str, table: &str) -> Table {
-    Table {
+    Table::Iceberg {
         name: name.into(),
-        iceberg: IcebergName {
+        of: IcebergName {
             catalog: String::new(),
             namespace: vec!["db".into()],
             table: table.into(),

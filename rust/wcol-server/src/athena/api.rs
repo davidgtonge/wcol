@@ -17,15 +17,16 @@ use serde_json::{json, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_http::Reply;
 
-use super::{header_text, Beside, Failed, Server};
-use crate::athena::CATALOG;
-use crate::executions::{Begun, Execution, Outcome, ROWS_BYTES};
-use crate::output::Output;
-use crate::result_set::ResultSet;
+use super::beside::{header_text, Beside};
+use super::executions::{Begun, Execution, Outcome, ROWS_BYTES};
+use super::output::Output;
+use super::result_set::ResultSet;
+use super::CATALOG;
+use crate::server::{Failed, Server};
 
 impl Server {
     /// The answer to `body`, a request of `target`: `AmazonAthena.StartQueryExecution`.
-    pub(super) fn athena_api(self: &Arc<Self>, beside: &Beside, target: &str, body: &str) -> Reply {
+    pub(crate) fn athena_api(self: &Arc<Self>, beside: &Beside, target: &str, body: &str) -> Reply {
         let operation = target.strip_prefix("AmazonAthena.").unwrap_or_default();
         let Ok(request) = serde_json::from_str::<Value>(body) else {
             return said(400, &invalid("the request is not JSON"));
@@ -143,7 +144,7 @@ impl Server {
         }
         let output = match output {
             Some(output) => {
-                (self.lake.s3).put(&output.object, rows.csv().as_bytes(), output.headers)?;
+                (beside.s3).put(&output.object, rows.csv().as_bytes(), output.headers)?;
                 Some(output.object.to_string())
             }
             None => None,
@@ -358,7 +359,7 @@ fn said(status: u16, body: &Value) -> Reply {
 
 /// A name for a query, written as Athena writes its own.
 fn name() -> WcolResult<String> {
-    let mut name = crate::athena::token()?;
+    let mut name = super::token()?;
     name.truncate(32);
     for at in [20, 16, 12, 8] {
         name.insert(at, '-');

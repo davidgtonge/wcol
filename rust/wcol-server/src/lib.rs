@@ -1,27 +1,30 @@
-//! SQL over Iceberg tables whose files are in S3, or storage that speaks its protocol. A REST
-//! catalog, or AWS Glue, says where a table's metadata is ([`catalog`]); the planner reads the metadata and
-//! names the data files, which [`lake`] fetches for it; and the native host runs the query,
-//! reading byte ranges of those files (`wcol-remote`).
+//! A query server: SQL over HTTP, answered on the native host. A table is of Parquet or CSV files on
+//! this machine, or an Iceberg one of a catalog's, whose files are in S3 or storage that speaks its
+//! protocol ([`tables`]).
 //!
-//! Between queries a [`Lake`](lake::Lake) keeps tables' metadata and footers in memory ([`kept`])
-//! and blocks of their data files on local disk ([`blocks`], [`s3fifo`]).
+//! A [`Server`](server::Server) answers a bounded number of queries at once
+//! ([`Turns`](wcol_remote::turns::Turns)), each over its tables as they were last looked at
+//! ([`versions`]), the heavy ones in the background ([`background`]). An [`Engine`](engine::Engine)
+//! plans and runs each.
 //!
-//! A [`Server`](server::Server) answers queries over HTTP: a bounded number at once ([`Turns`](wcol_remote::turns::Turns)),
-//! each over its tables as the catalog last named them ([`versions`]), the heavy ones in the
-//! background ([`background`]). What it does not answer it may hand to Athena ([`athena`]), whose own API
-//! it then answers too.
+//! A [`Lake`](lake::Lake), where there is one, reads the Iceberg tables: a REST catalog, or AWS
+//! Glue, says where a table's metadata is ([`catalog`]); the planner reads the metadata and names
+//! the data files, whose byte ranges are fetched for it (`wcol-remote`). Between queries it keeps
+//! metadata and footers in memory ([`kept`]) and blocks of data files on local disk ([`blocks`],
+//! [`s3fifo`]).
+//!
+//! It can stand in front of Amazon Athena, which then answers what it does not ([`athena`]).
 
 pub mod athena;
 pub mod aws;
 mod background;
 pub mod blocks;
 pub mod catalog;
-mod executions;
+pub mod engine;
 mod kept;
 pub mod lake;
-mod output;
 mod prefetch;
-mod result_set;
 mod s3fifo;
 pub mod server;
+pub mod tables;
 mod versions;

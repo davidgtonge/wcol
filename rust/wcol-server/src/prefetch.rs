@@ -19,12 +19,11 @@ pub struct Request {
     pub blocks: Range<u64>,
 }
 
-/// The column chunks that `exec` scans of a job's first `sources` sources, those after them being
-/// its steps' own, with the turn of each's row group in its scan. Scans that may take each other's
+/// The column chunks that `exec` scans of the sources that `is_read` names, with the turn of each's row group in its scan. Scans that may take each other's
 /// row groups each list them.
 fn chunks(
     exec: &ExecutionPlan,
-    sources: usize,
+    is_read: impl Fn(usize) -> bool,
 ) -> impl Iterator<Item = (usize, &IngestGroup, &IngestGroupChunk)> {
     let tasks: &[ExecutionTask] = match exec {
         ExecutionPlan::Graph { tasks, .. } => tasks,
@@ -36,26 +35,27 @@ fn chunks(
             _ => None,
         })
         .flat_map(|groups| groups.iter().enumerate())
-        .filter(move |(_, group)| usize::from(group.source) < sources)
+        .filter(move |(_, group)| is_read(usize::from(group.source)))
         .flat_map(|(turn, group)| group.chunks.iter().map(move |chunk| (turn, group, chunk)))
         // A column its file lacks has no bytes.
         .filter(|(_, _, chunk)| !chunk.is_absent())
 }
 
-/// The bytes that `exec` may scan of a job's first `sources` sources.
+/// The bytes that `exec` may scan of a job's first `sources` sources, those after them being its
+/// steps' own.
 pub fn scanned(exec: &ExecutionPlan, sources: usize) -> u64 {
-    let once: BTreeMap<_, _> = chunks(exec, sources)
+    let once: BTreeMap<_, _> = chunks(exec, |source| source < sources)
         .map(|(_, group, chunk)| ((group.source, chunk.offset), u64::from(chunk.length)))
         .collect();
     once.values().sum()
 }
 
-/// The requests for the column chunks that `exec` scans of its first `sources` sources, up to `most` bytes: first those of every scan's first row
-/// group, as the scans take them.
-pub fn requests(exec: &ExecutionPlan, sources: usize, most: u64) -> Vec<Request> {
+/// The requests for the column chunks that `exec` scans of the sources that `is_read` names, up to
+/// `most` bytes: first those of every scan's first row group, as the scans take them.
+pub fn requests(exec: &ExecutionPlan, is_read: impl Fn(usize) -> bool, most: u64) -> Vec<Request> {
     // By its turn in its scan, then its place.
     let mut turns: BTreeMap<(usize, usize, u32), BTreeSet<u64>> = BTreeMap::new();
-    for (turn, group, chunk) in chunks(exec, sources) {
+    for (turn, group, chunk) in chunks(exec, is_read) {
         turns
             .entry((turn, usize::from(group.source), group.row_group))
             .or_default()

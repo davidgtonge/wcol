@@ -1,5 +1,9 @@
-//! Amazon Athena's API: a query is started, asked after until it ends, and its rows read a page at
-//! a time, into the JSON WCOL answers with.
+//! A server in front of Amazon Athena, which is optional: Athena answers the queries that the server
+//! does not ([`beside`]), and the server Athena's own API ([`api`]). Nothing else here knows of it but
+//! [`server`](crate::server), which hands it both.
+//!
+//! This is Athena's client: a query is started, asked after until it ends, and its rows read a page
+//! at a time, into the JSON WCOL answers with.
 
 use std::thread;
 use std::time::Duration;
@@ -10,6 +14,12 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_remote::sign::hex;
 
 use crate::aws::Api;
+
+mod api;
+pub(crate) mod beside;
+mod executions;
+mod output;
+mod result_set;
 
 /// Between asking whether a query has ended: longer each time, as a long one's end is no nearer.
 const FIRST_POLL: Duration = Duration::from_millis(100);

@@ -1,12 +1,14 @@
-//! Queries over Iceberg tables in S3, answered over HTTP ([`wcol_server::server`]):
+//! Queries over tables, answered over HTTP ([`wcol_server::server`]): of Parquet or CSV files on this
+//! machine, of a catalog's Iceberg tables in S3, or of both:
 //!
 //! ```text
+//! wcol-server --source hits=hits.parquet [--source NAME=FILE,... ...]
 //! wcol-server --table orders=sales.orders [--table NAME=NAMESPACE.TABLE ...]
 //! curl localhost:8080/query -d 'SELECT COUNT(*) FROM orders'
 //! ```
 //!
-//! In front of Athena it answers Athena's own API too, of the Iceberg tables of one database, and
-//! Athena answers what it does not (`docs/athena.md`):
+//! It can stand in front of Athena, and answer Athena's own API too, of the Iceberg tables of one
+//! database; Athena answers what it does not (`docs/athena.md`):
 //!
 //! ```text
 //! wcol-server --athena sales --listen 0.0.0.0:8080
@@ -15,6 +17,8 @@
 //! With a query as an argument it runs that one, prints the answer as JSON and where its time
 //! went to stderr, and ends.
 //!
+//! - `--types COLUMN=TYPE,...`: columns of the `--source` before it to be read as `DATE`, `TIMESTAMP_S`
+//!   or `VARCHAR`, as the `wcol` command's are.
 //! - `--dialect duckdb|trino`: whose SQL the queries are; DuckDB's if not given, and Trino's, which is
 //!   Athena's too, with `--athena`.
 //! - `--listen ADDRESS`: `127.0.0.1:8080` if not given. There is no authentication.
@@ -26,16 +30,16 @@
 //! - `--time-limit SECONDS`: a query's; 30 if not given, and none for one from an argument.
 //! - `--row-cap N`: the most rows of an answer.
 //! - `--cache BYTES`: the most of the disk under `TMPDIR` for blocks of the tables' files. It goes
-//!   with the process.
+//!   with the process. Files on this machine are read where they are.
 //!
 //! `wcol-server --health` alone asks the server at `WCOL_LISTEN` whether it answers queries, for a
 //! container without a shell.
 //!
-//! Each of these, but `--table`, may be in the environment instead, `--at-once` as `WCOL_AT_ONCE`.
-//! A flag goes before it.
+//! Each but `--source`, `--types` and `--table` may be in the environment instead, `--at-once` as
+//! `WCOL_AT_ONCE`. A flag goes before it.
 //!
-//! `WCOL_CATALOG_URI`, `WCOL_CATALOG_WAREHOUSE` and `WCOL_CATALOG_TOKEN` in the environment say where
-//! the catalog is. S3 and its credentials are found as the AWS tools find them
+//! For `--table`, `WCOL_CATALOG_URI`, `WCOL_CATALOG_WAREHOUSE` and `WCOL_CATALOG_TOKEN` in the
+//! environment say where the catalog is. S3 and its credentials are found as the AWS tools find them
 //! ([`Config::of_process`]), and requests are not signed without any. With `--athena` the catalog is
 //! AWS Glue, and the machine's own role is used if there are no others ([`Config::of_services`]).
 
@@ -47,8 +51,10 @@ use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
+use wcol::alloc_track;
+use wcol::command::{parse_source, parse_types};
 use wcol::file_at::temp_file;
-use wcol::native_job::remote_scans;
+use wcol::query;
 use wcol::usable_memory::{budget_of, usable_memory};
 use wcol_data::error::WcolError;
 use wcol_plan::plan::job::{Dialect, IcebergName, Sql};
@@ -57,17 +63,21 @@ use wcol_server::athena::Athena;
 use wcol_server::aws::Api;
 use wcol_server::blocks::Blocks;
 use wcol_server::catalog::{self, Catalog, Rest};
-use wcol_server::lake::{Lake, Limits, Table, KEPT_BYTES, S3_REQUESTS};
+use wcol_server::engine::{Engine, Limits};
+use wcol_server::lake::{Lake, KEPT_BYTES, S3_REQUESTS};
 use wcol_server::server::{Server, Settings, Tables};
+use wcol_server::tables::Table;
 
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const USAGE: &str = "usage: wcol-server --table NAME=NAMESPACE.TABLE [--table ...] [<sql>], or \
+const USAGE: &str = "usage: wcol-server [--source NAME=FILE,... [--types COLUMN=TYPE,...] ...] \
+                     [--table NAME=NAMESPACE.TABLE ...] [<sql>], or \
                      wcol-server --athena DATABASE, or wcol-server --health; \
-                     [--dialect duckdb|trino] [--listen ADDRESS] [--at-once N] [--heavy BYTES] [--threads N] [--memory BYTES] \
-                     [--time-limit SECONDS] [--row-cap N] [--cache BYTES]. \
-                     Each but --table may be in the environment: WCOL_ATHENA=DATABASE, WCOL_AT_ONCE=N";
+                     [--dialect duckdb|trino] [--listen ADDRESS] [--at-once N] [--heavy BYTES] \
+                     [--threads N] [--memory BYTES] [--time-limit SECONDS] [--row-cap N] \
+                     [--cache BYTES]. Each from --athena on may be in the environment: \
+                     WCOL_ATHENA=DATABASE, WCOL_AT_ONCE=N";
 const LISTEN: &str = "127.0.0.1:8080";
 /// On 10 cores, of 1 to 10 at once, this gave 16 clients the shortest waits at the 95th percentile.
 const AT_ONCE: usize = 4;
@@ -106,7 +116,6 @@ struct Args {
     dialect: Dialect,
     run: Run,
     limits: Limits,
-    workers: usize,
     cache: u64,
 }
 
@@ -128,6 +137,16 @@ enum Of {
     Tables(Vec<Table>),
     /// Of this database of Athena's.
     Athena(String),
+}
+
+impl Run {
+    /// Its queries that run at once.
+    fn at_once(&self) -> usize {
+        match self {
+            Self::One { .. } => 1,
+            Self::Serve { at_once, .. } => *at_once,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -161,14 +180,15 @@ fn run() -> Result<(), String> {
     }
     // The last of a flag counts.
     let args = parse_args(from_environment().chain(given))?;
+    alloc_track::fit_pages_to_budget(Some(args.limits.memory * args.run.at_once() as u64));
     match args.run {
         Run::One { sql, tables } => {
-            let lake = lake(args.cache)?;
+            let engine = engine(&tables, args.cache)?;
             let sql = Sql {
                 text: &sql,
                 dialect: args.dialect,
             };
-            one(&lake, &tables, sql, args.limits, args.workers)
+            one(&engine, &tables, sql, args.limits)
         }
         Run::Serve {
             of,
@@ -180,7 +200,6 @@ fn run() -> Result<(), String> {
                 dialect: args.dialect,
                 at_once,
                 limits: args.limits,
-                workers: args.workers,
                 heavy,
                 wait: WAIT,
                 hold: HOLD,
@@ -191,11 +210,13 @@ fn run() -> Result<(), String> {
             let listener = TcpListener::bind(&listen).map_err(|why| format!("{listen}: {why}"))?;
             let server = match of {
                 Of::Tables(tables) => {
-                    Server::new(lake(args.cache)?, Tables::Named(tables), settings, None)
+                    let engine = engine(&tables, args.cache)?;
+                    Server::new(engine, Tables::Named(tables), settings, None)
                 }
                 Of::Athena(database) => {
                     let (lake, athena) = in_front_of(database, args.cache)?;
-                    Server::new(lake, Tables::Learned, settings, Some(athena))
+                    let engine = Engine { lake: Some(lake) };
+                    Server::new(engine, Tables::Learned, settings, Some(athena))
                 }
             };
             let server = server.map_err(|why| why.to_string())?;
@@ -214,42 +235,38 @@ fn health(address: &str) -> Result<(), String> {
     asked.call().map(drop).map_err(|why| why.to_string())
 }
 
-fn one(
-    lake: &Lake,
-    tables: &[Table],
-    sql: Sql<'_>,
-    limits: Limits,
-    workers: usize,
-) -> Result<(), String> {
+fn one(engine: &Engine, tables: &[Table], sql: Sql<'_>, limits: Limits) -> Result<(), String> {
     let started = Instant::now();
     let tables = (tables.iter())
-        .map(|table| lake.locate(table))
+        .map(|table| engine.locate(table, None))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|why| why.to_string())?;
-    let catalog = started.elapsed();
-    let answer = (lake.plan(&tables, sql, limits))
-        .and_then(|planned| planned.run(workers, &AtomicBool::new(false)))
+    let opened = started.elapsed();
+    let answer = (engine.plan(&tables, sql, limits))
+        .and_then(|planned| planned.run(limits.workers, &AtomicBool::new(false)))
         .map_err(|why| why.to_string())?;
     println!("{}", answer.json);
     let ms = |time: Duration| time.as_secs_f64() * 1000.0;
-    let (times, usage) = (answer.times, lake.s3.usage());
-    let total = catalog + times.metadata + times.footers + times.plan + times.run;
+    let times = answer.times;
+    let total = opened + times.metadata + times.footers + times.plan + times.run;
     eprintln!(
-        "{:.0} ms: catalog {:.0}, metadata {:.0}, footers {:.0}, plan {:.0}, run {:.0}; \
-         {} data files, {} requests, {:.1} MiB",
+        "{:.0} ms: tables {:.0}, metadata {:.0}, footers {:.0}, plan {:.0}, run {:.0}; {} data files",
         ms(total),
-        ms(catalog),
+        ms(opened),
         ms(times.metadata),
         ms(times.footers),
         ms(times.plan),
         ms(times.run),
         answer.files,
-        usage.requests,
-        usage.bytes as f64 / f64::from(1 << 20),
     );
-    match lake.blocks.usage().unwritten {
-        0 => {}
-        blocks => eprintln!("{blocks} blocks were not cached: the disk did not take them"),
+    if let Some(lake) = &engine.lake {
+        let (s3, blocks) = (lake.s3.usage(), lake.blocks.usage());
+        let read = s3.bytes as f64 / f64::from(1 << 20);
+        eprintln!("S3: {} requests, {read:.1} MiB", s3.requests);
+        match blocks.unwritten {
+            0 => {}
+            blocks => eprintln!("{blocks} blocks were not cached: the disk did not take them"),
+        }
     }
     Ok(())
 }
@@ -275,6 +292,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let (mut row_cap, mut cache) = (ROW_CAP, CACHE_BYTES);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--source" => tables.push(parse_files(&args.next().ok_or(USAGE)?)?),
+            "--types" => {
+                let types = parse_types(&args.next().ok_or(USAGE)?)?;
+                let Some(Table::Files(files)) = tables.last_mut() else {
+                    return Err("--types goes after the --source it types".into());
+                };
+                files.types = types.into_iter().collect();
+            }
             "--table" => tables.push(parse_table(&args.next().ok_or(USAGE)?)?),
             "--athena" => athena = Some(args.next().ok_or(USAGE)?),
             "--dialect" => dialect = Some(parse_dialect(&args.next().ok_or(USAGE)?)?),
@@ -314,20 +339,25 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             }
         }
     };
-    let share = match run {
-        Run::One { .. } => 1,
-        Run::Serve { at_once, .. } => at_once as u64,
+    let share = run.at_once() as u64;
+    let kept = match &run {
+        Run::One { tables, .. }
+        | Run::Serve {
+            of: Of::Tables(tables),
+            ..
+        } if !any_iceberg(tables) => 0,
+        // A lake's metadata and footers.
+        Run::One { .. } | Run::Serve { .. } => 2 * KEPT_BYTES,
     };
     let memory = match memory {
         Some(memory) => memory / share,
-        // Beside the metadata and the footers.
         None => usable_memory()
-            .map(|usable| budget_of(usable.saturating_sub(2 * KEPT_BYTES), share))
+            .map(|usable| budget_of(usable.saturating_sub(kept), share))
             .ok_or("cannot read the machine's memory: give --memory")?,
     };
     let workers = threads.unwrap_or_else(|| available_parallelism().map_or(1, |cores| cores.get()));
     let limits = Limits {
-        scans: remote_scans(workers, memory),
+        workers,
         memory,
         row_cap,
         // Half the cache among them, so that what is fetched is there still when its scan comes
@@ -339,7 +369,6 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         dialect: dialect.unwrap_or(usual),
         run,
         limits,
-        workers,
         cache,
     })
 }
@@ -365,6 +394,17 @@ fn parse_dialect(name: &str) -> Result<Dialect, String> {
     }
 }
 
+/// `orders=a.parquet,b.parquet`: table `orders` of these files.
+fn parse_files(source: &str) -> Result<Table, String> {
+    let (name, files) = parse_source(source)?;
+    Ok(Table::Files(query::Table {
+        name,
+        files: files.into_iter().map(Into::into).collect(),
+        types: Vec::new(),
+        uncut: false,
+    }))
+}
+
 /// `orders=sales.eu.orders`: table `orders` of namespace `sales`, `eu`.
 fn parse_table(table: &str) -> Result<Table, String> {
     let parse = || {
@@ -372,9 +412,9 @@ fn parse_table(table: &str) -> Result<Table, String> {
         let (namespace, iceberg) = path.rsplit_once('.')?;
         let namespace: Vec<String> = namespace.split('.').map(str::to_owned).collect();
         let named = !name.is_empty() && !iceberg.is_empty();
-        (named && !namespace.iter().any(String::is_empty)).then(|| Table {
+        (named && !namespace.iter().any(String::is_empty)).then(|| Table::Iceberg {
             name: name.into(),
-            iceberg: IcebergName {
+            of: IcebergName {
                 // The one the environment names.
                 catalog: String::new(),
                 namespace,
@@ -383,6 +423,16 @@ fn parse_table(table: &str) -> Result<Table, String> {
         })
     };
     parse().ok_or_else(|| format!("--table takes NAME=NAMESPACE.TABLE, not {table:?}"))
+}
+
+fn any_iceberg(tables: &[Table]) -> bool {
+    (tables.iter()).any(|table| matches!(table, Table::Iceberg { .. }))
+}
+
+/// What reads `tables`: with no lake if none is in one.
+fn engine(tables: &[Table], cache: u64) -> Result<Engine, String> {
+    let lake = any_iceberg(tables).then(|| lake(cache)).transpose()?;
+    Ok(Engine { lake })
 }
 
 fn lake(cache: u64) -> Result<Lake, String> {

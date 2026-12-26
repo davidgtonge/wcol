@@ -13,26 +13,28 @@ use serde_json::{json, Value};
 use warehouse::{client, expected, table, warehouse};
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_plan::plan::job::{Dialect, Sql};
-use wcol_server::lake::{Lake, Limits, Table};
+use wcol_server::engine::{Engine, Limits};
+use wcol_server::tables::{Table, Version};
 
 const BUDGET: u64 = 1 << 30;
 
-fn answer_on(lake: &Lake, tables: &[Table], sql: Sql, workers: usize) -> WcolResult<Value> {
+fn answer_on(lake: &Engine, tables: &[Table], sql: Sql, workers: usize) -> WcolResult<Value> {
     let limits = Limits {
-        scans: workers as u32,
+        workers,
         memory: BUDGET,
         row_cap: 0,
         ahead: 32 << 20,
         time: None,
     };
-    let tables = (tables.iter().map(|table| lake.locate(table))).collect::<WcolResult<Vec<_>>>()?;
+    let tables =
+        (tables.iter().map(|table| lake.locate(table, None))).collect::<WcolResult<Vec<_>>>()?;
     let answer = lake
         .plan(&tables, sql, limits)?
         .run(workers, &AtomicBool::new(false))?;
     Ok(serde_json::from_str(&answer.json).unwrap())
 }
 
-fn rows_on(lake: &Lake, tables: &[Table], sql: &str, workers: usize) -> WcolResult<Value> {
+fn rows_on(lake: &Engine, tables: &[Table], sql: &str, workers: usize) -> WcolResult<Value> {
     Ok(answer_on(lake, tables, sql.into(), workers)?["rows"].clone())
 }
 
@@ -138,12 +140,16 @@ fn a_query_finds_its_connections_open() {
         latency: Duration::from_millis(100),
         ..warehouse()
     });
-    let lake = client(&served, TOKEN);
+    let engine = client(&served, TOKEN);
     let events = table("t", "events");
-    lake.connect(&lake.locate(&events).unwrap()).unwrap();
+    let Version::Snapshot(snapshot) = engine.locate(&events, None).unwrap() else {
+        panic!("an Iceberg table of files");
+    };
+    let lake = engine.lake.as_ref().unwrap();
+    lake.connect(&snapshot).unwrap();
     let open = served.connections.load(Ordering::Relaxed);
     assert!(open > 64, "{open}");
-    rows_on(&lake, &[events], "SELECT * FROM t", 4).unwrap();
+    rows_on(&engine, &[events], "SELECT * FROM t", 4).unwrap();
     assert_eq!(served.connections.load(Ordering::Relaxed), open);
 }
 
@@ -152,25 +158,27 @@ fn a_query_finds_its_connections_open() {
 #[test]
 fn a_second_query_asks_s3_for_nothing() {
     let served = Arc::new(warehouse());
-    let lake = client(&served, TOKEN);
+    let engine = client(&served, TOKEN);
+    let lake = engine.lake.as_ref().unwrap();
     let sql = "SELECT COUNT(*), SUM(id) FROM t WHERE id > (SELECT AVG(id) FROM t)";
-    let first = rows_on(&lake, &[table("t", "trimmed")], sql, 4).unwrap();
+    let first = rows_on(&engine, &[table("t", "trimmed")], sql, 4).unwrap();
     let asked = lake.s3.usage().requests;
     assert!(asked > 0);
     assert_eq!(
-        rows_on(&lake, &[table("t", "trimmed")], sql, 4).unwrap(),
+        rows_on(&engine, &[table("t", "trimmed")], sql, 4).unwrap(),
         first
     );
     assert_eq!(lake.s3.usage().requests, asked);
     assert!(lake.blocks.usage().hits > 0);
 
-    let count = |lake: &Lake| rows_on(lake, &[table("t", "trimmed")], "SELECT COUNT(*) FROM t", 1);
-    assert_ne!(count(&lake).unwrap(), json!([[299]]));
+    let count =
+        |lake: &Engine| rows_on(lake, &[table("t", "trimmed")], "SELECT COUNT(*) FROM t", 1);
+    assert_ne!(count(&engine).unwrap(), json!([[299]]));
     let mut tables = served.tables.lock().unwrap();
     let events = tables["db/tables/events"].clone();
     tables.insert("db/tables/trimmed".into(), events);
     drop(tables);
-    assert_eq!(count(&lake).unwrap(), json!([[299]]));
+    assert_eq!(count(&engine).unwrap(), json!([[299]]));
 }
 
 #[test]
@@ -196,7 +204,7 @@ fn asks_again_where_s3_was_busy() {
 #[test]
 fn says_why_it_cannot_read_a_table_and_never_the_token() {
     let served = Arc::new(warehouse());
-    let refused = |lake: &Lake, name: &str, why: &str| {
+    let refused = |lake: &Engine, name: &str, why: &str| {
         let failed = rows_on(lake, &[table("t", name)], "SELECT COUNT(*) FROM t", 1).unwrap_err();
         assert_eq!(failed.class(), ErrorClass::BadInput);
         assert!(failed.as_str().contains(why), "{failed}");

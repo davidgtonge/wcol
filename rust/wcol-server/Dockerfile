@@ -1,4 +1,4 @@
-# wcol-server in a container (docs/athena.md). From the repository's root:
+# wcol-server in a container (docs/server.md). From the repository's root:
 #
 #   docker build -f rust/wcol-server/Dockerfile -t wcol-server rust
 FROM rust:1.94.0-slim-bookworm AS build

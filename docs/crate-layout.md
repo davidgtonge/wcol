@@ -17,7 +17,7 @@ wcol-predicate        wcol-data
 wcol-parquet          wcol-data, wcol-predicate
 wcol-exec             wcol-data, wcol-predicate, wcol-parquet, wcol-aggregate
 wcol-plan             wcol-exec, wcol-parquet, wcol-aggregate, wcol-predicate, wcol-data, wcol-iceberg
-wcol-host             wcol-plan, wcol-exec, wcol-data, wcol-remote (a remote file as a source, a feature)
+wcol-host             wcol-plan (the graph's types only), wcol-exec, wcol-data
 wcol                  wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote
 wcol-node-wasm        wcol-exec
 wcol-coordinator-wasm wcol-exec, wcol-plan

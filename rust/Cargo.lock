@@ -1225,7 +1225,6 @@ dependencies = [
  "wcol-exec",
  "wcol-host",
  "wcol-plan",
- "wcol-remote",
 ]
 
 [[package]]

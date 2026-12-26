@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::*;
 use wcol_aggregate::Reducer;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
@@ -282,6 +284,33 @@ pub(in super::super) struct Turn {
     /// Its growth waits for room, or is granted and its temporary bytes held.
     growth: bool,
     temporary: bool,
+    /// It has grown, or is granted a growth: its extra bytes held.
+    extra: bool,
+}
+
+impl Turn {
+    /// Every one the pool may hold for a task, of the 32 that can be written: one that has no
+    /// floor cannot grow, only one waiting to open is refused, and a growth waits or is granted,
+    /// its temporary bytes with its extra ones.
+    pub(in super::super) fn legal() -> HashSet<Turn> {
+        let of = |[waits, refused, growth, temporary, extra]: [bool; 5]| Turn {
+            waits,
+            refused,
+            growth,
+            temporary,
+            extra,
+        };
+        let (no, yes) = (false, true);
+        HashSet::from([
+            of([no, no, no, no, no]),
+            of([yes, no, no, no, no]),
+            of([yes, yes, no, no, no]),
+            of([no, no, yes, no, no]),
+            of([no, no, no, yes, yes]),
+            of([no, no, no, no, yes]),
+            of([no, no, yes, no, yes]),
+        ])
+    }
 }
 
 /// All of a pool that its answers depend on.
@@ -312,6 +341,7 @@ impl Pool {
             refused: self.refused.contains(&at),
             growth: self.growths.iter().any(|&(of, _)| of == at),
             temporary: self.tasks[at].temporary > 0,
+            extra: self.tasks[at].extra > 0,
         }
     }
 }

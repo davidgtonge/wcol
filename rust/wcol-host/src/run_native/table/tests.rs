@@ -1,11 +1,10 @@
 //! Every sequence of events an executor can send a table of two or three tasks that share a
 //! pool, however long: a task asks to grow any number of times and has one read out at a time,
 //! so the states they reach are finite, and each is checked once, found by the fewest events
-//! that lead there. In each: no task is queued twice or ready when its slot does not say so, no wake
-//! or completion is left with a task that nothing will run, a finished task holds nothing and
-//! never starts, the floors and grants held stay within the budget, no growth waits that there
-//! is room for, each growth asked has one answer, and the run can still end with every task
-//! ended.
+//! that lead there. In each: no task is queued twice, or ready when its slot does not say so,
+//! no wake or completion is left with a task that nothing will run, a finished task never
+//! starts, the floors and grants held stay within the budget, no growth waits that there is
+//! room for, each growth asked has one answer, and the run can still end with every task ended.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -52,9 +51,11 @@ enum Event {
 }
 
 /// The tasks of a model, all but the last `others` of them scans, and the budget they share.
+/// The first `readers` read.
 #[derive(Clone, Copy, Debug)]
 struct Shape {
     tasks: usize,
+    readers: usize,
     others: usize,
     turns: Turns,
     budget: u64,
@@ -198,7 +199,8 @@ impl Model {
                 Event::Grown(at) => self.runs(at) && self.tasks[at].growth == Growth::Granted,
                 // Applied before the next, so that they do not pile up.
                 Event::Read(at) => {
-                    self.runs(at)
+                    at < self.shape.readers
+                        && self.runs(at)
                         && !self.tasks[at].read_out
                         && self.table.completions[at].is_empty()
                 }
@@ -296,7 +298,15 @@ impl Model {
                     Idle::RefuseGrowths => {
                         assert!(table.refuse_growths().unwrap() > 0);
                     }
-                    over @ (Idle::Done | Idle::Stalled) => self.over = Some(over),
+                    Idle::Done => self.over = Some(Idle::Done),
+                    Idle::Stalled => {
+                        // A task waits for an edge to move, and holds the room that any not
+                        // open yet wait for: a stall names it. None waits for memory.
+                        assert!(table.slots.contains(&BLOCKED), "{:?}", self.trace);
+                        let asks = |task: &Task| task.growth != Growth::None;
+                        assert!(!self.tasks.iter().any(asks), "{:?}", self.trace);
+                        self.over = Some(Idle::Stalled);
+                    }
                 }
             }
         }
@@ -448,8 +458,8 @@ fn lives() -> [State; 7] {
 
 /// Check every state the model reaches, and that from each the run can still end, unless it
 /// has stalled, every task blocked with nothing out. Gives where each task was to `places`,
-/// and to `turns` what the pool held for it, and how many states there are.
-fn explore(shape: Shape, places: &mut HashSet<Place>, turns: &mut HashSet<Turn>) -> usize {
+/// and what the pool held for it to `turns`.
+fn explore(shape: Shape, places: &mut HashSet<Place>, turns: &mut HashSet<Turn>) {
     let first = Model::new(shape);
     let mut seen = HashMap::from([(first.key(), 0)]);
     // Each state's way there, and the states one event before it.
@@ -489,35 +499,37 @@ fn explore(shape: Shape, places: &mut HashSet<Place>, turns: &mut HashSet<Turn>)
         let ends = can_end[state] || over == Some(Idle::Stalled);
         assert!(ends, "never ends: {:?}", ways[state]);
     }
-    ways.len()
 }
 
-/// Two tasks and three: scans whose growths wait
-/// for room beside a task whose growth is refused where it does not fit, the budget with room
-/// for one growth, and scans that take turns, the budget with room for one at a time.
+/// Two tasks that read, then three, one of which reads where they take turns. Scans whose growths wait for room, beside a task
+/// whose growth is refused where it does not fit, the budget with room for one growth; and scans
+/// that take turns, the budget with room for one at a time.
 #[test]
 fn no_sequence_of_events_breaks_the_table_of_two_tasks_or_three() {
-    let shape = |tasks, others, turns, budget| Shape {
+    let shape = |tasks, readers, others, turns, budget| Shape {
         tasks,
+        readers,
         others,
         turns,
         budget,
     };
     let shapes = [
-        shape(2, 1, Turns::Never, 34),
-        shape(2, 0, Turns::Allowed, 18),
-        shape(3, 1, Turns::Never, 44),
-        shape(3, 1, Turns::Allowed, 28),
+        shape(2, 2, 1, Turns::Never, 34),
+        shape(2, 2, 0, Turns::Allowed, 18),
+        shape(3, 0, 1, Turns::Never, 44),
+        shape(3, 1, 1, Turns::Allowed, 28),
     ];
     let (mut places, mut turns) = (HashSet::new(), HashSet::new());
-    let states = shapes.map(|shape| explore(shape, &mut places, &mut turns));
-    println!("{states:?} {turns:?}");
+    for shape in shapes {
+        explore(shape, &mut places, &mut turns);
+    }
     let legal: HashSet<Place> = Place::all().filter(|place| place.legal()).collect();
     assert_eq!((Place::all().count(), legal.len()), (56, 10));
     assert_eq!(
         places, legal,
         "a task was where it may not be, or never where it may"
     );
+    assert_eq!(turns, Turn::legal(), "as much, of the pool");
 }
 
 /// A completion that lands waits for a task that will apply it, and wakes it, so that none is

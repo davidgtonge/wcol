@@ -34,7 +34,7 @@ unchanged.
 | 3. Run until blocked, one mutex | Implemented, tested | `threads.rs`: one `Mutex<State>`, a worker takes `Box<Task>` out of `State::tasks`; the park rule in `run_until_blocked`; `NativeError::Stalled` (`tests.rs`, `a_stalled_graph_fails_with_each_tasks_wait`). Fairness measured as idle and lock wait (stage 4); no reservation, affinity or slices |
 | 4. Edges move two buffers | Implemented, tested | `edge.rs` (`edge`, `Out::moves`, `In::moves`, `Item`); pool calls `output_take`, `output_give`, `input_give`, `input_take` (`wcol-exec/src/stream_pool/mod.rs`); `edge/tests.rs` |
 | 5. A transport of its own | Implemented, tested | `EdgeTransport::Thread`, `CrossSlot::Thread` from a job's `"host": "native"` (`wcol-plan/src/plan/job_plan.rs`, `apply_planner_hints`); `wiring::wire` refuses Durable Object transports; `cross_slot_edges_take_the_configs_transport`, `a_native_plan_moves_edges_between_slots_on_threads`, `graphs_the_ports_cannot_carry_are_refused` |
-| 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::reserve`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_threaded_run_fails_with_reads_in_flight` |
+| 6. I/O threads | Implemented, tested | `pread` on the job's file (`Source::File`); `threads.rs` (`io`, `Host::reserve`, `Host::submit`, `Threads::io_places`); reads land in the scan's own buffer (`read_lend`, `read_give_back`); claims inline (`claims.rs`, `Claims::next`); `thread_counts()` runs with read jitter and a one-place queue; `a_run_fails_with_reads_in_flight` |
 | 7. Floors at open, each byte once | Implemented, tested | `run_native::check_budget`, `NativeError::OverBudget`; `run_native/memory.rs` reserves every floor before any task opens, but for scans of rows that take turns, and grants the rest (`floors_over_the_budget_open_nothing`, `a_growth_is_granted_whole_or_refused`); a reducer's floor is its opening table, its spill block and two merge blocks. Outstanding: process memory is not checked against the budget |
 | 8. Placement | Implemented | `wcol-host/src/run_native/`, a crate of its own since 2026-12-26; the pool calls behind `wcol-exec`'s, so not in the node Wasm; `wcol::native_job` and the `wcol` command (`wcol/src/command.rs`) |
 | 9. `Send` without `unsafe` | Implemented, checked at compile time | `assert_send` on `StreamPoolSession`, `ReduceTask`, `ScanTask` and `FinaliseTask` |
@@ -1348,7 +1348,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
      - a full submission queue: one place, one I/O thread;
      - a job that spills: `run_native_runs_a_hash_job_to_its_gathers_rows`, on every
        executor;
-     - a job that fails with reads in flight: `a_threaded_run_fails_with_reads_in_flight`.
+     - a job that fails with reads in flight: `a_run_fails_with_reads_in_flight`.
 3. **Planning for the native host.** **Built 2026-12-10.** A job body's `"host": "native"` sets
    the planner's `CrossSlot::Thread`; `run_native` refuses an edge planned to cross Durable
    Objects; `wcol::native_job` and the `wcol` command run a JSON job.

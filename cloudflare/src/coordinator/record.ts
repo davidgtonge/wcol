@@ -217,7 +217,8 @@ export function jobHasEnded(record: GraphJobRecord): record is Exclude<GraphJobR
 
 /** What a job's status shows of `record`: all but what only recovery reads. Pure. */
 export function shownRecord(record: GraphJobRecord): GraphJobRecord {
-  if (jobHasEnded(record)) return record;
+  // A failed job keeps what it was in the middle of; a completed one holds neither field.
+  if (record.state === "completed") return record;
   const { publishing: _publishing, durableOutputs: _outputs, ...shown } = record;
   return shown;
 }
@@ -277,8 +278,7 @@ export function decideRetry(record: Pick<OpenJob, "executionAttempt" | "failedAt
 export function failedAttempt(job: OpenJob, errorClass: ErrorClass, message: string): { record: GraphJobRecord; step: NextStep } {
   const counted: OpenJob = { ...job, failedAttempts: job.failedAttempts + 1 };
   const step = decideRetry(counted, errorClass);
-  // The record stays a small Durable Object value, as `MAX_DO_VALUE_BYTES` asks.
-  const failure = { error: failureMessage(step, message).slice(0, 500), errorClass };
+  const failure = { error: failureMessage(step, message), errorClass };
   switch (step.kind) {
     case "attempt":
       return { step, record: { ...counted, ...failure } };
@@ -291,13 +291,30 @@ export function failedAttempt(job: OpenJob, errorClass: ErrorClass, message: str
   }
 }
 
+/** The most of a failure a record says: it stays a small Durable Object value, as `MAX_DO_VALUE_BYTES` asks. */
+const MAX_ERROR_CHARS = 500;
+
+/**
+ * What a record says of a failure whose cause is `message`. A long cause is cut, never what is
+ * said around it.
+ */
 function failureMessage(step: NextStep, message: string): string {
-  if (step.kind !== "exhausted") return message;
+  const [before, after] = aroundCause(step);
+  return `${before}${message.slice(0, MAX_ERROR_CHARS - before.length - after.length)}${after}`;
+}
+
+/**
+ * What is said before and after a failure's cause. A publication whose tries ran out may be
+ * out all the same, whatever its last try failed with: a write lands though its answer is
+ * lost, and a try may never be heard of. The one place that says so.
+ */
+function aroundCause(step: NextStep): readonly [before: string, after: string] {
+  if (step.kind !== "exhausted") return ["", ""];
   switch (step.of) {
     case "attempts":
-      return `failed after ${MAX_ATTEMPTS} attempts: ${message}`;
+      return [`failed after ${MAX_ATTEMPTS} attempts: `, ""];
     case "publication":
-      return `publishing failed ${MAX_ATTEMPTS} times: ${message}`;
+      return [`publishing failed ${MAX_ATTEMPTS} times: `, "; its result may be published all the same"];
   }
 }
 
@@ -341,7 +358,7 @@ export function pointerKey(prefix: string): string {
 }
 
 export function errorMessage(error: unknown): string {
-  return messageOf(error).slice(0, 500);
+  return messageOf(error).slice(0, MAX_ERROR_CHARS);
 }
 
 /** A job's sources as its tasks read them. An unpinned source (`etag` empty) is read as it is found. */

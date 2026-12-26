@@ -551,12 +551,15 @@ export class WcolNode extends DurableObject {
     } catch {
       tablesBefore = -2;
     }
-    await this.dropResidentKMeans();
     await this.disarm();
     await this.nodeState.storage.deleteAll();
     // The task that holds the node stops, and what waits for the node is let in: only now, as
     // the delete takes the object's alarm, and a claim let in before it would lose its own.
     if (this.hold.kind === "held") this.releaseOwned(this.hold.execution.id, "storage purged");
+    // After the release: a K-means load that ended meanwhile kept its session, whose alarm
+    // the delete took. The release of a node with a session sets that alarm, so it goes too.
+    await this.dropResidentKMeans();
+    if (!this.execution && !this.residentKMeans) await this.disarm();
     return { ok: true, tablesBefore };
   }
 }

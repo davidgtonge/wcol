@@ -3,6 +3,7 @@ import { R2RangeSource, type R2RangeBucket } from "./ports/r2-read.ts";
 import { ParquetUploadSink } from "./parquet-upload-sink.ts";
 import type { R2MultipartSession } from "./ports/r2-write.ts";
 import type { PoolWasm } from "./wasm-stream.ts";
+import { untilAborted } from "../concurrency.ts";
 import { WcolError } from "../error-class.ts";
 
 /**
@@ -39,7 +40,7 @@ export async function runConcatProgram(options: {
         yield: () => new Promise((resolve) => setTimeout(resolve, 0)),
       },
     });
-    return await sink.finish();
+    return await untilAborted(sink.finish(), options.signal);
   } catch (error) {
     await sink.abort(error);
     throw error;

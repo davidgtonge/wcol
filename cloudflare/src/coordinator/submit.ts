@@ -175,15 +175,16 @@ async function survivingRun(ctx: GraphJobContext, job: OpenJob, prepared: Prepar
 
 /**
  * Whether a job whose publication used its tries completed after all: the last try may have
- * published and been lost before it completed the job. A look that cannot be made fails, saying
- * that it may have.
+ * published and been lost before it completed the job. If the look cannot be made, for whatever
+ * reason, the job fails as it would had the look found nothing: for its lost tries, which is
+ * retryable, and so saying that its result may be out (`failedAttempt`).
  */
 async function completeLostPublication(ctx: GraphJobContext, record: OpenJob): Promise<boolean> {
   try {
     const descriptor = await loadDescriptor(ctx, record.jobId, record.graphDigest);
     return await completeIfPublished(ctx, record.jobId, record.executionAttempt, publicationOf(descriptor));
   } catch (error) {
-    throw new WcolError(classOf(error), `${messageOf(error)}; the job's result may be published all the same`);
+    throw new WcolError("retryable", `attempt ${record.executionAttempt} was lost, and its publication could not be looked for: ${messageOf(error)}`);
   }
 }
 

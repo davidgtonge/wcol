@@ -187,6 +187,19 @@ describe("a job's transitions", () => {
     assert.match(record.state === "failed" ? record.error : "", /^failed after 3 attempts: x/);
   });
 
+  it("says that a publication whose tries ran out may be published, however long its cause", () => {
+    const warning = "; its result may be published all the same";
+    const last = openJob({ publishing: { tries: MAX_ATTEMPTS } });
+    const said = (message: string) => {
+      const { record, step } = failedAttempt(last, "retryable", message);
+      assert.deepEqual(step, { kind: "exhausted", of: "publication" });
+      return record.state === "failed" ? record.error : "";
+    };
+    assert.equal(said("R2 500"), `publishing failed 3 times: R2 500${warning}`);
+    const error = said("x".repeat(10_000));
+    assert.deepEqual([error.length, error.startsWith("publishing failed 3 times: xxx"), error.endsWith(`xxx${warning}`)], [500, true, true]);
+  });
+
   it("lets recovery take a job whose publication failed at once, its try counted when it began", () => {
     const publishing = { tries: 1 };
     const { record, step } = failedAttempt(openJob({ publishing, leaseUntil: 99 }), "retryable", "R2 unavailable");

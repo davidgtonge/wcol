@@ -1,9 +1,14 @@
 use super::*;
-use crate::agg::State;
+use crate::agg::{Agg, State, MAX_COUNT};
+use crate::arena::Slot;
+use crate::bytes::le_u32;
 use crate::pack::MAX_FIXED;
-use crate::schema::{canonical_key_hash, put_key, Part, Proofs, APPROX_DISTINCT, COUNT_DISTINCT};
+use crate::schema::{
+    canonical_key_hash, is_canonical_key, put_key, Part, Proofs, APPROX_DISTINCT, COUNT_DISTINCT,
+};
 use crate::sketch::{DENSE, SPARSE};
-use crate::stream::MAX_FRAME;
+use crate::stream::{MAX_FRAME, MAX_PAYLOAD};
+use crate::table::Batch;
 use crate::testutil::{spec, Groups};
 
 /// GROUP BY (int, string, float) with COUNT, SUM, MIN of a float, and an approx distinct.
@@ -105,9 +110,11 @@ fn decoded(s: &Schema, payload: &[u8], slice: usize) -> (Header, Groups) {
             s,
             &header,
             start..end,
-            &mut offsets[start..],
-            &mut hashes[start..],
-            &mut rows[start * rw..],
+            RowsOut {
+                key_offsets: &mut offsets[start..],
+                hashes: &mut hashes[start..],
+                states: &mut rows[start * rw..],
+            },
         );
     }
     let mut g = Groups::of(s);
@@ -552,9 +559,11 @@ fn no_byte_changed_anywhere_makes_open_panic() {
                     &s,
                     &header,
                     0..n,
-                    &mut offsets,
-                    &mut hashes,
-                    &mut rows,
+                    RowsOut {
+                        key_offsets: &mut offsets,
+                        hashes: &mut hashes,
+                        states: &mut rows,
+                    },
                 );
             }
         }

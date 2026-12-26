@@ -20,7 +20,7 @@ use std::thread::{Builder, JoinHandle};
 
 use napi_sys::{self as sys, napi_callback_info, napi_env, napi_value};
 use wcol::alloc_track;
-use wcol::package::cpu_runs_this;
+use wcol::package::{cpu_runs_this, PANICKED};
 
 use crate::gate::Gate;
 
@@ -30,9 +30,9 @@ pub enum Js {
     Number(f64),
     Text(String),
     /// An `ArrayBuffer` over these numbers where they are.
-    Numbers(Box<dyn Numbers>),
+    Numbers(Numbers),
     /// What JavaScript can only give back ([`Call::held`]), dropped once it is garbage.
-    Held(Box<dyn Any>),
+    Held(Box<dyn Any + Send>),
 }
 
 impl From<&str> for Js {
@@ -41,27 +41,72 @@ impl From<&str> for Js {
     }
 }
 
-/// Numbers an `ArrayBuffer` can hold: a vector of plain values.
-pub trait Numbers: Send {
-    /// Where its values are, which stays so while it lives, and how many bytes they take.
-    fn span(&mut self) -> (*mut c_void, usize);
+/// Numbers an `ArrayBuffer` can hold: a vector of plain values, of each type an answer has.
+pub enum Numbers {
+    U8(Vec<u8>),
+    I32(Vec<i32>),
+    U32(Vec<u32>),
+    I64(Vec<i64>),
+    F64(Vec<f64>),
 }
 
 macro_rules! numbers {
-    ($($plain:ty),*) => {$(
-        impl Numbers for Vec<$plain> {
+    ($($of:ident($plain:ty)),*) => {
+        impl Numbers {
+            /// Where its values are, which stays so while it lives, and how many bytes they
+            /// take.
             fn span(&mut self) -> (*mut c_void, usize) {
-                (self.as_mut_ptr().cast(), size_of_val(self.as_slice()))
+                match self {
+                    $(Self::$of(values) => {
+                        (values.as_mut_ptr().cast(), size_of_val(values.as_slice()))
+                    })*
+                }
+            }
+
+            /// The vector it is, for a test to read back.
+            #[cfg(test)]
+            fn vector(&self) -> &dyn Any {
+                match self {
+                    $(Self::$of(values) => values,)*
+                }
             }
         }
-        impl From<Vec<$plain>> for Js {
-            fn from(values: Vec<$plain>) -> Self {
-                Self::Numbers(Box::new(values))
+        $(
+            impl From<Vec<$plain>> for Js {
+                fn from(values: Vec<$plain>) -> Self {
+                    Self::Numbers(Numbers::$of(values))
+                }
             }
-        }
-    )*};
+        )*
+    };
 }
-numbers!(u8, i32, u32, i64, f64);
+numbers!(U8(u8), I32(i32), U32(u32), I64(i64), F64(f64));
+
+/// What a test reads back of a value, which is the wrong test if the value is another.
+#[cfg(test)]
+impl Js {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            _ => panic!("not a text"),
+        }
+    }
+
+    pub fn number(&self) -> f64 {
+        match self {
+            Self::Number(number) => *number,
+            _ => panic!("not a number"),
+        }
+    }
+
+    pub fn numbers<T: 'static>(&self) -> &[T] {
+        let Self::Numbers(numbers) = self else {
+            panic!("not numbers");
+        };
+        let numbers = numbers.vector();
+        numbers.downcast_ref::<Vec<T>>().expect("numbers of T")
+    }
+}
 
 /// An exported function.
 pub type Function = fn(&Call) -> Result<Js, String>;
@@ -77,7 +122,7 @@ impl Call {
     pub fn text(&self, at: usize) -> Result<String, String> {
         let (env, value) = (self.env, self.args[at]);
         let read = |to: *mut c_char, room| {
-            // SAFETY: `to` is null, or has `room` bytes.
+            // SAFETY: `env` and `value` are this call's; `to` is null, or has `room` bytes.
             given("a string", |length| unsafe {
                 sys::napi_get_value_string_utf8(env, value, to, room, length)
             })
@@ -96,7 +141,7 @@ impl Call {
         let held = unsafe {
             let (env, value) = (self.env, self.args[at]);
             let held = |to| sys::napi_get_value_external(env, value, to);
-            &*given("a held value", held)?.cast::<Box<dyn Any>>()
+            &*given("a held value", held)?.cast::<Box<dyn Any + Send>>()
         };
         let other = || format!("argument {at} is not a {}", type_name::<T>());
         held.downcast_ref().ok_or_else(other)
@@ -120,7 +165,8 @@ impl Call {
         }));
         // SAFETY: `running` lives until `ended` frees it: the function calls that once, when its
         // last holder, the `Callback`, has let it go and every call of it is done. `spawn`
-        // drops `work`, and the `Callback` in it, if it cannot start a thread.
+        // drops `work`, and the `Callback` in it, if it cannot start a thread. Only JavaScript's
+        // thread reads or writes `running`: here, in `leave` and in `ended`.
         unsafe {
             let function = given("a callback", |to| {
                 sys::napi_create_threadsafe_function(
@@ -163,9 +209,13 @@ unsafe impl Sync for Callback {}
 
 impl Callback {
     /// Call it with `args` once JavaScript's thread is free, after the calls before this one.
-    pub fn call(&self, args: Vec<Js>) {
+    pub fn call(&self, args: Vec<Js>)
+    where
+        Js: Send,
+    {
         let args = Box::into_raw(Box::new(args));
-        // SAFETY: `deliver` takes the box back, unless the call was not queued.
+        // SAFETY: `deliver` takes the box back, on JavaScript's thread, which `Js` may go to,
+        // unless the call was not queued.
         unsafe {
             let mode = sys::ThreadsafeFunctionCallMode::nonblocking;
             if sys::napi_call_threadsafe_function(self.0, args.cast(), mode) != sys::Status::napi_ok
@@ -285,12 +335,14 @@ unsafe fn text(env: napi_env, value: String) -> Result<napi_value, String> {
 
 /// # Safety
 /// As [`js`].
-unsafe fn numbers(env: napi_env, mut values: Box<dyn Numbers>) -> Result<napi_value, String> {
+unsafe fn numbers(env: napi_env, values: Numbers) -> Result<napi_value, String> {
+    // `free` is given the box; the ArrayBuffer's bytes are the vector's own, which do not move.
+    let mut values = Box::new(values);
     let (at, bytes) = values.span();
-    let values = Box::into_raw(Box::new(values));
+    let values = Box::into_raw(values);
     unsafe extern "C" fn free(_: napi_env, _: *mut c_void, values: *mut c_void) {
-        // SAFETY: boxed below, and freed once, when the ArrayBuffer is garbage.
-        drop(unsafe { Box::from_raw(values.cast::<Box<dyn Numbers>>()) });
+        // SAFETY: boxed above, and freed once, when the ArrayBuffer is garbage.
+        drop(unsafe { Box::from_raw(values.cast::<Numbers>()) });
     }
     // SAFETY: the caller's; the values stay where they are until `free`.
     unsafe {
@@ -303,16 +355,19 @@ unsafe fn numbers(env: napi_env, mut values: Box<dyn Numbers>) -> Result<napi_va
 
 /// # Safety
 /// As [`js`].
-unsafe fn external(env: napi_env, held: Box<dyn Any>) -> Result<napi_value, String> {
+unsafe fn external(env: napi_env, held: Box<dyn Any + Send>) -> Result<napi_value, String> {
     unsafe extern "C" fn free(_: napi_env, held: *mut c_void, _: *mut c_void) {
         // SAFETY: boxed below, and freed once.
-        drop(unsafe { Box::from_raw(held.cast::<Box<dyn Any>>()) });
+        drop(unsafe { Box::from_raw(held.cast::<Box<dyn Any + Send>>()) });
     }
     let held = Box::into_raw(Box::new(held));
-    // SAFETY: the caller's.
-    given("a held value", |to| unsafe {
-        sys::napi_create_external(env, held.cast(), Some(free), null_mut(), to)
-    })
+    // SAFETY: the caller's; a value Node.js did not take is still this function's to free.
+    unsafe {
+        given("a held value", |to| {
+            sys::napi_create_external(env, held.cast(), Some(free), null_mut(), to)
+        })
+        .inspect_err(|_| drop(Box::from_raw(held)))
+    }
 }
 
 /// Every exported function's way in: `data` is the [`Function`].
@@ -327,7 +382,7 @@ unsafe extern "C" fn enter(env: napi_env, info: napi_callback_info) -> napi_valu
             return null_mut();
         };
         let ran = catch_unwind(AssertUnwindSafe(|| function(&Call { env, args })));
-        let ran = ran.unwrap_or_else(|_| Err("a panic, whose message is on stderr".into()));
+        let ran = ran.unwrap_or_else(|_| Err(PANICKED.into()));
         let made = ran.and_then(|value| js(env, value));
         made.unwrap_or_else(|why| {
             let why = why.replace('\0', "") + "\0";

@@ -11,7 +11,7 @@
 //! Once the streams end, the resident groups spill too, and each partition is rebuilt in the
 //! emptied table, one at a time: its segments read back a block at a time through one buffer,
 //! their groups upserted as an input frame's are, with the hashes they carry, and the table
-//! output as one that never spilled is ([`output_table`]). Every group of a partition is
+//! output as one that never spilled is ([`output::output_table`]). Every group of a partition is
 //! complete, its every spill being in that partition, so each group is output once. A table
 //! that appended rows ([`crate::bypass`]) holds a key in several groups, which spill to the
 //! same partition and so combine in its rebuild, which always finds groups by key.
@@ -53,119 +53,37 @@
 //! host holds nothing of is not sealed there. The list of kept blocks counts within the bytes
 //! the host grants for them.
 //!
-//! A ranked output is cut a partition at a time, as a table that never spilled is ([`rank`]): a
-//! reducer outputs up to the rank's groups a partition, which the finaliser cuts again.
+//! A ranked output is cut a partition at a time, as a table that never spilled is
+//! ([`crate::rank`]): a reducer outputs up to the rank's groups a partition, which the finaliser
+//! cuts again.
 //!
 //! A block [`run::next`] calls corrupt (one longer than the buffer holds, a check that does not
 //! match, key or sketch bytes not framed as a segment's, or a segment that ends partway through
 //! a block) fails the job before any of its groups is used.
 
-use crate::agg::{self, merge_row, Agg, AggError};
+use crate::agg;
 use crate::bypass;
 use crate::columns::Widen;
-use crate::fold;
-use crate::frame;
+use crate::grow::{give_back, refit};
 use crate::key;
-use crate::pack::{Packing, CANONICAL, MAX_FIXED};
-use crate::rank;
-use crate::run::{self, Next, Segment, Shape};
+use crate::machine::issue;
+use crate::pack::MAX_FIXED;
+use crate::run::{self, Segment, Shape};
 use crate::schema::{group_hash, Keys, Schema};
-use crate::stream::HEADER_BYTES;
-use crate::table::{
-    self, clear, retain_counts, retain_ids, upsert, Batch, Consumed, Find, FoldError, GroupTable,
-    Part,
-};
-use crate::{
-    ask_to_grow, ask_to_widen, filled, give_back, issue, make_room, refit, table_rows, upserted,
-    vec_with, Charge, Config, Error, Group, Growth, Io, Phase, Reducer, Run, Then,
-};
+use crate::table::{clear, upsert, Batch, Consumed, Find, GroupTable, Part};
+use crate::{filled, oom, Charge, Config, Error, Growth, Io, Phase, Reducer, Run, Then};
 
-/// What a reducer's spill moved, counted as each write and read is issued: a failed one fails
-/// the job, so nothing counted is undone.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SpillStats {
-    /// Runs spilled from the table: the groups written to them and their bytes.
-    pub spilled: Volume,
-    /// Segments rebuilds read (as `runs`): the groups taken from them and the bytes read.
-    pub read: Volume,
-    /// Spills started because the host refused to grow the table.
-    pub refused: Triggers,
-    /// Spills started because the table was already at its planned size. The rest of
-    /// `spilled.runs` are the groups resident once the streams end, or once a partition that
-    /// split is read.
-    pub at_size: Triggers,
-    /// Bytes of spilled blocks kept in memory rather than written to the host, within
-    /// `spilled.bytes`.
-    pub in_memory: u64,
-    /// Partitions rebuilt.
-    pub rebuilt: u64,
-    /// Partitions that filled the table while rebuilt, and split.
-    pub split: u64,
-    /// The bytes this reducer's sealed runs hold on the host, which keeps them until the task
-    /// ends. Summed across reducers, what they held at once.
-    pub peak_run_bytes: u64,
-}
+mod blocks;
+mod output;
+mod rebuild;
+mod stats;
 
-/// Spills, by what the full table needed: room for more groups, key bytes or sketch bytes, or a
-/// wider state column.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Triggers {
-    pub groups: u64,
-    pub keys: u64,
-    pub sketches: u64,
-    pub widen: u64,
-}
-
-impl Triggers {
-    pub fn total(&self) -> u64 {
-        self.groups + self.keys + self.sketches + self.widen
-    }
-
-    /// The spills for want of the table's `part`.
-    pub(crate) fn of(&mut self, part: Part) -> &mut u64 {
-        match part {
-            Part::Groups => &mut self.groups,
-            Part::Keys => &mut self.keys,
-            Part::Sketches => &mut self.sketches,
-        }
-    }
-
-    fn absorb(&mut self, other: Self) {
-        self.groups += other.groups;
-        self.keys += other.keys;
-        self.sketches += other.sketches;
-        self.widen += other.widen;
-    }
-}
-
-/// Runs, groups (`records`) and bytes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Volume {
-    pub runs: u64,
-    pub records: u64,
-    pub bytes: u64,
-}
-
-impl SpillStats {
-    pub fn absorb(&mut self, other: Self) {
-        self.spilled.absorb(other.spilled);
-        self.read.absorb(other.read);
-        self.refused.absorb(other.refused);
-        self.at_size.absorb(other.at_size);
-        self.in_memory += other.in_memory;
-        self.rebuilt += other.rebuilt;
-        self.split += other.split;
-        self.peak_run_bytes += other.peak_run_bytes;
-    }
-}
-
-impl Volume {
-    fn absorb(&mut self, other: Self) {
-        self.runs += other.runs;
-        self.records += other.records;
-        self.bytes += other.bytes;
-    }
-}
+pub(crate) use blocks::{block_budget, blocks_bytes, unused_grant, Blocks};
+use blocks::{keep, place, Place};
+use output::hold;
+pub(crate) use output::{fold, send};
+pub(crate) use rebuild::{end_intake, projected, read_done, rebuild};
+pub use stats::{SpillStats, Volume};
 
 /// Partitions a spill splits groups into: one a value of a digit.
 pub(crate) const FAN: usize = 1 << BITS;
@@ -199,89 +117,6 @@ pub(crate) enum By {
 pub(crate) enum Fold {
     Ends,
     Continues,
-}
-
-/// Spilled blocks kept in memory, in the order written, so by run and offset, each its own
-/// length; the bytes they hold, and those the host granted to keep them and their list, which
-/// stay with the reducer.
-#[derive(Default)]
-pub(crate) struct Blocks {
-    kept: Vec<Kept>,
-    held: usize,
-    pub(crate) granted: usize,
-    /// The host refused bytes for the run being written: the rest of it goes to the host.
-    pub(crate) refused: bool,
-}
-
-/// A block kept in memory, and where it lies in its run.
-type Kept = ((u64, u64), Box<[u8]>);
-
-/// Where a run's next block goes.
-#[derive(Clone, Copy)]
-enum Place {
-    Memory,
-    Host,
-    /// Memory once the host grants these bytes more.
-    Ask(usize),
-}
-
-/// [`Config::block_memory`] is shared by the blocks kept in memory and a table past the
-/// config's size (`most_held`), a rebuild's or a receiving one's before its first spill, so
-/// that the two stay within [`Reducer::bytes_for`] together: what it leaves the one when the
-/// other holds `taken`.
-///
-/// [`Config::block_memory`]: crate::Config::block_memory
-pub(crate) fn block_budget(r: &Reducer, taken: usize) -> usize {
-    r.config.block_memory.saturating_sub(taken)
-}
-
-/// Where a run's next block goes: memory, while the bytes granted hold a spill block more and
-/// the list's room for it ([`list_bytes`]); short of them, ask the host for twice what it
-/// granted, as the table grows, up to what [`block_budget`] leaves past the table;
-/// past that, or refused, the host. Nothing a spill does frees a kept block, and a refusal
-/// holds for the rest of the run, so once a block goes to the host the rest of its run does:
-/// the host holds a suffix of each run.
-fn place(r: &Reducer) -> Place {
-    let most = block_budget(r, r.held.saturating_sub(r.dims.most_held));
-    let (io, b) = (r.config.io_bytes, &r.blocks);
-    let need = b
-        .held
-        .saturating_add(io)
-        .saturating_add(list_bytes(&b.kept));
-    if b.refused || need > most {
-        return Place::Host;
-    }
-    match need <= b.granted {
-        true => Place::Memory,
-        false => Place::Ask(b.granted.max(io).min(most - b.granted)),
-    }
-}
-
-/// The bytes the kept blocks and their list hold.
-pub(crate) fn blocks_bytes(b: &Blocks) -> usize {
-    b.held + b.kept.capacity() * size_of::<Kept>()
-}
-
-/// The bytes the host granted for blocks that the kept blocks and their list no longer hold:
-/// those a rebuild read.
-pub(crate) fn unused_grant(b: &Blocks) -> usize {
-    b.granted.saturating_sub(blocks_bytes(b))
-}
-
-/// The bytes the list of kept blocks holds while it takes one more: its buffer, and when that
-/// is full, the one it grows to ([`more_kept`]) beside it.
-fn list_bytes(kept: &Vec<Kept>) -> usize {
-    let (len, capacity) = (kept.len(), kept.capacity());
-    let grown = match len < capacity {
-        true => 0,
-        false => capacity + more_kept(capacity),
-    };
-    (capacity + grown) * size_of::<Kept>()
-}
-
-/// Entries a full list of kept blocks of `capacity` grows by: it doubles, from 4.
-fn more_kept(capacity: usize) -> usize {
-    capacity.max(4)
 }
 
 /// The group the pairs of a segment that split by their group share: none yet, one (the hash
@@ -416,13 +251,11 @@ pub(crate) fn start_spill(r: &mut Reducer, then: Then, widen: Option<Widen>) -> 
     // a reducer that never spills never holds them.
     if r.ws.spill.is_empty() {
         let room = room(&r.config);
-        r.ws.spill = filled(r.config.io_bytes, 0).map_err(|_| Error::OutOfMemory)?;
-        r.ws.encoded = filled(run::zip_bytes(room), 0).map_err(|_| Error::OutOfMemory)?;
-        r.ws.decoded = filled(room, 0).map_err(|_| Error::OutOfMemory)?;
+        r.ws.spill = filled(r.config.io_bytes, 0).map_err(oom)?;
+        r.ws.encoded = filled(run::zip_bytes(room), 0).map_err(oom)?;
+        r.ws.decoded = filled(room, 0).map_err(oom)?;
         let most = most_partitions(&r.config.schema);
-        r.partitions
-            .try_reserve_exact(most)
-            .map_err(|_| Error::OutOfMemory)?;
+        r.partitions.try_reserve_exact(most).map_err(oom)?;
     }
     r.charge(Charge::Finalize);
     let split = match r.target {
@@ -710,7 +543,7 @@ pub(crate) fn sealed(
 /// Rebuild the next partition that holds segments, the last created first, so that a split
 /// partition's children come before the partitions after it, from its newest segment; once
 /// none is left, close.
-pub(crate) fn next_partition(r: &mut Reducer) {
+fn next_partition(r: &mut Reducer) {
     if let Some(target) = r.target.take() {
         settle_folds(r, target);
     }
@@ -750,260 +583,6 @@ fn settle_folds(r: &mut Reducer, target: Target) {
     }
 }
 
-/// One move of the rebuild: apply the decoded groups of the block at hand, decode its next
-/// ones, or find the next block, reading the segment's next bytes as it needs and taking the
-/// segment its header links once it is exhausted.
-pub(crate) fn rebuild(r: &mut Reducer) -> Result<(), Error> {
-    let b = rebuilding(r)?;
-    let (block, decoded, next) = (b.cursor.block, b.decoded.1, b.next);
-    let (segment, fetched, shape) = (b.segment, b.cursor.fetched, b.shape);
-    if block.n > 0 {
-        if next < decoded {
-            r.charge(Charge::Upsert);
-            return apply_block(r);
-        }
-        if decoded < block.n {
-            r.charge(Charge::Decode);
-            return decode_block(r);
-        }
-        let b = rebuilding_mut(r)?;
-        b.cursor.pos += block.len;
-        (b.cursor.block, b.decoded, b.next) = (run::Block::default(), (0, 0), 0);
-        return Ok(());
-    }
-    if fetched == 0 {
-        return read_segment(r);
-    }
-    let shape = match shape {
-        Some(shape) => shape,
-        None => open_segment(r, segment)?,
-    };
-    let room = room(&r.config);
-    let b = r.rebuild.as_mut().ok_or(NO_REBUILD)?;
-    let unread = &r.ws.read[b.cursor.pos..b.cursor.end];
-    let (place, more) = (run::place(b.cursor), b.cursor.fetched < segment.bytes);
-    match run::next(unread, place, more, shape, room, &mut r.ws.decoded) {
-        Next::Block(block) => b.cursor.block = block,
-        Next::Refill => read_segment(r)?,
-        Next::Exhausted => {
-            r.stats.spill.read.runs += 1;
-            match b.previous.take() {
-                Some(previous) => {
-                    (b.segment, b.shape) = (previous, None);
-                    b.cursor = run::Cursor::default();
-                }
-                None => end_rebuild(r)?,
-            }
-        }
-        Next::Corrupt => return Err(Error::CorruptRun(segment.run)),
-    }
-    Ok(())
-}
-
-const NO_REBUILD: Error = Error::Internal("no partition to rebuild");
-
-fn rebuilding(r: &Reducer) -> Result<&Rebuild, Error> {
-    r.rebuild.as_ref().ok_or(NO_REBUILD)
-}
-
-fn rebuilding_mut(r: &mut Reducer) -> Result<&mut Rebuild, Error> {
-    r.rebuild.as_mut().ok_or(NO_REBUILD)
-}
-
-/// The read the rebuild issued has filled `len` bytes after the `keep` left unread.
-pub(crate) fn read_done(b: &mut Rebuild, keep: usize, len: usize) {
-    b.cursor = run::after_read(b.cursor, keep, len);
-    b.read += len as u64;
-}
-
-/// The bytes a table holding `held` now would hold with every group of the partition being
-/// rebuilt, were the rest of its segments to fill it as fast as those read so far did: more
-/// than it needs when later segments repeat earlier keys. `held` outside a rebuild.
-pub(crate) fn projected(r: &Reducer, held: usize) -> usize {
-    match &r.rebuild {
-        Some(b) if b.read > 0 => {
-            let at = held as u128 * u128::from(b.bytes.max(b.read)) / u128::from(b.read);
-            usize::try_from(at).unwrap_or(usize::MAX)
-        }
-        _ => held,
-    }
-}
-
-/// Every segment of the partition is read: output its groups, or, when it split, spill the
-/// rest of them to its children too.
-fn end_rebuild(r: &mut Reducer) -> Result<(), Error> {
-    match (r.target, r.table.is_empty()) {
-        (Some(_), false) => start_spill(r, Then::Finish, None),
-        (Some(_), true) => {
-            next_partition(r);
-            Ok(())
-        }
-        (None, _) => {
-            output_table(r);
-            Ok(())
-        }
-    }
-}
-
-/// Read the segment's next bytes into the read buffer, after those still unread: take the
-/// block kept in memory there, or have the host fill the buffer. The first read from the host
-/// allocates the buffer, as the first spill the spill block.
-fn read_segment(r: &mut Reducer) -> Result<(), Error> {
-    let b = r.rebuild.as_ref().ok_or(NO_REBUILD)?;
-    let segment = b.segment;
-    let at = segment.offset + b.cursor.fetched;
-    if at < segment.memory {
-        return take_block(r, segment.run, at);
-    }
-    // A kept block taken as the buffer holds its own length: the host fills a whole one.
-    if r.ws.read.len() < r.config.io_bytes {
-        r.ws.read = Box::default();
-        r.ws.read = filled(r.config.io_bytes, 0).map_err(|_| Error::OutOfMemory)?;
-    }
-    let b = r.rebuild.as_ref().ok_or(NO_REBUILD)?;
-    let (keep, len) = run::refill(&mut r.ws.read, b.cursor, segment.bytes);
-    r.stats.spill.read.bytes += len as u64;
-    issue(
-        r,
-        Io::Read {
-            run: segment.run,
-            offset: at - segment.memory,
-            until: segment.offset + segment.bytes - segment.memory,
-            keep,
-            len,
-        },
-    );
-    Ok(())
-}
-
-/// Keep the block just written to `run`, `len` bytes of the spill block, in memory, in a buffer
-/// of its length: a partition's last block of a spill is mostly short. `run` as the write
-/// leaves it.
-fn keep(r: &mut Reducer, run: Run, len: usize) -> Result<Run, Error> {
-    let mut block = vec_with(len).map_err(|_| Error::OutOfMemory)?;
-    block.extend_from_slice(&r.ws.spill[..len]);
-    // The list grows as [`place`] counted it.
-    let kept = &mut r.blocks.kept;
-    if kept.len() == kept.capacity() {
-        let more = more_kept(kept.capacity());
-        kept.try_reserve_exact(more)
-            .map_err(|_| Error::OutOfMemory)?;
-    }
-    kept.push(((run.id, run.bytes), block.into_boxed_slice()));
-    r.blocks.held += len;
-    r.stats.spill.in_memory += len as u64;
-    let len = len as u64;
-    Ok(Run {
-        bytes: run.bytes + len,
-        memory: run.memory + len,
-        ..run
-    })
-}
-
-/// Read the block kept in memory at `at` of `run`: it becomes the read buffer, as a read the
-/// host fills, and is freed with the buffer it replaces. A block is whole, so nothing is left
-/// unread of the one before.
-fn take_block(r: &mut Reducer, run: u64, at: u64) -> Result<(), Error> {
-    let kept = &mut r.blocks.kept;
-    let missing = Error::Internal("a block kept in memory is missing");
-    let i = kept.binary_search_by_key(&(run, at), |k| k.0);
-    let (_, block) = kept.remove(i.map_err(|_| missing)?);
-    let len = block.len();
-    r.blocks.held -= len;
-    let b = r.rebuild.as_mut().ok_or(NO_REBUILD)?;
-    if b.cursor.pos != b.cursor.end {
-        return Err(Error::Internal("a block in memory follows part of another"));
-    }
-    r.ws.read = block;
-    read_done(b, 0, len);
-    r.stats.spill.read.bytes += len as u64;
-    Ok(())
-}
-
-/// The segment's first read is in: take its widths and the segment before it from its header,
-/// and its blocks from after it. A header that does not describe these columns at widths they
-/// take is a corrupt run.
-fn open_segment(r: &mut Reducer, segment: Segment) -> Result<Shape, Error> {
-    let (s, corrupt) = (&r.config.schema, Error::CorruptRun(segment.run));
-    let b = r.rebuild.as_mut().ok_or(NO_REBUILD)?;
-    let columns = s.columns().columns();
-    let bytes = &r.ws.read[b.cursor.pos..b.cursor.end];
-    let (previous, description) = run::header(bytes, s.run_key(), columns).ok_or(corrupt)?;
-    let widths = &mut r.ws.widths[READ * columns..][..columns];
-    if !s.columns().described(description, widths) {
-        return Err(corrupt);
-    }
-    let shape = s.run_shape(widths);
-    b.cursor.pos += run::header_len(columns);
-    (b.shape, b.previous) = (Some(shape), previous);
-    Ok(shape)
-}
-
-/// Decode the block's next groups into the workspace, as many as a frame's slice holds: each
-/// key's start in the block's keys, its hash, and its row, its sketches located in the block's
-/// sketch bytes.
-fn decode_block(r: &mut Reducer) -> Result<(), Error> {
-    let (s, rw, columns) = (
-        &r.config.schema,
-        r.dims.row_words,
-        r.config.schema.columns(),
-    );
-    let b = r.rebuild.as_mut().ok_or(NO_REBUILD)?;
-    let shape = b.shape.ok_or(Error::Internal("a block of no segment"))?;
-    let (cursor, from) = (b.cursor, b.decoded.1);
-    let n = cursor.block.n;
-    let to = (from + r.dims.frame_rows).min(n);
-    let ws = &mut r.ws;
-    let block = laid_out(&ws.read, &ws.decoded, cursor);
-    let widths = &ws.widths[READ * columns.columns()..][..columns.columns()];
-    let sketches = &block[run::sketch_bytes(block, shape, n)];
-    for (j, i) in (from..to).enumerate() {
-        ws.key_offsets[j] = run::key_in(block, shape, n, i).start as u32;
-        ws.hashes[j] = run::hash(block, shape, n, i);
-    }
-    let rows = &mut ws.rows[..(to - from) * rw];
-    for (c, &w) in widths.iter().enumerate() {
-        let w = usize::from(w);
-        let values = &run::column(block, shape, widths, n, c)[from * w..to * w];
-        columns.get_column(c, w, values, rows, rw);
-    }
-    if shape.sketches > 0 {
-        for (j, i) in (from..to).enumerate() {
-            let at = run::sketches_in(block, shape, n, i).start;
-            agg::locate_held(s.aggs(), &mut rows[j * rw..][..rw], sketches, at);
-        }
-    }
-    ws.key_offsets[to - from] = run::key_in(block, shape, n, to - 1).end as u32;
-    r.stats.spill.read.records += (to - from) as u64;
-    (b.decoded, b.next) = ((from, to), from);
-    Ok(())
-}
-
-/// Apply the decoded groups not yet applied, growing the table or spilling when it fills, as an
-/// input frame's rows are.
-fn apply_block(r: &mut Reducer) -> Result<(), Error> {
-    let rw = r.dims.row_words;
-    let b = rebuilding(r)?;
-    let shape = b.shape.ok_or(Error::Internal("a block of no segment"))?;
-    let (cursor, (start, end)) = (b.cursor, b.decoded);
-    let (from, to, n) = (b.next - start, end - start, cursor.block.n);
-    let ws = &mut r.ws;
-    let block = laid_out(&ws.read, &ws.decoded, cursor);
-    let batch = Batch {
-        key_offsets: &ws.key_offsets[from..=to],
-        keys: &block[run::keys(block, shape, n)],
-        hashes: &ws.hashes[from..to],
-        rows: &ws.rows[from * rw..to * rw],
-        sketches: &block[run::sketch_bytes(block, shape, n)],
-    };
-    let before = r.table.len();
-    let consumed = upsert(&mut r.table, batch, &mut ws.ids);
-    let consumed = consumed.map_err(Error::Aggregate)?;
-    let applied = upserted(r, consumed, before, to - from)?;
-    rebuilding_mut(r)?.next += applied;
-    make_room(r, consumed)
-}
-
 /// Where `ws.widths` holds the widths of the segment being read, and of the run being written:
 /// a column's width a byte, each set [`crate::columns::Layout::columns`] long.
 pub(crate) const READ: usize = 0;
@@ -1026,15 +605,6 @@ fn put_header(r: &mut Reducer, previous: Option<Segment>) -> usize {
 pub(crate) fn room(config: &Config) -> usize {
     let header = run::header_len(config.schema.columns().columns());
     config.io_bytes.saturating_sub(header)
-}
-
-/// The block at `cursor`, as laid out: where it lies in the read buffer `read`, or, for an LZ4
-/// block, `decoded` from it.
-fn laid_out<'a>(read: &'a [u8], decoded: &'a [u8], cursor: run::Cursor) -> &'a [u8] {
-    match cursor.block.decoded {
-        Some(len) => &decoded[..len],
-        None => &read[cursor.pos..cursor.pos + cursor.block.len],
-    }
 }
 
 /// How many of the resident groups `ids`, from the first, a block of `room` bytes holds, and
@@ -1070,243 +640,6 @@ fn fitting(
         key_bytes += key;
     }
     (ids.len(), key_bytes)
-}
-
-/// Output the table's groups, which are whole: those that never spilled, or a rebuilt
-/// partition's. Pairs fold into their groups first ([`fold`]). Groups go in table order,
-/// straight from the table, those a HAVING drops gone and a rank having cut them first without
-/// sorting them all, or a cut to any to the first it still owes.
-pub(crate) fn output_table(r: &mut Reducer) {
-    match r.config.schema.pairs() {
-        true => r.phase = Phase::Folding,
-        false => output_groups(r),
-    }
-}
-
-fn output_groups(r: &mut Reducer) {
-    r.charge(Charge::Finalize);
-    let ws = &mut r.ws;
-    if let Some(having) = r.config.limit.having {
-        let word = agg::row_words(&r.config.schema.aggs()[..having.aggregate]);
-        retain_counts(&mut r.table, word, having.min..=having.max, &mut ws.order);
-    }
-    if let Some(owed) = r.owed {
-        let kept = r.table.len().min(owed);
-        if kept < r.table.len() {
-            let first = &mut ws.order[..kept];
-            for (id, slot) in first.iter_mut().enumerate() {
-                *slot = id as u32;
-            }
-            retain_ids(&mut r.table, first);
-        }
-        r.owed = Some(owed - kept);
-    }
-    if let Some(rank) = r.dims.rank {
-        rank::cut_table(
-            &mut r.table,
-            rank.word,
-            r.config.ties(),
-            &mut ws.top,
-            &mut ws.order,
-            &mut ws.held.key,
-        );
-    }
-    r.phase = Phase::Sending { next: 0 };
-}
-
-/// Fold the table's pairs into their groups, in place, and output the groups. Pairs of one
-/// group fold into `ws.folded` instead, which holds any count or sum at its widest: a
-/// partition whose pairs are one group's, split by their own hash ([`Fold`]), leaves the group
-/// there for the next one's to fold into, and the last outputs it from the emptied table. Each
-/// pair is a group's once: a pair spilled twice met itself in this partition's rebuild, whose
-/// table holds each key once.
-///
-/// When the table has too narrow a column ([`table::fold_widen`]), or too little arena
-/// ([`table::fold_room`]), for what folding its pairs adds up to, it asks to grow first, as a
-/// merge that stops would, and folds once the host grants it; refused, it spills the pairs,
-/// splitting them, and each partition folds fewer. A partition of one group's pairs, which
-/// fold into `ws.folded`, widens nothing.
-pub(crate) fn fold(r: &mut Reducer) -> Result<(), Error> {
-    r.charge(Charge::Finalize);
-    let grouped = r.config.schema.output().grouped();
-    let one_group = !grouped || r.fold == Fold::Continues || r.carried.is_some();
-    if !one_group {
-        if let Some(w) = table::fold_widen(&r.table, &r.config.schema) {
-            return ask_to_widen(r, w);
-        }
-    }
-    let (s, t, ws) = (&r.config.schema, &mut r.table, &mut r.ws);
-    let groups = table::group_pairs(t, s, &mut ws.order);
-    if groups == 1 {
-        fold_one(r)?;
-        return match r.fold {
-            Fold::Continues => {
-                output_done(r);
-                Ok(())
-            }
-            Fold::Ends => {
-                unfold_carried(r)?;
-                output_groups(r);
-                Ok(())
-            }
-        };
-    }
-    if r.fold == Fold::Continues || r.carried.is_some() {
-        return Err(Error::Internal("pairs split by their hash hold two groups"));
-    }
-    if table::fold_room(t, s, &mut ws.order, groups, &mut ws.record).is_some() {
-        table::reindex(t);
-        return ask_to_grow(r, Part::Sketches);
-    }
-    let staging = (&mut ws.rows[..], &mut ws.ids[..], &mut ws.sink);
-    let order = (&mut ws.order[..], groups);
-    table::fold_pairs(t, s, order, s.output().packing(), staging).map_err(|error| match error {
-        FoldError::Aggregate(error) => Error::Aggregate(error),
-        FoldError::NoRoom => Error::Internal("a fold stopped short of the room it checked"),
-    })?;
-    output_groups(r);
-    Ok(())
-}
-
-/// Fold the table's pairs, every one of one group, into `ws.folded`, which holds the group a
-/// partition before left, or starts it, keyed as [`Schema::output`] stores it
-/// ([`Schema::pair_group`]). A pair's contribution merges into it ([`fold::contribute`]); when
-/// every aggregate is a COUNT(DISTINCT), that is counting the present values, reading no state.
-fn fold_one(r: &mut Reducer) -> Result<(), Error> {
-    let (s, t, ws) = (&r.config.schema, &r.table, &mut r.ws);
-    let (pair, g) = (t.key(0), &mut ws.folded);
-    let at = s.pair_group(pair).map_or(0, |(at, _)| at);
-    let out = s.output().packing();
-    let mut key = [0; MAX_FIXED];
-    // A canonical pair's group part packs when its group's key does.
-    let group = match (s.packing(), out) {
-        (Packing::Canonical, Packing::Fixed(_)) => {
-            let len = out.stored_len(&CANONICAL, &pair[..at]);
-            out.store(&CANONICAL, &pair[..at], &mut key);
-            &key[..len]
-        }
-        _ => &pair[..at],
-    };
-    match r.carried {
-        Some(len) if g.key[..len] != *group => {
-            return Err(Error::Internal("pairs split by their hash hold two groups"))
-        }
-        Some(_) => {}
-        None => {
-            g.key[..group.len()].copy_from_slice(group);
-            (g.hash, r.carried) = (group_hash(s, pair), Some(group.len()));
-            g.row.fill(0);
-            g.sketches.clear();
-        }
-    }
-    let present = |id: usize| s.pair_group(t.key(id)).is_some_and(|(_, present)| present);
-    if s.counts_only() {
-        // Each word, a COUNT(DISTINCT), counts the present values.
-        let values = (0..t.len()).filter(|&id| present(id)).count() as u64;
-        g.row.iter_mut().for_each(|count| *count += values);
-        return Ok(());
-    }
-    for id in 0..t.len() {
-        t.row(id, &mut ws.record);
-        fold::contribute(s, present(id), &mut ws.record);
-        merge_into(s.aggs(), g, &ws.record, t.sketches())?;
-    }
-    Ok(())
-}
-
-/// The group the partitions of one group's pairs folded into, in `ws.folded`, back as the
-/// emptied table's one group, its columns widened to hold it: an empty table widens in place,
-/// storing its pairs ([`refit`]).
-fn unfold_carried(r: &mut Reducer) -> Result<(), Error> {
-    let len = r
-        .carried
-        .take()
-        .ok_or(Error::Internal("no carried group"))?;
-    clear(&mut r.table);
-    loop {
-        let g = &r.ws.folded;
-        let batch = Batch {
-            key_offsets: &[0, len as u32],
-            keys: &g.key[..len],
-            hashes: &[g.hash],
-            rows: &g.row,
-            sketches: g.sketches.bytes(),
-        };
-        table::store_as(&mut r.table, r.config.schema.output().packing());
-        match upsert(&mut r.table, batch, &mut r.ws.ids) {
-            Ok(Consumed::All) => return Ok(()),
-            Ok(Consumed::Narrow(0, w)) => {
-                table::store_as(&mut r.table, r.config.schema.packing());
-                refit(r, w)?;
-            }
-            _ => return Err(Error::Internal("a group does not fit its own table again")),
-        }
-    }
-}
-
-/// Send the table's groups from `next` as one frame, as many as fit it, read where they lie;
-/// or, every group sent, empty the table for the next partition.
-pub(crate) fn send(r: &mut Reducer, next: usize) -> Result<(), Error> {
-    let end = r.table.len();
-    if next == end {
-        output_done(r);
-        return Ok(());
-    }
-    let mut rows = table_rows(&r.table, &r.written_at, &mut r.ws, next..end);
-    let (groups, bytes) = frame::fitting(r.config.written(), r.dims.payload, &mut rows);
-    // An empty frame takes a group's row and sketches at their largest: only a key longer than a
-    // frame holds does not fit it.
-    if groups == 0 {
-        return Err(Error::KeyTooLong);
-    }
-    r.charge(Charge::Output);
-    issue(
-        r,
-        Io::Output {
-            groups,
-            bytes: HEADER_BYTES + bytes,
-        },
-    );
-    Ok(())
-}
-
-/// The table's groups are output, or carried: empty it, storing keys as the schema does again
-/// where its pairs folded ([`table::store_as`]), for the next partition.
-fn output_done(r: &mut Reducer) {
-    clear(&mut r.table);
-    table::store_as(&mut r.table, r.config.schema.packing());
-    match r.owed {
-        // A cut to any has output every group it keeps: the partitions left go unread.
-        Some(0) => r.phase = Phase::Closing,
-        _ => next_partition(r),
-    }
-}
-
-/// Merge `row`, whose sketches are in `sketches`, into `g`, moving `g`'s sketches to its spare
-/// arena first when its own is full.
-fn merge_into(aggs: &[Agg], g: &mut Group, row: &[u64], sketches: &[u8]) -> Result<(), Error> {
-    match merge_row(aggs, &mut g.row, &mut g.sketches, row, sketches) {
-        Err(AggError::Full) => {}
-        result => return result.map_err(Error::Aggregate),
-    }
-    g.spare.clear();
-    agg::copy_held(aggs, &mut g.row, g.sketches.bytes(), &mut g.spare)
-        .map_err(|_| Error::Internal("a group's sketches do not fit its spare arena"))?;
-    core::mem::swap(&mut g.sketches, &mut g.spare);
-    merge_row(aggs, &mut g.row, &mut g.sketches, row, sketches).map_err(|error| match error {
-        AggError::Full => Error::Internal("a group's moved sketches leave no room to merge"),
-        error => Error::Aggregate(error),
-    })
-}
-
-/// Start `g` afresh on `row`, whose sketches are in `sketches`, its key's hash `hash`; the
-/// caller sets its key.
-fn hold(aggs: &[Agg], g: &mut Group, hash: u64, row: &[u64], sketches: &[u8]) -> Result<(), Error> {
-    g.hash = hash;
-    g.row.copy_from_slice(row);
-    g.sketches.clear();
-    agg::copy_held(aggs, &mut g.row, sketches, &mut g.sketches)
-        .map_err(|_| Error::Internal("a row's sketches do not fit an empty group"))
 }
 
 fn new_run(r: &mut Reducer) -> Run {

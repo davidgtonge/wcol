@@ -1,5 +1,5 @@
 use super::*;
-use crate::program::types::{SortKey, SortTarget};
+use crate::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_data::{OwnedWcolBatch, SelectionMask, WcolColumn};
 
 /// A batch of integer columns `0..`, each a list of values, `None` a NULL.
@@ -39,8 +39,10 @@ fn cells(batch: &OwnedWcolBatch, column: u32) -> Vec<String> {
 fn key(column: u32, descending: bool) -> SortKey {
     SortKey {
         target: SortTarget::Column(column),
-        descending,
-        nulls_first: false,
+        order: KeyOrder {
+            descending,
+            nulls_first: false,
+        },
     }
 }
 
@@ -63,7 +65,7 @@ fn aggregate(kind: AggKind, column: Option<u32>, frame: Frame) -> WindowFunction
 }
 
 /// `batches`' rows, each with a column for each of `windows`, as one batch.
-fn window_rows(batches: &[OwnedWcolBatch], windows: &[Window]) -> Result<OwnedWcolBatch, String> {
+fn window_rows(batches: &[OwnedWcolBatch], windows: &[Window]) -> WcolResult<OwnedWcolBatch> {
     let mut rows = GatheredRows::gather(batches.to_vec())?;
     add_windows(&mut rows, windows)?;
     Ok(rows.next_batch(usize::MAX)?.unwrap_or_default())
@@ -516,7 +518,7 @@ fn a_shift_past_its_partition_reads_its_default() {
         default: Some(1),
     };
     let refused = window_rows(&[mixed], &[window(function, &[], &[])]);
-    assert!((refused.err()).is_some_and(|err| err.contains("not of its column's type")));
+    assert!((refused.err()).is_some_and(|err| err.as_str().contains("not of its column's type")));
 }
 
 /// The bounds of ROWS frames before, around and after a row, and past its partition's edges.

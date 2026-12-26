@@ -26,7 +26,7 @@ fn partition_by_rejects_a_grouped_export() {
         &nodes(2),
         &export_config(true),
     );
-    assert!(matches!(err, Err(PlanError::Unsupported(_))));
+    assert!(matches!(err, Err(PlaceError::Unsupported(_))));
 }
 
 #[test]
@@ -48,7 +48,6 @@ fn partition_by_sinks_on_each_scan_node() {
     assert_eq!(
         plan.shape,
         Shape::Parts {
-            project: None,
             format: ExportFormat::plain(1024),
             partition_columns: vec![0],
         }

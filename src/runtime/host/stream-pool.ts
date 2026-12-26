@@ -6,11 +6,12 @@
  */
 import type { HostBytes } from "./host-bytes.ts";
 import type { PoolWasm } from "./wasm-stream.ts";
-import { errorClassOfCode, WcolError } from "../error-class.ts";
+import { errorClassOfCode, present, WcolError } from "../error-class.ts";
 import { wasmLastError, wasmMemoryU8 } from "./wasm.ts";
 import { stepAsk, type StepAsk } from "./pool-step.ts";
 import { pumpReadableToWriter } from "./pool-streams.ts";
 import { createPoolTiming, type PoolStats, type PoolTiming } from "./pool-timing.ts";
+import { deferred, type Deferred } from "../concurrency.ts";
 
 export type { PoolProfile, PoolStats } from "./pool-timing.ts";
 
@@ -84,7 +85,7 @@ type Phase =
   /** Loaded, with nothing asked of it. */
   | { readonly kind: "parked" }
   /** Running a request, which `answered` settles. */
-  | { readonly kind: "answering"; readonly answered: Settleable }
+  | { readonly kind: "answering"; readonly answered: Deferred<void> }
   /** Finished, or failed: `Pool.failure` says which. It steps no more; its outputs can still be read. */
   | { readonly kind: "ended" }
   /** Let go by its host: `freed` once its last run is over and the session is given back. */
@@ -105,8 +106,8 @@ type Pool = {
   runs: Promise<void>;
   /** Aborted by the first failure, or by a host that gives the pool up once it has finished. */
   readonly failure: AbortController;
-  readonly ready: Settleable;
-  readonly finished: Settleable;
+  readonly ready: Deferred<void>;
+  readonly finished: Deferred<void>;
   readonly inputs: Ports;
   readonly outputs: Ports;
   /** The input ports with a stream attached, or sealed. */
@@ -121,27 +122,13 @@ type Pool = {
 /** One side's ports. A port holds its stream's call until it `isReady`; a stream makes one call at a time. */
 type Ports = {
   readonly isReady: (pool: Pool, port: number) => boolean;
-  readonly held: (Pick<Settleable, "resolve" | "reject"> | undefined)[];
+  readonly held: (Pick<Deferred<void>, "resolve" | "reject"> | undefined)[];
 };
-
-type Settleable = ReturnType<typeof settleable>;
-
-/** A promise settled from outside, observed so an unawaited rejection is never unhandled. */
-function settleable() {
-  let resolve!: () => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<void>((done, failed) => {
-    resolve = done;
-    reject = failed;
-  });
-  promise.catch(() => undefined);
-  return { promise, resolve, reject };
-}
 
 export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
   const { inputs, outputs, wasm } = options;
   if (inputs > MAX_INPUT_PORTS || outputs > MAX_OUTPUT_PORTS || (inputs === 0 && outputs === 0)) {
-    throw new RangeError(
+    throw new WcolError("bug",
       `stream pool expects 0–${MAX_INPUT_PORTS} inputs, 0–${MAX_OUTPUT_PORTS} outputs, at least one port total`,
     );
   }
@@ -155,8 +142,8 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
     loop: "resting",
     runs: Promise.resolve(),
     failure: new AbortController(),
-    ready: settleable(),
-    finished: settleable(),
+    ready: deferred(),
+    finished: deferred(),
     inputs: { isReady: inputFree, held: Array.from({ length: inputs }, () => undefined) },
     outputs: { isReady: outputReady, held: Array.from({ length: outputs }, () => undefined) },
     takenInputs: new Set(),
@@ -175,7 +162,7 @@ export function createStreamPool(options: CreateStreamPoolOptions): StreamPool {
     outputStreams: Array.from({ length: outputs }, (_, port) => outputStream(pool, port)),
     attachInput: (port, stream) => attachInput(pool, port, stream, inputStreams),
     sealInput: (port) => sealInput(pool, port),
-    abort: (reason) => fail(pool, reason ?? new Error("stream pool aborted")),
+    abort: (reason) => fail(pool, reason ?? new WcolError("retryable", "stream pool aborted")),
     finished: pool.finished.promise,
     inputsEndedAt: pool.timing.inputsEndedAt,
     close: () => close(pool),
@@ -202,9 +189,9 @@ function park(pool: Pool): void {
 }
 
 async function request(pool: Pool, kind: number, bytes: Uint8Array): Promise<Uint8Array> {
-  if (pool.phase.kind !== "parked") throw new Error("resident graph is unavailable or busy");
+  if (pool.phase.kind !== "parked") throw new WcolError("retryable", "resident graph is unavailable or busy");
   sendCommand(pool.wasm, pool.handle, kind, bytes);
-  const answered = settleable();
+  const answered = deferred();
   pool.phase = { kind: "answering", answered };
   wake(pool);
   await answered.promise;
@@ -214,7 +201,7 @@ async function request(pool: Pool, kind: number, bytes: Uint8Array): Promise<Uin
 }
 
 function response({ phase, resident, wasm, handle }: Pool): Uint8Array {
-  if (phase.kind === "closed" || !resident) throw new Error("resident graph is unavailable");
+  if (phase.kind === "closed" || !resident) throw new WcolError("retryable", "resident graph is unavailable");
   const length = wasm.wcs_sp_response_len(handle);
   return wasmMemoryU8(wasm, wasm.wcs_sp_response_ptr(handle), length).slice();
 }
@@ -251,7 +238,7 @@ function fail(pool: Pool, error: unknown): void {
 /** Let the pool go. A parked graph has then finished; one with work left has failed. */
 function close(pool: Pool): Promise<void> {
   if (pool.phase.kind === "parked") finish(pool);
-  if (!isOver(pool)) fail(pool, new Error("stream pool closed"));
+  if (!isOver(pool)) fail(pool, new WcolError("retryable", "stream pool closed"));
   if (pool.phase.kind !== "closed") pool.phase = { kind: "closed", freed: free(pool) };
   return pool.phase.freed;
 }
@@ -261,7 +248,7 @@ async function free(pool: Pool): Promise<void> {
   await pool.finished.promise.catch(() => undefined);
   await pool.runs.catch(() => undefined);
   for (const reader of pool.inputReaders) {
-    await reader.cancel(new Error("stream pool closed")).catch(() => undefined);
+    await reader.cancel(new WcolError("retryable", "stream pool closed")).catch(() => undefined);
   }
   pool.inputReaders.clear();
   pool.wasm.wcs_sp_close(pool.handle);
@@ -378,14 +365,14 @@ function answerGrowth(pool: Pool): void {
 
 /** Rust `encode_grow`: the bytes to keep, those held only while growing, and whether a refusal spills rows. */
 function decodeGrow(plan: Uint8Array): { extraBytes: number; orSpillRows: boolean } {
-  if (plan.byteLength !== 17) throw new Error(`a growth plan of ${plan.byteLength} bytes, not 17`);
+  if (plan.byteLength !== 17) throw new WcolError("bug", `a growth plan of ${plan.byteLength} bytes, not 17`);
   const view = new DataView(plan.buffer, plan.byteOffset, plan.byteLength);
   return { extraBytes: Number(view.getBigUint64(0, true)), orSpillRows: view.getUint8(16) === 1 };
 }
 
 function startSpill({ options, handle, timing }: Pool): Promise<void> {
   if (!options.onSpillExec) {
-    throw new Error(
+    throw new WcolError("refused",
       "the query was stopped: its groups outgrew their part of its memory budget, and this host does not spill: " +
         "raise the memory budget, or group by fewer keys",
     );
@@ -400,7 +387,7 @@ function startRead(pool: Pool): void {
   const { readAt } = pool.options;
   const length = wasm.wcs_sp_read_at_len(handle);
   if (!readAt) {
-    throw new Error(`stream pool pending ReadAt (${length} bytes) but no readAt handler was configured`);
+    throw new WcolError("bug", `stream pool pending ReadAt (${length} bytes) but no readAt handler was configured`);
   }
   const ticket = wasm.wcs_sp_read_at_ticket(handle);
   const source = wasm.wcs_sp_read_at_source(handle);
@@ -501,7 +488,7 @@ function fillInput(pool: Pool, port: number, bytes: Uint8Array): number {
   const { wasm, handle, options, timing } = pool;
   const length = Math.min(wasm.wcs_sp_in_free(handle, port), bytes.byteLength);
   const ptr = wasm.wcs_sp_in_ptr(handle, port);
-  if (!ptr) throw new Error(`missing input slot ${port}`);
+  if (!ptr) throw new WcolError("bug", `missing input slot ${port}`);
   wasmMemoryU8(wasm, ptr, length).set(bytes.subarray(0, length));
   if (wasm.wcs_sp_in_commit(handle, port, length) !== 0) throw sessionError(pool);
   timing.inputTaken(length);
@@ -522,7 +509,7 @@ function outputStream(pool: Pool, port: number): ReadableStream<Uint8Array> {
           return;
         }
         const ptr = wasm.wcs_sp_out_ptr(handle, port);
-        if (!ptr) throw new Error(`missing output slot ${port}`);
+        if (!ptr) throw new WcolError("bug", `missing output slot ${port}`);
         timing.outputSent(length);
         controller.enqueue(wasmMemoryU8(wasm, ptr, length).slice());
         if (wasm.wcs_sp_out_release(handle, port) !== 0) throw sessionError(pool);
@@ -537,7 +524,7 @@ function outputStream(pool: Pool, port: number): ReadableStream<Uint8Array> {
 /** Whether input `port` has a stream attached, or is sealed. */
 function isTaken({ options, takenInputs }: Pool, call: string, port: number): boolean {
   if (port < 0 || port >= options.inputs) {
-    throw new RangeError(`${call} port ${port} outside 0..${options.inputs - 1}`);
+    throw new WcolError("bug", `${call} port ${port} outside 0..${options.inputs - 1}`);
   }
   return takenInputs.has(port);
 }
@@ -548,9 +535,9 @@ function attachInput(
   stream: ReadableStream<Uint8Array>,
   inputStreams: readonly WritableStream<Uint8Array>[],
 ): void {
-  if (isTaken(pool, "attachInput", port)) throw new Error(`input port ${port} already has an attached stream`);
+  if (isTaken(pool, "attachInput", port)) throw new WcolError("bug", `input port ${port} already has an attached stream`);
   pool.takenInputs.add(port);
-  const writer = inputStreams[port]!.getWriter();
+  const writer = present(inputStreams[port], `input port ${port}`).getWriter();
   pumpReadableToWriter(stream, writer, pool.failure.signal, pool.inputReaders).then(
     () => pool.timing.inputEnds(),
     (error: unknown) => fail(pool, error),
@@ -569,7 +556,7 @@ function sealInput(pool: Pool, port: number): void {
 function copyIn(wasm: PoolWasm, what: string, bytes: Uint8Array): number {
   const length = bytes.byteLength;
   const ptr = length ? wasm.wcs_alloc(length) : 0;
-  if (length && !ptr) throw new Error(`wcs_alloc failed for a ${length}-byte ${what}`);
+  if (length && !ptr) throw new WcolError("retryable", `wcs_alloc failed for a ${length}-byte ${what}`);
   wasmMemoryU8(wasm, ptr, length).set(bytes);
   return ptr;
 }

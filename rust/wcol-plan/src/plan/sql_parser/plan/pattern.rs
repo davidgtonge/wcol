@@ -112,8 +112,9 @@ pub(super) fn matching(
         true => format!("{flags}^(?:{pattern})$"),
         false => format!("{flags}{pattern}"),
     };
-    Regex::new(&pattern).map_err(|_| {
-        PlanError::Unsupported("a regular expression the scan cannot run as RE2 does")
+    Regex::new(&pattern).map_err(|why| {
+        let refused = "a regular expression the scan cannot run as RE2 does";
+        PlanError::UnsupportedFor(refused, why.into())
     })?;
     Ok(Predicate::Regex {
         column,

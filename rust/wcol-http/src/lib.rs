@@ -1,4 +1,4 @@
-//! A minimal HTTP/1.1 server with one thread per connection.
+//! A minimal HTTP/1.1 server with one thread per connection, up to a limit its caller gives.
 //!
 //! A scan edge is a request that streams for seconds, so a server must never make one
 //! connection wait for another. `tiny_http` queued new connections behind open ones: when a
@@ -9,8 +9,9 @@
 //! chunked, keep-alive, and replies that are text, JSON or a chunked stream, written from the
 //! caller's own buffers.
 
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -70,24 +71,51 @@ pub struct Connections {
 }
 
 /// Serve `handler` on `listener`, each connection on its own thread, for as long as the process
-/// lives.
+/// lives. One past the most `connections` is answered 503 and closed, with no thread. A
+/// connection that fails is logged, to standard error, and the others go on.
 pub fn serve<F>(listener: &TcpListener, connections: Connections, handler: F)
 where
     F: Fn(Request<'_>) -> Reply + Send + Sync + 'static,
 {
-    // Each connection's thread holds one, and this one more.
+    let Connections { most, idle } = connections;
     let handler = Arc::new(handler);
-    for stream in listener.incoming().flatten() {
-        if Arc::strong_count(&handler) > connections.most {
-            let full = Reply::Text(503, "too many connections".into());
-            let _ = write_reply(&mut &stream, full);
+    let open = Arc::new(AtomicUsize::new(0));
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(why) => {
+                eprintln!("accepting a connection: {why}");
+                continue;
+            }
+        };
+        // Only this thread adds, so the count never passes the limit.
+        if open.load(Ordering::Acquire) >= most {
+            let busy = Reply::Text(503, format!("more than {most} connections"));
+            if let Err(why) = write_reply(&mut BufWriter::new(stream), busy) {
+                eprintln!("refusing a connection: {why}");
+            }
             continue;
         }
-        let handler = Arc::clone(&handler);
-        // Where the OS has no thread left the connection closes, and the server goes on.
-        let _ = thread::Builder::new().spawn(move || {
-            let _ = connection(&stream, connections.idle, &*handler);
-        });
+        open.fetch_add(1, Ordering::AcqRel);
+        let (handler, served) = (Arc::clone(&handler), Open(Arc::clone(&open)));
+        let serve = move || {
+            let _served = served;
+            if let Err(why) = connection(&stream, idle, &*handler) {
+                eprintln!("connection: {why}");
+            }
+        };
+        if let Err(why) = thread::Builder::new().spawn(serve) {
+            eprintln!("starting a connection's thread: {why}");
+        }
+    }
+}
+
+/// A connection that counts as open until this is dropped, with its thread or instead of it.
+struct Open(Arc<AtomicUsize>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -102,7 +130,14 @@ fn connection(
     stream.set_write_timeout(idle)?;
     let mut writer = BufWriter::new(stream);
     let mut reader = BufReader::with_capacity(READ_BUFFER, stream);
-    while let Some(head) = read_head(&mut reader)? {
+    loop {
+        // One that says nothing for so long is done, as one that closes is.
+        let head = match read_head(&mut reader) {
+            Ok(Some(head)) => head,
+            Ok(None) => break,
+            Err(why) if matches!(why.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+            Err(why) => return Err(why),
+        };
         let head = Head::parse(&head)?;
         if head.expect_continue {
             writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
@@ -321,6 +356,37 @@ mod tests {
         let mut reader = BufReader::new(&bytes[..]);
         let err = read_head(&mut reader).unwrap_err();
         assert_eq!(err.to_string(), "request head too large");
+    }
+
+    /// One request on a connection of its own to `addr`, and its reply's first line.
+    fn ask(addr: std::net::SocketAddr) -> (TcpStream, String) {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(b"GET /health HTTP/1.1\r\n\r\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        (stream, line)
+    }
+
+    #[test]
+    fn a_connection_past_the_limit_is_answered_busy_and_not_served() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let one = Connections {
+            most: 1,
+            idle: None,
+        };
+        thread::spawn(move || serve(&listener, one, |_| Reply::Text(200, "ok".into())));
+        let (kept, first) = ask(addr);
+        assert_eq!(first, "HTTP/1.1 200 OK\r\n");
+        // The first is kept alive, so it is still open.
+        assert_eq!(ask(addr).1, "HTTP/1.1 503 Error\r\n");
+        drop(kept);
+        // Its thread ends a moment after it closes: then there is room again.
+        while ask(addr).1 != "HTTP/1.1 200 OK\r\n" {
+            thread::yield_now();
+        }
     }
 
     #[test]

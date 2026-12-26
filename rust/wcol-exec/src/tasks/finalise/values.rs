@@ -32,23 +32,21 @@
 //! outputs it.
 
 use wcol_aggregate::agg;
-use wcol_aggregate::agg::{Agg, State};
-use wcol_aggregate::arena::Kind;
+use wcol_aggregate::agg::Agg;
 use wcol_aggregate::frame;
 use wcol_aggregate::frame::{DecodeError, Origin, Rows};
 use wcol_aggregate::pack::MAX_FIXED;
-use wcol_aggregate::schema::{read_key, Part, Schema, VAR_POP, VAR_SAMP};
+use wcol_aggregate::schema::{read_key, Schema};
 use wcol_aggregate::stream::MAX_PAYLOAD;
-use wcol_aggregate::{sketch, text};
 
 use crate::kernels::sort::{
-    cmp_rows, plain_col, push_bytes, push_decimal_text, push_ordered, push_resolved_null, ColData,
-    PlainCol, Resolved, RowSortKey,
+    cmp_rows, push_decimal_text, push_ordered, ColData, PlainCol, Resolved, RowSortKey,
 };
 use crate::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::OwnedWcolBatch;
 
-use crate::program::types::{AddMultiple, Apply, GroupValue, Num, Operand, ValueOp};
+use crate::program::types::{GroupValue, KeyOrder, Num, Operand};
 use crate::tasks::reduce::frames;
 
 const SUM: u8 = 2;
@@ -66,8 +64,9 @@ const HELD_ROWS: usize = 256;
 pub enum ValuesError {
     /// A frame of the reducer's output that does not decode: a reducer bug.
     Frame(DecodeError),
-    /// Rows the batch cannot hold, such as text past 4 GiB.
-    Batch(String),
+    /// Rows the batch cannot hold, of the failure's class: text past 4 GiB is refused, a
+    /// column of another type than its schema's a bug.
+    Batch(WcolError),
     /// A computed value that does not fit an `i128`, as an integer sum's state must.
     Aggregate(wcol_aggregate::agg::AggError),
 }
@@ -94,9 +93,7 @@ impl GroupOrder {
     /// The order a merge's final values take from `steps`, and the steps left to its tail: the
     /// first keep, the first sort and the first limit, with only projections before them. A
     /// projection keeps its columns' ids and the rows' order, so it may run after them.
-    pub(crate) fn split(
-        steps: &[CoordinatorStep],
-    ) -> Result<(Self, Vec<&CoordinatorStep>), String> {
+    pub(crate) fn split(steps: &[CoordinatorStep]) -> WcolResult<(Self, Vec<&CoordinatorStep>)> {
         let mut order = Self::KEYS;
         let mut rest = Vec::with_capacity(steps.len());
         for (at, step) in steps.iter().enumerate() {
@@ -105,7 +102,7 @@ impl GroupOrder {
                 CoordinatorStep::Keep(column) if order.keep.is_none() => order.keep = Some(*column),
                 CoordinatorStep::Sort(keys) if order.sort.is_empty() => {
                     if keys.is_empty() {
-                        return Err("sort needs a key".to_string());
+                        return Err("sort needs a key".into());
                     }
                     order.sort = keys.iter().map(RowSortKey::of).collect::<Result<_, _>>()?;
                 }
@@ -181,7 +178,7 @@ impl FinalValues {
         schema: Schema,
         computed: Vec<GroupValue>,
         order: GroupOrder,
-    ) -> Result<Self, String> {
+    ) -> WcolResult<Self> {
         let mut kinds = kinds(&schema);
         let (parts, aggregates) = (schema.key_parts(), schema.aggs().len());
         for &value in &computed {
@@ -191,20 +188,22 @@ impl FinalValues {
         }
         let keep = order.keep.map(|column| column as usize);
         if keep.is_some_and(|column| kinds.get(column).map(|kind| kind.0) != Some(Resolved::I64)) {
-            return Err(format!("keep column {keep:?} is not a truth"));
+            return Err(format!("keep column {keep:?} is not a truth").into());
         }
         if let Some(key) = order
             .sort
             .iter()
             .find(|key| key.column as usize >= kinds.len())
         {
-            return Err(format!("sort column {} was not decoded", key.column));
+            return Err(format!("sort column {} was not decoded", key.column).into());
         }
         let group_key = (0..schema.key_parts()).map(|part| {
             let key = RowSortKey {
                 column: part as u32,
-                descending: false,
-                nulls_first: true,
+                order: KeyOrder {
+                    descending: false,
+                    nulls_first: true,
+                },
             };
             (part, key)
         });
@@ -354,7 +353,7 @@ impl FinalValues {
         }
         batch
             .set_row_count(order.len())
-            .map_err(|e| ValuesError::Batch(e.to_string()))?;
+            .map_err(ValuesError::Batch)?;
         Ok(batch)
     }
 
@@ -388,7 +387,7 @@ impl FinalValues {
                 ColData::I64(_) | ColData::F64(_) | ColData::Wide(_) => 0,
             })
             .sum();
-        let row = size_of::<usize>() + row_width(&self.kinds, true);
+        let row = size_of::<usize>() + row_width(&self.kinds, Lies::InBatch);
         vectors + self.rows * row + text
     }
 
@@ -568,18 +567,27 @@ pub(crate) fn sort_room(schema: &Schema, computed: usize, order: &GroupOrder) ->
 fn row_bytes(schema: &Schema, computed: usize) -> usize {
     let mut kinds = kinds(schema);
     kinds.extend(std::iter::repeat_n((Resolved::Wide, false), computed));
-    2 * row_width(&kinds, false) + size_of::<usize>() + row_width(&kinds, true)
+    2 * row_width(&kinds, Lies::OnColumns) + size_of::<usize>() + row_width(&kinds, Lies::InBatch)
+}
+
+/// Where a row of final values lies.
+#[derive(Clone, Copy)]
+enum Lies {
+    /// On the columns the values are held in.
+    OnColumns,
+    /// In the batch a take writes, where a wide SUM may be decimal text written through a
+    /// vector that grows by doubling.
+    InBatch,
 }
 
 /// The most a row of columns of `kinds` takes but for its text, a byte for its NULL and its
-/// value: on the columns, or (`out`) in the batch a take writes, where a wide SUM may be
-/// decimal text written through a vector that grows by doubling.
-fn row_width(kinds: &[(Resolved, bool)], out: bool) -> usize {
-    let cell = |kind: Resolved| match (kind, out) {
+/// value, where it `lies`.
+fn row_width(kinds: &[(Resolved, bool)], lies: Lies) -> usize {
+    let cell = |kind: Resolved| match (kind, lies) {
         (Resolved::I64 | Resolved::F64, _) => 8,
         (Resolved::Bytes, _) => size_of::<u32>(),
-        (Resolved::Wide, false) => size_of::<i128>(),
-        (Resolved::Wide, true) => size_of::<i128>() + size_of::<u32>() + 2 * DECIMAL_TEXT,
+        (Resolved::Wide, Lies::OnColumns) => size_of::<i128>(),
+        (Resolved::Wide, Lies::InBatch) => size_of::<i128>() + size_of::<u32>() + 2 * DECIMAL_TEXT,
     };
     kinds.iter().map(|&(kind, _)| 1 + cell(kind)).sum()
 }
@@ -599,232 +607,10 @@ fn vector_bytes(column: &PlainCol) -> usize {
         }
 }
 
-/// The value `computed` of the row just pushed onto `states`, the aggregates' columns, onto
-/// `column`: NULL where its base is.
-fn push_computed(
-    column: &mut PlainCol,
-    computed: AddMultiple,
-    states: &[PlainCol],
-) -> Result<(), ValuesError> {
-    use wcol_aggregate::agg::AggError;
-    let (base, times) = (
-        &states[computed.base as usize],
-        &states[computed.times as usize],
-    );
-    let (ColData::Wide(values), ColData::Wide(sums), ColData::I64(counts)) =
-        (&mut column.data, &base.data, &times.data)
-    else {
-        return Err(ValuesError::Batch("a computed value's types".into()));
-    };
-    let (Some(&sum), Some(&count), Some(&present)) =
-        (sums.last(), counts.last(), base.nulls.last())
-    else {
-        return Err(ValuesError::Batch("a computed value of no row".into()));
-    };
-    let value = match present {
-        0 => 0,
-        _ => i128::from(computed.factor)
-            .checked_mul(i128::from(count))
-            .and_then(|multiple| sum.checked_add(multiple))
-            .ok_or(ValuesError::Aggregate(AggError::Overflow))?,
-    };
-    values.push(value);
-    column.nulls.push(present);
-    Ok(())
-}
-
-/// The key `key`'s value of the row just pushed plus `delta` onto `column`: NULL where the
-/// key is.
-fn push_key_plus(column: &mut PlainCol, key: &PlainCol, delta: i64) -> Result<(), ValuesError> {
-    let (ColData::I64(values), ColData::I64(keys)) = (&mut column.data, &key.data) else {
-        return Err(ValuesError::Batch("a computed key's types".into()));
-    };
-    let (Some(&value), Some(&present)) = (keys.last(), key.nulls.last()) else {
-        return Err(ValuesError::Batch("a computed key of no row".into()));
-    };
-    let sum = match present {
-        0 => 0,
-        _ => value.checked_add(delta).ok_or(ValuesError::Aggregate(
-            wcol_aggregate::agg::AggError::Overflow,
-        ))?,
-    };
-    values.push(sum);
-    column.nulls.push(present);
-    Ok(())
-}
-
-/// The column a computed `value` is, after columns of `kinds`: keys at `..parts`, then
-/// `aggregates` aggregates, then the values computed before it. `None` where it reads a column
-/// it cannot: past them, of text, or not the integers a sum or key adds to.
-fn value_kind(
-    value: GroupValue,
-    kinds: &[(Resolved, bool)],
-    parts: usize,
-    aggregates: usize,
-) -> Option<(Resolved, bool)> {
-    let (keys, rest) = kinds.split_at(parts);
-    let (aggregates, values) = rest.split_at(aggregates.min(rest.len()));
-    let kind = |kinds: &[(Resolved, bool)], at: u32| kinds.get(at as usize).map(|kind| kind.0);
-    let number = |operand| {
-        match operand {
-            Operand::Key(at) => kind(keys, at),
-            Operand::Aggregate(at) => kind(aggregates, at),
-            Operand::Computed(at) => kind(values, at),
-            Operand::Int(_) => Some(Resolved::I64),
-            Operand::Float(_) => Some(Resolved::F64),
-        }
-        .filter(|kind| *kind != Resolved::Bytes)
-    };
-    let (wide, int) = (Some(Resolved::Wide), Some(Resolved::I64));
-    match value {
-        GroupValue::AddMultiple(m) => (kind(aggregates, m.base) == wide
-            && kind(aggregates, m.times) == int)
-            .then_some((Resolved::Wide, false)),
-        GroupValue::KeyPlus { key, .. } => {
-            (kind(keys, key) == int).then_some((Resolved::I64, true))
-        }
-        GroupValue::Constant(_) => Some((Resolved::I64, true)),
-        GroupValue::Apply(Apply { op, left, right }) => {
-            // An integer's ROUND is itself, which to places before its point it is not.
-            let before_point = op == ValueOp::Round && matches!(right, Operand::Int(..0));
-            let (left, right) = (number(left)?, number(right)?);
-            if before_point && left != Resolved::F64 {
-                return None;
-            }
-            let kind = match op {
-                ValueOp::Compare(_) | ValueOp::And | ValueOp::Or => Resolved::I64,
-                _ if op.floats(left == Resolved::F64, right == Resolved::F64) => Resolved::F64,
-                _ => Resolved::Wide,
-            };
-            Some((kind, false))
-        }
-    }
-}
-
-/// The value of the row just pushed onto `column`, `None` where it is NULL or text.
-fn last_number(column: &PlainCol) -> Option<Num> {
-    if *column.nulls.last()? == 0 {
-        return None;
-    }
-    match &column.data {
-        ColData::I64(values) => values.last().map(|&value| Num::Int(value.into())),
-        ColData::Wide(values) => values.last().map(|&value| Num::Int(value)),
-        ColData::F64(values) => values.last().map(|&value| Num::Float(value)),
-        ColData::Bytes { .. } => None,
-    }
-}
-
-/// A computed `value` onto `column`, of the type [`value_kind`] gave it.
-fn push_number(column: &mut PlainCol, value: Option<Num>) -> Result<(), ValuesError> {
-    let Some(value) = value else {
-        return push_resolved_null(column).map_err(ValuesError::Batch);
-    };
-    match (&mut column.data, value) {
-        (ColData::Wide(values), Num::Int(value)) => values.push(value),
-        (ColData::I64(values), Num::Int(value @ (0 | 1))) => values.push(value as i64),
-        (ColData::F64(values), Num::Float(value)) => values.push(value),
-        // A COALESCE of an integer before a float.
-        (ColData::F64(values), Num::Int(value)) => values.push(value as f64),
-        _ => return Err(ValuesError::Batch("a computed value's types".into())),
-    }
-    column.nulls.push(1);
-    Ok(())
-}
-
-fn push_constant(column: &mut PlainCol, value: i64) -> Result<(), ValuesError> {
-    let ColData::I64(values) = &mut column.data else {
-        return Err(ValuesError::Batch("a constant key's type".into()));
-    };
-    values.push(value);
-    column.nulls.push(1);
-    Ok(())
-}
-
-fn empty(kinds: &[(Resolved, bool)]) -> Vec<PlainCol> {
-    kinds
-        .iter()
-        .enumerate()
-        .map(|(id, &(kind, _))| plain_col(id as u32, kind))
-        .collect()
-}
-
-/// A key part onto its column, of the part's type (the schema's).
-fn push_part(column: &mut PlainCol, part: Part<'_>) -> Result<(), ValuesError> {
-    let pushed = match (part, &mut column.data) {
-        (Part::Null, _) => push_resolved_null(column),
-        (Part::Bytes(bytes), ColData::Bytes { .. }) => push_bytes(column, bytes, 1),
-        (Part::Int(value), ColData::I64(values)) => {
-            values.push(value);
-            column.nulls.push(1);
-            Ok(())
-        }
-        (Part::Float(value), ColData::F64(values)) => {
-            values.push(value);
-            column.nulls.push(1);
-            Ok(())
-        }
-        _ => Err("a key part is not its schema's type".to_string()),
-    };
-    pushed.map_err(ValuesError::Batch)
-}
-
-/// An aggregate's SQL value onto its column: its state in `words`, a held state's bytes (a
-/// sketch, a text value) in `sketches`.
-fn push_state(
-    column: &mut PlainCol,
-    g: Agg,
-    kind: u8,
-    words: &[u64],
-    sketches: &[u8],
-) -> Result<(), ValuesError> {
-    let state = agg::read(g, words);
-    let (State::Count(count) | State::Int { count, .. } | State::Float { count, .. }) = state;
-    let present = u8::from(count > u64::from(kind == VAR_SAMP));
-    match &mut column.data {
-        ColData::I64(values) => {
-            values.push(match (g, count) {
-                (_, 0) => 0,
-                (Agg::Sketch, _) => sketch::estimate(agg::held_in(
-                    wcol_aggregate::arena::Kind::Sketch,
-                    words,
-                    sketches,
-                ))
-                .round() as i64,
-                (_, count) => count as i64,
-            });
-            column.nulls.push(1);
-        }
-        ColData::Wide(values) => {
-            values.push(match state {
-                State::Int { count: 1.., value } => value,
-                _ => 0,
-            });
-            column.nulls.push(present);
-        }
-        ColData::F64(values) => {
-            values.push(match (state, kind) {
-                (State::Int { count: 0, .. } | State::Float { count: 0, .. }, _) => 0.0,
-                (State::Int { count, value }, AVG) => value as f64 / count as f64,
-                (State::Float { count, value }, AVG | VAR_POP) => value / count as f64,
-                (State::Float { count, value }, VAR_SAMP) => value / (count - 1) as f64,
-                (State::Float { value, .. }, _) => value,
-                (State::Int { value, .. }, _) => value as f64,
-                (State::Count(_), _) => 0.0,
-            });
-            column.nulls.push(present);
-        }
-        ColData::Bytes { .. } => {
-            let value = match g {
-                Agg::MinText | Agg::MaxText => {
-                    text::value(agg::held_in(Kind::Text, words, sketches))
-                }
-                _ => return Err(ValuesError::Batch("an aggregate's column is text".into())),
-            };
-            push_bytes(column, value, present).map_err(ValuesError::Batch)?;
-        }
-    }
-    Ok(())
-}
-
+mod push;
+use push::{
+    empty, last_number, push_computed, push_constant, push_key_plus, push_number, push_part,
+    push_state, value_kind,
+};
 #[cfg(test)]
 mod tests;

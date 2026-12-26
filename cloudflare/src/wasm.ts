@@ -5,6 +5,7 @@
 
 import { instantiateWasm } from "../../src/runtime/host/wasm.ts";
 import type { WcolStreamWasm } from "../../src/runtime/host/wasm-stream.ts";
+import { WcolError } from "../../src/runtime/error-class.ts";
 
 type WasmLoader = () => Promise<WcolStreamWasm>;
 
@@ -27,13 +28,13 @@ export function installCoordinatorWasm(loader: WasmLoader): void {
  * two objects sharing one instance would share its linear memory and engine globals.
  */
 export function createNodeWasm(): Promise<WcolStreamWasm> {
-  if (!nodeLoader) throw new Error("node wasm is not installed in this worker");
+  if (!nodeLoader) throw new WcolError("bug", "node wasm is not installed in this worker");
   return nodeLoader();
 }
 
 /** A new coordinator Wasm instance; as with `createNodeWasm`, each object holds its own (`ObjectWasm`). */
 export function createCoordinatorWasm(): Promise<WcolStreamWasm> {
-  if (!coordinatorLoader) throw new Error("coordinator wasm is not installed in this worker");
+  if (!coordinatorLoader) throw new WcolError("bug", "coordinator wasm is not installed in this worker");
   return coordinatorLoader();
 }
 
@@ -57,13 +58,13 @@ export async function instantiateWorkerWasm(
 ): Promise<WcolStreamWasm> {
   const exports = await instantiateWasm(wasmModule);
   if (!exports.wcs_sp_open_graph) {
-    throw new Error(`${role} wasm is missing wcs_sp_open_graph`);
+    throw new WcolError("bug", `${role} wasm is missing wcs_sp_open_graph`);
   }
   if (role === "node" && exports.wcol_plan_job) {
-    throw new Error("node wasm must not export the planner");
+    throw new WcolError("bug", "node wasm must not export the planner");
   }
   if (role === "coordinator" && !exports.wcol_plan_job) {
-    throw new Error("coordinator wasm is missing the planner exports");
+    throw new WcolError("bug", "coordinator wasm is missing the planner exports");
   }
   return exports;
 }

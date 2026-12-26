@@ -2,6 +2,7 @@ use super::super::{plan_query, Body, Column, OutputSource, WcolLogicalPlan};
 use super::*;
 use crate::plan::sql_parser::{parse_sql_v0, unnest, FrameBound, OutputItem};
 use wcol_exec::program::compute::Value;
+use wcol_exec::program::types::{KeyOrder, SortKey};
 
 /// `a` and `b` integers, `t` text, `d` a DATE.
 fn columns() -> Vec<Column<'static>> {
@@ -44,8 +45,10 @@ fn windows(plan: &WcolLogicalPlan) -> &[types::Window] {
 fn key(column: u32, descending: bool) -> SortKey {
     SortKey {
         target: SortTarget::Column(column),
-        descending,
-        nulls_first: false,
+        order: KeyOrder {
+            descending,
+            nulls_first: false,
+        },
     }
 }
 

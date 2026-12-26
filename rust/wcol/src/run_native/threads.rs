@@ -34,22 +34,26 @@ use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::{Builder, Scope};
 use std::time::{Duration, Instant};
 
+use wcol_data::error::WcolResult;
 use wcol_exec::transport::spill::GrowPlan;
 
 use crate::alloc_track;
 
 use super::claims::Claims;
+use super::error::task_error;
+use super::events::{Event, Message, Outside};
+use super::io::{run_io, Completion, Io};
+use super::measure::{Ended, Waited};
 use super::memory::{Memory, Pool};
-use super::run::{finish, park, start, wake, BadTransition, Enqueue};
-use super::{
-    earliest_tier, ended, run_io, task_error, Completion, Ended, Host, Io, NativeError, Run, Slot,
-    Source, SplitMix, Task, Unopened, Wait, Waited,
-};
+use super::pick::{earliest_tier, SplitMix};
+use super::run::{finish, park, start, wake, Enqueue, Outstanding};
+use super::task::{ended, waiting, Host, Slot, Task, Unopened};
+use super::{NativeError, Run, Source};
 
 /// Places in the I/O submission queue by default: sixty-four reads in flight, eight scans'
 /// widest read windows (`WINDOW_BUFFERS`).
@@ -88,68 +92,6 @@ impl Threads {
             io_places: IO_PLACES,
             io_jitter: None,
         }
-    }
-}
-
-/// What a thread outside the executor tells it.
-pub enum Event {
-    /// An edge end of task `at` moved: wake it.
-    Wake(usize),
-    /// A crossing end can wake no task again.
-    Release,
-    /// The outside failed: fail the run.
-    Fail(NativeError),
-}
-
-/// Where threads outside the executor send it [`Event`]s, until the run is over, and how far
-/// it has got.
-#[derive(Clone)]
-pub struct Events {
-    events: SyncSender<Message>,
-    passes: Arc<AtomicU64>,
-}
-
-/// The executor's side of [`Events`].
-pub struct Outside {
-    events: Receiver<Message>,
-    /// For the executor to stop the thread that reads `events` once the run is over.
-    own: SyncSender<Message>,
-    /// Crossing ends that may still wake a task, each until its [`Event::Release`].
-    held: usize,
-    passes: Arc<AtomicU64>,
-}
-
-enum Message {
-    Event(Event),
-    /// The run is over: sent by the executor itself.
-    Over,
-}
-
-/// A channel of `capacity` events from outside the executor, for a run whose `held` crossing
-/// ends may each wake a task until released. A full channel makes its sender wait.
-pub fn outside(held: usize, capacity: usize) -> (Events, Outside) {
-    let (tx, rx) = sync_channel(capacity.max(1));
-    let passes = Arc::new(AtomicU64::new(0));
-    let outside = Outside {
-        events: rx,
-        own: tx.clone(),
-        held,
-        passes: Arc::clone(&passes),
-    };
-    (Events { events: tx, passes }, outside)
-}
-
-impl Events {
-    /// Send `event`. Once the run is over nothing reads it.
-    pub fn send(&self, event: Event) {
-        let _ = self.events.send(Message::Event(event));
-    }
-
-    /// The tasks' passes so far that made progress: moved data on an edge, took or completed
-    /// I/O, or stepped. It rises while the run works, its spill included, and stops while
-    /// every task waits, or one hangs.
-    pub fn passes(&self) -> u64 {
-        self.passes.load(Ordering::Relaxed)
     }
 }
 
@@ -373,10 +315,9 @@ impl<W> Shared<'_, W> {
         }
     }
 
-    /// Complete task `at`'s growth with the pool's answer.
+    /// Complete task `at`'s growth with the pool's answer, or its spill op that needs no I/O.
     fn answer(&self, state: &mut State<W>, at: usize, ok: bool) {
-        let waited = Duration::ZERO;
-        state.completions[at].push_back(Completion::Spill { ok, waited });
+        state.completions[at].push_back(Completion::answered(ok));
         self.pending[at].store(true, Ordering::Release);
     }
 
@@ -421,26 +362,25 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
             return;
         }
         let Some(index) = earliest_tier(&state.ready, &shared.tiers) else {
-            let idle = state.running == 0 && state.free_places == shared.places;
-            if idle {
+            let outstanding = Outstanding {
+                running: state.running,
+                io: shared.places - state.free_places,
+                held: state.held,
+            };
+            if outstanding.frees_no_memory() {
                 let refused = state.pool.refuse_waiting();
                 if !refused.is_empty() {
                     shared.answer_waiting(&mut state, refused, false);
                     continue;
                 }
             }
-            if idle && state.held == 0 {
-                // No task runs, none is ready, and no I/O or crossing end is outstanding:
-                // nothing can wake one.
-                let waiting: Vec<(u32, Wait)> = state
-                    .tasks
-                    .iter()
-                    .filter_map(|slot| match slot {
-                        Slot::Parked(task) => Some((task.id, task.wait())),
-                        // Queued until it first runs, so never what a stall waits on.
-                        Slot::Unopened(_) | Slot::Running | Slot::Ended(_) => None,
-                    })
-                    .collect();
+            if outstanding.wakes_no_task() {
+                // Some task is parked: the run is over once none is unfinished, a failed open
+                // fails it, and the pool opens a scan that waits its turn once no other holds
+                // the room ([`Pool::open`]). Were none parked, a pool bug, the run still fails
+                // here, with nothing waiting, where the single-thread executor fails at its
+                // end with a task never run ([`ended`]).
+                let waiting = waiting(&state.tasks);
                 shared.fail(&mut state, NativeError::Stalled { waiting });
                 return;
             }
@@ -462,16 +402,7 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
             std::mem::replace(&mut state.tasks[at], Slot::Running)
         });
         let mut slot = match held {
-            Ok(slot @ (Slot::Unopened(_) | Slot::Parked(_))) => slot,
-            Ok(other) => {
-                state.tasks[at] = other;
-                let bad = BadTransition {
-                    from: Run::Queued,
-                    to: "start, while another worker holds it or once ended",
-                };
-                shared.fail(&mut state, bad.into());
-                return;
-            }
+            Ok(slot) => slot,
             Err(bad) => {
                 shared.fail(&mut state, bad.into());
                 return;
@@ -670,7 +601,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
         }
     }
 
-    fn claim(&mut self, task: u32) -> Result<Option<u32>, String> {
+    fn claim(&mut self, task: u32) -> WcolResult<Option<u32>> {
         self.shared.lock().claims.next(task)
     }
 
@@ -711,12 +642,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
     /// The op needs no I/O, so it is done: its task, running, applies the completion at its
     /// next pass, which the op's progress guarantees.
     fn spilled(&mut self, at: usize) {
-        let done = Completion::Spill {
-            ok: true,
-            waited: Duration::ZERO,
-        };
-        self.shared.lock().completions[at].push_back(done);
-        self.shared.pending[at].store(true, Ordering::Release);
+        self.shared.answer(&mut self.shared.lock(), at, true);
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) {

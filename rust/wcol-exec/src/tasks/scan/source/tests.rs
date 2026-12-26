@@ -1,7 +1,14 @@
+use super::lending::lent_slot;
+use super::room::room_for;
 use super::*;
-use crate::program::row_id::row_id;
-use crate::tasks::scan::program::ingest::IngestGroupChunk;
+use crate::program::row_id::{row_id, RowPosition};
+use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
+use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
+use crate::tasks::scan::program::scanner::ScannerSettings;
+use crate::tasks::scan::program::{ScanInput, ScanOutput, ScanSource};
+use wcol_data::error::ErrorClass;
 use wcol_data::{DictEntries, Entries};
+use wcol_parquet::arena::TooLarge;
 use wcol_parquet::column::Problem;
 
 fn at(source: u16, row_group: u32) -> RowGroupAt {
@@ -41,29 +48,6 @@ fn row_groups_at_hand_are_given_before_another_unit_is_claimed() {
     assert_eq!(answer(4, 0, More::Claimable), Answer::Claim);
     assert_eq!(answer(4, 0, More::Claiming), Answer::Hold);
     assert_eq!(answer(4, 0, More::Nothing), Answer::NoMore);
-}
-
-#[test]
-fn a_claiming_scan_knows_its_units_by_footer_index() {
-    let units = [
-        ClaimUnit {
-            id: 7,
-            row_groups: vec![7, 9],
-        },
-        ClaimUnit {
-            id: 3,
-            row_groups: vec![3],
-        },
-    ];
-    let claims = Claims::new(&units, &[3, 7, 9]).unwrap();
-    assert_eq!(
-        claims.units,
-        BTreeMap::from([(3, vec![0]), (7, vec![1, 2])])
-    );
-    assert_eq!(more(Some(&claims)), More::Claimable);
-    assert_eq!(more(None), More::Nothing);
-    let unplanned = Claims::new(&units, &[3, 7]).err().unwrap();
-    assert!(unplanned.contains("row group 9"), "{unplanned}");
 }
 
 #[test]
@@ -309,4 +293,47 @@ fn a_scan_asks_for_room_up_to_its_footers_bound() {
     }
     let near = budgets(150, 80);
     assert_eq!(room_for(page(30, 90), now, near), Some(budgets(150, 50)));
+}
+
+/// A scan whose groups are no footer fails to open as its cause says: a chunk too far into a
+/// valid file is refused, and a row group missing a column the others read is its planner's bug.
+#[test]
+fn a_scan_that_cannot_open_keeps_its_footers_class() {
+    let open = |groups: Vec<IngestGroup>| {
+        let parquet = RowGroups {
+            groups,
+            scan: ScannerSettings::default(),
+        };
+        let program = ScanProgram {
+            batch_rows: 512,
+            catalog: catalog(),
+            source: ScanSource {
+                input: ScanInput::Parquet(parquet.clone()),
+                claim_units: Vec::new(),
+            },
+            computed: Vec::new(),
+            filter: Vec::new(),
+            output: ScanOutput::Combine(Vec::new()),
+        };
+        ParquetScan::open(&program, &parquet, Dictionaries::Lent)
+            .err()
+            .unwrap()
+    };
+    let mut far = two_row_groups();
+    far[1].chunks[0].offset = 1 << 47;
+    let error = open(far);
+    assert_eq!(error.class(), ErrorClass::Refused);
+    assert_eq!(
+        error.as_str(),
+        "scanner: column 2 of row group 3 ends past 128 TiB of its file"
+    );
+
+    let mut missing = two_row_groups();
+    missing[1].chunks.retain(|chunk| chunk.column != 0);
+    let error = open(missing);
+    assert_eq!(error.class(), ErrorClass::Bug);
+    assert_eq!(
+        error.as_str(),
+        "scanner: row group 3 does not read column 0, which others do"
+    );
 }

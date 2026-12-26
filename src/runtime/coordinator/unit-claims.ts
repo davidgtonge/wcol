@@ -11,6 +11,7 @@
  */
 
 import type { TaskWork } from "../execution-graph.ts";
+import { WcolError } from "../error-class.ts";
 
 /** Remaining units per task, per work group, per `jobId#aN` attempt. */
 export type WorkQueues = Map<string, Map<number, Map<number, number[]>>>;
@@ -45,8 +46,10 @@ export function forgetWork(queues: WorkQueues, attempt: string): void {
 /** The next unit for `taskId`: the front of its group's fullest queue, its own on a tie. */
 export function nextUnit(queues: WorkQueues, attempt: string, taskId: number): number | null {
   const group = [...(queues.get(attempt)?.values() ?? [])].find((tasks) => tasks.has(taskId));
-  if (!group) throw new Error(`task ${taskId} has no work queue in ${attempt}`);
-  let fullest = group.get(taskId)!;
+  let fullest = group?.get(taskId);
+  // A fence: the queues live in this coordinator's memory, an attempt at a time, and one that
+  // was forgotten, or lost with the isolate, is another attempt's to make again.
+  if (!group || !fullest) throw new WcolError("retryable", `task ${taskId} has no work queue in ${attempt}`);
   for (const queue of group.values()) {
     if (queue.length > fullest.length) fullest = queue;
   }

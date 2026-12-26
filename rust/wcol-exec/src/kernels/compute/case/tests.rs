@@ -1,4 +1,4 @@
-use wcol_data::catalog::{ColumnKind, Logical};
+use wcol_data::catalog::{ColumnKind, Logical, PhysicalType};
 use wcol_data::mask::is_set;
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
@@ -19,10 +19,10 @@ fn catalog() -> Vec<CatalogColumn> {
         null_free: false,
     };
     vec![
-        column(ColumnKind::Number, 1),
-        column(ColumnKind::Number, 2),
-        column(ColumnKind::Text, 6),
-        column(ColumnKind::Number, 5),
+        column(ColumnKind::Number, PhysicalType::Int32),
+        column(ColumnKind::Number, PhysicalType::Int64),
+        column(ColumnKind::Text, PhysicalType::ByteArray),
+        column(ColumnKind::Number, PhysicalType::Double),
     ]
 }
 
@@ -573,4 +573,42 @@ fn cmp(op: CmpOp, x: i64, value: i64) -> bool {
         CmpOp::Gt => x > value,
         CmpOp::GtEq => x >= value,
     }
+}
+
+/// Dictionaries too long to hold back to back are WCOL's limit on valid rows, refused and not
+/// a bug.
+#[test]
+fn dictionaries_past_4_gib_together_are_refused() {
+    let mut text = Text {
+        offsets: vec![0],
+        bytes: Vec::new(),
+        most: 0,
+        ids: Vec::new(),
+        bases: vec![0; 2],
+        joined_from: Vec::new(),
+        held: Held::Plain,
+    };
+    // Each says it ends at 2 GiB: their length is checked before a byte of them is read.
+    let ends = [1 << 31];
+    let lent = |_| {
+        Some(DictRef::Lent {
+            scope: 0,
+            column: 0,
+            entries: Entries::Bytes(&ends, &[]),
+        })
+    };
+    let refused = text.join(1, 0, 2, lent).unwrap_err();
+    assert_eq!(refused.class(), wcol_data::error::ErrorClass::Refused);
+    assert_eq!(refused.as_str(), "a CASE's dictionary past 4 GiB");
+}
+
+/// Rows' lengths that pass 4 GiB together are refused with their sum, whatever `usize` holds:
+/// one long value named by many rows is all it takes.
+#[test]
+fn lengths_past_4_gib_together_are_refused_with_their_sum() {
+    let mut offsets = [0, u32::MAX, u32::MAX, 2];
+    let mut bytes = Vec::new();
+    let refused = summed(&mut offsets, &mut bytes, usize::MAX);
+    assert_eq!(refused, Err(2 * u64::from(u32::MAX) + 2));
+    assert!(bytes.is_empty());
 }

@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { ROOT } from "../scripts/harness.ts";
 import { DOCS, docsPages } from "../site/docs.ts";
 import { home } from "../site/home.ts";
-import { latestRun, readGrid } from "../site/results.ts";
+import { latestRun, readGrid, readPublished } from "../site/results.ts";
 
 const pages = docsPages();
 const all = (html: string, pattern: RegExp) => [...html.matchAll(pattern)].map((match) => match[1]!);
@@ -25,7 +25,7 @@ test("the contents name every page, and the headings of the page they are on", (
 test("links to the Docs pages lead to a page and a heading", () => {
   const results = path.join(ROOT, "docs/results");
   const ids = new Map(pages.map(({ route, body }) => [route, idsOf(body)]));
-  const elsewhere = { route: "/", body: home(latestRun(results), readGrid(path.join(results, "scaling-grid.csv")), 0) };
+  const elsewhere = { route: "/", body: home(latestRun(results), readGrid(path.join(results, "scaling-grid.csv")), readPublished(path.join(results, "clickbench-published.csv")), 0) };
   for (const { route, body } of [...pages, elsewhere]) {
     for (const href of all(body, /href="((?:\/docs\/|#)[^"]*)"/g).filter((link) => !link.endsWith(".css"))) {
       const [to, id] = href.split("#") as [string, string?];

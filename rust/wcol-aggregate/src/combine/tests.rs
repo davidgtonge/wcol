@@ -4,7 +4,7 @@ use std::ops::Range;
 use super::*;
 use crate::agg::{self, Agg, FloatRows, Input, IntRows, State};
 use crate::arena::Slot;
-use crate::frame::{decode_rows, open, Origin};
+use crate::frame::{decode_rows, open, Origin, RowsOut};
 use crate::pack::{CANONICAL, MAX_FIXED};
 use crate::schema::{canonical_key_hash, put_key, Part, APPROX_DISTINCT, COUNT_DISTINCT};
 use crate::sketch;
@@ -41,11 +41,15 @@ fn rows(seed: u64, n: usize, distinct: u64) -> Groups {
 /// One-row partials of `schema()`: each a key's int and string, and the value its SUM, MIN
 /// and approx distinct see.
 fn rows_of<'a>(rows: impl IntoIterator<Item = (i64, &'a [u8], i64)>) -> Groups {
-    let s = schema();
-    let mut g = Groups::of(&s);
+    rows_in(&schema(), rows)
+}
+
+/// One-row partials of `s`, which is `schema()` with or without its approx distinct.
+fn rows_in<'a>(s: &Schema, rows: impl IntoIterator<Item = (i64, &'a [u8], i64)>) -> Groups {
+    let mut g = Groups::of(s);
     let mut key = vec![0; s.max_key_bytes()];
     for (int, string, v) in rows {
-        let len = put_key(&s, &[Part::Int(int), Part::Bytes(string)], &mut key).unwrap();
+        let len = put_key(s, &[Part::Int(int), Part::Bytes(string)], &mut key).unwrap();
         let mut row = vec![0; s.row_words()];
         let states = [
             State::Count(1),
@@ -62,9 +66,11 @@ fn rows_of<'a>(rows: impl IntoIterator<Item = (i64, &'a [u8], i64)>) -> Groups {
         for ((g, span), state) in agg::spans(s.aggs()).zip(states) {
             agg::write(g, &mut row[span], state).unwrap();
         }
-        let start = g.sketches.len();
-        g.sketches.extend_from_slice(&sketch::of_value(v));
-        *row.last_mut().unwrap() = Slot::of(start..g.sketches.len()).word();
+        if frame::has_sketches(s) {
+            let start = g.sketches.len();
+            g.sketches.extend_from_slice(&sketch::of_value(v));
+            *row.last_mut().unwrap() = Slot::of(start..g.sketches.len()).word();
+        }
         g.push(&key[..len], &row);
     }
     g
@@ -143,29 +149,7 @@ fn number_config(groups: usize, partitions: u32) -> CombinerConfig {
 }
 
 fn number_rows_of<'a>(rows: impl IntoIterator<Item = (i64, &'a [u8], i64)>) -> Groups {
-    let s = numbers();
-    let mut g = Groups::of(&s);
-    let mut key = vec![0; s.max_key_bytes()];
-    for (int, string, v) in rows {
-        let len = put_key(&s, &[Part::Int(int), Part::Bytes(string)], &mut key).unwrap();
-        let mut row = vec![0; s.row_words()];
-        let states = [
-            State::Count(1),
-            State::Int {
-                count: 1,
-                value: v.into(),
-            },
-            State::Float {
-                count: 1,
-                value: v as f64 / 4.0,
-            },
-        ];
-        for ((g, span), state) in agg::spans(s.aggs()).zip(states) {
-            agg::write(g, &mut row[span], state).unwrap();
-        }
-        g.push(&key[..len], &row);
-    }
-    g
+    rows_in(&numbers(), rows)
 }
 
 fn number_rows(seed: u64, n: usize, distinct: u64) -> Groups {
@@ -429,9 +413,11 @@ fn decoded(s: &Schema, sent: &[(u32, Vec<u8>)]) -> Vec<(u32, Groups, u64)> {
                 s,
                 &header,
                 0..n,
-                &mut offsets,
-                &mut hashes,
-                &mut words,
+                RowsOut {
+                    key_offsets: &mut offsets,
+                    hashes: &mut hashes,
+                    states: &mut words,
+                },
             );
             let mut g = Groups::of(s);
             let (keys, sketches) = (header.keys(payload), header.sketches(payload));

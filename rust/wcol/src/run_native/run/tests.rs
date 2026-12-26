@@ -151,3 +151,31 @@ fn only_a_queued_task_starts_and_only_a_running_one_parks_or_finishes() {
         })
     );
 }
+
+/// A run with no ready task refuses the growths that wait once no task runs and no I/O is out,
+/// and is stalled once no crossing end is held either.
+#[test]
+fn a_run_is_stalled_only_with_nothing_running_out_or_held() {
+    let nothing = Outstanding {
+        running: 0,
+        io: 0,
+        held: 0,
+    };
+    assert!(nothing.frees_no_memory() && nothing.wakes_no_task());
+    let held = Outstanding { held: 1, ..nothing };
+    assert!(held.frees_no_memory() && !held.wakes_no_task());
+    for busy in [
+        Outstanding {
+            running: 1,
+            ..nothing
+        },
+        Outstanding { io: 1, ..nothing },
+        Outstanding {
+            running: 1,
+            io: 1,
+            held: 1,
+        },
+    ] {
+        assert!(!busy.frees_no_memory() && !busy.wakes_no_task(), "{busy:?}");
+    }
+}

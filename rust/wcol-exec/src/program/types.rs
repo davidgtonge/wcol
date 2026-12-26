@@ -285,8 +285,27 @@ pub enum SortTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SortKey {
     pub target: SortTarget,
+    pub order: KeyOrder,
+}
+
+/// How a sort key orders two values. Where NULLs go does not depend on the direction:
+/// `descending` reverses present values only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyOrder {
     pub descending: bool,
     pub nulls_first: bool,
+}
+
+impl KeyOrder {
+    /// SQL's defaults for `ASC` and `DESC`: NULLs last either way.
+    pub const ASCENDING: Self = Self {
+        descending: false,
+        nulls_first: false,
+    };
+    pub const DESCENDING: Self = Self {
+        descending: true,
+        nulls_first: false,
+    };
 }
 
 /// A column each row gains: `function` over the rows of its partition, those with its values of

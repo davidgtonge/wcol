@@ -259,7 +259,7 @@ fn sort_columns(plan: &WcolLogicalPlan) -> Vec<(u32, bool)> {
     };
     plan.sort
         .iter()
-        .map(|key| (column(key), key.descending))
+        .map(|key| (column(key), key.order.descending))
         .collect()
 }
 
@@ -528,6 +528,27 @@ fn a_float_literal_is_a_float_constant() {
         plan("SELECT Income * 1e999 AS a FROM hits").err(),
         Some(PlanError::Unsupported("a number past DOUBLE's range"))
     );
+}
+
+/// A number past DOUBLE's range is infinite, as DuckDB reads it. A column compares with it; as
+/// a value it is refused, valid SQL the scan does not compute.
+#[test]
+fn a_number_past_doubles_range_compares_as_infinity_and_is_no_value() {
+    use wcol_data::error::{ErrorClass, WcolError};
+    let filter = |predicate: &str| {
+        let sql = format!("SELECT URL FROM hits WHERE {predicate}");
+        plan(&sql).unwrap().filter
+    };
+    let (above, below) = (f64::INFINITY, f64::NEG_INFINITY);
+    let income = |op, value| vec![compare(1, op, Literal::float(value))];
+    assert_eq!(filter("Income < 1e999"), income(CmpOp::Lt, above));
+    assert_eq!(filter("Income > -1e999"), income(CmpOp::Gt, below));
+    for value in ["SELECT 1e999 FROM hits", "SELECT -1e999 FROM hits"] {
+        let refused = WcolError::from(plan(value).unwrap_err());
+        assert_eq!(refused.class(), ErrorClass::Refused, "{value}");
+        let text = "unsupported sql: a number past DOUBLE's range";
+        assert_eq!(refused.as_str(), text, "{value}");
+    }
 }
 
 /// Arithmetic, casts, FLOOR and comparisons of numbers are number columns the scan
@@ -971,9 +992,14 @@ fn patterns_plan_as_like_where_they_can_else_as_a_regex() {
     ] {
         assert!(matches!(filter(sql), Err(PlanError::Invalid(_))), "{sql}");
     }
+    // A pattern the scan cannot run as RE2 does is refused with why.
+    for sql in [r"regexp_matches(URL, '\b1')", r"regexp_matches(URL, '\pL')"] {
+        assert!(
+            matches!(filter(sql), Err(PlanError::UnsupportedFor(..))),
+            "{sql}"
+        );
+    }
     for sql in [
-        r"regexp_matches(URL, '\b1')",
-        r"regexp_matches(URL, '\pL')",
         "URL GLOB 'a?b'",
         "regexp_matches(URL, 'a', URL)",
         "strpos(URL, 'a')",
@@ -1114,8 +1140,10 @@ fn a_limit_breaks_ties_by_every_result_column_in_select_order() {
     };
     let key = |target, descending| SortKey {
         target,
-        descending,
-        nulls_first: false,
+        order: KeyOrder {
+            descending,
+            nulls_first: false,
+        },
     };
     // A result column that is already a key adds nothing.
     assert_eq!(
@@ -1388,7 +1416,7 @@ fn expressions_over_aggregates_are_values_of_each_group() {
     let targets: Vec<_> = logical
         .sort
         .iter()
-        .map(|k| (k.target, k.descending))
+        .map(|k| (k.target, k.order.descending))
         .collect();
     let values = |at: u32| SortTarget::Aggregate(5 + at);
     assert_eq!(targets, [(values(6), true), (values(0), false)]);

@@ -87,7 +87,6 @@ mod tests {
     #[test]
     fn unordered_export_defaults_partitioned() {
         let shape = Shape::Parts {
-            project: None,
             format: wcol_exec::tasks::finalise::coordinator::ExportFormat::plain(1),
             partition_columns: Vec::new(),
         };

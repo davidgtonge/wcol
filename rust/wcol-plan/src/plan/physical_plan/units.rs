@@ -26,35 +26,43 @@ pub(super) struct Unit {
 pub(super) fn resolve(
     plan: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Vec<Unit>, PlanError> {
+) -> Result<Vec<Unit>, PlaceError> {
     let table = find_table(metadata, &plan.table)?;
     let objects = &table.objects;
     let mut ids = BTreeSet::new();
     if let Some(twice) = objects.iter().find(|object| !ids.insert(&object.object_id)) {
-        return Err(PlanError::DuplicateObject(twice.object_id.clone()));
+        return Err(PlaceError::DuplicateObject(twice.object_id.clone()));
     }
     // The last source is the claims' own.
     if objects.len() > usize::from(CLAIM_SOURCE) {
-        return Err(PlanError::Unsupported("more than 65535 source objects"));
+        return Err(PlaceError::Unsupported("more than 65535 source objects"));
     }
-    let groups: Vec<(Object<'_>, u32, Vec<&ChunkMeta>)> = (0u16..)
+    // Each object's chunks by row group, a row group's in the footer's order. A footer lists
+    // them so already, which a stable sort passes over once: over full hits' 23,730 chunks
+    // that is 0.35 ms sooner than a map of a list for each row group, of a 1.8 ms plan.
+    let by_row_group: Vec<Vec<&ChunkMeta>> = objects
+        .iter()
+        .map(|object| {
+            let mut chunks: Vec<&ChunkMeta> = object.chunks.iter().collect();
+            chunks.sort_by_key(|chunk| chunk.row_group);
+            chunks
+        })
+        .collect();
+    let groups: Vec<(Object<'_>, u32, &[&ChunkMeta])> = (0u16..)
         .zip(objects)
-        .flat_map(|object| {
-            let mut groups: BTreeMap<u32, Vec<&ChunkMeta>> = BTreeMap::new();
-            for chunk in &object.1.chunks {
-                groups.entry(chunk.row_group).or_default().push(chunk);
-            }
-            groups
-                .into_iter()
-                .map(move |(row_group, chunks)| (object, row_group, chunks))
+        .zip(&by_row_group)
+        .flat_map(|(object, chunks)| {
+            chunks
+                .chunk_by(|one, next| one.row_group == next.row_group)
+                .map(move |chunks| (object, chunks[0].row_group, chunks))
         })
         .collect();
     let mut kept: Vec<_> = groups
         .iter()
         .filter(|(_, _, chunks)| {
             let ruled_out = |test: &Predicate| {
-                let mut chunks = chunks.iter();
-                let chunk = chunks.find(|chunk| chunk.column == test.column());
+                let (column, mut chunks) = (test.column(), chunks.iter());
+                let chunk = chunks.find(|chunk| Some(chunk.column) == column);
                 chunk
                     .and_then(|chunk| chunk.int_range)
                     .is_some_and(|(min, max)| !test.may_pass_int_range(min, max))
@@ -76,6 +84,21 @@ pub(super) fn resolve(
             row_group_unit(plan, metadata, *object, *row_group, chunks)
         })
         .collect()
+}
+
+/// The rows of `units`, their deleted rows among them.
+pub(super) fn rows_of(units: &[Unit]) -> u64 {
+    let rows = units.iter().map(|unit| unit.rows);
+    rows.fold(0, u64::saturating_add)
+}
+
+/// The rows of the row groups `plan` reads: those its filter does not rule out by their
+/// footer bounds ([`resolve`]).
+pub(crate) fn rows_read(
+    plan: &WcolLogicalPlan,
+    metadata: &ParquetMetadataCatalog,
+) -> Result<u64, PlaceError> {
+    resolve(plan, metadata).map(|units| rows_of(&units))
 }
 
 /// The first object of a table without a row group, read as one of no rows: its scan reads
@@ -140,10 +163,10 @@ pub(super) fn row_group_unit(
     (source, object): Object<'_>,
     row_group: u32,
     chunks: &[&ChunkMeta],
-) -> Result<Unit, PlanError> {
+) -> Result<Unit, PlaceError> {
     let rows = chunks[0].rows;
     if chunks.iter().any(|chunk| chunk.rows != rows) {
-        return Err(PlanError::InconsistentRows {
+        return Err(PlaceError::InconsistentRows {
             object: object.object_id.clone(),
             row_group,
         });
@@ -158,7 +181,7 @@ pub(super) fn row_group_unit(
     for &column in read {
         let mut matches = chunks.iter().filter(|chunk| chunk.column == column);
         let Some(chunk) = matches.next() else {
-            return Err(PlanError::MissingColumn {
+            return Err(PlaceError::MissingColumn {
                 table: plan.table.clone(),
                 object: object.object_id.clone(),
                 row_group,
@@ -166,7 +189,7 @@ pub(super) fn row_group_unit(
             });
         };
         if matches.next().is_some() {
-            return Err(PlanError::DuplicateColumn {
+            return Err(PlaceError::DuplicateColumn {
                 object: object.object_id.clone(),
                 row_group,
                 column,
@@ -177,7 +200,7 @@ pub(super) fn row_group_unit(
             column,
             offset: chunk.offset,
             codec: chunk.codec,
-            length: u32::try_from(chunk.length).map_err(|_| PlanError::Overflow)?,
+            length: u32::try_from(chunk.length).map_err(|_| PlaceError::Overflow)?,
             dict_encoded: chunk.dictionary_in_span,
             uncompressed: chunk.uncompressed,
             encodings: chunk.encodings,
@@ -199,7 +222,7 @@ pub(super) fn row_group_unit(
     for read in &reads {
         bytes = bytes
             .checked_add(u64::from(read.length))
-            .ok_or(PlanError::Overflow)?;
+            .ok_or(PlaceError::Overflow)?;
     }
     Ok(Unit {
         node: NodeId(0),
@@ -216,21 +239,21 @@ pub(super) fn row_group_unit(
 pub(super) fn find_table<'a>(
     metadata: &'a ParquetMetadataCatalog,
     name: &str,
-) -> Result<&'a TableMeta, PlanError> {
+) -> Result<&'a TableMeta, PlaceError> {
     let mut found = None;
     for table in &metadata.tables {
         if table.table.eq_ignore_ascii_case(name) {
             if found.is_some() {
-                return Err(PlanError::DuplicateTable(name.to_string()));
+                return Err(PlaceError::DuplicateTable(name.to_string()));
             }
             found = Some(table);
         }
     }
-    found.ok_or_else(|| PlanError::UnknownTable(name.to_string()))
+    found.ok_or_else(|| PlaceError::UnknownTable(name.to_string()))
 }
 
-pub(super) fn range_end(offset: u64, length: u64) -> Result<u64, PlanError> {
-    offset.checked_add(length).ok_or(PlanError::Overflow)
+pub(super) fn range_end(offset: u64, length: u64) -> Result<u64, PlaceError> {
+    offset.checked_add(length).ok_or(PlaceError::Overflow)
 }
 
 /// What one host fetch costs in byte terms when sizing and balancing scan nodes.
@@ -240,49 +263,46 @@ pub(super) fn range_end(offset: u64, length: u64) -> Result<u64, PlanError> {
 pub const REQUEST_COST_BYTES: u64 = 1024 * 1024;
 
 /// Fetches one unit will need: its reads merged the way `coalesce` merges them
-/// (gap at most `max_gap_bytes`, size at most `max_request_bytes`), then split at that cap.
-pub(super) fn estimated_requests(
-    chunks: &[IngestGroupChunk],
-    config: &PhysicalPlannerConfig,
-) -> u64 {
+/// (gap at most [`MAX_GAP_BYTES`], size at most [`MAX_REQUEST_BYTES`]), then split at that cap.
+pub(super) fn estimated_requests(chunks: &[IngestGroupChunk]) -> u64 {
     let mut spans: Vec<(u64, u64)> = chunks
         .iter()
         .filter(|chunk| !chunk.is_absent())
         .map(|chunk| (chunk.offset, u64::from(chunk.length)))
         .collect();
     spans.sort_unstable();
-    let cap = config.max_request_bytes.max(1);
     let mut requests = 0u64;
     let mut current: Option<(u64, u64)> = None;
     for (offset, length) in spans {
         let end = offset.saturating_add(length);
         current = match current {
             Some((start, cur_end))
-                if offset <= cur_end.saturating_add(config.max_gap_bytes)
-                    && end.max(cur_end) - start <= cap =>
+                if offset <= cur_end.saturating_add(MAX_GAP_BYTES)
+                    && end.max(cur_end) - start <= MAX_REQUEST_BYTES =>
             {
                 Some((start, end.max(cur_end)))
             }
             Some((start, cur_end)) => {
-                requests = requests.saturating_add((cur_end - start).div_ceil(cap).max(1));
+                requests =
+                    requests.saturating_add((cur_end - start).div_ceil(MAX_REQUEST_BYTES).max(1));
                 Some((offset, end))
             }
             None => Some((offset, end)),
         };
     }
     if let Some((start, end)) = current {
-        requests = requests.saturating_add((end - start).div_ceil(cap).max(1));
+        requests = requests.saturating_add((end - start).div_ceil(MAX_REQUEST_BYTES).max(1));
     }
     requests
 }
 
 /// Scan cost of one unit: its bytes plus its requests at [`REQUEST_COST_BYTES`] each.
-pub(super) fn unit_cost(chunks: &[IngestGroupChunk], config: &PhysicalPlannerConfig) -> u64 {
+pub(super) fn unit_cost(chunks: &[IngestGroupChunk]) -> u64 {
     let bytes = chunks.iter().fold(0u64, |sum, chunk| {
         sum.saturating_add(u64::from(chunk.length))
     });
     bytes
-        .saturating_add(estimated_requests(chunks, config).saturating_mul(REQUEST_COST_BYTES))
+        .saturating_add(estimated_requests(chunks).saturating_mul(REQUEST_COST_BYTES))
         .max(1)
 }
 

@@ -5,17 +5,19 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
-use std::time::Duration;
 
 use wcol_exec::transport::spill::GrowPlan;
 
 use super::claims::Claims;
+use super::io::{run_io, Completion, Io};
+use super::measure::Ended;
 use super::memory::{Memory, Pool};
+use super::pick::{earliest_tier, SplitMix};
 use super::run::{finish, park, start, wake, Enqueue};
-use super::{
-    earliest_tier, ended, run_io, Completion, Ended, Host, Io, NativeError, Run, Slot, Source,
-    SplitMix, Wait,
-};
+use super::task::{ended, waiting, Host, Slot};
+use wcol_data::error::WcolResult;
+
+use super::{NativeError, Run, Source};
 
 /// The most steps a seeded run delays a read or spill op.
 const MAX_IO_DELAY: u64 = 8;
@@ -65,14 +67,7 @@ pub(super) fn run<W: Write>(
                 sched.answer_waiting(refused, false);
                 continue;
             }
-            let waiting: Vec<(u32, Wait)> = slots
-                .iter()
-                .filter_map(|slot| match slot {
-                    Slot::Parked(task) => Some((task.id, task.wait())),
-                    // Queued until it first runs, so never what a stall waits on.
-                    Slot::Unopened(_) | Slot::Running | Slot::Ended(_) => None,
-                })
-                .collect();
+            let waiting = waiting(&slots);
             if waiting.is_empty() {
                 return Ok((ended(slots)?, sched.pool.memory()));
             }
@@ -160,8 +155,7 @@ impl Sched<'_> {
     /// Answer the growths of `tasks`, which waited.
     fn answer_waiting(&mut self, tasks: Vec<usize>, ok: bool) {
         for &at in &tasks {
-            let waited = Duration::ZERO;
-            self.completions[at].push_back(Completion::Spill { ok, waited });
+            self.completions[at].push_back(Completion::answered(ok));
         }
         self.wake(&tasks);
     }
@@ -200,7 +194,7 @@ impl Host for Sched<'_> {
         }
     }
 
-    fn claim(&mut self, task: u32) -> Result<Option<u32>, String> {
+    fn claim(&mut self, task: u32) -> WcolResult<Option<u32>> {
         self.claims.next(task)
     }
 
@@ -218,14 +212,12 @@ impl Host for Sched<'_> {
     }
 
     fn spilled(&mut self, at: usize) {
-        let waited = Duration::ZERO;
-        self.complete(at, Completion::Spill { ok: true, waited });
+        self.complete(at, Completion::answered(true));
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) {
         if let Some(ok) = self.pool.grow(at, plan) {
-            let waited = Duration::ZERO;
-            self.complete(at, Completion::Spill { ok, waited });
+            self.complete(at, Completion::answered(ok));
         }
     }
 

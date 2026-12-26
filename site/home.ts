@@ -2,7 +2,7 @@
 
 import { quickstart } from "./docs.ts";
 import { GITHUB, LATEST, MAIN } from "./pages.ts";
-import { type BenchRun, bestScored, type Cell, cellAt, daysOf, type Engine, ENGINES, type Grid, middleStartup, NAME, totalSeconds } from "./results.ts";
+import { type BenchRun, bestScored, type Cell, cellAt, daysOf, type Engine, ENGINES, type Grid, middleStartup, NAME, type Published, totalSeconds } from "./results.ts";
 
 const DOWNLOADS = [
   ["wcol-linux-x86_64.tar.gz", "Linux x64"],
@@ -30,7 +30,7 @@ const race = (title: string, cells: readonly Cell[], longest: number) =>
     longest,
   );
 
-export function home({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, grid: Grid, engineBytes: number): string {
+export function home({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, grid: Grid, published: readonly Published[], engineBytes: number): string {
   const speedup = Math.min(...[x86, arm].map((run) => seconds(run, "duckdbMs") / seconds(run, "wcolMs")));
   const startup = (engine: Engine) => (middleStartup(grid.cells, engine) / 1000).toFixed(2);
   if (bestScored(grid.cells, "wcol", "with startup").length !== grid.cells.length / ENGINES.length) throw new Error("WCOL's cold score is no longer the best at every size: change the text on starting up");
@@ -53,7 +53,7 @@ ${[
   ),
   point(
     "Fast, especially at low memory",
-    `WCOL achieves ${speedup.toFixed(1)}× DuckDB's performance on ClickBench: ${totalSeconds(x86, "wcolMs")} against ${totalSeconds(x86, "duckdbMs")}. It remains effective under ridiculously low memory, where other engines bail out.`,
+    `WCOL achieves ${speedup.toFixed(1)}× DuckDB's performance on ClickBench: ${totalSeconds(x86, "wcolMs")} against ${totalSeconds(x86, "duckdbMs")}. In <a href="/benchmarks/#clickbench">ClickBench's published results</a> it is faster than DuckDB on all ${new Set(published.map(({ machine }) => machine)).size} machines. It remains effective under ridiculously low memory, where other engines bail out.`,
     "/benchmarks/",
     "Every query",
   ),
@@ -134,5 +134,5 @@ ${quickstart()}
 </ol>
 <p><a href="/how-it-works/">How it works</a> walks through the code and the architecture in more detail.</p>
 <p>Find a bug or missing a feature? Please <a href="${GITHUB}/issues">raise an issue</a> (or a PR).</p>
-<p class="small">WCOL is young. All times here are from our own runs, not ClickBench's published results.</p>`;
+<p class="small">WCOL is young. All times here are from our own runs.</p>`;
 }

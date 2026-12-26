@@ -21,6 +21,10 @@ thiserror = "2"
 serde_json = "1"
 regex-syntax = { version = "0.8.11", default-features = false, optional = true }
 
+[dev-dependencies]
+# `open_plan`, by which tests read a file's footer plan.
+wcol-parquet = { path = "../wcol-parquet", default-features = false, features = ["test-support"] }
+
 [features]
 default = []
 # What only native hosts do: a JSON job's rows handed on typed.

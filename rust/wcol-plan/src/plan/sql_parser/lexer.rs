@@ -83,8 +83,6 @@ pub(super) enum TokKind {
 pub(super) struct Tok<'a> {
     pub(super) kind: TokKind,
     pub(super) start: usize,
-    #[allow(dead_code)]
-    pub(super) end: usize,
     pub(super) lex: &'a str,
 }
 
@@ -151,7 +149,6 @@ impl<'a> Lexer<'a> {
             return Ok(Tok {
                 kind: TokKind::Eof,
                 start,
-                end: start,
                 lex: "",
             });
         };
@@ -293,8 +290,7 @@ impl<'a> Lexer<'a> {
             }
         };
 
-        let end = self.i;
-        let lex = &self.s[start..end];
+        let lex = &self.s[start..self.i];
 
         let kind = if kind == TokKind::Ident {
             match keyword_kind(lex) {
@@ -305,12 +301,7 @@ impl<'a> Lexer<'a> {
             kind
         };
 
-        Ok(Tok {
-            kind,
-            start,
-            end,
-            lex,
-        })
+        Ok(Tok { kind, start, lex })
     }
 
     /// `"name"`, from just past its opening quote: an identifier, never a keyword, whose name
@@ -331,7 +322,6 @@ impl<'a> Lexer<'a> {
         Ok(Tok {
             kind: TokKind::Ident,
             start,
-            end: self.i,
             lex: name,
         })
     }

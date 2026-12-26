@@ -3,6 +3,7 @@ use super::*;
 use crate::kernels::topk::TopKOp;
 use std::collections::HashSet;
 use std::sync::Arc;
+use wcol_data::error::ErrorClass;
 use wcol_data::SelectionMask;
 use wcol_predicate::float_key::float_key;
 
@@ -106,8 +107,10 @@ fn integer_and_string_order_matches_a_reference_sort() {
                 &[batch],
                 &[RowSortKey {
                     column: 1,
-                    descending: desc,
-                    nulls_first,
+                    order: KeyOrder {
+                        descending: desc,
+                        nulls_first,
+                    },
                 }],
             )
             .unwrap();
@@ -138,8 +141,10 @@ fn integer_and_string_order_matches_a_reference_sort() {
                 &[batch],
                 &[RowSortKey {
                     column: 1,
-                    descending: desc,
-                    nulls_first,
+                    order: KeyOrder {
+                        descending: desc,
+                        nulls_first,
+                    },
                 }],
             )
             .unwrap();
@@ -196,8 +201,7 @@ fn dictionary_ids_sort_as_their_values_across_scopes() {
         &[left, right],
         &[RowSortKey {
             column: 1,
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }],
     )
     .unwrap();
@@ -216,8 +220,7 @@ fn float_nan_and_signed_zero_follow_float_key() {
         &[batch],
         &[RowSortKey {
             column: 1,
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }],
     )
     .unwrap();
@@ -235,8 +238,7 @@ fn topk_matches_sort_then_limit_for_every_n() {
         std::slice::from_ref(&batch),
         &[RowSortKey {
             column: 1,
-            descending: true,
-            nulls_first: false,
+            order: KeyOrder::DESCENDING,
         }],
     )
     .unwrap();
@@ -245,8 +247,7 @@ fn topk_matches_sort_then_limit_for_every_n() {
         let top = TopKOp::take(
             vec![RowSortKey {
                 column: 1,
-                descending: true,
-                nulls_first: false,
+                order: KeyOrder::DESCENDING,
             }],
             n,
             std::slice::from_ref(&batch),
@@ -269,8 +270,7 @@ fn topk_orders_strings_as_sort_does_across_batches() {
     ];
     let key = RowSortKey {
         column: 1,
-        descending: false,
-        nulls_first: false,
+        order: KeyOrder::ASCENDING,
     };
     let sorted = ids_of(&sort_rows(&batches, &[key]).unwrap());
     assert_eq!(sorted, vec![4, 2, 5, 0, 6, 3, 1]);
@@ -293,8 +293,7 @@ fn sums_past_i64_sort_as_integers_across_reducer_batches() {
     ];
     let key = RowSortKey {
         column: 1,
-        descending: false,
-        nulls_first: false,
+        order: KeyOrder::ASCENDING,
     };
     let sorted = sort_rows(&batches, &[key]).unwrap();
     assert_eq!(ids_of(&sorted), vec![4, 1, 0, 5, 2, 3]);
@@ -345,7 +344,7 @@ fn texts_of(batch: &OwnedWcolBatch, slot: usize) -> Vec<Option<Vec<u8>>> {
 }
 
 /// The rows `ids` names of `batches`, joined by column 0, as one batch.
-fn rows_by_id(batches: &[OwnedWcolBatch], ids: &[i64]) -> Result<OwnedWcolBatch, String> {
+fn rows_by_id(batches: &[OwnedWcolBatch], ids: &[i64]) -> WcolResult<OwnedWcolBatch> {
     let mut rows = GatheredRows::by_id(batches.to_vec(), 0, ids)?;
     Ok(rows.next_batch(usize::MAX)?.unwrap_or_default())
 }
@@ -386,7 +385,7 @@ fn rows_by_id_joins_column_groups_in_the_given_order() {
 
     let error = |batches: &[OwnedWcolBatch], ids: &[i64]| match rows_by_id(batches, ids) {
         Ok(_) => panic!("{ids:?} joined"),
-        Err(error) => error,
+        Err(error) => error.to_string(),
     };
     assert_eq!(
         error(std::slice::from_ref(&first), &[5]),
@@ -412,8 +411,7 @@ fn sorted_rows_leave_a_batch_at_a_time() {
     let mut rows = GatheredRows::gather(batches.to_vec()).unwrap();
     rows.sort(&[RowSortKey {
         column: 1,
-        descending: false,
-        nulls_first: false,
+        order: KeyOrder::ASCENDING,
     }])
     .unwrap();
     // A row takes 9 bytes of id and 17 of sum.
@@ -471,4 +469,32 @@ fn rows_alike_on_their_columns_hash_alike() {
         );
     }
     assert!(rows.hashes(&[11]).is_err(), "a column no row has");
+}
+
+/// Text past the 4 GiB a column's offsets reach is WCOL's limit on valid rows, refused and
+/// not a bug: every offset a sort's rows or an aggregate's text gains is made by `text_end`.
+#[test]
+fn text_past_4_gib_is_refused() {
+    let most = u32::MAX as usize;
+    assert_eq!(text_end(most, "fits"), Ok(u32::MAX));
+    for what in [
+        "sort string offset overflow",
+        "aggregate text exceeds 4 GiB",
+    ] {
+        let refused = text_end(most + 1, what).unwrap_err();
+        assert_eq!(
+            (refused.class(), refused.as_str()),
+            (ErrorClass::Refused, what)
+        );
+    }
+    // A megabyte row, named 4097 times: its copy is refused before it is made.
+    let mut column = plain_col(0, Resolved::Bytes);
+    push_bytes(&mut column, &vec![b'a'; 1 << 20], 1).unwrap();
+    let order = vec![0; 4097];
+    let refused = push_ordered(&mut OwnedWcolBatch::empty(), &column, &order).unwrap_err();
+    assert_eq!(refused.class(), ErrorClass::Refused);
+    // A column of another type than its rows' is still a broken invariant.
+    let mut numbers = plain_col(0, Resolved::I64);
+    let bug = push_bytes(&mut numbers, b"a", 1).unwrap_err();
+    assert_eq!(bug.class(), ErrorClass::Bug);
 }

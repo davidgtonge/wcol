@@ -1,5 +1,6 @@
+use super::regex::tests::{replaced_text, HOST};
 use super::*;
-use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
 use wcol_data::DictRef;
 
 use crate::kernels::compute::tests::{limits, strings, text_column, Rng};
@@ -15,288 +16,11 @@ fn bytes_limits(text_bytes: usize) -> Limits {
     }
 }
 
-/// ClickBench Q28's: a referrer's host, without `www.`.
-const HOST: &str = r"^https?://(?:www\.)?([^/]+)/.*$";
-
 fn regexp(pattern: &str, replacement: &str) -> TextMap {
     TextMap::RegexpReplace {
         pattern: pattern.into(),
         replacement: replacement.into(),
         matches: Matches::First,
-    }
-}
-
-fn replaced_text(pattern: &str, replacement: &str, value: &str) -> String {
-    let mut replace = Replace::new(pattern, replacement, Matches::First).unwrap();
-    let mut out = Vec::new();
-    replace.replace_into(value.as_bytes(), &mut out);
-    String::from_utf8(out).unwrap()
-}
-
-/// As DuckDB's RE2 rewrites: the first match alone, `\0` the match, a group the match leaves
-/// out empty, `\\` a backslash, and a value with no match itself.
-#[test]
-fn a_replacement_rewrites_the_first_match_as_re2_does() {
-    let host = |value| replaced_text(HOST, r"\1", value);
-    assert_eq!(host("https://www.example.com/a/b?c"), "example.com");
-    assert_eq!(host("http://example.com/"), "example.com");
-    // No path, so no match: the value as it is.
-    assert_eq!(host("http://example.com"), "http://example.com");
-    assert_eq!(host(""), "");
-    // `.` does not match a line break, as in RE2.
-    assert_eq!(host("http://a.com/x\ny"), "http://a.com/x\ny");
-    assert_eq!(replaced_text("b", "X", "abcb"), "aXcb");
-    assert_eq!(replaced_text("(b)", r"[\1\0]", "abc"), "a[bb]c");
-    assert_eq!(replaced_text("(z)?b", r"[\1]", "ab"), "a[]");
-    assert_eq!(replaced_text("b", r"\\", "abc"), r"a\c");
-    assert_eq!(replaced_text("é+", "e", "caféé!"), "cafe!");
-}
-
-#[test]
-fn a_rewrite_names_groups_the_pattern_has() {
-    assert_eq!(
-        rewrite(r"<\1|\\>", 2).unwrap(),
-        [
-            Part::Text(b"<"[..].into()),
-            Part::Group(1),
-            Part::Text(br"|\>"[..].into()),
-        ]
-    );
-    for bad in [r"\2", r"\x", "\\"] {
-        assert!(rewrite(bad, 2).is_err(), "accepted {bad}");
-    }
-    assert!(Replace::new("(", "", Matches::First).is_err());
-    assert!(Replace::new(r"\pL", "", Matches::First).is_err());
-    assert!(Replace::new("(?s)a", "", Matches::First).is_ok());
-}
-
-/// DuckDB's answers with option `g`, checked by running it.
-#[test]
-fn a_replacement_rewrites_every_match_as_re2_does() {
-    for (pattern, replacement, value, want) in [
-        ("[0-9]", "X", "a1b2", "aXbX"),
-        ("b*", "-", "abc", "-a-c-"),
-        ("a*?", "-", "baac", "-b-a-a-c-"),
-        ("", "-", "éa", "-é-a-"),
-        ("^a", "-", "aaa", "-aa"),
-        ("(a)(b)?", r"<\2\1>", "abaca", "<ba><a>c<a>"),
-        ("a.*$", "-", "bab a", "b-"),
-        ("a.*$", "-", "ab\nab", "ab\n-"),
-        ("x", "-", "", ""),
-    ] {
-        let mut replace = Replace::new(pattern, replacement, Matches::All).unwrap();
-        let mut out = Vec::new();
-        replace.replace_into(value.as_bytes(), &mut out);
-        assert_eq!(String::from_utf8(out).unwrap(), want, "{pattern} {value}");
-    }
-}
-
-/// RE2 reads `\b` as ASCII's, where `regex-automata` with Unicode's classes would read it as
-/// Unicode: built without them, it refuses it.
-#[test]
-fn word_boundaries_are_refused_rather_than_read_as_unicode() {
-    for pattern in [r"\b", r"a\B"] {
-        assert!(
-            Replace::new(pattern, "", Matches::First).is_err(),
-            "accepted {pattern}"
-        );
-    }
-    assert_eq!(replaced_text("[[:word:]]", "X", "éa"), "éX");
-    assert_eq!(replaced_text(r"\w", "X", "éa"), "éX");
-    assert_eq!(replaced_text(r"\d", "X", "٣3"), "٣X");
-}
-
-/// `.` and a negated class match a codepoint, as in RE2, never part of one.
-#[test]
-fn a_dot_matches_a_codepoint() {
-    assert_eq!(replaced_text("^.", "X", "é!"), "X!");
-    assert_eq!(replaced_text("^..$", "X", "éa"), "X");
-    assert_eq!(replaced_text("^[^/]", "X", "яa/"), "Xa/");
-}
-
-/// `(?i)` folds Unicode's simple case, as RE2 does: the Kelvin sign is a `k`, a final sigma
-/// a `Σ`.
-#[test]
-fn ignoring_case_folds_unicode_simple_case() {
-    assert_eq!(replaced_text("(?i)b", "X", "ABC"), "AXC");
-    assert_eq!(replaced_text("(?i)k", "X", "\u{212A}"), "X");
-    assert_eq!(replaced_text("(?i)Σ", "X", "ς"), "X");
-    assert_eq!(replaced_text("(?i)é", "X", "É"), "X");
-    assert_eq!(replaced_text("(?si:a.)", "X", "A\n"), "X");
-}
-
-/// A value longer than the backtracker's visited set holds goes to the PikeVM, with the same
-/// match: for a pattern without a byte plan, which searches values of any length itself.
-#[test]
-fn a_long_value_matches_as_a_short_one_does() {
-    let mut replace = Replace::new(&HOST[1..], r"\1", Matches::First).unwrap();
-    assert!(
-        !replace.regex.planned()
-            && Replace::new(HOST, "", Matches::First)
-                .unwrap()
-                .regex
-                .planned()
-    );
-    let longest = replace.regex.backtracker.max_haystack_len();
-    for len in [longest - 1, longest, longest + 1, 8 * longest] {
-        let value = format!("https://www.example.com/{}", "a".repeat(len - 24));
-        assert_eq!(value.len(), len);
-        let mut out = Vec::new();
-        replace.replace_into(value.as_bytes(), &mut out);
-        assert_eq!(out, b"example.com", "{len}");
-    }
-}
-
-/// A regex finds a match anywhere in a value, as `regexp_matches` does, short or past what the
-/// backtracker's visited set holds. A class this build leaves out is refused though it parses;
-/// what does not parse is no regular expression.
-#[test]
-fn a_regex_finds_a_match_in_short_and_long_values() {
-    let mut regex = Regex::new(r"google\.(com|ru)").unwrap();
-    let longest = regex.backtracker.max_haystack_len();
-    for len in [0, longest, longest + 1, 4 * longest] {
-        let pad = "a".repeat(len);
-        assert!(
-            regex.is_match(format!("{pad}google.ru").as_bytes()),
-            "{len}"
-        );
-        assert!(
-            !regex.is_match(format!("{pad}google.de").as_bytes()),
-            "{len}"
-        );
-    }
-    assert!(Regex::new("[а-я]+").unwrap().is_match("фильм".as_bytes()));
-    assert!(Regex::new(r"\b").is_err() && parses(r"\b") && parses(r"\pL"));
-    assert!(!parses("google(") && !parses("a{2,1}") && !parses("*"));
-}
-
-/// `\d`, `\w` and `\s` are ASCII's, as RE2 reads them, alone, negated and in a bracketed class;
-/// an escaped backslash before the letter is no class, and a range to one is no expression.
-#[test]
-fn perl_classes_are_ascii() {
-    let cases = [
-        (r"^\d+$", "2013", true),
-        (r"^\d$", "\u{663}", false),
-        (r"^\D$", "\u{663}", true),
-        (r"^\w+$", "aZ_9", true),
-        (r"^\w$", "ж", false),
-        (r"^\W$", "ж", true),
-        (r"^\s+$", "\t\n\u{c}\r ", true),
-        (r"^\s$", "\u{b}", false),
-        (r"^\s$", "\u{a0}", false),
-        (r"^\S$", "\u{a0}", true),
-        (r"^[\d.-]+$", "1.2-3", true),
-        (r"^[^\d\s]+$", "ab", true),
-        (r"^[^\d\s]+$", "a 1", false),
-        (r"^[\D]$", "7", false),
-        (r"^\\d$", r"\d", true),
-        (r"^\\d$", "7", false),
-    ];
-    for (pattern, value, expected) in cases {
-        let found = Regex::new(pattern).unwrap().is_match(value.as_bytes());
-        assert_eq!(found, expected, "{pattern} in {value:?}");
-    }
-    assert!(Regex::new(r"[!-\d]").is_err());
-}
-
-/// A pattern ending in `.*$` matches as the same pattern ending in `.*?$` does, through which
-/// the backtracker steps: on to the value's end, its groups as they were, and past a line
-/// break, where `.` stops, as the whole pattern does. Only `.*$` outside any group, with `.` any
-/// codepoint but a line break and `$` the value's end, is left to run on to the end.
-#[test]
-fn a_trailing_dot_star_end_matches_as_stepping_through_it_does() {
-    let long = format!("http://a.com/{}", "é".repeat(2000));
-    let values = [
-        "",
-        "abc",
-        "xbcy",
-        "http://www.a.com/b/c",
-        "http://a.com/x\ny",
-        "a\nb",
-        "ab\n",
-        "bc\nbx",
-        "\nab",
-        "é/bé",
-        &long,
-    ];
-    for (pattern, replacement) in [
-        (HOST, r"\1"),
-        ("b(c)?.*$", r"[\0\1]"),
-        (".*$", "X"),
-        ("(a|b).*$", r"<\1>"),
-        ("(?i)^(?:A.*)$", "X"),
-    ] {
-        let mut trimmed = Replace::new(pattern, replacement, Matches::First).unwrap();
-        assert!(trimmed.regex.to_end, "{pattern}");
-        let stepping = pattern.replace(".*$", ".*?$").replace(".*)$", ".*?)$");
-        let mut stepped = Replace::new(&stepping, replacement, Matches::First).unwrap();
-        assert!(!stepped.regex.to_end, "{stepping}");
-        let (mut found, mut stepped_found) =
-            (Regex::new(pattern).unwrap(), Regex::new(&stepping).unwrap());
-        for value in values {
-            let (mut a, mut b) = (Vec::new(), Vec::new());
-            trimmed.replace_into(value.as_bytes(), &mut a);
-            stepped.replace_into(value.as_bytes(), &mut b);
-            assert_eq!(a, b, "{pattern} on {value:?}");
-            let matched = found.is_match(value.as_bytes());
-            assert_eq!(
-                matched,
-                stepped_found.is_match(value.as_bytes()),
-                "{pattern} on {value:?}"
-            );
-        }
-    }
-    for pattern in [
-        "(.*$)", "(?m)a.*$", "(?s)a.*$", "a.*", "a.+$", "a.*?$", "(?U)a.*$", "a|b.*$",
-    ] {
-        assert!(
-            !Replace::new(pattern, "", Matches::First)
-                .unwrap()
-                .regex
-                .to_end,
-            "{pattern}"
-        );
-    }
-}
-
-/// `.` takes a line break only under `s`, and `$` ends a line only under `m`, as DuckDB 1.5.3
-/// answers: with the trailing `.*$` trimmed or not.
-#[test]
-fn a_line_break_ends_dot_but_for_s_and_dollar_under_m() {
-    let broken = "xa\nb";
-    assert_eq!(replaced_text("a.*$", "X", broken), broken);
-    assert_eq!(replaced_text("(?s)a.*$", "X", broken), "xX");
-    assert_eq!(replaced_text("(?m)a.*$", "X", broken), "xX\nb");
-    let found =
-        |pattern: &str, value: &str| Regex::new(pattern).unwrap().is_match(value.as_bytes());
-    assert!(!found("^x.*$", broken));
-    assert!(found("(?s)^x.*$", broken));
-    assert!(found("(?m)^x.*$", broken));
-    assert!(!found("^(?:x.*)$", broken));
-    assert!(found("(?s)^(?:x.*)$", broken));
-    assert!(found("x.*$", "b\nxa"));
-}
-
-/// What [`REGEX_BYTES`] counts on: at most `PATTERN_BYTES / 16` states, a visited set within
-/// [`VISITED_BYTES`] that takes values up to `8 * VISITED_BYTES / states` bytes, and a PikeVM
-/// cache within 512 bytes a state, for patterns heavy in groups and branches.
-#[test]
-fn a_pattern_holds_within_its_bound() {
-    assert!(Replace::new(".{100}", "", Matches::First).is_err());
-    for pattern in [HOST, "((a)|(b)|(c)|(d)|(e)|(f)|(g)|(h))*z", "(?:a?){40}z"] {
-        let mut replace = Replace::new(pattern, "", Matches::First).unwrap();
-        let states = replace.regex.pikevm.get_nfa().states().len();
-        assert!(states <= PATTERN_BYTES / 16, "{pattern}");
-        let backtracked = replace.regex.backtracker.get_nfa().states().len();
-        assert!(backtracked <= states, "{pattern}");
-        let longest = replace.regex.backtracker.max_haystack_len();
-        assert_eq!(longest, 8 * VISITED_BYTES / backtracked - 1, "{pattern}");
-        for len in [longest, 4 * longest] {
-            assert_eq!(replace.find("a".repeat(len).as_bytes(), 0), None);
-            // With no match the stack is empty: the visited set alone.
-            assert!(replace.regex.backtracker_cache.memory_usage() <= VISITED_BYTES);
-            assert!(replace.regex.pikevm_cache.memory_usage() <= 512 * states);
-        }
     }
 }
 
@@ -334,8 +58,8 @@ fn catalog() -> Vec<CatalogColumn> {
         null_free: false,
     };
     vec![
-        column("Referer", ColumnKind::Text, 6),
-        column("SearchEngineID", ColumnKind::Number, 1),
+        column("Referer", ColumnKind::Text, PhysicalType::ByteArray),
+        column("SearchEngineID", ColumnKind::Number, PhysicalType::Int32),
     ]
 }
 
@@ -578,14 +302,6 @@ fn a_batch_of_replaced_text_takes_its_bound() {
     assert!(bound >= most + 3 * 4 + 2, "{bound}");
 }
 
-#[test]
-fn a_pattern_past_its_bounds_is_refused() {
-    let groups = "(a)".repeat(MAX_GROUPS);
-    assert!(Replace::new(&groups, "\\1", Matches::First).is_err());
-    assert!(Replace::new(&"(a)".repeat(MAX_GROUPS - 1), "\\9", Matches::First).is_ok());
-    assert!(Replace::new("a{1000}b{1000}", "", Matches::First).is_err());
-}
-
 /// A replacement maps bytes as they are, as LIKE matches them, where the maps that read code
 /// points refuse text that is not UTF-8. A byte that is no code point's ends the automata's
 /// match of a class, and the byte plan takes it where its class takes every byte past ASCII.
@@ -813,4 +529,59 @@ fn maps_of_rows_and_entries_match_each_value_mapped() {
             }
         }
     }
+}
+
+/// Text past the 4 GiB a column's offsets reach is WCOL's limit on valid rows, refused and
+/// not a bug, before its room is asked for: a batch's mapped rows, and a dictionary's entries.
+#[test]
+fn mapped_text_past_4_gib_is_refused() {
+    let past = u32::MAX as usize + 1;
+    let refused = |err: WcolError| (err.class(), err.as_str().to_string());
+    let batch = write_rows(&mut [0], &mut Vec::new(), 0, past, |_, _, _| Ok(()));
+    assert_eq!(
+        refused(batch.unwrap_err()),
+        (
+            ErrorClass::Refused,
+            "a batch of text past 4 GiB".to_string()
+        )
+    );
+    // A megabyte entry that a map may make 4097 times as long.
+    let (ends, bytes) = ([1u32 << 20], vec![b'a'; 1 << 20]);
+    let entries = Entries::Bytes(&ends, &bytes);
+    let dictionary = "a dictionary's mapped text past 4 GiB".to_string();
+    for times in [4097, usize::MAX] {
+        let growth = Growth {
+            times,
+            per: 1,
+            text: 0,
+        };
+        let mut map = Map::new(&TextMap::Lower).unwrap();
+        assert_eq!(
+            refused(mapped(&mut map, growth, entries).unwrap_err()),
+            (ErrorClass::Refused, dictionary.clone())
+        );
+    }
+}
+
+/// A batch's rows whose bound overflows is as much WCOL's limit on valid rows as one past
+/// 4 GiB, and refused as it is.
+#[test]
+fn a_batch_whose_mapped_text_bound_overflows_is_refused() {
+    let columns = [text_column(0, &[0, 2], b"ab", &[1])];
+    let batch = WcolBatch {
+        row_count: 1,
+        dict_scope: 0,
+        columns: &columns,
+    };
+    let mut text = Text::new(&TextMap::Lower, 1).unwrap();
+    text.growth = Growth {
+        times: usize::MAX,
+        per: 1,
+        text: 0,
+    };
+    let refused = text
+        .compute(1, columns[0], &batch, None, &mut [0])
+        .unwrap_err();
+    assert_eq!(refused.class(), ErrorClass::Refused);
+    assert_eq!(refused.as_str(), "a batch's mapped text past memory");
 }

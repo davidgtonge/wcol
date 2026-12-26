@@ -262,7 +262,7 @@ mod tests {
             "ROUND(CAST(n AS DOUBLE) * 0.35, 1)",
             "ROUND(ROUND(x, 3), 2)",
         ] {
-            assert_eq!(refusals(round), [None; 2], "{round}");
+            assert_eq!(refusals(round), [None, None], "{round}");
         }
         for (round, why) in [
             ("ROUND(n * 0.35, 1)", NOT_HELD),
@@ -282,7 +282,7 @@ mod tests {
             ("ROUND(x, n)", "ROUND to places but a whole number"),
         ] {
             let refused = Some(PlanError::Unsupported(why));
-            assert_eq!(refusals(round), [refused; 2], "{round}");
+            assert_eq!(refusals(round), [refused.clone(), refused], "{round}");
         }
     }
     /// A step's column is what its query computed it as.

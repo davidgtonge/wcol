@@ -88,14 +88,14 @@ pub(crate) enum ParquetFile {
 impl ParquetFile {
     fn push_rows(&mut self, batch: &OwnedWcolBatch) -> WcolResult<()> {
         match self {
-            Self::One(encode) => Ok(encode.push_rows(batch)?),
+            Self::One(encode) => encode.push_rows(batch),
             Self::Partitioned(encode) => encode.push_rows(batch),
         }
     }
 
     fn finish(&mut self) -> WcolResult<()> {
         match self {
-            Self::One(encode) => Ok(encode.finish_file()?),
+            Self::One(encode) => encode.finish_file(),
             Self::Partitioned(encode) => encode.finish(),
         }
     }
@@ -137,7 +137,7 @@ impl RowSink {
     pub(crate) fn parquet(
         columns: Vec<ParquetSinkColumn>,
         format: ExportFormat,
-    ) -> Result<Self, String> {
+    ) -> WcolResult<Self> {
         let file = ParquetFile::One(ParquetEncode::open_typed(columns, config(format))?);
         Ok(Self::Parquet {
             file,
@@ -159,7 +159,7 @@ impl RowSink {
         columns: &[u32],
         catalog: &[CatalogColumn],
         slot_bytes: usize,
-    ) -> Result<Self, String> {
+    ) -> WcolResult<Self> {
         Ok(match send {
             RowSend::Coordinator => Self::rows(slot_bytes),
             RowSend::Ranges { keys, splits } => {
@@ -188,15 +188,12 @@ impl RowSink {
                 if partition_columns.is_empty() {
                     return Self::parquet(sink, *format);
                 }
-                let file = ParquetFile::Partitioned(
-                    PartitionedParquetEncode::open(
-                        sink,
-                        columns,
-                        partition_columns,
-                        config(*format),
-                    )
-                    .map_err(|why| why.to_string())?,
-                );
+                let file = ParquetFile::Partitioned(PartitionedParquetEncode::open(
+                    sink,
+                    columns,
+                    partition_columns,
+                    config(*format),
+                )?);
                 Self::Parquet {
                     file,
                     pieces: VecDeque::new(),
@@ -378,14 +375,14 @@ fn split_by_hash(
         .map(|row| row as u32)
         .collect();
     if rows.is_empty() {
-        return Ok(split_rows(batch, staging)?);
+        return split_rows(batch, staging);
     }
     let mut columns = Vec::new();
     let view = batch.view_with(&mut columns);
     for (&row, &hash) in rows.iter().zip(hashes.hash(&view, &rows)?) {
         staging[route(hash, partitions as u32) as usize].push(row as usize);
     }
-    Ok(split_rows(batch, staging)?)
+    split_rows(batch, staging)
 }
 
 #[cfg(feature = "kmeans")]

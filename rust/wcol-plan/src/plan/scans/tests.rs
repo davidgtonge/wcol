@@ -2,10 +2,12 @@ use super::*;
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
     lower_to_physical, ChunkMeta, Fetch, Merge, ParquetMetadataCatalog, ParquetObject,
-    Partitioning, PhysicalPlannerConfig, ScanPlan, Sink, TableMeta, WcolPhysicalPlan,
+    Partitioning, PhysicalPlannerConfig, ScanPlan, Sink, TableMeta, WcolPhysicalPlan, Writers,
 };
 use wcol_data::catalog::{ColumnKind, Logical};
+use wcol_data::error::ErrorClass;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
+use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{AggExpr, AggKind, SortTarget, WindowFunction};
 use wcol_exec::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use wcol_exec::tasks::scan::program::ingest::IngestGroupChunk;
@@ -84,8 +86,7 @@ fn grouped_plan(nodes: &[NodeId]) -> ScanPlan {
         }),
         sort: vec![SortKey {
             target: SortTarget::Aggregate(0),
-            descending: true,
-            nulls_first: false,
+            order: KeyOrder::DESCENDING,
         }],
         limit: Some(Limit {
             skip: 1,
@@ -192,6 +193,18 @@ fn a_scan_of_several_objects_claims_nothing() {
     }
 }
 
+/// The lengths are a footer's, so a sum past `u64` is the job's data, not the planner's bug.
+#[test]
+fn fetches_whose_bytes_overflow_are_bad_input() {
+    let mut scan = scan_of(0, 0..2, &[&[0], &[1]]);
+    for fetch in &mut scan.fetches {
+        fetch.length = u64::MAX;
+    }
+    let err = node_scans(&BTreeMap::from([(NodeId(3), scan)]), &|_, _, _| 1).unwrap_err();
+    assert_eq!(err.class(), ErrorClass::BadInput);
+    assert_eq!(err.as_str(), "node 3: fetched bytes overflow");
+}
+
 #[test]
 fn a_table_of_no_row_groups_scans_nothing_on_the_first_slot() {
     let scans = node_scans(&BTreeMap::new(), &|_, _, _| 0).unwrap();
@@ -259,7 +272,7 @@ fn output(shape: &Shape) -> ScanOutput {
     let catalog = [0, 1].map(|column| CatalogColumn {
         name: format!("c{column}"),
         kind: ColumnKind::Number,
-        physical: INT64,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
         max_def: 0,
@@ -267,7 +280,13 @@ fn output(shape: &Shape) -> ScanOutput {
         null_free: true,
     });
     let lent = lent_columns(source().input.columns(), &row_id());
-    scan_output(shape, &lent, &row_id(), &catalog, 4096).unwrap()
+    // The plan's one result column: what a scan that writes its rows as Parquet writes.
+    let results = [ResultColumn {
+        name: "written".into(),
+        column: 1,
+        print: Print::Plain,
+    }];
+    scan_output(shape, &lent, &row_id(), &catalog, 4096, &results).unwrap()
 }
 
 fn row_id() -> [Computed; 1] {
@@ -280,8 +299,7 @@ fn row_id() -> [Computed; 1] {
 fn key(column: u32) -> SortKey {
     SortKey {
         target: SortTarget::Column(column),
-        descending: false,
-        nulls_first: false,
+        order: KeyOrder::ASCENDING,
     }
 }
 
@@ -299,8 +317,8 @@ fn hashed(keys: HashKeys, group_by: Vec<u32>, aggregates: Vec<AggExpr>) -> Shape
             },
             sort: Vec::new(),
             limit: None,
-            sink: Sink::Rows,
-            shards: false,
+            sink: Sink::ROWS,
+            writers: Writers::One,
         },
     }
 }
@@ -374,7 +392,7 @@ fn rows_go_where_the_plan_sends_them() {
         sort,
         limit,
         project: Some(vec![1]),
-        sink: Sink::Rows,
+        sink: Sink::ROWS,
     };
     // The columns the root reads: what it projects, and sorts by first. Not the scan's others.
     let read = rows(at_root(Vec::new(), None));
@@ -398,7 +416,6 @@ fn rows_go_where_the_plan_sends_them() {
     assert_eq!(any.keep, Keep::Any(3));
     assert_eq!(rows(at_root(vec![key(1)], limit(1, None))).keep, Keep::All);
     let written = rows(Shape::Parts {
-        project: Some(vec![1]),
         format: ExportFormat::plain(100),
         partition_columns: vec![1],
     });
@@ -408,9 +425,9 @@ fn rows_go_where_the_plan_sends_them() {
         RowSend::Parquet {
             format: ExportFormat::plain(100),
             columns: vec![ExportColumn {
-                name: "c1".into(),
+                name: "written".into(),
                 optional: false,
-                physical: INT64,
+                physical: PhysicalType::Int64,
                 type_length: 0,
                 logical: Logical::None,
                 field_id: None,
@@ -452,7 +469,7 @@ fn a_window_is_sent_the_columns_it_reads() {
             sort: Vec::new(),
             limit: None,
             project: Some(project),
-            sink: Sink::Rows,
+            sink: Sink::ROWS,
         };
         match output(&shape) {
             ScanOutput::Rows(rows) => rows.columns,
@@ -565,7 +582,7 @@ fn a_top_k_scan_carries_its_first_keys_bounds_and_claims_its_best_units_first() 
     best_units_first(&mut units, &ascending);
     assert_eq!(units, [3, 0, 1]);
     let mut descending = top_k_scan(vec![SortKey {
-        descending: true,
+        order: KeyOrder::DESCENDING,
         ..key(1)
     }]);
     top_k_ranges(&mut descending, &bounded_objects());
@@ -574,7 +591,10 @@ fn a_top_k_scan_carries_its_first_keys_bounds_and_claims_its_best_units_first() 
     assert_eq!(units, [0, 3, 1]);
     // NULLs first leave no bound to test them by.
     let mut nulls_first = top_k_scan(vec![SortKey {
-        nulls_first: true,
+        order: KeyOrder {
+            descending: false,
+            nulls_first: true,
+        },
         ..key(1)
     }]);
     top_k_ranges(&mut nulls_first, &bounded_objects());

@@ -199,8 +199,7 @@ impl Lake {
         sql: Sql<'_>,
         limits: Limits,
     ) -> WcolResult<Planned<'_>> {
-        check_table_names(tables.iter().map(|version| version.table.name.as_str()))
-            .map_err(|why| WcolError::new(ErrorClass::BadInput, why))?;
+        check_table_names(tables.iter().map(|version| version.table.name.as_str()))?;
         let mut clock = Clock(Instant::now());
 
         // One at a time: each may take the planner's whole room for metadata.

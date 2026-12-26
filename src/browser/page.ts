@@ -3,6 +3,7 @@
 import { bytesText, errorText, msText, tableRows } from "./answer.ts";
 import { createWcol, type QueryAnswer } from "./client.ts";
 import { sqlHtml } from "./highlight.ts";
+import { WcolError } from "../runtime/error-class.ts";
 
 const MIB = 1024 * 1024;
 /** Rows drawn as table rows; the rest are counted. */
@@ -20,7 +21,7 @@ let source: Blob | string | undefined;
 
 function element<T extends HTMLElement>(id: string): T {
   const found = document.getElementById(id);
-  if (!found) throw new Error(`missing #${id}`);
+  if (!found) throw new WcolError("bug", `missing #${id}`);
   return found as T;
 }
 

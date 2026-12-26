@@ -2,6 +2,7 @@
 //! each from a row's start to another's. What a sample does not show fails the scan that meets
 //! it: a field of another type, a row of another width, or a split that starts inside a field.
 
+use crate::plan::refusal::bad_input;
 use std::collections::HashMap;
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -187,7 +188,7 @@ impl Head {
         let bytes = &mut bytes[start..];
         let bad = |(at, what)| {
             let message = format!("CSV: byte {} of the file: {what}", start + at);
-            WcolError::new(ErrorClass::BadInput, message)
+            bad_input(message)
         };
         let (dialect, whole) = dialect(bytes).map_err(bad)?;
         let mut first = Vec::new();

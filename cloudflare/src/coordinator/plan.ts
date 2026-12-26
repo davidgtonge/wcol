@@ -10,7 +10,7 @@ import {
 import { decodeExecutionPlanWire, type ExecutionPlan } from "../../../src/runtime/execution-graph.ts";
 import type { QueryPlan } from "../../../src/runtime/coordinator/job-flow.ts";
 import { assertNoStreamFanOut, isFullyColocated, type GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
-import { WcolError } from "../../../src/runtime/error-class.ts";
+import { present, WcolError } from "../../../src/runtime/error-class.ts";
 import { HttpRangeSource } from "../../../src/runtime/host/ports/http-range.ts";
 import { R2RangeSource } from "../../../src/runtime/host/ports/r2-read.ts";
 import { sha256Hex } from "../digest.ts";
@@ -46,7 +46,7 @@ export type Prepared = {
 };
 
 export function outputBucket(env: GraphJobEnv): R2OutputBucket {
-  if (!env.OUTPUT) throw new Error("R2 output binding is missing");
+  if (!env.OUTPUT) throw new WcolError("bug", "R2 output binding is missing");
   return env.OUTPUT;
 }
 
@@ -93,7 +93,7 @@ export async function readFooter(
  */
 export async function writtenFooter(bucket: R2OutputBucket, key: string): Promise<{ size: number; etag: string; footer: Uint8Array }> {
   const head = await objectHead(bucket, key);
-  if (!head) throw new Error(`object missing: ${key}`);
+  if (!head) throw new WcolError("retryable", `object missing: ${key}`);
   const range = new R2RangeSource(bucket, key, head.etag || undefined);
   return { ...head, footer: await readParquetFooter((offset, length) => range.read(offset, length), head.size) };
 }
@@ -167,15 +167,15 @@ async function putImmutable(bucket: R2OutputBucket, key: string, bytes: Uint8Arr
   const created = await bucket.put(key, bytes, { onlyIf: { etagDoesNotMatch: "*" } });
   if (created == null) {
     const existing = await bucket.get(key);
-    if (!existing || existing.body == null) throw new Error(`immutable object missing after conditional put: ${key}`);
+    if (!existing || existing.body == null) throw new WcolError("retryable", `immutable object missing after conditional put: ${key}`);
     const stored = new Uint8Array(await existing.arrayBuffer());
-    if ((await sha256Hex(stored)) !== digest) throw new Error(`immutable object ${key} does not match ${digest}`);
+    if ((await sha256Hex(stored)) !== digest) throw new WcolError("bug", `immutable object ${key} does not match ${digest}`);
     return;
   }
   const verified = await bucket.get(key);
-  if (!verified || verified.body == null) throw new Error(`immutable object missing: ${key}`);
+  if (!verified || verified.body == null) throw new WcolError("retryable", `immutable object missing: ${key}`);
   if ((await sha256Hex(new Uint8Array(await verified.arrayBuffer()))) !== digest) {
-    throw new Error(`immutable object ${key} failed verification`);
+    throw new WcolError("bug", `immutable object ${key} failed verification`);
   }
 }
 
@@ -186,13 +186,14 @@ export async function writeImmutable(env: GraphJobEnv, jobId: string, prepared: 
     putImmutable(bucket, graphObjectKey(jobId, digest), prepared.graphWire, digest),
     sha256Hex(descriptorBytes).then((descriptorDigest) => putImmutable(bucket, descriptorKey(jobId, digest), descriptorBytes, descriptorDigest)),
   ]);
-  if (env.WCOL_DISPATCH_TRACE === "1" && prepared.graph) {
+  const { graph } = prepared;
+  if (env.WCOL_DISPATCH_TRACE === "1" && graph) {
     const tasks = await Promise.all(
-      prepared.graph.tasks.map(async (task) => ({
+      graph.tasks.map(async (task) => ({
         taskId: task.id,
         slot: task.slot,
         programSha256: await sha256Hex(task.program),
-        kind: task.id === prepared.graph!.rootTaskId && prepared.graph!.edges.length > 0 ? "finalizer" : "scan",
+        kind: task.id === graph.rootTaskId && graph.edges.length > 0 ? "finalizer" : "scan",
       })),
     );
     await bucket.put(`_jobs/${jobId}/planned-${digest}.json`, JSON.stringify({ tasks }), {
@@ -209,7 +210,9 @@ async function objectBytes(bucket: R2OutputBucket, key: string): Promise<Uint8Ar
 
 export async function loadDescriptor(ctx: GraphJobContext, jobId: string, digest: string): Promise<JobDescriptor> {
   const bytes = await objectBytes(outputBucket(ctx.env), descriptorKey(jobId, digest));
-  if (!bytes) throw new Error("job descriptor missing");
+  // Written once, beside the first attempt, from a plan held in memory: no later attempt can
+  // write it again, so a job without it is lost, and trying again finds the same.
+  if (!bytes) throw new WcolError("bug", "job descriptor missing");
   return JSON.parse(new TextDecoder().decode(bytes)) as JobDescriptor;
 }
 
@@ -244,7 +247,7 @@ function storedPlan(descriptor: JobDescriptor, executable: ExecutionPlan, graphW
     };
   }
   if (descriptor.kind === "model") {
-    if (!descriptor.modelName || !descriptor.modelOptions) throw new Error("model job descriptor is incomplete");
+    if (!descriptor.modelName || !descriptor.modelOptions) throw new WcolError("bug", "model job descriptor is incomplete");
     return { kind: "model", name: descriptor.modelName, options: descriptor.modelOptions, graph: executable, graphWire };
   }
   return { kind: "json", step: descriptor.stepBody != null, rowCap: descriptor.rowCap, graph: executable, graphWire };
@@ -253,7 +256,8 @@ function storedPlan(descriptor: JobDescriptor, executable: ExecutionPlan, graphW
 /** A job as recovery runs it: its immutable graph, read back from R2 once. */
 export async function loadPrepared(ctx: GraphJobContext, jobId: string, descriptor: JobDescriptor, digest: string): Promise<Prepared> {
   const graphWire = await objectBytes(outputBucket(ctx.env), graphObjectKey(jobId, digest));
-  if (!graphWire) throw new Error("job graph missing");
+  // As the descriptor: no attempt writes it again.
+  if (!graphWire) throw new WcolError("bug", "job graph missing");
   const decoded = decodeExecutionPlanWire(graphWire);
   return {
     plan: storedPlan(descriptor, decoded, graphWire),
@@ -275,7 +279,7 @@ export function readSources(env: GraphJobEnv, pinned: PinnedSource[]) {
   });
   return (source: number, offset: bigint | number, length: number) => {
     const read = readers[source];
-    if (!read) throw new Error(`ReadAt source ${source} out of range`);
+    if (!read) throw new WcolError("bug", `ReadAt source ${source} out of range`);
     return read(Number(offset), length);
   };
 }
@@ -305,7 +309,7 @@ export async function pinnedFooters(
 ): Promise<{ fileSize: number; footer: Uint8Array }[]> {
   const pinned = await pinSources(env, sources.map((source) => source.location));
   return pinned.map((read, index) => {
-    if (read.etag !== sources[index]!.etag) throw new WcolError("bad_input", "a job source changed while the job ran");
+    if (read.etag !== present(sources[index], `pinned source ${index}`).etag) throw new WcolError("bad_input", "a job source changed while the job ran");
     return { fileSize: read.size, footer: read.footer };
   });
 }
@@ -313,13 +317,13 @@ export async function pinnedFooters(
 /** The next graph of a job of steps, planned from `steps`, what its steps run so far gave. */
 export async function planNext(ctx: GraphJobContext, prepared: Prepared, steps: readonly Uint8Array[]): Promise<QueryPlan> {
   const { stepBody } = prepared.descriptor;
-  if (stepBody == null) throw new Error("not a job of steps");
+  if (stepBody == null) throw new WcolError("bug", "not a job of steps");
   const job = parseJobRequest(stepBody, jobLimits(ctx.env));
-  if (job.kind === "invalid") throw new Error(`stored job request is invalid: ${job.error}`);
+  if (job.kind === "invalid") throw new WcolError("bug", `stored job request is invalid: ${job.error}`);
   const footers = await pinnedFooters(ctx.env, prepared.descriptor.sources);
   const plan = planJob(await ctx.wasm.load(), planRequest(job.request, footers, prepared.descriptor.icebergTables, prepared.descriptor.append), steps);
-  if (plan.kind !== prepared.plan.kind) throw new Error(`a ${prepared.plan.kind} job planned a ${plan.kind} graph`);
-  if (plan.kind === "model") throw new Error("a model runs no steps");
+  if (plan.kind !== prepared.plan.kind) throw new WcolError("bug", `a ${prepared.plan.kind} job planned a ${plan.kind} graph`);
+  if (plan.kind === "model") throw new WcolError("bug", "a model runs no steps");
   if (plan.graph.kind === "graph") assertNoStreamFanOut(plan.graph);
   return plan;
 }

@@ -87,18 +87,31 @@ pub(crate) fn with_computed<T>(
     }
 }
 
+/// The sizes an [`Output`] opens with.
+#[derive(Clone, Copy)]
+pub(crate) struct Sizes {
+    /// The most a frame of its holds.
+    pub slot_bytes: usize,
+    /// The most rows a batch of its has.
+    pub batch_rows: usize,
+    /// The room a rows output's text has before it asks for more.
+    pub string_bytes: usize,
+}
+
 impl Output {
-    /// Open `output` over `catalog`'s columns, its frames at most `slot_bytes`, its batches at
-    /// most `batch_rows` rows: a rows output's text has `string_bytes` of room before it asks
-    /// for more. `bounded`: the planned column a bound on its first key filters in a scanner.
+    /// Open `output` over `catalog`'s columns, of `sizes`. `bounded`: the planned column a
+    /// bound on its first key filters in a scanner.
     pub(crate) fn open(
         output: &ScanOutput,
         catalog: &[CatalogColumn],
-        slot_bytes: usize,
-        batch_rows: usize,
-        string_bytes: usize,
+        sizes: Sizes,
         bounded: Option<u32>,
     ) -> Result<Self, OpenError> {
+        let Sizes {
+            slot_bytes,
+            batch_rows,
+            string_bytes,
+        } = sizes;
         Ok(match output {
             ScanOutput::Rows(rows) => Self::Rows(Box::new(
                 RowOutput::open(rows, catalog, slot_bytes, string_bytes, bounded)
@@ -338,11 +351,11 @@ impl Combines {
         self.items.iter().map(CombineOutput::ports).sum()
     }
 
-    fn item(&mut self, port: u32) -> Result<&mut CombineOutput, String> {
+    fn item(&mut self, port: u32) -> WcolResult<&mut CombineOutput> {
         self.items
             .iter_mut()
             .find(|item| (item.port_base()..item.port_base() + item.ports()).contains(&port))
-            .ok_or_else(|| format!("no computation writes port {port}"))
+            .ok_or_else(|| format!("no computation writes port {port}").into())
     }
 
     fn needs_rows(&mut self, port: u32) -> bool {
@@ -481,7 +494,7 @@ impl RowOutput {
             return None;
         };
         let mut bound = top_k.bound()?;
-        bound.set_column(column);
+        bound.map_columns(&|_| column);
         Some(bound)
     }
 
@@ -535,8 +548,10 @@ impl RowOutput {
                     Kept::All | Kept::Any(_) => {
                         match OwnedWcolBatch::text_bytes(&view, selected).saturating_mul(copies) {
                             bytes if bytes > room => Ok((Offered::Needs { bytes, row: 0 }, None)),
-                            _ => OwnedWcolBatch::from_view(&view, selected)
-                                .map(|rows| (Offered::All, Some(rows))),
+                            _ => Ok((
+                                Offered::All,
+                                Some(OwnedWcolBatch::from_view(&view, selected)?),
+                            )),
                         }
                     }
                 });

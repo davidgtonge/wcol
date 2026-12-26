@@ -22,7 +22,8 @@ use crate::kernels::window::{add_windows, cut, shared_partition, window_row_byte
 use crate::program::types::Window;
 use crate::tasks::finalise::coordinator::export_sink_columns;
 use crate::tasks::finalise::coordinator::CoordinatorStep;
-use wcol_data::OwnedWcolBatch;
+use wcol_data::error::WcolResult;
+use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress};
 
 use super::task::FinaliseError;
 use crate::tasks::row_sink::RowSink;
@@ -111,16 +112,24 @@ pub(crate) fn split_keys(steps: &[CoordinatorStep]) -> Vec<u32> {
 /// its cuts together handle a third more rows than its last one does.
 const CUT_AFTER: usize = 3;
 
+/// How much of its input a tail may see at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sees {
+    /// All of it, should a step hold it.
+    Whole,
+    /// A frame's rows: it refuses a sort or a join, which would hold its whole input, and a
+    /// limit, which a shard export never takes.
+    Frames,
+}
+
 impl Tail {
-    /// The tail of `steps`, its row frames each at most a `slot_bytes` slot. A `streamed` tail
-    /// refuses a sort or a join, which would hold its whole input, and a limit, which a shard
-    /// export never takes.
+    /// The tail of `steps`, its row frames each at most a `slot_bytes` slot, which `sees` so
+    /// much of its input.
     pub(crate) fn open(
         steps: &[&CoordinatorStep],
-        streamed: bool,
+        sees: Sees,
         slot_bytes: usize,
     ) -> Result<Self, FinaliseError> {
-        let failed = FinaliseError::tail;
         let mut tail = Self {
             whole: Vec::new(),
             steps: Vec::with_capacity(steps.len()),
@@ -133,13 +142,13 @@ impl Tail {
         for step in steps {
             match step {
                 CoordinatorStep::Project(columns) => tail.steps.push(Step::Project(
-                    ProjectOp::from_columns(columns.clone()).map_err(failed)?,
+                    ProjectOp::from_columns(columns.clone()).map_err(FinaliseError::tail)?,
                 )),
                 CoordinatorStep::Sort(_)
                 | CoordinatorStep::Window(_)
                 | CoordinatorStep::Limit { .. }
                 | CoordinatorStep::RowsById { .. }
-                    if streamed =>
+                    if sees == Sees::Frames =>
                 {
                     return Err(FinaliseError::StreamSortsOrLimits);
                 }
@@ -154,7 +163,8 @@ impl Tail {
                 }
                 CoordinatorStep::Sort(keys) => {
                     let keys = keys.iter().map(RowSortKey::of).collect::<Result<_, _>>();
-                    tail.whole.push(WholeStep::Sort(keys.map_err(failed)?));
+                    tail.whole
+                        .push(WholeStep::Sort(keys.map_err(FinaliseError::tail)?));
                 }
                 CoordinatorStep::Window(windows) => {
                     tail.whole.push(WholeStep::Window(windows.clone()));
@@ -162,11 +172,25 @@ impl Tail {
                 CoordinatorStep::RowsById { .. } if !tail.whole.is_empty() => {
                     return Err(FinaliseError::tail("a join after a sort or window"));
                 }
-                CoordinatorStep::RowsById { row_id, ids } => {
+                CoordinatorStep::RowsById {
+                    row_id,
+                    ids,
+                    beside,
+                } => {
                     tail.whole.push(WholeStep::RowsById {
                         row_id: *row_id,
                         ids: ids.clone(),
                     });
+                    // The column group its plan came with is held, and counted, as the rows
+                    // read back are.
+                    if !beside.is_empty() {
+                        let mut frames = RowBatchWcsIngress::new();
+                        let fed = frames.feed(beside).and_then(|()| frames.finish_feed());
+                        fed.map_err(FinaliseError::tail)?;
+                        for batch in frames.take_batches() {
+                            tail.push(batch)?;
+                        }
+                    }
                 }
                 CoordinatorStep::Limit { skip, fetch } => tail.steps.push(Step::Limit {
                     skip: *skip,
@@ -178,8 +202,8 @@ impl Tail {
                     ));
                 }
                 CoordinatorStep::Parquet { format, columns } => {
-                    tail.sink =
-                        RowSink::parquet(export_sink_columns(columns), *format).map_err(failed)?;
+                    tail.sink = RowSink::parquet(export_sink_columns(columns), *format)
+                        .map_err(FinaliseError::tail)?;
                 }
                 #[cfg(feature = "coordinator")]
                 CoordinatorStep::Json { columns, row_cap } => {
@@ -325,7 +349,7 @@ impl Tail {
     }
 
     /// Every row of `held`, the whole steps done.
-    fn run_whole(&self, held: Vec<OwnedWcolBatch>) -> Result<GatheredRows, String> {
+    fn run_whole(&self, held: Vec<OwnedWcolBatch>) -> WcolResult<GatheredRows> {
         let mut rows = match self.whole.first() {
             // Even with nothing held: every row it names must have been read back.
             Some(WholeStep::RowsById { row_id, ids }) => GatheredRows::by_id(held, *row_id, ids),
@@ -353,11 +377,11 @@ impl Tail {
 
 impl Step {
     /// The rows of `batch` that go on.
-    fn take(&mut self, batch: OwnedWcolBatch) -> Result<OwnedWcolBatch, String> {
+    fn take(&mut self, batch: OwnedWcolBatch) -> WcolResult<OwnedWcolBatch> {
         match self {
             Step::Project(project) => {
                 let mut columns = Vec::new();
-                project.project(&batch.view_with(&mut columns), None)
+                Ok(project.project(&batch.view_with(&mut columns), None)?)
             }
             Step::Limit { skip, fetch } => limit(batch, skip, fetch),
         }
@@ -370,7 +394,7 @@ fn limit(
     batch: OwnedWcolBatch,
     skip: &mut u64,
     fetch: &mut Option<u64>,
-) -> Result<OwnedWcolBatch, String> {
+) -> WcolResult<OwnedWcolBatch> {
     let n = batch.row_count();
     let start = usize::try_from(*skip).unwrap_or(n).min(n);
     let end = fetch

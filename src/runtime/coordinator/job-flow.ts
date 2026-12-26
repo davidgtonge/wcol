@@ -48,13 +48,13 @@ export async function runJob(wasm: WcolStreamWasm, first: QueryPlan, graphs: Job
   let plan = first;
   const steps: Uint8Array[] = [];
   while (plan.step) {
-    if (plan.graph.kind !== "graph") throw new Error("a step plans no graph");
+    if (plan.graph.kind !== "graph") throw new WcolError("bug", "a step plans no graph");
     const result = await graphs.run(plan.graph, steps.length);
     steps.push(plan.graph.rootOutput === "parquet" ? await graphs.keep(result) : rootBytes(plan.graph, result));
     plan = await graphs.planNext(steps);
   }
   if (plan.graph.kind === "footer") {
-    if (plan.kind !== "json") throw new Error("a footer answer is a JSON answer");
+    if (plan.kind !== "json") throw new WcolError("bug", "a footer answer is a JSON answer");
     return { kind: "json", text: boundedJson(resultJson(wasm, plan.graph, plan.graph.rows, plan.rowCap), byteCap) };
   }
   const graph: GraphPlan = plan.graph;
@@ -114,7 +114,7 @@ export async function runQuery(
   const keep = async (table: GraphResult) => {
     const footers = [];
     for (const { taskId, output } of table.sinks) {
-      if (output.kind !== "bytes") throw new Error(`task ${taskId} wrote a step's table elsewhere than here`);
+      if (output.kind !== "bytes") throw new WcolError("bug", `task ${taskId} wrote a step's table elsewhere than here`);
       const { bytes } = output;
       const read = async (offset: number, length: number) => bytes.subarray(offset, offset + length);
       kept.push({ size: bytes.byteLength, read });

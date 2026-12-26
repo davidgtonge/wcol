@@ -1,10 +1,10 @@
 //! Cached Parquet footer metadata the planner reads instead of files.
 
 use std::sync::Arc;
+use wcol_data::catalog::PhysicalType;
 use wcol_exec::program::compute::{
     ArithOp, CastTo, ColumnExpr, Computed, DateField, Ticks, Type, Value,
 };
-use wcol_parquet::physical_type;
 
 /// One column chunk from cached footer metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,9 +62,10 @@ pub struct TableMeta {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct ParquetMetadataCatalog {
     pub tables: Vec<TableMeta>,
-    /// Parquet physical type per leaf, parallel to the footer. Empty means unknown:
-    /// a hash exchange is not chosen, because a text group key must not be routed by guess.
-    pub leaf_physical: Vec<i32>,
+    /// Parquet physical type per leaf, parallel to the footer; `None` where a column between
+    /// the leaves and a computed one has none. Empty means unknown: a hash exchange is not
+    /// chosen, because a text group key must not be routed by guess.
+    pub leaf_physical: Vec<Option<PhysicalType>>,
     /// Per-leaf distinct-count upper bound from footer statistics. Missing slots
     /// or `None` mean that leaf has no bound the planner should trust.
     pub leaf_distinct_upper: Vec<Option<u64>>,
@@ -92,6 +93,109 @@ fn min_known(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
+/// An integer column's least and greatest values.
+type IntRange = (i64, i64);
+
+/// The integers a scan computes a value in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntWidth {
+    Int32,
+    Int64,
+}
+
+impl IntWidth {
+    fn holds(self, value: i64) -> bool {
+        match self {
+            Self::Int32 => i32::try_from(value).is_ok(),
+            Self::Int64 => true,
+        }
+    }
+}
+
+/// The range that holds each of `ranges`: none when any is unknown, or there is none.
+fn hull(mut ranges: impl Iterator<Item = Option<IntRange>>) -> Option<IntRange> {
+    let hull = ranges.try_fold(None, |had: Option<IntRange>, range| {
+        let (low, high) = range?;
+        Some(Some(had.map_or((low, high), |(min, max)| {
+            (min.min(low), max.max(high))
+        })))
+    });
+    hull.flatten()
+}
+
+/// The range of `left op right` computed in `width`: each operand at its bounds gives the
+/// result's. None where a bound would overflow, which the scan checks each row for, and none
+/// of a quotient or a remainder.
+fn arith_range(op: ArithOp, left: IntRange, right: IntRange, width: IntWidth) -> Option<IntRange> {
+    let apply = |(x, y): (i64, i64)| match op {
+        ArithOp::Add => x.checked_add(y),
+        ArithOp::Sub => x.checked_sub(y),
+        ArithOp::Mul => x.checked_mul(y),
+        ArithOp::Div | ArithOp::Rem => None,
+    };
+    let ((a, b), (c, d)) = (left, right);
+    let corners = [(a, c), (a, d), (b, c), (b, d)].map(apply);
+    corners
+        .into_iter()
+        .try_fold((i64::MAX, i64::MIN), |(min, max), corner| {
+            let corner = corner.filter(|&corner| width.holds(corner))?;
+            Some((min.min(corner), max.max(corner)))
+        })
+}
+
+/// The distinct bound and range of a cast to `to` of a column with these.
+fn cast_statistics(
+    to: CastTo,
+    distinct: Option<u64>,
+    range: Option<IntRange>,
+) -> (Option<u64>, Option<IntRange>) {
+    match to {
+        CastTo::Int32 => {
+            let fits =
+                |&(min, max): &IntRange| IntWidth::Int32.holds(min) && IntWidth::Int32.holds(max);
+            (distinct, range.filter(fits))
+        }
+        CastTo::Int64 => (distinct, range),
+        CastTo::Float => (distinct, None),
+        CastTo::Date(unit) => {
+            let day = |value: i64| value.div_euclid(Ticks::Of(unit).per_day());
+            let range = range.map(|(min, max)| (day(min), day(max)));
+            let days = range.and_then(|(min, max)| u64::try_from(max - min + 1).ok());
+            (min_known(distinct, days), range)
+        }
+    }
+}
+
+/// The distinct bound and range of the minute each of a column's seconds is in.
+fn trunc_minute_statistics(
+    distinct: Option<u64>,
+    seconds: Option<IntRange>,
+) -> (Option<u64>, Option<IntRange>) {
+    let floor = |value: i64| value.div_euclid(60).checked_mul(60);
+    let range = seconds.and_then(|(min, max)| Some((floor(min)?, floor(max)?)));
+    let minutes = range
+        .and_then(|(min, max)| max.checked_sub(min))
+        .and_then(|span| u64::try_from(span / 60 + 1).ok());
+    (min_known(distinct, minutes), range)
+}
+
+/// The least and greatest values a date's `field` may have: a year has neither.
+fn date_part_range(field: DateField) -> Option<IntRange> {
+    match field {
+        DateField::Year => None,
+        DateField::Month => Some((1, 12)),
+        DateField::Day => Some((1, 31)),
+        DateField::Week => Some((1, 53)),
+        DateField::Quarter => Some((1, 4)),
+        DateField::DayOfWeek => Some((0, 6)),
+        DateField::IsoDayOfWeek => Some((1, 7)),
+        DateField::DayOfYear => Some((1, 366)),
+        DateField::Hour => Some((0, 23)),
+        DateField::Minute | DateField::Second => Some((0, 59)),
+        DateField::Millisecond => Some((0, 59_999)),
+    }
+}
+
 /// The column a scan fills with each row's id: the one after the last of a table's `leaves`.
 /// `None` when the leaves are unknown.
 pub fn row_id_column(leaves: usize) -> Option<u32> {
@@ -107,8 +211,8 @@ impl ParquetMetadataCatalog {
             let (physical, distinct, range) = out.computed_statistics(&column.expr, computed);
             let at = column.id as usize;
             let set = |at: usize| at + 1;
-            out.leaf_physical.resize(set(at), -1);
-            out.leaf_physical[at] = physical;
+            out.leaf_physical.resize(set(at), None);
+            out.leaf_physical[at] = Some(physical);
             out.leaf_distinct_upper.resize(set(at), None);
             out.leaf_distinct_upper[at] = distinct;
             out.leaf_min_i64.resize(set(at), None);
@@ -127,15 +231,9 @@ impl ParquetMetadataCatalog {
         &self,
         expr: &ColumnExpr,
         computed: &[Computed],
-    ) -> (i32, Option<u64>, Option<(i64, i64)>) {
-        let column = |id: u32| {
-            let at = id as usize;
-            let distinct = self.leaf_distinct_upper.get(at).copied().flatten();
-            let min = self.leaf_min_i64.get(at).copied().flatten();
-            let max = self.leaf_max_i64.get(at).copied().flatten();
-            let physical = self.leaf_physical.get(at).copied();
-            (physical, distinct, min.zip(max))
-        };
+    ) -> (PhysicalType, Option<u64>, Option<IntRange>) {
+        let distinct = |id: u32| self.leaf_distinct_upper.get(id as usize).copied().flatten();
+        let range = |id: u32| self.leaf_int_range(id);
         let (distinct, range) = match *expr {
             ColumnExpr::Case {
                 ref branches,
@@ -143,16 +241,10 @@ impl ParquetMetadataCatalog {
                 ..
             } => {
                 let values = branches.iter().map(|branch| branch.then).chain(otherwise);
-                let stats = || values.clone().map(column);
-                let distinct =
-                    stats().try_fold(0u64, |sum, (_, n, _)| Some(sum.saturating_add(n?)));
-                let range = stats().try_fold(None, |had: Option<(i64, i64)>, (_, _, range)| {
-                    let (low, high) = range?;
-                    Some(Some(had.map_or((low, high), |(min, max)| {
-                        (min.min(low), max.max(high))
-                    })))
-                });
-                (distinct, range.flatten().filter(|_| expr.ty() == Type::Int))
+                let distinct = (values.clone().map(distinct))
+                    .try_fold(0u64, |sum, n| Some(sum.saturating_add(n?)));
+                let range = hull(values.map(range));
+                (distinct, range.filter(|_| expr.ty() == Type::Int))
             }
             ColumnExpr::RowId => (None, None),
             ColumnExpr::Constant(Value::Int(value)) => (Some(1), Some((value, value))),
@@ -163,121 +255,86 @@ impl ParquetMetadataCatalog {
                 right,
                 of,
             } => {
-                let ((_, left_distinct, left_range), (_, right_distinct, right_range)) =
-                    (column(left), column(right));
-                // As the scan computes: in INT32 when both operands are, a constant when it
-                // fits, else in INT64; each operand at its bounds gives the result's.
-                let narrow = |id: u32| match computed.iter().find(|c| c.id == id) {
-                    Some(Computed {
-                        expr: ColumnExpr::Constant(Value::Int(value)),
-                        ..
-                    }) => i32::try_from(*value).is_ok(),
-                    _ => column(id).0 == Some(physical_type::INT32),
-                };
-                let width = match narrow(left) && narrow(right) {
-                    true => i64::from(i32::MIN)..=i64::from(i32::MAX),
-                    false => i64::MIN..=i64::MAX,
-                };
-                let apply = |(x, y): (i64, i64)| match op {
-                    ArithOp::Add => x.checked_add(y),
-                    ArithOp::Sub => x.checked_sub(y),
-                    ArithOp::Mul => x.checked_mul(y),
-                    ArithOp::Div | ArithOp::Rem => None,
-                };
-                let range = (left_range.zip(right_range))
+                let range = (range(left).zip(range(right)))
                     .filter(|_| of == Type::Int)
-                    .and_then(|((a, b), (c, d))| {
-                        let corners = [(a, c), (a, d), (b, c), (b, d)].map(apply);
-                        corners
-                            .into_iter()
-                            .try_fold((i64::MAX, i64::MIN), |(min, max), corner| {
-                                let corner = corner.filter(|corner| width.contains(corner))?;
-                                Some((min.min(corner), max.max(corner)))
-                            })
+                    .and_then(|(l, r)| {
+                        arith_range(op, l, r, self.arith_width(left, right, computed))
                     });
-                let distinct = left_distinct.zip(right_distinct);
+                let distinct = distinct(left).zip(distinct(right));
                 (distinct.and_then(|(l, r)| l.checked_mul(r)), range)
             }
-            ColumnExpr::Cast { column: id, to } => {
-                let (_, distinct, range) = column(id);
-                let int32 = i64::from(i32::MIN)..=i64::from(i32::MAX);
-                match to {
-                    CastTo::Int32 => {
-                        let fits = |&(min, max): &_| int32.contains(&min) && int32.contains(&max);
-                        (distinct, range.filter(fits))
-                    }
-                    CastTo::Int64 => (distinct, range),
-                    CastTo::Float => (distinct, None),
-                    CastTo::Date(unit) => {
-                        let day = |value: i64| value.div_euclid(Ticks::Of(unit).per_day());
-                        let range = range.map(|(min, max)| (day(min), day(max)));
-                        let days = range.and_then(|(min, max)| u64::try_from(max - min + 1).ok());
-                        (min_known(distinct, days), range)
-                    }
-                }
-            }
+            ColumnExpr::Cast { column: id, to } => cast_statistics(to, distinct(id), range(id)),
             ColumnExpr::Floor { column: id } | ColumnExpr::Round { column: id, .. } => {
-                (column(id).1, None)
+                (distinct(id), None)
             }
             ColumnExpr::Compare { .. } => (Some(2), Some((0, 1))),
             ColumnExpr::TruncMinute { seconds } => {
-                let (_, distinct, range) = column(seconds);
-                let floor = |value: i64| value.div_euclid(60).checked_mul(60);
-                let range = range.and_then(|(min, max)| Some((floor(min)?, floor(max)?)));
-                let minutes = range
-                    .and_then(|(min, max)| max.checked_sub(min))
-                    .and_then(|span| u64::try_from(span / 60 + 1).ok());
-                (min_known(distinct, minutes), range)
+                trunc_minute_statistics(distinct(seconds), range(seconds))
             }
             ColumnExpr::MinuteOfHour { seconds } => {
-                (min_known(column(seconds).1, Some(60)), Some((0, 59)))
+                (min_known(distinct(seconds), Some(60)), Some((0, 59)))
             }
             ColumnExpr::DatePart {
                 column: id, field, ..
             } => {
-                let range = match field {
-                    DateField::Year => None,
-                    DateField::Month => Some((1, 12)),
-                    DateField::Day => Some((1, 31)),
-                    DateField::Week => Some((1, 53)),
-                    DateField::Quarter => Some((1, 4)),
-                    DateField::DayOfWeek => Some((0, 6)),
-                    DateField::IsoDayOfWeek => Some((1, 7)),
-                    DateField::DayOfYear => Some((1, 366)),
-                    DateField::Hour => Some((0, 23)),
-                    DateField::Minute | DateField::Second => Some((0, 59)),
-                    DateField::Millisecond => Some((0, 59_999)),
-                };
+                let range = date_part_range(field);
                 let values = range.map(|(min, max)| (max - min + 1) as u64);
-                (min_known(column(id).1, values), range)
+                (min_known(distinct(id), values), range)
             }
-            ColumnExpr::DateTrunc { column: id, .. } => (column(id).1, None),
+            ColumnExpr::DateTrunc { column: id, .. } => (distinct(id), None),
             ColumnExpr::DateSub { from, to, .. } => {
-                let distinct = column(from).1.zip(column(to).1);
-                (distinct.and_then(|(from, to)| from.checked_mul(to)), None)
+                let pairs = distinct(from).zip(distinct(to));
+                (pairs.and_then(|(from, to)| from.checked_mul(to)), None)
             }
-            ColumnExpr::ByteLength { text } | ColumnExpr::CharLength { text } => {
-                (column(text).1, None)
-            }
-            ColumnExpr::MapText { text, .. } => (column(text).1, None),
+            ColumnExpr::ByteLength { text }
+            | ColumnExpr::CharLength { text }
+            | ColumnExpr::Fingerprint { text } => (distinct(text), None),
+            // Both halves are of one text: as a key beside its low half, the high one adds no
+            // groups to the bound of the two, their product.
+            ColumnExpr::FingerprintHigh { .. } => (Some(1), None),
+            ColumnExpr::MapText { text, .. } => (distinct(text), None),
             ColumnExpr::Concat { ref parts } => {
-                let product = |product: u64, &part| product.checked_mul(column(part).1?);
+                let product = |product: u64, &part| product.checked_mul(distinct(part)?);
                 (parts.iter().try_fold(1, product), None)
             }
         };
         let physical = match expr.ty() {
-            Type::Text => physical_type::BYTE_ARRAY,
-            Type::Int => physical_type::INT64,
-            Type::Float => physical_type::DOUBLE,
+            Type::Text => PhysicalType::ByteArray,
+            Type::Int => PhysicalType::Int64,
+            Type::Float => PhysicalType::Double,
         };
         (physical, distinct, range)
+    }
+
+    /// Leaf `id`'s integer bounds, where the footers give both.
+    fn leaf_int_range(&self, id: u32) -> Option<IntRange> {
+        let at = id as usize;
+        let min = self.leaf_min_i64.get(at).copied().flatten();
+        let max = self.leaf_max_i64.get(at).copied().flatten();
+        min.zip(max)
+    }
+
+    /// The integers the scan computes `left` and `right`'s arithmetic in: INT32 when both
+    /// operands are, a constant among `computed` when it fits, else INT64.
+    fn arith_width(&self, left: u32, right: u32, computed: &[Computed]) -> IntWidth {
+        let narrow = |id: u32| match computed.iter().find(|c| c.id == id) {
+            Some(Computed {
+                expr: ColumnExpr::Constant(Value::Int(value)),
+                ..
+            }) => i32::try_from(*value).is_ok(),
+            _ => self.leaf_physical.get(id as usize) == Some(&Some(PhysicalType::Int32)),
+        };
+        match narrow(left) && narrow(right) {
+            true => IntWidth::Int32,
+            false => IntWidth::Int64,
+        }
     }
 
     /// A table of `leaves` whose files say nothing of their values.
     #[cfg(feature = "csv")]
     pub fn without_statistics(leaves: &[wcol_parquet::footer_plan::Leaf]) -> Self {
         Self {
-            leaf_physical: leaves.iter().map(|leaf| leaf.physical).collect(),
+            leaf_physical: leaves.iter().map(|leaf| Some(leaf.physical)).collect(),
             row_id: row_id_column(leaves.len()),
             ..Self::default()
         }
@@ -328,7 +385,7 @@ impl ParquetMetadataCatalog {
                     })
                     .collect(),
             }],
-            leaf_physical: leaves.iter().map(|leaf| leaf.physical).collect(),
+            leaf_physical: leaves.iter().map(|leaf| Some(leaf.physical)).collect(),
             leaf_distinct_upper: leaf_distinct_upper(leaves, &chunks),
             leaf_dictionary_bytes: leaf_dictionary_bytes(leaves, &chunks),
             leaf_min_i64,
@@ -349,7 +406,7 @@ mod tests {
     #[test]
     fn a_computed_range_is_none_where_it_would_overflow() {
         let catalog = ParquetMetadataCatalog {
-            leaf_physical: vec![physical_type::INT32, physical_type::INT64],
+            leaf_physical: vec![Some(PhysicalType::Int32), Some(PhysicalType::Int64)],
             leaf_min_i64: vec![Some(0), Some(i64::MIN)],
             leaf_max_i64: vec![Some(i64::from(i32::MAX)), Some(119)],
             ..ParquetMetadataCatalog::default()
@@ -378,5 +435,56 @@ mod tests {
         assert_eq!(range(arith(ArithOp::Mul, 1, 1)), None, "past INT64");
         assert_eq!(range(arith(ArithOp::Rem, 0, 3)), None);
         assert_eq!(range(ColumnExpr::TruncMinute { seconds: 1 }), None);
+    }
+
+    #[test]
+    fn arithmetic_bounds_come_from_its_operands_at_theirs() {
+        let range = |op, width| arith_range(op, (-2, 3), (4, 5), width);
+        assert_eq!(range(ArithOp::Add, IntWidth::Int32), Some((2, 8)));
+        assert_eq!(range(ArithOp::Sub, IntWidth::Int32), Some((-7, -1)));
+        assert_eq!(range(ArithOp::Mul, IntWidth::Int32), Some((-10, 15)));
+        assert_eq!(range(ArithOp::Div, IntWidth::Int64), None);
+        let int32_max = i64::from(i32::MAX);
+        let add = |width| arith_range(ArithOp::Add, (0, int32_max), (1, 1), width);
+        assert_eq!(add(IntWidth::Int32), None, "past INT32");
+        assert_eq!(add(IntWidth::Int64), Some((1, int32_max + 1)));
+    }
+
+    #[test]
+    fn a_hull_holds_every_range_and_is_unknown_when_one_is() {
+        assert_eq!(
+            hull([Some((3, 4)), Some((-1, 2))].into_iter()),
+            Some((-1, 4))
+        );
+        assert_eq!(hull([Some((3, 4)), None].into_iter()), None);
+        assert_eq!(hull(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn a_cast_keeps_the_range_its_type_holds() {
+        let wide = Some((0, i64::from(i32::MAX) + 1));
+        assert_eq!(
+            cast_statistics(CastTo::Int32, Some(9), wide),
+            (Some(9), None)
+        );
+        assert_eq!(
+            cast_statistics(CastTo::Int64, Some(9), wide),
+            (Some(9), wide)
+        );
+        let narrow = Some((-5, 5));
+        assert_eq!(cast_statistics(CastTo::Int32, None, narrow), (None, narrow));
+        assert_eq!(
+            cast_statistics(CastTo::Float, Some(9), narrow),
+            (Some(9), None)
+        );
+    }
+
+    #[test]
+    fn a_minute_has_its_seconds_bounds_floored_and_no_more_values_than_minutes() {
+        let seconds = Some((-1, 125));
+        let stats = trunc_minute_statistics(Some(1000), seconds);
+        assert_eq!(stats, (Some(4), Some((-60, 120))));
+        assert_eq!(trunc_minute_statistics(Some(2), seconds).0, Some(2));
+        assert_eq!(trunc_minute_statistics(Some(7), None), (Some(7), None));
     }
 }

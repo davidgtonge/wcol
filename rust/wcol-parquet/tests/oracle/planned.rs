@@ -1,13 +1,13 @@
 //! A Parquet file in memory with its footer plan (`wcol_parquet::footer_plan`), as the planner
 //! reads it: the test files' column chunks, and the column types the scanner is given for them.
 
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use wcol_data::catalog::PhysicalType;
 use wcol_parquet::codec::Codec;
 use wcol_parquet::encoding::Physical;
-use wcol_parquet::footer_plan::{Chunk, Plan};
-use wcol_parquet::open_plan;
+use wcol_parquet::footer::metadata_range;
+use wcol_parquet::footer_plan::{plan_footer, Chunk, Plan};
 use wcol_parquet::page::ColumnType;
 
 /// A Parquet file in memory with its footer plan.
@@ -17,10 +17,14 @@ pub struct File {
 }
 
 pub fn open(path: &Path) -> Result<File, String> {
-    let (mut file, plan) = open_plan(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut bytes = Vec::new();
-    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    let named = |error: String| format!("{}: {error}", path.display());
+    let bytes = std::fs::read(path).map_err(|e| named(e.to_string()))?;
+    let tail = bytes
+        .last_chunk()
+        .ok_or_else(|| named("no trailer".into()))?;
+    let metadata = metadata_range(bytes.len() as u64, tail).map_err(|e| named(format!("{e:?}")))?;
+    let metadata = &bytes[metadata.start as usize..metadata.end as usize];
+    let plan = plan_footer(metadata, bytes.len() as u64).map_err(|e| named(e.to_string()))?;
     Ok(File { plan, bytes })
 }
 
@@ -42,14 +46,16 @@ impl File {
     pub fn column_type(&self, chunk: &Chunk) -> ColumnType {
         let leaf = &self.plan.leaves[chunk.leaf as usize];
         let physical = match leaf.physical {
-            0 => Physical::Boolean,
-            1 => Physical::Int32,
-            2 => Physical::Int64,
-            4 => Physical::Float,
-            5 => Physical::Double,
-            6 => Physical::ByteArray,
-            7 => Physical::FixedLenByteArray(leaf.type_length.expect("a width") as usize),
-            code => panic!("{}: physical type {code}", leaf.name),
+            PhysicalType::Boolean => Physical::Boolean,
+            PhysicalType::Int32 => Physical::Int32,
+            PhysicalType::Int64 => Physical::Int64,
+            PhysicalType::Float => Physical::Float,
+            PhysicalType::Double => Physical::Double,
+            PhysicalType::ByteArray => Physical::ByteArray,
+            PhysicalType::FixedLenByteArray => {
+                Physical::FixedLenByteArray(leaf.type_length.expect("a width") as usize)
+            }
+            PhysicalType::Int96 => panic!("{}: INT96", leaf.name),
         };
         ColumnType {
             physical,

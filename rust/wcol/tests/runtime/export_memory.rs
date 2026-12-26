@@ -10,10 +10,11 @@ mod counting;
 mod jobs;
 
 use jobs::footer;
-use wcol::export::{parquet_job, run_export, Options, Target, Unfinished};
+use wcol::export::{parquet_job, run_export, Options, Progress, Target, Unfinished};
 use wcol::native_job::{plan, NativeTable};
 use wcol::run_native::{check_budget, run_native, Executor, Order, Source};
 use wcol_data::catalog::Logical;
+use wcol_data::catalog::PhysicalType;
 use wcol_data::error::WcolResult;
 use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
@@ -35,7 +36,11 @@ fn wide_file(logical: Logical, distinct: usize, group_rows: usize) -> Vec<u8> {
         .map(|column| ParquetSinkColumn {
             name: format!("c{column}"),
             optional: false,
-            physical: if texts { 6 } else { 2 },
+            physical: if texts {
+                PhysicalType::ByteArray
+            } else {
+                PhysicalType::Int64
+            },
             type_length: 0,
             logical,
             field_id: None,
@@ -169,7 +174,7 @@ fn exported(file: &[u8], rows: u32, scans: u32) -> WcolResult<(usize, usize)> {
         panic!("not a parquet plan");
     };
     let (writing, _) = peak_and_floors(exec, file);
-    let to = Unfinished::begin(target)?;
+    let to = Unfinished::begin(target, &Progress::default())?;
     let executor = Executor::Single(Order::Tiers);
     let sources = [Source::Memory(file)];
     let (run, all) = counting::peak_of(|| run_export(&sources, &request, &job, executor, None, to));

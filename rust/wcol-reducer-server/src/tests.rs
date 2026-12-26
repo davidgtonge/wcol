@@ -1,19 +1,20 @@
 use super::*;
 use wcol_aggregate::{canonical_key_hash, frame, pack, schema, table};
-use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
 use wcol_data::error::ErrorClass;
 use wcol_data::{encode_frame, FRAME_END};
 use wcol_exec::program::types::{AggExpr, AggKind};
 use wcol_exec::tasks::reduce::encode_program;
 use wcol_exec::tasks::reduce::program::{HashReducerProgram, SpillTarget};
 use wcol_exec::transport::port_budget::Slots;
+use wcol_http::Method;
 
 /// The INT32 column the reducer groups by.
 fn region() -> CatalogColumn {
     CatalogColumn {
         name: "RegionID".into(),
         kind: ColumnKind::Number,
-        physical: 1,
+        physical: PhysicalType::Int32,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
         max_def: 1,
@@ -195,6 +196,30 @@ fn a_broken_edge_fails_the_reducer() {
     read_output(&state).unwrap();
 }
 
+/// An edge that comes once the reducer has stopped is told so as a failure of the service, not
+/// as a conflict of the sender's making: the reducer's status says why it stopped.
+#[test]
+fn an_edge_to_a_reducer_that_stopped_is_answered_by_its_failures_class() {
+    let state = started(2);
+    assert_eq!(put(&state, 0, &mut Broken(None)), 400);
+    let target = "/absent/1";
+    let Reply::Text(code, why) = call(&state, Method::Post, target, &mut io::empty()) else {
+        panic!("a stream");
+    };
+    assert_eq!((code, why.as_str()), (503, "an edge's other end is gone"));
+    let codes = [
+        (ErrorClass::BadInput, 400),
+        (ErrorClass::Refused, 422),
+        (ErrorClass::Retryable, 503),
+        (ErrorClass::Bug, 500),
+    ];
+    for (class, code) in codes {
+        assert_eq!(edge_failure_code(class), code);
+    }
+    assert_eq!(stopped().class(), ErrorClass::Retryable);
+    assert_eq!(stopped().to_string(), "the reducer stopped");
+}
+
 #[test]
 fn a_program_the_reducer_cannot_run_is_answered_with_its_class() {
     let state = Arc::new(State::new());
@@ -268,6 +293,53 @@ fn a_second_start_is_refused() {
         &mut io::empty(),
     );
     assert_eq!(code(reply), 400);
+}
+
+#[test]
+fn a_program_past_its_length_is_refused_before_it_is_held() {
+    let state = Arc::new(State::new());
+    let mut endless = io::repeat(0);
+    let reply = call(&state, Method::Post, "/start?inputs=1", &mut endless);
+    let refused = format!(
+        "error {}: the reducer's program is longer than 16777216 bytes",
+        ErrorClass::Refused.code()
+    );
+    assert_eq!(said(reply), (413, refused));
+}
+
+/// What a short answer says: its code and its text.
+fn said(reply: Reply) -> (u16, String) {
+    match reply {
+        Reply::Text(code, text) => (code, text),
+        Reply::Json(..) | Reply::Stream(_) => panic!("not a short answer"),
+    }
+}
+
+/// The host may tell these apart by their codes: they stay as they are.
+#[test]
+fn a_port_asked_before_any_start_is_no_port() {
+    let state = Arc::new(State::new());
+    let put = call(&state, Method::Put, "/input/3", &mut &b"early"[..]);
+    assert_eq!(said(put), (400, "no input port 3".into()));
+    let absent = call(&state, Method::Post, "/absent/3", &mut io::empty());
+    assert_eq!(said(absent), (400, "no input port 3".into()));
+    assert_eq!(status_text(&state), "idle");
+}
+
+#[test]
+fn the_output_is_read_once_and_only_of_a_reducer_that_started() {
+    let none = || (409, "no reducer output to read".to_string());
+    let output = |state: &Arc<State>| call(state, Method::Get, "/output", &mut io::empty());
+    assert_eq!(said(output(&Arc::new(State::new()))), none());
+
+    let state = started(1);
+    assert_eq!(absent(&state, 0), 200);
+    let Reply::Stream(first) = output(&state) else {
+        panic!("no output stream");
+    };
+    assert_eq!(said(output(&state)), none());
+    first(&mut Vec::new()).unwrap();
+    assert_eq!(said(output(&state)), none());
 }
 
 #[test]

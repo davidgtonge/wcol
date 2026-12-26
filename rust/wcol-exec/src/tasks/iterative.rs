@@ -30,7 +30,7 @@ pub struct ResidentExec {
 }
 
 impl ResidentExec {
-    pub fn new(config: KMeansConfig) -> Result<Self, String> {
+    pub fn new(config: KMeansConfig) -> WcolResult<Self> {
         let kernel = KMeansKernel { config };
         kernel
             .validate_config()
@@ -101,16 +101,24 @@ impl ResidentExec {
             }
             for column in view.columns {
                 let value = match (column, column.entry(row)?) {
-                    // A text column is refused even where its row is NULL.
+                    // A text column is refused even where its row is NULL: the request names
+                    // it as a feature, which is the sender's fault.
                     (WcolColumn::Utf8 { .. }, _) | (_, Some(Entry::Bytes(_))) => {
-                        return Err("resident features must be numeric".into())
+                        return Err(WcolError::new(
+                            ErrorClass::BadInput,
+                            "resident features must be numeric",
+                        ))
                     }
                     (_, None) => f64::NAN,
                     (_, Some(Entry::Int(value))) => value as f64,
                     (_, Some(Entry::Float(value))) => value,
                 };
+                // A valid value k-means has no place for: no invariant broke.
                 if value.is_infinite() {
-                    return Err("resident feature is infinite".into());
+                    return Err(WcolError::new(
+                        ErrorClass::Refused,
+                        "resident feature is infinite",
+                    ));
                 }
                 raw.push(value);
             }
@@ -151,7 +159,10 @@ impl ResidentExec {
             let limit = u64::from_le_bytes(bytes.try_into().unwrap());
             let limit = usize::try_from(limit).map_err(|_| "resident memory limit out of range")?;
             if limit == 0 {
-                return Err("resident memory limit must be positive".into());
+                return Err(WcolError::new(
+                    ErrorClass::BadInput,
+                    "resident memory limit must be positive",
+                ));
             }
             self.memory_limit = limit;
             return Ok(());
@@ -299,15 +310,49 @@ mod tests {
         assert!(plan_feature_capacity(0, usize::MAX, usize::MAX).is_err());
     }
 
-    #[test]
-    fn memory_limit_must_precede_load_and_statistics_are_versioned() {
-        let mut exec = ResidentExec::new(KMeansConfig {
+    fn exec(dimensions: usize) -> ResidentExec {
+        ResidentExec::new(KMeansConfig {
             clusters: 2,
-            dimensions: 2,
+            dimensions,
             max_iterations: 10,
             tolerance: 1e-4,
         })
-        .unwrap();
+        .unwrap()
+    }
+
+    /// What a sender got wrong, or valid rows k-means cannot take, is not a bug of WCOL's.
+    #[test]
+    fn input_faults_keep_their_class() {
+        let failed = |why: WcolError| (why.class(), why.as_str().to_string());
+        let mut text = OwnedWcolBatch::empty();
+        text.push_utf8_column(0, vec![0, 1], b"a".to_vec(), vec![1]);
+        text.set_row_count(1).unwrap();
+        assert_eq!(
+            exec(1).load_batch(&text).map_err(failed),
+            Err((
+                ErrorClass::BadInput,
+                "resident features must be numeric".into()
+            ))
+        );
+        let mut infinite = OwnedWcolBatch::empty();
+        infinite.push_f64_column(0, vec![f64::INFINITY], vec![1]);
+        infinite.set_row_count(1).unwrap();
+        assert_eq!(
+            exec(1).load_batch(&infinite).map_err(failed),
+            Err((ErrorClass::Refused, "resident feature is infinite".into()))
+        );
+        assert_eq!(
+            exec(1).command(0, &0u64.to_le_bytes()).map_err(failed),
+            Err((
+                ErrorClass::BadInput,
+                "resident memory limit must be positive".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn memory_limit_must_precede_load_and_statistics_are_versioned() {
+        let mut exec = exec(2);
         assert!(exec.command(0, &0u64.to_le_bytes()).is_err());
         exec.command(0, &1024u64.to_le_bytes()).unwrap();
         exec.finish_load().unwrap();

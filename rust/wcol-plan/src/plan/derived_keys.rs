@@ -1,8 +1,8 @@
 //! Group keys that the other keys decide: left out of the group key, and computed for each
 //! group once its values are final ([`GroupValue`]).
 
-use wcol_exec::program::compute::{ArithOp, ColumnExpr, Type, Value};
-use wcol_exec::program::types::{GroupValue, Operand, SortTarget};
+use wcol_exec::program::compute::{ArithOp, ColumnExpr, Computed, Type, Value};
+use wcol_exec::program::types::{GroupValue, Operand, SortKey, SortTarget};
 use wcol_predicate::Predicate;
 
 use crate::plan::logical::{Body, WcolLogicalPlan};
@@ -26,42 +26,11 @@ pub fn derive_keys(
     };
     let ranged = metadata.with_computed(&plan.computed);
     let computed = &plan.computed;
-    let expr = |id: u32| computed.iter().find(|c| c.id == id).map(|c| &c.expr);
-    let constant = |id: u32| match *expr(id)? {
-        ColumnExpr::Constant(Value::Int(value)) => Some(value),
-        _ => None,
-    };
-    let decided = |id: u32| match *expr(id)? {
-        ColumnExpr::Constant(Value::Int(value)) => Some(GroupValue::Constant(value)),
-        ColumnExpr::Arith {
-            op: op @ (ArithOp::Add | ArithOp::Sub),
-            left,
-            right,
-            of: Type::Int,
-        } => {
-            let (column, delta) = match (op, constant(left), constant(right)) {
-                (ArithOp::Add, None, Some(k)) => (left, k),
-                (ArithOp::Add, Some(k), None) => (right, k),
-                (_, None, Some(k)) => (left, k.checked_neg()?),
-                _ => return None,
-            };
-            let proven = ranged.leaf_min_i64.get(id as usize).copied().flatten();
-            let derived = matches!(
-                expr(column),
-                Some(ColumnExpr::Constant(_) | ColumnExpr::Arith { .. })
-            );
-            let key = agg.group_by.iter().position(|&k| k == column)?;
-            (proven.is_some() && !derived).then_some(GroupValue::KeyPlus {
-                key: key as u32,
-                delta,
-            })
-        }
-        _ => None,
-    };
     // Each key, and its value when the others decide it: a key plus names the key it reads by
     // its place among all the keys until the kept ones are known.
-    let keys: Vec<(u32, Option<GroupValue>)> =
-        agg.group_by.iter().map(|&id| (id, decided(id))).collect();
+    let keys: Vec<(u32, Option<GroupValue>)> = (agg.group_by.iter())
+        .map(|&id| (id, decided(id, computed, &agg.group_by, &ranged)))
+        .collect();
     let kept: Vec<u32> = keys.iter().filter(|k| k.1.is_none()).map(|k| k.0).collect();
     // A value over the keys reads one by its place among them all, which leaving keys out moves.
     let reads_key = |value: &GroupValue| {
@@ -108,23 +77,7 @@ pub fn derive_keys(
             }
         }
     }
-    // A key plus an integer orders as its key does, NULLs too, and a constant orders nothing; a
-    // later sort key on a column an earlier one sorts decides nothing either. So the order
-    // stays on group keys, which a reducer can rank by.
-    for mut key in std::mem::take(&mut plan.sort) {
-        if let SortTarget::Column(id) = key.target {
-            match keys.iter().find(|k| k.0 == id).and_then(|k| k.1) {
-                Some(GroupValue::KeyPlus { key: at, .. }) => {
-                    key.target = SortTarget::Column(agg.group_by[at as usize])
-                }
-                Some(GroupValue::Constant(_)) => continue,
-                Some(GroupValue::AddMultiple(_) | GroupValue::Apply(_)) | None => {}
-            }
-        }
-        if plan.sort.iter().all(|earlier| earlier.target != key.target) {
-            plan.sort.push(key);
-        }
-    }
+    plan.sort = sort_by_kept(std::mem::take(&mut plan.sort), &keys, &agg.group_by);
     let read: Vec<u32> = (agg.aggregates.iter().filter_map(|a| a.column))
         .chain(plan.filter.iter().flat_map(Predicate::columns))
         .chain(kept.iter().copied())
@@ -140,19 +93,89 @@ pub fn derive_keys(
     (plan, output)
 }
 
+/// The value of group key `id`, one of `group_by`, where the other keys decide it: a constant,
+/// and another key plus or minus a constant, where `ranged`, the statistics of `computed`'s
+/// columns too, has the sum's range, so that none passes its width.
+fn decided(
+    id: u32,
+    computed: &[Computed],
+    group_by: &[u32],
+    ranged: &ParquetMetadataCatalog,
+) -> Option<GroupValue> {
+    let expr = |id: u32| computed.iter().find(|c| c.id == id).map(|c| &c.expr);
+    let constant = |id: u32| match *expr(id)? {
+        ColumnExpr::Constant(Value::Int(value)) => Some(value),
+        _ => None,
+    };
+    match *expr(id)? {
+        ColumnExpr::Constant(Value::Int(value)) => Some(GroupValue::Constant(value)),
+        ColumnExpr::Arith {
+            op: op @ (ArithOp::Add | ArithOp::Sub),
+            left,
+            right,
+            of: Type::Int,
+        } => {
+            let (column, delta) = match (op, constant(left), constant(right)) {
+                (ArithOp::Add, None, Some(k)) => (left, k),
+                (ArithOp::Add, Some(k), None) => (right, k),
+                (_, None, Some(k)) => (left, k.checked_neg()?),
+                _ => return None,
+            };
+            let proven = ranged.leaf_min_i64.get(id as usize).copied().flatten();
+            let derived = matches!(
+                expr(column),
+                Some(ColumnExpr::Constant(_) | ColumnExpr::Arith { .. })
+            );
+            let key = group_by.iter().position(|&k| k == column)?;
+            (proven.is_some() && !derived).then_some(GroupValue::KeyPlus {
+                key: key as u32,
+                delta,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `sort` by the keys that stay, of `keys`, each of `group_by` and its value where the others
+/// decide it. A key plus an integer orders as its key does, NULLs too, and a constant orders
+/// nothing; a later sort key on a column an earlier one sorts decides nothing either. So the
+/// order stays on group keys, which a reducer can rank by.
+fn sort_by_kept(
+    sort: Vec<SortKey>,
+    keys: &[(u32, Option<GroupValue>)],
+    group_by: &[u32],
+) -> Vec<SortKey> {
+    let mut kept: Vec<SortKey> = Vec::with_capacity(sort.len());
+    for mut key in sort {
+        if let SortTarget::Column(id) = key.target {
+            match keys.iter().find(|k| k.0 == id).and_then(|k| k.1) {
+                Some(GroupValue::KeyPlus { key: at, .. }) => {
+                    key.target = SortTarget::Column(group_by[at as usize])
+                }
+                Some(GroupValue::Constant(_)) => continue,
+                Some(GroupValue::AddMultiple(_) | GroupValue::Apply(_)) | None => {}
+            }
+        }
+        if kept.iter().all(|earlier| earlier.target != key.target) {
+            kept.push(key);
+        }
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plan::sql_parser::{break_ties_at_limit, parse_sql_v0, plan_query, Column};
     use wcol_data::catalog::ColumnKind;
-    use wcol_exec::program::types::SortKey;
-    use wcol_parquet::physical_type::{BYTE_ARRAY, INT32};
+    use wcol_data::catalog::PhysicalType;
+    use wcol_exec::program::types::KeyOrder;
 
     /// `ClientIP` (an INT32 of `ip`'s range) and `URL`, planned as a query is.
     fn derived(sql: &str, ip: Option<(i64, i64)>) -> (WcolLogicalPlan, Vec<OutputItem>) {
         let columns = [
-            ("ClientIP", ColumnKind::Number, INT32),
-            ("URL", ColumnKind::Text, BYTE_ARRAY),
+            ("ClientIP", ColumnKind::Number, PhysicalType::Int32),
+            ("URL", ColumnKind::Text, PhysicalType::ByteArray),
         ];
         let table: Vec<Column> = (columns.iter())
             .map(|&(name, kind, _)| Column {
@@ -166,7 +189,7 @@ mod tests {
             })
             .collect();
         let metadata = ParquetMetadataCatalog {
-            leaf_physical: columns.iter().map(|c| c.2).collect(),
+            leaf_physical: columns.iter().map(|c| Some(c.2)).collect(),
             leaf_min_i64: vec![ip.map(|r| r.0), None],
             leaf_max_i64: vec![ip.map(|r| r.1), None],
             ..ParquetMetadataCatalog::default()
@@ -250,5 +273,29 @@ mod tests {
         };
         assert_eq!(agg.computed, vec![plus]);
         assert_eq!(plan.computed.len(), 2);
+    }
+
+    /// A sort key the kept keys decide sorts by the key it is read from, once; a constant
+    /// sorts nothing.
+    #[test]
+    fn a_sort_stays_on_the_kept_keys() {
+        let by = |column, descending| SortKey {
+            target: SortTarget::Column(column),
+            order: KeyOrder {
+                descending,
+                nulls_first: false,
+            },
+        };
+        let plus = GroupValue::KeyPlus { key: 0, delta: 1 };
+        let keys = [
+            (7, None),
+            (8, Some(plus)),
+            (9, Some(GroupValue::Constant(3))),
+        ];
+        let group_by = [7, 8, 9];
+        let sort = vec![by(9, false), by(8, true), by(7, false)];
+        assert_eq!(sort_by_kept(sort, &keys, &group_by), [by(7, true)]);
+        let other = vec![by(2, false), by(7, false)];
+        assert_eq!(sort_by_kept(other.clone(), &keys, &group_by), other);
     }
 }

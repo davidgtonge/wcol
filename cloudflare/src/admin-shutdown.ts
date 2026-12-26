@@ -11,6 +11,7 @@ import { JOB_ID, jobIdsUnder } from "./job-id.ts";
 import { graphSlotObjectName } from "./node/session.ts";
 import type { R2Env, R2OutputBucket } from "./r2.ts";
 import { raceTimeout, type Timed } from "./timeout.ts";
+import { WcolError } from "../../src/runtime/error-class.ts";
 
 export type ShutdownEnv = R2Env & {
   WCOL_NODE: DurableObjectNamespace;
@@ -80,7 +81,7 @@ export function parseShutdownRequest(value: unknown): ShutdownJobRequest | { err
 }
 
 async function listKeys(bucket: R2OutputBucket, prefix: string): Promise<string[]> {
-  if (!bucket.list) throw new Error("the output bucket cannot list objects");
+  if (!bucket.list) throw new WcolError("bug", "the output bucket cannot list objects");
   const keys: string[] = [];
   let cursor: string | undefined;
   for (;;) {

@@ -2,7 +2,8 @@
 //! the shape that runs after its scans.
 
 use super::*;
-use wcol_exec::program::types::{check_aggregates, check_values};
+use core::num::NonZeroU32;
+use wcol_exec::program::types::{check_aggregates, check_values, KeyOrder};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::scan::program::{Keep, TopK};
 
@@ -11,10 +12,10 @@ use wcol_exec::tasks::scan::program::{Keep, TopK};
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
     /// An export with no aggregate, order or limit: each scan writes its own Parquet part of the
-    /// rows it keeps, projected to `project`. Each part's files split by `partition_columns`
-    /// (output ordinals); the host keeps one object open per distinct value of them.
+    /// rows it keeps, of the plan's result columns. Each part's files split by
+    /// `partition_columns` (output ordinals); the host keeps one object open per distinct value
+    /// of them.
     Parts {
-        project: Option<Vec<u32>>,
         format: ExportFormat,
         partition_columns: Vec<u32>,
     },
@@ -80,34 +81,55 @@ pub struct Merge {
     pub sort: Vec<SortKey>,
     pub limit: Option<Limit>,
     pub sink: Sink,
-    /// Whether the groups go out as a Parquet shard per hash partition, where each is whole on
-    /// one, rather than through one writer.
-    pub shards: bool,
+    pub writers: Writers,
+}
+
+/// Which tasks send an aggregate's groups to its sink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Writers {
+    /// One finaliser, which merges every partition's.
+    One,
+    /// One for each hash partition, where each group is whole on one: a Parquet shard each.
+    EachPartition,
 }
 
 /// Where a graph's root sends the rows it finishes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sink {
-    /// Row frames, for a JSON answer.
-    Rows,
+    /// Row frames, for a JSON answer: of at most `cap` rows, where it has a cap. Its root then
+    /// fetches one row more, by which the answer shows that the cap hid some.
+    Rows { cap: Option<NonZeroU32> },
     /// One Parquet object.
     Parquet(ExportFormat),
+}
+
+impl Sink {
+    /// Row frames, however many.
+    pub const ROWS: Self = Self::Rows { cap: None };
+
+    /// The format of the Parquet it writes, if it writes any.
+    pub fn format(self) -> Option<ExportFormat> {
+        match self {
+            Self::Rows { .. } => None,
+            Self::Parquet(format) => Some(format),
+        }
+    }
 }
 
 /// Check `plan` before it is placed: an aggregate has keys or aggregates, each aggregate's
 /// column suits it, each computed value reads aggregates or a key, the scan's columns are
 /// ascending, every column the filter, keys, aggregates or projection read is scanned, and each
 /// sort key names a column, aggregate or computed value of the body's rows.
-pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
+pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
     if plan.columns.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err(PlanError::Unsupported("scan columns are not ascending"));
+        return Err(PlaceError::Unsupported("scan columns are not ascending"));
     }
     // A computed column reads a scanned column or one computed before it.
     let mut available = plan.columns.clone();
     for column in &plan.computed {
         let mut inputs = column.expr.inputs();
         if available.contains(&column.id) || inputs.any(|id| !available.contains(&id)) {
-            return Err(PlanError::Unsupported(
+            return Err(PlaceError::Unsupported(
                 "a computed column reads a column not before it",
             ));
         }
@@ -116,7 +138,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
     let scanned = |column: &u32| available.contains(column);
     let mut tested = plan.filter.iter().flat_map(Predicate::columns);
     if !tested.all(|column| scanned(&column)) {
-        return Err(PlanError::Unsupported(
+        return Err(PlaceError::Unsupported(
             "a filter on a column the scan does not read",
         ));
     }
@@ -130,7 +152,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
     for window in windows {
         let fresh = !scanned(&window.column) && !added.contains(&window.column);
         if !fresh || !window.inputs().all(|column| scanned(&column)) {
-            return Err(PlanError::Unsupported(
+            return Err(PlaceError::Unsupported(
                 "a window reads a column the scan does not read, or adds one it has",
             ));
         }
@@ -142,13 +164,13 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
             .collect(),
         Body::Aggregate(agg) => {
             if agg.group_by.is_empty() && agg.aggregates.is_empty() {
-                return Err(PlanError::Unsupported("empty aggregate"));
+                return Err(PlaceError::Unsupported("empty aggregate"));
             }
-            check_aggregates(&agg.aggregates).map_err(PlanError::Aggregates)?;
+            check_aggregates(&agg.aggregates).map_err(PlaceError::Aggregates)?;
             let (keys, aggregates) = (agg.group_by.len(), agg.aggregates.len());
             let kept = agg.keep.is_none_or(|at| (at as usize) < agg.computed.len());
             if !check_values(&agg.computed, keys, aggregates) || !kept {
-                return Err(PlanError::Unsupported(
+                return Err(PlaceError::Unsupported(
                     "a computed value reads no aggregate or key",
                 ));
             }
@@ -160,7 +182,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
         }
     };
     if !read.iter().all(scanned) {
-        return Err(PlanError::Unsupported(
+        return Err(PlaceError::Unsupported(
             "a key, aggregate or projected column is not scanned",
         ));
     }
@@ -173,7 +195,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
         }
     };
     if !plan.sort.iter().all(sortable) {
-        return Err(PlanError::Unsupported(
+        return Err(PlaceError::Unsupported(
             "sort key is neither a column nor an aggregate of the rows",
         ));
     }
@@ -187,7 +209,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlanError> {
 pub(super) fn metadata_answer(
     plan: &WcolLogicalPlan,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Option<Vec<i64>>, PlanError> {
+) -> Result<Option<Vec<i64>>, PlaceError> {
     let Some(agg) = plan.aggregate() else {
         return Ok(None);
     };
@@ -212,7 +234,7 @@ pub(super) fn metadata_answer(
         }
         for (&row_group, count) in &seen {
             let live = count - object.deleted(row_group).len() as u64;
-            rows = rows.checked_add(live).ok_or(PlanError::Overflow)?;
+            rows = rows.checked_add(live).ok_or(PlaceError::Overflow)?;
         }
     }
     // A footer's bounds may be a deleted row's.
@@ -220,14 +242,17 @@ pub(super) fn metadata_answer(
         .objects
         .iter()
         .any(|object| !object.deleted.is_empty());
-    let rows = i64::try_from(rows).map_err(|_| PlanError::Overflow)?;
+    let rows = i64::try_from(rows).map_err(|_| PlaceError::Overflow)?;
     let mut values = Vec::with_capacity(agg.aggregates.len());
     for aggregate in &agg.aggregates {
         let value = match (aggregate.kind, aggregate.column, aggregate.offset) {
             (AggKind::CountStar, None, _) => rows,
             (kind @ (AggKind::Min | AggKind::Max), Some(column), 0)
                 if !deletes
-                    && matches!(metadata.leaf_physical.get(column as usize), Some(1 | 2)) =>
+                    && metadata
+                        .leaf_physical
+                        .get(column as usize)
+                        .is_some_and(integer) =>
             {
                 match (kind, table_int_range(table, column)) {
                     (_, None) => return Ok(None),
@@ -303,23 +328,108 @@ fn smallest_groups_first(
         .aggregates
         .iter()
         .any(|agg| agg.kind == AggKind::CountDistinct);
-    let first_int = aggregate
-        .group_by
-        .first()
-        .is_some_and(|&key| matches!(metadata.leaf_physical.get(key as usize), Some(1 | 2)));
+    let first_int = aggregate.group_by.first().is_some_and(|&key| {
+        metadata
+            .leaf_physical
+            .get(key as usize)
+            .is_some_and(integer)
+    });
     let having = aggregate.having.is_some() || aggregate.keep.is_some();
     if !fetched || distinct || having || !first_int {
         return Vec::new();
     }
     let ascending = |&key| SortKey {
         target: SortTarget::Column(key),
-        descending: false,
-        nulls_first: false,
+        order: KeyOrder::ASCENDING,
     };
     aggregate.group_by.iter().map(ascending).collect()
 }
 
-/// The shape `plan` runs as on `node_count` nodes, reading `source_rows` rows.
+/// Whether `plan`'s rows come in an order or to a count, which one task must see them all for.
+fn ordered(plan: &WcolLogicalPlan) -> bool {
+    !plan.sort.is_empty() || plan.limit.is_some()
+}
+
+/// Refuses a `partitionBy` of what is not a Parquet export of scanned, filtered or projected
+/// rows.
+fn check_partitioned(
+    plan: &WcolLogicalPlan,
+    config: &PhysicalPlannerConfig,
+) -> Result<(), PlaceError> {
+    if config.partition_columns.is_empty() {
+        return Ok(());
+    }
+    if config.sink.format().is_none() {
+        return Err(PlaceError::Unsupported(
+            "partitionBy requires a parquet sink",
+        ));
+    }
+    let windowed = matches!(&plan.body, Body::Rows { windows, .. } if !windows.is_empty());
+    if plan.aggregate().is_some() || ordered(plan) || windowed {
+        return Err(PlaceError::Unsupported(
+            "partitionBy is only supported on scan, filter, and projection",
+        ));
+    }
+    Ok(())
+}
+
+/// The rows a plan's scans read, and the bound on the groups its aggregate makes of them.
+#[derive(Clone, Copy)]
+pub(super) struct Rows {
+    pub source: u64,
+    pub groups: u64,
+}
+
+/// The shape of `plan`, which groups by `aggregate`: a hash exchange where one is worth its
+/// partitions, else a gather.
+fn aggregate_shape(
+    plan: &WcolLogicalPlan,
+    aggregate: &Aggregate,
+    rows: Rows,
+    config: &PhysicalPlannerConfig,
+    metadata: &ParquetMetadataCatalog,
+) -> Result<Shape, PlaceError> {
+    let limit = plan.limit;
+    let sort = match plan.sort.is_empty() {
+        true => smallest_groups_first(aggregate, limit, metadata),
+        false => plan.sort.clone(),
+    };
+    let hash = &config.hash_aggregate;
+    let exchange = |writers| aggregate_exchange(plan, hash, rows, metadata, writers);
+    // An export without ORDER BY or LIMIT needs no one writer to see every group: each
+    // partition writes its own as a shard. Not where partitions hold parts of groups: a
+    // COUNT(DISTINCT) of few is spread by value too, and one finaliser merges it. Where
+    // the finaliser applies its HAVING, shards may cost partitions, as memory may hold
+    // fewer sinks than reducers: it takes them only for many groups, and only more than
+    // one.
+    let group_by = &aggregate.group_by;
+    let whole = |by: Partitioning| by.partial_keys(group_by) == HashKeys::Groups;
+    let many = |by: Partitioning| many_groups(group_by, by.partitions, metadata, rows.source);
+    let writers = match aggregate.keep {
+        _ if config.sink.format().is_none() || ordered(plan) => Writers::One,
+        None if exchange(Writers::EachPartition)?.is_none_or(whole) => Writers::EachPartition,
+        Some(_) if hash.max_shards > 1 && exchange(Writers::One)?.is_some_and(many) => {
+            Writers::EachPartition
+        }
+        _ => Writers::One,
+    };
+    let merge = Merge {
+        aggregate: aggregate.clone(),
+        sort,
+        limit,
+        sink: config.sink,
+        writers,
+    };
+    Ok(match exchange(writers)? {
+        Some(partitioning) => Shape::Hash {
+            partitioning,
+            merge,
+        },
+        None => Shape::Gather(merge),
+    })
+}
+
+/// The shape `plan` runs as on `node_count` nodes, reading `rows`.
 ///
 /// A Parquet export of scanned, filtered or projected rows is written by every scan; one with an
 /// aggregate, `ORDER BY` or `LIMIT` by one root, after that last step. `partitionBy` splits the
@@ -327,78 +437,22 @@ fn smallest_groups_first(
 pub(super) fn plan_shape(
     plan: &WcolLogicalPlan,
     node_count: usize,
-    source_rows: u64,
-    estimated_groups: u64,
+    rows: Rows,
     config: &PhysicalPlannerConfig,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Shape, PlanError> {
-    let ordered = !plan.sort.is_empty() || plan.limit.is_some();
-    let written = config.parquet;
-    if !config.partition_columns.is_empty() {
-        if written.is_none() {
-            return Err(PlanError::Unsupported(
-                "partitionBy requires a parquet sink",
-            ));
-        }
-        let windowed = matches!(&plan.body, Body::Rows { windows, .. } if !windows.is_empty());
-        if plan.aggregate().is_some() || ordered || windowed {
-            return Err(PlanError::Unsupported(
-                "partitionBy is only supported on scan, filter, and projection",
-            ));
-        }
-    }
-    let sink = match written {
-        Some(format) => Sink::Parquet(format),
-        None => Sink::Rows,
-    };
-    let (sort, limit) = (plan.sort.clone(), plan.limit);
+) -> Result<Shape, PlaceError> {
+    check_partitioned(plan, config)?;
     let (project, windows) = match &plan.body {
         Body::Aggregate(aggregate) => {
-            let sort = match sort.is_empty() {
-                true => smallest_groups_first(aggregate, limit, metadata),
-                false => sort,
-            };
-            let hash = &config.hash_aggregate;
-            let exchange = |shards| {
-                aggregate_exchange(plan, hash, estimated_groups, source_rows, metadata, shards)
-            };
-            // An export without ORDER BY or LIMIT needs no one writer to see every group: each
-            // partition writes its own as a shard. Not where partitions hold parts of groups: a
-            // COUNT(DISTINCT) of few is spread by value too, and one finaliser merges it. Where
-            // the finaliser applies its HAVING, shards may cost partitions, as memory may hold
-            // fewer sinks than reducers: it takes them only for many groups, and only more than
-            // one.
-            let group_by = &aggregate.group_by;
-            let whole = |by: Partitioning| by.partial_keys(group_by) == HashKeys::Groups;
-            let many =
-                |by: Partitioning| many_groups(group_by, by.partitions, metadata, source_rows);
-            let shards = written.is_some()
-                && !ordered
-                && match aggregate.keep {
-                    None => exchange(true)?.is_none_or(whole),
-                    Some(_) => hash.max_shards > 1 && exchange(false)?.is_some_and(many),
-                };
-            let merge = Merge {
-                aggregate: aggregate.clone(),
-                sort,
-                limit,
-                sink,
-                shards,
-            };
-            let hash = exchange(shards)?;
-            return Ok(match hash {
-                Some(partitioning) => Shape::Hash {
-                    partitioning,
-                    merge,
-                },
-                None => Shape::Gather(merge),
-            });
+            return aggregate_shape(plan, aggregate, rows, config, metadata);
         }
         Body::Rows { project, windows } => (project.clone(), windows.clone()),
     };
+    let sink = config.sink;
+    let (sort, limit) = (plan.sort.clone(), plan.limit);
     let row_bytes = window_row_bytes(plan.columns.len(), &windows);
     if let Some(partitioning) =
-        window_exchange_for(&windows, source_rows, row_bytes, config, metadata)?
+        window_exchange_for(&windows, rows.source, row_bytes, config, metadata)?
     {
         return Ok(Shape::HashWindows {
             partitioning,
@@ -419,14 +473,13 @@ pub(super) fn plan_shape(
             sink,
         });
     };
-    if !ordered {
+    if !ordered(plan) {
         return Ok(Shape::Parts {
-            project,
             format,
             partition_columns: config.partition_columns.clone(),
         });
     }
-    let bytes = source_rows.saturating_mul(16);
+    let bytes = rows.source.saturating_mul(16);
     Ok(
         match range_exchange_for(plan, node_count, bytes, metadata)? {
             Some(splits) => Shape::RangeSort {
@@ -444,4 +497,9 @@ pub(super) fn plan_shape(
             },
         },
     )
+}
+
+/// Whether a leaf's physical type is known and an integer's.
+fn integer(physical: &Option<PhysicalType>) -> bool {
+    physical.is_some_and(PhysicalType::is_integer)
 }

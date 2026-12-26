@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::WcolResult;
 use wcol_data::mask::{clear_tail, for_each_set, words_for};
 use wcol_data::{
     utf8_span, DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, EntryKind,
@@ -20,6 +21,7 @@ use wcol_data::{
 use super::read_column;
 use super::text::make_room;
 use crate::kernels::filter::BatchFilter;
+use crate::kernels::sort::text_end;
 use crate::program::compute::{Branch, Type};
 
 pub struct Case {
@@ -69,13 +71,13 @@ impl Case {
         catalog: &[CatalogColumn],
         batch_rows: usize,
         most: usize,
-    ) -> Result<Self, String> {
+    ) -> WcolResult<Self> {
         let whens = (branches.iter())
             .map(|branch| {
                 BatchFilter::from_predicates(&branch.when, catalog, batch_rows)?
-                    .ok_or_else(|| "a CASE predicate the batch kernel does not run".to_string())
+                    .ok_or_else(|| "a CASE predicate the batch kernel does not run".into())
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<WcolResult<_>>()?;
         let values: Vec<u32> = branches.iter().map(|b| b.then).chain(otherwise).collect();
         let rows = match of {
             Type::Int => Rows::Int(vec![0; batch_rows]),
@@ -107,7 +109,7 @@ impl Case {
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
         nulls: &mut [u8],
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         let rows = batch.row_count;
         let Self {
             whens,
@@ -194,10 +196,10 @@ impl Text {
         column: u32,
         scope: u32,
         count: usize,
-        value: impl Fn(usize) -> Result<WcolColumn<'a>, String>,
+        value: impl Fn(usize) -> WcolResult<WcolColumn<'a>>,
         taken: impl Fn(usize) -> &'a [u32],
         nulls: &mut [u8],
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         let needs = |what: &str| format!("CASE column {column} needs {what}");
         let dictionary = |at: usize| match value(at) {
             Ok(WcolColumn::DictId { dictionary, .. })
@@ -219,7 +221,7 @@ impl Text {
                     ..
                 } = value(at)?
                 else {
-                    return Err(needs("a dictionary"));
+                    return Err(needs("a dictionary").into());
                 };
                 let base = self.bases[at];
                 for_each_set(taken(at), |row| {
@@ -264,7 +266,7 @@ impl Text {
         scope: u32,
         count: usize,
         dictionary: impl Fn(usize) -> Option<DictRef<'a>>,
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         let held = matches!(self.held, Held::Joined(_))
             && (0..count).all(|at| dictionary(at).map(DictRef::id) == Some(self.joined_from[at]));
         if held {
@@ -277,9 +279,14 @@ impl Text {
             Entries::Bytes(ends, _) => ends.last().map_or(0, |&end| end as usize),
             _ => 0,
         };
-        let (entries, bytes) = parts().fold((0, 0), |(n, len), e| (n + e.len(), len + used(e)));
-        u32::try_from(entries.max(bytes)).map_err(|_| "a CASE's dictionary past 4 GiB")?;
-        let (mut all_ends, mut all) = (Vec::with_capacity(entries), Vec::with_capacity(bytes));
+        // Summed as `u64`: values may name one dictionary, so where `usize` is 32 bits their
+        // lengths would wrap before they were refused.
+        let (entries, bytes) = parts().fold((0u64, 0u64), |(n, len), e| {
+            (n + e.len() as u64, len + used(e) as u64)
+        });
+        text_end(entries.max(bytes), "a CASE's dictionary past 4 GiB")?;
+        let mut all_ends = Vec::with_capacity(entries as usize);
+        let mut all = Vec::with_capacity(bytes as usize);
         for at in 0..count {
             let part = dictionary(at).ok_or("a CASE value that is not a dictionary")?;
             let Entries::Bytes(ends, from) = part.as_entries() else {
@@ -320,15 +327,18 @@ pub(super) fn kept_rows(mask: &mut Vec<u32>, selected: Option<&[u32]>, rows: usi
 
 /// Each row's length in `offsets`, after its leading 0, summed into its end, and `bytes` the
 /// room for them all, of their length ([`make_room`]); or the bytes in all, past `most`.
-pub(super) fn summed(offsets: &mut [u32], bytes: &mut Vec<u8>, most: usize) -> Result<(), usize> {
-    let mut end = 0usize;
+/// Summed as `u64`: rows may name one value, so where `usize` is 32 bits their lengths would
+/// wrap before they were refused.
+pub(super) fn summed(offsets: &mut [u32], bytes: &mut Vec<u8>, most: usize) -> Result<(), u64> {
+    let mut end = 0u64;
     for offset in &mut offsets[1..] {
-        end += *offset as usize;
+        end += u64::from(*offset);
         *offset = end as u32;
     }
-    if end > most || u32::try_from(end).is_err() {
+    if end > most as u64 || u32::try_from(end).is_err() {
         return Err(end);
     }
+    let end = end as usize;
     make_room(bytes, end);
     bytes.resize(end, 0);
     Ok(())

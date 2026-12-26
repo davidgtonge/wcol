@@ -39,6 +39,16 @@ const USES: readonly Use[] = [
     files: ["wcol/src/command.rs"],
   },
   {
+    what: "A server's background queries",
+    why: "Asks Linux to run a long query at low priority on half the cores, so that short ones do not wait. Only WCOL's server has this",
+    files: ["wcol-server/src/background.rs"],
+  },
+  {
+    what: "The signal that stops a container",
+    why: "Linux drops it unless the program says what to do. Only WCOL's server has this",
+    files: ["wcol-server/src/main.rs"],
+  },
+  {
     what: "Calls to and from Node.js",
     why: "Its interface is C. Only the Node.js package has these",
     files: ["wcol-nodejs/src/napi.rs"],
@@ -71,12 +81,12 @@ const USES: readonly Use[] = [
   {
     what: "Buffers that start as zeros",
     why: "Takes zeroed memory from the system, rather than writing the zeros",
-    files: ["wcol-parquet/src/lib.rs"],
+    files: ["wcol-parquet/src/alloc.rs"],
   },
   {
     what: "Hints to the processor",
     why: "Asks for memory before it is needed. A hint cannot read or change data",
-    files: ["wcol-aggregate/src/table.rs"],
+    files: ["wcol-aggregate/src/table/index.rs"],
   },
 ];
 

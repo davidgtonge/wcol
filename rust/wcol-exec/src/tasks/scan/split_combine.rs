@@ -12,6 +12,7 @@ use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES, MAX_FRAME};
 use wcol_aggregate::{
     input_lend, input_reclaim, step, Action, Cut, Emit, Event, Limit, ReduceStats, Reducer,
 };
+use wcol_data::error::WcolResult;
 
 use crate::tasks::reduce;
 
@@ -33,7 +34,7 @@ pub fn reduce(
     skip: u64,
     fetch: Option<u64>,
     rank: Option<usize>,
-) -> Result<Reduced, String> {
+) -> WcolResult<Reduced> {
     if streams.is_empty() {
         return Err("a reducer needs a stream".into());
     }
@@ -112,7 +113,7 @@ pub fn reduce(
                     ns: started.elapsed().as_nanos() as u64,
                 });
             }
-            Action::Failed(error) => return Err(format!("reducer: {error:?}")),
+            Action::Failed(error) => return Err(format!("reducer: {error:?}").into()),
         };
     }
 }
@@ -121,7 +122,7 @@ pub fn reduce(
 pub type GroupRow = (Vec<u8>, Vec<u64>);
 
 /// Groups in reducer output frames, keyed by the output schema (folded, for pairs).
-pub fn group_rows(schema: &Schema, frames: &[u8]) -> Result<Vec<GroupRow>, String> {
+pub fn group_rows(schema: &Schema, frames: &[u8]) -> WcolResult<Vec<GroupRow>> {
     let schema = schema.output();
     let mut groups = Vec::new();
     for frame in stream::split(frames) {

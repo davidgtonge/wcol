@@ -17,6 +17,7 @@ function sources(dir: string): string[] {
 const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-data": [],
   "wcol-iceberg": [],
+  "wcol-http": [],
   "wcol-remote": ["wcol-data"],
   "wcol-aggregate": ["wcol-data"],
   "wcol-predicate": ["wcol-data"],
@@ -28,7 +29,8 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-coordinator-wasm": ["wcol-exec", "wcol-plan"],
   "wcol-nodejs": ["wcol", "wcol-data", "wcol-exec", "wcol-plan"],
   "wcol-python": ["wcol", "wcol-data"],
-  "wcol-reducer-server": ["wcol", "wcol-data", "wcol-exec"],
+  "wcol-reducer-server": ["wcol", "wcol-data", "wcol-exec", "wcol-http"],
+  "wcol-server": ["wcol", "wcol-data", "wcol-exec", "wcol-http", "wcol-parquet", "wcol-plan", "wcol-remote"],
 };
 
 /**
@@ -45,6 +47,9 @@ const TS_LAYERS: readonly { readonly folder: string; readonly above: readonly st
 ];
 /** A static or dynamic import's, or a re-export's, module. */
 const IMPORT = /(?:\bfrom|\bimport)\s*\(?\s*["']([^"']+)["']/g;
+
+/** An error made with no class: `new Error(`, `new RangeError(` and the like, not `new WcolError(`. */
+const PLAIN_ERROR = /\bnew (?!WcolError\b)\w*Error\(/;
 
 /** `wcol-exec`'s modules, lowest first. Its tests may use any of them. */
 const EXEC_MODULES = ["program", "kernels", "transport", "tasks", "stream_pool", "ffi"];
@@ -100,5 +105,15 @@ describe("architecture (docs/crate-layout.md)", () => {
         }
       }
     }
+  });
+
+  it("classes every error the shipped TypeScript makes (src/runtime/error-class.ts)", () => {
+    const shipped = [...sources(path.join(root, "src")), ...sources(path.join(root, "cloudflare/src"))];
+    const plain = shipped.flatMap((file) => {
+      const name = path.relative(root, file);
+      const lines = fs.readFileSync(file, "utf8").split("\n");
+      return lines.flatMap((line, at) => (PLAIN_ERROR.test(line) ? [`${name}:${at + 1}`] : []));
+    });
+    assert.deepEqual(plain, [], "make it a WcolError, which says what the failure means for the job");
   });
 });

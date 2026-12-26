@@ -8,11 +8,11 @@
  * edge moves its bytes is the adapter's.
  */
 
-import { COORDINATOR_SLOT, isShardExport } from "../execution-graph.ts";
+import { COORDINATOR_SLOT, type TaskKind } from "../execution-graph.ts";
 import type { ExportObject } from "../host/hive-upload-sink.ts";
 import type { GraphPlan } from "./job-replay.ts";
 import { finalizerInputBudget, finalizerInputGuard } from "./task-errors.ts";
-import { classOf, type WcolError } from "../error-class.ts";
+import { classOf, messageOf, present, WcolError } from "../error-class.ts";
 import { createStageTimeline, type StageTimeline } from "./stage-timeline.ts";
 import { createLimiter } from "../concurrency.ts";
 
@@ -24,8 +24,9 @@ export const DEFAULT_LIMITS = { openingConcurrency: 6, maxActiveIngress: 8, maxA
 /** How long an abort may take before the job reports its failure anyway. */
 const ABORT_BOUND_MS = 5_000;
 
-function failureText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+/** Whether `message` is the platform's of an overloaded Durable Object: it says so in text alone. */
+export function saysOverloaded(message: string): boolean {
+  return message.includes("Durable Object is overloaded");
 }
 
 /**
@@ -37,8 +38,8 @@ export function preferHashFailure(current: unknown, next: unknown): unknown {
   if (!current) return next;
   const rank = (error: unknown) => {
     if (classOf(error) !== "retryable") return 0;
-    const message = failureText(error);
-    if (message.includes("Durable Object is overloaded")) return 0;
+    const message = messageOf(error);
+    if (saysOverloaded(message)) return 0;
     if (
       message.includes("transport EOF")
       || message.includes("disconnected prematurely")
@@ -68,6 +69,7 @@ function settleWithin(work: Promise<unknown>, ms: number): Promise<void> {
 export type RunnableTask = {
   taskId: number;
   slot: number;
+  kind: TaskKind;
   program: Uint8Array;
 };
 
@@ -144,7 +146,7 @@ export function bySlot(here: GraphRemote, nodes: GraphRemote): GraphRemote {
   const side = (task: { slot: number }) => (task.slot === COORDINATOR_SLOT ? here : nodes);
   const oneSide = (task: RunnableTask, output: ScanOutput | TaskOutput): void => {
     if (output.kind === "edges" && output.destinations.some((destination) => side(destination) !== side(task))) {
-      throw new Error(`task ${task.taskId} on slot ${task.slot} sends to another host's task`);
+      throw new WcolError("bug", `task ${task.taskId} on slot ${task.slot} sends to another host's task`);
     }
   };
   return {
@@ -229,8 +231,8 @@ export function graphShape(plan: GraphPlan): GraphShape {
   const byId = new Map(plan.tasks.map((task) => [task.id, task]));
   const runnable = (id: number): RunnableTask => {
     const task = byId.get(id);
-    if (!task) throw new Error(`graph missing task ${id}`);
-    return { taskId: id, slot: task.slot, program: task.program };
+    if (!task) throw new WcolError("bug", `graph missing task ${id}`);
+    return { taskId: id, slot: task.slot, kind: task.kind, program: task.program };
   };
   const into = (id: number) => plan.edges.filter((edge) => edge.to === id);
   const outOf = (id: number) => plan.edges.filter((edge) => edge.from === id);
@@ -243,7 +245,7 @@ export function graphShape(plan: GraphPlan): GraphShape {
     for (const id of tier) {
       const edges = into(id);
       if (edges.length !== producers.length || new Set(edges.map((edge) => edge.from)).size !== producers.length) {
-        throw new Error(`task ${id} takes ${edges.length} edges from ${producers.length} tasks; a consumer takes one from each`);
+        throw new WcolError("bug", `task ${id} takes ${edges.length} edges from ${producers.length} tasks; a consumer takes one from each`);
       }
     }
     return tier;
@@ -258,25 +260,26 @@ export function graphShape(plan: GraphPlan): GraphShape {
   for (const id of ids.filter((item) => !placed.has(item))) {
     const edges = into(id);
     if (outOf(id).length > 0 || edges.some((edge) => !last.has(edge.from))) {
-      throw new Error(`task ${id} is deeper than scans, the tasks they feed and one finalizer`);
+      throw new WcolError("bug", `task ${id} is deeper than scans, the tasks they feed and one finalizer`);
     }
     const task = runnable(id);
-    if (isShardExport(task.program)) {
-      const producer = edges.length === 1 ? byId.get(edges[0]!.from) : undefined;
+    if (task.kind === "shard_export") {
+      const [only, ...others] = edges;
+      const producer = only && others.length === 0 ? byId.get(only.from) : undefined;
       if (!producer || producer.slot !== task.slot) {
-        throw new Error(`shard export ${id} takes ${edges.length} producers; it must take one, on its own slot`);
+        throw new WcolError("bug", `shard export ${id} takes ${edges.length} producers; it must take one, on its own slot`);
       }
       exports.set(producer.id, { taskId: id, program: task.program });
       continue;
     }
-    if (finalizer) throw new Error(`graph has two finalizers: tasks ${finalizer.task.taskId} and ${id}`);
+    if (finalizer) throw new WcolError("bug", `graph has two finalizers: tasks ${finalizer.task.taskId} and ${id}`);
     finalizer = { task, inputs: edges.length };
   }
   const finalizerEdges = finalizer ? into(finalizer.task.taskId) : [];
   const destinationsOf = (id: number): EdgeDestination[] => {
     const edges = outOf(id);
     if (edges.length > 1 && edges.some((edge) => edge.partition === undefined)) {
-      throw new Error(`task ${id} streams to ${edges.length} tasks; a whole stream has one consumer`);
+      throw new WcolError("bug", `task ${id} streams to ${edges.length} tasks; a whole stream has one consumer`);
     }
     return edges.map((edge) => ({ partition: edge.partition ?? 0, slot: runnable(edge.to).slot, taskId: edge.to }));
   };
@@ -314,7 +317,7 @@ function failureLatch(): FailureLatch {
   });
   return {
     note(error) {
-      failure = preferHashFailure(failure, error ?? new Error("graph job failed"));
+      failure = preferHashFailure(failure, error ?? new WcolError("retryable", "graph job failed"));
       wake();
     },
     current: () => failure,
@@ -340,7 +343,7 @@ function failureLatch(): FailureLatch {
 
 /** A sink's output, or an error naming the task: a sink must say what it wrote. */
 function sinkOf(taskId: number, output: SinkOutput | null): { taskId: number; output: SinkOutput } {
-  if (!output) throw new Error(`task ${taskId} wrote nothing out of the graph`);
+  if (!output) throw new WcolError("bug", `task ${taskId} wrote nothing out of the graph`);
   return { taskId, output };
 }
 
@@ -373,7 +376,7 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
   /** Producer streams being handed to the finalizer; all are in before it is sealed. */
   const attaching: Promise<void>[] = [];
 
-  const onAbort = () => failures.note(options.signal?.reason ?? new Error("graph job aborted"));
+  const onAbort = () => failures.note(options.signal?.reason ?? new WcolError("retryable", "graph job aborted"));
   if (options.signal?.aborted) onAbort();
   options.signal?.addEventListener("abort", onAbort, { once: true });
   // A stall fails the attempt only while its graph runs: the commit after it beats no task.
@@ -415,7 +418,7 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
   const attachToFinalizer = (task: RunnableTask, port: number) => (body: ReadableStream<Uint8Array>) => {
     const guarded = guardFinalizerInput.wrap(body, `task ${task.taskId}`);
     const attached = (async () => {
-      if (!finalizerHandle) throw new Error(`task ${task.taskId} streams to a finalizer the graph does not have`);
+      if (!finalizerHandle) throw new WcolError("bug", `task ${task.taskId} streams to a finalizer the graph does not have`);
       await (await finalizerHandle).accept(port, guarded);
     })().catch((error: unknown) => {
       void guarded.cancel(error).catch(() => undefined);
@@ -473,7 +476,7 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
 
   /** One scan: run it, then complete the consumers it sent nothing to. Failures are noted, not thrown. */
   const runScan = async (scanIndex: number): Promise<{ openedEdges: number }> => {
-    const scan = scans[scanIndex]!;
+    const scan = present(scans[scanIndex], `scan ${scanIndex}`);
     const ids = { taskId: scan.task.taskId, scanIndex };
     const queuedAt = timeline.now();
     // Time between entering the scan window and getting an opening permit.
@@ -488,13 +491,14 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
         sinks.push({ taskId: scan.task.taskId, output: ran.output });
         return { openedEdges: 0 };
       }
-      if (scan.output.kind !== "edges") throw new Error(`scan ${scan.task.taskId} reported edges it does not have`);
+      if (scan.output.kind !== "edges") throw new WcolError("bug", `scan ${scan.task.taskId} reported edges it does not have`);
       if (rootTakesScans) guardFinalizerInput.count(ran.sentBytes);
       const opened = new Set(ran.openedPartitions);
       const empty = scan.output.destinations.filter((destination) => !opened.has(destination.partition));
       if (empty.length > 0) {
         const handles = await prepareConsumers();
-        const handleOf = (taskId: number) => handles[consumers.findIndex((consumer) => consumer.task.taskId === taskId)]!;
+        const handleOf = (taskId: number) =>
+          present(handles[consumers.findIndex((consumer) => consumer.task.taskId === taskId)], `the consumer task ${taskId}`);
         await timeline.span("completeScan", ids, () =>
           Promise.all(empty.map((destination) => handleOf(destination.taskId).completeInput(scanIndex))),
         );
@@ -588,15 +592,15 @@ export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
 /** The bytes the plan's root wrote: a query's rows, or a late job's picked rows. */
 export function rootBytes(plan: GraphPlan, result: GraphResult): Uint8Array {
   const root = result.sinks.find((sink) => sink.taskId === plan.rootTaskId);
-  if (!root) throw new Error(`graph root ${plan.rootTaskId} wrote nothing`);
-  if (root.output.kind !== "bytes") throw new Error(`graph root ${plan.rootTaskId} wrote objects, not bytes`);
+  if (!root) throw new WcolError("bug", `graph root ${plan.rootTaskId} wrote nothing`);
+  if (root.output.kind !== "bytes") throw new WcolError("bug", `graph root ${plan.rootTaskId} wrote objects, not bytes`);
   return root.output.bytes;
 }
 
 /** Every object the graph's sinks uploaded, each tagged with the task that wrote it. */
 export function sinkObjects(result: GraphResult): ObjectPart[] {
   return result.sinks.flatMap((sink) => {
-    if (sink.output.kind !== "objects") throw new Error(`task ${sink.taskId} kept its output in memory; an export uploads it`);
+    if (sink.output.kind !== "objects") throw new WcolError("bug", `task ${sink.taskId} kept its output in memory; an export uploads it`);
     return sink.output.objects.map((object) => ({ ...object, parts: 1, taskId: sink.taskId }));
   });
 }

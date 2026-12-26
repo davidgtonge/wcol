@@ -10,8 +10,9 @@ use compact_parquet_thrift::parquet::{footer_range, page_header, scan_footer};
 use super::{compare_composite, split_owned_batch, RangePartitionPlan};
 use crate::kernels::sort::sort_rows;
 use crate::kernels::sort::RowSortKey;
-use crate::program::types::{SortKey, SortTarget};
-use wcol_data::catalog::Logical;
+use crate::program::types::{KeyOrder, SortKey, SortTarget};
+use wcol_data::catalog::{Logical, PhysicalType};
+use wcol_data::error::WcolResult;
 use wcol_data::{OwnedWcolBatch, WcolColumn};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 use wcol_predicate::Literal;
@@ -161,16 +162,20 @@ fn cases() -> Vec<SortCase> {
 fn range_key(column: u32, descending: bool, nulls_first: bool) -> SortKey {
     SortKey {
         target: SortTarget::Column(column),
-        descending,
-        nulls_first,
+        order: KeyOrder {
+            descending,
+            nulls_first,
+        },
     }
 }
 
 fn row_key(column: u32, descending: bool, nulls_first: bool) -> RowSortKey {
     RowSortKey {
         column,
-        descending,
-        nulls_first,
+        order: KeyOrder {
+            descending,
+            nulls_first,
+        },
     }
 }
 
@@ -313,7 +318,7 @@ fn encode_shard(batch: &OwnedWcolBatch) -> Vec<u8> {
     let column = |name: &str| ParquetSinkColumn {
         name: name.to_string(),
         optional: true,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
         field_id: None,
@@ -330,7 +335,7 @@ fn encode_shard(batch: &OwnedWcolBatch) -> Vec<u8> {
     encode_file(&mut enc, vec![batch.clone()]).unwrap()
 }
 
-fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> Result<Vec<u8>, String> {
+fn encode_file(enc: &mut ParquetEncode, batches: Vec<OwnedWcolBatch>) -> WcolResult<Vec<u8>> {
     let mut file = Vec::new();
     for batch in &batches {
         enc.push_rows(batch)?;

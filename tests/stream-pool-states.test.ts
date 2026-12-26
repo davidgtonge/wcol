@@ -583,8 +583,8 @@ describe("a pool's inputs", () => {
   test("each port is attached or sealed once, and the last to end is noted", async () => {
     const { pool, script } = open({ inputs: 2 }, () => RUNNABLE);
     const empty = () => new ReadableStream<Uint8Array>({ start: (controller) => controller.close() });
-    assert.throws(() => pool.attachInput(2, empty()), RangeError);
-    assert.throws(() => pool.sealInput(-1), RangeError);
+    assert.throws(() => pool.attachInput(2, empty()), { errorClass: "bug", message: "attachInput port 2 outside 0..1" });
+    assert.throws(() => pool.sealInput(-1), { errorClass: "bug", message: "sealInput port -1 outside 0..1" });
     pool.sealInput(0);
     pool.sealInput(0);
     assert.throws(() => pool.attachInput(0, empty()), /already has an attached stream/);

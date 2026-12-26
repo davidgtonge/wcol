@@ -4,13 +4,15 @@ use super::*;
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::reduce::program::SpillTarget;
 
+/// Two ranges in the same object merge into one request when the gap between them is at most
+/// this many bytes.
+pub(crate) const MAX_GAP_BYTES: u64 = 128 * 1024;
+/// A coalesced request does not grow past this many bytes.
+pub(crate) const MAX_REQUEST_BYTES: u64 = 2 * 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhysicalPlannerConfig {
-    /// Merge two ranges in the same object when the gap between them is at most this many bytes.
-    pub max_gap_bytes: u64,
-    /// Do not grow a coalesced request past this many bytes.
-    pub max_request_bytes: u64,
-    /// A scan's read window, in reads of `max_request_bytes`: what its buffers hold together.
+    /// A scan's read window, in reads of [`MAX_REQUEST_BYTES`]: what its buffers hold together.
     pub fetch_depth: usize,
     /// Where set, a scan's window is split into a buffer for each column it reads and this many
     /// more, its reads ahead, at most [`WINDOW_BUFFERS`] in all; else `fetch_depth` buffers.
@@ -23,11 +25,10 @@ pub struct PhysicalPlannerConfig {
     pub memory: Option<usize>,
     /// How edges between different slots move.
     pub cross_slot: CrossSlot,
-    /// When set, the plan ends in a Parquet sink that writes this format.
-    /// Placement follows the query: scan, filter, and projection sinks sit on the
-    /// nodes; an aggregate, `ORDER BY`, or `LIMIT` sinks on the coordinator after
-    /// that final step.
-    pub parquet: Option<ExportFormat>,
+    /// What takes the plan's rows. A Parquet sink's placement follows the query: scan,
+    /// filter, and projection sinks sit on the nodes; an aggregate, `ORDER BY`, or `LIMIT`
+    /// sinks on the coordinator after that final step.
+    pub sink: Sink,
     /// Output ordinals for `partitionBy`, in request order. Empty means one file
     /// per node. Non-empty is allowed only when every node already emits final
     /// rows. Aggregates, global `ORDER BY`, and `LIMIT` are rejected.
@@ -40,7 +41,20 @@ pub struct PhysicalPlannerConfig {
     pub max_nodes: u32,
     /// When a grouped aggregate's estimated state exceeds one reducer, partition it.
     pub hash_aggregate: HashAggregateConfig,
+    /// The fewest rows a query reads, once its filter has ruled out row groups by their footer
+    /// bounds, for a text key to be grouped by its fingerprint
+    /// ([`crate::plan::fingerprint_keys`]).
+    pub fingerprint_rows: u64,
 }
+
+/// The fewest rows a fingerprint query reads, unless a job says
+/// ([`PhysicalPlannerConfig::fingerprint_rows`]). Its second graph costs 4 to 11 ms whatever
+/// it reads: on a 6-core Ryzen, 1.5 ms to plan it, 2.5 to open its scan and 1 to read the
+/// texts back. On full hits each row read repays 7 to 21 ns of that where every row's URL is
+/// grouped, and 1 to 3 ns where a filter drops most rows first (Q12), which so breaks even
+/// between 2 and 11 million rows. Q36 and Q37 of ClickBench read 1.4 million rows, and took
+/// 4 to 11 ms longer by fingerprint.
+pub const FINGERPRINT_ROWS: u64 = 8_000_000;
 
 /// How the planner's edges between different slots move: between Durable Objects on Workers,
 /// or between threads of the native host (`docs/native-host.md` decision 5).
@@ -48,8 +62,6 @@ pub struct PhysicalPlannerConfig {
 pub enum CrossSlot {
     /// Workers RPC native WCS stream: the default.
     DoRpcWcs,
-    /// Workers HTTP `fetch` egress.
-    DoFetchWcs,
     /// The native host: the edge's buffers move between its tasks' threads.
     Thread,
 }
@@ -83,8 +95,6 @@ pub struct HashAggregateConfig {
 impl Default for PhysicalPlannerConfig {
     fn default() -> Self {
         Self {
-            max_gap_bytes: 128 * 1024,
-            max_request_bytes: 2 * 1024 * 1024,
             // Scans are bound by R2 request latency, not bytes: eight 2 MiB fetches in
             // flight, and in flight plus resident at most sixteen, cap a node's read
             // buffering at 32 MiB.
@@ -93,12 +103,13 @@ impl Default for PhysicalPlannerConfig {
             scans_memory: None,
             memory: None,
             cross_slot: CrossSlot::DoRpcWcs,
-            parquet: None,
+            sink: Sink::ROWS,
             partition_columns: Vec::new(),
             min_bytes_per_node: 1,
             // Each scan is one input stream on a reducer, so this is also the scan ceiling.
             max_nodes: wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32,
             hash_aggregate: HashAggregateConfig::default(),
+            fingerprint_rows: FINGERPRINT_ROWS,
         }
     }
 }
@@ -193,36 +204,32 @@ impl PhysicalPlannerConfig {
         hash.max_shards = hash.max_shards.min(largest_reducer_count(files));
     }
 
-    pub fn validate(&self) -> Result<(), PlanError> {
-        if self.max_request_bytes == 0 {
-            return Err(PlanError::BadConfig);
-        }
-        if self.fetch_depth == 0 {
-            return Err(PlanError::BadConfig);
-        }
-        if self
-            .parquet
-            .is_some_and(|format| format.row_group_rows == 0)
-        {
-            return Err(PlanError::BadConfig);
-        }
-        if self.min_bytes_per_node == 0 || self.max_nodes == 0 {
-            return Err(PlanError::BadConfig);
-        }
-        if self.hash_aggregate.max_reducers == 0
-            || self.hash_aggregate.max_shards == 0
-            || self.hash_aggregate.target_group_bytes == 0
-        {
-            return Err(PlanError::BadConfig);
+    pub fn validate(&self) -> Result<(), PlaceError> {
+        let hash = &self.hash_aggregate;
+        let row_group_rows = (self.sink.format()).map(|format| format.row_group_rows);
+        let zero = [
+            (self.fetch_depth == 0, "fetch_depth"),
+            (row_group_rows == Some(0), "parquet.row_group_rows"),
+            (self.min_bytes_per_node == 0, "min_bytes_per_node"),
+            (self.max_nodes == 0, "max_nodes"),
+            (hash.max_reducers == 0, "hash_aggregate.max_reducers"),
+            (hash.max_shards == 0, "hash_aggregate.max_shards"),
+            (
+                hash.target_group_bytes == 0,
+                "hash_aggregate.target_group_bytes",
+            ),
+        ];
+        if let Some(&(_, setting)) = zero.iter().find(|(is_zero, _)| *is_zero) {
+            return Err(PlaceError::BadConfig(BadConfig::Zero(setting)));
         }
         let host_cap = wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32;
         if self.max_nodes > host_cap {
-            return Err(PlanError::Unsupported(
+            return Err(PlaceError::Unsupported(
                 "max_nodes exceeds per-node input stream limit",
             ));
         }
-        if self.hash_aggregate.max_reducers > host_cap {
-            return Err(PlanError::BadConfig);
+        if hash.max_reducers > host_cap {
+            return Err(PlaceError::BadConfig(BadConfig::ReducersPastStreams));
         }
         Ok(())
     }
@@ -285,7 +292,7 @@ pub fn hash_reducer_count(
     bytes_per_group: u64,
     target_group_bytes: u64,
     max_reducers: u32,
-) -> Result<u32, PlanError> {
+) -> Result<u32, PlaceError> {
     if groups == 0 || bytes_per_group == 0 || target_group_bytes == 0 {
         return Ok(1);
     }
@@ -296,9 +303,9 @@ pub fn hash_reducer_count(
     let need = memory.div_ceil(target_group_bytes).max(2);
     let pow = need.next_power_of_two();
     let reducers = u32::try_from(pow)
-        .map_err(|_| PlanError::Unsupported("hash aggregate exceeds max reducers"))?;
+        .map_err(|_| PlaceError::Unsupported("hash aggregate exceeds max reducers"))?;
     if reducers > max_reducers {
-        return Err(PlanError::Unsupported(
+        return Err(PlaceError::Unsupported(
             "hash aggregate exceeds max reducers (host limit on input/output streams per node)",
         ));
     }
@@ -364,7 +371,7 @@ pub fn auto_reducer_count(
     source_rows: u64,
     bytes_per_group: u64,
     hash: &HashAggregateConfig,
-) -> Result<u32, PlanError> {
+) -> Result<u32, PlaceError> {
     let need = GroupBytes::of(groups, source_rows, bytes_per_group);
     // An upper bound tells nothing: it stays partitioned.
     if matches!(need, GroupBytes::Estimate(bytes) if bytes <= GATHER_GROUP_BYTES) {
@@ -428,9 +435,9 @@ pub fn estimated_distinct_groups(
 
 pub(super) fn key_distinct_upper(column: u32, metadata: &ParquetMetadataCatalog) -> Option<u64> {
     let index = column as usize;
-    let physical = metadata.leaf_physical.get(index).copied();
+    let physical = metadata.leaf_physical.get(index).copied().flatten();
     let mut bound: Option<u64> = None;
-    if physical == Some(0) {
+    if physical == Some(PhysicalType::Boolean) {
         bound = Some(2);
     }
     if let Some(Some(ndv)) = metadata.leaf_distinct_upper.get(index) {

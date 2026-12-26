@@ -27,7 +27,7 @@ pub fn rest() {
     let mut ended = ENDED.lock().unwrap_or_else(PoisonError::into_inner);
     let here = process::id();
     let waited = ended.replace((here, Instant::now()));
-    if waited.is_some_and(|(process, _)| process == here) {
+    if waits(waited, here) {
         return;
     }
     let waiting = Builder::new().name("wcol rest".into()).spawn(|| {
@@ -44,14 +44,26 @@ pub fn rest() {
     }
 }
 
+/// Whether a thread of the process `here` waits already, `waited` being what the last query to
+/// end left. What a fork copied from its parent names the parent, whose thread it has not.
+fn waits(waited: Option<(u32, Instant)>, here: u32) -> bool {
+    waited.is_some_and(|(process, _)| process == here)
+}
+
 /// How long there is still to wait: `None` once that is over.
 fn left() -> Option<Duration> {
     let mut ended = ENDED.lock().unwrap_or_else(PoisonError::into_inner);
-    let left = ended.and_then(|(_, at)| REST.checked_sub(at.elapsed()));
+    let left = ended.and_then(|(_, at)| left_at(at.elapsed()));
     if left.is_none() {
         *ended = None;
     }
     left
+}
+
+/// What is left of [`REST`] once `since` has passed since the last query ended: `None` if more
+/// than all of it has.
+fn left_at(since: Duration) -> Option<Duration> {
+    REST.checked_sub(since)
 }
 
 /// A fork waits for the locks above, so that no other thread holds one as the process is copied.
@@ -92,5 +104,28 @@ mod fork {
         ASKED.call_once(|| unsafe {
             libc::pthread_atfork(Some(hold), Some(let_go), Some(let_go));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_thread_of_a_process_waits_and_a_fork_starts_its_own() {
+        let now = Instant::now();
+        assert!(!waits(None, 7));
+        assert!(waits(Some((7, now)), 7));
+        // The parent's thread is not in its fork.
+        assert!(!waits(Some((7, now)), 8));
+    }
+
+    #[test]
+    fn memory_goes_back_once_no_query_has_ended_for_the_rest() {
+        assert_eq!(left_at(Duration::ZERO), Some(REST));
+        let since = Duration::from_millis(400);
+        assert_eq!(left_at(since), Some(Duration::from_millis(600)));
+        assert_eq!(left_at(REST), Some(Duration::ZERO));
+        assert_eq!(left_at(REST + Duration::from_nanos(1)), None);
     }
 }

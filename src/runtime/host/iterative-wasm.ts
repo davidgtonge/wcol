@@ -1,5 +1,6 @@
 import { wasmLastError, wasmMemoryU8 } from "./wasm.ts";
 import { plannerWasm, type WcolStreamWasm } from "./wasm-stream.ts";
+import { WcolError } from "../error-class.ts";
 
 export type KMeansWireConfig = {
   dimensions: number;
@@ -8,20 +9,24 @@ export type KMeansWireConfig = {
   tolerance: number;
 };
 
-function withWasmInput<T>(
+/** The byte length of each of `Parts`, in their order. */
+type Lengths<Parts extends readonly Uint8Array[]> = { readonly [At in keyof Parts]: number };
+
+function withWasmInput<const Parts extends readonly Uint8Array[], T>(
   wasm: WcolStreamWasm,
-  parts: readonly Uint8Array[],
-  use: (ptr: number, lengths: readonly number[]) => T,
+  parts: Parts,
+  use: (ptr: number, lengths: Lengths<Parts>) => T,
 ): T {
-  const lengths = parts.map((part) => part.byteLength);
-  const total = lengths.reduce((sum, length) => sum + length, 0);
+  // `map` forgets that it keeps a tuple's length.
+  const lengths = parts.map((part) => part.byteLength) as Lengths<Parts>;
+  const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
   const ptr = wasm.wcs_alloc(total);
-  if (!ptr) throw new Error("wcs_alloc failed");
+  if (!ptr) throw new WcolError("retryable", "wcs_alloc failed");
   try {
     let at = ptr;
-    for (const [index, part] of parts.entries()) {
+    for (const part of parts) {
       wasmMemoryU8(wasm, at, part.byteLength).set(part);
-      at += lengths[index]!;
+      at += part.byteLength;
     }
     return use(ptr, lengths);
   } finally {
@@ -41,7 +46,7 @@ export function mergeResidentKMeansMoments(
 ): Uint8Array {
   const fn = plannerWasm(wasm, "wcol_iterative_kmeans_merge_moments").wcol_iterative_kmeans_merge_moments;
   return withWasmInput(wasm, [left, right], (ptr, lengths) => {
-    const length = fn(ptr, lengths[0]!, ptr + lengths[0]!, lengths[1]!, dimensions);
+    const length = fn(ptr, lengths[0], ptr + lengths[0], lengths[1], dimensions);
     if (!length) throw wasmLastError(wasm, "K-means moments merge failed");
     return copyWasmOutput(wasm, length);
   });
@@ -55,20 +60,20 @@ export function prepareResidentKMeans(
   const fn = plannerWasm(wasm, "wcol_iterative_kmeans_prepare").wcol_iterative_kmeans_prepare;
   return withWasmInput(wasm, [moments], (ptr, [length]) => {
     const outputLength = fn(
-      ptr, length!, config.dimensions, config.clusters, config.maxIterations,
+      ptr, length, config.dimensions, config.clusters, config.maxIterations,
       config.tolerance, BigInt(Math.trunc(config.seed)),
     );
     if (!outputLength) throw wasmLastError(wasm, "K-means preparation failed");
     const packed = copyWasmOutput(wasm, outputLength);
     const view = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
     if (packed.byteLength < 12 || new TextDecoder().decode(packed.subarray(0, 4)) !== "WKP1") {
-      throw new Error("invalid K-means preparation response");
+      throw new WcolError("bug", "invalid K-means preparation response");
     }
     const stateLength = view.getUint32(4, true);
     const normalizationLengthAt = 8 + stateLength;
-    if (normalizationLengthAt + 4 > packed.byteLength) throw new Error("truncated K-means preparation response");
+    if (normalizationLengthAt + 4 > packed.byteLength) throw new WcolError("bug", "truncated K-means preparation response");
     const normalizationLength = view.getUint32(normalizationLengthAt, true);
-    if (normalizationLengthAt + 4 + normalizationLength !== packed.byteLength) throw new Error("invalid K-means preparation response length");
+    if (normalizationLengthAt + 4 + normalizationLength !== packed.byteLength) throw new WcolError("bug", "invalid K-means preparation response length");
     return {
       state: packed.slice(8, normalizationLengthAt),
       normalization: packed.slice(normalizationLengthAt + 4),
@@ -78,12 +83,12 @@ export function prepareResidentKMeans(
 
 export function decodeResidentKMeansNormalization(bytes: Uint8Array, dimensions: number): { means: number[]; scales: number[] } {
   if (bytes.byteLength !== 8 + dimensions * 16 || new TextDecoder().decode(bytes.subarray(0, 4)) !== "WKN1") {
-    throw new Error("invalid K-means normalization metadata");
+    throw new WcolError("bug", "invalid K-means normalization metadata");
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (view.getUint32(4, true) !== dimensions) throw new Error("K-means normalization dimensions mismatch");
+  if (view.getUint32(4, true) !== dimensions) throw new WcolError("bug", "K-means normalization dimensions mismatch");
   const values = Array.from({ length: dimensions * 2 }, (_, index) => view.getFloat64(8 + index * 8, true));
-  if (values.some((value) => !Number.isFinite(value))) throw new Error("invalid K-means normalization values");
+  if (values.some((value) => !Number.isFinite(value))) throw new WcolError("bug", "invalid K-means normalization values");
   return { means: values.slice(0, dimensions), scales: values.slice(dimensions) };
 }
 
@@ -96,7 +101,7 @@ export function mergeResidentKMeansPartials(
   const fn = plannerWasm(wasm, "wcol_iterative_kmeans_merge").wcol_iterative_kmeans_merge;
   return withWasmInput(wasm, [left, right], (ptr, lengths) => {
     const length = fn(
-      ptr, lengths[0]!, ptr + lengths[0]!, lengths[1]!,
+      ptr, lengths[0], ptr + lengths[0], lengths[1],
       config.dimensions,
       config.clusters,
       config.maxIterations,
@@ -117,7 +122,7 @@ export function updateResidentKMeans(
   const fn = plannerWasm(wasm, "wcol_iterative_kmeans_update").wcol_iterative_kmeans_update;
   return withWasmInput(wasm, [state, partial], (ptr, lengths) => {
     const length = fn(
-      ptr, lengths[0]!, ptr + lengths[0]!, lengths[1]!,
+      ptr, lengths[0], ptr + lengths[0], lengths[1],
       config.dimensions,
       config.clusters,
       config.maxIterations,
@@ -130,11 +135,11 @@ export function updateResidentKMeans(
       bytes.byteLength < 17 ||
       new TextDecoder().decode(bytes.subarray(0, 4)) !== "WKR1"
     )
-      throw new Error("invalid K-means update response");
+      throw new WcolError("bug", "invalid K-means update response");
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const stateLength = view.getUint32(5, true);
     if (bytes.byteLength !== 17 + stateLength)
-      throw new Error("invalid K-means update state length");
+      throw new WcolError("bug", "invalid K-means update state length");
     return {
       state: bytes.slice(9, 9 + stateLength),
       converged: bytes[4] === 1,
@@ -150,11 +155,11 @@ export function residentKMeansCentroids(
 ): number[] {
   const fn = plannerWasm(wasm, "wcol_iterative_kmeans_centroids_json").wcol_iterative_kmeans_centroids_json;
   return withWasmInput(wasm, [state], (ptr, [length]) => {
-    const outputLength = fn(ptr, length!, config.dimensions, config.clusters, config.maxIterations, config.tolerance);
+    const outputLength = fn(ptr, length, config.dimensions, config.clusters, config.maxIterations, config.tolerance);
     if (!outputLength) throw wasmLastError(wasm, "K-means artifact serialization failed");
     const artifact = JSON.parse(new TextDecoder().decode(copyWasmOutput(wasm, outputLength))) as { centroids?: unknown };
     if (!Array.isArray(artifact.centroids) || !artifact.centroids.every((value) => typeof value === "number" && Number.isFinite(value))) {
-      throw new Error("invalid K-means centroid artifact");
+      throw new WcolError("bug", "invalid K-means centroid artifact");
     }
     return artifact.centroids as number[];
   });

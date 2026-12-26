@@ -8,6 +8,7 @@
 //! row is joined.
 
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::error::WcolResult;
 use wcol_data::{OwnedWcolBatch, WcolBatch, WcolColumn};
 
 use super::program::{KeyPair, Renamed};
@@ -53,7 +54,7 @@ impl BuildTable {
         rows: OwnedWcolBatch,
         key: &[KeyPair],
         hashes: &mut RowHashes,
-    ) -> Result<Self, String> {
+    ) -> WcolResult<Self> {
         let n = rows.row_count();
         let row_limit = u32::try_from(n).ok().filter(|&n| n < NONE);
         row_limit.ok_or("a join task's build rows past a u32's count")?;
@@ -150,7 +151,7 @@ pub(crate) fn no_rows(columns: &[Renamed], catalog: &[CatalogColumn]) -> OwnedWc
             Some(column) if column.kind == ColumnKind::Text => {
                 rows.push_utf8_column(to, vec![0], Vec::new(), Vec::new())
             }
-            Some(column) if matches!(column.physical, 4 | 5) => {
+            Some(column) if column.physical.is_float() => {
                 rows.push_f64_column(to, Vec::new(), Vec::new())
             }
             _ => rows.push_i64_column(to, Vec::new(), Vec::new()),
@@ -229,7 +230,7 @@ impl Keys {
     pub(crate) fn new(
         view: &WcolBatch<'_>,
         parts: impl Iterator<Item = (u32, bool)>,
-    ) -> Result<Self, String> {
+    ) -> WcolResult<Self> {
         let n = view.row_count;
         let columns = parts
             .map(|(key, null_safe)| {

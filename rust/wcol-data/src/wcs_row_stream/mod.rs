@@ -15,7 +15,7 @@ use crate::projection::{
 use crate::wcs;
 use crate::wcs::{
     DATA_BATCH_PREFIX, FRAME_DATA_BATCH, FRAME_DICTIONARY, FRAME_END, FRAME_SOURCE_END,
-    MAX_WCS_PAYLOAD, WCS_HEADER_BYTES,
+    WCS_HEADER_BYTES, WCS_MAX_PAYLOAD,
 };
 use crate::wcs_frame::{self, Carry, Header};
 use crate::{DictRef, DictionaryValues, OwnedWcolBatch, WcolBatch, WcolColumn};
@@ -93,9 +93,9 @@ pub struct RowBatchWcsEgress {
 }
 
 impl RowBatchWcsEgress {
-    /// Frames of up to [`MAX_WCS_PAYLOAD`] bytes of payload.
+    /// Frames of up to [`WCS_MAX_PAYLOAD`] bytes of payload.
     pub fn new() -> Self {
-        Self::with_frame_bytes(WCS_HEADER_BYTES + MAX_WCS_PAYLOAD)
+        Self::with_frame_bytes(WCS_HEADER_BYTES + WCS_MAX_PAYLOAD)
     }
 
     /// Frames of at most `frame_bytes`, header included, or the longest frame if shorter: a
@@ -105,7 +105,7 @@ impl RowBatchWcsEgress {
             next: None,
             payload: frame_bytes
                 .saturating_sub(WCS_HEADER_BYTES)
-                .min(MAX_WCS_PAYLOAD),
+                .min(WCS_MAX_PAYLOAD),
             staged: VecDeque::new(),
             next_sequence: 0,
             stream_ended: false,
@@ -213,7 +213,7 @@ impl RowBatchWcsEgress {
         }
         self.views = emptied_views(columns);
         if !self.plain.is_empty() {
-            batch.expand_dicts(&self.plain).map_err(WcolError::from)?;
+            batch.expand_dicts(&self.plain)?;
         }
         Ok(())
     }
@@ -264,7 +264,7 @@ impl RowBatchWcsEgress {
                 }
             }
             if first || !added.is_empty() {
-                let chunk = dict.subset(&added).map_err(WcolError::from)?;
+                let chunk = dict.subset(&added)?;
                 chunks.push((chunk, base));
             }
             Ok(())
@@ -544,7 +544,6 @@ fn single_row_body_len(view: WcolBatch<'_>, row: usize) -> WcolResult<usize> {
     projection_body_byte_len(view, row..row + 1)
 }
 
-/// Decode one WCS1 row-batch stream.
 /// The most a reader of row frames allocates decoding them, per byte of their payloads: a
 /// row frame's one-byte integer becomes an `i64` and its present flag, nine bytes, and nothing
 /// else takes more. A dictionary frame's entries take at most their payload while they join
@@ -552,6 +551,7 @@ fn single_row_body_len(view: WcolBatch<'_>, row: usize) -> WcolResult<usize> {
 /// ([`RowBatchWcsIngress::dictionary_bytes`]).
 pub const DECODED_PER_FRAME_BYTE: usize = 9;
 
+/// Decode one WCS1 row-batch stream.
 pub struct RowBatchWcsIngress {
     carry: Carry,
     stream_complete: bool,
@@ -601,9 +601,9 @@ impl RowBatchWcsIngress {
     }
 
     /// The bytes of the dictionaries it keeps for the rows to come. Each table's room is at
-    /// most twice them ([`merge_dictionary_chunk`](crate::dictionary_frame::merge_dictionary_chunk)),
-    /// so a reader that holds room for twice them before the next frames arrive needs at most
-    /// twice those frames' entries more as they join.
+    /// most twice them (`dictionary_frame`'s `reserve_doubling`), so a reader that holds room
+    /// for twice them before the next frames arrive needs at most twice those frames' entries
+    /// more as they join.
     pub fn dictionary_bytes(&self) -> usize {
         self.dicts
             .values()

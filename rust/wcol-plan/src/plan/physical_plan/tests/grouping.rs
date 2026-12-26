@@ -46,7 +46,7 @@ fn small_domain_product_stays_on_gather() {
 #[test]
 fn boolean_key_is_a_known_small_domain() {
     let mut meta = million_row_keys();
-    meta.leaf_physical = vec![0, 1];
+    meta.leaf_physical = vec![Some(PhysicalType::Boolean), Some(PhysicalType::Int32)];
     meta.leaf_distinct_upper = vec![None, Some(4)];
     assert_eq!(estimated_distinct_groups(&[0, 1], &meta, 1_000_000), 8);
     let plan = placed(
@@ -141,7 +141,7 @@ fn a_small_dictionary_keeps_the_value_in_the_keys() {
 #[test]
 fn a_distinct_is_written_as_shards_only_of_many_groups() {
     let config = PhysicalPlannerConfig {
-        parquet: Some(ExportFormat::plain(4096)),
+        sink: Sink::Parquet(ExportFormat::plain(4096)),
         ..four_nodes_four_reducers()
     };
     let written = |meta: &ParquetMetadataCatalog| {
@@ -150,11 +150,14 @@ fn a_distinct_is_written_as_shards_only_of_many_groups() {
         let Shape::Hash { merge, .. } = &plan.shape else {
             panic!("{plan:?}");
         };
-        (hash(&plan).unwrap(), merge.shards)
+        (hash(&plan).unwrap(), merge.writers)
     };
     let few = (HashKeys::GroupsAndValue(1), 4);
-    assert_eq!(written(&few_groups()), (few, false));
-    assert_eq!(written(&million_row_keys()), ((HashKeys::Groups, 4), true));
+    assert_eq!(written(&few_groups()), (few, Writers::One));
+    assert_eq!(
+        written(&million_row_keys()),
+        ((HashKeys::Groups, 4), Writers::EachPartition)
+    );
 }
 
 /// Memory that holds one writer has no room for reducers beside it, however few the groups: the
@@ -163,7 +166,7 @@ fn a_distinct_is_written_as_shards_only_of_many_groups() {
 fn a_distinct_written_where_memory_holds_one_writer_is_gathered() {
     let gathered = |max_shards: u32| {
         let mut config = PhysicalPlannerConfig {
-            parquet: Some(ExportFormat::plain(4096)),
+            sink: Sink::Parquet(ExportFormat::plain(4096)),
             ..PhysicalPlannerConfig::for_coordinator(4)
         };
         config.hash_aggregate.max_shards = max_shards;
@@ -228,7 +231,7 @@ fn small_mixed_distinct_stays_on_gather() {
 #[test]
 fn string_group_key_uses_hash_exchange() {
     let mut meta = million_row_keys();
-    meta.leaf_physical = vec![6, 1];
+    meta.leaf_physical = vec![Some(PhysicalType::ByteArray), Some(PhysicalType::Int32)];
     let mut config = PhysicalPlannerConfig::default();
     config.hash_aggregate.reducers = Some(2);
     let plan =
@@ -264,7 +267,7 @@ fn distincts_of_two_columns_hash_however_few_their_groups() {
     assert_eq!(hash(&hashed).map(|(_, partitions)| partitions), Some(2));
     let mut one = PhysicalPlannerConfig::default();
     one.hash_aggregate.reducers = Some(1);
-    assert!(matches!(lower(one), Err(PlanError::Unsupported(_))));
+    assert!(matches!(lower(one), Err(PlaceError::Unsupported(_))));
 }
 
 #[test]

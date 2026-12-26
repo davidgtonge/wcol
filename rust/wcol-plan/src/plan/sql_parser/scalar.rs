@@ -6,14 +6,14 @@
 //! ([`super::beside`]). A pure rewrite of the syntax tree, which [`super::unnest`] applies.
 
 use super::beside::beside;
+use super::exists::{correlate, outer_column, sided, Correlated};
 use super::fuse::{conjunction, conjuncts, fuse, unalias, Branch, Keep, Nulls};
 use super::inline::{grouped, has_window};
 use super::lower::qualified;
 use super::plan::{has_aggregate, output_name};
 use super::split::{column, is_alias, nest};
 use super::unnest::{
-    column_of, correlate, covers, derived, hidden, nests, outer_column, output_expr, reads,
-    resolve, sided, source_name, Correlated, Ctes,
+    column_of, covers, derived, hidden, nests, output_expr, reads, resolve, source_name, Ctes,
 };
 use super::walk::{children, children_mut, visit_all, visit_mut};
 use super::{

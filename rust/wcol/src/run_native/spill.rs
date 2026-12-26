@@ -18,7 +18,7 @@ use std::fs::File;
 use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
 
-use wcol_data::error::WcolResult;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::file_at::{read_exact_at, storage_failed, temp_file, write_all_at};
 
@@ -30,21 +30,46 @@ pub(super) struct Spill {
     runs: HashMap<String, (u64, u64)>,
     /// Bytes placed in the file: where the next part goes.
     pub bytes: u64,
-    /// An op is served, and waits for its completion.
-    pub pending: bool,
-    /// A growth is asked for, or was granted: its temporary bytes are held until the task has
-    /// grown.
-    pub growing: bool,
+    pub op: SpillOp,
+}
+
+/// How far the host is with the spill op a task offered. A task has one out at a time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SpillOp {
+    #[default]
+    None,
+    /// A put, read or commit is served, and waits for its completion.
+    Out,
+    /// A growth is asked for, and waits for the pool's answer.
+    Asked,
+    /// A growth was granted: its temporary bytes are held until the task has grown, in the
+    /// step after its answer is applied.
+    Granted,
+}
+
+impl SpillOp {
+    /// Whether an op waits for its completion: the task offers no other until then.
+    pub fn pending(self) -> bool {
+        matches!(self, Self::Out | Self::Asked)
+    }
+
+    /// What it is at once its completion says `ok`: only a growth that was granted goes on.
+    pub fn completed(self, ok: bool) -> Self {
+        match (self, ok) {
+            (Self::Asked | Self::Granted, true) => Self::Granted,
+            _ => Self::None,
+        }
+    }
 }
 
 impl Spill {
     /// Place a part of `len` bytes at the end of run `key`, which must be the run written last:
     /// the put that writes `from` there.
-    pub fn put(&mut self, key: &str, from: Lent) -> Result<SpillIo, String> {
+    pub fn put(&mut self, key: &str, from: Lent) -> WcolResult<SpillIo> {
         let end = self.bytes;
         let (start, len) = self.runs.get(key).copied().unwrap_or((end, 0));
         if start + len != end {
-            return Err(format!("run {key} is written to after another run"));
+            return Err(bug(format!("run {key} is written to after another run")));
         }
         let grown = from.len as u64;
         self.runs.insert(key.to_string(), (start, len + grown));
@@ -57,9 +82,13 @@ impl Spill {
     }
 
     /// The read that fills `into` from run `key` at `offset`.
-    pub fn read(&self, key: &str, offset: u64, into: Lent) -> Result<SpillIo, String> {
+    pub fn read(&self, key: &str, offset: u64, into: Lent) -> WcolResult<SpillIo> {
         let len = into.len as u64;
-        let out_of_range = || format!("read of run {key} at {offset}+{len} is out of range");
+        let out_of_range = || {
+            bug(format!(
+                "read of run {key} at {offset}+{len} is out of range"
+            ))
+        };
         let (start, run) = self.runs.get(key).copied().ok_or_else(out_of_range)?;
         if offset.checked_add(len).is_none_or(|end| end > run) {
             return Err(out_of_range());
@@ -70,6 +99,12 @@ impl Spill {
             into,
         })
     }
+}
+
+/// A spill op the task's own session offered that no run of its file answers: the session
+/// and the host disagree, which is a bug of ours.
+fn bug(why: String) -> WcolError {
+    WcolError::new(ErrorClass::Bug, why)
 }
 
 /// A task's spill file, made by the first put that runs. A task has one spill op out at a
@@ -109,8 +144,8 @@ unsafe impl Send for Lent {}
 
 impl Lent {
     /// `len` bytes at `at`, which the session lends until it completes the op.
-    pub fn new(at: *mut u8, len: usize) -> Result<Self, String> {
-        let at = NonNull::new(at).ok_or("a spill op lent no bytes")?;
+    pub fn new(at: *mut u8, len: usize) -> WcolResult<Self> {
+        let at = NonNull::new(at).ok_or_else(|| bug("a spill op lent no bytes".into()))?;
         Ok(Self { at, len })
     }
 }

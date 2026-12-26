@@ -9,11 +9,11 @@
 use std::cmp::Ordering;
 
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::catalog::PhysicalType;
 use wcol_data::date::{civil_from_days, days_from_civil};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::is_set;
 use wcol_data::{Entries, EntryKind, FloatValues, IntValues, WcolBatch, WcolColumn};
-use wcol_parquet::physical_type;
 use wcol_predicate::CmpOp;
 
 use super::read_column;
@@ -77,7 +77,7 @@ impl Number {
         catalog: &[CatalogColumn],
         constant: impl Fn(u32) -> Option<i64>,
         batch_rows: usize,
-    ) -> Result<Self, String> {
+    ) -> WcolResult<Self> {
         let (op, operands) = match *expr {
             ColumnExpr::Arith {
                 op, left, right, ..
@@ -112,7 +112,7 @@ impl Number {
         };
         let float = |id: &u32| {
             let physical = catalog.get(*id as usize).map(|column| column.physical);
-            matches!(physical, Some(physical_type::DOUBLE | physical_type::FLOAT))
+            matches!(physical, Some(PhysicalType::Double | PhysicalType::Float))
         };
         let floats = match (op, expr.ty()) {
             (Op::Arith(_), of) => of == Type::Float,

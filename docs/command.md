@@ -180,7 +180,7 @@ The budget covers the query's own data. The program needs up to about 125 MiB on
 
 A query that cannot run in its budget is refused before it starts, with a message that says how much it needs. Fewer threads need less.
 
-Temporary files go to the folder that `TMPDIR` names, or `/tmp`.
+Temporary files go to the folder that `TMPDIR` names, or `/tmp`. Some Linux systems keep `/tmp` in memory, and there the files count towards the machine's or the container's memory. `df -h /tmp` shows `tmpfs` on such a system. Set `TMPDIR` to a folder on a disk there.
 
 ## Files you do not trust
 

@@ -5,6 +5,7 @@
  */
 
 import type { PageMessage, QueryAnswer, WorkerMessage } from "./protocol.ts";
+import { WcolError } from "../runtime/error-class.ts";
 
 export type { QueryAnswer } from "./protocol.ts";
 export type { QueryStats } from "./query.ts";
@@ -64,9 +65,9 @@ export function createWcol(workerUrl: string | URL = new URL("./worker.js", impo
     }
     pending.delete(message.id);
     if (message.kind === "answer") waiter.resolve(message.answer);
-    else waiter.reject(new Error(message.error));
+    else waiter.reject(new WcolError(message.errorClass, message.error));
   });
-  worker.addEventListener("error", (event) => failAll(new Error(`query worker failed: ${event.message || "it did not load"}`)));
+  worker.addEventListener("error", (event) => failAll(new WcolError("retryable", `query worker failed: ${event.message || "it did not load"}`)));
   return {
     query: (sql, source, options = {}) =>
       new Promise((resolve, reject) => {
@@ -87,7 +88,7 @@ export function createWcol(workerUrl: string | URL = new URL("./worker.js", impo
       }),
     terminate: () => {
       worker.terminate();
-      failAll(new Error("the query worker was stopped"));
+      failAll(new WcolError("retryable", "the query worker was stopped"));
     },
   };
 }

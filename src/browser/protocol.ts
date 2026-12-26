@@ -1,5 +1,6 @@
 /** Messages between the page's `createWcol` client and the query worker. */
 
+import type { ErrorReceipt } from "../runtime/error-class.ts";
 import type { QueryStats } from "./query.ts";
 
 /** A query's source as posted to the worker: a file (posted without copying) or a URL. */
@@ -28,7 +29,7 @@ export type QueryAnswer = {
 /** What the worker posts of query `id`: its end, or a question it waits on, which `confirmed` answers. */
 export type WorkerMessage =
   | { kind: "answer"; id: number; answer: QueryAnswer }
-  | { kind: "error"; id: number; error: string }
+  | ({ kind: "error"; id: number } & ErrorReceipt)
   | { kind: "confirm"; id: number; downloadBytes: number };
 
 export type PageMessage = QueryMessage | { kind: "confirmed"; id: number; goOn: boolean };

@@ -203,3 +203,6 @@ fn printed(column: OwnedColumn, print: Print) -> WcolResult<[Js; 3]> {
     }
     Ok([Js::from(nulls), Js::Text(text), Js::from(ends)])
 }
+
+#[cfg(test)]
+mod tests;

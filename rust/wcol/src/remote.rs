@@ -15,7 +15,7 @@ use wcol_remote::s3::{Config, Object, S3};
 use wcol_remote::web::{Address, Web};
 use wcol_remote::RemoteFile;
 
-use crate::native_job::{footer_range, is_csv, not_parquet};
+use crate::native_job::{footer_range, is_csv, not_parquet, plan_failed};
 use crate::query::{is_elsewhere, OpenFile, Place, Table, Tables, REMOTE_READS};
 use crate::run_native::RangeRead;
 
@@ -123,11 +123,11 @@ pub fn open_parquet<S: Store>(
 
 /// The footer of `file`, which ends in `tail`.
 fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8]) -> WcolResult<Plan> {
-    let bad = |why: String| WcolError::new(ErrorClass::BadInput, format!("{file}: {why}"));
+    let named = |why: WcolError| why.context(file);
     let size = file.size();
     let at = (tail.last_chunk().ok_or_else(not_parquet))
-        .and_then(|trailer| footer_range(*trailer, size))
-        .map_err(|why| bad(why.to_string()))?;
+        .and_then(|trailer| footer_range(trailer, size))
+        .map_err(named)?;
     let tail_from = size - tail.len() as u64;
     let held = &tail[at.start.saturating_sub(tail_from) as usize..(at.end - tail_from) as usize];
     let footer = match tail_from.checked_sub(at.start) {
@@ -139,7 +139,7 @@ fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8]) -> WcolResult<Plan> {
             Cow::Owned(bytes)
         }
     };
-    plan_footer(&footer, size).map_err(|err| bad(format!("{err:?}")))
+    plan_footer(&footer, size).map_err(|err| named(plan_failed(err)))
 }
 
 impl<S: Store> RangeRead for RemoteFile<S> {

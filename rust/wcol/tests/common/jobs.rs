@@ -1,5 +1,5 @@
-//! Jobs as Workers run them: `plan_job` plans the request, and `run_native` runs every task
-//! of its graph.
+//! Jobs as Workers run them: `plan_next` plans the request's graphs, and `run_native` runs
+//! every task of each.
 
 // Each test crate that includes this module uses part of it.
 #![allow(dead_code)]
@@ -22,8 +22,8 @@ use wcol_exec::transport::spill::{RunParts, SPILL_OP_GROW};
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::result_json;
 use wcol_plan::plan::job::{source_type, PlannerHints};
-use wcol_plan::plan::job_plan::{job_sources, plan_job, JobPlan, PlanRequest};
-use wcol_plan::plan::ExecutionPlan;
+use wcol_plan::plan::job_plan::{job_sources, plan_next, JobPlan, PlanRequest};
+use wcol_plan::plan::{ExecutionPlan, TableFile};
 
 /// The rows of a scan's batch, as jobs read them unless a test says otherwise.
 pub const BATCH_ROWS: u32 = 1024;
@@ -56,14 +56,27 @@ pub fn for_native(body: &str) -> String {
     job.to_string()
 }
 
-/// `body`'s plan over `files` for the native host, one file per source, on at most `nodes`
+/// `body`'s request over `files` for the native host, one file per source, on at most `nodes`
 /// scans of `batch_rows` rows.
-pub fn plan(body: &str, files: &[&[u8]], nodes: u32, batch_rows: u32) -> WcolResult<JobPlan> {
-    let body = &for_native(body);
-    let (job, sources) = job_sources(body)?;
+fn request(body: &str, files: &[&[u8]], nodes: u32, batch_rows: u32) -> WcolResult<PlanRequest> {
+    let (job, sources) = job_sources(&for_native(body))?;
     assert_eq!(sources.len(), files.len());
-    let footers: Vec<_> = files.iter().map(|file| footer(file)).collect();
-    plan_job(&job, &footers, nodes, batch_rows, None, None)
+    let files = files.iter().map(|file| TableFile::Parquet(footer(file)));
+    Ok(PlanRequest {
+        max_nodes: nodes,
+        batch_rows,
+        job,
+        files: files.collect(),
+        iceberg: Vec::new(),
+        append: None,
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    })
+}
+
+/// The first graph of `body`'s [`request`].
+pub fn plan(body: &str, files: &[&[u8]], nodes: u32, batch_rows: u32) -> WcolResult<JobPlan> {
+    plan_next(&request(body, files, nodes, batch_rows)?, &[])
 }
 
 pub fn job(body: &str, files: &[&[u8]], nodes: u32) -> JobPlan {
@@ -88,6 +101,27 @@ pub fn capped_json_body(sql: &str, row_cap: u32) -> String {
 /// The JSON job for `sql` over `file` (table `t`), with `hints` (`,"name":value...`).
 pub fn json_job(file: &[u8], sql: &str, nodes: u32, hints: &str) -> JobPlan {
     job(&json_body(sql, hints), &[file], nodes)
+}
+
+/// The last graph of the JSON job for `sql` over `file` (table `t`), with `hints`: each step
+/// before it runs on `executor`, and the next is planned from the rows its root printed.
+pub fn last_json_job(
+    file: &[u8],
+    sql: &str,
+    nodes: u32,
+    hints: &str,
+    executor: impl Into<Executor>,
+) -> JobPlan {
+    let executor = executor.into();
+    let request = request(&json_body(sql, hints), &[file], nodes, BATCH_ROWS).unwrap();
+    let mut steps: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let ran: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
+        match plan_next(&request, &ran).unwrap_or_else(|err| panic!("{sql}: {err}")) {
+            JobPlan::StepJson { exec, .. } => steps.push(native(file, &exec, executor).remove(0)),
+            last => return last,
+        }
+    }
 }
 
 /// Every sink's bytes, in plan order, as `run_native` writes them.

@@ -227,8 +227,17 @@ fn rows_split_until_one_hash_or_no_digit_is_left() {
 /// refused, only once what cannot spill has room.
 #[test]
 fn a_task_needs_room_first_for_what_it_cannot_spill() {
-    assert_eq!(needs(100, 40, 100, true), Needs::Nothing);
-    assert_eq!(needs(101, 40, 100, true), Needs::RoomOrSpill(101));
-    assert_eq!(needs(300, 101, 100, true), Needs::Room(101));
-    assert_eq!(needs(101, 40, 100, false), Needs::Room(101));
+    let needs = |held, besides, splits| {
+        let holding = Holding {
+            held,
+            besides,
+            room: 100,
+            splits,
+        };
+        holding.needs()
+    };
+    assert_eq!(needs(100, 40, true), Needs::Nothing);
+    assert_eq!(needs(101, 40, true), Needs::RoomOrSpill(101));
+    assert_eq!(needs(300, 101, true), Needs::Room(101));
+    assert_eq!(needs(101, 40, false), Needs::Room(101));
 }

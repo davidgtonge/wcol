@@ -1,4 +1,5 @@
 import { createLimiter } from "../concurrency.ts";
+import { WcolError } from "../error-class.ts";
 
 export type IterativeResident = {
   readonly slot: number;
@@ -67,17 +68,17 @@ export async function runIterativeExec<State, Partial>(options: {
     options.attempt < 1 ||
     options.maxIterations < 1
   ) {
-    throw new Error("invalid iterative execution identity or iteration limit");
+    throw new WcolError("bug", "invalid iterative execution identity or iteration limit");
   }
   if (options.residents.length === 0)
-    throw new Error("iterative execution has no resident workers");
+    throw new WcolError("bug", "iterative execution has no resident workers");
   if (options.fanIn < 2 || options.rpcConcurrency < 1)
-    throw new Error("invalid iterative execution concurrency");
+    throw new WcolError("bug", "invalid iterative execution concurrency");
   const checkpoint = await options.checkpoint.load();
   let state = checkpoint?.state ?? options.initialState;
   let iteration = checkpoint?.iteration ?? 0;
   if (iteration > options.maxIterations)
-    throw new Error("checkpoint exceeds iteration limit");
+    throw new WcolError("bug", "checkpoint exceeds iteration limit");
   const limit = createLimiter(options.rpcConcurrency);
   let converged = checkpoint?.converged ?? false;
   let executionFailed = false;
@@ -150,17 +151,12 @@ function mergeTree<T>(
   merge: (left: T, right: T) => T,
 ): T {
   if (values.length === 0)
-    throw new Error("iterative round returned no partials");
-  while (values.length > 1) {
+    throw new WcolError("bug", "iterative round returned no partials");
+  // Each pass merges runs of `fanIn`; the last, of `fanIn` at most, leaves the one.
+  while (values.length > fanIn) {
     const next: T[] = [];
-    for (let at = 0; at < values.length; at += fanIn) {
-      let current: T = values[at]!;
-      const end = Math.min(values.length, at + fanIn);
-      for (let index = at + 1; index < end; index++)
-        current = merge(current, values[index]!);
-      next.push(current);
-    }
+    for (let at = 0; at < values.length; at += fanIn) next.push(values.slice(at, at + fanIn).reduce(merge));
     values = next;
   }
-  return values[0]!;
+  return values.reduce(merge);
 }

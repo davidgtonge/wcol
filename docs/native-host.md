@@ -29,7 +29,7 @@ unchanged.
 
 | Decision | Status | Code and tests |
 | --- | --- | --- |
-| 1. Schedule tasks, not operators | Implemented, tested | `Task::run_until_blocked` steps one `StreamPoolSession` (`wcol/src/run_native/mod.rs`); every job test runs whole tasks |
+| 1. Schedule tasks, not operators | Implemented, tested | `Task::run_until_blocked` steps one `StreamPoolSession` (`wcol/src/run_native/task.rs`); every job test runs whole tasks |
 | 2. One runner, two executors | Implemented, tested | `run_native(exec, sources, Executor, budget, sink)`: `Executor::Single(Order)` (`single.rs`) and `Executor::Threads(Threads)` (`threads.rs`) drive the same `Task::run_until_blocked` through the `Host` trait; `executors()` in `wcol/tests/common/jobs.rs` |
 | 3. Run until blocked, one mutex | Implemented, tested | `threads.rs`: one `Mutex<State>`, a worker takes `Box<Task>` out of `State::tasks`; the park rule in `run_until_blocked`; `NativeError::Stalled` (`tests.rs`, `a_stalled_graph_fails_with_each_tasks_wait`). Fairness measured as idle and lock wait (stage 4); no reservation, affinity or slices |
 | 4. Edges move two buffers | Implemented, tested | `edge.rs` (`edge`, `Out::moves`, `In::moves`, `Item`); pool calls `output_take`, `output_give`, `input_give`, `input_take` (`wcol-exec/src/stream_pool/mod.rs`); `edge/tests.rs` |
@@ -151,7 +151,7 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
   (`wcol-aggregate/src/combine.rs`).
 - **The execution graph** (`wcol-plan/src/plan/execution_graph`):
   - tasks carry a `SlotId`;
-  - edges carry a transport (`InProcess`, `DoRpcWcs`, `DoFetchWcs`, `Colocated`, and
+  - edges carry a transport (`InProcess`, `DoRpcWcs`, `Colocated`, and
     `Thread` since stage 3) and a partition;
   - claiming scans carry `TaskWork { group, own_units }`.
   - In a hash graph, scans sit on worker slots, each reducer partition has its own slot, and
@@ -222,8 +222,8 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
 - **A stalled graph is an error, not a hang.** If every unfinished task is idle, the ready queue
   is empty, and no I/O or completion is outstanding, nothing can wake anything. The host fails
   the job with a typed `Stalled` error naming each task's wait reason. Both executors check this.
-- **`STEP_WORK` starts at Workers' 100** (`run_native::STEP_WORK`).
-- **Built** in `Task::run_until_blocked` (`wcol/src/run_native/mod.rs`) for both executors:
+- **`STEP_WORK` starts at Workers' 100** (`run_native/task.rs`, `STEP_WORK`).
+- **Built** in `Task::run_until_blocked` (`wcol/src/run_native/task.rs`) for both executors:
   the wait reasons are `Wait`, and the stall check is `NativeError::Stalled`, tested by
   `a_stalled_graph_fails_with_each_tasks_wait` and `run_native_fails_a_graph_missing_a_producer`.
 - **Fairness is measured, not assumed.** Bounded ports give backpressure, not fairness. A scan
@@ -405,7 +405,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   | Single-threaded (`Order`) | its two buffers, whose ownership moves between the ports and the edge's queues | Implemented, tested |
   | Threaded (`Threads`) | the same, through two bounded queues (`sync_channel`, `try_send` and `try_recv` only) | Implemented, tested |
   | Reducer server (`alone`) | each process keeps one of the two buffers; a scan's stream arrives over HTTP into the buffer the reducer's input port gave back | Implemented, tested |
-  | Durable Objects | a bounded stream, over RPC (`DoRpcWcs`) or fetch (`DoFetchWcs`), from the producer's output slot into the consumer's input slot | Implemented (Workers) |
+  | Durable Objects | a bounded stream over RPC (`DoRpcWcs`), from the producer's output slot into the consumer's input slot | Implemented (Workers) |
 
   The reducer server runs its one task on the threaded executor, which takes its edges' events
   on one more thread and counts the ends that may still wake the task.
@@ -535,10 +535,13 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
     completion is applied: the session steps no reducer while its spill op is pending
     (`StreamPoolSession::step_reduce`), and the reducer has one pending op at a time. A commit
     needs no I/O, and completes on the worker.
-  - Under a cgroup's memory limit each write, a sink's too, is followed by a read of a byte of
-    that cgroup's `memory.stat`, which makes Linux count at once the pages it has yet to write
-    to disk (`file_at::count_file_pages`). Its own count can be seconds late, and it killed fast
-    spills and exports that it had not slowed.
+  - Under a cgroup's memory limit each write to a file, a spill's or an export's, waits until the
+    disk has that file's pages if the disk is far behind (`file_at::keep_pace`): if pages it has
+    yet to take hold over an eighth of the limit. They count towards the limit and none can be
+    dropped before the disk has it, so beside a budget of three quarters of the limit they could
+    fill the rest, and Linux kills the process: v0.2.1 on Q32, within 512 MB and 1 GB, on a busy
+    disk. To read the count, from `memory.stat`, also makes Linux sum it at once. Linux slows a
+    fast writer by that sum, which can be seconds late.
   - A task's file is created by the first put that reaches an I/O thread, and has no name once
     it is open (`file_at::temp_file`): it goes when the task ends, and when the run fails or its
     process is killed. A task that never spills creates nothing.
@@ -559,7 +562,7 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   planned target. Which floor each kind declares is decided with stage 6.
 - **The host has one budget,** given or detected. Before opening any task, it sums each task's
   floor once, as the task's own sum gives it, with its session's own structures, a constant
-  and an amount a port (`run_native::floor`, `SESSION_BYTES`, `PORT_BYTES`):
+  and an amount a port (`run_native/floors.rs`: `floor`, `SESSION_BYTES`, `PORT_BYTES`):
   - a reducer: `reduce::task_bytes`, its buffers with its table at its opening size, its spill
     block and read buffer (`Reducer::floor_bytes`), 512 KiB at today's 256 KiB blocks, and its
     port slots; natively no part buffer (stage 5's `RunParts::Any`), which on R2 is 5 MiB a
@@ -818,7 +821,7 @@ row on the subsets, the worst spiller) is the case to measure first.
        (`Reducer::growth_bytes`). A target buys a table of a quarter of it and blocks of the
        rest, at most three tables' worth (`reduce::config::split`, `TABLE_PART`; step 5 of the
        partitioned spill, 2026-12-14). The program's spill target is lowered to that target,
-       and that program's floor is counted again (`run_native::reserve`). A share too small
+       and that program's floor is counted again (`run_native/floors.rs`, `reserve`). A share too small
        for the least target (64 KiB) gets the least target, deliberately: its growth past the
        share is granted only from what the pool has free, and a refused growth spills.
      - **A move is not in the share.** Its old buffer is held only from the `Grow` answer to the
@@ -1088,7 +1091,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
      and `End`.
    - One size per edge, from the port budgets.
 5. **A transport of its own.** When planning for the native host, the planner gives cross-slot
-   edges `EdgeTransport::Thread`, chosen by planner config as `DoFetchWcs` is. So "every edge uses
+   edges `EdgeTransport::Thread`, chosen by planner config. So "every edge uses
    its declared transport" stays checkable. Same-slot edges stay `InProcess`.
 6. **I/O on a small pool of I/O threads.**
    - A place is reserved before a request is taken. A full submission queue parks the task;

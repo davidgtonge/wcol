@@ -4,6 +4,7 @@ use std::fmt::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ring::{digest, hmac};
+use wcol_data::date::{civil_from_days, days_from_civil};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 /// The hash of an empty body, which every `GET` has.
@@ -84,22 +85,9 @@ pub fn amz_time(time: SystemTime) -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
         .as_secs();
-    let (year, month, day) = civil(seconds / 86_400);
+    let (year, month, day) = civil_from_days((seconds / 86_400) as i64);
     let (hour, minute, second) = (seconds / 3600 % 24, seconds / 60 % 60, seconds % 60);
     format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
-}
-
-/// The date `days` after 1 January 1970, by years that start in March, so that a leap day is
-/// the last of its year.
-fn civil(days: u64) -> (u64, u64, u64) {
-    let days = days + 719_468;
-    let (era, day) = (days / 146_097, days % 146_097);
-    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
-    let day = day - (365 * year + year / 4 - year / 100);
-    let month = (5 * day + 2) / 153;
-    let date = day - (153 * month + 2) / 5 + 1;
-    let month = if month < 10 { month + 3 } else { month - 9 };
-    (era * 400 + year + u64::from(month <= 2), month, date)
 }
 
 /// The seconds from 1 January 1970 to `time`, as AWS's answers write it: `2013-05-24T00:00:00Z`,
@@ -112,13 +100,8 @@ pub(crate) fn seconds_at(time: &str) -> Option<u64> {
     if !is_time || !time.ends_with('Z') {
         return None;
     }
-    // By years that start in March, as in [`civil`].
-    let (year, month) = match month > 2 {
-        true => (year, month - 3),
-        false => (year - 1, month + 9),
-    };
-    let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + day - 1;
-    Some((days - 719_468) * 86_400 + hour * 3600 + minute * 60 + second)
+    let days = days_from_civil(year as i64, month as i64, day as i64) as u64;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
 fn hmac_sha256(key: &[u8], text: &str) -> Vec<u8> {

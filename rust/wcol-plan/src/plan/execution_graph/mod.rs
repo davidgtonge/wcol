@@ -5,7 +5,8 @@
 use crate::plan::output_plan::{OutputFinalizer, OutputPlan};
 use crate::plan::physical_plan::{CrossSlot, PhysicalPlannerConfig};
 use crate::plan::query_dispatch::NodeProgram;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use crate::plan::refusal::refused;
+use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_exec::tasks::finalise::json::rows_json;
@@ -19,32 +20,40 @@ use wcol_exec::transport::ports::{MAX_STREAM_INPUT_PORTS, MAX_STREAM_OUTPUT_PORT
 /// a graph that needs more is refused.
 fn check_stream_pool_layout(inputs: u32, outputs: u32, role: &str) -> WcolResult<()> {
     if inputs as usize > MAX_STREAM_INPUT_PORTS {
-        return Err(WcolError::new(
-            ErrorClass::Refused,
-            format!("{role} needs {inputs} input streams; host limit is {MAX_STREAM_INPUT_PORTS}"),
-        ));
+        return Err(refused(format!(
+            "{role} needs {inputs} input streams; host limit is {MAX_STREAM_INPUT_PORTS}"
+        )));
     }
     if outputs as usize > MAX_STREAM_OUTPUT_PORTS {
-        return Err(WcolError::new(
-            ErrorClass::Refused,
-            format!(
-                "{role} needs {outputs} output streams; host limit is {MAX_STREAM_OUTPUT_PORTS}"
-            ),
-        ));
+        return Err(refused(format!(
+            "{role} needs {outputs} output streams; host limit is {MAX_STREAM_OUTPUT_PORTS}"
+        )));
     }
     Ok(())
 }
 
 /// One Wasm isolate / DO execution slot (not the same as a fused program).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SlotId(pub u32);
+pub enum SlotId {
+    /// A node's, by its number.
+    Node(u32),
+    /// The coordinator's own, for the tasks it hosts (final merge, row coordinator).
+    Coordinator,
+}
 
-/// Reserved slot for coordinator-hosted tasks (final merge, row coordinator).
-pub const COORDINATOR_SLOT: SlotId = SlotId(u32::MAX);
+impl SlotId {
+    /// Its number on the wire: a node's own, and `u32::MAX` for the coordinator's.
+    pub fn wire(self) -> u32 {
+        match self {
+            Self::Node(node) => node,
+            Self::Coordinator => u32::MAX,
+        }
+    }
+}
 
 /// Worker scan slots use `NodeId.0` today (one DO per planner node slot).
 pub fn worker_slot(node: wcol_exec::program::types::NodeId) -> SlotId {
-    SlotId(node.0)
+    SlotId::Node(node.0)
 }
 
 /// Where a graph's root (the finalizer) runs. A graph of at most one node stays colocated in
@@ -52,20 +61,18 @@ pub fn worker_slot(node: wcol_exec::program::types::NodeId) -> SlotId {
 /// never happens in the coordinator and the scan nodes keep their memory for scanning.
 fn root_slot(nodes: &[NodeProgram]) -> SlotId {
     if nodes.len() <= 1 {
-        return COORDINATOR_SLOT;
+        return SlotId::Coordinator;
     }
     let last = nodes.iter().map(|node| node.node.0).max().unwrap_or(0);
-    SlotId(last + 1)
+    SlotId::Node(last + 1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EdgeTransport {
-    /// Same `SlotId`: bounded in-process pipe between two GraphHost sessions.
+    /// Same `SlotId`: a bounded in-process pipe between the two tasks.
     InProcess,
     /// Different slots; Workers RPC native WCS stream (default).
     DoRpcWcs,
-    /// Different slots; HTTP `fetch` egress (planner config only).
-    DoFetchWcs,
     /// One worker fragment shares the coordinator isolate. No node Durable Object.
     Colocated,
     /// Different slots of the native host: the edge's two buffers move between threads.
@@ -77,9 +84,8 @@ impl EdgeTransport {
         match self {
             Self::InProcess => 0,
             Self::DoRpcWcs => 1,
-            Self::DoFetchWcs => 2,
-            Self::Colocated => 3,
-            Self::Thread => 4,
+            Self::Colocated => 2,
+            Self::Thread => 3,
         }
     }
 }
@@ -131,12 +137,34 @@ impl ExecutionTask {
     }
 }
 
-/// One scan's run-time work: the units planned for it, and the group (the object's source
-/// index) whose scans may take each other's units.
+/// One scan's run-time work: the units planned for it, and the group whose scans may take each
+/// other's units.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskWork {
-    pub group: u32,
+    pub group: WorkGroup,
     pub own_units: Vec<u32>,
+}
+
+/// The scans that may take each other's units: those reading one object, `source` among the
+/// job's, of one `set` of scans planned together, which number their units alike. A table's
+/// scans are set 0; each side of a join and each column group of a late read is a set of its
+/// own, as two of them may read one object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkGroup {
+    pub set: u16,
+    pub source: u16,
+}
+
+impl WorkGroup {
+    /// The scans of a table that read `source`.
+    pub fn of(source: u16) -> Self {
+        Self { set: 0, source }
+    }
+
+    /// The group's number on the wire and in a host's queues: its set above its source.
+    pub fn packed(self) -> u32 {
+        u32::from(self.set) << 16 | u32::from(self.source)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,12 +172,27 @@ pub struct ExecutionEdge {
     pub from: u32,
     pub to: u32,
     pub transport: EdgeTransport,
-    /// `u32::MAX` is the whole producer stream. Any other value is one hash partition.
-    pub partition: u32,
+    pub stream: EdgeStream,
 }
 
-/// The producer sends its whole stream. Hash edges name one partition.
-pub const WHOLE_STREAM: u32 = u32::MAX;
+/// What of its producer's output an edge carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeStream {
+    /// All of it.
+    Whole,
+    /// One hash partition of it.
+    Partition(u32),
+}
+
+impl EdgeStream {
+    /// Its number on the wire: the partition's, and `u32::MAX` for the whole stream.
+    pub fn wire(self) -> u32 {
+        match self {
+            Self::Whole => u32::MAX,
+            Self::Partition(partition) => partition,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootOutputKind {
@@ -207,10 +250,7 @@ pub fn attach_output_plan(
         ..
     } = exec
     else {
-        return Err(WcolError::new(
-            ErrorClass::Refused,
-            "a footer answer has no output plan",
-        ));
+        return Err(refused("a footer answer has no output plan"));
     };
     Ok(ExecutionPlan::Graph {
         tasks,
@@ -231,7 +271,7 @@ pub fn write_json_at_root(
     exec: &mut ExecutionPlan,
     columns: &[ResultColumn],
     row_cap: u32,
-) -> Result<(), String> {
+) -> WcolResult<()> {
     let ExecutionPlan::Graph {
         tasks,
         root_task_id,
@@ -245,14 +285,14 @@ pub fn write_json_at_root(
         .iter_mut()
         .find(|task| task.id == *root_task_id)
         .ok_or("json graph has no root task")?;
-    if root.slot != COORDINATOR_SLOT {
+    if root.slot != SlotId::Coordinator {
         return Ok(());
     }
     let TaskProgram::Finaliser(finaliser) = &mut root.program else {
         return Err("json root is not a finaliser".into());
     };
     if *root_output != RootOutputKind::Rows {
-        return Err(format!("a json root that writes {root_output:?}"));
+        return Err(format!("a json root that writes {root_output:?}").into());
     }
     finaliser.steps.push(CoordinatorStep::Json {
         columns: columns.to_vec(),
@@ -322,7 +362,6 @@ pub fn edge_transport(from: SlotId, to: SlotId, config: &PhysicalPlannerConfig) 
     }
     match config.cross_slot {
         CrossSlot::DoRpcWcs => EdgeTransport::DoRpcWcs,
-        CrossSlot::DoFetchWcs => EdgeTransport::DoFetchWcs,
         CrossSlot::Thread => EdgeTransport::Thread,
     }
 }
@@ -364,10 +403,13 @@ pub fn parquet_export_shard_task_ids(tasks: &[ExecutionTask], edges: &[Execution
 }
 
 mod builders;
+mod hash_graph;
+mod hash_layout;
 #[cfg(test)]
 mod tests;
 mod wire;
 
 pub use builders::row_root_program;
 pub(crate) use builders::*;
+pub(crate) use hash_graph::*;
 pub use wire::*;

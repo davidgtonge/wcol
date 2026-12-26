@@ -9,6 +9,7 @@ on one of them: 4 vCPUs and 16 GB, on x86-64 (`ubuntu-24.04`) or arm64 (`ubuntu-
 | `check` | `ci.yml` | every PR and push to main | x86-64 | a type error, a test, a Miniflare answer |
 | `speed-gate` | `ci.yml` | every PR and push to main | x86-64 | a counter or instruction count past its slack |
 | `answers` | `ci.yml` | every PR and push to main | x86-64, arm64 | a wrong answer, a refusal, a crash |
+| `low-memory` | `ci.yml` | every PR and push to main | x86-64, arm64 | a query or export killed at a memory limit, a wrong answer, a refusal |
 | `add-on`, `install` | `npm.yml` | PRs that change the npm package, a release's tag | x86-64, arm64, Windows; macOS for a tag | a value unlike the JSON's, a leak, an older CPU or C library |
 | `wheel` | `pypi.yml` | PRs that change the Python package, a release's tag | x86-64, arm64, Windows; macOS for a tag | an answer unlike DuckDB's, a leak, an older CPU or C library |
 | `full hits` | `bench.yml` | push to main, by hand (at any budget), PRs labelled `bench` | x86-64, arm64 | a wrong answer, a refusal, a crash; never speed |
@@ -71,12 +72,6 @@ THREADS=4 NODES=4 BUDGET_MIB=384 HINTS='{"hashReducers":4,"targetGroupBytes":655
   query's floors at four scans, and gives the reducers the speed gate's tables of 64 KiB
   (`targetGroupBytes`), with four of them. Then 20 queries spill, from 86 KB (Q10) to 50 MB
   (Q18) each, and every query runs.
-- **Exports under a memory limit.** The command converts 400 MB of CSV to Parquet, twice, in a
-  container limited to 96 MB. Linux kills a process that fills its limit with pages not yet on
-  disk, and slows it in time only if their count is fresh, which WCOL sees to
-  ([native-host.md](native-host.md#5-reads-claims-and-spill-io-ownership)). v0.2.0 was killed in 5
-  of 6 such exports on these runners. Reading the container's counters, as a tool that records its
-  memory does, also makes the count fresh, so nothing here reads them.
 - **Files at URLs and in S3.** `scripts/remote-answers.sh` starts a small server of files
   (`wcol-remote`'s example `serve_files`) and runs the 43 queries on the sample twice: at a URL
   with four threads, and as an object in S3 from a container limited to 128 MB, with one thread and
@@ -87,6 +82,28 @@ THREADS=4 NODES=4 BUDGET_MIB=384 HINTS='{"hashReducers":4,"targetGroupBytes":655
 - **What fails.** Any answer that differs, any refusal (every ClickBench query is supported), a
   failed run or a crash. Each configuration runs as a step of its own, after the last even when
   that fails, so one run shows them all.
+
+## `low-memory`
+
+The `wcol` command as it is released, in containers that Linux kills at their memory limit:
+
+- **Exports.** 400 MB of CSV to Parquet, twice, within 96 MB.
+- **ClickBench.** The 43 queries on the first 20 of the 100 files that ClickBench splits `hits`
+  into (20 million rows, 2.3 GB), each answer checked against live DuckDB
+  (`scripts/low-memory-answers.sh`). Once within 512 MB by WCOL's defaults, as a small machine runs
+  it: a worker for each CPU, and three quarters of the limit as its budget. Once within 96 MB on one
+  thread with a budget of 48 MB, the least that [benchmarks.md](benchmarks.md) says is enough.
+- **Why.** The other jobs' budgets make queries spill, but nothing limits what the process and its
+  files hold together. Pages written to a spill or an export count towards the limit until they are
+  on disk, and Linux can kill the process when they fill it
+  ([native-host.md](native-host.md#5-reads-claims-and-spill-io-ownership)). v0.2.0 was killed in 5
+  of 6 such exports on these runners.
+- **Nothing reads the containers' counters,** as a tool that records its memory would: that has
+  Linux count those pages at once, which can save a run that a user's would not survive.
+- **What it does not hold.** Speed: it prints each query's time, from the container's start, to
+  compare by eye. How much each query spills, and how often it splits, is the speed gate's. Nor the
+  kill of v0.2.1's Q32 within 512 MB, which a faster server with all of `hits` met every time and
+  these runners never did: not with a slower disk, nor on that server's Linux.
 
 ## `add-on` and `install`
 

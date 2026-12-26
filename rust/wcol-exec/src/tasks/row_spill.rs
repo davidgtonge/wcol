@@ -27,7 +27,7 @@ use wcol_data::wcs_frame::WCS_MAX_FRAME;
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress};
 
 use crate::kernels::sort::GatheredRows;
-use crate::tasks::reduce::{Next, Spill};
+use crate::transport::runs::{Next, Spill};
 use crate::transport::spill::{RunParts, SPILL_OP_RUN_READ};
 
 /// The parts a spill makes: a digit of the hash each.
@@ -168,15 +168,34 @@ pub(crate) enum Needs {
     RoomOrSpill(usize),
 }
 
-/// What a task that holds `held` bytes needs, `besides` of them not its rows, with room for
-/// `room`. Where its rows may spill, as `splits` says, what cannot must have room first: a
-/// spill needs its blocks and leaves the dictionaries.
-pub(crate) fn needs(held: usize, besides: usize, room: usize, splits: bool) -> Needs {
-    match splits {
-        _ if held <= room => Needs::Nothing,
-        true if besides <= room => Needs::RoomOrSpill(held),
-        true => Needs::Room(besides),
-        false => Needs::Room(held),
+/// What a task that keeps rows holds, and the room it has.
+#[derive(Clone, Copy)]
+pub(crate) struct Holding {
+    /// Every byte it holds.
+    pub held: usize,
+    /// Those of them that are not its rows.
+    pub besides: usize,
+    pub room: usize,
+    /// Whether its rows may spill.
+    pub splits: bool,
+}
+
+impl Holding {
+    /// What the task needs. Where its rows may spill, what cannot must have room first: a
+    /// spill needs its blocks and leaves the dictionaries.
+    pub(crate) fn needs(self) -> Needs {
+        let Self {
+            held,
+            besides,
+            room,
+            splits,
+        } = self;
+        match splits {
+            _ if held <= room => Needs::Nothing,
+            true if besides <= room => Needs::RoomOrSpill(held),
+            true => Needs::Room(besides),
+            false => Needs::Room(held),
+        }
     }
 }
 
@@ -305,7 +324,7 @@ impl State {
 
     /// The source of the rows coming now, and the parts any that spilled went to. Not while a
     /// run is being written.
-    fn into_source(self) -> Result<(Source, Option<Split>), String> {
+    fn into_source(self) -> WcolResult<(Source, Option<Split>)> {
         match self {
             Self::InMemory(source) => Ok((source, None)),
             Self::Spilled(source, split) => Ok((source, Some(split))),
@@ -351,7 +370,7 @@ impl RowSpill {
 
     /// Spill `held`, rows a scan sent, the last of those coming now to have come. Its task has
     /// room to gather and sort them.
-    pub(crate) fn start(&mut self, held: Vec<OwnedWcolBatch>) -> Result<(), String> {
+    pub(crate) fn start(&mut self, held: Vec<OwnedWcolBatch>) -> WcolResult<()> {
         let (source, split) = mem::take(&mut self.state).into_source()?;
         let digit = source.digit();
         let mut rows = GatheredRows::gather_scanned(held)?;
@@ -404,7 +423,7 @@ impl RowSpill {
 
     /// The rows coming now have all come, and some spilled: spill `held`, the rest, or with none
     /// left go on ([`Self::next_part`]).
-    pub(crate) fn spill_rest(&mut self, held: Vec<OwnedWcolBatch>) -> Result<(), String> {
+    pub(crate) fn spill_rest(&mut self, held: Vec<OwnedWcolBatch>) -> WcolResult<()> {
         match held.is_empty() {
             true => self.next_part().map(|_| ()),
             false => self.start(held),
@@ -413,7 +432,7 @@ impl RowSpill {
 
     /// The task is done with the rows coming now, or they are all on disk: their next side comes
     /// next, or after their last the next part, if one is left, its first side first.
-    pub(crate) fn next_part(&mut self) -> Result<bool, String> {
+    pub(crate) fn next_part(&mut self) -> WcolResult<bool> {
         if self.side + 1 < self.keys.len() {
             self.side += 1;
             return Ok(true);
@@ -454,7 +473,7 @@ impl RowSpill {
     pub(crate) fn complete(&mut self, ok: bool) -> WcolResult<()> {
         match self.host.complete(ok)? {
             Next::Continue | Next::Host => Ok(()),
-            Next::Done => self.ran().map_err(WcolError::from),
+            Next::Done => self.ran(),
             Next::Failed | Next::Refused => Err(WcolError::new(
                 ErrorClass::Retryable,
                 "the host failed an operation on a run of rows",
@@ -463,7 +482,7 @@ impl RowSpill {
     }
 
     /// Its write, seal or read is done.
-    fn ran(&mut self) -> Result<(), String> {
+    fn ran(&mut self) -> WcolResult<()> {
         self.state = match mem::take(&mut self.state) {
             // Sealed: no byte was left to write.
             State::Writing(source, split, writing) if writing.block.is_empty() => {

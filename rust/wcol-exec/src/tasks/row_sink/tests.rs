@@ -1,5 +1,5 @@
 use super::*;
-use wcol_data::catalog::Logical;
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_parquet::ParquetSinkColumn;
 
 /// A sink holding one Parquet file of ten rows in row groups of four.
@@ -7,7 +7,7 @@ fn ended_file() -> RowSink {
     let column = ParquetSinkColumn {
         name: "v".into(),
         optional: false,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
         field_id: None,
@@ -70,7 +70,7 @@ fn a_row_no_frame_holds_keeps_its_class() {
 
 #[test]
 fn a_partition_column_wcol_cannot_split_on_is_refused() {
-    let column = |name: &str, physical: i32| ParquetSinkColumn {
+    let column = |name: &str, physical: PhysicalType| ParquetSinkColumn {
         name: name.into(),
         optional: false,
         physical,
@@ -79,7 +79,10 @@ fn a_partition_column_wcol_cannot_split_on_is_refused() {
         field_id: None,
     };
     // `p` is a DOUBLE, `v` an INT64.
-    let columns = vec![column("p", 5), column("v", 2)];
+    let columns = vec![
+        column("p", PhysicalType::Double),
+        column("v", PhysicalType::Int64),
+    ];
     let file =
         PartitionedParquetEncode::open(columns, &[0, 1], &[0], config(ExportFormat::plain(4)))
             .unwrap();
@@ -97,6 +100,48 @@ fn a_partition_column_wcol_cannot_split_on_is_refused() {
     assert_eq!(error.class(), wcol_data::error::ErrorClass::Refused);
 }
 
+/// The Parquet writer's failures reach the task with the class the writer gave them, from
+/// opening the sink and from its rows: a codec it does not write is refused, and a NULL where a
+/// table requires a value is the rows' fault.
+#[test]
+fn a_parquet_sink_keeps_the_writers_class() {
+    use crate::tasks::finalise::coordinator::ExportColumn;
+    use wcol_data::error::ErrorClass;
+    use wcol_parquet::codec::Codec;
+    let send = |codec| RowSend::Parquet {
+        format: ExportFormat {
+            codec,
+            ..ExportFormat::plain(4)
+        },
+        columns: vec![ExportColumn {
+            name: "n".into(),
+            optional: false,
+            physical: PhysicalType::Int64,
+            type_length: 0,
+            logical: Logical::None,
+            field_id: Some(1),
+        }],
+        partition_columns: Vec::new(),
+    };
+    let Err(error) = RowSink::open(&send(Codec::Gzip), &[0], &[], 1024) else {
+        panic!("the writer has no gzip");
+    };
+    assert_eq!(
+        (error.class(), error.as_str()),
+        (ErrorClass::Refused, "the writer has no Gzip")
+    );
+
+    let mut sink = RowSink::open(&send(Codec::Snappy), &[0], &[], 1024).unwrap();
+    let mut batch = OwnedWcolBatch::empty();
+    batch.push_i64_column(0, vec![0], vec![0]);
+    batch.set_row_count(1).unwrap();
+    let error = sink.push(batch).unwrap_err();
+    assert_eq!(
+        (error.class(), error.as_str()),
+        (ErrorClass::BadInput, "null in required column n")
+    );
+}
+
 /// A hash split sends each selected row to the partition its key hashes to, every row of a key
 /// to one partition, and drops the rows the selection drops.
 #[test]
@@ -106,7 +151,7 @@ fn a_hash_split_sends_each_key_to_one_partition() {
     let catalog = vec![CatalogColumn {
         name: "k".into(),
         kind: ColumnKind::Number,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
         max_def: 1,

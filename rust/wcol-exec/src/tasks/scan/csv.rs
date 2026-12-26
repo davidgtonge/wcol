@@ -18,9 +18,10 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{WcolBatch, WcolColumn};
 
+use super::claims::{more, Claims, More};
 use super::program::csv::{batch_bytes, CsvInput, Dialect, Split, ROW_BYTES, WINDOW_BYTES};
 use super::program::ScanProgram;
-use super::source::{more, Claims, Lent, More, Next};
+use super::source::{Lent, Next};
 use crate::program::types::CLAIM_TICKETS;
 use lines::{find_rows, Malformed, Spans, QUOTE};
 use values::{Kind, Mistyped, Values};
@@ -186,7 +187,7 @@ impl CsvScan {
     pub fn lent<'s, 'v>(
         &'s self,
         views: &'v mut Vec<WcolColumn<'s>>,
-    ) -> Result<Option<Lent<'v>>, String> {
+    ) -> WcolResult<Option<Lent<'v>>> {
         let batch = &self.batch;
         let (Some(window), rows @ 1..) = (self.windows.front(), batch.rows) else {
             return Ok(None);
@@ -325,31 +326,31 @@ impl CsvScan {
         Ok(())
     }
 
-    pub fn answer_claim(&mut self, ticket: u32, bytes: &[u8]) -> Result<(), String> {
+    pub fn answer_claim(&mut self, ticket: u32, bytes: &[u8]) -> WcolResult<()> {
         let claims = (self.claims.as_mut()).ok_or("a claim answer without claims")?;
         self.ready.extend(claims.answer(ticket, bytes)?);
         Ok(())
     }
 
-    pub fn room(&mut self, ticket: u32) -> Result<&mut [u8], String> {
+    pub fn room(&mut self, ticket: u32) -> WcolResult<&mut [u8]> {
         let window = self.window(ticket)?;
         let room = window.landed..window.len;
         let buffer = window.buffer.as_mut().ok_or("CSV: a lent buffer")?;
         Ok(&mut buffer[room])
     }
 
-    pub fn lend(&mut self, ticket: u32) -> Result<Box<[u8]>, String> {
+    pub fn lend(&mut self, ticket: u32) -> WcolResult<Box<[u8]>> {
         let buffer = self.window(ticket)?.buffer.take();
         Ok(buffer.ok_or("CSV: a buffer lent already")?)
     }
 
-    pub fn give_back(&mut self, ticket: u32, buf: Box<[u8]>, len: usize) -> Result<(), String> {
+    pub fn give_back(&mut self, ticket: u32, buf: Box<[u8]>, len: usize) -> WcolResult<()> {
         self.window(ticket)?.buffer = Some(buf);
         self.landed(ticket, len)
     }
 
     /// The host read the next `len` bytes of `ticket`. The file's last row may lack its newline.
-    pub fn landed(&mut self, ticket: u32, len: usize) -> Result<(), String> {
+    pub fn landed(&mut self, ticket: u32, len: usize) -> WcolResult<()> {
         let window = self.window(ticket)?;
         window.landed += len;
         if window.last && window.landed == window.len {
@@ -363,17 +364,21 @@ impl CsvScan {
         Ok(())
     }
 
-    pub fn cancel_read(&mut self, ticket: u32) -> Result<(), String> {
+    pub fn cancel_read(&mut self, ticket: u32) -> WcolResult<()> {
         match (&mut self.claims, CLAIM_TICKETS.contains(&ticket)) {
             (Some(claims), true) => claims.cancel(ticket),
-            _ => Err("the host gave up on a read".into()),
+            // As a Parquet scan classes a read its host failed ([`super::source`]).
+            _ => Err(WcolError::new(
+                ErrorClass::Retryable,
+                "the host gave up on a read",
+            )),
         }
     }
 
-    fn window(&mut self, ticket: u32) -> Result<&mut Window, String> {
+    fn window(&mut self, ticket: u32) -> WcolResult<&mut Window> {
         (self.windows.iter_mut())
             .find(|window| window.ticket == ticket && !window.has_landed())
-            .ok_or_else(|| format!("unknown read ticket {ticket}"))
+            .ok_or_else(|| format!("unknown read ticket {ticket}").into())
     }
 }
 
@@ -382,15 +387,15 @@ impl Window {
         self.landed == self.len
     }
 
-    fn bytes(&self) -> Result<&[u8], String> {
+    fn bytes(&self) -> WcolResult<&[u8]> {
         Ok(self.buffer.as_deref().ok_or("CSV: a lent buffer")?)
     }
 
-    fn unparsed(&self) -> Result<&[u8], String> {
+    fn unparsed(&self) -> WcolResult<&[u8]> {
         Ok(&self.bytes()?[self.parsed..self.len])
     }
 
-    fn unparsed_mut(&mut self) -> Result<&mut [u8], String> {
+    fn unparsed_mut(&mut self) -> WcolResult<&mut [u8]> {
         let buffer = self.buffer.as_mut().ok_or("CSV: a lent buffer")?;
         Ok(&mut buffer[self.parsed..self.len])
     }

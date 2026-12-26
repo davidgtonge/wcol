@@ -125,10 +125,9 @@ impl Columns<'_, '_> {
         };
         let (pattern, flags) = regex_options(pattern, &options.replace('g', ""))?;
         let pattern = format!("{flags}{pattern}");
-        Replace::new(&pattern, replacement, matches).map_err(|_| {
-            PlanError::Unsupported(
-                "a REGEXP_REPLACE pattern or rewrite the scan cannot run as RE2 does",
-            )
+        Replace::new(&pattern, replacement, matches).map_err(|why| {
+            let refused = "a REGEXP_REPLACE pattern or rewrite the scan cannot run as RE2 does";
+            PlanError::UnsupportedFor(refused, why.into())
         })?;
         let replacement = replacement.to_string();
         self.map_text(

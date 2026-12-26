@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 
 use crate::kernels::sort::cmp_sort_presence;
 use crate::program::types::{SortKey, SortTarget};
+use wcol_data::error::WcolResult;
 use wcol_data::{Entry, OwnedWcolBatch, WcolBatch, WcolColumn};
 use wcol_predicate::Literal;
 
@@ -21,19 +22,20 @@ impl RangePartitionPlan {
         keys: Vec<SortKey>,
         partitions: u32,
         splits: Vec<Vec<Option<Literal>>>,
-    ) -> Result<Self, String> {
+    ) -> WcolResult<Self> {
         if keys.is_empty() {
-            return Err("range partition requires sort keys".to_string());
+            return Err("range partition requires sort keys".into());
         }
         if partitions < 2 {
-            return Err("range partition requires at least two partitions".to_string());
+            return Err("range partition requires at least two partitions".into());
         }
         let expected = (partitions - 1) as usize;
         if splits.len() != expected {
             return Err(format!(
                 "range partition expected {expected} split keys, got {}",
                 splits.len()
-            ));
+            )
+            .into());
         }
         for (index, split) in splits.iter().enumerate() {
             if split.len() != keys.len() {
@@ -41,13 +43,14 @@ impl RangePartitionPlan {
                     "range partition split {index} has {} components, sort keys {}",
                     split.len(),
                     keys.len()
-                ));
+                )
+                .into());
             }
         }
         for index in 1..splits.len() {
             let (left, right) = (&splits[index - 1], &splits[index]);
             if compare_composite(&keys, left, right, Option::as_ref) != Ordering::Less {
-                return Err("range partition splits are not strictly increasing".to_string());
+                return Err("range partition splits are not strictly increasing".into());
             }
         }
         Ok(Self {
@@ -63,7 +66,7 @@ impl RangePartitionPlan {
 pub fn split_owned_batch(
     plan: &RangePartitionPlan,
     batch: &OwnedWcolBatch,
-) -> Result<Vec<OwnedWcolBatch>, String> {
+) -> WcolResult<Vec<OwnedWcolBatch>> {
     let mut staging = vec![Vec::new(); plan.partitions as usize];
     if batch.row_count() > 0 {
         let mut columns = Vec::new();
@@ -82,7 +85,7 @@ pub fn split_owned_batch(
 pub fn split_rows(
     batch: &OwnedWcolBatch,
     parts: Vec<Vec<usize>>,
-) -> Result<Vec<OwnedWcolBatch>, String> {
+) -> WcolResult<Vec<OwnedWcolBatch>> {
     if parts.iter().all(Vec::is_empty) {
         return Ok(parts.iter().map(|_| OwnedWcolBatch::empty()).collect());
     }
@@ -101,19 +104,16 @@ pub fn split_rows(
 }
 
 /// Each sort key's column in `view`, in key order.
-fn key_columns<'v>(
-    view: &WcolBatch<'v>,
-    keys: &[SortKey],
-) -> Result<Vec<&'v WcolColumn<'v>>, String> {
+fn key_columns<'v>(view: &WcolBatch<'v>, keys: &[SortKey]) -> WcolResult<Vec<&'v WcolColumn<'v>>> {
     keys.iter()
         .map(|key| {
             let SortTarget::Column(column) = key.target else {
-                return Err("range partition sort keys must be scan columns".to_string());
+                return Err("range partition sort keys must be scan columns".into());
             };
             view.columns
                 .iter()
                 .find(|col| col.column() == column)
-                .ok_or_else(|| format!("range partition column {column} was not decoded"))
+                .ok_or_else(|| format!("range partition column {column} was not decoded").into())
         })
         .collect()
 }
@@ -123,7 +123,7 @@ fn partition_for_row(
     keys: &[&WcolColumn<'_>],
     row: usize,
     plan: &RangePartitionPlan,
-) -> Result<usize, String> {
+) -> Result<usize, &'static str> {
     for (index, split) in plan.splits.iter().enumerate() {
         if cmp_row_split(keys, row, &plan.keys, split)? == Ordering::Less {
             return Ok(index);
@@ -138,19 +138,15 @@ fn cmp_row_split(
     row: usize,
     keys: &[SortKey],
     split: &[Option<Literal>],
-) -> Result<Ordering, String> {
+) -> Result<Ordering, &'static str> {
     for ((column, key), bound) in columns.iter().zip(keys).zip(split) {
         let value = column.entry(row)?;
-        let ordering = cmp_sort_presence(
-            value.is_some(),
-            bound.is_some(),
-            key.nulls_first,
-            key.descending,
-            || match (value, bound) {
+        let ordering = cmp_sort_presence(value.is_some(), bound.is_some(), key.order, || {
+            match (value, bound) {
                 (Some(value), Some(bound)) => cmp_literal(value, bound),
                 _ => Ordering::Equal,
-            },
-        );
+            }
+        });
         if ordering != Ordering::Equal {
             return Ok(ordering);
         }
@@ -180,16 +176,12 @@ pub fn compare_composite<T>(
     for (index, key) in keys.iter().enumerate() {
         let left = left.get(index).and_then(&value);
         let right = right.get(index).and_then(&value);
-        let ordering = cmp_sort_presence(
-            left.is_some(),
-            right.is_some(),
-            key.nulls_first,
-            key.descending,
-            || match (left, right) {
+        let ordering = cmp_sort_presence(left.is_some(), right.is_some(), key.order, || {
+            match (left, right) {
                 (Some(left), Some(right)) => left.cmp_value(right),
                 _ => Ordering::Equal,
-            },
-        );
+            }
+        });
         if ordering != Ordering::Equal {
             return ordering;
         }
@@ -200,14 +192,16 @@ pub fn compare_composite<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::types::{SortKey, SortTarget};
+    use crate::program::types::{KeyOrder, SortKey, SortTarget};
     use wcol_data::IntValues;
 
     fn key(descending: bool, nulls_first: bool) -> SortKey {
         SortKey {
             target: SortTarget::Column(0),
-            descending,
-            nulls_first,
+            order: KeyOrder {
+                descending,
+                nulls_first,
+            },
         }
     }
 
@@ -257,14 +251,14 @@ mod tests {
             vec![vec![Some(Literal::Int(1))]],
         )
         .unwrap_err();
-        assert!(err.contains("components"));
+        assert!(err.as_str().contains("components"));
         let err = RangePartitionPlan::new(
             vec![key(false, false)],
             3,
             vec![vec![Some(Literal::Int(5))], vec![Some(Literal::Int(5))]],
         )
         .unwrap_err();
-        assert!(err.contains("strictly increasing"));
+        assert!(err.as_str().contains("strictly increasing"));
     }
 }
 

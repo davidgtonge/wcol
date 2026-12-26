@@ -1,6 +1,7 @@
 use super::*;
 use crate::kernels::filter::BatchFilter;
-use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use crate::program::types::KeyOrder;
+use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
 
 /// Rows of an id (column 0), a first key (1) and a second key (2), NULL where `None`.
 fn batch(ids: &[i64], first: &[Option<i64>], second: &[Option<i64>]) -> OwnedWcolBatch {
@@ -25,7 +26,7 @@ fn catalog() -> Vec<CatalogColumn> {
         .map(|name| CatalogColumn {
             name: (*name).into(),
             kind: ColumnKind::Number,
-            physical: 2,
+            physical: PhysicalType::Int64,
             type_length: 0,
             logical: wcol_data::catalog::Logical::None,
             max_def: 1,
@@ -38,8 +39,10 @@ fn catalog() -> Vec<CatalogColumn> {
 fn key(column: u32, descending: bool, nulls_first: bool) -> RowSortKey {
     RowSortKey {
         column,
-        descending,
-        nulls_first,
+        order: KeyOrder {
+            descending,
+            nulls_first,
+        },
     }
 }
 

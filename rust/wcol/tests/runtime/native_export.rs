@@ -12,17 +12,21 @@ use std::process::{Command, Output};
 
 use duckdb::duckdb_answers;
 use jobs::{
-    fixture_path, json_rows, same_answer, staged_answer, table_answer, thread_counts, FileRun,
+    fixture_path, hits_subset_path, json_rows, same_answer, staged_answer, table_answer,
+    thread_counts, FileRun,
 };
-use wcol::export::{parquet_job, run_export, Exported, Options, Target, Unfinished, Written};
+use wcol::export::{
+    parquet_job, run_export, Exported, Options, Progress, Target, Unfinished, Written,
+};
 use wcol::native_job::{footer, plan, table_file, NativeTable};
 use wcol::run_native::{Executor, Order, Source, Threads};
-use wcol_data::catalog::{Logical, TimeUnit};
-use wcol_data::error::WcolResult;
+use wcol_data::catalog::{Logical, PhysicalType, TimeUnit};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_parquet::footer::Leaf;
 use wcol_parquet::footer_plan::Chunk;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::PlannerHints;
-use wcol_plan::plan::job_plan::PlanRequest;
+use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
 use wcol_plan::plan::TableFile;
 
 const RANGES: &str = "ranges/duckdb_ranges.parquet";
@@ -75,7 +79,30 @@ fn files(path: &Path) -> Vec<PathBuf> {
     entries.flat_map(|entry| files(&entry)).collect()
 }
 
-/// Export `sql` over the file `source`, as table `t`, by at most three scans.
+/// The request to export `sql` over the file `source`, as table `t`, by at most three scans.
+fn export_request(
+    source: &Path,
+    file: &File,
+    sql: &str,
+    target: &Target,
+    options: &Options,
+    budget: u64,
+) -> WcolResult<PlanRequest> {
+    let hints = PlannerHints::native(Some(budget));
+    let job = parquet_job(&[NativeTable::one("t")], sql, target, options, hints);
+    Ok(PlanRequest {
+        max_nodes: 3,
+        batch_rows: 1024,
+        job,
+        files: vec![table_file(source, file)?],
+        iceberg: Vec::new(),
+        append: None,
+        min_bytes_per_node: None,
+        hash_reducers: None,
+    })
+}
+
+/// Export `sql` over the file `source` ([`export_request`]).
 fn export(
     source: &Path,
     sql: &str,
@@ -85,20 +112,9 @@ fn export(
     budget: u64,
 ) -> WcolResult<Exported> {
     let file = File::open(source).unwrap();
-    let hints = PlannerHints::native(Some(budget));
-    let job = parquet_job(&[NativeTable::one("t")], sql, &target, options, hints);
-    let request = PlanRequest {
-        max_nodes: 3,
-        batch_rows: 1024,
-        job,
-        files: vec![table_file(source, &file)?],
-        iceberg: Vec::new(),
-        append: None,
-        min_bytes_per_node: None,
-        hash_reducers: None,
-    };
+    let request = export_request(source, &file, sql, &target, options, budget)?;
     let job = plan(&request)?;
-    let to = Unfinished::begin(target)?;
+    let to = Unfinished::begin(target, &Progress::default())?;
     let sources = [Source::File(&file)];
     run_export(&sources, &request, &job, executor, Some(budget), to)
 }
@@ -323,7 +339,7 @@ fn a_csv_file_converts_to_parquet() {
         let leaves = &footer(&File::open(&path).unwrap()).unwrap().leaves;
         let types: Vec<_> = leaves
             .iter()
-            .map(|leaf| (leaf.physical, leaf.logical))
+            .map(|leaf| (leaf.physical.code(), leaf.logical))
             .collect();
         let timestamp = Logical::Timestamp {
             unit: TimeUnit::Micros,
@@ -476,10 +492,10 @@ fn a_name_taken_is_refused() {
     assert_eq!(folder.names(), ["empty", "source.parquet"]);
 }
 
-/// A name taken while the export runs keeps what took it.
-#[test]
-fn a_name_taken_meanwhile_is_kept() {
-    let folder = Folder::new("raced");
+/// Export to `out.parquet` in a new folder `name`, `meanwhile` done once the export has begun:
+/// the folder, and why the export failed.
+fn export_after(name: &str, meanwhile: impl FnOnce(&Path, &Progress)) -> (Folder, WcolError) {
+    let folder = Folder::new(name);
     let path = folder.join("out.parquet");
     let source = File::open(fixture_path(RANGES)).unwrap();
     let target = Target::File(path.clone());
@@ -498,12 +514,41 @@ fn a_name_taken_meanwhile_is_kept() {
         hash_reducers: None,
     };
     let job = plan(&request).unwrap();
-    let to = Unfinished::begin(target).unwrap();
-    fs::write(&path, "another's").unwrap();
+    let progress = Progress::default();
+    let to = Unfinished::begin(target, &progress).unwrap();
+    meanwhile(&path, &progress);
     let sources = [Source::File(&source)];
-    run_export(&sources, &request, &job, threads(), None, to).unwrap_err();
-    assert_eq!(fs::read(&path).unwrap(), b"another's");
+    let why = run_export(&sources, &request, &job, threads(), None, to).unwrap_err();
+    (folder, why)
+}
+
+/// A name taken while the export runs keeps what took it.
+#[test]
+fn a_name_taken_meanwhile_is_kept() {
+    let taken = |path: &Path, _: &Progress| fs::write(path, "another's").unwrap();
+    let (folder, _) = export_after("raced", taken);
+    assert_eq!(fs::read(folder.join("out.parquet")).unwrap(), b"another's");
     assert_eq!(folder.names(), ["out.parquet"]);
+}
+
+/// A thread that ends the process removes an unfinished export's folder, which on Windows takes
+/// a while: the export gets no name meanwhile, and no other begins.
+#[test]
+fn an_export_gets_no_name_once_the_process_is_ending() {
+    let ending = WcolError::new(ErrorClass::Retryable, "the process is ending");
+    let hidden = |_: &Path, progress: &Progress| {
+        let folder = progress.end().expect("the hidden folder");
+        assert!(folder.is_dir());
+    };
+    let (folder, why) = export_after("ending", hidden);
+    assert_eq!(why, ending);
+    assert!(folder.names().is_empty());
+
+    let progress = Progress::default();
+    assert_eq!(progress.end(), None);
+    let begun = Unfinished::begin(Target::File(folder.join("out.parquet")), &progress);
+    assert_eq!(begun.err(), Some(ending));
+    assert!(folder.names().is_empty());
 }
 
 /// An export that fails as it runs leaves nothing: here, pages of the source are not what they
@@ -632,6 +677,40 @@ fn a_stopped_command_leaves_nothing() {
     }
 }
 
+/// So does one stopped as its tasks make files, which they no longer can: it says nothing of
+/// that, and the signal is still its end.
+#[cfg(unix)]
+#[test]
+fn a_command_stopped_as_it_makes_files_says_nothing() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+    let folder = Folder::new("stopped-making-files");
+    let source = folder.join("source.parquet");
+    fs::write(&source, many_rows()).unwrap();
+    // 4096 folders, each made as its rows come.
+    let sql = "SELECT a, a - a % 1024 AS p FROM t";
+    let args = [source.to_str().unwrap(), sql, "--table", "t"];
+    let args = [&args[..], &["--output", "out", "--partition-by", "p"]].concat();
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let mut child = wcol(&args);
+        child.current_dir(&folder.0).stderr(Stdio::piped());
+        let mut child = child.spawn().unwrap();
+        let makes_files = || match &folder.names()[..] {
+            [hidden, _source] => !names(&folder.join(hidden)).is_empty(),
+            _ => false,
+        };
+        while !makes_files() {
+            assert!(child.try_wait().unwrap().is_none(), "it ended too soon");
+        }
+        // SAFETY: the child is not waited for yet, so its id is its own.
+        unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+        let ended = child.wait_with_output().unwrap();
+        assert_eq!(said(&ended), ("", ""));
+        assert_eq!(ended.status.signal(), Some(signal), "{}", ended.status);
+        assert_eq!(folder.names(), ["source.parquet"]);
+    }
+}
+
 /// So does its time limit.
 #[test]
 fn a_command_out_of_time_leaves_nothing() {
@@ -691,7 +770,7 @@ fn many_rows() -> Vec<u8> {
     let column = ParquetSinkColumn {
         name: "a".into(),
         optional: false,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: wcol_data::catalog::Logical::None,
         field_id: None,
@@ -717,4 +796,278 @@ fn many_rows() -> Vec<u8> {
     encode.finish_file().unwrap();
     encode.take_output(&mut file);
     file
+}
+
+/// A file says what each of its columns means as the JSON answer prints it, of a column the
+/// query computes as of one a file holds: a DATE is an INT32 of days, a TIMESTAMP an INT64 in
+/// its unit, an instant or not. Read back, the file has the answer's rows. Rows as they come,
+/// sorted, cut short, windowed, joined and of a step's table are typed as groups are.
+#[test]
+fn a_computed_column_is_exported_as_it_prints() {
+    const INT64: (i32, Logical) = (2, Logical::None);
+    const DATE: (i32, Logical) = (1, Logical::Date);
+    let timestamp = |unit, utc| (2, Logical::Timestamp { unit, utc });
+    let millis = timestamp(TimeUnit::Millis, false);
+    let micros = timestamp(TimeUnit::Micros, false);
+    let instant = timestamp(TimeUnit::Micros, true);
+    let cases: &[(&str, &[(i32, Logical)])] = &[
+        ("SELECT i, CAST(ts_ms AS DATE) AS x FROM t", &[INT64, DATE]),
+        (
+            "SELECT i, DATE_TRUNC('month', ts_ms) AS x FROM t",
+            &[INT64, millis],
+        ),
+        (
+            "SELECT i, CAST(ts AS DATE) AS x, DATE_TRUNC('day', ts) AS y, \
+             DATE_TRUNC('hour', tz) AS z, d, ts_ms FROM t",
+            &[INT64, DATE, micros, instant, DATE, millis],
+        ),
+        (
+            "SELECT i, DATE '2000-01-02' AS x, COALESCE(d, DATE '2000-01-01') AS y, \
+             NULLIF(d, DATE '1969-12-25') AS z, GREATEST(d, DATE '1975-01-01') AS g FROM t",
+            &[INT64, DATE, DATE, DATE, DATE],
+        ),
+        // Sorted by workers, and by one root that keeps the first rows: none is read late, as
+        // a late read computes no column.
+        (
+            "SELECT CAST(ts AS DATE) AS x, i FROM t ORDER BY 1, 2",
+            &[DATE, INT64],
+        ),
+        (
+            "SELECT i, DATE_TRUNC('month', ts) AS x FROM t ORDER BY i LIMIT 5",
+            &[INT64, micros],
+        ),
+        (
+            "SELECT i AS a, CAST(ts AS DATE) AS x FROM t ORDER BY ts DESC, i LIMIT 3",
+            &[INT64, DATE],
+        ),
+        // Windows: an aggregate's, and a value another row has.
+        (
+            "SELECT i, MAX(CAST(ts_ms AS DATE)) OVER (PARTITION BY bo) AS x, \
+             LAG(DATE_TRUNC('hour', tz)) OVER (ORDER BY i) AS y, MIN(d) OVER () AS z FROM t",
+            &[INT64, DATE, instant, DATE],
+        ),
+        // Groups, which were typed so before.
+        (
+            "SELECT CAST(ts AS DATE) AS x, MIN(DATE_TRUNC('month', ts_ms)) AS low, \
+             MAX(CAST(ts_ms AS DATE)) AS top, COUNT(*) AS c FROM t GROUP BY 1",
+            &[DATE, millis, DATE, INT64],
+        ),
+        (
+            "SELECT a.i, CAST(b.ts AS DATE) AS x, DATE_TRUNC('hour', a.tz) AS y FROM t AS a \
+             JOIN t AS b ON a.i = b.i",
+            &[INT64, DATE, instant],
+        ),
+        // A step's table holds a computed DATE as the last graph reads one.
+        (
+            "WITH g AS (SELECT i, CAST(ts AS DATE) AS x, DATE_TRUNC('month', ts_ms) AS y FROM t) \
+             SELECT i, x, y FROM g",
+            &[INT64, DATE, millis],
+        ),
+        (
+            "SELECT i, CAST(ts AS DATE) AS x FROM t UNION ALL SELECT i, d AS x FROM t",
+            &[INT64, DATE],
+        ),
+    ];
+    let folder = Folder::new("computed");
+    let source = fixture_path(TYPES);
+    for (sql, types) in cases {
+        for executor in [Executor::Single(Order::Tiers), threads()] {
+            let run = FileRun {
+                table: "t",
+                types: &[],
+                batch_rows: 1024,
+                nodes: 3,
+                executor,
+                budget: Some(BUDGET),
+                hash_reducers: None,
+            };
+            let answer =
+                table_answer(&source, sql, &run).unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let file = folder.join("one.parquet");
+            let many = folder.join("many");
+            for (target, path) in [
+                (Target::File(file.clone()), &file),
+                (Target::Folder(many.clone()), &many),
+            ] {
+                export(&source, sql, target, &Options::default(), executor, BUDGET)
+                    .unwrap_or_else(|err| panic!("{sql}: {err}"));
+                for written in files(path) {
+                    let leaves = &footer(&File::open(written).unwrap()).unwrap().leaves;
+                    let stored: Vec<_> = leaves
+                        .iter()
+                        .map(|leaf| (leaf.physical.code(), leaf.logical))
+                        .collect();
+                    assert_eq!(stored, *types, "{sql}");
+                }
+                let mut rows = read_back(path, "SELECT * FROM t");
+                rows.sort();
+                assert_eq!(rows, json_rows(&answer, true), "{sql}, on {executor:?}");
+            }
+            fs::remove_file(&file).unwrap();
+            fs::remove_dir_all(&many).unwrap();
+        }
+    }
+}
+
+/// The name and type of each column of the one file at `path`.
+fn file_columns(path: &Path) -> Vec<(String, i32, Logical)> {
+    let leaves = &footer(&File::open(path).unwrap()).unwrap().leaves;
+    let column = |leaf: &Leaf| (leaf.name.clone(), leaf.physical.code(), leaf.logical);
+    leaves.iter().map(column).collect()
+}
+
+/// A few wide rows read late, by the row ids of the first, go to a file whose columns are the
+/// query's result columns, each under its name and a column named twice written twice, typed as
+/// the file of a query read in one pass types them.
+#[test]
+fn rows_read_late_are_exported_as_the_querys_columns() {
+    const LIST: &str = "URL AS u, EventDate AS day, * FROM t WHERE URL LIKE '%google%'";
+    let late = format!("SELECT {LIST} ORDER BY EventTime, WatchID LIMIT 10");
+    let folder = Folder::new("late");
+    let source = hits_subset_path();
+    let (file, whole) = (folder.join("late.parquet"), folder.join("whole.parquet"));
+    let options = Options::default();
+    let planned = |sql: &str| {
+        let target = Target::File(file.clone());
+        let opened = File::open(&source).unwrap();
+        plan(&export_request(&source, &opened, sql, &target, &options, BUDGET).unwrap()).unwrap()
+    };
+    // The late read's pick is a step that prints row ids; one pass has no step.
+    let JobPlan::StepParquet { columns, .. } = planned(&late) else {
+        panic!("{late} is read late");
+    };
+    assert_eq!(columns[0].name, "__row_id");
+    let one_pass = format!("SELECT {LIST}");
+    assert!(matches!(planned(&one_pass), JobPlan::Parquet { .. }));
+
+    let executor = Executor::Single(Order::Tiers);
+    export(
+        &source,
+        &late,
+        Target::File(file.clone()),
+        &options,
+        executor,
+        BUDGET,
+    )
+    .unwrap();
+    export(
+        &source,
+        &one_pass,
+        Target::File(whole.clone()),
+        &options,
+        executor,
+        BUDGET,
+    )
+    .unwrap();
+    let written = file_columns(&file);
+    let table = file_columns(&source);
+    let names: Vec<&str> = written.iter().map(|(name, ..)| name.as_str()).collect();
+    let expected = ["u", "day"].into_iter();
+    let expected: Vec<&str> = expected
+        .chain(table.iter().map(|(name, ..)| name.as_str()))
+        .collect();
+    assert_eq!(names, expected);
+    assert_eq!(written, file_columns(&whole));
+    // A computed column is never read late: one root types it, as it prints.
+    let computed = format!("SELECT EventTime + 1 AS next, {LIST} ORDER BY EventTime LIMIT 10");
+    assert!(matches!(planned(&computed), JobPlan::Parquet { .. }));
+
+    let run = FileRun {
+        table: "t",
+        types: &[],
+        batch_rows: 1024,
+        nodes: 3,
+        executor,
+        budget: Some(BUDGET),
+        hash_reducers: None,
+    };
+    let answer = table_answer(&source, &late, &run).unwrap();
+    assert_eq!(
+        read_back(&file, "SELECT * FROM t"),
+        json_rows(&answer, false)
+    );
+}
+
+/// A file cannot say what a DECIMAL, a TIME, a UUID or a TIMESTAMP in seconds is, so a query
+/// whose answer prints one is refused before it writes anything, computed or not.
+#[test]
+fn a_column_a_file_cannot_type_is_refused() {
+    let folder = Folder::new("untyped");
+    let source = fixture_path(TYPES);
+    for select in [
+        "i, dec4 + 1 AS x",
+        "i, dec4 AS x",
+        "i, t AS x",
+        "i, uuid AS x",
+        // A DATE's months begin at midnights, which WCOL counts in seconds.
+        "i, DATE_TRUNC('month', d) AS x",
+        "i, MAX(DATE_TRUNC('month', d)) OVER (PARTITION BY bo) AS x",
+        "bo, MIN(dec4 * 2) AS x",
+        "DATE_TRUNC('month', d) AS x, COUNT(*) AS c",
+    ] {
+        let grouped = match select.starts_with("i,") {
+            true => "",
+            false => " GROUP BY 1",
+        };
+        let sql = format!("SELECT {select} FROM t{grouped}");
+        let target = Target::File(folder.join("x.parquet"));
+        let err = export(
+            &source,
+            &sql,
+            target,
+            &Options::default(),
+            threads(),
+            BUDGET,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.class(), err.to_string().as_str()),
+            (
+                ErrorClass::Refused,
+                "cannot export x: WCOL writes Parquet's DATE and TIMESTAMP and no other logical type"
+            ),
+            "{sql}"
+        );
+        assert!(folder.names().is_empty(), "{sql}");
+    }
+}
+
+/// A TIMESTAMP is any INT64 of its unit, and one far enough ahead is a day past the INT32 of
+/// a Parquet DATE: the rows are valid and no file holds their DATE, so the export is refused,
+/// not a bug of the engine's.
+#[test]
+fn a_date_past_what_a_file_holds_is_refused() {
+    use wcol_data::OwnedWcolBatch;
+    use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
+    let column = ParquetSinkColumn {
+        name: "ts".into(),
+        optional: false,
+        physical: PhysicalType::Int64,
+        type_length: 0,
+        logical: Logical::Timestamp {
+            unit: TimeUnit::Millis,
+            utc: false,
+        },
+        field_id: None,
+    };
+    let mut encode =
+        ParquetEncode::open_typed(vec![column], ParquetEncodeConfig::default()).unwrap();
+    let mut batch = OwnedWcolBatch::empty();
+    batch.push_i64_column(0, vec![0, 1 << 60], vec![1, 1]);
+    batch.set_row_count(2).unwrap();
+    encode.push_rows(&batch).unwrap();
+    encode.finish_file().unwrap();
+    let mut file = Vec::new();
+    encode.take_output(&mut file);
+    let folder = Folder::new("far-date");
+    let source = folder.join("far.parquet");
+    fs::write(&source, file).unwrap();
+    for executor in [Executor::Single(Order::Tiers), threads()] {
+        let target = Target::File(folder.join("x.parquet"));
+        let sql = "SELECT CAST(ts AS DATE) AS x FROM t";
+        let err = export(&source, sql, target, &Options::default(), executor, BUDGET).unwrap_err();
+        assert_eq!(err.class(), ErrorClass::Refused, "{err}");
+        let past = "value 13343998895 does not fit INT32";
+        assert!(err.to_string().ends_with(past), "{err}");
+    }
 }

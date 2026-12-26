@@ -6,12 +6,13 @@
 //! them under these names ([`wcol_exec::tasks::finalise::json`]). Nothing here orders, windows
 //! or merges anything: a row root's steps name the windows it computes.
 
-use crate::plan::column_types::logical;
+use crate::plan::column_types::{logical, print};
 use crate::plan::logical::Limit;
 use crate::plan::physical_plan::{Merge, Shape, Sink, WcolPhysicalPlan};
+use crate::plan::refusal::refused;
 use crate::plan::sql_parser::{OutputItem, OutputSource};
-use wcol_data::catalog::{CatalogColumn, Logical, TimeUnit};
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType, TimeUnit};
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::types::{AggKind, Apply, GroupValue, Operand, Window, WindowFunction};
@@ -23,7 +24,7 @@ use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn, Exp
 pub fn result_columns(
     plan: &WcolPhysicalPlan,
     output: &[OutputItem],
-) -> Result<Vec<ResultColumn>, String> {
+) -> WcolResult<Vec<ResultColumn>> {
     let keys = match plan {
         WcolPhysicalPlan::Footer { .. } => 0,
         WcolPhysicalPlan::Scans(plan) => match &plan.shape {
@@ -54,7 +55,7 @@ pub fn result_columns(
 }
 
 /// A row query's result columns: each `SELECT` item prints the scan column it names.
-pub fn row_result_columns(output: &[OutputItem]) -> Result<Vec<ResultColumn>, String> {
+pub fn row_result_columns(output: &[OutputItem]) -> WcolResult<Vec<ResultColumn>> {
     output
         .iter()
         .map(|item| match item.source {
@@ -68,8 +69,9 @@ pub fn row_result_columns(output: &[OutputItem]) -> Result<Vec<ResultColumn>, St
         .collect()
 }
 
-fn misfit(item: &OutputItem) -> String {
-    format!("result column {} does not fit the plan", item.name)
+/// The planner's own mistake: a query's shape and its `SELECT` list are planned together.
+fn misfit(item: &OutputItem) -> WcolError {
+    format!("result column {} does not fit the plan", item.name).into()
 }
 
 /// A sort, when `sort` orders anything, then a limit, when there is one.
@@ -147,7 +149,9 @@ pub fn row_file(
 }
 
 /// The Parquet column of each of a row query's result columns `results`, in order and under its
-/// name: a scanned or computed one as `catalog` types it, a window's as its function makes it.
+/// name: a scanned or computed one stored as `catalog` says, a window's as its function makes
+/// it, and each meaning what it prints as. The catalog types a computed column as the integer
+/// the scan holds, so only its result column says it is a DATE or a TIMESTAMP.
 pub fn row_export(
     catalog: &[CatalogColumn],
     windows: &[Window],
@@ -158,12 +162,30 @@ pub fn row_export(
             Some(window) => window_export(window, catalog)?,
             None => export_column(result.column, catalog)?,
         };
+        // A scanned column that prints as its file types it keeps that type whole: a text's
+        // annotation, a DECIMAL's precision.
+        let (physical, logical) = match print(column.logical) == result.print {
+            true => (column.physical, column.logical),
+            false => printed(result.print, column.physical),
+        };
         Ok(ExportColumn {
             name: result.name.clone(),
+            physical,
+            logical,
             ..column
         })
     });
     columns.collect()
+}
+
+/// How a file stores and types values that print as `print`, held as `physical`: a DATE is an
+/// INT32, whatever integer held its days.
+fn printed(print: Print, physical: PhysicalType) -> (PhysicalType, Logical) {
+    let physical = match print {
+        Print::Date => PhysicalType::Int32,
+        _ => physical,
+    };
+    (physical, logical(print, physical))
 }
 
 /// The Parquet column of `window`, which [`row_export`] names: a rank or count is INT64, a
@@ -171,12 +193,11 @@ pub fn row_export(
 /// is NULL. One that takes a column's values is typed as it, a plain number's as its SUM is,
 /// and NULL where it takes none.
 fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<ExportColumn> {
-    use wcol_parquet::physical_type::{is_float, DOUBLE, FLOAT, INT32, INT64};
     if let Some(column) = window.function.picks() {
         let column = export_column(column, catalog)?;
         let physical = match column.physical {
-            INT32 if column.logical != Logical::Date => INT64,
-            FLOAT => DOUBLE,
+            PhysicalType::Int32 if column.logical != Logical::Date => PhysicalType::Int64,
+            PhysicalType::Float => PhysicalType::Double,
             physical => physical,
         };
         return Ok(ExportColumn {
@@ -185,18 +206,20 @@ fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<Expor
             ..column
         });
     }
-    let float = |column: u32| (catalog.get(column as usize)).is_none_or(|c| is_float(c.physical));
+    let float = |column: u32| {
+        (catalog.get(column as usize)).is_none_or(|c| PhysicalType::is_float(c.physical))
+    };
     let (physical, optional) = match window.function {
         WindowFunction::Aggregate {
             kind: AggKind::Sum,
             column: Some(column),
             ..
-        } if !float(column) => (INT64, true),
+        } if !float(column) => (PhysicalType::Int64, true),
         WindowFunction::Aggregate {
             kind: AggKind::Sum | AggKind::Avg,
             ..
-        } => (DOUBLE, true),
-        _ => (INT64, false),
+        } => (PhysicalType::Double, true),
+        _ => (PhysicalType::Int64, false),
     };
     Ok(ExportColumn {
         name: String::new(),
@@ -211,7 +234,7 @@ fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<Expor
 /// The finalizer's steps for an aggregate: the truth HAVING keeps its groups by, when a count
 /// does not bound them; its sort, with sort targets moved onto the finalized row columns; and
 /// its limit.
-pub fn finalize_steps(merge: &Merge) -> Result<Vec<CoordinatorStep>, String> {
+pub fn finalize_steps(merge: &Merge) -> WcolResult<Vec<CoordinatorStep>> {
     let group_by = &merge.aggregate.group_by;
     let keys = group_by.len() as u32;
     let values = keys + merge.aggregate.aggregates.len() as u32;
@@ -236,7 +259,7 @@ pub fn finalize_steps(merge: &Merge) -> Result<Vec<CoordinatorStep>, String> {
                 ..key.clone()
             })
         })
-        .collect::<Result<Vec<_>, String>>()?;
+        .collect::<WcolResult<Vec<_>>>()?;
     Ok(keep
         .into_iter()
         .chain(order_steps(sort, merge.limit))
@@ -263,16 +286,14 @@ pub fn export_steps(
             .get(column as usize)
             .ok_or_else(|| format!("column {column} is not in the catalog"))
     };
-    use wcol_parquet::physical_type;
-    use wcol_parquet::physical_type::{DOUBLE, FLOAT, INT32, INT64};
-    let float = physical_type::is_float;
+    let float = PhysicalType::is_float;
     let mut export = Vec::with_capacity(columns.len());
     for result in columns {
         let index = result.column as usize;
         let (physical, type_length, optional) = if index < group_by.len() {
             let source = leaf(group_by[index])?;
             if float(source.physical) {
-                (DOUBLE, 0, true)
+                (PhysicalType::Double, 0, true)
             } else {
                 (source.physical, source.type_length, true)
             }
@@ -296,12 +317,12 @@ pub fn export_steps(
                     name: result.name.clone(),
                     optional: true,
                     physical: if floats(value, merge, catalog) {
-                        DOUBLE
+                        PhysicalType::Double
                     } else {
-                        INT64
+                        PhysicalType::Int64
                     },
                     type_length: 0,
-                    logical: logical(result.print, INT64),
+                    logical: logical(result.print, PhysicalType::Int64),
                     field_id: None,
                 });
                 continue;
@@ -311,30 +332,31 @@ pub fn export_steps(
                 AggKind::CountStar
                 | AggKind::Count
                 | AggKind::CountDistinct
-                | AggKind::ApproxDistinct => (INT64, 0, false),
-                AggKind::Avg | AggKind::VarPop | AggKind::VarSamp => (DOUBLE, 0, true),
+                | AggKind::ApproxDistinct => (PhysicalType::Int64, 0, false),
+                AggKind::Avg | AggKind::VarPop | AggKind::VarSamp => {
+                    (PhysicalType::Double, 0, true)
+                }
                 AggKind::Sum | AggKind::Min | AggKind::Max => {
                     let column = agg.column.ok_or("aggregate has no column")?;
                     let source = leaf(column)?;
                     match source.physical {
-                        FLOAT | DOUBLE => (DOUBLE, 0, true),
-                        INT32 | INT64 => (INT64, 0, true),
-                        _ if agg.kind == AggKind::Sum => (INT64, 0, true),
+                        PhysicalType::Float | PhysicalType::Double => {
+                            (PhysicalType::Double, 0, true)
+                        }
+                        PhysicalType::Int32 | PhysicalType::Int64 => (PhysicalType::Int64, 0, true),
+                        _ if agg.kind == AggKind::Sum => (PhysicalType::Int64, 0, true),
                         physical => (physical, source.type_length, true),
                     }
                 }
             }
         };
-        let physical = match result.print == Print::Date {
-            true => INT32,
-            false => physical,
-        };
+        let (physical, logical) = printed(result.print, physical);
         export.push(ExportColumn {
             name: result.name.clone(),
             optional,
             physical,
             type_length,
-            logical: logical(result.print, physical),
+            logical,
             field_id: None,
         });
     }
@@ -354,7 +376,7 @@ fn floats(operand: Operand, merge: &Merge, catalog: &[CatalogColumn]) -> bool {
     let aggregate = &merge.aggregate;
     let float = |column: Option<u32>| {
         let column = column.and_then(|column| catalog.get(column as usize));
-        column.is_some_and(|column| wcol_parquet::physical_type::is_float(column.physical))
+        column.is_some_and(|column| PhysicalType::is_float(column.physical))
     };
     match operand {
         Operand::Key(at) => float(aggregate.group_by.get(at as usize).copied()),
@@ -377,14 +399,6 @@ fn floats(operand: Operand, merge: &Merge, catalog: &[CatalogColumn]) -> bool {
         Operand::Int(_) => false,
         Operand::Float(_) => true,
     }
-}
-
-/// The Parquet columns of catalog columns `ids`, in order, under their catalog names.
-pub(crate) fn export_columns_of(
-    ids: &[u32],
-    catalog: &[CatalogColumn],
-) -> WcolResult<Vec<ExportColumn>> {
-    ids.iter().map(|&id| export_column(id, catalog)).collect()
 }
 
 /// The Parquet column of catalog column `id`, under its catalog name.
@@ -417,24 +431,24 @@ pub(crate) fn check_exported(items: &[OutputItem]) -> WcolResult<()> {
             "cannot export {}: WCOL writes Parquet's DATE and TIMESTAMP and no other logical type",
             item.name
         );
-        Err(WcolError::new(ErrorClass::Refused, message))
+        Err(refused(message))
     })
 }
 
 /// `batch` as the WCS1 row frames a root task sends, ended.
-pub fn row_frames(batch: OwnedWcolBatch) -> Result<Vec<u8>, String> {
+pub fn row_frames(batch: OwnedWcolBatch) -> WcolResult<Vec<u8>> {
     let mut egress = RowBatchWcsEgress::new();
-    egress.push_batch(batch).map_err(|err| err.to_string())?;
-    egress.push_end().map_err(|err| err.to_string())?;
-    egress.drain_to_vec().map_err(|err| err.to_string())
+    egress.push_batch(batch)?;
+    egress.push_end()?;
+    egress.drain_to_vec()
 }
 
 /// The selected values of I64 column `column` in WCS1 row frames, which must end, in frame
 /// order.
-pub fn i64_column_values(wcs: &[u8], column: u32) -> Result<Vec<i64>, String> {
+pub fn i64_column_values(wcs: &[u8], column: u32) -> WcolResult<Vec<i64>> {
     let mut ingress = RowBatchWcsIngress::new();
-    ingress.feed(wcs).map_err(|err| err.to_string())?;
-    ingress.finish_feed().map_err(|err| err.to_string())?;
+    ingress.feed(wcs)?;
+    ingress.finish_feed()?;
     let mut values = Vec::new();
     for batch in ingress.take_batches() {
         let mut storage = Vec::new();
@@ -442,7 +456,7 @@ pub fn i64_column_values(wcs: &[u8], column: u32) -> Result<Vec<i64>, String> {
         let Some(WcolColumn::I64 { values: ids, .. }) =
             view.columns.iter().find(|c| c.column() == column)
         else {
-            return Err(format!("row frames have no integer column {column}"));
+            return Err(format!("row frames have no integer column {column}").into());
         };
         let mask = batch.effective_selection_mask();
         values.extend(
@@ -453,3 +467,6 @@ pub fn i64_column_values(wcs: &[u8], column: u32) -> Result<Vec<i64>, String> {
     }
     Ok(values)
 }
+
+#[cfg(test)]
+mod tests;

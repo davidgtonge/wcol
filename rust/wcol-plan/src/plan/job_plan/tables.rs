@@ -1,0 +1,133 @@
+//! The tables a job reads: its files in the tables' order, each column read as the job types it.
+
+#[cfg(feature = "csv")]
+use crate::plan::csv::CsvFile;
+use crate::plan::iceberg_table::IcebergTable;
+use crate::plan::job::{JobRequest, TableLocation};
+use crate::plan::refusal::bad_input;
+#[cfg(feature = "csv")]
+use crate::plan::refusal::refused;
+use crate::plan::subquery::Sources;
+use crate::plan::table_files::TableFile;
+use std::sync::Arc;
+use wcol_data::catalog::Logical;
+use wcol_data::catalog::PhysicalType;
+use wcol_data::error::WcolResult;
+#[cfg(feature = "csv")]
+use wcol_exec::tasks::scan::csv::values::Kind;
+use wcol_parquet::footer_plan::Leaf;
+use wcol_parquet::Plan;
+
+/// Planner ids of a table's `objects`, in its order. One object keeps the table's name.
+fn object_ids(table: &str, objects: usize) -> Vec<String> {
+    match objects {
+        1 => vec![table.to_string()],
+        n => (0..n).map(|index| format!("{table}#{index}")).collect(),
+    }
+}
+
+/// The tables of `request`, their objects `files` in the tables' order, each table's columns
+/// read as it types them, before any table step's. An Iceberg table's objects are the data files
+/// of its own of `iceberg`, which are in the tables' order too.
+pub(super) fn job_tables(
+    request: &JobRequest,
+    files: &[TableFile],
+    iceberg: &[IcebergTable],
+) -> WcolResult<Sources> {
+    let mut sources = Sources::default();
+    let (mut rest, mut iceberg) = (files, iceberg.iter());
+    let mut take = |files: usize| {
+        let (own, after) = rest
+            .split_at_checked(files)
+            .ok_or("fewer files than the job has source objects")?;
+        rest = after;
+        WcolResult::Ok(own)
+    };
+    for source in request.sources() {
+        let table = &source.table;
+        let read: Vec<_> = match &source.location {
+            TableLocation::Objects(objects) => {
+                let own = take(objects.len())?;
+                #[cfg(feature = "csv")]
+                if own.len() > 1 && own.iter().any(|file| matches!(file, TableFile::Csv(_))) {
+                    return Err(refused(format!(
+                        "table {table} has several files: a table of CSV has one"
+                    )));
+                }
+                (own.iter().map(|file| typed_file(file, &source.types)))
+                    .collect::<WcolResult<_>>()?
+            }
+            TableLocation::Iceberg(_) => {
+                let iceberg = iceberg
+                    .next()
+                    .ok_or("an Iceberg table without its metadata")?;
+                if iceberg.file_count() == 0 {
+                    sources.add_empty(table, iceberg.without_rows());
+                    continue;
+                }
+                iceberg.data_files(take(iceberg.file_count())?)?
+            }
+        };
+        let ids = object_ids(table, read.len());
+        sources.add_own(table, ids.into_iter().zip(read).collect());
+    }
+    if !rest.is_empty() || iceberg.next().is_some() {
+        return Err("more files or Iceberg tables than the job has".into());
+    }
+    Ok(sources)
+}
+
+/// `file` with each column `types` names read as its type.
+fn typed_file(file: &TableFile, types: &[(String, Logical)]) -> WcolResult<TableFile> {
+    Ok(match file {
+        TableFile::Parquet(footer) => TableFile::Parquet(typed_footer(footer, types)?),
+        #[cfg(feature = "csv")]
+        TableFile::Csv(csv) => TableFile::Csv(typed_csv(csv, types)?),
+    })
+}
+
+/// `footer` with each column `types` names read as its type: a DATE of an INT32, a TIMESTAMP
+/// of an INT64, each of a column the file declares a plain integer.
+fn typed_footer(footer: &Arc<Plan>, types: &[(String, Logical)]) -> WcolResult<Arc<Plan>> {
+    if types.is_empty() {
+        return Ok(Arc::clone(footer));
+    }
+    let mut typed = Plan::clone(footer);
+    for (name, logical) in types {
+        let leaf = leaf_to_type(&mut typed.leaves, name)?;
+        let physical = match logical {
+            Logical::Date => Some(PhysicalType::Int32),
+            Logical::Timestamp { .. } => Some(PhysicalType::Int64),
+            _ => None,
+        };
+        if Some(leaf.physical) != physical
+            || !matches!(leaf.logical, Logical::None | Logical::Integer { .. })
+        {
+            let message = format!("{name} is not a plain integer to read as {logical}");
+            return Err(bad_input(message));
+        }
+        leaf.logical = *logical;
+    }
+    Ok(Arc::new(typed))
+}
+
+/// `csv` with each column `types` names read as text, whatever its samples hold.
+#[cfg(feature = "csv")]
+fn typed_csv(csv: &Arc<CsvFile>, types: &[(String, Logical)]) -> WcolResult<Arc<CsvFile>> {
+    let mut typed = Arc::clone(csv);
+    for (name, logical) in types {
+        let leaf = leaf_to_type(&mut Arc::make_mut(&mut typed).leaves, name)?;
+        if *logical != Logical::String {
+            let message = format!("{name} of a CSV file can be typed VARCHAR alone");
+            return Err(refused(message));
+        }
+        (leaf.physical, leaf.logical) = Kind::Text.types();
+    }
+    Ok(typed)
+}
+
+/// The column of `leaves` that a source's `types` call `name`.
+fn leaf_to_type<'a>(leaves: &'a mut [Leaf], name: &str) -> WcolResult<&'a mut Leaf> {
+    let unknown = || bad_input(format!("no column {name} to type"));
+    (leaves.iter_mut().find(|leaf| leaf.name == name)).ok_or_else(unknown)
+}

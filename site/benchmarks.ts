@@ -1,9 +1,9 @@
-/** The Benchmarks page: WCOL against DuckDB in CI, and all three engines on one machine as memory and cores change. */
+/** The Benchmarks page: ClickBench's published results, WCOL against DuckDB in CI, and all three engines on one machine as memory and cores change. */
 
 import { type Axis, finishedPanel, heatPanel, heatScale, legend, linePanel, lookOf, type Measure, ratioChart, type Row, rowsPanel, type Scale, secondsText, startupPanel } from "./charts.ts";
 import { contents, type Entry } from "./contents.ts";
 import { GITHUB, MAIN, snippet } from "./pages.ts";
-import { type Answer, type BenchRow, type BenchRun, bestScored, type Cell, cellAt, CORES, costliest, daysOf, dayText, distinct, type Engine, ENGINES, fasterOn, type Grid, listed, meanRatio, memoryName, middleStartup, NAME, scoresAt, threadsName, timesAsFast, totalSeconds } from "./results.ts";
+import { type Answer, type BenchRow, type BenchRun, bestScored, type Cell, cellAt, CORES, costliest, daysOf, dayText, distinct, type Engine, ENGINES, fasterOn, type Grid, listed, meanRatio, memoryName, middleStartup, NAME, type Published, scoresAt, threadsName, timesAsFast, totalSeconds } from "./results.ts";
 
 /** The runner and its method are on a branch of their own, in draft pull request #75. */
 const METHOD = `${GITHUB}/blob/ff5251f5/docs/matrix.md`;
@@ -56,7 +56,7 @@ const configurations = (cells: readonly Cell[]) =>
     .map((threads) => `${threadsName(threads)} with ${listed(distinct(cells.filter((cell) => cell.threads === threads).map((cell) => cell.memoryMib)).map(memoryName))}`)
     .join("; ");
 
-export function benchmarks({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, { machine, cells }: Grid): string {
+export function benchmarks({ x86, arm }: { readonly x86: BenchRun; readonly arm: BenchRun }, { machine, cells }: Grid, published: readonly Published[]): string {
   const meanText = (rows: readonly BenchRow[]) => `${meanRatio(rows).toFixed(2)}×`;
   const runLink = (run: string, text: string) => `<a href="${GITHUB}/actions/runs/${run}">${text}</a>`;
   const commitLink = (commit: string) => `<a href="${GITHUB}/commit/${commit}">${commit}</a>`;
@@ -142,11 +142,14 @@ export function benchmarks({ x86, arm }: { readonly x86: BenchRun; readonly arm:
       ["Cores", "Memory", ...ENGINES.map((engine) => NAME[engine])],
       wcol.map(({ threads, memoryMib }) => [threadsName(threads), memoryName(memoryMib), ...ENGINES.map((engine) => text(at(engine, threads, memoryMib)))]),
     );
-  const coldRows = wcol.map(({ threads, memoryMib }): Row => ({
-    threads,
-    memoryMib,
-    items: ENGINES.map((engine) => at(engine, threads, memoryMib)).map((cell) => ({ engine: cell.engine, look: lookOf(cell), text: totalText(cell, cell.coldSeconds), value: cell.coldSeconds })),
-  }));
+  /** A chart's row for a configuration. */
+  const rowOf = ({ threads, memoryMib }: Cell, items: Row["items"]): Row => ({ name: `${threadsName(threads)}, ${memoryName(memoryMib)}`, group: threads, items });
+  const coldRows = wcol.map((cell) =>
+    rowOf(
+      cell,
+      ENGINES.map((engine) => at(engine, cell.threads, cell.memoryMib)).map((one) => ({ engine: one.engine, look: lookOf(one), text: totalText(one, one.coldSeconds), value: one.coldSeconds })),
+    ),
+  );
   const scoredFirst = bestScored(cells, "wcol", "with startup").length;
   const clickhouseBest = bestScored(cells, "clickhouse", "without startup");
   const coldTotals = cells.flatMap((cell) => cell.coldSeconds ?? []);
@@ -170,14 +173,15 @@ export function benchmarks({ x86, arm }: { readonly x86: BenchRun; readonly arm:
   const timesText = (times: number) => `${times.toFixed(2)}×`;
   const timesScale: Scale = { range: [0.45, 4.2], ticks: [0.5, 1, 2, 4], tick: (value) => `${value}×`, turn: { at: 1, below: "WCOL slower", above: "WCOL faster" } };
   const timesPanels = TRIES.map(({ title, of }) => {
-    const rows = wcol.map((cell): Row => ({
-      threads: cell.threads,
-      memoryMib: cell.memoryMib,
-      items: OTHERS.map((engine) => {
-        const { times, queries } = against(cell, engine, of);
-        return { engine, look: queries === cell.answers.length ? "solid" : "hollow", text: timesText(times), value: times };
-      }),
-    }));
+    const rows = wcol.map((cell) =>
+      rowOf(
+        cell,
+        OTHERS.map((engine) => {
+          const { times, queries } = against(cell, engine, of);
+          return { engine, look: queries === cell.answers.length ? "solid" : "hollow", text: timesText(times), value: times };
+        }),
+      ),
+    );
     return rowsPanel(title, rows, timesScale);
   });
   const timesTable = table(
@@ -195,6 +199,26 @@ export function benchmarks({ x86, arm }: { readonly x86: BenchRun; readonly arm:
   /** ClickHouse is the faster one from this limit up, and at none below it. */
   const clickhouseFrom = Math.min(...clickhouseTimes.filter(({ times }) => times < 0.995).map(({ memoryMib }) => memoryMib));
   if (Math.min(...duckdbTimes) < 1 || clickhouseTimes.some(({ memoryMib, times }) => memoryMib >= clickhouseFrom && times >= 0.995)) throw new Error("the text beside the times-faster chart is no longer true");
+
+  const publishedOn = [...new Set(published.map(({ machine }) => machine))].map((name) => published.filter((one) => one.machine === name));
+  const [smallest, largest] = [publishedOn[0]![0]!, publishedOn.at(-1)![0]!];
+  const publishedPanels = (["hot", "cold"] as const).map((metric) =>
+    rowsPanel(
+      metric === "hot" ? "Hot" : "Cold",
+      // "-48xl" would not fit; the table has the full names.
+      publishedOn.map((row) => ({ name: `${memoryName(row[0]!.memoryMib)}, ${row[0]!.machine.replace("-48xl", "")}`, group: 0, items: row.map((one) => ({ engine: one.against, look: "solid", text: timesText(one[metric]), value: one[metric] })) })),
+      timesScale,
+    ),
+  );
+  const publishedTable = table(
+    ["Machine", "vCPUs", "Memory", ...OTHERS.flatMap((engine) => [`${NAME[engine]}, hot`, `${NAME[engine]}, cold`])],
+    publishedOn.map((row) => [row[0]!.machine, `${row[0]!.vcpus}`, memoryName(row[0]!.memoryMib), ...row.flatMap(({ hot, cold }) => [timesText(hot), timesText(cold)])]),
+  );
+  const overDuckdb = published.filter((one) => one.against === "duckdb").flatMap(({ hot, cold }) => [hot, cold]);
+  const overClickhouse = published.filter((one) => one.against === "clickhouse");
+  /** ClickHouse is the faster one, hot, from this much memory up, and at none below it. */
+  const publishedFrom = Math.min(...overClickhouse.filter(({ hot }) => hot < 1).map(({ memoryMib }) => memoryMib));
+  if (overClickhouse.some(({ memoryMib, hot, cold }) => cold <= 1 || hot < 1 !== memoryMib >= publishedFrom)) throw new Error("the text beside ClickBench's published results is no longer true");
 
   const heat = ENGINES.map((engine) => atCores.filter((cell) => cell.engine === engine));
   const heatLimits = heat[0]!.map((cell) => cell.memoryMib);
@@ -236,6 +260,24 @@ export function benchmarks({ x86, arm }: { readonly x86: BenchRun; readonly arm:
   });
 
   const sections: readonly Section[] = [
+    {
+      id: "clickbench",
+      title: "ClickBench's published results",
+      body: `<p><a href="https://benchmark.clickhouse.com/">ClickBench</a> publishes its own results for WCOL. It ran WCOL on ${publishedOn.length} machines, from ${smallest.vcpus} vCPUs with ${memoryName(smallest.memoryMib)} of memory to ${largest.vcpus} with ${memoryName(largest.memoryMib)}, and WCOL answered all 43 queries on each. Here it is against DuckDB and ClickHouse reading the same Parquet file.</p>
+<figure>
+${legend(OTHERS, (engine) => `Against ${NAME[engine]}`)}
+<div class="panels">
+${publishedPanels.join("\n")}
+</div>
+<figcaption>How many times faster than the other engine WCOL is, on ClickBench's machines, the smallest first. It is the geometric mean over the queries, with 10 ms added to each time, as ClickBench does. Hot is the faster of a query's second and third tries. Cold is its first try and the time to start the engine.</figcaption>
+</figure>
+<p>WCOL was ${Math.min(...overDuckdb).toFixed(1)} to ${Math.max(...overDuckdb).toFixed(1)} times faster than DuckDB, hot and cold, on every machine. Cold, it was ${Math.min(...overClickhouse.map(({ cold }) => cold)).toFixed(1)} to ${Math.max(...overClickhouse.map(({ cold }) => cold)).toFixed(1)} times faster than ClickHouse. Hot, ClickHouse was up to ${(1 / Math.min(...overClickhouse.map(({ hot }) => hot))).toFixed(1)} times faster than WCOL with ${memoryName(publishedFrom)} or more, and a little slower with less.</p>
+<details>
+<summary>The numbers in a table</summary>
+${publishedTable}
+<p>Worked out from <a href="https://github.com/ClickHouse/ClickBench/tree/${smallest.commit}">ClickBench's results</a>, where WCOL's and ClickHouse's are of ${dayText(smallest.wcolDate)} and DuckDB's of ${dayText(smallest.againstDate)}.</p>
+</details>`,
+    },
     {
       id: "duckdb",
       title: "Against DuckDB 2.0.1",
@@ -448,7 +490,7 @@ RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 npx tsx scripts/native-vs-duckdb.ts h
   return `<link rel="stylesheet" href="/benchmarks.css">
 ${contents("On this page", sections.map(entryOf))}
 <h1>Benchmarks</h1>
-<p>ClickBench is 43 analytical queries over a table of 100 million page views, in a single 14.8 GB Parquet file. These are our own runs, not ClickBench results.</p>
+<p>ClickBench is 43 analytical queries over a table of 100 million page views, in a single 14.8 GB Parquet file. <a href="#clickbench">The first results</a> are ClickBench's own. All the others are from our own runs.</p>
 
 ${sections.map((section) => sectionHtml(section, 2)).join("\n\n")}`;
 }

@@ -1,5 +1,4 @@
 /** The attempt report and its `timing.json`: stage spans, reducer records and usage. */
-import { isHashReducer } from "../../../src/runtime/execution-graph.ts";
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import { type GraphTiming } from "../../../src/runtime/coordinator/run-graph.ts";
 import {
@@ -14,6 +13,7 @@ import { summarizeUsage, type AttemptUsage } from "../../../src/runtime/coordina
 import { outputBucket } from "./plan.ts";
 import type { GraphJobContext, GraphJobRecord } from "./record.ts";
 import type { TaskFacts } from "./live.ts";
+import { messageOf } from "../../../src/runtime/error-class.ts";
 
 /** What one attempt reports besides its outputs; persisted even when the attempt fails. */
 export type AttemptReport = {
@@ -42,7 +42,6 @@ const RECORD_WAITS_MS = [250, 750, 2_000];
  */
 async function taskRecords(ctx: GraphJobContext, job: GraphJobRecord, attempt: number, graph: GraphPlan, failed: boolean): Promise<TaskRecordEntry[]> {
   const reducerIds = new Set(graph.edges.filter((edge) => edge.partition !== undefined).map((edge) => edge.to));
-  const inContainer = (program: Uint8Array) => job.reducerRuntime === "container" && isHashReducer(program);
   const waits = failed ? RECORD_WAITS_MS.slice(0, 1) : RECORD_WAITS_MS;
   const limit = createLimiter(16);
   const read = async (taskId: number): Promise<TaskRecordEntry | null> => {
@@ -52,7 +51,7 @@ async function taskRecords(ctx: GraphJobContext, job: GraphJobRecord, attempt: n
   };
   const records = await Promise.all(
     graph.tasks
-      .filter((task) => reducerIds.has(task.id) && !inContainer(task.program))
+      .filter((task) => reducerIds.has(task.id) && !(job.reducerRuntime === "container" && task.kind === "reducer"))
       .map(async (task) => {
         for (const wait of waits) {
           await new Promise((resolve) => setTimeout(resolve, wait));
@@ -69,9 +68,9 @@ async function taskRecords(ctx: GraphJobContext, job: GraphJobRecord, attempt: n
 function attemptUsage(entries: readonly TaskRecordEntry[], report: AttemptReport): AttemptUsage {
   const scans = report.timeline
     .spans()
-    .filter((span) => span.stage === "scan" && span.taskId !== undefined)
+    .flatMap((span) => (span.stage === "scan" && span.taskId !== undefined ? [{ ...span, taskId: span.taskId }] : []))
     .map((span) => {
-      const facts = report.facts.get(span.taskId!);
+      const facts = report.facts.get(span.taskId);
       const reads = facts?.kind === "scan" ? facts : undefined;
       return {
         role: "scan" as const,
@@ -130,7 +129,7 @@ export async function writeAttemptTiming(
     JSON.stringify({
       attempt,
       outcome: failure === undefined ? "ok" : "failed",
-      ...(failure === undefined ? {} : { error: failure instanceof Error ? failure.message : String(failure) }),
+      ...(failure === undefined ? {} : { error: messageOf(failure) }),
       ...(report.schedule ? { schedule: report.schedule } : {}),
       stages: summarizeStages(spans),
       ...(graph ? { usage: attemptUsage(records, report) } : {}),

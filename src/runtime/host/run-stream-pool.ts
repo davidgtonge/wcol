@@ -8,6 +8,7 @@ import {
   emptySpillIo,
   type PoolSpillDriver,
 } from "./spill-r2-pool-driver.ts";
+import { present, WcolError } from "../error-class.ts";
 
 export type { RunStreamPoolOptions, WcolHost } from "./host-types.ts";
 
@@ -19,7 +20,7 @@ const ROW_MEMORY_BYTES = 32 * 1024 * 1024;
 
 function wirePoolOutputs(pool: StreamPool, host: WcolHost, outputs: number): Promise<void>[] {
   return Array.from({ length: outputs }, async (_, port) => {
-    const reader = pool.outputStreams[port]!.getReader();
+    const reader = present(pool.outputStreams[port], `output port ${port}`).getReader();
     try {
       for (;;) {
         const { value, done } = await reader.read();
@@ -78,7 +79,7 @@ export async function runStreamPool(options: RunStreamPoolOptions): Promise<Stre
     options.inputLatch?.bind(pool);
     options.onPoolReady?.(pool);
     const owner = options.onResidentReady;
-    if (pool.resident && !owner) throw new Error("resident plan requires a graph owner");
+    if (pool.resident && !owner) throw new WcolError("bug", "resident plan requires a graph owner");
     await Promise.all([
       pool.resident ? pool.ready : pool.finished,
       ...wirePoolOutputs(pool, host, options.layout.outputs),

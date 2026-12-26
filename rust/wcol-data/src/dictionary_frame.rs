@@ -78,7 +78,7 @@ pub fn dictionary_chunk(
 
 /// Write `entries` of `dict` as one chunk filling `out`, numbered from `entries.start + base`:
 /// a partition stream sends a subset of the scan's dictionary as chunks of its own numbering.
-pub fn write_dictionary_chunk(
+pub(crate) fn write_dictionary_chunk(
     dict: &DictionaryValues,
     entries: Range<usize>,
     base: usize,
@@ -128,7 +128,7 @@ fn numeric(entries: Entries<'_>) -> Option<(u8, usize, &[u8])> {
 }
 
 /// Apply one dictionary frame payload into `dicts`.
-pub fn apply_dictionary_payload(
+pub(crate) fn apply_dictionary_payload(
     dicts: &mut std::collections::HashMap<(u32, u32), DictionaryValues>,
     payload: &[u8],
 ) -> WcolResult<()> {
@@ -139,7 +139,12 @@ pub fn apply_dictionary_payload(
             if chunk.start_index != 0 {
                 return Err(WcolError::from("wcs: dictionary chunk gap at stream start"));
             }
-            dicts.insert(key, chunk.into_values()?);
+            let values = DictionaryValues {
+                scope: chunk.scope,
+                column: chunk.column,
+                entries: chunk.entries,
+            };
+            dicts.insert(key, values);
         }
         Some(existing) => merge_dictionary_chunk(existing, &chunk)?,
     }
@@ -147,24 +152,14 @@ pub fn apply_dictionary_payload(
 }
 
 /// Parsed dictionary payload before merge into a stream-scoped table.
-pub struct DictionaryChunk {
-    pub scope: u32,
-    pub column: u32,
-    pub start_index: u32,
-    pub entries: DictEntries,
+struct DictionaryChunk {
+    scope: u32,
+    column: u32,
+    start_index: u32,
+    entries: DictEntries,
 }
 
-impl DictionaryChunk {
-    pub(crate) fn into_values(self) -> WcolResult<DictionaryValues> {
-        Ok(DictionaryValues {
-            scope: self.scope,
-            column: self.column,
-            entries: self.entries,
-        })
-    }
-}
-
-pub fn merge_dictionary_chunk(
+fn merge_dictionary_chunk(
     existing: &mut DictionaryValues,
     chunk: &DictionaryChunk,
 ) -> WcolResult<()> {
@@ -217,46 +212,26 @@ fn reserve_doubling<T>(table: &mut Vec<T>, more: usize) {
     }
 }
 
-pub fn decode_dictionary_chunk(payload: &[u8]) -> WcolResult<DictionaryChunk> {
-    match payload.get(DICT_TAG_AT) {
-        None => Err(WcolError::from("truncated dictionary payload")),
-        Some(&DICT_PAYLOAD_BYTES) => decode_byte_dictionary(payload),
-        Some(&DICT_PAYLOAD_NUMERIC) => decode_numeric_dictionary(payload),
-        Some(_) => Err(WcolError::from("unsupported dictionary payload tag")),
-    }
-}
-
-fn decode_byte_dictionary(payload: &[u8]) -> WcolResult<DictionaryChunk> {
-    if payload.len() < DICT_HEADER {
-        return Err(WcolError::from("truncated dictionary payload"));
-    }
-    let scope = u32::from_le_bytes(payload[0..4].try_into().unwrap());
-    let column = u32::from_le_bytes(payload[4..8].try_into().unwrap());
-    let start_index = u32::from_le_bytes(payload[8..12].try_into().unwrap());
-    let count = u32::from_le_bytes(payload[13..17].try_into().unwrap()) as usize;
-    let entries = decode_byte_entries(&payload[DICT_HEADER..], count)?;
+/// The chunk a dictionary frame's `payload` holds: its header, the same for both kinds, then
+/// its entries as its tag says they are.
+fn decode_dictionary_chunk(payload: &[u8]) -> WcolResult<DictionaryChunk> {
+    let (numeric, cut) = match payload.get(DICT_TAG_AT) {
+        None => return Err(WcolError::from("truncated dictionary payload")),
+        Some(&DICT_PAYLOAD_BYTES) => (false, "truncated dictionary payload"),
+        Some(&DICT_PAYLOAD_NUMERIC) => (true, "truncated numeric dictionary"),
+        Some(_) => return Err(WcolError::from("unsupported dictionary payload tag")),
+    };
+    let (header, body) = payload.split_first_chunk::<DICT_HEADER>().ok_or(cut)?;
+    let word = |at: usize| u32::from_le_bytes([0, 1, 2, 3].map(|byte| header[at + byte]));
+    let count = word(DICT_TAG_AT + 1) as usize;
     Ok(DictionaryChunk {
-        scope,
-        column,
-        start_index,
-        entries,
-    })
-}
-
-fn decode_numeric_dictionary(payload: &[u8]) -> WcolResult<DictionaryChunk> {
-    if payload.len() < DICT_HEADER + 2 {
-        return Err(WcolError::from("truncated numeric dictionary"));
-    }
-    let scope = u32::from_le_bytes(payload[0..4].try_into().unwrap());
-    let column = u32::from_le_bytes(payload[4..8].try_into().unwrap());
-    let start_index = u32::from_le_bytes(payload[8..12].try_into().unwrap());
-    let count = u32::from_le_bytes(payload[13..17].try_into().unwrap()) as usize;
-    let entries = decode_numeric_entries(&payload[17..], count)?;
-    Ok(DictionaryChunk {
-        scope,
-        column,
-        start_index,
-        entries,
+        scope: word(0),
+        column: word(4),
+        start_index: word(8),
+        entries: match numeric {
+            true => decode_numeric_entries(body, count)?,
+            false => decode_byte_entries(body, count)?,
+        },
     })
 }
 
@@ -349,14 +324,14 @@ mod dictionary_frame_tests {
         let strings: Vec<String> = (0..100_000).map(|index| format!("k{index:06}")).collect();
         let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
         let dict = byte_dict(&refs);
-        let frames = encode_dictionary_frames(&dict, 0, crate::wcs::MAX_WCS_PAYLOAD).unwrap();
+        let frames = encode_dictionary_frames(&dict, 0, crate::wcs::WCS_MAX_PAYLOAD).unwrap();
         assert!(
             frames.len() > 1,
             "expected multiple frames, got {}",
             frames.len()
         );
         for payload in &frames {
-            assert!(payload.len() <= crate::wcs::MAX_WCS_PAYLOAD);
+            assert!(payload.len() <= crate::wcs::WCS_MAX_PAYLOAD);
         }
         let mut dicts = std::collections::HashMap::new();
         for payload in frames {
@@ -433,9 +408,9 @@ mod dictionary_frame_tests {
 
     #[test]
     fn oversized_dictionary_entry_is_explicit() {
-        let huge = vec![b'x'; crate::wcs::MAX_WCS_PAYLOAD];
+        let huge = vec![b'x'; crate::wcs::WCS_MAX_PAYLOAD];
         let dict = byte_dict(&[std::str::from_utf8(&huge).unwrap()]);
-        let err = encode_dictionary_frames(&dict, 0, crate::wcs::MAX_WCS_PAYLOAD).unwrap_err();
+        let err = encode_dictionary_frames(&dict, 0, crate::wcs::WCS_MAX_PAYLOAD).unwrap_err();
         assert!(
             err.as_str().contains("dictionary_entry_too_large"),
             "{}",

@@ -3,6 +3,16 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress};
 use wcol_exec::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 
+use std::fs::File;
+use std::time::Duration;
+
+use wcol_data::error::ErrorClass;
+use wcol_exec::stream_pool::{PoolPorts, StreamPoolSession};
+use wcol_exec::transport::port_budget::Slots;
+
+use super::measure::Measured;
+use super::memory::Floor;
+use super::task::Task;
 use super::*;
 
 /// Every slot in these tests, an edge's two buffers among them: a row frame of one value and
@@ -217,6 +227,21 @@ fn a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours() {
             }
         }
     }
+}
+
+/// A stall names the parked tasks alone, in plan order, each with what it waits on: a task
+/// that never ran is queued, and one running or ended waits on nothing.
+#[test]
+fn only_parked_tasks_are_what_a_stall_waits_on() {
+    assert_eq!(task::waiting(&unopenable()), [(1, Wait::Input)]);
+    let mut slots = chain(passing(1, false), passing(2, true));
+    assert_eq!(
+        task::waiting(&slots),
+        [(1, Wait::Nothing), (2, Wait::Input)]
+    );
+    slots[0] = Slot::Running;
+    assert_eq!(task::waiting(&slots), [(2, Wait::Input)]);
+    assert_eq!(task::waiting::<Vec<u8>>(&[]), []);
 }
 
 /// A file and the same bytes in memory read alike, into a buffer of the read's length, and a

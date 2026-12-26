@@ -1489,9 +1489,11 @@ fn assert_hashes_carried(schema: &Schema, bytes: &[u8], case: &str) {
             schema,
             &header,
             0..n,
-            &mut offsets,
-            &mut hashes,
-            &mut rows,
+            frame::RowsOut {
+                key_offsets: &mut offsets,
+                hashes: &mut hashes,
+                states: &mut rows,
+            },
         );
         let keys = header.keys(payload);
         for (i, &hash) in hashes.iter().enumerate() {

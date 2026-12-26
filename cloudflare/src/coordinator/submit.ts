@@ -10,8 +10,9 @@ import { jobSources, type JobSources } from "../../../src/runtime/coordinator/pl
 import type { StageSpan, StageSummary } from "../../../src/runtime/coordinator/stage-timeline.ts";
 import type { AttemptUsage } from "../../../src/runtime/coordinator/attempt-usage.ts";
 import { shouldArmAlarm, sinkTaskIds, sinksToReplay, type GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
-import { classOf, httpStatusOf, WcolError } from "../../../src/runtime/error-class.ts";
+import { classOf, WcolError } from "../../../src/runtime/error-class.ts";
 import { sha256Hex } from "../digest.ts";
+import { badRequest, errorJson, failureOf, json } from "../http.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import { jobLimits, refuseUrlSources, withContainerReducers, type JobRequest } from "./job-request.ts";
 import {
@@ -56,10 +57,6 @@ import {
 
 export async function arm(ctx: GraphJobContext, when = Date.now() + ALARM_MS): Promise<void> {
   await ctx.setAlarm(when);
-}
-
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
 
 function jsonText(body: string, status = 200): Response {
@@ -329,15 +326,15 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     sources = jobSources(await ctx.wasm.load(), request.body);
   } catch (error) {
     ctx.wasm.reset();
-    return json({ error: errorMessage(error), errorClass: classOf(error) }, httpStatusOf(classOf(error)));
+    return errorJson(failureOf(error));
   }
   const refused = refuseUrlSources(sources.sources, jobLimits(ctx.env));
-  if (refused) return json({ error: refused, errorClass: "refused" }, httpStatusOf("refused"));
+  if (refused) return errorJson({ error: refused, errorClass: "refused" });
   const fingerprint = await sha256Hex(new TextEncoder().encode(request.body));
   if (sources.idempotencyKey) {
     const existing = readIdempotencyRow(await ctx.store.get(idempotencyKey(sources.idempotencyKey)));
     if (existing) {
-      if (existing.fingerprint !== fingerprint) return json({ error: "idempotency key was used with a different request" }, 409);
+      if (existing.fingerprint !== fingerprint) return badRequest("idempotency key was used with a different request", 409);
       const status = await graphJobStatus(ctx, existing.jobId);
       return json({ ...status, idempotent: true });
     }
@@ -352,15 +349,15 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     ({ prepared, reducers } = await planReducers(ctx, request, pinned, fingerprint));
   } catch (error) {
     ctx.wasm.reset();
-    return json({ error: errorMessage(error), errorClass: classOf(error) }, httpStatusOf(classOf(error)));
+    return errorJson(failureOf(error));
   }
   if (prepared.plan.kind === "model") {
     const existing = await ctx.env.OUTPUT?.get(modelKey(prepared.plan.name));
-    if (existing) return json({ error: `model ${prepared.plan.name} already exists` }, 409);
+    if (existing) return badRequest(`model ${prepared.plan.name} already exists`, 409);
   }
   const planSpan: StageSpan = { stage: "plan", startMs: planStartMs, endMs: Date.now(), outcome: "ok" };
   if (unpinned(prepared.descriptor) && !allowUnpinned(prepared.plan, ctx.settings)) {
-    return json({ error: "source has no etag; a recoverable job needs a pinned object" }, 400);
+    return badRequest("source has no etag; a recoverable job needs a pinned object");
   }
   const digest = await sha256Hex(prepared.graphWire);
   const now = Date.now();
@@ -396,7 +393,7 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
   if (heldBy !== undefined) {
     const existing = readJobRecord(await ctx.store.get(jobKey(heldBy)));
     if (existing?.requestFingerprint && existing.requestFingerprint !== fingerprint) {
-      return json({ error: "job id was used with a different request" }, 409);
+      return badRequest("job id was used with a different request", 409);
     }
     const status = await graphJobStatus(ctx, heldBy);
     return json({ ...status, idempotent: true });
@@ -466,12 +463,12 @@ export async function submitGraphJob(ctx: GraphJobContext, request: JobRequest):
     const outcome = await Promise.race([delivery.timedOut, finished]);
     if (outcome !== "timeout") return jsonAnswer(requireJobRecord(await ctx.store.get(jobKey(jobId))), outcome);
   } catch (error) {
-    return json({ jobId, error: errorMessage(error), errorClass: classOf(error) }, 500);
+    return errorJson({ jobId, ...failureOf(error) });
   } finally {
     delivery.stop();
   }
   ctx.waitUntil(finished.catch((error) => settleBackground(jobId, error)));
-  if (record.syncOnly) return json({ jobId, error: "unpinned source cannot be recovered" }, 500);
+  if (record.syncOnly) return errorJson({ jobId, error: "unpinned source cannot be recovered", errorClass: "refused" });
   return json({ jobId, kind: "json", state: "running" }, 202);
 }
 

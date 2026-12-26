@@ -3,6 +3,7 @@ import type { ContainerInstance } from "../node/containers.ts";
 import type { ReducerRuntime } from "../node/session.ts";
 import type { JobSourceLocation } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import type { GraphJobSource, GraphTaskEnv } from "../node/node.ts";
+import { parseJsonObject } from "../http.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import type { ObjectWasm } from "../wasm.ts";
 import type { Liveness } from "./renewal.ts";
@@ -288,13 +289,8 @@ export type ManifestPart = { objectKey: string; bytes: number };
 
 /** `text` as a JSON object, or undefined where it is anything else. */
 export function jsonObject(text: string): Record<string, unknown> | undefined {
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    return undefined;
-  }
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+  const parsed = parseJsonObject(text);
+  return parsed.kind === "ok" ? parsed.value : undefined;
 }
 
 const isManifestPart = (part: unknown): part is ManifestPart => {

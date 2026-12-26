@@ -179,6 +179,7 @@ describe("coordinator settings", () => {
       const text = await response.text();
       assert.equal(response.status, 500, `${name}=${value}: ${text}`);
       assert.match(JSON.parse(text).error, new RegExp(name), text);
+      assert.equal(JSON.parse(text).errorClass, "bug", text);
     }
   });
 });
@@ -229,8 +230,9 @@ describe("job submission", () => {
     };
     const response = await coordinator({}, { store }).fetch(countJob("commit-failure"));
     const text = await response.text();
-    assert.equal(response.status, 500, text);
-    assert.equal(JSON.parse(text).error, "the commit was lost", text);
+    // Storage's own failure, which WCOL did not class: another request may not meet it.
+    assert.equal(response.status, 503, text);
+    assert.deepEqual(JSON.parse(text), { jobId: "commit-failure", error: "the commit was lost", errorClass: "retryable" });
   });
 
   it("answers a repeated request with the first one's rows, which that one did not wait to store", async () => {
@@ -272,7 +274,24 @@ describe("job submission", () => {
     const response = await jobs.fetch(countJob("taken", { idempotencyKey: "new-key" }));
     const text = await response.text();
     assert.equal(response.status, 409, text);
-    assert.equal(JSON.parse(text).error, "job id was used with a different request");
+    assert.deepEqual(JSON.parse(text), { error: "job id was used with a different request", errorClass: "bad_input" });
+  });
+
+  it("answers an idempotency key used before with another request with 409", async () => {
+    const jobs = coordinator({});
+    assert.equal((await jobs.fetch(countJob("first", { idempotencyKey: "key" }))).status, 200);
+    const response = await jobs.fetch(countJob("second", { idempotencyKey: "key" }));
+    const text = await response.text();
+    assert.equal(response.status, 409, text);
+    assert.deepEqual(JSON.parse(text), { error: "idempotency key was used with a different request", errorClass: "bad_input" });
+  });
+
+  it("answers a job it does not hold with 404", async () => {
+    for (const path of ["/jobs?jobId=none", "/jobs/live?jobId=none"]) {
+      const response = await coordinator({}).fetch(new Request(`http://coordinator${path}`));
+      assert.equal(response.status, 404);
+      assert.deepEqual(await response.json(), { error: "unknown job", errorClass: "bad_input" });
+    }
   });
 
   it("answers a superseded request with where its job stands", async () => {

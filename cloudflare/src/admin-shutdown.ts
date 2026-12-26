@@ -66,9 +66,8 @@ const naturals = (value: unknown): value is number[] =>
   Array.isArray(value) && value.every((item) => Number.isInteger(item) && item >= 0);
 
 /** The request body, checked once: a malformed body is refused, never read as "every job". */
-export function parseShutdownRequest(value: unknown): ShutdownJobRequest | { error: string } {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return { error: "body must be a JSON object" };
-  const { jobIds, attempts, slots, timeoutMs } = value as Record<string, unknown>;
+export function parseShutdownRequest(value: Readonly<Record<string, unknown>>): ShutdownJobRequest | { error: string } {
+  const { jobIds, attempts, slots, timeoutMs } = value;
   if (jobIds !== undefined && !(Array.isArray(jobIds) && jobIds.every((id) => typeof id === "string" && JOB_ID.test(id)))) {
     return { error: "jobIds must be job ids" };
   }

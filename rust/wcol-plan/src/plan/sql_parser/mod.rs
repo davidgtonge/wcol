@@ -44,7 +44,7 @@ mod walk;
 
 pub use ast::*;
 pub use beside::{excluded, set_joined};
-pub use inline::{inline, subquery, Answer, Inlined, Nesting, Value};
+pub use inline::{inline, listed, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
 pub use lower::one_value;
 use parser::*;

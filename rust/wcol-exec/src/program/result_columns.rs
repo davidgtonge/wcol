@@ -4,7 +4,8 @@
 
 use wcol_data::catalog::TimeUnit;
 
-use super::codec::{push_str, push_u32, read_list, read_str, read_u32, read_u8};
+use super::codec::{push_str, push_u32};
+use super::cursor::Cursor;
 use super::error::{unknown, Malformed, ProgramKind, WireError};
 
 /// One result column: its name, the row column id that holds it, and how its values print.
@@ -51,8 +52,8 @@ fn push_print(out: &mut Vec<u8>, print: Print) {
     });
 }
 
-fn read_print(bytes: &mut &[u8]) -> Result<Print, Malformed> {
-    let (tag, value) = (read_u8(bytes)?, read_u8(bytes)?);
+fn read_print(cur: &mut Cursor<'_>) -> Result<Print, Malformed> {
+    let (tag, value) = (cur.u8()?, cur.u8()?);
     let unit =
         || TimeUnit::of_digits(value).ok_or(Malformed::Invalid("a time's digits are 3, 6 or 9"));
     Ok(match (tag, value) {
@@ -87,21 +88,20 @@ pub(crate) fn push_result_columns(out: &mut Vec<u8>, columns: &[ResultColumn]) {
     }
 }
 
-pub fn decode_result_columns(mut bytes: &[u8]) -> Result<Vec<ResultColumn>, WireError> {
+pub fn decode_result_columns(bytes: &[u8]) -> Result<Vec<ResultColumn>, WireError> {
     let malformed = |why| ProgramKind::ResultColumns.malformed(why);
-    let columns = read_result_columns(&mut bytes).map_err(malformed)?;
-    if !bytes.is_empty() {
-        return Err(malformed(Malformed::TrailingBytes));
-    }
+    let mut cur = Cursor::new(bytes);
+    let columns = read_result_columns(&mut cur).map_err(malformed)?;
+    cur.end().map_err(malformed)?;
     Ok(columns)
 }
 
-pub(crate) fn read_result_columns(bytes: &mut &[u8]) -> Result<Vec<ResultColumn>, Malformed> {
-    read_list(bytes, |bytes| {
+pub(crate) fn read_result_columns(cur: &mut Cursor<'_>) -> Result<Vec<ResultColumn>, Malformed> {
+    cur.list(|cur| {
         Ok(ResultColumn {
-            name: read_str(bytes)?,
-            column: read_u32(bytes)?,
-            print: read_print(bytes)?,
+            name: cur.text()?,
+            column: cur.u32()?,
+            print: read_print(cur)?,
         })
     })
 }

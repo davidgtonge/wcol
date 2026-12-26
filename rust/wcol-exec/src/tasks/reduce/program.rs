@@ -4,8 +4,8 @@ use crate::program::codec::{
     decode_aggregates, decode_count_bound, decode_schema_inputs, encode_agg, encode_count_bound,
     encode_schema_inputs, push_u32, push_u64,
 };
+use crate::program::cursor::Cursor;
 use crate::program::error::{unknown, Malformed, ProgramKind, WireError};
-use crate::program::stream_program::PlanCursor;
 use crate::program::types::AggExpr;
 use wcol_aggregate::{CountBound, Cut};
 use wcol_data::catalog::CatalogColumn;
@@ -88,13 +88,11 @@ pub struct HashReducerProgram {
 }
 
 /// The body of a hash reducer program, after its opcode: the same for both reducers.
-pub fn decode_hash_reducer_program(
-    cur: &mut PlanCursor<'_>,
-) -> Result<HashReducerProgram, WireError> {
+pub fn decode_hash_reducer_program(cur: &mut Cursor<'_>) -> Result<HashReducerProgram, WireError> {
     read_program(cur).map_err(|why| ProgramKind::Reduce.malformed(why))
 }
 
-fn read_program(cur: &mut PlanCursor<'_>) -> Result<HashReducerProgram, Malformed> {
+fn read_program(cur: &mut Cursor<'_>) -> Result<HashReducerProgram, Malformed> {
     let producer_count = cur.u32()?;
     if producer_count == 0 {
         return Err(Malformed::Invalid("no scan producers"));
@@ -106,18 +104,18 @@ fn read_program(cur: &mut PlanCursor<'_>) -> Result<HashReducerProgram, Malforme
         _ => Some(cur.u64()?),
     };
     let cut = decode_cut(cur.u32()?);
-    let ties = (0..cur.u32()?)
-        .map(|_| cur.u32())
-        .collect::<Result<_, _>>()?;
+    let ties = cur.list(Cursor::u32)?;
     let having = decode_count_bound(cur)?;
     let spill = match cur.u8()? {
         0 => None,
         _ => Some((decode_target(cur)?, cur.u32()?)),
     };
-    let emit_aggregates = match cur.optional_u8()? {
-        None => None,
-        Some(1) => Some(decode_aggregates(cur)?),
-        Some(tag) => return unknown("flag of the aggregates sent", tag),
+    let emit_aggregates = match cur.exhausted() {
+        true => None,
+        false => match cur.u8()? {
+            1 => Some(decode_aggregates(cur)?),
+            tag => return unknown("flag of the aggregates sent", tag),
+        },
     };
     cur.end()?;
     Ok(HashReducerProgram {
@@ -182,7 +180,7 @@ pub(crate) fn encode_target(out: &mut Vec<u8>, target: SpillTarget) {
     push_u64(out, bytes);
 }
 
-pub(crate) fn decode_target(cur: &mut PlanCursor<'_>) -> Result<SpillTarget, Malformed> {
+pub(crate) fn decode_target(cur: &mut Cursor<'_>) -> Result<SpillTarget, Malformed> {
     match (cur.u8()?, cur.u64()?) {
         (TARGET_BYTES, bytes) => Ok(SpillTarget::Bytes(bytes)),
         (TARGET_HOST_SHARE, 0) => Ok(SpillTarget::HostShare),

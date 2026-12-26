@@ -10,6 +10,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::execution_graph::{ExecutionTask, WorkGroup};
 
 /// Remaining units by group, then by task in task order.
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Claims(BTreeMap<WorkGroup, Vec<(u32, VecDeque<u32>)>>);
 
 impl Claims {

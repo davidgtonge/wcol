@@ -178,7 +178,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use wcol_data::error::ErrorClass;
-    use wcol_exec::program::PlanCursor;
+    use wcol_exec::program::Cursor;
     use wcol_exec::tasks::page_copy::program::decode_page_copy;
     use wcol_parquet::open_plan;
 
@@ -221,7 +221,7 @@ mod tests {
     fn each_shards_row_groups_follow_the_shard_before() {
         let plan = shard_plan();
         let wire = concat_program_from_footers(&[plan.clone(), plan.clone()]).unwrap();
-        let program = decode_page_copy(&mut PlanCursor::new(&wire[6..])).unwrap();
+        let program = decode_page_copy(&mut Cursor::new(&wire[6..])).unwrap();
         let groups = row_group_count(&plan) as usize;
         let inputs: Vec<u16> = program.row_groups.iter().map(|group| group.input).collect();
         assert_eq!(inputs, [vec![0; groups], vec![1; groups]].concat());

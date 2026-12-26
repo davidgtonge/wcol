@@ -21,15 +21,21 @@ pub(crate) fn assert_refuses_damage<T>(
     for len in 0..bytes.len() {
         named(decode(&bytes[..len]).err().expect("read, though cut short"));
     }
-    for at in 0..bytes.len() {
-        for flip in [1, 0x80, 0xff] {
-            let mut damaged = bytes.to_vec();
-            damaged[at] ^= flip;
-            if let Err(error) = decode(&damaged) {
-                named(error);
-            }
+    for damaged in changed(bytes, 0) {
+        if let Err(error) = decode(&damaged) {
+            named(error);
         }
     }
+}
+
+/// `bytes` with one byte changed, for each at `from` or past it.
+pub(crate) fn changed(bytes: &[u8], from: usize) -> impl Iterator<Item = Vec<u8>> + '_ {
+    let flips = |at| [1, 0x80, 0xff].map(|flip| (at, flip));
+    (from..bytes.len()).flat_map(flips).map(|(at, flip)| {
+        let mut damaged = bytes.to_vec();
+        damaged[at] ^= flip;
+        damaged
+    })
 }
 
 #[test]

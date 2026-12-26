@@ -1,8 +1,8 @@
-//! Task programs: opcodes, cursor, catalog encoding.
+//! Task programs: opcodes, header, catalog encoding.
 
-use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType, TimeUnit};
+use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType, TimeUnit};
 
-use super::codec::{exact, read_u32, read_u64, read_u8};
+use super::cursor::Cursor;
 use super::error::{unknown, Malformed, ProgramKind, WireError};
 
 /// The first byte of every task program.
@@ -22,123 +22,13 @@ pub const OP_SCAN: u8 = 19;
 /// through a scan's output stage out.
 pub const OP_JOIN: u8 = 21;
 
-/// A program's envelope, read front to back: its bytes are read by [`codec`](super::codec)'s
-/// readers, as a program's body is, and what is left is the body's.
-pub struct PlanCursor<'a> {
-    rest: &'a [u8],
-}
-
-impl<'a> PlanCursor<'a> {
-    pub fn new(bytes: &'a [u8]) -> Self {
-        Self { rest: bytes }
-    }
-
-    pub fn u8(&mut self) -> Result<u8, Malformed> {
-        read_u8(&mut self.rest)
-    }
-
-    pub fn u32(&mut self) -> Result<u32, Malformed> {
-        read_u32(&mut self.rest)
-    }
-
-    pub fn u64(&mut self) -> Result<u64, Malformed> {
-        read_u64(&mut self.rest)
-    }
-
-    pub fn i64(&mut self) -> Result<i64, Malformed> {
-        Ok(i64::from_le_bytes(self.array()?))
-    }
-
-    pub fn u16(&mut self) -> Result<u16, Malformed> {
-        Ok(u16::from_le_bytes(self.array()?))
-    }
-
-    pub fn array<const N: usize>(&mut self) -> Result<[u8; N], Malformed> {
-        let mut out = [0u8; N];
-        out.copy_from_slice(self.bytes(N)?);
-        Ok(out)
-    }
-
-    pub fn bytes(&mut self, len: usize) -> Result<&'a [u8], Malformed> {
-        let (bytes, rest) = (self.rest.split_at_checked(len)).ok_or(Malformed::CutShort)?;
-        self.rest = rest;
-        Ok(bytes)
-    }
-
-    pub fn optional_u8(&mut self) -> Result<Option<u8>, Malformed> {
-        if self.exhausted() {
-            return Ok(None);
-        }
-        Ok(Some(self.u8()?))
-    }
-
-    pub fn exhausted(&self) -> bool {
-        self.rest.is_empty()
-    }
-
-    /// The program ends here: its bytes do too.
-    pub fn end(&self) -> Result<(), Malformed> {
-        match self.exhausted() {
-            true => Ok(()),
-            false => Err(Malformed::TrailingBytes),
-        }
-    }
-
-    /// A `u32` count, then that many items. Every item is at least one byte, so a count
-    /// beyond the remaining input is a corrupt plan, rejected before allocating for it.
-    pub fn list<T>(
-        &mut self,
-        mut item: impl FnMut(&mut Self) -> Result<T, Malformed>,
-    ) -> Result<Vec<T>, Malformed> {
-        let count = self.u32()? as usize;
-        if count > self.rest.len() {
-            return Err(Malformed::CutShort);
-        }
-        exact(count, || item(self))
-    }
-
-    /// A logical type as [`encode_logical`] writes it.
-    pub fn logical(&mut self) -> Result<Logical, Malformed> {
-        read_logical(&mut self.rest)
-    }
-
-    pub fn catalog(&mut self) -> Result<Vec<CatalogColumn>, Malformed> {
-        use wcol_data::catalog::ColumnKind;
-        self.list(|cur| {
-            let kind = match cur.u8()? {
-                0 => ColumnKind::Number,
-                1 => ColumnKind::Text,
-                tag => return unknown("column kind", tag),
-            };
-            let physical = PhysicalType::from_code(i32::from_le_bytes(cur.array()?))
-                .ok_or(Malformed::Invalid("column physical type is invalid"))?;
-            let type_length = i32::from_le_bytes(cur.array()?);
-            let max_def = cur.u8()?;
-            let max_rep = cur.u8()?;
-            let null_free = match cur.u8()? {
-                0 => false,
-                1 => true,
-                tag => return unknown("column null proof", tag),
-            };
-            let logical = cur.logical()?;
-            let name_len = cur.u32()? as usize;
-            let name_bytes = cur.bytes(name_len)?;
-            let name = std::str::from_utf8(name_bytes)
-                .map_err(|_| Malformed::Invalid("column name is not utf-8"))?
-                .to_string();
-            Ok(CatalogColumn {
-                name,
-                kind,
-                physical,
-                type_length,
-                logical,
-                max_def,
-                max_rep,
-                null_free,
-            })
-        })
-    }
-}
+/// The units of a time, each at its tag.
+const UNITS: [TimeUnit; 4] = [
+    TimeUnit::Millis,
+    TimeUnit::Micros,
+    TimeUnit::Nanos,
+    TimeUnit::Seconds,
+];
 
 /// A column's logical type: a tag, then what its kind needs.
 pub fn encode_logical(out: &mut Vec<u8>, logical: Logical) {
@@ -172,21 +62,11 @@ pub fn encode_logical(out: &mut Vec<u8>, logical: Logical) {
     }
 }
 
-/// A logical type as [`encode_logical`] writes it, off the front of `cur`.
-pub fn read_logical(cur: &mut &[u8]) -> Result<Logical, Malformed> {
-    let flag = |byte: u8| match byte {
-        0 => Ok(false),
-        1 => Ok(true),
-        tag => unknown("logical type's flag", tag),
-    };
-    let unit = |byte: u8| match byte {
-        0 => Ok(TimeUnit::Millis),
-        1 => Ok(TimeUnit::Micros),
-        2 => Ok(TimeUnit::Nanos),
-        3 => Ok(TimeUnit::Seconds),
-        tag => unknown("time unit", tag),
-    };
-    Ok(match read_u8(cur)? {
+/// A logical type as [`encode_logical`] writes it.
+pub fn decode_logical(cur: &mut Cursor<'_>) -> Result<Logical, Malformed> {
+    let flag = |cur: &mut Cursor<'_>| cur.flag("logical type's flag");
+    let unit = |cur: &mut Cursor<'_>| cur.tag(&UNITS, "time unit");
+    Ok(match cur.u8()? {
         0 => Logical::None,
         1 => Logical::String,
         2 => Logical::Enum,
@@ -198,22 +78,22 @@ pub fn read_logical(cur: &mut &[u8]) -> Result<Logical, Malformed> {
         8 => Logical::Interval,
         9 => Logical::Date,
         10 => Logical::Integer {
-            bits: read_u8(cur)?,
-            signed: flag(read_u8(cur)?)?,
+            bits: cur.u8()?,
+            signed: flag(cur)?,
         },
         11 => Logical::Decimal {
-            precision: read_u8(cur)?,
-            scale: read_u8(cur)?,
+            precision: cur.u8()?,
+            scale: cur.u8()?,
         },
         12 => Logical::Time {
-            unit: unit(read_u8(cur)?)?,
-            utc: flag(read_u8(cur)?)?,
+            unit: unit(cur)?,
+            utc: flag(cur)?,
         },
         13 => Logical::Timestamp {
-            unit: unit(read_u8(cur)?)?,
-            utc: flag(read_u8(cur)?)?,
+            unit: unit(cur)?,
+            utc: flag(cur)?,
         },
-        14 => Logical::Other(i16::from_le_bytes([read_u8(cur)?, read_u8(cur)?])),
+        14 => Logical::Other(cur.u16()? as i16),
         tag => return unknown("logical type", tag),
     })
 }
@@ -222,8 +102,8 @@ pub fn encode_catalog(out: &mut Vec<u8>, catalog: &[CatalogColumn]) {
     out.extend_from_slice(&(catalog.len() as u32).to_le_bytes());
     for column in catalog {
         let kind = match column.kind {
-            wcol_data::catalog::ColumnKind::Number => 0u8,
-            wcol_data::catalog::ColumnKind::Text => 1u8,
+            ColumnKind::Number => 0u8,
+            ColumnKind::Text => 1u8,
         };
         out.push(kind);
         out.extend_from_slice(&column.physical.code().to_le_bytes());
@@ -238,14 +118,40 @@ pub fn encode_catalog(out: &mut Vec<u8>, catalog: &[CatalogColumn]) {
     }
 }
 
+pub fn decode_catalog(cur: &mut Cursor<'_>) -> Result<Vec<CatalogColumn>, Malformed> {
+    cur.list(|cur| {
+        let kind = cur.tag(&[ColumnKind::Number, ColumnKind::Text], "column kind")?;
+        let physical = PhysicalType::from_code(cur.i32()?)
+            .ok_or(Malformed::Invalid("column physical type is invalid"))?;
+        let type_length = cur.i32()?;
+        let max_def = cur.u8()?;
+        let max_rep = cur.u8()?;
+        let null_free = cur.flag("column null proof")?;
+        let logical = decode_logical(cur)?;
+        let name = std::str::from_utf8(cur.bytes()?)
+            .map_err(|_| Malformed::Invalid("column name is not utf-8"))?
+            .to_string();
+        Ok(CatalogColumn {
+            name,
+            kind,
+            physical,
+            type_length,
+            logical,
+            max_def,
+            max_rep,
+            null_free,
+        })
+    })
+}
+
 /// A `PROGRAM_TAG` program's one operator: its opcode, and a cursor at its body.
-pub fn plan_operator(program: &[u8]) -> Result<(u8, PlanCursor<'_>), WireError> {
-    let mut cur = PlanCursor::new(program);
+pub fn plan_operator(program: &[u8]) -> Result<(u8, Cursor<'_>), WireError> {
+    let mut cur = Cursor::new(program);
     let op = read_header(&mut cur).map_err(|why| ProgramKind::Header.malformed(why))?;
     Ok((op, cur))
 }
 
-fn read_header(cur: &mut PlanCursor<'_>) -> Result<u8, Malformed> {
+fn read_header(cur: &mut Cursor<'_>) -> Result<u8, Malformed> {
     if cur.u8()? != PROGRAM_TAG {
         return Err(Malformed::Invalid("a program must start with PROGRAM_TAG"));
     }
@@ -268,7 +174,6 @@ pub fn plan_header(op: u8) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wcol_data::catalog::ColumnKind;
 
     #[test]
     fn the_catalog_carries_every_logical_type() {
@@ -320,12 +225,12 @@ mod tests {
         .collect();
         let mut wire = Vec::new();
         encode_catalog(&mut wire, &catalog);
-        assert_eq!(PlanCursor::new(&wire).catalog().unwrap(), catalog);
+        assert_eq!(decode_catalog(&mut Cursor::new(&wire)).unwrap(), catalog);
         // A unit past SECONDS is no unit.
         let timestamp = [13, 0, 0, 3, 0, 0, 0, b'a'];
         let at = wire.windows(8).position(|w| w == timestamp).unwrap();
         wire[at + 1] = 4;
-        assert!(PlanCursor::new(&wire).catalog().is_err());
+        assert!(decode_catalog(&mut Cursor::new(&wire)).is_err());
     }
 
     /// A CSV's first line may be one title of any length.
@@ -344,6 +249,6 @@ mod tests {
         let catalog = vec![column("a".repeat(70_000)), column("b".into())];
         let mut wire = Vec::new();
         encode_catalog(&mut wire, &catalog);
-        assert_eq!(PlanCursor::new(&wire).catalog().unwrap(), catalog);
+        assert_eq!(decode_catalog(&mut Cursor::new(&wire)).unwrap(), catalog);
     }
 }

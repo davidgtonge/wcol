@@ -192,6 +192,32 @@ fn files_it_does_not_read_are_refused_not_passed_over() {
 }
 
 #[test]
+fn a_file_it_refuses_is_named_by_what_it_is() {
+    let refused = |file: File| match read(true, &[file]) {
+        Err(Unsupported(why)) => why,
+        other => panic!("{:?}", other.map(|files| files.deletes.len())),
+    };
+    let positions = File {
+        content: 1,
+        ..ADDED
+    };
+    let orc = File {
+        format: "ORC",
+        ..positions
+    };
+    assert_eq!(refused(orc), "orc files");
+    // A kind of content that a later version of the format may add, whatever its file is.
+    let unknown = File {
+        content: 3,
+        ..positions
+    };
+    assert_eq!(
+        refused(unknown),
+        "a file of content 3, which is neither data nor deletes"
+    );
+}
+
+#[test]
 fn a_manifest_cut_short_or_damaged_is_an_error_and_never_a_panic() {
     let whole = manifest_of(&[ADDED, ADDED]);
     let manifest = Manifest {

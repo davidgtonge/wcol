@@ -75,6 +75,8 @@ pub enum BadConfig {
     /// The setting named is 0.
     #[error("{0} must be positive")]
     Zero(&'static str),
+    #[error("max_nodes exceeds per-node input stream limit")]
+    NodesPastStreams,
     #[error("hash_aggregate.max_reducers exceeds the per-node input stream limit")]
     ReducersPastStreams,
 }

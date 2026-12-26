@@ -110,12 +110,7 @@ pub(super) fn window_exchange_for(
     }
     let hash = &config.hash_aggregate;
     let partitions = match hash.reducers {
-        Some(fixed) if fixed > 1 && !fixed.is_power_of_two() => {
-            return Err(PlaceError::Unsupported(
-                "hash reducer override must be a power of two",
-            ));
-        }
-        Some(fixed) => fixed.min(largest_reducer_count(u32::MAX)),
+        Some(fixed) => fixed.get(),
         None => window_task_count(source_rows, row_bytes, hash),
     };
     Ok((partitions > 1).then(|| Partitioning::by(keys, partitions)))
@@ -268,25 +263,17 @@ pub(super) fn hash_exchange_for(
             return gather();
         }
     }
-    let reducers = match hash.reducers {
+    let reducers = match hash.reducers.map(FixedReducers::get) {
         Some(fixed) if fixed <= 1 => return gather(),
         // An explicit count is the caller's choice: only the stream limit bounds it, not
-        // the ceiling the planner keeps for its own choice.
-        Some(fixed) => {
-            if !fixed.is_power_of_two() {
-                return Err(PlaceError::Unsupported(
-                    "hash reducer override must be a power of two",
-                ));
-            }
-            if fixed as usize > wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS
-                || fixed > port_cap
-            {
-                return Err(PlaceError::Unsupported(
-                    "hash reducer count exceeds the per-node output stream limit",
-                ));
-            }
-            fixed
+        // the ceiling the planner keeps for its own choice. Each family takes that many of a
+        // scan's streams, which a count valid alone may so pass.
+        Some(fixed) if fixed > port_cap => {
+            return Err(PlaceError::Unsupported(
+                "hash reducer count exceeds the per-node output stream limit",
+            ));
         }
+        Some(fixed) => fixed,
         None => {
             // Each family has its own reducers: the most in all are shared between them. A
             // partition written as a shard is one shard whatever its families.

@@ -233,7 +233,7 @@ fn string_group_key_uses_hash_exchange() {
     let mut meta = million_row_keys();
     meta.leaf_physical = vec![Some(PhysicalType::ByteArray), Some(PhysicalType::Int32)];
     let mut config = PhysicalPlannerConfig::default();
-    config.hash_aggregate.reducers = Some(2);
+    config.hash_aggregate.reducers = Some(FixedReducers::new(2).unwrap());
     let plan =
         placed(lower_to_physical(&grouped_count(vec![0]), &meta, &nodes(1), &config).unwrap());
     assert_eq!(hash(&plan).map(|(_, partitions)| partitions), Some(2));
@@ -244,7 +244,7 @@ fn four_nodes_four_reducers() -> PhysicalPlannerConfig {
         max_nodes: 4,
         ..Default::default()
     };
-    config.hash_aggregate.reducers = Some(4);
+    config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
     config
 }
 
@@ -266,7 +266,7 @@ fn distincts_of_two_columns_hash_however_few_their_groups() {
     let hashed = placed(lower(PhysicalPlannerConfig::default()).unwrap());
     assert_eq!(hash(&hashed).map(|(_, partitions)| partitions), Some(2));
     let mut one = PhysicalPlannerConfig::default();
-    one.hash_aggregate.reducers = Some(1);
+    one.hash_aggregate.reducers = Some(FixedReducers::new(1).unwrap());
     assert!(matches!(lower(one), Err(PlaceError::Unsupported(_))));
 }
 

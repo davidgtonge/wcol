@@ -9,7 +9,9 @@ use super::unnest::{
     branch_read, branch_through, column_of, covers, derived, nests, output_expr, reads, resolve,
     source_name, Ctes,
 };
-use super::{AggFn, Expr, Ident, PlanError, Query, SelectItem, Source, Subquery, Written};
+use super::{
+    AggFn, Expr, Ident, PlanError, Query, SelectItem, Source, Subquery, TableShape, Written,
+};
 use wcol_predicate::CmpOp;
 
 /// A conjunct of a WHERE that keeps the rows whose `columns` equal, in order, the `keys` of a
@@ -23,9 +25,13 @@ struct Semi<'a> {
 }
 
 /// A semi-join of `query`'s WHERE ([`Semi`]) fused with `query`, where it groups by those columns
-/// and is not better counted apart ([`counts_apart`]), else with the grouped query it reads, where
-/// that one does and selects them.
-pub(super) fn semi_join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<(), PlanError> {
+/// and is not better counted apart ([`counts_apart`]), where it can be ([`may_join`]), else with
+/// the grouped query it reads, where that one does and selects them.
+pub(super) fn semi_join<'a>(
+    query: &mut Written<'a>,
+    ctes: &Ctes<'a>,
+    tables: &[TableShape<'_>],
+) -> Result<(), PlanError> {
     let Some(outer) = query.alias.or(source_name(&query.from.source)) else {
         return Ok(());
     };
@@ -42,7 +48,8 @@ pub(super) fn semi_join<'a>(query: &mut Written<'a>, ctes: &Ctes<'a>) -> Result<
         rest.where_ = conjunction(others.map(|(_, conjunct)| conjunct.clone()).collect());
         let mut uncut = rest.clone();
         (uncut.offset, uncut.limit, uncut.from.with) = (None, None, Vec::new());
-        let own = Branch::of(uncut).filter(|left| !counts_apart(left, &semi));
+        let joins = |left: &Branch<'a>| may_join(left.source, &semi.columns, ctes, tables);
+        let own = Branch::of(uncut).filter(|left| !(counts_apart(left, &semi) && joins(left)));
         let own = own.map(|left| (left, false));
         let read = branch_read(&rest.from.source, ctes).map(|left| (left, true));
         let fused = own.into_iter().chain(read).find_map(|(left, reads)| {
@@ -91,6 +98,27 @@ fn counts_apart<'a>(outer: &Branch<'a>, semi: &Semi<'a>) -> bool {
         .chain(&outer.having)
         .chain(outer.order_by.iter().map(|item| &item.expr));
     semi.keep == Keep::Present && few && values.any(|expr| reads(expr, &holds_values))
+}
+
+/// Whether `columns` of `source` are keys a join takes, as `source` is joined by them to a set too
+/// large to list: not where it is a WITH query, of whose columns nothing is known.
+fn may_join(
+    source: Ident<'_>,
+    columns: &[Ident<'_>],
+    ctes: &Ctes<'_>,
+    tables: &[TableShape<'_>],
+) -> bool {
+    let table = tables
+        .iter()
+        .find(|table| same_name(Ident(table.name), source));
+    let joins = |table: &TableShape<'_>| {
+        let joins_on = |column| {
+            let mut named = table.columns.iter().zip(&table.joins_on);
+            named.any(|(&name, &joins)| joins && same_name(Ident(name), column))
+        };
+        columns.iter().all(|&column| joins_on(column))
+    };
+    !ctes.iter().any(|(cte, _)| same_name(*cte, source)) && table.is_some_and(joins)
 }
 
 /// `conjunct` as a semi-join of the query named `outer`, if it is one whose query is grouped,

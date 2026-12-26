@@ -1,13 +1,21 @@
 use super::super::plan::output_name;
 use super::super::walk::nested;
 use super::super::{
-    parse_query, unnest, Expr, Ident, PlanError, SelectItem, SetOpKind, Source, Written,
+    parse_query, unnest, Expr, Ident, PlanError, SelectItem, SetOpKind, Source, TableShape, Written,
 };
 
-/// `sql` parsed and rewritten, no name a rewrite makes up among its result's columns.
+/// `sql` of a table `t`, parsed and rewritten, no name a rewrite makes up among its result's
+/// columns.
 pub fn unnested(sql: &str) -> Result<Written<'_>, PlanError> {
     let names = Box::leak(Box::default());
-    let query = unnest(parse_query(sql).expect("parses"), names)?;
+    let table = TableShape {
+        name: "t",
+        columns: vec!["k", "f"],
+        joins_on: vec![true, false],
+        rows: 1,
+        values: Box::new(|_| None),
+    };
+    let query = unnest(parse_query(sql).expect("parses"), &[table], names)?;
     for SelectItem { expr, alias } in &query.select {
         let name = alias.map_or_else(|| output_name(expr), |alias| alias.0.to_string());
         assert!(!name.contains('#'), "{sql}: a column named {name}");
@@ -326,23 +334,28 @@ fn a_filter_on_the_keys_of_a_part_that_must_match_is_the_fused_querys() {
     );
 }
 
-/// Fused, a query that holds each value of its groups would hold those of every group; a set that
-/// keeps every group of it is fused still.
+/// Fused, a query that holds each value of its groups would hold those of every group. One is
+/// fused still with a set that keeps every group of it, and by a key no join takes, as a float.
 #[test]
 fn counts_distinct_values_only_of_the_groups_a_set_keeps() {
-    let read = |value: &str, set: &str| {
+    let read = |key: &str, value: &str, set: &str| {
         format!(
-            "SELECT k, {value} AS d FROM t WHERE b = 1 AND k IN (SELECT k FROM t WHERE {set}) \
-             GROUP BY k"
+            "SELECT {key}, {value} AS d FROM t WHERE b = 1 AND {key} IN (SELECT {key} FROM t \
+             WHERE {set} GROUP BY {key}) GROUP BY {key}"
         )
     };
-    let (some, every) = ("a = 1 GROUP BY k", "b = 1 AND k > 0 GROUP BY k");
+    let (some, every) = ("a = 1", "b = 1 AND k > 0");
     let apart = |sql: &str| !nested(&unnested(sql).expect("rewrites")).is_empty();
     for value in ["COUNT(DISTINCT u)", "MEDIAN(u)"] {
-        assert!(apart(&read(value, some)), "{value}");
+        assert!(apart(&read("k", value, some)), "{value}");
     }
-    assert!(!apart(&read("COUNT(DISTINCT u)", every)));
-    assert!(!apart(&read("COUNT(u)", some)));
+    assert!(!apart(&read("k", "COUNT(DISTINCT u)", every)));
+    assert!(!apart(&read("f", "COUNT(DISTINCT u)", some)));
+    assert!(!apart(&read("k", "COUNT(u)", some)));
+    let hidden = "WITH t AS (SELECT f AS k, u, a FROM v) SELECT k, COUNT(DISTINCT u) FROM t \
+                  WHERE k IN (SELECT k FROM t WHERE a = 1 GROUP BY k) GROUP BY k";
+    let query = unnested(hidden).expect("rewrites");
+    assert_eq!(nested(&query).len(), 1, "but for the WITH query");
 }
 
 #[test]

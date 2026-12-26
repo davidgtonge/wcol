@@ -37,6 +37,7 @@ use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
+use wcol_exec::tasks::join::joins_on;
 use wcol_parquet::Plan;
 
 /// The most a subquery's values may take compiled as an IN list ([`wcol_predicate::in_bytes`]),
@@ -155,14 +156,11 @@ impl Sources {
         let own = self.tables.iter().filter(|table| table.is_own());
         own.filter_map(|table| {
             let files = &table.files;
-            let (_, first) = files.first()?;
+            let leaves = files.first()?.1.leaves();
             Some(TableShape {
                 name: &table.name,
-                columns: first
-                    .leaves()
-                    .iter()
-                    .map(|leaf| leaf.name.as_str())
-                    .collect(),
+                columns: leaves.iter().map(|leaf| leaf.name.as_str()).collect(),
+                joins_on: leaves.iter().map(|leaf| joins_on(leaf.physical)).collect(),
                 rows: files.iter().map(|(_, file)| file.rows()).sum(),
                 values: Box::new(|leaf| integers_between(files, leaf)),
             })
@@ -330,17 +328,10 @@ fn answer_each<'a>(
             answers.push(Answer::Table(table));
             continue;
         }
-        let (values, bytes) = values(&rows, &columns)?;
-        if bytes > MAX_SET_BYTES {
-            written = set_joined(&written, id).ok_or_else(|| {
-                refused(format!(
-                    "a subquery's values, {bytes} bytes or more as an IN list in each scan, past \
-                     its cap of {MAX_SET_BYTES}, but in a condition of WHERE or CASE"
-                ))
-            })?;
-            continue;
+        match values(&rows, &columns)? {
+            Ok(values) => answers.push(Answer::Values(values)),
+            Err(unlisted) => written = set_joined(&written, id).ok_or(unlisted)?,
         }
-        answers.push(Answer::Values(values));
     }
 }
 
@@ -369,8 +360,7 @@ fn answer_set(
     if sources.table(&table)?.files().rows() <= MAX_VALUES {
         let listed = listed(&table).map_err(sql_error)?;
         let (rows, columns) = given.take(plan_nested(listed, sources, batch_rows, config)?)?;
-        let (values, bytes) = values(&rows, &columns)?;
-        if bytes <= MAX_SET_BYTES {
+        if let Ok(values) = values(&rows, &columns)? {
             return Ok(Answer::Values(values));
         }
     }
@@ -483,15 +473,19 @@ fn plan_nested(
     Ok((exec, plan, columns))
 }
 
-/// The values of the first of `columns` in row frames `rows`, as literals, and what they take
-/// compiled.
-fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<(Vec<Value>, usize)> {
+/// The values of the first of `columns` in row frames `rows`, as literals, or why no list has
+/// them: one is no literal, or together they are past [`MAX_SET_BYTES`].
+fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, WcolError>> {
     let (column, number) = (&columns.results[0], columns.numbers[0]);
     let date = match column.print {
         Print::Plain => false,
         Print::Date => true,
         Print::Decimal { .. } => false,
-        _ => return Err(refused("a subquery of a TIME, TIMESTAMP or UUID column")),
+        _ => {
+            return Ok(Err(refused(
+                "a subquery of a TIME, TIMESTAMP or UUID column",
+            )))
+        }
     };
     let mut ingress = RowBatchWcsIngress::new();
     ingress.feed(rows)?;
@@ -510,7 +504,7 @@ fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<(Vec<Value>, usize)>
                 Some(Entry::Int(days)) if date => {
                     let (year, month, day) = wcol_data::date::civil_from_days(days);
                     if !(1..=9999).contains(&year) {
-                        return Err(refused("a subquery's DATE outside years 1 to 9999"));
+                        return Ok(Err(refused("a subquery's DATE outside years 1 to 9999")));
                     }
                     Value::Date(format!("{year:04}-{month:02}-{day:02}"))
                 }
@@ -524,8 +518,9 @@ fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<(Vec<Value>, usize)>
                 Some(Entry::Float(value)) => Value::float(value, number)
                     .ok_or_else(|| refused("a subquery's NaN or infinity"))?,
                 Some(Entry::Bytes(bytes)) => {
-                    let text = std::str::from_utf8(bytes)
-                        .map_err(|_| refused("a subquery's text that is not UTF-8"))?;
+                    let Ok(text) = std::str::from_utf8(bytes) else {
+                        return Ok(Err(refused("a subquery's text that is not UTF-8")));
+                    };
                     match column.print {
                         // A SUM past `i64`, as the finaliser writes it.
                         Print::Decimal { scale } => {
@@ -546,7 +541,13 @@ fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<(Vec<Value>, usize)>
             values.push(value);
         }
     }
-    Ok((values, listed))
+    if listed > MAX_SET_BYTES {
+        return Ok(Err(refused(format!(
+            "a subquery's values, {listed} bytes or more as an IN list in each scan, past its cap \
+             of {MAX_SET_BYTES}, but in a condition of WHERE or CASE"
+        ))));
+    }
+    Ok(Ok(values))
 }
 
 /// The one row of `written` without FROM, each SELECT item a subquery's value from `answers`, as a

@@ -299,8 +299,8 @@ fn windows_spill_the_rows_they_have_no_room_for() {
     };
     let one = (Order::Tiers.into(), None);
     let four = (Executor::Threads(Threads::new(4)), Some(4));
-    let floors = |sql: &str, on| {
-        let ran = answer(sql, Some(4 << 30), on).unwrap();
+    let floors = |sql: &str, budget, on| {
+        let ran = answer(sql, Some(budget), on).unwrap();
         let memory = ran.graphs.iter().map(|graph| graph.run.memory);
         memory
             .map(|memory| memory.floors + memory.host)
@@ -316,7 +316,8 @@ fn windows_spill_the_rows_they_have_no_room_for() {
         let sql = over(partition);
         let (whole, _) = within(&sql, None, one).unwrap();
         for on in [one, four] {
-            let budget = floors(&sql, on) + ROOM;
+            // A plan for more memory has more writers, whose floors would be room for its rows.
+            let budget = floors(&sql, floors(&sql, 4 << 30, on) + ROOM, on) + ROOM;
             let (rows, spilled) = within(&sql, Some(budget), on)
                 .unwrap_or_else(|why| panic!("by {partition} on {on:?}: {why:?}"));
             assert_eq!(rows, whole, "by {partition} on {on:?}");
@@ -324,7 +325,7 @@ fn windows_spill_the_rows_they_have_no_room_for() {
         }
     }
     let all = over("AdvEngineID * 0");
-    let refused = within(&all, Some(floors(&all, one) + ROOM), one).unwrap_err();
+    let refused = within(&all, Some(floors(&all, 4 << 30, one) + ROOM), one).unwrap_err();
     assert_eq!(refused.class(), ErrorClass::Refused, "{refused:?}");
 }
 

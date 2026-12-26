@@ -2,7 +2,7 @@
 
 use arrow_array::types::Date32Type;
 use arrow_schema::{DataType, Schema};
-use datafusion_common::ScalarValue;
+use datafusion_common::{Column, ScalarValue};
 use datafusion_expr::expr::InList;
 use datafusion_expr::{Between, BinaryExpr, Expr, Like, Operator};
 
@@ -11,15 +11,18 @@ use datafusion_expr::{Between, BinaryExpr, Expr, Like, Operator};
 const MAX_BYTES: usize = 4 << 10;
 const MAX_DEPTH: usize = 16;
 
-/// Each of `filters`, over a table of `schema`, in WCOL's SQL: `None` of one that has a part not
+/// A column's SQL and its type, of one that a filter may be over.
+pub type Columns<'a> = &'a dyn Fn(&Column) -> Option<(String, DataType)>;
+
+/// Each of `filters`, over a table of `columns`, in WCOL's SQL: `None` of one that has a part not
 /// known to keep the same rows in both, or that is too large beside those before it.
 pub fn each<'a>(
     filters: impl IntoIterator<Item = &'a Expr>,
-    schema: &Schema,
+    columns: Columns<'_>,
 ) -> Vec<Option<String>> {
     let mut room = MAX_BYTES;
     let each = filters.into_iter().map(|filter| {
-        let sql = sql(filter, schema, MAX_DEPTH)?;
+        let sql = sql(filter, columns, MAX_DEPTH)?;
         room = room.checked_sub(sql.len())?;
         Some(sql)
     });
@@ -29,9 +32,9 @@ pub fn each<'a>(
 /// `filter` in WCOL's SQL, if it is nested no more than `depth` levels. What keeps the same rows in
 /// both are comparisons of a column of integers, text or dates with a constant of its own type, and
 /// what `AND`, `OR` and `NOT` make of them.
-fn sql(filter: &Expr, schema: &Schema, depth: usize) -> Option<String> {
+fn sql(filter: &Expr, columns: Columns<'_>, depth: usize) -> Option<String> {
     let depth = depth.checked_sub(1)?;
-    let of = |filter: &Expr| sql(filter, schema, depth);
+    let of = |filter: &Expr| sql(filter, columns, depth);
     let not = |negated: bool| if negated { "NOT " } else { "" };
     Some(match filter {
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
@@ -42,8 +45,8 @@ fn sql(filter: &Expr, schema: &Schema, depth: usize) -> Option<String> {
                     Expr::Column(_) => (left, *op, right),
                     _ => (right, op.swap()?, left),
                 };
-                let (name, ty) = column_of(column, schema)?;
-                let constant = literal(constant, ty)?;
+                let (name, ty) = column_of(column, columns)?;
+                let constant = literal(constant, &ty)?;
                 let op = match op {
                     Operator::Eq => "=",
                     Operator::NotEq => "<>",
@@ -57,16 +60,16 @@ fn sql(filter: &Expr, schema: &Schema, depth: usize) -> Option<String> {
             }
         },
         Expr::Not(filter) => format!("(NOT {})", of(filter)?),
-        Expr::IsNull(column) => format!("({} IS NULL)", column_of(column, schema)?.0),
-        Expr::IsNotNull(column) => format!("({} IS NOT NULL)", column_of(column, schema)?.0),
+        Expr::IsNull(column) => format!("({} IS NULL)", column_of(column, columns)?.0),
+        Expr::IsNotNull(column) => format!("({} IS NOT NULL)", column_of(column, columns)?.0),
         Expr::Between(Between {
             expr,
             negated,
             low,
             high,
         }) => {
-            let (name, ty) = column_of(expr, schema)?;
-            let (low, high) = (literal(low, ty)?, literal(high, ty)?);
+            let (name, ty) = column_of(expr, columns)?;
+            let (low, high) = (literal(low, &ty)?, literal(high, &ty)?);
             format!("({name} {}BETWEEN {low} AND {high})", not(*negated))
         }
         Expr::InList(InList {
@@ -74,8 +77,8 @@ fn sql(filter: &Expr, schema: &Schema, depth: usize) -> Option<String> {
             list,
             negated,
         }) => {
-            let (name, ty) = column_of(expr, schema)?;
-            let list: Option<Vec<String>> = list.iter().map(|one| literal(one, ty)).collect();
+            let (name, ty) = column_of(expr, columns)?;
+            let list: Option<Vec<String>> = list.iter().map(|one| literal(one, &ty)).collect();
             let list = list.filter(|list| !list.is_empty())?.join(", ");
             format!("({name} {}IN ({list}))", not(*negated))
         }
@@ -86,10 +89,10 @@ fn sql(filter: &Expr, schema: &Schema, depth: usize) -> Option<String> {
             escape_char: None,
             case_insensitive: false,
         }) => {
-            let (name, ty) = column_of(expr, schema)?;
+            let (name, ty) = column_of(expr, columns)?;
             // To DataFusion a backslash escapes what follows it.
-            let pattern = literal(pattern, ty).filter(|pattern| !pattern.contains('\\'))?;
-            if *ty != DataType::Utf8 {
+            let pattern = literal(pattern, &ty).filter(|pattern| !pattern.contains('\\'))?;
+            if ty != DataType::Utf8 {
                 return None;
             }
             format!("({name} {}LIKE {pattern})", not(*negated))
@@ -98,21 +101,28 @@ fn sql(filter: &Expr, schema: &Schema, depth: usize) -> Option<String> {
     })
 }
 
+/// The columns of a table of `schema`.
+pub fn columns_of(schema: &Schema) -> impl Fn(&Column) -> Option<(String, DataType)> + '_ {
+    |column| {
+        let field = schema.field_with_name(&column.name).ok()?;
+        Some((quoted(field.name()), field.data_type().clone()))
+    }
+}
+
 /// `name` as SQL's name of a column.
 pub fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn column_of<'a>(expr: &Expr, schema: &'a Schema) -> Option<(String, &'a DataType)> {
-    let Expr::Column(column) = expr else {
-        return None;
-    };
-    let field = schema.field_with_name(&column.name).ok()?;
-    Some((quoted(field.name()), field.data_type()))
+fn column_of(expr: &Expr, columns: Columns<'_>) -> Option<(String, DataType)> {
+    match expr {
+        Expr::Column(column) => columns(column),
+        _ => None,
+    }
 }
 
 /// A constant to compare a column of type `ty` with: `None` of another type, or NULL.
-fn literal(expr: &Expr, ty: &DataType) -> Option<String> {
+pub fn literal(expr: &Expr, ty: &DataType) -> Option<String> {
     let Expr::Literal(value, _) = expr else {
         return None;
     };
@@ -145,7 +155,8 @@ mod tests {
             Field::new("day", DataType::Date32, true),
             Field::new("x", DataType::Float64, true),
         ]);
-        each([&filter], &schema).remove(0)
+        let columns = columns_of(&schema);
+        each([&filter], &columns).remove(0)
     }
 
     fn text() -> Expr {
@@ -188,7 +199,7 @@ mod tests {
         assert_eq!(over(many(20_000)), None);
         assert_eq!(over(text().eq(lit("x".repeat(70_000)))), None);
         let schema = Schema::new(vec![Field::new("n", DataType::Int64, true)]);
-        let some = each([&many(500), &many(700), &many(5)], &schema);
+        let some = each([&many(500), &many(700), &many(5)], &columns_of(&schema));
         assert_eq!(
             some.iter().map(Option::is_some).collect::<Vec<_>>(),
             [true, false, true]

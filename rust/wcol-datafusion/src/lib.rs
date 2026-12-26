@@ -3,6 +3,7 @@
 //! ([`arrow_table`]). Batches change hands as Arrow, without a copy.
 
 mod filter;
+mod pushdown;
 
 use std::collections::HashSet;
 use std::fmt;
@@ -10,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchOptions, RecordBatchReader};
-use arrow_cast::cast;
+use arrow_cast::{cast_with_options, CastOptions};
 use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion_catalog::{Session, TableProvider};
@@ -26,6 +27,8 @@ use wcol::query::{Limits, Query, Tables};
 use wcol::Threads;
 use wcol_data::error::WcolError;
 
+pub use pushdown::optimizer_rules;
+
 /// The answer of a WCOL query as a table. It is worked out anew by each scan, which asks WCOL for
 /// no more than the columns, the rows and, as far as WCOL has them, the filters that DataFusion
 /// wants of it.
@@ -33,6 +36,8 @@ use wcol_data::error::WcolError;
 pub struct WcolTable {
     asked: Asked,
     schema: SchemaRef,
+    /// Whether it is what a rule asked WCOL for part of a plan.
+    pushed: bool,
 }
 
 /// A query to ask WCOL, and what it may take of the machine.
@@ -88,7 +93,26 @@ impl WcolTable {
                 return plan_err!("a WCOL query has two columns called {name}: rename one with AS");
             }
         }
-        Ok(Self { asked, schema })
+        Ok(Self {
+            asked,
+            schema,
+            pushed: false,
+        })
+    }
+
+    /// The answer of `sql`, which is over this one, with the columns of `schema`: `None` if WCOL
+    /// refuses it.
+    fn pushed(&self, sql: String, schema: Schema) -> Option<Self> {
+        let asked = Asked {
+            sql,
+            ..self.asked.clone()
+        };
+        asked.answer(Arc::default()).ok()?;
+        Some(Self {
+            asked,
+            schema: Arc::new(schema),
+            pushed: true,
+        })
     }
 }
 
@@ -144,7 +168,7 @@ impl TableProvider for WcolTable {
             Some(_) => TableProviderFilterPushDown::Inexact,
             None => TableProviderFilterPushDown::Unsupported,
         };
-        let filters = filter::each(filters.iter().copied(), &self.schema);
+        let filters = filter::each(filters.iter().copied(), &filter::columns_of(&self.schema));
         Ok(filters.into_iter().map(support).collect())
     }
 
@@ -163,7 +187,7 @@ impl TableProvider for WcolTable {
         // DataFusion filters again, and may drop more than WCOL does: the first rows here need not
         // be the first there.
         let limit = limit.filter(|_| filters.is_empty());
-        let filters = filter::each(filters, &self.schema);
+        let filters = filter::each(filters, &filter::columns_of(&self.schema));
         let filters: Vec<String> = filters.into_iter().flatten().collect();
         let scan = Scan {
             asked: match whole {
@@ -244,7 +268,13 @@ fn as_table(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
         return Ok(none?);
     }
     let columns = batch.columns().iter().zip(schema.fields());
-    let columns = columns.map(|(column, field)| cast(column, field.data_type()));
+    // A sum past `BIGINT` is an error, not NULL.
+    let exact = CastOptions {
+        safe: false,
+        ..CastOptions::default()
+    };
+    let columns =
+        columns.map(|(column, field)| cast_with_options(column, field.data_type(), &exact));
     let columns = columns.collect::<Result<_, _>>()?;
     Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }

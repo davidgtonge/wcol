@@ -16,8 +16,8 @@ import { commitAppend, type IcebergAppend, stageAppend } from "./iceberg-append.
 import { updateAttempt } from "./ledger.ts";
 import { outputBucket } from "./plan.ts";
 import { jobEnded } from "./sweep.ts";
+import type { GraphJobContext } from "./context.ts";
 import {
-  type GraphJobContext,
   type GraphJobRecord,
   type JobDescriptor,
   manifestKey,

@@ -14,7 +14,8 @@ import {
   updateResidentKMeans,
 } from "../../../src/runtime/host/iterative-wasm.ts";
 import { updateAttempt } from "./ledger.ts";
-import type { GraphJobContext, GraphJobRecord } from "./record.ts";
+import type { GraphJobContext } from "./context.ts";
+import type { GraphJobRecord } from "./record.ts";
 import type { GraphRun } from "./run.ts";
 import type { AttemptReport } from "./attempt-timing.ts";
 import { rememberSlots } from "./slots.ts";

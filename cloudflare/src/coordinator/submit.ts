@@ -35,6 +35,7 @@ import { type Committed, finishPrepared, readResult, SUPERSEDED } from "./finish
 import { recordFailure, updateAttempt } from "./ledger.ts";
 import { startRenewal } from "./renewal.ts";
 import { type GraphRun, runPrepared } from "./run.ts";
+import type { GraphJobContext } from "./context.ts";
 import {
   ALARM_MS,
   type CommittedObject,
@@ -42,7 +43,6 @@ import {
   decideRetry,
   readDurableRow,
   errorMessage,
-  type GraphJobContext,
   type GraphJobRecord,
   idempotencyKey,
   jobHasEnded,

@@ -7,7 +7,7 @@
 import { CONTAINER_INSTANCES, type ContainerInstance } from "../node/containers.ts";
 import type { JobSource } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import { containerPlanKnobs, parseReducerRequest, type ReducerRequest } from "./reducer-choice.ts";
-import type { GraphJobEnv } from "./record.ts";
+import type { GraphJobEnv } from "./env.ts";
 import { parseJsonObject } from "../http.ts";
 import { wholeSetting } from "./settings.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";

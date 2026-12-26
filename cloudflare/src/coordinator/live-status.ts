@@ -5,7 +5,8 @@
  */
 import { readResult } from "./finish.ts";
 import type { LiveSnapshot } from "./live.ts";
-import { jobKey, readJobRecord, type GraphJobContext } from "./record.ts";
+import type { GraphJobContext } from "./context.ts";
+import { jobKey, readJobRecord } from "./record.ts";
 
 export async function liveSnapshot(ctx: GraphJobContext, jobId: string, now: number): Promise<LiveSnapshot | null> {
   const record = readJobRecord(await ctx.store.get(jobKey(jobId)));

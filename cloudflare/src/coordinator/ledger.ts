@@ -5,14 +5,13 @@
  */
 import { classOf } from "../../../src/runtime/error-class.ts";
 import { jobEnded } from "./sweep.ts";
+import type { GraphJobContext, JobStore } from "./context.ts";
 import {
   decideRetry,
   errorMessage,
-  type GraphJobContext,
   type GraphJobRecord,
   jobHasEnded,
   jobKey,
-  type JobStore,
   manifestKey,
   manifestParts,
   MAX_ATTEMPTS,

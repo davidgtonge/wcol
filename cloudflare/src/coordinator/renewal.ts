@@ -8,7 +8,8 @@ import { attemptKey } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 import { eventLoopYield } from "../node/program.ts";
 import { updateAttempt } from "./ledger.ts";
-import { ALARM_MS, errorMessage, type GraphJobContext, LEASE_MS, RENEW_MS } from "./record.ts";
+import type { GraphJobContext } from "./context.ts";
+import { ALARM_MS, errorMessage, LEASE_MS, RENEW_MS } from "./record.ts";
 
 /**
  * When each running attempt of this job last heard from one of its tasks, by `attemptKey`.

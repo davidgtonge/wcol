@@ -19,7 +19,9 @@ import { r2Bucket, sourceBucket } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import { type CatalogTable, catalogError, catalogTable, fileLocation, icebergCatalog, metadataReader } from "./iceberg.ts";
 import { FOOTER_READS, outputBucket, writtenFooter } from "./plan.ts";
-import type { GraphJobContext, GraphJobEnv, JobDescriptor } from "./record.ts";
+import type { GraphJobContext } from "./context.ts";
+import type { GraphJobEnv } from "./env.ts";
+import type { JobDescriptor } from "./record.ts";
 
 /** The append a job makes, fixed when it is submitted: in its descriptor. */
 export type IcebergAppend = {

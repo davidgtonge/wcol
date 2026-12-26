@@ -3,11 +3,11 @@ import fs from "node:fs";
 import { describe, it } from "node:test";
 import { recordFailure } from "../cloudflare/src/coordinator/ledger.ts";
 import { finishPublication, publishModel, publishParquet } from "../cloudflare/src/coordinator/publish.ts";
+import type { GraphJobContext } from "../cloudflare/src/coordinator/context.ts";
 import {
   decideRetry,
   descriptorKey,
   graphObjectKey,
-  type GraphJobContext,
   type GraphJobRecord,
   type JobDescriptor,
   jobKey,

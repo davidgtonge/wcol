@@ -6,10 +6,10 @@ import { publicationOf, publishAppend, publishModel, publishParquet } from "./pu
 import { runQueryConcatFinalizer } from "./finalizer-concat.ts";
 import { updateAttempt } from "./ledger.ts";
 import { jobEnded } from "./sweep.ts";
+import type { GraphJobContext } from "./context.ts";
 import {
   type CommittedObject,
   type DurableTaskRow,
-  type GraphJobContext,
   type GraphJobRecord,
   jobKey,
   outputsKey,

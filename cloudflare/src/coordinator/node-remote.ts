@@ -26,7 +26,8 @@ import { raceTimeout } from "../timeout.ts";
 import type { AttemptReport } from "./attempt-timing.ts";
 import type { TaskFacts } from "./live.ts";
 import type { Prepared } from "./plan.ts";
-import type { GraphJobContext, GraphJobRecord } from "./record.ts";
+import type { GraphJobContext } from "./context.ts";
+import type { GraphJobRecord } from "./record.ts";
 import { heartbeatMs } from "./renewal.ts";
 
 type NodeRemoteContext = {

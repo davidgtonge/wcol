@@ -11,7 +11,8 @@ import type { TaskTimingRecord } from "../node/types.ts";
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { summarizeUsage, type AttemptUsage } from "../../../src/runtime/coordinator/attempt-usage.ts";
 import { outputBucket } from "./plan.ts";
-import type { GraphJobContext, GraphJobRecord } from "./record.ts";
+import type { GraphJobContext } from "./context.ts";
+import type { GraphJobRecord } from "./record.ts";
 import type { TaskFacts } from "./live.ts";
 import { messageOf } from "../../../src/runtime/error-class.ts";
 

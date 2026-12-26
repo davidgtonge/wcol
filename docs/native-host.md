@@ -42,7 +42,7 @@ unchanged.
 
 | Section | Status |
 | --- | --- |
-| 1. One process, threads as CPUs | Implemented: every task of the plan opens in one process, on the thread that first runs it (`Unopened::open`) |
+| 1. One process, threads as CPUs | Implemented: every task of the plan opens in one process, on the thread that first runs it (`Unopened::session`) |
 | 2. Run until blocked | Implemented, tested; each task's time in the ready queue is not measured yet |
 | 3. Run states | Implemented, tested exhaustively: one task's slot (`run.rs`, `run/tests.rs`), and two and three tasks that share a pool (`table.rs`, `table/tests.rs`); no `Failed` state: a failure ends the run |
 | 4. Edges | Implemented, tested, each buffer 64 KiB (`EDGE_BYTES`) |
@@ -168,7 +168,7 @@ Checked on local `main`, 2026-12-10 (first written against `reducer-v2` on 2026-
                         ┌──────────── one process ───────────────────────────────┐
  execution plan ──────► │  tasks: one StreamPoolSession each (scan, reduce, final) │
  (same as Workers)      │                                                          │
-                        │  [mutex: run states + ready queue]                       │
+                        │  [mutex: task slots + ready queue]                       │
                         │      │                                                   │
                         │      ▼                                                   │
                         │  worker 1..N: run a task until blocked                   │
@@ -246,29 +246,31 @@ enum Life<U, T, E> {
     Parked { task: T, queued: bool }, // no thread runs it: blocked, or on the ready queue once
     Running { woken: bool },         // a worker holds it; woken, it runs again before it parks
     Ending,                          // finished: its worker frees it
-    Ended { end: E, held: u64 },     // freed: what is kept of it, and what it held of the budget
+    Ended(E),                        // freed: what is kept of it
 }
 ```
 
-The transitions are pure functions on a slot (`wake`, `start`, `passed`, `park`, `unopen`,
-`ended`). Any pair not in this table is a `BadTransition`, a scheduler bug reported as
-`NativeError::Scheduler`, which fails the run and changes nothing:
+The transitions are pure functions on a slot. Any pair left empty in this table is a
+`BadTransition`, a scheduler bug reported as `NativeError::Scheduler`, which fails the run and
+leaves the slot as it was:
 
-| state | `wake` | `start` | `passed`, blocked | `passed`, finished | other |
-|---|---|---|---|---|---|
-| `Unopened` | stays | `Running` | | | |
-| `Parked`, queued | stays | `Running` | | | |
-| `Parked`, blocked | queued | | | | |
-| `Running` | woken | | `park`: `Parked`, blocked | `Ending` | `unopen`: `Unopened` |
-| `Running`, woken | stays | | `Running`, again | `Ending` | `unopen`: `Unopened` |
-| `Ending` | stays | | | | `ended`: `Ended` |
-| `Ended` | stays | | | | |
+| state | `wake` | `start` | `passed`, blocked | `passed`, finished | `park` | `failed` | `ended` |
+|---|---|---|---|---|---|---|---|
+| `Unopened` | stays | `Running` | | | | | |
+| `Parked`, queued | stays | `Running` | | | | | |
+| `Parked`, blocked | queued | | | | | | |
+| `Running` | woken | | stays, to park | `Ending` | `Parked`, blocked | put back | |
+| `Running`, woken | stays | | `Running`, again | `Ending` | | put back | |
+| `Ending` | stays | | | | | | `Ended` |
+| `Ended` | stays | | | | | | |
 
 **Built** as `wcol-host/src/run_native/run.rs`, with the table both executors own in
 `table.rs`: the slots, the ready queue, each task's completions, the claim queues and the pool,
 and what every executor does to them together (a wake, a start, a pass's end, a task's end, an
-answer to the growths that waited). A completion for a task that has finished is a case of its
-own: the table gives it back to its caller, which drops it with no lock held. A scan that has
+answer to the growths that waited). A completion wakes its task, or, the answer to what a
+running task just asked, waits for its next pass. A read that lands for a task that has finished
+is a case of its own: the table gives it back to its caller, which drops it with no lock held.
+Any other completion for one is a `BadTransition` too. A scan that has
 the rows its limit takes ends with the reads it made ahead still out, so until each lands the
 run holds more than the pool says, by at most the scan's window of reads
 (`a_scan_with_its_rows_ends_while_reads_it_made_ahead_are_out`).
@@ -282,7 +284,7 @@ There is no `Failed` state: a failed task ends the whole run. The threaded execu
 first error (`State::failed`), sets `Shared::cancelled` so a running task stops at its next
 pass, and joins every thread, with the I/O in flight, before any task or lent buffer drops. A
 task that fails, opening or running, goes back in its slot with its edge ends until then
-(`unopen`, `park`), so the first error is its own: a neighbour cannot fail first at an end gone
+(`failed`), so the first error is its own: a neighbour cannot fail first at an end gone
 (`a_task_that_fails_to_open_fails_the_run_with_its_open_not_its_neighbours`).
 
 A panic in a task, as it opens, steps or ends (its sink's flush included), is that task's error
@@ -310,9 +312,11 @@ A panic in a task, as it opens, steps or ends (its sink's flush included), is th
   - a wakeup is never lost;
   - a finished task never runs again.
 
-  These are properties of `wake` and `park`, tested exhaustively on small state spaces:
-  `no_sequence_of_events_queues_twice_loses_a_wakeup_or_runs_a_finished_task` in
-  `run/tests.rs` checks every sequence of up to ten wakes, starts, parks and finishes.
+  These are properties of the transitions and of the table, tested exhaustively on small state
+  spaces: `run/tests.rs` checks every state against every event, and every sequence of up to ten
+  events for one task; `table/tests.rs`
+  (`no_sequence_of_events_breaks_the_table_of_two_tasks_or_three`) checks every state that two
+  or three tasks sharing a pool can reach, with their growths, reads and turns to open.
 - **Spurious wakeups are allowed:** the task steps, makes no progress, and parks. So an event
   need not check whether the task can use it.
 - **Wake sources:**
@@ -1133,7 +1137,7 @@ implemented and tested (6 without local files); 7 is the floor check without gra
 2. **One runner:** a pure core with a single-thread executor and a threaded one. `run_native`
    becomes the single-thread executor. *(Approved for `run_native`, 2026-12-06.)*
 3. **Run until blocked, with Workers' loop.**
-   - One mutex guards the run states, the ready queue, completions and I/O reservations.
+   - One mutex guards the task slots, the ready queue, completions and I/O reservations.
    - A worker owns the session it steps; no lock guards a session.
    - A task parks only by Workers' idle rule. A stalled graph fails with `Stalled`.
    - Fairness is measured, not assumed.

@@ -15,8 +15,8 @@ use std::sync::Arc;
 use duckdb::duckdb_answers;
 use jobs::{
     any_rows_at_limit, capped_json_body, executors, fixture_path, footer, footer_bytes, for_native,
-    hits_subset_path, job, json_body, json_job, json_rows, native, native_answer, query,
-    same_answer, table_answer, thread_counts, FileRun,
+    hits_subset_path, job, json_body, json_job, json_rows, native, native_answer, native_orders,
+    query, same_answer, table_answer, thread_counts, FileRun,
 };
 use wcol::native_job::run_job;
 use wcol_data::error::ErrorClass;
@@ -2742,7 +2742,8 @@ impl wcol_host::run_native::RangeRead for EndsAtAPage<'_> {
 /// which has room for no growth. While one scan's first read is out, the other seven ask to
 /// grow and wait: no task runs, and none is refused, as the read that is out may free memory.
 /// A stop then ends the run as cancelled once the read lands, and a read that fails then fails
-/// it with the read's error. With neither, each growth is refused once nothing is out.
+/// it with the read's error. With neither, each growth is refused once nothing is out, on
+/// either executor.
 #[test]
 fn a_stop_or_a_failed_read_ends_a_run_whose_scans_wait_to_grow() {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -2800,6 +2801,14 @@ fn a_stop_or_a_failed_read_ends_a_run_whose_scans_wait_to_grow() {
         refused(run(&planned, mib, None)),
         "{mib} MiB has room to grow"
     );
+    let JobPlan::Json { exec, .. } = &planned else {
+        panic!("expected json");
+    };
+    for order in native_orders() {
+        let sources = [Source::Memory(&file)];
+        let ran = run_native(exec, &sources, order, mib << 20, |_| Vec::new());
+        assert!(refused(ran.map(|ran| ran.memory)), "{order:?}");
+    }
     for _ in 0..4 {
         match run(&planned, mib, Some(false)) {
             Err(NativeError::Cancelled) => {}
@@ -3103,29 +3112,78 @@ fn a_graph_over_the_budget_is_refused_with_its_floors() {
     ));
 }
 
-/// A threaded run whose reads fail while others are in flight fails with the read's error,
-/// rather than hanging, and drops no buffer an I/O thread still fills: the scope joins every
+/// A run whose reads fail while others are in flight fails with the read's error, rather than
+/// hanging, and drops no buffer an I/O thread still fills: a threaded run's scope joins every
 /// thread before a task goes. Here the source is cut short, so reads past its end fail.
 #[test]
-fn a_threaded_run_fails_with_reads_in_flight() {
+fn a_run_fails_with_reads_in_flight() {
     let file = fixture();
     let sql = "SELECT d, COUNT(*) AS c, SUM(p) AS s FROM t GROUP BY d";
     let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, r#","hashReducers":2"#) else {
         panic!("expected json");
     };
     let cut = &file[..file.len() / 2];
-    for threads in thread_counts() {
-        match run_native(&exec, &[Source::Memory(cut)], threads, u64::MAX, |_| {
+    for executor in executors() {
+        match run_native(&exec, &[Source::Memory(cut)], executor, u64::MAX, |_| {
             Vec::new()
         }) {
             Err(NativeError::Task { error, .. }) => {
                 assert!(
                     error.as_str().contains("out of range"),
-                    "{threads:?}: {error}"
+                    "{executor:?}: {error}"
                 );
-                assert_eq!(error.class(), ErrorClass::BadInput, "{threads:?}: {error}");
+                assert_eq!(error.class(), ErrorClass::BadInput, "{executor:?}: {error}");
             }
-            other => panic!("{threads:?}: {other:?}"),
+            other => panic!("{executor:?}: {other:?}"),
+        }
+    }
+}
+
+/// A sink whose caller stops the run as a step writes to it, or as its task ends and flushes it.
+struct StopsAt<'a> {
+    flush: bool,
+    stop: &'a std::sync::atomic::AtomicBool,
+}
+
+impl std::io::Write for StopsAt<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if !self.flush {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A stop before any task has run, or while one runs, cancels the run. One that comes as the
+/// last task is freed finds nothing left to stop, and the answer stands.
+#[test]
+fn a_stop_cancels_a_run_until_its_last_task_has_finished() {
+    use std::sync::atomic::AtomicBool;
+    use wcol_host::run_native::run_until_stopped;
+    let file = fixture();
+    let sql = "SELECT d, COUNT(*) AS c, SUM(p) AS s FROM t GROUP BY d";
+    let JobPlan::Json { exec, .. } = json_job(&file, sql, 3, r#","hashReducers":2"#) else {
+        panic!("expected json");
+    };
+    let sources = [Source::Memory(&file)];
+    for threads in thread_counts() {
+        for (stopped, flush, cancelled) in [
+            (true, true, true),
+            (false, false, true),
+            (false, true, false),
+        ] {
+            let stop = AtomicBool::new(stopped);
+            let sink = |_| StopsAt { flush, stop: &stop };
+            let ran = run_until_stopped(&exec, &sources, threads, u64::MAX, &stop, sink);
+            let case = format!("{threads:?}, stopped: {stopped}, at the flush: {flush}");
+            match ran.map(drop) {
+                Err(NativeError::Cancelled) => assert!(cancelled, "{case}"),
+                other => assert!(!cancelled && other.is_ok(), "{case}: {other:?}"),
+            }
         }
     }
 }

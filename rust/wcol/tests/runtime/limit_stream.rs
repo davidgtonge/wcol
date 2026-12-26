@@ -17,7 +17,7 @@ use jobs::{hits_subset_path, BATCH_ROWS};
 use serde_json::Value;
 use wcol::native_job::{footer, json_job, plan, run_job, NativeTable};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_host::run_native::{check_budget, Executor, Order, RangeRead, Source, Threads};
+use wcol_host::run_native::{check_budget, Executor, Order, RangeRead, Source, Threads, IO_PLACES};
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::PlannerHints;
 use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};
@@ -243,12 +243,14 @@ fn a_scan_with_its_rows_ends_while_reads_it_made_ahead_are_out() {
         ("SELECT URL FROM hits WHERE AdvEngineID = 0 LIMIT 5", 5),
         ("SELECT URL FROM hits WHERE AdvEngineID = 52 LIMIT 20", 20),
     ];
-    let few_io = Threads {
-        io: 2,
+    let io = |io| Threads {
+        io,
         ..Threads::new(NODES as usize)
     };
+    // With a thread for each place, every read submitted is out at once, and is counted.
+    let on_threads = [io(2), io(16), io(IO_PLACES)].map(Executor::Threads);
     let seeded = (0..12).map(|seed| Order::Seeded(seed).into());
-    for executor in seeded.chain([threads(), few_io.into()]) {
+    for executor in seeded.chain(on_threads) {
         for (sql, want) in cases {
             let (rows, _) = answer_from(sql, &footer, Source::Remote(&sample), executor);
             assert_eq!(rows.len(), want, "{sql} on {executor:?}");
@@ -260,8 +262,10 @@ fn a_scan_with_its_rows_ends_while_reads_it_made_ahead_are_out() {
         }
     }
     let most = sample.most_out.load(Ordering::SeqCst);
+    let windows = NODES as usize * WINDOW_BUFFERS;
+    assert!(windows < IO_PLACES, "the places hold the reads to fewer");
     assert!(
-        (1..=NODES as usize * WINDOW_BUFFERS).contains(&most),
+        (NODES as usize + 1..=windows).contains(&most),
         "{most} reads out at once"
     );
 }

@@ -185,7 +185,7 @@ fn at_share(
 }
 
 /// The pool, and what each task holds of the budget.
-#[cfg_attr(test, derive(Clone))]
+#[cfg_attr(test, derive(Clone, Debug))]
 pub(super) struct Pool {
     free: u64,
     /// Room for the floors of the scans that take turns, while any waits.

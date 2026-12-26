@@ -1,7 +1,7 @@
 //! `run_native`: every task of an execution graph in one process, through `StreamPoolSession`,
 //! the entry Workers use. One runner with two executors (`docs/native-host.md` decision 2,
 //! section 8): [`run_native`] on one thread, or on a pool of workers ([`Executor`]). Both run
-//! each task with the same loop, over the same run states ([`run`]) and edges ([`edge`]); they
+//! each task with the same loop, over the same table of tasks ([`table`], [`run`]) and edges ([`edge`]); they
 //! differ only in what synchronises the scheduling state, and in where I/O runs ([`Host`](task::Host)).
 //!
 //! - **A task runs until blocked:** it applies its completions, moves its edges' buffers,
@@ -65,7 +65,7 @@ use measure::{finish_run, Waited};
 pub use measure::{NativeRun, SinkOutput};
 pub use memory::Memory;
 use memory::Pool;
-pub use run::{BadTransition, Run};
+pub use run::{BadTransition, Life, State};
 pub use single::Order;
 use spill::Spill;
 use task::{Slot, Unopened};

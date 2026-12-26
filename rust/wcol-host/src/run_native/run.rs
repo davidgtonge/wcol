@@ -2,31 +2,33 @@
 //! session: one record of where it is ([`Life`]), and the pure transitions every executor
 //! makes, so the invariants hold whatever synchronises them.
 //!
-//! - A task is never queued twice: only `wake` on one parked and not queued enqueues it.
+//! - A task is never queued twice: only `wake` on one parked and blocked enqueues it.
 //! - A wakeup is never lost: a wake while it runs is kept as `woken`, and its pass's end then
-//!   runs it again instead of parking it.
+//!   runs it again: it does not park.
 //! - A finished task never runs again: nothing leaves `Ending` but its end.
 //!
-//! Each state, and what each event does to it. Any other pair is a scheduler bug, a
-//! [`BadTransition`] that fails the run and changes nothing:
+//! Each state, and what each event makes of it. Any pair left empty is a scheduler bug, a
+//! [`BadTransition`] that fails the run and leaves the state as it was:
 //!
-//! | state             | `wake`      | `start`   | `passed` blocked | `passed` finished | other        |
-//! |-------------------|-------------|-----------|------------------|-------------------|--------------|
-//! | `Unopened`        | stays       | `Running` |                  |                   |              |
-//! | `Parked`, queued  | stays       | `Running` |                  |                   |              |
-//! | `Parked`, blocked | queued      |           |                  |                   |              |
-//! | `Running`         | woken       |           | `park`: `Parked`, blocked | `Ending` | `unopen`: `Unopened` |
-//! | `Running`, woken  | stays       |           | `Running`, again | `Ending`          | `unopen`: `Unopened` |
-//! | `Ending`          | stays       |           |                  |                   | `ended`: `Ended` |
-//! | `Ended`           | stays       |           |                  |                   |              |
+//! | state             | `wake` | `start`   | `passed`, blocked | `passed`, finished | `park`            | `failed` | `ended` |
+//! |-------------------|--------|-----------|-------------------|--------------------|-------------------|----------|---------|
+//! | `Unopened`        | stays  | `Running` |                   |                    |                   |          |         |
+//! | `Parked`, queued  | stays  | `Running` |                   |                    |                   |          |         |
+//! | `Parked`, blocked | queued |           |                   |                    |                   |          |         |
+//! | `Running`         | woken  |           | stays, to park    | `Ending`           | `Parked`, blocked | put back |         |
+//! | `Running`, woken  | stays  |           | `Running`, again  | `Ending`           |                   | put back |         |
+//! | `Ending`          | stays  |           |                   |                    |                   |          | `Ended` |
+//! | `Ended`           | stays  |           |                   |                    |                   |          |         |
 //!
-//! A failed task ends the whole run, so there is no failed state here: its task is parked, or
-//! put back unopened, and kept until the run has stopped. The threaded executor keeps the
-//! failure beside the table and cancels the other workers' tasks.
+//! There is no failed state, as a failed task ends the whole run: one that fails to open or to
+//! run is put back as it was taken, `Unopened` or `Parked`, and kept until the run has stopped,
+//! and one that fails as it is freed stays `Ending`. The threaded executor keeps the failure
+//! beside the table and cancels the other workers' tasks.
 
 /// A task's place in an executor's table, and the one record of where it is in its life. `U`
 /// is a task not opened yet, `T` one open, and `E` one's end.
-pub(super) enum Life<U, T, E> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Life<U, T, E> {
     /// Not run yet: on the ready queue, or waiting its turn to open. Its session opens where
     /// it first runs.
     Unopened(U),
@@ -36,41 +38,18 @@ pub(super) enum Life<U, T, E> {
     Running { woken: bool },
     /// Finished: its worker frees it, and it never runs again.
     Ending,
-    /// Freed: what is kept of it, and the most it `held` of the budget, as the pool says.
-    Ended { end: E, held: u64 },
+    /// Freed: what is kept of it.
+    Ended(E),
 }
 
-/// What a scheduler error calls the state of a task's [`Life`].
+/// Where a task is in its life, alone.
+pub type State = Life<(), (), ()>;
+
+/// An executor asked for a transition its task's state does not allow: a scheduler bug.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Run {
-    /// Blocked, and not queued.
-    Idle,
-    /// On the ready queue, once.
-    Queued,
-    Running,
-    /// Running, and woken since it started: it runs again before it idles.
-    Notified,
-    Finished,
-}
-
-impl<U, T, E> Life<U, T, E> {
-    pub(super) fn run(&self) -> Run {
-        match self {
-            Life::Unopened(_) | Life::Parked { queued: true, .. } => Run::Queued,
-            Life::Parked { queued: false, .. } => Run::Idle,
-            Life::Running { woken: false } => Run::Running,
-            Life::Running { woken: true } => Run::Notified,
-            Life::Ending | Life::Ended { .. } => Run::Finished,
-        }
-    }
-
-    /// The scheduler bug of asking this state for `to`.
-    pub(super) fn bad(&self, to: &'static str) -> BadTransition {
-        BadTransition {
-            from: self.run(),
-            to,
-        }
-    }
+pub struct BadTransition {
+    pub from: State,
+    pub to: &'static str,
 }
 
 /// Whether a wake put the task on the ready queue.
@@ -80,70 +59,11 @@ pub(super) enum Enqueue {
     No,
 }
 
-/// An executor asked for a transition its task's state does not allow: a scheduler bug.
+/// A task out of its slot, in the hands of the worker that runs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BadTransition {
-    pub from: Run,
-    pub to: &'static str,
-}
-
-/// An event for the task: an edge moved, an input ended, or I/O completed. Spurious wakes are
-/// fine: the task steps, makes no progress, and parks.
-pub(super) fn wake<U, T, E>(life: &mut Life<U, T, E>) -> Enqueue {
-    match life {
-        Life::Parked {
-            queued: queued @ false,
-            ..
-        } => {
-            *queued = true;
-            Enqueue::Yes
-        }
-        Life::Running { woken } => {
-            *woken = true;
-            Enqueue::No
-        }
-        // Queued already, or never to run again.
-        Life::Unopened(_)
-        | Life::Parked { queued: true, .. }
-        | Life::Ending
-        | Life::Ended { .. } => Enqueue::No,
-    }
-}
-
-/// A task an executor took from the ready queue to run.
-pub(super) enum Started<U, T> {
+pub(super) enum Taken<U, T> {
     Unopened(U),
-    Parked(T),
-}
-
-/// An executor took the task from the ready queue: the task, its slot left running.
-pub(super) fn start<U, T, E>(life: &mut Life<U, T, E>) -> Result<Started<U, T>, BadTransition> {
-    match std::mem::replace(life, Life::Running { woken: false }) {
-        Life::Unopened(unopened) => Ok(Started::Unopened(unopened)),
-        Life::Parked { task, queued: true } => Ok(Started::Parked(task)),
-        other @ (Life::Parked { queued: false, .. }
-        | Life::Running { .. }
-        | Life::Ending
-        | Life::Ended { .. }) => {
-            let bad = other.bad("start");
-            *life = other;
-            Err(bad)
-        }
-    }
-}
-
-/// The task's open failed: it goes back in its slot, with its edge ends, until the run it
-/// failed has stopped.
-pub(super) fn unopen<U, T, E>(life: &mut Life<U, T, E>, task: U) -> Result<(), BadTransition> {
-    match life {
-        Life::Running { .. } => {
-            *life = Life::Unopened(task);
-            Ok(())
-        }
-        Life::Unopened(_) | Life::Parked { .. } | Life::Ending | Life::Ended { .. } => {
-            Err(life.bad("open"))
-        }
-    }
+    Open(T),
 }
 
 /// What the worker that holds a task does once a pass of it is over.
@@ -151,65 +71,128 @@ pub(super) fn unopen<U, T, E>(life: &mut Life<U, T, E>, task: U) -> Result<(), B
 pub(super) enum Passed {
     /// An event came while it ran: run it again.
     Again,
-    /// It is blocked: [`park`] it.
+    /// It is blocked: [`Life::park`] it.
     Park,
-    /// It finished: free it, then say it [`ended`].
+    /// It finished: free it, then say it [`Life::ended`].
     End,
 }
 
-/// A pass of the task is over: `finished`, its session done and every output it holds taken,
-/// or blocked.
-pub(super) fn passed<U, T, E>(
-    life: &mut Life<U, T, E>,
-    finished: bool,
-) -> Result<Passed, BadTransition> {
-    match life {
-        Life::Running { .. } if finished => {
-            *life = Life::Ending;
-            Ok(Passed::End)
-        }
-        Life::Running { woken: true } => {
-            *life = Life::Running { woken: false };
-            Ok(Passed::Again)
-        }
-        Life::Running { woken: false } => Ok(Passed::Park),
-        Life::Unopened(_) | Life::Parked { .. } | Life::Ending | Life::Ended { .. } => {
-            Err(life.bad(if finished { "finish" } else { "park" }))
+impl<U, T, E> Life<U, T, E> {
+    pub(super) fn state(&self) -> State {
+        match *self {
+            Life::Unopened(_) => Life::Unopened(()),
+            Life::Parked { queued, .. } => Life::Parked { task: (), queued },
+            Life::Running { woken } => Life::Running { woken },
+            Life::Ending => Life::Ending,
+            Life::Ended(_) => Life::Ended(()),
         }
     }
-}
 
-/// Put the blocked `task` back in its slot. A task whose pass failed is kept the same way,
-/// with its edge ends, until the run it failed has stopped.
-pub(super) fn park<U, T, E>(life: &mut Life<U, T, E>, task: T) -> Result<(), BadTransition> {
-    match life {
-        Life::Running { .. } => {
-            *life = Life::Parked {
-                task,
-                queued: false,
-            };
-            Ok(())
+    /// The scheduler bug of asking this state for `to`.
+    pub(super) fn bad(&self, to: &'static str) -> BadTransition {
+        let from = self.state();
+        BadTransition { from, to }
+    }
+
+    /// An event for the task: an edge moved, an input ended, or I/O completed. Spurious wakes
+    /// are fine: the task steps, makes no progress, and parks.
+    pub(super) fn wake(&mut self) -> Enqueue {
+        match self {
+            Life::Parked {
+                queued: queued @ false,
+                ..
+            } => {
+                *queued = true;
+                return Enqueue::Yes;
+            }
+            Life::Running { woken } => *woken = true,
+            // Queued already, or never to run again.
+            Life::Unopened(_)
+            | Life::Parked { queued: true, .. }
+            | Life::Ending
+            | Life::Ended(_) => {}
         }
-        Life::Unopened(_) | Life::Parked { .. } | Life::Ending | Life::Ended { .. } => {
-            Err(life.bad("park"))
+        Enqueue::No
+    }
+
+    /// An executor took the task from the ready queue: the task, its slot left running.
+    pub(super) fn start(&mut self) -> Result<Taken<U, T>, BadTransition> {
+        match std::mem::replace(self, Life::Running { woken: false }) {
+            Life::Unopened(task) => Ok(Taken::Unopened(task)),
+            Life::Parked { task, queued: true } => Ok(Taken::Open(task)),
+            other @ (Life::Parked { queued: false, .. }
+            | Life::Running { .. }
+            | Life::Ending
+            | Life::Ended(_)) => {
+                *self = other;
+                Err(self.bad("start"))
+            }
         }
     }
-}
 
-/// The finished task is freed: `end` is what is kept of it, and `held` the most it held of the
-/// budget.
-pub(super) fn ended<U, T, E>(
-    life: &mut Life<U, T, E>,
-    end: E,
-    held: u64,
-) -> Result<(), BadTransition> {
-    match life {
-        Life::Ending => {
-            *life = Life::Ended { end, held };
-            Ok(())
+    /// A pass of the task is over: `finished`, its session done and every output it holds
+    /// taken, or blocked.
+    pub(super) fn passed(&mut self, finished: bool) -> Result<Passed, BadTransition> {
+        match (&*self, finished) {
+            (Life::Running { .. }, true) => {
+                *self = Life::Ending;
+                Ok(Passed::End)
+            }
+            (Life::Running { woken: true }, false) => {
+                *self = Life::Running { woken: false };
+                Ok(Passed::Again)
+            }
+            (Life::Running { woken: false }, false) => Ok(Passed::Park),
+            (Life::Unopened(_) | Life::Parked { .. } | Life::Ending | Life::Ended(_), _) => {
+                Err(self.bad(if finished { "finish" } else { "block" }))
+            }
         }
-        Life::Unopened(_) | Life::Parked { .. } | Life::Running { .. } | Life::Ended { .. } => {
-            Err(life.bad("end"))
+    }
+
+    /// Put the blocked `task` back in its slot.
+    pub(super) fn park(&mut self, task: T) -> Result<(), BadTransition> {
+        match self {
+            Life::Running { woken: false } => {
+                let queued = false;
+                *self = Life::Parked { task, queued };
+                Ok(())
+            }
+            Life::Running { woken: true }
+            | Life::Unopened(_)
+            | Life::Parked { .. }
+            | Life::Ending
+            | Life::Ended(_) => Err(self.bad("park")),
+        }
+    }
+
+    /// The task failed to open, or to run: put it back with its edge ends until the run it
+    /// failed has stopped, so that no neighbour fails first at an end gone.
+    pub(super) fn failed(&mut self, task: Taken<U, T>) -> Result<(), BadTransition> {
+        match self {
+            Life::Running { .. } => {
+                let queued = false;
+                *self = match task {
+                    Taken::Unopened(task) => Life::Unopened(task),
+                    Taken::Open(task) => Life::Parked { task, queued },
+                };
+                Ok(())
+            }
+            Life::Unopened(_) | Life::Parked { .. } | Life::Ending | Life::Ended(_) => {
+                Err(self.bad("fail"))
+            }
+        }
+    }
+
+    /// The finished task is freed: `end` gives what is kept of it.
+    pub(super) fn ended(&mut self, end: impl FnOnce() -> E) -> Result<(), BadTransition> {
+        match self {
+            Life::Ending => {
+                *self = Life::Ended(end());
+                Ok(())
+            }
+            Life::Unopened(_) | Life::Parked { .. } | Life::Running { .. } | Life::Ended(_) => {
+                Err(self.bad("end"))
+            }
         }
     }
 }

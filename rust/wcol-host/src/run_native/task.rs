@@ -23,7 +23,7 @@ use wcol_data::error::{WcolError, WcolResult};
 use super::error::task_error;
 use super::io::{Completion, Io, Read};
 use super::measure::{Ended, Measured};
-use super::run::Life;
+use super::run::{BadTransition, Life};
 use super::spill::{Lent, Spill, SpillOp};
 use super::wiring::TaskPorts;
 use super::{NativeError, Wait, BUDGET_SHARE, RUN_PARTS};
@@ -91,7 +91,7 @@ pub(super) fn ended<W>(slots: Vec<Slot<W>>) -> Result<Vec<Ended<W>>, NativeError
         .into_iter()
         .map(|slot| {
             let to = match slot {
-                Slot::Ended { end, held } => return Ok(Ended { held, ..end }),
+                Slot::Ended(end) => return Ok(end),
                 Slot::Unopened(_) => "the run's end, never run",
                 Slot::Parked { .. } => "the run's end, unfinished",
                 Slot::Running { .. } | Slot::Ending => "the run's end, while a worker holds it",
@@ -130,14 +130,14 @@ pub(super) trait Host {
     /// before the op is (§5): `false` when none is free, and the task then waits for room.
     fn reserve(&mut self, at: usize) -> bool;
     /// Submit I/O of task `at` into the place [`Host::reserve`] gave it.
-    fn submit(&mut self, at: usize, io: Io);
+    fn submit(&mut self, at: usize, io: Io) -> Result<(), BadTransition>;
     /// Task `at`'s spill op needs no I/O: complete it.
-    fn spilled(&mut self, at: usize);
+    fn spilled(&mut self, at: usize) -> Result<(), BadTransition>;
     /// Grant task `at` its growth from the pool, or refuse it, and complete the op with the
     /// answer: now, or once memory comes back.
-    fn grow(&mut self, at: usize, plan: GrowPlan);
+    fn grow(&mut self, at: usize, plan: GrowPlan) -> Result<(), BadTransition>;
     /// Task `at` has grown: its growth's temporary bytes go back to the pool.
-    fn grown(&mut self, at: usize);
+    fn grown(&mut self, at: usize) -> Result<(), BadTransition>;
     /// Another task failed, and the run stops.
     fn cancelled(&self) -> bool;
 }
@@ -158,9 +158,7 @@ pub(super) struct Unopened<W> {
 impl<W> Unopened<W> {
     /// Open the task's session, on the thread that first runs it, and what opening measured:
     /// tasks open in parallel, and a worker starts on its first task as soon as that one is
-    /// open. Every floor was reserved before any task opened ([`prepare`](super::prepare)). A
-    /// task that fails to open is put back in its slot with its edge ends, as one that fails
-    /// running is: the run fails before they drop, so no neighbour fails first at an end gone.
+    /// open. Every floor was reserved before any task opened ([`prepare`](super::prepare)).
     pub(super) fn session(&self) -> Result<(StreamPoolSession, Measured), NativeError> {
         let opening = Instant::now();
         let mut measured = Measured::default();
@@ -209,7 +207,7 @@ impl<W> Slot<W> {
         match self {
             Slot::Unopened(unopened) => unopened.ports.tier,
             Slot::Parked { task, .. } => task.ports.tier,
-            Slot::Running { .. } | Slot::Ending | Slot::Ended { .. } => u32::MAX,
+            Slot::Running { .. } | Slot::Ending | Slot::Ended(_) => u32::MAX,
         }
     }
 }
@@ -221,7 +219,7 @@ pub(super) fn waiting<W: Write>(slots: &[Slot<W>]) -> Vec<(u32, Wait)> {
         .filter_map(|slot| match slot {
             Slot::Parked { task, .. } => Some((task.id, task.wait())),
             // Queued until it first runs, so never what a stall waits on.
-            Slot::Unopened(_) | Slot::Running { .. } | Slot::Ending | Slot::Ended { .. } => None,
+            Slot::Unopened(_) | Slot::Running { .. } | Slot::Ending | Slot::Ended(_) => None,
         })
         .collect()
 }
@@ -283,7 +281,7 @@ impl<W: Write> Task<W> {
             // A granted growth is done in the step after its answer is applied.
             if self.spill.op == SpillOp::Granted {
                 self.spill.op = SpillOp::None;
-                host.grown(at);
+                host.grown(at)?;
             }
             progress |= self.take_read(at, host)?;
             if status & STEP_SPILL_EXEC != 0 {
@@ -427,7 +425,7 @@ impl<W: Write> Task<W> {
             len: read.len as usize,
             into,
         };
-        host.submit(at, Io::Read(read));
+        host.submit(at, Io::Read(read))?;
         Ok(true)
     }
 
@@ -449,14 +447,14 @@ impl<W: Write> Task<W> {
                     let plan = decode_grow(session.spill_append_bytes())
                         .map_err(|err| task_error(id, err))?;
                     spill.op = SpillOp::Asked;
-                    host.grow(at, plan);
+                    host.grow(at, plan)?;
                     return Ok(true);
                 }
                 // Each part is written once its put completes, and nothing syncs a run that lives
                 // only as long as its task.
                 SpillStep::Commit => {
                     spill.op = SpillOp::Out;
-                    host.spilled(at);
+                    host.spilled(at)?;
                     return Ok(true);
                 }
                 SpillStep::Run(run) => run,
@@ -499,7 +497,7 @@ impl<W: Write> Task<W> {
         };
         spill.op = SpillOp::Out;
         let submitted = Instant::now();
-        host.submit(at, Io::Spill { io, submitted });
+        host.submit(at, Io::Spill { io, submitted })?;
         Ok(true)
     }
 

@@ -85,6 +85,7 @@ pub(super) struct Read {
     pub(super) into: Box<[u8]>,
 }
 
+#[cfg_attr(test, derive(Clone, Debug))]
 pub(super) enum Completion {
     /// A read's buffer, given back with its first `len` bytes read.
     Read {

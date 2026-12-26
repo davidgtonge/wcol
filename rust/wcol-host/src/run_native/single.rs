@@ -14,8 +14,7 @@ use super::io::{run_io, Completion, Io};
 use super::measure::Ended;
 use super::memory::{Memory, Pool};
 use super::pick::{earliest_tier, SplitMix};
-use super::run::{idle, Idle, Outstanding, Passed, Started};
-use super::table::Taken;
+use super::run::{idle, BadTransition, Idle, Outstanding, Passed, Taken};
 use super::task::{ended, waiting, Host, Slot, Table};
 use wcol_data::error::WcolResult;
 
@@ -53,7 +52,7 @@ pub(super) fn run<W: Write>(
         },
     };
     loop {
-        sched.deliver_due();
+        sched.deliver_due()?;
         let Some(index) = sched.next_ready() else {
             let out = Outstanding {
                 running: 0,
@@ -72,7 +71,7 @@ pub(super) fn run<W: Write>(
                     sched.clock = due.unwrap_or(sched.clock);
                 }
                 Idle::RefuseGrowths => {
-                    table.refuse_growths();
+                    table.refuse_growths()?;
                 }
                 Idle::Stalled => {
                     let waiting = waiting(table.slots());
@@ -82,12 +81,12 @@ pub(super) fn run<W: Write>(
             continue;
         };
         sched.clock += 1;
-        let Some(Taken { at, task }) = sched.table.start(index)? else {
+        let Some((at, task)) = sched.table.start(index)? else {
             continue;
         };
         let mut task = match task {
-            Started::Parked(task) => task,
-            Started::Unopened(unopened) => {
+            Taken::Open(task) => task,
+            Taken::Unopened(unopened) => {
                 let session = unopened.session()?;
                 unopened.opened(session)
             }
@@ -98,7 +97,8 @@ pub(super) fn run<W: Write>(
                 Passed::Again => continue,
                 Passed::Park => sched.table.park(at, task)?,
                 Passed::End => {
-                    sched.table.ended(at, task.end()?)?;
+                    let end = task.end()?;
+                    sched.table.ended(at, |held| Ended { held, ..end })?;
                 }
             }
             break;
@@ -137,32 +137,33 @@ impl<W> Sched<'_, W> {
     }
 
     /// Queue `completion` for task `at`, which runs: now, or after a seeded delay.
-    fn complete(&mut self, at: usize, completion: Completion) {
+    fn complete(&mut self, at: usize, completion: Completion) -> Result<(), BadTransition> {
         let delay = match &mut self.pick {
             None => 0,
             Some(rng) => rng.below(MAX_IO_DELAY + 1),
         };
         if delay == 0 {
-            self.table.answer(at, completion);
-        } else {
-            self.pending.push(Pending {
-                due: self.clock + delay,
-                task: at,
-                completion,
-            });
+            return self.table.answer(at, completion);
         }
+        self.pending.push(Pending {
+            due: self.clock + delay,
+            task: at,
+            completion,
+        });
+        Ok(())
     }
 
-    fn deliver_due(&mut self) {
+    fn deliver_due(&mut self) -> Result<(), BadTransition> {
         let clock = self.clock;
         let (due, later): (Vec<Pending>, Vec<Pending>) = std::mem::take(&mut self.pending)
             .into_iter()
             .partition(|io| io.due <= clock);
         self.pending = later;
         for io in due {
-            // One for a task that has ended is dropped here.
-            self.table.landed(io.task, io.completion);
+            // A read that lands for a task that has ended is dropped here.
+            self.table.landed(io.task, io.completion)?;
         }
+        Ok(())
     }
 }
 
@@ -189,25 +190,27 @@ impl<W> Host for Sched<'_, W> {
         true
     }
 
-    fn submit(&mut self, at: usize, job: Io) {
+    fn submit(&mut self, at: usize, job: Io) -> Result<(), BadTransition> {
         let completion = run_io(self.sources, job);
-        self.complete(at, completion);
+        self.complete(at, completion)
     }
 
-    fn spilled(&mut self, at: usize) {
+    fn spilled(&mut self, at: usize) -> Result<(), BadTransition> {
         let waited = Duration::ZERO;
-        self.complete(at, Completion::Spilled { waited });
+        self.complete(at, Completion::Spilled { waited })
     }
 
-    fn grow(&mut self, at: usize, plan: GrowPlan) {
-        if let Some(ok) = self.table.pool.grow(at, plan) {
-            self.complete(at, Completion::Grown(Grant::of(ok)));
+    fn grow(&mut self, at: usize, plan: GrowPlan) -> Result<(), BadTransition> {
+        match self.table.pool.grow(at, plan) {
+            Some(ok) => self.complete(at, Completion::Grown(Grant::of(ok))),
+            // It waits for room, and is answered from the pool.
+            None => Ok(()),
         }
     }
 
-    fn grown(&mut self, at: usize) {
+    fn grown(&mut self, at: usize) -> Result<(), BadTransition> {
         self.table.pool.grown(at);
-        self.table.grant_growths();
+        self.table.grant_growths().map(drop)
     }
 
     fn cancelled(&self) -> bool {

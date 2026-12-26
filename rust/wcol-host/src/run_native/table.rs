@@ -6,37 +6,33 @@
 //!
 //! - **A task is on the ready queue exactly while its slot says so:** unopened and not waiting
 //!   its turn, or parked and queued.
-//! - **A completion waits only for a task that will apply it:** one that lands for a task
-//!   finished already comes back to the caller to drop, and one that lands for any other
-//!   wakes it in the same call, so none waits with a task that nothing will run.
+//! - **A completion waits only for a task that will apply it:** one that lands wakes its task in
+//!   the same call, and a read that lands for a task finished already comes back to the caller
+//!   to drop. A task finishes with no other op out, and is answered only while it runs: any
+//!   other is a scheduler bug, as [`super::run`]'s transitions have theirs.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use wcol_exec::transport::spill::Grant;
 
 use super::claims::Claims;
 use super::io::Completion;
 use super::memory::Pool;
-use super::run::{
-    ended, park, passed, start, unopen, wake, BadTransition, Enqueue, Life, Passed, Started,
-};
+use super::run::{BadTransition, Enqueue, Life, Passed, Taken};
 
 /// The table of tasks not opened yet `U`, open `T` and ended `E`.
 pub(super) struct Table<U, T, E> {
     slots: Vec<Life<U, T, E>>,
     ready: Vec<usize>,
     completions: Vec<VecDeque<Completion>>,
+    /// Whether any of a task's `completions` wait, set and cleared with them.
+    pending: Arc<[AtomicBool]>,
     pub claims: Claims,
     pub pool: Pool,
     /// Tasks not ended yet.
     unfinished: usize,
-}
-
-/// Growths answered after they waited: their tasks, each with the answer among its completions,
-/// and how many tasks the answers and the room freed put on the ready queue.
-pub(super) struct Answered {
-    pub tasks: Vec<usize>,
-    pub queued: usize,
 }
 
 /// What became of a completion.
@@ -48,18 +44,13 @@ pub(super) enum Landed {
     Late(Completion),
 }
 
-/// The task an executor took from the ready queue, and where it is in the table.
-pub(super) struct Taken<U, T> {
-    pub at: usize,
-    pub task: Started<U, T>,
-}
-
 impl<U, T, E> Table<U, T, E> {
     /// `slots`, each unopened or parked and queued, all ready.
     pub fn new(slots: Vec<Life<U, T, E>>, claims: Claims, pool: Pool) -> Self {
         Self {
             ready: (0..slots.len()).collect(),
             completions: slots.iter().map(|_| VecDeque::new()).collect(),
+            pending: slots.iter().map(|_| AtomicBool::new(false)).collect(),
             unfinished: slots.len(),
             slots,
             claims,
@@ -76,6 +67,13 @@ impl<U, T, E> Table<U, T, E> {
         &self.ready
     }
 
+    /// Whether completions wait for each task, to read where the table is locked away: a pass
+    /// need not take the lock to find none. One that lands wakes its task, so one missed here
+    /// is seen when the task runs again.
+    pub fn pending(&self) -> Arc<[AtomicBool]> {
+        self.pending.clone()
+    }
+
     pub fn unfinished(&self) -> usize {
         self.unfinished
     }
@@ -87,26 +85,21 @@ impl<U, T, E> Table<U, T, E> {
 
     /// An event for task `at`.
     pub fn wake(&mut self, at: usize) -> Enqueue {
-        let enqueue = wake(&mut self.slots[at]);
+        let enqueue = self.slots[at].wake();
         if enqueue == Enqueue::Yes {
             self.ready.push(at);
         }
         enqueue
     }
 
-    /// Take the ready queue's task at `index` to run: `None` for a scan that waits its turn,
-    /// which is queued again once a task ends ([`Pool::open`]).
-    pub fn start(&mut self, index: usize) -> Result<Option<Taken<U, T>>, BadTransition> {
+    /// Take the ready queue's task at `index` to run, and where it is in the table: `None` for
+    /// a scan that waits its turn, which is queued again once a task ends ([`Pool::open`]).
+    pub fn start(&mut self, index: usize) -> Result<Option<(usize, Taken<U, T>)>, BadTransition> {
         let at = self.ready.swap_remove(index);
         if !self.pool.open(at) {
             return Ok(None);
         }
-        start(&mut self.slots[at]).map(|task| Some(Taken { at, task }))
-    }
-
-    /// Task `at`'s open failed: it is kept, unopened, until the run it failed has stopped.
-    pub fn unopen(&mut self, at: usize, task: U) -> Result<(), BadTransition> {
-        unopen(&mut self.slots[at], task)
+        Ok(Some((at, self.slots[at].start()?)))
     }
 
     /// A pass of task `at` is over, `finished` or blocked: what its worker does next, and, of a
@@ -116,82 +109,99 @@ impl<U, T, E> Table<U, T, E> {
         at: usize,
         finished: bool,
     ) -> Result<(Passed, VecDeque<Completion>), BadTransition> {
-        let passed = passed(&mut self.slots[at], finished)?;
+        let passed = self.slots[at].passed(finished)?;
         let late = match passed {
-            Passed::End => std::mem::take(&mut self.completions[at]),
+            Passed::End => self.completions(at),
             Passed::Again | Passed::Park => VecDeque::new(),
         };
         Ok((passed, late))
     }
 
-    /// Put task `at` back: blocked, or kept until the run its pass failed has stopped.
+    /// Put the blocked task `at` back.
     pub fn park(&mut self, at: usize, task: T) -> Result<(), BadTransition> {
-        park(&mut self.slots[at], task)
+        self.slots[at].park(task)
     }
 
-    /// Task `at` is freed, its memory credited now: the scans there is room for are ready, and
-    /// the growths there is room for granted.
-    pub fn ended(&mut self, at: usize, end: E) -> Result<Answered, BadTransition> {
-        let held = self.pool.ended(at);
-        ended(&mut self.slots[at], end, held)?;
+    /// Task `at` failed to open, or to run: it is kept until the run it failed has stopped.
+    pub fn failed(&mut self, at: usize, task: Taken<U, T>) -> Result<(), BadTransition> {
+        self.slots[at].failed(task)
+    }
+
+    /// Task `at` is freed, its memory credited now, and its `end` made of the most it held of
+    /// the budget: the scans there is room for are ready, and the growths there is room for
+    /// granted. How many tasks that put on the ready queue.
+    pub fn ended(&mut self, at: usize, end: impl FnOnce(u64) -> E) -> Result<usize, BadTransition> {
+        let pool = &mut self.pool;
+        self.slots[at].ended(|| end(pool.ended(at)))?;
         self.unfinished -= 1;
         let woken = self.pool.woken();
         self.ready.extend(&woken);
-        let mut answered = self.grant_growths();
-        answered.queued += woken.len();
-        Ok(answered)
+        Ok(woken.len() + self.grant_growths()?)
     }
 
     /// The completions that wait for task `at`, oldest first.
     pub fn completions(&mut self, at: usize) -> VecDeque<Completion> {
+        self.pending[at].store(false, Ordering::Relaxed);
         std::mem::take(&mut self.completions[at])
+    }
+
+    fn keep(&mut self, at: usize, completion: Completion) {
+        self.completions[at].push_back(completion);
+        self.pending[at].store(true, Ordering::Release);
     }
 
     /// A completion for task `at` from outside its pass, as I/O that landed: it waits for the
     /// task, which is woken to apply it, unless the task has finished.
-    pub fn landed(&mut self, at: usize, completion: Completion) -> Landed {
-        match self.slots[at] {
-            Life::Ending | Life::Ended { .. } => Landed::Late(completion),
-            Life::Unopened(_) | Life::Parked { .. } | Life::Running { .. } => {
-                self.completions[at].push_back(completion);
-                Landed::Waits(self.wake(at))
+    pub fn landed(&mut self, at: usize, completion: Completion) -> Result<Landed, BadTransition> {
+        match (&self.slots[at], &completion) {
+            (Life::Unopened(_), _) => Err(self.slots[at].bad("take a completion")),
+            (Life::Parked { .. } | Life::Running { .. }, _) => {
+                self.keep(at, completion);
+                Ok(Landed::Waits(self.wake(at)))
+            }
+            (Life::Ending | Life::Ended(_), Completion::Read { .. } | Completion::Failed(_)) => {
+                Ok(Landed::Late(completion))
+            }
+            (Life::Ending | Life::Ended(_), Completion::Spilled { .. } | Completion::Grown(_)) => {
+                Err(self.slots[at].bad("take a completion"))
             }
         }
     }
 
     /// The answer to what task `at` asked in the pass it is running, which goes on to apply
-    /// it: no wake. Were the task in any other state, the answer has landed.
-    pub fn answer(&mut self, at: usize, completion: Completion) -> Landed {
-        match self.slots[at] {
+    /// it: no wake.
+    pub fn answer(&mut self, at: usize, completion: Completion) -> Result<(), BadTransition> {
+        match &self.slots[at] {
             Life::Running { .. } => {
-                self.completions[at].push_back(completion);
-                Landed::Waits(Enqueue::No)
+                self.keep(at, completion);
+                Ok(())
             }
-            Life::Unopened(_) | Life::Parked { .. } | Life::Ending | Life::Ended { .. } => {
-                self.landed(at, completion)
+            other @ (Life::Unopened(_) | Life::Parked { .. } | Life::Ending | Life::Ended(_)) => {
+                Err(other.bad("take an answer"))
             }
         }
     }
 
-    /// Grant the waiting growths that memory given back has room for.
-    pub fn grant_growths(&mut self) -> Answered {
+    /// Grant the waiting growths that memory given back has room for: how many tasks that put
+    /// on the ready queue.
+    pub fn grant_growths(&mut self) -> Result<usize, BadTransition> {
         let granted = self.pool.granted();
         self.answer_growths(granted, Grant::Granted)
     }
 
-    /// Refuse the waiting growths: no task runs that could give memory back.
-    pub fn refuse_growths(&mut self) -> Answered {
+    /// Refuse the waiting growths, as no task runs that could give memory back: how many tasks
+    /// that put on the ready queue.
+    pub fn refuse_growths(&mut self) -> Result<usize, BadTransition> {
         let refused = self.pool.refuse_waiting();
         self.answer_growths(refused, Grant::Refused)
     }
 
-    fn answer_growths(&mut self, tasks: Vec<usize>, grant: Grant) -> Answered {
-        let mut queued = 0;
-        for &at in &tasks {
-            let landed = self.landed(at, Completion::Grown(grant));
-            queued += usize::from(matches!(landed, Landed::Waits(Enqueue::Yes)));
+    fn answer_growths(&mut self, tasks: Vec<usize>, grant: Grant) -> Result<usize, BadTransition> {
+        let before = self.ready.len();
+        for at in tasks {
+            self.landed(at, Completion::Grown(grant))?;
         }
-        Answered { tasks, queued }
+        Ok(self.ready.len() - before)
     }
 }
 

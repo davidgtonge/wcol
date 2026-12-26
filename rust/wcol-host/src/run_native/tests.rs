@@ -264,21 +264,19 @@ fn a_completion_for_a_finished_task_comes_back_to_drop() {
         Claims::new(&[]),
         unbounded(1),
     );
-    let Ok(Some(table::Taken { at: 0, task })) = table.start(0) else {
-        panic!("the one ready task starts");
+    let Ok(Some((0, run::Taken::Open(task)))) = table.start(0) else {
+        panic!("the one ready task, which is open, starts");
     };
-    let run::Started::Parked(task) = task else {
-        panic!("it was open");
-    };
-    let is_late = |landed| matches!(landed, table::Landed::Late(_));
+    let is_late = |landed| matches!(landed, Ok(table::Landed::Late(_)));
     assert!(!is_late(table.landed(0, read(1))));
     assert_eq!(table.completions(0).len(), 1);
-    assert!(!is_late(table.answer(0, read(2))));
+    table.answer(0, read(2)).unwrap();
     let (passed, late) = table.passed(0, true).unwrap();
     assert_eq!((passed, late.len()), (run::Passed::End, 1));
     assert!(is_late(table.landed(0, read(3))), "kept while it ends");
-    assert!(table.ended(0, task.end().unwrap()).is_ok());
-    assert!(is_late(table.answer(0, read(4))), "kept once ended");
+    let end = task.end().unwrap();
+    assert!(table.ended(0, |_| end).is_ok());
+    assert!(is_late(table.landed(0, read(4))), "kept once ended");
     assert!(table.completions(0).is_empty());
     assert_eq!((table.unfinished(), table.wake(0)), (0, run::Enqueue::No));
 }

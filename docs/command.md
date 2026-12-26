@@ -194,7 +194,7 @@ wcol hits_subset_500k.parquet "SELECT Region FROM hits"
 ```
 
 ```text
-unknown column
+unknown column "Region"
 ```
 
 | Message | What to do |
@@ -206,7 +206,7 @@ unknown column
 | `…: its bucket is in …, not …` | Set `AWS_REGION` to what the message says |
 | `…: its server …`, `…: no connection to its server …` | The server is slow, busy or away. WCOL has already asked four times, so try later |
 | `not a Parquet file` | Check the path. WCOL reads Parquet, and CSV if the name ends in `.csv` or `.tsv` |
-| `unknown column` | Check the name. Case does not matter |
+| `unknown column "…"` | Check the name. Case does not matter |
 | `FROM … is not a table in sources` | Call the table `hits`, or name it with `--table` or `--source` |
 | `sql is not supported by the planner: …` | WCOL [does not run this SQL](queries.md#write-this-instead). The rest of the message says which part |
 | `the query took longer than --timeout …` | Raise `--timeout`, or ask for less |

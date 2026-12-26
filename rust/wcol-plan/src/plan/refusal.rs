@@ -92,13 +92,14 @@ impl From<sql_parser::PlanError> for WcolError {
             sql_parser::PlanError::Unsupported(_) | sql_parser::PlanError::UnsupportedFor(..) => {
                 ErrorClass::Refused
             }
-            sql_parser::PlanError::UnknownColumn
+            sql_parser::PlanError::UnknownColumn(_)
             | sql_parser::PlanError::TextForNumber
             | sql_parser::PlanError::NumberForText
             | sql_parser::PlanError::LiteralType(_)
-            | sql_parser::PlanError::UnknownTable
-            | sql_parser::PlanError::AmbiguousColumn
+            | sql_parser::PlanError::UnknownTable(_)
+            | sql_parser::PlanError::AmbiguousColumn { .. }
             | sql_parser::PlanError::Invalid(_) => ErrorClass::BadInput,
+            sql_parser::PlanError::Bug(_) => ErrorClass::Bug,
         };
         WcolError::new(class, error.to_string())
     }

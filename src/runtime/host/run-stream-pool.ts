@@ -57,7 +57,7 @@ export async function runStreamPool(options: RunStreamPoolOptions): Promise<Stre
     graph: { program: options.plan, budgetShare: options.budgetShare },
     hostBytes: options.hostBytes,
     readAt: options.readAt,
-    rowMemoryBytes: spill ? (options.rowMemoryBytes ?? ROW_MEMORY_BYTES) / (options.budgetShare ?? 1) : undefined,
+    rowMemoryBytes: spill ? options.rowMemoryBytes ?? ROW_MEMORY_BYTES / (options.budgetShare ?? 1) : undefined,
     yieldToEventLoop: () => host.yield(),
     onSpillExec: spill
       ? async (handle) => {

@@ -133,6 +133,11 @@ impl ArrowTable {
             let Some(layout) = layout else { continue };
             let known =
                 (chunk.column(at, *layout)).and_then(|column| known(&column, rows as usize));
+            // Planning proves from the schema that a column has no NULL, and what runs relies on it.
+            let known = known.and_then(|known| match known.nulls && leaf.max_def == 0 {
+                true => Err(bad("NULLs in a column that its schema says has none")),
+                false => Ok(known),
+            });
             let known = known.map_err(|why| why.context(format!("column {}", leaf.name)))?;
             all.nulls |= known.nulls;
             all.bytes = all.bytes.saturating_add(known.bytes);

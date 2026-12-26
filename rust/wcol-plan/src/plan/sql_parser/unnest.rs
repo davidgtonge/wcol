@@ -22,7 +22,7 @@ use super::grouping_sets::grouping_sets;
 use super::kept_rows::kept_rows;
 use super::lift::lift;
 use super::lower::same_name;
-use super::nest_join::{nest_join, rows_apart};
+use super::nest_join::{check_equated, nest_join, rows_apart};
 use super::one_row::one_row;
 use super::over_groups::expressions_apart;
 use super::plan::output_name;
@@ -53,6 +53,7 @@ pub fn unnest<'a>(
     names: &'a Names,
 ) -> Result<Written<'a>, PlanError> {
     rewrite(&mut query, &Vec::new(), tables, names)?;
+    check_equated(&query)?;
     quantiles_counted(&mut query, names)?;
     expressions_apart(&mut query, names);
     constant_keys(&mut query);

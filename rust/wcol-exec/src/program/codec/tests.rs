@@ -93,3 +93,28 @@ fn a_list_reads_its_items() {
     push_u32(&mut wire, 9);
     assert_eq!(read_list(&mut &wire[..], read_u32), Ok(vec![7, 9]));
 }
+
+/// A fixed-width read of fewer bytes than its width fails and leaves them where they were.
+#[test]
+fn a_fixed_width_read_cut_short_takes_nothing() {
+    let end = LogicalWireError::UnexpectedEnd;
+    let wire = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let mut cur = &wire[..];
+    assert_eq!(read_u64(&mut cur), Ok(0x0807_0605_0403_0201));
+    assert_eq!((read_u32(&mut cur), cur), (Err(end), &[9][..]));
+    assert_eq!((read_u64(&mut cur), cur), (Err(end), &[9][..]));
+    assert_eq!(take::<2>(&mut cur), None);
+    assert_eq!((take(&mut cur), cur), (Some([9]), &[][..]));
+    for tag in [1, 2] {
+        let mut literal = vec![tag];
+        literal.extend_from_slice(&7u64.to_le_bytes());
+        let whole = match tag {
+            1 => Literal::Int(7),
+            _ => Literal::Float(7),
+        };
+        assert_eq!(decode_literal(&mut &literal[..]), Ok(whole));
+        let mut cur = &literal[..8];
+        assert_eq!(decode_literal(&mut cur), Err(end));
+        assert_eq!(cur, &literal[1..8]);
+    }
+}

@@ -47,6 +47,7 @@ pub use beside::{excluded, set_joined};
 pub use inline::{inline, listed, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
 pub use lower::one_value;
+pub(crate) use nest_join::UNEQUATED;
 use parser::*;
 #[cfg(feature = "native")]
 pub use result_types::{result_types, ResultType};

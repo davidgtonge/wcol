@@ -1,7 +1,9 @@
 # Baseline
 
+> A dated record: the numbers are those of one commit in December 2026, and some of the commands have changed since. For what CI measures now, see [ci.md](ci.md) and [speed-gate.md](speed-gate.md).
+
 Measured 2026-12-09 at `ac48a34` on `scanner-v2-integration`, after the crate moves (step 4 of
-[crate-layout.md](crate-layout.md)). Steps 6 to 8 are each measured against these numbers, the
+[the crate migration](diary/records/crate-layout-migration.md)). Steps 6 to 8 are each measured against these numbers, the
 same way.
 
 ## How to measure
@@ -16,8 +18,8 @@ same way.
 | Native answers, time and memory | `RUNS=3 npm run bench:native` | 33 of 33 match DuckDB, [below](#native-bench) |
 | ClickBench on local Workers | `npm run clickbench:local`, then with `CLICKBENCH_OUTPUT=parquet` | [below](#clickbench-on-local-workers) |
 
-The bench and ClickBench read `data/hits_subset_500k.parquet`. Do not run the DuckDB oracle on
-the full hits file without asking first: it has run the machine out of memory.
+The bench and ClickBench read `data/hits_subset_500k.parquet`. The DuckDB oracle on the full
+hits file needs a memory limit: without one it has run a machine out of memory.
 
 ## Production lines
 

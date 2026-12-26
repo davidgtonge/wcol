@@ -7,6 +7,7 @@ use super::codec::{read_u32, read_u64, read_u8, LogicalWireError};
 
 /// The first byte of every task program.
 pub const PROGRAM_TAG: u8 = 0xFF;
+// Opcodes 12, 13 and 16 were the old engine's programs: do not give them to a new one.
 /// Physical page-copy compaction into one Parquet object (ReadAt + WritePort).
 pub const OP_PAGE_COMPACT: u8 = 11;
 /// One hash partition's reducer (`crate::tasks::reduce`): partials in, its

@@ -5,7 +5,6 @@ import { openAsBlob } from "node:fs";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { errorText } from "../src/browser/answer.ts";
-import { browserProfile } from "../src/browser/profile.ts";
 import { runBrowserQuery } from "../src/browser/query.ts";
 import { blobSource, footerCache } from "../src/browser/source.ts";
 import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
@@ -53,7 +52,7 @@ describe("a sample that runs in the page gives the answer that the page prints",
   const source = blobSource(await openAsBlob(path.join(ROOT, "data/hits_subset_500k.parquet")));
   const run = async (sql: string, { table = "hits", memoryBytes }: { table?: string; memoryBytes?: number }): Promise<Printed> => {
     try {
-      const { text } = await runBrowserQuery(instantiateCoordinatorWasm, browserProfile({ memoryBytes }), { sql, table, location: { kind: "file", name: "hits.parquet" } }, source, footerCache(0), () => new Promise((done) => setImmediate(done)), openNodeSpillFile);
+      const { text } = await runBrowserQuery({ wasm: instantiateCoordinatorWasm, limits: { memoryBytes }, request: { sql, table, location: { kind: "file", name: "hits.parquet" } }, source, footer: footerCache(0), yieldNow: () => new Promise((done) => setImmediate(done)), openSpill: openNodeSpillFile });
       const { columns, rows } = JSON.parse(text) as { columns: string[]; rows: unknown[][] };
       return { rows: asText([columns, ...rows]) };
     } catch (error) {

@@ -2,7 +2,7 @@ use super::*;
 use crate::plan::refusal::Refusal;
 use crate::plan::table_files::TableFiles;
 use crate::plan::{
-    plan_query_graph, CrossSlot, Merge, PhysicalPlannerConfig, Shape, Sink, Tables,
+    plan_query_graph, CrossSlot, FixedReducers, Merge, PhysicalPlannerConfig, Shape, Sink, Tables,
     WcolPhysicalPlan,
 };
 use std::path::PathBuf;
@@ -255,7 +255,7 @@ fn a_partitioned_window_runs_on_window_tasks_then_one_root() {
         cross_slot: CrossSlot::Thread,
         ..PhysicalPlannerConfig::for_coordinator(2)
     };
-    config.hash_aggregate.reducers = Some(4);
+    config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
     let (exec, plan, _) = crate::plan::plan_query_job(
         "SELECT d, row_number() OVER (PARTITION BY p ORDER BY d) AS r FROM t ORDER BY r LIMIT 3",
         &[("t", &footer)],
@@ -407,7 +407,7 @@ fn clickbench_plans(cross_slot: CrossSlot) -> Option<Vec<(String, ExecutionPlan)
         cross_slot,
         ..PhysicalPlannerConfig::default()
     };
-    config.hash_aggregate.reducers = Some(4);
+    config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
     let queries = include_str!("../../../../../scripts/clickbench-queries.tsv");
     let plans = queries
         .lines()
@@ -600,7 +600,7 @@ fn scans_keep_only_the_smallest_groups_under_a_limit_by_key() {
 fn a_v2_mixed_distinct_scan_feeds_two_reducer_families() {
     use wcol_exec::program::types::AggKind;
     let mut config = PhysicalPlannerConfig::default();
-    config.hash_aggregate.reducers = Some(2);
+    config.hash_aggregate.reducers = Some(FixedReducers::new(2).unwrap());
     let (exec, _) = plan_query_graph(
         "SELECT a, COUNT(*), COUNT(DISTINCT b) FROM flat GROUP BY a",
         "flat",
@@ -708,7 +708,7 @@ fn built(
     Vec<wcol_exec::tasks::finalise::coordinator::CoordinatorStep>,
 ) {
     let mut config = PhysicalPlannerConfig::default();
-    config.hash_aggregate.reducers = Some(reducers);
+    config.hash_aggregate.reducers = Some(FixedReducers::new(reducers).unwrap());
     config.sink = export_rows.map_or(Sink::ROWS, |rows| Sink::Parquet(ExportFormat::plain(rows)));
     let (exec, plan) = plan_query_graph(sql, "flat", &flat_footer(), 2, 8, &config).unwrap();
     let steps = crate::plan::result::finalize_steps(merge(&plan)).unwrap();
@@ -771,7 +771,7 @@ fn a_hash_graph_runs_reducer_v2_and_a_finaliser_of_their_output() {
 fn a_native_host_sizes_its_reducers_and_their_finalisers_tables() {
     let sql = "SELECT a, COUNT(DISTINCT b) FROM flat GROUP BY a";
     let mut config = PhysicalPlannerConfig::default();
-    config.hash_aggregate.reducers = Some(2);
+    config.hash_aggregate.reducers = Some(FixedReducers::new(2).unwrap());
     config.hash_aggregate.tables = Tables::HostShare;
     let (exec, _) = plan_query_graph(sql, "flat", &flat_footer(), 2, 8, &config).unwrap();
     // No target of the plan's own: the host sizes each table to its share.
@@ -1078,7 +1078,7 @@ fn a_native_host_joins_complementary_families_a_partition_at_a_time() {
     let footer = open_plan(&path).unwrap().1;
     let planned = |sql: &str, cross_slot| {
         let mut config = PhysicalPlannerConfig::for_coordinator(32);
-        config.hash_aggregate.reducers = Some(4);
+        config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
         config.cross_slot = cross_slot;
         let exec = plan_query_graph(sql, "hits", &footer, 32, 1024, &config).unwrap();
         (scans(&exec.0).len() as u32, exec.0)
@@ -1169,7 +1169,7 @@ fn a_native_export_of_complementary_families_is_a_shard_a_partition_of_many_grou
         sink: Sink::Parquet(ExportFormat::plain(4096)),
         ..Default::default()
     };
-    config.hash_aggregate.reducers = Some(2);
+    config.hash_aggregate.reducers = Some(FixedReducers::new(2).unwrap());
     let planned = |key: &str| {
         let sql =
             format!("SELECT {key}, COUNT(DISTINCT URLHash), COUNT(*) FROM hits GROUP BY {key}");
@@ -1194,13 +1194,7 @@ fn a_native_export_of_complementary_families_is_a_shard_a_partition_of_many_grou
 /// The count a hash graph's reducers rank its groups by, and how they order its ties.
 fn rank(plan: &WcolPhysicalPlan) -> Option<(u32, Vec<u32>)> {
     match shape(plan) {
-        Shape::Hash {
-            partitioning,
-            merge,
-        } => {
-            let keys = partitioning.partial_keys(&merge.aggregate.group_by);
-            hash_graph::rank_count_aggregate(keys, merge)
-        }
+        Shape::Hash { keys, merge, .. } => hash_graph::rank_count_aggregate(*keys, merge),
         other => panic!("{other:?}"),
     }
 }
@@ -1214,7 +1208,7 @@ fn whole_group_distinct_is_ranked_on_reducers() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let footer = open_plan(&path).unwrap().1;
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
-    config.hash_aggregate.reducers = Some(4);
+    config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
     // The reducers' rank, and how every scan routes its pairs.
     let plan = |sql: &str| {
         let (exec, plan) = plan_query_graph(sql, "hits", &footer, 32, 1024, &config).unwrap();
@@ -1250,7 +1244,7 @@ fn a_count_is_ranked_when_its_limits_ties_go_by_group_keys() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let footer = open_plan(&path).unwrap().1;
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
-    config.hash_aggregate.reducers = Some(4);
+    config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
     let ranked = |sql: &str| {
         let (_, plan) = plan_query_graph(sql, "hits", &footer, 32, 1024, &config).unwrap();
         rank(&plan)
@@ -1409,6 +1403,20 @@ fn an_export_encodes_with_its_output_trailer() {
     let export = attach_output_plan(exec, output, finalizer).unwrap();
     let wire = encode_execution_plan_wire(&export);
     assert!(wire.ends_with(&trailer));
+}
+
+/// An export is planned as scans; a footer's answer reaching its output plan is a bug.
+#[test]
+fn a_footer_answer_given_an_output_plan_is_the_planners_bug() {
+    use crate::plan::output_plan::OutputLayout;
+    use wcol_data::error::ErrorClass;
+    let output = OutputPlan::parquet("bucket".into(), "jobs/1/".into(), OutputLayout::SingleFile);
+    let footer = ExecutionPlan::Footer(Vec::new());
+    let error = attach_output_plan(footer, output, OutputFinalizer::None).unwrap_err();
+    assert_eq!(
+        (error.class(), error.as_str()),
+        (ErrorClass::Bug, "a footer answer has no output plan")
+    );
 }
 
 /// The kind byte of each task on `exec`'s wire, in the tasks' order.

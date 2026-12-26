@@ -1,4 +1,4 @@
-use super::super::{plan_lowered, plan_query, Column, OutputItem, Predicate};
+use super::super::{plan_lowered, plan_query, Column, Numbers, OutputItem, Predicate};
 use super::*;
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::sql_parser::{self, inline, parse_query, Answer, NumberKind};
@@ -9,9 +9,11 @@ fn columns() -> Vec<Column<'static>> {
     let column = |name, print, narrow, float: bool| Column {
         name,
         kind: ColumnKind::Number,
-        integer: !float,
-        narrow,
-        float: float.then_some(NumberKind::Double),
+        numbers: Some(match (float, narrow) {
+            (true, _) => Numbers::Float(NumberKind::Double),
+            (false, true) => Numbers::Int32,
+            (false, false) => Numbers::Int64,
+        }),
         print,
         side: None,
     };

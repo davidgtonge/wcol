@@ -250,7 +250,7 @@ pub fn attach_output_plan(
         ..
     } = exec
     else {
-        return Err(refused("a footer answer has no output plan"));
+        return Err("a footer answer has no output plan".into());
     };
     Ok(ExecutionPlan::Graph {
         tasks,

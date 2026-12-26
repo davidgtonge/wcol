@@ -1,7 +1,8 @@
 use super::super::plan::output_name;
 use super::super::walk::nested;
 use super::super::{
-    parse_query, unnest, Expr, Ident, PlanError, SelectItem, SetOpKind, Source, TableShape, Written,
+    parse_query, unnest, Expr, Ident, Join, Joined, PlanError, SelectItem, SetOpKind, Source,
+    TableShape, Written,
 };
 
 /// `sql` of a table `t`, parsed and rewritten, no name a rewrite makes up among its result's
@@ -675,6 +676,27 @@ fn nests_a_join_whose_rows_a_subquery_reads() {
              WHERE c.k IS NOT NULL GROUP BY c.k)"
         ),
     );
+}
+
+/// A subquery reads its reader's JOIN wherever it names one of its tables: in the ON of a JOIN
+/// that is a side of another as in the outermost one's.
+#[test]
+fn nests_a_join_whose_rows_a_subquery_reads_in_the_on_of_an_inner_join() {
+    let reads = |inner: &str, outer: &str| {
+        format!(
+            "SELECT a.x FROM t a JOIN u b ON a.k = b.k WHERE a.y IN (SELECT d.y FROM p d LEFT \
+             JOIN v e ON e.k = d.k{inner} LEFT JOIN w f ON f.k = d.k{outer})"
+        )
+    };
+    for sql in [reads(" AND e.z = a.z", ""), reads("", " AND f.z = a.z")] {
+        let query = unnested(&sql).expect("rewrites");
+        let tables = |join: &Join<'_>| {
+            let named = |side: &Joined<'_>| matches!(side.source, Source::Named(_));
+            named(&join.left) && named(&join.right)
+        };
+        let as_written = matches!(&query.from.source, Source::Join(join) if tables(join));
+        assert!(!as_written, "{sql}: its JOIN's rows are not nested apart");
+    }
 }
 
 /// A subquery's own table hides its reader's of the same name.

@@ -1,4 +1,4 @@
-use super::super::{plan_query, Column, NumberKind, PlanError};
+use super::super::{plan_query, Column, NumberKind, Numbers, PlanError};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::sql_parser::parse_query;
 use wcol_data::catalog::{ColumnKind, TimeUnit};
@@ -9,10 +9,12 @@ fn plan(expr: &str) -> Result<WcolLogicalPlan, PlanError> {
     let column = |name, kind, float: bool, print| Column {
         name,
         kind,
-        integer: kind == ColumnKind::Number && !float,
-        float: float.then_some(NumberKind::Double),
+        numbers: match (kind, float) {
+            (_, true) => Some(Numbers::Float(NumberKind::Double)),
+            (ColumnKind::Number, false) => Some(Numbers::Int64),
+            _ => None,
+        },
         print,
-        narrow: false,
         side: None,
     };
     let (number, text) = (ColumnKind::Number, ColumnKind::Text);

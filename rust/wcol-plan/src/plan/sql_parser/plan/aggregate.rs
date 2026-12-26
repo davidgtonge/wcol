@@ -5,7 +5,7 @@ use super::columns::{cast_to, find_column};
 use super::filter::chain;
 use super::literal::expr_to_literal;
 use super::scaled::{literal, Groups, Held};
-use super::{Column, Columns, PlanError, TYPED};
+use super::{Column, Columns, Numbers, PlanError, TYPED};
 use crate::plan::sql_parser::quantiles::{BETWEEN, HIGH};
 use crate::plan::sql_parser::walk::{children, visit_mut};
 use crate::plan::sql_parser::{AggFn, BinOp, Expr, Ident, Over, SpreadOf};
@@ -514,7 +514,8 @@ fn add_new<T: PartialEq>(items: &mut Vec<T>, item: T) -> u32 {
 fn sum_plus(func: AggFn, arg: &Expr<'_>, columns: &[Column<'_>]) -> Option<(u32, i8)> {
     let (column, offset) = offset_arg(arg, columns)?;
     let column_of = columns.get(column as usize)?;
-    let plain_integer = column_of.integer && column_of.print == Print::Plain;
+    let integer = column_of.numbers.is_some_and(Numbers::is_integer);
+    let plain_integer = integer && column_of.print == Print::Plain;
     (func == AggFn::Sum && plain_integer && offset != 0).then_some((column, offset))
 }
 

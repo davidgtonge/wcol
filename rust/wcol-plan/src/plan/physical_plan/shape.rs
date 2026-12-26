@@ -56,11 +56,12 @@ pub enum Shape {
     },
     /// The scans combine, and send their partials to one finaliser.
     Gather(Merge),
-    /// The scans combine, and partition their partials through a hash exchange over
-    /// at least two reducers (one reducer's aggregate is a gather), which a finaliser, or one
-    /// for each partition's shard of an export, merges.
+    /// The scans combine, and partition their partials by `keys` through a hash exchange over
+    /// `partitions` reducers, at least two (one reducer's aggregate is a gather), which a
+    /// finaliser, or one for each partition's shard of an export, merges.
     Hash {
-        partitioning: Partitioning,
+        keys: HashKeys,
+        partitions: u32,
         merge: Merge,
     },
 }
@@ -118,20 +119,21 @@ impl Sink {
     }
 }
 
-/// Check `plan` before it is placed: an aggregate has keys or aggregates, each aggregate's
+/// Check `plan` before it is placed, as only the SQL planner builds one and a wrong one is its
+/// mistake ([`PlaceError::Invariant`]): an aggregate has keys or aggregates, each aggregate's
 /// column suits it, each computed value reads aggregates or a key, the scan's columns are
 /// ascending, every column the filter, keys, aggregates or projection read is scanned, and each
 /// sort key names a column, aggregate or computed value of the body's rows.
 pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
     if plan.columns.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err(PlaceError::Unsupported("scan columns are not ascending"));
+        return Err(PlaceError::Invariant("scan columns are not ascending"));
     }
     // A computed column reads a scanned column or one computed before it.
     let mut available = plan.columns.clone();
     for column in &plan.computed {
         let mut inputs = column.expr.inputs();
         if available.contains(&column.id) || inputs.any(|id| !available.contains(&id)) {
-            return Err(PlaceError::Unsupported(
+            return Err(PlaceError::Invariant(
                 "a computed column reads a column not before it",
             ));
         }
@@ -140,7 +142,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
     let scanned = |column: &u32| available.contains(column);
     let mut tested = plan.filter.iter().flat_map(Predicate::columns);
     if !tested.all(|column| scanned(&column)) {
-        return Err(PlaceError::Unsupported(
+        return Err(PlaceError::Invariant(
             "a filter on a column the scan does not read",
         ));
     }
@@ -154,7 +156,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
     for window in windows {
         let fresh = !scanned(&window.column) && !added.contains(&window.column);
         if !fresh || !window.inputs().all(|column| scanned(&column)) {
-            return Err(PlaceError::Unsupported(
+            return Err(PlaceError::Invariant(
                 "a window reads a column the scan does not read, or adds one it has",
             ));
         }
@@ -166,13 +168,13 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
             .collect(),
         Body::Aggregate(agg) => {
             if agg.group_by.is_empty() && agg.aggregates.is_empty() {
-                return Err(PlaceError::Unsupported("empty aggregate"));
+                return Err(PlaceError::Invariant("empty aggregate"));
             }
             check_aggregates(&agg.aggregates).map_err(PlaceError::Aggregates)?;
             let (keys, aggregates) = (agg.group_by.len(), agg.aggregates.len());
             let kept = agg.keep.is_none_or(|at| (at as usize) < agg.computed.len());
             if !check_values(&agg.computed, keys, aggregates) || !kept {
-                return Err(PlaceError::Unsupported(
+                return Err(PlaceError::Invariant(
                     "a computed value reads no aggregate or key",
                 ));
             }
@@ -184,7 +186,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
         }
     };
     if !read.iter().all(scanned) {
-        return Err(PlaceError::Unsupported(
+        return Err(PlaceError::Invariant(
             "a key, aggregate or projected column is not scanned",
         ));
     }
@@ -197,7 +199,7 @@ pub(super) fn check(plan: &WcolLogicalPlan) -> Result<(), PlaceError> {
         }
     };
     if !plan.sort.iter().all(sortable) {
-        return Err(PlaceError::Unsupported(
+        return Err(PlaceError::Invariant(
             "sort key is neither a column nor an aggregate of the rows",
         ));
     }
@@ -252,9 +254,8 @@ pub(super) fn metadata_answer(
             (kind @ (AggKind::Min | AggKind::Max), Some(column), 0)
                 if !deletes
                     && metadata
-                        .leaf_physical
-                        .get(column as usize)
-                        .is_some_and(integer) =>
+                        .leaf(column)
+                        .is_some_and(|leaf| integer(&leaf.physical)) =>
             {
                 match (kind, table_int_range(table, column)) {
                     (_, None) => return Ok(None),
@@ -330,12 +331,10 @@ fn smallest_groups_first(
         .aggregates
         .iter()
         .any(|agg| agg.kind == AggKind::CountDistinct);
-    let first_int = aggregate.group_by.first().is_some_and(|&key| {
-        metadata
-            .leaf_physical
-            .get(key as usize)
-            .is_some_and(integer)
-    });
+    let first_int = aggregate
+        .group_by
+        .first()
+        .is_some_and(|&key| (metadata.leaf(key)).is_some_and(|leaf| integer(&leaf.physical)));
     let having = aggregate.having.is_some() || aggregate.keep.is_some();
     if !fetched || distinct || having || !first_int {
         return Vec::new();
@@ -397,7 +396,7 @@ fn aggregate_shape(
         false => plan.sort.clone(),
     };
     let hash = &config.hash_aggregate;
-    let exchange = |writers| aggregate_exchange(plan, hash, rows, metadata, writers);
+    let exchange = |writers| hash_exchange_for(plan, hash, rows, metadata, writers);
     // An export without ORDER BY or LIMIT needs no one writer to see every group: each
     // partition writes its own as a shard. Not where partitions hold parts of groups: a
     // COUNT(DISTINCT) of few is spread by value too, and one finaliser merges it. Where
@@ -405,8 +404,9 @@ fn aggregate_shape(
     // fewer sinks than reducers: it takes them only for many groups, and only more than
     // one.
     let group_by = &aggregate.group_by;
-    let whole = |by: Partitioning| by.partial_keys(group_by) == HashKeys::Groups;
-    let many = |by: Partitioning| many_groups(group_by, by.partitions, metadata, rows.source);
+    let whole = |(keys, _): (HashKeys, u32)| keys == HashKeys::Groups;
+    let many =
+        |(_, partitions): (HashKeys, u32)| many_groups(group_by, partitions, metadata, rows.source);
     let writers = match aggregate.keep {
         _ if config.sink.format().is_none() || ordered(plan) => Writers::One,
         None if exchange(Writers::EachPartition)?.is_none_or(whole) => Writers::EachPartition,
@@ -423,8 +423,9 @@ fn aggregate_shape(
         writers,
     };
     Ok(match exchange(writers)? {
-        Some(partitioning) => Shape::Hash {
-            partitioning,
+        Some((keys, partitions)) => Shape::Hash {
+            keys,
+            partitions,
             merge,
         },
         None => Shape::Gather(merge),

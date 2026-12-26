@@ -62,8 +62,8 @@ fn size_groups(
 /// Whether the scanner scans `logical`, a row query, in one pass with room for each page and
 /// dictionary bound: whether one node scanning every row group it reads gets the footer's bounds
 /// within the limit. A plan over more nodes needs no more on any node, and the node holding the row
-/// group that needs the most needs as much. `false` too when the scanner cannot scan it, which
-/// planning the scan reports.
+/// group that needs the most needs as much. `false` too when the scanner cannot be sized for it,
+/// which planning the scan reports.
 pub(crate) fn scans_whole(
     logical: &WcolLogicalPlan,
     table: &Table<'_>,

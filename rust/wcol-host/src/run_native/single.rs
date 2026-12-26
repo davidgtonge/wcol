@@ -190,8 +190,8 @@ impl<W> Host for Sched<'_, W> {
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion> {
-        let granted = self.table.pool.grow(at, plan)?;
-        self.complete(at, grown(granted))
+        let answer = grown(self.table.pool.grow(at, plan))?;
+        self.complete(at, answer)
     }
 
     fn grown(&mut self, at: usize) -> Result<(), BadTransition> {

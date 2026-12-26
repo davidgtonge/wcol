@@ -198,9 +198,6 @@ pub(super) struct Pool {
     turns: u64,
     /// What growths have had of that room, which is owed to it from what growths give back.
     lent: u64,
-    /// The scans whose floors are not reserved yet, and those of them that found no room.
-    waiting: usize,
-    refused: Vec<usize>,
     /// The growths that wait for room, oldest first.
     growths: Vec<(usize, GrowPlan)>,
     /// The most a scan of rows has asked to hold past its floor.
@@ -209,11 +206,32 @@ pub(super) struct Pool {
     memory: Memory,
 }
 
+/// Whether a task may open: only a scan that takes turns waits to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum Turn {
+    /// Its floor is reserved.
+    #[default]
+    Open,
+    /// Its floor is not reserved yet.
+    Waits,
+    /// Nor was there room for it when it asked: it may ask again once a task has ended.
+    FoundNoRoom,
+}
+
+/// The pool's answer to a growth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Growth {
+    Granted,
+    Refused,
+    /// A scan's there is no room for: one of the next [`Pool::granted`] or
+    /// [`Pool::refuse_waiting`].
+    Waits,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Held {
     floor: Floor,
-    /// Its floor is not reserved yet.
-    waits: bool,
+    turn: Turn,
     extra: u64,
     temporary: u64,
     /// The most temporary bytes held at once.
@@ -248,11 +266,14 @@ impl Pool {
         let tasks: Vec<Held> = floors
             .into_iter()
             .map(|floor| Held {
+                turn: match take_turns && floor.takes_turns() {
+                    true => Turn::Waits,
+                    false => Turn::Open,
+                },
                 floor: Floor {
                     run: floor.run.min(run),
                     ..floor
                 },
-                waits: take_turns && floor.takes_turns(),
                 ..Held::default()
             })
             .collect();
@@ -267,8 +288,6 @@ impl Pool {
             free,
             turns: if take_turns { turns } else { 0 },
             lent: 0,
-            waiting: tasks.iter().filter(|held| held.waits).count(),
-            refused: Vec::new(),
             growths: Vec::new(),
             scan_asked: 0,
             tasks,
@@ -280,18 +299,18 @@ impl Pool {
     /// room ([`Self::left_by`]), which the process then gets back from what ended tasks freed.
     /// If not, it is one of the next [`Self::woken`].
     pub fn open(&mut self, at: usize) -> bool {
-        if !self.tasks[at].waits {
-            return true;
+        match self.tasks[at].turn {
+            Turn::Open => return true,
+            Turn::Waits | Turn::FoundNoRoom => {}
         }
         let Some(left) = self.left_by(self.tasks[at].floor.bytes) else {
-            self.refused.push(at);
+            self.tasks[at].turn = Turn::FoundNoRoom;
             return false;
         };
         alloc_track::give_back_freed();
-        self.tasks[at].waits = false;
+        self.tasks[at].turn = Turn::Open;
         self.turns = left;
-        self.waiting -= 1;
-        if self.waiting == 0 {
+        if !self.scans_wait() {
             // No scan needs the room any more: growths may.
             self.free += std::mem::take(&mut self.turns);
             self.lent = 0;
@@ -305,29 +324,42 @@ impl Pool {
     fn left_by(&self, floor: u64) -> Option<u64> {
         let left = self.turns.checked_sub(floor)?;
         let grows = left + self.free >= self.scan_asked.max(floor / 2);
-        let alone = || !(self.tasks.iter()).any(|held| held.floor.takes_turns() && !held.waits);
+        let alone =
+            || !(self.tasks.iter()).any(|held| held.floor.takes_turns() && held.turn == Turn::Open);
         (self.growths.is_empty() && (grows || alone())).then_some(left)
+    }
+
+    /// Whether any scan's floor is not reserved yet.
+    fn scans_wait(&self) -> bool {
+        self.tasks.iter().any(|held| held.turn != Turn::Open)
     }
 
     /// The tasks that found no room since a task last ended: there may be room now.
     pub fn woken(&mut self) -> Vec<usize> {
-        std::mem::take(&mut self.refused)
+        (self.tasks.iter_mut().enumerate())
+            .filter(|(_, held)| held.turn == Turn::FoundNoRoom)
+            .map(|(at, held)| {
+                held.turn = Turn::Waits;
+                at
+            })
+            .collect()
     }
 
-    /// Answer task `at`'s growth: granted or refused, or `None` for a scan that waits for room,
-    /// to be one of the next [`Self::granted`] or [`Self::refuse_waiting`].
-    pub fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<bool> {
+    /// Answer task `at`'s growth.
+    pub fn grow(&mut self, at: usize, plan: GrowPlan) -> Growth {
         let Held { floor, extra, .. } = self.tasks[at];
         if floor.takes_turns() {
             self.scan_asked = self.scan_asked.max(extra.saturating_add(plan.bytes()));
         }
-        let granted = self.grant(at, plan);
-        if !granted && floor.scan.is_some() {
-            self.growths.push((at, plan));
-            return None;
+        if self.grant(at, plan) {
+            return Growth::Granted;
         }
-        self.memory.refusals += u64::from(!granted);
-        Some(granted)
+        if floor.scan.is_some() {
+            self.growths.push((at, plan));
+            return Growth::Waits;
+        }
+        self.memory.refusals += 1;
+        Growth::Refused
     }
 
     /// Whether any growth waits for room.
@@ -422,7 +454,7 @@ impl Pool {
         let held = std::mem::take(&mut self.tasks[at]);
         let freed = held.floor.bytes - held.floor.outputs;
         self.give_back(held.extra + held.temporary);
-        if held.floor.takes_turns() && self.waiting > 0 {
+        if held.floor.takes_turns() && self.scans_wait() {
             self.turns += freed;
         } else {
             self.free += freed;

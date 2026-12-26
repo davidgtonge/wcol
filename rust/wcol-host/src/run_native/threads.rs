@@ -638,7 +638,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion> {
-        self.shared.lock().table.pool.grow(at, plan).map(grown)
+        grown(self.shared.lock().table.pool.grow(at, plan))
     }
 
     fn grown(&mut self, at: usize) -> Result<(), BadTransition> {

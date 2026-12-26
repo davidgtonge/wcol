@@ -19,7 +19,7 @@ enum Command {
 }
 
 /// What a host asks of a resident graph, as it numbers them (`wcs_sp_command`'s `kind`).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ask {
     /// The most it may hold, set before any row loads.
     MemoryLimit = 0,
@@ -350,6 +350,15 @@ mod tests {
     }
 
     /// What a sender got wrong, or valid rows k-means cannot take, is not a bug of WCOL's.
+    /// The numbers the TypeScript hosts send (`stream-pool.ts`, the Cloudflare node), which
+    /// have no names there: each stays the ask it was.
+    #[test]
+    fn a_host_numbers_its_asks_0_to_3() {
+        let asks = [Ask::MemoryLimit, Ask::Normalize, Ask::Round, Ask::Memory];
+        assert_eq!([0, 1, 2, 3].map(Ask::of), asks.map(Some));
+        assert_eq!(Ask::of(4), None);
+    }
+
     #[test]
     fn input_faults_keep_their_class() {
         let failed = |why: WcolError| (why.class(), why.as_str().to_string());
@@ -371,9 +380,7 @@ mod tests {
             Err((ErrorClass::Refused, "resident feature is infinite".into()))
         );
         assert_eq!(
-            exec(1)
-                .command(Ask::MemoryLimit as u32, &0u64.to_le_bytes())
-                .map_err(failed),
+            exec(1).command(0, &0u64.to_le_bytes()).map_err(failed),
             Err((
                 ErrorClass::BadInput,
                 "resident memory limit must be positive".into()
@@ -384,22 +391,17 @@ mod tests {
     #[test]
     fn memory_limit_must_precede_load_and_statistics_are_versioned() {
         let mut exec = exec(2);
-        assert!(exec
-            .command(Ask::MemoryLimit as u32, &0u64.to_le_bytes())
-            .is_err());
-        exec.command(Ask::MemoryLimit as u32, &1024u64.to_le_bytes())
-            .unwrap();
+        assert!(exec.command(0, &0u64.to_le_bytes()).is_err());
+        exec.command(0, &1024u64.to_le_bytes()).unwrap();
         exec.finish_load().unwrap();
-        assert!(exec
-            .command(Ask::MemoryLimit as u32, &2048u64.to_le_bytes())
-            .is_err());
+        assert!(exec.command(0, &2048u64.to_le_bytes()).is_err());
         let unknown = exec.command(9, &[]).unwrap_err();
         let invalid = "invalid resident command or phase";
         assert_eq!(
             (unknown.class(), unknown.as_str()),
             (ErrorClass::Bug, invalid)
         );
-        exec.command(Ask::Memory as u32, &[]).unwrap();
+        exec.command(3, &[]).unwrap();
         exec.poll_command().unwrap();
         assert_eq!(&exec.response()[..4], b"WRM1");
         assert_eq!(exec.response().len(), 44);

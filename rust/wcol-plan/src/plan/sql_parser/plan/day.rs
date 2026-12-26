@@ -1,6 +1,6 @@
 //! The day a time is in, DuckDB's cast to a DATE, and the names of a date's fields.
 
-use super::{fold, Columns, PlanError};
+use super::{fold, interval, Columns, Interval, PlanError};
 use crate::plan::sql_parser::Expr;
 use wcol_data::catalog::TimeUnit;
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, DateField, Ticks, Type, Value};
@@ -44,6 +44,54 @@ impl Columns<'_, '_> {
                 "a cast to DATE but of 'YYYY-MM-DD', a DATE or a TIMESTAMP without a time zone",
             )),
         }
+    }
+
+    /// `time` moved `by`, DuckDB's `+` of a DATE or TIMESTAMP and an INTERVAL: a TIMESTAMP in
+    /// microseconds, or in nanoseconds of one in them.
+    pub(super) fn later(&mut self, time: &Expr<'_>, by: Interval) -> Result<u32, PlanError> {
+        const ZONED: PlanError = PlanError::Unsupported(
+            "days or more added to a TIMESTAMP with a time zone, in which their lengths are",
+        );
+        let calendar = by.months != 0 || by.days != 0;
+        // A TIMESTAMP or TIMESTAMPTZ literal is no column, so it is refused before it would be
+        // resolved.
+        if calendar && fold::time(time, true).is_some() {
+            return Err(ZONED);
+        }
+        let literal = [false, true]
+            .iter()
+            .any(|&utc| fold::time(time, utc).is_some());
+        if literal && interval::moved(time).is_none() {
+            return Err(PlanError::Unsupported(
+                "a TIMESTAMP literal in a column of the answer, moved by an INTERVAL or not",
+            ));
+        }
+        let column = self.resolve(time)?;
+        let (ticks, utc) = match self.print(column) {
+            Print::Date => (Ticks::Days, false),
+            Print::Timestamp { unit, utc } => (Ticks::Of(unit), utc),
+            _ => return Err(interval::ALONE),
+        };
+        if utc && calendar {
+            return Err(ZONED);
+        }
+        let unit = match ticks {
+            Ticks::Of(TimeUnit::Nanos) => TimeUnit::Nanos,
+            _ => TimeUnit::Micros,
+        };
+        let per_micro = Ticks::Of(unit).per_day() / interval::DAY;
+        let add = (by.fixed())
+            .and_then(|micros| micros.checked_mul(per_micro))
+            .ok_or(PlanError::Unsupported(
+                "an INTERVAL past the range of a TIMESTAMP",
+            ))?;
+        self.add(ColumnExpr::AddInterval {
+            column,
+            ticks,
+            unit,
+            months: by.months,
+            add,
+        })
     }
 
     /// DuckDB's `EXTRACT(field FROM value)`, or its `DATE_TRUNC('field', value)` (`trunc`), of

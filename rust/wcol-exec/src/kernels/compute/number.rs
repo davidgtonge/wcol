@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::catalog::PhysicalType;
-use wcol_data::date::{civil_from_days, days_from_civil};
+use wcol_data::date::{civil_from_days, days_from_civil, shift};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::is_set;
 use wcol_data::{Entries, EntryKind, FloatValues, IntValues, WcolBatch, WcolColumn};
@@ -40,6 +40,14 @@ enum Op {
     /// A date's or time's field, or its start, of values counting this many a day.
     Part(DateField, i64),
     Trunc(DateField, i64),
+    /// An INTERVAL added: its operand scaled to the result's unit, of which `per_day` make a
+    /// day, then moved.
+    Later {
+        scale: i64,
+        per_day: i64,
+        months: i32,
+        add: i64,
+    },
 }
 
 pub struct Number {
@@ -95,6 +103,23 @@ impl Number {
                 field,
                 ticks,
             } => (Op::Trunc(field, ticks.per_day()), [Some(column), None]),
+            ColumnExpr::AddInterval {
+                column,
+                ticks,
+                unit,
+                months,
+                add,
+            } => {
+                let per_day = Ticks::Of(unit).per_day();
+                let scale = per_day / ticks.per_day();
+                let later = Op::Later {
+                    scale,
+                    per_day,
+                    months,
+                    add,
+                };
+                (later, [Some(column), None])
+            }
             ColumnExpr::Compare { op, left, right } => (Op::Compare(op), [Some(left), Some(right)]),
             _ => return Err("not a number expression".into()),
         };
@@ -106,7 +131,7 @@ impl Number {
             (Op::Arith(_), of) => of == Type::Float,
             (Op::Floor | Op::Round(_) | Op::Cast(CastTo::Float), _) => true,
             (Op::Cast(_) | Op::Compare(_), _) => operands.iter().flatten().any(float),
-            (Op::Part(..) | Op::Trunc(..), _) => false,
+            (Op::Part(..) | Op::Trunc(..) | Op::Later { .. }, _) => false,
         };
         let room = operands.map(|id| id.map_or(0, |_| batch_rows));
         Ok(Self {
@@ -207,6 +232,17 @@ impl Number {
                     (Op::Trunc(field, per_day), None) => {
                         date_trunc((a, present, a, present), out, nulls, kept, field, per_day)
                     }
+                    (
+                        Op::Later {
+                            scale,
+                            per_day,
+                            months,
+                            add,
+                        },
+                        None,
+                    ) => checked((a, present, a, present), out, nulls, kept, |x, _| {
+                        shift(x.checked_mul(scale)?, per_day, months, add)
+                    }),
                     _ => return Err(needs()),
                 }
             }

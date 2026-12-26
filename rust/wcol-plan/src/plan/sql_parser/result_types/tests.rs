@@ -59,6 +59,22 @@ fn a_column_keeps_its_type_and_a_star_gives_them_all() {
     assert_eq!(types("SELECT a.price FROM t AS a"), [PRICE]);
 }
 
+/// The type of a time an INTERVAL moves is the TIMESTAMP its print makes it.
+#[test]
+fn a_moved_date_is_a_timestamp() {
+    let print = Print::Timestamp {
+        unit: TimeUnit::Micros,
+        utc: false,
+    };
+    for value in [
+        "day + INTERVAL 1 DAY",
+        "INTERVAL 1 DAY + day",
+        "at - INTERVAL 1 MONTH",
+    ] {
+        assert_eq!(of(value).printed(print).print(), print, "{value}");
+    }
+}
+
 /// A plan's print says what a column's values are, but not of a plain one, which may be NULL.
 #[test]
 fn the_plans_print_decides_a_type() {

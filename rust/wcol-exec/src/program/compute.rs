@@ -168,6 +168,16 @@ pub enum ColumnExpr {
         field: DateField,
         ticks: Ticks,
     },
+    /// A date or time moved by an INTERVAL, a TIMESTAMP counting `unit`, no coarser than
+    /// `ticks`: `months` on, the day of the month clamped to a shorter month's end, and then
+    /// `add` of `unit` ([`wcol_data::date::shift`]). Past `i64` the scan fails, as DuckDB does.
+    AddInterval {
+        column: u32,
+        ticks: Ticks,
+        unit: TimeUnit,
+        months: i32,
+        add: i64,
+    },
     /// The bytes of a text column: DuckDB's `strlen`.
     ByteLength { text: u32 },
     /// The characters (Unicode code points) of a text column: DuckDB's `length`.
@@ -215,7 +225,9 @@ impl ColumnExpr {
                 Some(column)
             }
             Self::TruncMinute { seconds } | Self::MinuteOfHour { seconds } => Some(seconds),
-            Self::DatePart { column, .. } | Self::DateTrunc { column, .. } => Some(column),
+            Self::DatePart { column, .. }
+            | Self::DateTrunc { column, .. }
+            | Self::AddInterval { column, .. } => Some(column),
             Self::ByteLength { text }
             | Self::CharLength { text }
             | Self::Fingerprint { text }
@@ -238,6 +250,7 @@ impl ColumnExpr {
             | Self::Round { column, .. }
             | Self::DatePart { column, .. }
             | Self::DateTrunc { column, .. }
+            | Self::AddInterval { column, .. }
             | Self::TruncMinute { seconds: column }
             | Self::MinuteOfHour { seconds: column }
             | Self::ByteLength { text: column }
@@ -316,6 +329,7 @@ impl ColumnExpr {
             | Self::MinuteOfHour { .. }
             | Self::DatePart { .. }
             | Self::DateTrunc { .. }
+            | Self::AddInterval { .. }
             | Self::ByteLength { .. }
             | Self::CharLength { .. }
             | Self::Fingerprint { .. }

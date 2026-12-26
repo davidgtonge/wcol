@@ -511,3 +511,54 @@ fn a_constant_an_interval_moves_compares_as_its_time() {
         assert!(compare(filter).is_err(), "{filter}");
     }
 }
+
+/// A DATE or TIMESTAMP column an INTERVAL moves is a TIMESTAMP in microseconds, of an instant
+/// an instant's; a day or more moves no instant.
+#[test]
+fn a_column_an_interval_moves_is_a_timestamp() {
+    const HOUR: i64 = 3_600_000_000;
+    let moved = |column, ticks, months, add| ColumnExpr::AddInterval {
+        column,
+        ticks,
+        unit: TimeUnit::Micros,
+        months,
+        add,
+    };
+    let millis = Ticks::Of(TimeUnit::Millis);
+    for (value, expected, utc) in [
+        ("d + INTERVAL 1 MONTH", moved(D, Ticks::Days, 1, 0), false),
+        (
+            "INTERVAL 2 DAY + d",
+            moved(D, Ticks::Days, 0, 48 * HOUR),
+            false,
+        ),
+        (
+            "ts - INTERVAL '1 year 1 hour'",
+            moved(TS, Ticks::Of(TimeUnit::Micros), -12, -HOUR),
+            false,
+        ),
+        ("tz + INTERVAL 1 HOUR", moved(TZ, millis, 0, HOUR), true),
+    ] {
+        let (plan, items) =
+            plan(&format!("SELECT {value} AS v, COUNT(*) FROM t GROUP BY v")).unwrap();
+        let [computed] = &plan.computed[..] else {
+            panic!("{value}: {:?}", plan.computed);
+        };
+        assert_eq!(computed.expr, expected, "{value}");
+        let unit = TimeUnit::Micros;
+        assert_eq!(items[0].print, Print::Timestamp { unit, utc }, "{value}");
+    }
+    for value in [
+        "tz + INTERVAL 1 DAY",
+        "tz - INTERVAL 1 MONTH",
+        "TIMESTAMPTZ '2020-01-01' + INTERVAL 1 DAY",
+        "TIMESTAMP '2020-01-01' + INTERVAL 1 DAY",
+        "t + INTERVAL 1 HOUR",
+        "n + INTERVAL 1 DAY",
+        "d + INTERVAL 1 DAY + INTERVAL 1 DAY * 2",
+        "INTERVAL 1 DAY - d",
+        "INTERVAL 1 DAY",
+    ] {
+        assert!(plan(&format!("SELECT {value} FROM t")).is_err(), "{value}");
+    }
+}

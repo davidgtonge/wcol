@@ -29,6 +29,7 @@ const DATE_PART: u8 = 14;
 const DATE_TRUNC: u8 = 15;
 const FINGERPRINT: u8 = 16;
 const FINGERPRINT_HIGH: u8 = 17;
+const ADD_INTERVAL: u8 = 18;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;
@@ -70,6 +71,13 @@ const TICKS: [Ticks; 5] = [
     Ticks::Of(TimeUnit::Millis),
     Ticks::Of(TimeUnit::Micros),
     Ticks::Of(TimeUnit::Nanos),
+];
+
+const UNITS: [TimeUnit; 4] = [
+    TimeUnit::Seconds,
+    TimeUnit::Millis,
+    TimeUnit::Micros,
+    TimeUnit::Nanos,
 ];
 
 const REGEXP_REPLACE: u8 = 0;
@@ -202,6 +210,20 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             push_var(out, u64::from(column));
             out.push(field as u8);
             push_tag(out, &TICKS, ticks);
+        }
+        &ColumnExpr::AddInterval {
+            column,
+            ticks,
+            unit,
+            months,
+            add,
+        } => {
+            out.push(ADD_INTERVAL);
+            push_var(out, u64::from(column));
+            push_tag(out, &TICKS, ticks);
+            push_tag(out, &UNITS, unit);
+            push_var_signed(out, i64::from(months));
+            push_var_signed(out, add);
         }
         &ColumnExpr::ByteLength { text } => {
             out.push(BYTE_LENGTH);
@@ -336,6 +358,14 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
                 },
             }
         }
+        ADD_INTERVAL => ColumnExpr::AddInterval {
+            column: read_var_u32(cur)?,
+            ticks: read_tag(cur, &TICKS)?,
+            unit: read_tag(cur, &UNITS)?,
+            months: i32::try_from(read_var_signed(cur)?)
+                .map_err(|_| LogicalWireError::UnknownTag)?,
+            add: read_var_signed(cur)?,
+        },
         BYTE_LENGTH => ColumnExpr::ByteLength {
             text: read_var_u32(cur)?,
         },

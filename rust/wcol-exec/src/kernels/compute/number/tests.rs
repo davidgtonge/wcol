@@ -434,3 +434,35 @@ fn dates_and_times_give_their_fields_and_starts() {
     assert_eq!(time(day), [15_901, -1]);
     assert_eq!(micros(day), [15_901, -1]);
 }
+
+/// DuckDB's sums of a DATE, or a time in seconds, and an INTERVAL, in microseconds: months
+/// before the rest, and past `i64` an error.
+#[test]
+fn an_interval_moves_a_date_or_a_time() {
+    use crate::program::compute::Ticks;
+    use wcol_data::catalog::TimeUnit;
+    const DAY: i64 = 86_400_000_000;
+    let all = [1; 2];
+    // 2020-01-31 and 1969-12-31.
+    let columns = [WcolColumn::I64 {
+        column: 0,
+        values: IntValues::I32(&[18_292, -1]),
+        nulls: &all,
+    }];
+    let moved = |months, add| {
+        let expr = ColumnExpr::AddInterval {
+            column: 0,
+            ticks: Ticks::Days,
+            unit: TimeUnit::Micros,
+            months,
+            add,
+        };
+        computed(expr, (2, &columns), &[Int32], &[], None)
+    };
+    let ints = |values: [i64; 2]| Ok(values.map(|value| Some(Num::Int(value))).to_vec());
+    // 2020-02-29 and 1970-01-31, an hour on.
+    let hour = 3_600_000_000;
+    let expected = [18_321 * DAY + hour, 30 * DAY + hour];
+    assert_eq!(moved(1, hour), ints(expected));
+    assert!(moved(0, i64::MAX).unwrap_err().contains("overflows"));
+}

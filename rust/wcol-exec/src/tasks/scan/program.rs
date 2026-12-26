@@ -275,6 +275,7 @@ fn expr_bytes(expr: &ColumnExpr) -> usize {
         | ColumnExpr::MinuteOfHour { .. }
         | ColumnExpr::DatePart { .. }
         | ColumnExpr::DateTrunc { .. }
+        | ColumnExpr::AddInterval { .. }
         | ColumnExpr::ByteLength { .. }
         | ColumnExpr::CharLength { .. }
         | ColumnExpr::Fingerprint { .. }

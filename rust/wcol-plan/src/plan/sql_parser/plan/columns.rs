@@ -52,7 +52,10 @@ impl<'q, 'a> Columns<'q, 'a> {
         match expr {
             Expr::Ident(_) | Expr::Qualified { .. } => Ok(column_id(expr, self.table)?),
             Expr::Str(text) => self.add(ColumnExpr::Constant(Value::Text(text.to_string()))),
-            Expr::Binary { .. } if interval::beside(expr) => Err(interval::refusal(expr)),
+            Expr::Binary { .. } if interval::beside(expr) => match interval::moved(expr) {
+                Some((time, by)) => self.later(time, by),
+                None => Err(interval::refusal(expr)),
+            },
             Expr::Binary { op, left, right } => match op {
                 BinOp::Add => self.arithmetic(ArithOp::Add, left, right),
                 BinOp::Sub => self.arithmetic(ArithOp::Sub, left, right),
@@ -217,7 +220,7 @@ impl<'q, 'a> Columns<'q, 'a> {
 
     /// How column `id` prints: a table's as its type does; the start of a date or time as
     /// the TIMESTAMP DuckDB's `DATE_TRUNC` gives, in its input's unit or a DATE's seconds; a
-    /// TIMESTAMP cast to a DATE as that; a `CASE` as its values, which print alike but for an
+    /// TIMESTAMP cast to a DATE as that; a time an INTERVAL moved as a TIMESTAMP; a `CASE` as its values, which print alike but for an
     /// always NULL one; any other computed column plain.
     pub(super) fn print(&self, id: u32) -> Print {
         if let Some(column) = self.table.get(id as usize) {
@@ -233,6 +236,10 @@ impl<'q, 'a> Columns<'q, 'a> {
                     utc: false,
                 },
                 print => print,
+            },
+            Some(&ColumnExpr::AddInterval { column, unit, .. }) => Print::Timestamp {
+                unit,
+                utc: matches!(self.print(column), Print::Timestamp { utc: true, .. }),
             },
             Some(ColumnExpr::Cast {
                 to: CastTo::Date(_),

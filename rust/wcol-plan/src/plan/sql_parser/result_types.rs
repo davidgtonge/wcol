@@ -259,6 +259,8 @@ impl<'a> Scope<'_, 'a> {
                 let values = branches.iter().map(|(_, value)| value);
                 return self.common(values.chain(otherwise.as_deref()));
             }
+            // An INTERVAL adds no type to the time it moves, whose TIMESTAMP the plan prints.
+            Expr::Cast { to, .. } if to.0.eq_ignore_ascii_case("interval") => return Ok(None),
             Expr::Cast { to, .. } => cast(*to)?,
             Expr::Subquery(subquery) => {
                 let columns = query_columns(&subquery.query, self.tables, self.reads)?;

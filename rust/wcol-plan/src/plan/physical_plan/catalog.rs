@@ -280,7 +280,8 @@ impl ParquetMetadataCatalog {
                 let values = range.map(|(min, max)| (max - min + 1) as u64);
                 (min_known(distinct(id), values), range)
             }
-            ColumnExpr::DateTrunc { column: id, .. } => (distinct(id), None),
+            ColumnExpr::DateTrunc { column: id, .. }
+            | ColumnExpr::AddInterval { column: id, .. } => (distinct(id), None),
             ColumnExpr::ByteLength { text }
             | ColumnExpr::CharLength { text }
             | ColumnExpr::Fingerprint { text } => (distinct(text), None),

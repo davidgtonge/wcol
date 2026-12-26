@@ -260,12 +260,12 @@ pub struct RunReadPlan {
 }
 
 pub fn decode_run_put_open(payload: &[u8]) -> WcolResult<RunPutPlan> {
-    let mut cur = payload;
-    let key_len = take(&mut cur)
-        .filter(|_| payload.len() >= 4 + RUN_PUT_TRAILER)
+    let (key_len, cur) = Some(payload)
+        .filter(|open| open.len() >= 4 + RUN_PUT_TRAILER)
+        .and_then(<[u8]>::split_first_chunk)
         .ok_or("run put open payload truncated")?;
     let (key, mut cur) = cur
-        .split_at_checked(u32::from_le_bytes(key_len) as usize)
+        .split_at_checked(u32::from_le_bytes(*key_len) as usize)
         .ok_or("run put key truncated")?;
     let object_key = std::str::from_utf8(key)
         .map_err(|_| "run put key not utf-8")?
@@ -304,12 +304,12 @@ pub fn encode_run_put_open(plan: &RunPutPlan) -> WcolResult<Vec<u8>> {
 }
 
 pub fn decode_run_read_open(payload: &[u8]) -> WcolResult<RunReadPlan> {
-    let mut cur = payload;
-    let key_len = take(&mut cur)
-        .filter(|_| payload.len() >= 20)
+    let (key_len, cur) = Some(payload)
+        .filter(|open| open.len() >= 20)
+        .and_then(<[u8]>::split_first_chunk)
         .ok_or("run read open payload truncated")?;
     let (key, mut cur) = cur
-        .split_at_checked(u32::from_le_bytes(key_len) as usize)
+        .split_at_checked(u32::from_le_bytes(*key_len) as usize)
         .ok_or("run read key truncated")?;
     let object_key = std::str::from_utf8(key)
         .map_err(|_| "run read key not utf-8")?

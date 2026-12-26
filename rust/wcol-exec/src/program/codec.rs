@@ -4,6 +4,8 @@
 //! Logical-plan framing stays in the planner. Fragment codecs call these functions so a
 //! predicate has one encoding.
 
+use std::num::NonZeroU64;
+
 use super::stream_program::{encode_catalog, PlanCursor};
 use super::types::{
     AggExpr, AggKind, Frame, KeyOrder, Pick, SortKey, SortTarget, Window, WindowFunction,
@@ -437,6 +439,12 @@ pub fn encode_window(window: &Window, out: &mut Vec<u8>) {
         WindowFunction::RowNumber => out.push(1),
         WindowFunction::Rank => out.push(2),
         WindowFunction::DenseRank => out.push(3),
+        WindowFunction::PercentRank => out.push(7),
+        WindowFunction::CumeDist => out.push(8),
+        WindowFunction::Ntile { buckets } => {
+            out.push(9);
+            push_u64(out, buckets.get());
+        }
         WindowFunction::Aggregate {
             kind,
             column,
@@ -519,6 +527,11 @@ pub fn decode_window(cur: &mut &[u8]) -> Result<Window, LogicalWireError> {
         1 => WindowFunction::RowNumber,
         2 => WindowFunction::Rank,
         3 => WindowFunction::DenseRank,
+        7 => WindowFunction::PercentRank,
+        8 => WindowFunction::CumeDist,
+        9 => WindowFunction::Ntile {
+            buckets: NonZeroU64::new(read_u64(cur)?).ok_or(LogicalWireError::UnknownTag)?,
+        },
         4 => {
             let kind = decode_agg_kind(cur)?;
             let present = read_u8(cur)? != 0;

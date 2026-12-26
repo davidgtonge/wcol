@@ -97,6 +97,18 @@ However you ask:
   returns.
 - **An error** is the answer's last item. `wcol-arrow` gives an `ArrowError::ExternalError` that
   holds WCOL's own `WcolError`, and the C stream its message.
+- **An error has a class,** by which a program can choose what to do: `wcol::ErrorClass`.
+
+  ```rust
+  match why.class() {
+      ErrorClass::BadInput => {}  // The SQL or the data is wrong.
+      ErrorClass::Refused => {}   // WCOL does not do this, or not within its limits.
+      ErrorClass::Retryable => {} // Another try may work, as after a failed read.
+      ErrorClass::Bug => {}       // WCOL's own mistake.
+  }
+  ```
+
+  Of an `ArrowError::ExternalError(why)`, `why.downcast_ref::<wcol::WcolError>()` is the error.
 
 Python has [a package](python.md) of its own.
 
@@ -115,6 +127,8 @@ let tables = Tables::open(files)?.with_arrow("orders", table)?;
 - **Scans read 32-bit signed and 64-bit numbers, floats, dates, times and text where they lie.** The
   rest is converted a batch at a time and not kept: NULLs, which Arrow has as bits, booleans,
   integers of other widths, decimals, where each text of a dictionary is, and the text of views.
+- **Each batch must have the columns the reader's schema says.** One that does not is refused. An
+  error of the reader's own is what `table` returns.
 - **It has no statistics,** so a filter reads every row of its columns, where in a Parquet file it
   may skip some.
 

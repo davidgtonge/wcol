@@ -7,7 +7,7 @@ use std::slice::from_raw_parts;
 
 use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_exec::tasks::scan::held::{viewed, Bits, HeldColumn, HeldTable, HeldValues};
+use wcol_exec::tasks::scan::held::{viewed, Bits, HeldColumn, HeldTable, HeldValues, TextBuffers};
 use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer_plan::Leaf;
 use wcol_plan::plan::held::{HeldFile, HeldValues as Known};
@@ -73,14 +73,36 @@ impl ArrowTable {
     /// Read `stream` to its end. A column of a type WCOL has none for is refused once a query
     /// reads it.
     pub fn read(mut stream: ArrowArrayStream) -> WcolResult<Self> {
-        let schema = stream.schema()?;
+        let mut table = Self::empty(&stream.schema()?)?;
+        while let Some(chunk) = stream.next_array()? {
+            table.add(chunk)?;
+        }
+        Ok(table)
+    }
+
+    /// The table of `chunks`, batches of `schema`, otherwise as [`Self::read`]'s.
+    ///
+    /// # Safety
+    /// Each of `chunks` is a batch whose columns are of the types that `schema` gives.
+    pub unsafe fn of_batches(
+        schema: &ArrowSchema,
+        chunks: impl IntoIterator<Item = WcolResult<ArrowArray>>,
+    ) -> WcolResult<Self> {
+        let mut table = Self::empty(schema)?;
+        for chunk in chunks {
+            table.add(chunk?)?;
+        }
+        Ok(table)
+    }
+
+    fn empty(schema: &ArrowSchema) -> WcolResult<Self> {
         if schema.text(schema.format) != "+s" {
             return Err(bad("a stream of no record batches"));
         }
         let fields = schema.children()?;
         let (leaves, layouts): (Vec<Leaf>, Vec<_>) =
             fields.iter().map(|field| column(field)).unzip();
-        let mut table = Self {
+        Ok(Self {
             file: HeldFile {
                 columns: vec![Known::default(); leaves.len()],
                 leaves,
@@ -90,11 +112,7 @@ impl ArrowTable {
                 layouts,
                 chunks: Vec::new(),
             },
-        };
-        while let Some(chunk) = stream.next_array()? {
-            table.add(chunk)?;
-        }
-        Ok(table)
+        })
     }
 
     /// Hold `chunk` too, once each of its columns is seen to be what its scans rely on.
@@ -220,8 +238,8 @@ fn parameterised(format: &str) -> Option<(Kind, Physical, Logical)> {
         "ttm" | "ttu" | "ttn" => {
             let (unit, utc) = (unit(of)?, false);
             let (kind, physical) = match unit {
-                TimeUnit::Millis => (Kind::I32, Int32),
-                _ => (Kind::I64, Int64),
+                TimeUnit::Seconds | TimeUnit::Millis => (Kind::I32, Int32),
+                TimeUnit::Micros | TimeUnit::Nanos => (Kind::I64, Int64),
             };
             (kind, physical, Logical::Time { unit, utc })
         }
@@ -283,8 +301,21 @@ fn known(column: &HeldColumn<'_>, rows: usize) -> WcolResult<Known> {
         }
         HeldValues::Views { views, buffers } => (0..views.len())
             .filter(|&row| column.is_valid(row))
-            .all(|row| viewed(&views[row], buffers).is_some()),
-        _ => true,
+            .all(|row| viewed(&views[row], *buffers).is_some()),
+        HeldValues::Bools(_)
+        | HeldValues::I8(_)
+        | HeldValues::U8(_)
+        | HeldValues::I16(_)
+        | HeldValues::U16(_)
+        | HeldValues::I32(_)
+        | HeldValues::U32(_)
+        | HeldValues::I64(_)
+        | HeldValues::U64(_)
+        | HeldValues::I128(_)
+        | HeldValues::F32(_)
+        | HeldValues::F64(_)
+        | HeldValues::Fixed { .. }
+        | HeldValues::Keyed { .. } => true,
     };
     let mut nulls = column
         .valid
@@ -295,7 +326,20 @@ fn known(column: &HeldColumn<'_>, rows: usize) -> WcolResult<Known> {
                 HeldValues::Text { offsets, .. } => offsets.len() - 1,
                 HeldValues::LongText { offsets, .. } => offsets.len() - 1,
                 HeldValues::Views { views, .. } => views.len(),
-                _ => 0,
+                HeldValues::Bools(_)
+                | HeldValues::I8(_)
+                | HeldValues::U8(_)
+                | HeldValues::I16(_)
+                | HeldValues::U16(_)
+                | HeldValues::I32(_)
+                | HeldValues::U32(_)
+                | HeldValues::I64(_)
+                | HeldValues::U64(_)
+                | HeldValues::I128(_)
+                | HeldValues::F32(_)
+                | HeldValues::F64(_)
+                | HeldValues::Fixed { .. }
+                | HeldValues::Keyed { .. } => 0,
             };
             let mut known = within(entries);
             for row in (0..rows).filter(|&row| column.is_valid(row)) {
@@ -394,7 +438,7 @@ unsafe fn text<'a>(at: *const c_char) -> Option<&'a str> {
 }
 
 impl ArrowSchema {
-    const NONE: Self = Self {
+    pub(super) const NONE: Self = Self {
         format: std::ptr::null(),
         name: std::ptr::null(),
         metadata: std::ptr::null(),
@@ -509,7 +553,7 @@ impl ArrowArray {
             Kind::I128 => HeldValues::I128(self.buffer(1, first, rows)?),
             Kind::View => HeldValues::Views {
                 views: self.buffer(1, first, rows)?,
-                buffers: self.view_buffers()?,
+                buffers: self,
             },
             Kind::Fixed(width) => HeldValues::Fixed {
                 width,
@@ -544,17 +588,6 @@ impl ArrowArray {
         };
         let valid = self.valid(first as i64, rows)?;
         Ok(HeldColumn { values, valid })
-    }
-
-    /// The buffers of an array of views: those between its views and, in the last, their lengths.
-    fn view_buffers(&self) -> WcolResult<Vec<&[u8]>> {
-        let last = (self.n_buffers - 1).max(2) as usize;
-        let lengths: &[i64] = self.buffer(last, 0, last - 2)?;
-        let buffer = |(at, &length): (usize, &i64)| {
-            let length = usize::try_from(length).map_err(|_| bad("a buffer shorter than none"))?;
-            self.buffer(at, 0, length)
-        };
-        (2..).zip(lengths).map(buffer).collect()
     }
 
     /// Which of `rows` rows from place `first` of its buffers have a value: `None` if all do, and
@@ -595,6 +628,27 @@ impl ArrowArray {
         // length ask for, which its callers ask for no more than, unchanged for as long as the
         // array lives; and any bits are a `T`.
         Ok(unsafe { from_raw_parts(values.add(first), len) })
+    }
+}
+
+/// The buffers of an array of views: those between its views and, in the last, their lengths.
+impl TextBuffers for ArrowArray {
+    fn buffer(&self, at: usize) -> Option<&[u8]> {
+        let last = usize::try_from(self.n_buffers - 1).ok()?;
+        let place = at.checked_add(2).filter(|&place| place < last)?;
+        let lengths: &[i64] = self.buffer(last, 0, last - 2).ok()?;
+        self.buffer(place, 0, usize::try_from(lengths[at]).ok()?)
+            .ok()
+    }
+}
+
+impl std::fmt::Debug for ArrowArray {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ArrowArray({} rows in {} buffers)",
+            self.length, self.n_buffers
+        )
     }
 }
 

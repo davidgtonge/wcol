@@ -57,7 +57,7 @@ pub enum HeldValues<'a> {
     /// Each row's text is in its view if it is short, and in one of `buffers` if not ([`viewed`]).
     Views {
         views: &'a [[u8; 16]],
-        buffers: Vec<&'a [u8]>,
+        buffers: &'a dyn TextBuffers,
     },
     /// `width` bytes a row.
     Fixed {
@@ -85,9 +85,14 @@ impl Bits<'_> {
     }
 }
 
+/// The buffers that views name, by their places. There may be very many, so none is listed.
+pub trait TextBuffers: std::fmt::Debug {
+    fn buffer(&self, at: usize) -> Option<&[u8]>;
+}
+
 /// The text of `view`, one of Arrow's: its length; then, of at most 12 bytes, the text, and of more
 /// its first 4 bytes, the buffer it is in and where there. `None` if that is past `buffers`.
-pub fn viewed<'a>(view: &'a [u8; 16], buffers: &[&'a [u8]]) -> Option<&'a [u8]> {
+pub fn viewed<'a>(view: &'a [u8; 16], buffers: &'a dyn TextBuffers) -> Option<&'a [u8]> {
     let field = |at: usize| {
         let bytes = view[at..at + 4].try_into().ok()?;
         usize::try_from(i32::from_le_bytes(bytes)).ok()
@@ -97,7 +102,7 @@ pub fn viewed<'a>(view: &'a [u8; 16], buffers: &[&'a [u8]]) -> Option<&'a [u8]> 
         return Some(&view[4..4 + len]);
     }
     let start = field(12)?;
-    buffers.get(field(8)?)?.get(start..start.checked_add(len)?)
+    (buffers.buffer(field(8)?)?).get(start..start.checked_add(len)?)
 }
 
 impl<'a> HeldColumn<'a> {
@@ -112,12 +117,25 @@ impl<'a> HeldColumn<'a> {
             | HeldValues::LongText { bytes, .. }
             | HeldValues::Fixed { bytes, .. } => &bytes[self.place(row)],
             HeldValues::Views { views, buffers } if self.is_valid(row) => {
-                viewed(&views[row], buffers).unwrap_or(&[])
+                viewed(&views[row], *buffers).unwrap_or(&[])
             }
             HeldValues::Keyed { keys, entries } if self.is_valid(row) => {
                 keys.key(row).map_or(&[], |key| entries.text(key))
             }
-            _ => &[],
+            HeldValues::Bools(_)
+            | HeldValues::I8(_)
+            | HeldValues::U8(_)
+            | HeldValues::I16(_)
+            | HeldValues::U16(_)
+            | HeldValues::I32(_)
+            | HeldValues::U32(_)
+            | HeldValues::I64(_)
+            | HeldValues::U64(_)
+            | HeldValues::I128(_)
+            | HeldValues::F32(_)
+            | HeldValues::F64(_)
+            | HeldValues::Views { .. }
+            | HeldValues::Keyed { .. } => &[],
         }
     }
 
@@ -134,7 +152,19 @@ impl<'a> HeldColumn<'a> {
             HeldValues::Keyed { keys, entries } => {
                 keys.key(row).map_or(0..0, |key| entries.place(key))
             }
-            _ => 0..0,
+            HeldValues::Bools(_)
+            | HeldValues::I8(_)
+            | HeldValues::U8(_)
+            | HeldValues::I16(_)
+            | HeldValues::U16(_)
+            | HeldValues::I32(_)
+            | HeldValues::U32(_)
+            | HeldValues::I64(_)
+            | HeldValues::U64(_)
+            | HeldValues::I128(_)
+            | HeldValues::F32(_)
+            | HeldValues::F64(_)
+            | HeldValues::Views { .. } => 0..0,
         });
         place.unwrap_or(0..0)
     }
@@ -169,7 +199,15 @@ impl HeldValues<'_> {
             Self::U32(keys) => keys[row].try_into().ok(),
             Self::I64(keys) => keys[row].try_into().ok(),
             Self::U64(keys) => keys[row].try_into().ok(),
-            _ => None,
+            Self::Bools(_)
+            | Self::I128(_)
+            | Self::F32(_)
+            | Self::F64(_)
+            | Self::Text { .. }
+            | Self::LongText { .. }
+            | Self::Fixed { .. }
+            | Self::Views { .. }
+            | Self::Keyed { .. } => None,
         }
     }
 }
@@ -498,7 +536,19 @@ impl Room {
                 HeldValues::Text { bytes, .. }
                 | HeldValues::LongText { bytes, .. }
                 | HeldValues::Fixed { bytes, .. } => self.placed(id, bytes, nulls),
-                _ => return Err("a dictionary of no text".into()),
+                HeldValues::Bools(_)
+                | HeldValues::I8(_)
+                | HeldValues::U8(_)
+                | HeldValues::I16(_)
+                | HeldValues::U16(_)
+                | HeldValues::I32(_)
+                | HeldValues::U32(_)
+                | HeldValues::I64(_)
+                | HeldValues::U64(_)
+                | HeldValues::I128(_)
+                | HeldValues::F32(_)
+                | HeldValues::F64(_)
+                | HeldValues::Keyed { .. } => return Err("a dictionary of no text".into()),
             },
         })
     }

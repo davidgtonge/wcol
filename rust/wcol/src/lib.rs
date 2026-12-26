@@ -30,6 +30,7 @@ pub mod query;
 #[cfg(feature = "remote")]
 mod remote;
 
-// The host's types that this crate's own functions take and give, so that their caller can name
+// Other crates' types that this crate's own functions take and give, so that their caller can name
 // them. Everything else of the host's is `wcol_host`'s to name.
+pub use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 pub use wcol_host::run_native::{Executor, NativeRun, Order, Source, Threads};

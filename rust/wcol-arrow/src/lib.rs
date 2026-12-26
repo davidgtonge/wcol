@@ -10,14 +10,13 @@ use std::task::Poll;
 use std::time::Duration;
 
 use arrow_array::ffi::{from_ffi_and_data_type, FFI_ArrowArray};
-use arrow_array::ffi_stream::FFI_ArrowArrayStream;
-use arrow_array::{RecordBatch, RecordBatchReader, StructArray};
+use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchReader, StructArray};
 use arrow_schema::ffi::FFI_ArrowSchema;
 use arrow_schema::{ArrowError, DataType, Schema, SchemaRef};
-use wcol_data::error::{WcolError, WcolResult};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use wcol::answer::Answer;
-use wcol::arrow_c::{ArrowArray, ArrowArrayStream, ArrowSchema, ArrowTable};
+use wcol::arrow_c::{ArrowArray, ArrowSchema, ArrowTable};
 use wcol::query::{Column, Query};
 use wcol::Threads;
 
@@ -36,15 +35,54 @@ pub fn record_batches(
 
 /// `batches` as a table that queries read where it lies
 /// ([`Tables::with_arrow`](wcol::query::Tables::with_arrow)).
-pub fn table(batches: impl RecordBatchReader + Send + 'static) -> WcolResult<ArrowTable> {
-    let mut stream = FFI_ArrowArrayStream::new(Box::new(batches));
-    ArrowTable::read(taken_stream(&mut stream))
+pub fn table(batches: impl RecordBatchReader) -> WcolResult<ArrowTable> {
+    let schema = batches.schema();
+    let fields = FFI_ArrowSchema::try_from(&*schema).map_err(failed)?;
+    let chunks = batches.map(|batch| exported(batch.map_err(failed)?, &schema));
+    of_batches(fields, chunks)
 }
 
-#[allow(unsafe_code, reason = "as for `schema`")]
-fn taken_stream(stream: &mut FFI_ArrowArrayStream) -> ArrowArrayStream {
-    // SAFETY: both are the interface's `ArrowArrayStream`, and this one is live and keeps to it.
-    unsafe { ArrowArrayStream::from_raw((&raw mut *stream).cast()) }
+/// `batch`, if its columns are of the types that `schema` says: a reader need not keep to it.
+fn exported(batch: RecordBatch, schema: &Schema) -> WcolResult<FFI_ArrowArray> {
+    let types = schema.fields().iter().map(|field| field.data_type());
+    let same = |(column, ty): (&ArrayRef, &DataType)| column.data_type().equals_datatype(ty);
+    if batch.num_columns() != types.len() || !batch.columns().iter().zip(types).all(same) {
+        let why = "a reader gave a batch of other columns than its schema has";
+        return Err(WcolError::new(ErrorClass::BadInput, why));
+    }
+    Ok(FFI_ArrowArray::new(&StructArray::from(batch).to_data()))
+}
+
+/// Why a reader failed, of the class it has if it is WCOL's own.
+fn failed(why: ArrowError) -> WcolError {
+    let why = match why {
+        ArrowError::ExternalError(why) => match why.downcast::<WcolError>() {
+            Ok(why) => *why,
+            Err(why) => WcolError::new(ErrorClass::BadInput, why.to_string()),
+        },
+        ArrowError::IoError(..) => WcolError::new(ErrorClass::Retryable, why.to_string()),
+        why => WcolError::new(ErrorClass::BadInput, why.to_string()),
+    };
+    why.context("a reader of record batches failed")
+}
+
+#[expect(unsafe_code, reason = "as for `schema`")]
+fn of_batches(
+    mut fields: FFI_ArrowSchema,
+    chunks: impl Iterator<Item = WcolResult<FFI_ArrowArray>>,
+) -> WcolResult<ArrowTable> {
+    let taken = |chunk: WcolResult<FFI_ArrowArray>| {
+        let mut chunk = chunk?;
+        // SAFETY: both are the interface's `ArrowArray`. It is live and moved out, and the `arrow`
+        // crates' arrays are shared between threads.
+        Ok(unsafe { ArrowArray::from_raw((&raw mut chunk).cast()) })
+    };
+    // SAFETY: both are the interface's `ArrowSchema`, moved out as the arrays are; and `exported`
+    // saw that each batch is of its types.
+    unsafe {
+        let fields = ArrowSchema::from_raw((&raw mut fields).cast());
+        ArrowTable::of_batches(&fields, chunks.map(taken))
+    }
 }
 
 /// A query's answer, as an [`Answer`] is one. An error has the [`WcolError`] as its source.
@@ -83,7 +121,7 @@ impl RecordBatchReader for RecordBatches {
     }
 }
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "Arrow's C structs, which `arrow_c` and these crates both lay out as C does"
 )]
@@ -94,7 +132,7 @@ fn schema(columns: &[Column]) -> WcolResult<Schema> {
     Schema::try_from(&taken).map_err(|why| WcolError::from(why.to_string()))
 }
 
-#[allow(unsafe_code, reason = "as for `schema`")]
+#[expect(unsafe_code, reason = "as for `schema`")]
 fn taken(mut batch: ArrowArray, schema: &SchemaRef) -> Result<RecordBatch, ArrowError> {
     let ty = DataType::Struct(schema.fields().clone());
     // SAFETY: both are the interface's `ArrowArray`, moved out as the schema is. Its buffers are

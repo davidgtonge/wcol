@@ -162,8 +162,15 @@ pub(super) struct Unopened<W> {
     pub(super) ins: Vec<In>,
     pub(super) spill: Spill,
     pub(super) sink: Option<W>,
-    /// The table in memory it scans.
-    pub(super) held: Option<Arc<dyn HeldTable>>,
+    pub(super) opening: Opening,
+}
+
+/// What a task's session opens with.
+pub(super) enum Opening {
+    /// Its program alone.
+    Program,
+    /// Its program, a scan of this table in memory.
+    HeldScan(Arc<dyn HeldTable>),
 }
 
 impl<W> Unopened<W> {
@@ -180,11 +187,11 @@ impl<W> Unopened<W> {
                     outputs: self.ports.outputs,
                     slots: self.slots,
                 };
-                match &self.held {
-                    Some(table) => {
+                match &self.opening {
+                    Opening::HeldScan(table) => {
                         StreamPoolSession::open_held_scan(&self.program, ports, Arc::clone(table))
                     }
-                    None => {
+                    Opening::Program => {
                         StreamPoolSession::open_graph(&self.program, ports, BUDGET_SHARE, RUN_PARTS)
                     }
                 }

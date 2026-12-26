@@ -166,7 +166,7 @@ impl Columns<'_, '_> {
             Expr::Call { name, args } => match (&*name.0.to_ascii_lowercase(), &args[..]) {
                 ("coalesce" | "greatest" | "least", args) => self.greatest_kind(args),
                 ("mod", args) => self.greatest_kind(args).computed(),
-                ("abs" | "floor" | "ceil" | "ceiling" | "nullif", [value, ..]) => {
+                ("abs" | "floor" | "ceil" | "ceiling" | "nullif" | "try_cast", [value, ..]) => {
                     self.number_kind(value)
                 }
                 (BETWEEN, [value, ..]) => self.number_kind(value).between(),

@@ -79,6 +79,20 @@ pub enum CastTo {
     Int64,
     Float,
     Date(TimeUnit),
+    /// [`Self::Int32`] or [`Self::Int64`], NULL past the type's range: DuckDB's `TRY_CAST`.
+    TryInt32,
+    TryInt64,
+}
+
+impl CastTo {
+    /// It, NULL where it would fail.
+    pub fn or_null(self) -> Self {
+        match self {
+            Self::Int32 => Self::TryInt32,
+            Self::Int64 => Self::TryInt64,
+            never_fails => never_fails,
+        }
+    }
 }
 
 /// A literal, which a constant column holds on every row: a float by its bits, as

@@ -66,7 +66,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 let (op, (left, right)) = (*op, self.comparands(left, right)?);
                 self.add(ColumnExpr::Compare { op, left, right })
             }
-            Expr::Cast { expr: value, to } => self.cast(expr, value, *to),
+            Expr::Cast { expr: value, to } => self.cast(expr, value, *to, std::convert::identity),
             Expr::Call { name, args } => self.call(&name.0.to_ascii_lowercase(), args),
             Expr::Case {
                 branches,
@@ -109,8 +109,15 @@ impl<'q, 'a> Columns<'q, 'a> {
         self.arithmetic(ArithOp::Rem, left, right)
     }
 
-    /// `cast`, `CAST(value AS to)`.
-    fn cast(&mut self, cast: &Expr<'_>, value: &Expr<'_>, to: Ident<'_>) -> Result<u32, PlanError> {
+    /// `cast`, `CAST(value AS to)`, its number's cast as `failing` has it: `TRY_CAST`'s is
+    /// [`CastTo::or_null`].
+    pub(super) fn cast(
+        &mut self,
+        cast: &Expr<'_>,
+        value: &Expr<'_>,
+        to: Ident<'_>,
+        failing: fn(CastTo) -> CastTo,
+    ) -> Result<u32, PlanError> {
         // DuckDB writes an integer's digits, and text is itself.
         if casts_to_text(to) {
             let id = self.resolve(value)?;
@@ -125,6 +132,10 @@ impl<'q, 'a> Columns<'q, 'a> {
         let to = cast_to(to).ok_or(PlanError::Unsupported(
             "a cast but of a number to INTEGER, BIGINT or DOUBLE",
         ))?;
+        let resolved = self.resolve(value)?;
+        if self.ty(resolved) == Some(Type::Text) {
+            return Err(PlanError::Unsupported("a cast of text to a number"));
+        }
         let mut column = match to {
             CastTo::Float => self.operand(value)?,
             _ => self.number(value)?,
@@ -136,6 +147,7 @@ impl<'q, 'a> Columns<'q, 'a> {
         if to != CastTo::Float && self.jumping([value])? == NumberKind::Decimal {
             column = self.add(ColumnExpr::Round { column, places: 0 })?;
         }
+        let to = failing(to);
         self.add(ColumnExpr::Cast { column, to })
     }
 

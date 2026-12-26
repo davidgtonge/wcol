@@ -342,6 +342,7 @@ impl<'a> Scope<'_, 'a> {
                 Some(Int32) => Int53,
                 time => return Ok(time),
             },
+            "try_cast" => return first(),
             "floor" | "sqrt" | "ln" | "log10" | "exp" | "power" | "pow" => Float64,
             "ceil" | "ceiling" | "round" => match first()? {
                 Some(Float32) => Float64,

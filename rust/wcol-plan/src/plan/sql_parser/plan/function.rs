@@ -1,13 +1,16 @@
 //! DuckDB's functions by name: each one the scan computes, or other expressions it does.
 
 use super::case::{coalesce, is_null, null_if};
+use super::columns::cast_to;
 use super::literal::expr_to_literal;
 use super::pattern::escaped;
 use super::{day, scaled, Columns, PlanError};
 use crate::plan::sql_parser::{BinOp, Expr, Ident};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::kernels::compute::Replace;
-use wcol_exec::program::compute::{ArithOp, Branch, ColumnExpr, MathFn, TextMap, Type, Value};
+use wcol_exec::program::compute::{
+    ArithOp, Branch, CastTo, ColumnExpr, MathFn, TextMap, Type, Value,
+};
 use wcol_predicate::{CmpOp, Literal, Predicate};
 
 /// DuckDB's function `name`, in lower case, of `args` as the expression it is, where it is one
@@ -19,6 +22,12 @@ pub(in crate::plan::sql_parser) fn expression<'a>(
     Some(match (name, args) {
         ("date_part" | "datepart", [field, value]) => {
             call("extract", [field.clone(), value.clone()])
+        }
+        // A cast that never fails is its own TRY_CAST.
+        ("try_cast", [cast @ Expr::Cast { to, .. }])
+            if !matches!(cast_to(*to), Some(CastTo::Int32 | CastTo::Int64)) =>
+        {
+            cast.clone()
         }
         ("datetrunc", [field, value]) => call("date_trunc", [field.clone(), value.clone()]),
         // `YEAR(x)` is EXTRACT(YEAR FROM x), and so for each field.
@@ -61,6 +70,9 @@ impl Columns<'_, '_> {
             ("strlen", [text]) => ColumnExpr::ByteLength {
                 text: self.resolve_kind(text, ColumnKind::Text)?,
             },
+            ("try_cast", [cast @ Expr::Cast { expr, to }]) => {
+                return self.cast(cast, expr, *to, CastTo::or_null)
+            }
             ("floor", [value]) => {
                 self.jumping([value])?;
                 ColumnExpr::Math {

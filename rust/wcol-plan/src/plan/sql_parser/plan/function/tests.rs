@@ -41,6 +41,8 @@ fn a_function_plans_as_the_expression_it_is() {
         ("DATE_PART('dow', d)", "EXTRACT(DAYOFWEEK FROM d)"),
         ("DATETRUNC('quarter', d)", "DATE_TRUNC('quarter', d)"),
         ("IFNULL(n, 0)", "COALESCE(n, 0)"),
+        ("TRY_CAST(n AS DOUBLE)", "CAST(n AS DOUBLE)"),
+        ("TRY_CAST(n AS VARCHAR)", "CAST(n AS VARCHAR)"),
         ("POW(n, f)", "POWER(n, f)"),
         ("LOG(n)", "LOG10(n)"),
         ("LOG(2, n)", "LOG10(n) / LOG10(2)"),
@@ -92,6 +94,7 @@ fn a_function_of_what_it_does_not_take_is_refused() {
         "SQRT(a)",
         "POWER(n, d)",
         "LOG(a)",
+        "TRY_CAST(a AS INTEGER)",
     ] {
         let refused = plan(expr);
         assert!(

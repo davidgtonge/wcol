@@ -196,8 +196,11 @@ impl Number {
                         })
                     }
                     (Op::Cast(to), None) => {
-                        let at = if to == CastTo::Int32 { INT32 } else { INT64 };
-                        checked((a, present, a, present), out, nulls, kept, |x, _| {
+                        let at = match to {
+                            CastTo::Int32 | CastTo::TryInt32 => INT32,
+                            _ => INT64,
+                        };
+                        cast_rows(to, (a, present, a, present), out, nulls, kept, |x, _| {
                             Some(x).filter(|x| at.contains(x))
                         })
                     }
@@ -224,14 +227,14 @@ impl Number {
                     // number, it fails.
                     (Op::Cast(to), None) => {
                         let fits = |x: f64| match to {
-                            CastTo::Int32 => {
+                            CastTo::Int32 | CastTo::TryInt32 => {
                                 (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&x)
                             }
-                            CastTo::Int64 | CastTo::Float | CastTo::Date(_) => {
+                            CastTo::Int64 | CastTo::TryInt64 | CastTo::Float | CastTo::Date(_) => {
                                 (-TWO_63..TWO_63).contains(&x)
                             }
                         };
-                        checked((a, present, a, present), out, nulls, kept, |x, _| {
+                        cast_rows(to, (a, present, a, present), out, nulls, kept, |x, _| {
                             let x = x.round_ties_even();
                             fits(x).then_some(x as i64)
                         })
@@ -336,6 +339,28 @@ fn checked<T: Copy>(
         });
     }
     failure
+}
+
+/// [`checked`] for a cast to `to`: a `TRY_CAST`'s row `f` has none for is NULL instead.
+fn cast_rows<T: Copy>(
+    to: CastTo,
+    both: Both<'_, T>,
+    out: &mut [i64],
+    nulls: &mut [u8],
+    kept: impl Fn(usize) -> bool,
+    f: impl Fn(T, T) -> Option<i64>,
+) -> Option<usize> {
+    if !matches!(to, CastTo::TryInt32 | CastTo::TryInt64) {
+        return checked(both, out, nulls, kept, f);
+    }
+    let rows = out.len();
+    let ((a, a_present, b, b_present), nulls) = (first(both, rows), &mut nulls[..rows]);
+    for row in 0..rows {
+        let value = f(a[row], b[row]);
+        out[row] = value.unwrap_or(0);
+        nulls[row] = a_present[row] & b_present[row] & u8::from(value.is_some());
+    }
+    None
 }
 
 /// Each row's `f` of its operands into `out`, and its presence, both operands', into `nulls`.

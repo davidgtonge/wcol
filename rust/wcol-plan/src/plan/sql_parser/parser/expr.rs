@@ -102,6 +102,15 @@ impl<'a> Parser<'a> {
                     self.expect(TokKind::RParen)?;
                     return Ok(Expr::Cast { expr, to });
                 }
+                // `TRY_CAST(x AS t)` is a call of the cast.
+                if id.0.eq_ignore_ascii_case("try_cast") && self.eat(TokKind::LParen)? {
+                    let expr = Box::new(self.parse_expr_bp(0)?);
+                    self.expect(TokKind::KwAs)?;
+                    let to = self.parse_type()?;
+                    self.expect(TokKind::RParen)?;
+                    let args = vec![Expr::Cast { expr, to }];
+                    return Ok(Expr::Call { name: id, args });
+                }
                 if self.cur.kind == TokKind::LParen {
                     self.bump()?;
                     let call = self.parse_call(id)?;

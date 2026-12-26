@@ -197,6 +197,14 @@ fn numbers_compute_as_duckdb_does() {
         floor[..4],
         [2.0, -3.0, 3.0, 1e308].map(|x| Some(Num::Float(x)))
     );
+    // TRY_CAST is NULL where CAST fails.
+    for (column, to, want) in [
+        (1, CastTo::TryInt32, Some(7)),
+        (0, CastTo::TryInt64, Some(7)),
+    ] {
+        let tried = run(ColumnExpr::Cast { column, to }, None).unwrap();
+        assert_eq!(tried[0], want.map(Num::Int));
+    }
     // Outside a domain, IEEE 754's NaN and infinities, as DuckDB gives them.
     let math = |f| run(ColumnExpr::Math { column: 2, f }, None).unwrap();
     let float = |x: f64| Some(Num::Float(x));

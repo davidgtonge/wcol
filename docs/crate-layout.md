@@ -21,8 +21,9 @@ wcol                  wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote
 wcol-node-wasm        wcol-exec
 wcol-coordinator-wasm wcol-exec, wcol-plan
 wcol-reducer-server   wcol, wcol-exec, wcol-data
+wcol-arrow            wcol, wcol-data
 wcol-nodejs           wcol, wcol-plan, wcol-exec, wcol-data
-wcol-python           wcol, wcol-data
+wcol-python           wcol, wcol-arrow, wcol-data
 ```
 
 `wcol-exec` does not depend on `wcol-plan`: the planner writes the programs that tasks run, and the tasks know nothing of SQL.
@@ -63,7 +64,9 @@ wcol-exec/src/
 
 ### Programs
 
-**`wcol`** is the native entry point: the `wcol` command (`src/command.rs`, `src/main.rs`), the native multi-threaded host (`src/run_native/`), a query over files as typed rows (`src/query.rs`) or, with the `arrow` feature, as Arrow record batches ([arrow.md](arrow.md)), Parquet export, and the `native_bench` binary that the speed gate and the benchmarks run. Most end-to-end tests are in `rust/wcol/tests/`.
+**`wcol`** is the native entry point: the `wcol` command (`src/command.rs`, `src/main.rs`), the native multi-threaded host (`src/run_native/`), a query over files as typed rows (`src/query.rs`) or through Arrow's C interface (`src/arrow_c.rs`), Parquet export, and the `native_bench` binary that the speed gate and the benchmarks run. Most end-to-end tests are in `rust/wcol/tests/`.
+
+**`wcol-arrow`** gives an answer as record batches of the `arrow` crates ([arrow.md](arrow.md)), over that interface. It is a crate of its own so that `wcol` depends on none of Arrow's, whose major versions come often.
 
 **`wcol-node-wasm`** and **`wcol-coordinator-wasm`** are the two Wasm builds. Each only chooses which of `wcol-exec`'s exports to keep; the coordinator's adds the planner. The TypeScript hosts in `src/` and `cloudflare/` load them.
 

@@ -13,8 +13,10 @@ on:
       - .github/workflows/pypi.yml
       - python/**
       - rust/Cargo.lock
+      - rust/wcol-arrow/**
       - rust/wcol-python/**
-      - rust/wcol/src/arrow.rs
+      - rust/wcol/src/answer.rs
+      - rust/wcol/src/arrow_c.rs
       - rust/wcol/src/package.rs
       - rust/wcol/src/query.rs
       - scripts/third-party-licences.sh

@@ -65,8 +65,9 @@ rust/
   wcol-remote/     files in S3 and at URLs, read by ranges, for the wcol command
   wcol-node-wasm, wcol-coordinator-wasm   the two cdylibs
   wcol-reducer-server/  the container reducer: a reducer alone on run_native, its edges over HTTP
+  wcol-arrow/      wcol's answers as the arrow crates' record batches
   wcol-nodejs/     the Node.js add-on: wcol::query's typed rows as JavaScript values, and wcol::command
-  wcol-python/     the Python extension module: wcol::arrow's record batches as a C stream, or as Python's values
+  wcol-python/     the Python extension module: wcol-arrow's record batches as a C stream, or as Python's values
 nodejs/            the `@wcol/node` npm package: the add-on's JavaScript, types, tests and packing
 python/            the `wcol` Python package: the module's Python, types and tests
 src/runtime/

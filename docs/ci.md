@@ -21,10 +21,11 @@ it starts neither `ci.yml` nor `bench.yml`.
 
 ## `rust`
 
-Lint and the Rust tests, with the optional `kmeans` and `iceberg` features on, and with `arrow`
-([arrow.md](arrow.md)) for lint and for the tests of memory and of record batches. Then the native
+Lint and the Rust tests, with the optional `kmeans` and `iceberg` features on, and
+`wcol-arrow`'s again ([arrow.md](arrow.md)) with its test of memory. Then the native
 default without any (`npm run test:rust:default`: clippy over `wcol-exec`, `wcol-plan` and `wcol`,
-and `wcol-plan`'s unit tests, and that `CREATE MODEL` and an Iceberg table are refused).
+and `wcol-plan`'s unit tests, that `CREATE MODEL` and an Iceberg table are refused, and clippy over
+`wcol` as a program embeds it, with no feature at all).
 
 ## `check`
 

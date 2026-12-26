@@ -1,17 +1,34 @@
 # WCOL in a Rust program, with Arrow out
 
-The `wcol` crate answers SQL over Parquet and CSV files as [Arrow](https://arrow.apache.org)
-record batches, inside your program. It is behind the cargo feature `arrow`, which is off by
-default. It is native only, and new: its names may still change.
+The `wcol` crate answers SQL over Parquet and CSV files inside your program, and hands the answers
+over as [Arrow](https://arrow.apache.org). It is native only, and new: its names may still change.
 
 It is not on crates.io. The crate called `wcol` there is another project. Depend on the repository,
-at a commit of your choice:
+at a commit of your choice, and leave its default features out: they are for the `wcol` command.
 
 ```toml
 [dependencies]
-wcol = { git = "https://github.com/davidgtonge/wcol", rev = "...", features = ["arrow"] }
-arrow-array = "60.2"
+wcol = { git = "https://github.com/davidgtonge/wcol", rev = "...", default-features = false, features = ["zstd"] }
 ```
+
+## Choose what you compile
+
+| Feature | What it adds | Crates |
+|---|---|--:|
+| none | SQL over Parquet files with Snappy pages or none, and Arrow's C interface | 20 |
+| `zstd` | Parquet's ZSTD pages. Needs a C compiler | +6 |
+| `gzip` | Parquet's GZIP pages | +4 |
+| `csv` | CSV files | 0 |
+| the crate `wcol-arrow` | Answers as the `arrow` crates' `RecordBatch` | +28 |
+
+**You do not need `wcol-arrow` to use Arrow.** `wcol` alone gives an answer as an
+`ArrowArrayStream`, the
+[C struct](https://arrow.apache.org/docs/format/CStreamInterface.html) that every version of every
+Arrow library reads. Add `wcol-arrow`, from the same repository and commit, if your program has version 60 of those crates already, or if you
+would rather write no `unsafe`. Neither way copies more than the other.
+
+`wcol` with no feature has no procedural macro in it, nor C to compile, which is much of what makes Rust slow to
+build. `tests/architecture.test.ts` keeps it so.
 
 Your build settings apply, not the repository's. WCOL's own programs are built with
 `lto = "fat"` and `codegen-units = 1`, and on x86-64 with `-C target-cpu=x86-64-v3`, which are
@@ -39,12 +56,28 @@ let query = Query {
 };
 let stop = Arc::new(AtomicBool::new(false));
 
-let answer = query.record_batches(Threads::new(8), Arc::clone(&stop))?;
+let answer = wcol_arrow::record_batches(query, Threads::new(8), Arc::clone(&stop))?;
 println!("{}", answer.schema());
 for batch in answer {
     println!("{} rows", batch?.num_rows());
 }
 ```
+
+Two methods of the query do the same with `wcol` alone:
+
+- **`query.arrow_stream(threads, stop)`** gives the C stream. Any version of `arrow-array` with its
+  feature `ffi` reads it, as do pyarrow, Polars and DuckDB:
+
+  ```rust
+  let mut stream = query.arrow_stream(Threads::new(8), stop)?;
+  // SAFETY: both are Arrow's C struct `ArrowArrayStream`, and this one is live.
+  let answer = unsafe { RecordBatchStreamReader::from_raw((&raw mut stream).cast()) }?;
+  ```
+
+- **`query.answer(threads, stop, make)`** gives each batch as `make` makes it of WCOL's own vectors
+  (`wcol::query::Batch`), with no Arrow at all.
+
+However you ask:
 
 - **A query may join tables.** Give `Tables::open` each of them, and each all its files. Later
   queries can share the same `Tables`, which keeps the files open and their footers read.
@@ -54,22 +87,16 @@ for batch in answer {
   The ones you keep are on top.
 - **Rows have an order only if the query gives them one.** Without an `ORDER BY`, several threads
   hand over batches as they finish them.
-- **`record_batches` returns once the columns are known.** A query with a subquery runs that
+- **Each of them returns once the columns are known.** A query with a subquery runs that
   first.
 - **To cancel**, set `stop` from any thread. The answer gives the batches already made, then an
   error. Give each query a flag of its own.
 - **To stop early**, drop the answer. Its threads and temporary files are gone when the drop
   returns.
-- **An error** is the answer's last item, an `ArrowError::ExternalError` that holds WCOL's own
-  `WcolError`.
+- **An error** is the answer's last item. `wcol-arrow` gives an `ArrowError::ExternalError` that
+  holds WCOL's own `WcolError`, and the C stream its message.
 
-Python has [a package](python.md) of its own. For C, or another version of the `arrow`
-crates, pass the answer on through Arrow's
-[C stream interface](https://arrow.apache.org/docs/format/CStreamInterface.html):
-
-```rust
-let stream = arrow_array::ffi_stream::FFI_ArrowArrayStream::new(Box::new(answer));
-```
+Python has [a package](python.md) of its own.
 
 ## Types
 
@@ -111,7 +138,7 @@ hits (cachegrind, arm64):
 64-bit numbers and text are handed over without a copy. Most of what Arrow adds is the check that
 text is UTF-8.
 
-The feature adds 25 crates to the build. Without it there are none.
+These were measured before `record_batches` took its batches from the C interface.
 
 ## Next
 

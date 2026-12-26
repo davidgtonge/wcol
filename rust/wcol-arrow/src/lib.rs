@@ -1,0 +1,92 @@
+//! An answer as record batches of the `arrow` crates (`docs/arrow.md`), for a program that has
+//! them already: what [`wcol::arrow_c`] makes, taken over without a copy.
+
+#![deny(unsafe_code)] // Allowed where Arrow's C structs change hands.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
+
+use arrow_array::ffi::{from_ffi_and_data_type, FFI_ArrowArray};
+use arrow_array::{RecordBatch, RecordBatchReader, StructArray};
+use arrow_schema::ffi::FFI_ArrowSchema;
+use arrow_schema::{ArrowError, DataType, Schema, SchemaRef};
+use wcol_data::error::{WcolError, WcolResult};
+
+use wcol::answer::Answer;
+use wcol::arrow_c::{ArrowArray, ArrowSchema};
+use wcol::query::{Column, Query};
+use wcol::run_native::Threads;
+
+/// `query`'s answer as record batches, otherwise as [`Query::answer`]'s.
+pub fn record_batches(
+    query: Query,
+    threads: Threads,
+    stop: Arc<AtomicBool>,
+) -> WcolResult<RecordBatches> {
+    let answer = query.answer(threads, stop, ArrowArray::of_batch)?;
+    Ok(RecordBatches {
+        schema: Arc::new(schema(answer.columns())?),
+        answer,
+    })
+}
+
+/// A query's answer, as an [`Answer`] is one. An error has the [`WcolError`] as its source.
+pub struct RecordBatches {
+    schema: SchemaRef,
+    answer: Answer<ArrowArray>,
+}
+
+impl RecordBatches {
+    /// As `next`, but `Pending` once `time` has passed with nothing to give: for a reader that has
+    /// something else to look at while it waits.
+    pub fn next_within(&mut self, time: Duration) -> Poll<Option<<Self as Iterator>::Item>> {
+        self.answer
+            .next_within(time)
+            .map(|next| next.map(|batch| self.record_batch(batch)))
+    }
+
+    fn record_batch(&self, batch: WcolResult<ArrowArray>) -> Result<RecordBatch, ArrowError> {
+        let batch = batch.map_err(|why| ArrowError::ExternalError(Box::new(why)))?;
+        taken(batch, &self.schema)
+    }
+}
+
+impl Iterator for RecordBatches {
+    type Item = Result<RecordBatch, ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let batch = self.answer.next()?;
+        Some(self.record_batch(batch))
+    }
+}
+
+impl RecordBatchReader for RecordBatches {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+}
+
+#[allow(
+    unsafe_code,
+    reason = "Arrow's C structs, which `arrow_c` and these crates both lay out as C does"
+)]
+fn schema(columns: &[Column]) -> WcolResult<Schema> {
+    let mut made = ArrowSchema::of(columns)?;
+    // SAFETY: both are the interface's `ArrowSchema`. It is moved out, leaving one not live.
+    let taken = unsafe { FFI_ArrowSchema::from_raw((&raw mut made).cast()) };
+    Schema::try_from(&taken).map_err(|why| WcolError::from(why.to_string()))
+}
+
+#[allow(unsafe_code, reason = "as for `schema`")]
+fn taken(mut batch: ArrowArray, schema: &SchemaRef) -> Result<RecordBatch, ArrowError> {
+    let ty = DataType::Struct(schema.fields().clone());
+    // SAFETY: both are the interface's `ArrowArray`, moved out as the schema is. Its buffers are
+    // as long as its type has them, its text checked, as `arrow_c` makes both of the same columns.
+    let columns = unsafe {
+        let taken = FFI_ArrowArray::from_raw((&raw mut batch).cast());
+        StructArray::from(from_ffi_and_data_type(taken, ty)?)
+    };
+    RecordBatch::try_new(Arc::clone(schema), columns.into_parts().1)
+}

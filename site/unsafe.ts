@@ -59,9 +59,9 @@ const USES: readonly Use[] = [
     files: ["wcol/src/package.rs"],
   },
   {
-    what: "Text in Arrow answers",
-    why: "WCOL checks that text is UTF-8, then tells the Arrow library not to check it again. Only the Python package has this, and a Rust program that turns on the arrow feature",
-    files: ["wcol/src/arrow.rs"],
+    what: "Answers as Arrow",
+    why: "Arrow's own interface between libraries is C: addresses of an answer's columns, and a function that frees them. Only the Python package uses this, and Rust programs that ask for Arrow",
+    files: ["wcol/src/arrow_c.rs", "wcol-arrow/src/lib.rs"],
   },
   {
     what: "Temporary files",

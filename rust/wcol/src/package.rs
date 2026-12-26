@@ -29,8 +29,7 @@ pub fn code(class: ErrorClass) -> &'static str {
 /// it is no [`ErrorClass`]: the package itself says it.
 pub const CLOSED: &str = "WCOL_CLOSED";
 
-/// What a package says of a query that panicked, in place of the query's own error.
-pub const PANICKED: &str = "a panic, whose message is on stderr";
+pub use crate::answer::PANICKED;
 
 /// A query's threads: `asked` of them, or one for each core.
 pub fn threads(asked: Option<usize>) -> Threads {

@@ -1,0 +1,117 @@
+//! An answer that its reader takes a batch at a time, over [`Query::rows`], which gives each to a
+//! function: the query runs on threads of its own, and waits for the reader.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::task::Poll;
+use std::thread::{Builder, JoinHandle};
+use std::time::Duration;
+
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+
+use crate::alloc_track;
+use crate::query::{Batch, Column, Query};
+use crate::run_native::Threads;
+
+/// What is said of a query that panicked, in place of the query's own error.
+pub const PANICKED: &str = "a panic, whose message is on stderr";
+
+impl Query {
+    /// Run it on `threads` as its answer is read, and one more that hands the batches over, each
+    /// as `make` makes it, on the thread that made the batch. The answer is here once its columns
+    /// are known: the steps before the last graph, such as a subquery's, have then run. `stop` is
+    /// this query's alone: set, from any thread, it ends the answer with an error.
+    pub fn answer<T: Send + 'static>(
+        self,
+        threads: Threads,
+        stop: Arc<AtomicBool>,
+        make: impl Fn(&[Column], Batch) -> WcolResult<T> + Send + Sync + 'static,
+    ) -> WcolResult<Answer<T>> {
+        // Each worker may have one batch wait for the reader, and another in its hands.
+        let (to, batches) = sync_channel(threads.workers.max(1));
+        let (tell, told) = sync_channel(1);
+        let stopped = Arc::clone(&stop);
+        let run = move || {
+            alloc_track::init_thread();
+            self.rows(threads, &stopped, |columns| {
+                let gone = || WcolError::from("an answer's reader is gone");
+                tell.send(columns.clone()).map_err(|_| gone())?;
+                Ok(move |batch| to.send(make(&columns, batch)?).map_err(|_| gone()))
+            })
+        };
+        let thread = Builder::new().name("wcol query".into()).spawn(run);
+        let query = thread.map_err(|err| WcolError::new(ErrorClass::Retryable, err.to_string()))?;
+        match told.recv() {
+            Ok(columns) => Ok(Answer {
+                columns,
+                running: Some(Running {
+                    batches,
+                    query,
+                    stop,
+                }),
+            }),
+            Err(_) => Err(ended(query)
+                .err()
+                .unwrap_or_else(|| "an answer without columns".into())),
+        }
+    }
+}
+
+/// A query's answer, at most two batches a worker made ahead of its reader. An error is its last
+/// item. Dropped early, it stops the query, and waits until its threads and files are gone.
+pub struct Answer<T = Batch> {
+    columns: Vec<Column>,
+    /// `None` once the query has ended.
+    running: Option<Running<T>>,
+}
+
+struct Running<T> {
+    batches: Receiver<T>,
+    query: JoinHandle<WcolResult<()>>,
+    stop: Arc<AtomicBool>,
+}
+
+fn ended(query: JoinHandle<WcolResult<()>>) -> WcolResult<()> {
+    query.join().unwrap_or_else(|_| Err(PANICKED.into()))
+}
+
+impl<T> Answer<T> {
+    pub fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+
+    /// As `next`, but `Pending` once `time` has passed with nothing to give: for a reader that has
+    /// something else to look at while it waits.
+    pub fn next_within(&mut self, time: Duration) -> Poll<Option<WcolResult<T>>> {
+        let running = self.running.as_ref();
+        match running.map(|running| running.batches.recv_timeout(time)) {
+            Some(Ok(batch)) => Poll::Ready(Some(Ok(batch))),
+            Some(Err(RecvTimeoutError::Timeout)) => Poll::Pending,
+            // The query has ended, and `next` says how.
+            Some(Err(RecvTimeoutError::Disconnected)) | None => Poll::Ready(self.next()),
+        }
+    }
+}
+
+impl<T> Iterator for Answer<T> {
+    type Item = WcolResult<T>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Ok(batch) = self.running.as_ref()?.batches.recv() {
+            return Some(Ok(batch));
+        }
+        ended(self.running.take()?.query).err().map(Err)
+    }
+}
+
+impl<T> Drop for Answer<T> {
+    fn drop(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.stop.store(true, Ordering::Relaxed);
+            // A query that waits to hand over a batch then fails to.
+            drop(running.batches);
+            let _ = running.query.join();
+        }
+    }
+}

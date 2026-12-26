@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "wcol",
+  "wcol-arrow",
   "wcol-data",
   "wcol-exec",
   "wcol-plan",

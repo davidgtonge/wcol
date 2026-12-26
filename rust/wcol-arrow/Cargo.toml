@@ -1,0 +1,29 @@
+[package]
+name = "wcol-arrow"
+version = "0.1.0"
+edition = "2021"
+description = "WCOL's answers as record batches of the `arrow` crates"
+license = "MIT"
+
+[lints]
+workspace = true
+
+# Apart from `wcol`, so that a new major version of the `arrow` crates is one of this crate alone.
+[dependencies]
+wcol = { path = "../wcol", default-features = false }
+wcol-data = { path = "../wcol-data" }
+arrow-array = { version = "60.2", features = ["ffi"], default-features = false }
+arrow-schema = { version = "60.2", features = ["ffi"], default-features = false }
+
+[dev-dependencies]
+wcol = { path = "../wcol", default-features = false, features = ["native"] }
+wcol-exec = { path = "../wcol-exec" }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+[features]
+# For the test of memory alone: it counts the process's.
+alloc-track-native = ["wcol/alloc-track-native"]
+
+[[test]]
+name = "record_batch_memory"
+required-features = ["alloc-track-native"]

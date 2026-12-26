@@ -7,7 +7,7 @@ import { CONTAINER_INSTANCES, type ContainerInstance } from "../node/containers.
 import type { IcebergName, JobSourceLocation } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import type { TaskSource } from "../node/types.ts";
 import { parseJsonObject } from "../http.ts";
-import { messageOf, WcolError, type ErrorClass } from "../../../src/runtime/error-class.ts";
+import { isErrorClass, messageOf, WcolError, type ErrorClass } from "../../../src/runtime/error-class.ts";
 
 export type ModelTrainingSummary = { iterations: number; converged: boolean; inertia: number };
 
@@ -117,9 +117,6 @@ export const STALL_MS = 90_000;
 export const JSON_MAX_BYTES = 1_048_576;
 
 const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0;
-/** Every class a stored record may name. A record keyed by `ErrorClass`, so the compiler keeps it whole. */
-const STORED_CLASSES: Readonly<Record<ErrorClass, true>> = { refused: true, bad_input: true, retryable: true, bug: true };
-const isErrorClass = (value: unknown): value is ErrorClass => typeof value === "string" && Object.hasOwn(STORED_CLASSES, value);
 const isString = (value: unknown): value is string => typeof value === "string";
 const isCount = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0;
 const isTime = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);

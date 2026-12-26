@@ -100,7 +100,7 @@ export function classOfStatus(status: number): "retryable" | "bad_input" {
 }
 
 /** Whether `value`, read from storage or a receipt, names a class. */
-function isErrorClass(value: unknown): value is ErrorClass {
+export function isErrorClass(value: unknown): value is ErrorClass {
   return CLASSES.has(value);
 }
 

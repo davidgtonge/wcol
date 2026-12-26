@@ -1366,6 +1366,20 @@ fn an_export_encodes_with_its_output_trailer() {
     assert!(wire.ends_with(&trailer));
 }
 
+/// An export is planned as scans; a footer's answer reaching its output plan is a bug.
+#[test]
+fn a_footer_answer_given_an_output_plan_is_the_planners_bug() {
+    use crate::plan::output_plan::OutputLayout;
+    use wcol_data::error::ErrorClass;
+    let output = OutputPlan::parquet("bucket".into(), "jobs/1/".into(), OutputLayout::SingleFile);
+    let footer = ExecutionPlan::Footer(Vec::new());
+    let error = attach_output_plan(footer, output, OutputFinalizer::None).unwrap_err();
+    assert_eq!(
+        (error.class(), error.as_str()),
+        (ErrorClass::Bug, "a footer answer has no output plan")
+    );
+}
+
 /// The kind byte of each task on `exec`'s wire, in the tasks' order.
 fn wire_kinds(exec: &ExecutionPlan) -> Vec<u8> {
     let wire = encode_execution_plan_wire(exec);

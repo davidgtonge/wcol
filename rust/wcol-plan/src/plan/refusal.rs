@@ -105,16 +105,15 @@ impl From<sql_parser::PlanError> for WcolError {
 }
 
 /// Footers that disagree, or a table the request does not give, are the request's; the
-/// planner's own settings and checks are its bugs. A sort whose boundaries the footers do not
+/// planner's own settings and checks are its bugs, as a logical plan that does not hold
+/// together is: only the SQL planner builds one. A sort whose boundaries the footers do not
 /// give WCOL is a valid query: WCOL refuses it.
 impl From<physical_plan::PlaceError> for WcolError {
     fn from(error: physical_plan::PlaceError) -> Self {
         use physical_plan::PlaceError as E;
         let class = match error {
             // Chunks that overlap past the fetch limit: WCOL cannot fetch them, however often.
-            E::Unsupported(_) | E::Aggregates(_) | E::OverlappingChunks | E::RangeSort(_) => {
-                ErrorClass::Refused
-            }
+            E::Unsupported(_) | E::OverlappingChunks | E::RangeSort(_) => ErrorClass::Refused,
             E::UnknownTable(_)
             | E::DuplicateTable(_)
             | E::DuplicateObject(_)
@@ -122,9 +121,12 @@ impl From<physical_plan::PlaceError> for WcolError {
             | E::DuplicateColumn { .. }
             | E::InconsistentRows { .. }
             | E::Overflow => ErrorClass::BadInput,
-            E::EmptyNodes | E::DuplicateNode | E::BadConfig(_) | E::RangeSortInvariant(_) => {
-                ErrorClass::Bug
-            }
+            E::EmptyNodes
+            | E::DuplicateNode
+            | E::BadConfig(_)
+            | E::Invariant(_)
+            | E::Aggregates(_)
+            | E::RangeSortInvariant(_) => ErrorClass::Bug,
         };
         WcolError::new(class, error.to_string())
     }
@@ -141,5 +143,10 @@ mod tests {
         assert_eq!(WcolError::from(refused).class(), ErrorClass::Refused);
         let invalid = PlaceError::UnknownTable("t".into());
         assert_eq!(WcolError::from(invalid).class(), ErrorClass::BadInput);
+        let wrong = WcolError::from(PlaceError::Invariant("empty aggregate"));
+        assert_eq!(
+            (wrong.class(), wrong.as_str()),
+            (ErrorClass::Bug, "empty aggregate")
+        );
     }
 }

@@ -89,19 +89,6 @@ fn missing_dependencies_are_rejected() {
         ),
         Err(PlaceError::MissingColumn { column: 3, .. })
     ));
-    let dropped = WcolLogicalPlan {
-        filter: vec![compare(1, CmpOp::Eq, 1)],
-        ..scan(vec![0])
-    };
-    assert!(matches!(
-        lower_to_physical(
-            &dropped,
-            &meta,
-            &nodes(1),
-            &PhysicalPlannerConfig::default()
-        ),
-        Err(PlaceError::Unsupported(_))
-    ));
     let sorted_on = |plan: WcolLogicalPlan, target| WcolLogicalPlan {
         sort: vec![SortKey {
             target,
@@ -122,7 +109,7 @@ fn missing_dependencies_are_rejected() {
             &PhysicalPlannerConfig::default(),
         );
         assert!(
-            matches!(lowered, Err(PlaceError::Unsupported(msg)) if msg.contains("sort key")),
+            matches!(lowered, Err(PlaceError::Invariant(msg)) if msg.contains("sort key")),
             "{unsortable:?}"
         );
     }
@@ -130,6 +117,97 @@ fn missing_dependencies_are_rejected() {
         lower_to_physical(&example(), &meta, &[], &PhysicalPlannerConfig::default()),
         Err(PlaceError::EmptyNodes)
     ));
+}
+
+/// Only the SQL planner builds a logical plan, so one that does not hold together is its bug,
+/// not a query WCOL refuses.
+#[test]
+fn a_logical_plan_that_does_not_hold_together_is_the_planners_bug() {
+    use wcol_data::error::{ErrorClass, WcolError};
+    use wcol_exec::program::compute::ColumnExpr;
+    let count = |column| AggExpr {
+        kind: AggKind::CountStar,
+        column,
+        offset: 0,
+    };
+    let kept = |keep| match grouped(vec![0], vec![0], vec![count(None)]) {
+        WcolLogicalPlan {
+            body: Body::Aggregate(aggregate),
+            ..
+        } => Body::Aggregate(Aggregate { keep, ..aggregate }),
+        plan => plan.body,
+    };
+    let rows = |project, windows| Body::Rows { project, windows };
+    let sorted = vec![SortKey {
+        target: SortTarget::Column(1),
+        order: KeyOrder::ASCENDING,
+    }];
+    let computed = vec![Computed {
+        id: 1,
+        expr: ColumnExpr::ByteLength { text: 2 },
+    }];
+    let filter = vec![compare(1, CmpOp::Eq, 1)];
+    let wrong = [
+        (scan(vec![1, 0]), "scan columns are not ascending"),
+        (
+            WcolLogicalPlan {
+                computed,
+                ..scan(vec![0])
+            },
+            "a computed column reads a column not before it",
+        ),
+        (
+            WcolLogicalPlan {
+                filter,
+                ..scan(vec![0])
+            },
+            "a filter on a column the scan does not read",
+        ),
+        (
+            WcolLogicalPlan {
+                body: rows(None, vec![row_number(0, vec![0])]),
+                ..scan(vec![0])
+            },
+            "a window reads a column the scan does not read, or adds one it has",
+        ),
+        (grouped(vec![0], vec![], vec![]), "empty aggregate"),
+        (
+            grouped(vec![0], vec![0], vec![count(Some(0))]),
+            "CountStar takes no column",
+        ),
+        (
+            WcolLogicalPlan {
+                body: kept(Some(0)),
+                ..scan(vec![0])
+            },
+            "a computed value reads no aggregate or key",
+        ),
+        (
+            WcolLogicalPlan {
+                body: rows(Some(vec![1]), Vec::new()),
+                ..scan(vec![0])
+            },
+            "a key, aggregate or projected column is not scanned",
+        ),
+        (
+            WcolLogicalPlan {
+                sort: sorted,
+                ..scan(vec![0])
+            },
+            "sort key is neither a column nor an aggregate of the rows",
+        ),
+    ];
+    let meta = catalog(vec![chunk(0, 0, 0, 10)]);
+    for (plan, text) in wrong {
+        let config = PhysicalPlannerConfig::default();
+        let error = lower_to_physical(&plan, &meta, &nodes(1), &config).unwrap_err();
+        let error = WcolError::from(error);
+        assert_eq!(
+            (error.class(), error.as_str()),
+            (ErrorClass::Bug, text),
+            "{plan:?}"
+        );
+    }
 }
 
 /// A ROW_NUMBER over `partition`, ordered by column 2, as column `column`.

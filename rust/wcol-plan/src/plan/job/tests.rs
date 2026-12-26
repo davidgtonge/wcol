@@ -1,7 +1,8 @@
 use super::*;
 use wcol_data::error::ErrorClass;
 
-/// The request of `body`, or why it is not one: always its sender's to change.
+/// The request of `body`, or why it is not one: its sender's to change, but for a statement the
+/// SQL parser does not read ([`a_statement_the_parser_does_not_read_is_refused`]).
 fn parse_job_request(body: &str) -> Result<JobRequest, String> {
     let job = parse_job(body).map_err(|err| {
         assert_eq!(err.class(), ErrorClass::BadInput, "{err}");
@@ -102,6 +103,19 @@ fn a_job_may_name_several_tables() {
     let model = r#""sql":"CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT x FROM a""#;
     let err = body(&["a", "b"], model).unwrap_err();
     assert!(err.contains("one source table"), "{err}");
+}
+
+/// One class for SQL the parser does not read, in a job's request as in its planning.
+#[test]
+fn a_statement_the_parser_does_not_read_is_refused() {
+    let body = r#"{"sources": {"a": {"bucket": "in", "key": "a.parquet"}},
+        "sql": "CREATE TABLE t AS SELECT x FROM a"}"#;
+    let error = parse_job(body).map(|job| job.request).unwrap_err();
+    assert_eq!(error.class(), ErrorClass::Refused);
+    assert!(
+        error.as_str().starts_with("sql parse error at 7: "),
+        "{error}"
+    );
 }
 
 #[test]

@@ -189,6 +189,8 @@ export type RunProgramOptions = {
   closePort?: (port: number) => void | Promise<void>;
   onActivity?: () => void;
   onFailure?: (error: unknown) => void;
+  /** Stops the task when its execution is released from the node: its pool fails with the signal's reason. */
+  signal?: AbortSignal;
   /**
    * Keep the object in memory until a diagnostic write lands. The task does not wait for it,
    * and it does not hold the node (`PrepareTaskOnNodeOptions.waitUntil` does).
@@ -231,6 +233,7 @@ export type RunResidentTaskOnNodeOptions = {
   params: TaskParams;
   background: RunProgramOptions["background"];
   onActivity?: () => void;
+  signal?: AbortSignal;
   rpcAt?: number;
 };
 

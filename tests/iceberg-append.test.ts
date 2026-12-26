@@ -16,6 +16,8 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { inProcessCluster, installWorkerWasm, jobBucket, nativeContainers, parquetOf, reducerBin } from "./helpers/in-process-cluster.ts";
+import { WcolCoordinator } from "../cloudflare/src/coordinator/coordinator.ts";
+import { jobKey } from "../cloudflare/src/coordinator/record.ts";
 import { httpStatusOf } from "../src/runtime/error-class.ts";
 
 installWorkerWasm();
@@ -65,6 +67,8 @@ function fakeCatalog(lake: ReturnType<typeof jobBucket>) {
   const faults: Fault[] = [];
   const commits: Json[] = [];
   let down = false;
+  /** Called as each commit arrives, before it is answered. */
+  let onCommit = (): void => undefined;
 
   function write(name: string) {
     const table = tables.get(name)!;
@@ -151,6 +155,7 @@ function fakeCatalog(lake: ReturnType<typeof jobBucket>) {
     for await (const chunk of request) chunks.push(chunk as Buffer);
     const commit = exact(Buffer.concat(chunks).toString());
     commits.push(commit);
+    onCommit();
     const fault = faults.shift();
     if (fault === "failed-before") return answer(502);
     if (fault === "stale") {
@@ -175,6 +180,9 @@ function fakeCatalog(lake: ReturnType<typeof jobBucket>) {
     set down(value: boolean) {
       down = value;
     },
+    set onCommit(value: () => void) {
+      onCommit = value;
+    },
     metadata: (name: string) => tables.get(name)!.metadata,
     location: (name: string) => tables.get(name)!.location,
     change(name: string, change: (metadata: Json) => void) {
@@ -195,11 +203,36 @@ before(async () => {
 after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
 /** A job's cluster, its table bucket `lake`, over the catalog at `uri`. */
-function cluster(lake: ReturnType<typeof jobBucket>, uri: string, containers?: ReturnType<typeof nativeContainers>) {
+function cluster(lake: ReturnType<typeof jobBucket>, uri: string, containers?: ReturnType<typeof nativeContainers>, Coordinator?: typeof WcolCoordinator) {
   const output = jobBucket(source);
   const catalogs = JSON.stringify({ main: { uri, warehouse: "w", buckets: { warehouse: "lake" } } });
   const env = { WCOL_ICEBERG_CATALOGS: catalogs, WCOL_ICEBERG_TOKEN_MAIN: TOKEN, R2_LAKE: lake };
-  return { output, jobs: inProcessCluster(output, { containers, env: env as unknown as Record<string, string> }) };
+  return { output, jobs: inProcessCluster(output, { containers, Coordinator, env: env as unknown as Record<string, string> }) };
+}
+
+/**
+ * A coordinator whose object can die: while `gone`, it records nothing of its job. `record` and
+ * `expire` read the job's stored record and end its lease, as time would.
+ */
+function mortalCoordinator(jobId: string) {
+  const life = { gone: false };
+  let stored: DurableObjectStorage | undefined;
+  const storage = (): DurableObjectStorage => {
+    if (!stored) throw new Error("the coordinator has not started");
+    return stored;
+  };
+  class Mortal extends WcolCoordinator {
+    constructor(state: DurableObjectState, env: never) {
+      const transaction = state.storage.transaction.bind(state.storage);
+      state.storage.transaction = ((run: Parameters<typeof transaction>[0]) =>
+        life.gone ? Promise.reject(new Error("this object is gone")) : transaction(run)) as typeof transaction;
+      stored = state.storage;
+      super(state, env);
+    }
+  }
+  const record = async (): Promise<Json> => ((await storage().get(jobKey(jobId))) as Json | undefined) ?? {};
+  const expire = async () => storage().put(jobKey(jobId), { ...(await record()), leaseUntil: 0 });
+  return { life, Mortal, record, expire };
 }
 
 const target = (table: string) => ({ catalog: "main", namespace: "db", table });
@@ -443,7 +476,7 @@ describe("a job that appends to an Iceberg table", { skip: notBuilt }, () => {
       const pending = await run(jobs, append(`pending-${table}`, `SELECT ${COLUMNS} FROM t`, table));
       if (table === "stubborn") {
         assert.equal(pending.state, "running", JSON.stringify(pending));
-        assert.equal(pending.publishing, 1);
+        assert.match(String(pending.error), /appending snapshot \d+: a commit went unanswered/);
       }
       assert.equal(snapshots(table), applied);
       catalog.down = false;
@@ -456,6 +489,33 @@ describe("a job that appends to an Iceberg table", { skip: notBuilt }, () => {
       assert.equal(done.executionAttempt, 1, "no second run");
       assert.equal(done.outputRows, ROWS);
     }
+  });
+
+  it("completes an append whose last try committed and was lost before it completed the job", { timeout: 120_000 }, async () => {
+    catalog.create("last-try");
+    const id = "lost-on-last-try";
+    const { life, Mortal, record, expire } = mortalCoordinator(id);
+    const { jobs } = cluster(lake, uri, undefined, Mortal);
+    // Each try's first commit takes the coordinator with it. Those of the first two tries never
+    // arrive, four a try; the third try's is applied.
+    catalog.onCommit = () => void (life.gone = true);
+    catalog.faults.push(...Array<Fault>(8).fill("failed-before"));
+    await run(jobs, append(id, `SELECT ${COLUMNS} FROM t`, "last-try"));
+    for (let alarm = 0; alarm < 2; alarm++) {
+      life.gone = false;
+      await expire();
+      await jobs.alarm(id).catch(() => undefined);
+      await jobs.idle();
+    }
+    const lost = await record();
+    assert.deepEqual([lost.state, lost.publishing, snapshots("last-try"), catalog.faults.length], ["running", { tries: 3 }, 1, 0]);
+    life.gone = false;
+    catalog.onCommit = () => undefined;
+    await expire();
+    await jobs.alarm(id);
+    await jobs.idle();
+    const done = await jobs.status(id);
+    assert.deepEqual([done.state, done.executionAttempt, done.outputRows, snapshots("last-try")], ["completed", 1, ROWS, 1], JSON.stringify(done));
   });
 
   it("fails after its recoveries, naming the snapshot, with the table as it was", { timeout: 120_000 }, async () => {

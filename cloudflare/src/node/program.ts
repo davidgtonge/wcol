@@ -297,6 +297,7 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
       },
       readAt: (source, offset, length) => readSource(source, Number(offset), length),
       onFailure: options.onFailure,
+      signal: options.signal,
       onProgress: (info) => {
         progress.publish({
           pollIterations: info.pollIterations,

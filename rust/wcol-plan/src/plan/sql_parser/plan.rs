@@ -22,6 +22,7 @@ mod decimal;
 mod exact;
 mod filter;
 mod function;
+mod interval;
 mod literal;
 mod output;
 mod pattern;
@@ -42,6 +43,7 @@ pub(super) use aggregate::has_aggregate;
 pub(super) use columns::{cast_to, casts_to_text};
 pub use decimal::NumberKind;
 pub(super) use exact::{exact_number, timestamp, Exact};
+pub(super) use interval::{moved, unit as interval_unit, Interval, DAY as MICROS_PER_DAY};
 pub(super) use literal::expr_to_literal;
 pub(super) use output::output_name;
 #[cfg(feature = "iceberg")]

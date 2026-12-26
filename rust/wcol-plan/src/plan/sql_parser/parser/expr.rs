@@ -1,6 +1,6 @@
 //! Expressions: operators by precedence, literals, aggregates, windows, CASE and calls.
 
-use super::super::plan::decimal_literal;
+use super::super::plan::{decimal_literal, interval_unit};
 use super::super::walk::size;
 use super::*;
 use wcol_predicate::CmpOp;
@@ -87,6 +87,11 @@ impl<'a> Parser<'a> {
             }
             TokKind::Ident => {
                 let id = self.parse_ident()?;
+                if id.0.eq_ignore_ascii_case("interval")
+                    && matches!(self.cur.kind, TokKind::Str | TokKind::Int)
+                {
+                    return self.parse_interval();
+                }
                 // `DATE '2020-01-02'` is its string cast to a DATE, and so of a TIMESTAMP.
                 let typed = ["date", "timestamp", "timestamptz"];
                 if self.cur.kind == TokKind::Str
@@ -186,6 +191,32 @@ impl<'a> Parser<'a> {
                 at: self.cur.start,
             }),
         }
+    }
+
+    /// What follows `INTERVAL`, `'1 year'`, `5 DAY` or `'3' MONTH`, as that text cast to an
+    /// INTERVAL, which planning reads.
+    fn parse_interval(&mut self) -> PResult<Expr<'a>> {
+        let count = self.cur;
+        self.bump()?;
+        let mut text = match count.kind {
+            TokKind::Str => string_value(count.lex),
+            _ => count.lex.into(),
+        };
+        if self.cur.kind == TokKind::Ident && interval_unit(self.cur.lex).is_some() {
+            // Before a unit, one number alone: `'1 year 2' MONTH` is no interval of DuckDB's.
+            if text.trim().parse::<i64>().is_err() {
+                return Err(ParseError {
+                    msg: "INTERVAL 'n' before a unit takes a whole number",
+                    at: count.start,
+                });
+            }
+            text = format!("{text} {}", self.cur.lex).into();
+            self.bump()?;
+        }
+        Ok(Expr::Cast {
+            expr: Box::new(Expr::Str(text)),
+            to: Ident("INTERVAL"),
+        })
     }
 
     pub(super) fn parse_aggregate(&mut self) -> PResult<Expr<'a>> {

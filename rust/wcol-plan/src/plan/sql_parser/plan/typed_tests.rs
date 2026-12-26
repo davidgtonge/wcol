@@ -468,3 +468,46 @@ fn a_timestamp_casts_to_its_day() {
         assert!(matches!(refused, Err(PlanError::Unsupported(_))), "{value}");
     }
 }
+
+/// A time or a DATE an INTERVAL moves is a TIMESTAMP literal: months first, the day clamped to
+/// a shorter month's end, as DuckDB adds them. A day of an instant is a time zone's.
+#[test]
+fn a_constant_an_interval_moves_compares_as_its_time() {
+    use CmpOp::{Eq, GtEq, Lt, LtEq};
+    let int = Literal::Int;
+    const DAY: i64 = 86_400_000_000;
+    for (filter, expected) in [
+        (
+            "ts >= DATE '1970-01-31' + INTERVAL 1 MONTH",
+            (TS, GtEq, int(58 * DAY)),
+        ),
+        (
+            "ts = INTERVAL '1 month 1 day' + TIMESTAMP '1970-01-30'",
+            (TS, Eq, int(59 * DAY)),
+        ),
+        (
+            "d < DATE '1970-01-02' - INTERVAL '1' DAY + INTERVAL 1 HOUR",
+            (D, LtEq, int(0)),
+        ),
+        (
+            "d >= CAST('1971-01-01' AS DATE) - CAST('1 year' AS INTERVAL)",
+            (D, GtEq, int(0)),
+        ),
+        (
+            "tz < TIMESTAMPTZ '1970-01-01' + '36 hours'::INTERVAL",
+            (TZ, Lt, int(129_600_000)),
+        ),
+    ] {
+        assert_eq!(compare(filter), Ok(expected), "{filter}");
+    }
+    for filter in [
+        "tz < TIMESTAMPTZ '1970-01-01' + INTERVAL 1 DAY",
+        "tz < DATE '1970-01-01' + INTERVAL 1 HOUR",
+        "ts < '1970-01-01' + INTERVAL 1 DAY",
+        "n < 1 + INTERVAL 1 DAY",
+        "ts < DATE '1970-01-01' + INTERVAL '1 fortnight'",
+        "ts < DATE '1970-01-01' - INTERVAL '01:00:00'",
+    ] {
+        assert!(compare(filter).is_err(), "{filter}");
+    }
+}

@@ -2,7 +2,7 @@
 
 use super::case::null_if;
 use super::literal::expr_to_literal;
-use super::{scaled, Column, Miss, NumberKind, PlanError, TYPED};
+use super::{interval, scaled, Column, Miss, NumberKind, PlanError, TYPED};
 use crate::plan::sql_parser::lower::same_name;
 use crate::plan::sql_parser::{BinOp, Expr, Ident, Number};
 use wcol_data::catalog::{ColumnKind, TimeUnit};
@@ -52,6 +52,7 @@ impl<'q, 'a> Columns<'q, 'a> {
         match expr {
             Expr::Ident(_) | Expr::Qualified { .. } => Ok(column_id(expr, self.table)?),
             Expr::Str(text) => self.add(ColumnExpr::Constant(Value::Text(text.to_string()))),
+            Expr::Binary { .. } if interval::beside(expr) => Err(interval::refusal(expr)),
             Expr::Binary { op, left, right } => match op {
                 BinOp::Add => self.arithmetic(ArithOp::Add, left, right),
                 BinOp::Sub => self.arithmetic(ArithOp::Sub, left, right),
@@ -121,6 +122,9 @@ impl<'q, 'a> Columns<'q, 'a> {
         }
         if to.0.eq_ignore_ascii_case("date") {
             return self.day(cast, value);
+        }
+        if to.0.eq_ignore_ascii_case("interval") {
+            return Err(interval::refusal(cast));
         }
         let to = cast_to(to).ok_or(PlanError::Unsupported(
             "a cast but of a number to INTEGER, BIGINT or DOUBLE",

@@ -3743,6 +3743,78 @@ fn a_combiner_allocates_its_bytes_once_and_never_after() {
     assert!(frames > 8, "{frames} frames");
 }
 
+/// Adaptive weighs a whole window of rows before it gives up combining: keys that never repeat
+/// keep it local until a flush brings the rows it has weighed to the window, and that flush
+/// switches it. The unit tests build with a window of 32 rows; this sees the one a build ships.
+#[test]
+fn adaptive_forwards_once_the_window_it_ships_with_saved_nothing() {
+    use wcol_aggregate::agg::Input;
+    use wcol_aggregate::combine::{CombineMode, Combiner, CombinerConfig, Route};
+    use wcol_aggregate::schema::Part;
+    const WINDOW: usize = 1 << 18;
+    const BATCH: usize = 1 << 12;
+    let count = AggSpec {
+        kind: 0,
+        column: 1,
+        agg: Agg::Count,
+    };
+    let sum = AggSpec {
+        kind: 2,
+        agg: Agg::SumInt,
+        ..count
+    };
+    let s = Schema::new(2, 0, 0b10, vec![count, sum]).unwrap();
+    let mut c = Combiner::new(CombinerConfig {
+        key_bytes: 2 * s.max_key_bytes(),
+        sketch_bytes: s.max_sketch_bytes(),
+        schema: s.clone(),
+        groups: BATCH,
+        partitions: 4,
+        route: Route::Key,
+        frame_bytes: MAX_FRAME,
+        mode: CombineMode::Adaptive,
+    })
+    .unwrap();
+    let (ones, present, each) = (vec![1i32; BATCH], vec![1u8; BATCH], each_row(BATCH));
+    let (mut ids, mut slot) = (vec![0; BATCH], vec![0; MAX_FRAME]);
+    let mut key = vec![0; s.max_key_bytes()];
+    let mut send = |c: &mut Combiner| {
+        c.flush();
+        while c.next_frame_into(&mut slot, None).unwrap().is_some() {}
+    };
+    for first in (0..WINDOW).step_by(BATCH) {
+        assert!(!c.forwarding(), "after {first} rows: {:?}", c.stats());
+        // A batch of keys no row before it had.
+        let (mut offsets, mut keys, mut hashes) = (vec![0u32], Vec::new(), Vec::new());
+        for k in first..first + BATCH {
+            let len = schema::put_key(&s, &[Part::Int(k as i64), Part::Bytes(b"k")], &mut key);
+            let len = len.unwrap();
+            keys.extend_from_slice(&key[..len]);
+            offsets.push(keys.len() as u32);
+            hashes.push(canonical_hash(&s, &key[..len]));
+        }
+        c.pass(BATCH as u64);
+        let mut at = 0;
+        while at < BATCH {
+            let n = c
+                .group_ids(&offsets[at..], &keys, &hashes[at..], &mut ids)
+                .unwrap();
+            let summed = Input::Int {
+                values: IntRows::I32(&ones[..n]),
+                present: &present[..n],
+            };
+            let runs = row_runs(&ids[..n], &each);
+            at += c.update(runs, &[(Input::Rows, 0), (summed, 0)]).unwrap();
+            // Short of the batch's end, the table is full.
+            if at < BATCH {
+                send(&mut c);
+            }
+        }
+        send(&mut c);
+    }
+    assert!(c.forwarding(), "{:?}", c.stats());
+}
+
 // --- Partitions: one hash for every key, and pairs split by their own hash -------------------
 
 /// A key's hash from its canonical bytes and their schema.

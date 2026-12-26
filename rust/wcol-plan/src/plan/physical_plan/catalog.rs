@@ -68,7 +68,9 @@ pub struct LeafStats {
     pub physical: Option<PhysicalType>,
     /// An upper bound on its distinct values.
     pub distinct_upper: Option<u64>,
-    /// Its largest dictionary page, `None` when some chunk has none. See [`few_valued_key`].
+    /// Its largest dictionary page, `None` when some chunk has none, and what a computed
+    /// column's would take ([`ParquetMetadataCatalog::computed_dictionary_bytes`]). See
+    /// [`few_valued_key`].
     pub dictionary_bytes: Option<u64>,
     /// Its least integer.
     pub min_i64: Option<i64>,
@@ -236,14 +238,40 @@ impl ParquetMetadataCatalog {
         for column in computed {
             let (physical, distinct, range) = out.computed_statistics(&column.expr, computed);
             let at = column.id as usize;
+            let dictionary = out.computed_dictionary_bytes(&column.expr);
             out.leaves.resize(at + 1, LeafStats::default());
             let leaf = &mut out.leaves[at];
             leaf.physical = Some(physical);
             leaf.distinct_upper = distinct;
             leaf.min_i64 = range.map(|(min, _)| min);
             leaf.max_i64 = range.map(|(_, max)| max);
+            leaf.dictionary_bytes = dictionary;
         }
         Cow::Owned(out)
+    }
+
+    /// About what a dictionary of a computed column's values takes: those of the columns it takes
+    /// its values from together, where all have one. Next to nothing for the lengths of texts,
+    /// which are few however many the texts.
+    fn computed_dictionary_bytes(&self, expr: &ColumnExpr) -> Option<u64> {
+        match expr {
+            ColumnExpr::RowId => None,
+            ColumnExpr::ByteLength { .. }
+            | ColumnExpr::CharLength { .. }
+            | ColumnExpr::Constant(_) => Some(0),
+            ColumnExpr::Case {
+                branches,
+                otherwise,
+                ..
+            } => self.dictionaries_of(branches.iter().map(|branch| branch.then).chain(*otherwise)),
+            _ => self.dictionaries_of(expr.inputs()),
+        }
+    }
+
+    /// The bytes of `columns`' dictionaries together, where each has one.
+    fn dictionaries_of(&self, mut columns: impl Iterator<Item = u32>) -> Option<u64> {
+        let bytes = |id: u32| self.leaf(id)?.dictionary_bytes;
+        columns.try_fold(0, |sum: u64, id| Some(sum.saturating_add(bytes(id)?)))
     }
 
     /// A computed column's physical type (BYTE_ARRAY for text, DOUBLE for floats, else

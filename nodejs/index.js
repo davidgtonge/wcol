@@ -3,10 +3,18 @@ import { Connection } from './events.js';
 export { WcolError } from './error.js';
 
 /**
- * @import { Batch, Column, Connection as Connected, Limits, Options, Query as QueryOf, Row, Tables } from './index.d.ts'
+ * @import { Batch, Column, Connection as Connected, Limits, Options, Query as QueryOf, Row, Table, Tables } from './index.d.ts'
+ * @import { Answered } from './native.js'
  *
  * A result column as the add-on describes it: `Column` without its values.
  * @typedef {{ name: string, type: Column['type'], [detail: string]: unknown }} Named
+ *
+ * A column's three parts of a batch, as the add-on sends them (`column` of
+ * `rust/wcol-nodejs/src/values.rs`): its NULLs, its values, and where each value of a text ends.
+ * @typedef {[valid: ArrayBuffer, values: ArrayBuffer | string, ends: ArrayBuffer | undefined]} Parts
+ *
+ * A column of some of an answer's rows.
+ * @typedef {{ column: Named, valid: Uint8Array, values: Parts[1], ends: Parts[2] }} Sent
  */
 
 const ARRAYS = {
@@ -25,13 +33,10 @@ const ARRAYS = {
  * Each of `count` values of a batch's column in JavaScript, `null` where `valid` is 0. The one
  * place that decides what a value is there, but for what the add-on writes as text
  * (`printed` of `rust/wcol-nodejs/src/values.rs`): a DECIMAL, a date or a time in rows.
- * @param {Column['type']} type
  * @param {number} count
- * @param {Uint8Array} valid
- * @param {ArrayBuffer | string} values
- * @param {ArrayBuffer | undefined} ends where each value of a text ends, after a 0
+ * @param {Sent} sent its `ends` are where each value of a text ends, after a 0
  */
-function valuesOf(type, count, valid, values, ends) {
+function valuesOf(count, { column: { type }, valid, values, ends }) {
   /** @type {(row: number) => Row[string]} */
   let value;
   if (typeof values === 'string') {
@@ -43,7 +48,7 @@ function valuesOf(type, count, valid, values, ends) {
     const array = new ARRAYS[/** @type {keyof typeof ARRAYS} */ (type)](values);
     value = type === 'boolean' ? (row) => array[row] === 1 : (row) => array[row];
   }
-  const out = new Array(count);
+  const out = /** @type {Row[string][]} */ (new Array(count));
   for (let row = 0; row < count; row++) out[row] = valid[row] === 0 ? null : value(row);
   return out;
 }
@@ -71,68 +76,78 @@ function rowMaker(names) {
     name === '__proto__' ? '["__proto__"]' : JSON.stringify(name);
   const fields = names.map((name, at) => `${key(name)}: columns[${at}][row]`);
   // oxlint-disable-next-line typescript/no-implied-eval -- the text is column names as JSON, and a compiled row is several times faster to make
-  return /** @type {any} */ (new Function('columns', 'row', `return { ${fields.join(', ')} }`));
+  const made = new Function('columns', 'row', `return { ${fields.join(', ')} }`);
+  return /** @type {(columns: Row[string][][], row: number) => Row} */ (made);
 }
-
-/** The rows of an answer's events, an array a batch. */
-async function* rowBatches(/** @type {AsyncIterable<any[]>} */ events) {
-  /** @type {Named[]} */
-  let columns = [];
-  let make = rowMaker([]);
-  for await (const [kind, ...rest] of events) {
-    if (kind === 'columns') {
-      columns = JSON.parse(rest[0]);
-      make = rowMaker(distinct(columns));
-      continue;
-    }
-    const [count, ...parts] = rest;
-    const values = columns.map(({ type }, at) => {
-      const [valid, values, ends] = parts.slice(3 * at, 3 * at + 3);
-      return valuesOf(type, count, new Uint8Array(valid), values, ends);
-    });
-    yield Array.from({ length: count }, (_, row) => make(values, row));
-  }
-}
-
-/** The batches of typed arrays of an answer's events, at least one. */
-async function* columnBatches(/** @type {AsyncIterable<any[]>} */ events) {
-  /** @type {Named[]} */
-  let columns = [];
-  let empty = true;
-  for await (const [kind, ...rest] of events) {
-    if (kind === 'columns') {
-      columns = JSON.parse(rest[0]);
-      continue;
-    }
-    const [rows, ...parts] = rest;
-    yield batch(columns, rows, parts);
-    empty = false;
-  }
-  // Text and none of it.
-  if (empty) yield batch(columns, 0, columns.flatMap(none));
-}
-
-/** What the add-on would say of a column of no rows. */
-const none = (/** @type {Named} */ { type }) =>
-  type in ARRAYS
-    ? [new ArrayBuffer(0), new ArrayBuffer(0), undefined]
-    : [new ArrayBuffer(0), '', new ArrayBuffer(4)];
 
 /**
- * @param {Named[]} columns
+ * An answer's events as batches, at least one. `reader` is asked once an answer, with its
+ * columns, for what makes a batch of a count of rows and each column's parts. The one place that
+ * reads an event.
+ * @template T
+ * @param {AsyncIterable<Answered>} events
+ * @param {(named: Named[]) => (rows: number, columns: Sent[]) => T} reader
+ * @returns {AsyncGenerator<T, void, void>}
+ */
+async function* batches(events, reader) {
+  /** @type {Named[]} */
+  let named = [];
+  let read = reader(named);
+  let empty = true;
+  for await (const event of events) {
+    if (event[0] === 'columns') {
+      named = /** @type {Named[]} */ (JSON.parse(event[1]));
+      read = reader(named);
+      continue;
+    }
+    const [, rows, ...parts] = event;
+    const columns = named.map((column, at) => {
+      // Three a column, which an event's type cannot say.
+      const [valid, values, ends] = /** @type {Parts} */ (parts.slice(3 * at, 3 * at + 3));
+      return { column, valid: new Uint8Array(valid), values, ends };
+    });
+    yield read(rows, columns);
+    empty = false;
+  }
+  if (empty) yield read(0, named.map(none));
+}
+
+/**
+ * What the add-on would say of a column of no rows: a text and none of it, or no numbers.
+ * @returns {Sent}
+ */
+const none = (/** @type {Named} */ column) => ({
+  column,
+  valid: new Uint8Array(0),
+  ...(column.type in ARRAYS
+    ? { values: new ArrayBuffer(0), ends: undefined }
+    : { values: '', ends: new ArrayBuffer(4) }),
+});
+
+/** What makes a batch's rows, an array of them, for an answer of columns `named`. */
+function rowsOf(/** @type {Named[]} */ named) {
+  const make = rowMaker(distinct(named));
+  return (/** @type {number} */ rows, /** @type {Sent[]} */ columns) => {
+    const values = columns.map((sent) => valuesOf(rows, sent));
+    return Array.from({ length: rows }, (_, row) => make(values, row));
+  };
+}
+
+/**
+ * A batch of typed arrays.
  * @param {number} rows
- * @param {any[]} parts three a column: its NULLs, its values, and where a text's end
+ * @param {Sent[]} columns
  * @returns {Batch}
  */
-function batch(columns, rows, parts) {
-  const typed = columns.map((column, at) => {
-    const [flags, values, ends] = parts.slice(3 * at, 3 * at + 3);
-    const valid = new Uint8Array(flags);
+function batch(rows, columns) {
+  const typed = columns.map((sent) => {
+    const { column, valid, values } = sent;
+    // Text is the one kind of column that comes as a string here, and has no typed array.
     const array = ARRAYS[/** @type {keyof typeof ARRAYS} */ (column.type)];
     return {
       ...column,
       valid,
-      values: array ? new array(values) : valuesOf(column.type, rows, valid, values, ends),
+      values: typeof values === 'string' ? valuesOf(rows, sent) : new array(values),
     };
   });
   return { rows, columns: /** @type {Column[]} */ (typed) };
@@ -148,7 +163,7 @@ class Rows {
   /** @type {Row[]} */
   #rows = [];
   #at = 0;
-  /** @type {Promise<any> | undefined} */
+  /** @type {Promise<IteratorResult<Row, undefined>> | undefined} */
   #last;
 
   constructor(/** @type {AsyncGenerator<Row[], void>} */ batches) {
@@ -192,7 +207,7 @@ class Query {
   #run;
   #read = false;
 
-  /** @param {(form: 'rows' | 'columns') => AsyncIterable<any[]>} run gives its events */
+  /** @param {(form: 'rows' | 'columns') => AsyncIterable<Answered>} run gives its events */
   constructor(run) {
     this.#run = run;
   }
@@ -204,23 +219,32 @@ class Query {
   }
 
   [Symbol.asyncIterator]() {
-    return new Rows(rowBatches(this.#once('rows')));
+    return new Rows(batches(this.#once('rows'), rowsOf));
   }
 
   async all() {
-    const batches = [];
-    for await (const rows of rowBatches(this.#once('rows'))) batches.push(rows);
-    return batches.flat();
+    const all = [];
+    for await (const rows of batches(this.#once('rows'), rowsOf)) all.push(rows);
+    return all.flat();
   }
 
   columns() {
-    return columnBatches(this.#once('columns'));
+    return batches(this.#once('columns'), () => batch);
   }
 }
+
+/**
+ * A query whose rows are `R`: its caller says what they are, and nothing here checks it.
+ * @template R
+ * @param {(form: 'rows' | 'columns') => AsyncIterable<Answered>} run
+ * @returns {QueryOf<R>}
+ */
+const queryOf = (run) => /** @type {QueryOf<R>} */ (new Query(run));
 
 /** A connection to `tables`, as `index.d.ts` takes them. */
 function opened(/** @type {Tables} */ tables) {
   const named = Object.entries(tables).map(([name, given]) => {
+    /** @type {Table} */
     const { files, types = {} } =
       typeof given === 'string' || Array.isArray(given) ? { files: given } : given;
     return [name, [files].flat(), types];
@@ -261,24 +285,23 @@ export function connect(tables, options = {}) {
   return {
     query(sql, { signal } = {}) {
       const request = { sql: checked(sql), ...limits };
-      return /** @type {any} */ (
-        new Query((form) => connection.events({ ...request, form }, signal))
-      );
+      return queryOf((form) => connection.events({ ...request, form }, signal));
     },
     close: () => connection.close(),
   };
 }
 
 /**
+ * @template [R=Row]
  * @param {Tables} tables
  * @param {string} sql
  * @param {Options} [options]
- * @returns {any}
+ * @returns {QueryOf<R>}
  */
 export function query(tables, sql, { signal, ...options } = {}) {
   const connection = opened(tables);
   const request = { sql: checked(sql), ...limitsOf(options, 4) };
-  return new Query(async function* (form) {
+  return queryOf(async function* (form) {
     try {
       yield* connection.events({ ...request, form }, signal);
     } finally {

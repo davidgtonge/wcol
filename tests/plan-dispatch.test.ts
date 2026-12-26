@@ -3,7 +3,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
-import { edgesInto } from "../src/runtime/execution-graph.ts";
 import { runJob, type QueryPlan } from "../src/runtime/coordinator/job-flow.ts";
 import type { GraphPlan } from "../src/runtime/coordinator/job-replay.ts";
 import { planJob, readParquetFooter, type JobPlanRequest, type ReadAt } from "../src/runtime/coordinator/plan-dispatch.ts";
@@ -56,8 +55,8 @@ async function runScanAlone(wasm: WcolStreamWasm, program: Uint8Array, readAt: R
     wasm,
     plan: program,
     layout: { inputs: 0, outputs: 1 },
+    readAt: claimingReadAt((_source, offset, length) => readAt(offset, length), () => units.shift() ?? null),
     host: {
-      readAt: claimingReadAt((_source, offset, length) => readAt(offset, length), () => units.shift() ?? null),
       writePort: async () => {},
       yield: () => new Promise((resolve) => setTimeout(resolve, 0)),
     },
@@ -157,7 +156,7 @@ describe("queries run from the physical plan", { skip: !fs.existsSync(hits) && "
           for (const task of graphs.flatMap((graph) => graph.tasks)) assertNoSqlInProgram(task.program);
           if (!expected) expected = answer.text;
           assert.equal(answer.text, expected, `${sql} on ${nodeCount} nodes`);
-          const scans = graphs.flatMap((graph) => graph.tasks.filter((task) => edgesInto(task.id, graph.edges).length === 0));
+          const scans = graphs.flatMap((graph) => graph.tasks.filter((task) => graph.edges.every((edge) => edge.to !== task.id)));
           assert.equal(reader.stats().calls, scans.reduce((n, task) => n + task.requestCount, 0), `${sql}: reads made`);
           assert.equal(reader.stats().bytes, scans.reduce((n, task) => n + task.fetchedBytes, 0), `${sql}: bytes read`);
         }

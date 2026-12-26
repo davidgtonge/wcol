@@ -44,7 +44,7 @@ mod walk;
 
 pub use ast::*;
 pub use beside::{excluded, set_joined};
-pub use inline::{inline, subquery, Answer, Inlined, Nesting, Value};
+pub use inline::{inline, listed, subquery, Answer, Inlined, Nesting, Value};
 use lexer::*;
 pub use lower::one_value;
 use parser::*;
@@ -53,10 +53,14 @@ pub use result_types::{result_types, ResultType};
 pub use unnest::unnest;
 
 /// What a query's rewrites know of a table before it is planned: its columns' names, its rows,
-/// and, by a column's place, a bound on how many values it has, where the footers give one.
+/// and, by a column's place, whether a join takes it as a key ([`joins_on`]) and a bound on how
+/// many values it has, where the footers give one.
+///
+/// [`joins_on`]: wcol_exec::tasks::join::joins_on
 pub struct TableShape<'t> {
     pub name: &'t str,
     pub columns: Vec<&'t str>,
+    pub joins_on: Vec<bool>,
     pub rows: u64,
     /// Asked of a join's keys alone, as it reads the statistics of every row group.
     pub values: Box<dyn Fn(usize) -> Option<u64> + 't>,

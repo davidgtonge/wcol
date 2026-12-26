@@ -1,4 +1,5 @@
 use super::*;
+use wcol_exec::program::compute::{ArithOp, ColumnExpr, Computed, TextMap, Type, Value};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 
 #[test]
@@ -136,6 +137,51 @@ fn a_small_dictionary_keeps_the_value_in_the_keys() {
     };
     assert_eq!(keys_for(829), HashKeys::GroupsAndValue(1));
     assert_eq!(keys_for(600_000), HashKeys::Groups);
+}
+
+/// A key computed from a text has no bound either. Its lengths are few whatever the text, as is
+/// what is computed from them; its mapped values are as few as the text's own.
+#[test]
+fn a_computed_key_keeps_the_value_in_the_keys_where_its_values_are_few() {
+    let config = four_nodes_four_reducers();
+    let lengths = ColumnExpr::CharLength { text: 0 };
+    let lower = ColumnExpr::MapText {
+        text: 0,
+        map: TextMap::Lower,
+    };
+    let bucket = |of: u32, by: u32| ColumnExpr::Arith {
+        op: ArithOp::Div,
+        left: of,
+        right: by,
+        of: Type::Int,
+    };
+    let twenty = ColumnExpr::Constant(Value::Int(20));
+    let keys_for = |dictionary: u64, exprs: Vec<ColumnExpr>| {
+        let mut meta = million_row_keys();
+        meta.leaves[0].physical = Some(PhysicalType::ByteArray);
+        meta.leaves[0].dictionary_bytes = Some(dictionary);
+        let computed: Vec<_> = (10..)
+            .zip(exprs)
+            .map(|(id, expr)| Computed { id, expr })
+            .collect();
+        let key = computed.last().unwrap().id;
+        let plan = WcolLogicalPlan {
+            computed,
+            ..grouped_distinct(vec![key], false)
+        };
+        hash(&placed(
+            lower_to_physical(&plan, &meta, &nodes(1), &config).unwrap(),
+        ))
+        .unwrap()
+        .0
+    };
+    let (few, many) = (829, 600_000);
+    let spread = HashKeys::GroupsAndValue(1);
+    assert_eq!(keys_for(many, vec![lengths.clone()]), spread);
+    let buckets = vec![lengths, twenty, bucket(10, 11)];
+    assert_eq!(keys_for(many, buckets), spread);
+    assert_eq!(keys_for(few, vec![lower.clone()]), spread);
+    assert_eq!(keys_for(many, vec![lower]), HashKeys::Groups);
 }
 
 /// Without ORDER BY or LIMIT, each partition of many groups writes its own Parquet shard. Few are

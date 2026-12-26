@@ -6,7 +6,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { coloOnce } from "../colo.ts";
 import { errorReceipt, WcolError, type ErrorReceipt } from "../../../src/runtime/error-class.ts";
-import type { ResidentGraph, ResidentMemoryStats } from "../../../src/runtime/host/resident-graph.ts";
+import { RESIDENT_COMMAND, type ResidentGraph, type ResidentMemoryStats } from "../../../src/runtime/host/resident-graph.ts";
 import {
   abortHashAttemptOnNode,
   acceptScanEdgeOnNode,
@@ -386,7 +386,7 @@ export class WcolNode extends DurableObject {
     try {
       const session = this.requireResidentKMeans(params);
       const started = performance.now();
-      await session.graph.request(1, params.normalization);
+      await session.graph.request(RESIDENT_COMMAND.normalize, params.normalization);
       session.memory.normalization = await measureResident(session.graph, started);
       session.expiresAt = Date.now() + RESIDENT_SESSION_TTL_MS;
       return { ready: true as const };
@@ -401,7 +401,7 @@ export class WcolNode extends DurableObject {
       const session = this.requireResidentKMeans(params);
       if (params.iteration !== session.nextIteration) throw new WcolError("retryable", "resident K-means iteration is stale or out of order");
       const started = performance.now();
-      const partial = await session.graph.request(2, params.globalState);
+      const partial = await session.graph.request(RESIDENT_COMMAND.round, params.globalState);
       const memory = await measureResident(session.graph, started);
       session.memory.rounds = {
         ...memory,

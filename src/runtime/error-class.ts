@@ -12,13 +12,26 @@ export type ErrorClass = "refused" | "bad_input" | "retryable" | "bug";
  * no class is never WCOL's own: see `classOf`.
  */
 export class WcolError extends Error {
+  /** Set on a failure that only follows another: see `isSecondary`. */
+  declare readonly secondary?: true;
+
   constructor(
     readonly errorClass: ErrorClass,
     message: string,
-    options?: ErrorOptions,
+    options?: ErrorOptions & { readonly secondary?: boolean },
   ) {
     super(message, options);
+    if (options?.secondary) this.secondary = true;
   }
+}
+
+/**
+ * Whether `error` only follows another failure, such as a write to an edge that something else
+ * closed: a job reports it only when it knows no cause. Set where the failure starts, and read
+ * as a property for the reason `classOf` reads the class as one.
+ */
+export function isSecondary(error: unknown): boolean {
+  return error instanceof Error && "secondary" in error && error.secondary === true;
 }
 
 /** `value`, which an invariant of the engine says is there: a bug where it is not. */
@@ -51,6 +64,11 @@ export function errorClassOfCode(code: number): ErrorClass {
  * property: a Durable Object RPC that throws a `WcolError` hands its caller a plain `Error` with
  * the same properties (the Workers' `enhanced_error_serialization` flag; without it, the message
  * alone).
+ *
+ * JavaScript's own error types are not read as bugs, though WCOL's code can throw them: the
+ * platform throws them too (a `fetch` that reached no server is a `TypeError`, an answer cut
+ * short parses to a `SyntaxError`, an allocation the isolate has no room for is a `RangeError`),
+ * and some of those have no boundary to be classed at.
  */
 export function classOf(error: unknown): ErrorClass {
   const errorClass = error instanceof Error && "errorClass" in error ? error.errorClass : undefined;
@@ -82,7 +100,7 @@ export function classOfStatus(status: number): "retryable" | "bad_input" {
 }
 
 /** Whether `value`, read from storage or a receipt, names a class. */
-export function isErrorClass(value: unknown): value is ErrorClass {
+function isErrorClass(value: unknown): value is ErrorClass {
   return CLASSES.has(value);
 }
 
@@ -95,14 +113,15 @@ export function messageOf(error: unknown): string {
  * A failure as data, for where an error cannot carry it: a stream over a Durable Object RPC,
  * whose reader learns only that it broke.
  */
-export type ErrorReceipt = { error: string; errorClass: ErrorClass };
+export type ErrorReceipt = { error: string; errorClass: ErrorClass; secondary?: true };
 
 export function errorReceipt(error: unknown): ErrorReceipt {
-  return { error: messageOf(error), errorClass: classOf(error) };
+  return { error: messageOf(error), errorClass: classOf(error), ...(isSecondary(error) ? { secondary: true } : {}) };
 }
 
 /** The failure a receipt reports, if it reports one. */
-export function receiptError(receipt: { error?: string; errorClass?: unknown }): WcolError | undefined {
+export function receiptError(receipt: { error?: string; errorClass?: unknown; secondary?: unknown }): WcolError | undefined {
   if (!receipt.error) return undefined;
-  return new WcolError(isErrorClass(receipt.errorClass) ? receipt.errorClass : "retryable", receipt.error);
+  const errorClass = isErrorClass(receipt.errorClass) ? receipt.errorClass : "retryable";
+  return new WcolError(errorClass, receipt.error, { secondary: receipt.secondary === true });
 }

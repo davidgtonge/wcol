@@ -2,6 +2,13 @@
 import type { PoolWasm } from "./wasm-stream.ts";
 import { WcolError } from "../error-class.ts";
 
+/**
+ * What a host asks of a resident graph, by the number Rust reads (`ResidentKMeans::command`).
+ * `memoryLimit` is taken only before the graph loads; `memory` asks for a `ResidentMemoryStats`.
+ */
+export const RESIDENT_COMMAND = { memoryLimit: 0, normalize: 1, round: 2, memory: 3 } as const;
+export type ResidentCommand = (typeof RESIDENT_COMMAND)[keyof typeof RESIDENT_COMMAND];
+
 export type ResidentMemoryStats = {
   readonly limitBytes: number;
   readonly featureBytes: number;
@@ -15,7 +22,7 @@ export async function readResidentMemory(
   request: ResidentGraph["request"],
   wasm: Pick<PoolWasm, "memory">,
 ): Promise<ResidentMemoryStats> {
-  const bytes = await request(3, new Uint8Array());
+  const bytes = await request(RESIDENT_COMMAND.memory, new Uint8Array());
   if (
     bytes.length !== 44 ||
     new TextDecoder().decode(bytes.subarray(0, 4)) !== "WRM1"
@@ -37,6 +44,6 @@ export async function readResidentMemory(
 export type ResidentGraph = {
   readonly metadata: Uint8Array;
   memory(): Promise<ResidentMemoryStats>;
-  request(kind: number, bytes: Uint8Array): Promise<Uint8Array>;
+  request(kind: ResidentCommand, bytes: Uint8Array): Promise<Uint8Array>;
   release(): Promise<void>;
 };

@@ -249,7 +249,9 @@ fn parse_request(value: &Value) -> WcolResult<JobRequest> {
             let [source] = <[NamedObject; 1]>::try_from(sources)
                 .map_err(|_| bad_input("CREATE MODEL reads one source table"))?;
             // A query the planner does not read is refused as planning refuses it.
-            if let Ok((query, _)) = unnest(*query, &names).and_then(|query| inline(&query, &[])) {
+            if let Ok((query, _)) =
+                unnest(*query, &[], &names).and_then(|query| inline(&query, &[]))
+            {
                 if let Some(table) = query.from.table().filter(|table| table.0 != source.table) {
                     return Err(bad_input(format!(
                         "FROM {} is not a table in sources",

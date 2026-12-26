@@ -54,9 +54,9 @@ export async function runStreamPool(options: RunStreamPoolOptions): Promise<Stre
     residentMemoryLimitBytes: options.residentMemoryLimitBytes,
     graph: { program: options.plan, budgetShare: options.budgetShare },
     hostBytes: options.hostBytes,
-    readAt: options.readAt ?? host.readAt,
+    readAt: options.readAt,
     rowMemoryBytes: host.spillR2Bucket ? (options.rowMemoryBytes ?? ROW_MEMORY_BYTES) / (options.budgetShare ?? 1) : undefined,
-    yieldToEventLoop: options.yieldToEventLoop ?? (() => host.yield()),
+    yieldToEventLoop: () => host.yield(),
     onSpillExec: host.spillR2Bucket
       ? async (handle) => {
           spillDriver ??= createPoolSpillDriver(wasm, handle, host, spillIo, options.hostBytes);

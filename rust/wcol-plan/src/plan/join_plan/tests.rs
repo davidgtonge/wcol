@@ -9,6 +9,7 @@ use crate::plan::query_dispatch::parse_sql;
 use crate::plan::sql_parser::{inline, Names};
 use crate::plan::subquery::{answer_subqueries, Answered};
 use crate::plan::table_files::TableFile;
+use crate::plan::union_table::written_columns;
 use wcol_parquet::{open_plan, Plan};
 use wcol_predicate::Predicate;
 
@@ -186,6 +187,27 @@ fn a_step_writes_no_more_files_than_a_side_has_scans() {
     };
     let writes = |task: &&ExecutionTask| matches!(task.program, TaskProgram::Finaliser(_));
     assert_eq!(tasks.iter().filter(writes).count() as u32, MAX_SIDE_SCANS);
+}
+
+/// A set its footers do not bound within a list's cap is written as a table, which runs it once
+/// whether its reader is then joined to it or lists it; one they do, or a LIMIT does, is listed.
+#[test]
+fn a_set_that_may_be_past_a_lists_cap_is_written_as_a_table() {
+    let writes_table = |set: &str, footer: Plan| {
+        let names = Names::default();
+        let sql = format!("SELECT COUNT(*) FROM hits WHERE n IN ({set})");
+        let written = parse_sql(&sql, &[], &names).unwrap();
+        let config = PhysicalPlannerConfig::default();
+        let step = answer_subqueries(written, &mut hits(footer), &[], 8192, &config).unwrap();
+        let Answered::Next(mut exec, ..) = step else {
+            panic!("the set is a step");
+        };
+        !written_columns(&mut exec).is_empty()
+    };
+    let set = "SELECT n FROM hits GROUP BY n HAVING COUNT(*) > 1";
+    assert!(writes_table(set, large()));
+    assert!(!writes_table(set, tiny()));
+    assert!(!writes_table(&format!("{set} LIMIT 5"), large()));
 }
 
 #[test]

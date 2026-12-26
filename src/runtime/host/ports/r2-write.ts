@@ -10,7 +10,7 @@ import { WcolError } from "../../error-class.ts";
 export const R2_PART_SIZE = 8 * 1024 * 1024;
 /** R2's smallest non-final part. */
 export const R2_MIN_PART_SIZE = 5 * 1024 * 1024;
-export const R2_MAX_PARTS = 10_000;
+const R2_MAX_PARTS = 10_000;
 /** Backoff before the second part attempt; it doubles for each one after. */
 const PART_RETRY_MS = 100;
 
@@ -27,19 +27,6 @@ export interface R2MultipartSession {
   abort(uploadId: string): Promise<void>;
 }
 
-export type R2MultipartSnapshot = {
-  stagedBytes: number;
-  inFlightBytes: number;
-  parts: number;
-  bytesAccepted: number;
-  peakAccountedBytes: number;
-};
-
-export type ByteCharge = {
-  charge(bytes: number): void;
-  release(bytes: number): void;
-};
-
 /**
  * One staging buffer (8 MiB unless the caller picks another part size) and one part upload
  * at a time. `write` resolves only after those bytes fit in the buffer, so a caller that
@@ -47,7 +34,8 @@ export type ByteCharge = {
  */
 export class R2MultipartWritePort {
   private readonly buffer: Uint8Array;
-  private stagingCharged: boolean;
+  private readonly maxAttempts: number;
+  private readonly partBytes: number;
   private filled = 0;
   private partNumber = 1;
   private readonly parts: R2UploadedPart[] = [];
@@ -55,33 +43,22 @@ export class R2MultipartWritePort {
   private closed = false;
   private failed = false;
   private inFlightBytes = 0;
-  private bytesAccepted = 0;
   private peakAccountedBytes = 0;
 
   constructor(
     private readonly session: R2MultipartSession,
     private readonly key: string,
-    private readonly maxAttempts = 3,
-    private readonly account?: ByteCharge,
-    private readonly partBytes = R2_PART_SIZE,
+    options: { readonly maxAttempts?: number; readonly partBytes?: number } = {},
   ) {
-    if (partBytes < R2_MIN_PART_SIZE) throw new WcolError("bug", `multipart parts must be at least ${R2_MIN_PART_SIZE} bytes`);
-    this.buffer = new Uint8Array(partBytes);
-    this.stagingCharged = false;
-    if (account) {
-      account.charge(partBytes);
-      this.stagingCharged = true;
-    }
+    this.maxAttempts = options.maxAttempts ?? 3;
+    this.partBytes = options.partBytes ?? R2_PART_SIZE;
+    if (this.partBytes < R2_MIN_PART_SIZE) throw new WcolError("bug", `multipart parts must be at least ${R2_MIN_PART_SIZE} bytes`);
+    this.buffer = new Uint8Array(this.partBytes);
   }
 
-  snapshot(): R2MultipartSnapshot {
-    return {
-      stagedBytes: this.filled,
-      inFlightBytes: this.inFlightBytes,
-      parts: this.parts.length,
-      bytesAccepted: this.bytesAccepted,
-      peakAccountedBytes: this.peakAccountedBytes,
-    };
+  /** The most bytes held at once, staged and in flight: tests hold it to one part. */
+  snapshot(): { peakAccountedBytes: number } {
+    return { peakAccountedBytes: this.peakAccountedBytes };
   }
 
   async write(chunk: Uint8Array): Promise<void> {
@@ -93,7 +70,6 @@ export class R2MultipartWritePort {
       this.buffer.set(chunk.subarray(offset, offset + n), this.filled);
       this.filled += n;
       offset += n;
-      this.bytesAccepted += n;
       this.noteAccounted();
     }
     if (this.filled === this.partBytes) await this.flushFullPart();
@@ -120,13 +96,11 @@ export class R2MultipartWritePort {
     }
     this.uploadId = null;
     this.closed = true;
-    this.releaseStaging();
   }
 
   async abort(): Promise<void> {
     this.failed = true;
     await this.safeAbort();
-    this.releaseStaging();
   }
 
   /** Writes wait for this, so the staging buffer is not refilled while its part uploads. */
@@ -145,40 +119,26 @@ export class R2MultipartWritePort {
     const number = this.partNumber;
     this.inFlightBytes = body.byteLength;
     this.noteAccounted();
-    let charged = false;
-    try {
-      this.account?.charge(body.byteLength);
-      charged = this.account != null;
-      let lastError: unknown;
-      for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
-        if (attempt > 1) await new Promise((resolve) => setTimeout(resolve, PART_RETRY_MS * 2 ** (attempt - 2)));
-        try {
-          const etag = await this.session.uploadPart(this.uploadId, number, body);
-          this.parts.push({ partNumber: number, etag });
-          this.partNumber += 1;
-          this.inFlightBytes = 0;
-          this.noteAccounted();
-          return;
-        } catch (error) {
-          lastError = error;
-          // A TypeError or RangeError is a bad call, not a transient R2 failure.
-          if (error instanceof TypeError || error instanceof RangeError) break;
-        }
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
+      if (attempt > 1) await new Promise((resolve) => setTimeout(resolve, PART_RETRY_MS * 2 ** (attempt - 2)));
+      try {
+        const etag = await this.session.uploadPart(this.uploadId, number, body);
+        this.parts.push({ partNumber: number, etag });
+        this.partNumber += 1;
+        this.inFlightBytes = 0;
+        this.noteAccounted();
+        return;
+      } catch (error) {
+        lastError = error;
+        // A TypeError or RangeError is a bad call, not a transient R2 failure.
+        if (error instanceof TypeError || error instanceof RangeError) break;
       }
-      this.inFlightBytes = 0;
-      this.failed = true;
-      await this.safeAbort();
-      this.releaseStaging();
-      throw lastError instanceof Error ? lastError : new WcolError("retryable", "multipart part upload failed");
-    } finally {
-      if (charged) this.account?.release(body.byteLength);
     }
-  }
-
-  private releaseStaging(): void {
-    if (!this.stagingCharged) return;
-    this.stagingCharged = false;
-    this.account?.release(this.partBytes);
+    this.inFlightBytes = 0;
+    this.failed = true;
+    await this.safeAbort();
+    throw lastError instanceof Error ? lastError : new WcolError("retryable", "multipart part upload failed");
   }
 
   private async safeAbort(): Promise<void> {

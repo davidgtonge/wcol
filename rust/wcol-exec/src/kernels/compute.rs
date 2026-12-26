@@ -153,6 +153,107 @@ enum Input {
     Computed(usize),
 }
 
+/// Where `column` finds the input it reads row by row, among the columns the scan `read`s and
+/// the computed columns `before` it: each column it reads must be one of them, and its id
+/// neither.
+fn input_of(
+    column: &Computed,
+    read: impl Fn(u32) -> bool,
+    before: impl Fn(u32) -> Option<usize>,
+) -> WcolResult<Input> {
+    let Computed { id, expr } = column;
+    if *expr == ColumnExpr::RowId {
+        return Err(format!("row id {id} is the source's to fill").into());
+    }
+    if read(*id) || before(*id).is_some() {
+        return Err(format!("computed column {id} is already a column").into());
+    }
+    if let Some(from) = expr
+        .inputs()
+        .find(|&from| !read(from) && before(from).is_none())
+    {
+        return Err(format!("computed column {id} reads {from}, not before it").into());
+    }
+    Ok(match expr.input() {
+        Some(from) if !read(from) => before(from).map_or(Input::Nothing, Input::Computed),
+        Some(from) => Input::Read(from),
+        None => Input::Nothing,
+    })
+}
+
+impl Kind {
+    /// What `column`, one of `computed` over a scan of `catalog`, computes, with room for
+    /// batches of `batch_rows` rows and `rows` bytes of text. `fingerprint` says whether a
+    /// column before it is a fingerprint's low half.
+    fn open(
+        column: &Computed,
+        computed: &[Computed],
+        catalog: &[CatalogColumn],
+        fingerprint: impl Fn(u32) -> bool,
+        batch_rows: usize,
+        rows: usize,
+    ) -> WcolResult<Self> {
+        let Computed { id, expr } = column;
+        let of_text =
+            |id: u32| (catalog.get(id as usize)).is_some_and(|c| c.kind == ColumnKind::Text);
+        Ok(match expr {
+            ColumnExpr::MapText { map, .. } => Self::Text(Box::new(Text::new(map, batch_rows)?)),
+            ColumnExpr::Case {
+                branches,
+                otherwise,
+                of,
+            } => Self::Case(Box::new(Case::new(
+                branches, *otherwise, *of, catalog, batch_rows, rows,
+            )?)),
+            ColumnExpr::Compare { op, left, right } if of_text(*left) => {
+                Self::TextCompare(Box::new(TextCompare::new(*op, *left, *right, batch_rows)))
+            }
+            ColumnExpr::Arith { .. }
+            | ColumnExpr::Cast { .. }
+            | ColumnExpr::Floor { .. }
+            | ColumnExpr::Round { .. }
+            | ColumnExpr::Compare { .. }
+            | ColumnExpr::TruncMinute { .. }
+            | ColumnExpr::DatePart { .. }
+            | ColumnExpr::DateTrunc { .. } => {
+                let constant = |id: u32| match computed.iter().find(|c| c.id == id)?.expr {
+                    ColumnExpr::Constant(Value::Int(value)) => Some(value),
+                    _ => None,
+                };
+                Self::Number(Box::new(Number::new(expr, catalog, constant, batch_rows)?))
+            }
+            ColumnExpr::Concat { parts } => {
+                Self::Concat(Box::new(Concat::new(parts, batch_rows, rows)))
+            }
+            ColumnExpr::Fingerprint { .. } => {
+                Self::Fingerprint(Box::new(Fingerprints::new(batch_rows)))
+            }
+            ColumnExpr::FingerprintHigh { low } => {
+                if !fingerprint(*low) {
+                    return Err(format!("computed column {id} reads no fingerprint").into());
+                }
+                Self::FingerprintHigh
+            }
+            // A constant's rows are written once, here.
+            ColumnExpr::Constant(Value::Int(value)) => {
+                Self::Int(Ints::new(expr, *value, batch_rows))
+            }
+            ColumnExpr::Constant(Value::Float(bits)) => {
+                Self::Float(vec![f64::from_bits(*bits); batch_rows])
+            }
+            ColumnExpr::Constant(Value::Text(text)) => Self::Word {
+                ids: vec![0; batch_rows],
+                dictionary: DictionaryValues {
+                    scope: 0,
+                    column: *id,
+                    entries: DictEntries::byte_arrays(&[text.as_bytes()]),
+                },
+            },
+            _ => Self::Int(Ints::new(expr, 0, batch_rows)),
+        })
+    }
+}
+
 impl Computing {
     /// Open `computed` over a scan of `catalog` that reads the columns `read` says, in
     /// `limits`: each column it reads must be a read column or a computed column before it,
@@ -165,88 +266,23 @@ impl Computing {
     ) -> WcolResult<Self> {
         let batch_rows = limits.batch_rows;
         let bounds = bounds(computed, limits);
-        let of_text =
-            |id: u32| (catalog.get(id as usize)).is_some_and(|c| c.kind == ColumnKind::Text);
         let mut columns: Vec<Column> = Vec::with_capacity(computed.len());
-        for (Computed { id, expr }, bound) in computed.iter().zip(bounds) {
-            if *expr == ColumnExpr::RowId {
-                return Err(format!("row id {id} is the source's to fill").into());
-            }
-            if read(*id) || columns.iter().any(|column| column.id == *id) {
-                return Err(format!("computed column {id} is already a column").into());
-            }
+        for (column, bound) in computed.iter().zip(bounds) {
             let before = |from: u32| columns.iter().position(|column| column.id == from);
-            if let Some(from) = expr
-                .inputs()
-                .find(|&from| !read(from) && before(from).is_none())
-            {
-                return Err(format!("computed column {id} reads {from}, not before it").into());
-            }
-            let input = match expr.input() {
-                Some(from) if !read(from) => before(from).map_or(Input::Nothing, Input::Computed),
-                Some(from) => Input::Read(from),
-                None => Input::Nothing,
+            let input = input_of(column, &read, before)?;
+            let fingerprint = |low: u32| {
+                before(low).is_some_and(|at| matches!(columns[at].kind, Kind::Fingerprint(_)))
             };
-            let kind = match expr {
-                ColumnExpr::MapText { map, .. } => {
-                    Kind::Text(Box::new(Text::new(map, batch_rows)?))
-                }
-                ColumnExpr::Case {
-                    branches,
-                    otherwise,
-                    of,
-                } => Kind::Case(Box::new(Case::new(
-                    branches, *otherwise, *of, catalog, batch_rows, bound.rows,
-                )?)),
-                ColumnExpr::Compare { op, left, right } if of_text(*left) => {
-                    Kind::TextCompare(Box::new(TextCompare::new(*op, *left, *right, batch_rows)))
-                }
-                ColumnExpr::Arith { .. }
-                | ColumnExpr::Cast { .. }
-                | ColumnExpr::Floor { .. }
-                | ColumnExpr::Round { .. }
-                | ColumnExpr::Compare { .. }
-                | ColumnExpr::TruncMinute { .. }
-                | ColumnExpr::DatePart { .. }
-                | ColumnExpr::DateTrunc { .. } => {
-                    let constant = |id: u32| match computed.iter().find(|c| c.id == id)?.expr {
-                        ColumnExpr::Constant(Value::Int(value)) => Some(value),
-                        _ => None,
-                    };
-                    Kind::Number(Box::new(Number::new(expr, catalog, constant, batch_rows)?))
-                }
-                ColumnExpr::Concat { parts } => {
-                    Kind::Concat(Box::new(Concat::new(parts, batch_rows, bound.rows)))
-                }
-                ColumnExpr::Fingerprint { .. } => {
-                    Kind::Fingerprint(Box::new(Fingerprints::new(batch_rows)))
-                }
-                ColumnExpr::FingerprintHigh { low } => {
-                    let fingerprint = |at: usize| matches!(columns[at].kind, Kind::Fingerprint(_));
-                    if !before(*low).is_some_and(fingerprint) {
-                        return Err(format!("computed column {id} reads no fingerprint").into());
-                    }
-                    Kind::FingerprintHigh
-                }
-                // A constant's rows are written once, here.
-                ColumnExpr::Constant(Value::Int(value)) => {
-                    Kind::Int(Ints::new(expr, *value, batch_rows))
-                }
-                ColumnExpr::Constant(Value::Float(bits)) => {
-                    Kind::Float(vec![f64::from_bits(*bits); batch_rows])
-                }
-                ColumnExpr::Constant(Value::Text(text)) => Kind::Word {
-                    ids: vec![0; batch_rows],
-                    dictionary: DictionaryValues {
-                        scope: 0,
-                        column: *id,
-                        entries: DictEntries::byte_arrays(&[text.as_bytes()]),
-                    },
-                },
-                _ => Kind::Int(Ints::new(expr, 0, batch_rows)),
-            };
+            let kind = Kind::open(
+                column,
+                computed,
+                catalog,
+                fingerprint,
+                batch_rows,
+                bound.rows,
+            )?;
             columns.push(Column {
-                id: *id,
+                id: column.id,
                 input,
                 nulls: vec![1; batch_rows],
                 kind,

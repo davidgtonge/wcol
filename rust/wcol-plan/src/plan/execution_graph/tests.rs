@@ -322,7 +322,7 @@ fn a_partitioned_window_in_no_order_has_several_writers() {
             sink: Sink::Parquet(ExportFormat::plain(1024)),
             ..PhysicalPlannerConfig::for_coordinator(2)
         };
-        config.hash_aggregate.reducers = Some(4);
+        config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
         config.hash_aggregate.max_shards = room;
         let (exec, ..) =
             crate::plan::plan_query_job(sql, &[("t", &footer)], 2, 1024, &config).unwrap();

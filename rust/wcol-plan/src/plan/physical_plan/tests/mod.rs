@@ -61,13 +61,7 @@ pub(super) fn catalog(chunks: Vec<ChunkMeta>) -> ParquetMetadataCatalog {
                 deleted: Vec::new(),
             }],
         }],
-        leaf_physical: Vec::new(),
-        leaf_distinct_upper: Vec::new(),
-        leaf_dictionary_bytes: Vec::new(),
-        leaf_min_i64: Vec::new(),
-        leaf_max_i64: Vec::new(),
-        leaf_min_bytes: Vec::new(),
-        leaf_max_bytes: Vec::new(),
+        leaves: Vec::new(),
     }
 }
 
@@ -265,12 +259,8 @@ pub(super) fn placed(plan: WcolPhysicalPlan) -> ScanPlan {
 pub(super) fn hash(plan: &ScanPlan) -> Option<(HashKeys, u32)> {
     match &plan.shape {
         Shape::Hash {
-            partitioning,
-            merge,
-        } => Some((
-            partitioning.partial_keys(&merge.aggregate.group_by),
-            partitioning.partitions,
-        )),
+            keys, partitions, ..
+        } => Some((*keys, *partitions)),
         _ => None,
     }
 }
@@ -298,7 +288,7 @@ pub(super) fn million_row_keys() -> ParquetMetadataCatalog {
     let mut right = chunk(1, 0, 64, 64);
     right.rows = 1_000_000;
     let mut meta = catalog(vec![left, right]);
-    meta.leaf_physical = vec![Some(PhysicalType::Int32), Some(PhysicalType::Int32)];
+    meta.leaves = vec![LeafStats::of(PhysicalType::Int32); 2];
     meta
 }
 
@@ -321,6 +311,6 @@ pub(super) fn grouped_distinct(keys: Vec<u32>, extra_count: bool) -> WcolLogical
 /// A RegionID-like group column: too few groups to keep each one on a single reducer.
 pub(super) fn few_groups() -> ParquetMetadataCatalog {
     let mut meta = million_row_keys();
-    meta.leaf_distinct_upper = vec![Some(1_000), None];
+    meta.leaves[0].distinct_upper = Some(1_000);
     meta
 }

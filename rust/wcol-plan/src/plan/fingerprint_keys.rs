@@ -35,7 +35,7 @@ use crate::plan::query_dispatch::{PlannedQuery, Table};
 use crate::plan::result::{i64_column_values, row_frames};
 use crate::plan::sql_parser::{break_ties_at_limit, NumberKind, OutputItem, OutputSource};
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
-use wcol_data::error::WcolResult;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::OwnedWcolBatch;
 use wcol_exec::program::compute::{ColumnExpr, Computed};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
@@ -127,23 +127,46 @@ pub(crate) fn fingerprint_query(
     catalog: &[CatalogColumn],
     metadata: &ParquetMetadataCatalog,
     fewest_rows: u64,
-) -> Option<FingerprintQuery> {
-    let (skip, fetch, text) = top_counts(logical)?;
+) -> WcolResult<Option<FingerprintQuery>> {
+    let Some(top) = top_counts(logical) else {
+        return Ok(None);
+    };
+    let text = top.2;
     // What the table's statistics settle comes before the plan is copied and its keys derived,
     // which copies those statistics too: the key's kind, then its rows, a pass over row groups.
     let stored_text = (catalog.get(text as usize)).is_some_and(|c| c.kind == ColumnKind::Text);
     let many_valued = stored_text && !few_valued_key(text, metadata);
-    // The one graph reads the same row groups, and fails as this would on a table it cannot.
-    if !many_valued || rows_read(logical, metadata).ok()? < fewest_rows {
-        return None;
+    // A table that cannot be read, or ties that cannot be broken, fail the query here as they
+    // fail its one graph, which reads the same row groups and breaks the same ties.
+    if !many_valued || rows_read(logical, metadata)? < fewest_rows {
+        return Ok(None);
     }
-
-    let taken = skip + fetch;
-    let own_keys = logical.sort.len();
-    // Its ties are broken, and a constant key leaves the group key, as for the query's one graph.
-    let tied = break_ties_at_limit(logical.clone(), output).ok()?;
-    let (mut plan, output) = derive_keys(tied, output.clone(), metadata);
+    let tied = break_ties_at_limit(logical.clone(), output)
+        .map_err(|err| WcolError::from(err).context("sql"))?;
     let row_id = catalog.len() as u32;
+    Ok(by_fingerprint(
+        tied,
+        logical.sort.len(),
+        output,
+        top,
+        row_id,
+        metadata,
+    ))
+}
+
+/// [`fingerprint_query`] of a query whose statistics say it is one: `tied`, its plan with the
+/// ties of its `own_keys` sort keys broken, taking `skip` and `fetch` of the groups of `text`.
+fn by_fingerprint(
+    tied: WcolLogicalPlan,
+    own_keys: usize,
+    output: &[OutputItem],
+    (skip, fetch, text): (u64, u64, u32),
+    row_id: u32,
+    metadata: &ParquetMetadataCatalog,
+) -> Option<FingerprintQuery> {
+    let taken = skip + fetch;
+    // A constant key leaves the group key, as for the query's one graph.
+    let (mut plan, output) = derive_keys(tied, output.to_vec(), metadata);
     let Body::Aggregate(agg) = &mut plan.body else {
         return None;
     };
@@ -317,10 +340,11 @@ pub(crate) fn has_row_ids(table: &Table<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::physical_plan::{ChunkMeta, ParquetObject, TableMeta};
+    use crate::plan::physical_plan::{ChunkMeta, LeafStats, ParquetObject, TableMeta};
     use crate::plan::query_dispatch::row_id_catalog_column;
-    use crate::plan::sql_parser::{parse_query, plan_query, Column};
+    use crate::plan::sql_parser::{parse_query, plan_query, Column, Numbers};
     use wcol_data::catalog::PhysicalType;
+    use wcol_data::error::ErrorClass;
 
     /// `sql` over `ClientIP`, an INT32, and `URL`, as a fingerprint query.
     fn query(sql: &str) -> Option<FingerprintQuery> {
@@ -339,6 +363,15 @@ mod tests {
         dictionary: Option<u64>,
         fewest_rows: u64,
     ) -> Option<FingerprintQuery> {
+        planned_reading(sql, dictionary, fewest_rows).unwrap()
+    }
+
+    /// [`query_reading`], or why `sql` cannot be planned over the table.
+    fn planned_reading(
+        sql: &str,
+        dictionary: Option<u64>,
+        fewest_rows: u64,
+    ) -> WcolResult<Option<FingerprintQuery>> {
         let columns = [
             ("ClientIP", ColumnKind::Number, PhysicalType::Int32),
             ("URL", ColumnKind::Text, PhysicalType::ByteArray),
@@ -347,10 +380,8 @@ mod tests {
             .map(|&(name, kind, _)| Column {
                 name,
                 kind,
-                integer: kind == ColumnKind::Number,
-                float: None,
+                numbers: (kind == ColumnKind::Number).then_some(Numbers::Int64),
                 print: Print::Plain,
-                narrow: false,
                 side: None,
             })
             .collect();
@@ -392,14 +423,29 @@ mod tests {
         };
         let metadata = ParquetMetadataCatalog {
             tables: vec![hits],
-            leaf_physical: columns.iter().map(|c| Some(c.2)).collect(),
-            leaf_min_i64: vec![None, None],
-            leaf_max_i64: vec![None, None],
-            leaf_dictionary_bytes: vec![None, dictionary],
+            leaves: (columns.iter())
+                .zip([None, dictionary])
+                .map(|(column, dictionary_bytes)| LeafStats {
+                    dictionary_bytes,
+                    ..LeafStats::of(column.2)
+                })
+                .collect(),
             ..ParquetMetadataCatalog::default()
         };
         let planned = plan_query(&parse_query(sql).unwrap(), &table).unwrap();
         fingerprint_query(&planned, &catalog, &metadata, fewest_rows)
+    }
+
+    /// A table that cannot be read fails the query, as it fails the query's one graph: it is
+    /// not taken for a query that is no fingerprint query.
+    #[test]
+    fn a_table_that_cannot_be_read_fails_the_query() {
+        let sql = "SELECT URL, COUNT(*) AS c FROM other GROUP BY URL ORDER BY c DESC LIMIT 10";
+        let error = planned_reading(sql, None, 0).map(|_| ()).unwrap_err();
+        assert_eq!(
+            (error.class(), error.as_str()),
+            (ErrorClass::BadInput, "unknown table other")
+        );
     }
 
     /// The pick groups by the two halves the scan computes of the text, after the row id,

@@ -8,7 +8,7 @@ use crate::stream::{self, Frame, FrameKind, StreamError, StreamStatus, HEADER_BY
 use crate::table::{upsert, Batch, Consumed, GroupTable, TableRows};
 use crate::{
     bypass, frame, pack, schema, spill, Action, Charge, Error, Event, Growth, Io, Op, OutputFrame,
-    Partial, PendingFrame, Phase, Reducer, Then, Workspace,
+    Partial, PendingFrame, Phase, ReduceStats, Reducer, Then, Workspace,
 };
 
 /// Lend `stream` the host's next `len` bytes, from `origin`, at the start of `buf`, then step
@@ -93,11 +93,11 @@ fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
             match growth {
                 Growth::Table { part, .. } => {
                     *r.stats.spill.refused.of(part) += 1;
-                    spill::no_room(r, part, resume(r))?;
+                    spill::no_room(r, part, resume(r.phase))?;
                 }
                 Growth::Widen(w) => {
                     r.stats.spill.refused.widen += 1;
-                    spill::start_spill(r, resume(r), Some(w))?;
+                    spill::start_spill(r, resume(r.phase), Some(w))?;
                 }
                 Growth::Blocks => r.blocks.refused = true,
             }
@@ -106,10 +106,10 @@ fn apply(r: &mut Reducer, event: Event) -> Result<(), Error> {
     Ok(())
 }
 
-/// What a spill the table needs goes on with: the input, the partition being rebuilt, or,
-/// spilling the pairs a fold has no room for, the partitions it writes.
-pub(super) fn resume(r: &Reducer) -> Then {
-    match r.phase {
+/// What a spill the table needs in `phase` goes on with: the input, the partition being
+/// rebuilt, or, spilling the pairs a fold has no room for, the partitions it writes.
+pub(super) fn resume(phase: Phase) -> Then {
+    match phase {
         Phase::Rebuilding => Then::Rebuild,
         Phase::Folding => Then::Finish,
         _ => Then::Receive,
@@ -380,7 +380,7 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
     };
     let before = r.table.len();
     let consumed = upsert(&mut r.table, batch, &mut r.ws.ids).map_err(Error::Aggregate)?;
-    let applied = upserted(r, consumed, before, to - from)?;
+    let applied = upserted(&r.table, &mut r.stats, consumed, before, to - from)?;
     match &mut r.intake {
         bypass::Intake::ByKey { brought, saved } => {
             let ends = &r.ws.key_offsets[from..=from + applied];
@@ -397,9 +397,11 @@ fn apply_slice(r: &mut Reducer, f: PendingFrame) -> Result<(), Error> {
     make_room(r, consumed)
 }
 
-/// The rows of `rows` an upsert applied to the table, which held `before` groups, counted.
+/// The rows of `rows` an upsert applied to `table`, which held `before` groups, counted in
+/// `stats`.
 pub(crate) fn upserted(
-    r: &mut Reducer,
+    table: &GroupTable,
+    stats: &mut ReduceStats,
     consumed: Consumed,
     before: usize,
     rows: usize,
@@ -408,14 +410,14 @@ pub(crate) fn upserted(
         Consumed::All => rows,
         // `key_bytes` holds a longest key and `sketch_bytes` longest sketches, so an empty
         // table takes any row. One whose columns are too narrow refits ([`ask_to_widen`]).
-        Consumed::Full(0, _) if r.table.is_empty() => {
+        Consumed::Full(0, _) if table.is_empty() => {
             return Err(Error::Internal("an empty table took no row"))
         }
         Consumed::Full(n, _) | Consumed::Narrow(n, _) => n,
     };
-    let new = r.table.len().saturating_sub(before);
-    r.stats.new_groups += new as u64;
-    r.stats.old_groups += applied.saturating_sub(new) as u64;
+    let new = table.len().saturating_sub(before);
+    stats.new_groups += new as u64;
+    stats.old_groups += applied.saturating_sub(new) as u64;
     Ok(applied)
 }
 

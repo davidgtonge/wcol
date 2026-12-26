@@ -127,7 +127,7 @@ impl Columns<'_, '_> {
         let pattern = format!("{flags}{pattern}");
         Replace::new(&pattern, replacement, matches).map_err(|why| {
             let refused = "a REGEXP_REPLACE pattern or rewrite the scan cannot run as RE2 does";
-            PlanError::UnsupportedFor(refused, why.into())
+            PlanError::UnsupportedFor(refused, why.to_string().into())
         })?;
         let replacement = replacement.to_string();
         self.map_text(

@@ -62,7 +62,7 @@ fn serve(spill: &mut RowSpill, runs: &mut HashMap<String, Vec<u8>>) {
         }
         op => assert_eq!(op, SPILL_OP_RUN_COMMIT),
     }
-    spill.complete(true).unwrap();
+    spill.complete(HostAnswer::Done).unwrap();
 }
 
 /// Spill `held` whole.
@@ -161,14 +161,14 @@ fn a_failed_operation_may_be_retried() {
     );
     spill.start(vec![rows(0..100, |place| place)]).unwrap();
     assert!(spill.write().unwrap());
-    let failed = spill.complete(false).unwrap_err();
+    let failed = spill.complete(HostAnswer::NotDone).unwrap_err();
     assert_eq!(failed.class(), ErrorClass::Retryable);
     let mut spill = RowSpill::new(vec![vec![KEY]], RunParts::Any);
     spill_rows(&mut spill, vec![rows(0..100, |place| place)], &mut runs);
     assert!(spill.next_part().unwrap());
     assert!(matches!(spill.next_step().unwrap(), Step::Wait));
     assert_eq!(spill.host().op_code(), SPILL_OP_RUN_READ);
-    let failed = spill.complete(false).unwrap_err();
+    let failed = spill.complete(HostAnswer::NotDone).unwrap_err();
     assert_eq!(failed.class(), ErrorClass::Retryable);
 }
 

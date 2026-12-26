@@ -242,7 +242,8 @@ export function inProcessCluster(
     prepareMs?: number;
   } = {},
 ) {
-  const env: Record<string, unknown> = { OUTPUT: output, WCOL_JOB_SYNC_MS: "120000", ...options.env };
+  // A test deployment: its jobs may ask for a task to fail (`failFirstAttemptTaskId`).
+  const env: Record<string, unknown> = { OUTPUT: output, WCOL_JOB_SYNC_MS: "120000", WCOL_FAULT_INJECTION: "1", ...options.env };
   const Coordinator = options.Coordinator ?? WcolCoordinator;
   const kept: Promise<unknown>[] = [];
   const waitUntil: WaitUntil = (work) => void kept.push(work);

@@ -164,7 +164,9 @@ fn run_task(file: &[u8], scan: &Scan, host: Host) -> Result<Sent, String> {
                 }
             }
             // Granted, as Workers' stream pool grants every growth.
-            Action::Grow => task.grown(HostAnswer::Done).map_err(|err| err.to_string())?,
+            Action::Grow => task
+                .grown(HostAnswer::Done)
+                .map_err(|err| err.to_string())?,
             Action::Finished => break,
         }
     }

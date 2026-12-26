@@ -440,8 +440,8 @@ function fullOutputs({ wasm, handle, outputs }: Pool): number {
 /** Hold a stream's call until its port is ready, or the pool fails. */
 function untilReady(pool: Pool, { isReady, held }: Ports, port: number): Promise<void> {
   if (isReady(pool, port)) return Promise.resolve();
-  const { aborted, reason } = pool.failure.signal;
-  if (aborted) return Promise.reject(reason);
+  const { signal } = pool.failure;
+  if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise((resolve, reject) => {
     held[port] = { resolve, reject };
   });

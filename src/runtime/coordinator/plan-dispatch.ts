@@ -159,7 +159,7 @@ export function readIcebergTable(
 ): { read: IcebergRead[] } | { table: string; files: string[] } {
   // Each file goes straight to the planner's memory: together they are megabytes, held twice as it is.
   const out = callPlanner(wasm, "wcol_iceberg_table", [...lengthPrefixed(encoder.encode(body)), u32(table), u32(files.length), ...files.flatMap(lengthPrefixed)]);
-  return JSON.parse(new TextDecoder().decode(out));
+  return JSON.parse(new TextDecoder().decode(out)) as ReturnType<typeof readIcebergTable>;
 }
 
 /**
@@ -297,6 +297,7 @@ export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest, steps: re
         graph: decodeExecutionPlanWire(graphWire), graphWire,
       };
     }
+    case undefined:
     default:
       throw new WcolError("bug", `unknown job plan kind ${kind}`);
   }

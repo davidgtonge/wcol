@@ -7,8 +7,21 @@
       "error",
       { "allowForKnownSafeCalls": [{ "from": "package", "package": "node:test", "name": ["it", "test", "describe"] }] }
     ],
-    // AGENTS.md: no `any`.
+    // AGENTS.md section 4: no `any`, written or come by. The `no-unsafe` rules refuse a value
+    // that is `any` wherever it is used, which is how a JSDoc `any` in `nodejs/` is caught.
     "typescript/no-explicit-any": "error",
+    "typescript/no-unsafe-argument": "error",
+    "typescript/no-unsafe-assignment": "error",
+    "typescript/no-unsafe-call": "error",
+    "typescript/no-unsafe-member-access": "error",
+    "typescript/no-unsafe-return": "error",
+    // No non-null assertions: a value an invariant says is there goes through `present`, which
+    // says what was missing. No cast to a narrower type than the value is known to have.
+    "typescript/no-non-null-assertion": "error",
+    "typescript/no-unsafe-type-assertion": "error",
+    // A switch over a union names every member, so that a new one is a lint error where it is
+    // not handled. A `default` beside them is for a value from outside the types.
+    "typescript/switch-exhaustiveness-check": "error",
     // The hosts are closures in object literals, whose types use method syntax: none reads `this`.
     "typescript/unbound-method": "off",
     // `String(value)` of an unknown thrown value, for a message.
@@ -19,10 +32,25 @@
   },
   "overrides": [
     {
-      // AGENTS.md: no non-null assertions, in what runs a job. A value an invariant says is
-      // there goes through `present`, which says what was missing.
-      "files": ["src/**", "cloudflare/src/**"],
-      "rules": { "typescript/no-non-null-assertion": "error" }
+      // What ships holds every rule above. Tests, scripts and the site's build do not run a job:
+      // they index fixtures and cast what they made themselves. `nodejs/test` and `pack.js` are
+      // JavaScript outside `nodejs/tsconfig.json`, where every import is `any`.
+      "files": ["tests/**", "scripts/**", "site/**", "nodejs/test/**", "nodejs/examples/**", "nodejs/pack.js"],
+      "rules": {
+        "typescript/no-non-null-assertion": "off",
+        "typescript/no-unsafe-argument": "off",
+        "typescript/no-unsafe-assignment": "off",
+        "typescript/no-unsafe-call": "off",
+        "typescript/no-unsafe-member-access": "off",
+        "typescript/no-unsafe-return": "off",
+        "typescript/no-unsafe-type-assertion": "off"
+      }
+    },
+    {
+      // Not yet: these trees cast what they parse (JSON, a Durable Object's storage, a Wasm
+      // module's exports) in 61 places. It comes on for each tree once that tree is clean.
+      "files": ["src/runtime/**", "src/browser/**", "cloudflare/src/**", "cloudflare/console/**"],
+      "rules": { "typescript/no-unsafe-type-assertion": "off" }
     }
   ]
 }

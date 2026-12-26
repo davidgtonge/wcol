@@ -7,7 +7,7 @@
 use super::lower::same_name;
 use super::plan::has_aggregate;
 use super::quantiles::{has_quantile, has_spread};
-use super::walk::visit_mut;
+use super::walk::{children, visit_mut};
 use super::{AggFn, Expr, Ident, OrderItem, Query, SelectItem, Source, Written};
 use wcol_predicate::CmpOp;
 
@@ -110,8 +110,8 @@ pub(super) enum Nulls {
 pub(super) type Selects<'a> = Vec<Vec<SelectItem<'a>>>;
 
 /// `parts` fused, the first the one whose groups are read (a join's left side, the outer query),
-/// each kept as its [`Keep`] says: one grouped query of their source, its WHERE what they share
-/// and any of their own filters, its HAVING the combination's, and its SELECT list and ORDER BY
+/// each kept as its [`Keep`] says: one grouped query of their source, its WHERE what they share,
+/// what those kept where present ask of the keys, and any of their own filters, its HAVING the combination's, and its SELECT list and ORDER BY
 /// the first part's; and each part's SELECT list over its own rows. `None` where they do not
 /// fuse: their sources or keys differ, one has a quantile and one a STDDEV or its like, a part kept where absent has a HAVING that may be NULL or
 /// keeps every group, or a part kept either way has a HAVING.
@@ -136,9 +136,19 @@ pub(super) fn fuse<'a>(
     if apart || !parts.iter().all(|(branch, _)| alike(branch)) {
         return None;
     }
-    let in_all =
-        |conjunct: &&Expr<'a>| parts.iter().all(|(part, _)| part.filter.contains(conjunct));
-    let mut where_: Vec<_> = first.filter.iter().filter(in_all).cloned().collect();
+    let in_all = |conjunct: &Expr<'a>| parts.iter().all(|(part, _)| part.filter.contains(conjunct));
+    // A part each group must have rows of keeps none of a group whose keys fail its filter.
+    let mut where_: Vec<Expr<'a>> = Vec::new();
+    for (part, keep) in &parts {
+        let of_group = |conjunct: &&Expr<'a>| {
+            in_all(conjunct) || *keep == Keep::Present && of_keys(conjunct, &keys)
+        };
+        for conjunct in part.filter.iter().filter(of_group) {
+            if !where_.contains(conjunct) {
+                where_.push(conjunct.clone());
+            }
+        }
+    }
     let mut owns: Vec<Vec<_>> = (parts.iter())
         .map(|(part, _)| {
             (part.filter.iter())
@@ -320,6 +330,12 @@ fn never_null(predicate: &Expr<'_>) -> bool {
         Expr::Not(predicate) => never_null(predicate),
         _ => false,
     }
+}
+
+/// Whether `expr` reads nothing of a row but what `keys` are of it.
+pub(super) fn of_keys<'a>(expr: &Expr<'a>, keys: &[Expr<'a>]) -> bool {
+    let column = matches!(expr, Expr::Ident(_) | Expr::Qualified { .. });
+    keys.contains(expr) || !column && children(expr).into_iter().all(|part| of_keys(part, keys))
 }
 
 /// Whether `name` is one of the group `keys`: a HAVING reads that key before an alias.

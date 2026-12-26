@@ -1,4 +1,5 @@
 use super::super::plan::output_name;
+use super::super::walk::nested;
 use super::super::{
     parse_query, unnest, Expr, Ident, PlanError, SelectItem, SetOpKind, Source, Written,
 };
@@ -299,12 +300,49 @@ fn a_key_of_a_step_that_may_be_null_is_one_key() {
 #[test]
 fn filters_an_aggregate_of_case_in_one_case() {
     rewrites(
-        "SELECT k, COUNT(DISTINCT CASE WHEN v > 0 THEN u END) AS d FROM t WHERE a = 1 AND \
-         EXISTS (SELECT 1 FROM t e WHERE e.k = t.k AND e.a = 2) GROUP BY k",
-        "SELECT k, COUNT(DISTINCT CASE WHEN a = 1 AND v > 0 THEN u END) AS d FROM t WHERE (a = \
-         1 OR a = 2) AND k IS NOT NULL GROUP BY k HAVING COUNT(CASE WHEN a = 1 THEN 1 END) > 0 \
-         AND COUNT(CASE WHEN a = 2 THEN 1 END) > 0",
+        "SELECT k, SUM(CASE WHEN v > 0 THEN u END) AS s FROM t WHERE a = 1 AND EXISTS (SELECT 1 \
+         FROM t e WHERE e.k = t.k AND e.a = 2) GROUP BY k",
+        "SELECT k, SUM(CASE WHEN a = 1 AND v > 0 THEN u END) AS s FROM t WHERE (a = 1 OR a = 2) \
+         AND k IS NOT NULL GROUP BY k HAVING COUNT(CASE WHEN a = 1 THEN 1 END) > 0 AND \
+         COUNT(CASE WHEN a = 2 THEN 1 END) > 0",
     );
+}
+
+/// A part that a group must have rows of keeps no group whose keys fail its filter, so that every
+/// part reads only the rows of those that pass; one a group must not have rows of says nothing of
+/// the rest.
+#[test]
+fn a_filter_on_the_keys_of_a_part_that_must_match_is_the_fused_querys() {
+    rewrites(
+        "SELECT h.k, SUM(h.v) FROM t h WHERE h.k IN (SELECT k FROM t WHERE k <> '' AND a = 1 GROUP \
+         BY k) GROUP BY h.k",
+        "SELECT k, SUM(v) FROM t WHERE k <> '' AND k IS NOT NULL GROUP BY k HAVING COUNT(CASE \
+         WHEN a = 1 THEN 1 END) > 0",
+    );
+    rewrites(
+        "SELECT k FROM t WHERE a = 1 GROUP BY k EXCEPT SELECT k FROM t WHERE k <> '' GROUP BY k",
+        "SELECT k FROM t WHERE a = 1 OR k <> '' GROUP BY k HAVING COUNT(CASE WHEN a = 1 THEN 1 \
+         END) > 0 AND NOT (COUNT(CASE WHEN k <> '' THEN 1 END) > 0)",
+    );
+}
+
+/// Fused, a query that holds each value of its groups would hold those of every group; a set that
+/// keeps every group of it is fused still.
+#[test]
+fn counts_distinct_values_only_of_the_groups_a_set_keeps() {
+    let read = |value: &str, set: &str| {
+        format!(
+            "SELECT k, {value} AS d FROM t WHERE b = 1 AND k IN (SELECT k FROM t WHERE {set}) \
+             GROUP BY k"
+        )
+    };
+    let (some, every) = ("a = 1 GROUP BY k", "b = 1 AND k > 0 GROUP BY k");
+    let apart = |sql: &str| !nested(&unnested(sql).expect("rewrites")).is_empty();
+    for value in ["COUNT(DISTINCT u)", "MEDIAN(u)"] {
+        assert!(apart(&read(value, some)), "{value}");
+    }
+    assert!(!apart(&read("COUNT(DISTINCT u)", every)));
+    assert!(!apart(&read("COUNT(u)", some)));
 }
 
 #[test]

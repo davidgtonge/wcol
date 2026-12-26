@@ -2691,7 +2691,7 @@ fn a_page_past_its_room_grows_by_a_grant_within_the_budget() {
                     let why = error.as_str();
                     assert_eq!(error.class(), ErrorClass::Refused, "{mib} MiB: {why}");
                     assert!(
-                        why.contains("memory budget refused") && why.contains("TooLarge"),
+                        why.contains("memory budget refused") && why.contains("page at byte"),
                         "{mib} MiB: {why}"
                     );
                     refused += 1;
@@ -3756,7 +3756,7 @@ fn a_dictionary_past_its_likely_room_grows_by_a_grant() {
             match run(floors) {
                 Err(NativeError::Task { error, .. }) => assert!(
                     error.class() == ErrorClass::Refused
-                        && error.as_str().contains("DictionaryTooLarge"),
+                        && error.as_str().contains("the dictionary needs"),
                     "{sql} {executor:?}: {error}"
                 ),
                 other => panic!("{sql} {executor:?}: {:?}", other.map(|run| run.memory)),

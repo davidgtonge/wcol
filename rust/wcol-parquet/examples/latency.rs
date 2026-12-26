@@ -11,7 +11,7 @@
 //!     --config 'profile.release.codegen-units=1' [-- file.parquet]
 //! ```
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod support;
 
 use std::hint::black_box;

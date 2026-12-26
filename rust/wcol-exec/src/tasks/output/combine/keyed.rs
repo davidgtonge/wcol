@@ -179,7 +179,7 @@ impl Keyed {
         self.starts[first >> 5] |= 1 << (first & 31);
         let end = self
             .heads(schema, columns, rows.clone())
-            .map_err(|e| combine_error(e, inputs))?;
+            .map_err(combine_error)?;
         self.point_at_runs(rows.start..end);
         let n = self.n_keys;
         let scratch = build::Scratch {
@@ -197,18 +197,7 @@ impl Keyed {
                 keys: &mut self.keys,
                 hashes: &mut self.hashes[..n],
             },
-        )
-        .map_err(|fault| match fault {
-            build::Fault::Unproven => format!(
-                "a key of columns {:?} breaks what the plan proved of it: a value wider \
-                     than proven, or NULL",
-                inputs.keys
-            ),
-            build::Fault::Type(p) => format!(
-                "a key the combiner cannot hold: key part {p}'s column holds values of \
-                 another type"
-            ),
-        })?;
+        )?;
         self.stats.keys_built += n as u64;
         self.stats.key_bytes_constructed += u64::from(self.key_offsets[n]);
         Ok(end)

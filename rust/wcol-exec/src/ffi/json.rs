@@ -46,7 +46,7 @@ pub unsafe extern "C" fn wcol_result_json(
     };
     let columns = match decode_result_columns(columns) {
         Ok(columns) => columns,
-        Err(err) => return fail(format!("result columns: {err:?}")),
+        Err(err) => return fail(err),
     };
     let json = match rows_json(&columns, data, row_cap) {
         Ok(json) => json,

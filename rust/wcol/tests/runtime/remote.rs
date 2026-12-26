@@ -1,6 +1,7 @@
 //! Files in S3 and at URLs, read by the `wcol` command from a server in this process: the answers
 //! of the same files here, for a known number of requests and bytes.
 
+#[expect(dead_code, reason = "only a part of it is used here")]
 #[path = "../../../wcol-remote/tests/server/mod.rs"]
 mod server;
 #[path = "../common/temp.rs"]

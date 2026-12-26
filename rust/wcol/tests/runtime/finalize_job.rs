@@ -159,5 +159,5 @@ fn finaliser_fails_when_a_producer_never_finishes() {
     let cut = streams[1].len() / 2;
     streams[1].truncate(cut);
     let error = run_finaliser(&root, &streams).expect_err("a cut stream must fail the finaliser");
-    assert!(error.contains("stream: 1, error: Truncated"), "{error}");
+    assert!(error.contains("rows ended early"), "{error}");
 }

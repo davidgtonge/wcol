@@ -23,6 +23,24 @@ pub enum AggKind {
     VarSamp,
 }
 
+/// Its name in SQL.
+impl std::fmt::Display for AggKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::CountStar => "COUNT(*)",
+            Self::Count => "COUNT",
+            Self::Sum => "SUM",
+            Self::Min => "MIN",
+            Self::Max => "MAX",
+            Self::Avg => "AVG",
+            Self::CountDistinct => "COUNT(DISTINCT)",
+            Self::ApproxDistinct => "approx_count_distinct",
+            Self::VarPop => "VAR_POP",
+            Self::VarSamp => "VAR_SAMP",
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AggExpr {
     pub kind: AggKind,
@@ -270,8 +288,8 @@ pub fn check_aggregates(aggregates: &[AggExpr]) -> Result<(), String> {
         .iter()
         .find(|agg| (agg.kind == AggKind::CountStar) != agg.column.is_none())
     {
-        Some(agg) if agg.column.is_none() => Err(format!("{:?} needs a column", agg.kind)),
-        Some(agg) => Err(format!("{:?} takes no column", agg.kind)),
+        Some(agg) if agg.column.is_none() => Err(format!("{} needs a column", agg.kind)),
+        Some(agg) => Err(format!("{} takes no column", agg.kind)),
         None => Ok(()),
     }
 }

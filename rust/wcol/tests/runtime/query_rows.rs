@@ -426,12 +426,11 @@ fn a_dictionary_id_past_its_dictionary_ends_the_query_naming_the_column() {
         let executors = [Executor::Single(Order::Tiers), Threads::new(4).into()];
         for executor in executors {
             let error = query.json(0, executor).map(|ran| ran.json).unwrap_err();
-            let said = format!(
-                "the scan task failed: scanner: column {column} in row group 0: \
-                 Malformed(DictionaryId("
-            );
+            let said =
+                format!("the scan task failed: column '{column}' in row group 0, page at byte ");
             assert_eq!(error.class(), ErrorClass::BadInput, "{error}");
             assert!(error.as_str().contains(&said), "{error}");
+            assert!(error.as_str().contains("it uses entry "), "{error}");
         }
     }
     std::fs::remove_file(damaged).unwrap();

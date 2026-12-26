@@ -20,10 +20,7 @@ fn varints_round_trip_at_the_edges() {
     assert!(unsigned.iter().all(|v| read_var(&mut cur) == Ok(*v)));
     assert!(signed.iter().all(|v| read_var_signed(&mut cur) == Ok(*v)));
     assert!(cur.is_empty());
-    assert_eq!(
-        read_var(&mut [0x80u8].as_slice()),
-        Err(LogicalWireError::UnexpectedEnd)
-    );
+    assert_eq!(read_var(&mut [0x80u8].as_slice()), Err(Malformed::CutShort));
 }
 
 /// ORs nest in a program as deep as its reader takes them, and no deeper.
@@ -47,7 +44,7 @@ fn ors_round_trip_as_deep_as_a_program_may_nest_them() {
     for depth in [1, MAX_OR_DEPTH] {
         assert_eq!(read(depth), Ok((nested(depth), 0)));
     }
-    assert_eq!(read(MAX_OR_DEPTH + 1), Err(LogicalWireError::TooDeep));
+    assert_eq!(read(MAX_OR_DEPTH + 1), Err(Malformed::TooDeep));
 }
 
 /// A regular expression and LIKE share a layout under their own tags, each read back as
@@ -79,7 +76,7 @@ fn a_list_count_beyond_the_input_is_rejected_before_allocating() {
     wire.extend_from_slice(&[0; 8]);
     assert_eq!(
         read_list(&mut &wire[..], read_u32),
-        Err(LogicalWireError::UnexpectedEnd)
+        Err(Malformed::CutShort)
     );
     assert!(PlanCursor::new(&wire).list(PlanCursor::u32).is_err());
     assert!(PlanCursor::new(&wire).catalog().is_err());
@@ -97,7 +94,7 @@ fn a_list_reads_its_items() {
 /// A fixed-width read of fewer bytes than its width fails and leaves them where they were.
 #[test]
 fn a_fixed_width_read_cut_short_takes_nothing() {
-    let end = LogicalWireError::UnexpectedEnd;
+    let end = Malformed::CutShort;
     let wire = [1, 2, 3, 4, 5, 6, 7, 8, 9];
     let mut cur = &wire[..];
     assert_eq!(read_u64(&mut cur), Ok(0x0807_0605_0403_0201));

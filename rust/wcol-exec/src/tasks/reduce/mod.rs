@@ -19,9 +19,12 @@ pub(crate) use step::ReduceAction;
 /// refused.
 pub use wcol_aggregate::{Config, ConfigError};
 
+use std::fmt;
+
 use wcol_aggregate::agg::AggError;
 use wcol_aggregate::stream::StreamError;
-use wcol_aggregate::{Action, Event, Op, Reducer};
+use wcol_aggregate::text::MAX_TEXT;
+use wcol_aggregate::{Action, Event, Invalid, Op, Reducer};
 
 use crate::program::stream_program::{plan_header, PlanCursor, OP_HASH_REDUCER};
 use crate::tasks::reduce::program::{
@@ -128,12 +131,8 @@ impl ReduceTask {
                 program.producer_count
             )));
         }
-        let unsupported = |e: Unsupported| {
-            WcolError::new(
-                e.class(),
-                format!("the reducer cannot run this program: {e:?}"),
-            )
-        };
+        let unsupported =
+            |e: Unsupported| WcolError::from(e).context("the reducer cannot run this program");
         let (target, partition) = program.spill.ok_or(unsupported(Unsupported::SpillOff))?;
         if target == SpillTarget::HostShare {
             return Err(unsupported(Unsupported::Unsized));
@@ -145,9 +144,8 @@ impl ReduceTask {
 
     /// A reducer of `config` whose spill runs are `partition`'s session's, in `parts`.
     pub(crate) fn new(config: Config, partition: u32, parts: RunParts) -> WcolResult<Self> {
-        let failed = |e: ConfigError| {
-            WcolError::new(config_class(e), format!("the reducer did not open: {e:?}"))
-        };
+        let failed =
+            |e| WcolError::from(Unsupported::Config(e)).context("the reducer did not open");
         Ok(Self {
             reducer: Reducer::new(config).map_err(failed)?,
             spill: Spill::new(reducer_spill_session(partition), parts),
@@ -163,16 +161,26 @@ impl ReduceTask {
     }
 }
 
-/// A reducer failure's class: wcol-aggregate's errors, classed at the crate boundary.
+/// What a failure of the reducer's says and its class: wcol-aggregate's errors, put in words at
+/// the crate boundary. A bug's words are its name in the code, for whoever mends it.
 pub fn failure(error: wcol_aggregate::Error) -> WcolError {
     use wcol_aggregate::Error;
-    let class = match &error {
-        Error::OutOfMemory | Error::Io(_) => ErrorClass::Retryable,
-        Error::Stream { error, .. } => stream_class(error),
-        Error::Aggregate(why) => aggregate_class(why),
-        // Longer than WCOL holds: its limit on a valid request.
-        Error::KeyTooLong => ErrorClass::Refused,
-        Error::PassedRowsOverflow => ErrorClass::BadInput,
+    let (class, what) = match error {
+        Error::OutOfMemory => (
+            ErrorClass::Retryable,
+            "there is not enough memory for its groups",
+        ),
+        Error::Io(_) => (
+            ErrorClass::Retryable,
+            "a spill file could not be written or read",
+        ),
+        Error::Stream { error, .. } => return stream_error(error),
+        Error::Aggregate(why) => return aggregate_error(why),
+        Error::KeyTooLong => return key_too_long(),
+        Error::PassedRowsOverflow => (
+            ErrorClass::BadInput,
+            "its inputs hold more rows than can be counted",
+        ),
         // A run read back that does not check: storage verifies what it returns, so the
         // reducer wrote or read it wrong.
         Error::CorruptRun(_)
@@ -180,35 +188,55 @@ pub fn failure(error: wcol_aggregate::Error) -> WcolError {
         | Error::UnexpectedFrame { .. }
         | Error::NoSuchStream(_)
         | Error::NotAsked(_)
-        | Error::Internal(_) => ErrorClass::Bug,
+        | Error::Internal(_) => return format!("the reducer failed: {error:?}").into(),
     };
-    WcolError::new(class, format!("the reducer failed: {error:?}"))
+    WcolError::new(class, format!("the reducer failed: {what}"))
 }
 
-/// What a value computed from a group's aggregates says when it overflows, wherever it is
-/// computed: by the finaliser, or by the planner of an answer the footers give.
-pub const COMPUTED_OVERFLOWS: &str =
-    "an integer computed from the aggregates does not fit in 128 bits";
+/// A group's key longer than WCOL holds, its limit on a valid request, wherever it is met.
+pub fn key_too_long() -> WcolError {
+    WcolError::new(
+        ErrorClass::Refused,
+        "the values a row is grouped by are together longer than a frame holds",
+    )
+}
 
-/// An aggregate's failure's class, wherever it is folded: a scan's combiner, a reducer or the
-/// finaliser's computed values.
-pub fn aggregate_class(error: &AggError) -> ErrorClass {
-    match error {
+/// What an aggregate's failure says and its class, wherever it is folded: by a scan's combiner,
+/// a reducer, or whoever computes a value from the aggregates, the finaliser or the planner of
+/// an answer the footers give.
+pub fn aggregate_error(error: AggError) -> WcolError {
+    let (class, what) = match error {
         // Text longer than WCOL holds: its limit on a valid request.
-        AggError::TooLong => ErrorClass::Refused,
-        AggError::Overflow | AggError::Unproven => ErrorClass::BadInput,
-        AggError::Mismatch | AggError::Full => ErrorClass::Bug,
-    }
+        AggError::TooLong => (
+            ErrorClass::Refused,
+            format!(
+                "a text MIN or MAX's value is longer than {MAX_TEXT} bytes: it is refused, never cut"
+            ),
+        ),
+        AggError::Overflow => (
+            ErrorClass::BadInput,
+            "a SUM, or an integer computed from the aggregates, does not fit in 128 bits".into(),
+        ),
+        AggError::Unproven => (
+            ErrorClass::BadInput,
+            "a value it groups by is NULL, or wider, where the file says no value is".into(),
+        ),
+        AggError::Mismatch | AggError::Full => {
+            (ErrorClass::Bug, format!("an aggregate failed: {error:?}"))
+        }
+    };
+    WcolError::new(class, what)
 }
 
-/// A producer's stream's failure's class, wherever it is read. One that ended early is what a
-/// lost producer looks like from here, and the carry for a cut frame is memory; anything else
-/// is a producer or host breaking the WCS1 contract.
-pub fn stream_class(error: &StreamError) -> ErrorClass {
-    match error {
-        StreamError::Truncated | StreamError::MissingEnd | StreamError::OutOfMemory => {
-            ErrorClass::Retryable
+/// What a producer's stream's failure says and its class, wherever it is read. One that ended
+/// early is what a lost producer looks like from here, and the carry for a cut frame is memory;
+/// anything else is a producer or host breaking the WCS1 contract.
+pub fn stream_error(error: StreamError) -> WcolError {
+    let what = match error {
+        StreamError::Truncated | StreamError::MissingEnd => {
+            "a task's rows ended early: the task that sends them was lost"
         }
+        StreamError::OutOfMemory => "there is not enough memory for the rows a task sends",
         StreamError::BadMagic
         | StreamError::BadVersion(_)
         | StreamError::PayloadTooLarge(_)
@@ -218,8 +246,9 @@ pub fn stream_class(error: &StreamError) -> ErrorClass {
         | StreamError::Overfilled
         | StreamError::InputAfterEof
         | StreamError::AbsentAfterInput
-        | StreamError::StillLent => ErrorClass::Bug,
-    }
+        | StreamError::StillLent => return format!("a task's rows: {error:?}").into(),
+    };
+    WcolError::new(ErrorClass::Retryable, what)
 }
 
 /// A config the reducer refuses is the plan's bug, unless the allocator refused it or its
@@ -246,6 +275,36 @@ impl Unsupported {
             | Self::Unsized
             | Self::Invalid(_)
             | Self::Budget(_) => ErrorClass::Bug,
+        }
+    }
+}
+
+impl From<Unsupported> for WcolError {
+    fn from(error: Unsupported) -> Self {
+        Self::new(error.class(), error.to_string())
+    }
+}
+
+/// What it says of the query, for its writer: a bug's words are its name in the code.
+impl fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(why) => f.write_str(why),
+            Self::Config(ConfigError::Invalid(Invalid::RowTooLarge)) => {
+                f.write_str("it has more aggregates than a row of groups holds")
+            }
+            Self::Config(ConfigError::TooLarge) => {
+                f.write_str("its groups need more memory than this machine can address")
+            }
+            Self::Config(ConfigError::OutOfMemory) => {
+                f.write_str("there is not enough memory for its groups")
+            }
+            Self::Budget(least) => write!(f, "a group takes {least} bytes, more than it may hold"),
+            Self::Config(ConfigError::Invalid(_))
+            | Self::NoSuchColumn(_)
+            | Self::NotANumber(_)
+            | Self::SpillOff
+            | Self::Unsized => write!(f, "{self:?}"),
         }
     }
 }

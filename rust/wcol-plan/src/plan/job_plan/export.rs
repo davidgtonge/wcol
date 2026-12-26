@@ -15,6 +15,7 @@ use crate::plan::physical_plan::{
 };
 use crate::plan::refusal::refused;
 use crate::plan::result::check_exported;
+use crate::plan::sql_parser::OutputItem;
 use wcol_data::error::WcolResult;
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
@@ -73,19 +74,18 @@ pub(super) fn plan_export(
         // Its join tasks write them, however many scans they read from.
         Planned::Join(_) => config.max_nodes,
     };
-    let mut config = PhysicalPlannerConfig {
+    let config = PhysicalPlannerConfig {
         max_nodes: max_nodes.max(1),
         sink: Sink::Parquet(format),
+        // `partitionBy` names output columns, which the query planned says before it is
+        // placed: each of its items is a result column, in order.
+        partition_columns: match partition_by.is_empty() {
+            true => Vec::new(),
+            false => partition_columns(request, planned.output())?,
+        },
         ..config
     };
-    let mut placed = planned.place(batch_rows, &config)?;
-    if !partition_by.is_empty() {
-        // `partitionBy` names output columns, which only the plan knows: plan once to
-        // learn them, then again with the sink told which ordinals split the files.
-        config.partition_columns = partition_columns(request, &placed.2)?;
-        placed = planned.place(batch_rows, &config)?;
-    }
-    let (exec, plan, columns) = placed;
+    let (exec, plan, columns) = planned.place(batch_rows, &config)?;
     let WcolPhysicalPlan::Scans(plan) = &plan else {
         return Err("a Parquet export the footer answers".into());
     };
@@ -191,7 +191,7 @@ impl<'h> Destination<'h> {
 }
 
 /// Which of an export's output `columns` its `partitionBy` splits the files by.
-fn partition_columns(request: &JobRequest, columns: &[ResultColumn]) -> WcolResult<Vec<u32>> {
+fn partition_columns(request: &JobRequest, columns: &[OutputItem]) -> WcolResult<Vec<u32>> {
     let names: Vec<String> = columns.iter().map(|col| col.name.clone()).collect();
     let split = request.bind_partition_by(&names)?;
     // A path holds a stored integer or text, not a typed column's printed value.

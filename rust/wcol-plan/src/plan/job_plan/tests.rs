@@ -253,3 +253,63 @@ fn a_row_cap_bounds_the_answers_root_and_no_subquerys() {
     let fetches = root_fetches(&listed);
     assert!(!fetches.is_empty() && fetches.iter().all(|&fetch| fetch > Some(3)));
 }
+
+/// A partitioned export splits its files by the output columns its `partitionBy` names, by
+/// alias where one has one, and its scans are told which as they are placed.
+#[test]
+fn a_partitioned_export_splits_by_the_output_columns_it_names() {
+    use crate::plan::execution_graph::TaskProgram;
+    use wcol_exec::tasks::scan::program::{RowSend, ScanOutput};
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/features/tiny.parquet");
+    let footer = Arc::new(wcol_parquet::open_plan(&path).unwrap().1);
+    let plan = |by: &str| {
+        let body = format!(
+            r#"{{"sources":{{"t":{{"key":"http://x/t.parquet"}}}},"sql":"SELECT n, g AS part FROM t WHERE n > 0","output":{{"format":"parquet","bucket":"out","prefix":"p/","partitionBy":["{by}"]}}}}"#
+        );
+        let host = PlanRequest {
+            max_nodes: 2,
+            batch_rows: 1024,
+            job: job_sources(&body).unwrap().0,
+            files: vec![TableFile::Parquet(footer.clone())],
+            iceberg: Vec::new(),
+            append: None,
+            min_bytes_per_node: None,
+            hash_reducers: None,
+        };
+        plan_next(&host, &[])
+    };
+    let Ok(JobPlan::Parquet {
+        exec: ExecutionPlan::Graph { tasks, .. },
+        ..
+    }) = plan("part")
+    else {
+        panic!("no export's graph");
+    };
+    let split: Vec<&[u32]> = (tasks.iter())
+        .filter_map(|task| match &task.program {
+            TaskProgram::Scan(scan) => Some(&scan.output),
+            _ => None,
+        })
+        .map(|output| match output {
+            ScanOutput::Rows(rows) => match &rows.send {
+                RowSend::Parquet {
+                    partition_columns, ..
+                } => partition_columns.as_slice(),
+                other => panic!("{other:?}"),
+            },
+            ScanOutput::Combine(_) => panic!("a scan that combines"),
+        })
+        .collect();
+    assert!(
+        !split.is_empty() && split.iter().all(|by| *by == [1]),
+        "{split:?}"
+    );
+    // The table's name for the column is not the output's.
+    let unnamed = plan("g").err().expect("no output column g");
+    assert_eq!(unnamed.class(), ErrorClass::BadInput);
+    assert_eq!(
+        unnamed.as_str(),
+        "partitionBy g is not an output column (n, part)"
+    );
+}

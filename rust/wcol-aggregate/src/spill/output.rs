@@ -52,11 +52,12 @@ pub(crate) enum Folded {
     Short(Short),
 }
 
-/// Fold the table's pairs into their groups, in place. Pairs of one group fold into [`Common::folded`] instead, which holds any count or sum at its widest: a
-/// partition whose pairs are one group's, split by their own hash ([`Fold`]), leaves the group
-/// there for the next one's to fold into, and the last outputs it from the emptied table. Each
-/// pair is a group's once: a pair spilled twice met itself in this partition's rebuild, whose
-/// table holds each key once.
+/// Fold the table's pairs into their groups, in place. Pairs of one group fold into
+/// [`Common::folded`] instead, which holds any count or sum at its widest: a partition whose
+/// pairs are one group's, split by their own hash ([`Fold`]), leaves the group there for the
+/// next one's to fold into, and the last outputs it from the emptied table. Each pair is a
+/// group's once: a pair spilled twice met itself in this partition's rebuild, whose table holds
+/// each key once.
 ///
 /// When the table has too narrow a column ([`table::fold_widen`]), or too little arena
 /// ([`table::fold_room`]), for what folding its pairs adds up to, it asks to grow first, as a

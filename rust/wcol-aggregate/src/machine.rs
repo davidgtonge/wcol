@@ -1,28 +1,29 @@
 //! The step machine: applies the host's event, drives the reducer to its next operation and
 //! returns it as an action.
 //!
-//! [`advance`] alone moves the reducer from phase to phase, and only this module's functions
-//! say which comes next; what they call gets [`Common`], which has no phase in it. A step returns
+//! [`advance`] alone moves the reducer from phase to phase, and only this module's functions say
+//! which comes next: what they call gets [`Common`], which has no phase in it. A step returns
 //! only once the phase waits for the host, or is final:
 //!
 //! | [`Phase`] | Waits for | Goes on to |
 //! |---|---|---|
-//! | `Receiving` | input, a growth | `Spilling` when a row finds no room; at the end, below |
-//! | `Rebuilding` | a read, a growth | the same |
-//! | `Spilling` | a write, a seal, room for blocks | what it was in, or the next partition ([`Then`]) |
-//! | `Folding` | a growth | `Sending`; refused, `Spilling` |
-//! | `Sending` | an output | the next partition |
-//! | `Closing` | the empty partial, the End frame | `Finished` |
-//! | `Finished`, `Failed` | nothing | none |
+//! | `Receiving` | input, a growth | `Spilling`, when a row finds no room; at the streams' end, *E* |
+//! | `Rebuilding` | a read, a growth | `Spilling`, when a row finds no room; at the partition's end, *E* |
+//! | `Spilling` | a write, a seal, room for blocks | as its [`Then`] says: `Receiving`, `Rebuilding` or *N* |
+//! | `Folding` | a growth | `Sending`; `Spilling`, when it is refused |
+//! | `Sending` | an output | `Sending`, the next frame; *N* after the last |
+//! | `Closing` | an output: the empty partial, or the End frame | `Closing`, `Finished` |
+//! | `Finished`, `Failed` | nothing | nothing |
 //!
-//! A source's end ([`end_fill`]) goes on to `Spilling` when it spilled before and the table still
-//! holds groups; when it holds none, to the next partition; and when it never spilled, to
-//! `Folding` if its pairs need room to fold, else to `Sending`. The next partition
-//! ([`next_partition`]) is `Rebuilding`, or `Closing` once none is left. A phase that would have
-//! nothing to wait for, as `Sending` no groups, is passed over. Any goes to `Failed`.
+//! - *E*, a source's end ([`end_fill`]). If it spilled: `Spilling` the groups left, or *N* with
+//!   none left. If not: `Sending`; but pairs that need room to fold wait in `Folding` first, and
+//!   those whose group the next partition goes on folding go to *N*.
+//! - *N*, the next partition ([`next_partition`]): `Rebuilding`, or `Closing` once none is left,
+//!   or a cut to any has all its groups.
 //!
-//! Each event in each phase is in [`advance`], [`run`] and [`answer_phase`], and tried by
-//! `tests/events.rs`; what holds whenever a step returns, by `check.rs`.
+//! A phase with nothing to wait for is passed over, as `Sending` no groups, and any phase may
+//! go to `Failed`. Each event in each phase is in [`advance`], [`run`] and [`answer_phase`], and
+//! is tried by `tests/events.rs`; what holds whenever a step returns is checked by `check.rs`.
 
 use core::ops::Range;
 
@@ -80,7 +81,7 @@ pub(crate) enum Answer {
 
 /// An answer where a phase waits for none: [`Reducer::op`] is then one no host has seen.
 const UNASKED: Error = Error::Internal("an answer to an operation no phase asked for");
-/// A step returned between two rows, though [`Phase`] says none does.
+/// A step returned between two rows: [`receiving`] and [`rebuilding`] return only with a wait.
 const NOT_WAITING: Error = Error::Internal("a phase stopped with nothing to wait for");
 /// A frame came after an output frame carried the passed rows of them all.
 const SENT_EARLY: Error = Error::Internal("a frame was sent before the streams ended");
@@ -309,8 +310,12 @@ fn receiving(
             }
             (Room::Spill(widen), &At::Applying(frame)) => {
                 let intake = from.intake;
-                let then = Then::Receive { frame, intake };
-                return start_spill(c, parts, then, widen).map(Some);
+                let then = Then::Receive {
+                    frame,
+                    intake,
+                    widen,
+                };
+                return start_spill(c, parts, then).map(Some);
             }
             (Room::Grow(_) | Room::Spill(_), At::Between | At::Growing(..)) => {
                 return Err(Error::Internal("room asked for with no row to take it"))
@@ -344,7 +349,7 @@ fn rebuilding(
                 return Ok(None);
             }
             Room::Spill(widen) => {
-                return start_spill(c, parts, Then::Rebuild(*of), widen).map(Some)
+                return start_spill(c, parts, Then::Rebuild { of: *of, widen }).map(Some)
             }
         }
         let (table, ws, meter) = (&mut c.resident.table, &mut c.ws, &mut c.meter);
@@ -374,19 +379,13 @@ fn end_fill(c: &mut Common, source: Source, parts: Parts, folds: Folds) -> Resul
         }
         Parts::Unwritten(_) => output(c),
         Parts::Written(target) if c.resident.table.is_empty() => Ok(split(c, target, folds)),
-        Parts::Written(_) => start_spill(c, parts, Then::Finish(folds), None),
+        Parts::Written(_) => start_spill(c, parts, Then::Finish(folds)),
     }
 }
 
-/// Spill the resident groups to `parts`, for the column `widen` when one is too narrow, then go
-/// on as `then`.
-fn start_spill(
-    c: &mut Common,
-    parts: Parts,
-    then: Then,
-    widen: Option<crate::columns::Widen>,
-) -> Result<Phase, Error> {
-    let mut spill = spill::start(c, parts, widen)?;
+/// Spill the resident groups to `parts`, then go on as `then`.
+fn start_spill(c: &mut Common, parts: Parts, then: Then) -> Result<Phase, Error> {
+    let mut spill = spill::start(c, parts)?;
     match spill::spill(c, &mut spill)? {
         Some(wait) => Ok(Phase::Spilling { spill, then, wait }),
         None => sealed(c, &spill, &then),
@@ -401,23 +400,27 @@ fn sealed(c: &mut Common, spill: &Spill, then: &Then) -> Result<Phase, Error> {
     if let Then::Receive { .. } = then {
         give_back(&c.setup, &mut c.resident, &mut c.spills.blocks)?;
     }
-    if let Some(w) = spill.widen {
+    if let Some(w) = then.widen() {
         refit(&c.setup, &mut c.resident, &mut c.meter, w)?;
     }
     let (table, target) = (&mut c.resident.table, spill.target);
     let parts = Parts::Written(target);
     match *then {
-        Then::Receive { frame, intake } => {
+        Then::Receive { frame, intake, .. } => {
             let (at, intake) = (At::Applying(frame), bypass::next(intake, bypass::RECEIVING));
             table.set_find(intake.find());
             let from = Receiving { at, intake };
             Ok(Phase::Receiving { from, parts })
         }
-        Then::Rebuild(of) => Ok(Phase::Rebuilding {
+        Then::Rebuild { of, .. } => Ok(Phase::Rebuilding {
             of,
             parts,
             wait: None,
         }),
+        Then::Refold { .. } => {
+            table.set_find(Find::ByKey);
+            Ok(split(c, target, Folds::WHOLE))
+        }
         Then::Finish(folds) => {
             table.set_find(Find::ByKey);
             Ok(split(c, target, folds))
@@ -463,7 +466,7 @@ fn fold(
                 })
             }
             Room::Spill(widen) => {
-                return start_spill(c, Parts::Unwritten(split), Then::Finish(folds), widen)
+                return start_spill(c, Parts::Unwritten(split), Then::Refold { widen })
             }
         }
         room = match spill::fold(c, folds)? {

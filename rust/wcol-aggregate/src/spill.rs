@@ -62,7 +62,6 @@
 //! a block) fails the job before any of its groups is used.
 
 use crate::agg::{self, Agg};
-use crate::columns::Widen;
 use crate::key;
 use crate::pack::MAX_FIXED;
 use crate::run::{self, Segment, Shape};
@@ -304,7 +303,7 @@ pub(crate) fn receiving(s: &Schema) -> Split {
 
 /// Start a spill of the resident groups, creating the partitions it writes when it is its
 /// source's first, for the column `widen` when one is too narrow.
-pub(crate) fn start(r: &mut Common, parts: Parts, widen: Option<Widen>) -> Result<Spill, Error> {
+pub(crate) fn start(r: &mut Common, parts: Parts) -> Result<Spill, Error> {
     // The first spill allocates the spill block, the LZ4 buffers and the list of partitions:
     // a reducer that never spills never holds them.
     if r.ws.spill.is_empty() {
@@ -334,7 +333,6 @@ pub(crate) fn start(r: &mut Common, parts: Parts, widen: Option<Widen>) -> Resul
         run: new_run(&mut r.spills),
         written: 0,
         target,
-        widen,
     })
 }
 
@@ -471,8 +469,6 @@ pub(crate) fn spill(r: &mut Common, spill: &mut Spill) -> Result<Option<SpillWai
 
 /// Put the next block of resident groups, by partition, each partition's first block after its
 /// segment's header, in the spill buffer: its bytes, and its groups.
-// Out of the step machine, as [`run::next`] is.
-#[inline(never)]
 fn put_block(r: &mut Common, spill: &Spill) -> Result<(usize, usize), Error> {
     let (s, table) = (&r.setup.config.schema, &r.resident.table);
     let (spills, ws) = (&mut r.spills, &mut r.ws);
@@ -679,11 +675,12 @@ pub(crate) fn check_parts(spills: &Spills, parts: Parts) {
     }
 }
 
-/// Each partition's segments are in runs begun, and add up to no less than its newest; the kept
-/// blocks add up to what is counted, within what was granted for them.
+/// The segments of each partition a step may have changed, the last two spills' at most, are in
+/// runs begun, and add up to no less than its newest; the kept blocks add up to what is counted,
+/// within what was granted for them.
 #[cfg(debug_assertions)]
 pub(crate) fn check(spills: &Spills) {
-    for p in &spills.partitions {
+    for p in spills.partitions.iter().rev().take(2 * FAN) {
         assert_eq!(p.newest.is_some(), p.bytes > 0, "bytes of no segment");
         if let Some(s) = p.newest {
             assert!(

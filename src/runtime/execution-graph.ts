@@ -26,7 +26,7 @@ export function takesEdges(kind: TaskKind): boolean {
 
 /** By wire byte (Rust `EdgeTransport`). The native host's `Thread` follows them: no Worker runs it. */
 export const EDGE_TRANSPORTS = ["in_process", "do_rpc_wcs", "colocated"] as const;
-export type EdgeTransport = (typeof EDGE_TRANSPORTS)[number];
+type EdgeTransport = (typeof EDGE_TRANSPORTS)[number];
 
 /** Task wire: a task without run-time work carries this group. */
 const NO_WORK_GROUP = 0xffff_ffff;
@@ -63,7 +63,7 @@ export type ExecutionEdge = {
  * JSON itself (Rust `write_json_at_root`).
  */
 export const ROOT_OUTPUTS = ["rows", "parquet", "json"] as const;
-export type RootOutputKind = (typeof ROOT_OUTPUTS)[number];
+type RootOutputKind = (typeof ROOT_OUTPUTS)[number];
 
 /**
  * By wire byte (Rust `OutputLayout`). `hive`: files split by `partitionBy` values, framed by the
@@ -72,13 +72,13 @@ export type RootOutputKind = (typeof ROOT_OUTPUTS)[number];
 export const OUTPUT_LAYOUTS = ["single_file", "partitioned", "hive"] as const;
 export type OutputLayout = (typeof OUTPUT_LAYOUTS)[number];
 
-export type OutputDestination = {
+type OutputDestination = {
   readonly bucket: string;
   readonly prefix: string;
 };
 
 /** Where and how a Parquet job writes its files. */
-export type OutputPlan = {
+type OutputPlan = {
   readonly destination: OutputDestination;
   readonly layout: OutputLayout;
 };
@@ -86,7 +86,7 @@ export type OutputPlan = {
 /** By wire byte (Rust `OutputFinalizer`). */
 export const OUTPUT_FINALIZERS = ["none", "concat_parquet"] as const;
 
-export type OutputFinalizer =
+type OutputFinalizer =
   | { readonly kind: "none" }
   | { readonly kind: "concat_parquet"; readonly partitionOrder: readonly number[] };
 

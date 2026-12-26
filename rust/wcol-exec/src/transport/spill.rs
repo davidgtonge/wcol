@@ -270,22 +270,16 @@ pub fn decode_run_put_open(payload: &[u8]) -> WcolResult<RunPutPlan> {
     let object_key = std::str::from_utf8(key)
         .map_err(|_| "run put key not utf-8")?
         .to_string();
-    let mut trailer = || {
-        Some((
-            u32::from_le_bytes(take(&mut cur)?),
-            take::<1>(&mut cur)? != [0],
-            u64::from_le_bytes(take(&mut cur)?),
-            u64::from_le_bytes(take(&mut cur)?),
-        ))
+    let plan = || {
+        Some(RunPutPlan {
+            object_key,
+            part: u32::from_le_bytes(take(&mut cur)?),
+            last: take(&mut cur)? != [0],
+            byte_length: u64::from_le_bytes(take(&mut cur)?),
+            record_count: u64::from_le_bytes(take(&mut cur)?),
+        })
     };
-    let (part, last, byte_length, record_count) = trailer().ok_or("run put trailer truncated")?;
-    Ok(RunPutPlan {
-        object_key,
-        part,
-        last,
-        byte_length,
-        record_count,
-    })
+    Ok(plan().ok_or("run put trailer truncated")?)
 }
 
 pub fn encode_run_put_open(plan: &RunPutPlan) -> WcolResult<Vec<u8>> {
@@ -314,20 +308,15 @@ pub fn decode_run_read_open(payload: &[u8]) -> WcolResult<RunReadPlan> {
     let object_key = std::str::from_utf8(key)
         .map_err(|_| "run read key not utf-8")?
         .to_string();
-    let mut trailer = || {
-        Some((
-            u64::from_le_bytes(take(&mut cur)?),
-            u64::from_le_bytes(take(&mut cur)?),
-            u32::from_le_bytes(take(&mut cur)?),
-        ))
+    let plan = || {
+        Some(RunReadPlan {
+            object_key,
+            until: u64::from_le_bytes(take(&mut cur)?),
+            offset: u64::from_le_bytes(take(&mut cur)?),
+            length: u32::from_le_bytes(take(&mut cur)?),
+        })
     };
-    let (until, offset, length) = trailer().ok_or("run read trailer truncated")?;
-    Ok(RunReadPlan {
-        object_key,
-        until,
-        offset,
-        length,
-    })
+    Ok(plan().ok_or("run read trailer truncated")?)
 }
 
 pub fn encode_run_read_open(plan: &RunReadPlan) -> WcolResult<Vec<u8>> {

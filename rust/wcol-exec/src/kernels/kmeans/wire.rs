@@ -75,14 +75,13 @@ pub fn decode_kmeans_normalization(
     bytes: &[u8],
     dimensions: usize,
 ) -> WcolResult<(Vec<f64>, Vec<f64>)> {
-    let sized = bytes.len() == 8 + dimensions * 16;
-    let body = bytes.strip_prefix(b"WKN1").and_then(|mut body| {
-        let stated = u32::from_le_bytes(take(&mut body)?) as usize;
-        (sized && stated == dimensions).then_some(body)
-    });
-    let Some(body) = body else {
-        return Err("invalid iterative normalization wire".into());
-    };
+    let invalid = "invalid iterative normalization wire";
+    let mut body = (bytes.strip_prefix(b"WKN1"))
+        .filter(|_| bytes.len() == 8 + dimensions * 16)
+        .ok_or(invalid)?;
+    if u32::from_le_bytes(take(&mut body).ok_or(invalid)?) as usize != dimensions {
+        return Err(invalid.into());
+    }
     let values = floats(body);
     let (means, scales) = values.split_at(dimensions);
     if values.iter().any(|value| !value.is_finite()) || scales.iter().any(|value| *value < 0.0) {

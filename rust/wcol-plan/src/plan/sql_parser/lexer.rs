@@ -121,6 +121,19 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// An error at `at` that DuckDB's parser gives too, if DuckDB reads the first `read` bytes as
+    /// this lexer does. It may not after a backslash, which escapes a quote in its `E'...'`
+    /// literals, or after a `/*`, as its comments nest and these do not: what stops this lexer may
+    /// then be inside a literal or a comment of DuckDB's, so the text stays unsupported.
+    pub(super) fn not_sql(&self, msg: &'static str, at: usize, read: usize) -> ParseError {
+        let read = &self.s[..read];
+        let kind = match read.contains('\\') || read.contains("/*") {
+            true => ParseErrorKind::Unsupported,
+            false => ParseErrorKind::Invalid,
+        };
+        ParseError { kind, msg, at }
+    }
+
     /// Skips whitespace, `-- ...` to the end of its line, and `/* ... */`.
     pub(super) fn skip_ws(&mut self) -> PResult<()> {
         loop {
@@ -131,10 +144,9 @@ impl<'a> Lexer<'a> {
                     self.i = line.map_or(self.len, |at| self.i + at);
                 }
                 (Some(b'/'), Some(b'*')) => {
-                    let close = self.s[self.i + 2..].find("*/").ok_or(ParseError {
-                        msg: "unterminated comment",
-                        at: self.i,
-                    })?;
+                    let close = self.s[self.i + 2..]
+                        .find("*/")
+                        .ok_or_else(|| self.not_sql("unterminated comment", self.i, self.i))?;
                     self.i += 2 + close + 2;
                 }
                 _ => return Ok(()),
@@ -220,10 +232,9 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 if !closed {
-                    return Err(ParseError {
-                        msg: "unterminated string literal",
-                        at: start,
-                    });
+                    // To the text's end: a backslash in the literal may be DuckDB's escape of
+                    // the quote this lexer pairs with the next, and so end it there.
+                    return Err(self.not_sql("unterminated string literal", start, self.len));
                 }
                 TokKind::Str
             }
@@ -282,12 +293,13 @@ impl<'a> Lexer<'a> {
                     TokKind::Int
                 }
             }
-            _ => {
-                return Err(ParseError {
-                    msg: "unexpected character",
-                    at: start,
-                });
+            // No SQL has a backslash outside a literal, or these control characters. The rest may
+            // be DuckDB's: an operator, a parameter, a list or a struct, a letter past ASCII,
+            // white space (a form feed), or the end of what it reads (a NUL).
+            b'\\' | 0x01..=0x08 | 0x0E..=0x1F | 0x7F => {
+                return Err(self.not_sql("unexpected character", start, start));
             }
+            _ => return Err(ParseError::unsupported("unexpected character", start)),
         };
 
         let lex = &self.s[start..self.i];
@@ -307,17 +319,17 @@ impl<'a> Lexer<'a> {
     /// `"name"`, from just past its opening quote: an identifier, never a keyword, whose name
     /// is between the quotes. Names borrow the SQL text, so one with a `""` in it is refused.
     fn quoted_ident(&mut self, start: usize) -> PResult<Tok<'a>> {
-        let error = |msg| ParseError { msg, at: start };
         let close = self.s[self.i..]
             .find('"')
-            .ok_or(error("unterminated quoted identifier"))?;
+            .ok_or_else(|| self.not_sql("unterminated quoted identifier", start, start))?;
         let name = &self.s[self.i..self.i + close];
         self.i += close + 1;
         if self.peek_byte() == Some(b'"') {
-            return Err(error("quotes inside quoted identifiers are not supported"));
+            let msg = "quotes inside quoted identifiers are not supported";
+            return Err(ParseError::unsupported(msg, start));
         }
         if name.is_empty() {
-            return Err(error("empty quoted identifier"));
+            return Err(self.not_sql("empty quoted identifier", start, start));
         }
         Ok(Tok {
             kind: TokKind::Ident,

@@ -420,7 +420,7 @@ fn next_graph<'s>(
     if let (Some(Sink::Rows { .. }), Some(_)) = (late, top_counts(&planned.0)) {
         let read = derive()?;
         let fewest_rows = config.fingerprint_rows;
-        let query = fingerprint_query(&planned, &read.catalog, &read.metadata, fewest_rows)
+        let query = fingerprint_query(&planned, &read.catalog, &read.metadata, fewest_rows)?
             .filter(|_| has_row_ids(&read));
         return match (query, steps) {
             (None, []) => Ok(whole(read, planned)),

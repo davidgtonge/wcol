@@ -607,6 +607,28 @@ fn every_combiner_sends_a_group_to_the_same_partition() {
     );
 }
 
+/// A caller's mistake in a batch is an error, never a panic: ids for fewer keys than it
+/// gives, or key offsets that go backwards.
+#[test]
+fn a_batch_with_too_few_ids_or_offsets_out_of_order_is_refused() {
+    let input = rows(5, 10, 10);
+    let mut c = Combiner::new(config(16, 2)).unwrap();
+    let stored = input.stored(c.config.schema.packing());
+    let batch = stored.batch(0..10);
+    assert_eq!(
+        c.group_ids(batch.key_offsets, batch.keys, batch.hashes, &mut [0; 9]),
+        Err(CombineError::Internal("an id for each key"))
+    );
+    let mut backwards = batch.key_offsets.to_vec();
+    backwards.swap(3, 4);
+    assert_eq!(
+        c.group_ids(&backwards, batch.keys, batch.hashes, &mut [0; 10]),
+        Err(CombineError::Internal("key offsets out of order"))
+    );
+    assert!(c.is_empty());
+    assert_eq!(add(&mut c, &input, 0..10), Ok(10));
+}
+
 #[test]
 fn rows_cannot_be_added_while_a_flush_is_being_sent() {
     let input = rows(5, 10, 10);

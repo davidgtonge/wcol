@@ -7,7 +7,7 @@
 //!   the add-on returned;
 //! - a query's thread has ended before its environment has ([`leave`]).
 
-#![allow(unsafe_code)]
+#![expect(unsafe_code, reason = "Node-API is a C interface")]
 
 use std::any::{type_name, Any};
 use std::cell::Cell;

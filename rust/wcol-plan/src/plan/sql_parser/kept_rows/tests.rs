@@ -2,7 +2,7 @@ use super::super::{parse_query, unnest, walk::nested_mut, Expr, PlanError, Writt
 
 fn rewritten(sql: &str) -> Result<Written<'_>, PlanError> {
     let query = parse_query(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-    unnest(query, Box::leak(Box::default()))
+    unnest(query, &[], Box::leak(Box::default()))
 }
 
 /// A QUALIFY is the WHERE of a query that reads its rows, each window, aggregate and column it

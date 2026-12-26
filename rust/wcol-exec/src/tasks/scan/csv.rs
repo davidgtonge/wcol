@@ -22,7 +22,6 @@ use super::claims::{more, Claims, More};
 use super::program::csv::{batch_bytes, CsvInput, Dialect, Split, ROW_BYTES, WINDOW_BYTES};
 use super::program::ScanProgram;
 use super::source::{Lent, Next};
-use crate::program::types::CLAIM_TICKETS;
 use lines::{find_rows, Malformed, Spans, QUOTE};
 use values::{Kind, Mistyped, Values};
 
@@ -362,17 +361,6 @@ impl CsvScan {
             }
         }
         Ok(())
-    }
-
-    pub fn cancel_read(&mut self, ticket: u32) -> WcolResult<()> {
-        match (&mut self.claims, CLAIM_TICKETS.contains(&ticket)) {
-            (Some(claims), true) => claims.cancel(ticket),
-            // As a Parquet scan classes a read its host failed ([`super::source`]).
-            _ => Err(WcolError::new(
-                ErrorClass::Retryable,
-                "the host gave up on a read",
-            )),
-        }
     }
 
     fn window(&mut self, ticket: u32) -> WcolResult<&mut Window> {

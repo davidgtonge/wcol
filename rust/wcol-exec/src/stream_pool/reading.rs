@@ -7,8 +7,9 @@ use super::driver::{step_until, Driver};
 use super::write::write_port;
 use super::StreamPoolSession;
 use crate::program::types::CLAIM_TICKETS;
+use crate::tasks::output::Written;
 use crate::tasks::page_copy::PageCopy;
-use crate::tasks::scan::task::{Action as TaskAction, ScanTask, Written};
+use crate::tasks::scan::task::{Action as TaskAction, ScanTask};
 use crate::transport::ports::{OutPort, Ports};
 
 /// A task that reads from the host and writes to its output ports, stepped by

@@ -44,10 +44,13 @@ fn presence_goes_on_from_one_batch_to_the_next() {
         values: wcol_data::IntValues::I64(&[0, 1, 2, 3, 4, 5, 6]),
         nulls: &[1, 0, 1, 1, 0, 1, 1],
     };
-    held.extend(&schema, &batch, &[0, 1, 2, 3, 4]).unwrap();
-    held.extend(&schema, &batch, &[5, 1, 6, 0, 4]).unwrap();
-    assert_eq!(held.present, [0b1010_1101, 0b01]);
-    assert!(matches!(held.values, Values::I64(values) if values == [0, 2, 3, 5, 6, 0]));
+    held.extend(&schema, &batch, Selected::of(None, 7).first(5))
+        .unwrap();
+    // Rows 0, 1, 4, 5 and 6.
+    held.extend(&schema, &batch, Selected::of(Some(&[0b111_0011]), 7))
+        .unwrap();
+    assert_eq!(held.present, [0b0010_1101, 0b11]);
+    assert!(matches!(held.values, Values::I64(values) if values == [0, 2, 3, 0, 5, 6]));
 }
 
 /// The footer says what a DATE and a TIMESTAMP of each of Parquet's units mean, and the
@@ -317,4 +320,275 @@ fn opening_a_sink_reserves_no_row_group() {
             _ => panic!("the columns are text and INT64"),
         }
     }
+}
+
+/// A page is encoded once, into room for the most it can take, so its worst cases fit: text
+/// that Snappy cannot shrink, which it stores longer than it was by a tag for every 60 bytes
+/// (room for the text alone is too little), and dictionary ids none of which repeats the one
+/// before, which pack at their full width.
+#[test]
+fn pages_at_their_largest_fit_the_room_made_for_them() {
+    // A generator of bytes with no repeats for Snappy to find.
+    let mut state = 1u64;
+    let mut random = move || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (state >> 33) as u32
+    };
+    const TEXTS: usize = 40;
+    const IDS: usize = 60_000;
+    let text: Vec<u8> = (0..TEXTS * 20_000).map(|_| random() as u8).collect();
+    let ends = (0..=TEXTS).map(|row| (row * 20_000) as u32).collect();
+    let mut texts = OwnedWcolBatch::empty();
+    texts.push_utf8_column(0, ends, text.clone(), vec![1; TEXTS]);
+    texts.set_row_count(TEXTS).unwrap();
+    let entries: Vec<String> = (0..IDS).map(|entry| format!("{entry:x}")).collect();
+    let dictionary = wcol_data::DictionaryValues {
+        scope: 0,
+        column: 0,
+        entries: DictEntries::byte_arrays(&entries),
+    };
+    let ids = (0..IDS).map(|_| random() % IDS as u32).collect();
+    let present = (0..IDS).map(|row| (row % 3 != 0).into()).collect();
+    let mut coded = OwnedWcolBatch::empty();
+    coded.push_dict_id_column(0, ids, present, dictionary);
+    coded.set_row_count(IDS).unwrap();
+    for codec in [Codec::Uncompressed, Codec::Snappy] {
+        let config = ParquetEncodeConfig {
+            codec,
+            ..ParquetEncodeConfig::FULL_FILE
+        };
+        for (batch, optional) in [(&texts, false), (&coded, true)] {
+            let schema = vec![column("s", optional, PhysicalType::ByteArray)];
+            let mut sink = ParquetEncode::open_typed(schema, config).unwrap();
+            sink.push_rows(batch).unwrap();
+            sink.finish_file().unwrap();
+            let mut file = Vec::new();
+            sink.take_output(&mut file);
+            let plan = crate::plan_footer(footer_of(&file), file.len() as u64).unwrap();
+            assert_eq!(plan.chunks.len(), 1);
+            let stored = plan.chunks[0].pages.len as usize;
+            // Neither shrinks: the text is stored whole, and the ids at their 16 bits.
+            let least = if optional {
+                IDS * 2 / 3 * 2
+            } else {
+                text.len()
+            };
+            assert!(stored > least, "{stored} bytes of {least}");
+        }
+    }
+}
+
+/// A file ends once: ending it again writes nothing, and rows given after its footer, which
+/// would follow it in the file, are an error, the fault of whoever holds the sink.
+#[test]
+fn a_file_that_has_its_footer_takes_no_more_rows() {
+    let schema = vec![column("n", false, PhysicalType::Int64)];
+    let mut sink = ParquetEncode::open_typed(schema, ParquetEncodeConfig::default()).unwrap();
+    sink.push_rows(&ints(&[1], &[1])).unwrap();
+    sink.finish_file().unwrap();
+    let mut file = Vec::new();
+    sink.take_output(&mut file);
+    sink.finish_file().unwrap();
+    assert!(sink.take_pieces().is_empty());
+    let error = sink.push_rows(&ints(&[2], &[1])).unwrap_err();
+    assert_eq!(
+        (error.class(), error.as_str()),
+        (ErrorClass::Bug, "rows after the parquet file's footer")
+    );
+    assert!(sink.take_pieces().is_empty());
+}
+
+/// A deterministic generator for [`golden_batches`].
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = (self.0.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    /// Whether each of `rows` rows has a value: all but `nulls` in 10.
+    fn present(&mut self, rows: usize, nulls: u64) -> Vec<u8> {
+        (0..rows)
+            .map(|_| (self.below(10) >= nulls).into())
+            .collect()
+    }
+
+    /// A column of byte arrays of the lengths `len` gives, half of bytes that repeat.
+    fn texts(
+        &mut self,
+        rows: usize,
+        mut len: impl FnMut(&mut Self) -> usize,
+    ) -> (Vec<u32>, Vec<u8>) {
+        let (mut ends, mut bytes) = (vec![0], Vec::new());
+        for _ in 0..rows {
+            let (len, random) = (len(self), self.below(2) == 0);
+            bytes.extend((0..len).map(|at| match random {
+                true => self.next() as u8,
+                false => b'a' + (at % 5) as u8,
+            }));
+            ends.push(bytes.len() as u32);
+        }
+        (ends, bytes)
+    }
+}
+
+/// The columns of [`golden_batches`]: every physical type the writer takes.
+fn golden_schema() -> Vec<ParquetSinkColumn> {
+    use PhysicalType::{Boolean, ByteArray, Double, FixedLenByteArray, Float};
+    vec![
+        column("a", false, Int64),
+        column("b", true, Int64),
+        column("c", true, Int32),
+        column("d", true, Double),
+        column("e", false, Boolean),
+        column("f", true, Float),
+        column("g", true, ByteArray),
+        column("h", false, ByteArray),
+        column("i", true, ByteArray),
+        ParquetSinkColumn {
+            type_length: 4,
+            ..column("j", true, FixedLenByteArray)
+        },
+    ]
+}
+
+/// Sixteen batches of up to 1,500 rows: one of none, one of 30 KB texts, text short and
+/// long, ids of a dictionary that changes every fifth batch, and selections of every row,
+/// nine rows in ten, and one in 40.
+fn golden_batches(seed: u64) -> Vec<OwnedWcolBatch> {
+    let mut rng = Lcg(seed);
+    let words: Vec<String> = (0..300)
+        .map(|word| format!("entry-{}", word * 7919 % 1000))
+        .collect();
+    let dictionaries = [
+        DictEntries::byte_arrays(&words),
+        DictEntries::byte_arrays(&words[..17]),
+    ];
+    let batch = |at: usize| {
+        let rng = &mut rng;
+        let rows = match at {
+            3 => 0,
+            5 => 20,
+            _ => rng.below(1500) as usize,
+        };
+        let mut batch = OwnedWcolBatch::empty();
+        let ints = |rng: &mut Lcg, most| (0..rows).map(|_| rng.below(most) as i64).collect();
+        batch.push_i64_column(0, ints(rng, 1 << 62), vec![1; rows]);
+        batch.push_i64_column(1, ints(rng, 50), rng.present(rows, 3));
+        batch.push_i64_column(2, ints(rng, 1 << 20), rng.present(rows, 1));
+        let floats =
+            |rng: &mut Lcg, by| (0..rows).map(|_| rng.below(1 << 30) as f64 / by).collect();
+        batch.push_f64_column(3, floats(rng, 7.0), rng.present(rows, 5));
+        batch.push_i64_column(4, ints(rng, 2), vec![1; rows]);
+        batch.push_f64_column(5, floats(rng, 4.0), rng.present(rows, 2));
+        let len = |rng: &mut Lcg| match (at, rng.below(40)) {
+            (5, _) => 30_000,
+            (_, 0) => 0,
+            (_, 1) => 2000,
+            (_, short) => short as usize * 3,
+        };
+        let (ends, bytes) = rng.texts(rows, len);
+        batch.push_utf8_column(6, ends, bytes, rng.present(rows, 2));
+        let (ends, bytes) = rng.texts(rows, len);
+        batch.push_utf8_column(7, ends, bytes, vec![1; rows]);
+        let which = usize::from(at % 5 == 4);
+        let dictionary = wcol_data::DictionaryValues {
+            scope: 0,
+            column: 8,
+            entries: dictionaries[which].clone(),
+        };
+        let ids = (0..rows)
+            .map(|_| rng.below([300, 17][which]) as u32)
+            .collect();
+        batch.push_dict_id_column(8, ids, rng.present(rows, 2), dictionary);
+        let (ends, bytes) = rng.texts(rows, |_| 4);
+        batch.push_utf8_column(9, ends, bytes, rng.present(rows, 4));
+        batch.set_row_count(rows).unwrap();
+        let keeps = [1, 10, 40][at % 3];
+        if rows > 0 && keeps > 1 {
+            let mut mask = wcol_data::SelectionMask::with_rows(rows);
+            for row in 0..rows {
+                let kept = rng.below(keeps) != 0;
+                mask.set_selected(row, kept == (keeps == 10));
+            }
+            batch.set_selection_mask(mask);
+        }
+        batch
+    };
+    (0..16).map(batch).collect()
+}
+
+/// The length and XXH3 of the file each configuration writes from [`golden_batches`], as
+/// the writer gave them before it walked selections, shared an encoder and sized its pages'
+/// room (PR 469): a change that is to write the same file leaves them as they are, and one
+/// that is not says so by changing them.
+const GOLDEN: [(usize, u64); 24] = [
+    (1_703_853, 0x4a1d4f605a00cdc9),
+    (1_701_921, 0x32a4b87212d2c5b5),
+    (1_702_501, 0x12f0e20385bf1cea),
+    (1_702_101, 0x58c3aa497610e77c),
+    (1_512_344, 0x7da1adeb8d10ba12),
+    (1_506_643, 0x57d2ab33079728e1),
+    (1_429_370, 0x6f986110f40012f1),
+    (1_378_842, 0x57a6dd85a729f027),
+    (1_573_578, 0xbb1241cef1e5c073),
+    (1_557_647, 0xf34f2023def4bf94),
+    (1_505_966, 0x90576a4011a05135),
+    (1_504_851, 0xb4428a4b8e5e4878),
+    (1_256_004, 0x18f7caa9e1613297),
+    (1_254_002, 0x5093d18a4cc61c94),
+    (1_254_690, 0x0f45f0062a694edf),
+    (1_254_241, 0x50249949ba6eae13),
+    (901_036, 0x498ecb0bd10791c3),
+    (895_635, 0xcaacccea4e2fa994),
+    (886_779, 0x09b6853d58f17858),
+    (880_764, 0x793ed826a6e83aad),
+    (925_043, 0xfbf1ec82230e7b6d),
+    (913_941, 0x8919f18222c24967),
+    (905_698, 0xde54bc1075092964),
+    (902_997, 0x4fbc0a68b75b6810),
+];
+
+#[test]
+fn the_files_written_are_the_same_byte_for_byte() {
+    let mut written = Vec::new();
+    for codec in [Codec::Uncompressed, Codec::Snappy] {
+        for max_row_group_rows in [7, 1000, 65_536] {
+            for (row_group_bytes, held_bytes) in [
+                (0, 1 << 10),
+                (0, 16 << 20),
+                (1 << 20, 1 << 10),
+                (1 << 20, 16 << 20),
+            ] {
+                let config = ParquetEncodeConfig {
+                    max_row_group_rows,
+                    max_row_groups: 1 << 20,
+                    codec,
+                    held_bytes,
+                    row_group_bytes,
+                };
+                let mut sink = ParquetEncode::open_typed(golden_schema(), config).unwrap();
+                let mut file = Vec::new();
+                for (at, batch) in golden_batches(max_row_group_rows as u64).iter().enumerate() {
+                    sink.push_rows(batch).unwrap();
+                    // A partitioned sink's flush, and output taken as the file goes.
+                    if at % 4 == 1 {
+                        sink.write_held_rows().unwrap();
+                    }
+                    if at % 3 == 0 {
+                        sink.take_output(&mut file);
+                    }
+                }
+                sink.finish_file().unwrap();
+                sink.take_output(&mut file);
+                written.push((file.len(), xxhash_rust::xxh3::xxh3_64(&file)));
+            }
+        }
+    }
+    assert_eq!(written, GOLDEN, "{written:#x?}");
 }

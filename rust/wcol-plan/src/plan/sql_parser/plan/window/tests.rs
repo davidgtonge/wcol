@@ -24,7 +24,7 @@ fn columns() -> Vec<Column<'static>> {
 }
 
 fn plan(sql: &str) -> Result<(WcolLogicalPlan, Vec<OutputItem>), PlanError> {
-    let query = unnest(parse_query(sql).unwrap(), Box::leak(Box::default()))?;
+    let query = unnest(parse_query(sql).unwrap(), &[], Box::leak(Box::default()))?;
     plan_query(&query, &columns())
 }
 

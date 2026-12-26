@@ -42,8 +42,9 @@ export async function runParquetShardTaskOnNode(options: {
   params: RunParquetShardParams;
   background: RunProgramOptions["background"];
   onActivity?: () => void;
+  signal?: AbortSignal;
 }): Promise<{ objects: ExportObject[] }> {
-  const { env, params, background, onActivity } = options;
+  const { env, params, background, onActivity, signal } = options;
   const bucket = outputBucketFor(env, params.outputBucket);
   const sink = exportSink(params.layout, (key) => r2BindingSession(bucket, key), params.objectKey);
   let written = 0;
@@ -59,6 +60,7 @@ export async function runParquetShardTaskOnNode(options: {
       chunks: () => written,
       background,
       onActivity,
+      signal,
       poolLayout: { inputs: 0, outputs: 1 },
     });
     return { objects: await sink.finish() };

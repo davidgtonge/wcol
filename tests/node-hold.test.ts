@@ -1,0 +1,166 @@
+/**
+ * Who holds a node (`NodeHold`), at the moments a task's own awaits leave room for the attempt
+ * to be stopped: an abort, or a purge of the node's storage. The programs are the planner's and
+ * run in the node's Wasm; storage and the bucket are in memory.
+ */
+import { strict as assert } from "node:assert";
+import { readFile } from "node:fs/promises";
+import { describe, it } from "node:test";
+import { WcolNode } from "../cloudflare/src/node/node.ts";
+import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
+import { deferred } from "../src/runtime/concurrency.ts";
+import { instantiateCoordinatorWasm, instantiateNodeWasm } from "../src/runtime/host/wasm-node.ts";
+import { installNodeWasm } from "../cloudflare/src/wasm.ts";
+import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
+
+const attempt = { jobId: "job", executionAttempt: 1 };
+const source = { bucket: "output", key: "t.parquet", etag: null };
+
+/** A node over a bucket that holds the table `t`. `io.onSetAlarm` and `io.onRead` run inside its awaits. */
+async function nodeOverTable() {
+  const file = new Uint8Array(await readFile(new URL("./fixtures/duckdb_nulls.parquet", import.meta.url)));
+  const bucket = createMemoryR2SpillBucket();
+  await bucket.put(source.key, file);
+  const io = { onSetAlarm: async (): Promise<void> => undefined, onRead: async (): Promise<void> => undefined, onWrite: async (): Promise<void> => undefined, reads: 0 };
+  const put = bucket.put.bind(bucket);
+  bucket.put = async (...args: Parameters<typeof put>) => {
+    await io.onWrite();
+    return put(...args);
+  };
+  const get = bucket.get.bind(bucket);
+  bucket.get = async (...args: Parameters<typeof get>) => {
+    io.reads += 1;
+    await io.onRead();
+    return get(...args);
+  };
+  const storage = {
+    setAlarm: () => io.onSetAlarm(),
+    deleteAlarm: async () => undefined,
+    getAlarm: async () => null,
+    deleteAll: async () => undefined,
+    sql: { exec: () => [] },
+  };
+  const node = new WcolNode({ id: "node", storage, waitUntil: () => undefined } as unknown as DurableObjectState, { OUTPUT: bucket } as never);
+  const footer = await readParquetFooter(async (offset, length) => file.slice(offset, offset + length), file.byteLength);
+  const plan = (request: object) =>
+    planJob(coordinator, {
+      body: JSON.stringify({ sources: { t: { key: "http://example.invalid/t.parquet" } }, ...request }),
+      footers: [{ fileSize: file.byteLength, footer }],
+      maxNodes: 1,
+    });
+  return { node, bucket, io, plan };
+}
+
+/** The Wasm instances the nodes here have made. */
+let instances = 0;
+installNodeWasm(() => {
+  instances += 1;
+  return instantiateNodeWasm();
+});
+const coordinator = await instantiateCoordinatorWasm();
+
+/** The one task of `planned`, as the coordinator sends it to a node. */
+function onlyTask(planned: ReturnType<typeof planJob>) {
+  if (planned.graph.kind !== "graph" || planned.graph.tasks.length !== 1) throw new Error("the request did not plan one task");
+  const [task] = planned.graph.tasks;
+  if (!task) throw new Error("the graph has no task");
+  return { ...attempt, step: undefined, deployId: "", heartbeatMs: 60_000, taskId: task.id, slot: 0, program: task.program, sources: [source] };
+}
+
+const model = "CREATE MODEL m OPTIONS (model_type='kmeans', num_clusters=2) AS SELECT d, p FROM t WHERE d > 0";
+const residentLoad = (held: Awaited<ReturnType<typeof nodeOverTable>>) => ({ ...onlyTask(held.plan({ sql: model })), sessionId: "session", startIteration: 1 });
+const shard = (held: Awaited<ReturnType<typeof nodeOverTable>>) => ({
+  ...onlyTask(held.plan({ sql: "SELECT d, p FROM t", output: { format: "parquet", bucket: "output", prefix: "out/" } })),
+  objectKey: "out/part-0.parquet",
+  outputBucket: "output",
+  layout: "partitioned" as const,
+});
+
+/** `call` once, inside the node's next await of `what`. */
+function during(io: Awaited<ReturnType<typeof nodeOverTable>>["io"], what: "onSetAlarm" | "onRead" | "onWrite", call: () => Promise<unknown>): void {
+  io[what] = async () => {
+    io[what] = async () => undefined;
+    await call();
+  };
+}
+
+describe("a resident K-means load on a node", () => {
+  it("keeps the graph it loads, for the rounds that follow", async () => {
+    const held = await nodeOverTable();
+    const { moments } = await held.node.loadResidentKMeans(residentLoad(held));
+    assert.ok(moments.byteLength > 0);
+    await held.node.releaseResidentKMeans({ ...attempt, sessionId: "session" });
+  });
+
+  it("is refused, and reads nothing, when its attempt was aborted while the node's alarm was being set", async () => {
+    const held = await nodeOverTable();
+    during(held.io, "onSetAlarm", () => held.node.abortAttempt({ ...attempt, error: "superseded" }));
+    await assert.rejects(held.node.loadResidentKMeans(residentLoad(held)), /attempt 1 of job was released on this node before its task was prepared/);
+    assert.equal(held.io.reads, 0);
+  });
+
+  it("fails, and keeps no graph, when its attempt was aborted while it read its source", async () => {
+    const held = await nodeOverTable();
+    during(held.io, "onRead", () => held.node.abortAttempt({ ...attempt, error: "superseded" }));
+    await assert.rejects(held.node.loadResidentKMeans(residentLoad(held)), /node execution released: abortAttempt/);
+  });
+});
+
+describe("a Parquet shard task on a node", () => {
+  it("writes its object", async () => {
+    const held = await nodeOverTable();
+    const { objects } = await held.node.runParquetShardTask(shard(held));
+    assert.deepEqual(objects.map((object) => object.objectKey), ["out/part-0.parquet"]);
+    assert.ok(held.bucket.objects.has("out/part-0.parquet"));
+  });
+
+  it("stops, and writes no object, when its attempt is aborted while it reads its source", async () => {
+    const held = await nodeOverTable();
+    during(held.io, "onRead", () => held.node.abortAttempt({ ...attempt, error: "superseded" }));
+    await assert.rejects(held.node.runParquetShardTask(shard(held)), /node execution released: abortAttempt/);
+    assert.equal(held.bucket.objects.has("out/part-0.parquet"), false);
+  });
+});
+
+describe("a node's Wasm", () => {
+  it("is not made for a task whose attempt was aborted while the node's alarm was being set", async () => {
+    const held = await nodeOverTable();
+    const before = instances;
+    during(held.io, "onSetAlarm", () => held.node.abortAttempt({ ...attempt, error: "superseded" }));
+    await assert.rejects(held.node.runParquetShardTask(shard(held)), /attempt 1 of job was released on this node before its task was prepared/);
+    assert.equal(instances - before, 0);
+  });
+
+  it("is not made for a scan whose attempt was aborted before the scan came to load it", async () => {
+    const held = await nodeOverTable();
+    const before = instances;
+    // A traced scan writes its trace first.
+    during(held.io, "onWrite", () => held.node.abortAttempt({ ...attempt, error: "superseded" }));
+    const scan = { ...shard(held), trace: true, reducerRuntime: "node" as const, destinations: [{ partition: 0, slot: 1 }], scanIndex: 0 };
+    const { body } = await held.node.runTask(scan);
+    const receipt = await new Response(body).text().catch(String);
+    assert.deepEqual([instances - before, receipt.includes("attempt 1 of job was released on this node before its task was prepared")], [0, true], receipt);
+  });
+});
+
+describe("a node whose storage is purged", () => {
+  it("is released: the task that held it stops, and the claim that waited for it is let in", async () => {
+    const held = await nodeOverTable();
+    const reading = deferred();
+    const purged = deferred();
+    during(held.io, "onRead", async () => {
+      reading.resolve();
+      await purged.promise;
+    });
+    const first = held.node.runParquetShardTask(shard(held)).then(() => "ran", String);
+    await reading.promise;
+    // Another job's task waits for the node.
+    const next = held.node.runParquetShardTask({ ...shard(held), jobId: "next", objectKey: "out/next.parquet" });
+    await held.node.purgeStorage();
+    const waited = await Promise.race([next.then(() => "ran"), new Promise((resolve) => setTimeout(resolve, 2_000, "still waiting"))]);
+    purged.resolve();
+    assert.match(await first, /node execution released: storage purged/);
+    assert.equal(waited, "ran");
+    assert.deepEqual([...held.bucket.objects.keys()].filter((key) => key.startsWith("out/")), ["out/next.parquet"]);
+  });
+});

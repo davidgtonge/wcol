@@ -233,11 +233,7 @@ fn windowed(windows: Vec<Window>, config: &PhysicalPlannerConfig) -> Shape {
         ..scan(vec![0, 1, 2])
     };
     let mut meta = catalog(nearby_groups());
-    meta.leaf_physical = vec![
-        Some(PhysicalType::Int64),
-        Some(PhysicalType::Int64),
-        Some(PhysicalType::Int64),
-    ];
+    meta.leaves = vec![LeafStats::of(PhysicalType::Int64); 3];
     placed(lower_to_physical(&logical, &meta, &nodes(2), config).unwrap()).shape
 }
 

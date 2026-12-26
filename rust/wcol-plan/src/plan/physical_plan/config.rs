@@ -462,14 +462,13 @@ pub fn estimated_distinct_groups(
 }
 
 pub(super) fn key_distinct_upper(column: u32, metadata: &ParquetMetadataCatalog) -> Option<u64> {
-    let index = column as usize;
-    let physical = metadata.leaf_physical.get(index).copied().flatten();
+    let leaf = metadata.leaf(column)?;
     let mut bound: Option<u64> = None;
-    if physical == Some(PhysicalType::Boolean) {
+    if leaf.physical == Some(PhysicalType::Boolean) {
         bound = Some(2);
     }
-    if let Some(Some(ndv)) = metadata.leaf_distinct_upper.get(index) {
-        bound = Some(bound.map_or(*ndv, |known| known.min(*ndv)));
+    if let Some(ndv) = leaf.distinct_upper {
+        bound = Some(bound.map_or(ndv, |known| known.min(ndv)));
     }
     bound.filter(|count| *count > 0)
 }

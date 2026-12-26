@@ -121,7 +121,7 @@ fn decided(
                 (_, None, Some(k)) => (left, k.checked_neg()?),
                 _ => return None,
             };
-            let proven = ranged.leaf_min_i64.get(id as usize).copied().flatten();
+            let proven = ranged.leaf(id).and_then(|leaf| leaf.min_i64);
             let derived = matches!(
                 expr(column),
                 Some(ColumnExpr::Constant(_) | ColumnExpr::Arith { .. })
@@ -166,6 +166,7 @@ fn sort_by_kept(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::physical_plan::LeafStats;
     use crate::plan::sql_parser::{break_ties_at_limit, parse_query, plan_query, Column};
     use wcol_data::catalog::ColumnKind;
     use wcol_data::catalog::PhysicalType;
@@ -189,9 +190,14 @@ mod tests {
             })
             .collect();
         let metadata = ParquetMetadataCatalog {
-            leaf_physical: columns.iter().map(|c| Some(c.2)).collect(),
-            leaf_min_i64: vec![ip.map(|r| r.0), None],
-            leaf_max_i64: vec![ip.map(|r| r.1), None],
+            leaves: (columns.iter())
+                .zip([ip, None])
+                .map(|(column, range)| LeafStats {
+                    min_i64: range.map(|r| r.0),
+                    max_i64: range.map(|r| r.1),
+                    ..LeafStats::of(column.2)
+                })
+                .collect(),
             ..ParquetMetadataCatalog::default()
         };
         let query = parse_query(sql).unwrap();

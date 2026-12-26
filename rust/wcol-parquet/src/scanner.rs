@@ -676,12 +676,7 @@ impl Scanner {
                     match out.holds_bytes() {
                         true => rows = reached,
                         false if reached < rows => {
-                            return Err(ColumnError {
-                                column: self.config.columns[k],
-                                row_group: self.row_groups[0],
-                                problem: Problem::Rows,
-                            }
-                            .into())
+                            return Err(self.columns[k].error(Problem::Rows).into())
                         }
                         false => {}
                     }

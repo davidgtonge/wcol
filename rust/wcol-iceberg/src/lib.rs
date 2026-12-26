@@ -8,6 +8,7 @@
 //! answer.
 
 #![forbid(unsafe_code)]
+#![warn(clippy::unwrap_used)]
 
 use std::fmt;
 

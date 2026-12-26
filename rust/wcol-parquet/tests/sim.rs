@@ -11,11 +11,11 @@
 //!   ends in rows or an error, never a panic or a hang.
 //! - Settings that cannot work, unsupported columns, and row groups given wrongly are errors.
 
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod oracle;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod rows;
-#[allow(dead_code)]
+#[expect(dead_code, reason = "only a part of it is used here")]
 mod support;
 
 use std::path::{Path, PathBuf};
@@ -87,7 +87,7 @@ fn scan(
 }
 
 /// [`scan`], the scanner evaluating `fusion`'s predicates: what it counted.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each is one thing a test varies")]
 fn scan_fused(
     bytes: &[u8],
     footer: Footer,
@@ -106,7 +106,7 @@ fn scan_fused(
 }
 
 /// [`scan_fused`], each batch's `to` giving the scanner a bound ([`Scanner::bound`]) or not.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each is one thing a test varies")]
 fn scan_bounded(
     bytes: &[u8],
     footer: Footer,
@@ -559,7 +559,8 @@ fn rows_the_pages_do_not_hold_are_errors() {
 }
 
 /// A page wholly past the footer's rows is `Bytes` even when the batch ending on the page
-/// before it lends that page's values, which keeps the page until its row group ends.
+/// before it lends that page's values, which keeps the page until its row group ends. The error
+/// says where the page before it starts.
 #[test]
 fn a_page_past_the_rows_after_lent_values_is_an_error() {
     let _watchdog = watchdog();
@@ -568,7 +569,7 @@ fn a_page_past_the_rows_after_lent_values_is_an_error() {
         .map(|i| Some(Value::Bytes(format!("value {i}").into_bytes())))
         .collect();
     let layouts = [(Physical::ByteArray, false)];
-    let pages = Pages::Fixed(&[(39, PLAIN), (1, PLAIN)]);
+    let pages = Pages::Fixed(&[(20, PLAIN), (19, PLAIN), (1, PLAIN)]);
     let file = file::file_of(&mut rng, &layouts, vec![truth], pages);
     let budgets = (
         file.page_bytes(),
@@ -591,9 +592,15 @@ fn a_page_past_the_rows_after_lent_values_is_an_error() {
         &mut seen,
         |_| {},
     );
+    let start = file.row_groups[0].starts[0];
+    let (first, len) =
+        wcol_parquet::page::header(&file.bytes[start as usize..], file.row_groups[0].types[0])
+            .unwrap()
+            .unwrap();
     let bytes = Error::Column(ColumnError {
         column: 0,
         row_group: 0,
+        page: start + (len + first.stored) as u64,
         problem: Problem::Bytes,
     });
     assert_eq!(scanned, Err(bytes));
@@ -644,11 +651,20 @@ fn assert_rows(got: &Rows, truth: &[Option<Value>]) {
     }
 }
 
-const TOO_LONG: Error = Error::Column(ColumnError {
-    column: 0,
-    row_group: 0,
-    problem: Problem::ValueTooLong,
-});
+/// The column, row group and problem a scan ended with.
+fn problem(scanned: Result<(), Error>) -> Option<(usize, usize, Problem)> {
+    match scanned {
+        Err(Error::Column(ColumnError {
+            column,
+            row_group,
+            problem,
+            ..
+        })) => Some((column, row_group, problem)),
+        _ => None,
+    }
+}
+
+const TOO_LONG: Option<(usize, usize, Problem)> = Some((0, 0, Problem::ValueTooLong));
 
 /// PLAIN values are lent from their page: a column whose footer leaves it no string region,
 /// listing only ids or only PLAIN, still holds them all.
@@ -675,7 +691,7 @@ fn packed_values_past_their_room_are_too_long() {
         .flat_map(|e| listings.map(|l| (e, l)))
     {
         let (scanned, got, _) = scan_pages(&[(40, encoding)], listing);
-        assert_eq!(scanned, Err(TOO_LONG), "encoding {encoding}");
+        assert_eq!(problem(scanned), TOO_LONG, "encoding {encoding}");
         assert_rows(&got, &[]);
     }
 }
@@ -697,7 +713,7 @@ fn lent_and_packed_pages_alternate_within_a_batch() {
     assert_eq!(scanned, Ok(()));
     assert_rows(&got, &truth);
     let (scanned, got, truth) = scan_pages(&pages, file::Listing::Ids);
-    assert_eq!(scanned, Err(TOO_LONG));
+    assert_eq!(problem(scanned), TOO_LONG);
     assert_rows(&got, &truth[..8]);
 }
 
@@ -750,12 +766,7 @@ fn a_footer_listing_no_ids_leaves_ids_no_room() {
             &mut seen,
             |_| {},
         );
-        let undeclared = ColumnError {
-            column: c,
-            row_group: g,
-            problem: Problem::UndeclaredIds,
-        };
-        assert_eq!(scanned, Err(Error::Column(undeclared)));
+        assert_eq!(problem(scanned), Some((c, g, Problem::UndeclaredIds)));
     }
 }
 
@@ -1107,10 +1118,12 @@ fn only_a_dictionary_refused_before_its_page_is_taken_goes_on_with_more_room() {
         header_bytes: HEADER_BYTES,
         queued_row_groups: 1,
     };
+    let start = file.row_groups[0].starts[0];
     let refused = |problem| {
         Err(Error::Column(ColumnError {
             column: 0,
             row_group: 0,
+            page: start,
             problem,
         }))
     };
@@ -1134,7 +1147,7 @@ fn only_a_dictionary_refused_before_its_page_is_taken_goes_on_with_more_room() {
     assert_written(0, &file, &[0], &results);
     // The dictionary page's header says one byte less than it decompresses to, so its room
     // passes the check before the page is taken.
-    let start = file.row_groups[0].starts[0] as usize;
+    let start = start as usize;
     let column = file.row_groups[0].types[0];
     let (header, len) = wcol_parquet::page::header(&file.bytes[start..], column)
         .unwrap()

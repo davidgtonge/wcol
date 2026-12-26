@@ -6,11 +6,12 @@ use super::{
     ArithOp, Branch, CastTo, ColumnExpr, Computed, DateField, Ends, Matches, MathFn, TextMap,
     Ticks, Type, Value,
 };
-use crate::program::codec::LogicalWireError;
 use crate::program::codec::{
     decode_cmp, decode_predicate, encode_cmp, encode_predicate, push_str, push_u64, push_var,
-    push_var_signed, read_str, read_u64, read_u8, read_var_list, read_var_signed, read_var_u32,
+    push_var_signed, read_str, read_tag, read_u64, read_u8, read_var_list, read_var_signed,
+    read_var_u32,
 };
+use crate::program::error::{unknown, Malformed};
 
 const ROW_ID: u8 = 0;
 const CONSTANT: u8 = 1;
@@ -106,12 +107,12 @@ const SUBSTRING: u8 = 5;
 const AFFIX: u8 = 6;
 const SPLIT_PART: u8 = 9;
 
-fn read_type(cur: &mut &[u8]) -> Result<Type, LogicalWireError> {
+fn read_type(cur: &mut &[u8]) -> Result<Type, Malformed> {
     match read_u8(cur)? {
         INT => Ok(Type::Int),
         TEXT => Ok(Type::Text),
         FLOAT => Ok(Type::Float),
-        _ => Err(LogicalWireError::UnknownTag),
+        tag => unknown("type of value", tag),
     }
 }
 
@@ -121,12 +122,6 @@ fn push_type(out: &mut Vec<u8>, ty: Type) {
         Type::Text => TEXT,
         Type::Float => FLOAT,
     });
-}
-
-/// The member of `all` at the place the next byte gives: its discriminant, in order.
-fn read_tag<T: Copy>(cur: &mut &[u8], all: &[T]) -> Result<T, LogicalWireError> {
-    let at = read_u8(cur)? as usize;
-    all.get(at).copied().ok_or(LogicalWireError::UnknownTag)
 }
 
 /// The place of `value` in `all`, which has each value of its type.
@@ -144,11 +139,11 @@ fn push_option(out: &mut Vec<u8>, value: Option<u32>) {
     }
 }
 
-fn read_option(cur: &mut &[u8]) -> Result<Option<u32>, LogicalWireError> {
+fn read_option(cur: &mut &[u8]) -> Result<Option<u32>, Malformed> {
     match read_u8(cur)? {
         0 => Ok(None),
         1 => Ok(Some(read_var_u32(cur)?)),
-        _ => Err(LogicalWireError::UnknownTag),
+        tag => unknown("option's flag", tag),
     }
 }
 
@@ -352,7 +347,7 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
     }
 }
 
-pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
+pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, Malformed> {
     let id = read_var_u32(cur)?;
     let expr = match read_u8(cur)? {
         ROW_ID => ColumnExpr::RowId,
@@ -362,18 +357,18 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
             Type::Float => Value::Float(read_u64(cur)?),
         }),
         ARITH => ColumnExpr::Arith {
-            op: read_tag(cur, &ARITH_OPS)?,
+            op: read_tag(cur, &ARITH_OPS, "arithmetic operation")?,
             left: read_var_u32(cur)?,
             right: read_var_u32(cur)?,
             of: read_type(cur)?,
         },
         CAST => ColumnExpr::Cast {
             column: read_var_u32(cur)?,
-            to: read_tag(cur, &CASTS)?,
+            to: read_tag(cur, &CASTS, "cast")?,
         },
         MATH => ColumnExpr::Math {
             column: read_var_u32(cur)?,
-            f: read_tag(cur, &MATH_FNS)?,
+            f: read_tag(cur, &MATH_FNS, "math function")?,
         },
         ROUND => ColumnExpr::Round {
             column: read_var_u32(cur)?,
@@ -393,8 +388,8 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
         tag @ (DATE_PART | DATE_TRUNC) => {
             let (column, field, ticks) = (
                 read_var_u32(cur)?,
-                read_tag(cur, &FIELDS)?,
-                read_tag(cur, &TICKS)?,
+                read_tag(cur, &FIELDS, "field of a date")?,
+                read_tag(cur, &TICKS, "unit of a date column")?,
             );
             match tag {
                 DATE_PART => ColumnExpr::DatePart {
@@ -410,22 +405,25 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
             }
         }
         DATE_SUB => ColumnExpr::DateSub {
-            field: read_tag(cur, &FIELDS)?,
+            field: read_tag(cur, &FIELDS, "field of a date")?,
             from: read_var_u32(cur)?,
             to: read_var_u32(cur)?,
-            ticks: [read_tag(cur, &TICKS)?, read_tag(cur, &TICKS)?],
+            ticks: [
+                read_tag(cur, &TICKS, "unit of a date column")?,
+                read_tag(cur, &TICKS, "unit of a date column")?,
+            ],
         },
         ADD_INTERVAL => ColumnExpr::AddInterval {
             column: read_var_u32(cur)?,
-            ticks: read_tag(cur, &TICKS)?,
-            unit: read_tag(cur, &UNITS)?,
+            ticks: read_tag(cur, &TICKS, "unit of a date column")?,
+            unit: read_tag(cur, &UNITS, "unit of an interval")?,
             months: i32::try_from(read_var_signed(cur)?)
-                .map_err(|_| LogicalWireError::UnknownTag)?,
+                .map_err(|_| Malformed::Invalid("an interval's months past 32 bits"))?,
             add: read_var_signed(cur)?,
         },
         STRFTIME => ColumnExpr::Strftime {
             column: read_var_u32(cur)?,
-            ticks: read_tag(cur, &TICKS)?,
+            ticks: read_tag(cur, &TICKS, "unit of a date column")?,
             format: read_str(cur)?,
         },
         BYTE_LENGTH => ColumnExpr::ByteLength {
@@ -444,14 +442,14 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
             text: read_var_u32(cur)?,
             map: match read_u8(cur)? {
                 REGEXP_REPLACE => TextMap::RegexpReplace {
-                    matches: read_tag(cur, &MATCHES)?,
+                    matches: read_tag(cur, &MATCHES, "choice of matches")?,
                     pattern: read_str(cur)?,
                     replacement: read_str(cur)?,
                 },
                 LOWER => TextMap::Lower,
                 UPPER => TextMap::Upper,
                 TRIM => TextMap::Trim {
-                    ends: read_tag(cur, &ENDS)?,
+                    ends: read_tag(cur, &ENDS, "choice of ends")?,
                     of: read_str(cur)?,
                 },
                 REPLACE => TextMap::Replace {
@@ -470,7 +468,7 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
                     before: read_str(cur)?,
                     after: read_str(cur)?,
                 },
-                _ => return Err(LogicalWireError::UnknownTag),
+                tag => return unknown("function of text", tag),
             },
         },
         CONCAT => ColumnExpr::Concat {
@@ -490,7 +488,7 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
                 of,
             }
         }
-        _ => return Err(LogicalWireError::UnknownTag),
+        tag => return unknown("computed column", tag),
     };
     Ok(Computed { id, expr })
 }

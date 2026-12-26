@@ -29,7 +29,6 @@ use crate::plan::sql_parser::{
     Names, NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem, Sql, TableShape, Written,
 };
 use crate::plan::table_files::TableFiles;
-use wcol_aggregate::agg::AggError;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -38,7 +37,7 @@ use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::types::{GroupValue, NodeId, Num, Operand};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
-use wcol_exec::tasks::reduce::{aggregate_class, COMPUTED_OVERFLOWS};
+use wcol_exec::tasks::reduce::aggregate_error;
 use wcol_exec::tasks::scan::program::{ScanOutput, ScanProgram};
 use wcol_parquet::footer_plan::Leaf;
 use wcol_parquet::Plan;
@@ -557,18 +556,7 @@ fn footer_rows(values: &[i64], computed: &[GroupValue], rows: usize) -> WcolResu
         let number = match value {
             GroupValue::Constant(value) => Some(Num::Int((*value).into())),
             // Classed as a finaliser's is, which computes the same of a table that is scanned.
-            GroupValue::Apply(apply) => apply.eval(read).map_err(|err| {
-                let message = match err {
-                    AggError::Overflow => COMPUTED_OVERFLOWS.to_string(),
-                    AggError::Mismatch
-                    | AggError::Unproven
-                    | AggError::Full
-                    | AggError::TooLong => {
-                        format!("a footer answer's value: {err:?}")
-                    }
-                };
-                WcolError::new(aggregate_class(&err), message)
-            })?,
+            GroupValue::Apply(apply) => apply.eval(read).map_err(aggregate_error)?,
             _ => return Err(format!("a footer answer computes {value:?}").into()),
         };
         numbers.push(number);
@@ -617,7 +605,7 @@ mod tests {
             .err()
             .expect("an overflow");
         assert_eq!(err.class(), ErrorClass::BadInput);
-        assert_eq!(err.as_str(), COMPUTED_OVERFLOWS);
+        assert!(err.as_str().contains("does not fit in 128 bits"), "{err}");
     }
 
     #[test]

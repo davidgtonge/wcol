@@ -7,8 +7,9 @@
 
 use crate::program::codec::{
     decode_sort_key, decode_window, encode_sort_key, encode_window, push_str, push_u32, push_u64,
-    read_list, read_str, read_u32, read_u64, read_u8, LogicalWireError,
+    read_list, read_str, read_u32, read_u64, read_u8,
 };
+use crate::program::error::{unknown, Malformed};
 #[cfg(feature = "coordinator")]
 use crate::program::result_columns::{push_result_columns, read_result_columns, ResultColumn};
 use crate::program::stream_program::{encode_logical, read_logical};
@@ -79,12 +80,12 @@ pub(crate) fn push_export_format(out: &mut Vec<u8>, format: ExportFormat) {
     push_u32(out, format.codec.code() as u32);
 }
 
-pub(crate) fn read_export_format(bytes: &mut &[u8]) -> Result<ExportFormat, LogicalWireError> {
+pub(crate) fn read_export_format(bytes: &mut &[u8]) -> Result<ExportFormat, Malformed> {
     Ok(ExportFormat {
         row_group_rows: read_u32(bytes)?,
         row_group_bytes: read_u32(bytes)?,
         held_bytes: read_u32(bytes)?,
-        codec: Codec::from_code(read_i32(bytes)?).ok_or(LogicalWireError::UnknownTag)?,
+        codec: Codec::from_code(read_i32(bytes)?).ok_or(Malformed::Invalid("codec is unknown"))?,
     })
 }
 
@@ -106,21 +107,19 @@ pub(crate) fn push_export_columns(out: &mut Vec<u8>, columns: &[ExportColumn]) {
     }
 }
 
-pub(crate) fn read_export_columns(
-    bytes: &mut &[u8],
-) -> Result<Vec<ExportColumn>, LogicalWireError> {
+pub(crate) fn read_export_columns(bytes: &mut &[u8]) -> Result<Vec<ExportColumn>, Malformed> {
     read_list(bytes, |bytes| {
         Ok(ExportColumn {
             name: read_str(bytes)?,
             optional: read_u8(bytes)? != 0,
             physical: PhysicalType::from_code(read_i32(bytes)?)
-                .ok_or(LogicalWireError::UnknownTag)?,
+                .ok_or(Malformed::Invalid("column physical type is invalid"))?,
             type_length: read_i32(bytes)?,
             logical: read_logical(bytes)?,
             field_id: match read_u8(bytes)? {
                 0 => None,
                 1 => Some(read_i32(bytes)?),
-                _ => return Err(LogicalWireError::UnknownTag),
+                tag => return unknown("field id's flag", tag),
             },
         })
     })
@@ -245,26 +244,23 @@ pub fn encode_coordinator_steps(steps: &[CoordinatorStep]) -> Vec<u8> {
     out
 }
 
-pub fn decode_coordinator_steps(
-    mut bytes: &[u8],
-) -> Result<Vec<CoordinatorStep>, LogicalWireError> {
-    let version = *bytes.first().ok_or(LogicalWireError::UnexpectedEnd)?;
-    bytes = &bytes[1..];
+pub fn decode_coordinator_steps(mut bytes: &[u8]) -> Result<Vec<CoordinatorStep>, Malformed> {
+    let version = read_u8(&mut bytes)?;
     if version != COORDINATOR_WIRE_VERSION {
-        return Err(LogicalWireError::UnknownTag);
+        return Err(Malformed::Version(version));
     }
     let steps = read_list(&mut bytes, decode_coordinator_step)?;
     if !bytes.is_empty() {
-        return Err(LogicalWireError::UnknownTag);
+        return Err(Malformed::TrailingBytes);
     }
     Ok(steps)
 }
 
-fn read_i32(bytes: &mut &[u8]) -> Result<i32, LogicalWireError> {
+fn read_i32(bytes: &mut &[u8]) -> Result<i32, Malformed> {
     Ok(read_u32(bytes)? as i32)
 }
 
-fn decode_coordinator_step(bytes: &mut &[u8]) -> Result<CoordinatorStep, LogicalWireError> {
+fn decode_coordinator_step(bytes: &mut &[u8]) -> Result<CoordinatorStep, Malformed> {
     Ok(match read_u8(bytes)? {
         1 => CoordinatorStep::Project(read_list(bytes, read_u32)?),
         2 => CoordinatorStep::Sort(read_list(bytes, decode_sort_key)?),
@@ -293,7 +289,7 @@ fn decode_coordinator_step(bytes: &mut &[u8]) -> Result<CoordinatorStep, Logical
             columns: read_result_columns(bytes)?,
             row_cap: read_u32(bytes)?,
         },
-        _ => return Err(LogicalWireError::UnknownTag),
+        tag => return unknown("finaliser step", tag),
     })
 }
 
@@ -305,10 +301,7 @@ mod tests {
     fn a_step_count_beyond_the_input_is_rejected_before_allocating() {
         let mut steps = vec![COORDINATOR_WIRE_VERSION];
         steps.extend_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(
-            decode_coordinator_steps(&steps),
-            Err(LogicalWireError::UnexpectedEnd)
-        );
+        assert_eq!(decode_coordinator_steps(&steps), Err(Malformed::CutShort));
     }
 
     /// A column's logical type cut short is the program's end, and a flag that is neither of
@@ -332,12 +325,12 @@ mod tests {
         let flag = wire.len() - 2;
         assert_eq!(
             read_export_columns(&mut &wire[..flag]),
-            Err(LogicalWireError::UnexpectedEnd)
+            Err(Malformed::CutShort)
         );
         wire[flag] = 2;
         assert_eq!(
             read_export_columns(&mut &wire[..]),
-            Err(LogicalWireError::Invalid("logical type flag is invalid"))
+            unknown("logical type's flag", 2)
         );
     }
 

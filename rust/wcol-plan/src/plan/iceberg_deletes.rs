@@ -1,12 +1,13 @@
 //! An Iceberg position-delete file: a Parquet file of data files' paths and the positions of
 //! their deleted rows.
 
-use crate::plan::refusal::{bad_input, refused};
+use crate::plan::refusal::bad_input;
 use std::collections::HashMap;
 
 use wcol_data::batch::WcolColumn;
 use wcol_data::catalog::PhysicalType;
 use wcol_data::error::{WcolError, WcolResult};
+use wcol_exec::tasks::scan::program::scanner::{describe, RowGroupAt};
 use wcol_iceberg::Room;
 use wcol_parquet::footer::{metadata_range, Footer, FooterError};
 use wcol_parquet::footer_plan::{self, Plan};
@@ -44,7 +45,17 @@ pub fn position_rows(
     let row_groups: Vec<usize> = (0..plan.row_groups.len()).collect();
     let pages = plan.chunks.iter().map(|chunk| chunk.pages).collect();
     let footer = Footer::new(plan.leaves, plan.row_groups, pages).map_err(bad_footer)?;
-    let budgets = footer_budgets(&footer, &columns).map_err(unreadable)?;
+    let names: Vec<String> = (footer.leaves().iter())
+        .map(|leaf| leaf.name.clone())
+        .collect();
+    let places: Vec<RowGroupAt> = (0..row_groups.len() as u32)
+        .map(|row_group| RowGroupAt {
+            source: 0,
+            row_group,
+        })
+        .collect();
+    let unreadable = |error| describe(error, &names, &places);
+    let budgets = footer_budgets(&footer, &columns).map_err(&unreadable)?;
     let config = Config {
         columns,
         batch_rows: BATCH_ROWS,
@@ -58,9 +69,9 @@ pub fn position_rows(
         header_bytes: wcol_parquet::HEADER_BYTES,
         queued_row_groups: 1,
     };
-    let scanner_bytes = bytes_for(&footer, &config).map_err(unreadable)?;
+    let scanner_bytes = bytes_for(&footer, &config).map_err(&unreadable)?;
     room.less(scanner_bytes as u64).map_err(classed)?;
-    let mut scanner = Scanner::new(footer, config).map_err(unreadable)?;
+    let mut scanner = Scanner::new(footer, config).map_err(&unreadable)?;
     let mut given = 0;
     let mut event = Event::Poll;
     loop {
@@ -145,11 +156,6 @@ fn bad_footer(error: FooterError) -> WcolError {
     footer_plan::FooterPlanError::from(error).into()
 }
 
-fn unreadable(error: wcol_parquet::Error) -> WcolError {
-    let message = format!("the scanner cannot read the file: {error:?}");
-    refused(message)
-}
-
 fn malformed(what: &str) -> WcolError {
     bad_input(format!("the file {what}"))
 }
@@ -160,6 +166,42 @@ mod tests {
     use crate::plan::iceberg_files::without_rows;
     use wcol_data::error::ErrorClass;
     use wcol_iceberg::{Column, ColumnType};
+
+    /// A damaged file is whoever sent it to mend, and one WCOL does not read is refused.
+    #[test]
+    fn a_delete_file_that_cannot_be_read_says_whose_fault_it_is() {
+        let file = include_bytes!("../../../../tests/fixtures/iceberg/deletes/positions.parquet");
+        let read = |file: &[u8]| {
+            position_rows(file, 7, &HashMap::new(), Room::WHOLE, &mut [])
+                .map_err(|error| (error.class(), error.to_string()))
+        };
+        assert_eq!(read(file), Ok(()));
+        let mut damaged = file.to_vec();
+        damaged[25] ^= 0xff;
+        assert_eq!(
+            read(&damaged),
+            Err((
+                ErrorClass::BadInput,
+                "column 'file_path' in row group 0, page at byte 4 of the file: its data \
+                 ends before all the values it says it holds"
+                    .to_string()
+            ))
+        );
+        // The codec after a chunk's path in the footer: Snappy's code to LZ4_RAW's.
+        let codec = b"file_path\x15\x02";
+        let at = file.windows(codec.len()).position(|at| at == codec);
+        let mut lz4 = file.to_vec();
+        lz4[at.unwrap() + codec.len() - 1] = 7 << 1;
+        assert_eq!(
+            read(&lz4),
+            Err((
+                ErrorClass::Refused,
+                "column 'file_path' in row group 0: it is compressed with LZ4, which \
+                 WCOL does not read"
+                    .to_string()
+            ))
+        );
+    }
 
     #[test]
     fn a_delete_file_of_paths_that_are_not_text_is_malformed() {

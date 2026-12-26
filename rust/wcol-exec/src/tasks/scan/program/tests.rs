@@ -1,6 +1,7 @@
 use super::wire::SCAN_WIRE_VERSION;
 use super::*;
 use crate::program::compute::MathFn;
+use crate::program::error::tests::assert_refuses_damage;
 use crate::program::stream_program::plan_operator;
 use crate::program::stream_program::OP_SCAN;
 use crate::program::types::{AggKind, KeyOrder, SortTarget};
@@ -245,6 +246,9 @@ fn every_output_round_trips() {
     ];
     for program in &programs {
         assert_eq!(&round_trip(program), program);
+        assert_refuses_damage("scan program", &encode_scan_program(program), |bytes| {
+            Ok(decode_scan_program(&mut plan_operator(bytes)?.1)?)
+        });
     }
 }
 

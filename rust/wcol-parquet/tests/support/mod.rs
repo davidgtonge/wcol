@@ -11,7 +11,7 @@ pub mod file;
 const LIMIT: Duration = Duration::from_secs(120);
 
 /// Aborts the tests if still held `LIMIT` after it is made, so that a hang is a failure.
-pub struct Watchdog(#[allow(dead_code)] mpsc::Sender<()>);
+pub struct Watchdog(#[expect(dead_code, reason = "held only to be dropped")] mpsc::Sender<()>);
 
 pub fn watchdog() -> Watchdog {
     let (held, dropped) = mpsc::channel::<()>();

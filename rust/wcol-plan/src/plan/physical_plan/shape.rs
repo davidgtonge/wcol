@@ -54,11 +54,12 @@ pub enum Shape {
     },
     /// The scans combine, and send their partials to one finaliser.
     Gather(Merge),
-    /// The scans combine, and partition their partials through a hash exchange over
-    /// at least two reducers (one reducer's aggregate is a gather), which a finaliser, or one
-    /// for each partition's shard of an export, merges.
+    /// The scans combine, and partition their partials by `keys` through a hash exchange over
+    /// `partitions` reducers, at least two (one reducer's aggregate is a gather), which a
+    /// finaliser, or one for each partition's shard of an export, merges.
     Hash {
-        partitioning: Partitioning,
+        keys: HashKeys,
+        partitions: u32,
         merge: Merge,
     },
 }
@@ -396,7 +397,7 @@ fn aggregate_shape(
         false => plan.sort.clone(),
     };
     let hash = &config.hash_aggregate;
-    let exchange = |writers| aggregate_exchange(plan, hash, rows, metadata, writers);
+    let exchange = |writers| hash_exchange_for(plan, hash, rows, metadata, writers);
     // An export without ORDER BY or LIMIT needs no one writer to see every group: each
     // partition writes its own as a shard. Not where partitions hold parts of groups: a
     // COUNT(DISTINCT) of few is spread by value too, and one finaliser merges it. Where
@@ -404,8 +405,9 @@ fn aggregate_shape(
     // fewer sinks than reducers: it takes them only for many groups, and only more than
     // one.
     let group_by = &aggregate.group_by;
-    let whole = |by: Partitioning| by.partial_keys(group_by) == HashKeys::Groups;
-    let many = |by: Partitioning| many_groups(group_by, by.partitions, metadata, rows.source);
+    let whole = |(keys, _): (HashKeys, u32)| keys == HashKeys::Groups;
+    let many =
+        |(_, partitions): (HashKeys, u32)| many_groups(group_by, partitions, metadata, rows.source);
     let writers = match aggregate.keep {
         _ if config.sink.format().is_none() || ordered(plan) => Writers::One,
         None if exchange(Writers::EachPartition)?.is_none_or(whole) => Writers::EachPartition,
@@ -422,8 +424,9 @@ fn aggregate_shape(
         writers,
     };
     Ok(match exchange(writers)? {
-        Some(partitioning) => Shape::Hash {
-            partitioning,
+        Some((keys, partitions)) => Shape::Hash {
+            keys,
+            partitions,
             merge,
         },
         None => Shape::Gather(merge),

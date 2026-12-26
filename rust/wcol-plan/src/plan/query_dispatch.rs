@@ -441,19 +441,12 @@ pub(crate) fn shape_graph(
             build_aggregate_graph(programs, merge, config, steps)
         }
         Shape::Hash {
-            partitioning,
+            keys,
+            partitions,
             merge,
         } => {
             let steps = merge_steps(merge, columns, catalog(&programs))?;
-            let keys = partitioning.partial_keys(&merge.aggregate.group_by);
-            build_hash_graph(
-                programs,
-                keys,
-                partitioning.partitions,
-                merge,
-                config,
-                steps,
-            )
+            build_hash_graph(programs, *keys, *partitions, merge, config, steps)
         }
     }
 }

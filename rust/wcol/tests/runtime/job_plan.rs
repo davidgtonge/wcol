@@ -844,12 +844,9 @@ fn hits_exchange_keys(sql: &str) -> wcol_plan::plan::HashKeys {
     let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
     match plan {
         WcolPhysicalPlan::Scans(ScanPlan {
-            shape: Shape::Hash {
-                partitioning,
-                merge,
-            },
+            shape: Shape::Hash { keys, .. },
             ..
-        }) => partitioning.partial_keys(&merge.aggregate.group_by),
+        }) => keys,
         other => panic!("{sql}: no hash exchange\n{other:#?}"),
     }
 }
@@ -1044,13 +1041,9 @@ fn full_hits_distinct_exchange_keys() {
         let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
         match plan {
             WcolPhysicalPlan::Scans(ScanPlan {
-                shape:
-                    Shape::Hash {
-                        partitioning,
-                        merge,
-                    },
+                shape: Shape::Hash { keys, .. },
                 ..
-            }) => partitioning.partial_keys(&merge.aggregate.group_by),
+            }) => keys,
             other => panic!("no hash exchange: {other:?}"),
         }
     };
@@ -1357,9 +1350,9 @@ fn full_hits_grouped_sketches_partition_by_size() {
         let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
         match plan {
             WcolPhysicalPlan::Scans(ScanPlan {
-                shape: Shape::Hash { partitioning, .. },
+                shape: Shape::Hash { partitions, .. },
                 ..
-            }) => partitioning.partitions,
+            }) => partitions,
             _ => 1,
         }
     };

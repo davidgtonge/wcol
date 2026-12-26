@@ -1,6 +1,5 @@
 use super::*;
 use wcol_exec::program::types::{KeyOrder, WindowFunction};
-use wcol_exec::tasks::scan::program::RowSend;
 
 #[test]
 fn sort_and_limit_run_after_the_final_aggregate() {
@@ -302,29 +301,4 @@ fn window_tasks_scale_with_rows_and_bytes() {
     };
     assert_eq!(window_task_count(16_000_000, 100, &shared), 2);
     assert_eq!(window_task_count(100_000_000, 100, &shared), 16);
-}
-
-/// An aggregate's partitioning keys its partials as `hash_exchange_for` said, and sends rows
-/// by those same columns: its group's, then a COUNT(DISTINCT)'s value.
-#[test]
-fn an_aggregate_s_partitioning_keeps_how_it_routes() {
-    for keys in [HashKeys::Groups, HashKeys::GroupsAndValue(5)] {
-        let partitioning = Partitioning::of_partials(&[2, 0], keys, 4);
-        assert_eq!(partitioning.partial_keys(&[2, 0]), keys);
-        let columns = match keys {
-            HashKeys::Groups => vec![2, 0],
-            HashKeys::GroupsAndValue(value) => vec![2, 0, value],
-        };
-        assert_eq!(
-            partitioning.row_send(),
-            RowSend::Hash {
-                keys: columns,
-                partitions: 4
-            }
-        );
-    }
-    // An ungrouped COUNT(DISTINCT) partitions by its value alone.
-    let value = Partitioning::of_partials(&[], HashKeys::GroupsAndValue(5), 4);
-    assert_eq!(value.keys, vec![5]);
-    assert_eq!(value.partial_keys(&[]), HashKeys::GroupsAndValue(5));
 }

@@ -471,7 +471,7 @@ fn a_value_past_its_types_width_fails_as_bad_input() {
         ),
         (
             "SELECT SUM(b) * SUM(b) * SUM(b) AS a FROM t WHERE b > 0",
-            "Overflow",
+            "does not fit in 128 bits",
         ),
     ] {
         let Ok(JobPlan::Json { exec, .. }) = plan(&json_body(sql, ""), &[&file], 1, 1024) else {

@@ -35,16 +35,21 @@ pub struct Target {
 /// What a new snapshot of the main branch builds on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Head {
-    /// The main branch's snapshot, and its manifest list: none of an empty table.
-    pub parent: Option<i64>,
-    pub manifest_list: Option<String>,
+    /// The main branch's snapshot: none of an empty table.
+    parent: Option<Parent>,
     sequence_number: i64,
     updated_ms: i64,
     next_row_id: i64,
-    /// The parent's summary.
-    summary: Map<String, Json>,
     /// The main branch's ref, whose retention settings a commit keeps.
     main: Map<String, Json>,
+}
+
+/// The snapshot another builds on, and the manifest list it has.
+#[derive(Clone, Debug, PartialEq)]
+struct Parent {
+    id: i64,
+    manifest_list: String,
+    summary: Map<String, Json>,
 }
 
 /// A catalog's answer for a table.
@@ -168,8 +173,8 @@ impl Loaded {
             .as_i64()
             .or_else(|| self.0["current-snapshot-id"].as_i64())
             .filter(|&id| id != -1);
-        let (manifest_list, summary) = match current {
-            None => (None, Map::new()),
+        let parent = match current {
+            None => None,
             Some(id) => {
                 let snapshot = self
                     .snapshot(id)
@@ -178,17 +183,19 @@ impl Loaded {
                     .as_str()
                     .ok_or_else(|| Unsupported("a snapshot without a manifest list".to_owned()))?;
                 let summary = snapshot["summary"].as_object().cloned();
-                (Some(list.to_owned()), summary.unwrap_or_default())
+                Some(Parent {
+                    id,
+                    manifest_list: list.to_owned(),
+                    summary: summary.unwrap_or_default(),
+                })
             }
         };
         let v3 = self.number("format-version")? >= 3;
         Ok(Head {
-            parent: current,
-            manifest_list,
+            parent,
             sequence_number: self.number("last-sequence-number")?,
             updated_ms: self.number("last-updated-ms")?,
             next_row_id: if v3 { self.number("next-row-id")? } else { 0 },
-            summary,
             main: main.as_object().cloned().unwrap_or_default(),
         })
     }
@@ -197,10 +204,21 @@ impl Loaded {
 impl Head {
     /// What a commit takes from the table: another commit, on any branch, changes it.
     pub fn state(&self) -> String {
-        format!(
-            "{:?} {} {}",
-            self.parent, self.sequence_number, self.next_row_id
-        )
+        let parent = match self.parent_id() {
+            Some(id) => format!("Some({id})"),
+            None => "None".to_owned(),
+        };
+        format!("{parent} {} {}", self.sequence_number, self.next_row_id)
+    }
+
+    /// The manifest list of the snapshot it builds on: none of an empty table.
+    pub fn manifest_list(&self) -> Option<&str> {
+        let parent = self.parent.as_ref()?;
+        Some(&parent.manifest_list)
+    }
+
+    fn parent_id(&self) -> Option<i64> {
+        self.parent.as_ref().map(|parent| parent.id)
     }
 }
 
@@ -295,9 +313,9 @@ fn summary(head: &Head, added: &Added, more: &[(&str, &str)]) -> Map<String, Jso
         ("total-position-deletes", 0),
         ("total-equality-deletes", 0),
     ] {
-        let before = match head.parent {
+        let before = match &head.parent {
             None => Some(0),
-            Some(_) => (head.summary.get(total))
+            Some(parent) => (parent.summary.get(total))
                 .and_then(Json::as_str)
                 .and_then(|text| text.parse::<u64>().ok()),
         };
@@ -311,11 +329,20 @@ fn summary(head: &Head, added: &Added, more: &[(&str, &str)]) -> Map<String, Jso
     summary
 }
 
+/// The rows a snapshot of a version 3 table gives ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowIds {
+    /// The first id given.
+    pub first: i64,
+    /// How many were.
+    pub added: i64,
+}
+
 /// What names a commit's snapshot.
 pub struct Snapshot<'a> {
     pub id: i64,
     pub manifest_list: &'a str,
-    pub row_ids: Option<(i64, i64)>,
+    pub row_ids: Option<RowIds>,
     pub now_ms: i64,
     /// Summary entries besides the standard ones.
     pub summary: &'a [(&'a str, &'a str)],
@@ -332,12 +359,12 @@ pub fn commit_request(target: &Target, head: &Head, added: &Added, snapshot: &Sn
         "summary": summary(head, added, snapshot.summary),
         "schema-id": target.schema_id,
     });
-    if let Some(parent) = head.parent {
+    if let Some(parent) = head.parent_id() {
         new["parent-snapshot-id"] = parent.into();
     }
-    if let Some((first, rows)) = snapshot.row_ids {
-        new["first-row-id"] = first.into();
-        new["added-rows"] = rows.into();
+    if let Some(rows) = snapshot.row_ids {
+        new["first-row-id"] = rows.first.into();
+        new["added-rows"] = rows.added.into();
     }
     let mut main = head.main.clone();
     main.insert("type".into(), "branch".into());
@@ -348,7 +375,7 @@ pub fn commit_request(target: &Target, head: &Head, added: &Added, snapshot: &Sn
     json!({
         "requirements": [
             {"type": "assert-table-uuid", "uuid": target.uuid},
-            {"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": head.parent},
+            {"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": head.parent_id()},
             {"type": "assert-current-schema-id", "current-schema-id": target.schema_id},
             {"type": "assert-default-spec-id", "default-spec-id": target.spec_id},
             {"type": "assert-default-sort-order-id", "default-sort-order-id": target.sort_order_id},

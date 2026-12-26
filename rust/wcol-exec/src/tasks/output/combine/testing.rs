@@ -10,8 +10,8 @@ use wcol_data::SelectionMask;
 use wcol_data::{OwnedWcolBatch, WcolBatch};
 
 use super::{config, CombineOutput};
+use crate::tasks::output::Written;
 use crate::tasks::scan::program::Combine;
-use crate::tasks::scan::task::Written;
 
 /// A scan's combiner: enough for a batch's groups, a small part of a stream's.
 const TABLE_BYTES: u64 = 1 << 20;

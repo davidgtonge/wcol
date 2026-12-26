@@ -69,7 +69,7 @@ impl ScanTaskError {
     pub(crate) fn output(error: OpenError) -> Self {
         match error {
             OpenError::Combine(why) => Self::Combine(why),
-            OpenError::Rows(why) => Self::Open(why),
+            OpenError::Rows(why) | OpenError::Floor(why) => Self::Open(why),
         }
     }
 

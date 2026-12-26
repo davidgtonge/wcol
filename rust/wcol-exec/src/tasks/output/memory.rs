@@ -28,7 +28,7 @@ pub(crate) fn output_bytes(
     // limit, not a bug.
     let too_large = || {
         let what = "the output's floor is larger than memory";
-        OpenError::Rows(WcolError::new(ErrorClass::Refused, what))
+        OpenError::Floor(WcolError::new(ErrorClass::Refused, what))
     };
     let rows = match output {
         ScanOutput::Rows(rows) => {

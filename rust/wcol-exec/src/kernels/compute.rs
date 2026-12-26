@@ -200,12 +200,13 @@ fn input_of(
 impl Kind {
     /// What `column`, one of `computed` over a scan of `catalog`, computes, with room for
     /// batches of `batch_rows` rows and `rows` bytes of text. `fingerprint` says whether a
-    /// column before it is a fingerprint's low half.
+    /// column before it is a fingerprint's low half; `dyn`, so that this is compiled once and not
+    /// for each kind of task that opens columns.
     fn open(
         column: &Computed,
         computed: &[Computed],
         catalog: &[CatalogColumn],
-        fingerprint: impl Fn(u32) -> bool,
+        fingerprint: &dyn Fn(u32) -> bool,
         batch_rows: usize,
         rows: usize,
     ) -> WcolResult<Self> {
@@ -298,7 +299,7 @@ impl Computing {
                 column,
                 computed,
                 catalog,
-                fingerprint,
+                &fingerprint,
                 batch_rows,
                 bound.rows,
             )?;

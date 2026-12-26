@@ -15,9 +15,9 @@ fn bytes_of(
 }
 use super::keys::Canonical;
 use super::*;
-use crate::agg::{merge_row, read_at, write_at, Agg, State};
+use crate::agg::{merge_row, Agg, State};
 use crate::pack::{Fixed, Segment, CANONICAL, MAX_FIXED};
-use crate::testutil::{open, row_of, upsert, Groups, Rng};
+use crate::testutil::{open, read_at, row_of, upsert, write_at, Groups, Rng};
 use crate::Invalid;
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -25,6 +25,20 @@ use std::mem::size_of;
 const AGGS: [Agg; 2] = [Agg::Count, Agg::SumInt];
 /// Count (1 word) and SumInt (3 words).
 const RW: usize = 4;
+
+/// Keep only the groups `keep` accepts, in id order, and rebuild the index over them. Sketches
+/// stay where they are: their slots move with their rows.
+fn retain(t: &mut GroupTable, keep: impl Fn(&[u8], &[u64]) -> bool) {
+    let mut row = vec![0; t.states.row_words()];
+    let mut ids: Vec<u32> = Vec::new();
+    for id in 0..t.len {
+        t.row(id, &mut row);
+        if keep(t.key(id), &row) {
+            ids.push(id as u32);
+        }
+    }
+    retain_ids(t, &mut ids);
+}
 
 /// A row counting `count` and summing `sum`.
 fn row(count: u64, sum: i128) -> [u64; RW] {
@@ -270,6 +284,8 @@ fn a_refused_growth_leaves_the_table_as_it_was() {
         grow(&mut t, Part::Keys, isize::MAX as usize),
         Err(ConfigError::OutOfMemory)
     );
+    // A size past the arena bytes a slot indexes, where a `usize` holds one.
+    #[cfg(target_pointer_width = "64")]
     assert_eq!(
         grow(&mut t, Part::Sketches, 1 << 32),
         Err(ConfigError::TooLarge)

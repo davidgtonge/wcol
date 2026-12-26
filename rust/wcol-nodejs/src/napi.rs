@@ -14,13 +14,14 @@ use std::cell::Cell;
 use std::ffi::{c_char, c_void};
 use std::mem::MaybeUninit;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use std::sync::{Arc, Once};
 use std::thread::{Builder, JoinHandle};
 
 use napi_sys::{self as sys, napi_callback_info, napi_env, napi_value};
 use wcol::alloc_track;
-use wcol::package::{cpu_runs_this, PANICKED};
+use wcol::package::{code, cpu_runs_this, PANICKED};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::gate::Gate;
 
@@ -108,8 +109,10 @@ impl Js {
     }
 }
 
-/// An exported function.
-pub type Function = fn(&Call) -> Result<Js, String>;
+/// An exported function. What it fails with is thrown with its class as the error's `code`
+/// ([`code`]), as a query's failure has: a failure of Node-API or of what `nodejs/` passed is a
+/// bug, as any error nobody classed.
+pub type Function = fn(&Call) -> WcolResult<Js>;
 
 /// One call of an exported function.
 pub struct Call {
@@ -119,7 +122,7 @@ pub struct Call {
 
 impl Call {
     /// Argument `at`, a string.
-    pub fn text(&self, at: usize) -> Result<String, String> {
+    pub fn text(&self, at: usize) -> WcolResult<String> {
         let (env, value) = (self.env, self.args[at]);
         let read = |to: *mut c_char, room| {
             // SAFETY: `env` and `value` are this call's; `to` is null, or has `room` bytes.
@@ -131,11 +134,11 @@ impl Call {
         let mut bytes = vec![0u8; read(null_mut(), 0)? + 1];
         let length = read(bytes.as_mut_ptr().cast(), bytes.len())?;
         bytes.truncate(length);
-        String::from_utf8(bytes).map_err(|err| err.to_string())
+        String::from_utf8(bytes).map_err(|err| err.to_string().into())
     }
 
     /// Argument `at`, a [`Js::Held`] of a `T`.
-    pub fn held<T: 'static>(&self, at: usize) -> Result<&T, String> {
+    pub fn held<T: 'static>(&self, at: usize) -> WcolResult<&T> {
         // SAFETY: `events.js` passes what `external` made, which lives while JavaScript holds it,
         // as this call's arguments do.
         let held = unsafe {
@@ -143,24 +146,24 @@ impl Call {
             let held = |to| sys::napi_get_value_external(env, value, to);
             &*given("a held value", held)?.cast::<Box<dyn Any + Send>>()
         };
-        let other = || format!("argument {at} is not a {}", type_name::<T>());
+        let other = || format!("argument {at} is not a {}", type_name::<T>()).into();
         held.downcast_ref().ok_or_else(other)
     }
 
     /// Run `work` on a thread of its own, giving it argument `at`, a function, to call. `gate`
-    /// ends it early, should the environment end before it does.
+    /// ends it early, should the environment end before it does; work with none runs to its end.
     pub fn spawn(
         &self,
         at: usize,
-        gate: &Arc<Gate>,
+        gate: Option<&Arc<Gate>>,
         work: impl FnOnce(Callback) + Send + 'static,
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         let env = self.env;
         // SAFETY: `env` is this call's.
         let name = unsafe { text(env, "wcol".into())? };
         let running = Box::into_raw(Box::new(Running {
             env,
-            gate: Arc::clone(gate),
+            gate: gate.cloned(),
             thread: Cell::new(None),
         }));
         // SAFETY: `running` lives until `ended` frees it: the function calls that once, when its
@@ -192,7 +195,10 @@ impl Call {
                 alloc_track::init_thread();
                 work(callback);
             });
-            let thread = thread.map_err(|err| format!("start a thread: {err}"))?;
+            // The machine has no thread to give, which it may have later.
+            let thread = thread.map_err(|err| {
+                WcolError::new(ErrorClass::Retryable, format!("start a thread: {err}"))
+            })?;
             (*running).thread.set(Some(thread));
         }
         Ok(())
@@ -239,7 +245,7 @@ impl Drop for Callback {
 /// A query's thread, as its environment holds it.
 struct Running {
     env: napi_env,
-    gate: Arc<Gate>,
+    gate: Option<Arc<Gate>>,
     thread: Cell<Option<JoinHandle<()>>>,
 }
 
@@ -255,7 +261,9 @@ impl Running {
 unsafe extern "C" fn leave(running: *mut c_void) {
     // SAFETY: `ended` frees it, and removes this hook first.
     let running = unsafe { &*running.cast::<Running>() };
-    running.gate.stop();
+    if let Some(gate) = &running.gate {
+        gate.stop();
+    }
     running.join();
 }
 
@@ -383,10 +391,11 @@ unsafe extern "C" fn enter(env: napi_env, info: napi_callback_info) -> napi_valu
         };
         let ran = catch_unwind(AssertUnwindSafe(|| function(&Call { env, args })));
         let ran = ran.unwrap_or_else(|_| Err(PANICKED.into()));
-        let made = ran.and_then(|value| js(env, value));
+        let made = ran.and_then(|value| Ok(js(env, value)?));
         made.unwrap_or_else(|why| {
-            let why = why.replace('\0', "") + "\0";
-            sys::napi_throw_error(env, null(), why.as_ptr().cast());
+            let code = format!("{}\0", code(why.class()));
+            let why = why.as_str().replace('\0', "") + "\0";
+            sys::napi_throw_error(env, code.as_ptr().cast(), why.as_ptr().cast());
             null_mut()
         })
     }

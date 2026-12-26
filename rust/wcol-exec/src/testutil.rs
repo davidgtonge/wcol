@@ -17,8 +17,8 @@ use crate::program::types::{AggExpr, AggKind};
 use crate::stream_pool::{
     PoolPorts, StreamPoolSession, STEP_FAILED, STEP_FINISHED, STEP_PROGRESS, STEP_SPILL_EXEC,
 };
+use crate::tasks::output::combine::testing::scan_stream;
 use crate::tasks::reduce::frames::decode;
-use crate::tasks::scan::combine::testing::scan_stream;
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::{
     decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, RunParts, RUN_PART_BYTES,

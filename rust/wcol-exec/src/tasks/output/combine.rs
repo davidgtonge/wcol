@@ -19,7 +19,7 @@
 //!
 //! Memory is fixed at open. A combiner that
 //! fills mid-batch is flushed, and the batch is taken again from the scanner
-//! ([`super::source::ParquetScan::lent`]) once the flush has gone: nothing is copied.
+//! ([`crate::tasks::scan::source::ParquetScan::lent`]) once the flush has gone: nothing is copied.
 //! The scanner still owns the fused selection for the lent batch. A residual mask is kept
 //! only when the batch filter ran. Resume re-reads those bits; groups die with a flush.
 
@@ -38,10 +38,10 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{holds_null, WcolBatch, WcolColumn};
 
-use super::program::Combine;
-use super::task::Written;
-use super::timings::{since, tick, Timings};
+use super::Written;
 use crate::tasks::reduce::{aggregate_class, combiner_config, frame_bytes, schema, Unsupported};
+use crate::tasks::scan::program::Combine;
+use crate::tasks::scan::timings::{since, tick, Timings};
 
 use agg_inputs::{agg_inputs, emptied, Failed};
 pub(crate) use hash::{route, RowHashes, ROW_HASH_BYTES};

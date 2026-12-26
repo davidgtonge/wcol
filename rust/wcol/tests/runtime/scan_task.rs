@@ -17,6 +17,7 @@ use wcol_exec::program::types::{CLAIM_SOURCE, NO_UNIT};
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::scan::program::{ScanOutput, ScanProgram};
 use wcol_exec::tasks::scan::task::{Action, ScanTask, Written};
+use wcol_exec::transport::spill::HostAnswer;
 use wcol_parquet::open_plan;
 use wcol_plan::plan::{plan_query_job, ExecutionPlan, PhysicalPlannerConfig, TaskProgram};
 
@@ -69,10 +70,6 @@ fn sent_columns(scan: &ScanProgram) -> Vec<ResultColumn> {
 
 /// How the test host answers the task.
 struct Host {
-    /// Give up on the first claim, which the scan asks again.
-    cancel_a_claim: bool,
-    /// Give up on the first read, which fails the scan.
-    cancel_a_read: bool,
     /// Each read's bytes go in parts of this size.
     part: usize,
     /// The port's slot, which the task's frames are written into.
@@ -80,8 +77,6 @@ struct Host {
 }
 
 const PLAIN: Host = Host {
-    cancel_a_claim: false,
-    cancel_a_read: false,
     part: usize::MAX,
     slot: 64 << 10,
 };
@@ -112,7 +107,7 @@ fn task_rows(file: &[u8], scan: &Scan, host: Host) -> Result<Vec<String>, String
 
 /// Run `scan`'s task to its end: reads wait until the task can do nothing else, then finish
 /// newest first; frames go through the port's slot.
-fn run_task(file: &[u8], scan: &Scan, mut host: Host) -> Result<Sent, String> {
+fn run_task(file: &[u8], scan: &Scan, host: Host) -> Result<Sent, String> {
     let mut task = ScanTask::open(&scan.program, host.slot).map_err(|err| err.to_string())?;
     let mut units = units(scan);
     let mut reads: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -132,10 +127,6 @@ fn run_task(file: &[u8], scan: &Scan, mut host: Host) -> Result<Sent, String> {
                 length,
             } if source == CLAIM_SOURCE => {
                 assert_eq!((offset, length), (0, 4));
-                if std::mem::take(&mut host.cancel_a_claim) {
-                    task.cancel_read(ticket).map_err(|err| err.to_string())?;
-                    continue;
-                }
                 let unit = units.pop_front().unwrap_or(NO_UNIT);
                 task.answer_claim(ticket, &unit.to_le_bytes())
                     .map_err(|err| err.to_string())?;
@@ -146,10 +137,6 @@ fn run_task(file: &[u8], scan: &Scan, mut host: Host) -> Result<Sent, String> {
                 length,
                 ..
             } => {
-                if std::mem::take(&mut host.cancel_a_read) {
-                    task.cancel_read(ticket).map_err(|err| err.to_string())?;
-                    continue;
-                }
                 let at = offset as usize;
                 reads.push((ticket, file[at..at + length as usize].to_vec()));
             }
@@ -177,7 +164,9 @@ fn run_task(file: &[u8], scan: &Scan, mut host: Host) -> Result<Sent, String> {
                 }
             }
             // Granted, as Workers' stream pool grants every growth.
-            Action::Grow => task.grown(true).map_err(|err| err.to_string())?,
+            Action::Grow => task
+                .grown(HostAnswer::Done)
+                .map_err(|err| err.to_string())?,
             Action::Finished => break,
         }
     }
@@ -248,8 +237,7 @@ fn scan_tasks_send_duckdbs_rows() {
     }
 }
 
-/// Reads finished newest first and in parts, frames cut to a slot of a few rows, and a claim the
-/// host gives up on, which is asked again.
+/// Reads finished newest first and in parts, and frames cut to a slot of a few rows.
 #[test]
 fn however_the_host_answers_the_rows_are_the_same() {
     let path = fixture_path("duckdb_nulls.parquet");
@@ -261,28 +249,10 @@ fn however_the_host_answers_the_rows_are_the_same() {
     for scan in scans {
         let expected = task_rows(&file, &scan, PLAIN).unwrap();
         for (part, slot) in [(1000, 64 << 10), (7, 256)] {
-            let host = Host {
-                cancel_a_claim: !scan.program.source.claim_units.is_empty(),
-                part,
-                slot,
-                ..PLAIN
-            };
+            let host = Host { part, slot };
             assert_eq!(task_rows(&file, &scan, host).unwrap(), expected);
         }
     }
-}
-
-#[test]
-fn a_read_the_host_gives_up_on_fails_the_task() {
-    let path = fixture_path("duckdb_nulls.parquet");
-    let file = std::fs::read(&path).unwrap();
-    let scan = scans(&path, "SELECT * FROM t", 1).remove(0);
-    let host = Host {
-        cancel_a_read: true,
-        ..PLAIN
-    };
-    let err = task_rows(&file, &scan, host).unwrap_err();
-    assert!(err.contains("scanner: Read("), "{err}");
 }
 
 /// The scanner fills each row's id with its source, its row group in the file, and its row in

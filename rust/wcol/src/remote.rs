@@ -16,7 +16,7 @@ use wcol_remote::web::{Address, Web};
 use wcol_remote::RemoteFile;
 
 use crate::native_job::{footer_range, is_csv, not_parquet, plan_failed};
-use crate::query::{is_elsewhere, OpenFile, Place, Table, Tables, REMOTE_READS};
+use crate::query::{elsewhere, Elsewhere, OpenFile, Place, Table, Tables, ToOpen, REMOTE_READS};
 use crate::run_native::RangeRead;
 
 /// How much of a file's end is read to open it: most footers, in the first request.
@@ -32,7 +32,7 @@ pub(crate) struct Stores {
 
 /// A file to open.
 enum Named<'a> {
-    Here(&'a Path, bool),
+    Here(ToOpen<'a>),
     S3(Arc<S3>, Object),
     Web(Arc<Web>, Address),
 }
@@ -41,7 +41,7 @@ enum Named<'a> {
 pub(crate) fn open(tables: Vec<Table>) -> WcolResult<(Tables, Stores)> {
     let mut stores = Stores::default();
     let tables = Tables::open_with(tables, |files| {
-        let files = files.map(|(path, uncut)| stores.named(path, uncut));
+        let files = files.map(|file| stores.named(file));
         let files = files.collect::<WcolResult<Vec<_>>>()?;
         // Files here are opened one after the other, without a thread.
         let at_once = match files.iter().all(|file| matches!(file, Named::Here(..))) {
@@ -49,7 +49,7 @@ pub(crate) fn open(tables: Vec<Table>) -> WcolResult<(Tables, Stores)> {
             false => REMOTE_READS,
         };
         concurrent::map(&files, at_once, |file| match file {
-            Named::Here(path, uncut) => OpenFile::here(path, *uncut),
+            Named::Here(file) => OpenFile::here(*file),
             Named::S3(s3, object) => parquet(s3, object.clone()),
             Named::Web(web, address) => parquet(web, address.clone()),
         })
@@ -58,28 +58,30 @@ pub(crate) fn open(tables: Vec<Table>) -> WcolResult<(Tables, Stores)> {
 }
 
 impl Stores {
-    fn named<'a>(&mut self, path: &'a Path, uncut: bool) -> WcolResult<Named<'a>> {
-        let Some(name) = path.to_str().filter(|_| is_elsewhere(path)) else {
-            return Ok(Named::Here(path, uncut));
-        };
-        if !name.to_ascii_lowercase().starts_with("http") {
-            let object = Object::parse(name)?;
-            one_parquet_file(&object.key, &['*', '?'])?;
-            let s3 = match &self.s3 {
-                Some(s3) => s3,
-                None => {
-                    let config = Config::of_process()?;
-                    self.s3.insert(Arc::new(S3::new(config, REMOTE_READS)))
-                }
-            };
-            return Ok(Named::S3(Arc::clone(s3), object));
+    fn named<'a>(&mut self, file: ToOpen<'a>) -> WcolResult<Named<'a>> {
+        match elsewhere(file.path) {
+            None => Ok(Named::Here(file)),
+            Some(Elsewhere::S3(name)) => {
+                let object = Object::parse(name)?;
+                one_parquet_file(&object.key, &['*', '?'])?;
+                let s3 = match &self.s3 {
+                    Some(s3) => s3,
+                    None => {
+                        let config = Config::of_process()?;
+                        self.s3.insert(Arc::new(S3::new(config, REMOTE_READS)))
+                    }
+                };
+                Ok(Named::S3(Arc::clone(s3), object))
+            }
+            Some(Elsewhere::Web(name)) => {
+                let address = Address::parse(name)?;
+                one_parquet_file(address.path(), &['*'])?;
+                let web = self
+                    .web
+                    .get_or_insert_with(|| Arc::new(Web::new(REMOTE_READS)));
+                Ok(Named::Web(Arc::clone(web), address))
+            }
         }
-        let address = Address::parse(name)?;
-        one_parquet_file(address.path(), &['*'])?;
-        let web = self
-            .web
-            .get_or_insert_with(|| Arc::new(Web::new(REMOTE_READS)));
-        Ok(Named::Web(Arc::clone(web), address))
     }
 
     /// What was asked of them all, if anything was.

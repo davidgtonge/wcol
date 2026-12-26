@@ -81,7 +81,10 @@ pub enum FloatRows<'a> {
 macro_rules! by_width {
     (IntRows, $rows:expr, |$v:ident| $body:expr) => {
         match $rows {
-            #[allow(clippy::useless_conversion)]
+            #[expect(
+                clippy::useless_conversion,
+                reason = "the body converts every width alike"
+            )]
             IntRows::I64($v) => $body,
             IntRows::I32($v) => $body,
             IntRows::Bools($v) => $body,
@@ -89,7 +92,10 @@ macro_rules! by_width {
     };
     (FloatRows, $rows:expr, |$v:ident| $body:expr) => {
         match $rows {
-            #[allow(clippy::useless_conversion)]
+            #[expect(
+                clippy::useless_conversion,
+                reason = "the body converts every width alike"
+            )]
             $crate::agg::FloatRows::F64($v) => $body,
             $crate::agg::FloatRows::F32($v) => $body,
         }

@@ -112,7 +112,12 @@ fn keep_from_moves_ids_from_a_middle_row() {
 fn keep_from_moves_byte_arrays_and_rebases_their_offsets() {
     let mut out = holding(Physical::ByteArray, IdRoom::None, &[1, 0, 1, 1]);
     let mut strings = *b"abcdefghij";
-    let Values::Bytes { offsets, used, .. } = &mut out.values else {
+    let Values::Bytes {
+        offsets,
+        layout: Layout::Packed { used },
+        ..
+    } = &mut out.values
+    else {
         unreachable!()
     };
     // "ab", NULL, "cdef", "ghi"; the last byte is not the column's.
@@ -129,7 +134,11 @@ fn keep_from_moves_byte_arrays_and_rebases_their_offsets() {
             nulls: &[0, 1, 1]
         }
     );
-    let Values::Bytes { used, .. } = out.values else {
+    let Values::Bytes {
+        layout: Layout::Packed { used },
+        ..
+    } = out.values
+    else {
         unreachable!()
     };
     assert_eq!(used, 7);
@@ -141,13 +150,12 @@ fn a_lent_view_is_starts_and_lengths_into_the_page() {
     let Values::Bytes {
         offsets,
         lengths,
-        lent,
-        ..
+        layout,
     } = &mut out.values
     else {
         unreachable!()
     };
-    *lent = true;
+    *layout = Layout::Lent;
     offsets[..3].copy_from_slice(&[4, 0, 7]);
     lengths[..3].copy_from_slice(&[2, 0, 3]);
     let page = b"xxxxabxxxdef";
@@ -169,13 +177,12 @@ fn keep_from_keeps_leftover_lent_rows_in_their_page() {
     let Values::Bytes {
         offsets,
         lengths,
-        lent,
-        ..
+        layout,
     } = &mut out.values
     else {
         unreachable!()
     };
-    *lent = true;
+    *layout = Layout::Lent;
     offsets[..3].copy_from_slice(&[4, 0, 7]);
     lengths[..3].copy_from_slice(&[2, 0, 3]);
     out.keep_from(1, &mut []);
@@ -209,7 +216,12 @@ fn keep_from_keeps_leftover_lent_rows_in_their_page() {
 fn keep_from_the_last_row_empties_the_output() {
     let mut out = holding(Physical::ByteArray, IdRoom::None, &[1, 1]);
     let mut strings = *b"abc";
-    let Values::Bytes { offsets, used, .. } = &mut out.values else {
+    let Values::Bytes {
+        offsets,
+        layout: Layout::Packed { used },
+        ..
+    } = &mut out.values
+    else {
         unreachable!()
     };
     offsets[..3].copy_from_slice(&[0, 1, 3]);

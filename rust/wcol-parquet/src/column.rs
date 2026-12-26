@@ -28,7 +28,7 @@ use std::ops::Range;
 
 pub use self::dictionaries::Dictionaries;
 use self::dictionaries::Dictionary;
-use self::output::{number_bytes, resolve, value_bytes, Mode, Values};
+use self::output::{number_bytes, resolve, value_bytes, Layout, Mode, Values};
 pub use self::output::{IdRoom, Output};
 
 use crate::arena::{Arena, TooLarge};
@@ -122,10 +122,10 @@ pub struct Context<'a> {
     /// What the scan does with the column: the predicates its pages evaluate, and whether its
     /// values are kept. Borrowed from the scan, which plans each column once.
     pub plan: &'a ColumnPlan,
-    /// Kernel coverage; `None` while only loading a page.
-    pub counters: Option<&'a mut crate::Counters>,
-    /// Page load versus value decode; `None` in tests that only check bytes.
-    pub source_ns: Option<&'a mut crate::SourceNs>,
+    /// Kernel coverage.
+    pub counters: &'a mut crate::Counters,
+    /// Page load versus value decode.
+    pub source_ns: &'a mut crate::SourceNs,
 }
 
 /// A column chunk being decoded.
@@ -310,24 +310,18 @@ impl ChunkReader {
                 (Phase::Reading(page), Unread::Skip(n)) if n > 0 => {
                     let started = crate::clock::tick();
                     let skipped = self.skip_rows(page, n, cx);
-                    if let Some(ns) = cx.source_ns.as_mut() {
-                        ns.decode += crate::clock::since(started);
-                    }
+                    cx.source_ns.decode += crate::clock::since(started);
                     skipped.map_err(|problem| self.error(problem))?;
                 }
                 (Phase::Reading(page), _) => {
                     let started = crate::clock::tick();
                     let read = self.read(page, to - out.rows, out, cx);
-                    if let Some(ns) = cx.source_ns.as_mut() {
-                        ns.decode += crate::clock::since(started);
-                    }
+                    cx.source_ns.decode += crate::clock::since(started);
                     match read.map_err(|problem| self.error(problem))? {
                         0 => return Ok(Fill::Reached),
                         read => {
                             out.rows += read;
-                            if let Some(c) = cx.counters.as_mut() {
-                                c.rows_decoded += read as u64;
-                            }
+                            cx.counters.rows_decoded += read as u64;
                         }
                     }
                 }
@@ -462,44 +456,53 @@ impl ChunkReader {
                 Mode::Values,
                 Values::Bytes {
                     offsets,
-                    used,
                     lengths,
-                    lent,
+                    layout,
                 },
             ) => {
-                if page.reader.lends_bytes() && (*lent || fresh) {
-                    *lent = true;
-                    let page_ptr = bytes.as_ptr() as usize;
-                    page.reader
-                        .consume_plain_bytes(bytes, present, |row, slice| match slice {
-                            Some(value) => {
-                                offsets[filled + row] = (value.as_ptr() as usize - page_ptr) as u32;
-                                lengths[filled + row] = value.len() as u32;
-                            }
-                            None => {
-                                offsets[filled + row] = 0;
-                                lengths[filled + row] = 0;
-                            }
-                        })
-                } else {
-                    *lent = false;
-                    let before = *used;
-                    let read = page.reader.read(
-                        bytes,
-                        present,
-                        Out::Bytes {
-                            ends: &mut offsets[filled + 1..],
-                            data: &mut *cx.strings,
-                            used,
-                            previous,
-                        },
-                    );
-                    if read.is_ok() {
-                        if let Some(c) = cx.counters.as_mut() {
-                            c.materialized_bytes += (*used - before) as u64;
-                        }
+                // A page that lends gives a batch its first rows, or more rows lent; any
+                // other packs. Lent rows hold none of the string region, so packing after
+                // them begins at its start.
+                *layout = match *layout {
+                    _ if page.reader.lends_bytes() && (*layout == Layout::Lent || fresh) => {
+                        Layout::Lent
                     }
-                    read
+                    Layout::Lent => Layout::Packed { used: 0 },
+                    packed @ Layout::Packed { .. } => packed,
+                };
+                match layout {
+                    Layout::Lent => {
+                        let page_ptr = bytes.as_ptr() as usize;
+                        page.reader
+                            .consume_plain_bytes(bytes, present, |row, slice| match slice {
+                                Some(value) => {
+                                    offsets[filled + row] =
+                                        (value.as_ptr() as usize - page_ptr) as u32;
+                                    lengths[filled + row] = value.len() as u32;
+                                }
+                                None => {
+                                    offsets[filled + row] = 0;
+                                    lengths[filled + row] = 0;
+                                }
+                            })
+                    }
+                    Layout::Packed { used } => {
+                        let before = *used;
+                        let read = page.reader.read(
+                            bytes,
+                            present,
+                            Out::Bytes {
+                                ends: &mut offsets[filled + 1..],
+                                data: &mut *cx.strings,
+                                used,
+                                previous,
+                            },
+                        );
+                        if read.is_ok() {
+                            cx.counters.materialized_bytes += (*used - before) as u64;
+                        }
+                        read
+                    }
                 }
             }
             (Mode::Values, Values::Ints(v)) => {
@@ -518,8 +521,8 @@ impl ChunkReader {
                 page.reader.read(bytes, present, out)
             }
         }?;
-        if let Some(c) = cx.counters.as_mut().filter(|_| mode == Mode::Values) {
-            c.value_bytes += number_bytes(values, read);
+        if mode == Mode::Values {
+            cx.counters.value_bytes += number_bytes(values, read);
         }
         if !cx.plan.preds.is_empty() {
             self.test_values(read, out, cx);
@@ -558,9 +561,7 @@ impl ChunkReader {
                 if cx.plan.materialize {
                     let read = (&ids[..filled], &present[..filled]);
                     resolve(read, self.entries(cx.dictionaries), values, 0);
-                    if let Some(c) = cx.counters.as_mut() {
-                        c.value_bytes += number_bytes(values, filled);
-                    }
+                    cx.counters.value_bytes += number_bytes(values, filled);
                 }
                 *mode = Mode::Values;
             }
@@ -595,7 +596,7 @@ impl ChunkReader {
             selection: cx.selection.as_deref_mut(),
             row_base: filled,
         };
-        let counters = cx.counters.as_deref_mut();
+        let counters = &mut *cx.counters;
         let read = match page.kernel {
             PageKernel::PlainInt32 { lo, hi } => {
                 let pass = |v| in_range(lo, hi, i32::from_le_bytes(v));
@@ -624,14 +625,16 @@ impl ChunkReader {
                 // get empty values, so that every row has its offsets for packing, filtering
                 // and keeping to go on from.
                 if let Values::Bytes {
-                    offsets,
-                    used,
-                    lent,
-                    ..
+                    offsets, layout, ..
                 } = values
                 {
-                    debug_assert!(!*lent, "a column only filtered is never lent");
-                    offsets[filled + 1..=filled + read].fill(*used as u32);
+                    debug_assert!(
+                        *layout != Layout::Lent,
+                        "a column only filtered is never lent"
+                    );
+                    if let Layout::Packed { used } = *layout {
+                        offsets[filled + 1..=filled + read].fill(used as u32);
+                    }
                 }
                 read
             }
@@ -642,9 +645,7 @@ impl ChunkReader {
         if page.kernel == PageKernel::DictFilter && cx.plan.materialize && *mode == Mode::Values {
             let read_ids = (&ids[filled..filled + read], &present[..read]);
             resolve(read_ids, self.entries(cx.dictionaries), values, filled);
-            if let Some(c) = cx.counters.as_mut() {
-                c.value_bytes += number_bytes(values, read);
-            }
+            cx.counters.value_bytes += number_bytes(values, read);
         }
         Ok(read)
     }
@@ -668,18 +669,17 @@ impl ChunkReader {
                 Values::Bytes {
                     offsets,
                     lengths,
-                    lent,
-                    ..
+                    layout,
                 } => {
                     // Lent values are where the page holds them; packed ones in the column's
                     // string region.
-                    let values = match *lent {
-                        true => ByteValues {
+                    let values = match layout {
+                        Layout::Lent => ByteValues {
                             offsets,
                             lengths: Some(lengths),
                             bytes: self.page(cx.arena).expect("a column's page is in its slot"),
                         },
-                        false => ByteValues {
+                        Layout::Packed { .. } => ByteValues {
                             offsets,
                             lengths: None,
                             bytes: cx.strings,
@@ -690,9 +690,7 @@ impl ChunkReader {
             }
         }
         if !cx.plan.materialize {
-            if let Some(c) = cx.counters.as_mut() {
-                c.filter_only_materialized_bytes += value_bytes(&out.values, filled, read);
-            }
+            cx.counters.filter_only_materialized_bytes += value_bytes(&out.values, filled, read);
         }
     }
 }

@@ -27,8 +27,7 @@ pub(super) enum Driver {
     Scan(Box<Reading<ScanTask>>),
     /// The Parquet concat: the file's bytes leave on output port 0.
     PageCopy(Box<Reading<PageCopy>>),
-    /// A join task: its build ports to their ends, then its probe ports. Native only, for now
-    /// (`docs/hash-join-plan.md`, decision 4): the Wasm builds leave it out.
+    /// A join task: its build ports to their ends, then its probe ports.
     Join(Box<Joining>),
 }
 
@@ -129,7 +128,7 @@ impl Driver {
             Driver::Reduce(task) => {
                 *touched |= 1;
                 let work = reduce::step_ports(inputs, outputs, error, task, max_work);
-                (work, task.spill.op_code() != 0)
+                (work, task.spill.waits())
             }
             // A finaliser's step says whether it waits on its host. One that reads rows or a
             // stream asks only once its queued rows have gone to port 0; a merge's reducer may
@@ -157,7 +156,7 @@ impl Driver {
     pub(super) fn is_finished(&self) -> bool {
         match self {
             // The reducer finishes only once its last output is in the slot.
-            Driver::Reduce(task) => task.finished,
+            Driver::Reduce(task) => task.finished(),
             Driver::Finalise(f) => f.finished(),
             Driver::Scan(scan) => scan.finished,
             Driver::PageCopy(copy) => copy.finished,

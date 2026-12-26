@@ -555,8 +555,6 @@ pub const DECODED_PER_FRAME_BYTE: usize = 9;
 pub struct RowBatchWcsIngress {
     carry: Carry,
     stream_complete: bool,
-    pub rows_received: u64,
-    pub batches_received: u64,
     batches: Vec<OwnedWcolBatch>,
     /// The dictionaries of the scope each source's last rows were in, and of its next, whose
     /// frames come before its rows. A source's rows in another scope forget its last one's, as
@@ -579,8 +577,6 @@ impl RowBatchWcsIngress {
         Self {
             carry: Carry::default(),
             stream_complete: false,
-            rows_received: 0,
-            batches_received: 0,
             batches: Vec::new(),
             dicts: HashMap::new(),
             scopes: HashMap::new(),
@@ -616,8 +612,6 @@ impl RowBatchWcsIngress {
         let Self {
             carry,
             stream_complete,
-            rows_received,
-            batches_received,
             batches,
             dicts,
             scopes,
@@ -635,8 +629,6 @@ impl RowBatchWcsIngress {
                     if let Some(last) = last.filter(|last| *last != scope) {
                         dicts.retain(|&(scope, _), _| scope != last);
                     }
-                    *rows_received += batch.row_count() as u64;
-                    *batches_received += 1;
                     batches.push(batch);
                 }
                 FRAME_SOURCE_END => {

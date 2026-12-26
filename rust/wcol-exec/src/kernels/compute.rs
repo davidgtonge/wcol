@@ -37,7 +37,7 @@ use ints::{Held, Ints};
 use number::Number;
 pub use strftime::Format;
 use strftime::Strftime;
-pub use text::{parses, Growth, Regex, Replace, REGEX_BYTES};
+pub use text::{parses, Growth, Regex, RegexError, Replace, REGEX_BYTES};
 use text::{seen_bytes, Text, TextView};
 
 /// What a scan gives its computed columns: batches of up to `batch_rows` rows, dictionaries

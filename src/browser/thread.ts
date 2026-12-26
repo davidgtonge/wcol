@@ -10,7 +10,7 @@ import { QUERY_SOURCE } from "../runtime/coordinator/job-flow.ts";
 import type { EdgeDestination, PreparedTask, RunnableTask, ScanOutput, ScanResult, SinkOutput, TaskOutput } from "../runtime/coordinator/run-graph.ts";
 import { errorReceipt, receiptError, WcolError, type ErrorReceipt } from "../runtime/error-class.ts";
 import { instantiateWasm } from "../runtime/host/wasm.ts";
-import { connect, givenBytes, moved, type Caller, type Moved, type Port } from "./calls.ts";
+import { connect, fromThread, givenBytes, moved, type Caller, type Moved, type Port } from "./calls.ts";
 import { blobSource, counted } from "./source.ts";
 import { querySpill, type SpillFile } from "./spill.ts";
 import { threadOf, type QueryMethods, type ThreadIo } from "./threads.ts";
@@ -74,7 +74,7 @@ function threadMethods(query: Caller<QueryMethods>, openSpill: () => Promise<Spi
     /** Port `i` leads to thread `i`, null at this one's own index; `blob` is the query's source, if a file. */
     connect: async ({ ports, file: blob }: { ports: readonly (MessagePort | null)[]; file?: Blob }) => {
       file = blob && counted(blobSource(blob));
-      peers = ports.map((port) => (port ? connect<PeerMethods>(port, { accept }) : undefined));
+      peers = ports.map((port) => (port ? connect<PeerMethods>(port, { accept: (edge: Edge) => accept({ ...edge, stream: fromThread(edge.stream) }) }) : undefined));
       for (const port of ports) port?.start();
       return nothing();
     },

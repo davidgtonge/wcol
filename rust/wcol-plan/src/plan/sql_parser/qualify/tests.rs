@@ -5,6 +5,7 @@ fn tables() -> Vec<TableShape<'static>> {
     let table = |name, columns: &[&'static str]| TableShape {
         name,
         columns: columns.to_vec(),
+        joins_on: vec![true; columns.len()],
         rows: 1,
         values: Box::new(|_| None),
     };

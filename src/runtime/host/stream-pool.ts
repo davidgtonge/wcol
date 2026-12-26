@@ -9,6 +9,7 @@ import type { PoolWasm } from "./wasm-stream.ts";
 import { errorClassOfCode, present, WcolError } from "../error-class.ts";
 import { wasmLastError, wasmMemoryU8 } from "./wasm.ts";
 import { stepAsk, type StepAsk } from "./pool-step.ts";
+import { RESIDENT_COMMAND, type ResidentCommand } from "./resident-graph.ts";
 import { pumpReadableToWriter } from "./pool-streams.ts";
 import { createPoolTiming, type PoolStats, type PoolTiming } from "./pool-timing.ts";
 import { deferred, type Deferred } from "../concurrency.ts";
@@ -56,7 +57,7 @@ export interface StreamPool {
   /** Initial resident load completed. The graph remains open. */
   readonly ready: Promise<void>;
   response(): Uint8Array;
-  request(kind: number, bytes: Uint8Array): Promise<Uint8Array>;
+  request(kind: ResidentCommand, bytes: Uint8Array): Promise<Uint8Array>;
   inputStreams: WritableStream<Uint8Array>[];
   outputStreams: ReadableStream<Uint8Array>[];
   /** Start pumping `stream` into ingress port `port`. One stream per port. */
@@ -188,7 +189,7 @@ function park(pool: Pool): void {
   pool.ready.resolve();
 }
 
-async function request(pool: Pool, kind: number, bytes: Uint8Array): Promise<Uint8Array> {
+async function request(pool: Pool, kind: ResidentCommand, bytes: Uint8Array): Promise<Uint8Array> {
   if (pool.phase.kind !== "parked") throw new WcolError("retryable", "resident graph is unavailable or busy");
   sendCommand(pool.wasm, pool.handle, kind, bytes);
   const answered = deferred();
@@ -585,7 +586,7 @@ function openSession(options: CreateStreamPoolOptions): { handle: number; reside
   const resident = wasm.wcs_sp_is_resident(handle) === 1;
   if (resident && residentMemoryLimitBytes !== undefined) {
     try {
-      sendCommand(wasm, handle, 0, memoryLimit(residentMemoryLimitBytes));
+      sendCommand(wasm, handle, RESIDENT_COMMAND.memoryLimit, memoryLimit(residentMemoryLimitBytes));
     } catch (error) {
       wasm.wcs_sp_close(handle);
       throw error;
@@ -604,7 +605,7 @@ function memoryLimit(limit: number): Uint8Array {
 }
 
 /** Give a resident graph a command, for its next steps to run. */
-function sendCommand(wasm: PoolWasm, handle: number, kind: number, bytes: Uint8Array): void {
+function sendCommand(wasm: PoolWasm, handle: number, kind: ResidentCommand, bytes: Uint8Array): void {
   const taken = lend(wasm, "resident command", bytes, (ptr) =>
     wasm.wcs_sp_command(handle, kind, ptr, bytes.byteLength),
   );

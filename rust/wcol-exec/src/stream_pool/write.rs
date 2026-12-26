@@ -2,7 +2,7 @@
 
 use wcol_data::error::{WcolError, WcolResult};
 
-use crate::tasks::scan::task::Written;
+use crate::tasks::output::Written;
 use crate::transport::ports::{OutPort, Ports, Wrote};
 
 /// Write what the task's `write` puts in `port`'s slot: whether it moved bytes on, or found

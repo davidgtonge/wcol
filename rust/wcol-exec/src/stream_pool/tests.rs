@@ -2,7 +2,8 @@ use super::driver::Driver;
 use super::reading::{self, HostReader, Reading};
 use super::*;
 use crate::tasks::finalise::{FinaliseInput, FinaliseProgram, FinaliseTask};
-use crate::tasks::scan::task::{Action as TaskAction, Written};
+use crate::tasks::output::Written;
+use crate::tasks::scan::task::Action as TaskAction;
 use crate::transport::ports::{OutPort, Wrote};
 
 /// Every slot in these tests: a row frame of one value fits, two do not.

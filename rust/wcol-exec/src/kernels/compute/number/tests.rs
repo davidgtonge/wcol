@@ -466,3 +466,15 @@ fn an_interval_moves_a_date_or_a_time() {
     assert_eq!(moved(1, hour), ints(expected));
     assert!(moved(0, i64::MAX).unwrap_err().contains("overflows"));
 }
+
+/// A quotient is a float's: a plan that asks for an integer one is refused when its scan opens,
+/// before any batch, as its planner's bug.
+#[test]
+fn an_integer_quotient_does_not_open() {
+    let expr = arith(ArithOp::Div, 0, 1, Type::Int);
+    let Err(error) = Number::new(&expr, &catalog(&[Int64, Int64]), |_| None, 4) else {
+        panic!("an integer quotient opened");
+    };
+    let said = "not a number expression: an integer quotient";
+    assert_eq!((error.class(), error.as_str()), (ErrorClass::Bug, said));
+}

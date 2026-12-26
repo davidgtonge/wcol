@@ -212,7 +212,6 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
         onPoolReady?.(ready);
       },
       readAt: (source, offset, length) => readSource(source, Number(offset), length),
-      yieldToEventLoop: heartbeat,
       onFailure: options.onFailure,
       onProgress: (info) => {
         publishProgress({
@@ -225,7 +224,6 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
         });
       },
       host: {
-        readAt: readSource,
         writePort: (port, chunk) => {
           const wait = performance.now();
           const wrote = write(port, chunk);

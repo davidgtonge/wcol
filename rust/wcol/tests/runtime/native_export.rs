@@ -1274,3 +1274,72 @@ fn a_window_sum_is_typed_over_whatever_its_scans_read() {
         );
     }
 }
+
+/// A SUM past BIGINT answers as rows, in text. A Parquet file's column and a nested query's
+/// table hold an integer SUM as BIGINT, so exporting one, or reading it in an outer query, is
+/// refused by the column's name and the value: an aggregate's and a window's alike, by one
+/// root and by four reducers or window tasks. It is the rows' own value, not a bug of WCOL's.
+#[test]
+fn a_sum_past_bigint_is_refused_where_it_must_be_held_as_one() {
+    let folder = Folder::new("past-bigint");
+    let t = folder.join("t.csv");
+    let mut rows = String::from("g,a,b\n");
+    for i in 0..40_i64 {
+        rows += &format!(
+            "{},{i},{}\n",
+            i % 5,
+            (i % 5 + 1) * 1_000_000_000_000_000_000
+        );
+    }
+    fs::write(&t, rows).unwrap();
+    let tables = [("t", t.clone())];
+    let grouped = "SELECT g, SUM(b) AS s FROM t GROUP BY g";
+    let windowed = "SELECT g, a, SUM(b) OVER (PARTITION BY g) AS s FROM t";
+    let nested = [
+        format!("SELECT g, SUM(s) AS ss FROM ({grouped}) x GROUP BY g ORDER BY ss"),
+        format!("WITH x AS ({grouped}) SELECT g, s FROM x WHERE g > 1 ORDER BY g"),
+        format!(
+            "SELECT g, a, SUM(s) OVER (PARTITION BY g) AS ss FROM ({windowed}) x ORDER BY g, a"
+        ),
+        format!("SELECT g, MAX(s) AS m FROM ({windowed}) x GROUP BY g ORDER BY g"),
+    ];
+    let refused = |err: WcolError, sql: &str| {
+        assert_eq!(err.class(), ErrorClass::Refused, "{sql}: {err:?}");
+        let said = "column s holds 16000000000000000000, past BIGINT: a Parquet file, and a \
+                    nested query, hold an integer SUM as BIGINT";
+        // Whichever group past BIGINT a task writes first is the one it names: not the first
+        // group, whose sum fits.
+        let mut past = (2..=5).map(|g| said.replace("16", &(8 * g).to_string()));
+        let named = past.any(|said| err.as_str().ends_with(&said));
+        assert!(named, "{sql}: {err:?}");
+    };
+    for reducers in [None, Some(4)] {
+        let run = FileRun {
+            table: "t",
+            types: &[],
+            batch_rows: 1024,
+            nodes: 3,
+            executor: threads(),
+            budget: Some(BUDGET),
+            hash_reducers: reducers,
+        };
+        let listed = [("t", vec![t.clone()])];
+        let answered = |sql: &str| staged_tables_answer(&listed, sql, &run).map_err(|(_, err)| err);
+        for (at, sql) in [grouped, windowed].into_iter().enumerate() {
+            let sql = format!("{sql} ORDER BY s, g");
+            let rows = json_rows(&answered(&sql).unwrap(), false);
+            assert!(
+                rows[0].ends_with(r#""8000000000000000000"]"#),
+                "{sql}: {rows:?}"
+            );
+            let out = folder.join(&format!("out-{at}-{}.parquet", reducers.is_some()));
+            let err =
+                export_tables(&tables, &sql, Target::File(out.clone()), reducers).unwrap_err();
+            refused(err, &sql);
+            assert!(!out.exists(), "{sql}");
+        }
+        for sql in &nested {
+            refused(answered(sql).unwrap_err(), sql);
+        }
+    }
+}

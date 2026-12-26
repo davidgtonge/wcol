@@ -7,8 +7,8 @@
 use crate::plan::execution_graph::{build_join_graph, ExecutionPlan};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
-    join_shape, join_task_count, row_id_column, ParquetMetadataCatalog, PhysicalPlannerConfig,
-    ScanPlan, Sink, WcolPhysicalPlan, MAX_SIDE_SCANS,
+    join_shape, join_task_count, row_id_column, LeafStats, ParquetMetadataCatalog,
+    PhysicalPlannerConfig, ScanPlan, Sink, WcolPhysicalPlan, MAX_SIDE_SCANS,
 };
 use crate::plan::query_dispatch::{
     computed_catalog_column, leaf_columns, lower_rows, node_programs, row_id_catalog_column,
@@ -297,31 +297,12 @@ fn sent_bytes(files: &TableFiles<'_>, side: &WcolLogicalPlan) -> u64 {
 
 /// The statistics of a join's columns, each side's after the other's, `widths` wide.
 fn joined_metadata(tables: &[Table<'_>; 2], widths: [u32; 2]) -> ParquetMetadataCatalog {
-    fn append<T: Clone>(to: &mut Vec<T>, from: &[T], width: u32, unknown: T) {
-        let start = to.len();
-        to.extend(from.iter().take(width as usize).cloned());
-        to.resize(start + width as usize, unknown);
-    }
     let mut out = ParquetMetadataCatalog::default();
     for (table, width) in tables.iter().zip(widths) {
-        let from = &table.metadata;
-        append(&mut out.leaf_physical, &from.leaf_physical, width, None);
-        append(
-            &mut out.leaf_distinct_upper,
-            &from.leaf_distinct_upper,
-            width,
-            None,
-        );
-        append(
-            &mut out.leaf_dictionary_bytes,
-            &from.leaf_dictionary_bytes,
-            width,
-            None,
-        );
-        append(&mut out.leaf_min_i64, &from.leaf_min_i64, width, None);
-        append(&mut out.leaf_max_i64, &from.leaf_max_i64, width, None);
-        append(&mut out.leaf_min_bytes, &from.leaf_min_bytes, width, None);
-        append(&mut out.leaf_max_bytes, &from.leaf_max_bytes, width, None);
+        let from = table.metadata.leaves.iter().take(width as usize).cloned();
+        let end = out.leaves.len() + width as usize;
+        out.leaves.extend(from);
+        out.leaves.resize(end, LeafStats::default());
     }
     out.row_id = row_id_column((widths[0] + widths[1]) as usize);
     out

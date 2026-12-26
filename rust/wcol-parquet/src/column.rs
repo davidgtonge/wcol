@@ -160,8 +160,10 @@ enum Unread {
 }
 
 /// Where a column is in its chunk's pages.
-// A reader is large, but boxing it would allocate per page; a column's phase stays in place.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a reader is large, but boxing it would allocate per page; a column's phase stays in place"
+)]
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     /// The next page has not begun.

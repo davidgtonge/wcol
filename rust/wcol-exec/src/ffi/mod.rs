@@ -3,7 +3,7 @@
 //! `pool::resident::RESIDENT_FFI`; the coordinator also keeps `json::JSON_FFI`, and with
 //! `kmeans` `kmeans::ITERATIVE_COORDINATOR_FFI`.
 
-#![allow(unsafe_code)]
+#![expect(unsafe_code, reason = "the exports read what the host's pointers name")]
 
 #[cfg(feature = "coordinator")]
 pub mod json;

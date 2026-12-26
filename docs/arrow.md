@@ -128,8 +128,9 @@ let tables = Tables::open(files)?.with_arrow("orders", table)?;
 - **Scans read 32-bit signed and 64-bit numbers, floats, dates, times and text where they lie.** The
   rest is converted a batch at a time and not kept: NULLs, which Arrow has as bits, booleans,
   integers of other widths, decimals, where each text of a dictionary is, and the text of views.
-- **Each batch must have the columns the reader's schema says.** One that does not is refused. An
-  error of the reader's own is what `table` returns.
+- **Each batch must have the columns the reader's schema says.** One that does not is refused, as
+  is a NULL where that schema says there is none. An error of the reader's own is what `table`
+  returns.
 - **It has no statistics,** so a filter reads every row of its columns, where in a Parquet file it
   may skip some.
 

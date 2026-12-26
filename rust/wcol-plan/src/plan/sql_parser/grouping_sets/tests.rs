@@ -50,10 +50,10 @@ fn each_set_is_a_query_of_a_union() {
             "SELECT a, COUNT(*) AS n FROM (SELECT DISTINCT a, b FROM t) d GROUP BY ROLLUP (a)"
                 .to_string(),
             format!(
-                "WITH \"#s2\" AS (SELECT DISTINCT a, b FROM t) \
+                "WITH \"#t2\" AS (SELECT DISTINCT a, b FROM t) \
                  SELECT \"#r0\" AS a, \"#r1\" AS n FROM (\
-                 SELECT a AS \"#r0\", COUNT(*) AS \"#r1\" FROM \"#s2\" d GROUP BY a UNION ALL \
-                 SELECT {NULL_A} AS \"#r0\", COUNT(*) AS \"#r1\" FROM \"#s2\" d)"
+                 SELECT a AS \"#r0\", COUNT(*) AS \"#r1\" FROM \"#t2\" d GROUP BY a UNION ALL \
+                 SELECT {NULL_A} AS \"#r0\", COUNT(*) AS \"#r1\" FROM \"#t2\" d)"
             ),
         ),
     ] {

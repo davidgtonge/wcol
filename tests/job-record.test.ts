@@ -63,6 +63,7 @@ describe("reading a stored job record", () => {
     assert.equal(readJobRecord({ ...openJob(), kind: "csv" }), undefined);
     assert.equal(readJobRecord({ ...openJob(), executionAttempt: "1" }), undefined);
     assert.equal(readJobRecord({ ...openJob(), errorClass: "fatal" }), undefined);
+    assert.equal(readJobRecord({ ...openJob(), durableOutputs: 1 }), undefined);
   });
 
   it("refuses a failed job that does not say why, and a completed one without its kind's result", () => {
@@ -101,6 +102,7 @@ describe("every record the coordinator writes", () => {
       openJob({ executionAttempt: MAX_ATTEMPTS, failedAttempts: MAX_ATTEMPTS - 1 }),
       openJob({ publishing: { tries: 1 } }),
       openJob({ publishing: { tries: MAX_ATTEMPTS } }),
+      openJob({ executionAttempt: 2, failedAttempts: 1, durableOutputs: { attempt: 1 } }),
       openJob({ reducerRuntime: "container", reducerInstance: "standard-1", maxActiveIngress: 4 }),
     ];
     const written = [
@@ -134,7 +136,8 @@ describe("a stored record that cannot be read", () => {
 
 describe("a job's transitions", () => {
   it("completes with its kind's result, and keeps nothing of the attempts that failed before", () => {
-    const job = openJob({ publishing: { tries: 2 }, error: "connection reset", errorClass: "retryable", leaseUntil: 99, failedAttempts: 1 });
+    const unfinished = { publishing: { tries: 2 }, durableOutputs: { attempt: 1 }, error: "connection reset", errorClass: "retryable" } as const;
+    const job = openJob({ ...unfinished, leaseUntil: 99, failedAttempts: 1 });
     const completed = completedJob(job, results[1]!);
     assert.deepEqual(completed, {
       jobId: "job",

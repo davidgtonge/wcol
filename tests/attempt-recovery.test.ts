@@ -14,12 +14,11 @@ import {
   MAX_ATTEMPTS,
   outputsKey,
   RENEW_MS,
-  taskKey,
 } from "../cloudflare/src/coordinator/record.ts";
 import { noteBeat, startRenewal, watchStall } from "../cloudflare/src/coordinator/renewal.ts";
 import { attemptKey } from "../src/runtime/coordinator/unit-claims.ts";
 import { finishPrepared } from "../cloudflare/src/coordinator/finish.ts";
-import type { Prepared } from "../cloudflare/src/coordinator/plan.ts";
+import { loadPrepared, type Prepared } from "../cloudflare/src/coordinator/plan.ts";
 import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
 import { rememberSlots } from "../cloudflare/src/coordinator/slots.ts";
 import { graphJobStatus, inlineDelivery, recoverGraphJob } from "../cloudflare/src/coordinator/submit.ts";
@@ -533,7 +532,8 @@ describe("alarm recovery", () => {
     assert.equal(job().error, `publishing failed ${MAX_ATTEMPTS} times: attempt 1 was lost`);
   });
 
-  it("commits outputs that survived a lost attempt as the next attempt, which it claims", async () => {
+  /** A coordinator holding an export of `flat.parquet` on its first attempt, as stored for recovery, and the export's sink tasks. */
+  async function exportJob() {
     const coordinatorWasm = await instantiateCoordinatorWasm();
     const footer = await readParquetFooter(async (offset, length) => flat.subarray(offset, offset + length), flat.byteLength);
     const planned = planJob(coordinatorWasm, {
@@ -548,24 +548,59 @@ describe("alarm recovery", () => {
     });
     assert.equal(planned.kind, "parquet");
     assert.equal(planned.graph.kind, "graph");
-    if (planned.graph.kind !== "graph") return;
-    const { ctx, job, objects, rows, pending } = coordinator(record({ failedAttempts: 0, graphDigest: "d", leaseUntil: 0 }));
-    objects.set("flat.parquet", flat);
-    objects.set(descriptorKey("job", "d"), JSON.stringify(descriptor));
-    objects.set(graphObjectKey("job", "d"), planned.graphWire);
-    // Attempt 1 recorded every sink's output, then was lost before it published.
-    const sinks = sinkTaskIds(planned.graph);
-    objects.set(outputsKey("job", 1), JSON.stringify(sinks.map((taskId) => ({ taskId, objectKey: `out/${taskId}.parquet`, bytes: 3, partitionValues: [] }))));
-    for (const taskId of sinks) {
-      objects.set(`out/${taskId}.parquet`, "abc");
-      rows.set(taskKey("job", taskId), { taskId, state: "durable", executionAttempt: 1, requestCount: 0, fetchedBytes: 0, outputsKey: outputsKey("job", 1) });
-    }
-    await recoverGraphJob(ctx);
-    await Promise.all(pending);
+    if (planned.graph.kind !== "graph") throw new Error("the export has no graph");
+    const held = coordinator(record({ failedAttempts: 0, graphDigest: "d", leaseUntil: 0 }));
+    held.objects.set("flat.parquet", flat);
+    held.objects.set(descriptorKey("job", "d"), JSON.stringify(descriptor));
+    held.objects.set(graphObjectKey("job", "d"), planned.graphWire);
+    return { ...held, sinks: sinkTaskIds(planned.graph) };
+  }
+
+  /** The job completed as attempt 2, publishing the objects attempt 1 wrote for `sinks`. */
+  function assertCommittedBySecond(job: () => StoredJob, objects: Map<string, string | Uint8Array>, sinks: readonly number[]): void {
     assert.equal(job().state, "completed");
     assert.equal(job().executionAttempt, 2);
     assert.equal(job().manifestKey, "_jobs/job/a2/manifest.json");
+    assert.equal(job().durableOutputs, undefined);
     const manifest = JSON.parse(String(objects.get("out/_manifest.json"))) as { parts: { attempt: number; objectKey: string }[] };
     assert.deepEqual(manifest.parts.map((part) => [part.attempt, part.objectKey]), sinks.map((taskId) => [2, `out/${taskId}.parquet`]));
+  }
+
+  it("commits outputs that survived a lost attempt as the next attempt, which it claims", async () => {
+    const { ctx, job, objects, rows, pending, sinks } = await exportJob();
+    // Attempt 1 recorded every sink's output, then was lost before it published.
+    rows.set(jobKey("job"), { ...job(), durableOutputs: { attempt: 1 } });
+    objects.set(outputsKey("job", 1), JSON.stringify(sinks.map((taskId) => ({ taskId, objectKey: `out/${taskId}.parquet`, bytes: 3, partitionValues: [] }))));
+    for (const taskId of sinks) objects.set(`out/${taskId}.parquet`, "abc");
+    await recoverGraphJob(ctx);
+    await Promise.all(pending);
+    assertCommittedBySecond(job, objects, sinks);
+  });
+
+  it("commits what an attempt recorded as written before it was lost, without running the graph again", async () => {
+    const { ctx, job, objects, io, pending, sinks } = await exportJob();
+    for (const taskId of sinks) objects.set(`out/${taskId}.parquet`, "abc");
+    const outputs = sinks.map((taskId) => ({ taskId, objectKey: `out/${taskId}.parquet`, bytes: 3, parts: 1, partitionValues: [] }));
+    const prepared = await loadPrepared(ctx, "job", descriptor, "d");
+    // Attempt 1 ran, and went away as it staged its manifest: before its publication began.
+    io.refusePut = (key) => key === "_jobs/job/a1/manifest.json";
+    await assert.rejects(finishPrepared(ctx, job(), prepared, { outputs }, 1, false), /R2 refused/);
+    assert.deepEqual([job().durableOutputs, job().publishing], [{ attempt: 1 }, undefined]);
+    io.refusePut = () => false;
+    await recoverGraphJob(ctx);
+    await Promise.all(pending);
+    assertCommittedBySecond(job, objects, sinks);
+  });
+
+  it("runs the graph again when an object the lost attempt recorded is gone", async () => {
+    const { ctx, job, objects, rows, pending, sinks } = await exportJob();
+    rows.set(jobKey("job"), { ...job(), durableOutputs: { attempt: 1 } });
+    objects.set(outputsKey("job", 1), JSON.stringify(sinks.map((taskId) => ({ taskId, objectKey: `out/${taskId}.parquet`, bytes: 3, partitionValues: [] }))));
+    await recoverGraphJob(ctx);
+    await Promise.all(pending);
+    // No node is bound here: the attempt that had to run a task fails, as one that reuses does not.
+    assert.equal(job().executionAttempt, 2);
+    assert.notEqual(job().state, "completed");
+    assert.ok(!objects.has("out/_manifest.json"));
   });
 });

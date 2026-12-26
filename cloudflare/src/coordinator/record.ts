@@ -1,7 +1,6 @@
 /**
- * A job's record and its task rows as storage holds them: their types, the one reading of each,
- * the record's transitions, their storage keys and the limits they count against. Pure: no R2
- * or SQLite calls, and no bindings.
+ * A job's record as storage holds it: its type, its one reading, its transitions, its storage
+ * keys and the limits it counts against. Pure: no R2 or SQLite calls, and no bindings.
  */
 import { CONTAINER_INSTANCES, type ContainerInstance } from "../node/containers.ts";
 import type { IcebergName, JobSourceLocation } from "../../../src/runtime/coordinator/plan-dispatch.ts";
@@ -48,6 +47,13 @@ type Unfinished = {
    * before it is made (`publicationTry`): one that takes its object with it is counted too.
    */
   publishing?: { tries: number };
+  /**
+   * The latest attempt whose output objects are all written, and listed in R2 at `outputsKey`:
+   * a later attempt may commit those rather than run the graph again (`survivingRun`). The
+   * list is in R2 because a task exporting by `partitionBy` can write thousands of objects,
+   * more than a storage value holds.
+   */
+  durableOutputs?: { attempt: number };
 };
 
 /** A job whose attempts go on. `error` is its last attempt's failure, if one failed. */
@@ -123,6 +129,10 @@ const isTime = (value: unknown): value is number => typeof value === "number" &&
 const unsetOr = (is: (value: unknown) => boolean, value: unknown): boolean => value === undefined || is(value);
 const isKind = (value: unknown): boolean => value === "json" || value === "parquet" || value === "model";
 const isPublishing = (value: unknown): boolean => value !== null && typeof value === "object" && "tries" in value && isCount(value.tries);
+const isDurableOutputs = (value: unknown): boolean => value !== null && typeof value === "object" && "attempt" in value && isCount(value.attempt);
+/** What a job that has not completed may be in the middle of, whatever its state. */
+const hasUnfinished = (row: Readonly<Record<string, unknown>>): boolean =>
+  isKind(row.kind) && unsetOr(isPublishing, row.publishing) && unsetOr(isDurableOutputs, row.durableOutputs);
 
 function hasJobFacts(row: Readonly<Record<string, unknown>>): boolean {
   const reducers =
@@ -166,9 +176,9 @@ function hasJobState(row: Readonly<Record<string, unknown>>): boolean {
     case "accepted":
     case "running":
       // Any string: a failure's message may be empty, and the retry it waits for must still read it.
-      return isKind(row.kind) && unsetOr(isPublishing, row.publishing) && unsetOr(isString, row.error) && unsetOr(isErrorClass, row.errorClass);
+      return hasUnfinished(row) && unsetOr(isString, row.error) && unsetOr(isErrorClass, row.errorClass);
     case "failed":
-      return isKind(row.kind) && unsetOr(isPublishing, row.publishing) && isString(row.error) && isErrorClass(row.errorClass);
+      return hasUnfinished(row) && isString(row.error) && isErrorClass(row.errorClass);
     case "completed":
       return hasJobResult(row);
     default:
@@ -217,7 +227,7 @@ export function publicationTry(job: OpenJob): OpenJob {
 /** `job` completed with `result`, which no attempt holds any more. Pure. */
 export function completedJob(job: OpenJob, result: JobResult): GraphJobRecord {
   if (job.kind !== result.kind) throw new WcolError("bug", `a ${job.kind} job completed with the result of a ${result.kind} job`);
-  const { state: _state, kind: _kind, publishing: _publishing, error: _error, errorClass: _errorClass, ...facts } = job;
+  const { state: _state, kind: _kind, publishing: _publishing, durableOutputs: _outputs, error: _error, errorClass: _errorClass, ...facts } = job;
   return { ...facts, ...result, state: "completed", leaseUntil: 0 };
 }
 
@@ -286,7 +296,6 @@ function failureMessage(step: NextStep, message: string): string {
 
 export const jobKey = (jobId: string) => `graph-job:${jobId}`;
 export const idempotencyKey = (key: string) => `graph-job-idempotency:${key}`;
-export const taskKey = (jobId: string, taskId: number) => `graph-job-task:${jobId}:${taskId}`;
 /** Content-addressed by the graph's digest: a second submission never overwrites the first's graph. */
 export const graphObjectKey = (jobId: string, digest: string) => `_jobs/${jobId}/graph-${digest}.bin`;
 export const descriptorKey = (jobId: string, digest: string) => `_jobs/${jobId}/descriptor-${digest}.json`;
@@ -336,17 +345,6 @@ export function taskSources(descriptor: Pick<JobDescriptor, "sources">): TaskSou
   });
 }
 
-type TaskRowFacts = { taskId: number; slot?: number; executionAttempt: number; requestCount: number; fetchedBytes: number };
-
-/**
- * A task's row in the job's storage. `pending`: as planned, from when the job is accepted.
- * `durable`: its output objects are written, which recovery may reuse and republish. The objects
- * themselves are in R2 at `outputsKey` (one list for the attempt): a task exporting by
- * `partitionBy` can write thousands, more than a storage value holds.
- */
-export type TaskRow = (TaskRowFacts & { state: "pending" }) | DurableTaskRow;
-export type DurableTaskRow = TaskRowFacts & { state: "durable"; outputsKey: string };
-
 /** One object an attempt committed, as `outputsKey` lists it. */
 export type CommittedObject = { taskId: number; objectKey: string; bytes: number; rows?: number; partitionValues: string[] };
 
@@ -366,28 +364,4 @@ export function committedObjects(list: string): CommittedObject[] {
   };
   if (!Array.isArray(objects) || !objects.every(isCommitted)) throw new WcolError("bug", "an attempt's list of outputs does not name its objects");
   return objects;
-}
-
-export function readDurableRow(row: unknown): DurableTaskRow | null {
-  const durable = row as Partial<DurableTaskRow> | undefined;
-  return durable?.state === "durable" && typeof durable.outputsKey === "string" ? (durable as DurableTaskRow) : null;
-}
-
-export function taskRows(
-  jobId: string,
-  graph: { tasks: readonly { id: number; slot: number; requestCount: number; fetchedBytes: number }[] } | null,
-  attempt: number,
-): { key: string; value: TaskRow }[] {
-  if (!graph) return [];
-  return graph.tasks.map((task) => ({
-    key: taskKey(jobId, task.id),
-    value: {
-      taskId: task.id,
-      slot: task.slot,
-      state: "pending",
-      executionAttempt: attempt,
-      requestCount: task.requestCount,
-      fetchedBytes: task.fetchedBytes,
-    },
-  }));
 }

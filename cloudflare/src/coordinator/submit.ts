@@ -1,15 +1,15 @@
 /**
  * `POST /jobs` on the coordinator, and alarm recovery. Both claim an attempt and run it
  * through `runClaimedAttempt`; the physical graph is executed by `runPrepared`, so this file
- * does not schedule tasks. Storage holds job and task status only; the immutable graph and
- * its programs live in R2.
+ * does not schedule tasks. Storage holds the job's record only; the immutable graph and its
+ * programs live in R2.
  */
 import { chooseReducers, type ReducerChoice } from "./reducer-choice.ts";
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
 import { jobSources, type JobSources } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import type { StageSpan, StageSummary } from "../../../src/runtime/coordinator/stage-timeline.ts";
 import type { AttemptUsage } from "../../../src/runtime/coordinator/attempt-usage.ts";
-import { shouldArmAlarm, sinkTaskIds, sinksToReplay, type GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
+import { shouldArmAlarm, sinkTaskIds, sinksToReplay } from "../../../src/runtime/coordinator/job-replay.ts";
 import { classOf, WcolError } from "../../../src/runtime/error-class.ts";
 import { sha256Hex } from "../digest.ts";
 import { badRequest, errorJson, failureOf, json } from "../http.ts";
@@ -41,7 +41,6 @@ import {
   type CommittedObject,
   committedObjects,
   decideRetry,
-  readDurableRow,
   errorMessage,
   type GraphJobRecord,
   idempotencyKey,
@@ -50,10 +49,9 @@ import {
   jobKey,
   LEASE_MS,
   modelKey,
+  outputsKey,
   readJobRecord,
   requireJobRecord,
-  taskKey,
-  taskRows,
 } from "./record.ts";
 
 export async function arm(ctx: GraphJobContext, when = Date.now() + ALARM_MS): Promise<void> {
@@ -106,7 +104,7 @@ async function runClaimedAttempt(
     const latest = await updateAttempt(ctx, jobId, attempt, (record) => ({ ...record, state: "running" as const, leaseUntil: Date.now() + LEASE_MS }));
     if (!latest) return SUPERSEDED;
     const ran =
-      (await survivingRun(ctx, jobId, prepared)) ??
+      (await survivingRun(ctx, latest, prepared)) ??
       (await runPrepared(ctx, latest, prepared, attempt, options.failTaskId, options.planSpan));
     await options.beforeCommit?.();
     return await finishPrepared(ctx, latest, prepared, ran, attempt, options.deliverInline());
@@ -128,21 +126,15 @@ async function storedJob(ctx: GraphJobContext): Promise<GraphJobRecord | undefin
   return undefined;
 }
 
-/** Each durable task's committed objects, read from the attempt lists its rows name. */
-async function durableOutputs(ctx: GraphJobContext, jobId: string, graph: GraphPlan, bucket: R2OutputBucket): Promise<Map<number, CommittedObject[]>> {
-  const lists = new Map<string, CommittedObject[]>();
+/** The objects the job's earlier attempt recorded as written (`durableOutputs`), by the task that wrote them. */
+async function durableOutputs(ctx: GraphJobContext, job: OpenJob): Promise<Map<number, CommittedObject[]>> {
   const byTask = new Map<number, CommittedObject[]>();
-  for (const task of graph.tasks) {
-    const row = readDurableRow(await ctx.store.get(taskKey(jobId, task.id)));
-    if (!row) continue;
-    let list = lists.get(row.outputsKey);
-    if (!list) {
-      const object = await bucket.get(row.outputsKey);
-      list = object?.body ? committedObjects(await object.text()) : [];
-      lists.set(row.outputsKey, list);
-    }
-    const objects = list.filter((object) => object.taskId === task.id);
-    if (objects.length > 0) byTask.set(task.id, objects);
+  if (!job.durableOutputs) return byTask;
+  const list = await outputBucket(ctx.env).get(outputsKey(job.jobId, job.durableOutputs.attempt));
+  for (const object of list?.body ? committedObjects(await list.text()) : []) {
+    const objects = byTask.get(object.taskId);
+    if (objects) objects.push(object);
+    else byTask.set(object.taskId, [object]);
   }
   return byTask;
 }
@@ -168,14 +160,14 @@ async function verifiedOutputs(bucket: R2OutputBucket, outputs: ReadonlyMap<numb
  * and are still in R2 at their recorded size: the attempt commits them, through the same
  * finish, rather than running the graph again. A job of steps always runs again.
  */
-async function survivingRun(ctx: GraphJobContext, jobId: string, prepared: Prepared): Promise<GraphRun | undefined> {
+async function survivingRun(ctx: GraphJobContext, job: OpenJob, prepared: Prepared): Promise<GraphRun | undefined> {
   const { graph, plan } = prepared;
   if (!graph || plan.kind !== "parquet") return undefined;
   // `graph` is a job of steps' first, and its outputs are its last graph's, numbered as that
   // one's tasks: the first's sinks among them do not say that every file is there.
   if (plan.step) return undefined;
-  const { store } = sinkTarget(ctx.env, prepared.descriptor, jobId, 0, undefined);
-  const survivors = await verifiedOutputs(store, await durableOutputs(ctx, jobId, graph, outputBucket(ctx.env)));
+  const { store } = sinkTarget(ctx.env, prepared.descriptor, job.jobId, 0, undefined);
+  const survivors = await verifiedOutputs(store, await durableOutputs(ctx, job));
   if (sinksToReplay(graph, new Set(survivors.keys())).length > 0) return undefined;
   return { outputs: sinkTaskIds(graph).flatMap((taskId) => (survivors.get(taskId) ?? []).map((object) => ({ ...object, parts: 1 }))) };
 }
@@ -378,15 +370,10 @@ function newJobRecord(request: JobRequest, prepared: Prepared, reducers: Reducer
 }
 
 /**
- * Store the job, its key and its task rows, and arm its alarm, in one transaction: unless a job
- * already holds its key or its id. Then nothing is written, and that holder is the answer.
+ * Store the job and its key, and arm its alarm, in one transaction: unless a job already holds
+ * its key or its id. Then nothing is written, and that holder is the answer.
  */
-async function insertJob(
-  ctx: GraphJobContext,
-  record: GraphJobRecord,
-  prepared: Prepared,
-  claim: { key: string | undefined; fingerprint: string },
-): Promise<Holder | undefined> {
+async function insertJob(ctx: GraphJobContext, record: GraphJobRecord, claim: { key: string | undefined; fingerprint: string }): Promise<Holder | undefined> {
   const { jobId } = record;
   const { key, fingerprint } = claim;
   return ctx.transaction(async (txn) => {
@@ -396,7 +383,6 @@ async function insertJob(
     if (named != null) return { by: "job id", jobId, fingerprint: requireJobRecord(named).requestFingerprint };
     await txn.put(jobKey(jobId), record);
     if (key) await txn.put(idempotencyKey(key), { jobId, fingerprint } satisfies IdempotencyRow);
-    for (const row of taskRows(jobId, prepared.graph, 1)) await txn.put(row.key, row.value);
     await txn.setAlarm?.(record.createdAt + ALARM_MS);
     return undefined;
   });
@@ -425,7 +411,7 @@ async function admitJob(ctx: GraphJobContext, request: JobRequest): Promise<Admi
     }
     const digest = await sha256Hex(prepared.graphWire);
     const record = newJobRecord(request, prepared, reducers, fingerprint, digest, Date.now());
-    const holder = await insertJob(ctx, record, prepared, { key, fingerprint });
+    const holder = await insertJob(ctx, record, { key, fingerprint });
     if (holder) return repeatOf(holder, fingerprint);
     accepted = true;
     return { kind: "accepted", job: { record, prepared, digest, planSpan, failTaskId: request.failTaskId } };

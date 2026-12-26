@@ -1,5 +1,4 @@
 /** Commit one attempt: record outputs, then publish JSON, Parquet, an append or a model. */
-import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
 import { type ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
 import { outputBucket, type Prepared } from "./plan.ts";
 import { publicationOf, publishAppend, publishModel, publishParquet } from "./publish.ts";
@@ -10,23 +9,20 @@ import type { GraphJobContext } from "./context.ts";
 import {
   type CommittedObject,
   completedJob,
-  type DurableTaskRow,
   type GraphJobRecord,
   jobKey,
   outputsKey,
   requireJobRecord,
-  taskKey,
 } from "./record.ts";
 import type { GraphRun } from "./run.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 
 /**
- * Record the attempt's outputs: their list in R2, then each writing task as durable, while the
- * attempt holds the job. Whether it still did.
+ * Record the attempt's outputs: their list in R2, then on the job's record that the attempt
+ * wrote them all (`durableOutputs`), while it holds the job. Whether it still did.
  */
-async function rememberOutputs(ctx: GraphJobContext, job: GraphJobRecord, graph: GraphPlan, outputs: ObjectPart[], attempt: number): Promise<boolean> {
+async function rememberOutputs(ctx: GraphJobContext, jobId: string, outputs: ObjectPart[], attempt: number): Promise<boolean> {
   if (outputs.length === 0) return true;
-  const key = outputsKey(job.jobId, attempt);
   const committed: CommittedObject[] = outputs.map(({ taskId, objectKey, bytes, rows, partitionValues }) => ({
     taskId: taskId ?? -1,
     objectKey,
@@ -34,24 +30,8 @@ async function rememberOutputs(ctx: GraphJobContext, job: GraphJobRecord, graph:
     rows,
     partitionValues,
   }));
-  await outputBucket(ctx.env).put(key, JSON.stringify(committed));
-  const held = await updateAttempt(ctx, job.jobId, attempt, async (record, txn) => {
-    for (const taskId of new Set(committed.map((object) => object.taskId))) {
-      const task = graph.tasks.find((item) => item.id === taskId);
-      const row: DurableTaskRow = {
-        taskId,
-        slot: task?.slot,
-        state: "durable",
-        executionAttempt: attempt,
-        requestCount: task?.requestCount ?? 0,
-        fetchedBytes: task?.fetchedBytes ?? 0,
-        outputsKey: key,
-      };
-      await txn.put(taskKey(job.jobId, taskId), row);
-    }
-    return record;
-  });
-  return held !== undefined;
+  await outputBucket(ctx.env).put(outputsKey(jobId, attempt), JSON.stringify(committed));
+  return (await updateAttempt(ctx, jobId, attempt, (record) => ({ ...record, durableOutputs: { attempt } }))) !== undefined;
 }
 
 /**
@@ -111,7 +91,7 @@ export async function finishPrepared(
   if (latest.executionAttempt !== attempt) return SUPERSEDED;
   // The graph that wrote the outputs: a job of steps writes them from its last.
   const graph = ran.graph ?? prepared.graph;
-  if (graph && !(await rememberOutputs(ctx, job, graph, ran.outputs, attempt))) return SUPERSEDED;
+  if (graph && !(await rememberOutputs(ctx, job.jobId, ran.outputs, attempt))) return SUPERSEDED;
   if (prepared.plan.kind === "json") {
     const text = ran.jsonText;
     if (text === undefined) throw new WcolError("bug", "json job execution returned no result");

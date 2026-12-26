@@ -38,7 +38,6 @@ serde = { version = "1", features = ["derive"] }
 # Tests read answers back exactly: WCOL writes a double in all its digits, and serde_json's
 # default parser overflows on f64::MAX's 309.
 serde_json = { version = "1", features = ["float_roundtrip"] }
-# Reads exported Parquet files back in tests, as jobs read them.
 # The crate's own tests and examples, with the fakes they use (`test-support`).
 wcol = { path = ".", default-features = false, features = ["test-support"] }
 

@@ -426,7 +426,10 @@ fn end_after(limit: Duration, export: Progress) -> WcolResult<()> {
     };
     (std::thread::Builder::new().spawn(end))
         .map(drop)
-        .map_err(|why| storage_failed("start a thread", why))
+        .map_err(|why| {
+            let why = format!("the thread that keeps --timeout did not start: {why}");
+            WcolError::new(ErrorClass::Retryable, why)
+        })
 }
 
 /// Have the process be ending, and remove the folder of an `export` that is unfinished, whose
@@ -525,7 +528,7 @@ fn remove_if_stopped(mut stopped: PipeReader, export: Progress) {
 /// The exit code of a command that failed with an error of `class` (`docs/command.md`, "Errors"),
 /// so that a script can tell a failure worth another try from one that fails again. What the
 /// user gave is 1, as any failure was before the classes had codes. A signal's is the shell's
-/// ([`remove_if_stopped`]).
+/// ([`remove_if_stopped`]), and a panic's is Rust's, 101.
 fn exit_code(class: ErrorClass) -> u8 {
     match class {
         ErrorClass::BadInput => 1,

@@ -1,0 +1,27 @@
+name: Feature
+description: SQL that WCOL refuses, a file it cannot read, or something else you need it to do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you want to do
+      description: The task, not the solution. A query WCOL refuses today, with its message, is a good start.
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: What you do today instead
+      description: A rewrite of the query, another engine, or nothing.
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: If you have one. For SQL, say what DuckDB does with the same query, as WCOL's answers are checked against DuckDB's.
+  - type: checkboxes
+    id: work
+    attributes:
+      label: Would you write it?
+      options:
+        - label: I would like to send a pull request for this

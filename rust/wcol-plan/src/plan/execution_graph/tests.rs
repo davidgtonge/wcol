@@ -308,6 +308,51 @@ fn a_partitioned_window_runs_on_window_tasks_then_one_root() {
     assert!(into_windows.iter().all(window));
 }
 
+/// The rows of a window written as Parquet in no order go to as many writers as the plan has room
+/// for, an equal share of the window tasks each; in an order, one root writes them.
+#[test]
+fn a_partitioned_window_in_no_order_has_several_writers() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/duckdb_nulls.parquet");
+    let (_, footer) = open_plan(&path).unwrap();
+    let writers = |sql: &str, room: u32| {
+        let mut config = PhysicalPlannerConfig {
+            min_bytes_per_node: 1,
+            cross_slot: CrossSlot::Thread,
+            sink: Sink::Parquet(ExportFormat::plain(1024)),
+            ..PhysicalPlannerConfig::for_coordinator(2)
+        };
+        config.hash_aggregate.reducers = Some(4);
+        config.hash_aggregate.max_shards = room;
+        let (exec, ..) =
+            crate::plan::plan_query_job(sql, &[("t", &footer)], 2, 1024, &config).unwrap();
+        let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
+            panic!("expected graph");
+        };
+        let windows = |id: u32| {
+            let into = edges.iter().filter(move |edge| edge.to == id);
+            into.map(|edge| edge.from).collect::<Vec<_>>()
+        };
+        parquet_export_shard_task_ids(&tasks, &edges)
+            .into_iter()
+            .map(windows)
+            .collect::<Vec<_>>()
+    };
+    let sql = "SELECT d, d AS e, row_number() OVER (PARTITION BY p ORDER BY d) AS r FROM t";
+    let shares = |sql: &str, room| -> Vec<usize> {
+        let written = writers(sql, room);
+        let mut windows = written.concat();
+        windows.sort_unstable();
+        windows.dedup();
+        assert_eq!(windows.len(), 4, "each window task has one writer");
+        written.iter().map(Vec::len).collect()
+    };
+    assert_eq!(shares(sql, 128), [1, 1, 1, 1]);
+    assert_eq!(shares(sql, 3), [2, 2]);
+    assert_eq!(shares(sql, 1), [4]);
+    assert_eq!(shares(&format!("{sql} ORDER BY r"), 128), [4]);
+}
+
 #[test]
 fn host_stream_cap_is_128() {
     assert!(check_stream_pool_layout(128, 128, "test").is_ok());

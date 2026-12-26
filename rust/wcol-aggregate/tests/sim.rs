@@ -2788,6 +2788,23 @@ fn folding_many_pairs_into_few_groups_widens_or_spills_first() {
     }
 }
 
+/// Pairs that fit the table, but not the wider column their fold needs, spill to fold fewer at a
+/// time: into partitions the emptied table is widened for, so that none splits for want of it.
+#[test]
+fn a_fold_with_no_room_to_widen_spills_its_pairs_once() {
+    let shape = Distinct::Exact(Pairs::Numeric);
+    let pairs: Vec<_> = (0..3).flat_map(|a| pairs_of(a, 0..40)).collect();
+    let mut snap = shape.partial(&pairs);
+    let pairs = snap.groups.iter_mut();
+    pairs.for_each(|pair| pair.stats[1] = int_stat(200, 1));
+    let (bytes, payloads) = stream_of(&shape.schema(), vec![snap]);
+    let c = config(shape.schema(), 1, 200, 64);
+    let (out, stats) = run(c, vec![bytes], 1, 2_000, NEVER).unwrap();
+    let case = format!("{stats:?}");
+    assert_same(&shape.output(&out).0, &shape.expect(&payloads).0, &case);
+    assert_eq!((stats.spills, stats.split), (1, 0), "{case}");
+}
+
 /// A combiner of COUNT(DISTINCT)s alone updates no state: every pair it sends counts 0, the
 /// pairs of NULL values among them, and the reducer counts each group's present values,
 /// resident or spilled, as the rows hold them. Ungrouped, as Q4, and grouped, as Q8.
@@ -4465,8 +4482,10 @@ fn any_one_growth_refused_changes_no_group() {
         (c.block_memory, c.limit) = (blocks * c.io_bytes, limit.clone());
         let run = |nth: usize| {
             let (c, inputs) = (c.clone(), vec![stream.clone()]);
+            // Another seed a run: other stale answers, and other cuts of the input.
+            let seed = nth as u64;
             let (store, grants) = ((NEVER, INTACT, AS_ASKED), Grants::AllBut(nth));
-            let ran = on_host_thread(move || host_run(c, inputs, 1, 2_000, store, grants));
+            let ran = on_host_thread(move || host_run(c, inputs, seed, 2_000, store, grants));
             let (out, stats) = ran.unwrap();
             let case = format!("case {i}, growth {nth} refused: {stats:?}");
             assert_same(&read_output(&schema, &out).0, &expect, &case);
@@ -4590,4 +4609,104 @@ fn rows_that_hardly_repeat_bypass_the_lookup_and_rebuild_alike() {
             }
         }
     }
+}
+
+/// Random runs: of plain groups or a distinct count's pairs, light groups beside a heavy one,
+/// through tables of a few groups or of all, with blocks kept, growths granted and groups cut at
+/// random, by a host that answers late and out of turn ([`host_run`]). Each outputs the oracle's
+/// groups; one that does not runs alone by its number.
+#[test]
+fn random_runs_output_the_oracles_groups() {
+    const RUNS: u64 = 200;
+    let (mut split, mut refused, mut widened) = (0, 0, 0);
+    for nth in 0..RUNS {
+        let mut rng = Rng((nth + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let pick = |rng: &mut Rng, of: &[usize]| of[rng.below(of.len())];
+        let keys = [Keys::Numeric, Keys::Strings][rng.below(2)];
+        let shape = [
+            None,
+            None,
+            Some(Distinct::Exact(Pairs::Numeric)),
+            Some(Distinct::Exact(Pairs::Strings)),
+            Some(Distinct::Alone(Pairs::Numeric)),
+            Some(Distinct::Alone(Pairs::Ungrouped)),
+            Some(Distinct::WithSketch),
+        ][rng.below(7)];
+        let schema = shape.map_or(keys.schema(), Distinct::schema);
+        let (light, heavy) = (
+            pick(&mut rng, &[0, 5, 60, 400]),
+            pick(&mut rng, &[1, 50, 500]),
+        );
+        let mut rows = pairs_of(0, 0..heavy);
+        rows.extend((1..=light).flat_map(|a| pairs_of(a, 0..1 + a % 4)));
+        rows.extend_from_within(..rows.len() / 2);
+        if rng.below(3) > 0 {
+            for i in (1..rows.len()).rev() {
+                rows.swap(i, rng.below(i + 1));
+            }
+        }
+        let inputs = 1 + rng.below(4);
+        let mut snaps = vec![Vec::new(); inputs];
+        for rows in rows.chunks(pick(&mut rng, &[40, 700])) {
+            let snap = match shape {
+                None => snapshot(&mut rng, keys, rows.len(), light + heavy),
+                Some(shape) => {
+                    let mut snap = shape.partial(rows);
+                    // Counts that outgrow their column as they add up.
+                    if matches!(shape, Distinct::Exact(_)) && rng.below(2) == 0 {
+                        let pairs = snap.groups.iter_mut();
+                        pairs.for_each(|pair| pair.stats[1] = int_stat(200, 1));
+                    }
+                    snap
+                }
+            };
+            snaps[rng.below(inputs)].push(snap);
+        }
+        let hash = HASHES[usize::from(rng.below(6) == 0)].1;
+        let streams = snaps.into_iter().map(|s| stream_hashed(&schema, s, hash));
+        let (bytes, payloads): (Vec<_>, Vec<_>) = streams.unzip();
+        let payloads = payloads.concat();
+        let (all, expect_passed) = match shape {
+            None => oracle(&grouped_aggs(), &payloads),
+            Some(shape) => shape.expect(&payloads),
+        };
+        let groups = pick(&mut rng, &[3, 8, 20, 64, 1_000]);
+        let io = pick(&mut rng, &[1, 7, 64, 4_000]);
+        let mut c = config(schema.clone(), inputs, groups, io);
+        c.start_groups = 1 + rng.below(groups);
+        c.block_memory = pick(&mut rng, &[0, 2, 20, 300]) * c.io_bytes;
+        let ranked_by = shape.map_or(Some(keys), Distinct::groups);
+        c.limit.fetch = Some(rng.below(50) as u64);
+        match rng.below(4) {
+            0 if shape.is_none() => c.limit.cut = Cut::Any,
+            1 if ranked_by.is_some() => (c.limit.cut, c.limit.ties) = (Cut::Rank(0), vec![0]),
+            _ => c.limit.fetch = None,
+        }
+        let limit = c.limit.clone();
+        let pool = [isize::MAX, 0, rng.below(60_000) as isize][rng.below(3)];
+        let (out, stats) = run_granting(c, bytes, rng.next(), 5_000, pool);
+        let (got, passed) = match shape {
+            None => (read_output(&schema, &out).0, read_output(&schema, &out).1),
+            Some(shape) => shape.output(&out),
+        };
+        let case = format!("run {nth}, {shape:?} of {groups} groups, {limit:?}: {stats:?}");
+        match (limit.cut, ranked_by) {
+            (Cut::Any, _) => {
+                let kept = all.len().min(limit.fetch.unwrap() as usize);
+                assert_eq!(got.len(), kept, "{case}");
+                assert!(got.iter().all(|(k, v)| all.get(k) == Some(v)), "{case}");
+            }
+            (Cut::Rank(_), Some(keys)) => assert_top(keys, &got, &all, &limit, &case),
+            _ => assert_same(&got, &all, &case),
+        }
+        assert_eq!(passed, expect_passed, "{case}");
+        split += u64::from(stats.split > 0);
+        refused += u64::from(stats.late.refused > 0);
+        widened += u64::from(stats.late.widened > 0);
+    }
+    let least = split.min(refused).min(widened);
+    assert!(
+        least > 10,
+        "{split} split, {refused} refused late, {widened} widened late"
+    );
 }

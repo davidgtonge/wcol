@@ -36,6 +36,15 @@ jobs:
       # clang and llvm-ar compile libzstd's C, for ZSTD pages, to Wasm.
       - name: Binaryen (wasm-opt), clang and LLVM
         run: sudo apt-get update && sudo apt-get install -y binaryen clang llvm
+      # Node 24 for the next step alone: 22.23 crashes part way through it on x86-64 (PR #548).
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      # The Workers' aggregation, whose sizes and offsets are 32-bit there: native.yml runs the
+      # same tests in 64 bits. Uncaptured, as a failed test traps before its message is printed.
+      - name: Aggregation's unit tests as Wasm
+        run: cd rust && cargo test --locked -p wcol-aggregate --lib --target wasm32-wasip1 -- --no-capture
+
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -48,11 +57,6 @@ jobs:
       # tests/docs-examples.test.ts the docs' examples on the second.
       - name: Native reducer and command
         run: cd rust && cargo build -p wcol-reducer-server && cargo build -p wcol --bin wcol
-
-      # The Workers' aggregation, whose sizes and offsets are 32-bit there: native.yml runs the
-      # same tests in 64 bits. Uncaptured, as a failed test traps before its message is printed.
-      - name: Aggregation's unit tests as Wasm
-        run: cd rust && cargo test --locked -p wcol-aggregate --lib --target wasm32-wasip1 -- --no-capture
 
       - name: Build Wasm and Workers
         run: |

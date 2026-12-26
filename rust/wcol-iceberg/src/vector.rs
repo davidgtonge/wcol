@@ -127,7 +127,7 @@ fn take<const N: usize>(cur: &mut &[u8]) -> Result<[u8; N], Error> {
 }
 
 /// The CRC-32 of gzip and Puffin.
-fn crc32(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0; 256];
         let mut byte = 0;

@@ -17,7 +17,7 @@ type PipeCloseReason = {
   message: string;
 };
 
-export type BoundedBytePipeMetrics = {
+type BoundedBytePipeMetrics = {
   peakBufferedBytes: number;
   bytesWritten: number;
   bytesRead: number;
@@ -49,14 +49,7 @@ function reasonText(reason: unknown, fallback: string): string {
   return reason instanceof Error ? reason.message : String(reason ?? fallback);
 }
 
-export function createBoundedBytePipe(
-  maxBufferedBytes: number | BoundedBytePipeOptions,
-  pool?: SharedBytePool,
-): BoundedBytePipe {
-  const options: BoundedBytePipeOptions =
-    typeof maxBufferedBytes === "number"
-      ? { maxBufferedBytes, pool }
-      : maxBufferedBytes;
+export function createBoundedBytePipe(options: BoundedBytePipeOptions): BoundedBytePipe {
   const cap = options.maxBufferedBytes;
   const shared = options.pool;
   const owner = options.owner ?? "bounded byte pipe";
@@ -76,7 +69,8 @@ export function createBoundedBytePipe(
 
   const closedError = (): Error => {
     const detail = closeReason ? ` (${closeReason.action}: ${closeReason.message})` : "";
-    return new WcolError("retryable", `write to closed bounded pipe${detail} [${owner}]`);
+    // Whatever closed the pipe is the failure; this write only met it.
+    return new WcolError("retryable", `write to closed bounded pipe${detail} [${owner}]`, { secondary: true });
   };
 
   const notifyRead = () => {

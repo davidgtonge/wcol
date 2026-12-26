@@ -7,7 +7,7 @@ use crate::checked::{filled, lengthen, mul};
 use crate::columns::Widen;
 use crate::machine::{issue, resume};
 use crate::schema::Schema;
-use crate::table::{self, Part, TableSize};
+use crate::table::{self, GroupTable, Part, TableSize};
 use crate::{pack, spill, Charge, Config, ConfigError, Error, Growth, Io, Reducer};
 
 /// What [`Reducer::new`]'s table holds: [`Config::start_groups`], and the same share of the
@@ -90,7 +90,9 @@ pub(crate) fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
     let temporary = old_buffer(part, have, t.states().largest(), packing)
         .map_err(|_| Error::Internal("a growth's size"))?;
     let room = table_room(r, temporary)?;
-    let size = |to| held_at(r, part, to, past).map_err(|_| Error::Internal("a growth's size"));
+    let size = |to| {
+        held_at(&r.config, &r.table, part, to, past).map_err(|_| Error::Internal("a growth's size"))
+    };
     // A size the table cannot represent, past the most groups or arena bytes it indexes, does
     // not fit: the table spills there rather than fail.
     let fits = |to| Ok::<_, Error>(size(to).is_ok_and(|held| held <= room));
@@ -99,14 +101,14 @@ pub(crate) fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
         // rate its groups have filled the table: a growth that holds less only takes what kept
         // blocks free, which the split then writes to the host instead. A receiving table has
         // no partition to project: this holds its size against its room.
-        (true, _) if spill::projected(r, size(have)?) > room => have,
+        (true, _) if spill::projected(r.rebuild.as_ref(), size(have)?) > room => have,
         (_, true) => to,
         // The table at `have` fits.
         (_, false) => largest(have, to, fits)?,
     };
     if to <= have {
         *r.stats.spill.at_size.of(part) += 1;
-        return spill::no_room(r, part, resume(r));
+        return spill::no_room(r, part, resume(r.phase));
     }
     let need = size(to)?;
     ask_for_table(r, Growth::Table { part, to }, need, temporary);
@@ -121,7 +123,9 @@ pub(crate) fn ask_to_grow(r: &mut Reducer, part: Part) -> Result<(), Error> {
 /// blocks stay within [`Reducer::bytes_for`]; a split is left for when they do not fit.
 fn table_room(r: &Reducer, temporary: usize) -> Result<usize, Error> {
     let room = match r.rebuild {
-        Some(_) => r.dims.most_held + spill::block_budget(r, spill::blocks_bytes(&r.blocks)),
+        Some(_) => {
+            r.dims.most_held + spill::block_budget(&r.config, spill::blocks_bytes(&r.blocks))
+        }
         None => receiving_room(r),
     };
     let growth = growth_bytes(&r.config).map_err(|_| Error::Internal("a growth's size"))?;
@@ -164,20 +168,26 @@ fn ask_for_table(r: &mut Reducer, growth: Growth, need: usize, temporary: usize)
     );
 }
 
-/// The bytes the table and `ws.order` hold with the table's `part` at `to`, the rest as it is,
+/// The bytes `table` and `ws.order` hold with the table's `part` at `to`, the rest as it is,
 /// or when `full`, at least at the config's size.
-fn held_at(r: &Reducer, part: Part, to: usize, full: bool) -> Result<usize, ConfigError> {
+fn held_at(
+    config: &Config,
+    table: &GroupTable,
+    part: Part,
+    to: usize,
+    full: bool,
+) -> Result<usize, ConfigError> {
     let capacity = |p| match (p == part, full) {
         (true, _) => to,
-        (false, true) => r.table.capacity(p).max(most(&r.config, p)),
-        (false, false) => r.table.capacity(p),
+        (false, true) => table.capacity(p).max(most(config, p)),
+        (false, false) => table.capacity(p),
     };
-    let table = TableSize {
+    let size = TableSize {
         groups: capacity(Part::Groups),
         key_bytes: capacity(Part::Keys),
         sketch_bytes: capacity(Part::Sketches),
     };
-    held(&r.config, table, r.table.states().group_bytes())
+    held(config, size, table.states().group_bytes())
 }
 
 /// Ask the host for the bytes to widen a column of the table's states to hold the row a merge
@@ -193,21 +203,20 @@ pub(crate) fn ask_to_widen(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     if r.table.is_empty() {
         return refit(r, w);
     }
-    let need = widened_held(r, w, r.table.capacity(Part::Groups))?;
+    let need = widened_held(&r.config, &r.table, w, r.table.capacity(Part::Groups))?;
     let temporary = r.table.states().column_bytes(w.column);
     if need > table_room(r, temporary)? {
         r.stats.spill.at_size.widen += 1;
-        return spill::start_spill(r, resume(r), Some(w));
+        return spill::start_spill(r, resume(r.phase), Some(w));
     }
     ask_for_table(r, Growth::Widen(w), need, temporary);
     Ok(())
 }
 
-/// The bytes the table and `ws.order` hold once `w` widens its column, with room for `groups`
-/// and its arenas as they are. `Overflow` when no width holds what the row needs, which the
-/// merge has ruled out.
-fn widened_held(r: &Reducer, w: Widen, groups: usize) -> Result<usize, Error> {
-    let t = &r.table;
+/// The bytes the table `t` and `ws.order` hold once `w` widens its column, with room for
+/// `groups` and its arenas as they are. `Overflow` when no width holds what the row needs, which
+/// the merge has ruled out.
+fn widened_held(config: &Config, t: &GroupTable, w: Widen, groups: usize) -> Result<usize, Error> {
     let state_bytes = t.states().widened_bytes(w);
     let state_bytes = state_bytes.ok_or(Error::Aggregate(AggError::Overflow))?;
     let table = TableSize {
@@ -215,7 +224,7 @@ fn widened_held(r: &Reducer, w: Widen, groups: usize) -> Result<usize, Error> {
         key_bytes: t.capacity(Part::Keys),
         sketch_bytes: t.capacity(Part::Sketches),
     };
-    held(&r.config, table, state_bytes).map_err(|_| Error::Internal("a widening's size"))
+    held(config, table, state_bytes).map_err(|_| Error::Internal("a widening's size"))
 }
 
 /// Widen a column of the empty table's states, which needs no temporary bytes. A spill empties
@@ -225,7 +234,7 @@ fn widened_held(r: &Reducer, w: Widen, groups: usize) -> Result<usize, Error> {
 /// at its opening size, which the floor holds at any widths.
 pub(crate) fn refit(r: &mut Reducer, w: Widen) -> Result<(), Error> {
     let have = r.table.capacity(Part::Groups);
-    let fits = |groups| Ok::<_, Error>(widened_held(r, w, groups)? <= r.held);
+    let fits = |groups| Ok::<_, Error>(widened_held(&r.config, &r.table, w, groups)? <= r.held);
     if fits(have)? {
         return widen(r, w);
     }
@@ -242,7 +251,10 @@ pub(crate) fn refit(r: &mut Reducer, w: Widen) -> Result<(), Error> {
             r.ws.order = Box::default();
             r.ws.order = filled(groups * spill::ORDER_WORDS, 0).map_err(refused)?;
         }
-        None => reopen(r, opening(&r.config, &r.config.schema))?,
+        None => {
+            let size = opening(&r.config, &r.config.schema);
+            reopen(&mut r.table, &mut r.ws.order, size)?
+        }
     }
     widen(r, w)
 }
@@ -273,20 +285,20 @@ pub(crate) fn give_back(r: &mut Reducer) -> Result<(), Error> {
         },
         (false, false) => opening,
     };
-    reopen(r, size)
+    reopen(&mut r.table, &mut r.ws.order, size)
 }
 
-/// Release the empty table and open it again at `size`.
-fn reopen(r: &mut Reducer, size: TableSize) -> Result<(), Error> {
-    table::release(&mut r.table).map_err(refused)?;
-    r.ws.order = Box::default();
-    r.ws.order = filled(size.groups * spill::ORDER_WORDS, 0).map_err(refused)?;
+/// Release the empty `table` and open it again at `size`, with its `order` (`ws.order`).
+fn reopen(table: &mut GroupTable, order: &mut Box<[u32]>, size: TableSize) -> Result<(), Error> {
+    table::release(table).map_err(refused)?;
+    *order = Box::default();
+    *order = filled(size.groups * spill::ORDER_WORDS, 0).map_err(refused)?;
     for (part, to) in [
         (Part::Groups, size.groups),
         (Part::Keys, size.key_bytes),
         (Part::Sketches, size.sketch_bytes),
     ] {
-        table::grow(&mut r.table, part, to).map_err(refused)?;
+        table::grow(table, part, to).map_err(refused)?;
     }
     Ok(())
 }

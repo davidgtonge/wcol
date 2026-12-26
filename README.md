@@ -31,6 +31,22 @@ Try out WCOL if:
 - You want a query engine you can understand, hack on or include in your Rust project.
 - You're in the DataFusion ecosystem and are tired of burning CPU cycles compiling.
 
+## Quick start
+
+Download the program for Linux, Mac or Windows: [docs/install.md](docs/install.md) has the commands, and the Node.js package.
+
+Or build it from source. You need [Rust](https://rustup.rs) and a C compiler; the first build installs the Rust version the repository pins, and takes two to three minutes on a laptop.
+
+```sh
+git clone https://github.com/davidgtonge/wcol
+cd wcol/rust
+cargo build --release -p wcol --bin wcol
+./target/release/wcol ../data/hits_subset_500k.parquet \
+  "SELECT RegionID, COUNT(*) AS n FROM hits GROUP BY RegionID ORDER BY n DESC LIMIT 5"
+```
+
+It prints the five regions with the most page views as JSON, then the time it took. The file is a 500,000-row sample that comes with the repository. A table from one file is named `hits` unless `--table` says otherwise. Next: [the command](docs/command.md), [queries](docs/queries.md), and the SQL that runs in [docs/sql.md](docs/sql.md).
+
 ## Design and architecture
 
 As coding agents become better and better at implementing code, I believe architecture becomes more important than ever.
@@ -72,3 +88,7 @@ There are some explainers (Claude generated) [here](https://wcol.dev/how-it-work
 Performance/scaling metrics are [here](https://wcol.dev/benchmarks/), and docs are [here](https://wcol.dev/docs/).
 
 Find a bug or missing a feature - please [raise an issue](https://github.com/davidgtonge/wcol/issues) (or a PR).
+
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to build and test WCOL, what CI checks, and how a change is sent. The code is MIT licensed ([LICENSE](LICENSE)). Report a vulnerability privately, as [SECURITY.md](SECURITY.md) says.

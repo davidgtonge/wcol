@@ -3,7 +3,7 @@
  * records spans as work starts and ends; summaries are derived, never stored twice.
  */
 
-export type StageName =
+type StageName =
   | "plan"
   | "prepareReducer"
   | "scanWait"
@@ -19,12 +19,12 @@ export type StageName =
   | "iterativeNormalize"
   | "iterativeRound";
 
-export type StageIds = {
+type StageIds = {
   readonly taskId?: number;
   readonly scanIndex?: number;
 };
 
-export type StageOutcome = "ok" | "failed";
+type StageOutcome = "ok" | "failed";
 
 export type StageSpan = StageIds & {
   readonly stage: StageName;

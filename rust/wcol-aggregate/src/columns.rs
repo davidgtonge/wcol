@@ -307,7 +307,7 @@ impl Columns {
 
     /// Column `c`'s values of groups `ids`, at its width, little-endian and end to end in `out`:
     /// a run block's region of the column ([`crate::run`]). An empty MIN or MAX state goes as
-    /// 0, as the tests' `Layout::put_state` writes it.
+    /// 0, as the tests' reference `Layout::put_state` writes it.
     pub(crate) fn gather(&self, c: usize, ids: &[u32], out: &mut [u8]) {
         let count = match self.layout.ops[c] {
             Op::Min | Op::Max => self.layout.places.iter().find_map(|&place| match place {

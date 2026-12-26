@@ -51,6 +51,8 @@ const queryPort: Port = {
   addEventListener: (type, listener) => self.addEventListener(type, listener),
 };
 
+// A thread whose script fails is `retryable`, as a query worker that fails is (`client.ts`): the
+// event says only that it stopped, not whether a fault of ours or the browser's stopped it.
 const openThread: OpenThread = (failed) => {
   const worker = new Worker(import.meta.url, { type: "module", name: THREAD });
   worker.addEventListener("error", (event) => failed(new WcolError("retryable", `a query thread failed: ${event.message || "it did not load"}`)));
@@ -67,7 +69,10 @@ function threadsOf({ threads, memoryBytes }: QueryMessage): number {
 let confirmed: (goOn: boolean) => void = () => {};
 
 async function answer(message: QueryMessage): Promise<QueryAnswer> {
-  const profile = browserProfile({ memoryBytes: message.memoryBytes, rowCap: message.rowCap, threads: threadsOf(message) });
+  const limits = { memoryBytes: message.memoryBytes, rowCap: message.rowCap };
+  const count = threadsOf(message);
+  // What the caller asked for is checked before the module is fetched.
+  browserProfile({ ...limits, threads: count });
   const module = await compiledModule();
   const wasm: QueryWasm = () => instantiateWasm(module);
   const { source, location } =
@@ -80,7 +85,8 @@ async function answer(message: QueryMessage): Promise<QueryAnswer> {
       post({ kind: "confirm", id: message.id, downloadBytes });
     });
   const request = { sql: message.sql, table: message.table, location };
-  const { text, stats } = await runBrowserQuery(wasm, profile, request, source, footers, yieldNow, openSpillFile, confirmDownload, () => startThreads(profile.threads, module, openThread, message.source.kind === "file" ? message.source.file : undefined));
+  const start = () => startThreads(count, module, openThread, message.source.kind === "file" ? message.source.file : undefined);
+  const { text, stats } = await runBrowserQuery({ wasm, limits, request, source, footer: footers, yieldNow, openSpill: openSpillFile, confirmDownload, threads: { count, start } });
   const parsed = JSON.parse(text) as { columns: string[]; rows: unknown[][]; truncated?: boolean };
   return { columns: parsed.columns, rows: parsed.rows, truncated: parsed.truncated === true, stats };
 }
@@ -104,6 +110,8 @@ function runQueryWorker(): void {
         post({ kind: "answer", id, answer: await answer(message) });
       } catch (error) {
         post({ kind: "error", id, ...errorReceipt(error) });
+        // A query that fails stops its threads where they are, with their spill files.
+        void deleteLeftSpill().catch((error: unknown) => console.warn("old spill files could not be deleted", error));
       }
     });
   });

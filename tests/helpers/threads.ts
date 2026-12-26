@@ -7,7 +7,9 @@ import { ROOT } from "../../scripts/harness.ts";
 
 const WASM = path.join(ROOT, "rust/target/wasm32-unknown-unknown/release/wcol_coordinator.wasm");
 
-const openNodeThread: OpenThread = (failed) => {
+export const coordinatorModule = () => WebAssembly.compile(fs.readFileSync(WASM));
+
+export const openNodeThread: OpenThread = (failed) => {
   // Node strips the types of a worker's script itself, and `WcolError` has a parameter property.
   const worker = new Worker(new URL("./thread-worker.ts", import.meta.url), { execArgv: [...process.execArgv, "--experimental-transform-types"] });
   worker.on("error", (error) => failed(error instanceof Error ? error : new Error(String(error))));
@@ -19,5 +21,5 @@ const openNodeThread: OpenThread = (failed) => {
 };
 
 export async function startNodeThreads(count: number, open = openNodeThread, file?: Blob): Promise<QueryThreads> {
-  return startThreads(count, await WebAssembly.compile(fs.readFileSync(WASM)), open, file);
+  return startThreads(count, await coordinatorModule(), open, file);
 }

@@ -6,13 +6,14 @@
  */
 
 import { bytesSink, createInProcessRemote, type InProcessRemote } from "../runtime/coordinator/in-process.ts";
-import type { EdgeDestination, PreparedTask, RunnableTask, ScanOutput, TaskOutput } from "../runtime/coordinator/run-graph.ts";
+import { QUERY_SOURCE } from "../runtime/coordinator/job-flow.ts";
+import type { EdgeDestination, PreparedTask, RunnableTask, ScanOutput, ScanResult, SinkOutput, TaskOutput } from "../runtime/coordinator/run-graph.ts";
 import { errorReceipt, receiptError, WcolError, type ErrorReceipt } from "../runtime/error-class.ts";
 import { instantiateWasm } from "../runtime/host/wasm.ts";
-import { connect, moved, type Caller, type Port } from "./calls.ts";
+import { connect, givenBytes, moved, type Caller, type Moved, type Port } from "./calls.ts";
 import { blobSource, counted } from "./source.ts";
 import { querySpill, type SpillFile } from "./spill.ts";
-import type { QueryMethods, ThreadIo } from "./threads.ts";
+import { threadOf, type QueryMethods, type ThreadIo } from "./threads.ts";
 
 /** A prepared task's output, as it crosses to its thread: a stream comes back with the task. */
 export type ThreadOutput = Exclude<TaskOutput, { kind: "stream" }> | { kind: "stream" };
@@ -20,10 +21,20 @@ export type ThreadOutput = Exclude<TaskOutput, { kind: "stream" }> | { kind: "st
 type Edge = { taskId: number; input: number; stream: ReadableStream<Uint8Array> };
 type PeerMethods = { accept(edge: Edge): Promise<{ value: undefined; transfer: Transferable[] }> };
 
-/** The query's own source among its graphs' (`QueryHost`): the tables its steps wrote come after. */
-const QUERY_SOURCE = 0;
-
 const nothing = () => moved(undefined);
+
+/** What a sink here wrote, given to the query worker, which holds it from then on: no copy stays here. */
+export function movedSink(output: SinkOutput): Moved<SinkOutput> {
+  if (output.kind !== "bytes") return moved(output);
+  const { value: bytes, transfer } = givenBytes(output.bytes);
+  return moved({ kind: "bytes", bytes }, ...transfer);
+}
+
+function movedScan(ran: ScanResult): Moved<ScanResult> {
+  if (ran.kind !== "sink") return moved(ran);
+  const { value: output, transfer } = movedSink(ran.output);
+  return moved({ ...ran, output }, ...transfer);
+}
 
 /** A graph as this thread runs its part of it. */
 type Running = { remote: InProcessRemote; prepared: Map<number, PreparedTask> };
@@ -56,7 +67,7 @@ function threadMethods(query: Caller<QueryMethods>, openSpill: () => Promise<Spi
     return nothing();
   };
   const sendEdge = async ({ taskId, slot }: EdgeDestination, input: number, stream: ReadableStream<Uint8Array>) => {
-    const peer = peers[slot % peers.length];
+    const peer = peers[threadOf(slot, peers.length)];
     await (peer ? peer("accept", { taskId, input, stream }, [stream]) : accept({ taskId, input, stream }));
   };
   return {
@@ -112,16 +123,24 @@ function threadMethods(query: Caller<QueryMethods>, openSpill: () => Promise<Spi
       await taskOf(taskId).completeInput(input);
       return nothing();
     },
-    seal: async (taskId: number) => moved(await taskOf(taskId).seal()),
+    seal: async (taskId: number) => {
+      const output = await taskOf(taskId).seal();
+      return output ? movedSink(output) : moved(null);
+    },
     /** Answers with the failure the task had first, if any. */
     abort: async ({ taskId, reason }: { taskId: number; reason: ErrorReceipt }) => {
       const own = await taskOf(taskId).abort(receiptError(reason));
       return moved(own ? errorReceipt(own) : null);
     },
     scan: async ({ task, scanIndex, output }: { task: RunnableTask; scanIndex: number; output: ScanOutput }) =>
-      moved(await running().remote.runScan(task, scanIndex, output, (open) => open())),
+      movedScan(await running().remote.runScan(task, scanIndex, output, (open) => open())),
     abortScan: async ({ task, reason }: { task: RunnableTask; reason: ErrorReceipt }) => {
       await running().remote.abortTask?.(task, receiptError(reason));
+      return nothing();
+    },
+    /** Let go of the graph, which has run: its instances and tasks are held no longer. */
+    release: async () => {
+      current = undefined;
       return nothing();
     },
     /** Delete what the thread spilled; answers with what it read and wrote. */

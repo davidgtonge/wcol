@@ -16,10 +16,15 @@ type Reply = { reply: number; value: unknown } | { reply: number; failed: ErrorR
 /** What a call moves to the other side: a value, and the buffers, streams and ports in it that are given away. */
 export type Moved<T> = { value: T; transfer: Transferable[] };
 export const moved = <T>(value: T, ...transfer: Transferable[]): Moved<T> => ({ value, transfer });
-/** Bytes given away, copied first where their buffer holds others too. */
-export function movedBytes(bytes: Uint8Array): Moved<Uint8Array> {
+/** Bytes nothing else holds, given away: copied first only where their buffer holds others too. */
+export function givenBytes(bytes: Uint8Array): Moved<Uint8Array> {
   const own = bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice();
   return moved(own, own.buffer as ArrayBuffer);
+}
+/** Bytes their holder keeps, which giving away would empty: a copy is given instead. */
+export function copiedBytes(bytes: Uint8Array): Moved<Uint8Array> {
+  const copy = bytes.slice();
+  return moved(copy, copy.buffer);
 }
 
 /** The methods one side answers. */

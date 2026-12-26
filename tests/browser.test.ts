@@ -9,8 +9,12 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { connect, copiedBytes, givenBytes, type Port } from "../src/browser/calls.ts";
 import { admit, browserProfile, defaultThreads, planRequestFor } from "../src/browser/profile.ts";
 import { runBrowserQuery } from "../src/browser/query.ts";
+import { movedSink, runThread, type ThreadMethods } from "../src/browser/thread.ts";
+import { canRunThreads, type OpenThread } from "../src/browser/threads.ts";
+import { classOf } from "../src/runtime/error-class.ts";
 import { querySpill } from "../src/browser/spill.ts";
 import { blobSource, footerCache, urlSource } from "../src/browser/source.ts";
 import type { QuerySource } from "../src/runtime/coordinator/job-flow.ts";
@@ -19,7 +23,7 @@ import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
 import { ROOT } from "../scripts/harness.ts";
 import { rangeServer } from "../scripts/serve-browser.ts";
 import { openNodeSpillFile } from "./helpers/spill-file.ts";
-import { startNodeThreads } from "./helpers/threads.ts";
+import { coordinatorModule, openNodeThread, startNodeThreads } from "./helpers/threads.ts";
 
 const SAMPLE = path.join(ROOT, "data/hits_subset_500k.parquet");
 const MIB = 1024 * 1024;
@@ -31,19 +35,21 @@ async function listening(server: http.Server): Promise<{ url: string; close: () 
   return { url: `http://127.0.0.1:${port}`, close: () => new Promise((resolve) => server.close(() => resolve())) };
 }
 
+const HOST = { wasm: instantiateCoordinatorWasm, footer: footerCache(0), yieldNow, openSpill: openNodeSpillFile };
+
 function query(sql: string, source: QuerySource, memoryBytes = 1024 * MIB, footers = footerCache(0)) {
-  return runBrowserQuery(instantiateCoordinatorWasm, browserProfile({ memoryBytes }), { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } }, source, footers, yieldNow, openNodeSpillFile);
+  return runBrowserQuery({ ...HOST, limits: { memoryBytes }, request: { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } }, source, footer: footers });
 }
 
 function queryOnThreads(threads: number, sql: string, source: QuerySource, memoryBytes = 1024 * MIB, start = () => startNodeThreads(threads)) {
   const request = { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } } as const;
-  return runBrowserQuery(instantiateCoordinatorWasm, browserProfile({ memoryBytes, threads }), request, source, footerCache(0), yieldNow, openNodeSpillFile, undefined, start);
+  return runBrowserQuery({ ...HOST, limits: { memoryBytes }, request, source, threads: { count: threads, start } });
 }
 
 /** `sql` over `source` at a URL, `confirm` asked before each graph reads it. */
 function queryUrl(sql: string, source: QuerySource, confirm: (bytes: number) => Promise<boolean>) {
   const request = { sql, table: "hits", location: { kind: "url", url: "http://example.invalid/hits.parquet" } } as const;
-  return runBrowserQuery(instantiateCoordinatorWasm, browserProfile(), request, source, footerCache(0), yieldNow, openNodeSpillFile, confirm);
+  return runBrowserQuery({ ...HOST, request, source, confirmDownload: confirm });
 }
 
 test("a browser budget is 64 MiB to 4 GiB", () => {
@@ -58,6 +64,86 @@ test("a query gets a thread for each core and 256 MiB, up to four, in powers of 
   ];
   for (const [cores, mib, threads] of cases) assert.equal(defaultThreads(cores, mib && mib * MIB), threads, `${cores} cores, ${mib} MiB`);
   assert.throws(() => browserProfile({ threads: 9 }), /threads must be 1 to 8, not 9/);
+  assert.equal(defaultThreads(undefined), 1, "a browser that does not say its cores");
+});
+
+test("a host with no workers of its own runs no threads", () => {
+  // Node gives a stream away, but has no global `Worker`.
+  assert.equal(canRunThreads(), false);
+});
+
+test("a thread gives away what its sink wrote, and its reads only bytes nothing else holds", () => {
+  const table = Uint8Array.of(1, 2, 3, 4);
+  const sent = movedSink({ kind: "bytes", bytes: table });
+  assert.deepEqual(sent.transfer, [table.buffer]);
+  structuredClone(sent.value, { transfer: sent.transfer });
+  assert.equal(table.byteLength, 0, "no copy stays with the thread");
+
+  const kept = Uint8Array.of(1, 2, 3, 4);
+  const copy = copiedBytes(kept.subarray(0, 4));
+  structuredClone(copy.value, { transfer: copy.transfer });
+  assert.deepEqual([...kept], [1, 2, 3, 4]);
+  assert.deepEqual(givenBytes(kept).transfer, [kept.buffer]);
+});
+
+test("a thread's read through the query worker leaves a source the bytes it keeps", async () => {
+  const file = blobSource(await openAsBlob(SAMPLE));
+  const sql = "SELECT RegionID, COUNT(*) FROM hits GROUP BY RegionID ORDER BY COUNT(*) DESC, RegionID LIMIT 10";
+  const reads: Uint8Array[] = [];
+  const keeping: QuerySource = {
+    size: file.size,
+    read: async (offset, length) => {
+      const bytes = await file.read(offset, length);
+      reads.push(bytes);
+      return bytes;
+    },
+  };
+  const one = await queryOnThreads(2, sql, keeping);
+  assert.ok(reads.length > 2, `${reads.length} reads`);
+  assert.ok(reads.every((bytes) => bytes.byteLength > 0), "a read's bytes were given away");
+  reads.length = 0;
+  assert.equal((await queryOnThreads(2, sql, { ...keeping, fresh: true })).text, one.text);
+  assert.ok(reads.some((bytes) => bytes.byteLength === 0), "fresh bytes are given, not copied");
+});
+
+test("a thread lets go of a graph that has run, and its failures keep their class", async () => {
+  const { port1, port2 } = new MessageChannel();
+  runThread(port1 as unknown as Port, openNodeSpillFile, yieldNow);
+  const thread = connect<ThreadMethods>(port2 as unknown as Port, {});
+  port1.start();
+  port2.start();
+  try {
+    await thread("begin", { module: await coordinatorModule(), rowMemoryBytes: MIB });
+    const noTask = (error: unknown) => error instanceof Error && error.message === "the thread has no task 7" && classOf(error) === "bug";
+    await assert.rejects(thread("seal", 7), noTask);
+    await thread("release", undefined);
+    await assert.rejects(thread("seal", 7), /the thread has no graph/);
+  } finally {
+    port1.close();
+    port2.close();
+  }
+});
+
+test("threads hold nothing of a step's graph once it has run", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const sql = "WITH a AS (SELECT UserID, COUNT(*) AS c FROM hits GROUP BY UserID) SELECT c, COUNT(*) AS n FROM a GROUP BY c ORDER BY n DESC, c LIMIT 5";
+  let [graphs, held, heldAsNextBegan] = [0, 0, 0];
+  const start = async () => {
+    const threads = await startNodeThreads(2);
+    return {
+      ...threads,
+      graph: async (...args: Parameters<typeof threads.graph>) => {
+        heldAsNextBegan += held;
+        const graph = await threads.graph(...args);
+        graphs += 1;
+        held += 1;
+        return { ...graph, release: () => graph.release().then(() => void (held -= 1)) };
+      },
+    };
+  };
+  assert.equal((await queryOnThreads(2, sql, source, undefined, start)).text, (await query(sql, source)).text);
+  assert.ok(graphs >= 1, `${graphs} graphs on threads`);
+  assert.deepEqual([held, heldAsNextBegan], [0, 0]);
 });
 
 test("threads give the answers one gives", async () => {
@@ -116,10 +202,17 @@ test("a query on threads that fails stops them, and says why", async () => {
   let ended = 0;
   const start = async () => {
     const threads = await startNodeThreads(2);
-    return { ...threads, end: () => threads.end().finally(() => void (ended += 1)) };
+    return {
+      ...threads,
+      stop: () => {
+        threads.stop();
+        ended += 1;
+      },
+    };
   };
   const grouped = "SELECT WatchID, URL, Title, COUNT(*) AS c FROM hits GROUP BY WatchID, URL, Title ORDER BY c DESC LIMIT 1";
-  await assert.rejects(queryOnThreads(2, grouped, source, 64 * MIB, start), /needs more than its 64 MiB memory budget/);
+  const overBudget = (error: unknown) => error instanceof Error && /needs more than its 64 MiB memory budget/.test(error.message) && classOf(error) === "refused";
+  await assert.rejects(queryOnThreads(2, grouped, source, 64 * MIB, start), overBudget);
   assert.equal(ended, 1);
   let reads = 0;
   const failing: QuerySource = {
@@ -131,6 +224,30 @@ test("a query on threads that fails stops them, and says why", async () => {
   };
   await assert.rejects(queryOnThreads(2, grouped, failing, undefined, start), /the disk went away/);
   assert.equal(ended, 2);
+});
+
+test("a query that fails does not wait on a thread that answers nothing", { timeout: 60_000 }, async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  // As one deep in a Wasm call: it is never told to end, so never says it has.
+  const deaf: OpenThread = (failed) => {
+    const worker = openNodeThread(failed);
+    return {
+      ...worker,
+      postMessage: (message, transfer) => {
+        if ((message as { method?: string }).method !== "end") worker.postMessage(message, transfer);
+      },
+    };
+  };
+  let reads = 0;
+  const failing: QuerySource = {
+    ...source,
+    read: async (offset, length) => {
+      if ((reads += 1) > 6) throw new Error("the disk went away");
+      return source.read(offset, length);
+    },
+  };
+  const grouped = "SELECT WatchID, URL, Title, COUNT(*) AS c FROM hits GROUP BY WatchID, URL, Title ORDER BY c DESC LIMIT 1";
+  await assert.rejects(queryOnThreads(2, grouped, failing, undefined, () => startNodeThreads(2, deaf)), /the disk went away/);
 });
 
 test("a thread that does not start fails the query", async () => {
@@ -185,7 +302,7 @@ test("a query that outgrows its budget for all it spills is stopped, and its spi
   };
   const sql = "SELECT WatchID, URL, Title, COUNT(*) AS c FROM hits GROUP BY WatchID, URL, Title ORDER BY c DESC LIMIT 1";
   const request = { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } } as const;
-  const run = runBrowserQuery(instantiateCoordinatorWasm, browserProfile({ memoryBytes: 64 * MIB }), request, source, footerCache(0), yieldNow, openSpill);
+  const run = runBrowserQuery({ ...HOST, limits: { memoryBytes: 64 * MIB }, request, source, openSpill });
   await assert.rejects(run, /was stopped: it needs more than its 64 MiB memory budget/);
   assert.equal(open, 0);
 });
@@ -193,9 +310,10 @@ test("a query that outgrows its budget for all it spills is stopped, and its spi
 test("a query that cannot open a spill file fails with why", async () => {
   const source = blobSource(await openAsBlob(SAMPLE));
   const request = { sql: "SELECT WatchID, URL, COUNT(*) AS c FROM hits GROUP BY WatchID, URL ORDER BY c DESC LIMIT 1", table: "hits", location: { kind: "file", name: "hits.parquet" } } as const;
-  const run = runBrowserQuery(instantiateCoordinatorWasm, browserProfile({ memoryBytes: 64 * MIB }), request, source, footerCache(0), yieldNow, async () => {
+  const openSpill = async () => {
     throw new Error("no private storage");
-  });
+  };
+  const run = runBrowserQuery({ ...HOST, limits: { memoryBytes: 64 * MIB }, request, source, openSpill });
   await assert.rejects(run, /no private storage/);
 });
 

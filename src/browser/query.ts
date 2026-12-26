@@ -11,7 +11,7 @@ import { bytesSink, createInProcessRemote, type InProcessOptions } from "../runt
 import { bySlot, runGraph } from "../runtime/coordinator/run-graph.ts";
 import { localWork } from "../runtime/coordinator/unit-claims.ts";
 import type { WcolStreamWasm } from "../runtime/host/wasm-stream.ts";
-import { admit, planRequestFor, resultBytesFor, rowBytesFor, type BrowserProfile, type TableLocation } from "./profile.ts";
+import { admit, browserProfile, planRequestFor, resultBytesFor, rowBytesFor, type BrowserProfile, type TableLocation } from "./profile.ts";
 import { counted } from "./source.ts";
 import { querySpill, type SpillFile } from "./spill.ts";
 import { needsThreads, type QueryThreads } from "./threads.ts";
@@ -41,26 +41,29 @@ export type QueryStats = {
   spilledBytes: number;
 };
 
-/**
- * Run `request` over `source`, its footer from `footer`; resolves with the answer's JSON text.
- * What does not fit in its memory goes to the file `openSpill` gives, deleted as the query ends.
- * With more than one thread, `startThreads` starts them, at the first graph that needs any.
- * `confirmDownload` is asked before each graph's first read of a URL, with the bytes its plan may
- * read of it, and ends the query if it says no.
- */
-export async function runBrowserQuery(
-  wasm: QueryWasm,
-  profile: BrowserProfile,
-  request: QueryRequest,
-  source: QuerySource,
-  footer: (source: QuerySource) => Promise<Uint8Array>,
-  yieldNow: () => Promise<void>,
-  openSpill: () => Promise<SpillFile>,
-  confirmDownload: (bytes: number) => Promise<boolean> = async () => true,
-  startThreads: () => Promise<QueryThreads> = async () => {
-    throw new WcolError("bug", "this host starts no threads");
-  },
-): Promise<{ text: string; stats: QueryStats }> {
+export type BrowserQuery = {
+  wasm: QueryWasm;
+  /** Its memory budget and row cap, or the profile's own (`browserProfile`). */
+  limits?: Partial<Pick<BrowserProfile, "memoryBytes" | "rowCap">>;
+  request: QueryRequest;
+  source: QuerySource;
+  footer: (source: QuerySource) => Promise<Uint8Array>;
+  yieldNow: () => Promise<void>;
+  /** The file for what does not fit in the query's memory, deleted as the query ends. */
+  openSpill: () => Promise<SpillFile>;
+  /**
+   * Asked before each graph's first read of a URL, with the bytes its plan may read of it; the
+   * query ends if it says no. Not asked if left out.
+   */
+  confirmDownload?: (bytes: number) => Promise<boolean>;
+  /** Its threads and what starts them, at the first graph that needs any; one thread if left out. */
+  threads?: { count: number; start: () => Promise<QueryThreads> };
+};
+
+/** Run `request` over `source`, its footer from `footer`; resolves with the answer's JSON text. */
+export async function runBrowserQuery(query: BrowserQuery): Promise<{ text: string; stats: QueryStats }> {
+  const { wasm, request, source, footer, yieldNow, openSpill, confirmDownload = async () => true } = query;
+  const profile = browserProfile({ ...query.limits, threads: query.threads?.count });
   const reader = counted(source);
   const spill = querySpill(openSpill);
   const coordinator = await wasm();
@@ -137,12 +140,12 @@ export async function runBrowserQuery(
         // it cannot hold: `guardedYield` bounds its memory, whatever is sent to it.
         finalizerInputBytes: Infinity,
       };
-      if (profile.threads === 1 || !needsThreads(graph.tasks)) return runGraph({ ...plan, remote: here });
+      if (!query.threads || profile.threads === 1 || !needsThreads(graph.tasks)) return runGraph({ ...plan, remote: here });
       const stopped = new AbortController();
-      threads ??= await startThreads();
+      threads ??= await query.threads.start();
       const nodes = await threads.graph(
         {
-          read: async (source, offset, length) => options.readAt(source, offset, length),
+          read: async (source, offset, length) => ({ bytes: await options.readAt(source, offset, length), fresh: sources[source]?.fresh === true }),
           nextUnit,
           memory: (thread, bytes) => {
             threadBytes[thread] = bytes;
@@ -155,7 +158,9 @@ export async function runBrowserQuery(
         },
         rowBytesFor(profile),
       );
-      const ran = await runGraph({ ...plan, remote: bySlot(here, nodes), signal: stopped.signal });
+      const ran = await runGraph({ ...plan, remote: bySlot(here, nodes.remote), signal: stopped.signal });
+      // Before the next graph, which may run here alone: nothing the threads held is left uncounted.
+      await nodes.release();
       // Held here from now on; the sinks of tasks here counted theirs as they wrote.
       const onThreads = new Set(graph.tasks.filter((task) => task.slot !== COORDINATOR_SLOT).map((task) => task.id));
       for (const { taskId, output } of ran.sinks) if (onThreads.has(taskId) && output.kind === "bytes") heldBytes += output.bytes.byteLength;
@@ -179,8 +184,8 @@ export async function runBrowserQuery(
       stats: { planMs: ran.planMs, runMs: ran.runMs - waitedMs, reads: reader.reads() + byThreads.reads, bytesRead: reader.bytes() + byThreads.bytesRead, fileBytes: source.size, peakMemoryBytes, spilledBytes: spill.bytesWritten() + byThreads.spilledBytes },
     };
   } catch (error) {
-    // Its own failure is the news, not that of a thread it stops.
-    await threads?.end().catch(() => undefined);
+    // Not `end`: a thread that is stuck answers nothing, and the query's failure must not wait on it.
+    threads?.stop();
     throw error;
   } finally {
     await spill.end();

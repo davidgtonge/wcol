@@ -9,7 +9,6 @@
  */
 import fs from "node:fs/promises";
 import path from "node:path";
-import { browserProfile } from "../src/browser/profile.ts";
 import { runBrowserQuery } from "../src/browser/query.ts";
 import { footerCache, FOOTER_CACHE_BYTES } from "../src/browser/source.ts";
 import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
@@ -22,7 +21,7 @@ import { assert, asText, localDuckDb, ROOT } from "./harness.ts";
 const parquet = process.argv[2] ?? path.join(ROOT, "data/hits_subset_500k.parquet");
 const only = (process.env.CLICKBENCH_ONLY ?? "").split(",").filter(Boolean);
 const threads = Number(process.env.BROWSER_THREADS ?? 1);
-const profile = browserProfile({ memoryBytes: Number(process.env.BROWSER_MEMORY_MIB ?? 1024) * 1024 * 1024, threads });
+const limits = { memoryBytes: Number(process.env.BROWSER_MEMORY_MIB ?? 1024) * 1024 * 1024 };
 
 const file = await fs.open(parquet, "r");
 const size = (await file.stat()).size;
@@ -46,7 +45,7 @@ try {
   for (const { name, sql } of queries) {
     let line: Record<string, unknown>;
     try {
-      const { text, stats } = await runBrowserQuery(instantiateCoordinatorWasm, profile, { sql, table: "hits", location: { kind: "file", name: path.basename(parquet) } }, source, footers, yieldNow, openNodeSpillFile, undefined, () => startNodeThreads(threads));
+      const { text, stats } = await runBrowserQuery({ wasm: instantiateCoordinatorWasm, limits, request: { sql, table: "hits", location: { kind: "file", name: path.basename(parquet) } }, source, footer: footers, yieldNow, openSpill: openNodeSpillFile, threads: { count: threads, start: () => startNodeThreads(threads) } });
       const answer = JSON.parse(text) as { rows: unknown[][]; truncated?: boolean };
       const ours = asText(answer.rows);
       const oracle = oracleFor(sql);

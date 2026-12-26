@@ -44,6 +44,7 @@ export function counted(source: QuerySource): QuerySource & { reads(): number; b
   return {
     size: source.size,
     version: source.version,
+    fresh: source.fresh,
     read: async (offset, length) => {
       const out = await source.read(offset, length);
       reads += 1;
@@ -59,6 +60,7 @@ export function counted(source: QuerySource): QuerySource & { reads(): number; b
 export function blobSource(blob: Blob): QuerySource {
   return {
     size: blob.size,
+    fresh: true,
     read: async (offset, length) => new Uint8Array(await blob.slice(offset, offset + length).arrayBuffer()),
   };
 }
@@ -74,6 +76,7 @@ export async function urlSource(url: string): Promise<QuerySource> {
   return {
     size,
     version: etag === undefined ? undefined : `${size} ${etag} ${url}`,
+    fresh: true,
     read: async (offset, length) => {
       const response = await rangeFetch(url, offset, offset + length - 1);
       const bytes = new Uint8Array(await response.arrayBuffer());

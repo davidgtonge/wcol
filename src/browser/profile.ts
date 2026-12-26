@@ -51,8 +51,8 @@ export function browserProfile(options: Partial<BrowserProfile> = {}): BrowserPr
 }
 
 /** The threads a query gets unasked, on a machine of `cores`: a power of two, as its reducers are. */
-export function defaultThreads(cores: number, memoryBytes = DEFAULT_MEMORY_BYTES): number {
-  const most = Math.min(cores, memoryBytes / THREAD_MEMORY_BYTES, DEFAULT_MAX_THREADS);
+export function defaultThreads(cores: number | undefined, memoryBytes = DEFAULT_MEMORY_BYTES): number {
+  const most = Math.min(cores ?? 1, memoryBytes / THREAD_MEMORY_BYTES, DEFAULT_MAX_THREADS);
   return most < 2 ? 1 : 2 ** Math.floor(Math.log2(most));
 }
 

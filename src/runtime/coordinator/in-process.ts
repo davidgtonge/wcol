@@ -6,13 +6,9 @@
  * One adapter runs one graph.
  */
 
-import type { GraphPlan } from "./job-replay.ts";
 import {
-  runGraph,
   type EdgeDestination,
   type GraphRemote,
-  type GraphResult,
-  type GraphRunOptions,
   type PreparedTask,
   type RunnableTask,
   type ScanOutput,
@@ -20,7 +16,6 @@ import {
   type SinkOutput,
   type TaskOutput,
 } from "./run-graph.ts";
-import { localWork } from "./unit-claims.ts";
 import { claimingReadAt } from "../host/claim-read.ts";
 import { portCount } from "../execution-graph.ts";
 import { concatBytes } from "../host/bytes.ts";
@@ -53,7 +48,8 @@ export function bytesSink(held: (bytes: number) => void = () => {}): TaskSink {
       chunks.push(chunk);
       held(chunk.byteLength);
     },
-    finish: async () => ({ kind: "bytes", bytes: concatBytes(chunks) }),
+    // The chunks go as they are joined: what a sink wrote is not held twice once it is taken.
+    finish: async () => ({ kind: "bytes", bytes: concatBytes(chunks.splice(0)) }),
     abort: async () => {
       chunks.length = 0;
     },
@@ -360,25 +356,4 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
     acceptEdge,
     peakPipeBytes: () => taskPipes.peakUsed,
   };
-}
-
-export type InProcessRun = Omit<InProcessOptions, "nextUnit"> &
-  Pick<GraphRunOptions, "openingConcurrency" | "maxActiveIngress" | "maxActiveScans" | "finalizerInputBytes" | "signal">;
-
-/**
- * Run `graph` in this thread: the one runner on a fresh in-process adapter, its scans
- * balancing their units here.
- */
-export async function runInProcess(graph: GraphPlan, options: InProcessRun): Promise<GraphResult & { peakPipeBytes: number }> {
-  const remote = createInProcessRemote({ ...options, nextUnit: localWork(graph.tasks) });
-  const result = await runGraph({
-    plan: graph,
-    remote,
-    openingConcurrency: options.openingConcurrency,
-    maxActiveIngress: options.maxActiveIngress,
-    maxActiveScans: options.maxActiveScans,
-    finalizerInputBytes: options.finalizerInputBytes,
-    signal: options.signal,
-  });
-  return { ...result, peakPipeBytes: remote.peakPipeBytes() };
 }

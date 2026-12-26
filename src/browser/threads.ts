@@ -7,12 +7,13 @@
 import { COORDINATOR_SLOT } from "../runtime/execution-graph.ts";
 import type { GraphRemote } from "../runtime/coordinator/run-graph.ts";
 import { errorReceipt, receiptError, WcolError } from "../runtime/error-class.ts";
-import { connect, moved, movedBytes, type Caller, type Port } from "./calls.ts";
+import { connect, copiedBytes, givenBytes, moved, type Caller, type Port } from "./calls.ts";
 import type { ThreadMethods } from "./thread.ts";
 
 /** What a graph's threads ask of the query worker. */
 export type ThreadHost = {
-  read(source: number, offset: number, length: number): Promise<Uint8Array>;
+  /** The bytes, and whether nothing else holds them: a step's table is held, and read as views of it. */
+  read(source: number, offset: number, length: number): Promise<{ bytes: Uint8Array; fresh: boolean }>;
   nextUnit(taskId: number): number | null;
   /** Told what thread `thread` holds, its Wasm memory and its sinks' bytes, whenever it changes. */
   memory(thread: number, bytes: number): void;
@@ -22,7 +23,10 @@ export type QueryMethods = ReturnType<typeof queryMethods>;
 
 function queryMethods(thread: number, host: () => ThreadHost) {
   return {
-    read: async ({ source, offset, length }: { source: number; offset: number; length: number }) => movedBytes(await host().read(source, offset, length)),
+    read: async ({ source, offset, length }: { source: number; offset: number; length: number }) => {
+      const { bytes, fresh } = await host().read(source, offset, length);
+      return fresh ? givenBytes(bytes) : copiedBytes(bytes);
+    },
     nextUnit: async (taskId: number) => moved(host().nextUnit(taskId)),
     memory: async (bytes: number) => {
       host().memory(thread, bytes);
@@ -38,20 +42,39 @@ export type OpenThread = (failed: (error: Error) => void) => ThreadWorker;
 /** What a thread read of the query's file itself, and spilled. */
 export type ThreadIo = { reads: number; bytesRead: number; spilledBytes: number };
 
+/** A graph's part on the threads. */
+export type ThreadsGraph = {
+  /** The adapter for the graph's tasks off the coordinator. */
+  remote: GraphRemote;
+  /** Have the threads let go of the graph once it has run, its instances with it: they hold nothing between graphs. */
+  release(): Promise<void>;
+};
+
 export type QueryThreads = {
-  /** The adapter of the query's next graph, for its tasks off the coordinator. */
-  graph(host: ThreadHost, rowMemoryBytes: number): Promise<GraphRemote>;
+  /** Take up the query's next graph. */
+  graph(host: ThreadHost, rowMemoryBytes: number): Promise<ThreadsGraph>;
   /** Delete the threads' spill files, and stop them; resolves with what they did together. */
   end(): Promise<ThreadIo>;
+  /**
+   * Stop the threads now, as a query that failed does: one deep in a Wasm call, or gone without a
+   * word, answers nothing, `end` included. Their spill files are left (`deleteLeftSpill`).
+   */
+  stop(): void;
 };
+
+/** The thread, of `count`, that runs the tasks of `slot`. */
+export function threadOf(slot: number, count: number): number {
+  return slot % count;
+}
 
 /** Whether `tasks` need threads: some run off the coordinator's slot. */
 export function needsThreads(tasks: readonly { slot: number }[]): boolean {
   return tasks.some((task) => task.slot !== COORDINATOR_SLOT);
 }
 
-/** Whether this browser can give a stream to another worker, as threads do with their edges. */
+/** Whether this browser lets a worker start workers, and give them a stream, as threads do with their edges. */
 export function canRunThreads(): boolean {
+  if (typeof Worker === "undefined") return false;
   const stream = new ReadableStream();
   try {
     structuredClone(stream, { transfer: [stream] });
@@ -87,7 +110,7 @@ export async function startThreads(count: number, module: WebAssembly.Module, op
     }
   }
   const of = ({ slot }: { slot: number }): Caller<ThreadMethods> => {
-    const thread = threads[slot % count];
+    const thread = threads[threadOf(slot, count)];
     if (!thread) throw new WcolError("bug", `slot ${slot} has no thread`);
     return thread.call;
   };
@@ -96,7 +119,11 @@ export async function startThreads(count: number, module: WebAssembly.Module, op
       const call = of(task);
       const { taskId } = task;
       const { invokedSlots, body } = await call("prepare", { task, inputs, output: output.kind === "stream" ? { kind: "stream" } : output });
-      if (output.kind === "stream" && body) output.attach(body);
+      if (output.kind === "stream") {
+        // Without it the finalizer would wait for ever.
+        if (!body) throw new WcolError("bug", `task ${taskId} came from its thread without the stream it writes`);
+        output.attach(body);
+      }
       return {
         accept: async () => {
           throw new WcolError("bug", `task ${taskId} takes its edges on its thread, from the threads that send them`);
@@ -112,7 +139,9 @@ export async function startThreads(count: number, module: WebAssembly.Module, op
       };
     },
     runScan: async (task, scanIndex, output, open) => {
-      // Its instance opens on its thread: the runner's limit bounds only the start.
+      // Its instance opens on its thread, so the runner's opening limit bounds only when scans
+      // start. What opens at once is bounded by the runner's active scans (`maxActiveScans`),
+      // spread over the threads.
       await open(async () => undefined);
       return of(task)("scan", { task, scanIndex, output });
     },
@@ -131,7 +160,12 @@ export async function startThreads(count: number, module: WebAssembly.Module, op
     graph: async (next, rowMemoryBytes) => {
       current = next;
       await Promise.all(threads.map(({ call }) => call("begin", { module, rowMemoryBytes })));
-      return remote;
+      return {
+        remote,
+        release: async () => {
+          await Promise.all(threads.map(({ call }) => call("release", undefined)));
+        },
+      };
     },
     end: async () => {
       try {
@@ -142,5 +176,6 @@ export async function startThreads(count: number, module: WebAssembly.Module, op
         stop();
       }
     },
+    stop,
   };
 }

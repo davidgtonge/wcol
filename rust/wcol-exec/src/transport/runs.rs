@@ -204,6 +204,7 @@ impl Spill {
     }
 
     /// The host has run the waiting operation.
+    #[inline]
     pub(crate) fn complete(&mut self, answer: HostAnswer) -> WcolResult<Next> {
         let Exposed { then, .. } = self
             .exposed
@@ -213,9 +214,9 @@ impl Spill {
             (HostAnswer::Growth(Grant::Granted), Then::Grown)
             | (HostAnswer::Run(RunOutcome::Done), Then::Filled) => Ok(Next::Done),
             (HostAnswer::Growth(Grant::Refused), Then::Grown) => Ok(Next::Refused),
-            (HostAnswer::Growth(_), _) | (HostAnswer::Run(_), Then::Grown) => Err(WcolError::from(
-                format!("the host answered {answer:?} to {then:?}"),
-            )),
+            (HostAnswer::Growth(_), _) | (HostAnswer::Run(_), Then::Grown) => {
+                Err("the host answered another operation than the one that waits".into())
+            }
             (HostAnswer::Run(RunOutcome::Failed), _) => Ok(Next::Failed),
             (HostAnswer::Run(RunOutcome::Done), Then::Write | Then::Put | Then::Commit) => {
                 let w = self.writing()?;
@@ -261,6 +262,7 @@ impl Spill {
         Ok(())
     }
 
+    #[inline]
     fn expose(&mut self, code: u8, plan: Vec<u8>, then: Then) {
         self.exposed = Some(Exposed { code, plan, then });
     }

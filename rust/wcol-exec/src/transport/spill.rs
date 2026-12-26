@@ -24,15 +24,15 @@ pub enum HostAnswer {
 /// The answer to a growth ([`SPILL_OP_GROW`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Grant {
-    Granted,
     Refused,
+    Granted,
 }
 
 /// The answer to a run's put, commit or read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunOutcome {
-    Done,
     Failed,
+    Done,
 }
 
 impl HostAnswer {

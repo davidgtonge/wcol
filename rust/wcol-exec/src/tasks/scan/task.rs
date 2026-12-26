@@ -8,6 +8,7 @@ use std::mem;
 use crate::kernels::compute::{Computing, Limits};
 use crate::kernels::filter::BatchFilter;
 use crate::program::compute::{ColumnExpr, Computed};
+use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_data::{emptied_views, WcolBatch, WcolColumn};
 use wcol_predicate::Predicate;
@@ -130,6 +131,90 @@ pub struct ScanTask {
     computing: Option<Box<Computing>>,
 }
 
+/// The planned column a bound on the output's first key filters in the scanner: a top-k's
+/// first sort key, or the first key part of the one combine that wants only its smallest
+/// groups.
+fn bounded_column(program: &ScanProgram, planned: &[u32]) -> Option<u32> {
+    let catalog = &program.catalog;
+    match &program.output {
+        ScanOutput::Rows(rows) => bound_column(rows, catalog, planned),
+        ScanOutput::Combine(combines) => match combines.as_slice() {
+            [one] if one.smallest.is_some() => {
+                (one.group_by.first()).and_then(|&key| bound_slot(key, catalog, planned))
+            }
+            _ => None,
+        },
+    }
+}
+
+/// The columns `program` computes besides its row ids, if any.
+fn open_computing(program: &ScanProgram) -> Result<Option<Box<Computing>>, ScanTaskError> {
+    let after = computed_after_filter(program);
+    if after.is_empty() {
+        return Ok(None);
+    }
+    let (columns, row_id) = (program.source.input.columns(), program.row_id());
+    let read = |id: u32| columns.contains(&id) || row_id == Some(id);
+    let limits = computed_limits(program);
+    let computing =
+        Computing::open(&after, &program.catalog, read, limits).map_err(ScanTaskError::open)?;
+    Ok(Some(Box::new(computing)))
+}
+
+/// Give `source`'s scanner the predicates it fuses and the rows it reads, a read-back's or
+/// all but the deleted: the predicates left for the task's own filters.
+fn fuse(
+    program: &ScanProgram,
+    planned: &[u32],
+    source: &mut Input,
+) -> Result<Vec<Predicate>, ScanTaskError> {
+    let groups = program.source.input.row_groups();
+    let deletes = groups.iter().any(|group| !group.deleted.is_empty());
+    if program.filter.is_empty() && !deletes {
+        return Ok(Vec::new());
+    }
+    let split = split_fusion(program, planned, program.row_id()).map_err(ScanTaskError::open)?;
+    if let Some(scanner) = source.parquet_mut() {
+        let rows = match split.row_ids {
+            Some(_) if deletes => {
+                return Err(ScanTaskError::open("a read-back's rows are live ones"));
+            }
+            Some(ids) => Listed::Only(scanner.rows_named(ids)),
+            None if deletes => Listed::AllBut(groups.iter().map(|g| g.deleted.clone()).collect()),
+            None => Listed::All,
+        };
+        let selects = rows != Listed::All;
+        let fused = wcol_parquet::Fusion {
+            rows,
+            ..split.fused
+        };
+        if !fused.specs.is_empty() || selects {
+            scanner.set_fusion(fused).map_err(ScanTaskError::open)?;
+        }
+    }
+    Ok(split.remaining)
+}
+
+/// The batch filter of `predicates`, none for none of them.
+fn residual_filter(
+    predicates: &[Predicate],
+    catalog: &[CatalogColumn],
+    batch_rows: usize,
+) -> Result<Option<BatchFilter>, ScanTaskError> {
+    if predicates.is_empty() {
+        return Ok(None);
+    }
+    let filter = BatchFilter::from_predicates(predicates, catalog, batch_rows)
+        .map_err(ScanTaskError::open)?;
+    // A predicate no kernel runs is refused, as the planner refuses it.
+    filter.map(Some).ok_or_else(|| {
+        ScanTaskError::open(WcolError::new(
+            ErrorClass::Refused,
+            "the remaining filter is not supported by the batch kernel",
+        ))
+    })
+}
+
 /// Where the task is: the source sends batches until it has no more or the output is full, then
 /// the output ends, then its last bytes go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,15 +239,6 @@ impl ScanTask {
         let dictionaries = program.output.dictionaries();
         let mut source = Input::open(program, dictionaries).map_err(ScanTaskError::open)?;
         let planned = &program.source.input.scanned_columns();
-        let bounded = match &program.output {
-            ScanOutput::Rows(rows) => bound_column(rows, catalog, planned),
-            ScanOutput::Combine(combines) => match combines.as_slice() {
-                [one] if one.smallest.is_some() => {
-                    (one.group_by.first()).and_then(|&key| bound_slot(key, catalog, planned))
-                }
-                _ => None,
-            },
-        };
         let output = Output::open(
             &program.output,
             catalog,
@@ -171,63 +247,13 @@ impl ScanTask {
                 batch_rows,
                 string_bytes: program.source.input.budgets().string_bytes,
             },
-            bounded,
+            bounded_column(program, planned),
         )
         .map_err(ScanTaskError::output)?;
-        let after = computed_after_filter(program);
-        let computing = if after.is_empty() {
-            None
-        } else {
-            let (columns, row_id) = (program.source.input.columns(), program.row_id());
-            let read = |id: u32| columns.contains(&id) || row_id == Some(id);
-            let limits = computed_limits(program);
-            let computing =
-                Computing::open(&after, catalog, read, limits).map_err(ScanTaskError::open)?;
-            Some(Box::new(computing))
-        };
-        let groups = program.source.input.row_groups();
-        let deletes = groups.iter().any(|group| !group.deleted.is_empty());
-        let filter = if program.filter.is_empty() && !deletes {
-            Vec::new()
-        } else {
-            let split =
-                split_fusion(program, planned, program.row_id()).map_err(ScanTaskError::open)?;
-            if let Some(scanner) = source.parquet_mut() {
-                let rows = match split.row_ids {
-                    Some(_) if deletes => {
-                        return Err(ScanTaskError::open("a read-back's rows are live ones"));
-                    }
-                    Some(ids) => Listed::Only(scanner.rows_named(ids)),
-                    None if deletes => {
-                        Listed::AllBut(groups.iter().map(|g| g.deleted.clone()).collect())
-                    }
-                    None => Listed::All,
-                };
-                let selects = rows != Listed::All;
-                let fused = wcol_parquet::Fusion {
-                    rows,
-                    ..split.fused
-                };
-                if !fused.specs.is_empty() || selects {
-                    scanner.set_fusion(fused).map_err(ScanTaskError::open)?;
-                }
-            }
-            split.remaining
-        };
-        let [filter, late] = early_and_late(program, filter).map(|predicates| {
-            if predicates.is_empty() {
-                return Ok(None);
-            }
-            let filter = BatchFilter::from_predicates(&predicates, catalog, batch_rows)
-                .map_err(ScanTaskError::open)?;
-            // A predicate no kernel runs is refused, as the planner refuses it.
-            filter.map(Some).ok_or_else(|| {
-                ScanTaskError::open(WcolError::new(
-                    ErrorClass::Refused,
-                    "the remaining filter is not supported by the batch kernel",
-                ))
-            })
-        });
+        let computing = open_computing(program)?;
+        let remaining = fuse(program, planned, &mut source)?;
+        let [filter, late] = early_and_late(program, remaining)
+            .map(|predicates| residual_filter(&predicates, catalog, batch_rows));
         let (filter, late) = (filter?, late?);
         Ok(Self {
             source,

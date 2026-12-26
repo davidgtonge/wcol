@@ -4,8 +4,11 @@
  */
 import type { ObjectWasm } from "../wasm.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
+import type { StageTimeline } from "../../../src/runtime/coordinator/stage-timeline.ts";
+import type { WorkQueues } from "../../../src/runtime/coordinator/unit-claims.ts";
 import type { GraphJobEnv } from "./env.ts";
-import type { Liveness } from "./renewal.ts";
+import type { LiveGraph, TaskFacts } from "./live.ts";
+import type { JobSettings } from "./settings.ts";
 
 /** Durable Object values stay small. Payloads move on the WCS stream, not in storage. */
 export const MAX_DO_VALUE_BYTES = 64 * 1024;
@@ -48,6 +51,12 @@ export function boundStorage<T extends PutStorage>(storage: T): T {
   });
 }
 
+/**
+ * When each running attempt of this job last heard from one of its tasks, by `attemptKey`
+ * (`renewal.ts`). In memory, as the scan work queues are: an attempt ends if this object restarts.
+ */
+export type Liveness = Map<string, number>;
+
 export type JobStore = {
   get(key: string): Promise<unknown>;
   put(key: string, value: unknown): Promise<void>;
@@ -65,7 +74,7 @@ export type GraphJobContext = {
   waitUntil(promise: Promise<unknown>): void;
   list(prefix: string): Promise<Map<string, unknown>>;
   /** Scan work queues for this job's attempts (in memory on the coordinator). */
-  work: import("../../../src/runtime/coordinator/unit-claims.ts").WorkQueues;
+  work: WorkQueues;
   /** Each job's latest attempt, for the console's live view (in memory on the coordinator). */
   live: Map<string, LiveAttempt>;
   /** JSON answers being stored after their request was answered, by key (in memory on the coordinator). */
@@ -75,17 +84,17 @@ export type GraphJobContext = {
   /** This object's coordinator Wasm: planning and the attempt's coordinator tasks. Dropped after each attempt. */
   wasm: ObjectWasm;
   /** The numeric `WCOL_*` settings, parsed from `env` once. */
-  settings: import("./settings.ts").JobSettings;
+  settings: JobSettings;
 };
 
 /** What the console's live view reads of a running or finished attempt. */
 export type LiveAttempt = {
   attempt: number;
   startedAt: number;
-  graph: import("./live.ts").LiveGraph;
-  timeline: import("../../../src/runtime/coordinator/stage-timeline.ts").StageTimeline;
+  graph: LiveGraph;
+  timeline: StageTimeline;
   /** What each task has reported: scans when they end, reducers once prepared. */
-  facts: Map<number, import("./live.ts").TaskFacts>;
+  facts: Map<number, TaskFacts>;
   coordinatorColo: string | null;
   /** Size of the job's source objects, for the console's funnel. */
   sourceBytes: number;

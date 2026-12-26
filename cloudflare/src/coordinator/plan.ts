@@ -17,10 +17,9 @@ import { sha256Hex } from "../digest.ts";
 import { sourceBucket, type GraphJobSource } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import { jobLimits, parseJobRequest, type JobRequest } from "./job-request.ts";
-import type { IcebergAppend } from "./iceberg-append.ts";
 import type { GraphJobContext } from "./context.ts";
 import type { GraphJobEnv } from "./env.ts";
-import { descriptorKey, graphObjectKey, type JobDescriptor, type PinnedSource, toTaskSource } from "./record.ts";
+import { descriptorKey, graphObjectKey, type IcebergAppend, type JobDescriptor, type PinnedSource, toTaskSource } from "./record.ts";
 import type { JobSettings } from "./settings.ts";
 
 /**

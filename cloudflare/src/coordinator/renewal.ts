@@ -8,14 +8,8 @@ import { attemptKey } from "../../../src/runtime/coordinator/unit-claims.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 import { eventLoopYield } from "../node/program.ts";
 import { updateAttempt } from "./ledger.ts";
-import type { GraphJobContext } from "./context.ts";
+import type { GraphJobContext, Liveness } from "./context.ts";
 import { ALARM_MS, errorMessage, LEASE_MS, RENEW_MS } from "./record.ts";
-
-/**
- * When each running attempt of this job last heard from one of its tasks, by `attemptKey`.
- * In memory, as the scan work queues are: an attempt ends if this object restarts.
- */
-export type Liveness = Map<string, number>;
 
 /** Beats a working task sends per stall window: a lost or late one must not stall it. */
 const BEATS_PER_STALL = 4;

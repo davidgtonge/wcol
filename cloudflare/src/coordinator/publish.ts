@@ -12,13 +12,14 @@ import type { ObjectPart } from "../../../src/runtime/coordinator/run-graph.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 import { r2Bucket } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
-import { commitAppend, type IcebergAppend, stageAppend } from "./iceberg-append.ts";
+import { commitAppend, stageAppend } from "./iceberg-append.ts";
 import { updateAttempt } from "./ledger.ts";
 import { outputBucket } from "./plan.ts";
 import { jobEnded } from "./sweep.ts";
 import type { GraphJobContext } from "./context.ts";
 import {
   type GraphJobRecord,
+  type IcebergAppend,
   type JobDescriptor,
   manifestKey,
   manifestParts,

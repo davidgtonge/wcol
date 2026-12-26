@@ -4,11 +4,11 @@ import { badRequest, json } from "../http.ts";
 import { createRouter } from "../router.ts";
 import { liveSnapshot } from "./live-status.ts";
 import { graphJobStatus, isGraphJob, recoverGraphJob, submitGraphJob } from "./submit.ts";
-import { boundStorage, type JobStore, type LiveAttempt } from "./context.ts";
+import { boundStorage, type JobStore, type LiveAttempt, type Liveness } from "./context.ts";
 import type { GraphJobEnv } from "./env.ts";
 import { jobLimits, parseJobRequest } from "./job-request.ts";
 import { jobSettings } from "./settings.ts";
-import { type Liveness, noteBeat } from "./renewal.ts";
+import { noteBeat } from "./renewal.ts";
 import { createCoordinatorWasm, objectWasm } from "../wasm.ts";
 import { attemptKey, nextUnit, type WorkQueues } from "../../../src/runtime/coordinator/unit-claims.ts";
 

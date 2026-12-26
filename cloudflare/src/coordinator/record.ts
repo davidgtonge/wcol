@@ -1,7 +1,7 @@
 /** Job records, their storage keys and limits. No R2 or SQLite calls. */
 import type { ContainerInstance } from "../node/containers.ts";
 import type { ReducerRuntime } from "../node/session.ts";
-import type { JobSourceLocation } from "../../../src/runtime/coordinator/plan-dispatch.ts";
+import type { IcebergName, JobSourceLocation } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import type { GraphJobSource } from "../node/node.ts";
 import { parseJsonObject } from "../http.ts";
 import { messageOf, WcolError, type ErrorClass } from "../../../src/runtime/error-class.ts";
@@ -63,6 +63,15 @@ export type GraphJobRecord = {
   outputRows?: number;
 };
 
+/** The append a job makes, fixed when it is submitted: in its descriptor. */
+export type IcebergAppend = {
+  readonly name: IcebergName;
+  /** The table as it was planned for, as the planner's own text. */
+  readonly target: string;
+  /** The id of the snapshot the job adds, a decimal string: more than a JSON number holds. */
+  readonly snapshotId: string;
+};
+
 export type PinnedSource = { location: JobSourceLocation; etag: string; size: number };
 
 export type JobDescriptor = {
@@ -75,7 +84,7 @@ export type JobDescriptor = {
   bucket?: string;
   prefix?: string;
   /** Set for a `parquet` job whose files are appended to an Iceberg table, not published under `prefix`. */
-  append?: import("./iceberg-append.ts").IcebergAppend;
+  append?: IcebergAppend;
   kind: GraphJobRecord["kind"];
   modelName?: string;
   modelOptions?: { numClusters: number; maxIterations: number; seed: number; tolerance: number };

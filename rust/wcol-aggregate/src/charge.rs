@@ -1,8 +1,16 @@
 //! Timing a step: the bucket of [`ReduceStats`] each part of it is charged to.
 
-use crate::{ReduceStats, Reducer};
+use crate::ReduceStats;
 
-/// Which exclusive bucket [`Reducer`] is charging. Host time between `step` calls is not a
+/// What a reducer counts and times, which decides nothing it does.
+pub(crate) struct Meter {
+    pub stats: ReduceStats,
+    clock: Tick,
+    step_at: Tick,
+    bucket: Charge,
+}
+
+/// Which exclusive bucket a [`Meter`] is charging. Host time between `step` calls is not a
 /// bucket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Charge {
@@ -19,18 +27,27 @@ pub(crate) enum Charge {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) type Tick = std::time::Instant;
+type Tick = std::time::Instant;
 #[cfg(target_arch = "wasm32")]
-pub(crate) type Tick = ();
+type Tick = ();
 
-pub(crate) fn tick() -> Tick {
+fn tick() -> Tick {
     #[cfg(not(target_arch = "wasm32"))]
     return std::time::Instant::now();
     #[cfg(target_arch = "wasm32")]
     ()
 }
 
-impl Reducer {
+impl Meter {
+    pub(crate) fn new() -> Self {
+        Self {
+            stats: ReduceStats::default(),
+            clock: tick(),
+            step_at: tick(),
+            bucket: Charge::Apply,
+        }
+    }
+
     pub(crate) fn begin_step(&mut self) {
         self.step_at = tick();
         self.clock = self.step_at;

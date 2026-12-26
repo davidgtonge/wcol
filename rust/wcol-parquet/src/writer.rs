@@ -2,6 +2,14 @@
 //!
 //! [`ParquetEncode`] holds each column's rows ([`Held`]), and encodes them as a page of the
 //! column's chunk ([`Pages`]). [`FileOut`] places the chunks of a row group once it is full.
+//!
+//! The writer keeps the scanner's rules but two, since it cannot know its rows before they
+//! come. Its memory is bounded by its config, not sized when it opens: rows are held in
+//! vectors that grow, up to `held_bytes` and [`MAX_ROW_GROUP_VALUE_BYTES`], and an idle sink
+//! holds none (a partitioned export has a sink a file). And its errors are [`WcolError`]s,
+//! classed where they start: a sink's failure is its job's, with no caller between to class
+//! it as `wcol-exec` classes a scan's. A bare message is a `Bug`: the planner or a kernel
+//! made the schema or the batch, so a wrong one is theirs.
 
 mod dictionary;
 mod footer;
@@ -567,18 +575,29 @@ const PAGE_HEADERS: usize = 4096;
 #[derive(Default)]
 struct FileOut {
     pending: Vec<Vec<u8>>,
-    /// Bytes encoded so far: 0 until the magic is.
+    /// Bytes encoded so far.
     len: u64,
     footer: FileFooter,
-    finished: bool,
+    written: Written,
+}
+
+/// How much of a file is encoded.
+#[derive(Default, PartialEq, Eq)]
+enum Written {
+    #[default]
+    Nothing,
+    /// The magic, and the row groups so far.
+    RowGroups,
+    Footer,
 }
 
 impl FileOut {
     /// Write the magic, once.
     fn begin(&mut self) -> WcolResult<()> {
-        if self.len > 0 {
+        if self.written != Written::Nothing {
             return Ok(());
         }
+        self.written = Written::RowGroups;
         self.pending.push(b"PAR1".to_vec());
         self.advance(MAGIC_LEN as u64)
     }
@@ -615,14 +634,14 @@ impl FileOut {
 
     /// Write the footer, once.
     fn finish(&mut self, schema: &[ParquetSinkColumn]) -> WcolResult<()> {
-        if self.finished {
+        if self.written == Written::Footer {
             return Ok(());
         }
         for piece in std::mem::take(&mut self.footer).finish(schema)? {
             self.advance(piece.len() as u64)?;
             self.pending.push(piece);
         }
-        self.finished = true;
+        self.written = Written::Footer;
         Ok(())
     }
 }

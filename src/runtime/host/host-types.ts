@@ -5,8 +5,8 @@ import type { PoolInputLatch } from "./pool-streams.ts";
 import type { SourceReadAt, StreamPool } from "./stream-pool.ts";
 import type { ResidentGraph } from "./resident-graph.ts";
 
+/** Where a task's output goes and its spill runs live, and how it gives the event loop a turn. */
 export type WcolHost = {
-  readAt?: SourceReadAt;
   writePort(port: number, bytes: Uint8Array): void | Promise<void>;
   closePort?(port: number): void | Promise<void>;
   yield(): Promise<void>;
@@ -38,8 +38,8 @@ export type RunStreamPoolOptions = {
   onPoolReady?: (pool: StreamPool) => void;
   /** Takes ownership of a planned resident graph after its initial load. */
   onResidentReady?: (graph: ResidentGraph) => void;
+  /** The task's source reads, if its program makes any. */
   readAt?: SourceReadAt;
-  yieldToEventLoop?: () => Promise<void>;
   /** Told of a failure as it happens: the call rejects only once its spill runs are cleaned up. */
   onFailure?: (error: unknown) => void;
   onProgress?: (info: {

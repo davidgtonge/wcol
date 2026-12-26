@@ -38,9 +38,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: main, sha: 0c53cbd145a0be10dd4372a892fab1ccc5d664a7}
-          - {name: final, sha: 376f3a8d4e22750d870b839203f0d31d3ea4de10}
-          - {name: put, sha: 1d26adee983f8b797139992f3ed71a9ae3e176d9}
+          - {name: decode, sha: 3e4b8c27966b236cf89180b203296289ba20d011}
+          - {name: next, sha: 8a77cdbc0f2ea7066840badb2e7d92b85e13c2cf}
     env:
       CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
       CARGO_PROFILE_RELEASE_STRIP: none

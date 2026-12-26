@@ -398,9 +398,20 @@ fn cell(column: &WcolColumn<'_>, r: usize) -> String {
 
 /// A merge's rows for `query` over `inputs`, then `steps`, are those every group in group-key
 /// order then the same steps give: what a merge gave when its tail sorted and limited them.
-fn assert_steps_as_over_every_group(query: Query, inputs: &[Vec<u8>], steps: Vec<CoordinatorStep>) {
+/// `sums` are its columns of integer sums, which a tail over rows takes its plan's word for.
+fn assert_steps_as_over_every_group(
+    query: Query,
+    inputs: &[Vec<u8>],
+    steps: Vec<CoordinatorStep>,
+    sums: &[u32],
+) {
     let every = v2_rows_of(&in_key_order(query), inputs, no_spill).unwrap();
-    let expected = cells(&row_tail(steps.clone(), &[every]));
+    let over_rows = [
+        vec![CoordinatorStep::IntegerSums(sums.to_vec())],
+        steps.clone(),
+    ]
+    .concat();
+    let expected = cells(&row_tail(over_rows, &[every]));
     let p = FinaliseProgram {
         steps: steps.clone(),
         ..program(query)
@@ -437,7 +448,7 @@ fn a_limit_over_many_groups_keeps_the_rows_a_sort_of_every_group_would() {
         for (skip, fetch) in limits {
             let limit = CoordinatorStep::Limit { skip, fetch };
             let steps = vec![CoordinatorStep::Sort(sort.clone()), limit];
-            assert_steps_as_over_every_group(GROUPS, &inputs, steps);
+            assert_steps_as_over_every_group(GROUPS, &inputs, steps, &[]);
         }
     }
     let project = CoordinatorStep::Project(vec![4, 0, 2]);
@@ -452,7 +463,7 @@ fn a_limit_over_many_groups_keeps_the_rows_a_sort_of_every_group_would() {
         vec![project.clone(), sort.clone(), limit.clone()],
         vec![sort.clone(), sort.clone(), limit],
     ] {
-        assert_steps_as_over_every_group(GROUPS, &inputs, steps);
+        assert_steps_as_over_every_group(GROUPS, &inputs, steps, &[]);
     }
     for (skip, fetch) in [
         (2, Some(12)),
@@ -535,7 +546,7 @@ fn a_dropped_group_still_types_the_columns() {
     assert_eq!(rows.len(), 1);
     assert!(rows[0][1].starts_with("1 text"), "{rows:?}");
     assert!(rows[0][2].starts_with("2 f64 NULL"), "{rows:?}");
-    assert_steps_as_over_every_group(q, &inputs, steps);
+    assert_steps_as_over_every_group(q, &inputs, steps, &[1]);
 }
 
 #[test]

@@ -32,6 +32,8 @@ pub(crate) struct Tail {
     /// The steps over every row at once, before `steps`.
     whole: Vec<WholeStep>,
     steps: Vec<Step>,
+    /// The columns the plan says are integer sums ([`CoordinatorStep::IntegerSums`]).
+    sums: Vec<u32>,
     pub(crate) sink: RowSink,
     rows: Rows,
     /// What the rows `whole` waits for need at once, until they have left: each batch's room
@@ -133,6 +135,7 @@ impl Tail {
         let mut tail = Self {
             whole: Vec::new(),
             steps: Vec::with_capacity(steps.len()),
+            sums: Vec::new(),
             sink: RowSink::rows(slot_bytes),
             rows: Rows::Coming(Vec::new()),
             held: 0,
@@ -196,6 +199,7 @@ impl Tail {
                     skip: *skip,
                     fetch: *fetch,
                 }),
+                CoordinatorStep::IntegerSums(columns) => tail.sums.extend(columns),
                 CoordinatorStep::Keep(_) => {
                     return Err(FinaliseError::tail(
                         "only final values keep groups, before any other step",
@@ -353,9 +357,7 @@ impl Tail {
         let mut rows = match self.whole.first() {
             // Even with nothing held: every row it names must have been read back.
             Some(WholeStep::RowsById { row_id, ids }) => GatheredRows::by_id(held, *row_id, ids),
-            // A window's rows come from scans: a grouped query's window reads its step's table.
-            Some(WholeStep::Window(_)) => GatheredRows::gather_scanned(held),
-            _ => GatheredRows::gather(held),
+            _ => GatheredRows::gather(held, &self.sums),
         }?;
         for step in &self.whole {
             match step {

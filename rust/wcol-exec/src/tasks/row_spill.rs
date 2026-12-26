@@ -373,7 +373,7 @@ impl RowSpill {
     pub(crate) fn start(&mut self, held: Vec<OwnedWcolBatch>) -> WcolResult<()> {
         let (source, split) = mem::take(&mut self.state).into_source()?;
         let digit = source.digit();
-        let mut rows = GatheredRows::gather_scanned(held)?;
+        let mut rows = GatheredRows::gather(held, &[])?;
         let ByPart {
             order,
             ends,

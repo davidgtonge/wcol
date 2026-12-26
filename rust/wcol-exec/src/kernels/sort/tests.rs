@@ -4,7 +4,7 @@ use crate::kernels::topk::TopKOp;
 use std::collections::HashSet;
 use std::sync::Arc;
 use wcol_data::error::ErrorClass;
-use wcol_data::SelectionMask;
+use wcol_data::{utf8_span, SelectionMask};
 use wcol_predicate::float_key::float_key;
 
 fn i64_batch(ids: &[i64], keys: &[Option<i64>]) -> OwnedWcolBatch {
@@ -280,22 +280,29 @@ fn topk_orders_strings_as_sort_does_across_batches() {
     }
 }
 
+/// `batches`' rows by column 1, the plan's integer sum, as one batch.
+fn sorted_by_sum(batches: &[OwnedWcolBatch]) -> OwnedWcolBatch {
+    let mut rows = GatheredRows::gather(batches.to_vec(), &[1]).unwrap();
+    rows.sort(&[RowSortKey {
+        column: 1,
+        order: KeyOrder::ASCENDING,
+    }])
+    .unwrap();
+    rows.next_batch(usize::MAX).unwrap().unwrap()
+}
+
 #[test]
-fn sums_past_i64_sort_as_integers_across_reducer_batches() {
+fn sums_past_i64_sort_as_integers_across_tasks_batches() {
     let big = i128::from(i64::MAX) * 3;
     let past: Vec<u8> = big.to_string().into_bytes();
     let negative: Vec<u8> = (-big).to_string().into_bytes();
-    // One reducer's sums fit i64; another's outgrew it and are decimal text.
+    // One task's sums fit i64; another's outgrew it and are decimal text.
     let batches = [
         i64_batch(&[0, 1], &[Some(9), Some(-5)]),
         utf8_batch(&[2, 3, 4], &[Some(&past), None, Some(&negative)]),
         i64_batch(&[5], &[Some(10)]),
     ];
-    let key = RowSortKey {
-        column: 1,
-        order: KeyOrder::ASCENDING,
-    };
-    let sorted = sort_rows(&batches, &[key]).unwrap();
+    let sorted = sorted_by_sum(&batches);
     assert_eq!(ids_of(&sorted), vec![4, 1, 0, 5, 2, 3]);
     let mut buf = Vec::new();
     let view = sorted.view_with(&mut buf);
@@ -310,18 +317,49 @@ fn sums_past_i64_sort_as_integers_across_reducer_batches() {
     };
     assert_eq!(&bytes[offsets[3] as usize..offsets[4] as usize], b"10");
 
-    // A single batch of text sums sorts numerically too once one is past i64...
+    // A single batch of text sums sorts numerically too.
     let text = [utf8_batch(
         &[0, 1, 2],
         &[Some(b"9"), Some(&past), Some(b"10")],
     )];
-    assert_eq!(ids_of(&sort_rows(&text, &[key]).unwrap()), vec![0, 2, 1]);
-    // ...but ordinary text, digits or not, keeps byte order.
-    let text = [utf8_batch(
-        &[0, 1, 2],
-        &[Some(b"9"), Some(b"010"), Some(b"10")],
-    )];
-    assert_eq!(ids_of(&sort_rows(&text, &[key]).unwrap()), vec![1, 2, 0]);
+    assert_eq!(ids_of(&sorted_by_sum(&text)), vec![0, 2, 1]);
+    // Sums that all fit `i64` after all are integers again.
+    let fit = [
+        utf8_batch(&[0, 1], &[Some(b"9"), Some(b"-10")]),
+        i64_batch(&[2], &[Some(7)]),
+    ];
+    let sorted = sorted_by_sum(&fit);
+    assert_eq!(ids_of(&sorted), vec![1, 2, 0]);
+    let mut buf = Vec::new();
+    assert!(matches!(
+        sorted.view_with(&mut buf).columns[1],
+        WcolColumn::I64 { .. }
+    ));
+}
+
+/// Only the plan says a column is a sum: one that is integers in one batch and text in another
+/// without its word is no column, and a sum's text is an integer's.
+#[test]
+fn a_column_of_two_types_is_an_error_unless_the_plan_says_it_is_a_sum() {
+    let key = RowSortKey {
+        column: 1,
+        order: KeyOrder::ASCENDING,
+    };
+    let mixed = [
+        i64_batch(&[0], &[Some(9)]),
+        utf8_batch(&[1], &[Some(b"10")]),
+    ];
+    let err = sort_rows(&mixed, &[key]).err().unwrap();
+    assert_eq!(
+        (err.class(), err.as_str()),
+        (ErrorClass::Bug, "sort column changed type")
+    );
+    let text = [utf8_batch(&[0, 1], &[Some(b"9"), Some(b"010")])];
+    let err = GatheredRows::gather(text.to_vec(), &[1]).err().unwrap();
+    assert_eq!(
+        (err.class(), err.as_str()),
+        (ErrorClass::Bug, "sort column changed type")
+    );
 }
 
 /// Column `slot` of `batch`, text, null as `None`.
@@ -408,7 +446,7 @@ fn sorted_rows_leave_a_batch_at_a_time() {
         i64_batch(&[0, 1, 2], &[Some(7), Some(5), None]),
         utf8_batch(&[3, 4], &[Some(past.as_bytes()), Some(b"6")]),
     ];
-    let mut rows = GatheredRows::gather(batches.to_vec()).unwrap();
+    let mut rows = GatheredRows::gather(batches.to_vec(), &[1]).unwrap();
     rows.sort(&[RowSortKey {
         column: 1,
         order: KeyOrder::ASCENDING,
@@ -430,13 +468,13 @@ fn sorted_rows_leave_a_batch_at_a_time() {
         &[0, 1, 2],
         &[Some(b"a long text"), Some(b"b"), Some(b"c")],
     )];
-    let mut rows = GatheredRows::gather(texts.to_vec()).unwrap();
+    let mut rows = GatheredRows::gather(texts.to_vec(), &[]).unwrap();
     let mut sizes = Vec::new();
     while let Some(batch) = rows.next_batch(2 * (9 + 5 + 1)).unwrap() {
         sizes.push(batch.row_count());
     }
     assert_eq!(sizes, [1, 2], "the long text leaves no room for another");
-    let mut rows = GatheredRows::gather(texts.to_vec()).unwrap();
+    let mut rows = GatheredRows::gather(texts.to_vec(), &[]).unwrap();
     assert_eq!(rows.next_batch(1).unwrap().unwrap().row_count(), 1);
 }
 
@@ -456,7 +494,7 @@ fn rows_alike_on_their_columns_hash_alike() {
     });
     let offsets = std::iter::once(0).chain(offsets).collect();
     batch.push_utf8_column(10, offsets, texts.concat(), present.to_vec());
-    let rows = GatheredRows::gather(vec![batch]).unwrap();
+    let rows = GatheredRows::gather(vec![batch], &[]).unwrap();
     for columns in [&[9][..], &[10], &[9, 10], &[10, 9]] {
         let hashes = rows.hashes(columns).unwrap();
         let groups = [hashes[0], hashes[2], hashes[4], hashes[5]];

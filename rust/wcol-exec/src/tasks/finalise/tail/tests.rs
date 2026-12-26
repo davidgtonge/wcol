@@ -17,6 +17,14 @@ fn texts(values: &[&str]) -> OwnedWcolBatch {
     batch
 }
 
+/// A batch of one integer column, `ID`.
+fn integers(values: &[i64]) -> OwnedWcolBatch {
+    let mut batch = OwnedWcolBatch::empty();
+    batch.push_i64_column(ID, values.to_vec(), vec![1; values.len()]);
+    batch.set_row_count(values.len()).unwrap();
+    batch
+}
+
 /// What a tail of `steps` sends on of `batches`: each row's `ID`, as text.
 fn sent(steps: &[CoordinatorStep], batches: Vec<OwnedWcolBatch>) -> Vec<String> {
     let steps: Vec<&CoordinatorStep> = steps.iter().collect();
@@ -63,7 +71,10 @@ fn by_id() -> CoordinatorStep {
 /// past `i64`.
 #[test]
 fn scanned_text_that_spells_integers_sorts_as_bytes() {
-    let rows = sent(&[by_id()], vec![texts(&["9", "10", "99999999999999999999"])]);
+    let rows = sent(
+        &[by_id()],
+        vec![texts(&["9", "10", "99999999999999999999"])],
+    );
     assert_eq!(rows, ["10", "9", "99999999999999999999"]);
 }
 
@@ -77,4 +88,14 @@ fn range_parts_of_text_that_spells_integers_are_in_order_together() {
     rows.extend(sent(&[by_id()], vec![texts(&high)]));
     all.sort_unstable();
     assert_eq!(rows, all);
+}
+
+/// Window tasks send an integer sum as `i64`, or as exact text where one of theirs outgrew
+/// it: the plan says the column is one, and the root orders it as integers.
+#[test]
+fn integer_sums_the_plan_names_sort_as_integers() {
+    let steps = [CoordinatorStep::IntegerSums(vec![ID]), by_id()];
+    let batches = vec![texts(&["99999999999999999999", "10"]), integers(&[9, -3])];
+    let rows = sent(&steps, batches);
+    assert_eq!(rows, ["-3", "9", "10", "99999999999999999999"]);
 }

@@ -378,6 +378,23 @@ test("distinct counts of several columns share the memory of one", async () => {
   assert.ok(tight.stats.peakMemoryBytes <= 128 * MIB, `held ${tight.stats.peakMemoryBytes} bytes`);
 });
 
+test("a join beside a distinct count keeps the memory its rows have alone", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const sql = "SELECT p.RegionID, COUNT(*) AS n, COUNT(DISTINCT q.UserID) AS u FROM hits p JOIN hits q ON p.WatchID = q.WatchID GROUP BY p.RegionID ORDER BY n DESC, u DESC, p.RegionID LIMIT 10";
+  const { stats } = await queryOnThreads(4, sql, source, 512 * MIB);
+  assert.equal(stats.spilledBytes, 0);
+});
+
+test("distinct counts that fit in the budget run where nothing can be spilled, though one group has most of them", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const sql = "SELECT SearchPhrase, COUNT(DISTINCT WatchID) AS w, COUNT(DISTINCT URL), COUNT(DISTINCT Title) FROM hits GROUP BY SearchPhrase ORDER BY w DESC, SearchPhrase LIMIT 10";
+  const request = { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } } as const;
+  const threads = { count: 4, start: () => startNodeThreads(4) };
+  const { text, stats } = await runBrowserQuery({ ...HOST, request, source, threads, openSpill: null });
+  assert.equal(text, (await query(sql, source)).text);
+  assert.equal(stats.spilledBytes, 0);
+});
+
 test("a join whose rows outgrow their memory spills them, and answers as one that has room", async () => {
   const source = blobSource(await openAsBlob(SAMPLE));
   const sql = "SELECT COUNT(*), SUM(LENGTH(a.Title)), MAX(b.URL) FROM hits a JOIN hits b ON a.WatchID = b.WatchID";
@@ -402,14 +419,21 @@ test("a query that outgrows its budget for all it spills is stopped, and its spi
   assert.equal(open, 0);
 });
 
-test("a query that cannot open a spill file fails with why", async () => {
+test("a query that cannot open a spill file fails with why, of groups and of a join's rows", async () => {
   const source = blobSource(await openAsBlob(SAMPLE));
-  const request = { sql: "SELECT WatchID, URL, COUNT(*) AS c FROM hits GROUP BY WatchID, URL ORDER BY c DESC LIMIT 1", table: "hits", location: { kind: "file", name: "hits.parquet" } } as const;
-  const openSpill = async () => {
-    throw new Error("no private storage");
+  const broken = async () => {
+    throw new Error("the disk is full");
   };
-  const run = runBrowserQuery({ ...HOST, limits: { memoryBytes: 64 * MIB }, request, source, openSpill });
-  await assert.rejects(run, /no private storage/);
+  const cases: [sql: string, memoryBytes: number][] = [
+    ["SELECT WatchID, URL, COUNT(*) AS c FROM hits GROUP BY WatchID, URL ORDER BY c DESC LIMIT 1", 64 * MIB],
+    ["SELECT COUNT(*), SUM(LENGTH(a.Title)), MAX(b.URL) FROM hits a JOIN hits b ON a.WatchID = b.WatchID", 224 * MIB],
+  ];
+  for (const [sql, memoryBytes] of cases) {
+    const request = { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } } as const;
+    const run = (openSpill: (() => Promise<never>) | null) => runBrowserQuery({ ...HOST, limits: { memoryBytes }, request, source, openSpill });
+    await assert.rejects(run(broken), /the disk is full/, sql);
+    await assert.rejects(run(null), (error) => /needs more than its memory, and this page has no private storage/.test(String(error)) && classOf(error) === "refused", sql);
+  }
 });
 
 test("a spill run is read back across the parts it was written in, beside another's", async () => {

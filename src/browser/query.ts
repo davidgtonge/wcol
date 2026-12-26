@@ -13,7 +13,7 @@ import { localWork } from "../runtime/coordinator/unit-claims.ts";
 import type { WcolStreamWasm } from "../runtime/host/wasm-stream.ts";
 import { admit, browserProfile, planRequestFor, resultBytesFor, taskMemoryFor, type BrowserProfile, type TableLocation } from "./profile.ts";
 import { counted } from "./source.ts";
-import { querySpill, type SpillFile } from "./spill.ts";
+import { noPrivateStorage, querySpill, type SpillFile } from "./spill.ts";
 import { needsThreads, type QueryThreads } from "./threads.ts";
 import { WcolError } from "../runtime/error-class.ts";
 
@@ -49,8 +49,8 @@ export type BrowserQuery = {
   source: QuerySource;
   footer: (source: QuerySource) => Promise<Uint8Array>;
   yieldNow: () => Promise<void>;
-  /** The file for what does not fit in the query's memory, deleted as the query ends. */
-  openSpill: () => Promise<SpillFile>;
+  /** The file for what does not fit in the query's memory, deleted as the query ends; null where there is nowhere for one. */
+  openSpill: (() => Promise<SpillFile>) | null;
   /**
    * Asked before each graph's first read of a URL, with the bytes its plan may read of it; the
    * query ends if it says no. Not asked if left out.
@@ -65,7 +65,7 @@ export async function runBrowserQuery(query: BrowserQuery): Promise<{ text: stri
   const { wasm, request, source, footer, yieldNow, openSpill, confirmDownload = async () => true } = query;
   const profile = browserProfile({ ...query.limits, threads: query.threads?.count });
   const reader = counted(source);
-  const spill = querySpill(openSpill);
+  const spill = querySpill(openSpill ?? noPrivateStorage);
   const coordinator = await wasm();
   let running: WcolStreamWasm[] = [coordinator];
   /** What the query's sinks wrote, which it holds until it ends: its steps' rows and tables, its answer's rows. */
@@ -111,7 +111,7 @@ export async function runBrowserQuery(query: BrowserQuery): Promise<{ text: stri
       const graphId = graphs++;
       let confirmed: Promise<void> | undefined;
       const nextUnit = localWork(graph.tasks);
-      const memory = taskMemoryFor(profile, graph.tasks);
+      const memory = taskMemoryFor(profile, graph.tasks, openSpill !== null);
       // The coordinator slot's tasks run on the instance that planned the query, and every other
       // slot's on one of its own, for each graph.
       const options: InProcessOptions = {

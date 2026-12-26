@@ -80,13 +80,14 @@ export type TaskMemory = Required<Pick<InProcessOptions, "rowMemoryBytes" | "bud
 /**
  * The rows a task that joins, or computes a window, holds before it spills them, and how many
  * tasks share what `groupBytesFor` gives one: `COUNT(DISTINCT)`s of several columns have reducers
- * each, all in the query's one budget.
+ * each, all in the query's one budget. A share makes a reducer spill sooner, so where nothing can
+ * be spilled there is none: it would only refuse groups the budget has room for.
  */
-export function taskMemoryFor(profile: BrowserProfile, tasks: readonly { kind: TaskKind }[]): TaskMemory {
+export function taskMemoryFor(profile: BrowserProfile, tasks: readonly { kind: TaskKind }[], canSpill: boolean): TaskMemory {
   const reducers = tasks.filter(({ kind }) => kind === "reducer").length;
   return {
     rowMemoryBytes: Math.floor(profile.memoryBytes / 4 / reducersFor(profile)),
-    budgetShare: Math.max(1, Math.ceil(reducers / reducersFor(profile))),
+    budgetShare: canSpill ? Math.max(1, Math.ceil(reducers / reducersFor(profile))) : 1,
   };
 }
 

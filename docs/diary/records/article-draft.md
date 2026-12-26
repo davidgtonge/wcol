@@ -22,7 +22,7 @@ Can we achieve Athena (Trino) and BigQuery performance with purely serverless me
 
 The result - it is possible to get within 2-3x of Athena with memory constrained Durable Objects, at a similar or lower cost, and its infinitely* scaleable! (infinite = unlimited budget and cloudflare having unlimited capacity).
 
-I don't have unlimited cloud budget so the actual hosted version is not publically accessible but you can watch recorded runs replay in the console at [wcol-coordinator.rust-wasm.workers.dev](https://wcol-coordinator.rust-wasm.workers.dev), and the code is at [github.com/davidgtonge/wcol](https://github.com/davidgtonge/wcol).
+I don't have unlimited cloud budget so the actual hosted version is not publically accessible but the code is at [github.com/davidgtonge/wcol](https://github.com/davidgtonge/wcol).
 
 The rest of this post goes into how I achieved this.
 

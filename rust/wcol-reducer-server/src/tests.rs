@@ -213,7 +213,7 @@ fn an_edge_to_a_reducer_that_stopped_is_answered_by_its_failures_class() {
         (ErrorClass::Bug, 500),
     ];
     for (class, code) in codes {
-        assert_eq!(edge_failure_code(class), code);
+        assert_eq!(failure_code(class), code);
     }
     assert_eq!(stopped().class(), ErrorClass::Retryable);
     assert_eq!(stopped().to_string(), "the reducer stopped");
@@ -228,7 +228,8 @@ fn a_program_the_reducer_cannot_run_is_answered_with_its_class() {
         "/start?inputs=1",
         &mut &b"nonsense"[..],
     );
-    let Reply::Text(400, why) = reply else {
+    // A program that does not decode is a fault of whoever made it, not of its bytes' sender.
+    let Reply::Text(500, why) = reply else {
         panic!("a program that does not decode was started");
     };
     assert!(

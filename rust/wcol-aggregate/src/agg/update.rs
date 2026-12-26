@@ -58,7 +58,8 @@ pub(crate) fn fold(
             let narrow = !matches!(values, IntRows::I64(_));
             by_width!(IntRows, values, |v| {
                 fold_runs(runs, folds, |rows| {
-                    fold_needed(need, narrow, runs, rows, present, v, |&v| i64::from(v))
+                    let values = Values { present, raw: v };
+                    fold_needed(need, narrow, runs, rows, values, |&v| i64::from(v))
                 })
             })
         }
@@ -70,9 +71,8 @@ pub(crate) fn fold(
             let narrow = !matches!(entries, IntEntries::Int64(_));
             by_width!(IntEntries, entries, |entry| {
                 fold_runs(runs, folds, |rows| {
-                    fold_needed(need, narrow, runs, rows, present, ids, |&id| {
-                        entry(id as usize)
-                    })
+                    let values = Values { present, raw: ids };
+                    fold_needed(need, narrow, runs, rows, values, |&id| entry(id as usize))
                 })
             })
         }
@@ -118,6 +118,14 @@ pub(crate) fn present_count(runs: Runs, rows: Range<usize>, present: &[u8]) -> u
     n as u64
 }
 
+/// An integer input's rows: whether each is `present`, and what its value is read from, its
+/// own or its dictionary id. Taken apart before a run's rows are read ([`fold_ints`]).
+#[derive(Clone, Copy)]
+struct Values<'a, T> {
+    present: &'a [u8],
+    raw: &'a [T],
+}
+
 /// [`fold_ints`] of what `need` says, of a run's `rows`. Values `narrow`, of at most 32 bits,
 /// sum within an `i64` over fewer than 2^32 rows, so their sum is an `i64` until the run's end.
 fn fold_needed<T>(
@@ -125,18 +133,17 @@ fn fold_needed<T>(
     narrow: bool,
     runs: Runs,
     rows: Range<usize>,
-    present: &[u8],
-    raw: &[T],
+    values: Values<T>,
     value: impl Fn(&T) -> i64,
 ) -> Ints {
     let narrow = narrow && u32::try_from(rows.len()).is_ok();
-    let (r, p) = (runs, present);
+    let (r, v) = (runs, values);
     match (need.sum, need.min_max, narrow) {
-        (true, false, false) => fold_ints::<true, false, false, T>(r, rows, p, raw, value),
-        (true, false, true) => fold_ints::<true, false, true, T>(r, rows, p, raw, value),
-        (false, _, _) => fold_ints::<false, true, false, T>(r, rows, p, raw, value),
-        (true, true, false) => fold_ints::<true, true, false, T>(r, rows, p, raw, value),
-        (true, true, true) => fold_ints::<true, true, true, T>(r, rows, p, raw, value),
+        (true, false, false) => fold_ints::<true, false, false, T>(r, rows, v, value),
+        (true, false, true) => fold_ints::<true, false, true, T>(r, rows, v, value),
+        (false, _, _) => fold_ints::<false, true, false, T>(r, rows, v, value),
+        (true, true, false) => fold_ints::<true, true, false, T>(r, rows, v, value),
+        (true, true, true) => fold_ints::<true, true, true, T>(r, rows, v, value),
     }
 }
 
@@ -162,16 +169,16 @@ fn all_present(present: &[u8]) -> bool {
         && rest.iter().all(|&p| p != 0)
 }
 
-/// The [`Ints`] of a run's `rows`, `present` and `value(&raw[i])` its row `i`'s: the count, the
+/// The [`Ints`] of a run's `rows` of `values`, `value(&raw[i])` its row `i`'s: the count, the
 /// sum if `SUM` (an `i64` one if `NARROW`), the least and greatest if `MIN_MAX`. A run whose
 /// every row is kept is read in order, and if every row is present too, without testing a row.
 fn fold_ints<const SUM: bool, const MIN_MAX: bool, const NARROW: bool, T>(
     runs: Runs,
     rows: Range<usize>,
-    present: &[u8],
-    raw: &[T],
+    values: Values<T>,
     value: impl Fn(&T) -> i64,
 ) -> Ints {
+    let Values { present, raw } = values;
     if !runs.all_kept(rows.clone()) {
         let kept = runs.kept_rows(rows).map(|r| (present[r] != 0, &raw[r]));
         return fold_kept::<SUM, MIN_MAX, NARROW, _>(kept, value);

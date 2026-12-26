@@ -10,8 +10,9 @@
 //! ([`Layout::described`]): the table's widths when it spilled.
 
 #[cfg(test)]
-use super::width_of;
-use super::{Columns, Layout, Op, Place};
+use super::layout::width_of;
+use super::layout::{Op, Place};
+use super::{Columns, Layout};
 use crate::agg;
 use crate::bytes::le_u64;
 

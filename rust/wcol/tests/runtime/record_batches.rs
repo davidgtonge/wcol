@@ -302,6 +302,29 @@ fn a_type_is_what_the_plan_computes() {
     );
 }
 
+/// A DATE or a TIMESTAMP the query computes is one in its record batches, of rows as of a
+/// window's, and has its JSON's values.
+#[test]
+fn a_computed_date_or_timestamp_is_one() {
+    let tables = [table("t", ["tests/fixtures/types/duckdb_types.parquet"])];
+    let sql = "SELECT i, CAST(ts_ms AS DATE) AS x, DATE_TRUNC('month', ts_ms) AS y, \
+               MAX(CAST(ts AS DATE)) OVER (PARTITION BY bo) AS z FROM t";
+    let (schema, _) = answer(query(tables.to_vec(), sql).unwrap()).unwrap();
+    let types: Vec<_> = (schema.fields().iter())
+        .map(|field| field.data_type().clone())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            DataType::Int64,
+            DataType::Date32,
+            DataType::Timestamp(ArrowUnit::Millisecond, None),
+            DataType::Date32
+        ]
+    );
+    assert_eq!(compare(&tables, sql), Ok(true));
+}
+
 /// A CSV file of each type that one has, and a NULL of each.
 const TRIPS: &str = r#"person,fare,shared,day,at,note
 1,12.5,true,2024-03-01,2024-03-01 08:15:00,"to ""The Shard"", quickly"

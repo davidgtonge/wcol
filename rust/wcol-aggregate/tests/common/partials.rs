@@ -19,7 +19,7 @@ use wcol_aggregate::schema::{put_key, read_key, Part, Schema, APPROX_DISTINCT, C
 use wcol_aggregate::sketch;
 use wcol_aggregate::stream::{HEADER_BYTES, MAX_FRAME, MAX_PAYLOAD};
 use wcol_aggregate::table::Batch;
-use wcol_predicate::float_key::{canonical_f64, float_key, key_to_f64};
+use wcol_data::float_key::{canonical_f64, float_key, key_to_f64};
 
 const KIND_COUNT_STAR: u8 = 0;
 const KIND_COUNT: u8 = 1;
@@ -446,9 +446,11 @@ pub fn snapshot_of(schema: &Schema, payload: &[u8]) -> Result<PartialSnapshot, S
         schema,
         &header,
         0..n,
-        &mut offsets,
-        &mut hashes,
-        &mut rows,
+        frame::RowsOut {
+            key_offsets: &mut offsets,
+            hashes: &mut hashes,
+            states: &mut rows,
+        },
     );
     let (keys, sketches) = (header.keys(payload), header.sketches(payload));
     let groups = (0..n)

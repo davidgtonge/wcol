@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use super::values::{FloatValues, IntValues};
+use crate::error::{ErrorClass, WcolError, WcolResult};
 
 /// A dictionary's entries as their Parquet page holds them, which dictionary ids index:
 /// numbers little-endian at their type's width, booleans a byte each (0 or 1), and byte
@@ -105,12 +106,10 @@ impl<'a> Entries<'a> {
     }
 
     /// The entries at `ids`, in that order, as an owned copy.
-    pub fn subset(&self, ids: &[u32]) -> Result<DictEntries, String> {
+    pub fn subset(&self, ids: &[u32]) -> WcolResult<DictEntries> {
         let count = self.len();
         if let Some(bad) = ids.iter().find(|id| **id as usize >= count) {
-            return Err(format!(
-                "dictionary id {bad} out of range ({count} entries)"
-            ));
+            return Err(format!("dictionary id {bad} out of range ({count} entries)").into());
         }
         let fixed = |e: &[u8], width: usize| -> Arc<Vec<u8>> {
             let mut out = Vec::with_capacity(ids.len() * width);
@@ -221,7 +220,6 @@ impl DictEntries {
         }
     }
 
-    /// Bytes the entries take.
     /// Where its entries are: the same for every holder of them while one holds them, so a
     /// holder of many batches can tell a dictionary they share from another.
     pub fn place(&self) -> usize {
@@ -233,6 +231,7 @@ impl DictEntries {
         }
     }
 
+    /// Bytes the entries take.
     pub fn byte_len(&self) -> usize {
         match self {
             Self::Bools(e) | Self::Int32(e) | Self::Int64(e) | Self::Float(e) | Self::Double(e) => {
@@ -271,7 +270,7 @@ impl DictionaryValues {
     }
 
     /// The entries at `ids`, in that order, under the same scope and column.
-    pub fn subset(&self, ids: &[u32]) -> Result<Self, String> {
+    pub fn subset(&self, ids: &[u32]) -> WcolResult<Self> {
         Ok(Self {
             scope: self.scope,
             column: self.column,
@@ -374,6 +373,16 @@ pub fn holds_null(nulls: &[u8]) -> bool {
     nulls.iter().fold(u8::MAX, |least, &n| least.min(n)) == 0
 }
 
+/// `len` bytes of a column's text as its last offset, its largest: if it fits, every one does.
+/// Text past the 4 GiB a `u32` offset reaches is WCOL's limit on valid rows, refused as a
+/// reducer refuses a value too long for it (`AggError::TooLong`): no invariant broke. A
+/// length summed over rows, which may name one value many times, is summed as a `u64`: where
+/// `usize` is 32 bits it would wrap before it was refused here.
+#[inline]
+pub fn text_end(len: impl TryInto<u32>, what: &'static str) -> WcolResult<u32> {
+    (len.try_into()).map_err(|_| WcolError::new(ErrorClass::Refused, what))
+}
+
 /// Row `row`'s bytes in a [`WcolColumn::Utf8`] column.
 #[inline]
 pub fn utf8_span<'a>(
@@ -394,7 +403,7 @@ pub fn utf8_span<'a>(
 /// Copy `rows` of a Utf8 column into packed offsets and bytes. Keepers retain this. Both are
 /// allocated exactly, so a copy holds its strings' bytes, as its owner counts them, not a
 /// doubling.
-pub fn pack_utf8(
+pub(crate) fn pack_utf8(
     offsets: &[u32],
     lengths: Option<&[u32]>,
     bytes: &[u8],

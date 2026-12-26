@@ -350,7 +350,7 @@ Built and signed off 2026-12-05, so that the engine can read a batch where the s
   second pass. A batch's values are one of three kinds instead of six.
 - **Byte arrays have `rows + 1` offsets,** the first 0: decoders write ends from index
   `filled + 1`, and `keep_from` moves `offsets[row..=rows]` to the front, less `offsets[row]`.
-  `column.rs`'s unit tests carry numbers, ids and byte arrays over from a middle row, and
+  `column/output.rs`'s unit tests carry numbers, ids and byte arrays over from a middle row, and
   replace the `kept` reach counter the simulation used to keep.
 - **Not yet built:** values room only where the footer allows values, and `UndeclaredValues`.
   They wait for the check of the Common Crawl footers that the note asks for first; the hits

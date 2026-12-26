@@ -3,15 +3,16 @@
 //!
 //! - `"columns"`, their names and types as JSON ([`values::describe`]): once, before any batch;
 //! - `"batch"`, its count of rows, then three arguments a column ([`values::column`]);
-//! - `"failed"`, a code and a message, or `"ended"`: last.
+//! - `"failed"`, a code and a message, or `"ended"`: last. A query that its reader stopped fails as
+//!   one cancelled, which nobody is left to read.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use serde::Deserialize;
-use wcol::native_job::default_scans;
-use wcol::package::{code, part_of_memory, threads, Connection};
-use wcol::query::{Batch, Column, Limits, Query};
-use wcol_data::error::WcolResult;
+use wcol::package::{code, part_of_memory, Connection, PANICKED};
+use wcol::query::{Batch, Column};
+use wcol::run_native::NativeError;
+use wcol_data::error::{WcolError, WcolResult};
 
 use crate::gate::Gate;
 use crate::napi::{Callback, Js};
@@ -41,7 +42,7 @@ enum Memory {
 /// Run `request`'s query of `connection`, telling `to` its events, as far as `gate` lets it.
 pub fn run(connection: &Connection, request: Request, gate: &Gate, to: &Callback) {
     let ran = catch_unwind(AssertUnwindSafe(|| answer(connection, request, gate, to)));
-    let ran = ran.unwrap_or_else(|_| Err("a panic, whose message is on stderr".into()));
+    let ran = ran.unwrap_or_else(|_| Err(PANICKED.into()));
     to.call(last(ran));
 }
 
@@ -58,29 +59,29 @@ fn last(ran: WcolResult<()>) -> Vec<Js> {
 }
 
 fn answer(connection: &Connection, request: Request, gate: &Gate, to: &Callback) -> WcolResult<()> {
-    let threads = threads(request.threads);
-    let query = Query {
-        tables: connection.tables()?,
-        sql: request.sql,
-        limits: Limits {
-            scans: default_scans(threads.workers),
-            memory: match request.memory {
-                Memory::Bytes(bytes) => bytes,
-                Memory::Part(of) => part_of_memory(of)?,
-            },
-        },
+    let memory = match request.memory {
+        Memory::Bytes(bytes) => Ok(bytes),
+        Memory::Part(of) => part_of_memory(of),
     };
+    let (query, threads) = connection.query(request.sql, request.threads, memory)?;
     query.rows(threads, gate.stopped(), |columns| {
         to.call(vec!["columns".into(), Js::Text(describe(&columns))]);
         Ok(move |batch: Batch| {
             if !gate.pass() {
-                return Err("stopped by its reader".into());
+                return Err(stopped());
             }
             let event = batch_event(batch, &columns, request.form)?;
             to.call(event);
             Ok(())
         })
     })
+}
+
+/// How a query ends once its reader has stopped it: as the run does when it sees that first
+/// ([`NativeError::Cancelled`]), so that one stop has one failure, whichever thread meets it. It
+/// is no fault of WCOL's, and the same query may be run again.
+fn stopped() -> WcolError {
+    NativeError::Cancelled.into()
 }
 
 /// A batch's event: its count of rows, then each of `columns`' values in `form`.
@@ -95,7 +96,7 @@ fn batch_event(batch: Batch, columns: &[Column], form: Form) -> WcolResult<Vec<J
 
 #[cfg(test)]
 mod tests {
-    use wcol_data::error::{ErrorClass, WcolError};
+    use wcol_data::error::ErrorClass;
     use wcol_data::{IntVec, OwnedColumn, OwnedData};
     use wcol_plan::plan::ResultType;
 
@@ -155,8 +156,11 @@ mod tests {
             assert_eq!(event, ["failed", code, "why"]);
         }
         // A failure that says no more than its message is WCOL's own.
-        let event: Vec<String> = texts(last(Err("stopped by its reader".into())));
-        assert_eq!(event, ["failed", "WCOL_BUG", "stopped by its reader"]);
+        let event: Vec<String> = texts(last(Err("why".into())));
+        assert_eq!(event, ["failed", "WCOL_BUG", "why"]);
+        // A reader that stops its query is no fault of WCOL's.
+        let event: Vec<String> = texts(last(Err(stopped())));
+        assert_eq!(event, ["failed", "WCOL_RETRYABLE", "cancelled"]);
     }
 
     fn integers(values: Vec<i64>) -> OwnedColumn {

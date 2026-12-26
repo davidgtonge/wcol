@@ -254,3 +254,43 @@ fn an_edges_frames_are_from_this_process_only_when_its_producer_is() {
     let (_, across) = receiving(0, Box::new(|| {}));
     assert_eq!(across.from.origin(), Origin::Outside);
 }
+
+fn said(error: WcolError) -> (ErrorClass, String) {
+    (error.class(), error.to_string())
+}
+
+/// A task keeps its ends until its run is over, so an end gone between two tasks is a bug of
+/// the host's. Across processes it is what a peer that died looks like, or a task that stopped.
+#[test]
+fn an_end_gone_is_a_bug_between_tasks_and_retryable_across_processes() {
+    let gone = |class| (class, "an edge's other end is gone".to_string());
+    let (out, mut into) = edge(0, 0, 1, 0);
+    drop(out);
+    let moved = into.moves(&mut passing_rows(1)).err().unwrap();
+    assert_eq!(said(moved), gone(ErrorClass::Bug));
+
+    assert_eq!(Peer::Task(0).gone(), ErrorClass::Bug);
+    assert_eq!(Peer::Remote(Box::new(|| {})).gone(), ErrorClass::Retryable);
+    let (far, into) = receiving(0, Box::new(|| {}));
+    drop(into);
+    let published = far.publish(Item::End).err().unwrap();
+    assert_eq!(said(published), gone(ErrorClass::Retryable));
+    assert_eq!(said(far.free().err().unwrap()), gone(ErrorClass::Retryable));
+    let (out, far) = sending(0, Box::new(|| {}));
+    drop(out);
+    let next = far.next().err().unwrap();
+    assert_eq!(said(next), gone(ErrorClass::Retryable));
+}
+
+/// A queue has a place for all its edge holds at once.
+#[test]
+fn a_full_queue_is_a_bug() {
+    let (far, _into) = receiving(0, Box::new(|| {}));
+    let published: Vec<_> = (0..4).map(|_| far.publish(Item::End)).collect();
+    let [.., third, fourth] = &published[..] else {
+        unreachable!()
+    };
+    assert_eq!(*third, Ok(()));
+    let why = "an edge queue is full, which its places rule out".to_string();
+    assert_eq!(said(fourth.clone().err().unwrap()), (ErrorClass::Bug, why));
+}

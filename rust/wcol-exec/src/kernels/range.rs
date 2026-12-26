@@ -123,7 +123,7 @@ fn partition_for_row(
     keys: &[&WcolColumn<'_>],
     row: usize,
     plan: &RangePartitionPlan,
-) -> Result<usize, String> {
+) -> Result<usize, &'static str> {
     for (index, split) in plan.splits.iter().enumerate() {
         if cmp_row_split(keys, row, &plan.keys, split)? == Ordering::Less {
             return Ok(index);
@@ -138,16 +138,15 @@ fn cmp_row_split(
     row: usize,
     keys: &[SortKey],
     split: &[Option<Literal>],
-) -> Result<Ordering, String> {
+) -> Result<Ordering, &'static str> {
     for ((column, key), bound) in columns.iter().zip(keys).zip(split) {
         let value = column.entry(row)?;
-        let ordering =
-            cmp_sort_presence(value.is_some(), bound.is_some(), key.order(), || {
-                match (value, bound) {
-                    (Some(value), Some(bound)) => cmp_literal(value, bound),
-                    _ => Ordering::Equal,
-                }
-            });
+        let ordering = cmp_sort_presence(value.is_some(), bound.is_some(), key.order, || {
+            match (value, bound) {
+                (Some(value), Some(bound)) => cmp_literal(value, bound),
+                _ => Ordering::Equal,
+            }
+        });
         if ordering != Ordering::Equal {
             return Ok(ordering);
         }
@@ -177,7 +176,7 @@ pub fn compare_composite<T>(
     for (index, key) in keys.iter().enumerate() {
         let left = left.get(index).and_then(&value);
         let right = right.get(index).and_then(&value);
-        let ordering = cmp_sort_presence(left.is_some(), right.is_some(), key.order(), || {
+        let ordering = cmp_sort_presence(left.is_some(), right.is_some(), key.order, || {
             match (left, right) {
                 (Some(left), Some(right)) => left.cmp_value(right),
                 _ => Ordering::Equal,
@@ -193,14 +192,16 @@ pub fn compare_composite<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::types::{SortKey, SortTarget};
+    use crate::program::types::{KeyOrder, SortKey, SortTarget};
     use wcol_data::IntValues;
 
     fn key(descending: bool, nulls_first: bool) -> SortKey {
         SortKey {
             target: SortTarget::Column(0),
-            descending,
-            nulls_first,
+            order: KeyOrder {
+                descending,
+                nulls_first,
+            },
         }
     }
 

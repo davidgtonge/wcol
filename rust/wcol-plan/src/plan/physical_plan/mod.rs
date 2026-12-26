@@ -20,13 +20,13 @@ use wcol_predicate::{Literal, Predicate};
 
 /// Failure while building a [`WcolPhysicalPlan`].
 #[derive(Debug, Error, PartialEq, Eq)]
-pub enum PlanError {
+pub enum PlaceError {
     #[error("physical planning needs at least one node")]
     EmptyNodes,
     #[error("node ids must be unique")]
     DuplicateNode,
-    #[error("max_request_bytes must be positive")]
-    BadConfig,
+    #[error("planner config: {0}")]
+    BadConfig(BadConfig),
     #[error("unknown table {0}")]
     UnknownTable(String),
     #[error("duplicate table {0}")]
@@ -56,8 +56,21 @@ pub enum PlanError {
     Aggregates(String),
     #[error("range sort boundary planning failed: {0}")]
     RangeSort(String),
+    /// A range sort planned for what it does not take: the planner's own mistake.
+    #[error("range sort boundary planning failed: {0}")]
+    RangeSortInvariant(&'static str),
     #[error("overlapping column chunks need a fetch over max_request_bytes")]
     OverlappingChunks,
+}
+
+/// What a [`PhysicalPlannerConfig`] its host made may not hold.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum BadConfig {
+    /// The setting named is 0.
+    #[error("{0} must be positive")]
+    Zero(&'static str),
+    #[error("hash_aggregate.max_reducers exceeds the per-node input stream limit")]
+    ReducersPastStreams,
 }
 
 mod catalog;
@@ -76,10 +89,12 @@ pub use exchange::*;
 use fetch::*;
 use shape::*;
 pub(crate) use shape::{rows_kept, smallest_groups};
-pub use shape::{HashKeys, Merge, Shape, Sink};
+pub use shape::{HashKeys, Merge, Shape, Sink, Writers};
 #[cfg(feature = "iceberg")]
 pub(crate) use units::no_row_can_pass;
+pub(crate) use units::rows_read;
 use units::*;
+use wcol_data::catalog::PhysicalType;
 use wcol_exec::program::compute::Computed;
 
 /// A placed plan: the footer's answer, or scans and the [`Shape`] that runs after them.
@@ -151,7 +166,7 @@ pub fn lower_to_physical(
     metadata: &ParquetMetadataCatalog,
     nodes: &[NodeId],
     config: &PhysicalPlannerConfig,
-) -> Result<WcolPhysicalPlan, PlanError> {
+) -> Result<WcolPhysicalPlan, PlaceError> {
     check_placed(logical, nodes, config)?;
     // A computed column is sized from its inputs' statistics, as its expression maps them.
     let with_computed;
@@ -162,9 +177,9 @@ pub fn lower_to_physical(
         &with_computed
     };
     // An export writes files, which only tasks do.
-    let answer = match config.parquet {
-        None => metadata_answer(logical, metadata)?,
-        Some(_) => None,
+    let answer = match config.sink {
+        Sink::Rows { .. } => metadata_answer(logical, metadata)?,
+        Sink::Parquet(_) => None,
     };
     if let Some(values) = answer {
         let computed = logical.aggregate().map(|agg| agg.computed.clone());
@@ -178,7 +193,7 @@ pub fn lower_to_physical(
     let mut units = resolve(logical, metadata)?;
     units.truncate(units_read(logical, &units));
     for unit in units.iter_mut() {
-        unit.weight = unit_cost(&unit.chunks, config);
+        unit.weight = unit_cost(&unit.chunks);
     }
     let plan = place_units(logical, units, metadata, nodes, config)?;
     Ok(WcolPhysicalPlan::Scans(plan))
@@ -193,7 +208,7 @@ pub fn lower_splits(
     metadata: &ParquetMetadataCatalog,
     nodes: &[NodeId],
     config: &PhysicalPlannerConfig,
-) -> Result<ScanPlan, PlanError> {
+) -> Result<ScanPlan, PlaceError> {
     check_placed(logical, nodes, config)?;
     let unit = |(split, (bytes, rows))| Unit {
         node: NodeId(0),
@@ -232,15 +247,15 @@ fn check_placed(
     logical: &WcolLogicalPlan,
     nodes: &[NodeId],
     config: &PhysicalPlannerConfig,
-) -> Result<(), PlanError> {
+) -> Result<(), PlaceError> {
     if nodes.is_empty() {
-        return Err(PlanError::EmptyNodes);
+        return Err(PlaceError::EmptyNodes);
     }
     config.validate()?;
     let mut seen = nodes.to_vec();
     seen.sort();
     if seen.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(PlanError::DuplicateNode);
+        return Err(PlaceError::DuplicateNode);
     }
     check(logical)
 }
@@ -253,7 +268,7 @@ fn place_units(
     metadata: &ParquetMetadataCatalog,
     nodes: &[NodeId],
     config: &PhysicalPlannerConfig,
-) -> Result<ScanPlan, PlanError> {
+) -> Result<ScanPlan, PlaceError> {
     let planned_bytes = units
         .iter()
         .fold(0u64, |sum, unit| sum.saturating_add(unit.weight));
@@ -268,14 +283,12 @@ fn place_units(
     let nodes = placed.as_slice();
     place(&mut units, nodes);
 
-    let source_rows = units
-        .iter()
-        .fold(0u64, |sum, unit| sum.saturating_add(unit.rows));
+    let source_rows = rows_of(&units);
     let (shape, estimated_group_bytes) =
         shape_after(logical, nodes.len(), source_rows, config, metadata)?;
     Ok(ScanPlan {
         shape,
-        scans: scans_by_node(units, config)?,
+        scans: scans_by_node(units)?,
         columns: logical.columns.clone(),
         filter: logical.filter.clone(),
         computed: logical.computed.clone(),
@@ -291,7 +304,7 @@ pub(crate) fn join_shape(
     tasks: usize,
     source_rows: u64,
     config: &PhysicalPlannerConfig,
-) -> Result<(Shape, GroupBytes), PlanError> {
+) -> Result<(Shape, GroupBytes), PlaceError> {
     config.validate()?;
     check(logical)?;
     let metadata = metadata.with_computed(&logical.computed);
@@ -307,18 +320,15 @@ fn shape_after(
     source_rows: u64,
     config: &PhysicalPlannerConfig,
     metadata: &ParquetMetadataCatalog,
-) -> Result<(Shape, GroupBytes), PlanError> {
+) -> Result<(Shape, GroupBytes), PlaceError> {
     let estimated_groups = logical
         .aggregate()
         .map_or(0, |agg| estimated_keys(agg, metadata, source_rows));
-    let shape = plan_shape(
-        logical,
-        producers,
-        source_rows,
-        estimated_groups,
-        config,
-        metadata,
-    )?;
+    let rows = Rows {
+        source: source_rows,
+        groups: estimated_groups,
+    };
+    let shape = plan_shape(logical, producers, rows, config, metadata)?;
     let bytes = match logical.aggregate() {
         Some(agg) => {
             let bytes_per_group = group_state_bytes(&agg.aggregates);

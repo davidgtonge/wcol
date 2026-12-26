@@ -34,22 +34,24 @@ use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::{Builder, Scope};
 use std::time::{Duration, Instant};
 
+use wcol_data::error::WcolResult;
 use wcol_exec::transport::spill::GrowPlan;
 
 use crate::alloc_track;
 
 use super::claims::Claims;
 use super::error::task_error;
+use super::events::{Event, Message, Outside};
 use super::io::{run_io, Completion, Io};
 use super::measure::{Ended, Waited};
 use super::memory::{Memory, Pool};
 use super::pick::{earliest_tier, SplitMix};
-use super::run::{finish, park, start, wake, BadTransition, Enqueue, Outstanding};
+use super::run::{finish, park, start, wake, Enqueue, Outstanding};
 use super::task::{ended, waiting, Host, Slot, Task, Unopened};
 use super::{NativeError, Run, Source};
 
@@ -90,68 +92,6 @@ impl Threads {
             io_places: IO_PLACES,
             io_jitter: None,
         }
-    }
-}
-
-/// What a thread outside the executor tells it.
-pub enum Event {
-    /// An edge end of task `at` moved: wake it.
-    Wake(usize),
-    /// A crossing end can wake no task again.
-    Release,
-    /// The outside failed: fail the run.
-    Fail(NativeError),
-}
-
-/// Where threads outside the executor send it [`Event`]s, until the run is over, and how far
-/// it has got.
-#[derive(Clone)]
-pub struct Events {
-    events: SyncSender<Message>,
-    passes: Arc<AtomicU64>,
-}
-
-/// The executor's side of [`Events`].
-pub struct Outside {
-    events: Receiver<Message>,
-    /// For the executor to stop the thread that reads `events` once the run is over.
-    own: SyncSender<Message>,
-    /// Crossing ends that may still wake a task, each until its [`Event::Release`].
-    held: usize,
-    passes: Arc<AtomicU64>,
-}
-
-enum Message {
-    Event(Event),
-    /// The run is over: sent by the executor itself.
-    Over,
-}
-
-/// A channel of `capacity` events from outside the executor, for a run whose `held` crossing
-/// ends may each wake a task until released. A full channel makes its sender wait.
-pub fn outside(held: usize, capacity: usize) -> (Events, Outside) {
-    let (tx, rx) = sync_channel(capacity.max(1));
-    let passes = Arc::new(AtomicU64::new(0));
-    let outside = Outside {
-        events: rx,
-        own: tx.clone(),
-        held,
-        passes: Arc::clone(&passes),
-    };
-    (Events { events: tx, passes }, outside)
-}
-
-impl Events {
-    /// Send `event`. Once the run is over nothing reads it.
-    pub fn send(&self, event: Event) {
-        let _ = self.events.send(Message::Event(event));
-    }
-
-    /// The tasks' passes so far that made progress: moved data on an edge, took or completed
-    /// I/O, or stepped. It rises while the run works, its spill included, and stops while
-    /// every task waits, or one hangs.
-    pub fn passes(&self) -> u64 {
-        self.passes.load(Ordering::Relaxed)
     }
 }
 
@@ -462,16 +402,7 @@ fn work<'scope, W: Write + Send>(scope: &'scope Scope<'scope, '_>, shared: &'sco
             std::mem::replace(&mut state.tasks[at], Slot::Running)
         });
         let mut slot = match held {
-            Ok(slot @ (Slot::Unopened(_) | Slot::Parked(_))) => slot,
-            Ok(other) => {
-                state.tasks[at] = other;
-                let bad = BadTransition {
-                    from: Run::Queued,
-                    to: "start, while another worker holds it or once ended",
-                };
-                shared.fail(&mut state, bad.into());
-                return;
-            }
+            Ok(slot) => slot,
             Err(bad) => {
                 shared.fail(&mut state, bad.into());
                 return;
@@ -670,7 +601,7 @@ impl<W: Send> Host for Worker<'_, '_, '_, W> {
         }
     }
 
-    fn claim(&mut self, task: u32) -> Result<Option<u32>, String> {
+    fn claim(&mut self, task: u32) -> WcolResult<Option<u32>> {
         self.shared.lock().claims.next(task)
     }
 

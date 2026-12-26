@@ -35,6 +35,7 @@
 mod claims;
 mod edge;
 mod error;
+mod events;
 mod floors;
 mod io;
 mod measure;
@@ -56,6 +57,7 @@ use wcol_plan::plan::execution_graph::{decode_task_program, ExecutionPlan, Execu
 use claims::Claims;
 pub use edge::{Item, Receiving, Ring, Sending};
 pub use error::{NativeError, Wait};
+pub use events::{outside, Event, Events, Outside};
 use floors::reserve;
 pub use io::{RangeRead, Source};
 use measure::{finish_run, Waited};
@@ -66,7 +68,6 @@ pub use run::{BadTransition, Run};
 pub use single::Order;
 use spill::Spill;
 use task::{Slot, Unopened};
-pub use threads::{outside, Event, Events, Outside};
 pub use threads::{Threads, IO_PLACES};
 use wiring::{slots, wire, TaskPorts, Wiring};
 
@@ -253,15 +254,21 @@ pub struct Alone {
     pub outputs: Vec<Sending>,
 }
 
-/// Task `program`, as [`TaskProgram::encode`] encodes it, alone with `inputs` input and
-/// `outputs` output ports, each an edge to another process whose transport `ring` gives a
+/// The ports of a task [`alone`], each an edge to another process.
+#[derive(Clone, Copy, Debug)]
+pub struct Crossing {
+    pub inputs: u32,
+    pub outputs: u32,
+}
+
+/// Task `program`, as [`TaskProgram::encode`] encodes it, alone with `crossing`'s input and
+/// output ports, each an edge to another process whose transport `ring` gives a
 /// doorbell, by the end here and its port: reserved from `budget` as [`prepare`] reserves a
 /// graph's tasks. What reaches an input comes cut, however its producer framed it, and the task
 /// carries the frames cut.
 pub fn alone(
     program: &[u8],
-    inputs: u32,
-    outputs: u32,
+    Crossing { inputs, outputs }: Crossing,
     budget: u64,
     executor: Executor,
     mut ring: impl FnMut(Here, u32) -> Ring,
@@ -269,7 +276,7 @@ pub fn alone(
     let graph = |error: String| NativeError::Graph(error);
     let task = ExecutionTask {
         id: 0,
-        slot: SlotId(0),
+        slot: SlotId::Node(0),
         program: decode_task_program(program).map_err(|err| graph(err.to_string()))?,
         request_count: 0,
         fetched_bytes: 0,

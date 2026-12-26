@@ -372,12 +372,11 @@ with no new findings. The 12 tests are ported before the deletion, so every comm
       exist.
   - Names: no identifier, file or module carries the migration's v2 (the list step 4 left for
     this step). Examples: `OP_SCAN`, `OP_HASH_REDUCER`, `OP_FINALISE`, `PROGRAM_TAG`,
-    `ReduceTask`, `FinaliseTask`, `ScannerSettings`, `Refusal` (`refusal.rs`), `scan_sizes`,
+    `ReduceTask`, `FinaliseTask`, `ScannerSettings`, `Refusal` (`refusal.rs`),
     the `task_outputs.txt` golden file, `runStreamPool` (`run-stream-pool.ts`),
     `COORDINATOR_EXPORTS`. The native bench report names its runs `wcol`. Comments say the
     scanner, the reducer and the finaliser. The following keep their names because they are
-    format versions: Parquet's data page v2, the projection magics `pjv1`/`pjv2`, and the
-    graph wire tags V1 to V3.
+    format versions: Parquet's data page v2 and the projection magics `pjv1`/`pjv2`.
   - Docs:
     - Deleted: the migration's working records (`scanner-v2-integration.md`,
       `scanner-v2-lending.md`, `scan-task-tests/`, `loc-audit.md`, `wasm-size.md`).

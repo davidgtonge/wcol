@@ -7,8 +7,8 @@ use wcol_aggregate::frame::Origin;
 use wcol_aggregate::Reducer;
 
 use super::{config, task_bytes, Merge};
-use crate::stream_pool::StreamPoolSession;
-use crate::tasks::finalise::tail::Tail;
+use crate::stream_pool::{StreamPoolSession, STEP_PROGRESS, STEP_SPILL_EXEC};
+use crate::tasks::finalise::tail::{Sees, Tail};
 use crate::tasks::finalise::values::{self, FinalValues, GroupOrder};
 use crate::tasks::finalise::{encode_finalise_program, FinaliseInput, FinaliseProgram};
 use crate::tasks::reduce::program::SpillTarget;
@@ -16,22 +16,22 @@ use crate::tasks::reduce::{frames, schema};
 use crate::tasks::row_sink::SINK_BYTES;
 use crate::testutil::wcs_frames;
 use crate::testutil::{
-    agg, assert_golden, catalog, drive_pool_growing, open_pool, run_pool, scan, scans, stream_of,
-    Query, SpillHost, BATCH_ROWS, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE, REGION, SLOT_BYTES,
-    URL, USER,
+    agg, assert_golden, catalog, drive_pool_growing, drive_pool_watched, open_pool, run_pool, scan,
+    scans, stream_of, Query, SpillHost, BATCH_ROWS, GROUPS, INPUTS, OUTPUT_SLOT_BYTES, PRICE,
+    REGION, SLOT_BYTES, URL, USER,
 };
 use crate::transport::port_budget::Slots;
 use wcol_aggregate::stream::{FrameKind, HEADER_BYTES};
-use wcol_data::catalog::Logical;
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::kernels::sort::SORT_ROW_BYTES;
 use crate::program::types::{
-    AggExpr, AggKind, Apply, GroupValue, Operand, SortKey, SortTarget, ValueOp, Window,
+    AggExpr, AggKind, Apply, GroupValue, KeyOrder, Operand, SortKey, SortTarget, ValueOp, Window,
     WindowFunction,
 };
 use crate::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn, ExportFormat};
-use crate::transport::spill::{GrowPlan, Room, RunParts, RUN_PART_BYTES};
+use crate::transport::spill::{GrowPlan, Room, RunParts, RUN_PART_BYTES, SPILL_OP_RUN_READ};
 use wcol_data::wcs::{encode_frame, FRAME_END};
 use wcol_data::{utf8_span, DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
@@ -92,8 +92,10 @@ fn v2_rows(query: Query, inputs: &[Vec<u8>]) -> Result<Vec<u8>, WcolError> {
 fn in_key_order(query: Query) -> FinaliseProgram {
     let keys = (0..query.group_by.len() as u32).map(|column| SortKey {
         target: SortTarget::Column(column),
-        descending: false,
-        nulls_first: true,
+        order: KeyOrder {
+            descending: false,
+            nulls_first: true,
+        },
     });
     let keys: Vec<_> = keys.collect();
     let steps = match keys.is_empty() {
@@ -256,7 +258,11 @@ fn a_streamed_export_keeps_the_schema_types_of_columns_of_nulls() {
     };
     let parquet = CoordinatorStep::Parquet {
         format: ExportFormat::plain(64),
-        columns: vec![column("URL", 6), column("RegionID", 2), column("m", 5)],
+        columns: vec![
+            column("URL", PhysicalType::ByteArray),
+            column("RegionID", PhysicalType::Int64),
+            column("m", PhysicalType::Double),
+        ],
     };
     let p = FinaliseProgram {
         steps: vec![CoordinatorStep::Project(vec![0, 1, 3]), parquet],
@@ -300,8 +306,10 @@ fn assert_tail(
 fn sort(column: u32, descending: bool) -> SortKey {
     SortKey {
         target: SortTarget::Column(column),
-        descending,
-        nulls_first: false,
+        order: KeyOrder {
+            descending,
+            nulls_first: false,
+        },
     }
 }
 
@@ -408,8 +416,10 @@ fn a_limit_over_many_groups_keeps_the_rows_a_sort_of_every_group_would() {
     let inputs = scans(GROUPS, 3, 20_000);
     let key = |column, descending, nulls_first| SortKey {
         target: SortTarget::Column(column),
-        descending,
-        nulls_first,
+        order: KeyOrder {
+            descending,
+            nulls_first,
+        },
     };
     let sorts = [
         vec![key(2, true, false)],
@@ -592,7 +602,7 @@ fn a_frame_refused_while_the_tail_waits_is_taken_once_when_offered_again() {
     assert!(frames.len() > 2, "several frames");
     let mut values = FinalValues::new(schema.clone(), Vec::new(), GroupOrder::KEYS).unwrap();
     let mut room = Room::new(0);
-    let mut tail = Tail::open(&[], false, 4096).unwrap();
+    let mut tail = Tail::open(&[], Sees::Whole, 4096).unwrap();
     let mut out = Vec::new();
     for frame in &frames {
         assert!(Merge::offer(&mut values, &mut room, &mut tail, frame.groups()).unwrap());
@@ -727,7 +737,11 @@ fn parquet_query() -> (Query, CoordinatorStep) {
     };
     let parquet = CoordinatorStep::Parquet {
         format: ExportFormat::plain(2),
-        columns: vec![column("RegionID", 2), column("c", 2), column("s", 5)],
+        columns: vec![
+            column("RegionID", PhysicalType::Int64),
+            column("c", PhysicalType::Int64),
+            column("s", PhysicalType::Double),
+        ],
     };
     (q, parquet)
 }
@@ -763,7 +777,7 @@ fn a_streamed_shard_export_equals_its_golden() {
     let column = |name: &str| ExportColumn {
         name: name.into(),
         optional: true,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
         field_id: None,
@@ -819,6 +833,38 @@ fn past_the_table() -> (FinaliseProgram, Vec<Vec<u8>>) {
         p,
         (0..INPUTS).map(|i| scan(q, 100 * i, 20, 1 << 30)).collect(),
     )
+}
+
+/// What both hosts rely on: a merging finaliser's step tells its host of an operation exactly
+/// when one waits, also when the step ends on its work limit as the reducer asks for it. And
+/// its reducer asks for a run read while the rows it sent still wait for port 0, so the read
+/// is under way as they go.
+#[test]
+fn a_merging_finaliser_tells_its_host_of_a_spill_op_in_the_step_that_asks() {
+    let (p, inputs) = past_the_table();
+    let session = open_pool(
+        RunParts::Equal(RUN_PART_BYTES),
+        &encode_finalise_program(&p),
+        inputs.len(),
+    )
+    .unwrap();
+    let mut host = SpillHost::default();
+    // The steps that did work and asked: each ended on its limit.
+    let (mut limits, mut ahead) = (0, 0);
+    let watch = |status: u32, s: &StreamPoolSession| {
+        let (told, op) = (status & STEP_SPILL_EXEC != 0, s.spill_op());
+        assert_eq!(told, op != 0, "a step tells its host of the operation {op}");
+        limits += usize::from(told && status & STEP_PROGRESS != 0);
+        ahead += usize::from(op == SPILL_OP_RUN_READ && s.rows_wait());
+    };
+    // One unit of work a step, so every operation is asked for on a step's limit.
+    let (rows, _) =
+        drive_pool_watched(session, &inputs, |s| host.serve(s), |_| true, 1, watch).unwrap();
+    assert!(limits > 0 && host.reads > 0, "it spilled on a step's limit");
+    assert!(ahead > 0, "a run read was asked for ahead of the rows");
+    let mut host = SpillHost::default();
+    let whole = v2_rows_of(&p, &inputs, |s| host.serve(s)).unwrap();
+    assert_eq!(sorted_cells(&rows), sorted_cells(&whole));
 }
 
 #[test]
@@ -1161,7 +1207,7 @@ fn row_parquet_bytes_equal_their_golden() {
     let column = |name: &str| ExportColumn {
         name: name.into(),
         optional: true,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
         field_id: None,
@@ -1253,7 +1299,7 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
     let bytes = row_batches(|b, r| (b * 300 + r) as i64);
     let sort_users = CoordinatorStep::Sort(vec![sort(USER, true)]);
     for granted in [true, false] {
-        let mut tail = Tail::open(&[&sort_users], false, SLOT_BYTES as usize).unwrap();
+        let mut tail = Tail::open(&[&sort_users], Sees::Whole, SLOT_BYTES as usize).unwrap();
         let mut rows = Rows {
             ports: vec![RowPort::Waiting],
             room: Room::new(0),
@@ -1299,7 +1345,7 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
 #[test]
 fn a_sort_holds_a_dictionary_its_batches_share_once() {
     let sort_users = CoordinatorStep::Sort(vec![sort(USER, true)]);
-    let mut tail = Tail::open(&[&sort_users], false, SLOT_BYTES as usize).unwrap();
+    let mut tail = Tail::open(&[&sort_users], Sees::Whole, SLOT_BYTES as usize).unwrap();
     let first = dictionary_batch(0, 300, (0..1000).collect());
     let shared = first.clone();
     let own = dictionary_batch(0, 300, (0..1000).collect());
@@ -1495,7 +1541,7 @@ fn sorted_rows_leave_a_slot_at_a_time() {
     };
     let sends = |fetch| {
         let steps = steps(fetch);
-        let mut tail = Tail::open(&steps.iter().collect::<Vec<_>>(), false, 4096).unwrap();
+        let mut tail = Tail::open(&steps.iter().collect::<Vec<_>>(), Sees::Whole, 4096).unwrap();
         let mut ingress = RowBatchWcsIngress::new();
         ingress.feed(&input).unwrap();
         for batch in ingress.take_batches() {
@@ -1527,7 +1573,7 @@ fn a_sort_after_a_limit_is_refused() {
     ];
     assert!(Tail::open(
         &steps.iter().collect::<Vec<_>>(),
-        false,
+        Sees::Whole,
         SLOT_BYTES as usize
     )
     .is_err());
@@ -1563,6 +1609,7 @@ fn a_late_reads_column_groups_join_in_the_picks_order() {
     let join = |ids: Vec<i64>| CoordinatorStep::RowsById {
         row_id: ROW_ID,
         ids,
+        beside: Vec::new(),
     };
     let picked = vec![4, 1, 6, 2, 5, 3];
     let steps = vec![
@@ -1583,12 +1630,34 @@ fn a_late_reads_column_groups_join_in_the_picks_order() {
     );
 }
 
+/// The join takes one more column group from its plan: values the planner holds of the picked
+/// rows, which no scan reads back.
+#[test]
+fn a_late_reads_join_takes_the_column_group_its_plan_holds() {
+    let inputs = vec![row_stream([group_batch(REGION, &[1, 2, 3], |id| id * 10)])];
+    let picked = vec![3, 1, 2];
+    let steps = vec![
+        CoordinatorStep::RowsById {
+            row_id: ROW_ID,
+            ids: picked.clone(),
+            beside: row_stream([group_batch(USER, &[2, 3, 1], |id| -id)]),
+        },
+        CoordinatorStep::Project(vec![REGION, USER]),
+    ];
+    let want: Vec<_> = picked
+        .iter()
+        .map(|&id| vec![Some(id * 10), Some(-id)])
+        .collect();
+    assert_eq!(rows_in_order(&row_tail(steps, &inputs)), want);
+}
+
 #[test]
 fn a_row_finaliser_of_no_producers_writes_its_empty_answer() {
     // A late read that picked no rows: its join names none.
     let join = || CoordinatorStep::RowsById {
         row_id: ROW_ID,
         ids: Vec::new(),
+        beside: Vec::new(),
     };
     assert_eq!(row_tail(vec![join()], &[]), row_stream([]));
     let parquet = CoordinatorStep::Parquet {
@@ -1596,7 +1665,7 @@ fn a_row_finaliser_of_no_producers_writes_its_empty_answer() {
         columns: vec![ExportColumn {
             name: "UserID".into(),
             optional: true,
-            physical: 2,
+            physical: PhysicalType::Int64,
             type_length: 0,
             logical: Logical::None,
             field_id: None,
@@ -1606,4 +1675,18 @@ fn a_row_finaliser_of_no_producers_writes_its_empty_answer() {
     let bytes = row_tail(steps, &[]);
     assert_eq!(&bytes[..4], b"PAR1");
     assert_eq!(&bytes[bytes.len() - 4..], b"PAR1");
+}
+
+/// Rows a batch cannot hold fail the finaliser in their own class: text past 4 GiB is
+/// refused, a column of another type than its schema's a bug.
+#[test]
+fn a_batch_failure_keeps_its_class() {
+    let class = |why: WcolError| {
+        let failed = super::FinaliseError::Values(values::ValuesError::Batch(why));
+        WcolError::from(failed).class()
+    };
+    let too_long = WcolError::new(ErrorClass::Refused, "aggregate text exceeds 4 GiB");
+    assert_eq!(class(too_long), ErrorClass::Refused);
+    let mistyped = WcolError::from("a key part is not its schema's type");
+    assert_eq!(class(mistyped), ErrorClass::Bug);
 }

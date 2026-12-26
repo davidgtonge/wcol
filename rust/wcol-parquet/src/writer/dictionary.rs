@@ -1,6 +1,7 @@
 //! A dictionary built for a column whose rows come as plain values, over the runs of them that a
 //! row group gathers.
 
+use wcol_data::catalog::PhysicalType;
 use xxhash_rust::xxh3::xxh3_64;
 
 use super::{Chunk, Held, ParquetSinkColumn, Values};
@@ -24,7 +25,7 @@ pub(super) struct Dictionary {
 impl Dictionary {
     /// One with no rows yet; none for a type whose plain values are no longer than ids.
     pub(super) fn new(schema: &ParquetSinkColumn) -> Option<Self> {
-        (schema.physical != 0).then(|| Self {
+        (schema.physical != PhysicalType::Boolean).then(|| Self {
             rows: 0,
             present: Vec::new(),
             entries: Values::new(schema.physical),

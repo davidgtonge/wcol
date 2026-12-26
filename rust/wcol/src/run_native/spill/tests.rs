@@ -32,13 +32,32 @@ fn runs_read_back_from_their_extents() {
     let out_of_range = |key, offset| {
         let mut buf = [0u8; 5];
         let err = spill.read(key, offset, lent(&mut buf)).err().unwrap();
-        assert!(err.contains("out of range"), "{err}");
+        let why = format!("read of run {key} at {offset}+5 is out of range");
+        assert_eq!((err.class(), err.to_string()), (ErrorClass::Bug, why));
     };
     out_of_range("b", 2);
     out_of_range("b", u64::MAX);
     out_of_range("c", 0);
     // A run is one extent, so it cannot grow once another has started.
-    assert!(spill.put("a", lent(&mut [1])).is_err());
+    let err = spill.put("a", lent(&mut [1])).err().unwrap();
+    let why = "run a is written to after another run".to_string();
+    assert_eq!((err.class(), err.to_string()), (ErrorClass::Bug, why));
+    let err = Lent::new(std::ptr::null_mut(), 1).err().unwrap();
+    let why = "a spill op lent no bytes".to_string();
+    assert_eq!((err.class(), err.to_string()), (ErrorClass::Bug, why));
+}
+
+/// A growth holds its temporary bytes from its grant until the step that grows; any other op,
+/// and a growth refused, is over at its completion.
+#[test]
+fn only_a_granted_growth_outlives_its_completion() {
+    use SpillOp::{Asked, Granted, None, Out};
+    assert!(Out.pending() && Asked.pending());
+    assert!(!None.pending() && !Granted.pending());
+    assert_eq!(Asked.completed(true), Granted);
+    assert_eq!(Asked.completed(false), None);
+    assert_eq!(Out.completed(true), None);
+    assert_eq!(Out.completed(false), None);
 }
 
 /// Ops are placed when they are taken and may run later, in any order, on any thread: a put

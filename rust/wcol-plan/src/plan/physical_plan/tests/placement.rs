@@ -1,4 +1,5 @@
 use super::*;
+use wcol_exec::program::types::KeyOrder;
 
 #[test]
 fn q1_sized_scan_is_one_node_and_a_full_file_uses_several() {
@@ -74,8 +75,7 @@ fn an_unordered_limit_reads_the_first_row_groups_that_hold_its_rows() {
     let ordered = WcolLogicalPlan {
         sort: vec![SortKey {
             target: SortTarget::Column(0),
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }],
         ..limited(0, Some(1))
     };
@@ -229,7 +229,7 @@ fn a_chunk_longer_than_a_scan_reads_is_refused() {
         &nodes(1),
         &PhysicalPlannerConfig::default(),
     );
-    assert_eq!(err, Err(PlanError::Overflow));
+    assert_eq!(err, Err(PlaceError::Overflow));
 }
 
 /// Row groups of one weight are dealt evenly, in the table's order, whichever file they are in,
@@ -393,7 +393,7 @@ fn min_max_need_bounds_on_every_chunk() {
                 })
                 .collect(),
         );
-        meta.leaf_physical = vec![1];
+        meta.leaf_physical = vec![Some(PhysicalType::Int32)];
         lower_to_physical(
             &min_max,
             &meta,

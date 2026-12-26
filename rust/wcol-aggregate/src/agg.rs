@@ -20,9 +20,13 @@
 
 use core::ops::Range;
 
+/// One value for each class DuckDB's order treats as equal: every NaN as one NaN, and `-0.0`
+/// as `0.0`. Float keys and float aggregates both use it.
+pub use wcol_data::float_key::canonical_f64 as canonical;
+pub(crate) use wcol_data::float_key::float_key;
+use wcol_data::float_key::key_to_f64;
+
 use crate::arena::{self, Arena, Kind, Slot};
-#[cfg(test)]
-use crate::bytes::copy_short;
 use crate::sketch;
 use crate::text::{self, Side};
 
@@ -211,20 +215,6 @@ pub fn merge_row(
         }
     }
     Ok(())
-}
-
-/// Merge `src` into the empty row `dst`, for aggregates without held states: each state copied,
-/// and those empty in `src` zeroed, as [`merge_row`] leaves an empty row. Merging into empty
-/// states cannot fail.
-#[cfg(test)]
-pub(crate) fn new_row(aggs: &[Agg], dst: &mut [u64], src: &[u64]) {
-    debug_assert!(aggs.iter().all(|agg| agg.held().is_none()));
-    copy_short(dst, src);
-    for (_, span) in spans(aggs) {
-        if src[span.start] == 0 {
-            dst[span].fill(0);
-        }
-    }
 }
 
 /// The state a held state's words `w` hold, in its holder's `bytes`: `kind`'s empty state when
@@ -514,44 +504,10 @@ pub(crate) fn set_int(w: &mut [u64], value: i128) {
     w[2] = ((value as u128) >> 64) as u64;
 }
 
-/// DuckDB's DOUBLE total order as `u64`: `-0.0` and `0.0` share a key, and every NaN shares
-/// the greatest key, so MIN skips NaN unless it is the only value and MAX returns it. The
-/// kernels' copy is `wcol_predicate::float_key`; this crate depends on nothing, so it keeps its
-/// own, and a test holds the two equal.
-pub(crate) fn float_key(v: f64) -> u64 {
-    let bits = canonical(v).to_bits();
-    if bits >> 63 == 1 {
-        !bits
-    } else {
-        bits | 1 << 63
-    }
-}
-
 /// Whether `key` is the [`float_key`] of a value: of a canonical one, so equal values have one
 /// key.
 pub(crate) fn is_float_key(key: u64) -> bool {
     float_key(key_to_f64(key)) == key
-}
-
-fn key_to_f64(key: u64) -> f64 {
-    let bits = if key >> 63 == 1 {
-        key & !(1 << 63)
-    } else {
-        !key
-    };
-    canonical(f64::from_bits(bits))
-}
-
-/// One value for each class DuckDB's order treats as equal: every NaN as `f64::NAN`, and
-/// `-0.0` as `0.0`. Float keys and float aggregates both use it.
-pub fn canonical(v: f64) -> f64 {
-    if v.is_nan() {
-        f64::NAN
-    } else if v == 0.0 {
-        0.0
-    } else {
-        v
-    }
 }
 
 #[cfg(test)]

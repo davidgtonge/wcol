@@ -10,7 +10,7 @@ use wcol_data::{utf8_span, OwnedWcolBatch, RowBatchWcsEgress, WcolColumn};
 use super::{
     frame_bytes, push_computed, sort_room, ColData, FinalValues, GroupOrder, PlainCol, ValuesError,
 };
-use crate::program::types::{AddMultiple, AggKind, GroupValue, SortKey, SortTarget};
+use crate::program::types::{AddMultiple, AggKind, GroupValue, KeyOrder, SortKey, SortTarget};
 use crate::tasks::finalise::coordinator::CoordinatorStep;
 use crate::tasks::reduce::schema;
 use crate::testutil::{
@@ -137,8 +137,7 @@ fn a_sorts_held_groups_stay_within_what_they_held_and_a_frame() {
     let frame = frame_bytes(&schema, 0);
     let by_count = SortKey {
         target: SortTarget::Column(2),
-        descending: true,
-        nulls_first: false,
+        order: KeyOrder::DESCENDING,
     };
     for (skip, fetch) in [(0, None), (1000, Some(10)), (0, Some(5000))] {
         let steps = [
@@ -182,8 +181,7 @@ fn a_limited_sorts_rows_stay_within_the_room_its_floor_holds() {
     let schema = schema(NUMBERS.group_by, &(NUMBERS.aggregates)(), &catalog()).unwrap();
     let by_count = SortKey {
         target: SortTarget::Column(2),
-        descending: true,
-        nulls_first: false,
+        order: KeyOrder::DESCENDING,
     };
     for (skip, fetch) in [(0, 10), (1000, 10), (6000, 1)] {
         let steps = [
@@ -514,8 +512,10 @@ fn values_over_aggregates_compute_and_keep_groups_before_the_limit() {
     assert_eq!(rows(&[keep.clone(), limit]), [last]);
     let first_mean = CoordinatorStep::Sort(vec![SortKey {
         target: SortTarget::Column(3),
-        descending: false,
-        nulls_first: true,
+        order: KeyOrder {
+            descending: false,
+            nulls_first: true,
+        },
     }]);
     let one = CoordinatorStep::Limit {
         skip: 0,

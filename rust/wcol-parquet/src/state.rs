@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
+use wcol_data::catalog::PhysicalType;
 use wcol_predicate::integer::IntPred;
-use wcol_predicate::spec::{CmpOp, ColumnMeta, Literal, Predicate};
 use wcol_predicate::CompiledPredicate;
+use wcol_predicate::{CmpOp, ColumnMeta, Literal, Predicate};
 
 use crate::encoding::{Encoding, Physical};
 
@@ -126,18 +127,21 @@ fn fusable(spec: &Predicate, columns: &[ColumnMeta]) -> bool {
 /// An integer `IN` takes the paths `<>` does: a dictionary page's acceptance, or another
 /// page's decoded values.
 pub(crate) fn evaluates(spec: &Predicate, columns: &[ColumnMeta]) -> bool {
-    let Some(meta) = columns.get(spec.column() as usize) else {
+    let column = spec
+        .column()
+        .and_then(|column| columns.get(column as usize));
+    let Some(meta) = column else {
         return false;
     };
     match meta.physical {
-        1 | 2 => matches!(
+        PhysicalType::Int32 | PhysicalType::Int64 => matches!(
             spec,
             Predicate::Compare {
                 value: Literal::Int(_),
                 ..
             } | Predicate::In { .. }
         ),
-        6 => matches!(
+        PhysicalType::ByteArray => matches!(
             spec,
             Predicate::Like { .. }
                 | Predicate::Compare {

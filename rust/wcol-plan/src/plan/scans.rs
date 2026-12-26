@@ -2,6 +2,7 @@
 //! their work, and what every scan makes of the rows it keeps. The planner builds the scan
 //! programs from them.
 
+use crate::plan::refusal::bad_input;
 use std::collections::{BTreeMap, BTreeSet};
 
 use wcol_exec::tasks::scan::program::{
@@ -11,14 +12,17 @@ use wcol_exec::tasks::scan::program::{
 use crate::plan::physical_plan::{
     rows_kept, smallest_groups, HashKeys, Merge, ParquetObject, Scan, Shape,
 };
-use crate::plan::result::export_columns_of;
+use crate::plan::result::row_export;
 use wcol_aggregate::combine::Route;
 use wcol_data::catalog::CatalogColumn;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::catalog::PhysicalType;
+use wcol_data::error::WcolResult;
 use wcol_exec::program::compute::Computed;
-use wcol_exec::program::types::{AggExpr, ClaimUnit, NodeId, SortKey, SortTarget, Window};
+use wcol_exec::program::result_columns::ResultColumn;
+use wcol_exec::program::types::{
+    AggExpr, ClaimUnit, KeyOrder, NodeId, SortKey, SortTarget, Window,
+};
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
-use wcol_parquet::physical_type::{INT32, INT64};
 
 /// What one node's scan reads, before the job sizes it.
 #[derive(Clone, Debug, PartialEq)]
@@ -75,10 +79,10 @@ pub fn node_scans(
                 .fetches
                 .iter()
                 .try_fold(0u64, |sum, fetch| sum.checked_add(fetch.length))
-                // Lengths a footer gives, as `PlanError::Overflow` is.
+                // Lengths a footer gives, as `PlaceError::Overflow` is.
                 .ok_or_else(|| {
                     let why = format!("node {}: fetched bytes overflow", node.0);
-                    WcolError::new(ErrorClass::BadInput, why)
+                    bad_input(why)
                 })?;
             Ok(NodeScan {
                 node: *node,
@@ -299,7 +303,9 @@ fn first_key(program: &ScanProgram) -> Option<(u32, bool)> {
         ScanOutput::Rows(_) => return None,
     };
     match key.target {
-        SortTarget::Column(column) if !key.nulls_first => Some((column, key.descending)),
+        SortTarget::Column(column) if !key.order.nulls_first => {
+            Some((column, key.order.descending))
+        }
         _ => None,
     }
 }
@@ -317,14 +323,16 @@ fn route(keys: HashKeys) -> Route {
 
 /// What a scan, or a join's task, of a plan of `shape` makes of the rows it keeps. `lent` is the
 /// columns of them, among `catalog`'s, `computed` those of these it computes; its combiners, if it
-/// aggregates, hold `table_bytes` between them. A column that WCOL cannot write as Parquet is
-/// refused where the task writes it.
+/// aggregates, hold `table_bytes` between them. One that writes its rows as Parquet writes the
+/// plan's result columns, `results`, as a root does ([`row_export`]); no other reads them. A
+/// column that WCOL cannot write as Parquet is refused where the task writes it.
 pub fn scan_output(
     shape: &Shape,
     lent: &[u32],
     computed: &[Computed],
     catalog: &[CatalogColumn],
     table_bytes: u64,
+    results: &[ResultColumn],
 ) -> WcolResult<ScanOutput> {
     let rows = |project: &Option<Vec<u32>>, keep, send| {
         ScanOutput::Rows(Rows {
@@ -352,17 +360,16 @@ pub fn scan_output(
     };
     Ok(match shape {
         Shape::Parts {
-            project,
             format,
             partition_columns,
         } => {
-            let ids = project.clone().unwrap_or_else(|| lent.to_vec());
             let send = RowSend::Parquet {
                 format: *format,
-                columns: export_columns_of(&ids, catalog)?,
+                columns: row_export(catalog, &[], results)?,
                 partition_columns: partition_columns.clone(),
             };
-            rows(&Some(ids), Keep::All, send)
+            let written = results.iter().map(|result| result.column).collect();
+            rows(&Some(written), Keep::All, send)
         }
         Shape::Rows {
             windows,
@@ -433,12 +440,12 @@ fn smallest(merge: &Merge, catalog: &[CatalogColumn], computed: &[Computed]) -> 
     let n = smallest_groups(merge.limit?)?;
     let first = merge.sort.first()?;
     let (key, aggregate) = (*merge.aggregate.group_by.first()?, &merge.aggregate);
-    let ascending = !first.descending && !first.nulls_first;
+    let ascending = first.order == KeyOrder::ASCENDING;
     let having = aggregate.having.is_some() || aggregate.keep.is_some();
     let read = !computed.iter().any(|column| column.id == key);
     let int = catalog
         .get(key as usize)
-        .is_some_and(|column| matches!(column.physical, INT32 | INT64));
+        .is_some_and(|column| matches!(column.physical, PhysicalType::Int32 | PhysicalType::Int64));
     (ascending && first.target == SortTarget::Column(key) && !having && read && int).then_some(n)
 }
 

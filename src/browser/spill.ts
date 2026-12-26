@@ -6,6 +6,7 @@
  */
 
 import type { SpillBucket } from "../runtime/host/ports/r2-bucket.ts";
+import { WcolError } from "../runtime/error-class.ts";
 
 /** An open file, as the browser's `FileSystemSyncAccessHandle` is one: only a worker may have it. */
 export type SpillFile = {
@@ -33,7 +34,7 @@ export function querySpill(open: () => Promise<SpillFile>): QuerySpill {
     const file = await (opened ??= open());
     const extent = { at: end, length: bytes.byteLength };
     const written = file.write(bytes, { at: extent.at });
-    if (written !== extent.length) throw new Error(`the spill file took ${written} of ${extent.length} bytes`);
+    if (written !== extent.length) throw new WcolError("retryable", `the spill file took ${written} of ${extent.length} bytes`);
     end += written;
     return extent;
   };
@@ -48,7 +49,7 @@ export function querySpill(open: () => Promise<SpillFile>): QuerySpill {
       if (filled < out.length && from < extent.length) {
         const wanted = Math.min(out.length - filled, extent.length - from);
         const got = file.read(out.subarray(filled, filled + wanted), { at: extent.at + from });
-        if (got !== wanted) throw new Error(`the spill file gave ${got} of ${wanted} bytes`);
+        if (got !== wanted) throw new WcolError("retryable", `the spill file gave ${got} of ${wanted} bytes`);
         filled += wanted;
       }
       start += extent.length;
@@ -70,7 +71,7 @@ export function querySpill(open: () => Promise<SpillFile>): QuerySpill {
           complete: async (uploaded) => {
             runs.set(key, uploaded.map(({ partNumber }) => {
               const part = parts.get(partNumber);
-              if (!part) throw new Error(`part ${partNumber} of the spill run ${key} was never written`);
+              if (!part) throw new WcolError("bug", `part ${partNumber} of the spill run ${key} was never written`);
               return part;
             }));
           },
@@ -104,7 +105,7 @@ type SyncFileHandle = FileSystemFileHandle & {
 /** A new spill file in the browser's private storage. */
 export async function openSpillFile(): Promise<SpillFile> {
   if (!navigator.storage?.getDirectory) {
-    throw new Error("the query needs more than its memory, and this page has no private storage to spill to: serve it over HTTPS, or raise the memory budget");
+    throw new WcolError("refused", "the query needs more than its memory, and this page has no private storage to spill to: serve it over HTTPS, or raise the memory budget");
   }
   const root = await navigator.storage.getDirectory();
   // Under the lock, `deleteLeftSpill` does not see a file that is not open yet.

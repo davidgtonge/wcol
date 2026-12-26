@@ -8,9 +8,7 @@ use std::time::Duration;
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use wcol::native_job::default_scans;
-use wcol::package::{self, part_of_memory, threads, Named};
-use wcol::query::{Limits, Query};
+use wcol::package::{self, part_of_memory, Named, CLOSED, PANICKED};
 
 use crate::answer::{Answer, Reading};
 use crate::failure::{Failure, WcolError};
@@ -49,7 +47,7 @@ impl Connection {
     fn ask(&self, py: Python<'_>, sql: String) -> PyResult<Reading> {
         if self.closed.load(Ordering::Relaxed) {
             let why = "The connection is closed.".into();
-            return Err(WcolError::with("WCOL_CLOSED", why));
+            return Err(WcolError::with(CLOSED, why));
         }
         if self.turns.is_mine() {
             return Err(PyRuntimeError::new_err(
@@ -61,18 +59,8 @@ impl Connection {
         let turn = wait(py, |time| self.turns.take(time))?;
         let stop = Arc::new(AtomicBool::new(false));
         let query = || {
-            let threads = threads(self.threads);
-            let query = Query {
-                tables: self.tables.tables()?,
-                sql,
-                limits: Limits {
-                    scans: default_scans(threads.workers),
-                    memory: match self.memory {
-                        Some(bytes) => bytes,
-                        None => part_of_memory(self.parts)?,
-                    },
-                },
-            };
+            let memory = self.memory.map_or_else(|| part_of_memory(self.parts), Ok);
+            let (query, threads) = self.tables.query(sql, self.threads, memory)?;
             // Closed as this query waited its turn, it keeps no file that this one opened.
             if self.closed.load(Ordering::Relaxed) {
                 self.tables.close();
@@ -81,7 +69,7 @@ impl Connection {
             let first = batches.next().transpose();
             Ok((batches, first))
         };
-        let panicked = || Err("a panic, whose message is on stderr".into());
+        let panicked = || Err(PANICKED.into());
         let answer = attend(py, &stop, query).and_then(|asked| {
             let (batches, first) = asked.unwrap_or_else(panicked).map_err(Failure::Query)?;
             Ok(Answer::new(first.map_err(Failure::of)?, batches, turn))

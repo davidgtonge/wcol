@@ -167,7 +167,7 @@ try {
       ...(TARGET_GROUP_BYTES ? { targetGroupBytes: TARGET_GROUP_BYTES } : {}),
     });
     const message = posted.body.error ?? "";
-    if (posted.status === 400 && /unsupported|unexpected token/i.test(message)) {
+    if ((posted.status === 400 || posted.status === 422) && /unsupported|unexpected token/i.test(message)) {
       unsupported.push(label);
       console.log(JSON.stringify({ label, status: "unsupported", wallMs: Date.now() - started }));
       continue;

@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+use wcol_parquet::column::{ColumnError, Problem};
 use wcol_parquet::encoding::{Encoding, Physical};
 use wcol_parquet::footer::{Chunk, Footer, FooterError, Leaf};
 use wcol_parquet::{bytes_for, fit_reads, footer_budgets, Budgets, Config, Error, HEADER_BYTES};
@@ -12,6 +13,7 @@ use crate::program::codec::{push_var, read_var, read_var_u32, LogicalWireError};
 use crate::tasks::scan::program::absent;
 use crate::tasks::scan::program::ingest::IngestGroup;
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::error::{ErrorClass, WcolError};
 
 /// The most memory a scan may hold ([`scan_bytes`]): what a node can give a scan.
 pub const SCAN_BYTES_LIMIT: usize = 60 << 20;
@@ -139,8 +141,9 @@ pub enum Unscannable {
         column: u32,
     },
     Footer(FooterError),
-    /// A column or chunk the scanner cannot scan, such as an LZ4 chunk, or a gzip or ZSTD chunk in
-    /// a build without its decoder; or settings it refuses.
+    /// What the scanner fails with as it sizes the scan: a column or chunk it cannot scan, such
+    /// as an LZ4 chunk, or a gzip or ZSTD chunk in a build without its decoder; or settings it
+    /// refuses, which are the task's.
     Scanner(Error),
     /// A scan that needs `bytes`, its limit or more, before it has room for any page or
     /// dictionary.
@@ -174,6 +177,45 @@ impl fmt::Display for Unscannable {
 }
 
 impl std::error::Error for Unscannable {}
+
+/// A scanner's error's class, as it sizes a scan or runs one: memory and reads are
+/// infrastructure's; a column or chunk it does not decode, and one past what the scan's
+/// buffers hold, are WCOL's limits on a valid file; any other column's problem, the file is
+/// invalid; and settings or row groups it refuses are the task's own, a bug.
+pub(crate) fn error_class(error: Error) -> ErrorClass {
+    match error {
+        Error::OutOfMemory | Error::Read(_) => ErrorClass::Retryable,
+        Error::Unsupported { .. } => ErrorClass::Refused,
+        Error::Column(ColumnError { problem, .. }) => match problem {
+            Problem::PageTooLarge(_)
+            | Problem::DictionaryTooLarge { .. }
+            | Problem::HeaderTooLarge
+            | Problem::ValueTooLong => ErrorClass::Refused,
+            Problem::Malformed(_)
+            | Problem::UndeclaredIds
+            | Problem::Rows
+            | Problem::Bytes
+            | Problem::DictionaryOrder => ErrorClass::BadInput,
+        },
+        Error::Config(_) | Error::RowGroups => ErrorClass::Bug,
+    }
+}
+
+/// What the scanner does not scan of a valid file is refused, and its own errors keep their
+/// class ([`error_class`]); groups that are no footer are their planner's bug, which checked
+/// the file's.
+impl From<Unscannable> for WcolError {
+    fn from(err: Unscannable) -> Self {
+        let class = match err {
+            Unscannable::Scanner(error) => error_class(error),
+            Unscannable::TooLarge { .. } | Unscannable::TooFar { .. } => ErrorClass::Refused,
+            Unscannable::MissingChunk { .. }
+            | Unscannable::UnknownColumn(_)
+            | Unscannable::Footer(_) => ErrorClass::Bug,
+        };
+        WcolError::new(class, err.to_string())
+    }
+}
 
 /// The columns `groups` read chunks of, ascending: a scan's footer columns.
 pub fn chunk_columns(groups: &[IngestGroup]) -> Vec<u32> {

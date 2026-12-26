@@ -1,19 +1,22 @@
+use super::memory::fused_bytes;
 use super::*;
-use crate::program::types::{AggExpr, AggKind, SortKey, SortTarget};
+use crate::program::types::{AggExpr, AggKind, KeyOrder, SortKey, SortTarget};
 use crate::tasks::finalise::coordinator::{ExportColumn, ExportFormat};
 use crate::tasks::output::{Combines, Kept, RowOutput};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use crate::tasks::scan::program::scanner::ScannerSettings;
+use crate::tasks::scan::program::{predicates_bytes, RowGroups, ScanInput};
 use crate::tasks::scan::program::{
     Combine, Keep, RowSend, Rows, ScanOutput, ScanProgram, ScanSource, TopK,
 };
 use crate::tasks::scan::split_combine::{end_stream, group_rows, reduce};
+use crate::transport::port_budget::Slots;
 use crate::transport::spill::Room;
 use wcol_aggregate::combine::Route;
 use wcol_aggregate::stream::HEADER_BYTES;
-use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
 use wcol_data::error::ErrorClass;
 use wcol_data::mask::words_for;
 use wcol_data::SelectionMask;
@@ -105,8 +108,7 @@ fn top_k(n: u64) -> ScanOutput {
         keep: Keep::Top(TopK {
             keys: vec![SortKey {
                 target: SortTarget::Column(0),
-                descending: false,
-                nulls_first: false,
+                order: KeyOrder::ASCENDING,
             }],
             n,
         }),
@@ -153,8 +155,7 @@ fn row_outputs_write_their_ports() {
     let ranges = RowSend::Ranges {
         keys: vec![SortKey {
             target: SortTarget::Column(0),
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }],
         splits: vec![vec![Literal::Int(10)], vec![Literal::Int(20)]],
     };
@@ -351,6 +352,61 @@ fn residual_floor(filter: Vec<Predicate>, computed: Vec<Computed>) -> usize {
         .extend(computed.iter().map(|_| catalog()[0].clone()));
     program.computed = computed;
     task_bytes(&program, slots, 1).unwrap() - program.heap_bytes()
+}
+
+/// A floor past what `usize` counts is refused, not a bug: its sizes are the plan's and its
+/// files', here slots as large as memory and a footer's strings as long.
+#[test]
+fn a_floor_past_memory_is_refused() {
+    let most = Slots {
+        input: 0,
+        output: usize::MAX,
+    };
+    let said = |refused: ScanTaskError| {
+        let refused = WcolError::from(refused);
+        (refused.class(), refused.as_str().to_string())
+    };
+    let program = program(Vec::new(), rows(RowSend::Coordinator));
+    assert_eq!(
+        said(task_bytes(&program, most, 2).unwrap_err()),
+        (
+            ErrorClass::Refused,
+            "the scan task cannot open: the scan's floor is larger than memory".to_string()
+        )
+    );
+    let output = memory::output_bytes(&program.output, &program.catalog, 1024, usize::MAX, most);
+    assert_eq!(
+        said(output.unwrap_err()),
+        (
+            ErrorClass::Refused,
+            "the scan task cannot open: the output's floor is larger than memory".to_string()
+        )
+    );
+}
+
+/// A scan the scanner does not scan is its limit on a valid file, so its floor is refused with
+/// the scanner's own message, as its planner refuses it: here a chunk past 128 TiB of its file.
+#[test]
+fn a_floor_of_a_scan_the_scanner_refuses_is_refused() {
+    let slots = Slots {
+        input: 0,
+        output: 32 << 10,
+    };
+    let mut program = program(Vec::new(), rows(RowSend::Coordinator));
+    let parquet = program.source.input.parquet_mut().unwrap();
+    parquet.groups[1].chunks[0].offset = 1 << 47;
+    let refused = task_bytes(&program, slots, 1).unwrap_err();
+    let far = "scanner: column 2 of row group 3 ends past 128 TiB of its file";
+    assert_eq!(
+        refused,
+        ScanTaskError::Open(WcolError::new(ErrorClass::Refused, far))
+    );
+    let refused = WcolError::from(refused);
+    assert_eq!(refused.class(), ErrorClass::Refused);
+    assert_eq!(
+        refused.as_str(),
+        format!("the scan task cannot open: {far}")
+    );
 }
 
 #[test]
@@ -560,7 +616,7 @@ fn parquet_bytes_wait_on_the_port_as_rows_arrive() {
 }
 
 const SLOT: usize = 32 << 10;
-const INT64: i32 = 2;
+const INT64: PhysicalType = PhysicalType::Int64;
 
 fn numbers(names: &[&str]) -> Vec<CatalogColumn> {
     names
@@ -745,7 +801,7 @@ fn a_text_min_too_long_to_hold_is_refused() {
     catalog.push(CatalogColumn {
         name: "s".into(),
         kind: ColumnKind::Text,
-        physical: 6,
+        physical: PhysicalType::ByteArray,
         type_length: 0,
         max_def: 1,
         max_rep: 0,

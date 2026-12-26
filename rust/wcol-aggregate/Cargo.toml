@@ -19,6 +19,3 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # its input and output whatever the features: never enable an `unchecked-decode`, should a later
 # version add one. A block's check is verified before it is decoded.
 lz4_flex = { version = "0.11.7", default-features = false }
-
-[dev-dependencies]
-wcol-predicate = { path = "../wcol-predicate" }

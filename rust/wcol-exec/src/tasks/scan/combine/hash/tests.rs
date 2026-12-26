@@ -1,7 +1,7 @@
 use super::*;
 use wcol_aggregate::canonical_key_hash;
 use wcol_aggregate::schema::{put_key, Part};
-use wcol_data::catalog::ColumnKind;
+use wcol_data::catalog::{ColumnKind, PhysicalType};
 use wcol_data::{IntValues, WcolColumn};
 
 fn catalog() -> Vec<CatalogColumn> {
@@ -16,8 +16,8 @@ fn catalog() -> Vec<CatalogColumn> {
         null_free: false,
     };
     vec![
-        column("i", ColumnKind::Number, 2),
-        column("s", ColumnKind::Text, 6),
+        column("i", ColumnKind::Number, PhysicalType::Int64),
+        column("s", ColumnKind::Text, PhysicalType::ByteArray),
     ]
 }
 

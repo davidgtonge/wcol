@@ -354,9 +354,11 @@ fn decode_slice(r: &mut Reducer, f: PendingFrame) {
         schema,
         &f.header,
         end..end + n,
-        &mut ws.key_offsets,
-        &mut ws.hashes,
-        &mut ws.rows,
+        frame::RowsOut {
+            key_offsets: &mut ws.key_offsets,
+            hashes: &mut ws.hashes,
+            states: &mut ws.rows,
+        },
     );
     r.frame = Some(PendingFrame {
         decoded: (end, end + n),
@@ -476,12 +478,7 @@ fn finish(r: &mut Reducer) -> Result<(), Error> {
         // Empty states fit any widths.
         upsert(&mut r.table, one, &mut ws.ids).map_err(Error::Aggregate)?;
     }
-    match (r.target, r.table.is_empty()) {
-        (None, _) => spill::output_table(r),
-        (Some(_), false) => spill::start_spill(r, Then::Finish, None)?,
-        (Some(_), true) => spill::next_partition(r),
-    }
-    Ok(())
+    spill::end_intake(r)
 }
 
 /// Send an empty partial if no frame has been sent, then the End frame, each an output of its

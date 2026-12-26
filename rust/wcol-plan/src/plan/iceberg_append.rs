@@ -2,18 +2,19 @@
 //! and, once they are written, their manifest and the commit that adds it
 //! (`wcol_iceberg::append`). The host does the I/O, a step at a time ([`append_wire`]).
 
+use crate::plan::refusal::{bad_input, refused};
 use std::collections::HashSet;
 
 use serde_json::{json, Value};
+use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{Logical, TimeUnit};
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::WcolResult;
 use wcol_exec::tasks::finalise::coordinator::ExportColumn;
 use wcol_iceberg::append::{
     commit_request, manifest, manifest_list, Added, FileColumn, Loaded, NewFile, Snapshot, Target,
 };
 use wcol_iceberg::{Column, ColumnType, Room};
 use wcol_parquet::footer_plan::{plan_footer, Plan};
-use wcol_parquet::physical_type::{BOOLEAN, BYTE_ARRAY, DOUBLE, FLOAT, INT32, INT64};
 
 use crate::plan::execution_graph::ExecutionPlan;
 use crate::plan::iceberg_table::classed;
@@ -37,7 +38,7 @@ impl AppendTarget {
         let columns = self.0.columns().map_err(classed)?;
         let written = written_columns(exec);
         if written.is_empty() {
-            return Err(refused("this query's result cannot be appended".into()));
+            return Err(refused("this query's result cannot be appended"));
         }
         for file in written {
             self.check(&columns, file)?;
@@ -99,7 +100,7 @@ fn check_type(column: &Column, written: &ExportColumn) -> WcolResult<()> {
         Logical::None | Logical::Integer { signed: true, .. }
     );
     let timestamp = |of: TimeUnit, zoned: bool| {
-        physical == INT64
+        physical == PhysicalType::Int64
             && logical
                 == Logical::Timestamp {
                     unit: of,
@@ -108,18 +109,18 @@ fn check_type(column: &Column, written: &ExportColumn) -> WcolResult<()> {
     };
     let (name, expected) = (&column.name, type_name(column.column_type));
     let fits = match column.column_type {
-        T::Boolean => physical == BOOLEAN && plain,
-        T::Int => physical == INT32 && signed,
-        T::Long => physical == INT64 && signed,
-        T::Float => physical == FLOAT && plain,
-        T::Double => physical == DOUBLE && plain,
-        T::Date => physical == INT32 && logical == Logical::Date,
+        T::Boolean => physical == PhysicalType::Boolean && plain,
+        T::Int => physical == PhysicalType::Int32 && signed,
+        T::Long => physical == PhysicalType::Int64 && signed,
+        T::Float => physical == PhysicalType::Float && plain,
+        T::Double => physical == PhysicalType::Double && plain,
+        T::Date => physical == PhysicalType::Int32 && logical == Logical::Date,
         T::Timestamp => timestamp(TimeUnit::Micros, false),
         T::Timestamptz => timestamp(TimeUnit::Micros, true),
         T::TimestampNs => timestamp(TimeUnit::Nanos, false),
         T::TimestamptzNs => timestamp(TimeUnit::Nanos, true),
         T::String => {
-            physical == BYTE_ARRAY
+            physical == PhysicalType::ByteArray
                 && matches!(
                     logical,
                     Logical::None | Logical::String | Logical::Enum | Logical::Json
@@ -135,12 +136,12 @@ fn check_type(column: &Column, written: &ExportColumn) -> WcolResult<()> {
         return Ok(());
     }
     let physical = match physical {
-        BOOLEAN => "BOOLEAN",
-        INT32 => "INT32",
-        INT64 => "INT64",
-        FLOAT => "FLOAT",
-        DOUBLE => "DOUBLE",
-        BYTE_ARRAY => "BYTE_ARRAY",
+        PhysicalType::Boolean => "BOOLEAN",
+        PhysicalType::Int32 => "INT32",
+        PhysicalType::Int64 => "INT64",
+        PhysicalType::Float => "FLOAT",
+        PhysicalType::Double => "DOUBLE",
+        PhysicalType::ByteArray => "BYTE_ARRAY",
         _ => "FIXED_LEN_BYTE_ARRAY",
     };
     let logical = match plain {
@@ -175,10 +176,6 @@ fn type_name(column_type: ColumnType) -> String {
         T::Other => "nested or of a type WCOL does not know",
     }
     .to_owned()
-}
-
-fn refused(message: String) -> WcolError {
-    WcolError::new(ErrorClass::Refused, message)
 }
 
 /// The data file of `length` bytes at `path`, as its footer describes it.
@@ -348,8 +345,7 @@ fn manifest_step(step: &Value, footers: &[&[u8]]) -> WcolResult<(Value, Vec<u8>)
 fn unchanged(target: &Target, loaded: &Loaded) -> WcolResult<()> {
     let now = loaded.target().map_err(classed)?;
     if now != *target {
-        return Err(WcolError::new(
-            ErrorClass::BadInput,
+        return Err(bad_input(
             "the table's schema, partitioning, sort order, location or identity changed while \
              the job ran: send the job again",
         ));

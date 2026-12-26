@@ -32,12 +32,15 @@ use std::thread;
 
 use http::{Reply, Request};
 use protocol::{
-    route, status_line, take_port, PortState, Refused, Report, Route, StartError, Status,
+    edge_failure_code, route, status_line, take_port, PortState, Refused, Report, Route,
+    StartError, Status, MAX_PROGRAM_BYTES,
 };
 use wcol::run_native::{
-    alone, outside, run_threads, Event, Events, Here, Item, NativeError, NativeRun, Receiving,
-    Ring, Sending, Threads,
+    alone, outside, run_threads, Crossing, Event, Events, Here, Item, NativeError, NativeRun,
+    Receiving, Ring, Sending, Threads,
 };
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 
 #[global_allocator]
 static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
@@ -50,6 +53,11 @@ const THREADS: Threads = Threads {
     io_places: 1,
     io_jitter: None,
 };
+
+/// The most connections served at once, each on a thread: one for each input port a reducer may
+/// have and one for its output, and as many again for the host's `/status` and `/progress`
+/// polls and for an edge sent again while its first connection is still closing.
+const MAX_CONNECTIONS: usize = 2 * (MAX_STREAM_INPUT_PORTS + 1);
 
 /// The reducer's task, alone in the process: the index the executor knows it by.
 const TASK: usize = 0;
@@ -149,9 +157,11 @@ impl State {
 fn main() {
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
     let state = Arc::new(State::new());
-    http::serve(&format!("0.0.0.0:{port}"), move |request| {
-        handle(&state, request)
-    })
+    http::serve(
+        &format!("0.0.0.0:{port}"),
+        MAX_CONNECTIONS,
+        move |request| handle(&state, request),
+    )
     .expect("serve reducer port");
 }
 
@@ -202,7 +212,11 @@ fn start(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<Reply, 
 /// and every growth is granted.
 fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), StartError> {
     let mut program = Vec::new();
-    body.read_to_end(&mut program).map_err(StartError::Body)?;
+    let mut within = body.take(MAX_PROGRAM_BYTES + 1);
+    within.read_to_end(&mut program).map_err(StartError::Body)?;
+    if program.len() as u64 > MAX_PROGRAM_BYTES {
+        return Err(StartError::TooLong);
+    }
     // One doorbell for each input port, by port, then the output's.
     let (rings, mut bells): (Vec<_>, Vec<_>) = (0..=inputs).map(|_| sync_channel(1)).unzip();
     let ring = |here: Here, port: u32| -> Ring {
@@ -216,8 +230,9 @@ fn open_job(state: &Arc<State>, inputs: u32, body: &mut dyn Read) -> Result<(), 
             let _ = bell.try_send(());
         })
     };
+    let crossing = Crossing { inputs, outputs: 1 };
     let reducer =
-        alone(&program, inputs, 1, u64::MAX, THREADS.into(), ring).map_err(StartError::Program)?;
+        alone(&program, crossing, u64::MAX, THREADS.into(), ring).map_err(StartError::Program)?;
     drop(rings);
     // Each crossing end may wake the reducer until it is released: its end sent or taken.
     let ends = inputs as usize + 1;
@@ -293,7 +308,7 @@ enum Broken {
     /// output's reader is gone.
     Client(io::Error),
     /// The reducer stopped, or refused what the edge sent.
-    Reducer(String),
+    Reducer(WcolError),
 }
 
 impl Claimed {
@@ -316,7 +331,7 @@ impl Claimed {
                 state.settled();
                 text(400, &error)
             }
-            Err(Broken::Reducer(e)) => text(409, &e),
+            Err(Broken::Reducer(e)) => failed(&e),
         }
     }
 
@@ -344,7 +359,7 @@ impl Claimed {
     }
 
     /// The buffer the port gave back, once it has.
-    fn free(&self) -> Result<Box<[u8]>, String> {
+    fn free(&self) -> WcolResult<Box<[u8]>> {
         loop {
             if let Some(buf) = self.edge.half.free()? {
                 return Ok(buf);
@@ -354,14 +369,14 @@ impl Claimed {
         }
     }
 
-    fn publish(&self, item: Item) -> Result<(), String> {
+    fn publish(&self, item: Item) -> WcolResult<()> {
         self.edge.half.publish(item)?;
         self.edge.events.send(Event::Wake(TASK));
         Ok(())
     }
 
     /// Publish the edge's end: the port can wake the reducer no more.
-    fn end(&self, end: Item) -> Result<(), String> {
+    fn end(&self, end: Item) -> WcolResult<()> {
         let state = match end {
             Item::Absent => PortState::Absent,
             _ => PortState::Ended,
@@ -424,12 +439,19 @@ fn send(edge: &Far<Sending>, out: &mut dyn Write) -> Result<(), Broken> {
     }
 }
 
-fn stopped() -> String {
-    "the reducer stopped".into()
+/// The reducer's thread is gone with its doorbells: its status says why, and the job may be
+/// run again past it.
+fn stopped() -> WcolError {
+    WcolError::new(ErrorClass::Retryable, "the reducer stopped")
 }
 
-fn sent(result: Result<(), String>) -> Reply {
-    result.map_or_else(|e| text(409, &e), |()| text(200, "ok"))
+fn sent(result: WcolResult<()>) -> Reply {
+    result.map_or_else(|e| failed(&e), |()| text(200, "ok"))
+}
+
+/// The answer to a request that the reducer's side of its edge cut short.
+fn failed(error: &WcolError) -> Reply {
+    text(edge_failure_code(error.class()), &error.to_string())
 }
 
 fn status_text(state: &State) -> String {

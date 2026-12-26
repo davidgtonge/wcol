@@ -1,316 +1,13 @@
 use super::values::{gather, FloatVec, IntVec};
 use super::wcol_batch::{
-    holds_null, pack_utf8, utf8_span, DictRef, DictionaryValues, Entries, WcolBatch, WcolColumn,
+    pack_utf8, text_end, utf8_span, DictionaryValues, Entries, WcolBatch, WcolColumn,
 };
 use crate::error::{WcolError, WcolResult};
 use crate::mask::{for_each_set, SelectionMask};
 
-/// A column of an [`OwnedWcolBatch`].
-#[derive(Clone)]
-pub struct OwnedColumn {
-    /// The catalog column this is.
-    pub column: u32,
-    /// A row is NULL where it holds 0.
-    pub nulls: Vec<u8>,
-    pub data: OwnedData,
-}
+mod column;
 
-/// An [`OwnedColumn`]'s values, by their kind.
-#[derive(Clone)]
-pub enum OwnedData {
-    I64(IntVec),
-    F64(FloatVec),
-    DictId {
-        ids: Vec<u32>,
-        dict: DictionaryValues,
-    },
-    Utf8 {
-        offsets: Vec<u32>,
-        bytes: Vec<u8>,
-    },
-}
-
-impl OwnedData {
-    /// No strings yet, with room for the offsets of `rows` and for `bytes` bytes.
-    fn empty_utf8(rows: usize, bytes: usize) -> Self {
-        let mut offsets = Vec::with_capacity(rows + 1);
-        offsets.push(0);
-        Self::Utf8 {
-            offsets,
-            bytes: Vec::with_capacity(bytes),
-        }
-    }
-
-    /// Emptied, its room kept.
-    fn clear(&mut self) {
-        match self {
-            Self::I64(values) => values.clear(),
-            Self::F64(values) => values.clear(),
-            Self::DictId { ids, .. } => ids.clear(),
-            Self::Utf8 { offsets, bytes } => {
-                offsets.clear();
-                offsets.push(0);
-                bytes.clear();
-            }
-        }
-    }
-}
-
-impl OwnedColumn {
-    /// A view of it, its slices borrowed.
-    fn view(&self) -> WcolColumn<'_> {
-        let (column, nulls) = (self.column, self.nulls.as_slice());
-        match &self.data {
-            OwnedData::I64(values) => WcolColumn::I64 {
-                column,
-                values: values.view(),
-                nulls,
-            },
-            OwnedData::F64(values) => WcolColumn::F64 {
-                column,
-                values: values.view(),
-                nulls,
-            },
-            OwnedData::DictId { ids, dict } => WcolColumn::DictId {
-                column,
-                ids,
-                nulls,
-                dictionary: DictRef::Shared(dict),
-            },
-            OwnedData::Utf8 { offsets, bytes } => WcolColumn::Utf8 {
-                column,
-                offsets,
-                lengths: None,
-                bytes,
-                nulls,
-            },
-        }
-    }
-
-    /// No rows yet of `col`'s column, kind and width, with its dictionary; room for the offsets
-    /// of `rows` strings.
-    fn empty_like(col: &WcolColumn<'_>, rows: usize) -> Self {
-        let data = match *col {
-            WcolColumn::I64 { values, .. } => OwnedData::I64(IntVec::empty_like(values)),
-            WcolColumn::F64 { values, .. } => OwnedData::F64(FloatVec::empty_like(values)),
-            WcolColumn::DictId { dictionary, .. } => OwnedData::DictId {
-                ids: Vec::new(),
-                dict: dictionary.keep(),
-            },
-            WcolColumn::Utf8 { .. } => OwnedData::empty_utf8(rows, 0),
-        };
-        Self {
-            column: col.column(),
-            nulls: Vec::new(),
-            data,
-        }
-    }
-
-    /// No rows yet of `col`'s column as [`Self::empty_like`] makes it, but a dictionary column
-    /// as its entries' plain values, at their width: it holds no dictionary.
-    fn empty_resolved(col: &WcolColumn<'_>, rows: usize) -> Self {
-        let WcolColumn::DictId {
-            column, dictionary, ..
-        } = *col
-        else {
-            return Self::empty_like(col, rows);
-        };
-        let data = match dictionary.as_entries() {
-            Entries::Bools(_) => OwnedData::I64(IntVec::Bools(Vec::new())),
-            Entries::Int32(_) => OwnedData::I64(IntVec::I32(Vec::new())),
-            Entries::Int64(_) => OwnedData::I64(IntVec::I64(Vec::new())),
-            Entries::Float(_) => OwnedData::F64(FloatVec::F32(Vec::new())),
-            Entries::Double(_) => OwnedData::F64(FloatVec::F64(Vec::new())),
-            Entries::Bytes(..) => OwnedData::empty_utf8(rows, 0),
-        };
-        Self {
-            column,
-            nulls: Vec::new(),
-            data,
-        }
-    }
-
-    /// Emptied for `col`'s rows as [`Self::empty_resolved`] holds them, its room kept, if it
-    /// already holds them so; false if not. Compares layouts without making a column.
-    fn clear_resolved(&mut self, col: &WcolColumn<'_>) -> bool {
-        let WcolColumn::DictId {
-            column, dictionary, ..
-        } = *col
-        else {
-            return self.clear_for(col);
-        };
-        let same = matches!(
-            (&self.data, dictionary.as_entries()),
-            (OwnedData::I64(IntVec::Bools(_)), Entries::Bools(_))
-                | (OwnedData::I64(IntVec::I32(_)), Entries::Int32(_))
-                | (OwnedData::I64(IntVec::I64(_)), Entries::Int64(_))
-                | (OwnedData::F64(FloatVec::F32(_)), Entries::Float(_))
-                | (OwnedData::F64(FloatVec::F64(_)), Entries::Double(_))
-                | (OwnedData::Utf8 { .. }, Entries::Bytes(..))
-        );
-        if !same || self.column != column {
-            return false;
-        }
-        self.nulls.clear();
-        self.data.clear();
-        true
-    }
-
-    /// No rows yet of its column, kind and width, a dictionary's as [`Self::empty_resolved`]
-    /// has them, with room for `rows` rows and, a string column, `strings` bytes.
-    fn empty_with(&self, rows: usize, strings: usize) -> Result<Self, String> {
-        let data = match &self.data {
-            OwnedData::I64(values) => OwnedData::I64(values.with_capacity(rows)),
-            OwnedData::F64(values) => OwnedData::F64(values.with_capacity(rows)),
-            OwnedData::Utf8 { .. } => {
-                // Its last offset is its largest: if that fits, every one does.
-                u32::try_from(strings).map_err(|_| "a batch of text past 4 GiB")?;
-                OwnedData::empty_utf8(rows, strings)
-            }
-            OwnedData::DictId { .. } => {
-                return Self::empty_resolved(&self.view(), 0).empty_with(rows, strings)
-            }
-        };
-        Ok(Self {
-            column: self.column,
-            nulls: Vec::with_capacity(rows),
-            data,
-        })
-    }
-
-    /// Bytes its buffers take on the heap, and its dictionary's entries, whoever else shares
-    /// them, if `new` says they are not counted yet.
-    fn heap_bytes(&self, new: &mut impl FnMut(&DictionaryValues) -> bool) -> usize {
-        let data = match &self.data {
-            OwnedData::I64(values) => values.heap_bytes(),
-            OwnedData::F64(values) => values.heap_bytes(),
-            OwnedData::DictId { ids, dict } => {
-                let entries = match new(dict) {
-                    true => dict.entries.byte_len() + DICTIONARY_BYTES,
-                    false => 0,
-                };
-                ids.capacity() * size_of::<u32>() + entries
-            }
-            OwnedData::Utf8 { offsets, bytes } => {
-                offsets.capacity() * size_of::<u32>() + bytes.capacity()
-            }
-        };
-        self.nulls.capacity() + data
-    }
-
-    /// The most a plain copy of its first `rows` rows takes, as a sort or a join makes one:
-    /// eight bytes a value and one a null; a string's offset and its bytes, a dictionary
-    /// string's entry included.
-    fn plain_bytes(&self, rows: usize) -> usize {
-        match self.text_bytes() {
-            None => rows * (size_of::<i64>() + 1),
-            Some(text) => rows * (size_of::<u32>() + 1) + size_of::<u32>() + text,
-        }
-    }
-
-    /// The bytes of its rows' strings, a dictionary's as often as its rows have them; `None` if
-    /// it holds numbers.
-    fn text_bytes(&self) -> Option<usize> {
-        match &self.data {
-            OwnedData::I64(_) | OwnedData::F64(_) => None,
-            OwnedData::Utf8 { bytes, .. } => Some(bytes.len()),
-            OwnedData::DictId { ids, dict } => {
-                let entries = dict.as_entries();
-                let Entries::Bytes(..) = entries else {
-                    return None;
-                };
-                let present = ids
-                    .iter()
-                    .zip(&self.nulls)
-                    .filter(|(_, &present)| present != 0);
-                let text = present.filter_map(|(&id, _)| entries.bytes(id as usize));
-                Some(text.map(<[u8]>::len).sum())
-            }
-        }
-    }
-
-    /// Append `from`'s rows, whole, a dictionary's as its entries' values: a null row's is zero,
-    /// or empty. Numbers of two widths are held at 64 bits.
-    fn append(&mut self, from: &Self) -> Result<(), String> {
-        if self.column != from.column {
-            return Err("append of another column".to_string());
-        }
-        let present = &from.nulls;
-        match (&mut self.data, &from.data) {
-            (OwnedData::I64(values), OwnedData::I64(from)) => values.append(from.view()),
-            (OwnedData::F64(values), OwnedData::F64(from)) => values.append(from.view()),
-            (OwnedData::I64(values), OwnedData::DictId { ids, dict }) => {
-                append_ints(values, ids, present, dict.as_entries())?
-            }
-            (OwnedData::F64(values), OwnedData::DictId { ids, dict }) => {
-                append_floats(values, ids, present, dict.as_entries())?
-            }
-            (
-                OwnedData::Utf8 { offsets, bytes },
-                OwnedData::Utf8 {
-                    offsets: from,
-                    bytes: text,
-                },
-            ) => {
-                let base = bytes.len();
-                u32::try_from(base + text.len()).map_err(|_| "a batch of text past 4 GiB")?;
-                offsets.extend(from.iter().skip(1).map(|end| base as u32 + end));
-                bytes.extend_from_slice(text);
-            }
-            (OwnedData::Utf8 { offsets, bytes }, OwnedData::DictId { ids, dict }) => {
-                append_strings(offsets, bytes, ids, present, dict.as_entries())?
-            }
-            _ => return Err("append of a column of another kind".to_string()),
-        }
-        self.nulls.extend_from_slice(present);
-        Ok(())
-    }
-
-    /// Give back the room its rows do not fill.
-    fn shrink(&mut self) {
-        self.nulls.shrink_to_fit();
-        match &mut self.data {
-            OwnedData::I64(values) => values.shrink(),
-            OwnedData::F64(values) => values.shrink(),
-            OwnedData::DictId { ids, .. } => ids.shrink_to_fit(),
-            OwnedData::Utf8 { offsets, bytes } => {
-                offsets.shrink_to_fit();
-                bytes.shrink_to_fit();
-            }
-        }
-    }
-
-    /// Emptied for `col`'s rows, its room kept, if it holds `col`'s column at its kind and
-    /// width; false if not. A dictionary column takes `col`'s dictionary, which the ids it
-    /// gains index.
-    fn clear_for(&mut self, col: &WcolColumn<'_>) -> bool {
-        if self.column != col.column() {
-            return false;
-        }
-        self.nulls.clear();
-        match (&mut self.data, *col) {
-            (OwnedData::I64(values), WcolColumn::I64 { values: from, .. }) => {
-                values.clear_for(from)
-            }
-            (OwnedData::F64(values), WcolColumn::F64 { values: from, .. }) => {
-                values.clear_for(from)
-            }
-            (OwnedData::DictId { ids, dict }, WcolColumn::DictId { dictionary, .. }) => {
-                ids.clear();
-                *dict = dictionary.keep();
-                true
-            }
-            (data @ OwnedData::Utf8 { .. }, WcolColumn::Utf8 { .. }) => {
-                data.clear();
-                true
-            }
-            _ => false,
-        }
-    }
-}
-
-/// What a dictionary holds on the heap besides its entries: its shared vectors' headers.
-const DICTIONARY_BYTES: usize = 128;
+pub use column::{OwnedColumn, OwnedData};
 
 /// The most a column's vectors take for its first row, besides a string's bytes: a vector's
 /// least room is 4 values, or 8 of a byte (`RawVec`'s `MIN_NON_ZERO_CAP`), so 32 bytes of
@@ -341,7 +38,7 @@ impl OwnedWcolBatch {
 
     /// An empty batch with room for exactly `columns` columns, as a decoder that knows how
     /// many it reads makes one.
-    pub fn with_columns(columns: usize) -> Self {
+    pub(crate) fn with_columns(columns: usize) -> Self {
         Self {
             columns: Vec::with_capacity(columns),
             ..Self::default()
@@ -387,7 +84,7 @@ impl OwnedWcolBatch {
     }
 
     /// Rewrite each dictionary-id column in place: `remap(column, ids, nulls, dictionary)`.
-    pub fn remap_dict_ids<E>(
+    pub(crate) fn remap_dict_ids<E>(
         &mut self,
         mut remap: impl FnMut(u32, &mut [u32], &[u8], &mut DictionaryValues) -> Result<(), E>,
     ) -> Result<(), E> {
@@ -401,7 +98,7 @@ impl OwnedWcolBatch {
 
     /// Each column, and a dictionary column's dictionary, numbered as `to` numbers it: a
     /// column it does not number is an error.
-    pub fn renumber(&mut self, to: impl Fn(u32) -> Option<u32>) -> Result<(), String> {
+    pub fn renumber(&mut self, to: impl Fn(u32) -> Option<u32>) -> WcolResult<()> {
         for col in &mut self.columns {
             let column = col.column;
             col.column = to(column).ok_or_else(|| format!("no number for column {column}"))?;
@@ -472,7 +169,7 @@ impl OwnedWcolBatch {
     }
 
     /// Replace the dictionary columns `columns` with their plain values.
-    pub fn expand_dicts(&mut self, columns: &[u32]) -> Result<(), String> {
+    pub fn expand_dicts(&mut self, columns: &[u32]) -> WcolResult<()> {
         for col in &mut self.columns {
             let OwnedData::DictId { ids, .. } = &col.data else {
                 continue;
@@ -488,16 +185,16 @@ impl OwnedWcolBatch {
 
     /// `other`'s columns after this batch's: the same rows, side by side, neither masked.
     /// `other` holds no dictionary ids, so its columns need none of this batch's scope.
-    pub fn append_columns(&mut self, other: Self) -> Result<(), String> {
+    pub fn append_columns(&mut self, other: Self) -> WcolResult<()> {
         if other.row_count != self.row_count {
-            return Err("appended columns of another row count".to_string());
+            return Err("appended columns of another row count".into());
         }
         if self.selection.is_some() || other.selection.is_some() {
-            return Err("appended columns of a masked batch".to_string());
+            return Err("appended columns of a masked batch".into());
         }
         let dictionary = |col: &OwnedColumn| matches!(col.data, OwnedData::DictId { .. });
         if other.columns.iter().any(dictionary) {
-            return Err("appended columns of dictionary ids".to_string());
+            return Err("appended columns of dictionary ids".into());
         }
         self.columns.extend(other.columns);
         Ok(())
@@ -505,9 +202,9 @@ impl OwnedWcolBatch {
 
     /// One more row, NULL in every column: a value of zero (an empty string, id 0), not
     /// present. An empty `nulls` means every row is present, so it is filled out first.
-    pub fn push_null_row(&mut self) -> Result<(), String> {
+    pub fn push_null_row(&mut self) -> WcolResult<()> {
         if self.selection.is_some() {
-            return Err("a NULL row pushed to a masked batch".to_string());
+            return Err("a NULL row pushed to a masked batch".into());
         }
         let rows = self.row_count;
         for col in &mut self.columns {
@@ -551,7 +248,7 @@ impl OwnedWcolBatch {
     /// The rows of `view` that `selected` selects, mask words of its rows, or all of them
     /// without, copied into a batch with no mask. Shared dictionaries are shared, lent ones
     /// copied.
-    pub fn from_view(view: &WcolBatch<'_>, selected: Option<&[u32]>) -> Result<Self, String> {
+    pub fn from_view(view: &WcolBatch<'_>, selected: Option<&[u32]>) -> WcolResult<Self> {
         let mut out = Self::empty();
         let Some(words) = selected else {
             out.dict_scope = view.dict_scope;
@@ -582,8 +279,7 @@ impl OwnedWcolBatch {
                     data,
                 });
             }
-            out.set_row_count(view.row_count)
-                .map_err(|e| e.to_string())?;
+            out.set_row_count(view.row_count)?;
             return Ok(out);
         };
         let mut rows = Vec::with_capacity(crate::mask::count(words) as usize);
@@ -600,20 +296,20 @@ impl OwnedWcolBatch {
     /// them. Its scope and dictionaries become `src`'s. A column keeps its room where it holds
     /// `src`'s column at the same place, kind and width, so a batch refilled again and again,
     /// as top-k refills an evicted row's, allocates only as its columns grow.
-    pub fn refill_from(&mut self, src: &WcolBatch<'_>, rows: &[usize]) -> Result<(), String> {
+    pub fn refill_from(&mut self, src: &WcolBatch<'_>, rows: &[usize]) -> WcolResult<()> {
         self.refill(src, rows, Ids::Kept)
     }
 
     /// This batch's rows become rows `rows` of `src` as [`Self::refill_from`] makes them, but
     /// each dictionary column's rows as its entries' values: the batch holds no dictionary,
     /// so it keeps none alive, and it may refill from one lent only for the step.
-    pub fn refill_resolved(&mut self, src: &WcolBatch<'_>, rows: &[usize]) -> Result<(), String> {
+    pub fn refill_resolved(&mut self, src: &WcolBatch<'_>, rows: &[usize]) -> WcolResult<()> {
         self.refill(src, rows, Ids::Resolved)
     }
 
-    fn refill(&mut self, src: &WcolBatch<'_>, rows: &[usize], ids: Ids) -> Result<(), String> {
+    fn refill(&mut self, src: &WcolBatch<'_>, rows: &[usize], ids: Ids) -> WcolResult<()> {
         if rows.iter().any(|&row| row >= src.row_count) {
-            return Err("gather row out of range".to_string());
+            return Err("gather row out of range".into());
         }
         self.row_count = 0;
         self.selection = None;
@@ -644,7 +340,7 @@ impl OwnedWcolBatch {
 
     /// The rows of `batches`, in order, in one batch: each column's room is reserved once for
     /// all of them. Every batch has the first's columns, and no mask.
-    pub fn concat(batches: &[&OwnedWcolBatch]) -> Result<Self, String> {
+    pub fn concat(batches: &[&OwnedWcolBatch]) -> WcolResult<Self> {
         let Some(first) = batches.first() else {
             return Ok(Self::empty());
         };
@@ -662,15 +358,15 @@ impl OwnedWcolBatch {
 
     /// No rows yet of its columns, dictionaries' as plain ones, with room for `rows` whose
     /// strings are as long as its own on average.
-    pub fn with_room(&self, rows: usize) -> Result<Self, String> {
+    pub fn with_room(&self, rows: usize) -> WcolResult<Self> {
         let text = |at: usize| {
             let text = self.columns[at].text_bytes().unwrap_or(0);
-            text.saturating_mul(rows) / self.row_count.max(1)
+            text.saturating_mul(rows as u64) / self.row_count.max(1) as u64
         };
         self.empty_with(rows, text)
     }
 
-    fn empty_with(&self, rows: usize, text: impl Fn(usize) -> usize) -> Result<Self, String> {
+    fn empty_with(&self, rows: usize, text: impl Fn(usize) -> u64) -> WcolResult<Self> {
         let columns = self.columns.iter().enumerate();
         Ok(Self {
             dict_scope: self.dict_scope,
@@ -683,12 +379,12 @@ impl OwnedWcolBatch {
 
     /// Append `from`'s rows, whole columns at a time, to a batch of the same columns that holds
     /// no dictionary: theirs arrive as their entries' values.
-    pub fn append(&mut self, from: &Self) -> Result<(), String> {
+    pub fn append(&mut self, from: &Self) -> WcolResult<()> {
         if self.selection.is_some() || from.selection.is_some() {
-            return Err("append of a masked batch".to_string());
+            return Err("append of a masked batch".into());
         }
         if self.columns.len() != from.columns.len() {
-            return Err("append of other columns".to_string());
+            return Err("append of other columns".into());
         }
         for (column, from) in self.columns.iter_mut().zip(&from.columns) {
             column.append(from)?;
@@ -762,22 +458,29 @@ impl OwnedWcolBatch {
     /// without): each string column's values, and each byte dictionary column's entries. What
     /// a copy of them ([`Self::from_view`]) holds past their offsets, ids and nulls, or holds
     /// once a row stream sends their ids as plain values ([`Self::expand_dicts`]). Computed
-    /// before the copy, so its room can be asked for first.
+    /// before the copy, so its room can be asked for first. Summed as a `u64`: rows may share
+    /// a dictionary entry, so where `usize` is 32 bits their sum may pass it, and is then the
+    /// most a `usize` holds, more than any room, not a sum that wrapped to less.
     pub fn text_bytes(view: &WcolBatch<'_>, selected: Option<&[u32]>) -> usize {
         let rows = view.row_count;
-        let text = |col: &WcolColumn<'_>| -> usize {
+        let text = |col: &WcolColumn<'_>| -> u64 {
             match selected {
-                None => (0..rows).map(|row| col.text(row).len()).sum(),
+                None => (0..rows).map(|row| col.text(row).len() as u64).sum(),
                 Some(words) => {
                     let mut sum = 0;
                     for_each_set(words, |row| {
-                        sum += if row < rows { col.text(row).len() } else { 0 }
+                        sum += if row < rows {
+                            col.text(row).len() as u64
+                        } else {
+                            0
+                        }
                     });
                     sum
                 }
             }
         };
-        view.columns
+        let text: u64 = view
+            .columns
             .iter()
             .filter(|col| match col {
                 WcolColumn::Utf8 { .. } => true,
@@ -787,7 +490,8 @@ impl OwnedWcolBatch {
                 WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => false,
             })
             .map(text)
-            .sum()
+            .sum();
+        usize::try_from(text).unwrap_or(usize::MAX)
     }
 
     /// What holding it takes until its rows are gathered into plain columns with other batches',
@@ -818,10 +522,10 @@ impl OwnedWcolBatch {
     /// Append rows `rows` of `view`, all in range, column by column: each column's room is
     /// reserved once, for every row it gains. Columns pair by place, as a view may hold one
     /// column twice.
-    fn gather(&mut self, view: &WcolBatch<'_>, rows: &[usize]) -> Result<(), String> {
+    fn gather(&mut self, view: &WcolBatch<'_>, rows: &[usize]) -> WcolResult<()> {
         let ids = self.columns.iter().map(|col| col.column);
         if !ids.eq(view.columns.iter().map(WcolColumn::column)) {
-            return Err("gather of other columns".to_string());
+            return Err("gather of other columns".into());
         }
         for (dest, col) in self.columns.iter_mut().zip(view.columns) {
             match (&mut dest.data, *col) {
@@ -853,24 +557,24 @@ impl OwnedWcolBatch {
                     },
                 ) => {
                     let span = |row| utf8_span(from, lengths, data, row);
-                    let len: usize = rows.iter().map(|&row| span(row).len()).sum();
+                    let len: u64 = rows.iter().map(|&row| span(row).len() as u64).sum();
                     // The last offset is the largest: if it fits, every one does.
-                    u32::try_from(bytes.len() + len).map_err(|_| "utf8 gather overflow")?;
+                    text_end(bytes.len() as u64 + len, "utf8 gather overflow")?;
                     // Exact: a refilled row's room is what its string needs, as a top-k counts
                     // it, not a doubling.
-                    bytes.reserve_exact(len);
+                    bytes.reserve_exact(len as usize);
                     offsets.reserve(rows.len());
                     for &row in rows {
                         bytes.extend_from_slice(span(row));
                         offsets.push(bytes.len() as u32);
                     }
                 }
-                _ => return Err("gather column type mismatch".to_string()),
+                _ => return Err("gather column type mismatch".into()),
             }
             gather(&mut dest.nulls, col.nulls(), rows);
         }
         let next = self.row_count + rows.len();
-        self.set_row_count(next).map_err(|e| e.to_string())
+        self.set_row_count(next)
     }
 
     /// Build a batch view whose column slices borrow `self`, its columns in `out`, which is
@@ -894,7 +598,7 @@ fn gather_resolved(
     present: &[u8],
     entries: Entries<'_>,
     rows: &[usize],
-) -> Result<(), String> {
+) -> WcolResult<()> {
     let missing = |row: usize| format!("dictionary id {} out of range", ids[row]);
     let int = |row: usize| match present[row] {
         0 => Ok(0),
@@ -928,567 +632,22 @@ fn gather_resolved(
                 0 => Ok(&[][..]),
                 _ => entries.bytes(ids[row] as usize).ok_or_else(|| missing(row)),
             };
-            let mut len = 0usize;
+            let mut len = 0u64;
             for &row in rows {
-                len += span(row)?.len();
+                len += span(row)?.len() as u64;
             }
-            u32::try_from(bytes.len() + len).map_err(|_| "utf8 gather overflow")?;
-            bytes.reserve_exact(len);
+            text_end(bytes.len() as u64 + len, "utf8 gather overflow")?;
+            bytes.reserve_exact(len as usize);
             offsets.reserve(rows.len());
             for &row in rows {
                 bytes.extend_from_slice(span(row)?);
                 offsets.push(bytes.len() as u32);
             }
         }
-        _ => return Err("gather column type mismatch".to_string()),
-    }
-    Ok(())
-}
-
-/// Append each row's entry of a dictionary of integers.
-fn append_ints(
-    to: &mut IntVec,
-    ids: &[u32],
-    nulls: &[u8],
-    entries: Entries<'_>,
-) -> Result<(), String> {
-    match (&mut *to, entries) {
-        (IntVec::Bools(to), Entries::Bools(e)) => append_ids(to, ids, nulls, e, |[b]| b),
-        (IntVec::I32(to), Entries::Int32(e)) => append_ids(to, ids, nulls, e, i32::from_le_bytes),
-        (IntVec::I64(to), Entries::Int64(e)) => append_ids(to, ids, nulls, e, i64::from_le_bytes),
-        (IntVec::I64(to), Entries::Int32(e)) => {
-            append_ids(to, ids, nulls, e, |b| i32::from_le_bytes(b).into())
-        }
-        (IntVec::I64(to), Entries::Bools(e)) => append_ids(to, ids, nulls, e, |[b]| b.into()),
-        (_, Entries::Bools(_) | Entries::Int32(_) | Entries::Int64(_)) => {
-            to.widen();
-            append_ints(to, ids, nulls, entries)
-        }
-        _ => Err("append of a column of another kind".to_string()),
-    }
-}
-
-/// Append each row's entry of a dictionary of floats.
-fn append_floats(
-    to: &mut FloatVec,
-    ids: &[u32],
-    nulls: &[u8],
-    entries: Entries<'_>,
-) -> Result<(), String> {
-    match (&mut *to, entries) {
-        (FloatVec::F32(to), Entries::Float(e)) => append_ids(to, ids, nulls, e, f32::from_le_bytes),
-        (FloatVec::F64(to), Entries::Double(e)) => {
-            append_ids(to, ids, nulls, e, f64::from_le_bytes)
-        }
-        (FloatVec::F64(to), Entries::Float(e)) => {
-            append_ids(to, ids, nulls, e, |b| f32::from_le_bytes(b).into())
-        }
-        (FloatVec::F32(_), Entries::Double(_)) => {
-            to.widen();
-            append_floats(to, ids, nulls, entries)
-        }
-        _ => Err("append of a column of another kind".to_string()),
-    }
-}
-
-/// Append each row's string of a dictionary, and its end; a null row's is empty.
-fn append_strings(
-    offsets: &mut Vec<u32>,
-    bytes: &mut Vec<u8>,
-    ids: &[u32],
-    nulls: &[u8],
-    entries: Entries<'_>,
-) -> Result<(), String> {
-    let Entries::Bytes(..) = entries else {
-        return Err("append of a column of another kind".to_string());
-    };
-    offsets.reserve(ids.len());
-    for (&id, &present) in ids.iter().zip(nulls) {
-        if present != 0 {
-            let entry = entries.bytes(id as usize);
-            bytes.extend_from_slice(
-                entry.ok_or_else(|| format!("dictionary id {id} out of range"))?,
-            );
-        }
-        offsets.push(bytes.len() as u32);
-    }
-    // The last offset is the largest: if it fits, every one does.
-    u32::try_from(bytes.len()).map_err(|_| "a batch of text past 4 GiB")?;
-    Ok(())
-}
-
-/// Append each row's entry of `entries`, `N` little-endian bytes each that `read` reads; a
-/// null row's is the default.
-fn append_ids<const N: usize, T: Default>(
-    to: &mut Vec<T>,
-    ids: &[u32],
-    nulls: &[u8],
-    entries: &[u8],
-    read: impl Fn([u8; N]) -> T,
-) -> Result<(), String> {
-    let entries = entries.as_chunks::<N>().0;
-    // Most batches have no NULL and every id in range, which one look at the whole batch tells:
-    // then no row is checked by itself.
-    let greatest = ids.iter().fold(0, |greatest, &id| id.max(greatest));
-    if (greatest as usize) < entries.len() && nulls.len() == ids.len() && !holds_null(nulls) {
-        to.extend(ids.iter().map(|&id| read(entries[id as usize])));
-        return Ok(());
-    }
-    to.reserve(ids.len());
-    for (&id, &present) in ids.iter().zip(nulls) {
-        if present == 0 {
-            to.push(T::default());
-            continue;
-        }
-        let entry = entries.get(id as usize).ok_or_else(|| {
-            format!(
-                "dictionary id {id} out of range ({} entries)",
-                entries.len()
-            )
-        })?;
-        to.push(read(*entry));
+        _ => return Err("gather column type mismatch".into()),
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{DictEntries, Entry, FloatValues, IntValues};
-    use std::sync::Arc;
-
-    /// A column of a row stream is a dictionary's ids in one frame and plain values in the next,
-    /// of another width: both join one batch, whichever comes first.
-    #[test]
-    fn a_dictionarys_rows_and_plain_ones_append_to_one_batch() {
-        let nulls = || vec![1, 0, 1];
-        let entries = [5i32, -6].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let dict = DictionaryValues {
-            scope: 0,
-            column: 7,
-            entries: DictEntries::Int32(Arc::new(entries)),
-        };
-        let mut ids = OwnedWcolBatch::empty();
-        ids.push_dict_id_column(7, vec![1, 9, 0], nulls(), dict);
-        ids.set_row_count(3).unwrap();
-        let mut plain = OwnedWcolBatch::empty();
-        plain.push_i64_column(7, vec![1 << 40, 0, 3], nulls());
-        plain.set_row_count(3).unwrap();
-        let values = |batches: [&OwnedWcolBatch; 2]| {
-            let mut all = batches[0].with_room(1).unwrap();
-            for batch in batches {
-                all.append(batch).unwrap();
-            }
-            assert_eq!(all.row_count(), 6);
-            let column = all.into_columns().remove(0);
-            match column.data {
-                OwnedData::I64(values) => (values, column.nulls),
-                _ => panic!("an integer column"),
-            }
-        };
-        let present = [nulls(), nulls()].concat();
-        let (small, large) = ([-6, 0, 5], [1 << 40, 0, 3]);
-        let wide = |rows: [[i64; 3]; 2]| (IntVec::I64(rows.concat()), present.clone());
-        assert_eq!(values([&ids, &plain]), wide([small, large]));
-        assert_eq!(values([&plain, &ids]), wide([large, small]));
-        // One width stays as it is.
-        let narrow = IntVec::I32(vec![-6, 0, 5, -6, 0, 5]);
-        assert_eq!(values([&ids, &ids]), (narrow, present.clone()));
-    }
-
-    /// A view that holds one column twice, as `SELECT a AS x, a AS y` does, gives both.
-    #[test]
-    fn a_column_held_twice_is_copied_twice() {
-        let column = WcolColumn::I64 {
-            column: 3,
-            values: crate::IntValues::I32(&[5, 6, 7]),
-            nulls: &[1, 0, 1],
-        };
-        let view = WcolBatch {
-            row_count: 3,
-            dict_scope: 0,
-            columns: &[column, column],
-        };
-        let mut views = Vec::new();
-        let rows = OwnedWcolBatch::from_view(&view, Some(&[0b110])).unwrap();
-        let rows = OwnedWcolBatch::concat(&[&rows, &rows]).unwrap();
-        for column in rows.view_with(&mut views).columns {
-            let WcolColumn::I64 { values, nulls, .. } = *column else {
-                panic!("an integer column")
-            };
-            assert_eq!(nulls, [0, 1, 0, 1]);
-            assert_eq!((values.get(1), values.get(3)), (7, 7));
-        }
-        assert_eq!(views.len(), 2);
-    }
-
-    /// Rows copied from a view, all of them or the selected ones, keep their width, and a
-    /// numeric dictionary expands at its entries' width: an owned batch widens a column only to
-    /// hold rows of two widths.
-    #[test]
-    fn copies_and_expansions_keep_the_physical_width() {
-        use crate::{DictEntries, FloatValues, IntValues};
-        let int32 = [5i32, -6, 7];
-        let float32 = [0.5f32, -1.0, 2.25];
-        let bools = [1u8, 0, 1];
-        let nulls = [1u8, 1, 0];
-        let columns = [
-            WcolColumn::I64 {
-                column: 0,
-                values: IntValues::I32(&int32),
-                nulls: &nulls,
-            },
-            WcolColumn::F64 {
-                column: 1,
-                values: FloatValues::F32(&float32),
-                nulls: &nulls,
-            },
-            WcolColumn::I64 {
-                column: 2,
-                values: IntValues::Bools(&bools),
-                nulls: &nulls,
-            },
-        ];
-        let view = WcolBatch {
-            row_count: 3,
-            dict_scope: 0,
-            columns: &columns,
-        };
-        for (selected, rows) in [(None, 0..3), (Some(&[0b110][..]), 1..3)] {
-            let out = OwnedWcolBatch::from_view(&view, selected).unwrap();
-            let mut buf = Vec::new();
-            let got = out.view_with(&mut buf);
-            let want = columns.map(|column| match column {
-                WcolColumn::I64 { column, values, .. } => WcolColumn::I64 {
-                    column,
-                    values: values.slice(rows.clone()),
-                    nulls: &nulls[rows.clone()],
-                },
-                WcolColumn::F64 { column, values, .. } => WcolColumn::F64 {
-                    column,
-                    values: values.slice(rows.clone()),
-                    nulls: &nulls[rows.clone()],
-                },
-                other => other,
-            });
-            assert_eq!(got.columns, want);
-        }
-
-        let entries: Vec<u8> = [10i32, -20].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let mut batch = OwnedWcolBatch::empty();
-        let dict = DictionaryValues {
-            scope: 0,
-            column: 4,
-            entries: DictEntries::Int32(Arc::new(entries)),
-        };
-        batch.push_dict_id_column(4, vec![1, 0, 1], nulls.to_vec(), dict);
-        batch.set_row_count(3).unwrap();
-        batch.expand_dicts(&[4]).unwrap();
-        let mut buf = Vec::new();
-        let WcolColumn::I64 { values, .. } = batch.view_with(&mut buf).columns[0] else {
-            panic!("an expanded integer column");
-        };
-        assert_eq!(values, IntValues::I32(&[-20, 10, 0]));
-    }
-
-    /// A view's rows that mask words select are copied in order, text with its offsets, and a
-    /// shared dictionary is shared, not copied.
-    #[test]
-    fn from_view_copies_the_rows_its_words_select() {
-        let mut batch = OwnedWcolBatch::empty();
-        batch.push_i64_column(0, vec![10, 11, 12, 13], vec![1, 1, 0, 1]);
-        let dictionary = DictionaryValues {
-            scope: 2,
-            column: 1,
-            entries: DictEntries::byte_arrays(&[b"a", b"b"]),
-        };
-        batch.push_dict_id_column(1, vec![0, 1, 1, 0], vec![1; 4], dictionary);
-        batch.push_utf8_column(
-            2,
-            vec![0, 1, 3, 6, 10],
-            b"abbcccdddd".to_vec(),
-            vec![1, 0, 1, 1],
-        );
-        batch.set_row_count(4).unwrap();
-        let mut columns = Vec::new();
-        let view = batch.view_with(&mut columns);
-        let out = OwnedWcolBatch::from_view(&view, Some(&[0b1010])).unwrap();
-        let mut out_columns = Vec::new();
-        let out_view = out.view_with(&mut out_columns);
-        assert_eq!(out_view.row_count, 2);
-        let WcolColumn::I64 { values, .. } = out_view.columns[0] else {
-            panic!("{:?}", out_view.columns[0]);
-        };
-        assert_eq!(values, crate::IntValues::I64(&[11, 13]));
-        let WcolColumn::Utf8 {
-            offsets,
-            lengths: None,
-            bytes,
-            nulls,
-            ..
-        } = out_view.columns[2]
-        else {
-            panic!("{:?}", out_view.columns[2]);
-        };
-        assert_eq!(
-            (offsets, bytes, nulls),
-            (&[0, 2, 6][..], &b"bbdddd"[..], &[0, 1][..])
-        );
-        let (
-            WcolColumn::DictId {
-                dictionary: kept, ..
-            },
-            WcolColumn::DictId { dictionary, .. },
-        ) = (out_view.columns[1], view.columns[1])
-        else {
-            panic!("dictionary columns");
-        };
-        let bytes = |dictionary: DictRef<'_>| match dictionary {
-            DictRef::Shared(values) => match &values.entries {
-                DictEntries::Bytes { bytes, .. } => Arc::as_ptr(bytes),
-                _ => panic!("byte entries"),
-            },
-            DictRef::Lent { .. } => panic!("an owned batch shares its dictionaries"),
-        };
-        assert_eq!(bytes(kept), bytes(dictionary));
-    }
-
-    /// The text of a view's selected rows, counted before they are copied, is what their copy
-    /// holds of strings, exactly, lent from a page or packed, and what expanding its dictionary
-    /// ids to plain values adds.
-    #[test]
-    fn a_copy_holds_exactly_the_text_counted_before_it() {
-        let page = b"https://example.com/onetwothree";
-        let (starts, lengths) = ([0u32, 8, 20, 0], [8u32, 12, 11, 0]);
-        let nulls = [1u8, 1, 1, 0];
-        let dictionary = DictionaryValues {
-            scope: 0,
-            column: 1,
-            entries: DictEntries::byte_arrays(&[&b"short"[..], &b"a longer entry"[..]]),
-        };
-        // A NULL row's id indexes nothing.
-        let ids = [1u32, 0, 1, 7];
-        let columns = [
-            WcolColumn::Utf8 {
-                column: 0,
-                offsets: &starts,
-                lengths: Some(&lengths),
-                bytes: page,
-                nulls: &nulls,
-            },
-            WcolColumn::DictId {
-                column: 1,
-                ids: &ids,
-                nulls: &nulls,
-                dictionary: DictRef::Shared(&dictionary),
-            },
-        ];
-        let view = WcolBatch {
-            row_count: 4,
-            dict_scope: 0,
-            columns: &columns,
-        };
-        let strings = |batch: &OwnedWcolBatch, at: usize| match &batch.columns[at].data {
-            OwnedData::Utf8 { bytes, .. } => (bytes.len(), bytes.capacity()),
-            _ => panic!("a string column"),
-        };
-        for (selected, text, entries) in [(None, 31, 33), (Some(&[0b0110][..]), 23, 19)] {
-            assert_eq!(OwnedWcolBatch::text_bytes(&view, selected), text + entries);
-            let mut copy = OwnedWcolBatch::from_view(&view, selected).unwrap();
-            assert_eq!(strings(&copy, 0), (text, text));
-            copy.expand_dicts(&[1]).unwrap();
-            assert_eq!(strings(&copy, 1), (entries, entries));
-        }
-    }
-
-    /// A refilled batch holds only its new rows, under their dictionary and scope. A column of
-    /// the same kind and width keeps its room; one whose kind changed is built again.
-    #[test]
-    fn a_refill_keeps_each_column_s_room_and_takes_the_new_dictionary() {
-        let source = |scope: u32, words: &[&[u8]], text: bool| {
-            let mut batch = OwnedWcolBatch::empty();
-            batch.set_scope(scope);
-            batch.push_i64_column(0, vec![10 + i64::from(scope), 20], vec![1, 0]);
-            let dictionary = DictionaryValues {
-                scope,
-                column: 1,
-                entries: DictEntries::byte_arrays(words),
-            };
-            batch.push_dict_id_column(1, vec![1, 0], vec![1, 1], dictionary);
-            match text {
-                true => batch.push_utf8_column(2, vec![0, 3, 5], b"abcde".to_vec(), vec![1, 1]),
-                false => batch.push_i64_column(2, vec![7, 8], vec![1, 1]),
-            }
-            batch.set_row_count(2).unwrap();
-            batch
-        };
-        let room = |batch: &OwnedWcolBatch| {
-            let mut columns = Vec::new();
-            let view = batch.view_with(&mut columns);
-            let WcolColumn::I64 { values, .. } = view.columns[0] else {
-                panic!("{:?}", view.columns[0]);
-            };
-            let crate::IntValues::I64(values) = values else {
-                panic!("{values:?}");
-            };
-            values.as_ptr()
-        };
-        let first = source(3, &[b"x", b"y"], true);
-        let mut batch = OwnedWcolBatch::empty();
-        batch
-            .refill_from(&first.view_with(&mut Vec::new()), &[0])
-            .unwrap();
-        let kept = room(&batch);
-
-        let second = source(4, &[b"p", b"q"], false);
-        batch
-            .refill_from(&second.view_with(&mut Vec::new()), &[1])
-            .unwrap();
-        assert_eq!(room(&batch), kept, "the same column keeps its room");
-        assert_eq!((batch.row_count(), batch.dict_scope()), (1, 4));
-        let mut columns = Vec::new();
-        let view = batch.view_with(&mut columns);
-        let WcolColumn::DictId {
-            ids, dictionary, ..
-        } = view.columns[1]
-        else {
-            panic!("{:?}", view.columns[1]);
-        };
-        assert_eq!(ids, &[0]);
-        assert_eq!(dictionary.as_entries().get(0), Some(Entry::Bytes(b"p")));
-        let WcolColumn::I64 { values, nulls, .. } = view.columns[2] else {
-            panic!("text became numbers: {:?}", view.columns[2]);
-        };
-        assert_eq!((values, nulls), (crate::IntValues::I64(&[8]), &[1][..]));
-        let WcolColumn::I64 { values, nulls, .. } = view.columns[0] else {
-            panic!("{:?}", view.columns[0]);
-        };
-        assert_eq!((values, nulls), (crate::IntValues::I64(&[20]), &[0][..]));
-    }
-
-    /// An INT32 column's rows are held at 32 bits where a page had a dictionary and at 64 where
-    /// it had none, and a FLOAT's likewise: together they are at 64, whichever comes first.
-    #[test]
-    fn rows_with_a_dictionary_and_without_concatenate_at_64_bits() {
-        let resolved = |entries: DictEntries| {
-            let dict = DictionaryValues {
-                scope: 1,
-                column: 0,
-                entries,
-            };
-            let mut ids = OwnedWcolBatch::empty();
-            ids.push_dict_id_column(0, vec![1, 9, 0], vec![1, 0, 1], dict);
-            ids.set_row_count(3).unwrap();
-            let mut rows = OwnedWcolBatch::empty();
-            rows.refill_resolved(&ids.view_with(&mut Vec::new()), &[0, 1, 2])
-                .unwrap();
-            rows
-        };
-        let plain = |push: &dyn Fn(&mut OwnedWcolBatch)| {
-            let mut rows = OwnedWcolBatch::empty();
-            push(&mut rows);
-            rows.set_row_count(2).unwrap();
-            rows
-        };
-        let both = |a: &OwnedWcolBatch, b: &OwnedWcolBatch| {
-            [[a, b], [b, a]].map(|rows| OwnedWcolBatch::concat(&rows).unwrap())
-        };
-        let nulls: [&[u8]; 2] = [&[1, 0, 1, 1, 0], &[1, 0, 1, 0, 1]];
-
-        let int32 = [7i32, -5].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let ints = both(
-            &resolved(DictEntries::Int32(Arc::new(int32))),
-            &plain(&|rows| rows.push_i64_column(0, vec![1 << 40, 0], vec![1, 0])),
-        );
-        let want = [[-5, 0, 7, 1 << 40, 0], [1 << 40, 0, -5, 0, 7]];
-        for ((rows, want), nulls) in ints.iter().zip(&want).zip(nulls) {
-            let want = WcolColumn::I64 {
-                column: 0,
-                values: IntValues::I64(want),
-                nulls,
-            };
-            assert_eq!(rows.view_with(&mut Vec::new()).columns, [want]);
-        }
-
-        let float = [2f32, 0.5].iter().flat_map(|v| v.to_le_bytes()).collect();
-        let floats = both(
-            &resolved(DictEntries::Float(Arc::new(float))),
-            &plain(&|rows| rows.push_f64_column(0, vec![0.1, 0.0], vec![1, 0])),
-        );
-        let want = [[0.5, 0.0, 2.0, 0.1, 0.0], [0.1, 0.0, 0.5, 0.0, 2.0]];
-        for ((rows, want), nulls) in floats.iter().zip(&want).zip(nulls) {
-            let want = WcolColumn::F64 {
-                column: 0,
-                values: FloatValues::F64(want),
-                nulls,
-            };
-            assert_eq!(rows.view_with(&mut Vec::new()).columns, [want]);
-        }
-    }
-
-    /// A resolved refill copies its row out of the row's dictionary, keeping none alive, and
-    /// adds at most the row's bound to the heap; such rows concatenate into one plain batch, in
-    /// the order given, its room exact.
-    #[test]
-    fn resolved_rows_keep_no_dictionary_and_concatenate_in_order() {
-        let dictionary = DictionaryValues {
-            scope: 1,
-            column: 1,
-            entries: DictEntries::byte_arrays(&[&b"short"[..], b"a longer string"]),
-        };
-        let mut source = OwnedWcolBatch::empty();
-        source.push_i64_column(0, vec![1, 2, 3], vec![1, 0, 1]);
-        source.push_dict_id_column(1, vec![1, 0, 1], vec![1, 1, 0], dictionary);
-        source.push_utf8_column(2, vec![0, 2, 2, 5], b"abcde".to_vec(), vec![1, 1, 1]);
-        source.set_row_count(3).unwrap();
-        let mut columns = Vec::new();
-        let view = source.view_with(&mut columns);
-        let rows: Vec<OwnedWcolBatch> = [2, 0, 1]
-            .into_iter()
-            .map(|row| {
-                let mut kept = OwnedWcolBatch::empty();
-                let before = kept.heap_bytes();
-                kept.refill_resolved(&view, &[row]).unwrap();
-                let grew = kept.heap_bytes() - before;
-                assert!(
-                    grew <= OwnedWcolBatch::row_heap_bound(&view, row),
-                    "row {row}"
-                );
-                kept
-            })
-            .collect();
-        let all = OwnedWcolBatch::concat(&rows.iter().collect::<Vec<_>>()).unwrap();
-        // Refilled with a row that fits, a batch keeps each column's room.
-        let mut kept = OwnedWcolBatch::empty();
-        kept.refill_resolved(&view, &[0]).unwrap();
-        let room = kept.heap_bytes();
-        kept.refill_resolved(&view, &[1]).unwrap();
-        assert_eq!(kept.heap_bytes(), room);
-
-        let mut want = OwnedWcolBatch::empty();
-        want.push_i64_column(0, vec![3, 1, 2], vec![1, 1, 0]);
-        let strings = b"a longer stringshort".to_vec();
-        want.push_utf8_column(1, vec![0, 0, 15, 20], strings, vec![0, 1, 1]);
-        want.push_utf8_column(2, vec![0, 3, 5, 5], b"cdeab".to_vec(), vec![1, 1, 1]);
-        want.set_row_count(3).unwrap();
-        let (mut got_columns, mut want_columns) = (Vec::new(), Vec::new());
-        assert_eq!(
-            all.view_with(&mut got_columns).columns,
-            want.view_with(&mut want_columns).columns
-        );
-        let plain = |col: &OwnedColumn| col.plain_bytes(all.row_count());
-        let columns: usize = all.columns.iter().map(plain).sum();
-        assert_eq!(all.heap_bytes(), all.heap_bytes_besides_columns() + columns);
-        // Gathered, it holds the widest column's copy besides.
-        let widest = all.columns.iter().map(plain).max().unwrap();
-        assert_eq!(all.gather_bytes(|_| true), all.heap_bytes() + widest);
-        let mut rest = all.clone();
-        assert_eq!(rest.last_column(), want.last_column());
-        rest.drop_last_column();
-        let kept = rest.columns.len();
-        assert_eq!(
-            rest.view_with(&mut got_columns).columns,
-            &want.view_with(&mut want_columns).columns[..kept]
-        );
-    }
-}
+mod tests;

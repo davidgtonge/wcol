@@ -30,6 +30,8 @@ simdutf8 = { version = "0.1.5", optional = true }
 wcol-remote = { path = "../wcol-remote", optional = true }
 
 [dev-dependencies]
+# `open_plan`, by which tests read a file's footer plan.
+wcol-parquet = { path = "../wcol-parquet", default-features = false, features = ["test-support"] }
 # The scan-split example reads its combiner stats.
 wcol-aggregate = { path = "../wcol-aggregate" }
 serde = { version = "1", features = ["derive"] }
@@ -108,10 +110,6 @@ required-features = ["native"]
 [[test]]
 name = "hand_parser_clickbench"
 path = "tests/plan/hand_parser_clickbench.rs"
-required-features = ["native"]
-
-[[example]]
-name = "scan_sizes"
 required-features = ["native"]
 
 [[bin]]

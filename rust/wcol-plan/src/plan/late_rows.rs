@@ -12,23 +12,27 @@
 //! The second graph's root puts the column groups' rows back together in the first graph's
 //! order (`CoordinatorStep::RowsById`), then prints them or writes them as one Parquet file.
 
+use crate::plan::refusal::refused;
 use std::collections::BTreeSet;
 
 use crate::plan::column_types::{check_read, narrowest};
-use crate::plan::execution_graph::{build_row_graph, row_root_program, ExecutionPlan, TaskWork};
-use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
-use crate::plan::physical_plan::{PhysicalPlannerConfig, MAX_SCANS};
-use crate::plan::query_dispatch::{
-    lower_rows, node_programs, scan_graph, scans_whole, NodeProgram, PlannedQuery, Table,
+use crate::plan::execution_graph::{
+    build_row_graph, row_root_program, ExecutionPlan, TaskWork, WorkGroup,
 };
-use crate::plan::result::{export_columns_of, i64_column_values, row_result_columns};
+use crate::plan::logical::{Body, Limit, WcolLogicalPlan};
+use crate::plan::physical_plan::{PhysicalPlannerConfig, Sink, MAX_SCANS};
+use crate::plan::query_dispatch::{
+    lower_rows, node_programs, root_project, scan_graph, scans_whole, NodeProgram, PlannedQuery,
+    Table,
+};
+use crate::plan::result::{i64_column_values, row_file, row_result_columns};
 use crate::plan::table_files::TableFiles;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::program::row_id::{row_position, MAX_GROUP_ROWS, MAX_ROW_GROUPS};
-use wcol_exec::program::types::{SortKey, SortTarget};
+use wcol_exec::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_exec::program::NodeId;
-use wcol_exec::tasks::finalise::coordinator::{CoordinatorStep, ExportFormat};
+use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 use wcol_parquet::Plan;
 use wcol_predicate::{Literal, Predicate};
 
@@ -45,7 +49,7 @@ const SCAN_GROUP_BYTES: u64 = 32 << 20;
 
 /// A limited row query whose printed columns are worth reading late.
 #[derive(Debug, PartialEq)]
-struct LateQuery {
+pub(crate) struct LateQuery {
     table: String,
     predicates: Vec<Predicate>,
     keys: Vec<SortKey>,
@@ -120,16 +124,21 @@ fn worth_reading_late(
         .copied()
         .filter(|column| !query.narrow.contains(column))
         .collect();
-    let fits_ids = objects.iter().all(|(_, footer)| {
-        footer.chunks.iter().all(|chunk| {
-            chunk.row_group < MAX_ROW_GROUPS
-                && footer.row_groups[chunk.row_group as usize] < MAX_GROUP_ROWS
-        })
-    });
+    let fits_ids = fits_row_ids(objects.iter().map(|(_, footer)| *footer));
     if query.skip.saturating_add(query.fetch) > LATE_MAX_ROWS || wide.is_empty() || !fits_ids {
         return Ok(false);
     }
     Ok(!scans_whole(logical, table, batch_rows, config)?)
+}
+
+/// Whether every row of `footers`' files has a row id.
+pub(crate) fn fits_row_ids<'a>(mut footers: impl Iterator<Item = &'a Plan>) -> bool {
+    footers.all(|footer| {
+        footer.chunks.iter().all(|chunk| {
+            chunk.row_group < MAX_ROW_GROUPS
+                && footer.row_groups[chunk.row_group as usize] < MAX_GROUP_ROWS
+        })
+    })
 }
 
 /// Uncompressed bytes of `columns` in each row group of `footer` that `keep` accepts.
@@ -149,11 +158,12 @@ fn group_bytes<'a>(
     groups.into_values()
 }
 
-/// The late query of `logical` and the table it reads, among `objects`, or `None` when one pass
-/// reads it.
+/// The late query of `logical` and the table it reads, `objects`, the job's sources from
+/// `start` on, or `None` when one pass reads it.
 fn late_query<'a>(
     logical: &WcolLogicalPlan,
     objects: &[(&'a str, &'a Plan)],
+    start: usize,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Option<(LateQuery, Table<'a>)>> {
@@ -163,7 +173,7 @@ fn late_query<'a>(
     let Some(mut query) = limited_rows(logical, row_id) else {
         return Ok(None);
     };
-    let table = Table::new(&logical.table, files)?;
+    let table = Table::among(&logical.table, files, start)?;
     if !worth_reading_late(&query, logical, &table, batch_rows, config)? {
         return Ok(None);
     }
@@ -196,6 +206,20 @@ fn scan_plan(
 }
 
 impl LateQuery {
+    /// `columns` of `table` to read back for rows another graph picked: no pick of its own.
+    pub(crate) fn of_columns(table: &str, columns: Vec<u32>, row_id: u32) -> Self {
+        Self {
+            table: table.to_string(),
+            predicates: Vec::new(),
+            keys: Vec::new(),
+            skip: 0,
+            fetch: 0,
+            projection: columns,
+            narrow: Vec::new(),
+            row_id,
+        }
+    }
+
     /// The winners' row ids, in result order. Rows tied on the query's keys go by row id, their
     /// position in the table, so the same rows win at the cut whichever scan arrives first.
     fn pick(&self) -> WcolLogicalPlan {
@@ -207,8 +231,7 @@ impl LateQuery {
         );
         let by_position = SortKey {
             target: SortTarget::Column(self.row_id),
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         };
         // Without keys any rows do, and its scans end once they have enough.
         let position = (!self.keys.is_empty()).then_some(by_position);
@@ -236,14 +259,16 @@ impl LateQuery {
 }
 
 /// The first graph of a late row query: its winners' row ids, under one result column
-/// that names the row-id column. `None` when the query reads its rows in one pass.
+/// that names the row-id column. `None` when the query reads its rows in one pass. It reads
+/// `objects` as the job's sources from `start` on, which its row ids name.
 pub fn plan_late_pick(
     (logical, _): &PlannedQuery,
     objects: &[(&str, &Plan)],
+    start: usize,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Option<(ExecutionPlan, crate::plan::ScanPlan, Vec<ResultColumn>)>> {
-    let Some((query, table)) = late_query(logical, objects, batch_rows, config)? else {
+    let Some((query, table)) = late_query(logical, objects, start, batch_rows, config)? else {
         return Ok(None);
     };
     let plan = lower_rows(&query.pick(), &table, config.max_nodes, config)?;
@@ -256,21 +281,12 @@ pub fn plan_late_pick(
     Ok(Some((exec, plan, columns)))
 }
 
-/// Where a late read's root sends the rows it puts back together.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LateOutput {
-    /// Row frames, for a JSON answer.
-    Rows,
-    /// One Parquet file.
-    Parquet(ExportFormat),
-}
-
 /// The second graph of a late row query, under its result columns, `items`: scans that read
 /// the `SELECT` list back for the row ids in `picked` (the first graph's row frames), one per
 /// column group and row group holding a picked row, and a root that puts the rows back
-/// together in the pick's order and sends them to `output`. With no rows picked the root
-/// runs alone and sends an empty answer. The pick read `objects` as the job's sources from
-/// `start` on, which its row ids name.
+/// together in the pick's order and sends them to `sink`, a file of them as any row root's is
+/// ([`row_file`]). With no rows picked the root runs alone and sends an empty answer. The pick
+/// read `objects` as the job's sources from `start` on, which its row ids name.
 pub fn plan_late_read(
     (logical, items): &PlannedQuery,
     objects: &[(&str, &Plan)],
@@ -278,28 +294,43 @@ pub fn plan_late_read(
     picked: &[u8],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-    output: LateOutput,
+    sink: Sink,
 ) -> WcolResult<(ExecutionPlan, Vec<ResultColumn>)> {
-    let (query, table) = late_query(logical, objects, batch_rows, config)?
+    let (query, table) = late_query(logical, objects, start, batch_rows, config)?
         .ok_or("this query does not read its rows late")?;
     let columns = row_result_columns(items)?;
     let ids = i64_column_values(picked, query.row_id)?;
-    let nodes = read_back_scans(&query, objects, start, &ids, batch_rows, config)?;
-    let mut steps = vec![
-        CoordinatorStep::RowsById {
-            row_id: query.row_id,
-            ids,
-        },
-        CoordinatorStep::Project(query.projection.clone()),
-    ];
-    if let LateOutput::Parquet(format) = output {
-        steps.push(CoordinatorStep::Parquet {
-            format,
-            columns: export_columns_of(&query.projection, &table.catalog)?,
-        });
-    }
+    let project = root_project(sink, &Some(query.projection.clone()), &columns);
+    let file = row_file(sink, &table.catalog, &[], &columns)?;
+    let then = (project.map(CoordinatorStep::Project).into_iter())
+        .chain(file)
+        .collect();
+    let (sources, beside) = ((objects, start), Vec::new());
+    let exec = read_back_graph(&query, sources, ids, beside, then, batch_rows, config)?;
+    Ok((exec, columns))
+}
+
+/// A graph that reads `query`'s columns back for the rows `ids` names, of `objects`, the
+/// job's sources from `start` on: scans, and a root that puts their rows together in `ids`'
+/// order with `beside`, row frames of one more column group of those rows, then runs `then`.
+pub(crate) fn read_back_graph(
+    query: &LateQuery,
+    (objects, start): (&[(&str, &Plan)], usize),
+    ids: Vec<i64>,
+    beside: Vec<u8>,
+    then: Vec<CoordinatorStep>,
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> WcolResult<ExecutionPlan> {
+    let nodes = read_back_scans(query, objects, start, &ids, batch_rows, config)?;
+    let join = CoordinatorStep::RowsById {
+        row_id: query.row_id,
+        ids,
+        beside,
+    };
+    let steps = std::iter::once(join).chain(then).collect();
     let root = row_root_program(nodes.len() as u32, steps);
-    Ok((build_row_graph(nodes, root, config)?, columns))
+    build_row_graph(nodes, root, config)
 }
 
 /// The scans that read `query`'s `SELECT` list back for the rows `ids` names: one per column
@@ -352,9 +383,10 @@ fn read_back_scans(
             .unwrap_or(0)
     };
     let ids_of = objects.iter().map(|(id, _)| *id);
-    let table = Table::new(
+    let table = Table::among(
         &query.table,
         TableFiles::Parquet(ids_of.zip(&narrowed).collect()),
+        start,
     )?;
     let groups = column_groups(&query.projection, width, SCAN_GROUP_BYTES, |group| {
         let logical = query.read_back(group, ids);
@@ -366,14 +398,11 @@ fn read_back_scans(
     let read: BTreeSet<u16> = winners.iter().map(|(source, _)| *source).collect();
     let read = read.len() as u32;
     if read.saturating_mul(groups.len() as u32) > MAX_SCANS {
-        return Err(WcolError::new(
-            ErrorClass::Refused,
-            format!(
-                "a LIMIT of rows this wide from {read} files, read back in {} scans of each: \
+        return Err(refused(format!(
+            "a LIMIT of rows this wide from {read} files, read back in {} scans of each: \
                  more than {MAX_SCANS} scans",
-                groups.len()
-            ),
-        ));
+            groups.len()
+        )));
     }
     let share = (config.max_nodes / groups.len().max(1) as u32).max(read);
     let holders = (winners.len() as u32).clamp(1, share);
@@ -390,17 +419,17 @@ fn read_back_scans(
             scans_memory: alone.map(|memory| memory.saturating_mul(plan.scans.len())),
             ..group_config.clone()
         };
-        node_programs(plan, &table, read_back_rows, &config)
+        node_programs(plan, &table, read_back_rows, &config, &[])
     });
     let mut nodes: Vec<NodeProgram> = Vec::new();
-    for (index, programs) in planned.enumerate() {
+    for (set, programs) in (0u16..).zip(planned) {
         // Every group plans nodes from 0: shift them so each scan has its own slot. Its scans
         // balance among themselves only: another group's units are not in their catalog.
         let base = nodes.len() as u32;
         nodes.extend(programs?.into_iter().map(|program| NodeProgram {
             node: NodeId(base + program.node.0),
             work: program.work.map(|work| TaskWork {
-                group: ((index as u32) << 16) | work.group,
+                group: WorkGroup { set, ..work.group },
                 ..work
             }),
             ..program
@@ -486,8 +515,7 @@ mod tests {
         let sorted = WcolLogicalPlan {
             sort: vec![SortKey {
                 target: SortTarget::Column(1),
-                descending: false,
-                nulls_first: false,
+                order: KeyOrder::ASCENDING,
             }],
             ..scan.clone()
         };

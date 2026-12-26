@@ -17,6 +17,7 @@ import {
   taskKey,
 } from "./record.ts";
 import type { GraphRun } from "./run.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 
 /**
  * Record the attempt's outputs: their list in R2, then each writing task as durable, while the
@@ -92,7 +93,7 @@ export async function finishPrepared(
   if (graph && !(await rememberOutputs(ctx, job, graph, ran.outputs, attempt))) return SUPERSEDED;
   if (prepared.plan.kind === "json") {
     const text = ran.jsonText;
-    if (text === undefined) throw new Error("json job execution returned no result");
+    if (text === undefined) throw new WcolError("bug", "json job execution returned no result");
     // Named by attempt: it is written before the fenced commit, which a newer attempt may win.
     const key = `_jobs/${job.jobId}/a${attempt}/result.json`;
     const stored = outputBucket(ctx.env).put(key, text);
@@ -114,7 +115,7 @@ export async function finishPrepared(
   const publication = publicationOf(prepared.descriptor);
   switch (publication.kind) {
     case "model": {
-      if (!ran.model) throw new Error("iterative model execution returned no model artifact");
+      if (!ran.model) throw new WcolError("bug", "iterative model execution returned no model artifact");
       const published = await publishModel(ctx, job, attempt, publication, ran.model.artifact, ran.model.summary);
       return published ? { kind: "published" } : SUPERSEDED;
     }

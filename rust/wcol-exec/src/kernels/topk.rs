@@ -149,7 +149,7 @@ impl TopKOp {
         key_columns: &[WcolColumn<'_>],
         row: usize,
         room: usize,
-    ) -> Result<Option<usize>, String> {
+    ) -> WcolResult<Option<usize>> {
         let evicts = self.rows.len() >= self.n;
         if evicts {
             let worst = self.heap.peek().expect("heap holds n rows");
@@ -206,18 +206,15 @@ impl TopKOp {
         }
         let first = self.heap.peek()?.parts.first()?;
         match (&first.cell, first.key) {
-            (
-                &Cell::Int(value),
-                RowSortKey {
-                    column,
-                    descending,
-                    nulls_first: false,
-                },
-            ) => Some(Predicate::Compare {
-                column,
-                op: if descending { CmpOp::GtEq } else { CmpOp::LtEq },
-                value: Literal::Int(value),
-            }),
+            (&Cell::Int(value), RowSortKey { column, order }) if !order.nulls_first => {
+                let op = if order.descending {
+                    CmpOp::GtEq
+                } else {
+                    CmpOp::LtEq
+                };
+                let value = Literal::Int(value);
+                Some(Predicate::Compare { column, op, value })
+            }
             _ => None,
         }
     }
@@ -251,7 +248,7 @@ fn slot_bytes(row: &OwnedWcolBatch, parts: &[Piece]) -> usize {
 }
 
 /// The string bytes of `row`'s key cells, which a kept row copies besides its columns.
-fn key_bytes(key_columns: &[WcolColumn<'_>], row: usize) -> Result<usize, String> {
+fn key_bytes(key_columns: &[WcolColumn<'_>], row: usize) -> Result<usize, &'static str> {
     key_columns.iter().try_fold(0, |sum, col| {
         Ok(sum
             + match cell_part(col, row)? {
@@ -280,7 +277,7 @@ fn empty_like(view: &WcolBatch<'_>) -> WcolResult<OwnedWcolBatch> {
             },
         }
     }
-    out.set_row_count(0).map_err(|err| err.to_string())?;
+    out.set_row_count(0)?;
     Ok(out)
 }
 
@@ -372,7 +369,11 @@ impl Ord for HeapItem {
 }
 
 /// `row` of `key_columns` against a kept row's key, ignoring arrival.
-fn cmp_row(key_columns: &[WcolColumn<'_>], row: usize, kept: &[Piece]) -> Result<Ordering, String> {
+fn cmp_row(
+    key_columns: &[WcolColumn<'_>],
+    row: usize,
+    kept: &[Piece],
+) -> Result<Ordering, &'static str> {
     for (col, piece) in key_columns.iter().zip(kept) {
         let ord = cmp_part(cell_part(col, row)?, piece.cell.part(), &piece.key);
         if ord != Ordering::Equal {
@@ -384,7 +385,7 @@ fn cmp_row(key_columns: &[WcolColumn<'_>], row: usize, kept: &[Piece]) -> Result
 
 fn cmp_part(a: Part<'_>, b: Part<'_>, key: &RowSortKey) -> Ordering {
     let present = |part: &Part<'_>| !matches!(part, Part::Null);
-    cmp_sort_presence(present(&a), present(&b), key.order(), || match (a, b) {
+    cmp_sort_presence(present(&a), present(&b), key.order, || match (a, b) {
         (Part::Int(x), Part::Int(y)) => x.cmp(&y),
         (Part::Float(x), Part::Float(y)) => x.cmp(&y),
         (Part::Bytes(x), Part::Bytes(y)) => x.cmp(y),
@@ -392,7 +393,7 @@ fn cmp_part(a: Part<'_>, b: Part<'_>, key: &RowSortKey) -> Ordering {
     })
 }
 
-fn cell_part<'a>(col: &WcolColumn<'a>, row: usize) -> Result<Part<'a>, String> {
+fn cell_part<'a>(col: &WcolColumn<'a>, row: usize) -> Result<Part<'a>, &'static str> {
     Ok(match col.entry(row)? {
         None => Part::Null,
         Some(Entry::Int(value)) => Part::Int(value),

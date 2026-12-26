@@ -6,7 +6,6 @@
 //! arithmetic, casts and comparisons of numbers in [`number`], and of texts in [`compare`].
 
 use std::mem;
-use std::sync::Arc;
 
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::emptied_views;
@@ -14,8 +13,8 @@ use wcol_data::error::WcolResult;
 use wcol_data::mask::words_for;
 
 use wcol_data::{
-    DictEntries, DictRef, DictionaryId, DictionaryValues, Entries, EntryKind, FloatValues,
-    IntValues, WcolBatch, WcolColumn,
+    DictEntries, DictRef, DictionaryValues, EntryKind, FloatValues, IntValues, WcolBatch,
+    WcolColumn,
 };
 
 use crate::kernels::filter::BatchFilter;
@@ -25,11 +24,15 @@ use crate::program::row_id::{row_id, RowPosition};
 mod case;
 mod compare;
 mod concat;
+mod fingerprint;
+mod ints;
 mod number;
 mod text;
 use case::Case;
 use compare::TextCompare;
 use concat::{Concat, DIGITS};
+use fingerprint::Fingerprints;
+use ints::{Held, Ints};
 use number::Number;
 pub use text::{parses, Growth, Regex, Replace, REGEX_BYTES};
 use text::{seen_bytes, Text, TextView};
@@ -128,6 +131,9 @@ enum Kind {
     Text(Box<Text>),
     Case(Box<Case>),
     Number(Box<Number>),
+    Fingerprint(Box<Fingerprints>),
+    /// The high halves the fingerprint column it reads holds: no rows of its own.
+    FingerprintHigh,
     TextCompare(Box<TextCompare>),
     Concat(Box<Concat>),
     /// The same text on every row: each row's id 0, of a dictionary of it alone, which takes
@@ -138,13 +144,6 @@ enum Kind {
     },
 }
 
-struct Ints {
-    expr: ColumnExpr,
-    /// The last batch's rows, when they are plain ([`Held::Plain`]).
-    values: Vec<i64>,
-    held: Held,
-}
-
 /// Where a computed column's input is.
 #[derive(Clone, Copy, Debug)]
 enum Input {
@@ -152,18 +151,6 @@ enum Input {
     Read(u32),
     /// The computed column at this place.
     Computed(usize),
-}
-
-/// How an integer column holds the last batch's rows.
-enum Held {
-    /// In its values and nulls.
-    Plain,
-    /// As its input's ids and nulls, over `dictionary`, computed entry by entry from the input
-    /// dictionary `from`, and kept while the input's batches have it.
-    Derived {
-        from: DictionaryId,
-        dictionary: DictionaryValues,
-    },
 }
 
 impl Computing {
@@ -231,6 +218,16 @@ impl Computing {
                 ColumnExpr::Concat { parts } => {
                     Kind::Concat(Box::new(Concat::new(parts, batch_rows, bound.rows)))
                 }
+                ColumnExpr::Fingerprint { .. } => {
+                    Kind::Fingerprint(Box::new(Fingerprints::new(batch_rows)))
+                }
+                ColumnExpr::FingerprintHigh { low } => {
+                    let fingerprint = |at: usize| matches!(columns[at].kind, Kind::Fingerprint(_));
+                    if !before(*low).is_some_and(fingerprint) {
+                        return Err(format!("computed column {id} reads no fingerprint").into());
+                    }
+                    Kind::FingerprintHigh
+                }
                 // A constant's rows are written once, here.
                 ColumnExpr::Constant(Value::Int(value)) => {
                     Kind::Int(Ints::new(expr, *value, batch_rows))
@@ -294,6 +291,9 @@ impl Computing {
                 ColumnExpr::MinuteOfHour { .. }
                 | ColumnExpr::ByteLength { .. }
                 | ColumnExpr::CharLength { .. } => ints + 2 * dictionary_bytes + dictionary,
+                // Both halves of each row, and of each dictionary entry.
+                ColumnExpr::Fingerprint { .. } => 2 * ints + 4 * dictionary_bytes,
+                ColumnExpr::FingerprintHigh { .. } => 0,
                 ColumnExpr::RowId | ColumnExpr::Constant(Value::Int(_) | Value::Float(_)) => ints,
                 // Its rows, and each operand's widened, which is more than two texts' mask.
                 ColumnExpr::Arith { .. }
@@ -356,6 +356,13 @@ impl Computing {
             let (id, nulls) = (column.id, &mut column.nulls[..]);
             match (&mut column.kind, input) {
                 (Kind::Int(ints), input) => ints.compute(id, input, rows, nulls)?,
+                (Kind::Fingerprint(prints), Some(input)) => {
+                    prints.compute(id, input, rows, selected, nulls)?
+                }
+                (Kind::Fingerprint(_), None) => {
+                    return Err(format!("fingerprint column {id} has no input").into())
+                }
+                (Kind::FingerprintHigh, _) => {}
                 (Kind::Text(text), Some(input)) => {
                     text.compute(id, input, batch, selected, nulls)?
                 }
@@ -496,6 +503,26 @@ fn view<'a>(columns: &'a [Column], at: usize, batch: &WcolBatch<'a>) -> WcolResu
         },
         Kind::Case(case) => case.view(id, rows, nulls),
         Kind::Number(number) => number.view(id, rows, nulls),
+        Kind::Fingerprint(prints) => WcolColumn::I64 {
+            column: id,
+            values: IntValues::I64(&prints.low[..rows]),
+            nulls,
+        },
+        Kind::FingerprintHigh => match column.input {
+            Input::Computed(from) => match &columns[from] {
+                Column {
+                    kind: Kind::Fingerprint(prints),
+                    nulls,
+                    ..
+                } => WcolColumn::I64 {
+                    column: id,
+                    values: IntValues::I64(&prints.high[..rows]),
+                    nulls: &nulls[..rows],
+                },
+                _ => return Err(format!("computed column {id} reads no fingerprint").into()),
+            },
+            _ => return Err(format!("computed column {id} reads no fingerprint").into()),
+        },
         Kind::TextCompare(compare) => compare.view(id, rows, nulls),
         Kind::Concat(concat) => concat.view(id, rows, nulls),
         Kind::Word { ids, dictionary } => dict((&ids[..rows], nulls), dictionary),
@@ -505,222 +532,6 @@ fn view<'a>(columns: &'a [Column], at: usize, batch: &WcolBatch<'a>) -> WcolResu
             nulls,
         },
     })
-}
-
-impl Ints {
-    fn new(expr: &ColumnExpr, value: i64, batch_rows: usize) -> Self {
-        Self {
-            expr: expr.clone(),
-            values: vec![value; batch_rows],
-            held: Held::Plain,
-        }
-    }
-
-    fn compute(
-        &mut self,
-        id: u32,
-        input: Option<WcolColumn<'_>>,
-        rows: usize,
-        nulls: &mut [u8],
-    ) -> WcolResult<()> {
-        let column = Out { id, nulls };
-        match (&self.expr, input) {
-            (ColumnExpr::Constant(_), _) => Ok(()),
-            (ColumnExpr::RowId, _) => Err(format!("row id {id} is the source's to fill").into()),
-            (ColumnExpr::MinuteOfHour { .. }, Some(input)) => {
-                self.map_int(column, input, rows, |seconds| seconds.rem_euclid(3600) / 60)
-            }
-            (ColumnExpr::ByteLength { .. }, Some(input)) => self.byte_length(column, input, rows),
-            (ColumnExpr::CharLength { .. }, Some(input)) => self.char_length(column, input, rows),
-            (
-                ColumnExpr::MapText { .. }
-                | ColumnExpr::Case { .. }
-                | ColumnExpr::Arith { .. }
-                | ColumnExpr::Cast { .. }
-                | ColumnExpr::Floor { .. }
-                | ColumnExpr::Round { .. }
-                | ColumnExpr::Compare { .. }
-                | ColumnExpr::TruncMinute { .. }
-                | ColumnExpr::DatePart { .. }
-                | ColumnExpr::DateTrunc { .. }
-                | ColumnExpr::Concat { .. },
-                _,
-            ) => Err(format!("computed column {id} is not an integer expression").into()),
-            (_, None) => Err(format!("computed column {id} has no input").into()),
-        }
-    }
-
-    /// `f` of each integer row, which cannot fail, so it runs over every row; a dictionary's
-    /// once an entry. Only the minute of an hour is such an `f`.
-    fn map_int(
-        &mut self,
-        Out { id, nulls }: Out<'_>,
-        input: WcolColumn<'_>,
-        rows: usize,
-        f: impl Fn(i64) -> i64,
-    ) -> WcolResult<()> {
-        match input {
-            WcolColumn::I64 {
-                values,
-                nulls: present,
-                ..
-            } => {
-                let out = &mut self.values[..rows];
-                match values {
-                    IntValues::I64(v) => out.iter_mut().zip(v).for_each(|(o, &x)| *o = f(x)),
-                    IntValues::I32(v) => {
-                        out.iter_mut()
-                            .zip(v)
-                            .for_each(|(o, &x)| *o = f(i64::from(x)));
-                    }
-                    IntValues::Bools(v) => {
-                        out.iter_mut()
-                            .zip(v)
-                            .for_each(|(o, &x)| *o = f(i64::from(x)));
-                    }
-                }
-                nulls[..rows].copy_from_slice(&present[..rows]);
-                self.held = Held::Plain;
-                Ok(())
-            }
-            WcolColumn::DictId { dictionary, .. } => self.derive(id, dictionary, |entries, at| {
-                entries.int(at).map(&f).ok_or("an integer dictionary entry")
-            }),
-            WcolColumn::F64 { .. } | WcolColumn::Utf8 { .. } => {
-                Err(format!("computed column {id} needs integers").into())
-            }
-        }
-    }
-
-    fn byte_length(
-        &mut self,
-        Out { id, nulls }: Out<'_>,
-        input: WcolColumn<'_>,
-        rows: usize,
-    ) -> WcolResult<()> {
-        match input {
-            WcolColumn::Utf8 {
-                offsets,
-                lengths,
-                nulls: present,
-                ..
-            } => {
-                let out = &mut self.values[..rows];
-                match lengths {
-                    Some(lengths) => out
-                        .iter_mut()
-                        .zip(lengths)
-                        .for_each(|(o, &len)| *o = i64::from(len)),
-                    // Rows the scanner left unset may hold any offsets: wrapping, not failing.
-                    None => out
-                        .iter_mut()
-                        .zip(offsets.windows(2))
-                        .for_each(|(o, ends)| *o = i64::from(ends[1].wrapping_sub(ends[0]))),
-                }
-                nulls[..rows].copy_from_slice(&present[..rows]);
-                self.held = Held::Plain;
-                Ok(())
-            }
-            WcolColumn::DictId { dictionary, .. } => self.derive(id, dictionary, |entries, at| {
-                let bytes = entries.bytes(at).ok_or("a text dictionary entry")?;
-                Ok(bytes.len() as i64)
-            }),
-            WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => {
-                Err(format!("computed column {id} needs text").into())
-            }
-        }
-    }
-
-    /// Each row's characters ([`char_count`]). A row whose span lies outside its bytes, as one
-    /// the scanner left unset may, counts none.
-    fn char_length(
-        &mut self,
-        Out { id, nulls }: Out<'_>,
-        input: WcolColumn<'_>,
-        rows: usize,
-    ) -> WcolResult<()> {
-        match input {
-            WcolColumn::Utf8 {
-                offsets,
-                lengths,
-                bytes,
-                nulls: present,
-                ..
-            } => {
-                let out = &mut self.values[..rows];
-                let count = |span: Option<&[u8]>| span.map_or(0, char_count);
-                match lengths {
-                    Some(lengths) => out.iter_mut().zip(offsets.iter().zip(lengths)).for_each(
-                        |(o, (&start, &len))| {
-                            let span = bytes.get(start as usize..);
-                            *o = count(span.and_then(|rest| rest.get(..len as usize)));
-                        },
-                    ),
-                    None => out
-                        .iter_mut()
-                        .zip(offsets.windows(2))
-                        .for_each(|(o, ends)| {
-                            *o = count(bytes.get(ends[0] as usize..ends[1] as usize));
-                        }),
-                }
-                nulls[..rows].copy_from_slice(&present[..rows]);
-                self.held = Held::Plain;
-                Ok(())
-            }
-            WcolColumn::DictId { dictionary, .. } => self.derive(id, dictionary, |entries, at| {
-                entries
-                    .bytes(at)
-                    .map(char_count)
-                    .ok_or("a text dictionary entry")
-            }),
-            WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => {
-                Err(format!("computed column {id} needs text").into())
-            }
-        }
-    }
-
-    /// Hold the rows as `dictionary`'s ids over its entries mapped by `entry`, computed once
-    /// for each dictionary. The last one's goes first, so at most one is held.
-    fn derive(
-        &mut self,
-        column: u32,
-        dictionary: DictRef<'_>,
-        entry: impl Fn(Entries<'_>, usize) -> Result<i64, &'static str>,
-    ) -> WcolResult<()> {
-        let id = dictionary.id();
-        if !matches!(self.held, Held::Derived { from, .. } if from == id) {
-            self.held = Held::Plain;
-            let entries = dictionary.as_entries();
-            let mut bytes = Vec::with_capacity(entries.len() * size_of::<i64>());
-            for at in 0..entries.len() {
-                let value = entry(entries, at)
-                    .map_err(|what| format!("computed column {column} needs {what}"))?;
-                bytes.extend_from_slice(&value.to_le_bytes());
-            }
-            let dictionary = DictionaryValues {
-                scope: id.0,
-                column,
-                entries: DictEntries::Int64(Arc::new(bytes)),
-            };
-            self.held = Held::Derived {
-                from: id,
-                dictionary,
-            };
-        }
-        Ok(())
-    }
-}
-
-/// The characters of UTF-8 `bytes`, as DuckDB's `length` counts them: Unicode code points,
-/// the bytes that do not continue one (`0b10xx_xxxx`), counted in one loop without decoding.
-fn char_count(bytes: &[u8]) -> i64 {
-    bytes.iter().filter(|&&byte| (byte as i8) >= -0x40).count() as i64
-}
-
-/// A column's id and the nulls its rows write.
-struct Out<'a> {
-    id: u32,
-    nulls: &'a mut [u8],
 }
 
 /// The ids of `out.len()` rows from `first` on: what [`ColumnExpr::RowId`] holds.

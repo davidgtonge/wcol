@@ -22,10 +22,9 @@ use wcol_aggregate::stream::{FrameKind, StreamError, StreamState};
 use wcol_aggregate::{Config, ConfigError, Limit};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{OwnedWcolBatch, RowBatchWcsIngress, RowFrameForward};
 
 use super::coordinator::CoordinatorStep;
-use super::tail::{split_keys, Tail};
+use super::tail::{split_keys, Sees, Tail};
 use super::values;
 use super::values::{FinalValues, GroupOrder, ValuesError};
 use super::{FinaliseInput, FinaliseProgram};
@@ -33,7 +32,7 @@ use crate::tasks::reduce;
 use crate::tasks::reduce::program::SpillTarget;
 use crate::tasks::reduce::{schema, sized_config, Output, ReduceTask, Unsupported};
 use crate::tasks::row_sink::{parquet_sink_bytes, SINK_BYTES};
-use crate::tasks::row_spill::{self, needs, Needs, RowSpill, Step};
+use crate::tasks::row_spill::{self, RowSpill};
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::{Room, RunParts};
 
@@ -67,16 +66,16 @@ impl FinaliseError {
 impl From<FinaliseError> for WcolError {
     fn from(e: FinaliseError) -> Self {
         let class = match e {
-            FinaliseError::Rows(why) | FinaliseError::Tail(why) => return why.context("finaliser"),
+            FinaliseError::Rows(why)
+            | FinaliseError::Tail(why)
+            | FinaliseError::Values(ValuesError::Batch(why)) => return why.context("finaliser"),
             FinaliseError::Unsupported(ref why) => why.class(),
             FinaliseError::Stream(ref why) => reduce::stream_class(why),
             FinaliseError::Values(ValuesError::Aggregate(ref why)) => reduce::aggregate_class(why),
             FinaliseError::StreamOfPairs
             | FinaliseError::StreamSortsOrLimits
             | FinaliseError::UnexpectedFrame(_)
-            | FinaliseError::Values(ValuesError::Frame(_) | ValuesError::Batch(_)) => {
-                ErrorClass::Bug
-            }
+            | FinaliseError::Values(ValuesError::Frame(_)) => ErrorClass::Bug,
         };
         WcolError::new(class, format!("finaliser: {e:?}"))
     }
@@ -234,58 +233,6 @@ pub(crate) struct Stream {
     pub(crate) stream: StreamState,
 }
 
-/// A row finaliser: each producer's stream, the scope its rows leave in, and the room for what
-/// it holds past a slot's rows, which its host grants as they arrive: it reads no more, and
-/// does not end, until what they need fits ([`Rows::held`]) or, refused, they have spilled.
-pub(crate) struct Rows {
-    ports: Vec<RowPort>,
-    room: Room,
-    /// Where the rows go that its host has no room for, if its tail takes them in parts.
-    spill: Option<RowSpill>,
-    scopes: Scopes,
-    /// The scope the next frames passed on start.
-    next_scope: u32,
-    /// Bytes the decoders of ended ports copied.
-    copied: u64,
-}
-
-/// The scope rows from several producers leave in. Producers number their scopes from their
-/// own row groups, so two can send the same scope with different dictionaries: rows leave in a
-/// fresh scope each time the (port, scope) they arrive in changes. An output stream and its
-/// reader keep only the current scope's dictionaries (`RowBatchWcsEgress`), so a (port, scope)
-/// that returns starts over either way, and a fresh scope needs no table of those seen.
-#[derive(Default)]
-pub(crate) struct Scopes {
-    /// The (port, scope) the last rows arrived in, and the scope they left in.
-    last: Option<((usize, u32), u32)>,
-}
-
-impl Scopes {
-    /// Give `rows`, arrived on `port`, the scope they leave in.
-    pub(crate) fn rescope(&mut self, port: usize, rows: &mut OwnedWcolBatch) -> WcolResult<()> {
-        let arrived = (port, rows.dict_scope());
-        let left = match self.last {
-            Some((from, left)) if from == arrived => left,
-            Some((_, left)) => left.checked_add(1).ok_or("more scopes than a u32 holds")?,
-            None => 0,
-        };
-        self.last = Some((arrived, left));
-        rows.rescope(left);
-        Ok(())
-    }
-}
-
-enum RowPort {
-    /// Nothing has arrived.
-    Waiting,
-    /// Its decoder, with the producer's dictionaries.
-    Reading(RowBatchWcsIngress),
-    /// Its frames pass on whole: the reader decodes them.
-    PassingOn(RowFrameForward),
-    /// Its dictionaries are gone.
-    Ended,
-}
-
 pub(crate) enum Input {
     /// Boxed: a reducer is many times a stream's state.
     Merge(Box<Merge>),
@@ -299,7 +246,7 @@ pub(crate) struct FinaliseTask {
     pub(crate) input: Input,
     pub(crate) tail: Tail,
     /// The tail's end is queued: nothing more is read.
-    pub(crate) ended: bool,
+    ended: bool,
 }
 
 /// A threaded native host moves a task between threads (`docs/native-host.md`, section 7).
@@ -334,8 +281,11 @@ impl FinaliseTask {
             FinaliseInput::Stream => GroupOrder::of_stream(&program.steps),
             FinaliseInput::Rows => (GroupOrder::KEYS, program.steps.iter().collect()),
         };
-        let streamed = program.input == FinaliseInput::Stream;
-        let mut tail = Tail::open(&steps, streamed, slot_bytes)?;
+        let sees = match program.input {
+            FinaliseInput::Stream => Sees::Frames,
+            FinaliseInput::Merge { .. } | FinaliseInput::Rows => Sees::Whole,
+        };
+        let mut tail = Tail::open(&steps, sees, slot_bytes)?;
         let input = match program.input {
             FinaliseInput::Merge {
                 spill_target,
@@ -496,212 +446,11 @@ impl Stream {
     }
 }
 
-impl Rows {
-    /// The growth it waits on its host for, encoded: room for the rows its tail holds.
-    pub(crate) fn growth(&self) -> Option<&[u8]> {
-        self.room.asking()
-    }
-
-    /// Its spill, once it waits on its host for a run operation.
-    pub(crate) fn spilling(&self) -> Option<&RowSpill> {
-        (self.spill.as_ref()).filter(|spill| spill.host().op_code() != 0)
-    }
-
-    /// Where the bytes of the run read it waits on go.
-    pub(crate) fn read_into(&mut self) -> Option<&mut [u8]> {
-        self.spill.as_mut()?.read_into()
-    }
-
-    /// The host has answered the growth it waited on, or run the run operation.
-    pub(crate) fn complete(&mut self, ok: bool, tail: &mut Tail) -> WcolResult<()> {
-        match (&mut self.spill, self.room.asking()) {
-            (Some(spill), None) => spill.complete(ok),
-            _ => self.grown(ok, tail).map_err(WcolError::from),
-        }
-    }
-
-    /// The host granted the growth asked for, or refused it: then the rows `tail` holds spill,
-    /// if it asked for room it can do without, or the task fails.
-    pub(crate) fn grown(&mut self, ok: bool, tail: &mut Tail) -> Result<(), FinaliseError> {
-        let Err(refused) = self.room.answer(ok) else {
-            self.ask(tail);
-            return Ok(());
-        };
-        match (self.needs(tail), &mut self.spill) {
-            (Needs::RoomOrSpill(_), Some(spill)) => spill.start(tail.take_held()),
-            _ => return Err(FinaliseError::tail(refused)),
-        }
-        .map_err(FinaliseError::tail)
-    }
-
-    /// Go on with a spill under way, before any more rows come: whether there is one.
-    pub(crate) fn write_spill(&mut self) -> Result<bool, FinaliseError> {
-        match &mut self.spill {
-            Some(spill) => spill.write().map_err(FinaliseError::tail),
-            None => Ok(false),
-        }
-    }
-
-    /// Every port has ended: send the rows `tail` holds on, those that spilled a part at a time,
-    /// then end it. Whether it ended: until it has, finish again once its sink's bytes are
-    /// written.
-    pub(crate) fn finish(&mut self, tail: &mut Tail) -> Result<bool, FinaliseError> {
-        let Some(spill) = &mut self.spill else {
-            return tail.end();
-        };
-        match spill.next_step().map_err(FinaliseError::Rows)? {
-            Step::Wait => {}
-            Step::Take(rows) => {
-                tail.cut()?;
-                self.take(rows, tail)?;
-            }
-            Step::SpillRest => {
-                let rest = tail.take_held();
-                spill.spill_rest(rest).map_err(FinaliseError::tail)?;
-            }
-            Step::Send => {
-                // A limit that has its rows needs no other part.
-                if tail.send()?
-                    && (tail.full() || !spill.next_part().map_err(FinaliseError::tail)?)
-                {
-                    return tail.close().map(|()| true);
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    /// Hand `rows` to `tail`, then ask for the room they need.
-    fn take(&mut self, rows: Vec<OwnedWcolBatch>, tail: &mut Tail) -> Result<(), FinaliseError> {
-        for rows in rows {
-            tail.push(rows)?;
-        }
-        self.ask(tail);
-        Ok(())
-    }
-
-    /// Ask for the room it needs, if that is more than it has.
-    fn ask(&mut self, tail: &Tail) {
-        match self.needs(tail) {
-            Needs::Nothing => {}
-            Needs::Room(bytes) => self.room.ask(bytes),
-            Needs::RoomOrSpill(bytes) => self.room.ask_or_spill(bytes, 0),
-        }
-    }
-
-    fn needs(&self, tail: &Tail) -> Needs {
-        let splits = self.spill.as_ref().is_some_and(RowSpill::splits);
-        needs(
-            self.held(tail),
-            self.held_besides(),
-            self.room.bytes(),
-            splits,
-        )
-    }
-
-    /// What it holds past a slot's rows, decoded, that the next slot's must find room beside:
-    /// the rows `tail` holds ([`Tail::held`]), and what it holds besides.
-    fn held(&self, tail: &Tail) -> usize {
-        tail.held().saturating_add(self.held_besides())
-    }
-
-    /// What it holds but its rows: twice the dictionaries its ports keep, the room their tables
-    /// may have grown to ([`RowBatchWcsIngress::dictionary_bytes`]), and what a spill takes. Those
-    /// of frames it passes on count too, though the root's reader keeps them: no other task does.
-    fn held_besides(&self) -> usize {
-        let dictionaries: usize = self
-            .ports
-            .iter()
-            .map(|port| match port {
-                RowPort::Reading(ingress) => ingress.dictionary_bytes(),
-                RowPort::PassingOn(frames) => frames.dictionary_bytes(),
-                RowPort::Waiting | RowPort::Ended => 0,
-            })
-            .sum();
-        let spill = self.spill.as_ref().map_or(0, RowSpill::held);
-        dictionaries.saturating_mul(2).saturating_add(spill)
-    }
-
-    /// Whether every port has ended.
-    pub(crate) fn ports_ended(&self) -> bool {
-        self.ports.iter().all(|port| matches!(port, RowPort::Ended))
-    }
-
-    /// Decode `bytes`, the next of `port`'s stream, its rows to `tail`, which first cuts those it
-    /// holds: what it holds is granted by now. Or pass its frames on, if `tail` changes no row.
-    pub(crate) fn feed(
-        &mut self,
-        port: usize,
-        bytes: &[u8],
-        tail: &mut Tail,
-    ) -> Result<(), FinaliseError> {
-        tail.cut()?;
-        let Self {
-            ports,
-            scopes,
-            next_scope,
-            ..
-        } = self;
-        let state = &mut ports[port];
-        if matches!(state, RowPort::Waiting) {
-            *state = match tail.passes_on() {
-                true => RowPort::PassingOn(RowFrameForward::default()),
-                false => RowPort::Reading(RowBatchWcsIngress::new()),
-            };
-        }
-        let ingress = match state {
-            RowPort::Reading(ingress) => ingress,
-            RowPort::PassingOn(frames) => {
-                let mut wire = Vec::with_capacity(bytes.len());
-                frames
-                    .feed(bytes, port as u32, next_scope, &mut wire)
-                    .map_err(FinaliseError::Rows)?;
-                tail.pass_on(wire)?;
-                self.ask(tail);
-                return Ok(());
-            }
-            RowPort::Waiting | RowPort::Ended => {
-                return Err(FinaliseError::Rows("row frames after their end".into()));
-            }
-        };
-        // Each frame is read where it lies in the slot; one after the end frame fails.
-        ingress.feed(bytes).map_err(FinaliseError::Rows)?;
-        let mut batches = ingress.take_batches();
-        for rows in &mut batches {
-            scopes.rescope(port, rows).map_err(FinaliseError::Rows)?;
-        }
-        self.take(batches, tail)
-    }
-
-    /// Bytes the ports' decoders copied from their input slots.
-    pub(crate) fn copied(&self) -> u64 {
-        let reading = self.ports.iter().map(|port| match port {
-            RowPort::Reading(ingress) => ingress.copied(),
-            RowPort::PassingOn(frames) => frames.copied(),
-            RowPort::Waiting | RowPort::Ended => 0,
-        });
-        self.copied + reading.sum::<u64>()
-    }
-
-    /// `port`'s stream has ended: after its end frame, or with nothing at all, as a range no
-    /// row reaches sends.
-    pub(crate) fn end(&mut self, port: usize) -> Result<(), FinaliseError> {
-        let state = std::mem::replace(&mut self.ports[port], RowPort::Ended);
-        match state {
-            RowPort::Waiting => {}
-            RowPort::Reading(ingress) => {
-                ingress.finish_feed().map_err(FinaliseError::Rows)?;
-                self.copied += ingress.copied();
-            }
-            RowPort::PassingOn(frames) => {
-                frames.finish_feed().map_err(FinaliseError::Rows)?;
-                self.copied += frames.copied();
-            }
-            RowPort::Ended => return Err(FinaliseError::Rows("row frames ended twice".into())),
-        }
-        Ok(())
-    }
-}
+mod rows;
+mod step;
+use rows::RowPort;
+pub(crate) use rows::{Rows, Scopes};
+pub(crate) use step::FinaliseAction;
 
 #[cfg(test)]
 mod tests;

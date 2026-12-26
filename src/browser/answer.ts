@@ -1,6 +1,7 @@
 /** How a page shows what a query gave: its rows as a table's, sizes and times as text, and an error in its own words. */
 
 import type { QueryAnswer } from "./protocol.ts";
+import { messageOf } from "../runtime/error-class.ts";
 
 const MIB = 1024 * 1024;
 
@@ -40,5 +41,5 @@ export function bytesText(bytes: number): string {
 
 /** What went wrong, without the name of the step that found it. */
 export function errorText(error: unknown): string {
-  return (error instanceof Error ? error.message : String(error)).replace(/^plan job: /, "");
+  return messageOf(error).replace(/^plan job: /, "");
 }

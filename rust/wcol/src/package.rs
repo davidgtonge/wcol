@@ -10,7 +10,8 @@ use std::thread::available_parallelism;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
-use crate::query::{Table, Tables};
+use crate::native_job::default_scans;
+use crate::query::{Limits, Query, Table, Tables};
 use crate::run_native::Threads;
 use crate::usable_memory::usable_memory;
 
@@ -23,6 +24,13 @@ pub fn code(class: ErrorClass) -> &'static str {
         ErrorClass::Bug => "WCOL_BUG",
     }
 }
+
+/// What a package's error calls a query asked of a connection that was closed. No query failed, so
+/// it is no [`ErrorClass`]: the package itself says it.
+pub const CLOSED: &str = "WCOL_CLOSED";
+
+/// What a package says of a query that panicked, in place of the query's own error.
+pub const PANICKED: &str = "a panic, whose message is on stderr";
 
 /// A query's threads: `asked` of them, or one for each core.
 pub fn threads(asked: Option<usize>) -> Threads {
@@ -70,6 +78,27 @@ impl Connection {
         let tables = self.named.iter().map(table);
         let tables = Tables::open(tables.collect::<WcolResult<_>>()?)?;
         Ok(Arc::clone(open.insert(Arc::new(tables))))
+    }
+
+    /// `sql` as a query of its tables as they are now, and the threads it runs on: `asked` of
+    /// them, or one for each core. `memory` is what the package found for it, which is looked at
+    /// once the tables are open, so that a table that cannot be read is said first.
+    pub fn query(
+        &self,
+        sql: String,
+        asked: Option<usize>,
+        memory: WcolResult<u64>,
+    ) -> WcolResult<(Query, Threads)> {
+        let threads = threads(asked);
+        let query = Query {
+            tables: self.tables()?,
+            sql,
+            limits: Limits {
+                scans: default_scans(threads.workers),
+                memory: memory?,
+            },
+        };
+        Ok((query, threads))
     }
 
     /// Close its files, once the queries that read them have ended.

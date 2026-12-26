@@ -168,13 +168,14 @@ mod tests {
     use super::*;
     use crate::plan::sql_parser::{break_ties_at_limit, parse_sql_v0, plan_query, Column};
     use wcol_data::catalog::ColumnKind;
-    use wcol_parquet::physical_type::{BYTE_ARRAY, INT32};
+    use wcol_data::catalog::PhysicalType;
+    use wcol_exec::program::types::KeyOrder;
 
     /// `ClientIP` (an INT32 of `ip`'s range) and `URL`, planned as a query is.
     fn derived(sql: &str, ip: Option<(i64, i64)>) -> (WcolLogicalPlan, Vec<OutputItem>) {
         let columns = [
-            ("ClientIP", ColumnKind::Number, INT32),
-            ("URL", ColumnKind::Text, BYTE_ARRAY),
+            ("ClientIP", ColumnKind::Number, PhysicalType::Int32),
+            ("URL", ColumnKind::Text, PhysicalType::ByteArray),
         ];
         let table: Vec<Column> = (columns.iter())
             .map(|&(name, kind, _)| Column {
@@ -188,7 +189,7 @@ mod tests {
             })
             .collect();
         let metadata = ParquetMetadataCatalog {
-            leaf_physical: columns.iter().map(|c| c.2).collect(),
+            leaf_physical: columns.iter().map(|c| Some(c.2)).collect(),
             leaf_min_i64: vec![ip.map(|r| r.0), None],
             leaf_max_i64: vec![ip.map(|r| r.1), None],
             ..ParquetMetadataCatalog::default()
@@ -280,8 +281,10 @@ mod tests {
     fn a_sort_stays_on_the_kept_keys() {
         let by = |column, descending| SortKey {
             target: SortTarget::Column(column),
-            descending,
-            nulls_first: false,
+            order: KeyOrder {
+                descending,
+                nulls_first: false,
+            },
         };
         let plus = GroupValue::KeyPlus { key: 0, delta: 1 };
         let keys = [

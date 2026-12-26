@@ -1,6 +1,7 @@
 //! Merge bounded composite-key samples from scan nodes into range split points.
 
-use crate::plan::physical_plan::{ParquetMetadataCatalog, PlanError};
+use crate::plan::physical_plan::{ParquetMetadataCatalog, PlaceError};
+use wcol_data::catalog::PhysicalType;
 use wcol_exec::kernels::range::compare_composite;
 use wcol_exec::program::types::{SortKey, SortTarget};
 use wcol_predicate::Literal;
@@ -9,8 +10,13 @@ use wcol_predicate::Literal;
 const SAMPLE_SIZE: usize = 8192;
 
 /// Why a sort's boundaries were not planned: WCOL refuses the query.
-fn failed(why: impl Into<String>) -> PlanError {
-    PlanError::RangeSort(why.into())
+fn failed(why: impl Into<String>) -> PlaceError {
+    PlaceError::RangeSort(why.into())
+}
+
+/// A sort the planner asked boundaries of that it should not have: its bug.
+fn broken(why: &'static str) -> PlaceError {
+    PlaceError::RangeSortInvariant(why)
 }
 
 /// Range split points from footer min/max samples: `partitions - 1` interior keys in sort
@@ -19,7 +25,7 @@ pub fn boundaries_from_catalog(
     keys: &[SortKey],
     partitions: u32,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Vec<Vec<Literal>>, PlanError> {
+) -> Result<Vec<Vec<Literal>>, PlaceError> {
     boundaries_from_samples(
         keys,
         partitions,
@@ -32,9 +38,9 @@ fn boundaries_from_samples(
     keys: &[SortKey],
     partitions: u32,
     mut samples: Vec<Vec<Literal>>,
-) -> Result<Vec<Vec<Literal>>, PlanError> {
+) -> Result<Vec<Vec<Literal>>, PlaceError> {
     if partitions < 2 {
-        return Err(failed("range sort requires at least two partitions"));
+        return Err(broken("range sort requires at least two partitions"));
     }
     if samples.is_empty() {
         return Err(failed("sort-key sample is empty"));
@@ -55,10 +61,7 @@ fn footer_composite_samples(
     keys: &[SortKey],
     metadata: &ParquetMetadataCatalog,
     sample_size: usize,
-) -> Result<Vec<Vec<Literal>>, PlanError> {
-    if sample_size == 0 {
-        return Err(failed("sort-key sample size must be > 0"));
-    }
+) -> Result<Vec<Vec<Literal>>, PlaceError> {
     let mut rows = Vec::with_capacity(sample_size);
     for rank in 0..sample_size {
         let t = (rank + 1) as f64 / (sample_size as f64 + 1.0);
@@ -75,12 +78,12 @@ fn scalar_at_quantile(
     key: &SortKey,
     t: f64,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Literal, PlanError> {
+) -> Result<Literal, PlaceError> {
     let SortTarget::Column(column) = key.target else {
-        return Err(failed("range sort keys must be scan columns"));
+        return Err(broken("range sort keys must be scan columns"));
     };
     let column = column as usize;
-    let physical = metadata.leaf_physical.get(column).copied().unwrap_or(-1);
+    let physical = metadata.leaf_physical.get(column).copied().flatten();
 
     if let (Some(min), Some(max)) = (
         metadata.leaf_min_i64.get(column).and_then(|v| *v),
@@ -95,20 +98,20 @@ fn scalar_at_quantile(
         }
     }
 
-    if wcol_parquet::physical_type::is_float(physical) {
+    if let Some(float @ (PhysicalType::Float | PhysicalType::Double)) = physical {
         if let (Some(min_b), Some(max_b)) = (
             metadata.leaf_min_bytes.get(column).and_then(|v| v.as_ref()),
             metadata.leaf_max_bytes.get(column).and_then(|v| v.as_ref()),
         ) {
-            let min_f = decode_float(physical, min_b)?;
-            let max_f = decode_float(physical, max_b)?;
+            let min_f = decode_float(float, min_b)?;
+            let max_f = decode_float(float, max_b)?;
             if max_f >= min_f {
                 return Ok(Literal::float(min_f + (max_f - min_f) * t));
             }
         }
     }
 
-    if wcol_parquet::physical_type::is_bytes(physical) {
+    if physical.is_some_and(PhysicalType::is_bytes) {
         if let (Some(min_b), Some(max_b)) = (
             metadata.leaf_min_bytes.get(column).and_then(|v| v.as_ref()),
             metadata.leaf_max_bytes.get(column).and_then(|v| v.as_ref()),
@@ -119,24 +122,20 @@ fn scalar_at_quantile(
     }
 
     Err(failed(format!(
-        "footer has no usable statistics for sort column {column} (physical={physical})"
+        "footer has no usable statistics for sort column {column} (physical={})",
+        physical.map_or("unknown", PhysicalType::name)
     )))
 }
 
-fn decode_float(physical: i32, bytes: &[u8]) -> Result<f64, PlanError> {
-    match physical {
-        4 if bytes.len() >= 4 => Ok(f32::from_le_bytes(
-            bytes[..4]
-                .try_into()
-                .map_err(|_| failed("float stat length"))?,
-        ) as f64),
-        5 if bytes.len() >= 8 => Ok(f64::from_le_bytes(
-            bytes[..8]
-                .try_into()
-                .map_err(|_| failed("double stat length"))?,
-        )),
-        _ => Err(failed("float column stat has unexpected encoding")),
-    }
+fn decode_float(physical: PhysicalType, bytes: &[u8]) -> Result<f64, PlaceError> {
+    let value = match physical {
+        PhysicalType::Float => bytes
+            .first_chunk()
+            .map(|bytes| f32::from_le_bytes(*bytes) as f64),
+        PhysicalType::Double => bytes.first_chunk().map(|bytes| f64::from_le_bytes(*bytes)),
+        _ => None,
+    };
+    value.ok_or_else(|| failed("float column stat has unexpected encoding"))
 }
 
 fn interpolate_bytes(min: &[u8], max: &[u8], t: f64) -> String {
@@ -169,13 +168,13 @@ fn text_quantile_from_ndv(column: usize, t: f64, metadata: &ParquetMetadataCatal
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wcol_exec::program::types::SortTarget;
+    use wcol_exec::program::types::{KeyOrder, SortTarget};
 
     fn catalog_int(min: i64, max: i64) -> ParquetMetadataCatalog {
         ParquetMetadataCatalog {
             row_id: None,
             tables: Vec::new(),
-            leaf_physical: vec![2],
+            leaf_physical: vec![Some(PhysicalType::Int64)],
             leaf_distinct_upper: vec![None],
             leaf_dictionary_bytes: Vec::new(),
             leaf_min_i64: vec![Some(min)],
@@ -185,12 +184,24 @@ mod tests {
         }
     }
 
+    /// One partition is no range sort: the planner asked for what it should not have, and no
+    /// request is to blame.
+    #[test]
+    fn a_sort_of_fewer_than_two_partitions_is_the_planners_bug() {
+        let error = boundaries_from_samples(&[], 1, vec![Vec::new()]).unwrap_err();
+        let error = wcol_data::error::WcolError::from(error);
+        assert_eq!(error.class(), wcol_data::error::ErrorClass::Bug);
+        assert_eq!(
+            error.as_str(),
+            "range sort boundary planning failed: range sort requires at least two partitions"
+        );
+    }
+
     #[test]
     fn approximate_splits_follow_sort_order() {
         let keys = vec![SortKey {
             target: SortTarget::Column(0),
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }];
         let samples = vec![
             vec![Literal::Int(10)],
@@ -206,8 +217,7 @@ mod tests {
     fn footer_int_samples_feed_boundaries_from_samples() {
         let keys = vec![SortKey {
             target: SortTarget::Column(0),
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }];
         let splits = boundaries_from_catalog(&keys, 3, &catalog_int(0, 100)).unwrap();
         assert_eq!(splits.len(), 2);
@@ -219,8 +229,7 @@ mod tests {
     fn a_column_spanning_all_of_i64_splits_evenly() {
         let keys = vec![SortKey {
             target: SortTarget::Column(0),
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }];
         let splits = boundaries_from_catalog(&keys, 4, &catalog_int(i64::MIN, i64::MAX)).unwrap();
         assert_eq!(splits.len(), 3);
@@ -240,13 +249,12 @@ mod tests {
     fn text_bounds_use_lexicographic_footer_bytes() {
         let keys = vec![SortKey {
             target: SortTarget::Column(0),
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }];
         let metadata = ParquetMetadataCatalog {
             row_id: None,
             tables: Vec::new(),
-            leaf_physical: vec![6],
+            leaf_physical: vec![Some(PhysicalType::ByteArray)],
             leaf_distinct_upper: vec![Some(100)],
             leaf_dictionary_bytes: Vec::new(),
             leaf_min_i64: vec![None],

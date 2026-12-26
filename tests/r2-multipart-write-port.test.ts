@@ -92,6 +92,16 @@ describe("R2 multipart write port", () => {
     assert.equal(r2.maxActiveUploads, 1);
   });
 
+  it("calls a write after an abort retryable, as what it follows, and one after the finish a bug", async () => {
+    const aborted = new R2MultipartWritePort(new FakeR2(), "object.parquet");
+    await aborted.abort();
+    await assert.rejects(aborted.write(new Uint8Array(1)), { errorClass: "retryable", message: "multipart upload is closed" });
+    const finished = new R2MultipartWritePort(new FakeR2(), "object.parquet");
+    await finished.write(new Uint8Array(1));
+    await finished.finish();
+    await assert.rejects(finished.write(new Uint8Array(1)), { errorClass: "bug", message: "multipart upload is closed" });
+  });
+
   it("retries a failed part without asking for the bytes again", async () => {
     const r2 = new FakeR2();
     r2.failPartTimes = 1;

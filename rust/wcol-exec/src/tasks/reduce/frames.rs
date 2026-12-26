@@ -31,9 +31,11 @@ pub(crate) fn decode<'p>(
         schema,
         &header,
         0..n,
-        &mut offsets,
-        &mut hashes,
-        &mut rows,
+        frame::RowsOut {
+            key_offsets: &mut offsets,
+            hashes: &mut hashes,
+            states: &mut rows,
+        },
     );
     Ok(Decoded {
         payload,

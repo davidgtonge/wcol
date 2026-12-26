@@ -3,7 +3,9 @@
 //! (`rust/wcol-aggregate/docs/one-host.md`) cannot run, fails planning. And the class of each
 //! planner failure, set here once for the host to match on.
 
-use wcol_data::catalog::Logical;
+use std::borrow::Cow;
+
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::tasks::reduce::Unsupported;
 use wcol_exec::tasks::scan::task::ScanTaskError;
@@ -30,26 +32,13 @@ pub enum Unread {
     /// Repeated, or under more than one optional level: the scanner reads flat columns only.
     Nested,
     /// A logical type WCOL does not honour, or one its physical type cannot carry.
-    Type { logical: Logical, physical: i32 },
+    Type {
+        logical: Logical,
+        physical: PhysicalType,
+    },
     /// An unsigned integer of its physical type's full width, whose statistics do not prove
     /// every value below the sign bit, from which WCOL's signed integers would read it wrong.
     Unsigned { bits: u8 },
-}
-
-/// A Parquet physical type's name, by its Thrift code.
-pub(crate) fn physical_name(code: i32) -> String {
-    let name = match code {
-        0 => "BOOLEAN",
-        1 => "INT32",
-        2 => "INT64",
-        3 => "INT96",
-        4 => "FLOAT",
-        5 => "DOUBLE",
-        6 => "BYTE_ARRAY",
-        7 => "FIXED_LEN_BYTE_ARRAY",
-        code => return format!("physical type {code}"),
-    };
-    name.to_string()
 }
 
 impl core::fmt::Display for Refusal {
@@ -61,7 +50,7 @@ impl core::fmt::Display for Refusal {
                 Unread::Type { logical, physical } => write!(
                     f,
                     "column {name} is {logical} in {}, which WCOL does not read",
-                    physical_name(*physical)
+                    physical.name()
                 ),
                 Unread::Unsigned { bits } => write!(
                     f,
@@ -81,8 +70,18 @@ impl core::fmt::Display for Refusal {
 
 impl From<Refusal> for WcolError {
     fn from(refusal: Refusal) -> Self {
-        WcolError::new(ErrorClass::Refused, refusal.to_string())
+        refused(refusal.to_string())
     }
+}
+
+/// A valid job WCOL does not run.
+pub(crate) fn refused(message: impl Into<Cow<'static, str>>) -> WcolError {
+    WcolError::new(ErrorClass::Refused, message)
+}
+
+/// A job, or the data it reads, that is invalid: whoever sent it must change it.
+pub(crate) fn bad_input(message: impl Into<Cow<'static, str>>) -> WcolError {
+    WcolError::new(ErrorClass::BadInput, message)
 }
 
 /// SQL the planner cannot read, or asks for what it does not run, is refused; SQL that names
@@ -90,7 +89,9 @@ impl From<Refusal> for WcolError {
 impl From<sql_parser::PlanError> for WcolError {
     fn from(error: sql_parser::PlanError) -> Self {
         let class = match error {
-            sql_parser::PlanError::Unsupported(_) => ErrorClass::Refused,
+            sql_parser::PlanError::Unsupported(_) | sql_parser::PlanError::UnsupportedFor(..) => {
+                ErrorClass::Refused
+            }
             sql_parser::PlanError::UnknownColumn
             | sql_parser::PlanError::TextForNumber
             | sql_parser::PlanError::NumberForText
@@ -106,9 +107,9 @@ impl From<sql_parser::PlanError> for WcolError {
 /// Footers that disagree, or a table the request does not give, are the request's; the
 /// planner's own settings and checks are its bugs. A sort whose boundaries the footers do not
 /// give WCOL is a valid query: WCOL refuses it.
-impl From<physical_plan::PlanError> for WcolError {
-    fn from(error: physical_plan::PlanError) -> Self {
-        use physical_plan::PlanError as E;
+impl From<physical_plan::PlaceError> for WcolError {
+    fn from(error: physical_plan::PlaceError) -> Self {
+        use physical_plan::PlaceError as E;
         let class = match error {
             // Chunks that overlap past the fetch limit: WCOL cannot fetch them, however often.
             E::Unsupported(_) | E::Aggregates(_) | E::OverlappingChunks | E::RangeSort(_) => {
@@ -121,7 +122,9 @@ impl From<physical_plan::PlanError> for WcolError {
             | E::DuplicateColumn { .. }
             | E::InconsistentRows { .. }
             | E::Overflow => ErrorClass::BadInput,
-            E::EmptyNodes | E::DuplicateNode | E::BadConfig => ErrorClass::Bug,
+            E::EmptyNodes | E::DuplicateNode | E::BadConfig(_) | E::RangeSortInvariant(_) => {
+                ErrorClass::Bug
+            }
         };
         WcolError::new(class, error.to_string())
     }
@@ -129,14 +132,14 @@ impl From<physical_plan::PlanError> for WcolError {
 
 #[cfg(test)]
 mod tests {
-    use super::physical_plan::PlanError;
+    use super::physical_plan::PlaceError;
     use super::*;
 
     #[test]
     fn a_valid_request_wcol_cannot_plan_is_refused_and_an_invalid_one_is_bad_input() {
-        let refused = PlanError::RangeSort("sort-key sample is empty".into());
+        let refused = PlaceError::RangeSort("sort-key sample is empty".into());
         assert_eq!(WcolError::from(refused).class(), ErrorClass::Refused);
-        let invalid = PlanError::UnknownTable("t".into());
+        let invalid = PlaceError::UnknownTable("t".into());
         assert_eq!(WcolError::from(invalid).class(), ErrorClass::BadInput);
     }
 }

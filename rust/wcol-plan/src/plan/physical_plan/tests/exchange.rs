@@ -1,13 +1,12 @@
 use super::*;
-use wcol_exec::program::types::WindowFunction;
+use wcol_exec::program::types::{KeyOrder, WindowFunction};
 use wcol_exec::tasks::scan::program::RowSend;
 
 #[test]
 fn sort_and_limit_run_after_the_final_aggregate() {
     let sort = vec![SortKey {
         target: SortTarget::Column(0),
-        descending: true,
-        nulls_first: false,
+        order: KeyOrder::DESCENDING,
     }];
     let limit = Some(Limit {
         skip: 5,
@@ -31,7 +30,7 @@ fn sort_and_limit_run_after_the_final_aggregate() {
         panic!("{plan:?}");
     };
     assert_eq!((&merge.sort, merge.limit), (&sort, limit));
-    assert_eq!(merge.sink, Sink::Rows);
+    assert_eq!(merge.sink, Sink::ROWS);
 }
 
 #[test]
@@ -39,8 +38,7 @@ fn a_sorted_limited_row_scan_runs_on_every_node_then_one_root() {
     let logical = WcolLogicalPlan {
         sort: vec![SortKey {
             target: SortTarget::Column(0),
-            descending: true,
-            nulls_first: false,
+            order: KeyOrder::DESCENDING,
         }],
         limit: Some(Limit {
             skip: 2,
@@ -69,7 +67,7 @@ fn a_sorted_limited_row_scan_runs_on_every_node_then_one_root() {
             sort: logical.sort.clone(),
             limit: logical.limit,
             project: None,
-            sink: Sink::Rows,
+            sink: Sink::ROWS,
         }
     );
     assert_eq!(
@@ -89,7 +87,7 @@ fn missing_dependencies_are_rejected() {
             &nodes(1),
             &PhysicalPlannerConfig::default()
         ),
-        Err(PlanError::MissingColumn { column: 3, .. })
+        Err(PlaceError::MissingColumn { column: 3, .. })
     ));
     let dropped = WcolLogicalPlan {
         filter: vec![compare(1, CmpOp::Eq, 1)],
@@ -102,13 +100,12 @@ fn missing_dependencies_are_rejected() {
             &nodes(1),
             &PhysicalPlannerConfig::default()
         ),
-        Err(PlanError::Unsupported(_))
+        Err(PlaceError::Unsupported(_))
     ));
     let sorted_on = |plan: WcolLogicalPlan, target| WcolLogicalPlan {
         sort: vec![SortKey {
             target,
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }],
         ..plan
     };
@@ -125,13 +122,13 @@ fn missing_dependencies_are_rejected() {
             &PhysicalPlannerConfig::default(),
         );
         assert!(
-            matches!(lowered, Err(PlanError::Unsupported(msg)) if msg.contains("sort key")),
+            matches!(lowered, Err(PlaceError::Unsupported(msg)) if msg.contains("sort key")),
             "{unsortable:?}"
         );
     }
     assert!(matches!(
         lower_to_physical(&example(), &meta, &[], &PhysicalPlannerConfig::default()),
-        Err(PlanError::EmptyNodes)
+        Err(PlaceError::EmptyNodes)
     ));
 }
 
@@ -143,8 +140,7 @@ fn row_number(column: u32, partition: Vec<u32>) -> Window {
         partition,
         order: vec![SortKey {
             target: SortTarget::Column(2),
-            descending: false,
-            nulls_first: false,
+            order: KeyOrder::ASCENDING,
         }],
         at_most: None,
     }
@@ -160,7 +156,11 @@ fn windowed(windows: Vec<Window>, config: &PhysicalPlannerConfig) -> Shape {
         ..scan(vec![0, 1, 2])
     };
     let mut meta = catalog(nearby_groups());
-    meta.leaf_physical = vec![2, 2, 2];
+    meta.leaf_physical = vec![
+        Some(PhysicalType::Int64),
+        Some(PhysicalType::Int64),
+        Some(PhysicalType::Int64),
+    ];
     placed(lower_to_physical(&logical, &meta, &nodes(2), config).unwrap()).shape
 }
 

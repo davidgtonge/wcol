@@ -1,17 +1,18 @@
 //! The files of a job's tables, as planning reads them: Parquet footers, or what samples say of
 //! a CSV file.
 
+use crate::plan::refusal::bad_input;
 use std::sync::Arc;
+use wcol_data::catalog::PhysicalType;
 
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::WcolResult;
 use wcol_parquet::footer_plan::Leaf;
 use wcol_parquet::Plan;
 
 #[cfg(feature = "csv")]
 use crate::plan::csv::CsvFile;
 use crate::plan::physical_plan::ParquetMetadataCatalog;
-use crate::plan::refusal::physical_name;
 
 /// One of a job's files, shared, as a long-lived host keeps what it read of them between jobs.
 #[derive(Clone, Debug)]
@@ -96,19 +97,15 @@ impl<'a> TableFiles<'a> {
             Self::Csv(csv) => return Ok(&csv.leaves),
         };
         let [(_, first), rest @ ..] = objects.as_slice() else {
-            return Err(WcolError::new(
-                ErrorClass::BadInput,
-                "a table needs at least one object",
-            ));
+            return Err(bad_input("a table needs at least one object"));
         };
         match (rest.iter().zip(2..)).find(|((_, footer), _)| footer.leaves != first.leaves) {
             None => Ok(&first.leaves),
             Some(((id, footer), number)) => {
                 let differ = difference(&first.leaves, &footer.leaves);
-                Err(WcolError::new(
-                    ErrorClass::BadInput,
-                    format!("file {number} of a table, {id}, does not match its first: {differ}"),
-                ))
+                Err(bad_input(format!(
+                    "file {number} of a table, {id}, does not match its first: {differ}"
+                )))
             }
         }
     }
@@ -129,7 +126,7 @@ impl<'a> TableFiles<'a> {
         };
         let column = |(leaf, null_free): (&Leaf, bool)| CatalogColumn {
             name: leaf.name.clone(),
-            kind: match wcol_parquet::physical_type::is_bytes(leaf.physical) {
+            kind: match PhysicalType::is_bytes(leaf.physical) {
                 true => ColumnKind::Text,
                 false => ColumnKind::Number,
             },
@@ -204,7 +201,7 @@ fn declared(leaf: &Leaf) -> String {
     format!(
         "{} {levels} {}{} ({})",
         leaf.name,
-        physical_name(leaf.physical),
+        leaf.physical.name(),
         width.unwrap_or_default(),
         leaf.logical
     )
@@ -213,6 +210,7 @@ fn declared(leaf: &Leaf) -> String {
 #[cfg(test)]
 mod tests {
     use wcol_data::catalog::Logical;
+    use wcol_data::error::ErrorClass;
     use wcol_parquet::encoding::Physical;
 
     use super::*;

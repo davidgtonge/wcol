@@ -1,7 +1,8 @@
 //! `iceberg_table` in a build without the `iceberg` feature: no Iceberg table can be read, so
 //! none is, and a job that names one is refused.
 
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use crate::plan::refusal::refused;
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_parquet::footer_plan::Plan;
 
 use crate::plan::TableFile;
@@ -33,8 +34,5 @@ pub fn read_table_wire(_: &[u8]) -> WcolResult<String> {
 }
 
 pub(crate) fn not_built() -> WcolError {
-    WcolError::new(
-        ErrorClass::Refused,
-        "this WCOL was built without the iceberg feature, which an Iceberg table needs",
-    )
+    refused("this WCOL was built without the iceberg feature, which an Iceberg table needs")
 }

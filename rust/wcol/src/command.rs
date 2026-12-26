@@ -54,7 +54,7 @@ use std::os::fd::IntoRawFd;
 use std::path::{Path, PathBuf, MAIN_SEPARATOR};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use wcol_data::catalog::Logical;
@@ -62,7 +62,9 @@ use wcol_data::error::WcolResult;
 use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
 use crate::alloc_track;
-use crate::export::{Options, Target, Unfinished};
+use crate::export::{Options, Progress, Target, Unfinished};
+#[cfg(unix)]
+use crate::file_at::storage_failed;
 use crate::query::{is_elsewhere, Limits, Query, Table, Tables};
 use crate::run_native::{Executor, Order};
 use crate::usable_memory::{budget_of, usable_memory};
@@ -277,8 +279,8 @@ fn default_budget(share: u64) -> Result<u64, String> {
 }
 
 /// Run the query and write its answer to `out`, or as Parquet where `--output` says, then its
-/// time to stderr. An export's folder is noted in `unfinished` once it is there.
-fn answer(args: &Args, out: &mut impl Write, unfinished: &OnceLock<PathBuf>) -> Result<(), String> {
+/// time to stderr. `export` is told of an export's folder once it is there.
+fn answer(args: &Args, out: &mut impl Write, export: &Progress) -> Result<(), String> {
     let started = Instant::now();
     let table = |(name, files): (&String, &Vec<String>)| Table {
         name: name.clone(),
@@ -316,7 +318,7 @@ fn answer(args: &Args, out: &mut impl Write, unfinished: &OnceLock<PathBuf>) -> 
             (tasks, String::new())
         }
         Some((target, options)) => {
-            let ran = query.export(target, options, executor, || begin(target, unfinished));
+            let ran = query.export(target, options, executor, || begin(target, export));
             let ran = ran.map_err(|why| why.to_string())?;
             let wrote = ran.written;
             let s = if wrote.files == 1 { "" } else { "s" };
@@ -362,29 +364,34 @@ fn open(tables: Vec<Table>) -> WcolResult<(Tables, impl Fn() -> String)> {
     Ok((Tables::open(tables)?, String::new))
 }
 
+/// Wait for the process's end if a thread is ending it, which removes the folder of `export` if
+/// there is one: what the command then lacks is no failure of its own to tell of.
+fn unless_ending(export: &Progress) {
+    while export.is_ending() {
+        std::thread::park();
+    }
+}
+
 /// Begin the export to `target`, of which nothing is left if the process is stopped, or out of
-/// time ([`end_after`], which finds it in `unfinished`).
-fn begin(target: &Target, unfinished: &OnceLock<PathBuf>) -> WcolResult<Unfinished> {
+/// time ([`end_after`]): `export` has its folder for them from when it is there.
+fn begin(target: &Target, export: &Progress) -> WcolResult<Unfinished> {
     #[cfg(unix)]
-    let stopped = hold_signals().map_err(|err| format!("handling signals: {err}"))?;
-    let to = Unfinished::begin(target.clone())?;
-    unfinished.get_or_init(|| to.folder().to_path_buf());
+    let stopped = hold_signals().map_err(|err| storage_failed("handling signals", err))?;
+    let to = Unfinished::begin(target.clone(), export)?;
     #[cfg(unix)]
-    remove_if_stopped(stopped, to.folder().to_path_buf());
+    remove_if_stopped(stopped, export.clone());
     Ok(to)
 }
 
-/// End the process with an error once `limit` has passed, and remove the folder of an export
-/// that is `unfinished`; the system deletes a run's temporary files however it ends. A thread of
+/// End the process with an error once `limit` has passed, and remove the folder of an `export`
+/// that is unfinished; the system deletes a run's temporary files however it ends. A thread of
 /// its own does it, rather than the run being cancelled, so that the limit also holds while a
 /// file is opened, its footer read or the query planned, and in a step that never returns.
 #[allow(unsafe_code, reason = "the OS call that ends the process")]
-fn end_after(limit: Duration, unfinished: Arc<OnceLock<PathBuf>>) -> Result<(), String> {
+fn end_after(limit: Duration, export: Progress) -> Result<(), String> {
     let end = move || {
         std::thread::sleep(limit);
-        if let Some(folder) = unfinished.get() {
-            remove_unfinished(folder);
-        }
+        remove_unfinished(&export);
         eprintln!("the query took longer than --timeout {}", limit.as_secs());
         // At once: `exit` has Node.js close down what its other threads still use.
         // SAFETY: it only ends the process.
@@ -400,11 +407,23 @@ fn end_after(limit: Duration, unfinished: Arc<OnceLock<PathBuf>>) -> Result<(), 
         .map_err(|why| format!("start a thread: {why}"))
 }
 
-/// Remove `folder`, an unfinished export's, whose tasks still write: it may gain a file while it
-/// is removed.
-fn remove_unfinished(folder: &Path) {
+/// Have the process be ending, and remove the folder of an `export` that is unfinished, whose
+/// tasks still write. It first gets another name, under which they make no file: one made in it
+/// as it is removed would keep it there, and the export could end whole with files gone.
+fn remove_unfinished(export: &Progress) {
+    let Some(folder) = export.end() else {
+        return;
+    };
+    let mut ending = folder.clone().into_os_string();
+    ending.push(".ending");
+    // Windows renames no folder that has a file open: there it is removed where it is, which
+    // may take more than one try.
     const TRIES: usize = 100;
-    let _ = (0..TRIES).any(|_| std::fs::remove_dir_all(folder).is_ok() || !folder.exists());
+    let folder = match std::fs::rename(&folder, &ending) {
+        Ok(()) => PathBuf::from(ending),
+        Err(_) => folder,
+    };
+    let _ = (0..TRIES).any(|_| std::fs::remove_dir_all(&folder).is_ok() || !folder.exists());
 }
 
 /// The pipe that [`tell`] writes to.
@@ -442,24 +461,27 @@ fn hold_signals() -> std::io::Result<PipeReader> {
     Ok(stopped)
 }
 
-/// Have the first signal that `stopped` tells of remove `folder`, an unfinished export's, and then
-/// stop the process as it would have.
+/// Have the first signal that `stopped` tells of remove the folder of `export`, if unfinished, and
+/// then stop the process as it would have.
 #[allow(
     unsafe_code,
     reason = "the OS calls that restore a signal and raise it"
 )]
 #[cfg(unix)]
-fn remove_if_stopped(mut stopped: PipeReader, folder: PathBuf) {
+fn remove_if_stopped(mut stopped: PipeReader, export: Progress) {
     std::thread::spawn(move || {
         let mut signal = [0];
         if stopped.read_exact(&mut signal).is_err() {
             return;
         }
-        remove_unfinished(&folder);
-        // SAFETY: the signal, no longer handled, ends the process.
+        remove_unfinished(&export);
+        // SAFETY: the signal, no longer handled, ends the process. Were it blocked on this
+        // thread, a command that waits for its end would wait for ever: then it ends with the
+        // status a shell gives for the signal.
         unsafe {
             libc::signal(signal[0].into(), libc::SIG_DFL);
             libc::raise(signal[0].into());
+            libc::_exit(128 + i32::from(signal[0]));
         }
     });
 }
@@ -472,20 +494,21 @@ pub fn run(args: impl Iterator<Item = String>) -> u8 {
         println!("{told}");
         return 0;
     }
+    let export = Progress::default();
     let ran = parse_args(args.into_iter()).and_then(|args| {
-        let unfinished = Arc::new(OnceLock::new());
         if let Some(limit) = args.timeout {
-            end_after(limit, Arc::clone(&unfinished))?;
+            end_after(limit, export.clone())?;
         }
         alloc_track::fit_pages_to_budget(Some(args.budget));
         if args.output.is_some() {
             alloc_track::free_at_once(args.budget);
         }
-        answer(&args, &mut std::io::stdout().lock(), &unfinished)
+        answer(&args, &mut std::io::stdout().lock(), &export)
     });
     match ran {
         Ok(()) => 0,
         Err(why) => {
+            unless_ending(&export);
             eprintln!("{why}");
             1
         }

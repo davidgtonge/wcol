@@ -15,6 +15,7 @@ mod ast;
 mod beside;
 mod constants;
 mod cut;
+mod exists;
 mod fold;
 mod fuse;
 mod grouping_sets;

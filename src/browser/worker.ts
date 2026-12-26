@@ -15,6 +15,7 @@ import { deleteLeftSpill, openSpillFile } from "./spill.ts";
 import { runThread } from "./thread.ts";
 import { canRunThreads, startThreads, type OpenThread } from "./threads.ts";
 import { messageYield } from "./yield.ts";
+import { errorReceipt, WcolError } from "../runtime/error-class.ts";
 
 let compiled: Promise<WebAssembly.Module> | undefined;
 const footers = footerCache(FOOTER_CACHE_BYTES);
@@ -33,7 +34,7 @@ function compiledModule(): Promise<WebAssembly.Module> {
 
 async function compile(name: string): Promise<WebAssembly.Module> {
   const response = await fetch(new URL(name, import.meta.url));
-  if (!response.ok) throw new Error(`${name}: ${response.status} ${response.statusText}`);
+  if (!response.ok) throw new WcolError("retryable", `${name}: ${response.status} ${response.statusText}`);
   return WebAssembly.compileStreaming(response);
 }
 
@@ -102,7 +103,7 @@ function runQueryWorker(): void {
       try {
         post({ kind: "answer", id, answer: await answer(message) });
       } catch (error) {
-        post({ kind: "error", id, error: error instanceof Error ? error.message : String(error) });
+        post({ kind: "error", id, ...errorReceipt(error) });
       }
     });
   });

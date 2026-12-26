@@ -8,16 +8,17 @@
 //!
 //! [`inline`]: crate::plan::sql_parser::inline
 
+use crate::plan::refusal::{bad_input, refused};
 use std::ops::Range;
 use std::sync::Arc;
 
 use crate::plan::column_types::typed_step;
 use crate::plan::distributed::ParquetOutputPolicy;
-use crate::plan::execution_graph::{ExecutionPlan, TaskProgram};
+use crate::plan::execution_graph::ExecutionPlan;
 use crate::plan::job_plan::take_footers;
 use crate::plan::join_plan::plan_join;
-use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, WcolPhysicalPlan};
-use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error};
+use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, Sink, WcolPhysicalPlan};
+use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error, Table};
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
     excluded, one_value, set_joined, subquery, Answer, Expr, Inlined, Nesting, NumberKind,
@@ -27,7 +28,7 @@ use crate::plan::table_files::{TableFile, TableFiles};
 use crate::plan::union_table::{cast_floats, union_columns, written_columns};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::date::days_from_text;
-use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
@@ -106,22 +107,10 @@ impl SourceTable {
         self.numbers.as_deref().unwrap_or(&[])
     }
 
-    /// `exec`'s scans reading the table's objects where they are among all the tables': planned
-    /// over its files alone, they read from 0.
-    pub(crate) fn place(&self, exec: &mut ExecutionPlan) -> WcolResult<()> {
-        let start = self.places.start;
-        let ExecutionPlan::Graph { tasks, .. } = exec else {
-            return Ok(());
-        };
-        for task in tasks {
-            if let TaskProgram::Scan(scan) = &mut task.program {
-                scan.source.shift(start)?;
-            }
-            if let Some(work) = &mut task.work {
-                work.group += start as u32;
-            }
-        }
-        Ok(())
+    /// What planning reads of it as `name`, the table a query names: its scans read its
+    /// objects where they are among all the tables'.
+    pub(crate) fn planned(&self, name: &str) -> WcolResult<Table<'_>> {
+        Table::among(name, self.files(), self.places.start)
     }
 }
 
@@ -181,7 +170,7 @@ impl Sources {
         let table = self.tables.iter().find(|table| table.name == from);
         table.ok_or_else(|| {
             let message = format!("FROM {from} is not a table in sources");
-            WcolError::new(ErrorClass::BadInput, message)
+            bad_input(message)
         })
     }
 
@@ -364,10 +353,12 @@ fn plan_nested(
                 2
             };
             query.limit = Some(query.limit.map_or(cap, |limit| limit.min(cap)));
+            // Every row of it, whatever cap the job's answer has.
+            config.sink = Sink::ROWS;
         }
         Nesting::Table | Nesting::Merged | Nesting::Operand { .. } => {
             let rows = ParquetOutputPolicy::default().target_row_group_rows;
-            config.parquet = Some(ExportFormat::plain(rows as u32));
+            config.sink = Sink::Parquet(ExportFormat::plain(rows as u32));
             config.share_files(match nesting {
                 Nesting::Operand { count, .. } => count,
                 _ => 1,
@@ -378,21 +369,18 @@ fn plan_nested(
         Reads::Join(_) => plan_join(query, &written, sources)?.place(batch_rows, &config)?,
         Reads::Table(table) => {
             let table = sources.table(table.0)?;
-            let files = table.files();
-            let planned = plan_inlined(query, &written, files.leaves()?, table.numbers())?;
+            let leaves = table.files().leaves()?;
+            let planned = plan_inlined(query, &written, leaves, table.numbers())?;
             let output = planned.1.clone();
-            let (mut exec, plan, results) =
-                plan_logical_job(planned, files, config.max_nodes, batch_rows, &config)?;
-            table.place(&mut exec)?;
+            let table = table.planned(&planned.0.table)?;
+            let (exec, plan, results) =
+                plan_logical_job(planned, &table, config.max_nodes, batch_rows, &config)?;
             (exec, plan, StepColumns::new(results, &output))
         }
     };
     let width = columns.results.len();
     if matches!(nesting, Nesting::Listed | Nesting::Value) && width != 1 {
-        return Err(WcolError::new(
-            ErrorClass::BadInput,
-            format!("a subquery of {width} columns, not one"),
-        ));
+        return Err(bad_input(format!("a subquery of {width} columns, not one")));
     }
     Ok((exec, plan, columns))
 }
@@ -527,14 +515,11 @@ pub fn one_row(
     Ok(Some((ExecutionPlan::Footer(row_frames(batch)?), columns)))
 }
 
-fn refused(why: impl Into<String>) -> WcolError {
-    WcolError::new(ErrorClass::Refused, why.into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::plan::sql_parser::parse_sql_v0;
+    use wcol_data::error::ErrorClass;
 
     /// More than one row for a value is the request's mistake without FROM, as it is with one.
     #[test]

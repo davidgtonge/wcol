@@ -7,9 +7,10 @@
 use compact_parquet_thrift::encode::{ChunkPlace, ChunkStats, ValueRange};
 use compact_parquet_thrift::{Error, Sink, WireType, Writer};
 use wcol_data::catalog::{Logical, TimeUnit};
+use wcol_data::error::WcolResult;
 
 use super::ParquetSinkColumn;
-use crate::physical_type::{BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY};
+use wcol_data::catalog::PhysicalType;
 
 /// `Encoding`s: PLAIN, RLE of definition levels, and RLE_DICTIONARY.
 const PLAIN: i32 = 0;
@@ -39,7 +40,7 @@ impl FileFooter {
         codec: i32,
         rows: i64,
         places: &[ChunkPlace],
-    ) -> Result<(), String> {
+    ) -> WcolResult<()> {
         let total = |size: fn(&ChunkPlace) -> u64| long(places.iter().map(size).sum());
         let group = encoded(|w| {
             w.field_header(1, WireType::List)?;
@@ -63,7 +64,7 @@ impl FileFooter {
     }
 
     /// The last bytes of the file of `columns`, its footer and trailer, in pieces.
-    pub fn finish(self, columns: &[ParquetSinkColumn]) -> Result<Vec<Vec<u8>>, String> {
+    pub fn finish(self, columns: &[ParquetSinkColumn]) -> WcolResult<Vec<Vec<u8>>> {
         let mut head = encoded(|w| {
             w.field_i32(1, 1)?;
             w.field_header(2, WireType::List)?;
@@ -110,14 +111,14 @@ impl FileFooter {
 
 /// A `SchemaElement`.
 fn write_leaf(w: &mut Writer<Bytes>, column: &ParquetSinkColumn) -> Result<(), Error> {
-    w.field_i32(1, column.physical)?;
-    if column.physical == FIXED_LEN_BYTE_ARRAY {
+    w.field_i32(1, column.physical.code())?;
+    if column.physical == PhysicalType::FixedLenByteArray {
         w.field_i32(2, column.type_length)?;
     }
     w.field_i32(3, i32::from(column.optional))?;
     w.field_binary(4, column.name.as_bytes())?;
     let converted = match column.logical {
-        _ if column.physical == BYTE_ARRAY => Some(UTF8),
+        _ if column.physical == PhysicalType::ByteArray => Some(UTF8),
         Logical::Date => Some(DATE),
         _ => None,
     };
@@ -162,7 +163,7 @@ fn write_chunk(
     ];
     w.field_i64(2, long(place.offset)?)?;
     w.field_struct(3, |w| {
-        w.field_i32(1, column.physical)?;
+        w.field_i32(1, column.physical.code())?;
         w.field_header(2, WireType::List)?;
         w.list_header(WireType::I32, encodings.iter().flatten().count() as u32)?;
         for &encoding in encodings.iter().flatten() {
@@ -217,7 +218,7 @@ impl Sink for Bytes {
 }
 
 /// The struct whose fields `write` writes, and its STOP.
-fn encoded(write: impl FnOnce(&mut Writer<Bytes>) -> Result<(), Error>) -> Result<Vec<u8>, String> {
+fn encoded(write: impl FnOnce(&mut Writer<Bytes>) -> Result<(), Error>) -> WcolResult<Vec<u8>> {
     let mut writer = Writer::new(Bytes(Vec::new()));
     let written = writer.structure(write);
     written.map_err(|err| format!("parquet footer: {err}"))?;

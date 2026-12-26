@@ -10,6 +10,7 @@
 
 import type { QueryPlan } from "../runtime/coordinator/job-flow.ts";
 import type { JobPlan, JobPlanRequest } from "../runtime/coordinator/plan-dispatch.ts";
+import { WcolError } from "../runtime/error-class.ts";
 
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
@@ -40,10 +41,10 @@ export type BrowserProfile = {
 export function browserProfile(options: Partial<BrowserProfile> = {}): BrowserProfile {
   const memoryBytes = options.memoryBytes ?? DEFAULT_MEMORY_BYTES;
   if (!Number.isFinite(memoryBytes) || memoryBytes < MIN_MEMORY_BYTES || memoryBytes > MAX_MEMORY_BYTES) {
-    throw new Error(`memory budget must be ${mib(MIN_MEMORY_BYTES)} to ${mib(MAX_MEMORY_BYTES)}, not ${mib(memoryBytes)}`);
+    throw new WcolError("bad_input", `memory budget must be ${mib(MIN_MEMORY_BYTES)} to ${mib(MAX_MEMORY_BYTES)}, not ${mib(memoryBytes)}`);
   }
   const rowCap = options.rowCap ?? 10_000;
-  if (!Number.isInteger(rowCap) || rowCap < 1) throw new Error(`row cap must be a positive integer, not ${rowCap}`);
+  if (!Number.isInteger(rowCap) || rowCap < 1) throw new WcolError("bad_input", `row cap must be a positive integer, not ${rowCap}`);
   const threads = options.threads ?? 1;
   if (!Number.isInteger(threads) || threads < 1 || threads > MAX_THREADS) throw new Error(`threads must be 1 to ${MAX_THREADS}, not ${threads}`);
   return { memoryBytes: Math.floor(memoryBytes), rowCap, threads };
@@ -107,9 +108,9 @@ export function planRequestFor(profile: BrowserProfile, sql: string, table: stri
 export function admit(plan: JobPlan): QueryPlan {
   switch (plan.kind) {
     case "model":
-      throw new Error("CREATE MODEL does not run in the browser: it needs nodes that keep the training rows between rounds");
+      throw new WcolError("refused", "CREATE MODEL does not run in the browser: it needs nodes that keep the training rows between rounds");
     case "parquet":
-      throw new Error("Parquet output does not run in the browser: ask for JSON rows");
+      throw new WcolError("refused", "Parquet output does not run in the browser: ask for JSON rows");
     case "json":
       break;
   }

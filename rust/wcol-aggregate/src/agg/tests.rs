@@ -46,53 +46,6 @@ fn dictionary_entries_read_at_their_width() {
     assert_eq!(FloatEntries::Double(&double).get(0), -0.25);
 }
 
-#[test]
-fn float_keys_equal_the_kernels() {
-    let values = [
-        f64::NEG_INFINITY,
-        -1.5,
-        -0.0,
-        0.0,
-        f64::MIN_POSITIVE,
-        2.5,
-        f64::INFINITY,
-        f64::NAN,
-        -f64::NAN,
-    ];
-    for v in values {
-        let key = float_key(v);
-        assert_eq!(key, wcol_predicate::float_key::float_key(v), "{v}");
-        assert_eq!(
-            key_to_f64(key).to_bits(),
-            wcol_predicate::float_key::key_to_f64(key).to_bits(),
-            "{v}"
-        );
-    }
-}
-
-#[test]
-fn a_new_row_holds_what_merging_into_an_empty_row_does() {
-    let mut rng = Rng::new(17);
-    for _ in 0..2000 {
-        let aggs: Vec<Agg> = (0..1 + rng.below(5))
-            .map(|_| ALL[rng.below(ALL.len() as u64) as usize])
-            .collect();
-        let rw = row_words(&aggs);
-        // Any words, empty states' leftovers included; counts small enough to merge.
-        let src: Vec<u64> = (0..rw).map(|_| rng.next()).collect();
-        let mut src = src;
-        for (_, span) in spans(&aggs) {
-            src[span.start] = rng.below(3);
-        }
-        let mut merged = vec![0; rw];
-        let mut arena = Arena::new(0).unwrap();
-        merge_row(&aggs, &mut merged, &mut arena, &src, &[]).unwrap();
-        let mut new = vec![u64::MAX; rw];
-        new_row(&aggs, &mut new, &src);
-        assert_eq!(new, merged, "{aggs:?} {src:?}");
-    }
-}
-
 const ALL: [Agg; 7] = [
     Agg::Count,
     Agg::SumInt,
@@ -1192,27 +1145,6 @@ fn inputs_of_the_wrong_type_are_rejected() {
         assert_eq!(result, Err(AggError::Mismatch));
     }
     assert_eq!(rows, [0; 4]);
-}
-
-#[test]
-fn floats_are_sketched_by_the_predicates_order_key() {
-    use wcol_predicate::float_key::float_key as predicates;
-    let specials = [
-        f64::NAN,
-        -f64::NAN,
-        -0.0,
-        0.0,
-        1.5,
-        -1.5,
-        f64::INFINITY,
-        f64::MIN,
-    ];
-    for v in specials
-        .into_iter()
-        .chain((0..1000).map(|i| (i as f64 - 500.0) / 3.0))
-    {
-        assert_eq!(float_key(v), predicates(v), "{v}");
-    }
 }
 
 /// Plain text rows of `values`, packed end to end.

@@ -218,12 +218,12 @@ impl CopiedFooter {
     /// The last bytes of the file, in pieces.
     pub fn finish(self) -> WcolResult<Vec<Vec<u8>>> {
         let columns = self.sink_columns()?;
-        Ok(self.row_groups.finish(&columns)?)
+        self.row_groups.finish(&columns)
     }
 
     fn sink_columns(&self) -> WcolResult<Vec<ParquetSinkColumn>> {
         let ids: Vec<u32> = (0..).take(self.columns.len()).collect();
-        Ok(sink_columns(&self.columns, &ids)?)
+        sink_columns(&self.columns, &ids)
     }
 }
 
@@ -251,7 +251,7 @@ mod tests {
             columns: vec![CatalogColumn {
                 name: "v".into(),
                 kind: ColumnKind::Number,
-                physical: 2,
+                physical: wcol_data::catalog::PhysicalType::Int64,
                 type_length: 0,
                 logical: wcol_data::catalog::Logical::None,
                 max_def: 0,

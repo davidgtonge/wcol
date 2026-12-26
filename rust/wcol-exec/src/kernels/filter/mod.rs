@@ -2,6 +2,7 @@
 //! per dictionary entry, so the filter knows nothing about the source format.
 
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::error::WcolResult;
 use wcol_data::mask::{clear_tail, is_zero, words_for};
 use wcol_data::WcolBatch;
 use wcol_predicate::{ColumnMeta, DictScratch, Filter, Predicate};
@@ -29,7 +30,7 @@ impl BatchFilter {
         predicates: &[Predicate],
         catalog: &[CatalogColumn],
         batch_rows: usize,
-    ) -> Result<Option<Self>, String> {
+    ) -> WcolResult<Option<Self>> {
         reject_unsupported_predicates(predicates, catalog)?;
         let (mut any, mut matching) = (Vec::new(), Vec::new());
         for predicate in predicates {
@@ -37,7 +38,7 @@ impl BatchFilter {
                 Predicate::Or(branches) => {
                     let branches = (branches.iter())
                         .map(|branch| Self::from_predicates(branch, catalog, batch_rows))
-                        .collect::<Result<Option<_>, _>>()?;
+                        .collect::<WcolResult<Option<_>>>()?;
                     let Some(branches) = branches else {
                         return Ok(None);
                     };
@@ -98,7 +99,7 @@ impl BatchFilter {
         &mut self,
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
-    ) -> Result<&[u32], String> {
+    ) -> WcolResult<&[u32]> {
         let rows = batch.row_count;
         let words = words_for(rows);
         self.mask.clear();
@@ -145,14 +146,15 @@ struct Matching {
 }
 
 impl Matching {
-    fn retain(&mut self, batch: &WcolBatch<'_>, mask: &mut [u32]) -> Result<(), String> {
+    fn retain(&mut self, batch: &WcolBatch<'_>, mask: &mut [u32]) -> WcolResult<()> {
         let column = (batch.columns.iter())
             .find(|col| col.column() == self.column)
             .ok_or("filter column was not decoded")?;
         let (regex, negated) = (&mut self.regex, self.negated);
         wcol_predicate::retain_text_by(&mut self.scratch, column, mask, |text| {
             regex.is_match(text) != negated
-        })
+        })?;
+        Ok(())
     }
 }
 
@@ -163,7 +165,7 @@ fn keep_any(
     branches: &mut [BatchFilter],
     batch: &WcolBatch<'_>,
     mask: &mut [u32],
-) -> Result<(), String> {
+) -> WcolResult<()> {
     let mut tested = 0;
     while tested < branches.len() && !is_zero(mask) {
         let kept = branches[tested].select(batch, Some(mask))?;
@@ -182,14 +184,14 @@ fn keep_any(
 
 /// `LIKE` and a regular expression test strings; on a numeric column each is an error when the
 /// filter is built.
-pub fn reject_unsupported_predicates(
+fn reject_unsupported_predicates(
     predicates: &[Predicate],
     catalog: &[CatalogColumn],
-) -> Result<(), String> {
+) -> WcolResult<()> {
     for predicate in predicates {
         if let Predicate::Like { column, .. } | Predicate::Regex { column, .. } = predicate {
             if catalog.get(*column as usize).map(|c| c.kind) != Some(ColumnKind::Text) {
-                return Err("LIKE and regular expressions need a text column".to_string());
+                return Err("LIKE and regular expressions need a text column".into());
             }
         }
     }

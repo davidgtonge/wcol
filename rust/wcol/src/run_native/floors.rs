@@ -3,6 +3,7 @@
 //! table sized to its share ([`reserve`]). The pool that holds what is reserved, and grants the
 //! rest, is [`memory`].
 
+use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::tasks::reduce::frame_bytes;
 use wcol_exec::tasks::reduce::program::SpillTarget;
 use wcol_exec::tasks::{finalise, join, reduce, scan};
@@ -99,11 +100,27 @@ pub(super) fn reserve(
 }
 
 /// The task at `at` of `tasks` cannot open, for `error`.
-fn opened(tasks: &[ExecutionTask], at: usize, error: String) -> NativeError {
+fn opened(tasks: &[ExecutionTask], at: usize, error: WcolError) -> NativeError {
     NativeError::Open {
         task: tasks[at].id,
-        error: error.into(),
+        error,
     }
+}
+
+/// A table's config that cannot be made or sized, with its class.
+fn config_error(error: reduce::ConfigError) -> WcolError {
+    WcolError::new(reduce::config_class(error), format!("{error:?}"))
+}
+
+/// A table its task cannot hold, with the class it has at run time.
+fn unsupported(error: reduce::Unsupported) -> WcolError {
+    WcolError::new(error.class(), format!("{error:?}"))
+}
+
+/// A finaliser that cannot be sized, with the class it has at run time.
+fn finalise_error(error: finalise::FinaliseError) -> WcolError {
+    let text = format!("{error:?}");
+    WcolError::new(WcolError::from(error).class(), text)
 }
 
 /// The planned floors' sum.
@@ -138,7 +155,7 @@ fn sized_tables(
             floors: floors.saturating_add(host),
             budget,
         },
-        Unsizable::Table { at, error } => opened(tasks, at, format!("{error:?}")),
+        Unsizable::Table { at, error } => opened(tasks, at, config_error(error)),
     })
 }
 
@@ -173,18 +190,18 @@ fn scan_floor(bytes: u64, turns: Turns) -> ScanFloor {
 
 /// The config of the table `program`'s task holds, which the host sizes to a share: a
 /// reducer's that spills, or a merging finaliser's; `None` for any other task.
-fn table_config(program: &TaskProgram, slots: Slots) -> Result<Option<reduce::Config>, String> {
+fn table_config(program: &TaskProgram, slots: Slots) -> Result<Option<reduce::Config>, WcolError> {
     match program {
         TaskProgram::Reducer(reducer) if reducer.spill.is_some() => {
             reduce::config(reducer, BUDGET_SHARE, frame_bytes(slots.output))
                 .map(Some)
-                .map_err(|e| format!("{e:?}"))
+                .map_err(unsupported)
         }
         TaskProgram::Finaliser(finaliser) => match finaliser.input {
             finalise::FinaliseInput::Merge { spill_target, .. } => {
                 finalise::config(finaliser, spill_target, BUDGET_SHARE)
                     .map(Some)
-                    .map_err(|e| format!("{e:?}"))
+                    .map_err(finalise_error)
             }
             finalise::FinaliseInput::Stream | finalise::FinaliseInput::Rows => Ok(None),
         },
@@ -239,7 +256,7 @@ fn task_floor(
     ports: &TaskPorts,
     slots: Slots,
     turns: Turns,
-) -> Result<Floor, String> {
+) -> Result<Floor, WcolError> {
     let bytes = floor(program, ports, slots)? as u64;
     Ok(Floor {
         bytes,
@@ -252,31 +269,32 @@ fn task_floor(
 }
 
 /// A task's floor, its slots included, as its kind sums it: a reducer's opens its table small
-/// and asks for each growth (section 6). Each also holds its session's own structures.
-fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize, String> {
+/// and asks for each growth (section 6). Each also holds its session's own structures. A task
+/// that cannot be sized fails with its kind's message and class, as it would opening.
+fn floor(program: &TaskProgram, ports: &TaskPorts, slots: Slots) -> Result<usize, WcolError> {
     let session = (ports.inputs as usize + ports.outputs as usize) * PORT_BYTES + SESSION_BYTES;
     let kind = match program {
         TaskProgram::Scan(program) => {
-            scan::task::task_bytes(program, slots, ports.outputs as usize)
-                .map_err(|e| e.to_string())
+            scan::task::task_bytes(program, slots, ports.outputs as usize).map_err(WcolError::from)
         }
         TaskProgram::Reducer(program) => {
             reduce::config(program, BUDGET_SHARE, frame_bytes(slots.output))
-                .map_err(|e| format!("{e:?}"))
+                .map_err(unsupported)
                 .and_then(|config| {
-                    reduce::task_bytes(&config, slots, RUN_PARTS).map_err(|e| format!("{e:?}"))
+                    reduce::task_bytes(&config, slots, RUN_PARTS).map_err(config_error)
                 })
         }
         TaskProgram::Finaliser(program) => {
-            finalise::task_bytes(program, BUDGET_SHARE, slots, RUN_PARTS)
-                .map_err(|e| format!("{e:?}"))
+            finalise::task_bytes(program, BUDGET_SHARE, slots, RUN_PARTS).map_err(finalise_error)
         }
         TaskProgram::Join(program) => {
-            join::task_bytes(program, slots, ports.outputs as usize).map_err(|e| e.to_string())
+            join::task_bytes(program, slots, ports.outputs as usize).map_err(WcolError::from)
         }
     }?;
-    kind.checked_add(session)
-        .ok_or_else(|| "the task's floor is larger than memory".into())
+    kind.checked_add(session).ok_or(WcolError::new(
+        ErrorClass::Refused,
+        "the task's floor is larger than memory",
+    ))
 }
 
 #[cfg(test)]
@@ -293,6 +311,115 @@ mod tests {
             computed: Vec::new(),
             steps: Vec::new(),
         })
+    }
+
+    /// A scan with one chunk, which ends past the 128 TiB of a file the scanner reads.
+    fn scan_past_the_scanner() -> TaskProgram {
+        let id = wcol_data::catalog::CatalogColumn {
+            name: "id".into(),
+            kind: wcol_data::catalog::ColumnKind::Number,
+            physical: wcol_data::catalog::PhysicalType::Int64,
+            type_length: 0,
+            logical: wcol_data::catalog::Logical::None,
+            max_def: 0,
+            max_rep: 0,
+            null_free: false,
+        };
+        let chunk = scan::program::ingest::IngestGroupChunk {
+            column: 0,
+            offset: 1 << 47,
+            codec: 1,
+            length: 100,
+            dict_encoded: false,
+            uncompressed: 100,
+            encodings: Some(1),
+            dictionary_bytes: None,
+            int_range: None,
+        };
+        let group = scan::program::ingest::IngestGroup {
+            source: 0,
+            row_group: 0,
+            rows: 10,
+            chunks: vec![chunk],
+            deleted: Default::default(),
+        };
+        TaskProgram::Scan(scan::program::ScanProgram {
+            batch_rows: 512,
+            catalog: vec![id],
+            source: scan::program::ScanSource {
+                input: scan::program::ScanInput::Parquet(scan::program::RowGroups {
+                    groups: vec![group],
+                    scan: Default::default(),
+                }),
+                claim_units: Vec::new(),
+            },
+            computed: Vec::new(),
+            filter: Vec::new(),
+            output: scan::program::ScanOutput::Rows(scan::program::Rows {
+                columns: vec![0],
+                keep: scan::program::Keep::All,
+                send: scan::program::RowSend::Coordinator,
+            }),
+        })
+    }
+
+    /// A task whose floor cannot be summed fails the run with the class its kind gives the
+    /// failure, not a bug's: a scan the scanner refuses is refused, and a host is told so.
+    #[test]
+    fn a_floor_that_cannot_be_summed_keeps_its_class() {
+        let ports = TaskPorts {
+            inputs: 0,
+            outputs: 1,
+            sink: false,
+            tier: 0,
+        };
+        let slots = Slots {
+            input: 0,
+            output: 32 << 10,
+        };
+        let refused = floor(&scan_past_the_scanner(), &ports, slots).unwrap_err();
+        let error = NativeError::Open {
+            task: 4,
+            error: refused,
+        };
+        assert_eq!(error.class(), wcol_data::error::ErrorClass::Refused);
+        assert_eq!(
+            error.to_string(),
+            "task 4 did not open: the scan task cannot open: scanner: column 0 of row group 0 \
+             ends past 128 TiB of its file"
+        );
+        // A reducer's and a finaliser's keep their text, a config's as its fields are printed.
+        // A table past what `usize` counts is WCOL's limit on a valid plan, as a floor is.
+        let past_memory = config_error(reduce::ConfigError::TooLarge);
+        assert_eq!(past_memory.class(), ErrorClass::Refused);
+        assert_eq!(past_memory.as_str(), "TooLarge");
+        let merge = finalise_error(finalise::FinaliseError::Unsupported(
+            reduce::Unsupported::Config(reduce::ConfigError::TooLarge),
+        ));
+        assert_eq!(merge.class(), ErrorClass::Refused);
+        assert_eq!(merge.as_str(), "Unsupported(Config(TooLarge))");
+        let most = Slots {
+            input: 0,
+            output: usize::MAX - SESSION_BYTES,
+        };
+        let stream = finaliser(finalise::FinaliseInput::Stream);
+        let summed = floor(&stream, &ports, most).unwrap_err();
+        assert_eq!(summed.class(), ErrorClass::Refused);
+        assert_eq!(summed.as_str(), "the task's floor is larger than memory");
+        let invalid = config_error(reduce::ConfigError::Invalid(
+            wcol_aggregate::Invalid::KeyParts,
+        ));
+        assert_eq!(invalid.class(), ErrorClass::Bug);
+        let no_memory = unsupported(reduce::Unsupported::Config(
+            reduce::ConfigError::OutOfMemory,
+        ));
+        assert_eq!(no_memory.class(), wcol_data::error::ErrorClass::Retryable);
+        assert_eq!(no_memory.as_str(), "Config(OutOfMemory)");
+        let pairs = finalise_error(finalise::FinaliseError::Unsupported(
+            reduce::Unsupported::Config(reduce::ConfigError::OutOfMemory),
+        ));
+        assert_eq!(pairs.class(), wcol_data::error::ErrorClass::Retryable);
+        assert_eq!(pairs.as_str(), "Unsupported(Config(OutOfMemory))");
     }
 
     /// A graph's scans take turns only when every task moves rows: one task that groups, and

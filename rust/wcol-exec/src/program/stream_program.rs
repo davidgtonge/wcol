@@ -1,7 +1,9 @@
 //! Task programs: opcodes, cursor, catalog encoding.
 
-use wcol_data::catalog::{CatalogColumn, Logical, TimeUnit};
+use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType, TimeUnit};
 use wcol_data::error::{WcolError, WcolResult};
+
+use super::codec::{read_u8, LogicalWireError};
 
 /// The first byte of every task program.
 pub const PROGRAM_TAG: u8 = 0xFF;
@@ -119,47 +121,13 @@ impl<'a> PlanCursor<'a> {
 
     /// A logical type as [`encode_logical`] writes it.
     pub fn logical(&mut self) -> WcolResult<Logical> {
-        let flag = |byte: u8| match byte {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(WcolError::from("logical type flag is invalid")),
-        };
-        let unit = |byte: u8| match byte {
-            0 => Ok(TimeUnit::Millis),
-            1 => Ok(TimeUnit::Micros),
-            2 => Ok(TimeUnit::Nanos),
-            3 => Ok(TimeUnit::Seconds),
-            _ => Err(WcolError::from("time unit is invalid")),
-        };
-        Ok(match self.u8()? {
-            0 => Logical::None,
-            1 => Logical::String,
-            2 => Logical::Enum,
-            3 => Logical::Json,
-            4 => Logical::Bson,
-            5 => Logical::Uuid,
-            6 => Logical::Float16,
-            7 => Logical::Null,
-            8 => Logical::Interval,
-            9 => Logical::Date,
-            10 => Logical::Integer {
-                bits: self.u8()?,
-                signed: flag(self.u8()?)?,
-            },
-            11 => Logical::Decimal {
-                precision: self.u8()?,
-                scale: self.u8()?,
-            },
-            12 => Logical::Time {
-                unit: unit(self.u8()?)?,
-                utc: flag(self.u8()?)?,
-            },
-            13 => Logical::Timestamp {
-                unit: unit(self.u8()?)?,
-                utc: flag(self.u8()?)?,
-            },
-            14 => Logical::Other(i16::from_le_bytes(self.array()?)),
-            _ => return Err(WcolError::from("logical type is invalid")),
+        let mut rest = self.rest();
+        let logical = read_logical(&mut rest);
+        self.at = self.bytes.len() - rest.len();
+        logical.map_err(|err| match err {
+            LogicalWireError::Invalid(why) => why.into(),
+            // It reads bytes and checks them, so its only other failure is their end.
+            _ => "truncated plan".into(),
         })
     }
 
@@ -171,7 +139,8 @@ impl<'a> PlanCursor<'a> {
                 1 => ColumnKind::Text,
                 _ => return Err(WcolError::from("column kind is invalid")),
             };
-            let physical = i32::from_le_bytes(cur.array()?);
+            let physical = PhysicalType::from_code(i32::from_le_bytes(cur.array()?))
+                .ok_or_else(|| WcolError::from("column physical type is invalid"))?;
             let type_length = i32::from_le_bytes(cur.array()?);
             let max_def = cur.u8()?;
             let max_rep = cur.u8()?;
@@ -232,6 +201,52 @@ pub fn encode_logical(out: &mut Vec<u8>, logical: Logical) {
     }
 }
 
+/// A logical type as [`encode_logical`] writes it, off the front of `cur`.
+pub fn read_logical(cur: &mut &[u8]) -> Result<Logical, LogicalWireError> {
+    let flag = |byte: u8| match byte {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(LogicalWireError::Invalid("logical type flag is invalid")),
+    };
+    let unit = |byte: u8| match byte {
+        0 => Ok(TimeUnit::Millis),
+        1 => Ok(TimeUnit::Micros),
+        2 => Ok(TimeUnit::Nanos),
+        3 => Ok(TimeUnit::Seconds),
+        _ => Err(LogicalWireError::Invalid("time unit is invalid")),
+    };
+    Ok(match read_u8(cur)? {
+        0 => Logical::None,
+        1 => Logical::String,
+        2 => Logical::Enum,
+        3 => Logical::Json,
+        4 => Logical::Bson,
+        5 => Logical::Uuid,
+        6 => Logical::Float16,
+        7 => Logical::Null,
+        8 => Logical::Interval,
+        9 => Logical::Date,
+        10 => Logical::Integer {
+            bits: read_u8(cur)?,
+            signed: flag(read_u8(cur)?)?,
+        },
+        11 => Logical::Decimal {
+            precision: read_u8(cur)?,
+            scale: read_u8(cur)?,
+        },
+        12 => Logical::Time {
+            unit: unit(read_u8(cur)?)?,
+            utc: flag(read_u8(cur)?)?,
+        },
+        13 => Logical::Timestamp {
+            unit: unit(read_u8(cur)?)?,
+            utc: flag(read_u8(cur)?)?,
+        },
+        14 => Logical::Other(i16::from_le_bytes([read_u8(cur)?, read_u8(cur)?])),
+        _ => return Err(LogicalWireError::Invalid("logical type is invalid")),
+    })
+}
+
 pub fn encode_catalog(out: &mut Vec<u8>, catalog: &[CatalogColumn]) {
     out.extend_from_slice(&(catalog.len() as u32).to_le_bytes());
     for column in catalog {
@@ -240,7 +255,7 @@ pub fn encode_catalog(out: &mut Vec<u8>, catalog: &[CatalogColumn]) {
             wcol_data::catalog::ColumnKind::Text => 1u8,
         };
         out.push(kind);
-        out.extend_from_slice(&column.physical.to_le_bytes());
+        out.extend_from_slice(&column.physical.code().to_le_bytes());
         out.extend_from_slice(&column.type_length.to_le_bytes());
         out.push(column.max_def);
         out.push(column.max_rep);
@@ -285,7 +300,7 @@ mod tests {
         let column = |logical| CatalogColumn {
             name: "a.b".into(),
             kind: ColumnKind::Number,
-            physical: 1,
+            physical: PhysicalType::Int32,
             type_length: 0,
             logical,
             max_def: 1,
@@ -344,7 +359,7 @@ mod tests {
         let column = |name: String| CatalogColumn {
             name,
             kind: ColumnKind::Text,
-            physical: 6,
+            physical: PhysicalType::ByteArray,
             type_length: 0,
             logical: Logical::String,
             max_def: 1,

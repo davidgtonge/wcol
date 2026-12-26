@@ -53,12 +53,11 @@ impl Partitioning {
 pub(super) fn aggregate_exchange(
     plan: &WcolLogicalPlan,
     hash: &HashAggregateConfig,
-    estimated_groups: u64,
-    source_rows: u64,
+    rows: Rows,
     metadata: &ParquetMetadataCatalog,
-    shards: bool,
-) -> Result<Option<Partitioning>, PlanError> {
-    let exchange = hash_exchange_for(plan, hash, estimated_groups, source_rows, metadata, shards)?;
+    writers: Writers,
+) -> Result<Option<Partitioning>, PlaceError> {
+    let exchange = hash_exchange_for(plan, hash, rows, metadata, writers)?;
     let group_by = plan
         .aggregate()
         .map_or(&[][..], |agg| agg.group_by.as_slice());
@@ -74,7 +73,7 @@ pub(super) fn range_exchange_for(
     node_count: usize,
     estimated_sort_bytes: u64,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Option<Vec<Vec<Literal>>>, PlanError> {
+) -> Result<Option<Vec<Vec<Literal>>>, PlaceError> {
     if node_count < 2 || plan.limit.is_some() {
         return Ok(None);
     }
@@ -82,7 +81,7 @@ pub(super) fn range_exchange_for(
         estimated_sort_bytes,
         wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32,
     )
-    .ok_or(PlanError::Unsupported(
+    .ok_or(PlaceError::Unsupported(
         "sort working set exceeds partition memory budget",
     ))?;
     let splits =
@@ -102,7 +101,7 @@ pub(super) fn window_exchange_for(
     row_bytes: u64,
     config: &PhysicalPlannerConfig,
     metadata: &ParquetMetadataCatalog,
-) -> Result<Option<Partitioning>, PlanError> {
+) -> Result<Option<Partitioning>, PlaceError> {
     let keys = wcol_exec::kernels::window::shared_partition(windows);
     // The scans hash source columns, as an aggregate's exchange does.
     let hashable = |key: &u32| metadata.leaf_physical.get(*key as usize).is_some();
@@ -112,7 +111,7 @@ pub(super) fn window_exchange_for(
     let hash = &config.hash_aggregate;
     let partitions = match hash.reducers {
         Some(fixed) if fixed > 1 && !fixed.is_power_of_two() => {
-            return Err(PlanError::Unsupported(
+            return Err(PlaceError::Unsupported(
                 "hash reducer override must be a power of two",
             ));
         }
@@ -194,7 +193,7 @@ pub(super) const GROUP_ONLY_DISTINCT_MIN_GROUPS: u64 = 4096;
 pub(super) const FEW_VALUES_DICTIONARY_BYTES: u64 = 64 * 1024;
 
 /// Every chunk of `column` is dictionary-encoded with a small dictionary.
-pub(super) fn few_valued_key(column: u32, metadata: &ParquetMetadataCatalog) -> bool {
+pub(crate) fn few_valued_key(column: u32, metadata: &ParquetMetadataCatalog) -> bool {
     metadata
         .leaf_dictionary_bytes
         .get(column as usize)
@@ -227,16 +226,15 @@ pub(super) fn many_groups(
 }
 
 /// The hash exchange of an aggregate: its keys and partitions, at least two, or `None` for the
-/// gather plan. `shards`: the result is written as one Parquet shard per partition, so there are
-/// no more of them than memory holds writers for.
+/// gather plan. With a writer for each partition there are no more of them than memory holds
+/// writers for.
 pub(super) fn hash_exchange_for(
     plan: &WcolLogicalPlan,
     hash: &HashAggregateConfig,
-    estimated_groups: u64,
-    source_rows: u64,
+    rows: Rows,
     metadata: &ParquetMetadataCatalog,
-    shards: bool,
-) -> Result<Option<(HashKeys, u32)>, PlanError> {
+    writers: Writers,
+) -> Result<Option<(HashKeys, u32)>, PlaceError> {
     let leaf_physical = metadata.leaf_physical.as_slice();
     let Some(agg) = plan.aggregate() else {
         return Ok(None);
@@ -245,7 +243,7 @@ pub(super) fn hash_exchange_for(
     // keeps apart: a gather scan has one port, so one computation.
     let several = distinct_columns(&agg.aggregates).len() > 1;
     let gather = || match several {
-        true => Err(PlanError::Unsupported(
+        true => Err(PlaceError::Unsupported(
             "COUNT(DISTINCT) of several columns without a hash exchange",
         )),
         false => Ok(None),
@@ -276,14 +274,14 @@ pub(super) fn hash_exchange_for(
         // the ceiling the planner keeps for its own choice.
         Some(fixed) => {
             if !fixed.is_power_of_two() {
-                return Err(PlanError::Unsupported(
+                return Err(PlaceError::Unsupported(
                     "hash reducer override must be a power of two",
                 ));
             }
             if fixed as usize > wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS
                 || fixed > port_cap
             {
-                return Err(PlanError::Unsupported(
+                return Err(PlaceError::Unsupported(
                     "hash reducer count exceeds the per-node output stream limit",
                 ));
             }
@@ -293,13 +291,16 @@ pub(super) fn hash_exchange_for(
             // Each family has its own reducers: the most in all are shared between them. A
             // partition written as a shard is one shard whatever its families.
             let mut hash = hash.clone();
-            let shards = if shards { hash.max_shards } else { u32::MAX };
+            let shards = match writers {
+                Writers::EachPartition => hash.max_shards,
+                Writers::One => u32::MAX,
+            };
             hash.max_reducers = (hash.max_reducers / families)
                 .min(shards)
                 .clamp(1, port_cap);
             auto_reducer_count(
-                estimated_groups,
-                source_rows,
+                rows.groups,
+                rows.source,
                 group_state_bytes(&agg.aggregates),
                 &hash,
             )?
@@ -316,7 +317,7 @@ pub(super) fn hash_exchange_for(
     // alone would put each large model's users on one reducer.
     let group_only = keys.len() > agg.group_by.len()
         && !agg.group_by.is_empty()
-        && many_groups(&agg.group_by, reducers, metadata, source_rows);
+        && many_groups(&agg.group_by, reducers, metadata, rows.source);
     let keys = match keys.get(agg.group_by.len()) {
         Some(&value) if !group_only => HashKeys::GroupsAndValue(value),
         _ => HashKeys::Groups,

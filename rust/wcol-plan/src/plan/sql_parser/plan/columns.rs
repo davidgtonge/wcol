@@ -1,8 +1,10 @@
 //! The columns a query reads, and those the scan computes from them.
 
 use super::case::null_if;
+use super::exact::exact_number;
 use super::literal::expr_to_literal;
 use super::{interval, scaled, Column, Miss, NumberKind, Numbers, PlanError, TYPED};
+use crate::plan::sql_parser::fold::is_constant;
 use crate::plan::sql_parser::lower::same_name;
 use crate::plan::sql_parser::{BinOp, Expr, Ident, Number};
 use wcol_data::catalog::{ColumnKind, TimeUnit};
@@ -51,6 +53,7 @@ impl<'q, 'a> Columns<'q, 'a> {
         }
         match expr {
             Expr::Ident(_) | Expr::Qualified { .. } => Ok(column_id(expr, self.table)?),
+            Expr::Resolved { column, .. } => Ok(*column),
             Expr::Str(text) => self.add(ColumnExpr::Constant(Value::Text(text.to_string()))),
             Expr::Binary { .. } if interval::beside(expr) => match interval::moved(expr) {
                 Some((time, by)) => self.later(time, by),
@@ -85,6 +88,35 @@ impl<'q, 'a> Columns<'q, 'a> {
         }
     }
 
+    /// `expr` resolved, for an operand read more than once: each reading of a nested one would
+    /// resolve all it holds again. A constant stays as written, as what it is beside settles it,
+    /// and so does a `||`, its parts resolved: one that it is a part of runs them together.
+    pub(super) fn once<'e>(&mut self, expr: &Expr<'e>) -> Result<Expr<'e>, PlanError> {
+        let written = matches!(expr, Expr::Null | Expr::Number(_));
+        if written || is_constant(expr) || exact_number(expr).is_some() {
+            return Ok(expr.clone());
+        }
+        Ok(match expr {
+            Expr::Binary {
+                op: op @ BinOp::Concat,
+                left,
+                right,
+            } => Expr::Binary {
+                op: *op,
+                left: Box::new(self.once(left)?),
+                right: Box::new(self.once(right)?),
+            },
+            Expr::Cast { expr, to } if casts_to_text(*to) => Expr::Cast {
+                expr: Box::new(self.once(expr)?),
+                to: *to,
+            },
+            _ => Expr::Resolved {
+                column: self.resolve(expr)?,
+                kind: self.number_kind(expr),
+            },
+        })
+    }
+
     /// The constant column of the number `expr` writes, if it is one. A negated literal is the
     /// literal: `-1` is no arithmetic on a constant column. A float is DuckDB's DOUBLE; DuckDB
     /// reads one written with a point as a DECIMAL, which agrees with it to about 15 digits.
@@ -108,7 +140,9 @@ impl<'q, 'a> Columns<'q, 'a> {
     /// `left % right`: by 0 it is NULL, of a DECIMAL held in a double too, not the double's NaN.
     fn remainder(&mut self, left: &Expr<'_>, right: &Expr<'_>) -> Result<u32, PlanError> {
         if self.jumping([left, right])? == NumberKind::Decimal {
-            return self.arithmetic(ArithOp::Rem, left, &null_if(right, &Expr::Int(0)));
+            let left = self.once(left)?;
+            let right = null_if(&self.once(right)?, &Expr::Int(0));
+            return self.arithmetic(ArithOp::Rem, &left, &right);
         }
         self.arithmetic(ArithOp::Rem, left, right)
     }

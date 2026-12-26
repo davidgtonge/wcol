@@ -20,9 +20,11 @@ pub fn filter_word<T: Copy>(values: &[T], predicate: impl Fn(T) -> bool) -> u32 
     }
 }
 
-/// AND `bits` onto mask word `word_idx`.
+/// AND `bits` onto mask word `word_idx`. A word past the mask is a caller's row arithmetic
+/// gone wrong, and would pass rows unfiltered: checked in debug builds, at no cost in release.
 #[inline]
 pub fn and_word(mask: &mut [u32], word_idx: usize, bits: u32) {
+    debug_assert!(word_idx < mask.len(), "mask word {word_idx} past the mask");
     if let Some(word) = mask.get_mut(word_idx) {
         *word &= bits;
     }
@@ -33,6 +35,10 @@ pub fn and_word(mask: &mut [u32], word_idx: usize, bits: u32) {
 /// A 32-row block spans at most two words.
 #[inline]
 pub fn and_bits(mask: &mut [u32], start: usize, bits: u32, n: u32) {
+    debug_assert!(
+        n == 0 || start >> 5 < mask.len(),
+        "row {start} past the mask"
+    );
     if n == 0 || mask.is_empty() {
         return;
     }

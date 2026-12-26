@@ -19,7 +19,7 @@ use wcol_data::error::{WcolError, WcolResult};
 use wcol::answer::Answer;
 use wcol::arrow_c::{ArrowArray, ArrowArrayStream, ArrowSchema, ArrowTable};
 use wcol::query::{Column, Query};
-use wcol::run_native::Threads;
+use wcol::Threads;
 
 /// `query`'s answer as record batches, otherwise as [`Query::answer`]'s.
 pub fn record_batches(

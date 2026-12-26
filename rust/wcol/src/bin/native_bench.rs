@@ -55,11 +55,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
-use wcol::alloc_track;
 use wcol::native_job::{footer, json_job, plan, run_job, NativeTable, Out};
-use wcol::run_native::{Executor, NativeRun, Order, Source, Threads};
-use wcol::usage::usage;
 use wcol_data::error::ErrorClass;
+use wcol_host::alloc_track;
+use wcol_host::run_native::{Executor, NativeRun, Order, Source, Threads};
+use wcol_host::usage::usage;
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::{parse_hints, Host, Job, PlannerHints};
 use wcol_plan::plan::job_plan::PlanRequest;

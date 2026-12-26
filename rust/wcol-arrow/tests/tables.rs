@@ -16,7 +16,7 @@ use arrow_cast::cast;
 use arrow_schema::{DataType, Field, Schema};
 use serde_json::Value;
 use wcol::query::{Limits, Query, Table, Tables};
-use wcol::run_native::{Executor, Threads};
+use wcol::{Executor, Threads};
 use wcol_data::error::{ErrorClass, WcolResult};
 
 const HITS: &str = "data/hits_subset_500k.parquet";

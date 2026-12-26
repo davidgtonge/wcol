@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use wcol::alloc_track::{reset_peak, snapshot};
 use wcol::query::{Limits, Query, Table, Tables};
-use wcol::run_native::Threads;
+use wcol::Threads;
 use wcol_arrow::{record_batches, RecordBatches};
+use wcol_host::alloc_track::{reset_peak, snapshot};
 
 const MIB: usize = 1 << 20;
 const MEMORY: usize = 192 * MIB;

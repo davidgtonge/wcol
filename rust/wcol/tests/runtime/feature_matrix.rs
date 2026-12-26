@@ -41,11 +41,7 @@ use wcol_parquet::codec::Codec;
 
 /// Cases WCOL refuses today and should one day run, by what each needs.
 const KNOWN_GAPS: &[(&str, &[&str])] = &[
-    ("a table named in another case", &["X02"]),
-    (
-        "text functions: regexp_extract, and regexp_replace with flags",
-        &["E14", "E17"],
-    ),
+    ("text functions: regexp_extract", &["E17"]),
     (
         "date and time functions and literals",
         &["E29", "E30", "E31", "E32", "F59", "F60", "F61", "F62"],

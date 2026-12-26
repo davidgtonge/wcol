@@ -262,3 +262,8 @@ pub async fn arrow_table(stream: SendableRecordBatchStream) -> Result<ArrowTable
 fn failed(why: WcolError) -> DataFusionError {
     DataFusionError::External(Box::new(why))
 }
+
+/// The examples of its document, compiled as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/datafusion.md")]
+struct Examples;

@@ -121,11 +121,11 @@ impl<'a> Parser<'a> {
     }
 
     /// Whether the token is a name that may alias what precedes it: not a word that goes on
-    /// with a join or a set operation.
+    /// with a join, a set operation or the rows to fetch, unless it is quoted.
     fn alias_follows(&self) -> bool {
         let words = "join inner left right full cross natural semi anti asof positional on using \
-                     union intersect except qualify";
-        self.is_name() && !words.split(' ').any(|word| self.cur_is(word))
+                     union intersect except qualify fetch";
+        self.is_name() && (self.is_quoted() || !words.split(' ').any(|word| self.cur_is(word)))
     }
 
     /// Whether the token is `word`, an identifier in any case.
@@ -220,6 +220,16 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Whether the token is a name in quotes, so no keyword.
+    fn is_quoted(&self) -> bool {
+        self.lx.s[self.cur.start..].starts_with('"')
+    }
+
+    /// Whether the token is the keyword `word`, which is then consumed.
+    fn eat_keyword(&mut self, word: &str) -> PResult<bool> {
+        Ok(!self.is_quoted() && self.eat_ident_word(word)?)
+    }
+
     /// Whether the token is `word`, an identifier in any case, which is then consumed.
     fn eat_ident_word(&mut self, word: &str) -> PResult<bool> {
         let found = self.cur_is(word);
@@ -254,6 +264,27 @@ impl<'a> Parser<'a> {
                 self.cur.start,
             ))
         }
+    }
+
+    /// What follows `trim(`, up to its `)`: `[BOTH | LEADING | TRAILING] [[found] FROM] text`, or
+    /// `text, found`.
+    fn parse_trim(&mut self, both: Ident<'a>) -> PResult<Expr<'a>> {
+        let name = if self.eat_keyword("leading")? {
+            Ident("ltrim")
+        } else if self.eat_keyword("trailing")? {
+            Ident("rtrim")
+        } else {
+            self.eat_keyword("both")?;
+            both
+        };
+        let mut args = match self.cur.kind {
+            TokKind::KwFrom => Vec::new(),
+            _ => self.parse_expr_list()?,
+        };
+        if args.len() < 2 && self.eat(TokKind::KwFrom)? {
+            args.insert(0, self.parse_expr_bp(0)?);
+        }
+        Ok(Expr::Call { name, args })
     }
 
     /// Whether a `(` follows the token, which calls the aggregate it names.

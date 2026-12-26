@@ -143,3 +143,8 @@ fn taken(mut batch: ArrowArray, schema: &SchemaRef) -> Result<RecordBatch, Arrow
     };
     RecordBatch::try_new(Arc::clone(schema), columns.into_parts().1)
 }
+
+/// The examples of its document, compiled as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/arrow.md")]
+struct Examples;

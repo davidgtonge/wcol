@@ -211,8 +211,10 @@ impl<'a> Parser<'a> {
             _ => count.lex.into(),
         };
         // `INTERVAL '1' "day"` is of no unit, and named day.
-        let quoted = self.lx.s[self.cur.start..].starts_with('"');
-        if self.cur.kind == TokKind::Ident && !quoted && interval_unit(self.cur.lex).is_some() {
+        if self.cur.kind == TokKind::Ident
+            && !self.is_quoted()
+            && interval_unit(self.cur.lex).is_some()
+        {
             // Before a unit, one number alone: `'1 year 2' MONTH` is no interval of DuckDB's.
             if text.trim().parse::<i64>().is_err() {
                 return Err(ParseError::unsupported(
@@ -543,8 +545,8 @@ impl<'a> Parser<'a> {
 
     /// What follows `name(`, up to its `)`: `extract(unit FROM expr)` as `extract('unit', expr)`,
     /// `position(found IN text)` as `strpos(text, found)`, `substring(text FROM start FOR length)`
-    /// as with commas, `ifnull(a, b)` as `coalesce(a, b)`, and `if(predicate, then, otherwise)` as
-    /// the `CASE` it is.
+    /// as with commas, `trim(LEADING found FROM text)` as `ltrim(text, found)`, `ifnull(a, b)` as
+    /// `coalesce(a, b)`, and `if(predicate, then, otherwise)` as the `CASE` it is.
     fn parse_call(&mut self, name: Ident<'a>) -> PResult<Expr<'a>> {
         let is = |function: &str| name.0.eq_ignore_ascii_case(function);
         if is("if") {
@@ -562,6 +564,9 @@ impl<'a> Parser<'a> {
             self.expect(TokKind::KwFrom)?;
             let args = vec![unit, self.parse_expr_bp(0)?];
             return Ok(Expr::Call { name, args });
+        }
+        if is("trim") {
+            return self.parse_trim(name);
         }
         let mut args = match self.cur.kind {
             TokKind::RParen => Vec::new(),

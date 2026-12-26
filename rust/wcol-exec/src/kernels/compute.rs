@@ -233,6 +233,7 @@ impl Kind {
             | ColumnExpr::TruncMinute { .. }
             | ColumnExpr::DatePart { .. }
             | ColumnExpr::DateTrunc { .. }
+            | ColumnExpr::DateSub { .. }
             | ColumnExpr::AddInterval { .. } => {
                 let constant = |id: u32| match computed.iter().find(|c| c.id == id)?.expr {
                     ColumnExpr::Constant(Value::Int(value)) => Some(value),
@@ -362,6 +363,7 @@ impl Computing {
                 | ColumnExpr::TruncMinute { .. }
                 | ColumnExpr::DatePart { .. }
                 | ColumnExpr::DateTrunc { .. }
+                | ColumnExpr::DateSub { .. }
                 | ColumnExpr::AddInterval { .. } => {
                     ints + column.expr.inputs().count() * batch_rows * size_of::<i64>()
                 }

@@ -61,6 +61,11 @@ fn a_function_plans_as_the_expression_it_is() {
             "CONCAT(a, 'x')",
             "CASE WHEN a IS NOT NULL THEN a ELSE '' END || 'x'",
         ),
+        ("TRIM(BOTH 'x' FROM a)", "TRIM(a, 'x')"),
+        ("TRIM(LEADING 'x' FROM a)", "LTRIM(a, 'x')"),
+        ("TRIM(TRAILING FROM a)", "RTRIM(a)"),
+        ("TRIM(FROM a)", "TRIM(a)"),
+        ("DATESUB('Month', d, ts)", "DATE_SUB('month', d, ts)"),
         (
             "DATE_DIFF('month', d, ts)",
             "(EXTRACT(YEAR FROM ts) * 12 + EXTRACT(MONTH FROM ts)) \
@@ -93,6 +98,10 @@ fn a_function_of_what_it_does_not_take_is_refused() {
         "YEAR(n)",
         "DATE_DIFF('week', d, d)",
         "DATE_DIFF('day', n, d)",
+        "DATE_SUB('day', n, d)",
+        "DATE_SUB('epoch', d, d)",
+        "TRIM(a, b)",
+        "TRIM(a, 'x', 'y')",
         "SQRT(a)",
         "POWER(n, d)",
         "LOG(a)",
@@ -159,10 +168,26 @@ fn an_operand_read_twice_is_planned_once() {
         assert!(planned.is_ok(), "{open}{close}: {planned:?}");
     }
     // Of dates, which no number is.
-    let (open, close) = ("CASE WHEN DATE_DIFF('month', d, ", ") > 1 THEN d END");
-    let nested = format!("{}d{}", open.repeat(26), close.repeat(26));
-    let planned = plan(&nested);
-    assert!(planned.is_ok(), "{open}{close}: {planned:?}");
+    for (levels, open, close) in [
+        (26, "CASE WHEN DATE_DIFF('month', d, ", ") > 1 THEN d END"),
+        (20, "CASE WHEN DATE_SUB('month', d, ", ") > 1 THEN d END"),
+        (20, "CASE WHEN DATE_SUB('month', ", ", d) > 1 THEN d END"),
+    ] {
+        let nested = format!("{}d{}", open.repeat(levels), close.repeat(levels));
+        let planned = plan(&nested);
+        assert!(planned.is_ok(), "{open}{close}: {planned:?}");
+    }
+    // Of texts.
+    for (open, close) in [
+        ("TRIM(", ", '/.')"),
+        ("LTRIM(", ")"),
+        ("REGEXP_REPLACE(", ", 'b+', 'c', 'g')"),
+        ("REGEXP_REPLACE(CONCAT(", ", 'x'), 'b+', 'c')"),
+    ] {
+        let nested = format!("{}a{}", open.repeat(20), close.repeat(20));
+        let planned = plan(&nested);
+        assert!(planned.is_ok(), "{open}{close}: {planned:?}");
+    }
 }
 
 /// The separator is joined with the texts of a `||`, not to the text they make.

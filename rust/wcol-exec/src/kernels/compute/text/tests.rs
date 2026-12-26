@@ -5,7 +5,7 @@ use wcol_data::DictRef;
 
 use crate::kernels::compute::tests::{limits, strings, text_column, Rng};
 use crate::kernels::compute::{Computing, Kind, Limits};
-use crate::program::compute::{ColumnExpr, Computed, TextMap};
+use crate::program::compute::{ColumnExpr, Computed, Matches, TextMap};
 
 /// Batches of 2 rows and `text_bytes` of text a batch, no dictionary.
 fn bytes_limits(text_bytes: usize) -> Limits {
@@ -20,6 +20,7 @@ fn regexp(pattern: &str, replacement: &str) -> TextMap {
     TextMap::RegexpReplace {
         pattern: pattern.into(),
         replacement: replacement.into(),
+        matches: Matches::First,
     }
 }
 
@@ -36,7 +37,7 @@ fn a_replacement_writes_within_its_growth() {
         let mut replace = Replace::new(pattern, replacement).unwrap();
         for value in ["", "a", "aaaa", "http://www.x.org/y", "ab\nab"] {
             let mut out = Vec::new();
-            replace.replace_into(value.as_bytes(), &mut out);
+            replace.replace_first(value.as_bytes(), &mut out);
             let most = Growth::of(&regexp(pattern, replacement))
                 .most(value.len(), 1)
                 .unwrap();
@@ -343,6 +344,10 @@ fn maps_give_what_duckdb_does() {
         to: to.into(),
     };
     let substring = |start, length| TextMap::Substring { start, length };
+    let trim = |ends, of: &str| TextMap::Trim {
+        ends,
+        of: of.into(),
+    };
     let split = |separator: &str, part| TextMap::SplitPart {
         separator: separator.into(),
         part,
@@ -379,11 +384,17 @@ fn maps_give_what_duckdb_does() {
             "HELLO, ΩΜΈΓΑ ẞ ᾼ ᾈ ŉ ǰ ﬃ Ȿ I",
         ),
         (TextMap::Upper, "", ""),
-        (TextMap::Trim, "\u{3000} \u{A0}a b\u{2002} ", "a b"),
-        (TextMap::Trim, "\ta\n", "\ta\n"),
-        (TextMap::TrimStart, "\u{3000} a b\u{A0} ", "a b\u{A0} "),
-        (TextMap::TrimEnd, "\u{3000} a b\u{A0} ", "\u{3000} a b"),
-        (TextMap::TrimEnd, "  ", ""),
+        (
+            trim(Ends::Both, " é\u{3000}"),
+            "\u{3000} éa éb\u{3000}é ",
+            "a éb",
+        ),
+        (trim(Ends::Both, " é"), "\ta\n", "\ta\n"),
+        (trim(Ends::Start, " é"), "é a é", "a é"),
+        (trim(Ends::End, " é"), "é a é", "é a"),
+        (trim(Ends::End, " "), "  ", ""),
+        (trim(Ends::Both, ""), " a ", " a "),
+        (trim(Ends::Both, "\0\u{7F}"), "\u{7F}\0a?\0", "a?"),
         (replace("bc", "x"), "abcabcb", "axaxb"),
         (replace("aa", "b"), "aaa", "ba"),
         (replace("", "x"), "abc", "abc"),
@@ -422,12 +433,16 @@ fn a_case_takes_at_most_half_again_the_bytes() {
 #[test]
 fn maps_of_rows_and_entries_match_each_value_mapped() {
     const PIECES: [&str; 8] = ["a", "B", " ", "\u{3000}", "ß", "Ω", "ab", "ᾳ"];
+    let trim = |ends, of: &str| TextMap::Trim {
+        ends,
+        of: of.into(),
+    };
     let maps = [
         TextMap::Lower,
         TextMap::Upper,
-        TextMap::Trim,
-        TextMap::TrimStart,
-        TextMap::TrimEnd,
+        trim(Ends::Both, " \u{3000}"),
+        trim(Ends::Start, " a"),
+        trim(Ends::End, "Ωß"),
         TextMap::Replace {
             from: "ab".into(),
             to: "xyz".into(),
@@ -441,6 +456,11 @@ fn maps_of_rows_and_entries_match_each_value_mapped() {
             length: None,
         },
         regexp("a(.)", r"\1\1"),
+        TextMap::RegexpReplace {
+            pattern: "a|(ß?)".into(),
+            replacement: r"-\1\1".into(),
+            matches: Matches::All,
+        },
         TextMap::Affix {
             before: "<".into(),
             after: "ab>".into(),

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_plan::plan::job::{ExportTo, Job, JobRequest, PlannerHints};
+use wcol_plan::plan::job::{Dialect, ExportTo, Job, JobRequest, PlannerHints};
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::output_plan::OutputLayout;
 use wcol_plan::plan::ExecutionPlan;
@@ -82,6 +82,7 @@ pub fn parquet_job(
             target_file_bytes: options.target_file_bytes.unwrap_or(1),
             target_row_group_rows: options.target_row_group_rows.unwrap_or(ROW_GROUP_ROWS),
         },
+        dialect: Dialect::default(),
         hints,
     }
 }

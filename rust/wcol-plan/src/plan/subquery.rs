@@ -15,6 +15,8 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
+#[cfg(feature = "trino")]
+use crate::plan::column_types::alike;
 use crate::plan::column_types::typed_step;
 use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::ExecutionPlan;
@@ -161,6 +163,8 @@ impl Sources {
                 name: &table.name,
                 columns: leaves.iter().map(|leaf| leaf.name.as_str()).collect(),
                 joins_on: leaves.iter().map(|leaf| joins_on(leaf.physical)).collect(),
+                #[cfg(feature = "trino")]
+                alike: leaves.iter().map(alike).collect(),
                 rows: files.iter().map(|(_, file)| file.rows()).sum(),
                 values: Box::new(|leaf| integers_between(files, leaf)),
             })
@@ -170,7 +174,10 @@ impl Sources {
 
     /// Table `from`.
     pub fn table(&self, from: &str) -> WcolResult<&SourceTable> {
-        let table = self.tables.iter().find(|table| table.name == from);
+        let table = self
+            .tables
+            .iter()
+            .find(|table| table.name.eq_ignore_ascii_case(from));
         table.ok_or_else(|| {
             let message = format!("FROM {from} is not a table in sources");
             bad_input(message)

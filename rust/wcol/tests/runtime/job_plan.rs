@@ -4060,7 +4060,7 @@ mod iceberg {
         let mut metadata = vec![read(metadata)];
         let (table, files) = loop {
             let so_far: Vec<&[u8]> = metadata.iter().map(Vec::as_slice).collect();
-            match read_table("t", sql, &so_far).unwrap() {
+            match read_table("t", sql.map(Into::into), &so_far).unwrap() {
                 TableRead::Next(files) => metadata.extend(files.iter().map(part)),
                 TableRead::Whole { table, files } => break (table, files),
             }

@@ -252,6 +252,15 @@ pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, '
     found
 }
 
+/// Calls `visit` on `query`, as parsed, and on every query nested in it, at any depth.
+#[cfg(feature = "trino")]
+pub(super) fn visit_queries<'a>(query: &mut Written<'a>, visit: &mut impl FnMut(&mut Written<'a>)) {
+    visit(query);
+    for (_, nested) in nested_mut(query) {
+        visit_queries(nested, visit);
+    }
+}
+
 /// The queries `source` nests, in order, onto `found`: a JOIN's are those of its left side, its
 /// right side and then its ON.
 fn sourced<'s, 'a>(source: &'s mut Source<'a>, found: &mut Vec<Nested<'s, 'a>>) {

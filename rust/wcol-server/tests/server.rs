@@ -736,6 +736,15 @@ fn the_command_learns_athenas_tables_with_a_containers_role() {
         ("salaries".to_owned(), described(true)),
     ]);
     let (_command, address) = command(&served, &athena);
+    let healthy = |address: &str| {
+        let asked = std::process::Command::new(env!("CARGO_BIN_EXE_wcol-server"))
+            .arg("--health")
+            .env("WCOL_LISTEN", address)
+            .output();
+        asked.unwrap().status.success()
+    };
+    assert!(healthy(address.strip_prefix("http://").unwrap()));
+    assert!(!healthy("127.0.0.1:1"));
     // A query of a WITH is no table, and needs none of its name.
     let sql =
         r#"WITH big AS (SELECT id FROM "db"."Events" WHERE id > 397) SELECT COUNT(*) FROM big"#;

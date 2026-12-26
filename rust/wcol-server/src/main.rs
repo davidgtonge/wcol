@@ -28,6 +28,9 @@
 //! - `--cache BYTES`: the most of the disk under `TMPDIR` for blocks of the tables' files. It goes
 //!   with the process.
 //!
+//! `wcol-server --health` alone asks the server at `WCOL_LISTEN` whether it answers queries, for a
+//! container without a shell.
+//!
 //! Each of these, but `--table`, may be in the environment instead, `--at-once` as `WCOL_AT_ONCE`.
 //! A flag goes before it.
 //!
@@ -61,7 +64,7 @@ use wcol_server::server::{Server, Settings, Tables};
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "usage: wcol-server --table NAME=NAMESPACE.TABLE [--table ...] [<sql>], or \
-                     wcol-server --athena DATABASE; \
+                     wcol-server --athena DATABASE, or wcol-server --health; \
                      [--dialect duckdb|trino] [--listen ADDRESS] [--at-once N] [--heavy BYTES] [--threads N] [--memory BYTES] \
                      [--time-limit SECONDS] [--row-cap N] [--cache BYTES]. \
                      Each but --table may be in the environment: WCOL_ATHENA=DATABASE, WCOL_AT_ONCE=N";
@@ -76,6 +79,8 @@ const TIME_LIMIT: Duration = Duration::from_secs(30);
 const WAIT: Duration = Duration::from_secs(5);
 /// Well under a client's patience with one request.
 const HOLD: Duration = Duration::from_secs(2);
+/// It answers at once, whatever its queries do.
+const HEALTH_LIMIT: Duration = Duration::from_secs(3);
 const REFRESH: Duration = Duration::from_secs(5);
 /// Rather an answer a minute old than none while a catalog restarts.
 const STALE: Duration = Duration::from_secs(60);
@@ -150,8 +155,12 @@ fn end_when_told() {
 }
 
 fn run() -> Result<(), String> {
+    let given: Vec<String> = env::args().skip(1).collect();
+    if given == ["--health"] {
+        return health(&set("WCOL_LISTEN").unwrap_or_else(|| LISTEN.into()));
+    }
     // The last of a flag counts.
-    let args = parse_args(from_environment().chain(env::args().skip(1)))?;
+    let args = parse_args(from_environment().chain(given))?;
     match args.run {
         Run::One { sql, tables } => {
             let lake = lake(args.cache)?;
@@ -197,6 +206,12 @@ fn run() -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// An error unless the server at `address` answers queries.
+fn health(address: &str) -> Result<(), String> {
+    let asked = ureq::get(&format!("http://{address}/health")).timeout(HEALTH_LIMIT);
+    asked.call().map(drop).map_err(|why| why.to_string())
 }
 
 fn one(

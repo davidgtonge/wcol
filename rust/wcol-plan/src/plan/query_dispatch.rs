@@ -21,7 +21,7 @@ use crate::plan::result::{
     window_task_steps,
 };
 use crate::plan::scans::{best_units_first, node_scans, scan_output, top_k_ranges};
-#[cfg(feature = "native")]
+#[cfg(feature = "trino")]
 use crate::plan::sql_parser::from_trino;
 use crate::plan::sql_parser::{
     arrange, break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Dialect,
@@ -268,7 +268,7 @@ pub(crate) fn read_sql<'s>(
     let mut written = parse_query(sql.text).map_err(unparsed)?;
     match sql.dialect {
         Dialect::DuckDb => {}
-        #[cfg(feature = "native")]
+        #[cfg(feature = "trino")]
         Dialect::Trino => from_trino(&mut written, tables, names)
             .map_err(|err| sql_error(err).context("Trino's SQL may mean another thing here"))?,
     }

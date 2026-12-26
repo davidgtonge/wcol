@@ -47,7 +47,8 @@ On ECS and Kubernetes:
 
 - **Its role**: the task role on ECS, or the service account's on EKS.
 - **Disk**: the cache and what queries spill are under `/tmp`. If the container's own disk is read-only, mount a volume there. Do not mount memory, as it would count towards the limit. The cache is empty after a restart.
-- **Health**: `GET /health` on port 8080 is `ok` once queries are answered. ECS and Kubernetes ignore the image's own health check, so give it to the load balancer or the pod's probes.
+- **Health**: `GET /health` on port 8080 is `ok` once queries are answered. ECS and Kubernetes ignore the image's own health check, so give it to the load balancer or the pod's probes. For a check that is a command, there is `/usr/local/bin/wcol-server --health`.
+- **No shell**: the image has none, nor a package manager. `kubectl debug` can bring one beside it.
 - **User**: it runs as user 10001, needs no privileges, and takes a read-only disk.
 - **Copies**: run one. Only the copy that ran a query knows it, so a client whose next request reached another would be told there is no such query.
 - **Restarts**: it stops at once when told to. The queries running then are lost, and so are answers not yet fetched.

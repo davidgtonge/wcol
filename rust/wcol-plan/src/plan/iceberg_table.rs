@@ -13,7 +13,7 @@ use wcol_iceberg::{
 use wcol_parquet::footer_plan::Plan;
 use wcol_predicate::Predicate;
 
-#[cfg(feature = "native")]
+#[cfg(feature = "trino")]
 use crate::plan::column_types::alike;
 use crate::plan::iceberg_deletes::position_rows;
 use crate::plan::iceberg_files::{as_table, with_deleted, without_rows};
@@ -164,7 +164,7 @@ fn table_filters(name: &str, sql: Sql<'_>, columns: &[Column]) -> Vec<Vec<Predic
     let shape = TableShape {
         name,
         columns: columns.iter().map(|column| column.name).collect(),
-        #[cfg(feature = "native")]
+        #[cfg(feature = "trino")]
         alike: footer.leaves.iter().map(alike).collect(),
         rows: 0,
         values: Box::new(|_| None),

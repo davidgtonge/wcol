@@ -11,7 +11,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-#[cfg(feature = "native")]
+#[cfg(feature = "trino")]
 use crate::plan::column_types::alike;
 use crate::plan::column_types::typed_step;
 use crate::plan::distributed::ParquetOutputPolicy;
@@ -171,7 +171,7 @@ impl Sources {
                     .iter()
                     .map(|leaf| leaf.name.as_str())
                     .collect(),
-                #[cfg(feature = "native")]
+                #[cfg(feature = "trino")]
                 alike: first.leaves().iter().map(alike).collect(),
                 rows: files.iter().map(|(_, file)| file.rows()).sum(),
                 values: Box::new(|leaf| integers_between(files, leaf)),

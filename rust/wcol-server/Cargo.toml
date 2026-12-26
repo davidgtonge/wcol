@@ -16,7 +16,7 @@ wcol-exec = { path = "../wcol-exec" }
 wcol-http = { path = "../wcol-http" }
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-remote = { path = "../wcol-remote" }
-wcol-plan = { path = "../wcol-plan", features = ["native", "iceberg"] }
+wcol-plan = { path = "../wcol-plan", features = ["trino", "iceberg"] }
 mimalloc = "0.1.52"
 # SHA-256, which names blocks, and random numbers: rustls has it built already.
 ring = "0.17"

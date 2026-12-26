@@ -23,8 +23,10 @@ regex-syntax = { version = "0.8.11", default-features = false, optional = true }
 
 [features]
 default = []
-# Trino's SQL, whose regular expressions it reads.
-native = ["dep:regex-syntax"]
+# What only native hosts do: a JSON job's rows handed on typed.
+native = []
+# Trino's SQL, and so Athena's, whose regular expressions it reads: `wcol-server`'s alone.
+trino = ["native", "dep:regex-syntax"]
 # Tables of CSV files (`docs/csv.md`), which only the native host opens.
 csv = ["wcol-exec/csv"]
 # `CREATE MODEL`: plans its k-means. Without it the planner refuses the job.

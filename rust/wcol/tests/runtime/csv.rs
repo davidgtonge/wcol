@@ -154,6 +154,17 @@ fn a_column_typed_text_reads_what_its_samples_missed() {
     assert!(failed.contains("can be typed VARCHAR alone"), "{failed}");
 }
 
+/// A text column orders as bytes whatever it spells, as DuckDB orders a VARCHAR: one of digits
+/// with a value past BIGINT did not.
+#[test]
+fn text_that_spells_integers_orders_as_bytes() {
+    let text = "id\n9\n10\n99999999999999999999\n123\n";
+    let sql = "SELECT id FROM t ORDER BY id";
+    let answered = typed_answer("digits", text.as_bytes(), sql, &[("id", "VARCHAR")]).unwrap();
+    let rows = r#"[["10"],["123"],["9"],["99999999999999999999"]]"#;
+    assert!(answered.contains(rows), "{answered}");
+}
+
 /// Rows `1,row`, and quoted fields whose lines look like rows of a 9. They lie across every place
 /// the file may be cut, so every split but the first starts inside one, and go on long enough
 /// after it for a scan to send some of those lines before any scan finds the fault.

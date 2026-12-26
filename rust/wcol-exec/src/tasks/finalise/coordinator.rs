@@ -16,7 +16,7 @@ use crate::program::types::{SortKey, Window};
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_parquet::codec::Codec;
 
-const COORDINATOR_WIRE_VERSION: u8 = 10;
+const COORDINATOR_WIRE_VERSION: u8 = 11;
 
 /// One column of a Parquet file a task writes, in output order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,6 +133,10 @@ pub enum CoordinatorStep {
     /// drop the rest as they land ([`GroupOrder`](super::values::GroupOrder)).
     Keep(u32),
     Sort(Vec<SortKey>),
+    /// The columns of the rows that are integer sums a task before made: `i64`, or exact
+    /// decimal text in a batch where one outgrew `i64`. A sort orders them as integers; any
+    /// other text is a table's, and orders as bytes whatever it spells.
+    IntegerSums(Vec<u32>),
     /// Each row with a column for each window, once every row is in (`kernels::window`).
     Window(Vec<Window>),
     Limit {
@@ -223,6 +227,13 @@ pub fn encode_coordinator_steps(steps: &[CoordinatorStep]) -> Vec<u8> {
                 out.push(7);
                 push_u32(&mut out, *column);
             }
+            CoordinatorStep::IntegerSums(columns) => {
+                out.push(9);
+                push_u32(&mut out, columns.len() as u32);
+                for column in columns {
+                    push_u32(&mut out, *column);
+                }
+            }
             #[cfg(feature = "coordinator")]
             CoordinatorStep::Json { columns, row_cap } => {
                 out.push(6);
@@ -276,6 +287,7 @@ fn decode_coordinator_step(bytes: &mut &[u8]) -> Result<CoordinatorStep, Logical
         },
         7 => CoordinatorStep::Keep(read_u32(bytes)?),
         8 => CoordinatorStep::Window(read_list(bytes, decode_window)?),
+        9 => CoordinatorStep::IntegerSums(read_list(bytes, read_u32)?),
         #[cfg(feature = "coordinator")]
         6 => CoordinatorStep::Json {
             columns: read_result_columns(bytes)?,

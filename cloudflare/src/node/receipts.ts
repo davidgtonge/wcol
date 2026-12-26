@@ -4,7 +4,6 @@
  */
 import type { ExportObject } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { receiptError, WcolError } from "../../../src/runtime/error-class.ts";
-import { parseJsonObject } from "../http.ts";
 
 /** One edge's send, and how long the task it reaches took to accept all of it. */
 export type EdgeAdmit = { partition: number; waitMs: number; sentAt: number };
@@ -39,10 +38,20 @@ const isExportObject = (value: unknown): value is ExportObject =>
   Array.isArray(value.partitionValues) &&
   value.partitionValues.every((part) => typeof part === "string");
 
+/**
+ * A body's fields. The node always ends its body with a receipt or a failure's, so a body that
+ * is no JSON at all (empty, or cut short) was lost on the way: another attempt may get it whole.
+ * JSON that is not an object is the node's mistake.
+ */
 function receiptFields(body: Uint8Array, what: string): Record<string, unknown> {
-  const parsed = parseJsonObject(new TextDecoder().decode(body));
-  if (parsed.kind === "invalid") throw new WcolError("bug", `${what} receipt: ${parsed.error}`);
-  return parsed.value;
+  let value: unknown;
+  try {
+    value = JSON.parse(new TextDecoder().decode(body));
+  } catch {
+    throw new WcolError("retryable", `${what} receipt did not arrive whole: ${body.byteLength} bytes that are not JSON`);
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw new WcolError("bug", `${what} receipt is not a JSON object`);
+  return value as Record<string, unknown>;
 }
 
 /**

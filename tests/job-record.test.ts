@@ -8,6 +8,9 @@ import {
   readJobRecord,
   requireJobRecord,
 } from "../cloudflare/src/coordinator/record.ts";
+import type { GraphJobContext } from "../cloudflare/src/coordinator/context.ts";
+import { liveSnapshot } from "../cloudflare/src/coordinator/live-status.ts";
+import { graphJobStatus } from "../cloudflare/src/coordinator/submit.ts";
 import { WcolError } from "../src/runtime/error-class.ts";
 import { openJob } from "./helpers/job-record.ts";
 
@@ -73,6 +76,48 @@ describe("reading a stored job record", () => {
     assert.equal(readJobRecord({ ...openJob(), reducerRuntime: "container" }), undefined);
     assert.equal(readJobRecord({ ...openJob(), reducerRuntime: "container", reducerInstance: "huge" }), undefined);
     assert.equal(readJobRecord({ ...openJob(), reducerInstance: "basic" }), undefined);
+  });
+});
+
+describe("every record the coordinator writes", () => {
+  it("reads back as it was written, whatever its failure said", () => {
+    const messages = ["connection reset", "", "x".repeat(10_000)];
+    const classes = ["retryable", "bad_input", "refused", "bug"] as const;
+    const starts = [
+      openJob({ state: "accepted" }),
+      openJob(),
+      openJob({ failedAttempts: 1, error: "", errorClass: "retryable" }),
+      openJob({ executionAttempt: MAX_ATTEMPTS, failedAttempts: MAX_ATTEMPTS - 1 }),
+      openJob({ publishing: 1 }),
+      openJob({ publishing: 1, publishFailures: MAX_ATTEMPTS - 1 }),
+      openJob({ reducerRuntime: "container", reducerInstance: "standard-1", maxActiveIngress: 4 }),
+    ];
+    const written = [
+      ...starts,
+      ...starts.flatMap((job) => messages.flatMap((message) => classes.map((errorClass) => failedAttempt(job, errorClass, message).record))),
+      ...starts.flatMap((job) => results.filter((result) => result.kind === job.kind).map((result) => completedJob(job, result))),
+    ];
+    const states = new Set(written.map((record) => record.state));
+    assert.deepEqual([...states].sort(), ["accepted", "completed", "failed", "running"]);
+    for (const record of written) assert.deepEqual(readJobRecord(structuredClone(record)), record, JSON.stringify(record).slice(0, 300));
+  });
+
+  it("keeps a job whose attempt failed without a message for the attempt that follows", () => {
+    const { record, step } = failedAttempt(openJob(), "retryable", "");
+    assert.deepEqual(step, { kind: "attempt" });
+    assert.deepEqual([record.state, record.state === "running" ? record.error : undefined], ["running", ""]);
+    assert.deepEqual(readJobRecord(structuredClone(record)), record);
+  });
+});
+
+describe("a stored record that cannot be read", () => {
+  it("is a mistake of ours where the job is asked for, and no job only when nothing is stored", async () => {
+    const holding = (stored: unknown) => ({ store: { get: async () => stored }, live: new Map() }) as unknown as GraphJobContext;
+    assert.equal(await liveSnapshot(holding(undefined), "job", 0), null);
+    const unreadable = { ...openJob(), state: "paused" };
+    const isBug = (error: unknown) => error instanceof WcolError && error.errorClass === "bug";
+    await assert.rejects(liveSnapshot(holding(unreadable), "job", 0), isBug);
+    await assert.rejects(graphJobStatus(holding(unreadable), "job"), isBug);
   });
 });
 

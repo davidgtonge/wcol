@@ -399,8 +399,8 @@ impl Columns<'_, '_> {
                 ))
             }
         };
-        let to = counted(field, per_year, to);
-        let from = counted(field, per_year, from);
+        let to = counted(field, per_year, &self.once(to)?);
+        let from = counted(field, per_year, &self.once(from)?);
         self.resolve(&binary(BinOp::Sub, to, from))
     }
 }

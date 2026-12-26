@@ -392,8 +392,8 @@ pub enum Expr<'a> {
         right: Box<Expr<'a>>,
     },
 
-    /// `left [NOT] BETWEEN low AND high`, which lowering makes comparisons, but for one in
-    /// another's value, which the planner does.
+    /// `left [NOT] BETWEEN low AND high`, which lowering makes comparisons where it is a
+    /// term of a clause's condition, and the planner elsewhere.
     Between {
         left: Box<Expr<'a>>,
         low: Box<Expr<'a>>,

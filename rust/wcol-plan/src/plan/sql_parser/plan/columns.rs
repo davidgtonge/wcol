@@ -89,15 +89,31 @@ impl<'q, 'a> Columns<'q, 'a> {
     }
 
     /// `expr` resolved, for an operand read more than once: each reading of a nested one would
-    /// resolve all it holds again. A constant stays as written, as what it is beside settles it.
+    /// resolve all it holds again. A constant stays as written, as what it is beside settles it,
+    /// and so does a `||`, its parts resolved: one that it is a part of runs them together.
     pub(super) fn once<'e>(&mut self, expr: &Expr<'e>) -> Result<Expr<'e>, PlanError> {
         let written = matches!(expr, Expr::Null | Expr::Number(_));
         if written || is_constant(expr) || exact_number(expr).is_some() {
             return Ok(expr.clone());
         }
-        Ok(Expr::Resolved {
-            column: self.resolve(expr)?,
-            kind: self.number_kind(expr),
+        Ok(match expr {
+            Expr::Binary {
+                op: op @ BinOp::Concat,
+                left,
+                right,
+            } => Expr::Binary {
+                op: *op,
+                left: Box::new(self.once(left)?),
+                right: Box::new(self.once(right)?),
+            },
+            Expr::Cast { expr, to } if casts_to_text(*to) => Expr::Cast {
+                expr: Box::new(self.once(expr)?),
+                to: *to,
+            },
+            _ => Expr::Resolved {
+                column: self.resolve(expr)?,
+                kind: self.number_kind(expr),
+            },
         })
     }
 

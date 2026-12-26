@@ -158,6 +158,24 @@ fn an_operand_read_twice_is_planned_once() {
         let planned = plan(&nested);
         assert!(planned.is_ok(), "{open}{close}: {planned:?}");
     }
+    // Of dates, which no number is.
+    let (open, close) = ("CASE WHEN DATE_DIFF('month', d, ", ") > 1 THEN d END");
+    let nested = format!("{}d{}", open.repeat(26), close.repeat(26));
+    let planned = plan(&nested);
+    assert!(planned.is_ok(), "{open}{close}: {planned:?}");
+}
+
+/// The separator is joined with the texts of a `||`, not to the text they make.
+#[test]
+fn a_joined_argument_of_concat_ws_is_joined_with_the_rest() {
+    for (arg, part) in [("a || b", "a || b"), ("CAST(n AS VARCHAR)", "n || ''")] {
+        let joined = plan(&format!("CONCAT_WS('-', 'x', {arg})"));
+        let written = format!(
+            "SUBSTRING('-x' || CASE WHEN ({arg}) IS NOT NULL THEN '-' || {part} ELSE '' END, 2)"
+        );
+        assert!(joined.is_ok(), "{arg}: {joined:?}");
+        assert_eq!(joined, plan(&written), "{arg}");
+    }
 }
 
 /// A BETWEEN in another's value, which lowering leaves whole, plans as its comparisons do.

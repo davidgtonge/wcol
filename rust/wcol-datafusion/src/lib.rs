@@ -69,12 +69,17 @@ impl WcolTable {
     ) -> Result<Self> {
         let asked = Asked {
             tables,
-            sql: sql.into(),
+            sql: sql.into().trim_end().trim_end_matches(';').into(),
             limits,
             threads,
         };
         // An answer's columns are known before its rows are made, and dropped it makes no more.
         let schema = RecordBatchReader::schema(&asked.answer(Arc::default())?);
+        if asked.sql.contains(';') {
+            // In a constant, or before a comment, around which no query can be put.
+            let part = asked.part("1 AS n", &[], Some(0)).answer(Arc::default());
+            part.map_err(|why| why.context("a WCOL query with something after its `;`"))?;
+        }
         let mut names = HashSet::new();
         for field in schema.fields() {
             if !names.insert(field.name().to_lowercase()) {
@@ -90,7 +95,8 @@ impl Asked {
     /// `columns` of its answer's rows, those that `filters` keep and at most `limit` of them. WCOL
     /// may have to run a query whole before one around it, so for all of an answer ask itself.
     fn part(&self, columns: &str, filters: &[String], limit: Option<usize>) -> Self {
-        let mut sql = format!("SELECT {columns} FROM ({}) AS t", self.sql);
+        // On a line of its own, as the query may end in a comment.
+        let mut sql = format!("SELECT {columns} FROM ({}\n) AS t", self.sql);
         if !filters.is_empty() {
             sql += &format!(" WHERE {}", filters.join(" AND "));
         }
@@ -133,11 +139,12 @@ impl TableProvider for WcolTable {
         &self,
         filters: &[&Expr],
     ) -> Result<Vec<TableProviderFilterPushDown>> {
-        let support = |filter: &&Expr| match filter::sql(filter, &self.schema) {
+        let support = |sql: Option<String>| match sql {
             Some(_) => TableProviderFilterPushDown::Inexact,
             None => TableProviderFilterPushDown::Unsupported,
         };
-        Ok(filters.iter().map(support).collect())
+        let filters = filter::each(filters.iter().copied(), &self.schema);
+        Ok(filters.into_iter().map(support).collect())
     }
 
     async fn scan(
@@ -152,9 +159,10 @@ impl TableProvider for WcolTable {
             None => Arc::clone(&self.schema),
         };
         let whole = schema == self.schema && filters.is_empty() && limit.is_none();
-        let filters: Vec<String> = (filters.iter())
-            .filter_map(|filter| filter::sql(filter, &self.schema))
-            .collect();
+        let filters = filter::each(filters, &self.schema);
+        // The first rows of all are not the first of those that a filter keeps.
+        let limit = limit.filter(|_| filters.iter().all(Option::is_some));
+        let filters: Vec<String> = filters.into_iter().flatten().collect();
         let scan = Scan {
             asked: match whole {
                 true => self.asked.clone(),
@@ -240,7 +248,8 @@ fn as_table(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
 }
 
 /// All that `stream` gives, such as a `DataFrame`'s `execute_stream`, as a table for
-/// [`Tables::with_arrow`]: held in memory, without a copy.
+/// [`Tables::with_arrow`]: held in memory, without a copy. Every row is looked at once, to see that
+/// it can be read, on the thread that polls this: for a large table, spawn it.
 pub async fn arrow_table(stream: SendableRecordBatchStream) -> Result<ArrowTable> {
     let schema = stream.schema();
     let batches: Vec<RecordBatch> = stream.try_collect().await?;

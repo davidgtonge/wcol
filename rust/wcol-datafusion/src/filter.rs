@@ -6,11 +6,32 @@ use datafusion_common::ScalarValue;
 use datafusion_expr::expr::InList;
 use datafusion_expr::{Between, BinaryExpr, Expr, Like, Operator};
 
-/// `filter`, over a table of `schema`, in WCOL's SQL: `None` if a part of it is not among those
-/// known to keep the same rows in both. Those are comparisons of a column of integers, text or
-/// dates with a constant of its own type, and what `AND`, `OR` and `NOT` make of them.
-pub fn sql(filter: &Expr, schema: &Schema) -> Option<String> {
-    let of = |filter: &Expr| sql(filter, schema);
+/// The most bytes of SQL that a scan's filters are, and levels one is nested. Both are far within
+/// what WCOL's parser takes, 64 KiB and 64, as the query they are put around has a part of it too.
+const MAX_BYTES: usize = 4 << 10;
+const MAX_DEPTH: usize = 16;
+
+/// Each of `filters`, over a table of `schema`, in WCOL's SQL: `None` of one that has a part not
+/// known to keep the same rows in both, or that is too large beside those before it.
+pub fn each<'a>(
+    filters: impl IntoIterator<Item = &'a Expr>,
+    schema: &Schema,
+) -> Vec<Option<String>> {
+    let mut room = MAX_BYTES;
+    let each = filters.into_iter().map(|filter| {
+        let sql = sql(filter, schema, MAX_DEPTH)?;
+        room = room.checked_sub(sql.len())?;
+        Some(sql)
+    });
+    each.collect()
+}
+
+/// `filter` in WCOL's SQL, if it is nested no more than `depth` levels. What keeps the same rows in
+/// both are comparisons of a column of integers, text or dates with a constant of its own type, and
+/// what `AND`, `OR` and `NOT` make of them.
+fn sql(filter: &Expr, schema: &Schema, depth: usize) -> Option<String> {
+    let depth = depth.checked_sub(1)?;
+    let of = |filter: &Expr| sql(filter, schema, depth);
     let not = |negated: bool| if negated { "NOT " } else { "" };
     Some(match filter {
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
@@ -124,7 +145,7 @@ mod tests {
             Field::new("day", DataType::Date32, true),
             Field::new("x", DataType::Float64, true),
         ]);
-        sql(&filter, &schema)
+        each([&filter], &schema).remove(0)
     }
 
     fn text() -> Expr {
@@ -158,6 +179,20 @@ mod tests {
         ] {
             assert_eq!(over(filter).as_deref(), Some(expected));
         }
+    }
+
+    #[test]
+    fn a_filter_too_large_for_wcol_is_left_to_datafusion() {
+        let many = |count: i64| col("n").in_list((0..count).map(lit).collect(), false);
+        assert!(over(many(500)).is_some());
+        assert_eq!(over(many(20_000)), None);
+        assert_eq!(over(text().eq(lit("x".repeat(70_000)))), None);
+        let schema = Schema::new(vec![Field::new("n", DataType::Int64, true)]);
+        let some = each([&many(500), &many(700), &many(5)], &schema);
+        assert_eq!(
+            some.iter().map(Option::is_some).collect::<Vec<_>>(),
+            [true, false, true]
+        );
     }
 
     #[test]

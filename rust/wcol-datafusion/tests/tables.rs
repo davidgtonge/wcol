@@ -178,7 +178,7 @@ async fn a_scan_asks_wcol_for_no_more_than_it_needs() {
     assert_eq!(
         format!("{:?}", plan.unwrap().partitions()[0]),
         "Scan { asked: WCOL(SELECT \"c\" FROM (SELECT RegionID, COUNT(*) AS c FROM hits \
-         GROUP BY RegionID) AS t WHERE (\"c\" > 9000) LIMIT 3), schema: "
+         GROUP BY RegionID\n) AS t WHERE (\"c\" > 9000) LIMIT 3), schema: "
             .to_string()
             + &format!("{:?} }}", table.schema().project(&[1]).unwrap())
     );
@@ -307,5 +307,59 @@ async fn a_dropped_stream_stops_its_query() {
             "the query still runs"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// However its SQL ends, a table can be read in part.
+#[tokio::test(flavor = "multi_thread")]
+async fn sql_may_end_in_a_semicolon_or_a_comment() {
+    let sql = "SELECT CounterID AS a, COUNT(*) AS b FROM hits GROUP BY CounterID";
+    let mut answers = Vec::new();
+    for end in ["", ";", " ; \n", " -- all", " -- all;", "\n-- all\n"] {
+        let context = SessionContext::new();
+        let table = wcol_table(&hits(), &format!("{sql}{end}")).unwrap();
+        context.register_table("t", Arc::new(table)).unwrap();
+        for part in [
+            "SELECT b FROM t",
+            "SELECT COUNT(*) FROM t",
+            "SELECT * FROM t WHERE a > 9",
+        ] {
+            answers.push(answer(&context, part).await);
+        }
+    }
+    assert!(!answers[0].is_empty());
+    for (at, one) in answers.iter().enumerate() {
+        assert_eq!(one, &answers[at % 3], "{at}");
+    }
+    let why = wcol_table(&hits(), &format!("{sql}; -- all")).unwrap_err();
+    assert!(why.to_string().contains("after its `;`"), "{why}");
+}
+
+/// Filters that WCOL's parser would refuse are DataFusion's to apply.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filter_of_any_size_is_answered() {
+    let context = SessionContext::new();
+    let table = wcol_table(&hits(), "SELECT CounterID AS a, URL AS s FROM hits").unwrap();
+    context.register_table("t", Arc::new(table)).unwrap();
+    let all = answer(&context, "SELECT COUNT(*) FROM t").await;
+    let many: Vec<String> = (0..20_000).map(|id| format!("{}", -1 - id)).collect();
+    let ends = "x".repeat(70_000);
+    let any = |count: i32| {
+        let one = (0..count).map(|at| format!("(a = -{at} AND s = 'x{at}') OR "));
+        one.collect::<String>() + "a >= 0 OR a < 0"
+    };
+    for filter in [
+        format!("a NOT IN ({})", many.join(", ")),
+        format!("s <> '{ends}'"),
+        any(12),
+        any(64),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM t WHERE {filter}");
+        assert_eq!(
+            answer(&context, &sql).await,
+            all,
+            "{}",
+            &filter[..40.min(filter.len())]
+        );
     }
 }

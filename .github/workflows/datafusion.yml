@@ -9,10 +9,12 @@ on:
       - .github/workflows/datafusion.yml
       - rust/wcol-datafusion/**
       - rust/wcol-arrow/**
-      - rust/wcol/src/answer.rs
-      - rust/wcol/src/arrow_c.rs
-      - rust/wcol/src/arrow_c/**
-      - rust/wcol/src/query.rs
+      - rust/wcol/**
+      - rust/wcol-data/**
+      - rust/wcol-exec/**
+      - rust/wcol-host/**
+      - rust/wcol-plan/**
+      - rust/Cargo.toml
   pull_request:
     paths: *paths
 

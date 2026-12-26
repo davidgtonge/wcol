@@ -48,6 +48,10 @@ given without quotes, and WCOL's columns keep theirs. Two columns may not have t
   column of `INTEGER`, `BIGINT`, text or `DATE` and constants, `LIKE` with no backslash in it,
   `IS NULL`, and `AND`, `OR` and `NOT` of them. DataFusion applies the others, such as those on
   floats, decimals and timestamps, to what WCOL gives.
+- **Large filters stay with DataFusion:** past 4 KiB of SQL for a scan's filters together, such as
+  an `IN` of many values, or nested more than 16 deep.
+- **A sum of integers past `BIGINT`** is read by a scan of the whole table alone, without a filter or
+  a `LIMIT`. Any other fails there. `CAST(SUM(x) AS DOUBLE)` in your SQL has no such limit.
 - **A part of an answer may cost more than all of it.** WCOL runs a grouped or sorted query whole
   before it filters its rows or leaves columns out. So put a filter in your SQL where you can.
 - **Each scan runs the query again.** A table that is read twice in a query is worked out twice.
@@ -67,4 +71,5 @@ let orders = context.table("orders").await?.execute_stream().await?;
 let tables = Tables::open(files)?.with_arrow("orders", arrow_table(orders).await?)?;
 ```
 
-The whole of it is held in memory. [Arrow in and out](arrow.md) says which types a query can read.
+The whole of it is held in memory, and every row is looked at once as the table is made, on the
+thread that awaits it. [Arrow in and out](arrow.md) says which types a query can read.

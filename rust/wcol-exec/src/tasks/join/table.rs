@@ -8,7 +8,7 @@
 //! row is joined.
 
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
-use wcol_data::error::WcolResult;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, WcolBatch, WcolColumn};
 
 use super::program::{KeyPair, Renamed};
@@ -46,6 +46,18 @@ pub(crate) struct BuildTable {
     taken: usize,
 }
 
+/// A table numbers its rows in `u32`, with [`NONE`] for no row. More rows than that are valid
+/// data past a limit of WCOL's, so refused, not a bug.
+pub(super) fn check_rows(n: usize) -> WcolResult<()> {
+    match u32::try_from(n) {
+        Ok(n) if n < NONE => Ok(()),
+        _ => Err(WcolError::new(
+            ErrorClass::Refused,
+            "a join task's build rows past a u32's count",
+        )),
+    }
+}
+
 impl BuildTable {
     /// The table of `rows`, plain, by their columns of `key`'s build side, the last of them the
     /// NULL row; a row that matches nothing ([`Keys::present`]) has no place in a chain.
@@ -56,8 +68,7 @@ impl BuildTable {
         hashes: &mut RowHashes,
     ) -> WcolResult<Self> {
         let n = rows.row_count();
-        let row_limit = u32::try_from(n).ok().filter(|&n| n < NONE);
-        row_limit.ok_or("a join task's build rows past a u32's count")?;
+        check_rows(n)?;
         // Each kept row's hash, a part at a time so that the hasher's buffer stays small, and
         // no more at once than the table's own vectors.
         let (keys, row_hashes) = {

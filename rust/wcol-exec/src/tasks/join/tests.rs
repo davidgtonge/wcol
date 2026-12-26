@@ -840,3 +840,16 @@ fn a_join_s_floor_past_memory_is_refused() {
         "the scan task cannot open: the join's floor is larger than memory"
     );
 }
+
+/// More build rows than a table numbers are valid data past WCOL's limit: refused, not a bug.
+#[test]
+fn build_rows_past_a_table_s_count_are_refused() {
+    let most = u32::MAX as usize;
+    assert!(super::table::check_rows(most - 1).is_ok());
+    let refused = super::table::check_rows(most).unwrap_err();
+    assert_eq!(refused.class(), ErrorClass::Refused);
+    assert_eq!(
+        refused.as_str(),
+        "a join task's build rows past a u32's count"
+    );
+}

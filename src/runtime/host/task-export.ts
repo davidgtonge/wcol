@@ -106,7 +106,11 @@ export function startTaskExport<T>(sink: Sink<T>, through?: ShardExport): TaskEx
   return {
     write: (_port, chunk) => writer.write(chunk),
     end: async () => {
-      await writer.close();
+      // A close that fails met a pipe the export's failure cut: that failure is the one to tell.
+      await writer.close().catch(async (met: unknown) => {
+        await exporting;
+        throw met;
+      });
       await exporting;
       return finish();
     },

@@ -311,9 +311,9 @@ impl Target {
     }
 }
 
-/// The partition being rebuilt, the place of its reader: in `segment`, `open` once its header is
-/// read. Of the block the cursor is at, groups `decoded` are in the
-/// workspace, from `next` not yet applied.
+/// The partition being rebuilt, and the place of its reader: in `segment`, `open` once its header
+/// is read. Of the block the cursor is at, groups `decoded` are in the workspace, from `next` not
+/// yet applied.
 #[derive(Clone, Copy)]
 pub(crate) struct Rebuild {
     /// Bytes of the partition's segments, and those read so far.

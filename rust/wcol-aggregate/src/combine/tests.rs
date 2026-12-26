@@ -631,8 +631,47 @@ fn a_batch_with_too_few_ids_or_offsets_out_of_order_is_refused() {
         c.group_ids(&past, batch.keys, batch.hashes, &mut [0; 10]),
         Err(CombineError::Internal("key offsets past the keys' bytes"))
     );
+    // Offsets that pass `u32::MAX` and start again: each step a key's length in 32 bits, and
+    // the last within the bytes.
+    let around = [u32::MAX - 3, 4];
+    assert_eq!(
+        c.group_ids(&around, batch.keys, batch.hashes, &mut [0; 1]),
+        Err(CombineError::Internal("key offsets out of order"))
+    );
     assert!(c.is_empty());
     assert_eq!(add(&mut c, &input, 0..10), Ok(10));
+}
+
+/// As text keys' offsets, a packed key's that go backwards by passing `u32::MAX` are refused,
+/// though each step is a key's length in 32 bits and the last lies within the bytes.
+#[test]
+fn packed_key_offsets_that_start_again_are_refused() {
+    let schema = Schema::new(1, 0, 0, vec![spec(0, Agg::Count)]).unwrap();
+    let Packing::Fixed(fixed) = schema.packing() else {
+        panic!("a number's keys are packed");
+    };
+    let len = fixed.key_len();
+    let mut c = Combiner::new(CombinerConfig {
+        key_bytes: 16 * schema.max_key_bytes(),
+        sketch_bytes: 0,
+        schema,
+        groups: 16,
+        partitions: 1,
+        route: Route::Key,
+        frame_bytes: MAX_FRAME,
+        mode: CombineMode::LocalAggregate,
+    })
+    .unwrap();
+    let start = u32::MAX - 3;
+    assert_eq!(
+        c.group_ids(
+            &[start, start.wrapping_add(len as u32)],
+            &vec![0; len],
+            &[0],
+            &mut [0]
+        ),
+        Err(CombineError::Internal("a key not packed as the schema's"))
+    );
 }
 
 #[test]

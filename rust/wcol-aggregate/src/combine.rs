@@ -451,23 +451,20 @@ impl Combiner {
     /// for offsets that go backwards, which are no keys at all.
     fn check_keys(&self, key_offsets: &[u32]) -> Result<(), CombineError> {
         let schema = &self.config.schema;
+        // In 64 bits, where an offset before the one it follows wraps to a length no key has:
+        // in 32, offsets that pass `u32::MAX` and start again would give keys' lengths.
+        let len = |w: &[u32]| u64::from(w[1]).wrapping_sub(u64::from(w[0]));
         if let Packing::Fixed(fixed) = schema.packing() {
-            let len = fixed.key_len() as u32;
-            return match key_offsets
-                .windows(2)
-                .all(|w| w[1].wrapping_sub(w[0]) == len)
-            {
+            let packed = fixed.key_len() as u64;
+            return match key_offsets.windows(2).all(|w| len(w) == packed) {
                 true => Ok(()),
                 false => Err(CombineError::Internal("a key not packed as the schema's")),
             };
         }
-        let longest = schema.max_key_bytes_in(self.config.frame_bytes - HEADER_BYTES);
-        // An offset before the one it follows wraps to a length no key has, so one pass finds
-        // both faults, and only a batch that fails is read again to tell them apart.
-        match key_offsets
-            .windows(2)
-            .all(|w| w[1].wrapping_sub(w[0]) as usize <= longest)
-        {
+        let longest = schema.max_key_bytes_in(self.config.frame_bytes - HEADER_BYTES) as u64;
+        // One pass finds both faults, and only a batch that fails is read again to tell them
+        // apart.
+        match key_offsets.windows(2).all(|w| len(w) <= longest) {
             true => Ok(()),
             false if key_offsets.is_sorted() => Err(CombineError::KeyTooLong),
             false => Err(CombineError::Internal("key offsets out of order")),

@@ -2,16 +2,20 @@ use super::*;
 
 use crate::{DictEntries, DictRef, Entries};
 
-/// `body`'s first column, decoded: dictionary columns get an empty dictionary.
-fn decode_first(body: &[u8], check: impl FnOnce(WcolColumn<'_>)) {
-    let batch = decode_projection(body, |column| {
+/// `body`'s batch, its dictionary columns' dictionaries of `entries` entries.
+fn decode_with(body: &[u8], entries: usize) -> WcolResult<OwnedWcolBatch> {
+    decode_projection(body, |column| {
         Ok(DictionaryValues {
             scope: 0,
             column,
-            entries: DictEntries::byte_arrays::<&[u8]>(&[]),
+            entries: DictEntries::int64(&vec![0; entries]),
         })
     })
-    .unwrap();
+}
+
+/// `body`'s first column, decoded: dictionary columns get an entry for every id of these tests.
+fn decode_first(body: &[u8], check: impl FnOnce(WcolColumn<'_>)) {
+    let batch = decode_with(body, 65_537).unwrap();
     let mut columns = Vec::new();
     check(batch.view_with(&mut columns).columns[0]);
 }
@@ -343,6 +347,24 @@ fn dict_id_width_edges() {
             _ => panic!("dict"),
         });
     }
+}
+
+/// A present row's id past its dictionary's entries is an error, as a frame is another
+/// worker's; a NULL row's may be anything, even with no entries at all.
+#[test]
+fn a_present_id_past_its_dictionary_is_an_error() {
+    let decode = |nulls: [u8; 2], entries| {
+        let body = encode_projection_columns(&[dict_ids(0, &[1, 7], &nulls)]).unwrap();
+        decode_with(&body, entries).map(drop)
+    };
+    let failed = decode([1, 1], 7).unwrap_err();
+    assert_eq!(
+        failed.as_str(),
+        "dictionary id 7 past its dictionary's 7 entries"
+    );
+    assert_eq!(decode([1, 1], 8), Ok(()));
+    assert_eq!(decode([1, 0], 2), Ok(()));
+    assert_eq!(decode([0, 0], 0), Ok(()));
 }
 
 /// Narrow columns are widened here, as they are written: a frame of INT32, booleans or

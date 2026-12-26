@@ -102,11 +102,20 @@ type SyncFileHandle = FileSystemFileHandle & {
   createSyncAccessHandle(): Promise<Pick<SpillFile, "read" | "write"> & { close(): void }>;
 };
 
+/** Whether the page has private storage: not one served over plain HTTP, nor in some browsers' private windows. */
+export async function hasPrivateStorage(): Promise<boolean> {
+  if (!navigator.storage?.getDirectory) return false;
+  return navigator.storage.getDirectory().then(() => true, () => false);
+}
+
+/** The spill file of a page without private storage: why its query cannot go on. */
+export async function noPrivateStorage(): Promise<never> {
+  throw new WcolError("refused", "the query needs more than its memory, and this page has no private storage to spill to: serve it over HTTPS and outside a private window, or raise the memory budget");
+}
+
 /** A new spill file in the browser's private storage. */
 export async function openSpillFile(): Promise<SpillFile> {
-  if (!navigator.storage?.getDirectory) {
-    throw new WcolError("refused", "the query needs more than its memory, and this page has no private storage to spill to: serve it over HTTPS, or raise the memory budget");
-  }
+  if (!(await hasPrivateStorage())) return noPrivateStorage();
   const root = await navigator.storage.getDirectory();
   // Under the lock, `deleteLeftSpill` does not see a file that is not open yet.
   return navigator.locks.request(DIRECTORY, async () => {

@@ -301,7 +301,8 @@ impl HeldScan {
             return Ok(match (more(self.claims.as_ref()), self.claims.as_mut()) {
                 (More::Claimable, Some(claims)) => claims.ask(),
                 (More::Claiming, _) => Next::Claiming,
-                _ => Next::Done,
+                (More::Claimable, None) => return Err("units to claim, and no claims".into()),
+                (More::Nothing, _) => Next::Done,
             });
         };
         let part = self.input.parts[at];

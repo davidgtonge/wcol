@@ -87,7 +87,9 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ),
     (
         "joins, PIVOT, UNNEST, recursive CTEs, EXISTS and correlated subqueries",
-        &["S07", "S14", "S23", "S35", "S314", "S318", "S528"],
+        &[
+            "S07", "S14", "S23", "S35", "S314", "S318", "S528", "MT142", "MT143",
+        ],
     ),
     (
         "USING SAMPLE, * EXCLUDE, * REPLACE and read_parquet",
@@ -132,6 +134,10 @@ const REFUSED: &[(&str, &[&str])] = &[
         "a join on an equality that only some branches of an OR have, which compares every pair of \
          rows",
         &["MT56"],
+    ),
+    (
+        "a join on no equality, which compares every pair of rows",
+        &["MT141"],
     ),
     (
         "a GROUP BY of an alias in a query joined to several correlated subqueries: only the \

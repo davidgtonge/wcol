@@ -186,9 +186,10 @@ struct Link<'a> {
 /// `query`'s INNER JOINs, three or more leaves, as one after another: first the two leaves whose
 /// join has the fewest rows, then each time the leaf that leaves the fewest. Each equality of two
 /// leaves is in the ON of the join that first has both, every other predicate in the WHERE. An
-/// outer join comes first, as [`super::nest_join`] nests one side of a join. A leaf that nothing
-/// equates with those before it comes last, unless every join has an ON as written, which may
-/// equate it with several: `None` then, and `query` as it was. The rows it is estimated to have.
+/// outer join comes first, as it is a step wherever it is, and a join of leaves before it would be
+/// one more. A leaf that nothing equates with those before it comes last, unless every join has an
+/// ON as written, which may equate it with several: `None` then, and `query` as it was. The rows it
+/// is estimated to have.
 fn reorder<'a: 's, 's>(query: &mut Written<'a>, known: &[Known<'s>]) -> Option<f64> {
     let on_each = on_each(&query.from.source);
     let mut predicates = query.where_.clone().map_or_else(Vec::new, conjuncts);

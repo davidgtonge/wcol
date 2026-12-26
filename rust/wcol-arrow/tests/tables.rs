@@ -576,6 +576,30 @@ fn batches_of_another_schema_are_refused() {
     assert_eq!(table.rows(), 1000);
 }
 
+/// Nor to its columns that are never NULL, whose NULL may be a dictionary's.
+#[test]
+fn nulls_in_a_column_said_to_have_none_are_refused() {
+    let keys = Int32Array::from(vec![0, 1]);
+    let entries: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None]));
+    let keyed = DictionaryArray::new(keys, entries);
+    let plain = Int32Array::from(vec![Some(1), None]);
+    for array in [Arc::new(plain) as ArrayRef, Arc::new(keyed)] {
+        let says =
+            |nullable| Schema::new(vec![Field::new("a", array.data_type().clone(), nullable)]);
+        let read = |nullable, rows| {
+            let batch = batch(vec![("a", array.slice(0, rows))]);
+            wcol_arrow::table(reader(says(nullable), vec![Ok(batch)]))
+        };
+        let why = read(false, 2).err().unwrap();
+        assert!(why.to_string().contains("column a: "), "{why}");
+        assert_eq!(why.class(), ErrorClass::BadInput);
+        assert_eq!(read(true, 2).unwrap().rows(), 2);
+    }
+    let none = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+    let one = batch(vec![("a", Arc::new(Int32Array::from(vec![1])) as ArrayRef)]);
+    assert!(wcol_arrow::table(reader(none, vec![Ok(one)])).is_ok());
+}
+
 #[test]
 fn a_reader_that_fails_says_why_whatever_it_says() {
     let failing = |why| {

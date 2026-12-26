@@ -1,8 +1,7 @@
 //! An HTTP server in this process, which answers as a test says: for this crate's tests, those of
 //! `wcol`, and `examples/serve_files.rs`.
 
-// Each of them uses a part of it.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each of them uses a part of it")]
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Write};

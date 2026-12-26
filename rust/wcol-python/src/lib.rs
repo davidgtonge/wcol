@@ -10,6 +10,12 @@
 
 #![deny(unused, dead_code)]
 #![deny(unsafe_code)]
+// Until the workspace's lint table asks for these of every crate.
+#![warn(
+    clippy::unwrap_used,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason
+)]
 
 mod answer;
 mod connection;
@@ -34,7 +40,7 @@ mod _checked {
     use crate::failure::WcolError;
 }
 
-#[allow(unsafe_code, reason = "Python's entry point")]
+#[expect(unsafe_code, reason = "Python's entry point")]
 unsafe extern "C" {
     /// What `#[pymodule]` makes of [`_checked`].
     fn PyInit__checked() -> *mut ffi::PyObject;
@@ -45,7 +51,7 @@ unsafe extern "C" {
 ///
 /// # Safety
 /// For Python alone to call, as it imports the module.
-#[allow(unsafe_code, reason = "Python's entry point")]
+#[expect(unsafe_code, reason = "Python's entry point")]
 #[no_mangle]
 pub unsafe extern "C" fn PyInit__native() -> *mut ffi::PyObject {
     // SAFETY: Python calls this attached, and so may this.

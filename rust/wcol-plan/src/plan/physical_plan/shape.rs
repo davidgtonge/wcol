@@ -252,9 +252,8 @@ pub(super) fn metadata_answer(
             (kind @ (AggKind::Min | AggKind::Max), Some(column), 0)
                 if !deletes
                     && metadata
-                        .leaf_physical
-                        .get(column as usize)
-                        .is_some_and(integer) =>
+                        .leaf(column)
+                        .is_some_and(|leaf| integer(&leaf.physical)) =>
             {
                 match (kind, table_int_range(table, column)) {
                     (_, None) => return Ok(None),
@@ -330,12 +329,10 @@ fn smallest_groups_first(
         .aggregates
         .iter()
         .any(|agg| agg.kind == AggKind::CountDistinct);
-    let first_int = aggregate.group_by.first().is_some_and(|&key| {
-        metadata
-            .leaf_physical
-            .get(key as usize)
-            .is_some_and(integer)
-    });
+    let first_int = aggregate
+        .group_by
+        .first()
+        .is_some_and(|&key| (metadata.leaf(key)).is_some_and(|leaf| integer(&leaf.physical)));
     let having = aggregate.having.is_some() || aggregate.keep.is_some();
     if !fetched || distinct || having || !first_int {
         return Vec::new();

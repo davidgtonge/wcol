@@ -340,7 +340,7 @@ pub(crate) fn has_row_ids(table: &Table<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::physical_plan::{ChunkMeta, ParquetObject, TableMeta};
+    use crate::plan::physical_plan::{ChunkMeta, LeafStats, ParquetObject, TableMeta};
     use crate::plan::query_dispatch::row_id_catalog_column;
     use crate::plan::sql_parser::{parse_sql_v0, plan_query, Column};
     use wcol_data::catalog::PhysicalType;
@@ -425,10 +425,13 @@ mod tests {
         };
         let metadata = ParquetMetadataCatalog {
             tables: vec![hits],
-            leaf_physical: columns.iter().map(|c| Some(c.2)).collect(),
-            leaf_min_i64: vec![None, None],
-            leaf_max_i64: vec![None, None],
-            leaf_dictionary_bytes: vec![None, dictionary],
+            leaves: (columns.iter())
+                .zip([None, dictionary])
+                .map(|(column, dictionary_bytes)| LeafStats {
+                    dictionary_bytes,
+                    ..LeafStats::of(column.2)
+                })
+                .collect(),
             ..ParquetMetadataCatalog::default()
         };
         let planned = plan_query(&parse_sql_v0(sql).unwrap(), &table).unwrap();

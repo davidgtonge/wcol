@@ -69,7 +69,7 @@ pub(super) fn window_exchange_for(
 ) -> Result<Option<Partitioning>, PlaceError> {
     let keys = wcol_exec::kernels::window::shared_partition(windows);
     // The scans hash source columns, as an aggregate's exchange does.
-    let hashable = |key: &u32| metadata.leaf_physical.get(*key as usize).is_some();
+    let hashable = |key: &u32| metadata.leaf(*key).is_some();
     if config.cross_slot != CrossSlot::Thread || keys.is_empty() || !keys.iter().all(hashable) {
         return Ok(None);
     }
@@ -154,11 +154,8 @@ pub(super) const FEW_VALUES_DICTIONARY_BYTES: u64 = 64 * 1024;
 
 /// Every chunk of `column` is dictionary-encoded with a small dictionary.
 pub(crate) fn few_valued_key(column: u32, metadata: &ParquetMetadataCatalog) -> bool {
-    metadata
-        .leaf_dictionary_bytes
-        .get(column as usize)
-        .copied()
-        .flatten()
+    (metadata.leaf(column))
+        .and_then(|leaf| leaf.dictionary_bytes)
         .is_some_and(|bytes| bytes < FEW_VALUES_DICTIONARY_BYTES)
 }
 
@@ -195,7 +192,6 @@ pub(super) fn hash_exchange_for(
     metadata: &ParquetMetadataCatalog,
     writers: Writers,
 ) -> Result<Option<(HashKeys, u32)>, PlaceError> {
-    let leaf_physical = metadata.leaf_physical.as_slice();
     let Some(agg) = plan.aggregate() else {
         return Ok(None);
     };
@@ -209,7 +205,7 @@ pub(super) fn hash_exchange_for(
         false => Ok(None),
     };
     let keys = exchange_keys(&agg.group_by, &agg.aggregates);
-    if keys.is_empty() || leaf_physical.is_empty() {
+    if keys.is_empty() || metadata.leaves.is_empty() {
         return gather();
     }
     let families = scan_computations(&agg.group_by, &agg.aggregates)
@@ -224,7 +220,7 @@ pub(super) fn hash_exchange_for(
     for key in &keys {
         // Integer, float, and string keys all hash by logical value. BYTE_ARRAY and
         // FIXED_LEN_BYTE_ARRAY (6, 7) hash the UTF-8 bytes, never the row-group dictionary id.
-        if leaf_physical.get(*key as usize).is_none() {
+        if metadata.leaf(*key).is_none() {
             return gather();
         }
     }

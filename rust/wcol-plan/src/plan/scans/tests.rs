@@ -31,13 +31,7 @@ fn sample_meta() -> ParquetMetadataCatalog {
     };
     ParquetMetadataCatalog {
         row_id: None,
-        leaf_physical: Vec::new(),
-        leaf_distinct_upper: Vec::new(),
-        leaf_dictionary_bytes: Vec::new(),
-        leaf_min_i64: Vec::new(),
-        leaf_max_i64: Vec::new(),
-        leaf_min_bytes: Vec::new(),
-        leaf_max_bytes: Vec::new(),
+        leaves: Vec::new(),
         tables: vec![TableMeta {
             table: "hits".into(),
             objects: vec![ParquetObject {

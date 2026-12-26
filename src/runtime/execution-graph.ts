@@ -40,45 +40,55 @@ export function portCount(destinations: readonly { partition: number }[]): numbe
 }
 
 export type ExecutionTask = {
-  id: number;
-  slot: number;
-  kind: TaskKind;
-  program: Uint8Array;
-  requestCount: number;
-  fetchedBytes: number;
+  readonly id: number;
+  readonly slot: number;
+  readonly kind: TaskKind;
+  readonly program: Uint8Array;
+  readonly requestCount: number;
+  readonly fetchedBytes: number;
   /** A scan that takes units of work at run time: its planned queue (see unit-claims.ts). */
-  work?: TaskWork;
+  readonly work?: TaskWork;
 };
 
 export type ExecutionEdge = {
-  from: number;
-  to: number;
-  transport: EdgeTransport;
+  readonly from: number;
+  readonly to: number;
+  readonly transport: EdgeTransport;
   /** Set when this edge carries one hash partition. Omitted for the whole producer stream. */
-  partition?: number;
+  readonly partition?: number;
 };
 
-/** `json`: the root, on the coordinator, wrote the client JSON itself (Rust `write_json_at_root`). */
-export type RootOutputKind = "rows" | "parquet" | "json";
+/**
+ * By wire byte (Rust `RootOutputKind`). `json`: the root, on the coordinator, wrote the client
+ * JSON itself (Rust `write_json_at_root`).
+ */
+export const ROOT_OUTPUTS = ["rows", "parquet", "json"] as const;
+export type RootOutputKind = (typeof ROOT_OUTPUTS)[number];
 
-/** `hive`: files split by `partitionBy` values, framed by the node sink (`HiveUploadSink`). */
-export type OutputLayout = "single_file" | "partitioned" | "hive";
-const OUTPUT_LAYOUTS: readonly OutputLayout[] = ["single_file", "partitioned", "hive"];
+/**
+ * By wire byte (Rust `OutputLayout`). `hive`: files split by `partitionBy` values, framed by the
+ * node sink (`HiveUploadSink`).
+ */
+export const OUTPUT_LAYOUTS = ["single_file", "partitioned", "hive"] as const;
+export type OutputLayout = (typeof OUTPUT_LAYOUTS)[number];
 
 export type OutputDestination = {
-  bucket: string;
-  prefix: string;
+  readonly bucket: string;
+  readonly prefix: string;
 };
 
 /** Where and how a Parquet job writes its files. */
 export type OutputPlan = {
-  destination: OutputDestination;
-  layout: OutputLayout;
+  readonly destination: OutputDestination;
+  readonly layout: OutputLayout;
 };
 
+/** By wire byte (Rust `OutputFinalizer`). */
+export const OUTPUT_FINALIZERS = ["none", "concat_parquet"] as const;
+
 export type OutputFinalizer =
-  | { kind: "none" }
-  | { kind: "concat_parquet"; partitionOrder: number[] };
+  | { readonly kind: "none" }
+  | { readonly kind: "concat_parquet"; readonly partitionOrder: readonly number[] };
 
 /**
  * Result columns (Rust `encode_result_columns`): each output name, the root's row-frame
@@ -86,123 +96,108 @@ export type OutputFinalizer =
  * `wcol_result_json` reads it, and K-means its names.
  */
 export type ExecutionPlan =
-  | { kind: "footer"; rows: Uint8Array; resultColumns: Uint8Array }
+  | { readonly kind: "footer"; readonly rows: Uint8Array; readonly resultColumns: Uint8Array }
   | {
-      kind: "graph";
-      tasks: ExecutionTask[];
-      edges: ExecutionEdge[];
-      rootTaskId: number;
-      rootOutput: RootOutputKind;
-      output?: OutputPlan;
-      finalizer: OutputFinalizer;
-      resultColumns: Uint8Array;
+      readonly kind: "graph";
+      readonly tasks: readonly ExecutionTask[];
+      readonly edges: readonly ExecutionEdge[];
+      readonly rootTaskId: number;
+      readonly rootOutput: RootOutputKind;
+      readonly output?: OutputPlan;
+      readonly finalizer: OutputFinalizer;
+      readonly resultColumns: Uint8Array;
     };
 
-const ROOT_OUTPUTS: readonly RootOutputKind[] = ["rows", "parquet", "json"];
-
 /** `table[byte]`, or an error naming the field: an unknown wire byte is a broken plan. */
-function wireEnum<T>(table: readonly T[], byte: number | undefined, what: string): T {
-  const value = byte === undefined ? undefined : table[byte];
+function wireEnum<T>(table: readonly T[], byte: number, what: string): T {
+  const value = table[byte];
   if (value === undefined) throw new WcolError("bug", `unknown ${what} ${byte} in execution graph wire`);
   return value;
 }
 
-/** A wire flag: 0 or 1, nothing else. */
-function wireFlag(byte: number | undefined, what: string): boolean {
-  return wireEnum([false, true], byte, what);
+/**
+ * The wire, read in order. A field past its end is a broken plan, which every attempt would
+ * read again: a bug, where `DataView`'s own `RangeError` has no class and would be retried.
+ */
+function wireReader(out: Uint8Array) {
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  let at = 0;
+  const take = (bytes: number): number => {
+    const start = at;
+    if (start + bytes > out.byteLength) {
+      throw new WcolError("bug", `plan wire of ${out.byteLength} bytes ends inside the field at byte ${start}`);
+    }
+    at += bytes;
+    return start;
+  };
+  const u32 = () => view.getUint32(take(4), true);
+  return {
+    u8: () => view.getUint8(take(1)),
+    u32,
+    u64: () => Number(view.getBigUint64(take(8), true)),
+    /** The next `u32` of `u32`s, each after its count. */
+    u32s: (): number[] => Array.from({ length: u32() }, u32),
+    /** A view of the next `bytes` bytes. */
+    bytes: (bytes: number) => out.subarray(take(bytes), at),
+    ended: () => at === out.byteLength,
+  };
 }
+type WireReader = ReturnType<typeof wireReader>;
 
 /** Optional trailer: `u32` length + result columns. */
-function resultColumnsAt(out: Uint8Array, view: DataView, at: number): Uint8Array {
-  if (at === out.byteLength) return new Uint8Array();
-  const len = view.getUint32(at, true);
-  if (at + 4 + len !== out.byteLength) throw new WcolError("bug", "trailing bytes after execution graph");
-  return out.subarray(at + 4, at + 4 + len);
+function resultColumns(wire: WireReader): Uint8Array {
+  if (wire.ended()) return new Uint8Array();
+  const columns = wire.bytes(wire.u32());
+  if (!wire.ended()) throw new WcolError("bug", "trailing bytes after execution graph");
+  return columns;
+}
+
+function taskOf(wire: WireReader): ExecutionTask {
+  const id = wire.u32();
+  const slot = wire.u32();
+  const kind = wireEnum(TASK_KINDS, wire.u8(), "task kind");
+  const requestCount = wire.u32();
+  const fetchedBytes = wire.u64();
+  // Its own bytes, not a view of the wire: a view is sent, and then held, with all of its buffer.
+  const program = wire.bytes(wire.u32()).slice();
+  const group = wire.u32();
+  const task = { id, slot, kind, requestCount, fetchedBytes, program };
+  return group === NO_WORK_GROUP ? task : { ...task, work: { group, ownUnits: wire.u32s() } };
+}
+
+function edgeOf(wire: WireReader): ExecutionEdge {
+  const from = wire.u32();
+  const to = wire.u32();
+  const transport = wireEnum(EDGE_TRANSPORTS, wire.u8(), "edge transport");
+  const stream = wire.u32();
+  return { from, to, transport, partition: stream === WHOLE_STREAM ? undefined : stream };
+}
+
+function outputPlanOf(wire: WireReader): OutputPlan {
+  const layout = wireEnum(OUTPUT_LAYOUTS, wire.u8(), "output layout");
+  const text = () => new TextDecoder().decode(wire.bytes(wire.u32()));
+  const bucket = text();
+  const prefix = text();
+  return { destination: { bucket, prefix }, layout };
 }
 
 /** Decode an execution graph wire: a job plan's graph, or a late read-back. */
 export function decodeExecutionPlanWire(out: Uint8Array): ExecutionPlan {
-  const [tag] = out;
-  if (tag === undefined) throw new WcolError("bug", "empty plan wire");
-  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  if (out.byteLength === 0) throw new WcolError("bug", "empty plan wire");
+  const wire = wireReader(out);
+  const tag = wire.u8();
   if (tag === WIRE_TAG_FOOTER_ROWS) {
-    const len = view.getUint32(1, true);
-    const at = 5;
-    return {
-      kind: "footer",
-      rows: out.subarray(at, at + len),
-      resultColumns: resultColumnsAt(out, view, at + len),
-    };
+    const rows = wire.bytes(wire.u32());
+    return { kind: "footer", rows, resultColumns: resultColumns(wire) };
   }
   if (tag !== WIRE_TAG_EXECUTION_GRAPH) throw new WcolError("bug", `unsupported plan wire tag ${tag}`);
-  let at = 1;
-  const u32 = () => {
-    const value = view.getUint32(at, true);
-    at += 4;
-    return value;
-  };
-  const tasks: ExecutionTask[] = [];
-  for (let count = u32(); count > 0; count--) {
-    const id = u32();
-    const slot = u32();
-    const kind = wireEnum(TASK_KINDS, out[at], "task kind");
-    at += 1;
-    const requestCount = u32();
-    const fetchedBytes = Number(view.getBigUint64(at, true));
-    at += 8;
-    const len = u32();
-    // Its own bytes, not a view of the wire: a view is sent, and then held, with all of its buffer.
-    const program = out.slice(at, at + len);
-    at += len;
-    const group = u32();
-    let work: TaskWork | undefined;
-    if (group !== NO_WORK_GROUP) {
-      const ownUnits: number[] = [];
-      for (let units = u32(); units > 0; units--) ownUnits.push(u32());
-      work = { group, ownUnits };
-    }
-    tasks.push({ id, slot, kind, requestCount, fetchedBytes, program, ...(work ? { work } : {}) });
-  }
-  const edges: ExecutionEdge[] = [];
-  for (let count = u32(); count > 0; count--) {
-    const from = u32();
-    const to = u32();
-    const transport = wireEnum(EDGE_TRANSPORTS, out[at], "edge transport");
-    at += 1;
-    const id = u32();
-    edges.push({ from, to, transport, partition: id === WHOLE_STREAM ? undefined : id });
-  }
-  const rootTaskId = u32();
-  const rootOutput = wireEnum(ROOT_OUTPUTS, out[at], "root output");
-  at += 1;
-  const readStr = () => {
-    const len = u32();
-    const bytes = out.subarray(at, at + len);
-    at += len;
-    return new TextDecoder().decode(bytes);
-  };
-  let output: OutputPlan | undefined;
-  const hasOutput = wireFlag(out[at], "output flag");
-  at += 1;
-  if (hasOutput) {
-    const layout = wireEnum(OUTPUT_LAYOUTS, out[at], "output layout");
-    at += 1;
-    const bucket = readStr();
-    const prefix = readStr();
-    output = { destination: { bucket, prefix }, layout };
-  }
-  let finalizer: OutputFinalizer = { kind: "none" };
-  const finTag = wireEnum(["none", "concat_parquet"] as const, out[at], "finalizer");
-  at += 1;
-  if (finTag !== "none") {
-    const partitionOrder: number[] = [];
-    for (let count = u32(); count > 0; count--) partitionOrder.push(u32());
-    finalizer = { kind: finTag, partitionOrder };
-  }
-  const resultColumns = resultColumnsAt(out, view, at);
-  return { kind: "graph", tasks, edges, rootTaskId, rootOutput, output, finalizer, resultColumns };
-}
-
-export function edgesInto(taskId: number, edges: ExecutionEdge[]): ExecutionEdge[] {
-  return edges.filter((edge) => edge.to === taskId);
+  const tasks = Array.from({ length: wire.u32() }, () => taskOf(wire));
+  const edges = Array.from({ length: wire.u32() }, () => edgeOf(wire));
+  const rootTaskId = wire.u32();
+  const rootOutput = wireEnum(ROOT_OUTPUTS, wire.u8(), "root output");
+  // A wire flag: 0 or 1, nothing else.
+  const output = wireEnum([false, true], wire.u8(), "output flag") ? outputPlanOf(wire) : undefined;
+  const finalizerKind = wireEnum(OUTPUT_FINALIZERS, wire.u8(), "finalizer");
+  const finalizer: OutputFinalizer = finalizerKind === "none" ? { kind: finalizerKind } : { kind: finalizerKind, partitionOrder: wire.u32s() };
+  return { kind: "graph", tasks, edges, rootTaskId, rootOutput, output, finalizer, resultColumns: resultColumns(wire) };
 }

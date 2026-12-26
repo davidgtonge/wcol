@@ -8,7 +8,7 @@
  * edge moves its bytes is the adapter's.
  */
 
-import { COORDINATOR_SLOT, type TaskKind } from "../execution-graph.ts";
+import { COORDINATOR_SLOT, type ExecutionEdge, type TaskKind } from "../execution-graph.ts";
 import type { ExportObject } from "../host/hive-upload-sink.ts";
 import type { GraphPlan } from "./job-replay.ts";
 import { finalizerInputBudget, finalizerInputGuard } from "./task-errors.ts";
@@ -234,8 +234,18 @@ export function graphShape(plan: GraphPlan): GraphShape {
     if (!task) throw new WcolError("bug", `graph missing task ${id}`);
     return { taskId: id, slot: task.slot, kind: task.kind, program: task.program };
   };
-  const into = (id: number) => plan.edges.filter((edge) => edge.to === id);
-  const outOf = (id: number) => plan.edges.filter((edge) => edge.from === id);
+  /** The plan's edges by the task at one end, indexed once: every task asks, several times. */
+  const edgesBy = (end: "from" | "to") => {
+    const byTask = new Map<number, ExecutionEdge[]>();
+    for (const edge of plan.edges) {
+      const edges = byTask.get(edge[end]);
+      if (edges) edges.push(edge);
+      else byTask.set(edge[end], [edge]);
+    }
+    return (id: number): readonly ExecutionEdge[] => byTask.get(id) ?? [];
+  };
+  const into = edgesBy("to");
+  const outOf = edgesBy("from");
   const ids = plan.tasks.map((task) => task.id).sort((left, right) => left - right);
   const scanIds = ids.filter((id) => into(id).length === 0);
   /** The tasks that take one edge from each of `producers`, and none from another. */

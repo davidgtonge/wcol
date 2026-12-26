@@ -148,7 +148,10 @@ pub(super) const PREFETCHES: bool = cfg!(any(target_arch = "x86_64", target_arch
 
 /// Start bringing the cache line at `p` into the cache, and return at once: a hint, which reads
 /// nothing the program sees. A target without one ([`PREFETCHES`]) does nothing.
-#[allow(unsafe_code)]
+#[cfg_attr(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    expect(unsafe_code, reason = "the CPU's prefetch instruction")
+)]
 #[inline(always)]
 pub(super) fn prefetch<T>(p: *const T) {
     // SAFETY: a prefetch never faults, whatever its address, and changes no state the program

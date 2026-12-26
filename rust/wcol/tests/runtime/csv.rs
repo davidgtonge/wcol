@@ -154,6 +154,51 @@ fn a_column_typed_text_reads_what_its_samples_missed() {
     assert!(failed.contains("can be typed VARCHAR alone"), "{failed}");
 }
 
+/// A text column orders as bytes whatever it spells, as DuckDB orders a VARCHAR: one of digits
+/// with a value past BIGINT did not.
+#[test]
+fn text_that_spells_integers_orders_as_bytes() {
+    let text = "id\n9\n10\n99999999999999999999\n123\n";
+    let sql = "SELECT id FROM t ORDER BY id";
+    let answered = typed_answer("digits", text.as_bytes(), sql, &[("id", "VARCHAR")]).unwrap();
+    let rows = r#"[["10"],["123"],["9"],["99999999999999999999"]]"#;
+    assert!(answered.contains(rows), "{answered}");
+}
+
+/// Window tasks send an integer SUM as BIGINT, or as exact text where one of a task's own is
+/// past it, and the root orders every task's rows by it as the integers they are: by four
+/// window tasks, sums of one to twenty-one digits. As text, the longest would come second.
+#[test]
+fn a_window_sum_past_bigint_orders_as_integers_across_window_tasks() {
+    let mut text = String::from("g,v\n");
+    for (g, v, rows) in [
+        (1, 5_000_000_000_000_000_000i64, 1),
+        (2, 5_000_000_000_000_000_000, 3),
+        (3, 9_000_000_000_000_000_000, 12),
+        (4, 1, 1),
+        (5, 9_000_000_000_000_000_000, 2),
+        (6, 20, 2),
+    ] {
+        text += &format!("{g},{v}\n").repeat(rows);
+    }
+    let sql = "SELECT g, SUM(v) OVER (PARTITION BY g) AS s FROM t ORDER BY s, g";
+    let run = FileRun {
+        hash_reducers: Some(4),
+        ..run(&[])
+    };
+    let file = csv_file("window-sums", text.as_bytes());
+    let answered = table_answer(&file, sql, &run).unwrap();
+    let rows = answered.split_once(r#""rows":"#).unwrap().1;
+    let groups: Vec<&str> = (rows.split("],["))
+        .map(|row| row.trim_start_matches('[').split_once(',').unwrap().0)
+        .collect();
+    let by_sum = [(4, 1), (6, 2), (1, 1), (2, 3), (5, 2), (3, 12)];
+    let expected: Vec<String> = (by_sum.iter())
+        .flat_map(|&(g, rows)| std::iter::repeat_n(g.to_string(), rows))
+        .collect();
+    assert_eq!(groups, expected, "{answered}");
+}
+
 /// Rows `1,row`, and quoted fields whose lines look like rows of a 9. They lie across every place
 /// the file may be cut, so every split but the first starts inside one, and go on long enough
 /// after it for a scan to send some of those lines before any scan finds the fault.

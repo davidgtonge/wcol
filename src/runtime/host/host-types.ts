@@ -5,17 +5,19 @@ import type { PoolInputLatch } from "./pool-streams.ts";
 import type { SourceReadAt, StreamPool } from "./stream-pool.ts";
 import type { ResidentGraph } from "./resident-graph.ts";
 
+/**
+ * Where a task's spill runs live: under `keyPrefix` in `bucket`. Rust names runs per partition
+ * only, so without a prefix of its own every task, job and attempt would write the same keys.
+ */
+export type SpillStore = { readonly bucket: SpillBucket; readonly keyPrefix: string };
+
 /** Where a task's output goes and its spill runs live, and how it gives the event loop a turn. */
 export type WcolHost = {
   writePort(port: number, bytes: Uint8Array): void | Promise<void>;
   closePort?(port: number): void | Promise<void>;
   yield(): Promise<void>;
-  spillR2Bucket?: SpillBucket;
-  /**
-   * Prefix for spill run object keys. Rust names runs per partition only, so
-   * without a per-task prefix every job and attempt writes the same keys.
-   */
-  spillKeyPrefix?: string;
+  /** Without it the host does not spill: a task that must, fails. */
+  spill?: SpillStore;
 };
 
 export type RunStreamPoolOptions = {
@@ -40,6 +42,8 @@ export type RunStreamPoolOptions = {
   onResidentReady?: (graph: ResidentGraph) => void;
   /** The task's source reads, if its program makes any. */
   readAt?: SourceReadAt;
+  /** Stops the task: its pool fails with the signal's reason. */
+  signal?: AbortSignal;
   /** Told of a failure as it happens: the call rejects only once its spill runs are cleaned up. */
   onFailure?: (error: unknown) => void;
   onProgress?: (info: {

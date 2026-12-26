@@ -6,16 +6,21 @@
  */
 
 import { WcolError } from "../../error-class.ts";
+import type { SharedBytePool } from "../shared-byte-pool.ts";
 
-type SharedBytePool = {
-  acquire(bytes: number): Promise<void>;
-  release(bytes: number): void;
-};
-
-type PipeCloseReason = {
-  action: "close" | "abort" | "cancel";
-  message: string;
-};
+/**
+ * How a pipe ended. A cut drops what was queued, so only the first is told; a pipe its writer
+ * closed can still be cut while bytes wait for the reader.
+ *
+ *     open ──> closed
+ *       └────────┴──> cut
+ */
+type End =
+  | { readonly kind: "open" }
+  /** The writer closed it: the reader takes what is queued, then meets the end. */
+  | { readonly kind: "closed" }
+  /** Aborted by its owner or its writer, or cancelled by its reader. */
+  | { readonly kind: "cut"; readonly action: "abort" | "cancel"; readonly reason: unknown };
 
 type BoundedBytePipeMetrics = {
   peakBufferedBytes: number;
@@ -54,21 +59,22 @@ export function createBoundedBytePipe(options: BoundedBytePipeOptions): BoundedB
   const shared = options.pool;
   const owner = options.owner ?? "bounded byte pipe";
   if (cap < 1) throw new WcolError("bug", "maxBufferedBytes must be >= 1");
+  /** The bytes queued: the pipe's own count, and what it holds of the shared pool. */
   let buffered = 0;
-  let acquired = 0;
   let peakBuffered = 0;
   let bytesWritten = 0;
   let bytesRead = 0;
   const queue: Uint8Array[] = [];
-  let closed = false;
+  let end: End = { kind: "open" };
   let readWait: (() => void) | null = null;
   let writeWait: (() => void) | null = null;
-  let blockedWriters = 0;
-  let closeReason: PipeCloseReason | undefined;
   let readController: ReadableStreamDefaultController<Uint8Array> | undefined;
 
+  /** `end` as it is now: a check TypeScript has narrowed is not made again after an await. */
+  const isOpen = () => end.kind === "open";
+
   const closedError = (): Error => {
-    const detail = closeReason ? ` (${closeReason.action}: ${closeReason.message})` : "";
+    const detail = end.kind === "cut" ? ` (${end.action}: ${reasonText(end.reason, end.action)})` : "";
     // Whatever closed the pipe is the failure; this write only met it.
     return new WcolError("retryable", `write to closed bounded pipe${detail} [${owner}]`, { secondary: true });
   };
@@ -87,34 +93,31 @@ export function createBoundedBytePipe(options: BoundedBytePipeOptions): BoundedB
     if (!chunk) return undefined;
     buffered -= chunk.byteLength;
     bytesRead += chunk.byteLength;
-    if (shared && chunk.byteLength > 0) {
-      shared.release(chunk.byteLength);
-      acquired = Math.max(0, acquired - chunk.byteLength);
-    }
+    shared?.release(chunk.byteLength);
     notifyWrite();
     return chunk;
   };
 
-  const releaseHeld = () => {
-    if (shared && acquired > 0) shared.release(acquired);
-    acquired = 0;
+  /** The one way a pipe is cut; false if it already was, or had ended with every byte taken. */
+  const cut = (action: "abort" | "cancel", reason: unknown): boolean => {
+    if (end.kind === "cut" || (end.kind === "closed" && queue.length === 0)) return false;
+    end = { kind: "cut", action, reason };
+    shared?.release(buffered);
     buffered = 0;
     queue.length = 0;
+    // The reader is told by its stream, which errors or is cancelled; a writer waiting for room, here.
+    readWait = null;
+    notifyWrite();
+    return true;
   };
 
   const abort = (reason?: unknown) => {
-    // Already failed, or closed by the writer with every byte taken: nothing is cut.
-    if (closeReason && (closeReason.action !== "close" || queue.length === 0)) return;
-    closed = true;
-    closeReason = { action: "abort", message: reasonText(reason, "abort") };
-    releaseHeld();
-    readWait = null;
+    if (!cut("abort", reason)) return;
     try {
       readController?.error(reason ?? new WcolError("retryable", `${owner} aborted`));
     } catch {
       // The readable had already ended; there is no reader left to tell.
     }
-    notifyWrite();
   };
 
   const readable = new ReadableStream<Uint8Array>(
@@ -128,22 +131,18 @@ export function createBoundedBytePipe(options: BoundedBytePipeOptions): BoundedB
           controller.enqueue(chunk);
           return;
         }
-        if (closed) {
+        if (!isOpen()) {
           controller.close();
           return;
         }
         readWait = () => {
           const next = dequeue();
           if (next) controller.enqueue(next);
-          else if (closed) controller.close();
+          else if (!isOpen()) controller.close();
         };
       },
       cancel(reason) {
-        closed = true;
-        closeReason = { action: "cancel", message: reasonText(reason, "cancel") };
-        releaseHeld();
-        notifyRead();
-        notifyWrite();
+        cut("cancel", reason);
       },
     },
     { highWaterMark: 0 },
@@ -151,36 +150,31 @@ export function createBoundedBytePipe(options: BoundedBytePipeOptions): BoundedB
 
   const writable = new WritableStream<Uint8Array>({
     async write(chunk) {
-      if (closed) throw closedError();
+      if (!isOpen()) throw closedError();
       if (shared && chunk.byteLength > 0) {
         await shared.acquire(chunk.byteLength);
-        if (closed) {
+        if (!isOpen()) {
           shared.release(chunk.byteLength);
           throw closedError();
         }
-        acquired += chunk.byteLength;
       }
       bytesWritten += chunk.byteLength;
       queue.push(chunk);
       buffered += chunk.byteLength;
       peakBuffered = Math.max(peakBuffered, buffered);
       notifyRead();
-      if (buffered > cap && !closed) {
-        blockedWriters += 1;
-        try {
-          while (buffered > cap && !closed) {
-            await new Promise<void>((resolve) => {
-              writeWait = resolve;
-            });
-          }
-        } finally {
-          blockedWriters = Math.max(0, blockedWriters - 1);
-        }
+      while (buffered > cap && isOpen()) {
+        await new Promise<void>((resolve) => {
+          writeWait = resolve;
+        });
       }
+      // Cut while it waited for room: its bytes were dropped with the rest.
+      if (!isOpen()) throw closedError();
     },
     close() {
-      closed = true;
-      closeReason = { action: "close", message: "writable.close" };
+      // The reader did not get every byte: the writer must not take the edge for a whole one.
+      if (!isOpen()) throw closedError();
+      end = { kind: "closed" };
       notifyRead();
     },
     abort,
@@ -196,7 +190,7 @@ export function createBoundedBytePipe(options: BoundedBytePipeOptions): BoundedB
       bytesRead,
       bufferedBytes: buffered,
       capacity: cap,
-      blockedWriters,
+      blockedWriters: writeWait ? 1 : 0,
     }),
   };
 }

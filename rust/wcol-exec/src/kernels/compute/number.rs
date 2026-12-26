@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::catalog::PhysicalType;
-use wcol_data::date::{civil_from_days, days_from_civil};
+use wcol_data::date::{civil_from_days, days_from_civil, shift};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::mask::is_set;
 use wcol_data::{Entries, EntryKind, FloatValues, IntValues, WcolBatch, WcolColumn};
@@ -84,6 +84,14 @@ enum IntOp {
     /// A date's or time's field, or its start, of values counting this many a day.
     Part(DateField, i64),
     Trunc(DateField, i64),
+    /// An INTERVAL added: its operand scaled to the result's unit, of which `per_day` make a
+    /// day, then moved.
+    Later {
+        scale: i64,
+        per_day: i64,
+        months: i32,
+        add: i64,
+    },
 }
 
 /// The arithmetic integers have: a quotient is a float's.
@@ -237,6 +245,23 @@ impl Number {
                 field,
                 ticks,
             } => (column, None, part(IntOp::Trunc(field, ticks.per_day()))),
+            ColumnExpr::AddInterval {
+                column,
+                ticks,
+                unit,
+                months,
+                add,
+            } => {
+                let per_day = Ticks::Of(unit).per_day();
+                let scale = per_day / ticks.per_day();
+                let later = IntOp::Later {
+                    scale,
+                    per_day,
+                    months,
+                    add,
+                };
+                (column, None, part(later))
+            }
             _ => return Err("not a number expression".into()),
         };
         Ok(Self {
@@ -325,6 +350,14 @@ impl Number {
                     IntOp::Trunc(field, per_day) => {
                         date_trunc(one, out, nulls, kept, field, per_day)
                     }
+                    IntOp::Later {
+                        scale,
+                        per_day,
+                        months,
+                        add,
+                    } => checked(one, out, nulls, kept, |x, _| {
+                        shift(x.checked_mul(scale)?, per_day, months, add)
+                    }),
                 }
             }
             Kernel::FloatsToInts(op, buffers) => {

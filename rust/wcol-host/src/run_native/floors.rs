@@ -261,6 +261,11 @@ fn task_floor(
     Ok(Floor {
         bytes,
         outputs: (ports.outputs as u64).saturating_mul(slots.output as u64),
+        run: match program {
+            TaskProgram::Finaliser(program) => finalise::run_bytes(program) as u64,
+            TaskProgram::Join(_) => join::RUN_BYTES as u64,
+            TaskProgram::Scan(_) | TaskProgram::Reducer(_) => 0,
+        },
         scan: match program {
             TaskProgram::Scan(_) => Some(scan_floor(bytes, turns)),
             TaskProgram::Reducer(_) | TaskProgram::Finaliser(_) | TaskProgram::Join(_) => None,

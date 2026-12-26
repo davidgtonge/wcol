@@ -58,12 +58,14 @@ impl Ints {
                 | ColumnExpr::Case { .. }
                 | ColumnExpr::Arith { .. }
                 | ColumnExpr::Cast { .. }
-                | ColumnExpr::Floor { .. }
+                | ColumnExpr::Math { .. }
                 | ColumnExpr::Round { .. }
                 | ColumnExpr::Compare { .. }
                 | ColumnExpr::TruncMinute { .. }
                 | ColumnExpr::DatePart { .. }
                 | ColumnExpr::DateTrunc { .. }
+                | ColumnExpr::AddInterval { .. }
+                | ColumnExpr::Strftime { .. }
                 | ColumnExpr::Fingerprint { .. }
                 | ColumnExpr::FingerprintHigh { .. }
                 | ColumnExpr::Concat { .. },

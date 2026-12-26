@@ -4,6 +4,8 @@
 mod claims;
 #[cfg(feature = "csv")]
 pub mod csv;
+#[cfg(feature = "native")]
+pub mod held;
 pub(crate) mod input;
 pub mod program;
 mod scan_memory;

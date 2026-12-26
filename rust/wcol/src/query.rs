@@ -1,6 +1,6 @@
-//! One SQL query over tables of Parquet or CSV files, for the `wcol` command and for a program that
-//! has WCOL inside it. The files are on this machine's disk, or, for the command, in S3 or at URLs
-//! (`remote`). Its answer is the JSON a caller gets ([`Query::json`]), Parquet files
+//! One SQL query over tables of Parquet or CSV files, or of Arrow's in memory, for the `wcol`
+//! command and for a program that has WCOL inside it. The files are on this machine's disk, or, for
+//! the command, in S3 or at URLs (`remote`). Its answer is the JSON a caller gets ([`Query::json`]), Parquet files
 //! ([`Query::export`]), or its rows as they are made, a batch of typed columns at a time
 //! ([`Query::rows`]).
 
@@ -15,10 +15,12 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{FloatVec, IntVec, OwnedColumn, OwnedData, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::json::check_time_of_day;
+use wcol_exec::tasks::scan::held::HeldTable;
 use wcol_plan::plan::job::{check_table_names, Job, PlannerHints};
 use wcol_plan::plan::job_plan::{answer_types, plan_rows, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 
+use crate::arrow_c::ArrowTable;
 use crate::export::{self, parquet_job, run_export, Exported, Options, Target, Unfinished};
 use crate::file_version::FileVersion;
 use crate::native_job::{
@@ -64,11 +66,20 @@ pub struct Limits {
     pub memory: u64,
 }
 
-/// Tables of files, open and what planning needs of them read, for any number of queries.
+/// Tables of files, open and what planning needs of them read, and tables in memory, for any
+/// number of queries.
 pub struct Tables {
-    tables: Vec<Table>,
-    /// The tables' files, table by table.
+    tables: Vec<Named>,
+    /// The tables' files, table by table, a table in memory as one.
     files: Vec<OpenFile>,
+}
+
+/// A table as a job names it.
+struct Named {
+    name: String,
+    /// How many of [`Tables::files`] are its own.
+    files: usize,
+    types: Vec<(String, Logical)>,
 }
 
 /// A file to open.
@@ -99,6 +110,8 @@ pub(crate) enum Place {
         expect(dead_code, reason = "only the `remote` feature opens a file elsewhere")
     )]
     Elsewhere(Box<dyn RangeRead>),
+    /// In memory, which nothing writes to while it is held.
+    Memory(Arc<dyn HeldTable>),
 }
 
 /// A query. It may run more than once.
@@ -141,7 +154,31 @@ impl Tables {
             let uncut = table.uncut;
             (table.files.iter()).map(move |path| ToOpen { path, uncut })
         }))?;
-        Ok(Self { files, tables })
+        let named = |table: Table| Named {
+            name: table.name,
+            files: table.files.len(),
+            types: table.types,
+        };
+        Ok(Self {
+            files,
+            tables: tables.into_iter().map(named).collect(),
+        })
+    }
+
+    /// These and `table`, as `name`: an Arrow table, whose columns queries read where they lie.
+    /// What it holds is not of a query's memory.
+    pub fn with_arrow(mut self, name: impl Into<String>, table: ArrowTable) -> WcolResult<Self> {
+        self.tables.push(Named {
+            name: name.into(),
+            files: 1,
+            types: Vec::new(),
+        });
+        check_table_names(self.tables.iter().map(|table| table.name.as_str()))?;
+        self.files.push(OpenFile {
+            read: TableFile::Held(Arc::new(table.file)),
+            from: Place::Memory(Arc::new(table.held)),
+        });
+        Ok(self)
     }
 
     /// Whether each file is still the one its path names, with nothing written to it. Of one that
@@ -153,6 +190,7 @@ impl Tables {
                 now.is_ok_and(|now| now == *version)
             }
             Place::Elsewhere(_) => false,
+            Place::Memory(_) => true,
         })
     }
 
@@ -172,7 +210,7 @@ impl Tables {
                 let why = "it was written to while a query read it";
                 Err(WcolError::new(ErrorClass::Retryable, why).context(path.display()))
             }
-            Place::Elsewhere(_) => Ok(()),
+            Place::Elsewhere(_) | Place::Memory(_) => Ok(()),
         })
     }
 
@@ -203,7 +241,7 @@ impl Tables {
     fn named(&self) -> Vec<NativeTable<'_>> {
         let tables = self.tables.iter().map(|table| NativeTable {
             name: &table.name,
-            files: table.files.len(),
+            files: table.files,
             types: table.types.clone(),
         });
         tables.collect()
@@ -240,6 +278,7 @@ impl Query {
         self.tables.files.iter().map(|open| match &open.from {
             Place::Here { file, .. } => Source::File(file),
             Place::Elsewhere(file) => Source::Remote(&**file),
+            Place::Memory(table) => Source::Held(table),
         })
     }
 

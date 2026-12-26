@@ -11,7 +11,7 @@ const RUST = path.join(import.meta.dirname, "../rust");
 const USES: Readonly<Record<string, string>> = {
   adler2: "Checks zlib data, for miniz_oxide",
   ahash: "Hashes keys, for arrow-array",
-  "arrow-array": "Holds an answer's columns as Arrow, for the Python package and for Rust programs that ask for it",
+  "arrow-array": "Holds an answer's columns as Arrow, for the Python package and for Rust programs that ask for its types",
   "arrow-buffer": "Memory that Arrow columns share, for arrow-array",
   "arrow-data": "What an Arrow column is made of, for arrow-array",
   "arrow-schema": "Names and types of Arrow columns",
@@ -65,7 +65,6 @@ const USES: Readonly<Record<string, string>> = {
   simdutf8: "Checks that text in an Arrow answer is UTF-8",
   smallvec: "Short lists, for idna",
   subtle: "Compares secrets in constant time, for rustls",
-  thiserror: "Defines error messages",
   untrusted: "Reads bytes from outside with care, for ring",
   ureq: "Sends HTTP requests, for files at URLs and in S3",
   "ureq-proto": "Writes HTTP requests and reads their answers, for ureq",

@@ -9,8 +9,10 @@ use crate::plan::execution_graph::{
     build_range_sort_graph, build_row_graph, row_root_program, ExecutionPlan, TaskWork,
 };
 use crate::plan::logical::WcolLogicalPlan;
-#[cfg(feature = "csv")]
+#[cfg(any(feature = "csv", feature = "native"))]
 use crate::plan::physical_plan::lower_splits;
+#[cfg(feature = "csv")]
+use crate::plan::physical_plan::split_nodes;
 use crate::plan::physical_plan::{
     lower_to_physical, Merge, ParquetMetadataCatalog, PhysicalPlannerConfig, ScanPlan, Shape, Sink,
     WcolPhysicalPlan,
@@ -30,7 +32,7 @@ use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::OwnedWcolBatch;
-use wcol_exec::program::compute::{ArithOp, ColumnExpr, Computed, Type};
+use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Computed, Type};
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::program::types::{GroupValue, NodeId, Num, Operand};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
@@ -101,7 +103,7 @@ pub(crate) fn row_id_catalog_column() -> CatalogColumn {
 /// the rest INT64 ([`ColumnExpr::ty`]), NULL where its input is, so the reducer proves nothing
 /// of it that its input's entry does not prove. Two numbers' arithmetic or comparison is NULL
 /// where either may be; a `CASE`, a remainder (by zero) and a float's arithmetic (past f64)
-/// may be NULL anywhere. It has no logical type: what its integer means is for its result
+/// may be NULL anywhere, as a `TRY_CAST` to an integer may. It has no logical type: what its integer means is for its result
 /// column's print to say, as an answer and an export read it
 /// ([`row_export`](super::result::row_export)).
 pub(crate) fn computed_catalog_column(
@@ -138,6 +140,10 @@ pub(crate) fn computed_catalog_column(
     };
     let may_be_null = match *expr {
         ColumnExpr::Case { .. }
+        | ColumnExpr::Cast {
+            to: CastTo::TryInt32 | CastTo::TryInt64,
+            ..
+        }
         | ColumnExpr::Arith {
             op: ArithOp::Rem, ..
         }
@@ -239,6 +245,14 @@ pub(crate) fn lower(
         TableFiles::Csv(csv) => WcolPhysicalPlan::Scans(lower_splits(
             logical,
             csv.splits(),
+            metadata,
+            split_nodes(logical, &nodes),
+            config,
+        )?),
+        #[cfg(feature = "native")]
+        TableFiles::Held(held) => WcolPhysicalPlan::Scans(lower_splits(
+            logical,
+            held.splits(),
             metadata,
             &nodes,
             config,

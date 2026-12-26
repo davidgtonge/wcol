@@ -126,7 +126,6 @@ once:
 - **Events:**
   - `Poll`;
   - `Done(Op)`: the read's buffer is filled;
-  - `Failed(Op)`;
   - `RowGroups(&[usize])`;
   - `NoMoreRowGroups`.
 - **Actions:**
@@ -138,7 +137,8 @@ once:
   - `Done`;
   - `Failed(Error)`.
 - **Completions.** Op ids only increase, and a completion for an op not in flight (stale, or a
-  duplicate) is ignored. A failed read is terminal.
+  duplicate) is ignored. A read that fails is the host's to report: it ends the task with the
+  read's own error, and the scanner is told nothing.
 - **What a step does first:** keep the window full; then load what has arrived; then decode;
   then ask for row groups; then wait.
 - **Batches** follow the batch rule, as `tests/support/batch.rs` drives it now. That driver
@@ -196,12 +196,10 @@ not change it.
     column's every byte is taken in order, and the scan always finishes.
 - **`tests/sim.rs`, a simulated host:**
   - It completes reads out of order, late, twice, and stale.
-  - It fails a read at random.
   - It hands out row groups in random units, sometimes late.
   - Over the fixtures and the hits subset, every column matches the engine (now its goldens in
     `tests/oracle`). Over synthetic files
-    of many pages, every column matches what was written. A failed read ends the scan in
-    `Failed`.
+    of many pages, every column matches what was written.
   - It uses small `read_bytes`, so pages and headers straddle reads, and checks every bound at
     every step.
   - A footer giving a row group a row more or fewer than its pages hold ends in an error naming

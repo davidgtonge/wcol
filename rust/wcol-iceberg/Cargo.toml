@@ -13,4 +13,3 @@ workspace = true
 # Deflated Avro blocks: the core inflate only, as in `wcol-parquet`.
 miniz_oxide = { version = "0.8.9", default-features = false }
 serde_json = "1"
-thiserror = "2"

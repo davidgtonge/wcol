@@ -9,4 +9,3 @@ license = "MIT"
 workspace = true
 
 [dependencies]
-thiserror = "2"

@@ -185,11 +185,43 @@ fn numbers_compute_as_duckdb_does() {
         widened,
         floats([Some(7.0), Some(-7.0), Some(i32_max as f64), Some(5.0), None])
     );
-    let floor = run(ColumnExpr::Floor { column: 2 }, None).unwrap();
+    let floor = run(
+        ColumnExpr::Math {
+            column: 2,
+            f: MathFn::Floor,
+        },
+        None,
+    )
+    .unwrap();
     assert_eq!(
         floor[..4],
         [2.0, -3.0, 3.0, 1e308].map(|x| Some(Num::Float(x)))
     );
+    // TRY_CAST is NULL where CAST fails: an integer past INT32, a float that is no number.
+    let tried = |column, to| run(ColumnExpr::Cast { column, to }, None).unwrap();
+    assert_eq!(tried(4, CastTo::TryInt32)[0], None);
+    assert_eq!(tried(0, CastTo::TryInt64)[0], Some(Num::Int(7)));
+    assert_eq!(tried(2, CastTo::TryInt32)[2..4], [Some(Num::Int(4)), None]);
+    // Outside a domain, IEEE 754's NaN and infinities, as DuckDB gives them.
+    let math = |f| run(ColumnExpr::Math { column: 2, f }, None).unwrap();
+    let float = |x: f64| Some(Num::Float(x));
+    assert_eq!(math(MathFn::Sqrt)[0], float(2.5f64.sqrt()));
+    assert!(matches!(math(MathFn::Sqrt)[1], Some(Num::Float(x)) if x.is_nan()));
+    assert_eq!(math(MathFn::Exp)[3], float(f64::INFINITY));
+    assert_eq!(math(MathFn::Ln)[0], float(2.5f64.ln()));
+    assert_eq!(math(MathFn::Log10)[3], float(308.0));
+    let powers = run(
+        ColumnExpr::Arith {
+            op: ArithOp::Pow,
+            left: 2,
+            right: 2,
+            of: Type::Float,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(powers[0], float(2.5f64.powf(2.5)));
+    assert_eq!(powers[3], float(f64::INFINITY));
     let round = |places| run(ColumnExpr::Round { column: 2, places }, None).unwrap();
     assert_eq!(
         round(0)[..4],
@@ -292,7 +324,7 @@ fn integer_arithmetic_matches_exact_arithmetic() {
                 // i64::MIN % -1 fails, as Rust's checked remainder does.
                 ArithOp::Rem if x == i128::from(i64::MIN) && y == -1 => Some(i128::MAX),
                 ArithOp::Rem => (y != 0).then(|| x % y),
-                ArithOp::Div => unreachable!(),
+                ArithOp::Div | ArithOp::Pow => unreachable!(),
             };
             let present = (left != 0 && right != 0) || present[row] != 0;
             let value = match exact {
@@ -433,6 +465,38 @@ fn dates_and_times_give_their_fields_and_starts() {
     assert_eq!(micros(trunc!(Second)), [1_373_864_767_000_000, -1_000_000]);
     assert_eq!(time(day), [15_901, -1]);
     assert_eq!(micros(day), [15_901, -1]);
+}
+
+/// DuckDB's sums of a DATE, or a time in seconds, and an INTERVAL, in microseconds: months
+/// before the rest, and past `i64` an error.
+#[test]
+fn an_interval_moves_a_date_or_a_time() {
+    use crate::program::compute::Ticks;
+    use wcol_data::catalog::TimeUnit;
+    const DAY: i64 = 86_400_000_000;
+    let all = [1; 2];
+    // 2020-01-31 and 1969-12-31.
+    let columns = [WcolColumn::I64 {
+        column: 0,
+        values: IntValues::I32(&[18_292, -1]),
+        nulls: &all,
+    }];
+    let moved = |months, add| {
+        let expr = ColumnExpr::AddInterval {
+            column: 0,
+            ticks: Ticks::Days,
+            unit: TimeUnit::Micros,
+            months,
+            add,
+        };
+        computed(expr, (2, &columns), &[Int32], &[], None)
+    };
+    let ints = |values: [i64; 2]| Ok(values.map(|value| Some(Num::Int(value))).to_vec());
+    // 2020-02-29 and 1970-01-31, an hour on.
+    let hour = 3_600_000_000;
+    let expected = [18_321 * DAY + hour, 30 * DAY + hour];
+    assert_eq!(moved(1, hour), ints(expected));
+    assert!(moved(0, i64::MAX).unwrap_err().contains("overflows"));
 }
 
 /// A quotient is a float's: a plan that asks for an integer one is refused when its scan opens,

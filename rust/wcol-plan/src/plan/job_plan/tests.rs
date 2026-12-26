@@ -5,8 +5,7 @@ use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
 
 pub(super) fn hint(config: &mut PhysicalPlannerConfig, body: &str) -> WcolResult<()> {
     let hints = parse_hints(&serde_json::from_str(body).unwrap())?;
-    apply_planner_hints(config, &hints);
-    Ok(())
+    apply_planner_hints(config, &hints)
 }
 
 fn hinted(body: &str) -> WcolResult<crate::plan::physical_plan::HashAggregateConfig> {
@@ -87,6 +86,36 @@ fn a_mistyped_hint_is_refused_by_name() {
     }
     let unset = r#"{"groupSpill":null,"targetGroupBytes":null,"hashReducers":0}"#;
     assert_eq!(hinted(unset), hinted("{}"));
+}
+
+/// A job's reducer count is checked once, where it comes in, whether its request or its host
+/// gives it, and whatever the query: no exchange refuses it later, or cuts it down.
+#[test]
+fn a_reducer_count_no_exchange_takes_is_bad_input_from_the_request_or_the_host() {
+    let odd = "hash reducer override must be a power of two";
+    let past = "hashReducers 256 exceeds host limit of 128";
+    for (count, text) in [(3, odd), (96, odd), (256, past)] {
+        let hinted = hinted(&format!(r#"{{"hashReducers":{count}}}"#)).unwrap_err();
+        let hints = PlannerHints::default();
+        let host = job_config(1, None, Some(count), &hints).unwrap_err();
+        for error in [hinted, host] {
+            assert_eq!(
+                (error.class(), error.as_str()),
+                (ErrorClass::BadInput, text)
+            );
+        }
+    }
+    for count in [1, 2, 128] {
+        let fixed = hinted(&format!(r#"{{"hashReducers":{count}}}"#)).unwrap();
+        assert_eq!(fixed.reducers.map(FixedReducers::get), Some(count));
+    }
+    // The host's count is the job's, where both give one.
+    let hints = parse_hints(&serde_json::from_str(r#"{"hashReducers":2}"#).unwrap()).unwrap();
+    let config = job_config(1, None, Some(8), &hints).unwrap();
+    assert_eq!(
+        config.hash_aggregate.reducers.map(FixedReducers::get),
+        Some(8)
+    );
 }
 
 #[test]

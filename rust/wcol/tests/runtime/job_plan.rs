@@ -834,13 +834,13 @@ fn full_hits_footer() -> wcol_parquet::Plan {
 
 fn hits_exchange_keys(sql: &str) -> wcol_plan::plan::HashKeys {
     use wcol_plan::plan::{
-        plan_query_job, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan,
+        plan_query_job, FixedReducers, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan,
     };
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let (_, footer) = wcol_parquet::open_plan(&path).unwrap();
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
-    config.hash_aggregate.reducers = Some(4);
+    config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
     let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
     match plan {
         WcolPhysicalPlan::Scans(ScanPlan {
@@ -1034,11 +1034,12 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_distinct_exchange_keys() {
     use wcol_plan::plan::{
-        plan_query_job, HashKeys, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan,
+        plan_query_job, FixedReducers, HashKeys, PhysicalPlannerConfig, ScanPlan, Shape,
+        WcolPhysicalPlan,
     };
     let footer = full_hits_footer();
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
-    config.hash_aggregate.reducers = Some(64);
+    config.hash_aggregate.reducers = Some(FixedReducers::new(64).unwrap());
     let keys = |sql: &str| {
         let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
         match plan {

@@ -38,7 +38,7 @@ use crate::plan::job::{
 use crate::plan::join_plan::{plan_join, PlannedJoin};
 use crate::plan::late_rows::{plan_late_pick, plan_late_read};
 use crate::plan::physical_plan::{
-    CrossSlot, GroupBytes, PhysicalPlannerConfig, Sink, Tables, WcolPhysicalPlan,
+    CrossSlot, FixedReducers, GroupBytes, PhysicalPlannerConfig, Sink, Tables, WcolPhysicalPlan,
     NATIVE_FETCH_DEPTH, NATIVE_READS_AHEAD,
 };
 #[cfg(feature = "native")]
@@ -233,13 +233,6 @@ fn plan_graph(host: &PlanRequest, steps: &[&[u8]]) -> WcolResult<JobPlan> {
         return Err(bad_input(format!(
             "max_nodes {max_nodes} exceeds host limit of {host_stream_cap} input streams per node"
         )));
-    }
-    if let Some(reducers) = hash_reducers {
-        if reducers > host_stream_cap {
-            return Err(bad_input(format!(
-                "hashReducers {reducers} exceeds host limit of {host_stream_cap}"
-            )));
-        }
     }
     let config = job_config(max_nodes, min_bytes_per_node, hash_reducers, &job.hints)?;
     match &job.request {
@@ -477,7 +470,7 @@ fn job_config(
     hints: &PlannerHints,
 ) -> WcolResult<PhysicalPlannerConfig> {
     let mut config = PhysicalPlannerConfig::for_coordinator(max_nodes);
-    apply_planner_hints(&mut config, hints);
+    apply_planner_hints(&mut config, hints)?;
     if let Some(bytes) = min_bytes_per_node {
         if bytes == 0 {
             return Err(bad_input("min_bytes_per_node must be at least 1"));
@@ -485,7 +478,7 @@ fn job_config(
         config.min_bytes_per_node = bytes;
     }
     if let Some(reducers) = hash_reducers {
-        config.hash_aggregate.reducers = Some(reducers);
+        config.hash_aggregate.reducers = Some(FixedReducers::new(reducers)?);
     }
     Ok(config)
 }
@@ -565,7 +558,7 @@ pub struct PlanRequest {
     pub hash_reducers: Option<u32>,
 }
 
-fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints) {
+fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints) -> WcolResult<()> {
     if let Some(enabled) = hints.group_spill {
         config.hash_aggregate.group_spill_enabled = enabled;
     }
@@ -584,7 +577,7 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints)
         }
     }
     if let Some(reducers) = hints.hash_reducers {
-        config.hash_aggregate.reducers = Some(reducers);
+        config.hash_aggregate.reducers = Some(FixedReducers::new(reducers)?);
     }
     if let Some(memory) = hints.memory_bytes {
         config.within(memory);
@@ -592,6 +585,7 @@ fn apply_planner_hints(config: &mut PhysicalPlannerConfig, hints: &PlannerHints)
     if let Some(rows) = hints.fingerprint_rows {
         config.fingerprint_rows = rows;
     }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
 //! Planner configuration and the reducer and node-count heuristics.
 
 use super::*;
+use crate::plan::refusal::bad_input;
+use wcol_data::error::WcolResult;
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
 use wcol_exec::tasks::reduce::program::SpillTarget;
 
@@ -85,11 +87,37 @@ pub struct HashAggregateConfig {
     /// The most partitions the planner picks on its own for an aggregate written as one
     /// Parquet shard a partition, each shard's sink beside its reducers. At least 1.
     pub max_shards: u32,
-    /// Force this power-of-two count. `None` uses the memory estimate. `Some(1)` stays on gather.
-    pub reducers: Option<u32>,
+    /// The count a job fixes. `None` uses the memory estimate.
+    pub reducers: Option<FixedReducers>,
     /// Spill overflow groups to R2 instead of hard-failing the group budget. On by
     /// default so a skewed reducer degrades to runs rather than failing the job.
     pub group_spill_enabled: bool,
+}
+
+/// The reducers of an aggregate's hash exchange, or the tasks of a window's, as a job fixes
+/// them: one, which keeps the gather plan, or a power of two a scan has output streams for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixedReducers(u32);
+
+impl FixedReducers {
+    /// `count` as a job gives it, in its request's `hashReducers` or its host's override: the
+    /// one check of either, so no exchange meets a count it must refuse or cut down.
+    pub fn new(count: u32) -> WcolResult<Self> {
+        let cap = wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32;
+        if count > cap {
+            return Err(bad_input(format!(
+                "hashReducers {count} exceeds host limit of {cap}"
+            )));
+        }
+        if count > 1 && !count.is_power_of_two() {
+            return Err(bad_input("hash reducer override must be a power of two"));
+        }
+        Ok(Self(count))
+    }
+
+    pub fn get(self) -> u32 {
+        self.0
+    }
 }
 
 impl Default for PhysicalPlannerConfig {
@@ -223,10 +251,10 @@ impl PhysicalPlannerConfig {
             return Err(PlaceError::BadConfig(BadConfig::Zero(setting)));
         }
         let host_cap = wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32;
+        // A request's `max_nodes` is checked where it comes in (`job_plan`): past it here, the
+        // planner made the config wrong.
         if self.max_nodes > host_cap {
-            return Err(PlaceError::Unsupported(
-                "max_nodes exceeds per-node input stream limit",
-            ));
+            return Err(PlaceError::BadConfig(BadConfig::NodesPastStreams));
         }
         if hash.max_reducers > host_cap {
             return Err(PlaceError::BadConfig(BadConfig::ReducersPastStreams));

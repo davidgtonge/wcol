@@ -91,12 +91,15 @@ pub fn consume_plain_bytes(
     let (mut selection, row_base) = (mask.selection, mask.row_base);
     use wcol_predicate::text::{LikeMatcher, TextPred};
     use wcol_predicate::CompiledPredicate;
+    // Counted in a local and added once: a store through `counters` for each value cost the
+    // LIKE filter an instruction a row (Q20, +0.3%).
+    let mut searched_bytes = 0u64;
     let mut searched = |slice: Option<&[u8]>| {
         if let Some(s) = slice {
-            counters.string_predicate_bytes += s.len() as u64;
+            searched_bytes += s.len() as u64;
         }
     };
-    match preds {
+    let read = match preds {
         [CompiledPredicate::Text(TextPred::Eq(want))] => {
             let want = want.as_ref();
             page.consume_plain_bytes(bytes, present, |row, slice| {
@@ -135,7 +138,9 @@ pub fn consume_plain_bytes(
                 );
             }
         }),
-    }
+    };
+    counters.string_predicate_bytes += searched_bytes;
+    read
 }
 
 #[cfg(test)]

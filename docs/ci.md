@@ -5,19 +5,24 @@ on one of them: 4 vCPUs and 16 GB, on x86-64 (`ubuntu-24.04`) or arm64 (`ubuntu-
 
 | Job | Workflow | When | Runners | Fails on |
 | --- | --- | --- | --- | --- |
-| `rust` | `ci.yml` | every PR and push to main | x86-64 | lint, a Rust test |
+| `rust` | `native.yml` | PRs that can reach the native engine, push to main | x86-64 | lint, a Rust test |
 | `check` | `ci.yml` | every PR and push to main | x86-64 | a type error, a test, a Miniflare answer |
-| `speed-gate` | `ci.yml` | every PR and push to main | x86-64 | a counter or instruction count past its slack |
-| `answers` | `ci.yml` | every PR and push to main | x86-64, arm64 | a wrong answer, a refusal, a crash |
-| `low-memory` | `ci.yml` | every PR and push to main | x86-64, arm64 | a query or export killed at a memory limit, a wrong answer, a refusal |
+| `speed-gate` | `native.yml` | PRs that can reach the native engine, push to main | x86-64 | a counter or instruction count past its slack |
+| `answers` | `native.yml` | PRs that can reach the native engine, push to main | x86-64, arm64 | a wrong answer, a refusal, a crash |
+| `low-memory` | `native.yml` | PRs that can reach the native engine, push to main | x86-64, arm64 | a query or export killed at a memory limit, a wrong answer, a refusal |
 | `add-on`, `install` | `npm.yml` | PRs that change the npm package, a release's tag | x86-64, arm64, Windows; macOS for a tag | a value unlike the JSON's, a leak, an older CPU or C library |
 | `wheel` | `pypi.yml` | PRs that change the Python package, a release's tag | x86-64, arm64, Windows; macOS for a tag | an answer unlike DuckDB's, a leak, an older CPU or C library |
 | `full hits` | `bench.yml` | push to main, by hand (at any budget), PRs labelled `bench` | x86-64, arm64 | a wrong answer, a refusal, a crash; never speed |
+| `analyze` | `codeql.yml` | a release's tag, by hand | x86-64 | nothing it finds: that goes to the Security tab |
 | `build` | `pages.yml` | PRs that change the docs or the site, by hand | x86-64 | a docs example that prints something else, a broken link, a type error |
 
-A change to `*.md`, `docs/` and `site/` alone starts only the last: nothing in `ci.yml` reads them
-but the tests of the docs and the site, which `pages.yml` runs too. Merged to main,
-it starts neither `ci.yml` nor `bench.yml`.
+A change to `*.md`, `docs/` and `site/` alone starts only the last: nothing in `ci.yml` or
+`native.yml` reads them but the tests of the docs and the site, which `pages.yml` runs too. Merged to
+main, it starts none of `ci.yml`, `native.yml` and `bench.yml`.
+
+A PR that changes only those, `src/`, `cloudflare/`, `nodejs/`, `dbt/` or `tests/` does not start
+`native.yml` either, unless it changes `tests/fixtures/`, which the Rust tests read. `check` still
+builds the Wasm and runs the TypeScript tests. A push to main runs both.
 
 ## `rust`
 
@@ -213,8 +218,8 @@ RUNS=5 THREADS=4 BUDGET_GIB=12 KILL_GIB=13 MIN_FREE_GIB=5 \
 ## `native host`
 
 The native host's own tests and those of files at URLs and in S3 (`cargo test -p wcol -p
-wcol-remote`, with the targets that `ci.yml` names), on Windows, which leaves out what `wcol` does
-not use (`rust/wcol/src/lib.rs`). `check` runs them on Linux
+wcol-remote`, with the targets that `native.yml` names), on Windows, which leaves out what `wcol` does
+not use (`rust/wcol/src/lib.rs`). `rust` runs them on Linux
 with the rest. macOS runs them only as a release is built (below), as GitHub is often short of
 macOS runners.
 

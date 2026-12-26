@@ -3,12 +3,12 @@
 use wcol_data::error::WcolResult;
 use wcol_data::{OwnedWcolBatch, SelectionMask, WcolBatch, WcolColumn};
 
-pub struct ProjectOp {
+pub(crate) struct ProjectOp {
     output_ids: Vec<u32>,
 }
 
 impl ProjectOp {
-    pub fn from_columns(output_ids: Vec<u32>) -> WcolResult<Self> {
+    pub(crate) fn from_columns(output_ids: Vec<u32>) -> WcolResult<Self> {
         if output_ids.is_empty() {
             return Err("project has no output columns".into());
         }
@@ -16,7 +16,7 @@ impl ProjectOp {
     }
 
     /// `view` with only the output columns, in their order: no copy.
-    pub fn select<'a, 'v>(
+    pub(crate) fn select<'a, 'v>(
         &self,
         view: &WcolBatch<'a>,
         columns: &'v mut Vec<WcolColumn<'a>>,
@@ -36,7 +36,7 @@ impl ProjectOp {
     /// Copy the output columns of `view`, every row, and `selection` with them. It is the one
     /// copy of a lent batch's rows: the partitioned sink reads its rows by their place in the
     /// input.
-    pub fn project(
+    pub(crate) fn project(
         &self,
         view: &WcolBatch<'_>,
         selection: Option<&SelectionMask>,

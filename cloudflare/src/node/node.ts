@@ -44,6 +44,7 @@ import {
   type NodeExecution,
   type NodeHold,
   type NodeSessionLease,
+  type NodeWasm,
   attemptSuperseded,
   noteAborted,
   checkDeploy,
@@ -246,6 +247,30 @@ export class WcolNode extends DurableObject {
   }
 
   /**
+   * `execution` still holds the node. Asked after an await of its task's setup: an abort or the
+   * lease alarm may have released the node meanwhile, and what is made then, a session or a
+   * Wasm instance, is on a node that nothing releases.
+   */
+  private requireHeld(execution: NodeExecution): void {
+    if (this.owns(execution.id)) return;
+    throw new WcolError("retryable", `attempt ${execution.executionAttempt} of ${execution.jobId} was released on this node before its task was prepared`);
+  }
+
+  /**
+   * This object's Wasm, for `execution`'s task. A task released before it came to load it gets
+   * none: the instance would be one nobody drops, or the one of the task that holds the node now.
+   */
+  private wasmOf(execution: NodeExecution): NodeWasm {
+    return {
+      load: async () => {
+        this.requireHeld(execution);
+        return this.wasm.load();
+      },
+      reset: () => this.wasm.reset(),
+    };
+  }
+
+  /**
    * Release the node if execution `executionId` still holds it. Releasing frees the node for the
    * next claim, so work still running for the old execution must stop: a scan that kept going
    * held its own Wasm instance beside the next scan's, past the isolate's memory limit.
@@ -282,6 +307,7 @@ export class WcolNode extends DurableObject {
    */
   private async arm(execution: NodeExecution): Promise<void> {
     await this.nodeState.storage.setAlarm(execution.expiresAt, { allowUnconfirmed: true });
+    this.requireHeld(execution);
   }
 
   private async disarm(): Promise<void> {
@@ -312,7 +338,7 @@ export class WcolNode extends DurableObject {
       await this.arm(execution);
       return await runTaskOnNode({
         env: this.nodeEnv,
-        wasm: this.wasm,
+        wasm: this.wasmOf(execution),
         params,
         timing: { enteredAt, claimedAt, armedAt: Date.now() },
         durableObjectId: this.nodeState.id.toString(),
@@ -330,20 +356,25 @@ export class WcolNode extends DurableObject {
   }
 
   async loadResidentKMeans(params: ResidentKMeansLoadParams) {
-    const { execution } = await this.claim(params);
+    const { execution, abort } = await this.claim(params);
     try {
       await this.dropResidentKMeans();
       prepareNodeSession(this.sessionLease, this.nodeEnv, params);
       await this.arm(execution);
-      this.residentKMeans = await loadResidentSession({
+      const session = await loadResidentSession({
         env: this.nodeEnv,
-        wasm: this.wasm,
+        wasm: this.wasmOf(execution),
         params,
         rpcAt: Date.now(),
         background: this.background,
         onActivity: this.progress(execution, params.heartbeatMs),
+        signal: abort.signal,
       });
-      return { moments: this.residentKMeans.graph.metadata };
+      // A session kept for an attempt that was stopped meanwhile would have no alarm to end it.
+      if (!this.owns(execution.id)) await session.graph.release();
+      this.requireHeld(execution);
+      this.residentKMeans = session;
+      return { moments: session.graph.metadata };
     } finally {
       this.releaseOwned(execution.id, "resident graph load finished");
     }
@@ -384,16 +415,17 @@ export class WcolNode extends DurableObject {
   }
 
   async runParquetShardTask(params: RunParquetShardParams) {
-    const { execution } = await this.claim(params);
+    const { execution, abort } = await this.claim(params);
     try {
       prepareNodeSession(this.sessionLease, this.nodeEnv, params);
       await this.arm(execution);
       return await runParquetShardTaskOnNode({
         env: this.nodeEnv,
-        wasm: this.wasm,
+        wasm: this.wasmOf(execution),
         params,
         background: this.background,
         onActivity: this.progress(execution, params.heartbeatMs),
+        signal: abort.signal,
       });
     } finally {
       this.releaseOwned(execution.id, "parquet shard finished");
@@ -401,11 +433,11 @@ export class WcolNode extends DurableObject {
   }
 
   async runConcatTask(params: RunConcatTaskParams) {
-    const { execution } = await this.claim(params);
+    const { execution, abort } = await this.claim(params);
     try {
       prepareNodeSession(this.sessionLease, this.nodeEnv, params);
       await this.arm(execution);
-      return await runConcatTaskOnNode({ env: this.nodeEnv, wasm: this.wasm, params });
+      return await runConcatTaskOnNode({ env: this.nodeEnv, wasm: this.wasmOf(execution), params, signal: abort.signal });
     } finally {
       this.releaseOwned(execution.id, "concat finished");
     }
@@ -416,14 +448,9 @@ export class WcolNode extends DurableObject {
     try {
       prepareNodeSession(this.sessionLease, this.nodeEnv, params);
       await this.arm(execution);
-      // An abort or the lease alarm may have released the node meanwhile: a session made now
-      // would be on a holder that nothing releases.
-      if (!this.owns(execution.id)) {
-        throw new WcolError("retryable", `attempt ${params.executionAttempt} of ${params.jobId} was released on this node before its task was prepared`);
-      }
       const handle = await prepareTaskOnNode({
         env: this.nodeEnv,
-        wasm: this.wasm,
+        wasm: this.wasmOf(execution),
         params,
         holder: ingress,
         durableObjectId: this.nodeState.id.toString(),
@@ -524,10 +551,12 @@ export class WcolNode extends DurableObject {
     } catch {
       tablesBefore = -2;
     }
-    await this.disarm();
     await this.dropResidentKMeans();
+    await this.disarm();
     await this.nodeState.storage.deleteAll();
-    this.hold = { kind: "unclaimed" };
+    // The task that holds the node stops, and what waits for the node is let in: only now, as
+    // the delete takes the object's alarm, and a claim let in before it would lose its own.
+    if (this.hold.kind === "held") this.releaseOwned(this.hold.execution.id, "storage purged");
     return { ok: true, tablesBefore };
   }
 }

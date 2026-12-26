@@ -1,0 +1,315 @@
+/**
+ * What a container reducer object is doing (`Reducer` in `reducer-container.ts`), and what the
+ * calls of an attempt find at each moment of it. The container here is a script: it answers as
+ * `rust/wcol-reducer-server` does, as far as the object asks, and records what it was asked.
+ */
+import { strict as assert } from "node:assert";
+import { describe, it } from "node:test";
+import { reducerOf, startStep, WcolReducer, type Reducer } from "../cloudflare/src/node/reducer-container.ts";
+import { deferred } from "../src/runtime/concurrency.ts";
+import { WcolError } from "../src/runtime/error-class.ts";
+
+const attempt = { jobId: "job", executionAttempt: 1 };
+
+/** One started container: the requests its reducer was sent, and the end of its output. */
+type Run = { readonly calls: string[]; finish(): void };
+
+/**
+ * A container reducer object over a scripted container and an alarm. `hold` may keep a request
+ * of the reducer, or the container's destruction, waiting; `reached` settles when one waits.
+ */
+function containerReducer() {
+  const runs: Run[] = [];
+  const io = {
+    alarm: null as number | null,
+    hold: (_what: string): Promise<void> | undefined => undefined,
+    onSetAlarm: async (): Promise<void> => undefined,
+  };
+  let output: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const container = {
+    running: false,
+    images: { reducer: {} },
+    start() {
+      container.running = true;
+      const calls: string[] = [];
+      const body = new ReadableStream<Uint8Array>({ start: (controller) => void (output = controller) });
+      const mine = output;
+      runs.push({ calls, finish: () => mine?.close() });
+      current = { calls, body };
+    },
+    async destroy() {
+      await io.hold("destroy");
+      container.running = false;
+    },
+    monitor: () => new Promise<void>(() => undefined),
+    async setInactivityTimeout() {},
+    getTcpPort: () => ({
+      async fetch(url: string, init?: { method?: string; body?: ReadableStream<Uint8Array> | Uint8Array }): Promise<Response> {
+        if (!container.running || !current) throw new Error("the container is not running");
+        const run = current;
+        const path = new URL(url).pathname;
+        run.calls.push(`${init?.method ?? "GET"} ${path}`);
+        await io.hold(path);
+        if (!container.running) throw new Error("the container stopped");
+        if (path === "/output") return new Response(run.body);
+        if (init?.body instanceof ReadableStream) await new Response(init.body).arrayBuffer();
+        return new Response(path === "/progress" ? "0" : "ok");
+      },
+    }),
+  };
+  let current: { calls: string[]; body: ReadableStream<Uint8Array> } | undefined;
+  const storage = {
+    async setAlarm(at: number) {
+      await io.onSetAlarm();
+      io.alarm = at;
+    },
+    async deleteAlarm() {
+      io.alarm = null;
+    },
+  };
+  const state = { container, storage, waitUntil: () => undefined };
+  const reducer = new WcolReducer(state as unknown as DurableObjectState, {} as never);
+  return { reducer, container, runs, io };
+}
+
+const prepare = (step: number | undefined) => ({
+  ...attempt,
+  step,
+  deployId: "",
+  heartbeatMs: 60_000,
+  taskId: 1,
+  slot: 1,
+  program: new Uint8Array(),
+  sources: [],
+  inputs: 2,
+  output: { kind: "body" as const },
+});
+
+const edge = (step: number | undefined, scanIndex: number) => ({
+  ...attempt,
+  step,
+  scanTaskId: 0,
+  scanIndex,
+  partition: 0,
+  stream: new Response(new Uint8Array(8)).body as ReadableStream<Uint8Array>,
+});
+
+/** How `call` stands after `ms`. */
+function after(call: Promise<unknown>, ms = 20): Promise<"done" | "failed" | "waiting"> {
+  const settled = call.then(() => "done" as const, () => "failed" as const);
+  return Promise.race([settled, new Promise<"waiting">((resolve) => setTimeout(resolve, ms, "waiting"))]);
+}
+
+const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
+const asked = (run: Run | undefined, what: string) => (run?.calls ?? []).filter((call) => call.includes(what));
+
+/** Run step 0's reducer here to its end: its output read, its container stopped. */
+async function endStepZero({ reducer, runs }: ReturnType<typeof containerReducer>): Promise<void> {
+  const { body } = await reducer.prepareTask(prepare(0));
+  runs[0]?.finish();
+  await new Response(body).arrayBuffer();
+  await turn();
+}
+
+describe("a container reducer's state", () => {
+  const running: Reducer = { kind: "running", step: 0, inputs: 1, taken: new Set(), stopBeating: () => undefined };
+  const aborted = new WcolError("retryable", "attempt aborted: superseded");
+
+  it("starts a graph's reducer only when no container runs here, and never once the attempt ended", () => {
+    assert.deepEqual(startStep({ kind: "idle" }, 0), { kind: "starting", step: 0 });
+    assert.deepEqual(startStep({ kind: "done", step: 0 }, undefined), { kind: "starting", step: undefined });
+    assert.throws(() => startStep({ kind: "starting", step: 0 }, 1), /busy with step 0; asked to prepare step 1/);
+    assert.throws(() => startStep(running, undefined), /busy with step 0; asked to prepare the last graph/);
+    assert.throws(() => startStep({ kind: "ended", cause: aborted }, 1), (error: unknown) => error === aborted);
+  });
+
+  it("gives a call its own graph's reducer, has it wait for one to come, and tells it once the attempt ended", () => {
+    assert.equal(reducerOf(running, 0), running);
+    for (const earlier of [{ kind: "idle" }, { kind: "starting", step: 1 }, running, { kind: "done", step: 0 }] as const) {
+      assert.equal(reducerOf(earlier, 1), "wait", earlier.kind);
+    }
+    assert.equal(reducerOf({ kind: "done", step: 1 }, 1), "over");
+    // A graph this object has gone past: the steps run in order, the last graph after them.
+    for (const later of [{ kind: "starting", step: 1 }, { ...running, step: 1 }, { kind: "done", step: undefined }] as const) {
+      assert.equal(reducerOf(later, 0), "over", later.kind);
+    }
+    assert.equal(reducerOf({ kind: "done", step: 1 }, undefined), "wait");
+    assert.throws(() => reducerOf({ kind: "ended", cause: aborted }, 1), (error: unknown) => error === aborted);
+  });
+});
+
+describe("a container reducer in a job of steps", () => {
+  it("has an edge that comes before its step's reducer wait for it, though the step before ran here", async () => {
+    const held = containerReducer();
+    const { reducer, container, runs } = held;
+    await endStepZero(held);
+    assert.equal(container.running, false);
+    const early = reducer.acceptEdge(edge(1, 0));
+    assert.equal(await after(early), "waiting");
+    await reducer.prepareTask(prepare(1));
+    assert.equal(await after(early), "done");
+    assert.deepEqual([asked(runs[0], "/input"), asked(runs[1], "/input")], [[], ["PUT /input/0"]]);
+    await reducer.abortAttempt(attempt);
+  });
+
+  it("does not forget an edge that came while its step's reducer started: its scan's end marks nothing absent", async () => {
+    const held = containerReducer();
+    const { reducer, runs, io } = held;
+    await endStepZero(held);
+    // Step 1's container is up, and its reducer not yet started.
+    const [reached, start] = [deferred(), deferred()];
+    io.hold = (what) => {
+      if (what !== "/start") return undefined;
+      reached.resolve();
+      return start.promise;
+    };
+    const preparing = reducer.prepareTask(prepare(1));
+    await reached.promise;
+    const early = reducer.acceptEdge(edge(1, 0));
+    await turn();
+    start.resolve();
+    await preparing;
+    await early;
+    await reducer.completeScan({ ...attempt, step: 1, scanIndex: 0 });
+    await reducer.sealInputs({ ...attempt, step: 1 });
+    assert.deepEqual([asked(runs[1], "/input"), asked(runs[1], "/absent")], [["PUT /input/0"], ["POST /absent/1"]]);
+    await reducer.abortAttempt(attempt);
+  });
+
+  it("takes a late mark and seal of a step whose output was read, and refuses its late edge", async () => {
+    const { reducer, runs } = containerReducer();
+    const { body } = await reducer.prepareTask(prepare(0));
+    await reducer.acceptEdge(edge(0, 0));
+    await reducer.completeScan({ ...attempt, step: 0, scanIndex: 1 });
+    // The reducer has every input: it ends, and its output is read, before its last scan's mark and the seal arrive.
+    runs[0]?.finish();
+    await new Response(body).arrayBuffer();
+    await turn();
+    await reducer.completeScan({ ...attempt, step: 0, scanIndex: 0 });
+    await reducer.sealInputs({ ...attempt, step: 0 });
+    assert.deepEqual(asked(runs[0], "/absent"), ["POST /absent/1"]);
+    await assert.rejects(reducer.acceptEdge(edge(0, 0)), /container reducer of step 0 has ended/);
+  });
+
+  it("leaves the next step's inputs alone when the seal of the step before comes late", async () => {
+    const held = containerReducer();
+    const { reducer, runs } = held;
+    await endStepZero(held);
+    await reducer.prepareTask(prepare(1));
+    await reducer.sealInputs({ ...attempt, step: 0 });
+    await reducer.completeScan({ ...attempt, step: 0, scanIndex: 1 });
+    assert.deepEqual(asked(runs[1], "/absent"), []);
+    await reducer.abortAttempt(attempt);
+  });
+
+  it("goes on to the next step after an output its reader cancelled while a read of it waited", async () => {
+    const { reducer, container } = containerReducer();
+    const { body } = await reducer.prepareTask(prepare(0));
+    const reader = body.getReader();
+    const reading = reader.read();
+    await turn();
+    await reader.cancel("enough rows");
+    await reading;
+    await turn();
+    assert.equal(container.running, false);
+    await reducer.prepareTask(prepare(1));
+    assert.equal(await reducer.abortAttempt(attempt), undefined, "the cancelled read was no failure of the attempt");
+  });
+
+  it("keeps the next step's deadline when the stop of the step before ends after it was set", async () => {
+    const held = containerReducer();
+    const { reducer, runs, io } = held;
+    const destroyed = deferred();
+    const { body } = await reducer.prepareTask(prepare(0));
+    io.hold = (what) => (what === "destroy" ? destroyed.promise : undefined);
+    runs[0]?.finish();
+    await new Response(body).arrayBuffer();
+    const preparing = reducer.prepareTask(prepare(1));
+    await turn();
+    destroyed.resolve();
+    await preparing;
+    assert.notEqual(io.alarm, null, "the running container has its deadline");
+    await reducer.abortAttempt(attempt);
+    assert.equal(io.alarm, null);
+  });
+});
+
+describe("a container reducer whose attempt is aborted", () => {
+  it("starts no container when the abort came before it would, and leaves no alarm", async () => {
+    const { reducer, container, runs, io } = containerReducer();
+    io.onSetAlarm = async () => {
+      await reducer.abortAttempt({ ...attempt, error: "superseded" });
+    };
+    await assert.rejects(reducer.prepareTask(prepare(undefined)), /attempt aborted: superseded/);
+    assert.deepEqual([runs.length, container.running, io.alarm], [0, false, null]);
+  });
+
+  it("stops the container an abort finds coming up, and fails the prepare with the abort", async () => {
+    const { reducer, container, io } = containerReducer();
+    const health = deferred();
+    io.hold = (what) => (what === "/health" ? health.promise : undefined);
+    const preparing = reducer.prepareTask(prepare(undefined));
+    await turn();
+    await reducer.abortAttempt({ ...attempt, error: "a scan failed" });
+    health.resolve();
+    await assert.rejects(preparing, /attempt aborted: a scan failed/);
+    assert.deepEqual([container.running, io.alarm], [false, null]);
+  });
+
+  it("fails a prepare it finds starting the reducer with the abort, not with the stopped container's error", async () => {
+    const { reducer, container, io } = containerReducer();
+    const [reached, start] = [deferred(), deferred()];
+    io.hold = (what) => {
+      if (what !== "/start") return undefined;
+      reached.resolve();
+      return start.promise;
+    };
+    const preparing = reducer.prepareTask(prepare(undefined)).then(() => "prepared", String);
+    await reached.promise;
+    await reducer.abortAttempt({ ...attempt, error: "a scan failed" });
+    start.resolve();
+    assert.match(await preparing, /attempt aborted: a scan failed/);
+    assert.deepEqual([container.running, io.alarm], [false, null]);
+  });
+
+  it("fails the edges that wait and every call after, and prepares nothing more", async () => {
+    const { reducer, runs } = containerReducer();
+    const waiting = reducer.acceptEdge(edge(0, 0));
+    await reducer.abortAttempt({ ...attempt, error: "superseded" });
+    await assert.rejects(waiting, /attempt aborted: superseded/);
+    await assert.rejects(reducer.completeScan({ ...attempt, step: 0, scanIndex: 0 }), /attempt aborted: superseded/);
+    await assert.rejects(reducer.prepareTask(prepare(0)), /attempt aborted: superseded/);
+    assert.equal(runs.length, 0);
+  });
+});
+
+describe("a container reducer's deadline alarm", () => {
+  it("ends the attempt when it finds a reducer starting or running here", async () => {
+    const { reducer, container } = containerReducer();
+    await reducer.prepareTask(prepare(0));
+    await reducer.alarm();
+    assert.equal(container.running, false);
+    await assert.rejects(reducer.acceptEdge(edge(0, 0)), /container reducer passed its \d+ ms deadline/);
+    await assert.rejects(reducer.prepareTask(prepare(1)), /container reducer passed its \d+ ms deadline/);
+  });
+
+  it("ends nothing when it fires between an attempt's graphs: the next one's reducer is prepared", async () => {
+    const held = containerReducer();
+    const { reducer, runs } = held;
+    await reducer.alarm();
+    await endStepZero(held);
+    await reducer.alarm();
+    await reducer.prepareTask(prepare(1));
+    await reducer.acceptEdge(edge(1, 0));
+    assert.deepEqual(asked(runs[1], "/input"), ["PUT /input/0"]);
+    assert.equal(await reducer.abortAttempt(attempt), undefined, "the alarm was no failure of the attempt");
+  });
+
+  it("stops a container it finds running for no reducer of this object's", async () => {
+    const { reducer, container } = containerReducer();
+    // An earlier instance of the object started it, and is gone.
+    container.running = true;
+    await reducer.alarm();
+    assert.equal(container.running, false);
+  });
+});

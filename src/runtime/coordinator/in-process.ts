@@ -339,7 +339,12 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
     scans.set(task.taskId, abort);
     try {
       // Opening a scan here is taking its slot's instance; it then runs outside the opening limit.
-      const wasm = await untilAborted(open(() => instanceFor(task.slot)), abort.signal);
+      // A scan stopped while it waited for its turn takes no instance when the turn comes.
+      const opening = open(async () => {
+        abort.signal.throwIfAborted();
+        return instanceFor(task.slot);
+      });
+      const wasm = await untilAborted(opening, abort.signal);
       const readAt = claimingReadAt(options.readAt, () => options.nextUnit(task.taskId));
       return output.kind === "sink"
         ? await scanToSink(task, scanIndex, wasm, readAt, abort.signal)

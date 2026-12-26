@@ -1,7 +1,7 @@
 import type { PoolWasm } from "./wasm-stream.ts";
 import { createStreamPool, type PoolStats, type SourceReadAt } from "./stream-pool.ts";
 import { hashScanOutputStream } from "./pool-streams.ts";
-import { present, WcolError } from "../error-class.ts";
+import { present } from "../error-class.ts";
 import { untilAborted } from "../concurrency.ts";
 
 type RunScanStreamPoolOptions = {
@@ -26,7 +26,7 @@ export async function runScanStreamPool(options: RunScanStreamPoolOptions): Prom
     // Prefer scheduler.wait/setTimeout so queued DO RPCs can enter between steps.
     yieldToEventLoop: options.yieldToEventLoop,
   });
-  const onAbort = () => pool.abort(options.signal?.reason ?? new WcolError("retryable", "scan aborted"));
+  const onAbort = () => pool.abort(options.signal?.reason);
   if (options.signal?.aborted) onAbort();
   options.signal?.addEventListener("abort", onAbort, { once: true });
   try {

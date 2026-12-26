@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
+import { classOf, messageOf } from "../src/runtime/error-class.ts";
 import {
   R2_PART_SIZE,
   R2MultipartWritePort,
@@ -63,8 +64,11 @@ class FakeR2 implements R2MultipartSession {
     this.completed.push(parts);
   }
 
+  failAbort = false;
+
   async abort(uploadId: string): Promise<void> {
     this.aborted.push(uploadId);
+    if (this.failAbort) throw new Error("injected abort failure");
   }
 }
 
@@ -127,16 +131,36 @@ describe("R2 multipart write port", () => {
     assert.deepEqual([r2.completed.length, r2.aborted], [0, ["upload-1"]]);
   });
 
-  it("aborts an upload the bucket was still creating when the abort came, and sends it no part", async () => {
+  it("fails a finish as retryable however soon after its last part the abort comes", async () => {
+    for (let turns = 0; turns < 8; turns++) {
+      const r2 = new FakeR2();
+      r2.holdNextPart();
+      const port = new R2MultipartWritePort(r2, "object.parquet");
+      await port.write(new Uint8Array(1));
+      const finishing = port.finish().then(() => "finished", (error: unknown) => error);
+      await tick();
+      r2.releasePart?.();
+      for (let turn = 0; turn < turns; turn++) await Promise.resolve();
+      await port.abort();
+      const outcome = await finishing;
+      if (outcome !== "finished") assert.deepEqual([classOf(outcome), messageOf(outcome), turns], ["retryable", "multipart upload is closed", turns]);
+    }
+  });
+
+  it("aborts an upload the bucket was still creating once it answers, without waiting for it, and sends it no part", async () => {
     const r2 = new FakeR2();
     r2.holdCreate();
+    r2.failAbort = true;
     const port = new R2MultipartWritePort(r2, "object.parquet");
     const writing = port.write(new Uint8Array(R2_PART_SIZE));
     await tick();
-    const aborting = port.abort();
+    // The bucket has not answered, and may never.
+    assert.equal(await Promise.race([port.abort().then(() => "settled"), tick().then(() => "waiting")]), "settled");
+    assert.deepEqual(r2.aborted, []);
     r2.releaseCreate?.();
-    await aborting;
     await assert.rejects(writing, { errorClass: "retryable", message: "multipart upload is closed" });
+    // The bucket fails the late abort, which is observed: an unhandled rejection fails the test.
+    await tick();
     assert.deepEqual([r2.aborted, r2.uploaded], [["upload-1"], []]);
   });
 

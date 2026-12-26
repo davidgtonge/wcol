@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createLimiter, deferred } from "../src/runtime/concurrency.ts";
+import { createLimiter, deferred, untilAborted } from "../src/runtime/concurrency.ts";
 
 describe("createLimiter", () => {
   it("never runs more than max at once and starts waiters in arrival order", async () => {
@@ -51,5 +51,22 @@ describe("deferred", () => {
     // An unhandled rejection would fail this test's process once the loop turns.
     await new Promise((resolve) => setImmediate(resolve));
     await assert.rejects(failed.promise, /lost/);
+  });
+});
+
+describe("untilAborted", () => {
+  it("observes work it gives up for an abort that came first, whose failure would be unhandled", async () => {
+    const unhandled: unknown[] = [];
+    const note = (error: unknown) => void unhandled.push(error);
+    process.on("unhandledRejection", note);
+    try {
+      const stopped = new Error("the attempt was stopped");
+      const work = new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("the work failed later")), 0));
+      await assert.rejects(untilAborted(work, AbortSignal.abort(stopped)), stopped);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off("unhandledRejection", note);
+    }
   });
 });

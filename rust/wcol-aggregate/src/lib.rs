@@ -509,11 +509,10 @@ struct Workspace {
     /// and each pair's group, then each group's sizes, while pairs fold
     /// ([`table::group_pairs`]).
     order: Box<[u32]>,
-    /// Where each partition's groups start in `order` while spilling, its segment in the run
-    /// being written, and the group its pairs share.
-    bounds: [usize; spill::FAN + 1],
-    starts: [u64; spill::FAN],
-    shared: [spill::Shared; spill::FAN],
+    /// Where each partition's groups start in `order` while spilling, and its segment in the run
+    /// being written.
+    bounds: [usize; spill::PARTS + 1],
+    starts: [u64; spill::PARTS],
     /// One spill write: a block, after its segment's header for a segment's first. Empty until
     /// the first spill.
     spill: Box<[u8]>,
@@ -564,9 +563,8 @@ impl Reducer {
             ids: filled(dims.frame_rows, 0)?,
             sink: Arena::new(dims.sink_sketches)?,
             order: filled(mul(opening.groups, spill::ORDER_WORDS)?, 0)?,
-            bounds: [0; spill::FAN + 1],
-            starts: [0; spill::FAN],
-            shared: [spill::Shared::Empty; spill::FAN],
+            bounds: [0; spill::PARTS + 1],
+            starts: [0; spill::PARTS],
             spill: Box::default(),
             encoded: Box::default(),
             decoded: Box::default(),

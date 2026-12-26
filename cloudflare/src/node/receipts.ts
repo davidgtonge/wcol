@@ -61,7 +61,7 @@ function receiptFields(body: Uint8Array, what: string): Record<string, unknown> 
  */
 export function readScanReceipt(body: Uint8Array): ScanReceipt {
   const fields = receiptFields(body, "scan");
-  const failed = typeof fields.error === "string" ? receiptError({ error: fields.error, errorClass: fields.errorClass }) : undefined;
+  const failed = typeof fields.error === "string" ? receiptError({ error: fields.error, errorClass: fields.errorClass, secondary: fields.secondary }) : undefined;
   if (failed) throw failed;
   const { openedPartitions, bytes, partitionBytes, colo, invokedSlots, admits, sourceReads, sourceReadBytes } = fields;
   if (

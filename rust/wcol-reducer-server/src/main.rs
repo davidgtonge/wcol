@@ -32,8 +32,8 @@ use std::thread;
 
 use http::{Reply, Request};
 use protocol::{
-    edge_failure_code, route, status_line, take_port, PortState, Refused, Report, Route,
-    StartError, Status, MAX_PROGRAM_BYTES,
+    failure_code, route, status_line, take_port, PortState, Refused, Report, Route, StartError,
+    Status, MAX_PROGRAM_BYTES,
 };
 use wcol::run_native::{
     alone, outside, run_threads, Crossing, Event, Events, Here, Item, NativeError, NativeRun,
@@ -48,10 +48,9 @@ static ALLOCATOR: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 /// One worker runs the reducer and one I/O thread its spill ops: a container has a fraction of
 /// a core, and a reducer has one spill op out at a time.
 const THREADS: Threads = Threads {
-    workers: 1,
     io: 1,
     io_places: 1,
-    io_jitter: None,
+    ..Threads::new(1)
 };
 
 /// The most connections served at once, each on a thread: one for each input port a reducer may
@@ -451,7 +450,7 @@ fn sent(result: WcolResult<()>) -> Reply {
 
 /// The answer to a request that the reducer's side of its edge cut short.
 fn failed(error: &WcolError) -> Reply {
-    text(edge_failure_code(error.class()), &error.to_string())
+    text(failure_code(error.class()), &error.to_string())
 }
 
 fn status_text(state: &State) -> String {

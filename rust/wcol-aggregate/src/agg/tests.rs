@@ -1,7 +1,7 @@
 use super::*;
 use crate::columns::{Columns, Layout};
 use crate::testutil::hll::Hll;
-use crate::testutil::{runs_of, Grouped, Rng, NO_GROUP};
+use crate::testutil::{read_at, runs_of, write_at, Grouped, Rng, NO_GROUP};
 
 /// A combiner's update of `rows`, `rw` words each, by `groups`, a group a row
 /// ([`runs_of`]): loaded into columns at their widest, updated, and read back as rows.

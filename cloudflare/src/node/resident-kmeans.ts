@@ -5,7 +5,7 @@
  */
 
 import { WcolError } from "../../../src/runtime/error-class.ts";
-import type { ResidentGraph, ResidentMemoryStats } from "../../../src/runtime/host/resident-graph.ts";
+import { RESIDENT_COMMAND, type ResidentGraph, type ResidentMemoryStats } from "../../../src/runtime/host/resident-graph.ts";
 import { runResidentTaskOnNode } from "./run.ts";
 import type {
   GraphTaskEnv,
@@ -85,7 +85,7 @@ export async function loadResidentSession(
 
 export async function normalizeResident(session: ResidentKMeansSession, params: ResidentKMeansNormalizeParams): Promise<void> {
   const started = performance.now();
-  await session.graph.request(1, params.normalization);
+  await session.graph.request(RESIDENT_COMMAND.normalize, params.normalization);
   session.memory.normalization = await measureResident(session.graph, started);
   session.expiresAt = Date.now() + RESIDENT_SESSION_TTL_MS;
 }
@@ -94,7 +94,7 @@ export async function normalizeResident(session: ResidentKMeansSession, params: 
 export async function runResidentRound(session: ResidentKMeansSession, params: ResidentKMeansRoundParams): Promise<Uint8Array> {
   if (params.iteration !== session.nextIteration) throw new WcolError("retryable", "resident K-means iteration is stale or out of order");
   const started = performance.now();
-  const partial = await session.graph.request(2, params.globalState);
+  const partial = await session.graph.request(RESIDENT_COMMAND.round, params.globalState);
   const memory = await measureResident(session.graph, started);
   session.memory.rounds = {
     ...memory,

@@ -39,13 +39,17 @@ pub fn threads(asked: Option<usize>) -> Threads {
 }
 
 /// One of `parts` parts of the memory that the process may use: a query's, if it is not told, as
-/// it shares that with a program and with other queries.
+/// it shares that with a program and with other queries. No parts is the caller's mistake, said
+/// before the machine is asked anything.
 pub fn part_of_memory(parts: u64) -> WcolResult<u64> {
-    let unknown = || {
-        let why = "cannot read the machine's memory: give `memory`";
-        WcolError::new(ErrorClass::BadInput, why)
-    };
-    Ok(usable_memory().ok_or_else(unknown)? / parts)
+    let bad = |why| WcolError::new(ErrorClass::BadInput, why);
+    if parts == 0 {
+        return Err(bad(
+            "a query's part of the memory is one of 0 parts: give 1 or more",
+        ));
+    }
+    let usable = usable_memory();
+    Ok(usable.ok_or_else(|| bad("cannot read the machine's memory: give `memory`"))? / parts)
 }
 
 /// A table as a program names it: its name, its files, and what its columns hold, by theirs
@@ -153,4 +157,25 @@ pub fn cpu_runs_this() -> bool {
 #[cfg(not(target_arch = "x86_64"))]
 pub fn cpu_runs_this() -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_parts_of_the_memory_is_bad_input_and_no_division() {
+        let why = part_of_memory(0).unwrap_err();
+        assert_eq!(why.class(), ErrorClass::BadInput);
+        let text = "a query's part of the memory is one of 0 parts: give 1 or more";
+        assert_eq!(why.as_str(), text);
+    }
+
+    #[test]
+    fn a_part_of_the_memory_is_its_share() {
+        let Some(usable) = usable_memory() else {
+            return;
+        };
+        assert_eq!(part_of_memory(4).unwrap(), usable / 4);
+    }
 }

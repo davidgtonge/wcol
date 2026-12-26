@@ -268,7 +268,7 @@ pub(crate) fn parse_sql<'s>(
     tables: &[TableShape<'_>],
     names: &'s Names,
 ) -> WcolResult<Written<'s>> {
-    unnest(parse_arranged(sql, tables, names)?, names).map_err(sql_error)
+    unnest(parse_arranged(sql, tables, names)?, tables, names).map_err(sql_error)
 }
 
 /// `sql`, of `tables`, parsed, its columns named and joins ordered ([`arrange`]).

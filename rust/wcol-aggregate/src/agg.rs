@@ -335,25 +335,6 @@ pub fn spans(aggs: &[Agg]) -> impl Iterator<Item = (Agg, Range<usize>)> + Clone 
     })
 }
 
-/// Aggregate `index`'s state in `row`.
-#[cfg(test)]
-pub(crate) fn read_at(aggs: &[Agg], row: &[u64], index: usize) -> State {
-    let (agg, span) = spans(aggs).nth(index).expect("an aggregate of the row");
-    read(agg, &row[span])
-}
-
-/// Set aggregate `index`'s state in `row`.
-#[cfg(test)]
-pub(crate) fn write_at(
-    aggs: &[Agg],
-    row: &mut [u64],
-    index: usize,
-    state: State,
-) -> Result<(), AggError> {
-    let (agg, span) = spans(aggs).nth(index).expect("an aggregate of the row");
-    write(agg, &mut row[span], state)
-}
-
 /// The only ways [`apply`] could fail.
 pub(crate) fn check(agg: Agg, d: &[u64], s: &[u64]) -> Result<(), AggError> {
     if d[0] == 0 || s[0] == 0 {

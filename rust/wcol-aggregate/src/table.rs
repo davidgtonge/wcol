@@ -73,8 +73,6 @@ use keys::{KeyStore, Keys, Store};
 use memory::InUse;
 
 pub(crate) use pairs::{fold_pairs, fold_room, fold_widen, group_pairs, store_as, FoldError};
-#[cfg(test)]
-pub(crate) use resize::retain;
 pub(crate) use resize::{
     grow, largest_buffer, reindex, retain_counts, retain_ids, shrink_groups, widen,
 };

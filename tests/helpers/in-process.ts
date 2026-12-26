@@ -37,7 +37,7 @@ export async function runLocalGraph(graph: GraphPlan, readAt: ReadAt, options: P
   const result = await runInProcess(graph, {
     instance: slotWasm,
     readAt: (_source, offset, length) => readAt(offset, length),
-    spill: () => ({ bucket }),
+    spill: (task) => ({ bucket, keyPrefix: `t${task.taskId}/` }),
     ...options,
   });
   return { ...result, bytes: rootBytes(graph, result) };

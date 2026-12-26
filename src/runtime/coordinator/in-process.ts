@@ -21,7 +21,7 @@ import { portCount } from "../execution-graph.ts";
 import { concatBytes } from "../host/bytes.ts";
 import { createPoolInputLatch } from "../host/pool-streams.ts";
 import { createBoundedBytePipe } from "../host/ports/rpc.ts";
-import type { SpillBucket } from "../host/ports/r2-bucket.ts";
+import type { SpillStore } from "../host/host-types.ts";
 import { runScanStreamPool } from "../host/run-scan-stream-pool.ts";
 import { runStreamPool } from "../host/run-stream-pool.ts";
 import { createScanEdges, type ScanEdges } from "../host/scan-edges.ts";
@@ -30,7 +30,7 @@ import { createSharedBytePool } from "../host/shared-byte-pool.ts";
 import type { SourceReadAt } from "../host/stream-pool.ts";
 import type { PoolWasm } from "../host/wasm-stream.ts";
 import { WcolError } from "../error-class.ts";
-import { deferred, type Deferred } from "../concurrency.ts";
+import { deferred, untilAborted, type Deferred } from "../concurrency.ts";
 
 /** Bytes buffered in every task-to-task pipe of a graph together. */
 const TASK_PIPES_BUDGET_BYTES = 32 * 1024 * 1024;
@@ -76,7 +76,7 @@ export type InProcessOptions = {
   /** Where a task whose output leaves the graph writes; in memory unless set. */
   openSink?: (task: RunnableTask) => TaskSink;
   /** Where a task that merges groups spills. Without it this host does not spill: a task that must, fails. */
-  spill?: (task: RunnableTask) => { bucket: SpillBucket; keyPrefix?: string };
+  spill?: (task: RunnableTask) => SpillStore;
   /** The rows a task holds before it spills them (`runStreamPool`'s own bound unless set). */
   rowMemoryBytes?: number;
   /** One task-to-task pipe's bytes (`TASK_PIPE_BYTES` unless set). */
@@ -101,21 +101,10 @@ type Output = {
   write(port: number, chunk: Uint8Array): Promise<void>;
   /** The task has written all of `port`. */
   closePort?(port: number): Promise<void>;
-  /** The task finished: close what it writes to, and wait for what reads that. */
-  end(): Promise<void>;
+  /** The task finished: close what it writes to, and wait for what reads that. Resolves with what a sink wrote. */
+  end(): Promise<SinkOutput | null>;
   fail(error: unknown): Promise<void>;
-  result(): Promise<SinkOutput | null>;
 };
-
-/** `work`, or the signal's reason once it aborts first. */
-function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
-  });
-}
 
 export function createInProcessRemote(options: InProcessOptions): InProcessRemote {
   const instances = new Map<number, Promise<PoolWasm>>();
@@ -142,16 +131,12 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
     await consumer.accept(input, stream);
   };
   const sendEdge = options.sendEdge ?? ((to, input, stream) => acceptEdge(to.taskId, input, stream));
-  /** Scans running, by task id: `abortTask` stops them. */
+  /** Scans asked for and not yet settled, by task id: `abortTask` stops them. */
   const scans = new Map<number, AbortController>();
   const taskPipes = createSharedBytePool(TASK_PIPES_BUDGET_BYTES);
   const pipeBytes = options.taskPipeBytes ?? TASK_PIPE_BYTES;
   const yieldNow = options.yieldToEventLoop ?? (() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
   const openSink = options.openSink ?? (() => bytesSink());
-  const spillHost = (task: RunnableTask) => {
-    const spill = options.spill?.(task);
-    return spill ? { spillR2Bucket: spill.bucket, spillKeyPrefix: spill.keyPrefix } : {};
-  };
 
   const pipeTo = (owner: string) => {
     const pipe = createBoundedBytePipe({ maxBufferedBytes: pipeBytes, pool: taskPipes, owner });
@@ -166,9 +151,11 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
     return {
       ports: 1,
       write: (_port, chunk) => writer.write(chunk),
-      end: () => writer.close(),
+      end: async () => {
+        await writer.close();
+        return null;
+      },
       fail: async (error) => pipe.abort(error),
-      result: async () => null,
     };
   };
 
@@ -183,22 +170,16 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
         yieldNow,
       },
     );
-    // Ended once, as the task finishes; its result is what the sink wrote. An end that fails
-    // stops the export and aborts the sink, as a failed task does.
-    let ended: Promise<SinkOutput> | undefined;
-    const end = () =>
-      (ended ??= exported.end().catch(async (error: unknown) => {
-        await exported.fail(error);
-        throw error;
-      }));
     return {
       ports: 1,
       write: exported.write,
-      end: async () => {
-        await end();
-      },
+      // An end that fails stops the export and aborts the sink, as a failed task does.
+      end: () =>
+        exported.end().catch(async (error: unknown) => {
+          await exported.fail(error);
+          throw error;
+        }),
       fail: exported.fail,
-      result: end,
     };
   };
 
@@ -217,9 +198,11 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
       ports: portCount(destinations),
       write: edges.write,
       closePort: edges.close,
-      end: edges.settled,
+      end: async () => {
+        await edges.settled();
+        return null;
+      },
       fail: async (error) => abort.abort(error),
-      result: async () => null,
     };
   };
 
@@ -263,12 +246,12 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
         inputLatch: latch,
         readAt: options.readAt,
         rowMemoryBytes: options.rowMemoryBytes,
-        host: { writePort: out.write, closePort: out.closePort, yield: yieldNow, ...spillHost(task) },
+        host: { writePort: out.write, closePort: out.closePort, yield: yieldNow, spill: options.spill?.(task) },
         onProgress: (info) => report(task, wasm, info),
       }).then(
-        async (stats) => {
+        (stats) => {
           report(task, wasm, stats);
-          await out.end();
+          return out.end();
         },
         async (error: unknown) => {
           // A pool that never opened leaves the streams accepted for it to be cancelled here.
@@ -283,8 +266,7 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
         completeInput: async (input) => latch.complete(input),
         seal: async () => {
           latch.seal();
-          await running;
-          return out.result();
+          return running;
         },
         abort: async (error) => {
           latch.abort(error);
@@ -302,46 +284,67 @@ export function createInProcessRemote(options: InProcessOptions): InProcessRemot
     }
   };
 
-  const runScan = async (task: RunnableTask, scanIndex: number, output: ScanOutput, open: <T>(work: () => Promise<T>) => Promise<T>): Promise<ScanResult> => {
-    // Opening a scan here is taking its slot's instance; it then runs outside the opening limit.
-    const wasm = await open(() => instanceFor(task.slot));
-    const readAt = claimingReadAt(options.readAt, () => options.nextUnit(task.taskId));
-    if (output.kind === "sink") {
-      const sink = openSink(task);
-      try {
-        const stats = await runStreamPool({
-          wasm,
-          plan: task.program,
-          layout: { inputs: 0, outputs: 1 },
-          readAt,
-          host: { writePort: sink.writePort, yield: yieldNow, ...spillHost(task) },
-        });
-        report(task, wasm, stats, scanIndex);
-        return { kind: "sink", output: await sink.finish(), invokedSlots: [task.slot] };
-      } catch (error) {
-        await sink.abort(error);
-        throw error;
-      }
+  const scanToSink = async (task: RunnableTask, scanIndex: number, wasm: PoolWasm, readAt: SourceReadAt, signal: AbortSignal): Promise<ScanResult> => {
+    const sink = openSink(task);
+    try {
+      const stats = await runStreamPool({
+        signal,
+        wasm,
+        plan: task.program,
+        layout: { inputs: 0, outputs: 1 },
+        readAt,
+        host: { writePort: sink.writePort, yield: yieldNow, spill: options.spill?.(task) },
+      });
+      report(task, wasm, stats, scanIndex);
+      return { kind: "sink", output: await sink.finish(), invokedSlots: [task.slot] };
+    } catch (error) {
+      await sink.abort(error);
+      throw error;
     }
+  };
+
+  const scanToEdges = async (
+    task: RunnableTask,
+    scanIndex: number,
+    destinations: readonly EdgeDestination[],
+    wasm: PoolWasm,
+    readAt: SourceReadAt,
+    abort: AbortController,
+  ): Promise<ScanResult> => {
+    const edges = edgesTo(task, scanIndex, destinations, abort);
+    const stats = await runScanStreamPool({
+      signal: abort.signal,
+      wasm,
+      program: task.program,
+      partitionCount: portCount(destinations),
+      readAt,
+      yieldToEventLoop: yieldNow,
+      onPartitionStream: edges.open,
+    }).catch((error: unknown) => {
+      abort.abort(error);
+      throw error;
+    });
+    await edges.settled();
+    report(task, wasm, { outputBytes: stats.profile.outputBytes, spillRuns: 0 }, scanIndex);
+    return { kind: "edges", openedPartitions: edges.opened(), sentBytes: stats.profile.outputBytes, invokedSlots: [task.slot] };
+  };
+
+  const runScan = async (task: RunnableTask, scanIndex: number, output: ScanOutput, open: <T>(work: () => Promise<T>) => Promise<T>): Promise<ScanResult> => {
+    // In `scans` from before it waits to open until it settles: `abortTask` stops it wherever it is.
     const abort = new AbortController();
     scans.set(task.taskId, abort);
     try {
-      const edges = edgesTo(task, scanIndex, output.destinations, abort);
-      const stats = await runScanStreamPool({
-        signal: abort.signal,
-        wasm,
-        program: task.program,
-        partitionCount: portCount(output.destinations),
-        readAt,
-        yieldToEventLoop: yieldNow,
-        onPartitionStream: edges.open,
-      }).catch((error: unknown) => {
-        abort.abort(error);
-        throw error;
+      // Opening a scan here is taking its slot's instance; it then runs outside the opening limit.
+      // A scan stopped while it waited for its turn takes no instance when the turn comes.
+      const opening = open(async () => {
+        abort.signal.throwIfAborted();
+        return instanceFor(task.slot);
       });
-      await edges.settled();
-      report(task, wasm, { outputBytes: stats.profile.outputBytes, spillRuns: 0 }, scanIndex);
-      return { kind: "edges", openedPartitions: edges.opened(), sentBytes: stats.profile.outputBytes, invokedSlots: [task.slot] };
+      const wasm = await untilAborted(opening, abort.signal);
+      const readAt = claimingReadAt(options.readAt, () => options.nextUnit(task.taskId));
+      return output.kind === "sink"
+        ? await scanToSink(task, scanIndex, wasm, readAt, abort.signal)
+        : await scanToEdges(task, scanIndex, output.destinations, wasm, readAt, abort);
     } finally {
       scans.delete(task.taskId);
     }

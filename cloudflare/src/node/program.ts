@@ -237,8 +237,7 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
           done();
         },
         closePort,
-        spillR2Bucket: env.OUTPUT ?? undefined,
-        spillKeyPrefix: `_jobs/${params.jobId}/a${params.executionAttempt}/t${params.taskId}/`,
+        spill: env.OUTPUT ? { bucket: env.OUTPUT, keyPrefix: `_jobs/${params.jobId}/a${params.executionAttempt}/t${params.taskId}/` } : undefined,
         yield: heartbeat,
       },
     });

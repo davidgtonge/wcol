@@ -48,7 +48,7 @@ describe("R2 spill byte port", () => {
     const bucket: MemoryR2SpillBucket = createMemoryR2SpillBucket();
     const graph = planned.graph;
     if (graph.kind !== "graph") throw new Error("expected a graph");
-    const { bytes } = await runLocalGraph(graph, readAt, { spill: () => ({ bucket }) });
+    const { bytes } = await runLocalGraph(graph, readAt, { spill: (task) => ({ bucket, keyPrefix: `t${task.taskId}/` }) });
     const parsed = JSON.parse(resultJson(coordinator, planned.graph, bytes, planned.rowCap)) as {
       rows?: unknown[][];
     };

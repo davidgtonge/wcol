@@ -1,6 +1,6 @@
 import type { HostBytes } from "./host-bytes.ts";
 import type { PoolWasm } from "./wasm-stream.ts";
-import type { WcolHost } from "./host-types.ts";
+import type { SpillStore } from "./host-types.ts";
 import type { R2UploadedPart, SpillBucket } from "./ports/r2-bucket.ts";
 import { decodeRunPutOpen, decodeRunReadOpen, type RunPutPart } from "./ports/r2-spill-put.ts";
 import { wasmLastError, wasmMemoryU8 } from "./wasm.ts";
@@ -26,11 +26,6 @@ function readSpillAppend(wasm: PoolWasm, handle: number): Uint8Array {
 function completeSpill(wasm: PoolWasm, handle: number, ok: boolean): void {
   const rc = wasm.wcs_sp_spill_complete(handle, ok ? 1 : 0);
   if (rc !== 0) throw wasmLastError(wasm, "wcs_sp_spill_complete failed");
-}
-
-/** Spill run key in the bucket: the Rust run name under the task's prefix. */
-function spillObjectKey(prefix: string | undefined, runKey: string): string {
-  return prefix ? `${prefix}${runKey}` : runKey;
 }
 
 /**
@@ -273,18 +268,16 @@ export function createRunUploads(
 export function createPoolSpillDriver(
   wasm: PoolWasm,
   handle: number,
-  host: Pick<WcolHost, "spillR2Bucket" | "spillKeyPrefix">,
+  { bucket, keyPrefix }: SpillStore,
   io?: SpillIo,
   hostBytes?: HostBytes,
 ): PoolSpillDriver {
-  if (!host.spillR2Bucket) {
-    throw new WcolError("bug", "stream pool spill requires spillR2Bucket on the host");
-  }
-  const bucket = host.spillR2Bucket;
+  /** A run's key in the bucket: its Rust name under the task's prefix. */
+  const objectKeyOf = (runKey: string) => `${keyPrefix}${runKey}`;
 
   const runReads = createRunPrefetch(async (objectKey, offset, length) => {
     await uploads.uploaded(objectKey);
-    const obj = await bucket.get(spillObjectKey(host.spillKeyPrefix, objectKey), {
+    const obj = await bucket.get(objectKeyOf(objectKey), {
       range: { offset, length },
     });
     if (!obj) {
@@ -301,7 +294,7 @@ export function createPoolSpillDriver(
 
   const uploads = createRunUploads(
     bucket,
-    (objectKey) => spillObjectKey(host.spillKeyPrefix, objectKey),
+    objectKeyOf,
     MAX_PART_UPLOADS,
     hostBytes,
   );

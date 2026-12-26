@@ -52,7 +52,7 @@ describe("a permanent failure on a node", { skip: !wasmBuilt && "build the Wasm 
   it("in a reducer is reported as the reducer's, not as its broken stream's", { timeout: 120_000 }, async () => {
     const sql = "SELECT g, SUM(b) * SUM(b) * SUM(b) AS a FROM t WHERE b > 0 GROUP BY g";
     const job = await exported("reducer", "limits/duckdb_limits.parquet", sql);
-    assert.match(job.error ?? "", /Overflow/);
+    assert.match(job.error ?? "", /does not fit in 128 bits/);
     assert.notEqual(job.errorClass, "retryable");
     assert.equal(job.executionAttempt, 1);
   });

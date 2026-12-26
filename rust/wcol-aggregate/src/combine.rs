@@ -361,6 +361,9 @@ impl Combiner {
         if hashes.len() < n {
             return Err(CombineError::Internal("a hash for each key"));
         }
+        if ids.len() < n {
+            return Err(CombineError::Internal("an id for each key"));
+        }
         let Some(table) = self.table.as_mut() else {
             return Err(CombineError::Internal("group ids are for local combining"));
         };
@@ -432,7 +435,8 @@ impl Combiner {
     }
 
     /// Every key as the schema's tables store it: packed at the packing's length, else
-    /// `Internal`; canonical within a frame of the config's, else `KeyTooLong`.
+    /// `Internal`; canonical within a frame of the config's, else `KeyTooLong`, or `Internal`
+    /// for offsets that go backwards, which are no keys at all.
     fn check_keys(&self, key_offsets: &[u32]) -> Result<(), CombineError> {
         let schema = &self.config.schema;
         if let Packing::Fixed(fixed) = schema.packing() {
@@ -446,12 +450,15 @@ impl Combiner {
             };
         }
         let longest = schema.max_key_bytes_in(self.config.frame_bytes - HEADER_BYTES);
+        // An offset before the one it follows wraps to a length no key has, so one pass finds
+        // both faults, and only a batch that fails is read again to tell them apart.
         match key_offsets
             .windows(2)
-            .any(|w| (w[1] - w[0]) as usize > longest)
+            .all(|w| w[1].wrapping_sub(w[0]) as usize <= longest)
         {
-            true => Err(CombineError::KeyTooLong),
-            false => Ok(()),
+            true => Ok(()),
+            false if key_offsets.is_sorted() => Err(CombineError::KeyTooLong),
+            false => Err(CombineError::Internal("key offsets out of order")),
         }
     }
 
@@ -470,7 +477,8 @@ impl Combiner {
 
     /// Start sending the table on: take frames with [`Combiner::next_frame_into`]. An empty
     /// combiner sends nothing, its passed rows dropped. Forwarding closes its open frames
-    /// ([`Combiner::close`]).
+    /// ([`Combiner::close`]). While frames of an earlier flush or close wait, this starts
+    /// nothing, and is no error, as taking rows then is: the caller takes those frames first.
     pub fn flush(&mut self) {
         if self.drain.busy() {
             return;
@@ -511,7 +519,8 @@ impl Combiner {
     /// Start closing the Raw frames left open for more forwarded rows: take them with
     /// [`Combiner::next_frame_into`], lending each its partition's slot. A scan that waits
     /// for work closes them, so rows that joined one are not held back while it waits, and one
-    /// that ends does ([`Combiner::flush`]).
+    /// that ends does ([`Combiner::flush`]). While frames wait, this starts nothing, as a flush
+    /// then does not.
     pub fn close(&mut self) {
         if self.drain.busy() {
             return;

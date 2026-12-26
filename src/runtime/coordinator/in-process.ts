@@ -57,7 +57,7 @@ export function bytesSink(held: (bytes: number) => void = () => {}): TaskSink {
 }
 
 /** A task's memory and output, when it finishes (and as a spilling task commits runs). */
-export type TaskProgress = {
+type TaskProgress = {
   taskId: number;
   /** Set for a scan. */
   scanIndex?: number;

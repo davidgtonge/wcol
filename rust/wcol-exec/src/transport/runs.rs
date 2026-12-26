@@ -15,8 +15,8 @@
 //! [`Reducer::pending_write`]: wcol_aggregate::Reducer::pending_write
 
 use crate::transport::spill::{
-    encode_grow, encode_run_put_open, encode_run_read_open, run_object_key, GrowPlan, RunParts,
-    RunPutPlan, RunReadPlan, SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
+    encode_grow, encode_run_put_open, encode_run_read_open, run_object_key, GrowPlan, HostAnswer,
+    RunParts, RunPutPlan, RunReadPlan, SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
     SPILL_OP_RUN_READ,
 };
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -92,6 +92,12 @@ impl Spill {
     /// The host operation waiting for the host, a `SPILL_OP_RUN_*`; 0 when none is.
     pub(crate) fn op_code(&self) -> u8 {
         self.exposed.as_ref().map_or(0, |e| e.code)
+    }
+
+    /// Whether an operation waits for the host.
+    #[inline]
+    pub(crate) fn waits(&self) -> bool {
+        self.exposed.is_some()
     }
 
     /// The waiting operation's encoded plan.
@@ -198,12 +204,12 @@ impl Spill {
     }
 
     /// The host has run the waiting operation.
-    pub(crate) fn complete(&mut self, ok: bool) -> WcolResult<Next> {
+    pub(crate) fn complete(&mut self, answer: HostAnswer) -> WcolResult<Next> {
         let Exposed { then, .. } = self
             .exposed
             .take()
             .ok_or_else(|| WcolError::from("spill complete with no pending op"))?;
-        if !ok {
+        if answer == HostAnswer::NotDone {
             return Ok(match then {
                 Then::Grown => Next::Refused,
                 _ => Next::Failed,

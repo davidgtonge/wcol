@@ -35,7 +35,7 @@ export async function runQueryConcatFinalizer(
   attempt: number,
   shardParts: ObjectPart[],
   output: { bucket: string; prefix: string },
-  partitionOrder: number[],
+  partitionOrder: readonly number[],
 ): Promise<ObjectPart> {
   const ordered = partitionOrder.map((taskId) => {
     const part = shardParts.find((item) => item.taskId === taskId);

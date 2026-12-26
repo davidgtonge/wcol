@@ -1,4 +1,4 @@
-import { classOf, messageOf, WcolError } from "../error-class.ts";
+import { classOf, isSecondary, messageOf, WcolError } from "../error-class.ts";
 
 /**
  * Partial-state bytes the coordinator's finalizer accepts from each reducer, counted over all of
@@ -22,7 +22,7 @@ export function finalizerInputBudget(reducers: number): number {
  * Counts bytes across every stream it wraps, and every input it is told of. Once the total
  * passes `maxBytes`, each stream errors, and `count` throws, as bad input (not retried:
  * another attempt sends the same groups). A failure of the wrapped body itself is prefixed
- * with `source`, keeping its class: the runtime's "ReadableStream received over RPC
+ * with `source`, and is otherwise the same failure: the runtime's "ReadableStream received over RPC
  * disconnected prematurely" does not say which reducer went away.
  */
 export function finalizerInputGuard(maxBytes: number): {
@@ -52,7 +52,7 @@ export function finalizerInputGuard(maxBytes: number): {
           next = await reader.read();
         } catch (error) {
           const message = messageOf(error);
-          throw new WcolError(classOf(error), `${source}: ${message}`);
+          throw new WcolError(classOf(error), `${source}: ${message}`, { secondary: isSecondary(error) });
         }
         if (next.done) {
           controller.close();

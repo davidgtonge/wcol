@@ -434,3 +434,15 @@ fn dates_and_times_give_their_fields_and_starts() {
     assert_eq!(time(day), [15_901, -1]);
     assert_eq!(micros(day), [15_901, -1]);
 }
+
+/// A quotient is a float's: a plan that asks for an integer one is refused when its scan opens,
+/// before any batch, as its planner's bug.
+#[test]
+fn an_integer_quotient_does_not_open() {
+    let expr = arith(ArithOp::Div, 0, 1, Type::Int);
+    let Err(error) = Number::new(&expr, &catalog(&[Int64, Int64]), |_| None, 4) else {
+        panic!("an integer quotient opened");
+    };
+    let said = "not a number expression: an integer quotient";
+    assert_eq!((error.class(), error.as_str()), (ErrorClass::Bug, said));
+}

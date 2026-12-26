@@ -87,18 +87,54 @@ struct Args {
     tables: BTreeMap<String, Vec<String>>,
     sql: String,
     table: String,
-    threads: usize,
+    /// None is this process's share of the cores.
+    threads: Option<usize>,
+    /// How many such processes run at once: at least one.
+    share: usize,
     /// None is as many as suit the files ([`Tables::scans`]).
     nodes: Option<u32>,
-    /// Whether a CSV file is read as one split: `--nodes 1` asks for it, one thread does not.
-    uncut: bool,
-    budget: u64,
+    /// None is this process's share of the memory.
+    memory: Option<u64>,
     row_cap: u32,
     /// How long the process may run, if it is limited.
     timeout: Option<Duration>,
     types: BTreeMap<String, Logical>,
     /// Where the answer goes as Parquet; none prints it as JSON.
     output: Option<(Target, Options)>,
+}
+
+impl Args {
+    /// Whether a CSV file is read as one split: `--nodes 1` asks for it, one thread does not.
+    fn uncut(&self) -> bool {
+        self.nodes == Some(1)
+    }
+}
+
+/// What a query takes of the machine.
+#[derive(Debug, PartialEq, Eq)]
+struct Takes {
+    /// Its workers; 0 runs the single-thread executor.
+    threads: usize,
+    /// Bytes each of its graphs runs within.
+    budget: u64,
+}
+
+/// What `args` take of the machine: what they ask for, or else their share of its cores and of
+/// `budget_of` the memory this process may use. The machine is asked only what they do not say.
+fn takes(args: &Args) -> WcolResult<Takes> {
+    let cores = || std::thread::available_parallelism().map_or(1, |n| n.get());
+    let budget = match args.memory {
+        Some(bytes) => bytes,
+        None => {
+            let why = "cannot read the machine's memory: give --memory";
+            let unknown = || WcolError::new(ErrorClass::BadInput, why);
+            budget_of(usable_memory().ok_or_else(unknown)?, args.share as u64)
+        }
+    };
+    Ok(Takes {
+        threads: (args.threads).unwrap_or_else(|| (cores() / args.share).max(1)),
+        budget,
+    })
 }
 
 /// The answer when `args` ask of the command itself.
@@ -117,7 +153,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut threads = None;
     let mut share = 1;
     let mut nodes = None;
-    let mut budget = None;
+    let mut memory = None;
     let mut row_cap = ROW_CAP;
     let mut timeout = None;
     let mut types = BTreeMap::new();
@@ -137,7 +173,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--share" => share = number(args.next(), "--share")?.max(1),
             "--nodes" => nodes = Some(small(args.next(), "--nodes")?),
             "--table" => table = args.next().ok_or("--table needs a name")?,
-            "--memory" => budget = Some(number(args.next(), "--memory")? as u64),
+            "--memory" => memory = Some(number(args.next(), "--memory")? as u64),
             "--row-cap" => row_cap = small(args.next(), "--row-cap")?,
             "--timeout" => {
                 let seconds = number(args.next(), "--timeout")? as u64;
@@ -186,29 +222,21 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     if sql.trim().is_empty() {
         return Err("the query is empty".into());
     }
-    let cores = || std::thread::available_parallelism().map_or(1, |n| n.get());
-    let threads = threads.unwrap_or_else(|| (cores() / share).max(1));
-    let uncut = nodes == Some(1);
     if nodes == Some(0) {
         return Err("--nodes must be positive".into());
     }
-    let budget = match budget {
-        Some(budget) => budget,
-        None => default_budget(share as u64)?,
-    };
-    let output = parse_output(output, options)?;
     Ok(Args {
         tables,
         sql,
         table,
         threads,
+        share,
         nodes,
-        uncut,
-        budget,
+        memory,
         row_cap,
         timeout,
         types,
-        output,
+        output: parse_output(output, options)?,
     })
 }
 
@@ -271,15 +299,10 @@ fn parse_types(list: &str) -> Result<BTreeMap<String, Logical>, String> {
     list.split(',').map(typed).collect()
 }
 
-/// The budget unless `--memory` gives one: `budget_of` the memory this process may use.
-fn default_budget(share: u64) -> Result<u64, String> {
-    let usable = usable_memory().ok_or("cannot read the machine's memory: give --memory")?;
-    Ok(budget_of(usable, share))
-}
-
 /// Run the query and write its answer to `out`, or as Parquet where `--output` says, then its
-/// time to stderr. `export` is told of an export's folder once it is there.
-fn answer(args: &Args, out: &mut impl Write, export: &Progress) -> WcolResult<()> {
+/// time to stderr, on what it `takes` of the machine. `export` is told of an export's folder once
+/// it is there.
+fn answer(args: &Args, takes: &Takes, out: &mut impl Write, export: &Progress) -> WcolResult<()> {
     let started = Instant::now();
     let table = |(name, files): (&String, &Vec<String>)| Table {
         name: name.clone(),
@@ -288,15 +311,15 @@ fn answer(args: &Args, out: &mut impl Write, export: &Progress) -> WcolResult<()
             true => args.types.clone().into_iter().collect(),
             false => Vec::new(),
         },
-        uncut: args.uncut,
+        uncut: args.uncut(),
     };
     let (tables, asked) = open(args.tables.iter().map(table).collect())?;
-    let scans = || tables.scans(args.threads, args.budget);
+    let scans = || tables.scans(takes.threads, takes.budget);
     let limits = Limits {
         scans: args.nodes.unwrap_or_else(scans),
-        memory: args.budget,
+        memory: takes.budget,
     };
-    let executor = match args.threads {
+    let executor = match takes.threads {
         0 => Executor::Single(Order::Tiers),
         workers => Executor::Threads(tables.threads(workers)),
     };
@@ -326,7 +349,7 @@ fn answer(args: &Args, out: &mut impl Write, export: &Progress) -> WcolResult<()
         }
     };
     let ms = started.elapsed().as_secs_f64() * 1000.0;
-    let on = match args.threads {
+    let on = match takes.threads {
         0 => "one thread".to_string(),
         workers => format!("{workers} workers"),
     };
@@ -515,11 +538,12 @@ pub fn run(args: impl Iterator<Item = String>) -> u8 {
         if let Some(limit) = args.timeout {
             end_after(limit, export.clone())?;
         }
-        alloc_track::fit_pages_to_budget(Some(args.budget));
+        let takes = takes(&args)?;
+        alloc_track::fit_pages_to_budget(Some(takes.budget));
         if args.output.is_some() {
-            alloc_track::free_at_once(args.budget);
+            alloc_track::free_at_once(takes.budget);
         }
-        answer(&args, &mut std::io::stdout().lock(), &export)
+        answer(&args, &takes, &mut std::io::stdout().lock(), &export)
     });
     match ran {
         Ok(()) => 0,
@@ -571,9 +595,34 @@ mod tests {
         );
         let args = [rows, "SELECT COUNT(*) FROM hits", "--memory", "268435456"];
         let args = parse_args(args.map(String::from).into_iter()).unwrap();
-        let why = answer(&args, &mut Closed, &Progress::default()).unwrap_err();
+        let takes = takes(&args).unwrap();
+        let why = answer(&args, &takes, &mut Closed, &Progress::default()).unwrap_err();
         assert_eq!(why.class(), ErrorClass::Retryable);
         assert_eq!(why.as_str(), "writing the answer: closed");
+    }
+
+    #[test]
+    fn parsing_asks_the_machine_nothing_and_what_is_asked_for_is_taken() {
+        let parse = |more: &[&str]| {
+            let args = [&["a.parquet", "SELECT 1"], more].concat();
+            parse_args(args.into_iter().map(String::from)).unwrap()
+        };
+        let unsaid = parse(&["--share", "4"]);
+        assert_eq!(
+            (unsaid.threads, unsaid.share, unsaid.memory),
+            (None, 4, None)
+        );
+        assert!(!unsaid.uncut());
+
+        let said = parse(&["--threads", "3", "--memory", "1000", "--nodes", "1"]);
+        let taken = Takes {
+            threads: 3,
+            budget: 1000,
+        };
+        assert_eq!(takes(&said).unwrap(), taken);
+        assert!(said.uncut());
+        // No process shares with fewer than itself.
+        assert_eq!(parse(&["--share", "0"]).share, 1);
     }
 
     #[test]

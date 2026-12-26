@@ -36,6 +36,9 @@ pub(super) struct Table<U, T, E> {
     unfinished: usize,
 }
 
+/// Where a task taken to run is in the table, and the task.
+type Started<U, T> = (usize, Taken<U, T>);
+
 /// What became of a completion.
 pub(super) enum Landed {
     /// It waits for its task, which a wake may have put on the ready queue.
@@ -93,9 +96,9 @@ impl<U, T, E> Table<U, T, E> {
         enqueue
     }
 
-    /// Take the ready queue's task at `index` to run, and where it is in the table: `None` for
-    /// a scan that waits its turn, which is queued again once a task ends ([`Pool::open`]).
-    pub fn start(&mut self, index: usize) -> Result<Option<(usize, Taken<U, T>)>, BadTransition> {
+    /// Take the ready queue's task at `index` to run: `None` for a scan that waits its turn,
+    /// which is queued again once a task ends ([`Pool::open`]).
+    pub fn start(&mut self, index: usize) -> Result<Option<Started<U, T>>, BadTransition> {
         let at = self.ready.swap_remove(index);
         if !self.pool.open(at) {
             return Ok(None);

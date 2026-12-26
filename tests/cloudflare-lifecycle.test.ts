@@ -17,6 +17,7 @@ import {
 } from "../cloudflare/src/node/session.ts";
 import type { HashIngressHolder } from "../cloudflare/src/node/types.ts";
 import { WIRE_TAG_FOOTER_ROWS } from "../src/runtime/execution-graph.ts";
+import { openJob, type StoredJob } from "./helpers/job-record.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 
 describe("node execution lease", () => {
@@ -183,7 +184,7 @@ describe("job publication", () => {
 
   it("does not complete a job when the pointer conditional put loses", async () => {
     const record = runningRecord();
-    let stored = record;
+    let stored = record as StoredJob;
     const ctx = fakeCtx(stored, (next) => {
       stored = next;
     }, async (_key, options) => (options?.onlyIf ? null : { etag: "manifest" }), async () =>
@@ -198,7 +199,7 @@ describe("job publication", () => {
 
   it("adopts a pointer that already names this attempt", async () => {
     const record = runningRecord();
-    let stored = record;
+    let stored = record as StoredJob;
     const manifest = {
       jobId: "job",
       attempt: 1,
@@ -214,8 +215,8 @@ describe("job publication", () => {
   });
 
   it("publishes model artifacts create-once and records status metadata", async () => {
-    const record: GraphJobRecord = { ...runningRecord(), kind: "model" };
-    let stored = record;
+    const record = runningRecord({ kind: "model" });
+    let stored = record as StoredJob;
     const created = fakeCtx(stored, (next) => { stored = next; }, async () => ({ etag: "model" }), async () => "");
     await publishModel(created, record, 1, { kind: "model", name: "segments" }, {
       centroids: [0.5, 1.5], features: ["income", "spending"], means: [10, 20], scales: [2, 4],
@@ -225,7 +226,7 @@ describe("job publication", () => {
     assert.equal(stored.modelKey, "_models/segments/model.json");
     assert.deepEqual(stored.modelSummary, { iterations: 3, converged: true, inertia: 0.25 });
 
-    const collisionRecord = { ...runningRecord(), kind: "model" as const };
+    const collisionRecord = runningRecord({ kind: "model" });
     const collision = fakeCtx(collisionRecord, () => undefined, async () => null, async () => "");
     await assert.rejects(() => publishModel(collision, record, 1, { kind: "model", name: "segments" }, {
       centroids: [], features: [], means: [], scales: [], options: {},
@@ -252,18 +253,7 @@ describe("job recovery", () => {
   });
 });
 
-function runningRecord(): GraphJobRecord {
-  return {
-    jobId: "job",
-    kind: "parquet",
-    state: "running",
-    executionAttempt: 1,
-    failedAttempts: 0,
-    nodeCount: 1,
-    createdAt: 1,
-    updatedAt: 1,
-  };
-}
+const runningRecord = openJob;
 
 function part() {
   return { objectKey: "out/part.parquet", bytes: 3, taskId: 1, parts: 1, partitionValues: [] as [] };
@@ -271,7 +261,7 @@ function part() {
 
 function fakeCtx(
   initial: GraphJobRecord,
-  save: (record: GraphJobRecord) => void,
+  save: (record: StoredJob) => void,
   put: (key: string, options?: { onlyIf?: { etagDoesNotMatch?: string } }) => Promise<{ etag?: string } | null>,
   text: () => Promise<string>,
 ) {
@@ -280,7 +270,7 @@ function fakeCtx(
     async get() {
       return stored;
     },
-    async put(_key: string, value: GraphJobRecord) {
+    async put(_key: string, value: StoredJob) {
       stored = value;
       save(value);
     },

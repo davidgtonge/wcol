@@ -12,8 +12,6 @@ import { noteBeat } from "./renewal.ts";
 import { createCoordinatorWasm, objectWasm } from "../wasm.ts";
 import { attemptKey, nextUnit, type WorkQueues } from "../../../src/runtime/coordinator/unit-claims.ts";
 
-export { readJobRecord } from "./record.ts";
-
 export type ShardCoordinatorEnv = R2Env &
   GraphJobEnv & {
     WCOL_NODE: DurableObjectNamespace;

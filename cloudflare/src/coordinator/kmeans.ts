@@ -182,7 +182,10 @@ export async function runKMeansModel(
           inertia,
           converged: committedConverged,
         };
-        const held = await updateAttempt(ctx, job.jobId, committingAttempt, (_record, txn) => txn.put(checkpointKey, committed));
+        const held = await updateAttempt(ctx, job.jobId, committingAttempt, async (record, txn) => {
+          await txn.put(checkpointKey, committed);
+          return record;
+        });
         if (!held) throw new WcolError("retryable", "model barrier attempt was superseded");
       },
     },

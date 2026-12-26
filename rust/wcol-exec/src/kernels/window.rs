@@ -455,7 +455,7 @@ impl Values {
             }
             WindowFunction::Aggregate { kind, column, .. } => {
                 if (kind == AggKind::CountStar) != column.is_none() {
-                    return Err(format!("window {kind:?} with the wrong column").into());
+                    return Err(format!("window {kind} with the wrong column").into());
                 }
                 kind
             }
@@ -477,9 +477,9 @@ impl Values {
                 Self::Float(vec![0.0; rows], vec![0; rows])
             }
             (AggKind::Sum | AggKind::Avg, _) => {
-                return Err(format!("window {kind:?} of a column that is not a number").into())
+                return Err(format!("window {kind} of a column that is not a number").into())
             }
-            (kind, _) => return Err(format!("{kind:?} is not a window function").into()),
+            (kind, _) => return Err(format!("{kind} is not a window function").into()),
         })
     }
 

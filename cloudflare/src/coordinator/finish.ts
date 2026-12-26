@@ -6,10 +6,11 @@ import { publicationOf, publishAppend, publishModel, publishParquet } from "./pu
 import { runQueryConcatFinalizer } from "./finalizer-concat.ts";
 import { updateAttempt } from "./ledger.ts";
 import { jobEnded } from "./sweep.ts";
+import type { GraphJobContext } from "./context.ts";
 import {
   type CommittedObject,
+  completedJob,
   type DurableTaskRow,
-  type GraphJobContext,
   type GraphJobRecord,
   jobKey,
   outputsKey,
@@ -34,7 +35,7 @@ async function rememberOutputs(ctx: GraphJobContext, job: GraphJobRecord, graph:
     partitionValues,
   }));
   await outputBucket(ctx.env).put(key, JSON.stringify(committed));
-  const held = await updateAttempt(ctx, job.jobId, attempt, async (_record, txn) => {
+  const held = await updateAttempt(ctx, job.jobId, attempt, async (record, txn) => {
     for (const taskId of new Set(committed.map((object) => object.taskId))) {
       const task = graph.tasks.find((item) => item.id === taskId);
       const row: DurableTaskRow = {
@@ -48,6 +49,7 @@ async function rememberOutputs(ctx: GraphJobContext, job: GraphJobRecord, graph:
       };
       await txn.put(taskKey(job.jobId, taskId), row);
     }
+    return record;
   });
   return held !== undefined;
 }
@@ -71,10 +73,10 @@ function storeInBackground(ctx: GraphJobContext, key: string, stored: Promise<un
 }
 
 /** A completed job's JSON answer from R2; `undefined` when it has none there, or no longer. */
-export async function readResult(ctx: GraphJobContext, { state, resultKey }: GraphJobRecord): Promise<unknown> {
-  if (state !== "completed" || !resultKey || !ctx.env.OUTPUT) return undefined;
-  await ctx.storing.get(resultKey);
-  const body = await ctx.env.OUTPUT.get(resultKey);
+export async function readResult(ctx: GraphJobContext, record: GraphJobRecord): Promise<unknown> {
+  if (record.state !== "completed" || record.kind !== "json" || !ctx.env.OUTPUT) return undefined;
+  await ctx.storing.get(record.resultKey);
+  const body = await ctx.env.OUTPUT.get(record.resultKey);
   return body && body.body !== null ? JSON.parse(await body.text()) : undefined;
 }
 
@@ -100,13 +102,7 @@ export async function finishPrepared(
     // A request that answers the rows itself does not wait for them to be stored.
     if (sync) storeInBackground(ctx, key, stored);
     else await stored;
-    const committed = await updateAttempt(ctx, job.jobId, attempt, (record) => {
-      record.state = "completed";
-      delete record.error;
-      delete record.errorClass;
-      record.resultKey = key;
-      record.leaseUntil = 0;
-    });
+    const committed = await updateAttempt(ctx, job.jobId, attempt, (record) => completedJob(record, { kind: "json", resultKey: key }));
     if (!committed) return SUPERSEDED;
     await jobEnded(ctx, job.jobId, async () => []);
     return { kind: "json", text };

@@ -3,6 +3,7 @@
  * the tasks they ran, with curves for the bytes sent between them.
  */
 import type { LiveJobView } from "../src/coordinator/live.ts";
+import { present } from "../../src/runtime/error-class.ts";
 import { bytes, escape } from "./format.ts";
 
 /** Latitude and longitude of the data centres jobs have used, and their European neighbours. */
@@ -17,6 +18,9 @@ const COLOS: Record<string, [number, number]> = {
   KIV: [46.93, 28.93], LUX: [49.63, 6.21], SKG: [40.52, 22.97], BTS: [48.17, 17.21], LJU: [46.22, 14.46],
 };
 
+/** Where a data centre is, for one its caller found in `COLOS`. */
+const at = (colo: string): [number, number] => present(COLOS[colo], `where ${colo} is`);
+
 const W = 560;
 const H = 300;
 
@@ -28,8 +32,8 @@ export function renderMap(target: HTMLElement, view: LiveJobView): void {
     return;
   }
   // A box around the places used, at least Germany-to-Poland wide, with room for labels.
-  const lats = placed.map((colo) => COLOS[colo.colo]![0]);
-  const lons = placed.map((colo) => COLOS[colo.colo]![1]);
+  const lats = placed.map((colo) => at(colo.colo)[0]);
+  const lons = placed.map((colo) => at(colo.colo)[1]);
   const midLat = (Math.min(...lats) + Math.max(...lats)) / 2;
   const midLon = (Math.min(...lons) + Math.max(...lons)) / 2;
   const scaleLon = Math.cos((midLat * Math.PI) / 180);
@@ -37,7 +41,7 @@ export function renderMap(target: HTMLElement, view: LiveJobView): void {
   const spanLat = Math.max(Math.max(...lats) - Math.min(...lats), 6) * 1.5;
   const unit = Math.min(W / (spanLon * scaleLon), H / spanLat);
   const point = (colo: string): [number, number] => {
-    const [lat, lon] = COLOS[colo]!;
+    const [lat, lon] = at(colo);
     return [W / 2 + (lon - midLon) * scaleLon * unit, H / 2 - (lat - midLat) * unit];
   };
 

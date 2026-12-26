@@ -3,7 +3,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
-import { readJobRecord } from "../cloudflare/src/coordinator/coordinator.ts";
+import { readJobRecord } from "../cloudflare/src/coordinator/record.ts";
+import { openJob } from "./helpers/job-record.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (file: string) => fs.readFileSync(path.join(root, file), "utf8");
@@ -72,16 +73,7 @@ describe("job path boundaries (I11, I12, I14, I15)", () => {
   it("rejects a job ledger row that is missing identity fields", () => {
     assert.equal(readJobRecord(undefined), undefined);
     assert.equal(readJobRecord({ jobId: "j1", kind: "json", state: "running" }), undefined);
-    const row = readJobRecord({
-      jobId: "j1",
-      kind: "json",
-      state: "running",
-      executionAttempt: 1,
-      failedAttempts: 0,
-      nodeCount: 0,
-      createdAt: 1,
-      updatedAt: 1,
-    });
+    const row = readJobRecord(openJob({ jobId: "j1", kind: "json" }));
     assert.equal(row?.jobId, "j1");
     assert.equal(row?.executionAttempt, 1);
   });

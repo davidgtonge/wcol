@@ -12,15 +12,30 @@ use crate::kernels::sort::RowSortKey;
 use crate::kernels::topk::{Offered, TopKOp};
 use crate::tasks::reduce::Unsupported;
 use crate::tasks::row_sink::RowSink;
-use crate::tasks::scan::combine::CombineOutput;
 use crate::tasks::scan::program::{Combine, Keep, Rows, ScanOutput};
-use crate::tasks::scan::task::{rows_bytes, Written};
 use crate::tasks::scan::timings::Timings;
-use crate::transport::spill::Room;
+use crate::transport::spill::{HostAnswer, Room};
 use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{emptied_views, mask, OwnedWcolBatch, WcolBatch, WcolColumn};
 use wcol_predicate::{CmpOp, Literal, Predicate};
+
+use combine::CombineOutput;
+pub(crate) use memory::{output_bytes, rows_bytes, views_bytes};
+
+pub(crate) mod combine;
+mod memory;
+
+/// What a task's write put in a port's slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Written {
+    /// Bytes that go with the slot: none when what waits for the port might not fit what is
+    /// left of it, which then goes as it is.
+    Bytes(usize),
+    /// Rows joined a frame left open in the slot: the slot goes nowhere, and is lent to the
+    /// port again, until the frame closes ([`wcol_aggregate::combine::Wrote::Held`]).
+    Held,
+}
 
 /// Each output is boxed: they differ in size by more than clippy's `large_enum_variant` allows,
 /// whichever is larger.
@@ -142,9 +157,9 @@ impl Output {
     }
 
     /// The host granted the growth it asked for, or refused it, which fails its task.
-    pub(crate) fn grown(&mut self, ok: bool) -> WcolResult<()> {
+    pub(crate) fn grown(&mut self, answer: HostAnswer) -> WcolResult<()> {
         match self {
-            Output::Rows(rows) => rows.room.answer(ok),
+            Output::Rows(rows) => rows.room.answer(answer),
             Output::Combine(_) => Err("a growth answered with none asked for".into()),
         }
     }
@@ -255,9 +270,9 @@ impl Output {
     }
 
     /// Its combines' keying: empty when it sends rows rather than frames.
-    pub(crate) fn keying_stats(&self) -> crate::tasks::scan::KeyingStats {
+    pub(crate) fn keying_stats(&self) -> crate::tasks::output::combine::KeyingStats {
         match self {
-            Output::Rows(_) => crate::tasks::scan::KeyingStats::default(),
+            Output::Rows(_) => crate::tasks::output::combine::KeyingStats::default(),
             Output::Combine(combines) => combines.keying_stats(),
         }
     }
@@ -276,6 +291,8 @@ impl Output {
 pub(crate) enum OpenError {
     Combine(Unsupported),
     Rows(WcolError),
+    /// What it would hold is past what memory counts, rows or combines.
+    Floor(WcolError),
 }
 
 #[cfg(feature = "kmeans")]
@@ -324,7 +341,7 @@ impl Combines {
     }
 
     /// The smallest groups' bound on their first key part, for the scanner to drop the rows
-    /// past it ([`super::combine::Least`]).
+    /// past it ([`combine::Least`]).
     fn bound(&self) -> Option<Predicate> {
         let value = self.items.first()?.least()?.bound()?;
         Some(Predicate::Compare {
@@ -391,8 +408,8 @@ impl Combines {
         stats
     }
 
-    fn keying_stats(&self) -> crate::tasks::scan::KeyingStats {
-        let mut stats = crate::tasks::scan::KeyingStats::default();
+    fn keying_stats(&self) -> crate::tasks::output::combine::KeyingStats {
+        let mut stats = crate::tasks::output::combine::KeyingStats::default();
         for item in &self.items {
             stats.absorb(item.keying_stats());
         }

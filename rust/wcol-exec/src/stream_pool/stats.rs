@@ -5,8 +5,8 @@ use wcol_aggregate::{stream, CombineStats, ReduceStats};
 use super::driver::Driver;
 use super::StreamPoolSession;
 use crate::tasks::finalise::Input;
+use crate::tasks::output::combine::KeyingStats;
 use crate::tasks::scan::timings::Timings;
-use crate::tasks::scan::KeyingStats;
 
 /// One task's combiner and reducer traffic, summed by the native host across a graph.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

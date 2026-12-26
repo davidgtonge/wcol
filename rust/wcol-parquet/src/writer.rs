@@ -6,6 +6,7 @@
 mod dictionary;
 mod footer;
 mod held;
+mod selected;
 
 use compact_parquet_thrift::encode::{
     scratch_len, write_row_group, ChunkPlace, ChunkStats, Column, ColumnValues, EncodeError,
@@ -14,13 +15,14 @@ use compact_parquet_thrift::encode::{
 
 use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_data::{DictEntries, OwnedWcolBatch, WcolColumn};
+use wcol_data::{DictEntries, OwnedWcolBatch, SelectionMask, WcolColumn};
 
 use crate::codec::Codec;
 
 use dictionary::Dictionary;
 pub use footer::FileFooter;
 use held::{Chunk, Held, Values};
+use selected::Selected;
 
 /// One output column of a typed Parquet sink, of any physical type but INT96. The file
 /// annotates a DATE of INT32 and a TIMESTAMP of INT64 (of seconds, which Parquet has no
@@ -118,6 +120,9 @@ impl ParquetEncodeConfig {
 /// the encoder until [`ParquetEncode::take_output`] moves them out.
 pub struct ParquetEncode {
     schema: Vec<ParquetSinkColumn>,
+    /// The columns of byte arrays, by their place in `schema`: those whose values' bytes count
+    /// towards a row group's.
+    byte_arrays: Vec<usize>,
     config: ParquetEncodeConfig,
     /// The next row group: how many rows it has, each column's pages of the first of them, and
     /// its rows not yet encoded.
@@ -164,7 +169,14 @@ impl ParquetEncode {
                 return Err(format!("column {name} is stored as no {logical} is").into());
             }
         }
+        let byte_array = |column: &ParquetSinkColumn| {
+            use PhysicalType::{ByteArray, FixedLenByteArray};
+            matches!(column.physical, ByteArray | FixedLenByteArray)
+        };
         Ok(Self {
+            byte_arrays: (0..schema.len())
+                .filter(|&at| byte_array(&schema[at]))
+                .collect(),
             held: schema.iter().map(Held::new).collect(),
             pages: schema.iter().map(|_| Pages::default()).collect(),
             schema,
@@ -174,14 +186,6 @@ impl ParquetEncode {
             dictionary_bytes: 0,
             out: FileOut::default(),
         })
-    }
-
-    pub fn max_row_group_rows(&self) -> usize {
-        self.config.max_row_group_rows
-    }
-
-    pub fn max_row_groups(&self) -> usize {
-        self.config.max_row_groups
     }
 
     /// Append the batch's selected rows, writing a row group when one fills.
@@ -204,51 +208,52 @@ impl ParquetEncode {
         // dictionary. Batches that share a dictionary are told so without reading it.
         let goes_on = (self.held.iter().zip(columns))
             .all(|(held, column)| held.dictionary == shared_entries(column));
+        // One encoder for every page these rows fill: its room is reused, and freed with it.
+        let mut encoder = PageEncoder::new(self.config.codec);
         if !goes_on {
-            self.end_row_group()?;
+            self.end_row_group(&mut encoder)?;
         }
-        let mask = batch.effective_selection_mask();
-        let rows: Vec<usize> = (0..batch.row_count())
-            .filter(|&row| mask.is_selected(row))
-            .collect();
-        let mut rows = &rows[..];
-        while !rows.is_empty() {
+        let mask = batch.selection_mask().and_then(SelectionMask::words);
+        let mut rows = Selected::of(mask, batch.row_count());
+        while rows.len() > 0 {
             if self.rows == 0 {
                 self.hold_dictionaries(columns);
             }
-            let (now, later) = rows.split_at(self.rows_until_full(columns, rows));
+            let now = rows.first(self.rows_until_full(columns, rows));
             for ((held, schema), column) in self.held.iter_mut().zip(&self.schema).zip(columns) {
                 self.value_bytes += held.extend(schema, column, now)?;
             }
             self.rows += now.len();
             if self.rows >= self.config.max_row_group_rows {
-                self.end_row_group()?;
+                self.end_row_group(&mut encoder)?;
             } else if self.value_bytes >= MAX_ROW_GROUP_VALUE_BYTES {
-                self.write_held_rows()?;
+                self.write_held(&mut encoder)?;
             }
-            rows = later;
+            // A row group takes a row at least.
+            rows.nth(now.len() - 1);
         }
         let most = self.config.held_bytes;
         if self.row_group_bytes() > most.max(self.config.row_group_bytes) {
-            self.end_row_group()?;
+            self.end_row_group(&mut encoder)?;
         } else if self.plain_bytes() > most {
-            self.write_held_rows()?;
+            self.write_held(&mut encoder)?;
         }
         Ok(())
     }
 
     /// How many of `rows` the row group takes: the rows left to it, or up to the one whose byte
     /// arrays fill it.
-    fn rows_until_full(&self, columns: &[WcolColumn<'_>], rows: &[usize]) -> usize {
+    fn rows_until_full(&self, columns: &[WcolColumn<'_>], rows: Selected<'_>) -> usize {
         let most = rows.len().min(self.config.max_row_group_rows - self.rows);
+        // Dictionary ids' values are their dictionary's, counted apart.
         let text = |column: &&WcolColumn<'_>| matches!(column, WcolColumn::Utf8 { .. });
-        let texts: Vec<_> = columns.iter().filter(text).collect();
-        if texts.is_empty() {
+        let texts = || self.byte_arrays.iter().map(|&at| &columns[at]).filter(text);
+        if texts().next().is_none() {
             return most;
         }
         let mut bytes = self.value_bytes;
-        let filled = rows[..most].iter().position(|&row| {
-            let valued = texts.iter().filter(|column| has_value(column.nulls(), row));
+        let filled = rows.first(most).position(|row| {
+            let valued = texts().filter(|column| has_value(column.nulls(), row));
             bytes += valued
                 .map(|column| column.text(row).len() + BYTE_ARRAY_OVERHEAD)
                 .sum::<usize>();
@@ -270,22 +275,26 @@ impl ParquetEncode {
     /// its bytes. Dictionary ids wait for that end: a chunk has one dictionary, which holds the
     /// entries all of its ids use.
     pub fn write_held_rows(&mut self) -> WcolResult<()> {
-        self.encode_held(|held| held.dictionary.is_none())?;
+        self.write_held(&mut PageEncoder::new(self.config.codec))
+    }
+
+    fn write_held(&mut self, encoder: &mut PageEncoder) -> WcolResult<()> {
+        self.encode_held(encoder, |held| held.dictionary.is_none())?;
         match self.row_group_bytes() >= self.config.row_group_bytes {
-            true => self.end_row_group(),
+            true => self.end_row_group(encoder),
             false => Ok(()),
         }
     }
 
-    fn end_row_group(&mut self) -> WcolResult<()> {
+    fn end_row_group(&mut self, encoder: &mut PageEncoder) -> WcolResult<()> {
         if self.rows == 0 {
             return Ok(());
         }
         if self.out.footer.row_groups() >= self.config.max_row_groups {
             return Err(refused("max_row_groups exceeded"));
         }
-        self.encode_held(|_| true)?;
-        self.encode_dictionaries()?;
+        self.encode_held(encoder, |_| true)?;
+        self.encode_dictionaries(encoder)?;
         self.dictionary_bytes = 0;
         let rows = std::mem::take(&mut self.rows);
         let pages = self.pages.iter_mut().map(std::mem::take);
@@ -294,8 +303,11 @@ impl ParquetEncode {
 
     /// Encode the rows held of the columns that `which` picks, a column at a time. Plain values
     /// from the start of a chunk that gathers go to a dictionary instead, for as long as it pays.
-    fn encode_held(&mut self, which: fn(&Held) -> bool) -> WcolResult<()> {
-        let mut encoder = PageEncoder::new(self.config.codec);
+    fn encode_held(
+        &mut self,
+        encoder: &mut PageEncoder,
+        which: fn(&Held) -> bool,
+    ) -> WcolResult<()> {
         // Wasm goes without dictionaries of its own: its module's size is limited.
         let gathers = cfg!(not(target_arch = "wasm32")) && self.config.row_group_bytes > 0;
         let most = self.config.row_group_bytes / 4;
@@ -325,8 +337,7 @@ impl ParquetEncode {
     }
 
     /// Encode the rows that dictionaries hold, a column at a time.
-    fn encode_dictionaries(&mut self) -> WcolResult<()> {
-        let mut encoder = PageEncoder::new(self.config.codec);
+    fn encode_dictionaries(&mut self, encoder: &mut PageEncoder) -> WcolResult<()> {
         for (schema, pages) in self.schema.iter().zip(&mut self.pages) {
             let dictionary = pages.dictionary.take();
             if let Some(chunk) = dictionary.and_then(Dictionary::into_chunk) {
@@ -339,7 +350,7 @@ impl ParquetEncode {
     /// Write the last row group and the footer.
     pub fn finish_file(&mut self) -> WcolResult<()> {
         self.out.begin()?;
-        self.end_row_group()?;
+        self.end_row_group(&mut PageEncoder::new(self.config.codec))?;
         self.out.finish(&self.schema)
     }
 
@@ -473,7 +484,9 @@ fn both(a: ChunkStats, b: ChunkStats) -> ChunkStats {
     }
 }
 
-/// Room to encode columns in, one after another.
+/// Room to encode columns in, one after another: none until the first is encoded, so that
+/// one made for rows that fill no page costs nothing. A sink keeps none between its calls:
+/// the room is that of its largest page, and a partitioned export has a sink a file.
 struct PageEncoder {
     codec: Codec,
     out: Vec<u8>,
@@ -487,10 +500,7 @@ impl PageEncoder {
             codec,
             out: Vec::new(),
             scratch: Vec::new(),
-            snappy_table: match codec {
-                Codec::Snappy => vec![0; SNAPPY_SLOTS],
-                _ => Vec::new(),
-            },
+            snappy_table: Vec::new(),
         }
     }
 
@@ -514,26 +524,43 @@ impl PageEncoder {
                 None => values,
             },
         };
-        let mut places = [ChunkPlace::default()];
-        // Doubled on each retry.
-        for slack in (0..6).map(|retry| 1usize << retry) {
-            let room = scratch_len(rows, chunk.encoded_bytes().saturating_mul(slack));
-            let room = room.ok_or("scratch overflow")?;
-            self.scratch.resize(self.scratch.len().max(room), 0);
-            self.out.resize(self.out.len().max(room + PAGE_HEADERS), 0);
-            let (out, scratch) = (&mut self.out, &mut self.scratch);
-            let table = &mut self.snappy_table;
-            match write_row_group(out, num_rows, &[column], &mut places, scratch, table) {
-                Ok(len) => return Ok((out[..len].to_vec(), places[0])),
-                Err(EncodeError::OutputFull) => {}
-                Err(err) => return Err(format!("parquet encode: {err:?}").into()),
-            }
+        // The most each page's body takes: a dictionary's entries, and a data page's levels
+        // and values. The scratch holds one at a time, and the output both as they are stored.
+        let (dictionary, values) = chunk.page_bytes();
+        let scratch = scratch_len(rows, dictionary.max(values)).ok_or("scratch overflow")?;
+        let data = scratch_len(rows, values).ok_or("scratch overflow")?;
+        let room = PAGE_HEADERS + self.stored(dictionary) + self.stored(data);
+        self.scratch.resize(self.scratch.len().max(scratch), 0);
+        self.out.resize(self.out.len().max(room), 0);
+        if self.codec == Codec::Snappy && self.snappy_table.is_empty() {
+            self.snappy_table = vec![0; SNAPPY_SLOTS];
         }
-        Err("parquet page did not fit the encode buffer".into())
+        let mut places = [ChunkPlace::default()];
+        let (out, scratch) = (&mut self.out, &mut self.scratch);
+        let table = &mut self.snappy_table;
+        match write_row_group(out, num_rows, &[column], &mut places, scratch, table) {
+            Ok(len) => Ok((out[..len].to_vec(), places[0])),
+            // The room is the most the pages take, so the bounds it is made of are wrong.
+            Err(EncodeError::OutputFull) => Err(WcolError::new(
+                ErrorClass::Bug,
+                "parquet page did not fit the encode buffer",
+            )),
+            Err(err) => Err(format!("parquet encode: {err:?}").into()),
+        }
+    }
+
+    /// The most a page body of `len` bytes takes as the file stores it. Snappy at its worst
+    /// finds no repeat, and gives every 60 bytes a tag and the body a length of 5 bytes at
+    /// most: counted here as a byte in 32, and 16.
+    fn stored(&self, len: usize) -> usize {
+        match self.codec {
+            Codec::Snappy => len + len / 32 + 16,
+            _ => len,
+        }
     }
 }
 
-/// Room for the headers of a data page and a dictionary's.
+/// Room for the headers of a data page and a dictionary's: 96 bytes each at most.
 const PAGE_HEADERS: usize = 4096;
 
 /// A file's bytes: those encoded and not yet taken, and what its footer needs of the rest.

@@ -5,8 +5,8 @@ use wcol_data::catalog::PhysicalType;
 
 use super::*;
 use crate::program::types::{AggExpr, AggKind as Kind};
+use crate::tasks::output::combine::testing::scan_stream;
 use crate::tasks::reduce::program::SpillTarget;
-use crate::tasks::scan::combine::testing::scan_stream;
 use crate::testutil::{groups_of, wcs_frames};
 use wcol_aggregate::stream::FrameKind;
 use wcol_data::OwnedWcolBatch;

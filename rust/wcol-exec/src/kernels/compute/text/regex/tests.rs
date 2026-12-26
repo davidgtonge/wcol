@@ -1,4 +1,5 @@
 use super::*;
+use wcol_data::error::ErrorClass;
 
 /// ClickBench Q28's: a referrer's host, without `www.`.
 pub(in crate::kernels::compute::text) const HOST: &str = r"^https?://(?:www\.)?([^/]+)/.*$";
@@ -125,13 +126,59 @@ fn a_regex_finds_a_match_in_short_and_long_values() {
 /// so; only a pattern that is none is said not to parse.
 #[test]
 fn a_unicode_class_is_refused_as_left_out_not_as_unparsed() {
-    let why = |pattern: &str| Regex::new(pattern).err();
+    let why = |pattern: &str| Regex::new(pattern).err().unwrap();
     for pattern in [r"\pL+x", r"\PL", r"\p{Greek}", r"[\p{Lu}a]", r"\p{Nope}"] {
-        let left_out = format!("regular expression {pattern:?}: Unicode classes are not built in");
-        assert_eq!(why(pattern), Some(left_out));
+        let left_out = RegexError::NotRun {
+            pattern: pattern.into(),
+            why: "Unicode classes are not built in".into(),
+        };
+        assert_eq!(why(pattern), left_out);
+        let said = format!("regular expression {pattern:?}: Unicode classes are not built in");
+        assert_eq!(left_out.to_string(), said);
     }
-    let unparsed = r#"regular expression "a(": error parsing pattern"#;
-    assert_eq!(why("a("), Some(unparsed.to_string()));
+    let unparsed = RegexError::NotARegex {
+        pattern: "a(".into(),
+    };
+    assert_eq!(why("a("), unparsed);
+    let said = r#"regular expression "a(": error parsing pattern"#;
+    assert_eq!(unparsed.to_string(), said);
+}
+
+/// Each way a pattern or rewrite is not run has its own error, worded as before; a task that
+/// meets one fails as a bug, since its planner refuses by the same errors.
+#[test]
+fn each_refusal_is_its_own_error_and_a_bug_in_a_task() {
+    let why = |pattern: &str, rewrite: &str| Replace::new(pattern, rewrite).err().unwrap();
+    let cases = [
+        (
+            why(&"(a)".repeat(MAX_GROUPS), ""),
+            RegexError::TooManyGroups,
+            "REGEXP_REPLACE pattern with more than 9 groups",
+        ),
+        (
+            why("(a)", r"\2"),
+            RegexError::NoSuchGroup { group: 2, last: 1 },
+            "REGEXP_REPLACE rewrite names group 2 of a pattern with 1",
+        ),
+        (
+            why("a", r"\x"),
+            RegexError::StrayBackslash,
+            "a backslash in a REGEXP_REPLACE rewrite comes before a digit or a backslash",
+        ),
+        (
+            why("a(", ""),
+            RegexError::NotARegex {
+                pattern: "a(".into(),
+            },
+            r#"regular expression "a(": error parsing pattern"#,
+        ),
+    ];
+    for (found, error, said) in cases {
+        assert_eq!(found, error);
+        let failed = WcolError::from(found);
+        assert_eq!((failed.class(), failed.as_str()), (ErrorClass::Bug, said));
+    }
+    assert!(matches!(why(".{100}", ""), RegexError::NotRun { .. }));
 }
 
 /// `\d`, `\w` and `\s` are ASCII's, as RE2 reads them, alone, negated and in a bracketed class;

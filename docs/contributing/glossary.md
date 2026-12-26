@@ -48,7 +48,7 @@ WCOL's own words, each with where the code defines it. Where a word has a type, 
 
 **Unit.** A piece of a file that a scan reads as one: a row group, or a run of them. The planner deals units to scans.
 
-**Claim.** A scan's request for its next unit at run time. A scan that runs out takes a unit planned for another scan of the same file, and no unit goes to two scans. `src/runtime/coordinator/unit-claims.ts`, and natively `rust/wcol/src/run_native/claims.rs`.
+**Claim.** A scan's request for its next unit at run time. A scan that runs out takes a unit planned for another scan of the same file, and no unit goes to two scans. `src/runtime/coordinator/unit-claims.ts`, and natively `rust/wcol-host/src/run_native/claims.rs`.
 
 **Late read.** For a top-k over wide rows, the columns that are only output are read in a second pass, for the winning rows alone.
 
@@ -58,9 +58,9 @@ WCOL's own words, each with where the code defines it. Where a word has a type, 
 
 **Budget.** The memory a run may use: `--memory` on the command, or what the machine or container allows.
 
-**Floor.** What a task must have to run at all: a reducer's table at its opening size, its spill block and its read buffer, for example. The native host reserves every task's floor before any task opens. `rust/wcol/src/run_native/floors.rs`.
+**Floor.** What a task must have to run at all: a reducer's table at its opening size, its spill block and its read buffer, for example. The native host reserves every task's floor before any task opens. `rust/wcol-host/src/run_native/floors.rs`.
 
-**Grant.** Memory beyond its floor that a task asks for as it grows. The pool grants it from what the floors left, or refuses, and a refused task spills or does without. Floors plus grants never exceed the budget. `rust/wcol/src/run_native/memory.rs`.
+**Grant.** Memory beyond its floor that a task asks for as it grows. The pool grants it from what the floors left, or refuses, and a refused task spills or does without. Floors plus grants never exceed the budget. `rust/wcol-host/src/run_native/memory.rs`.
 
 **Spill.** Writing groups or rows that do not fit in memory to storage (local temporary files natively, R2 on Cloudflare) and reading them back later. A spilled piece is a **run**.
 

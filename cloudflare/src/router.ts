@@ -1,4 +1,4 @@
-import { messageOf } from "../../src/runtime/error-class.ts";
+import { badRequest, errorJson, failureOf } from "./http.ts";
 
 type Handler = (request: Request, url: URL) => Response | Promise<Response>;
 
@@ -20,14 +20,13 @@ export function createRouter() {
       const handler = routes.get(`${request.method} ${url.pathname}`);
 
       if (!handler) {
-        return Response.json({ error: "not found" }, { status: 404 });
+        return badRequest("not found", 404);
       }
 
       try {
         return await handler(request, url);
       } catch (error) {
-        const message = messageOf(error);
-        return Response.json({ error: message.slice(0, 500) }, { status: 500 });
+        return errorJson(failureOf(error));
       }
     },
   };

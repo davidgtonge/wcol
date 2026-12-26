@@ -226,7 +226,7 @@ Name the jobs. Without `jobIds`, this stops every job that has files in the buck
 
 ## Errors
 
-An error is a JSON object with an `error` in words. Most have an `errorClass` too:
+An error is a JSON object with an `error` in words and an `errorClass`:
 
 | `errorClass` | Meaning |
 |---|---|
@@ -235,16 +235,19 @@ An error is a JSON object with an `error` in words. Most have an `errorClass` to
 | `retryable` | Something in Cloudflare failed. Sending the job again may work |
 | `bug` | A mistake in WCOL. Please [report it](https://github.com/davidgtonge/wcol/issues) |
 
+The status follows the class, whether the job failed before it started or after. An error from a job that started has its `jobId` too. Five statuses say more than the class: `401`, `403`, `404` and `409` are `bad_input`, and `413` is `refused`.
+
 | Status | When |
 |---|---|
-| `400` | The request, the query or a source is not right (`bad_input`). No job was started |
+| `400` | The request, the query or a source is not right (`bad_input`) |
 | `401` | The token is missing or wrong, or you have not [set one](deploy.md#4-set-a-token) |
+| `403` | `/admin/shutdown` without its secret |
 | `404` | There is no such job |
 | `409` | The `jobId` or `idempotencyKey` was used before with another request, or a model of that name exists |
 | `413` | The request is larger than 256 KiB |
-| `422` | WCOL does not run this query, or the data is outside its limits (`refused`). No job was started |
-| `500` | The job started, and failed before it could answer. A setting that WCOL cannot read, or a mistake of WCOL's while it planned the job (`bug`), does this too |
-| `503` | Something in Cloudflare failed while the job was planned (`retryable`). No job was started: send it again |
+| `422` | WCOL does not run this query, or the data is outside its limits (`refused`) |
+| `500` | A mistake of WCOL's (`bug`), or a setting that it cannot read |
+| `503` | Something in Cloudflare failed (`retryable`): send the job again |
 
 A query that WCOL does not run:
 

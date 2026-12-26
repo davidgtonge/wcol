@@ -71,13 +71,6 @@ export type {
   RunTaskParams,
 } from "./types.ts";
 
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
-}
-
 /**
  * A node runs one execution at a time; a claim on a busy node waits this long for it to
  * finish (two tasks of one attempt planned on the same slot) before failing. Also bounds
@@ -591,9 +584,5 @@ export class WcolNode extends DurableObject {
     await this.nodeState.storage.deleteAll();
     this.execution = null;
     return { ok: true, tablesBefore };
-  }
-
-  async fetch(_request: Request): Promise<Response> {
-    return json({ error: "not found" }, 404);
   }
 }

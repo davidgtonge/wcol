@@ -1,7 +1,9 @@
+import { classOf } from "../../src/runtime/error-class.ts";
 import { concatBytes } from "../../src/runtime/host/bytes.ts";
 import { parseShutdownRequest, shutdownAuthorized, shutdownJobs } from "./admin-shutdown.ts";
 import { WcolCoordinator, type ShardCoordinatorEnv } from "./coordinator/coordinator.ts";
 import { sameSecret } from "./digest.ts";
+import { badRequest, errorJson, json, parseJsonObject } from "./http.ts";
 import { JOB_ID, jobIdFor } from "./job-id.ts";
 import { doLocation } from "./node/session.ts";
 import consoleHtml from "../dist/console.html";
@@ -48,16 +50,9 @@ async function apiAuthorized(env: CoordinatorEnv, request: Request): Promise<boo
   return sameSecret(sent, env.WCOL_API_TOKEN);
 }
 
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
-}
-
 /** A JSON object body, or the response that refuses it (too large, not JSON, not an object). */
 async function objectBody(request: Request): Promise<{ kind: "ok"; value: Record<string, unknown> } | { kind: "refused"; response: Response }> {
-  const tooLarge = { kind: "refused" as const, response: json({ error: `body exceeds ${MAX_BODY_BYTES} bytes` }, 413) };
+  const tooLarge = { kind: "refused" as const, response: errorJson({ error: `body exceeds ${MAX_BODY_BYTES} bytes`, errorClass: "refused" }, 413) };
   if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY_BYTES) return tooLarge;
   const parts: Uint8Array[] = [];
   let size = 0;
@@ -72,16 +67,8 @@ async function objectBody(request: Request): Promise<{ kind: "ok"; value: Record
     }
     parts.push(read.value);
   }
-  let value: unknown;
-  try {
-    value = JSON.parse(new TextDecoder().decode(concatBytes(parts)));
-  } catch {
-    return { kind: "refused", response: json({ error: "body is not valid JSON" }, 400) };
-  }
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return { kind: "refused", response: json({ error: "body must be a JSON object" }, 400) };
-  }
-  return { kind: "ok", value: value as Record<string, unknown> };
+  const parsed = parseJsonObject(new TextDecoder().decode(concatBytes(parts)));
+  return parsed.kind === "ok" ? parsed : { kind: "refused", response: badRequest(parsed.error) };
 }
 
 function consolePage(): Response {
@@ -103,7 +90,7 @@ async function submitJob(env: CoordinatorEnv, request: Request): Promise<Respons
   const payload = body.value;
   const requested = payload.jobId;
   if (requested !== undefined && !(typeof requested === "string" && JOB_ID.test(requested))) {
-    return json({ error: "jobId must match [A-Za-z0-9_-]{1,64}" }, 400);
+    return badRequest("jobId must match [A-Za-z0-9_-]{1,64}");
   }
   const idempotencyKey = typeof payload.idempotencyKey === "string" ? payload.idempotencyKey : undefined;
   const jobId = typeof requested === "string" ? requested : await jobIdFor(idempotencyKey);
@@ -121,11 +108,11 @@ async function route(request: Request, env: CoordinatorEnv, url: URL): Promise<R
   const recording = /^\/recordings\/([^/]+)\.json$/.exec(url.pathname)?.[1];
   if (recording !== undefined && request.method === "GET") {
     const text = Object.hasOwn(__RECORDINGS__, recording) ? __RECORDINGS__[recording] : undefined;
-    if (text === undefined) return json({ error: "not found" }, 404);
+    if (text === undefined) return badRequest("not found", 404);
     return new Response(text, { headers: { "content-type": "application/json", "cache-control": "public, max-age=300" } });
   }
   if (url.pathname.startsWith("/jobs") && !(await apiAuthorized(env, request))) {
-    return json({ error: "unauthorized: send Authorization: Bearer <WCOL_API_TOKEN>" }, 401);
+    return badRequest("unauthorized: send Authorization: Bearer <WCOL_API_TOKEN>", 401);
   }
   if (url.pathname === "/jobs" && request.method === "POST") return submitJob(env, request);
   const live = /^\/jobs\/([^/]+)\/live$/.exec(url.pathname)?.[1];
@@ -135,7 +122,7 @@ async function route(request: Request, env: CoordinatorEnv, url: URL): Promise<R
   }
   if (url.pathname.startsWith("/jobs/") && request.method === "GET") {
     const jobId = url.pathname.slice("/jobs/".length);
-    if (!jobId || jobId.includes("/")) return json({ error: "not found" }, 404);
+    if (!jobId || jobId.includes("/")) return badRequest("not found", 404);
     return coordinatorFor(env, jobId).fetch(`http://do/jobs?jobId=${encodeURIComponent(jobId)}`);
   }
   if (url.pathname === "/version" && request.method === "GET") {
@@ -143,14 +130,14 @@ async function route(request: Request, env: CoordinatorEnv, url: URL): Promise<R
     return json({ deployId: env.WCOL_DEPLOY_ID ?? null });
   }
   if (url.pathname === "/admin/shutdown" && request.method === "POST") {
-    if (!(await shutdownAuthorized(env, request))) return json({ error: "forbidden" }, 403);
+    if (!(await shutdownAuthorized(env, request))) return badRequest("forbidden", 403);
     const body = await objectBody(request);
     if (body.kind === "refused") return body.response;
     const parsed = parseShutdownRequest(body.value);
-    if ("error" in parsed) return json(parsed, 400);
+    if ("error" in parsed) return badRequest(parsed.error);
     return json(await shutdownJobs(env, parsed));
   }
-  return json({ error: "not found" }, 404);
+  return badRequest("not found", 404);
 }
 
 /** The front Worker: the console, the job API, and an authorised shutdown. */
@@ -165,7 +152,7 @@ export default {
       const jobId = /^\/jobs\/([^/]+)/.exec(url.pathname)?.[1];
       const message = err instanceof Error ? (err.stack ?? err.message) : String(err);
       console.error(JSON.stringify({ event: "worker_error", incident, jobId, method: request.method, path: url.pathname, message }));
-      return json({ error: "internal error", incident, ...(jobId ? { jobId } : {}) }, 500);
+      return errorJson({ error: "internal error", errorClass: classOf(err), incident, ...(jobId ? { jobId } : {}) });
     }
   },
 };

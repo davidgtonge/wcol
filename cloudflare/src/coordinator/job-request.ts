@@ -8,6 +8,7 @@ import { CONTAINER_INSTANCES, type ContainerInstance } from "../node/containers.
 import type { JobSource } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import { containerPlanKnobs, parseReducerRequest, type ReducerRequest } from "./reducer-choice.ts";
 import type { GraphJobEnv } from "./record.ts";
+import { parseJsonObject } from "../http.ts";
 import { wholeSetting } from "./settings.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 
@@ -63,14 +64,9 @@ export function jobLimits(
 }
 
 export function parseJobRequest(body: string, limits: JobLimits): ParsedJobRequest {
-  let value: unknown;
-  try {
-    value = JSON.parse(body);
-  } catch {
-    return { kind: "invalid", error: "body is not valid JSON" };
-  }
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return { kind: "invalid", error: "body must be a JSON object" };
-  const fields = value as Record<string, unknown>;
+  const parsed = parseJsonObject(body);
+  if (parsed.kind === "invalid") return parsed;
+  const fields = parsed.value;
   if (typeof fields.jobId !== "string" || fields.jobId.length === 0) return { kind: "invalid", error: "jobId required" };
   const most = {
     maxNodes: Number.MAX_SAFE_INTEGER,

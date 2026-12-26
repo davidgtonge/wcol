@@ -117,6 +117,7 @@ export const STALL_MS = 90_000;
 export const JSON_MAX_BYTES = 1_048_576;
 
 const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+const isString = (value: unknown): value is string => typeof value === "string";
 const isCount = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0;
 const isTime = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 const unsetOr = (is: (value: unknown) => boolean, value: unknown): boolean => value === undefined || is(value);
@@ -150,7 +151,7 @@ function hasJobResult(row: Readonly<Record<string, unknown>>): boolean {
     case "json":
       return isText(row.resultKey);
     case "parquet": {
-      const published = row.manifestKey === undefined ? isCount(row.outputRows) && unsetOr(isText, row.snapshotId) : isText(row.manifestKey);
+      const published = row.manifestKey === undefined ? isCount(row.outputRows) && unsetOr(isString, row.snapshotId) : isText(row.manifestKey);
       return published && isCount(row.outputObjects) && isCount(row.outputBytes);
     }
     case "model":
@@ -164,9 +165,10 @@ function hasJobState(row: Readonly<Record<string, unknown>>): boolean {
   switch (row.state) {
     case "accepted":
     case "running":
-      return isKind(row.kind) && unsetOr(isCount, row.publishing) && unsetOr(isText, row.error) && unsetOr(isErrorClass, row.errorClass);
+      // Any string: a failure's message may be empty, and the retry it waits for must still read it.
+      return isKind(row.kind) && unsetOr(isCount, row.publishing) && unsetOr(isString, row.error) && unsetOr(isErrorClass, row.errorClass);
     case "failed":
-      return isKind(row.kind) && unsetOr(isCount, row.publishing) && typeof row.error === "string" && isErrorClass(row.errorClass);
+      return isKind(row.kind) && unsetOr(isCount, row.publishing) && isString(row.error) && isErrorClass(row.errorClass);
     case "completed":
       return hasJobResult(row);
     default:

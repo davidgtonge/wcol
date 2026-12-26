@@ -416,6 +416,11 @@ export class WcolNode extends DurableObject {
     try {
       prepareNodeSession(this.sessionLease, this.nodeEnv, params);
       await this.arm(execution);
+      // An abort or the lease alarm may have released the node meanwhile: a session made now
+      // would be on a holder that nothing releases.
+      if (!this.owns(execution.id)) {
+        throw new WcolError("retryable", `attempt ${params.executionAttempt} of ${params.jobId} was released on this node before its task was prepared`);
+      }
       const handle = await prepareReducerOnNode({
         env: this.nodeEnv,
         wasm: this.wasm,

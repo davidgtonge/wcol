@@ -52,16 +52,25 @@ describe("a scan's receipt", () => {
     assert.equal(thrownBy(() => readScanReceipt(body({ ...whole, admits: [{ partition: 0 }] }))).errorClass, "bug");
   });
 
-  it("is a bug when it is not a JSON object", () => {
+  it("may come whole to another attempt when it is no JSON at all: empty, or cut short", () => {
     for (const [text, message] of [
-      ["", "scan receipt: body is not valid JSON"],
-      ['{"openedPartitions":[', "scan receipt: body is not valid JSON"],
-      ["[]", "scan receipt: body must be a JSON object"],
+      ["", "scan receipt did not arrive whole: 0 bytes that are not JSON"],
+      ['{"openedPartitions":[', "scan receipt did not arrive whole: 21 bytes that are not JSON"],
     ] as const) {
       const failed = thrownBy(() => readScanReceipt(body(text)));
-      assert.equal(failed.errorClass, "bug");
+      assert.equal(failed.errorClass, "retryable");
       assert.equal(failed.message, message);
     }
+    assert.equal(thrownBy(() => readUploadReceipt(body(""))).errorClass, "retryable");
+  });
+
+  it("is a bug when it is JSON but no object", () => {
+    for (const text of ["[]", "null", "7"]) {
+      const failed = thrownBy(() => readScanReceipt(body(text)));
+      assert.equal(failed.errorClass, "bug");
+      assert.equal(failed.message, "scan receipt is not a JSON object");
+    }
+    assert.equal(thrownBy(() => readUploadReceipt(body("[]"))).errorClass, "bug");
   });
 });
 

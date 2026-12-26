@@ -31,7 +31,7 @@ import {
 import { withIcebergFiles } from "./iceberg.ts";
 import { planAppend, sinkTarget } from "./iceberg-append.ts";
 import { finishPublication, publicationOf } from "./publish.ts";
-import { type Committed, finishPrepared, readResult, SUPERSEDED } from "./finish.ts";
+import { type Committed, finishPrepared, readResult, resultFields, SUPERSEDED } from "./finish.ts";
 import { recordFailure, updateAttempt } from "./ledger.ts";
 import { startRenewal } from "./renewal.ts";
 import { type GraphRun, runPrepared } from "./run.ts";
@@ -241,30 +241,32 @@ async function recoveryFailed(ctx: GraphJobContext, jobId: string, attempt: numb
 
 // --- submission --------------------------------------------------------------------------------
 
-/** The latest attempt's `timing.json`: schedule counters and per-stage summary. */
+/**
+ * What a job's status reports of `timing.json`: schedule counters and a per-stage summary, of
+ * the attempt that wrote the file last. Each attempt writes it after it ends, so `timingAttempt`
+ * is an earlier attempt than the job's until that one's lands: a failed one's, after a retry.
+ */
 type AttemptTiming = {
+  timingAttempt: number;
   schedule?: { openedEdges?: number };
   stages?: StageSummary[];
   usage?: AttemptUsage;
 };
 
-async function readAttemptTiming(ctx: GraphJobContext, jobId: string): Promise<AttemptTiming> {
-  if (!ctx.env.OUTPUT) return {};
-  const object = await ctx.env.OUTPUT.get(`_jobs/${jobId}/timing.json`);
-  if (!object || object.body === null) return {};
+async function readAttemptTiming(ctx: GraphJobContext, jobId: string): Promise<AttemptTiming | undefined> {
+  const object = await ctx.env.OUTPUT?.get(`_jobs/${jobId}/timing.json`);
+  if (!object || object.body === null) return undefined;
   try {
-    const timing = JSON.parse(await object.text()) as AttemptTiming;
+    const { attempt, schedule, stages, usage } = JSON.parse(await object.text()) as Omit<AttemptTiming, "timingAttempt"> & { attempt?: unknown };
+    if (typeof attempt !== "number") return undefined;
     return {
-      ...(timing.schedule
-        ? {
-            schedule: { openedEdges: timing.schedule.openedEdges },
-          }
-        : {}),
-      ...(timing.stages ? { stages: timing.stages } : {}),
-      ...(timing.usage ? { usage: timing.usage } : {}),
+      timingAttempt: attempt,
+      ...(schedule ? { schedule: { openedEdges: schedule.openedEdges } } : {}),
+      ...(stages ? { stages } : {}),
+      ...(usage ? { usage } : {}),
     };
   } catch {
-    return {};
+    return undefined;
   }
 }
 
@@ -627,14 +629,13 @@ function settleBackground(jobId: string, error: unknown): void {
 export async function graphJobStatus(
   ctx: GraphJobContext,
   jobId: string,
-): Promise<GraphJobRecord & AttemptTiming & { result?: unknown; idempotent?: boolean }> {
+): Promise<GraphJobRecord & Partial<AttemptTiming> & ReturnType<typeof resultFields> & { idempotent?: boolean }> {
   // The caller has seen that the job is there: a record that cannot be read is a mistake of ours, not no job.
   const record = requireJobRecord(await ctx.store.get(jobKey(jobId)));
   const alarmAt = await ctx.getAlarm();
   if (shouldArmAlarm(record, alarmAt, Date.now())) await arm(ctx);
   const timing = await readAttemptTiming(ctx, jobId);
-  const result = await readResult(ctx, record);
-  return { ...record, ...(result === undefined ? {} : { result }), ...timing };
+  return { ...record, ...resultFields(await readResult(ctx, record)), ...timing };
 }
 
 export async function isGraphJob(ctx: GraphJobContext, jobId: string): Promise<boolean> {

@@ -22,7 +22,8 @@ import { finishPrepared } from "../cloudflare/src/coordinator/finish.ts";
 import type { Prepared } from "../cloudflare/src/coordinator/plan.ts";
 import { jobSettings } from "../cloudflare/src/coordinator/settings.ts";
 import { rememberSlots } from "../cloudflare/src/coordinator/slots.ts";
-import { inlineDelivery, recoverGraphJob } from "../cloudflare/src/coordinator/submit.ts";
+import { graphJobStatus, inlineDelivery, recoverGraphJob } from "../cloudflare/src/coordinator/submit.ts";
+import { timedRecord } from "../scripts/harness.ts";
 import { planJob, readParquetFooter } from "../src/runtime/coordinator/plan-dispatch.ts";
 import { sinkTaskIds } from "../src/runtime/coordinator/job-replay.ts";
 import { instantiateCoordinatorWasm } from "../src/runtime/host/wasm-node.ts";
@@ -450,6 +451,27 @@ describe("a stall watch", () => {
       watch.stop();
     }
     assert.equal(ctx.liveness.size, 0);
+  });
+});
+
+describe("a job's status", () => {
+  it("says which attempt its timing is of, as a failed attempt's may be all that was written", async () => {
+    const { ctx, objects } = coordinator(record({ executionAttempt: 2, failedAttempts: 1 }));
+    assert.equal((await graphJobStatus(ctx, "job")).timingAttempt, undefined);
+    const stages = [{ stage: "scan", count: 1, failed: 1, fromMs: 0, toMs: 5, totalMs: 5, maxMs: 5 }];
+    objects.set("_jobs/job/timing.json", JSON.stringify({ attempt: 1, outcome: "failed", stages }));
+    const status = await graphJobStatus(ctx, "job");
+    assert.deepEqual([status.executionAttempt, status.timingAttempt, status.stages], [2, 1, stages]);
+  });
+
+  it("is read by the runners with the timing of the attempt it ended on", async () => {
+    const answers = [
+      { state: "completed", executionAttempt: 2 },
+      { state: "completed", executionAttempt: 2, timingAttempt: 1, stages: [] },
+      { state: "completed", executionAttempt: 2, timingAttempt: 2, stages: [] },
+    ];
+    const read = await timedRecord(async () => answers.shift() ?? {}, "job", 1);
+    assert.equal(read.timingAttempt, 2);
   });
 });
 

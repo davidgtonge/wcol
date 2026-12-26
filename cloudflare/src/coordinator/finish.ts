@@ -72,12 +72,31 @@ function storeInBackground(ctx: GraphJobContext, key: string, stored: Promise<un
   ctx.waitUntil(storing);
 }
 
-/** A completed job's JSON answer from R2; `undefined` when it has none there, or no longer. */
-export async function readResult(ctx: GraphJobContext, record: GraphJobRecord): Promise<unknown> {
-  if (record.state !== "completed" || record.kind !== "json" || !ctx.env.OUTPUT) return undefined;
+/**
+ * What a job's status says of its rows. `none`: it is not a completed JSON job. `kept`: its
+ * answer, from R2. `not_kept`: it completed and R2 does not hold its answer. The request that
+ * ran it answered the rows itself and the write behind it failed (`storeInBackground`), or the
+ * bucket has dropped the object since. The job stays completed: only a new job has the rows.
+ */
+export type StoredResult = { kind: "none" } | { kind: "kept"; result: unknown } | { kind: "not_kept" };
+
+export async function readResult(ctx: GraphJobContext, record: GraphJobRecord): Promise<StoredResult> {
+  if (record.state !== "completed" || record.kind !== "json") return { kind: "none" };
   await ctx.storing.get(record.resultKey);
-  const body = await ctx.env.OUTPUT.get(record.resultKey);
-  return body && body.body !== null ? JSON.parse(await body.text()) : undefined;
+  const body = await outputBucket(ctx.env).get(record.resultKey);
+  return body && body.body !== null ? { kind: "kept", result: JSON.parse(await body.text()) } : { kind: "not_kept" };
+}
+
+/** A status's fields for `stored`: the rows under `result`, or that they were not kept. Pure. */
+export function resultFields(stored: StoredResult): { result?: unknown; resultKept?: false } {
+  switch (stored.kind) {
+    case "none":
+      return {};
+    case "kept":
+      return { result: stored.result };
+    case "not_kept":
+      return { resultKept: false };
+  }
 }
 
 export async function finishPrepared(

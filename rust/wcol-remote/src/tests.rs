@@ -529,23 +529,35 @@ fn a_file_that_changes_is_never_read_as_two_versions() {
     assert!(why.contains("neither an ETag"), "{why}");
 }
 
-#[test]
-fn an_answer_that_is_not_the_part_asked_for_is_refused() {
-    // The body never comes: to read any of it would time out.
-    let whole = at(|_| Reply {
+/// A whole file in place of a part. Its body never comes: to read any of it would time out.
+fn whole_file() -> Reply {
+    Reply {
         length: Some(1 << 40),
         ..Reply::status(200)
-    });
-    let web = web();
-    let (class, why) = failure(web.last(&whole, 2));
+    }
+}
+
+#[test]
+fn a_part_is_asked_for_again_when_the_whole_file_comes() {
+    let (web, address) = (web(), at(at_first(2, |_, _| whole_file())));
+    assert_eq!(web.last(&address, 2).unwrap().1, FILE[FILE.len() - 2..]);
+    assert_eq!(web.usage().requests, 3);
+
+    let (class, why) = failure(web.last(&at(|_| whole_file()), 2));
     assert_eq!(class, ErrorClass::Refused);
     assert!(why.contains("sends the whole file"), "{why}");
-    let once = Usage {
-        requests: 1,
+    // Of the whole files, none was read.
+    let usage = Usage {
+        requests: 3 + u64::from(QUICK.attempts),
+        bytes: 2,
         ..Usage::default()
     };
-    assert_eq!(web.usage(), once);
+    assert_eq!(web.usage(), usage);
+}
 
+#[test]
+fn an_answer_that_is_not_the_part_asked_for_is_refused() {
+    let web = web();
     for (range, says) in [
         ("bytes 0-1/20", "other bytes than those it is asked for"),
         ("bytes 18-19/*", "without saying how large"),

@@ -26,8 +26,8 @@ mod jobs;
 use duckdb::duckdb_answers;
 use jobs::{fixture_path, json_body, native_answer, plan, same_answer};
 use serde_json::{json, Value};
-use wcol::run_native::{run_native, Order, Source};
 use wcol_data::error::ErrorClass;
+use wcol_host::run_native::{run_native, Order, Source};
 use wcol_plan::plan::job_plan::JobPlan;
 
 /// Written by DuckDB 1.3.2, 12 rows in one row group:

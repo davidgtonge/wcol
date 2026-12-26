@@ -4,6 +4,12 @@
 
 #![deny(unused, dead_code)]
 #![forbid(unsafe_code)]
+// Until the workspace's lint table asks for these of every crate.
+#![warn(
+    clippy::unwrap_used,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason
+)]
 
 pub mod batch;
 pub mod catalog;

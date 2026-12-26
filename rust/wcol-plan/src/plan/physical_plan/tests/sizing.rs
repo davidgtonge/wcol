@@ -309,5 +309,11 @@ fn a_bad_setting_is_a_bug_that_names_it() {
     let past =
         "planner config: hash_aggregate.max_reducers exceeds the per-node input stream limit";
     assert_eq!(said(&config), past);
+    let config = PhysicalPlannerConfig {
+        max_nodes: MAX_STREAM_INPUT_PORTS as u32 + 1,
+        ..PhysicalPlannerConfig::default()
+    };
+    let past = "planner config: max_nodes exceeds per-node input stream limit";
+    assert_eq!(said(&config), past);
     assert_eq!(PhysicalPlannerConfig::default().validate(), Ok(()));
 }

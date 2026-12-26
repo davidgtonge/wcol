@@ -15,7 +15,7 @@ use std::time::Duration;
 use jobs::{hits_subset_path, BATCH_ROWS};
 use serde_json::Value;
 use wcol::native_job::{footer, json_job, plan, run_job, NativeTable};
-use wcol::run_native::{check_budget, Executor, Order, Source, Threads};
+use wcol_host::run_native::{check_budget, Executor, Order, Source, Threads};
 use wcol_parquet::Plan;
 use wcol_plan::plan::job::PlannerHints;
 use wcol_plan::plan::job_plan::{JobPlan, PlanRequest};

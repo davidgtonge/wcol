@@ -201,17 +201,17 @@ pub fn reset_peak() {
 }
 
 /// What the calling thread has allocated less what it has freed, since it started.
-pub fn thread_bytes() -> isize {
+pub(crate) fn thread_bytes() -> isize {
     tracking::thread_bytes()
 }
 
 /// Start the calling thread's peak at what it holds now ([`thread_bytes`]), and return that.
-pub fn thread_mark() -> isize {
+pub(crate) fn thread_mark() -> isize {
     tracking::thread_mark()
 }
 
 /// The most the calling thread held since its last [`thread_mark`].
-pub fn thread_peak() -> isize {
+pub(crate) fn thread_peak() -> isize {
     tracking::thread_peak()
 }
 
@@ -234,22 +234,24 @@ pub fn snapshot() -> MemorySnapshot {
     }
 }
 
-/// Give up transparent huge pages under a small budget, so that the budget bounds what the OS
-/// charges the process (`docs/native-host.md` section 6). Called once a binary has read its
-/// arguments, before it starts a thread; processes it starts keep the setting.
+/// Give up transparent huge pages where they cost more than they give: under a small budget,
+/// and on a machine that cannot supply them. Called once a binary has read its arguments,
+/// before it starts a thread; processes it starts keep the setting.
 ///
 /// On Linux mimalloc's arenas take huge pages (under THP `always`, or `madvise`, which it asks
 /// for): a span touched anywhere in a 2 MiB page faults in all of it, and memory freed inside
-/// one stays resident until the kernel splits it. No reservation counts those bytes. On full
-/// hits with four workers they were 100 to 200 MiB past the live heap, and under a cgroup's
-/// 256 MiB limit at a 192 MiB budget the cgroup stopped fifteen queries. Without huge pages a
-/// query's anonymous memory stays within 25 MiB of what the host reserved. They are worth 3 to
-/// 8% on the hash-heavy queries, though, so with no budget or one of [`HUGE_PAGES_FROM`] or
-/// more, of which those bytes are a twentieth at most, the process keeps them.
+/// one stays resident until the kernel splits it. No reservation counts those bytes
+/// (`docs/native-host.md` section 6). On full hits with four workers they were 100 to 200 MiB
+/// past the live heap, and under a cgroup's 256 MiB limit at a 192 MiB budget the cgroup
+/// stopped fifteen queries. Without huge pages a query's anonymous memory stays within 25 MiB
+/// of what the host reserved. They are worth 3 to 8% on the hash-heavy queries, though, so
+/// with no budget or one of [`HUGE_PAGES_FROM`] or more, of which those bytes are a twentieth
+/// at most, the process keeps them, unless its faults would stall for them
+/// (`scans_in_vain`).
 #[cfg(feature = "native")]
-pub fn fit_pages_to_budget(budget: Option<u64>) {
+pub fn fit_pages(budget: Option<u64>) {
     #[cfg(target_os = "linux")]
-    if budget.is_some_and(|budget| budget < HUGE_PAGES_FROM) {
+    if budget.is_some_and(|budget| budget < HUGE_PAGES_FROM) || huge_pages_stall() {
         // SAFETY: `PR_SET_THP_DISABLE` only sets a flag on this process's memory.
         unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
     }
@@ -257,8 +259,42 @@ pub fn fit_pages_to_budget(budget: Option<u64>) {
     let _ = budget; // Only Linux has transparent huge pages.
 }
 
+/// Whether the kernel's counts say that stopping to make huge pages is wasted on this machine.
+/// A machine that does not publish them keeps its huge pages.
+#[cfg(all(feature = "native", target_os = "linux"))]
+fn huge_pages_stall() -> bool {
+    std::fs::read_to_string("/proc/vmstat").is_ok_and(|counts| scans_in_vain(&counts))
+}
+
+/// Whether, by `/proc/vmstat`'s counts since boot, this machine's faults have scanned more than
+/// [`SCANNED_A_HUGE_PAGE`] pages for each huge page they made, counting 128 made at least, so
+/// that a machine's first tries do not decide.
+///
+/// A fault in memory that asked for huge pages takes a free one, and with none free stops to
+/// make one: the kernel scans for pages to move aside (compaction). How often that fails says
+/// little. On a fresh machine full of file cache eight to twenty-five tries fail for each that
+/// succeeds, each after a few hundred pages, and the fault gets its huge page all the same
+/// once the kernel has dropped cache: CI's runners scanned 10 thousand pages a huge page made
+/// at most, and without huge pages their largest group-bys were 15 to 40% slower. Where memory
+/// is fragmented a try scans tens of thousands of pages and still fails. The bench box, 56
+/// days up, had scanned 1.27 million a huge page made: Q18 on twelve threads spent 43 s of CPU
+/// in the kernel against 24 s in the engine, and 7 s without huge pages.
+#[cfg(all(feature = "native", any(test, target_os = "linux")))]
+fn scans_in_vain(vmstat: &str) -> bool {
+    let count = |name: &str| {
+        let value = |line: &str| line.strip_prefix(name)?.strip_prefix(' ')?.parse().ok();
+        vmstat.lines().find_map(value).unwrap_or(0_u64)
+    };
+    let scanned = count("compact_migrate_scanned") + count("compact_free_scanned");
+    // The totals count the kernel's background compaction too, which no fault waits for.
+    let in_background =
+        count("compact_daemon_migrate_scanned") + count("compact_daemon_free_scanned");
+    let made = count("compact_success").max(128);
+    scanned.saturating_sub(in_background) > SCANNED_A_HUGE_PAGE * made
+}
+
 /// Have mimalloc give the OS back pages as they are freed, under a small budget, for an export.
-/// Called where [`fit_pages_to_budget`] is.
+/// Called where [`fit_pages`] is.
 ///
 /// mimalloc keeps freed pages a second for its next allocations. An export frees batches and
 /// pages all the time, so however small its budget it holds 50 to 130 MB of them: converting 105
@@ -299,8 +335,14 @@ pub fn init_thread() {
 }
 
 /// The smallest budget at which the native binaries keep huge pages.
-#[cfg(feature = "native")]
-pub const HUGE_PAGES_FROM: u64 = 4 << 30;
+#[cfg(all(feature = "native", target_os = "linux"))]
+const HUGE_PAGES_FROM: u64 = 4 << 30;
+
+/// Pages a machine's faults may scan for each huge page they make, past which it is taken to
+/// stop for nothing: 512 MiB of small pages for 2 MiB. CI's runners and the bench box are each
+/// about ten times to one side of it.
+#[cfg(all(feature = "native", any(test, target_os = "linux")))]
+const SCANNED_A_HUGE_PAGE: u64 = 1 << 17;
 
 /// The smallest budget at which an export lets mimalloc keep freed pages.
 #[cfg(feature = "native")]
@@ -317,5 +359,44 @@ mod tests {
         // SAFETY: any thread may read an option.
         let delay = unsafe { libmimalloc_sys::mi_option_get(super::PURGE_DELAY) };
         assert_eq!(delay, 1000);
+    }
+
+    #[test]
+    fn huge_pages_go_only_where_faults_scan_far_more_than_they_make() {
+        // Pages scanned in all and in the background, each as (migrate, free), and huge pages
+        // made.
+        let counts = |scanned: (u64, u64), background: (u64, u64), made: u64| {
+            format!(
+                "compact_migrate_scanned {}\ncompact_free_scanned {}\ncompact_fail 9000\n\
+                 compact_success {made}\ncompact_daemon_migrate_scanned {}\n\
+                 compact_daemon_free_scanned {}\n",
+                scanned.0, scanned.1, background.0, background.1
+            )
+        };
+        let stalls =
+            |scanned, background, made| super::scans_in_vain(&counts(scanned, background, made));
+        // The bench box, 56 days up: 1.27 million pages scanned in faults a huge page made.
+        let bench_box = (622_790_366_281, 753_157_085_826);
+        assert!(stalls(
+            bench_box,
+            (479_033_826_607, 615_025_631_893),
+            221_905
+        ));
+        // A CI runner after a full bench, at 9 thousand, and early in one, when 1,164 tries
+        // had failed for 141 huge pages made.
+        assert!(!stalls(
+            (21_454_664, 43_282_802),
+            (10_944_609, 21_253_457),
+            3_554
+        ));
+        assert!(!stalls((1_321_612, 2_867_375), (1_207_328, 2_763_517), 141));
+        // A fresh machine has scanned nothing, and no fault waits for a background scan.
+        assert!(!stalls((0, 0), (0, 0), 0));
+        assert!(!stalls((1 << 40, 1 << 40), (1 << 40, 1 << 40), 0));
+        // A machine's first scans are too few to judge it by.
+        assert!(!stalls((128 << 17, 0), (0, 0), 0));
+        assert!(stalls((128 << 17, 1), (0, 0), 0));
+        // A kernel built without compaction counts nothing.
+        assert!(!super::scans_in_vain("nr_free_pages 9000\n"));
     }
 }

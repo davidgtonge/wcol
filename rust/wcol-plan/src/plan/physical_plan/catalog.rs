@@ -155,7 +155,7 @@ fn arith_range(op: ArithOp, left: IntRange, right: IntRange, width: IntWidth) ->
         ArithOp::Add => x.checked_add(y),
         ArithOp::Sub => x.checked_sub(y),
         ArithOp::Mul => x.checked_mul(y),
-        ArithOp::Div | ArithOp::Rem => None,
+        ArithOp::Div | ArithOp::Rem | ArithOp::Pow => None,
     };
     let ((a, b), (c, d)) = (left, right);
     let corners = [(a, c), (a, d), (b, c), (b, d)].map(apply);
@@ -174,12 +174,12 @@ fn cast_statistics(
     range: Option<IntRange>,
 ) -> (Option<u64>, Option<IntRange>) {
     match to {
-        CastTo::Int32 => {
+        CastTo::Int32 | CastTo::TryInt32 => {
             let fits =
                 |&(min, max): &IntRange| IntWidth::Int32.holds(min) && IntWidth::Int32.holds(max);
             (distinct, range.filter(fits))
         }
-        CastTo::Int64 => (distinct, range),
+        CastTo::Int64 | CastTo::TryInt64 => (distinct, range),
         CastTo::Float => (distinct, None),
         CastTo::Date(unit) => {
             let day = |value: i64| value.div_euclid(Ticks::Of(unit).per_day());
@@ -315,7 +315,7 @@ impl ParquetMetadataCatalog {
                 (distinct.and_then(|(l, r)| l.checked_mul(r)), range)
             }
             ColumnExpr::Cast { column: id, to } => cast_statistics(to, distinct(id), range(id)),
-            ColumnExpr::Floor { column: id } | ColumnExpr::Round { column: id, .. } => {
+            ColumnExpr::Math { column: id, .. } | ColumnExpr::Round { column: id, .. } => {
                 (distinct(id), None)
             }
             ColumnExpr::Compare { .. } => (Some(2), Some((0, 1))),

@@ -226,7 +226,7 @@ impl Kind {
             }
             ColumnExpr::Arith { .. }
             | ColumnExpr::Cast { .. }
-            | ColumnExpr::Floor { .. }
+            | ColumnExpr::Math { .. }
             | ColumnExpr::Round { .. }
             | ColumnExpr::Compare { .. }
             | ColumnExpr::TruncMinute { .. }
@@ -355,7 +355,7 @@ impl Computing {
                 // Its rows, and each operand's widened, which is more than two texts' mask.
                 ColumnExpr::Arith { .. }
                 | ColumnExpr::Cast { .. }
-                | ColumnExpr::Floor { .. }
+                | ColumnExpr::Math { .. }
                 | ColumnExpr::Round { .. }
                 | ColumnExpr::Compare { .. }
                 | ColumnExpr::TruncMinute { .. }

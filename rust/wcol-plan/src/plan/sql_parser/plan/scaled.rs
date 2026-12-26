@@ -81,9 +81,14 @@ impl Columns<'_, '_> {
     /// The column of a number that arithmetic reads: an integer, a float or a DECIMAL.
     pub(super) fn operand(&mut self, expr: &Expr<'_>) -> Result<u32, PlanError> {
         let id = self.resolve(expr)?;
+        self.as_operand(id)
+    }
+
+    /// Column `id`, if it is a number arithmetic reads or a DECIMAL held by its digits.
+    pub(super) fn as_operand(&self, id: u32) -> Result<u32, PlanError> {
         match (self.kind(id), self.scale(id)) {
             (Some(ColumnKind::Number), Some(_)) => Ok(id),
-            _ => self.number(expr),
+            _ => self.as_number(id),
         }
     }
 

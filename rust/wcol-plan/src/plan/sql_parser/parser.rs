@@ -1,6 +1,7 @@
 //! Recursive-descent parser from tokens to the syntax tree.
 
 mod expr;
+mod group_all;
 mod predicate;
 mod query;
 

@@ -43,8 +43,8 @@ use wcol_parquet::codec::Codec;
 const KNOWN_GAPS: &[(&str, &[&str])] = &[
     ("a table named in another case", &["X02"]),
     (
-        "text functions: regexp_extract, split_part, and regexp_replace with flags",
-        &["E14", "E17", "E18"],
+        "text functions: regexp_extract, and regexp_replace with flags",
+        &["E14", "E17"],
     ),
     (
         "date and time functions and literals",
@@ -75,7 +75,7 @@ const KNOWN_GAPS: &[(&str, &[&str])] = &[
         "a NULL selected, or a constant without FROM",
         &["T12", "S19", "S255", "J30"],
     ),
-    ("GROUP BY ALL, and ROLLUP of a BOOLEAN", &["G06", "G49"]),
+    ("ROLLUP of a BOOLEAN", &["G49"]),
     ("DISTINCT ON", &["G26"]),
     (
         "a FULL JOIN's USING column named alone, or in a *",

@@ -11,7 +11,7 @@ import type { PageMessage, QueryAnswer, QueryMessage, WorkerMessage } from "./pr
 import { browserProfile, defaultThreads } from "./profile.ts";
 import { runBrowserQuery, type QueryWasm } from "./query.ts";
 import { blobSource, footerCache, FOOTER_CACHE_BYTES, urlSource } from "./source.ts";
-import { deleteLeftSpill, openSpillFile } from "./spill.ts";
+import { deleteLeftSpill, hasPrivateStorage, openSpillFile } from "./spill.ts";
 import { runThread } from "./thread.ts";
 import { canRunThreads, startThreads, type OpenThread } from "./threads.ts";
 import { messageYield } from "./yield.ts";
@@ -86,7 +86,7 @@ async function answer(message: QueryMessage): Promise<QueryAnswer> {
     });
   const request = { sql: message.sql, table: message.table, location };
   const start = () => startThreads(count, module, openThread, message.source.kind === "file" ? message.source.file : undefined);
-  const { text, stats } = await runBrowserQuery({ wasm, limits, request, source, footer: footers, yieldNow, openSpill: openSpillFile, confirmDownload, threads: { count, start } });
+  const { text, stats } = await runBrowserQuery({ wasm, limits, request, source, footer: footers, yieldNow, openSpill: (await hasPrivateStorage()) ? openSpillFile : null, confirmDownload, threads: { count, start } });
   const parsed = JSON.parse(text) as { columns: string[]; rows: unknown[][]; truncated?: boolean };
   return { columns: parsed.columns, rows: parsed.rows, truncated: parsed.truncated === true, stats };
 }

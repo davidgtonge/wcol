@@ -115,7 +115,7 @@ test("a thread lets go of a graph that has run, and its failures keep their clas
   port1.start();
   port2.start();
   try {
-    await thread("begin", { module: await coordinatorModule(), rowMemoryBytes: MIB });
+    await thread("begin", { module: await coordinatorModule(), memory: { rowMemoryBytes: MIB, budgetShare: 1 } });
     const noTask = (error: unknown) => error instanceof Error && error.message === "the thread has no task 7" && classOf(error) === "bug";
     await assert.rejects(thread("seal", 7), noTask);
     await thread("release", undefined);
@@ -140,7 +140,7 @@ test("an edge its sender's thread cut fails its task with a failure that only fo
   for (const port of [port1, port2, between.port2]) port.start();
   try {
     await thread("connect", { ports: [null, between.port1] }, [between.port1]);
-    await thread("begin", { module: await coordinatorModule(), rowMemoryBytes: MIB });
+    await thread("begin", { module: await coordinatorModule(), memory: { rowMemoryBytes: MIB, budgetShare: 1 } });
     const { id: taskId, slot, kind, program } = planned.root;
     await thread("prepare", { task: { taskId, slot, kind, program }, inputs: 2, output: { kind: "sink" } });
     // As a scan here whose write met a pipe its consumer had closed: `createScanEdges` then cuts
@@ -167,7 +167,7 @@ test("a task's output its thread cut reaches the finalizer as a failure that onl
   const planned = await planTasks(t, { columns: "i::BIGINT AS k", scans: 2, scanRows: 2048, sql: "SELECT k FROM t" });
   const threads = await startNodeThreads(1);
   try {
-    const { remote } = await threads.graph({ read: async () => ({ bytes: new Uint8Array(), fresh: true }), nextUnit: () => null, memory: () => undefined }, MIB);
+    const { remote } = await threads.graph({ read: async () => ({ bytes: new Uint8Array(), fresh: true }), nextUnit: () => null, memory: () => undefined }, { rowMemoryBytes: MIB, budgetShare: 1 });
     const { id: taskId, slot, kind, program } = planned.root;
     let body: ReadableStream<Uint8Array> | undefined;
     const task = await remote.prepareTask({ taskId, slot, kind, program }, 2, { kind: "stream", attach: (stream) => (body = stream) });
@@ -238,6 +238,7 @@ test("threads give the answers one gives", async () => {
     "SELECT COUNT(*) FROM hits",
     "SELECT SUM(ResolutionWidth), MIN(URL) FROM hits WHERE AdvEngineID <> 0",
     "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY RegionID ORDER BY u DESC, RegionID LIMIT 10",
+    "SELECT RegionID, COUNT(*) AS c, SUM(Age), COUNT(DISTINCT UserID), COUNT(DISTINCT URL) FROM hits GROUP BY RegionID ORDER BY c DESC, RegionID LIMIT 10",
     "SELECT URL, COUNT(*) AS c FROM hits WHERE RegionID = -1 GROUP BY URL",
     "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime, WatchID LIMIT 10",
     "SELECT COUNT(*), SUM(LENGTH(a.Title)), MAX(b.URL) FROM hits a JOIN hits b ON a.WatchID = b.WatchID",
@@ -253,6 +254,12 @@ test("an INTERVAL moves dates, and STRFTIME writes them, as DuckDB does", async 
   const source = blobSource(await openAsBlob(path.join(ROOT, "tests/fixtures/features/days.parquet")));
   const { text } = await query("SELECT EventDate + INTERVAL '1 month 2 hours' AS due, STRFTIME(EventDate, '%a %d %b %Y') AS day FROM hits WHERE UserID = -9181512033394222426", source);
   assert.deepEqual((JSON.parse(text) as { rows: unknown[][] }).rows, [["2013-07-20 02:00:00", "Thu 20 Jun 2013"]]);
+});
+
+test("SQRT, LN, POWER, SPLIT_PART and TRY_CAST give what DuckDB gives", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const { text } = await query("SELECT ROUND(SUM(SQRT(ResolutionWidth)), 3), ROUND(MAX(LN(ResolutionWidth + 1)), 6), SUM(POWER(Age, 2)), MAX(SPLIT_PART(URL, '/', 3)), COUNT(TRY_CAST(UserID / 1000000000 AS INTEGER)) FROM hits", source);
+  assert.deepEqual((JSON.parse(text) as { rows: unknown[][] }).rows, [[19861769.534, 8.796036, 619117113, "wildberries.ru", 264550]]);
 });
 
 test("threads read a file themselves, and count what they read", async () => {
@@ -375,6 +382,31 @@ test("a query whose groups outgrow their memory spills them, and answers as one 
   }
 });
 
+test("distinct counts of several columns share the memory of one", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const sql = "SELECT URL, COUNT(DISTINCT WatchID) AS w, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY URL ORDER BY w DESC, URL LIMIT 10";
+  const [tight, roomy] = [await query(sql, source, 128 * MIB), await query(sql, source)];
+  assert.equal(tight.text, roomy.text);
+  assert.ok(tight.stats.peakMemoryBytes <= 128 * MIB, `held ${tight.stats.peakMemoryBytes} bytes`);
+});
+
+test("a join beside a distinct count keeps the memory its rows have alone", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const sql = "SELECT p.RegionID, COUNT(*) AS n, COUNT(DISTINCT q.UserID) AS u FROM hits p JOIN hits q ON p.WatchID = q.WatchID GROUP BY p.RegionID ORDER BY n DESC, u DESC, p.RegionID LIMIT 10";
+  const { stats } = await queryOnThreads(4, sql, source, 512 * MIB);
+  assert.equal(stats.spilledBytes, 0);
+});
+
+test("distinct counts that fit in the budget run where nothing can be spilled, though one group has most of them", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const sql = "SELECT SearchPhrase, COUNT(DISTINCT WatchID) AS w, COUNT(DISTINCT URL), COUNT(DISTINCT Title) FROM hits GROUP BY SearchPhrase ORDER BY w DESC, SearchPhrase LIMIT 10";
+  const request = { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } } as const;
+  const threads = { count: 4, start: () => startNodeThreads(4) };
+  const { text, stats } = await runBrowserQuery({ ...HOST, request, source, threads, openSpill: null });
+  assert.equal(text, (await query(sql, source)).text);
+  assert.equal(stats.spilledBytes, 0);
+});
+
 test("a join whose rows outgrow their memory spills them, and answers as one that has room", async () => {
   const source = blobSource(await openAsBlob(SAMPLE));
   const sql = "SELECT COUNT(*), SUM(LENGTH(a.Title)), MAX(b.URL) FROM hits a JOIN hits b ON a.WatchID = b.WatchID";
@@ -399,14 +431,21 @@ test("a query that outgrows its budget for all it spills is stopped, and its spi
   assert.equal(open, 0);
 });
 
-test("a query that cannot open a spill file fails with why", async () => {
+test("a query that cannot open a spill file fails with why, of groups and of a join's rows", async () => {
   const source = blobSource(await openAsBlob(SAMPLE));
-  const request = { sql: "SELECT WatchID, URL, COUNT(*) AS c FROM hits GROUP BY WatchID, URL ORDER BY c DESC LIMIT 1", table: "hits", location: { kind: "file", name: "hits.parquet" } } as const;
-  const openSpill = async () => {
-    throw new Error("no private storage");
+  const broken = async () => {
+    throw new Error("the disk is full");
   };
-  const run = runBrowserQuery({ ...HOST, limits: { memoryBytes: 64 * MIB }, request, source, openSpill });
-  await assert.rejects(run, /no private storage/);
+  const cases: [sql: string, memoryBytes: number][] = [
+    ["SELECT WatchID, URL, COUNT(*) AS c FROM hits GROUP BY WatchID, URL ORDER BY c DESC LIMIT 1", 64 * MIB],
+    ["SELECT COUNT(*), SUM(LENGTH(a.Title)), MAX(b.URL) FROM hits a JOIN hits b ON a.WatchID = b.WatchID", 224 * MIB],
+  ];
+  for (const [sql, memoryBytes] of cases) {
+    const request = { sql, table: "hits", location: { kind: "file", name: "hits.parquet" } } as const;
+    const run = (openSpill: (() => Promise<never>) | null) => runBrowserQuery({ ...HOST, limits: { memoryBytes }, request, source, openSpill });
+    await assert.rejects(run(broken), /the disk is full/, sql);
+    await assert.rejects(run(null), (error) => /needs more than its memory, and this page has no private storage/.test(String(error)) && classOf(error) === "refused", sql);
+  }
 });
 
 test("a spill run is read back across the parts it was written in, beside another's", async () => {

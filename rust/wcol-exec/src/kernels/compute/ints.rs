@@ -58,7 +58,7 @@ impl Ints {
                 | ColumnExpr::Case { .. }
                 | ColumnExpr::Arith { .. }
                 | ColumnExpr::Cast { .. }
-                | ColumnExpr::Floor { .. }
+                | ColumnExpr::Math { .. }
                 | ColumnExpr::Round { .. }
                 | ColumnExpr::Compare { .. }
                 | ColumnExpr::TruncMinute { .. }

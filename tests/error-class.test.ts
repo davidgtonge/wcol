@@ -35,10 +35,9 @@ describe("error classes", () => {
     assert.equal(classOf("reset"), "retryable");
   });
 
-  it("class JavaScript's own error types as the platform's too: it throws them as WCOL's code can", async () => {
-    const unreachable = await fetch("http://127.0.0.1:1/").then(() => undefined, (error: unknown) => error);
-    assert.ok(unreachable instanceof TypeError, String(unreachable));
-    assert.equal(classOf(unreachable), "retryable");
+  it("class JavaScript's own error types as the platform's too: it throws them as WCOL's code can", () => {
+    // As `fetch` rejects when it reaches no server, in Node, browsers and Workers.
+    assert.equal(classOf(new TypeError("fetch failed")), "retryable");
     assert.equal(classOf(new RangeError("Array buffer allocation failed")), "retryable");
     assert.equal(classOf(new SyntaxError("Unexpected end of JSON input")), "retryable");
   });

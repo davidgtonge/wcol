@@ -347,245 +347,339 @@ function sinkOf(taskId: number, output: SinkOutput | null): { taskId: number; ou
   return { taskId, output };
 }
 
-/**
- * Run `plan` on `remote`. Any failure (a scan, a prepared task, the finalizer, a stall or
- * `signal`) aborts the whole attempt, bounded, before the best failure is thrown.
- */
-export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
-  const { plan, remote } = options;
-  const timeline = options.timeline ?? createStageTimeline();
-  const { scans, tiers, finalizer } = graphShape(plan);
-  const consumers = tiers.flat();
-  const openLimit = createLimiter(options.openingConcurrency ?? DEFAULT_LIMITS.openingConcurrency);
-  // The window bounds the inputs a consumer has open at once; scans that send nothing on have none.
-  const scanWindow = consumers.length > 0 || finalizer ? Math.max(1, options.maxActiveIngress ?? DEFAULT_LIMITS.maxActiveIngress) : scans.length;
-  const maxActiveScans = Math.max(1, options.maxActiveScans ?? DEFAULT_LIMITS.maxActiveScans);
-  const failures = failureLatch();
-  const invoked = new Set<number>();
-  // The inputs of the task that answers a JSON query, before it answers, share one budget, a
-  // share for each: the finalizer's streams, which pass through here, or a gather root's scans,
-  // which send to it directly and are counted as each reports what it sent. Past the budget the
-  // attempt fails fatally (another attempt sends the same), before the root's answer is taken.
-  const rootTakesScans = !finalizer && plan.rootOutput !== "parquet" && consumers.some((consumer) => consumer.task.taskId === plan.rootTaskId);
-  const answerInputs = finalizer ? finalizer.inputs : rootTakesScans ? scans.length : 0;
-  const guardFinalizerInput = finalizerInputGuard(options.finalizerInputBytes ?? finalizerInputBudget(answerInputs));
-  /** Tasks prepared so far, by task id: the ones an abort reaches through their handle. */
-  const preparedHandles = new Map<number, PreparedTask>();
-  const activeScans = new Set<Promise<void>>();
-  const sinks: { taskId: number; output: SinkOutput }[] = [];
-  /** Producer streams being handed to the finalizer; all are in before it is sealed. */
-  const attaching: Promise<void>[] = [];
+/** What the consumers that write out of the graph wrote, each beside what its seal resolved with. Pure. */
+function consumerSinks(consumers: readonly Consumer[], sealed: readonly (SinkOutput | null)[]): { taskId: number; output: SinkOutput }[] {
+  return consumers.flatMap((consumer, index) => {
+    if (consumer.output.kind === "sink") return [sinkOf(consumer.task.taskId, sealed[index] ?? null)];
+    if (consumer.output.kind === "export") return [sinkOf(consumer.output.taskId, sealed[index] ?? null)];
+    return [];
+  });
+}
 
+/**
+ * How many scans may be started past the oldest unfinished one, and how many may run. Pure.
+ * The window bounds the inputs a consumer has open at once; scans that send nothing on have none.
+ */
+function scanLimits(options: GraphRunOptions, shape: GraphShape): { scanWindow: number; maxActiveScans: number } {
+  const sendOn = shape.tiers.some((tier) => tier.length > 0) || shape.finalizer !== null;
+  return {
+    scanWindow: sendOn ? Math.max(1, options.maxActiveIngress ?? DEFAULT_LIMITS.maxActiveIngress) : shape.scans.length,
+    maxActiveScans: Math.max(1, options.maxActiveScans ?? DEFAULT_LIMITS.maxActiveScans),
+  };
+}
+
+/**
+ * Whose bytes the answering task's budget counts. Pure. The inputs of the task that answers a
+ * JSON query, before it answers, share one budget, a share for each: the finalizer's streams,
+ * which pass through the runner, or a gather root's scans, which send to it directly and are
+ * counted as each reports what it sent. Past the budget the attempt fails fatally (another
+ * attempt sends the same), before the root's answer is taken.
+ */
+function answerInputs(plan: GraphPlan, shape: GraphShape): { rootTakesScans: boolean; count: number } {
+  const rootIsConsumer = shape.tiers.some((tier) => tier.some((consumer) => consumer.task.taskId === plan.rootTaskId));
+  const rootTakesScans = !shape.finalizer && plan.rootOutput !== "parquet" && rootIsConsumer;
+  return { rootTakesScans, count: shape.finalizer ? shape.finalizer.inputs : rootTakesScans ? shape.scans.length : 0 };
+}
+
+/**
+ * One attempt at a graph: what `runGraph` settles before any task starts, and below that all
+ * that changes while the attempt runs. Only this file's functions see it.
+ */
+type Attempt = {
+  readonly remote: GraphRemote;
+  readonly timeline: StageTimeline;
+  readonly shape: GraphShape;
+  /** Every tier's tasks, in the order `prepareConsumers` resolves their handles. */
+  readonly consumers: readonly Consumer[];
+  readonly openLimit: OpenLimit;
+  readonly scanWindow: number;
+  readonly maxActiveScans: number;
+  /** A gather's root takes its scans' bytes directly: the runner counts what each scan sent. */
+  readonly rootTakesScans: boolean;
+  readonly answerInput: ReturnType<typeof finalizerInputGuard>;
+
+  readonly failures: FailureLatch;
+  /** The slots tasks ran on. */
+  readonly invokedSlots: Set<number>;
+  /** Tasks prepared so far, by task id: the ones an abort reaches through their handle. */
+  readonly handles: Map<number, PreparedTask>;
+  readonly activeScans: Set<Promise<void>>;
+  readonly sinks: { taskId: number; output: SinkOutput }[];
+  /** Producer streams being handed to the finalizer; all are in before it is sealed. */
+  readonly attaching: Promise<void>[];
+  /** The finalizer's handle, if the graph has one: set once, before any other task starts. */
+  finalizerHandle?: Promise<PreparedTask>;
+  /** Every consumer's handle, in `consumers`' order: set by the first `prepareConsumers`. */
+  preparing?: Promise<PreparedTask[]>;
+  reducerOpenMs: number;
+};
+
+function openAttempt(options: GraphRunOptions): Attempt {
+  const shape = graphShape(options.plan);
+  const answer = answerInputs(options.plan, shape);
+  return {
+    remote: options.remote,
+    timeline: options.timeline ?? createStageTimeline(),
+    shape,
+    consumers: shape.tiers.flat(),
+    openLimit: createLimiter(options.openingConcurrency ?? DEFAULT_LIMITS.openingConcurrency),
+    ...scanLimits(options, shape),
+    rootTakesScans: answer.rootTakesScans,
+    answerInput: finalizerInputGuard(options.finalizerInputBytes ?? finalizerInputBudget(answer.count)),
+    failures: failureLatch(),
+    invokedSlots: new Set(),
+    handles: new Map(),
+    activeScans: new Set(),
+    sinks: [],
+    attaching: [],
+    reducerOpenMs: 0,
+  };
+}
+
+/**
+ * Fail the attempt when `signal` aborts or the attempt stalls. Returns what ends the watch: a
+ * stall fails the attempt only while its graph runs, as the commit after it beats no task.
+ */
+function watchAttempt(failures: FailureLatch, options: GraphRunOptions): () => void {
   const onAbort = () => failures.note(options.signal?.reason ?? new WcolError("retryable", "graph job aborted"));
   if (options.signal?.aborted) onAbort();
   options.signal?.addEventListener("abort", onAbort, { once: true });
-  // A stall fails the attempt only while its graph runs: the commit after it beats no task.
   let running = true;
   void options.stalled?.then(async (stall) => {
     if (!running) return;
     await options.onStall?.(stall).catch(() => undefined);
     failures.note(stall);
   });
-
-  /** Abort a prepared task, bounded, and note the failure it had before this one reached it. */
-  const abortPrepared = (handle: PreparedTask, error: unknown): Promise<void> =>
-    settleWithin(
-      handle.abort(error).then((own) => {
-        if (own) failures.note(own);
-      }),
-      ABORT_BOUND_MS,
-    );
-
-  /** Prepare `task`; once it is up an abort reaches it, also one that came while it opened. */
-  const prepare = async (task: RunnableTask, inputs: number, output: TaskOutput): Promise<PreparedTask> => {
-    const handle = await timeline.span("prepareReducer", { taskId: task.taskId }, () => remote.prepareTask(task, inputs, output));
-    for (const slot of handle.invokedSlots) invoked.add(slot);
-    preparedHandles.set(task.taskId, handle);
-    void handle.failure.then((failed) => {
-      if (failed) failures.note(failed.error);
-    });
-    const failure = failures.current();
-    if (failure) await abortPrepared(handle, failure);
-    return handle;
+  return () => {
+    running = false;
+    options.signal?.removeEventListener("abort", onAbort);
   };
+}
+
+/** Abort a prepared task, bounded, and note the failure it had before this one reached it. */
+function abortPrepared(failures: FailureLatch, handle: PreparedTask, error: unknown): Promise<void> {
+  return settleWithin(
+    handle.abort(error).then((own) => {
+      if (own) failures.note(own);
+    }),
+    ABORT_BOUND_MS,
+  );
+}
+
+/** Prepare `task`; once it is up an abort reaches it, also one that came while it opened. */
+async function prepare(attempt: Attempt, task: RunnableTask, inputs: number, output: TaskOutput): Promise<PreparedTask> {
+  const { failures } = attempt;
+  const handle = await attempt.timeline.span("prepareReducer", { taskId: task.taskId }, () => attempt.remote.prepareTask(task, inputs, output));
+  for (const slot of handle.invokedSlots) attempt.invokedSlots.add(slot);
+  attempt.handles.set(task.taskId, handle);
+  void handle.failure.then((failed) => {
+    if (failed) failures.note(failed.error);
+  });
+  const failure = failures.current();
+  if (failure) await abortPrepared(failures, handle, failure);
+  return handle;
+}
+
+/** A consumer's output stream, guarded, into the finalizer's port `port`. */
+function attachToFinalizer(attempt: Attempt, task: RunnableTask, port: number): (body: ReadableStream<Uint8Array>) => void {
+  return (body) => {
+    const guarded = attempt.answerInput.wrap(body, `task ${task.taskId}`);
+    const attached = (async () => {
+      if (!attempt.finalizerHandle) throw new WcolError("bug", `task ${task.taskId} streams to a finalizer the graph does not have`);
+      await (await attempt.finalizerHandle).accept(port, guarded);
+    })().catch((error: unknown) => {
+      void guarded.cancel(error).catch(() => undefined);
+      attempt.failures.note(error);
+    });
+    attempt.attaching.push(attached);
+  };
+}
+
+function outputOf(attempt: Attempt, consumer: Consumer): TaskOutput {
+  switch (consumer.output.kind) {
+    case "finalizer":
+      return { kind: "stream", attach: attachToFinalizer(attempt, consumer.task, consumer.output.port) };
+    case "edges":
+      return consumer.output;
+    case "sink":
+      return { kind: "sink" };
+    case "export":
+      return { kind: "export", taskId: consumer.output.taskId, program: consumer.output.program };
+  }
+}
+
+/**
+ * Every consumer at once (the plan bounds the count, at most 64), right after the first
+ * wave of scans is sent: scans are the critical path, and a consumer holds an early edge
+ * until its session is ready. Sent first, 64 prepares delayed the scans' arrival.
+ */
+function prepareConsumers(attempt: Attempt): Promise<PreparedTask[]> {
+  if (attempt.preparing) return attempt.preparing;
+  const openStarted = performance.now();
+  const preparing = Promise.all(
+    attempt.consumers.map((consumer) => prepare(attempt, consumer.task, consumer.inputs, outputOf(attempt, consumer))),
+  );
+  attempt.preparing = preparing;
+  preparing.then(
+    () => {
+      attempt.reducerOpenMs = performance.now() - openStarted;
+    },
+    (error: unknown) => attempt.failures.note(error),
+  );
+  return preparing;
+}
+
+/** Prepared tasks through their handles; scans, and tasks with no handle yet, through `abortTask`. */
+async function abortAttempt(attempt: Attempt, error: unknown): Promise<void> {
+  const { shape, handles } = attempt;
+  const abortTask = attempt.remote.abortTask;
+  const others = [
+    ...shape.scans.map((scan) => scan.task),
+    ...attempt.consumers.map((consumer) => consumer.task),
+    ...(shape.finalizer ? [shape.finalizer.task] : []),
+  ].filter((task) => !handles.has(task.taskId));
+  await Promise.all([
+    ...[...handles.values()].map((handle) => abortPrepared(attempt.failures, handle, error)),
+    ...(abortTask ? others.map((task) => settleWithin(abortTask(task, error), ABORT_BOUND_MS)) : []),
+  ]);
+  // Tasks still preparing abort themselves as they come up; scans on a stuck isolate may
+  // never settle. Wait for both, bounded, so the original failure still surfaces.
+  if (attempt.preparing) await settleWithin(attempt.preparing, ABORT_BOUND_MS);
+  if (attempt.finalizerHandle) await settleWithin(attempt.finalizerHandle, ABORT_BOUND_MS);
+  await settleWithin(Promise.allSettled(attempt.activeScans), ABORT_BOUND_MS);
+}
+
+/** One scan: run it, then complete the consumers it sent nothing to. Failures are noted, not thrown. */
+async function runScan(attempt: Attempt, scanIndex: number): Promise<{ openedEdges: number }> {
+  const { timeline } = attempt;
+  const scan = present(attempt.shape.scans[scanIndex], `scan ${scanIndex}`);
+  const ids = { taskId: scan.task.taskId, scanIndex };
+  const queuedAt = timeline.now();
+  // Time between entering the scan window and getting an opening permit.
+  const open: OpenLimit = (work) => attempt.openLimit(() => {
+    timeline.record({ stage: "scanWait", ...ids, startMs: queuedAt, endMs: timeline.now(), outcome: "ok" });
+    return work();
+  });
+  try {
+    const ran = await timeline.span("scan", ids, () => attempt.remote.runScan(scan.task, scanIndex, scan.output, open));
+    for (const slot of ran.invokedSlots) attempt.invokedSlots.add(slot);
+    if (ran.kind === "sink") {
+      attempt.sinks.push({ taskId: scan.task.taskId, output: ran.output });
+      return { openedEdges: 0 };
+    }
+    if (scan.output.kind !== "edges") throw new WcolError("bug", `scan ${scan.task.taskId} reported edges it does not have`);
+    if (attempt.rootTakesScans) attempt.answerInput.count(ran.sentBytes);
+    const opened = new Set(ran.openedPartitions);
+    const empty = scan.output.destinations.filter((destination) => !opened.has(destination.partition));
+    if (empty.length > 0) {
+      await prepareConsumers(attempt);
+      await timeline.span("completeScan", ids, () =>
+        Promise.all(
+          empty.map((destination) =>
+            present(attempt.handles.get(destination.taskId), `the consumer task ${destination.taskId}`).completeInput(scanIndex),
+          ),
+        ),
+      );
+    }
+    return { openedEdges: ran.openedPartitions.length };
+  } catch (error) {
+    attempt.failures.note(error);
+    return { openedEdges: 0 };
+  }
+}
+
+/**
+ * Scans in order: each starts within `scanWindow` of the oldest unfinished one, at most
+ * `maxActiveScans` at once. Returns when all finished; a failure throws through `failures.gate`.
+ */
+async function scheduleScans(attempt: Attempt): Promise<{ peakSimultaneous: number; openedEdges: number }> {
+  const { failures, activeScans } = attempt;
+  const scans = attempt.shape.scans.length;
+  const closed = new Array<boolean>(scans).fill(false);
+  let oldest = 0;
+  let next = 0;
+  let peakSimultaneous = 0;
+  let openedEdges = 0;
+  while (oldest < scans && !failures.current()) {
+    while (next < scans && next < oldest + attempt.scanWindow && activeScans.size < attempt.maxActiveScans) {
+      const scanIndex = next;
+      next += 1;
+      const task = runScan(attempt, scanIndex).then((result) => {
+        openedEdges += result.openedEdges;
+        closed[scanIndex] = true;
+        while (oldest < scans && closed[oldest]) oldest += 1;
+        activeScans.delete(task);
+      });
+      activeScans.add(task);
+      peakSimultaneous = Math.max(peakSimultaneous, activeScans.size);
+    }
+    void prepareConsumers(attempt);
+    if (activeScans.size === 0) break;
+    await failures.gate(Promise.race(activeScans));
+  }
+  const failure = failures.current();
+  if (failure) throw failure;
+  return { peakSimultaneous, openedEdges };
+}
+
+/** Seal `prepared`, the consumers' handles, a tier at a time: once one has ended, no more edges reach the next. */
+async function sealTiers(tiers: readonly (readonly Consumer[])[], prepared: readonly PreparedTask[]): Promise<(SinkOutput | null)[]> {
+  const sealed: (SinkOutput | null)[] = [];
+  for (const tier of tiers) {
+    const handles = prepared.slice(sealed.length, sealed.length + tier.length);
+    sealed.push(...(await Promise.all(handles.map((handle) => handle.seal()))));
+  }
+  return sealed;
+}
+
+/**
+ * Run `plan` on `remote`. Any failure (a scan, a prepared task, the finalizer, a stall or
+ * `signal`) aborts the whole attempt, bounded, before the best failure is thrown.
+ */
+export async function runGraph(options: GraphRunOptions): Promise<GraphResult> {
+  const attempt = openAttempt(options);
+  const { failures, timeline, sinks } = attempt;
+  const { finalizer, tiers } = attempt.shape;
+  const endWatch = watchAttempt(failures, options);
 
   // The finalizer first: the tasks streaming into it attach as they come up.
   const finalizerStartedAt = performance.now();
-  const finalizerHandle = finalizer ? prepare(finalizer.task, finalizer.inputs, { kind: "sink" }) : undefined;
-  void finalizerHandle?.catch((error: unknown) => failures.note(error));
-
-  /** A consumer's output stream, guarded, into the finalizer's port `port`. */
-  const attachToFinalizer = (task: RunnableTask, port: number) => (body: ReadableStream<Uint8Array>) => {
-    const guarded = guardFinalizerInput.wrap(body, `task ${task.taskId}`);
-    const attached = (async () => {
-      if (!finalizerHandle) throw new WcolError("bug", `task ${task.taskId} streams to a finalizer the graph does not have`);
-      await (await finalizerHandle).accept(port, guarded);
-    })().catch((error: unknown) => {
-      void guarded.cancel(error).catch(() => undefined);
-      failures.note(error);
-    });
-    attaching.push(attached);
-  };
-
-  const outputOf = (consumer: Consumer): TaskOutput => {
-    switch (consumer.output.kind) {
-      case "finalizer":
-        return { kind: "stream", attach: attachToFinalizer(consumer.task, consumer.output.port) };
-      case "edges":
-        return consumer.output;
-      case "sink":
-        return { kind: "sink" };
-      case "export":
-        return { kind: "export", taskId: consumer.output.taskId, program: consumer.output.program };
-    }
-  };
-
-  // Every consumer at once (the plan bounds the count, at most 64), right after the first
-  // wave of scans is sent: scans are the critical path, and a consumer holds an early edge
-  // until its session is ready. Sent first, 64 prepares delayed the scans' arrival.
-  let reducerOpenMs = 0;
-  let preparing: Promise<PreparedTask[]> | undefined;
-  const prepareConsumers = (): Promise<PreparedTask[]> => {
-    if (preparing) return preparing;
-    const openStarted = performance.now();
-    preparing = Promise.all(consumers.map((consumer) => prepare(consumer.task, consumer.inputs, outputOf(consumer))));
-    preparing.then(
-      () => {
-        reducerOpenMs = performance.now() - openStarted;
-      },
-      (error: unknown) => failures.note(error),
-    );
-    return preparing;
-  };
-
-  /** Prepared tasks through their handles; scans, and tasks with no handle yet, through `abortTask`. */
-  const abortAttempt = async (error: unknown): Promise<void> => {
-    const abortTask = remote.abortTask;
-    const others = [...scans.map((scan) => scan.task), ...consumers.map((consumer) => consumer.task), ...(finalizer ? [finalizer.task] : [])]
-      .filter((task) => !preparedHandles.has(task.taskId));
-    await Promise.all([
-      ...[...preparedHandles.values()].map((handle) => abortPrepared(handle, error)),
-      ...(abortTask ? others.map((task) => settleWithin(abortTask(task, error), ABORT_BOUND_MS)) : []),
-    ]);
-    // Tasks still preparing abort themselves as they come up; scans on a stuck isolate may
-    // never settle. Wait for both, bounded, so the original failure still surfaces.
-    if (preparing) await settleWithin(preparing, ABORT_BOUND_MS);
-    if (finalizerHandle) await settleWithin(finalizerHandle, ABORT_BOUND_MS);
-    await settleWithin(Promise.allSettled(activeScans), ABORT_BOUND_MS);
-  };
-
-  /** One scan: run it, then complete the consumers it sent nothing to. Failures are noted, not thrown. */
-  const runScan = async (scanIndex: number): Promise<{ openedEdges: number }> => {
-    const scan = present(scans[scanIndex], `scan ${scanIndex}`);
-    const ids = { taskId: scan.task.taskId, scanIndex };
-    const queuedAt = timeline.now();
-    // Time between entering the scan window and getting an opening permit.
-    const open: OpenLimit = (work) => openLimit(() => {
-      timeline.record({ stage: "scanWait", ...ids, startMs: queuedAt, endMs: timeline.now(), outcome: "ok" });
-      return work();
-    });
-    try {
-      const ran = await timeline.span("scan", ids, () => remote.runScan(scan.task, scanIndex, scan.output, open));
-      for (const slot of ran.invokedSlots) invoked.add(slot);
-      if (ran.kind === "sink") {
-        sinks.push({ taskId: scan.task.taskId, output: ran.output });
-        return { openedEdges: 0 };
-      }
-      if (scan.output.kind !== "edges") throw new WcolError("bug", `scan ${scan.task.taskId} reported edges it does not have`);
-      if (rootTakesScans) guardFinalizerInput.count(ran.sentBytes);
-      const opened = new Set(ran.openedPartitions);
-      const empty = scan.output.destinations.filter((destination) => !opened.has(destination.partition));
-      if (empty.length > 0) {
-        const handles = await prepareConsumers();
-        const handleOf = (taskId: number) =>
-          present(handles[consumers.findIndex((consumer) => consumer.task.taskId === taskId)], `the consumer task ${taskId}`);
-        await timeline.span("completeScan", ids, () =>
-          Promise.all(empty.map((destination) => handleOf(destination.taskId).completeInput(scanIndex))),
-        );
-      }
-      return { openedEdges: ran.openedPartitions.length };
-    } catch (error) {
-      failures.note(error);
-      return { openedEdges: 0 };
-    }
-  };
-
-  /**
-   * Scans in order: each starts within `scanWindow` of the oldest unfinished one, at most
-   * `maxActiveScans` at once. Returns when all finished; a failure throws through `failures.gate`.
-   */
-  const scheduleScans = async (): Promise<{ peakSimultaneous: number; openedEdges: number }> => {
-    const closed = new Array<boolean>(scans.length).fill(false);
-    let oldest = 0;
-    let next = 0;
-    let peakSimultaneous = 0;
-    let openedEdges = 0;
-    while (oldest < scans.length && !failures.current()) {
-      while (next < scans.length && next < oldest + scanWindow && activeScans.size < maxActiveScans) {
-        const scanIndex = next;
-        next += 1;
-        const task = runScan(scanIndex).then((result) => {
-          openedEdges += result.openedEdges;
-          closed[scanIndex] = true;
-          while (oldest < scans.length && closed[oldest]) oldest += 1;
-          activeScans.delete(task);
-        });
-        activeScans.add(task);
-        peakSimultaneous = Math.max(peakSimultaneous, activeScans.size);
-      }
-      void prepareConsumers();
-      if (activeScans.size === 0) break;
-      await failures.gate(Promise.race(activeScans));
-    }
-    const failure = failures.current();
-    if (failure) throw failure;
-    return { peakSimultaneous, openedEdges };
-  };
+  if (finalizer) {
+    attempt.finalizerHandle = prepare(attempt, finalizer.task, finalizer.inputs, { kind: "sink" });
+    void attempt.finalizerHandle.catch((error: unknown) => failures.note(error));
+  }
 
   try {
     const scanStartedAt = performance.now();
-    const scheduled = await scheduleScans();
-    const prepared = await failures.gate(prepareConsumers());
-    // A tier at a time: once one has ended, no more edges reach the next.
-    const sealTiers = async (): Promise<(SinkOutput | null)[]> => {
-      const sealed: (SinkOutput | null)[] = [];
-      for (const tier of tiers) {
-        const handles = prepared.slice(sealed.length, sealed.length + tier.length);
-        sealed.push(...(await Promise.all(handles.map((handle) => handle.seal()))));
-      }
-      return sealed;
-    };
-    const sealed = await failures.gate(timeline.span("seal", {}, sealTiers));
-    consumers.forEach((consumer, index) => {
-      if (consumer.output.kind === "sink") sinks.push(sinkOf(consumer.task.taskId, sealed[index] ?? null));
-      if (consumer.output.kind === "export") sinks.push(sinkOf(consumer.output.taskId, sealed[index] ?? null));
-    });
-    if (finalizer && finalizerHandle) {
+    const scheduled = await scheduleScans(attempt);
+    const prepared = await failures.gate(prepareConsumers(attempt));
+    const sealed = await failures.gate(timeline.span("seal", {}, () => sealTiers(tiers, prepared)));
+    sinks.push(...consumerSinks(attempt.consumers, sealed));
+    if (finalizer && attempt.finalizerHandle) {
       // The finalizer ran alongside the scans; this is the drain after the last seal.
-      const handle = await failures.gate(finalizerHandle);
-      await failures.gate(Promise.all(attaching));
+      const handle = await failures.gate(attempt.finalizerHandle);
+      await failures.gate(Promise.all(attempt.attaching));
       const output = await failures.gate(timeline.span("finalize", { taskId: finalizer.task.taskId }, () => handle.seal()));
       sinks.push(sinkOf(finalizer.task.taskId, output));
     }
     const timing: GraphTiming = {
-      reducerOpenMs,
+      reducerOpenMs: attempt.reducerOpenMs,
       scanPhaseMs: performance.now() - scanStartedAt,
       peakSimultaneousScans: scheduled.peakSimultaneous,
       openedEdges: scheduled.openedEdges,
       finalizerMs: finalizer ? performance.now() - finalizerStartedAt : 0,
-      finalizerInputBytes: guardFinalizerInput.bytes(),
+      finalizerInputBytes: attempt.answerInput.bytes(),
     };
     sinks.sort((left, right) => left.taskId - right.taskId);
-    return { sinks, invokedSlots: [...invoked], timing };
+    return { sinks, invokedSlots: [...attempt.invokedSlots], timing };
   } catch (error) {
     failures.note(error);
-    await abortAttempt(failures.current());
+    await abortAttempt(attempt, failures.current());
     // A cause can arrive while the attempt aborts: a task's own failure, or a stall a lost
     // read was waiting on.
     throw failures.current();
   } finally {
-    running = false;
-    options.signal?.removeEventListener("abort", onAbort);
+    endWatch();
   }
 }
 

@@ -5,7 +5,8 @@
 //! move. The scanner holds exactly `bytes_for` when it is built, never more on the way, with its
 //! read window asked for zeroed (so the OS gives pages it faults in only as reads fill them), and
 //! allocates nothing as it steps: every fixture column, and synthetic files of several row groups
-//! of many pages.
+//! of many pages. The one exception is a bound ([`Scanner::bound`]), compiled in the step that
+//! begins the next row group.
 
 // Only the file loader is used here; the rest serves the oracle tests.
 #[allow(dead_code)]
@@ -29,6 +30,7 @@ use wcol_parquet::page;
 use wcol_parquet::page::{ColumnType, DataPage, Kind, Out};
 use wcol_parquet::schedule::Op;
 use wcol_parquet::{bytes_for, Action, Config, Event, Scanner};
+use wcol_predicate::{CmpOp, Literal, Predicate};
 
 struct Counting;
 
@@ -422,3 +424,89 @@ fn scanning_synthetic_files_allocates_only_when_built() {
         "{seen:?}"
     );
 }
+
+/// A top-k gives its scan a bound after every batch ([`Scanner::bound`]). The scan compiles
+/// the last one given when it begins a row group, which allocates its predicates: a step that
+/// begins none allocates nothing, and neither does a bound given again, which is not compiled
+/// again.
+#[test]
+fn a_bound_allocates_only_where_a_row_group_begins() {
+    let _watchdog = support::watchdog();
+    let mut rng = Rng(23);
+    let (mut compiled, mut scanned) = (0, 0);
+    while scanned < 100 {
+        let file = file::file(&mut rng);
+        let is_int = |&(physical, _): &(Physical, bool)| {
+            matches!(physical, Physical::Int32 | Physical::Int64)
+        };
+        let Some(slot) = file.layouts.iter().position(is_int) else {
+            continue;
+        };
+        scanned += 1;
+        let columns: Vec<usize> = (0..file.layouts.len()).collect();
+        let config = Config {
+            string_bytes: file.string_bytes(&columns, 0),
+            columns,
+            batch_rows: 1 + rng.below(400) as usize,
+            page_bytes: file.page_bytes(),
+            dictionary_bytes: file.dictionary_bytes(),
+            window: 2,
+            ahead: 1,
+            read_bytes: 4096,
+            gap_bytes: 0,
+            header_bytes: 128,
+            queued_row_groups: 1,
+        };
+        let rows_of = file.footer.row_groups.clone();
+        let mut scanner = Scanner::new(file.footer, config).unwrap();
+        // One bound all through, or another after every batch.
+        let changes = rng.one_in(2);
+        let bound = |value| Predicate::Compare {
+            column: slot as u32,
+            op: CmpOp::NotEq,
+            value: Literal::Int(value),
+        };
+        let (mut batched, mut batches) = (vec![0u64; rows_of.len()], 0);
+        // Whether the step to come may begin a row group: it is given one, or ends one.
+        let (mut next, mut begins, mut given, mut allocating) = (Event::Poll, false, 0, 0);
+        loop {
+            let before = allocs();
+            let action = scanner.step(next);
+            let allocated = allocs() - before;
+            assert!(
+                allocated == 0 || begins,
+                "a step that begins no row group allocated"
+            );
+            allocating += u64::from(allocated > 0);
+            (next, begins) = (Event::Poll, false);
+            match action {
+                Action::Read { op, offset, len } => {
+                    let buf = scanner.read_buffer(op).expect("a read just asked for");
+                    buf.copy_from_slice(&file.bytes[offset as usize..][..len]);
+                    next = Event::Done(op);
+                }
+                Action::Batch(batch) => {
+                    let g = batch.row_group;
+                    batched[g] += batch.rows as u64;
+                    begins = batched[g] == rows_of[g];
+                    batches += 1;
+                    scanner.bound(bound(if changes { batches } else { 0 }));
+                }
+                Action::NeedRowGroups { .. } if given < rows_of.len() => {
+                    next = Event::RowGroups(&ORDER[given..=given]);
+                    (given, begins) = (given + 1, true);
+                }
+                Action::NeedRowGroups { .. } => next = Event::NoMoreRowGroups,
+                Action::Wait => panic!("the scan waits on nothing"),
+                Action::Done => break,
+                Action::Failed(error) => panic!("{error:?}"),
+            }
+        }
+        assert!(changes || allocating <= 1, "a bound given again compiled");
+        compiled += allocating;
+    }
+    assert!(compiled > 50, "{compiled} steps compiled a bound");
+}
+
+/// Row groups in the file's order: a synthetic file has at most four.
+const ORDER: [usize; 4] = [0, 1, 2, 3];

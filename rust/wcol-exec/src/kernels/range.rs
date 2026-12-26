@@ -10,15 +10,15 @@ use wcol_predicate::Literal;
 
 /// Range shuffle parameters: composite sort keys and interior split points.
 #[derive(Clone, Debug, PartialEq)]
-pub struct RangePartitionPlan {
-    pub keys: Vec<SortKey>,
-    pub partitions: u32,
+pub(crate) struct RangePartitionPlan {
+    pub(crate) keys: Vec<SortKey>,
+    pub(crate) partitions: u32,
     /// One component per sort key. `None` is a NULL boundary.
-    pub splits: Vec<Vec<Option<Literal>>>,
+    pub(crate) splits: Vec<Vec<Option<Literal>>>,
 }
 
 impl RangePartitionPlan {
-    pub fn new(
+    pub(crate) fn new(
         keys: Vec<SortKey>,
         partitions: u32,
         splits: Vec<Vec<Option<Literal>>>,
@@ -63,7 +63,7 @@ impl RangePartitionPlan {
 
 /// One batch per partition. Empty partitions are empty batches. Each row's keys are compared
 /// where they lie: partitioning allocates nothing a row.
-pub fn split_owned_batch(
+pub(crate) fn split_owned_batch(
     plan: &RangePartitionPlan,
     batch: &OwnedWcolBatch,
 ) -> WcolResult<Vec<OwnedWcolBatch>> {
@@ -82,7 +82,7 @@ pub fn split_owned_batch(
 
 /// `batch`'s rows as one batch a part, each of the rows `parts` lists for it. Empty parts are
 /// empty batches: an empty batch may have no columns at all.
-pub fn split_rows(
+pub(crate) fn split_rows(
     batch: &OwnedWcolBatch,
     parts: Vec<Vec<usize>>,
 ) -> WcolResult<Vec<OwnedWcolBatch>> {

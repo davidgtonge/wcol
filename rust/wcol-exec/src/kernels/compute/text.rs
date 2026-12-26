@@ -17,7 +17,8 @@ use wcol_data::{
 };
 
 use crate::program::compute::TextMap;
-pub use regex::{parses, Regex, Replace, REGEX_BYTES};
+pub(crate) use regex::REGEX_BYTES;
+pub use regex::{parses, Regex, Replace};
 
 /// The most a map writes for values of `len` bytes in all: `len` times `times / per`, plus
 /// `text` a value.
@@ -255,7 +256,7 @@ enum Held {
 }
 
 /// A text column's last batch, as a batch lends it.
-pub enum TextView<'a> {
+pub(crate) enum TextView<'a> {
     Plain {
         offsets: &'a [u32],
         bytes: &'a [u8],
@@ -432,7 +433,7 @@ fn seen_slots(batch_rows: usize) -> usize {
 }
 
 /// Bytes [`first_seen`]'s table takes for batches of `batch_rows` rows.
-pub fn seen_bytes(batch_rows: usize) -> usize {
+pub(crate) fn seen_bytes(batch_rows: usize) -> usize {
     seen_slots(batch_rows) * size_of::<u32>()
 }
 

@@ -20,7 +20,7 @@ const MAX_STEPS: usize = 32;
 
 /// The most a plan holds: its steps, a run's set of bytes each, and its literals' bytes, each of
 /// which is at least one of the pattern's NFA states, of which it has at most `pattern_states`.
-pub const fn plan_bytes(pattern_states: usize) -> usize {
+pub(crate) const fn plan_bytes(pattern_states: usize) -> usize {
     MAX_STEPS * (size_of::<Step>() + 256) + pattern_states
 }
 

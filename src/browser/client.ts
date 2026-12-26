@@ -15,6 +15,12 @@ export type QueryOptions = {
   table?: string;
   /** Wasm memory the query may use: 64 MiB to 4 GiB, 1 GiB unless set. */
   memoryBytes?: number;
+  /**
+   * Web Workers the query's scans and groups are shared between, 1 to 8. Unless set, up to 4, as
+   * the machine has cores and the query 256 MiB for each; 1 where the browser passes no streams
+   * between workers.
+   */
+  threads?: number;
   /** Rows the answer may hold; 10,000 unless set. */
   rowCap?: number;
   /**
@@ -83,6 +89,7 @@ export function createWcol(workerUrl: string | URL = new URL("./worker.js", impo
               ? { kind: "url", url: new URL(source, location.href).href }
               : { kind: "file", file: source, name: source instanceof File ? source.name : "blob.parquet" },
           memoryBytes: options.memoryBytes,
+          threads: options.threads,
           rowCap: options.rowCap,
         });
       }),

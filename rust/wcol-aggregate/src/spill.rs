@@ -469,6 +469,7 @@ pub(crate) fn spill(r: &mut Common, spill: &mut Spill) -> Result<Option<SpillWai
 
 /// Put the next block of resident groups, by partition, each partition's first block after its
 /// segment's header, in the spill buffer: its bytes, and its groups.
+#[inline(never)]
 fn put_block(r: &mut Common, spill: &Spill) -> Result<(usize, usize), Error> {
     let (s, table) = (&r.setup.config.schema, &r.resident.table);
     let (spills, ws) = (&mut r.spills, &mut r.ws);

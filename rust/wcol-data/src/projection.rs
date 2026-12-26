@@ -444,6 +444,18 @@ fn read_dict_ids(raw: &[u8], width: u8) -> Vec<u32> {
     }
 }
 
+/// Whether each present row's id has one of `entries`, as [`WcolColumn::DictId`] says it does:
+/// the rows come from another worker. A NULL row's id may be anything.
+fn check_ids(ids: &[u32], nulls: &[u8], entries: usize) -> WcolResult<()> {
+    let past = |&(&id, &present): &(&u32, &u8)| present != 0 && id as usize >= entries;
+    match ids.iter().zip(nulls).find(past) {
+        None => Ok(()),
+        Some((id, _)) => {
+            Err(format!("dictionary id {id} past its dictionary's {entries} entries").into())
+        }
+    }
+}
+
 /// Integers of `width` bytes each, sign-extended.
 fn read_ints(raw: &[u8], width: u8) -> Vec<i64> {
     match width {
@@ -604,7 +616,9 @@ pub fn decode_projection(
             }
             PROJ_KIND_DICT_ID => {
                 let nulls = decode_nulls(null_raw, null_encoding, rows)?;
-                out.push_dict_id_column(col_id, read_dict_ids(raw, vw), nulls, dictionary(col_id)?);
+                let (ids, dictionary) = (read_dict_ids(raw, vw), dictionary(col_id)?);
+                check_ids(&ids, &nulls, dictionary.entry_count())?;
+                out.push_dict_id_column(col_id, ids, nulls, dictionary);
             }
             PROJ_KIND_F64 => {
                 let nulls = decode_nulls(null_raw, null_encoding, rows)?;

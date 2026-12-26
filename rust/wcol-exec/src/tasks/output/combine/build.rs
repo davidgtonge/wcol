@@ -408,7 +408,7 @@ fn put_texts(
                 0 => &[],
                 _ => entries
                     .bytes(ids[r] as usize)
-                    .unwrap_or_else(|| panic!("dictionary id {} out of range", ids[r])),
+                    .unwrap_or_else(|| no_entry(ids[r])),
             })
         }
         _ => return Err(Fault::Type(p)),
@@ -478,7 +478,7 @@ fn gather(
                     Some(Entry::Int(v)) => v as u64,
                     Some(Entry::Float(v)) => canonical(v).to_bits(),
                     Some(Entry::Bytes(_)) => unreachable!("an entry of its dictionary's kind"),
-                    None => panic!("dictionary id {} out of range", ids[r]),
+                    None => no_entry(ids[r]),
                 }
             })
         }
@@ -497,6 +497,15 @@ fn fill(words: &mut [u64], heads: &[u32], nulls: &[u8], word: impl Fn(usize) -> 
             _ => word(row),
         };
     }
+}
+
+/// A present row's dictionary id with no entry, which no batch holds
+/// ([`WcolColumn::DictId`]): a scan ends with the file's own error before it lends a batch of a
+/// page with such an id, so this is a broken engine and never a damaged file.
+#[cold]
+#[inline(never)]
+fn no_entry(id: u32) -> ! {
+    panic!("dictionary id {id} out of range")
 }
 
 /// Whether `column` holds text: plain, or a dictionary's.
@@ -521,7 +530,7 @@ fn text_word(column: &WcolColumn<'_>, r: usize) -> u64 {
             ids, dictionary, ..
         } => match dictionary.as_entries().get(ids[r] as usize) {
             Some(Entry::Bytes(b)) => b,
-            _ => panic!("dictionary id {} out of range", ids[r]),
+            _ => no_entry(ids[r]),
         },
         WcolColumn::I64 { .. } | WcolColumn::F64 { .. } => unreachable!("text, checked"),
     };

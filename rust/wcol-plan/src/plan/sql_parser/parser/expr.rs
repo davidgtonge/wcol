@@ -211,8 +211,10 @@ impl<'a> Parser<'a> {
             _ => count.lex.into(),
         };
         // `INTERVAL '1' "day"` is of no unit, and named day.
-        let quoted = self.lx.s[self.cur.start..].starts_with('"');
-        if self.cur.kind == TokKind::Ident && !quoted && interval_unit(self.cur.lex).is_some() {
+        if self.cur.kind == TokKind::Ident
+            && !self.is_quoted()
+            && interval_unit(self.cur.lex).is_some()
+        {
             // Before a unit, one number alone: `'1 year 2' MONTH` is no interval of DuckDB's.
             if text.trim().parse::<i64>().is_err() {
                 return Err(ParseError::unsupported(

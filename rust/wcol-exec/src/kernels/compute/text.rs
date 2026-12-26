@@ -95,8 +95,10 @@ pub struct Text {
 
 /// A [`TextMap`], its pattern compiled.
 enum Map {
-    /// Boxed: its two engines and their caches are large.
-    Regexp(Box<Replace>),
+    /// The first match. Boxed: its two engines and their caches are large.
+    ReplaceFirst(Box<Replace>),
+    /// Each match.
+    ReplaceAll(Box<Replace>),
     Lower,
     Upper,
     Trim {
@@ -128,7 +130,13 @@ impl Map {
                 pattern,
                 replacement,
                 matches,
-            } => Self::Regexp(Box::new(Replace::new(pattern, replacement, *matches)?)),
+            } => {
+                let replace = Box::new(Replace::new(pattern, replacement)?);
+                match matches {
+                    Matches::First => Self::ReplaceFirst(replace),
+                    Matches::All => Self::ReplaceAll(replace),
+                }
+            }
             TextMap::Lower => Self::Lower,
             TextMap::Upper => Self::Upper,
             TextMap::Trim { ends, of } => Self::Trim {
@@ -159,14 +167,16 @@ impl Map {
     /// ([`first_seen`]): only for a replacement the automata run, about five times the cost
     /// of a planned one.
     fn repeats_cost(&self) -> bool {
-        matches!(self, Self::Regexp(replace) if !replace.regex.planned())
+        matches!(self, Self::ReplaceFirst(replace) | Self::ReplaceAll(replace)
+            if !replace.regex.planned())
     }
 
     /// `value` mapped, onto `out`: the map is matched once a value, and its loop over the
     /// value's bytes is its own. A replacement takes any bytes; the others need UTF-8.
     fn map_into(&mut self, value: &[u8], out: &mut Vec<u8>) -> WcolResult<()> {
         match self {
-            Self::Regexp(replace) => replace.replace_into(value, out),
+            Self::ReplaceFirst(replace) => replace.replace_first(value, out),
+            Self::ReplaceAll(replace) => replace.replace_all(value, out),
             Self::Lower => cased_into(utf8(value)?, out, u8::to_ascii_lowercase, lower),
             Self::Upper => cased_into(utf8(value)?, out, u8::to_ascii_uppercase, upper),
             Self::Trim { ends, of } => {

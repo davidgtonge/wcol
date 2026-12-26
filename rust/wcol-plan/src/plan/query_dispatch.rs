@@ -300,7 +300,7 @@ pub(crate) fn parse_arranged<'s>(
     match sql.dialect {
         Dialect::DuckDb => {}
         #[cfg(feature = "trino")]
-        Dialect::Trino => from_trino(&mut written, tables, names)
+        Dialect::Trino => from_trino(&mut written, sql.text, tables, names)
             .map_err(|err| sql_error(err).context("Trino's SQL may mean another thing here"))?,
     }
     arrange(&mut written, tables, names).map_err(sql_error)?;

@@ -151,8 +151,7 @@ impl<'a> Parser<'a> {
             self.expect(TokKind::KwBy)?;
             // `ALL` is a keyword here: a column of that name is written `"all"`.
             let at = self.cur.start;
-            let quoted = self.lx.s[at..].starts_with('"');
-            if !quoted && self.eat_ident_word("all")? {
+            if self.eat_keyword("all")? {
                 grouped_all = Some(at);
             } else {
                 sets = self.parse_group_by(&mut group_by)?;

@@ -178,7 +178,7 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - A `DECIMAL` computed for a row has at most 18 digits after its point and must fit in 64 bits, or the query fails. DuckDB has 38 digits and 128 bits. A `SUM` may be larger.
 - `EXTRACT` takes the `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, `DOW`, `ISODOW`, `DOY`, `HOUR`, `MINUTE`, `SECOND` or `MILLISECOND` of a `DATE` or `TIMESTAMP`, as a whole number. Weeks are those of ISO 8601. `EPOCH` is a float, in seconds.
 - `DATE_TRUNC` of a `DATE` or `TIMESTAMP`, from `'year'` to `'millisecond'`, is a `TIMESTAMP`.
-- `DATE_DIFF` counts the boundaries crossed, and `DATE_SUB` the whole units, from `'year'` to `'millisecond'`: from 23:00 to 01:00 is a day by the first and none by the second.
+- `DATE_DIFF` counts the boundaries crossed, and `DATE_SUB` the whole units, from `'year'` to `'millisecond'`: from 23:00 to 01:00 is a day by the first and none by the second. Between two `TIMESTAMP`s in UTC with microseconds `DATE_SUB` is exact, and DuckDB's may differ.
 - `CAST(x AS DATE)` of a `TIMESTAMP` that is not in UTC is its day. A text column cannot be cast to a `DATE`.
 - `INTERVAL '1 year'`, `INTERVAL '3' MONTH`, `INTERVAL 5 DAY` and `'1 day'::INTERVAL` can be added to or taken from a `DATE` or `TIMESTAMP`, a literal or a column, which gives a `TIMESTAMP`, as in DuckDB: in microseconds, or in nanoseconds of a `TIMESTAMP` in nanoseconds. An interval is one constant: whole numbers of `microsecond`, `millisecond`, `second`, `minute`, `hour`, `day`, `week`, `month`, `quarter`, `year`, `decade`, `century` or `millennium`, singular or plural. Months are added first, and a day past the end of the new month becomes its last day: `DATE '2020-01-31' + INTERVAL 1 MONTH` is `2020-02-29 00:00:00`. A result past the range of a `TIMESTAMP` fails the query.
 - Infinite dates and times are not supported: `TIMESTAMP 'infinity' - INTERVAL 1 DAY` gives a finite time, where DuckDB gives `infinity`.
@@ -196,3 +196,51 @@ A query reads each column as its Parquet file declares it. WCOL reads flat colum
 - Unsigned integers of 32 or 64 bits, unless the file's statistics show that all values are below 2³¹ or 2⁶³.
 
 A query that reads one fails before it starts, and names the column and its type. A column that the query does not read may be of any type.
+
+## Trino's and Athena's SQL
+
+A build with the Cargo feature `wcol-plan/trino` can read queries as Trino's SQL, which is Athena's too. It gives Trino's answer, or refuses. The `wcol` command, the packages and jobs are built without it and read DuckDB's.
+
+It is a part of what the lists above run. These mean what they do in Trino:
+
+| Trino | Here |
+|---|---|
+| `day_of_week`, `dow` | 1 to 7, Sunday 7 |
+| `day_of_month`, `day_of_year`, `doy`, `week_of_year` | the same, also in `EXTRACT` |
+| `to_unixtime(t)`, `date(t)`, `mod(a, b)`, `approx_distinct(x)` | the same |
+| `date_trunc` of a `DATE` | a `DATE` |
+| `date_diff` | whole units, as `DATE_SUB` counts, from `'millisecond'` to `'year'` |
+| `trim`, `ltrim`, `rtrim` | line breaks and tabs are stripped too |
+| `regexp_like(x, p)`, `regexp_count(x, p)` | the same |
+| `regexp_replace(x, p, '$1')` | every match, its groups named by `$` |
+| `regexp_extract(x, p, 1)` | the group, or NULL without a match |
+| `concat`, `greatest`, `least` with a NULL | NULL |
+| `CAST(2.5 AS BIGINT)` of a `DOUBLE` | 3: a tie goes away from zero |
+| a column without a name | `_col0`, by its place; every name in lower case |
+
+Refused, as the answer would differ or might:
+
+- `/` that may be of two integers, or by 0; `%` that may be by 0.
+- A comparison, `MIN`, `MAX`, `GREATEST` or `LEAST` of a `DOUBLE` column, for its `NaN`.
+- Arithmetic of a number with a point, such as `x * 0.35`, which Trino does in decimal digits. Write `x * 35e-2`.
+- `DECIMAL`, `REAL`, `BOOLEAN`, `TIME` and `UUID` columns, and a `TIMESTAMP` in UTC or of nanoseconds.
+- `CAST(x AS TIMESTAMP)`, which rounds to milliseconds there, but of a text of at most three digits after the second.
+- A regular expression but of characters, `.`, `^`, a `$` at the end, sets such as `[a-z0-9]`, groups, `|`, repeats, and `(?i)` at the start. So `\d`, `\w` and `\s`, which by its source take digits, letters and spaces past ASCII in Trino, `\b`, `\p`, `(?s)`, lookaheads, `\1` and `a*+` are refused, and a repeat of what may be empty, as `(a*)+`.
+- `regexp_replace` and `regexp_count` of a pattern that may match nothing, as `x*`, and `regexp_extract` of a group that a match may leave out, as in `(a)?b`.
+- `regexp_split`, `regexp_extract_all` and `regexp_position`.
+- `GROUP BY ALL`, medians, quantiles, `STDDEV` and its kin, `ROLLUP`, `CUBE`, `GROUPING SETS`, `JOIN … USING` and `t.*`.
+- An alias that is also another column's name, or another alias.
+
+The answer still differs from Trino's in these:
+
+- `upper('ß')` is `ẞ`. In Trino it stays `ß`.
+- `approx_distinct` estimates in another way: close to the true count, but not Trino's number.
+- In `regexp_replace`, `regexp_extract` and `regexp_count`, `$` is the end of the text alone. In Trino it is also before a line break that ends the text, as `regexp_like` has it here too.
+- `(?i)` matches letter by letter. In Trino, `ss` may also match `ß`.
+- `SUM` and `AVG` of a `DOUBLE` may differ in their last digits, as they do in Trino from run to run.
+- `to_unixtime` takes a `TIMESTAMP` to be in UTC, where Trino takes the session's time zone. Of microseconds, its last digit may differ.
+- A `SUM` of integers past 64 bits is exact. Trino stops the query with an error.
+- A `TIMESTAMP` is read to its microsecond. Trino reads one of a Hive table to the millisecond, unless told otherwise.
+- What Trino turns away, WCOL may answer: a `DATE` compared with a text, `GROUP BY` of an alias, `concat` of numbers.
+
+These come from Trino's documentation and source. No Trino or Athena has been run beside WCOL to check them.

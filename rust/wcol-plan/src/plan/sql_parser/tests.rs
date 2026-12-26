@@ -92,6 +92,23 @@ fn limit_and_offset_in_either_order() {
         assert_eq!((query.limit, query.offset), (Some(10), Some(100)), "{sql}");
     }
     assert!(parse_query("SELECT COUNT(*) FROM hits LIMIT 1 LIMIT 2").is_err());
+    let query = parse_query("SELECT a FROM hits FETCH FIRST 3 ROWS ONLY").unwrap();
+    assert_eq!((query.limit, query.alias), (Some(3), None));
+}
+
+/// A word that goes on with a query, or in a TRIM, is a name in quotes.
+#[test]
+fn a_quoted_word_is_a_name() {
+    let query = parse_query(r#"SELECT a FROM hits "fetch" LIMIT 1"#).unwrap();
+    assert_eq!(query.alias, Some(Ident("fetch")));
+    for word in ["both", "leading", "trailing"] {
+        let sql = format!(r#"SELECT TRIM("{word}") FROM hits"#);
+        let trimmed = Expr::Call {
+            name: Ident("TRIM"),
+            args: vec![Expr::Ident(Ident(word))],
+        };
+        assert_eq!(parse_query(&sql).unwrap().select[0].expr, trimmed);
+    }
 }
 
 #[test]

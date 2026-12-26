@@ -254,31 +254,8 @@ pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, '
 #[cfg(feature = "trino")]
 pub(super) fn visit_queries<'a>(query: &mut Written<'a>, visit: &mut impl FnMut(&mut Written<'a>)) {
     visit(query);
-    let mut nested = Vec::new();
-    for expr in exprs_mut(query) {
-        subqueries(expr, &mut nested);
-    }
-    for (_, query) in nested {
-        visit_queries(query, visit);
-    }
-    for cte in &mut query.from.with {
-        visit_queries(&mut cte.query, visit);
-    }
-    let mut sources = vec![&mut query.from.source];
-    while let Some(source) = sources.pop() {
-        match source {
-            Source::Nested { query, .. } => visit_queries(query, visit),
-            Source::SetOp(set_op) => {
-                for operand in &mut set_op.operands {
-                    visit_queries(&mut operand.query, visit);
-                }
-            }
-            Source::Join(join) => {
-                let Join { left, right, .. } = &mut **join;
-                sources.extend([&mut left.source, &mut right.source]);
-            }
-            Source::Named(_) | Source::OneRow => {}
-        }
+    for (_, nested) in nested_mut(query) {
+        visit_queries(nested, visit);
     }
 }
 

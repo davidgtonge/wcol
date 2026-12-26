@@ -34,10 +34,10 @@ fn a_replacement_writes_within_its_growth() {
         ("^", r"\0x"),
         ("(.*)", r"\0\1"),
     ] {
-        let mut replace = Replace::new(pattern, replacement, Matches::First).unwrap();
+        let mut replace = Replace::new(pattern, replacement).unwrap();
         for value in ["", "a", "aaaa", "http://www.x.org/y", "ab\nab"] {
             let mut out = Vec::new();
-            replace.replace_into(value.as_bytes(), &mut out);
+            replace.replace_first(value.as_bytes(), &mut out);
             let most = Growth::of(&regexp(pattern, replacement))
                 .most(value.len(), 1)
                 .unwrap();

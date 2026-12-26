@@ -175,7 +175,7 @@ impl Columns<'_, '_> {
         };
         let (pattern, flags) = regex_options(pattern, &options.replace('g', ""))?;
         let pattern = format!("{flags}{pattern}");
-        Replace::new(&pattern, replacement, matches).map_err(|why| {
+        Replace::new(&pattern, replacement).map_err(|why| {
             let refused = "a REGEXP_REPLACE pattern or rewrite the scan cannot run as RE2 does";
             PlanError::UnsupportedFor(refused, why.to_string().into())
         })?;
@@ -376,7 +376,7 @@ impl Columns<'_, '_> {
     /// `text`'s last `length` code points, or all of it.
     fn last(&mut self, text: &Expr<'_>, length: i64) -> Result<u32, PlanError> {
         let (pattern, group) = (format!("(?s)^.*(.{{{length}}})$"), r"\1");
-        Replace::new(&pattern, group, Matches::First)
+        Replace::new(&pattern, group)
             .map_err(|_| PlanError::Unsupported("the last of so many characters"))?;
         self.resolve(&replaced(text, &pattern, group))
     }

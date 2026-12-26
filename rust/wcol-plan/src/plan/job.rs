@@ -263,7 +263,9 @@ fn parse_request(value: &Value) -> WcolResult<JobRequest> {
             if let Ok((query, _)) =
                 unnest(*query, &[], &names).and_then(|query| inline(&query, &[]))
             {
-                if let Some(table) = query.from.table().filter(|table| table.0 != source.table) {
+                if let Some(table) = (query.from.table())
+                    .filter(|table| !table.0.eq_ignore_ascii_case(&source.table))
+                {
                     return Err(bad_input(format!(
                         "FROM {} is not a table in sources",
                         table.0

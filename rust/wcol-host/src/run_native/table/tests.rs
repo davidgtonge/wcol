@@ -24,6 +24,9 @@ const GROWTH: GrowPlan = GrowPlan {
     or_spill_rows: false,
 };
 
+/// What a run takes of a task that spills.
+const RUN: u64 = 6;
+
 const BLOCKED: State = Life::Parked {
     task: (),
     queued: false,
@@ -51,7 +54,7 @@ enum Event {
 }
 
 /// The tasks of a model, all but the last `others` of them scans, and the budget they share.
-/// The first `readers` read.
+/// The first `readers` read, and the others' growths, refused, make them spill rows.
 #[derive(Clone, Copy, Debug)]
 struct Shape {
     tasks: usize,
@@ -59,6 +62,12 @@ struct Shape {
     others: usize,
     turns: Turns,
     budget: u64,
+}
+
+impl Shape {
+    fn scans(self, at: usize) -> bool {
+        at + self.others < self.tasks
+    }
 }
 
 /// How far a task is with its growth.
@@ -129,7 +138,8 @@ impl Model {
         let floor = |at| Floor {
             bytes: FLOOR,
             outputs: OUTPUTS,
-            scan: (at + shape.others < shape.tasks).then_some(scan),
+            run: if shape.scans(at) { 0 } else { RUN },
+            scan: shape.scans(at).then_some(scan),
         };
         let floors = (0..shape.tasks).map(floor).collect();
         let pool = Pool::new(shape.budget, 0, floors).unwrap();
@@ -256,7 +266,11 @@ impl Model {
             }
             Event::Grow(at) => {
                 self.tasks[at].growth = Growth::Asked;
-                if let Some(ok) = table.pool.grow(at, GROWTH) {
+                let plan = GrowPlan {
+                    or_spill_rows: !self.shape.scans(at),
+                    ..GROWTH
+                };
+                if let Some(ok) = table.pool.grow(at, plan) {
                     self.answer(at, Grant::of(ok));
                 }
             }
@@ -503,8 +517,8 @@ fn explore(shape: Shape, places: &mut HashSet<Place>, turns: &mut HashSet<Turn>)
 
 /// Two tasks that read, then three, one of which reads where they take turns. Scans whose
 /// growths wait for room, beside a task whose growth is refused where it does not fit, the
-/// budget with room for one growth; and scans that take turns, the budget with room for one at
-/// a time.
+/// budget with room for one growth; scans that take turns, the budget with room for one at a
+/// time; and two tasks that spill beside a scan, each keeping room for the other's run.
 #[test]
 fn no_sequence_of_events_breaks_the_table_of_two_tasks_or_three() {
     let shape = |tasks, readers, others, turns, budget| Shape {
@@ -519,6 +533,7 @@ fn no_sequence_of_events_breaks_the_table_of_two_tasks_or_three() {
         shape(2, 2, 0, Turns::Allowed, 18),
         shape(3, 0, 1, Turns::Never, 44),
         shape(3, 1, 1, Turns::Allowed, 28),
+        shape(3, 0, 2, Turns::Never, 54),
     ];
     let (mut places, mut turns) = (HashSet::new(), HashSet::new());
     for shape in shapes {

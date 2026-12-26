@@ -22,37 +22,4 @@ export class ParquetUploadSink {
   async abort(_error: unknown): Promise<void> {
     await this.port.abort();
   }
-
-  /** Completed multipart parts, including the short tail after `finish`. */
-  parts(): number {
-    return this.port.snapshot().parts;
-  }
-}
-
-/** Shard metadata written only after the multipart upload has completed. */
-export type ParquetShardPart = {
-  objectKey: string;
-  bytes: number;
-  taskId: number;
-  parts: number;
-  partitionValues: string[];
-};
-
-/**
- * Complete the R2 upload, then build the shard receipt.
- * A failed `complete` throws, so the caller has no receipt to record.
- */
-export async function finishParquetShard(
-  sink: ParquetUploadSink,
-  objectKey: string,
-  taskId: number,
-): Promise<ParquetShardPart> {
-  const bytes = await sink.finish();
-  return {
-    objectKey,
-    bytes,
-    taskId,
-    parts: sink.parts(),
-    partitionValues: [],
-  };
 }

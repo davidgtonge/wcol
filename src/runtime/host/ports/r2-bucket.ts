@@ -9,7 +9,7 @@ export type R2MultipartUpload = {
   abort(): Promise<void>;
 };
 
-export type R2ObjectBody = {
+type R2ObjectBody = {
   size?: number;
   etag?: string;
   httpEtag?: string;

@@ -17,7 +17,7 @@ type PipeCloseReason = {
   message: string;
 };
 
-export type BoundedBytePipeMetrics = {
+type BoundedBytePipeMetrics = {
   peakBufferedBytes: number;
   bytesWritten: number;
   bytesRead: number;

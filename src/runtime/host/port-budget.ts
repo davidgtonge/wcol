@@ -7,7 +7,7 @@
 
 const KiB = 1024;
 
-export type PortBudget = { readonly totalBytes: number; readonly minBytes: number; readonly maxBytes: number };
+type PortBudget = { readonly totalBytes: number; readonly minBytes: number; readonly maxBytes: number };
 
 /**
  * A reducer's read-ahead on each scan edge, in front of its input slot. The RPC body arrives

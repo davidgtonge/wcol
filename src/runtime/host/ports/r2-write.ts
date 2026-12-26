@@ -10,7 +10,7 @@ import { WcolError } from "../../error-class.ts";
 export const R2_PART_SIZE = 8 * 1024 * 1024;
 /** R2's smallest non-final part. */
 export const R2_MIN_PART_SIZE = 5 * 1024 * 1024;
-export const R2_MAX_PARTS = 10_000;
+const R2_MAX_PARTS = 10_000;
 /** Backoff before the second part attempt; it doubles for each one after. */
 const PART_RETRY_MS = 100;
 
@@ -27,15 +27,7 @@ export interface R2MultipartSession {
   abort(uploadId: string): Promise<void>;
 }
 
-export type R2MultipartSnapshot = {
-  stagedBytes: number;
-  inFlightBytes: number;
-  parts: number;
-  bytesAccepted: number;
-  peakAccountedBytes: number;
-};
-
-export type ByteCharge = {
+type ByteCharge = {
   charge(bytes: number): void;
   release(bytes: number): void;
 };
@@ -55,7 +47,6 @@ export class R2MultipartWritePort {
   private closed = false;
   private failed = false;
   private inFlightBytes = 0;
-  private bytesAccepted = 0;
   private peakAccountedBytes = 0;
 
   constructor(
@@ -74,14 +65,9 @@ export class R2MultipartWritePort {
     }
   }
 
-  snapshot(): R2MultipartSnapshot {
-    return {
-      stagedBytes: this.filled,
-      inFlightBytes: this.inFlightBytes,
-      parts: this.parts.length,
-      bytesAccepted: this.bytesAccepted,
-      peakAccountedBytes: this.peakAccountedBytes,
-    };
+  /** The most bytes held at once, staged and in flight: tests hold it to one part. */
+  snapshot(): { peakAccountedBytes: number } {
+    return { peakAccountedBytes: this.peakAccountedBytes };
   }
 
   async write(chunk: Uint8Array): Promise<void> {
@@ -93,7 +79,6 @@ export class R2MultipartWritePort {
       this.buffer.set(chunk.subarray(offset, offset + n), this.filled);
       this.filled += n;
       offset += n;
-      this.bytesAccepted += n;
       this.noteAccounted();
     }
     if (this.filled === this.partBytes) await this.flushFullPart();

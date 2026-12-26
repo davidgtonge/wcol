@@ -6,7 +6,7 @@
 export type TaskRole = "scan" | "reducer";
 
 /** One task's timing record, as a node writes it (`TaskTimingRecord`), with its role. */
-export type TaskUsageInput = {
+type TaskUsageInput = {
   readonly role: TaskRole;
   readonly startedAt: number;
   readonly endedAt: number;
@@ -20,7 +20,7 @@ export type TaskUsageInput = {
   };
 };
 
-export type RoleUsage = {
+type RoleUsage = {
   readonly tasks: number;
   /** Sum of each task's wall time from start to end. */
   readonly busyMs: number;

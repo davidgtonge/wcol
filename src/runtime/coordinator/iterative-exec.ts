@@ -39,7 +39,7 @@ export type IterativeCheckpoint<State> = {
   }): Promise<void>;
 };
 
-export type IterativeExecResult<State> = {
+type IterativeExecResult<State> = {
   state: State;
   iterations: number;
   converged: boolean;

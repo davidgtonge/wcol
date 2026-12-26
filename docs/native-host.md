@@ -269,11 +269,11 @@ leaves the slot as it was:
 and what every executor does to them together (a wake, a start, a pass's end, a task's end, an
 answer to the growths that waited). What is done as a task asks for it, a commit or a growth the
 pool answers at once, goes straight back to its pass (`Host`) and never waits in the table. Any
-other completion waits there for its task, and wakes it. A read that lands for a task that has
-finished is a case of its own: the table gives it back to its caller, which drops it with no lock
-held. Any other completion for one is a `BadTransition` too. A scan that has
-the rows its limit takes ends with the reads it made ahead still out, so until each lands the
-run holds more than the pool says, by at most the scan's window of reads
+other completion waits there for its task, and wakes it. A read that lands, or fails, for a task
+that has finished is a case of its own: the table gives it back to its caller, which drops it
+with no lock held. Any other completion for one is a `BadTransition` too. A scan that has the
+rows its limit takes ends with the reads it made ahead still out, so until each lands the run
+holds more than the pool says, by at most the scan's window of reads
 (`a_scan_with_its_rows_ends_while_reads_it_made_ahead_are_out`).
 
 What a run does when no task is ready is one decision for both executors

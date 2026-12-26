@@ -13,7 +13,7 @@ use wcol_exec::stream_pool::{
 };
 use wcol_exec::transport::port_budget::Slots;
 use wcol_exec::transport::spill::{
-    decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, SPILL_OP_GROW,
+    decode_grow, decode_run_put_open, decode_run_read_open, GrowPlan, HostAnswer, SPILL_OP_GROW,
     SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
 };
 
@@ -345,9 +345,13 @@ impl<W: Write> Task<W> {
                     .measured
                     .heap(|| session.read_give_back(ticket, buf, len)),
                 Completion::Spill { ok, waited } => {
+                    let answer = match self.spill.op {
+                        SpillOp::Asked => HostAnswer::growth(ok),
+                        SpillOp::None | SpillOp::Out | SpillOp::Granted => HostAnswer::run(ok),
+                    };
                     self.spill.op = self.spill.op.completed(ok);
                     self.measured.spill_wait += waited;
-                    self.measured.heap(|| session.complete_spill(ok))
+                    self.measured.heap(|| session.complete_spill(answer))
                 }
                 Completion::Failed(error) => return Err(task_error(self.id, error)),
             };

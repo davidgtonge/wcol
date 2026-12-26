@@ -13,21 +13,43 @@ pub const SPILL_OP_RUN_READ: u8 = 7;
 /// task spills instead if it can ([`Room`]).
 pub const SPILL_OP_GROW: u8 = 8;
 
-/// A host's answer to what a task waited on it for, a growth or a run's operation: it did it,
-/// or it did not. A growth not done is refused; a run's operation not done has failed.
+/// A host's answer to what a task waited on it for. It says what it answers, so a run's
+/// operation done is never taken for a growth granted while its bytes are still lent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostAnswer {
+    Growth(Grant),
+    Run(RunOutcome),
+}
+
+/// The answer to a growth ([`SPILL_OP_GROW`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grant {
+    Granted,
+    Refused,
+}
+
+/// The answer to a run's put, commit or read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunOutcome {
     Done,
-    NotDone,
+    Failed,
 }
 
 impl HostAnswer {
-    /// A host's `ok`, as a session's caller gives it.
-    pub fn of(ok: bool) -> Self {
-        match ok {
-            true => Self::Done,
-            false => Self::NotDone,
-        }
+    /// A host's `ok` to a growth.
+    pub fn growth(ok: bool) -> Self {
+        Self::Growth(match ok {
+            true => Grant::Granted,
+            false => Grant::Refused,
+        })
+    }
+
+    /// A host's `ok` to a run's operation.
+    pub fn run(ok: bool) -> Self {
+        Self::Run(match ok {
+            true => RunOutcome::Done,
+            false => RunOutcome::Failed,
+        })
     }
 }
 
@@ -119,12 +141,12 @@ impl Room {
 
     /// The host granted the growth asked for, or refused it: an error, for a task whose rows
     /// have nowhere to go.
-    pub(crate) fn answer(&mut self, answer: HostAnswer) -> WcolResult<()> {
+    pub(crate) fn answer(&mut self, grant: Grant) -> WcolResult<()> {
         let (extra, _) = self
             .asking
             .take()
             .ok_or("a growth answered with none asked for")?;
-        if answer == HostAnswer::NotDone {
+        if grant == Grant::Refused {
             return Err(WcolError::new(
                 ErrorClass::Refused,
                 format!(

@@ -15,9 +15,9 @@
 //! [`Reducer::pending_write`]: wcol_aggregate::Reducer::pending_write
 
 use crate::transport::spill::{
-    encode_grow, encode_run_put_open, encode_run_read_open, run_object_key, GrowPlan, HostAnswer,
-    RunParts, RunPutPlan, RunReadPlan, SPILL_OP_GROW, SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT,
-    SPILL_OP_RUN_READ,
+    encode_grow, encode_run_put_open, encode_run_read_open, run_object_key, Grant, GrowPlan,
+    HostAnswer, RunOutcome, RunParts, RunPutPlan, RunReadPlan, SPILL_OP_GROW, SPILL_OP_RUN_COMMIT,
+    SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
 };
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
@@ -209,14 +209,15 @@ impl Spill {
             .exposed
             .take()
             .ok_or_else(|| WcolError::from("spill complete with no pending op"))?;
-        if answer == HostAnswer::NotDone {
-            return Ok(match then {
-                Then::Grown => Next::Refused,
-                _ => Next::Failed,
-            });
-        }
-        match then {
-            Then::Write | Then::Put | Then::Commit => {
+        match (answer, then) {
+            (HostAnswer::Growth(Grant::Granted), Then::Grown)
+            | (HostAnswer::Run(RunOutcome::Done), Then::Filled) => Ok(Next::Done),
+            (HostAnswer::Growth(Grant::Refused), Then::Grown) => Ok(Next::Refused),
+            (HostAnswer::Growth(_), _) | (HostAnswer::Run(_), Then::Grown) => Err(WcolError::from(
+                format!("the host answered {answer:?} to {then:?}"),
+            )),
+            (HostAnswer::Run(RunOutcome::Failed), _) => Ok(Next::Failed),
+            (HostAnswer::Run(RunOutcome::Done), Then::Write | Then::Put | Then::Commit) => {
                 let w = self.writing()?;
                 self.writing = Some(Writing {
                     parts_sent: w.parts_sent + 1,
@@ -232,12 +233,11 @@ impl Spill {
                     }
                 }
             }
-            Then::Sealed => {
+            (HostAnswer::Run(RunOutcome::Done), Then::Sealed) => {
                 self.writing()?;
                 self.writing = None;
                 Ok(Next::Done)
             }
-            Then::Filled | Then::Grown => Ok(Next::Done),
         }
     }
 

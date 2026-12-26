@@ -7,7 +7,7 @@
 
 use super::aggregate::group_operand;
 use super::exact::exact_number;
-use super::{Columns, OutputSource, PlanError, TYPED};
+use super::{Columns, Numbers, OutputSource, PlanError, TYPED};
 use crate::plan::logical::Aggregate;
 use crate::plan::sql_parser::{Expr, Number};
 use wcol_data::catalog::ColumnKind;
@@ -209,7 +209,7 @@ impl Columns<'_, '_> {
     /// Whether the scan computes column `id` in 32 bits: a table's INT32, or a constant it holds.
     fn narrow(&self, id: u32) -> bool {
         match self.table.get(id as usize) {
-            Some(column) => column.narrow,
+            Some(column) => column.numbers == Some(Numbers::Int32),
             None => self
                 .constant(id)
                 .is_some_and(|value| i32::try_from(value).is_ok()),

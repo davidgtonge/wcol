@@ -56,14 +56,23 @@ pub(super) fn ons_mut<'q, 'a>(source: &'q mut Source<'a>) -> Vec<&'q mut Expr<'a
         .collect()
 }
 
-/// The expressions of `query`'s own clauses, a JOIN's ON among them.
-pub(super) fn exprs<'q, 'a>(query: &'q Written<'a>) -> Vec<&'q Expr<'a>> {
-    let on = match &query.from.source {
-        Source::Join(join) => join.on.as_ref(),
-        _ => None,
+/// The ON of `source`, a JOIN, and of each JOIN that is a side of it, as [`ons_mut`] gives them.
+fn ons<'q, 'a>(source: &'q Source<'a>) -> Vec<&'q Expr<'a>> {
+    let Source::Join(join) = source else {
+        return Vec::new();
     };
+    (join.on.iter())
+        .chain(ons(&join.left.source))
+        .chain(ons(&join.right.source))
+        .collect()
+}
+
+/// The expressions of `query`'s own clauses, the ON of each of its JOINs among them, as
+/// [`exprs_mut`] gives them: a JOIN that is a side of another has its ON until it is nested
+/// apart ([`super::nest_join`]), and a rewrite before that reads it too.
+pub(super) fn exprs<'q, 'a>(query: &'q Written<'a>) -> Vec<&'q Expr<'a>> {
     (query.select.iter().map(|item| &item.expr))
-        .chain(on)
+        .chain(ons(&query.from.source))
         .chain(&query.where_)
         .chain(&query.group_by)
         .chain(&query.having)

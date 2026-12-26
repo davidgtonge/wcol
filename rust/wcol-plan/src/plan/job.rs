@@ -4,7 +4,7 @@
 //! SQL still chooses the rows. This module checks the request and, once the caller
 //! has the query's output field names, binds `partitionBy` to those fields.
 
-use crate::plan::refusal::bad_input;
+use crate::plan::refusal::{bad_input, refused};
 use std::collections::BTreeSet;
 
 use serde_json::Value;
@@ -238,8 +238,10 @@ fn parse_request(value: &Value) -> WcolResult<JobRequest> {
             options,
             query,
             query_sql,
+            // Refused, as a query the parser does not read is (`parse_arranged`): it reads a subset
+            // of SQL, and its failure does not tell a mistyped statement from a valid one outside it.
         } = parse_statement(sql_text)
-            .map_err(|err| bad_input(format!("sql parse error at {}: {}", err.at, err.msg)))?
+            .map_err(|err| refused(format!("sql parse error at {}: {}", err.at, err.msg)))?
         {
             if obj.get("output").is_some() {
                 return Err(bad_input("CREATE MODEL does not take an output sink"));

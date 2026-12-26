@@ -34,6 +34,7 @@ def fails(sql, code, message, table=TINY, **options):
 def test_a_failure_says_what_kind_it_is():
     fails("SELECT nope FROM t", "WCOL_BAD_INPUT", 'unknown column "nope"')
     fails("SELECT FROM WHERE", "WCOL_REFUSED", ".")
+    fails("SELECT COUNT(*) FROM t WHERE x = 'y", "WCOL_BAD_INPUT", "invalid sql: unterminated string literal at 33")
     fails(COUNT, "WCOL_BAD_INPUT", r"^none\.parquet: ", table="none.parquet")
     fails(COUNT, "WCOL_BAD_INPUT", "not a Parquet file", table=ROOT / "README.md")
     fails(LONG, "WCOL_REFUSED", "limit is 1048576", table=HITS, memory=2**20)

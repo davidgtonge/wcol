@@ -132,7 +132,7 @@ export class WcolError extends Error {
   code:
     /** WCOL does not run this query, or not within this memory. */
     | 'WCOL_REFUSED'
-    /** A file that is not there, or not Parquet or CSV, or data that is not valid. */
+    /** A file that is not there, or not Parquet or CSV, data that is not valid, or text that is not SQL. */
     | 'WCOL_BAD_INPUT'
     /** The machine failed it, such as a full disk, or a file was written to: try again. */
     | 'WCOL_RETRYABLE'

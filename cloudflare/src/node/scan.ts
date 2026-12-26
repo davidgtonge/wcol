@@ -8,6 +8,7 @@ import { createScanEdges } from "../../../src/runtime/host/scan-edges.ts";
 import { type PoolStats } from "../../../src/runtime/host/stream-pool.ts";
 import { reducerStub, type ReducerRuntime } from "./session.ts";
 import { type GraphTaskEnv, type RunTaskHandle, type RunTaskOnNodeOptions } from "./types.ts";
+import type { EdgeAdmit, ScanReceipt } from "./receipts.ts";
 import { traceObjectKey } from "./records.ts";
 import { eventLoopYield, nextUnitFromCoordinator, sourceReader, streamed } from "./program.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
@@ -55,7 +56,7 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
   }
   // Asked now so the answer is in hand when the scan reports; one fetch per isolate.
   const colo = coloOnce();
-  const admits: { partition: number; waitMs: number; sentAt: number }[] = [];
+  const admits: EdgeAdmit[] = [];
   let bytes = 0;
   const owns = hooks?.ownsSession ?? (() => true);
   const scanAbort = new AbortController();
@@ -155,10 +156,10 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
       endAt: Date.now(),
       partitions: edges.opened().length,
       claims,
-      profile: pool?.profile,
-      steps: pool?.steps,
-      maxStepMs: pool?.maxStepMs,
-      maxSyncMs: pool?.maxSyncMs,
+      profile: pool.profile,
+      steps: pool.steps,
+      maxStepMs: pool.maxStepMs,
+      maxSyncMs: pool.maxSyncMs,
       // Linear memory never shrinks, so this is the scan's peak.
       wasmMemoryBytes: wasm.memory.buffer.byteLength,
       // Edge bytes buffered in this scan's pipes: its host bytes outside Wasm.
@@ -177,9 +178,9 @@ export async function runTaskOnNode(options: RunTaskOnNodeOptions): Promise<RunT
           colo: await colo,
           invokedSlots: [params.slot],
           admits,
-          sourceReads: pool?.profile.reads,
-          sourceReadBytes: pool?.profile.readBytes,
-        }),
+          sourceReads: pool.profile.reads,
+          sourceReadBytes: pool.profile.readBytes,
+        } satisfies ScanReceipt),
       ),
     );
   };

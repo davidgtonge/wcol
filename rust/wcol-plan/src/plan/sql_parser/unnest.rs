@@ -34,7 +34,7 @@ use super::union::{each_once, sides, union, unwrap};
 use super::walk::{children, nested_mut, visit_all, visit_mut};
 use super::{
     Expr, Ident, Join, JoinKind, Joined, Names, OrderItem, PlanError, Query, SelectItem, SetOpKind,
-    Source, Subquery, Written,
+    Source, Subquery, TableShape, Written,
 };
 use wcol_predicate::CmpOp;
 
@@ -46,8 +46,13 @@ pub(super) type Ctes<'a> = Vec<(Ident<'a>, Option<Written<'a>>)>;
 /// subquery fused where it can be, else joined or refused, its expressions over groups that the
 /// finaliser does not compute apart from them, a constant beside its keys one of them, and its
 /// ranks cut to what their readers keep; the names of the columns it makes up kept in `names`.
-pub fn unnest<'a>(mut query: Written<'a>, names: &'a Names) -> Result<Written<'a>, PlanError> {
-    rewrite(&mut query, &Vec::new(), names)?;
+/// `tables` are those of the job.
+pub fn unnest<'a>(
+    mut query: Written<'a>,
+    tables: &[TableShape<'_>],
+    names: &'a Names,
+) -> Result<Written<'a>, PlanError> {
+    rewrite(&mut query, &Vec::new(), tables, names)?;
     quantiles_counted(&mut query, names)?;
     expressions_apart(&mut query, names);
     constant_keys(&mut query);
@@ -69,6 +74,7 @@ pub fn unnest<'a>(mut query: Written<'a>, names: &'a Names) -> Result<Written<'a
 fn rewrite<'a>(
     query: &mut Written<'a>,
     outer: &Ctes<'a>,
+    tables: &[TableShape<'_>],
     names: &'a Names,
 ) -> Result<(), PlanError> {
     if let Some(reader) = kept_rows(query, names)? {
@@ -88,7 +94,7 @@ fn rewrite<'a>(
     let declared: Vec<_> = with.map(|cte| (cte.name, cte.columns.is_empty())).collect();
     let mut ctes = outer.clone();
     for (at, (_, nested)) in nested_mut(query).into_iter().enumerate() {
-        rewrite(nested, &ctes, names)?;
+        rewrite(nested, &ctes, tables, names)?;
         if let Some(&(name, plain)) = declared.get(at) {
             ctes.push((name, plain.then(|| nested.clone())));
         }
@@ -98,7 +104,7 @@ fn rewrite<'a>(
     join(query, &ctes, names);
     sets_as_exists(query);
     extremes(query);
-    semi_join(query, &ctes)?;
+    semi_join(query, &ctes, tables)?;
     exists_to_in(query, &ctes)?;
     ranks(query, &ctes, names);
     scalars(query, &ctes, names)?;

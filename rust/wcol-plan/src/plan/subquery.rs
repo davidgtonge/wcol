@@ -2,13 +2,16 @@
 //! step of the job ([`crate::plan::job_plan`]): a graph of its own, run before the next is
 //! planned. A subquery in an expression, `x [NOT] IN (SELECT ...)` or `(SELECT ...)`, prints
 //! its rows for the host to hand back, and its values then stand in its place as literals
-//! ([`inline`]); one the footer answers runs no graph. A CTE or derived table that groups or
-//! cuts its rows writes them as Parquet, which the host keeps for the job's later graphs and
-//! whose footers it hands back; its readers read that table, as they read the job's own.
+//! ([`inline`]); one the footer answers runs no graph. A set that may be too large to list is
+//! written as a table, which its reader is joined to if it is, and listed from if not. A CTE or
+//! derived table that groups or cuts its rows writes them as Parquet, which the host keeps for the
+//! job's later graphs and whose footers it hands back; its readers read that table, as they read
+//! the job's own.
 //!
 //! [`inline`]: crate::plan::sql_parser::inline
 
 use crate::plan::refusal::{bad_input, refused};
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -19,11 +22,13 @@ use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::ExecutionPlan;
 use crate::plan::job_plan::take_footers;
 use crate::plan::join_plan::plan_join;
-use crate::plan::physical_plan::{GroupBytes, PhysicalPlannerConfig, Sink, WcolPhysicalPlan};
+use crate::plan::physical_plan::{
+    GroupBytes, PhysicalPlannerConfig, Sink, WcolPhysicalPlan, ESTIMATED_GROUP_BYTES,
+};
 use crate::plan::query_dispatch::{plan_inlined, plan_logical_job, sql_error, Table};
 use crate::plan::result::row_frames;
 use crate::plan::sql_parser::{
-    excluded, one_value, set_joined, subquery, Answer, Expr, Inlined, Nesting, NumberKind,
+    excluded, listed, one_value, set_joined, subquery, Answer, Expr, Inlined, Nesting, NumberKind,
     OutputItem, Reads, Source, TableShape, Value, Written,
 };
 use crate::plan::table_files::{TableFile, TableFiles};
@@ -34,6 +39,7 @@ use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{Entry, OwnedWcolBatch, RowBatchWcsIngress};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
 use wcol_exec::tasks::finalise::coordinator::ExportFormat;
+use wcol_exec::tasks::join::joins_on;
 use wcol_parquet::Plan;
 
 /// The most a subquery's values may take compiled as an IN list ([`wcol_predicate::in_bytes`]),
@@ -152,16 +158,13 @@ impl Sources {
         let own = self.tables.iter().filter(|table| table.is_own());
         own.filter_map(|table| {
             let files = &table.files;
-            let (_, first) = files.first()?;
+            let leaves = files.first()?.1.leaves();
             Some(TableShape {
                 name: &table.name,
-                columns: first
-                    .leaves()
-                    .iter()
-                    .map(|leaf| leaf.name.as_str())
-                    .collect(),
+                columns: leaves.iter().map(|leaf| leaf.name.as_str()).collect(),
+                joins_on: leaves.iter().map(|leaf| joins_on(leaf.physical)).collect(),
                 #[cfg(feature = "trino")]
-                alike: first.leaves().iter().map(alike).collect(),
+                alike: leaves.iter().map(alike).collect(),
                 rows: files.iter().map(|(_, file)| file.rows()).sum(),
                 values: Box::new(|leaf| integers_between(files, leaf)),
             })
@@ -221,31 +224,84 @@ pub enum Answered<'s, 'a> {
     Next(ExecutionPlan, Vec<ResultColumn>, GroupBytes),
 }
 
+/// A nested query's graph, its physical plan and the columns it gives.
+type Step = (ExecutionPlan, WcolPhysicalPlan, StepColumns);
+
+/// Why no more nested queries are answered.
+enum Stop {
+    /// A step is yet to run.
+    Run(Box<Step>),
+    Failed(WcolError),
+}
+
+impl<E: Into<WcolError>> From<E> for Stop {
+    fn from(error: E) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+/// What a job's steps gave, in the order they ran, but for those already taken.
+struct Given<'s>(&'s [&'s [u8]]);
+
+impl<'s> Given<'s> {
+    /// What `step`, the job's next, gave, or the footer in its place, and its columns.
+    fn take(&mut self, step: Step) -> Result<(Cow<'s, [u8]>, StepColumns), Stop> {
+        match (step, self.0) {
+            ((ExecutionPlan::Footer(rows), _, columns), _) => Ok((Cow::Owned(rows), columns)),
+            ((_, _, columns), [given, rest @ ..]) => {
+                self.0 = rest;
+                Ok((Cow::Borrowed(given), columns))
+            }
+            (step, []) => Err(Stop::Run(Box::new(step))),
+        }
+    }
+}
+
 /// The queries nested in `written`, answered in id order over `sources`: from the footer where it
 /// answers a subquery, else from the next of `steps`, the root rows of a subquery's graph or the
 /// footers of the table a table step wrote, which `sources` gains. The first left without an
-/// answer is the graph to run next. A set an IN tests that is past its cap runs again, as a table
-/// that query is then joined to ([`set_joined`]).
+/// answer is the graph to run next.
 pub fn answer_subqueries<'s, 'a>(
-    mut written: Written<'a>,
+    written: Written<'a>,
     sources: &mut Sources,
     steps: &'s [&'s [u8]],
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
 ) -> WcolResult<Answered<'s, 'a>> {
+    let mut given = Given(steps);
+    match answer_each(written, sources, &mut given, batch_rows, config) {
+        Ok((written, answers)) => Ok(Answered::All(Box::new(written), answers, given.0)),
+        Err(Stop::Run(step)) => {
+            let (exec, plan, columns) = *step;
+            let group_bytes = plan.estimated_group_bytes();
+            Ok(Answered::Next(exec, columns.results, group_bytes))
+        }
+        Err(Stop::Failed(error)) => Err(error),
+    }
+}
+
+/// [`answer_subqueries`]: the query, joined to each set past a list's cap ([`set_joined`]), and
+/// the answers.
+fn answer_each<'a>(
+    mut written: Written<'a>,
+    sources: &mut Sources,
+    given: &mut Given<'_>,
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> Result<(Written<'a>, Vec<Answer>), Stop> {
     let mut answers: Vec<Answer> = Vec::new();
-    let mut ran = 0;
     loop {
         let id = answers.len();
         let Some(nested) = subquery(&written, id, &answers).map_err(sql_error)? else {
-            return Ok(Answered::All(Box::new(written), answers, &steps[ran..]));
+            return Ok((written, answers));
         };
         let nesting = nested.nesting;
         if nesting == Nesting::Merged {
             answers.push(Answer::Merged);
             continue;
         }
-        let (exec, plan, columns) = match nesting {
+        let cut = nested.query.limit.is_some_and(|rows| rows <= MAX_VALUES);
+        let step = match nesting {
             Nesting::Operand { first, count } => {
                 let operand = |id| {
                     let found = subquery(&written, id, &answers).map_err(sql_error)?;
@@ -257,46 +313,78 @@ pub fn answer_subqueries<'s, 'a>(
             }
             _ => plan_nested(nested, sources, batch_rows, config)?,
         };
-        let step = match (&exec, steps.get(ran)) {
-            (ExecutionPlan::Footer(rows), _) => rows.as_slice(),
-            (ExecutionPlan::Graph { .. }, Some(step)) => {
-                ran += 1;
-                step
+        if nesting == Nesting::Listed && !cut && may_be_past_cap(&step.1) {
+            if let Some(joined) = set_joined(&written, id) {
+                let answer = answer_set(&joined, &answers, sources, given, batch_rows, config)?;
+                if matches!(answer, Answer::Table(_)) {
+                    written = joined;
+                }
+                answers.push(answer);
+                continue;
             }
-            (ExecutionPlan::Graph { .. }, None) => {
-                let group_bytes = plan.estimated_group_bytes();
-                return Ok(Answered::Next(exec, columns.results, group_bytes));
-            }
-        };
+        }
+        let (rows, columns) = given.take(step)?;
         let table = match nesting {
             Nesting::Table => Some(id),
             Nesting::Operand { first, .. } => Some(first),
             _ => None,
         };
         if let Some(table) = table {
-            let table = sources.add(table, step, columns)?;
-            let files = sources.table(&table)?.files();
-            let null = |column: &CatalogColumn| column.may_be_null();
-            if excluded(&written, id) && files.catalog()?.iter().any(null) {
-                return Err(refused(
-                    "NOT IN of a set past an IN list's cap that has a NULL, which keeps no row",
-                ));
-            }
+            let table = sources.add(table, &rows, columns)?;
+            check_excluded(&written, id, sources.table(&table)?)?;
             answers.push(Answer::Table(table));
             continue;
         }
-        let (values, bytes) = values(step, &columns.results[0], columns.numbers[0])?;
-        if bytes > MAX_SET_BYTES {
-            written = set_joined(&written, id).ok_or_else(|| {
-                refused(format!(
-                    "a subquery's values, {bytes} bytes or more as an IN list in each scan, past \
-                     its cap of {MAX_SET_BYTES}, but in a condition of WHERE or CASE"
-                ))
-            })?;
-            continue;
+        match values(&rows, &columns)? {
+            Ok(values) => answers.push(Answer::Values(values)),
+            Err(unlisted) => written = set_joined(&written, id).ok_or(unlisted)?,
         }
-        answers.push(Answer::Values(values));
     }
+}
+
+/// Whether `plan`, a set's, may give more than [`MAX_VALUES`], for all the footers tell.
+fn may_be_past_cap(plan: &WcolPhysicalPlan) -> bool {
+    let (GroupBytes::Estimate(bytes) | GroupBytes::UpperBound(bytes)) =
+        plan.estimated_group_bytes();
+    bytes > MAX_VALUES * ESTIMATED_GROUP_BYTES
+}
+
+/// The set that `joined`, the query joined to it, reads as its next nested query, run once: the
+/// table it is joined to, or where that turns out within a list's cap, the values it holds.
+fn answer_set(
+    joined: &Written<'_>,
+    answers: &[Answer],
+    sources: &mut Sources,
+    given: &mut Given<'_>,
+    batch_rows: u32,
+    config: &PhysicalPlannerConfig,
+) -> Result<Answer, Stop> {
+    let id = answers.len();
+    let set = subquery(joined, id, answers).map_err(sql_error)?;
+    let set = set.ok_or("a set joined to its reader is not numbered as it was")?;
+    let (footers, columns) = given.take(plan_nested(set, sources, batch_rows, config)?)?;
+    let table = sources.add(id, &footers, columns)?;
+    if sources.table(&table)?.files().rows() <= MAX_VALUES {
+        let listed = listed(&table).map_err(sql_error)?;
+        let (rows, columns) = given.take(plan_nested(listed, sources, batch_rows, config)?)?;
+        if let Ok(values) = values(&rows, &columns)? {
+            return Ok(Answer::Values(values));
+        }
+    }
+    check_excluded(joined, id, sources.table(&table)?)?;
+    Ok(Answer::Table(table))
+}
+
+/// Refuses `table`, nested query `id` of `written`, where it is a set that NOT IN tests by a join
+/// and that has a NULL.
+fn check_excluded(written: &Written<'_>, id: usize, table: &SourceTable) -> WcolResult<()> {
+    let null = |column: &CatalogColumn| column.may_be_null();
+    if excluded(written, id) && table.files().catalog()?.iter().any(null) {
+        return Err(refused(
+            "NOT IN of a set past an IN list's cap that has a NULL, which keeps no row",
+        ));
+    }
+    Ok(())
 }
 
 /// The graph of operand `at` of a UNION ALL's `operands`, which writes its rows as they all write
@@ -307,7 +395,7 @@ fn plan_operand(
     sources: &Sources,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, StepColumns)> {
+) -> WcolResult<Step> {
     let plan = |operand: &Inlined<'_>| plan_nested(operand.clone(), sources, batch_rows, config);
     let mut files = Vec::with_capacity(operands.len());
     let mut numbers = Vec::new();
@@ -345,7 +433,7 @@ fn plan_nested(
     sources: &Sources,
     batch_rows: u32,
     config: &PhysicalPlannerConfig,
-) -> WcolResult<(ExecutionPlan, WcolPhysicalPlan, StepColumns)> {
+) -> WcolResult<Step> {
     let Inlined {
         mut query,
         written,
@@ -392,18 +480,19 @@ fn plan_nested(
     Ok((exec, plan, columns))
 }
 
-/// The values of `column`, `number`s in DuckDB, in row frames `rows`, as literals, and what they
-/// take compiled.
-fn values(
-    rows: &[u8],
-    column: &ResultColumn,
-    number: NumberKind,
-) -> WcolResult<(Vec<Value>, usize)> {
+/// The values of the first of `columns` in row frames `rows`, as literals, or why no list has
+/// them: one is no literal, or together they are past [`MAX_SET_BYTES`].
+fn values(rows: &[u8], columns: &StepColumns) -> WcolResult<Result<Vec<Value>, WcolError>> {
+    let (column, number) = (&columns.results[0], columns.numbers[0]);
     let date = match column.print {
         Print::Plain => false,
         Print::Date => true,
         Print::Decimal { .. } => false,
-        _ => return Err(refused("a subquery of a TIME, TIMESTAMP or UUID column")),
+        _ => {
+            return Ok(Err(refused(
+                "a subquery of a TIME, TIMESTAMP or UUID column",
+            )))
+        }
     };
     let mut ingress = RowBatchWcsIngress::new();
     ingress.feed(rows)?;
@@ -422,7 +511,7 @@ fn values(
                 Some(Entry::Int(days)) if date => {
                     let (year, month, day) = wcol_data::date::civil_from_days(days);
                     if !(1..=9999).contains(&year) {
-                        return Err(refused("a subquery's DATE outside years 1 to 9999"));
+                        return Ok(Err(refused("a subquery's DATE outside years 1 to 9999")));
                     }
                     Value::Date(format!("{year:04}-{month:02}-{day:02}"))
                 }
@@ -436,8 +525,9 @@ fn values(
                 Some(Entry::Float(value)) => Value::float(value, number)
                     .ok_or_else(|| refused("a subquery's NaN or infinity"))?,
                 Some(Entry::Bytes(bytes)) => {
-                    let text = std::str::from_utf8(bytes)
-                        .map_err(|_| refused("a subquery's text that is not UTF-8"))?;
+                    let Ok(text) = std::str::from_utf8(bytes) else {
+                        return Ok(Err(refused("a subquery's text that is not UTF-8")));
+                    };
                     match column.print {
                         // A SUM past `i64`, as the finaliser writes it.
                         Print::Decimal { scale } => {
@@ -458,7 +548,13 @@ fn values(
             values.push(value);
         }
     }
-    Ok((values, listed))
+    if listed > MAX_SET_BYTES {
+        return Ok(Err(refused(format!(
+            "a subquery's values, {listed} bytes or more as an IN list in each scan, past its cap \
+             of {MAX_SET_BYTES}, but in a condition of WHERE or CASE"
+        ))));
+    }
+    Ok(Ok(values))
 }
 
 /// The one row of `written` without FROM, each SELECT item a subquery's value from `answers`, as a

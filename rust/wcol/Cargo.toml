@@ -39,6 +39,8 @@ serde = { version = "1", features = ["derive"] }
 # default parser overflows on f64::MAX's 309.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 # Reads exported Parquet files back in tests, as jobs read them.
+# The crate's own tests and examples, with the fakes they use (`test-support`).
+wcol = { path = ".", default-features = false, features = ["test-support"] }
 
 [features]
 # So that `cargo install` gives the `wcol` command with no flags.
@@ -66,6 +68,9 @@ arrow = [
 kmeans = ["wcol-exec/kmeans", "wcol-plan/kmeans"]
 # Iceberg tables in a job: `wcol-server` reads them, the `wcol` command does not; the tests turn it on.
 iceberg = ["wcol-plan/iceberg"]
+# What tests run a graph with and no program does: a source held in memory (`Source::Memory`) and
+# I/O that answers late (`Threads::io_jitter`).
+test-support = []
 
 [[test]]
 name = "clickbench_exec_group"

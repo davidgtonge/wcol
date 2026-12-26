@@ -1186,6 +1186,7 @@ dependencies = [
  "serde",
  "serde_json",
  "simdutf8",
+ "wcol",
  "wcol-aggregate",
  "wcol-data",
  "wcol-exec",

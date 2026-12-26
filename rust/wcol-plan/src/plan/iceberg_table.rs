@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_exec::tasks::join::joins_on;
 use wcol_iceberg::{
     manifests, vector_rows, Bounds, Column, Deletes, Error, Ranges, Room, Table, TableFiles,
 };
@@ -169,6 +170,11 @@ fn table_filters(name: &str, sql: Sql<'_>, columns: &[Column]) -> Vec<Vec<Predic
         columns: columns.iter().map(|column| column.name).collect(),
         #[cfg(feature = "trino")]
         alike: footer.leaves.iter().map(alike).collect(),
+        joins_on: footer
+            .leaves
+            .iter()
+            .map(|leaf| joins_on(leaf.physical))
+            .collect(),
         rows: 0,
         values: Box::new(|_| None),
     };

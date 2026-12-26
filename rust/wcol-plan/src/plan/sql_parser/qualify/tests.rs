@@ -7,6 +7,7 @@ fn tables() -> Vec<TableShape<'static>> {
         columns: columns.to_vec(),
         #[cfg(feature = "trino")]
         alike: Vec::new(),
+        joins_on: vec![true; columns.len()],
         rows: 1,
         values: Box::new(|_| None),
     };

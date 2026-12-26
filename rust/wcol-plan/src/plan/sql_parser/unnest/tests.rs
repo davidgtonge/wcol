@@ -1,12 +1,23 @@
 use super::super::plan::output_name;
+use super::super::walk::nested;
 use super::super::{
-    parse_query, unnest, Expr, Ident, PlanError, SelectItem, SetOpKind, Source, Written,
+    parse_query, unnest, Expr, Ident, PlanError, SelectItem, SetOpKind, Source, TableShape, Written,
 };
 
-/// `sql` parsed and rewritten, no name a rewrite makes up among its result's columns.
+/// `sql` of a table `t`, parsed and rewritten, no name a rewrite makes up among its result's
+/// columns.
 pub fn unnested(sql: &str) -> Result<Written<'_>, PlanError> {
     let names = Box::leak(Box::default());
-    let query = unnest(parse_query(sql).expect("parses"), names)?;
+    let table = TableShape {
+        name: "t",
+        columns: vec!["k", "f"],
+        #[cfg(feature = "trino")]
+        alike: Vec::new(),
+        joins_on: vec![true, false],
+        rows: 1,
+        values: Box::new(|_| None),
+    };
+    let query = unnest(parse_query(sql).expect("parses"), &[table], names)?;
     for SelectItem { expr, alias } in &query.select {
         let name = alias.map_or_else(|| output_name(expr), |alias| alias.0.to_string());
         assert!(!name.contains('#'), "{sql}: a column named {name}");
@@ -299,12 +310,54 @@ fn a_key_of_a_step_that_may_be_null_is_one_key() {
 #[test]
 fn filters_an_aggregate_of_case_in_one_case() {
     rewrites(
-        "SELECT k, COUNT(DISTINCT CASE WHEN v > 0 THEN u END) AS d FROM t WHERE a = 1 AND \
-         EXISTS (SELECT 1 FROM t e WHERE e.k = t.k AND e.a = 2) GROUP BY k",
-        "SELECT k, COUNT(DISTINCT CASE WHEN a = 1 AND v > 0 THEN u END) AS d FROM t WHERE (a = \
-         1 OR a = 2) AND k IS NOT NULL GROUP BY k HAVING COUNT(CASE WHEN a = 1 THEN 1 END) > 0 \
-         AND COUNT(CASE WHEN a = 2 THEN 1 END) > 0",
+        "SELECT k, SUM(CASE WHEN v > 0 THEN u END) AS s FROM t WHERE a = 1 AND EXISTS (SELECT 1 \
+         FROM t e WHERE e.k = t.k AND e.a = 2) GROUP BY k",
+        "SELECT k, SUM(CASE WHEN a = 1 AND v > 0 THEN u END) AS s FROM t WHERE (a = 1 OR a = 2) \
+         AND k IS NOT NULL GROUP BY k HAVING COUNT(CASE WHEN a = 1 THEN 1 END) > 0 AND \
+         COUNT(CASE WHEN a = 2 THEN 1 END) > 0",
     );
+}
+
+/// A part that a group must have rows of keeps no group whose keys fail its filter, so that every
+/// part reads only the rows of those that pass; one a group must not have rows of says nothing of
+/// the rest.
+#[test]
+fn a_filter_on_the_keys_of_a_part_that_must_match_is_the_fused_querys() {
+    rewrites(
+        "SELECT h.k, SUM(h.v) FROM t h WHERE h.k IN (SELECT k FROM t WHERE k <> '' AND a = 1 GROUP \
+         BY k) GROUP BY h.k",
+        "SELECT k, SUM(v) FROM t WHERE k <> '' AND k IS NOT NULL GROUP BY k HAVING COUNT(CASE \
+         WHEN a = 1 THEN 1 END) > 0",
+    );
+    rewrites(
+        "SELECT k FROM t WHERE a = 1 GROUP BY k EXCEPT SELECT k FROM t WHERE k <> '' GROUP BY k",
+        "SELECT k FROM t WHERE a = 1 OR k <> '' GROUP BY k HAVING COUNT(CASE WHEN a = 1 THEN 1 \
+         END) > 0 AND NOT (COUNT(CASE WHEN k <> '' THEN 1 END) > 0)",
+    );
+}
+
+/// Fused, a query that holds each value of its groups would hold those of every group. One is
+/// fused still with a set that keeps every group of it, and by a key no join takes, as a float.
+#[test]
+fn counts_distinct_values_only_of_the_groups_a_set_keeps() {
+    let read = |key: &str, value: &str, set: &str| {
+        format!(
+            "SELECT {key}, {value} AS d FROM t WHERE b = 1 AND {key} IN (SELECT {key} FROM t \
+             WHERE {set} GROUP BY {key}) GROUP BY {key}"
+        )
+    };
+    let (some, every) = ("a = 1", "b = 1 AND k > 0");
+    let apart = |sql: &str| !nested(&unnested(sql).expect("rewrites")).is_empty();
+    for value in ["COUNT(DISTINCT u)", "MEDIAN(u)"] {
+        assert!(apart(&read("k", value, some)), "{value}");
+    }
+    assert!(!apart(&read("k", "COUNT(DISTINCT u)", every)));
+    assert!(!apart(&read("f", "COUNT(DISTINCT u)", some)));
+    assert!(!apart(&read("k", "COUNT(u)", some)));
+    let hidden = "WITH t AS (SELECT f AS k, u, a FROM v) SELECT k, COUNT(DISTINCT u) FROM t \
+                  WHERE k IN (SELECT k FROM t WHERE a = 1 GROUP BY k) GROUP BY k";
+    let query = unnested(hidden).expect("rewrites");
+    assert_eq!(nested(&query).len(), 1, "but for the WITH query");
 }
 
 #[test]

@@ -3,9 +3,9 @@
 use super::*;
 use wcol_exec::tasks::scan::program::{distinct_columns, scan_computations, RowSend};
 
-/// How a hash exchange lays rows or partials out over the tasks after it: each key of columns
-/// `keys` in one of `partitions`. The hash is the aggregate's: `wcol_aggregate`'s key hash of
-/// the key written as a GROUP BY of its columns writes it, its high half routed by
+/// How a hash exchange lays rows out over the tasks after it: each key of columns `keys` in
+/// one of `partitions`. The hash is the aggregate's: `wcol_aggregate`'s key hash of the key
+/// written as a GROUP BY of its columns writes it, its high half routed by
 /// `wcol_aggregate::combine::route`. A row sent by it reaches the partition its group's
 /// partials would.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,25 +20,6 @@ impl Partitioning {
         Self { keys, partitions }
     }
 
-    /// An aggregate's partials of groups by `group_by`, routed as `keys` says
-    /// ([`hash_exchange_for`]): by the group keys, or a COUNT(DISTINCT)'s group and value.
-    pub fn of_partials(group_by: &[u32], keys: HashKeys, partitions: u32) -> Self {
-        let mut columns = group_by.to_vec();
-        if let HashKeys::GroupsAndValue(value) = keys {
-            columns.push(value);
-        }
-        Self::by(columns, partitions)
-    }
-
-    /// How the partials of groups by `group_by` laid out this way are routed: by group alone
-    /// when its keys are `group_by`, else by group and the value past them.
-    pub fn partial_keys(&self, group_by: &[u32]) -> HashKeys {
-        match self.keys.get(group_by.len()) {
-            Some(&value) => HashKeys::GroupsAndValue(value),
-            None => HashKeys::Groups,
-        }
-    }
-
     /// What a producer sends its rows by to land laid out this way ([`RowSend::Hash`]).
     pub fn row_send(&self) -> RowSend {
         RowSend::Hash {
@@ -46,22 +27,6 @@ impl Partitioning {
             partitions: self.partitions,
         }
     }
-}
-
-/// The partitioning of an aggregate's partials, if it has a hash exchange
-/// ([`hash_exchange_for`], its aggregate case).
-pub(super) fn aggregate_exchange(
-    plan: &WcolLogicalPlan,
-    hash: &HashAggregateConfig,
-    rows: Rows,
-    metadata: &ParquetMetadataCatalog,
-    writers: Writers,
-) -> Result<Option<Partitioning>, PlaceError> {
-    let exchange = hash_exchange_for(plan, hash, rows, metadata, writers)?;
-    let group_by = plan
-        .aggregate()
-        .map_or(&[][..], |agg| agg.group_by.as_slice());
-    Ok(exchange.map(|(keys, partitions)| Partitioning::of_partials(group_by, keys, partitions)))
 }
 
 /// The split points of the range exchange of a sorted Parquet export of rows on two or more

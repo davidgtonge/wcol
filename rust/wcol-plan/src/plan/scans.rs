@@ -415,14 +415,14 @@ pub fn scan_output(
         }
         // Several computations need several output ports.
         Shape::Hash {
-            partitioning,
+            keys,
+            partitions,
             merge,
         } => {
             let group_by = &merge.aggregate.group_by;
             let parts = scan_computations(group_by, &merge.aggregate.aggregates);
             let smallest = smallest(merge, catalog, computed).filter(|_| parts.len() == 1);
-            let route = route(partitioning.partial_keys(group_by));
-            combines(parts, partitioning.partitions, route, table_bytes, smallest)
+            combines(parts, *partitions, route(*keys), table_bytes, smallest)
         }
     })
 }

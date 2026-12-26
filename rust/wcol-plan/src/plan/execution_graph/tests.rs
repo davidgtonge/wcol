@@ -1149,13 +1149,7 @@ fn a_native_export_of_complementary_families_is_a_shard_a_partition_of_many_grou
 /// The count a hash graph's reducers rank its groups by, and how they order its ties.
 fn rank(plan: &WcolPhysicalPlan) -> Option<(u32, Vec<u32>)> {
     match shape(plan) {
-        Shape::Hash {
-            partitioning,
-            merge,
-        } => {
-            let keys = partitioning.partial_keys(&merge.aggregate.group_by);
-            hash_graph::rank_count_aggregate(keys, merge)
-        }
+        Shape::Hash { keys, merge, .. } => hash_graph::rank_count_aggregate(*keys, merge),
         other => panic!("{other:?}"),
     }
 }

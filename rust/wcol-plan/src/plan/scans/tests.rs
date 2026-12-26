@@ -2,7 +2,7 @@ use super::*;
 use crate::plan::logical::{Aggregate, Body, Limit, WcolLogicalPlan};
 use crate::plan::physical_plan::{
     lower_to_physical, ChunkMeta, Fetch, Merge, ParquetMetadataCatalog, ParquetObject,
-    Partitioning, PhysicalPlannerConfig, ScanPlan, Sink, TableMeta, WcolPhysicalPlan, Writers,
+    PhysicalPlannerConfig, ScanPlan, Sink, TableMeta, WcolPhysicalPlan, Writers,
 };
 use wcol_data::catalog::{ColumnKind, Logical};
 use wcol_data::error::ErrorClass;
@@ -306,7 +306,8 @@ fn key(column: u32) -> SortKey {
 /// `aggregates` by `group_by`, partitioned by `keys` over four reducers.
 fn hashed(keys: HashKeys, group_by: Vec<u32>, aggregates: Vec<AggExpr>) -> Shape {
     Shape::Hash {
-        partitioning: Partitioning::of_partials(&group_by, keys, 4),
+        keys,
+        partitions: 4,
         merge: Merge {
             aggregate: Aggregate {
                 group_by,

@@ -721,7 +721,7 @@ fn a_command_out_of_time_leaves_nothing() {
         let args = [source, "SELECT v FROM t", "--table", "t", "--threads", "2"];
         let args = [&args[..], &["--output", to, "--timeout", "1"]].concat();
         let output = wcol(&args).current_dir(&folder.0).output().unwrap();
-        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.status.code(), Some(2));
         let why = "the query took longer than --timeout 1\n";
         assert_eq!(said(&output), ("", why));
         assert!(folder.names().is_empty(), "{:?}", folder.names());

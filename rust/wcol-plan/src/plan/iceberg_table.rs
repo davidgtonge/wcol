@@ -22,7 +22,7 @@ use crate::plan::iceberg_files::{as_table, with_deleted, without_rows};
 use crate::plan::job::TableLocation;
 use crate::plan::job_plan::{take_byte_list, take_job, take_u32};
 use crate::plan::physical_plan::no_row_can_pass;
-use crate::plan::query_dispatch::{leaf_columns, parse_sql, unparsed};
+use crate::plan::query_dispatch::{leaf_columns, parse_sql};
 use crate::plan::sql_parser::{
     inline, names_read, read_filters, subquery, Answer, Ident, Names, Nesting, Sql, TableShape,
 };
@@ -149,14 +149,14 @@ fn ranges_rule_out(test: &Predicate, id: i32, ranges: &Ranges) -> bool {
 /// The names `sql` reads rows by, for a host with more tables than a query names, that it may read
 /// the metadata of those alone. A name may also be of a query of the WITH.
 pub fn tables_named(sql: &str) -> WcolResult<Vec<&str>> {
-    let names = names_read(sql).map_err(unparsed)?;
+    let names = names_read(sql)?;
     Ok(names.into_iter().map(|name| name.0).collect())
 }
 
 /// `sql` with the tables that it names `within` a catalog and database named alone
 /// ([`sql_parser::tables_alone`](crate::plan::sql_parser::tables_alone)).
 pub fn tables_alone<'a>(sql: &'a str, within: &[&str]) -> WcolResult<Cow<'a, str>> {
-    crate::plan::sql_parser::tables_alone(sql, within).map_err(unparsed)
+    Ok(crate::plan::sql_parser::tables_alone(sql, within)?)
 }
 
 /// What `sql` keeps of the rows of table `name`, of `columns`, each time it reads them

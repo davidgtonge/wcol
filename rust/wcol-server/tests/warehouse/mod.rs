@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
-use wcol::file_at::temp_file;
+use wcol_host::file_at::temp_file;
 use wcol_plan::plan::job::IcebergName;
 use wcol_remote::s3::{Config, Credentials, S3};
 use wcol_server::blocks::Blocks;

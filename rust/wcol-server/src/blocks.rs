@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use ring::digest;
-use wcol::file_at::{read_exact_at, storage_failed, write_all_at};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_host::file_at::{read_exact_at, storage_failed, write_all_at};
 use wcol_remote::s3::Object;
 
 use crate::s3fifo::S3Fifo;
@@ -318,8 +318,8 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use wcol::file_at::temp_file;
     use wcol_data::error::WcolResult;
+    use wcol_host::file_at::temp_file;
     use wcol_remote::s3::Object;
 
     use super::{runs, Blocks, Sized, BLOCK_BYTES};

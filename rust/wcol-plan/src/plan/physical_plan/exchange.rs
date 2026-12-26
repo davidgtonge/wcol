@@ -3,9 +3,9 @@
 use super::*;
 use wcol_exec::tasks::scan::program::{distinct_columns, scan_computations, RowSend};
 
-/// How a hash exchange lays rows or partials out over the tasks after it: each key of columns
-/// `keys` in one of `partitions`. The hash is the aggregate's: `wcol_aggregate`'s key hash of
-/// the key written as a GROUP BY of its columns writes it, its high half routed by
+/// How a hash exchange lays rows out over the tasks after it: each key of columns `keys` in
+/// one of `partitions`. The hash is the aggregate's: `wcol_aggregate`'s key hash of the key
+/// written as a GROUP BY of its columns writes it, its high half routed by
 /// `wcol_aggregate::combine::route`. A row sent by it reaches the partition its group's
 /// partials would.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,25 +20,6 @@ impl Partitioning {
         Self { keys, partitions }
     }
 
-    /// An aggregate's partials of groups by `group_by`, routed as `keys` says
-    /// ([`hash_exchange_for`]): by the group keys, or a COUNT(DISTINCT)'s group and value.
-    pub fn of_partials(group_by: &[u32], keys: HashKeys, partitions: u32) -> Self {
-        let mut columns = group_by.to_vec();
-        if let HashKeys::GroupsAndValue(value) = keys {
-            columns.push(value);
-        }
-        Self::by(columns, partitions)
-    }
-
-    /// How the partials of groups by `group_by` laid out this way are routed: by group alone
-    /// when its keys are `group_by`, else by group and the value past them.
-    pub fn partial_keys(&self, group_by: &[u32]) -> HashKeys {
-        match self.keys.get(group_by.len()) {
-            Some(&value) => HashKeys::GroupsAndValue(value),
-            None => HashKeys::Groups,
-        }
-    }
-
     /// What a producer sends its rows by to land laid out this way ([`RowSend::Hash`]).
     pub fn row_send(&self) -> RowSend {
         RowSend::Hash {
@@ -46,22 +27,6 @@ impl Partitioning {
             partitions: self.partitions,
         }
     }
-}
-
-/// The partitioning of an aggregate's partials, if it has a hash exchange
-/// ([`hash_exchange_for`], its aggregate case).
-pub(super) fn aggregate_exchange(
-    plan: &WcolLogicalPlan,
-    hash: &HashAggregateConfig,
-    rows: Rows,
-    metadata: &ParquetMetadataCatalog,
-    writers: Writers,
-) -> Result<Option<Partitioning>, PlaceError> {
-    let exchange = hash_exchange_for(plan, hash, rows, metadata, writers)?;
-    let group_by = plan
-        .aggregate()
-        .map_or(&[][..], |agg| agg.group_by.as_slice());
-    Ok(exchange.map(|(keys, partitions)| Partitioning::of_partials(group_by, keys, partitions)))
 }
 
 /// The split points of the range exchange of a sorted Parquet export of rows on two or more
@@ -104,18 +69,13 @@ pub(super) fn window_exchange_for(
 ) -> Result<Option<Partitioning>, PlaceError> {
     let keys = wcol_exec::kernels::window::shared_partition(windows);
     // The scans hash source columns, as an aggregate's exchange does.
-    let hashable = |key: &u32| metadata.leaf_physical.get(*key as usize).is_some();
+    let hashable = |key: &u32| metadata.leaf(*key).is_some();
     if config.cross_slot != CrossSlot::Thread || keys.is_empty() || !keys.iter().all(hashable) {
         return Ok(None);
     }
     let hash = &config.hash_aggregate;
     let partitions = match hash.reducers {
-        Some(fixed) if fixed > 1 && !fixed.is_power_of_two() => {
-            return Err(PlaceError::Unsupported(
-                "hash reducer override must be a power of two",
-            ));
-        }
-        Some(fixed) => fixed.min(largest_reducer_count(u32::MAX)),
+        Some(fixed) => fixed.get(),
         None => window_task_count(source_rows, row_bytes, hash),
     };
     Ok((partitions > 1).then(|| Partitioning::by(keys, partitions)))
@@ -194,11 +154,8 @@ pub(super) const FEW_VALUES_DICTIONARY_BYTES: u64 = 64 * 1024;
 
 /// Every chunk of `column` is dictionary-encoded with a small dictionary.
 pub(crate) fn few_valued_key(column: u32, metadata: &ParquetMetadataCatalog) -> bool {
-    metadata
-        .leaf_dictionary_bytes
-        .get(column as usize)
-        .copied()
-        .flatten()
+    (metadata.leaf(column))
+        .and_then(|leaf| leaf.dictionary_bytes)
         .is_some_and(|bytes| bytes < FEW_VALUES_DICTIONARY_BYTES)
 }
 
@@ -235,7 +192,6 @@ pub(super) fn hash_exchange_for(
     metadata: &ParquetMetadataCatalog,
     writers: Writers,
 ) -> Result<Option<(HashKeys, u32)>, PlaceError> {
-    let leaf_physical = metadata.leaf_physical.as_slice();
     let Some(agg) = plan.aggregate() else {
         return Ok(None);
     };
@@ -249,7 +205,7 @@ pub(super) fn hash_exchange_for(
         false => Ok(None),
     };
     let keys = exchange_keys(&agg.group_by, &agg.aggregates);
-    if keys.is_empty() || leaf_physical.is_empty() {
+    if keys.is_empty() || metadata.leaves.is_empty() {
         return gather();
     }
     let families = scan_computations(&agg.group_by, &agg.aggregates)
@@ -264,29 +220,21 @@ pub(super) fn hash_exchange_for(
     for key in &keys {
         // Integer, float, and string keys all hash by logical value. BYTE_ARRAY and
         // FIXED_LEN_BYTE_ARRAY (6, 7) hash the UTF-8 bytes, never the row-group dictionary id.
-        if leaf_physical.get(*key as usize).is_none() {
+        if metadata.leaf(*key).is_none() {
             return gather();
         }
     }
-    let reducers = match hash.reducers {
+    let reducers = match hash.reducers.map(FixedReducers::get) {
         Some(fixed) if fixed <= 1 => return gather(),
         // An explicit count is the caller's choice: only the stream limit bounds it, not
-        // the ceiling the planner keeps for its own choice.
-        Some(fixed) => {
-            if !fixed.is_power_of_two() {
-                return Err(PlaceError::Unsupported(
-                    "hash reducer override must be a power of two",
-                ));
-            }
-            if fixed as usize > wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS
-                || fixed > port_cap
-            {
-                return Err(PlaceError::Unsupported(
-                    "hash reducer count exceeds the per-node output stream limit",
-                ));
-            }
-            fixed
+        // the ceiling the planner keeps for its own choice. Each family takes that many of a
+        // scan's streams, which a count valid alone may so pass.
+        Some(fixed) if fixed > port_cap => {
+            return Err(PlaceError::Unsupported(
+                "hash reducer count exceeds the per-node output stream limit",
+            ));
         }
+        Some(fixed) => fixed,
         None => {
             // Each family has its own reducers: the most in all are shared between them. A
             // partition written as a shard is one shard whatever its families.

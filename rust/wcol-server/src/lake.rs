@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use wcol::remote::open_parquet;
-use wcol::run_native::RangeRead;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_host::run_native::RangeRead;
 use wcol_parquet::Plan;
 use wcol_plan::plan::iceberg_table::{read_table, IcebergTable, MetadataFile, TableRead};
 use wcol_plan::plan::job::{IcebergName, Sql};

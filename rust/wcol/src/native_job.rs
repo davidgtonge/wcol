@@ -19,7 +19,6 @@ use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS;
 use wcol_parquet::footer::metadata_range;
-use wcol_parquet::footer_plan::FooterPlanError;
 use wcol_parquet::{plan_footer, Plan};
 #[cfg(feature = "csv")]
 use wcol_plan::plan::csv::CsvFile;
@@ -31,8 +30,8 @@ use wcol_plan::plan::job::{
 use wcol_plan::plan::job_plan::{plan_next, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TableFile, TaskProgram};
 
-use crate::file_at::{read_exact_at, storage_failed, temp_file, write_next};
-use crate::run_native::{
+use wcol_host::file_at::{read_exact_at, storage_failed, temp_file, write_next};
+use wcol_host::run_native::{
     run_native, run_until_stopped, Executor, NativeRun, SinkOutput, Source, Threads,
 };
 
@@ -238,13 +237,7 @@ pub(crate) fn is_csv(path: &Path) -> bool {
 /// is refused, and one that is damaged is its sender's.
 pub fn footer(file: &File) -> WcolResult<Arc<Plan>> {
     let (n, bytes) = footer_bytes(file)?;
-    Ok(Arc::new(plan_footer(&bytes, n).map_err(plan_failed)?))
-}
-
-/// Why a footer has no plan, in its own class, worded as this host words it.
-pub(crate) fn plan_failed(err: FooterPlanError) -> WcolError {
-    let why = format!("{err:?}");
-    WcolError::new(WcolError::from(err).class(), why)
+    Ok(Arc::new(plan_footer(&bytes, n)?))
 }
 
 /// What a Parquet file's footer counts.
@@ -328,7 +321,7 @@ pub fn plan(request: &PlanRequest) -> WcolResult<JobPlan> {
 
 /// Run `job`, which `request` planned, over `sources` on `executor`, each graph within `budget`
 /// (none: no limit), and refused before it opens if its tasks' floors exceed it. A failure
-/// keeps its class ([`crate::run_native::NativeError::class`]).
+/// keeps its class ([`wcol_host::run_native::NativeError::class`]).
 pub fn run_job(
     sources: &[Source],
     request: &PlanRequest,
@@ -574,7 +567,12 @@ mod tests {
         let file = file_of(&[0xff; 16]);
         let (class, why) = classed(table(&file));
         assert_eq!(class, ErrorClass::BadInput, "{why}");
-        assert!(why.starts_with("Footer(Thrift("), "{why}");
+        // In words, and not as Rust prints the error's parts (`Footer(Thrift(..))`).
+        assert!(
+            why.starts_with("Parquet footer: its Thrift is not well-formed: "),
+            "{why}"
+        );
+        assert!(!why.contains(['(', '{']), "{why}");
         let (class, why) = classed(footer_counts(&file));
         assert_eq!(class, ErrorClass::Bug, "{why}");
         assert!(why.starts_with("footer: "), "{why}");
@@ -582,7 +580,8 @@ mod tests {
 
     #[test]
     fn chunks_in_another_file_are_refused() {
-        let refused = (ErrorClass::Refused, "Footer(ExternalFile)".to_string());
+        let why = "Parquet footer: column chunks are stored in another file";
+        let refused = (ErrorClass::Refused, why.to_string());
         assert_eq!(classed(table(&file_of(&chunk_elsewhere()))), refused);
     }
 

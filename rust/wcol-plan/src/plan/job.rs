@@ -251,8 +251,8 @@ fn parse_request(value: &Value) -> WcolResult<JobRequest> {
             options,
             query,
             query_sql,
-        } = parse_statement(sql_text)
-            .map_err(|err| bad_input(format!("sql parse error at {}: {}", err.at, err.msg)))?
+            // Classed and worded as a query the parser stops at is (`parse_arranged`).
+        } = parse_statement(sql_text)?
         {
             if obj.get("output").is_some() {
                 return Err(bad_input("CREATE MODEL does not take an output sink"));

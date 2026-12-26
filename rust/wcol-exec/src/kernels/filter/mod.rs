@@ -10,7 +10,7 @@ use wcol_predicate::{ColumnMeta, DictScratch, Filter, Predicate};
 use crate::kernels::compute::{Regex, REGEX_BYTES};
 
 /// `WHERE` predicates as packed masks.
-pub struct BatchFilter {
+pub(crate) struct BatchFilter {
     filters: Vec<Filter>,
     scratch: Vec<DictScratch>,
     /// Each OR among the predicates: a filter for each of its branches, run after `filters`.
@@ -26,7 +26,7 @@ impl BatchFilter {
     /// `Ok(None)` means the predicates are valid but use a shape these kernels do not run. Its
     /// mask has room for a batch of `batch_rows`, what its owner's floor counts for it
     /// ([`Self::bytes_for`]).
-    pub fn from_predicates(
+    pub(crate) fn from_predicates(
         predicates: &[Predicate],
         catalog: &[CatalogColumn],
         batch_rows: usize,
@@ -75,7 +75,7 @@ impl BatchFilter {
     /// for a batch's words; a byte for each of `entries` entries of the dictionary each
     /// predicate last tested; each regular expression's [`REGEX_BYTES`]; each IN's compiled
     /// list ([`wcol_predicate::in_bytes`]); and each OR's branches' own.
-    pub fn bytes_for(predicates: &[Predicate], batch_rows: usize, entries: usize) -> usize {
+    pub(crate) fn bytes_for(predicates: &[Predicate], batch_rows: usize, entries: usize) -> usize {
         let mask = words_for(batch_rows) * size_of::<u32>();
         predicates.iter().fold(mask, |bytes, predicate| {
             let held = match predicate {
@@ -95,7 +95,7 @@ impl BatchFilter {
     /// Mark the rows of `batch` that `selected` keeps (mask words over its rows; all without)
     /// and every predicate holds on: its mask, which [`Self::mask`] gives until the next
     /// batch. A word `selected` lacks keeps no row.
-    pub fn select(
+    pub(crate) fn select(
         &mut self,
         batch: &WcolBatch<'_>,
         selected: Option<&[u32]>,
@@ -130,7 +130,7 @@ impl BatchFilter {
     }
 
     /// The rows of the last batch [`Self::select`] marked.
-    pub fn mask(&self) -> &[u32] {
+    pub(crate) fn mask(&self) -> &[u32] {
         &self.mask
     }
 }

@@ -98,7 +98,31 @@ pub fn row_steps(
     steps
 }
 
-/// A window task's steps, before a root runs [`row_steps`] without its windows over every
+/// A window root's steps over every window task's rows: [`row_steps`] without the `windows`,
+/// which the tasks computed. A task sends an integer SUM as `i64`, or as exact text where one
+/// of its own outgrew it, so a root that orders the rows is told which columns are such sums:
+/// it orders them as integers, and any other text as bytes.
+pub fn window_root_steps(
+    windows: &[Window],
+    catalog: &[CatalogColumn],
+    sort: &[SortKey],
+    limit: Option<Limit>,
+    project: Option<&[u32]>,
+    file: Option<CoordinatorStep>,
+) -> WcolResult<Vec<CoordinatorStep>> {
+    let mut sums = Vec::new();
+    for window in windows {
+        if sums_integers(window, catalog)? {
+            sums.push(window.column);
+        }
+    }
+    let told = (!sort.is_empty() && !sums.is_empty()).then_some(CoordinatorStep::IntegerSums(sums));
+    let mut steps: Vec<_> = told.into_iter().collect();
+    steps.extend(row_steps(&[], sort, limit, project, file));
+    Ok(steps)
+}
+
+/// A window task's steps, before a root runs [`window_root_steps`] over every
 /// task's rows: its `windows`, then, under a LIMIT, its first `skip + fetch` rows by `sort`
 /// (any, unsorted), then the columns the root reads, `project`'s and `sort`'s.
 pub fn window_task_steps(
@@ -206,15 +230,8 @@ fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<Expor
             ..column
         });
     }
-    let float = |column: u32| {
-        (catalog.get(column as usize)).is_none_or(|c| PhysicalType::is_float(c.physical))
-    };
     let (physical, optional) = match window.function {
-        WindowFunction::Aggregate {
-            kind: AggKind::Sum,
-            column: Some(column),
-            ..
-        } if !float(column) => (PhysicalType::Int64, true),
+        _ if sums_integers(window, catalog)? => (PhysicalType::Int64, true),
         WindowFunction::Aggregate {
             kind: AggKind::Sum | AggKind::Avg,
             ..
@@ -229,6 +246,24 @@ fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<Expor
         logical: Logical::None,
         field_id: None,
     })
+}
+
+/// Whether `window` is a SUM of integers or booleans, which may outgrow `i64`. The scans'
+/// catalog holds every column a window reads, their computed columns too: one it lacks is the
+/// planner's mistake, not a float.
+fn sums_integers(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<bool> {
+    let WindowFunction::Aggregate {
+        kind: AggKind::Sum,
+        column: Some(column),
+        ..
+    } = window.function
+    else {
+        return Ok(false);
+    };
+    let summed = catalog
+        .get(column as usize)
+        .ok_or_else(|| format!("window column {column} is not in the catalog"))?;
+    Ok(!PhysicalType::is_float(summed.physical))
 }
 
 /// The finalizer's steps for an aggregate: the truth HAVING keeps its groups by, when a count

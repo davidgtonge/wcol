@@ -3,44 +3,41 @@ import { describe, it } from "node:test";
 import { loadPrepared } from "../cloudflare/src/coordinator/plan.ts";
 import { publishModel, publishParquet, publishedPointerMatches } from "../cloudflare/src/coordinator/publish.ts";
 import { graphObjectKey, type GraphJobRecord, type JobDescriptor } from "../cloudflare/src/coordinator/record.ts";
-import { abortHashAttemptOnNode, acceptScanEdgeOnNode, completeScanOnNode, refuseScanEdge, sealReducerOnNode } from "../cloudflare/src/node/reducer.ts";
+import { abortAttemptOnNode, acceptEdgeOnNode, completeScanOnNode, refuseScanEdge, sealInputsOnNode } from "../cloudflare/src/node/reducer.ts";
 import { WcolNode } from "../cloudflare/src/node/node.ts";
 import { WcolReducer } from "../cloudflare/src/node/reducer-container.ts";
 import { destinationForPort } from "../cloudflare/src/node/scan.ts";
 import { createPoolInputLatch } from "../src/runtime/host/pool-streams.ts";
 import {
   NODE_HASH_LEASE_MS,
-  beginNodeExecution,
+  claimNode,
   nodeLeaseExpired,
-  ownsExecution,
+  releaseNode,
   touchNodeLease,
 } from "../cloudflare/src/node/session.ts";
-import type { HashIngressHolder } from "../cloudflare/src/node/types.ts";
+import { emptyHashIngress, type HashIngressHolder } from "../cloudflare/src/node/types.ts";
+import { createHostBytes } from "../src/runtime/host/host-bytes.ts";
 import { WIRE_TAG_FOOTER_ROWS } from "../src/runtime/execution-graph.ts";
+import { openJob, type StoredJob } from "./helpers/job-record.ts";
 import { createMemoryR2SpillBucket } from "./helpers/memory-r2-spill-bucket.ts";
 
 describe("node execution lease", () => {
   it("rejects a second execution and ignores a stale release", () => {
     const now = 1_000;
-    const first = beginNodeExecution(null, 1, { jobId: "job", executionAttempt: 1 }, now);
-    assert.throws(() => beginNodeExecution(first, 2, { jobId: "other", executionAttempt: 1 }), /node is executing job attempt 1/);
-    let current: typeof first | null = first;
-    const release = (id: number) => {
-      if (!ownsExecution(current, id)) return false;
-      current = null;
-      return true;
-    };
-    const second = beginNodeExecution(null, 2, { jobId: "job", executionAttempt: 2 }, now);
-    current = second;
-    assert.equal(release(first.id), false);
-    assert.equal(current?.id, second.id);
-    assert.equal(release(second.id), true);
-    assert.equal(current, null);
+    const first = claimNode({ kind: "unclaimed" }, 1, { jobId: "job", executionAttempt: 1 }, now);
+    assert.throws(() => claimNode(first, 2, { jobId: "other", executionAttempt: 1 }), /node is executing job attempt 1/);
+    const second = claimNode(releaseNode(first, 1, "done", now).hold, 2, { jobId: "job", executionAttempt: 2 }, now);
+    const stale = releaseNode(second, first.execution.id, "late", now);
+    assert.equal(stale.released, null);
+    assert.equal(stale.hold, second);
+    const ended = releaseNode(second, second.execution.id, "done", now);
+    assert.equal(ended.released, second);
+    assert.equal(ended.hold.kind, "released");
   });
 
   it("keeps a progressing reducer past the original alarm", () => {
     const now = 5_000;
-    const execution = beginNodeExecution(null, 1, { jobId: "job", executionAttempt: 1 }, now);
+    const { execution } = claimNode({ kind: "unclaimed" }, 1, { jobId: "job", executionAttempt: 1 }, now);
     const alarmAt = now + NODE_HASH_LEASE_MS;
     touchNodeLease(execution, alarmAt - 1);
     assert.equal(nodeLeaseExpired(execution, alarmAt), false);
@@ -60,9 +57,21 @@ describe("node execution lease", () => {
         },
       },
     } as unknown as HashIngressHolder;
-    abortHashAttemptOnNode(holder, { jobId: "old", executionAttempt: 1, error: "stale" });
+    abortAttemptOnNode(holder, { jobId: "old", executionAttempt: 1, error: "stale" });
     assert.equal(aborted, false);
     assert.equal(holder.session?.jobId, "live");
+  });
+});
+
+describe("a task prepared on a node", () => {
+  it("is refused when its attempt was aborted while the node's alarm was being set", async () => {
+    const state = { abort: async (): Promise<unknown> => undefined };
+    const storage = { setAlarm: () => state.abort(), deleteAlarm: async () => undefined };
+    const node = new WcolNode({ id: "node", storage, waitUntil: () => undefined } as unknown as DurableObjectState, {} as never);
+    const attempt = { jobId: "job", executionAttempt: 1, step: 0 };
+    state.abort = () => node.abortAttempt({ ...attempt, error: "superseded" });
+    const params = { ...attempt, deployId: "", heartbeatMs: 1_000, taskId: 1, slot: 1, program: new Uint8Array(), sources: [], inputs: 1, output: { kind: "body" as const } };
+    await assert.rejects(node.prepareTask(params), /attempt 1 of job was released on this node before its task was prepared/);
   });
 });
 
@@ -90,6 +99,11 @@ function edgeStream(chunks: number) {
   return { stream, seen };
 }
 
+/** The hash session of `job`'s attempt `executionAttempt`, with one input. */
+function heldIngress(executionAttempt: number): HashIngressHolder {
+  return { ...emptyHashIngress(), session: { jobId: "job", executionAttempt, latch: createPoolInputLatch(1), hostBytes: createHostBytes() } };
+}
+
 /** A node on which a task of a job's step 0 is about to end: its output, and the work that ends it there. */
 async function endingNode() {
   const work: Promise<unknown>[] = [];
@@ -97,8 +111,8 @@ async function endingNode() {
   const storage = { setAlarm: async () => undefined, deleteAlarm: async () => undefined };
   const node = new WcolNode({ id: "node", storage, waitUntil } as unknown as DurableObjectState, {} as never);
   // A task with no program ends as soon as it is prepared.
-  const empty = { taskId: 1, slot: 1, program: new Uint8Array(), sources: [], expectedScans: 1 };
-  const { body } = await node.prepareReducer({ jobId: "job", executionAttempt: 1, step: 0, deployId: "", heartbeatMs: 1_000, ...empty });
+  const empty = { taskId: 1, slot: 1, program: new Uint8Array(), sources: [], inputs: 1, output: { kind: "body" as const } };
+  const { body } = await node.prepareTask({ jobId: "job", executionAttempt: 1, step: 0, deployId: "", heartbeatMs: 1_000, ...empty });
   return { node, output: new Response(body).arrayBuffer(), ended: Promise.all(work) };
 }
 
@@ -108,7 +122,7 @@ describe("a reducer that ends", () => {
       const { node, output } = await endingNode();
       await output;
       for (let tick = 0; tick < ticks; tick++) await Promise.resolve();
-      await node.sealReducer({ jobId: "job", executionAttempt: 1, step: 0 });
+      await node.sealInputs({ jobId: "job", executionAttempt: 1, step: 0 });
     }
   });
 });
@@ -123,22 +137,22 @@ describe("refused scan edges", () => {
   });
 
   it("a stale attempt's edge, completion and seal are refused, its stream left whole for the refusal", async () => {
-    const holder: HashIngressHolder = { session: { jobId: "job", executionAttempt: 2, latch: createPoolInputLatch(1) } };
+    const holder = heldIngress(2);
     const stale = { jobId: "job", executionAttempt: 1, step: undefined, scanTaskId: 0, scanIndex: 0, partition: 0 };
     const { stream, seen } = edgeStream(1);
-    await assert.rejects(acceptScanEdgeOnNode(holder, { ...stale, stream }), /stale hash attempt job@1; have job@2/);
+    await assert.rejects(acceptEdgeOnNode(holder, { ...stale, stream }), /stale hash attempt job@1; have job@2/);
     assert.deepEqual([stream.locked, seen.cancelled], [false, false]);
     assert.throws(() => completeScanOnNode(holder, stale), /stale hash attempt/);
-    assert.throws(() => sealReducerOnNode(holder, stale), /stale hash attempt/);
+    assert.throws(() => sealInputsOnNode(holder, stale), /stale hash attempt/);
   });
 
   it("a duplicate edge fails with its stream left whole for the refusal", async () => {
-    const holder: HashIngressHolder = { session: { jobId: "job", executionAttempt: 1, latch: createPoolInputLatch(1) } };
+    const holder = heldIngress(1);
     const params = { jobId: "job", executionAttempt: 1, step: undefined, scanTaskId: 0, scanIndex: 0, partition: 0 };
     const first = edgeStream(1);
-    void acceptScanEdgeOnNode(holder, { ...params, stream: first.stream });
+    void acceptEdgeOnNode(holder, { ...params, stream: first.stream });
     const second = edgeStream(2);
-    await assert.rejects(acceptScanEdgeOnNode(holder, { ...params, stream: second.stream }), /duplicate acceptScanEdge/);
+    await assert.rejects(acceptEdgeOnNode(holder, { ...params, stream: second.stream }), /duplicate acceptScanEdge/);
     assert.equal(second.seen.cancelled, false);
     assert.equal(second.stream.locked, false);
     refuseScanEdge(second.stream);
@@ -152,8 +166,8 @@ describe("refused scan edges", () => {
     const reducer = new WcolReducer(state as unknown as DurableObjectState, {} as never);
     const attempt = { jobId: "job", executionAttempt: 1 };
     const { stream, seen } = edgeStream(3);
-    const accepted = reducer.acceptScanEdge({ ...attempt, step: undefined, scanTaskId: 0, scanIndex: 0, partition: 0, stream });
-    await reducer.abortHashAttempt({ ...attempt, error: "another scan failed" });
+    const accepted = reducer.acceptEdge({ ...attempt, step: undefined, scanTaskId: 0, scanIndex: 0, partition: 0, stream });
+    await reducer.abortAttempt({ ...attempt, error: "another scan failed" });
     await assert.rejects(accepted, /attempt aborted: another scan failed/);
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.deepEqual(seen, { pulled: 3, cancelled: false });
@@ -165,12 +179,12 @@ describe("refused scan edges", () => {
     await ended;
     const attempt = { jobId: "job", executionAttempt: 1 };
     const sendEdge = (step: number) =>
-      node.acceptScanEdge({ ...attempt, step, scanTaskId: 0, scanIndex: 0, partition: 0, stream: edgeStream(1).stream });
+      node.acceptEdge({ ...attempt, step, scanTaskId: 0, scanIndex: 0, partition: 0, stream: edgeStream(1).stream });
     await assert.rejects(sendEdge(0), /not the active node session/);
     const early = sendEdge(1);
     const settled = early.then(() => "accepted", () => "refused");
     assert.equal(await Promise.race([settled, new Promise((resolve) => setTimeout(resolve, 20, "waiting"))]), "waiting");
-    await node.abortHashAttempt(attempt);
+    await node.abortAttempt(attempt);
     await assert.rejects(early, /aborted or superseded/);
   });
 });
@@ -183,7 +197,7 @@ describe("job publication", () => {
 
   it("does not complete a job when the pointer conditional put loses", async () => {
     const record = runningRecord();
-    let stored = record;
+    let stored = record as StoredJob;
     const ctx = fakeCtx(stored, (next) => {
       stored = next;
     }, async (_key, options) => (options?.onlyIf ? null : { etag: "manifest" }), async () =>
@@ -198,7 +212,7 @@ describe("job publication", () => {
 
   it("adopts a pointer that already names this attempt", async () => {
     const record = runningRecord();
-    let stored = record;
+    let stored = record as StoredJob;
     const manifest = {
       jobId: "job",
       attempt: 1,
@@ -214,8 +228,8 @@ describe("job publication", () => {
   });
 
   it("publishes model artifacts create-once and records status metadata", async () => {
-    const record: GraphJobRecord = { ...runningRecord(), kind: "model" };
-    let stored = record;
+    const record = runningRecord({ kind: "model" });
+    let stored = record as StoredJob;
     const created = fakeCtx(stored, (next) => { stored = next; }, async () => ({ etag: "model" }), async () => "");
     await publishModel(created, record, 1, { kind: "model", name: "segments" }, {
       centroids: [0.5, 1.5], features: ["income", "spending"], means: [10, 20], scales: [2, 4],
@@ -225,7 +239,7 @@ describe("job publication", () => {
     assert.equal(stored.modelKey, "_models/segments/model.json");
     assert.deepEqual(stored.modelSummary, { iterations: 3, converged: true, inertia: 0.25 });
 
-    const collisionRecord = { ...runningRecord(), kind: "model" as const };
+    const collisionRecord = runningRecord({ kind: "model" });
     const collision = fakeCtx(collisionRecord, () => undefined, async () => null, async () => "");
     await assert.rejects(() => publishModel(collision, record, 1, { kind: "model", name: "segments" }, {
       centroids: [], features: [], means: [], scales: [], options: {},
@@ -252,18 +266,7 @@ describe("job recovery", () => {
   });
 });
 
-function runningRecord(): GraphJobRecord {
-  return {
-    jobId: "job",
-    kind: "parquet",
-    state: "running",
-    executionAttempt: 1,
-    failedAttempts: 0,
-    nodeCount: 1,
-    createdAt: 1,
-    updatedAt: 1,
-  };
-}
+const runningRecord = openJob;
 
 function part() {
   return { objectKey: "out/part.parquet", bytes: 3, taskId: 1, parts: 1, partitionValues: [] as [] };
@@ -271,7 +274,7 @@ function part() {
 
 function fakeCtx(
   initial: GraphJobRecord,
-  save: (record: GraphJobRecord) => void,
+  save: (record: StoredJob) => void,
   put: (key: string, options?: { onlyIf?: { etagDoesNotMatch?: string } }) => Promise<{ etag?: string } | null>,
   text: () => Promise<string>,
 ) {
@@ -280,7 +283,7 @@ function fakeCtx(
     async get() {
       return stored;
     },
-    async put(_key: string, value: GraphJobRecord) {
+    async put(_key: string, value: StoredJob) {
       stored = value;
       save(value);
     },

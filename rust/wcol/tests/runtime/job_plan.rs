@@ -19,7 +19,6 @@ use jobs::{
     same_answer, table_answer, thread_counts, FileRun,
 };
 use wcol::native_job::run_job;
-use wcol::run_native::{check_budget, run_native, Executor, NativeError, Order, Source, Threads};
 use wcol_data::error::ErrorClass;
 use wcol_exec::program::result_columns::ResultColumn;
 use wcol_exec::stream_pool::{
@@ -30,6 +29,9 @@ use wcol_exec::tasks::finalise::json::rows_json;
 use wcol_exec::tasks::scan::program::ScanProgram;
 use wcol_exec::transport::port_budget::{Slots, EDGE_BYTES};
 use wcol_exec::transport::spill::RunParts;
+use wcol_host::run_native::{
+    check_budget, run_native, Executor, NativeError, Order, Source, Threads,
+};
 use wcol_parquet::{plan_footer, Plan};
 use wcol_plan::plan::execution_graph::{result_json, EdgeTransport};
 use wcol_plan::plan::job_plan::{
@@ -834,22 +836,19 @@ fn full_hits_footer() -> wcol_parquet::Plan {
 
 fn hits_exchange_keys(sql: &str) -> wcol_plan::plan::HashKeys {
     use wcol_plan::plan::{
-        plan_query_job, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan,
+        plan_query_job, FixedReducers, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan,
     };
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/hits_subset_500k.parquet");
     let (_, footer) = wcol_parquet::open_plan(&path).unwrap();
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
-    config.hash_aggregate.reducers = Some(4);
+    config.hash_aggregate.reducers = Some(FixedReducers::new(4).unwrap());
     let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
     match plan {
         WcolPhysicalPlan::Scans(ScanPlan {
-            shape: Shape::Hash {
-                partitioning,
-                merge,
-            },
+            shape: Shape::Hash { keys, .. },
             ..
-        }) => partitioning.partial_keys(&merge.aggregate.group_by),
+        }) => keys,
         other => panic!("{sql}: no hash exchange\n{other:#?}"),
     }
 }
@@ -1034,22 +1033,19 @@ fn wide_rows_are_read_late_when_one_pass_does_not_fit() {
 #[ignore = "needs data/hits.footer.bin (full ClickBench footer, gitignored)"]
 fn full_hits_distinct_exchange_keys() {
     use wcol_plan::plan::{
-        plan_query_job, HashKeys, PhysicalPlannerConfig, ScanPlan, Shape, WcolPhysicalPlan,
+        plan_query_job, FixedReducers, HashKeys, PhysicalPlannerConfig, ScanPlan, Shape,
+        WcolPhysicalPlan,
     };
     let footer = full_hits_footer();
     let mut config = PhysicalPlannerConfig::for_coordinator(32);
-    config.hash_aggregate.reducers = Some(64);
+    config.hash_aggregate.reducers = Some(FixedReducers::new(64).unwrap());
     let keys = |sql: &str| {
         let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
         match plan {
             WcolPhysicalPlan::Scans(ScanPlan {
-                shape:
-                    Shape::Hash {
-                        partitioning,
-                        merge,
-                    },
+                shape: Shape::Hash { keys, .. },
                 ..
-            }) => partitioning.partial_keys(&merge.aggregate.group_by),
+            }) => keys,
             other => panic!("no hash exchange: {other:?}"),
         }
     };
@@ -1356,9 +1352,9 @@ fn full_hits_grouped_sketches_partition_by_size() {
         let (_, plan, _) = plan_query_job(sql, &[("hits", &footer)], 32, 1024, &config).unwrap();
         match plan {
             WcolPhysicalPlan::Scans(ScanPlan {
-                shape: Shape::Hash { partitioning, .. },
+                shape: Shape::Hash { partitions, .. },
                 ..
-            }) => partitioning.partitions,
+            }) => partitions,
             _ => 1,
         }
     };
@@ -3104,7 +3100,9 @@ fn assert_a_panic_fails_the_run(sink: PanicsAt, message: &str) {
     for threads in thread_counts() {
         match run_native(&exec, &[Source::Memory(&file)], threads, u64::MAX, |_| sink) {
             Err(NativeError::Task { error, .. }) => {
-                assert_eq!(error.as_str(), message, "{threads:?}")
+                assert_eq!(error.as_str(), message, "{threads:?}");
+                // WCOL's fault, for which the command exits with 4.
+                assert_eq!(error.class(), ErrorClass::Bug, "{threads:?}");
             }
             other => panic!("{threads:?}: {other:?}"),
         }

@@ -13,6 +13,7 @@ workspace = true
 wcol = { path = "../wcol", default-features = false, features = ["iceberg", "remote"] }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec" }
+wcol-host = { path = "../wcol-host" }
 wcol-http = { path = "../wcol-http" }
 wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-remote = { path = "../wcol-remote" }

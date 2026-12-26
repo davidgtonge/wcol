@@ -51,12 +51,12 @@ use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use wcol::alloc_track;
 use wcol::command::{parse_source, parse_types};
-use wcol::file_at::temp_file;
 use wcol::query;
-use wcol::usable_memory::{budget_of, usable_memory};
 use wcol_data::error::WcolError;
+use wcol_host::alloc_track;
+use wcol_host::file_at::temp_file;
+use wcol_host::usable_memory::{budget_of, usable_memory};
 use wcol_plan::plan::job::{Dialect, IcebergName, Sql};
 use wcol_remote::s3::{Config, S3};
 use wcol_server::athena::Athena;

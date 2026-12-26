@@ -12,7 +12,7 @@ export function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
 
-export type HashSchedule = { coordinatorShuffleBytes?: number; openedEdges?: number };
+export type HashSchedule = { openedEdges?: number };
 
 /** One stage of a job's timeline (`timing.json`), in ms from the job's first span. */
 export type StageSummary = { stage: string; count: number; failed: number; fromMs: number; toMs: number; totalMs: number; maxMs: number };
@@ -34,6 +34,8 @@ export type JobRecord = {
   createdAt?: number;
   updatedAt?: number;
   reducerRuntime?: string;
+  /** The attempt whose `timing.json` the `schedule` and `stages` are of: not always the job's last. */
+  timingAttempt?: number;
   schedule?: HashSchedule;
   stages?: StageSummary[];
 };
@@ -71,14 +73,15 @@ export async function waitForJob(get: GetJob, jobId: string, timeoutMs: number, 
 }
 
 /**
- * `timing.json` is written in the background after a job ends: poll briefly for the record
- * with its stages (and a hash job's schedule). At the deadline, the record as it is.
+ * `timing.json` is written in the background after each attempt ends: poll briefly for the
+ * record with the stages (and a hash job's schedule) of the attempt the job ended on, not of
+ * one that failed before it. At the deadline, the record as it is.
  */
 export async function timedRecord(get: GetJob, jobId: string, pollMs: number, waitMs = 5_000): Promise<JobRecord> {
   const deadline = Date.now() + waitMs;
   for (;;) {
     const record = await get(jobId);
-    if (record.stages || Date.now() > deadline) return record;
+    if ((record.stages && record.timingAttempt === record.executionAttempt) || Date.now() > deadline) return record;
     await sleep(pollMs);
   }
 }

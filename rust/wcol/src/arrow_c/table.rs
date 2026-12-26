@@ -7,7 +7,7 @@ use std::slice::from_raw_parts;
 
 use wcol_data::catalog::{Logical, TimeUnit};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_exec::tasks::scan::held::{Bits, HeldColumn, HeldTable, HeldValues};
+use wcol_exec::tasks::scan::held::{viewed, Bits, HeldColumn, HeldTable, HeldValues, TextBuffers};
 use wcol_parquet::encoding::Physical;
 use wcol_parquet::footer_plan::Leaf;
 use wcol_plan::plan::held::{HeldFile, HeldValues as Known};
@@ -58,6 +58,7 @@ enum Kind {
     I128,
     Text,
     LongText,
+    View,
     Fixed(usize),
 }
 
@@ -142,6 +143,7 @@ impl ArrowTable {
             all.nulls |= known.nulls;
             all.bytes = all.bytes.saturating_add(known.bytes);
             all.longest = all.longest.max(known.longest);
+            all.copied |= known.copied;
         }
         if rows > 0 {
             self.file.chunks.push(rows);
@@ -216,6 +218,8 @@ fn plain(format: &str) -> Option<(Kind, Physical, Logical)> {
         "g" => (Kind::F64, Double, Logical::None),
         "u" => (Kind::Text, ByteArray, Logical::String),
         "U" => (Kind::LongText, ByteArray, Logical::String),
+        "vu" => (Kind::View, ByteArray, Logical::String),
+        "vz" => (Kind::View, ByteArray, Logical::None),
         "z" => (Kind::Text, ByteArray, Logical::None),
         "Z" => (Kind::LongText, ByteArray, Logical::None),
         "tdD" => (Kind::I32, Int32, Logical::Date),
@@ -273,13 +277,13 @@ fn parameterised(format: &str) -> Option<(Kind, Physical, Logical)> {
 
 /// A column of keys of `format`, each an entry of a dictionary of `entries`.
 fn keyed(format: &str, entries: &str) -> Option<(Layout, Physical, Logical)> {
-    use Kind::{LongText, Text, I16, I32, I64, I8, U16, U32, U64, U8};
+    use Kind::{LongText, Text, View, I16, I32, I64, I8, U16, U32, U64, U8};
     let (values, _, Logical::None | Logical::Integer { .. }) = plain(format)? else {
         return None;
     };
     let (kind, physical, logical) = plain(entries)?;
     let read = matches!(values, I8 | U8 | I16 | U16 | I32 | U32 | I64 | U64)
-        && matches!(kind, Text | LongText);
+        && matches!(kind, Text | LongText | View);
     let layout = Layout {
         values,
         entries: Some(kind),
@@ -288,9 +292,9 @@ fn keyed(format: &str, entries: &str) -> Option<(Layout, Physical, Logical)> {
 }
 
 /// What planning is told of `column`'s `rows` rows, once what its scans rely on is seen to hold:
-/// offsets that never fall, and keys within their dictionary.
+/// offsets that never fall, views within their buffers, and keys within their dictionary.
 fn known(column: &HeldColumn<'_>, rows: usize) -> WcolResult<Known> {
-    let sorted = |column: &HeldColumn<'_>| match &column.values {
+    let within = |column: &HeldColumn<'_>| match &column.values {
         HeldValues::Text { offsets, bytes } => {
             offsets.is_sorted()
                 && offsets
@@ -300,6 +304,9 @@ fn known(column: &HeldColumn<'_>, rows: usize) -> WcolResult<Known> {
         HeldValues::LongText { offsets, bytes } => {
             offsets.is_sorted() && offsets.last().is_none_or(|end| *end <= bytes.len() as u64)
         }
+        HeldValues::Views { views, buffers } => (0..views.len())
+            .filter(|&row| column.is_valid(row))
+            .all(|row| viewed(&views[row], *buffers).is_some()),
         HeldValues::Bools(_)
         | HeldValues::I8(_)
         | HeldValues::U8(_)
@@ -323,6 +330,7 @@ fn known(column: &HeldColumn<'_>, rows: usize) -> WcolResult<Known> {
             let len = match &entries.values {
                 HeldValues::Text { offsets, .. } => offsets.len() - 1,
                 HeldValues::LongText { offsets, .. } => offsets.len() - 1,
+                HeldValues::Views { views, .. } => views.len(),
                 HeldValues::Bools(_)
                 | HeldValues::I8(_)
                 | HeldValues::U8(_)
@@ -338,23 +346,29 @@ fn known(column: &HeldColumn<'_>, rows: usize) -> WcolResult<Known> {
                 | HeldValues::Fixed { .. }
                 | HeldValues::Keyed { .. } => 0,
             };
-            let mut within = sorted(entries);
+            let mut known = within(entries);
             for row in (0..rows).filter(|&row| column.is_valid(row)) {
                 match keys.key(row).filter(|&key| key < len) {
                     Some(key) => nulls |= !entries.is_valid(key),
-                    None => within = false,
+                    None => known = false,
                 }
             }
-            if !within {
+            if !known {
                 return Err(bad("keys past their dictionary"));
             }
             4
         }
         HeldValues::Text { .. } | HeldValues::LongText { .. } => {
-            if !sorted(column) {
+            if !within(column) {
                 return Err(bad("offsets out of order"));
             }
             4
+        }
+        HeldValues::Views { .. } => {
+            if !within(column) {
+                return Err(bad("views past their buffers"));
+            }
+            16
         }
         HeldValues::Fixed { .. } => 0,
         HeldValues::Bools(_) | HeldValues::I8(_) | HeldValues::U8(_) => 1,
@@ -371,6 +385,7 @@ fn known(column: &HeldColumn<'_>, rows: usize) -> WcolResult<Known> {
         nulls,
         bytes: bytes + (rows * width) as u64,
         longest,
+        copied: column.is_copied(),
     })
 }
 
@@ -541,6 +556,10 @@ impl ArrowArray {
             Kind::F32 => HeldValues::F32(self.buffer(1, first, rows)?),
             Kind::F64 => HeldValues::F64(self.buffer(1, first, rows)?),
             Kind::I128 => HeldValues::I128(self.buffer(1, first, rows)?),
+            Kind::View => HeldValues::Views {
+                views: self.buffer(1, first, rows)?,
+                buffers: self,
+            },
             Kind::Fixed(width) => HeldValues::Fixed {
                 width,
                 bytes: self.buffer(1, first * width, rows * width)?,
@@ -614,6 +633,27 @@ impl ArrowArray {
         // length ask for, which its callers ask for no more than, unchanged for as long as the
         // array lives; and any bits are a `T`.
         Ok(unsafe { from_raw_parts(values.add(first), len) })
+    }
+}
+
+/// The buffers of an array of views: those between its views and, in the last, their lengths.
+impl TextBuffers for ArrowArray {
+    fn buffer(&self, at: usize) -> Option<&[u8]> {
+        let last = usize::try_from(self.n_buffers - 1).ok()?;
+        let place = at.checked_add(2).filter(|&place| place < last)?;
+        let lengths: &[i64] = self.buffer(last, 0, last - 2).ok()?;
+        self.buffer(place, 0, usize::try_from(lengths[at]).ok()?)
+            .ok()
+    }
+}
+
+impl std::fmt::Debug for ArrowArray {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ArrowArray({} rows in {} buffers)",
+            self.length, self.n_buffers
+        )
     }
 }
 

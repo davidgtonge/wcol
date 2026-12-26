@@ -23,6 +23,8 @@ pub struct HeldInput {
     pub parts: Vec<Part>,
     /// The most text a batch has in one column: no value is longer.
     pub text_bytes: u32,
+    /// How many of its columns have text that scans copy.
+    pub copied: u32,
 }
 
 impl HeldInput {
@@ -39,6 +41,7 @@ impl HeldInput {
         push_var(out, u64::from(self.source));
         super::push_var_ids(out, &self.columns);
         push_var(out, u64::from(self.text_bytes));
+        push_var(out, u64::from(self.copied));
         push_var(out, self.parts.len() as u64);
         for part in &self.parts {
             for field in [part.chunk, part.start, part.rows] {
@@ -52,6 +55,7 @@ impl HeldInput {
             source: super::read_source(cur)?,
             columns: read_var_list(cur, read_var_u32)?,
             text_bytes: read_var_u32(cur)?,
+            copied: read_var_u32(cur)?,
             parts: read_var_list(cur, |cur| {
                 Ok(Part {
                     chunk: read_var_u32(cur)?,
@@ -79,6 +83,7 @@ mod tests {
                 part(1, 0, u32::MAX),
             ],
             text_bytes: 1 << 20,
+            copied: 2,
         };
         let mut wire = Vec::new();
         input.encode(&mut wire);

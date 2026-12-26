@@ -28,6 +28,8 @@ pub struct HeldValues {
     /// Its values' bytes, and those of the longest text.
     pub bytes: u64,
     pub longest: u64,
+    /// Whether its scans copy its text.
+    pub copied: bool,
 }
 
 impl HeldFile {
@@ -65,7 +67,7 @@ impl HeldFile {
 
     /// The input of a scan of `columns`, which may claim any part.
     pub fn input(&self, columns: &[u32]) -> WcolResult<HeldInput> {
-        let mut text_bytes = TEXT_BYTES;
+        let (mut text_bytes, mut copied) = (TEXT_BYTES, 0);
         for id in columns.iter().map(|&id| id as usize) {
             let longest = self.columns[id].longest;
             if longest > VALUE_BYTES {
@@ -76,12 +78,14 @@ impl HeldFile {
                 return Err(WcolError::new(ErrorClass::Refused, why));
             }
             text_bytes = text_bytes.max(longest as u32);
+            copied += u32::from(self.columns[id].copied);
         }
         Ok(HeldInput {
             source: 0,
             columns: columns.to_vec(),
             parts: self.parts().collect(),
             text_bytes,
+            copied,
         })
     }
 }

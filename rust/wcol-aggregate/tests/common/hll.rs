@@ -6,8 +6,10 @@
 //! reading different physical types still agree. Small sketches stay sparse (a sorted list of
 //! `(register, rank)`) and turn dense once that list would outgrow the registers.
 
-// Each test crate that includes this file uses part of it.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "each test crate that includes this file uses part of it"
+)]
 
 use xxhash_rust::xxh3::xxh3_64;
 

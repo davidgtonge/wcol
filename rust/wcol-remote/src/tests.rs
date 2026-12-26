@@ -243,7 +243,10 @@ fn large(part: std::ops::Range<u64>) -> Vec<u8> {
 
 /// A server of the large file, at a URL, which answers the requests for bytes of its slow part, in
 /// order, with `slow`, and what those asked for: their ranges, and the version they are to be of.
-#[expect(clippy::type_complexity)]
+#[expect(
+    clippy::type_complexity,
+    reason = "one test helper's answer, named nowhere else"
+)]
 fn at_large(
     slow: impl Fn(u32, &Request) -> Reply + Send + Sync + 'static,
 ) -> (Address, Arc<Mutex<Vec<(String, Option<String>)>>>) {

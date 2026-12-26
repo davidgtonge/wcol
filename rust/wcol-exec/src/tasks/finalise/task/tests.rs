@@ -31,7 +31,9 @@ use crate::program::types::{
     WindowFunction,
 };
 use crate::tasks::finalise::coordinator::{CoordinatorStep, ExportColumn, ExportFormat};
-use crate::transport::spill::{GrowPlan, Room, RunParts, RUN_PART_BYTES, SPILL_OP_RUN_READ};
+use crate::transport::spill::{
+    GrowPlan, HostAnswer, Room, RunParts, RUN_PART_BYTES, SPILL_OP_RUN_READ,
+};
 use wcol_data::wcs::{encode_frame, FRAME_END};
 use wcol_data::{utf8_span, DictEntries, DictionaryValues, IntValues, OwnedWcolBatch, WcolColumn};
 use wcol_data::{RowBatchWcsEgress, RowBatchWcsIngress, DECODED_PER_FRAME_BYTE};
@@ -1324,14 +1326,14 @@ fn a_row_finaliser_asks_room_for_the_rows_its_sort_holds_and_fails_if_refused() 
         assert_eq!(held, batches.iter().map(hold).sum::<usize>());
         match granted {
             true => {
-                rows.grown(true, &mut tail).unwrap();
+                rows.grown(HostAnswer::Done, &mut tail).unwrap();
                 assert_eq!(rows.growth(), None);
                 rows.feed(0, rest, &mut tail).unwrap();
                 rows.end(0).unwrap();
                 assert!(rows.ports_ended());
             }
             false => {
-                let error = rows.grown(false, &mut tail).unwrap_err();
+                let error = rows.grown(HostAnswer::NotDone, &mut tail).unwrap_err();
                 assert!(
                     matches!(&error, FinaliseError::Tail(why) if why.as_str().contains("refused"))
                 );

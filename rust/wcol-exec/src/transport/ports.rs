@@ -313,7 +313,7 @@ impl OutPort {
         self.full || self.buf.is_none()
     }
 
-    /// Whether the host has published bytes still to read or take.
+    /// Whether the port holds published bytes its host has still to read or take.
     pub(crate) fn is_published(&self) -> bool {
         self.full
     }

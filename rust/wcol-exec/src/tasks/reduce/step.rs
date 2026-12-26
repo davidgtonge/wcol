@@ -38,7 +38,7 @@ impl ReduceTask {
         if self.finished {
             return Ok(ReduceAction::Finished);
         }
-        if self.spill.op_code() != 0 {
+        if self.spill.waits() {
             return Ok(ReduceAction::Host);
         }
         let event = std::mem::replace(&mut self.next, Event::Poll);

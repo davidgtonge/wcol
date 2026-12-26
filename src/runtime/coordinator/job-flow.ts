@@ -74,7 +74,16 @@ export async function runJob(wasm: WcolStreamWasm, first: QueryPlan, graphs: Job
  * One object a query reads where it runs: its size, its range reads, and the version of its
  * bytes where the host can name one: two sources of one version read the same bytes.
  */
-export type QuerySource = { size: number; read: (offset: number, length: number) => Promise<Uint8Array>; version?: string };
+export type QuerySource = {
+  size: number;
+  read: (offset: number, length: number) => Promise<Uint8Array>;
+  version?: string;
+  /** Set where each read gives bytes nothing else holds, which a host may then give away. */
+  fresh?: true;
+};
+
+/** A one-source query's own source among those its graphs read (`QueryHost.run`). */
+export const QUERY_SOURCE = 0;
 
 /**
  * A host that plans where it runs (a browser, Node): it admits a plan, then runs its graphs

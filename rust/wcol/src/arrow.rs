@@ -292,7 +292,7 @@ fn sums(offsets: &[u32], bytes: &[u8]) -> WcolResult<Buffer> {
 }
 
 /// Text or bytes, in the vectors they came in.
-#[allow(
+#[expect(
     unsafe_code,
     reason = "Arrow's unchecked string array, of offsets and bytes checked as it needs"
 )]

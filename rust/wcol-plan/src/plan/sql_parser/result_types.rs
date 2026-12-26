@@ -327,7 +327,7 @@ impl<'a> Scope<'_, 'a> {
             "lower" | "lcase" | "upper" | "ucase" | "trim" | "ltrim" | "rtrim" | "replace"
             | "regexp_replace" | "substring" | "substr" | "right" | "split_part" => Text,
             "length" | "char_length" | "character_length" | "strlen" | "date_diff" | "datediff"
-            | "row_number" | "rank" | "dense_rank" | "grouping" | "grouping_id" => Int53,
+            | "row_number" | "rank" | "dense_rank" | "ntile" | "grouping" | "grouping_id" => Int53,
             "extract" => match args {
                 [Expr::Str(field), _] if field.eq_ignore_ascii_case("epoch") => Float64,
                 _ => Int53,
@@ -343,7 +343,8 @@ impl<'a> Scope<'_, 'a> {
                 time => return Ok(time),
             },
             "try_cast" => return first(),
-            "floor" | "sqrt" | "ln" | "log10" | "exp" | "power" | "pow" => Float64,
+            "floor" | "sqrt" | "ln" | "log10" | "exp" | "power" | "pow" | "percent_rank"
+            | "cume_dist" => Float64,
             "ceil" | "ceiling" | "round" => match first()? {
                 Some(Float32) => Float64,
                 other => return Ok(other),

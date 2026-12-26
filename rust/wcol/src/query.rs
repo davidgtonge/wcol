@@ -94,7 +94,10 @@ pub(crate) enum Place {
         version: FileVersion,
     },
     /// A read of it fails if it is no longer the version that was opened.
-    #[cfg_attr(not(feature = "remote"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "remote"),
+        expect(dead_code, reason = "only the `remote` feature opens a file elsewhere")
+    )]
     Elsewhere(Box<dyn RangeRead>),
 }
 
@@ -360,7 +363,10 @@ impl OpenFile {
 }
 
 /// The name of a file that is not on this machine, by what its scheme says reads it.
-#[cfg_attr(not(feature = "remote"), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "remote", test)),
+    expect(dead_code, reason = "only the `remote` feature opens a file elsewhere")
+)]
 pub(crate) enum Elsewhere<'a> {
     S3(&'a str),
     Web(&'a str),

@@ -17,7 +17,6 @@ use super::claims::{more, Claims, More};
 use super::scan_memory::ScanMemory;
 
 use crate::program::row_id::row_position;
-use crate::program::types::CLAIM_TICKETS;
 use crate::tasks::scan::program::absent::{self, ABSENT_SOURCE};
 use crate::tasks::scan::program::scanner::{
     error_class, scan_config, source_offset, Dictionaries, RowGroupAt,
@@ -90,7 +89,6 @@ enum Finished {
     Done(Op),
     /// A read of absent columns' pages, which the scan fills itself, from this offset.
     Absent(Op, u64),
-    Failed(Op),
 }
 
 /// The answer to the scanner's ask for up to `room` row groups.
@@ -276,7 +274,6 @@ impl ParquetScan {
                 );
                 Event::Done(op)
             }
-            Some(Finished::Failed(op)) => Event::Failed(op),
             None => match self.answer_bounded() {
                 Some(Answer::Give(count)) => {
                     self.asked = None;
@@ -467,21 +464,6 @@ impl ParquetScan {
         } else {
             self.reads[at].1 += len;
         }
-        Ok(())
-    }
-
-    /// The host gave up on `ticket`: a claim is asked again, and a read fails the scan.
-    pub fn cancel_read(&mut self, ticket: u32) -> WcolResult<()> {
-        if CLAIM_TICKETS.contains(&ticket) {
-            let claims = self
-                .claims
-                .as_mut()
-                .ok_or("a claim cancel without claims")?;
-            return claims.cancel(ticket);
-        }
-        let at = self.read_at(ticket)?;
-        let (op, _) = self.reads.swap_remove(at);
-        self.finished.push_back(Finished::Failed(op));
         Ok(())
     }
 

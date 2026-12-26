@@ -123,8 +123,4 @@ impl Input {
     pub fn give_back(&mut self, ticket: u32, buf: Box<[u8]>, len: usize) -> WcolResult<()> {
         either!(self, scan => scan.give_back(ticket, buf, len))
     }
-
-    pub fn cancel_read(&mut self, ticket: u32) -> WcolResult<()> {
-        either!(self, scan => scan.cancel_read(ticket))
-    }
 }

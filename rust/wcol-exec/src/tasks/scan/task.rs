@@ -404,11 +404,6 @@ impl ScanTask {
             .map_err(ScanTaskError::scan)
     }
 
-    /// The host gave up on `ticket`: a claim is asked again, and a read fails the scan.
-    pub fn cancel_read(&mut self, ticket: u32) -> Result<(), ScanTaskError> {
-        self.source.cancel_read(ticket).map_err(ScanTaskError::scan)
-    }
-
     /// Write what waits for `port` into `out`: rows as much as fits, the rest waiting; a
     /// combine's frame whole, or nothing when `out` might not hold it; or forwarded rows into
     /// the frame open in `out`, which must be the slot the port was lent last.

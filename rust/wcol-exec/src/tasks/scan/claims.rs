@@ -87,19 +87,13 @@ impl Claims {
         }
     }
 
-    /// The host gave up on claim `ticket`, which may be asked again.
-    pub(super) fn cancel(&mut self, ticket: u32) -> WcolResult<()> {
+    /// The host's answer to claim `ticket`: a unit's row groups, by footer index, or none when
+    /// no unit is left.
+    pub(super) fn answer(&mut self, ticket: u32, bytes: &[u8]) -> WcolResult<Vec<usize>> {
         if self.asking != Some(ticket) {
             return Err(format!("unknown claim ticket {ticket}").into());
         }
         self.asking = None;
-        Ok(())
-    }
-
-    /// The host's answer to claim `ticket`: a unit's row groups, by footer index, or none when
-    /// no unit is left.
-    pub(super) fn answer(&mut self, ticket: u32, bytes: &[u8]) -> WcolResult<Vec<usize>> {
-        self.cancel(ticket)?;
         let id = u32::from_le_bytes(
             bytes
                 .try_into()

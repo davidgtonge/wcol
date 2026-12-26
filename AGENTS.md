@@ -1,5 +1,7 @@
 # WCOL Implementation Guidelines
 
+These are the design principles a change to WCOL is reviewed against. They are for anyone who writes code here, a person or a coding agent (agents read this file by its name). Most of the examples come from the coordinator that runs a query graph, in `src/runtime/` and `cloudflare/src/`, because the rules were first written for it; they apply to the Rust crates in the same way. How to build, test and send a change is in [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Engineering philosophy
 
 Write clean, minimal, functional code. Prioritize simplicity, correctness, readability and performance.
@@ -35,17 +37,17 @@ The imperative layer should execute decisions made by the pure core.
 For example:
 
 ```typescript
-const tasks = selectTasksToRun(graph, ledger);
+// src/runtime/coordinator/run-graph.ts: the graph as the runner drives it
+const shape = graphShape(plan);
 
-const recovery = planRecovery(graph, ledger);
+// src/runtime/coordinator/job-replay.ts: the sinks a new attempt must run again
+const sinks = sinksToReplay(plan, durableTaskIds);
 
-const transitions = applyTaskResult(
-  ledger,
-  taskResult
-);
+// cloudflare/src/coordinator/record.ts: what follows a failed attempt
+const next = decideRetry(record, errorClass);
 ```
 
-These functions should not perform I/O.
+These functions perform no I/O.
 
 ### 2. DRY: one implementation of each concept
 
@@ -75,10 +77,12 @@ Functions should have one clear responsibility.
 Prefer:
 
 ```typescript
-const graph = await loadGraph(job);
-const recovery = planRecovery(graph, ledger);
-const results = await runGraph(graph, recovery, runtime);
-await commitResults(job, results);
+// Recovery of a lost attempt, as `recoverGraphJob` in cloudflare/src/coordinator/submit.ts does it.
+const descriptor = await loadDescriptor(ctx, jobId, digest);
+const next = decideRetry(record, "retryable");
+const prepared = await loadPrepared(ctx, jobId, descriptor, digest);
+const ran = await runPrepared(ctx, record, prepared, attempt, failTaskId);
+await finishPrepared(ctx, record, prepared, ran, attempt, inline);
 ```
 
 Avoid functions that mix loading, validation, planning, execution, retries, persistence and response formatting.
@@ -126,7 +130,7 @@ However:
 
 The physical graph is authoritative for computation, placement and transport.
 
-The task ledger is authoritative for execution state.
+The ledger (the job record and its durable task rows, section 15) is authoritative for execution state.
 
 R2 stores immutable programs and durable outputs.
 

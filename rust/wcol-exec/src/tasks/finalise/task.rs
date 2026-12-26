@@ -34,7 +34,7 @@ use crate::tasks::reduce::{schema, sized_config, Output, ReduceTask, Unsupported
 use crate::tasks::row_sink::{parquet_sink_bytes, SINK_BYTES};
 use crate::tasks::row_spill::{self, RowSpill};
 use crate::transport::port_budget::Slots;
-use crate::transport::spill::{Room, RunParts};
+use crate::transport::spill::{HostAnswer, Room, RunParts};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FinaliseError {
@@ -388,8 +388,8 @@ impl Merge {
     }
 
     /// The host granted the growth asked for, or refused it, which fails the task.
-    pub(crate) fn grown(&mut self, ok: bool) -> Result<(), FinaliseError> {
-        self.room.answer(ok).map_err(FinaliseError::tail)
+    pub(crate) fn grown(&mut self, answer: HostAnswer) -> Result<(), FinaliseError> {
+        self.room.answer(answer).map_err(FinaliseError::tail)
     }
 }
 

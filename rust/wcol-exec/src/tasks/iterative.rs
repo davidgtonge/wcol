@@ -12,6 +12,13 @@ enum Data {
     Normalized(KMeansResident),
 }
 
+/// A command's kind, as its host sends it (`wcs_sp_command`): the memory limit, set before
+/// rows load, then the three a loaded graph runs ([`Command`]).
+const COMMAND_MEMORY_LIMIT: u32 = 0;
+const COMMAND_NORMALIZE: u32 = 1;
+const COMMAND_ROUND: u32 = 2;
+const COMMAND_MEMORY: u32 = 3;
+
 enum Command {
     Normalize(Vec<u8>),
     Round(Vec<u8>),
@@ -152,7 +159,7 @@ impl ResidentExec {
 
     /// Commands are queued by RPC; the existing graph pump executes them on its next step.
     pub fn command(&mut self, kind: u32, bytes: &[u8]) -> WcolResult<()> {
-        if kind == 0 {
+        if kind == COMMAND_MEMORY_LIMIT {
             if !self.loading() || self.load_peak != 0 || bytes.len() != 8 {
                 return Err("resident memory limit must be configured before loading".into());
             }
@@ -171,9 +178,9 @@ impl ResidentExec {
             return Err("resident graph is not ready for a command".into());
         }
         let command = match (kind, &self.data) {
-            (1, Data::Loaded(_)) => Command::Normalize(bytes.to_vec()),
-            (2, Data::Normalized(_)) => Command::Round(bytes.to_vec()),
-            (3, _) if bytes.is_empty() => Command::Memory,
+            (COMMAND_NORMALIZE, Data::Loaded(_)) => Command::Normalize(bytes.to_vec()),
+            (COMMAND_ROUND, Data::Normalized(_)) => Command::Round(bytes.to_vec()),
+            (COMMAND_MEMORY, _) if bytes.is_empty() => Command::Memory,
             _ => return Err("invalid resident command or phase".into()),
         };
         self.response.clear();

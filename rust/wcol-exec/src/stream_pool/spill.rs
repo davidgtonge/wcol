@@ -8,7 +8,7 @@ use super::StreamPoolSession;
 use crate::tasks::finalise::Input;
 use crate::tasks::reduce::ReduceTask;
 use crate::tasks::row_spill::RowSpill;
-use crate::transport::spill::SPILL_OP_GROW;
+use crate::transport::spill::{HostAnswer, SPILL_OP_GROW};
 
 /// Where what a task waits on its host for lies. A growth comes before a run operation, in
 /// every task that may wait on both.
@@ -118,11 +118,12 @@ impl StreamPoolSession {
     /// The host ran the waiting op: a reducer's spill op or growth, or those of a task that
     /// keeps rows.
     pub fn complete_spill(&mut self, ok: bool) -> WcolResult<()> {
+        let answer = HostAnswer::of(ok);
         match &mut self.driver {
-            Driver::Reduce(task) => task.complete_spill(ok),
-            Driver::Scan(scan) => scan.task.grown(ok).map_err(WcolError::from),
-            Driver::Finalise(f) => f.complete(ok),
-            Driver::Join(join) => join.task.complete(ok),
+            Driver::Reduce(task) => task.complete_spill(answer),
+            Driver::Scan(scan) => scan.task.grown(answer).map_err(WcolError::from),
+            Driver::Finalise(f) => f.complete(answer),
+            Driver::Join(join) => join.task.complete(answer),
             Driver::PageCopy(_) => Err(WcolError::from("spill on a session that does not spill")),
         }
     }

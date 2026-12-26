@@ -28,7 +28,7 @@ use crate::tasks::reduce::program::{
     decode_hash_reducer_program, encode_hash_reducer_body, HashReducerProgram, SpillTarget,
 };
 use crate::transport::runs::{Next, Spill};
-use crate::transport::spill::{reducer_spill_session, RunParts, SPILL_OP_RUN_READ};
+use crate::transport::spill::{reducer_spill_session, HostAnswer, RunParts, SPILL_OP_RUN_READ};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 /// The reducer's program: `OP_HASH_REDUCER` and its [`HashReducerProgram`].
@@ -96,8 +96,8 @@ impl ReduceTask {
     }
 
     /// The host has run the spill's operation: answer the reducer operation waiting on it.
-    pub(crate) fn complete_spill(&mut self, ok: bool) -> WcolResult<()> {
-        let next = self.spill.complete(ok)?;
+    pub(crate) fn complete_spill(&mut self, answer: HostAnswer) -> WcolResult<()> {
+        let next = self.spill.complete(answer)?;
         let op = || {
             self.waiting
                 .ok_or_else(|| WcolError::from("spill complete with no reducer operation waiting"))

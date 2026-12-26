@@ -128,7 +128,7 @@ impl Driver {
             Driver::Reduce(task) => {
                 *touched |= 1;
                 let work = reduce::step_ports(inputs, outputs, error, task, max_work);
-                (work, task.spill.op_code() != 0)
+                (work, task.spill.waits())
             }
             // A finaliser's step says whether it waits on its host. One that reads rows or a
             // stream asks only once its queued rows have gone to port 0; a merge's reducer may

@@ -13,7 +13,7 @@ use crate::tasks::scan::program::{
 };
 use crate::tasks::scan::split_combine::{end_stream, group_rows, reduce};
 use crate::transport::port_budget::Slots;
-use crate::transport::spill::Room;
+use crate::transport::spill::{HostAnswer, Room};
 use wcol_aggregate::combine::Route;
 use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
@@ -506,15 +506,15 @@ fn a_top_k_short_of_room_holds_its_batch_until_its_host_grants_more() {
         assert!(output.holding());
         if !granted {
             // The host's memory is short, not the engine wrong.
-            let error = output.room.answer(false).unwrap_err();
+            let error = output.room.answer(HostAnswer::NotDone).unwrap_err();
             assert_eq!(error.class(), ErrorClass::Refused, "{error}");
             continue;
         }
-        output.room.answer(true).unwrap();
+        output.room.answer(HostAnswer::Done).unwrap();
         while output.holding() {
             output.offer(&batch, residual).unwrap();
             if output.growing().is_some() {
-                output.room.answer(true).unwrap();
+                output.room.answer(HostAnswer::Done).unwrap();
             }
         }
         let Kept::Top(top) = &mut output.kept else {
@@ -571,11 +571,11 @@ fn a_rows_output_asks_room_for_a_batch_s_text_before_it_copies_it() {
         assert_eq!(output.sink.pending_port(), None, "nothing is copied yet");
         if !granted {
             // The host's memory is short, not the engine wrong.
-            let error = output.room.answer(false).unwrap_err();
+            let error = output.room.answer(HostAnswer::NotDone).unwrap_err();
             assert_eq!(error.class(), ErrorClass::Refused, "{error}");
             continue;
         }
-        output.room.answer(true).unwrap();
+        output.room.answer(HostAnswer::Done).unwrap();
         output.offer(&batch, None).unwrap();
         assert!(!output.holding());
         assert_eq!(output.sink.pending_port(), Some(0));

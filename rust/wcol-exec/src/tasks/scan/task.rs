@@ -20,6 +20,7 @@ pub use crate::tasks::output::Written;
 use crate::tasks::output::{combine, with_computed, OpenError, Output, Sizes};
 use crate::tasks::reduce::Unsupported;
 use crate::transport::port_budget::{port_bytes, OUTPUT_SLOTS};
+use crate::transport::spill::HostAnswer;
 use wcol_parquet::Listed;
 
 use fusion::{bound_column, bound_slot, split_fusion};
@@ -355,11 +356,11 @@ impl ScanTask {
     }
 
     /// The host granted the growth the task asked for, or refused it, which fails the task.
-    pub fn grown(&mut self, ok: bool) -> Result<(), ScanTaskError> {
+    pub fn grown(&mut self, answer: HostAnswer) -> Result<(), ScanTaskError> {
         if self.source.growth().is_some() {
-            return self.source.grown(ok).map_err(ScanTaskError::scan);
+            return self.source.grown(answer).map_err(ScanTaskError::scan);
         }
-        self.output.grown(ok).map_err(ScanTaskError::scan)
+        self.output.grown(answer).map_err(ScanTaskError::scan)
     }
 
     /// The host's answer to claim `ticket`: a unit's id, or `NO_UNIT`, in 4 bytes.

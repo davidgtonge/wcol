@@ -6,6 +6,7 @@ use wcol_data::error::{WcolError, WcolResult};
 
 use super::{FinaliseTask, Input, Merge, Streamed};
 use crate::tasks::reduce::ReduceAction;
+use crate::transport::spill::HostAnswer;
 
 /// What the task needs of its host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,15 +98,15 @@ impl FinaliseTask {
     /// Whether a merge's reducer waits on an operation of its spill. It may have asked as a step
     /// ended short of [`FinaliseAction::Host`]: on its work limit, or on room in port 0.
     pub(crate) fn reducer_waits(&self) -> bool {
-        matches!(&self.input, Input::Merge(m) if m.reduce.spill.op_code() != 0)
+        matches!(&self.input, Input::Merge(m) if m.reduce.spill.waits())
     }
 
     /// The host has answered the growth the task waited on, or run its spill's operation.
-    pub(crate) fn complete(&mut self, ok: bool) -> WcolResult<()> {
+    pub(crate) fn complete(&mut self, answer: HostAnswer) -> WcolResult<()> {
         match &mut self.input {
-            Input::Merge(m) if m.growth().is_some() => m.grown(ok).map_err(WcolError::from),
-            Input::Merge(m) => m.reduce.complete_spill(ok),
-            Input::Rows(rows) => rows.complete(ok, &mut self.tail),
+            Input::Merge(m) if m.growth().is_some() => m.grown(answer).map_err(WcolError::from),
+            Input::Merge(m) => m.reduce.complete_spill(answer),
+            Input::Rows(rows) => rows.complete(answer, &mut self.tail),
             Input::Stream(_) => Err(WcolError::from("spill on a session that does not spill")),
         }
     }

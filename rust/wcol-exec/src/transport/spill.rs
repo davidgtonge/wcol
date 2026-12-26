@@ -13,6 +13,24 @@ pub const SPILL_OP_RUN_READ: u8 = 7;
 /// task spills instead if it can ([`Room`]).
 pub const SPILL_OP_GROW: u8 = 8;
 
+/// A host's answer to what a task waited on it for, a growth or a run's operation: it did it,
+/// or it did not. A growth not done is refused; a run's operation not done has failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostAnswer {
+    Done,
+    NotDone,
+}
+
+impl HostAnswer {
+    /// A host's `ok`, as a session's caller gives it.
+    pub fn of(ok: bool) -> Self {
+        match ok {
+            true => Self::Done,
+            false => Self::NotDone,
+        }
+    }
+}
+
 /// What a growth asks for: `extra_bytes` kept by the task until it ends, and
 /// `temporary_bytes` held only while the growth runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,12 +119,12 @@ impl Room {
 
     /// The host granted the growth asked for, or refused it: an error, for a task whose rows
     /// have nowhere to go.
-    pub(crate) fn answer(&mut self, ok: bool) -> WcolResult<()> {
+    pub(crate) fn answer(&mut self, answer: HostAnswer) -> WcolResult<()> {
         let (extra, _) = self
             .asking
             .take()
             .ok_or("a growth answered with none asked for")?;
-        if !ok {
+        if answer == HostAnswer::NotDone {
             return Err(WcolError::new(
                 ErrorClass::Refused,
                 format!(

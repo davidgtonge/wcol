@@ -21,6 +21,7 @@ use crate::tasks::scan::program::absent::{self, ABSENT_SOURCE};
 use crate::tasks::scan::program::scanner::{
     error_class, scan_config, source_offset, Dictionaries, RowGroupAt,
 };
+use crate::transport::spill::HostAnswer;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{WcolBatch, WcolColumn};
 use wcol_predicate::Predicate;
@@ -358,13 +359,13 @@ impl ParquetScan {
 
     /// The host granted the growth [`Self::growth`] asks for, and the scanner's room grows by
     /// it, or refused it, which fails the scan as the page or dictionary did.
-    pub fn grown(&mut self, ok: bool) -> WcolResult<()> {
+    pub fn grown(&mut self, answer: HostAnswer) -> WcolResult<()> {
         let (room, error) =
             (self.room.asked.take()).ok_or("a scan's growth answered with none asked for")?;
         let describe = |error| describe(error, &self.names, &self.lending.row_groups);
         self.room
             .held
-            .answer(ok)
+            .answer(answer)
             .map_err(|refused| describe(error).context(refused))?;
         self.scanner.grow(room).map_err(describe)?;
         self.room.now = room;

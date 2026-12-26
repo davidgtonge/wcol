@@ -8,8 +8,8 @@ use crate::tasks::scan::program::{Keep, RowSend, Rows, ScanOutput};
 use crate::testutil::{drive_pool_growing, SLOT_BYTES};
 use crate::transport::port_budget::Slots;
 use crate::transport::spill::{
-    decode_grow, decode_run_put_open, decode_run_read_open, RunParts, SPILL_OP_RUN_COMMIT,
-    SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
+    decode_grow, decode_run_put_open, decode_run_read_open, HostAnswer, RunParts,
+    SPILL_OP_RUN_COMMIT, SPILL_OP_RUN_PUT, SPILL_OP_RUN_READ,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -228,7 +228,7 @@ fn run_within(
                         true
                     }
                 };
-                task.complete(ok)?;
+                task.complete(HostAnswer::of(ok))?;
             }
             JoinAction::Progress => {}
             JoinAction::Finished => {

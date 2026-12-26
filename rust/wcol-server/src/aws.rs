@@ -4,11 +4,11 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use ureq::{Agent, AgentBuilder};
 use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_remote::client::host;
 use wcol_remote::s3::Config;
+use wcol_remote::service::Services;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const ATTEMPTS: u32 = 4;
@@ -19,7 +19,7 @@ const RETRY: Duration = Duration::from_millis(100);
 
 /// One service's.
 pub struct Api {
-    agent: Agent,
+    services: Services,
     config: Config,
     url: Url,
     /// What its operations' names start with.
@@ -40,13 +40,8 @@ impl Api {
             let why = format!("the endpoint {} is not a URL: {err}", config.endpoint);
             WcolError::new(ErrorClass::BadInput, why)
         })?;
-        let agent = AgentBuilder::new()
-            .timeout(TIMEOUT)
-            .redirects(0)
-            .max_idle_connections_per_host(IDLE)
-            .build();
         Ok(Self {
-            agent,
+            services: Services::new(TIMEOUT, IDLE),
             config,
             url,
             target,
@@ -86,18 +81,12 @@ impl Api {
             ("x-amz-target", format!("{}.{action}", self.target)),
         ];
         let headers = (self.config).signed("POST", self.url.path(), request.as_bytes(), headers)?;
-        let sent = (headers.iter())
-            .fold(
-                self.agent.request_url("POST", &self.url),
-                |sent, (name, value)| sent.set(name, value),
-            )
-            .send_string(&request);
-        let (status, response) = match sent {
-            Ok(response) => (response.status(), response),
-            Err(ureq::Error::Status(status, response)) => (status, response),
-            Err(ureq::Error::Transport(why)) => return Err(failed(why.kind().to_string())),
-        };
-        match serde_json::from_reader(response.into_reader()) {
+        let headers: Vec<_> = (headers.iter())
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        let answer = (self.services).ask("POST", self.url.as_str(), &headers, &request);
+        let (status, text) = answer.map_err(failed)?;
+        match serde_json::from_str(&text) {
             Ok(answer) => Ok((status, answer)),
             Err(_) if status != 200 => Ok((status, Value::Null)),
             Err(why) => Err(failed(why.to_string())),

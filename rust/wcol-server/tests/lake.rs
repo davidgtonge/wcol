@@ -145,7 +145,7 @@ fn a_query_finds_its_connections_open() {
     let Version::Snapshot(snapshot) = engine.locate(&events, None).unwrap() else {
         panic!("an Iceberg table of files");
     };
-    let lake = engine.lake.as_ref().unwrap();
+    let lake = engine.lake().unwrap();
     lake.connect(&snapshot).unwrap();
     let open = served.connections.load(Ordering::Relaxed);
     assert!(open > 64, "{open}");
@@ -159,7 +159,7 @@ fn a_query_finds_its_connections_open() {
 fn a_second_query_asks_s3_for_nothing() {
     let served = Arc::new(warehouse());
     let engine = client(&served, TOKEN);
-    let lake = engine.lake.as_ref().unwrap();
+    let lake = engine.lake().unwrap();
     let sql = "SELECT COUNT(*), SUM(id) FROM t WHERE id > (SELECT AVG(id) FROM t)";
     let first = rows_on(&engine, &[table("t", "trimmed")], sql, 4).unwrap();
     let asked = lake.s3.usage().requests;
@@ -169,7 +169,7 @@ fn a_second_query_asks_s3_for_nothing() {
         first
     );
     assert_eq!(lake.s3.usage().requests, asked);
-    assert!(lake.blocks.usage().hits > 0);
+    assert!(engine.remote.as_ref().unwrap().blocks.usage().hits > 0);
 
     let count =
         |lake: &Engine| rows_on(lake, &[table("t", "trimmed")], "SELECT COUNT(*) FROM t", 1);

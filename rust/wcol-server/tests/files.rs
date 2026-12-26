@@ -1,16 +1,20 @@
 //! Queries over files on this machine: alone, with no catalog or store, and beside Iceberg tables.
 
 mod common;
+#[path = "../../wcol-remote/tests/server/mod.rs"]
+mod server;
 mod warehouse;
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use common::TOKEN;
 use serde_json::{json, Value};
+use server::Reply;
 use wcol::query;
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_server::engine::{Engine, Limits};
@@ -55,7 +59,7 @@ fn files_need_no_lake_and_join_the_tables_of_one() {
     std::fs::write(&names, "id,name\n100,a\n150,gone\n399,b\n").unwrap();
     let names = files("names", &[&names]);
 
-    let alone = Engine { lake: None };
+    let alone = Engine { remote: None };
     let version = alone.locate(&names, None).unwrap();
     let sql = "SELECT name FROM names WHERE id > 120 ORDER BY name";
     assert_eq!(
@@ -84,7 +88,7 @@ fn files_need_no_lake_and_join_the_tables_of_one() {
 #[test]
 fn a_file_is_read_as_the_version_that_was_opened() {
     let path = folder("versions").join("t.csv");
-    let engine = Engine { lake: None };
+    let engine = Engine { remote: None };
     let table = files("t", &[&path]);
     let sum = |version: &Version| {
         rows(
@@ -115,6 +119,85 @@ fn a_file_is_read_as_the_version_that_was_opened() {
     assert_eq!(sum(&second).unwrap_err().class(), ErrorClass::Retryable);
     let third = engine.read(&table, Some(&second)).unwrap();
     assert_eq!(sum(&third).unwrap(), json!([[7]]));
+}
+
+/// Of other rows, and as large as each other.
+const FILES: [&str; 2] = ["partitioned/data-1.parquet", "partitioned/data-2.parquet"];
+
+/// Parquet files at URLs, whose bytes and version may change.
+#[derive(Default)]
+struct Site {
+    /// By their paths, with their queries: each file's version and bytes.
+    files: Mutex<BTreeMap<String, (String, Vec<u8>)>>,
+    asked: AtomicUsize,
+}
+
+impl Site {
+    fn put(&self, path: &str, version: &str, file: &str) {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/iceberg");
+        let bytes = std::fs::read(fixtures.join(file)).unwrap();
+        let file = (version.to_owned(), bytes);
+        self.files.lock().unwrap().insert(path.into(), file);
+    }
+
+    fn serve(self: &Arc<Self>) -> String {
+        let site = Arc::clone(self);
+        let address = server::serve("127.0.0.1:0", move |request| {
+            site.asked.fetch_add(1, Ordering::Relaxed);
+            let files = site.files.lock().unwrap();
+            let Some((version, bytes)) = files.get(&request.path) else {
+                return Reply::status(404);
+            };
+            Reply::bytes(request, bytes, version)
+        });
+        format!("http://{}", address.unwrap())
+    }
+
+    /// The requests since this was last called.
+    fn asked(&self) -> usize {
+        self.asked.swap(0, Ordering::Relaxed)
+    }
+}
+
+/// A file at a URL is fetched once, however often it is read, until it changes there; and two whose
+/// addresses differ by their query alone are two.
+#[test]
+fn a_file_at_a_url_is_kept_until_it_changes() {
+    let site = Arc::new(Site::default());
+    site.put("/t.parquet?id=1", "\"v1\"", FILES[0]);
+    let at = site.serve();
+    let table = |id: u32| files("t", &[Path::new(&format!("{at}/t.parquet?id={id}"))]);
+    let engine = warehouse::remote(None);
+    let sql = "SELECT * FROM t";
+    let ask = |version: &Version| rows(&engine, std::slice::from_ref(version), sql);
+
+    let first = engine.read(&table(1), None).unwrap();
+    let answer = ask(&first).unwrap();
+    assert!(site.asked() > 0);
+    assert_eq!(ask(&first).unwrap(), answer);
+    assert_eq!(site.asked(), 0, "all of it is in the cache");
+    engine.read(&table(1), Some(&first)).unwrap();
+    assert_eq!(site.asked(), 1, "whether it changed");
+
+    site.put("/t.parquet?id=1", "\"v2\"", FILES[1]);
+    let second = engine.read(&table(1), Some(&first)).unwrap();
+    let changed = ask(&second).unwrap();
+    assert_ne!(changed, answer);
+
+    site.put("/t.parquet?id=2", "\"v2\"", FILES[0]);
+    let other = engine.read(&table(2), None).unwrap();
+    assert_eq!(ask(&other).unwrap(), answer);
+    assert_eq!(ask(&second).unwrap(), changed);
+}
+
+/// Without what reads files elsewhere, none is asked for.
+#[test]
+fn an_engine_of_files_here_reads_no_url() {
+    let site = Arc::new(Site::default());
+    let table = files("t", &[Path::new(&format!("{}/t.parquet", site.serve()))]);
+    let refused = Engine { remote: None }.locate(&table, None).err().unwrap();
+    assert_eq!(refused.class(), ErrorClass::Refused);
+    assert_eq!(site.asked(), 0);
 }
 
 struct Running(std::process::Child);
@@ -154,13 +237,13 @@ fn the_command_serves_files() {
     let mut said = BufReader::new(served.0.stderr.take().unwrap()).lines();
     let line = said.next().unwrap().unwrap();
     let address = line.strip_prefix("listening on ").unwrap();
-    let asked = ureq::post(&format!("http://{address}/query")).send_string(sql);
-    let answer: Value = serde_json::from_reader(asked.unwrap().into_reader()).unwrap();
+    let asked = ureq::post(&format!("http://{address}/query")).send(sql);
+    let answer: Value = serde_json::from_reader(asked.unwrap().into_body().into_reader()).unwrap();
     assert_eq!(answer["rows"], json!([[2]]));
     let status = ureq::get(&format!("http://{address}/status")).call();
-    let status: Value = serde_json::from_reader(status.unwrap().into_reader()).unwrap();
+    let status: Value = serde_json::from_reader(status.unwrap().into_body().into_reader()).unwrap();
     assert!(status["tables"]["days"]["age"].is_number(), "{status}");
-    assert!(status["s3"].is_null() && status["answered"].is_null());
+    assert!(status["fetched"].is_null() && status["answered"].is_null());
 
     let refused = command().args(["--types", "code=TIME"]).output().unwrap();
     assert!(!refused.status.success());

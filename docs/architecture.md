@@ -62,10 +62,11 @@ rust/
                    their programs, the kernels they call, and the Wasm exports (ffi)
   wcol-plan/       plan/sql_parser, plan/logical, plan/physical_plan, plan/job_plan
   wcol/            run_native, the bench and CLI binaries, the end-to-end tests
-  wcol-remote/     files in S3 and at URLs, read by ranges, for the wcol command
+  wcol-remote/     files in S3 and at URLs, read by ranges, for the wcol command and server
+  wcol-cache/      blocks of files elsewhere kept on local disk, under S3-FIFO, for wcol-server
   wcol-node-wasm, wcol-coordinator-wasm   the two cdylibs
   wcol-reducer-server/  the container reducer: a reducer alone on run_native, its edges over HTTP
-  wcol-server/     SQL over files and Iceberg tables in S3, answered over HTTP on the native host
+  wcol-server/     SQL over files, here and elsewhere, and Iceberg tables, answered over HTTP on the native host
   wcol-http/       the HTTP/1.1 server of those two
   wcol-nodejs/     the Node.js add-on: wcol::query's typed rows as JavaScript values, and wcol::command
   wcol-python/     the Python extension module: wcol::arrow's record batches as a C stream, or as Python's values

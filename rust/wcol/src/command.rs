@@ -360,7 +360,8 @@ fn answer(args: &Args, takes: &Takes, out: &mut impl Write, export: &Progress) -
 /// Open `tables`, and what then says how much was asked of servers for them, if anything.
 #[cfg(feature = "remote")]
 fn open(tables: Vec<Table>) -> WcolResult<(Tables, impl Fn() -> String)> {
-    let (tables, stores) = crate::remote::open(tables)?;
+    let stores = crate::remote::Stores::default();
+    let tables = stores.open(tables)?;
     let asked = move || match stores.usage() {
         Some(usage) => {
             let s = if usage.requests == 1 { "" } else { "s" };

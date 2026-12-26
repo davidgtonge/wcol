@@ -2,6 +2,7 @@
 members = [
   "wcol",
   "wcol-data",
+  "wcol-cache",
   "wcol-exec",
   "wcol-plan",
   "wcol-node-wasm",

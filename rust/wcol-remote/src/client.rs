@@ -277,6 +277,11 @@ impl<S: Store> Client<S> {
         concurrent::map(&vec![(); count], count, |()| self.range(file, 0, &mut [0])).map(drop)
     }
 
+    /// The whole address of `file`, which is not for a message.
+    pub(crate) fn url(&self, file: &S::File) -> WcolResult<Url> {
+        self.store.url(file)
+    }
+
     /// `file`'s version, and its last `length` bytes, or all of them if it has fewer.
     pub fn last(&self, file: &S::File, length: u64) -> WcolResult<(Version, Vec<u8>)> {
         self.attempts(file, |repeats| {
@@ -517,6 +522,17 @@ impl Part {
                 let why = "its server gives other bytes than those it is asked for";
                 Err(Failed::Lasting(ErrorClass::Refused, why.into()))
             }
+        }
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} bytes", self.size)?;
+        match &self.stamp {
+            Some(Stamp::ETag(etag)) => write!(f, ", ETag {etag}"),
+            Some(Stamp::Modified(time)) => write!(f, ", of {time}"),
+            None => Ok(()),
         }
     }
 }

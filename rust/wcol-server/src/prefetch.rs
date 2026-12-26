@@ -4,10 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use wcol_cache::{blocks_of, runs, BLOCK_BYTES};
 use wcol_exec::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use wcol_plan::plan::{ExecutionPlan, ExecutionTask, TaskProgram};
-
-use crate::blocks::{blocks_of, runs, BLOCK_BYTES};
 
 /// The most blocks of one request, which a connection gives in tens of milliseconds.
 const REQUEST_BLOCKS: u64 = 8;
@@ -19,8 +18,8 @@ pub struct Request {
     pub blocks: Range<u64>,
 }
 
-/// The column chunks that `exec` scans of the sources that `is_read` names, with the turn of each's row group in its scan. Scans that may take each other's
-/// row groups each list them.
+/// The column chunks that `exec` scans of the sources that `is_read` names, with the turn of each's
+/// row group in its scan. Scans that may take each other's row groups each list them.
 fn chunks(
     exec: &ExecutionPlan,
     is_read: impl Fn(usize) -> bool,

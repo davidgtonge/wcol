@@ -143,13 +143,12 @@ impl Server {
                 return Err(WcolError::new(ErrorClass::BadInput, why));
             }
         };
-        if let Some(lake) = &engine.lake {
+        if let Ok(lake) = engine.lake() {
             versions.connect(lake);
         }
         let beside = |athena| {
-            let none = || WcolError::new(ErrorClass::BadInput, "Athena needs a catalog and S3");
-            let lake = engine.lake.as_ref().ok_or_else(none)?;
-            Ok::<_, WcolError>(Beside::new(athena, Arc::clone(&lake.s3)))
+            let s3 = Arc::clone(&engine.lake()?.s3);
+            Ok::<_, WcolError>(Beside::new(athena, s3))
         };
         Ok(Self {
             athena: athena.map(beside).transpose()?,
@@ -171,7 +170,7 @@ impl Server {
                 thread::sleep(refreshing.settings.refresh);
                 // Each table keeps its own failure, for its queries and `/status`.
                 let _ = refreshing.versions.refresh(&refreshing.engine);
-                let Some(lake) = &refreshing.engine.lake else {
+                let Ok(lake) = refreshing.engine.lake() else {
                     continue;
                 };
                 if connected.is_none_or(|at| at.elapsed() >= RECONNECT)
@@ -281,11 +280,12 @@ impl Server {
             "tables": tables,
             "waiting": self.turns.waiting() + self.heavy.waiting(),
         });
-        if let Some(lake) = &self.engine.lake {
-            let (blocks, s3) = (lake.blocks.usage(), lake.s3.usage());
+        if let Some(remote) = &self.engine.remote {
+            let (blocks, asked) = (remote.blocks.usage(), remote.usage());
             status["cache"] = json!({ "hits": blocks.hits, "unwritten": blocks.unwritten });
-            status["s3"] =
-                json!({ "requests": s3.requests, "bytes": s3.bytes, "repeats": s3.repeats });
+            status["fetched"] = json!({
+                "requests": asked.requests, "bytes": asked.bytes, "repeats": asked.repeats,
+            });
         }
         if let Some(beside) = &self.athena {
             status["answered"] = beside.status();

@@ -7,6 +7,7 @@
 use std::fmt::Display;
 use std::fs::File;
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
@@ -14,17 +15,21 @@ use wcol_data::error::{ErrorClass, WcolError};
 
 use crate::usable_memory::limiting_cgroup;
 
-/// A new file in the system's temporary directory (`TMPDIR`, made if missing) that goes with its
+/// A new file in the system's temporary directory (`TMPDIR`), as [`temp_file_in`] makes it.
+pub fn temp_file() -> io::Result<File> {
+    temp_file_in(&std::env::temp_dir())
+}
+
+/// A new file in `dir`, which is made if missing, that goes with its
 /// last handle, however the process ends: on Unix it has no name once it is open, and Windows
 /// deletes it when it is closed. So no run cleans up after itself, and one that is killed leaves
 /// nothing.
-pub fn temp_file() -> io::Result<File> {
+pub fn temp_file_in(dir: &Path) -> io::Result<File> {
     // Files are made at once by several threads and runs: a count is the one shared state that
     // names them apart.
     static FILES: AtomicU64 = AtomicU64::new(0);
     let file = FILES.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir();
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("wcol-temp-{}-{file}", std::process::id()));
     let mut options = File::options();
     options.read(true).write(true).create_new(true);

@@ -95,7 +95,23 @@ pub(crate) enum Place {
     },
     /// A read of it fails if it is no longer the version that was opened.
     #[cfg_attr(not(feature = "remote"), allow(dead_code))]
-    Elsewhere(Box<dyn RangeRead>),
+    Elsewhere(Box<dyn RemoteVersion>),
+}
+
+/// One version of a file elsewhere.
+pub trait RemoteVersion: RangeRead {
+    /// What no other bytes have: what is kept of it may be kept under this. Not for a message, as
+    /// it may hold a signature.
+    fn identity(&self) -> &str;
+    fn size(&self) -> u64;
+    /// Whether its server, which is asked, has this version still.
+    fn is_current(&self) -> WcolResult<bool>;
+}
+
+/// A file as a table has it open.
+pub enum Opened<'a> {
+    Here(&'a File),
+    Elsewhere(&'a dyn RemoteVersion),
 }
 
 /// A query. It may run more than once.
@@ -142,14 +158,21 @@ impl Tables {
     }
 
     /// Whether each file is still the one its path names, with nothing written to it. Of one that
-    /// is elsewhere only its server knows, so that is no.
+    /// is elsewhere only its server knows, so that is no ([`Stores::is_current`] asks).
+    ///
+    /// [`Stores::is_current`]: crate::remote::Stores::is_current
     pub fn current(&self) -> bool {
+        !self.any_elsewhere() && self.current_here()
+    }
+
+    /// [`Self::current`], of the files on this machine alone.
+    pub(crate) fn current_here(&self) -> bool {
         self.files.iter().all(|open| match &open.from {
             Place::Here { path, version, .. } => {
                 let now = std::fs::metadata(path).and_then(|file| FileVersion::of(&file));
                 now.is_ok_and(|now| now == *version)
             }
-            Place::Elsewhere(_) => false,
+            Place::Elsewhere(_) => true,
         })
     }
 
@@ -173,7 +196,8 @@ impl Tables {
         })
     }
 
-    fn any_elsewhere(&self) -> bool {
+    /// Whether any file is not on this machine.
+    pub fn any_elsewhere(&self) -> bool {
         (self.files.iter()).any(|open| matches!(open.from, Place::Elsewhere(_)))
     }
 
@@ -204,9 +228,17 @@ impl Tables {
 
     /// The files as a run's sources, table by table.
     pub fn sources(&self) -> impl Iterator<Item = Source<'_>> {
+        self.opened().map(|file| match file {
+            Opened::Here(file) => Source::File(file),
+            Opened::Elsewhere(file) => Source::Remote(file),
+        })
+    }
+
+    /// The files, table by table.
+    pub fn opened(&self) -> impl Iterator<Item = Opened<'_>> {
         self.files.iter().map(|open| match &open.from {
-            Place::Here { file, .. } => Source::File(file),
-            Place::Elsewhere(file) => Source::Remote(&**file),
+            Place::Here { file, .. } => Opened::Here(file),
+            Place::Elsewhere(file) => Opened::Elsewhere(&**file),
         })
     }
 
@@ -350,7 +382,8 @@ impl OpenFile {
     pub fn here(ToOpen { path, uncut }: ToOpen<'_>) -> WcolResult<Self> {
         if is_elsewhere(path) {
             // Without its name, as a URL's query may be a signature.
-            let why = "only the `wcol` command reads files in S3 and at URLs";
+            let why =
+                "files in S3 and at URLs are read only for one who runs WCOL, not by a library";
             return Err(WcolError::new(ErrorClass::Refused, why));
         }
         let bad = |err: io::Error| {
@@ -394,7 +427,7 @@ pub(crate) fn elsewhere(path: &Path) -> Option<Elsewhere<'_>> {
 }
 
 /// Whether `path` names a file in S3 or at a URL, and not one on this machine.
-pub(crate) fn is_elsewhere(path: &Path) -> bool {
+pub fn is_elsewhere(path: &Path) -> bool {
     elsewhere(path).is_some()
 }
 

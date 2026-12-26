@@ -4,9 +4,10 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use ureq::{Agent, AgentBuilder};
+use url::Url;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::job::IcebergName;
+use wcol_remote::service::Services;
 
 use crate::aws::Api;
 use crate::versions::AT_ONCE;
@@ -63,7 +64,7 @@ fn glue_location(table: &Value) -> Result<String, &'static str> {
 
 /// A catalog of the Iceberg REST protocol.
 pub struct Rest {
-    agent: Agent,
+    services: Services,
     config: Config,
     /// What it has its tables' paths start with, `""` or ending in `/`, once it has said.
     prefix: OnceLock<String>,
@@ -72,14 +73,8 @@ pub struct Rest {
 impl Rest {
     pub fn new(mut config: Config) -> Self {
         config.uri.truncate(config.uri.trim_end_matches('/').len());
-        // A redirect would take the token elsewhere.
-        let agent = AgentBuilder::new()
-            .timeout(TIMEOUT)
-            .redirects(0)
-            .max_idle_connections_per_host(AT_ONCE)
-            .build();
         Self {
-            agent,
+            services: Services::new(TIMEOUT, AT_ONCE),
             config,
             prefix: OnceLock::new(),
         }
@@ -119,34 +114,27 @@ impl Rest {
     }
 
     fn json(&self, path: &str, query: &[(&str, &str)], what: &str) -> WcolResult<Value> {
-        let mut request = self.agent.get(&format!("{}/v1/{path}", self.config.uri));
-        for (name, value) in query {
-            request = request.query(name, value);
-        }
-        if let Some(token) = &self.config.token {
-            request = request.set("authorization", &format!("Bearer {token}"));
-        }
         let failed = |class, why: String| {
             let why = format!("the Iceberg catalog, asked for {what}: {why}");
             WcolError::new(class, why)
         };
-        match request.call() {
-            Ok(response) if response.status() == 200 => {
-                serde_json::from_reader(response.into_reader())
-                    .map_err(|err| failed(ErrorClass::Retryable, err.to_string()))
-            }
-            Ok(response) | Err(ureq::Error::Status(_, response)) => {
-                let status = response.status();
-                let class = match status >= 500 || status == 429 {
-                    true => ErrorClass::Retryable,
-                    false => ErrorClass::BadInput,
-                };
-                Err(failed(class, format!("it answered {status}")))
-            }
-            Err(ureq::Error::Transport(err)) => {
-                Err(failed(ErrorClass::Retryable, err.kind().to_string()))
-            }
+        let url = Url::parse_with_params(&format!("{}/v1/{path}", self.config.uri), query)
+            .map_err(|err| failed(ErrorClass::BadInput, format!("its URI is not one: {err}")))?;
+        let token = (self.config.token.as_ref()).map(|token| format!("Bearer {token}"));
+        let headers: Vec<_> = (token.iter())
+            .map(|token| ("authorization", token.as_str()))
+            .collect();
+        let answer = self.services.ask("GET", url.as_str(), &headers, "");
+        let (status, text) = answer.map_err(|why| failed(ErrorClass::Retryable, why))?;
+        if status == 200 {
+            return serde_json::from_str(&text)
+                .map_err(|err| failed(ErrorClass::Retryable, err.to_string()));
         }
+        let class = match status >= 500 || status == 429 {
+            true => ErrorClass::Retryable,
+            false => ErrorClass::BadInput,
+        };
+        Err(failed(class, format!("it answered {status}")))
     }
 }
 

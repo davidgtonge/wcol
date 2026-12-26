@@ -9,7 +9,8 @@ use wcol_plan::plan::job::IcebergName;
 /// A table under its name in the SQL.
 #[derive(Clone, Debug)]
 pub enum Table {
-    /// Of Parquet files of one schema, or a CSV file, on this machine.
+    /// Of Parquet files of one schema, on this machine, in S3 or at URLs; or of a CSV file, on this
+    /// machine.
     Files(query::Table),
     /// Of the catalog's.
     Iceberg { name: String, of: IcebergName },

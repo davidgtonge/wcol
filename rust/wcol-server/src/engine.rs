@@ -1,6 +1,6 @@
-//! A query over tables of files and of a lake: its plan and its run.
+//! A query over tables of files, here and elsewhere: its plan and its run.
 
-use std::iter::repeat_with;
+use std::fs::File;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use wcol::native_job::{
     default_scans, plan, remote_scans, run_graph_until_stopped, run_job_on, GraphRun, StepTables,
 };
-use wcol::query;
+use wcol::query::{self, Opened};
 use wcol::run_native::{Source, Threads};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_plan::plan::job::{
@@ -22,30 +22,59 @@ use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
 
 use crate::lake::{DataFile, Lake, PREFETCHES, REQUESTS};
 use crate::prefetch;
+use crate::remote::{CachedFile, Remote};
 use crate::tables::{Snapshot, Table, Version};
 
 /// Rows of a scan's batches, as `wcol::query` has them.
 const BATCH_ROWS: u32 = 32_768;
 
-/// What runs queries: over files, and over a catalog's tables where there is a lake.
+/// What runs queries: over files on this machine, and over others where it has what reads them.
 pub struct Engine {
-    pub lake: Option<Lake>,
+    pub remote: Option<Remote>,
 }
 
 /// The files of one of a query's tables.
-enum Open<'a> {
+enum Open {
     Files(Arc<query::Tables>),
-    Lake(Vec<DataFile<'a>>),
+    Lake(Vec<Arc<DataFile>>),
 }
 
-impl Open<'_> {
-    /// Each as a run's source, with the data file it is of a lake.
-    fn sources(&self) -> Vec<(Source<'_>, Option<&DataFile<'_>>)> {
+impl Open {
+    fn files(&self) -> Vec<Opened<'_>> {
         match self {
-            Self::Files(tables) => tables.sources().zip(repeat_with(|| None)).collect(),
+            Self::Files(tables) => tables.opened().collect(),
             Self::Lake(files) => (files.iter())
-                .map(|file| (Source::Remote(file), Some(file)))
+                .map(|data| Opened::Elsewhere(&data.file))
                 .collect(),
+        }
+    }
+
+    fn any_elsewhere(&self) -> bool {
+        match self {
+            Self::Files(tables) => tables.any_elsewhere(),
+            Self::Lake(_) => true,
+        }
+    }
+}
+
+/// A file as a run reads it.
+enum Input<'a> {
+    Here(&'a File),
+    Elsewhere(CachedFile<'a>),
+}
+
+impl<'a> Input<'a> {
+    fn source(&self) -> Source<'_> {
+        match self {
+            Self::Here(file) => Source::File(file),
+            Self::Elsewhere(file) => Source::Remote(file),
+        }
+    }
+
+    fn cached(&self) -> Option<&CachedFile<'a>> {
+        match self {
+            Self::Here(_) => None,
+            Self::Elsewhere(file) => Some(file),
         }
     }
 }
@@ -59,7 +88,7 @@ pub struct Limits {
     pub memory: u64,
     /// The most rows of an answer (0: all).
     pub row_cap: u32,
-    /// Bytes of a lake's cache it fills at most ahead of its scans.
+    /// Bytes of the cache it fills at most ahead of its scans.
     pub ahead: u64,
     /// How long it may run, `None` for as long as it takes.
     pub time: Option<Duration>,
@@ -86,10 +115,11 @@ pub struct Answer {
 
 /// A query that is ready to run.
 pub struct Planned<'a> {
+    engine: &'a Engine,
     request: PlanRequest,
     job: JobPlan,
     /// Its tables' files, in the job's order.
-    tables: Vec<Open<'a>>,
+    tables: Vec<Open>,
     limits: Limits,
     metadata: Duration,
     footers: Duration,
@@ -97,24 +127,43 @@ pub struct Planned<'a> {
 }
 
 impl Engine {
-    fn lake(&self) -> WcolResult<&Lake> {
+    fn remote(&self) -> WcolResult<&Remote> {
+        let none = || WcolError::new(ErrorClass::BadInput, "nothing here reads files elsewhere");
+        self.remote.as_ref().ok_or_else(none)
+    }
+
+    pub fn lake(&self) -> WcolResult<&Lake> {
         let none = || {
             WcolError::new(
                 ErrorClass::BadInput,
                 "there is no catalog of Iceberg tables",
             )
         };
-        self.lake.as_ref().ok_or_else(none)
+        let remote = self.remote.as_ref();
+        remote
+            .and_then(|remote| remote.lake.as_ref())
+            .ok_or_else(none)
+    }
+
+    fn is_current(&self, files: &query::Tables) -> WcolResult<bool> {
+        match &self.remote {
+            Some(remote) => remote.stores.is_current(files),
+            None => Ok(files.current()),
+        }
     }
 
     /// `table` as it is now: `held`, if it is that still.
     pub fn locate(&self, table: &Table, held: Option<&Version>) -> WcolResult<Version> {
         match (table, held) {
-            (Table::Files(_), Some(Version::Files(files))) if files.current() => {
+            (Table::Files(_), Some(Version::Files(files))) if self.is_current(files)? => {
                 Ok(Version::Files(Arc::clone(files)))
             }
             (Table::Files(table), _) => {
-                let files = query::Tables::open(vec![table.clone()])?;
+                let tables = vec![table.clone()];
+                let files = match &self.remote {
+                    Some(remote) => remote.stores.open(tables)?,
+                    None => query::Tables::open(tables)?,
+                };
                 Ok(Version::Files(Arc::new(files)))
             }
             (Table::Iceberg { name, of }, _) => Ok(Version::Snapshot(Snapshot {
@@ -160,9 +209,9 @@ impl Engine {
         let (iceberg, objects): (Vec<_>, Vec<_>) = (found.into_iter())
             .map(|found| (found.table, found.files))
             .unzip();
-        let mut lakes = match &self.lake {
-            Some(lake) => lake.data_files(objects)?,
-            None => Vec::new(),
+        let mut lakes = match objects.is_empty() {
+            true => Vec::new(),
+            false => self.lake()?.data_files(&objects)?,
         }
         .into_iter();
         let footers = clock.lap();
@@ -176,11 +225,11 @@ impl Engine {
         let files = tables.iter().flat_map(|open| match open {
             Open::Files(files) => files.files().cloned().collect(),
             Open::Lake(files) => (files.iter())
-                .map(|file| TableFile::Parquet(file.plan()))
+                .map(|file| TableFile::Parquet(Arc::clone(&file.plan)))
                 .collect::<Vec<_>>(),
         });
         let request = PlanRequest {
-            max_nodes: match any_remote(&tables) {
+            max_nodes: match tables.iter().any(Open::any_elsewhere) {
                 true => remote_scans(limits.workers, limits.memory),
                 false => default_scans(limits.workers),
             },
@@ -203,6 +252,7 @@ impl Engine {
         };
         let job = plan(&request)?;
         Ok(Planned {
+            engine: self,
             request,
             job,
             tables,
@@ -212,10 +262,6 @@ impl Engine {
             plan: clock.lap(),
         })
     }
-}
-
-fn any_remote(tables: &[Open]) -> bool {
-    tables.iter().any(|open| matches!(open, Open::Lake(_)))
 }
 
 /// `version`'s table as a job names it.
@@ -239,15 +285,16 @@ impl Planned<'_> {
         | JobPlan::Parquet { exec, .. }
         | JobPlan::StepParquet { exec, .. }
         | JobPlan::CreateModel { exec, .. }) = &self.job;
-        let own = self.tables.iter().map(|open| open.sources().len()).sum();
+        let own = self.tables.iter().map(|open| open.files().len()).sum();
         prefetch::scanned(exec, own)
     }
 
     /// Run it on `workers`, until `stop` is set.
     pub fn run(&self, workers: usize, stop: &AtomicBool) -> WcolResult<Answer> {
         let started = Instant::now();
+        let inputs = self.inputs()?;
         let ran = run_job_on(&self.request, &self.job, |exec, tables| {
-            self.run_graph(exec, tables, workers, started, stop)
+            self.run_graph(exec, &inputs, tables, workers, started, stop)
         });
         // First, as it is why what was read of such a file made no sense.
         for open in &self.tables {
@@ -272,20 +319,38 @@ impl Planned<'_> {
         })
     }
 
-    /// Run `exec`, a graph over its files and then `tables`, on `workers`, fetching ahead what its
-    /// scans may read of a lake, for a query that `started` then, until `stop` is set: at its time limit it is, here.
+    /// Its tables' files, as one query reads them.
+    fn inputs(&self) -> WcolResult<Vec<Input<'_>>> {
+        let query = self.engine.remote.as_ref().map_or(0, Remote::begin);
+        let input = |file| match file {
+            Opened::Here(file) => Ok(Input::Here(file)),
+            Opened::Elsewhere(file) => {
+                Ok(Input::Elsewhere(self.engine.remote()?.cached(file, query)))
+            }
+        };
+        self.tables
+            .iter()
+            .flat_map(Open::files)
+            .map(input)
+            .collect()
+    }
+
+    /// Run `exec`, a graph over `inputs` and then `tables`, on `workers`, fetching ahead what its
+    /// scans may read of files elsewhere, for a query that `started` then, until `stop` is set: at
+    /// its time limit it is, here.
     fn run_graph(
         &self,
         exec: &ExecutionPlan,
+        inputs: &[Input<'_>],
         tables: &mut StepTables,
         workers: usize,
         started: Instant,
         stop: &AtomicBool,
     ) -> WcolResult<GraphRun> {
         let limits = self.limits;
-        let (sources, files): (Vec<Source>, Vec<Option<&DataFile>>) =
-            self.tables.iter().flat_map(Open::sources).unzip();
-        let threads = match any_remote(&self.tables) {
+        let sources: Vec<Source> = inputs.iter().map(Input::source).collect();
+        let file = |source: usize| inputs.get(source).and_then(Input::cached);
+        let threads = match inputs.iter().any(|input| input.cached().is_some()) {
             true => Threads {
                 io: REQUESTS,
                 io_places: REQUESTS,
@@ -293,9 +358,8 @@ impl Planned<'_> {
             },
             false => Threads::new(workers),
         };
-        let file = |source: usize| files.get(source).copied().flatten();
         let ahead = prefetch::requests(exec, |source| file(source).is_some(), limits.ahead);
-        let requests: Vec<(&DataFile, Range<u64>)> = (ahead.into_iter())
+        let requests: Vec<(&CachedFile, Range<u64>)> = (ahead.into_iter())
             .filter_map(|request| Some((file(request.source)?, request.blocks)))
             .filter(|(file, blocks)| !file.has(blocks.clone()))
             .collect();

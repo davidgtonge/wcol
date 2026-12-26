@@ -103,23 +103,33 @@ struct Got {
     body: Value,
 }
 
-fn got(sent: Result<ureq::Response, ureq::Error>) -> Got {
-    let response = match sent {
-        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-        Err(why) => panic!("{why}"),
+fn got(sent: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Got {
+    let response = sent.unwrap();
+    let header = |name: &str| {
+        let value = response.headers().get(name)?;
+        Some(value.to_str().unwrap().to_owned())
     };
     Got {
-        status: response.status(),
-        retry_after: response.header("retry-after").map(str::to_owned),
-        timing: response.header("server-timing").map(str::to_owned),
-        engine: response.header("x-wcol-engine").map(str::to_owned),
-        reason: response.header("x-wcol-reason").map(str::to_owned),
-        body: serde_json::from_reader(response.into_reader()).unwrap(),
+        status: response.status().as_u16(),
+        retry_after: header("retry-after"),
+        timing: header("server-timing"),
+        engine: header("x-wcol-engine"),
+        reason: header("x-wcol-reason"),
+        body: serde_json::from_reader(response.into_body().into_reader()).unwrap(),
     }
 }
 
+/// A request of the server's, whose answer is one whatever its status.
+fn post(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
+    (ureq::post(url).config().http_status_as_error(false)).build()
+}
+
+fn get(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    (ureq::get(url).config().http_status_as_error(false)).build()
+}
+
 fn ask(address: &str, sql: &str) -> Got {
-    got(ureq::post(&format!("{address}/query")).send_string(sql))
+    got(post(&format!("{address}/query")).send(sql))
 }
 
 /// Wait until `sql` is answered as `wanted` says.
@@ -174,13 +184,10 @@ fn answers_and_says_what_is_wrong() {
         ")".repeat(100_000)
     );
     assert_eq!(ask(&address, &deep).status, 400);
-    assert_eq!(
-        got(ureq::get(&format!("{address}/query")).call()).status,
-        404
-    );
+    assert_eq!(got(get(&format!("{address}/query")).call()).status, 404);
     // And it still answers.
     assert_eq!(ask(&address, COUNT).status, 200);
-    let status = got(ureq::get(&format!("{address}/status")).call()).body;
+    let status = got(get(&format!("{address}/status")).call()).body;
     assert!(status["tables"]["events"]["age"].is_number(), "{status}");
     assert!(status["tables"]["events"]["error"].is_null(), "{status}");
 }
@@ -355,7 +362,7 @@ fn athena_answers_what_is_not_answered_here() {
     let body = by(wrong, "athena", "unknown column");
     assert!(body["error"].as_str().unwrap().contains("COLUMN_NOT_FOUND"));
 
-    let status = got(ureq::get(&format!("{address}/status")).call()).body;
+    let status = got(get(&format!("{address}/status")).call()).body;
     let answered = json!({ "wcol": 1, "athena": 4, "athena_scanned": 3000 });
     assert_eq!(status["answered"], answered);
 }
@@ -445,10 +452,10 @@ fn reads_athenas_pages_up_to_the_row_cap() {
 
 /// Athena's `operation` of the server, as its clients ask: the status and the answer.
 fn call(address: &str, operation: &str, request: Value) -> (u16, Value) {
-    let sent = ureq::post(&format!("{address}/"))
-        .set("Content-Type", "application/x-amz-json-1.1")
-        .set("X-Amz-Target", &format!("AmazonAthena.{operation}"))
-        .send_string(&request.to_string());
+    let sent = post(&format!("{address}/"))
+        .header("Content-Type", "application/x-amz-json-1.1")
+        .header("X-Amz-Target", format!("AmazonAthena.{operation}"))
+        .send(request.to_string());
     let got = got(sent);
     (got.status, got.body)
 }
@@ -770,8 +777,7 @@ fn the_command_learns_athenas_tables_with_a_containers_role() {
     assert!(written.contains_key(&format!("s3://results/{ours}.csv")));
     let governed = begin(&address, "SELECT COUNT(*) FROM salaries", "governed again");
     assert!(theirs(&governed), "{governed}");
-    let status = ureq::get(&format!("{address}/status")).call().unwrap();
-    let status: Value = serde_json::from_reader(status.into_reader()).unwrap();
+    let status = got(get(&format!("{address}/status")).call()).body;
     let why = status["tables"]["salaries"]["error"].as_str().unwrap();
     assert!(why.contains("Lake Formation"), "{why}");
 }

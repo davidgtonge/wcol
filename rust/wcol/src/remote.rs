@@ -1,10 +1,11 @@
 //! A query's files in S3 and at URLs (`docs/command.md`, "Files in S3 and at URLs"), read through
-//! `wcol-remote`. For the `wcol` command, whose user names the files: a program may be given names
-//! by others, and this process has credentials and reaches servers that they may not.
+//! `wcol-remote`. For the `wcol` command and server, where who runs them names the files: a program
+//! may be given names by others, and this process has credentials and reaches servers that they may
+//! not.
 
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_parquet::{plan_footer, Plan};
@@ -16,18 +17,22 @@ use wcol_remote::web::{Address, Web};
 use wcol_remote::RemoteFile;
 
 use crate::native_job::{footer_range, is_csv, not_parquet, plan_failed};
-use crate::query::{elsewhere, Elsewhere, OpenFile, Place, Table, Tables, ToOpen, REMOTE_READS};
+use crate::query::{
+    elsewhere, Elsewhere, OpenFile, Opened, Place, RemoteVersion, Table, Tables, ToOpen,
+    REMOTE_READS,
+};
 use crate::run_native::RangeRead;
 
 /// How much of a file's end is read to open it: most footers, in the first request.
 const TAIL_BYTES: u64 = 64 << 10;
 
-/// The clients that read a query's files, each made for the first file it reads, so that a query
-/// of files here sets up neither.
-#[derive(Default)]
-pub(crate) struct Stores {
-    s3: Option<Arc<S3>>,
-    web: Option<Arc<Web>>,
+/// The clients that read files, each made for the first file it reads, so that a query of files
+/// here sets up neither.
+pub struct Stores {
+    /// The most requests of each in flight at once.
+    at_once: usize,
+    s3: Mutex<Option<Arc<S3>>>,
+    web: OnceLock<Arc<Web>>,
 }
 
 /// A file to open.
@@ -37,48 +42,77 @@ enum Named<'a> {
     Web(Arc<Web>, Address),
 }
 
-/// As [`Tables::open`], of tables whose files may also be in S3 or at URLs, and what reads those.
-pub(crate) fn open(tables: Vec<Table>) -> WcolResult<(Tables, Stores)> {
-    let mut stores = Stores::default();
-    let tables = Tables::open_with(tables, |files| {
-        let files = files.map(|file| stores.named(file));
-        let files = files.collect::<WcolResult<Vec<_>>>()?;
-        // Files here are opened one after the other, without a thread.
-        let at_once = match files.iter().all(|file| matches!(file, Named::Here(..))) {
-            true => 1,
-            false => REMOTE_READS,
-        };
-        concurrent::map(&files, at_once, |file| match file {
-            Named::Here(file) => OpenFile::here(*file),
-            Named::S3(s3, object) => parquet(s3, object.clone()),
-            Named::Web(web, address) => parquet(web, address.clone()),
-        })
-    })?;
-    Ok((tables, stores))
+impl Default for Stores {
+    /// Those of one query.
+    fn default() -> Self {
+        Self::new(REMOTE_READS)
+    }
 }
 
 impl Stores {
-    fn named<'a>(&mut self, file: ToOpen<'a>) -> WcolResult<Named<'a>> {
+    pub fn new(at_once: usize) -> Self {
+        Self {
+            at_once,
+            s3: Mutex::default(),
+            web: OnceLock::new(),
+        }
+    }
+
+    /// As [`Tables::open`], of tables whose files may also be in S3 or at URLs.
+    pub fn open(&self, tables: Vec<Table>) -> WcolResult<Tables> {
+        Tables::open_with(tables, |files| {
+            let files = files.map(|file| self.named(file));
+            let files = files.collect::<WcolResult<Vec<_>>>()?;
+            // Files here are opened one after the other, without a thread.
+            let at_once = match files.iter().all(|file| matches!(file, Named::Here(..))) {
+                true => 1,
+                false => REMOTE_READS,
+            };
+            concurrent::map(&files, at_once, |file| match file {
+                Named::Here(file) => OpenFile::here(*file),
+                Named::S3(s3, object) => parquet(s3, object.clone()),
+                Named::Web(web, address) => parquet(web, address.clone()),
+            })
+        })
+    }
+
+    /// Whether each file of `tables` is still what its name stands for. An error if a server does
+    /// not say.
+    pub fn is_current(&self, tables: &Tables) -> WcolResult<bool> {
+        if !tables.current_here() {
+            return Ok(false);
+        }
+        let elsewhere: Vec<_> = (tables.opened())
+            .filter_map(|file| match file {
+                Opened::Here(_) => None,
+                Opened::Elsewhere(file) => Some(file),
+            })
+            .collect();
+        let current = concurrent::map(&elsewhere, REMOTE_READS, |file| file.is_current())?;
+        Ok(current.into_iter().all(|current| current))
+    }
+
+    fn s3(&self) -> WcolResult<Arc<S3>> {
+        let mut s3 = self.s3.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(s3) = &*s3 {
+            return Ok(Arc::clone(s3));
+        }
+        let made = Arc::new(S3::new(Config::of_process()?, self.at_once));
+        Ok(Arc::clone(s3.insert(made)))
+    }
+
+    fn named<'a>(&self, file: ToOpen<'a>) -> WcolResult<Named<'a>> {
         match elsewhere(file.path) {
             None => Ok(Named::Here(file)),
             Some(Elsewhere::S3(name)) => {
                 let object = Object::parse(name)?;
                 one_parquet_file(&object.key, &['*', '?'])?;
-                let s3 = match &self.s3 {
-                    Some(s3) => s3,
-                    None => {
-                        let config = Config::of_process()?;
-                        self.s3.insert(Arc::new(S3::new(config, REMOTE_READS)))
-                    }
-                };
-                Ok(Named::S3(Arc::clone(s3), object))
+                Ok(Named::S3(self.s3()?, object))
             }
             Some(Elsewhere::Web(name)) => {
                 let address = Address::parse(name)?;
                 one_parquet_file(address.path(), &['*'])?;
-                let web = self
-                    .web
-                    .get_or_insert_with(|| Arc::new(Web::new(REMOTE_READS)));
+                let web = self.web.get_or_init(|| Arc::new(Web::new(self.at_once)));
                 Ok(Named::Web(Arc::clone(web), address))
             }
         }
@@ -86,9 +120,10 @@ impl Stores {
 
     /// What was asked of them all, if anything was.
     pub fn usage(&self) -> Option<Usage> {
-        let s3 = self.s3.iter().map(|s3| s3.usage());
-        let web = self.web.iter().map(|web| web.usage());
-        s3.chain(web).reduce(|a, b| a + b)
+        let s3 = self.s3.lock().unwrap_or_else(PoisonError::into_inner);
+        let s3 = s3.as_ref().map(|s3| s3.usage());
+        let web = self.web.get().map(|web| web.usage());
+        s3.into_iter().chain(web).reduce(|a, b| a + b)
     }
 }
 
@@ -147,5 +182,19 @@ fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8]) -> WcolResult<Plan> {
 impl<S: Store> RangeRead for RemoteFile<S> {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
         RemoteFile::read_exact_at(self, buf, offset)
+    }
+}
+
+impl<S: Store> RemoteVersion for RemoteFile<S> {
+    fn identity(&self) -> &str {
+        RemoteFile::identity(self)
+    }
+
+    fn size(&self) -> u64 {
+        RemoteFile::size(self)
+    }
+
+    fn is_current(&self) -> WcolResult<bool> {
+        RemoteFile::is_current(self)
     }
 }

@@ -13,6 +13,8 @@ pub struct RemoteFile<S: Store> {
     client: Arc<Client<S>>,
     file: S::File,
     version: Version,
+    /// See [`Self::identity`].
+    identity: String,
 }
 
 impl<S: Store> RemoteFile<S> {
@@ -29,9 +31,9 @@ impl<S: Store> RemoteFile<S> {
                 format!("{file}: {why}"),
             ));
         }
-        let client = Arc::clone(client);
         let opened = Self {
-            client,
+            identity: format!("{} {version}", client.url(&file)?),
+            client: Arc::clone(client),
             file,
             version,
         };
@@ -41,6 +43,18 @@ impl<S: Store> RemoteFile<S> {
     /// Its size in bytes.
     pub fn size(&self) -> u64 {
         self.version.size
+    }
+
+    /// Its address and version, which no other bytes have. Not for a message: a URL's query may be
+    /// a signature.
+    pub fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    /// Whether its store has this version still.
+    pub fn is_current(&self) -> WcolResult<bool> {
+        let (now, _) = self.client.last(&self.file, 1)?;
+        Ok(now == self.version)
     }
 
     /// Fill `buf` with its bytes from `offset`, the calling thread waiting for them. A range past

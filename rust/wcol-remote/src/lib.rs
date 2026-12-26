@@ -23,6 +23,7 @@ pub mod concurrent;
 mod file;
 pub mod identity;
 pub mod s3;
+pub mod service;
 mod settings;
 pub mod sign;
 #[cfg(test)]

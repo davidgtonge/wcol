@@ -1,39 +1,42 @@
-//! Blocks of objects, kept in one file on local disk. An Iceberg table's files never change, so a
-//! block never goes stale. The OS's page cache keeps the hottest in memory.
+//! Blocks of files, kept in one place on local disk. The OS's page cache keeps the hottest in memory.
 //!
 //! - **A block is fetched once,** however many readers want it: the first claims it, and the others
 //!   wait. A reader fetches all it claimed before it waits, so no two wait for each other.
 //! - **No lock is held while bytes move.** A reader notes its block's slot and that slot's version,
 //!   reads, and then checks the version, which a slot changes before it is written again.
-//! - **It starts empty:** what the file holds is known only to the process that wrote it.
+//! - **It starts empty:** what the disk holds is known only to the process that wrote it.
 
 use std::collections::HashSet;
-use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use ring::digest;
-use wcol::file_at::{read_exact_at, storage_failed, write_all_at};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
-use wcol_remote::s3::Object;
 
 use crate::s3fifo::S3Fifo;
 
 pub const BLOCK_BYTES: u64 = 256 << 10;
 
-/// An object as its blocks are known by.
+/// Where blocks are kept: bytes that any thread reads and writes at an offset.
+pub trait Disk: Send + Sync {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
+    fn write_all_at(&self, bytes: &[u8], offset: u64) -> io::Result<()>;
+}
+
+/// A file as its blocks are known by.
 #[derive(Clone, Copy, Debug)]
-pub struct Sized {
-    /// Its path, hashed: 128 bits, so that no two are taken for one.
+pub struct File {
+    /// Its name, hashed: 128 bits, so that no two are taken for one.
     id: [u8; 16],
     pub size: u64,
 }
 
-impl Sized {
-    pub fn new(object: &Object, size: u64) -> Self {
-        let hash = digest::digest(&digest::SHA256, object.to_string().as_bytes());
+impl File {
+    /// The file of `size` bytes that `name` stands for.
+    pub fn new(name: &str, size: u64) -> Self {
+        let hash = digest::digest(&digest::SHA256, name.as_bytes());
         let mut id = [0; 16];
         id.copy_from_slice(&hash.as_ref()[..16]);
         Self { id, size }
@@ -70,7 +73,7 @@ pub struct Usage {
 }
 
 pub struct Blocks {
-    file: File,
+    disk: Box<dyn Disk>,
     state: Mutex<State>,
     /// A claimed block was filled or given up.
     settled: Condvar,
@@ -106,13 +109,12 @@ impl Drop for Claimed<'_> {
 }
 
 impl Blocks {
-    /// A cache of up to `bytes` in `file`, which is its own from now on.
-    pub fn new(file: File, bytes: u64) -> io::Result<Self> {
+    /// A cache of up to `bytes` on `disk`, which it writes from its start on.
+    pub fn new(disk: impl Disk + 'static, bytes: u64) -> WcolResult<Self> {
         let slots = u32::try_from(bytes / BLOCK_BYTES)
-            .map_err(|_| io::Error::other("a cache of over 2^32 blocks"))?;
-        file.set_len(u64::from(slots) * BLOCK_BYTES)?;
+            .map_err(|_| WcolError::new(ErrorClass::BadInput, "a cache of over 2^32 blocks"))?;
         Ok(Self {
-            file,
+            disk: Box::new(disk),
             state: Mutex::new(State {
                 policy: S3Fifo::new(slots as usize),
                 claimed: HashSet::new(),
@@ -138,30 +140,30 @@ impl Blocks {
     }
 
     /// Whether all of `blocks` are kept or being fetched.
-    pub fn has(&self, object: &Sized, blocks: Range<u64>) -> bool {
+    pub fn has(&self, file: &File, blocks: Range<u64>) -> bool {
         let state = self.lock();
         blocks
-            .map(|block| object.key(block))
+            .map(|block| file.key(block))
             .all(|key| state.policy.contains(&key) || state.claimed.contains(&key))
     }
 
-    /// Fill `buf` with `object`'s bytes from `offset`, for `query`, from the blocks kept and, for
-    /// the rest, `fetch`, which gives a range of the object.
+    /// Fill `buf` with `file`'s bytes from `offset`, for `query`, from the blocks kept and, for
+    /// the rest, `fetch`, which gives a range of the file.
     pub fn read(
         &self,
-        object: &Sized,
+        file: &File,
         offset: u64,
         buf: &mut [u8],
         query: u32,
         fetch: impl Fn(Range<u64>) -> WcolResult<Vec<u8>>,
     ) -> WcolResult<()> {
         let end = offset.checked_add(buf.len() as u64);
-        let Some(end) = end.filter(|&end| end <= object.size) else {
+        let Some(end) = end.filter(|&end| end <= file.size) else {
             let why = format!("read at {offset}+{} is out of range", buf.len());
             return Err(WcolError::new(ErrorClass::BadInput, why));
         };
         let wanted = offset..end;
-        // Where the wanted bytes of `held`, a range of the object, go in `buf`, and lie in `held`.
+        // Where the wanted bytes of `held`, a range of the file, go in `buf`, and lie in `held`.
         let places = |held: &Range<u64>| {
             let from = held.start.max(wanted.start);
             let to = held.end.min(wanted.end);
@@ -177,7 +179,7 @@ impl Blocks {
             let (mut held, mut mine, mut others) = (Vec::new(), Vec::new(), Vec::new());
             let mut state = self.lock();
             for block in left.drain(..) {
-                let key = object.key(block);
+                let key = file.key(block);
                 if let Some(slot) = state.policy.get(&key, query) {
                     held.push((block, slot, state.versions[slot as usize]));
                 } else if state.claimed.insert(key) {
@@ -187,13 +189,17 @@ impl Blocks {
                 }
             }
             drop(state);
-            let claimed = self.claimed(object, &mine);
+            let claimed = self.claimed(file, &mine);
 
             for &(block, slot, _) in &held {
-                let (in_buf, in_block) = places(&object.bytes(&(block..block + 1)));
+                let (in_buf, in_block) = places(&file.bytes(&(block..block + 1)));
                 let at = u64::from(slot) * BLOCK_BYTES + in_block.start as u64;
-                read_exact_at(&self.file, &mut buf[in_buf], at)
-                    .map_err(|err| storage_failed("the block cache", err))?;
+                self.disk
+                    .read_exact_at(&mut buf[in_buf], at)
+                    .map_err(|err| {
+                        let why = format!("the block cache: {err}");
+                        WcolError::new(ErrorClass::Retryable, why)
+                    })?;
             }
             let state = self.lock();
             let written_since =
@@ -204,15 +210,15 @@ impl Blocks {
                 .fetch_add((held.len() - left.len()) as u64, Ordering::Relaxed);
 
             for run in runs(&mine, u64::MAX) {
-                let bytes = object.bytes(&run);
+                let bytes = file.bytes(&run);
                 let fetched = fetched(&fetch, bytes.clone())?;
                 let (in_buf, in_run) = places(&bytes);
                 buf[in_buf].copy_from_slice(&fetched[in_run]);
-                self.keep(object, run, &fetched, query);
+                self.keep(file, run, &fetched, query);
             }
             drop(claimed);
 
-            self.wait_for(object, &others);
+            self.wait_for(file, &others);
             left.extend(others);
         }
         Ok(())
@@ -221,7 +227,7 @@ impl Blocks {
     /// Fetch those of `blocks` that are neither kept nor being fetched, for `query`.
     pub fn fill(
         &self,
-        object: &Sized,
+        file: &File,
         blocks: Range<u64>,
         query: u32,
         fetch: impl Fn(Range<u64>) -> WcolResult<Vec<u8>>,
@@ -229,29 +235,29 @@ impl Blocks {
         let mut state = self.lock();
         let mine: Vec<u64> = blocks
             .filter(|&block| {
-                let key = object.key(block);
+                let key = file.key(block);
                 !state.policy.contains(&key) && state.claimed.insert(key)
             })
             .collect();
         drop(state);
-        let _claimed = self.claimed(object, &mine);
+        let _claimed = self.claimed(file, &mine);
         for run in runs(&mine, u64::MAX) {
-            let fetched = fetched(&fetch, object.bytes(&run))?;
-            self.keep(object, run, &fetched, query);
+            let fetched = fetched(&fetch, file.bytes(&run))?;
+            self.keep(file, run, &fetched, query);
         }
         Ok(())
     }
 
-    fn claimed(&self, object: &Sized, blocks: &[u64]) -> Claimed<'_> {
+    fn claimed(&self, file: &File, blocks: &[u64]) -> Claimed<'_> {
         Claimed {
             cache: self,
-            keys: blocks.iter().map(|&block| object.key(block)).collect(),
+            keys: blocks.iter().map(|&block| file.key(block)).collect(),
         }
     }
 
     /// Keep `blocks`, claimed by this reader, whose bytes are `bytes`. A block the disk does not
     /// take is not kept, and counted: its reader has its bytes all the same.
-    fn keep(&self, object: &Sized, blocks: Range<u64>, bytes: &[u8], query: u32) {
+    fn keep(&self, file: &File, blocks: Range<u64>, bytes: &[u8], query: u32) {
         for (block, bytes) in blocks.zip(bytes.chunks(BLOCK_BYTES as usize)) {
             let mut state = self.lock();
             // None where every slot is being written.
@@ -260,10 +266,10 @@ impl Blocks {
             };
             state.versions[slot as usize] = state.versions[slot as usize].wrapping_add(1);
             drop(state);
-            let written = write_all_at(&self.file, bytes, u64::from(slot) * BLOCK_BYTES);
+            let written = (self.disk).write_all_at(bytes, u64::from(slot) * BLOCK_BYTES);
             let mut state = self.lock();
             match written {
-                Ok(()) => state.policy.insert(object.key(block), slot, query),
+                Ok(()) => state.policy.insert(file.key(block), slot, query),
                 Err(_) => {
                     state.free.push(slot);
                     self.unwritten.fetch_add(1, Ordering::Relaxed);
@@ -273,9 +279,9 @@ impl Blocks {
     }
 
     /// Wait until nobody is fetching any of `blocks`.
-    fn wait_for(&self, object: &Sized, blocks: &[u64]) {
+    fn wait_for(&self, file: &File, blocks: &[u64]) {
         let mut state = self.lock();
-        while (blocks.iter()).any(|&block| state.claimed.contains(&object.key(block))) {
+        while (blocks.iter()).any(|&block| state.claimed.contains(&file.key(block))) {
             state = (self.settled.wait(state)).unwrap_or_else(PoisonError::into_inner);
         }
     }
@@ -313,23 +319,48 @@ pub fn runs(blocks: &[u64], most: u64) -> Vec<Range<u64>> {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::ops::Range;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
     use std::thread;
     use std::time::Duration;
 
-    use wcol::file_at::temp_file;
     use wcol_data::error::WcolResult;
-    use wcol_remote::s3::Object;
 
-    use super::{runs, Blocks, Sized, BLOCK_BYTES};
+    use super::{runs, Blocks, Disk, File, BLOCK_BYTES};
 
-    fn object(name: &str, size: u64) -> Sized {
-        Sized::new(&Object::parse(&format!("s3://b/{name}")).unwrap(), size)
+    /// A disk in memory with room for so many bytes, that holds what was written of them.
+    struct Memory(usize, Mutex<Vec<u8>>);
+
+    impl Disk for Memory {
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+            let (at, held) = (offset as usize, self.1.lock().unwrap());
+            let held = held.get(at..at + buf.len());
+            buf.copy_from_slice(held.ok_or(io::ErrorKind::UnexpectedEof)?);
+            Ok(())
+        }
+
+        fn write_all_at(&self, bytes: &[u8], offset: u64) -> io::Result<()> {
+            let (at, mut held) = (offset as usize, self.1.lock().unwrap());
+            let end = at + bytes.len();
+            if end > self.0 {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            let length = held.len().max(end);
+            held.resize(length, 0);
+            held[at..end].copy_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    fn memory(bytes: u64) -> Memory {
+        Memory(bytes as usize, Mutex::default())
     }
 
     fn cache(blocks: u64) -> Blocks {
-        Blocks::new(temp_file().unwrap(), blocks * BLOCK_BYTES).unwrap()
+        let bytes = blocks * BLOCK_BYTES;
+        Blocks::new(memory(bytes), bytes).unwrap()
     }
 
     /// The byte of object `of` at `at`.
@@ -345,7 +376,7 @@ mod tests {
     fn reads_across_blocks_and_fetches_each_once() {
         let cache = cache(8);
         let size = 3 * BLOCK_BYTES + 100;
-        let object = object("a", size);
+        let object = File::new("a", size);
         let asked = AtomicU64::new(0);
         let fetch = |range: Range<u64>| {
             asked.fetch_add(range.end - range.start, Ordering::SeqCst);
@@ -373,7 +404,7 @@ mod tests {
     #[test]
     fn readers_at_once_share_a_fetch_and_a_failure_is_the_fetchers_own() {
         let cache = cache(8);
-        let object = object("a", BLOCK_BYTES);
+        let object = File::new("a", BLOCK_BYTES);
         let asked = AtomicU64::new(0);
         let fetch = |range: Range<u64>| -> WcolResult<Vec<u8>> {
             let first = asked.fetch_add(1, Ordering::SeqCst) == 0;
@@ -402,7 +433,7 @@ mod tests {
     fn a_slot_given_away_is_never_read_as_the_old_block() {
         let cache = cache(3);
         let size = 4 * BLOCK_BYTES;
-        let objects = [object("a", size), object("b", size)];
+        let objects = [File::new("a", size), File::new("b", size)];
         thread::scope(|scope| {
             for reader in 0..8u64 {
                 let (cache, objects) = (&cache, &objects);
@@ -429,6 +460,22 @@ mod tests {
             }
         });
         assert!(cache.usage().hits > 0);
+    }
+
+    /// Every reader has its bytes, whether or not the disk has room for them.
+    #[test]
+    fn a_full_disk_fails_no_read() {
+        let cache = Blocks::new(memory(BLOCK_BYTES), 4 * BLOCK_BYTES).unwrap();
+        let object = File::new("a", 3 * BLOCK_BYTES);
+        for _ in 0..2 {
+            let mut buf = vec![0; object.size as usize];
+            let fetch = |range| Ok(bytes(0, range));
+            cache.read(&object, 0, &mut buf, 1, fetch).unwrap();
+            assert_eq!(buf, bytes(0, 0..object.size));
+        }
+        let usage = cache.usage();
+        assert_eq!(usage.hits, 1, "the block there was room for");
+        assert_eq!(usage.unwritten, 4);
     }
 
     #[test]

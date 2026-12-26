@@ -7,12 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use wcol::file_at::temp_file;
+use wcol_cache::Blocks;
 use wcol_plan::plan::job::IcebergName;
 use wcol_remote::s3::{Config, Credentials, S3};
-use wcol_server::blocks::Blocks;
 use wcol_server::catalog::{self, Catalog, Rest};
 use wcol_server::engine::Engine;
-use wcol_server::lake::{Lake, S3_REQUESTS};
+use wcol_server::lake::Lake;
+use wcol_server::remote::{CacheFile, Remote, STORE_REQUESTS};
 use wcol_server::tables::Table;
 
 use crate::common::{self, serve};
@@ -75,11 +76,10 @@ pub fn client(served: &Arc<common::Lake>, token: &str) -> Engine {
                 region: "auto".into(),
                 identity: Some(credentials.into()),
             },
-            S3_REQUESTS,
+            STORE_REQUESTS,
         ),
-        Blocks::new(temp_file().unwrap(), 64 << 20).unwrap(),
     );
-    Engine { lake: Some(lake) }
+    remote(Some(lake))
 }
 
 pub fn table(name: &str, table: &str) -> Table {
@@ -91,4 +91,11 @@ pub fn table(name: &str, table: &str) -> Table {
             table: table.into(),
         },
     }
+}
+
+/// An engine that reads files elsewhere too, and has kept nothing.
+pub fn remote(lake: Option<Lake>) -> Engine {
+    let blocks = Blocks::new(CacheFile(temp_file().unwrap()), 64 << 20).unwrap();
+    let remote = Some(Remote::new(lake, blocks));
+    Engine { remote }
 }

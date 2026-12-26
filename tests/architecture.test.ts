@@ -20,6 +20,7 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-iceberg": [],
   "wcol-http": [],
   "wcol-remote": ["wcol-data"],
+  "wcol-cache": ["wcol-data"],
   "wcol-aggregate": ["wcol-data"],
   "wcol-predicate": ["wcol-data"],
   "wcol-parquet": ["wcol-data", "wcol-predicate"],
@@ -31,7 +32,7 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-nodejs": ["wcol", "wcol-data", "wcol-exec", "wcol-plan"],
   "wcol-python": ["wcol", "wcol-data"],
   "wcol-reducer-server": ["wcol", "wcol-data", "wcol-exec", "wcol-http"],
-  "wcol-server": ["wcol", "wcol-data", "wcol-exec", "wcol-http", "wcol-parquet", "wcol-plan", "wcol-remote"],
+  "wcol-server": ["wcol", "wcol-cache", "wcol-data", "wcol-exec", "wcol-http", "wcol-parquet", "wcol-plan", "wcol-remote"],
 };
 
 /**

@@ -10,13 +10,13 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use serde_json::{json, Value};
 use wcol_host::file_at::temp_file;
 use wcol_plan::plan::job::IcebergName;
 use wcol_remote::s3::{Config, Credentials, S3};
+use wcol_remote::stop::Flag;
 use wcol_server::blocks::Blocks;
 use wcol_server::catalog::{self, Catalog, Rest};
 use wcol_server::engine::{Engine, Limits};
@@ -85,12 +85,13 @@ fn ask(engine: &Engine, sql: &str) -> Value {
         workers: WORKERS,
         memory: MEMORY,
         row_cap: 0,
+        answer: u64::MAX,
         ahead: CACHE / 2,
         time: None,
     };
     let answer = (engine.locate(&hits, None))
-        .and_then(|hits| engine.plan(&[hits], sql.into(), limits))
-        .and_then(|planned| planned.run(WORKERS, &AtomicBool::new(false)))
+        .and_then(|hits| engine.plan(&[hits], sql.into(), limits, &Flag::default()))
+        .and_then(|planned| planned.run(WORKERS))
         .expect(sql);
     let mut answer: Value = serde_json::from_str(&answer.json).expect("JSON");
     answer["rows"].take()

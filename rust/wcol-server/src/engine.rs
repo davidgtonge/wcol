@@ -3,13 +3,13 @@
 use std::iter::repeat_with;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use wcol::native_job::{
-    default_scans, plan, remote_scans, run_graph_until_stopped, run_job_on, GraphRun, StepTables,
+    default_scans, plan, remote_scans, run_graph_until_stopped, run_job_on, too_large, GraphRun,
+    StepTables,
 };
 use wcol::query;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -19,6 +19,7 @@ use wcol_plan::plan::job::{
 };
 use wcol_plan::plan::job_plan::{answer_types, JobPlan, PlanRequest};
 use wcol_plan::plan::{ExecutionPlan, ResultType, TableFile};
+use wcol_remote::stop::Flag;
 
 use crate::lake::{DataFile, Lake, PREFETCHES, REQUESTS};
 use crate::prefetch;
@@ -59,9 +60,12 @@ pub struct Limits {
     pub memory: u64,
     /// The most rows of an answer (0: all).
     pub row_cap: u32,
+    /// The most bytes of one, which are outside its memory.
+    pub answer: u64,
     /// Bytes of a lake's cache it fills at most ahead of its scans.
     pub ahead: u64,
-    /// How long it may run, `None` for as long as it takes.
+    /// How long it may work, `None` for as long as it takes. Whoever runs it holds it to that
+    /// ([`Watch`](crate::stop::Watch)).
     pub time: Option<Duration>,
 }
 
@@ -91,6 +95,7 @@ pub struct Planned<'a> {
     /// Its tables' files, in the job's order.
     tables: Vec<Open<'a>>,
     limits: Limits,
+    stop: Flag,
     metadata: Duration,
     footers: Duration,
     plan: Duration,
@@ -136,12 +141,13 @@ impl Engine {
         Ok(version)
     }
 
-    /// Plan `sql` over `tables`, to run within `limits`.
+    /// Plan `sql` over `tables`, to run within `limits`, until `stop` is set.
     pub fn plan(
         &self,
         tables: &[Version],
         sql: Sql<'_>,
         limits: Limits,
+        stop: &Flag,
     ) -> WcolResult<Planned<'_>> {
         let sources: Vec<NamedObject> = tables.iter().flat_map(named).collect();
         check_table_names(sources.iter().map(|source| source.table.as_str()))?;
@@ -161,7 +167,7 @@ impl Engine {
             .map(|found| (found.table, found.files))
             .unzip();
         let mut lakes = match &self.lake {
-            Some(lake) => lake.data_files(objects)?,
+            Some(lake) => lake.data_files(objects, stop)?,
             None => Vec::new(),
         }
         .into_iter();
@@ -207,6 +213,7 @@ impl Engine {
             job,
             tables,
             limits,
+            stop: Flag::clone(stop),
             metadata,
             footers,
             plan: clock.lap(),
@@ -243,19 +250,26 @@ impl Planned<'_> {
         prefetch::scanned(exec, own)
     }
 
-    /// Run it on `workers`, until `stop` is set.
-    pub fn run(&self, workers: usize, stop: &AtomicBool) -> WcolResult<Answer> {
+    /// Run it on `workers`.
+    pub fn run(&self, workers: usize) -> WcolResult<Answer> {
         let started = Instant::now();
         let ran = run_job_on(&self.request, &self.job, |exec, tables| {
-            self.run_graph(exec, tables, workers, started, stop)
+            self.run_graph(exec, tables, workers)
         });
         // First, as it is why what was read of such a file made no sense.
         for open in &self.tables {
             if let Open::Files(files) = open {
-                files.check_unwritten()?;
+                // Without the file's path, as those who ask may not know it.
+                files.check_unwritten().map_err(|why| {
+                    let what = "a table's file was written to while a query read it";
+                    WcolError::new(why.class(), what)
+                })?;
             }
         }
         let ran = ran?;
+        if ran.json.len() as u64 > self.limits.answer {
+            return Err(too_large(self.limits.answer));
+        }
         Ok(Answer {
             json: match self.request.job.dialect {
                 Dialect::DuckDb => ran.json,
@@ -273,16 +287,14 @@ impl Planned<'_> {
     }
 
     /// Run `exec`, a graph over its files and then `tables`, on `workers`, fetching ahead what its
-    /// scans may read of a lake, for a query that `started` then, until `stop` is set: at its time limit it is, here.
+    /// scans may read of a lake.
     fn run_graph(
         &self,
         exec: &ExecutionPlan,
         tables: &mut StepTables,
         workers: usize,
-        started: Instant,
-        stop: &AtomicBool,
     ) -> WcolResult<GraphRun> {
-        let limits = self.limits;
+        let (limits, stop) = (self.limits, &*self.stop);
         let (sources, files): (Vec<Source>, Vec<Option<&DataFile>>) =
             self.tables.iter().flat_map(Open::sources).unzip();
         let threads = match any_remote(&self.tables) {
@@ -299,11 +311,7 @@ impl Planned<'_> {
             .filter_map(|request| Some((file(request.source)?, request.blocks)))
             .filter(|(file, blocks)| !file.has(blocks.clone()))
             .collect();
-        let (next, done, late) = (
-            AtomicUsize::new(0),
-            AtomicBool::new(false),
-            AtomicBool::new(false),
-        );
+        let (next, done) = (AtomicUsize::new(0), AtomicBool::new(false));
         let prefetch = || {
             while !done.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
                 let Some((file, blocks)) = requests.get(next.fetch_add(1, Ordering::Relaxed))
@@ -318,26 +326,17 @@ impl Planned<'_> {
             for _ in 0..PREFETCHES.min(requests.len()) {
                 scope.spawn(prefetch);
             }
-            let (running, ended) = channel::<()>();
-            if let Some(time) = limits.time {
-                let (late, left) = (&late, time.saturating_sub(started.elapsed()));
-                scope.spawn(move || {
-                    if ended.recv_timeout(left) == Err(RecvTimeoutError::Timeout) {
-                        late.store(true, Ordering::Relaxed);
-                        stop.store(true, Ordering::Relaxed);
-                    }
-                });
-            }
-            let ran = run_graph_until_stopped(&sources, exec, threads, limits.memory, tables, stop);
-            drop(running);
+            let ran = run_graph_until_stopped(
+                &sources,
+                exec,
+                threads,
+                limits.memory,
+                tables,
+                stop,
+                limits.answer,
+            );
             done.store(true, Ordering::Relaxed);
-            ran.map_err(|why| match limits.time {
-                Some(time) if late.load(Ordering::Relaxed) => {
-                    let why = format!("stopped at its time limit of {} s", time.as_secs_f64());
-                    WcolError::new(ErrorClass::Refused, why)
-                }
-                _ => why,
-            })
+            ran
         })
     }
 }

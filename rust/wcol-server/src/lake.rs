@@ -14,6 +14,7 @@ use wcol_plan::plan::iceberg_table::{read_table, IcebergTable, MetadataFile, Tab
 use wcol_plan::plan::job::{IcebergName, Sql};
 use wcol_remote::concurrent;
 use wcol_remote::s3::{Config, Object, S3};
+use wcol_remote::stop::{until, Flag};
 use wcol_remote::RemoteFile;
 
 use crate::blocks::{Blocks, Sized};
@@ -34,6 +35,7 @@ pub const KEPT_BYTES: u64 = 256 << 20;
 /// Data files whose footers are read before a query asks: of a table with more, the first ones,
 /// as all of theirs might not fit in what is kept.
 const WARM_FILES: usize = 1000;
+
 /// Tables of one catalog, in one store, and what is kept of them between queries.
 pub struct Lake {
     catalog: Catalog,
@@ -57,6 +59,8 @@ pub struct DataFile<'a> {
     footer: Arc<Footer>,
     sized: Sized,
     query: u32,
+    /// Set once the query wants no more of it.
+    stop: Flag,
 }
 
 impl DataFile<'_> {
@@ -79,7 +83,8 @@ impl DataFile<'_> {
     /// Have `blocks` of it in the cache.
     pub fn fill(&self, blocks: Range<u64>) -> WcolResult<()> {
         let fetch = |bytes| self.fetch(bytes);
-        (self.lake.blocks).fill(&self.sized, blocks, self.query, fetch)
+        let fill = || (self.lake.blocks).fill(&self.sized, blocks, self.query, fetch);
+        until(&self.stop, fill)
     }
 }
 
@@ -92,7 +97,8 @@ impl fmt::Debug for DataFile<'_> {
 impl RangeRead for DataFile<'_> {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
         let fetch = |bytes| self.fetch(bytes);
-        (self.lake.blocks).read(&self.sized, offset, buf, self.query, fetch)
+        let read = || (self.lake.blocks).read(&self.sized, offset, buf, self.query, fetch);
+        until(&self.stop, read)
     }
 }
 
@@ -133,8 +139,12 @@ impl Lake {
         concurrent::map(&files, REQUESTS, |file| self.footer(file)).map(drop)
     }
 
-    /// The files of each of `tables`, for one query to read.
-    pub fn data_files(&self, tables: Vec<Vec<Object>>) -> WcolResult<Vec<Vec<DataFile<'_>>>> {
+    /// The files of each of `tables`, for one query to read until `stop` is set.
+    pub fn data_files(
+        &self,
+        tables: Vec<Vec<Object>>,
+        stop: &Flag,
+    ) -> WcolResult<Vec<Vec<DataFile<'_>>>> {
         let query = self.queries.fetch_add(1, Ordering::Relaxed);
         let objects: Vec<&Object> = tables.iter().flatten().collect();
         let footers = concurrent::map(&objects, REQUESTS, |object| self.footer(object))?;
@@ -143,6 +153,7 @@ impl Lake {
             sized: Sized::new(object, footer.file.size()),
             footer,
             query,
+            stop: Flag::clone(stop),
         });
         let own = |table: &Vec<Object>| files.by_ref().take(table.len()).collect();
         Ok(tables.iter().map(own).collect())

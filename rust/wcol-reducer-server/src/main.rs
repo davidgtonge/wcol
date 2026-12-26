@@ -59,6 +59,9 @@ const THREADS: Threads = Threads {
 const CONNECTIONS: Connections = Connections {
     most: 2 * (MAX_STREAM_INPUT_PORTS + 1),
     idle: None,
+    request: None,
+    reply: None,
+    left: u64::MAX,
 };
 
 /// The reducer's task, alone in the process: the index the executor knows it by.

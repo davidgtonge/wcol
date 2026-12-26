@@ -282,7 +282,7 @@ fn answer(file: &[u8], footer: &Arc<Plan>, sql: &str, set_up: SetUp) -> WcolResu
     let runs = || ran.graphs.iter().map(|graph| &graph.run);
     let sinks = runs().flat_map(|run| &run.sinks);
     let printed = sinks.map(|sink| match &sink.out {
-        Out::Rows(rows) => rows.capacity() as u64,
+        Out::Rows { rows, .. } => rows.capacity() as u64,
         Out::Table(_) => 0,
     });
     let printed: u64 = printed.sum();

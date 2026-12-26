@@ -345,7 +345,7 @@ impl Query {
         let next = |steps: &[&[u8]]| plan_rows(&request, steps);
         let job = next(&[])?;
         let steps = run_steps(&job, next, |exec, tables| {
-            let outs = tables.outs(exec)?;
+            let outs = tables.outs(exec, u64::MAX)?;
             let sources: Vec<Source> = self.sources().chain(tables.sources()).collect();
             let run = run_until_stopped(exec, &sources, threads, memory, stop, outs)?;
             graph_run(exec, run)

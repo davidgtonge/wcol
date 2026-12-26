@@ -15,7 +15,9 @@ use wcol_remote::turns::Turns;
 use super::executions::Executions;
 use super::output::Workgroups;
 use super::{Athena, CATALOG};
-use crate::server::{crowded, error, status_of, Failed};
+use crate::room::{Share, LARGEST};
+use crate::server::{crowded, error, held, status_of, Failed};
+use crate::stop::{Stop, Watch};
 use crate::tables::Table;
 
 /// Queries that wait for Athena at once. Each holds a connection, of which half are left for those
@@ -41,12 +43,14 @@ pub struct Beside {
 }
 
 impl Beside {
-    pub fn new(athena: Athena, s3: Arc<S3>) -> Self {
+    /// Which keeps the answers that its clients may ask for again, as many as there is room for of the
+    /// largest, of `answer` bytes.
+    pub fn new(athena: Athena, s3: Arc<S3>, answer: u64) -> Self {
         Self {
             athena,
             s3,
             workgroups: Workgroups::default(),
-            executions: Executions::default(),
+            executions: Executions::new((LARGEST * answer) as usize),
             turns: Turns::new(DELEGATED),
             kept: AtomicU64::new(0),
             delegated: AtomicU64::new(0),
@@ -59,8 +63,16 @@ impl Beside {
         tables_alone(sql, &[CATALOG, &self.athena.database])
     }
 
-    /// Athena's answer to `sql`, which was not answered here, for `why`.
-    pub fn delegate(&self, sql: &str, row_cap: u32, why: &Failed) -> Reply {
+    /// Athena's answer to `sql`, which was not answered here, for `why`: it has the room of `share`,
+    /// and is wanted until whoever asked `is_gone`.
+    pub fn delegate(
+        &self,
+        sql: &str,
+        row_cap: u32,
+        mut share: Share,
+        why: &Failed,
+        is_gone: &(dyn Fn() -> bool + Sync),
+    ) -> Reply {
         why.show_fault();
         let mut headers = vec![
             ("x-wcol-engine", "athena".into()),
@@ -70,14 +82,21 @@ impl Beside {
             return crowded(headers);
         };
         self.delegated.fetch_add(1, Ordering::Relaxed);
-        match self.athena.run(sql, row_cap) {
+        // For as long as Athena lets it run.
+        let stop = Stop::default();
+        let ran =
+            Watch::new(&stop, None, is_gone).over(|_| self.athena.run(sql, row_cap, &mut share));
+        match ran {
             Ok(answer) => {
                 self.scanned.fetch_add(answer.scanned, Ordering::Relaxed);
                 headers.push(("x-wcol-athena-query", header_text(&answer.id)));
                 headers.push(("x-wcol-athena-scanned", answer.scanned.to_string()));
-                Reply::Json(200, headers, answer.json)
+                Reply::Json(200, headers, held(answer.json, share))
             }
-            Err(why) => Reply::Json(status_of(&why), headers, error(why.as_str())),
+            Err(why) => {
+                let why_not = Box::new(error(why.as_str()));
+                Reply::Json(status_of(&why), headers, why_not)
+            }
         }
     }
 

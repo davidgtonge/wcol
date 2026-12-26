@@ -98,6 +98,7 @@ fn call(state: &Arc<State>, method: Method, target: &str, body: &mut dyn Read) -
             target,
             headers: Vec::new(),
             body,
+            is_gone: &|| false,
         },
     )
 }

@@ -2,7 +2,8 @@
 //! block never goes stale. The OS's page cache keeps the hottest in memory.
 //!
 //! - **A block is fetched once,** however many readers want it: the first claims it, and the others
-//!   wait. A reader fetches all it claimed before it waits, so no two wait for each other.
+//!   wait. A reader fetches all it claimed before it waits, so no two wait for each other. One whose
+//!   query is to [`stop`] waits no longer.
 //! - **No lock is held while bytes move.** A reader notes its block's slot and that slot's version,
 //!   reads, and then checks the version, which a slot changes before it is written again.
 //! - **It starts empty:** what the file holds is known only to the process that wrote it.
@@ -18,6 +19,7 @@ use ring::digest;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_host::file_at::{read_exact_at, storage_failed, write_all_at};
 use wcol_remote::s3::Object;
+use wcol_remote::stop::{self, LOOK};
 
 use crate::s3fifo::S3Fifo;
 
@@ -212,7 +214,7 @@ impl Blocks {
             }
             drop(claimed);
 
-            self.wait_for(object, &others);
+            self.wait_for(object, &others)?;
             left.extend(others);
         }
         Ok(())
@@ -273,11 +275,17 @@ impl Blocks {
     }
 
     /// Wait until nobody is fetching any of `blocks`.
-    fn wait_for(&self, object: &Sized, blocks: &[u64]) {
+    fn wait_for(&self, object: &Sized, blocks: &[u64]) -> WcolResult<()> {
         let mut state = self.lock();
         while (blocks.iter()).any(|&block| state.claimed.contains(&object.key(block))) {
-            state = (self.settled.wait(state)).unwrap_or_else(PoisonError::into_inner);
+            if stop::is_set() {
+                let why = "a block is no longer wanted";
+                return Err(WcolError::new(ErrorClass::Retryable, why));
+            }
+            let waited = self.settled.wait_timeout(state, LOOK);
+            (state, _) = waited.unwrap_or_else(PoisonError::into_inner);
         }
+        Ok(())
     }
 
     /// The state, which every holder leaves whole.

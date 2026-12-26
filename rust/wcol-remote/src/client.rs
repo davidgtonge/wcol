@@ -16,6 +16,7 @@ use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::addresses::Addresses;
 use crate::concurrent;
+use crate::stop;
 use crate::ticks::{is_tick, Ticks};
 use crate::traffic::{Next, Open, Progress, Traffic};
 use crate::turns::Turns;
@@ -311,8 +312,8 @@ impl<S: Store> Client<S> {
         })
     }
 
-    /// `ask` for something of `file` until it has it or asking again would not help. It is told how
-    /// often it was asked again as an answer was slow.
+    /// `ask` for something of `file` until it has it, asking again would not help, or it is no longer
+    /// wanted ([`stop`]). It is told how often it was asked again as an answer was slow.
     fn attempts<T>(
         &self,
         file: &S::File,
@@ -321,7 +322,13 @@ impl<S: Store> Client<S> {
         let mut wait = self.patience.backoff;
         let (mut attempt, mut repeats) = (1, 0);
         loop {
-            let turn = self.turns.wait();
+            // One may come as its query stops.
+            let turn =
+                (self.turns.wait_unless(Duration::MAX, stop::is_set)).filter(|_| !stop::is_set());
+            let Some(turn) = turn else {
+                let why = format!("{file}: it is no longer wanted");
+                return Err(WcolError::new(ErrorClass::Retryable, why));
+            };
             let got = ask(repeats);
             drop(turn);
             let (class, why) = match got {
@@ -420,6 +427,11 @@ impl<S: Store> Client<S> {
             (200, Part::Range { .. } | Part::Last(_)) => Err(Failed::WholeFile),
             // A store that compares no `ETag` may say 416, of a version that is shorter.
             (412, _) | (416, Part::Range { .. }) if version.is_some() => Err(changed()),
+            // As a table's old files are, once newer ones are in their place.
+            (404 | 410, _) if version.is_some() => {
+                let why = "it was removed while a query read it";
+                Err(Failed::Lasting(ErrorClass::Retryable, why.into()))
+            }
             (416, _) if refused_size(&response) == Some(0) => {
                 Err(Failed::Lasting(ErrorClass::BadInput, "it is empty".into()))
             }

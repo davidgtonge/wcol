@@ -1,11 +1,14 @@
 //! Which version of each table queries read. The catalog is asked, and files looked at, every few
 //! seconds, beside the queries rather than in them, and a new version's metadata and footers are
-//! read before any query is given it: no query waits for either.
+//! read before any query is given it: no query waits for either. Nor does a table wait for another
+//! that is slow, or that nothing is heard of.
 //!
 //! The tables are named at the start, or else learned: one that a query names is read for those that
 //! come after it.
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
@@ -15,6 +18,7 @@ use wcol_remote::concurrent;
 
 use crate::engine::Engine;
 use crate::lake::Lake;
+use crate::stop::{Stop, Watch};
 use crate::tables::{Table, Version};
 
 /// Tables asked after at once.
@@ -25,6 +29,9 @@ const LEARNED: usize = 1000;
 const WANTED: Duration = Duration::from_secs(60 * 60);
 /// How long after a table could not be read, for a reason that lasts, it is asked after again.
 const RECHECK: Duration = Duration::from_secs(60);
+/// How long one may take to be read beside the queries. What came of it by then is kept, so that the
+/// next time goes further.
+const REFRESH_LIMIT: Duration = Duration::from_secs(30);
 
 pub struct Versions {
     tables: Mutex<Vec<Arc<Known>>>,
@@ -42,10 +49,27 @@ struct Known {
 struct State {
     /// The last version read, and when the catalog was last asked and named it.
     version: Option<(Version, Instant)>,
-    /// Why the last refresh failed, if it did, and when.
-    failed: Option<(WcolError, Instant)>,
+    /// Why the last refresh failed, if it did.
+    failed: Option<WcolError>,
     /// When a query last named it.
     wanted: Instant,
+    asked: Asked,
+}
+
+/// When a table was last asked after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asked {
+    Never,
+    /// It is being asked after.
+    Now,
+    At(Instant),
+}
+
+/// What there is to do for the tables.
+enum Next {
+    Refresh(Arc<Known>),
+    /// Nothing for so long.
+    Wait(Duration),
 }
 
 /// What is known of a table's version.
@@ -64,7 +88,9 @@ impl Versions {
             learned: None,
             stale,
         };
-        versions.refresh(engine)?;
+        concurrent::map(&versions.known(), AT_ONCE, |known| {
+            known.refresh(engine, None)
+        })?;
         Ok(versions)
     }
 
@@ -77,18 +103,57 @@ impl Versions {
         }
     }
 
-    /// Ask the catalog after every table. One that fails keeps the version it has; the error is
-    /// the first such table's.
-    pub fn refresh(&self, engine: &Engine) -> WcolResult<()> {
+    /// Ask after each table `every` so often, for as long as the process lives. The failure of one is
+    /// its queries' and [`Self::status`]'s to tell.
+    pub fn keep(&self, engine: &Engine, every: Duration) {
+        thread::scope(|scope| {
+            let work = || loop {
+                match self.next(every) {
+                    Next::Refresh(known) => drop(known.refresh(engine, Some(REFRESH_LIMIT))),
+                    Next::Wait(time) => thread::sleep(time),
+                }
+            };
+            for _ in 1..AT_ONCE {
+                scope.spawn(work);
+            }
+            work();
+        });
+    }
+
+    /// The table to refresh next, each of which is asked after `every` so often: the one due longest,
+    /// and those that failed last, as they may again hold up whoever asks. They hold up half at most.
+    fn next(&self, every: Duration) -> Next {
+        let mut tables = self.lock();
         if self.learned.is_some() {
-            self.lock().retain(|known| known.is_wanted());
+            tables.retain(|known| known.is_wanted());
         }
-        let due: Vec<_> = (self.known().into_iter())
-            .filter(|known| known.is_due())
-            .collect();
-        // Each result is a value here, so that one table's failure stops no other's refresh.
-        let refreshed = concurrent::map(&due, AT_ONCE, |known| Ok(known.refresh(engine)))?;
-        refreshed.into_iter().collect()
+        let (mut wait, mut held_up) = (every, 0);
+        let mut due = Vec::new();
+        for known in tables.iter() {
+            let state = known.lock();
+            match state.due_in(every) {
+                Some(Duration::ZERO) => {
+                    let since = match state.asked {
+                        Asked::At(at) => at.elapsed(),
+                        Asked::Never | Asked::Now => Duration::MAX,
+                    };
+                    due.push((state.failed.is_none(), since, known));
+                }
+                Some(time) => wait = wait.min(time),
+                None => held_up += usize::from(state.failed.is_some()),
+            }
+        }
+        if held_up >= AT_ONCE / 2 {
+            due.retain(|(sound, ..)| *sound);
+        }
+        let Some((.., known)) = due
+            .into_iter()
+            .max_by_key(|(sound, since, _)| (*sound, *since))
+        else {
+            return Next::Wait(wait);
+        };
+        known.lock().asked = Asked::Now;
+        Next::Refresh(Arc::clone(known))
     }
 
     /// Open the connections to `lake`'s store ahead of the queries; whether it is known yet where to.
@@ -168,7 +233,7 @@ impl Versions {
             Status {
                 table: known.table.name().to_owned(),
                 age: state.version.as_ref().map(|(_, named)| named.elapsed()),
-                failed: state.failed.as_ref().map(|(why, _)| why.clone()),
+                failed: state.failed.clone(),
             }
         };
         self.known().iter().map(status).collect()
@@ -191,6 +256,7 @@ impl Known {
                 version: None,
                 failed: None,
                 wanted: Instant::now(),
+                asked: Asked::Never,
             }),
         })
     }
@@ -204,41 +270,51 @@ impl Known {
         self.lock().version.is_some()
     }
 
-    /// Whether to ask after it now: not so soon again if it is none that can be read.
-    fn is_due(&self) -> bool {
-        let state = self.lock();
-        match (&state.version, &state.failed) {
-            (None, Some((why, at))) if why.class() != ErrorClass::Retryable => {
-                at.elapsed() >= RECHECK
-            }
-            _ => true,
-        }
-    }
-
-    fn refresh(&self, engine: &Engine) -> WcolResult<()> {
-        let asked = Instant::now();
-        let refreshed = self.read(engine);
+    /// Ask after it, for at most `most`, and read its version now, with what planning needs of it.
+    fn refresh(&self, engine: &Engine, most: Option<Duration>) -> WcolResult<()> {
+        let held = {
+            let mut state = self.lock();
+            state.asked = Asked::Now;
+            state.version.as_ref().map(|(held, _)| held.clone())
+        };
+        let (asked, stop) = (Instant::now(), Stop::default());
+        let read = || engine.read(&self.table, held.as_ref());
+        let read = || Watch::new(&stop, most, &|| false).over(|_| read());
+        let read = catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|_| {
+            let why = "a fault while it was read";
+            Err(WcolError::new(ErrorClass::Bug, why))
+        });
+        // Another time it may be.
+        let read = read.map_err(|why| match stop.why() {
+            Some(_) => WcolError::new(ErrorClass::Retryable, "it could not be read in time"),
+            None => why,
+        });
         let mut state = self.lock();
-        match refreshed {
-            Ok(version) => {
-                state.version = Some((version, asked));
-                state.failed = None;
-                Ok(())
-            }
+        state.asked = Asked::At(asked);
+        let version = match read {
+            Ok(version) => version,
             Err(why) => {
                 if state.failed.is_none() {
                     eprintln!("table {}: {why}", self.table.name());
                 }
-                state.failed = Some((why.clone(), Instant::now()));
-                Err(why)
+                state.failed = Some(self.told(&why));
+                return Err(why);
             }
-        }
+        };
+        state.version = Some((version, asked));
+        state.failed = None;
+        Ok(())
     }
 
-    /// The table's version now, what planning needs of it read.
-    fn read(&self, engine: &Engine) -> WcolResult<Version> {
-        let held = self.lock().version.as_ref().map(|(held, _)| held.clone());
-        engine.read(&self.table, held.as_ref())
+    /// `why` it could not be read, for those who ask: of its files on this machine not where they are.
+    fn told(&self, why: &WcolError) -> WcolError {
+        match self.table {
+            Table::Files(_) => {
+                let told = "its files could not be read: the server's own output says why";
+                WcolError::new(why.class(), told)
+            }
+            Table::Iceberg { .. } => why.clone(),
+        }
     }
 
     fn current(&self, stale: Duration) -> WcolResult<Version> {
@@ -246,8 +322,7 @@ impl Known {
         match &state.version {
             Some((version, named)) if named.elapsed() <= stale => Ok(version.clone()),
             _ => {
-                let why =
-                    (state.failed.as_ref()).map_or("it was not read yet", |(why, _)| why.as_str());
+                let why = (state.failed.as_ref()).map_or("it was not read yet", WcolError::as_str);
                 let why = format!(
                     "table {}: its current version is not known: {why}",
                     self.table.name()
@@ -260,5 +335,88 @@ impl Known {
     /// The state, which every holder leaves whole.
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl State {
+    /// How long until it is to be asked after, `every` so often: `None` while it is. Not so soon again
+    /// if it is none that can be read.
+    fn due_in(&self, every: Duration) -> Option<Duration> {
+        let every = match (&self.version, &self.failed) {
+            (None, Some(why)) if why.class() != ErrorClass::Retryable => every.max(RECHECK),
+            _ => every,
+        };
+        match self.asked {
+            Asked::Never => Some(Duration::ZERO),
+            Asked::Now => None,
+            Asked::At(at) => Some(every.saturating_sub(at.elapsed())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use wcol_data::error::{ErrorClass, WcolError};
+    use wcol_plan::plan::job::IcebergName;
+
+    use super::{Asked, Known, Next, Table, Versions, AT_ONCE};
+
+    const EVERY: Duration = Duration::from_secs(5);
+
+    fn versions(tables: &[(&str, u64, Option<ErrorClass>)]) -> Versions {
+        let versions = Versions::learned("db".into(), EVERY);
+        for (name, ago, failed) in tables {
+            let of = IcebergName {
+                catalog: String::new(),
+                namespace: vec!["db".into()],
+                table: (*name).into(),
+            };
+            let name = (*name).into();
+            let known = Known::new(Table::Iceberg { name, of });
+            let mut state = known.lock();
+            state.asked = Asked::At(Instant::now() - Duration::from_secs(*ago));
+            state.failed = failed.map(|class| WcolError::new(class, "it failed"));
+            drop(state);
+            versions.lock().push(known);
+        }
+        versions
+    }
+
+    /// The tables that are asked after, one after another, none of which ends.
+    fn asked(versions: &Versions) -> (Vec<String>, Duration) {
+        let mut names = Vec::new();
+        loop {
+            match versions.next(EVERY) {
+                Next::Refresh(known) => names.push(known.table.name().to_owned()),
+                Next::Wait(time) => return (names, time),
+            }
+        }
+    }
+
+    #[test]
+    fn the_longest_due_is_next_and_one_that_failed_after_all_others() {
+        let passing = Some(ErrorClass::Retryable);
+        let (names, wait) = asked(&versions(&[
+            ("stalled", 50, passing),
+            ("a", 6, None),
+            ("soon", 3, None),
+            ("b", 7, None),
+            ("no table", 50, Some(ErrorClass::BadInput)),
+        ]));
+        assert_eq!(names, ["b", "a", "stalled"]);
+        assert!(wait <= Duration::from_secs(2), "{wait:?}");
+        assert_eq!(asked(&versions(&[])), (Vec::new(), EVERY));
+    }
+
+    #[test]
+    fn those_that_failed_leave_some_to_ask_after_others() {
+        let failing = [("stalled", 50, Some(ErrorClass::Retryable)); AT_ONCE];
+        let versions = versions(&failing);
+        assert_eq!(asked(&versions).0.len(), AT_ONCE / 2);
+        let sound = self::versions(&[("a", 6, None)]).known();
+        versions.lock().extend(sound);
+        assert_eq!(asked(&versions).0, ["a"]);
     }
 }

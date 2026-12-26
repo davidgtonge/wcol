@@ -12,8 +12,10 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Number, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_remote::sign::hex;
+use wcol_remote::stop;
 
 use crate::aws::Api;
+use crate::room::Share;
 
 mod api;
 pub(crate) mod beside;
@@ -49,8 +51,9 @@ pub struct Delegated {
 }
 
 impl Athena {
-    /// Run `sql`, for as long as Athena lets it, and read at most `row_cap` rows (0: all).
-    pub fn run(&self, sql: &str, row_cap: u32) -> WcolResult<Delegated> {
+    /// Run `sql`, for as long as Athena lets it and it is wanted ([`stop`]), and read at most
+    /// `row_cap` rows (0: all), as many as `share` finds room for.
+    pub fn run(&self, sql: &str, row_cap: u32, share: &mut Share) -> WcolResult<Delegated> {
         let start = json!({
             "QueryString": sql,
             // An attempt after one whose answer was lost finds its query, and starts no other.
@@ -59,11 +62,16 @@ impl Athena {
         });
         let started = self.api.ask("StartQueryExecution", &start)?;
         let id = text(&started, "QueryExecutionId")?;
-        self.finish(id, row_cap)
-            .map_err(|why| why.context(format!("Athena's query {id}")))
+        let finished = self.finish(id, row_cap, share);
+        if stop::is_set() {
+            // Else it is paid for to its end.
+            let theirs = json!({ "QueryExecutionId": id });
+            let _ = self.api.forward("StopQueryExecution", &theirs);
+        }
+        finished.map_err(|why| why.context(format!("Athena's query {id}")))
     }
 
-    fn finish(&self, id: &str, row_cap: u32) -> WcolResult<Delegated> {
+    fn finish(&self, id: &str, row_cap: u32, share: &mut Share) -> WcolResult<Delegated> {
         let mut pause = FIRST_POLL;
         let ended = loop {
             let asked = self
@@ -73,19 +81,22 @@ impl Athena {
                 break asked;
             }
             thread::sleep(pause);
+            if stop::is_set() {
+                return Err("it is no longer wanted".into());
+            }
             pause = (pause * 3 / 2).min(LAST_POLL);
         };
         let query = &ended["QueryExecution"];
         let statistics = &query["Statistics"];
         Ok(Delegated {
-            json: self.rows(id, query["StatementType"] == "DML", row_cap)?,
+            json: self.rows(id, query["StatementType"] == "DML", row_cap, share)?,
             id: id.into(),
             scanned: statistics["DataScannedInBytes"].as_u64().unwrap_or(0),
         })
     }
 
     /// The rows of query `id`, the first of which are the columns' names where they are `headed`.
-    fn rows(&self, id: &str, headed: bool, row_cap: u32) -> WcolResult<String> {
+    fn rows(&self, id: &str, headed: bool, row_cap: u32, share: &mut Share) -> WcolResult<String> {
         let most = match row_cap {
             0 => usize::MAX,
             cap => cap as usize,
@@ -106,6 +117,7 @@ impl Athena {
             if headed && next.is_none() {
                 read = read.get(1..).unwrap_or_default();
             }
+            share.grow(read.iter().map(row_bytes).sum())?;
             for row in read {
                 rows.push(json_row(columns, list(row, "Data"))?);
             }
@@ -148,6 +160,15 @@ fn text<'v>(value: &'v Value, key: &str) -> WcolResult<&'v str> {
 
 fn list<'v>(value: &'v Value, key: &str) -> &'v [Value] {
     value[key].as_array().map_or(&[], Vec::as_slice)
+}
+
+/// What `row` takes as it is held and as the text it becomes.
+fn row_bytes(row: &Value) -> u64 {
+    let cell = |cell: &Value| {
+        let text = cell["VarCharValue"].as_str().map_or(0, str::len);
+        2 * text + size_of::<Value>()
+    };
+    list(row, "Data").iter().map(cell).sum::<usize>() as u64
 }
 
 /// A row's `cells`, which are all text, as the JSON of `columns`' types.

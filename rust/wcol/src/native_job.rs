@@ -48,7 +48,7 @@ impl GraphRun {
     fn root(&self) -> WcolResult<&[u8]> {
         match self.run.sinks.as_slice() {
             [SinkOutput {
-                out: Out::Rows(rows),
+                out: Out::Rows { rows, .. },
                 ..
             }] => Ok(rows),
             sinks => Err(format!("{} sinks where the root's rows are one", sinks.len()).into()),
@@ -56,24 +56,29 @@ impl GraphRun {
     }
 }
 
-/// Where a sink writes: rows into memory, for the host to read, or a table step's Parquet into
-/// its file.
+/// Where a sink writes: rows into memory, `most` bytes of them, for the host to read, or a table
+/// step's Parquet into its file.
 pub enum Out {
-    Rows(Vec<u8>),
+    Rows { rows: Vec<u8>, most: u64 },
     Table(File),
 }
 
 impl Write for Out {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Rows(rows) => rows.write(buf),
+            Self::Rows { rows, most } => {
+                if (rows.len() + buf.len()) as u64 > *most {
+                    return Err(io::Error::other(too_large(*most)));
+                }
+                rows.write(buf)
+            }
             Self::Table(file) => write_next(file, buf).map(|()| buf.len()),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::Rows(_) => Ok(()),
+            Self::Rows { .. } => Ok(()),
             Self::Table(file) => file.flush(),
         }
     }
@@ -93,8 +98,12 @@ impl StepTables {
     }
 
     /// Where each sink of `exec` writes, by task id: for a table step a new file each, kept
-    /// here, else memory.
-    pub(crate) fn outs(&mut self, exec: &ExecutionPlan) -> WcolResult<impl FnMut(u32) -> Out> {
+    /// here, else memory, up to `most` bytes.
+    pub(crate) fn outs(
+        &mut self,
+        exec: &ExecutionPlan,
+        most: u64,
+    ) -> WcolResult<impl FnMut(u32) -> Out> {
         let mut files = Vec::new();
         if writes_table(exec) {
             let ExecutionPlan::Graph { tasks, edges, .. } = exec else {
@@ -110,7 +119,10 @@ impl StepTables {
         Ok(
             move |task| match files.iter().position(|(id, _)| *id == task) {
                 Some(at) => Out::Table(files.swap_remove(at).1),
-                None => Out::Rows(Vec::new()),
+                None => Out::Rows {
+                    rows: Vec::new(),
+                    most,
+                },
             },
         )
     }
@@ -439,13 +451,13 @@ pub(crate) fn run_graph(
     tables: &mut StepTables,
 ) -> WcolResult<GraphRun> {
     let budget = budget.unwrap_or(u64::MAX);
-    let outs = tables.outs(exec)?;
+    let outs = tables.outs(exec, u64::MAX)?;
     let sources: Vec<Source> = sources.iter().copied().chain(tables.sources()).collect();
     graph_run(exec, run_native(exec, &sources, executor, budget, outs)?)
 }
 
 /// Run `exec`, a graph of a job over `sources`, whose steps have written `tables`, until `stop`
-/// is set ([`run_until_stopped`]).
+/// is set ([`run_until_stopped`]). It is refused if its rows are over `most` bytes.
 pub fn run_graph_until_stopped(
     sources: &[Source],
     exec: &ExecutionPlan,
@@ -453,11 +465,18 @@ pub fn run_graph_until_stopped(
     budget: u64,
     tables: &mut StepTables,
     stop: &AtomicBool,
+    most: u64,
 ) -> WcolResult<GraphRun> {
-    let outs = tables.outs(exec)?;
+    let outs = tables.outs(exec, most)?;
     let sources: Vec<Source> = sources.iter().copied().chain(tables.sources()).collect();
     let run = run_until_stopped(exec, &sources, threads, budget, stop, outs)?;
     graph_run(exec, run)
+}
+
+/// Why rows of over `most` bytes, or their JSON, are no answer.
+pub fn too_large(most: u64) -> WcolError {
+    let why = format!("the answer, or a subquery's, is over the limit of {most} bytes");
+    WcolError::new(ErrorClass::Refused, why)
 }
 
 /// `exec`'s `run`, each task beside its kind.

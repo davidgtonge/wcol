@@ -22,6 +22,7 @@
 //! - `--dialect duckdb|trino`: whose SQL the queries are; DuckDB's if not given, and Trino's, which is
 //!   Athena's too, with `--athena`.
 //! - `--listen ADDRESS`: `127.0.0.1:8080` if not given. There is no authentication.
+//! - `--host NAME,...`: the names by which clients ask the server, besides its address and `localhost`.
 //! - `--at-once N`: queries that run at once, each within an equal share of the memory.
 //! - `--heavy BYTES`: queries that scan more, of which half as many run at once, and in
 //!   the background; 128 MiB if not given.
@@ -46,7 +47,6 @@
 use std::env;
 use std::net::TcpListener;
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
 use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 
@@ -65,7 +65,9 @@ use wcol_server::blocks::Blocks;
 use wcol_server::catalog::{self, Catalog, Rest};
 use wcol_server::engine::{Engine, Limits};
 use wcol_server::lake::{Lake, KEPT_BYTES, S3_REQUESTS};
-use wcol_server::server::{Server, Settings, Tables};
+use wcol_server::room::LARGEST;
+use wcol_server::server::{Mode, Server, Settings, Tables};
+use wcol_server::stop::{Stop, Watch};
 use wcol_server::tables::Table;
 
 #[global_allocator]
@@ -74,8 +76,8 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const USAGE: &str = "usage: wcol-server [--source NAME=FILE,... [--types COLUMN=TYPE,...] ...] \
                      [--table NAME=NAMESPACE.TABLE ...] [<sql>], or \
                      wcol-server --athena DATABASE, or wcol-server --health; \
-                     [--dialect duckdb|trino] [--listen ADDRESS] [--at-once N] [--heavy BYTES] \
-                     [--threads N] [--memory BYTES] [--time-limit SECONDS] [--row-cap N] \
+                     [--dialect duckdb|trino] [--listen ADDRESS] [--host NAME,...] [--at-once N] \
+                     [--heavy BYTES] [--threads N] [--memory BYTES] [--time-limit SECONDS] [--row-cap N] \
                      [--cache BYTES]. Each from --athena on may be in the environment: \
                      WCOL_ATHENA=DATABASE, WCOL_AT_ONCE=N";
 const LISTEN: &str = "127.0.0.1:8080";
@@ -97,12 +99,17 @@ const STALE: Duration = Duration::from_secs(60);
 /// Rows an answer may hold before it is cut short, as the `wcol` command has it.
 const ROW_CAP: u32 = 100_000;
 const CACHE_BYTES: u64 = 1 << 30;
+/// The most bytes of an answer, or this part of the memory where that is less: there is room for
+/// [`LARGEST`] of them beside the queries.
+const ANSWER_BYTES: u64 = 64 << 20;
+const ANSWER_PART: u64 = 32;
 
 /// The flags that the environment may give ([`from_environment`]).
-const SETTINGS: [&str; 10] = [
+const SETTINGS: [&str; 11] = [
     "--athena",
     "--dialect",
     "--listen",
+    "--host",
     "--at-once",
     "--heavy",
     "--threads",
@@ -111,6 +118,9 @@ const SETTINGS: [&str; 10] = [
     "--row-cap",
     "--cache",
 ];
+
+/// Those of them that are a server's alone.
+const SERVING: [&str; 4] = ["--listen", "--host", "--at-once", "--heavy"];
 
 struct Args {
     dialect: Dialect,
@@ -127,6 +137,7 @@ enum Run {
     Serve {
         of: Of,
         listen: String,
+        hosts: Vec<String>,
         at_once: usize,
         heavy: u64,
     },
@@ -178,8 +189,7 @@ fn run() -> Result<(), String> {
     if given == ["--health"] {
         return health(&set("WCOL_LISTEN").unwrap_or_else(|| LISTEN.into()));
     }
-    // The last of a flag counts.
-    let args = parse_args(from_environment().chain(given))?;
+    let args = parse_args(&given)?;
     alloc_track::fit_pages(Some(args.limits.memory * args.run.at_once() as u64));
     match args.run {
         Run::One { sql, tables } => {
@@ -193,6 +203,7 @@ fn run() -> Result<(), String> {
         Run::Serve {
             of,
             listen,
+            hosts,
             at_once,
             heavy,
         } => {
@@ -211,19 +222,23 @@ fn run() -> Result<(), String> {
             let server = match of {
                 Of::Tables(tables) => {
                     let engine = engine(&tables, args.cache)?;
-                    Server::new(engine, Tables::Named(tables), settings, None)
+                    Server::new(engine, Mode::Alone(tables), settings)
                 }
                 Of::Athena(database) => {
                     let (lake, athena) = in_front_of(database, args.cache)?;
                     let engine = Engine { lake: Some(lake) };
-                    Server::new(engine, Tables::Learned, settings, Some(athena))
+                    Server::new(
+                        engine,
+                        Mode::Beside(Box::new(athena), Tables::Learned),
+                        settings,
+                    )
                 }
             };
             let server = server.map_err(|why| why.to_string())?;
             // Which port, where it was to be any that is free.
             let address = listener.local_addr().map_err(|why| why.to_string())?;
             eprintln!("listening on {address}");
-            server.serve(listener);
+            server.serve(listener, hosts);
             Ok(())
         }
     }
@@ -236,15 +251,17 @@ fn health(address: &str) -> Result<(), String> {
 }
 
 fn one(engine: &Engine, tables: &[Table], sql: Sql<'_>, limits: Limits) -> Result<(), String> {
-    let started = Instant::now();
-    let tables = (tables.iter())
-        .map(|table| engine.locate(table, None))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|why| why.to_string())?;
-    let opened = started.elapsed();
-    let answer = (engine.plan(&tables, sql, limits))
-        .and_then(|planned| planned.run(limits.workers, &AtomicBool::new(false)))
-        .map_err(|why| why.to_string())?;
+    let stop = Stop::default();
+    let answered = Watch::new(&stop, limits.time, &|| false).over(|flag| {
+        let started = Instant::now();
+        let tables = (tables.iter())
+            .map(|table| engine.locate(table, None))
+            .collect::<Result<Vec<_>, _>>()?;
+        let opened = started.elapsed();
+        let answer = (engine.plan(&tables, sql, limits, flag))?.run(limits.workers)?;
+        Ok((opened, answer))
+    });
+    let (opened, answer) = answered.map_err(|why| why.to_string())?;
     println!("{}", answer.json);
     let ms = |time: Duration| time.as_secs_f64() * 1000.0;
     let times = answer.times;
@@ -285,9 +302,12 @@ fn set(name: &str) -> Option<String> {
     env::var(name).ok().filter(|value| !value.is_empty())
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
+/// Of what was `given`, before which goes the environment.
+fn parse_args(given: &[String]) -> Result<Args, String> {
+    // The last of a flag counts.
+    let mut args = from_environment().chain(given.iter().cloned());
     let (mut tables, mut athena, mut sql, mut dialect) = (Vec::new(), None, None, None);
-    let (mut listen, mut at_once, mut heavy) = (None, None, None);
+    let (mut listen, mut hosts, mut at_once, mut heavy) = (None, Vec::new(), None, None);
     let (mut threads, mut memory, mut time) = (None, None, None);
     let (mut row_cap, mut cache) = (ROW_CAP, CACHE_BYTES);
     while let Some(arg) = args.next() {
@@ -304,6 +324,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--athena" => athena = Some(args.next().ok_or(USAGE)?),
             "--dialect" => dialect = Some(parse_dialect(&args.next().ok_or(USAGE)?)?),
             "--listen" => listen = Some(args.next().ok_or(USAGE)?),
+            "--host" => {
+                let names = args.next().ok_or(USAGE)?;
+                hosts = names.split(',').map(str::to_owned).collect();
+            }
             "--at-once" => at_once = Some(positive(args.next(), "--at-once")?),
             "--heavy" => heavy = Some(number(args.next(), "--heavy")?),
             "--threads" => threads = Some(positive(args.next(), "--threads")?),
@@ -323,8 +347,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         _ => return Err(USAGE.into()),
     };
     let run = match (sql, of) {
-        // Its caller is one, and waits.
-        (Some(_), _) if listen.is_some() || at_once.is_some() || heavy.is_some() => {
+        // Its caller is one, and waits. The environment may be a server's, as an image's is.
+        (Some(_), _) if given.iter().any(|arg| SERVING.contains(&arg.as_str())) => {
             return Err(USAGE.into())
         }
         (Some(sql), Of::Tables(tables)) => Run::One { sql, tables },
@@ -334,6 +358,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             Run::Serve {
                 of,
                 listen: listen.unwrap_or_else(|| LISTEN.into()),
+                hosts,
                 at_once: at_once.unwrap_or(AT_ONCE),
                 heavy: heavy.unwrap_or(HEAVY),
             }
@@ -349,17 +374,33 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         // A lake's metadata and footers.
         Run::One { .. } | Run::Serve { .. } => 2 * KEPT_BYTES,
     };
+    let all = match memory {
+        Some(memory) => memory,
+        None => usable_memory().ok_or("cannot read the machine's memory: give --memory")?,
+    };
+    // One from an argument has no other beside it, and its caller chose its rows.
+    let (answer, answers) = match &run {
+        Run::One { .. } => (u64::MAX, 0),
+        Run::Serve { of, .. } => {
+            let answer = ANSWER_BYTES.min(all / ANSWER_PART);
+            // Athena's clients may ask for theirs again, for which there is as much room.
+            let rooms = match of {
+                Of::Tables(_) => 1,
+                Of::Athena(_) => 2,
+            };
+            (answer, rooms * LARGEST * answer)
+        }
+    };
     let memory = match memory {
         Some(memory) => memory / share,
-        None => usable_memory()
-            .map(|usable| budget_of(usable.saturating_sub(kept), share))
-            .ok_or("cannot read the machine's memory: give --memory")?,
+        None => budget_of(all.saturating_sub(kept + answers), share),
     };
     let workers = threads.unwrap_or_else(|| available_parallelism().map_or(1, |cores| cores.get()));
     let limits = Limits {
         workers,
         memory,
         row_cap,
+        answer,
         // Half the cache among them, so that what is fetched is there still when its scan comes
         // to it.
         ahead: cache / 2 / share,

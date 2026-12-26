@@ -5,8 +5,11 @@ use std::thread;
 
 use wcol_data::error::WcolResult;
 
+use crate::stop;
+
 /// `of` each of `items`, in their order, at most `at_once` at a time. After one fails no other is
-/// started, and the failure of the earliest item that failed is returned.
+/// started, and the failure of the earliest item that failed is returned. All of them [`stop`] when
+/// the calling thread's work does.
 pub fn map<T: Sync, R: Send>(
     items: &[T],
     at_once: usize,
@@ -25,10 +28,11 @@ pub fn map<T: Sync, R: Send>(
         }
         done
     };
+    let flag = stop::flag();
     let mut done = thread::scope(|scope| {
         // The calling thread is one of them.
         let others: Vec<_> = (1..at_once.min(items.len()))
-            .map(|_| scope.spawn(work))
+            .map(|_| scope.spawn(|| stop::under(flag.clone(), work)))
             .collect();
         let mut done = work();
         for other in others {

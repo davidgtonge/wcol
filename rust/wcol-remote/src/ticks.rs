@@ -3,11 +3,17 @@
 //!
 //! ureq itself has one time for every read of a request, which the wait for the answer's head
 //! needs to be long.
+//!
+//! Every wait of theirs, for an answer's head too, also ends soon after its thread's work is to
+//! [`stop`](crate::stop).
 
-use std::time::Duration;
+use std::io;
+use std::time::{Duration, Instant};
 
 use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, NextTimeout, Transport};
 use ureq::{Error, Timeout};
+
+use crate::stop;
 
 /// Ends a wait for more of a body after so long. All other waits need a time of their own.
 #[derive(Debug)]
@@ -51,7 +57,28 @@ impl<T: Transport> Transport for Ticking<T> {
         if timeout.after.is_not_happening() {
             timeout.per_read = Some(self.tick.into());
         }
-        self.transport.await_input(timeout)
+        if stop::flag().is_none() {
+            return self.transport.await_input(timeout);
+        }
+        // In short waits, whose own end is none of the whole one's.
+        let whole = timeout.for_read();
+        let (began, most) = (Instant::now(), *whole.after);
+        loop {
+            if stop::is_set() {
+                return Err(Error::Io(io::Error::other("it is no longer wanted")));
+            }
+            let left = most.saturating_sub(began.elapsed());
+            let short = NextTimeout {
+                after: left.min(stop::LOOK).into(),
+                reason: whole.reason,
+                per_read: None,
+                ..timeout
+            };
+            match self.transport.await_input(short) {
+                Err(Error::Timeout(_)) if left > stop::LOOK => {}
+                ended => return ended,
+            }
+        }
     }
 
     fn is_open(&mut self) -> bool {

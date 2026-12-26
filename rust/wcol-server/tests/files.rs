@@ -6,13 +6,13 @@ mod warehouse;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use common::TOKEN;
 use serde_json::{json, Value};
 use wcol::query;
 use wcol_data::error::{ErrorClass, WcolResult};
+use wcol_remote::stop::Flag;
 use wcol_server::engine::{Engine, Limits};
 use wcol_server::tables::{Table, Version};
 
@@ -20,6 +20,7 @@ const LIMITS: Limits = Limits {
     workers: 2,
     memory: 1 << 30,
     row_cap: 0,
+    answer: u64::MAX,
     ahead: 32 << 20,
     time: None,
 };
@@ -42,8 +43,8 @@ fn files(name: &str, files: &[&Path]) -> Table {
 }
 
 fn rows(engine: &Engine, tables: &[Version], sql: &str) -> WcolResult<Value> {
-    let planned = engine.plan(tables, sql.into(), LIMITS)?;
-    let answer = planned.run(LIMITS.workers, &AtomicBool::new(false))?;
+    let planned = engine.plan(tables, sql.into(), LIMITS, &Flag::default())?;
+    let answer = planned.run(LIMITS.workers)?;
     let answer: Value = serde_json::from_str(&answer.json).unwrap();
     Ok(answer["rows"].clone())
 }
@@ -139,7 +140,10 @@ fn the_command_serves_files() {
     };
     let sql = "SELECT code FROM days WHERE day > '2013-07-14'";
     let one = |args: &[&str]| {
-        let ran = command().args(args).arg(sql).output().unwrap();
+        // As the image has it, whose server's settings are not for one query.
+        let mut command = command();
+        command.env("WCOL_LISTEN", "0.0.0.0:8080");
+        let ran = command.args(args).arg(sql).output().unwrap();
         assert!(ran.status.success(), "{ran:?}");
         serde_json::from_slice::<Value>(&ran.stdout).unwrap()["rows"].take()
     };
@@ -162,6 +166,21 @@ fn the_command_serves_files() {
     assert!(status["tables"]["days"]["age"].is_number(), "{status}");
     assert!(status["s3"].is_null() && status["answered"].is_null());
 
-    let refused = command().args(["--types", "code=TIME"]).output().unwrap();
-    assert!(!refused.status.success());
+    for wrong in [["--types", "code=TIME"], ["--listen", "127.0.0.1:0"]] {
+        let refused = command().args(wrong).arg(sql).output().unwrap();
+        assert!(!refused.status.success(), "{wrong:?}");
+    }
+
+    // Whoever asks is told that it is gone, and not where it was.
+    std::fs::remove_file(&path).unwrap();
+    let folder = path.parent().unwrap().to_str().unwrap();
+    loop {
+        let status = ureq::get(&format!("http://{address}/status")).call();
+        let status = status.unwrap().into_string().unwrap();
+        assert!(!status.contains(folder), "{status}");
+        if status.contains("could not be read") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }

@@ -4,7 +4,7 @@
 mod common;
 mod warehouse;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use warehouse::{client, expected, table, warehouse};
 use wcol_data::error::{ErrorClass, WcolResult};
 use wcol_plan::plan::job::{Dialect, Sql};
+use wcol_remote::stop::Flag;
 use wcol_server::engine::{Engine, Limits};
 use wcol_server::tables::{Table, Version};
 
@@ -23,14 +24,15 @@ fn answer_on(lake: &Engine, tables: &[Table], sql: Sql, workers: usize) -> WcolR
         workers,
         memory: BUDGET,
         row_cap: 0,
+        answer: u64::MAX,
         ahead: 32 << 20,
         time: None,
     };
     let tables =
         (tables.iter().map(|table| lake.locate(table, None))).collect::<WcolResult<Vec<_>>>()?;
     let answer = lake
-        .plan(&tables, sql, limits)?
-        .run(workers, &AtomicBool::new(false))?;
+        .plan(&tables, sql, limits, &Flag::default())?
+        .run(workers)?;
     Ok(serde_json::from_str(&answer.json).unwrap())
 }
 

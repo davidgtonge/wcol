@@ -2,10 +2,10 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, LazyLock, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wcol_data::error::{ErrorClass, WcolError};
 
@@ -14,7 +14,7 @@ use crate::identity::{Identity, Role, Token};
 use crate::s3::{Config, Object, S3};
 use crate::sign::{authorization, body_hash, Asked, Credentials};
 use crate::web::{Address, Servers, Web};
-use crate::RemoteFile;
+use crate::{concurrent, stop, RemoteFile};
 
 #[path = "../tests/server/mod.rs"]
 mod server;
@@ -380,6 +380,58 @@ fn answers_that_are_all_slow_are_left_to_come() {
     });
     assert!((got.unwrap().iter()).all(|bytes| *bytes == large(0..SLOW)));
     assert_eq!((web.usage().repeats, asked.lock().unwrap().len()), (0, 8));
+}
+
+/// One that waits for a head, for more of a body or for a turn ends, and none is sent again.
+#[test]
+fn what_is_no_longer_wanted_is_waited_for_no_longer() {
+    let stopped = |client: &Arc<S3>| {
+        let flag = Arc::new(AtomicBool::new(false));
+        let began = Instant::now();
+        thread::scope(|scope| {
+            let asked = scope.spawn(|| {
+                stop::until(&flag, || {
+                    // On threads of its own too.
+                    let all =
+                        concurrent::map(&[(); 2], 2, |()| client.range(&object(), 0, &mut [0; 8]));
+                    assert!(stop::is_set());
+                    all
+                })
+            });
+            thread::sleep(Duration::from_millis(100));
+            flag.store(true, Ordering::Relaxed);
+            let (class, why) = failure(asked.join().unwrap());
+            assert_eq!(class, ErrorClass::Retryable);
+            assert!(why.contains("no longer wanted"), "{why}");
+        });
+        assert!(!stop::is_set());
+        assert!(began.elapsed() < Duration::from_secs(1));
+    };
+    let asked = Arc::new(AtomicU32::new(0));
+    for silent in [true, false] {
+        let asked = Arc::clone(&asked);
+        let reply = move |request: &Request| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            let long = Duration::from_secs(3);
+            if silent {
+                thread::sleep(long);
+            }
+            Reply {
+                pace: Pace::Pieces(1, long),
+                ..Reply::bytes(request, FILE, "\"1\"")
+            }
+        };
+        let address = serve("127.0.0.1:0", reply).unwrap();
+        let config = Config {
+            endpoint: format!("http://{address}"),
+            service: "s3",
+            region: "eu-west-1".into(),
+            identity: None,
+        };
+        // One at a time, so that the other waits for its turn.
+        stopped(&Arc::new(S3::with(config, 1, Patience::default())));
+    }
+    assert_eq!(asked.load(Ordering::Relaxed), 2);
 }
 
 /// Whether its server compares the `ETag` that it is given or not.

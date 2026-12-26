@@ -58,10 +58,10 @@ impl<'a> Parser<'a> {
                 // read with it; any others past one are below it.
                 if self.cur.kind == TokKind::Int && self.cur.lex.parse::<i64>().is_err() {
                     if self.cur.lex.parse::<u64>() != Ok(i64::MIN.unsigned_abs()) {
-                        return Err(ParseError {
-                            msg: "an integer below -9223372036854775808",
-                            at: minus,
-                        });
+                        return Err(ParseError::unsupported(
+                            "an integer below -9223372036854775808",
+                            minus,
+                        ));
                     }
                     self.bump()?;
                     return Ok(Expr::Int(i64::MIN));
@@ -128,9 +128,8 @@ impl<'a> Parser<'a> {
                 let t = self.cur;
                 self.bump()?;
                 // Digits alone, which only fail to parse past an i64.
-                let v = t.lex.parse::<i64>().map_err(|_| ParseError {
-                    msg: "an integer above 9223372036854775807",
-                    at: t.start,
+                let v = t.lex.parse::<i64>().map_err(|_| {
+                    ParseError::unsupported("an integer above 9223372036854775807", t.start)
                 })?;
                 Ok(Expr::Int(v))
             }
@@ -186,10 +185,10 @@ impl<'a> Parser<'a> {
 
             TokKind::KwCase => self.parse_case(),
 
-            _ => Err(ParseError {
-                msg: "expected expression",
-                at: self.cur.start,
-            }),
+            _ => Err(ParseError::unsupported(
+                "expected expression",
+                self.cur.start,
+            )),
         }
     }
 
@@ -205,10 +204,10 @@ impl<'a> Parser<'a> {
         if self.cur.kind == TokKind::Ident && interval_unit(self.cur.lex).is_some() {
             // Before a unit, one number alone: `'1 year 2' MONTH` is no interval of DuckDB's.
             if text.trim().parse::<i64>().is_err() {
-                return Err(ParseError {
-                    msg: "INTERVAL 'n' before a unit takes a whole number",
-                    at: count.start,
-                });
+                return Err(ParseError::unsupported(
+                    "INTERVAL 'n' before a unit takes a whole number",
+                    count.start,
+                ));
             }
             text = format!("{text} {}", self.cur.lex).into();
             self.bump()?;
@@ -230,10 +229,10 @@ impl<'a> Parser<'a> {
             TokKind::KwMin => AggFn::Min,
             TokKind::KwMax => AggFn::Max,
             TokKind::KwApproxCountDistinct => AggFn::ApproxDistinct,
-            _ => AggFn::Spread(Spread::named(self.cur.lex).ok_or(ParseError {
-                msg: "expected aggregate",
-                at: self.cur.start,
-            })?),
+            _ => AggFn::Spread(Spread::named(self.cur.lex).ok_or(ParseError::unsupported(
+                "expected aggregate",
+                self.cur.start,
+            ))?),
         };
         self.bump()?;
         self.expect(TokKind::LParen)?;
@@ -263,32 +262,32 @@ impl<'a> Parser<'a> {
         // SUM/AVG/MIN/MAX cannot take `*`, and only COUNT takes DISTINCT
         // (approx_count_distinct is distinct by definition).
         if func == AggFn::Count && distinct && matches!(arg, Expr::Star) {
-            return Err(ParseError {
-                msg: "COUNT(DISTINCT *) is not supported; name a column",
-                at: self.cur.start,
-            });
+            return Err(ParseError::unsupported(
+                "COUNT(DISTINCT *) is not supported; name a column",
+                self.cur.start,
+            ));
         }
         if func != AggFn::Count {
             if distinct && func != AggFn::ApproxDistinct {
-                return Err(ParseError {
-                    msg: "DISTINCT only allowed with COUNT",
-                    at: self.cur.start,
-                });
+                return Err(ParseError::unsupported(
+                    "DISTINCT only allowed with COUNT",
+                    self.cur.start,
+                ));
             }
             if matches!(arg, Expr::Star) && func != AggFn::ApproxDistinct {
-                return Err(ParseError {
-                    msg: "only COUNT can use *",
-                    at: self.cur.start,
-                });
+                return Err(ParseError::unsupported(
+                    "only COUNT can use *",
+                    self.cur.start,
+                ));
             }
         }
 
         // approx_count_distinct cannot use * (needs a column)
         if func == AggFn::ApproxDistinct && matches!(arg, Expr::Star) {
-            return Err(ParseError {
-                msg: "approx_count_distinct requires a column argument",
-                at: self.cur.start,
-            });
+            return Err(ParseError::unsupported(
+                "approx_count_distinct requires a column argument",
+                self.cur.start,
+            ));
         }
 
         self.parse_filtered(func, distinct, arg)
@@ -311,7 +310,7 @@ impl<'a> Parser<'a> {
     fn parse_quantile(&mut self, of: QuantileOf, written: QuantileAs) -> PResult<Expr<'a>> {
         self.bump()?;
         self.expect(TokKind::LParen)?;
-        let refused = |at, msg| Err(ParseError { msg, at });
+        let refused = |at, msg| Err(ParseError::unsupported(msg, at));
         if self.cur.kind == TokKind::KwDistinct {
             return refused(self.cur.start, "DISTINCT only allowed with COUNT");
         }
@@ -356,10 +355,10 @@ impl<'a> Parser<'a> {
         let fraction = decimal_literal(&self.parse_expr_bp(0)?);
         (fraction.filter(|&(units, scale)| (0..=10i64.pow(scale.into())).contains(&units)))
             .map(|(units, scale)| Fraction { units, scale })
-            .ok_or(ParseError {
-                msg: "a quantile takes one number from 0 to 1, such as 0.9",
+            .ok_or(ParseError::unsupported(
+                "a quantile takes one number from 0 to 1, such as 0.9",
                 at,
-            })
+            ))
     }
 
     /// `(WHERE p)`, after an aggregate's `FILTER`, as the argument that is NULL on the rows `p`
@@ -444,10 +443,10 @@ impl<'a> Parser<'a> {
             (None, false) if self.eat_ident_word("FOLLOWING")? => FrameBound::UnboundedFollowing,
             (Some(rows), false) if self.eat_ident_word("FOLLOWING")? => FrameBound::Following(rows),
             _ => {
-                return Err(ParseError {
-                    msg: "expected PRECEDING or FOLLOWING",
+                return Err(ParseError::unsupported(
+                    "expected PRECEDING or FOLLOWING",
                     at,
-                })
+                ))
             }
         })
     }
@@ -467,6 +466,7 @@ impl<'a> Parser<'a> {
         self.expect(TokKind::KwCase)?;
         let value = match self.cur.kind {
             TokKind::KwWhen => None,
+            TokKind::KwElse | TokKind::KwEnd => return Err(self.no_when()),
             _ => Some(self.parse_case_value()?),
         };
         let mut branches = Vec::new();
@@ -490,10 +490,7 @@ impl<'a> Parser<'a> {
             branches.push((when, self.parse_expr_bp(0)?));
         }
         if branches.is_empty() {
-            return Err(ParseError {
-                msg: "CASE needs a WHEN",
-                at: self.cur.start,
-            });
+            return Err(self.no_when());
         }
         let otherwise = if self.eat(TokKind::KwElse)? {
             Some(Box::new(self.parse_expr_bp(0)?))
@@ -507,16 +504,27 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// A `CASE` with no `WHEN` where the token is. At its `ELSE` or `END` no SQL has one: neither
+    /// word is part of a value. At any other token the value may go on in SQL this parser does
+    /// not read, `CASE a COLLATE nocase WHEN ...`.
+    fn no_when(&self) -> ParseError {
+        let (msg, at) = ("CASE needs a WHEN", self.cur.start);
+        match self.cur.kind {
+            TokKind::KwElse | TokKind::KwEnd => self.lx.not_sql(msg, at, at),
+            _ => ParseError::unsupported(msg, at),
+        }
+    }
+
     /// The value a `CASE` compares with each `WHEN`'s, and how many nodes it is. One with a
     /// subquery is refused: each branch's copy would be the same numbered query.
     fn parse_case_value(&mut self) -> PResult<(Expr<'a>, usize)> {
         let (at, subqueries) = (self.cur.start, self.subqueries);
         let value = self.parse_expr_bp(0)?;
         if self.subqueries != subqueries {
-            return Err(ParseError {
-                msg: "CASE of a subquery's value is not supported",
+            return Err(ParseError::unsupported(
+                "CASE of a subquery's value is not supported",
                 at,
-            });
+            ));
         }
         let size = size(&value);
         Ok((value, size))

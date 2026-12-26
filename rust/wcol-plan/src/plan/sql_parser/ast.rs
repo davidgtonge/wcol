@@ -598,10 +598,28 @@ pub enum BinOp {
 
 use wcol_predicate::CmpOp;
 
+/// Whether text the parser stops at could be SQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParseErrorKind {
+    /// It may be: the parser reads a subset of SQL, and where it stops it cannot tell a mistyped
+    /// query from a valid one outside that subset.
+    Unsupported,
+    /// It is not: DuckDB's parser refuses the text too.
+    Invalid,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseError {
+    pub kind: ParseErrorKind,
     pub msg: &'static str,
     pub at: usize, // byte offset
+}
+
+impl ParseError {
+    pub(super) fn unsupported(msg: &'static str, at: usize) -> Self {
+        let kind = ParseErrorKind::Unsupported;
+        Self { kind, msg, at }
+    }
 }
 
 pub(super) type PResult<T> = Result<T, ParseError>;

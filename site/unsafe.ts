@@ -25,13 +25,13 @@ const USES: readonly Use[] = [
   {
     what: "Calls to mimalloc",
     why: "It is written in C. Most of these only count memory, in the benchmark build",
-    files: ["wcol/src/alloc_track.rs"],
+    files: ["wcol-host/src/alloc_track.rs"],
   },
   { what: "Calls to zstd", why: "It is written in C, and unpacks ZSTD pages", files: ["wcol-parquet/src/codec/zstd.rs"] },
   {
     what: "Questions to the operating system",
     why: "How much memory the machine has, and how much WCOL has used",
-    files: ["wcol/src/usable_memory.rs", "wcol/src/usage.rs"],
+    files: ["wcol-host/src/usable_memory.rs", "wcol-host/src/usage.rs"],
   },
   {
     what: "Signals such as Ctrl-C",
@@ -66,7 +66,7 @@ const USES: readonly Use[] = [
   {
     what: "Temporary files",
     why: "Lends a block of memory to another thread while it is written or read",
-    files: ["wcol/src/run_native/spill.rs"],
+    files: ["wcol-host/src/run_native/spill.rs"],
   },
   {
     what: "Buffers that start as zeros",

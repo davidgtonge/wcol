@@ -181,7 +181,20 @@ impl Values {
                 values.push(narrow.map_err(|_| schema.past_int32(value))?);
                 Ok::<_, WcolError>(())
             })?,
-            Self::I64(values) => from.try_for_each(|value| int(value).map(|v| values.push(v)))?,
+            Self::I64(values) => from.try_for_each(|value| match value {
+                Entry::Int(value) => {
+                    values.push(value);
+                    Ok(())
+                }
+                // A SUM that outgrew `i64` comes with its batch's others as exact text: those
+                // that fit are written, and the first that does not is the refusal.
+                Entry::Bytes(text) if spells_integer(text) => {
+                    let fits = std::str::from_utf8(text).ok().and_then(|t| t.parse().ok());
+                    values.push(fits.ok_or_else(|| schema.past_int64(text))?);
+                    Ok(())
+                }
+                Entry::Bytes(_) | Entry::Float(_) => Err(mismatch(schema)),
+            })?,
             Self::F32(values) => {
                 from.try_for_each(|value| float(value).map(|v| values.push(v as f32)))?;
             }
@@ -293,6 +306,13 @@ impl Values {
             Self::Bytes { ends, bytes } => 16 + bytes.len() + ends.len() * 4,
         }
     }
+}
+
+/// Whether `text` is an integer in decimal, as a finaliser writes each SUM of a batch where
+/// one outgrew `i64`.
+fn spells_integer(text: &[u8]) -> bool {
+    let digits = text.strip_prefix(b"-").unwrap_or(text);
+    !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
 }
 
 fn mismatch(schema: &ParquetSinkColumn) -> WcolError {

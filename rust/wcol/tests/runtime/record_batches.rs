@@ -20,12 +20,12 @@ use serde_json::{json, Value};
 use temp::TempPath;
 use wcol::arrow::RecordBatches;
 use wcol::query::{Limits, Query, Table, Tables};
-use wcol::run_native::{Executor, Threads};
 use wcol_data::catalog::TimeUnit;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::Entry;
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::tasks::finalise::json::write_value;
+use wcol_host::run_native::{Executor, Threads};
 
 const HITS: &str = "data/hits_subset_500k.parquet";
 const DUCKDB: &str = "tests/fixtures/duckdb";

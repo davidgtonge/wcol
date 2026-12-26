@@ -32,10 +32,8 @@ fn columns() -> Vec<Column<'static>> {
     let column = |name, kind, print| Column {
         name,
         kind,
-        integer: kind == ColumnKind::Number,
-        float: None,
+        numbers: (kind == ColumnKind::Number).then_some(Numbers::Int64),
         print,
-        narrow: false,
         side: None,
     };
     let number = ColumnKind::Number;

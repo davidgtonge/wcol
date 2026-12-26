@@ -1,6 +1,6 @@
 # Queries
 
-WCOL speaks DuckDB's SQL, and gives the answers that DuckDB gives. It does not run all of it. What it cannot run, it refuses with a message that says why.
+WCOL speaks DuckDB's SQL, and gives the answers that DuckDB gives. It does not run all of it. What it cannot run, it refuses with a message that says why. Text that is not SQL, such as a string that never ends, it calls invalid, as DuckDB does.
 
 This page is a tour of what runs, with an example of each kind. Each one runs on the sample file from the [install](install.md) page:
 

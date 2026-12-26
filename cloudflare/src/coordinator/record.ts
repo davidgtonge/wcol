@@ -1,7 +1,6 @@
 /**
- * A job's record and its task rows as storage holds them: their types, the one reading of each,
- * the record's transitions, their storage keys and the limits they count against. Pure: no R2
- * or SQLite calls, and no bindings.
+ * A job's record as storage holds it: its type, its one reading, its transitions, its storage
+ * keys and the limits it counts against. Pure: no R2 or SQLite calls, and no bindings.
  */
 import { CONTAINER_INSTANCES, type ContainerInstance } from "../node/containers.ts";
 import type { IcebergName, JobSourceLocation } from "../../../src/runtime/coordinator/plan-dispatch.ts";
@@ -21,8 +20,6 @@ type JobFacts = ReducerPlacement & {
   jobId: string;
   executionAttempt: number;
   failedAttempts: number;
-  /** Failed tries to finish a publication: capped as an attempt's failures are. */
-  publishFailures?: number;
   nodeCount: number;
   createdAt: number;
   updatedAt: number;
@@ -44,10 +41,19 @@ type JobFacts = ReducerPlacement & {
 type Unfinished = {
   kind: JobKind;
   /**
-   * The attempt whose staged result is being published: its published object may exist already.
-   * The job completes by publishing that result (`finishPublication`), never by another attempt.
+   * Set once the job's attempt (`executionAttempt`) began publishing the result it staged: the
+   * published object may exist already, so the job completes by publishing that result
+   * (`finishPublication`), never by another attempt. `tries` counts the tries to publish it, each
+   * before it is made (`publicationTry`): one that takes its object with it is counted too.
    */
-  publishing?: number;
+  publishing?: { tries: number };
+  /**
+   * The latest attempt whose output objects are all written, and listed in R2 at `outputsKey`:
+   * a later attempt may commit those rather than run the graph again (`survivingRun`). The
+   * list is in R2 because a task exporting by `partitionBy` can write thousands of objects,
+   * more than a storage value holds.
+   */
+  durableOutputs?: { attempt: number };
 };
 
 /** A job whose attempts go on. `error` is its last attempt's failure, if one failed. */
@@ -122,6 +128,11 @@ const isCount = (value: unknown): value is number => typeof value === "number" &
 const isTime = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 const unsetOr = (is: (value: unknown) => boolean, value: unknown): boolean => value === undefined || is(value);
 const isKind = (value: unknown): boolean => value === "json" || value === "parquet" || value === "model";
+const isPublishing = (value: unknown): boolean => value !== null && typeof value === "object" && "tries" in value && isCount(value.tries);
+const isDurableOutputs = (value: unknown): boolean => value !== null && typeof value === "object" && "attempt" in value && isCount(value.attempt);
+/** What a job that has not completed may be in the middle of, whatever its state. */
+const hasUnfinished = (row: Readonly<Record<string, unknown>>): boolean =>
+  isKind(row.kind) && unsetOr(isPublishing, row.publishing) && unsetOr(isDurableOutputs, row.durableOutputs);
 
 function hasJobFacts(row: Readonly<Record<string, unknown>>): boolean {
   const reducers =
@@ -133,7 +144,6 @@ function hasJobFacts(row: Readonly<Record<string, unknown>>): boolean {
     isText(row.jobId) &&
     isCount(row.executionAttempt) &&
     isCount(row.failedAttempts) &&
-    unsetOr(isCount, row.publishFailures) &&
     isCount(row.nodeCount) &&
     isTime(row.createdAt) &&
     isTime(row.updatedAt) &&
@@ -166,9 +176,9 @@ function hasJobState(row: Readonly<Record<string, unknown>>): boolean {
     case "accepted":
     case "running":
       // Any string: a failure's message may be empty, and the retry it waits for must still read it.
-      return isKind(row.kind) && unsetOr(isCount, row.publishing) && unsetOr(isString, row.error) && unsetOr(isErrorClass, row.errorClass);
+      return hasUnfinished(row) && unsetOr(isString, row.error) && unsetOr(isErrorClass, row.errorClass);
     case "failed":
-      return isKind(row.kind) && unsetOr(isCount, row.publishing) && isString(row.error) && isErrorClass(row.errorClass);
+      return hasUnfinished(row) && isString(row.error) && isErrorClass(row.errorClass);
     case "completed":
       return hasJobResult(row);
     default:
@@ -177,13 +187,21 @@ function hasJobState(row: Readonly<Record<string, unknown>>): boolean {
 }
 
 /**
+ * A record as it is stored now. One stored before a publication's tries were one value named
+ * the publishing attempt, which is the job's, and counted the tries that failed beside it.
+ */
+function asStoredNow({ publishFailures, ...row }: Readonly<Record<string, unknown>>): Readonly<Record<string, unknown>> {
+  return typeof row.publishing === "number" ? { ...row, publishing: { tries: publishFailures ?? 0 } } : row;
+}
+
+/**
  * Storage boundary: the one place a stored record is checked. A value that is no record, or one
  * without the fields its `state` and `kind` promise, is not a job.
  */
 export function readJobRecord(value: unknown): GraphJobRecord | undefined {
   if (value === null || typeof value !== "object") return undefined;
-  const row = value as Readonly<Record<string, unknown>>;
-  return hasJobFacts(row) && hasJobState(row) ? (value as GraphJobRecord) : undefined;
+  const row = asStoredNow(value as Readonly<Record<string, unknown>>);
+  return hasJobFacts(row) && hasJobState(row) ? (row as GraphJobRecord) : undefined;
 }
 
 export function requireJobRecord(value: unknown): GraphJobRecord {
@@ -197,10 +215,27 @@ export function jobHasEnded(record: GraphJobRecord): record is Exclude<GraphJobR
   return record.state === "completed" || record.state === "failed";
 }
 
+/** What a job's status shows of `record`: all but what only recovery reads. Pure. */
+export function shownRecord(record: GraphJobRecord): GraphJobRecord {
+  // A failed job keeps what it was in the middle of; a completed one holds neither field.
+  if (record.state === "completed") return record;
+  const { publishing: _publishing, durableOutputs: _outputs, ...shown } = record;
+  return shown;
+}
+
+/**
+ * `job` as a try to publish its attempt's staged result begins: the first marks it publishing.
+ * Written before the try is made, so that the tries a job is given (`decideRetry`) run out
+ * whether a try fails or is never heard of again. Pure.
+ */
+export function publicationTry(job: OpenJob): OpenJob {
+  return { ...job, publishing: { tries: (job.publishing?.tries ?? 0) + 1 } };
+}
+
 /** `job` completed with `result`, which no attempt holds any more. Pure. */
 export function completedJob(job: OpenJob, result: JobResult): GraphJobRecord {
   if (job.kind !== result.kind) throw new WcolError("bug", `a ${job.kind} job completed with the result of a ${result.kind} job`);
-  const { state: _state, kind: _kind, publishing: _publishing, error: _error, errorClass: _errorClass, ...facts } = job;
+  const { state: _state, kind: _kind, publishing: _publishing, durableOutputs: _outputs, error: _error, errorClass: _errorClass, ...facts } = job;
   return { ...facts, ...result, state: "completed", leaseUntil: 0 };
 }
 
@@ -213,17 +248,14 @@ export type NextStep = { kind: "fail" } | { kind: "exhausted"; of: "attempts" | 
 
 /**
  * What follows a failure of class `errorClass` of `record`'s attempt, already counted in
- * `failedAttempts` and, while publishing, `publishFailures` (a lost attempt, which no one
- * counted, is a retryable failure). Only an infrastructure failure is retried, at most
- * `MAX_ATTEMPTS` times. An attempt that began publishing is retried by finishing its
- * publication, whatever the attempts used: that runs no task and is idempotent. Its tries are
- * capped too, as a failure no retry mends would otherwise keep the job running for good.
+ * `failedAttempts` (a lost attempt, which no one counted, is a retryable failure). Only an
+ * infrastructure failure is retried, at most `MAX_ATTEMPTS` times. An attempt that began
+ * publishing is retried by finishing its publication, whatever the attempts used: that runs no
+ * task and is idempotent. Its tries are capped too, as a failure no retry mends would otherwise
+ * keep the job running for good: each was counted before it was made (`publicationTry`).
  * Pure: the request's own retries and alarm recovery both decide here.
  */
-export function decideRetry(
-  record: Pick<OpenJob, "executionAttempt" | "failedAttempts" | "publishing" | "publishFailures">,
-  errorClass: ErrorClass,
-): NextStep {
+export function decideRetry(record: Pick<OpenJob, "executionAttempt" | "failedAttempts" | "publishing">, errorClass: ErrorClass): NextStep {
   switch (errorClass) {
     case "refused":
     case "bad_input":
@@ -231,7 +263,7 @@ export function decideRetry(
       return { kind: "fail" };
     case "retryable":
       if (record.publishing !== undefined) {
-        return (record.publishFailures ?? 0) >= MAX_ATTEMPTS ? { kind: "exhausted", of: "publication" } : { kind: "publish" };
+        return record.publishing.tries >= MAX_ATTEMPTS ? { kind: "exhausted", of: "publication" } : { kind: "publish" };
       }
       if (record.failedAttempts >= MAX_ATTEMPTS || record.executionAttempt >= MAX_ATTEMPTS) return { kind: "exhausted", of: "attempts" };
       return { kind: "attempt" };
@@ -244,14 +276,9 @@ export function decideRetry(
  * Pure.
  */
 export function failedAttempt(job: OpenJob, errorClass: ErrorClass, message: string): { record: GraphJobRecord; step: NextStep } {
-  const counted: OpenJob = {
-    ...job,
-    failedAttempts: job.failedAttempts + 1,
-    ...(job.publishing === undefined ? {} : { publishFailures: (job.publishFailures ?? 0) + 1 }),
-  };
+  const counted: OpenJob = { ...job, failedAttempts: job.failedAttempts + 1 };
   const step = decideRetry(counted, errorClass);
-  // The record stays a small Durable Object value, as `MAX_DO_VALUE_BYTES` asks.
-  const failure = { error: failureMessage(step, message).slice(0, 500), errorClass };
+  const failure = { error: failureMessage(step, message), errorClass };
   switch (step.kind) {
     case "attempt":
       return { step, record: { ...counted, ...failure } };
@@ -264,19 +291,35 @@ export function failedAttempt(job: OpenJob, errorClass: ErrorClass, message: str
   }
 }
 
+/** The most of a failure a record says: it stays a small Durable Object value, as `MAX_DO_VALUE_BYTES` asks. */
+const MAX_ERROR_CHARS = 500;
+
+/**
+ * What a record says of a failure whose cause is `message`. A long cause is cut, never what is
+ * said around it.
+ */
 function failureMessage(step: NextStep, message: string): string {
-  if (step.kind !== "exhausted") return message;
+  const [before, after] = aroundCause(step);
+  return `${before}${message.slice(0, MAX_ERROR_CHARS - before.length - after.length)}${after}`;
+}
+
+/**
+ * What is said before and after a failure's cause. A publication whose tries ran out may be
+ * out all the same, whatever its last try failed with: a write lands though its answer is
+ * lost, and a try may never be heard of. The one place that says so.
+ */
+function aroundCause(step: NextStep): readonly [before: string, after: string] {
+  if (step.kind !== "exhausted") return ["", ""];
   switch (step.of) {
     case "attempts":
-      return `failed after ${MAX_ATTEMPTS} attempts: ${message}`;
+      return [`failed after ${MAX_ATTEMPTS} attempts: `, ""];
     case "publication":
-      return `publishing failed ${MAX_ATTEMPTS} times: ${message}`;
+      return [`publishing failed ${MAX_ATTEMPTS} times: `, "; its result may be published all the same"];
   }
 }
 
 export const jobKey = (jobId: string) => `graph-job:${jobId}`;
 export const idempotencyKey = (key: string) => `graph-job-idempotency:${key}`;
-export const taskKey = (jobId: string, taskId: number) => `graph-job-task:${jobId}:${taskId}`;
 /** Content-addressed by the graph's digest: a second submission never overwrites the first's graph. */
 export const graphObjectKey = (jobId: string, digest: string) => `_jobs/${jobId}/graph-${digest}.bin`;
 export const descriptorKey = (jobId: string, digest: string) => `_jobs/${jobId}/descriptor-${digest}.json`;
@@ -315,7 +358,7 @@ export function pointerKey(prefix: string): string {
 }
 
 export function errorMessage(error: unknown): string {
-  return messageOf(error).slice(0, 500);
+  return messageOf(error).slice(0, MAX_ERROR_CHARS);
 }
 
 /** A job's sources as its tasks read them. An unpinned source (`etag` empty) is read as it is found. */
@@ -325,17 +368,6 @@ export function taskSources(descriptor: Pick<JobDescriptor, "sources">): TaskSou
     return "url" in location ? { url: location.url, etag: pin } : { bucket: location.bucket, key: location.key, etag: pin };
   });
 }
-
-type TaskRowFacts = { taskId: number; slot?: number; executionAttempt: number; requestCount: number; fetchedBytes: number };
-
-/**
- * A task's row in the job's storage. `pending`: as planned, from when the job is accepted.
- * `durable`: its output objects are written, which recovery may reuse and republish. The objects
- * themselves are in R2 at `outputsKey` (one list for the attempt): a task exporting by
- * `partitionBy` can write thousands, more than a storage value holds.
- */
-export type TaskRow = (TaskRowFacts & { state: "pending" }) | DurableTaskRow;
-export type DurableTaskRow = TaskRowFacts & { state: "durable"; outputsKey: string };
 
 /** One object an attempt committed, as `outputsKey` lists it. */
 export type CommittedObject = { taskId: number; objectKey: string; bytes: number; rows?: number; partitionValues: string[] };
@@ -356,28 +388,4 @@ export function committedObjects(list: string): CommittedObject[] {
   };
   if (!Array.isArray(objects) || !objects.every(isCommitted)) throw new WcolError("bug", "an attempt's list of outputs does not name its objects");
   return objects;
-}
-
-export function readDurableRow(row: unknown): DurableTaskRow | null {
-  const durable = row as Partial<DurableTaskRow> | undefined;
-  return durable?.state === "durable" && typeof durable.outputsKey === "string" ? (durable as DurableTaskRow) : null;
-}
-
-export function taskRows(
-  jobId: string,
-  graph: { tasks: readonly { id: number; slot: number; requestCount: number; fetchedBytes: number }[] } | null,
-  attempt: number,
-): { key: string; value: TaskRow }[] {
-  if (!graph) return [];
-  return graph.tasks.map((task) => ({
-    key: taskKey(jobId, task.id),
-    value: {
-      taskId: task.id,
-      slot: task.slot,
-      state: "pending",
-      executionAttempt: attempt,
-      requestCount: task.requestCount,
-      fetchedBytes: task.fetchedBytes,
-    },
-  }));
 }

@@ -3,7 +3,7 @@
 
 use super::rebuild::read_done;
 use super::Rebuild;
-use crate::{oom, vec_with, Config, Error, Reducer, Run};
+use crate::{oom, vec_with, Config, Error, Run, Setup};
 
 /// Spilled blocks kept in memory, in the order written, so by run and offset, each its own
 /// length; the bytes they hold, and those the host granted to keep them and their list, which
@@ -39,15 +39,15 @@ pub(crate) fn block_budget(config: &Config, taken: usize) -> usize {
     config.block_memory.saturating_sub(taken)
 }
 
-/// Where a run's next block goes: memory, while the bytes granted hold a spill block more and
-/// the list's room for it ([`list_bytes`]); short of them, ask the host for twice what it
-/// granted, as the table grows, up to what [`block_budget`] leaves past the table;
-/// past that, or refused, the host. Nothing a spill does frees a kept block, and a refusal
-/// holds for the rest of the run, so once a block goes to the host the rest of its run does:
-/// the host holds a suffix of each run.
-pub(super) fn place(r: &Reducer) -> Place {
-    let most = block_budget(&r.config, r.held.saturating_sub(r.dims.most_held));
-    let (io, b) = (r.config.io_bytes, &r.blocks);
+/// Where a run's next block goes, beside a table that may hold `held`: memory, while the bytes
+/// granted hold a spill block more and the list's room for it ([`list_bytes`]); short of them,
+/// ask the host for twice what it granted, as the table grows, up to what [`block_budget`]
+/// leaves past the table; past that, or refused, the host. Nothing a spill does frees a kept
+/// block, and a refusal holds for the rest of the run, so once a block goes to the host the rest
+/// of its run does: the host holds a suffix of each run.
+pub(super) fn place(setup: &Setup, held: usize, b: &Blocks) -> Place {
+    let most = block_budget(&setup.config, held.saturating_sub(setup.dims.most_held));
+    let io = setup.config.io_bytes;
     let need = b
         .held
         .saturating_add(io)
@@ -88,22 +88,20 @@ fn more_kept(capacity: usize) -> usize {
     capacity.max(4)
 }
 
-/// Keep the block just written to `run`, `len` bytes of the spill block, in memory, in a buffer
-/// of its length: a partition's last block of a spill is mostly short. `run` as the write
-/// leaves it.
-pub(super) fn keep(r: &mut Reducer, run: Run, len: usize) -> Result<Run, Error> {
-    let mut block = vec_with(len).map_err(oom)?;
-    block.extend_from_slice(&r.ws.spill[..len]);
+/// Keep the block just written to `run`, `filled`, in memory, in a buffer of its length: a
+/// partition's last block of a spill is mostly short. `run` as the write leaves it.
+pub(super) fn keep(blocks: &mut Blocks, run: Run, filled: &[u8]) -> Result<Run, Error> {
+    let mut block = vec_with(filled.len()).map_err(oom)?;
+    block.extend_from_slice(filled);
     // The list grows as [`place`] counted it.
-    let kept = &mut r.blocks.kept;
+    let kept = &mut blocks.kept;
     if kept.len() == kept.capacity() {
         let more = more_kept(kept.capacity());
         kept.try_reserve_exact(more).map_err(oom)?;
     }
     kept.push(((run.id, run.bytes), block.into_boxed_slice()));
-    r.blocks.held += len;
-    r.stats.spill.in_memory += len as u64;
-    let len = len as u64;
+    blocks.held += filled.len();
+    let len = filled.len() as u64;
     Ok(Run {
         bytes: run.bytes + len,
         memory: run.memory + len,

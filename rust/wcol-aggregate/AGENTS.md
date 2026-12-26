@@ -46,5 +46,5 @@ These apply to `rust/wcol-aggregate` on top of the repository's `AGENTS.md`.
   - `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`
   - Native benchmark: `cargo run --release --example bench --config 'profile.release.lto="fat"' --config 'profile.release.codegen-units=1' -- 4`
   - Wasm: `cargo +stable build --release --example wasm_mem --target wasm32-wasip1` (the pinned toolchain has no `wasm32-wasip1`), then run it under Node's WASI (V8, as in Workers) or `wasmtime -W max-memory-size=134217728 … oom`.
-  - Unit tests as 32-bit Wasm: `CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo +stable test --lib --target wasm32-wasip1`
+  - Unit tests as 32-bit Wasm, on Node's V8, as CI runs them: `cargo test --lib --target wasm32-wasip1` (first `rustup target add wasm32-wasip1`)
 - Benchmarks on battery or in Low Power Mode run about half speed; a sleeping laptop stalls them.

@@ -29,7 +29,7 @@ jobs:
         working-directory: rust
         run: |
           rustup show active-toolchain
-          rustup target add wasm32-unknown-unknown
+          rustup target add wasm32-unknown-unknown wasm32-wasip1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
@@ -48,6 +48,11 @@ jobs:
       # tests/docs-examples.test.ts the docs' examples on the second.
       - name: Native reducer and command
         run: cd rust && cargo build -p wcol-reducer-server && cargo build -p wcol --bin wcol
+
+      # The Workers' aggregation, whose sizes and offsets are 32-bit there: native.yml runs the
+      # same tests in 64 bits.
+      - name: Aggregation's unit tests as Wasm
+        run: cd rust && cargo test --locked -p wcol-aggregate --lib --target wasm32-wasip1
 
       - name: Build Wasm and Workers
         run: |

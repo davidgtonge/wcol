@@ -965,7 +965,7 @@ fn unsupported_columns_and_chunks_are_errors() {
             (
                 file::Unreadable::Physical { column, code: 3 },
                 None,
-                Unsupported::Physical(3),
+                Unsupported::Int96,
             ),
             (
                 file::Unreadable::Codec {

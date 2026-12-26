@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 
-use wcol_data::catalog::Logical;
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::tasks::reduce::Unsupported;
 use wcol_exec::tasks::scan::task::ScanTaskError;
@@ -32,26 +32,13 @@ pub enum Unread {
     /// Repeated, or under more than one optional level: the scanner reads flat columns only.
     Nested,
     /// A logical type WCOL does not honour, or one its physical type cannot carry.
-    Type { logical: Logical, physical: i32 },
+    Type {
+        logical: Logical,
+        physical: PhysicalType,
+    },
     /// An unsigned integer of its physical type's full width, whose statistics do not prove
     /// every value below the sign bit, from which WCOL's signed integers would read it wrong.
     Unsigned { bits: u8 },
-}
-
-/// A Parquet physical type's name, by its Thrift code.
-pub(crate) fn physical_name(code: i32) -> String {
-    let name = match code {
-        0 => "BOOLEAN",
-        1 => "INT32",
-        2 => "INT64",
-        3 => "INT96",
-        4 => "FLOAT",
-        5 => "DOUBLE",
-        6 => "BYTE_ARRAY",
-        7 => "FIXED_LEN_BYTE_ARRAY",
-        code => return format!("physical type {code}"),
-    };
-    name.to_string()
 }
 
 impl core::fmt::Display for Refusal {
@@ -63,7 +50,7 @@ impl core::fmt::Display for Refusal {
                 Unread::Type { logical, physical } => write!(
                     f,
                     "column {name} is {logical} in {}, which WCOL does not read",
-                    physical_name(*physical)
+                    physical.name()
                 ),
                 Unread::Unsigned { bits } => write!(
                     f,

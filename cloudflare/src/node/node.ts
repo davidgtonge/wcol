@@ -148,16 +148,16 @@ export class WcolNode extends DurableObject {
   private resetIfStale(deployId: string | undefined): void {
     const check = checkDeploy(this.nodeEnv.WCOL_DEPLOY_ID, deployId);
     if (check.kind === "current") return;
-    if (check.kind === "coordinator-stale") throw new Error(check.message);
+    if (check.kind === "coordinator-stale") throw new WcolError("retryable", check.message);
     const reason = check.message;
     console.warn(JSON.stringify({ event: "stale_node_reset", doId: this.nodeState.id.toString().slice(0, 8), reason }));
     // The object is aborted next, so the drop is not awaited: its failure is logged.
     void this.dropResidentKMeans().catch((error: unknown) => {
       console.warn(JSON.stringify({ event: "stale_node_resident_drop_failed", error: String(error) }));
     });
-    releaseHashIngress(this.hashIngress, new Error(reason));
+    releaseHashIngress(this.hashIngress, new WcolError("retryable", reason));
     this.nodeState.abort(reason);
-    throw new Error(reason);
+    throw new WcolError("retryable", reason);
   }
 
   /** Resolved on every claim, release, and reducer session start; waiters re-check. */
@@ -239,7 +239,7 @@ export class WcolNode extends DurableObject {
     const resident = this.residentKMeans;
     const residentSuperseded = resident?.jobId === params.jobId && resident.attempt > params.executionAttempt;
     if (!residentSuperseded && !attemptSuperseded(this.aborted, this.execution, params)) return;
-    throw new Error(`hash attempt ${params.executionAttempt} of ${params.jobId} was aborted or superseded on this node`);
+    throw new WcolError("retryable", `hash attempt ${params.executionAttempt} of ${params.jobId} was aborted or superseded on this node`);
   }
 
   /**
@@ -269,7 +269,7 @@ export class WcolNode extends DurableObject {
     if (!released.ended) return;
     this.lastEnd = released.ended;
     this.execution = released.current;
-    this.executionAbort?.abort(new Error(`node execution released: ${reason}`));
+    this.executionAbort?.abort(new WcolError("retryable", `node execution released: ${reason}`));
     this.executionAbort = null;
     releaseHashIngress(this.hashIngress);
     if (!this.residentKMeans) releaseNodeSession(this.sessionLease);
@@ -311,7 +311,7 @@ export class WcolNode extends DurableObject {
       const last = this.lastEnd
         ? `last end id ${this.lastEnd.id} ${named(this.lastEnd)} reason ${this.lastEnd.reason}`
         : "no prior end";
-      throw new Error(`hash attempt is not the active node session; rpc ${named(params)}; ${current}; ${last}`);
+      throw new WcolError("retryable", `hash attempt is not the active node session; rpc ${named(params)}; ${current}; ${last}`);
     }
     touchNodeLease(this.execution);
   }
@@ -399,7 +399,7 @@ export class WcolNode extends DurableObject {
     const execution = await this.claim(params);
     try {
       const session = this.requireResidentKMeans(params);
-      if (params.iteration !== session.nextIteration) throw new Error("resident K-means iteration is stale or out of order");
+      if (params.iteration !== session.nextIteration) throw new WcolError("retryable", "resident K-means iteration is stale or out of order");
       const started = performance.now();
       const partial = await session.graph.request(2, params.globalState);
       const memory = await measureResident(session.graph, started);
@@ -442,9 +442,9 @@ export class WcolNode extends DurableObject {
   private requireResidentKMeans(params: { jobId: string; executionAttempt: number; sessionId: string }): ResidentKMeansSession {
     const session = this.residentKMeans;
     if (!session || session.jobId !== params.jobId || session.attempt !== params.executionAttempt || session.sessionId !== params.sessionId) {
-      throw new Error("resident K-means session is missing or fenced");
+      throw new WcolError("retryable", "resident K-means session is missing or fenced");
     }
-    if (Date.now() >= session.expiresAt) throw new Error("resident K-means session expired");
+    if (Date.now() >= session.expiresAt) throw new WcolError("retryable", "resident K-means session expired");
     return session;
   }
 
@@ -481,7 +481,7 @@ export class WcolNode extends DurableObject {
     try {
       prepareNodeSession(this.sessionLease, this.nodeEnv, params);
       if (this.hashIngress.session && !sameNodeAttempt(this.hashIngress.session, params)) {
-        releaseHashIngress(this.hashIngress, new Error("superseded hash attempt"));
+        releaseHashIngress(this.hashIngress, new WcolError("retryable", "superseded hash attempt"));
       }
       await this.arm(execution);
       const handle = await prepareReducerOnNode({

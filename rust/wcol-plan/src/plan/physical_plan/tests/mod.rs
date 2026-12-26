@@ -277,7 +277,7 @@ pub(super) fn hash(plan: &ScanPlan) -> Option<(HashKeys, u32)> {
 
 pub(super) fn export_config(partitioned: bool) -> PhysicalPlannerConfig {
     PhysicalPlannerConfig {
-        parquet: Some(ExportFormat::plain(1024)),
+        sink: Sink::Parquet(ExportFormat::plain(1024)),
         partition_columns: if partitioned { vec![0] } else { Vec::new() },
         ..PhysicalPlannerConfig::default()
     }
@@ -298,7 +298,7 @@ pub(super) fn million_row_keys() -> ParquetMetadataCatalog {
     let mut right = chunk(1, 0, 64, 64);
     right.rows = 1_000_000;
     let mut meta = catalog(vec![left, right]);
-    meta.leaf_physical = vec![1, 1];
+    meta.leaf_physical = vec![Some(PhysicalType::Int32), Some(PhysicalType::Int32)];
     meta
 }
 

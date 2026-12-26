@@ -8,9 +8,12 @@
 use crate::bytes::{append, le, take};
 use crate::levels::Hybrid;
 use crate::Malformed;
+use wcol_data::catalog::PhysicalType;
 
-/// A column's physical type, as the footer gives it. INT96, which the scanner does not
-/// read, is rejected with the footer, so it has no variant.
+/// The physical type of a column the scanner decodes: its schema's [`PhysicalType`] once the
+/// footer is checked (`footer::layout`), a fixed-length byte array with its width. INT96,
+/// which the scanner does not read, is [`Unsupported`](crate::footer::Unsupported) there, so
+/// it has no variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Physical {
     Boolean,
@@ -21,6 +24,21 @@ pub enum Physical {
     ByteArray,
     /// Every value is this many bytes.
     FixedLenByteArray(usize),
+}
+
+impl From<Physical> for PhysicalType {
+    /// The type a schema declares for it.
+    fn from(physical: Physical) -> Self {
+        match physical {
+            Physical::Boolean => Self::Boolean,
+            Physical::Int32 => Self::Int32,
+            Physical::Int64 => Self::Int64,
+            Physical::Float => Self::Float,
+            Physical::Double => Self::Double,
+            Physical::ByteArray => Self::ByteArray,
+            Physical::FixedLenByteArray(_) => Self::FixedLenByteArray,
+        }
+    }
 }
 
 /// A data page's value encoding, by its Thrift code.

@@ -60,6 +60,7 @@ pub(super) fn plan_export(
             return Ok(destination.export(destination.late(exec)?, columns, GroupBytes::NONE));
         }
         Next::OneRow(..) => return Err(refused("a SELECT without FROM has no Parquet export")),
+        Next::Groups(..) => return Err("a fingerprint query's groups for an export".into()),
         Next::Query(planned) => planned,
     };
     check_exported(planned.output())?;
@@ -74,7 +75,7 @@ pub(super) fn plan_export(
     };
     let mut config = PhysicalPlannerConfig {
         max_nodes: max_nodes.max(1),
-        parquet: Some(format),
+        sink: Sink::Parquet(format),
         ..config
     };
     let mut placed = planned.place(batch_rows, &config)?;
@@ -248,7 +249,7 @@ fn finalizer_for_single_file_layout(
 fn export_format(rows: u32, partitioned: bool, config: &PhysicalPlannerConfig) -> ExportFormat {
     let plain = ExportFormat::plain(rows);
     match config.cross_slot {
-        CrossSlot::DoRpcWcs | CrossSlot::DoFetchWcs => plain,
+        CrossSlot::DoRpcWcs => plain,
         CrossSlot::Thread if partitioned => ExportFormat {
             codec: Codec::Snappy,
             ..plain

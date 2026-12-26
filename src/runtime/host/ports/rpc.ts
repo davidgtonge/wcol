@@ -5,6 +5,8 @@
  * consumer dequeues, or on cancel/abort.
  */
 
+import { WcolError } from "../../error-class.ts";
+
 type SharedBytePool = {
   acquire(bytes: number): Promise<void>;
   release(bytes: number): void;
@@ -58,7 +60,7 @@ export function createBoundedBytePipe(
   const cap = options.maxBufferedBytes;
   const shared = options.pool;
   const owner = options.owner ?? "bounded byte pipe";
-  if (cap < 1) throw new Error("maxBufferedBytes must be >= 1");
+  if (cap < 1) throw new WcolError("bug", "maxBufferedBytes must be >= 1");
   let buffered = 0;
   let acquired = 0;
   let peakBuffered = 0;
@@ -74,7 +76,7 @@ export function createBoundedBytePipe(
 
   const closedError = (): Error => {
     const detail = closeReason ? ` (${closeReason.action}: ${closeReason.message})` : "";
-    return new Error(`write to closed bounded pipe${detail} [${owner}]`);
+    return new WcolError("retryable", `write to closed bounded pipe${detail} [${owner}]`);
   };
 
   const notifyRead = () => {
@@ -114,7 +116,7 @@ export function createBoundedBytePipe(
     releaseHeld();
     readWait = null;
     try {
-      readController?.error(reason ?? new Error(`${owner} aborted`));
+      readController?.error(reason ?? new WcolError("retryable", `${owner} aborted`));
     } catch {
       // The readable had already ended; there is no reader left to tell.
     }

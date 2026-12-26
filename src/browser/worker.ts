@@ -10,6 +10,7 @@ import { browserProfile } from "./profile.ts";
 import { runBrowserQuery, type QueryWasm } from "./query.ts";
 import { blobSource, footerCache, FOOTER_CACHE_BYTES, urlSource } from "./source.ts";
 import { deleteLeftSpill, openSpillFile } from "./spill.ts";
+import { errorReceipt, WcolError } from "../runtime/error-class.ts";
 
 let compiled: Promise<QueryWasm> | undefined;
 const footers = footerCache(FOOTER_CACHE_BYTES);
@@ -31,7 +32,7 @@ function compiledWasm(): Promise<QueryWasm> {
 
 async function compile(name: string): Promise<WebAssembly.Module> {
   const response = await fetch(new URL(name, import.meta.url));
-  if (!response.ok) throw new Error(`${name}: ${response.status} ${response.statusText}`);
+  if (!response.ok) throw new WcolError("retryable", `${name}: ${response.status} ${response.statusText}`);
   return WebAssembly.compileStreaming(response);
 }
 
@@ -92,7 +93,7 @@ self.addEventListener("message", (event: MessageEvent<PageMessage>) => {
     try {
       post({ kind: "answer", id, answer: await answer(message) });
     } catch (error) {
-      post({ kind: "error", id, error: error instanceof Error ? error.message : String(error) });
+      post({ kind: "error", id, ...errorReceipt(error) });
     }
   });
 });

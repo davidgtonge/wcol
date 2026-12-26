@@ -11,6 +11,7 @@ import { bytesSink, runInProcess } from "../runtime/coordinator/in-process.ts";
 import type { WcolStreamWasm } from "../runtime/host/wasm-stream.ts";
 import { admit, planRequestFor, resultBytesFor, rowBytesFor, type BrowserProfile, type TableLocation } from "./profile.ts";
 import { querySpill, type SpillFile } from "./spill.ts";
+import { WcolError } from "../runtime/error-class.ts";
 
 /**
  * A fresh instance of the coordinator module, compiled once by the caller: it runs every task a
@@ -86,7 +87,7 @@ export async function runBrowserQuery(
   // or a top-k grow past its plan. Checked as the tasks yield, which they do every few steps.
   const guardedYield = async () => {
     if (measure() > profile.memoryBytes) {
-      throw new Error(
+      throw new WcolError("refused",
         `the query was stopped: it needs more than its ${mib(profile.memoryBytes)} memory budget. ` +
           "Raise the budget, or group or sort fewer rows",
       );
@@ -99,7 +100,7 @@ export async function runBrowserQuery(
     const asked = performance.now();
     const goOn = await confirmDownload(graph.tasks.reduce((bytes, task) => bytes + task.fetchedBytes, 0));
     waitedMs += performance.now() - asked;
-    if (!goOn) throw new Error("the query was not run: its download was turned down");
+    if (!goOn) throw new WcolError("refused", "the query was not run: its download was turned down");
   };
   let graphs = 0;
   const host: QueryHost = {
@@ -121,7 +122,7 @@ export async function runBrowserQuery(
         },
         readAt: async (source, offset, length) => {
           const read = sources[source];
-          if (!read) throw new Error(`ReadAt source ${source} out of range`);
+          if (!read) throw new WcolError("bug", `ReadAt source ${source} out of range`);
           // Not a table one of its steps wrote, which is held here.
           if (read === reader) await (confirmed ??= confirm(graph));
           return read.read(offset, length);
@@ -144,7 +145,7 @@ export async function runBrowserQuery(
       host,
       resultBytesFor(profile),
     );
-    if (ran.answer.kind !== "json") throw new Error("the browser answers in JSON rows");
+    if (ran.answer.kind !== "json") throw new WcolError("bug", "the browser answers in JSON rows");
     measure();
     return {
       text: ran.answer.text,

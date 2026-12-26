@@ -25,11 +25,10 @@ pub struct PhysicalPlannerConfig {
     pub memory: Option<usize>,
     /// How edges between different slots move.
     pub cross_slot: CrossSlot,
-    /// When set, the plan ends in a Parquet sink that writes this format.
-    /// Placement follows the query: scan, filter, and projection sinks sit on the
-    /// nodes; an aggregate, `ORDER BY`, or `LIMIT` sinks on the coordinator after
-    /// that final step.
-    pub parquet: Option<ExportFormat>,
+    /// What takes the plan's rows. A Parquet sink's placement follows the query: scan,
+    /// filter, and projection sinks sit on the nodes; an aggregate, `ORDER BY`, or `LIMIT`
+    /// sinks on the coordinator after that final step.
+    pub sink: Sink,
     /// Output ordinals for `partitionBy`, in request order. Empty means one file
     /// per node. Non-empty is allowed only when every node already emits final
     /// rows. Aggregates, global `ORDER BY`, and `LIMIT` are rejected.
@@ -42,7 +41,20 @@ pub struct PhysicalPlannerConfig {
     pub max_nodes: u32,
     /// When a grouped aggregate's estimated state exceeds one reducer, partition it.
     pub hash_aggregate: HashAggregateConfig,
+    /// The fewest rows a query reads, once its filter has ruled out row groups by their footer
+    /// bounds, for a text key to be grouped by its fingerprint
+    /// ([`crate::plan::fingerprint_keys`]).
+    pub fingerprint_rows: u64,
 }
+
+/// The fewest rows a fingerprint query reads, unless a job says
+/// ([`PhysicalPlannerConfig::fingerprint_rows`]). Its second graph costs 4 to 11 ms whatever
+/// it reads: on a 6-core Ryzen, 1.5 ms to plan it, 2.5 to open its scan and 1 to read the
+/// texts back. On full hits each row read repays 7 to 21 ns of that where every row's URL is
+/// grouped, and 1 to 3 ns where a filter drops most rows first (Q12), which so breaks even
+/// between 2 and 11 million rows. Q36 and Q37 of ClickBench read 1.4 million rows, and took
+/// 4 to 11 ms longer by fingerprint.
+pub const FINGERPRINT_ROWS: u64 = 8_000_000;
 
 /// How the planner's edges between different slots move: between Durable Objects on Workers,
 /// or between threads of the native host (`docs/native-host.md` decision 5).
@@ -50,8 +62,6 @@ pub struct PhysicalPlannerConfig {
 pub enum CrossSlot {
     /// Workers RPC native WCS stream: the default.
     DoRpcWcs,
-    /// Workers HTTP `fetch` egress.
-    DoFetchWcs,
     /// The native host: the edge's buffers move between its tasks' threads.
     Thread,
 }
@@ -93,12 +103,13 @@ impl Default for PhysicalPlannerConfig {
             scans_memory: None,
             memory: None,
             cross_slot: CrossSlot::DoRpcWcs,
-            parquet: None,
+            sink: Sink::ROWS,
             partition_columns: Vec::new(),
             min_bytes_per_node: 1,
             // Each scan is one input stream on a reducer, so this is also the scan ceiling.
             max_nodes: wcol_exec::transport::ports::MAX_STREAM_INPUT_PORTS as u32,
             hash_aggregate: HashAggregateConfig::default(),
+            fingerprint_rows: FINGERPRINT_ROWS,
         }
     }
 }
@@ -195,7 +206,7 @@ impl PhysicalPlannerConfig {
 
     pub fn validate(&self) -> Result<(), PlaceError> {
         let hash = &self.hash_aggregate;
-        let row_group_rows = self.parquet.map(|format| format.row_group_rows);
+        let row_group_rows = (self.sink.format()).map(|format| format.row_group_rows);
         let zero = [
             (self.fetch_depth == 0, "fetch_depth"),
             (row_group_rows == Some(0), "parquet.row_group_rows"),
@@ -424,9 +435,9 @@ pub fn estimated_distinct_groups(
 
 pub(super) fn key_distinct_upper(column: u32, metadata: &ParquetMetadataCatalog) -> Option<u64> {
     let index = column as usize;
-    let physical = metadata.leaf_physical.get(index).copied();
+    let physical = metadata.leaf_physical.get(index).copied().flatten();
     let mut bound: Option<u64> = None;
-    if physical == Some(0) {
+    if physical == Some(PhysicalType::Boolean) {
         bound = Some(2);
     }
     if let Some(Some(ndv)) = metadata.leaf_distinct_upper.get(index) {

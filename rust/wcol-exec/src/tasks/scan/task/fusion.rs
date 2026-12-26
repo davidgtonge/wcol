@@ -46,13 +46,16 @@ pub(super) fn split_fusion(
             return Err(format!("filter column {column} is not in the catalog").into());
         }
         // No scanner kernel runs an OR: it stays on the batch, over every column it tests.
-        if let Predicate::Or(_) = predicate {
+        let column = match predicate {
+            Predicate::Or(_) => None,
+            test => test.column(),
+        };
+        let Some(catalog_id) = column else {
             needed.extend(predicate.columns());
             remaining.push(predicate.clone());
             continue;
-        }
+        };
         let mut spec = predicate.clone();
-        let catalog_id = spec.column();
         if row_ids.is_none() && row_id == Some(catalog_id) {
             if let Some(ids) = listed_ids(predicate) {
                 row_ids = Some(ids);
@@ -63,7 +66,7 @@ pub(super) fn split_fusion(
             remaining.push(predicate.clone());
             continue;
         };
-        spec.set_column(planned_idx as u32);
+        spec.map_columns(&|_| planned_idx as u32);
         specs.push(spec);
         spec_from_filter.push(i);
     }
@@ -76,10 +79,10 @@ pub(super) fn split_fusion(
     let mut residual_slots = vec![false; planned.len()];
     for &i in &plan.residual {
         remaining.push(program.filter[spec_from_filter[i]].clone());
-        residual_slots[specs[i].column() as usize] = true;
+        (specs[i].columns()).for_each(|column| residual_slots[column as usize] = true);
     }
     for spec in &plan.accepted {
-        fused_slots[spec.column() as usize] = true;
+        (spec.columns()).for_each(|column| fused_slots[column as usize] = true);
     }
     let mut roles = vec![wcol_parquet::ColumnRole::Materialize; planned.len()];
     for (i, &catalog_id) in planned.iter().enumerate() {

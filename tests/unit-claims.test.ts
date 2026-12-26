@@ -27,6 +27,14 @@ describe("scan work queues", () => {
     assert.equal(nextUnit(queues, a1, 0), null);
   });
 
+  it("fences a task of an attempt it holds no queues for, which another attempt may pass", () => {
+    const queues: WorkQueues = new Map();
+    const a1 = attemptKey("job", 1);
+    registerWork(queues, a1, tasks);
+    forgetWork(queues, a1);
+    assert.throws(() => nextUnit(queues, a1, 0), { errorClass: "retryable", message: `task 0 has no work queue in ${a1}` });
+  });
+
   it("takes from another queue when it is fuller, within the same group only", () => {
     const queues: WorkQueues = new Map();
     const a1 = attemptKey("job", 1);

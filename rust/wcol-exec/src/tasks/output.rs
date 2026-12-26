@@ -494,7 +494,7 @@ impl RowOutput {
             return None;
         };
         let mut bound = top_k.bound()?;
-        bound.set_column(column);
+        bound.map_columns(&|_| column);
         Some(bound)
     }
 

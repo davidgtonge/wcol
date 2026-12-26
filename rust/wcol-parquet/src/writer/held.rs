@@ -1,6 +1,7 @@
 //! A column's rows of the next row group, held until they are encoded.
 
 use compact_parquet_thrift::encode::ColumnValues;
+use wcol_data::catalog::PhysicalType;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{DictEntries, Entry, WcolColumn};
 
@@ -130,13 +131,13 @@ pub(super) enum Values {
 
 impl Values {
     /// None yet, of a physical type that [`ParquetEncode::open_typed`] allows.
-    pub(super) fn new(physical: i32) -> Self {
+    pub(super) fn new(physical: PhysicalType) -> Self {
         match physical {
-            0 => Self::Bool(Vec::new()),
-            1 => Self::I32(Vec::new()),
-            2 => Self::I64(Vec::new()),
-            4 => Self::F32(Vec::new()),
-            5 => Self::F64(Vec::new()),
+            PhysicalType::Boolean => Self::Bool(Vec::new()),
+            PhysicalType::Int32 => Self::I32(Vec::new()),
+            PhysicalType::Int64 => Self::I64(Vec::new()),
+            PhysicalType::Float => Self::F32(Vec::new()),
+            PhysicalType::Double => Self::F64(Vec::new()),
             _ => Self::Bytes {
                 ends: Vec::new(),
                 bytes: Vec::new(),
@@ -185,7 +186,9 @@ impl Values {
                     let Entry::Bytes(value) = value else {
                         return Err(mismatch(schema));
                     };
-                    if schema.physical == 7 && value.len() != schema.type_length as usize {
+                    if schema.physical == PhysicalType::FixedLenByteArray
+                        && value.len() != schema.type_length as usize
+                    {
                         return Err("value length does not match FIXED_LEN_BYTE_ARRAY".into());
                     }
                     if schema.field_id.is_some() && std::str::from_utf8(value).is_err() {
@@ -263,10 +266,12 @@ impl Values {
             Self::I64(values) => ColumnValues::I64(values),
             Self::F32(values) => ColumnValues::F32(values),
             Self::F64(values) => ColumnValues::F64(values),
-            Self::Bytes { .. } if schema.physical == 7 => ColumnValues::Fixed {
-                width: schema.type_length as u32,
-                values: slices,
-            },
+            Self::Bytes { .. } if schema.physical == PhysicalType::FixedLenByteArray => {
+                ColumnValues::Fixed {
+                    width: schema.type_length as u32,
+                    values: slices,
+                }
+            }
             Self::Bytes { .. } => ColumnValues::Bytes(slices),
         }
     }
@@ -287,7 +292,8 @@ impl Values {
 fn mismatch(schema: &ParquetSinkColumn) -> WcolError {
     format!(
         "column {} of physical type {} cannot hold its batch's values",
-        schema.name, schema.physical
+        schema.name,
+        schema.physical.name()
     )
     .into()
 }

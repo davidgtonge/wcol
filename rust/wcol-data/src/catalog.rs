@@ -126,12 +126,84 @@ impl core::fmt::Display for Logical {
     }
 }
 
-/// One catalog column. `physical` is the Parquet physical type tag.
+/// A column's Parquet physical type (`Type` in the Parquet Thrift schema): every type the
+/// format defines, read once where a footer or a wire is. A FIXED_LEN_BYTE_ARRAY's width is
+/// beside it, as the schema has it.
+///
+/// Each case is its Thrift code, in the code's four bytes: the structures that hold one keep
+/// the sizes they had with the code itself, and so their allocations' size classes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum PhysicalType {
+    Boolean = 0,
+    Int32 = 1,
+    Int64 = 2,
+    /// Which nothing in WCOL reads.
+    Int96 = 3,
+    Float = 4,
+    Double = 5,
+    ByteArray = 6,
+    FixedLenByteArray = 7,
+}
+
+impl PhysicalType {
+    /// The type of a Thrift code; `None` for a code the format does not define.
+    #[inline]
+    pub fn from_code(code: i32) -> Option<Self> {
+        Some(match code {
+            0 => Self::Boolean,
+            1 => Self::Int32,
+            2 => Self::Int64,
+            3 => Self::Int96,
+            4 => Self::Float,
+            5 => Self::Double,
+            6 => Self::ByteArray,
+            7 => Self::FixedLenByteArray,
+            _ => return None,
+        })
+    }
+
+    /// Its Thrift code, as footers and WCOL's wires carry it. The inverse of
+    /// [`Self::from_code`].
+    #[inline]
+    pub fn code(self) -> i32 {
+        self as i32
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Self::Float | Self::Double)
+    }
+
+    pub fn is_integer(self) -> bool {
+        matches!(self, Self::Int32 | Self::Int64)
+    }
+
+    /// Byte-string columns: text to SQL.
+    pub fn is_bytes(self) -> bool {
+        matches!(self, Self::ByteArray | Self::FixedLenByteArray)
+    }
+
+    /// Its name in the Parquet format.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Boolean => "BOOLEAN",
+            Self::Int32 => "INT32",
+            Self::Int64 => "INT64",
+            Self::Int96 => "INT96",
+            Self::Float => "FLOAT",
+            Self::Double => "DOUBLE",
+            Self::ByteArray => "BYTE_ARRAY",
+            Self::FixedLenByteArray => "FIXED_LEN_BYTE_ARRAY",
+        }
+    }
+}
+
+/// One catalog column.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogColumn {
     pub name: String,
     pub kind: ColumnKind,
-    pub physical: i32,
+    pub physical: PhysicalType,
     pub type_length: i32,
     pub logical: Logical,
     pub max_def: u8,
@@ -153,3 +225,19 @@ impl CatalogColumn {
 /// combiner's and the reducer's schema (`wcol-aggregate`'s `Schema`), and a
 /// `COUNT(DISTINCT)` adds its column as one more part.
 pub const MAX_GROUP_KEYS: usize = 31;
+
+#[cfg(test)]
+mod tests {
+    use super::PhysicalType;
+
+    #[test]
+    fn a_physical_type_is_read_from_exactly_the_codes_the_format_defines() {
+        for code in 0..=7 {
+            let physical = PhysicalType::from_code(code).expect("defined");
+            assert_eq!(physical.code(), code, "{}", physical.name());
+        }
+        for code in [-1, 8, i32::MAX] {
+            assert_eq!(PhysicalType::from_code(code), None);
+        }
+    }
+}

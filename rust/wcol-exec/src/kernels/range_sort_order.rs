@@ -11,7 +11,7 @@ use super::{compare_composite, split_owned_batch, RangePartitionPlan};
 use crate::kernels::sort::sort_rows;
 use crate::kernels::sort::RowSortKey;
 use crate::program::types::{KeyOrder, SortKey, SortTarget};
-use wcol_data::catalog::Logical;
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::WcolResult;
 use wcol_data::{OwnedWcolBatch, WcolColumn};
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
@@ -318,7 +318,7 @@ fn encode_shard(batch: &OwnedWcolBatch) -> Vec<u8> {
     let column = |name: &str| ParquetSinkColumn {
         name: name.to_string(),
         optional: true,
-        physical: 2,
+        physical: PhysicalType::Int64,
         type_length: 0,
         logical: Logical::None,
         field_id: None,

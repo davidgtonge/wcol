@@ -13,17 +13,17 @@ use wcol_aggregate::frame::Origin;
 use wcol_aggregate::pack::{Packing, CANONICAL, MAX_FIXED};
 use wcol_aggregate::schema::{put_key, read_key, Part};
 use wcol_aggregate::stream::MAX_FRAME;
-use wcol_data::catalog::ColumnKind;
+use wcol_data::catalog::{ColumnKind, PhysicalType};
 use wcol_data::{DictEntries, DictRef, DictionaryValues};
 
 use crate::tasks::reduce::frames::decode;
 use crate::tasks::scan::split_combine::{end_stream, group_rows, reduce};
 use crate::testutil::{self, groups_of, KeyPart};
 
-const INT32: i32 = 1;
-const INT64: i32 = 2;
-const DOUBLE: i32 = 5;
-const BYTE_ARRAY: i32 = 6;
+const INT32: PhysicalType = PhysicalType::Int32;
+const INT64: PhysicalType = PhysicalType::Int64;
+const DOUBLE: PhysicalType = PhysicalType::Double;
+const BYTE_ARRAY: PhysicalType = PhysicalType::ByteArray;
 const SLOT: usize = 32 << 10;
 
 fn catalog() -> Vec<CatalogColumn> {

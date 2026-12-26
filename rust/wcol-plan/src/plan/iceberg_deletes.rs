@@ -5,11 +5,11 @@ use crate::plan::refusal::{bad_input, refused};
 use std::collections::HashMap;
 
 use wcol_data::batch::WcolColumn;
+use wcol_data::catalog::PhysicalType;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_iceberg::Room;
 use wcol_parquet::footer::{metadata_range, Footer, FooterError};
 use wcol_parquet::footer_plan::{self, Plan};
-use wcol_parquet::physical_type::BYTE_ARRAY;
 use wcol_parquet::{bytes_for, footer_budgets, plan_footer, Action, Batch, Config, Event, Scanner};
 
 use crate::plan::iceberg_table::classed;
@@ -101,7 +101,7 @@ fn path_and_position(file: &Plan) -> WcolResult<[usize; 2]> {
         return Err(malformed("lacks a column of positions or of paths"));
     };
     match file.leaves[path].physical {
-        BYTE_ARRAY => Ok([path, position]),
+        PhysicalType::ByteArray => Ok([path, position]),
         _ => Err(malformed("has paths that are not text")),
     }
 }

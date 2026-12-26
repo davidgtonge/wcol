@@ -380,7 +380,7 @@ describe("inline JSON delivery", () => {
 });
 
 describe("a stall", () => {
-  const task = (id: number) => ({ id, slot: id, program: new Uint8Array(), requestCount: 0, fetchedBytes: 0 });
+  const task = (id: number) => ({ id, slot: id, kind: "scan" as const, program: new Uint8Array(), requestCount: 0, fetchedBytes: 0 });
   const plan: GraphPlan = {
     kind: "graph",
     tasks: [task(0), task(1)],

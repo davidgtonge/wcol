@@ -4,6 +4,7 @@
 use crate::plan::refusal::bad_input;
 use compact_parquet_thrift::encode::{ChunkStats, ValueRange};
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::catalog::PhysicalType;
 use wcol_data::catalog::{ColumnKind, Logical};
 use wcol_data::error::WcolResult;
 use wcol_exec::tasks::page_copy::program::{
@@ -11,7 +12,6 @@ use wcol_exec::tasks::page_copy::program::{
 };
 use wcol_parquet::codec::Codec;
 use wcol_parquet::footer_plan::{Leaf, Plan};
-use wcol_parquet::physical_type::{INT32, INT64};
 
 /// [`concat_program`], encoded.
 pub fn concat_program_from_footers(footers: &[Plan]) -> WcolResult<Vec<u8>> {
@@ -51,17 +51,17 @@ pub fn chunk_stats(footers: &[Plan]) -> impl Iterator<Item = ChunkStats> + '_ {
 }
 
 /// The range of a column of integers, or of booleans (0), stored as `physical`.
-fn value_range(physical: i32, min: i64, max: i64) -> Option<ValueRange> {
+fn value_range(physical: PhysicalType, min: i64, max: i64) -> Option<ValueRange> {
     Some(match physical {
-        0 => ValueRange::Bool {
+        PhysicalType::Boolean => ValueRange::Bool {
             min: min != 0,
             max: max != 0,
         },
-        INT32 => ValueRange::I32 {
+        PhysicalType::Int32 => ValueRange::I32 {
             min: min.try_into().ok()?,
             max: max.try_into().ok()?,
         },
-        INT64 => ValueRange::I64 { min, max },
+        PhysicalType::Int64 => ValueRange::I64 { min, max },
         _ => return None,
     })
 }

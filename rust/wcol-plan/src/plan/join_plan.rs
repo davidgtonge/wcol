@@ -8,7 +8,7 @@ use crate::plan::execution_graph::{build_join_graph, ExecutionPlan};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
     join_shape, join_task_count, row_id_column, ParquetMetadataCatalog, PhysicalPlannerConfig,
-    ScanPlan, WcolPhysicalPlan, MAX_SIDE_SCANS,
+    ScanPlan, Sink, WcolPhysicalPlan, MAX_SIDE_SCANS,
 };
 use crate::plan::query_dispatch::{
     computed_catalog_column, leaf_columns, lower_rows, node_programs, row_id_catalog_column,
@@ -58,8 +58,8 @@ pub(crate) fn plan_join<'s>(
     let (kind, sides) = (join.kind, join.sides);
     let read = [sources.table(sides[0].0 .0)?, sources.table(sides[1].0 .0)?];
     let tables = [
-        Table::new(sides[0].0 .0, read[0].files())?,
-        Table::new(sides[1].0 .0, read[1].files())?,
+        read[0].planned(sides[0].0 .0)?,
+        read[1].planned(sides[1].0 .0)?,
     ];
     let leaves = [tables[0].files.leaves()?, tables[1].files.leaves()?];
     let columns: Vec<Column<'_>> = (sides.iter().zip(read).zip(leaves))
@@ -229,7 +229,7 @@ impl PlannedJoin<'_> {
         let config = PhysicalPlannerConfig {
             max_nodes: config.max_nodes.min(MAX_SIDE_SCANS),
             scans_memory: config.scans_memory.map(|memory| memory / 2),
-            parquet: None,
+            sink: Sink::ROWS,
             partition_columns: Vec::new(),
             ..config.clone()
         };
@@ -242,8 +242,7 @@ impl PlannedJoin<'_> {
                     .plan
                     .project()
                     .ok_or("a join side's scan sends its columns")?;
-                let start = self.read[at].places().start;
-                sent_by_key(program, sent, &side.hashed, tasks, start, at)?;
+                sent_by_key(program, sent, &side.hashed, tasks, at as u16)?;
             }
             Ok(programs)
         };
@@ -306,7 +305,7 @@ fn joined_metadata(tables: &[Table<'_>; 2], widths: [u32; 2]) -> ParquetMetadata
     let mut out = ParquetMetadataCatalog::default();
     for (table, width) in tables.iter().zip(widths) {
         let from = &table.metadata;
-        append(&mut out.leaf_physical, &from.leaf_physical, width, -1);
+        append(&mut out.leaf_physical, &from.leaf_physical, width, None);
         append(
             &mut out.leaf_distinct_upper,
             &from.leaf_distinct_upper,
@@ -358,15 +357,13 @@ fn producer(
 }
 
 /// `scan`, side `side`'s, sending `sent`, its key first, to `tasks` join tasks by the key's
-/// hash, reading its objects where they stand among the job's, from `start`. Its units are
-/// claimed apart from the other side's, which may read the same objects.
+/// hash. Its units are claimed apart from the other side's, which may read the same objects.
 fn sent_by_key(
     scan: &mut NodeProgram,
     sent: &[u32],
     keys: &[u32],
     tasks: u32,
-    start: usize,
-    side: usize,
+    side: u16,
 ) -> WcolResult<()> {
     let ScanOutput::Rows(rows) = &mut scan.program.output else {
         return Err("a join side's scan sends rows".into());
@@ -379,9 +376,8 @@ fn sent_by_key(
             partitions: tasks,
         },
     };
-    scan.program.source.shift(start)?;
     if let Some(work) = &mut scan.work {
-        work.group = ((side as u32) << 16) | (work.group + start as u32);
+        work.group.set = side;
     }
     Ok(())
 }

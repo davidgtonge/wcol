@@ -1,50 +1,43 @@
-//! A task's bytes into an output port's slot.
+//! A task's bytes into one of a pool's output ports.
 
 use wcol_data::error::{WcolError, WcolResult};
 
 use crate::tasks::scan::task::Written;
-use crate::transport::ports::{OutPort, Ports};
+use crate::transport::ports::{OutPort, Ports, Wrote};
 
-/// What writing a port did: moved bytes on, or found no room for them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Wrote {
-    Moved,
-    Blocked,
-}
-
-/// Write what the task's `write` puts in `port`'s slot: frames packed while they fit, and
-/// a frame that may not fit what is left in the next slot, as the reducer's are.
+/// Write what the task's `write` puts in `port`'s slot: whether it moved bytes on, or found
+/// no room for them yet.
 pub(super) fn write_port(
     outputs: &mut [OutPort],
     touched: &mut Ports,
     port: u32,
     write: impl FnOnce(&mut [u8]) -> WcolResult<Written>,
-) -> WcolResult<Wrote> {
+) -> WcolResult<bool> {
     let Some(out) = outputs.get_mut(port as usize) else {
         return Err(WcolError::from(format!(
             "the task writes port {port}, which the pool lacks"
         )));
     };
     *touched |= 1 << port;
-    let written = out.len;
-    let Some(room) = out.room().filter(|room| !room.is_empty()) else {
-        return Ok(Wrote::Blocked);
-    };
-    match write(room)? {
-        Written::Bytes(0) if written > 0 => {
-            out.full = true;
-            Ok(Wrote::Blocked)
-        }
-        Written::Bytes(0) => Err(WcolError::from("the task wrote nothing to an empty slot")),
-        Written::Bytes(n) => {
-            out.len += n;
-            Ok(Wrote::Moved)
-        }
-        // The slot keeps the frame open in it, after what it holds, so it is not published
-        // until the frame closes.
-        Written::Held => {
-            *touched &= !(1 << port);
-            Ok(Wrote::Moved)
-        }
+    let mut held = false;
+    let wrote = out.write(|room| {
+        write(room).map(|written| match written {
+            Written::Bytes(0) => None,
+            Written::Bytes(n) => Some(n),
+            Written::Held => {
+                held = true;
+                Some(0)
+            }
+        })
+    })?;
+    // A slot that keeps a frame open in it, after what it holds, is not published until the
+    // frame closes.
+    if held {
+        *touched &= !(1 << port);
+    }
+    match wrote {
+        Wrote::Moved => Ok(true),
+        Wrote::Blocked => Ok(false),
+        Wrote::TooLarge => Err(WcolError::from("the task wrote nothing to an empty slot")),
     }
 }

@@ -5,6 +5,7 @@
  */
 import { DEFAULT_LIMITS } from "../../../src/runtime/coordinator/run-graph.ts";
 import { type GraphJobEnv, JSON_MAX_BYTES, STALL_MS } from "./record.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 
 export type JobSettings = {
   /** RPCs and streams an attempt opens at once (`WCOL_DISPATCH_CONCURRENCY`). */
@@ -40,7 +41,7 @@ export function wholeSetting<Name extends string>(
   if (!raw) return fallback;
   const value = Number(raw);
   if (!Number.isSafeInteger(value) || value < least) {
-    throw new Error(`${name} must be a whole number of at least ${least}, not ${JSON.stringify(env[name])}`);
+    throw new WcolError("bug", `${name} must be a whole number of at least ${least}, not ${JSON.stringify(env[name])}`);
   }
   return value;
 }

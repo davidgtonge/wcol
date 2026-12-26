@@ -220,7 +220,7 @@ impl Scanner {
                         }
                         _ => wcol_data::catalog::ColumnKind::Number,
                     },
-                    physical: physical_tag(physical),
+                    physical: physical.into(),
                 }
             })
             .collect();
@@ -743,17 +743,5 @@ fn taken<'a>(
     move |i| match i < n {
         true => columns[i].at(),
         false => footer.chunk(row_groups[i / n], config.columns[i % n]).start,
-    }
-}
-
-fn physical_tag(physical: Physical) -> i32 {
-    match physical {
-        Physical::Boolean => 0,
-        Physical::Int32 => 1,
-        Physical::Int64 => 2,
-        Physical::Float => 4,
-        Physical::Double => 5,
-        Physical::ByteArray => 6,
-        Physical::FixedLenByteArray(_) => 7,
     }
 }

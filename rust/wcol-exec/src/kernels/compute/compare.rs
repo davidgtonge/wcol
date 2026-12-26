@@ -11,7 +11,7 @@ use wcol_predicate::CmpOp;
 use super::case::kept_rows;
 use super::{is_text, read_column};
 
-pub struct TextCompare {
+pub(crate) struct TextCompare {
     op: CmpOp,
     left: u32,
     right: u32,
@@ -21,7 +21,7 @@ pub struct TextCompare {
 }
 
 impl TextCompare {
-    pub fn new(op: CmpOp, left: u32, right: u32, batch_rows: usize) -> Self {
+    pub(crate) fn new(op: CmpOp, left: u32, right: u32, batch_rows: usize) -> Self {
         Self {
             op,
             left,
@@ -33,7 +33,7 @@ impl TextCompare {
 
     /// Compute column `id` for `batch`'s rows that `selected` keeps (all without), and their
     /// presence into `nulls`: NULL where either text is, or the row is not selected.
-    pub fn compute(
+    pub(crate) fn compute(
         &mut self,
         id: u32,
         batch: &WcolBatch<'_>,
@@ -59,7 +59,7 @@ impl TextCompare {
     }
 
     /// The last batch's `rows` rows, as column `id` whose presence is `nulls`.
-    pub fn view<'a>(&'a self, id: u32, rows: usize, nulls: &'a [u8]) -> WcolColumn<'a> {
+    pub(crate) fn view<'a>(&'a self, id: u32, rows: usize, nulls: &'a [u8]) -> WcolColumn<'a> {
         WcolColumn::I64 {
             column: id,
             values: IntValues::I64(&self.values[..rows]),

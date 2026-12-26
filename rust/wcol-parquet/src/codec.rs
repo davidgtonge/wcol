@@ -532,6 +532,7 @@ const PIECE: usize = 16;
 
 /// 32 bytes at `to` in `out`: the first of `input` for a literal, else those at `from` in
 /// `out`, read whole before they are written.
+#[expect(clippy::unwrap_used, reason = "a slice of 32 bytes is an array of 32")]
 #[inline(always)]
 fn piece(out: &mut [u8], to: usize, literal: bool, input: &[u8], from: usize) {
     let input: &[u8; 32] = input[..32].try_into().unwrap();

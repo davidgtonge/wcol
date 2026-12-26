@@ -12,9 +12,9 @@ use wcol_exec::tasks::page_copy::{program::CopiedChunk, CopiedFooter};
 use wcol_parquet::{footer_plan::Chunk, Plan};
 use wcol_plan::plan::{chunk_stats, concat_program};
 
-use crate::file_at::{read_exact_at, storage_failed, write_all_at};
 use crate::native_job::{footer, footer_counts, FooterCounts};
-use crate::run_native::Executor;
+use wcol_host::file_at::{read_exact_at, storage_failed, write_all_at};
+use wcol_host::run_native::Executor;
 
 /// Where a file's pages start: after its magic, `PAR1`.
 const PAGES_START: u64 = 4;
@@ -162,7 +162,7 @@ fn pieces(run: Run) -> impl Iterator<Item = Run> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run_native::Order;
+    use wcol_host::run_native::Order;
 
     #[test]
     fn a_join_past_its_budget_is_refused() {

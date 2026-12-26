@@ -18,11 +18,11 @@ use crate::plan::physical_plan::{
 use crate::plan::refusal::refused;
 use crate::plan::result::{
     export_steps, finalize_steps, result_columns, row_file, row_frames, row_steps,
-    window_task_steps,
+    window_root_steps, window_task_steps,
 };
 use crate::plan::sql_parser::{
     arrange, break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Names,
-    NumberKind, OutputItem, PlanError, Query, SelectItem, TableShape, Written,
+    NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem, TableShape, Written,
 };
 use crate::plan::table_files::TableFiles;
 use wcol_aggregate::agg::AggError;
@@ -331,9 +331,7 @@ pub(crate) fn leaf_columns<'a>(leaves: &'a [Leaf], numbers: &[NumberKind]) -> Ve
             } else {
                 ColumnKind::Number
             },
-            integer: PhysicalType::is_integer(leaf.physical),
-            narrow: leaf.physical == PhysicalType::Int32,
-            float: PhysicalType::is_float(leaf.physical).then(|| number(at)),
+            numbers: Numbers::of(leaf.physical, number(at)),
             print: print(leaf.logical),
             side: None,
         })
@@ -433,7 +431,8 @@ pub(crate) fn shape_graph(
             let window = window_task_steps(windows, sort, *limit, project.as_deref());
             let project = root_project(*sink, project, columns);
             let file = row_file(*sink, catalog(&programs), windows, columns)?;
-            let root = row_steps(&[], sort, *limit, project.as_deref(), file);
+            let project = project.as_deref();
+            let root = window_root_steps(windows, catalog(&programs), sort, *limit, project, file)?;
             let root = fetched(*sink, root);
             let tasks = (partitioning.partitions, *writers);
             build_hash_window_graph(programs, config, window, root, tasks)
@@ -443,19 +442,12 @@ pub(crate) fn shape_graph(
             build_aggregate_graph(programs, merge, config, steps)
         }
         Shape::Hash {
-            partitioning,
+            keys,
+            partitions,
             merge,
         } => {
             let steps = merge_steps(merge, columns, catalog(&programs))?;
-            let keys = partitioning.partial_keys(&merge.aggregate.group_by);
-            build_hash_graph(
-                programs,
-                keys,
-                partitioning.partitions,
-                merge,
-                config,
-                steps,
-            )
+            build_hash_graph(programs, *keys, *partitions, merge, config, steps)
         }
     }
 }

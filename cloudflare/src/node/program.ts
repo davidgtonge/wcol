@@ -297,6 +297,7 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
       },
       readAt: (source, offset, length) => readSource(source, Number(offset), length),
       onFailure: options.onFailure,
+      signal: options.signal,
       onProgress: (info) => {
         progress.publish({
           pollIterations: info.pollIterations,
@@ -321,8 +322,7 @@ export async function runProgram(options: RunProgramOptions): Promise<void> {
           done();
         },
         closePort,
-        spillR2Bucket: env.OUTPUT ?? undefined,
-        spillKeyPrefix: `_jobs/${params.jobId}/a${params.executionAttempt}/t${params.taskId}/`,
+        spill: env.OUTPUT ? { bucket: env.OUTPUT, keyPrefix: `_jobs/${params.jobId}/a${params.executionAttempt}/t${params.taskId}/` } : undefined,
         yield: heartbeat,
       },
     });

@@ -242,21 +242,19 @@ fn decode_byte_entries(payload: &[u8], count: usize) -> WcolResult<DictEntries> 
     }
     let mut ends = Vec::with_capacity(count);
     let mut bytes = Vec::new();
-    let mut at = 0usize;
+    let mut rest = payload;
     for _ in 0..count {
-        if payload.len() - at < 4 {
+        let entry = rest
+            .split_first_chunk()
+            .and_then(|(len, after)| after.split_at_checked(u32::from_le_bytes(*len) as usize));
+        let Some((entry, after)) = entry else {
             return Err(WcolError::from("truncated dictionary string"));
-        }
-        let len = u32::from_le_bytes(payload[at..at + 4].try_into().unwrap()) as usize;
-        at += 4;
-        if payload.len() - at < len {
-            return Err(WcolError::from("truncated dictionary string"));
-        }
-        bytes.extend_from_slice(&payload[at..at + len]);
-        at += len;
+        };
+        bytes.extend_from_slice(entry);
+        rest = after;
         ends.push(u32::try_from(bytes.len()).map_err(|_| "dictionary too large")?);
     }
-    if at != payload.len() {
+    if !rest.is_empty() {
         return Err(WcolError::from("dictionary payload has trailing bytes"));
     }
     Ok(DictEntries::Bytes {

@@ -78,7 +78,7 @@ describe("spill merge correctness", { concurrency: 1 }, () => {
     const ref = await runLocalGraph(noSpill.graph, readAt, { taskPipeBytes: 1024 * 1024 });
     const spilled = await runLocalGraph(withSpill.graph, readAt, {
       taskPipeBytes: 1024 * 1024,
-      spill: () => ({ bucket: spillR2 }),
+      spill: (task) => ({ bucket: spillR2, keyPrefix: `t${task.taskId}/` }),
     });
 
     assert.ok(spillR2.puts >= 2, `expected multiple spill runs, puts=${spillR2.puts}`);

@@ -201,17 +201,17 @@ pub fn reset_peak() {
 }
 
 /// What the calling thread has allocated less what it has freed, since it started.
-pub fn thread_bytes() -> isize {
+pub(crate) fn thread_bytes() -> isize {
     tracking::thread_bytes()
 }
 
 /// Start the calling thread's peak at what it holds now ([`thread_bytes`]), and return that.
-pub fn thread_mark() -> isize {
+pub(crate) fn thread_mark() -> isize {
     tracking::thread_mark()
 }
 
 /// The most the calling thread held since its last [`thread_mark`].
-pub fn thread_peak() -> isize {
+pub(crate) fn thread_peak() -> isize {
     tracking::thread_peak()
 }
 
@@ -335,8 +335,8 @@ pub fn init_thread() {
 }
 
 /// The smallest budget at which the native binaries keep huge pages.
-#[cfg(feature = "native")]
-pub const HUGE_PAGES_FROM: u64 = 4 << 30;
+#[cfg(all(feature = "native", target_os = "linux"))]
+const HUGE_PAGES_FROM: u64 = 4 << 30;
 
 /// Pages a machine's faults may scan for each huge page they make, past which it is taken to
 /// stop for nothing: 512 MiB of small pages for 2 MiB. CI's runners and the bench box are each

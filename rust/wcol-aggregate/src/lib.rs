@@ -262,7 +262,7 @@ fn oom<E>(_: E) -> Error {
 /// Everything a reducer holds between steps.
 pub struct Reducer {
     common: Common,
-    /// Assigned by [`machine::advance`] alone, but for the error a step fails with.
+    /// Assigned by `machine::advance` alone, but for the error a step fails with.
     phase: Phase,
     /// The operation the phase waits for, or the next one's, which no host has seen.
     op: Op,

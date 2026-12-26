@@ -2,7 +2,7 @@ mod events;
 
 use super::*;
 use crate::agg::Agg;
-use crate::grow::{give_back, growth, most, next_size, old_buffer, refused};
+use crate::grow::{give_back, most, next_size, old_buffer, refused};
 use crate::stream::MAX_FRAME;
 use crate::table::TableSize;
 use crate::testutil::spec;
@@ -125,7 +125,7 @@ fn a_key_arena_that_cannot_double_grows_to_the_largest_it_can() {
     };
     let r = Reducer::new(config).unwrap().common;
     assert_eq!(r.resident.table.capacity(Part::Keys), key_bytes);
-    let grown = growth(&r, Source::Streams, Part::Keys).unwrap();
+    let grown = grow::growth(&r, Source::Streams, Part::Keys).unwrap();
     let Some(Grown::Table { part, to }) = grown.map(|growth| growth.of) else {
         panic!("not the table's growth");
     };

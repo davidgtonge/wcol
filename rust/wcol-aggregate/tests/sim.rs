@@ -4139,6 +4139,37 @@ fn every_group_of_pairs_is_output_once_however_its_pairs_split() {
     }
 }
 
+/// A heavy group's pairs are spilled once more than they would be alone, whatever is beside them:
+/// a rebuild's first split parts the heaviest group's by their own hash, rather than write them
+/// again at every split until no other group is left with them.
+#[test]
+fn a_heavy_groups_pairs_are_not_spilled_again_with_the_groups_beside_it() {
+    let shape = Distinct::Exact(Pairs::Numeric);
+    let heavy = pairs_of(0, 0..8_000);
+    let light: Vec<_> = (1..20_001).map(|a| (a, Some(1))).collect();
+    // Frames that each hold a part of every group there is, as scans send them.
+    let spilled = |pairs: &[&[Pair]]| {
+        let part = |i| -> Vec<_> {
+            let some =
+                |pairs: &&[Pair]| pairs[i..].iter().copied().step_by(100).collect::<Vec<_>>();
+            pairs.iter().flat_map(some).collect()
+        };
+        let partials = (0..100).map(|i| shape.partial(&part(i))).collect();
+        let (bytes, payloads) = stream_hashed(&shape.schema(), partials, canonical_hash);
+        let c = config(shape.schema(), 1, 64, 64);
+        let (out, stats) = run(c, vec![bytes], 1, 2_000, NEVER).unwrap();
+        let (got, _) = shape.output(&out);
+        assert_same(&got, &shape.expect(&payloads).0, &format!("{stats:?}"));
+        stats.spilled_groups
+    };
+    let (alone, beside) = (spilled(&[&heavy]), spilled(&[&light]));
+    let together = spilled(&[&heavy, &light]);
+    assert!(
+        together <= alone + beside + heavy.len() as u64,
+        "{together} spilled, {alone} and {beside} apart"
+    );
+}
+
 /// Thousands of spills through a table of two groups, the host granting a few blocks and
 /// refusing the rest: what the reducer knows of its spills is a descriptor a partition, so every
 /// step holds within its floor and what was granted however many it spills ([`host_run`]'s
@@ -4434,8 +4465,10 @@ fn any_one_growth_refused_changes_no_group() {
         (c.block_memory, c.limit) = (blocks * c.io_bytes, limit.clone());
         let run = |nth: usize| {
             let (c, inputs) = (c.clone(), vec![stream.clone()]);
+            // Another seed a run: other stale answers, and other cuts of the input.
+            let seed = nth as u64;
             let (store, grants) = ((NEVER, INTACT, AS_ASKED), Grants::AllBut(nth));
-            let ran = on_host_thread(move || host_run(c, inputs, 1, 2_000, store, grants));
+            let ran = on_host_thread(move || host_run(c, inputs, seed, 2_000, store, grants));
             let (out, stats) = ran.unwrap();
             let case = format!("case {i}, growth {nth} refused: {stats:?}");
             assert_same(&read_output(&schema, &out).0, &expect, &case);

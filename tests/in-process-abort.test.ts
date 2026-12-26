@@ -22,11 +22,17 @@ test("a scan waiting to open is stopped with its attempt, and takes no instance"
     nextUnit: () => null,
   });
   const task: RunnableTask = { taskId: 3, slot: 1, kind: "scan", program: new Uint8Array() };
-  // The runner's opening limit is full: the scan's turn never comes.
-  const scanning = remote.runScan(task, 0, { kind: "sink" }, () => new Promise<never>(() => undefined));
+  // The runner's opening limit is full: the scan's turn comes only after its attempt has stopped.
+  const turn = deferred();
+  const scanning = remote.runScan(task, 0, { kind: "sink" }, async (work) => {
+    await turn.promise;
+    return work();
+  });
   const stopped = new Error("the attempt was stopped");
   await remote.abortTask?.(task, stopped);
   assert.equal(await failureWithin(scanning, 500), stopped);
+  turn.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
   assert.equal(instances, 0);
 });
 

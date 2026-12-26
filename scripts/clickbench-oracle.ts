@@ -47,10 +47,12 @@ export function oracleFor(sql: string): Oracle {
   const estimates = selectList(sql).flatMap((item, index) => (/\bapprox_count_distinct\s*\(/i.test(item) ? [index] : []));
   const ordered = /\border\s+by\b/i.test(sql);
   let oracle = duckSql(sql).replace(/\bapprox_count_distinct\s*\(\s*([^)]+?)\s*\)/gi, "count(DISTINCT $1)");
-  if (ordered && /\blimit\b/i.test(oracle)) oracle = withTieBreak(oracle);
+  // ORDER BY ALL has every output column as its keys, so it needs no more of them.
+  const byAll = /\border\s+by\s+all\b[^()]*$/i.test(sql);
+  if (ordered && !byAll && /\blimit\b/i.test(oracle)) oracle = withTieBreak(oracle);
   // An order by estimates is not one DuckDB's exact counts must share, and rows tied on a
   // key that is not an output column may come in any order, so neither is checked in place.
-  const checkOrder = ordered && estimates.length === 0 && orderKeysSelected(sql);
+  const checkOrder = ordered && estimates.length === 0 && (byAll || orderKeysSelected(sql));
   return { kind: "answer", sql: oracle, ordered: checkOrder, estimates };
 }
 

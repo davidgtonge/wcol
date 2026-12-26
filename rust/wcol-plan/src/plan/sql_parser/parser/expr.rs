@@ -77,6 +77,10 @@ impl<'a> Parser<'a> {
                 self.bump()?;
                 Ok(Expr::Star)
             }
+            TokKind::Ident if self.is_keyword("all") => Err(ParseError::unsupported(
+                "ALL is a keyword here: a column of that name is written \"all\"",
+                self.cur.start,
+            )),
             TokKind::Ident
                 if (quantile_named(self.cur.lex).is_some()
                     || Spread::named(self.cur.lex).is_some())

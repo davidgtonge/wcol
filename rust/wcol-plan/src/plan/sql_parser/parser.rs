@@ -1,7 +1,7 @@
 //! Recursive-descent parser from tokens to the syntax tree.
 
+mod by_all;
 mod expr;
-mod group_all;
 mod predicate;
 mod query;
 
@@ -225,9 +225,13 @@ impl<'a> Parser<'a> {
         self.lx.s[self.cur.start..].starts_with('"')
     }
 
+    fn is_keyword(&self, word: &str) -> bool {
+        self.cur_is(word) && !self.is_quoted()
+    }
+
     /// Whether the token is the keyword `word`, which is then consumed.
     fn eat_keyword(&mut self, word: &str) -> PResult<bool> {
-        Ok(!self.is_quoted() && self.eat_ident_word(word)?)
+        Ok(self.is_keyword(word) && self.eat_ident_word(word)?)
     }
 
     /// Whether the token is `word`, an identifier in any case, which is then consumed.

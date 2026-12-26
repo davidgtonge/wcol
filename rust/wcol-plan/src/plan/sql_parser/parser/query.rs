@@ -16,7 +16,15 @@ impl<'a> Parser<'a> {
         if self.cur.kind == TokKind::KwOrder {
             self.bump()?;
             self.expect(TokKind::KwBy)?;
-            query.order_by = self.parse_order_list()?;
+            let at = self.cur.start;
+            query.order_by = match self.eat_keyword("all")? {
+                true => {
+                    let (desc, nulls_first) = self.parse_direction()?;
+                    by_all::order(&query, desc, nulls_first)
+                        .map_err(|msg| ParseError::unsupported(msg, at))?
+                }
+                false => self.parse_order_list()?,
+            };
         }
         // `LIMIT n OFFSET m` or `OFFSET m LIMIT n`, each at most once, or in the standard's words
         // `OFFSET m ROWS FETCH FIRST n ROWS ONLY`.
@@ -133,6 +141,9 @@ impl<'a> Parser<'a> {
     fn parse_select_core(&mut self) -> PResult<Written<'a>> {
         self.expect(TokKind::KwSelect)?;
         let distinct = self.eat(TokKind::KwDistinct)?;
+        if !distinct {
+            self.eat_keyword("all")?;
+        }
         let select = self.parse_select_list()?;
         let (source, alias) = match self.eat(TokKind::KwFrom)? {
             true => self.parse_from()?,
@@ -149,7 +160,6 @@ impl<'a> Parser<'a> {
         if self.cur.kind == TokKind::KwGroup {
             self.bump()?;
             self.expect(TokKind::KwBy)?;
-            // `ALL` is a keyword here: a column of that name is written `"all"`.
             let at = self.cur.start;
             if self.eat_keyword("all")? {
                 grouped_all = Some(at);
@@ -169,7 +179,7 @@ impl<'a> Parser<'a> {
         };
         let mut distinct = distinct;
         if let Some(at) = grouped_all {
-            let all = group_all::keys(&select).map_err(|msg| ParseError::unsupported(msg, at))?;
+            let all = by_all::keys(&select).map_err(|msg| ParseError::unsupported(msg, at))?;
             // Groups are distinct rows already, and so is an aggregate's one.
             distinct &= !all.grouped;
             group_by = all.keys;
@@ -515,23 +525,7 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         loop {
             let expr = self.parse_expr_bp(0)?;
-            let desc = if self.cur.kind == TokKind::KwDesc {
-                self.bump()?;
-                true
-            } else if self.cur.kind == TokKind::KwAsc {
-                self.bump()?;
-                false
-            } else {
-                false
-            };
-            let nulls_first = match self.eat_ident_word("NULLS")? {
-                true if self.eat_ident_word("FIRST")? => true,
-                true => {
-                    self.expect_ident_word("LAST")?;
-                    false
-                }
-                false => false,
-            };
+            let (desc, nulls_first) = self.parse_direction()?;
             items.push(OrderItem {
                 expr,
                 desc,
@@ -542,6 +536,23 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(items)
+    }
+
+    /// `[ASC | DESC] [NULLS FIRST | NULLS LAST]`: whether it is DESC, and whether NULLs are first.
+    fn parse_direction(&mut self) -> PResult<(bool, bool)> {
+        let desc = self.eat(TokKind::KwDesc)?;
+        if !desc {
+            self.eat(TokKind::KwAsc)?;
+        }
+        let nulls_first = match self.eat_ident_word("NULLS")? {
+            true if self.eat_ident_word("FIRST")? => true,
+            true => {
+                self.expect_ident_word("LAST")?;
+                false
+            }
+            false => false,
+        };
+        Ok((desc, nulls_first))
     }
 }
 

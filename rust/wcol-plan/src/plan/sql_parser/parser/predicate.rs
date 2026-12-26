@@ -146,10 +146,10 @@ impl<'a> Parser<'a> {
             return Ok(matched(name, args, neg));
         }
         if neg {
-            return Err(ParseError {
-                msg: "expected LIKE, ILIKE, GLOB, SIMILAR TO, IN or BETWEEN after NOT",
-                at: self.cur.start,
-            });
+            return Err(ParseError::unsupported(
+                "expected LIKE, ILIKE, GLOB, SIMILAR TO, IN or BETWEEN after NOT",
+                self.cur.start,
+            ));
         }
 
         // Comparisons
@@ -163,10 +163,10 @@ impl<'a> Parser<'a> {
             // A value no operator follows is a predicate of its own: `regexp_matches(URL, 'x')`.
             _ if stands_alone(&left) => return Ok(left),
             _ => {
-                return Err(ParseError {
-                    msg: "expected comparison operator",
-                    at: self.cur.start,
-                })
+                return Err(ParseError::unsupported(
+                    "expected comparison operator",
+                    self.cur.start,
+                ))
             }
         };
         self.bump()?;

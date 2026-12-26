@@ -26,15 +26,16 @@ const LAYERS: Readonly<Record<string, readonly string[]>> = {
   "wcol-parquet": ["wcol-data", "wcol-predicate"],
   "wcol-exec": ["wcol-aggregate", "wcol-data", "wcol-parquet", "wcol-predicate"],
   "wcol-plan": ["wcol-aggregate", "wcol-data", "wcol-exec", "wcol-iceberg", "wcol-parquet", "wcol-predicate"],
-  "wcol": ["wcol-data", "wcol-exec", "wcol-parquet", "wcol-plan", "wcol-remote"],
+  "wcol-host": ["wcol-data", "wcol-exec", "wcol-plan"],
+  "wcol": ["wcol-data", "wcol-exec", "wcol-host", "wcol-parquet", "wcol-plan", "wcol-remote"],
   "wcol-athena": ["wcol-data", "wcol-http", "wcol-plan", "wcol-remote"],
   "wcol-lake": ["wcol-cache", "wcol-data", "wcol-plan", "wcol-remote"],
   "wcol-node-wasm": ["wcol-exec"],
   "wcol-coordinator-wasm": ["wcol-exec", "wcol-plan"],
-  "wcol-nodejs": ["wcol", "wcol-data", "wcol-exec", "wcol-plan"],
-  "wcol-python": ["wcol", "wcol-data"],
-  "wcol-reducer-server": ["wcol", "wcol-data", "wcol-exec", "wcol-http"],
-  "wcol-server": ["wcol", "wcol-athena", "wcol-cache", "wcol-data", "wcol-exec", "wcol-http", "wcol-lake", "wcol-parquet", "wcol-plan", "wcol-remote"],
+  "wcol-nodejs": ["wcol", "wcol-data", "wcol-exec", "wcol-host", "wcol-plan"],
+  "wcol-python": ["wcol", "wcol-data", "wcol-host"],
+  "wcol-reducer-server": ["wcol-data", "wcol-exec", "wcol-host", "wcol-http"],
+  "wcol-server": ["wcol", "wcol-athena", "wcol-cache", "wcol-data", "wcol-exec", "wcol-host", "wcol-http", "wcol-lake", "wcol-parquet", "wcol-plan", "wcol-remote"],
 };
 
 /**
@@ -100,6 +101,21 @@ describe("architecture (docs/crate-layout.md)", () => {
       for (const file of own) {
         const code = fs.readFileSync(path.join(src, file), "utf8").replace(/\/\/.*/g, "").split(/#\[cfg\(test\)\]\s+mod \w+ \{/)[0] ?? "";
         assert.equal(upward.exec(code)?.[0], undefined, `${file} uses a module above its own`);
+      }
+    }
+  });
+
+  // Cargo gives `wcol-host` the whole planner, SQL included. It may name the graph it runs and
+  // the one constant it sizes a row scan by, and nothing else (`rust/wcol-host/AGENTS.md`).
+  it("has wcol-host use of the planner only the graph's types", () => {
+    const src = path.join(rust, "wcol-host/src");
+    const files = fs.readdirSync(src, { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".rs"));
+    assert.ok(files.length > 0, "wcol-host has no source");
+    const allowed = /^wcol_plan::plan::(?:execution_graph::\w*|physical_plan::ROW_SCAN_EIGHTHS)$/;
+    for (const file of files) {
+      const code = fs.readFileSync(path.join(src, file), "utf8").replace(/\/\/.*/g, "");
+      for (const [used] of code.matchAll(/\bwcol_plan::[\w:]+/g)) {
+        assert.match(used, allowed, `${file} uses ${used}`);
       }
     }
   });

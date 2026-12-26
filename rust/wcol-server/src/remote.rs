@@ -6,12 +6,12 @@ use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use wcol::file_at::{read_exact_at, write_all_at};
 use wcol::query::RemoteVersion;
 use wcol::remote::Stores;
-use wcol::run_native::RangeRead;
 use wcol_cache::Blocks;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_host::file_at::{read_exact_at, write_all_at};
+use wcol_host::run_native::RangeRead;
 use wcol_lake::{Lake, Snapshot};
 use wcol_remote::client::Usage;
 

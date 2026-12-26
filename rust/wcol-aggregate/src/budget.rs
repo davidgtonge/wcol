@@ -13,7 +13,7 @@ use crate::{
 
 /// The old buffer a growth or a widening holds beside its new one, at its largest. Buffers
 /// grow one at a time, each from at most [`half`] its part's size, so a growth's is the
-/// largest buffer of a part that grows, at that size, `ws.order` included;
+/// largest buffer of a part that grows, at that size, their order included;
 /// the index is freed before its new one is allocated. A widening holds the column it widens,
 /// at most the config's groups at the width it widens from.
 pub(super) fn growth_bytes(config: &Config) -> Result<usize, ConfigError> {
@@ -29,7 +29,7 @@ pub(super) fn growth_bytes(config: &Config) -> Result<usize, ConfigError> {
         })
 }
 
-/// The bytes the table and `ws.order` hold at `table`, a group's states `state_bytes`.
+/// The bytes the table and its order hold at `table`, a group's states `state_bytes`.
 pub(super) fn held(
     config: &Config,
     table: TableSize,
@@ -39,7 +39,7 @@ pub(super) fn held(
     add(bytes, mul(table.groups, ORDER_BYTES)?)
 }
 
-/// The most bytes the table and `ws.order` hold: the config's size with every column of its
+/// The most bytes the table and its order hold: the config's size with every column of its
 /// states at its narrowest, or the floor's ([`floor_held`]), whichever is more. A table whose
 /// columns widen holds fewer groups: what it holds is bounded in bytes, not in groups.
 fn most_held(config: &Config) -> Result<usize, ConfigError> {
@@ -47,7 +47,7 @@ fn most_held(config: &Config) -> Result<usize, ConfigError> {
     Ok(held(config, config.table(), narrowest)?.max(floor_held(config)?))
 }
 
-/// The bytes the floor holds for the table and `ws.order`: the table at its opening size with
+/// The bytes the floor holds for the table and its order: the table at its opening size with
 /// every column at its widest, so it holds a row at any widths.
 pub(super) fn floor_held(config: &Config) -> Result<usize, ConfigError> {
     let widest = config.schema.columns().group_bytes(Widths::Widest);
@@ -55,7 +55,7 @@ pub(super) fn floor_held(config: &Config) -> Result<usize, ConfigError> {
 }
 
 /// The bytes a reducer of `config`, whose derived sizes are `d`, holds with `held` bytes of
-/// its table and `ws.order` ([`held`]) and `growth` bytes of a growing part's old buffer: the
+/// its table and its order ([`held`]) and `growth` bytes of a growing part's old buffer: the
 /// total of every buffer at its largest, each counted where it is allocated.
 pub(super) fn bytes(
     config: &Config,

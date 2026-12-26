@@ -1,6 +1,6 @@
 # Crate map
 
-The Rust workspace is `rust/`, with nineteen crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, and the programs people run at the top.
+The Rust workspace is `rust/`, with twenty crates (`rust/Cargo.toml`). WCOL is a set of small computational kernels, composed into stateful tasks, composed into an execution graph. The crates follow that order: data and kernels at the bottom, tasks above them, the planner above the tasks, the native host that runs a planned graph above that, and the programs people run at the top.
 
 How the crates came to be laid out this way is in the [record of the migration](diary/records/crate-layout-migration.md).
 
@@ -19,15 +19,16 @@ wcol-predicate        wcol-data
 wcol-parquet          wcol-data, wcol-predicate
 wcol-exec             wcol-data, wcol-predicate, wcol-parquet, wcol-aggregate
 wcol-plan             wcol-exec, wcol-parquet, wcol-aggregate, wcol-predicate, wcol-data, wcol-iceberg
-wcol                  wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote
+wcol-host             wcol-plan (the graph's types only), wcol-exec, wcol-data
+wcol                  wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote
 wcol-athena           wcol-plan, wcol-remote, wcol-http, wcol-data
 wcol-lake             wcol-plan, wcol-remote, wcol-cache, wcol-data
 wcol-node-wasm        wcol-exec
 wcol-coordinator-wasm wcol-exec, wcol-plan
-wcol-reducer-server   wcol, wcol-exec, wcol-data, wcol-http
-wcol-server           wcol, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote, wcol-cache, wcol-lake, wcol-athena, wcol-http
-wcol-nodejs           wcol, wcol-plan, wcol-exec, wcol-data
-wcol-python           wcol, wcol-data
+wcol-reducer-server   wcol-host, wcol-exec, wcol-data, wcol-http
+wcol-server           wcol, wcol-host, wcol-plan, wcol-exec, wcol-parquet, wcol-data, wcol-remote, wcol-cache, wcol-lake, wcol-athena, wcol-http
+wcol-nodejs           wcol, wcol-host, wcol-plan, wcol-exec, wcol-data
+wcol-python           wcol, wcol-host, wcol-data
 ```
 
 `wcol-exec` does not depend on `wcol-plan`: the planner writes the programs that tasks run, and the tasks know nothing of SQL.
@@ -70,6 +71,10 @@ wcol-exec/src/
 
 **`wcol-plan`** turns SQL into a job: parsing (`src/plan/sql_parser/`), the logical and physical plans, and the execution graph of tasks and edges. It also plans CSV reads, Iceberg tables and joins. It says what output a query wants, not how to encode it.
 
+### Native host
+
+**`wcol-host`** runs one planned graph in this process: every task on one thread or a pool of them (`src/run_native/`), within a memory budget, reading its sources by byte ranges and writing each sink to a writer its caller gives. It also holds reads and writes at an offset of a file (`src/file_at.rs`), the memory a process may use (`src/usable_memory.rs`), and what a run is measured with (`src/alloc_track.rs`, `src/usage.rs`). It plans nothing, and knows no SQL, no Parquet footer and no job of several graphs: those are `wcol`'s. What it owns and must not do is in `rust/wcol-host/AGENTS.md`, and its design in [native-host.md](native-host.md).
+
 ### Tables elsewhere
 
 **`wcol-lake`** says which files an Iceberg table of a catalog is of now, and which of those a query may need. The catalog is one of the Iceberg REST protocol, or AWS Glue. `wcol-plan` reads the metadata and names the next files to read; this crate fetches them and keeps them in memory. It opens no data file and runs no query, so it knows nothing of the native host.
@@ -78,11 +83,11 @@ wcol-exec/src/
 
 ### Programs
 
-**`wcol`** is the native entry point: the `wcol` command (`src/command.rs`, `src/main.rs`), the native multi-threaded host (`src/run_native/`), a query over files as typed rows (`src/query.rs`) or, with the `arrow` feature, as Arrow record batches ([arrow.md](arrow.md)), Parquet export, and the `native_bench` binary that the speed gate and the benchmarks run. Most end-to-end tests are in `rust/wcol/tests/`.
+**`wcol`** is what people run natively, on `wcol-host`: the `wcol` command (`src/command.rs`, `src/main.rs`), a job of several graphs and its answer as JSON (`src/native_job.rs`), a query over files as typed rows (`src/query.rs`) or, with the `arrow` feature, as Arrow record batches ([arrow.md](arrow.md)), Parquet export, and the `native_bench` binary that the speed gate and the benchmarks run. Most end-to-end tests are in `rust/wcol/tests/`.
 
 **`wcol-node-wasm`** and **`wcol-coordinator-wasm`** are the two Wasm builds. Each only chooses which of `wcol-exec`'s exports to keep; the coordinator's adds the planner. The TypeScript hosts in `src/` and `cloudflare/` load them.
 
-**`wcol-reducer-server`** serves one reducer over HTTP, for a Cloudflare Container. It runs the reducer on `wcol`'s native host and has no reduction, scheduling or spill logic of its own.
+**`wcol-reducer-server`** serves one reducer over HTTP, for a Cloudflare Container. It runs the reducer on `wcol-host` and has no reduction, scheduling or spill logic of its own.
 
 **`wcol-server`** answers SQL over HTTP, of files on its machine, in S3 and at URLs, and of Iceberg tables ([server.md](server.md)). Queries run on `wcol`'s native host, a bounded number at once. Between them it keeps files open with their footers, of Iceberg tables (`wcol-lake`) their metadata too, and blocks of files elsewhere in one `wcol-cache`. With `--athena`, and only then, `wcol-athena` stands beside it ([athena.md](athena.md)). It alone turns on `wcol-plan`'s `trino` feature.
 
@@ -96,5 +101,6 @@ wcol-exec/src/
 - To change how values are computed, start in `rust/wcol-exec/src/kernels/`.
 - To change how Parquet is read or written, start in `rust/wcol-parquet/src/`.
 - To change grouping, aggregates or spill, start in `rust/wcol-aggregate/src/`, and read its `AGENTS.md` first.
+- To change how a graph is run natively (threads, memory, I/O), start in `rust/wcol-host/src/run_native/`, and read its `AGENTS.md` first.
 - To change the command, start in `rust/wcol/src/command.rs`.
 - To see a whole query run, read a test in `rust/wcol/tests/` and follow it down.

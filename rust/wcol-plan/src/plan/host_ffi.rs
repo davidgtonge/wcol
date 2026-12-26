@@ -6,9 +6,11 @@
 //! memory (writable for output buffers), and the host is single-threaded and never calls in
 //! re-entrantly.
 
-// The shared contract above covers each `unsafe extern "C"` export.
-#![allow(clippy::missing_safety_doc)]
-#![allow(unsafe_code)]
+#![expect(
+    clippy::missing_safety_doc,
+    reason = "the shared contract above covers each `unsafe extern \"C\"` export"
+)]
+#![expect(unsafe_code, reason = "the exports read what the host's pointers name")]
 
 use crate::plan::refusal::bad_input;
 use std::cell::RefCell;

@@ -89,7 +89,7 @@ fn unwritten(stat: &[u8]) -> u64 {
 }
 
 /// Write all of `bytes` at `file`'s cursor.
-pub(crate) fn write_next(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+pub fn write_next(file: &mut File, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     keep_pace(file)
 }

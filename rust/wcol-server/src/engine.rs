@@ -12,8 +12,8 @@ use wcol::native_job::{
     default_scans, plan, remote_scans, run_graph_until_stopped, run_job_on, GraphRun, StepTables,
 };
 use wcol::query::{self, Opened};
-use wcol::run_native::{Source, Threads};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
+use wcol_host::run_native::{Source, Threads};
 use wcol_lake::{Lake, Snapshot};
 use wcol_plan::plan::job::{
     check_table_names, Dialect, Job, JobRequest, NamedObject, PlannerHints, Sql, TableLocation,

@@ -61,7 +61,8 @@ rust/
   wcol-exec/       the stream pool (transport), its tasks (scan, reduce, finalise, row sinks),
                    their programs, the kernels they call, and the Wasm exports (ffi)
   wcol-plan/       plan/sql_parser, plan/logical, plan/physical_plan, plan/job_plan
-  wcol/            run_native, the bench and CLI binaries, the end-to-end tests
+  wcol-host/       run_native: the native host, which runs a planned graph in one process
+  wcol/            the bench and CLI binaries, queries over files, the end-to-end tests
   wcol-remote/     files in S3 and at URLs, read by ranges, for the wcol command and server
   wcol-athena/     Athena beside wcol-server: its client, and its API for its own clients
   wcol-lake/       which files an Iceberg table of a catalog is of, for wcol-server

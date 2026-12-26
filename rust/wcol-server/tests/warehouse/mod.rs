@@ -7,8 +7,8 @@ mod lake;
 
 use std::sync::Arc;
 
-use wcol::file_at::temp_file;
 use wcol_cache::Blocks;
+use wcol_host::file_at::temp_file;
 use wcol_lake::Lake;
 use wcol_server::engine::Engine;
 use wcol_server::remote::{CacheFile, Remote};

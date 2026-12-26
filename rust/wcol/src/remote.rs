@@ -16,12 +16,12 @@ use wcol_remote::s3::{Config, Object, S3};
 use wcol_remote::web::{Address, Web};
 use wcol_remote::RemoteFile;
 
-use crate::native_job::{footer_range, is_csv, not_parquet, plan_failed};
+use crate::native_job::{footer_range, is_csv, not_parquet};
 use crate::query::{
     elsewhere, Elsewhere, OpenFile, Opened, Place, RemoteVersion, Table, Tables, ToOpen,
     REMOTE_READS,
 };
-use crate::run_native::RangeRead;
+use wcol_host::run_native::RangeRead;
 
 /// How much of a file's end is read to open it: most footers, in the first request.
 const TAIL_BYTES: u64 = 64 << 10;
@@ -152,10 +152,10 @@ fn parquet<S: Store + 'static>(client: &Arc<Client<S>>, file: S::File) -> WcolRe
 pub fn open_parquet<S: Store>(
     client: &Arc<Client<S>>,
     file: S::File,
-) -> WcolResult<(RemoteFile<S>, Plan)> {
+) -> WcolResult<(Ranges<S>, Plan)> {
     let (file, tail) = RemoteFile::open(client, file, TAIL_BYTES)?;
     let footer = footer(&file, &tail)?;
-    Ok((file, footer))
+    Ok((Ranges(file), footer))
 }
 
 /// The footer of `file`, which ends in `tail`.
@@ -176,25 +176,35 @@ fn footer<S: Store>(file: &RemoteFile<S>, tail: &[u8]) -> WcolResult<Plan> {
             Cow::Owned(bytes)
         }
     };
-    plan_footer(&footer, size).map_err(|err| named(plan_failed(err)))
+    plan_footer(&footer, size).map_err(|err| named(err.into()))
 }
 
-impl<S: Store> RangeRead for RemoteFile<S> {
-    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
-        RemoteFile::read_exact_at(self, buf, offset)
+/// A `wcol-remote` file as a source the host reads by ranges. The trait is the host's and the
+/// file `wcol-remote`'s, so the type that joins them is here; a read through it is the file's own.
+pub struct Ranges<S: Store>(RemoteFile<S>);
+
+impl<S: Store> std::fmt::Debug for Ranges<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
     }
 }
 
-impl<S: Store> RemoteVersion for RemoteFile<S> {
+impl<S: Store> RangeRead for Ranges<S> {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> WcolResult<()> {
+        self.0.read_exact_at(buf, offset)
+    }
+}
+
+impl<S: Store> RemoteVersion for Ranges<S> {
     fn identity(&self) -> &str {
-        RemoteFile::identity(self)
+        self.0.identity()
     }
 
     fn size(&self) -> u64 {
-        RemoteFile::size(self)
+        self.0.size()
     }
 
     fn is_current(&self) -> WcolResult<bool> {
-        RemoteFile::is_current(self)
+        self.0.is_current()
     }
 }

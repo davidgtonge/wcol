@@ -172,6 +172,9 @@ struct Body<'a> {
 enum Failed {
     /// Another may succeed.
     Passing(String),
+    /// It gave the whole file, unread, in place of a part. A server that gives parts does this now
+    /// and then, `datasets.clickhouse.com` for one. One that gives none does each time.
+    WholeFile,
     /// It came far slower than others do, and another for the rest should be sooner.
     Behind,
     /// Another would fail too.
@@ -334,13 +337,18 @@ impl<S: Store> Client<S> {
                     (wait, attempt) = (self.patience.backoff, 1);
                     continue;
                 }
-                Err(Failed::Passing(_)) if attempt < self.patience.attempts => {
+                Err(Failed::Passing(_) | Failed::WholeFile) if attempt < self.patience.attempts => {
                     thread::sleep(wait);
                     wait *= 2;
                     attempt += 1;
                     continue;
                 }
                 Err(Failed::Passing(why)) => (ErrorClass::Retryable, why),
+                Err(Failed::WholeFile) => {
+                    let why = "its server sends the whole file when asked for a part of it, and \
+                               WCOL reads files in parts";
+                    (ErrorClass::Refused, why.into())
+                }
                 Err(Failed::Lasting(class, why)) => (class, why),
             };
             return Err(WcolError::new(class, format!("{file}: {why}")));
@@ -413,12 +421,8 @@ impl<S: Store> Client<S> {
                 part.check(&response, now.size)?;
                 Ok((Some(now), response))
             }
-            (200, Part::Range { .. } | Part::Last(_)) => {
-                // Dropped with its body unread, which ends the connection.
-                let why = "its server sends the whole file when asked for a part of it, and WCOL \
-                           reads files in parts";
-                Err(Failed::Lasting(ErrorClass::Refused, why.into()))
-            }
+            // Dropped with its body unread, which ends the connection.
+            (200, Part::Range { .. } | Part::Last(_)) => Err(Failed::WholeFile),
             // A store that compares no `ETag` may say 416, of a version that is shorter.
             (412, _) | (416, Part::Range { .. }) if version.is_some() => Err(changed()),
             (416, _) if refused_size(&response) == Some(0) => {

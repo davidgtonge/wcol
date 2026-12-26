@@ -14,8 +14,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use serde_json::{json, Value};
-use wcol::file_at::temp_file;
 use wcol_cache::Blocks;
+use wcol_host::file_at::temp_file;
 use wcol_lake::catalog::{self, Catalog, Rest};
 use wcol_lake::Lake;
 use wcol_plan::plan::job::IcebergName;

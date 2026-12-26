@@ -3,13 +3,12 @@
 
 use std::sync::Arc;
 
-use wcol::remote::open_parquet;
+use wcol::remote::{open_parquet, Ranges};
 use wcol_cache::Kept;
 use wcol_data::error::WcolResult;
 use wcol_parquet::Plan;
 use wcol_remote::concurrent;
 use wcol_remote::s3::{Config, Object, S3};
-use wcol_remote::RemoteFile;
 
 use crate::remote::REQUESTS;
 
@@ -18,7 +17,7 @@ pub const FOOTER_BYTES: u64 = 256 << 20;
 
 /// A data file as it was when its footer was read.
 pub struct DataFile {
-    pub file: RemoteFile<Config>,
+    pub file: Ranges<Config>,
     /// What planning needs of it.
     pub plan: Arc<Plan>,
 }

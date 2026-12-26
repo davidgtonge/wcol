@@ -53,14 +53,14 @@ use std::sync::atomic::AtomicBool;
 use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 
-use wcol::alloc_track;
 use wcol::command::{parse_source, parse_types};
-use wcol::file_at::temp_file_in;
 use wcol::query::{self, is_elsewhere};
-use wcol::usable_memory::{budget_of, usable_memory};
 use wcol_athena::Athena;
 use wcol_cache::Blocks;
 use wcol_data::error::WcolError;
+use wcol_host::alloc_track;
+use wcol_host::file_at::temp_file_in;
+use wcol_host::usable_memory::{budget_of, usable_memory};
 use wcol_lake::catalog::{self, Catalog, Glue, Rest};
 use wcol_lake::{Lake, KEPT_BYTES};
 use wcol_plan::plan::job::{Dialect, IcebergName, Sql};

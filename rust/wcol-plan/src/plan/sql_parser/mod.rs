@@ -7,8 +7,8 @@ pub use plan::plan_query;
 #[cfg(feature = "iceberg")]
 pub use plan::read_filters;
 pub use plan::{
-    break_ties_at_limit, plan_lowered, plan_lowered_join, Column, JoinOn, NumberKind, OutputItem,
-    OutputSource, PlanError,
+    break_ties_at_limit, plan_lowered, plan_lowered_join, Column, JoinOn, NumberKind, Numbers,
+    OutputItem, OutputSource, PlanError,
 };
 
 mod ast;
@@ -131,7 +131,7 @@ pub fn tables_alone<'a>(sql: &'a str, within: &[&str]) -> PResult<Cow<'a, str>> 
     parser.parse_whole()?;
     let mut alone = Cow::Borrowed(sql);
     for Within { at, path, table } in &parser.within {
-        let refused = |msg| Err(ParseError { msg, at: at.start });
+        let refused = |msg| Err(ParseError::unsupported(msg, at.start));
         let is_ours = within.len().checked_sub(path.len()).is_some_and(|from| {
             let ours = within[from..].iter();
             (ours.zip(path)).all(|(ours, name)| ours.eq_ignore_ascii_case(name.0))

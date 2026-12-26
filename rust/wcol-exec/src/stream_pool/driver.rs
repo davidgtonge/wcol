@@ -27,8 +27,7 @@ pub(super) enum Driver {
     Scan(Box<Reading<ScanTask>>),
     /// The Parquet concat: the file's bytes leave on output port 0.
     PageCopy(Box<Reading<PageCopy>>),
-    /// A join task: its build ports to their ends, then its probe ports. Native only, for now
-    /// (`docs/hash-join-plan.md`, decision 4): the Wasm builds leave it out.
+    /// A join task: its build ports to their ends, then its probe ports.
     Join(Box<Joining>),
 }
 

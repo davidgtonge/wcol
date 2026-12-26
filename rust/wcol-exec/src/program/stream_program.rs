@@ -10,11 +10,10 @@ pub const PROGRAM_TAG: u8 = 0xFF;
 /// Physical page-copy compaction into one Parquet object (ReadAt + WritePort).
 pub const OP_PAGE_COMPACT: u8 = 11;
 /// One hash partition's reducer (`crate::tasks::reduce`): partials in, its
-/// key range's groups out. Opcodes 12, 13 and 16 were the old engine's node, coordinator and
-/// reducer programs.
+/// key range's groups out.
 pub const OP_HASH_REDUCER: u8 = 18;
 /// The finaliser (`crate::tasks::finalise`): reducers' or scans' partial frames in, the
-/// row tail out. 19 is the scan task.
+/// row tail out.
 pub const OP_FINALISE: u8 = 20;
 /// One scan task (`docs/scan-task.md`): a [`crate::program::ScanProgram`].
 pub const OP_SCAN: u8 = 19;

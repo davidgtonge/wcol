@@ -1,15 +1,16 @@
-//! The reducer's host wire: the op codes a task asks its host for, the run-open payloads of a
-//! run's put and read, and a growth's bytes. The runs themselves are the reducer's
-//! (`wcol-aggregate/src/spill.rs`).
+//! What a task asks of its host besides its ports: the op codes of a spill run's put, commit
+//! and read and of a growth, the run-open payloads of a put and a read, and a growth's bytes.
+//! A reducer's runs are its own (`wcol-aggregate/src/spill.rs`); a task that keeps rows writes
+//! its runs with `tasks::row_spill`.
 
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 pub const SPILL_OP_RUN_PUT: u8 = 5;
 pub const SPILL_OP_RUN_COMMIT: u8 = 6;
 pub const SPILL_OP_RUN_READ: u8 = 7;
-/// Memory for the reducer's table to grow past its floor (`docs/native-host.md` section 6),
-/// [`GrowPlan`]'s bytes: completed `ok`, it is granted and the table grows; not `ok`, it is
-/// refused and the reducer spills instead.
+/// Memory for a task to grow past its floor (`docs/native-host.md` section 6), [`GrowPlan`]'s
+/// bytes: completed `ok`, it is granted and the task grows; not `ok`, it is refused, and the
+/// task spills instead if it can ([`Room`]).
 pub const SPILL_OP_GROW: u8 = 8;
 
 /// What a growth asks for: `extra_bytes` kept by the task until it ends, and
@@ -36,10 +37,11 @@ const ROOM_STEP: u64 = 64 << 10;
 
 /// What a task may keep past its step that its host grants as it grows ([`SPILL_OP_GROW`]),
 /// as a reducer's table grows: a top-k's kept rows, a rows output's batch of text, or the rows
-/// a row finaliser's sort or join holds and the dictionaries its ports keep. A window's rows and
-/// a join task's spill when a growth is refused
-/// ([`RowSpill`](crate::tasks::row_spill::RowSpill)). Others have nowhere to, so it fails the task: memory stays bounded and counted, but a run may be refused
-/// while it runs, not only before it opens.
+/// a row finaliser's sort or join holds and the dictionaries its ports keep. When a growth is
+/// refused, a window's rows and a join task's spill
+/// ([`RowSpill`](crate::tasks::row_spill::RowSpill)). The others have nowhere to spill, so a
+/// refusal fails the task: memory stays bounded and counted, but a run may be refused while
+/// it runs, not only before it opens.
 #[derive(Debug)]
 pub(crate) struct Room {
     /// What the task may keep: its floor's part, and each growth granted.

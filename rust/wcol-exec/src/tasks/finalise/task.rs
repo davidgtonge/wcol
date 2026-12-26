@@ -1,7 +1,7 @@
 //! The finaliser task (`Driver::Finalise`, `wcol-aggregate/docs/one-host.md`, stage 4): the
 //! groups of its producers' frames, their [final values](super::values), and the
 //! [row tail](super::tail), whose rows or Parquet bytes leave on output port 0. Its input
-//! ([`FinaliseInput`]) is one of two:
+//! ([`FinaliseInput`]) is one of three:
 //!
 //! - **Merge**: a reducer merges the producers' frames, then its output's values, in the
 //!   plan's order and no more than its limit keeps, go to the tail. Its table is sized to the

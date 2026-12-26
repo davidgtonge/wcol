@@ -3,7 +3,7 @@
 use wcol_data::catalog::TimeUnit;
 
 use super::{
-    ArithOp, Branch, CastTo, ColumnExpr, Computed, DateField, TextMap, Ticks, Type, Value,
+    ArithOp, Branch, CastTo, ColumnExpr, Computed, DateField, MathFn, TextMap, Ticks, Type, Value,
 };
 use crate::program::codec::LogicalWireError;
 use crate::program::codec::{
@@ -21,7 +21,7 @@ const CASE: u8 = 6;
 const MAP_TEXT: u8 = 7;
 const CHAR_LENGTH: u8 = 8;
 const CAST: u8 = 9;
-const FLOOR: u8 = 10;
+// 10 was FLOOR's own, and stays unused: programs written with it may remain.
 const COMPARE: u8 = 11;
 const CONCAT: u8 = 12;
 const ROUND: u8 = 13;
@@ -29,19 +29,28 @@ const DATE_PART: u8 = 14;
 const DATE_TRUNC: u8 = 15;
 const FINGERPRINT: u8 = 16;
 const FINGERPRINT_HIGH: u8 = 17;
+const MATH: u8 = 20;
 
 const INT: u8 = 0;
 const TEXT: u8 = 1;
 const FLOAT: u8 = 2;
 
-const ARITH_OPS: [ArithOp; 5] = [
+const ARITH_OPS: [ArithOp; 6] = [
     ArithOp::Add,
     ArithOp::Sub,
     ArithOp::Mul,
     ArithOp::Div,
     ArithOp::Rem,
+    ArithOp::Pow,
 ];
-const CASTS: [CastTo; 7] = [
+const MATH_FNS: [MathFn; 5] = [
+    MathFn::Floor,
+    MathFn::Sqrt,
+    MathFn::Ln,
+    MathFn::Log10,
+    MathFn::Exp,
+];
+const CASTS: [CastTo; 9] = [
     CastTo::Int32,
     CastTo::Int64,
     CastTo::Float,
@@ -49,6 +58,8 @@ const CASTS: [CastTo; 7] = [
     CastTo::Date(TimeUnit::Millis),
     CastTo::Date(TimeUnit::Micros),
     CastTo::Date(TimeUnit::Nanos),
+    CastTo::TryInt32,
+    CastTo::TryInt64,
 ];
 const FIELDS: [DateField; 11] = [
     DateField::Year,
@@ -81,6 +92,7 @@ const SUBSTRING: u8 = 5;
 const AFFIX: u8 = 6;
 const TRIM_START: u8 = 7;
 const TRIM_END: u8 = 8;
+const SPLIT_PART: u8 = 9;
 
 fn read_type(cur: &mut &[u8]) -> Result<Type, LogicalWireError> {
     match read_u8(cur)? {
@@ -164,9 +176,10 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
             push_var(out, u64::from(column));
             push_tag(out, &CASTS, to);
         }
-        &ColumnExpr::Floor { column } => {
-            out.push(FLOOR);
+        &ColumnExpr::Math { column, f } => {
+            out.push(MATH);
             push_var(out, u64::from(column));
+            out.push(f as u8);
         }
         &ColumnExpr::Round { column, places } => {
             out.push(ROUND);
@@ -246,6 +259,11 @@ pub fn encode_computed(computed: &Computed, out: &mut Vec<u8>) {
                     push_var(out, u64::from(start));
                     push_option(out, length);
                 }
+                TextMap::SplitPart { separator, part } => {
+                    out.push(SPLIT_PART);
+                    push_str(out, separator);
+                    push_var_signed(out, *part);
+                }
                 TextMap::Affix { before, after } => {
                     out.push(AFFIX);
                     push_str(out, before);
@@ -299,8 +317,9 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
             column: read_var_u32(cur)?,
             to: read_tag(cur, &CASTS)?,
         },
-        FLOOR => ColumnExpr::Floor {
+        MATH => ColumnExpr::Math {
             column: read_var_u32(cur)?,
+            f: read_tag(cur, &MATH_FNS)?,
         },
         ROUND => ColumnExpr::Round {
             column: read_var_u32(cur)?,
@@ -367,6 +386,10 @@ pub fn decode_computed(cur: &mut &[u8]) -> Result<Computed, LogicalWireError> {
                 SUBSTRING => TextMap::Substring {
                     start: read_var_u32(cur)?,
                     length: read_option(cur)?,
+                },
+                SPLIT_PART => TextMap::SplitPart {
+                    separator: read_str(cur)?,
+                    part: read_var_signed(cur)?,
                 },
                 AFFIX => TextMap::Affix {
                     before: read_str(cur)?,

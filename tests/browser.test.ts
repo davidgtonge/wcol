@@ -250,6 +250,12 @@ test("threads give the answers one gives", async () => {
   }
 });
 
+test("SQRT, LN, POWER, SPLIT_PART and TRY_CAST give what DuckDB gives", async () => {
+  const source = blobSource(await openAsBlob(SAMPLE));
+  const { text } = await query("SELECT ROUND(SUM(SQRT(ResolutionWidth)), 3), ROUND(MAX(LN(ResolutionWidth + 1)), 6), SUM(POWER(Age, 2)), MAX(SPLIT_PART(URL, '/', 3)), COUNT(TRY_CAST(UserID / 1000000000 AS INTEGER)) FROM hits", source);
+  assert.deepEqual((JSON.parse(text) as { rows: unknown[][] }).rows, [[19861769.534, 8.796036, 619117113, "wildberries.ru", 264550]]);
+});
+
 test("threads read a file themselves, and count what they read", async () => {
   // In memory: Node does not clone a blob of a file on disk.
   const file = new Blob([fs.readFileSync(SAMPLE)]);

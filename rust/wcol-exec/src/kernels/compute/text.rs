@@ -58,7 +58,8 @@ impl Growth {
             | TextMap::TrimStart
             | TextMap::TrimEnd
             | TextMap::Replace { .. }
-            | TextMap::Substring { .. } => times(1, 1),
+            | TextMap::Substring { .. }
+            | TextMap::SplitPart { .. } => times(1, 1),
             TextMap::Affix { before, after } => Self {
                 text: before.len() + after.len(),
                 ..times(1, 1)
@@ -102,6 +103,10 @@ enum Map {
         skip: usize,
         length: Option<usize>,
     },
+    SplitPart {
+        separator: String,
+        part: i64,
+    },
     Affix {
         before: String,
         after: String,
@@ -128,6 +133,10 @@ impl Map {
                 skip: (start.checked_sub(1)).ok_or("SUBSTRING from before the first code point")?
                     as usize,
                 length: length.map(|length| length as usize),
+            },
+            TextMap::SplitPart { separator, part } => Self::SplitPart {
+                separator: separator.clone(),
+                part: *part,
             },
             TextMap::Affix { before, after } => Self::Affix {
                 before: before.clone(),
@@ -163,6 +172,10 @@ impl Map {
                 let rest = &value[char_start(value, skip)..];
                 let end = length.map_or(rest.len(), |length| char_start(rest, length));
                 out.extend_from_slice(&rest.as_bytes()[..end]);
+            }
+            Self::SplitPart { separator, part } => {
+                let piece = split_part(utf8(value)?, separator, *part);
+                out.extend_from_slice(piece.as_bytes());
             }
             Self::Affix { before, after } => {
                 out.extend_from_slice(before.as_bytes());
@@ -236,6 +249,30 @@ fn replaced_into(value: &str, from: &str, to: &str, out: &mut Vec<u8>) {
         }
     }
     out.extend_from_slice(&value.as_bytes()[done..]);
+}
+
+/// The piece of `value` that [`TextMap::SplitPart`] of `separator` and `part` gives.
+fn split_part<'a>(value: &'a str, separator: &str, part: i64) -> &'a str {
+    // Past `usize`, past every value's pieces.
+    let nth = usize::try_from(part.unsigned_abs()).unwrap_or(usize::MAX);
+    let Some(skip) = nth.checked_sub(1) else {
+        return "";
+    };
+    if separator.is_empty() {
+        let mut chars = value.char_indices();
+        let found = match part > 0 {
+            true => chars.nth(skip),
+            false => chars.nth_back(skip),
+        };
+        return found.map_or("", |(at, c)| &value[at..at + c.len_utf8()]);
+    }
+    // Counted from the first, as `rsplit` would pair overlapping separators from the end.
+    let skip = match part > 0 {
+        true => Some(skip),
+        false => value.split(separator).count().checked_sub(nth),
+    };
+    let piece = skip.and_then(|skip| value.split(separator).nth(skip));
+    piece.unwrap_or("")
 }
 
 /// Where `value`'s code point after the first `skip` starts: its end if it has no more.

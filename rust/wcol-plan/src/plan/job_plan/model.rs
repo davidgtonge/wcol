@@ -24,11 +24,12 @@ pub(super) fn plan_model(
     let names = Names::default();
     let written = parse_sql(query_sql, &sources.shapes(), &names)?;
     let (query, items) = inline(&written, &[]).map_err(sql_error)?;
-    let files = sources.table(one_table(&query)?)?.files();
-    let planned =
-        plan_inlined(query, &items, files.leaves()?, &[]).map_err(|err| err.context("sql"))?;
+    let table = sources.table(one_table(&query)?)?;
+    let leaves = table.files().leaves()?;
+    let planned = plan_inlined(query, &items, leaves, &[]).map_err(|err| err.context("sql"))?;
+    let table = table.planned(&planned.0.table)?;
     let (mut exec, plan, columns) =
-        plan_logical_job(planned, files, config.max_nodes, host.batch_rows, config)?;
+        plan_logical_job(planned, &table, config.max_nodes, host.batch_rows, config)?;
     let WcolPhysicalPlan::Scans(plan) = &plan else {
         return Err(refused("CREATE MODEL query must produce rows"));
     };

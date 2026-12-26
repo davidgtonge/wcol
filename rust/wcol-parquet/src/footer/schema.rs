@@ -2,7 +2,7 @@
 //! its path, physical type and logical type.
 
 use compact_parquet_thrift::{Field, Reader, WireType};
-use wcol_data::catalog::{Logical, TimeUnit};
+use wcol_data::catalog::{Logical, PhysicalType, TimeUnit};
 
 use super::{FooterError, Leaf};
 
@@ -126,7 +126,9 @@ fn leaf(
     };
     Ok(Leaf {
         name,
-        physical: element.physical.ok_or(FooterError::Schema)?,
+        physical: (element.physical)
+            .and_then(PhysicalType::from_code)
+            .ok_or(FooterError::Schema)?,
         type_length: element.type_length,
         logical,
         max_def,

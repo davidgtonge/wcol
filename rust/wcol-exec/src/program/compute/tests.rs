@@ -10,6 +10,8 @@ fn expressions_round_trip() {
         ColumnExpr::Constant(Value::Text("a'b".into())),
         ColumnExpr::Constant(Value::Float((-0.5f64).to_bits())),
         ColumnExpr::CharLength { text: 3 },
+        ColumnExpr::Fingerprint { text: 3 },
+        ColumnExpr::FingerprintHigh { low: 4 },
         ColumnExpr::DatePart {
             column: 3,
             field: DateField::Second,

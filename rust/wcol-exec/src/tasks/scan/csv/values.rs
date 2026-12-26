@@ -1,13 +1,9 @@
 //! A CSV column's values from its fields' bytes: numbers, dates and times straight into
 //! columns at their physical width, text where it lies.
 
-use wcol_data::catalog::{CatalogColumn, Logical, TimeUnit};
+use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType, TimeUnit};
 use wcol_data::date::{days_from_text, digits};
 use wcol_data::{FloatVec, IntVec};
-use wcol_parquet::physical_type::{BYTE_ARRAY, DOUBLE, INT32, INT64};
-
-/// Parquet's BOOLEAN.
-const BOOLEAN: i32 = 0;
 
 /// What a column's fields hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,20 +34,20 @@ impl Kind {
     ];
 
     /// The physical and logical type a column of this kind has in a catalog.
-    pub fn types(self) -> (i32, Logical) {
+    pub fn types(self) -> (PhysicalType, Logical) {
         let timestamp = Logical::Timestamp {
             unit: TimeUnit::Micros,
             utc: false,
         };
         match self {
-            Self::Boolean => (BOOLEAN, Logical::None),
-            Self::Integer => (INT64, Logical::None),
-            Self::Float => (DOUBLE, Logical::None),
-            Self::Date => (INT32, Logical::Date),
-            Self::Timestamp => (INT64, timestamp),
-            Self::Text | Self::Figures => (BYTE_ARRAY, Logical::String),
+            Self::Boolean => (PhysicalType::Boolean, Logical::None),
+            Self::Integer => (PhysicalType::Int64, Logical::None),
+            Self::Float => (PhysicalType::Double, Logical::None),
+            Self::Date => (PhysicalType::Int32, Logical::Date),
+            Self::Timestamp => (PhysicalType::Int64, timestamp),
+            Self::Text | Self::Figures => (PhysicalType::ByteArray, Logical::String),
             Self::Huge => (
-                BYTE_ARRAY,
+                PhysicalType::ByteArray,
                 Logical::Integer {
                     bits: 128,
                     signed: true,

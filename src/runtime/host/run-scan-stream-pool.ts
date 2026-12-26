@@ -1,7 +1,7 @@
 import type { PoolWasm } from "./wasm-stream.ts";
 import { createStreamPool, type PoolStats, type SourceReadAt } from "./stream-pool.ts";
 import { hashScanOutputStream } from "./pool-streams.ts";
-import { present } from "../error-class.ts";
+import { present, WcolError } from "../error-class.ts";
 
 type RunScanStreamPoolOptions = {
   wasm: PoolWasm;
@@ -25,7 +25,7 @@ export async function runScanStreamPool(options: RunScanStreamPoolOptions): Prom
     // Prefer scheduler.wait/setTimeout so queued DO RPCs can enter between steps.
     yieldToEventLoop: options.yieldToEventLoop,
   });
-  const onAbort = () => pool.abort(options.signal?.reason ?? new Error("scan aborted"));
+  const onAbort = () => pool.abort(options.signal?.reason ?? new WcolError("retryable", "scan aborted"));
   if (options.signal?.aborted) onAbort();
   options.signal?.addEventListener("abort", onAbort, { once: true });
   try {
@@ -47,7 +47,7 @@ export async function runScanStreamPool(options: RunScanStreamPoolOptions): Prom
 function rejectOnAbort(signal: AbortSignal | undefined): Promise<never> {
   return new Promise<never>((_, reject) => {
     if (!signal) return;
-    const abort = () => reject(signal.reason ?? new Error("scan aborted"));
+    const abort = () => reject(signal.reason ?? new WcolError("retryable", "scan aborted"));
     if (signal.aborted) abort();
     else signal.addEventListener("abort", abort, { once: true });
   });

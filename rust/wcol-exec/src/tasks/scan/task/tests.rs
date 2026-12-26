@@ -16,7 +16,7 @@ use crate::transport::port_budget::Slots;
 use crate::transport::spill::Room;
 use wcol_aggregate::combine::Route;
 use wcol_aggregate::stream::HEADER_BYTES;
-use wcol_data::catalog::{CatalogColumn, ColumnKind};
+use wcol_data::catalog::{CatalogColumn, ColumnKind, PhysicalType};
 use wcol_data::error::ErrorClass;
 use wcol_data::mask::words_for;
 use wcol_data::SelectionMask;
@@ -616,7 +616,7 @@ fn parquet_bytes_wait_on_the_port_as_rows_arrive() {
 }
 
 const SLOT: usize = 32 << 10;
-const INT64: i32 = 2;
+const INT64: PhysicalType = PhysicalType::Int64;
 
 fn numbers(names: &[&str]) -> Vec<CatalogColumn> {
     names
@@ -801,7 +801,7 @@ fn a_text_min_too_long_to_hold_is_refused() {
     catalog.push(CatalogColumn {
         name: "s".into(),
         kind: ColumnKind::Text,
-        physical: 6,
+        physical: PhysicalType::ByteArray,
         type_length: 0,
         max_def: 1,
         max_rep: 0,

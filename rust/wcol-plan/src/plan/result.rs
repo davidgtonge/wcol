@@ -11,7 +11,7 @@ use crate::plan::logical::Limit;
 use crate::plan::physical_plan::{Merge, Shape, Sink, WcolPhysicalPlan};
 use crate::plan::refusal::refused;
 use crate::plan::sql_parser::{OutputItem, OutputSource};
-use wcol_data::catalog::{CatalogColumn, Logical, TimeUnit};
+use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType, TimeUnit};
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress, WcolColumn};
 use wcol_exec::program::result_columns::{Print, ResultColumn};
@@ -180,9 +180,9 @@ pub fn row_export(
 
 /// How a file stores and types values that print as `print`, held as `physical`: a DATE is an
 /// INT32, whatever integer held its days.
-fn printed(print: Print, physical: i32) -> (i32, Logical) {
+fn printed(print: Print, physical: PhysicalType) -> (PhysicalType, Logical) {
     let physical = match print {
-        Print::Date => wcol_parquet::physical_type::INT32,
+        Print::Date => PhysicalType::Int32,
         _ => physical,
     };
     (physical, logical(print, physical))
@@ -193,12 +193,11 @@ fn printed(print: Print, physical: i32) -> (i32, Logical) {
 /// is NULL. One that takes a column's values is typed as it, a plain number's as its SUM is,
 /// and NULL where it takes none.
 fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<ExportColumn> {
-    use wcol_parquet::physical_type::{is_float, DOUBLE, FLOAT, INT32, INT64};
     if let Some(column) = window.function.picks() {
         let column = export_column(column, catalog)?;
         let physical = match column.physical {
-            INT32 if column.logical != Logical::Date => INT64,
-            FLOAT => DOUBLE,
+            PhysicalType::Int32 if column.logical != Logical::Date => PhysicalType::Int64,
+            PhysicalType::Float => PhysicalType::Double,
             physical => physical,
         };
         return Ok(ExportColumn {
@@ -207,18 +206,20 @@ fn window_export(window: &Window, catalog: &[CatalogColumn]) -> WcolResult<Expor
             ..column
         });
     }
-    let float = |column: u32| (catalog.get(column as usize)).is_none_or(|c| is_float(c.physical));
+    let float = |column: u32| {
+        (catalog.get(column as usize)).is_none_or(|c| PhysicalType::is_float(c.physical))
+    };
     let (physical, optional) = match window.function {
         WindowFunction::Aggregate {
             kind: AggKind::Sum,
             column: Some(column),
             ..
-        } if !float(column) => (INT64, true),
+        } if !float(column) => (PhysicalType::Int64, true),
         WindowFunction::Aggregate {
             kind: AggKind::Sum | AggKind::Avg,
             ..
-        } => (DOUBLE, true),
-        _ => (INT64, false),
+        } => (PhysicalType::Double, true),
+        _ => (PhysicalType::Int64, false),
     };
     Ok(ExportColumn {
         name: String::new(),
@@ -285,16 +286,14 @@ pub fn export_steps(
             .get(column as usize)
             .ok_or_else(|| format!("column {column} is not in the catalog"))
     };
-    use wcol_parquet::physical_type;
-    use wcol_parquet::physical_type::{DOUBLE, FLOAT, INT32, INT64};
-    let float = physical_type::is_float;
+    let float = PhysicalType::is_float;
     let mut export = Vec::with_capacity(columns.len());
     for result in columns {
         let index = result.column as usize;
         let (physical, type_length, optional) = if index < group_by.len() {
             let source = leaf(group_by[index])?;
             if float(source.physical) {
-                (DOUBLE, 0, true)
+                (PhysicalType::Double, 0, true)
             } else {
                 (source.physical, source.type_length, true)
             }
@@ -318,12 +317,12 @@ pub fn export_steps(
                     name: result.name.clone(),
                     optional: true,
                     physical: if floats(value, merge, catalog) {
-                        DOUBLE
+                        PhysicalType::Double
                     } else {
-                        INT64
+                        PhysicalType::Int64
                     },
                     type_length: 0,
-                    logical: logical(result.print, INT64),
+                    logical: logical(result.print, PhysicalType::Int64),
                     field_id: None,
                 });
                 continue;
@@ -333,15 +332,19 @@ pub fn export_steps(
                 AggKind::CountStar
                 | AggKind::Count
                 | AggKind::CountDistinct
-                | AggKind::ApproxDistinct => (INT64, 0, false),
-                AggKind::Avg | AggKind::VarPop | AggKind::VarSamp => (DOUBLE, 0, true),
+                | AggKind::ApproxDistinct => (PhysicalType::Int64, 0, false),
+                AggKind::Avg | AggKind::VarPop | AggKind::VarSamp => {
+                    (PhysicalType::Double, 0, true)
+                }
                 AggKind::Sum | AggKind::Min | AggKind::Max => {
                     let column = agg.column.ok_or("aggregate has no column")?;
                     let source = leaf(column)?;
                     match source.physical {
-                        FLOAT | DOUBLE => (DOUBLE, 0, true),
-                        INT32 | INT64 => (INT64, 0, true),
-                        _ if agg.kind == AggKind::Sum => (INT64, 0, true),
+                        PhysicalType::Float | PhysicalType::Double => {
+                            (PhysicalType::Double, 0, true)
+                        }
+                        PhysicalType::Int32 | PhysicalType::Int64 => (PhysicalType::Int64, 0, true),
+                        _ if agg.kind == AggKind::Sum => (PhysicalType::Int64, 0, true),
                         physical => (physical, source.type_length, true),
                     }
                 }
@@ -373,7 +376,7 @@ fn floats(operand: Operand, merge: &Merge, catalog: &[CatalogColumn]) -> bool {
     let aggregate = &merge.aggregate;
     let float = |column: Option<u32>| {
         let column = column.and_then(|column| catalog.get(column as usize));
-        column.is_some_and(|column| wcol_parquet::physical_type::is_float(column.physical))
+        column.is_some_and(|column| PhysicalType::is_float(column.physical))
     };
     match operand {
         Operand::Key(at) => float(aggregate.group_by.get(at as usize).copied()),

@@ -1,4 +1,5 @@
 use super::*;
+use wcol_data::catalog::PhysicalType;
 use wcol_data::error::ErrorClass;
 use wcol_data::OwnedWcolBatch;
 use wcol_parquet::{ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
@@ -21,7 +22,7 @@ fn field(id: i32, name: &str, required: bool, of: &str) -> Value {
     json!({"id": id, "name": name, "required": required, "type": of})
 }
 
-fn column(name: &str, physical: i32, logical: Logical) -> ExportColumn {
+fn column(name: &str, physical: PhysicalType, logical: Logical) -> ExportColumn {
     ExportColumn {
         name: name.into(),
         optional: true,
@@ -47,8 +48,8 @@ fn the_result_takes_the_tables_ids_and_requiredness_by_name() {
     ]);
     // In another order, and without the optional decimal.
     let file = vec![
-        column("name", BYTE_ARRAY, Logical::String),
-        column("id", INT64, Logical::None),
+        column("name", PhysicalType::ByteArray, Logical::String),
+        column("id", PhysicalType::Int64, Logical::None),
     ];
     let written = checked(fields, file).unwrap();
     let ids: Vec<_> = written.iter().map(|c| (c.field_id, c.optional)).collect();
@@ -70,19 +71,64 @@ fn a_result_the_table_cannot_take_is_refused() {
         signed: false,
     };
     let cases = [
-        ("long", INT32, Logical::None, "is long in the table"),
-        ("int", INT64, Logical::None, "is int in the table"),
-        ("long", INT64, unsigned, "converts nothing"),
-        ("double", FLOAT, Logical::None, "converts nothing"),
-        ("timestamp", INT64, zoned, "converts nothing"),
-        ("timestamp", INT64, millis, "converts nothing"),
-        ("date", INT32, Logical::None, "converts nothing"),
-        ("string", INT64, Logical::None, "converts nothing"),
-        ("decimal(9,2)", INT64, Logical::None, "cannot write"),
-        ("uuid", BYTE_ARRAY, Logical::None, "cannot write"),
-        ("binary", BYTE_ARRAY, Logical::None, "cannot write"),
-        ("fixed[4]", BYTE_ARRAY, Logical::None, "cannot write"),
-        ("time", INT64, Logical::None, "cannot write"),
+        (
+            "long",
+            PhysicalType::Int32,
+            Logical::None,
+            "is long in the table",
+        ),
+        (
+            "int",
+            PhysicalType::Int64,
+            Logical::None,
+            "is int in the table",
+        ),
+        ("long", PhysicalType::Int64, unsigned, "converts nothing"),
+        (
+            "double",
+            PhysicalType::Float,
+            Logical::None,
+            "converts nothing",
+        ),
+        ("timestamp", PhysicalType::Int64, zoned, "converts nothing"),
+        ("timestamp", PhysicalType::Int64, millis, "converts nothing"),
+        (
+            "date",
+            PhysicalType::Int32,
+            Logical::None,
+            "converts nothing",
+        ),
+        (
+            "string",
+            PhysicalType::Int64,
+            Logical::None,
+            "converts nothing",
+        ),
+        (
+            "decimal(9,2)",
+            PhysicalType::Int64,
+            Logical::None,
+            "cannot write",
+        ),
+        (
+            "uuid",
+            PhysicalType::ByteArray,
+            Logical::None,
+            "cannot write",
+        ),
+        (
+            "binary",
+            PhysicalType::ByteArray,
+            Logical::None,
+            "cannot write",
+        ),
+        (
+            "fixed[4]",
+            PhysicalType::ByteArray,
+            Logical::None,
+            "cannot write",
+        ),
+        ("time", PhysicalType::Int64, Logical::None, "cannot write"),
     ];
     for (of, physical, logical, why) in cases {
         let file = vec![column("c", physical, logical)];
@@ -90,7 +136,7 @@ fn a_result_the_table_cannot_take_is_refused() {
         assert!(error.to_string().contains(why), "{of}: {error}");
         assert_eq!(error.class(), ErrorClass::Refused);
     }
-    let long = || column("c", INT64, Logical::None);
+    let long = || column("c", PhysicalType::Int64, Logical::None);
     let table = |more: Value| json!([field(1, "c", false, "long"), more]);
     for (fields, file, why) in [
         (
@@ -115,7 +161,7 @@ fn a_result_the_table_cannot_take_is_refused() {
         ),
         (
             table(field(2, "d", false, "long")),
-            vec![column("C", INT64, Logical::None)],
+            vec![column("C", PhysicalType::Int64, Logical::None)],
             "no column C",
         ),
     ] {
@@ -135,7 +181,10 @@ fn a_files_counts_and_bounds_come_from_its_footer() {
         logical: Logical::None,
         field_id: Some(field_id),
     };
-    let schema = vec![sink("id", INT64, false, 7), sink("n", INT32, true, 9)];
+    let schema = vec![
+        sink("id", PhysicalType::Int64, false, 7),
+        sink("n", PhysicalType::Int32, true, 9),
+    ];
     let config = ParquetEncodeConfig {
         max_row_group_rows: 2,
         ..ParquetEncodeConfig::default()
@@ -177,7 +226,7 @@ fn a_string_column_refuses_bytes_that_are_not_text() {
     let schema = vec![ParquetSinkColumn {
         name: "s".into(),
         optional: false,
-        physical: BYTE_ARRAY,
+        physical: PhysicalType::ByteArray,
         type_length: 0,
         logical: Logical::String,
         field_id: Some(1),

@@ -4,13 +4,13 @@
 //! The planner writes [`Predicate`]s and task programs carry them; callers describe their
 //! columns as [`ColumnMeta`].
 
-pub mod batch;
-pub mod compile;
+mod batch;
+mod compile;
 pub mod float;
 pub mod float_key;
 pub mod integer;
 pub mod mask;
-pub mod spec;
+mod spec;
 pub mod text;
 
 pub use batch::{

@@ -299,7 +299,7 @@ fn a_bad_setting_is_a_bug_that_names_it() {
         let mut config = PhysicalPlannerConfig::default();
         set(&mut config);
         if setting == "parquet.row_group_rows" {
-            config.parquet = Some(zero_rows);
+            config.sink = Sink::Parquet(zero_rows);
         }
         let expected = format!("planner config: {setting} must be positive");
         assert_eq!(said(&config), expected);

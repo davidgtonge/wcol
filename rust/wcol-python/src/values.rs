@@ -11,7 +11,9 @@ use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 
-use crate::failure::WcolError;
+use wcol_data::error::{ErrorClass, WcolError as Why};
+
+use crate::failure::Failure;
 
 /// The values of `column`, called `name`, with `None` for NULL. A value that Python's type has no
 /// place for is refused, not rounded.
@@ -28,7 +30,7 @@ pub fn values<'py>(
                  Arrow, which can."
             )
         };
-        value.ok_or_else(|| WcolError::with("WCOL_REFUSED", why()))
+        value.ok_or_else(|| Failure::Query(Why::new(ErrorClass::Refused, why())).into())
     };
     match column.data_type() {
         DataType::Boolean => PyList::new(py, column.as_boolean()),
@@ -70,7 +72,7 @@ pub fn values<'py>(
         }),
         other => {
             let why = format!("column {name}: no answer has {other}");
-            Err(WcolError::with("WCOL_BUG", why))
+            Err(Failure::Query(why.into()).into())
         }
     }
 }

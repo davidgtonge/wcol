@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Command;
 
 use temp::TempPath;
-use wcol_data::catalog::Logical;
+use wcol_data::catalog::{Logical, PhysicalType};
 use wcol_data::error::WcolResult;
 use wcol_data::{DictEntries, DictionaryValues, OwnedWcolBatch, WcolColumn};
 use wcol_parquet::codec::Codec;
@@ -35,7 +35,7 @@ fn col(
     ParquetSinkColumn {
         name: name.to_string(),
         optional,
-        physical,
+        physical: PhysicalType::from_code(physical).expect("a physical type"),
         type_length,
         logical,
         field_id: None,
@@ -329,7 +329,7 @@ fn round_trips_every_physical_type(codec: Codec) {
     assert_eq!(
         plan.leaves
             .iter()
-            .map(|leaf| leaf.physical)
+            .map(|leaf| leaf.physical.code())
             .collect::<Vec<_>>(),
         vec![0, 1, 2, 1, 4, 5, 6, 7, 6, 2, 5]
     );

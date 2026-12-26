@@ -1,4 +1,4 @@
-use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical};
+use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, PhysicalType};
 use wcol_data::{DictEntries, DictRef, DictionaryValues};
 use wcol_predicate::CmpOp;
 
@@ -14,7 +14,7 @@ fn texts_compare_by_their_bytes() {
     let text = CatalogColumn {
         name: String::new(),
         kind: ColumnKind::Text,
-        physical: 6,
+        physical: PhysicalType::ByteArray,
         type_length: 0,
         logical: Logical::None,
         max_def: 1,

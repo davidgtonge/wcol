@@ -25,13 +25,14 @@ import { traceObjectKey } from "./records.ts";
 import { runProgram, streamed } from "./program.ts";
 import { exportReducerOutput } from "./reducer-export.ts";
 import { acceptHashPartition, destinationForPort } from "./scan.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 
 /** The inputs of the attempt `params` names; a stale attempt is refused. */
 function requireLatch(holder: HashIngressHolder, { jobId, executionAttempt }: HashAttemptParams): PoolInputLatch {
   const session = holder.session;
-  if (!session) throw new Error("reducer ingress session is missing");
+  if (!session) throw new WcolError("retryable", "reducer ingress session is missing");
   if (jobId !== session.jobId || executionAttempt !== session.executionAttempt) {
-    throw new Error(`stale hash attempt ${jobId}@${executionAttempt}; have ${session.jobId}@${session.executionAttempt}`);
+    throw new WcolError("retryable", `stale hash attempt ${jobId}@${executionAttempt}; have ${session.jobId}@${session.executionAttempt}`);
   }
   return session.latch;
 }
@@ -115,7 +116,7 @@ export async function prepareReducerOnNode(options: PrepareReducerOnNodeOptions)
     meta,
     async (write, chunks) => {
       if (params.trace) {
-        if (!env.OUTPUT) throw new Error("R2 output binding is missing for a dispatch trace");
+        if (!env.OUTPUT) throw new WcolError("bug", "R2 output binding is missing for a dispatch trace");
         await env.OUTPUT.put(
           traceObjectKey(params.jobId, params.taskId),
           JSON.stringify({ durableObjectId, slot: params.slot, taskId: params.taskId, hashReducer: true }),
@@ -213,7 +214,7 @@ export function refuseScanEdge(stream: ReadableStream<Uint8Array>): void {
 }
 
 export function completeScanOnNode(holder: HashIngressHolder, params: HashAttemptParams): void {
-  if (params.scanIndex == null) throw new Error("completeScan needs scanIndex");
+  if (params.scanIndex == null) throw new WcolError("bug", "completeScan needs scanIndex");
   requireLatch(holder, params).complete(params.scanIndex);
 }
 
@@ -224,5 +225,5 @@ export function sealReducerOnNode(holder: HashIngressHolder, params: HashAttempt
 export function abortHashAttemptOnNode(holder: HashIngressHolder, params: HashAttemptParams & { error?: string }): void {
   const session = holder.session;
   if (session && (session.jobId !== params.jobId || session.executionAttempt !== params.executionAttempt)) return;
-  releaseHashIngress(holder, new Error(params.error ?? "hash attempt aborted"));
+  releaseHashIngress(holder, new WcolError("retryable", params.error ?? "hash attempt aborted"));
 }

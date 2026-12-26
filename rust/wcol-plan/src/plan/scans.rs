@@ -15,6 +15,7 @@ use crate::plan::physical_plan::{
 use crate::plan::result::row_export;
 use wcol_aggregate::combine::Route;
 use wcol_data::catalog::CatalogColumn;
+use wcol_data::catalog::PhysicalType;
 use wcol_data::error::WcolResult;
 use wcol_exec::program::compute::Computed;
 use wcol_exec::program::result_columns::ResultColumn;
@@ -22,7 +23,6 @@ use wcol_exec::program::types::{
     AggExpr, ClaimUnit, KeyOrder, NodeId, SortKey, SortTarget, Window,
 };
 use wcol_exec::tasks::scan::program::ingest::IngestGroup;
-use wcol_parquet::physical_type::{INT32, INT64};
 
 /// What one node's scan reads, before the job sizes it.
 #[derive(Clone, Debug, PartialEq)]
@@ -445,7 +445,7 @@ fn smallest(merge: &Merge, catalog: &[CatalogColumn], computed: &[Computed]) -> 
     let read = !computed.iter().any(|column| column.id == key);
     let int = catalog
         .get(key as usize)
-        .is_some_and(|column| matches!(column.physical, INT32 | INT64));
+        .is_some_and(|column| matches!(column.physical, PhysicalType::Int32 | PhysicalType::Int64));
     (ascending && first.target == SortTarget::Column(key) && !having && read && int).then_some(n)
 }
 

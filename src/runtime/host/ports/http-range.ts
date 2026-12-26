@@ -4,7 +4,7 @@
  * Neither follows a redirect: the caller checked this URL's host, not where it might lead.
  */
 
-import { WcolError } from "../../error-class.ts";
+import { classOfStatus, messageOf, WcolError } from "../../error-class.ts";
 import { concatBytes } from "../bytes.ts";
 
 type Headers = Record<string, string | string[] | undefined>;
@@ -145,30 +145,30 @@ async function withRetry(what: string, send: () => Promise<RangeResponse>): Prom
       const response = await send();
       if (response.status !== 429 && response.status < 500) return response;
       headers = response.headers;
-      lastError = new Error(`${what} failed with status ${response.status}`);
+      lastError = new WcolError("retryable", `${what} failed with status ${response.status}`);
     } catch (error) {
       lastError = error;
     }
     if (attempt + 1 < MAX_ATTEMPTS) await pause(retryDelay(headers, attempt));
   }
-  const reason = lastError instanceof Error ? lastError.message : String(lastError);
-  throw new Error(`${what} failed after ${MAX_ATTEMPTS} attempts: ${reason}`, { cause: lastError });
+  const reason = messageOf(lastError);
+  throw new WcolError("retryable", `${what} failed after ${MAX_ATTEMPTS} attempts: ${reason}`, { cause: lastError });
 }
 
 /** A non-206 answer to a range request: 200 means the server ignored the range. */
 function rangeRefused(what: string, status: number): Error {
-  if (status === 200) return new Error(`${what}: range request was ignored (status 200)`);
-  if (status >= 300 && status < 400) return new Error(`${what}: redirected (status ${status}), and redirects are not followed`);
-  return new Error(`${what} failed with status ${status}`);
+  if (status === 200) return new WcolError("refused", `${what}: range request was ignored (status 200)`);
+  if (status >= 300 && status < 400) return new WcolError("refused", `${what}: redirected (status ${status}), and redirects are not followed`);
+  return new WcolError(classOfStatus(status), `${what} failed with status ${status}`);
 }
 
 const CONTENT_RANGE = /^bytes (\d+)-(\d+)\/(\d+)$/;
 
 function contentRange(headers: Headers): { start: number; end: number; size: number } {
   const match = CONTENT_RANGE.exec(headerValue(headers, "content-range") ?? "");
-  if (!match) throw new Error("content-range is missing");
+  if (!match) throw new WcolError("refused", "content-range is missing");
   const size = Number(match[3]);
-  if (!Number.isSafeInteger(size)) throw new Error("content-range size is not a safe file size");
+  if (!Number.isSafeInteger(size)) throw new WcolError("refused", "content-range size is not a safe file size");
   return { start: Number(match[1]), end: Number(match[2]), size };
 }
 
@@ -197,7 +197,7 @@ export class HttpRangeSource {
     const response = await this.request("bytes=-8", what);
     if (response.status !== 206) throw rangeRefused(what, response.status);
     const { start, end, size } = contentRange(response.headers);
-    if (end - start + 1 !== response.body.byteLength) throw new Error(`${what}: content-range does not match the body`);
+    if (end - start + 1 !== response.body.byteLength) throw new WcolError("refused", `${what}: content-range does not match the body`);
     this.noteValidator(response.headers);
     this.tail = { offset: start, bytes: response.body };
     return size;
@@ -213,7 +213,7 @@ export class HttpRangeSource {
     if (response.status !== 206) throw rangeRefused(what, response.status);
     const { start, end } = contentRange(response.headers);
     if (start !== offset || end !== offset + length - 1 || response.body.byteLength !== length) {
-      throw new Error(`${what}: got content-range bytes ${start}-${end} and ${response.body.byteLength} bytes`);
+      throw new WcolError("refused", `${what}: got content-range bytes ${start}-${end} and ${response.body.byteLength} bytes`);
     }
     this.noteValidator(response.headers);
     return response.body;
@@ -227,6 +227,9 @@ export class HttpRangeSource {
   private noteValidator(headers: Headers): void {
     const etag = headerValue(headers, "etag");
     if (!etag) return;
+    // Bad input, where Rust's client says retryable (`changed` in `rust/wcol-remote/src/client.rs`):
+    // there the caller asks again and plans anew, and here another attempt of the job reads
+    // against the version its plan pinned, and meets the same change (as `R2RangeSource` does).
     if (this.etag && this.etag !== etag) throw new WcolError("bad_input", "parquet file changed during the scan");
     this.etag = etag;
   }

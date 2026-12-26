@@ -13,8 +13,8 @@ use wcol_data::{Entry, EntryKind, OwnedWcolBatch, WcolColumn};
 
 mod plain;
 pub(crate) use plain::{
-    cmp_cell, cmp_rows, cmp_sort_presence, plain_col, push_bytes, push_decimal_text, push_ordered,
-    push_resolved_null, ColData, PlainCol, Resolved,
+    cmp_cell, cmp_rows, cmp_sort_presence, order_rows, plain_col, push_bytes, push_decimal_text,
+    push_ordered, push_resolved_null, ColData, PlainCol, Resolved,
 };
 
 /// The bytes the planner gives one range-sort partition to sort in memory
@@ -193,7 +193,7 @@ impl GatheredRows {
             })
             .collect::<Result<_, _>>()?;
         let mut order = (self.order.take()).unwrap_or_else(|| (0..self.rows).collect());
-        order.sort_by(|&a, &b| cmp_rows(&self.columns, &keys, a, b));
+        order_rows(&mut order, &self.columns, &keys);
         self.order = Some(order);
         Ok(())
     }

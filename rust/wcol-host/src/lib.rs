@@ -3,12 +3,7 @@
 //! (`usable_memory`), and what a run is measured with: the allocator probe (`alloc_track`) and
 //! the OS's count of the process's use (`usage`, Unix only).
 
-// Until the workspace's lint table asks for these of every crate.
-#![warn(
-    clippy::unwrap_used,
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason
-)]
+#![warn(clippy::unwrap_used)]
 #![deny(unused, dead_code)]
 // `unsafe` is for the OS and the allocator, each use expected where it is; tests may use it.
 #![cfg_attr(not(test), deny(unsafe_code))]

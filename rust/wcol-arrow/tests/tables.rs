@@ -4,8 +4,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use arrow_array::builder::StringViewBuilder;
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Decimal128Type, Int64Type, Int8Type};
+use arrow_array::types::{Decimal128Type, Int32Type, Int64Type, Int8Type};
 use arrow_array::{
     make_array, new_null_array, Array, ArrayRef, BooleanArray, DictionaryArray, Int32Array,
     Int64Array, PrimitiveArray, RecordBatch, RecordBatchIterator, StringArray, UInt32Array,
@@ -106,20 +107,35 @@ fn laid(batches: &[RecordBatch], lay: impl Fn(&ArrayRef) -> ArrayRef) -> Vec<Rec
     batches.iter().map(lay).collect()
 }
 
+/// `array`, of text, as a dictionary of views.
+fn keyed_views(array: &ArrayRef) -> ArrayRef {
+    let ty = DataType::Dictionary(DataType::Int32.into(), DataType::Utf8.into());
+    let keyed = cast(array, &ty).unwrap();
+    let keyed = keyed.as_dictionary::<Int32Type>();
+    let views = cast(keyed.values(), &DataType::Utf8View).unwrap();
+    Arc::new(keyed.with_values(views))
+}
+
+/// How many layouts [`laid_out`] has.
+const LAYOUTS: usize = 5;
+
 /// `batches` in one of the layouts a column's values may have: 0, as they are; 1, the 64-bit
-/// ones; 2, dictionaries, from the middle of longer arrays.
+/// ones; 2, dictionaries, from the middle of longer arrays; 3, views; 4, dictionaries of views.
 fn laid_out(batches: &[RecordBatch], layout: usize) -> Vec<RecordBatch> {
     let ty = |ty: &DataType| match (layout, ty) {
         (1, DataType::Utf8) => DataType::LargeUtf8,
         (1, DataType::Binary) => DataType::LargeBinary,
         (2, DataType::Utf8) => DataType::Dictionary(DataType::Int32.into(), DataType::Utf8.into()),
+        (3, DataType::Utf8) => DataType::Utf8View,
+        (3, DataType::Binary) => DataType::BinaryView,
         _ => ty.clone(),
     };
-    let laid = laid(batches, |array| {
-        cast(array, &ty(array.data_type())).unwrap()
+    let laid = laid(batches, |array| match (layout, array.data_type()) {
+        (4, DataType::Utf8) => keyed_views(array),
+        (_, from) => cast(array, &ty(from)).unwrap(),
     });
     let cut = laid.iter().flat_map(|batch| {
-        let first = if layout == 2 { batch.num_rows() / 3 } else { 0 };
+        let first = if layout >= 2 { batch.num_rows() / 3 } else { 0 };
         [
             batch.slice(0, first),
             batch.slice(first, batch.num_rows() - first),
@@ -199,7 +215,7 @@ fn a_query_over_arrow_answers_as_over_its_file() {
         let workers: Vec<_> = (cases.chunks(cases.len().div_ceil(4)))
             .map(|cases| {
                 let run = |(at, (tables, sql)): (usize, &(Vec<Table>, String))| {
-                    compare(at % 3, tables, sql)
+                    compare(at % LAYOUTS, tables, sql)
                 };
                 scope.spawn(move || cases.iter().enumerate().map(run).collect::<Vec<_>>())
             })
@@ -423,6 +439,35 @@ fn wide_rows_are_sorted_within_their_memory() {
     let sorted = sorted.unwrap();
     assert_eq!(sorted[0].schema(), read[0].schema());
     assert_eq!(ids(&sorted), all[..40]);
+}
+
+/// Views of one array in many buffers, one of them of short text alone, and text that a view holds
+/// whole: 12 bytes are the most.
+#[test]
+fn views_find_their_text_in_any_buffer() {
+    let mut views = StringViewBuilder::new().with_fixed_block_size(64);
+    let text = |row: usize| "né".repeat(row % 23);
+    for row in 0..5_000 {
+        views.append_option((row % 7 != 0).then(|| text(row)));
+    }
+    let views = views.finish();
+    assert!(views.data_buffers().len() > 1_000);
+    let long = |row: &usize| !row.is_multiple_of(7) && text(*row).len() > 12;
+    let long = (0..5_000).filter(long).count();
+    let id: ArrayRef = Arc::new(Int64Array::from_iter_values(0..5_000));
+    let all = batch(vec![("s", Arc::new(views) as ArrayRef), ("id", id)]);
+    let t = one(vec![all.slice(0, 11), all.slice(11, 4_989)]).unwrap();
+    let counted = "SELECT COUNT(s) FROM t WHERE LENGTH(s) > 8";
+    assert_eq!(
+        rows(&t, counted).unwrap()["rows"].to_string(),
+        format!("[[{long}]]")
+    );
+    let some = rows(&t, "SELECT id, s FROM t WHERE id IN (7, 6, 13, 4990)").unwrap();
+    let expected = [4990, 13, 6].map(|row| serde_json::json!([row, text(row)]));
+    for row in expected {
+        assert!(some["rows"].as_array().unwrap().contains(&row), "{row}");
+    }
+    assert!(some["rows"].to_string().contains("[7,null]"));
 }
 
 /// A value longer than a batch's usual text comes whole, and the rest in batches that hold less.

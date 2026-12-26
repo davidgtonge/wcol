@@ -114,20 +114,20 @@ let tables = Tables::open(files)?.with_arrow("orders", table)?;
   `Tables` or query that has them does. They are not part of a query's `memory`.
 - **Scans read 32-bit signed and 64-bit numbers, floats, dates, times and text where they lie.** The
   rest is converted a batch at a time and not kept: NULLs, which Arrow has as bits, booleans,
-  integers of other widths, decimals, and where each text of a dictionary is.
+  integers of other widths, decimals, where each text of a dictionary is, and the text of views.
 - **It has no statistics,** so a filter reads every row of its columns, where in a Parquet file it
   may skip some.
 
 | Arrow | WCOL |
 |---|---|
 | Boolean, Int8 to Int64, UInt8 to UInt64, Float32, Float64 | The same values. A UInt64 past 2^63 fails the query that reads it |
-| Utf8, LargeUtf8, and dictionaries of them | Text |
-| Binary, LargeBinary, FixedSizeBinary | Bytes, or a UUID if marked `arrow.uuid` |
+| Utf8, LargeUtf8, Utf8View, and dictionaries of them | Text |
+| Binary, LargeBinary, BinaryView, FixedSizeBinary | Bytes, or a UUID if marked `arrow.uuid` |
 | Decimal128 of at most 18 digits | DECIMAL |
 | Date32, Time32 in ms, Time64, Timestamp | DATE, TIME, TIMESTAMP. A zone's instants are shown in UTC |
 
-A column of any other type, such as Utf8View, a list, a struct or a wider decimal, is refused when a
-query reads it, and the table's other columns are not affected. So the sum of integers that one
+A column of any other type, such as a list, a struct or a wider decimal, is refused when a query
+reads it, and the table's other columns are not affected. So the sum of integers that one
 query answers, a Decimal128(38, 0), is not yet a column another can read: cast it first. A value may
 be at most 256 MiB, and a row of an answer 64 KiB, as from any table.
 
@@ -176,4 +176,4 @@ These were measured before `record_batches` took its batches from the C interfac
 ## Next
 
 - **Arrow in for Python**, over the same C stream.
-- **Utf8View and wide decimals** as columns that a query reads.
+- **Wide decimals** as columns that a query reads.

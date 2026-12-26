@@ -1,8 +1,8 @@
 //! A table in memory as the scan task's source ([`HeldTable`]), such as one of Arrow's. Scans
 //! claim its parts as they claim row groups. 64-bit numbers, 32-bit signed ones and text are lent
 //! where they lie; what WCOL holds otherwise is made a batch at a time, in room kept for the next:
-//! a byte a row for NULLs and booleans, integers of other widths, and where each text of a
-//! dictionary is.
+//! a byte a row for NULLs and booleans, integers of other widths, where each text of a dictionary
+//! is, and the text of views, which lies in as many places as its maker liked.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -54,6 +54,11 @@ pub enum HeldValues<'a> {
         offsets: &'a [u64],
         bytes: &'a [u8],
     },
+    /// Each row's text is in its view if it is short, and in one of `buffers` if not ([`viewed`]).
+    Views {
+        views: &'a [[u8; 16]],
+        buffers: Vec<&'a [u8]>,
+    },
     /// `width` bytes a row.
     Fixed {
         width: usize,
@@ -80,13 +85,45 @@ impl Bits<'_> {
     }
 }
 
-impl HeldColumn<'_> {
+/// The text of `view`, one of Arrow's: its length; then, of at most 12 bytes, the text, and of more
+/// its first 4 bytes, the buffer it is in and where there. `None` if that is past `buffers`.
+pub fn viewed<'a>(view: &'a [u8; 16], buffers: &[&'a [u8]]) -> Option<&'a [u8]> {
+    let field = |at: usize| {
+        let bytes = view[at..at + 4].try_into().ok()?;
+        usize::try_from(i32::from_le_bytes(bytes)).ok()
+    };
+    let len = field(0)?;
+    if len <= 12 {
+        return Some(&view[4..4 + len]);
+    }
+    let start = field(12)?;
+    buffers.get(field(8)?)?.get(start..start.checked_add(len)?)
+}
+
+impl<'a> HeldColumn<'a> {
     pub fn is_valid(&self, row: usize) -> bool {
         self.valid.is_none_or(|valid| valid.get(row))
     }
 
-    /// Where row `row`'s text is in the bytes its column has: nowhere if it is NULL, or not text.
-    pub fn text(&self, row: usize) -> Range<usize> {
+    /// Row `row`'s text: none if it is NULL, or not text.
+    pub fn text(&self, row: usize) -> &'a [u8] {
+        match &self.values {
+            HeldValues::Text { bytes, .. }
+            | HeldValues::LongText { bytes, .. }
+            | HeldValues::Fixed { bytes, .. } => &bytes[self.place(row)],
+            HeldValues::Views { views, buffers } if self.is_valid(row) => {
+                viewed(&views[row], buffers).unwrap_or(&[])
+            }
+            HeldValues::Keyed { keys, entries } if self.is_valid(row) => {
+                keys.key(row).map_or(&[], |key| entries.text(key))
+            }
+            _ => &[],
+        }
+    }
+
+    /// Where row `row`'s text is in the bytes its column has: nowhere if it is NULL, or its column
+    /// has no such bytes.
+    fn place(&self, row: usize) -> Range<usize> {
         let valid = self.is_valid(row);
         let place = valid.then(|| match &self.values {
             HeldValues::Text { offsets, .. } => offsets[row] as usize..offsets[row + 1] as usize,
@@ -95,7 +132,7 @@ impl HeldColumn<'_> {
             }
             HeldValues::Fixed { width, .. } => row * width..(row + 1) * width,
             HeldValues::Keyed { keys, entries } => {
-                keys.key(row).map_or(0..0, |key| entries.text(key))
+                keys.key(row).map_or(0..0, |key| entries.place(key))
             }
             _ => 0..0,
         });
@@ -103,11 +140,20 @@ impl HeldColumn<'_> {
     }
 
     fn has_text(&self) -> bool {
-        use HeldValues::{Fixed, Keyed, LongText, Text};
+        use HeldValues::{Fixed, Keyed, LongText, Text, Views};
         matches!(
             self.values,
-            Text { .. } | LongText { .. } | Fixed { .. } | Keyed { .. }
+            Text { .. } | LongText { .. } | Views { .. } | Fixed { .. } | Keyed { .. }
         )
+    }
+
+    /// Whether scans copy its text, as it does not lie in one place.
+    pub fn is_copied(&self) -> bool {
+        match &self.values {
+            HeldValues::Views { .. } => true,
+            HeldValues::Keyed { entries, .. } => entries.is_copied(),
+            _ => false,
+        }
     }
 }
 
@@ -155,6 +201,8 @@ struct Room {
     starts: Vec<u32>,
     lengths: Vec<u32>,
     base: usize,
+    /// The texts themselves, of a column whose text is copied.
+    text: Vec<u8>,
 }
 
 impl HeldScan {
@@ -202,6 +250,7 @@ impl HeldScan {
         batch_rows
             .saturating_mul(input.columns.len() * VALUE_BYTES + 1)
             .saturating_add(input.parts.len() * PART_BYTES)
+            .saturating_add((input.copied as usize).saturating_mul(input.text_bytes as usize))
     }
 
     /// Lend the next rows, or claim a part.
@@ -332,6 +381,7 @@ impl Room {
             HeldValues::I128(values) => self.checked(&values[rows], |value| {
                 i128::from_le_bytes(value).try_into().ok()
             })?,
+            _ if column.is_copied() => self.copy(column, rows),
             HeldValues::LongText { .. } | HeldValues::Fixed { .. } | HeldValues::Keyed { .. } => {
                 self.places(column, rows)?;
             }
@@ -339,7 +389,8 @@ impl Room {
             | HeldValues::I64(_)
             | HeldValues::F32(_)
             | HeldValues::F64(_)
-            | HeldValues::Text { .. } => {}
+            | HeldValues::Text { .. }
+            | HeldValues::Views { .. } => {}
         }
         Ok(())
     }
@@ -362,9 +413,25 @@ impl Room {
         Ok(())
     }
 
+    /// The texts of `rows`, one after another.
+    fn copy(&mut self, column: &HeldColumn<'_>, rows: Range<usize>) {
+        let texts = || rows.clone().map(|row| column.text(row));
+        refill(&mut self.lengths, texts().map(|text| text.len() as u32));
+        let mut end = 0;
+        let starts = self.lengths.iter().map(|len| {
+            let start = end;
+            end += len;
+            start
+        });
+        refill(&mut self.starts, starts);
+        self.text.clear();
+        self.text.reserve_exact(end as usize);
+        texts().for_each(|text| self.text.extend_from_slice(text));
+    }
+
     /// Where each text of `rows` is, from the first byte that one of them is at.
     fn places(&mut self, column: &HeldColumn<'_>, rows: Range<usize>) -> WcolResult<()> {
-        let texts = || rows.clone().map(|row| column.text(row));
+        let texts = || rows.clone().map(|row| column.place(row));
         let filled = texts().filter(|text| !text.is_empty());
         self.base = filled.map(|text| text.start).min().unwrap_or(0);
         let last = texts().map(|text| text.end).max().unwrap_or(0);
@@ -425,7 +492,9 @@ impl Room {
             HeldValues::LongText { bytes, .. } | HeldValues::Fixed { bytes, .. } => {
                 self.placed(id, bytes, nulls)
             }
+            HeldValues::Views { .. } => self.placed(id, &self.text, nulls),
             HeldValues::Keyed { entries, .. } => match entries.values {
+                HeldValues::Views { .. } => self.placed(id, &self.text, nulls),
                 HeldValues::Text { bytes, .. }
                 | HeldValues::LongText { bytes, .. }
                 | HeldValues::Fixed { bytes, .. } => self.placed(id, bytes, nulls),

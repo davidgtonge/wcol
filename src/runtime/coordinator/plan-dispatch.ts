@@ -7,19 +7,20 @@
 import { decodeExecutionPlanWire, type ExecutionPlan } from "../execution-graph.ts";
 import { wasmLastError, wasmMemoryOffset, wasmMemoryU8 } from "../host/wasm.ts";
 import { plannerWasm, type PlannerWasm, type WcolStreamWasm } from "../host/wasm-stream.ts";
+import { WcolError } from "../error-class.ts";
 
 /** Range reads of one object. */
 export type ReadAt = (offset: number, length: number) => Promise<Uint8Array>;
 
 /** Footer bytes of a Parquet object: the last 8 bytes are `u32 footer length` + `PAR1`. */
 export async function readParquetFooter(read: (offset: number, length: number) => Uint8Array | Promise<Uint8Array>, fileSize: number): Promise<Uint8Array> {
-  if (fileSize < 12) throw new Error("file is too small to be Parquet");
+  if (fileSize < 12) throw new WcolError("bad_input", "file is too small to be Parquet");
   const tail = await read(fileSize - 8, 8);
   const magic = String.fromCharCode(...tail.subarray(4, 8));
-  if (magic !== "PAR1") throw new Error("missing Parquet footer magic");
+  if (magic !== "PAR1") throw new WcolError("bad_input", "missing Parquet footer magic");
   const len = new DataView(tail.buffer, tail.byteOffset, 8).getUint32(0, true);
-  if (len === 0 || len > fileSize - 12) throw new Error("invalid Parquet footer length");
-  if (len > 32 * 1024 * 1024) throw new Error(`parquet footer of ${len} bytes is unreasonably large`);
+  if (len === 0 || len > fileSize - 12) throw new WcolError("bad_input", "invalid Parquet footer length");
+  if (len > 32 * 1024 * 1024) throw new WcolError("refused", `parquet footer of ${len} bytes is unreasonably large`);
   return read(fileSize - 8 - len, len);
 }
 
@@ -38,10 +39,10 @@ export function resultJson(
 ): string {
   if (plan.kind === "graph" && plan.rootOutput === "json") return new TextDecoder().decode(bytes);
   const wasm = plannerWasm(module, "wcol_result_json");
-  if (plan.resultColumns.byteLength === 0) throw new Error("plan has no result columns");
+  if (plan.resultColumns.byteLength === 0) throw new WcolError("bug", "plan has no result columns");
   const total = plan.resultColumns.byteLength + bytes.byteLength;
   const ptr = wasm.wcs_alloc(total);
-  if (!ptr) throw new Error(`wcs_alloc failed for ${total} bytes`);
+  if (!ptr) throw new WcolError("retryable", `wcs_alloc failed for ${total} bytes`);
   try {
     const mem = wasmMemoryU8(wasm, ptr, total);
     mem.set(plan.resultColumns, 0);
@@ -110,7 +111,7 @@ function callPlanner(module: WcolStreamWasm, call: PlannerCall, parts: readonly 
   const wasm: PlannerWasm = plannerWasm(module, call);
   const length = parts.reduce((n, part) => n + part.byteLength, 0);
   const ptr = wasm.wcs_alloc(length);
-  if (!ptr) throw new Error(`wcs_alloc failed for a ${length}-byte ${call} request`);
+  if (!ptr) throw new WcolError("retryable", `wcs_alloc failed for a ${length}-byte ${call} request`);
   try {
     const input = wasmMemoryU8(wasm, ptr, length);
     let at = 0;
@@ -188,6 +189,9 @@ export type JobPlanRequest = {
   hashReducers?: number;
 };
 
+/** Rows a scan decodes at a time unless the request says: `BATCH_ROWS` in `rust/wcol/src/query.rs`. */
+export const BATCH_ROWS = 32_768;
+
 /**
  * The `wcol_plan_job` request bytes (Rust `plan_job_wire`): the root rows of the job's steps run
  * so far, then the request (`parse_plan_request`).
@@ -217,7 +221,7 @@ function encodeJobPlanRequest(options: JobPlanRequest, steps: readonly Uint8Arra
   u32(steps.length);
   for (const step of steps) bytes(step);
   u32(options.maxNodes);
-  u32(options.batchRows ?? 32_768);
+  u32(options.batchRows ?? BATCH_ROWS);
   bytes(body);
   u32(options.footers.length);
   for (const footer of options.footers) {
@@ -234,6 +238,13 @@ function encodeJobPlanRequest(options: JobPlanRequest, steps: readonly Uint8Arra
   if (options.hashReducers != null) u32(options.hashReducers);
   return input;
 }
+
+/** `encode_job_plan`'s kinds (`rust/wcol-plan/src/plan/job_plan/wire.rs`); a step's graph is not the job's last. */
+const PLAN_JSON = 0;
+const PLAN_PARQUET = 1;
+const PLAN_MODEL = 3;
+const PLAN_JSON_STEP = 4;
+const PLAN_PARQUET_STEP = 5;
 
 /** The job's next graph, after its steps run so far gave `steps`, their root rows in order. */
 export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest, steps: readonly Uint8Array[] = []): JobPlan {
@@ -256,21 +267,22 @@ export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest, steps: re
     kind: out[pos] === 0 ? "estimate" : "upper_bound",
     bytes: Number(outView.getBigUint64(pos + 1, true)),
   });
-  switch (out[0]) {
-    case 0:
-    case 4: {
+  const kind = out[0];
+  switch (kind) {
+    case PLAN_JSON:
+    case PLAN_JSON_STEP: {
       const rowCap = read32();
       const graphWire = readBytes().slice();
-      return { kind: "json", rowCap, graph: decodeExecutionPlanWire(graphWire), graphWire, step: out[0] === 4, groupBytes: groupBytes() };
+      return { kind: "json", rowCap, graph: decodeExecutionPlanWire(graphWire), graphWire, step: kind === PLAN_JSON_STEP, groupBytes: groupBytes() };
     }
-    case 1:
-    case 5: {
+    case PLAN_PARQUET:
+    case PLAN_PARQUET_STEP: {
       const bucket = text();
       const prefix = text();
       const graphWire = readBytes().slice();
-      return { kind: "parquet", bucket, prefix, graph: decodeExecutionPlanWire(graphWire), graphWire, step: out[0] === 5, groupBytes: groupBytes() };
+      return { kind: "parquet", bucket, prefix, graph: decodeExecutionPlanWire(graphWire), graphWire, step: kind === PLAN_PARQUET_STEP, groupBytes: groupBytes() };
     }
-    case 3: {
+    case PLAN_MODEL: {
       const name = text();
       const numClusters = read32();
       const maxIterations = read32();
@@ -286,7 +298,7 @@ export function planJob(wasm: WcolStreamWasm, options: JobPlanRequest, steps: re
       };
     }
     default:
-      throw new Error(`unknown job plan kind ${out[0]}`);
+      throw new WcolError("bug", `unknown job plan kind ${kind}`);
   }
 }
 

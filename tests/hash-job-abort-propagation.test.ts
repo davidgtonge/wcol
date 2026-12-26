@@ -96,7 +96,7 @@ describe("hash job failure propagation", () => {
 
   it("a task whose pool cannot open fails, and refuses its edges and seal with that failure", async (t) => {
     const { graph, readAt } = await countByKey(t, { select: "SELECT 1 AS k FROM range(256)" }, { maxNodes: 1, batchRows: 128 });
-    const task = { taskId: 1, slot: 1, program: new Uint8Array([1, 2, 3]) };
+    const task = { taskId: 1, slot: 1, kind: "reducer" as const, program: new Uint8Array([1, 2, 3]) };
     const prepared = await inProcess(graph, readAt).prepareTask(task, 2, { kind: "sink" });
     const stream = new ReadableStream<Uint8Array>();
     const accepted = await prepared.accept(0, stream).then(() => undefined, (error: unknown) => error);

@@ -9,6 +9,7 @@ import type { JobSource } from "../../../src/runtime/coordinator/plan-dispatch.t
 import { containerPlanKnobs, parseReducerRequest, type ReducerRequest } from "./reducer-choice.ts";
 import type { GraphJobEnv } from "./record.ts";
 import { wholeSetting } from "./settings.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 
 export type JobRequest = {
   /** The body as the planner reads it. */
@@ -46,7 +47,7 @@ export function jobLimits(
   const largest = env.WCOL_MAX_CONTAINER_INSTANCE?.trim() || "standard-3";
   const maxContainerInstance = CONTAINER_INSTANCES.find((name) => name === largest);
   if (!maxContainerInstance) {
-    throw new Error(`WCOL_MAX_CONTAINER_INSTANCE must be one of ${CONTAINER_INSTANCES.join(", ")}, not ${JSON.stringify(largest)}`);
+    throw new WcolError("bug", `WCOL_MAX_CONTAINER_INSTANCE must be one of ${CONTAINER_INSTANCES.join(", ")}, not ${JSON.stringify(largest)}`);
   }
   return {
     maxNodes: wholeSetting(env, "WCOL_MAX_NODES", 32, 1),

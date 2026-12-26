@@ -9,6 +9,7 @@ use crate::program::codec::{
 use crate::program::compute::{decode_computed, encode_computed, Computed};
 use crate::program::stream_program::{encode_catalog, plan_header, PlanCursor, OP_JOIN};
 use crate::tasks::scan::program::{decode_output, encode_output, ScanOutput};
+use wcol_data::catalog::PhysicalType::{Boolean, Int32, Int64};
 use wcol_data::catalog::{CatalogColumn, ColumnKind, Logical, MAX_GROUP_KEYS};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_predicate::Predicate;
@@ -94,7 +95,9 @@ impl JoinProgram {
             let column = self.catalog.get(column as usize)?;
             match (column.kind, column.logical) {
                 (ColumnKind::Text, _) => Some((ColumnKind::Text, Logical::None)),
-                (ColumnKind::Number, _) if !matches!(column.physical, 0..=2) => None,
+                (ColumnKind::Number, _) if !matches!(column.physical, Boolean | Int32 | Int64) => {
+                    None
+                }
                 // Plain integers of any width are one type: each is its stored value.
                 (ColumnKind::Number, Logical::Integer { .. }) => {
                     Some((ColumnKind::Number, Logical::None))

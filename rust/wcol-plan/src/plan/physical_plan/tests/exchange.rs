@@ -30,7 +30,7 @@ fn sort_and_limit_run_after_the_final_aggregate() {
         panic!("{plan:?}");
     };
     assert_eq!((&merge.sort, merge.limit), (&sort, limit));
-    assert_eq!(merge.sink, Sink::Rows);
+    assert_eq!(merge.sink, Sink::ROWS);
 }
 
 #[test]
@@ -67,7 +67,7 @@ fn a_sorted_limited_row_scan_runs_on_every_node_then_one_root() {
             sort: logical.sort.clone(),
             limit: logical.limit,
             project: None,
-            sink: Sink::Rows,
+            sink: Sink::ROWS,
         }
     );
     assert_eq!(
@@ -156,7 +156,11 @@ fn windowed(windows: Vec<Window>, config: &PhysicalPlannerConfig) -> Shape {
         ..scan(vec![0, 1, 2])
     };
     let mut meta = catalog(nearby_groups());
-    meta.leaf_physical = vec![2, 2, 2];
+    meta.leaf_physical = vec![
+        Some(PhysicalType::Int64),
+        Some(PhysicalType::Int64),
+        Some(PhysicalType::Int64),
+    ];
     placed(lower_to_physical(&logical, &meta, &nodes(2), config).unwrap()).shape
 }
 

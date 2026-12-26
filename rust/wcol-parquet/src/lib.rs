@@ -14,21 +14,25 @@ mod bytes;
 pub mod clock;
 pub mod codec;
 pub mod column;
-pub mod counters;
+mod counters;
 pub mod decode;
 pub mod delta;
+// Public for the inliner, not for callers: private, its kernels are inlined into
+// `ChunkReader::fill` before their own loops are, and a PLAIN byte-array LIKE runs 8 more
+// instructions a row (Q20 and Q23, +1.3% and +0.3%).
 pub mod dispatch;
 pub mod encoding;
 pub mod footer;
 pub mod footer_plan;
 pub mod levels;
 pub mod page;
-pub mod physical_type;
 pub mod predicate;
 mod scanner;
 pub mod schedule;
 pub mod selection;
-pub mod state;
+mod state;
+#[cfg(feature = "test-support")]
+mod test_support;
 #[cfg(test)]
 mod testing;
 mod writer;
@@ -48,14 +52,14 @@ pub use budget::{
 };
 pub use clock::SourceNs;
 pub use counters::Counters;
-#[cfg(not(target_arch = "wasm32"))]
-pub use footer_plan::open_plan;
 pub use footer_plan::{
     leaf_byte_bounds, leaf_dictionary_bytes, leaf_distinct_upper, leaf_int_bounds, leaf_null_free,
     plan_footer, Leaf, Plan,
 };
 pub use scanner::Scanner;
 pub use state::{plan_fusion, ColumnPlan, ColumnRole, Fusion, FusionPlan, Listed, PageKernel};
+#[cfg(feature = "test-support")]
+pub use test_support::open_plan;
 pub use writer::{sink_columns, FileFooter, ParquetEncode, ParquetEncodeConfig, ParquetSinkColumn};
 
 /// What a scan decodes, and the memory it may use. [`bytes_for`] is the sum.

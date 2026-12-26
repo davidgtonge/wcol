@@ -393,7 +393,7 @@ fn min_max_need_bounds_on_every_chunk() {
                 })
                 .collect(),
         );
-        meta.leaf_physical = vec![1];
+        meta.leaf_physical = vec![Some(PhysicalType::Int32)];
         lower_to_physical(
             &min_max,
             &meta,

@@ -11,26 +11,61 @@ use wcol_exec::tasks::join::decode_join_program;
 use wcol_exec::tasks::reduce::program::decode_hash_reducer_program;
 use wcol_exec::tasks::scan::program::decode_scan_program;
 
-/// Host wire tag: execution graph v1 (replaces legacy dispatch tags 1–3).
-pub const WIRE_TAG_EXECUTION_GRAPH_V1: u8 = 4;
-/// Same body as v1, plus a partition id on every edge.
-pub const WIRE_TAG_EXECUTION_GRAPH_V2: u8 = 5;
-/// V2 body plus output plan and finaliser trailer.
-pub const WIRE_TAG_EXECUTION_GRAPH_V3: u8 = 6;
 /// Host wire tag: a footer-only answer, its row frames.
 pub const WIRE_TAG_FOOTER_ROWS: u8 = 0;
+/// Host wire tag: an execution graph. Earlier layouts had tags 1 to 6; none is read.
+pub const WIRE_TAG_EXECUTION_GRAPH: u8 = 7;
 
-/// The output trailer's format and object key bytes, always these. They stay on the wire: a job's
-/// graph is stored in R2, and recovery may read it back after a later deploy.
-const OUTPUT_FORMAT_PARQUET: u8 = 1;
-const NO_OBJECT_KEY: u8 = 0;
+/// What a host must know of a task to place and wire it, so that it never reads the program's
+/// bytes. `tests/fixtures/graph-wire.json` names each kind's byte for the TypeScript decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskKind {
+    Scan,
+    /// Runs on the job's reducers, which may be containers.
+    Reducer,
+    Join,
+    Finaliser,
+    /// A finaliser that writes one reducer's final groups as they come, on that reducer's slot.
+    ShardExport,
+}
+
+impl TaskKind {
+    pub fn of(program: &TaskProgram) -> Self {
+        match program {
+            TaskProgram::Scan(_) => Self::Scan,
+            TaskProgram::Reducer(_) => Self::Reducer,
+            TaskProgram::Join(_) => Self::Join,
+            TaskProgram::Finaliser(finaliser) => match finaliser.input {
+                FinaliseInput::Stream => Self::ShardExport,
+                FinaliseInput::Merge { .. } | FinaliseInput::Rows => Self::Finaliser,
+            },
+        }
+    }
+
+    pub fn wire_byte(self) -> u8 {
+        match self {
+            Self::Scan => 0,
+            Self::Reducer => 1,
+            Self::Join => 2,
+            Self::Finaliser => 3,
+            Self::ShardExport => 4,
+        }
+    }
+}
+
+/// A count or a byte length, as the wire's `u32`. It cannot truncate: each one is at most the
+/// length of the wire it is written into, and a wire reaches a host only through
+/// `host_ffi::set_plan_output`, which refuses one over 4 GiB.
+fn push_len(out: &mut Vec<u8>, len: usize) {
+    out.extend_from_slice(&(len as u32).to_le_bytes());
+}
 
 pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
     match plan {
         ExecutionPlan::Footer(rows) => {
             let mut out = Vec::with_capacity(5 + rows.len());
             out.push(WIRE_TAG_FOOTER_ROWS);
-            out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+            push_len(&mut out, rows.len());
             out.extend_from_slice(rows);
             out
         }
@@ -42,45 +77,35 @@ pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
             output,
             finalizer,
         } => {
-            let partitioned = edges.iter().any(|edge| edge.partition != WHOLE_STREAM);
-            let use_v3 = output.is_some() || !matches!(finalizer, OutputFinalizer::None);
-            let mut out = Vec::new();
-            out.push(if use_v3 {
-                WIRE_TAG_EXECUTION_GRAPH_V3
-            } else if partitioned {
-                WIRE_TAG_EXECUTION_GRAPH_V2
-            } else {
-                WIRE_TAG_EXECUTION_GRAPH_V1
-            });
-            out.extend_from_slice(&(tasks.len() as u32).to_le_bytes());
+            let mut out = vec![WIRE_TAG_EXECUTION_GRAPH];
+            push_len(&mut out, tasks.len());
             for task in tasks {
                 out.extend_from_slice(&task.id.to_le_bytes());
-                out.extend_from_slice(&task.slot.0.to_le_bytes());
+                out.extend_from_slice(&task.slot.wire().to_le_bytes());
+                out.push(TaskKind::of(&task.program).wire_byte());
                 out.extend_from_slice(&task.request_count.to_le_bytes());
                 out.extend_from_slice(&task.fetched_bytes.to_le_bytes());
                 let program = task.program.encode();
-                out.extend_from_slice(&(program.len() as u32).to_le_bytes());
+                push_len(&mut out, program.len());
                 out.extend_from_slice(&program);
                 // Run-time work: group (u32::MAX for none), then the task's own unit ids.
                 match &task.work {
                     None => out.extend_from_slice(&u32::MAX.to_le_bytes()),
                     Some(work) => {
-                        out.extend_from_slice(&work.group.to_le_bytes());
-                        out.extend_from_slice(&(work.own_units.len() as u32).to_le_bytes());
+                        out.extend_from_slice(&work.group.packed().to_le_bytes());
+                        push_len(&mut out, work.own_units.len());
                         for unit in &work.own_units {
                             out.extend_from_slice(&unit.to_le_bytes());
                         }
                     }
                 }
             }
-            out.extend_from_slice(&(edges.len() as u32).to_le_bytes());
+            push_len(&mut out, edges.len());
             for edge in edges {
                 out.extend_from_slice(&edge.from.to_le_bytes());
                 out.extend_from_slice(&edge.to.to_le_bytes());
                 out.push(edge.transport.wire_byte());
-                if partitioned || use_v3 {
-                    out.extend_from_slice(&edge.partition.to_le_bytes());
-                }
+                out.extend_from_slice(&edge.stream.wire().to_le_bytes());
             }
             out.extend_from_slice(&root_task_id.to_le_bytes());
             out.push(match root_output {
@@ -88,9 +113,7 @@ pub fn encode_execution_plan_wire(plan: &ExecutionPlan) -> Vec<u8> {
                 RootOutputKind::Parquet => 1,
                 RootOutputKind::Json => 2,
             });
-            if use_v3 {
-                encode_output_trailer(&mut out, output.as_ref(), finalizer);
-            }
+            encode_output_trailer(&mut out, output.as_ref(), finalizer);
             out
         }
     }
@@ -110,8 +133,8 @@ pub fn decode_task_program(program: &[u8]) -> WcolResult<TaskProgram> {
     }
 }
 
-pub(super) fn push_wire_str(out: &mut Vec<u8>, text: &str) {
-    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+fn push_wire_str(out: &mut Vec<u8>, text: &str) {
+    push_len(out, text.len());
     out.extend_from_slice(text.as_bytes());
 }
 
@@ -122,7 +145,6 @@ pub(super) fn encode_output_trailer(
 ) {
     if let Some(plan) = output {
         out.push(1);
-        out.push(OUTPUT_FORMAT_PARQUET);
         out.push(match plan.layout {
             crate::plan::output_plan::OutputLayout::SingleFile => 0,
             crate::plan::output_plan::OutputLayout::Partitioned => 1,
@@ -130,7 +152,6 @@ pub(super) fn encode_output_trailer(
         });
         push_wire_str(out, &plan.destination.bucket);
         push_wire_str(out, &plan.destination.prefix);
-        out.push(NO_OBJECT_KEY);
     } else {
         out.push(0);
     }
@@ -138,7 +159,7 @@ pub(super) fn encode_output_trailer(
         OutputFinalizer::None => out.push(0),
         OutputFinalizer::ConcatParquet { partition_order } => {
             out.push(1);
-            out.extend_from_slice(&(partition_order.len() as u32).to_le_bytes());
+            push_len(out, partition_order.len());
             for id in partition_order {
                 out.extend_from_slice(&id.to_le_bytes());
             }

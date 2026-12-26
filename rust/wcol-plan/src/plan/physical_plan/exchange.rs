@@ -55,9 +55,9 @@ pub(super) fn aggregate_exchange(
     hash: &HashAggregateConfig,
     rows: Rows,
     metadata: &ParquetMetadataCatalog,
-    shards: bool,
+    writers: Writers,
 ) -> Result<Option<Partitioning>, PlaceError> {
-    let exchange = hash_exchange_for(plan, hash, rows, metadata, shards)?;
+    let exchange = hash_exchange_for(plan, hash, rows, metadata, writers)?;
     let group_by = plan
         .aggregate()
         .map_or(&[][..], |agg| agg.group_by.as_slice());
@@ -193,7 +193,7 @@ pub(super) const GROUP_ONLY_DISTINCT_MIN_GROUPS: u64 = 4096;
 pub(super) const FEW_VALUES_DICTIONARY_BYTES: u64 = 64 * 1024;
 
 /// Every chunk of `column` is dictionary-encoded with a small dictionary.
-pub(super) fn few_valued_key(column: u32, metadata: &ParquetMetadataCatalog) -> bool {
+pub(crate) fn few_valued_key(column: u32, metadata: &ParquetMetadataCatalog) -> bool {
     metadata
         .leaf_dictionary_bytes
         .get(column as usize)
@@ -226,14 +226,14 @@ pub(super) fn many_groups(
 }
 
 /// The hash exchange of an aggregate: its keys and partitions, at least two, or `None` for the
-/// gather plan. `shards`: the result is written as one Parquet shard per partition, so there are
-/// no more of them than memory holds writers for.
+/// gather plan. With a writer for each partition there are no more of them than memory holds
+/// writers for.
 pub(super) fn hash_exchange_for(
     plan: &WcolLogicalPlan,
     hash: &HashAggregateConfig,
     rows: Rows,
     metadata: &ParquetMetadataCatalog,
-    shards: bool,
+    writers: Writers,
 ) -> Result<Option<(HashKeys, u32)>, PlaceError> {
     let leaf_physical = metadata.leaf_physical.as_slice();
     let Some(agg) = plan.aggregate() else {
@@ -291,7 +291,10 @@ pub(super) fn hash_exchange_for(
             // Each family has its own reducers: the most in all are shared between them. A
             // partition written as a shard is one shard whatever its families.
             let mut hash = hash.clone();
-            let shards = if shards { hash.max_shards } else { u32::MAX };
+            let shards = match writers {
+                Writers::EachPartition => hash.max_shards,
+                Writers::One => u32::MAX,
+            };
             hash.max_reducers = (hash.max_reducers / families)
                 .min(shards)
                 .clamp(1, port_cap);

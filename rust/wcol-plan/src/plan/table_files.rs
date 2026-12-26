@@ -3,6 +3,7 @@
 
 use crate::plan::refusal::bad_input;
 use std::sync::Arc;
+use wcol_data::catalog::PhysicalType;
 
 use wcol_data::catalog::{CatalogColumn, ColumnKind};
 use wcol_data::error::WcolResult;
@@ -12,7 +13,6 @@ use wcol_parquet::Plan;
 #[cfg(feature = "csv")]
 use crate::plan::csv::CsvFile;
 use crate::plan::physical_plan::ParquetMetadataCatalog;
-use crate::plan::refusal::physical_name;
 
 /// One of a job's files, shared, as a long-lived host keeps what it read of them between jobs.
 #[derive(Clone, Debug)]
@@ -126,7 +126,7 @@ impl<'a> TableFiles<'a> {
         };
         let column = |(leaf, null_free): (&Leaf, bool)| CatalogColumn {
             name: leaf.name.clone(),
-            kind: match wcol_parquet::physical_type::is_bytes(leaf.physical) {
+            kind: match PhysicalType::is_bytes(leaf.physical) {
                 true => ColumnKind::Text,
                 false => ColumnKind::Number,
             },
@@ -201,7 +201,7 @@ fn declared(leaf: &Leaf) -> String {
     format!(
         "{} {levels} {}{} ({})",
         leaf.name,
-        physical_name(leaf.physical),
+        leaf.physical.name(),
         width.unwrap_or_default(),
         leaf.logical
     )

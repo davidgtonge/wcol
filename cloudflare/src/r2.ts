@@ -4,6 +4,7 @@
 
 import type { R2MultipartSession } from "../../src/runtime/host/ports/r2-write.ts";
 import type { R2OutputBucket } from "../../src/runtime/host/ports/r2-bucket.ts";
+import { WcolError } from "../../src/runtime/error-class.ts";
 
 export type { R2MultipartUpload, R2OutputBucket, R2UploadedPart } from "../../src/runtime/host/ports/r2-bucket.ts";
 
@@ -11,7 +12,7 @@ export type { R2MultipartUpload, R2OutputBucket, R2UploadedPart } from "../../sr
 export function r2BindingSession(bucket: R2OutputBucket, key: string): R2MultipartSession {
   return {
     async create(objectKey) {
-      if (objectKey !== key) throw new Error("r2 session key mismatch");
+      if (objectKey !== key) throw new WcolError("bug", "r2 session key mismatch");
       const upload = await bucket.createMultipartUpload(key);
       return upload.uploadId;
     },

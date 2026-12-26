@@ -191,7 +191,7 @@ fn page_compact_keeps_each_column_type_in_the_built_footer() {
     let types: Vec<(String, i32)> = out_plan
         .leaves
         .iter()
-        .map(|leaf| (leaf.name.clone(), leaf.physical))
+        .map(|leaf| (leaf.name.clone(), leaf.physical.code()))
         .collect();
     assert_eq!(
         types,

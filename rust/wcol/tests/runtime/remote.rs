@@ -181,6 +181,21 @@ fn several_files_and_a_join_with_one_here_read_as_files_here() {
 }
 
 #[test]
+fn a_file_elsewhere_that_is_not_parquet_is_named() {
+    let words = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let server = serve_file(&words, |_| "\"1\"".into());
+    let ran = wcol(&[
+        &format!("{server}/words.parquet"),
+        "SELECT COUNT(*) FROM hits",
+    ]);
+    assert!(!ran.ok);
+    assert_eq!(
+        ran.err.trim_end(),
+        format!("{server}/words.parquet: not a Parquet file")
+    );
+}
+
+#[test]
 fn a_file_that_changes_under_a_query_fails_it() {
     let asked = AtomicU32::new(0);
     let server = serve_file(&hits(), move |_| {

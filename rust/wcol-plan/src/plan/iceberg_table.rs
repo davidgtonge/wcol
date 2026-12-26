@@ -86,7 +86,9 @@ pub fn read_table(name: &str, sql: Option<&str>, read: &[&[u8]]) -> WcolResult<T
         .collect();
     let may_hold_rows = |ranges: &Ranges| {
         let ruled_out = |test: &Predicate| {
-            let column = columns.get(test.column() as usize);
+            let column = test
+                .column()
+                .and_then(|column| columns.get(column as usize));
             column.is_some_and(|column| ranges_rule_out(test, column.id, ranges))
         };
         reads.is_empty()
@@ -184,13 +186,9 @@ fn table_filters(name: &str, sql: &str, columns: &[Column]) -> Vec<Vec<Predicate
 }
 
 fn columns_tested(filter: &[Predicate], tested: &mut Vec<u32>) {
-    for predicate in filter {
-        match predicate {
-            Predicate::Or(branches) => {
-                (branches.iter()).for_each(|branch| columns_tested(branch, tested));
-            }
-            one if !tested.contains(&one.column()) => tested.push(one.column()),
-            _ => {}
+    for column in filter.iter().flat_map(Predicate::columns) {
+        if !tested.contains(&column) {
+            tested.push(column);
         }
     }
 }

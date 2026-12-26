@@ -318,7 +318,7 @@ mod tests {
         let id = wcol_data::catalog::CatalogColumn {
             name: "id".into(),
             kind: wcol_data::catalog::ColumnKind::Number,
-            physical: 2,
+            physical: wcol_data::catalog::PhysicalType::Int64,
             type_length: 0,
             logical: wcol_data::catalog::Logical::None,
             max_def: 0,

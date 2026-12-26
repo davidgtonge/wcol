@@ -2,7 +2,7 @@
 //! gives a scan.
 
 use super::{computed_catalog_column, lower_rows, row_id_catalog_column, NodeProgram, Table};
-use crate::plan::execution_graph::TaskWork;
+use crate::plan::execution_graph::{TaskWork, WorkGroup};
 use crate::plan::logical::WcolLogicalPlan;
 use crate::plan::physical_plan::{
     row_id_column, rows_kept, PhysicalPlannerConfig, ScanPlan, Shape, MAX_GAP_BYTES,
@@ -313,12 +313,14 @@ pub(crate) fn node_programs(
                 table_objects.map_or(&[], |table| &table.objects),
             );
             best_units_first(&mut own_units, &program);
+            // Planned over its table's objects alone, it reads them where they stand in the job.
+            program.source.shift(table.first_source)?;
             // Units are of one object, whose scans share them.
             let source = program.source.input.source();
             let work = source
                 .filter(|_| !own_units.is_empty())
                 .map(|source| TaskWork {
-                    group: u32::from(source),
+                    group: WorkGroup::of(source),
                     own_units,
                 });
             Ok(NodeProgram {

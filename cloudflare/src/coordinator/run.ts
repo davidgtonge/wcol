@@ -30,6 +30,7 @@ import { abortAttempt, createNodeRemote } from "./node-remote.ts";
 import { recordFailure } from "./ledger.ts";
 import { beatingYield, watchStall } from "./renewal.ts";
 import { rememberSlots } from "./slots.ts";
+import { WcolError } from "../../../src/runtime/error-class.ts";
 
 /** What one execution of a prepared graph produced, for `finishPrepared` to commit. */
 export type GraphRun = {
@@ -185,7 +186,7 @@ async function runAttempt(
   const wasm = await ctx.wasm.load();
   const plan = prepared.plan;
   if (plan.kind === "model") {
-    if (!prepared.graph || plan.graph.kind !== "graph") throw new Error("CREATE MODEL requires a row execution graph");
+    if (!prepared.graph || plan.graph.kind !== "graph") throw new WcolError("bug", "CREATE MODEL requires a row execution graph");
     const run = () => runKMeansModel(ctx, job, prepared, attempt, report, wasm);
     return await report.timeline.span("iterativeModel", {}, run);
   }

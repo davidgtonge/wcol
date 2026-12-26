@@ -1,6 +1,6 @@
 //! Task programs: opcodes, cursor, catalog encoding.
 
-use wcol_data::catalog::{CatalogColumn, Logical, TimeUnit};
+use wcol_data::catalog::{CatalogColumn, Logical, PhysicalType, TimeUnit};
 use wcol_data::error::{WcolError, WcolResult};
 
 use super::codec::{read_u8, LogicalWireError};
@@ -139,7 +139,8 @@ impl<'a> PlanCursor<'a> {
                 1 => ColumnKind::Text,
                 _ => return Err(WcolError::from("column kind is invalid")),
             };
-            let physical = i32::from_le_bytes(cur.array()?);
+            let physical = PhysicalType::from_code(i32::from_le_bytes(cur.array()?))
+                .ok_or_else(|| WcolError::from("column physical type is invalid"))?;
             let type_length = i32::from_le_bytes(cur.array()?);
             let max_def = cur.u8()?;
             let max_rep = cur.u8()?;
@@ -254,7 +255,7 @@ pub fn encode_catalog(out: &mut Vec<u8>, catalog: &[CatalogColumn]) {
             wcol_data::catalog::ColumnKind::Text => 1u8,
         };
         out.push(kind);
-        out.extend_from_slice(&column.physical.to_le_bytes());
+        out.extend_from_slice(&column.physical.code().to_le_bytes());
         out.extend_from_slice(&column.type_length.to_le_bytes());
         out.push(column.max_def);
         out.push(column.max_rep);
@@ -299,7 +300,7 @@ mod tests {
         let column = |logical| CatalogColumn {
             name: "a.b".into(),
             kind: ColumnKind::Number,
-            physical: 1,
+            physical: PhysicalType::Int32,
             type_length: 0,
             logical,
             max_def: 1,
@@ -358,7 +359,7 @@ mod tests {
         let column = |name: String| CatalogColumn {
             name,
             kind: ColumnKind::Text,
-            physical: 6,
+            physical: PhysicalType::ByteArray,
             type_length: 0,
             logical: Logical::String,
             max_def: 1,

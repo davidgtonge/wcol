@@ -140,7 +140,7 @@ mod tests {
             columns: vec![CatalogColumn {
                 name: "v".into(),
                 kind: ColumnKind::Number,
-                physical: 2,
+                physical: wcol_data::catalog::PhysicalType::Int64,
                 type_length: 0,
                 logical: wcol_data::catalog::Logical::None,
                 max_def: 0,

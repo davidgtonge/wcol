@@ -1,5 +1,12 @@
 //! The `wcol` command (`wcol::command`).
 
+// Until the workspace's lint table asks for these of every crate.
+#![warn(
+    clippy::unwrap_used,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason
+)]
+
 use std::process::ExitCode;
 
 /// mimalloc, which `native_bench` measures; built with `alloc-track-native`, the counting

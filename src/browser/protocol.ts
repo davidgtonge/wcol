@@ -14,6 +14,7 @@ export type QueryMessage = {
   table: string;
   source: PostedSource;
   memoryBytes?: number;
+  threads?: number;
   rowCap?: number;
 };
 

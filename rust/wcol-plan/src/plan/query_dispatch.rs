@@ -15,14 +15,14 @@ use crate::plan::physical_plan::{
     lower_to_physical, Merge, ParquetMetadataCatalog, PhysicalPlannerConfig, ScanPlan, Shape, Sink,
     WcolPhysicalPlan,
 };
-use crate::plan::refusal::refused;
+use crate::plan::refusal::UNSUPPORTED;
 use crate::plan::result::{
     export_steps, finalize_steps, result_columns, row_file, row_frames, row_steps,
     window_root_steps, window_task_steps,
 };
 use crate::plan::sql_parser::{
     arrange, break_ties_at_limit, inline, parse_query, plan_lowered, unnest, Column, Names,
-    NumberKind, OutputItem, PlanError, Query, SelectItem, TableShape, Written,
+    NumberKind, Numbers, OutputItem, PlanError, Query, SelectItem, TableShape, Written,
 };
 use crate::plan::table_files::TableFiles;
 use wcol_aggregate::agg::AggError;
@@ -259,8 +259,6 @@ pub(crate) fn lower_rows(
     }
 }
 
-const UNSUPPORTED: &str = "sql is not supported by the planner";
-
 /// [`parse_arranged`], its joins, set operations and EXISTS rewritten ([`unnest`]); the names
 /// the rewrites make up kept in `names`.
 pub(crate) fn parse_sql<'s>(
@@ -277,8 +275,7 @@ pub(crate) fn parse_arranged<'s>(
     tables: &[TableShape<'_>],
     names: &'s Names,
 ) -> WcolResult<Written<'s>> {
-    let mut written = parse_query(sql)
-        .map_err(|err| refused(format!("{UNSUPPORTED}: {} at {}", err.msg, err.at)))?;
+    let mut written = parse_query(sql)?;
     arrange(&mut written, tables, names).map_err(sql_error)?;
     Ok(written)
 }
@@ -331,9 +328,7 @@ pub(crate) fn leaf_columns<'a>(leaves: &'a [Leaf], numbers: &[NumberKind]) -> Ve
             } else {
                 ColumnKind::Number
             },
-            integer: PhysicalType::is_integer(leaf.physical),
-            narrow: leaf.physical == PhysicalType::Int32,
-            float: PhysicalType::is_float(leaf.physical).then(|| number(at)),
+            numbers: Numbers::of(leaf.physical, number(at)),
             print: print(leaf.logical),
             side: None,
         })
@@ -444,19 +439,12 @@ pub(crate) fn shape_graph(
             build_aggregate_graph(programs, merge, config, steps)
         }
         Shape::Hash {
-            partitioning,
+            keys,
+            partitions,
             merge,
         } => {
             let steps = merge_steps(merge, columns, catalog(&programs))?;
-            let keys = partitioning.partial_keys(&merge.aggregate.group_by);
-            build_hash_graph(
-                programs,
-                keys,
-                partitioning.partitions,
-                merge,
-                config,
-                steps,
-            )
+            build_hash_graph(programs, *keys, *partitions, merge, config, steps)
         }
     }
 }

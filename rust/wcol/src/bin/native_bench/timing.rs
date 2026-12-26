@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use wcol::native_job::GraphRun;
-use wcol::run_native::Memory;
 use wcol_exec::stream_pool::PipelineStats;
+use wcol_host::run_native::Memory;
 
 /// Group tables' bytes at their fullest, summed over the tables: groups, and each part's
 /// allocated and live bytes (`wcol_aggregate::table::TableMemory`). A macro, as this crate does

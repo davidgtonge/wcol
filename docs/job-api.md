@@ -152,10 +152,10 @@ do sleep 1; done
 
 `state` is `accepted`, `running`, `completed` or `failed`. The same answer holds:
 
-- for a finished JSON job, the `columns` and `rows`, under `result`;
+- for a finished JSON job, the `columns` and `rows`, under `result`, or `"resultKept": false` when [its rows were not kept](#rows-that-were-not-kept);
 - for a finished Parquet job, the number of files in `outputObjects` and their size in `outputBytes`;
 - for a failed job, `error` and `errorClass` ([errors](#errors));
-- how long each part took in `stages`, and what the job read in `usage`.
+- how long each part took in `stages`, and what the job read in `usage`. Both are of the attempt in `timingAttempt`, and are written after it ends: until that is the job's `executionAttempt`, they are an earlier attempt's.
 
 ## From JavaScript
 
@@ -201,6 +201,10 @@ If a request fails on the way, you cannot tell whether its job started. Give the
 
 A `jobId` of your own works the same way. If the rest of the request is different, both answer `409`.
 
+<a id="rows-that-were-not-kept"></a>
+
+A JSON job that is quick answers its rows on the request, and stores them after. If the request fails on the way and that write fails too, or you delete the job's files, the job is `completed` and its rows are gone. The job, and every repeat of its request, then has `"resultKept": false` and no `result`. Send the query as a new job, with another `idempotencyKey` or `jobId`.
+
 <a id="attempts-and-output-keys"></a>
 
 ## Attempts
@@ -231,9 +235,11 @@ An error is a JSON object with an `error` in words and an `errorClass`:
 | `errorClass` | Meaning |
 |---|---|
 | `refused` | WCOL does not run this query, or the data is outside its limits |
-| `bad_input` | The request or the data is wrong, such as an unknown column or a missing file |
+| `bad_input` | The request or the data is wrong, such as an unknown column, a missing file, or text that is not SQL |
 | `retryable` | Something in Cloudflare failed. Sending the job again may work |
 | `bug` | A mistake in WCOL. Please [report it](https://github.com/davidgtonge/wcol/issues) |
+
+WCOL reads a part of SQL, so most SQL it stops at is `refused`: it may be valid SQL that WCOL does not run. Text that DuckDB's parser refuses too is `bad_input`, and its `error` starts `invalid sql:`. That covers a string, a quoted name or a `/*` comment that never ends, an empty quoted name `""`, a backslash outside a string, and a `CASE` with no `WHEN`.
 
 The status follows the class, whether the job failed before it started or after. An error from a job that started has its `jobId` too. Five statuses say more than the class: `401`, `403`, `404` and `409` are `bad_input`, and `413` is `refused`.
 

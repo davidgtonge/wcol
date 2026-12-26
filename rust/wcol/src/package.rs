@@ -12,8 +12,8 @@ use wcol_plan::plan::job::{source_type, SOURCE_TYPES};
 
 use crate::native_job::default_scans;
 use crate::query::{Limits, Query, Table, Tables};
-use crate::run_native::Threads;
-use crate::usable_memory::usable_memory;
+use wcol_host::run_native::Threads;
+use wcol_host::usable_memory::usable_memory;
 
 /// What a package's error calls `class`.
 pub fn code(class: ErrorClass) -> &'static str {
@@ -130,7 +130,7 @@ fn table((name, files, types): &Named) -> WcolResult<Table> {
 /// Whether the CPU and the OS run x86-64-v3, which the packages are built for: a package asks
 /// before anything else of its own runs. `is_x86_feature_detected` would say yes unasked: the
 /// build assumes the features it asks about.
-#[allow(unsafe_code, reason = "CPUID")]
+#[expect(unsafe_code, reason = "CPUID")]
 #[cfg(target_arch = "x86_64")]
 pub fn cpu_runs_this() -> bool {
     use std::arch::x86_64::__cpuid_count;

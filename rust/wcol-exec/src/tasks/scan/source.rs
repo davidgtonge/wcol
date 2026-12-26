@@ -21,7 +21,7 @@ use crate::tasks::scan::program::absent::{self, ABSENT_SOURCE};
 use crate::tasks::scan::program::scanner::{
     error_class, scan_config, source_offset, Dictionaries, RowGroupAt,
 };
-use crate::transport::spill::HostAnswer;
+use crate::transport::spill::Grant;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_data::{WcolBatch, WcolColumn};
 use wcol_predicate::Predicate;
@@ -262,7 +262,7 @@ impl ParquetScan {
     /// Make at most one scanner step: tell it a finished read or the answer to its ask, and
     /// say what it needs. `views` holds a lent batch's columns.
     pub fn next<'s, 'v>(&'s mut self, views: &'v mut Vec<WcolColumn<'s>>) -> WcolResult<Next<'v>> {
-        if self.room.asked.is_some() {
+        if self.growth().is_some() {
             return Ok(Next::Grow);
         }
         let event = match self.finished.pop_front() {
@@ -359,13 +359,13 @@ impl ParquetScan {
 
     /// The host granted the growth [`Self::growth`] asks for, and the scanner's room grows by
     /// it, or refused it, which fails the scan as the page or dictionary did.
-    pub fn grown(&mut self, answer: HostAnswer) -> WcolResult<()> {
+    pub fn grown(&mut self, grant: Grant) -> WcolResult<()> {
         let (room, error) =
-            (self.room.asked.take()).ok_or("a scan's growth answered with none asked for")?;
+            (self.room.wanted.take()).ok_or("a scan's growth answered with none asked for")?;
         let describe = |error| describe(error, &self.names, &self.lending.row_groups);
         self.room
             .held
-            .answer(answer)
+            .answer(grant)
             .map_err(|refused| describe(error).context(refused))?;
         self.scanner.grow(room).map_err(describe)?;
         self.room.now = room;

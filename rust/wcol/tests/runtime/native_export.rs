@@ -12,8 +12,8 @@ use std::process::{Command, Output};
 
 use duckdb::duckdb_answers;
 use jobs::{
-    fixture_path, hits_subset_path, json_rows, same_answer, staged_answer, table_answer,
-    thread_counts, FileRun,
+    fixture_path, hits_subset_path, json_rows, same_answer, staged_answer, staged_tables_answer,
+    table_answer, thread_counts, FileRun,
 };
 use wcol::export::{
     parquet_job, run_export, Exported, Options, Progress, Target, Unfinished, Written,
@@ -1069,5 +1069,166 @@ fn a_date_past_what_a_file_holds_is_refused() {
         assert_eq!(err.class(), ErrorClass::Refused, "{err}");
         let past = "value 13343998895 does not fit INT32";
         assert!(err.to_string().ends_with(past), "{err}");
+    }
+}
+
+/// Export `sql` over `tables`, each a name and its file, by at most three scans and, where
+/// `reducers` says so, that many window tasks.
+fn export_tables(
+    tables: &[(&str, PathBuf)],
+    sql: &str,
+    target: Target,
+    reducers: Option<u32>,
+) -> WcolResult<Exported> {
+    let opened = tables.iter().map(|(_, path)| File::open(path).unwrap());
+    let files: Vec<File> = opened.collect();
+    let named: Vec<_> = (tables.iter())
+        .map(|(name, _)| NativeTable::one(name))
+        .collect();
+    let hints = PlannerHints::native(Some(BUDGET));
+    let job = parquet_job(&named, sql, &target, &Options::default(), hints);
+    let read = (tables.iter().zip(&files)).map(|((_, path), file)| table_file(path, file));
+    let request = PlanRequest {
+        max_nodes: 3,
+        batch_rows: 1024,
+        job,
+        files: read.collect::<WcolResult<_>>()?,
+        iceberg: Vec::new(),
+        append: None,
+        min_bytes_per_node: None,
+        hash_reducers: reducers,
+    };
+    let job = plan(&request)?;
+    let to = Unfinished::begin(target, &Progress::default())?;
+    let sources: Vec<_> = files.iter().map(Source::File).collect();
+    run_export(&sources, &request, &job, threads(), Some(BUDGET), to)
+}
+
+/// A window SUM is typed by its column in the scans' catalog, whatever the scans read: a file
+/// with no rows or none a filter keeps, a computed column, a join's other side, a union's
+/// second table, another window. Each answers and exports the same rows by one root and by
+/// four window tasks, in the sum's order, and its file holds an integer sum as INT64 and a
+/// float's as DOUBLE. Sums past BIGINT answer in the same order by both, as integers.
+#[test]
+fn a_window_sum_is_typed_over_whatever_its_scans_read() {
+    let folder = Folder::new("window-sums");
+    let join = "SELECT t.g, t.a, SUM(u.c) OVER (PARTITION BY t.g) AS s FROM t JOIN u \
+                ON t.g = u.g ORDER BY s, t.g, t.a";
+    let over = |sum: &str, from: &str| {
+        format!("SELECT g, a, SUM({sum}) OVER (PARTITION BY g) AS s FROM {from} ORDER BY s, g, a")
+    };
+    let counted = "(SELECT g, a, ROW_NUMBER() OVER (PARTITION BY g ORDER BY a) AS n FROM t) x";
+    let summed = "(SELECT g, a, SUM(b) OVER (PARTITION BY g) AS w FROM t) x";
+    let united = "(SELECT g, g AS a, c AS b FROM u UNION ALL SELECT g, a, a + b AS b FROM t) x";
+    // Each query, the tables it reads (`e` has no rows), its rows, and whether its sum is a float's.
+    let cases = [
+        (over("b", "t"), "e", 0, false),
+        (over("b", "t WHERE a > 1000"), "p", 0, false),
+        (over("a + b", "t"), "t", 40, false),
+        (join.to_string(), "tu", 40, false),
+        (over("n", counted), "t", 40, false),
+        (over("w", summed), "t", 40, false),
+        (over("b", united), "tu", 45, false),
+        (over("b * 0.5", "t"), "t", 40, true),
+    ];
+    let answered = |tables: &[(&str, PathBuf)], sql: &str, reducers| {
+        let run = FileRun {
+            table: "t",
+            types: &[],
+            batch_rows: 1024,
+            nodes: 3,
+            executor: threads(),
+            budget: Some(BUDGET),
+            hash_reducers: reducers,
+        };
+        let tables: Vec<_> = (tables.iter())
+            .map(|(name, path)| (*name, vec![path.clone()]))
+            .collect();
+        staged_tables_answer(&tables, sql, &run).map_err(|(_, err)| err)
+    };
+    for unit in [1000_i64, 1_000_000_000_000_000_000] {
+        let (t, u) = (folder.join("t.csv"), folder.join("u.csv"));
+        let (mut rows, mut right) = (String::from("g,a,b\n"), String::from("g,c\n"));
+        for i in 0..40_i64 {
+            rows += &format!("{},{i},{}\n", i % 5, (i % 5 + 1) * unit);
+        }
+        for g in 0..5_i64 {
+            right += &format!("{g},{}\n", (g + 1) * unit);
+        }
+        fs::write(&t, rows).unwrap();
+        fs::write(&u, right).unwrap();
+        let (parquet, empty) = (folder.join("t.parquet"), folder.join("e.parquet"));
+        let groups = Options {
+            target_row_group_rows: Some(8),
+            ..Options::default()
+        };
+        for (path, sql) in [
+            (&parquet, "SELECT * FROM t"),
+            (&empty, "SELECT * FROM t WHERE a < 0"),
+        ] {
+            let _ = fs::remove_file(path);
+            export(
+                &t,
+                sql,
+                Target::File(path.clone()),
+                &groups,
+                threads(),
+                BUDGET,
+            )
+            .unwrap();
+        }
+        for (at, (sql, reads, count, float)) in cases.iter().enumerate() {
+            let tables = match *reads {
+                "e" => vec![("t", empty.clone())],
+                "p" => vec![("t", parquet.clone())],
+                "tu" => vec![("t", t.clone()), ("u", u.clone())],
+                _ => vec![("t", t.clone())],
+            };
+            // A sum of sums past BIGINT has no table to be held in between its two graphs.
+            if unit > 1000 && sql.contains("AS w") {
+                continue;
+            }
+            let rows = json_rows(&answered(&tables, sql, None).unwrap(), false);
+            assert_eq!(rows.len(), *count, "{sql}");
+            let by_tasks = json_rows(&answered(&tables, sql, Some(4)).unwrap(), false);
+            assert_eq!(by_tasks, rows, "{sql}");
+            if unit > 1000 {
+                // Past BIGINT a sum prints as text: in order as the integers they are.
+                let sums = rows.iter().filter_map(|row| {
+                    let sum = row
+                        .rsplit_once(',')?
+                        .1
+                        .trim_end_matches(']')
+                        .trim_matches('"');
+                    sum.parse::<u128>().ok()
+                });
+                assert!(sums.is_sorted(), "{sql}: {rows:?}");
+                continue;
+            }
+            for reducers in [None, Some(4)] {
+                let out = folder.join(&format!("out-{at}-{}.parquet", reducers.is_some()));
+                let exported = export_tables(&tables, sql, Target::File(out.clone()), reducers)
+                    .unwrap_or_else(|err| panic!("{sql} by {reducers:?}: {err:?}"));
+                assert_eq!(exported.written.rows, *count as u64, "{sql}");
+                assert_eq!(read_back(&out, "SELECT * FROM t"), rows, "{sql}");
+                let physical = match float {
+                    true => PhysicalType::Double,
+                    false => PhysicalType::Int64,
+                };
+                let sum = file_columns(&out).pop().unwrap();
+                assert_eq!((sum.0.as_str(), sum.1), ("s", physical.code()), "{sql}");
+            }
+        }
+    }
+    // A CSV file of a header alone types no column a number: its SUM is refused, as it was.
+    let none = folder.join("none.csv");
+    fs::write(&none, "g,a,b\n").unwrap();
+    for reducers in [None, Some(4)] {
+        let refused = answered(&[("t", none.clone())], &over("b", "t"), reducers).unwrap_err();
+        assert_eq!(refused.class(), ErrorClass::Refused, "{refused:?}");
+        assert!(
+            refused.as_str().contains("not a plain number"),
+            "{refused:?}"
+        );
     }
 }

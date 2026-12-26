@@ -73,7 +73,7 @@ test('what a query fails with is the reply', async (t) => {
   const { url } = await served(t, { hits: HITS });
   const failed = await fetch(url, { method: 'POST', body: 'SELECT nope FROM hits' });
   assert.equal(failed.status, 400);
-  assert.deepEqual(await failed.json(), { code: 'WCOL_BAD_INPUT', error: 'unknown column' });
+  assert.deepEqual(await failed.json(), { code: 'WCOL_BAD_INPUT', error: 'unknown column "nope"' });
   assert.equal((await fetch(url)).status, 404);
 });
 

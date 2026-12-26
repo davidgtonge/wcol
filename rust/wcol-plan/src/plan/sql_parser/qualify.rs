@@ -244,7 +244,7 @@ fn side_named<'s, 'a, 't>(
     let mut sides = scope.sides.iter().filter(own);
     match (sides.next(), sides.next()) {
         (Some(side), None) => Ok(side),
-        (None, _) => Err(PlanError::UnknownTable),
+        (None, _) => Err(PlanError::UnknownTable(table.0.into())),
         (Some(_), Some(_)) => Err(PlanError::Invalid("a * of two tables of one name")),
     }
 }

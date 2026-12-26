@@ -17,38 +17,39 @@ use serde_json::{json, Value};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_http::Reply;
 
-use super::beside::{header_text, Beside};
-use super::executions::{Begun, Execution, Outcome, ROWS_BYTES};
-use super::output::Output;
-use super::result_set::ResultSet;
-use super::CATALOG;
-use crate::server::{Failed, Server};
+use crate::beside::{header_text, show_fault, Beside};
+use crate::client::{token, CATALOG};
+use crate::executions::{Begun, Execution, Outcome, ROWS_BYTES};
+use crate::output::Output;
+use crate::result_set::ResultSet;
+use crate::Here;
 
-impl Server {
-    /// The answer to `body`, a request of `target`: `AmazonAthena.StartQueryExecution`.
-    pub(crate) fn athena_api(self: &Arc<Self>, beside: &Beside, target: &str, body: &str) -> Reply {
+impl Beside {
+    /// The answer to `body`, a request of `target`: `AmazonAthena.StartQueryExecution`. A query is
+    /// run `here` if it can be.
+    pub fn api(self: &Arc<Self>, here: Arc<dyn Here>, target: &str, body: &str) -> Reply {
         let operation = target.strip_prefix("AmazonAthena.").unwrap_or_default();
         let Ok(request) = serde_json::from_str::<Value>(body) else {
             return said(400, &invalid("the request is not JSON"));
         };
         if operation == "StartQueryExecution" {
-            return self.start(beside, request);
+            return self.start(here, request);
         }
         if operation == "BatchGetQueryExecution" {
-            return batch(beside, &request);
+            return batch(self, &request);
         }
         let id = request["QueryExecutionId"].as_str().unwrap_or_default();
         // Those that take a query's name, and know ours.
         let wait = match operation {
-            "GetQueryExecution" => self.settings.hold,
+            "GetQueryExecution" => self.hold,
             "GetQueryResults" | "StopQueryExecution" => Duration::ZERO,
-            _ => return forwarded(beside, operation, &request),
+            _ => return forwarded(self, operation, &request),
         };
-        let Some(execution) = beside.executions.wait(id, wait) else {
-            return forwarded(beside, operation, &request);
+        let Some(execution) = self.executions.wait(id, wait) else {
+            return forwarded(self, operation, &request);
         };
         if let Outcome::Delegated(theirs) = &execution.outcome {
-            return renamed(beside, operation, request.clone(), theirs, id);
+            return renamed(self, operation, request.clone(), theirs, id);
         }
         match operation {
             "GetQueryExecution" => {
@@ -57,38 +58,38 @@ impl Server {
             }
             "GetQueryResults" => results(&execution, &request),
             _ => {
-                beside.executions.stop(id);
+                self.executions.stop(id);
                 said(200, &json!({}))
             }
         }
     }
 
-    fn start(self: &Arc<Self>, beside: &Beside, request: Value) -> Reply {
+    fn start(self: &Arc<Self>, here: Arc<dyn Here>, request: Value) -> Reply {
         let request = Arc::new(request);
-        if let Err(why) = is_ours(&request, &beside.athena.database) {
-            return handed_over(beside, &request, &why);
+        if let Err(why) = is_ours(&request, &self.athena.database) {
+            return handed_over(self, &request, &why);
         }
         let id = match name() {
             Ok(id) => id,
-            Err(why) => return handed_over(beside, &request, why.as_str()),
+            Err(why) => return handed_over(self, &request, why.as_str()),
         };
-        let id = match beside.executions.begin(&id, Arc::clone(&request)) {
+        let id = match self.executions.begin(&id, Arc::clone(&request)) {
             Begun::New(stop) => {
-                let (server, id) = (Arc::clone(self), id.clone());
+                let (beside, id) = (Arc::clone(self), id.clone());
                 let run = {
                     let (request, id) = (Arc::clone(&request), id.clone());
-                    move || server.execute(&id, &request, &stop)
+                    move || beside.execute(&*here, &id, &request, &stop)
                 };
                 if thread::Builder::new().spawn(run).is_err() {
-                    beside.executions.stop(&id);
-                    return handed_over(beside, &request, "no thread was free");
+                    self.executions.stop(&id);
+                    return handed_over(self, &request, "no thread was free");
                 }
                 id
             }
             Begun::Before(id) => id,
-            Begun::Full => return handed_over(beside, &request, "too many queries run"),
+            Begun::Full => return handed_over(self, &request, "too many queries run"),
         };
-        let ended = beside.executions.wait(&id, self.settings.hold);
+        let ended = self.executions.wait(&id, self.hold);
         match ended.map(|execution| execution.outcome) {
             Some(Outcome::Delegated(theirs)) => named(&theirs, "athena"),
             Some(Outcome::Refused(status, why)) => said(status, &why),
@@ -97,54 +98,51 @@ impl Server {
     }
 
     /// Run query `id`, which `request` started, here or else in Athena.
-    fn execute(&self, id: &str, request: &Value, stop: &AtomicBool) {
-        let Some(beside) = &self.athena else {
-            return;
-        };
-        let outcome = match self.answered(beside, id, request, stop) {
+    fn execute(&self, here: &dyn Here, id: &str, request: &Value, stop: &AtomicBool) {
+        let outcome = match self.answered(here, id, request, stop) {
             Ok(outcome) => {
-                beside.kept.fetch_add(1, Ordering::Relaxed);
+                self.count_kept();
                 outcome
             }
             // Its time limit sets `stop` too, and is no reason to leave it.
-            Err(_) if !beside.executions.runs(id) => return,
+            Err(_) if !self.executions.runs(id) => return,
             Err(why) => {
-                log(id, why.reason());
-                why.show_fault();
-                delegated(beside, request)
+                log(id, why.as_str());
+                show_fault(&why);
+                delegated(self, request)
             }
         };
         let theirs = match &outcome {
             Outcome::Delegated(theirs) => Some(theirs.clone()),
             _ => None,
         };
-        if !beside.executions.end(id, outcome) {
+        if !self.executions.end(id, outcome) {
             // It was stopped while it was started there.
             if let Some(theirs) = theirs {
                 let stop = json!({ "QueryExecutionId": theirs });
-                let _ = beside.athena.forward("StopQueryExecution", &stop);
+                let _ = self.athena.forward("StopQueryExecution", &stop);
             }
         }
     }
 
     fn answered(
         &self,
-        beside: &Beside,
+        here: &dyn Here,
         id: &str,
         request: &Value,
         stop: &AtomicBool,
-    ) -> Result<Outcome, Failed> {
-        let output = Output::of(&beside.workgroups, &beside.athena, request, id)?;
+    ) -> WcolResult<Outcome> {
+        let output = Output::of(&self.workgroups, &self.athena, request, id)?;
         let sql = request["QueryString"].as_str().unwrap_or_default();
-        let (_, answer) = self.answer(sql, stop)?;
+        let answer = here.answer(sql, stop)?;
         let rows = ResultSet::new(&answer.json, answer.types)?;
         if rows.bytes() > ROWS_BYTES {
             let why = "the answer is larger than is kept here";
-            return Err(WcolError::new(ErrorClass::Refused, why).into());
+            return Err(WcolError::new(ErrorClass::Refused, why));
         }
         let output = match output {
             Some(output) => {
-                (beside.s3).put(&output.object, rows.csv().as_bytes(), output.headers)?;
+                (self.s3).put(&output.object, rows.csv().as_bytes(), output.headers)?;
                 Some(output.object.to_string())
             }
             None => None,
@@ -359,7 +357,7 @@ fn said(status: u16, body: &Value) -> Reply {
 
 /// A name for a query, written as Athena writes its own.
 fn name() -> WcolResult<String> {
-    let mut name = super::token()?;
+    let mut name = token()?;
     name.truncate(32);
     for at in [20, 16, 12, 8] {
         name.insert(at, '-');

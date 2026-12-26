@@ -1,5 +1,6 @@
 //! Queries over HTTP, from a server in this process over `warehouse`'s tables.
 
+#[path = "../../wcol-athena/tests/fake/mod.rs"]
 mod fake_athena;
 mod warehouse;
 
@@ -15,9 +16,9 @@ use fake_athena::Says;
 use serde_json::{json, Value};
 use warehouse::{client, table, warehouse};
 use warehouse::{Served, TOKEN};
+use wcol_athena::Athena;
 use wcol_plan::plan::job::Dialect;
 use wcol_remote::s3::{Config, Credentials};
-use wcol_server::athena::Athena;
 use wcol_server::engine::Limits;
 use wcol_server::server::{Server, Settings, Tables};
 

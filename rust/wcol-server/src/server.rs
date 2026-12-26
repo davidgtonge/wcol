@@ -13,7 +13,7 @@
 //! long for its turn is answered 503, so that a crowd is told to come back rather than all being
 //! slow. There is no authentication: a proxy's job.
 //!
-//! With an Athena beside it ([`athena`](crate::athena)), every query that is not answered here goes
+//! With an Athena beside it (`wcol-athena`), every query that is not answered here goes
 //! there: one that the engine refuses or fails, that comes when no turn is free, or that Athena may
 //! read otherwise, whose SQL is Trino's. So does what is no query, a write among them.
 //! `x-wcol-engine` says which of the two answered, and `x-wcol-reason` why it was not this one.
@@ -21,19 +21,18 @@
 use std::borrow::Cow;
 use std::io::Read;
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
+use wcol_athena::{Athena, Beside, Here};
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_http::{Connections, Method, Reply, Request};
 use wcol_plan::plan::job::{Dialect, Sql};
 use wcol_remote::turns::{Turn, Turns};
 
-use crate::athena::beside::{check_names, Beside};
-use crate::athena::Athena;
 use crate::background;
 use crate::engine::{Answer, Engine, Limits};
 use crate::tables::Table;
@@ -84,28 +83,21 @@ pub struct Server {
     turns: Turns,
     /// The heavy queries' own, each taken before one of `turns`.
     heavy: Turns,
-    pub(crate) settings: Settings,
-    pub(crate) athena: Option<Beside>,
+    settings: Settings,
+    athena: Option<Arc<Beside>>,
 }
 
-pub(crate) enum Failed {
+enum Failed {
     /// No turn came in time.
     Crowded,
     Query(WcolError),
 }
 
-impl Failed {
-    pub fn reason(&self) -> &str {
-        match self {
-            Self::Crowded => "no turn was free",
-            Self::Query(why) => why.as_str(),
-        }
-    }
-
-    /// Print a fault of the engine, which Athena's answer would hide.
-    pub fn show_fault(&self) {
-        if matches!(self, Self::Query(why) if why.class() == ErrorClass::Bug) {
-            eprintln!("a fault of the engine: {}", self.reason());
+impl From<Failed> for WcolError {
+    fn from(failed: Failed) -> Self {
+        match failed {
+            Failed::Crowded => Self::new(ErrorClass::Retryable, "no turn was free"),
+            Failed::Query(why) => why,
         }
     }
 }
@@ -148,7 +140,7 @@ impl Server {
         }
         let beside = |athena| {
             let s3 = Arc::clone(&engine.lake()?.s3);
-            Ok::<_, WcolError>(Beside::new(athena, s3))
+            Ok::<_, WcolError>(Arc::new(Beside::new(athena, s3, settings.hold)))
         };
         Ok(Self {
             athena: athena.map(beside).transpose()?,
@@ -193,7 +185,10 @@ impl Server {
                 .unwrap_or_default()
                 .to_owned();
             return match read(request.body) {
-                Ok(body) => self.athena_api(beside, &target, &body),
+                Ok(body) => {
+                    let here: Arc<dyn Here> = self.clone();
+                    beside.api(here, &target, &body)
+                }
                 Err((status, why)) => failed(status, &why),
             };
         }
@@ -214,23 +209,28 @@ impl Server {
             (Ok((waited, answer)), beside) => {
                 let mut headers = vec![("server-timing", server_timing(waited, &answer))];
                 if let Some(beside) = beside {
-                    beside.kept.fetch_add(1, Ordering::Relaxed);
+                    beside.count_kept();
                     headers.push(("x-wcol-engine", "wcol".into()));
                 }
                 Reply::Json(200, headers, answer.json)
             }
-            (Err(why), Some(beside)) => beside.delegate(sql, self.settings.limits.row_cap, &why),
+            (Err(why), Some(beside)) => {
+                let handed = beside.delegate(sql, self.settings.limits.row_cap, &why.into());
+                match handed.answer {
+                    Some(Ok(answer)) => Reply::Json(200, handed.headers, answer),
+                    Some(Err(why)) => {
+                        Reply::Json(status_of(&why), handed.headers, error(why.as_str()))
+                    }
+                    None => crowded(handed.headers),
+                }
+            }
             (Err(Failed::Crowded), None) => crowded(Vec::new()),
             (Err(Failed::Query(why)), None) => failed(status_of(&why), why.as_str()),
         }
     }
 
     /// The answer to `sql`, unless `stop` is set, and how long it waited for its turns.
-    pub(crate) fn answer(
-        &self,
-        sql: &str,
-        stop: &AtomicBool,
-    ) -> Result<(Duration, Answer), Failed> {
+    fn answer(&self, sql: &str, stop: &AtomicBool) -> Result<(Duration, Answer), Failed> {
         let mut waited = Duration::ZERO;
         let turn = self.turn(&self.turns, &mut waited)?;
         let alone = match &self.athena {
@@ -294,6 +294,32 @@ impl Server {
     }
 }
 
+impl Here for Server {
+    fn answer(&self, sql: &str, stop: &AtomicBool) -> WcolResult<wcol_athena::Answer> {
+        let (_, Answer { json, types, .. }) = Server::answer(self, sql, stop)?;
+        Ok(wcol_athena::Answer { json, types })
+    }
+}
+
+/// That the SQL's names are the same tables' in Athena's `database`.
+fn check_names(tables: &[Table], database: &str) -> WcolResult<()> {
+    for table in tables {
+        let Table::Iceberg { name, of: iceberg } = table else {
+            let why = format!("table {} is of files: Athena has none such", table.name());
+            return Err(WcolError::new(ErrorClass::BadInput, why));
+        };
+        if iceberg.namespace != [database] || iceberg.table != *name {
+            let why = format!(
+                "table {name} is {}.{} in the catalog: Athena would read {database}.{name}",
+                iceberg.namespace.join("."),
+                iceberg.table,
+            );
+            return Err(WcolError::new(ErrorClass::BadInput, why));
+        }
+    }
+    Ok(())
+}
+
 /// A request's body, or the status and the reason that it is not read.
 fn read(body: &mut dyn Read) -> Result<String, (u16, String)> {
     let mut text = String::new();
@@ -306,12 +332,12 @@ fn read(body: &mut dyn Read) -> Result<String, (u16, String)> {
     }
 }
 
-pub(crate) fn crowded(mut headers: Vec<(&'static str, String)>) -> Reply {
+fn crowded(mut headers: Vec<(&'static str, String)>) -> Reply {
     headers.push(("retry-after", "1".into()));
     Reply::Json(503, headers, error("too many queries at once"))
 }
 
-pub(crate) fn status_of(why: &WcolError) -> u16 {
+fn status_of(why: &WcolError) -> u16 {
     match why.class() {
         ErrorClass::BadInput | ErrorClass::Refused => 400,
         ErrorClass::Retryable => 503,
@@ -319,7 +345,7 @@ pub(crate) fn status_of(why: &WcolError) -> u16 {
     }
 }
 
-pub(crate) fn error(why: &str) -> String {
+fn error(why: &str) -> String {
     json!({ "error": why }).to_string()
 }
 

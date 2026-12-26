@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 wcol = { path = "../wcol", default-features = false, features = ["iceberg", "remote"] }
+wcol-athena = { path = "../wcol-athena" }
 wcol-cache = { path = "../wcol-cache" }
 wcol-data = { path = "../wcol-data" }
 wcol-exec = { path = "../wcol-exec" }
@@ -20,8 +21,6 @@ wcol-parquet = { path = "../wcol-parquet", default-features = false }
 wcol-remote = { path = "../wcol-remote" }
 wcol-plan = { path = "../wcol-plan", features = ["trino", "iceberg"] }
 mimalloc = "0.1.52"
-# Random numbers: rustls has it built already.
-ring = "0.17"
 serde_json = { version = "1", features = ["raw_value"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

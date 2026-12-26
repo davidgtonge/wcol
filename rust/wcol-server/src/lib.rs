@@ -11,9 +11,8 @@
 //! read by byte ranges (`wcol-remote`) through one cache of blocks on local disk (`wcol-cache`,
 //! [`remote`]).
 //!
-//! It can stand in front of Amazon Athena, which then answers what it does not ([`athena`]).
+//! It can stand in front of Amazon Athena, which then answers what it does not (`wcol-athena`).
 
-pub mod athena;
 mod background;
 pub mod engine;
 pub mod footers;

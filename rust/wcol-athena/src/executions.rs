@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
-use super::result_set::ResultSet;
+use crate::result_set::ResultSet;
 
 /// Queries that run or wait at once.
 const RUNNING: usize = 128;

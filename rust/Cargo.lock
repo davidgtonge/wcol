@@ -1184,6 +1184,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "wcol-athena"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "serde_json",
+ "ureq",
+ "wcol-data",
+ "wcol-http",
+ "wcol-plan",
+ "wcol-remote",
+]
+
+[[package]]
 name = "wcol-cache"
 version = "0.1.0"
 dependencies = [
@@ -1359,10 +1372,10 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "mimalloc",
- "ring",
  "serde_json",
  "ureq",
  "wcol",
+ "wcol-athena",
  "wcol-cache",
  "wcol-data",
  "wcol-exec",

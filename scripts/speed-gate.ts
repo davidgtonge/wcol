@@ -154,11 +154,15 @@ function runBench(bench: string, cases: Case[], wrap: string[] = []) {
 /** Cachegrind, counting only what runs. Chasing conditional branches makes it count instructions
  * that never run: it joins `a && b`'s two branches into one block when `b` cannot fault, and
  * counts `b` on every row that `a` turns away. Register allocation alone moved Q7 1.9% that way. */
-const CACHEGRIND = ["valgrind", "--tool=cachegrind", "--cache-sim=no", "--vex-guest-chase=no", "--cachegrind-out-file=/dev/null"];
+const CACHEGRIND = ["valgrind", "--tool=cachegrind", "--cache-sim=no", "--vex-guest-chase=no"];
+/** Where each query's cachegrind output is kept, `<query>.out`: `cg_annotate` reads one, and two
+ * runs' differ by function where their counts differ. CI uploads them beside `MEASURED`. */
+const CACHEGRIND_OUT = path.join(ROOT, "data/speed-gate-cachegrind");
 
 /** The instructions `native_bench` executes for `c`, footer read, counted and timed run all. */
 function instructions(bench: string, c: Case): number {
-  const { reports, stderr } = runBench(bench, [c], CACHEGRIND);
+  const out = path.join(CACHEGRIND_OUT, `${c.name.replaceAll(" ", "-")}.out`);
+  const { reports, stderr } = runBench(bench, [c], [...CACHEGRIND, `--cachegrind-out-file=${out}`]);
   reports.forEach(counters);
   const refs = /I\s+refs:\s+([\d,]+)/.exec(stderr)?.[1];
   assert(refs !== undefined, `${c.name}: no instruction count from cachegrind: ${stderr.slice(-500)}`);
@@ -182,7 +186,9 @@ const CASES = [...planned, ...shared];
 const rust = path.join(ROOT, "rust");
 if (process.env.NATIVE_BENCH === undefined) {
   const features = ["--features", "native,alloc-track-native"];
-  execFileSync("cargo", ["build", "--release", "-p", "wcol", ...features, "--bin", "native_bench"], { cwd: rust, stdio: "inherit" });
+  // Unstripped, so cachegrind's output names the engine's functions: the code is the same.
+  const env = { ...process.env, CARGO_PROFILE_RELEASE_STRIP: "false" };
+  execFileSync("cargo", ["build", "--release", "-p", "wcol", ...features, "--bin", "native_bench"], { cwd: rust, stdio: "inherit", env });
 }
 const bench = process.env.NATIVE_BENCH ?? path.join(process.env.CARGO_TARGET_DIR ?? path.join(rust, "target"), "release/native_bench");
 
@@ -193,6 +199,8 @@ const names = CASES.map((c) => c.name);
 assert(names.every((name) => name in measured), `native_bench did not answer every query of ${names.join(", ")}`);
 const countersMs = performance.now() - started;
 if (flags.has("--instructions")) {
+  fs.rmSync(CACHEGRIND_OUT, { recursive: true, force: true });
+  fs.mkdirSync(CACHEGRIND_OUT, { recursive: true });
   for (const c of CASES) {
     const at = performance.now();
     measured[c.name] = { ...measured[c.name], instructions: instructions(bench, c) };

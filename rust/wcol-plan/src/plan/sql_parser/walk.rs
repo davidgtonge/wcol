@@ -1,6 +1,8 @@
 //! The syntax tree's parts: the expressions an expression holds, and, to change in place, the
 //! queries a query nests, in the order the parser numbers them.
 
+#[cfg(feature = "iceberg")]
+use super::Ident;
 use super::{Expr, Join, Query, Source, Subquery, Written};
 
 /// Calls `visit` on `expr` and, where it returns true, on each expression in it, its nested
@@ -266,6 +268,56 @@ pub(super) fn nested_mut<'s, 'a>(query: &'s mut Written<'a>) -> Vec<Nested<'s, '
         subqueries(expr, &mut found);
     }
     found
+}
+
+/// The names each FROM in `query` reads, as parsed, and in every query nested in it: tables, and
+/// the queries of a WITH.
+#[cfg(feature = "iceberg")]
+pub(super) fn sources_named<'a>(query: &mut Written<'a>) -> Vec<Ident<'a>> {
+    let mut found = Vec::new();
+    visit_queries(query, &mut |query| {
+        let mut sources = vec![&query.from.source];
+        while let Some(source) = sources.pop() {
+            match source {
+                Source::Named(name) => found.push(*name),
+                Source::Join(join) => sources.extend([&join.left.source, &join.right.source]),
+                Source::Nested { .. } | Source::SetOp(_) | Source::OneRow => {}
+            }
+        }
+    });
+    found
+}
+
+/// Calls `visit` on `query`, as parsed, and on every query nested in it, at any depth.
+#[cfg(any(feature = "iceberg", feature = "trino"))]
+pub(super) fn visit_queries<'a>(query: &mut Written<'a>, visit: &mut impl FnMut(&mut Written<'a>)) {
+    visit(query);
+    let mut nested = Vec::new();
+    for expr in exprs_mut(query) {
+        subqueries(expr, &mut nested);
+    }
+    for (_, query) in nested {
+        visit_queries(query, visit);
+    }
+    for cte in &mut query.from.with {
+        visit_queries(&mut cte.query, visit);
+    }
+    let mut sources = vec![&mut query.from.source];
+    while let Some(source) = sources.pop() {
+        match source {
+            Source::Nested { query, .. } => visit_queries(query, visit),
+            Source::SetOp(set_op) => {
+                for operand in &mut set_op.operands {
+                    visit_queries(&mut operand.query, visit);
+                }
+            }
+            Source::Join(join) => {
+                let Join { left, right, .. } = &mut **join;
+                sources.extend([&mut left.source, &mut right.source]);
+            }
+            Source::Named(_) | Source::OneRow => {}
+        }
+    }
 }
 
 /// The queries `expr` nests, in order, onto `found`.

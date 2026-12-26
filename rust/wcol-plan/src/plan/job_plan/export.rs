@@ -48,7 +48,14 @@ pub(super) fn plan_export(
     // partitioned export of a top-k is refused below, as one pass refuses it.
     let format = export_format(*target_row_group_rows, !partition_by.is_empty(), &config);
     let late = (partition_by.is_empty()).then_some(Sink::Parquet(format));
-    let planned = match next_graph(&sql, &mut sources, steps, batch_rows, &config, late)? {
+    let planned = match next_graph(
+        host.job.written(&sql),
+        &mut sources,
+        steps,
+        batch_rows,
+        &config,
+        late,
+    )? {
         Next::Subquery(exec, columns, group_bytes) => {
             return Ok(destination.step(exec, columns, group_bytes))
         }

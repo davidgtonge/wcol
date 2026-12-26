@@ -47,7 +47,7 @@ use crate::plan::query_dispatch::{
     parse_sql, plan_inlined, plan_logical_job, sql_error, PlannedQuery, Table,
 };
 use crate::plan::result::check_exported;
-use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads};
+use crate::plan::sql_parser::{inline, KMeansOptions, Names, OutputItem, Query, Reads, Sql};
 #[cfg(feature = "native")]
 use crate::plan::sql_parser::{result_types, ResultType};
 use crate::plan::subquery::{answer_subqueries, one_row, Answered, SourceTable, Sources};
@@ -197,7 +197,7 @@ pub fn answer_types(host: &PlanRequest, columns: &[ResultColumn]) -> WcolResult<
         tables.push((table.as_str(), columns.collect()));
     }
     let names = Names::default();
-    let written = parse_arranged(sql, &sources.shapes(), &names)?;
+    let written = parse_arranged(host.job.written(sql), &sources.shapes(), &names)?;
     let types = result_types(&written, tables).map_err(sql_error)?;
     if types.len() != columns.len() {
         return Err(format!("{} types for {} columns", types.len(), columns.len()).into());
@@ -281,7 +281,14 @@ fn plan_json(
         row_cap,
         group_bytes,
     };
-    match next_graph(sql, &mut sources, steps, batch_rows, &config, late)? {
+    match next_graph(
+        host.job.written(sql),
+        &mut sources,
+        steps,
+        batch_rows,
+        &config,
+        late,
+    )? {
         Next::Subquery(exec, columns, group_bytes)
         | Next::Groups(exec, columns, group_bytes)
         | Next::Pick(exec, columns, group_bytes) => Ok(step(exec, columns, group_bytes)),
@@ -366,7 +373,7 @@ impl Planned<'_> {
 /// where its rows go and the query reads late, else the query's one graph. A JSON job's query
 /// of a few of a text key's most counted groups runs as its two graphs ([`fingerprint_query`]).
 fn next_graph<'s>(
-    sql: &str,
+    sql: Sql<'_>,
     sources: &'s mut Sources,
     steps: &[&[u8]],
     batch_rows: u32,

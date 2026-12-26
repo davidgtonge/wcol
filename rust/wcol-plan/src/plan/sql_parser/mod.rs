@@ -38,9 +38,14 @@ mod scalar;
 mod split;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "trino")]
+mod trino;
 mod union;
 mod unnest;
 mod walk;
+
+#[cfg(feature = "iceberg")]
+use std::borrow::Cow;
 
 pub use ast::*;
 pub use beside::{excluded, set_joined};
@@ -50,7 +55,33 @@ pub use lower::one_value;
 use parser::*;
 #[cfg(feature = "native")]
 pub use result_types::{result_types, ResultType};
+#[cfg(feature = "trino")]
+pub use trino::{from_trino, Alike};
 pub use unnest::unnest;
+
+/// Whose SQL a query is written in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Dialect {
+    #[default]
+    DuckDb,
+    /// And so Athena's: [`from_trino`] reads it, all that knows of it.
+    #[cfg(feature = "trino")]
+    Trino,
+}
+
+/// A query's text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sql<'a> {
+    pub text: &'a str,
+    pub dialect: Dialect,
+}
+
+impl<'a> From<&'a str> for Sql<'a> {
+    fn from(text: &'a str) -> Self {
+        let dialect = Dialect::default();
+        Self { text, dialect }
+    }
+}
 
 /// What a query's rewrites know of a table before it is planned: its columns' names, its rows,
 /// and, by a column's place, whether a join takes it as a key ([`joins_on`]) and a bound on how
@@ -60,6 +91,9 @@ pub use unnest::unnest;
 pub struct TableShape<'t> {
     pub name: &'t str,
     pub columns: Vec<&'t str>,
+    /// How Trino differs in each column's type.
+    #[cfg(feature = "trino")]
+    pub alike: Vec<Alike>,
     pub joins_on: Vec<bool>,
     pub rows: u64,
     /// Asked of a join's keys alone, as it reads the statistics of every row group.
@@ -80,6 +114,43 @@ pub fn arrange<'a>(
 
 pub fn parse_query(input: &str) -> PResult<Written<'_>> {
     Parser::new(input)?.parse_query()
+}
+
+/// The names `sql` reads rows by: its tables', and those its WITH gives its own queries.
+#[cfg(feature = "iceberg")]
+pub fn names_read(sql: &str) -> PResult<Vec<Ident<'_>>> {
+    Ok(walk::sources_named(&mut parse_query(sql)?))
+}
+
+/// `sql` with each table named alone that it names `within` a catalog and database, or the last of
+/// these. Blanks stand for what is left out, so that all else keeps its place. An error if a table is
+/// in another, or if a query of a WITH has its name, which it would then be read as.
+#[cfg(feature = "iceberg")]
+pub fn tables_alone<'a>(sql: &'a str, within: &[&str]) -> PResult<Cow<'a, str>> {
+    let mut parser = Parser::new(sql)?;
+    parser.parse_whole()?;
+    let mut alone = Cow::Borrowed(sql);
+    for Within { at, path, table } in &parser.within {
+        let refused = |msg| Err(ParseError::unsupported(msg, at.start));
+        let is_ours = within.len().checked_sub(path.len()).is_some_and(|from| {
+            let ours = within[from..].iter();
+            (ours.zip(path)).all(|(ours, name)| ours.eq_ignore_ascii_case(name.0))
+        });
+        if !is_ours {
+            return refused("a table of another database is not supported");
+        }
+        if parser
+            .with
+            .iter()
+            .any(|name| lower::same_name(*name, *table))
+        {
+            return refused("a table with the name of a WITH query is not supported");
+        }
+        // Of as many bytes, whatever they were.
+        let blank = " ".repeat(at.len());
+        alone.to_mut().replace_range(at.clone(), &blank);
+    }
+    Ok(alone)
 }
 
 pub fn parse_statement(input: &str) -> PResult<Statement<'_>> {

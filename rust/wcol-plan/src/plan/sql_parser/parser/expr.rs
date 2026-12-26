@@ -86,6 +86,7 @@ impl<'a> Parser<'a> {
                 self.parse_over(aggregate)
             }
             TokKind::Ident => {
+                let start = self.cur.start;
                 let id = self.parse_ident()?;
                 // `DATE '2020-01-02'` is its string cast to a DATE, and so of a TIMESTAMP.
                 let typed = ["date", "timestamp", "timestamptz"];
@@ -111,9 +112,18 @@ impl<'a> Parser<'a> {
                     if self.eat(TokKind::Star)? {
                         return Ok(Expr::StarOf(id));
                     }
+                    let (mut within, mut table) = (Vec::new(), (start, id));
+                    let mut column = self.parse_part()?;
+                    while self.eat(TokKind::Dot)? {
+                        let next = self.parse_part()?;
+                        within.push(std::mem::replace(
+                            &mut table,
+                            std::mem::replace(&mut column, next),
+                        ));
+                    }
                     Ok(Expr::Qualified {
-                        table: id,
-                        column: self.parse_ident()?,
+                        table: self.table_in(&within, table),
+                        column: column.1,
                     })
                 } else {
                     Ok(Expr::Ident(id))

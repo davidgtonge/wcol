@@ -2,6 +2,7 @@
 //! at a time. What to read next is decided here; the host reads it.
 
 use crate::plan::refusal::refused;
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -14,6 +15,8 @@ use wcol_iceberg::{
 use wcol_parquet::footer_plan::Plan;
 use wcol_predicate::Predicate;
 
+#[cfg(feature = "trino")]
+use crate::plan::column_types::alike;
 use crate::plan::iceberg_deletes::position_rows;
 use crate::plan::iceberg_files::{as_table, with_deleted, without_rows};
 use crate::plan::job::TableLocation;
@@ -21,7 +24,7 @@ use crate::plan::job_plan::{take_byte_list, take_job, take_u32};
 use crate::plan::physical_plan::no_row_can_pass;
 use crate::plan::query_dispatch::{leaf_columns, parse_sql};
 use crate::plan::sql_parser::{
-    inline, read_filters, subquery, Answer, Ident, Names, Nesting, TableShape,
+    inline, names_read, read_filters, subquery, Answer, Ident, Names, Nesting, Sql, TableShape,
 };
 use crate::plan::TableFile;
 
@@ -66,7 +69,7 @@ pub struct IcebergTable {
 /// The table whose metadata file, then manifest list, then manifests, then files of deleted
 /// rows, in the order asked for, are `read`, as far as they were read, for a job of `sql` that
 /// calls it `name`.
-pub fn read_table(name: &str, sql: Option<&str>, read: &[&[u8]]) -> WcolResult<TableRead> {
+pub fn read_table(name: &str, sql: Option<Sql<'_>>, read: &[&[u8]]) -> WcolResult<TableRead> {
     let Some((metadata, read)) = read.split_first() else {
         return Err("no table metadata".into());
     };
@@ -143,15 +146,30 @@ fn ranges_rule_out(test: &Predicate, id: i32, ranges: &Ranges) -> bool {
     })
 }
 
+/// The names `sql` reads rows by, for a host with more tables than a query names, that it may read
+/// the metadata of those alone. A name may also be of a query of the WITH.
+pub fn tables_named(sql: &str) -> WcolResult<Vec<&str>> {
+    let names = names_read(sql)?;
+    Ok(names.into_iter().map(|name| name.0).collect())
+}
+
+/// `sql` with the tables that it names `within` a catalog and database named alone
+/// ([`sql_parser::tables_alone`](crate::plan::sql_parser::tables_alone)).
+pub fn tables_alone<'a>(sql: &'a str, within: &[&str]) -> WcolResult<Cow<'a, str>> {
+    Ok(crate::plan::sql_parser::tables_alone(sql, within)?)
+}
+
 /// What `sql` keeps of the rows of table `name`, of `columns`, each time it reads them
 /// ([`read_filters`]): a row that passes none is not needed. Nothing is known (no list) of a
 /// query that does not plan, which planning the job then says.
-fn table_filters(name: &str, sql: &str, columns: &[Column]) -> Vec<Vec<Predicate>> {
+fn table_filters(name: &str, sql: Sql<'_>, columns: &[Column]) -> Vec<Vec<Predicate>> {
     let footer = without_rows(columns);
     let columns = leaf_columns(&footer.leaves, &[]);
     let shape = TableShape {
         name,
         columns: columns.iter().map(|column| column.name).collect(),
+        #[cfg(feature = "trino")]
+        alike: footer.leaves.iter().map(alike).collect(),
         joins_on: footer
             .leaves
             .iter()
@@ -342,7 +360,11 @@ pub fn read_table_wire(input: &[u8]) -> WcolResult<String> {
         .filter(|source| matches!(source.location, TableLocation::Iceberg(_)));
     let source = tables.nth(at).ok_or("no such Iceberg table in the job")?;
     let read = take_byte_list(&mut cur)?;
-    let read = read_table(&source.table, job.request.sql(), &read)?;
+    let read = read_table(
+        &source.table,
+        job.request.sql().map(|sql| job.written(sql)),
+        &read,
+    )?;
     Ok(table_read_json(&read))
 }
 

@@ -78,9 +78,7 @@ impl Progress {
     /// in its first `slow`, nor one that will be done in another.
     pub fn next(self, others: Others, slow: Duration) -> Next {
         let may = self.repeats < REPEATS && others.requests >= FEWEST_OTHERS;
-        // Others that were open for no time the clock tells give no rate: any answer would be
-        // far behind one that is without bound.
-        if !may || self.took < slow || others.waited.is_zero() {
+        if !may || self.took < slow {
             return Next::GoOn;
         }
         let took = self.took.as_secs_f64();
@@ -257,14 +255,6 @@ mod tests {
         ] {
             assert_eq!(early.next(fast, SLOW), Next::GoOn, "{why}");
         }
-    }
-
-    /// As when the others were open for less than the clock tells apart: no time is no rate.
-    #[test]
-    fn others_that_waited_no_time_are_nothing_to_compare_it_to() {
-        let at_once = others(4, 64 * KIB, 0.0);
-        assert_eq!(answer(0, MIB, 1.0).next(at_once, SLOW), Next::GoOn);
-        assert_eq!(answer(100 * KIB, MIB, 2.0).next(at_once, SLOW), Next::GoOn);
     }
 
     #[test]

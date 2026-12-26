@@ -44,7 +44,10 @@ Miniflare, as Wasm, against the committed 500k sample, checked against live Duck
 
 The per-PR guard against work regressions: `native_bench`'s counters and cachegrind's
 instruction counts on the 500k sample, one thread, against `scripts/speed-gate-baseline.json`.
-It checks no answers. See [speed-gate.md](speed-gate.md).
+It checks no answers. See [speed-gate.md](speed-gate.md). Its `speed-gate` artifact holds what the
+run measured (`speed-gate.json`) and each query's cachegrind output
+(`speed-gate-cachegrind/<query>.out`): `cg_annotate` on the same query's file from two runs shows
+by function where their instruction counts differ.
 
 ## `answers`
 

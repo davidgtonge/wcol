@@ -101,11 +101,14 @@ jobs:
       - name: Speed gate
         run: npm run gate:speed -- --instructions
       # What this run measured, in the baseline's form: the file to commit when a change is meant.
+      # And each query's cachegrind output, to see by function where two runs' counts differ.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: speed-gate
-          path: data/speed-gate.json
+          path: |
+            data/speed-gate.json
+            data/speed-gate-cachegrind
 
   # Every ClickBench answer natively on the 500k sample, against DuckDB under the ladder's
   # oracle rules, on x86-64 and arm64: one thread, four, and four spilling (docs/ci.md).

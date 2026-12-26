@@ -70,7 +70,7 @@ describe("a task prepared on a node", () => {
     const node = new WcolNode({ id: "node", storage, waitUntil: () => undefined } as unknown as DurableObjectState, {} as never);
     const attempt = { jobId: "job", executionAttempt: 1, step: 0 };
     state.abort = () => node.abortHashAttempt({ ...attempt, error: "superseded" });
-    const params = { ...attempt, deployId: "", heartbeatMs: 1_000, taskId: 1, slot: 1, program: new Uint8Array(), sources: [], expectedScans: 1 };
+    const params = { ...attempt, deployId: "", heartbeatMs: 1_000, taskId: 1, slot: 1, program: new Uint8Array(), sources: [], expectedScans: 1, output: { kind: "body" as const } };
     await assert.rejects(node.prepareReducer(params), /attempt 1 of job was released on this node before its task was prepared/);
   });
 });

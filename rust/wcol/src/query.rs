@@ -69,9 +69,17 @@ pub struct Limits {
 /// Tables of files, open and what planning needs of them read, and tables in memory, for any
 /// number of queries.
 pub struct Tables {
-    tables: Vec<Table>,
-    /// The tables' files, table by table.
+    tables: Vec<Named>,
+    /// The tables' files, table by table, a table in memory as one.
     files: Vec<OpenFile>,
+}
+
+/// A table as a job names it.
+struct Named {
+    name: String,
+    /// How many of [`Tables::files`] are its own.
+    files: usize,
+    types: Vec<(String, Logical)>,
 }
 
 /// A file to open.
@@ -146,17 +154,24 @@ impl Tables {
             let uncut = table.uncut;
             (table.files.iter()).map(move |path| ToOpen { path, uncut })
         }))?;
-        Ok(Self { files, tables })
+        let named = |table: Table| Named {
+            name: table.name,
+            files: table.files.len(),
+            types: table.types,
+        };
+        Ok(Self {
+            files,
+            tables: tables.into_iter().map(named).collect(),
+        })
     }
 
     /// These and `table`, as `name`: an Arrow table, whose columns queries read where they lie.
     /// What it holds is not of a query's memory.
     pub fn with_arrow(mut self, name: impl Into<String>, table: ArrowTable) -> WcolResult<Self> {
-        self.tables.push(Table {
+        self.tables.push(Named {
             name: name.into(),
-            files: vec![PathBuf::new()],
+            files: 1,
             types: Vec::new(),
-            uncut: false,
         });
         check_table_names(self.tables.iter().map(|table| table.name.as_str()))?;
         self.files.push(OpenFile {
@@ -226,7 +241,7 @@ impl Tables {
     fn named(&self) -> Vec<NativeTable<'_>> {
         let tables = self.tables.iter().map(|table| NativeTable {
             name: &table.name,
-            files: table.files.len(),
+            files: table.files,
             types: table.types.clone(),
         });
         tables.collect()

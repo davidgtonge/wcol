@@ -72,14 +72,36 @@ impl ArrowTable {
     /// Read `stream` to its end. A column of a type WCOL has none for is refused once a query
     /// reads it.
     pub fn read(mut stream: ArrowArrayStream) -> WcolResult<Self> {
-        let schema = stream.schema()?;
+        let mut table = Self::empty(&stream.schema()?)?;
+        while let Some(chunk) = stream.next_array()? {
+            table.add(chunk)?;
+        }
+        Ok(table)
+    }
+
+    /// The table of `chunks`, batches of `schema`, otherwise as [`Self::read`]'s.
+    ///
+    /// # Safety
+    /// Each of `chunks` is a batch whose columns are of the types that `schema` gives.
+    pub unsafe fn of_batches(
+        schema: &ArrowSchema,
+        chunks: impl IntoIterator<Item = WcolResult<ArrowArray>>,
+    ) -> WcolResult<Self> {
+        let mut table = Self::empty(schema)?;
+        for chunk in chunks {
+            table.add(chunk?)?;
+        }
+        Ok(table)
+    }
+
+    fn empty(schema: &ArrowSchema) -> WcolResult<Self> {
         if schema.text(schema.format) != "+s" {
             return Err(bad("a stream of no record batches"));
         }
         let fields = schema.children()?;
         let (leaves, layouts): (Vec<Leaf>, Vec<_>) =
             fields.iter().map(|field| column(field)).unzip();
-        let mut table = Self {
+        Ok(Self {
             file: HeldFile {
                 columns: vec![Known::default(); leaves.len()],
                 leaves,
@@ -89,11 +111,7 @@ impl ArrowTable {
                 layouts,
                 chunks: Vec::new(),
             },
-        };
-        while let Some(chunk) = stream.next_array()? {
-            table.add(chunk)?;
-        }
-        Ok(table)
+        })
     }
 
     /// Hold `chunk` too, once each of its columns is seen to be what its scans rely on.
@@ -216,8 +234,8 @@ fn parameterised(format: &str) -> Option<(Kind, Physical, Logical)> {
         "ttm" | "ttu" | "ttn" => {
             let (unit, utc) = (unit(of)?, false);
             let (kind, physical) = match unit {
-                TimeUnit::Millis => (Kind::I32, Int32),
-                _ => (Kind::I64, Int64),
+                TimeUnit::Seconds | TimeUnit::Millis => (Kind::I32, Int32),
+                TimeUnit::Micros | TimeUnit::Nanos => (Kind::I64, Int64),
             };
             (kind, physical, Logical::Time { unit, utc })
         }
@@ -277,7 +295,20 @@ fn known(column: &HeldColumn<'_>, rows: usize) -> WcolResult<Known> {
         HeldValues::LongText { offsets, bytes } => {
             offsets.is_sorted() && offsets.last().is_none_or(|end| *end <= bytes.len() as u64)
         }
-        _ => true,
+        HeldValues::Bools(_)
+        | HeldValues::I8(_)
+        | HeldValues::U8(_)
+        | HeldValues::I16(_)
+        | HeldValues::U16(_)
+        | HeldValues::I32(_)
+        | HeldValues::U32(_)
+        | HeldValues::I64(_)
+        | HeldValues::U64(_)
+        | HeldValues::I128(_)
+        | HeldValues::F32(_)
+        | HeldValues::F64(_)
+        | HeldValues::Fixed { .. }
+        | HeldValues::Keyed { .. } => true,
     };
     let mut nulls = column
         .valid
@@ -287,7 +318,20 @@ fn known(column: &HeldColumn<'_>, rows: usize) -> WcolResult<Known> {
             let len = match &entries.values {
                 HeldValues::Text { offsets, .. } => offsets.len() - 1,
                 HeldValues::LongText { offsets, .. } => offsets.len() - 1,
-                _ => 0,
+                HeldValues::Bools(_)
+                | HeldValues::I8(_)
+                | HeldValues::U8(_)
+                | HeldValues::I16(_)
+                | HeldValues::U16(_)
+                | HeldValues::I32(_)
+                | HeldValues::U32(_)
+                | HeldValues::I64(_)
+                | HeldValues::U64(_)
+                | HeldValues::I128(_)
+                | HeldValues::F32(_)
+                | HeldValues::F64(_)
+                | HeldValues::Fixed { .. }
+                | HeldValues::Keyed { .. } => 0,
             };
             let mut within = sorted(entries);
             for row in (0..rows).filter(|&row| column.is_valid(row)) {
@@ -379,7 +423,7 @@ unsafe fn text<'a>(at: *const c_char) -> Option<&'a str> {
 }
 
 impl ArrowSchema {
-    const NONE: Self = Self {
+    pub(super) const NONE: Self = Self {
         format: std::ptr::null(),
         name: std::ptr::null(),
         metadata: std::ptr::null(),

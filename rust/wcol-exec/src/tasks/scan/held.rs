@@ -97,7 +97,18 @@ impl HeldColumn<'_> {
             HeldValues::Keyed { keys, entries } => {
                 keys.key(row).map_or(0..0, |key| entries.text(key))
             }
-            _ => 0..0,
+            HeldValues::Bools(_)
+            | HeldValues::I8(_)
+            | HeldValues::U8(_)
+            | HeldValues::I16(_)
+            | HeldValues::U16(_)
+            | HeldValues::I32(_)
+            | HeldValues::U32(_)
+            | HeldValues::I64(_)
+            | HeldValues::U64(_)
+            | HeldValues::I128(_)
+            | HeldValues::F32(_)
+            | HeldValues::F64(_) => 0..0,
         });
         place.unwrap_or(0..0)
     }
@@ -123,7 +134,14 @@ impl HeldValues<'_> {
             Self::U32(keys) => keys[row].try_into().ok(),
             Self::I64(keys) => keys[row].try_into().ok(),
             Self::U64(keys) => keys[row].try_into().ok(),
-            _ => None,
+            Self::Bools(_)
+            | Self::I128(_)
+            | Self::F32(_)
+            | Self::F64(_)
+            | Self::Text { .. }
+            | Self::LongText { .. }
+            | Self::Fixed { .. }
+            | Self::Keyed { .. } => None,
         }
     }
 }
@@ -429,7 +447,19 @@ impl Room {
                 HeldValues::Text { bytes, .. }
                 | HeldValues::LongText { bytes, .. }
                 | HeldValues::Fixed { bytes, .. } => self.placed(id, bytes, nulls),
-                _ => return Err("a dictionary of no text".into()),
+                HeldValues::Bools(_)
+                | HeldValues::I8(_)
+                | HeldValues::U8(_)
+                | HeldValues::I16(_)
+                | HeldValues::U16(_)
+                | HeldValues::I32(_)
+                | HeldValues::U32(_)
+                | HeldValues::I64(_)
+                | HeldValues::U64(_)
+                | HeldValues::I128(_)
+                | HeldValues::F32(_)
+                | HeldValues::F64(_)
+                | HeldValues::Keyed { .. } => return Err("a dictionary of no text".into()),
             },
         })
     }

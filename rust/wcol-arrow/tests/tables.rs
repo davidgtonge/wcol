@@ -1,6 +1,7 @@
 //! Arrow tables as queries read them: the answers are those over the files the tables were read
 //! from, however their arrays are laid out; and what is refused.
 
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,15 +9,15 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Decimal128Type, Int64Type, Int8Type};
 use arrow_array::{
     make_array, new_null_array, Array, ArrayRef, BooleanArray, DictionaryArray, Int32Array,
-    Int64Array, PrimitiveArray, RecordBatch, RecordBatchIterator, StringArray, UInt32Array,
-    UInt64Array,
+    Int64Array, Int8Array, PrimitiveArray, RecordBatch, RecordBatchIterator, RecordBatchReader,
+    StringArray, UInt32Array, UInt64Array,
 };
 use arrow_cast::cast;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{ArrowError, DataType, Field, Schema};
 use serde_json::Value;
 use wcol::query::{Limits, Query, Table, Tables};
 use wcol::{Executor, Threads};
-use wcol_data::error::{ErrorClass, WcolResult};
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 const HITS: &str = "data/hits_subset_500k.parquet";
 const DUCKDB: &str = "tests/fixtures/duckdb";
@@ -505,4 +506,58 @@ fn a_table_holds_its_arrays_until_it_is_dropped() {
     assert_eq!(answer.next().unwrap().unwrap().num_rows(), 1000);
     drop(answer);
     assert_eq!(held(), 1);
+}
+
+/// A reader of `schema` that gives `batches`, whatever they hold.
+fn reader(
+    schema: Schema,
+    batches: Vec<Result<RecordBatch, ArrowError>>,
+) -> impl RecordBatchReader + Send {
+    RecordBatchIterator::new(batches, Arc::new(schema))
+}
+
+/// Nothing holds a reader to the schema it says it has.
+#[test]
+fn batches_of_another_schema_are_refused() {
+    let says = |ty| Schema::new(vec![Field::new("a", ty, true)]);
+    let narrow = Int8Array::from(vec![1; 1000]);
+    let batches = || vec![Ok(batch(vec![("a", Arc::new(narrow.clone()) as ArrayRef)]))];
+    for schema in [says(DataType::Int64), says(DataType::Utf8), Schema::empty()] {
+        let why = wcol_arrow::table(reader(schema, batches())).err().unwrap();
+        assert!(why.to_string().contains("other columns"), "{why}");
+        assert_eq!(why.class(), ErrorClass::BadInput);
+    }
+    let table = wcol_arrow::table(reader(says(DataType::Int8), batches())).unwrap();
+    assert_eq!(table.rows(), 1000);
+}
+
+#[test]
+fn a_reader_that_fails_says_why_whatever_it_says() {
+    let failing = |why| {
+        wcol_arrow::table(reader(Schema::empty(), vec![Err(why)]))
+            .err()
+            .unwrap()
+    };
+    let why = failing(ArrowError::ComputeError("bad value \0".into()));
+    assert!(why.to_string().contains("bad value"), "{why}");
+    assert_eq!(why.class(), ErrorClass::BadInput);
+    for class in [
+        ErrorClass::BadInput,
+        ErrorClass::Refused,
+        ErrorClass::Retryable,
+        ErrorClass::Bug,
+    ] {
+        let why = failing(ArrowError::ExternalError(Box::new(WcolError::new(
+            class, "no",
+        ))));
+        assert_eq!(why.class(), class);
+    }
+}
+
+#[test]
+fn a_reader_that_panics_unwinds() {
+    let panics = std::iter::from_fn(|| -> Option<Result<RecordBatch, ArrowError>> { panic!("no") });
+    let batches = RecordBatchIterator::new(panics, Arc::new(Schema::empty()));
+    let table = std::panic::catch_unwind(AssertUnwindSafe(|| wcol_arrow::table(batches).is_ok()));
+    assert!(table.is_err());
 }

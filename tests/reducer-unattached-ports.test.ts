@@ -138,7 +138,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
           notices.push(null);
           const inputLatch = createPoolInputLatch(scanIds.length);
           const attached: number[] = [];
-          const pipe = createBoundedBytePipe(1024 * 1024);
+          const pipe = createBoundedBytePipe({ maxBufferedBytes: 1024 * 1024 });
           finalizerLatch.accept(reducerIndex, pipe.readable);
           const writer = pipe.writable.getWriter();
           const host: WcolHost = {
@@ -294,7 +294,7 @@ describe("reducer progresses with unattached scan ports", { concurrency: 1 }, ()
     try {
       const prepared = await Promise.all(reducers.map(async (reducer) => {
         const inputLatch = createPoolInputLatch(scanIds.length);
-        const pipe = createBoundedBytePipe(1024 * 1024);
+        const pipe = createBoundedBytePipe({ maxBufferedBytes: 1024 * 1024 });
         const writer = pipe.writable.getWriter();
         const running = runStreamPool({
           wasm: node,

@@ -49,14 +49,7 @@ function reasonText(reason: unknown, fallback: string): string {
   return reason instanceof Error ? reason.message : String(reason ?? fallback);
 }
 
-export function createBoundedBytePipe(
-  maxBufferedBytes: number | BoundedBytePipeOptions,
-  pool?: SharedBytePool,
-): BoundedBytePipe {
-  const options: BoundedBytePipeOptions =
-    typeof maxBufferedBytes === "number"
-      ? { maxBufferedBytes, pool }
-      : maxBufferedBytes;
+export function createBoundedBytePipe(options: BoundedBytePipeOptions): BoundedBytePipe {
   const cap = options.maxBufferedBytes;
   const shared = options.pool;
   const owner = options.owner ?? "bounded byte pipe";

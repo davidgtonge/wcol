@@ -152,10 +152,10 @@ do sleep 1; done
 
 `state` is `accepted`, `running`, `completed` or `failed`. The same answer holds:
 
-- for a finished JSON job, the `columns` and `rows`, under `result`;
+- for a finished JSON job, the `columns` and `rows`, under `result`, or `"resultKept": false` when [its rows were not kept](#rows-that-were-not-kept);
 - for a finished Parquet job, the number of files in `outputObjects` and their size in `outputBytes`;
 - for a failed job, `error` and `errorClass` ([errors](#errors));
-- how long each part took in `stages`, and what the job read in `usage`.
+- how long each part took in `stages`, and what the job read in `usage`. Both are of the attempt in `timingAttempt`, and are written after it ends: until that is the job's `executionAttempt`, they are an earlier attempt's.
 
 ## From JavaScript
 
@@ -200,6 +200,10 @@ Keep the token on a server. A page that holds it gives it to everyone who opens 
 If a request fails on the way, you cannot tell whether its job started. Give the request an `idempotencyKey`, and you can send it again. The first request starts the job. Every later one with the same key returns that job, as `GET /jobs/{jobId}` does, with `"idempotent": true`.
 
 A `jobId` of your own works the same way. If the rest of the request is different, both answer `409`.
+
+<a id="rows-that-were-not-kept"></a>
+
+A JSON job that is quick answers its rows on the request, and stores them after. If the request fails on the way and that write fails too, or you delete the job's files, the job is `completed` and its rows are gone. The job, and every repeat of its request, then has `"resultKept": false` and no `result`. Send the query as a new job, with another `idempotencyKey` or `jobId`.
 
 <a id="attempts-and-output-keys"></a>
 

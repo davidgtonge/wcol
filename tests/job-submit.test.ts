@@ -296,10 +296,27 @@ describe("job submission", () => {
     assert.deepEqual(first.rows, [[4]]);
     const again = jobs.fetch(countJob("twice"));
     store(false);
-    const second = (await (await again).json()) as { state: string; idempotent: boolean; result?: { rows: unknown[][] } };
+    const second = (await (await again).json()) as { state: string; idempotent: boolean; result?: { rows: unknown[][] }; resultKept?: boolean };
     assert.equal(second.idempotent, true);
     assert.equal(second.state, "completed");
     assert.deepEqual(second.result?.rows, first.rows);
+    assert.equal(second.resultKept, undefined);
+  });
+
+  it("says that a completed job's rows were not kept, when the write its request did not wait for failed", async () => {
+    let store: (failed: boolean) => void = () => undefined;
+    const held = new Promise<boolean>((resolve) => (store = resolve));
+    const jobs = coordinator({}, { put: (key) => key.endsWith("/result.json") && held });
+    const keyed = () => jobs.fetch(countJob("unkept", { idempotencyKey: "once" }));
+    const first = (await (await keyed()).json()) as { rows: unknown[][] };
+    assert.deepEqual(first.rows, [[4]]);
+    store(true);
+    // The request sent again, as docs/job-api.md tells a client to, and the job asked for.
+    const asked = [await keyed(), await jobs.fetch(new Request("http://coordinator/jobs?jobId=unkept"))];
+    for (const response of asked) {
+      const status = (await response.json()) as { state: string; result?: unknown; resultKept?: boolean };
+      assert.deepEqual([status.state, status.result, status.resultKept], ["completed", undefined, false]);
+    }
   });
 
   it("answers a repeated idempotency key with the first one's rows, though no recovery file was written", async () => {

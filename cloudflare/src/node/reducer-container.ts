@@ -7,6 +7,9 @@
  * `prepareTask` and is destroyed as soon as its output has been read or the attempt aborts.
  * The inactivity timeout is a backstop for a coordinator that disappears mid-job, and the
  * deadline alarm one for a container kept busy (and billed) by an attempt nobody ends.
+ *
+ * The object is one attempt's slot (`graphSlotObjectName`), so it runs the reducer of each of
+ * the attempt's graphs in turn. What it is doing is one value, `Reducer`.
  */
 import { DurableObject } from "cloudflare:workers";
 import { errorClassOfCode, errorReceipt, WcolError, type ErrorReceipt } from "../../../src/runtime/error-class.ts";
@@ -18,7 +21,8 @@ import { coordinatorHeartbeat } from "./heartbeat.ts";
 import { refuseScanEdge } from "./reducer.ts";
 import { exportReducerOutput } from "./reducer-export.ts";
 import type { PreparedOutput, ReducerPlacementFacts } from "./types.ts";
-import type { AcceptEdgeParams, GraphTaskEnv, HashAttemptParams, PrepareTaskHandle, PrepareTaskParams } from "./types.ts";
+import type { AcceptEdgeParams, GraphTaskEnv, HashAttemptParams, HashSessionParams, PrepareTaskHandle, PrepareTaskParams } from "./types.ts";
+import type { AttemptGraph } from "./session.ts";
 import { deferred } from "../../../src/runtime/concurrency.ts";
 
 const REDUCER_PORT = 8080;
@@ -38,51 +42,141 @@ function reducerFailure(answer: string): WcolError | undefined {
   return code ? new WcolError(errorClassOfCode(Number(code)), `container reducer: ${why}`) : undefined;
 }
 
-export class WcolReducer extends DurableObject<GraphTaskEnv> {
-  /** Scan edges this reducer was given; a finished scan that sent none is marked absent. */
-  private readonly opened = new Set<number>();
-  private inputs = 0;
+type Step = AttemptGraph["step"];
+
+/**
+ * What a container reducer object is doing. One container at a time, for one graph of its
+ * attempt (`step`):
+ *
+ *     idle ──> starting ──> running ──> done ──> starting, for the next graph
+ *                 └────────────┴─────────┴──> ended
+ */
+export type Reducer =
+  /** Nothing was prepared here yet. */
+  | { readonly kind: "idle" }
+  /** `step`'s container is coming up. */
+  | { readonly kind: "starting"; readonly step: Step }
   /**
-   * Settles once this attempt's reducer has started; scans may reach it before that. A failed
-   * prepare is reported by prepare itself; waiting scans see it when they await.
+   * `step`'s reducer takes its edges and sends its output. `taken`: the inputs given an edge or
+   * marked absent; a finished scan that sent none is marked absent. `stopBeating` stops its
+   * heartbeat (`beatWhileRunning`).
    */
-  private started = deferred();
-  /** Set when this object stops its own container, whose SIGKILL (exit 137) is then expected. */
-  private stopping = false;
+  | { readonly kind: "running"; readonly step: Step; readonly inputs: number; readonly taken: Set<number>; readonly stopBeating: () => void }
+  /** `step`'s reader has had its output, and its container is stopped. */
+  | { readonly kind: "done"; readonly step: Step }
+  /** The attempt ended here, for `cause`: aborted, failed, or past its deadline. Nothing starts again. */
+  | { readonly kind: "ended"; readonly cause: unknown };
+
+type Starting = Extract<Reducer, { kind: "starting" }>;
+type Running = Extract<Reducer, { kind: "running" }>;
+
+const graphName = (step: Step): string => (step === undefined ? "the last graph" : `step ${step}`);
+
+/** Whether graph `step` runs before graph `other`: an attempt's steps run in order, then its last graph. */
+const runsBefore = (step: Step, other: Step): boolean => (step ?? Infinity) < (other ?? Infinity);
+
+/** `reducer` as `step`'s prepare begins. Only an object with no container to run takes one. Pure. */
+export function startStep(reducer: Reducer, step: Step): Starting {
+  switch (reducer.kind) {
+    case "idle":
+    case "done":
+      return { kind: "starting", step };
+    case "starting":
+    case "running":
+      throw new WcolError("retryable", `container reducer is busy with ${graphName(reducer.step)}; asked to prepare ${graphName(step)}`);
+    case "ended":
+      throw reducer.cause;
+  }
+}
+
+/**
+ * What a call for `step`'s reducer finds. The reducer, once it runs. `wait`: scans start
+ * alongside reducer setup, so an edge can come before its graph's reducer is prepared here,
+ * while this object still starts, runs or remembers a graph before it. `over`: that reducer's
+ * reader has had its output, or this object has gone on to a later graph. Throws why the
+ * attempt ended here, if it has. Pure.
+ */
+export function reducerOf(reducer: Reducer, step: Step): Running | "wait" | "over" {
+  if (reducer.kind === "idle") return "wait";
+  if (reducer.kind === "ended") throw reducer.cause;
+  if (runsBefore(step, reducer.step)) return "over";
+  if (reducer.step !== step) return "wait";
+  switch (reducer.kind) {
+    case "starting":
+      return "wait";
+    case "running":
+      return reducer;
+    case "done":
+      return "over";
+  }
+}
+
+export class WcolReducer extends DurableObject<GraphTaskEnv> {
+  /** Every change of it goes through `become`. */
+  private reducer: Reducer = { kind: "idle" };
+  /** Settles when `reducer` next changes: the calls waiting for their graph's reducer look again. */
+  private changed = deferred();
   /** This attempt's first failure here, for the abort that follows it. */
   private failure: ErrorReceipt | undefined;
   private slot = -1;
   private instance: ContainerInstance = DEFAULT_CONTAINER_INSTANCE;
   /** How long the container took to answer, from `start`. */
   private readyMs = 0;
-  /** Stops this attempt's heartbeat (`beatWhileRunning`). */
-  private stopBeating: () => void = () => undefined;
+
+  private become(next: Reducer): void {
+    this.reducer = next;
+    const { resolve } = this.changed;
+    this.changed = deferred();
+    resolve();
+  }
+
+  /**
+   * `starting` is still what this object is doing. Asked after each await of a prepare: an abort
+   * or the deadline that came meanwhile found no container to stop, and must not get one.
+   */
+  private requireStill(starting: Starting): void {
+    if (this.reducer === starting) return;
+    throw this.reducer.kind === "ended" ? this.reducer.cause : new WcolError("bug", `container reducer went from starting to ${this.reducer.kind}`);
+  }
 
   async prepareTask(params: PrepareTaskParams): Promise<PrepareTaskHandle> {
+    const starting = startStep(this.reducer, params.step);
+    this.become(starting);
     this.slot = params.slot;
-    this.failure = undefined;
     try {
       await this.ctx.storage.setAlarm(Date.now() + DEADLINE_MS);
-      await this.startContainer(params.containerInstance ?? DEFAULT_CONTAINER_INSTANCE);
+      await this.startContainer(starting, params.containerInstance ?? DEFAULT_CONTAINER_INSTANCE);
       await this.reducerCall(`/start?inputs=${params.inputs}`, {
         method: "POST",
         // The program arrived over RPC, so it owns its buffer.
         body: params.program as Uint8Array<ArrayBuffer>,
       });
+      this.requireStill(starting);
     } catch (error) {
-      this.started.reject(error);
-      await this.shutDown();
-      throw error;
+      // A failed prepare is reported by prepare itself; the edges waiting for it see it too.
+      // One that an abort or the deadline cut off fails for them, as the attempt ended.
+      const cause = this.end(error);
+      await this.stopContainer();
+      throw cause;
     }
-    this.inputs = params.inputs;
-    this.opened.clear();
-    this.stopBeating();
-    this.stopBeating = this.beatWhileRunning(params);
+    const running: Running = { kind: "running", step: params.step, inputs: params.inputs, taken: new Set(), stopBeating: this.beatWhileRunning(params) };
     // The output request is opened before scans are let in, so it is waiting when they send.
-    const output = this.output();
+    const output = this.output(running);
     const body = params.output.kind === "parquet" ? this.exported(output, params.taskId, params.output) : output;
-    this.started.resolve();
+    this.become(running);
     return { ready: true, invokedSlots: [params.slot], body };
+  }
+
+  /**
+   * Run `use` on `step`'s reducer, once this object runs it or its reader has had its output.
+   * `use` starts in the same turn as the last look, so the reducer cannot stop between them.
+   */
+  private async withReducer<T>(step: Step, use: (reducer: Running | "over") => T | Promise<T>): Promise<T> {
+    for (;;) {
+      const found = reducerOf(this.reducer, step);
+      if (found !== "wait") return use(found);
+      await this.changed.promise;
+    }
   }
 
   /**
@@ -113,30 +207,37 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
   }
 
   async acceptEdge(params: AcceptEdgeParams): Promise<{ accepted: true }> {
+    const { step, scanIndex, stream } = params;
     try {
-      await this.started.promise;
-      this.opened.add(params.scanIndex);
-      await this.reducerCall(`/input/${params.scanIndex}`, { method: "PUT", body: params.stream });
+      await this.withReducer(step, (reducer) => {
+        if (reducer === "over") throw new WcolError("retryable", `container reducer of ${graphName(step)} has ended; it takes no edge`);
+        reducer.taken.add(scanIndex);
+        return this.reducerCall(`/input/${scanIndex}`, { method: "PUT", body: stream });
+      });
     } catch (error) {
-      refuseScanEdge(params.stream);
+      refuseScanEdge(stream);
       throw error;
     }
     return { accepted: true };
   }
 
-  async completeScan(params: HashAttemptParams): Promise<void> {
-    if (params.scanIndex == null) throw new WcolError("bug", "completeScan needs scanIndex");
-    await this.started.promise;
-    await this.markAbsent(params.scanIndex);
+  async completeScan(params: HashSessionParams): Promise<void> {
+    const { scanIndex } = params;
+    if (scanIndex == null) throw new WcolError("bug", "completeScan needs scanIndex");
+    // A reducer whose output ended had every input, given or absent: a late mark has nothing to do.
+    await this.withReducer(params.step, (reducer) => (reducer === "over" ? undefined : this.markAbsent(reducer, scanIndex)));
   }
 
-  async sealInputs(_params: HashAttemptParams): Promise<void> {
-    await this.started.promise;
-    for (let scan = 0; scan < this.inputs; scan++) await this.markAbsent(scan);
+  async sealInputs(params: HashSessionParams): Promise<void> {
+    await this.withReducer(params.step, async (reducer) => {
+      if (reducer === "over") return;
+      for (let scan = 0; scan < reducer.inputs; scan++) await this.markAbsent(reducer, scan);
+    });
   }
 
   async abortAttempt(params: HashAttemptParams & { error?: string }): Promise<ErrorReceipt | undefined> {
-    this.started.reject(new WcolError("retryable", `attempt aborted: ${params.error ?? "no reason"}`));
+    // Edges waiting for a reducer fail now, not after the look at its status.
+    this.end(new WcolError("retryable", `attempt aborted: ${params.error ?? "no reason"}`));
     // A scan the failed reducer cut off can bring the abort before the reducer's output ends.
     if (!this.failure && this.container().running) {
       const status = await raceTimeout(this.reducerCall("/status"), STATUS_TIMEOUT_MS);
@@ -145,7 +246,7 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     }
     // Read before the container stops, which fails what still reads from it.
     const failure = this.failure;
-    await this.shutDown();
+    await this.stopContainer();
     return failure;
   }
 
@@ -153,15 +254,22 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     this.failure ??= errorReceipt(error);
   }
 
-  /** The deadline: whatever this reducer is doing, its container stops now. */
+  /**
+   * The deadline: a container found running stops now, and the attempt of a reducer that starts
+   * or runs here ends. Between an attempt's graphs there is no reducer to be late: the next
+   * graph's is prepared as if the alarm had not fired.
+   */
   async alarm(): Promise<void> {
     if (this.ctx.container?.running) {
       console.warn(JSON.stringify({ event: "container_reducer_deadline", slot: this.slot, ms: DEADLINE_MS }));
     }
-    const late = new WcolError("retryable", `container reducer passed its ${DEADLINE_MS} ms deadline`);
-    this.noteFailure(late);
-    this.started.reject(late);
-    await this.shutDown();
+    const { kind } = this.reducer;
+    if (kind === "starting" || kind === "running") {
+      const late = new WcolError("retryable", `container reducer passed its ${DEADLINE_MS} ms deadline`);
+      this.noteFailure(late);
+      this.end(late);
+    }
+    await this.stopContainer();
   }
 
   private container(): Container {
@@ -185,28 +293,31 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     return text;
   }
 
-  /** Start a fresh container and wait until the reducer answers on its port. */
-  private async startContainer(instance: ContainerInstance): Promise<void> {
+  /** Start a fresh container for `starting`, and wait until the reducer answers on its port. */
+  private async startContainer(starting: Starting, instance: ContainerInstance): Promise<void> {
     const container = this.container();
-    // A container still running here belongs to an earlier, abandoned prepare.
+    // A container still running here is one this object stops, or an earlier instance's.
     if (container.running) await container.destroy();
     const image = container.images[REDUCER_IMAGE];
     if (!image) throw new WcolError("bug", `no container image named ${REDUCER_IMAGE}`);
+    this.requireStill(starting);
     const startedAt = Date.now();
-    this.stopping = false;
     container.start({ image, instance, enableInternet: false });
     this.ctx.waitUntil(
       container.monitor().catch((error: unknown) => {
-        // Only an exit this object did not ask for is news: a crash or an out-of-memory kill.
-        if (!this.stopping) console.log(JSON.stringify({ event: "container_reducer_exit", error: String(error) }));
+        // Only an exit while this object starts or runs this container's reducer is news: a crash
+        // or an out-of-memory kill. One it stopped itself was sent SIGKILL (exit 137).
+        const { reducer } = this;
+        const live = (reducer.kind === "starting" || reducer.kind === "running") && reducer.step === starting.step;
+        if (live) console.log(JSON.stringify({ event: "container_reducer_exit", error: String(error) }));
       }),
     );
     await container.setInactivityTimeout(BACKSTOP_IDLE_MS);
-    while (!(await this.reducerCall("/health").then(() => true, () => false))) {
-      if (Date.now() - startedAt > READY_TIMEOUT_MS) {
-        await this.shutDown();
-        throw new WcolError("retryable", `container reducer not ready after ${READY_TIMEOUT_MS} ms`);
-      }
+    for (;;) {
+      const ready = await this.reducerCall("/health").then(() => true, () => false);
+      this.requireStill(starting);
+      if (ready) break;
+      if (Date.now() - startedAt > READY_TIMEOUT_MS) throw new WcolError("retryable", `container reducer not ready after ${READY_TIMEOUT_MS} ms`);
       await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
     }
     this.instance = instance;
@@ -241,18 +352,18 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
     };
   }
 
-  private async markAbsent(scanIndex: number): Promise<void> {
-    if (this.opened.has(scanIndex)) return;
-    this.opened.add(scanIndex);
+  private async markAbsent({ taken }: Running, scanIndex: number): Promise<void> {
+    if (taken.has(scanIndex)) return;
+    taken.add(scanIndex);
     await this.reducerCall(`/absent/${scanIndex}`, { method: "POST" });
   }
 
   /**
-   * The reducer's output, streamed as the finalizer reads it: one chunk per pull, so the
+   * `running`'s output, streamed as the finalizer reads it: one chunk per pull, so the
    * container waits for a slow reader instead of this object buffering its output. Once it
    * ends the reducer's status decides success; then, or on cancel, the container stops.
    */
-  private output(): ReadableStream<Uint8Array> {
+  private output(running: Running): ReadableStream<Uint8Array> {
     // Requested now, so the output request is open before scans are let in.
     const response = this.reducerFetch("/output");
     response.catch(() => undefined);
@@ -272,28 +383,51 @@ export class WcolReducer extends DurableObject<GraphTaskEnv> {
             if (!status.startsWith("ok")) throw reducerFailure(status) ?? new WcolError("retryable", `container reducer: ${status}`);
             console.log(JSON.stringify({ event: "container_reducer_done", slot: this.slot, status }));
             controller.close();
-            await this.shutDown();
+            await this.stop(running);
           } catch (error) {
-            this.noteFailure(error);
             controller.error(error);
-            await this.shutDown();
+            // A read that a cancel or an abort cut off fails for them, not for the reducer.
+            if (this.reducer !== running) return;
+            this.noteFailure(error);
+            await this.stop(running, { kind: "ended", cause: error });
           }
         },
         cancel: async (reason) => {
           await reader?.cancel(reason).catch(() => undefined);
-          await this.shutDown();
+          // Its reader wants no more. If the attempt failed, the abort that follows says so.
+          await this.stop(running);
         },
       },
       { highWaterMark: 0 },
     );
   }
 
+  /** The attempt ends here, whatever this object is doing. Final: it keeps its first cause, which is returned. */
+  private end(cause: unknown): unknown {
+    const { reducer } = this;
+    if (reducer.kind === "ended") return reducer.cause;
+    if (reducer.kind === "running") reducer.stopBeating();
+    this.become({ kind: "ended", cause });
+    return cause;
+  }
+
   /** Stop the container now: a running one is billed until it does. */
-  private async shutDown(): Promise<void> {
+  private async stopContainer(): Promise<void> {
+    const stopped = this.reducer;
     const container = this.container();
-    this.stopping = true;
-    this.stopBeating();
     if (container.running) await container.destroy().catch(() => undefined);
-    await this.ctx.storage.deleteAlarm().catch(() => undefined);
+    // The next graph's reducer may be starting by now: the deadline is then its own.
+    if (this.reducer === stopped) await this.ctx.storage.deleteAlarm().catch(() => undefined);
+  }
+
+  /**
+   * `running`'s output is over: it stops as `next`, its reader having had its output unless told
+   * otherwise, and its container with it. Nothing, if it was stopped before.
+   */
+  private async stop(running: Running, next: Reducer = { kind: "done", step: running.step }): Promise<void> {
+    if (this.reducer !== running) return;
+    running.stopBeating();
+    this.become(next);
+    await this.stopContainer();
   }
 }

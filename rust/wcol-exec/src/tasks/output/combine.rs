@@ -534,7 +534,8 @@ fn place(places: &mut Places, inputs: &Inputs, batch: &WcolBatch<'_>) -> WcolRes
 }
 
 /// The combiner's failure, as the reducer's same failure is
-/// ([`crate::tasks::reduce::failure`]).
+/// ([`crate::tasks::reduce::failure`]). Cold, or its words are inlined into the loop over rows.
+#[cold]
 fn combine_error(error: CombineError) -> WcolError {
     match error {
         CombineError::KeyTooLong => key_too_long(),

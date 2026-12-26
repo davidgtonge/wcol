@@ -41,7 +41,7 @@ The catalog is asked every 5 s for each table's current version. The server keep
 
 Status 503 means to ask again: the server is full, or a table could not be read just then. `server-timing` in an answer's headers says where its time went.
 
-**There is no authentication**, and anyone who can reach the server can read its tables. It listens to its own machine alone unless `--listen` says otherwise.
+**There is no authentication**, and anyone who can reach the server can read its tables. It listens to its own machine alone unless `--listen` says otherwise. The container image listens on every address ([below](#in-a-container)).
 
 With a query as its last argument, the server answers that one and ends.
 
@@ -72,11 +72,12 @@ docker build -f rust/wcol-server/Dockerfile -t wcol-server rust
 ```
 
 ```sh
-docker run -p 8080:8080 -v /data:/data:ro wcol-server --source hits=/data/hits.parquet
+docker run -p 127.0.0.1:8080:8080 -v /data:/data:ro wcol-server --source hits=/data/hits.parquet
 ```
 
 An image built on an ARM machine runs on ARM only (Graviton), and one built on x86-64 on that. On x86-64 it needs a processor of 2013 or later.
 
+- **Who can reach it**: in the image, `WCOL_LISTEN` is `0.0.0.0:8080`, every address of the container, and there is no authentication. `-p 127.0.0.1:8080:8080` lets only the host's own programs in, where `-p 8080:8080` lets in the host's whole network. Elsewhere, let only its clients reach the port, by a security group or a network policy, or put a proxy that authenticates before it.
 - **Disk**: the cache and what queries spill are under `/tmp`. If the container's own disk is read-only, mount a volume there. Do not mount memory, as it would count towards the limit. The cache is empty after a restart.
 - **Health**: ECS and Kubernetes ignore the image's own health check, so give `GET /health` on port 8080 to the load balancer or the pod's probes. For a check that is a command, there is `/usr/local/bin/wcol-server --health`.
 - **No shell**: the image has none, nor a package manager. `kubectl debug` can bring one beside it.

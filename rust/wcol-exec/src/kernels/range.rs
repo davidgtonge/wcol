@@ -195,6 +195,8 @@ mod tests {
     use crate::program::types::{KeyOrder, SortKey, SortTarget};
     use wcol_data::IntValues;
 
+    mod sort_order;
+
     fn key(descending: bool, nulls_first: bool) -> SortKey {
         SortKey {
             target: SortTarget::Column(0),
@@ -261,7 +263,3 @@ mod tests {
         assert!(err.as_str().contains("strictly increasing"));
     }
 }
-
-#[cfg(test)]
-#[path = "range_sort_order.rs"]
-mod range_sort_order;

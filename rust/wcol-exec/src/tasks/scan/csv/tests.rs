@@ -41,7 +41,10 @@ fn program(file: &str, columns: &[u32], cuts: &[usize]) -> ScanProgram {
                     columns: 2,
                 },
                 columns: columns.to_vec(),
-                splits: ends.windows(2).map(split).collect(),
+                // No split is empty, as the planner cuts them.
+                splits: (ends.windows(2).filter(|ends| ends[0] < ends[1]))
+                    .map(split)
+                    .collect(),
             }),
             claim_units: vec![],
         },
@@ -183,6 +186,54 @@ fn a_field_of_another_type_fails_by_name() {
         failed.as_str(),
         "CSV: byte 4 of the file: column n is BIGINT, but holds \"x7\": it can be typed VARCHAR"
     );
+}
+
+/// What a host gives of a read is checked where it lands: too much would leave the read never
+/// done, and a buffer partly filled, or not the one lent, its rows wrong.
+#[test]
+fn a_host_that_misplaces_a_read_is_a_bug() {
+    let file = "1,a\n2,b\n";
+    let program = program(file, &[1], &[]);
+    let ScanInput::Csv(input) = &program.source.input else {
+        panic!("a scan of a CSV file");
+    };
+    let mut scan = CsvScan::open(&program, input).unwrap();
+    let Next::Read { ticket, .. } = scan.next(&mut Vec::new()).unwrap() else {
+        panic!("a scan reads first");
+    };
+    fn fails<T>(done: WcolResult<T>, why: &str) {
+        let error = done.map(|_| "done").unwrap_err();
+        assert_eq!(
+            (error.class(), error.as_str()),
+            (ErrorClass::Bug, format!("read ticket {why}").as_str())
+        );
+    }
+    let ends = |why: &str| format!("{ticket} {why}");
+    fails(
+        scan.landed(ticket, 9),
+        &ends("gave 9 bytes past 0 of a 8-byte read"),
+    );
+    let empty = || Box::<[u8]>::default();
+    let no_buffer = ends("lent no buffer of that size");
+    fails(scan.give_back(ticket, empty(), 8), &no_buffer);
+    let mut buf = scan.lend(ticket).unwrap();
+    fails(scan.give_back(ticket, empty(), 8), &no_buffer);
+    buf[..8].copy_from_slice(file.as_bytes());
+    scan.give_back(ticket, buf, 3).unwrap();
+    fails(
+        scan.lend(ticket),
+        &ends("is 3 bytes filled: only a whole read is lent"),
+    );
+    fails(
+        scan.landed(ticket, 6),
+        &ends("gave 6 bytes past 3 of a 8-byte read"),
+    );
+    scan.landed(ticket, 5).unwrap();
+    let mut views = Vec::new();
+    let Next::Rows(batch, _) = scan.next(&mut views).unwrap() else {
+        panic!("its rows, once the read has landed");
+    };
+    assert_eq!(batch.row_count, 2);
 }
 
 #[test]

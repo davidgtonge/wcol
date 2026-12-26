@@ -250,25 +250,17 @@ pub fn stream_error(error: StreamError) -> WcolError {
     WcolError::new(ErrorClass::Retryable, what)
 }
 
-/// A config the reducer refuses is the plan's bug, unless the allocator refused it or its
-/// sizes pass what `usize` counts: those are a valid plan's, as a budget's table or a LIMIT
-/// and OFFSET's groups where `usize` is 32 bits, so WCOL's limit on it.
-pub fn config_class(error: ConfigError) -> ErrorClass {
-    match error {
-        ConfigError::OutOfMemory => ErrorClass::Retryable,
-        ConfigError::TooLarge => ErrorClass::Refused,
-        ConfigError::Invalid(_) => ErrorClass::Bug,
-    }
-}
-
 impl Unsupported {
     /// At run time: the planner refuses what the reducer cannot run, so a program that reaches
-    /// it unsupported is the plan's bug, unless the allocator refused its tables or they are
-    /// past what the machine counts ([`config_class`]).
+    /// it unsupported is the plan's bug, unless the allocator refused its tables or their sizes
+    /// pass what `usize` counts: those are a valid plan's, as a budget's table or a LIMIT and
+    /// OFFSET's groups where `usize` is 32 bits, so WCOL's limit on it.
     pub fn class(&self) -> ErrorClass {
         match self {
-            Self::Config(error) => config_class(*error),
-            Self::NoSuchColumn(_)
+            Self::Config(ConfigError::OutOfMemory) => ErrorClass::Retryable,
+            Self::Config(ConfigError::TooLarge) => ErrorClass::Refused,
+            Self::Config(ConfigError::Invalid(_))
+            | Self::NoSuchColumn(_)
             | Self::NotANumber(_)
             | Self::SpillOff
             | Self::Unsized

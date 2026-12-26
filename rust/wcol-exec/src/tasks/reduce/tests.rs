@@ -570,14 +570,13 @@ fn an_input_the_reducer_refuses_is_a_reducer_failure() {
 /// allocator refuses may fit another time; any other config the planner should not have made.
 #[test]
 fn a_config_s_failure_takes_its_class_from_what_refused_it() {
-    use crate::tasks::reduce::{config_class, ConfigError, Unsupported};
+    use crate::tasks::reduce::{ConfigError, Unsupported};
     use wcol_aggregate::Invalid;
-    let class = |error| (config_class(error), Unsupported::Config(error).class());
-    let both = |class| (class, class);
-    assert_eq!(class(ConfigError::TooLarge), both(ErrorClass::Refused));
-    assert_eq!(class(ConfigError::OutOfMemory), both(ErrorClass::Retryable));
+    let class = |error| Unsupported::Config(error).class();
+    assert_eq!(class(ConfigError::TooLarge), ErrorClass::Refused);
+    assert_eq!(class(ConfigError::OutOfMemory), ErrorClass::Retryable);
     let invalid = ConfigError::Invalid(Invalid::KeyParts);
-    assert_eq!(class(invalid), both(ErrorClass::Bug));
+    assert_eq!(class(invalid), ErrorClass::Bug);
 }
 
 /// What a query's writer can act on is said in words; a bug keeps its name in the code.

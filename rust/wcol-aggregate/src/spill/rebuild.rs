@@ -20,14 +20,14 @@ pub(crate) fn rebuild(r: &mut Reducer) -> Result<(), Error> {
     let (segment, fetched) = (b.segment, b.cursor.fetched);
     if block.n > 0 {
         if next < decoded {
-            r.charge(Charge::Upsert);
+            r.meter.charge(Charge::Upsert);
             return apply_block(r);
         }
         if decoded < block.n {
-            r.charge(Charge::Decode);
+            r.meter.charge(Charge::Decode);
             let b = r.rebuild.as_mut().ok_or(NO_REBUILD)?;
-            let groups = decode_block(&r.config.schema, &r.dims, b, &mut r.ws)?;
-            r.stats.spill.read.records += groups as u64;
+            let groups = decode_block(&r.setup.config.schema, &r.setup.dims, b, &mut r.ws)?;
+            r.meter.stats.spill.read.records += groups as u64;
             return Ok(());
         }
         let b = r.rebuild.as_mut().ok_or(NO_REBUILD)?;
@@ -38,11 +38,11 @@ pub(crate) fn rebuild(r: &mut Reducer) -> Result<(), Error> {
     if fetched == 0 {
         return read_segment(r);
     }
-    let room = room(&r.config);
+    let room = room(&r.setup.config);
     let b = r.rebuild.as_mut().ok_or(NO_REBUILD)?;
     let shape = match b.shape {
         Some(shape) => shape,
-        None => open_segment(&r.config.schema, b, &mut r.ws)?,
+        None => open_segment(&r.setup.config.schema, b, &mut r.ws)?,
     };
     let unread = &r.ws.read[b.cursor.pos..b.cursor.end];
     let (place, more) = (run::place(b.cursor), b.cursor.fetched < segment.bytes);
@@ -50,7 +50,7 @@ pub(crate) fn rebuild(r: &mut Reducer) -> Result<(), Error> {
         Next::Block(block) => b.cursor.block = block,
         Next::Refill => read_segment(r)?,
         Next::Exhausted => {
-            r.stats.spill.read.runs += 1;
+            r.meter.stats.spill.read.runs += 1;
             match b.previous.take() {
                 Some(previous) => {
                     (b.segment, b.shape) = (previous, None);
@@ -89,7 +89,7 @@ pub(crate) fn projected(rebuild: Option<&Rebuild>, held: usize) -> usize {
 /// rebuilt: output its groups, or, when spills split them, spill the rest of them to those
 /// partitions too.
 pub(crate) fn end_intake(r: &mut Reducer) -> Result<(), Error> {
-    match (r.target, r.table.is_empty()) {
+    match (r.target, r.resident.table.is_empty()) {
         (Some(_), false) => return start_spill(r, Then::Finish, None),
         (Some(_), true) => next_partition(r),
         (None, _) => output_table(r),
@@ -105,17 +105,17 @@ fn read_segment(r: &mut Reducer) -> Result<(), Error> {
     let (segment, cursor) = (b.segment, b.cursor);
     let at = segment.offset + cursor.fetched;
     if at < segment.memory {
-        let len = take_block(&mut r.blocks, b, &mut r.ws.read, at)?;
-        r.stats.spill.read.bytes += len as u64;
+        let len = take_block(&mut r.spills.blocks, b, &mut r.ws.read, at)?;
+        r.meter.stats.spill.read.bytes += len as u64;
         return Ok(());
     }
     // A kept block taken as the buffer holds its own length: the host fills a whole one.
-    if r.ws.read.len() < r.config.io_bytes {
+    if r.ws.read.len() < r.setup.config.io_bytes {
         r.ws.read = Box::default();
-        r.ws.read = filled(r.config.io_bytes, 0).map_err(oom)?;
+        r.ws.read = filled(r.setup.config.io_bytes, 0).map_err(oom)?;
     }
     let (keep, len) = run::refill(&mut r.ws.read, cursor, segment.bytes);
-    r.stats.spill.read.bytes += len as u64;
+    r.meter.stats.spill.read.bytes += len as u64;
     issue(
         r,
         Io::Read {
@@ -190,7 +190,7 @@ const NO_SEGMENT: Error = Error::Internal("a block of no segment");
 /// Apply the decoded groups not yet applied, growing the table or spilling when it fills, as an
 /// input frame's rows are.
 fn apply_block(r: &mut Reducer) -> Result<(), Error> {
-    let rw = r.dims.row_words;
+    let rw = r.setup.dims.row_words;
     let b = r.rebuild.as_mut().ok_or(NO_REBUILD)?;
     let shape = b.shape.ok_or(NO_SEGMENT)?;
     let (cursor, (start, end)) = (b.cursor, b.decoded);
@@ -204,10 +204,16 @@ fn apply_block(r: &mut Reducer) -> Result<(), Error> {
         rows: &ws.rows[from * rw..to * rw],
         sketches: &block[run::sketch_bytes(block, shape, n)],
     };
-    let before = r.table.len();
-    let consumed = upsert(&mut r.table, batch, &mut ws.ids);
+    let before = r.resident.table.len();
+    let consumed = upsert(&mut r.resident.table, batch, &mut ws.ids);
     let consumed = consumed.map_err(Error::Aggregate)?;
-    b.next += upserted(&r.table, &mut r.stats, consumed, before, to - from)?;
+    b.next += upserted(
+        &r.resident.table,
+        &mut r.meter.stats,
+        consumed,
+        before,
+        to - from,
+    )?;
     make_room(r, consumed)
 }
 

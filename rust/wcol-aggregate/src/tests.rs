@@ -122,7 +122,7 @@ fn a_key_arena_that_cannot_double_grows_to_the_largest_it_can() {
         limit: Limit::default(),
     };
     let mut r = Reducer::new(config).unwrap();
-    assert_eq!(r.table.capacity(Part::Keys), key_bytes);
+    assert_eq!(r.resident.table.capacity(Part::Keys), key_bytes);
     ask_to_grow(&mut r, Part::Keys).unwrap();
     let Some((_, Io::Grow { growth, .. })) = r.pending else {
         panic!("no growth");
@@ -159,20 +159,23 @@ fn a_first_spill_at_the_widest_widths_reopens_the_table_at_its_opening_size() {
         groups,
         key_bytes: keys,
         ..
-    } = r.config.table();
+    } = r.setup.config.table();
     let widest = (schema.columns(), Widths::Widest);
     let double = TableSize {
         groups: 2 * groups,
         key_bytes: keys,
         sketch_bytes: 0,
     };
-    r.table = GroupTable::new(double, widest, schema.packing()).unwrap();
+    r.resident.table = GroupTable::new(double, widest, schema.packing()).unwrap();
     let past = 1_000;
-    r.held = r.dims.most_held + past;
-    give_back(&mut r).unwrap();
-    assert_eq!((r.held, r.blocks.granted), (r.dims.most_held, past));
-    let opening = opening(&r.config, &schema);
-    let sizes = [Part::Groups, Part::Keys, Part::Sketches].map(|p| r.table.capacity(p));
+    r.resident.held = r.setup.dims.most_held + past;
+    give_back(&r.setup, &mut r.resident, &mut r.spills.blocks).unwrap();
+    assert_eq!(
+        (r.resident.held, r.spills.blocks.granted),
+        (r.setup.dims.most_held, past)
+    );
+    let opening = opening(&r.setup.config, &schema);
+    let sizes = [Part::Groups, Part::Keys, Part::Sketches].map(|p| r.resident.table.capacity(p));
     assert_eq!(
         sizes,
         [opening.groups, opening.key_bytes, opening.sketch_bytes]

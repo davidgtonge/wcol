@@ -72,7 +72,7 @@ WCOL's own words, each with where the code defines it. Where a word has a type, 
 
 **Attempt.** One numbered run of a job. Every task and write carries the attempt's number, and a write from a superseded attempt changes nothing (fencing).
 
-**Ledger.** The job's record and its durable task rows in the coordinator's storage: the only truth about execution state. `cloudflare/src/coordinator/ledger.ts`, and section 15 of [AGENTS.md](../../AGENTS.md).
+**Ledger.** The job's record in the coordinator's storage: the only truth about execution state. `cloudflare/src/coordinator/ledger.ts`, and section 15 of [AGENTS.md](../../AGENTS.md).
 
 ## Errors and checks
 

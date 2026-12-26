@@ -29,8 +29,8 @@ pub struct ReduceStats {
     pub upsert_ns: u64,
     pub grow_ns: u64,
     /// Breakdown of [`Self::grow_ns`]: reserve (alloc and copy of live data in every growing
-    /// buffer, `ws.order` and the sketch arena included, no zeroing of unused key/row capacity),
-    /// EMPTY-init of new index slots, reinsert from stored hashes.
+    /// buffer, the groups' order and the sketch arena included, no zeroing of unused key/row
+    /// capacity), EMPTY-init of new index slots, reinsert from stored hashes.
     pub grow_reserve_ns: u64,
     pub grow_slots_ns: u64,
     pub grow_reindex_ns: u64,

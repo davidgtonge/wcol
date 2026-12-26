@@ -108,7 +108,13 @@ use wcol_exec::program::compute::Computed;
 /// A placed plan: the footer's answer, or scans and the [`Shape`] that runs after them.
 // One per job, built once and moved a few times: boxing the scans would save nothing and
 // put a box in every pattern that looks inside them.
-#[allow(clippy::large_enum_variant)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::large_enum_variant,
+        reason = "boxing the scans would save nothing"
+    )
+)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum WcolPhysicalPlan {
     /// The footer answers alone: each aggregate's value, in order, and the values `computed`

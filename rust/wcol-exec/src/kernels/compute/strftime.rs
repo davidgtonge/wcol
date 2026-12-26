@@ -70,7 +70,12 @@ impl Piece {
             Self::Year => DIGITS,
             Self::LongMonth | Self::LongDay => LONG_NAME,
             Self::ShortMonth | Self::ShortDay | Self::DayOfYear => SHORT_NAME,
-            _ => 2,
+            Self::ShortYear
+            | Self::Month
+            | Self::Day
+            | Self::Hour
+            | Self::Minute
+            | Self::Second => 2,
         }
     }
 }

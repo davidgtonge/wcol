@@ -1356,3 +1356,25 @@ fn the_lowest_integer_is_read_with_its_sign() {
         matches!(product, Expr::Binary { op: BinOp::Mul, left, .. } if *left == Expr::Int(i64::MIN))
     );
 }
+
+/// A quoted name after `INTERVAL '1'` is the column's, as in DuckDB, and not a unit.
+#[test]
+fn a_quoted_alias_is_no_unit_of_an_interval() {
+    let interval = |sql| {
+        let query = parse_query(sql).unwrap();
+        let item = query.select[0].clone();
+        let Expr::Cast { expr, .. } = item.expr else {
+            panic!("{sql}: {:?}", item.expr)
+        };
+        (*expr, item.alias.map(|Ident(name)| name.to_string()))
+    };
+    let text = |text: &str| Expr::Str(text.to_string().into());
+    assert_eq!(
+        interval(r#"SELECT INTERVAL '1' "day" FROM t"#),
+        (text("1"), Some("day".into()))
+    );
+    assert_eq!(
+        interval("SELECT INTERVAL '1' day FROM t"),
+        (text("1 day"), None)
+    );
+}

@@ -70,6 +70,8 @@ pub(in crate::plan::sql_parser) fn unit(name: &str) -> Option<(i64, i64, i64)> {
     let name = match name.as_str() {
         "centuries" => "century",
         "millennia" => "millennium",
+        // DuckDB reads `millenniums`, but not this.
+        "centurys" => return None,
         name => name.strip_suffix('s').unwrap_or(name),
     };
     Some(match name {
@@ -163,6 +165,8 @@ mod tests {
             ("+1 day", None),
             ("1 day ago", None),
             ("1 mon", None),
+            ("1 millenniums", of(12_000, 0, 0)),
+            ("1 centurys", None),
             ("01:02:03", None),
             ("3000000000 days", None),
         ] {

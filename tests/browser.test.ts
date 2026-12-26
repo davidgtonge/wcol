@@ -249,6 +249,12 @@ test("threads give the answers one gives", async () => {
   }
 });
 
+test("an INTERVAL moves dates, and STRFTIME writes them, as DuckDB does", async () => {
+  const source = blobSource(await openAsBlob(path.join(ROOT, "tests/fixtures/features/days.parquet")));
+  const { text } = await query("SELECT EventDate + INTERVAL '1 month 2 hours' AS due, STRFTIME(EventDate, '%a %d %b %Y') AS day FROM hits WHERE UserID = -9181512033394222426", source);
+  assert.deepEqual((JSON.parse(text) as { rows: unknown[][] }).rows, [["2013-07-20 02:00:00", "Thu 20 Jun 2013"]]);
+});
+
 test("threads read a file themselves, and count what they read", async () => {
   // In memory: Node does not clone a blob of a file on disk.
   const file = new Blob([fs.readFileSync(SAMPLE)]);

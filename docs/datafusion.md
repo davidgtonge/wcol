@@ -100,7 +100,8 @@ WCOL is asked only where its answer is DataFusion's:
 - **An `AVG` of large `BIGINT`s may differ in its last digits.** WCOL adds them up exactly, and
   DataFusion as doubles.
 - **Between rows that tie at a `LIMIT`,** either may be given, as with DataFusion alone.
-- **A `SUM` past `BIGINT` is an error,** where DataFusion's wraps around.
+- **A `SUM` past `BIGINT` that is read is an error,** where DataFusion's wraps around. In a `HAVING`
+  or an `ORDER BY` alone it is the exact sum.
 - **`EXPLAIN` shows it.** What WCOL was asked for is one `TableScan` there, with no `Aggregate` or
   `Sort` of its own beneath it.
 

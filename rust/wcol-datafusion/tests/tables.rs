@@ -230,7 +230,13 @@ async fn what_wcol_may_answer_otherwise_is_not_asked_whole() {
         "SELECT COUNT(*) FROM (SELECT s FROM t ORDER BY s LIMIT 11)",
         "SELECT COUNT(*) FROM (SELECT s, COUNT(*) FROM t GROUP BY s LIMIT 3)",
         "SELECT COUNT(*) FROM (SELECT s, MAX(n) FROM t GROUP BY s HAVING COUNT(*) > 125)",
+        "SELECT COUNT(*) FROM (SELECT DISTINCT n FROM t)",
+        "SELECT COUNT(*) FROM (SELECT s, n FROM t GROUP BY s, n LIMIT 5)",
+        "SELECT 7 FROM (SELECT n, SUM(wide) FROM t GROUP BY n)",
+        "SELECT COUNT(*) FROM t WHERE EXISTS (SELECT n FROM t GROUP BY n)",
         // One group is a row, though none of it is read.
+        "SELECT COUNT(*) FROM (SELECT MAX(n) FROM t)",
+        "SELECT COUNT(*) FROM (SELECT MAX(n) FROM t HAVING COUNT(*) > 5000)",
         "SELECT 7 FROM (SELECT COUNT(*) FROM t) LIMIT 3",
         "SELECT 7 FROM (SELECT SUM(n) FROM t WHERE n > 1000) LIMIT 3",
         "SELECT 7, a.m FROM (SELECT MAX(n) AS m FROM t) a CROSS JOIN (SELECT MIN(n) FROM t) b",
@@ -330,6 +336,8 @@ async fn wcol_is_asked_for_the_columns_that_are_read() {
         assert!(!asked.contains("DISTINCT"), "{asked}");
         assert!(!asked.contains("MAX"), "{asked}");
     }
+    let one = asked(&beside, "SELECT COUNT(*) FROM (SELECT MAX(n) FROM t)").await;
+    assert!(one.contains("WCOL(SELECT COUNT(*) FROM ("), "{one}");
 }
 
 /// To plan a query runs none of it, so one that WCOL has to run in parts is not asked whole.

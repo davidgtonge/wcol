@@ -472,9 +472,9 @@ impl Select {
         let items = items.map(|(at, name)| format!("{} AS {name}", self.columns[at].sql));
         let mut items: Vec<String> = items.collect();
         if items.is_empty() {
-            // For the count of its rows alone.
+            // For the count of its rows alone. It has no name, which might be that of a key.
             let any = if self.is_one_group() { "COUNT(*)" } else { "1" };
-            items.push(format!("{any} AS n"));
+            items.push(any.into());
         }
         let clause = |word: &str, parts: &[String], by: &str| match parts {
             [] => String::new(),

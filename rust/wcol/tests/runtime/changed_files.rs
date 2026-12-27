@@ -45,7 +45,14 @@ fn threads() -> Threads {
 
 fn export(query: &Query, target: Target) -> WcolResult<()> {
     let begin = || Unfinished::begin(target.clone(), &Progress::default());
-    let ran = query.export(&target, &Options::default(), threads().into(), begin);
+    let never = AtomicBool::new(false);
+    let ran = query.export(
+        &target,
+        &Options::default(),
+        threads().into(),
+        &never,
+        begin,
+    );
     ran.map(drop)
 }
 

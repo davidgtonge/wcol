@@ -10,15 +10,22 @@ use crate::tasks::scan::program::ingest::IngestGroup;
 /// the footer bounds of each row group's planned columns that it tests
 /// ([`int_range`](crate::tasks::scan::program::ingest::IngestGroupChunk::int_range)).
 pub(super) struct Skipping {
-    pub(super) bound: Option<Predicate>,
+    bound: Bound,
     /// Row group major, a range a planned column; empty where no chunk has bounds.
     pub(super) ranges: Vec<Option<(i64, i64)>>,
     columns: usize,
     /// The scanner's room with no row group queued.
     window: usize,
-    /// Whether the scan awaits its first bound ([`Skipping::room`]): until one is given, or
+}
+
+/// The bound a scan passes over row groups by.
+enum Bound {
+    /// The scan holds row groups back for its first ([`Skipping::room`]): until one is given, or
     /// the scanner ends its row group queued without one. Never where no chunk has bounds.
-    pub(super) awaiting: bool,
+    Awaited,
+    /// None is given, and the scan reads on without: one may still be.
+    Unbounded,
+    Given(Predicate),
 }
 
 impl Skipping {
@@ -35,11 +42,25 @@ impl Skipping {
             false => Vec::new(),
         };
         Self {
-            bound: None,
-            awaiting: !ranges.is_empty(),
+            bound: match ranges.is_empty() {
+                true => Bound::Unbounded,
+                false => Bound::Awaited,
+            },
             ranges,
             columns: columns.len(),
             window,
+        }
+    }
+
+    /// Pass over row groups by `bound` from now on.
+    pub(super) fn give(&mut self, bound: Predicate) {
+        self.bound = Bound::Given(bound);
+    }
+
+    /// Read on as a scan without bounds, if it still awaits its first.
+    pub(super) fn stop_waiting(&mut self) {
+        if let Bound::Awaited = self.bound {
+            self.bound = Bound::Unbounded;
         }
     }
 
@@ -49,15 +70,15 @@ impl Skipping {
     /// open. A room asked for only grows as the scanner ends row groups, so it never
     /// overfills.
     pub(super) fn room(&self, room: usize) -> usize {
-        match self.awaiting {
-            true => room.saturating_sub(self.window.saturating_sub(1)),
-            false => room,
+        match self.bound {
+            Bound::Awaited => room.saturating_sub(self.window.saturating_sub(1)),
+            Bound::Unbounded | Bound::Given(_) => room,
         }
     }
 
     /// Whether the bound passes no row of footer row group `g`, by its column's footer bounds.
     pub(super) fn excludes(&self, g: usize) -> bool {
-        let Some(bound) = &self.bound else {
+        let Bound::Given(bound) = &self.bound else {
             return false;
         };
         let Some(column) = bound.column() else {

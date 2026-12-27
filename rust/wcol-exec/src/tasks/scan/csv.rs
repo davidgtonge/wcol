@@ -19,7 +19,7 @@ use wcol_data::catalog::CatalogColumn;
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_data::{WcolBatch, WcolColumn};
 
-use super::claims::{more, Claims, More};
+use super::claims::{Claims, More};
 use super::program::csv::{batch_bytes, CsvInput, Dialect, Split, ROW_BYTES, WINDOW_BYTES};
 use super::program::ScanProgram;
 use super::source::{Lent, Next};
@@ -50,9 +50,8 @@ pub struct CsvScan {
     dialect: Dialect,
     splits: Vec<Split>,
     columns: Vec<Column>,
-    claims: Option<Claims>,
-    /// Splits at hand and not yet read: the source's own, or those of units claimed.
-    ready: VecDeque<usize>,
+    /// The splits it reads.
+    claims: Claims,
     /// The split being read, and where its next window starts.
     reading: Option<(usize, u64)>,
     /// Windows read or being read, in the order of their rows: the first is parsed.
@@ -132,18 +131,12 @@ impl CsvScan {
         let columns: Vec<Column> = (input.columns.iter())
             .map(column)
             .collect::<WcolResult<_>>()?;
-        let all: Vec<u32> = (0..input.splits.len() as u32).collect();
-        let (ready, claims) = match program.source.claim_units.as_slice() {
-            [] => ((0..all.len()).collect(), None),
-            units => (VecDeque::new(), Some(Claims::new(units, &all)?)),
-        };
         let most = program.batch_rows as usize;
         Ok(Self {
             source: input.source,
             dialect: input.dialect,
             splits: input.splits.clone(),
-            claims,
-            ready,
+            claims: Claims::open(&program.source.claim_units, 0..input.splits.len() as u32)?,
             reading: None,
             windows: VecDeque::with_capacity(WINDOWS),
             free: (0..WINDOWS)
@@ -182,9 +175,7 @@ impl CsvScan {
             return Ok(next);
         }
         match self.windows.front().map(|front| &front.bytes) {
-            None if matches!(more(self.claims.as_ref()), More::Claiming(_)) => {
-                return Ok(Next::Claiming)
-            }
+            None if matches!(self.claims.more, More::Claiming(_)) => return Ok(Next::Claiming),
             None => return Ok(Next::Done),
             Some(Bytes::Landed(Landed { spent: false, .. })) => {}
             // Spent, it waits for the next, which its last row goes on in.
@@ -244,12 +235,11 @@ impl CsvScan {
             return None;
         }
         let next = self.reading.take().or_else(|| {
-            let split = self.ready.pop_front()?;
+            let split = self.claims.ready.pop_front()?;
             Some((split, self.splits[split].start))
         });
         let Some((split, start)) = next else {
-            let claims = self.claims.as_mut()?;
-            return (claims.more == More::Claimable).then(|| claims.ask());
+            return (self.claims.more == More::Claimable).then(|| self.claims.ask());
         };
         let end = self.splits[split].end;
         let len = (end - start).min(WINDOW_BYTES as u64);
@@ -346,9 +336,7 @@ impl CsvScan {
     }
 
     pub fn answer_claim(&mut self, ticket: u32, bytes: &[u8]) -> WcolResult<()> {
-        let claims = (self.claims.as_mut()).ok_or("a claim answer without claims")?;
-        self.ready.extend(claims.answer(ticket, bytes)?);
-        Ok(())
+        self.claims.answer(ticket, bytes)
     }
 
     pub fn room(&mut self, ticket: u32) -> WcolResult<&mut [u8]> {

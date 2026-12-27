@@ -18,10 +18,10 @@ use std::sync::Arc;
 #[cfg(feature = "trino")]
 use crate::plan::column_types::alike;
 use crate::plan::column_types::typed_step;
-use crate::plan::distributed::ParquetOutputPolicy;
 use crate::plan::execution_graph::ExecutionPlan;
 use crate::plan::job_plan::take_footers;
 use crate::plan::join_plan::plan_join;
+use crate::plan::output_plan::TARGET_ROW_GROUP_ROWS;
 use crate::plan::physical_plan::{
     GroupBytes, PhysicalPlannerConfig, Sink, WcolPhysicalPlan, ESTIMATED_GROUP_BYTES,
 };
@@ -452,8 +452,7 @@ fn plan_nested(
             config.sink = Sink::ROWS;
         }
         Nesting::Table | Nesting::Merged | Nesting::Operand { .. } => {
-            let rows = ParquetOutputPolicy::default().target_row_group_rows;
-            config.sink = Sink::Parquet(ExportFormat::plain(rows as u32));
+            config.sink = Sink::Parquet(ExportFormat::plain(TARGET_ROW_GROUP_ROWS));
             config.share_files(match nesting {
                 Nesting::Operand { count, .. } => count,
                 _ => 1,

@@ -25,7 +25,7 @@ use datafusion_physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion_physical_plan::ExecutionPlan;
 use futures::{StreamExt, TryStreamExt};
 use wcol::arrow_c::ArrowTable;
-use wcol::query::{Limits, Query, Tables};
+use wcol::query::{Limits, Planned, Query, Tables};
 use wcol::Threads;
 use wcol_data::error::WcolError;
 
@@ -39,8 +39,15 @@ use pushdown::Select;
 pub struct WcolTable {
     asked: Asked,
     schema: SchemaRef,
-    /// Of a part of a plan that a rule has WCOL do: what it asks, for any of its columns.
-    pushed: Option<Arc<Select>>,
+    pushed: Option<Arc<Pushed>>,
+}
+
+/// A part of a plan that a rule has WCOL do.
+struct Pushed {
+    /// What it asks, for any of its columns.
+    select: Select,
+    /// That for all of them, which WCOL has planned to see that it takes it.
+    whole: Arc<Planned>,
 }
 
 /// A query to ask WCOL, and what it may take of the machine.
@@ -110,18 +117,22 @@ impl WcolTable {
             sql: select.sql(names.enumerate()),
             ..self.asked
         };
-        asked.query().columns().ok()??;
+        let whole = asked.query().planned().ok()?;
+        whole.columns()?;
         Some(Self {
             asked,
             schema: Arc::new(schema),
-            pushed: Some(Arc::new(select)),
+            pushed: Some(Arc::new(Pushed {
+                select,
+                whole: Arc::new(whole),
+            })),
         })
     }
 
     /// What to ask for the columns `wanted` and those that `filters` are over, and the columns of
     /// its answer: of SQL that it was given, all.
     fn reading(&self, wanted: &[usize], filters: &[Expr]) -> Result<(Asked, SchemaRef)> {
-        let Some(select) = &self.pushed else {
+        let Some(Pushed { select, .. }) = self.pushed.as_deref() else {
             return Ok((self.asked.clone(), Arc::clone(&self.schema)));
         };
         let mut read = wanted.to_vec();
@@ -170,10 +181,6 @@ impl Asked {
     fn schema(&self) -> Result<SchemaRef> {
         wcol_arrow::answer_schema(self.query(), self.threads).map_err(failed)
     }
-
-    fn answer(&self, stop: Arc<AtomicBool>) -> Result<wcol_arrow::RecordBatches> {
-        wcol_arrow::record_batches(self.query(), self.threads, stop).map_err(failed)
-    }
 }
 
 #[async_trait]
@@ -218,6 +225,10 @@ impl TableProvider for WcolTable {
         let every: Vec<usize> = (0..self.schema.fields().len()).collect();
         let (asked, given) = self.reading(projection.unwrap_or(&every), filters)?;
         let whole = schema == given && filters.is_empty() && limit.is_none();
+        let planned = self
+            .pushed
+            .as_ref()
+            .filter(|_| whole && given == self.schema);
         // DataFusion filters again, and may drop more than WCOL does: the first rows here need not
         // be the first there.
         let limit = limit.filter(|_| filters.is_empty());
@@ -228,6 +239,7 @@ impl TableProvider for WcolTable {
                 true => asked,
                 false => asked.part(&columns(&schema), &filters, limit),
             },
+            planned: planned.map(|pushed| Arc::clone(&pushed.whole)),
             schema: Arc::clone(&schema),
         };
         let plan =
@@ -248,10 +260,20 @@ fn columns(schema: &Schema) -> String {
 }
 
 /// A query whose answer has the columns of `schema`, or, if that has none, only as many rows.
-#[derive(Debug)]
 struct Scan {
     asked: Asked,
+    /// What is asked, if it is planned.
+    planned: Option<Arc<Planned>>,
     schema: SchemaRef,
+}
+
+impl fmt::Debug for Scan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (f.debug_struct("Scan"))
+            .field("asked", &self.asked)
+            .field("schema", &self.schema)
+            .finish()
+    }
 }
 
 impl PartitionStream for Scan {
@@ -262,11 +284,16 @@ impl PartitionStream for Scan {
     fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
         let stop = StopOnDrop::default();
         let mut stream = RecordBatchReceiverStream::builder(Arc::clone(&self.schema), 1);
-        let (to, asked, schema) = (stream.tx(), self.asked.clone(), Arc::clone(&self.schema));
+        let (to, schema) = (stream.tx(), Arc::clone(&self.schema));
+        let (asked, planned) = (self.asked.clone(), self.planned.clone());
         let stopped = Arc::clone(&stop.0);
         // WCOL has threads of its own, and this one waits for them.
         stream.spawn_blocking(move || {
-            for batch in asked.answer(stopped)? {
+            let batches = match planned {
+                Some(planned) => wcol_arrow::planned_batches(planned, asked.threads, stopped),
+                None => wcol_arrow::record_batches(asked.query(), asked.threads, stopped),
+            };
+            for batch in batches.map_err(failed)? {
                 if to.blocking_send(as_table(batch?, &schema)).is_err() {
                     break; // Nothing reads the stream any more.
                 }

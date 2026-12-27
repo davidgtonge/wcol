@@ -45,6 +45,15 @@ table = pyarrow.table(wcol.query(tables, sql))
 
 Nothing runs until you read the answer, and you can read each answer once. `DataFrame.from_arrow` needs pandas 3 or newer.
 
+## Write an answer as Parquet
+
+```python
+written = wcol.query(tables, sql).write_parquet("regions.parquet")
+print(written.rows, written.bytes, written.files)
+```
+
+This is quick and takes little memory, as the rows never become Python's. A name that ends in `/` makes a folder of files. The name must be new, and it appears only once every file is complete: [what else to expect](transform.md#on-your-machine).
+
 ## Run many queries
 
 `connect` keeps the files open from one query to the next:

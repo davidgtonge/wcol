@@ -503,6 +503,8 @@ fn a_computed_column_reads_only_what_comes_before_it() {
     assert!(Computing::open(&later, &[], |id| id == 0, limits(8)).is_err());
     let taken = [computed(0, ColumnExpr::Constant(Value::Int(0)))];
     assert!(Computing::open(&taken, &[], |id| id == 0, limits(8)).is_err());
+    let row_id = [computed(5, ColumnExpr::RowId)];
+    assert!(Computing::open(&row_id, &[], |id| id == 0, limits(8)).is_err());
 }
 
 #[test]

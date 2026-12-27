@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::mem::size_of;
 use std::num::{IntErrorKind, NonZeroU32, NonZeroU64, NonZeroUsize, ParseIntError};
-use std::path::{Path, PathBuf, MAIN_SEPARATOR};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::thread;
 use std::time::Duration;
@@ -316,17 +316,14 @@ fn parse_output(
     if is_elsewhere(Path::new(&name)) {
         return Err("--output writes to this machine only, not to S3 or a URL".into());
     }
-    let end = name.as_encoded_bytes().last().copied().map(char::from);
-    let ends_a_folder = end.is_some_and(|end| end == '/' || end == MAIN_SEPARATOR);
-    let folder = ends_a_folder || !options.partition_by.is_empty();
-    if !folder && options.target_file_bytes.is_some() {
-        return Err(
-            "--target-file-bytes is for a folder of files: end --output's name in /".into(),
-        );
-    }
-    let target = match folder {
-        true => Target::Folder(name.into()),
-        false => Target::File(name.into()),
+    let target = match Target::named(name.into()) {
+        Target::File(name) if !options.partition_by.is_empty() => Target::Folder(name),
+        Target::File(_) if options.target_file_bytes.is_some() => {
+            return Err(
+                "--target-file-bytes is for a folder of files: end --output's name in /".into(),
+            );
+        }
+        target => target,
     };
     Ok(Some((target, options)))
 }

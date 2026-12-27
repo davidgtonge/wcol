@@ -83,6 +83,9 @@ unsafe impl Send for ArrowSchema {}
 unsafe impl Send for ArrowArray {}
 // SAFETY: as above.
 unsafe impl Send for ArrowArrayStream {}
+// SAFETY: the interface has what an array points to never change until it is released, which takes
+// it whole, so threads that share one only read.
+unsafe impl Sync for ArrowArray {}
 
 /// Drop `$struct` by its own `release`, if it is still live.
 macro_rules! released_once {

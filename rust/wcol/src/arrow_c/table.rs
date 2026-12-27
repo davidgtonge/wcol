@@ -51,10 +51,6 @@ impl std::fmt::Debug for Held {
     }
 }
 
-// SAFETY: the interface has an array's buffers never change until it is released, which is once
-// nothing holds the table; until then its threads only read them.
-unsafe impl Sync for Held {}
-
 /// How a column lies, as [`HeldValues`] has it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Layout {

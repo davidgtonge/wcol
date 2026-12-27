@@ -1,4 +1,4 @@
-//! Bounded top-k over the same row order as [`sort_rows`](super::sort::sort_rows).
+//! Bounded top-k over the same row order as [`sort_rows`](crate::kernels::sort::sort_rows).
 //!
 //! The operator keeps the best `n` rows. A bounded `n` does not use the full-sort byte budget.
 //! A kept row is copied out of its dictionaries, so it keeps none alive and may come from a

@@ -12,11 +12,9 @@ export type RunPutPart = {
   last: boolean;
   /** Bytes in this part. */
   byteLength: number;
-  /** Records in the whole run. */
-  recordCount: number;
 };
 
-const RUN_PUT_TRAILER = 4 + 1 + 8 + 8;
+const RUN_PUT_TRAILER = 4 + 1 + 8;
 
 export function decodeRunPutOpen(payload: Uint8Array): RunPutPart {
   if (payload.byteLength < 4 + RUN_PUT_TRAILER) throw new WcolError("bug", "run put open payload truncated");
@@ -30,7 +28,6 @@ export function decodeRunPutOpen(payload: Uint8Array): RunPutPart {
     part: view.getUint32(end, true),
     last: view.getUint8(end + 4) !== 0,
     byteLength: Number(view.getBigUint64(end + 5, true)),
-    recordCount: Number(view.getBigUint64(end + 13, true)),
   };
 }
 

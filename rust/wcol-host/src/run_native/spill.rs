@@ -118,11 +118,7 @@ impl Spill {
     /// is a bug: its session would go on from an op it never offered.
     pub fn answered(&mut self, waits: SpillOp, next: SpillOp) -> WcolResult<()> {
         if self.op != waits {
-            let why = format!(
-                "an answer to a spill op {waits:?}, where it is {:?}",
-                self.op
-            );
-            return Err(bug(why));
+            return Err(not_asked(waits, self.op));
         }
         self.op = next;
         Ok(())
@@ -195,6 +191,14 @@ impl Spill {
 
 /// A spill op the task's own session offered that no run of its file answers: the session
 /// and the host disagree, which is a bug of ours.
+/// Out of the way of the ops that complete, which are many.
+#[cold]
+fn not_asked(waits: SpillOp, op: SpillOp) -> WcolError {
+    bug(format!(
+        "an answer to a spill op {waits:?}, where it is {op:?}"
+    ))
+}
+
 fn bug(why: String) -> WcolError {
     WcolError::new(ErrorClass::Bug, why)
 }

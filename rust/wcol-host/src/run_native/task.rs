@@ -325,10 +325,11 @@ impl<W: Write> Task<W> {
     /// Whether the I/O the task would submit was taken, applied if it is done.
     fn submitted(&mut self, submitted: Submitted) -> Result<bool, NativeError> {
         match submitted {
-            Submitted::NoPlace => Ok(false),
-            Submitted::Out => Ok(true),
-            Submitted::Done(completion) => self.took(Some(completion)),
+            Submitted::NoPlace => return Ok(false),
+            Submitted::Out => {}
+            Submitted::Done(completion) => self.complete(completion)?,
         }
+        Ok(true)
     }
 
     fn complete(&mut self, completion: Completion) -> Result<(), NativeError> {
@@ -338,19 +339,15 @@ impl<W: Write> Task<W> {
                 .measured
                 .heap(|| session.read_give_back(ticket, buf, len)),
             Completion::Spilled { waited } => {
-                self.spill
-                    .answered(SpillOp::Out, SpillOp::None)
-                    .map_err(|err| task_error(self.id, err))?;
                 self.measured.spill_wait += waited;
                 let done = HostAnswer::Run(RunOutcome::Done);
-                self.measured.heap(|| session.complete_spill(done))
+                (self.spill.answered(SpillOp::Out, SpillOp::None))
+                    .and_then(|()| self.measured.heap(|| session.complete_spill(done)))
             }
             Completion::Grown(grant) => {
-                self.spill
-                    .answered(SpillOp::Asked, SpillOp::grown(grant))
-                    .map_err(|err| task_error(self.id, err))?;
                 let answer = HostAnswer::Growth(grant);
-                self.measured.heap(|| session.complete_spill(answer))
+                (self.spill.answered(SpillOp::Asked, SpillOp::grown(grant)))
+                    .and_then(|()| self.measured.heap(|| session.complete_spill(answer)))
             }
             Completion::Failed(error) => return Err(task_error(self.id, error)),
         };

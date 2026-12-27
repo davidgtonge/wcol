@@ -4,20 +4,20 @@
 use super::columns::find_column;
 use super::filter::chain;
 use super::literal::expr_to_literal;
+use super::output::{output_name, unfiltered};
 use super::scaled::{literal, Groups, Held};
-use super::{Column, Columns, Numbers, PlanError, TYPED};
+use super::{Column, Columns, NotNumbers, Numbers, PlanError, TYPED};
 use crate::plan::logical::Having;
+use crate::plan::sql_parser::unnest::reads;
 use crate::plan::sql_parser::walk::{children, visit_mut};
 use crate::plan::sql_parser::{AggFn, BinOp, CastKind, Expr, Function, Ident, Over, SpreadOf};
 use wcol_aggregate::CountBound;
+use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::result_columns::Print;
 use wcol_exec::program::types::{AddMultiple, AggExpr, AggKind, GroupValue, Operand, ValueOp};
 use wcol_predicate::{CmpOp, Literal};
 
 const NOT_OVER_GROUPS: &str = "an expression over aggregates WCOL cannot compute";
-
-const NOT_BETWEEN: &str = "a MEDIAN or QUANTILE_CONT of other than numbers: write \
-    QUANTILE_DISC(x, 0.5), which is one of the values";
 
 /// Whether `expr` aggregates: a SELECT item that does is a value of the one group of an
 /// aggregate without GROUP BY. A window's function is no aggregate of the rows.
@@ -40,7 +40,9 @@ pub(super) fn plan_having(
         (cols.clone(), groups.agg.aggregates.clone(), None);
     match count_bound(having, &mut bounded, &mut aggregates, &mut bound) {
         Ok(()) => (*cols, groups.agg.aggregates) = (bounded, aggregates),
-        Err(PlanError::Unsupported(_) | PlanError::UnsupportedFor(..)) => bound = None,
+        Err(
+            PlanError::Unsupported(_) | PlanError::UnsupportedFor(..) | PlanError::NotNumbers(_),
+        ) => bound = None,
         Err(other) => return Err(other),
     }
     // Any other HAVING keeps a group by its truth, once the group's values are final. So
@@ -151,6 +153,7 @@ pub(super) fn group_operand(
         distinct,
     } = expr
     {
+        reads_numbers(*func, arg, cols)?;
         return aggregate_operand(*func, arg, *distinct, cols, groups);
     }
     if let Some(key) =
@@ -207,6 +210,47 @@ pub(super) fn group_operand(
         _ => return Err(PlanError::Unsupported(NOT_OVER_GROUPS)),
     };
     groups.compute(op, left, right, cols)
+}
+
+/// Refuse `func` of `arg` if it takes numbers and `arg` holds none. One of a column WCOL does not
+/// read is left to be refused by that column's type.
+pub(super) fn reads_numbers(
+    func: AggFn,
+    arg: &Expr<'_>,
+    cols: &Columns<'_, '_>,
+) -> Result<(), PlanError> {
+    let read = match func {
+        AggFn::Count | AggFn::Min | AggFn::Max | AggFn::Quantile(_) => return Ok(()),
+        AggFn::Spread(spread) if spread.of_pairs() => sides(arg).to_vec(),
+        AggFn::Sum | AggFn::Avg | AggFn::ApproxDistinct | AggFn::Spread(_) => vec![arg.clone()],
+    };
+    // A copy resolves it, as a spread reads other columns than its argument's own. What it does
+    // not resolve is refused where the aggregate is planned.
+    let mut cols = cols.clone();
+    for value in &read {
+        let Ok(id) = cols.resolve(value) else {
+            continue;
+        };
+        if cols.kind(id) == Some(ColumnKind::Text) && !reads(value, &|expr| cols.unread(expr)) {
+            return Err(PlanError::NotNumbers(Box::new(NotNumbers {
+                aggregate: output_name(&Expr::aggregate(func, unfiltered(arg).clone())),
+                value: output_name(unfiltered(value)),
+                is: no_number(id, &cols),
+            })));
+        }
+    }
+    Ok(())
+}
+
+/// What column `id`, which holds no numbers, is of.
+fn no_number(id: u32, cols: &Columns<'_, '_>) -> &'static str {
+    match cols.print(id) {
+        Print::Date => "a DATE",
+        Print::Time { .. } => "a TIME",
+        Print::Timestamp { .. } => "a TIMESTAMP",
+        Print::Uuid => "a UUID",
+        Print::Plain | Print::Decimal { .. } => "text",
+    }
 }
 
 /// [`group_operand`] of `function` of `args`, one of the few that the finaliser computes.
@@ -390,15 +434,15 @@ fn coalesced(
     Ok(rest)
 }
 
-/// [`group_operand`] of a QUANTILE_CONT's `args`: two values around its place, and how far past
-/// the first it is of what is between them. In doubles, but a DECIMAL's is one of its own scale,
-/// what is past that dropped, as DuckDB has them.
+/// [`group_operand`] of a QUANTILE_CONT's `args` ([`Expr::between`]): two values around its place,
+/// and how far past the first it is of what is between them. In doubles, but a DECIMAL's is one of
+/// its own scale, what is past that dropped, as DuckDB has them.
 fn between(
     args: &[Expr<'_>],
     cols: &mut Columns<'_, '_>,
     groups: &mut Groups,
 ) -> Result<Operand, PlanError> {
-    let [first, second, past] = args else {
+    let [first, second, past, Expr::Str(quantile), Expr::Str(value)] = args else {
         return Err(PlanError::Invalid(
             "a quantile between other than two values",
         ));
@@ -411,7 +455,17 @@ fn between(
     let decimal = match groups.held(operands[0], cols) {
         Ok(held @ Held::Decimal(_)) => Some(held),
         Ok(Held::Int | Held::Float) => None,
-        Err(_) => return Err(PlanError::Unsupported(NOT_BETWEEN)),
+        Err(_) => {
+            let column = match operands[0] {
+                Operand::Aggregate(at) => groups.agg.aggregates[at as usize].column,
+                _ => None,
+            };
+            return Err(PlanError::NotNumbers(Box::new(NotNumbers {
+                aggregate: quantile.to_string(),
+                value: value.to_string(),
+                is: column.map_or("text", |id| no_number(id, cols)),
+            })));
+        }
     };
     let [first, second] = match decimal {
         Some(_) => operands,
@@ -485,7 +539,6 @@ fn aggregate_of(
         (_, AggKind::Count | AggKind::CountDistinct | AggKind::CountStar) => {}
         (_, AggKind::ApproxDistinct | AggKind::VarPop | AggKind::VarSamp) => {}
     }
-    // Text aggregates stay in the plan; executors reject what they cannot run.
     Ok(AggExpr {
         column: Some(column),
         kind,

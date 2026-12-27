@@ -1,6 +1,7 @@
 //! An Arrow stream as a table that queries read ([`ArrowTable`]): its arrays are held as their
 //! maker made them, and scans read their columns where they lie.
 
+use wcol_data::catalog::Logical;
 use wcol_data::error::{WcolError, WcolResult};
 use wcol_exec::tasks::scan::held::{Bits, HeldColumn, HeldTable, HeldValues, Ints, Texts};
 use wcol_parquet::encoding::Physical;
@@ -135,7 +136,8 @@ impl ArrowTable {
                 facts,
             } => ((leaf, Known::Read(facts)), Some(layout)),
             Column::Unread { name, ty } => {
-                let leaf = Leaf::flat(&name, Physical::ByteArray, true);
+                let mut leaf = Leaf::flat(&name, Physical::ByteArray, true);
+                leaf.logical = Logical::Other(0);
                 ((leaf, Known::Unread(ty)), None)
             }
         });

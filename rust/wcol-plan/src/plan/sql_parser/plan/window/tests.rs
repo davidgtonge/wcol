@@ -12,6 +12,7 @@ fn columns() -> Vec<Column<'static>> {
         numbers: (kind == ColumnKind::Number).then_some(Numbers::Int64),
         print,
         side: None,
+        read: true,
     };
     vec![
         column("a", ColumnKind::Number, Print::Plain),
@@ -208,7 +209,6 @@ fn windows_it_does_not_compute_are_refused() {
         assert_eq!(refusal(&sql), BUCKETS, "{buckets}");
     }
     let not_a_number = "a window SUM or AVG of a column that is not a plain number";
-    assert_eq!(refusal("SELECT sum(t) OVER () FROM x"), not_a_number);
     assert_eq!(refusal("SELECT avg(d) OVER () FROM x"), not_a_number);
     let grouped = "a window function in a grouped or aggregate query";
     assert_eq!(

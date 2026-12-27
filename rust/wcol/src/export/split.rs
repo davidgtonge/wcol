@@ -3,14 +3,16 @@
 //! file's bytes go to it, in the folder its partition's path names (`Name=value/...`).
 
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::PathBuf;
 
-use wcol_data::error::WcolResult;
+use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 use wcol_exec::tasks::row_sink::partitioned::{FRAME_CLOSE, FRAME_DATA, FRAME_OPEN};
 
 use super::{new_file, Written};
+use crate::open_file::path_failed;
 use wcol_host::file_at::write_next;
 
 /// Where the stream is.
@@ -106,14 +108,16 @@ impl SplitFiles {
         for name in path.split('/') {
             folder.push(name);
             match fs::create_dir(&folder) {
-                Err(err) if err.kind() != ErrorKind::AlreadyExists => return Err(err),
+                Err(err) if err.kind() != ErrorKind::AlreadyExists => {
+                    return Err(io::Error::other(path_failed(&folder, err)))
+                }
                 _ => {}
             }
         }
         // A disk that ignores case gives `P=a` for `P=A`, whose rows would read back as the other's.
         if !fs::canonicalize(&folder)?.ends_with(path) {
             let why = format!("this disk has one name for {path} and a value in other case");
-            return Err(io::Error::new(ErrorKind::AlreadyExists, why));
+            return Err(io::Error::other(WcolError::new(ErrorClass::Refused, why)));
         }
         new_file(&folder.join(format!("part-{:05}-{slot}.parquet", self.writer)))
     }
@@ -151,11 +155,30 @@ impl Write for SplitFiles {
     }
 }
 
-fn malformed(why: impl ToString) -> io::Error {
-    let why = format!("a partitioned export's stream: {}", why.to_string());
-    io::Error::new(ErrorKind::InvalidData, why)
+/// A stream that is not as the engine makes one.
+fn malformed(why: impl Display) -> io::Error {
+    io::Error::other(WcolError::from(format!(
+        "a partitioned export's stream: {why}"
+    )))
 }
 
 fn not_open(slot: u32) -> io::Error {
     malformed(format!("file {slot} is not open"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stream that is none is the engine's own fault: no other attempt would do better.
+    #[test]
+    fn a_malformed_stream_is_a_bug() {
+        let closed = [&[FRAME_CLOSE][..], &[0; 12]].concat();
+        for stream in [&[u8::MAX][..], &closed] {
+            let mut files = SplitFiles::new(PathBuf::new(), 0);
+            let why = files.write_all(stream).unwrap_err();
+            let why = why.downcast::<WcolError>().unwrap();
+            assert_eq!(why.class(), ErrorClass::Bug, "{why}");
+        }
+    }
 }

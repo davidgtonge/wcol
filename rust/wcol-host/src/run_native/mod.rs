@@ -122,7 +122,8 @@ pub fn run_native<W: Write + Send>(
 
 /// [`run_native`] until `stop` is set, from any thread: the run then fails with
 /// [`NativeError::Cancelled`] as soon as a running task ends its pass. A `sink` that fails is the
-/// run's failure ([`NativeError::Sink`]), and nothing runs.
+/// run's failure ([`NativeError::Sink`]), and nothing runs. So is a [`WcolError`] in the
+/// [`std::io::Error`] of what it gave.
 pub fn run_until_stopped<W: Write + Send>(
     exec: &ExecutionPlan,
     sources: &[Source<'_>],

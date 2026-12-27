@@ -7,8 +7,10 @@ mod duckdb;
 mod jobs;
 
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use duckdb::duckdb_answers;
 use jobs::{
@@ -16,7 +18,7 @@ use jobs::{
     table_answer, thread_counts, FileRun,
 };
 use wcol::export::{
-    parquet_job, run_export, Exported, Options, Progress, Target, Unfinished, Written,
+    parquet_job, run_export, Exported, Options, Progress, Target, Unfinished, Work, Written,
 };
 use wcol::native_job::{footer, plan, table_file, NativeTable, Runner};
 use wcol_data::catalog::{Logical, PhysicalType, TimeUnit};
@@ -581,18 +583,42 @@ fn a_name_taken_meanwhile_is_kept() {
 fn an_export_gets_no_name_once_the_process_is_ending() {
     let ending = WcolError::new(ErrorClass::Retryable, "the process is ending");
     let hidden = |_: &Path, progress: &Progress| {
-        let folder = progress.end().expect("the hidden folder");
-        assert!(folder.is_dir());
+        assert!(matches!(progress.end(), Work::Unfinished(folder) if folder.is_dir()));
     };
     let (folder, why) = export_after("ending", hidden);
     assert_eq!(why, ending);
     assert!(folder.names().is_empty());
 
     let progress = Progress::default();
-    assert_eq!(progress.end(), None);
+    assert_eq!(progress.end(), Work::Running);
     let begun = Unfinished::begin(Target::File(folder.join("out.parquet")), &progress);
     assert_eq!(begun.err(), Some(ending));
     assert!(folder.names().is_empty());
+}
+
+/// The limit is on the work: once an answer is printed or an export has its name, a message that
+/// waits for its reader does not make it a failure.
+#[test]
+fn a_command_that_is_done_is_not_out_of_time() {
+    let folder = Folder::new("done");
+    let source = fixture_path(RANGES);
+    let query = [source.to_str().unwrap(), "SELECT COUNT(*) AS n FROM hits"];
+    for output in [&[][..], &["--output", "out.parquet"]] {
+        let (read, full) = std::io::pipe().unwrap();
+        let mut fill = full.try_clone().unwrap();
+        // It waits, once the pipe is full, for the reader to go.
+        let filling = std::thread::spawn(move || while fill.write_all(&[0; 4096]).is_ok() {});
+        let args = [&query[..], &["--timeout", "1"], output].concat();
+        let mut command = wcol(&args);
+        let command = command.current_dir(&folder.0).stderr(full);
+        let mut child = command.stdout(Stdio::null()).spawn().unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(child.try_wait().unwrap(), None, "{output:?}: it waits");
+        drop(read);
+        filling.join().unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(0), "{output:?}");
+    }
+    assert_eq!(folder.names(), ["out.parquet"]);
 }
 
 /// An export that fails as it runs leaves nothing: here, pages of the source are not what they

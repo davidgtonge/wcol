@@ -10,6 +10,7 @@ use arrow_array::{
     StringArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
+use arrow_schema::Schema;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
@@ -210,7 +211,7 @@ async fn what_wcol_does_is_what_datafusion_would() {
         "SELECT 1, text, COUNT(*) AS c FROM t GROUP BY 1, text LIMIT 100000",
         "SELECT i32, i32 - 1, i32 + 2, COUNT(*) AS c FROM t GROUP BY i32, i32 - 1, i32 + 2 ORDER BY c DESC, i32 LIMIT 100000",
         "SELECT i32, i32 + 1, MIN(i16) - 1, COUNT(*) FROM t GROUP BY i32 LIMIT 100000",
-        "SELECT text AS \"T\", MIN(text), MIN(i64) AS m FROM t GROUP BY text LIMIT 100000",
+        "SELECT text AS \"T\", MIN(day), MIN(i64) AS m FROM t GROUP BY text LIMIT 100000",
         "SELECT date_part('minute', us), text, COUNT(*) FROM t GROUP BY 1, 2 LIMIT 100000",
         "SELECT x.text, COUNT(*) FROM (SELECT text, i32 AS m FROM t WHERE i32 > 3) x WHERE m < 9 GROUP BY text LIMIT 100000",
         // Under what is DataFusion's.
@@ -296,6 +297,10 @@ async fn what_is_left_says_why() {
         (
             "SELECT text, COUNT(DISTINCT i32), COUNT(*) FROM t GROUP BY text LIMIT 100000",
             "at FirstGroups(Distinct)",
+        ),
+        (
+            "SELECT i32, MIN(text) FROM t GROUP BY i32 LIMIT 5",
+            "the same min(t.text)",
         ),
         (
             "SELECT text, COUNT(*) FROM t GROUP BY text",
@@ -419,6 +424,64 @@ async fn files_of_other_columns_are_left() {
             sorted(&beside, sql).await,
             sorted(&alone, sql).await,
             "{test}"
+        );
+    }
+}
+
+/// Each file of a table is open as WCOL reads it, and the program may have only so many.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_of_very_many_files_is_left() {
+    let folder = Folder::new("many");
+    let few = rows(9);
+    for file in 0..100 {
+        folder.file(&format!("{file}.parquet"), &few);
+    }
+    let sql = "SELECT text, COUNT(*) FROM t GROUP BY text LIMIT 100000";
+    let [alone, beside] = both(&folder.0).await;
+    assert_left(&beside, sql, None).await;
+    assert_eq!(sorted(&beside, sql).await, sorted(&alone, sql).await);
+    folder.file("another.parquet", &few);
+    let [_, beside] = both(&folder.0).await;
+    assert_left(&beside, sql, Some("more than 100 files")).await;
+}
+
+/// A table's names are its files' to the letter, though upper and lower case are the same to WCOL.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_of_another_case_are_left() {
+    let folder = Folder::new("case");
+    let all = rows(900);
+    folder.file("1.parquet", &all);
+    let named = |from: &str, to: &str| {
+        let fields = all.schema();
+        let fields = fields.fields().iter().map(|field| {
+            let name = if field.name() == from {
+                to
+            } else {
+                field.name()
+            };
+            field.as_ref().clone().with_name(name)
+        });
+        Arc::new(Schema::new(fields.collect::<Vec<_>>()))
+    };
+    let other = named("i32", "I32");
+    let options = ParquetReadOptions::default().schema(&other);
+    let path = folder.0.to_str().unwrap();
+    let alone = SessionContext::new();
+    alone
+        .register_parquet("t", path, options.clone())
+        .await
+        .unwrap();
+    let beside = accelerated(alone.clone());
+    for sql in [
+        "SELECT \"I32\", COUNT(*) FROM t GROUP BY \"I32\" LIMIT 100000",
+        "SELECT text, COUNT(*) FROM t WHERE \"I32\" > 3 GROUP BY text LIMIT 100000",
+        "SELECT text, COUNT(\"I32\") FROM t GROUP BY text LIMIT 100000",
+    ] {
+        assert_left(&beside, sql, Some("the column I32")).await;
+        assert_eq!(
+            sorted(&beside, sql).await,
+            sorted(&alone, sql).await,
+            "{sql}"
         );
     }
 }

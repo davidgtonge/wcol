@@ -157,7 +157,7 @@ impl Accelerator {
                 scans: tables.scans(workers, memory),
                 memory,
             };
-            files::same_types(&part.scan, &tables, limits)?;
+            files::same_columns(&part.scan, &tables, limits)?;
             let schema = part.select.fields(&part.scan.source.schema());
             let names = schema.fields().iter().map(|field| field.name().as_str());
             let asked = Asked {

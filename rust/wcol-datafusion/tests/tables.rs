@@ -130,8 +130,8 @@ async fn what_wcol_is_asked_whole_is_what_datafusion_finds() {
     let [alone, beside] = both(wcol_datafusion::optimizer_rules()).await;
     for sql in [
         "SELECT COUNT(*), COUNT(n), SUM(n), AVG(n), MIN(n), MAX(n) FROM t",
-        "SELECT SUM(\"Long\"), AVG(\"Long\"), MIN(s), MAX(s), MIN(day), MAX(day) FROM t",
-        "SELECT SUM(n), COUNT(*), AVG(n), MIN(s) FROM t WHERE n > 1000",
+        "SELECT SUM(\"Long\"), AVG(\"Long\"), MIN(day), MAX(day) FROM t",
+        "SELECT SUM(n), COUNT(*), AVG(n), MIN(day) FROM t WHERE n > 1000",
         "SELECT COUNT(DISTINCT s), COUNT(DISTINCT n), COUNT(DISTINCT day) FROM t",
         "SELECT s, COUNT(*) FROM t GROUP BY s",
         "SELECT s, COUNT(DISTINCT n) AS u, SUM(n) FROM t WHERE s <> '' GROUP BY s",
@@ -172,7 +172,7 @@ async fn what_wcol_is_asked_whole_is_what_datafusion_finds() {
         // Of some of its columns.
         "SELECT s FROM (SELECT s, SUM(n), COUNT(*) AS c FROM t GROUP BY s) ORDER BY c DESC, s LIMIT 2",
         "SELECT c, s FROM (SELECT s, COUNT(DISTINCT n), COUNT(*) AS c FROM t GROUP BY s) WHERE c > 9",
-        "SELECT a FROM (SELECT SUM(n) AS a, MIN(s) AS b FROM t WHERE n > 1000)",
+        "SELECT a FROM (SELECT SUM(n) AS a, MIN(day) AS b FROM t WHERE n > 1000)",
         "SELECT a FROM (SELECT \"Long\" AS a, s FROM t ORDER BY s, a LIMIT 9)",
     ] {
         assert!(is_asked_whole(&beside, sql).await, "{sql}");
@@ -200,6 +200,7 @@ async fn what_wcol_may_answer_otherwise_is_not_asked_whole() {
     for sql in [
         "SELECT x, COUNT(*) FROM t GROUP BY x",
         "SELECT MIN(x), MAX(x), SUM(x) FROM t",
+        "SELECT MIN(s), MAX(s) FROM t",
         "SELECT s, COUNT(*) FROM t WHERE x > 20 GROUP BY s",
         "SELECT s, SUM(n) FILTER (WHERE n > 3) FROM t GROUP BY s",
         "SELECT SUM(DISTINCT n) FROM t",

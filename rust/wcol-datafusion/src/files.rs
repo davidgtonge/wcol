@@ -23,6 +23,10 @@ pub const NAME: &str = "t";
 /// The most bytes of metadata kept of files between queries: as many as DataFusion itself keeps.
 const MOST_KEPT: usize = 50 << 20;
 
+/// The most files kept open between queries, and the most of one table. Each takes one of those that
+/// the whole program may have open, which may be 256.
+const MOST_FILES: usize = 100;
+
 /// Tables that queries read, open since the first of them, the latest used last. One is used again
 /// only while its files are the ones that its paths name, with nothing written to them.
 #[derive(Default)]
@@ -48,6 +52,7 @@ impl Files {
             types: Vec::new(),
             uncut: false,
         };
+        self.make_room(paths.len());
         let tables = Arc::new(Tables::open(vec![table])?);
         self.keep(Kept {
             paths,
@@ -70,10 +75,21 @@ impl Files {
     }
 
     fn keep(&self, new: Kept) {
+        // Another query may have kept some since there was room.
+        self.make_room(new.paths.len());
         let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         kept.retain(|old| old.paths != new.paths);
         kept.push(new);
         while kept.iter().map(|one| one.bytes).sum::<usize>() > MOST_KEPT {
+            kept.remove(0);
+        }
+    }
+
+    /// Closes the tables used longest ago, until `files` more may be open.
+    fn make_room(&self, files: usize) {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let open = |kept: &[Kept]| kept.iter().map(|one| one.paths.len()).sum::<usize>();
+        while !kept.is_empty() && open(&kept) + files > MOST_FILES {
             kept.remove(0);
         }
     }
@@ -132,6 +148,9 @@ pub async fn listed(scan: &TableScan, session: &dyn Session) -> Result<Vec<PathB
     if paths.is_empty() {
         return Err(Left::Table("its table has no files"));
     }
+    if paths.len() > MOST_FILES {
+        return Err(Left::Table("its table has more than 100 files"));
+    }
     paths.sort_unstable();
     Ok(paths)
 }
@@ -148,9 +167,9 @@ pub fn decoded(tables: &Tables) -> Result<(), Left> {
     all_read.then_some(()).ok_or(Left::Table(why))
 }
 
-/// Whether `tables` has each column of `scan`, and those of its filters, of the type that DataFusion
-/// reads it as.
-pub fn same_types(scan: &TableScan, tables: &Arc<Tables>, limits: Limits) -> Result<(), Left> {
+/// Whether `tables` has each column of `scan`, and those of its filters, by the same name and of the
+/// type that DataFusion reads it as.
+pub fn same_columns(scan: &TableScan, tables: &Arc<Tables>, limits: Limits) -> Result<(), Left> {
     let table = scan.source.schema();
     let read = scan.projected_schema.fields().iter();
     let mut names: Vec<&str> = read.map(|field| field.name().as_str()).collect();
@@ -163,15 +182,19 @@ pub fn same_types(scan: &TableScan, tables: &Arc<Tables>, limits: Limits) -> Res
     if names.is_empty() {
         return Ok(());
     }
-    let folded: Vec<String> = (table.fields().iter())
-        .map(|field| field.name().to_lowercase())
-        .collect();
-    let alike = |name: &str| {
-        let name = name.to_lowercase();
-        folded.iter().filter(|other| **other == name).count()
+    // WCOL takes no table whose files' columns differ from its first's.
+    let leaves = match tables.files().next() {
+        Some(TableFile::Parquet(footer)) => footer.leaves.as_slice(),
+        _ => &[],
     };
-    // Upper and lower case are the same to WCOL.
-    if let Some(name) = names.iter().find(|name| alike(name) > 1) {
+    let folded: Vec<String> = leaves.iter().map(|leaf| leaf.name.to_lowercase()).collect();
+    // Upper and lower case are the same to WCOL, and to DataFusion a column of neither is NULLs.
+    let is_the_one = |name: &str| {
+        let alike = name.to_lowercase();
+        leaves.iter().any(|leaf| leaf.name == name)
+            && folded.iter().filter(|other| **other == alike).count() == 1
+    };
+    if let Some(name) = names.iter().find(|name| !is_the_one(name)) {
         return Err(Left::Column(name.to_string()));
     }
     let quoted: Vec<String> = names.iter().map(|name| filter::quoted(name)).collect();
@@ -207,5 +230,47 @@ fn is_read_as(ty: &DataType, given: &DataType) -> bool {
         | DataType::Date32
         | DataType::Timestamp(TimeUnit::Microsecond, None) => ty == given,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Int64Array, RecordBatch};
+    use datafusion::parquet::arrow::ArrowWriter;
+
+    #[test]
+    fn only_so_many_files_are_kept_open() {
+        let folder = std::env::temp_dir().join(format!("wcol-files-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let column = Arc::new(Int64Array::from(vec![1])) as _;
+        let rows = RecordBatch::try_from_iter([("a", column)]).unwrap();
+        let tables: Vec<Vec<PathBuf>> = (0..4)
+            .map(|table| {
+                let paths = (0..40).map(|file| folder.join(format!("{table}-{file}")));
+                paths.collect()
+            })
+            .collect();
+        for path in tables.iter().flatten() {
+            let file = std::fs::File::create(path).unwrap();
+            let mut writer = ArrowWriter::try_new(file, rows.schema(), None).unwrap();
+            writer.write(&rows).unwrap();
+            writer.close().unwrap();
+        }
+        let files = Files::default();
+        let kept = || -> Vec<Vec<PathBuf>> {
+            let kept = files.kept.lock().unwrap();
+            kept.iter().map(|one| one.paths.clone()).collect()
+        };
+        for table in &tables[..2] {
+            files.open(table.clone()).unwrap();
+        }
+        assert_eq!(kept(), tables[..2]);
+        // The first is used again, so the second goes for the third.
+        for table in [&tables[0], &tables[2]] {
+            files.open(table.clone()).unwrap();
+        }
+        assert_eq!(kept(), [tables[0].clone(), tables[2].clone()]);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

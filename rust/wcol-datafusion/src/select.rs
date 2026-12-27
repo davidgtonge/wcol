@@ -144,7 +144,7 @@ pub enum Left {
     Kind(Kind),
     /// Over a table that it does not read, for this reason.
     Table(&'static str),
-    /// Over this column, of a type that the two read otherwise.
+    /// Over this column, by whose name or type the two may read other values.
     Column(String),
     /// The session gives it too little memory, or no temporary files.
     Session(&'static str),
@@ -162,7 +162,7 @@ impl fmt::Display for Left {
             Self::Kind(kind) => write!(f, "WCOL is not known to be faster at {kind:?}"),
             Self::Table(why) | Self::Session(why) => f.write_str(why),
             Self::Column(name) => {
-                write!(f, "the column {name} is of a type WCOL may read otherwise")
+                write!(f, "WCOL may read the column {name} otherwise")
             }
             Self::Refused(why) => write!(f, "WCOL refuses it: {why}"),
         }
@@ -424,7 +424,9 @@ impl Select {
         if let Some((_, name)) = extreme.iter().find(|(of, _)| of == func) {
             let Value { sql, ty, .. } = self.typed_value(arg)?;
             let value = Value::new(format!("{name}({sql})"), ty);
-            return (!value.ty.is_floating()).then_some((value, Aggregates::Counts));
+            // Of text past 16 KiB WCOL has none, and it finds that out as it runs.
+            let may_differ = value.ty.is_floating() || filter::is_text(&value.ty);
+            return (!may_differ).then_some((value, Aggregates::Counts));
         }
         // Of whole numbers, which DataFusion makes floats of first for an average.
         let arg = match arg {

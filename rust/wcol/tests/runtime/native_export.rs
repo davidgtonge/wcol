@@ -712,6 +712,49 @@ fn the_command_writes_and_says_what() {
     assert_eq!(folder.names(), ["by", "out.parquet"]);
 }
 
+/// The signals that stop the command.
+#[cfg(unix)]
+const STOPS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
+/// The command, stopped by each of [`STOPS`] even where these tests run with one ignored, as SIGHUP
+/// is under `nohup`: a child inherits that.
+#[cfg(unix)]
+fn stoppable(args: &[&str]) -> Command {
+    use std::os::unix::process::CommandExt;
+    let mut command = wcol(args);
+    let to_default = || {
+        for signal in STOPS {
+            // SAFETY: it sets no handler.
+            if unsafe { libc::signal(signal, libc::SIG_DFL) } == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: between the fork and the command it calls only `signal`, which may be called there.
+    unsafe { command.pre_exec(to_default) };
+    command
+}
+
+/// Send `child` a `signal`, and give its end. One that goes on for a minute is killed, and fails
+/// its test.
+#[cfg(unix)]
+fn stopped(mut child: std::process::Child, signal: libc::c_int) -> Output {
+    use std::time::Instant;
+    // SAFETY: the child is not waited for yet, so its id is its own.
+    unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+    let sent = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if sent.elapsed() > Duration::from_secs(60) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("signal {signal} did not stop it");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    child.wait_with_output().unwrap()
+}
+
 /// A signal ends the command and what it wrote: one file with its parts, or a folder. The source
 /// claims billions of rows, so that no export of it ends before its signal.
 #[cfg(unix)]
@@ -728,15 +771,13 @@ fn a_stopped_command_leaves_nothing() {
         &["--output", "out", "--partition-by", "b"],
         &["--output", "out/", "--timeout", "600"],
     ] {
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        for signal in STOPS {
             let args = [&[source, sql, "--table", "t"], options].concat();
-            let mut child = wcol(&args).current_dir(&folder.0).spawn().unwrap();
+            let mut child = stoppable(&args).current_dir(&folder.0).spawn().unwrap();
             while folder.names().is_empty() {
                 assert!(child.try_wait().unwrap().is_none(), "it ended too soon");
             }
-            // SAFETY: the child is not waited for yet, so its id is its own.
-            unsafe { libc::kill(child.id() as libc::pid_t, signal) };
-            let ended = child.wait().unwrap();
+            let ended = stopped(child, signal).status;
             assert_eq!(ended.signal(), Some(signal), "{options:?}: {ended}");
             assert!(
                 folder.names().is_empty(),
@@ -761,8 +802,8 @@ fn a_command_stopped_as_it_makes_files_says_nothing() {
     let sql = "SELECT a, a - a % 1024 AS p FROM t";
     let args = [source.to_str().unwrap(), sql, "--table", "t"];
     let args = [&args[..], &["--output", "out", "--partition-by", "p"]].concat();
-    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        let mut child = wcol(&args);
+    for signal in STOPS {
+        let mut child = stoppable(&args);
         child.current_dir(&folder.0).stderr(Stdio::piped());
         let mut child = child.spawn().unwrap();
         let makes_files = || match &folder.names()[..] {
@@ -772,9 +813,7 @@ fn a_command_stopped_as_it_makes_files_says_nothing() {
         while !makes_files() {
             assert!(child.try_wait().unwrap().is_none(), "it ended too soon");
         }
-        // SAFETY: the child is not waited for yet, so its id is its own.
-        unsafe { libc::kill(child.id() as libc::pid_t, signal) };
-        let ended = child.wait_with_output().unwrap();
+        let ended = stopped(child, signal);
         assert_eq!(said(&ended), ("", ""));
         assert_eq!(ended.status.signal(), Some(signal), "{}", ended.status);
         assert_eq!(folder.names(), ["source.parquet"]);

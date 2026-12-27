@@ -271,16 +271,15 @@ impl Model {
                     or_spill_rows: !self.shape.scans(at),
                     ..GROWTH
                 };
-                if let Some(grant) = table.pool.grow(at, plan) {
+                if let Some(grant) = table.grow(at, plan) {
                     self.answer(at, grant);
                 }
             }
             Event::Grown(at) => {
                 self.tasks[at].growth = Growth::None;
                 self.tasks[at].grown -= GROWTH.temporary_bytes;
-                table.pool.grown(at);
                 let before = table.ready.len();
-                let queued = table.grant_growths().unwrap();
+                let queued = table.grown(at).unwrap();
                 assert_eq!(table.ready.len(), before + queued, "{:?}", self.trace);
             }
             Event::Read(at) => self.tasks[at].read_out = true,

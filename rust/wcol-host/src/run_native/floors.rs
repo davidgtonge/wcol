@@ -16,7 +16,7 @@ use super::wiring::{TaskPorts, Wiring};
 use super::{Executor, NativeError, BUDGET_SHARE, RUN_PARTS};
 
 /// What the host holds for a task besides its program, at most: its slot, run state,
-/// completion and claim queues, spill directory and share of the I/O submission queue. About
+/// completion and claim queues, spill file and share of the I/O submission queue. About
 /// 1 KiB measured.
 const TASK_HOST_BYTES: u64 = 2 << 10;
 /// What an edge's two bounded channels and their ends take, at most. About 1.5 KiB measured.
@@ -33,7 +33,7 @@ const PORT_BYTES: usize = 64;
 fn io_places(executor: Executor) -> usize {
     match executor {
         Executor::Single(_) => 0,
-        Executor::Threads(threads) => threads.io_places.max(1),
+        Executor::Threads(threads) => threads.places(),
     }
 }
 

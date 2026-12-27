@@ -9,8 +9,9 @@ use std::sync::mpsc::channel;
 use mimalloc::MiMalloc;
 use wcol_data::error::{ErrorClass, WcolError};
 
+use super::super::claims::Claims;
 use super::super::io::{RangeRead, Read};
-use super::super::memory::{Floor, ScanFloor, Turns};
+use super::super::memory::{Floor, Pool, ScanFloor, Turns};
 use super::super::run::Life;
 use super::super::tests::{feed_last, one_row, parked, passing, passing_to, unbounded, unopenable};
 use super::super::Wait;
@@ -48,13 +49,24 @@ fn an_io_thread_starts_only_for_an_op_no_idle_one_takes() {
     assert!(pool(0, 0).grows(1, 0), "a pool of none runs its ops on one");
 }
 
-/// The state of a run of `tasks`, two workers', before any thread of it starts.
+/// The state of a run of `tasks`, two workers' and with a growth always granted, before any
+/// thread of it starts.
 fn shared<'a>(
     tasks: Vec<Slot<Vec<u8>>>,
     sources: &'a [Source<'a>],
     stop: &'a AtomicBool,
 ) -> Shared<'a, Vec<u8>> {
     let pool = unbounded(tasks.len());
+    shared_within(pool, tasks, sources, stop)
+}
+
+/// [`shared`], growths granted from `pool`.
+fn shared_within<'a>(
+    pool: Pool,
+    tasks: Vec<Slot<Vec<u8>>>,
+    sources: &'a [Source<'a>],
+    stop: &'a AtomicBool,
+) -> Shared<'a, Vec<u8>> {
     let table = Table::new(tasks, Claims::new(&[]), pool);
     Shared::new(table, 0, sources, Threads::new(2), stop)
 }
@@ -69,6 +81,7 @@ fn a_task_that_failed_is_kept_in_the_table() {
     std::thread::scope(|scope| work(scope, &unopened));
     let state = unopened.lock();
     assert!(matches!(state.failed, Some(NativeError::Open { .. })));
+    assert!(state.over() && unopened.over.load(Ordering::Relaxed));
     assert!(matches!(state.table.slots()[0], Life::Unopened(_)));
 
     let stopped = AtomicBool::new(true);
@@ -120,7 +133,7 @@ fn a_read_that_lands_for_an_ended_task_lets_the_run_go_on() {
                 panic!("a finished task is its worker's to end");
             };
             let end = task.end().unwrap();
-            assert_eq!(state.table.ended(0, |_| end), Ok(0));
+            assert_eq!(state.table.ended(0, end), Ok(0));
             state.free_places -= 1;
             let read = Read {
                 ticket: 0,
@@ -141,7 +154,7 @@ fn a_read_that_lands_for_an_ended_task_lets_the_run_go_on() {
             scope.spawn(|| io(shared, None));
             let ended = ended.recv_timeout(Duration::from_secs(10));
             // Else a worker nothing wakes would hold the test for ever.
-            shared.end(&mut shared.lock());
+            shared.fail(&mut shared.lock(), NativeError::Cancelled);
             ended
         });
         let state = shared.lock();
@@ -180,10 +193,10 @@ fn a_waiting_worker_takes_a_task_as_soon_as_it_may_run() {
     for (name, let_it_run) in lets_it_run {
         let going = AtomicBool::new(false);
         let tasks = [1, 2].map(|id| parked(passing(id, true))).into();
-        let shared = shared(tasks, &[], &going);
+        let pool = Pool::new(10, 0, vec![scan; 2]).unwrap();
+        let shared = shared_within(pool, tasks, &[], &going);
         {
             let table = &mut shared.lock().table;
-            table.pool = Pool::new(10, 0, vec![scan; 2]).unwrap();
             // The second is blocked, on a growth there is room for once the first has grown.
             let Ok(Some((1, Taken::Open(task)))) = table.start(1) else {
                 panic!("the second task, which is open, starts");
@@ -206,7 +219,7 @@ fn a_waiting_worker_takes_a_task_as_soon_as_it_may_run() {
             let_it_run(&mut worker);
             let taken = within(TEN_SECONDS, || shared.lock().table.ready().is_empty());
             // Else a worker nothing wakes would hold the test for ever.
-            shared.end(&mut shared.lock());
+            shared.fail(&mut shared.lock(), NativeError::Cancelled);
             taken
         });
         assert!(taken, "{name}");
@@ -285,14 +298,12 @@ fn scans_a_tasks_end_makes_room_for_run_side_by_side() {
         writes(3, 2, &pair),
     ];
     let going = AtomicBool::new(false);
-    let ran = run(
+    let prepared = Prepared {
         tasks,
-        Claims::new(&[]),
+        claims: Claims::new(&[]),
         pool,
-        &[],
-        Threads::new(2),
-        None,
-        &going,
-    );
+        executor: Threads::new(2),
+    };
+    let ran = run(prepared, &[], None, &going);
     assert_eq!(ran.err(), None);
 }

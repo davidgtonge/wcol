@@ -141,23 +141,23 @@ type Executes = fn(Vec<Slot<Vec<u8>>>) -> Result<(), NativeError>;
 fn executors() -> [(&'static str, Executes); 2] {
     [
         ("one thread", |tasks| {
-            let pool = unbounded(tasks.len());
-            single::run(tasks, Claims::new(&[]), pool, &[], Order::Tiers).map(drop)
+            single::run(prepared(tasks, Order::Tiers), &[]).map(drop)
         }),
         ("threads", |tasks| {
-            let pool = unbounded(tasks.len());
-            threads::run(
-                tasks,
-                Claims::new(&[]),
-                pool,
-                &[],
-                Threads::new(3),
-                None,
-                &AtomicBool::new(false),
-            )
-            .map(drop)
+            let going = AtomicBool::new(false);
+            threads::run(prepared(tasks, Threads::new(3)), &[], None, &going).map(drop)
         }),
     ]
+}
+
+/// `tasks` with no claims, whose growths are all granted, to run on `executor`.
+fn prepared<W, E>(tasks: Vec<Slot<W>>, executor: E) -> Prepared<W, E> {
+    Prepared {
+        claims: Claims::new(&[]),
+        pool: unbounded(tasks.len()),
+        tasks,
+        executor,
+    }
 }
 
 /// A pool for `tasks` tasks that grants every growth.
@@ -283,7 +283,7 @@ fn a_completion_for_a_finished_task_comes_back_to_drop() {
     assert_eq!(late.len(), 1);
     assert!(is_late(table.landed(0, read(3))), "kept while it ends");
     let end = task.end().unwrap();
-    assert!(table.ended(0, |_| end).is_ok());
+    assert!(table.ended(0, end).is_ok());
     assert!(is_late(table.landed(0, read(4))), "kept once ended");
     assert!(table.completions(0).is_empty());
     assert_eq!((table.unfinished(), table.wake(0)), (0, run::Enqueue::No));
@@ -379,16 +379,8 @@ fn a_crossing_edge_carries_its_stream_through_a_transport_outside_the_executor()
     let (events, outside) = outside(2, 8);
     let ended = std::thread::scope(|scope| {
         scope.spawn(move || relay(bell_rx, sending, receiving, events));
-        let pool = unbounded(tasks.len());
-        threads::run(
-            tasks,
-            Claims::new(&[]),
-            pool,
-            &[],
-            Threads::new(2),
-            Some(outside),
-            &AtomicBool::new(false),
-        )
+        let going = AtomicBool::new(false);
+        threads::run(prepared(tasks, Threads::new(2)), &[], Some(outside), &going)
     })
     .unwrap();
     let ended: Vec<_> = ended.0.into_iter().map(|end| (end.id, end.sink)).collect();
@@ -416,16 +408,8 @@ fn a_run_stalls_only_once_its_crossing_ends_are_released() {
                     events.send(Event::Release);
                 }
             });
-            let pool = unbounded(tasks.len());
-            threads::run(
-                tasks,
-                Claims::new(&[]),
-                pool,
-                &[],
-                Threads::new(2),
-                Some(outside),
-                &AtomicBool::new(false),
-            )
+            let going = AtomicBool::new(false);
+            threads::run(prepared(tasks, Threads::new(2)), &[], Some(outside), &going)
         });
         let expected = if fail {
             NativeError::Closed("closed".into())

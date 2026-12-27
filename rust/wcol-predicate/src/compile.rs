@@ -1,10 +1,9 @@
 //! Compile [`Predicate`] into [`Filter`].
 
 use crate::batch::{CompiledPredicate, Filter};
-use crate::float as float_pred;
-use crate::integer as int_pred;
-use crate::integer::IntPred;
-use crate::spec::{ColumnMeta, Literal, Predicate};
+use crate::float;
+use crate::integer::{self, IntPred};
+use crate::spec::{CmpOp, ColumnMeta, Literal, Predicate};
 use crate::text::{compile_like, compile_text_compare, compile_text_in, TextPred};
 use wcol_data::catalog::{ColumnKind, PhysicalType};
 
@@ -69,107 +68,81 @@ fn predicate_rank(filter: &Filter) -> u8 {
     }
 }
 
-fn compile_one(filter: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> {
-    match filter {
+fn compile_one(predicate: &Predicate, columns: &[ColumnMeta]) -> Option<Filter> {
+    let meta = |column: u32| columns.get(column as usize).copied();
+    let (column, pred) = match predicate {
         Predicate::Compare { column, op, value } => {
-            let meta = *columns.get(*column as usize)?;
-            if meta.kind == ColumnKind::Text {
-                // No kernel compares text with a number, which DuckDB casts; the planner refuses it.
-                let Literal::Text(text) = value else {
-                    return None;
-                };
-                Some(text_filter(*column, compile_text_compare(*op, text)?))
-            } else if meta.is_float() {
-                Some(float_filter(
-                    *column,
-                    float_pred::compile_compare(*op, value),
-                ))
-            } else {
-                Some(int_filter(
-                    *column,
-                    int_pred::compile_compare(*op, value)?,
-                    meta.physical,
-                ))
-            }
+            (column, compile_compare(meta(*column)?, *op, value)?)
         }
         Predicate::In {
             column,
             values,
             negated,
-        } => {
-            let meta = *columns.get(*column as usize)?;
-            if meta.kind == ColumnKind::Text {
-                let strings: Vec<&str> = values
-                    .iter()
-                    .map(|v| match v {
-                        Literal::Text(s) => Some(s.as_str()),
-                        Literal::Int(_) | Literal::Float(_) => None,
-                    })
-                    .collect::<Option<_>>()?;
-                Some(text_filter(*column, compile_text_in(&strings, *negated)))
-            } else if meta.is_float() {
-                Some(float_filter(
-                    *column,
-                    float_pred::compile_in(values, *negated),
-                ))
-            } else {
-                Some(int_filter(
-                    *column,
-                    int_pred::compile_in(values, *negated),
-                    meta.physical,
-                ))
-            }
-        }
+        } => (column, compile_in(meta(*column)?, values, *negated)?),
         Predicate::Like {
             column,
             pattern,
             negated,
-        } => {
-            if columns.get(*column as usize)?.kind != ColumnKind::Text {
-                return None;
+        } => match meta(*column)?.kind {
+            ColumnKind::Text => {
+                let like = compile_like(pattern, *negated);
+                (column, CompiledPredicate::Text(like))
             }
-            Some(text_filter(*column, compile_like(pattern, *negated)))
-        }
+            ColumnKind::Number => return None,
+        },
         Predicate::IsNull { column, negated } => {
-            columns.get(*column as usize)?;
-            Some(Filter {
-                column: *column,
-                pred: match negated {
-                    true => CompiledPredicate::NotNull,
-                    false => CompiledPredicate::Null,
-                },
-            })
+            meta(*column)?;
+            let pred = match negated {
+                true => CompiledPredicate::NotNull,
+                false => CompiledPredicate::Null,
+            };
+            (column, pred)
         }
         // A kernel tests one column: an OR's caller filters by each branch and joins their rows.
         // A regular expression is the executor's, with its regex engine.
-        Predicate::Or(_) | Predicate::Regex { .. } => None,
-    }
-}
-
-fn int_filter(column: u32, pred: IntPred, physical: PhysicalType) -> Filter {
-    let pred = if physical == PhysicalType::Int32 {
-        pred.narrow_i32()
-    } else {
-        pred
+        Predicate::Or(_) | Predicate::Regex { .. } => return None,
     };
-    Filter {
-        column,
-        pred: CompiledPredicate::Int(pred),
-    }
+    Some(Filter {
+        column: *column,
+        pred,
+    })
 }
 
-fn float_filter(column: u32, pred: float_pred::FloatPred) -> Filter {
-    Filter {
-        column,
-        pred: CompiledPredicate::Float(pred),
-    }
+fn compile_compare(meta: ColumnMeta, op: CmpOp, value: &Literal) -> Option<CompiledPredicate> {
+    Some(if meta.kind == ColumnKind::Text {
+        // No kernel compares text with a number, which DuckDB casts; the planner refuses it.
+        let Literal::Text(text) = value else {
+            return None;
+        };
+        CompiledPredicate::Text(compile_text_compare(op, text)?)
+    } else if meta.is_float() {
+        CompiledPredicate::Float(float::compile_compare(op, value))
+    } else {
+        of_integers(meta, integer::compile_compare(op, value)?)
+    })
 }
 
-fn text_filter(column: u32, pred: TextPred) -> Filter {
-    Filter {
-        column,
-        pred: CompiledPredicate::Text(pred),
-    }
+fn compile_in(meta: ColumnMeta, values: &[Literal], negated: bool) -> Option<CompiledPredicate> {
+    Some(if meta.kind == ColumnKind::Text {
+        let texts = values.iter().map(|value| match value {
+            Literal::Text(text) => Some(text.as_str()),
+            Literal::Int(_) | Literal::Float(_) => None,
+        });
+        let texts: Vec<&str> = texts.collect::<Option<_>>()?;
+        CompiledPredicate::Text(compile_text_in(&texts, negated))
+    } else if meta.is_float() {
+        CompiledPredicate::Float(float::compile_in(values, negated))
+    } else {
+        of_integers(meta, integer::compile_in(values, negated))
+    })
+}
+
+/// `pred` of a column of integers: without what an INT32 cannot be, if they are.
+fn of_integers(meta: ColumnMeta, pred: IntPred) -> CompiledPredicate {
+    CompiledPredicate::Int(match meta.physical == PhysicalType::Int32 {
+        true => pred.narrow_i32(),
+        false => pred,
+    })
 }
 
 fn merge_int_predicates(filters: &mut Vec<Filter>) {
@@ -193,11 +166,11 @@ fn intersect_filters(a: &Filter, b: &Filter) -> Option<Filter> {
     if a.column != b.column {
         return None;
     }
-    match (&a.pred, &b.pred) {
-        (CompiledPredicate::Int(left), CompiledPredicate::Int(right)) => Some(Filter {
-            column: a.column,
-            pred: CompiledPredicate::Int(int_pred::intersect(left, right)?),
-        }),
-        _ => None,
-    }
+    let (CompiledPredicate::Int(left), CompiledPredicate::Int(right)) = (&a.pred, &b.pred) else {
+        return None;
+    };
+    Some(Filter {
+        column: a.column,
+        pred: CompiledPredicate::Int(integer::intersect(left, right)?),
+    })
 }

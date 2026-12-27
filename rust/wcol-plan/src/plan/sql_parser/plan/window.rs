@@ -6,7 +6,7 @@
 //! an expression is a column of a query the parser nested for it ([`super::super::lift`]),
 //! and is refused where that cannot name its columns.
 
-use super::super::{AggFn, Expr, FrameBound, Window, WindowFrame};
+use super::super::{AggFn, Expr, FrameBound, FrameUnit, Window, WindowFrame};
 use super::columns::column_id;
 use super::literal::{column_literal, expr_to_literal, ColumnLiteral};
 use super::output::output_name;
@@ -216,7 +216,7 @@ fn frame(frame: Option<WindowFrame>, ordered: bool) -> Result<Frame, PlanError> 
     match frame {
         None => Ok(peers),
         Some(WindowFrame {
-            rows: true,
+            unit: FrameUnit::Rows,
             start,
             end,
         }) => Ok(Frame::Rows {

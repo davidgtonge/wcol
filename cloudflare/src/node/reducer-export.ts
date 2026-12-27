@@ -9,7 +9,7 @@ import { exportSink } from "../../../src/runtime/host/hive-upload-sink.ts";
 import { exportTaskOutput } from "../../../src/runtime/host/task-export.ts";
 import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { r2BindingSession } from "../r2.ts";
-import { eventLoopYield, outputBucketFor } from "./program.ts";
+import { eventLoopYield, sourceBucket } from "./program.ts";
 import type { GraphTaskEnv, PreparedOutput } from "./types.ts";
 
 /** What a reducer may have written that its shard export has yet to read. */
@@ -23,7 +23,7 @@ export async function exportReducerOutput(
   output: Extract<PreparedOutput, { kind: "parquet" }>,
   run: (write: (port: number, chunk: Uint8Array) => Promise<void>) => Promise<unknown>,
 ): Promise<ExportObject[]> {
-  const bucket = outputBucketFor(env, output.outputBucket);
+  const bucket = sourceBucket(env, output.outputBucket);
   const sink = exportSink(output.layout, (key) => r2BindingSession(bucket, key), output.objectKey);
   const through = output.exportProgram && {
     wasm: await wasm(),

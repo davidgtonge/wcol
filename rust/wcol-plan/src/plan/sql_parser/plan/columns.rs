@@ -101,11 +101,7 @@ impl<'q, 'a> Columns<'q, 'a> {
                 op: op @ BinOp::Concat,
                 left,
                 right,
-            } => Expr::Binary {
-                op: *op,
-                left: Box::new(self.once(left)?),
-                right: Box::new(self.once(right)?),
-            },
+            } => Expr::binary(*op, self.once(left)?, self.once(right)?),
             Expr::Cast { expr, to } if casts_to_text(*to) => Expr::Cast {
                 expr: Box::new(self.once(expr)?),
                 to: *to,

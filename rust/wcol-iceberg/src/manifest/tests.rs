@@ -111,12 +111,12 @@ fn manifest_of(files: &[File]) -> Vec<u8> {
     out
 }
 
-fn read(deletes: bool, files: &[File]) -> Result<TableFiles, Error> {
+fn read(content: Content, files: &[File]) -> Result<TableFiles, Error> {
     let manifest = Manifest {
         path: String::new(),
         length: 0,
         sequence_number: 9,
-        deletes,
+        content,
         spec: 0,
         ranges: Vec::new(),
     };
@@ -135,7 +135,7 @@ fn an_added_file_inherits_its_manifests_sequence_number_and_a_kept_one_has_its_o
         ..ADDED
     };
     let gone = File { status: 2, ..kept };
-    let files = read(false, &[ADDED, gone, kept]).unwrap();
+    let files = read(Content::Data, &[ADDED, gone, kept]).unwrap();
     let numbers: Vec<_> = files.data.iter().map(|file| file.sequence_number).collect();
     assert_eq!(numbers, [9, 4]);
     assert_eq!((files.data[0].length, files.data[0].records), (2000, 10));
@@ -143,7 +143,10 @@ fn an_added_file_inherits_its_manifests_sequence_number_and_a_kept_one_has_its_o
         sequence_number: None,
         ..kept
     };
-    assert!(matches!(read(false, &[unnumbered]), Err(Malformed(_))));
+    assert!(matches!(
+        read(Content::Data, &[unnumbered]),
+        Err(Malformed(_))
+    ));
 }
 
 #[test]
@@ -157,7 +160,7 @@ fn deleted_positions_are_a_parquet_file_or_a_vector_of_one_data_file() {
         referenced: Some("s3://b/data"),
         ..positions
     };
-    let files = read(true, &[positions, vector]).unwrap();
+    let files = read(Content::Deletes, &[positions, vector]).unwrap();
     let deletes: Vec<_> = files.deletes.into_iter().map(|file| file.deletes).collect();
     let vector_of = Deletes::Vector {
         data_file: "s3://b/data".into(),
@@ -181,20 +184,27 @@ fn files_it_does_not_read_are_refused_not_passed_over() {
         key: Some("k"),
         ..ADDED
     };
-    for (deletes, file) in [(true, equality), (false, orc), (false, encrypted)] {
-        assert!(matches!(read(deletes, &[file]), Err(Unsupported(_))));
+    for (content, file) in [
+        (Content::Deletes, equality),
+        (Content::Data, orc),
+        (Content::Data, encrypted),
+    ] {
+        assert!(matches!(read(content, &[file]), Err(Unsupported(_))));
     }
     // Deletes among data files would otherwise be read as rows.
     let positions = File {
         content: 1,
         ..ADDED
     };
-    assert!(matches!(read(false, &[positions]), Err(Malformed(_))));
+    assert!(matches!(
+        read(Content::Data, &[positions]),
+        Err(Malformed(_))
+    ));
 }
 
 #[test]
 fn a_file_it_refuses_is_named_by_what_it_is() {
-    let refused = |file: File| match read(true, &[file]) {
+    let refused = |file: File| match read(Content::Deletes, &[file]) {
         Err(Unsupported(why)) => why,
         other => panic!("{:?}", other.map(|files| files.deletes.len())),
     };
@@ -225,7 +235,7 @@ fn a_manifest_cut_short_or_damaged_is_an_error_and_never_a_panic() {
         path: String::new(),
         length: 0,
         sequence_number: 1,
-        deletes: false,
+        content: Content::Data,
         spec: 0,
         ranges: Vec::new(),
     };

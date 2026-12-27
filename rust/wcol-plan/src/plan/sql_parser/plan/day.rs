@@ -116,16 +116,16 @@ impl Columns<'_, '_> {
         }
         let field = self::field(&field).ok_or(FIELD)?;
         let column = self.resolve(value)?;
-        if field == DateField::Minute
+        let of_seconds = field == DateField::Minute
             && self.print(column) == Print::Plain
-            && self.ty(column) == Some(Type::Int)
-        {
-            return Ok(match trunc {
-                true => ColumnExpr::TruncMinute { seconds: column },
-                false => ColumnExpr::MinuteOfHour { seconds: column },
-            });
+            && self.ty(column) == Some(Type::Int);
+        if of_seconds && !trunc {
+            return Ok(ColumnExpr::MinuteOfHour { seconds: column });
         }
-        let ticks = self.ticks(column)?;
+        let ticks = match of_seconds {
+            true => Ticks::Of(TimeUnit::Seconds),
+            false => self.ticks(column)?,
+        };
         Ok(match trunc {
             true => ColumnExpr::DateTrunc {
                 column,

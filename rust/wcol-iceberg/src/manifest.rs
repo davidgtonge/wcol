@@ -1,62 +1,45 @@
 //! A snapshot's manifest list, and the files its manifests name.
 
 use crate::avro::{for_each_record, Record, Value};
-use crate::partition::{range_bytes, spec, Bounds, Ranges, LOWER, UPPER};
+use crate::field_ids::{entry, listed};
+use crate::partition::{range_bytes, spec, Bounds, Ranges};
 use crate::room::Room;
 use crate::table::{Column, ColumnType, Table};
 use crate::Error::{self, Malformed, Unsupported};
 
-/// Field ids of a manifest list's records.
-mod listed {
-    pub const PATH: i32 = 500;
-    pub const LENGTH: i32 = 501;
-    pub const SPEC: i32 = 502;
-    pub const PARTITIONS: i32 = 507;
-    pub const PARTITION: i32 = 508;
-    pub const SEQUENCE_NUMBER: i32 = 515;
-    pub const CONTENT: i32 = 517;
-    pub const ALL: [i32; 7] = [
-        PATH,
-        LENGTH,
-        SPEC,
-        PARTITIONS,
-        PARTITION,
-        SEQUENCE_NUMBER,
-        CONTENT,
-    ];
-}
+/// What is read of a manifest list's records.
+const LISTED: [i32; 8] = [
+    listed::PATH,
+    listed::LENGTH,
+    listed::SPEC,
+    listed::PARTITIONS,
+    listed::SEQUENCE_NUMBER,
+    listed::CONTENT,
+    listed::LOWER_BOUND,
+    listed::UPPER_BOUND,
+];
 
-/// Field ids of a manifest's records, and of the data file within each.
-mod entry {
-    pub const STATUS: i32 = 0;
-    pub const DATA_FILE: i32 = 2;
-    pub const SEQUENCE_NUMBER: i32 = 3;
-    pub const PATH: i32 = 100;
-    pub const FORMAT: i32 = 101;
-    pub const PARTITION: i32 = 102;
-    pub const RECORDS: i32 = 103;
-    pub const LENGTH: i32 = 104;
-    pub const LOWER_BOUNDS: [i32; 3] = [125, 126, 127];
-    pub const UPPER_BOUNDS: [i32; 3] = [128, 129, 130];
-    pub const KEY_METADATA: i32 = 131;
-    pub const CONTENT: i32 = 134;
-    pub const REFERENCED_FILE: i32 = 143;
-    pub const VECTOR_OFFSET: i32 = 144;
-    pub const VECTOR_LENGTH: i32 = 145;
-    pub const ALL: [i32; 12] = [
-        STATUS,
-        DATA_FILE,
-        SEQUENCE_NUMBER,
-        PATH,
-        FORMAT,
-        RECORDS,
-        LENGTH,
-        KEY_METADATA,
-        CONTENT,
-        REFERENCED_FILE,
-        VECTOR_OFFSET,
-        VECTOR_LENGTH,
-    ];
+/// What is read of a manifest's, besides the ranges and partitions of a query's columns.
+const ENTRY: [i32; 12] = [
+    entry::STATUS,
+    entry::DATA_FILE,
+    entry::SEQUENCE_NUMBER,
+    entry::PATH,
+    entry::FORMAT,
+    entry::RECORDS,
+    entry::LENGTH,
+    entry::KEY_METADATA,
+    entry::CONTENT,
+    entry::REFERENCED_FILE,
+    entry::VECTOR_OFFSET,
+    entry::VECTOR_LENGTH,
+];
+
+/// Which files a manifest names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Content {
+    Data,
+    Deletes,
 }
 
 /// A manifest of the snapshot.
@@ -66,8 +49,7 @@ pub struct Manifest {
     pub length: u64,
     /// Its commit's, which files it added inherit.
     sequence_number: i64,
-    /// Whether it names delete files, rather than data files.
-    pub deletes: bool,
+    pub content: Content,
     /// How its files are partitioned.
     spec: i64,
     /// Of the rows of its files, what their partitions say of the columns asked for.
@@ -135,8 +117,7 @@ pub fn manifests(
     room: &mut Room,
 ) -> Result<Vec<Manifest>, Error> {
     let mut manifests = Vec::new();
-    let wanted = [&listed::ALL[..], &[LOWER, UPPER]].concat();
-    for_each_record(list, &wanted, room, |record| {
+    for_each_record(list, &LISTED, room, |record| {
         let of_spec = record.long(listed::SPEC)?.unwrap_or(0);
         let ranges = match (spec(&table.specs, of_spec), record.get(listed::PARTITIONS)) {
             (Some(spec), Some(Value::Array(summaries))) => spec.summarised(summaries, ranged),
@@ -149,9 +130,9 @@ pub fn manifests(
             length: count(record, listed::LENGTH)?,
             // Version 1 has neither: its files are all data, from before any delete.
             sequence_number: record.long(listed::SEQUENCE_NUMBER)?.unwrap_or(0),
-            deletes: match record.long(listed::CONTENT)?.unwrap_or(0) {
-                0 => false,
-                1 => true,
+            content: match record.long(listed::CONTENT)?.unwrap_or(0) {
+                0 => Content::Data,
+                1 => Content::Deletes,
                 _ => return Err(Unsupported("a manifest of unknown content".into())),
             },
             spec: of_spec,
@@ -184,7 +165,7 @@ impl TableFiles {
         ranged: &[&Column],
         room: &mut Room,
     ) -> Result<(), Error> {
-        let mut wanted = entry::ALL.to_vec();
+        let mut wanted = ENTRY.to_vec();
         let spec = spec(&table.specs, manifest.spec);
         if !ranged.is_empty() {
             wanted.extend(entry::LOWER_BOUNDS.iter().chain(&entry::UPPER_BOUNDS));
@@ -222,7 +203,7 @@ impl TableFiles {
             };
             let partitioned =
                 partition.map_or_else(Vec::new, |(spec, values)| spec.columns_held(values));
-            self.add(file, sequence_number, manifest.deletes, ranges, partitioned)
+            self.add(file, sequence_number, manifest.content, ranges, partitioned)
         })
     }
 
@@ -231,7 +212,7 @@ impl TableFiles {
         &mut self,
         file: &Record<'_>,
         sequence_number: i64,
-        deletes: bool,
+        listed_as: Content,
         ranges: impl FnOnce() -> Ranges,
         partitioned: Vec<i32>,
     ) -> Result<u64, Error> {
@@ -244,7 +225,7 @@ impl TableFiles {
         let length = count(file, entry::LENGTH)?;
         let records = count(file, entry::RECORDS)?;
         let content = file.long(entry::CONTENT)?.unwrap_or(0);
-        if (content != 0) != deletes {
+        if (content != 0) != (listed_as == Content::Deletes) {
             return Err(Malformed("a file its manifest's content does not allow"));
         }
         let format = required_string(file, entry::FORMAT)?.to_ascii_lowercase();

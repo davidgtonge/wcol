@@ -18,10 +18,10 @@ import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
 import { r2Bucket, sourceBucket } from "../node/node.ts";
 import type { R2OutputBucket } from "../r2.ts";
 import { type CatalogTable, catalogError, catalogTable, fileLocation, icebergCatalog, metadataReader } from "./iceberg.ts";
-import { FOOTER_READS, outputBucket, writtenFooter } from "./plan.ts";
+import { FOOTER_READS, writtenFooter } from "./plan.ts";
 import type { GraphJobContext } from "./context.ts";
 import type { GraphJobEnv } from "./env.ts";
-import type { IcebergAppend, JobDescriptor } from "./record.ts";
+import { type IcebergAppend, jobBucket, type JobDescriptor } from "./record.ts";
 
 /**
  * Where the target's text says its files go. Only the planner reads the rest: parsed and written
@@ -74,11 +74,12 @@ export type SinkTarget = { readonly bucket: string; readonly store: R2OutputBuck
  * steps' tables included, goes in its own bucket under `_jobs/`.
  */
 export function sinkTarget(env: GraphJobEnv, descriptor: JobDescriptor, jobId: string, attempt: number, step: number | undefined): SinkTarget {
-  const { append, bucket } = descriptor;
-  if (!append || step !== undefined) {
+  const append = descriptor.kind === "parquet" && step === undefined ? descriptor.append : undefined;
+  if (!append) {
+    const bucket = jobBucket(descriptor);
     return {
-      bucket: bucket ?? "",
-      store: bucket ? r2Bucket(env, bucket) : outputBucket(env),
+      bucket,
+      store: r2Bucket(env, bucket),
       key: (taskId) => attemptObjectKeyJobs(jobId, taskId, attempt, step),
     };
   }
@@ -135,13 +136,13 @@ export async function stageAppend(ctx: GraphJobContext, jobId: string, append: I
   // A scan that kept no row wrote a file the table is not given.
   if (answer.empty.length > 0) await data.store.delete?.(answer.empty.map((at) => present(written[at], `written file ${at}`).objectKey));
   const body = JSON.stringify(staged);
-  await outputBucket(ctx.env).put(stagedKey(jobId, attempt), body);
+  await ctx.env.OUTPUT.put(stagedKey(jobId, attempt), body);
   return body;
 }
 
 /** What `attempt` staged. */
 async function readStaged(ctx: GraphJobContext, jobId: string, attempt: number): Promise<string> {
-  const found = await outputBucket(ctx.env).get(stagedKey(jobId, attempt));
+  const found = await ctx.env.OUTPUT.get(stagedKey(jobId, attempt));
   if (!found || found.body == null) throw new WcolError("bug", `staged ${stagedKey(jobId, attempt)} is missing`);
   return found.text();
 }

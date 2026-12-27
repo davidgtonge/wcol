@@ -9,7 +9,7 @@ use std::io::Write;
 use wcol_exec::transport::spill::GrowPlan;
 
 use super::claims::Claims;
-use super::io::{grown, run_io, Completion, Io};
+use super::io::{run_io, Completion, Io};
 use super::measure::Ended;
 use super::memory::{Memory, Pool};
 use super::pick::{earliest_tier, SplitMix};
@@ -64,9 +64,7 @@ pub(super) fn run<W: Write>(
                     let due = sched.pending.iter().map(|io| io.due).min();
                     sched.clock = due.unwrap_or(sched.clock);
                 }
-                Idle::RefuseGrowths => {
-                    table.refuse_growths()?;
-                }
+                Idle::RefuseGrowths => table.refuse_growths()?,
                 Idle::Stalled => {
                     let waiting = waiting(table.slots());
                     return Err(NativeError::Stalled { waiting });
@@ -190,8 +188,8 @@ impl<W> Host for Sched<'_, W> {
     }
 
     fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion> {
-        let granted = self.table.pool.grow(at, plan)?;
-        self.complete(at, grown(granted))
+        let grant = self.table.pool.grow(at, plan)?;
+        self.complete(at, Completion::Grown(grant))
     }
 
     fn grown(&mut self, at: usize) -> Result<(), BadTransition> {

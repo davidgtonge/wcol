@@ -39,8 +39,10 @@ pub fn from_trino<'a>(
     tables: &[TableShape<'_>],
     made_up: &'a MadeUp,
 ) -> Result<(), PlanError> {
-    if groups_by_all(text) {
-        return Err(PlanError::Unsupported("GROUP BY ALL, there a column"));
+    if by_all(text) {
+        return Err(PlanError::Unsupported(
+            "GROUP BY ALL or ORDER BY ALL, there a column",
+        ));
     }
     let columns: Vec<(&str, Alike)> = (tables.iter())
         .flat_map(|table| {
@@ -54,19 +56,16 @@ pub fn from_trino<'a>(
     read(query, &columns, made_up).map_err(PlanError::Unsupported)
 }
 
-/// Whether `text`, which parses, has a `GROUP BY ALL`: in Trino a column `all`, or the opposite of
-/// `GROUP BY DISTINCT`, and here every column.
-fn groups_by_all(text: &str) -> bool {
+/// Whether `text`, which parses, has a `GROUP BY ALL` or `ORDER BY ALL`: in Trino a column `all`,
+/// or the opposite of `GROUP BY DISTINCT`, and here every column.
+fn by_all(text: &str) -> bool {
     let mut tokens = Lexer::new(text);
     let mut before = [TokKind::Eof; 2];
     while let Ok(token) = tokens.next() {
         if token.kind == TokKind::Eof {
             break;
         }
-        let quoted = text[token.start..].starts_with('"');
-        if before == [TokKind::KwGroup, TokKind::KwBy]
-            && !quoted
-            && token.lex.eq_ignore_ascii_case("all")
+        if matches!(before, [TokKind::KwGroup | TokKind::KwOrder, TokKind::KwBy]) && token.is("all")
         {
             return true;
         }
@@ -422,7 +421,9 @@ impl<'c, 'a> Names<'c, 'a> {
             ("concat", [_, _, ..]) => {
                 let mut joined = args.drain(..);
                 let first = joined.next().ok_or(DIFFERS)?;
-                joined.fold(first, |left, right| binary(BinOp::Concat, left, right))
+                joined.fold(first, |left, right| {
+                    Expr::binary(BinOp::Concat, left, right)
+                })
             }
             ("greatest" | "least", [_, _, ..]) => {
                 if args.iter().any(|arg| self.may_be(arg, Alike::Double)) {
@@ -437,13 +438,9 @@ impl<'c, 'a> Names<'c, 'a> {
             }
             ("mod", [left, right]) => {
                 self.check_binary(BinOp::Rem, left, right)?;
-                binary(BinOp::Rem, taken(left), taken(right))
+                Expr::binary(BinOp::Rem, taken(left), taken(right))
             }
-            ("approx_distinct", [value]) => Expr::Agg {
-                func: AggFn::ApproxDistinct,
-                distinct: false,
-                arg: Box::new(taken(value)),
-            },
+            ("approx_distinct", [value]) => Expr::aggregate(AggFn::ApproxDistinct, taken(value)),
             ("trim" | "ltrim" | "rtrim", [_, Expr::Str(_)]) => return Ok(None),
             ("trim" | "ltrim" | "rtrim", [_]) => {
                 args.push(Expr::Str(SPACES.into()));
@@ -451,7 +448,7 @@ impl<'c, 'a> Names<'c, 'a> {
             }
             ("regexp_like", [text, Expr::Str(pattern)]) => {
                 let finds = Pattern::read(pattern)?.finds;
-                call("regexp_matches", vec![taken(text), Expr::Str(finds.into())])
+                Expr::call("regexp_matches", [taken(text), Expr::Str(finds.into())])
             }
             ("regexp_replace", [text, Expr::Str(pattern)]) => {
                 let pattern = Pattern::read(pattern)?.each_match()?;
@@ -467,8 +464,8 @@ impl<'c, 'a> Names<'c, 'a> {
                 let pattern = Pattern::read(pattern)?.each_match()?;
                 let text = repeatable(text)?;
                 let longer = replace_all(text.clone(), pattern.text, r"\0#".into());
-                let length = |text| call("length", vec![text]);
-                binary(BinOp::Sub, length(longer), length(text))
+                let length = |text| Expr::call("length", [text]);
+                Expr::binary(BinOp::Sub, length(longer), length(text))
             }
             ("regexp_extract", [text, Expr::Str(pattern)]) => extract(text, pattern, 0)?,
             ("regexp_extract", [text, Expr::Str(pattern), Expr::Int(group)]) => {
@@ -484,13 +481,13 @@ impl<'c, 'a> Names<'c, 'a> {
                     true => taken(time),
                     false => {
                         let unit = Expr::Str("millisecond".into());
-                        call("date_trunc", vec![unit, taken(time)])
+                        Expr::call("date_trunc", [unit, taken(time)])
                     }
                 });
-                call("date_sub", vec![Expr::Str(unit.into()), from, to])
+                Expr::call("date_sub", [Expr::Str(unit.into()), from, to])
             }
-            ("date", [time]) => cast(taken(time), "date"),
-            ("to_unixtime", [time]) => call(EPOCH, vec![taken(time)]),
+            ("date", [time]) => Expr::cast(taken(time), "date"),
+            ("to_unixtime", [time]) => Expr::call(EPOCH, vec![taken(time)]),
             ("date_trunc", [Expr::Str(unit), time]) => {
                 let unit = field(unit).ok_or(DIFFERS)?;
                 if !self.may_be(time, Alike::Date) {
@@ -500,16 +497,16 @@ impl<'c, 'a> Names<'c, 'a> {
                     return Err("a DATE_TRUNC of what may be a DATE");
                 }
                 // There it is a DATE, and here a TIMESTAMP.
-                let trunc = call("date_trunc", vec![Expr::Str(unit.into()), taken(time)]);
-                cast(trunc, "date")
+                let trunc = Expr::call("date_trunc", [Expr::Str(unit.into()), taken(time)]);
+                Expr::cast(trunc, "date")
             }
             ("extract", [Expr::Str(name), time]) => {
                 let field = Expr::Str(field(name).ok_or(DIFFERS)?.into());
-                call("extract", vec![field, taken(time)])
+                Expr::call("extract", [field, taken(time)])
             }
             (name, [time]) => {
                 let field = Expr::Str(field(name).ok_or(DIFFERS)?.into());
-                call("extract", vec![field, taken(time)])
+                Expr::call("extract", [field, taken(time)])
             }
             _ => return Err(DIFFERS),
         }))
@@ -568,7 +565,7 @@ fn read_cast(expr: &mut Expr<'_>, to: &str) -> Check {
     match (to.to_ascii_lowercase().as_str(), &*expr) {
         // A tie goes away from zero there, and here to the even number. An integer stays itself.
         ("integer" | "int" | "bigint", _) => {
-            *expr = call("round", vec![taken(expr)]);
+            *expr = Expr::call("round", [taken(expr)]);
             Ok(())
         }
         ("varchar" | "date", _) => Ok(()),
@@ -589,12 +586,9 @@ fn unless_null<'a>(function: &'static str, args: Vec<Expr<'a>>) -> Result<Expr<'
     let known = |arg: &Expr<'_>| matches!(arg, Expr::Int(_) | Expr::Number(_) | Expr::Str(_));
     let mut tests: Vec<Expr<'a>> = Vec::new();
     for arg in args.iter().filter(|arg| !known(arg)) {
-        tests.push(Expr::IsNull {
-            left: Box::new(repeatable(arg)?),
-            negated: true,
-        });
+        tests.push(Expr::not_null(repeatable(arg)?));
     }
-    let found = call(function, args);
+    let found = Expr::call(function, args);
     let all = tests
         .into_iter()
         .reduce(|left, right| Expr::And(Box::new(left), Box::new(right)));
@@ -612,11 +606,11 @@ fn extract<'a>(text: &Expr<'a>, pattern: &str, group: i64) -> Result<Expr<'a>, &
     let pattern = Pattern::read(pattern)?;
     let (whole, group) = pattern.extract(group)?;
     let text = repeatable(text)?;
-    let found = call(
+    let found = Expr::call(
         "regexp_matches",
         vec![text.clone(), Expr::Str(pattern.text.into())],
     );
-    let part = call(
+    let part = Expr::call(
         "regexp_replace",
         vec![text, Expr::Str(whole.into()), Expr::Str(group.into())],
     );
@@ -628,8 +622,8 @@ fn extract<'a>(text: &Expr<'a>, pattern: &str, group: i64) -> Result<Expr<'a>, &
 
 fn replace_all(text: Expr<'_>, pattern: String, replacement: String) -> Expr<'_> {
     let written = [pattern, replacement, "g".into()].map(|text| Expr::Str(text.into()));
-    let args = std::iter::once(text).chain(written).collect();
-    call("regexp_replace", args)
+    let args: Vec<_> = std::iter::once(text).chain(written).collect();
+    Expr::call("regexp_replace", args)
 }
 
 /// A copy of `expr`, to stand beside it: one of a subquery would be another of the same number.
@@ -650,21 +644,6 @@ fn has_query(expr: &Expr<'_>) -> bool {
 
 fn taken<'a>(expr: &mut Expr<'a>) -> Expr<'a> {
     std::mem::replace(expr, Expr::Null)
-}
-
-fn call<'a>(name: &'static str, args: Vec<Expr<'a>>) -> Expr<'a> {
-    let name = Ident(name);
-    Expr::Call { name, args }
-}
-
-fn cast<'a>(expr: Expr<'a>, to: &'static str) -> Expr<'a> {
-    let (expr, to) = (Box::new(expr), Ident(to));
-    Expr::Cast { expr, to }
-}
-
-fn binary<'a>(op: BinOp, left: Expr<'a>, right: Expr<'a>) -> Expr<'a> {
-    let (left, right) = (Box::new(left), Box::new(right));
-    Expr::Binary { op, left, right }
 }
 
 fn starts_with_col(name: &str) -> bool {

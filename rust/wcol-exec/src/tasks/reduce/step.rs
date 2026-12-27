@@ -6,7 +6,7 @@ use wcol_aggregate::{input_lend, input_reclaim, Action, Event, OutputFrame};
 use wcol_data::error::WcolResult;
 use wcol_parquet::clock::{since, tick};
 
-use super::{failure, ReduceTask};
+use super::{failure, At, ReduceTask};
 use crate::transport::spill::GrowPlan;
 
 /// What the task needs of its host.
@@ -35,13 +35,14 @@ impl ReduceTask {
         &mut self,
         output: impl FnOnce(&mut OutputFrame) -> WcolResult<bool>,
     ) -> WcolResult<ReduceAction> {
-        if self.finished {
-            return Ok(ReduceAction::Finished);
-        }
-        if self.spill.waits() {
-            return Ok(ReduceAction::Host);
-        }
-        let event = std::mem::replace(&mut self.next, Event::Poll);
+        let (event, moved) = match self.at {
+            At::Finished => return Ok(ReduceAction::Finished),
+            At::Waiting(_) => return Ok(ReduceAction::Host),
+            At::Writing { .. } if self.spill.waits() => return Ok(ReduceAction::Host),
+            At::Writing { moved, .. } => (Event::Poll, moved),
+            At::Tell(event) => (event, 0),
+        };
+        self.at = At::Tell(Event::Poll);
         match wcol_aggregate::step(&mut self.reducer, event) {
             Action::NeedInput => return Ok(ReduceAction::Input),
             Action::Output { op, mut frame } => {
@@ -51,19 +52,18 @@ impl ReduceTask {
                 if !took? {
                     return Ok(ReduceAction::Output);
                 }
-                self.next = Event::Done(op);
+                self.at = At::Tell(Event::Done(op));
             }
             Action::Write { op, run, bytes } => {
-                self.waiting = Some(op);
-                self.moved += self.spill.write(run, &bytes[self.moved..])?;
-                if self.moved == bytes.len() {
-                    self.moved = 0;
-                    self.next = Event::Done(op);
-                }
+                let moved = moved + self.spill.write(run, &bytes[moved..])?;
+                self.at = match moved == bytes.len() {
+                    true => At::Tell(Event::Done(op)),
+                    false => At::Writing { op, moved },
+                };
             }
             Action::Seal { op, run } => {
-                self.waiting = Some(op);
                 self.spill.seal(run)?;
+                self.at = At::Waiting(op);
             }
             Action::Read {
                 op,
@@ -72,22 +72,22 @@ impl ReduceTask {
                 until,
                 buf,
             } => {
-                self.waiting = Some(op);
                 self.spill.read(run, offset, buf.len(), until)?;
+                self.at = At::Waiting(op);
             }
             Action::Grow {
                 op,
                 extra_bytes,
                 temporary_bytes,
             } => {
-                self.waiting = Some(op);
+                self.at = At::Waiting(op);
                 self.spill.grow(GrowPlan {
                     extra_bytes: extra_bytes as u64,
                     temporary_bytes: temporary_bytes as u64,
                     or_spill_rows: false,
                 });
             }
-            Action::Finished => self.finished = true,
+            Action::Finished => self.at = At::Finished,
             Action::Failed(e) => return Err(failure(e)),
         }
         Ok(ReduceAction::Progress)
@@ -115,12 +115,12 @@ impl ReduceTask {
     /// Input `port`'s stream has ended.
     #[inline]
     pub(crate) fn end(&mut self, port: usize) {
-        self.next = Event::InputEnded { stream: port };
+        self.at = At::Tell(Event::InputEnded { stream: port });
     }
 
     /// Input `port`'s producer never opened its stream: it sent this reducer nothing.
     #[inline]
     pub(crate) fn absent(&mut self, port: usize) {
-        self.next = Event::InputAbsent { stream: port };
+        self.at = At::Tell(Event::InputAbsent { stream: port });
     }
 }

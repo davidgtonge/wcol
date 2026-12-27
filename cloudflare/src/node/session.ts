@@ -1,6 +1,5 @@
-import { createNodeWasm } from "../wasm.ts";
-import type { WcolStreamWasm } from "../../../src/runtime/host/wasm-stream.ts";
-import { emptyHashIngress, type GraphDoLocationHint, type GraphTaskEnv, type GraphTaskNode, type HashIngressHolder, type TaskParams } from "./types.ts";
+import { createNodeWasm, objectWasm, type ObjectWasm } from "../wasm.ts";
+import { emptyHashIngress, type GraphDoLocationHint, type GraphTaskEnv, type GraphTaskNode, type HashIngressHolder, type ReducerNode } from "./types.ts";
 import { WcolError } from "../../../src/runtime/error-class.ts";
 
 const GRAPH_DO_LOCATION_HINTS = new Set<string>(["wnam", "enam", "sam", "weur", "eeur", "apac", "oc", "afr", "me"]);
@@ -17,28 +16,17 @@ export function doLocation(env: { WCOL_DO_LOCATION_HINT?: string }): { locationH
   return { locationHint: raw as GraphDoLocationHint };
 }
 
-/**
- * Highest aborted attempt per job this node has been told about. A node object is named by
- * one job attempt (`graphSlotObjectName`), so this holds that one job.
- */
-export type AbortedAttempts = Map<string, number>;
-
-export function noteAborted(aborted: AbortedAttempts, jobId: string, attempt: number): void {
-  aborted.set(jobId, Math.max(aborted.get(jobId) ?? 0, attempt));
-}
+/** One attempt of a job. */
+export type JobAttempt = { jobId: string; executionAttempt: number };
 
 /**
- * Whether work for `params` is already dead on this node: its attempt was aborted here, or
+ * Whether work for `params` is already dead on this node: its attempt was `aborted` here, or
  * a newer attempt of the same job holds the node. An RPC can arrive after the abort that
  * should have stopped it; it must fail at once, not hold the node or wait for a session.
  */
-export function attemptSuperseded(
-  aborted: AbortedAttempts,
-  execution: { jobId: string; executionAttempt: number } | null,
-  params: { jobId: string; executionAttempt: number },
-): boolean {
-  if ((aborted.get(params.jobId) ?? 0) >= params.executionAttempt) return true;
-  return execution !== null && execution.jobId === params.jobId && execution.executionAttempt > params.executionAttempt;
+export function attemptSuperseded(aborted: JobAttempt | null, execution: JobAttempt | null, params: JobAttempt): boolean {
+  if (aborted?.jobId === params.jobId && aborted.executionAttempt >= params.executionAttempt) return true;
+  return execution?.jobId === params.jobId && execution.executionAttempt > params.executionAttempt;
 }
 
 /** Error prefix for a node instance that resets itself because it is from an old deploy. */
@@ -96,7 +84,7 @@ export function reducerStub(
   attempt: number,
   slot: number,
   runtime: ReducerRuntime,
-): GraphTaskNode {
+): ReducerNode {
   switch (runtime) {
     case "node":
       return graphNodeStub(env, jobId, attempt, slot);
@@ -104,30 +92,13 @@ export function reducerStub(
       const containers = env.WCOL_REDUCER_CONTAINER;
       if (!containers) throw new WcolError("bug", "container reducers need the WCOL_REDUCER_CONTAINER binding");
       const id = containers.idFromName(graphSlotObjectName(jobId, attempt, slot));
-      return containers.get(id, doLocation(env)) as unknown as GraphTaskNode;
+      return containers.get(id, doLocation(env)) as unknown as ReducerNode;
     }
   }
 }
 
-export type NodeSessionLease = {
-  wasmBuild: string | null;
-  jobId: string | null;
-  executionAttempt: number | null;
-  /** This object's Wasm instance; dropped between attempts and after each task. */
-  wasm: Promise<WcolStreamWasm> | null;
-};
-
-/** One node object's Wasm: loaded once per session, shared by that object's tasks only. */
-export type NodeWasm = { load(): Promise<WcolStreamWasm>; reset(): void };
-
-export function nodeWasm(lease: NodeSessionLease): NodeWasm {
-  return {
-    load: () => (lease.wasm ??= createNodeWasm()),
-    reset: () => {
-      lease.wasm = null;
-    },
-  };
-}
+/** A task's Wasm, as the task sees it: the node drops it. */
+export type NodeWasm = Pick<ObjectWasm, "load">;
 
 /**
  * Abort a hash attempt only after this long with no progress.
@@ -140,7 +111,7 @@ export const NODE_HASH_LEASE_MS = 10 * 60 * 1000;
  * (`runJob`). They run one after another on the same nodes, each node taking at most one task
  * of each.
  */
-export type AttemptGraph = { jobId: string; executionAttempt: number; step: number | undefined };
+export type AttemptGraph = JobAttempt & { step: number | undefined };
 
 /** One in-flight execution on a node. A second claim is rejected until this one releases. */
 export type NodeExecution = AttemptGraph & {
@@ -156,6 +127,11 @@ export type HeldNode = {
   readonly abort: AbortController;
   /** The execution's hash session, if it is a reducer's: the edges it takes, and its latch. */
   readonly ingress: HashIngressHolder;
+  /**
+   * The execution's own Wasm, made if its task loads it and dropped when the node releases it. A
+   * resident session keeps the instance it was loaded into (`ResidentGraph`).
+   */
+  readonly wasm: ObjectWasm;
   /** The execution that held the node before this one, if any. */
   readonly before: SessionEnd | null;
 };
@@ -182,7 +158,7 @@ export function lastEndOf(hold: NodeHold): SessionEnd | null {
 export function claimNode(
   hold: NodeHold,
   nextId: number,
-  params: { jobId: string; executionAttempt: number; step?: number },
+  params: JobAttempt & { step?: number },
   now = Date.now(),
 ): HeldNode {
   if (hold.kind === "held") {
@@ -193,6 +169,7 @@ export function claimNode(
     execution: { id: nextId, jobId: params.jobId, executionAttempt: params.executionAttempt, step: params.step, expiresAt: now + NODE_HASH_LEASE_MS },
     abort: new AbortController(),
     ingress: emptyHashIngress(),
+    wasm: objectWasm(createNodeWasm),
     before: lastEndOf(hold),
   };
 }
@@ -205,7 +182,7 @@ export function claimNode(
 export function releaseNode(
   hold: NodeHold,
   executionId: number,
-  reason: string,
+  reason: EndReason,
   now = Date.now(),
 ): { hold: NodeHold; released: HeldNode | null } {
   if (hold.kind !== "held" || hold.execution.id !== executionId) return { hold, released: null };
@@ -217,58 +194,38 @@ export function touchNodeLease(execution: NodeExecution, now = Date.now()): void
   execution.expiresAt = now + NODE_HASH_LEASE_MS;
 }
 
-export function nodeLeaseExpired(execution: NodeExecution, now = Date.now()): boolean {
-  return now >= execution.expiresAt;
+/**
+ * When the node's alarm is due, epoch ms: as the lease of the execution that holds it runs out,
+ * else as its resident session does. Null where neither is there: nothing is left to end.
+ */
+export function alarmDue(hold: NodeHold, resident: { readonly expiresAt: number } | null): number | null {
+  return (hold.kind === "held" ? hold.execution : resident)?.expiresAt ?? null;
 }
+
+/** Why an execution let go of its node. After `stream settled` alone, its task's reader has its result or failure. */
+export type EndReason =
+  | "stream settled"
+  | "runTask failed"
+  | "prepareTask failed"
+  | "resident graph load finished"
+  | "resident K-means normalized"
+  | "resident K-means round finished"
+  | "parquet shard finished"
+  | "concat finished"
+  | "abortAttempt"
+  | "lease expired"
+  | "storage purged";
 
 export type SessionEnd = AttemptGraph & {
   id: number;
-  reason: string;
+  reason: EndReason;
   at: number;
 };
 
-export function sameNodeAttempt(
-  execution: { jobId: string; executionAttempt: number },
-  params: { jobId: string; executionAttempt: number },
-): boolean {
+export function sameNodeAttempt(execution: JobAttempt, params: JobAttempt): boolean {
   return execution.jobId === params.jobId && execution.executionAttempt === params.executionAttempt;
 }
 
 export function sameAttemptGraph(execution: AttemptGraph, params: AttemptGraph): boolean {
   return sameNodeAttempt(execution, params) && execution.step === params.step;
-}
-
-export function emptyNodeSessionLease(): NodeSessionLease {
-  return { wasmBuild: null, jobId: null, executionAttempt: null, wasm: null };
-}
-
-/**
- * Drop stale Wasm after a Worker deploy and between job attempts on this DO.
- * Call synchronously at the start of a task before streaming work.
- */
-export function prepareNodeSession(
-  lease: NodeSessionLease,
-  env: GraphTaskEnv,
-  params: Pick<TaskParams, "jobId" | "executionAttempt">,
-): void {
-  const expectedBuild = env.WCOL_NODE_WASM_BUILD?.trim() || null;
-  if (expectedBuild && lease.wasmBuild !== expectedBuild) {
-    lease.wasm = null;
-    lease.wasmBuild = expectedBuild;
-    lease.jobId = null;
-    lease.executionAttempt = null;
-  }
-  const jobChanged = lease.jobId !== params.jobId || lease.executionAttempt !== params.executionAttempt;
-  if (jobChanged) {
-    lease.wasm = null;
-    lease.jobId = params.jobId;
-    lease.executionAttempt = params.executionAttempt;
-  }
-}
-
-/** Drop Wasm so a node isolate can hibernate after a task. */
-export function releaseNodeSession(lease: NodeSessionLease): void {
-  lease.wasm = null;
-  lease.jobId = null;
-  lease.executionAttempt = null;
 }

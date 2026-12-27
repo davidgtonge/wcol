@@ -15,9 +15,8 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { inProcessCluster, installWorkerWasm, jobBucket, nativeContainers, parquetOf, reducerBin } from "./helpers/in-process-cluster.ts";
-import { WcolCoordinator } from "../cloudflare/src/coordinator/coordinator.ts";
-import { jobKey } from "../cloudflare/src/coordinator/record.ts";
+import { inProcessCluster, installWorkerWasm, jobBucket, mortalCoordinator, nativeContainers, parquetOf, reducerBin } from "./helpers/in-process-cluster.ts";
+import type { WcolCoordinator } from "../cloudflare/src/coordinator/coordinator.ts";
 import { httpStatusOf } from "../src/runtime/error-class.ts";
 
 installWorkerWasm();
@@ -208,31 +207,6 @@ function cluster(lake: ReturnType<typeof jobBucket>, uri: string, containers?: R
   const catalogs = JSON.stringify({ main: { uri, warehouse: "w", buckets: { warehouse: "lake" } } });
   const env = { WCOL_ICEBERG_CATALOGS: catalogs, WCOL_ICEBERG_TOKEN_MAIN: TOKEN, R2_LAKE: lake };
   return { output, jobs: inProcessCluster(output, { containers, Coordinator, env: env as unknown as Record<string, string> }) };
-}
-
-/**
- * A coordinator whose object can die: while `gone`, it records nothing of its job. `record` and
- * `expire` read the job's stored record and end its lease, as time would.
- */
-function mortalCoordinator(jobId: string) {
-  const life = { gone: false };
-  let stored: DurableObjectStorage | undefined;
-  const storage = (): DurableObjectStorage => {
-    if (!stored) throw new Error("the coordinator has not started");
-    return stored;
-  };
-  class Mortal extends WcolCoordinator {
-    constructor(state: DurableObjectState, env: never) {
-      const transaction = state.storage.transaction.bind(state.storage);
-      state.storage.transaction = ((run: Parameters<typeof transaction>[0]) =>
-        life.gone ? Promise.reject(new Error("this object is gone")) : transaction(run)) as typeof transaction;
-      stored = state.storage;
-      super(state, env);
-    }
-  }
-  const record = async (): Promise<Json> => ((await storage().get(jobKey(jobId))) as Json | undefined) ?? {};
-  const expire = async () => storage().put(jobKey(jobId), { ...(await record()), leaseUntil: 0 });
-  return { life, Mortal, record, expire };
 }
 
 const target = (table: string) => ({ catalog: "main", namespace: "db", table });

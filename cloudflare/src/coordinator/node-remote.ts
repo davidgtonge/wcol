@@ -5,8 +5,9 @@
  * prepared with `prepareTask`, its output streamed back, or uploaded as Parquet.
  */
 import { createLimiter } from "../../../src/runtime/concurrency.ts";
-import { COORDINATOR_SLOT, type TaskKind } from "../../../src/runtime/execution-graph.ts";
+import type { TaskKind } from "../../../src/runtime/execution-graph.ts";
 import type { GraphPlan } from "../../../src/runtime/coordinator/job-replay.ts";
+import type { JobPlan } from "../../../src/runtime/coordinator/plan-dispatch.ts";
 import {
   type GraphRemote,
   type PreparedTask,
@@ -29,6 +30,7 @@ import type { Prepared } from "./plan.ts";
 import type { GraphJobContext } from "./context.ts";
 import { taskSources, type GraphJobRecord } from "./record.ts";
 import { heartbeatMs } from "./renewal.ts";
+import { knownNodes } from "./slots.ts";
 
 type NodeRemoteContext = {
   ctx: GraphJobContext;
@@ -56,23 +58,23 @@ const ABORT_CONCURRENCY = 16;
 const ABORT_TIMEOUT_MS = 5_000;
 
 /**
- * Abort every task object of a superseded attempt, so its scans, reducers and containers stop
- * before the next attempt starts beside them. Attempt objects are named by attempt, so this
- * frees resources rather than fencing results (the attempt fence does that): an abort that
- * fails or times out is logged and the next attempt goes ahead.
+ * Abort every task object that `attempt` of `job` may have opened (`knownNodes`), so its scans,
+ * reducers, residents and containers stop before the next attempt starts beside them. A slot's
+ * reducer may be a container rather than the node: both are told. Attempt objects are named by
+ * attempt, so this frees resources rather than fencing results (the attempt fence does that): an
+ * abort that fails or times out is logged and the next attempt goes ahead.
  */
-export async function abortAttempt(env: GraphTaskEnv, job: GraphJobRecord, graph: GraphPlan, attempt: number, reason: string): Promise<void> {
+export async function abortAttempt(env: GraphTaskEnv, job: GraphJobRecord, plan: JobPlan, attempt: number, reason: string): Promise<void> {
   const limit = createLimiter(ABORT_CONCURRENCY);
-  const tasks = graph.tasks.filter((task) => task.slot !== COORDINATOR_SLOT);
+  const runtimes: readonly ReducerRuntime[] = job.reducerRuntime === "container" ? ["node", "container"] : ["node"];
+  const objects = Array.from({ length: knownNodes(job, plan) }, (_, slot) => runtimes.map((runtime) => reducerStub(env, job.jobId, attempt, slot, runtime))).flat();
   const outcomes = await Promise.all(
-    tasks.map((task) =>
-      limit(() =>
-        raceTimeout(taskStub(env, job, attempt, task).abortAttempt({ jobId: job.jobId, executionAttempt: attempt, error: reason }), ABORT_TIMEOUT_MS),
-      ),
+    objects.map((object) =>
+      limit(() => raceTimeout(object.abortAttempt({ jobId: job.jobId, executionAttempt: attempt, error: reason }), ABORT_TIMEOUT_MS)),
     ),
   );
   const missed = outcomes.filter((outcome) => outcome.kind !== "ok").length;
-  if (missed > 0) console.warn(JSON.stringify({ event: "abort_attempt_incomplete", jobId: job.jobId, attempt, missed, tasks: tasks.length }));
+  if (missed > 0) console.warn(JSON.stringify({ event: "abort_attempt_incomplete", jobId: job.jobId, attempt, missed, objects: objects.length }));
 }
 
 type RpcTarget = { taskId: number; slot: number };
@@ -127,7 +129,6 @@ function firstRpcRecorder(ctx: GraphJobContext, jobId: string, attempt: number):
   let firstRpcRecorded = false;
   let firstOverloadRecorded = false;
   return async (info) => {
-    if (!ctx.env.OUTPUT) return;
     const overload = saysOverloaded(info.message);
     if (firstRpcRecorded && (firstOverloadRecorded || !overload)) return;
     const body = JSON.stringify({ ...info, failed: Date.now() });

@@ -404,9 +404,10 @@ fn a_scan_that_fails_ends_the_ones_that_wait() {
     std::fs::remove_file(damaged).unwrap();
 }
 
-/// A read that fails, of a file cut short once it was open, names the file too.
+/// A file cut short once it was open is named, of the two, and said to have changed: that is why
+/// the read of it failed.
 #[test]
-fn a_read_that_fails_names_its_file() {
+fn a_file_cut_short_as_it_is_read_is_named() {
     let name = format!("wcol-cut-{}.parquet", std::process::id());
     let cut = std::env::temp_dir().join(name);
     std::fs::copy(root().join(HITS), &cut).unwrap();
@@ -421,8 +422,9 @@ fn a_read_that_fails_names_its_file() {
         .unwrap();
     for executor in [Executor::Single(Order::Tiers), Threads::new(4).into()] {
         let error = query.json(0, executor).map(|ran| ran.json).unwrap_err();
-        let named = format!("{}: task ", cut.display());
-        assert!(error.as_str().starts_with(&named), "{error}");
+        assert_eq!(error.class(), ErrorClass::Retryable);
+        let changed = format!("{}: it changed while a query read it", cut.display());
+        assert_eq!(error.as_str(), changed);
     }
     std::fs::remove_file(cut).unwrap();
 }

@@ -178,13 +178,19 @@ fn cast_statistics(
         }
         CastTo::Int64 | CastTo::TryInt64 => (distinct, range),
         CastTo::Float | CastTo::TryFloat => (distinct, None),
-        CastTo::Date(unit) => {
-            let day = |value: i64| value.div_euclid(Ticks::Of(unit).per_day());
-            let range = range.map(|(min, max)| (day(min), day(max)));
-            let days = range.and_then(|(min, max)| u64::try_from(max - min + 1).ok());
-            (min_known(distinct, days), range)
-        }
     }
+}
+
+/// The distinct bound and range of the day each of a column's times, counting `unit`, is in.
+fn day_statistics(
+    unit: TimeUnit,
+    distinct: Option<u64>,
+    range: Option<IntRange>,
+) -> (Option<u64>, Option<IntRange>) {
+    let day = |value: i64| value.div_euclid(Ticks::Of(unit).per_day());
+    let range = range.map(|(min, max)| (day(min), day(max)));
+    let days = range.and_then(|(min, max)| u64::try_from(max - min + 1).ok());
+    (min_known(distinct, days), range)
 }
 
 /// The distinct bound and range of the minute each of a column's seconds is in.
@@ -313,6 +319,7 @@ impl ParquetMetadataCatalog {
                 (distinct.and_then(|(l, r)| l.checked_mul(r)), range)
             }
             ColumnExpr::Cast { column: id, to } => cast_statistics(to, distinct(id), range(id)),
+            ColumnExpr::Day { column: id, unit } => day_statistics(unit, distinct(id), range(id)),
             ColumnExpr::Math { column: id, .. } | ColumnExpr::Round { column: id, .. } => {
                 (distinct(id), None)
             }

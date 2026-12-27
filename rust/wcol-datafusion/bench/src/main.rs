@@ -25,6 +25,9 @@ const LIMITS: Limits = Limits {
     memory: 8 << 30,
 };
 
+/// Milliseconds under which a query's time swings by much of itself from run to run.
+const SHORT: f64 = 20.0;
+
 type Failed = Box<dyn Error + Send + Sync>;
 
 /// Milliseconds of one run, or the medians of several.
@@ -117,17 +120,20 @@ fn over_wcol(file: &str) -> Result<SessionContext, Failed> {
     Ok(context)
 }
 
-/// Of `runs` runs in each context, after one not counted. The contexts take turns, each going first
+/// Of `runs` runs in each context, after one not counted, and of ten times as many where that one
+/// took less than [`SHORT`]. The contexts take turns, each going first
 /// as often, so that a busy moment of the machine is not one context's alone.
 async fn medians<const N: usize>(
     contexts: &[SessionContext; N],
     sql: &str,
     runs: usize,
 ) -> Result<[Took; N], Failed> {
-    let mut rows = [0; N];
+    let (mut rows, mut first) = ([0; N], 0f64);
     for (context, rows) in contexts.iter().zip(&mut rows) {
-        *rows = run(context, sql).await?.1;
+        let (took, found) = run(context, sql).await?;
+        (*rows, first) = (found, first.max(took.wall));
     }
+    let runs = if first < SHORT { 10 * runs } else { runs };
     if rows.iter().any(|one| *one != rows[0]) {
         return Err(format!("the answers have {rows:?} rows").into());
     }

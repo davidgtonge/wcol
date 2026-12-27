@@ -117,8 +117,12 @@ duckdb < hits.sql
 RUSTFLAGS="-C target-cpu=native" cargo run --release -- hits_10m.parquet ../../../clickbench/wcol/queries.sql
 ```
 
-- **A time is the median** of 5 runs, planning included, that the three take in turns. A number after
-  the files is another count of runs, and a list such as `0,10,11` after that is of some queries.
+- **A time is the median** of 5 runs, planning included, that the three take in turns, and of 50 for
+  a query under 20 ms. A number after the files is another count than 5, and a list such as
+  `0,10,11` after that is of some queries.
+- **WCOL has 8 GiB of memory** at most, and DataFusion no limit.
+- **Each keeps the file's metadata** from one query to the next: WCOL in its `Tables`, DataFusion in
+  its cache.
 - **"Times faster" is against the better of DataFusion's two,** query by query. Below 1, DataFusion
   alone is faster.
 - **CPU time is beside it,** as a query may be faster only for keeping more threads busy.

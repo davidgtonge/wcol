@@ -359,19 +359,24 @@ fn split_by_hash(
     partitions: usize,
     batch: &OwnedWcolBatch,
 ) -> WcolResult<Vec<OwnedWcolBatch>> {
-    let mut staging = vec![Vec::new(); partitions];
     let mask = batch.effective_selection_mask();
-    let rows: Vec<u32> = (0..batch.row_count())
-        .filter(|&row| mask.is_selected(row))
-        .map(|row| row as u32)
-        .collect();
+    // Each list has room for just its rows, as the floor counts them (`split_bytes`).
+    let mut rows: Vec<u32> = Vec::with_capacity(batch.row_count());
+    rows.extend((0..batch.row_count() as u32).filter(|&row| mask.is_selected(row as usize)));
     if rows.is_empty() {
-        return split_rows(batch, staging);
+        return split_rows(batch, vec![Vec::new(); partitions]);
     }
     let mut columns = Vec::new();
     let view = batch.view_with(&mut columns);
-    for (&row, &hash) in rows.iter().zip(hashes.hash(&view, &rows)?) {
-        staging[route(hash, partitions as u32) as usize].push(row as usize);
+    let hashes = hashes.hash(&view, &rows)?;
+    let part = |hash: u64| route(hash, partitions as u32) as usize;
+    let mut sizes = vec![0; partitions];
+    for &hash in hashes {
+        sizes[part(hash)] += 1;
+    }
+    let mut staging: Vec<Vec<usize>> = sizes.into_iter().map(Vec::with_capacity).collect();
+    for (&row, &hash) in rows.iter().zip(hashes) {
+        staging[part(hash)].push(row as usize);
     }
     split_rows(batch, staging)
 }

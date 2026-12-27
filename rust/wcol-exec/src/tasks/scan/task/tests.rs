@@ -21,7 +21,7 @@ use wcol_data::error::ErrorClass;
 use wcol_data::mask::words_for;
 use wcol_data::SelectionMask;
 use wcol_data::{IntValues, WcolBatch, WcolColumn};
-use wcol_predicate::{CmpOp, Literal, Predicate};
+use wcol_predicate::{CmpOp, DictScratch, Filter, Literal, Predicate};
 
 fn program(filter: Vec<Predicate>, output: ScanOutput) -> ScanProgram {
     let source = ScanSource {
@@ -281,16 +281,17 @@ fn a_scans_floor_holds_its_residual_filter() {
     let none = residual_floor(Vec::new(), Vec::new());
     let floor = |filter: Vec<Predicate>| residual_floor(filter, Vec::new()) - none;
     assert_eq!(floor(vec![gt_zero()]), fused_bytes(&[gt_zero()]));
-    let (entries, mask) = (DICTIONARY_BYTES / 4, words_for(512) * size_of::<u32>());
-    let residual = entries + mask + wcol_predicate::in_bytes(&values);
+    let (test, filter) = (DICTIONARY_BYTES / 4 + TEST_BYTES, filter_bytes());
+    let residual = test + filter + wcol_predicate::in_bytes(&values);
     let one = [listed.clone()];
     assert_eq!(floor(one.to_vec()), residual + predicates_bytes(&one));
     let two = [listed.clone(), listed.clone()];
-    let held = 2 * residual - mask + predicates_bytes(&two);
+    let held = 2 * residual - filter + predicates_bytes(&two);
     assert_eq!(floor(two.to_vec()), held);
-    // An OR's branches are filters of their own, each with its mask.
+    // An OR's branches are filters of their own, each with its mask, in a list of them.
     let or = [Predicate::Or(vec![vec![gt_zero()], vec![listed]])];
-    let held = mask + (entries + mask) + residual + predicates_bytes(&or);
+    let own = filter + TEST_BYTES + size_of::<Vec<BatchFilter>>();
+    let held = own + (test + filter) + residual + predicates_bytes(&or);
     assert_eq!(floor(or.to_vec()), held);
 }
 
@@ -332,8 +333,16 @@ fn a_scans_floor_holds_a_mask_for_each_of_its_filters() {
     let late = residual_floor(vec![listed.clone(), computed], vec![five.clone()])
         - residual_floor(vec![listed], vec![five]);
     // The late predicate's copy holds no more than itself, as it compares with a number.
-    let (entries, mask) = (DICTIONARY_BYTES / 4, words_for(512) * size_of::<u32>());
-    assert_eq!(late, entries + mask + size_of::<Predicate>());
+    let test = DICTIONARY_BYTES / 4 + TEST_BYTES;
+    assert_eq!(late, test + filter_bytes() + size_of::<Predicate>());
+}
+
+/// What a batch filter holds of each predicate besides its dictionary's entries and its list.
+const TEST_BYTES: usize = size_of::<Filter>() + size_of::<DictScratch>();
+
+/// A batch filter of no predicates, with the mask of the fixture's batches.
+fn filter_bytes() -> usize {
+    size_of::<BatchFilter>() + words_for(512) * size_of::<u32>()
 }
 
 /// The scanner's dictionary room in [`program`].

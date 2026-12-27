@@ -71,24 +71,29 @@ impl BatchFilter {
         )
     }
 
-    /// What a filter of `predicates` holds over batches of `batch_rows` rows: its mask, room
-    /// for a batch's words; a byte for each of `entries` entries of the dictionary each
-    /// predicate last tested; each regular expression's [`REGEX_BYTES`]; each IN's compiled
-    /// list ([`wcol_predicate::in_bytes`]); and each OR's branches' own.
+    /// What a filter of `predicates` holds over batches of `batch_rows` rows: itself, and each
+    /// predicate compiled; its mask, room for a batch's words; a byte for each of `entries`
+    /// entries of the dictionary each predicate last tested; each regular expression's
+    /// [`REGEX_BYTES`]; each IN's compiled list ([`wcol_predicate::in_bytes`]); and each OR's
+    /// branches' own.
     pub(crate) fn bytes_for(predicates: &[Predicate], batch_rows: usize, entries: usize) -> usize {
-        let mask = words_for(batch_rows) * size_of::<u32>();
-        predicates.iter().fold(mask, |bytes, predicate| {
+        let own = size_of::<Self>() + words_for(batch_rows) * size_of::<u32>();
+        predicates.iter().fold(own, |bytes, predicate| {
             let held = match predicate {
                 Predicate::Or(branches) => (branches.iter())
                     .map(|branch| Self::bytes_for(branch, batch_rows, entries))
-                    .fold(0, usize::saturating_add),
-                Predicate::Regex { .. } => entries.saturating_add(REGEX_BYTES),
+                    .fold(size_of::<Vec<Self>>(), usize::saturating_add),
+                Predicate::Regex { .. } => {
+                    entries.saturating_add(REGEX_BYTES + size_of::<Matching>())
+                }
                 Predicate::In { values, .. } => {
                     entries.saturating_add(wcol_predicate::in_bytes(values))
                 }
                 _ => entries,
             };
-            bytes.saturating_add(held)
+            bytes
+                .saturating_add(held)
+                .saturating_add(size_of::<Filter>() + size_of::<DictScratch>())
         })
     }
 

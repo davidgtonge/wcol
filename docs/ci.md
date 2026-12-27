@@ -28,7 +28,10 @@ builds the Wasm and runs the TypeScript tests. A push to main runs both.
 ## `rust`
 
 Lint and the Rust tests, with the optional `kmeans` and `iceberg` features on, and
-`wcol-arrow`'s again ([arrow.md](arrow.md)) with its test of memory. Then the native
+`wcol-arrow`'s again ([arrow.md](arrow.md)) with its test of memory. Four of `wcol`'s test
+programs run with `alloc-track-native`, where a task that holds more than its floor and grants
+fails its query: `row_memory`, `job_plan` and `quantiles`, and the feature matrix, which runs so
+alone, as it takes the longest. Then the native
 default without any (`npm run test:rust:default`: clippy over `wcol-exec`, `wcol-plan` and `wcol`,
 and `wcol-plan`'s unit tests, that `CREATE MODEL` and an Iceberg table are refused, and clippy over
 `wcol` as a program embeds it, with no feature at all).

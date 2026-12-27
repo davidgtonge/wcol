@@ -16,10 +16,12 @@ pub fn compile<'a>(
     predicates: impl IntoIterator<Item = &'a Predicate>,
     columns: &[ColumnMeta],
 ) -> Option<Vec<Filter>> {
-    let mut filters: Vec<Filter> = predicates
-        .into_iter()
-        .map(|predicate| compile_one(predicate, columns))
-        .collect::<Option<_>>()?;
+    let predicates = predicates.into_iter();
+    // Exact, as a floor counts them.
+    let mut filters: Vec<Filter> = Vec::with_capacity(predicates.size_hint().1.unwrap_or(0));
+    for predicate in predicates {
+        filters.push(compile_one(predicate, columns)?);
+    }
     merge_int_predicates(&mut filters);
     filters.sort_by_key(predicate_rank);
     Some(filters)

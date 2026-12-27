@@ -1,22 +1,25 @@
-//! The units a claiming scan asks its coordinator for: a Parquet scan's row groups, or a CSV
-//! scan's splits.
+//! What a scan reads next: a Parquet scan's row groups, a CSV scan's splits or the parts of a
+//! table in memory, all of them, or those of the units it claims of its coordinator.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use wcol_data::error::WcolResult;
 
 use super::source::Next;
 use crate::program::types::{ticket_after, ClaimUnit, CLAIM_SOURCE, CLAIM_TICKETS, NO_UNIT};
 
-/// The units a claiming scan may be given.
+/// The members a scan reads (its row groups, splits or parts), each by its place in the plan, and
+/// the units of them it may be given.
 pub(super) struct Claims {
-    /// Each unit's row groups, by footer index.
+    /// Members at hand and not yet read: all, or those of units claimed.
+    pub(super) ready: VecDeque<usize>,
+    /// The members of each unit not yet given.
     units: HashMap<u32, Vec<usize>>,
     pub(super) more: More,
     next_ticket: u32,
 }
 
-/// What may come besides the row groups at hand.
+/// What may come besides the members at hand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum More {
     /// The scan claims nothing, or the coordinator said no unit is left.
@@ -26,40 +29,25 @@ pub(super) enum More {
     Claiming(u32),
 }
 
-pub(super) fn more(claims: Option<&Claims>) -> More {
-    claims.map_or(More::Nothing, |claims| claims.more)
-}
-
 impl Claims {
-    /// `units` by the place in `members` of each row group or split they name.
-    pub(super) fn new(units: &[ClaimUnit], members: &[u32]) -> WcolResult<Self> {
-        let index: HashMap<u32, usize> = members
-            .iter()
-            .enumerate()
-            .map(|(at, &member)| (member, at))
-            .collect();
-        let units = units
-            .iter()
-            .map(|unit| {
-                let groups = unit
-                    .row_groups
-                    .iter()
-                    .map(|group| {
-                        index.get(group).copied().ok_or_else(|| {
-                            format!(
-                                "claim unit {} names row group {group} this scan has no plan for",
-                                unit.id
-                            )
-                            .into()
-                        })
-                    })
-                    .collect::<WcolResult<Vec<_>>>()?;
-                Ok((unit.id, groups))
-            })
-            .collect::<WcolResult<_>>()?;
+    /// All of `members`, or, of a scan that claims, `units` by the place in `members` of each
+    /// one they name.
+    pub(super) fn open(
+        units: &[ClaimUnit],
+        members: impl ExactSizeIterator<Item = u32>,
+    ) -> WcolResult<Self> {
+        let (ready, units, more) = match units {
+            [] => ((0..members.len()).collect(), HashMap::new(), More::Nothing),
+            units => (
+                VecDeque::new(),
+                members_of(units, &members.zip(0..).collect())?,
+                More::Claimable,
+            ),
+        };
         Ok(Self {
+            ready,
             units,
-            more: More::Claimable,
+            more,
             next_ticket: CLAIM_TICKETS.start,
         })
     }
@@ -77,9 +65,9 @@ impl Claims {
         }
     }
 
-    /// The host's answer to claim `ticket`: a unit's row groups, by footer index, or none when
-    /// no unit is left.
-    pub(super) fn answer(&mut self, ticket: u32, bytes: &[u8]) -> WcolResult<Vec<usize>> {
+    /// The host's answer to claim `ticket`: the id of a unit, whose members are at hand from now
+    /// on, or [`NO_UNIT`] when none is left, in 4 bytes.
+    pub(super) fn answer(&mut self, ticket: u32, bytes: &[u8]) -> WcolResult<()> {
         if self.more != More::Claiming(ticket) {
             return Err(format!("unknown claim ticket {ticket}").into());
         }
@@ -92,12 +80,32 @@ impl Claims {
         if id == NO_UNIT {
             self.more = More::Nothing;
             self.units.clear();
-            return Ok(Vec::new());
+            return Ok(());
         }
-        self.units.remove(&id).ok_or_else(|| {
-            format!("unit {id} is not in this scan's plan, or was given twice").into()
-        })
+        let unit = self
+            .units
+            .remove(&id)
+            .ok_or_else(|| format!("unit {id} is not in this scan's plan, or was given twice"))?;
+        self.ready.extend(unit);
+        Ok(())
     }
+}
+
+/// The members of each of `units`, by the place `places` has of each one they name.
+fn members_of(
+    units: &[ClaimUnit],
+    places: &HashMap<u32, usize>,
+) -> WcolResult<HashMap<u32, Vec<usize>>> {
+    let place = |unit: u32, member: &u32| {
+        places.get(member).copied().ok_or_else(|| {
+            format!("claim unit {unit} names row group {member} this scan has no plan for")
+        })
+    };
+    let units = units.iter().map(|unit| {
+        let members = unit.row_groups.iter().map(|member| place(unit.id, member));
+        Ok((unit.id, members.collect::<Result<_, String>>()?))
+    });
+    units.collect()
 }
 
 #[cfg(test)]

@@ -9,7 +9,8 @@ fn answered(claims: &mut Claims, id: u32) -> Vec<usize> {
     // Another ticket's answer is refused, and the claim still waits.
     assert!(claims.answer(ticket + 1, &id.to_le_bytes()).is_err());
     assert_eq!(claims.more, More::Claiming(ticket));
-    claims.answer(ticket, &id.to_le_bytes()).unwrap()
+    claims.answer(ticket, &id.to_le_bytes()).unwrap();
+    claims.ready.drain(..).collect()
 }
 
 #[test]
@@ -18,7 +19,7 @@ fn a_claim_is_answered_once_and_none_follows_the_last() {
         id,
         row_groups: vec![id],
     };
-    let mut claims = Claims::new(&[unit(3), unit(7)], &[3, 7]).unwrap();
+    let mut claims = Claims::open(&[unit(3), unit(7)], [3, 7].into_iter()).unwrap();
     assert_eq!(answered(&mut claims, 7), [1]);
     assert_eq!(claims.more, More::Claimable);
     assert!(claims
@@ -40,10 +41,22 @@ fn a_claiming_scan_knows_its_units_by_footer_index() {
             row_groups: vec![3],
         },
     ];
-    let claims = Claims::new(&units, &[3, 7, 9]).unwrap();
+    let claims = Claims::open(&units, [3, 7, 9].into_iter()).unwrap();
     assert_eq!(claims.units, HashMap::from([(3, vec![0]), (7, vec![1, 2])]));
-    assert_eq!(more(Some(&claims)), More::Claimable);
-    assert_eq!(more(None), More::Nothing);
-    let unplanned = Claims::new(&units, &[3, 7]).err().unwrap();
+    assert_eq!((claims.more, claims.ready.len()), (More::Claimable, 0));
+    let unplanned = Claims::open(&units, [3, 7].into_iter()).err().unwrap();
     assert!(unplanned.as_str().contains("row group 9"), "{unplanned}");
+}
+
+#[test]
+fn a_scan_of_no_units_has_every_member_at_hand_and_takes_no_answer() {
+    let mut claims = Claims::open(&[], [3, 7].into_iter()).unwrap();
+    assert_eq!(
+        (claims.more, &claims.ready),
+        (More::Nothing, &[0, 1].into())
+    );
+    assert!(claims
+        .answer(CLAIM_TICKETS.start, &3u32.to_le_bytes())
+        .is_err());
+    assert_eq!(claims.ready, [0, 1]);
 }

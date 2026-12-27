@@ -7,7 +7,8 @@
 //! producer for. So each end passes its act to a method here, which keeps the order.
 //!
 //! Each end writes one thing and reads the other, and a processor may do its read first. The
-//! fence between the two, at both ends, rules that out: the queue's own atomics do not.
+//! fence between the two, at both ends, rules that out: the queue's own atomics do not. Without
+//! it at either end, both reads may miss: the producer parks, and nobody wakes it.
 
 use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::Arc;
@@ -35,6 +36,8 @@ impl Waiting {
     /// is told so once for each time the producer waits.
     pub fn given<E>(&self, give: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
         give()?;
+        // No test shows this one gone: an M4 does not do the swap below before the write above,
+        // and nothing but this fence says that a processor may not.
         fence(Ordering::SeqCst);
         Ok(self.0.swap(false, Ordering::SeqCst))
     }
@@ -44,6 +47,7 @@ impl Waiting {
 mod tests {
     use std::cell::Cell;
     use std::convert::Infallible;
+    use std::sync::atomic::AtomicUsize;
 
     use super::*;
 
@@ -80,5 +84,50 @@ mod tests {
         assert_eq!(give(), Ok(false), "its last look found a buffer");
         assert_eq!(waiting.unless(|| NONE), Ok(None));
         assert_eq!((give(), give()), (Ok(true), Ok(false)), "it is woken once");
+    }
+
+    /// The two ends act at the same moment, over and over: in no round does the producer miss the
+    /// buffer and the consumer miss that it waits. This holds [`Waiting::unless`]'s fence: with it
+    /// gone, an M4 loses tens of rounds or more. The buffer is given with no order of its own, as
+    /// the fence may count on none.
+    #[test]
+    #[cfg_attr(
+        target_arch = "x86_64",
+        ignore = "it cannot fail there: the store before the fence is a full barrier itself"
+    )]
+    fn ends_that_act_at_once_do_not_miss_each_other() {
+        const ROUNDS: usize = 300_000;
+        let waiting = Waiting::default();
+        let given = AtomicUsize::new(0);
+        let at = [AtomicUsize::new(0), AtomicUsize::new(0)];
+        let meet = |end: usize, round| {
+            at[end].store(round, Ordering::SeqCst);
+            while at[1 - end].load(Ordering::SeqCst) < round {
+                std::hint::spin_loop();
+            }
+        };
+        let finds = |round| {
+            meet(0, round);
+            let look = || (given.load(Ordering::Relaxed) == round).then_some(());
+            waiting.unless(|| Ok::<_, Infallible>(look())) != NONE
+        };
+        let is_told = |round| {
+            meet(1, round);
+            let give = || {
+                given.store(round, Ordering::Relaxed);
+                Ok::<_, Infallible>(())
+            };
+            waiting.given(give) == Ok(true)
+        };
+        let (found, told): (Vec<_>, Vec<_>) = std::thread::scope(|scope| {
+            let producer = scope.spawn(|| (1..=ROUNDS).map(finds).collect());
+            let told = (1..=ROUNDS).map(is_told).collect();
+            (producer.join().unwrap(), told)
+        });
+        let missed = found
+            .iter()
+            .zip(&told)
+            .filter(|&(found, told)| !found && !told);
+        assert_eq!(missed.count(), 0);
     }
 }

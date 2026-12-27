@@ -96,12 +96,13 @@ pub(super) trait Host {
     fn claim(&mut self, task: u32) -> WcolResult<Option<u32>>;
     /// A task's pass made progress.
     fn progressed(&mut self);
-    /// A place in the I/O submission queue for I/O of task `at`, a read or a spill op, taken
-    /// before the op is (§5): `false` when none is free, and the task then waits for room.
-    fn reserve(&mut self, at: usize) -> bool;
-    /// Submit I/O of task `at` into the place [`Host::reserve`] gave it: what it came to if it
-    /// is done at once, else that lands for the task later.
-    fn submit(&mut self, at: usize, io: Io) -> Option<Completion>;
+    /// Submit I/O of task `at`, a read or a spill op, into the I/O submission queue. The op is
+    /// taken only once it has a place there (§5), so `make`, which takes it, is called only then.
+    fn submit(
+        &mut self,
+        at: usize,
+        make: impl FnOnce() -> Result<Io, NativeError>,
+    ) -> Result<Submitted, NativeError>;
     /// Ask the pool for task `at`'s growth: its answer, granted or refused, or `None` for one
     /// that waits until memory comes back, and lands for the task then.
     fn grow(&mut self, at: usize, plan: GrowPlan) -> Option<Completion>;
@@ -109,6 +110,16 @@ pub(super) trait Host {
     fn grown(&mut self, at: usize, grown: Grown) -> Result<(), BadTransition>;
     /// Another task failed, and the run stops.
     fn cancelled(&self) -> bool;
+}
+
+/// What became of I/O a task would submit.
+pub(super) enum Submitted {
+    /// Nothing: no place is free, and the task waits for one.
+    NoPlace,
+    /// It is out, and lands for the task later.
+    Out,
+    /// It was done at once.
+    Done(Completion),
 }
 
 /// A task before its session opens: its program, its ports and their slots, and the ends of
@@ -314,6 +325,15 @@ impl<W: Write> Task<W> {
         Ok(true)
     }
 
+    /// Whether the I/O the task would submit was taken, applied if it is done.
+    fn submitted(&mut self, submitted: Submitted) -> Result<bool, NativeError> {
+        match submitted {
+            Submitted::NoPlace => Ok(false),
+            Submitted::Out => Ok(true),
+            Submitted::Done(completion) => self.took(Some(completion)),
+        }
+    }
+
     fn complete(&mut self, completion: Completion) -> Result<(), NativeError> {
         let session = &mut self.session;
         let done = match completion {
@@ -321,13 +341,17 @@ impl<W: Write> Task<W> {
                 .measured
                 .heap(|| session.read_give_back(ticket, buf, len)),
             Completion::Spilled { waited } => {
-                self.spill.op = SpillOp::None;
+                self.spill
+                    .answered(SpillOp::Out, SpillOp::None)
+                    .map_err(|err| task_error(self.id, err))?;
                 self.measured.spill_wait += waited;
                 let done = HostAnswer::Run(RunOutcome::Done);
                 self.measured.heap(|| session.complete_spill(done))
             }
             Completion::Grown(grant) => {
-                self.spill.op = SpillOp::grown(grant);
+                self.spill
+                    .answered(SpillOp::Asked, SpillOp::grown(grant))
+                    .map_err(|err| task_error(self.id, err))?;
                 let answer = HostAnswer::Growth(grant);
                 self.measured.heap(|| session.complete_spill(answer))
             }
@@ -393,7 +417,8 @@ impl<W: Write> Task<W> {
         let Some(read) = self.session.read_at() else {
             return Ok(false);
         };
-        let fail = |error: WcolError| task_error(self.id, error);
+        let id = self.id;
+        let fail = |error: WcolError| task_error(id, error);
         let source = match read_step(read.source) {
             ReadStep::Claim => {
                 self.session.take_read_at();
@@ -407,28 +432,21 @@ impl<W: Write> Task<W> {
             }
             ReadStep::Source(source) => source,
         };
-        // A place first: with none, the read waits, not taken, for room. A reserved place is
-        // filled by this read's `submit` and freed by its completion. The only way out between
-        // is an error, which fails the run, so no place is left held while the run goes on
-        // (stall detection counts them).
-        if !host.reserve(at) {
-            return Ok(false);
-        }
-        self.session.take_read_at();
-        // Only a page copy reads into no buffer of its own, and none runs natively.
-        let into = match self.session.read_lend(read.ticket) {
-            Ok(Some(buf)) => buf,
-            Ok(None) => return Err(fail("a read with no buffer of its own to land in".into())),
-            Err(err) => return Err(task_error(self.id, err)),
-        };
-        let read = Read {
-            ticket: read.ticket,
-            source,
-            offset: read.offset,
-            len: read.len as usize,
-            into,
-        };
-        self.took(host.submit(at, Io::Read(read)))
+        let session = &mut self.session;
+        let submitted = host.submit(at, || {
+            session.take_read_at();
+            // Only a page copy reads into no buffer of its own, and none runs natively.
+            let no_buffer = || fail("a read with no buffer of its own to land in".into());
+            let into = session.read_lend(read.ticket).map_err(fail)?;
+            Ok(Io::Read(Read {
+                ticket: read.ticket,
+                source,
+                offset: read.offset,
+                len: read.len as usize,
+                into: into.ok_or_else(no_buffer)?,
+            }))
+        })?;
+        self.submitted(submitted)
     }
 
     /// Take the spill op the task offers ([`spill_step`]): a growth is answered from the pool and
@@ -449,21 +467,20 @@ impl<W: Write> Task<W> {
                 // Each part is written once its put completes, and nothing syncs a run that lives
                 // only as long as its task.
                 SpillStep::Commit => {
+                    self.spill.op = SpillOp::Out;
                     let waited = Duration::ZERO;
                     return self.took(Some(Completion::Spilled { waited }));
                 }
                 SpillStep::Run(run) => run,
             };
-        // As for a read, a place first: with none, the op waits, not taken, for room. The
-        // place is filled by the op's `submit` below and freed by its completion, the run
-        // failing on any error between.
-        if !host.reserve(at) {
-            return Ok(false);
-        }
-        let io = self.spill.lend(session, &run).map_err(fail)?;
-        self.spill.op = SpillOp::Out;
-        let submitted = Instant::now();
-        self.took(host.submit(at, Io::Spill { io, submitted }))
+        let spill = &mut self.spill;
+        let submitted = host.submit(at, || {
+            let io = spill.lend(session, &run).map_err(fail)?;
+            spill.op = SpillOp::Out;
+            let submitted = Instant::now();
+            Ok(Io::Spill { io, submitted })
+        })?;
+        self.submitted(submitted)
     }
 
     /// An error, a bug, if the task, whose session has finished, is not: its end would free what a

@@ -10,6 +10,7 @@ use mimalloc::MiMalloc;
 use wcol_data::error::{ErrorClass, WcolError};
 use wcol_exec::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_exec::tasks::finalise::coordinator::CoordinatorStep;
+use wcol_exec::transport::spill::Grant;
 
 use super::super::claims::Claims;
 use super::super::io::{RangeRead, Read};
@@ -17,10 +18,12 @@ use super::super::memory::{Floor, Pool, ScanFloor, Turns};
 use super::super::run::Life;
 use super::super::spill::tests::grown;
 use super::super::spill::SpillOp;
+use super::super::table::Landed;
 use super::super::tests::{
     feed_last, holding, numbering, one_row, parked, passing, passing_to, unbounded, unopenable,
 };
 use super::super::Wait;
+use super::state::IoThreads;
 use super::*;
 
 /// Without [`crate::alloc_track::init_thread`] this crashes on macOS and Windows, each time.
@@ -87,7 +90,7 @@ fn a_task_that_failed_is_kept_in_the_table() {
     std::thread::scope(|scope| work(scope, &unopened));
     let state = unopened.lock();
     assert!(matches!(state.failed, Some(NativeError::Open { .. })));
-    assert!(state.over() && unopened.over.load(Ordering::Relaxed));
+    assert!(state.over() && unopened.signals.over());
     assert!(matches!(state.table.slots()[0], Life::Unopened(_)));
 
     let stopped = AtomicBool::new(true);
@@ -119,14 +122,16 @@ fn a_run_that_ends_with_a_spill_op_out_says_why_it_ended() {
         let stop = AtomicBool::new(false);
         let shared = shared_within(pool, tasks, &[], &stop);
         // As if every I/O thread were busy, so the op stays out.
-        shared.lock().io.started = shared.threads.io;
+        shared.change(&mut shared.lock(), |state| {
+            state.io.started = shared.threads.io;
+        });
         std::thread::scope(|scope| {
             let shared = &shared;
             scope.spawn(move || work(scope, shared));
-            assert!(within(TEN_SECONDS, || !shared.lock().submitted.is_empty()));
+            assert!(within(TEN_SECONDS, || shared.lock().submitted() > 0));
             if !refused {
                 stop.store(true, Ordering::Relaxed);
-                shared.change(&mut shared.lock(), |table| table.wake(0));
+                shared.change(&mut shared.lock(), |state| state.table.wake(0));
             }
             let ended = within(TEN_SECONDS, || shared.lock().failed.is_some());
             // Else a worker nothing wakes would hold the test for ever.
@@ -142,11 +147,49 @@ fn a_run_that_ends_with_a_spill_op_out_says_why_it_ended() {
             }
             other => panic!("refused: {refused}: {other:?}"),
         }
-        assert_eq!(state.submitted.len(), 1);
+        assert_eq!(state.submitted(), 1);
         let Life::Parked { task, .. } = &state.table.slots()[0] else {
             panic!("the task is in its slot");
         };
         assert_eq!(task.spill.op, SpillOp::Out);
+    }
+}
+
+/// An answer to a spill op that its task does not wait for is a bug, and fails the run: the
+/// session would go on from an op it never offered.
+#[test]
+fn an_answer_no_spill_op_waits_for_fails_the_run() {
+    let spilled = || Completion::Spilled {
+        waited: Duration::ZERO,
+    };
+    let grown = || Completion::Grown(Grant::Granted);
+    let wrong: [(SpillOp, fn() -> Completion); 6] = [
+        (SpillOp::None, spilled),
+        (SpillOp::Asked, spilled),
+        (SpillOp::Granted, spilled),
+        (SpillOp::None, grown),
+        (SpillOp::Out, grown),
+        (SpillOp::Granted, grown),
+    ];
+    for (op, answer) in wrong {
+        let mut task = passing(1, true);
+        task.spill.op = op;
+        let going = AtomicBool::new(false);
+        let shared = shared(vec![parked(task)], &[], &going);
+        let landed = shared.change(&mut shared.lock(), |state| state.table.landed(0, answer()));
+        assert!(matches!(landed, Ok(Landed::Waits)));
+        std::thread::scope(|scope| work(scope, &shared));
+        let failed = shared.lock().failed.clone();
+        match failed {
+            Some(NativeError::Task { task: 1, error }) => {
+                assert_eq!(error.class(), ErrorClass::Bug, "{error}");
+                assert!(
+                    error.to_string().contains("an answer to a spill op"),
+                    "{error}"
+                );
+            }
+            other => panic!("{op:?}: {other:?}"),
+        }
     }
 }
 
@@ -193,18 +236,17 @@ fn a_read_that_lands_for_an_ended_task_lets_the_run_go_on() {
                 at: 0,
                 task: Taken::Open(task),
                 ..
-            })) = shared.change(&mut state, |table| table.start(0))
+            })) = shared.change(&mut state, |state| state.table.start(0))
             else {
                 panic!("the first task, which is open, starts");
             };
-            let passed = shared.change(&mut state, |table| table.passed(0, task, true));
+            let passed = shared.change(&mut state, |state| state.table.passed(0, task, true));
             let Ok((Passed::End(task), _)) = passed else {
                 panic!("a finished task is its worker's to end");
             };
             let (freed, end) = task.end().unwrap();
-            let ended = shared.change(&mut state, |table| table.ended(0, freed, end));
+            let ended = shared.change(&mut state, |state| state.table.ended(0, freed, end));
             assert_eq!(ended, Ok(()));
-            state.free_places -= 1;
             let read = Read {
                 ticket: 0,
                 source: 0,
@@ -212,14 +254,17 @@ fn a_read_that_lands_for_an_ended_task_lets_the_run_go_on() {
                 len: 8,
                 into: Box::new([0; 8]),
             };
-            state.submitted.push_back((0, Io::Read(read)));
+            shared.change(&mut state, |state| {
+                assert!(state.reserve(0));
+                state.submit(0, Io::Read(read), 1);
+            });
         }
         let (over, ended) = channel();
         let ended = std::thread::scope(|scope| {
             let (shared, late) = (&shared, &late);
             scope.spawn(move || {
                 // The I/O thread has the read by then, and holds its place.
-                within(TEN_SECONDS, || shared.lock().submitted.is_empty());
+                within(TEN_SECONDS, || shared.lock().submitted() == 0);
                 work(scope, shared);
                 over.send(late.answered.load(Ordering::Relaxed))
             });
@@ -234,7 +279,7 @@ fn a_read_that_lands_for_an_ended_task_lets_the_run_go_on() {
         assert_eq!(ended, Ok(true), "read fails: {fails}");
         let waiting = vec![(2, Wait::Nothing)];
         assert_eq!(state.failed, Some(NativeError::Stalled { waiting }));
-        assert_eq!(state.free_places, shared.places);
+        assert_eq!(state.out(), 0);
     }
 }
 
@@ -275,14 +320,14 @@ fn a_waiting_worker_takes_a_task_as_soon_as_it_may_run() {
                 at: 1,
                 task: Taken::Open(task),
                 ..
-            })) = shared.change(&mut state, |table| table.start(1))
+            })) = shared.change(&mut state, |state| state.table.start(1))
             else {
                 panic!("the second task, which is open, starts");
             };
-            let passed = shared.change(&mut state, |table| table.passed(1, task, false));
+            let passed = shared.change(&mut state, |state| state.table.passed(1, task, false));
             assert!(matches!(passed, Ok((Passed::Parked, _))));
             // The first runs, on this thread.
-            let first = shared.change(&mut state, |table| table.start(0));
+            let first = shared.change(&mut state, |state| state.table.start(0));
             assert!(matches!(first, Ok(Some(Started { at: 0, .. }))));
         }
         let taken = std::thread::scope(|scope| {
@@ -301,6 +346,34 @@ fn a_waiting_worker_takes_a_task_as_soon_as_it_may_run() {
         });
         assert!(taken, "{name}");
     }
+}
+
+/// A crossing end is all that could wake the run's one task, and it is released: the worker that
+/// waits is told, and fails the run.
+#[test]
+fn a_released_crossing_end_lets_a_waiting_worker_fail_the_run() {
+    let going = AtomicBool::new(false);
+    let shared = shared(vec![parked(passing(1, true))], &[], &going);
+    shared.change(&mut shared.lock(), |state| state.held = 1);
+    let ended = std::thread::scope(|scope| {
+        let shared = &shared;
+        scope.spawn(move || work(scope, shared));
+        // Long enough that the worker waits by then: sooner, the test sees less.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!shared.signals.over(), "the end may yet wake the task");
+        let (events, from) = channel();
+        events.send(Message::Event(Event::Release)).unwrap();
+        drop(events);
+        from_outside(shared, from);
+        let ended = within(TEN_SECONDS, || shared.signals.over());
+        // Else a worker nothing wakes would hold the test for ever.
+        shared.fail(&mut shared.lock(), NativeError::Cancelled);
+        ended
+    });
+    assert!(ended);
+    let waiting = vec![(1, Wait::Nothing)];
+    let failed = shared.lock().failed.clone();
+    assert_eq!(failed, Some(NativeError::Stalled { waiting }));
 }
 
 const TEN_SECONDS: Duration = Duration::from_secs(10);

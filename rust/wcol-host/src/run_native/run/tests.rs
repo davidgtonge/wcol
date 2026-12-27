@@ -184,17 +184,6 @@ fn no_sequence_of_events_queues_twice_loses_a_wakeup_or_runs_a_finished_task() {
 #[test]
 fn every_state_takes_the_events_the_table_allows_and_refuses_the_rest() {
     type Event = (Option<Asked>, fn(&mut State) -> Result<(), BadTransition>);
-    // A refusal gives the task back.
-    fn pass(life: &mut State, finished: bool) -> Result<(), BadTransition> {
-        let passed = life.passed((), finished);
-        passed.map(drop).map_err(|(bad, ())| bad)
-    }
-    fn fail(life: &mut State, task: Taken<(), ()>) -> Result<(), BadTransition> {
-        life.failed(task).map_err(|(bad, back)| {
-            assert_eq!(back, task);
-            bad
-        })
-    }
     let events: [Event; 8] = [
         (None, |life| {
             life.wake();
@@ -202,10 +191,10 @@ fn every_state_takes_the_events_the_table_allows_and_refuses_the_rest() {
         }),
         (Some(Asked::Start), |life| life.start().map(drop)),
         (Some(Asked::TurnAway), State::turned_away),
-        (Some(Asked::Pass), |life| pass(life, false)),
-        (Some(Asked::Pass), |life| pass(life, true)),
-        (Some(Asked::Fail), |life| fail(life, Taken::Unopened(()))),
-        (Some(Asked::Fail), |life| fail(life, Taken::Open(()))),
+        (Some(Asked::Pass), |life| life.passed((), false).map(drop)),
+        (Some(Asked::Pass), |life| life.passed((), true).map(drop)),
+        (Some(Asked::Fail), |life| life.failed(Taken::Unopened(()))),
+        (Some(Asked::Fail), |life| life.failed(Taken::Open(()))),
         (Some(Asked::End), |life| life.ended(|| ())),
     ];
     let [unopened, waits, queued, blocked, running, woken, ending, ended] = all();

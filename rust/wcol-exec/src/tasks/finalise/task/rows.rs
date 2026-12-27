@@ -75,9 +75,8 @@ impl Rows {
         (self.spill.as_ref()).filter(|spill| spill.host().waits())
     }
 
-    /// Where the bytes of the run read it waits on go.
-    pub(crate) fn read_into(&mut self) -> Option<&mut [u8]> {
-        self.spill.as_mut()?.read_into()
+    pub(crate) fn spill_mut(&mut self) -> Option<&mut RowSpill> {
+        self.spill.as_mut()
     }
 
     /// The host has answered the growth it waited on, or run the run operation.

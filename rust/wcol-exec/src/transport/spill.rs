@@ -3,6 +3,9 @@
 //! A reducer's runs are its own (`wcol-aggregate/src/spill.rs`); a task that keeps rows writes
 //! its runs with `tasks::row_spill`.
 
+#[cfg(feature = "native")]
+use std::ops::{Deref, DerefMut, Range};
+
 use wcol_data::error::{ErrorClass, WcolError, WcolResult};
 
 use crate::program::codec::take;
@@ -37,6 +40,44 @@ impl Grant {
             true => Self::Granted,
             false => Self::Refused,
         }
+    }
+}
+
+/// A task's own block, moved out of its session to the I/O that writes a run's part from it or
+/// reads into it: it is the bytes that the I/O is of.
+#[cfg(feature = "native")]
+#[derive(Clone, Debug)]
+pub struct RunBlock {
+    block: Vec<u8>,
+    at: Range<usize>,
+}
+
+#[cfg(feature = "native")]
+impl RunBlock {
+    /// The bytes `at` of `block`: `None` if it has not all of them.
+    pub fn new(block: Vec<u8>, at: Range<usize>) -> Option<Self> {
+        block.get(at.clone())?;
+        Some(Self { block, at })
+    }
+
+    pub(crate) fn into_block(self) -> Vec<u8> {
+        self.block
+    }
+}
+
+#[cfg(feature = "native")]
+impl Deref for RunBlock {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.block[self.at.clone()]
+    }
+}
+
+#[cfg(feature = "native")]
+impl DerefMut for RunBlock {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.block[self.at.clone()]
     }
 }
 

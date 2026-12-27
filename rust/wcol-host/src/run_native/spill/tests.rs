@@ -9,17 +9,20 @@ pub fn grown() -> Grown {
     Grown(())
 }
 
-/// `bytes`, lent as a put's or a read's.
-fn lent(bytes: &mut [u8]) -> Lent {
-    Lent::new(bytes.as_mut_ptr(), bytes.len()).unwrap()
+/// `bytes`, in a block that has others on both sides.
+fn lent(bytes: &[u8]) -> RunBlock {
+    let block = [&[7], bytes, &[7]].concat();
+    RunBlock::new(block, 1..1 + bytes.len()).unwrap()
 }
 
-fn put(spill: &mut Spill, key: &str, mut bytes: Vec<u8>) -> WcolResult<()> {
-    spill.put(key, lent(&mut bytes))?.run()
+fn put(spill: &mut Spill, key: &str, bytes: &[u8]) -> WcolResult<()> {
+    spill.put(key, lent(bytes))?.run().map(drop)
 }
 
 fn read(spill: &Spill, key: &str, offset: u64, buf: &mut [u8]) -> WcolResult<()> {
-    spill.read(key, offset, lent(buf))?.run()
+    let read = spill.read(key, offset, lent(buf))?.run()?;
+    buf.copy_from_slice(&read);
+    Ok(())
 }
 
 /// Runs written one after another read back from their own extents, and a read past a run's
@@ -27,9 +30,9 @@ fn read(spill: &Spill, key: &str, offset: u64, buf: &mut [u8]) -> WcolResult<()>
 #[test]
 fn runs_read_back_from_their_extents() {
     let mut spill = Spill::default();
-    put(&mut spill, "a", b"hello ".to_vec()).unwrap();
-    put(&mut spill, "a", b"world".to_vec()).unwrap();
-    put(&mut spill, "b", b"second".to_vec()).unwrap();
+    put(&mut spill, "a", b"hello ").unwrap();
+    put(&mut spill, "a", b"world").unwrap();
+    put(&mut spill, "b", b"second").unwrap();
     assert_eq!(spill.bytes, 17);
     let mut buf = [0u8; 5];
     read(&spill, "a", 6, &mut buf).unwrap();
@@ -37,8 +40,7 @@ fn runs_read_back_from_their_extents() {
     read(&spill, "b", 1, &mut buf).unwrap();
     assert_eq!(&buf, b"econd");
     let out_of_range = |key, offset| {
-        let mut buf = [0u8; 5];
-        let err = spill.read(key, offset, lent(&mut buf)).err().unwrap();
+        let err = spill.read(key, offset, lent(&[0; 5])).err().unwrap();
         let why = format!("read of run {key} at {offset}+5 is out of range");
         assert_eq!((err.class(), err.to_string()), (ErrorClass::Bug, why));
     };
@@ -46,11 +48,8 @@ fn runs_read_back_from_their_extents() {
     out_of_range("b", u64::MAX);
     out_of_range("c", 0);
     // A run is one extent, so it cannot grow once another has started.
-    let err = spill.put("a", lent(&mut [1])).err().unwrap();
+    let err = spill.put("a", lent(&[1])).err().unwrap();
     let why = "run a is written to after another run".to_string();
-    assert_eq!((err.class(), err.to_string()), (ErrorClass::Bug, why));
-    let err = Lent::new(std::ptr::null_mut(), 1).err().unwrap();
-    let why = "a spill op lent no bytes".to_string();
     assert_eq!((err.class(), err.to_string()), (ErrorClass::Bug, why));
 }
 
@@ -70,10 +69,9 @@ fn only_a_granted_growth_outlives_its_answer() {
 #[test]
 fn placed_ops_run_in_any_order_on_any_thread() {
     let mut spill = Spill::default();
-    let (mut first, mut second) = (vec![1u8; 4096], vec![2u8; 100]);
     let ops = [
-        spill.put("a", lent(&mut first)).unwrap(),
-        spill.put("a", lent(&mut second)).unwrap(),
+        spill.put("a", lent(&[1; 4096])).unwrap(),
+        spill.put("a", lent(&[2; 100])).unwrap(),
     ];
     std::thread::scope(|scope| {
         for op in ops.into_iter().rev() {
@@ -91,7 +89,7 @@ fn placed_ops_run_in_any_order_on_any_thread() {
 #[test]
 fn a_spill_file_that_fails_may_be_retried() {
     let mut spill = Spill::default();
-    put(&mut spill, "a", vec![1; 8]).unwrap();
+    put(&mut spill, "a", &[1; 8]).unwrap();
     spill.file.file().unwrap().set_len(4).unwrap();
     let cut = read(&spill, "a", 0, &mut [0; 8]).unwrap_err();
     assert!(cut.as_str().starts_with("spill read at 0: "), "{cut}");
@@ -102,7 +100,7 @@ fn a_spill_file_that_fails_may_be_retried() {
         file: Arc::new(RunFile(OnceLock::from(unwritable))),
         ..Spill::default()
     };
-    let refused = put(&mut spill, "a", vec![1; 8]).unwrap_err();
+    let refused = put(&mut spill, "a", &[1; 8]).unwrap_err();
     assert!(
         refused.as_str().starts_with("spill write at 0: "),
         "{refused}"

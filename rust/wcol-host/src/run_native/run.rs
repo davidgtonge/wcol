@@ -90,9 +90,6 @@ pub(super) enum Taken<U, T> {
     Open(T),
 }
 
-/// A transition refused to a worker, and the task it holds, which the slot did not take back.
-pub(super) type Refused<T> = (BadTransition, T);
-
 /// What became of a task once a pass of it is over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Passed<T> {
@@ -197,7 +194,7 @@ impl<U, T, E> Life<U, T, E> {
 
     /// A pass of `task` is over: `finished`, its session done and every output it holds taken, or
     /// blocked, and then back in its slot unless an event came while it ran.
-    pub(super) fn passed(&mut self, task: T, finished: bool) -> Result<Passed<T>, Refused<T>> {
+    pub(super) fn passed(&mut self, task: T, finished: bool) -> Result<Passed<T>, BadTransition> {
         match (&*self, finished) {
             (Life::Running { .. }, true) => {
                 *self = Life::Ending;
@@ -213,14 +210,14 @@ impl<U, T, E> Life<U, T, E> {
                 Ok(Passed::Parked)
             }
             (Life::Unopened { .. } | Life::Parked { .. } | Life::Ending | Life::Ended(_), _) => {
-                Err((self.bad(Asked::Pass), task))
+                Err(self.bad(Asked::Pass))
             }
         }
     }
 
     /// The task failed to open, or to run: put it back with its edge ends until the run it
     /// failed has stopped, so that no neighbour fails first at an end gone.
-    pub(super) fn failed(&mut self, task: Taken<U, T>) -> Result<(), Refused<Taken<U, T>>> {
+    pub(super) fn failed(&mut self, task: Taken<U, T>) -> Result<(), BadTransition> {
         match self {
             Life::Running { .. } => {
                 let queued = false;
@@ -231,7 +228,7 @@ impl<U, T, E> Life<U, T, E> {
                 Ok(())
             }
             Life::Unopened { .. } | Life::Parked { .. } | Life::Ending | Life::Ended(_) => {
-                Err((self.bad(Asked::Fail), task))
+                Err(self.bad(Asked::Fail))
             }
         }
     }

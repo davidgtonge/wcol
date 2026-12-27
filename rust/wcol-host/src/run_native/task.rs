@@ -352,10 +352,11 @@ impl<W: Write> Task<W> {
             Completion::Read { ticket, buf, len } => self
                 .measured
                 .heap(|| session.read_give_back(ticket, buf, len)),
-            Completion::Spilled { waited } => {
+            Completion::Spilled { block, waited } => {
                 self.measured.spill_wait += waited;
                 let done = HostAnswer::Run(RunOutcome::Done);
                 (self.spill.answered(SpillOp::Out, SpillOp::None))
+                    .and_then(|()| block.map_or(Ok(()), |block| session.spill_run_give_back(block)))
                     .and_then(|()| self.measured.heap(|| session.complete_spill(done)))
             }
             Completion::Grown(grant) => {
@@ -472,14 +473,14 @@ impl<W: Write> Task<W> {
                 // only as long as its task.
                 SpillStep::Commit => {
                     self.spill.op = SpillOp::Out;
-                    let waited = Duration::ZERO;
-                    return self.took(Some(Completion::Spilled { waited }));
+                    let (block, waited) = (None, Duration::ZERO);
+                    return self.took(Some(Completion::Spilled { block, waited }));
                 }
                 SpillStep::Run(run) => run,
             };
         let spill = &mut self.spill;
         let submitted = host.submit(at, || {
-            let io = spill.lend(session, &run)?;
+            let io = spill.take(session, &run)?;
             spill.op = SpillOp::Out;
             let submitted = Instant::now();
             Ok(Io::Spill { io, submitted })
@@ -487,8 +488,8 @@ impl<W: Write> Task<W> {
         self.submitted(submitted)
     }
 
-    /// An error, a bug, if the task, whose session has finished, is not: its end would free what a
-    /// spill op uses, or leave a consumer waiting. A session finishes only once it has nothing out
+    /// An error, a bug, if the task, whose session has finished, is not: its end would leave a spill
+    /// op with no task to answer, or a consumer waiting. A session finishes only once it has nothing out
     /// and all it sends is in its ports, which the same round then moves. [`Sizes::run_parts`] is
     /// part of why: each write is a whole part, so it is done only when its put is. Given equal
     /// parts, a write is done with its bytes still held for a later put: show this again before

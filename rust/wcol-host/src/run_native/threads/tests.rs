@@ -82,8 +82,7 @@ fn shared_within<'a>(
 }
 
 /// A task that fails to open, or to run, is back in its slot when its worker leaves it, so that
-/// it is dropped only once the I/O threads have stopped: a spill op of its own may still use
-/// its memory.
+/// it is dropped only once the run has stopped: a neighbour would else find its edge ends gone.
 #[test]
 fn a_task_that_failed_is_kept_in_the_table() {
     let going = AtomicBool::new(false);
@@ -263,6 +262,7 @@ fn with_no_place(
 #[test]
 fn an_answer_no_spill_op_waits_for_fails_the_run() {
     let spilled = || Completion::Spilled {
+        block: None,
         waited: Duration::ZERO,
     };
     let grown = || Completion::Grown(Grant::Granted);

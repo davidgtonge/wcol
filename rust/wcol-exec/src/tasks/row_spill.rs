@@ -28,6 +28,8 @@ use wcol_data::{OwnedWcolBatch, RowBatchWcsEgress, RowBatchWcsIngress};
 
 use crate::kernels::sort::GatheredRows;
 use crate::transport::runs::{Next, Spill};
+#[cfg(feature = "native")]
+use crate::transport::spill::RunBlock;
 use crate::transport::spill::{HostAnswer, RunOutcome, RunParts, SPILL_OP_RUN_READ};
 
 /// The parts a spill makes: a digit of the hash each.
@@ -470,6 +472,35 @@ impl RowSpill {
             return None;
         }
         self.state.reading().map(|reading| &mut reading.block[..])
+    }
+
+    /// Move out the block that the waiting put or read is of, if one waits and the block is not out
+    /// already.
+    #[cfg(feature = "native")]
+    pub(crate) fn lend_block(&mut self) -> Option<RunBlock> {
+        let block = self.io_block().filter(|block| !block.is_empty())?;
+        let at = 0..block.len();
+        RunBlock::new(mem::take(block), at)
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn give_back_block(&mut self, lent: RunBlock) -> WcolResult<()> {
+        let block = self.io_block().filter(|block| block.is_empty());
+        *block.ok_or("a block given back that was not lent")? = lent.into_block();
+        Ok(())
+    }
+
+    /// The block of the waiting put or read: all of it, as a host that takes parts of any size
+    /// takes a block at once.
+    #[cfg(feature = "native")]
+    fn io_block(&mut self) -> Option<&mut Vec<u8>> {
+        if !self.host.in_block() {
+            return None;
+        }
+        match &mut self.state {
+            State::Writing(.., writing) => Some(&mut writing.block),
+            state => state.reading().map(|reading| &mut reading.block),
+        }
     }
 
     /// The host has run the waiting operation.

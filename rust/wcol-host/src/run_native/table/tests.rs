@@ -135,7 +135,6 @@ impl Clone for Table<(), (), ()> {
         let flag = |flag: &AtomicBool| AtomicBool::new(flag.load(Ordering::Relaxed));
         Self {
             slots: self.slots.clone(),
-            refused: self.refused.clone(),
             ready: self.ready.clone(),
             queued: self.queued,
             completions: self.completions.clone(),
@@ -695,19 +694,4 @@ fn a_completion_waits_only_for_a_task_that_will_apply_it() {
             "{from:?}"
         );
     }
-}
-
-/// A task whose slot does not take it back, a scheduler bug, is kept with the table: I/O may
-/// still use its memory.
-#[test]
-fn a_task_its_slot_refuses_is_kept() {
-    let pool = Pool::new(u64::MAX, 0, vec![Floor::default()]).unwrap();
-    let ended: Life<Arc<()>, Arc<()>, ()> = Life::Ended(());
-    let mut table = Table::new(vec![ended], Claims::new(&[]), pool);
-    let task = Arc::new(());
-    assert!(table.passed(0, Arc::clone(&task), false).is_err());
-    assert!(table.passed(0, Arc::clone(&task), true).is_err());
-    assert!(table.failed(0, Taken::Open(Arc::clone(&task))).is_err());
-    assert!(table.failed(0, Taken::Unopened(Arc::clone(&task))).is_err());
-    assert_eq!(Arc::strong_count(&task), 5);
 }

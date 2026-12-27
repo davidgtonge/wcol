@@ -624,16 +624,16 @@ impl Refusal {
             404 | 410 => "there is no such file",
             // S3 says so of an empty file, and does not say its size.
             416 => "its server gives none of the bytes asked for: it may be empty",
-            408 | 429 | 500..=599 => "its server is overloaded or failing",
+            status if is_passing(status) => "its server is overloaded or failing",
             _ => "its server refuses the request",
         };
         let code = self.code.as_ref().map(|code| format!(" {code}"));
         let advice = advice.map(|advice| format!(": {advice}"));
         let (code, advice) = (code.unwrap_or_default(), advice.unwrap_or_default());
         let why = format!("{what} ({}{code}){advice}", self.status);
-        match self.status {
-            408 | 429 | 500..=599 => Failed::Passing(why),
-            _ => Failed::Lasting(ErrorClass::BadInput, why),
+        match is_passing(self.status) {
+            true => Failed::Passing(why),
+            false => Failed::Lasting(ErrorClass::BadInput, why),
         }
     }
 }
@@ -716,6 +716,11 @@ pub(crate) fn tls() -> TlsConfig {
         .unversioned_rustls_crypto_provider(Arc::new(ring))
         .root_certs(RootCerts::WebPki)
         .build()
+}
+
+/// Whether the same request may succeed later, where its answer had this status.
+pub fn is_passing(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500..=599)
 }
 
 /// The `host` header of a request of `url`.

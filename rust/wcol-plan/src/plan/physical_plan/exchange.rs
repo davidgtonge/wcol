@@ -36,6 +36,8 @@ impl Partitioning {
 /// such an export sorts at one root, as a row top-k does. So does one by a number without footer
 /// bounds, which has no split points: on the native host, whose tasks share its memory, and
 /// elsewhere where its rows fit one worker.
+///
+/// A range worker holds all its rows, for a sort does not spill.
 pub(super) fn range_exchange_for(
     plan: &WcolLogicalPlan,
     project: Option<&[u32]>,
@@ -47,10 +49,11 @@ pub(super) fn range_exchange_for(
     if node_count < 2 || plan.limit.is_some() {
         return Ok(None);
     }
+    // On Workers, whose range workers each have an isolate's memory.
+    let isolated = (config.cross_slot == CrossSlot::DoRpcWcs)
+        .then(|| sorted_bytes(&held_columns(plan, project), rows.source, metadata));
     let Some(samples) = range_sample::samples_from_catalog(&plan.sort, metadata)? else {
-        let held = held_columns(plan, project);
-        let fits = || range_sort::fits_one(sorted_bytes(&held, rows.source, metadata));
-        return match config.cross_slot == CrossSlot::Thread || fits() {
+        return match isolated.is_none_or(range_sort::fits_one) {
             true => Ok(None),
             false => Err(PlaceError::Unsupported(
                 "a sorted export of more rows than one worker holds, by a number whose least and \
@@ -58,14 +61,36 @@ pub(super) fn range_exchange_for(
             )),
         };
     };
-    let partitions = range_sort::sort_partitions(
-        rows.source.saturating_mul(16),
-        wcol_exec::transport::ports::MAX_STREAM_OUTPUT_PORTS as u32,
-    )
-    .ok_or(PlaceError::Unsupported(
-        "sort working set exceeds partition memory budget",
-    ))?;
+    // Range workers that share their host's memory need no more to fit it.
+    let by_count = range_sort::sort_partitions(rows.source.saturating_mul(16));
+    let partitions = match isolated {
+        None => by_count,
+        Some(bytes) => isolated_partitions(plan, by_count, bytes, metadata)?,
+    };
     range_sample::boundaries_from_samples(&plan.sort, partitions, samples).map(Some)
+}
+
+/// The range workers, an isolate each, that hold `bytes` of `plan`'s rows, where `by_count` are
+/// what the rows' count alone asks. Nothing says how many rows a filter keeps, or a join gives,
+/// which reads no object: such a plan is never refused, and takes more than `by_count` only
+/// where those could not hold every row.
+fn isolated_partitions(
+    plan: &WcolLogicalPlan,
+    by_count: u32,
+    bytes: u64,
+    metadata: &ParquetMetadataCatalog,
+) -> Result<u32, PlaceError> {
+    let all_rows = plan.filter.is_empty() && !metadata.objects.is_empty();
+    if all_rows && !range_sort::fits_isolates(bytes, range_sort::MOST) {
+        return Err(PlaceError::Unsupported(
+            "a sorted export of more bytes than the most range workers hold: select fewer \
+             columns, or add a filter or a LIMIT",
+        ));
+    }
+    if !all_rows && range_sort::fits_isolates(bytes, by_count) {
+        return Ok(by_count);
+    }
+    Ok(range_sort::sort_partitions(bytes))
 }
 
 /// The columns a sort's worker holds of `plan`'s rows: those it writes, and those it sorts by.

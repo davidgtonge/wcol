@@ -140,7 +140,15 @@ fn interpolate_bytes(min: &[u8], max: &[u8], t: f64) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Deterministic lexicographic placeholders when the footer has no byte min/max.
+/// The text at `t` of a column whose footer has no bounds, as a file WCOL wrote has none: made
+/// up, so that the points are in order, and nowhere near the column's values. Nearly every row
+/// may then go to one partition: all of ClickBench's URLs do. The answer is right, but one worker
+/// sorts it all.
+///
+/// They stay because the other way is one root, which is no faster, and which on Workers must
+/// hold in one isolate what two share where the points do part the rows, as they do ClickBench's
+/// titles, 40 to 60. Bounds in the footer would not help: points spread evenly between them part
+/// its URLs 5 to 95. Only a sample of the column's values would.
 fn text_quantile_from_ndv(leaf: &LeafStats, t: f64) -> String {
     let ndv = leaf.distinct_upper.unwrap_or(256).max(2);
     let rank = ((t * ndv as f64).floor() as u64).min(ndv - 1);

@@ -195,11 +195,13 @@ fn a_logical_plan_that_does_not_hold_together_is_the_planners_bug() {
     }
 }
 
-/// The shape of an export of columns 0, a number of type `physical`, and 1, a text of
-/// `text_bytes` in all, sorted by 0: 1,000 rows on two nodes, whose footer bounds neither.
+/// The shape of an export of columns 0, a number of type `physical` that `bounds` bound, and 1, a
+/// text of `text_bytes` in all, sorted by 0: `rows` rows on two nodes that pass `filter`.
 fn sorted_export(
-    physical: PhysicalType,
+    (physical, bounds): (PhysicalType, Option<(i64, i64)>),
+    rows: u64,
     text_bytes: u64,
+    filter: Vec<Predicate>,
     cross_slot: CrossSlot,
 ) -> Result<Shape, PlaceError> {
     let logical = WcolLogicalPlan {
@@ -207,11 +209,12 @@ fn sorted_export(
             target: SortTarget::Column(0),
             order: KeyOrder::ASCENDING,
         }],
+        filter,
         ..scan(vec![0, 1])
     };
     let chunks = (0..2).flat_map(|row_group| {
         [0, 1].map(|column| ChunkMeta {
-            rows: 500,
+            rows: rows / 2,
             uncompressed: if column == 1 { text_bytes / 2 } else { 4_000 },
             ..chunk(
                 column,
@@ -223,7 +226,11 @@ fn sorted_export(
     });
     let meta = ParquetMetadataCatalog {
         leaves: vec![
-            LeafStats::of(physical),
+            LeafStats {
+                min_i64: bounds.map(|(min, _)| min),
+                max_i64: bounds.map(|(_, max)| max),
+                ..LeafStats::of(physical)
+            },
             LeafStats::of(PhysicalType::ByteArray),
         ],
         ..catalog(chunks.collect())
@@ -239,18 +246,54 @@ fn sorted_export(
 /// Workers where the rows are more than it holds.
 #[test]
 fn a_sort_by_a_number_without_bounds_runs_at_one_root() {
+    let double = (PhysicalType::Double, None);
     let one_root = |bytes, cross_slot| {
-        let shape = sorted_export(PhysicalType::Double, bytes, cross_slot);
+        let shape = sorted_export(double, 1_000, bytes, Vec::new(), cross_slot);
         matches!(shape, Ok(Shape::Rows { .. }))
     };
     assert!(one_root(1 << 20, CrossSlot::DoRpcWcs));
     assert!(one_root(1 << 20, CrossSlot::Thread));
     assert!(one_root(1 << 30, CrossSlot::Thread));
-    let refused = sorted_export(PhysicalType::Double, 1 << 30, CrossSlot::DoRpcWcs);
+    let refused = sorted_export(double, 1_000, 1 << 30, Vec::new(), CrossSlot::DoRpcWcs);
     let Err(PlaceError::Unsupported(why)) = refused else {
         panic!("{refused:?}");
     };
     assert!(why.ends_with("sort by another column, or add a LIMIT"));
+}
+
+/// On Workers there are as many range workers as the rows' width asks, at most 128, and more than
+/// those cannot hold is refused; under a filter only as many as could hold every row, and nothing
+/// is refused. Natively, where they share the host's memory, their count alone says.
+#[test]
+fn range_workers_scale_with_the_rows_width_on_workers() {
+    let workers = |rows, text_bytes, filter, cross_slot| {
+        let integer = (PhysicalType::Int64, Some((0, 1 << 40)));
+        match sorted_export(integer, rows, text_bytes, filter, cross_slot) {
+            Ok(Shape::RangeSort { splits, .. }) => Ok(splits.len() + 1),
+            Ok(shape) => panic!("{shape:?}"),
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    let isolated = |rows, text| workers(rows, text, Vec::new(), CrossSlot::DoRpcWcs);
+    let filtered = |rows, text| {
+        let kept = vec![compare(0, CmpOp::Gt, 1)];
+        workers(rows, text, kept, CrossSlot::DoRpcWcs)
+    };
+    let native = |rows, text| workers(rows, text, Vec::new(), CrossSlot::Thread);
+    // 43 bytes a row, and the text's.
+    assert_eq!(isolated(1_000, 1 << 20), Ok(2));
+    assert_eq!(isolated(1_000_000, 200 << 20), Ok(5));
+    assert_eq!(filtered(1_000_000, 200 << 20), Ok(2));
+    assert_eq!(isolated(1_000_000, 1 << 30), Ok(19));
+    assert_eq!(filtered(1_000_000, 1 << 30), Ok(19));
+    assert_eq!(isolated(1_000_000, 10 << 30), Ok(128));
+    assert_eq!(filtered(1_000_000, 100 << 30), Ok(128));
+    let refused = isolated(1_000_000, 100 << 30).unwrap_err();
+    assert!(refused.contains("select fewer columns"), "{refused}");
+    // Neither the text's bytes nor many rows are refused natively.
+    assert_eq!(native(1_000_000, 100 << 30), Ok(2));
+    assert_eq!(native(100_000_000, 0), Ok(27));
+    assert_eq!(native(1_000_000_000, 0), Ok(128));
 }
 
 /// A ROW_NUMBER over `partition`, ordered by column 2, as column `column`.

@@ -2,7 +2,7 @@
 
 use wcol_data::error::WcolResult;
 use wcol_data::{DictEntries, DictRef, IntValues, WcolBatch, WcolColumn};
-use wcol_parquet::Batch;
+use wcol_parquet::{Batch, ColumnRole};
 
 use crate::kernels::compute;
 use crate::program::row_id::RowPosition;
@@ -26,7 +26,7 @@ pub(super) struct Lending {
     pub(super) rows_lent: u64,
     pub(super) row_ids: Option<RowIds>,
     /// Planned-column roles. Empty: every column is lent.
-    pub(super) roles: Vec<wcol_parquet::ColumnRole>,
+    pub(super) roles: Vec<ColumnRole>,
 }
 
 /// The row-id column, allocated for a whole batch at open.
@@ -145,10 +145,7 @@ pub(super) fn lend<'s, 'v>(
     }
 }
 
-pub(super) fn lent_slot(roles: &[wcol_parquet::ColumnRole], k: usize) -> bool {
-    roles
-        .get(k)
-        .copied()
-        .unwrap_or(wcol_parquet::ColumnRole::Materialize)
-        .materialize()
+/// Whether planned column `k` is lent, one read for its predicates alone being empty.
+pub(super) fn lent_slot(roles: &[ColumnRole], k: usize) -> bool {
+    roles.get(k) != Some(&ColumnRole::FilterOnly)
 }

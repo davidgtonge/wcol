@@ -15,12 +15,14 @@ use crate::column::{
 use crate::encoding::Physical;
 use crate::footer::Footer;
 use crate::schedule::{Chunk, Op, Read};
-use crate::state::{ColumnPlan, ColumnPreds};
+use crate::state::{ColumnPlan, ColumnPreds, ColumnRole, Fusion};
 use crate::window::Window;
 use crate::{
-    clock, selection, state, Action, Batch, Config, Counters, Error, Event, Setting, SourceNs,
+    clock, selection, state, Action, Batch, Config, Counters, Error, Event, NeedRoom, Setting,
+    SourceNs,
 };
-use wcol_predicate::Predicate;
+use wcol_data::catalog::ColumnKind;
+use wcol_predicate::{ColumnMeta, Predicate};
 
 /// Whether row groups can be asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +68,7 @@ impl Decoding {
     }
 }
 
-/// Where the batch being built is.
+/// Where the batch being built is, or that none will be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Progress {
     /// No row group is being decoded.
@@ -75,6 +77,8 @@ enum Progress {
     Filling { at: usize, rows: usize },
     /// A batch of `rows` rows is lent; the next step keeps the rows past it.
     Lent { rows: usize },
+    /// The scan failed, and every later step says so again.
+    Failed(Error),
 }
 
 /// The last [`Scanner::bound`]: compiled into the plans, or to be when the next row group
@@ -114,10 +118,9 @@ pub struct Scanner {
     decompressor: Decompressor,
     header: Vec<u8>,
     window: Window,
-    failed: Option<Error>,
     /// Each planned column's plan, as its filters compiled.
     plans: Vec<state::ColumnPlan>,
-    /// The fused predicates [`Scanner::set_fusion`] gave, and the last [`Scanner::bound`].
+    /// The fused predicates, and the last [`Scanner::bound`].
     specs: Vec<Predicate>,
     bound: Option<Bound>,
     rows: state::Listed,
@@ -128,18 +131,31 @@ pub struct Scanner {
 
 impl Scanner {
     /// A scan of the file `footer` describes, allocating [`bytes_for`] `config`: every buffer the
-    /// scan uses. Row groups are given as the scan asks for them. A chunk this build does not
-    /// decompress ([`Codec::decodes`](codec::Codec::decodes)) is refused here, though the footer
-    /// and the sizing functions accept it.
-    pub fn new(footer: Footer, config: Config) -> Result<Self, Error> {
+    /// scan uses, but for what `fusion` takes, which is its host's to count. Row groups are given
+    /// as the scan asks for them. A chunk this build does not decompress
+    /// ([`Codec::decodes`](codec::Codec::decodes)) is refused here, though the footer and the
+    /// sizing functions accept it.
+    pub fn new(footer: Footer, config: Config, fusion: Fusion) -> Result<Self, Error> {
         check(&footer, &config)?;
         check_decodes(&footer, &config.columns)?;
+        let Fusion { roles, specs, rows } = fusion;
+        if !rows.fits(&footer.row_groups) {
+            return Err(Error::Config(Setting::Fusion));
+        }
         let n = config.columns.len();
         let physical = |k: usize| physical(&footer, config.columns[k]);
         let id_room = |k: usize| id_room(&footer, config.columns[k]);
         let mut outputs = room(n)?;
         for k in 0..n {
             outputs.push(Output::new(physical(k), config.batch_rows, id_room(k))?);
+        }
+        let mut plans = filled(n, ColumnPlan::keep())?;
+        for (plan, role) in plans.iter_mut().zip(roles) {
+            plan.materialize = role == ColumnRole::Materialize;
+        }
+        // A scan without filters compiles none, as compiling allocates.
+        if !specs.is_empty() {
+            compile(&mut plans, &footer, &config.columns, &specs)?;
         }
         let mut scanner = Self {
             supply: Supply::Open,
@@ -154,11 +170,10 @@ impl Scanner {
             decompressor: Decompressor::new(codecs(&footer, &config.columns))?,
             header: zeroed(config.header_bytes)?,
             window: Window::new(&config)?,
-            failed: None,
-            plans: filled(n, state::ColumnPlan::keep())?,
-            specs: Vec::new(),
+            plans,
+            specs,
             bound: None,
-            rows: state::Listed::All,
+            rows,
             selection: selection::Selection::all(config.batch_rows),
             counters: Counters::default(),
             source_ns: clock::SourceNs::default(),
@@ -167,24 +182,6 @@ impl Scanner {
         };
         scanner.order_columns();
         Ok(scanner)
-    }
-
-    /// Compile fused filters into each column's plan. `specs` use planned column indexes; one the
-    /// scanner cannot evaluate ([`plan_fusion`]) is an error. Empty roles materialize every column.
-    pub fn set_fusion(&mut self, fusion: state::Fusion) -> Result<(), Error> {
-        let preds = self.column_preds(&fusion.specs)?;
-        if !fusion.rows.fits(&self.footer.row_groups) {
-            return Err(Error::Config(Setting::Fusion));
-        }
-        self.rows = fusion.rows;
-        for ((slot, plan), preds) in self.plans.iter_mut().enumerate().zip(preds) {
-            plan.materialize = fusion.roles.get(slot).is_none_or(|role| role.materialize());
-            plan.preds = preds;
-        }
-        self.specs = fusion.specs;
-        self.bound = None;
-        self.order_columns();
-        Ok(())
     }
 
     /// Evaluate `bound`, a predicate on one planned column, with the fused predicates in every
@@ -218,45 +215,10 @@ impl Scanner {
         };
         let mut specs = self.specs.clone();
         specs.push(bound);
-        let preds = self.column_preds(&specs)?;
-        for (plan, preds) in self.plans.iter_mut().zip(preds) {
-            plan.preds = preds;
-        }
+        compile(&mut self.plans, &self.footer, &self.config.columns, &specs)?;
         self.order_columns();
         self.bound = specs.pop().map(Bound::Compiled);
         Ok(())
-    }
-
-    /// `specs`, on planned column indexes, compiled: each planned column's predicates.
-    fn column_preds(&self, specs: &[Predicate]) -> Result<Vec<ColumnPreds>, Error> {
-        let n = self.config.columns.len();
-        let meta: Vec<wcol_predicate::ColumnMeta> = (0..n)
-            .map(|k| {
-                let physical = physical(&self.footer, self.config.columns[k]);
-                wcol_predicate::ColumnMeta {
-                    kind: match physical {
-                        Physical::ByteArray | Physical::FixedLenByteArray(_) => {
-                            wcol_data::catalog::ColumnKind::Text
-                        }
-                        _ => wcol_data::catalog::ColumnKind::Number,
-                    },
-                    physical: physical.into(),
-                }
-            })
-            .collect();
-        // A predicate left unevaluated would pass every row, or none.
-        let evaluates = |spec: &Predicate| state::evaluates(spec, &meta);
-        let compiled = (specs.iter().all(evaluates))
-            .then(|| wcol_predicate::compile(specs, &meta))
-            .flatten()
-            .ok_or(Error::Config(Setting::Fusion))?;
-        (0..n)
-            .map(|slot| {
-                let own = (compiled.iter()).filter(|filter| filter.column() as usize == slot);
-                ColumnPreds::of(own.map(|filter| filter.pred.clone()))
-            })
-            .collect::<Option<_>>()
-            .ok_or(Error::Config(Setting::Fusion))
     }
 
     /// Order the batch rule's columns by [`fill_rank`], then as planned.
@@ -278,9 +240,7 @@ impl Scanner {
     }
 
     /// Give the scan's pages and its row group's dictionaries the room `budgets` gives them, each
-    /// at least what it has. A scan that failed for a page or a dictionary too large for its room
-    /// ([`Problem::PageTooLarge`], [`Problem::DictionaryTooLarge`]) goes on: the column took
-    /// nothing of the page, and loads it again.
+    /// at least what it has, as it asks for in [`Action::NeedRoom`].
     pub fn grow(&mut self, budgets: Budgets) -> Result<(), Error> {
         let config = &mut self.config;
         if budgets.page_bytes > config.page_bytes {
@@ -290,13 +250,6 @@ impl Scanner {
         if budgets.dictionary_bytes > config.dictionary_bytes {
             self.dictionaries.grow(budgets.dictionary_bytes)?;
             config.dictionary_bytes = budgets.dictionary_bytes;
-        }
-        if let Some(Error::Column(ColumnError {
-            problem: Problem::PageTooLarge(_) | Problem::DictionaryTooLarge { .. },
-            ..
-        })) = self.failed
-        {
-            self.failed = None;
         }
         Ok(())
     }
@@ -309,11 +262,6 @@ impl Scanner {
     /// Exclusive nanoseconds of page load versus value decode. Native only; 0 in Wasm.
     pub fn source_ns(&self) -> SourceNs {
         self.source_ns
-    }
-
-    /// Packed selection of the current batch, after its columns' filters.
-    pub fn selection(&self) -> Option<&[u32]> {
-        self.filters().then_some(&self.selection.words[..])
     }
 
     /// The buffer read `op` fills, from when [`Action::Read`] asks for it until the host says
@@ -345,26 +293,35 @@ impl Scanner {
     /// Take the host's `event`, and say what the scan needs next. Allocates nothing, but in a
     /// step that begins a row group after a new [`Self::bound`], which compiles it.
     pub fn step(&mut self, event: Event<'_>) -> Action<'_> {
-        if let Some(error) = self.failed {
+        if let Progress::Failed(error) = self.current.progress {
             return Action::Failed(error);
         }
-        let step = match self.run(event) {
-            Ok(step) => step,
-            Err(error) => {
-                self.failed = Some(error);
-                return Action::Failed(error);
-            }
-        };
-        match step {
-            Step::Read(read) => Action::Read {
+        match self.run(event) {
+            Ok(Step::Read(read)) => Action::Read {
                 op: read.op,
                 offset: read.at,
                 len: read.len,
             },
-            Step::Batch { rows } => Action::Batch(self.batch(rows)),
-            Step::NeedRowGroups { room } => Action::NeedRowGroups { room },
-            Step::Wait => Action::Wait,
-            Step::Done => Action::Done,
+            Ok(Step::Batch { rows }) => Action::Batch(self.batch(rows)),
+            Ok(Step::NeedRowGroups { room }) => Action::NeedRowGroups { room },
+            Ok(Step::Wait) => Action::Wait,
+            Ok(Step::Done) => Action::Done,
+            // The column took nothing of the page, and is still the first queued for one.
+            Err(Error::Column(ColumnError {
+                column,
+                row_group,
+                page,
+                problem: Problem::Room(shortage),
+            })) => Action::NeedRoom(NeedRoom {
+                column,
+                row_group,
+                page,
+                shortage,
+            }),
+            Err(error) => {
+                self.current.progress = Progress::Failed(error);
+                Action::Failed(error)
+            }
         }
     }
 
@@ -372,8 +329,8 @@ impl Scanner {
     /// batch whole in one step takes the rest of it here, with no copy. `None` when the last
     /// step lent no batch.
     pub fn lent(&self) -> Option<Batch<'_>> {
-        match (self.failed, self.current.progress) {
-            (None, Progress::Lent { rows }) => Some(self.batch(rows)),
+        match self.current.progress {
+            Progress::Lent { rows } => Some(self.batch(rows)),
             _ => None,
         }
     }
@@ -659,6 +616,41 @@ impl Scanner {
         current.progress = Progress::Lent { rows };
         Ok(Decode::Batch(rows))
     }
+}
+
+/// Compile `specs`, on planned column indexes, into `plans`: each of `columns`' predicates, in
+/// place of those it had.
+fn compile(
+    plans: &mut [ColumnPlan],
+    footer: &Footer,
+    columns: &[usize],
+    specs: &[Predicate],
+) -> Result<(), Error> {
+    let meta: Vec<ColumnMeta> = columns
+        .iter()
+        .map(|&column| {
+            let physical = physical(footer, column);
+            ColumnMeta {
+                kind: match physical {
+                    Physical::ByteArray | Physical::FixedLenByteArray(_) => ColumnKind::Text,
+                    _ => ColumnKind::Number,
+                },
+                physical: physical.into(),
+            }
+        })
+        .collect();
+    let refused = Error::Config(Setting::Fusion);
+    // A predicate left unevaluated would pass every row, or none.
+    let evaluates = |spec: &Predicate| state::evaluates(spec, &meta);
+    let compiled = (specs.iter().all(evaluates))
+        .then(|| wcol_predicate::compile(specs, &meta))
+        .flatten()
+        .ok_or(refused)?;
+    for (slot, plan) in plans.iter_mut().enumerate() {
+        let own = (compiled.iter()).filter(|filter| filter.column() as usize == slot);
+        plan.preds = ColumnPreds::of(own.map(|filter| filter.pred.clone())).ok_or(refused)?;
+    }
+    Ok(())
 }
 
 /// Where a column comes in the batch rule's fill order. Filters first, so that the columns after

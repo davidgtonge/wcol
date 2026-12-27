@@ -1,44 +1,19 @@
 use super::lending::lent_slot;
 use super::room::room_for;
 use super::*;
-use crate::program::row_id::{row_id, RowPosition};
 use crate::program::types::CLAIM_TICKETS;
 use crate::tasks::scan::program::ingest::{IngestGroup, IngestGroupChunk};
 use crate::tasks::scan::program::scanner::fixtures::{catalog, two_row_groups};
 use crate::tasks::scan::program::scanner::ScannerSettings;
 use crate::tasks::scan::program::{ScanInput, ScanOutput, ScanSource};
+use std::num::NonZeroU64;
 use wcol_data::error::ErrorClass;
 use wcol_data::{DictEntries, Entries};
 use wcol_parquet::arena::TooLarge;
-use wcol_parquet::column::Problem;
+use wcol_parquet::column::Shortage;
 
 fn at(source: u16, row_group: u32) -> RowGroupAt {
     RowGroupAt { source, row_group }
-}
-
-#[test]
-fn row_ids_name_rows_of_the_scans_own_row_groups() {
-    let id = |source, row_group, row| {
-        row_id(RowPosition {
-            source,
-            row_group,
-            row,
-        })
-        .unwrap()
-    };
-    // The scan reads row groups 7 and 2 of object 1 and 7 of object 0, in that order.
-    let scanned = [at(1, 7), at(1, 2), at(0, 7)];
-    let ids = vec![
-        id(1, 2, 40),
-        id(1, 7, 3),
-        id(1, 2, 5),
-        id(0, 7, 1),
-        id(1, 3, 0),
-        id(1, 2, 40),
-        -1,
-    ];
-    assert_eq!(rows_named(ids, &scanned), [vec![3], vec![5, 40], vec![1]]);
-    assert_eq!(rows_named(vec![], &scanned), vec![Vec::<u64>::new(); 3]);
 }
 
 #[test]
@@ -70,11 +45,10 @@ fn reads_in_flight_have_tickets_apart_from_claims() {
 }
 
 #[test]
-fn filter_mask_slots_are_not_lent() {
+fn columns_read_for_their_predicates_alone_are_not_lent() {
     use wcol_parquet::ColumnRole;
     assert!(lent_slot(&[], 0));
-    assert!(!lent_slot(&[ColumnRole::FilterMask], 0));
-    assert!(lent_slot(&[ColumnRole::Both], 0));
+    assert!(!lent_slot(&[ColumnRole::FilterOnly], 0));
     assert!(lent_slot(&[ColumnRole::Materialize], 0));
 }
 
@@ -112,7 +86,7 @@ fn the_dictionary_copy_charge_covers_each_type_as_its_copy_holds_it() {
         let chunk = footer::Chunk {
             start: 4,
             len: 10,
-            uncompressed: std::num::NonZeroU64::new(10),
+            uncompressed: NonZeroU64::new(10),
             dictionary: None,
             codec: Codec::Uncompressed.code(),
             encodings: Some(Encoding::Dictionary.codes()),
@@ -237,7 +211,7 @@ fn a_bound_passes_over_the_row_groups_its_column_bounds_exclude() {
 }
 
 /// A page's room doubles at least, holds the refused page beside the others, and stops at the
-/// footer's bound; a dictionary's grows by what it lacks; nothing else asks for room.
+/// footer's bound; a dictionary's grows by what it lacks.
 #[test]
 fn a_scan_asks_for_room_up_to_its_footers_bound() {
     let budgets = |page_bytes, dictionary_bytes| Budgets {
@@ -247,23 +221,22 @@ fn a_scan_asks_for_room_up_to_its_footers_bound() {
     };
     let (now, bound) = (budgets(100, 50), budgets(450, 80));
     let page = |page, held| {
-        Problem::PageTooLarge(TooLarge {
+        Shortage::Page(TooLarge {
             page,
             held,
             arena: 100,
         })
     };
-    let dictionary = |needs| Problem::DictionaryTooLarge { needs, free: 10 };
-    for (problem, wanted) in [
+    let dictionary = |needs| Shortage::Dictionary { needs, free: 10 };
+    for (shortage, wanted) in [
         (page(30, 90), Some(budgets(200, 50))),
         (page(300, 90), Some(budgets(390, 50))),
         (page(360, 90), Some(budgets(450, 50))),
         (page(361, 90), None),
         (dictionary(40), Some(budgets(100, 80))),
         (dictionary(41), None),
-        (Problem::Rows, None),
     ] {
-        assert_eq!(room_for(problem, now, bound), wanted, "{problem:?}");
+        assert_eq!(room_for(shortage, now, bound), wanted, "{shortage:?}");
     }
     let near = budgets(150, 80);
     assert_eq!(room_for(page(30, 90), now, near), Some(budgets(150, 50)));
@@ -289,7 +262,7 @@ fn a_scan_that_cannot_open_keeps_its_footers_class() {
             filter: Vec::new(),
             output: ScanOutput::Combine(Vec::new()),
         };
-        ParquetScan::open(&program, &parquet, Dictionaries::Lent)
+        ParquetScan::open(&program, &parquet, Dictionaries::Lent, Fusion::default())
             .err()
             .unwrap()
     };
@@ -310,4 +283,115 @@ fn a_scan_that_cannot_open_keeps_its_footers_class() {
         error.as_str(),
         "scanner: row group 3 does not read column 0, which others do"
     );
+}
+
+/// A page of 100 INT64 values, of 800 bytes, in a file of only that.
+fn one_page_file() -> Vec<u8> {
+    // Its header: a V1 data page of 800 bytes, stored as they are, and of 100 PLAIN values.
+    let header = [
+        0x15, 0x00, 0x15, 0xc0, 0x0c, 0x15, 0xc0, 0x0c, 0x2c, 0x15, 0xc8, 0x01, 0x15, 0x00, 0x15,
+        0x06, 0x15, 0x06, 0x00, 0x00,
+    ];
+    let values = (0..100i64).flat_map(i64::to_le_bytes);
+    b"PAR1"
+        .iter()
+        .copied()
+        .chain(header)
+        .chain(values)
+        .collect()
+}
+
+/// A scan of [`one_page_file`] with room for pages of 100 bytes, whose footer says that its chunk
+/// decompresses to `size`.
+fn short_of_room(file: &[u8], size: u64) -> ParquetScan {
+    let parquet = RowGroups {
+        groups: vec![IngestGroup {
+            source: 0,
+            row_group: 0,
+            rows: 100,
+            chunks: vec![IngestGroupChunk {
+                column: 0,
+                offset: 4,
+                codec: 0,
+                length: file.len() as u32 - 4,
+                dict_encoded: false,
+                uncompressed: NonZeroU64::new(size),
+                encodings: Some(1),
+                dictionary_bytes: None,
+                int_range: None,
+            }],
+            deleted: Default::default(),
+        }],
+        scan: ScannerSettings {
+            page_bytes: 100,
+            window: 1,
+            reads: 1,
+            read_bytes: 1 << 10,
+            ..ScannerSettings::default()
+        },
+    };
+    let program = ScanProgram {
+        batch_rows: 512,
+        catalog: catalog(),
+        source: ScanSource {
+            input: ScanInput::Parquet(parquet.clone()),
+            claim_units: Vec::new(),
+        },
+        computed: Vec::new(),
+        filter: Vec::new(),
+        output: ScanOutput::Combine(Vec::new()),
+    };
+    ParquetScan::open(&program, &parquet, Dictionaries::Lent, Fusion::default()).unwrap()
+}
+
+/// The rows of `scan`'s next batch, or `None` where it waits for room instead.
+fn next_rows(scan: &mut ParquetScan, file: &[u8]) -> WcolResult<Option<usize>> {
+    for _ in 0..100 {
+        let mut views = Vec::new();
+        let (ticket, at, len) = match scan.next(&mut views)? {
+            Next::Read {
+                ticket,
+                offset,
+                length,
+                ..
+            } => (ticket, offset as usize, length as usize),
+            Next::Stepped => continue,
+            Next::Grow => return Ok(None),
+            Next::Rows(batch, _) => return Ok(Some(batch.row_count)),
+            other => panic!("{other:?}"),
+        };
+        scan.room(ticket)?.copy_from_slice(&file[at..][..len]);
+        scan.landed(ticket, len)?;
+    }
+    panic!("the scan goes on for ever");
+}
+
+/// A page past its room waits for the host's answer, however often the scan is stepped: with the
+/// room, its rows come. Refused it, and past the footer's bound, where there is none to ask for,
+/// the scan ends, and says what it lacked.
+#[test]
+fn a_scan_with_no_room_for_a_page_ends_and_does_not_ask_for_ever() {
+    let file = one_page_file();
+    let lacks = "column 'id' in row group 0, page at byte 4 of the file: it needs 800 bytes, and \
+                 the scan has 100 for pages, 0 of them in use";
+
+    let mut granted = short_of_room(&file, 820);
+    assert_eq!(next_rows(&mut granted, &file), Ok(None));
+    assert_eq!(next_rows(&mut granted, &file), Ok(None), "until answered");
+    granted.grown(Grant::Granted).unwrap();
+    assert_eq!(next_rows(&mut granted, &file), Ok(Some(100)));
+
+    let mut refused = short_of_room(&file, 820);
+    assert_eq!(next_rows(&mut refused, &file), Ok(None));
+    let error = refused.grown(Grant::Refused).unwrap_err();
+    assert_eq!(error.class(), ErrorClass::Refused);
+    assert!(error.as_str().contains(lacks), "{error}");
+
+    let mut past_bound = short_of_room(&file, 400);
+    for _ in 0..2 {
+        let error = next_rows(&mut past_bound, &file).unwrap_err();
+        assert_eq!(error.class(), ErrorClass::Refused);
+        assert_eq!(error.as_str(), lacks);
+    }
+    assert!(past_bound.growth().is_none(), "there is none to ask for");
 }

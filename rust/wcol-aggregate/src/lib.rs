@@ -23,7 +23,7 @@
 //!   whole when it is taken, then copied a slice of rows at a time, its keys and sketches left
 //!   where they are.
 //! - `owed` and `folded`: what the output of one partition leaves for the next's.
-//! - `setup`: what is fixed at open. `meter`: what is counted and timed.
+//! - `setup`: what is fixed at open. `stats`: what is counted.
 //! - `scratch`: room for a call's own work. What a step leaves in it, no later one reads
 //!   (`tests/scratch.rs` fills it with garbage between steps). A buffer that outlives a step is
 //!   with its owner: the block being read back and the one being written, in `spills`.
@@ -55,7 +55,6 @@ pub mod arena;
 mod budget;
 mod bypass;
 mod bytes;
-mod charge;
 #[cfg(debug_assertions)]
 mod check;
 mod checked;
@@ -89,8 +88,6 @@ use core::ops::Range;
 use agg::AggError;
 use arena::Arena;
 use budget::{bytes, dims, floor_held, growth_bytes, held_key, written_at};
-pub(crate) use charge::Charge;
-use charge::Meter;
 use checked::{filled, lengthen, mul, regrow, vec_with};
 use columns::Widen;
 pub use columns::Widths;
@@ -283,7 +280,7 @@ struct Common {
     folded: Folded,
     decoded: Decoded,
     scratch: Scratch,
-    meter: Meter,
+    stats: ReduceStats,
 }
 
 /// What is fixed once a reducer opens.
@@ -665,7 +662,7 @@ impl Reducer {
             },
             decoded: Decoded::new(&dims)?,
             scratch,
-            meter: Meter::new(),
+            stats: ReduceStats::default(),
             setup: Setup {
                 dims,
                 written_at: written_at(&config)?,
@@ -688,12 +685,9 @@ impl Reducer {
             allocated: 4 * self.common.resident.order.len() as u64,
             live: 4 * spill::ORDER_WORDS as u64 * table.groups,
         };
-        let stats = self.common.meter.stats;
         ReduceStats {
             table,
-            // Each step's every nanosecond is in one bucket.
-            step_ns: stats.accounted_ns(),
-            ..stats
+            ..self.common.stats
         }
     }
 

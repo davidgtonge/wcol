@@ -4,7 +4,7 @@
 use core::ops::Range;
 
 use super::blocks::{take_block, Blocks};
-use super::{room, Form, Open, Reading, Rebuild, Spills};
+use super::{room, Form, Open, Reading, Rebuild, SpillStats, Spills};
 use crate::agg;
 use crate::decoded::Decoded;
 use crate::frame::RowsOut;
@@ -12,7 +12,7 @@ use crate::receive::take;
 use crate::run::{self, Next};
 use crate::schema::Schema;
 use crate::table::{GroupTable, Short};
-use crate::{filled, oom, Charge, Error, Meter, Setup, Source};
+use crate::{filled, oom, Error, ReduceStats, Setup, Source};
 
 /// Why a rebuild stopped taking its partition's rows.
 pub(crate) enum Rebuilt {
@@ -34,14 +34,14 @@ pub(crate) fn rebuild(
     table: &mut GroupTable,
     decoded: &mut Decoded,
     ids: &mut [u32],
-    meter: &mut Meter,
+    stats: &mut ReduceStats,
 ) -> Result<Rebuilt, Error> {
     let (schema, io_bytes) = (&setup.config.schema, setup.config.io_bytes);
     let (blocks, reading) = (&mut spills.blocks, &mut spills.reading);
     let room = room(&setup.config);
     loop {
         if b.cursor.fetched == 0 {
-            if let Some(read) = read_segment(io_bytes, b, blocks, reading, meter)? {
+            if let Some(read) = read_segment(io_bytes, b, blocks, reading, &mut stats.spill)? {
                 return Ok(Rebuilt::Read(read));
             }
         }
@@ -55,12 +55,11 @@ pub(crate) fn rebuild(
         let n = b.cursor.block.n;
         if n > 0 {
             if decoded.waiting() {
-                meter.charge(Charge::Upsert);
                 let block = laid_out(reading, b.cursor);
                 let keys = &block[run::keys(block, shape, n)];
                 let sketches = &block[run::sketch_bytes(block, shape, n)];
                 let batch = decoded.batch(keys, sketches);
-                let (applied, short) = take(batch, table, ids, &mut meter.stats)?;
+                let (applied, short) = take(batch, table, ids, stats)?;
                 decoded.applied(applied);
                 if let Some(short) = short {
                     return Ok(Rebuilt::Short(short));
@@ -68,9 +67,8 @@ pub(crate) fn rebuild(
                 continue;
             }
             if decoded.end() < n {
-                meter.charge(Charge::Decode);
                 let (groups, out) = decoded.take(n);
-                meter.stats.spill.read.records += groups.len() as u64;
+                stats.spill.read.records += groups.len() as u64;
                 let block = laid_out(reading, b.cursor);
                 let form = Form {
                     schema,
@@ -91,12 +89,12 @@ pub(crate) fn rebuild(
                 decoded.begin();
             }
             Next::Refill => {
-                if let Some(read) = read_segment(io_bytes, b, blocks, reading, meter)? {
+                if let Some(read) = read_segment(io_bytes, b, blocks, reading, &mut stats.spill)? {
                     return Ok(Rebuilt::Read(read));
                 }
             }
             Next::Exhausted => {
-                meter.stats.spill.read.runs += 1;
+                stats.spill.read.runs += 1;
                 let Some(previous) = b.open.take().and_then(|open| open.previous) else {
                     return Ok(Rebuilt::Ended);
                 };
@@ -145,10 +143,9 @@ fn read_segment(
     b: &mut Rebuild,
     blocks: &mut Blocks,
     reading: &mut Reading,
-    meter: &mut Meter,
+    stats: &mut SpillStats,
 ) -> Result<Option<Read>, Error> {
-    let (read, stats) = (&mut reading.bytes, &mut meter.stats.spill);
-    let segment = b.segment;
+    let (read, segment) = (&mut reading.bytes, b.segment);
     let at = segment.offset + b.cursor.fetched;
     if at < segment.memory {
         stats.read.bytes += take_block(blocks, b, read, at)? as u64;

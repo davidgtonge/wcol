@@ -3,9 +3,8 @@
 //! `cargo run --release -p wcol-aggregate --example replay`
 //!
 //! Builds one-row partials, packs them into V2PF frames, and drives [`Reducer::step`] the
-//! same way the stream pool does. Prints exclusive reducer buckets against wall time, and
-//! an Instant calibration so e2e unattributed reducer time can be compared without scanner
-//! interleaving.
+//! same way the stream pool does. Prints the time each case takes and what the reducer counted:
+//! for where in it the time goes, run it under a profiler.
 //!
 //! `ROWS` (default 200000) scales every case. Hash-on-wire and borrowed decode are not
 //! options yet: every case recomputes `hash_key` and materializes state words.
@@ -152,51 +151,10 @@ fn pack(schema: &Schema, rows: usize, distinct: usize, per: usize) -> Vec<u8> {
     out
 }
 
-fn calibrate_clock_ns() -> f64 {
-    const N: u32 = 80_000;
-    let t0 = Instant::now();
-    let mut t = t0;
-    for _ in 0..N {
-        let now = Instant::now();
-        let _ = now.saturating_duration_since(t);
-        t = now;
-    }
-    t0.elapsed().as_secs_f64() * 1e9 / f64::from(N)
-}
-
-fn ms(ns: u64) -> f64 {
-    ns as f64 / 1e6
-}
-
-fn print_stats(label: &str, wall_ms: f64, s: ReduceStats, clock_ns: f64) {
-    let overhead = s.clocks as f64 * clock_ns / 1e6;
-    let accounted = s.accounted_ns();
+fn print_stats(label: &str, wall_ms: f64, s: ReduceStats) {
     println!(
-        "{label:<28} wall {wall_ms:>7.1}  step {:>6.1}  accounted {:>6.1}  gap {:>5.1}  clocks {}  inst {overhead:.2}",
-        ms(s.step_ns),
-        ms(accounted),
-        wall_ms - ms(s.step_ns),
-        s.clocks,
-    );
-    println!(
-        "{:28} apply {:>5.1} inspect {:>5.1} open {:>5.1} decode {:>5.1} upsert {:>5.1} grow {:>5.1} (res {:>4.1} slots {:>4.1} reidx {:>4.1}) rel {:>5.1} out {:>5.1} fin {:>5.1} other {:>5.1}  frames {} new {} old {}",
-        "",
-        ms(s.apply_ns),
-        ms(s.inspect_ns),
-        ms(s.open_ns),
-        ms(s.decode_ns),
-        ms(s.upsert_ns),
-        ms(s.grow_ns),
-        ms(s.grow_reserve_ns),
-        ms(s.grow_slots_ns),
-        ms(s.grow_reindex_ns),
-        ms(s.release_ns),
-        ms(s.output_ns),
-        ms(s.finalize_ns),
-        ms(s.other_ns),
-        s.taken.frames,
-        s.new_groups,
-        s.old_groups,
+        "{label:<28} wall {wall_ms:>7.1}  frames {} new {} old {}",
+        s.taken.frames, s.new_groups, s.old_groups,
     );
 }
 
@@ -205,10 +163,7 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(200_000usize);
-    let clock_ns = calibrate_clock_ns();
-    println!(
-        "replay: {rows} rows, {RUNS} runs, Instant ~{clock_ns:.0} ns/sample (ms, fastest wall)"
-    );
+    println!("replay: {rows} rows, {RUNS} runs (ms, fastest wall)");
 
     let cases = [
         Case {
@@ -277,7 +232,7 @@ fn main() {
         config.start_groups = groups.min(config.groups);
         config.groups = config.groups.max(case.distinct).max(1);
         let (wall, stats) = time_run(&bytes, config);
-        print_stats(case.name, wall, stats, clock_ns);
+        print_stats(case.name, wall, stats);
     }
 
     let s = schema(KeyKind::Int2);
@@ -287,7 +242,7 @@ fn main() {
         let mut config = host::config(s.clone(), 1, rows);
         config.start_groups = start.min(config.groups);
         let (wall, stats) = time_run(&unique, config);
-        print_stats(&format!("start {start}"), wall, stats, clock_ns);
+        print_stats(&format!("start {start}"), wall, stats);
     }
     println!("--- LIMIT (unique, pre-sized, COUNT DESC) ---");
     for keep in [0u64, 10, 100, 1000] {
@@ -303,7 +258,7 @@ fn main() {
             };
         }
         let (wall, stats) = time_run(&unique, config);
-        print_stats(&format!("limit {keep}"), wall, stats, clock_ns);
+        print_stats(&format!("limit {keep}"), wall, stats);
     }
 }
 

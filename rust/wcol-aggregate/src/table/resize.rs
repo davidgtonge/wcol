@@ -3,7 +3,7 @@
 use super::index::Index;
 use super::keys::Store;
 use super::memory::{key_buffers, note_fullest};
-use super::{grow_elapsed, grow_tick, slot_count, Find, GroupTable, GrowNs, Part};
+use super::{slot_count, Find, GroupTable, Part};
 use crate::columns::Widen;
 use crate::pack::Packing;
 use crate::{regrow, ConfigError};
@@ -55,49 +55,34 @@ pub(super) fn compact_len(t: &mut GroupTable, kept: usize) {
 /// size follows them, from stored hashes. A refusal before the index leaves
 /// extra reserved capacity, which is harmless. Packed keys grow with the groups, so growing
 /// their key bytes does nothing.
-pub(crate) fn grow(t: &mut GroupTable, part: Part, to: usize) -> Result<GrowNs, ConfigError> {
-    let mut ns = GrowNs::default();
+pub(crate) fn grow(t: &mut GroupTable, part: Part, to: usize) -> Result<(), ConfigError> {
     match part {
         Part::Groups => {
             let slots = slot_count(to).ok_or(ConfigError::TooLarge)?;
-            let t0 = grow_tick();
             t.states.reserve(to)?;
             t.keys.grow_groups(to)?;
             t.groups = to;
-            ns.reserve = grow_elapsed(t0);
             if slots > t.index.tags.len() {
                 // The old index is freed before the new one is allocated, so growing never
                 // holds two. A refusal leaves the table with no index: it must not be read
                 // again, which holds because `OutOfMemory` ends its reducer.
-                let t0 = grow_tick();
                 t.index = Index {
                     tags: Vec::new(),
                     ids: Vec::new(),
                 };
                 t.index = Index::new(slots)?;
-                ns.slots = grow_elapsed(t0);
-                let t0 = grow_tick();
                 reindex(t);
-                ns.reindex = grow_elapsed(t0);
             }
-            Ok(ns)
         }
         Part::Keys => {
-            let t0 = grow_tick();
             if let Store::Var(s) = &mut t.keys.store {
                 regrow(&mut s.bytes, to)?;
                 s.capacity = to;
             }
-            ns.reserve = grow_elapsed(t0);
-            Ok(ns)
         }
-        Part::Sketches => {
-            let t0 = grow_tick();
-            t.sketches.grow(to)?;
-            ns.reserve = grow_elapsed(t0);
-            Ok(ns)
-        }
+        Part::Sketches => t.sketches.grow(to)?,
     }
+    Ok(())
 }
 
 /// Give the empty table room for `to` groups, fewer than it has, its key and sketch arenas

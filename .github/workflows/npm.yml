@@ -89,11 +89,11 @@ jobs:
           vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath)
           dumpbin=$(find "$(cygpath "$vs")/VC/Tools/MSVC" -path '*Hostx64/x64/dumpbin.exe' | head -1)
           find target/release/build -name '*mimalloc*.lib' -o -name '*static.o*'
-          for object in $(find target/release/build -path '*libmimalloc-sys*' -name '*static.o*'); do
-            MSYS_NO_PATHCONV=1 "$dumpbin" /disasm /nologo "$object" > "$RUNNER_TEMP/disasm"
-            echo "$object: $(wc -l < "$RUNNER_TEMP/disasm") lines, $(grep -cE ' v[a-z0-9]+ |ymm' "$RUNNER_TEMP/disasm") AVX"
-            grep -E '^[^ ].*:$' "$RUNNER_TEMP/disasm" | grep -E 'mi_process_init|_mi_os_init'
-            grep -E ' v[a-z0-9]+ |ymm' "$RUNNER_TEMP/disasm" | head -5 || true
+          object=$(find target/release/build -path '*libmimalloc-sys*' -name '*static.o' | head -1)
+          instruction='^ *[0-9A-F]+: ([0-9A-F]{2} )+ *'
+          for of in "$object" "$(find target/release -maxdepth 1 -name 'wcol*.dll' | head -1)"; do
+            MSYS_NO_PATHCONV=1 "$dumpbin" /disasm /nologo "$of" > "$RUNNER_TEMP/disasm"
+            echo "LOOK $of: $(grep -cE "$instruction" "$RUNNER_TEMP/disasm") instructions, $(grep -cE "$instruction(v[a-z]|.*ymm|shlx|shrx|sarx|andn|bzhi|mulx|rorx|blsr)" "$RUNNER_TEMP/disasm") for AVX or BMI"
           done
       - name: Package
         run: |

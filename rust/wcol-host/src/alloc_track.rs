@@ -335,7 +335,7 @@ fn scans_in_vain(vmstat: &str) -> bool {
 pub fn free_at_once(budget: u64) {
     if budget < KEEP_FREED_FROM {
         // SAFETY: any thread may set an option, and mimalloc reads this one as it frees.
-        unsafe { libmimalloc_sys::mi_option_set(PURGE_DELAY, 0) };
+        unsafe { libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_purge_delay, 0) };
     }
 }
 
@@ -365,16 +365,13 @@ const SCANNED_A_HUGE_PAGE: u64 = 1 << 17;
 #[cfg(feature = "native")]
 const KEEP_FREED_FROM: u64 = 256 << 20;
 
-/// mimalloc's `mi_option_purge_delay`, which `libmimalloc-sys` does not name.
-#[cfg(feature = "native")]
-const PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
-
 #[cfg(all(test, feature = "native"))]
 mod tests {
     #[test]
     fn the_purge_delay_is_the_option_that_starts_at_a_second() {
         // SAFETY: any thread may read an option.
-        let delay = unsafe { libmimalloc_sys::mi_option_get(super::PURGE_DELAY) };
+        let delay =
+            unsafe { libmimalloc_sys::mi_option_get(libmimalloc_sys::mi_option_purge_delay) };
         assert_eq!(delay, 1000);
     }
 

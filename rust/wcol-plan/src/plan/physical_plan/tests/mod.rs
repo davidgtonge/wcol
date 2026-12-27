@@ -109,8 +109,7 @@ pub(super) fn grouped(
             group_by,
             aggregates,
             computed: Vec::new(),
-            having: None,
-            keep: None,
+            having: Having::Every,
         }),
         ..scan(columns)
     }

@@ -221,7 +221,7 @@ fn typing_an_answer_refuses_sql_that_does_not_parse_as_planning_does() {
 
 /// The fetches of the limits `plan`'s root runs.
 fn root_fetches(plan: &JobPlan) -> Vec<Option<u64>> {
-    let (JobPlan::Json { exec, .. } | JobPlan::StepJson { exec, .. }) = plan else {
+    let JobPlan::Json(_, JsonGraph { exec, .. }) = plan else {
         panic!("not a JSON job's graph");
     };
     let ExecutionPlan::Graph {
@@ -267,7 +267,7 @@ fn a_row_cap_bounds_the_answers_root_and_no_subquerys() {
         "SELECT n FROM t WHERE n IN (SELECT n FROM t WHERE n > 0)",
         2,
     );
-    assert!(matches!(listed, JobPlan::StepJson { .. }));
+    assert!(matches!(listed, JobPlan::Json(Stage::Step, _)));
     let fetches = root_fetches(&listed);
     assert!(!fetches.is_empty() && fetches.iter().all(|&fetch| fetch > Some(3)));
 }
@@ -288,10 +288,13 @@ fn a_partitioned_export_splits_by_the_output_columns_it_names() {
         let host = request(job_sources(&body).unwrap().0, vec![footer.clone()], 2);
         plan_next(&host, &[])
     };
-    let Ok(JobPlan::Parquet {
-        exec: ExecutionPlan::Graph { tasks, .. },
-        ..
-    }) = plan("part")
+    let Ok(JobPlan::Parquet(
+        Stage::Last,
+        ParquetGraph {
+            exec: ExecutionPlan::Graph { tasks, .. },
+            ..
+        },
+    )) = plan("part")
     else {
         panic!("no export's graph");
     };

@@ -8,7 +8,7 @@
 use super::aggregate::group_operand;
 use super::exact::exact_number;
 use super::{Columns, Numbers, OutputSource, PlanError, TYPED};
-use crate::plan::logical::Aggregate;
+use crate::plan::logical::{Aggregate, Having};
 use crate::plan::sql_parser::{Expr, Number};
 use wcol_data::catalog::ColumnKind;
 use wcol_exec::program::compute::{ArithOp, CastTo, ColumnExpr, Type, Value};
@@ -362,8 +362,7 @@ impl Groups {
                 group_by: Vec::new(),
                 aggregates: Vec::new(),
                 computed: Vec::new(),
-                having: None,
-                keep: None,
+                having: Having::Every,
             },
             held: Vec::new(),
         }

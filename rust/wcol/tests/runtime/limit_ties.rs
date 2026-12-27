@@ -33,7 +33,7 @@ use jobs::{
 use wcol_aggregate::Cut;
 use wcol_exec::program::types::{KeyOrder, SortKey, SortTarget};
 use wcol_host::run_native::{run_native, Executor, Order, Source};
-use wcol_plan::plan::job_plan::JobPlan;
+use wcol_plan::plan::job_plan::{JobPlan, JsonGraph, Stage};
 use wcol_plan::plan::late_rows::plan_late_pick;
 use wcol_plan::plan::{plan_sql, ExecutionPlan, PhysicalPlannerConfig, Shape, TaskProgram};
 
@@ -135,10 +135,13 @@ const BY_FINGERPRINT: &str = r#","fingerprintRows":1"#;
 
 /// How many of `plan`'s tasks run `program`.
 fn tasks(plan: &JobPlan, program: fn(&TaskProgram) -> bool) -> usize {
-    let JobPlan::Json {
-        exec: ExecutionPlan::Graph { tasks, .. },
-        ..
-    } = plan
+    let JobPlan::Json(
+        Stage::Last,
+        JsonGraph {
+            exec: ExecutionPlan::Graph { tasks, .. },
+            ..
+        },
+    ) = plan
     else {
         panic!("expected a json graph");
     };
@@ -199,10 +202,13 @@ fn a_ranked_count_keeps_the_same_tied_groups_resident_or_spilled() {
     let ties: [&[u32]; 6] = [&[0], &[0], &[0, 1], &[1, 0], &[0], &[0]];
     for ((sql, _), ties) in RANKED.iter().zip(ties) {
         let ranks = |plan: &JobPlan| {
-            let JobPlan::Json {
-                exec: ExecutionPlan::Graph { tasks, .. },
-                ..
-            } = plan
+            let JobPlan::Json(
+                Stage::Last,
+                JsonGraph {
+                    exec: ExecutionPlan::Graph { tasks, .. },
+                    ..
+                },
+            ) = plan
             else {
                 panic!("expected a json graph");
             };
@@ -217,7 +223,9 @@ fn a_ranked_count_keeps_the_same_tied_groups_resident_or_spilled() {
     }
     let resident = r#","hashReducers":2"#;
     for (hints, spills) in [(resident, false), (SPILLED, true)] {
-        let JobPlan::Json { exec, .. } = json_job(&file, RANKED[0].0, 3, hints) else {
+        let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) =
+            json_job(&file, RANKED[0].0, 3, hints)
+        else {
             panic!("expected a json plan");
         };
         for executor in executors() {
@@ -240,12 +248,14 @@ fn a_ranked_count_keeps_the_same_tied_groups_resident_or_spilled() {
 fn a_text_keys_most_counted_groups_are_picked_by_fingerprint() {
     let file = std::fs::read(fixture_path(TIES)).unwrap();
     let one_graph = json_job(&file, TOP[0].0, 3, "");
-    assert!(matches!(one_graph, JobPlan::Json { .. }));
+    assert!(matches!(one_graph, JobPlan::Json(Stage::Last, _)));
     let resident = format!(r#","hashReducers":2{BY_FINGERPRINT}"#);
     let spilled = format!("{SPILLED}{BY_FINGERPRINT}");
     let (resident, spilled) = (resident.as_str(), spilled.as_str());
     let spills = |hints| {
-        let JobPlan::StepJson { exec, .. } = json_job(&file, TOP[0].0, 3, hints) else {
+        let JobPlan::Json(Stage::Step, JsonGraph { exec, .. }) =
+            json_job(&file, TOP[0].0, 3, hints)
+        else {
             panic!("its groups are not picked by fingerprint");
         };
         let tiers = Executor::from(Order::Tiers);
@@ -257,7 +267,7 @@ fn a_text_keys_most_counted_groups_are_picked_by_fingerprint() {
     assert_eq!([spills(resident), spills(spilled)], [false, true]);
     let reducers = |sql| {
         let first = json_job(&file, sql, 3, spilled);
-        assert!(matches!(first, JobPlan::StepJson { .. }), "{sql}");
+        assert!(matches!(first, JobPlan::Json(Stage::Step, _)), "{sql}");
         let last = last_json_job(&file, sql, 3, spilled, Order::Tiers);
         tasks(&last, |p| matches!(p, TaskProgram::Reducer(_)))
     };
@@ -302,7 +312,7 @@ fn an_unordered_limit_sends_the_root_only_as_many_whole_groups() {
 
 /// The bytes `plan`'s root reads, run on `file`, and whether a reducer spilled.
 fn root_bytes(file: &[u8], plan: &JobPlan, executor: Executor) -> (u64, bool) {
-    let JobPlan::Json { exec, .. } = plan else {
+    let JobPlan::Json(Stage::Last, JsonGraph { exec, .. }) = plan else {
         panic!("expected a json plan");
     };
     let ExecutionPlan::Graph {

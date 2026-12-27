@@ -158,6 +158,7 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release -- hits_10m.parquet ../../.
 - **A time is the median** of 5 runs, planning included, that the three take in turns, and of 50 for
   a query under 20 ms. A number after the files is another count than 5, and a list such as
   `0,10,11` after that is of some queries.
+- **For 30 million rows** run `duckdb < hits_30m.sql` after that, which adds to the first file.
 - **WCOL has half of the machine's memory** at most, and DataFusion no limit.
 - **Each keeps the file's metadata** from one query to the next: WCOL in the
   accelerator, DataFusion in its cache.

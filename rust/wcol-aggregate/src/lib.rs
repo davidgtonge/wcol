@@ -573,8 +573,8 @@ impl Group {
 struct Folded {
     /// Room for it: none unless rows are pairs.
     group: Group,
-    /// Its key's length, from its first partition until its last ends it; `None` while there is
-    /// no such group.
+    /// Its key's length, from its first pairs until it is output; `None` while there is no such
+    /// group.
     key_len: Option<usize>,
 }
 

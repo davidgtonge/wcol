@@ -2,12 +2,11 @@
 //! to the host.
 
 use super::blocks::{keep, place, Place};
-use super::{room, Writing, PARTS};
+use super::{room, Form, Spills, Writing, PARTS};
 use crate::agg;
-use crate::run::{self, Segment, Shape};
-use crate::schema::Schema;
+use crate::run::{self, Segment};
 use crate::table::GroupTable;
-use crate::{Charge, Common, Error, Spill, SpillWait};
+use crate::{Charge, Error, Meter, Resident, Scratch, Setup, Spill, SpillWait};
 
 /// The partition of the group at `written` in the resident groups' order.
 fn partition_at(bounds: &[usize; PARTS + 1], written: usize) -> usize {
@@ -17,104 +16,109 @@ fn partition_at(bounds: &[usize; PARTS + 1], written: usize) -> usize {
 /// Keep blocks of `spill` in memory until its next step is the host's, and say what: to write a
 /// block, to grant room to keep one, or to seal the run once all are written. None when the host
 /// holds nothing of the run, so has nothing to seal.
-pub(crate) fn spill(r: &mut Common, spill: &mut Spill) -> Result<Option<SpillWait>, Error> {
-    r.meter.charge(Charge::Other);
-    while spill.written < r.resident.table.len() {
-        let goes = place(&r.setup, r.resident.held, &r.spills.blocks, spill.run);
+pub(crate) fn spill(
+    setup: &Setup,
+    resident: &Resident,
+    spills: &mut Spills,
+    spill: &mut Spill,
+    scratch: &mut Scratch,
+    meter: &mut Meter,
+) -> Result<Option<SpillWait>, Error> {
+    meter.charge(Charge::Other);
+    let stats = &mut meter.stats.spill;
+    while spill.written < resident.table.len() {
+        let goes = place(setup, resident.held, &spills.blocks, spill.run);
         if let Place::Ask(extra) = goes {
             return Ok(Some(SpillWait::KeepBlocks { extra }));
         }
-        let (len, groups) = put_block(r, spill)?;
-        let spilled = &mut r.meter.stats.spill;
-        spilled.spilled.records += groups as u64;
-        spilled.spilled.bytes += len as u64;
+        let (len, groups) = put_block(setup, resident, spills, spill, scratch)?;
+        stats.spilled.records += groups as u64;
+        stats.spilled.bytes += len as u64;
         if let Place::Host = goes {
             return Ok(Some(SpillWait::Write { len, groups }));
         }
-        spill.run = keep(
-            &mut r.spills.blocks,
-            spill.run,
-            &r.spills.writing.bytes[..len],
-        )?;
+        let block = &spills.writing.bytes[..len];
+        spill.run = keep(&mut spills.blocks, spill.run, block)?;
         spill.written += groups;
-        spilled.in_memory += len as u64;
+        stats.in_memory += len as u64;
     }
     Ok((spill.run.memory < spill.run.bytes).then_some(SpillWait::Seal))
 }
 
-/// Put the next block of resident groups, by partition, each partition's first block after its
-/// segment's header, in the spill buffer: its bytes, and its groups.
-fn put_block(r: &mut Common, spill: &Spill) -> Result<(usize, usize), Error> {
-    let (s, table) = (&r.setup.config.schema, &r.resident.table);
-    let (spills, scratch) = (&mut r.spills, &mut r.scratch);
-    let Spill { run, written, .. } = *spill;
-    let p = partition_at(&spills.segments.bounds, written);
-    let at = match written == spills.segments.bounds[p] {
+/// Put `spill`'s next block of the resident groups in the spill buffer, its partition's first
+/// after its segment's header: its bytes, and its groups.
+fn put_block(
+    setup: &Setup,
+    resident: &Resident,
+    spills: &mut Spills,
+    spill: &Spill,
+    scratch: &mut Scratch,
+) -> Result<(usize, usize), Error> {
+    let Writing { bytes, widths } = &mut spills.writing;
+    let schema = &setup.config.schema;
+    let form = Form {
+        schema,
+        shape: schema.run_shape(widths),
+        widths,
+    };
+    let (run, written, segments) = (spill.run, spill.written, &mut spills.segments);
+    let p = partition_at(&segments.bounds, written);
+    let at = match written == segments.bounds[p] {
         true => {
-            spills.segments.starts[p] = run.bytes;
+            segments.starts[p] = run.bytes;
             let previous = spills.partitions[spill.target.first() + p].newest;
-            put_header(s, &mut spills.writing, previous, &mut scratch.state)
+            put_header(form, previous, bytes, &mut scratch.state)
         }
         false => 0,
     };
-    let room = room(&r.setup.config);
-    let widths = &spills.writing.widths;
-    let shape = s.run_shape(widths);
-    let ids = &r.resident.order[written..spills.segments.bounds[p + 1]];
-    let (groups, key_bytes) = fitting(table, s, shape, room, ids, &mut scratch.record);
+    let left = &resident.order[written..segments.bounds[p + 1]];
+    let room = room(&setup.config);
+    let groups = first(form, &resident.table, left, room, &mut scratch.record);
     // A block holds a longest group, so every write takes at least one.
-    if groups == 0 {
+    if groups.ids.is_empty() {
         return Err(Error::Internal("a group does not fit an empty block"));
     }
-    let (ids, block) = (&ids[..groups], &mut spills.writing.bytes[at..at + room]);
-    let mut fill = run::Fill::new(groups, key_bytes);
-    let keys = run::keys_mut(block, shape, fill);
-    let key_len = table.put_keys(ids.iter().copied(), keys.ends, keys.bytes, keys.hashes);
-    debug_assert_eq!(key_len, keys.bytes.len());
-    if shape.sketches > 0 {
-        for &id in ids {
-            table.row(id as usize, &mut scratch.record);
-            let held = agg::row_held(s.aggs(), &scratch.record, table.sketches());
-            run::put_sketches(block, shape, &mut fill, held);
-        }
-    }
-    for c in 0..widths.len() {
-        let region = run::column_mut(block, shape, widths, groups, c);
-        table.states().gather(c, ids, region);
-    }
-    let place = run.bytes + at as u64 - spills.segments.starts[p];
-    let len = at + run::finish(block, place, shape, fill, &mut scratch.zipped);
-    Ok((len, groups))
+    let place = run.bytes + at as u64 - segments.starts[p];
+    let len = encode(form, groups, place, &mut bytes[at..at + room], scratch);
+    Ok((at + len, groups.ids.len()))
 }
 
-/// Write a segment's header, linking its partition's `previous` segment, at the widths of the
-/// run being written, at the start of the spill block; its length. `state` holds the columns'
-/// description meanwhile.
-fn put_header(
-    s: &Schema,
-    writing: &mut Writing,
-    previous: Option<Segment>,
-    state: &mut [u8],
-) -> usize {
+/// Write a segment's header, linking its partition's `previous` segment, at the start of `out`:
+/// its length. `state` holds the columns' description meanwhile.
+fn put_header(form: Form, previous: Option<Segment>, out: &mut [u8], state: &mut [u8]) -> usize {
+    let s = form.schema;
     // `state` holds a row's words, and a column takes at least one.
-    let description = &mut state[..2 * s.columns().columns()];
-    s.columns().describe(&writing.widths, description);
-    run::put_header(&mut writing.bytes, s.run_key(), previous, description)
+    let description = &mut state[..2 * form.widths.len()];
+    s.columns().describe(form.widths, description);
+    run::put_header(out, s.run_key(), previous, description)
 }
 
-/// How many of the resident groups `ids`, from the first, a block of `room` bytes holds, and
-/// their varying keys' bytes; `row` takes each one's states, to find its sketches.
-fn fitting(
-    table: &GroupTable,
-    s: &Schema,
-    shape: Shape,
+/// The groups of a block: `ids` of `table`, whose varying keys take `key_bytes`.
+#[derive(Clone, Copy)]
+struct Groups<'a> {
+    table: &'a GroupTable,
+    ids: &'a [u32],
+    key_bytes: usize,
+}
+
+/// The first of `table`'s groups `ids`, as many as a block of `room` bytes holds; `row` takes
+/// each one's states, to find its sketches.
+fn first<'a>(
+    form: Form,
+    table: &'a GroupTable,
+    ids: &'a [u32],
     room: usize,
-    ids: &[u32],
     row: &mut [u64],
-) -> (usize, usize) {
+) -> Groups<'a> {
+    let (s, shape) = (form.schema, form.shape);
     let (fixed, mut used, mut key_bytes) = (shape.fixed(), run::HEAD, 0);
+    let of = |n: usize, key_bytes| Groups {
+        table,
+        ids: &ids[..n],
+        key_bytes,
+    };
     if !shape.varies() {
-        return (ids.len().min((room - used) / fixed), 0);
+        return of(ids.len().min((room - used) / fixed), 0);
     }
     for (n, &id) in ids.iter().enumerate() {
         let id = id as usize;
@@ -130,9 +134,30 @@ fn fitting(
         let key = shape.key_bytes(table.key(id).len());
         used += fixed + key + sketch_bytes;
         if used > room {
-            return (n, key_bytes);
+            return of(n, key_bytes);
         }
         key_bytes += key;
     }
-    (ids.len(), key_bytes)
+    of(ids.len(), key_bytes)
+}
+
+/// Write `groups`, which fit `out`, as the block `place` bytes into its segment: its length.
+fn encode(form: Form, groups: Groups, place: u64, out: &mut [u8], scratch: &mut Scratch) -> usize {
+    let (Form { schema, shape, .. }, Groups { table, ids, .. }) = (form, groups);
+    let mut fill = run::Fill::new(ids.len(), groups.key_bytes);
+    let keys = run::keys_mut(out, shape, fill);
+    let key_len = table.put_keys(ids.iter().copied(), keys.ends, keys.bytes, keys.hashes);
+    debug_assert_eq!(key_len, keys.bytes.len());
+    if shape.sketches > 0 {
+        for &id in ids {
+            table.row(id as usize, &mut scratch.record);
+            let held = agg::row_held(schema.aggs(), &scratch.record, table.sketches());
+            run::put_sketches(out, shape, &mut fill, held);
+        }
+    }
+    for c in 0..form.widths.len() {
+        let region = run::column_mut(out, shape, form.widths, ids.len(), c);
+        table.states().gather(c, ids, region);
+    }
+    run::finish(out, place, shape, fill, &mut scratch.zipped)
 }

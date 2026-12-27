@@ -4,12 +4,12 @@
 use core::ops::Range;
 
 use super::blocks::{take_block, Blocks};
-use super::{room, Open, Reading, Rebuild, Spills};
+use super::{room, Form, Open, Reading, Rebuild, Spills};
 use crate::agg;
 use crate::decoded::Decoded;
 use crate::frame::RowsOut;
 use crate::machine::take;
-use crate::run::{self, Next, Shape};
+use crate::run::{self, Next};
 use crate::schema::Schema;
 use crate::table::{GroupTable, Short};
 use crate::{filled, oom, Charge, Error, Meter, Setup, Source};
@@ -72,7 +72,12 @@ pub(crate) fn rebuild(
                 let (groups, out) = decoded.take(n);
                 meter.stats.spill.read.records += groups.len() as u64;
                 let block = laid_out(reading, b.cursor);
-                decode_block(schema, block, shape, &reading.widths, n, groups, out);
+                let form = Form {
+                    schema,
+                    shape,
+                    widths: &reading.widths,
+                };
+                decode_block(form, block, n, groups, out);
                 continue;
             }
             b.cursor.pos += b.cursor.block.len;
@@ -182,18 +187,14 @@ fn open_segment(s: &Schema, b: &mut Rebuild, reading: &mut Reading) -> Result<Op
     Ok(Open { shape, previous })
 }
 
-/// Decode groups `groups` of the `n` of `block`, laid out as `shape`, its columns `widths` wide,
-/// into `out`: each key's start in the block's keys, its hash, and its row, its sketches located
-/// in the block's sketch bytes.
-fn decode_block(
-    s: &Schema,
-    block: &[u8],
-    shape: Shape,
-    widths: &[u8],
-    n: usize,
-    groups: Range<usize>,
-    out: RowsOut,
-) {
+/// Decode groups `groups` of the `n` of `block` into `out`: each key's start in the block's keys,
+/// its hash, and its row, its sketches located in the block's sketch bytes.
+fn decode_block(form: Form, block: &[u8], n: usize, groups: Range<usize>, out: RowsOut) {
+    let Form {
+        schema: s,
+        shape,
+        widths,
+    } = form;
     let RowsOut {
         key_offsets,
         hashes,

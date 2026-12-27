@@ -211,7 +211,7 @@ fn answer_phase(r: &mut Reducer, answer: Answer) -> Result<Option<Phase>, Error>
                     return Err(Error::Io(op))
                 }
             }
-            match spill::spill(c, spill)? {
+            match write(c, spill)? {
                 Some(next) => {
                     *wait = next;
                     Ok(None)
@@ -321,7 +321,8 @@ fn receiving(c: &mut Common, from: &mut Receiving, mut room: Room) -> Result<Opt
                     intake,
                     widen,
                 };
-                return start_spill(c, spill::of_streams(c), then).map(Some);
+                let parts = spill::of_streams(&c.setup.config.schema, &c.spills);
+                return start_spill(c, parts, then).map(Some);
             }
             (Room::Grow(_) | Room::Spill(_), At::Between | At::Growing(..)) => {
                 return Err(Error::Internal("room asked for with no row to take it"))
@@ -342,7 +343,8 @@ fn receiving(c: &mut Common, from: &mut Receiving, mut room: Room) -> Result<Opt
             Ok(Received::Short(short)) => ask(c, Source::Streams, short)?,
             Ok(Received::Starved) => return Ok(None),
             Ok(Received::Ended) => {
-                return end_fill(c, Source::Streams, spill::of_streams(c)).map(Some)
+                let parts = spill::of_streams(&c.setup.config.schema, &c.spills);
+                return end_fill(c, Source::Streams, parts).map(Some);
             }
             Err(error) => return Err(error),
         };
@@ -405,11 +407,13 @@ fn end_fill(c: &mut Common, source: Source, parts: Parts) -> Result<Phase, Error
         Parts::Unwritten(split) if c.setup.config.schema.pairs() => match split {
             Split::Groups { level } => fold(c, source, level, Room::Made),
             Split::Keys { fold: ends, .. } => {
-                spill::fold_one(c, ends)?;
+                c.meter.charge(Charge::Finalize);
+                let (s, row) = (&c.setup.config.schema, &mut c.scratch.record);
+                spill::fold_one(s, &mut c.resident, &mut c.folded, row)?;
                 match ends {
                     Fold::Ends => output(c),
                     Fold::Continues => {
-                        spill::output_done(c);
+                        spill::output_done(s, &mut c.resident.table);
                         next_partition(c)
                     }
                 }
@@ -423,16 +427,26 @@ fn end_fill(c: &mut Common, source: Source, parts: Parts) -> Result<Phase, Error
 
 /// Spill the resident groups to `parts`, then go on as `then`.
 fn start_spill(c: &mut Common, parts: Parts, then: Then) -> Result<Phase, Error> {
-    let mut spill = spill::start(c, parts)?;
-    match spill::spill(c, &mut spill)? {
+    spill::provision(&c.setup.config, &mut c.spills, &mut c.scratch)?;
+    c.meter.charge(Charge::Finalize);
+    let (s, stats) = (&c.setup.config.schema, &mut c.meter.stats.spill);
+    let mut spill = spill::start(s, &mut c.resident, &mut c.spills, parts, stats)?;
+    match write(c, &mut spill)? {
         Some(wait) => Ok(Phase::Spilling { spill, then, wait }),
         None => sealed(c, &spill, &then),
     }
 }
 
+/// Write `spill`'s blocks as far as the host need do nothing ([`spill::spill`]).
+fn write(c: &mut Common, spill: &mut Spill) -> Result<Option<SpillWait>, Error> {
+    let (scratch, meter) = (&mut c.scratch, &mut c.meter);
+    spill::spill(&c.setup, &c.resident, &mut c.spills, spill, scratch, meter)
+}
+
 /// `spill`'s run is sealed, so its groups are the partitions': go on as `then`.
 fn sealed(c: &mut Common, spill: &Spill, then: &Then) -> Result<Phase, Error> {
-    spill::commit(c, spill);
+    let (table, stats) = (&mut c.resident.table, &mut c.meter.stats.spill);
+    spill::commit(spill, &mut c.spills, table, stats);
     // Only the receiving reducer's first spill gives anything back: from it on, a receiving
     // table grows no further than `most_held` (`receiving_room`).
     if let Then::Receive { .. } = then {
@@ -469,7 +483,8 @@ fn split(c: &mut Common, target: Target) -> Result<Phase, Error> {
 
 /// Rebuild the next partition, or close once none is left.
 fn next_partition(c: &mut Common) -> Result<Phase, Error> {
-    Ok(match spill::next_partition(c)? {
+    let next = spill::next_partition(&mut c.spills, &c.folded, &mut c.meter.stats.spill)?;
+    Ok(match next {
         Some((of, parts)) => Phase::Rebuilding {
             of,
             parts,
@@ -498,7 +513,10 @@ fn fold(c: &mut Common, source: Source, level: u8, mut room: Room) -> Result<Pha
                 return start_spill(c, parts, Then::Refold { widen });
             }
         }
-        room = match spill::fold(c)? {
+        c.meter.charge(Charge::Finalize);
+        let (s, staged) = (&c.setup.config.schema, c.decoded.staging());
+        let short = spill::fold(s, &mut c.resident, &mut c.folded, staged, &mut c.scratch)?;
+        room = match short {
             None => return output(c),
             Some(short) => ask(c, source, short)?,
         };
@@ -506,19 +524,25 @@ fn fold(c: &mut Common, source: Source, level: u8, mut room: Room) -> Result<Pha
 }
 
 /// Output the table's groups, which are whole: those that never spilled, or a rebuilt
-/// partition's.
+/// partition's, or the one group its pairs folded into.
 fn output(c: &mut Common) -> Result<Phase, Error> {
-    spill::cut_groups(c);
+    let ids = &mut c.scratch.ids;
+    spill::unfold(&c.setup, &mut c.resident, &mut c.folded, ids, &mut c.meter)?;
+    c.meter.charge(Charge::Finalize);
+    spill::cut_groups(&c.setup, &mut c.resident, &mut c.owed, &mut c.scratch);
     send(c, 0)
 }
 
 /// Send the table's groups from `next`, or, once every one is sent, go on to the next partition;
 /// but a cut to any that has output every group it keeps leaves the rest unread.
 fn send(c: &mut Common, next: usize) -> Result<Phase, Error> {
-    if let Some(sent) = spill::send(c, next)? {
+    c.meter.charge(Charge::Finalize);
+    let row = &mut c.scratch.written;
+    if let Some(sent) = spill::send(&c.setup, &c.resident.table, next, row)? {
+        c.meter.charge(Charge::Output);
         return Ok(Phase::Sending { next, sent });
     }
-    spill::output_done(c);
+    spill::output_done(&c.setup.config.schema, &mut c.resident.table);
     match c.owed {
         0 => Ok(close(c)),
         _ => next_partition(c),

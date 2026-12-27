@@ -27,7 +27,7 @@ use std::mem::size_of;
 use std::ops::Range;
 
 use wcol_aggregate::agg::Agg;
-use wcol_aggregate::combine::{CombineError, Combiner, CombinerConfig, Wrote};
+use wcol_aggregate::combine::{CombineError, Combiner, CombinerConfig, Forwarding, Taking, Wrote};
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream::{write_header, FrameKind, HEADER_BYTES};
 
@@ -367,26 +367,29 @@ impl CombineOutput {
             places,
         };
         let rows = batch.row_count;
-        if combiner.forwarding() {
-            let stopped = forward(combiner, inputs, columns, segment, row..rows, timings)?;
-            *at = stopped.map_or(At::Between, At::Stopped);
-            return Ok(());
-        }
+        let mut local = match combiner.taking() {
+            Taking::Local(local) => local,
+            Taking::Forward(to) => {
+                let stopped = forward(to, inputs, columns, segment, row..rows, timings)?;
+                *at = stopped.map_or(At::Between, At::Stopped);
+                return Ok(());
+            }
+        };
         segment.mark_runs(columns, inputs.keys.len(), row..rows);
         while row < rows {
             let started = tick();
-            let end = segment.key(combiner.schema(), inputs, columns, row..rows)?;
+            let end = segment.key(local.schema(), inputs, columns, row..rows)?;
             match resuming {
                 true => timings.resume += since(started),
                 false => timings.key += since(started),
             }
             let started = tick();
-            let looked_up = segment.look_up(combiner);
+            let looked_up = segment.look_up(&mut local);
             timings.lookup += since(started);
             let started = tick();
             let stopped = looked_up
                 .map_err(Failed::Combiner)
-                .and_then(|()| segment.update(combiner, &inputs.aggs, columns, row..end));
+                .and_then(|()| segment.update(&mut local, &inputs.aggs, columns, row..end));
             timings.update += since(started);
             match stopped.map_err(Failed::describe)? {
                 Some(stop) => {
@@ -499,7 +502,7 @@ impl CombineOutput {
 /// keys stay until they are taken. Returns where the next segment starts, if any rows wait for
 /// those frames.
 fn forward(
-    combiner: &mut Combiner,
+    mut combiner: Forwarding<'_>,
     inputs: &Inputs,
     columns: Columns<'_, '_>,
     keyed: &mut Keyed,

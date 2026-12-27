@@ -5,7 +5,7 @@ use std::mem::size_of;
 use std::ops::Range;
 
 use wcol_aggregate::agg::{Input, KeptRows, Runs};
-use wcol_aggregate::combine::{CombineError, Combiner, CombinerConfig, Forwarded};
+use wcol_aggregate::combine::{CombineError, CombinerConfig, Combining, Forwarded};
 use wcol_aggregate::schema::Schema;
 use wcol_aggregate::stream::HEADER_BYTES;
 use wcol_aggregate::{key_hash, Fold};
@@ -284,7 +284,7 @@ impl Keyed {
     }
 
     /// Give the segment's keys their groups, as many as the combiner holds.
-    pub(super) fn look_up(&mut self, combiner: &mut Combiner) -> Result<(), CombineError> {
+    pub(super) fn look_up(&mut self, combiner: &mut Combining<'_>) -> Result<(), CombineError> {
         let n = self.n_keys;
         self.stats.keys_hashed += n as u64;
         self.given = combiner.group_ids(
@@ -302,7 +302,7 @@ impl Keyed {
     /// rows before it are taken, and the rest are not.
     pub(super) fn update(
         &mut self,
-        combiner: &mut Combiner,
+        combiner: &mut Combining<'_>,
         aggs: &[AggInput],
         columns: Columns<'_, '_>,
         rows: Range<usize>,
